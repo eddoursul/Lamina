@@ -7570,16 +7570,7 @@ struct Engine {
     }
 };
 
-int argmax(const std::vector<float>& lg) {
-    int best = -1;
-    float bv = -INFINITY;
-    for (size_t i = 0; i < lg.size(); ++i)
-        if (lg[i] > bv) {
-            bv = lg[i];
-            best = (int) i;
-        }
-    return best;
-}
+using lamina::program::argmax_row;
 
 // ------------------------------------------------------------------------------------------------ drafts
 /// A window's drafts: the tokens that may follow x, the token the state does not hold yet.  Prompt lookup
@@ -8647,7 +8638,7 @@ int run_engine(int argc, char** argv, bool check_only) {
         std::vector<float> lg;
         E.host_logits(0, lg);
         for (int i = 0; i < n_gen; ++i) {
-            const int a = argmax(lg);
+            const int a = argmax_row(lg);
             gen.push_back(a);
             if (ff) std::fwrite(lg.data(), 4, lg.size(), ff);
             if (i + 1 == n_gen) break;

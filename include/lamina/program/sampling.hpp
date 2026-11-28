@@ -11,11 +11,25 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <system_error>
 #include <vector>
 
 namespace lamina::program {
+
+/// A reference run's greedy pick from a row of logits on the host: the first of its largest values (NaN never taken),
+/// -1 where none is above -inf (a non-finite row)
+inline int argmax_row(const std::vector<float>& lg) {
+    int best = -1;
+    float bv = -std::numeric_limits<float>::infinity();
+    for (size_t i = 0; i < lg.size(); ++i)
+        if (lg[i] > bv) {
+            bv = lg[i];
+            best = (int) i;
+        }
+    return best;
+}
 
 /// The seed a request's draws start from: its own, or the clock's when it gave none (0), so an unseeded sampled
 /// request sent again draws another text.  Every path's rule.

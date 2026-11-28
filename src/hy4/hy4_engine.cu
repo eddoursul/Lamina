@@ -3906,7 +3906,7 @@ struct Engine {
     }
 };
 
-int argmax(const std::vector<float>& v) { return (int) (std::max_element(v.begin(), v.end()) - v.begin()); }
+using lamina::program::argmax_row;
 
 // ------------------------------------------------------------------------------------------------ the prompt path
 namespace MMQ = lamina::prefill::mmq;
@@ -5811,7 +5811,7 @@ int run_engine(int argc, char** argv, bool check_only) {
     if (E.drafts_on && forced.empty()) {   // drafted: windows of the token and the drafter's drafts, greedy
         const lamina::kernels::SamplerParams greedy = lamina::program::sampler_params({});
         std::vector<int32_t> rows;
-        int32_t x = argmax(lg);
+        int32_t x = argmax_row(lg);
         while (true) {
             E.step_moves();
             if (x < 0) {
@@ -5843,7 +5843,7 @@ int run_engine(int argc, char** argv, bool check_only) {
         }
     } else {
         for (int i = 0; i < n_gen; ++i) {
-            const int a = argmax(lg);
+            const int a = argmax_row(lg);
             gen.push_back(a);
             if (ff) std::fwrite(lg.data(), 4, lg.size(), ff);
             if (i + 1 == n_gen) break;
