@@ -147,11 +147,11 @@ int main(int argc, char** argv) {
         for (float& x : heat_f) x = (float) (next() % 40) * 0.37f;   // zeros and equal counts among them
         double all = 0, places = 0;
         for (const float x : heat_f) all += x;
-        for (size_t r = 0; r < start.size(); ++r) places += 1.0 / (double) (r + 1);
+        for (size_t k = 0; k < start.size(); ++k) places += 1.0 / (double) (k + 1);
         std::vector<std::pair<double, size_t>> score(start.size());
-        for (size_t r = 0; r < start.size(); ++r) {
-            const double h = heat_f[(size_t) start[r].first * (size_t) E3 + (size_t) start[r].second];
-            score[r] = {(all > 0 ? h / all : 0.0) + 1.0 / (double) (r + 1) / places, r};
+        for (size_t k = 0; k < start.size(); ++k) {
+            const double h = heat_f[(size_t) start[k].first * (size_t) E3 + (size_t) start[k].second];
+            score[k] = {(all > 0 ? h / all : 0.0) + 1.0 / (double) (k + 1) / places, k};
         }
         std::stable_sort(score.begin(), score.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
         std::vector<Pair> want3;
