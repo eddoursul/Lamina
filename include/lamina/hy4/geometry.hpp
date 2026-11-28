@@ -102,7 +102,7 @@ inline std::string read_geometry(const GgufFile& f, Geometry& g) {
     if (std::string e = check_architecture_hy4(f); !e.empty()) return e;
     g = Geometry{};
     const std::string p = "hy_v4_flash.";
-    MetaNumbers M{f, p};
+    MetaNumbers M{f, p, {}};
     std::string& err = M.err;
     int64_t block_count = 0;
     M.i64("block_count", block_count);

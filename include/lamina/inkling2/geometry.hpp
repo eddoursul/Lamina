@@ -109,7 +109,7 @@ inline std::string read_geometry(const GgufFile& f, Geometry& g) {
     g.arch = f.get("general.architecture")->s;
     g.mainline = g.arch == "inkling2_loop";
     const std::string p = g.arch + ".";
-    MetaNumbers M{f, p};
+    MetaNumbers M{f, p, {}};
     std::string& err = M.err;
     int64_t block_count = 0, key = 0, value = 0;
     M.i64("block_count", block_count);
