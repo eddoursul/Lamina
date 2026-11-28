@@ -867,7 +867,7 @@ if(LAMINA_NATIVE_EXPERTS)
     # Hy4-flash (GGUF architecture hy_v4_flash): its own engine path, a library `lamina-engine` switches to for such a
     # model as it does for Qwen3.6, and lamina-hy4 wraps on its own.  Fast math as ggml-cuda (llama.cpp's PR, the
     # reference).
-    add_library(lamina_hy4 STATIC src/hy4/hy4_engine.cu src/hy4/hy4_dfly_file.cpp src/hy4/hy4_place.cpp)
+    add_library(lamina_hy4 STATIC src/hy4/hy4_engine.cu src/hy4/hy4_dfly_file.cpp)
     target_include_directories(lamina_hy4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(lamina_hy4 PRIVATE lamina_core lamina_kernels lamina_kernels_cpu lamina_warnings lamina_serve_io

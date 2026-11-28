@@ -12,12 +12,12 @@
 //   * generate mode: --tokens IDS [--n N] [--force IDS] [--dump-full-logits F] (parity runs against llama.cpp).
 #include "hy4_dfly_file.hpp"
 #include "hy4_kernels.cuh"
-#include "hy4_place.hpp"
 #include "hy4_prompt.cuh"
 
 #include "lamina/artifact/drafter.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/artifact/gguf_split.hpp"
+#include "lamina/core/arena_place.hpp"
 #include "lamina/core/conversation_cache.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/disk_tier.hpp"
@@ -3360,8 +3360,10 @@ struct Engine {
             std::fprintf(stderr, "lamina: --arena-place: no pinned places\n");
             return;
         }
-        float cut = 0.f;
-        const std::vector<float> gbs = lamina::hy4::time_places(places, (uint64_t) bytes, &cut);
+        const lamina::core::PlaceRates rates = lamina::core::time_places(
+            places.size(), [&](size_t q) { return places[q]; }, [&](size_t) { return (uint64_t) bytes; });
+        const std::vector<float>& gbs = rates.gbs;
+        const float cut = rates.cut;
         auto on_gpu = [&](const Layer& l, int32_t e) {
             for (const SlotSet& s : l.held)
                 if (s.n > 0 && s.slot_of[(size_t) e] >= 0) return true;
@@ -3382,40 +3384,35 @@ struct Engine {
         size_t swaps = 0;
         if (!dry) {
             std::vector<uint8_t> tmp(widest);
-            std::map<int, std::vector<size_t>> by_layer;
-            for (size_t pq = 0; pq < places.size(); ++pq) by_layer[owner[pq].first].push_back(pq);
-            for (auto& [li, qs] : by_layer) {
-                Layer& l = m->layers[(size_t) li];
-                std::vector<int32_t> rank_of(l.use.size(), 0);
-                {
-                    const std::vector<int32_t> order = ranking(l);
-                    for (size_t r = 0; r < order.size(); ++r) rank_of[(size_t) order[r]] = (int32_t) r;
-                }
-                auto key = [&](int32_t e) {
-                    return on_gpu(l, e) ? (int64_t) 1 << 40 | rank_of[(size_t) e] : rank_of[(size_t) e];
-                };
-                std::vector<size_t> by_key = qs;   // places by their expert's key
-                std::sort(by_key.begin(), by_key.end(),
-                          [&](size_t a, size_t b) { return key(owner[a].second) < key(owner[b].second); });
-                size_t nf = 0;
-                for (const size_t pq : qs) nf += gbs[pq] >= cut;
-                std::vector<size_t> out, in;   // the first nf experts in slow places, the others in fast places
-                for (size_t k = 0; k < by_key.size(); ++k) {
-                    if (k < nf && gbs[by_key[k]] < cut) out.push_back(by_key[k]);
-                    if (k >= nf && gbs[by_key[k]] >= cut) in.push_back(by_key[k]);
-                }
-                for (size_t k = 0; k < out.size() && k < in.size(); ++k) {
-                    const size_t a = out[k], b = in[k];
-                    const int32_t ea = owner[a].second, eb = owner[b].second;
-                    uint8_t* pa = l.blob[(size_t) ea];
-                    uint8_t* pb = l.blob[(size_t) eb];
-                    std::memcpy(tmp.data(), pa, l.fmt.bytes);
-                    std::memcpy(pa, pb, l.fmt.bytes);
-                    std::memcpy(pb, tmp.data(), l.fmt.bytes);
-                    std::swap(l.blob[(size_t) ea], l.blob[(size_t) eb]);
-                    std::swap(owner[a].second, owner[b].second);
-                    ++swaps;
-                }
+            std::map<int, std::vector<int32_t>> rank_of;   // each layer's experts' places in its ranking
+            for (size_t pq = 0; pq < places.size(); ++pq) {
+                std::vector<int32_t>& r = rank_of[owner[pq].first];
+                if (!r.empty()) continue;
+                const Layer& l = m->layers[(size_t) owner[pq].first];
+                r.assign(l.use.size(), 0);
+                const std::vector<int32_t> order = ranking(l);
+                for (size_t k = 0; k < order.size(); ++k) r[(size_t) order[k]] = (int32_t) k;
+            }
+            // a place's key: its expert's, the CPU's the most used first, then the GPUs'
+            auto key = [&](size_t pq) {
+                const Layer& l = m->layers[(size_t) owner[pq].first];
+                const int32_t e = owner[pq].second, r = rank_of[owner[pq].first][(size_t) e];
+                return on_gpu(l, e) ? (int64_t) 1 << 40 | r : (int64_t) r;
+            };
+            const std::vector<std::pair<size_t, size_t>> plan = lamina::core::plan_place_swaps(
+                places.size(), [&](size_t pq) { return owner[pq].first; }, key,
+                [&](size_t pq) { return gbs[pq] < cut; });
+            for (const auto& [a, b] : plan) {   // (within a layer)
+                Layer& l = m->layers[(size_t) owner[a].first];
+                const int32_t ea = owner[a].second, eb = owner[b].second;
+                uint8_t* pa = l.blob[(size_t) ea];
+                uint8_t* pb = l.blob[(size_t) eb];
+                std::memcpy(tmp.data(), pa, l.fmt.bytes);
+                std::memcpy(pa, pb, l.fmt.bytes);
+                std::memcpy(pb, tmp.data(), l.fmt.bytes);
+                std::swap(l.blob[(size_t) ea], l.blob[(size_t) eb]);
+                std::swap(owner[a].second, owner[b].second);
+                ++swaps;
             }
         }
         std::fprintf(stderr,

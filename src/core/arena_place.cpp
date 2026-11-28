@@ -10,6 +10,8 @@
 // afterwards, 18-30% without the moves): between requests the swaps follow them (replan, replace_some).
 #include "lamina/core/expert_source.hpp"
 
+#include "lamina/core/arena_place.hpp"
+
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/cpu/pool.hpp"
 
@@ -99,6 +101,40 @@ void read_words(const uint8_t* p, uint64_t bytes) {
 
 }   // namespace
 
+PlaceRates time_places(size_t n, const std::function<const uint8_t*(size_t)>& addr,
+                       const std::function<uint64_t(size_t)>& bytes) {
+    PlaceRates r;
+    r.gbs.assign(n, 0.0f);
+    if (n == 0) return r;
+    Crew crew;
+    const int T = crew.size();
+    r.cores = T;
+    const uint8_t* p = nullptr;
+    uint64_t b = 0;
+    const std::function<void(int)> read = [&](int t) {
+        const uint64_t per = b / (uint64_t) T / 64 * 64, from = per * (uint64_t) t;
+        read_words(p + from, t == T - 1 ? b - from : per);
+    };
+    auto time_one = [&](size_t q) {
+        p = addr(q);
+        b = bytes(q);
+        const auto s = Clock::now();
+        crew.run(read);
+        const double sec = std::chrono::duration<double>(Clock::now() - s).count();
+        r.gbs[q] = std::max(r.gbs[q], (float) ((double) b / sec / 1e9));
+    };
+    for (size_t q = 0; q < n; ++q) time_one(q);
+    std::vector<float> sorted = r.gbs;
+    std::sort(sorted.begin(), sorted.end());
+    r.fast = sorted[n * 9 / 10];
+    r.median = sorted[n / 2];
+    r.p10 = sorted[n / 10];
+    r.cut = 0.85f * r.fast;
+    for (size_t q = 0; q < n; ++q)
+        if (r.gbs[q] < r.cut) time_one(q);
+    return r;
+}
+
 int64_t ArenaExpertSource::place_block(size_t q) const {
     return (int64_t) (std::upper_bound(place_off_.begin(), place_off_.end(), (int64_t) q) - place_off_.begin()) - 1;
 }
@@ -133,22 +169,14 @@ std::vector<std::pair<size_t, size_t>> ArenaExpertSource::plan_swaps(const std::
         const int64_t r = rank[(size_t) i] >= 0 ? rank[(size_t) i] : L * E + i;
         return on_gpu[(size_t) i] != 0 ? 4 * L * E - r : r;
     };
-    std::vector<std::pair<size_t, size_t>> swaps;   // (slow place, fast place)
-    for (const auto& [bb, blocks] : classes) {
-        std::vector<size_t> by_key;
+    std::vector<int64_t> class_of(place_occ_.size(), 0);   // a place's class: its block's blob size
+    for (const auto& [bb, blocks] : classes)
         for (const int64_t b : blocks)
-            for (int64_t q = place_off_[(size_t) b]; q < place_off_[(size_t) b + 1]; ++q) by_key.push_back((size_t) q);
-        std::sort(by_key.begin(), by_key.end(),
-                  [&](size_t a, size_t c) { return key(place_occ_[a]) < key(place_occ_[c]); });
-        size_t nf = 0;
-        for (const size_t q : by_key) nf += place_slow_[q] == 0;
-        std::vector<size_t> out, in;   // fast experts in slow places, slow experts in fast places (as many)
-        for (size_t k = 0; k < by_key.size(); ++k) {
-            if (k < nf && place_slow_[by_key[k]]) out.push_back(by_key[k]);
-            if (k >= nf && !place_slow_[by_key[k]]) in.push_back(by_key[k]);
-        }
-        for (size_t k = 0; k < out.size() && k < in.size(); ++k) swaps.emplace_back(out[k], in[k]);
-    }
+            for (int64_t q = place_off_[(size_t) b]; q < place_off_[(size_t) b + 1]; ++q)
+                class_of[(size_t) q] = (int64_t) bb;
+    std::vector<std::pair<size_t, size_t>> swaps = plan_place_swaps(   // (slow place, fast place)
+        place_occ_.size(), [&](size_t q) { return class_of[q]; }, [&](size_t q) { return key(place_occ_[q]); },
+        [&](size_t q) { return place_slow_[q] != 0; });
     // the CPU's hottest expert's first, over all classes (replace_some makes them in this order)
     std::stable_sort(swaps.begin(), swaps.end(),
                      [&](const auto& a, const auto& b) { return key(place_occ_[a.first]) < key(place_occ_[b.first]); });
@@ -189,31 +217,13 @@ bool ArenaExpertSource::place(const std::vector<int32_t>& rank, const std::vecto
         if (idx_[(size_t) i] >= 0 && layer_mapped(blk_[(size_t) i]))
             place_occ_[(size_t) (place_off_[(size_t) blk_[(size_t) i]] + idx_[(size_t) i])] = (int32_t) i;
 
-    Crew crew;
-    const int T = crew.size();
     // ---- each place's read rate: every place once, then the slow ones again (the best of two)
     const auto t0 = Clock::now();
-    std::vector<float> gbs(n, 0.0f);
-    const uint8_t* p = nullptr;
-    uint64_t bytes = 0;
-    const std::function<void(int)> read = [&](int t) {
-        const uint64_t per = bytes / (uint64_t) T / 64 * 64, from = per * (uint64_t) t;
-        read_words(p + from, t == T - 1 ? bytes - from : per);
-    };
-    auto time_place = [&](size_t q) {
-        p = place_addr(q);
-        bytes = lay.blob_bytes(place_block(q));
-        const auto s = Clock::now();
-        crew.run(read);
-        const double sec = std::chrono::duration<double>(Clock::now() - s).count();
-        gbs[q] = std::max(gbs[q], (float) ((double) bytes / sec / 1e9));
-    };
-    for (size_t q = 0; q < n; ++q) time_place(q);
-    std::vector<float> sorted = gbs;
-    std::sort(sorted.begin(), sorted.end());
-    const float fast = sorted[n * 9 / 10], cut = 0.85f * fast;
-    for (size_t q = 0; q < n; ++q)
-        if (gbs[q] < cut) time_place(q);
+    const PlaceRates rates = time_places(
+        n, [&](size_t q) -> const uint8_t* { return place_addr(q); },
+        [&](size_t q) { return (uint64_t) lay.blob_bytes(place_block(q)); });
+    const std::vector<float>& gbs = rates.gbs;
+    const float cut = rates.cut;
     place_slow_.assign(n, 0);
     std::vector<float> slow_gbs;
     uint64_t slow_bytes = 0;
@@ -239,6 +249,8 @@ bool ArenaExpertSource::place(const std::vector<int32_t>& rank, const std::vecto
     // ---- the swaps, through a buffer per thread
     const auto t1 = Clock::now();
     uint64_t moved = 0;
+    Crew crew;
+    const int T = crew.size();
     if (!place_dry_) {
         std::atomic<size_t> next{0};
         std::vector<std::vector<uint8_t>> tmp((size_t) T, std::vector<uint8_t>(lay.max_blob));
@@ -258,11 +270,11 @@ bool ArenaExpertSource::place(const std::vector<int32_t>& rank, const std::vecto
         }
     }
     char buf[512];
-    int len =
-        std::snprintf(buf, sizeof buf,
-                      "--arena-place: %zu places timed in %.1f s on %d cores, the fast ones ~%.1f "
-                      "GB/s (the median %.1f, the 10th percentile %.1f); %zu slow",
-                      n, t_time, T, (double) fast, (double) sorted[n / 2], (double) sorted[n / 10], slow_gbs.size());
+    int len = std::snprintf(buf, sizeof buf,
+                            "--arena-place: %zu places timed in %.1f s on %d cores, the fast ones ~%.1f "
+                            "GB/s (the median %.1f, the 10th percentile %.1f); %zu slow",
+                            n, t_time, rates.cores, (double) rates.fast, (double) rates.median, (double) rates.p10,
+                            slow_gbs.size());
     if (!slow_gbs.empty())
         len += std::snprintf(buf + len, sizeof buf - (size_t) len, " (%.2f GiB, ~%.1f GB/s)",
                              (double) slow_bytes / 1073741824.0, (double) slow_gbs[slow_gbs.size() / 2]);
