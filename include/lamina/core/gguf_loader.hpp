@@ -11,6 +11,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -18,6 +19,25 @@ namespace lamina::core {
 
 /// Zero bytes after each weight on the device: a kernel's k loop may read past a short last row (zero activations)
 constexpr size_t kWeightPad = 4096;
+
+/// A matrix on the device in its GGUF blocks: n_out rows of n_in values of ggml type `type`
+struct Mat {
+    const uint8_t* d = nullptr;
+    int type = -1;
+    int n_in = 0, n_out = 0;
+};
+
+/// A routed expert's stride in an array of them: `bytes` (its blob, with whatever a path keeps after it) rounded up to
+/// whole blocks of both its matrices' types (the expert kernels step from one expert to the next by blocks) and to
+/// `align` - each path's own, since another moves the blobs
+inline size_t expert_stride(int gu_type, int d_type, size_t bytes, size_t align) {
+    auto block = [](int type) {
+        int elems = 0, b = 0;
+        return lamina::block_geometry((uint32_t) type, elems, b) && b > 0 ? (size_t) b : (size_t) 1;
+    };
+    const size_t unit = std::lcm(std::lcm(block(gu_type), block(d_type)), align);
+    return (bytes + unit - 1) / unit * unit;
+}
 
 /// A tensor's values as floats (F32 as it is, BF16 / F16 widened, Q8_0 scaled); false for another type
 bool tensor_floats(const lamina::TensorInfo& t, const uint8_t* src, std::vector<float>& h);

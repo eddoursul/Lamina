@@ -398,7 +398,7 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
     }
     if (!bad.empty()) return bad;
     // pictures: the vocabulary's token for a picture's rows (run_engine)
-    if (o.vision && m.meta().find_string("tokenizer.ggml.tokens", "<\xEF\xBD\x9Chy_image\xE2\x96\x81pad") < 0)
+    if (o.vision && m.meta().find_string("tokenizer.ggml.tokens", lamina::hy4::kImagePadToken) < 0)
         return "the model's vocabulary has no image pad token, so --vision has no cells to fill";
     return {};
 }

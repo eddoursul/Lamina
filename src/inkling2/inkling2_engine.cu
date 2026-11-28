@@ -178,11 +178,7 @@ using lamina::core::kWeightPad;   // zero bytes after each weight: a kernel may 
 static_assert(ik::kGroupTile == K::kNvfp4GemmEntries, "a chunk's grouping on the card writes nvfp4_gemm's tiles");
 static_assert(C::MAXT >= kMaxT, "the CPU's jobs hold a decode forward's rows");
 
-struct Mat {
-    const uint8_t* d = nullptr;   // device, GGUF blocks
-    int type = -1;
-    int n_in = 0, n_out = 0;
-};
+using lamina::core::Mat;
 
 struct Layer {
     int il = 0;
@@ -369,8 +365,7 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
         return false;
     }
     const Geometry& g = m.g;
-    if (const lamina::MetaValue* v = gm.meta().get("tokenizer.ggml.eos_token_id"); v && v->is_num())
-        m.eos = (int32_t) v->u;
+    m.eos = gm.meta().eos_id();
     if (const lamina::MetaValue* v = gm.meta().get(g.arch + ".context_length"); v && v->is_num() && v->u > 0)
         m.trained_ctx = (int64_t) v->u;
     {
@@ -421,11 +416,8 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
         }
         y.gl.scale_off = scaled ? (y.gl.bytes + over + 7) / 8 * 8 : 0;
         y.gl.x_il = K::native_expert_il(y.gl);   // (a decode forward's image of the MoE's input follows it)
-        int eg = 0, bg = 0, ed = 0, bd = 0;
-        lamina::block_geometry(tg->type, eg, bg);
-        lamina::block_geometry(td->type, ed, bd);
-        const size_t unit = std::lcm(std::lcm((size_t) std::max(bg, 1), (size_t) std::max(bd, 1)), (size_t) 8);
-        y.stride = ((scaled ? y.gl.scale_off + 8 : y.gl.bytes + over) + unit - 1) / unit * unit;
+        y.stride = lamina::core::expert_stride((int) tg->type, (int) td->type,
+                                               scaled ? y.gl.scale_off + 8 : y.gl.bytes + over, 8);
         experts += (uint64_t) E * y.stride + kWeightPad;
         stage_max = std::max<uint64_t>(stage_max, (uint64_t) E * y.stride);
     }

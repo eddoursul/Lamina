@@ -94,65 +94,57 @@ struct Geometry {
     double base(int64_t l) const { return swa[(size_t) l] ? rope_base_swa : rope_base; }
 };
 
+/// The vocabulary's token for a picture's cells, by its prefix (GgufFile::find_string)
+inline constexpr char kImagePadToken[] = "<\xEF\xBD\x9Chy_image\xE2\x96\x81pad";
+
 /// Fills `g` from the metadata shard; "" or the first problem.
 inline std::string read_geometry(const GgufFile& f, Geometry& g) {
     if (std::string e = check_architecture_hy4(f); !e.empty()) return e;
     g = Geometry{};
     const std::string p = "hy_v4_flash.";
-    std::string err;
-    auto num = [&](const char* k, bool need) -> const MetaValue* {
-        const MetaValue* v = f.get(p + k);
-        if (!v && need && err.empty()) err = "missing " + p + k;
-        if (v && !v->is_num() && err.empty()) err = p + k + " is not a number";
-        return v && v->is_num() ? v : nullptr;
-    };
-    auto i64 = [&](const char* k, int64_t& dst) {
-        if (const MetaValue* v = num(k, true)) dst = (int64_t) v->u;
-    };
-    auto real = [&](const char* k, double& dst) {
-        if (const MetaValue* v = num(k, true)) dst = v->num();
-    };
+    MetaNumbers M{f, p};
+    std::string& err = M.err;
     int64_t block_count = 0;
-    i64("block_count", block_count);
-    i64("nextn_predict_layers", g.n_mtp);
-    i64("embedding_length", g.n_embd);
+    M.i64("block_count", block_count);
+    M.i64("nextn_predict_layers", g.n_mtp);
+    M.i64("embedding_length", g.n_embd);
     double d = 0;
-    real("attention.layer_norm_rms_epsilon", d);
+    M.real("attention.layer_norm_rms_epsilon", d);
     g.eps = (float) d;
-    i64("attention.q_lora_rank", g.q_lora);
-    i64("attention.kv_lora_rank", g.kv_lora);
-    i64("attention.key_length_mla", g.k_head);
-    i64("attention.value_length_mla", g.v_head);
-    i64("rope.dimension_count", g.n_rot);
-    i64("attention.sliding_window", g.n_swa);
-    real("rope.freq_base", g.rope_base);
-    real("rope.freq_base_swa", g.rope_base_swa);
-    i64("attention.indexer.head_count", g.idx_heads);
-    i64("attention.indexer.key_length", g.idx_dim);
-    i64("attention.indexer.top_k", g.idx_top_k);
-    i64("attention.indexer.kpool", g.idx_pool);
-    if (const MetaValue* v = num("attention.indexer.kpool_select_tail", false)) g.idx_tail = v->u != 0;
-    i64("hyper_connection.count", g.hc);
-    real("hyper_connection.epsilon", d);
+    M.i64("attention.q_lora_rank", g.q_lora);
+    M.i64("attention.kv_lora_rank", g.kv_lora);
+    M.i64("attention.key_length_mla", g.k_head);
+    M.i64("attention.value_length_mla", g.v_head);
+    M.i64("rope.dimension_count", g.n_rot);
+    M.i64("attention.sliding_window", g.n_swa);
+    M.real("rope.freq_base", g.rope_base);
+    M.real("rope.freq_base_swa", g.rope_base_swa);
+    M.i64("attention.indexer.head_count", g.idx_heads);
+    M.i64("attention.indexer.key_length", g.idx_dim);
+    M.i64("attention.indexer.top_k", g.idx_top_k);
+    M.i64("attention.indexer.kpool", g.idx_pool);
+    if (const MetaValue* v = M.num("attention.indexer.kpool_select_tail", false)) g.idx_tail = v->u != 0;
+    M.i64("hyper_connection.count", g.hc);
+    M.real("hyper_connection.epsilon", d);
     g.hc_eps = (float) d;
-    real("hyper_connection.magnitude", d);
+    M.real("hyper_connection.magnitude", d);
     g.hc_mag = (float) d;
-    i64("leading_dense_block_count", g.n_dense);
-    i64("feed_forward_length", g.n_ff);
-    i64("expert_count", g.n_expert);
-    i64("expert_used_count", g.top_k);
-    i64("expert_feed_forward_length", g.n_ff_exp);
-    i64("expert_latent_length", g.n_latent);
-    i64("expert_shared_count", g.n_shared);
-    real("expert_weights_scale", d);
+    M.i64("leading_dense_block_count", g.n_dense);
+    M.i64("feed_forward_length", g.n_ff);
+    M.i64("expert_count", g.n_expert);
+    M.i64("expert_used_count", g.top_k);
+    M.i64("expert_feed_forward_length", g.n_ff_exp);
+    M.i64("expert_latent_length", g.n_latent);
+    M.i64("expert_shared_count", g.n_shared);
+    M.real("expert_weights_scale", d);
     g.w_scale = (float) d;
-    if (const MetaValue* v = num("expert_weights_norm", true)) g.w_norm = v->u != 0;
+    if (const MetaValue* v = M.num("expert_weights_norm", true)) g.w_norm = v->u != 0;
     int64_t gating = 0;
-    i64("expert_gating_func", gating);
-    i64("ple.ngram_size", g.ngram);
-    i64("ple.heads_per_ngram", g.heads_per_ngram);
-    i64("embedding_length_per_layer_input", g.eng_dim);
-    i64("engram.pad_token_id", g.eng_pad);
+    M.i64("expert_gating_func", gating);
+    M.i64("ple.ngram_size", g.ngram);
+    M.i64("ple.heads_per_ngram", g.heads_per_ngram);
+    M.i64("embedding_length_per_layer_input", g.eng_dim);
+    M.i64("engram.pad_token_id", g.eng_pad);
     if (!err.empty()) return err;
 
     auto ints = [&](const char* k, std::vector<uint64_t>& out) {

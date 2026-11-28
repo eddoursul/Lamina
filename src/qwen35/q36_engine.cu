@@ -953,10 +953,7 @@ struct LoraAdapter {
     uint64_t bytes = 0;   // on the GPUs
 };
 
-struct Mat {
-    const uint8_t* d = nullptr;   // device, GGUF blocks
-    int type = -1;
-    int n_in = 0, n_out = 0;
+struct Mat : lamina::core::Mat {
     const LoraMat* lora = nullptr;   // the adapters' pairs for this product (null: none)
 };
 
@@ -1028,11 +1025,7 @@ struct Model {
     }
 };
 
-constexpr size_t kMmqTail = 4096;
-size_t block_bytes(int type) {
-    int be = 0, bb = 0;
-    return lamina::block_geometry((uint32_t) type, be, bb) ? (size_t) bb : 1;
-}   // zeroed bytes after the last expert (MMQ reads a little past a matrix)
+constexpr size_t kMmqTail = 4096;   // zeroed bytes after the last expert (MMQ reads a little past a matrix)
 
 size_t row_bytes(int type, int64_t n) {
     int be = 0, bb = 0;
@@ -1519,8 +1512,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
         y.L = K::native_expert_layout((int) tg->type, (int) td->type, g.n_embd, g.n_ff);
         const size_t gsz = (size_t) g.n_ff * y.L.gu_row, dsz = (size_t) g.n_embd * y.L.d_row;
         // a stride in whole blocks of both parts' types (MMQ steps over the experts by blocks), 16-byte aligned
-        const size_t al = std::lcm(std::lcm(block_bytes(y.L.gu_type), block_bytes(y.L.d_type)), (size_t) 16);
-        y.stride = (y.L.bytes + al - 1) / al * al;
+        y.stride = lamina::core::expert_stride(y.L.gu_type, y.L.d_type, y.L.bytes, 16);
         y.src_g = gm.shard(sg).tensor_data(*tg);
         y.src_u = gm.shard(su).tensor_data(*tu);
         y.src_d = gm.shard(sd).tensor_data(*td);

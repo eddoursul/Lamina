@@ -561,6 +561,11 @@ public:
         }
         return -1;
     }
+    /// The tokenizer's end-of-text token (tokenizer.ggml.eos_token_id), -1 where the file names none
+    int32_t eos_id() const {
+        const MetaValue* v = get("tokenizer.ggml.eos_token_id");
+        return v && v->is_num() ? (int32_t) v->u : -1;
+    }
     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
 
 private:
@@ -655,6 +660,26 @@ inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
     if (blocks > (std::numeric_limits<uint64_t>::max)() / (uint64_t) bb) return 0;
     return blocks * (uint64_t) bb;
 }
+
+/// A geometry's numbers under its key prefix ("<architecture>."): the first problem kept in `err` (a key that must be
+/// there and is not, a value that is not a number), the number's target then left as it was
+struct MetaNumbers {
+    const GgufFile& f;
+    std::string prefix;
+    std::string err;
+    const MetaValue* num(const std::string& k, bool need) {
+        const MetaValue* v = f.get(prefix + k);
+        if (!v && need && err.empty()) err = "missing " + prefix + k;
+        if (v && !v->is_num() && err.empty()) err = prefix + k + " is not a number";
+        return v && v->is_num() ? v : nullptr;
+    }
+    void i64(const std::string& k, int64_t& dst, bool need = true) {
+        if (const MetaValue* v = num(k, need)) dst = (int64_t) v->u;
+    }
+    template <class T> void real(const std::string& k, T& dst, bool need = true) {
+        if (const MetaValue* v = num(k, need)) dst = (T) v->num();
+    }
+};
 
 // The shards of one model (lamina::gguf_split_paths), opened together; tensors are looked up across all of them.
 // From eddoursul/Lamina 8029fa9, with the split-key validation of #255 (gopinath87607) made a property of the

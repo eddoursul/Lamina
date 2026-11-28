@@ -109,57 +109,46 @@ inline std::string read_geometry(const GgufFile& f, Geometry& g) {
     g.arch = f.get("general.architecture")->s;
     g.mainline = g.arch == "inkling2_loop";
     const std::string p = g.arch + ".";
-    std::string err;
-    auto num = [&](const std::string& k, bool need) -> const MetaValue* {
-        const MetaValue* v = f.get(p + k);
-        if (!v && need && err.empty()) err = "missing " + p + k;
-        if (v && !v->is_num() && err.empty()) err = p + k + " is not a number";
-        return v && v->is_num() ? v : nullptr;
-    };
-    auto i64 = [&](const std::string& k, int64_t& dst, bool need = true) {
-        if (const MetaValue* v = num(k, need)) dst = (int64_t) v->u;
-    };
-    auto real = [&](const std::string& k, float& dst, bool need = true) {
-        if (const MetaValue* v = num(k, need)) dst = (float) v->num();
-    };
+    MetaNumbers M{f, p};
+    std::string& err = M.err;
     int64_t block_count = 0, key = 0, value = 0;
-    i64("block_count", block_count);
-    i64("embedding_length", g.n_embd);
-    i64("vocab_size", g.n_vocab_padded);
-    i64("vocab_size_unpadded", g.n_vocab);
-    real("attention.layer_norm_rms_epsilon", g.eps);
-    i64("attention.key_length", key);
-    i64("attention.value_length", value);
-    i64("attention.sliding_window", g.n_swa);
-    i64("attention.relative_length", g.n_rel);
-    i64("attention.relative_extent", g.rel_extent);
-    real("attention.qk_clip", g.qk_clip);
-    real("attention.relative_clip", g.rel_clip);
-    i64("attention.log_scale_floor", g.log_floor);
-    real("attention.log_scale_alpha", g.log_alpha);
-    i64("shortconv.l_cache", g.n_conv);
-    i64("attn_res.block_size", g.res_block);
-    i64("expert_count", g.n_expert);
-    i64("expert_used_count", g.top_k);
-    i64("expert_feed_forward_length", g.n_ff);
-    real("expert_weights_scale", g.w_scale, false);
-    real("activation.situ_beta", g.situ_beta);
-    real("activation.situ_linear_beta", g.situ_lbeta);
-    real("final_logit_softcapping", g.softcap, false);
+    M.i64("block_count", block_count);
+    M.i64("embedding_length", g.n_embd);
+    M.i64("vocab_size", g.n_vocab_padded);
+    M.i64("vocab_size_unpadded", g.n_vocab);
+    M.real("attention.layer_norm_rms_epsilon", g.eps);
+    M.i64("attention.key_length", key);
+    M.i64("attention.value_length", value);
+    M.i64("attention.sliding_window", g.n_swa);
+    M.i64("attention.relative_length", g.n_rel);
+    M.i64("attention.relative_extent", g.rel_extent);
+    M.real("attention.qk_clip", g.qk_clip);
+    M.real("attention.relative_clip", g.rel_clip);
+    M.i64("attention.log_scale_floor", g.log_floor);
+    M.real("attention.log_scale_alpha", g.log_alpha);
+    M.i64("shortconv.l_cache", g.n_conv);
+    M.i64("attn_res.block_size", g.res_block);
+    M.i64("expert_count", g.n_expert);
+    M.i64("expert_used_count", g.top_k);
+    M.i64("expert_feed_forward_length", g.n_ff);
+    M.real("expert_weights_scale", g.w_scale, false);
+    M.real("activation.situ_beta", g.situ_beta);
+    M.real("activation.situ_linear_beta", g.situ_lbeta);
+    M.real("final_logit_softcapping", g.softcap, false);
     // the loop, by the layout's keys: mainline's are required, an unsloth file without num_loops has none
     if (g.mainline) {
-        i64("loop.count", g.n_pass);
-        i64("loop.start", g.loop_start);
-        i64("loop.end", g.loop_end);
-        i64("loop.gate_rank", g.gate_rank);
-        if (const MetaValue* v = num("loop.varying", false); v && v->u != 0 && err.empty())
+        M.i64("loop.count", g.n_pass);
+        M.i64("loop.start", g.loop_start);
+        M.i64("loop.end", g.loop_end);
+        M.i64("loop.gate_rank", g.gate_rank);
+        if (const MetaValue* v = M.num("loop.varying", false); v && v->u != 0 && err.empty())
             err = p + "loop.varying: a model of a varying number of passes, which this engine does not run";
     } else if (f.get(p + "num_loops")) {
-        i64("num_loops", g.n_pass);
+        M.i64("num_loops", g.n_pass);
         if (g.n_pass > 1) {
-            i64("loop.core_start", g.loop_start);
-            i64("loop.core_end", g.loop_end);
-            i64("loop.gate_rank", g.gate_rank);
+            M.i64("loop.core_start", g.loop_start);
+            M.i64("loop.core_end", g.loop_end);
+            M.i64("loop.gate_rank", g.gate_rank);
         }
     }
     if (!err.empty()) return err;

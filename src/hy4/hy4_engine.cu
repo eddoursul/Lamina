@@ -103,11 +103,7 @@ constexpr float kEngramEps = 1.1920929e-07f;   // the reference's unset RMSNorm 
 using lamina::core::kWeightPad;                // zero bytes after each dense weight
 
 // ------------------------------------------------------------------------------------------------ the model
-struct Mat {
-    const uint8_t* d = nullptr;   // device, GGUF blocks
-    int type = -1;
-    int n_in = 0, n_out = 0;
-};
+using lamina::core::Mat;
 
 /// A GPU's slots of one MoE layer
 struct SlotSet {
@@ -263,29 +259,43 @@ void bf16_rows_q8_0(const uint8_t* bf16, uint8_t* dst, int64_t rows, int64_t col
     lamina::kernels::cpu::quantize_q8_0_rows(x.data(), rows, cols, dst);
 }
 
+/// An HY4P profile's shares: each MoE layer's (n_dense .. n_layers - 1) for its experts, as the file has them; false
+/// where the file is missing, is of another model's shape or ends short
+bool read_hy4p(const std::string& path, int64_t n_layers, int64_t n_dense, int64_t n_expert,
+               std::vector<std::vector<float>>& shares) {
+    shares.clear();
+    if (path.empty()) return false;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    int32_t hdr[3] = {};
+    bool ok = std::fread(hdr, 4, 3, f) == 3 && hdr[0] == 0x50345948 && hdr[1] == (int32_t) n_layers &&
+              hdr[2] == (int32_t) n_expert;
+    for (int64_t l = n_dense; ok && l < n_layers; ++l) {
+        std::vector<float> sh((size_t) n_expert);
+        ok = std::fread(sh.data(), 4, sh.size(), f) == sh.size();
+        shares.push_back(std::move(sh));
+    }
+    std::fclose(f);
+    if (!ok) shares.clear();
+    return ok;
+}
+
 /// The start profile's order of each MoE layer's experts (the learned one first, as load_profile takes them): the most
 /// used first; empty when there is none of this model's shape
 std::vector<std::vector<int32_t>> profile_order(const std::vector<std::string>& paths, int64_t n_layers,
                                                 int64_t n_dense, int64_t n_expert) {
+    std::vector<std::vector<float>> shares;
     for (const std::string& path : paths) {
-        if (path.empty()) continue;
-        FILE* f = std::fopen(path.c_str(), "rb");
-        if (!f) continue;
-        int32_t hdr[3] = {};
-        bool ok = std::fread(hdr, 4, 3, f) == 3 && hdr[0] == 0x50345948 && hdr[1] == (int32_t) n_layers &&
-                  hdr[2] == (int32_t) n_expert;
+        if (!read_hy4p(path, n_layers, n_dense, n_expert, shares)) continue;
         std::vector<std::vector<int32_t>> out;
-        std::vector<float> sh((size_t) n_expert);
-        for (int64_t l = n_dense; ok && l < n_layers; ++l) {
-            ok = std::fread(sh.data(), 4, sh.size(), f) == sh.size();
+        for (const std::vector<float>& sh : shares) {
             std::vector<int32_t> order((size_t) n_expert);
             for (int64_t e = 0; e < n_expert; ++e) order[(size_t) e] = (int32_t) e;
             std::stable_sort(order.begin(), order.end(),
                              [&](int32_t a, int32_t b) { return sh[(size_t) a] > sh[(size_t) b]; });
             out.push_back(std::move(order));
         }
-        std::fclose(f);
-        if (ok) return out;
+        return out;
     }
     return {};
 }
@@ -306,9 +316,8 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
         err = e;
         return false;
     }
-    if (const lamina::MetaValue* v = gm.meta().get("tokenizer.ggml.eos_token_id"); v && v->is_num())
-        m.eos = (int32_t) v->u;
-    m.image_pad = (int32_t) gm.meta().find_string("tokenizer.ggml.tokens", "<\xEF\xBD\x9Chy_image\xE2\x96\x81pad");
+    m.eos = gm.meta().eos_id();
+    m.image_pad = (int32_t) gm.meta().find_string("tokenizer.ggml.tokens", lamina::hy4::kImagePadToken);
     m.video_pad = (int32_t) gm.meta().find_string("tokenizer.ggml.tokens", "<\xEF\xBD\x9Chy_video\xE2\x96\x81pad");
     m.turn_start = (int32_t) gm.meta().find_string("tokenizer.ggml.tokens", "<\xEF\xBD\x9Chy_start");
     m.turn_middle = (int32_t) gm.meta().find_string("tokenizer.ggml.tokens", "<\xEF\xBD\x9Chy_middle");
@@ -467,13 +476,7 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
         y.fmt.swiglu_limit = g.swiglu_limit[(size_t) y.il];
         s.gsz = lamina::tensor_payload_bytes(*tg) / (size_t) g.n_expert;
         s.dsz = lamina::tensor_payload_bytes(*td) / (size_t) g.n_expert;
-        {   // whole blocks of both types (MMQ reads expert e at e * stride), 64-byte aligned
-            int be = 0, bg = 0, bd = 0;
-            lamina::block_geometry((uint32_t) gt, be, bg);
-            lamina::block_geometry((uint32_t) dt, be, bd);
-            const size_t unit = std::lcm(std::lcm((size_t) 64, (size_t) bg), (size_t) bd);
-            y.stride = (y.fmt.bytes + unit - 1) / unit * unit;
-        }
+        y.stride = lamina::core::expert_stride(gt, dt, y.fmt.bytes, 64);   // (MMQ reads expert e at e * stride)
         total += y.stride * (size_t) g.n_expert;
         src.push_back(s);
     }
@@ -3798,24 +3801,20 @@ struct Engine {
     void load_profile() {
         const auto& g = m->g;
         auto read = [&](const std::string& path) {
-            if (path.empty()) return false;
-            FILE* f = std::fopen(path.c_str(), "rb");
-            if (!f) return false;
-            int32_t hdr[3] = {};
-            bool ok = std::fread(hdr, 4, 3, f) == 3 && hdr[0] == 0x50345948 && hdr[1] == (int32_t) g.n_layers &&
-                      hdr[2] == (int32_t) g.n_expert;
+            std::vector<std::vector<float>> shares;   // (the MoE layers': the trunk's dense ones come first)
+            if (!read_hy4p(path, g.n_layers, g.n_dense, g.n_expert, shares)) {
+                for (Layer& l : m->layers) l.start.clear();
+                return false;
+            }
+            size_t i = 0;
             for (Layer& l : m->layers) {
-                if (l.dense || !ok) continue;
-                l.start.assign((size_t) g.n_expert, 0.f);
-                ok = std::fread(l.start.data(), 4, l.start.size(), f) == l.start.size();
+                if (l.dense) continue;
+                l.start = std::move(shares[i++]);
                 double sum = 0;
                 for (const float v : l.start) sum += v > 0 ? v : 0;
                 for (float& v : l.start) v = sum > 0 && v > 0 ? (float) (v / sum) : 0.f;
             }
-            std::fclose(f);
-            if (!ok)
-                for (Layer& l : m->layers) l.start.clear();
-            return ok;
+            return true;
         };
         if (read(save_path)) profile_from = save_path;
         else if (read(profile_path)) profile_from = profile_path;
