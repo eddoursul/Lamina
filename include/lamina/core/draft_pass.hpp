@@ -24,11 +24,16 @@
 //
 // The constants: fitted per chain step on dumped rounds of the distilled draft layer (mtp/rt-distilled) under two
 // model files (IQ3_S and UD-Q4_K_XL: one set serves both), at top_p 0.95 and top_k 20 over temperatures 0.3-1.5.
-// Another draft layer wants its own.
+// Another draft layer wants its own: the functions take a table of them, on the host and in a kernel alike.
 #pragma once
 
-#include <algorithm>
 #include <cmath>
+
+#if defined(__CUDACC__)
+#define LAMINA_DRAFT_PASS_HD __host__ __device__
+#else
+#define LAMINA_DRAFT_PASS_HD
+#endif
 
 namespace lamina::core {
 
@@ -47,30 +52,39 @@ inline constexpr DraftPassStep kDraftPass[3] = {
 };
 
 namespace draft_pass_detail {
-inline float logit(float x) {
-    x = std::clamp(x, 1e-6f, 1.0f - 1e-6f);
-    return std::log(x) - std::log1p(-x);
+LAMINA_DRAFT_PASS_HD inline float clamp(float x, float lo, float hi) { return x < lo ? lo : hi < x ? hi : x; }
+LAMINA_DRAFT_PASS_HD inline float logit(float x) {
+    x = clamp(x, 1e-6f, 1.0f - 1e-6f);
+    return logf(x) - log1pf(-x);
 }
-inline float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
-/// The chance's two factors at probability q: the same token, and the interval's edge and spread.
-inline void terms(int step, float q, float temperature, float& same, float& edge, float& spread) {
-    const DraftPassStep& k = kDraftPass[std::clamp(step, 0, 2)];
+LAMINA_DRAFT_PASS_HD inline float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+/// The chance's two factors at probability q under `table`'s constants: the same token, and the interval's edge and
+/// spread.
+LAMINA_DRAFT_PASS_HD inline void terms(const DraftPassStep* table, int step, float q, float temperature, float& same,
+                                       float& edge, float& spread) {
+    const DraftPassStep& k = table[step < 0 ? 0 : step > 2 ? 2 : step];
     // (below the fitted temperatures the interval's edge runs away from every number, as it should: toward 0 the
     // chance is the same token's alone)
-    const float it = 1.0f / std::clamp(temperature, 0.05f, 2.0f);
+    const float it = 1.0f / clamp(temperature, 0.05f, 2.0f);
     const float lq = logit(q);
     same = sigmoid(k.c + k.d * lq);
     edge = k.a0 + k.a1 * it + (k.b0 + k.b1 * it) * lq;
-    spread = std::exp(k.w0 - k.w1 * std::log(it));
+    spread = expf(k.w0 - k.w1 * logf(it));
 }
 }   // namespace draft_pass_detail
 
-/// The chance that chain step `step`'s draft (0-based), of probability `q` under the draft layer, is the token a
-/// request sampling at `temperature` draws with the number `u` in [0, 1).
-inline float draft_pass_chance(int step, float q, float u, float temperature) {
+/// The chance that chain step `step`'s draft (0-based), of probability `q` under a draft layer whose constants are
+/// `table` (a step's each, the third's for later steps), is the token a request sampling at `temperature` draws with
+/// the number `u` in [0, 1).
+LAMINA_DRAFT_PASS_HD inline float draft_pass_chance(const DraftPassStep* table, int step, float q, float u,
+                                                    float temperature) {
     float same, edge, spread;
-    draft_pass_detail::terms(step, q, temperature, same, edge, spread);
+    draft_pass_detail::terms(table, step, q, temperature, same, edge, spread);
     return same * draft_pass_detail::sigmoid((edge - draft_pass_detail::logit(u)) / spread);
+}
+/// ... the distilled draft layer's (kDraftPass)
+inline float draft_pass_chance(int step, float q, float u, float temperature) {
+    return draft_pass_chance(kDraftPass, step, q, u, temperature);
 }
 
 /// The floor `min_p` (a probability under the draft layer) as a chance: what a draft of that probability has under
@@ -79,7 +93,7 @@ inline float draft_pass_floor(int step, float min_p, float temperature) {
     if (!(min_p > 0.0f)) return 0.0f;
     if (min_p > 1.0f) return 2.0f;
     float same, edge, spread;
-    draft_pass_detail::terms(step, min_p, temperature, same, edge, spread);
+    draft_pass_detail::terms(kDraftPass, step, min_p, temperature, same, edge, spread);
     constexpr int kPoints = 64;   // the midpoint rule over u: the integrand is smooth and bounded
     float sum = 0.0f;
     for (int i = 0; i < kPoints; ++i)
