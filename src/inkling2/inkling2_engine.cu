@@ -8196,12 +8196,8 @@ struct Serve {
         print_cache();
         lamina::program::print_done(
             {produced, ids.size(), prompt_ms, decode_ms, finish, dr.kept, dr.offered, reuse, 0, 0, (long long) fresh});
-        std::fprintf(stderr,
-                     "lamina serve: %zu prompt tokens (%zu reused) in %.1f ms (%.1f tok/s), %lld generated in %.1f "
-                     "ms (%.2f tok/s), %s%s%s; MiB of VRAM free: %s\n",
-                     ids.size(), reuse, prompt_ms, prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, produced,
-                     decode_ms, decode_ms > 0 ? 1000.0 * (double) produced / decode_ms : 0.0, finish,
-                     dr.summary().c_str(), E.ram_summary().c_str(), E.vram_free().c_str());
+        lamina::program::print_request_line(ids.size(), reuse, prompt_ms, produced, decode_ms, finish,
+                                            dr.summary() + E.ram_summary() + "; MiB of VRAM free: " + E.vram_free());
         if (cache) {
             std::fprintf(stderr, "lamina serve: prompt cache: %s\n", cache->summary().c_str());
             cache->spare();

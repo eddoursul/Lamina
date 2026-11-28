@@ -311,6 +311,16 @@ void print_done(const DoneLine& d) {
                 d.prompt_ms, d.decode_ms, d.finish, d.accepted, d.offered, d.reused, d.hits, d.lookups, d.read);
 }
 
+void print_request_line(size_t prompt, size_t reused, double prompt_ms, long long generated, double gen_ms,
+                        const char* finish, const std::string& tail) {
+    const double read = (double) (prompt - std::min(prompt, reused));
+    std::fprintf(stderr,
+                 "lamina serve: %zu prompt tokens (%zu reused) in %.1f ms (%.1f tok/s), %lld generated in %.1f ms "
+                 "(%.2f tok/s), %s%s\n",
+                 prompt, reused, prompt_ms, prompt_ms > 0 ? 1000.0 * read / prompt_ms : 0.0, generated, gen_ms,
+                 gen_ms > 0 ? 1000.0 * (double) generated / gen_ms : 0.0, finish, tail.c_str());
+}
+
 std::string picture_cells(const std::string& path, const std::vector<int32_t>& ids, const std::vector<int32_t>& pads,
                           int64_t n_embd, const std::vector<uint64_t>& keys, ImageCells& r) {
     std::vector<VisionImage> imgs;

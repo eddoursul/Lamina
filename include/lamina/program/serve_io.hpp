@@ -181,6 +181,11 @@ struct DoneLine {
     long long hits = 0, lookups = 0, read = 0;
 };
 void print_done(const DoneLine& d);
+/// A request's line on stderr, the one the tools that follow a server's log read: "lamina serve: N prompt tokens (R
+/// reused) in X ms (S tok/s), G generated in Z ms (W tok/s), <finish><tail>" - the prompt's rate over the tokens read
+/// (N - R); `tail` the path's own facts, each after ", " or "; "
+void print_request_line(size_t prompt, size_t reused, double prompt_ms, long long generated, double gen_ms,
+                        const char* finish, const std::string& tail);
 
 /// Reads the image encoder's file (read_vision_records) and lays the pictures over the prompt's runs of a pad (`pads`:
 /// a picture's, a video group's), a record a run, a row a cell, the ids as they are; `keys`: the server's for each

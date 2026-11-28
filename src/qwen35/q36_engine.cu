@@ -5767,14 +5767,10 @@ struct Serve {
         print_cache();
         lamina::program::print_done(
             {produced, ids.size(), prompt_ms, decode_ms, finish, accepted, offered, reuse, 0, 0, (long long) fresh});
-        std::fprintf(stderr,
-                     "lamina serve: session %d: prompt %zu tokens = %zu reused + %lld read in %.0f ms (%.1f tok/s), "
-                     "%lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %lld windows looked up "
-                     "(%s)\n",
-                     s, ids.size(), reuse, (long long) fresh, prompt_ms,
-                     prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, produced, decode_ms,
-                     decode_ms > 0 ? 1000.0 * (double) produced / decode_ms : 0.0, accepted, offered,
-                     (long long) (E.looked - looked0), finish);
+        lamina::program::print_request_line(ids.size(), reuse, prompt_ms, produced, decode_ms, finish,
+                                            "; session " + std::to_string(s) + ", drafts accepted " +
+                                                std::to_string(accepted) + " of " + std::to_string(offered) + ", " +
+                                                std::to_string(E.looked - looked0) + " windows looked up");
         if (cache) std::fprintf(stderr, "lamina serve: prompt cache: %s\n", cache->summary().c_str());
         cache_idle();
     }

@@ -5038,12 +5038,8 @@ int lamina::program::run_paths(int argc, char** argv) {
                         prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
                         (long long) reuse, (long long) (hits1 - hits0), (long long) (look1 - look0));
             clocks.release_after(o.clocks_hold);
-            const int64_t fresh = n - reuse;
-            std::fprintf(stderr,
-                         "lamina serve: %lld prompt tokens (%lld cached) in %.0f ms (%.1f tok/s), %lld generated "
-                         "in %.0f ms (%.1f tok/s)\n",
-                         (long long) n, (long long) reuse, prompt_ms, prompt_ms > 0 ? 1000.0 * fresh / prompt_ms : 0.0,
-                         (long long) produced_n, decode_ms, decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0);
+            lamina::program::print_request_line((size_t) n, (size_t) reuse, prompt_ms, (long long) produced_n,
+                                                decode_ms, finish, "");
             if (pcache.enabled()) std::fprintf(stderr, "lamina serve: prompt cache: %s\n", pcache.summary().c_str());
             pcache.spare();   // (the next run's checkpoint buffers, pinned, after the answer)
             check_stack_limit(o.main_gpu, o.main_gpu);

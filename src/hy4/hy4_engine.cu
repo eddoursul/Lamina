@@ -5525,13 +5525,9 @@ struct Serve {
                      "lamina: expert copies: %d planned at the answer's start, %lld landed during it, %d planned "
                      "after it; MiB of VRAM free: %s\n",
                      moved_at_start, landed, queued, E.vram_free().c_str());
-        std::fprintf(stderr,
-                     "lamina: %zu prompt tokens (%zu reused) in %.1f ms, %lld generated in %.1f ms (%.2f tok/s), "
-                     "%s%s\n",
-                     ids.size(), reuse, prompt_ms, produced, decode_ms,
-                     decode_ms > 0 ? 1000.0 * (double) produced / decode_ms : 0.0, finish,
-                     offered > 0 ? (", drafts " + std::to_string(kept) + " of " + std::to_string(offered)).c_str()
-                                 : "");
+        lamina::program::print_request_line(
+            ids.size(), reuse, prompt_ms, produced, decode_ms, finish,
+            offered > 0 ? ", drafts " + std::to_string(kept) + " of " + std::to_string(offered) : std::string());
     }
 
     int run() {
