@@ -2,8 +2,11 @@
 // places a stride apart, past the OS file cache or through it, on several threads.
 #pragma once
 
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -29,5 +32,38 @@ struct SliceRun {
 bool read_slices(const std::vector<SliceRun>& runs, int threads, bool uncached, uint64_t piece,
                  const std::function<uint8_t*(int)>& base, std::string& err, double* seconds = nullptr,
                  const std::function<void(int)>& done = nullptr);
+
+/// The groups' places made in order on a thread of their own while the reads go on: the maker says how many it has
+/// made (made) and that it stopped (stop: no more will come); base(group) waits for its group's (wait).  What `made`
+/// published before is seen by the thread that `wait` lets through.
+class MadeGate {
+public:
+    void made(size_t n) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            made_ = n;
+        }
+        cv_.notify_all();
+    }
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stopped_ = true;
+        }
+        cv_.notify_all();
+    }
+    /// Until group i's places exist (true) or the maker stopped short of them (false).
+    bool wait(size_t i) {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&] { return made_ > i || stopped_; });
+        return made_ > i;
+    }
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    size_t made_ = 0;
+    bool stopped_ = false;
+};
 
 }   // namespace lamina::platform

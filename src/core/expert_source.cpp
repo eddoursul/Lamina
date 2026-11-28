@@ -17,13 +17,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
-#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -672,20 +670,12 @@ bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, st
     };
     // A layer is read as soon as its block exists: the blocks are allocated on a thread of their own (all of them
     // first, 48 cudaHostAlloc blocks of 1-1.5 GiB, delayed the reads by 3.5 s on IQ3_S, 6 on UD-Q4_K_XL)
-    std::mutex placed_mu;
-    std::condition_variable placed_cv;
-    int64_t n_placed = 0;
+    lamina::platform::MadeGate placed_gate;
     std::thread placer;
     if (!anon) {
         layer_base_.assign((size_t) n_layers, nullptr);
         layer_dev_.assign((size_t) n_layers, nullptr);
-        auto publish = [&](int64_t n) {
-            {
-                std::lock_guard<std::mutex> lk(placed_mu);
-                n_placed = n;
-            }
-            placed_cv.notify_all();
-        };
+        auto publish = [&](int64_t n) { placed_gate.made((size_t) n); };
         int dev0 = 0;
         (void) cudaGetDevice(&dev0);
         placer = std::thread([&, dev0] {
@@ -693,11 +683,7 @@ bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, st
             place_layers(publish);
         });
     }
-    auto layer_ready = [&](int64_t l) {
-        std::unique_lock<std::mutex> lk(placed_mu);
-        placed_cv.wait(lk, [&] { return n_placed > l; });
-        return !reserve_failed;
-    };
+    auto layer_ready = [&](int64_t l) { return placed_gate.wait((size_t) l) && !reserve_failed; };
     if (const char* v = std::getenv("LAMINA_LOAD_THREADS"); v != nullptr && std::atoi(v) > 0) threads = std::atoi(v);
     // the anonymous arena: each layer page-locked by the thread that read it, as soon as it is in place (the
     // registrations overlap the other layers' reads, and the pages are not left to the swap meanwhile)

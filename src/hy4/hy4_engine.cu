@@ -524,10 +524,7 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
         s.y->blob.assign((size_t) g.n_expert, nullptr);
         s.y->blob_pinned.assign((size_t) g.n_expert, 0);
     }
-    std::mutex mu;
-    std::condition_variable cv;
-    size_t made = 0;
-    bool alloc_end = false;
+    lamina::platform::MadeGate blocks;   // the blocks made so far, which the read's base(i) waits for
     double alloc_s = 0;
     int dev = 0;
     CK(cudaGetDevice(&dev));
@@ -575,27 +572,19 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
                     y.blob_pinned[(size_t) e] = h ? (char) hot_pinned : (char) cold_pinned;
                 }
             }
-            std::lock_guard<std::mutex> lk(mu);
             bases[i] = ok ? y.blob[0] : nullptr;
             pinned_at[i] = cold_pinned && (n_hot == 0 || hot_pinned);
-            made = i + 1;
+            if (ok && i + 1 == src.size()) m.pinned = pinned;
+            blocks.made(i + 1);
             if (!ok) break;
-            if (i + 1 == src.size()) m.pinned = pinned;
-            cv.notify_all();
         }
-        std::lock_guard<std::mutex> lk(mu);
-        alloc_end = true;
         alloc_s = ms_since(ta) / 1000.0;
-        cv.notify_all();
+        blocks.stop();
     };
     std::thread alloc;
     if (serial) make_blocks();
     else alloc = std::thread(make_blocks);
-    auto base = [&](int i) -> uint8_t* {
-        std::unique_lock<std::mutex> lk(mu);
-        cv.wait(lk, [&] { return made > (size_t) i || alloc_end; });
-        return made > (size_t) i ? bases[(size_t) i] : nullptr;
-    };
+    auto base = [&](int i) -> uint8_t* { return blocks.wait((size_t) i) ? bases[(size_t) i] : nullptr; };
     std::vector<lamina::platform::SliceRun> runs;
     uint64_t read_bytes = 0;
     for (size_t i = 0; i < src.size(); ++i) {
