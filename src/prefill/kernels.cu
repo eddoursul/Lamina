@@ -1,5 +1,6 @@
 // src/prefill/kernels.cu - see include/lamina/prefill/kernels.hpp.
 #include "lamina/kernels/bf16_bits.hpp"
+#include "lamina/kernels/gdn_norm.cuh"
 #include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -309,11 +310,8 @@ __global__ void __launch_bounds__(S) gdn_norm_kernel(float* __restrict__ y, cons
     __shared__ float wsum[S / 32];
     const size_t i = ((size_t) blockIdx.y * HV + blockIdx.x) * S + threadIdx.x;
     const float oc = y[i];
-    const float sp = warp_sum(oc * oc);
-    if ((threadIdx.x & 31) == 0) wsum[threadIdx.x >> 5] = sp;
-    __syncthreads();
-    const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-    const float v = oc * rsqrtf(ss / (float) S + eps) * gamma[threadIdx.x] * sigm(z[i]);
+    const float v = lamina::kernels::gdn_gated_norm<false>(oc, lamina::kernels::block128_sum(oc * oc, wsum), eps,
+                                                           gamma[threadIdx.x], z[i]);
     if constexpr (Y32) y[i] = v;
     y16[i] = hf(v);
 }

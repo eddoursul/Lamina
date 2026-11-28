@@ -3,6 +3,7 @@
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "hit_plan.cuh"
+#include "lamina/kernels/gdn_norm.cuh"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -194,14 +195,8 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
     if (t >= (n_keep ? *n_keep : T)) return;
     const int value_dim = S * h_v;
     const float oc = y[(size_t) t * value_dim + head * S + col];
-    float sq_part = oc * oc;
-    for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
-    if ((col & 31) == 0) wsum[col >> 5] = sq_part;
-    __syncthreads();
-    const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-    const float scale = rsqrtf(ss / (float) S + eps);
-    const float zz = z[(size_t) t * value_dim + head * S + col];
-    y[(size_t) t * value_dim + head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+    y[(size_t) t * value_dim + head * S + col] = gdn_gated_norm<false>(oc, block128_sum(oc * oc, wsum), eps, gamma[col],
+                                                                       z[(size_t) t * value_dim + head * S + col]);
 }
 
 __global__ void embedding_gather_dev_kernel(const uint8_t* __restrict__ codes, const float* __restrict__ scales,

@@ -28,6 +28,18 @@ void fused_gdn_conv_l2(float* history, const float* qkv, const float* conv_w, fl
 void fused_gdn_ab(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, void* stream);
 
+/// The step and its norm for T tokens in one launch, a block a V head, its state rows in registers across the tokens:
+/// token t's q, k and v at q / k / v + t * stride (h_k, h_k and h_v heads of 128), its gate and beta at t * h_v + head,
+/// its z and y at t * h_v * 128.  y null: the state alone (a commit's replay); write false: the state not written back
+/// (a verify window's).  `silu`: the output gate SiLU(z) (the qwen35 path's models), else sigmoid(z).  With state_tab,
+/// `groups` groups of rows each on its own state, state_tab[slot_rows[g]], from row grow0[g] (else g), gcnt[g] of them
+/// (else T).  Each token's arithmetic is the one-token step's below.
+void fused_gdn_seq(float* state, const float* q, const float* k, const float* v, int64_t stride, const float* gate,
+                   const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int T,
+                   bool write, bool silu, void* stream, int groups = 1, float* const* state_tab = nullptr,
+                   const int32_t* slot_rows = nullptr, const int32_t* grow0 = nullptr, const int32_t* gcnt = nullptr);
+
+/// One token: fused_gdn_seq at T = 1, the state written, the sigmoid gate.
 void fused_gdn_step_norm(float* state, const float* q, const float* k, const float* v, const float* gate,
                          const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
                          void* stream);

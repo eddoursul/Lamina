@@ -32,6 +32,7 @@
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/fused_gdn.hpp"
+#include "lamina/kernels/gdn_norm.cuh"
 #include "lamina/kernels/gemm.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
@@ -765,81 +766,6 @@ __global__ void __launch_bounds__(128) k_conv_hist(const float* hist, const floa
     }
 }
 
-/// The gated delta rule + SiLU-gated norm for T tokens in ONE launch (the prompt): fused_gdn_step_norm's kernel
-/// (block = one V head, 128 columns x 4 row groups, state [row][head][col]) with its 32 state rows per thread kept in
-/// registers across the tokens.  h (T, C) = q | k | v, gate / beta (T, HV), z / y (T, ZV).
-__global__ void __launch_bounds__(512) k_gdn_seq(float* state, const float* h, int C, const float* gate,
-                                                 const float* beta, const float* z, const float* gamma, float eps,
-                                                 float* y, int h_k, int h_v, int T, bool write,
-                                                 float* const* state_tab = nullptr, const int32_t* slot_rows = nullptr,
-                                                 const int32_t* grow0 = nullptr, const int32_t* gcnt = nullptr) {
-    constexpr int S = 128, RG = 4, RPG = 32;
-    if (state_tab) {   // batch rows, grid y = group (see k_conv_seq)
-        const int g = blockIdx.y, r = grow0 ? grow0[g] : g;
-        state = state_tab[slot_rows[g]];
-        if (gcnt) T = gcnt[g];
-        h += (size_t) r * C;
-        gate += (size_t) r * h_v;
-        beta += (size_t) r * h_v;
-        z += (size_t) r * h_v * S;
-        if (y) y += (size_t) r * h_v * S;
-    }
-    __shared__ float sk[S], sq[S];
-    __shared__ float red_kv[RG][S];
-    __shared__ float red_o[RG][S];
-    __shared__ float wsum[S * RG / 32];
-    const int head = blockIdx.x, col = threadIdx.x, rg = threadIdx.y, tid = rg * S + col;
-    const int qh = head % h_k;
-    const int ZV = h_v * S;
-    float s[RPG];
-    float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
-    const size_t row_stride = (size_t) h_v * S;
-#pragma unroll
-    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
-    for (int t = 0; t < T; ++t) {
-        const float* ht = h + (size_t) t * C;
-        if (tid < S) {
-            sk[tid] = ht[h_k * S + qh * S + tid];
-            sq[tid] = ht[qh * S + tid];
-        }
-        __syncthreads();
-        const float g = __expf(gate[(size_t) t * h_v + head]);
-        float kv = 0.0f;
-#pragma unroll
-        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
-        red_kv[rg][col] = kv;
-        __syncthreads();
-        const float kv_col = red_kv[0][col] + red_kv[1][col] + red_kv[2][col] + red_kv[3][col];
-        const float delta = (ht[2 * h_k * S + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
-        float o = 0.0f;
-#pragma unroll
-        for (int r = 0; r < RPG; ++r) {
-            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
-            o = fmaf(s[r], sq[rg * RPG + r], o);
-        }
-        red_o[rg][col] = o;
-        __syncthreads();
-        float oc = 0.0f, sq_part = 0.0f;
-        if (rg == 0) {
-            oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col]) * rsqrtf((float) S);
-            sq_part = oc * oc;
-        }
-        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
-        if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
-        __syncthreads();
-        if (rg == 0 && y != nullptr) {   // (the commit runs without outputs)
-            const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-            const float scale = rsqrtf(ss / (float) S + eps);
-            const float zz = z[(size_t) t * ZV + head * S + col];
-            y[(size_t) t * ZV + head * S + col] = oc * scale * gamma[col] * (zz / (1.0f + __expf(-zz)));
-        }
-        __syncthreads();   // sk / sq / the reductions are rewritten by the next token
-    }
-    if (!write) return;   // a verify window: the state is commit()'s to write
-#pragma unroll
-    for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
-}
-
 /// The prompt's gated delta rule with more parallelism: a state column's update needs only that column (kv, delta and
 /// the output o all reduce over the rows), so a V head splits into kGdnColGroups blocks of 128 / kGdnColGroups columns,
 /// each with 16 row groups of 8 rows (512 threads, 8 state values per thread in registers).  Writes the raw outputs
@@ -924,9 +850,7 @@ __global__ void __launch_bounds__(128) k_gdn_norm(const float* o_raw, const floa
     __shared__ float part[4];
     const size_t i = ((size_t) blockIdx.y * h_v + blockIdx.x) * 128 + threadIdx.x;
     const float oc = o_raw[i];
-    const float scale = rsqrtf(block128_sum(oc * oc, part) / 128.0f + eps);
-    const float zz = z[i];
-    y[i] = oc * scale * gamma[threadIdx.x] * (zz / (1.0f + __expf(-zz)));
+    y[i] = lamina::kernels::gdn_gated_norm<true>(oc, block128_sum(oc * oc, part), eps, gamma[threadIdx.x], z[i]);
 }
 
 // ------------------------------------------------------------------------------------------------ the model
@@ -2856,9 +2780,9 @@ struct Engine {
                 k_conv_seq<<<dim3(C / 128, rows_G), 128, 0, st>>>(nullptr, qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, 1,
                                                                   !verify, d_conv_tab + li * n_sess, d_gslot, d_grow0,
                                                                   d_gcnt);
-                k_gdn_seq<<<dim3(HV, rows_G), dim3(128, 4), 0, st>>>(nullptr, hc_b, C, al_b, be_b, z, L.ssm_norm,
-                                                                     m->eps, gdn_y, HK, HV, 1, !verify,
-                                                                     d_S_tab + li * n_sess, d_gslot, d_grow0, d_gcnt);
+                lamina::kernels::fused_gdn_seq(nullptr, hc_b, hc_b + (size_t) HK * 128, hc_b + (size_t) 2 * HK * 128, C,
+                                               al_b, be_b, z, L.ssm_norm, m->eps, gdn_y, HK, HV, 1, !verify, true, st,
+                                               rows_G, d_S_tab + li * n_sess, d_gslot, d_grow0, d_gcnt);
             } else {
                 // one token, a window or a chunk: the same kernels (every token in one launch each), so a decode step
                 // and a verify window compute bitwise the same rows and the MTP's greedy text is the plain greedy text.
@@ -2891,10 +2815,13 @@ struct Engine {
                         k_gdn_seq_cols<<<dim3(HV, kGdnColGroups), dim3(128 / kGdnColGroups, 16), 0, st>>>(
                             S[li], hc_b + (size_t) a * C, C, al_b + (size_t) a * HV, be_b + (size_t) a * HV,
                             gdn_y + (size_t) a * ZV, HK, HV, b - a);
-                    else
-                        k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(S[li], hc_b + (size_t) a * C, C, al_b + (size_t) a * HV,
-                                                               be_b + (size_t) a * HV, z + (size_t) a * ZV, L.ssm_norm,
-                                                               m->eps, gdn_y + (size_t) a * ZV, HK, HV, b - a, !verify);
+                    else {
+                        const float* const ha = hc_b + (size_t) a * C;   // a row: q | k | v
+                        lamina::kernels::fused_gdn_seq(S[li], ha, ha + (size_t) HK * 128, ha + (size_t) 2 * HK * 128, C,
+                                                       al_b + (size_t) a * HV, be_b + (size_t) a * HV,
+                                                       z + (size_t) a * ZV, L.ssm_norm, m->eps, gdn_y + (size_t) a * ZV,
+                                                       HK, HV, b - a, !verify, true, st);
+                    }
                 };
                 int from = 0;
                 if (sr) {
@@ -3239,8 +3166,9 @@ struct Engine {
             const Layer& L = m->layers[l];
             if (L.attn) continue;
             k_conv_seq<<<C / 128, 128, 0, st>>>(conv[l], v_qkv[l], L.conv, hc, C, 2 * HK, m->eps, n_keep, true);
-            k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(S[l], v_hc[l], C, v_alpha[l], v_beta[l], z, L.ssm_norm, m->eps,
-                                                   nullptr, HK, HV, n_keep, true);
+            lamina::kernels::fused_gdn_seq(S[l], v_hc[l], v_hc[l] + (size_t) HK * 128, v_hc[l] + (size_t) 2 * HK * 128,
+                                           C, v_alpha[l], v_beta[l], z, L.ssm_norm, m->eps, nullptr, HK, HV, n_keep,
+                                           true, true, st);
         }
     }
 
@@ -3742,9 +3670,10 @@ struct Engine {
                 if (L.attn) continue;
                 k_conv_seq<<<dim3(C / 128, G), 128, 0, st>>>(nullptr, v_qkv[l], L.conv, hc, C, 2 * HK, m->eps, 1, true,
                                                              d_conv_tab + l * n_sess, d_gslot, d_grow0, d_gcnt);
-                k_gdn_seq<<<dim3(HV, G), dim3(128, 4), 0, st>>>(nullptr, v_hc[l], C, v_alpha[l], v_beta[l], z,
-                                                                L.ssm_norm, m->eps, nullptr, HK, HV, 1, true,
-                                                                d_S_tab + l * n_sess, d_gslot, d_grow0, d_gcnt);
+                lamina::kernels::fused_gdn_seq(nullptr, v_hc[l], v_hc[l] + (size_t) HK * 128,
+                                               v_hc[l] + (size_t) 2 * HK * 128, C, v_alpha[l], v_beta[l], z, L.ssm_norm,
+                                               m->eps, nullptr, HK, HV, 1, true, true, st, G, d_S_tab + l * n_sess,
+                                               d_gslot, d_grow0, d_gcnt);
             }
         });
         rows_mode = false;
