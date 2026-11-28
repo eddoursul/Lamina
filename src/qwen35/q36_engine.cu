@@ -27,6 +27,7 @@
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/prompt_cache.hpp"
+#include "lamina/core/prompt_marks.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/expert_groups.cuh"
@@ -4799,62 +4800,42 @@ struct Serve {
         const auto opens = [&](int64_t i) {
             return ids[(size_t) i] == kImStart && (i == 0 || (i >= 2 && ids[(size_t) i - 2] == kImEnd));
         };
-        int64_t q = 0;
-        for (int64_t i = n - 2; i > reuse; --i)
-            if (opens(i)) {
-                q = i;
-                break;
-            }
-        if (q > 0 && copt.tail_role >= 0)   // a trailing effort turn stays out of the checkpoint
-            for (int64_t i = q - 1; i > reuse; --i)
-                if (opens(i)) {
-                    if (ids[(size_t) i + 1] == copt.tail_role) q = i;
-                    break;
-                }
+        // (a trailing effort turn stays out of the checkpoint)
+        const int64_t q = lamina::core::turn_mark(ids, reuse, opens, copt.tail_role);
         int64_t fork = 0, msg_end = 0, last_msg = 0;
         const std::vector<lamina::core::ImgKey> keys = cache_keys(imgs);
         {
             const int64_t d = lamina::core::shared_start(prev_prompt, prev_keys, ids, keys, n - 1);
-            if (d > reuse + 256 && d < n - 1 && d != q) fork = d;
-            for (int64_t i = (q > 0 ? q : n - 1) - 1; i > reuse; --i)
-                if (ids[(size_t) i] == kImEnd) {
+            fork = lamina::core::fork_mark(d, reuse, n, q);
+            const lamina::core::LastMessage lm = lamina::core::last_message(
+                q > 0 ? q : n - 1, reuse, [&](int64_t i) { return ids[(size_t) i] == kImEnd; },
+                [&](int64_t i) {
                     int64_t start = i;   // the message's <|im_start|>; then its role and a newline
                     while (start > 0 && !opens(start)) --start;
-                    if (d - (start + 3) >= 256 && i - 4 > reuse + 256 && i - 4 != fork) msg_end = i - 4;
-                    if (q > 0 && start > reuse + 256) last_msg = start;
-                    break;
-                }
+                    return std::pair<int64_t, int64_t>(start, start + 3);
+                });
+            const lamina::core::MessageMarks mm = lamina::core::message_marks(lm, d, reuse, fork, q > 0);
+            msg_end = mm.msg_end;
+            last_msg = mm.last_msg;
         }
         prev_prompt = ids;
         prev_keys = keys;
-        if (last_msg > 0 && fork > last_msg && fork - last_msg <= kNearStart) {
-            fork = last_msg;
-            last_msg = 0;
-        }
+        lamina::core::near_start(fork, last_msg);
         int64_t pic = 0;
         for (const ImgKey& k : imgs) pic = std::max(pic, k.cell + k.n + 1);
         std::vector<int64_t> want{q, fork, msg_end, pic};
         if (ckpt_cut && n - 2 - std::max(q, reuse) > kEndNear) want.push_back(n - 2);
-        std::sort(want.begin(), want.end());
         auto fits = [&](int64_t p) {
             if (p < reuse + 2 || p > n - 2) return false;
             for (const ImgKey& k : imgs)
                 if (k.cell < p && p < k.cell + k.n) return false;
             return true;
         };
-        std::vector<int64_t> marks;
-        for (const int64_t p : want)
-            if (fits(p) && (marks.empty() || p >= marks.back() + 2)) marks.push_back(p);
-        optional = 0;
-        if (last_msg > 0 && fits(last_msg) &&
-            std::none_of(marks.begin(), marks.end(), [&](int64_t p) { return std::abs(p - last_msg) < 2; })) {
-            marks.insert(std::upper_bound(marks.begin(), marks.end(), last_msg), last_msg);
-            optional = ckpt_cut ? 0 : last_msg;   // (LAMINA_Q36_CKPT_CUT: at a chunk's end, as the others)
-        }
+        std::vector<int64_t> marks = lamina::core::fit_marks(std::move(want), last_msg, fits, optional);
+        if (ckpt_cut) optional = 0;   // (LAMINA_Q36_CKPT_CUT: at a chunk's end, as the others)
         return marks;
     }
     static constexpr int64_t kEndNear = 64;   // a turn's checkpoint this near the prompt's end serves as its end's too
-    static constexpr int64_t kNearStart = 16;
 
     /// BSTOP / BYIELD lines among the queued ones: applied now (a window is a moment away at most).
     void poll_control() {

@@ -24,6 +24,7 @@
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
+#include "lamina/core/prompt_marks.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/vmm.hpp"
 #include "lamina/hy4/engine.hpp"
@@ -5395,7 +5396,7 @@ struct Serve {
                 }
             int64_t d = 0;
             while (d < (int64_t) prev_prompt.size() && d < n - 1 && prev_prompt[(size_t) d] == ids[(size_t) d]) ++d;
-            want(d, Engine::Kept::part, 256);
+            want(d, Engine::Kept::part, lamina::core::kMarkReach);
             const Model& md = *E.m;
             const bool tags = md.turn_start >= 0 && md.turn_middle >= 0 && md.turn_end >= 0;
             int64_t q = n;   // the last message's turn (the answer's: the generation prompt)
@@ -5404,16 +5405,21 @@ struct Serve {
                     q = i;
                     break;
                 }
-            for (int64_t i = q - 1; tags && i > (int64_t) reuse; --i)
-                if (ids[(size_t) i] == md.turn_end) {   // the message before it ends here
-                    int64_t body = i;                   // its text's first cell
-                    while (body > 0 && ids[(size_t) body - 1] != md.turn_middle) --body;
-                    if (d - body >= 256) want(i - 4, Engine::Kept::part, 256);
-                    int64_t open = body;   // the turn's first token, before its role
-                    while (open > 0 && ids[(size_t) open] != md.turn_start) --open;
-                    if (q < n) want(open, Engine::Kept::last, 256);
-                    break;
-                }
+            // the message before it: its turn's first token (before its role), its text's first cell
+            const lamina::core::LastMessage lm =
+                tags ? lamina::core::last_message(
+                           q, (int64_t) reuse, [&](int64_t i) { return ids[(size_t) i] == md.turn_end; },
+                           [&](int64_t i) {
+                               int64_t body = i;
+                               while (body > 0 && ids[(size_t) body - 1] != md.turn_middle) --body;
+                               int64_t open = body;
+                               while (open > 0 && ids[(size_t) open] != md.turn_start) --open;
+                               return std::pair<int64_t, int64_t>(open, body);
+                           })
+                     : lamina::core::LastMessage{};
+            const lamina::core::MessageMarks mm = lamina::core::message_marks(lm, d, (int64_t) reuse, d, q < n);
+            if (mm.msg_end > 0) want(mm.msg_end, Engine::Kept::part, lamina::core::kMarkReach);
+            if (mm.last_msg > 0) want(mm.last_msg, Engine::Kept::last, lamina::core::kMarkReach);
             std::sort(E.wanted.begin(), E.wanted.end());
             prev_prompt = ids;
         }

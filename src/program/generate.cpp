@@ -21,6 +21,7 @@
 #include "lamina/core/native_head.hpp"
 #include "lamina/core/pack_image.hpp"
 #include "lamina/core/prompt_cache.hpp"
+#include "lamina/core/prompt_marks.hpp"
 #include "lamina/core/second_gpu.hpp"
 #include "lamina/core/session.hpp"
 #include "lamina/core/split_head.hpp"
@@ -4435,19 +4436,8 @@ int lamina::program::run_paths(int argc, char** argv) {
             const auto opens = [&](int64_t i) {
                 return ids[(size_t) i] == kImStart && (i == 0 || (i >= 2 && ids[(size_t) i - 2] == kImEnd));
             };
-            int64_t q = 0;
-            if (track)
-                for (int64_t i = n - 2; i > reuse; --i)
-                    if (opens(i)) {
-                        q = i;
-                        break;
-                    }
-            if (q > 0 && o.cache.tail_role >= 0)   // a trailing effort turn stays out of the checkpoint
-                for (int64_t i = q - 1; i > reuse; --i)
-                    if (opens(i)) {
-                        if (ids[(size_t) i + 1] == o.cache.tail_role) q = i;
-                        break;
-                    }
+            // (a trailing effort turn stays out of the checkpoint)
+            int64_t q = track ? lamina::core::turn_mark(ids, reuse, opens, o.cache.tail_role) : 0;
             // An agent sends one long prefix again and again with a different tail (a classifier's, a coder's, a
             // critic's question after the same context; a transcript that grows inside one user message): none of
             // the checkpoints above falls where those prompts part.  Two more for them: where this prompt leaves
@@ -4470,15 +4460,17 @@ int lamina::program::run_paths(int argc, char** argv) {
             int64_t fork = 0, msg_end = 0, last_msg = 0, pic = 0;
             if (track) {
                 const int64_t d = lamina::core::shared_start(prev_prompt, prev_imgs, ids, req_imgs, n - 1);
-                if (d > reuse + 256 && d < n - 1 && d != q) fork = d;
-                for (int64_t i = (q > 0 ? q : n - 1) - 1; i > reuse; --i)
-                    if (ids[(size_t) i] == kImEnd) {
+                fork = lamina::core::fork_mark(d, reuse, n, q);
+                const lamina::core::LastMessage lm = lamina::core::last_message(
+                    q > 0 ? q : n - 1, reuse, [&](int64_t i) { return ids[(size_t) i] == kImEnd; },
+                    [&](int64_t i) {
                         int64_t start = i;   // the message's <|im_start|>; then its role and a newline
                         while (start > 0 && !opens(start)) --start;
-                        if (d - (start + 3) >= 256 && i - 4 > reuse + 256 && i - 4 != fork) msg_end = i - 4;
-                        if (q > 0 && start > reuse + 256) last_msg = start;
-                        break;
-                    }
+                        return std::pair<int64_t, int64_t>(start, start + 3);
+                    });
+                const lamina::core::MessageMarks mm = lamina::core::message_marks(lm, d, reuse, fork, q > 0);
+                msg_end = mm.msg_end;
+                last_msg = mm.last_msg;
                 // on the scan's grid from the read's start (Prefill::kMarkGrid): a checkpoint inside the run there
                 // leaves its arithmetic, and the answer, as they are without it; the next prompt reads up to 15 cells
                 // more.  (The one behind a picture stays where it is: another question about it starts there.)

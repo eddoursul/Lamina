@@ -23,6 +23,7 @@
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/prompt_cache.hpp"
+#include "lamina/core/prompt_marks.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/safetensors.hpp"
 #include "lamina/core/vmm.hpp"
@@ -7912,11 +7913,10 @@ struct Serve {
     /// share) is taken at that message's start, which serves both.
     std::vector<int64_t> checkpoint_marks(const std::vector<int32_t>& ids, int64_t reuse, int64_t& optional) {
         const int64_t n = (int64_t) ids.size();
-        int64_t fork = 0, msg_end = 0, last_msg = 0;
         const int64_t lim = std::min<int64_t>((int64_t) prev_prompt.size(), n - 1);
         int64_t d = 0;
         while (d < lim && prev_prompt[(size_t) d] == ids[(size_t) d]) ++d;
-        if (d > reuse + 256 && d < n - 1) fork = d;
+        int64_t fork = lamina::core::fork_mark(d, reuse, n, 0);
         // a message starts at its role's token right after the one before ends (its <|end_message|>, and after the
         // model's a token that ends its sampling), or at the prompt's first token: that token inside a message's text
         // (which the server's tokenizer reads as the token) starts none
@@ -7924,40 +7924,29 @@ struct Serve {
             return E.m->message_start(ids[(size_t) i]) && (i == 0 || ids[(size_t) i - 1] == E.m->end_message ||
                                                            (i >= 2 && ids[(size_t) i - 2] == E.m->end_message));
         };
-        for (int64_t i = n - 1; i > reuse; --i)
-            if (E.m->end_message >= 0 && ids[(size_t) i] == E.m->end_message) {   // (a picture's cells are negative)
-                int64_t start = i;                                                // the message's first token
+        const lamina::core::LastMessage lm = lamina::core::last_message(
+            n, reuse,
+            [&](int64_t i) {   // (a picture's cells are negative)
+                return E.m->end_message >= 0 && ids[(size_t) i] == E.m->end_message;
+            },
+            [&](int64_t i) {
+                int64_t start = i;   // the message's first token
                 while (start > 0 && !opens(start)) --start;
-                if (d - (start + 3) >= 256 && i - 4 > reuse + 256 && i - 4 != fork) msg_end = i - 4;
-                if (start > reuse + 256) last_msg = start;
-                break;
-            }
+                return std::pair<int64_t, int64_t>(start, start + 3);
+            });
+        const lamina::core::MessageMarks mm = lamina::core::message_marks(lm, d, reuse, fork, true);
+        int64_t last_msg = mm.last_msg;
         prev_prompt = ids;
-        if (last_msg > 0 && fork > last_msg && fork - last_msg <= kNearStart) {
-            fork = last_msg;
-            last_msg = 0;
-        }
+        lamina::core::near_start(fork, last_msg);
         int64_t pic = 0;   // behind the prompt's last picture (its block's end): another question about it starts there
         for (int64_t i = n - 1; i > reuse; --i)
             if (ids[(size_t) i] < 0) {
                 pic = i + 2;
                 break;
             }
-        std::vector<int64_t> want{fork, msg_end, pic};
-        std::sort(want.begin(), want.end());
         auto fits = [&](int64_t p) { return p >= reuse + 2 && p <= n - 2; };
-        std::vector<int64_t> marks;
-        for (const int64_t p : want)
-            if (fits(p) && (marks.empty() || p >= marks.back() + 2)) marks.push_back(p);
-        optional = 0;
-        if (last_msg > 0 && fits(last_msg) &&
-            std::none_of(marks.begin(), marks.end(), [&](int64_t p) { return std::abs(p - last_msg) < 2; })) {
-            marks.insert(std::upper_bound(marks.begin(), marks.end(), last_msg), last_msg);
-            optional = last_msg;
-        }
-        return marks;
+        return lamina::core::fit_marks({fork, mm.msg_end, pic}, last_msg, fits, optional);
     }
-    static constexpr int64_t kNearStart = 16;
 
     void request(const std::string& line, bool geni) {
         const Geometry& g = E.m->g;
