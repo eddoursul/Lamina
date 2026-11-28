@@ -105,7 +105,7 @@ std::string flash_file_problem(const std::vector<std::string>& shards, const Fil
     PackImage pack;
     std::string err;
     if (!PackImage::build(shards.front(), pack, err)) return err;
-    // the experts' layout as the CPU pool and the GPUs read it (expert_layout_load_text, then each layer's kernels)
+    // the experts' layout as the run reads it for the CPU pool and the GPUs (then each layer's kernels)
     const ModelGeometry g0;
     C::ExpertLayout lay;
     if (!C::expert_layout_parse_text(pack.native_experts_text(), g0.n_layers, g0.n_expert, lay, err)) return err;

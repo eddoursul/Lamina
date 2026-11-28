@@ -33,6 +33,7 @@
 #include "lamina/core/layer.hpp"
 #include "lamina/core/session.hpp"
 #include "lamina/core/split_head.hpp"
+#include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/sampler.hpp"
 
 #include <cuda_runtime.h>
@@ -68,6 +69,7 @@ struct VerifyHits {
     const uint64_t* slot_off = nullptr;    ///< [slots]: each slot's byte offset from `cache_base`; null: slot * blob
     int64_t slots = 0;
     int64_t blob = 0;
+    const lamina::kernels::cpu::ExpertLayout* layout = nullptr;   ///< the model's experts' layout (the run's)
 };
 
 class Verifier {

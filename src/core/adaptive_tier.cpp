@@ -3,7 +3,6 @@
 
 #include "lamina/core/adaptive_policy.hpp"
 #include "lamina/core/cuda_host.hpp"
-#include "lamina/kernels/cpu/expert_layout.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -64,9 +63,7 @@ int64_t AdaptiveTier::free_slots() const {
     return n;
 }
 
-uint64_t AdaptiveTier::bytes_of(const Move& m) const {
-    return lamina::kernels::cpu::expert_layout().blob_bytes(m.layer);
-}
+uint64_t AdaptiveTier::bytes_of(const Move& m) const { return src_->layout().blob_bytes(m.layer); }
 
 void AdaptiveTier::evict(const Move& m) {
     if (m.out >= 0) (*res_)[(size_t) (m.layer * n_expert_ + m.out)] = kNotResident;   // a miss from now on

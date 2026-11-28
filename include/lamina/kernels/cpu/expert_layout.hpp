@@ -4,7 +4,7 @@
 // Lamina Q2_0 expert form.  The pack computed from a model's GGUF (core::PackImage) keeps each expert's raw GGUF
 // slices, so the blob size and the formats change from layer to layer; its `native_experts.txt` says how.
 // Everything that touches an expert blob - the arena, the VRAM tier, the prompt path, the CPU pool, the GPU window -
-// asks this table.
+// takes the model's table, which its run reads from the pack (core::ExpertSource::layout() hands it on).
 #pragma once
 
 #include "lamina/kernels/cpu/expert.hpp"
@@ -82,13 +82,9 @@ void q2_rows_any(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* co
                  int r0, int r1);
 void act_quant_any(const float* x, int n, ActQ& a);
 
-/// The process-wide layout (canonical Q2_0 until `expert_layout_load_text` reads a pack's).
-const ExpertLayout& expert_layout();
-/// Reads the native_experts.txt text of the pack computed from the model's GGUF (core::PackImage) into the
-/// process-wide layout.  Versions up to kExpertLayoutVersion are read; a newer one is refused.
-bool expert_layout_load_text(const std::string& native_experts, int64_t n_layers, int64_t n_expert, std::string& err);
-/// The same text read into `out` alone, the process-wide layout left as it is: what a model's experts would be
-/// (core::model_file_problem's check of a file)
+/// Reads the native_experts.txt text of the pack computed from the model's GGUF (core::PackImage) into `out`: the
+/// model's layout (its run's, and core::model_file_problem's check of a file).  Versions up to kExpertLayoutVersion
+/// are read; a newer one is refused.
 bool expert_layout_parse_text(const std::string& native_experts, int64_t n_layers, int64_t n_expert, ExpertLayout& out,
                               std::string& err);
 /// The newest native_experts.txt this engine reads: v3, each layer's expert formats, offset and blob size.

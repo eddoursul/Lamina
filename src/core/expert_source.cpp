@@ -53,7 +53,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         return;
     }
     if ((int64_t) d.act_multi.size() < n_tok) d.act_multi.resize((size_t) MAXT);
-    const ExpertLayout& lay = expert_layout();
+    const ExpertLayout& lay = d.src->layout();
     if (d.nact_multi.size() < (size_t) MAXT * kNativeActBytes) d.nact_multi.resize((size_t) MAXT * kNativeActBytes);
     if (d.job_of.size() != (size_t) d.n_expert) d.job_of.assign((size_t) d.n_expert, (int16_t) -1);
     if (d.jobs_multi.size() < (size_t) (n_tok * k)) d.jobs_multi.resize((size_t) (MAXT * k));
@@ -319,7 +319,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         GpuPlanSink& S = *s.d->plan;
         // the layer's gate/up activations as the tiers' kernels take them: Q8_K rows under --expert-math exact on a
         // K-quant layer, else q8_1
-        const auto& nf = lamina::kernels::cpu::expert_layout().fmt[(size_t) s.d->layers];
+        const auto& nf = s.d->src->layout().fmt[(size_t) s.d->layers];
         const bool xk = lamina::kernels::gpu_expert_act(nf.gu_act) == 15;
         const uint8_t* xa = xk ? S.xk : S.x1;
         const int64_t xs = xk ? S.xk_stride : (int64_t) (lamina::kernels::cpu::H / 32) * 36;
@@ -370,7 +370,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
 void expert_prefetch_multi(ExpertDispatch& d, int64_t layer, const int32_t* ids, const float* w, int64_t n_tok,
                            int64_t k) {
     if (d.failed) return;
-    const uint64_t bb = lamina::kernels::cpu::expert_layout().blob_bytes(layer);
+    const uint64_t bb = d.src->layout().blob_bytes(layer);
     int room = 0;   // the prefetch slots the tiers' budgets take
     for (int t = 0; t < d.n_tiers; ++t)
         if (!d.tiers[t].asleep)
@@ -562,8 +562,12 @@ bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, st
         err = "ArenaExpertSource: no model GGUF to read the experts from";
         return false;
     }
-    // plan v0.3 P6: the layout (the pack's per-layer blobs) was loaded by the driver
-    const lamina::kernels::cpu::ExpertLayout& lay = lamina::kernels::cpu::expert_layout();
+    // plan v0.3 P6: the layout (the pack's per-layer blobs), the run's
+    if (lay_ == nullptr) {
+        err = "ArenaExpertSource: no expert layout (set_layout)";
+        return false;
+    }
+    const lamina::kernels::cpu::ExpertLayout& lay = *lay_;
     if (lay.n_layers != n_layers || lay.n_expert != n_expert) {
         err = "ArenaExpertSource: the expert layout was loaded for a different geometry";
         return false;
@@ -855,8 +859,7 @@ const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) co
     const size_t i = (size_t) (layer * n_expert_ + expert);
     const int64_t at = idx_.empty() ? expert : idx_[i];
     // (place() moves blobs between mapped blocks only)
-    return layer_dev_[blk_.empty() ? (size_t) layer : (size_t) blk_[i]] +
-           (uint64_t) at * lamina::kernels::cpu::expert_layout().blob_bytes(layer);
+    return layer_dev_[blk_.empty() ? (size_t) layer : (size_t) blk_[i]] + (uint64_t) at * lay_->blob_bytes(layer);
 }
 
 const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {
@@ -866,12 +869,11 @@ const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {
     if (at < 0) return nullptr;   // only in VRAM
     reads_.fetch_add(1, std::memory_order_relaxed);
     // Pointer arithmetic into resident memory: no fault, no copy, no mapping.
-    return layer_base_[blk_.empty() ? (size_t) layer : (size_t) blk_[i]] +
-           (uint64_t) at * lamina::kernels::cpu::expert_layout().blob_bytes(layer);
+    return layer_base_[blk_.empty() ? (size_t) layer : (size_t) blk_[i]] + (uint64_t) at * lay_->blob_bytes(layer);
 }
 
 bool ArenaExpertSource::read_file_blob(int64_t layer, int64_t expert, uint8_t* dst, std::string& err) const {
-    const auto& lay = lamina::kernels::cpu::expert_layout();
+    const auto& lay = *lay_;
     if (layer < 0 || layer >= lay.n_layers || expert < 0 || expert >= lay.n_expert ||
         spans_.size() != (size_t) (3 * lay.n_layers)) {
         err = "ArenaExpertSource: no model to read an expert from";

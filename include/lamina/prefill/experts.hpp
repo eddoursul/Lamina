@@ -23,6 +23,7 @@
 
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/expert_source.hpp"
+#include "lamina/kernels/cpu/expert_layout.hpp"
 
 #include <cuda_runtime.h>
 
@@ -47,8 +48,9 @@ public:
     /// whether experts its cache does not hold come its way (staging buffers).
     bool init(int device, int main_device, void* stream, core::ExpertSource* src, const core::ExpertCache* cache,
               const int32_t* res, int64_t n_expert, int64_t max_chunk, bool streams, std::string& err);
-    /// Device bytes of the buffers for chunks of `chunk` tokens.
-    static uint64_t bytes_needed(int64_t chunk, int64_t n_expert, bool remote, bool streams);
+    /// Device bytes of the buffers for chunks of `chunk` tokens, of the model's experts' layout `lay`.
+    static uint64_t bytes_needed(const lamina::kernels::cpu::ExpertLayout& lay, int64_t chunk, int64_t n_expert,
+                                 bool remote, bool streams);
     /// The same with its prefetch area (prefetch_area).
     uint64_t bytes_for(int64_t chunk, const int32_t* skip) const;
     /// The prefetch area for chunks of `chunk` tokens, for the residency `skip` (see prefetch_need) and its own as
@@ -72,8 +74,8 @@ public:
     /// cache nor `skip` (another GPU's residency, n_layers x n_expert, or null) holds, and a margin.
     uint64_t prefetch_need(const int32_t* skip) const;
     /// The same before a runner exists: `res` its cache's residency, `streams` as init's, `shift` set_shift's.
-    static uint64_t prefetch_need(const int32_t* res, const int32_t* skip, int64_t n_expert, bool streams,
-                                  double shift = 0.0);
+    static uint64_t prefetch_need(const lamina::kernels::cpu::ExpertLayout& lay, const int32_t* res,
+                                  const int32_t* skip, int64_t n_expert, bool streams, double shift = 0.0);
     /// --prompt-shift (Prefill::set_shift): a layer's prefetch area also holds that share of the experts `skip` holds,
     /// for chunks of kShiftMinTokens and more.
     void set_shift(double fraction);

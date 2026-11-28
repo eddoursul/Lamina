@@ -55,7 +55,8 @@ SecondGpu::~SecondGpu() {
 }
 
 bool SecondGpu::init(int device, int main_device, int64_t n_embd, int64_t n_ff, int max_t, int64_t k,
-                     std::string& err) {
+                     const lamina::kernels::cpu::ExpertLayout& lay, std::string& err) {
+    lay_ = &lay;
     dev_ = device;
     main_ = main_device;
     max_t_ = max_t;
@@ -248,7 +249,7 @@ bool SecondGpu::submit(int64_t layer, const uint8_t* x, int64_t x_stride, int n_
     p64[2 * cap_] = (unsigned long long) out;
     p64[2 * cap_ + 1] = ng[1] == 0 ? (unsigned long long) flag : 0;   // the last launch raises it
     p64[2 * cap_ + 2] = ng[1] > 0 ? (unsigned long long) flag : 0;
-    const auto& f = lamina::kernels::cpu::expert_layout().fmt[(size_t) layer];
+    const auto& f = lay_->fmt[(size_t) layer];
     const int gu_act = lamina::kernels::gpu_expert_act(f.gu_act), d_act = lamina::kernels::gpu_expert_act(f.d_act);
     const int64_t act_bytes = gu_act == 15 ? (n_embd_ / 256) * 292 : (n_embd_ / 32) * 36;
     for (int t = 0; t < n_tok; ++t)

@@ -836,7 +836,7 @@ struct SlotLoan {
         cudaSetDevice(device);
         cudaDeviceSynchronize();
         bool ok = true;
-        const auto& lay = lamina::kernels::cpu::expert_layout();
+        const auto& lay = src.layout();
         for (const auto& [i, slot] : lent) {
             const int64_t l = i / n_expert;
             const uint8_t* b = src.blob(l, i % n_expert);
@@ -1005,7 +1005,8 @@ struct PromptBuffers {
     lamina::prefill::PromptSplit* split = nullptr;      // --prompt-split, or null
     const lamina::core::ModelGeometry* g = nullptr;
     const lamina::core::SessionState* ss = nullptr;
-    SlotLoan loan, loan2;   // each GPU's cache (a null cache lends nothing)
+    const lamina::kernels::cpu::ExpertLayout* lay = nullptr;   // the model's experts' layout
+    SlotLoan loan, loan2;                                      // each GPU's cache (a null cache lends nothing)
     bool lend = false, lend2 = false;
     // --prompt-split: take's region for each stage of the split, in its order (empty: no split this prompt)
     std::vector<lamina::prefill::PromptSplit::Region> split_regions;
@@ -1022,7 +1023,7 @@ struct PromptBuffers {
     bool lend3 = false, own3 = false;
 
     uint64_t helper_bytes(int64_t chunk) const {
-        return (lamina::prefill::ExpertRunner::bytes_needed(chunk, g->n_expert, true, false) + 255) & ~255ull;
+        return (lamina::prefill::ExpertRunner::bytes_needed(*lay, chunk, g->n_expert, true, false) + 255) & ~255ull;
     }
     /// After the prompt path and its second GPU's runner have been initialized.
     bool init(int64_t max_chunk, bool borrow, std::string& err) {
@@ -1039,9 +1040,10 @@ struct PromptBuffers {
         helping = help;
         borrow3 = borrow && loan3.cache != nullptr && loan3.res != nullptr && !loan3.res->empty();
         lend = borrow && loan.cache != nullptr && loan.res != nullptr && !loan.res->empty() &&
-               loan.plan(lamina::prefill::Prefill::bytes_needed(*g, *ss, max_chunk, offload != nullptr, help ? 1 : 0));
+               loan.plan(
+                   lamina::prefill::Prefill::bytes_needed(*g, *lay, *ss, max_chunk, offload != nullptr, help ? 1 : 0));
         lend2 = offload != nullptr && borrow && loan2.cache != nullptr && loan2.res != nullptr && !loan2.res->empty() &&
-                loan2.plan(lamina::prefill::ExpertRunner::bytes_needed(max_chunk, g->n_expert, true, true));
+                loan2.plan(lamina::prefill::ExpertRunner::bytes_needed(*lay, max_chunk, g->n_expert, true, true));
         return (lend || prefill->bind(nullptr, 0, max_chunk, err)) &&
                (offload == nullptr || lend2 || offload->bind(nullptr, 0, max_chunk, err));
     }
@@ -1772,20 +1774,22 @@ int lamina::program::run_paths(int argc, char** argv) {
     const std::string pack_name = pack_image.where();
     // Plan v0.3 P6: where the experts live.  The pack keeps every quantized tensor in its GGUF form (the dense
     // projections, head and embedding come from the model file), and its experts run in verify windows only (--spec).
+    lamina::kernels::cpu::ExpertLayout xlay;   // the experts' layout (the pack's): the arena, the tiers, the windows
+                                               // and the prompts take it
     {
         const lamina::core::ModelGeometry g0;
         lamina::kernels::cpu::hadamard_set(pack_image.hadamard());
         if (pack_image.hadamard().any())
             std::fprintf(stderr, "lamina: Hadamard-folded experts, their inputs rotated per %d values\n",
                          pack_image.hadamard().block);
-        if (!lamina::kernels::cpu::expert_layout_load_text(pack_image.native_experts_text(), g0.n_layers, g0.n_expert,
-                                                           err)) {
+        if (!lamina::kernels::cpu::expert_layout_parse_text(pack_image.native_experts_text(), g0.n_layers, g0.n_expert,
+                                                            xlay, err)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
     }
-    for (int64_t l = 0; l < lamina::kernels::cpu::expert_layout().n_layers; ++l) {
-        const auto& f = lamina::kernels::cpu::expert_layout().fmt[(size_t) l];
+    for (int64_t l = 0; l < xlay.n_layers; ++l) {
+        const auto& f = xlay.fmt[(size_t) l];
         if (!lamina::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)) {
             std::fprintf(stderr, "lamina: layer %lld's experts (GGML types %d / %d) have no GPU kernels\n",
                          (long long) l, f.gu_type, f.d_type);
@@ -1824,8 +1828,8 @@ int lamina::program::run_paths(int argc, char** argv) {
         std::fprintf(stderr,
                      "lamina: %s: the experts' largest blob %.2f MB, token embedding type %d in mapped "
                      "host memory (%.0f MiB)\n",
-                     pack_name.c_str(), (double) lamina::kernels::cpu::expert_layout().max_blob / 1e6,
-                     native_embed.type(), (double) native_embed.bytes() / 1048576.0);
+                     pack_name.c_str(), (double) xlay.max_blob / 1e6, native_embed.type(),
+                     (double) native_embed.bytes() / 1048576.0);
     }
     // the tensors served in their GGUF form are not loaded from the pack
     std::set<std::string> skip;
@@ -2187,6 +2191,7 @@ int lamina::program::run_paths(int argc, char** argv) {
         }
     }
     lamina::core::ArenaExpertSource arena_src;
+    arena_src.set_layout(xlay);
     lamina::core::ExpertSource* srcp = nullptr;
     // The RAM the model takes against this PC's, before the arena takes it: the experts in it and, with --ple-io ram,
     // the PLE table (read in after them).  False when they cannot fit, said; a warning when they leave little.
@@ -2221,7 +2226,7 @@ int lamina::program::run_paths(int argc, char** argv) {
     };
     auto load_experts = [&]() -> bool {
         arena_src.set_gguf(native_shards);
-        const lamina::kernels::cpu::ExpertLayout& lay = lamina::kernels::cpu::expert_layout();
+        const lamina::kernels::cpu::ExpertLayout& lay = xlay;
         uint64_t arena_bytes = lay.total;
         if (!vram_only.empty()) {
             // --prompt-split: the second stage streams the experts of its layers that its GPU lacks from this arena,
@@ -2246,8 +2251,7 @@ int lamina::program::run_paths(int argc, char** argv) {
         }
         std::fprintf(stderr, "lamina: expert arena: %s\n", arena_src.note().c_str());
         std::fprintf(stderr, "lamina: loaded %.2f GiB at %.2f GiB/s\n",
-                     (double) (lamina::kernels::cpu::expert_layout().total - arena_src.vram_only_bytes()) /
-                         (1024.0 * 1024 * 1024),
+                     (double) (xlay.total - arena_src.vram_only_bytes()) / (1024.0 * 1024 * 1024),
                      arena_src.load_gib_per_second());
         srcp = &arena_src;
         return true;
@@ -2255,7 +2259,7 @@ int lamina::program::run_paths(int argc, char** argv) {
     // vram-only=auto: only when the experts would not fit the RAM (and leave its spare) beside the other cards' pins;
     // then they load once the main GPU's cache is sized, as with any pins, and take() works out how many
     if (pin_auto != -2) {
-        const lamina::kernels::cpu::ExpertLayout& lay = lamina::kernels::cpu::expert_layout();
+        const lamina::kernels::cpu::ExpertLayout& lay = xlay;
         uint64_t named = (uint64_t) (o.vram_pin_gib * 1073741824.0) + first_tier_pins;
         for (const lamina::program::GpuCard& c : o.tier_cards) named += c.vram_only.value_or(0);
         const uint64_t in_ram = lay.total > named ? lay.total - named : 0;
@@ -2285,7 +2289,7 @@ int lamina::program::run_paths(int argc, char** argv) {
     auto fill_from_model = [&](lamina::core::ExpertCache& cache, int device,
                                const std::vector<std::array<int32_t, 3>>& list, std::string& e) -> bool {
         if (list.empty()) return true;
-        const auto& lay = lamina::kernels::cpu::expert_layout();
+        const auto& lay = xlay;
         std::atomic<size_t> next{0};
         std::atomic<bool> bad{false};
         std::mutex mu;
@@ -2318,8 +2322,8 @@ int lamina::program::run_paths(int argc, char** argv) {
     // a slot holding an expert only in VRAM read back and compared with the model's bytes
     auto verify_from_model = [&](lamina::core::ExpertCache& cache, int32_t slot, int64_t layer, int64_t expert,
                                  std::string& e) -> bool {
-        std::vector<uint8_t> want(lamina::kernels::cpu::expert_layout().max_blob);
-        const int64_t bytes = (int64_t) lamina::kernels::cpu::expert_layout().blob_bytes(layer);
+        std::vector<uint8_t> want(xlay.max_blob);
+        const int64_t bytes = (int64_t) xlay.blob_bytes(layer);
         return arena_src.read_file_blob(layer, expert, want.data(), e) &&
                cache.verify_slot(slot, want.data(), e, bytes);
     };
@@ -2511,8 +2515,7 @@ int lamina::program::run_paths(int argc, char** argv) {
     std::vector<std::pair<int32_t, int32_t>> profile;
     if (o.expert_cache_bytes > 0)   // the main GPU's cache=SIZE: slots of the
                                     // largest blob, each sized for its pair below
-        o.expert_cache =
-            (int) std::max<uint64_t>(1, o.expert_cache_bytes / lamina::kernels::cpu::expert_layout().max_blob);
+        o.expert_cache = (int) std::max<uint64_t>(1, o.expert_cache_bytes / xlay.max_blob);
     if (!o.expert_profile.empty()) {
         int64_t pslots = 0;
         if (!lamina::core::read_expert_profile(o.expert_profile, g.n_layers, g.n_expert, profile, pslots, err)) {
@@ -2536,12 +2539,12 @@ int lamina::program::run_paths(int argc, char** argv) {
         const bool borrow = !o.no_prefill_borrow && !o.expert_profile.empty();
         const int64_t prefill_mib =
             (o.prefill_chunk > 0 && !borrow)
-                ? (int64_t) (lamina::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk,
+                ? (int64_t) (lamina::prefill::Prefill::bytes_needed(g, xlay, ss, o.prefill_chunk,
                                                                     o.second_gpu >= 0 && !o.no_prompt_offload) >>
                              20)
                 : 0;
         const int64_t reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;
-        int64_t slots = ((int64_t) free_b - reserve) / (int64_t) lamina::kernels::cpu::expert_layout().max_blob;
+        int64_t slots = ((int64_t) free_b - reserve) / (int64_t) xlay.max_blob;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
         std::fprintf(stderr, "lamina: expert cache auto: %.2f GiB free, %d MiB reserved -> %d slots\n",
@@ -2556,7 +2559,7 @@ int lamina::program::run_paths(int argc, char** argv) {
     if (o.expert_cache > 0 && !profile.empty()) {
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
-        const auto& lay = lamina::kernels::cpu::expert_layout();
+        const auto& lay = xlay;
         const uint64_t budget = (uint64_t) o.expert_cache * lay.max_blob;   // what the uniform sizing granted
         uint64_t used = 0;
         size_t free_room =
@@ -2579,8 +2582,7 @@ int lamina::program::run_paths(int argc, char** argv) {
         int zero_reads = 0;
         for (int attempt = 0;; ++attempt) {
             const bool ok = sized_slots.empty()
-                                ? xcache.open(o.expert_cache, g.n_layers, g.n_expert,
-                                              (int64_t) lamina::kernels::cpu::expert_layout().max_blob, err)
+                                ? xcache.open(o.expert_cache, g.n_layers, g.n_expert, (int64_t) xlay.max_blob, err)
                                 : xcache.open_sized(sized_slots, g.n_layers, g.n_expert, err);
             if (!ok) {
                 std::fprintf(stderr, "lamina: %s\n", err.c_str());
@@ -2618,7 +2620,7 @@ int lamina::program::run_paths(int argc, char** argv) {
                 sized_slots.resize(keep);
                 o.expert_cache = (int) keep;
             } else {
-                o.expert_cache = (int) (keep_bytes / (int64_t) lamina::kernels::cpu::expert_layout().max_blob);
+                o.expert_cache = (int) (keep_bytes / (int64_t) xlay.max_blob);
             }
             if (o.expert_cache <= 0) {
                 o.expert_cache = 0;
@@ -2652,7 +2654,7 @@ int lamina::program::run_paths(int argc, char** argv) {
     // admission finds no room and every non-profiled expert stays a CPU miss.  That is what makes the profile
     // the policy rather than a hint.
     if (pinning) {
-        const auto& lay = lamina::kernels::cpu::expert_layout();
+        const auto& lay = xlay;
         const size_t n_main = (size_t) std::min<int64_t>((int64_t) profile.size(), xcache.slots());
         tier_pins.assign(o.tier_gpus.size(), {});
         vram_only.assign((size_t) (g.n_layers * g.n_expert), 0);
@@ -2777,9 +2779,8 @@ int lamina::program::run_paths(int argc, char** argv) {
                 continue;
             }
             const uint8_t* b = srcp->blob(profile[(size_t) i].first, profile[(size_t) i].second);
-            if (b == nullptr || !xcache.fill_slot_blocking(slot, b, err,
-                                                           (int64_t) lamina::kernels::cpu::expert_layout().blob_bytes(
-                                                               profile[(size_t) i].first))) {
+            if (b == nullptr ||
+                !xcache.fill_slot_blocking(slot, b, err, (int64_t) xlay.blob_bytes(profile[(size_t) i].first))) {
                 std::fprintf(stderr, "lamina: the profile fill failed at pair %lld: %s\n", (long long) i, err.c_str());
                 return 1;
             }
@@ -2803,11 +2804,10 @@ int lamina::program::run_paths(int argc, char** argv) {
         // about bytes produces a plausible token, which is this project's most expensive failure mode; the
         // cache's own `verify_slot` is the check and it costs one 1.38 MB D2H at startup.
         const int32_t slot0 = xcache.slot_of(profile[0].first, profile[0].second);
-        if (prefilled > 0 &&
-            !(is_vram_only(profile[0].first, profile[0].second)
-                  ? verify_from_model(xcache, slot0, profile[0].first, profile[0].second, err)
-                  : xcache.verify_slot(slot0, srcp->blob(profile[0].first, profile[0].second), err,
-                                       (int64_t) lamina::kernels::cpu::expert_layout().blob_bytes(profile[0].first)))) {
+        if (prefilled > 0 && !(is_vram_only(profile[0].first, profile[0].second)
+                                   ? verify_from_model(xcache, slot0, profile[0].first, profile[0].second, err)
+                                   : xcache.verify_slot(slot0, srcp->blob(profile[0].first, profile[0].second), err,
+                                                        (int64_t) xlay.blob_bytes(profile[0].first)))) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
@@ -2886,7 +2886,7 @@ int lamina::program::run_paths(int argc, char** argv) {
         thits.d_res = d_res;
         thits.n_expert = g.n_expert;
         thits.cache_base = (const uint8_t*) xcache.device_slot(0);
-        thits.blob = (int64_t) lamina::kernels::cpu::expert_layout().max_blob;
+        thits.blob = (int64_t) xlay.max_blob;
         drive.d.host_res = host_res.data();
         std::fprintf(stderr, "lamina: the residency table: %lld resident experts, decided on the device%s\n",
                      (long long) resident, o.disable_hit ? " (--disable-hit)" : "");
@@ -2925,7 +2925,7 @@ int lamina::program::run_paths(int argc, char** argv) {
         return 2;
     }
     {
-        const auto& lay = lamina::kernels::cpu::expert_layout();
+        const auto& lay = xlay;
         uint64_t min_blob = lay.max_blob;   // prefetch slots for the most of the smallest experts a budget holds
         for (int64_t l = 0; l < g.n_layers; ++l) min_blob = std::min<uint64_t>(min_blob, lay.blob_bytes(l));
         const int main_dev = o.main_gpu;
@@ -2951,7 +2951,7 @@ int lamina::program::run_paths(int argc, char** argv) {
                 std::fprintf(stderr, "lamina: cannot set GPU %d's CUDA stack limit\n", dev);
                 return 2;
             }
-            bool ok = gp.init(dev, main_dev, g.n_embd, g.n_ff, o.max_window(), ss.k, err) &&
+            bool ok = gp.init(dev, main_dev, g.n_embd, g.n_ff, o.max_window(), ss.k, xlay, err) &&
                       gp.init_prefetch((int) std::min<uint64_t>(pf_bytes / min_blob, 64), lay.max_blob, err);
             std::vector<int64_t> sizes;
             std::vector<std::pair<int32_t, int32_t>> pre;
@@ -2964,8 +2964,9 @@ int lamina::program::run_paths(int argc, char** argv) {
                 const bool offload_own = first && o.prefill_chunk > 0 && !o.no_prompt_offload && o.no_prefill_borrow;
                 const uint64_t reserve =
                     ((uint64_t) reserve_mib << 20) +
-                    (offload_own ? lamina::prefill::ExpertRunner::bytes_needed(o.prefill_chunk, g.n_expert, true, true)
-                                 : 0);
+                    (offload_own
+                         ? lamina::prefill::ExpertRunner::bytes_needed(xlay, o.prefill_chunk, g.n_expert, true, true)
+                         : 0);
                 const uint64_t budget =
                     gib > 0 ? (uint64_t) (gib * 1073741824.0) : (free_b > reserve ? (uint64_t) free_b - reserve : 0);
                 uint64_t used = 0;
@@ -3149,7 +3150,7 @@ int lamina::program::run_paths(int argc, char** argv) {
     // The largest loan the main GPU's prompt path can take: its buffers for the longest chunk with a whole layer
     // streamed (the prefetch area grows with the experts the cache does not hold).  The elastic K/V stays below it.
     auto worst_loan = [&](bool off) {
-        const auto& lay = lamina::kernels::cpu::expert_layout();
+        const auto& lay = xlay;
         uint64_t stride = 0;
         for (int64_t l = 0; l < lay.n_layers; ++l)
             stride = std::max<uint64_t>(stride,
@@ -3157,7 +3158,7 @@ int lamina::program::run_paths(int argc, char** argv) {
         // (with pinned experts and the second GPU's share of the prompt path, no layer streams here: the loan is its
         // buffers alone, Prefill::bytes_for)
         const uint64_t worst_pre = !pin1.empty() && off ? 0 : stride * (uint64_t) g.n_expert;
-        return lamina::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk, off, prompt_helpers) + worst_pre +
+        return lamina::prefill::Prefill::bytes_needed(g, xlay, ss, o.prefill_chunk, off, prompt_helpers) + worst_pre +
                worst_pre / 10;
     };
     // --arena-place: the RAM's slow places go to the experts that stay on a GPU: below the slots each GPU's prompt
@@ -3188,13 +3189,13 @@ int lamina::program::run_paths(int argc, char** argv) {
         const int64_t chunk = o.prefill_chunk;
         const int32_t* res1 = host_res.empty() ? nullptr : host_res.data();
         const int32_t* res2 = host_res2.empty() ? nullptr : host_res2.data();
-        const uint64_t need1 = lamina::prefill::Prefill::bytes_needed(g, ss, chunk, off, prompt_helpers) +
+        const uint64_t need1 = lamina::prefill::Prefill::bytes_needed(g, xlay, ss, chunk, off, prompt_helpers) +
                                (off ? 0
-                                    : std::min(ExpertRunner::prefetch_need(res1, nullptr, g.n_expert, true),
+                                    : std::min(ExpertRunner::prefetch_need(xlay, res1, nullptr, g.n_expert, true),
                                                ExpertRunner::area_cap(chunk, false)));
         const uint64_t need2 =
-            ExpertRunner::bytes_needed(chunk, g.n_expert, true, true) +
-            std::min(ExpertRunner::prefetch_need(res2, res1, g.n_expert, true,
+            ExpertRunner::bytes_needed(xlay, chunk, g.n_expert, true, true) +
+            std::min(ExpertRunner::prefetch_need(xlay, res2, res1, g.n_expert, true,
                                                  chunk >= ExpertRunner::kShiftMinTokens ? o.prompt_shift : 0.0),
                      ExpertRunner::area_cap(chunk, true));
         const bool borrow = !o.no_prefill_borrow && d_res != nullptr;
@@ -3254,10 +3255,10 @@ int lamina::program::run_paths(int argc, char** argv) {
             probe.keep = (int64_t) pin1.size();   // the pinned slots are never lent
             int64_t chunk = o.prefill_chunk;
             while (chunk > 256 &&
-                   !probe.plan(lamina::prefill::Prefill::bytes_needed(g, ss, chunk, off, prompt_helpers)))
+                   !probe.plan(lamina::prefill::Prefill::bytes_needed(g, xlay, ss, chunk, off, prompt_helpers)))
                 chunk /= 2;
             if (chunk != o.prefill_chunk &&
-                probe.plan(lamina::prefill::Prefill::bytes_needed(g, ss, chunk, off, prompt_helpers))) {
+                probe.plan(lamina::prefill::Prefill::bytes_needed(g, xlay, ss, chunk, off, prompt_helpers))) {
                 std::fprintf(stderr,
                              "lamina: prompt chunk %lld -> %lld tokens so its buffers fit in the expert "
                              "cache\n",
@@ -3391,6 +3392,7 @@ int lamina::program::run_paths(int argc, char** argv) {
             }
         }
         pbuf.g = &g;
+        pbuf.lay = &xlay;
         pbuf.ss = &ss;
         if (d_res != nullptr) {
             pbuf.loan.cache = &xcache;
@@ -3442,7 +3444,7 @@ int lamina::program::run_paths(int argc, char** argv) {
         // With experts pinned in the lowest slots, the largest loan each GPU's prompt path can take must fit above
         // them (one that did not would allocate its buffers on a card the cache fills).  Its prefetch area holds a
         // layer's experts that neither GPU holds: at most those the pins leave.
-        const auto& lay = lamina::kernels::cpu::expert_layout();
+        const auto& lay = xlay;
         uint64_t stride = 0;
         for (int64_t l = 0; l < g.n_layers; ++l)
             stride = std::max<uint64_t>(stride,
@@ -3479,13 +3481,13 @@ int lamina::program::run_paths(int argc, char** argv) {
         };
         if (!o.no_prefill_borrow && !pin1.empty() &&
             !check(pbuf.lend, xcache, (int64_t) pin1.size(),
-                   lamina::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk, off) +
+                   lamina::prefill::Prefill::bytes_needed(g, xlay, ss, o.prefill_chunk, off) +
                        (off ? 0 : pre_area(miss1, false)),
                    "main GPU's", "its vram-only"))
             return false;
         if (!o.no_prefill_borrow && !work_pins[0].empty() &&
             !check(pbuf.lend2, gpu2.cache(), (int64_t) work_pins[0].size(),
-                   lamina::prefill::ExpertRunner::bytes_needed(o.prefill_chunk, g.n_expert, true, true) +
+                   lamina::prefill::ExpertRunner::bytes_needed(xlay, o.prefill_chunk, g.n_expert, true, true) +
                        pre_area(miss12, true),
                    "second GPU's", "its vram-only"))
             return false;
@@ -3702,7 +3704,7 @@ int lamina::program::run_paths(int argc, char** argv) {
                 const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) i];
                 return u * 1048576.0f - (float) rank[(size_t) i];
             };
-            const auto& lay = lamina::kernels::cpu::expert_layout();
+            const auto& lay = xlay;
             int64_t gave = 0, moved = 0;
             auto freeable = [&]() -> int64_t {   // mapped chunks wholly inside [lo, top):
                                                  // a chunk a live slot shares stays
@@ -3814,7 +3816,7 @@ int lamina::program::run_paths(int argc, char** argv) {
                 ++kvg.lo;
             }
             // the refills on one stream and one sync (a blocking copy each is a driver round trip per expert)
-            const auto& lay = lamina::kernels::cpu::expert_layout();
+            const auto& lay = xlay;
             std::vector<std::pair<size_t, int32_t>> filled;   // (residency index, slot), resident once landed
             size_t pi = 0;
             for (int64_t s = lo0; s < kvg.lo; ++s) {
@@ -3857,6 +3859,7 @@ int lamina::program::run_paths(int argc, char** argv) {
         vh.slot_off = xcache.slot_offsets();
         vh.slots = xcache.slots();
         vh.blob = thits.blob;
+        vh.layout = &xlay;
         ver.set_split_head(split_head.get());
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.max_window(), err) ||
             (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err))) {
@@ -4112,9 +4115,8 @@ int lamina::program::run_paths(int argc, char** argv) {
                         "mtp_max=%d lookup=%d vram_free_mib=%lld arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f second_gpu=%d tail_role_token=%lld engine=" LAMINA_VERSION " fork=lamina\n",
                         (long long) o.max_context, o.kv.c_str(), (long long) vram_slots, (long long) (vram_bytes >> 20),
-                        o.spec, o.spec, o.spec_lookup, (long long) (free_b >> 20),
-                        (long long) (lamina::kernels::cpu::expert_layout().total >> 20), pool.workers(), o.pcie_frac,
-                        o.spec_min_p, o.second_gpu, (long long) o.cache.tail_role);
+                        o.spec, o.spec, o.spec_lookup, (long long) (free_b >> 20), (long long) (xlay.total >> 20),
+                        pool.workers(), o.pcie_frac, o.spec_min_p, o.second_gpu, (long long) o.cache.tail_role);
         }
         print_cache();
         // --ple-io ram: READY only once the table is in RAM.  While it loads, its 28.8 GB of reads compete with the
@@ -5214,6 +5216,7 @@ int lamina::program::run_paths(int argc, char** argv) {
         vh.slot_off = xcache.slot_offsets();
         vh.slots = xcache.slots();
         vh.blob = thits.blob;
+        vh.layout = &xlay;
         ver.set_split_head(split_head.get());
         ver.set_logits_wanted(!o.window_logits.empty());
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.max_window(), err)) {

@@ -16,11 +16,6 @@
 #include <sstream>
 
 namespace lamina::kernels::cpu {
-namespace {
-ExpertLayout g_layout;
-}
-
-const ExpertLayout& expert_layout() { return g_layout; }
 
 int cpu_isa_cap() {
     // LAMINA_FORCE_ISA (tests, the experimental older-CPU builds): the engine's own dispatch acts as if this CPU
@@ -360,7 +355,7 @@ void act_quant_any(const float*, int, ActQ&) { std::abort(); }
 #endif
 
 #if !defined(LAMINA_NATIVE_EXPERTS)
-// Without ggml-cpu no native pack loads (expert_layout_load_text refuses), so these are never reached.
+// Without ggml-cpu no native pack loads (expert_layout_parse_text refuses), so these are never reached.
 bool native_experts_available() noexcept { return false; }
 bool native_fmt(int, int, int64_t, int64_t, NativeFmt&, std::string& err) {
     err = "built without native experts";
@@ -460,13 +455,6 @@ bool expert_layout_parse_text(const std::string& native_experts, int64_t n_layer
                               std::string& err) {
     std::istringstream in(native_experts);
     return native_layout_parse(in, n_layers, n_expert, out, err);
-}
-
-bool expert_layout_load_text(const std::string& native_experts, int64_t n_layers, int64_t n_expert, std::string& err) {
-    ExpertLayout L;
-    if (!expert_layout_parse_text(native_experts, n_layers, n_expert, L, err)) return false;
-    g_layout = std::move(L);
-    return true;
 }
 
 }   // namespace lamina::kernels::cpu

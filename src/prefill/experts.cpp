@@ -54,11 +54,11 @@ struct Alloc {
     }
 };
 
-size_t blob_cap() { return ((size_t) lamina::kernels::cpu::expert_layout().max_blob + 255) & ~(size_t) 255; }
+size_t blob_cap(const lamina::kernels::cpu::ExpertLayout& lay) { return ((size_t) lay.max_blob + 255) & ~(size_t) 255; }
 // a blob's bytes in the copy-ahead area: the cache slots' stride, the room after it for the bytes the down product
 // reads past its matrix (run_layer)
-uint64_t area_stride(int64_t layer) {
-    return (uint64_t) core::ExpertCache::slot_stride((int64_t) lamina::kernels::cpu::expert_layout().blob_bytes(layer));
+uint64_t area_stride(const lamina::kernels::cpu::ExpertLayout& lay, int64_t layer) {
+    return (uint64_t) core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(layer));
 }
 
 // the pinned upload block: NPTR x n_expert pointers, then the adds (at most 3 per row, 2 per expert) with each
@@ -73,8 +73,7 @@ bool mmq_layer(const lamina::kernels::cpu::NativeFmt& f) {
     }();
     return on && mmq::supported(f.gu_type) && mmq::supported(f.d_type);
 }
-bool mmq_any() {
-    const auto& lay = lamina::kernels::cpu::expert_layout();
+bool mmq_any(const lamina::kernels::cpu::ExpertLayout& lay) {
     for (const auto& f : lay.fmt)
         if (mmq_layer(f)) return true;
     return false;
@@ -93,6 +92,7 @@ struct ExpertRunner::Impl {
     std::function<bool()> pace;   // set_pace
     double shift = 0.0;           // set_shift
     core::ExpertSource* src = nullptr;
+    const lamina::kernels::cpu::ExpertLayout* lay = nullptr;   // the source's
     const core::ExpertCache* cache = nullptr;
     const int32_t* res = nullptr;
     int64_t n_expert = 0, max_chunk = 0, T = 0;   // T: the chunk the buffers are bound for
@@ -142,7 +142,8 @@ struct ExpertRunner::Impl {
     bool pre_live = false;
 
     // the same sequence counted (bytes_needed) or carved
-    static void carve(Alloc& a, int64_t T, int64_t n_expert, bool remote, bool streams, Impl* m, void** ws, bool& ok) {
+    static void carve(Alloc& a, const lamina::kernels::cpu::ExpertLayout& lay, int64_t T, int64_t n_expert, bool remote,
+                      bool streams, Impl* m, void** ws, bool& ok) {
         const size_t t = (size_t) T;
         uint16_t* input = remote ? a.take<uint16_t>(t * N, ok) : nullptr;
         float* sum = remote ? a.take<float>(t * N, ok) : nullptr;
@@ -157,10 +158,10 @@ struct ExpertRunner::Impl {
         uint16_t* dq_d = a.take<uint16_t>((size_t) G * N * FF, ok);
         uint8_t* stage[SLOTS] = {};   // G blobs and the room after the last for down's over-read (run_layer)
         if (streams)
-            for (auto& p : stage) p = a.take<uint8_t>((size_t) G * blob_cap() + core::ExpertCache::kSlotGuard, ok);
+            for (auto& p : stage) p = a.take<uint8_t>((size_t) G * blob_cap(lay) + core::ExpertCache::kSlotGuard, ok);
         void** ptrs = a.take<void*>((size_t) NPTR * (size_t) n_expert, ok);
         *ws = a.take<uint8_t>(GEMM_WS, ok);
-        const bool q = mmq_any();
+        const bool q = mmq_any(lay);
         uint8_t* xq = q ? a.take<uint8_t>(mmq::q8_bytes(ROWS, N), ok) : nullptr;
         int32_t* ident = q ? a.take<int32_t>((size_t) IDENT_ROWS, ok) : nullptr;
         if (m == nullptr) return;
@@ -209,11 +210,12 @@ ExpertRunner::~ExpertRunner() {
     if (m.remote && m.s) cudaStreamDestroy(m.s);
 }
 
-uint64_t ExpertRunner::bytes_needed(int64_t chunk, int64_t n_expert, bool remote, bool streams) {
+uint64_t ExpertRunner::bytes_needed(const lamina::kernels::cpu::ExpertLayout& lay, int64_t chunk, int64_t n_expert,
+                                    bool remote, bool streams) {
     Alloc a;
     bool ok = true;
     void* ws = nullptr;
-    Impl::carve(a, chunk, n_expert, remote, streams, nullptr, &ws, ok);
+    Impl::carve(a, lay, chunk, n_expert, remote, streams, nullptr, &ws, ok);
     return a.used;
 }
 
@@ -228,6 +230,7 @@ bool ExpertRunner::init(int device, int main_device, void* stream, core::ExpertS
     m.fast = m.fast || m.remote;
     m.piece_bytes = m.fast ? PIECE_REMOTE : PIECE_LOCAL;
     m.src = src;
+    m.lay = &src->layout();
     m.cache = cache;
     m.res = res;
     m.n_expert = n_expert;
@@ -264,7 +267,7 @@ bool ExpertRunner::init(int device, int main_device, void* stream, core::ExpertS
         return false;
     }
     m.gemm.init(m.s);
-    if (mmq_any()) m.mmq_ctx = std::make_unique<mmq::Context>();
+    if (mmq_any(*m.lay)) m.mmq_ctx = std::make_unique<mmq::Context>();
     // the input and the sums: pinned and portable, both GPUs copy them
     if (m.remote &&
         (cudaHostAlloc((void**) &m.h_input, (size_t) max_chunk * N * 2, cudaHostAllocPortable) != cudaSuccess ||
@@ -282,7 +285,7 @@ bool ExpertRunner::bind(void* region, uint64_t bytes, int64_t chunk, std::string
     m.pre_layer = -1;
     if (region == nullptr) {   // its own buffers, allocated once for the longest chunk, carved for this one
         if (m.owned == nullptr) {
-            const uint64_t need = bytes_needed(m.max_chunk, m.n_expert, m.remote, m.streams);
+            const uint64_t need = bytes_needed(*m.lay, m.max_chunk, m.n_expert, m.remote, m.streams);
             if (cudaMalloc(&m.owned, need) != cudaSuccess) {
                 m.owned = nullptr;
                 err = "prompt experts: " + std::to_string(need >> 20) + " MiB of device buffers";
@@ -302,7 +305,7 @@ bool ExpertRunner::bind(void* region, uint64_t bytes, int64_t chunk, std::string
     a.cap = bytes;
     bool ok = true;
     void* ws = nullptr;
-    Impl::carve(a, chunk, m.n_expert, m.remote, m.streams, &m, &ws, ok);
+    Impl::carve(a, *m.lay, chunk, m.n_expert, m.remote, m.streams, &m, &ws, ok);
     if (!ok) {
         err = "prompt experts: their buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
         return false;
@@ -320,7 +323,7 @@ bool ExpertRunner::bind(void* region, uint64_t bytes, int64_t chunk, std::string
 
 uint64_t ExpertRunner::bytes_for(int64_t chunk, const int32_t* skip) const {
     const Impl& m = *impl_;
-    return bytes_needed(chunk, m.n_expert, m.remote, m.streams) + prefetch_area(chunk, skip);
+    return bytes_needed(*m.lay, chunk, m.n_expert, m.remote, m.streams) + prefetch_area(chunk, skip);
 }
 
 uint64_t ExpertRunner::area_cap(int64_t chunk, bool fast) { return (uint64_t) chunk * (fast ? 300000ull : 30000ull); }
@@ -328,25 +331,24 @@ uint64_t ExpertRunner::area_cap(int64_t chunk, bool fast) { return (uint64_t) ch
 uint64_t ExpertRunner::prefetch_area(int64_t chunk, const int32_t* skip) const {
     const Impl& m = *impl_;
     const double shift = chunk >= kShiftMinTokens ? m.shift : 0.0;
-    return std::min(prefetch_need(m.res, skip, m.n_expert, m.streams, shift), area_cap(chunk, m.fast));
+    return std::min(prefetch_need(*m.lay, m.res, skip, m.n_expert, m.streams, shift), area_cap(chunk, m.fast));
 }
 
 uint64_t ExpertRunner::prefetch_need(const int32_t* skip) const {
     const Impl& m = *impl_;
-    return prefetch_need(m.res, skip, m.n_expert, m.streams, m.shift);
+    return prefetch_need(*m.lay, m.res, skip, m.n_expert, m.streams, m.shift);
 }
 
 void ExpertRunner::set_shift(double fraction) { impl_->shift = std::min(1.0, std::max(0.0, fraction)); }
 void ExpertRunner::set_fast_link(bool on) { impl_->fast = on; }
 void ExpertRunner::set_pace(std::function<bool()> f) { impl_->pace = std::move(f); }
 
-uint64_t ExpertRunner::prefetch_need(const int32_t* res, const int32_t* skip, int64_t n_expert, bool streams,
-                                     double shift) {
+uint64_t ExpertRunner::prefetch_need(const lamina::kernels::cpu::ExpertLayout& lay, const int32_t* res,
+                                     const int32_t* skip, int64_t n_expert, bool streams, double shift) {
     if (!streams) return 0;
-    const auto& lay = lamina::kernels::cpu::expert_layout();
     uint64_t most = 0;
     for (int64_t l = 0; l < lay.n_layers; ++l) {
-        const uint64_t stride = area_stride(l);
+        const uint64_t stride = area_stride(lay, l);
         uint64_t sum = 0;
         int64_t held = 0;   // by the other GPU (`skip`): --prompt-shift's share of them streams here too
         for (int64_t e = 0; e < n_expert; ++e) {
@@ -378,7 +380,7 @@ bool ExpertRunner::prefetch_begin(int64_t layer, int64_t chunk, const std::vecto
         if (!(res && res[e] >= 0)) m.pre_list.push_back(e);
     m.pre_gate = m.pre_live;
     if (m.fast) return true;   // in pieces while the prompt path waits for the GPU (prefetch_next)
-    m.pre_list.resize(std::min<size_t>(m.pre_list.size(), (size_t) (m.pre_end / area_stride(layer))));
+    m.pre_list.resize(std::min<size_t>(m.pre_list.size(), (size_t) (m.pre_end / area_stride(*m.lay, layer))));
     std::sort(m.pre_list.begin(), m.pre_list.end());
     while (prefetch_left())
         if (!prefetch_next(err)) return false;
@@ -388,7 +390,7 @@ bool ExpertRunner::prefetch_begin(int64_t layer, int64_t chunk, const std::vecto
 bool ExpertRunner::prefetch_left() const {
     const Impl& m = *impl_;
     if (m.pre_layer < 0 || m.pre_next >= m.pre_list.size()) return false;
-    return m.pre_at + area_stride(m.pre_layer) <= m.pre_end;
+    return m.pre_at + area_stride(*m.lay, m.pre_layer) <= m.pre_end;
 }
 
 void ExpertRunner::keep_for_pass(const std::vector<int32_t>& experts) {
@@ -410,8 +412,8 @@ bool ExpertRunner::prefetch_next(std::string& err) {
     if (!prefetch_left()) return true;
     OnDevice on(m.dev, m.remote, m.main);
     const int64_t layer = m.pre_layer;
-    const size_t bb = (size_t) lamina::kernels::cpu::expert_layout().blob_bytes(layer);
-    const size_t stride = (size_t) area_stride(layer);
+    const size_t bb = (size_t) m.lay->blob_bytes(layer);
+    const size_t stride = (size_t) area_stride(*m.lay, layer);
     if (m.pre_gate) {   // the previous layer's batches have read the area
         // pieces go out once they have: a copy queued behind a wait holds up every copy queued after it on this GPU's
         // copy engine (another stage's too, prefill/split.hpp); the main GPU's, all queued at once, wait there
@@ -509,7 +511,7 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
         }
         m.timed = false;
     }
-    const auto& lay = lamina::kernels::cpu::expert_layout();
+    const auto& lay = *m.lay;
     const auto& f = lay.fmt.empty() ? lamina::kernels::cpu::NativeFmt{} : lay.fmt[(size_t) layer];
     const size_t bb = (size_t) lay.blob_bytes(layer);
     const size_t stride = (bb + 255) & ~(size_t) 255;   // staging: a run of arena blobs lands as one copy when equal
@@ -551,7 +553,7 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
     int32_t* h_rows = h_adds + adds_cap(m.max_chunk, m.n_expert);
     float* h_w = (float*) (h_rows + (size_t) m.max_chunk * K);
     std::vector<int> rows_of(n_exp);
-    const uint64_t a_stride = m.pre_layer == layer ? area_stride(layer) : 0;
+    const uint64_t a_stride = m.pre_layer == layer ? area_stride(*m.lay, layer) : 0;
     for (size_t b = 0; b < batches.size(); ++b) {
         const auto [j0, j1] = batches[b];
         size_t streamed = 0;

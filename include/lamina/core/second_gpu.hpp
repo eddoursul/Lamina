@@ -17,6 +17,7 @@
 #pragma once
 
 #include "lamina/core/expert_cache.hpp"
+#include "lamina/kernels/cpu/expert_layout.hpp"
 
 #include <cuda_runtime.h>
 
@@ -35,7 +36,9 @@ public:
 
     /// Buffers for windows of up to `max_t` tokens with `k` routed experts each, on `device`; the caller then opens
     /// and fills `cache()` with that device current.  `main_device` is made current again after every call.
-    bool init(int device, int main_device, int64_t n_embd, int64_t n_ff, int max_t, int64_t k, std::string& err);
+    /// `lay`: the model's experts' layout (the run's, which outlives the tier).
+    bool init(int device, int main_device, int64_t n_embd, int64_t n_ff, int max_t, int64_t k,
+              const lamina::kernels::cpu::ExpertLayout& lay, std::string& err);
     ExpertCache& cache() { return cache_; }
     int device() const { return dev_; }
 
@@ -69,6 +72,7 @@ public:
     int64_t prefetch_copied = 0, prefetch_used = 0;   ///< experts copied ahead / of those, computed here
 
 private:
+    const lamina::kernels::cpu::ExpertLayout* lay_ = nullptr;   // init's
     bool graph_for(int gu_type, int d_type, int gu_act, int d_act, int groups, int part, bool prep,
                    cudaGraphExec_t& exec, std::string& err);
 

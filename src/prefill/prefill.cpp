@@ -97,7 +97,8 @@ bool g_hc_q8 = false;   // set_hc_q8
 // Chunks of T tokens: the chunk-long buffers, the sub-chunk ones, then the union of the steps a layer takes one after
 // the other on the stream.  (Staging copies run ahead on a copy stream only while the routed experts run, after the
 // host has waited for the stream, and the stream waits for them before the next step.)
-Bufs layout(Alloc& a, int64_t T, int64_t cap, int64_t max_blocks, bool offload, int helpers) {
+Bufs layout(Alloc& a, const lamina::kernels::cpu::ExpertLayout& xl, int64_t T, int64_t cap, int64_t max_blocks,
+            bool offload, int helpers) {
     const size_t t = (size_t) T, p = (size_t) std::min(T, SUB);
     Bufs b;
     b.w16 = a.take<uint16_t>((size_t) W16);
@@ -164,7 +165,7 @@ Bufs layout(Alloc& a, int64_t T, int64_t cap, int64_t max_blocks, bool offload, 
     b.sh_h = a.take<uint16_t>(p * 640);
     b.sg = a.take<float>(p);
     next();   // the routed experts
-    b.local_bytes = ExpertRunner::bytes_needed(T, NE, false, !offload);
+    b.local_bytes = ExpertRunner::bytes_needed(xl, T, NE, false, !offload);
     b.local = a.take<uint8_t>(b.local_bytes);
     next();
     a.used = u1;
@@ -442,11 +443,11 @@ cudaEvent_t Prefill::out_done(int64_t k) const {
     return m.out_live && k >= 0 && (size_t) k < m.ev_out.size() ? m.ev_out[(size_t) k] : nullptr;
 }
 
-uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, bool offload,
-                               int helpers) {
+uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const lamina::kernels::cpu::ExpertLayout& xl,
+                               const core::SessionState& ss, int64_t chunk, bool offload, int helpers) {
     const lamina::kernels::QsaShapes s = lamina::kernels::qsa_shapes(g);
     Alloc a;
-    layout(a, chunk, lamina::kernels::qsa_selection_width(lamina::kernels::kTopkMaxCells, s),
+    layout(a, xl, chunk, lamina::kernels::qsa_selection_width(lamina::kernels::kTopkMaxCells, s),
            ss.qsa_states[0].max_cells / s.idx_block + 2, offload, std::min(helpers, kMaxHelpers));
     return a.used;
 }
@@ -454,7 +455,8 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
 uint64_t Prefill::bytes_for(int64_t chunk) const {
     const Impl& m = *impl_;
     Alloc a;
-    layout(a, chunk, m.cap, m.max_blocks, m.offload != nullptr, (int) m.helpers.size());   // as bind carves them
+    layout(a, m.src->layout(), chunk, m.cap, m.max_blocks, m.offload != nullptr,
+           (int) m.helpers.size());   // as bind carves them
     return a.used + (m.offload == nullptr ? m.local.prefetch_area(chunk, nullptr) : 0);
 }
 
@@ -463,7 +465,8 @@ bool Prefill::bind(void* region, uint64_t bytes, int64_t chunk, std::string& err
     if (region == nullptr) {   // its own buffers, allocated once for the longest chunk, carved for this one
         if (m.owned == nullptr) {
             // (with room for every helper: set_helpers may come after the first bind)
-            const uint64_t need = bytes_needed(*m.g, *m.ss, m.max_chunk, m.offload != nullptr, kMaxHelpers);
+            const uint64_t need =
+                bytes_needed(*m.g, m.src->layout(), *m.ss, m.max_chunk, m.offload != nullptr, kMaxHelpers);
             if (cudaMalloc(&m.owned, need) != cudaSuccess) {
                 m.owned = nullptr;
                 err = "prefill: " + std::to_string(need >> 20) + " MiB of device buffers";
@@ -482,7 +485,7 @@ bool Prefill::bind(void* region, uint64_t bytes, int64_t chunk, std::string& err
     Alloc a;
     a.base = (uint8_t*) region;
     a.cap = bytes;
-    m.b = layout(a, chunk, m.cap, m.max_blocks, m.offload != nullptr, (int) m.helpers.size());
+    m.b = layout(a, m.src->layout(), chunk, m.cap, m.max_blocks, m.offload != nullptr, (int) m.helpers.size());
     if (!a.ok) {
         err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
         return false;

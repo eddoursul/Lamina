@@ -187,7 +187,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // ---- mapped staging (portable where the GPU tiers write: their rows and flags)
     const unsigned portable = cudaHostAllocMapped | cudaHostAllocPortable;
     list2_stride_ = (4 + (int64_t) (T * K) + 3) & ~3ll;
-    const auto& lay = lamina::kernels::cpu::expert_layout();
+    const auto& lay = *hits.layout;
     xk_layer_.assign((size_t) g.n_layers, 0);
     x1_layer_.assign((size_t) g.n_layers, 0);
     for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -307,7 +307,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         dplan_ = b.take<int32_t>(2 * (uint64_t) plan_stride_);
         res_ = b.take<int32_t>((uint64_t) res_words_);
         slot_ptr_ = b.take<unsigned long long>((uint64_t) hits.slots);
-        staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * lamina::kernels::cpu::expert_layout().max_blob);
+        staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * hits_.layout->max_blob);
         nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
         const bool rotated = lamina::kernels::cpu::hadamard_spec().any();
         hit_scratch_ =
@@ -970,7 +970,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             return p;
         };
         float* hit_out = hit_out_ + (size_t) tb * K * N;
-        const auto& lay = lamina::kernels::cpu::expert_layout();
+        const auto& lay = *hits_.layout;
         bool xk_ready = false;   // --expert-math exact: this group's Q8_K rows quantized for the hits
         auto grouped = [&](const Plan& p, const unsigned long long* gp, const int32_t* gs, const int32_t* gn) {
             // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
@@ -1643,8 +1643,7 @@ void Verifier::set_plan_slot(int grp) {
     sink_.start2 = base + plan_ptr_off_ + 4 * cap;
     const int G = groups_[last_t_] > 0 ? groups_[last_t_] : 1;
     const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
-    sink_.staging =
-        (unsigned long long) (staging_ + (size_t) (grp * per) * lamina::kernels::cpu::expert_layout().max_blob);
+    sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * hits_.layout->max_blob);
     sink_.staging_cap = per;
     if (n_tiers_ > 0) {
         sink_.gpu2_list = h_list2_ + (size_t) grp * (size_t) list2_stride_;

@@ -96,8 +96,8 @@ public:
               void* stream, ExpertRunner* offload, std::string& err);
 
     /// Device bytes of the buffers for chunks of `chunk` tokens (`helpers`: with that many of set_helpers' runners).
-    static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                 bool offload, int helpers = 0);
+    static uint64_t bytes_needed(const core::ModelGeometry& g, const lamina::kernels::cpu::ExpertLayout& xl,
+                                 const core::SessionState& ss, int64_t chunk, bool offload, int helpers = 0);
     /// Runners on other GPUs that take the experts their caches hold (initialized, bound by the caller; nothing
     /// streams to them): an expert this GPU's cache lacks goes to the `offload` runner when that GPU holds it, else to
     /// the first of these that holds it, and only the rest stream.  Each takes its share in two passes as `offload`

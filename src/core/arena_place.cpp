@@ -141,8 +141,7 @@ int64_t ArenaExpertSource::place_block(size_t q) const {
 
 uint8_t* ArenaExpertSource::place_addr(size_t q) const {
     const int64_t b = place_block(q);
-    return layer_base_[(size_t) b] +
-           (uint64_t) ((int64_t) q - place_off_[(size_t) b]) * lamina::kernels::cpu::expert_layout().blob_bytes(b);
+    return layer_base_[(size_t) b] + (uint64_t) ((int64_t) q - place_off_[(size_t) b]) * lay_->blob_bytes(b);
 }
 
 void ArenaExpertSource::note_swap(size_t q1, size_t q2) {
@@ -160,7 +159,7 @@ std::vector<std::pair<size_t, size_t>> ArenaExpertSource::plan_swaps(const std::
                                                                      const std::vector<uint8_t>& on_gpu) const {
     // in each class of blocks with equal blobs, the fast places for the experts that deserve them: the CPU's hottest,
     // its coldest, then the GPUs' coldest; the swaps move the others' out of the slow places
-    const auto& lay = lamina::kernels::cpu::expert_layout();
+    const auto& lay = *lay_;
     const int64_t L = (int64_t) layer_base_.size(), E = n_expert_;
     std::map<uint64_t, std::vector<int64_t>> classes;
     for (int64_t b = 0; b < L; ++b)
@@ -184,7 +183,7 @@ std::vector<std::pair<size_t, size_t>> ArenaExpertSource::plan_swaps(const std::
 }
 
 bool ArenaExpertSource::place(const std::vector<int32_t>& rank, const std::vector<uint8_t>& on_gpu, std::string& line) {
-    const auto& lay = lamina::kernels::cpu::expert_layout();
+    const auto& lay = *lay_;
     const int64_t L = (int64_t) layer_base_.size(), E = n_expert_;
     if (L == 0 || rank.size() != (size_t) (L * E) || on_gpu.size() != (size_t) (L * E)) {
         line = "--arena-place: no arena, or a ranking for a different geometry";
@@ -317,7 +316,7 @@ size_t ArenaExpertSource::replan(const std::vector<int32_t>& rank, const std::ve
 }
 
 size_t ArenaExpertSource::replace_some(size_t max) {
-    const auto& lay = lamina::kernels::cpu::expert_layout();
+    const auto& lay = *lay_;
     if (swap_buf_.size() < lay.max_blob) swap_buf_.resize(lay.max_blob);
     // LAMINA_LOAD_VERIFY=1: both moved blobs read again from the model and compared (a test)
     static const bool verify = [] {

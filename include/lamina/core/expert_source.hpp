@@ -22,6 +22,7 @@
 #pragma once
 
 #include "lamina/core/expert_cache.hpp"
+#include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/cpu/pool.hpp"
 
 #include <atomic>
@@ -49,6 +50,8 @@ public:
     /// reused staging buffer - otherwise the pool would read the next expert's bytes while computing this one.
     virtual const uint8_t* blob(int64_t layer, int64_t expert) = 0;
 
+    /// The experts' layout: each layer's formats and blob bytes (the model's, as its run read them from the pack).
+    virtual const lamina::kernels::cpu::ExpertLayout& layout() const = 0;
     /// Blobs touched, for the driver to report.  A source that does not count returns 0.
     virtual int64_t reads() const { return 0; }
 
@@ -240,6 +243,9 @@ public:
     /// `note()` and the load rate, because those are the two numbers that say whether the arena is the one that was
     /// asked for.
     bool open(int64_t n_layers, int64_t n_expert, int threads, std::string& err);
+    /// Before open(): the model's experts' layout (the run's, which outlives the arena).
+    void set_layout(const lamina::kernels::cpu::ExpertLayout& lay) { lay_ = &lay; }
+    const lamina::kernels::cpu::ExpertLayout& layout() const override { return *lay_; }
     /// Before open(): the model's GGUF shards (lamina::gguf_split_paths), whose expert tensors are found by name.
     void set_gguf(const std::vector<std::string>& shards) { gguf_ = shards; }
     /// Before open(): the experts (n_layers x n_expert, non-zero) that live only in VRAM.  The arena leaves them
@@ -289,6 +295,7 @@ public:
     double load_gib_per_second() const { return gib_per_s_; }
 
 private:
+    const lamina::kernels::cpu::ExpertLayout* lay_ = nullptr;   ///< set_layout's
     std::vector<uint8_t*> layer_base_;        ///< each layer's experts: a pinned block, or a part of `tail_`
     std::vector<const uint8_t*> layer_dev_;   ///< the device alias of each pinned layer (null for the others)
     std::vector<uint8_t*> blocks_;            ///< the pinned blocks, owned (layers [0, blocks_.size()))
