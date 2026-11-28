@@ -4436,26 +4436,17 @@ struct Engine {
     }
     /// The ranking the heat makes, written to --expert-profile-save: at a request's end once the time has passed
     /// (`now`: whenever routing was counted).  A pair's score is its share of the heat plus its share by the ranking
-    /// the start had (1 / (its place + 1) over the places' sum: as Flash-Next's learned profile blends them, the
-    /// experts routed in general stay near the front after a run on one subject).
+    /// the start had (Flash-Next's learned profile, the experts routed in general kept near the front after a run on
+    /// one subject), both over all pairs rather than a layer's: the looped layers' heat counts each visit.
     void profile_write(bool now) {
         if (profile_save.empty() || !profile_new || !m->in_ram) return;
         if (!now && std::chrono::duration<double>(Clock::now() - profile_at).count() < profile_every) return;
-        const size_t nl = m->layers.size(), E = (size_t) m->g.n_expert, R = m->ranked.size();
-        double all = 0, harmonic = 0;
-        for (const std::vector<float>& h : heat)
-            for (const float x : h) all += x;
-        for (size_t r = 0; r < R; ++r) harmonic += 1.0 / (double) (r + 1);
-        std::vector<std::pair<double, int32_t>> score(R);   // (score, the start's place)
-        for (size_t r = 0; r < R; ++r) {
-            const auto [l, e] = m->ranked[r];
-            score[r] = {(all > 0 ? (double) heat[(size_t) l][(size_t) e] / all : 0.0) +
-                            1.0 / (double) (r + 1) / harmonic,
-                        (int32_t) r};
-        }
-        std::stable_sort(score.begin(), score.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-        std::vector<std::pair<int32_t, int32_t>> ranked;
-        for (const auto& x : score) ranked.push_back(m->ranked[(size_t) x.second]);
+        const size_t nl = m->layers.size(), E = (size_t) m->g.n_expert;
+        std::vector<double> h(nl * E);
+        for (size_t l = 0; l < nl; ++l)
+            for (size_t e = 0; e < E; ++e) h[l * E + e] = heat[l][e];
+        const std::vector<std::pair<int32_t, int32_t>> ranked =
+            lamina::core::blend_learned_profile((int64_t) nl, (int64_t) E, h, m->ranked, 1.0, false);
         std::string err;
         if (!lamina::core::write_expert_profile(profile_save, (int64_t) nl, (int64_t) E, ranked, err))
             std::fprintf(stderr, "lamina: the experts' ranking was not saved: %s\n", err.c_str());

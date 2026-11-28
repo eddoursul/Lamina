@@ -9,6 +9,7 @@
 // implementation of the same blend.
 #include "lamina/core/expert_cache.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -130,6 +131,35 @@ int main(int argc, char** argv) {
     const std::vector<double> heat2 = {0.0, 0.0, 0.0, 5.0};
     const std::vector<Pair> b2 = lamina::core::blend_learned_profile(2, 2, heat2, prior2);
     check(b2.size() == 4 && b2[0] == Pair(1, 1) && b2[1] == Pair(0, 0), "the blend ranks across layers by score");
+    {   // over all pairs (a model whose looped layers count each visit): a pair's share of all the heat plus 1 / (its
+        // start place + 1) over the places' sum taken place by place, stable by score - written out here directly
+        const int64_t L3 = 5, E3 = 37;
+        std::vector<Pair> start;
+        for (int64_t e = 0; e < E3; ++e)
+            for (int64_t l = 0; l < L3; ++l) start.emplace_back((int32_t) l, (int32_t) e);
+        uint32_t rng = 7;
+        auto next = [&] {
+            rng = rng * 1664525u + 1013904223u;
+            return rng >> 8;
+        };
+        for (size_t i = start.size(); i-- > 1;) std::swap(start[i], start[next() % (i + 1)]);
+        std::vector<float> heat_f((size_t) (L3 * E3));
+        for (float& x : heat_f) x = (float) (next() % 40) * 0.37f;   // zeros and equal counts among them
+        double all = 0, places = 0;
+        for (const float x : heat_f) all += x;
+        for (size_t r = 0; r < start.size(); ++r) places += 1.0 / (double) (r + 1);
+        std::vector<std::pair<double, size_t>> score(start.size());
+        for (size_t r = 0; r < start.size(); ++r) {
+            const double h = heat_f[(size_t) start[r].first * (size_t) E3 + (size_t) start[r].second];
+            score[r] = {(all > 0 ? h / all : 0.0) + 1.0 / (double) (r + 1) / places, r};
+        }
+        std::stable_sort(score.begin(), score.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::vector<Pair> want3;
+        for (const auto& x : score) want3.push_back(start[x.second]);
+        const std::vector<double> heat3(heat_f.begin(), heat_f.end());
+        check(lamina::core::blend_learned_profile(L3, E3, heat3, start, 1.0, false) == want3,
+              "the blend over all pairs: the shares of all the heat and of the start's places, to the bit");
+    }
     if (fails == 0) std::puts("expert_profile_save_test: OK");
     return fails == 0 ? 0 : 1;
 }
