@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -46,7 +47,8 @@ std::wstring widen(const std::string& s) {
 }   // namespace
 
 bool read_slices(const std::vector<SliceRun>& runs, int threads, bool uncached, uint64_t piece,
-                 const std::function<uint8_t*(int)>& base, std::string& err, double* seconds) {
+                 const std::function<uint8_t*(int)>& base, std::string& err, double* seconds,
+                 const std::function<void(int)>& done) {
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<Piece> pieces;
     uint64_t largest = 0;
@@ -64,6 +66,14 @@ bool read_slices(const std::vector<SliceRun>& runs, int threads, bool uncached, 
         for (int64_t i = 0; i < s.count; i += k) pieces.push_back({r, i, std::min(k, s.count - i), 0, 0});
         largest = std::max(largest, (uint64_t) k * s.bytes);
     }
+    // with `done`: each group's pieces still to read, and each piece's group's counter
+    std::map<int, size_t> group_slot;
+    std::vector<size_t> piece_slot(done ? pieces.size() : 0);
+    for (size_t p = 0; p < piece_slot.size(); ++p)
+        piece_slot[p] = group_slot.emplace(runs[pieces[p].run].group, group_slot.size()).first->second;
+    std::unique_ptr<std::atomic<int64_t>[]> left(new std::atomic<int64_t>[std::max<size_t>(1, group_slot.size())]);
+    for (size_t g = 0; g < group_slot.size(); ++g) left[g].store(0);
+    for (const size_t g : piece_slot) left[g].fetch_add(1);
     std::atomic<size_t> next{0};
     std::atomic<bool> bad{false};
     std::mutex err_mu;
@@ -186,6 +196,7 @@ bool read_slices(const std::vector<SliceRun>& runs, int threads, bool uncached, 
             }
             if (uncached) (void) posix_fadvise(fd, (off_t) at, (off_t) n, POSIX_FADV_DONTNEED);
 #endif
+            if (done && left[piece_slot[p]].fetch_sub(1, std::memory_order_acq_rel) == 1) done(s.group);
         }
 #if defined(_WIN32)
         for (auto& [p, h] : handles)

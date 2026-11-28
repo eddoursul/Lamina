@@ -10,6 +10,7 @@
 #include "lamina/kernels/quantize_act.hpp"
 #include "lamina/kernels/s2_expert_grouped.hpp"
 #include "lamina/platform/memory.hpp"
+#include "lamina/platform/slice_read.hpp"
 
 #include <cuda_runtime.h>
 
@@ -36,7 +37,6 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/uio.h>
 #include <unistd.h>
 #endif
 
@@ -470,8 +470,12 @@ bool locate_experts_gguf(const std::vector<std::string>& shards, const lamina::k
 }
 
 // `idx` (empty, or per (layer, expert)): an expert's place among its layer's blobs, -1 for one left out (only in VRAM,
-// `skipped` bytes in all).  `ready` (or null): called before a layer is read, until its place in `layer_base` exists
-// (false: stop, the load fails).
+// `skipped` bytes in all).  `ready` (or null): asked before each piece of a layer, until its place in `layer_base`
+// exists (false: stop, the load fails).  `done` (or null): a layer whose every piece is in place.  Each layer's three
+// matrices are runs of the experts the arena holds at consecutive places (an expert's slice of a matrix is contiguous
+// in the file and their order the file's), read in pieces of a few MiB on `threads` threads, past the OS file cache
+// with `uncached` (platform/slice_read.hpp: on Windows fread through it - upstream #230: MSVC's std::ifstream::read
+// splits a request into 4095-byte freads - or unbuffered reads past it; on Linux preadv straight into the places).
 LoadStats load_experts_gguf(const std::vector<std::string>& shards, const std::vector<GgufSpan>& spans,
                             const std::vector<uint8_t*>& layer_base, const lamina::kernels::cpu::ExpertLayout& lay,
                             int threads, const std::function<void(int64_t)>& done = nullptr,
@@ -479,193 +483,57 @@ LoadStats load_experts_gguf(const std::vector<std::string>& shards, const std::v
                             const std::function<bool(int64_t)>& ready = nullptr, bool uncached = false) {
     LoadStats st;
     st.layers = (uint64_t) lay.n_layers;
-    const auto t0 = std::chrono::steady_clock::now();
-    std::atomic<int64_t> next{0};
-    std::atomic<bool> bad{false};
-#if !defined(_WIN32)
-    // Linux: a role tensor's slices read with preadv straight into their places in the blobs, LAMINA_LOAD_BATCH
-    // experts (16) a call - one large forward read, as the staged copy made, without the staging buffer and its copy
-    static const int batch = [] {
-        const char* v = std::getenv("LAMINA_LOAD_BATCH");
-        return v != nullptr && std::atoi(v) > 0 ? std::min(std::atoi(v), 512) : 16;
-    }();
-    auto worker = [&]() {
-        std::vector<int> fds(shards.size(), -1);
-        std::vector<struct iovec> iov((size_t) batch);
-        // reads `n` iovecs from `at`, a short read resumed where it stopped
-        auto read_all = [](int fd, struct iovec* v, int n, uint64_t at) {
-            while (n > 0) {
-                const ssize_t r = ::preadv(fd, v, n, (off_t) at);
-                if (r <= 0) return false;
-                at += (uint64_t) r;
-                for (size_t left = (size_t) r; left > 0 && n > 0;) {
-                    if (left >= v->iov_len) {
-                        left -= v->iov_len;
-                        ++v;
-                        --n;
-                    } else {
-                        v->iov_base = (uint8_t*) v->iov_base + left;
-                        v->iov_len -= left;
-                        left = 0;
-                    }
+    std::vector<lamina::platform::SliceRun> runs;
+    std::vector<char> any((size_t) lay.n_layers, 0);   // a layer with a run: one with an expert in RAM
+    for (int64_t l = 0; l < lay.n_layers; ++l) {
+        const auto& fm = lay.fmt[(size_t) l];
+        const uint64_t blob = lay.bytes[(size_t) l];
+        const uint64_t per[3] = {fm.up_off, fm.up_off, blob - fm.down_off};
+        const uint64_t at[3] = {0, fm.up_off, fm.down_off};
+        const int32_t* ix = idx.empty() ? nullptr : idx.data() + (size_t) l * (size_t) lay.n_expert;
+        for (int r = 0; r < 3; ++r) {
+            const GgufSpan& sp = spans[(size_t) (3 * l + r)];
+            for (int64_t e0 = 0; e0 < lay.n_expert;) {
+                if (ix != nullptr && ix[e0] < 0) {   // only in VRAM
+                    ++e0;
+                    continue;
                 }
+                int64_t e1 = e0 + 1;   // the run: the next experts at the next places
+                while (e1 < lay.n_expert && (ix == nullptr || ix[e1] == ix[e1 - 1] + 1)) ++e1;
+                lamina::platform::SliceRun s;
+                s.path = shards[sp.shard];
+                s.offset = sp.offset + (uint64_t) e0 * per[r];
+                s.bytes = per[r];
+                s.dst_off = (uint64_t) (ix != nullptr ? ix[e0] : e0) * blob + at[r];
+                s.stride = blob;
+                s.count = e1 - e0;
+                s.group = (int) l;
+                runs.push_back(s);
+                any[(size_t) l] = 1;
+                e0 = e1;
             }
-            return true;
-        };
-        for (;;) {
-            const int64_t l = next.fetch_add(1);
-            if (l >= lay.n_layers || bad) break;
-            if (ready && !ready(l)) {
-                bad = true;
-                break;
-            }
-            const auto& fm = lay.fmt[(size_t) l];
-            const uint64_t blob = lay.bytes[(size_t) l];
-            const uint64_t per[3] = {fm.up_off, fm.up_off, blob - fm.down_off};
-            const uint64_t at[3] = {0, fm.up_off, fm.down_off};
-            const int32_t* ix = idx.empty() ? nullptr : idx.data() + (size_t) l * (size_t) lay.n_expert;
-            for (int r = 0; r < 3 && !bad; ++r) {
-                const GgufSpan& sp = spans[(size_t) (3 * l + r)];
-                int& fd = fds[sp.shard];
-                if (fd < 0) {
-                    fd = ::open(shards[sp.shard].c_str(), O_RDONLY | O_CLOEXEC);
-                    if (fd >= 0) (void) posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
-                }
-                if (fd < 0) {
-                    bad = true;
-                    break;
-                }
-                // runs of up to `batch` experts the arena holds, one forward read each
-                for (int64_t e0 = 0; e0 < lay.n_expert;) {
-                    if (ix != nullptr && ix[e0] < 0) {
-                        ++e0;
-                        continue;
-                    }   // only in VRAM
-                    int n = 0;
-                    for (; n < batch && e0 + n < lay.n_expert && (ix == nullptr || ix[e0 + n] >= 0); ++n) {
-                        const int64_t at_e = ix != nullptr ? ix[e0 + n] : e0 + n;
-                        iov[(size_t) n] = {layer_base[(size_t) l] + (uint64_t) at_e * blob + at[r], (size_t) per[r]};
-                    }
-                    if (!read_all(fd, iov.data(), n, sp.offset + (uint64_t) e0 * per[r])) {
-                        bad = true;
-                        break;
-                    }
-                    if (uncached)   // --no-file-cache: the pages just read leave the page cache
-                        (void) posix_fadvise(fd, (off_t) (sp.offset + (uint64_t) e0 * per[r]),
-                                             (off_t) ((uint64_t) n * per[r]), POSIX_FADV_DONTNEED);
-                    e0 += n;
-                }
-            }
-            if (!bad && done) done(l);
         }
-        for (int fd : fds)
-            if (fd >= 0) ::close(fd);
-    };
-#else
-    // fread on a FILE* (upstream #230: MSVC's std::ifstream::read splits a request into 4095-byte freads, 6.2 GiB/s
-    // from the file cache against 9.0, 1.6 from the drive against 4.2-4.4); the copy through the cache leaves the file
-    // there for the next start.  --no-file-cache: unbuffered reads (FILE_FLAG_NO_BUFFERING), 4 KB aligned, into an
-    // aligned staging buffer (4.3-4.4 GiB/s from this PC's drive)
-    auto worker = [&]() {
-        std::vector<FILE*> files(shards.size(), nullptr);
-        std::vector<HANDLE> handles(shards.size(), INVALID_HANDLE_VALUE);
-        std::vector<uint8_t> buf;
-        uint8_t* abuf = nullptr;   // the unbuffered reads' staging
-        size_t abuf_bytes = 0;
-        for (;;) {
-            const int64_t l = next.fetch_add(1);
-            if (l >= lay.n_layers || bad) break;
-            if (ready && !ready(l)) {
-                bad = true;
-                break;
-            }
-            const auto& fm = lay.fmt[(size_t) l];
-            const uint64_t blob = lay.bytes[(size_t) l];
-            const uint64_t per[3] = {fm.up_off, fm.up_off, blob - fm.down_off};
-            const uint64_t at[3] = {0, fm.up_off, fm.down_off};
-            const int32_t* ix = idx.empty() ? nullptr : idx.data() + (size_t) l * (size_t) lay.n_expert;
-            for (int r = 0; r < 3 && !bad; ++r) {
-                const GgufSpan& sp = spans[(size_t) (3 * l + r)];
-                const uint64_t total = per[r] * (uint64_t) lay.n_expert, chunk = per[r] * 16;   // 16 experts a read
-                FILE*& f = files[sp.shard];
-                HANDLE& h = handles[sp.shard];
-                if (uncached) {
-                    if (h == INVALID_HANDLE_VALUE) {
-                        const std::string& s = shards[sp.shard];
-                        std::wstring w((size_t) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0), L'\0');
-                        MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), (int) w.size());
-                        h = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                        FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-                    }
-                    if (h == INVALID_HANDLE_VALUE) {
-                        bad = true;
-                        break;
-                    }
-                    const size_t need = (size_t) chunk + 2 * 4096;
-                    if (abuf_bytes < need) {
-                        if (abuf != nullptr) VirtualFree(abuf, 0, MEM_RELEASE);
-                        abuf = (uint8_t*) VirtualAlloc(nullptr, need, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-                        abuf_bytes = abuf != nullptr ? need : 0;
-                    }
-                    if (abuf == nullptr) {
-                        bad = true;
-                        break;
-                    }
-                } else {
-                    if (f == nullptr) f = std::fopen(shards[sp.shard].c_str(), "rb");
-                    if (f == nullptr) {
-                        bad = true;
-                        break;
-                    }
-                    buf.resize((size_t) chunk);
-                }
-                for (uint64_t pos = 0; pos < total; pos += chunk) {
-                    const uint64_t n = std::min<uint64_t>(chunk, total - pos);
-                    const uint8_t* src = buf.data();
-                    if (uncached) {   // from the sector below to the one past the end
-                        const uint64_t at0 = (sp.offset + pos) / 4096 * 4096, head = sp.offset + pos - at0;
-                        OVERLAPPED ov{};
-                        ov.Offset = (DWORD) at0;
-                        ov.OffsetHigh = (DWORD) (at0 >> 32);
-                        DWORD got = 0;
-                        if (!ReadFile(h, abuf, (DWORD) ((head + n + 4095) / 4096 * 4096), &got, &ov) ||
-                            got < head + n) {
-                            bad = true;
-                            break;
-                        }
-                        src = abuf + head;
-                    } else if (_fseeki64(f, (long long) (sp.offset + pos), SEEK_SET) != 0 ||
-                               std::fread(buf.data(), 1, (size_t) n, f) != (size_t) n) {
-                        bad = true;
-                        break;
-                    }
-                    for (uint64_t k = 0; k < n / per[r]; ++k) {
-                        const uint64_t e = pos / per[r] + k;
-                        if (ix != nullptr && ix[e] < 0) continue;   // only in VRAM
-                        const uint64_t at_e = ix != nullptr ? (uint64_t) ix[e] : e;
-                        std::memcpy(layer_base[(size_t) l] + at_e * blob + at[r], src + k * per[r], (size_t) per[r]);
-                    }
-                }
-            }
-            if (!bad && done) done(l);
-        }
-        for (FILE* f : files)
-            if (f != nullptr) std::fclose(f);
-        for (HANDLE h : handles)
-            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-        if (abuf != nullptr) VirtualFree(abuf, 0, MEM_RELEASE);
-    };
-#endif
-    std::vector<std::thread> pool;
-    for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
-    worker();
-    for (auto& t : pool) t.join();
-    if (bad) {
+    }
+    std::string err;
+    double seconds = 0.0;
+    // 2 MiB pieces through the OS file cache (IQ3_S's experts at 9.4-9.6 GiB/s on this PC, 9.3-9.5 at 4 MiB, 8.5 at
+    // 8, 7.5 at 32; at 1 MiB 9.5-9.6, but UD-Q4_K_XL's slices of up to 1.3 MB would be read in two parts), 8 MiB past
+    // it (4.4-4.5 GiB/s from this PC's drive, 8 to 64 MiB within 2%)
+    const uint64_t piece = (uint64_t) (uncached ? 8 : 2) << 20;
+    const bool ok = lamina::platform::read_slices(
+        runs, std::max(1, threads), uncached, piece,
+        [&](int g) -> uint8_t* { return ready && !ready(g) ? nullptr : layer_base[(size_t) g]; }, err, &seconds,
+        done ? std::function<void(int)>([&](int g) { done(g); }) : std::function<void(int)>());
+    if (!ok) {
         st.seconds = -1.0;
         return st;
     }
+    // a layer whose experts are all only in VRAM has no piece to read: done too (its place still holds a page)
+    if (done)
+        for (int64_t l = 0; l < lay.n_layers; ++l)
+            if (!any[(size_t) l]) done(l);
     st.bytes = lay.total - skipped;
-    st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    st.seconds = seconds;
     return st;
 }
 // Pageable memory for the arena's layers past the pinning budget.
