@@ -1661,9 +1661,10 @@ struct Engine {
     float* rows_h = nullptr;                     // pinned: the CPU's rows, packed
     // The card of the RAM experts (--expert-gpu N, a CUDA ordinal): every expert's RAM copy in its VRAM too, a decode
     // forward's entries without a slot computed there - the routing's groups, the rows sent over and rounded to q8_1 -
-    // in place of the CPU's; the rows back into rows_h and to this card behind that card's event.  Prompt chunks keep
-    // the CPU and the uploads.  A main RTX 3090 with 6 GiB of experts, the other RTX 3090 that card: 600 tokens along
-    // the thinking text with the drafter 95.7 / 96.1 -> 135.8 / 136.6 tok/s, a token at a time the same.
+    // in place of the CPU's, that card reading the rows from moe_h and writing its rows into rows_h through the
+    // mapping; this card copies them behind that card's event.  Prompt chunks keep the CPU and the uploads.  A main RTX
+    // 3090 with 6 GiB of experts, the other RTX 3090 that card: 600 tokens along the thinking text with the
+    // drafter 95.7 / 96.1 -> 135.8 / 136.6 tok/s, a token at a time the same.
     struct XCard {
         int dev = -1;
         cudaStream_t st = nullptr;
@@ -1671,9 +1672,9 @@ struct Engine {
         std::vector<std::vector<unsigned long long>> blob;   // [layer][expert]: its copy there, or 0
         unsigned long long *ptr_h = nullptr, *ptr_d = nullptr;
         int32_t *tab_h = nullptr, *tab_d = nullptr;   // the groups' starts, their count, the entries' rows and tokens
-        float* x_d = nullptr;
+        const float* nrm_d = nullptr;                 // moe_h's rows on that card (a pinned buffer: the mapping)
         void *xq_d = nullptr, *scratch = nullptr;
-        float* out_d = nullptr;
+        float* rows_d = nullptr;   // rows_h on that card
     };
     std::unique_ptr<XCard> xc;
     int expert_gpu = -1;
@@ -3277,10 +3278,12 @@ struct Engine {
                 xc->ptr_d = dzero<unsigned long long>(n_ent);
                 xc->tab_h = hzero<int32_t>(3 * n_ent + 2);
                 xc->tab_d = dzero<int32_t>(3 * n_ent + 2);
-                xc->x_d = dzero<float>((size_t) kMaxT * N);
+                int32_t* moe_d = nullptr;
+                CK(cudaHostGetDevicePointer((void**) &moe_d, moe_h, 0));
+                xc->nrm_d = (const float*) (moe_d + n_ent);
+                CK(cudaHostGetDevicePointer((void**) &xc->rows_d, rows_h, 0));
                 xc->xq_d = dzero<uint8_t>((size_t) kMaxT * (N / 32) * 36);
                 xc->scratch = dzero<uint8_t>(K::native_expert_scratch_bytes((int64_t) n_ent, g.n_ff));
-                xc->out_d = dzero<float>(n_ent * N);
                 std::fprintf(
                     stderr,
                     "lamina: the RAM experts' copies on GPU %d too: %.2f GiB, a decode forward's entries without "
@@ -4760,13 +4763,11 @@ struct Engine {
             const OnDevice dv(x.dev);
             CK(cudaMemcpyAsync(x.ptr_d, x.ptr_h, (size_t) ng * 8, cudaMemcpyHostToDevice, x.st));
             CK(cudaMemcpyAsync(x.tab_d, x.tab_h, (size_t) (ng + 2 + 2 * k) * 4, cudaMemcpyHostToDevice, x.st));
-            CK(cudaMemcpyAsync(x.x_d, nrm, (size_t) T * N * 4, cudaMemcpyHostToDevice, x.st));
-            K::quantize_q8_1_rows(x.x_d, T, N, x.xq_d, x.st);
+            K::quantize_q8_1_rows(x.nrm_d, T, N, x.xq_d, x.st);
             K::NativeExpertLayout xl = L.gl;
             xl.x_il = false;
             K::native_expert_grouped(xl, x.ptr_d, x.tab_d, x.tab_d + ng + 1, x.tab_d + ng + 2, x.tab_d + ng + 2 + k, ng,
-                                     k, x.xq_d, (int64_t) (N / 32) * 36, x.scratch, x.out_d, x.st);
-            CK(cudaMemcpyAsync(rows_h, x.out_d, (size_t) k * N * 4, cudaMemcpyDeviceToHost, x.st));
+                                     k, x.xq_d, (int64_t) (N / 32) * 36, x.scratch, x.rows_d, x.st);
             CK(cudaEventRecord(x.ev, x.st));
         } else {
             pool->run_split_multi_native(L.fmt, jobs.data(), (int) jobs.size());
