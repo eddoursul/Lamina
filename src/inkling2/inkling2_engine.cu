@@ -1651,15 +1651,15 @@ struct Engine {
     std::string profile_save;      // --expert-profile-save: the ranking the heat makes, written there
     double profile_every = 60.0;   // --expert-profile-save-every (seconds here)
     Clock::time_point profile_at = Clock::now();
-    bool profile_new = false;                    // routing counted since the last save
-    std::vector<lamina::core::VmmChunk> spare;   // chunks unmapped and not yet mapped elsewhere
-    bool moe_cuts = false;                       // the forward under way sends its routing to the host
-    int32_t* moe_h = nullptr;                    // pinned: a visit's routed experts
-                                                 // [kMaxT * top_k], then its MoE input [kMaxT][N]
-    int32_t* bell_h = nullptr;                   // pinned: -1, then a copy's last word once the
-                                                 // copies before it have landed (a decode forward's
-                                                 // entries without a slot, a chunk's first routed id)
-    float* rows_h = nullptr;                     // pinned: the CPU's rows, packed
+    bool profile_new = false;      // routing counted since the last save
+    lamina::core::VmmPool spare;   // chunks unmapped and not yet mapped elsewhere
+    bool moe_cuts = false;         // the forward under way sends its routing to the host
+    int32_t* moe_h = nullptr;      // pinned: a visit's routed experts
+                                   // [kMaxT * top_k], then its MoE input [kMaxT][N]
+    int32_t* bell_h = nullptr;     // pinned: -1, then a copy's last word once the
+                                   // copies before it have landed (a decode forward's
+                                   // entries without a slot, a chunk's first routed id)
+    float* rows_h = nullptr;       // pinned: the CPU's rows, packed
     // The card of the RAM experts (--expert-gpu N, a CUDA ordinal): every expert's RAM copy in its VRAM too, a decode
     // forward's entries without a slot computed there - the routing's groups, the rows sent over and rounded to q8_1 -
     // in place of the CPU's, that card reading the rows from moe_h and writing its rows into rows_h through the
@@ -1811,7 +1811,7 @@ struct Engine {
                 if (im.there != nullptr) (void) cudaFree(im.there);
         }
         (void) cudaSetDevice(main_dev);
-        for (const lamina::core::VmmChunk h : spare) lamina::core::vmm_chunk_free(h);
+        spare.release_all();
         for (Card& c : cards) {   // a card's memory is freed with the card current
             if (cudaSetDevice(c.dev) != cudaSuccess) continue;
             (void) cudaStreamSynchronize(c.st);
@@ -2751,7 +2751,7 @@ struct Engine {
             if (h == 0 && hs == 0) return true;
             size_t fr = 0, tot = 0;
             CK(cudaMemGetInfo(&fr, &tot));
-            const int64_t have = (int64_t) spare.size() + (fr > reserve ? (int64_t) ((fr - reserve) / G) : 0);
+            const int64_t have = spare.room(fr, reserve);
             bool room = h * ranges <= have;
             if (room && hs > 0) {
                 const OnDevice dv(sat->dev);
@@ -2771,7 +2771,7 @@ struct Engine {
             if (!V.k_vm) continue;
             const bool there = on_sat((int) (&V - visits.data()));
             const OnDevice dv(there ? sat->dev : -1);
-            auto take = [&] { return there ? (lamina::core::VmmChunk) 0 : take_spare(); };   // (the spare chunks
+            auto take = [&] { return there ? (lamina::core::VmmChunk) 0 : spare.take(); };   // (the spare chunks
                                                                                              // are this card's)
             if (!V.k_vm->map_range(c0, c1, take) || !V.v_vm->map_range(c0, c1, take)) return false;
         }
@@ -2984,8 +2984,7 @@ struct Engine {
             const int64_t need = (int64_t) ((reserve + bytes - fr + G - 1) / G);
             if ((int64_t) spare.size() < need && !give_way(need - (int64_t) spare.size())) return false;
             CK(cudaStreamSynchronize(st));
-            for (const lamina::core::VmmChunk h : spare) lamina::core::vmm_chunk_free(h);
-            spare.clear();
+            spare.release_all();
         }
         return false;
     }
@@ -4158,7 +4157,7 @@ struct Engine {
             need = holes(c_lo, chunks(target), false) * ranges;
             size_t fr = 0, tot = 0;
             CK(cudaMemGetInfo(&fr, &tot));
-            const int64_t have = (int64_t) spare.size() + (fr > reserve ? (int64_t) ((fr - reserve) / G) : 0);
+            const int64_t have = spare.room(fr, reserve);
             const bool room = need <= have;
             bool room_sat = true;
             if (ranges_sat > 0) {   // (the split's card: what is free above what it leaves so)
@@ -4194,7 +4193,7 @@ struct Engine {
         if (evict_held) return false;
         if (!window_for(lo, target)) return false;
         CK(cudaStreamSynchronize(st));
-        auto take = [&] { return take_spare(); };
+        auto take = [&] { return spare.take(); };
         const int64_t from = (int64_t) ((uint64_t) lo * cell_bytes / G);
         for (Visit& V : visits) {
             if (!V.k_vm) continue;
@@ -4211,12 +4210,6 @@ struct Engine {
     }
 
     // ---- experts in RAM: the slots
-    lamina::core::VmmChunk take_spare() {
-        if (spare.empty()) return 0;
-        const lamina::core::VmmChunk h = spare.back();
-        spare.pop_back();
-        return h;
-    }
     /// The slots' VRAM: the chunks mapped
     uint64_t slot_bytes() const {
         uint64_t n = 0;
@@ -4259,8 +4252,7 @@ struct Engine {
     /// slots as they are now.  The stream is idle.
     void layer_chunks(size_t l, int to) {
         const Layer& L = m->layers[l];
-        for (int64_t c = slot_chunks(L, to); c < L.slot_vm->chunks(); ++c)
-            if (L.slot_vm->mapped(c)) spare.push_back(L.slot_vm->unmap(c));
+        spare.unmap_from(*L.slot_vm, slot_chunks(L, to), L.slot_vm->chunks());
         n_held += to - on_card[l];
         on_card[l] = to;
         slots_say(l);
@@ -4333,8 +4325,7 @@ struct Engine {
         const int32_t E = (int32_t) m->g.n_expert;
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
-        int64_t budget =
-            (int64_t) (slot_bytes() / G) + (int64_t) spare.size() + (fr > reserve ? (int64_t) ((fr - reserve) / G) : 0);
+        int64_t budget = (int64_t) (slot_bytes() / G) + spare.room(fr, reserve);
         if (m->expert_cap > 0) budget = std::min(budget, (int64_t) (m->expert_cap / G));
         // each layer's count: the ones in VRAM alone, then the hottest of the others while their chunks fit
         std::vector<std::pair<float, int32_t>> c = by_heat(true);
@@ -4370,7 +4361,7 @@ struct Engine {
         for (size_t l = 0; l < on_card.size(); ++l) {
             if (to[l] <= on_card[l]) continue;
             const Layer& L = m->layers[l];
-            if (!L.slot_vm->map_range(0, slot_chunks(L, to[l]), [&] { return take_spare(); })) {
+            if (!L.slot_vm->map_range(0, slot_chunks(L, to[l]), [&] { return spare.take(); })) {
                 layer_chunks(l, on_card[l]);
                 continue;
             }
@@ -4569,10 +4560,9 @@ struct Engine {
     }
     /// `need` more chunks can be mapped: spare ones, VRAM free above the reserve, else the experts give way
     bool chunks_room(int64_t need) {
-        const uint64_t G = lamina::core::vmm_granularity();
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
-        const int64_t have = (int64_t) spare.size() + (fr > reserve ? (int64_t) ((fr - reserve) / G) : 0);
+        const int64_t have = spare.room(fr, reserve);
         return have >= need || give_way(need - have);
     }
     /// A chunk's scratch holds the RAM experts of any one layer
@@ -4585,10 +4575,9 @@ struct Engine {
             if (!chunks_room(want - x_chunks)) return false;
             if (n_held != before) continue;   // (the experts gave way: a layer may have more in RAM now)
             ahead_drop();
-            if (!x_vm->map_range(0, want, [&] { return take_spare(); })) {   // (what it mapped back
+            if (!x_vm->map_range(0, want, [&] { return spare.take(); })) {   // (what it mapped back
                                                                              // to the spare chunks)
-                for (int64_t c = x_chunks; c < want; ++c)
-                    if (x_vm->mapped(c)) spare.push_back(x_vm->unmap(c));
+                spare.unmap_from(*x_vm, x_chunks, want);
                 return false;
             }
             CK(cudaMemsetAsync(x_vm->base() + (size_t) x_chunks * G, 0, (size_t) (want - x_chunks) * G, st));
@@ -4609,7 +4598,7 @@ struct Engine {
         for (int pass = 0; pass < 2; ++pass) {
             place();
             for (const int64_t want = scratch_chunks(); x_chunks > want; --x_chunks)
-                if (x_vm->mapped(x_chunks - 1)) spare.push_back(x_vm->unmap(x_chunks - 1));
+                if (x_vm->mapped(x_chunks - 1)) spare.give(x_vm->unmap(x_chunks - 1));
             if (spare.empty()) break;
         }
     }
@@ -4629,16 +4618,15 @@ struct Engine {
                 for (Visit& V : visits) {
                     if (!V.k_vm) continue;
                     for (int64_t c = chunks(target); c < chunks(mapped); ++c) {
-                        if (V.k_vm->mapped(c)) spare.push_back(V.k_vm->unmap(c));
-                        if (V.v_vm->mapped(c)) spare.push_back(V.v_vm->unmap(c));
+                        if (V.k_vm->mapped(c)) spare.give(V.k_vm->unmap(c));
+                        if (V.v_vm->mapped(c)) spare.give(V.v_vm->unmap(c));
                     }
                 }
                 mapped = target;
             }
         }
         settle();
-        for (const lamina::core::VmmChunk h : spare) lamina::core::vmm_chunk_free(h);
-        spare.clear();
+        spare.release_all();
         profile_write(false);
     }
     /// What the RAM experts took of the decode forwards' routed entries since the last call (on the CPU, or on their
@@ -7851,11 +7839,9 @@ struct Serve {
     }
     /// A loan's chunks to the experts (in RAM: they take what they find), the rest to the driver
     void give_back(lamina::core::VmmRange& vm) {
-        for (int64_t c = 0; c < vm.chunks(); ++c)
-            if (vm.mapped(c)) E.spare.push_back(vm.unmap(c));
+        E.spare.unmap_from(vm, 0, vm.chunks());
         E.place();
-        for (const lamina::core::VmmChunk h : E.spare) lamina::core::vmm_chunk_free(h);
-        E.spare.clear();
+        E.spare.release_all();
     }
     void lend(const std::string& line, bool in_process) {
         long long dev = -1;
@@ -7879,7 +7865,7 @@ struct Serve {
                 why = "no address range of " + std::to_string(bytes >> 20) + " MiB";
             } else if (!E.chunks_room(vm->chunks())) {
                 why = "the GPU cannot spare " + std::to_string(bytes >> 20) + " MiB";
-            } else if (vm->map_range(0, vm->chunks(), [&] { return E.take_spare(); })) {
+            } else if (vm->map_range(0, vm->chunks(), [&] { return E.spare.take(); })) {
                 enc_vm = std::move(vm);
             } else {
                 give_back(*vm);

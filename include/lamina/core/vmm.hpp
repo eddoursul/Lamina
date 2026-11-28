@@ -52,6 +52,49 @@ private:
     std::vector<VmmChunk> h_;   // per chunk: its physical chunk, 0 = unmapped
 };
 
+/// Physical chunks out of every range for now - an expert cache's slots given up, a K/V shrunk, a buffer let go - that
+/// the next range to grow takes back, the last given first; the rest freed at the end.  A pool is one device's: its
+/// chunks are freed, and mapped by the ranges that take them, with that device current.
+class VmmPool {
+public:
+    VmmPool() = default;
+    ~VmmPool() { release_all(); }
+    VmmPool(const VmmPool&) = delete;
+    VmmPool& operator=(const VmmPool&) = delete;
+
+    void give(VmmChunk h) {
+        if (h != 0) h_.push_back(h);
+    }
+    /// The last chunk given, 0 when there is none (a range's map takes a new chunk then)
+    VmmChunk take() {
+        if (h_.empty()) return 0;
+        const VmmChunk h = h_.back();
+        h_.pop_back();
+        return h;
+    }
+    int64_t size() const { return (int64_t) h_.size(); }
+    bool empty() const { return h_.empty(); }
+    /// The chunks of `r` in [lo, hi) that are mapped, unmapped into the pool
+    void unmap_from(VmmRange& r, int64_t lo, int64_t hi) {
+        for (int64_t c = lo; c < hi; ++c)
+            if (r.mapped(c)) give(r.unmap(c));
+    }
+    /// The chunks a range could map now: the pool's, and those of the VRAM free (`free_bytes`, cudaMemGetInfo's) above
+    /// `reserve` bytes
+    int64_t room(uint64_t free_bytes, uint64_t reserve) const {
+        const uint64_t g = vmm_granularity();
+        return size() + (free_bytes > reserve && g > 0 ? (int64_t) ((free_bytes - reserve) / g) : 0);
+    }
+    /// Every chunk back to the driver
+    void release_all() {
+        for (const VmmChunk h : h_) vmm_chunk_free(h);
+        h_.clear();
+    }
+
+private:
+    std::vector<VmmChunk> h_;
+};
+
 template <class Take> bool VmmRange::map_range(int64_t lo, int64_t hi, Take take) {
     lo = lo < 0 ? 0 : lo;
     hi = hi > chunks() ? chunks() : hi;

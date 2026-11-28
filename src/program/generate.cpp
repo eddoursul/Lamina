@@ -3577,17 +3577,15 @@ int lamina::program::run_paths(int argc, char** argv) {
         // Neither side's addresses move, so every captured graph stays valid.  The K/V's precision is unchanged.
         struct KvGrow {
             bool on = false;
-            int64_t top = 0, lo = 0;                     // slots [lo, top) hold no expert; their
-                                                         // whole chunks may be with the K/V
-            int64_t floor = 128;                         // the cache keeps at least these slots
-            int64_t step = 8192;                         // the K/V grows in whole steps of cells
-            int64_t cells = 0;                           // what every K/V pool holds now
-            std::vector<lamina::core::VmmChunk> spare;   // out of the cache, not (yet) in the K/V
+            int64_t top = 0, lo = 0;   // slots [lo, top) hold no expert; their
+                                       // whole chunks may be with the K/V
+            int64_t floor = 128;       // the cache keeps at least these slots
+            int64_t step = 8192;       // the K/V grows in whole steps of cells
+            int64_t cells = 0;         // what every K/V pool holds now
+            // out of the cache, not (yet) in the K/V; freed at the engine's end: they belong to no range (the
+            // in-process engine starts again in this process)
+            lamina::core::VmmPool spare;
             int64_t grows = 0, trims = 0, fresh = 0, evicted = 0, refilled = 0;
-            ~KvGrow() {   // the engine's end: they belong to no range (the
-                          // in-process engine starts again in this process)
-                for (const lamina::core::VmmChunk h : spare) lamina::core::vmm_chunk_free(h);
-            }
         } kvg;
         int kv_short = 0;   // requests in a row far shorter than the K/V holds (kvg_trim after two)
         {
@@ -3762,9 +3760,7 @@ int lamina::program::run_paths(int argc, char** argv) {
             {
                 const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.lo) + G - 1) / G);
                 const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
-                for (int64_t c = c0; c < c1; ++c)
-                    if (r.mapped(c))
-                        if (const lamina::core::VmmChunk h = r.unmap(c)) kvg.spare.push_back(h);
+                kvg.spare.unmap_from(r, c0, c1);
             }
             if (gave > 0 && res_put(d_res, host_res) != cudaSuccess) return false;
             int64_t fresh = 0;
@@ -3773,9 +3769,7 @@ int lamina::program::run_paths(int argc, char** argv) {
                     ++fresh;
                     return 0;
                 }   // the cache is at its floor: new memory
-                const lamina::core::VmmChunk h = kvg.spare.back();
-                kvg.spare.pop_back();
-                return h;
+                return kvg.spare.take();
             });
             kvg.fresh += fresh;
             kvg.cells = lamina::core::qsa_kv_elastic_cells();
@@ -3798,7 +3792,7 @@ int lamina::program::run_paths(int argc, char** argv) {
             const int64_t target = std::max<int64_t>(kvg.step, (cells + kvg.step - 1) / kvg.step * kvg.step);
             if (kvg.cells < target + 2 * kvg.step || kvg.lo >= kvg.top) return true;
             kv_quiesce();
-            lamina::core::qsa_kv_elastic_shrink(target, [&](lamina::core::VmmChunk h) { kvg.spare.push_back(h); });
+            lamina::core::qsa_kv_elastic_shrink(target, [&](lamina::core::VmmChunk h) { kvg.spare.give(h); });
             kvg.cells = lamina::core::qsa_kv_elastic_cells();
             lamina::core::VmmRange& r = *xcache.vmm_range();
             const uint64_t G = lamina::core::vmm_granularity();
@@ -3807,12 +3801,7 @@ int lamina::program::run_paths(int argc, char** argv) {
                 const int64_t c0 = (int64_t) (xcache.slot_offset(kvg.lo) / G);
                 int64_t cend = c0, need = (int64_t) kvg.spare.size();
                 while (cend < c1 && need > 0) need -= r.mapped(cend++) ? 0 : 1;
-                if (!r.map_range(c0, cend, [&]() -> lamina::core::VmmChunk {
-                        if (kvg.spare.empty()) return 0;
-                        const lamina::core::VmmChunk h = kvg.spare.back();
-                        kvg.spare.pop_back();
-                        return h;
-                    }))
+                if (!r.map_range(c0, cend, [&] { return kvg.spare.take(); }))
                     std::fprintf(stderr, "lamina serve: the expert cache could not take its VRAM back from the K/V\n");
             }
             const int64_t lo0 = kvg.lo;
@@ -3853,8 +3842,7 @@ int lamina::program::run_paths(int argc, char** argv) {
             for (const auto& [i, s] : filled) host_res[i] = s;
             kvg.refilled += (int64_t) filled.size();
             if (res_put(d_res, host_res) != cudaSuccess) return false;
-            for (const lamina::core::VmmChunk h : kvg.spare) lamina::core::vmm_chunk_free(h);   // new ones, if any
-            kvg.spare.clear();
+            kvg.spare.release_all();   // new ones, if any
             ++kvg.trims;
             std::fprintf(stderr,
                          "lamina serve: K/V trimmed to %lld cells; %lld slots back to the expert cache, refilled "

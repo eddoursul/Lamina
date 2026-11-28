@@ -1302,7 +1302,7 @@ struct Engine {
     // of the 1.5 GiB used: graphs, the prompt path's first run)
     size_t kReserve = (size_t) 1536 << 20;
     int64_t kv_mapped = 0;
-    std::vector<lamina::core::VmmChunk> spare;
+    lamina::core::VmmPool spare;                     // chunks out of every range for now
     std::vector<std::reference_wrapper<Layer>> cl;   // the layers with caches: the trunk, then the MTP block
     // the drafters' input: the trunk's normed final hidden rows of the last kHRing positions; the MTP block's buffers
     static constexpr int kHRing = 16;
@@ -1331,7 +1331,7 @@ struct Engine {
     cudaEvent_t ev_moe = nullptr, ev_mtp = nullptr;   // the MoE block's routing event: ev (the decode's), ev_mtp
     ~Engine() {                                       // (the ranges free their own chunks with the model)
         if (route_dump) std::fclose(route_dump);
-        for (const lamina::core::VmmChunk h : spare) lamina::core::vmm_chunk_free(h);
+        spare.release_all();
     }
     int s_max = 0;   // the main GPU's slots at the start
     /// Chunks the sparse layers' ranges need mapped for `cells` cells that they do not have
@@ -1363,12 +1363,7 @@ struct Engine {
             settle(true);   // no copy in flight into a slot that moves or goes
             shrink_main(need - (int64_t) spare.size() - free_chunks);
         }
-        auto take = [&]() -> lamina::core::VmmChunk {
-            if (spare.empty()) return 0;
-            const lamina::core::VmmChunk h = spare.back();
-            spare.pop_back();
-            return h;
-        };
+        auto take = [&] { return spare.take(); };
         for (Layer& l : cl) {
             if (!l.kv_vm) continue;
             const int64_t kc = (int64_t) (((uint64_t) target * l.kv_row() + G - 1) / G);
@@ -1448,8 +1443,7 @@ struct Engine {
         CK(cudaStreamSynchronize(st));
         for (Layer& l : m->layers)
             if (l.slot_vm)
-                for (int64_t c = (int64_t) (((uint64_t) s2 * l.stride + G - 1) / G); c < l.slot_vm->chunks(); ++c)
-                    if (l.slot_vm->mapped(c)) spare.push_back(l.slot_vm->unmap(c));
+                spare.unmap_from(*l.slot_vm, (int64_t) (((uint64_t) s2 * l.stride + G - 1) / G), l.slot_vm->chunks());
         gpus[0].S = s2;
         std::fprintf(stderr,
                      "lamina: the context takes the main GPU's expert slots %d -> %d a layer (%d experts moved "
@@ -1544,12 +1538,7 @@ struct Engine {
     void grow_slots(int s2) {
         const int S = gpus[0].S;
         const uint64_t G = lamina::core::vmm_granularity();
-        auto take = [&]() -> lamina::core::VmmChunk {
-            if (spare.empty()) return 0;
-            const lamina::core::VmmChunk h = spare.back();
-            spare.pop_back();
-            return h;
-        };
+        auto take = [&] { return spare.take(); };
         for (Layer& l : m->layers) {
             if (!l.slot_vm) continue;
             const int64_t hi = (int64_t) (((uint64_t) s2 * l.stride + G - 1) / G);
@@ -1571,10 +1560,9 @@ struct Engine {
     void slots_back() {
         const int top = s_max + (base_lent ? lend_slots : 0);
         if (!elastic || gpus.empty() || gpus[0].S >= top) return;
-        const uint64_t G = lamina::core::vmm_granularity();
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
-        const int64_t avail = (int64_t) spare.size() + (fr > kReserve ? (int64_t) ((fr - kReserve) / G) : 0);
+        const int64_t avail = spare.room(fr, kReserve);
         const int S = gpus[0].S;
         int s2 = S;
         while (s2 < top && slot_chunks_lacking(s2 + 1) <= avail) ++s2;
@@ -1593,10 +1581,8 @@ struct Engine {
             const int64_t kc = (int64_t) (((uint64_t) target * l.kv_row() + G - 1) / G);
             const int64_t pc =
                 (int64_t) (((uint64_t) (target / m->g.idx_pool) * (uint64_t) m->g.idx_dim * 4 + G - 1) / G);
-            for (int64_t c = kc; c < l.kv_vm->chunks(); ++c)
-                if (l.kv_vm->mapped(c)) spare.push_back(l.kv_vm->unmap(c));
-            for (int64_t c = pc; c < l.pooled_vm->chunks(); ++c)
-                if (l.pooled_vm->mapped(c)) spare.push_back(l.pooled_vm->unmap(c));
+            spare.unmap_from(*l.kv_vm, kc, l.kv_vm->chunks());
+            spare.unmap_from(*l.pooled_vm, pc, l.pooled_vm->chunks());
         }
         kv_mapped = target;
         // the slots back while the spare chunks cover a whole slot more in every layer
@@ -1604,8 +1590,7 @@ struct Engine {
         int s2 = S;
         while (s2 < s_max && slot_chunks_lacking(s2 + 1) <= (int64_t) spare.size()) ++s2;
         if (s2 > S) grow_slots(s2);
-        for (const lamina::core::VmmChunk h : spare) lamina::core::vmm_chunk_free(h);
-        spare.clear();
+        spare.release_all();
     }
 
     // ---- a prompt part: chunks through the prompt path (Prompt, when it is set up and the part has chunk_min tokens
@@ -3993,8 +3978,7 @@ struct Prompt {
     void base_give() {
         if (!base_vm || !base_mapped) return;
         CK(cudaStreamSynchronize(st));
-        for (int64_t c = 0; c < base_vm->chunks(); ++c)
-            if (base_vm->mapped(c)) E.spare.push_back(base_vm->unmap(c));
+        E.spare.unmap_from(*base_vm, 0, base_vm->chunks());
         base_mapped = false;
         E.base_lent = true;
         E.slots_back();
@@ -4010,12 +3994,7 @@ struct Prompt {
             std::fprintf(stderr, "lamina: the prompt path's buffers could not be taken back from the slots\n");
             throw Fatal{1};
         }
-        auto take = [&]() -> lamina::core::VmmChunk {
-            if (E.spare.empty()) return 0;
-            const lamina::core::VmmChunk h = E.spare.back();
-            E.spare.pop_back();
-            return h;
-        };
+        auto take = [&] { return E.spare.take(); };
         if (!base_vm->map_range(0, n, take)) {
             std::fprintf(stderr, "lamina: the prompt path's buffers could not be mapped again\n");
             throw Fatal{1};
@@ -4395,15 +4374,9 @@ struct Prompt {
         const auto t0 = Clock::now();
         const int64_t n = lent_vm->chunks();
         if (!E.lend_chunks(n)) return false;
-        auto take = [&]() -> lamina::core::VmmChunk {
-            if (E.spare.empty()) return 0;
-            const lamina::core::VmmChunk h = E.spare.back();
-            E.spare.pop_back();
-            return h;
-        };
+        auto take = [&] { return E.spare.take(); };
         if (!lent_vm->map_range(0, n, take)) {
-            for (int64_t c = 0; c < n; ++c)
-                if (lent_vm->mapped(c)) E.spare.push_back(lent_vm->unmap(c));
+            E.spare.unmap_from(*lent_vm, 0, n);
             E.slots_back();
             return false;
         }
@@ -4441,8 +4414,7 @@ struct Prompt {
         CK(cudaStreamSynchronize(st));
         use(base, cap);
         const auto t0 = Clock::now();
-        for (int64_t c = 0; c < lent_vm->chunks(); ++c)
-            if (lent_vm->mapped(c)) E.spare.push_back(lent_vm->unmap(c));
+        E.spare.unmap_from(*lent_vm, 0, lent_vm->chunks());
         lent_live = false;
         E.slots_back();
         const int q = E.queue_restore();
@@ -5224,8 +5196,7 @@ struct Serve {
     void enc_back() {
         if (!enc_vm) return;
         CK(cudaDeviceSynchronize());   // the encoder's last kernels
-        for (int64_t c = 0; c < enc_vm->chunks(); ++c)
-            if (enc_vm->mapped(c)) E.spare.push_back(enc_vm->unmap(c));
+        E.spare.unmap_from(*enc_vm, 0, enc_vm->chunks());
         enc_vm.reset();
         E.slots_back();
         const int q = E.queue_restore();
@@ -5254,17 +5225,11 @@ struct Serve {
             } else if (!E.lend_chunks(vm->chunks())) {
                 why = "the main GPU's slots cannot spare " + std::to_string(bytes >> 20) + " MiB";
             } else {
-                auto take = [&]() -> lamina::core::VmmChunk {
-                    if (E.spare.empty()) return 0;
-                    const lamina::core::VmmChunk h = E.spare.back();
-                    E.spare.pop_back();
-                    return h;
-                };
+                auto take = [&] { return E.spare.take(); };
                 if (vm->map_range(0, vm->chunks(), take)) {
                     enc_vm = std::move(vm);
                 } else {
-                    for (int64_t c = 0; c < vm->chunks(); ++c)
-                        if (vm->mapped(c)) E.spare.push_back(vm->unmap(c));
+                    E.spare.unmap_from(*vm, 0, vm->chunks());
                     E.slots_back();
                     E.queue_restore();
                     why = "the main GPU has no " + std::to_string(bytes >> 20) + " MiB to map";
