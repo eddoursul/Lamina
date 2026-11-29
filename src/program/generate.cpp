@@ -657,6 +657,24 @@ int run_paths(int argc, char** argv);
 }   // namespace lamina::program
 
 namespace {
+/// What a Flash-Next run sets in the process-wide variables of the code it shares with the process: the session's
+/// and the drafter's K/V (its format, whether it grows and from how many cells), the prompt path's buffers (the
+/// hyper-connections in 8 bits) and every rope kernel (the scaling).  The start decides each where it does and
+/// applies them at once, before the session is sized; the next run in lamina's process applies its own.
+struct ProcessConfig {
+    lamina::core::KvFormat kv = lamina::core::KvFormat::F16;   // --kv
+    bool kv_elastic = false;                                   // --kv-grow, where it can run
+    int64_t kv_elastic_init = 16384;                           // its first cells (LAMINA_KV_GROW_INIT)
+    bool hc_q8 = false;                                        // --hc-q8
+    lamina::kernels::RopeScaling rope;                         // --rope-scaling and its knobs, validated
+};
+void apply_process_config(const ProcessConfig& c) {
+    lamina::core::qsa_set_kv_format(c.kv);
+    lamina::core::qsa_set_kv_elastic(c.kv_elastic, c.kv_elastic_init);
+    lamina::prefill::set_hc_q8(c.hc_q8);
+    lamina::kernels::rope_scaling_set(c.rope);
+}
+
 bool g_fault_serving = false;   // the run is a --serve loop: a fault is a FAULT line too
 /// A CUDA fault's hand-on, after the clock locks: said on stderr and to the serve loop's reader (lamina gives the
 /// engine up: no new engine in its process); a standalone engine ends here, as destructors run on the lost context
@@ -796,10 +814,6 @@ int lamina::program::run_paths(int argc, char** argv) {
     for (size_t i = 0; i < o.tier_gpus.size(); ++i)
         second_ctx.t.emplace_back(
             [dev = o.tier_gpus[i], &no = tier_unusable[i]] { no = lamina::core::gpu_unusable(dev); });
-    lamina::core::qsa_set_kv_format(o.kv == "int8"   ? lamina::core::KvFormat::Int8
-                                    : o.kv == "k8v4" ? lamina::core::KvFormat::K8V4
-                                    : o.kv == "q4_0" ? lamina::core::KvFormat::Q4
-                                                     : lamina::core::KvFormat::F16);
     std::vector<std::string> native_shards;   // the --native model's GGUF shards
     if (o.native_preset.empty()) {
         std::fprintf(stderr, "lamina: --native MODEL.gguf is required\n");
@@ -942,7 +956,6 @@ int lamina::program::run_paths(int argc, char** argv) {
             return 1;
         }
         skip.insert("output.weight");
-        lamina::prefill::set_hc_q8(o.hc_q8);
         if (o.hc_q8 && !lamina::core::HcQ8::names(native_shards, skip, err)) {   // their 8-bit planes instead
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
@@ -1041,6 +1054,7 @@ int lamina::program::run_paths(int argc, char** argv) {
     // it gives up.  The ranges are the main GPU's alone: nothing here reads another card's memory directly (the
     // second GPU's tier gets its rows through the host), so --second-gpu keeps it.
     bool kv_elastic = false;   // (the main GPU's expert cache in a VMM range then: its open, below)
+    int64_t kv_elastic_init = 16384;
     {
         const char* ev = std::getenv("LAMINA_KV_GROW");
         const bool asked = !o.no_kv_grow && (ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow);
@@ -1049,21 +1063,15 @@ int lamina::program::run_paths(int argc, char** argv) {
         if (asked && !kv_elastic)
             std::fprintf(stderr, "lamina: --kv-grow is off here: it needs --serve, --expert-profile, an expert "
                                  "cache with GPU hits (not --disable-hit) and CUDA virtual memory\n");
-        const char* iv = std::getenv("LAMINA_KV_GROW_INIT");
-        lamina::core::qsa_set_kv_elastic(kv_elastic, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
+        if (const char* iv = std::getenv("LAMINA_KV_GROW_INIT"); iv != nullptr && std::atoll(iv) > 0)
+            kv_elastic_init = std::atoll(iv);
     }
 
-    DeviceBuffer sbuf;
-    if (!sbuf.alloc(lamina::core::session_bytes(g, o.max_context))) {
-        std::fprintf(stderr, "lamina: session state allocation failed\n");
-        return 1;
-    }
-    const ElasticKvPools kv_pools;   // the session's and the drafter's
-    // ---- the rope scaling, validated as a whole, then the process constant: session_init builds the rope table from
-    // it and the captured graphs bake the rotation kernels' arguments
+    // ---- the rope scaling, validated as a whole: session_init builds the rope table from it and the captured graphs
+    // bake the rotation kernels' arguments
+    lamina::kernels::RopeScaling rope_cfg;
     {
         using RST = lamina::kernels::RopeScalingType;
-        lamina::kernels::RopeScaling rope_cfg;
         if (o.rope_scaling == "none") rope_cfg.type = RST::None;
         else if (o.rope_scaling == "linear") rope_cfg.type = RST::Linear;
         else if (o.rope_scaling == "yarn") rope_cfg.type = RST::YaRN;
@@ -1116,8 +1124,25 @@ int lamina::program::run_paths(int argc, char** argv) {
         } else if (o.rope_scale > 1.0 || o.rope_freq_scale > 0 || o.yarn_ext_factor > 0) {
             std::fprintf(stderr, "lamina: note: --rope-scaling none, so the scaling knobs have no effect\n");
         }
-        lamina::kernels::rope_scaling_set(rope_cfg);
     }
+    {   // what the run gives the code it shares with the process, before the session and the drafter are sized
+        ProcessConfig pc;
+        pc.kv = o.kv == "int8"   ? lamina::core::KvFormat::Int8
+                : o.kv == "k8v4" ? lamina::core::KvFormat::K8V4
+                : o.kv == "q4_0" ? lamina::core::KvFormat::Q4
+                                 : lamina::core::KvFormat::F16;
+        pc.kv_elastic = kv_elastic;
+        pc.kv_elastic_init = kv_elastic_init;
+        pc.hc_q8 = o.hc_q8;
+        pc.rope = rope_cfg;
+        apply_process_config(pc);
+    }
+    DeviceBuffer sbuf;
+    if (!sbuf.alloc(lamina::core::session_bytes(g, o.max_context))) {
+        std::fprintf(stderr, "lamina: session state allocation failed\n");
+        return 1;
+    }
+    const ElasticKvPools kv_pools;   // the session's and the drafter's
     lamina::core::SessionState ss;
     struct SessionFree {   // what session_init takes outside sbuf, after everything below that uses it
         lamina::core::SessionState& s;
