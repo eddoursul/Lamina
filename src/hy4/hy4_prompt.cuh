@@ -8,6 +8,7 @@
 #pragma once
 
 #include "hy4_kernels.cuh"
+#include "lamina/kernels/fa_tile32.cuh"
 #include "lamina/kernels/warp.cuh"
 
 #include <cuda_fp16.h>
@@ -20,30 +21,87 @@ using hy4k::kKvRow;
 using hy4k::kLatent;
 using lamina::kernels::h2;
 using lamina::kernels::ldsm4;
-using lamina::kernels::ldsm4t;
 using lamina::kernels::mma16816;
 
 // ------------------------------------------------------------------------------------------------ the attention
-constexpr int kQRows = 32;       // query rows of a block: one row's head group
-constexpr int kTileCells = 32;   // cells a tile
-constexpr int kPad = 584;        // a query or cell row in shared memory, halves (1,168 bytes)
-constexpr int kPPad = 40;        // a probability row, halves (80 bytes)
+namespace fa32 = lamina::kernels::fa32;
+constexpr int kQRows = fa32::kRows;        // query rows of a block: one row's head group
+constexpr int kTileCells = fa32::kCells;   // cells a tile
+constexpr int kPad = 584;                  // a query or cell row in shared memory, halves (1,168 bytes)
 
 struct __align__(16) AttnSmem {
     __half q[kQRows * kPad];
     __half k[kTileCells * kPad];
-    __half p[kQRows * kPPad];
+    __half p[kQRows * fa32::kPPad];
     float red[2][4][kQRows];   // [max | sum][the cells' quarter][row]
+};
+
+/// A tile of kTileCells cells, fetched into registers while the tile before is computed, then stashed into shared
+/// memory: 72 16-byte chunks of halves a cell, 9 a thread; Q8: 36 16-value pieces of a q8_0 row (half a block each,
+/// with its block's scale), 5 a thread, each widened into two chunks of halves.  row(c): cell c's row in the cache,
+/// for the cells below cnt.
+template <bool Q8> struct CellTile {
+    static constexpr int kQ8Pieces = kKvRow / 16, kQ8PerThread = (kTileCells * kQ8Pieces + 255) / 256;
+    uint4 nx[Q8 ? kQ8PerThread : 9];
+    __half2 nd[Q8 ? kQ8PerThread : 1];
+    template <class Row> __device__ __forceinline__ void fetch(int tid, int base, int cnt, Row row) {
+        if constexpr (Q8) {
+#pragma unroll
+            for (int j = 0; j < kQ8PerThread; ++j) {
+                const int i = tid + 256 * j, c = i / kQ8Pieces, pc = i % kQ8Pieces;
+                if (i < kTileCells * kQ8Pieces && base + c < cnt) {
+                    const uint8_t* r = row(base + c);
+                    nx[j] = *reinterpret_cast<const uint4*>(r + pc * 16);
+                    nd[j] = __half2half2(reinterpret_cast<const __half*>(r + kKvRow)[pc >> 1]);
+                } else {
+                    nx[j] = make_uint4(0, 0, 0, 0);
+                    nd[j] = __float2half2_rn(0.f);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 9; ++j) {
+                const int i = tid + 256 * j, c = i / 72, ch = i % 72;
+                if (base + c < cnt) nx[j] = *reinterpret_cast<const uint4*>(row(base + c) + ch * 8);
+                else nx[j] = make_uint4(0, 0, 0, 0);
+            }
+        }
+    }
+    __device__ __forceinline__ void stash(__half* k, int tid) const {
+        if constexpr (Q8) {
+#pragma unroll
+            for (int j = 0; j < kQ8PerThread; ++j) {
+                const int i = tid + 256 * j, c = i / kQ8Pieces, pc = i % kQ8Pieces;
+                if (i >= kTileCells * kQ8Pieces) continue;
+                const uint32_t qw[4] = {nx[j].x, nx[j].y, nx[j].z, nx[j].w};
+                __half2 hv[8];
+#pragma unroll
+                for (int k4 = 0; k4 < 4; ++k4) hy4k::q8_widen4(qw[k4], nd[j], hv[2 * k4], hv[2 * k4 + 1]);
+                unsigned hw[8];
+#pragma unroll
+                for (int k8 = 0; k8 < 8; ++k8) hw[k8] = *reinterpret_cast<const unsigned*>(&hv[k8]);
+                uint4* dst = reinterpret_cast<uint4*>(k + c * kPad + pc * 16);
+                dst[0] = make_uint4(hw[0], hw[1], hw[2], hw[3]);
+                dst[1] = make_uint4(hw[4], hw[5], hw[6], hw[7]);
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 9; ++j) {
+                const int i = tid + 256 * j, c = i / 72, ch = i % 72;
+                *reinterpret_cast<uint4*>(k + c * kPad + ch * 8) = nx[j];
+            }
+        }
+    }
 };
 
 /// A chunk's latent attention: block t takes row t's head group of kQRows heads - its absorbed queries qa [T][kQRows]
 /// [512] and its roped q_pe at qg [T][kQRows][256] + 192 - over its cells in tiles of 32, GATHER: cells[t][0 .. n[t])
 /// of the cache (rows of 576 halves, or with Q8 q8_0 rows widened into halves as they are stashed); else the window,
 /// positions max(0, p - n_swa + 1) .. p (p = pos[t]) at kv + (position - lin0) rows of halves.  Scores times `scale`,
-/// an online softmax that starts from the head's sink (m = sink, l = 1), the values the cells' first 512; the output,
-/// divided by l, replaces the row's queries in qa.  Warps: scores m-tile w & 1 x cells (w >> 1) * 8 .. +8; values
-/// m-tile w & 1 x dims (w >> 1) * 128 .. +128.  The next tile waits in registers through the current one's products.
-/// Block 256, shared sizeof(AttnSmem).
+/// an online softmax that starts from the head's sink (m = sink, l = 1), the values the cells' first 512 (fa_tile32's
+/// step: warps' scores m-tile w & 1 x cells (w >> 1) * 8 .. +8, values m-tile w & 1 x dims (w >> 1) * 128 .. +128);
+/// the output, divided by l, replaces the row's queries in qa.  The next tile waits in registers through the current
+/// one's products.  Block 256, shared sizeof(AttnSmem).
 template <bool GATHER, bool Q8 = false>
 __global__ void __launch_bounds__(256, 1)
 k_attn_prompt(float* qa, const float* __restrict__ qg, const void* __restrict__ kv_, const int32_t* __restrict__ cells,
@@ -55,7 +113,7 @@ k_attn_prompt(float* qa, const float* __restrict__ qg, const void* __restrict__ 
     const __half* kv = reinterpret_cast<const __half*>(kv_);
     const uint8_t* kq = reinterpret_cast<const uint8_t*>(kv_);
     const int t = blockIdx.x, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
-    const int li = lane >> 3, lr = lane & 7, tig = lane & 3;
+    const int tig = lane & 3;
     int cnt = 0, first = 0;
     const int32_t* cl = nullptr;
     if constexpr (GATHER) {
@@ -79,153 +137,32 @@ k_attn_prompt(float* qa, const float* __restrict__ qg, const void* __restrict__ 
         const float4 v = *reinterpret_cast<const float4*>(qp + (size_t) r * 256 + 4 * c4);
         *reinterpret_cast<uint2*>(sm.q + r * kPad + kLatent + 4 * c4) = make_uint2(h2(v.x, v.y), h2(v.z, v.w));
     }
-    // a tile: 32 cells of 72 16-byte chunks, 9 a thread; Q8: 32 cells of 36 16-value pieces (half a block each, with
-    // its block's scale), 5 a thread, each widened into two chunks of halves
-    constexpr int kQ8Pieces = kKvRow / 16, kQ8PerThread = (kTileCells * kQ8Pieces + 255) / 256;
-    uint4 nx[Q8 ? kQ8PerThread : 9];
-    [[maybe_unused]] __half2 nd[Q8 ? kQ8PerThread : 1];
-    auto fetch = [&](int base) {
-        if constexpr (Q8) {
-#pragma unroll
-            for (int j = 0; j < kQ8PerThread; ++j) {
-                const int i = tid + 256 * j, c = i / kQ8Pieces, pc = i % kQ8Pieces;
-                if (i < kTileCells * kQ8Pieces && base + c < cnt) {
-                    const uint8_t* row = kq + (size_t) cl[base + c] * hy4k::kKvQ8Row;
-                    nx[j] = *reinterpret_cast<const uint4*>(row + pc * 16);
-                    nd[j] = __half2half2(reinterpret_cast<const __half*>(row + kKvRow)[pc >> 1]);
-                } else {
-                    nx[j] = make_uint4(0, 0, 0, 0);
-                    nd[j] = __float2half2_rn(0.f);
-                }
-            }
-        } else {
-#pragma unroll
-            for (int j = 0; j < 9; ++j) {
-                const int i = tid + 256 * j, c = i / 72, ch = i % 72;
-                if (base + c < cnt) {
-                    const __half* row =
-                        GATHER ? kv + (size_t) cl[base + c] * kKvRow : kv + (size_t) (first + base + c) * kKvRow;
-                    nx[j] = *reinterpret_cast<const uint4*>(row + ch * 8);
-                } else {
-                    nx[j] = make_uint4(0, 0, 0, 0);
-                }
-            }
-        }
+    CellTile<Q8> tile;
+    const auto row = [&](int c) {
+        if constexpr (Q8) return kq + (size_t) cl[c] * hy4k::kKvQ8Row;
+        else return GATHER ? kv + (size_t) cl[c] * kKvRow : kv + (size_t) (first + c) * kKvRow;
     };
-    auto stash = [&] {
-        if constexpr (Q8) {
-#pragma unroll
-            for (int j = 0; j < kQ8PerThread; ++j) {
-                const int i = tid + 256 * j, c = i / kQ8Pieces, pc = i % kQ8Pieces;
-                if (i >= kTileCells * kQ8Pieces) continue;
-                const uint32_t qw[4] = {nx[j].x, nx[j].y, nx[j].z, nx[j].w};
-                __half2 hv[8];
-#pragma unroll
-                for (int k = 0; k < 4; ++k) hy4k::q8_widen4(qw[k], nd[j], hv[2 * k], hv[2 * k + 1]);
-                unsigned hw[8];
-#pragma unroll
-                for (int k = 0; k < 8; ++k) hw[k] = *reinterpret_cast<const unsigned*>(&hv[k]);
-                uint4* dst = reinterpret_cast<uint4*>(sm.k + c * kPad + pc * 16);
-                dst[0] = make_uint4(hw[0], hw[1], hw[2], hw[3]);
-                dst[1] = make_uint4(hw[4], hw[5], hw[6], hw[7]);
-            }
-        } else {
-#pragma unroll
-            for (int j = 0; j < 9; ++j) {
-                const int i = tid + 256 * j, c = i / 72, ch = i % 72;
-                *reinterpret_cast<uint4*>(sm.k + c * kPad + ch * 8) = nx[j];
-            }
-        }
-    };
-    fetch(0);
-    stash();
-    const int mt = w & 1, nt = w >> 1;
-    const int rA = mt * 16 + (lane >> 2), rB = rA + 8;
+    tile.fetch(tid, 0, cnt, row);
+    tile.stash(sm.k, tid);
+    const int nt = w >> 1;
+    const int rA = (w & 1) * 16 + (lane >> 2), rB = rA + 8;
     float mA = sinks[rA], mB = sinks[rB], lA = 1.f, lB = 1.f;
     float o[16][4];
 #pragma unroll
     for (int j = 0; j < 16; ++j) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
-    const __half* qrow = sm.q + (mt * 16 + ((li & 1) << 3) + lr) * kPad + (li >> 1) * 8;
+    const auto logit = [&](int col, float& a, float& b) {
+        const bool in = col < cnt;
+        a = in ? a * scale : -INFINITY;
+        b = in ? b * scale : -INFINITY;
+    };
     const int n_tiles = (cnt + kTileCells - 1) / kTileCells;
     for (int it = 0; it < n_tiles; ++it) {
         const int base = it * kTileCells;
         __syncthreads();   // the tile (and the queries) in shared memory
-        if (it + 1 < n_tiles) fetch(base + kTileCells);
-        float s[4] = {0.f, 0.f, 0.f, 0.f};
-        const __half* krow = sm.k + (nt * 8 + lr) * kPad + li * 8;
-#pragma unroll 3
-        for (int kk = 0; kk < kKvRow / 16; kk += 2) {
-            unsigned a0[4], a1[4], b[4];
-            ldsm4(a0, qrow + kk * 16);
-            ldsm4(a1, qrow + kk * 16 + 16);
-            ldsm4(b, krow + kk * 16);
-            mma16816(s, a0, b[0], b[1]);
-            mma16816(s, a1, b[2], b[3]);
-        }
-        float xA = -INFINITY, xB = -INFINITY;
-#pragma unroll
-        for (int e = 0; e < 2; ++e) {
-            const bool in = base + nt * 8 + 2 * tig + e < cnt;
-            s[e] = in ? s[e] * scale : -INFINITY;
-            s[2 + e] = in ? s[2 + e] * scale : -INFINITY;
-            xA = fmaxf(xA, s[e]);
-            xB = fmaxf(xB, s[2 + e]);
-        }
-        xA = fmaxf(xA, __shfl_xor_sync(0xffffffffu, xA, 1));
-        xA = fmaxf(xA, __shfl_xor_sync(0xffffffffu, xA, 2));
-        xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 1));
-        xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 2));
-        if (tig == 0) {
-            sm.red[0][nt][rA] = xA;
-            sm.red[0][nt][rB] = xB;
-        }
-        __syncthreads();
-        const float nA =
-            fmaxf(mA, fmaxf(fmaxf(sm.red[0][0][rA], sm.red[0][1][rA]), fmaxf(sm.red[0][2][rA], sm.red[0][3][rA])));
-        const float nB =
-            fmaxf(mB, fmaxf(fmaxf(sm.red[0][0][rB], sm.red[0][1][rB]), fmaxf(sm.red[0][2][rB], sm.red[0][3][rB])));
-        const float aA = expf(mA - nA), aB = expf(mB - nB);
-        const float p0A = s[0] == -INFINITY ? 0.f : expf(s[0] - nA), p1A = s[1] == -INFINITY ? 0.f : expf(s[1] - nA);
-        const float p0B = s[2] == -INFINITY ? 0.f : expf(s[2] - nB), p1B = s[3] == -INFINITY ? 0.f : expf(s[3] - nB);
-        const int pc = nt * 8 + 2 * tig;
-        *reinterpret_cast<unsigned*>(sm.p + rA * kPPad + pc) = h2(p0A, p1A);
-        *reinterpret_cast<unsigned*>(sm.p + rB * kPPad + pc) = h2(p0B, p1B);
-        float sA = p0A + p1A, sB = p0B + p1B;
-        sA += __shfl_xor_sync(0xffffffffu, sA, 1);
-        sA += __shfl_xor_sync(0xffffffffu, sA, 2);
-        sB += __shfl_xor_sync(0xffffffffu, sB, 1);
-        sB += __shfl_xor_sync(0xffffffffu, sB, 2);
-        if (tig == 0) {
-            sm.red[1][nt][rA] = sA;
-            sm.red[1][nt][rB] = sB;
-        }
-        __syncthreads();
-        lA = lA * aA + ((sm.red[1][0][rA] + sm.red[1][1][rA]) + (sm.red[1][2][rA] + sm.red[1][3][rA]));
-        lB = lB * aB + ((sm.red[1][0][rB] + sm.red[1][1][rB]) + (sm.red[1][2][rB] + sm.red[1][3][rB]));
-        mA = nA;
-        mB = nB;
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            o[j][0] *= aA;
-            o[j][1] *= aA;
-            o[j][2] *= aB;
-            o[j][3] *= aB;
-        }
-#pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            unsigned a[4];
-            ldsm4(a, sm.p + (mt * 16 + ((li & 1) << 3) + lr) * kPPad + (2 * k + (li >> 1)) * 8);
-            const __half* vrow = sm.k + (16 * k + ((li & 1) << 3) + lr) * kPad + nt * 128 + (li >> 1) * 8;
-#pragma unroll
-            for (int n2 = 0; n2 < 8; ++n2) {
-                unsigned b[4];
-                ldsm4t(b, vrow + n2 * 16);
-                mma16816(o[2 * n2], a, b[0], b[1]);
-                mma16816(o[2 * n2 + 1], a, b[2], b[3]);
-            }
-        }
+        if (it + 1 < n_tiles) tile.fetch(tid, base + kTileCells, cnt, row);
+        fa32::step<kPad, kKvRow / 16, 3, 8, false>(sm.q, sm.k, sm.k, sm.p, sm.red, base, logit, mA, mB, lA, lB, o);
         __syncthreads();   // the tile's cells and probabilities are read
-        if (it + 1 < n_tiles) stash();
+        if (it + 1 < n_tiles) tile.stash(sm.k, tid);
     }
     const float iA = 1.f / lA, iB = 1.f / lB;
     float* out = qa + (size_t) t * kQRows * kLatent;
@@ -254,7 +191,7 @@ __global__ void __launch_bounds__(256, 1) k_attn_dec(const float* __restrict__ q
     const uint8_t* kq = reinterpret_cast<const uint8_t*>(kv_);
     const int sp = blockIdx.x, hg = blockIdx.y, t = blockIdx.z;
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
-    const int li = lane >> 3, lr = lane & 7, tig = lane & 3;
+    const int tig = lane & 3;
     const int c0 = sp * per, cnt = min(n[t] - c0, per);
     float* pt = part + (((size_t) t * n_split + sp) * H + (size_t) hg * kQRows) * (kLatent + 2);
     if (cnt <= 0) {
@@ -271,149 +208,32 @@ __global__ void __launch_bounds__(256, 1) k_attn_dec(const float* __restrict__ q
         const float4 v = *reinterpret_cast<const float4*>(qt + (size_t) r * kKvRow + 4 * c4);
         *reinterpret_cast<uint2*>(sm.q + r * kPad + 4 * c4) = make_uint2(h2(v.x, v.y), h2(v.z, v.w));
     }
-    constexpr int kQ8Pieces = kKvRow / 16, kQ8PerThread = (kTileCells * kQ8Pieces + 255) / 256;
-    uint4 nx[Q8 ? kQ8PerThread : 9];
-    [[maybe_unused]] __half2 nd[Q8 ? kQ8PerThread : 1];
-    auto fetch = [&](int base) {
-        if constexpr (Q8) {
-#pragma unroll
-            for (int j = 0; j < kQ8PerThread; ++j) {
-                const int i = tid + 256 * j, c = i / kQ8Pieces, pc = i % kQ8Pieces;
-                if (i < kTileCells * kQ8Pieces && base + c < cnt) {
-                    const uint8_t* row = kq + (size_t) cl[base + c] * hy4k::kKvQ8Row;
-                    nx[j] = *reinterpret_cast<const uint4*>(row + pc * 16);
-                    nd[j] = __half2half2(reinterpret_cast<const __half*>(row + kKvRow)[pc >> 1]);
-                } else {
-                    nx[j] = make_uint4(0, 0, 0, 0);
-                    nd[j] = __float2half2_rn(0.f);
-                }
-            }
-        } else {
-#pragma unroll
-            for (int j = 0; j < 9; ++j) {
-                const int i = tid + 256 * j, c = i / 72, ch = i % 72;
-                if (base + c < cnt)
-                    nx[j] = *reinterpret_cast<const uint4*>(kv + (size_t) cl[base + c] * kKvRow + ch * 8);
-                else nx[j] = make_uint4(0, 0, 0, 0);
-            }
-        }
+    CellTile<Q8> tile;
+    const auto row = [&](int c) {
+        if constexpr (Q8) return kq + (size_t) cl[c] * hy4k::kKvQ8Row;
+        else return kv + (size_t) cl[c] * kKvRow;
     };
-    auto stash = [&] {
-        if constexpr (Q8) {
-#pragma unroll
-            for (int j = 0; j < kQ8PerThread; ++j) {
-                const int i = tid + 256 * j, c = i / kQ8Pieces, pc = i % kQ8Pieces;
-                if (i >= kTileCells * kQ8Pieces) continue;
-                const uint32_t qw[4] = {nx[j].x, nx[j].y, nx[j].z, nx[j].w};
-                __half2 hv[8];
-#pragma unroll
-                for (int k = 0; k < 4; ++k) hy4k::q8_widen4(qw[k], nd[j], hv[2 * k], hv[2 * k + 1]);
-                unsigned hw[8];
-#pragma unroll
-                for (int k = 0; k < 8; ++k) hw[k] = *reinterpret_cast<const unsigned*>(&hv[k]);
-                uint4* dst = reinterpret_cast<uint4*>(sm.k + c * kPad + pc * 16);
-                dst[0] = make_uint4(hw[0], hw[1], hw[2], hw[3]);
-                dst[1] = make_uint4(hw[4], hw[5], hw[6], hw[7]);
-            }
-        } else {
-#pragma unroll
-            for (int j = 0; j < 9; ++j) {
-                const int i = tid + 256 * j, c = i / 72, ch = i % 72;
-                *reinterpret_cast<uint4*>(sm.k + c * kPad + ch * 8) = nx[j];
-            }
-        }
-    };
-    fetch(0);
-    stash();
-    const int mt = w & 1, nt = w >> 1;
-    const int rA = mt * 16 + (lane >> 2), rB = rA + 8;
+    tile.fetch(tid, 0, cnt, row);
+    tile.stash(sm.k, tid);
+    const int nt = w >> 1;
+    const int rA = (w & 1) * 16 + (lane >> 2), rB = rA + 8;
     float mA = -INFINITY, mB = -INFINITY, lA = 0.f, lB = 0.f;
     float o[16][4];
 #pragma unroll
     for (int j = 0; j < 16; ++j) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
-    const __half* qrow = sm.q + (mt * 16 + ((li & 1) << 3) + lr) * kPad + (li >> 1) * 8;
+    const auto logit = [&](int col, float& a, float& b) {
+        const bool in = col < cnt;
+        a = in ? a * scale : -INFINITY;
+        b = in ? b * scale : -INFINITY;
+    };
     const int n_tiles = (cnt + kTileCells - 1) / kTileCells;
     for (int it = 0; it < n_tiles; ++it) {
         const int base = it * kTileCells;
         __syncthreads();
-        if (it + 1 < n_tiles) fetch(base + kTileCells);
-        float sc[4] = {0.f, 0.f, 0.f, 0.f};
-        const __half* krow = sm.k + (nt * 8 + lr) * kPad + li * 8;
-#pragma unroll 3
-        for (int kk = 0; kk < kKvRow / 16; kk += 2) {
-            unsigned a0[4], a1[4], b[4];
-            ldsm4(a0, qrow + kk * 16);
-            ldsm4(a1, qrow + kk * 16 + 16);
-            ldsm4(b, krow + kk * 16);
-            mma16816(sc, a0, b[0], b[1]);
-            mma16816(sc, a1, b[2], b[3]);
-        }
-        float xA = -INFINITY, xB = -INFINITY;
-#pragma unroll
-        for (int e = 0; e < 2; ++e) {
-            const bool in = base + nt * 8 + 2 * tig + e < cnt;
-            sc[e] = in ? sc[e] * scale : -INFINITY;
-            sc[2 + e] = in ? sc[2 + e] * scale : -INFINITY;
-            xA = fmaxf(xA, sc[e]);
-            xB = fmaxf(xB, sc[2 + e]);
-        }
-        xA = fmaxf(xA, __shfl_xor_sync(0xffffffffu, xA, 1));
-        xA = fmaxf(xA, __shfl_xor_sync(0xffffffffu, xA, 2));
-        xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 1));
-        xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 2));
-        if (tig == 0) {
-            sm.red[0][nt][rA] = xA;
-            sm.red[0][nt][rB] = xB;
-        }
+        if (it + 1 < n_tiles) tile.fetch(tid, base + kTileCells, cnt, row);
+        fa32::step<kPad, kKvRow / 16, 3, 8, true>(sm.q, sm.k, sm.k, sm.p, sm.red, base, logit, mA, mB, lA, lB, o);
         __syncthreads();
-        const float nA =
-            fmaxf(mA, fmaxf(fmaxf(sm.red[0][0][rA], sm.red[0][1][rA]), fmaxf(sm.red[0][2][rA], sm.red[0][3][rA])));
-        const float nB =
-            fmaxf(mB, fmaxf(fmaxf(sm.red[0][0][rB], sm.red[0][1][rB]), fmaxf(sm.red[0][2][rB], sm.red[0][3][rB])));
-        const float aA = mA == -INFINITY ? 0.f : expf(mA - nA), aB = mB == -INFINITY ? 0.f : expf(mB - nB);
-        const float p0A = sc[0] == -INFINITY ? 0.f : expf(sc[0] - nA),
-                    p1A = sc[1] == -INFINITY ? 0.f : expf(sc[1] - nA);
-        const float p0B = sc[2] == -INFINITY ? 0.f : expf(sc[2] - nB),
-                    p1B = sc[3] == -INFINITY ? 0.f : expf(sc[3] - nB);
-        const int pc = nt * 8 + 2 * tig;
-        *reinterpret_cast<unsigned*>(sm.p + rA * kPPad + pc) = h2(p0A, p1A);
-        *reinterpret_cast<unsigned*>(sm.p + rB * kPPad + pc) = h2(p0B, p1B);
-        float sA = p0A + p1A, sB = p0B + p1B;
-        sA += __shfl_xor_sync(0xffffffffu, sA, 1);
-        sA += __shfl_xor_sync(0xffffffffu, sA, 2);
-        sB += __shfl_xor_sync(0xffffffffu, sB, 1);
-        sB += __shfl_xor_sync(0xffffffffu, sB, 2);
-        if (tig == 0) {
-            sm.red[1][nt][rA] = sA;
-            sm.red[1][nt][rB] = sB;
-        }
-        __syncthreads();
-        lA = lA * aA + ((sm.red[1][0][rA] + sm.red[1][1][rA]) + (sm.red[1][2][rA] + sm.red[1][3][rA]));
-        lB = lB * aB + ((sm.red[1][0][rB] + sm.red[1][1][rB]) + (sm.red[1][2][rB] + sm.red[1][3][rB]));
-        mA = nA;
-        mB = nB;
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            o[j][0] *= aA;
-            o[j][1] *= aA;
-            o[j][2] *= aB;
-            o[j][3] *= aB;
-        }
-#pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            unsigned a[4];
-            ldsm4(a, sm.p + (mt * 16 + ((li & 1) << 3) + lr) * kPPad + (2 * k + (li >> 1)) * 8);
-            const __half* vrow = sm.k + (16 * k + ((li & 1) << 3) + lr) * kPad + nt * 128 + (li >> 1) * 8;
-#pragma unroll
-            for (int n2 = 0; n2 < 8; ++n2) {
-                unsigned b[4];
-                ldsm4t(b, vrow + n2 * 16);
-                mma16816(o[2 * n2], a, b[0], b[1]);
-                mma16816(o[2 * n2 + 1], a, b[2], b[3]);
-            }
-        }
-        __syncthreads();
-        if (it + 1 < n_tiles) stash();
+        if (it + 1 < n_tiles) tile.stash(sm.k, tid);
     }
     if (nt == 0 && tig == 0) {
         pt[(size_t) rA * (kLatent + 2)] = mA;

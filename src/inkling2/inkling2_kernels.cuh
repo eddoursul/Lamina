@@ -10,6 +10,7 @@
 #pragma once
 
 #include "lamina/inkling2/kernel_sizes.hpp"
+#include "lamina/kernels/fa_tile32.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/q8_1_il16.hpp"
 #include "lamina/kernels/q8_halves.cuh"
@@ -1579,15 +1580,14 @@ __device__ __forceinline__ uint2 q8_widen4(uint32_t w, __half2 d) {
 
 constexpr int kTcCells = lamina::inkling2::sizes::kTcCells;   // cells a tile
 constexpr int kTcPad = 136;                                   // a row of 128 halves in shared memory (272 bytes)
-constexpr int kTcRows = 32;                                   // a decode forward's rows and query
+constexpr int kTcRows = lamina::kernels::fa32::kRows;         // a decode forward's rows and query
                                                               // heads a block (attn_rows_kernel)
-constexpr int kTcPPad = 40;                                   // its probability row, halves (80 bytes)
 
 struct __align__(16) TcSmem {
     __half q[kTcRows * kTcPad];
     __half k[kTcCells * kTcPad];
     __half v[kTcCells * kTcPad];
-    __half p[kTcRows * kTcPPad];
+    __half p[kTcRows * lamina::kernels::fa32::kPPad];
     float red[2][4][kTcRows];   // [max | sum][the cells' quarter][row]
 };
 
@@ -1951,9 +1951,9 @@ template <int NW, bool Q8, int NP = 0> __global__ void __launch_bounds__((NW + N
 /// on the rows scored with it: a forward of several rows leaves what a row at a time leaves, to the bit.  A ring's
 /// slot stands for the position last written there, and with `dyn` a ring's stretches start at slot dyn[2] and go on
 /// past its end to its start (the drafter's rings: the cells in use alone).  The arithmetic is the chunks': q and the
-/// probabilities as halves.  Warps: scores m-tile w & 1 x cells (w >> 1) * 8 .. +8; values m-tile w & 1 x dims
-/// (w >> 1) * 32 .. +32.  The next tile waits in registers through the current one's products.  Grid (stretches, K/V
-/// heads), block 256.
+/// probabilities as halves.  A tile's step is lamina/kernels/fa_tile32.cuh's (warps: scores m-tile w & 1 x cells
+/// (w >> 1) * 8 .. +8; values m-tile w & 1 x dims (w >> 1) * 32 .. +32).  The next tile waits in registers through the
+/// current one's products.  Grid (stretches, K/V heads), block 256.
 template <bool Q8> __global__ void __launch_bounds__(256, 1) attn_rows_kernel(AttnIn a, int T) {
     constexpr int D = 128;
     __shared__ TcSmem sm;
@@ -1961,7 +1961,7 @@ template <bool Q8> __global__ void __launch_bounds__(256, 1) attn_rows_kernel(At
     if (a.dyn && cb >= a.dyn[1]) return;
     const int QH = a.H / a.HK, NQ = T * QH;
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
-    const int li = lane >> 3, lr = lane & 7, tig = lane & 3;
+    const int tig = lane & 3;
     const long long live = *a.live, last = live - 1, cap = (long long) a.c.cap, first = (long long) a.c.first;
     // the block's cells: slots [s_lo, s_lo + cnt) - a range's stretch_lo's, a ring's with `dyn` modulo its size
     const bool wrap = a.c.ring && a.dyn != nullptr;
@@ -2042,8 +2042,8 @@ template <bool Q8> __global__ void __launch_bounds__(256, 1) attn_rows_kernel(At
     };
     fetch(0);
     stash();
-    const int mt = w & 1, nt = w >> 1;
-    const int rA = mt * 16 + (lane >> 2), rB = rA + 8;
+    const int nt = w >> 1;
+    const int rA = (w & 1) * 16 + (lane >> 2), rB = rA + 8;
     const bool inA = rA < NQ, inB = rB < NQ;
     const int tA = inA ? rA / QH : 0, tB = inB ? rB / QH : 0, hA = inA ? rA % QH : 0, hB = inB ? rB % QH : 0;
     const long long pA = a.pos[tA], pB = a.pos[tB];
@@ -2055,92 +2055,23 @@ template <bool Q8> __global__ void __launch_bounds__(256, 1) attn_rows_kernel(At
     float o[4][4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
-    const __half* qrow = sm.q + (mt * 16 + ((li & 1) << 3) + lr) * kTcPad + (li >> 1) * 8;
+    // a cell's logit: q . k / sqrt(D) + the bias of its distance, where the row sees it
+    const auto logit = [&](int col, float& sa, float& sb) {
+        const long long slot = slot_of(col);
+        const long long cp = a.c.ring ? last - ((last - slot) % cap + cap) % cap : first + slot;
+        const long long dA = pA - cp, dB = pB - cp;
+        const bool okA = inA && col < cnt && cp >= 0 && dA >= 0 && (a.win == 0 || dA < a.win);
+        const bool okB = inB && col < cnt && cp >= 0 && dB >= 0 && (a.win == 0 || dB < a.win);
+        sa = okA ? sa * scale + bA[dA < a.ext ? dA : a.ext] : -INFINITY;
+        sb = okB ? sb * scale + bB[dB < a.ext ? dB : a.ext] : -INFINITY;
+    };
     const int n_tiles = (max(cnt, 0) + kTcCells - 1) / kTcCells;
     for (int it = 0; it < n_tiles; ++it) {
         const int base = it * kTcCells;
         __syncthreads();   // the tile (and the queries) in shared memory
         if (it + 1 < n_tiles) fetch(base + kTcCells);
-        float sc[4] = {0.f, 0.f, 0.f, 0.f};
-        const __half* krow = sm.k + (nt * 8 + lr) * kTcPad + li * 8;
-#pragma unroll
-        for (int kk = 0; kk < D / 16; kk += 2) {
-            unsigned a0[4], a1[4], b[4];
-            ldsm4(a0, qrow + kk * 16);
-            ldsm4(a1, qrow + kk * 16 + 16);
-            ldsm4(b, krow + kk * 16);
-            mma16816(sc, a0, b[0], b[1]);
-            mma16816(sc, a1, b[2], b[3]);
-        }
-        float xA = -INFINITY, xB = -INFINITY;
-#pragma unroll
-        for (int e = 0; e < 2; ++e) {
-            const int col = base + nt * 8 + 2 * tig + e;
-            const long long slot = slot_of(col);
-            const long long cp = a.c.ring ? last - ((last - slot) % cap + cap) % cap : first + slot;
-            const long long dA = pA - cp, dB = pB - cp;
-            const bool okA = inA && col < cnt && cp >= 0 && dA >= 0 && (a.win == 0 || dA < a.win);
-            const bool okB = inB && col < cnt && cp >= 0 && dB >= 0 && (a.win == 0 || dB < a.win);
-            sc[e] = okA ? sc[e] * scale + bA[dA < a.ext ? dA : a.ext] : -INFINITY;
-            sc[2 + e] = okB ? sc[2 + e] * scale + bB[dB < a.ext ? dB : a.ext] : -INFINITY;
-            xA = fmaxf(xA, sc[e]);
-            xB = fmaxf(xB, sc[2 + e]);
-        }
-        xA = fmaxf(xA, __shfl_xor_sync(0xffffffffu, xA, 1));
-        xA = fmaxf(xA, __shfl_xor_sync(0xffffffffu, xA, 2));
-        xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 1));
-        xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 2));
-        if (tig == 0) {
-            sm.red[0][nt][rA] = xA;
-            sm.red[0][nt][rB] = xB;
-        }
-        __syncthreads();
-        const float nA =
-            fmaxf(mA, fmaxf(fmaxf(sm.red[0][0][rA], sm.red[0][1][rA]), fmaxf(sm.red[0][2][rA], sm.red[0][3][rA])));
-        const float nB =
-            fmaxf(mB, fmaxf(fmaxf(sm.red[0][0][rB], sm.red[0][1][rB]), fmaxf(sm.red[0][2][rB], sm.red[0][3][rB])));
-        const float aA = __expf(mA - nA), aB = __expf(mB - nB);
-        const float p0A = sc[0] == -INFINITY ? 0.f : __expf(sc[0] - nA),
-                    p1A = sc[1] == -INFINITY ? 0.f : __expf(sc[1] - nA);
-        const float p0B = sc[2] == -INFINITY ? 0.f : __expf(sc[2] - nB),
-                    p1B = sc[3] == -INFINITY ? 0.f : __expf(sc[3] - nB);
-        const int pc = nt * 8 + 2 * tig;
-        *reinterpret_cast<unsigned*>(sm.p + rA * kTcPPad + pc) = h2(p0A, p1A);
-        *reinterpret_cast<unsigned*>(sm.p + rB * kTcPPad + pc) = h2(p0B, p1B);
-        float sA = p0A + p1A, sB = p0B + p1B;
-        sA += __shfl_xor_sync(0xffffffffu, sA, 1);
-        sA += __shfl_xor_sync(0xffffffffu, sA, 2);
-        sB += __shfl_xor_sync(0xffffffffu, sB, 1);
-        sB += __shfl_xor_sync(0xffffffffu, sB, 2);
-        if (tig == 0) {
-            sm.red[1][nt][rA] = sA;
-            sm.red[1][nt][rB] = sB;
-        }
-        __syncthreads();
-        lA = lA * aA + ((sm.red[1][0][rA] + sm.red[1][1][rA]) + (sm.red[1][2][rA] + sm.red[1][3][rA]));
-        lB = lB * aB + ((sm.red[1][0][rB] + sm.red[1][1][rB]) + (sm.red[1][2][rB] + sm.red[1][3][rB]));
-        mA = nA;
-        mB = nB;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            o[j][0] *= aA;
-            o[j][1] *= aA;
-            o[j][2] *= aB;
-            o[j][3] *= aB;
-        }
-#pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            unsigned pa[4];
-            ldsm4(pa, sm.p + (mt * 16 + ((li & 1) << 3) + lr) * kTcPPad + (2 * k + (li >> 1)) * 8);
-            const __half* vrow = sm.v + (16 * k + ((li & 1) << 3) + lr) * kTcPad + nt * 32 + (li >> 1) * 8;
-#pragma unroll
-            for (int n2 = 0; n2 < 2; ++n2) {
-                unsigned b[4];
-                ldsm4t(b, vrow + n2 * 16);
-                mma16816(o[2 * n2], pa, b[0], b[1]);
-                mma16816(o[2 * n2 + 1], pa, b[2], b[3]);
-            }
-        }
+        lamina::kernels::fa32::step<kTcPad, D / 16, D / 32, 2, false>(sm.q, sm.k, sm.v, sm.p, sm.red, base, logit, mA,
+                                                                      mB, lA, lB, o);
         __syncthreads();   // the tile's cells and probabilities are read
         if (it + 1 < n_tiles) stash();
     }
