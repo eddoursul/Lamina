@@ -26,6 +26,7 @@
 #include "lamina/core/vmm.hpp"
 #include "lamina/inkling2/engine.hpp"
 #include "lamina/inkling2/geometry.hpp"
+#include "lamina/inkling2/prefill_budget.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
 #include "lamina/kernels/cpu/pool.hpp"
@@ -344,6 +345,10 @@ struct Model {
     int sat_dev = -1, sat_lo = 0, sat_hi = -1;
     int64_t sat_back = 0;
     uint64_t sat_reserve = 0;   // (the loader's own split: the VRAM its card leaves free)
+    /// What the split moved off this card, and what --layer-split-back puts back on it a
+    /// second time: a chunk's rows are sized against the VRAM the weights leave, and a
+    /// twin copy is VRAM the cells do not get.
+    uint64_t sat_bytes = 0, twin_bytes = 0;
     std::vector<Layer> twin;   // [n_layers]: a looped layer's weights on this card, where it runs some of its visits
     bool on_sat(int64_t l) const { return sat_dev >= 0 && l >= sat_lo && l <= sat_hi; }
     /// Visit v runs on the split's card
@@ -603,6 +608,8 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
         twin_bytes = layer_weights(true);
         sat_gib = (double) sat_bytes / (double) (1ull << 30);
         twin_gib = (double) twin_bytes / (double) (1ull << 30);
+        m.sat_bytes = sat_bytes;
+        m.twin_bytes = twin_bytes;
     };
     if (m.sat_dev >= 0) split_weights();
     // The experts' place.  A card that holds the dense weights, every expert and what a context takes beside them -
@@ -684,6 +691,7 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
                 } else {
                     m.sat_dev = -1;
                     sat_bytes = twin_bytes = 0;
+                    m.sat_bytes = m.twin_bytes = 0;   // (the Model keeps the loader's decision)
                     asked = with_cards;
                     fit();
                 }
@@ -3316,18 +3324,52 @@ struct Engine {
                         const OnDev dv(sat->dev);
                         CK(cudaMemGetInfo(&fs, &tot));
                     }
+                    const uint64_t per_all = (uint64_t) g.n_full_visits() * 2 * cell_bytes;
+                    // The rule the capacity code below applies to the context, told to a chunk's rows:
+                    // both cards cover the SAME tokens, each only the full visits it runs, and the one
+                    // with room past its share of those takes the older cells of every full visit as a
+                    // cell card - on ONE card.  A card is therefore charged for the tokens it carries
+                    // itself, never for the pair's total: no asymmetric pair can offer that, and the
+                    // demand refused batched prefill on the split card.  The arithmetic lives in
+                    // lamina/inkling2/prefill_budget.hpp, where a CPU test can reach it.
+                    size_t x_most = 0;
+                    if (m->in_ram) {   // the RAM experts give way to a chunk's buffers: their scratch
+                        for (const Layer& L : m->layers)
+                            x_most = std::max(x_most, (size_t) (g.n_expert - L.n_slots) * L.stride + kWeightPad);
+                    }
+                    lamina::inkling2::PrefillBudget budget;
+                    budget.per_pos = per_pos;
+                    budget.per_sat = per_sat;
+                    budget.per_all = per_all;
+                    budget.beside = rest + (125ull << 20);   // rings, their image, the products' scratch
+                    budget.reserve = reserve;
+                    budget.sat_keep = sat_keep;
+                    budget.extra_main = (uint64_t) x_most + m->twin_bytes;   // twin weights: VRAM twice
+                    budget.free_main = fr;
+                    budget.free_sat = fs;
+                    budget.split = sat != nullptr;
+                    budget.trained_ctx = m->trained_ctx;
                     auto short_of = [&](int rows) {   // (with the drafter: the rows' mixes of the target's states too)
-                        return chunk_bytes_here(rows) + (125ull << 20) + rest + want * per_pos + reserve > fr ||
-                               (sat && chunk_bytes(rows) + (125ull << 20) + rest + want * per_sat + sat_keep > fs);
+                        budget.chunk_main = chunk_bytes_here(rows);
+                        budget.chunk_sat = chunk_bytes(rows);
+                        uint64_t fits = 0, more = 0, held = 0;
+                        return budget.short_of(want, fits, more, held);
                     };
                     const int asked = prefill;
                     while (prefill >= 128 && short_of(prefill)) prefill /= 2;
                     if (prefill < 128) prefill = 0;
-                    if (prefill != asked)
-                        std::fprintf(stderr, "lamina: prompts %s: %s VRAM beside the model holds a context of %lld tokens "
-                                     "with no more\n", prefill > 0 ? ("in chunks of " + std::to_string(prefill) + " rows, not " +
+                    if (prefill != asked) {
+                        const int at = prefill > 0 ? prefill : 128;
+                        budget.chunk_main = chunk_bytes_here(at);
+                        budget.chunk_sat = chunk_bytes(at);
+                        uint64_t fits = 0, more = 0, held = 0;
+                        budget.short_of(want, fits, more, held);
+                        std::fprintf(stderr, "lamina: prompts %s: the cards' VRAM beside the model holds the cells of "
+                                     "%lld tokens jointly, under the %lld each card was asked to cover alone\n",
+                                     prefill > 0 ? ("in chunks of " + std::to_string(prefill) + " rows, not " +
                                      std::to_string(asked)).c_str() : ("through the decode's forwards, " + std::to_string(kMaxT) +
-                                     " rows at a time").c_str(), sat ? "the cards'" : "this GPU's", (long long) want);
+                                     " rows at a time").c_str(), (long long) (fits + more), (long long) want);
+                    }
                 }
             }
             if (prefill > 0) {

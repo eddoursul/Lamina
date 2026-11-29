@@ -359,6 +359,9 @@ if(LAMINA_ENABLE_CUDA)
   add_executable(disk_tier_test tests/core/disk_tier_test.cpp)
   target_link_libraries(disk_tier_test PRIVATE lamina_core)
 
+  add_executable(prefill_budget_test tests/inkling2/prefill_budget_test.cpp)
+  target_include_directories(prefill_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
   add_executable(control_vector_test tests/core/control_vector_test.cpp)
   target_link_libraries(control_vector_test PRIVATE lamina_engine)
   # a sampled request's drafts: the number a position draws with, on the host, and a draft's chance to pass (CPU only)
@@ -370,6 +373,7 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME prompt_cache_spread_test COMMAND prompt_cache_spread_test)
     add_test(NAME conversation_cache_test COMMAND conversation_cache_test)
     add_test(NAME disk_tier_test COMMAND disk_tier_test)
+    add_test(NAME prefill_budget_test COMMAND prefill_budget_test)
     add_test(NAME model_family_test COMMAND model_family_test)
     add_test(NAME control_vector_test COMMAND control_vector_test)
     add_test(NAME adaptive_policy_test COMMAND adaptive_policy_test)
@@ -1022,7 +1026,7 @@ if(LAMINA_BUILD_TESTS)
   foreach(_t suffix_drafter_test gpu_cards_test bf16_bits_test tool_args_test block_form_test pool_stress expert_multi_test iq_avx2_parity
              q8k_quant_parity draft_pass_test adaptive_policy_test expert_profile_save_test prompt_cache_spread_test
              conversation_cache_test disk_tier_test control_vector_test model_family_test deterministic_adapt_help platform_memory_test
-             platform_spill_test pretokenize_parity tokenizer_test sha256_base64_test
+             platform_spill_test pretokenize_parity tokenizer_test sha256_base64_test prefill_budget_test
              ple_reader_selftest model_config_test params_test bench_test remote_model_test cpu_floor_test)
     if(TEST ${_t})
       set_tests_properties(${_t} PROPERTIES LABELS cpu)
