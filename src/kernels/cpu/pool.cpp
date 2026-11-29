@@ -1,4 +1,4 @@
-// src/kernels/cpu/pool.cpp - P2.S3: the CPU expert pool.  Read pool.hpp first; it explains the protocol.
+// src/kernels/cpu/pool.cpp - the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "lamina/kernels/cpu/pool.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 
@@ -442,7 +442,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch) {
                 native_down_part(e, he * part / fb_, he * (part + 1) / fb_);
             }
         } else if (mode_ >= 5) {
-            // plan v0.3 P6: native layers, 5 = gate/up rows, 6 = down rows (the layer's own n_ff / n_embd: Flash-Next's
+            // native layers, 5 = gate/up rows, 6 = down rows (the layer's own n_ff / n_embd: Flash-Next's
             // FF / H, or Qwen3.6's smaller expert)
             const int per = mode_ == 5 ? (int) nfmt_->n_ff : (int) nfmt_->n_embd;
             const int64_t g0 = mrows_ * (int64_t) i / mtasks_, g1 = mrows_ * (int64_t) (i + 1) / mtasks_;
@@ -623,7 +623,7 @@ void ExpertPool::run(ExpertJob* jobs, int n) {
     done_.store(0, std::memory_order_relaxed);
     open_phase();   // seq_cst: jobs_/njobs_ are visible to a worker that joins
 
-    // ---- **THE HOST DRAINS TOO (R2.2), INSTEAD OF SPINNING ON `done_`.**
+    // ---- **THE HOST DRAINS TOO, INSTEAD OF SPINNING ON `done_`.**
     //
     // The loop below used to be `while (done_ != n) _mm_pause();`.  The host is pinned to its own core - the
     // one `CorePlacement` deliberately keeps the workers off - so for the whole drain that core was

@@ -26,9 +26,9 @@ struct SessionState {
 
     // ================================ THE PLE, AND IT IS SEQUENCE STATE ================================
     //
-    // **THE PLE IS A LAYER-1 MODULE AND THIS ENGINE DID NOT RUN IT, WHICH IS WHY C1 FAILED** (LEDGER L123).
-    // Every part of it was already built and parity-tested - the hash against `ref/ngram.py` with the
-    // artifact's own constants, the IQ4_NL row read against numpy over the original GGUF, and the block
+    // **THE PLE IS A LAYER-1 MODULE, AND AN ENGINE THAT DOES NOT RUN IT RUNS A DIFFERENT MODEL.**
+    // Every part of it was already built and parity-tested - the hash against a reference transcription
+    // with the artifact's own constants, the IQ4_NL row read against numpy over the original GGUF, and the block
     // against ggml's own graph - and none of it was ever called from the model path.  These fields are what
     // was missing on the state side.
     //
@@ -39,7 +39,7 @@ struct SessionState {
     int32_t ple_token = -1;
     /// `NG_HIST` rows of `hc_dim` NORMALIZED history, **ROW-FASTEST**: `ple_hist[row + NG_HIST*channel]`.
     /// That is `ggml_reshape_3d(state, d_conv-1, conv_channels, n_seqs)`, not a layout choice - the transposed
-    /// reading fails ggml's own assert (`ple_layer_xcheck.cpp` L79-83).
+    /// reading fails ggml's own assert.
     float* ple_hist = nullptr;
     /// The PLE run: its history and token window are sequence state.  One whose `ready()` is false is skipped.
     PleRun ple;

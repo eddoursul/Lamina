@@ -1,7 +1,7 @@
-// src/kernels/gr_parity.cpp - P2.S2's test for the gated residual / hyper-connection.
+// src/kernels/gr_parity.cpp - the test for the gated residual / hyper-connection.
 //
-// `ref/gr.py` opens by listing the details "a prose reading gets wrong", and every one of them is a reading
-// that has the RIGHT SHAPES and produces a PLAUSIBLE number.  So each is computed here the wrong way round and
+// The gated residual has details a prose reading gets wrong, and every one of them is a reading that has
+// the RIGHT SHAPES and produces a PLAUSIBLE number.  So each is computed here the wrong way round and
 // required to differ materially BEFORE the kernel is judged against the right one.  A test that only does the
 // second half passes against either reading:
 //
@@ -36,7 +36,7 @@
 
 namespace {
 
-/// The same rule the kernel uses, on the host - `ref/quant.py::bf16`.
+/// The same rule the kernel uses, on the host.
 float to_bf16(float f) {
     uint32_t i;
     std::memcpy(&i, &f, 4);
@@ -60,7 +60,7 @@ struct Opts {
     bool round_activation = true;    ///< false: pinned CUDA single-token BF16 MMVF contract
 };
 
-/// `ref/gr.py::gr_read`, transcribed with switches for the rival readings.
+/// The host reference for `gr_read`, with switches for the rival readings.
 void reference(const std::vector<float>& R, const std::vector<float>& w_norm, const std::vector<float>& w_down,
                const std::vector<float>& w_up, const std::vector<float>& w_inject, float eps, long long n_embd,
                long long hc, long long hc_lr, const Opts& o, std::vector<float>& mixed, std::vector<float>& inject) {
@@ -147,9 +147,8 @@ double rel_diff(const std::vector<float>& a, const std::vector<float>& b, double
 /// Relative error against the magnitude of the TERMS, not of the result.
 ///
 /// `R + block_out * w` cancels wherever block_out*w is close to -R, and a plain |want-got|/|want| then
-/// reports the CONDITION NUMBER instead of the arithmetic.  This is the same metric mistake the project has
-/// now made four times: rounds 169 (Q4_K), 189 (RoPE), 194 (shared_expert) and this one.  For a sum, the
-/// denominator is the sum of the term magnitudes.
+/// reports the CONDITION NUMBER instead of the arithmetic - the same metric mistake once made on Q4_K, RoPE,
+/// shared_expert and here.  For a sum, the denominator is the sum of the term magnitudes.
 double rel_terms(double want, double got, double term_a, double term_b) {
     const double den = std::fabs(term_a) + std::fabs(term_b);
     return std::fabs(want - got) / (den > 1e-30 ? den : 1e-30);
@@ -486,7 +485,7 @@ int main(int argc, char** argv) {
     std::vector<float> w_up = bf16_weight((size_t) (hc_dim * hc_lr), 0.2f);
     std::vector<float> w_inject = bf16_weight((size_t) (hc * hc_dim), 0.05f);
 
-    // NO PERMUTATION: the kernel takes both matrices exactly as the manifest (and `ref/gr.py`) store them.
+    // NO PERMUTATION: the kernel takes both matrices exactly as the manifest stores them.
     // `w_down` is (hc_lr, hc_dim) row-major and `w_up` is (hc_dim, hc_lr) row-major, so the bit-copy below is
     // the whole conversion.  An earlier version of this kernel wanted both TRANSPOSED - the test built them
     // that way and asserted the orientation observable - and that is gone because the warp-per-row mapping

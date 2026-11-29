@@ -1,11 +1,10 @@
 #pragma once
-// src/artifact/dequant.cpp - P1.S3: scalar reference dequantizers, transcribed from ggml.
+// src/artifact/dequant.cpp - scalar reference dequantizers, transcribed from ggml.
 //
-// P1.S3 asks for every encoding present in the Q2_0 file. This starts with the ones on the critical
-// path (the routed experts are all Q2_0) plus the trivial element types, and is structured so the
-// rest drop in. Source of truth per encoding is quoted in each function.
+// Every encoding present in the Q2_0 file (the routed experts are all Q2_0), the K-quants, IQ4_NL,
+// IQ4_XS and the trivial element types. Source of truth per encoding is quoted in each function.
 //
-// Q2_0 is the one that matters, and its contract is settled from source in docs/q2_0-contract.md:
+// Q2_0 is the one that matters, and its contract is settled from source:
 //   block = { fp16 d; uint8 qs[16] }  = 64 elements, 18 bytes
 //   code {0,1,2,3} -> symbol {-1,0,+1,+2};  v = (code - 1) * d
 //   4 codes per byte, LSB-first: byte j/4, bits (j%4)*2
@@ -15,7 +14,7 @@
 // Validation: `--check <file.gguf>` dequantizes real blocks and asserts the STRUCTURAL invariant that
 // every output value is one of {-d, 0, +d, +2d} for that block's own scale. That catches bit-order,
 // sign and stride bugs, which are the failure modes a dequantizer actually has. It is deliberately
-// not a correctness-vs-ggml test - that needs ggml linked, which is P1.S3's next step.
+// not a correctness-vs-ggml test.
 
 #include <cmath>
 #include <cstdint>

@@ -12,8 +12,8 @@ namespace lamina::kernels {
 // The translation unit must use --use_fast_math, as the pinned CUDA oracle does.
 //
 // Shapes use GGUF order: n_in is the contiguous reduction dimension, n_out is
-// the weight row count, and ncols is the activation column/token count, 1..8
-// (plan v0.3 P3). Columns are contiguous: activation column j is x + j * n_in
+// the weight row count, and ncols is the activation column/token count, 1..8.
+// Columns are contiguous: activation column j is x + j * n_in
 // (its Q8_1 blocks at j * n_in / 32) and output column j is y + j * n_out. See
 // native_mmvq_set_multi_exact for how ncols > 1 relates to ncols == 1.
 // n_in must be a positive multiple of 32 for quantization/Q4_0/Q5_0/Q8_0/IQ4_NL,
@@ -95,7 +95,7 @@ bool native_mmvq_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_in, 
 // without it (Q8_0 has it).
 bool native_mmvq_il_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_in, int ncols, void* stream);
 
-// Plan v0.3 P6: 2..8 columns also INTERLEAVED, so one 16-byte load reads a position of every column: CP = 2 (2
+// 2..8 columns also INTERLEAVED, so one 16-byte load reads a position of every column: CP = 2 (2
 // columns), 4 (3-4) or 8 (5-8), zero-padded; nb = n_in / 32 blocks; int32 bm[nb][8][CP] (block-major), int32
 // pm[8][nb][CP] (position-major), float d[nb][CP] (each block's scale as the dots read it, __low2float of ds).
 constexpr int native_q8_1_il_cp(int ncols) { return ncols <= 2 ? 2 : ncols <= 4 ? 4 : 8; }

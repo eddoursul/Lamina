@@ -1,8 +1,8 @@
 """tools/bench_eviction.py - replay a `--dump-routing` trace against candidate ExpertCache eviction policies.
 
-`ExpertCache::admit` never evicts: eviction policy is the measured question (R4.1's LFU-decay vs LRU sweep,
-`include/lamina/core/expert_cache.hpp`), and a placeholder policy would set the hit rate that everything
-downstream is sized against.  This tool is the harness for that measurement, without a GPU: a policy's hit
+`ExpertCache::admit` never evicts (`include/lamina/core/expert_cache.hpp`): residents give way only to the
+adaptive tier's replacements, by decayed routing counts (`include/lamina/core/adaptive_tier.hpp`).  This tool
+compares eviction policies (LRU against LFU-decay, Belady's bound above both) without a GPU: a policy's hit
 rate depends only on the ORDER the run routed (layer, expert) pairs, and `--dump-routing` records exactly
 that order.  Replay the trace through a simulated slot pool per policy and the rates are comparable with
 the engine's own `h`, at any slot count, on any machine.
@@ -25,14 +25,14 @@ Policies (`--policies`, default all four):
               implementable online - it reads the trace ahead - but it is the upper bound any policy can
               reach on this trace, so it says how much headroom a real policy is leaving.
 
-Scope mirrors `ExpertCache`: global (one shared pool, the engine's default) or `--per-layer` (R4.2g:
-layer `l` owns slots `[l*q, (l+1)*q)`, `q = slots // n_layers`, the last layer taking the remainder, and
+Scope mirrors `ExpertCache`: global (one shared pool, the engine's default) or `--per-layer` (per-layer slot
+ranges: layer `l` owns slots `[l*q, (l+1)*q)`, `q = slots // n_layers`, the last layer taking the remainder, and
 eviction stays inside the layer's own range - `layer_slot_range` in `src/core/expert_cache.cpp`).
 
 `--prefill` starts the run with the profile's top pairs resident (rank 0 counts as most-recently-used),
 which is how the engine actually starts with `--expert-profile`; without it the run starts cold.
 
-AGENTS.md: a number needs what it was measured on.  The tool prints the trace files and the lookup and
+A number needs what it was measured on.  The tool prints the trace files and the lookup and
 distinct-pair counts it ran over; quote those with any rate you take from it.  The trace itself comes
 from a one-shot engine run (`--dump-routing FILE` on a prompt typical of the workload) - the model,
 quant and prompt are the environment, and they belong in any report of these rates.
@@ -357,9 +357,9 @@ def main(argv=None):
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("traces", nargs="+", help="--dump-routing files, replayed in the order given")
     p.add_argument("--slots", default="4105",
-                       help="comma-separated slot counts (default: 4105, the R4 reference sizing)")
+                       help="comma-separated slot counts (default: 4105, where expert_cache.hpp measured h)")
     p.add_argument("--per-layer", action="store_true",
-                   help="R4.2g admission: each layer its own slot range, eviction stays in-layer")
+                   help="per-layer admission: each layer its own slot range, eviction stays in-layer")
     p.add_argument("--windows", type=int, default=1,
                    help="split the trace into this many equal windows and report hit-rate per window")
     p.add_argument("--policies", default=",".join(POLICIES),

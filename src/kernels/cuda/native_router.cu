@@ -119,7 +119,7 @@ __launch_bounds__(256, 1) __global__ void route(const float* __restrict__ logits
                 threadIdx.x);
 }
 
-// ============================== plan v0.3 P6: the verify window's router in one kernel ===============================
+// ===================================== the verify window's router in one kernel ======================================
 //
 // For T tokens: the first blocks (scheduled first) write the input rows' other forms, and fence; then a block a row
 // of the logits (bf16_gemv_fp32_mmvf_multi's 256-thread block, mmvf_multi_row).  The last block to finish routes the

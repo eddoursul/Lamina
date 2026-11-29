@@ -1,4 +1,4 @@
-// include/lamina/core/adaptive_tier.hpp - plan v0.3 P6: a VRAM expert tier follows the conversation.
+// include/lamina/core/adaptive_tier.hpp - a VRAM expert tier follows the conversation.
 //
 // Every few rounds the missing experts routed most often (decayed counts, at least twice) move into the tier: into
 // their layer's empty slots first, then into the slots of the layer's least-routed residents when they were routed

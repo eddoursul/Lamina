@@ -1,4 +1,4 @@
-// src/ngram/ple_reader_test.cpp - plan v0.3 P2: the direct SSD row reader against ground truth.
+// src/ngram/ple_reader_test.cpp - the direct SSD row reader against ground truth.
 //
 //   ple_reader_test --selftest [--dir D]        synthetic table file; CPU and disk only, no model, no GPU
 //   ple_reader_test --gguf TABLE [--rows N]     the real table (the GGUF that holds it): Direct vs Mmap for N

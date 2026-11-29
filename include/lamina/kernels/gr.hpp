@@ -1,7 +1,7 @@
-// include/lamina/kernels/gr.hpp - the gated residual (hyper-connection), P2.S2.
+// include/lamina/kernels/gr.hpp - the gated residual (hyper-connection).
 //
-// `ref/gr.py::gr_read` / `gr_write`, which are transcribed from
-// `llama_model_qwen4exp::graph::build_hc_mix` / `build_hc_combine` (qwen4exp.cpp L267-350 at 3cf03257).
+// `gr_read` / `gr_write`, transcribed from `llama_model_qwen4exp::graph::build_hc_mix` / `build_hc_combine`
+// (qwen4exp.cpp L267-350 at 3cf03257); gr_parity checks them against a float64 host reference.
 //
 // The residual is a STACK of `hc` streams, each `n_embd` wide - not one vector with a gate.  `gr_read`
 // collapses the stack to the one vector the mixer consumes and produces a per-stream injection; `gr_write`
@@ -45,13 +45,13 @@ struct GrShapes {
     int64_t hc_lr = 0;    ///< rank of the down/up bottleneck
 };
 
-/// Scratch for `gr_read`.  EXPLICIT and caller-owned, because P2.T10 requires ZERO token-path allocations:
-/// a hidden `cudaMalloc` on first use would satisfy every test here and fail the memory test in P2.S10.
+/// Scratch for `gr_read`.  EXPLICIT and caller-owned, because the token path allocates NOTHING: a hidden
+/// `cudaMalloc` on first use would satisfy every test here, allocate on the token path and break stream capture.
 ///
 /// **IT MUST BE DEVICE MEMORY.**  `gr_workspace_init` takes a raw pointer and does no checking, so handing it
 /// a host buffer produces device kernels writing to a truncated host address - an illegal access whose
 /// reported fault address is the low 32 bits of a host pointer, which reads as a wild pointer rather than as
-/// the mistake it is.  That cost one round in `gr_parity`;
+/// the mistake it is.  `gr_parity` once lost time to exactly that;
 ///
 ///   xn    hc*n_embd floats   the unrounded activated streams (the gated mean needs the unrounded value)
 ///   xq    hc*n_embd uint16   bf16(xn), used by the default activation contract

@@ -1,4 +1,4 @@
-// src/kernels/cuda/sampler.cu - P2.S2: the sampler chain, in llama.cpp's order.
+// src/kernels/cuda/sampler.cu - the sampler chain, in llama.cpp's order.
 //
 //     penalties -> top_k -> top_p -> min_p -> temperature -> pick
 //
@@ -60,9 +60,9 @@ __device__ __forceinline__ float apply_penalties(float logit, int count, const S
 /// **WHY THIS IS A SEPARATE KERNEL AND NOT A BRANCH.**  `sampler_kernel` is launched as a grid over TOKENS
 /// with 64 threads and a `if (t >= n_tokens) return;` at the top.  The decode path has `n_tokens == 1`, so
 /// that launch was `<<<1, 64>>>`, 63 threads exited on the first line, and ONE THREAD walked all 248,320
-/// logits in a dependent loop on one SM of 48.  Measured in isolation (`bench/micro/sampler_cost.cu`):
-/// **3.11 ms per token**, 5.7% of an ~54 ms token, and the whole of round 309's `sample` phase - the two
-/// synchronisations around it are 0.03 ms each.
+/// logits in a dependent loop on one SM of 48.  Measured in isolation: **3.11 ms per token**, 5.7% of an
+/// ~54 ms token, and the whole of a profile's `sample` phase - the two synchronisations around it are 0.03 ms
+/// each.
 ///
 /// The obvious repair is to parallelise the scan inside `sampler_kernel`, and it is WRONG: with one thread
 /// per token, a block reduction over the vocabulary has nothing to reduce, and the threads that returned
@@ -73,7 +73,7 @@ __device__ __forceinline__ float apply_penalties(float logit, int count, const S
 /// **THE TIE RULE IS UNCHANGED AND THAT IS THE WHOLE CORRECTNESS ARGUMENT.**  The serial scan walked `v`
 /// ascending with `if (s > bv)`, so the LOWEST index wins a tie.  Each thread keeps that rule over its own
 /// strided subset and the reduction resolves two candidates by taking the larger value and, on equality, the
-/// SMALLER index - the same total order, so `sampler_parity` and C1 see no change.
+/// SMALLER index - the same total order, so `sampler_parity` and the logits against llama.cpp see no change.
 __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history,
                                       int history_len, const SamplerParams p, int pmin, int plen,
                                       int* __restrict__ out) {

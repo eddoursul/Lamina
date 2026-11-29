@@ -1,8 +1,8 @@
-// src/kernels/iq_parity.cpp - plan v0.3 P6: the i-quant kernels against gguf-py on generated rows.
+// src/kernels/iq_parity.cpp - the i-quant kernels against gguf-py on generated rows.
 //
 //     python tools/iq_fixture.py --out <dir> && build/iq_parity <dir>
 //
-// The fixtures are GENERATED (deterministic; TODO 24) - tools/iq_fixture.py writes each type's raw block
+// The fixtures are GENERATED (deterministic) - tools/iq_fixture.py writes each type's raw block
 // bytes and the gguf-py dequantized reference (Q2_0, this repository's type 42, is dequantized by
 // tools/gguf_writer.py's codec instead - gguf-py has no such type).  Dependencies: python3 with numpy and
 // the vendored gguf-py the build downloads (third_party/llama.cpp at the pinned commit: cmake/lamina_llama.cmake).

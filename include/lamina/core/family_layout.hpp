@@ -215,7 +215,7 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
         add("attn_q_norm.weight", {g.head_dim});
         add("attn_k_norm.weight", {g.head_dim});
         if (g.has_indexer() && kind == LayerKind::Attention) {
-            // `q_proj` is the QUERY count, `k_proj` the KEY width (round 194: they are different numbers)
+            // `q_proj` is the QUERY count, `k_proj` the KEY width (they are different numbers)
             add("indexer.q_proj.weight", {N, g.idx_q_heads * g.idx_key_dim});
             add("indexer.k_proj.weight", {N, g.idx_key_dim});
             add("indexer.q_norm.weight", {g.idx_key_dim});

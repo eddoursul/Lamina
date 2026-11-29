@@ -1,13 +1,13 @@
-// include/lamina/kernels/s_gemv.hpp - the S-family GEMV, host-callable (P2.S2).
+// include/lamina/kernels/s_gemv.hpp - the S-family GEMV, host-callable.
 //
-// ONE kernel for S2, S4 and S8, because `docs/pack-format.md` gives them ONE decode:
+// ONE kernel for S2, S4 and S8, because the canonical form gives them ONE decode:
 //
 //     value = cb[code] * scale + offset
 //
 // with a per-TYPE codebook, code bias, group size and offset presence.  That uniformity is the point of the
 // canonical form - 13 source types collapse to three code widths and a handful of attributes - so the kernel
 // takes those attributes as ARGUMENTS rather than being specialised per source type.  The manifest already
-// carries them per tensor (round 163 added the tests that keep it honest).
+// carries them per tensor (and the parity tests keep it honest).
 #pragma once
 
 #include <cstdint>
@@ -30,8 +30,8 @@ struct SForm {
     /// **IT IS AN ATTRIBUTE OF THE CANONICAL FORM AND IT CANNOT BE DERIVED FROM THE OTHERS.**  Q5_0 and Q5_K
     /// are both 8-bit with bias -16 (only `has_offset` differs); IQ4_NL and IQ4_XS are both 4-bit with the
     /// IQ4NL codebook and no offset, and differ in NOTHING this struct otherwise holds.  So it is CARRIED from
-    /// the manifest's `source_type` rather than reconstructed - see `docs/activation-contract.md` and the
-    /// `act_kind` column `tools/pack_index.py` writes.
+    /// the manifest's `source_type` rather than reconstructed (the activation is the weight's `vec_dot_type`,
+    /// as `ggml_mul_mat` converts it).
     int act_kind = 0;
 };
 
@@ -50,7 +50,7 @@ void s_gemv(const uint16_t* x, const uint8_t* codes, const float* scales, const 
 //
 // WHY BOTH EXIST.  `s_gemv` gives one thread per output row, so its parallelism is the OUTPUT WIDTH - and the
 // expert gate/up shape is [2560 x 640], which is 640 threads over 48 SMs, 13 per SM.  Measured, that
-// orientation ran 4.6x slower than [640 x 2560] with identical weights (Memory/LEDGER.md L1).  This variant
+// orientation ran 4.6x slower than [640 x 2560] with identical weights.  This variant
 // makes the parallelism independent of the output width.
 //
 // It is NOT bit-identical to `s_gemv`: the partial sums are added in a different order, so the parity test
@@ -61,7 +61,7 @@ void s_gemv_split(const uint16_t* x, const uint8_t* codes, const float* scales, 
 
 /// THE SAME GEMV OVER **Q8_K** ACTIVATIONS, which is the contract for every K-quant and IQ-quant weight.
 ///
-/// `docs/activation-contract.md` settles this: `ggml_mul_mat` converts the activation to the weight's
+/// `ggml_mul_mat` converts the activation to the weight's
 /// `vec_dot_type`, and for Q3_K/Q4_K/Q5_K/Q6_K/IQ4_XS that type is Q8_K - NOT fp16.  The two differ by
 /// 0.6-0.9% per GEMV against a 1e-3 tolerance, and the K-quants are 2.89 GiB of the dense weights: the
 /// attention projections and `ssm_out`, i.e. the numerically sensitive ones.
@@ -80,7 +80,7 @@ void s_gemv_q8k(const uint8_t* x_q8k, const uint8_t* codes, const float* scales,
 ///
 /// **THERE IS NO `threads_per_row` HERE, AND THAT IS A FIX RATHER THAN AN OVERSIGHT.**  The parameter used to be
 /// in this signature and the implementation threw it away - `(void) threads_per_row;  // informational` - so a
-/// caller reading the declaration reasonably believed it was tunable, and round 224 spent a whole sweep
+/// caller reading the declaration reasonably believed it was tunable, and a whole sweep was spent
 /// measuring it and concluding from the flat result that the kernel was instruction-bound.  The sweep could not
 /// have shown anything else: **it was measuring a knob that is not connected.**
 ///
@@ -92,7 +92,7 @@ void s_gemv_q8k_split(const uint8_t* x_q8k, const uint8_t* codes, const float* s
 
 /// THE SAME, OVER A **Q8_0** ACTIVATION - `block_q8_0`, 34 bytes per 32 elements, from `quantize_q8_0`.
 ///
-/// **THIS IS THE KERNEL THAT WAS MISSING, AND ITS ABSENCE WAS DESCRIBED INCORRECTLY FOR SEVERAL ROUNDS.**  The
+/// **THIS IS THE KERNEL THAT WAS MISSING, AND ITS ABSENCE WAS DESCRIBED INCORRECTLY FOR A LONG TIME.**  The
 /// legacy block formats (Q2_0, Q4_0, Q5_0, Q8_0, IQ4_NL) have `vec_dot_type` Q8_0, not Q8_K.  Every one of them
 /// in this pack except `ffn_down_shexp` is `Q2_0`, whose attributes happen to BE S2's (2 bits, group 64,
 /// bias -1) - so `s2_gemv_q8`, which hardcodes those, covered them by coincidence.  `ffn_down_shexp` is

@@ -430,7 +430,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 
 // ================================ THE WINDOW, AS CAPTURED ================================
 //
-// Plan v0.3 P6 (split window): with `groups_ == 2` the window's tokens are cut into two groups A = [0, T/2 up) and
+// The split window: with `groups_ == 2` the window's tokens are cut into two groups A = [0, T/2 up) and
 // B = the rest, and the stream is ordered
 //
 //     pre(0,A) pre(0,B) | post(0,A) pre(1,A) | post(0,B) pre(1,B) | post(1,A) pre(2,A) | ...
@@ -519,7 +519,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     }
 
     // ---- the embeddings, broadcast to the hc streams
-    if (const NativeEmbed* ne = native_embed()) {   // plan v0.3 P6: the GGUF-form table
+    if (const NativeEmbed* ne = native_embed()) {   // the GGUF-form table
         ne->gather_dev(tok_, T, emb_, cs);
         broadcast_streams(emb_, R_, N, (int) HC, T, cs);
     } else {
@@ -994,7 +994,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             native_expert_grouped(L, gp, gs, gn, p.dst, p.tok, cap, cap, xa, xs, hit_scratch_, hit_out, cs);
         };
-        // plan v0.3 P6: the VRAM groups at once; the PCIe groups once the pool has published them and the copy engine
+        // the VRAM groups at once; the PCIe groups once the pool has published them and the copy engine
         // has landed them in staging
         const Plan vram = plan_at(dplan_ + (size_t) grp * (size_t) plan_stride_);
         grouped(vram, vram.ptr, vram.start, vram.counts);
@@ -1669,7 +1669,7 @@ void Verifier::raise_flag(uint32_t* flag, uint32_t value) {
 #endif
 }
 
-// Plan v0.3 P6: the PCIe share by DMA.  The copy engine moves the blobs while the CPU computes its own share and the
+// The PCIe share by DMA.  The copy engine moves the blobs while the CPU computes its own share and the
 // GPU its VRAM experts; a host function raises flag B when they have landed (the graph waits for it before the PCIe
 // groups).  Staging is split between the two token groups of a split window.
 void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes) {

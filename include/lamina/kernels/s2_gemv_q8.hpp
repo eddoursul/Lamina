@@ -4,8 +4,8 @@
 // here take FP16 activations, and the CPU expert path already quantizes to int8 - so this is the missing GPU
 // half of the same rule, and without it the two paths disagree on the same token.
 //
-// CORRECTNESS VERSION: the activation is dequantized inside the loop.  The speed win here is `__dp4a` (four
-// int8 MACs per instruction) and belongs to Phase 3, once the numerics are settled.
+// CORRECTNESS VERSION: the activation is dequantized inside the loop.  The speed win would be `__dp4a` (four
+// int8 MACs per instruction).
 #pragma once
 
 #include <cstdint>

@@ -1,4 +1,4 @@
-// include/lamina/kernels/sampler.hpp - the sampler chain, host-callable (P2.S2).
+// include/lamina/kernels/sampler.hpp - the sampler chain, host-callable.
 //
 //     penalties -> top_k -> top_p -> min_p -> temperature -> pick
 //

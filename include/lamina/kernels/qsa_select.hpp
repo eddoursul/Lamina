@@ -1,4 +1,4 @@
-// include/lamina/kernels/qsa_select.hpp - plan v0.3 P5/P7: the QSA indexer's block scores and top-k selection,
+// include/lamina/kernels/qsa_select.hpp - the QSA indexer's block scores and top-k selection,
 // for many queries at once and at long context.
 //
 // The per-token path scores every pooled block with one FP64 block per row (qsa_index_kernel) and selects with a

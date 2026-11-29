@@ -1,4 +1,4 @@
-// include/lamina/kernels/cpu/expert_layout.hpp - plan v0.3 P6: where each routed expert lives in the arena.
+// include/lamina/kernels/cpu/expert_layout.hpp - where each routed expert lives in the arena.
 //
 // The canonical layout (the default, before a pack's is read) has one blob size for every layer, `BLOB`, in the
 // Lamina Q2_0 expert form.  The pack computed from a model's GGUF (core::PackImage) keeps each expert's raw GGUF
@@ -34,7 +34,7 @@ struct ExpertLayout {
     }
 };
 
-/// Plan v0.3 P6: whether this CPU (and its OS) runs the AVX-512 kernels (F, BW, VL, VNNI, VBMI).  Probed in a
+/// Whether this CPU (and its OS) runs the AVX-512 kernels (F, BW, VL, VNNI, VBMI).  Probed in a
 /// file compiled without AVX-512, so asking is safe everywhere; LAMINA_FORCE_AVX2=1 answers no (for tests).
 bool cpu_avx512_ok();
 /// Whether this CPU (and its OS) runs the AVX2 kernels (AVX, AVX2, FMA, F16C): the floor of every expert kernel

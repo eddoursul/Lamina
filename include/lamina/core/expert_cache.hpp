@@ -1,18 +1,18 @@
-// include/lamina/core/expert_cache.hpp - R4: the VRAM-resident expert tier.
+// include/lamina/core/expert_cache.hpp - the VRAM-resident expert tier.
 //
 // **WHY THIS EXISTS, IN ONE PARAGRAPH.** The CPU expert pool is the engine's largest single cost: measured,
-// **663.6 MB of expert bytes per token at ~40 GB/s = 16.2 ms**, on a token of ~53 ms, and `test_expert_pool`
-// says the pipeline hides **1.055 ms of 19.035** - the CPU work is 96% exposed because the residual chain is
+// **663.6 MB of expert bytes per token at ~40 GB/s = 16.2 ms**, on a token of ~53 ms, and the pipeline was
+// measured hiding **1.055 ms of 19.035** - the CPU work is 96% exposed because the residual chain is
 // strictly serial. The only way past it is to stop reading those bytes: put some of the 48 x 512 experts in
 // VRAM and let the GPU compute them, so the CPU reads only the misses.
 //
-// **THE DESIGN IS SIZED AGAINST MEASUREMENTS, NOT AGAINST THE PLAN'S ASSUMPTIONS.**
+// **THE DESIGN IS SIZED AGAINST MEASUREMENTS, NOT AGAINST ASSUMPTIONS.**
 //
-//   * `h_expert` at 4,105 slots, **ten-fold leave-one-out: 0.6447 [0.6110, 0.6750]** (`tools/routing_kfold.py`).
+//   * `h_expert` at 4,105 slots, **ten-fold leave-one-out: 0.6447 [0.6110, 0.6750]**.
 //     The 0.6573 the README published is in-sample and 0.4720 measured a single-prompt CORPUS, not the metric.
 //   * VRAM, measured on a live run rather than at startup: **6414 MiB free** with the engine at steady state,
-//     against **5413 MiB** for 4,105 slots. It fits, with ~1 GB spare. `lamina-device`'s planner agrees and says
-//     FITS, but the planner runs before the dense arena exists, so the live figure is the one that counts.
+//     against **5413 MiB** for 4,105 slots. It fits, with ~1 GB spare. A figure taken at startup, before the
+//     dense arena exists, would not count.
 //   * `h_layer` held-out is **0.0456** - only 4.6% of (layer, token) pairs have all ten experts resident - so
 //     this cannot be a per-layer grouped kernel and the three-way split is not an optimisation.
 //
@@ -57,7 +57,7 @@ bool legacy_expert_profile_path(const std::string& path);
 /// **WHY A PROFILE AND NOT THE COMPULSORY-MISS POLICY THIS ENGINE ALREADY HAD.**  Compulsory-miss fills with
 /// the first `S` DISTINCT experts the run happens to route, which on this workload is whatever the prompt
 /// touched first - it measured `h = 0.4864`.  A profile ranked by frequency over a whole trace is what the
-/// plan's `0.6447` refers to, and the CPU's half of the drain is linear in `h`, so the gap is worth about
+/// ten-fold `0.6447` above refers to, and the CPU's half of the drain is linear in `h`, so the gap is worth about
 /// 4 ms of drain.  The point of reading it from a file is that a profile built on ONE prompt can be scored on
 /// ANOTHER, which is the only way to know whether it transfers.
 ///
@@ -116,7 +116,7 @@ public:
     /// A cache that silently allocates less than it was asked for would report a hit rate for slots it does
     /// not have, which is the shape of error this project keeps paying for.
     bool open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes, std::string& err);
-    /// Plan v0.3 P6: slots of the given sizes, back to back (a native pack's blobs differ per layer, and a
+    /// Slots of the given sizes, back to back (a native pack's blobs differ per layer, and a
     /// profile-filled tier never moves an expert to another layer's slot, so each slot keeps its first size), each
     /// taking slot_stride of its blob.
     bool open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert, std::string& err);
@@ -172,8 +172,8 @@ public:
     /// `kNotResident` rather than reading whatever is adjacent in the table.
     int32_t slot_of(int64_t layer, int64_t expert) const;
     /// Claims the next free slot for `(layer, expert)`.  Returns the slot, or `kNotResident` when the cache is
-    /// full - **it never evicts**, because eviction policy is a measured question (`R4.1`'s LFU-decay vs LRU
-    /// sweep) and a placeholder policy would set the hit rate that everything downstream is then sized against.
+    /// full - **it never evicts**: a resident gives way only through `replace`, which the adaptive tier
+    /// (`adaptive_tier.hpp`) calls on its decayed routing counts.
     int32_t admit(int64_t layer, int64_t expert);
 
     /// Publish a same-layer replacement after its slot copy has completed.
@@ -183,7 +183,7 @@ public:
         old = kNotResident;
     }
 
-    /// **R4.2g: GIVE EACH LAYER ITS OWN SLOTS.  ROUND 328 MEASURED WHY THE GLOBAL FORM CANNOT WORK.**
+    /// **GIVE EACH LAYER ITS OWN SLOTS.  MEASURED: THE GLOBAL FORM CANNOT WORK.**
     ///
     /// `admit`'s original policy hands out slots in ARRIVAL ORDER from one counter shared by every layer
     /// (`if (next_free_ >= slots_) return kNotResident;`).  A position looks at 10 experts in each of 48
@@ -191,14 +191,13 @@ public:
     /// the cache fills entirely inside the first position it ever sees and never changes again, so hits are
     /// confined to those few layers for the rest of the run.
     ///
-    /// Measured, `--expert-cache 256`: **1781 of 60000 = 2.97%**.  `Memory/cache_allocation.py` scores the
-    /// same run's routing and says **8 slots per layer is worth 21.4%** and 64 is worth **70.4%**.  The cache
+    /// Measured, `--expert-cache 256`: **1781 of 60000 = 2.97%**.  Scoring the same run's routing per
+    /// layer says **8 slots per layer is worth 21.4%** and 64 is worth **70.4%**.  The cache
     /// was never short of capacity - it was handing all of it to two layers.
     ///
     /// With this on, layer `l` may only use slots `[l*q, (l+1)*q)` where `q = slots()/n_layers`, the last
-    /// layer taking the remainder.  **EVICTION IS STILL ABSENT** - the property the comment above calls
-    /// deliberate is preserved exactly; only WHICH slot a layer may take changes.  Default off, so every
-    /// caller that predates this flag is bit-for-bit unaffected.
+    /// layer taking the remainder.  **`admit` STILL NEVER EVICTS** - only WHICH slot a layer may take changes.  Default
+    /// off, so every caller that predates this flag is bit-for-bit unaffected.
     void set_per_layer_admission(bool on) { per_layer_ = on; }
     bool per_layer_admission() const { return per_layer_; }
     /// The slot range layer `l` may admit into under per-layer admission.  Exposed so a test can check it.
@@ -210,7 +209,7 @@ public:
 
     /// Copies `(layer, expert)`'s blob from `host_blob` into `slot` on `stream`.  Asynchronous: the caller
     /// orders it.  Returns false if the indices are out of range rather than reading past the arena.
-    /// `bytes` (plan v0.3 P6): the blob's own size when it is smaller than the slot (a native pack); 0 = the slot.
+    /// `bytes`: the blob's own size when it is smaller than the slot (a native pack); 0 = the slot.
     bool fill_slot(int32_t slot, const uint8_t* host_blob, void* stream, std::string& err, int64_t bytes = 0);
 
     /// **THE SAME COPY, BUT BLOCKING, AND THE PROFILE FILL NEEDS IT.**  `fill_slot` is asynchronous because on
@@ -261,11 +260,11 @@ private:
     int64_t blob_ = 0;
     int64_t next_free_ = 0;
     int64_t fills_ = 0;
-    /// R4.2g.  `per_layer_` off (the default) leaves `next_free_` as the only admission counter, so the
+    /// Per-layer admission.  `per_layer_` off (the default) leaves `next_free_` as the only admission counter, so the
     /// pre-existing path is untouched.
     bool per_layer_ = false;
     std::vector<int32_t> layer_next_;   ///< [n_layers] -> that layer's next free slot
-    std::vector<uint64_t> off_;         ///< plan v0.3 P6: slot offsets (slots + 1 entries) when sized
+    std::vector<uint64_t> off_;         ///< slot offsets (slots + 1 entries) when sized
     int64_t admitted_ = 0;
 };
 

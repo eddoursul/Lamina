@@ -1,4 +1,4 @@
-// src/qwen35/q36ref.cu - NEW-MODELS-PLAN.md phase T1: the reference path for Qwen3.6-35B-A3B (GGUF architecture
+// src/qwen35/q36ref.cu - the reference path for Qwen3.6-35B-A3B (GGUF architecture
 // qwen35moe), exactness first.  One GPU, the whole model resident in VRAM (UD-Q4_K_XL: 21.3 GiB on a 32 GB card),
 // one token at a time (the prompt too), fp32 activations, every weight read in its GGUF form.  Two kernel sets:
 // --kernels plain, this file's own plain kernels (the reference), and --kernels lamina (default), Lamina's native

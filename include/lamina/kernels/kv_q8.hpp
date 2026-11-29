@@ -1,4 +1,4 @@
-// include/lamina/kernels/kv_q8.hpp - plan v0.3 P7: 8-bit KV storage for the QSA layers.
+// include/lamina/kernels/kv_q8.hpp - 8-bit KV storage for the QSA layers.
 //
 // The FP16 KV pools cost 2 x 12,288 bytes per token over the 12 QSA layers; with the FP32 pooled indexer keys the
 // engine allocates 29 KB per token, 7.65 GB at 262K (upstream Strata's bench/results/2026-09-23-p7-int-audit), which

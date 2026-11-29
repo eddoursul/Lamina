@@ -137,21 +137,21 @@ struct Options {
     /// the head, the token embedding and the PLE table come from it, the float tensors from the pack computed
     /// from it at load
     std::string native_preset;
-    /// Plan v0.3 P2: how the n-gram table is read. Direct (default) = unbuffered SSD reads, table never in RAM.
+    /// How the n-gram table is read. Direct (default) = unbuffered SSD reads, table never in RAM.
     std::string ple_io = "direct";
-    std::string kv = "fp16";   ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
-    /// P0.S8's routing trace, and a prerequisite the Phase 3 plan names explicitly.  One record per layer per
-    /// position: `int32 layer, int32 k, k int32 ids, k float weights`.  It is what a hit-rate curve for a
-    /// candidate VRAM expert cache is computed from, and it needs no new kernels - the doorbell already
-    /// publishes exactly this much to pinned memory.
+    std::string kv = "fp16";   ///< KV storage, fp16 (default) or int8 (half the VRAM)
+    /// The routing trace (--dump-routing).  One record per layer per position:
+    /// `int32 layer, int32 k, k int32 ids, k float weights`.  It is what a hit-rate curve for a candidate VRAM expert
+    /// cache is computed from, and it needs no new kernels - the doorbell already publishes exactly this much to pinned
+    /// memory.
     std::string dump_routing;
-    int pool_workers = 0;   ///< R2.2: 0 = "all physical cores minus the host's"; >0 overrides
+    int pool_workers = 0;   ///< 0 = "all physical cores minus the host's"; >0 overrides
     /// the VRAM tier's slots (--expert-cache: 0 = the profile's count, -1 = auto, sized from the free VRAM)
     int expert_cache = -1;
-    /// R4.2e: a `profile.bin` from `tools/make_profile.py`.  **When given, it decides residency instead of the
-    /// compulsory-miss policy**, which is the whole point: a profile ranked by routing frequency over a whole
-    /// trace is what the plan's `h = 0.6447` refers to, and compulsory-miss measured 0.4864 because it fills
-    /// with whatever the prompt touched FIRST.  Empty means no profile.
+    /// A `profile.bin` from `tools/make_profile.py`.  **When given, it decides residency instead of the compulsory-miss
+    /// policy**, which is the whole point: a profile ranked by routing frequency over a whole trace is what the
+    /// measured `h = 0.6447` (expert_cache.hpp) refers to, and compulsory-miss measured 0.4864 because it fills with
+    /// whatever the prompt touched FIRST.  Empty means no profile.
     std::string expert_profile;
     /// #477 (--serve): where to save what the run learned, as a profile `--expert-profile` reads (the routing counted
     /// since the start blended with the profile it started from: blend_learned_profile); at QUIT and, once
@@ -160,13 +160,13 @@ struct Options {
     std::string expert_profile_save;
     double expert_profile_save_min = 10.0;
     bool stats = false;
-    /// Plan v0.3 P4: `--expert-cache auto` sizes the VRAM tier from what is free after the weights, the session
+    /// `--expert-cache auto` sizes the VRAM tier from what is free after the weights, the session
     /// and the KV state, minus this reserve for the graphs, the hit scratch and the head.
     int vram_reserve_mib = 700;
-    /// Plan v0.3 P5: batched prompt processing in chunks of this many tokens (0 = the token path); auto, the
+    /// Batched prompt processing in chunks of this many tokens (0 = the token path); auto, the
     /// default, 16384, halved until its buffers fit the caches' lendable slots.
     int64_t prefill_chunk = 16384;
-    /// Plan v0.3 P5: the prompt path borrows the last expert-cache slots of each GPU for its buffers and refills
+    /// The prompt path borrows the last expert-cache slots of each GPU for its buffers and refills
     /// them after the prompt (default); `--no-prefill-borrow` reserves the buffers' VRAM for the whole session.
     bool no_prefill_borrow = false;
     /// With --second-gpu, the prompt path's experts the main GPU's cache does not hold run on the second GPU
@@ -184,7 +184,7 @@ struct Options {
     double temperature = 0.0, top_p = 1.0, min_p = 0.0;
     int top_k = 20;
     unsigned long long seed = 0;
-    /// Plan v0.3 P6: the MTP draft layer's file (artifact/draft_layer.hpp, tools/mtp_rt.py); drafts come from it.
+    /// The MTP draft layer's file (artifact/draft_layer.hpp, tools/mtp_rt.py); drafts come from it.
     /// --drafter FILE, or an earlier name of it (artifact/drafter.hpp): `mtp_flag` the one the line used.
     std::string mtp, mtp_flag = "--drafter";
     int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
@@ -278,15 +278,15 @@ struct Options {
     /// --control-vector*, --cvec-mode, --cvec-dir: a control vector on the residual stream (core::ControlVector)
     lamina::core::ControlVectorSpec cvec;
     double head_split = 0.45;   ///< the second GPU's share of the head's rows (0: all on the main GPU)
-    /// Plan v0.3 P6: the share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
+    /// The share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
     /// pinned arena while the CPU computes the rest (verify windows).
     /// 0 by default: over an x4 link the CPU computes them sooner (< 0: 0.55)
     double pcie_frac = 0.0;
     std::string pcie_mode = "kernel";   ///< auto (dma) | dma | kernel | direct
-    /// Plan v0.3 P6: every `adapt_every` rounds, swap up to `adapt_swaps` of the most-routed missing experts into
+    /// Every `adapt_every` rounds, swap up to `adapt_swaps` of the most-routed missing experts into
     /// the VRAM tier in place of the least-routed resident ones (decayed counts).  0 = static residency.
     int adapt_every = 1;
-    /// Plan v0.3 P6: a draft enters the verify window only while every draft before it (and itself) has at least
+    /// A draft enters the verify window only while every draft before it (and itself) has at least
     /// this probability under the draft layer; 0 = always --spec-1 drafts.  A sampled request judges each draft by
     /// its chance to pass under the number its position draws with, against the chance a draft of this probability
     /// has under an average number (core/draft_pass.hpp).
@@ -306,7 +306,7 @@ struct Options {
     std::string window_logits;      ///< per emitted position: the 64 likeliest tokens and their log-probabilities
     std::string dump_draft_data;    ///< --serve: each request's positions for the draft layer's training (DraftDump)
     bool prefill_profile = false;   ///< GPU time per section of the batched prompt path
-    /// Plan v0.3 P8: stay resident and take requests on stdin (see the --serve block in main).
+    /// Stay resident and take requests on stdin (see the --serve block in main).
     bool serve = false;
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
     bool vision = false;
@@ -443,10 +443,10 @@ struct Drive {
     double cpu_ms = 0;
     int64_t calls = 0;
     int64_t records = 0;   // --dump-routing's
-    /// THE ROUTING TRACE, which is P0.S8 and a stated prerequisite of Phase 3.  `drive_pool` is called once
-    /// per layer from the main loop - the workers live inside `expert_pool_dispatch` - so a single FILE* here
-    /// needs no locking.  `d.layers` is the CURRENT layer on entry (the adapter increments it as it walks the
-    /// blob), which is why the layer index comes from there rather than from a counter of our own.
+    /// THE ROUTING TRACE (--dump-routing).  `drive_pool` is called once per layer from the main loop - the workers live
+    /// inside `expert_pool_dispatch` - so a single FILE* here needs no locking.  `d.layers` is the CURRENT layer on
+    /// entry (the adapter increments it as it walks the blob), which is why the layer index comes from there rather
+    /// than from a counter of our own.
     std::FILE* routing = nullptr;
     /// The first GPU's adaptive tier: its copies cross that GPU's link, and while they ran they slowed the window's
     /// own transfers there (the router's rows and doorbell to the host, the CPU's rows to the combine) by 20-60 us a
@@ -703,7 +703,7 @@ void drive_tail(void* user) {
     }
 }
 
-/// Plan v0.3 P6: the pool for a verify window.
+/// The pool for a verify window.
 void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_tok, int64_t k,
                       float* out, int64_t layer) {
     Drive* t = (Drive*) user;
@@ -1453,7 +1453,7 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
     }
     if (!apply_cards(o, last_main > last_gpu, last_tiers > last_gpu)) return 2;
     if (o.max_context == 0) o.max_context = o.serve ? kTrainedContext : 4096;
-    if (!have_tokens && o.serve) {   // plan v0.3 P8: requests bring their own tokens
+    if (!have_tokens && o.serve) {   // requests bring their own tokens
         o.tokens = {248045};
         o.max_new = 1;
         have_tokens = true;
@@ -1772,7 +1772,7 @@ int lamina::program::run_paths(int argc, char** argv) {
                      pack_image.served());
     }
     const std::string pack_name = pack_image.where();
-    // Plan v0.3 P6: where the experts live.  The pack keeps every quantized tensor in its GGUF form (the dense
+    // Where the experts live.  The pack keeps every quantized tensor in its GGUF form (the dense
     // projections, head and embedding come from the model file), and its experts run in verify windows only (--spec).
     lamina::kernels::cpu::ExpertLayout xlay;   // the experts' layout (the pack's): the arena, the tiers, the windows
                                                // and the prompts take it
@@ -2074,7 +2074,7 @@ int lamina::program::run_paths(int argc, char** argv) {
 
     // ================================ THE PLE ================================
     //
-    // **ITS ABSENCE IS WHY GATE C1 FAILED** (LEDGER L123): layer 1 carries six `blk.1.ple_*` tensors, the whole
+    // **WITHOUT IT THE ENGINE RUNS A DIFFERENT MODEL**: layer 1 carries six `blk.1.ple_*` tensors, the whole
     // module was built and parity-tested, and nothing called it.  Everything below is construction - the table
     // is a mapping of the ORIGINAL second GGUF shard, the six weights are already loaded in the arena, and the
     // history is the session's.
@@ -2096,11 +2096,11 @@ int lamina::program::run_paths(int argc, char** argv) {
         const lamina::core::WeightRef* wc = wt.find("blk.1.ple_conv1d.weight");
         if (!wk || !wv || !wnk || !wnq || !wnc || !wc) {
             std::fprintf(stderr, "lamina: the pack has no blk.1.ple_* tensors, so the PLE cannot be "
-                                 "wired - and running without it is a DIFFERENT MODEL (LEDGER L123)\n");
+                                 "wired - and running without it is a DIFFERENT MODEL\n");
             return 1;
         }
         if (!wk->quantized()) {
-            // plan v0.3 P6: the IQ model files' BF16 key (the pack's extra.bin, raw BF16)
+            // the IQ model files' BF16 key (the pack's extra.bin, raw BF16)
             ss.ple.w.key_bf16 = (const uint16_t*) wk->data;
         } else {
             // Q2_0 in the Q2_0 file, Q8_0 in UD-Q4_K_XL
@@ -2130,7 +2130,7 @@ int lamina::program::run_paths(int argc, char** argv) {
 
     // ---- the CPU expert pool
     //
-    // R2.1: the experts are read from the model's GGUF into a resident arena (ArenaExpertSource): memory the engine
+    // The experts are read from the model's GGUF into a resident arena (ArenaExpertSource): memory the engine
     // owns, which the OS has no cheaper reason to evict.  A mapping of the experts' file ran the pool 1.8x slower warm
     // and 3.7x cold: mapped file pages are the first the OS reclaims.
     // ---- vram-only (--gpu's key; --vram-pin-gib, --second-gpu-pin-gib): the profile's hottest experts live only in
@@ -2327,7 +2327,7 @@ int lamina::program::run_paths(int argc, char** argv) {
         return arena_src.read_file_blob(layer, expert, want.data(), e) &&
                cache.verify_slot(slot, want.data(), e, bytes);
     };
-    // Plan v0.3 P6: the MTP draft layer, loaded before the VRAM expert tier is sized from what is left.
+    // The MTP draft layer, loaded before the VRAM expert tier is sized from what is left.
     lamina::core::MtpDrafter mtp;
     if (!o.mtp.empty()) {
         if (o.spec < 2) {
@@ -2507,9 +2507,9 @@ int lamina::program::run_paths(int argc, char** argv) {
             }
         }
     }
-    // ---- R4's slot storage.  Allocated AFTER the weights, the session and the head, so `cudaMemGetInfo` inside
-    // `open` sees the memory this process actually has left rather than the card's idle figure - and refuses with
-    // both numbers if the slots do not fit, instead of handing back a cache smaller than it was asked for.
+    // ---- the VRAM tier's slot storage.  Allocated AFTER the weights, the session and the head, so `cudaMemGetInfo`
+    // inside `open` sees the memory this process actually has left rather than the card's idle figure - and refuses
+    // with both numbers if the slots do not fit, instead of handing back a cache smaller than it was asked for.
     mem_mark("the weights, the session, the drafter and the head");
     lamina::core::ExpertCache xcache;
     std::vector<std::pair<int32_t, int32_t>> profile;
@@ -2533,7 +2533,7 @@ int lamina::program::run_paths(int argc, char** argv) {
     if (o.expert_cache < 0) {
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
-        // Plan v0.3 P5: the batched prompt path's chunk buffers are allocated later, so they are reserved here -
+        // The batched prompt path's chunk buffers are allocated later, so they are reserved here -
         // under WDDM an over-subscribed allocation does not fail, it pages to system memory and crawls.
         // (with borrowing - the default with a profile - the prompt path lends cache slots instead)
         const bool borrow = !o.no_prefill_borrow && !o.expert_profile.empty();
@@ -2553,7 +2553,7 @@ int lamina::program::run_paths(int argc, char** argv) {
             std::fprintf(stderr, "lamina: no VRAM is left for the expert cache: lower --max-context or close "
                                  "other programs that use the GPU\n");
     }
-    // plan v0.3 P6: a native pack's blobs differ per layer, so with a profile its slots are sized per pair: the
+    // a native pack's blobs differ per layer, so with a profile its slots are sized per pair: the
     // same VRAM holds ~30% more IQ3_XXS experts than slots of the largest blob would
     std::vector<int64_t> sized_slots;
     if (o.expert_cache > 0 && !profile.empty()) {
@@ -2649,7 +2649,7 @@ int lamina::program::run_paths(int argc, char** argv) {
             std::fprintf(stderr, "                 PROFILE, ranked by routing frequency, no eviction.\n");
         }
     }
-    // ---- R4.2e: fill the tier from the profile.  This is the only place the plan is applied, and it runs
+    // ---- fill the tier from the profile.  This is the only place the profile is applied, and it runs
     // ONCE: with `slots` pairs and `slots` slots the cache is full when this returns, so the decode-time
     // admission finds no room and every non-profiled expert stays a CPU miss.  That is what makes the profile
     // the policy rather than a hint.
@@ -2891,7 +2891,7 @@ int lamina::program::run_paths(int argc, char** argv) {
         std::fprintf(stderr, "lamina: the residency table: %lld resident experts, decided on the device%s\n",
                      (long long) resident, o.disable_hit ? " (--disable-hit)" : "");
     }
-    // plan v0.3 P6: the VRAM tier follows the conversation in both decode loops (--serve and the speculative loop):
+    // the VRAM tier follows the conversation in both decode loops (--serve and the speculative loop):
     // moves every --adapt-every rounds on the adapt thread, admitted once their copies have landed
     lamina::core::AdaptiveTier tier;
     const bool adaptive = !host_res.empty() && o.adapt_every > 0 && o.adapt_swaps > 0;
@@ -3520,7 +3520,7 @@ int lamina::program::run_paths(int argc, char** argv) {
         }
     };
 
-    // ================================ plan v0.3 P8: THE PERSISTENT ENGINE (--serve) ================================
+    // ======================================= THE PERSISTENT ENGINE (--serve) =======================================
     //
     // The weights, the expert arena and the VRAM tier load once; then requests arrive on stdin, one per line,
     //
@@ -5033,10 +5033,10 @@ int lamina::program::run_paths(int argc, char** argv) {
         return 0;
     }
 
-    // ---- plan v0.3 P5: the prompt's conditioning positions [0, n_prompt - 1) in batched chunks.  The token loop
+    // ---- the prompt's conditioning positions [0, n_prompt - 1) in batched chunks.  The token loop
     // then starts at the last prompt position, whose prediction is the first generated token.
     int64_t pos_start = 0;
-    int64_t spec_pos = 0;   // plan v0.3 P6: where the speculative loop starts (0 = not used)
+    int64_t spec_pos = 0;   // where the speculative loop starts (0 = not used)
     lamina::prefill::Prefill prefill;
     lamina::prefill::ExpertRunner offload;
     lamina::prefill::PromptSplit psplit;   // (its second stage refers to the first: destroyed before it)
@@ -5181,7 +5181,7 @@ int lamina::program::run_paths(int argc, char** argv) {
 
     spec_pos = pos_start;   // the last prompt token is the first verify window
 
-    // ================================ plan v0.3 P6: SPECULATIVE DECODING ================================
+    // ======================================= SPECULATIVE DECODING =======================================
     //
     // Each round verifies [the last emitted token, drafts...] in one window; the window's argmax after token t
     // is exactly what greedy decode would emit there, so the first draft that differs ends the round and the
@@ -5578,7 +5578,7 @@ int lamina::program::run_paths(int argc, char** argv) {
             serve_print("%-24s   drain %.3f  close %.3f  ms/token\n", "  pool phases", dr / per, cl / per);
         }
         serve_print("%-24s %lld blobs read\n", "  expert blobs", (long long) srcp->reads());
-        // ---- **R4's DISPATCH MEASUREMENT: h, ON THE ENGINE'S OWN ROUTING.**  No offline trace, no corpus
+        // ---- **THE DISPATCH MEASUREMENT: h, ON THE ENGINE'S OWN ROUTING.**  No offline trace, no corpus
         // question, no k-fold - these are the ids the router actually produced on this run.  Reported as
         // hits/lookups so it can be read directly as the h the cache would deliver, and alongside `refused`
         // so a full cache is visible rather than silently capping the rate.

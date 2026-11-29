@@ -17,7 +17,7 @@ bool native_router_topk_supported(int n_expert, int k);
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok,
                         void* stream);
 
-// Plan v0.3 P6: a verify window layer's router in one kernel: bf16_gemv_fp32_mmvf_multi's logits,
+// A verify window layer's router in one kernel: bf16_gemv_fp32_mmvf_multi's logits,
 // native_router_top10_multi's ids and weights and doorbell_publish's ring, bitwise, and verify_hit_plan's plan.  The
 // forms of x are written while the logits run (with `xq1`, its q8_1 rows bitwise quantize_q8_1_rows' and its Q8_K
 // rows ggml's quantize_row_q8_K's); the ids and weights (and their mapped copies) once every token's logits are in;

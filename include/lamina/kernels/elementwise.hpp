@@ -1,19 +1,19 @@
-﻿// include/lamina/kernels/elementwise.hpp - the small ops a LAYER needs between its GEMVs, P2.S5.
+﻿// include/lamina/kernels/elementwise.hpp - the small ops a LAYER needs between its GEMVs.
 //
 // These are not interesting kernels and that is why they are in one file with one parity test: they are the
 // glue in the per-layer graph, and glue that is written inline at each call site is glue with several
 // slightly different float conventions.  Three of them exist because a projection returns a DIFFERENT
 // quantity from the one the next kernel wants:
 //
-//   * `gdn_gate` turns (alpha, dt, ssm_a) into the recurrence's `gate`.  `ref/gdn.py` L265:
+//   * `gdn_gate` turns (alpha, dt, ssm_a) into the recurrence's `gate`:
 //     `gate = softplus(w_alpha . x + dt) * ssm_a`, with `softplus(x) = log1p(exp(x))` and the large-x branch
 //     `ggml_compute_softplus_f32` uses.  `ssm_a` is NEGATIVE, which is what puts `exp(gate)` in (0,1).
 //   * `scale_inplace` applies the delta net's `1/sqrt(S)` to q.  It is a separate op because
-//     `ref/gdn.py` says the two llama.cpp paths apply it in DIFFERENT places, so the caller has to own the
+//     the two llama.cpp paths apply it in DIFFERENT places, so the caller has to own the
 //     choice rather than have it buried in a kernel.
 //   * `f32_to_f16_bulk` is what lets the f32 arithmetic of the mixer feed the fp16-activation GEMVs.
-//     `docs/activation-contract.md` is explicit that this is NOT the contract for a quantized weight - it is
-//     the bridge between two stages that both already exist, and the contract decision is a separate one.
+//     This is NOT the contract for a quantized weight (that converts the activation to the weight's
+//     `vec_dot_type`: quantize_act.hpp) - it is the bridge between two stages that both already exist.
 //
 // `silu_inplace` is here because `shared_expert` has its own copy inline and `gdn` needs one for the conv
 // output; a third copy would be two too many.
@@ -66,23 +66,23 @@ void silu_inplace(float* x, int64_t n, void* stream);
 /// gets swapped, and swapping them produces a well-scaled, plausible tensor - so they are separate entry
 /// points and the parity test asserts the two readings are OBSERVABLE apart rather than trusting the names.
 ///
-/// There is NO `(1 + w)` folding: `ref/qsa.py::rms_norm` is `y * w`, and `build_norm` in the source is
+/// There is NO `(1 + w)` folding: the norm is `y * w`, and `build_norm` in the source is
 /// `ggml_rms_norm` followed by a plain multiply. Some norms in this artifact DO fold (the GDN path records
 /// which); this one does not, and the same `sqrt(cols)`-sized argument applies to getting it wrong.
 void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, float eps, void* stream);
 
-/// Plan v0.3 P3 token graph: copy `n` floats from MAPPED pinned host memory (`src` is its device pointer) into
+/// For the token graph: copy `n` floats from MAPPED pinned host memory (`src` is its device pointer) into
 /// device memory with a kernel, so the handoff stays on the compute queue (a memcpy node is a copy-engine
 /// operation, which WDDM submits separately and which measured 67 flushes per token).
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream);
 
-/// Plan v0.3 P3: the doorbell's payload and its ring in ONE kernel.  Copies `x` (n floats), `ids` and `weights`
+/// The doorbell's payload and its ring in ONE kernel.  Copies `x` (n floats), `ids` and `weights`
 /// (k each) into the mapped host regions, fences, and increments the mapped sequence number - replacing three
 /// device-to-host memcpy nodes (copy-engine operations in the middle of the layer chain) and the ring kernel.
 void doorbell_publish(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k, float* x_out,
                       int32_t* ids_out, float* weights_out, uint32_t* d_seq, void* stream);
 
-/// Plan v0.3 P3: copy `n` int32 from mapped pinned host memory into device memory with a kernel (the QSA
+/// Copy `n` int32 from mapped pinned host memory into device memory with a kernel (the QSA
 /// per-token step and positions), instead of a host-to-device memcpy node in the middle of a layer.
 void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* stream);
 /// Up to 8 copies from mapped host memory in one launch: `words` 4-byte words each (16 bytes a load where both

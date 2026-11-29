@@ -1,4 +1,4 @@
-// src/kernels/cpu/pool_test.cpp - P2.S3's test for the expert pool.
+// src/kernels/cpu/pool_test.cpp - the expert pool's test.
 //
 // The pool's correctness claims are small and specific, so they are checked directly rather than through a
 // timing number:

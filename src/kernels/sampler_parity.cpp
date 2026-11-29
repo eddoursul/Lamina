@@ -1,4 +1,4 @@
-// src/kernels/sampler_parity.cpp - P2.S2's test for the sampler chain.
+// src/kernels/sampler_parity.cpp - the test for the sampler chain.
 //
 // THE CHECK THAT MATTERS IS THAT THE ORDER IS OBSERVABLE.  A sampler in the wrong order still returns a valid
 // token, so "it produced a token" proves nothing; and because temperature is MONOTONIC it does not change which
@@ -660,7 +660,7 @@ int main(int argc, char** argv) {
     }
 
     // ---- fixture 3: greedy consumes NO random number.  Two runs with different seeds must agree, or the
-    // seeded streams diverge between greedy and sampled runs - which docs/sampling.md §3 calls out.
+    // seeded streams diverge between greedy and sampled runs.
     {
         lamina::kernels::SamplerParams a;
         a.top_k = 20;

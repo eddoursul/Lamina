@@ -1,6 +1,6 @@
-// src/kernels/cpu/expert.cpp - P2.S3: the Q2_0 expert kernel, promoted from bench/micro/cpu_s2.cpp.
+// src/kernels/cpu/expert.cpp - the Q2_0 expert kernel.
 //
-// The body is the validated kernel, moved rather than rewritten: it carries the P0.T2 parity result
+// The body is the validated kernel: it carries the parity result
 // (rel 1.461e-06 against the ggml formula) and the three performance findings recorded in
 // include/lamina/kernels/cpu/expert.hpp.  Read that header first; it says why each piece is shaped this way.
 #include "lamina/kernels/cpu/expert.hpp"
@@ -52,11 +52,10 @@ inline float h2f(const uint8_t* p) {
 
 /// 2-bit unpack via VPMULTISHIFTQB.
 ///
-/// ARGUMENT ORDER IS (control, data) AND WAS DETERMINED EMPIRICALLY (`bench/micro/probe_multishift.cpp`).
-/// The Intel guide states (a=data, b=control); using that produced 43 of 64 wrong codes.  `plan.md`'s sketch
-/// passes the shift pattern first, which is correct - so a "fix" that swapped it to match the guide was the
-/// bug, not the fix.  Within each 64-bit lane, output byte i is `(u16 >> 2i) & 0xFF`, so AND 3 yields the
-/// eight 2-bit codes in order.
+/// ARGUMENT ORDER IS (control, data) AND WAS DETERMINED EMPIRICALLY.  The Intel guide states (a=data,
+/// b=control); using that produced 43 of 64 wrong codes.  The shift pattern goes first - so a "fix" that
+/// swaps it to match the guide is the bug, not the fix.  Within each 64-bit lane, output byte i is
+/// `(u16 >> 2i) & 0xFF`, so AND 3 yields the eight 2-bit codes in order.
 ///
 /// The result is the 32 codes of ONE ACTIVATION CHUNK (4 qword lanes), which is the unit the Q8_1 scale is
 /// defined on - not the 64-weight block.
@@ -78,7 +77,7 @@ inline float hsum_ps(__m256 v) {
     return _mm_cvtss_f32(_mm_hadd_ps(_mm_hadd_ps(s, s), s));
 }
 
-// ================================ plan v0.3 P6: the row dot in 512-bit lanes ================================
+// ======================================= the row dot in 512-bit lanes =======================================
 //
 // The 256-bit row dot below spent ~12 cycles per 64-weight block: two unpacks, two VNNI dots, two converts, two
 // scalar scale products broadcast into two FMAs, an fp16 conversion and a scalar correction - compute-bound at
@@ -246,7 +245,7 @@ void expert_multi(const uint8_t* blob, const ActQ* const* a1, float* const* out,
 // that finds out whether the CPU has AVX-512 must not be in it (#795).
 void act_quant_q8_1(const float* x, int n, ActQ& a) {
     a.nchunks = n / QKA;
-    // Plan v0.3 P6: AVX-512, the same operations per element as the scalar loop below (max of |x|, one multiply,
+    // AVX-512, the same operations per element as the scalar loop below (max of |x|, one multiply,
     // +-0.5 away from zero, truncation, clamp), so the result is bitwise the scalar one.  The scalar loop took
     // ~22 us per 2560 values - 3.2 ms of every speculative round.
     {
@@ -321,8 +320,8 @@ void s2_expert_vnni_q(const uint8_t* blob, const ActQ& a1, float* out, ExpertScr
                                 blob + O_GU_SCALES + (size_t) (2 * r) * SC_GU * 2, a1, SC_GU);
         const float u = row_dot(blob + O_GU_CODES + (size_t) (2 * r + 1) * ROW_GU,
                                 blob + O_GU_SCALES + (size_t) (2 * r + 1) * SC_GU * 2, a1, SC_GU);
-        // SiLU on the GATE, multiplied by up - the same reading `docs/semantics.md` records for the shared
-        // expert, and the one that is wrong the other way round in a way that still produces a number.
+        // SiLU on the GATE, multiplied by up - the shared expert's reading too; the other way round is wrong
+        // in a way that still produces a number.
         ws.ff[r] = (g / (1.f + std::exp(-g))) * u;
     }
     act_quant_q8_1(ws.ff, FF, ws.a2);
@@ -394,7 +393,7 @@ void s2_expert_down_rows_multi(const uint8_t* blob, const ActQ* const* a2, int n
     }
 }
 
-// ================================ plan v0.3 P6: Q2_0 rows in the GGUF block layout ================================
+// ======================================= Q2_0 rows in the GGUF block layout =======================================
 //
 // The IQ model files keep their down projections in Q2_0 GGUF blocks (fp16 d, then 16 code bytes: 18 bytes per
 // 64 weights, interleaved), which ggml-cpu computes with a scalar loop on x86.  This is `row_dot_multi_z` with
@@ -477,14 +476,13 @@ void s2_expert_vnni_multi(const uint8_t* blob, const ActQ* const* a1, int n_toke
 }
 
 void s2_expert_scalar(const uint8_t* blob, const float* x_in, float* out, bool quant_acts) {
-    // BOTH STAGES, which is what `quant_acts` promises and what `bench/micro/cpu_s2.cpp` does NOT do.
+    // BOTH STAGES, which is what `quant_acts` promises.
     //
-    // The original's comment says the oracle "consume[s] the SAME INT8 activation values the VNNI path uses,
-    // at both stages", but its code quantizes only the INTERMEDIATE - the gate/up projections still see raw
-    // f32 `x`.  Feeding it an already-quantized input (which is what the engine does) makes the two coincide
-    // and hides the discrepancy entirely; feeding it a raw f32 input makes the comparison one between two
-    // DIFFERENT computations, and the gap measured here was 1.19e-02 - three times P2.S3's tolerance, and
-    // read as a kernel bug when it was a fixture bug.
+    // An oracle that quantizes only the INTERMEDIATE - the gate/up projections still seeing raw f32 `x` -
+    // coincides with the kernel on an already-quantized input (which is what the engine passes) and hides
+    // the discrepancy entirely; on a raw f32 input the comparison is one between two DIFFERENT computations,
+    // and that gap measured 1.19e-02 - far over the kernel check's 3e-3, and read as a kernel bug when it was
+    // a fixture bug.
     float xq[H];
     const float* x = x_in;
     if (quant_acts) {

@@ -1,4 +1,4 @@
-// include/lamina/platform/memory.hpp - plan v0.3 P0.1/P1: keep a large host region resident.
+// include/lamina/platform/memory.hpp - keep a large host region resident.
 //
 // `cudaHostRegister` refuses the 31.6 GiB expert arena on Windows, and an unlocked arena is trimmed under memory
 // pressure (the CPU pool then swung 2x between runs). With the n-gram table out of RAM there is headroom to lock

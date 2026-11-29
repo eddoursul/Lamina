@@ -1,4 +1,4 @@
-// src/kernels/native_expert_parity.cpp - plan v0.3 P6: one native expert three ways.
+// src/kernels/native_expert_parity.cpp - one native expert three ways.
 //
 //     build/native_expert_parity <shard1.gguf> [layer ...]      real rows (a split model's shards are found by name)
 //     build/native_expert_parity --synthetic GU/DOWN ...        random weights quantized by ggml, e.g. iq1_s/iq4_nl

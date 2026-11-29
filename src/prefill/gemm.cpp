@@ -1,4 +1,4 @@
-// src/prefill/gemm.cu - see include/lamina/prefill/gemm.hpp.
+// src/prefill/gemm.cpp - see include/lamina/prefill/gemm.hpp.
 #include "lamina/prefill/gemm.hpp"
 #include "lamina/kernels/dequant_bf16.hpp"
 #include "lamina/kernels/gemm.hpp"

@@ -216,7 +216,7 @@ target_compile_definitions(lamina-dequant PRIVATE LAMINA_DEQUANT_SELFTEST)
 
 # ---- lamina_plan ----------------------------------------------------------
 # Also header-only.  A "planner" that hides state would be one whose decision is not inspectable, and the
-# whole point of P1.S9 is that the decision is arithmetic you can check by hand.
+# whole point of the planner is that the decision is arithmetic you can check by hand.
 add_library(lamina_plan INTERFACE)
 target_include_directories(lamina_plan INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(lamina_plan INTERFACE lamina_warnings)
@@ -236,7 +236,7 @@ if(LAMINA_ENABLE_CUDA)
   # the CUDA language rules, a .cpp does not.
   target_link_libraries(lamina_core PUBLIC lamina_plan lamina_warnings CUDA::cudart_static)
 
-  # ---- lamina_kernels (P2.S2) ----
+  # ---- lamina_kernels ----
   # Naive first, each with a parity test against a reference that was itself validated against ggml.  The
   # kernels link `lamina_artifact` for the scalar dequantizers, because using the VALIDATED scalar path as the
   # reference is the whole point - a kernel checked against another copy of itself proves nothing.
@@ -280,7 +280,7 @@ if(LAMINA_ENABLE_CUDA)
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
   target_link_libraries(lamina_kernels PUBLIC lamina_core lamina_artifact)
-  # plan v0.3 P6: llama.cpp's block layouts and codebook grids for the i-quant formats (MIT, third_party/ggml)
+  # llama.cpp's block layouts and codebook grids for the i-quant formats (MIT, third_party/ggml)
   target_include_directories(lamina_kernels PRIVATE third_party/ggml third_party/ggml-tq)
   # Match the pinned llama.cpp CUDA arithmetic contract for this adapter only.
   set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_mma.cu src/kernels/cuda/native_bf16.cu
@@ -295,7 +295,7 @@ if(LAMINA_ENABLE_CUDA)
     src/kernels/cuda/draft_proxy.cu
     PROPERTIES COMPILE_OPTIONS "--use_fast_math")
 
-  # ---- lamina_engine (P2.S5) -----------------------------------------------------
+  # ---- lamina_engine -------------------------------------------------------------
   # The COMPOSED layer lives here and not in `lamina_core`, because it calls kernels and `lamina_kernels`
   # already links `lamina_core` - putting `gdn_layer` in core would make the two mutually dependent.  A third
   # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
@@ -316,10 +316,10 @@ if(LAMINA_ENABLE_CUDA)
   target_link_libraries(lamina_engine PUBLIC lamina_core lamina_kernels lamina_kernels_cpu CUDA::cudart_static
                         ${CMAKE_DL_LIBS})
 
-  # `lamina-engine generate` (P2.S6).  The FIRST user-facing program: everything under it is a component, and this is
-  # what composes them into a token.  No tokenizer - the prompt arrives as ids - because Gate C1 compares logits
+  # `lamina-engine generate`.  The FIRST user-facing program: everything under it is a component, and this is what
+  # composes them into a token.  No tokenizer - the prompt arrives as ids - because the parity checks compare logits
   # against llama.cpp on the SAME ids and a tokenizer on one side of that comparison is a second variable.
-  # plan v0.3 P5: batched prompt processing (tensor-core GEMMs: lamina_kernels' gemm.cu).
+  # batched prompt processing (tensor-core GEMMs: lamina_kernels' gemm.cu).
   add_library(lamina_prefill STATIC src/prefill/gemm.cpp src/prefill/kernels.cu src/prefill/experts.cpp
                                     src/prefill/prefill.cpp src/prefill/split.cpp)
   target_include_directories(lamina_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
@@ -431,7 +431,7 @@ if(LAMINA_ENABLE_CUDA)
   lamina_kernel_test(s_gemv_q8k_parity src/kernels/s_gemv_q8k_parity.cpp ARGS --selftest)
   lamina_kernel_test(qsa_parity src/kernels/qsa_parity.cpp ARGS --selftest)
 
-  # ---- P2.S4: the PLE n-gram hash, the IQ4_NL table read, and the PLE block ----
+  # ---- the PLE n-gram hash, the IQ4_NL table read, and the PLE block ----
   # `ngram.cpp` is host-only but lives in `lamina_kernels` because `ple.cu` shares its geometry constants, and
   # splitting them across two libraries would only add a layer.
   #
@@ -468,7 +468,7 @@ if(LAMINA_ENABLE_CUDA)
   lamina_kernel_test(ink_marks_parity src/inkling2/marks_parity.cu)
   set_tests_properties(ink_marks_parity PROPERTIES SKIP_RETURN_CODE 77)   # no device
 
-  # Plan v0.3 P0.1: working-set lock of a host region (CPU only).
+  # Working-set lock of a host region (CPU only).
   add_executable(platform_memory_test src/platform/memory_test.cpp)
   target_link_libraries(platform_memory_test PRIVATE lamina_core CUDA::cudart_static)
   add_test(NAME platform_memory_test COMMAND platform_memory_test)
@@ -479,14 +479,14 @@ if(LAMINA_ENABLE_CUDA)
   target_link_libraries(platform_spill_test PRIVATE lamina_core CUDA::cudart_static)
   add_test(NAME platform_spill_test COMMAND platform_spill_test)
 
-  # Plan v0.3 P2: the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
+  # The n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
   add_executable(ple_reader_test src/ngram/ple_reader_test.cpp)
   target_include_directories(ple_reader_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
   target_link_libraries(ple_reader_test PRIVATE lamina_kernels CUDA::cudart_static)
   add_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
 endif()
 
-# Plan v0.3 P6: speculation components that need no GPU.
+# Speculation components that need no GPU.
 add_library(lamina_spec STATIC src/spec/suffix_drafter.cpp)
 target_include_directories(lamina_spec PUBLIC include)
 add_executable(suffix_drafter_test src/spec/suffix_drafter_test.cpp)
@@ -506,7 +506,7 @@ if(LAMINA_BUILD_TESTS)
   add_test(NAME bf16_bits_test COMMAND bf16_bits_test)
 endif()
 
-# ---- lamina_kernels_cpu (P2.S3) ----
+# ---- lamina_kernels_cpu ----
 #
 # A SEPARATE LIBRARY from `lamina_kernels`, and `/arch:AVX512` is set on the SOURCE rather than on the target
 # so that the flag applies only to the TU that needs it.  Both parts matter:
@@ -522,7 +522,7 @@ add_library(lamina_kernels_cpu STATIC src/kernels/cpu/pool.cpp src/kernels/cpu/e
 target_include_directories(lamina_kernels_cpu PUBLIC include)
 if(LAMINA_CPU_X86)
   target_sources(lamina_kernels_cpu PRIVATE src/kernels/cpu/expert.cpp src/kernels/cpu/q2_avx2.cpp)
-  # Plan v0.3 P6: only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
+  # Only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
   # and the engine picks the kernels at run time (cpu_avx512_ok).
   if(MSVC)
     set_source_files_properties(src/kernels/cpu/expert.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
@@ -569,7 +569,7 @@ target_link_libraries(lamina_kernels_cpu PUBLIC Threads::Threads)
 add_executable(pool_test src/kernels/cpu/pool_test.cpp)
 target_link_libraries(pool_test PRIVATE lamina_kernels_cpu)
 
-# ---- plan v0.3 P6: the i-quant models' CPU experts (IQ2_XS / IQ3_XXS files) ----
+# ---- the i-quant models' CPU experts (IQ2_XS / IQ3_XXS files) ----
 #
 # The CPU computes a native expert with ggml-cpu's own dot products (`ggml_get_type_traits_cpu`), so an IQ
 # weight means exactly what it means in llama.cpp.  ggml is built static from a llama.cpp checkout: a local one
@@ -895,9 +895,9 @@ if(LAMINA_NATIVE_EXPERTS)
 endif()
 
 if(LAMINA_BUILD_TESTS)
-  # Plan v0.3 P6: one expert applied to several tokens, bitwise vs the single-token kernel (synthetic, CPU only).
-  # plan v0.3 P5: the device dequantizers vs the artifact's CPU dequantizers on the real shards (not a ctest: needs
-  # the 38 GB model; run it by hand or from tools/gpu_session.py)
+  # One expert applied to several tokens, bitwise vs the single-token kernel (synthetic, CPU only).
+  # the device dequantizers vs the artifact's CPU dequantizers on the real shards (not a ctest: needs
+  # the 38 GB model; run it by hand)
   if(LAMINA_ENABLE_CUDA)
     add_executable(dequant_bf16_test src/kernels/dequant_bf16_test.cpp)
     target_link_libraries(dequant_bf16_test PRIVATE lamina_kernels lamina_artifact CUDA::cudart_static)

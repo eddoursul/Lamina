@@ -1,6 +1,6 @@
 // Adapted from llama.cpp 3cf03257f219afbe7334045ff7c6a06ac68c627d:
 // ggml/src/ggml-cuda/{quantize.cu,vecdotq.cuh,mmvq.cu,common.cuh}
-// and ggml/src/ggml-common.h. See docs/native-mmvq.md for exact scope.
+// and ggml/src/ggml-common.h. Scope: include/lamina/kernels/native_mmvq.hpp.
 //
 // MIT License
 // Copyright (c) 2023-2026 The ggml authors
@@ -754,14 +754,14 @@ __launch_bounds__(WARPS* WARP, 1) __global__ void native_small_mmvq_kernel(const
     }
 }
 
-// ========================== plan v0.3 P3: ncols = 2..8 (speculative verify, small batches) ===========================
+// ================================= ncols = 2..8 (speculative verify, small batches) ==================================
 //
 // One generic kernel for every format, parameterized by the format's iteration traits below, which are
 // transcribed from the ncols = 1 kernels above (same thread-to-block mapping, same blocks per iteration, same
 // small-K rule). Column j reads activation blocks x + j * (n_in / 32) and writes y + j * n_out. Each (column,
 // row) value is accumulated over kbx in the same order, summed across warps in the same order and reduced with
 // the same warp tree as the ncols = 1 kernel, so every column is BITWISE equal to a single-column call on that
-// column (checked by bench/micro/native_mmvq_multi.cpp). The ncols = 1 kernels are untouched.
+// column (checked by mmvq_multi_parity). The ncols = 1 kernels are untouched.
 constexpr int MAX_NCOLS = 8;
 
 // Each format splits its dot product into `load` (everything that depends only on the weight block: codes,
@@ -1134,7 +1134,7 @@ __launch_bounds__(WARPS* WARP, 1) __global__ void native_mmvq_jobs_kernel(MmvqJo
     }
 }
 
-// ============================ plan v0.3 P6: ncols = 2..8 from interleaved activations ============================
+// =================================== ncols = 2..8 from interleaved activations ===================================
 //
 // `native_quantize_q8_1_il` also writes the columns interleaved (native_mmvq.hpp), so one load reads the same int of
 // every column. A warp takes R rows and walks their blocks in the chunks of the exact layout above - its lane l's chunk

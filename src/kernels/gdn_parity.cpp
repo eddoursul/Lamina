@@ -1,8 +1,8 @@
-// src/kernels/gdn_parity.cpp - P2.S2's test for the GDN recurrence, the conv and the two norms.
+// src/kernels/gdn_parity.cpp - the test for the GDN recurrence, the conv and the two norms.
 //
-// `ref/gdn.py` carries eleven PROPERTY checks, several of which exist because a rival reading of the SOURCE
-// produces well-formed output.  The four that the kernels here can be wrong about are re-pinned below, each
-// asserted OBSERVABLE against a deliberately-wrong computation before the kernel is judged:
+// A rival reading of the SOURCE often produces well-formed output.  The four that the kernels here can be
+// wrong about are pinned below, each asserted OBSERVABLE against a deliberately-wrong computation before the
+// kernel is judged:
 //
 //   1. MODULO head pairing, h % h_k, not INTERLEAVE.  With H_k=2 and H_v=4 the two give [0,1,0,1] and
 //      [0,0,1,1]: they differ at h=1 and h=2.  Both produce a full-rank state of the right shape.
@@ -12,8 +12,7 @@
 //      the LAST state row; reversing either is invisible on a symmetric state, so the state rows here are
 //      labelled so each position is identifiable.
 //   4. `l2_norm`'s `+ eps` is an absolute floor on the SQUARED NORM, not on the mean.  The mean reading
-//      differs by sqrt(S) = 11.3x at S = 128.  `ref/gdn.py` PROPERTY 1 instruments the derivation, so it is
-//      not taken on trust there either.
+//      differs by sqrt(S) = 11.3x at S = 128.
 //
 // It also checks the STATE LAYOUT, which is the one place these kernels intentionally differ from the
 // reference: (S, h_v, S) with j fastest instead of (S, S, h_v).  A layout mix-up is silent, so the state is
@@ -39,8 +38,8 @@ float sigmoid_f(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
 /// The reference's `gdn_step`, with switches for the rival readings.
 ///
-/// `state` is passed in the REFERENCE layout (S, S, h_v) - i.e. (i, j, h) - so that this function is a
-/// transcription of `ref/gdn.py` and not of the kernel.
+/// `state` is passed in the REFERENCE layout (S, S, h_v) - i.e. (i, j, h) - so that this function follows
+/// the reference's layout and not the kernel's.
 void ref_step(std::vector<double>& state, const std::vector<float>& q, const std::vector<float>& k,
               const std::vector<float>& v, const std::vector<float>& gate, const std::vector<float>& beta, int S,
               int h_k, int h_v, std::vector<float>& o, bool modulo_heads, bool decay_first) {
@@ -67,7 +66,7 @@ void ref_step(std::vector<double>& state, const std::vector<float>& q, const std
     o = oo;
 }
 
-/// `ref/gdn.py::conv_step` in its own (d_conv, C) row-major orientation.
+/// The conv step on the host, in the reference's own (d_conv, C) row-major orientation.
 void ref_conv(std::vector<float>& cs, const std::vector<float>& x, const std::vector<float>& kern, int C, int dc,
               std::vector<float>& out) {
     out.assign((size_t) C, 0.0f);
@@ -198,8 +197,8 @@ int main(int argc, char** argv) {
             ++bad;
         }
 
-        // a zero state stays zero, and a zero gate/beta leaves the state untouched (the reference's
-        // PROPERTY 4 setup) - a cheap independent invariant that no layout can fake
+        // a zero state stays zero, and a zero gate/beta leaves the state untouched - a
+        // cheap independent invariant that no layout can fake
         {
             std::vector<float> zero(st_dev.size(), 0.0f), zg((size_t) h_v, 0.0f), zb((size_t) h_v, 0.0f);
             check(cudaMemcpy(d_st, zero.data(), zero.size() * 4, cudaMemcpyHostToDevice), "z0");
@@ -229,8 +228,8 @@ int main(int argc, char** argv) {
     {
         const int C = 24, dc = 4;   // small, so the host reference is a plain loop
         // TWO DIFFERENT LAYOUTS MEET HERE, and this is where the first version of this test failed at 0.136.
-        // `ref/gdn.py` carries the conv state as (d_conv-1, C) ROW-MAJOR - (i, c) at i*C + c - because it is
-        // numpy.  The kernel carries it as (C, d_conv-1) with c fastest - c*(dc-1) + i - because that is
+        // The host reference carries the conv state as (d_conv-1, C) ROW-MAJOR - (i, c) at i*C + c - as
+        // numpy would.  The kernel carries it as (C, d_conv-1) with c fastest - c*(dc-1) + i - because that is
         // ggml's `ne = {d_conv-1, C}` with ne0 fast, and it is a runtime buffer so either is legal.  The
         // mapping between them is written out below rather than assumed, in both directions.
         std::vector<float> cs_ref((size_t) (dc - 1) * C), x((size_t) C), kern((size_t) dc * C);
@@ -381,7 +380,7 @@ int main(int argc, char** argv) {
         std::printf("\n  %-42s rel %.3e\n", "out norm (rms * ssm_norm * sigmoid z)", rel);
         if (!(rel <= 1e-6)) ++bad;
 
-        // SiLU instead of sigmoid is the qwen3.5 reading; `ref/gdn.py` says this artifact does NOT use it
+        // SiLU instead of sigmoid is the qwen3.5 reading; this model does NOT use it
         std::vector<float> y_silu(y_ref.size());
         for (int h = 0; h < hv2; ++h) {
             double acc = 0;

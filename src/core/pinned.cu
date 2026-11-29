@@ -1,4 +1,4 @@
-// src/core/pinned.cu - P2.S1: the pinned host arena.
+// src/core/pinned.cu - the pinned host arena.
 #include "lamina/core/pinned.hpp"
 #include "lamina/platform/memory.hpp"
 
@@ -110,8 +110,8 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds) : 
             note = "cudaHostRegister PORTABLE ok; " + note;
             registered_bytes = bytes;
         } else if (bounds.size() >= 2 && clear_error()) {
-            // Plan v0.3 P5: the whole range is refused, so pin it slice by slice from the start.  The rest stays
-            // resident through the working-set lock below.  (P6: slices may differ in size, one per layer.)
+            // The whole range is refused, so pin it slice by slice from the start.  The rest stays
+            // resident through the working-set lock below.  (Slices may differ in size, one per layer.)
             slice_bytes = 1;   // sliced; the uniform constructor records the size
             for (size_t i = 0; i + 1 < bounds.size(); ++i) {
                 const uint64_t off = bounds[i], n = bounds[i + 1] - bounds[i];
@@ -151,7 +151,7 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds) : 
             // It is the same trap `gr.cu` warns about for ASYNC faults, in the other direction: a synchronous
             // failure is sticky too, and it lies about where it happened just as convincingly.
             (void) cudaGetLastError();
-            // Plan v0.3 P0.1: keep it RESIDENT instead. Unpinned, Windows trims the arena under memory pressure
+            // Keep it RESIDENT instead. Unpinned, Windows trims the arena under memory pressure
             // and the CPU pool's rate then depends on the OS; locking it through the working set needs no
             // special privilege. LAMINA_ARENA_LOCK=0 is the A/B arm.
             const char* env = std::getenv("LAMINA_ARENA_LOCK");

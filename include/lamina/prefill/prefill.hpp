@@ -1,4 +1,4 @@
-// include/lamina/prefill/prefill.hpp - plan v0.3 P5: batched prompt processing.
+// include/lamina/prefill/prefill.hpp - batched prompt processing.
 //
 // The prompt's positions [pos0, pos0 + n) are processed in chunks through all 48 layers, leaving the session state
 // (GDN recurrence and conv state, QSA KV pools and indexer, PLE history) where the token path would have left it; the

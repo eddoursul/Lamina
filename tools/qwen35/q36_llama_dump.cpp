@@ -1,4 +1,4 @@
-// tools/qwen35/q36_llama_dump.cpp - llama.cpp's side of the Qwen3.6 parity check (NEW-MODELS-PLAN.md T1): the same
+// tools/qwen35/q36_llama_dump.cpp - llama.cpp's side of the Qwen3.6 parity check: the same
 // GGUF, the same token ids, llama.cpp's own graph.  Prints the prompt's ids and the greedy ids, and dumps every
 // processed position's layer outputs ("l_out-N", through the scheduler's eval callback) in lamina-q36ref's format
 // ([pos][layer][n_embd] f32) plus each greedy step's top-2 (id, logit).

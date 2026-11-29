@@ -1,4 +1,4 @@
-// src/kernels/cpu/expert_layout.cpp - plan v0.3 P6: the per-layer expert table.  See the header.
+// src/kernels/cpu/expert_layout.cpp - the per-layer expert table.  See the header.
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/cpu/hadamard.hpp"
 #include "lamina/platform/cpu_arch.hpp"

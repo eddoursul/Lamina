@@ -2,16 +2,15 @@
 
 Why this exists
 ---------------
-P1.S1 of the plan says the tiny synthetic model is "written as a real GGUF via `gguf-py`" using
-"at least `Q2_0`". That does not work: `gguf-py` has no `GGMLQuantizationType` member for type 42, so
-`GGMLQuantizationType(42)` raises `ValueError`. Verified in round 39 and again here.
+The tiny synthetic model is a real GGUF with at least `Q2_0` tensors, and `gguf-py` cannot write it: it
+has no `GGMLQuantizationType` member for type 42, so `GGMLQuantizationType(42)` raises `ValueError`.
 
-`src/artifact/` needs a writer regardless - P1.S2 requires a reader with no ggml dependency, and the
+`src/artifact/` needs a writer regardless - its reader has no ggml dependency, and the
 writer is its companion - so this is that writer in Python, where it can be validated immediately
 against `tools/gguf_reader.py` and against llama.cpp.
 
-Scope: enough to build the P1.S1 tiny model. It is NOT a general-purpose quantizer; the only
-quantizer implemented is `Q2_0`, and its contract is `docs/q2_0-contract.md`:
+Scope: enough to build the tiny model. It is NOT a general-purpose quantizer; the only
+quantizer implemented is `Q2_0`:
     block = 64 elements, fp16 scale, 16 bytes of 2-bit codes, LSB-first, 4 codes per byte
     d = amax, code = clamp(round(w/d) + 1, 0, 3), symbol = code - 1  ->  {-1, 0, +1, +2}
 
@@ -38,7 +37,7 @@ _META_IDS = {"u8": 0, "i8": 1, "u16": 2, "i16": 3, "u32": 4, "i32": 5, "f32": 6,
              "bool": 7, "string": 8, "array": 9, "u64": 10, "i64": 11, "f64": 12}
 
 
-# ------------------------------------------------------------------ Q2_0, per docs/q2_0-contract.md
+# ------------------------------------------------------------------ Q2_0
 def quantize_q2_0(w: np.ndarray) -> bytes:
     """(n,) float32 -> concatenated 18-byte blocks. n must be a multiple of 64."""
     w = np.asarray(w, dtype=np.float32).reshape(-1)

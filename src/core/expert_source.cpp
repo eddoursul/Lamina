@@ -76,7 +76,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         for (int64_t i = 0; i < n_tok * k; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert)
                 ++d.routed[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]];
-    // ---- plan v0.3 P6: who computes each routed entry.  Distinct experts in routing order: the ones the main GPU's
+    // ---- who computes each routed entry.  Distinct experts in routing order: the ones the main GPU's
     // VRAM tier holds are its own (the window decides them itself, from the same residency), a GPU tier's when the
     // tiers take this layer, the last pcie_num/256 of the rest the PCIe share (published FIRST, so the GPU reads them
     // while the CPU works), the others the CPU's.
@@ -422,10 +422,10 @@ void expert_prefetch_multi(ExpertDispatch& d, int64_t layer, const int32_t* ids,
     }
 }
 
-// ================================ THE RESIDENT ARENA (R2.1) ================================
+// =================================== THE RESIDENT ARENA ====================================
 
 namespace {
-// Plan v0.3 P6: the arena straight from the model's GGUF shards.  Each layer's gate, up and down tensors hold the
+// The arena straight from the model's GGUF shards.  Each layer's gate, up and down tensors hold the
 // 512 experts one after another; they are read in chunks and each expert's slice lands at its place in the blob
 // [gate rows | up rows | down rows] (expert_layout.hpp).
 struct GgufSpan {
@@ -562,7 +562,7 @@ bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, st
         err = "ArenaExpertSource: no model GGUF to read the experts from";
         return false;
     }
-    // plan v0.3 P6: the layout (the pack's per-layer blobs), the run's
+    // the layout (the pack's per-layer blobs), the run's
     if (lay_ == nullptr) {
         err = "ArenaExpertSource: no expert layout (set_layout)";
         return false;

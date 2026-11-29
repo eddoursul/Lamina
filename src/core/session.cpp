@@ -44,7 +44,7 @@ static uint64_t ple_hist_bytes() {
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells) {
     uint64_t n = 0;
     n += (uint64_t) g.n_gdn_layers() * gdn_state_floats(g) * 4;
-    // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
+    // One QSA state carries the RoPE table; the others borrow it (64 MiB per layer at 262K).
     if (g.n_qsa_layers() > 0)
         n += qsa_state_bytes(g, max_cells, true) +
              (uint64_t) (g.n_qsa_layers() - 1) * qsa_state_bytes(g, max_cells, false);

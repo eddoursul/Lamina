@@ -1,4 +1,4 @@
-// src/platform/memory_test.cpp - plan v0.3 P0.1: lock_resident on a 256 MiB region and its undoing, available_ram,
+// src/platform/memory_test.cpp - lock_resident on a 256 MiB region and its undoing, available_ram,
 // total_ram and the start's RAM check, RamFit, keep_from_children on Linux (CPU only, no GPU, no model).  On Linux a
 // lock that ulimit -l (RLIMIT_MEMLOCK) does not allow is skipped, not failed
 // (exit 77): the region cannot be locked there (8 MiB on CI's runners).

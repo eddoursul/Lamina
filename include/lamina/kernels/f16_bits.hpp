@@ -1,6 +1,6 @@
 // include/lamina/kernels/f16_bits.hpp - the fp16 conversions, written out, as bits.
 //
-// WHY THIS IS NOT `__float2half`.  Round 193 found `__float2half` producing 0x2600 for a value whose correct
+// WHY THIS IS NOT `__float2half`.  `__float2half` was seen producing 0x2600 for a value whose correct
 // fp16 encoding is 0x26DB, and 0x3C01 for a value that is exactly 1.0 - i.e. wrong bits, not a rounding
 // difference.  The cause was never isolated (it is either `__float2half` itself or `__half_as_ushort`), so
 // `src/kernels/cuda/quantize_act.cu` replaced it with the version below, which then came out byte-exact over
@@ -42,7 +42,7 @@ LAMINA_HD inline uint16_t f16_from_f32(float f) {
     // an inf/NaN, and a FINITE value too large for fp16 (1e30) SATURATES TO INF.  The private copies
     // this one replaced (quantize_act.cu's, shared_expert.cu's) tested `if (exp >= 31) return sign | 0x7C00 | (man ?
     // 0x200 : 0)` and therefore returned a NaN for every overflowing finite value - which their own fixtures could
-    // not see, because all of their values were O(1).  Round 198's numpy oracle caught it here on the first run (1e30,
+    // not see, because all of their values were O(1).  A numpy oracle caught it here on the first run (1e30,
     // 65536, 1e45: numpy says inf, the conflated test said NaN).
     if (rawexp == 0xFFu) return (uint16_t) (sign | 0x7C00u | (man ? 0x200u : 0u));   // inf, or a quiet/NaN
     if (exp >= 31) return (uint16_t) (sign | 0x7C00u);                               // finite overflow -> inf

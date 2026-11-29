@@ -1,14 +1,14 @@
-// include/lamina/kernels/cpu/pool.hpp - P2.S3: the CPU expert pool.
+// include/lamina/kernels/cpu/pool.hpp - the CPU expert pool.
 //
-// A layer runs TEN experts against ONE activation, and the expert kernel is DRAM-bound (Memory/LEDGER.md L9:
-// 42.55 GB/s on 6 cores, tracking core count almost exactly).  So the pool's job is not to be clever - it is
+// A layer runs TEN experts against ONE activation, and the expert kernel is DRAM-bound (42.55 GB/s on 6 cores,
+// tracking core count almost exactly).  So the pool's job is not to be clever - it is
 // to keep every physical core reading expert bytes for the whole layer, and to be cheap enough that ten
 // dispatches per layer cost less than one expert.
 //
-// WHY A FLAT BATCH AND NOT A RING.  P2.S3 describes a "lock-free SPMC ring", which is what you need when
-// jobs arrive while others are still being computed.  Here they cannot: the host must SUM all ten outputs
+// WHY A FLAT BATCH AND NOT A RING.  A "lock-free SPMC ring" is what you need when jobs arrive while others
+// are still being computed.  Here they cannot: the host must SUM all ten outputs
 // before the next layer starts, so a layer is a barrier by construction and the queue never holds more than
-// one batch.  A ring would add a wrap-around to get wrong and buy nothing.  What is kept from the phase is
+// one batch.  A ring would add a wrap-around to get wrong and buy nothing.  What is kept from the ring is
 // the part that matters: `head`/`done` are single fetch_add counters, one claim per worker, no lock.
 //
 // THE PHASE PROTOCOL, because this is where a pool usually goes wrong.  One atomic word holds the phase's
@@ -58,14 +58,14 @@ struct ExpertJob {
     int slot = -1;                   ///< the job's index, for diagnostics
 };
 
-/// Plan v0.3 P6: one expert for the `nt` tokens of a verify window that were routed to it.  Every token's output
+/// One expert for the `nt` tokens of a verify window that were routed to it.  Every token's output
 /// is bitwise the single-token job's.
 struct ExpertJobMulti {
     const uint8_t* blob = nullptr;
     int nt = 0;
     const ActQ* act[MAXT] = {};
     float* out[MAXT] = {};
-    /// Plan v0.3 P6: a native pack's activations (the layer's `vec_dot_type`), one per token.
+    /// A native pack's activations (the layer's `vec_dot_type`), one per token.
     const void* nact[MAXT] = {};
 };
 
@@ -155,7 +155,7 @@ public:
     /// Worker i is pinned to `cores[i]` (none of `cores`: `CorePlacement(false).workers()`); `n_workers <= 0` means
     /// one on each.  Each owns one `ExpertScratch`, so nothing in the token path allocates.
     ///
-    /// **`host_works` PUTS THE HOST THREAD INTO THE DRAIN (R2.2's FIRST HALF).**
+    /// **`host_works` PUTS THE HOST THREAD INTO THE DRAIN.**
     ///
     /// The pool keeps a core for the host loop so the doorbell spin cannot steal a worker's cycles - but
     /// during `run()` the host does not spin, it waits, so that core is idle for the whole drain. Measured on the
@@ -182,13 +182,13 @@ public:
     /// `jobs` must outlive the call (it does, and the workers never touch it afterwards).
     void run(ExpertJob* jobs, int n);
 
-    /// Plan v0.3 P4: the same outputs as `run`, bitwise, with every expert split by rows across all threads
+    /// The same outputs as `run`, bitwise, with every expert split by rows across all threads
     /// (gate/up rows, then the intermediate's quantization, then down rows).  With fewer experts than threads -
     /// the case once the VRAM tier takes half of them - `run` leaves cores idle and each expert streams at one
     /// core's bandwidth; this streams every expert at all of them.  At most `kMaxSplit` experts.
     void run_split(ExpertJob* jobs, int n);
     static constexpr int kMaxSplit = 16;
-    /// Plan v0.3 P6: a native pack's layer for multi-token jobs (at most `kMaxSplitMulti`; ggml-cpu arithmetic,
+    /// A native pack's layer for multi-token jobs (at most `kMaxSplitMulti`; ggml-cpu arithmetic,
     /// `nact` activations), the rows of each expert read once for all of its tokens.  `first`, when given, runs
     /// once on the host: after the workers have started on the first phase, before it joins them (or alone when
     /// there are no jobs).
@@ -275,7 +275,7 @@ private:
     struct SplitBufMulti {
         alignas(64) float ff[MAXT][kNativeFF];
         ActQ a2[MAXT];
-        alignas(64) uint8_t hq[MAXT][kNativeHBytes];   // plan v0.3 P6: native down activations
+        alignas(64) uint8_t hq[MAXT][kNativeHBytes];   // native down activations
     };
     const NativeFmt* nfmt_ = nullptr;
     std::vector<SplitBufMulti> split_multi_;

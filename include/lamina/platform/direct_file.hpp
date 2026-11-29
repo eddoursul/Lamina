@@ -1,4 +1,4 @@
-// include/lamina/platform/direct_file.hpp - plan v0.3 P1/P2: unbuffered asynchronous file reads.
+// include/lamina/platform/direct_file.hpp - unbuffered asynchronous file reads.
 //
 // The n-gram table (26.8 GiB) stays on the SSD and must never occupy RAM, including the OS file cache. A memory
 // map cannot promise that; an unbuffered read can. On Windows this is FILE_FLAG_NO_BUFFERING | OVERLAPPED with

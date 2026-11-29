@@ -1,4 +1,4 @@
-// include/lamina/core/pinned.hpp - P2.S1: the host arena the expert weights live in.
+// include/lamina/core/pinned.hpp - the host arena the expert weights live in.
 //
 // 33.97 GB of expert weights cannot fit in a 12 GB card, so they stay in host memory and are streamed.  That
 // makes this arena the engine's real working set: it must be PAGE-LOCKED for the copy engine to reach full
@@ -28,7 +28,7 @@ struct PinnedArena {
     PageBacking backing = PageBacking::NormalPages;
     std::string note;            // why the backing is what it is, for the startup print
     uint64_t locked_bytes = 0;   // resident via the working-set lock when CUDA could not pin it
-    /// Plan v0.3 P5: when the whole arena cannot be registered, it is registered in `slice`-byte pieces from the
+    /// When the whole arena cannot be registered, it is registered in `slice`-byte pieces from the
     /// start; this is the pinned prefix (a copy that stays inside one slice can then DMA straight from the arena).
     uint64_t registered_bytes = 0;
     uint64_t slice_bytes = 0;
@@ -37,7 +37,7 @@ struct PinnedArena {
     PinnedArena() = default;
     /// `slice`: the piece size for the per-slice registration fallback (0 = none).
     explicit PinnedArena(uint64_t bytes, uint64_t slice = 0);
-    /// Plan v0.3 P6: slices of different sizes (one per layer of a native pack), given as their start offsets
+    /// Slices of different sizes (one per layer of a native pack), given as their start offsets
     /// followed by the end of the last one.  `slice_starts` holds the registered ones.
     PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds);
     std::vector<uint64_t> slice_starts;

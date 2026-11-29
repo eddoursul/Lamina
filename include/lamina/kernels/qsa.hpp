@@ -1,7 +1,7 @@
-// include/lamina/kernels/qsa.hpp - the QSA (full-attention) layer's cache, indexer and attention, P2.S2.
+// include/lamina/kernels/qsa.hpp - the QSA (full-attention) layer's cache, indexer and attention.
 //
-// Spec of record: `ref/qsa.py` (whose own selftest carries eleven PROPERTY checks) and `ref/model.py::_qsa` /
-// `_indexer` / `_attend`, transcribed from `build_layer_attn` / `build_attn_qsa` in the source.  The
+// Transcribed from `build_layer_attn` / `build_attn_qsa` in the source; qsa_parity checks every kernel here
+// against a float64 host reference, with each rival reading asserted observable first.  The
 // projections are NOT here: `attn_q`, `attn_k`, `attn_v`, `attn_output`, `indexer.q_proj` and
 // `indexer.k_proj` are the existing `s_gemv`/`s2_gemv` kernels, exactly as `gdn_step` leaves them.  What lives
 // here is everything BETWEEN the projections:
@@ -14,23 +14,22 @@
 //     qsa_attend           softmax GQA over the scratch
 //     qsa_gate_apply       `attn * sigmoid(gate)` and the round to the fp16 activation `attn_output` consumes
 //
-// DECODE ONLY, and that is a deliberate scope statement rather than an omission.  `ref/qsa.py::indexer_scores`
-// has no mask parameter and says why: "The causal part of the mask is already satisfied: every cached cell
-// precedes the query at decode."  The plan's `qsa_index` bullet asks for a "block-causal mask", and at decode
-// its entire content is the TAIL -> SPARE SLOT mapping (`cell_block`), which is implemented here and tested.
-// The per-query form - a query at position i may only see blocks with `block_start + r - 1 <= i`, plus the tail
-// tokens - is a PREFILL property: `phases/phase-5-prefill-and-context-reuse.md` L73 builds it as a
-// [chunk x blocks] GEMM with per-row top-k.  Adding a mask flag here that decode cannot exercise would be a
-// parameter with no observable behaviour, and this project has already been bitten by checks that cannot see
-// the thing they claim to check.
+// DECODE ONLY, and that is a deliberate scope statement rather than an omission.  The indexer's scores take no
+// mask because the causal part of the mask is already satisfied: every cached cell precedes the query at
+// decode.  At decode a block-causal mask's entire content is the TAIL -> SPARE SLOT
+// mapping (`cell_block`), which is implemented here and tested.  The per-query form - a query at position i may
+// only see blocks with `block_start + r - 1 <= i`, plus the tail tokens - is a PROMPT property, and the prompt
+// path's selection has it (qsa_select.hpp: every query carries its own step record).  Adding a mask flag here
+// that decode cannot exercise would be a parameter with no observable behaviour, and this project has already
+// been bitten by checks that cannot see the thing they claim to check.
 //
 // ============================================================================================
-// **THIS WHOLE API IS NOT YET CAPTURABLE, AND IT IS NOT OBVIOUS WHICH PARTS ARE NOT.**
+// **THE HOST-SCALAR ENTRY POINTS ARE NOT CAPTURABLE, AND IT IS NOT OBVIOUS WHICH PARTS ARE NOT.**
 //
 // A CUDA graph bakes kernel ARGUMENTS in at capture time.  Any argument that CHANGES PER TOKEN is therefore
 // frozen at its first-token value on replay - silently, because the graph still runs, still produces finite
-// output, and still looks correct.  Auditing this header for that property (round 211-212) found FIVE entry
-// points, not one:
+// output, and still looks correct.  Five entry points take such a value, not one (`indexer_key_append` takes
+// `const int32_t* pos_dev` instead):
 //
 //     kv_append           int64_t pos        every token      the new cell's position
 //     qsa_index           int64_t n_bid      every token      completed blocks
@@ -38,33 +37,31 @@
 //     topk_512            int64_t n_kv       every token      cached cells
 //     kv_gather           int64_t n_ids      every token      = qsa_selection_width(n_kv, s)
 //     qsa_attend          int64_t n_ids      every token      as above
-//     indexer_key_append  int64_t pos        FIXED            now takes `const int32_t* pos_dev`
 //
-// WHAT A CAPTURED LAYER WOULD ACTUALLY DO, and it is worse than a crash: `kv_append` would write EVERY token to
+// WHAT A CAPTURED LAYER WOULD DO WITH THEM, and it is worse than a crash: `kv_append` would write EVERY token to
 // position 0, `qsa_index` and `topk_512` would score exactly one cell, `kv_gather` would gather one cell, and
 // attention would be over a single cell for the whole sequence.  Finite, plausible, and indistinguishable from
 // "the model has no context" - a symptom that would be blamed on the KV cache, the selection, or the weights.
 //
-// THE FIX IS ONE DEVICE BUFFER, NOT SIX SIGNATURES.  Every one of these values is a pure function of the
+// SO THEY LIVE IN ONE DEVICE BUFFER, NOT SIX SIGNATURES.  Every one of these values is a pure function of the
 // current position and the geometry, so they belong together in a small device-resident step state that is
-// written once per token:
+// written once per token (`QsaStep` below):
 //
 //     step[0] = pos       step[1] = n_kv = pos+1
 //     step[2] = n_bid     step[3] = width = qsa_selection_width(n_kv, s)
 //
-// Each kernel reads the entries it needs, every argument list becomes constant across tokens, and the whole
-// QSA path captures.  Writing it as six separate pointer parameters would leave six places to forget and no
-// single thing to check.
+// The `_step` entry points (THE CAPTURABLE ENTRY POINTS, below) read the entries they need, every argument list
+// is constant across tokens, and the whole QSA path captures.  Six separate pointer parameters would leave six
+// places to forget and no single thing to check.
 // ============================================================================================
 //
 // ---- LAYOUTS.  Every one of these is a runtime buffer and not a weight, so the layout is a free choice - but
 // it must be WRITTEN DOWN, because the alternatives index the same numbers and a mix-up is silent.
 //
-// K/V CACHE: FP16, paged, `[page][kv_head][page_size][head_dim]` with head_dim fastest.  The plan says "FP16
-// first" and fp16 is also what makes 32K of context fit: 12 layers x 2 heads x 256 dims x 2 (K and V) x 2 B x
-// 32768 = 805 MiB, against 1.6 GiB in f32.  The page granule is coarse (the shape's `page_size`) for the
-// reason `Memory/Qwen-5070-engine-campaign/src/plans/paged-kv-cache.md` L146-170 gives: this engine serves a
-// handful of sequences and not hundreds, so fine granularity buys nothing and costs per-token indirection.  The
+// K/V CACHE: FP16 here (the 8-bit forms: kv_q8.hpp), paged, `[page][kv_head][page_size][head_dim]` with
+// head_dim fastest.  fp16 against f32: 12 layers x 2 heads x 256 dims x 2 (K and V) x 2 B x 32768 = 805 MiB,
+// against 1.6 GiB.  The page granule is coarse (the shape's `page_size`): this engine serves a handful of
+// sequences and not hundreds, so fine granularity buys nothing and costs per-token indirection.  The
 // physical row for logical cell `t` and head `h` is
 //
 //     page = table[t / page_size];  (page * n_head_kv + h) * page_size + (t % page_size)
@@ -76,13 +73,12 @@
 // page_size 1, 4 and 512 with a permuted page table and requires the attention output to be IDENTICAL, so the
 // granule cannot leak into the result.
 //
-// INDEXER KEYS: FP32, not fp16 and not the plan's INT8.  These carry no tolerance anywhere in the contract:
-// `docs/capture-format.md` L127 makes `indexer_ids` an EXACT key, because a different selected cell is a
-// different attention input.  The key is a pooled MEAN of four raw keys followed by a norm and a rotation, so
-// an fp16 store perturbs every score by ~2^-11 relative, and the selection boundary is exactly where that
-// matters.  The cost of fp32 is 512 B per block per layer = 128 B/token/layer = 1.5 KiB/token over the 12 QSA
-// layers, i.e. 50 MiB at 32K: cheap next to a correctness contract.  The plan's INT8 indexer key is a Phase 3
-// optimisation and it has to be justified by a measured selection-flip rate against this baseline.
+// INDEXER KEYS: FP32, not fp16 and not INT8.  The selected ids carry no tolerance (the parity tests compare them
+// EXACTLY), because a different selected cell is a different attention input.  The key is a pooled MEAN of four raw
+// keys followed by a norm and a rotation, so an fp16 store perturbs every score by ~2^-11 relative, and the selection
+// boundary is exactly where that matters.  The cost of fp32 is 512 B per block per layer = 128 B/token/layer = 1.5
+// KiB/token over the 12 QSA layers, i.e. 50 MiB at 32K: cheap next to a correctness contract.  A narrower key would
+// have to be justified by a measured selection-flip rate against this baseline.
 //
 // The RAW tail is fp32 for the same reason and because it is only `idx_block - 1` rows.
 #pragma once
@@ -145,10 +141,10 @@ inline double qsa_freq_base() { return 1e7; }
 
 /// The selection width: `min(n_kv, idx_top_k + idx_block - 1)`.
 ///
-/// The `r - 1 = 3` is not slack, it is the incomplete tail: the budget is whole blocks PLUS whatever cells do
-/// not fill one.  So the plan's "selection skipped when context <= 2,048" is conservative by two - the source's
-/// own bound is 2,051, and `ref/qsa.py` L292-294 records the disagreement.  Below the bound the selection is
-/// the IDENTITY, which `topk_512` is required to reproduce exactly rather than approximately.
+/// The `r - 1 = 3` is not slack, it is the incomplete tail: the budget is whole blocks PLUS whatever cells do not fill
+/// one.  So skipping the selection only up to 2,048 cells would be conservative by two - the source's own bound is
+/// 2,051.  Below the bound the selection is the IDENTITY, which `topk_512` is required to reproduce exactly rather than
+/// approximately.
 inline int64_t qsa_selection_width(int64_t n_kv, const QsaShapes& s) {
     const int64_t w = s.idx_top_k + s.idx_block - 1;
     return n_kv < w ? n_kv : w;
@@ -169,8 +165,8 @@ inline int64_t qsa_selection_width(int64_t n_kv, const QsaShapes& s) {
 /// exactly why they live in one buffer with one writer: `qsa_step_write` computes all four from `pos`, so a
 /// caller cannot update one and forget another.
 ///
-/// It is written by a plain H2D copy of four int32, which IS capturable and re-reads its source at replay
-/// (`bench/micro/pinned_capture.cu` case B) - so the same buffer works in a captured graph and in a direct
+/// It is written by a plain H2D copy of four int32 from pinned memory, which IS capturable and re-reads its
+/// source at replay - so the same buffer works in a captured graph and in a direct
 /// launch.
 enum QsaStep : int {
     kStepPos = 0,     ///< the new cell's sequence position
@@ -208,7 +204,7 @@ void kv_append(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, in
 ///
 /// A cell that is not gathered does not exist for `qsa_attend`, which is how the top-k mask is realised: the
 /// source fills the kq mask with -inf and leaves the selected cells at zero, so an unselected cell has weight
-/// exactly zero even when it would score highest (`ref/qsa.py` PROPERTY 8 tests precisely that).
+/// exactly zero even when it would score highest (qsa_parity tests precisely that).
 void kv_gather(const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table, const int32_t* ids,
                int64_t n_ids, const QsaShapes& s, uint16_t* k_scratch, uint16_t* v_scratch, void* stream);
 
@@ -237,12 +233,12 @@ struct QsaIndexerBuffers {
     int32_t* block_pos = nullptr;
 };
 
-/// Append one raw indexer key (IDX_DIM wide, fp32, NEVER normed and NEVER rotated - `ref/qsa.py` L201-210) and
+/// Append one raw indexer key (IDX_DIM wide, fp32, NEVER normed and NEVER rotated) and
 /// run the pooling if this cell COMPLETES a block.
 ///
 /// `pooled[b] = rope_neox(rms_norm(mean(raw[b*r .. b*r+r-1]), w_k_norm), pos of cell b*r)` for b = pos/r on a
 /// completion, and the spare slot `pooled[n_bid] = rope_neox(rms_norm(raw[0], w_k_norm), 0)`.  The rotation
-/// position is the block's FIRST cell, which `ref/qsa.py` PROPERTY 4 pins and the test re-pins: rotating at the
+/// position is the block's FIRST cell, which qsa_parity pins: rotating at the
 /// block's LAST cell keeps every shape and every magnitude.
 ///
 /// **`pos_dev` IS A DEVICE POINTER AND THIS FUNCTION IS CAPTURABLE.**  It used to take `int64_t pos` as a host
@@ -286,17 +282,18 @@ void qsa_index(const float* pooled, int64_t n_bid, const float* q_idx, const flo
 
 /// The largest `qsa_selection_width(n_kv)` cells of `cell_scores`, ascending, into `ids`.
 ///
-/// Ties are broken by ASCENDING INDEX.  ggml does not specify that, and `ref/qsa.py` is explicit about it so a
-/// mismatch is at least diagnosable; the host test compares against `np.lexsort((arange, -scores))`, which is
-/// the same rule, implemented independently of the kernel's threshold search.
+/// Ties are broken by ASCENDING INDEX.  ggml does not specify that, so the rule is fixed here and a mismatch is
+/// at least diagnosable; qsa_parity compares against an independent sort by (score desc, index asc), the same
+/// rule implemented without the kernel's threshold search.
 ///
 /// `cap` is the caller's buffer size in ids and must be >= the width; the kernel writes EXACTLY `width` and
-/// refuses rather than truncating.  The `-1` padding that `docs/capture-format.md` L66-73 describes is the
-/// capture writer's job, not this kernel's: the padded width is a property of the run, not of one token.
+/// refuses rather than truncating.  Padding to a fixed width with `-1` is a caller's job, not this kernel's:
+/// the padded width is a property of the run, not of one token.
 ///
 /// `n_kv` must be <= 32768 (`kTopkMaxCells`): the selection runs in ONE block, which is what makes the
-/// ascending tie rule deterministic without a second pass over global memory.  Phase 3 replaces this with a
-/// radix select and Phase 7 raises the cap; until then a longer context is refused loudly.
+/// ascending tie rule deterministic without a second pass over global memory; a longer context is refused
+/// loudly.  The layers do not select here: they use `qsa_block_topk` (qsa_select.hpp), a radix select over
+/// the blocks at any context.  This form stays as the parity tests' reference selection.
 inline constexpr int64_t kTopkMaxCells = 32768;
 
 void topk_512(const float* cell_scores, int64_t n_kv, const QsaShapes& s, int64_t cap, int32_t* ids, void* stream);
@@ -311,8 +308,8 @@ void topk_512(const float* cell_scores, int64_t n_kv, const QsaShapes& s, int64_
 /// - with 24 and 2 the two give [0 x12, 1 x12] and [0,1,0,1,...], and both produce a well-formed result.
 ///
 /// `attn` is (n_head, head_dim) f32 and NOT yet gated; `weights`, when non-null, is (n_head, n_ids) f32, which
-/// is what `docs/capture-format.md`'s `L{n}.qsa_scores` records.  Produced here rather than recomputed by the
-/// caller so the capture cannot drift from the attention it claims to describe.  An EMPTY `ids` is legal and
+/// is the attention's own weights.  Produced here rather than recomputed by the caller so a record of them
+/// cannot drift from the attention it claims to describe.  An EMPTY `ids` is legal and
 /// gives a zero `attn` (no selected cell has no softmax to take).
 void qsa_attend(const float* q, const uint16_t* k_scratch, const uint16_t* v_scratch, int64_t n_ids, const QsaShapes& s,
                 float* attn, float* weights, void* stream);
@@ -323,9 +320,9 @@ void qsa_attend(const float* q, const uint16_t* k_scratch, const uint16_t* v_scr
 ///   gate    = q_full[h][head_dim + d]  - the SECOND half of each head's 2*head_dim block
 ///   out     (n_head, head_dim) fp16
 ///
-/// The split is NOT element-interleaved (`ref/qsa.py` PROPERTY 10 pins that: `q = per_head[:, :head_dim]`,
-/// `gate = per_head[:, head_dim:]`), and the rounding happens AFTER the multiply so there is one rounding
-/// rather than two.  SIGMOID, not SiLU: this artifact's QSA gate is a sigmoid.
+/// The split is NOT element-interleaved (`q = per_head[:, :head_dim]`, `gate = per_head[:, head_dim:]`), and the
+/// rounding happens AFTER the multiply so there is one rounding rather than two.  SIGMOID, not SiLU: this artifact's
+/// QSA gate is a sigmoid.
 void qsa_gate_apply(const float* attn, const float* q_full, const QsaShapes& s, uint16_t* out, void* stream);
 
 // ================= THE CAPTURABLE ENTRY POINTS =================

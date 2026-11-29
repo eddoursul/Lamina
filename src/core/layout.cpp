@@ -73,7 +73,7 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std:
         {"attn_v.weight", g.n_embd, g.n_head_kv * g.head_dim, true, false},
         {"attn_output.weight", g.n_head * g.head_dim, g.n_embd, true, false},
         // THE INDEXER.  `q_proj` is the QUERY count and `k_proj` is the KEY width, and they are different
-        // numbers - conflating them is what made the planner's indexer term 4x too big in round 194.
+        // numbers - conflating them once made the planner's indexer term 4x too big.
         {"indexer.q_proj.weight", g.n_embd, g.idx_q_heads * g.idx_key_dim, true, false},
         {"indexer.k_proj.weight", g.n_embd, g.idx_key_dim, true, false},
     };
@@ -152,7 +152,7 @@ bool check_all(const WeightTable& table, const ModelGeometry& g, std::string& er
             ++n_gdn;
         }
     }
-    // The split is derived twice over in `docs/semantics.md` - the interval and an explicit ratio array -
+    // The GGUF metadata gives the split twice over - the interval and an explicit ratio array -
     // and both give 36 GDN and 12 QSA.  Counting them here is the check that the LAYER TYPE PREDICATE and
     // the pack agree, which no per-tensor shape check can see.
     if (n_qsa != g.n_qsa_layers() || n_gdn != g.n_gdn_layers()) {

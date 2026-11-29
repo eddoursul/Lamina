@@ -1,4 +1,4 @@
-// src/kernels/ngram.cpp - P2.S4: the PLE n-gram hash and the table read (IQ4_NL, Q5_1, Q8_0 or BF16).
+// src/kernels/ngram.cpp - the PLE n-gram hash and the table read (IQ4_NL, Q5_1, Q8_0 or BF16).
 //
 // See include/lamina/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
 #include "lamina/kernels/ngram.hpp"
@@ -118,7 +118,7 @@ struct PleTable::Impl {
     int type = 20;   // a type ple_row_bytes takes
     uint32_t row_bytes = PLE_ROW_BYTES_IQ4_NL;
     mutable uint64_t bytes_read = 0;
-    // Direct mode (plan v0.3 P2): the mapping above is released after the header parse and every row comes
+    // Direct mode: the mapping above is released after the header parse and every row comes
     // from an unbuffered SSD read into `raw`.
     PleIo mode = PleIo::Mmap;
     lamina::ngram::PleReader reader;
@@ -537,7 +537,7 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     }
     // ================================ SIXTEEN SERIAL PAGE FAULTS, MEASURED ================================
     //
-    // **THIS COST 2.10-2.61 ms PER TOKEN AND HAD NEVER BEEN IN THE PLAN'S BUDGET AT ALL.**  The round-309
+    // **THIS COST 2.10-2.61 ms PER TOKEN AND HAD NEVER BEEN IN ANY BUDGET AT ALL.**  The
     // `token host phases` line put it second behind the layer loop among avoidable terms, and the arithmetic
     // says why: the table is 320,001,536 rows of `PLE_ROW_BYTES_IQ4_NL` = 90 B in a 26.8 GB mapping, so the sixteen
     // rows a token needs are 1,440 B - **0.5 MB/s**.  That is not bandwidth, it is latency: sixteen reads into

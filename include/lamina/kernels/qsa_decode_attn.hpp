@@ -39,7 +39,7 @@ struct QsaAttnPools {
 /// Scratch floats a query with `cap` selected cells needs: its splits' partial sums, maxima and sums.
 uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s);
 
-/// Plan v0.3 P5: `n_q` queries at once, each with its own selection: q [n_q, n_head, 256], ids [n_q, cap], steps
+/// `n_q` queries at once, each with its own selection: q [n_q, n_head, 256], ids [n_q, cap], steps
 /// [n_q, kStepCount], attn [n_q, n_head, 256]; scratch is `n_q` times the single-query size.  With `gate` (the
 /// query projection's rows [n_q, n_head, 2 * 256]: a head's queries, then its gate logits), attn is the gated output,
 /// bitwise native_qsa_gate_apply's.

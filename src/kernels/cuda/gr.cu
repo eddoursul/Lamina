@@ -1,4 +1,4 @@
-// src/kernels/cuda/gr.cu - P2.S2: the gated residual / hyper-connection, `gr_read` and `gr_write`.
+// src/kernels/cuda/gr.cu - the gated residual / hyper-connection, `gr_read` and `gr_write`.
 //
 // See include/lamina/kernels/gr.hpp for the semantics, for why the weights are bf16, and for the history of
 // this kernel's 134x-off-the-floor first version.  The short form: it was launched `<<<1, 256>>>` so that
@@ -18,8 +18,8 @@
 // transposed copies and takes both matrices exactly as the manifest stores them.
 //
 // Layouts are the MANIFEST's: `hc_attn_down.weight` is [10240, 320] with ne0 = hc*n_embd fast, so it holds
-// `w_down[k][i]` with i contiguous - `ref/gr.py`'s (hc_lr, hc*n_embd) row-major.  `hc_attn_up.weight` is
-// [320, 10240] so it holds `w_up[i][k]` with k contiguous - `ref/gr.py`'s (hc*n_embd, hc_lr) row-major.  Both
+// `w_down[k][i]` with i contiguous - (hc_lr, hc*n_embd) row-major.  `hc_attn_up.weight` is
+// [320, 10240] so it holds `w_up[i][k]` with k contiguous - (hc*n_embd, hc_lr) row-major.  Both
 // index with no permutation at all.
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
@@ -56,11 +56,12 @@ __device__ __forceinline__ float activation_f32(uint16_t x) { return bf16_bits_t
 __device__ __forceinline__ void store_activation(float* dst, int i, float x) { dst[i] = x; }
 __device__ __forceinline__ void store_activation(uint16_t* dst, int i, float x) { dst[i] = f32_to_bf16_bits(x); }
 
-/// silu and sigmoid exactly as `ref/gr.py` writes them - in FLOAT, not double.
+/// silu and sigmoid in FLOAT, not double.
 ///
-/// This is the opposite of `shared_expert.cu`, which uses double, and the difference is not stylistic:
-/// `ref/gr.py`'s arrays are float32, so `x / (1.0 + np.exp(-x))` evaluates in float32 under NEP 50, while
-/// `ref/moe.py` works in float64.  Matching the reference's PRECISION is part of transcribing it.
+/// This is the opposite of `shared_expert.cu`, which uses double, and the difference is not stylistic: the
+/// transcription this was checked against computed the gated residual in float32 (`x / (1.0 + np.exp(-x))`
+/// on float32 arrays, under NEP 50) and the MoE in float64.  Matching the reference's PRECISION is part of
+/// transcribing it.
 __device__ __forceinline__ float silu_f(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
 
@@ -69,8 +70,8 @@ __device__ __forceinline__ float warp_sumf(float v) {
     return __shfl_sync(0xFFFFFFFFu, v, 0);
 }
 
-/// The FP32 block-wide sum, for the reason the review's G5 states: this is a GeForce part and FP64 runs at a
-/// small fraction of FP32, so a `double` reduction turns a bandwidth kernel into a latency kernel.
+/// The FP32 block-wide sum, because this is a GeForce part and FP64 runs at a small fraction of FP32, so a `double`
+/// reduction turns a bandwidth kernel into a latency kernel.
 ///
 /// The scratch is taken as `double*` and reinterpreted as `float*` rather than changing the callers' shared
 /// arrays, because `double scratch[8]` is 64 bytes and so is at least as large as the `float[8]` this needs -
@@ -101,7 +102,7 @@ __device__ float block_sumf(float v, double* scratch_raw) {
 /// A per-thread accumulator is only a sum when the block is narrower than the row, which is why this is a
 /// block reduction: with `n_embd` equal to the thread count every thread would hold exactly one element and
 /// normalise by its own square.  That mistake is silent - it produces a plausible vector of the right shape -
-/// and it is what `gr_parity`'s `mixed vs reference` caught at 2.0e+01 in round 196.
+/// and it is what `gr_parity`'s `mixed vs reference` caught at 2.0e+01.
 template <bool FP32_ACT>
 __global__ void gr_norm_kernel(const float* __restrict__ R, const float* __restrict__ w_norm, float eps, int n_embd,
                                float* __restrict__ xn, uint16_t* __restrict__ xq) {
@@ -114,8 +115,8 @@ __global__ void gr_norm_kernel(const float* __restrict__ R, const float* __restr
     // FP32, for the same reason as `gr_down_kernel` and `gr_inject_kernel`: this is a GeForce part, FP64 runs
     // at a small fraction of FP32, and the sum of squares is a pure reduction.  It was the last `double` on the
     // `gr_read` path.  `gr_norm` is only 0.80 ms/token, so this is hygiene rather than a headline - but it is
-    // 12 of the FP64 sites the review's G5 counted in this file, and the rule it states ("no FP64 on any decode
-    // or prefill path") is worth being able to check mechanically rather than case by case.
+    // 12 of the FP64 sites this file had, and the rule ("no FP64 on any decode or prefill path") is worth being
+    // able to check mechanically rather than case by case.
     float ss = 0.0f;
     for (int d = threadIdx.x; d < n_embd; d += blockDim.x) {
         const float v = Rc[d];
@@ -157,14 +158,14 @@ __global__ void gr_down_kernel(const Activation* __restrict__ xq, const uint16_t
     //
     // This accumulated in `double`.  GeForce Blackwell executes FP64 at a small fraction of FP32 - 1/64 on
     // recent parts - so a 320-step dependent FP64 chain per lane turned a memory-bound reduction into a
-    // latency-bound one.  The `nsys` per-kernel table (round 2) measured it at **5.07 ms/token, 15.3% of all
+    // latency-bound one.  The `nsys` per-kernel table measured it at **5.07 ms/token, 15.3% of all
     // GPU time**, against `gr_gate_kernel`'s 1.23 ms - which REFUTES the comment that used to sit here, that
     // "gr_read's ~93 us is mostly the gate kernel at its own memory rate".  It was not: down + inject were
     // 8.77 of gr_read's 10.8 ms, and the gate was 1.23.
     //
-    // The justification for `double` was matching `ref/gr.py`'s float64 transcription.  **The ground truth is
+    // The justification for `double` was matching a float64 transcription.  **The ground truth is
     // llama.cpp, and llama.cpp accumulates in FP32** - so this does not move away from the oracle, it moves
-    // toward it, and the review's G1 lists it first.
+    // toward it.
     //
     // Four independent accumulators were tried here BEFORE, against the FP64 version, and measured no change
     // (39.86 vs 39.80 ms/token) - because FP64 throughput was the limit, not the dependency chain.  With FP32
@@ -173,7 +174,7 @@ __global__ void gr_down_kernel(const Activation* __restrict__ xq, const uint16_t
     // **THE OCCUPANCY CONCLUSION ABOVE IS STALE, AND THIS IS THE RETEST IT ASKED FOR.**
     //
     // "Fixing it does not pay" was measured against the FP64 version, where FP64 THROUGHPUT was the limit and
-    // more parallelism could not help.  The kernel is FP32 now (round 282: 5.07 -> 2.38 ms/token) and the limit
+    // more parallelism could not help.  The kernel is FP32 now (5.07 -> 2.38 ms/token) and the limit
     // moved to memory - which is the regime where occupancy does pay, because at 6.7 warps/SM there are not
     // enough bytes in flight to cover DRAM latency.  The old result is not wrong; it is about a different kernel.
     //
@@ -191,9 +192,9 @@ __global__ void gr_down_kernel(const Activation* __restrict__ xq, const uint16_t
     if (warp == 0) {
         float t = (lane < nw) ? part[lane] : 0.0f;
         t = warp_sumf(t);
-        // NOTE: the reduction order differs from the one-warp version, so this is a NUMERICS CHANGE.  C1 is the
-        // gate that judges it - not this comment, and not `gr_parity`, which compares against the reference on
-        // a fixture that a changed summation order can still pass.
+        // NOTE: the reduction order differs from the one-warp version, so this is a NUMERICS CHANGE.  Agreement
+        // with llama.cpp's logits judges it - not this comment, and not `gr_parity`, which compares against the
+        // reference on a fixture that a changed summation order can still pass.
         if (lane == 0) store_activation(lq, k, silu_f(t / (float) hc));
     }
 }
@@ -278,7 +279,7 @@ size_t gr_workspace_init(const GrShapes& s, void* base, GrWorkspace& out) {
     // What that looked like is worth recording: `inject` came out ~20% wrong, and rewriting its reduction
     // from block-wide to warp-wide produced BYTE-IDENTICAL wrong answers.  Two different reductions agreeing
     // exactly is not a coincidence to investigate - it means the reduction is not where the bug is, and the
-    // inputs are.  Chasing the reduction instead cost most of a round.
+    // inputs are.  Chasing the reduction instead cost a long detour.
     const size_t sz[5] = {
         hc_dim * sizeof(float),                // 0: xn
         hc_dim * sizeof(uint16_t),             // 1: xq

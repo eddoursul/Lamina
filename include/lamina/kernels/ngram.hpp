@@ -1,4 +1,4 @@
-// include/lamina/kernels/ngram.hpp - P2.S4: the PLE n-gram hash and the per-layer token table.
+// include/lamina/kernels/ngram.hpp - the PLE n-gram hash and the per-layer token table.
 //
 // Two halves that share nothing but the row indices they exchange:
 //
@@ -68,11 +68,10 @@ inline constexpr int ple_row_bytes(int type) {
 ///     head_vocab_sizes  = [20000003, 20000023, ...]          16 entries, NOT an arithmetic sequence
 ///     head_offsets      = [0, 20000003, 40000026, ...]       the running sum of head_vocab_sizes
 ///
-/// `ref/ngram.py::selftest` calls its own copies "synthetic but STRUCTURALLY REAL"; they are in fact
-/// `20000003 + 10*i` for the vocab sizes, which the artifact's are not (20000003, 20000023, 20000033 - the
-/// differences are 20, 10, ...).  A selftest is free to use whatever constants it likes, but a PARITY test
-/// against the artifact must use these, and the difference is recorded because it is exactly the kind of
-/// thing that gets copied from the reference into an engine.
+/// The vocab sizes are NOT `20000003 + 10*i` (20000003, 20000023, 20000033 - the differences are 20, 10, ...),
+/// which is what a "synthetic but structurally real" copy may use.  A selftest is free to use whatever
+/// constants it likes, but a PARITY test against the artifact must use these, and the difference is recorded
+/// because it is exactly the kind of thing that gets copied from a reference into an engine.
 struct PleConsts {
     uint64_t mult[NGRAM_SIZE];
     uint64_t vocab[PLE_N_HEADS];
@@ -106,7 +105,7 @@ void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const 
 /// a perfectly plausible embedding of the wrong 160 values.
 void ple_dequant_row(int type, const uint8_t* row, float* out160);
 
-/// How the table's rows are read (plan v0.3 P2). `Direct` is the default: unbuffered 4 KiB reads from the SSD,
+/// How the table's rows are read. `Direct` is the default: unbuffered 4 KiB reads from the SSD,
 /// so the table never occupies RAM or the OS file cache. `Mmap` is the earlier memory-mapped path, kept as the
 /// A/B arm; it returns the same bytes. `Ram`: Direct until `start_ram_load` has read the whole table into RAM
 /// (unbuffered, so the file cache holds no second copy), then from RAM: a 16K-token prompt chunk's 262K random
@@ -142,11 +141,11 @@ public:
     /// Open with an explicit I/O mode. The two-argument `open` below is the default (Direct).
     bool open(const std::string& gguf_path, std::string& err, const PleIoOptions& io);
 
-    /// The split the plan asks for: `issue` as soon as the token id is known, `collect` just before layer 1
+    /// The read in two halves: `issue` as soon as the token id is known, `collect` just before layer 1
     /// needs the rows. `gather` is `issue` followed by `collect`. In Mmap mode `issue` only prefetches.
     bool issue(const uint32_t* rows16);
     bool collect(float* out2560, std::string& err);
-    /// Plan v0.3 P5: the rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (2560 floats per token),
+    /// The rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (2560 floats per token),
     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not
     /// while a single-token `issue` is pending.  The mapped mode gathers row by row.
     bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
@@ -188,7 +187,7 @@ public:
     /// One row -> 160 floats, for diagnostics and for the parity test's oracle comparison.
     void read_row(uint32_t row, float* out160) const;
 
-    /// Bytes actually touched since `open`, for the "how often is it not ready" measurement P2.S4 asks for.
+    /// Bytes actually touched since `open`, for measuring how often the rows are not ready.
     uint64_t bytes_read() const;
 
     /// One line of reader statistics (Direct mode), e.g. for --stats. Empty in Mmap mode.
@@ -208,15 +207,14 @@ private:
 // because the sixteen pages are taken one at a time. `PrefetchVirtualMemory` issues them in one call.
 
 // ---- NOTE ON `madvise(MADV_RANDOM)` ------------------------------------------------------------------
-// P2.S4 asks for `madvise(MADV_RANDOM)` on the mapping, and on Linux that is exactly right: a token gathers
-// 16 rows scattered over 28.8 GB, so read-ahead is pure waste and would evict useful pages.
-//
-// THERE IS NO LINUX, SO THERE IS NO MADV_RANDOM HERE.  Windows has no equivalent of the advice - the closest
-// is `FILE_FLAG_RANDOM_ACCESS` at CreateFile time, which suppresses the cache-manager's read-ahead for the
-// whole handle, and `PrefetchVirtualMemory` for the positive case.  `GgufFile` opens with neither, so this
-// build gets the DEFAULT sequential read-ahead on a random access pattern.  Saying so is the point: a
-// comment claiming MADV_RANDOM here would be a comment about code that does not run.  On Linux the advice
-// belongs in `GgufFile::open`, which this module does not own.
+// A token gathers 16 rows scattered over 28.8 GB, so read-ahead on a mapping is pure waste and would evict
+// useful pages: `madvise(MADV_RANDOM)` on Linux, and on Windows, which has no equivalent of the advice,
+// `FILE_FLAG_RANDOM_ACCESS` at CreateFile time (it suppresses the cache-manager's read-ahead for the whole
+// handle; `PrefetchVirtualMemory` is the positive case).  Only `PleIo::Mmap`, the A/B arm, reads through the
+// mapping - Direct (the default) and Ram read unbuffered (FILE_FLAG_NO_BUFFERING, O_DIRECT) - and `GgufFile`
+// maps with neither, so that arm gets the DEFAULT sequential read-ahead on a random access pattern.  Saying so
+// is the point: a comment claiming MADV_RANDOM here would be a comment about code that does not run.  The
+// advice belongs in `GgufFile::open`, which this module does not own.
 // ------------------------------------------------------------------------------------------------------
 
 }   // namespace lamina::kernels

@@ -1,7 +1,7 @@
 // src/qwen35/q36_engine.cu - lamina-q36: the engine path for Qwen3.6-35B-A3B (GGUF architecture qwen35moe) and
-// Qwen3.8-27B (qwen35: the same layers with a dense FFN in place of the experts),
-// NEW-MODELS-PLAN.md T1.  A driver of its own beside Flash-Next's (generate/verify/prefill stay untouched, so the
-// Flash-Next identity gate cannot move), built from Lamina's kernels:
+// Qwen3.8-27B (qwen35: the same layers with a dense FFN in place of the experts).  A driver of its own beside
+// Flash-Next's (generate/verify/prefill stay untouched, so Flash-Next's outputs cannot move), built from Lamina's
+// kernels:
 //
 //   * weights straight from the GGUF: dense Q8_0 / K-quant matrices in their blocks (native MMVQ), the 1-D tensors and
 //     the F32 projections (ssm_alpha/beta, the router, the shared-expert gate) as f32, the routed experts repacked at

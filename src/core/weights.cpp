@@ -32,7 +32,7 @@ struct IndexRow {
     uint64_t codes_bytes = 0, scales_bytes = 0, offset_bytes = 0;
     int scales_fp16 = 0;
     int act_kind = 0;
-    bool raw16 = false;   ///< plan v0.3 P6: already 16-bit in the file (kinds 4/5)
+    bool raw16 = false;   ///< already 16-bit in the file (kinds 4/5)
 };
 
 /// How a segment's bytes must be transformed on the way from the pack to the arena.
@@ -156,7 +156,7 @@ bool WeightTable::load(const PackContents& pack, void* arena_base, uint64_t aren
             return false;
         }
         r.name = name;
-        // plan v0.3 P6: the pack keeps 16-bit floats as they are in the GGUF: index kinds 4 (BF16) and 5 (F16) are
+        // the pack keeps 16-bit floats as they are in the GGUF: index kinds 4 (BF16) and 5 (F16) are
         // copied and take the engine forms of kinds 1 and 3
         if (kind == 4 || kind == 5) {
             r.raw16 = true;
@@ -170,7 +170,7 @@ bool WeightTable::load(const PackContents& pack, void* arena_base, uint64_t aren
         err = "index.txt has no header or no rows";
         return false;
     }
-    // Plan v0.3 P1: a skip set compacts the arena.  Kept rows are re-placed in index order at the index's
+    // A skip set compacts the arena.  Kept rows are re-placed in index order at the index's
     // alignment; skipped rows keep their metadata and get no bytes.
     std::vector<bool> skipped(rows.size(), false);
     if (skip != nullptr) {
@@ -249,7 +249,7 @@ bool WeightTable::load(const PackContents& pack, void* arena_base, uint64_t aren
             continue;
         }
         if (r.code_bits != 0 && r.dst_bytes == 0) {
-            // plan v0.3 P6: a native pack's row that carries a shape only - the GGUF form must serve it
+            // a native pack's row that carries a shape only - the GGUF form must serve it
             err = r.name + ": this pack holds the tensor only in its GGUF form (run with --native SHARD1)";
             cudaFreeHost(stage_in);
             cudaFreeHost(stage_out);

@@ -1,4 +1,4 @@
-// include/lamina/plan/plan.hpp - P1.S9 census + memory planner.
+// include/lamina/plan/plan.hpp - census + memory planner.
 //
 // This is the component that makes one binary adapt to the GPU it is running on.  The engine has 33.97 GB of
 // expert weights (has to live in DRAM and be streamed) and a fixed VRAM budget that has to hold the dense
@@ -6,8 +6,8 @@
 // Every one of those competes, so the plan is an arithmetic result rather than a configuration choice, and
 // it must REFUSE rather than silently overcommit.
 //
-// DERIVATION POLICY.  `phases/00-README.md` §2 gives three rows of expected values but no formula, so the
-// arithmetic here is derived from the model's geometry and the table is used as a CHECK.  Where the two
+// DERIVATION POLICY.  The sizing table this was built against gives three rows of expected values but no
+// formula, so the arithmetic here is derived from the model's geometry and the table is used as a CHECK.  Where the two
 // disagree the geometry wins and the disagreement is reported - a table transcribed by hand is not a
 // specification, and fitting formulas to it would hide exactly the errors this is supposed to catch.
 #pragma once
@@ -36,17 +36,17 @@ struct Geometry {
     /// its own note that the fp32 store is "50 MiB at 32K" (12 layers x 8192 blocks x 128 x 4 B = 48 MiB).
     ///
     ///   original      indexer_heads(1) * head_dim(256) / 4  = 64 B/token/layer   2x too big
-    ///   round 194     indexer_heads(4) * key_dim(128) / 4   = 128 B/token/layer  4x too big
+    ///   second try    indexer_heads(4) * key_dim(128) / 4   = 128 B/token/layer  4x too big
     ///   correct       key_heads(1)     * key_dim(128) / 4   =  32 B/token/layer
     ///
-    /// Round 194 "fixed" this by reading `indexer.head_count = 4` out of the metadata and multiplying by it -
+    /// The second try "fixed" this by reading `indexer.head_count = 4` out of the metadata and multiplying by it -
     /// right about the metadata, wrong about what was being counted.  **A head count in the metadata does not
     /// say WHICH tensor it counts.**
     int indexer_q_heads = 4;     // query heads: they multiply the SCORES, and cost no cache at all
     int indexer_key_heads = 1;   // k_proj is [n_embd, 128]: ONE shared key head
     int indexer_key_dim = 128;   // the key width, and the width of the thing that IS cached
 
-    /// GDN geometry.  `docs/semantics.md`: `ssm.state_size = 128`, `ssm.time_step_rank = 48` (the v heads),
+    /// GDN geometry, from the GGUF metadata: `ssm.state_size = 128`, `ssm.time_step_rank = 48` (the v heads),
     /// `ssm.conv_kernel = 4`, and `n_embd_r() = (d_conv-1) * (ssm_d_inner + 2*n_group*d_state) = 3 * 10240`.
     int ssm_state_size = 128;
     int ssm_v_heads = 48;
@@ -60,7 +60,7 @@ struct Geometry {
 
 // ---- byte costs ------------------------------------------------------------
 struct Costs {
-    uint64_t expert_blob = 1382400;   // one expert's gate_up+down, codes and scales (architecture §3.2)
+    uint64_t expert_blob = 1382400;   // one expert's gate_up+down, codes and scales
     uint64_t dense_bytes = 0;         // from the manifest: every non-expert tensor, canonical form
     uint64_t embd_bytes = 0;          // token embedding
     uint64_t mtp_bytes = 0;           // multi-token-prediction head, when present
@@ -70,7 +70,7 @@ struct Costs {
 
 // GDN recurrence + conv history, bytes per sequence.  DERIVED, for the same reason everything else here is.
 //
-// This term was MISSING from the plan until round 198: `Costs::state_bytes` exists and `--state` exists, but
+// This term was once MISSING from the planner: `Costs::state_bytes` exists and `--state` exists, but
 // nothing passed it, so the planner was fed zero and quietly planned without it.  36 GDN layers of fp32 state
 // is **117.7 MB, or 85 expert cache slots** - not a rounding error.
 //
@@ -119,7 +119,7 @@ struct DoesNotClose : std::runtime_error {
 };
 
 // The VRAM budget that the KV cache and the expert cache share.  This is the one number taken from
-// `00-README.md` §2 rather than derived: the table's three rows all leave `KV + cache` constant, and that
+// the sizing table rather than derived: the table's three rows all leave `KV + cache` constant, and that
 // constant is what the planner is dividing.  Expressed in bytes, decimal, matching how the table rounds.
 inline uint64_t vram_pool_bytes() { return 5943000000ull; }
 

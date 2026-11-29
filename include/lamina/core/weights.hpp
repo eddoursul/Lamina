@@ -5,14 +5,14 @@
 //
 //   * SHRINKING.  A tensor whose source type is BF16 is stored in the pack promoted to 32 bits, because that is
 //     lossless and it keeps the canonical decoder simple, but a running engine re-rounds it to 16 - which costs
-//     nothing at all, because the value CAME from 16 bits.  Per `tools/pack_budget.py` that saving is the
-//     difference between the dense weights fitting in VRAM beside the expert cache and not fitting at all.
+//     nothing at all, because the value CAME from 16 bits.  That saving is the difference
+//     between the dense weights fitting in VRAM beside the expert cache and not fitting at all.
 //
 //   * GROWING.  90 of the 303 quantized tensors carry fp16 SCALES in the pack (all 58 Q2_0 expert tensors, plus
 //     Q4_0, Q5_0, Q8_0 and IQ4_NL) because that is what the source block holds.  Every kernel here takes
 //     `const float* scales`, and fp16 is a subset of f32, so this loader WIDENS them - exactly, changing no
-//     value - for 11,407,360 B.  See `docs/pack-format.md` Â§2.4; assuming 4 bytes per scale instead of reading
-//     `scales_fp16` is what made the plane arithmetic disagree with the pack for a whole round.
+//     value - for 11,407,360 B.  Assuming 4 bytes per scale instead of reading `scales_fp16` once made the
+//     plane arithmetic disagree with the pack.
 //
 //     pack      5.305 GiB dense + 0.444 GiB embd
 //     engine    4.067 GiB dense + 0.444 GiB embd + 10.88 MiB widened scales = 4.522 GiB
@@ -90,7 +90,8 @@ struct WeightRef {
 
     /// WHICH ACTIVATION THIS WEIGHT WANTS - 0 for Q8_0, 1 for Q8_K.  Decided by the pack from
     /// source_type and carried here, because **the S-form CANNOT express it**: Q5_0 and Q5_K are both 8-bit
-    /// with bias -16, and IQ4_NL and IQ4_XS differ in nothing the S-form holds.  docs/activation-contract.md.
+    /// with bias -16, and IQ4_NL and IQ4_XS differ in nothing the S-form holds.  The rule is ggml's
+    /// `vec_dot_type` of each source type.
     int act_kind = 0;
     bool wants_q8k() const { return act_kind == 1; }
 
@@ -105,7 +106,7 @@ struct WeightRef {
     /// verify window's read; every other path keeps the pack's BF16 `data`.
     const int8_t* hc_codes = nullptr;
     const uint16_t* hc_scales = nullptr;
-    /// Plan v0.3 P1: false when the loader SKIPPED this tensor's canonical bytes because another form serves it
+    /// False when the loader SKIPPED this tensor's canonical bytes because another form serves it
     /// (native GGUF projections, the native head).  The metadata above stays valid; `data` is null.
     bool resident = true;
 };

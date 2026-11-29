@@ -1,14 +1,13 @@
-// src/kernels/cuda/quantize_act.cu - P2.S2: quantize an activation the way ggml converts src1.
+// src/kernels/cuda/quantize_act.cu - quantize an activation the way ggml converts src1.
 //
-// WHY THIS EXISTS AT ALL.  `ggml_mul_mat` converts the ACTIVATION (src1) to the weight's `vec_dot_type`
-// before the dot product - the rule established over rounds 119-136 and written into `ref/quant.py` as
-// `apply_src1`.  The CPU expert path already honours it (`bench/micro/cpu_s2.cpp` quantizes to int8 and uses
-// `vpdpbusd`), and its P0.T2 parity passes at 1.461e-06.  The GPU kernels added in rounds 166-177 take FP16
-// activations instead.  **Left that way, the two paths would compute different numbers for different experts
-// of the SAME token** - not a tolerance question, an inconsistency inside one forward pass.
+// WHY THIS EXISTS AT ALL.  `ggml_mul_mat` converts the ACTIVATION (src1) to the weight's `vec_dot_type` before the dot
+// product.  The CPU expert path already honours it (cpu/expert.cpp quantizes to int8 and uses `vpdpbusd`; its parity
+// passes at 1.461e-06).  The first GPU kernels took FP16 activations instead.  **Left that way, the two paths would
+// compute different numbers for different experts of the SAME token** - not a tolerance question, an inconsistency
+// inside one forward pass.
 //
 // Q2_0 IS THE CASE THAT MATTERS: the routed experts are all Q2_0, `Q2_0 -> Q8_0`, and that is 31.64 GiB of the
-// 38 GiB pack.  Q8_K (for the K-quants and IQ4_XS) is the other half of the table and is not here yet.
+// 38 GiB pack.  Q8_K (for the K-quants and IQ4_XS) is the other half of the table (`quantize_q8_K` below).
 //
 // THE THREE SUBTLETIES, each of which was paid for once already and is transcribed rather than recalled:
 //
@@ -37,7 +36,7 @@ constexpr int QK8_0 = 32;
 
 // THE fp16 CONVERSION LIVES IN `lamina/kernels/f16_bits.hpp`, and this file used to carry its own copy.
 //
-// Round 198 found the private copy wrong in a way no fixture here could see: it tested `if (exp >= 31)` to
+// The private copy was wrong in a way no fixture here could see: it tested `if (exp >= 31)` to
 // detect an out-of-range exponent, which conflates an f32 INF/NAN (raw exponent 255) with a FINITE value too
 // large for fp16.  Every finite overflow - 1e30, 65536, 1e45 - came back as a NaN instead of saturating to
 // inf, and this file's fixture is O(1) throughout, so it passed.  A numpy-generated oracle caught it on its
@@ -74,12 +73,11 @@ __global__ void quantize_q8_0_kernel(const float* __restrict__ x, uint8_t* __res
     }
 }
 
-/// **THE HIT PATH'S QUANTIZER, AND IT EXISTS TO REPRODUCE `act_quant_q8_1` EXACTLY (R4.2h, round 331).**
+/// **THE HIT PATH'S QUANTIZER, AND IT EXISTS TO REPRODUCE `act_quant_q8_1` EXACTLY.**
 ///
 /// The engine computes every routed expert twice.  MISSES go through `cpu/expert.cpp:138 act_quant_q8_1`
 /// into the VNNI kernel; HITS went through `quantize_q8_0` above.  **Those are not the same quantization**,
-/// and round 330 measured the difference with both real implementations linked
-/// (`bench/micro/act_quant_parity.cu`):
+/// and the difference, measured with both real implementations linked, is:
 ///
 ///     int8 activations differing : 0 of 2560                       <- this rule's ties are measure-zero
 ///     chunks whose SCALE differs : 80 of 80, max rel 4.761e-04     <- 2^-11: fp32 vs the block's fp16
@@ -91,10 +89,10 @@ __global__ void quantize_q8_0_kernel(const float* __restrict__ x, uint8_t* __res
 ///
 /// It also adopts the CPU's ROUNDING RULE - multiply by the reciprocal, round half AWAY FROM ZERO - rather
 /// than this file's `rint`.  That is deliberate and it is the opposite of the direction the comment above
-/// argues for.  `quantize_q8_0` was tuned to match **ggml's Q8_0 bytes**, which is right for the pack and for
-/// `moe_hit_parity`.  This function's job is different: it must match **this engine's own CPU reference**,
+/// argues for.  `quantize_q8_0` was tuned to match **ggml's Q8_0 bytes**, which is right for the pack.  This
+/// function's job is different: it must match **this engine's own CPU reference**,
 /// because a hit and a miss for the same expert on the same layer have to produce the same number.  The CPU
-/// path is the reference - C1 passes on it - so the hit path is brought to it, not the reverse.
+/// path is the reference - it agrees with llama.cpp's logits - so the hit path is brought to it, not the reverse.
 // A warp a block, lane i on value i: the block's |max| is a max over the same values (0 for none above it, as the
 // serial scan from 0 through fmaxf), so every byte is the per-thread loop's.
 __global__ void quantize_q8_0_scaled_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,

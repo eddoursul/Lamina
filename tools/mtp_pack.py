@@ -1,4 +1,4 @@
-"""tools/mtp_pack.py - plan v0.3 P6 prep: the MTP draft block as a Lamina GGUF, from the BF16 tensors.
+"""tools/mtp_pack.py - the MTP draft block as a Lamina GGUF, from the BF16 tensors.
 
 llama.cpp's qwen4exp converter drops the MTP head (`supports_mtp_export = False`), and the flyweight MTP GGUF is
 no longer on this PC, so Lamina packs its own from the 31 `mtp.*` tensors fetched by tools/mtp_fetch.py:
@@ -18,8 +18,8 @@ Layout: dense tensors (attention, indexer, hyper-connections, shared expert, rou
     iq4_nl and q8_0 run through the main model's native expert kernels.  tools/mtp_rt.py writes the engine's file
     of the layer from this one.
 
-This is round-to-nearest, not GSQ: the plan picks the expert format by MEASURED draft acceptance (P0.3/P6), not
-by this file's reconstruction error, which is reported per tensor only as a sanity check. No model runs here.
+This is round-to-nearest, not GSQ: the expert format is chosen by MEASURED draft acceptance, not by this
+file's reconstruction error, which is reported per tensor only as a sanity check. No model runs here.
 """
 from __future__ import annotations
 

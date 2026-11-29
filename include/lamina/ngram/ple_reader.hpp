@@ -1,4 +1,4 @@
-// include/lamina/ngram/ple_reader.hpp - plan v0.3 P2: the n-gram table read straight from the SSD.
+// include/lamina/ngram/ple_reader.hpp - the n-gram table read straight from the SSD.
 //
 // The table is 320,001,536 rows of 90 bytes (IQ4_NL, 26.8 GiB), 120 (Q5_1), 170 (Q8_0) or 320 (BF16) and is never
 // held in RAM: every row comes from an unbuffered 4 KiB read (platform::DirectFile). A token needs 16 rows on 16
@@ -81,7 +81,7 @@ public:
     /// default). A keep-alive read that fails turns it off.
     void set_keepalive(double period_ms, double window_s);
 
-    /// Fault injection for tests and for the plan's P2 exit check: every read completes no earlier than
+    /// Fault injection for tests: every read completes no earlier than
     /// `delay_us` after it was issued. 0 disables.
     void set_injected_delay_us(double delay_us);
     /// Fault injection for tests: the next `n` row reads complete as failed.

@@ -1,4 +1,4 @@
-// include/lamina/core/verify.hpp - plan v0.3 P6: the speculative VERIFY window.
+// include/lamina/core/verify.hpp - the speculative VERIFY window.
 //
 // T tokens at consecutive positions p0 .. p0+T-1 - the last accepted token and T-1 drafts - go through all 48
 // layers in ONE captured graph, and the head's argmax is produced for every one of them.  Token t's argmax is
@@ -141,10 +141,10 @@ public:
     /// Where the pool publishes each layer's PCIe share of the misses; give it to the dispatch
     /// (`ExpertDispatch::plan`) before the first `run`.
     GpuPlanSink* plan_sink() { return &sink_; }
-    /// Plan v0.3 P6: split the window into two token groups and pipeline the CPU experts of one with the GPU work
+    /// Split the window into two token groups and pipeline the CPU experts of one with the GPU work
     /// of the other (default on).  Set before the first `run`.
     void set_split(bool on) { split_ = on; }
-    /// Plan v0.3 P6: how the PCIe share of the misses reaches the GPU: 0 = DMA into staging (the copy engine works
+    /// How the PCIe share of the misses reaches the GPU: 0 = DMA into staging (the copy engine works
     /// beside the CPU; best when the CPU is compute-bound, the i-quants), 1 = the grouped kernel reads the mapped
     /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
     /// the CPU is RAM-bound, Q2_0).  Set before the first `run`.
@@ -404,7 +404,7 @@ private:
     unsigned long long* slot_ptr_ = nullptr;   // each VRAM slot's address
     uint8_t* staging_ = nullptr;               // VRAM slots for the PCIe share of the misses
     static constexpr int64_t kStagingBlobs = 16;
-    uint8_t* nat_xq_ = nullptr;   // plan v0.3 P6: q8_1 activations for a native pack's grouped experts
+    uint8_t* nat_xq_ = nullptr;   // q8_1 activations for a native pack's grouped experts
     uint8_t* xk_dev_ = nullptr;   // --expert-math exact: the window's Q8_K rows for the hits (their own allocation)
     void* hit_scratch_ = nullptr;
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;

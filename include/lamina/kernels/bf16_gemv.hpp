@@ -1,5 +1,6 @@
 // include/lamina/kernels/bf16_gemv.hpp - the GEMV for a BF16 weight against FP32 activations: llama.cpp's CUDA
-// MMVF, one row or several (native_bf16.cu).  docs/activation-contract.md: why the activation is FP32.
+// MMVF, one row or several (native_bf16.cu).  The activation is FP32 because that is what MMVF reads for a BF16
+// weight.
 #pragma once
 
 #include <cstdint>

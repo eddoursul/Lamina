@@ -1,17 +1,16 @@
-// src/kernels/cuda/shared_expert.cu - P2.S2: the shared expert.
+// src/kernels/cuda/shared_expert.cu - the shared expert.
 //
-// `ref/moe.py::shared_expert`, transcribed:
+// The shared expert (shared_expert_parity checks it against a float64 host reference):
 //
 //     h = silu(x @ gate_shexp.T) * (x @ up_shexp.T)      <- SILU GOES ON GATE, not on up
 //     h = h @ down_shexp.T                                (nt, n_embd)
 //     g = sigmoid(x @ gate_inp_shexp)                     (nt,) ONE SCALAR PER TOKEN
 //     return h * g[:, None]
 //
-// TWO THINGS HERE WERE BELIEVED WRONG FOR MANY ROUNDS and `docs/semantics.md` records both.  SILU GOES ON THE
-// GATE TENSOR: the opposite reading is plausible, produces the right shapes, and is wrong.  And
-// `ffn_gate_inp_shexp` is `(n_embd,)` whose output is "one value per token" - a SCALAR gate obtained by dotting
-// that vector with the hidden state, NOT a per-expert gate and NOT a per-dimension elementwise one.  Both were
-// live readings of the same shapes until the source comment settled them.
+// TWO THINGS HERE WERE LONG BELIEVED WRONG.  SILU GOES ON THE GATE TENSOR: the opposite reading is plausible, produces
+// the right shapes, and is wrong.  And `ffn_gate_inp_shexp` is `(n_embd,)` whose output is "one value per token" - a
+// SCALAR gate obtained by dotting that vector with the hidden state, NOT a per-expert gate and NOT a per-dimension
+// elementwise one.  Both were live readings of the same shapes until the source comment settled them.
 //
 // The result is ADDED to the routed output - not router-weighted, not renormalised against it.
 //
@@ -43,14 +42,14 @@ namespace {
 constexpr int THREADS = 128;
 bool native_bf16 = false;
 
-// `f32_to_f16` used to live here as a private copy.  Round 198 found it - and the identical one in
+// `f32_to_f16` used to live here as a private copy.  It was found - with the identical one in
 // `quantize_act.cu` - returning a NaN for every FINITE value that overflows fp16 (1e30, 65536, 1e45) instead
 // of saturating to inf, because `exp >= 31` conflates an f32 inf/NaN with an out-of-range finite exponent.
 // This file's fixture is all O(1), so it could not see it.  The conversion now lives in one place, with the
 // regimes spelled out.
 
-// silu(x) = x / (1 + exp(-x)), written as `ref/moe.py` writes it, in DOUBLE then cast - the reference works in
-// float64 and a float32 exp differs in the last bits.  The multiplication by `up` is the reference's order.
+// silu(x) = x / (1 + exp(-x)), in DOUBLE then cast - the host reference works in float64 and a float32 exp
+// differs in the last bits.  The multiplication by `up` is the reference's order.
 __global__ void swiglu_kernel(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ out,
                               int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -81,14 +80,14 @@ __global__ void native_swiglu_kernel(const float* gate, const float* up, float* 
 // whose memory floor is 0.009 ms.  It is seven kernels, and six of them are GEMVs or elementwise passes over
 // 640-2560 elements.  This is the one that cannot be explained by bandwidth.
 //
-// THE DOUBLE ACCUMULATOR IS KEPT.  `ref/gr.py` reduces in float64 and `block_sum` in `gr.cu` exists for the
+// THE DOUBLE ACCUMULATOR IS KEPT.  The host reference reduces in float64 and `block_sum` in `gr.cu` exists for the
 // same reason - the summation order of a tree is not the reference's, so the defence is enough precision that
 // the order stops mattering.  What changes is the CHAIN: ten terms per thread instead of 2560, then a
 // tree-reduce.  Through a sigmoid, a 1e-16 relative difference in the dot is not a difference.
 //
 // **BOTH OPERANDS ARE BF16, AND THAT IS THE REFERENCE'S CONTRACT, NOT A STORAGE DETAIL.**  `gate_inp_shexp` is a
-// BF16 weight, so ggml converts the activation to its `vec_dot_type` - BF16 - exactly as it does for the router
-// (`docs/activation-contract.md`).  This kernel used to take `const float* w` while the LOADER had already
+// BF16 weight, so ggml converts the activation to its `vec_dot_type` - BF16 - exactly as it does for the router.
+// This kernel used to take `const float* w` while the LOADER had already
 // re-rounded the tensor to 2 B/elem, so it read 2560 floats out of a 5120-byte buffer: 5120 B past the end of
 // the tensor, inside the 4.5 GiB arena, where nothing faults.  The dot came out astronomically large, sigmoid
 // saturated to 1.0, and `scale_kernel` multiplied the shared expert's output by it - which is why the FIRST
@@ -230,7 +229,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
         std::exit(1);
     }
     // CARVED FROM THE CALLER'S SCRATCH.  This used to be four `cudaMalloc`s and four `cudaFree`s per call, which
-    // is illegal during stream capture AND a token-path allocation - P2.T10 forbids both.
+    // is illegal during stream capture AND an allocation on the token path, which allocates nothing.
     uint8_t* p = (uint8_t*) scratch;
     const uint64_t a = ((uint64_t) n_ff * 4 + 15) & ~15ull;
     const uint64_t q0 = ((uint64_t) (n_ff / 32) * 34 + 15) & ~15ull;

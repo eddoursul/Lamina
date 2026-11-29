@@ -1,12 +1,11 @@
-// src/kernels/shared_expert_parity.cpp - P2.S2's test for the shared expert.
+// src/kernels/shared_expert_parity.cpp - the test for the shared expert.
 //
-// WHAT THIS CAN AND CANNOT CHECK TIGHTLY.  The weights are driven with FP16 activations because Q8_K is not
-// implemented, and the SwiGLU intermediate is converted to fp16 before the down projection - so the tolerance
-// here is set by that conversion (~1e-3) and NOT by the structure.  Round 193 measured the activation-format
-// choice at 0.6175% against the reference, which is the floor this test inherits and states.
+// WHAT THIS CAN AND CANNOT CHECK TIGHTLY.  The weights are driven with the Q8_0 activation their
+// `vec_dot_type` asks for, and the SwiGLU intermediate is quantized to Q8_0 before the down projection on
+// both sides, so the two differ by evaluation order alone; the bound stays loose (1e-2, see below) and the
+// measured gap is printed beside it.
 //
-// WHAT IT PINS DOWN TIGHTLY IS THE STRUCTURE, which is what `docs/semantics.md` records as having been believed
-// wrong for many rounds:
+// WHAT IT PINS DOWN TIGHTLY IS THE STRUCTURE, which was once believed wrong in two ways:
 //
 //   1. SILU ON GATE, not on up.  Both readings have the right shapes and give similar magnitudes, so the test
 //      computes the WHOLE reference the wrong way round and requires it to differ materially before comparing
@@ -98,8 +97,9 @@ int main(int argc, char** argv) {
         ds((size_t) n_embd * (n_ff / 64));
     // GATE/UP SCALES ARE 10x SMALLER THAN THE DOWN SCALES, and that asymmetry is load-bearing.
     //
-    // The SwiGLU intermediate `h = silu(gate) * up` is converted to fp16 before the down projection, so the
-    // fixture has to keep it inside fp16's range.  At 0.2..0.69 for ALL THREE, `h` reached **67,684 against
+    // The SwiGLU intermediate `h = silu(gate) * up` was converted to fp16 before the down projection when this
+    // fixture was set (it is quantized to Q8_0 now), so the fixture keeps it inside fp16's range, which is also
+    // the range the model reaches.  At 0.2..0.69 for ALL THREE, `h` reached **67,684 against
     // fp16's 65,504** - every one of the 256 outputs came out non-finite, and the test still reported
     // "0 failures" and "worst rel 0.000e+00" (see the note on the metric below).  An earlier round raised all
     // three by 100x to fix a CONDITIONING problem in the 64-term down dot; that fix was right about the down
@@ -130,7 +130,7 @@ int main(int argc, char** argv) {
         hginp_bf16[(size_t) i] = lamina::kernels::bf16_from_f32(ginp[(size_t) i]);
     }
 
-    // ---- host reference, exactly as ref/moe.py writes it
+    // ---- host reference
     auto reference = [&](bool silu_on_up, bool elementwise_gate) {
         std::vector<float> gp((size_t) n_ff, 0.0f), upp((size_t) n_ff, 0.0f);
         for (long long r = 0; r < n_ff; ++r) {
@@ -230,8 +230,8 @@ int main(int argc, char** argv) {
         cudaFree(d_xf);
     }
     // THE SCRATCH IS THE CALLER'S NOW.  It used to be four `cudaMalloc`s inside the kernel - illegal during
-    // stream capture AND a token-path allocation that P2.T10 forbids.  The fixture owns it here, exactly as the
-    // layer does, so the test exercises the real contract instead of a private one.
+    // stream capture AND an allocation on the token path, which allocates nothing.  The fixture owns it here,
+    // exactly as the layer does, so the test exercises the real contract instead of a private one.
     float* d_scratch = nullptr;
     check(cudaMalloc(&d_scratch, lamina::kernels::shared_expert_scratch_bytes(n_ff)), "m scratch");
     lamina::kernels::shared_expert(d_x_used, nullptr, d_xb, f, d_gc, d_gs, nullptr, f, d_uc, d_us, nullptr, f, d_dc,
@@ -282,7 +282,7 @@ int main(int argc, char** argv) {
         ++bad;
     }
     // The tolerance is 1e-2 and the MEASURED figure is 2.177e-07 - five orders better - because both sides
-    // perform the SAME fp16 conversion of the intermediate, so it cancels rather than contributing.  The
+    // perform the SAME quantization of the intermediate, so it cancels rather than contributing.  The
     // earlier comment here claimed 1e-2 was "the activation-format floor"; the measurement says otherwise,
     // and it could not have said anything at all while the fixture was non-finite and the metric was
     // reporting 0.000e+00 for it.
@@ -296,11 +296,11 @@ int main(int argc, char** argv) {
         ++bad;
     }
 
-    // ---- THE FIXTURE MUST STAY INSIDE FP16, because that is the domain the kernel works in.
+    // ---- THE FIXTURE MUST STAY INSIDE FP16, the range the model's intermediate reaches.
     //
-    // The SwiGLU intermediate is converted to fp16 before the down projection, so a fixture whose
-    // intermediate exceeds 65504 is testing a range the model never reaches AND is testing it with
-    // non-finite numbers on both sides.  The scales here were raised 100x in an earlier round to fix a
+    // A fixture whose intermediate exceeds 65504 is testing a range the model never reaches, and while the
+    // kernel converted the intermediate to fp16 it was testing it with non-finite numbers on both sides.  The
+    // scales here were once raised 100x to fix a
     // CONDITIONING problem in the 64-term down dot, and that raise is what pushed the intermediate out of
     // range - a fix for one metric defect that introduced a worse one, invisible because NaN passes `<=`.
     {
@@ -413,8 +413,8 @@ int main(int argc, char** argv) {
 
     // ================= moe_combine: the two readings it exists to pin =================
     //
-    // `ref/moe.py` L156 is `routed + shared_expert(...)`, and the routed half is `out[t] += w[t,i] * g[0]`
-    // (L100).  Two rival readings both produce a plausible vector of the right shape:
+    // The layer's output is `routed + shared_expert(...)`, and the routed half is `out[t] += w[t,i] * g[0]`.
+    // Two rival readings both produce a plausible vector of the right shape:
     //
     //   A. the routed sum is UNWEIGHTED (a plain sum of the k expert outputs), and
     //   B. the SHARED output is router-weighted like the routed ones.

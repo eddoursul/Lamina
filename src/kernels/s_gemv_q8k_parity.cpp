@@ -5,8 +5,8 @@
 //
 //   1. the kernel against a host reference that dequantizes the SAME Q8_K bytes and the SAME S-form planes,
 //      in double - so what is under test is the indexing, not the format;
-//   2. the Q8_K activation is produced by the ACTUAL `quantize_q8_K`, which is byte-exact against ggml
-//      (round 198).  Building the activation by hand here would make this a test of two transcriptions;
+//   2. the Q8_K activation is produced by the ACTUAL `quantize_q8_K`, which is byte-exact against ggml.
+//      Building the activation by hand here would make this a test of two transcriptions;
 //   3. **THE Q8_K-vs-FP16 GAP IS MEASURED**, because that is the number the whole activation-contract
 //      decision rests on and it has only ever been measured on Q2_0 weights (0.6175%) and on BF16 ones
 //      (0.141-0.156%).  A K-quant weight is a third case and it is the one the dense projections use.
@@ -29,7 +29,7 @@ namespace {
 using lamina::kernels::Codebook;
 using lamina::kernels::SForm;
 
-/// The host decode, transcribed from `docs/pack-format.md`'s rule: `value = cb[code] * scale + offset`, with
+/// The host decode, transcribed from the pack format's rule: `value = cb[code] * scale + offset`, with
 /// the integer bias applied INSIDE the integer domain before the one multiply.
 const signed char kIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 

@@ -1,4 +1,4 @@
-"""tools/qwen35/parity.py - NEW-MODELS-PLAN.md T1's exit gate for Qwen3.6-35B-A3B: lamina-q36ref against llama.cpp
+"""tools/qwen35/parity.py - the parity check for Qwen3.6-35B-A3B: lamina-q36ref against llama.cpp
 (tools/qwen35/q36_llama_dump.cpp) on the same GGUF, the same box and the same token ids.
 
 For each prompt (parity_prompts.json, ChatML with thinking off): llama.cpp tokenizes it and runs it (the reference

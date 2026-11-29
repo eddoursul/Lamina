@@ -1,4 +1,4 @@
-// src/kernels/cuda/elementwise.cu - P2.S5's glue kernels.  See the header for why each exists.
+// src/kernels/cuda/elementwise.cu - the layer's glue kernels.  See the header for why each exists.
 #include "lamina/kernels/dp4a.hpp"
 #include "lamina/kernels/elementwise.hpp"
 
@@ -61,9 +61,8 @@ __global__ void to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict
 __global__ void silu_kernel(float* __restrict__ x, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    // DOUBLE then cast, matching `ref/gdn.py`'s numpy: its arrays are f32 but `np.exp` on an f32 array is
-    // computed to f32 precision by a different algorithm than `expf`, and the reference is the oracle.  The
-    // difference is in the last bits and this is one line.
+    // DOUBLE then cast, matching the host reference: a float32 exp from another algorithm than `expf` differs
+    // in the last bits, and this is one line.
     const double v = (double) x[i];
     x[i] = (float) (v / (1.0 + exp(-v)));
 }
@@ -89,7 +88,7 @@ __global__ void rms_norm_weighted_kernel(float* __restrict__ x, const float* __r
     float acc = 0.0f;
     for (int64_t c = lane; c < cols; c += 32) acc += r[c] * r[c];
     for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
-    // The MEAN, not the sum: `ref/qsa.py::rms_norm` divides by `np.mean(np.square(x))`.  Broadcasting the
+    // The MEAN, not the sum: the norm divides by the mean of the squares.  Broadcasting the
     // reciprocal from lane 0 keeps all 32 lanes on the same value - computing `rsqrt` per lane would be the
     // same number but a needless 32-way divergence in the last bit.
     float inv = 0.0f;

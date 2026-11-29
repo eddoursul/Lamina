@@ -1,4 +1,4 @@
-// src/kernels/cuda/s_gemv.cu - P2.S2: the S-family GEMV, one thread per output row.
+// src/kernels/cuda/s_gemv.cu - the S-family GEMV, one thread per output row.
 //
 // Naive per the phase rule: dequantize on the fly, FP32 accumulation inside the row, no shared memory, no
 // vector loads.  The kernel is templated on the code WIDTH (a compile-time property of the unpacking loop) and
@@ -65,7 +65,7 @@ __device__ __forceinline__ float q8k_at(const uint8_t* __restrict__ x, long long
 /// **THE Q8_0 ACTIVATION**, which is what the LEGACY block formats want: `block_q8_0` is `{fp16 d; int8 qs[32]}`,
 /// 34 bytes per 32 elements, produced by `quantize_q8_0`.
 ///
-/// THE ENGINE HAD NO GEMV FOR THIS, and it was the last activation-contract gap (LEDGER L54).  It was described
+/// THE ENGINE HAD NO GEMV FOR THIS, and it was the last activation-contract gap.  It was described
 /// as "Q8_K is not implemented", which is not the situation: `ffn_down_shexp` is IQ4_NL/Q4_0/Q5_0/Q8_0 in EVERY
 /// layer, whose `vec_dot_type` is Q8_0 - and its `n_in` is 640, which is not a multiple of 256, so **Q8_K is
 /// STRUCTURALLY IMPOSSIBLE for it rather than merely absent**.  Every other legacy tensor in the pack is Q2_0,
@@ -597,7 +597,7 @@ void s_gemv_q8k(const uint8_t* x_q8k, const uint8_t* codes, const float* scales,
             // running a kernel that would be numerically wrong in a way the caller cannot see.
             std::fprintf(stderr,
                          "s_gemv_q8k: code_bits %d has no Q8_K contract "
-                         "(S2 uses Q8_0; see docs/activation-contract.md)\n",
+                         "(S2's vec_dot_type is Q8_0)\n",
                          form.code_bits);
             std::exit(1);
     }

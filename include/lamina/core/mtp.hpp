@@ -1,7 +1,7 @@
-// include/lamina/core/mtp.hpp - plan v0.3 P6: the MTP draft layer on the GPU.
+// include/lamina/core/mtp.hpp - the MTP draft layer on the GPU.
 //
-// The model ships one multi-token-prediction layer (vLLM 0.30.0 `qwen4_exp` MTP; transcribed and validated in
-// `tools/mtp_probe.py`, where it accepts 0.89 / 0.86 / 0.85 of greedy drafts at steps 1-3).  Cell i of its
+// The model ships one multi-token-prediction layer (transcribed from vLLM 0.30.0's `qwen4_exp` MTP, and validated
+// offline: it accepts 0.89 / 0.86 / 0.85 of greedy drafts at steps 1-3).  Cell i of its
 // sequence pairs the main model's final multi-stream residual at position i with the token at position i+1, at
 // rope position i (vLLM's convention); its output predicts the token at position i+2, and its own residual feeds
 // the next draft step.

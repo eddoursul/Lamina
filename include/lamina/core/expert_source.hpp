@@ -1,4 +1,4 @@
-// include/lamina/core/expert_source.hpp - P2.S3/P2.S5: the expert pool's adapter to the host loop.
+// include/lamina/core/expert_source.hpp - the expert pool's adapter to the host loop.
 //
 // `session_loop` publishes, per layer, the NORMED activation `x_f`, the ten routed expert ids and their router
 // weights, and expects `k x n_embd` floats back.  This is the piece that turns those four things into an
@@ -55,7 +55,7 @@ public:
     /// Blobs touched, for the driver to report.  A source that does not count returns 0.
     virtual int64_t reads() const { return 0; }
 
-    /// Plan v0.3 P5: whether `blob(layer, expert)` lies in page-locked, CUDA-registered memory, so an
+    /// Whether `blob(layer, expert)` lies in page-locked, CUDA-registered memory, so an
     /// asynchronous host-to-device copy can DMA it directly (no staging copy on the CPU).
     virtual bool pinned(int64_t layer, int64_t expert) const {
         (void) layer;
@@ -64,13 +64,13 @@ public:
     }
 
     /// Called once before the first expert of a layer.  A source that reads from disk wants to start the read
-    /// here so it overlaps the quantisation, and a prefetching source in Phase 3 wants the ids.
+    /// here so it overlaps the quantisation, and a prefetching one wants the ids.
     virtual void begin_layer(int64_t layer, const int32_t* ids, int64_t k) {
         (void) layer;
         (void) ids;
         (void) k;
     }
-    /// Plan v0.3 P6: the DEVICE address of a pinned, mapped blob (the GPU can read it over PCIe), or null.
+    /// The DEVICE address of a pinned, mapped blob (the GPU can read it over PCIe), or null.
     virtual const uint8_t* device_alias(int64_t layer, int64_t expert) const {
         (void) layer;
         (void) expert;
@@ -89,7 +89,7 @@ public:
     }
 };
 
-/// Plan v0.3 P6: the PCIe share of a verify window's layer - missed experts the main GPU reads over PCIe - written by
+/// The PCIe share of a verify window's layer - missed experts the main GPU reads over PCIe - written by
 /// the pool (mapped host memory) right after the ring and published before the CPU starts its own share.  (The
 /// experts in its VRAM tier the window decides itself, from the residency the pool reads too.)  Groups of entries
 /// that share a blob: `ptr2[q]` is staging slot q (DMA) or the arena's device alias, its entries dst/tok
@@ -109,7 +109,7 @@ struct GpuPlanSink {
     /// Starts the DMA copies of `n` host blobs (pinned) into staging slots 0..n-1 and signals the GPU when they land.
     void (*fetch)(void* ctx, const uint8_t* const* src, int n, size_t bytes) = nullptr;
     void* ctx = nullptr;
-    /// Plan v0.3 P6: how a PCIe group reaches the GPU.  0 = the copy engine stages it (DMA, `fetch`); 1 = the grouped
+    /// How a PCIe group reaches the GPU.  0 = the copy engine stages it (DMA, `fetch`); 1 = the grouped
     /// kernel reads the mapped arena directly; 2 = a copy kernel stages it inside the graph.  For 1 and 2 `ptr2`
     /// holds the arena's device alias.
     int pcie_mode = 0;
@@ -136,7 +136,7 @@ inline bool pool_takes_q8k(const lamina::kernels::cpu::NativeFmt& f) { return f.
 /// Whether it takes the q8_1 rows: a Hadamard-folded layer's, rotated on the GPU for its own experts.
 inline bool pool_takes_q8_1(const lamina::kernels::cpu::NativeFmt& f) { return f.had_gu; }
 
-/// The adapter's own state.  One per session, reused every layer so the token path allocates nothing (P2.T10).
+/// The adapter's own state.  One per session, reused every layer so the token path allocates nothing.
 struct ExpertDispatch {
     lamina::kernels::cpu::ExpertPool* pool = nullptr;
     ExpertSource* src = nullptr;
@@ -153,21 +153,21 @@ struct ExpertDispatch {
     /// The residency table (`n_layers x n_expert`, slot or -1): the host's copy of what the device hit path reads
     /// (`Verifier::residency`).  The pool leaves a resident expert's rows to the GPU.
     const int32_t* host_res = nullptr;
-    /// Plan v0.3 P6 verify window: one quantized activation per token, the multi-token jobs, and the expert ->
+    /// The verify window: one quantized activation per token, the multi-token jobs, and the expert ->
     /// job map (reset after every layer).
     std::vector<lamina::kernels::cpu::ActQ> act_multi;
-    /// Plan v0.3 P6: a native pack's per-token activations (MAXT x kNativeActBytes).
+    /// A native pack's per-token activations (MAXT x kNativeActBytes).
     std::vector<uint8_t> nact_multi;
     std::vector<lamina::kernels::cpu::ExpertJobMulti> jobs_multi;
     std::vector<int16_t> job_of;
-    /// Plan v0.3 P6: the verify window's PCIe share; `pcie_num`/256 of each layer's distinct missed experts (the last
+    /// The verify window's PCIe share; `pcie_num`/256 of each layer's distinct missed experts (the last
     /// ones in routing order) are read by the GPU over PCIe.
     GpuPlanSink* plan = nullptr;
     int pcie_num = 0;
     int64_t pcie_experts = 0;                                   ///< distinct experts the GPU read
                                                                 ///< over PCIe in verify windows
     double ms_plan = 0, ms_actq = 0, ms_jobs = 0, ms_run = 0;   ///< verify-window dispatch sections
-    /// Plan v0.3 P6: decayed routing counts per (layer, expert) during decode (sized by the caller; empty = off),
+    /// Decayed routing counts per (layer, expert) during decode (sized by the caller; empty = off),
     /// which the driver uses to swap the most-routed missing experts into the VRAM tier between rounds.
     std::vector<float> usage;
     int64_t multi_misses = 0;    ///< distinct (layer, expert) pairs the CPU computed in verify windows
@@ -210,7 +210,7 @@ struct ExpertDispatch {
     int64_t fail_expert = -1;
 };
 
-/// Plan v0.3 P6: the pool for a verify window of `n_tok` tokens.  `x_f` is (n_tok, n_embd), `ids` (n_tok, k) and
+/// The pool for a verify window of `n_tok` tokens.  `x_f` is (n_tok, n_embd), `ids` (n_tok, k) and
 /// `out` (n_tok * k, n_embd).  Each distinct missed expert is computed once for all the tokens routed to it;
 /// resident experts' rows are the main GPU's (zeroed, or left unwritten with `GpuPlanSink::host_rows_only`), and each
 /// GPU tier writes its share's rows itself, after this returns (`GpuPlanSink::tier_flag`).
@@ -222,7 +222,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
 void expert_prefetch_multi(ExpertDispatch& d, int64_t layer, const int32_t* ids, const float* w, int64_t n_tok,
                            int64_t k);
 
-// ================================ THE RESIDENT ARENA (R2.1) ================================
+// =================================== THE RESIDENT ARENA ====================================
 //
 // A mapping of the experts' file ran the pool at ~19 GB/s against 42.8 GB/s from resident memory: mapped,
 // file-backed pages are the ones the OS drops from the standby list when it wants memory, and the expert stream then

@@ -1,4 +1,4 @@
-// include/lamina/kernels/ple.hpp - P2.S4: the PLE block's GPU half (`build_ple`, qwen4exp.cpp L1206-1293).
+// include/lamina/kernels/ple.hpp - the PLE block's GPU half (`build_ple`, qwen4exp.cpp L1206-1293).
 //
 // One token, sixteen gathered rows of 160 -> a residual-stack update:
 //
@@ -12,18 +12,16 @@
 //     conv      = sum_k kW[k][c] * padded[hist + t - (kern-1-k)*dil][c]
 //     out       = hidden + gated + silu(conv)
 //
-// **`normalized` IS THE CONV INPUT, AND `ref/ngram.py` SAYS OTHERWISE.**  Its `ple_block` docstring calls
-// `terms` "the padded gated values", but the source pads `normalized` - the grouped_norm of the gated values,
-// not the gated values themselves - and `ple_layer_xcheck.cpp` L107-112 builds it that way from ggml.  The
-// reference computes `normalized` and then ignores it, passing `terms` in from the caller, so its own code
-// does not contradict its docstring and nothing catches it.  This header takes the HISTORY OF NORMALIZED
-// ROWS, which is what the state actually is.
+// **`normalized` IS THE CONV INPUT, NOT THE GATED VALUES.**  The source pads `normalized` - the grouped_norm of
+// the gated values, not the gated values themselves - and ggml's graph builds it that way; a reading that pads
+// the gated values ("the padded gated values") is plausible and wrong.  This header takes the HISTORY OF
+// NORMALIZED ROWS, which is what the state actually is.
 //
 // WHERE THE WEIGHTS LIVE, and the two different layouts in play.  `ple_conv1d.weight` has manifest shape
-// [4, 10240] with ne0 = 4 fast, so ggml's flat index is `k + 4*c`; `ref/ngram.py`'s `kernel` is a (4, 10240)
-// numpy array whose flat index is `k*10240 + c`.  They are transposes, and the source's own view
+// [4, 10240] with ne0 = 4 fast, so ggml's flat index is `k + 4*c`; a (4, 10240) row-major array's flat index
+// is `k*10240 + c`.  They are transposes, and the source's own view
 // (`ggml_view_2d(tWc, 1, hc_dim, nb[1], k*nb[0])`) confirms which is meant.  `ple_key` and `ple_value` are
-// [2560, n] with ne0 = 2560 fast, which IS the reference's row-major orientation.
+// [2560, n] with ne0 = 2560 fast, which IS the row-major orientation.
 #pragma once
 
 #include <cstdint>
@@ -38,7 +36,7 @@ namespace lamina::kernels {
 ///                            as it already must for the experts.  Recorded because "the manifest says fp16"
 ///                            and "the kernel wants float" is a silent 2x-read if nobody says which wins.
 ///   value_bf16               `ple_value.weight` BF16 as raw bits, [n_embd, n_embd]
-///   norm_key/query/conv      F32 [hc_dim], NO (1+w) folding - `ref/gdn.py` records the same for `ssm_norm`
+///   norm_key/query/conv      F32 [hc_dim], NO (1+w) folding - the same as `ssm_norm`
 ///   conv1d_f16               `ple_conv1d.weight` F16, GGML-NATIVE `kW[k + kern*c]`
 struct PleWeights {
     const uint16_t* value_bf16 = nullptr;   // n_embd * n_embd
@@ -55,7 +53,7 @@ struct PleWeights {
     const void* key_native_data = nullptr;
     int key_native_type = -1;
     void* key_native_q8_1 = nullptr;
-    /// Plan v0.3 P6: the IQ model files keep `ple_key` in BF16 ([n_embd, hc_dim], `w[o*n_embd+i]`); when set it
+    /// The IQ model files keep `ple_key` in BF16 ([n_embd, hc_dim], `w[o*n_embd+i]`); when set it
     /// replaces both key paths above.
     const uint16_t* key_bf16 = nullptr;
 };

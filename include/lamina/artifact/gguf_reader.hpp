@@ -1,12 +1,11 @@
-// include/lamina/artifact/gguf_reader.hpp - generated from src/artifact/gguf_reader.cpp by
-// scripts/split_artifact.py.  Header-only on purpose: the reader is one translation unit's worth of
-// code with no state to hide, and a header-only split cannot introduce a duplicate-symbol or
-// missing-declaration bug in code that is already validated.
+// include/lamina/artifact/gguf_reader.hpp - GGUF v3 reader, mmap, no ggml dependency; src/artifact/
+// gguf_reader.cpp is the `lamina-gguf` CLI over it.  Header-only on purpose: the reader is one translation
+// unit's worth of code with no state to hide, and a header-only split cannot introduce a duplicate-symbol
+// or missing-declaration bug in code that is already validated.
 #pragma once
-// src/artifact/gguf_reader.cpp - P1.S2: GGUF v3 reader, mmap, no ggml dependency.
 //
-// The C++ counterpart of tools/gguf_reader.py, which has been the reference since P0.S6 (written
-// because gguf-py cannot represent type 42 / Q2_0). Per P1.S2 it must:
+// The C++ counterpart of tools/gguf_reader.py, its reference (written because gguf-py cannot
+// represent type 42 / Q2_0). It must:
 //   * mmap the file and parse header, metadata KV (ALL value types incl. arrays), tensor directory
 //   * be multi-shard aware (split.* keys)
 //   * carry an architecture guard: general.architecture == "qwen4exp" and the compiled-in constants
@@ -18,7 +17,7 @@
 // already established independently (1,223 / 1 tensors; 202 Q2_0 in shard 1). Agreement with those
 // numbers is the test.
 //
-// Build: scripts/build_artifact.bat        Run: gguf_reader.exe <file.gguf> [--check]
+// Run: lamina-gguf <file.gguf> [--check]
 
 #include <algorithm>
 #include <cmath>
@@ -100,7 +99,7 @@ inline const char* ggml_type_name(uint32_t t) {
 }
 
 // Block geometry: (elements per block, bytes per block). Q2_0 is 64/18 - proven from this artifact's
-// own offset brackets in P0.S6 and recorded in docs/q2_0-contract.md.
+// own offset brackets.
 inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     switch (t) {
         case 0:
@@ -815,7 +814,7 @@ inline std::string check_architecture_qwen35(const GgufFile& g, const std::strin
     return {};
 }
 
-// ---- the model's geometry from its metadata, and the architecture guard (P1.S2).  The engine runs ONE
+// ---- the model's geometry from its metadata, and the architecture guard.  The engine runs ONE
 // architecture, qwen4exp.  Its dimensions are read from the file (llama.cpp's key names under the arch prefix)
 // and then checked against the shape the kernels are compiled for (core/geometry.hpp), so a file of another
 // shape is refused with the key that differs rather than silently mis-run.

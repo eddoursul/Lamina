@@ -1,4 +1,4 @@
-// src/kernels/cuda/s2_expert_grouped.cu - R4's grouped GPU expert.  Read the header first.
+// src/kernels/cuda/s2_expert_grouped.cu - the grouped GPU experts.  Read the header first.
 //
 // THE ARITHMETIC IS `src/kernels/cpu/expert.cpp`'s, over the same bytes, one warp per output row.
 //
@@ -12,7 +12,7 @@
 // **THE SUMMATION ORDER IS NOT THE CPU's AND CANNOT BE.**  Lane `L` takes chunks `L, L+32, ...` and the
 // partials are reduced through shuffle; the CPU walks every chunk in order with its own accumulator shape.
 // The two agree to float rounding and not to the bit, which is the same contract `s_gemv_parity` carries for
-// the same reason.  `bench/micro/moe_hit_parity.cu` is the check.
+// the same reason.
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/dp4a.hpp"
 #include "lamina/kernels/f16_bits.hpp"
@@ -36,7 +36,7 @@ namespace {
 
 // THE BLOB'S OWN GEOMETRY, from `include/lamina/kernels/cpu/expert.hpp`.  Restated as literals because that
 // header is the CPU path's and this file must not silently follow it if the two ever disagree: the sizes below
-// are what the CPU kernel's indexing computes, and `moe_hit_parity` compares the two end to end.
+// are what the CPU kernel's indexing computes, and the two were compared end to end.
 constexpr int H = 2560;
 constexpr int FF = 640;
 static_assert(H == lamina::core::kCompiledGeometry.n_embd && FF == lamina::core::kCompiledGeometry.n_ff,
@@ -57,8 +57,8 @@ __device__ __forceinline__ float f16_at(const uint8_t* p) {
 /// `silu(gate) * up`, in place, over a GATE-MAJOR buffer: `[0, n_pairs)` is every hit's gate and
 /// `[n_pairs, 2*n_pairs)` is every hit's up, so hit `h`'s row `r` meets itself at `h*FF + r`.
 ///
-/// SiLU on the GATE and multiplied by up - the reading `docs/semantics.md` records, and the one that is wrong
-/// the other way round in a way that still produces a finite number.
+/// SiLU on the GATE and multiplied by up - llama.cpp's reading, and the one that is wrong the other way round in
+/// a way that still produces a finite number.
 __global__ void swiglu_kernel(float* __restrict__ gate_up, long long n_pairs) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_pairs) return;
@@ -188,8 +188,8 @@ void check(const char* who, void* stream) {
         std::exit(1);
     }
     // Deliberately NOT synchronising for a non-null stream: this is called once per layer from a captured
-    // graph's worth of work, and `finish()`'s null-stream sync in `s_gemv.cu` is the pattern that made a whole
-    // round of measurements the driver's cost instead of the kernel's (Memory/ERRORS.md RC-7).
+    // graph's worth of work, and `finish()`'s null-stream sync in `s_gemv.cu` is the pattern that once made a
+    // whole series of measurements the driver's cost instead of the kernel's.
     (void) stream;
 }
 
@@ -207,7 +207,7 @@ uint64_t moe_hit_grouped_scratch_bytes(int64_t n_hits, int64_t n_embd, int64_t n
     if (n_hits <= 0) return 0;
     const uint64_t gu = (uint64_t) n_hits * (uint64_t) (2 * n_ff) * 4;
     const uint64_t q8 = (uint64_t) n_hits * (uint64_t) (n_ff / 32) * 34;
-    // R4.2h: the fp32 scales for the INTERMEDIATE's own quantization, one per 32-element chunk per hit.
+    // the fp32 scales for the INTERMEDIATE's own quantization, one per 32-element chunk per hit.
     const uint64_t hs = (uint64_t) n_hits * (uint64_t) (n_ff / 32) * 4;
     const uint64_t xh = (uint64_t) (n_embd / 32) * 4;
     return ((gu + 15) & ~15ull) + ((q8 + 15) & ~15ull) + 2 * ((hs + 15) & ~15ull) + ((xh + 15) & ~15ull);
@@ -226,7 +226,7 @@ __global__ void add_hits_kernel(float* __restrict__ parts, const float* __restri
 }   // namespace
 
 namespace {
-// Plan v0.3 P6: experts GROUPED - one blob pointer per group (a VRAM slot or a mapped host blob read over PCIe),
+// Experts GROUPED - one blob pointer per group (a VRAM slot or a mapped host blob read over PCIe),
 // every entry of the group (a token routed to that expert) computed from ONE read of each row.  Per entry the
 // arithmetic runs chunk by chunk in the same lane order, so an entry's result does not depend on its group.
 constexpr int GU_CHUNKS = (H / 32 + 31) / 32;   // 3: chunks of a gate/up row per lane (80 chunks / 32 lanes)
@@ -509,7 +509,7 @@ down_grouped_t_kernel(const unsigned long long* __restrict__ grp_ptr, const int3
 }   // namespace
 
 namespace {
-// Plan v0.3 P6: groups built on the device when every expert is resident at `base + id * blob` (the MTP layer):
+// Groups built on the device when every expert is resident at `base + id * blob` (the MTP layer):
 // one block of 128 threads, groups in first-appearance order, entries of a group in routing order.
 __global__ void group_resident_kernel(const int32_t* __restrict__ ids, int n, int k_per_tok, const uint8_t* base,
                                       long long blob, unsigned long long* __restrict__ grp_ptr,

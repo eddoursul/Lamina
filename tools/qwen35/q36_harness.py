@@ -1,11 +1,11 @@
-"""harness.py - drives lamina-q36 / `lamina-engine` (qwen35moe) --serve over the engine protocol, for the q36-vp gates.
+"""harness.py - drives lamina-q36 / `lamina-engine` (qwen35moe) --serve over the engine protocol, for q36_batch_gate.py.
 
     Eng(exe, args)            starts `exe --serve args`, waits for READY (INFO lines kept)
     .solo(ids, n, keys, emb)  GEN / GENI one request -> (tokens, DONE line)
     .batch(reqs)              reqs = [{"ids":[..], "n":N, "keys":"", "slot":b, "emb":path}]  admitted one after the
                               other (BGEN, as the server does: one admission at a time), then every slot decodes
                               together -> dict(tokens=[..per req], wall, steady_tok_s, ...)
-Run on the lent box; the box's lock / memory cap wrap the whole python call (see run.sh).
+A clock lock or memory cap, where one is used, wraps the whole python call.
 """
 import os, queue, subprocess, threading, time
 
