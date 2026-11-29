@@ -57,6 +57,8 @@ public:
     /// every literal's text (types 3 and 4)
     const std::vector<std::string>& literals() const { return literal_texts_; }
     size_t max_special_len() const { return max_special_len_; }
+    /// the chat template (the GGUF's, or a config's file in its place) and the chat form its tags make: hy4, blocks
+    void set_chat_template(std::string source);
 
     std::string chat_template;                    ///< tokenizer.chat_template
     std::string pre;                              ///< tokenizer.ggml.pre

@@ -111,9 +111,7 @@ std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const std::string& path) {
     const std::optional<PreTokenizer> split = pre_tokenizer(t->pre);
     if (!split) throw std::runtime_error(path + ": the pre-tokenizer '" + t->pre + "' is not one this server runs");
     t->split_ = *split;
-    t->chat_template = str("tokenizer.chat_template");
-    t->hy4 = Hy4Tags::from_template(t->chat_template);
-    if (!t->hy4) t->blocks = BlockTags::from_template(t->chat_template);
+    t->set_chat_template(str("tokenizer.chat_template"));
     t->architecture = str("general.architecture");
     for (int64_t i = 0, n = gguf_get_n_kv(g); i < n; ++i) {
         const std::string k = gguf_get_key(g, i);
@@ -202,6 +200,12 @@ std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const std::string& path) {
         t->merges_.emplace(k, std::make_pair((int32_t) i, c->second));   // the first (lowest) rank of a pair stays
     }
     return t;
+}
+
+void Tokenizer::set_chat_template(std::string source) {
+    chat_template = std::move(source);
+    hy4 = Hy4Tags::from_template(chat_template);
+    blocks = hy4 ? std::nullopt : BlockTags::from_template(chat_template);
 }
 
 int32_t Tokenizer::literal_id(std::string_view text) const {

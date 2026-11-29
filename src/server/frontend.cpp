@@ -84,8 +84,8 @@ std::string utf8_prefix(std::string_view s, size_t chars) {
 }   // namespace
 
 // ---------------------------------------------------------------------------------------------- template
-ChatTemplate::ChatTemplate(std::string source) : source_(std::move(source)), hy4_(Hy4Tags::from_template(source_)) {
-    if (!hy4_) blocks_ = BlockTags::from_template(source_);
+ChatTemplate::ChatTemplate(std::string source, std::optional<Hy4Tags> hy4, std::optional<BlockTags> blocks)
+    : source_(std::move(source)), hy4_(std::move(hy4)), blocks_(std::move(blocks)) {
     jinja::lexer lexer;
     const auto tokens = lexer.tokenize(source_);
     prog_ = std::make_unique<jinja::program>(jinja::parse_from_tokens(tokens));

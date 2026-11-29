@@ -1032,10 +1032,10 @@ int run(int argc, char** argv) {
             say_err("[lamina] config \"chat_template_file\": cannot read " + u8_str(path));
             return 1;
         }
-        tok->chat_template.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        tok->set_chat_template(std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()));
         say("[lamina] chat template: " + u8_str(path));
     }
-    auto tpl = std::make_shared<ChatTemplate>(tok->chat_template);
+    auto tpl = std::make_shared<ChatTemplate>(tok->chat_template, tok->hy4, tok->blocks);
     const bool fit = jget(cfg, "fit_max_tokens") != false;
     Service svc(engine, *tok, tpl, default_model_name(cfg, tok->architecture), vision, sampling_defaults, fit);
     svc.offline = offline;

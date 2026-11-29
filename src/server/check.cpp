@@ -101,7 +101,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (mode == "caps") {
-        const ChatTemplate tpl(tok->chat_template);
+        const ChatTemplate tpl(tok->chat_template, tok->hy4, tok->blocks);
         std::cout << py_dumps(tpl.caps(), false) << "\n";
         return 0;
     }
@@ -115,7 +115,7 @@ int main(int argc, char** argv) {
     if (mode == "decode")
         return each_case(
             argv[3], [&](json& c) -> json { return {{"text", tok->decode(c["ids"].get<std::vector<int32_t>>())}}; });
-    const ChatTemplate tpl(tok->chat_template);
+    const ChatTemplate tpl(tok->chat_template, tok->hy4, tok->blocks);
     if (mode == "render")
         return each_case(argv[3], [&](json& c) -> json {
             return {{"prompt", tpl.render(c["messages"], jget(c, "tools"),

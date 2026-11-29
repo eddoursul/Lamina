@@ -37,7 +37,8 @@ struct ToolCallError : std::invalid_argument {
 
 class ChatTemplate {
 public:
-    explicit ChatTemplate(std::string source);
+    /// a template and its chat form (Tokenizer::set_chat_template reads both from the source)
+    ChatTemplate(std::string source, std::optional<Hy4Tags> hy4, std::optional<BlockTags> blocks);
     ~ChatTemplate();
     /// messages, tools (null: none), add_generation_prompt, the template's other variables (an object)
     std::string render(const json& messages, const json& tools = nullptr, bool add_generation_prompt = true,
