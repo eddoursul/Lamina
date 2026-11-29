@@ -41,7 +41,6 @@ void DraftDump::put_rows(const float* dev, int64_t n, int64_t D) {
         h16[i] = lamina::kernels::f16_from_f32(rows[i]);
     }
     std::fwrite(h16.data(), 2, h16.size(), r16);
-    positions += n;
 }
 
 void DraftDump::put_meta(int32_t pos, int32_t tok, int32_t next, const float* row, int64_t n_vocab) {

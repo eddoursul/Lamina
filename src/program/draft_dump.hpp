@@ -20,10 +20,10 @@ struct DraftDump {
     std::string dir;
     int k = 0;
     std::FILE *r16 = nullptr, *meta = nullptr, *rounds = nullptr;
-    std::vector<float> rows, logits;
+    std::vector<float> rows;
     std::vector<uint16_t> h16;
     std::vector<int32_t> idx;
-    int64_t positions = 0, overflow = 0;
+    int64_t overflow = 0;   // values past FP16's range
     bool on() const { return r16 != nullptr; }
     bool open(std::string& err);
     void close();
