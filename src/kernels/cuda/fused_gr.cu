@@ -36,18 +36,9 @@ constexpr int SC_CTR = 0, SC_SSP = 64, SC_PART = SC_SSP + DG * DS * DT, SC_FLOAT
 
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
-// 8 bf16 packed in a uint4 against 8 floats held as two float4
+// 8 bf16 packed in a uint4 against 8 floats held as two float4, summed from 0
 __device__ __forceinline__ float dot8h(const uint4 w, const float4 x0, const float4 x1) {
-    float acc = 0.0f;
-    acc = fmaf(__uint_as_float(w.x << 16), x0.x, acc);
-    acc = fmaf(__uint_as_float(w.x & 0xffff0000u), x0.y, acc);
-    acc = fmaf(__uint_as_float(w.y << 16), x0.z, acc);
-    acc = fmaf(__uint_as_float(w.y & 0xffff0000u), x0.w, acc);
-    acc = fmaf(__uint_as_float(w.z << 16), x1.x, acc);
-    acc = fmaf(__uint_as_float(w.z & 0xffff0000u), x1.y, acc);
-    acc = fmaf(__uint_as_float(w.w << 16), x1.z, acc);
-    acc = fmaf(__uint_as_float(w.w & 0xffff0000u), x1.w, acc);
-    return acc;
+    return bf16x8_fma(0.0f, w, x0, x1);
 }
 
 // 8 int8 (two words) against 8 floats held as two float4, in the order of dot8h: each byte biased by 128 into the low

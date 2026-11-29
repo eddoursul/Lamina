@@ -124,14 +124,7 @@ __global__ void __launch_bounds__(256) gdn_ab_kernel(const float* __restrict__ x
         const uint4 wv = __ldg(w4 + j);
         const float4 xa = *reinterpret_cast<const float4*>(x + j * 8);
         const float4 xb = *reinterpret_cast<const float4*>(x + j * 8 + 4);
-        acc = fmaf(__uint_as_float(wv.x << 16), xa.x, acc);
-        acc = fmaf(__uint_as_float(wv.x & 0xffff0000u), xa.y, acc);
-        acc = fmaf(__uint_as_float(wv.y << 16), xa.z, acc);
-        acc = fmaf(__uint_as_float(wv.y & 0xffff0000u), xa.w, acc);
-        acc = fmaf(__uint_as_float(wv.z << 16), xb.x, acc);
-        acc = fmaf(__uint_as_float(wv.z & 0xffff0000u), xb.y, acc);
-        acc = fmaf(__uint_as_float(wv.w << 16), xb.z, acc);
-        acc = fmaf(__uint_as_float(wv.w & 0xffff0000u), xb.w, acc);
+        acc = bf16x8_fma(acc, wv, xa, xb);
     }
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
     if (lane != 0) return;

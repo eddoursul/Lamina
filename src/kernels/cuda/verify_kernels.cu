@@ -92,16 +92,7 @@ __global__ void __launch_bounds__(256) gdn_ab_multi_kernel(const float* __restri
             const float* xt = x + (size_t) t * n;
             const float4 xa = *reinterpret_cast<const float4*>(xt + j * 8);
             const float4 xb = *reinterpret_cast<const float4*>(xt + j * 8 + 4);
-            float a = acc[t];
-            a = fmaf(__uint_as_float(wv.x << 16), xa.x, a);
-            a = fmaf(__uint_as_float(wv.x & 0xffff0000u), xa.y, a);
-            a = fmaf(__uint_as_float(wv.y << 16), xa.z, a);
-            a = fmaf(__uint_as_float(wv.y & 0xffff0000u), xa.w, a);
-            a = fmaf(__uint_as_float(wv.z << 16), xb.x, a);
-            a = fmaf(__uint_as_float(wv.z & 0xffff0000u), xb.y, a);
-            a = fmaf(__uint_as_float(wv.w << 16), xb.z, a);
-            a = fmaf(__uint_as_float(wv.w & 0xffff0000u), xb.w, a);
-            acc[t] = a;
+            acc[t] = bf16x8_fma(acc[t], wv, xa, xb);
         }
     }
 #pragma unroll

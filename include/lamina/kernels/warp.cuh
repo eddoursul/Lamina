@@ -1,6 +1,6 @@
 // include/lamina/kernels/warp.cuh - the kernels' warp-level helpers: sums and maxima over a warp's 32 lanes (the XOR
-// butterfly: every lane gets the result, the additions always in one order), a block of 128 threads' sum, and the
-// ldmatrix, cp.async and mma instructions of the tensor-core kernels.
+// butterfly: every lane gets the result, the additions always in one order), a block of 128 threads' sum, the
+// ldmatrix, cp.async and mma instructions of the tensor-core kernels, and a bf16 dot of 8.
 #pragma once
 
 #include <cuda_fp16.h>
@@ -121,6 +121,20 @@ __device__ __forceinline__ void mma16832_s8(int (&d)[4], const unsigned (&a)[4],
 __device__ __forceinline__ unsigned h2(float a, float b) {
     const __half2 v = __floats2half2_rn(a, b);
     return *reinterpret_cast<const unsigned*>(&v);
+}
+
+/// `acc` plus 8 bf16 packed in a uint4 (the first in w.x's low half) against 8 floats held as two float4: one fmaf
+/// each, in that order
+__device__ __forceinline__ float bf16x8_fma(float acc, const uint4 w, const float4 x0, const float4 x1) {
+    acc = fmaf(__uint_as_float(w.x << 16), x0.x, acc);
+    acc = fmaf(__uint_as_float(w.x & 0xffff0000u), x0.y, acc);
+    acc = fmaf(__uint_as_float(w.y << 16), x0.z, acc);
+    acc = fmaf(__uint_as_float(w.y & 0xffff0000u), x0.w, acc);
+    acc = fmaf(__uint_as_float(w.z << 16), x1.x, acc);
+    acc = fmaf(__uint_as_float(w.z & 0xffff0000u), x1.y, acc);
+    acc = fmaf(__uint_as_float(w.w << 16), x1.z, acc);
+    acc = fmaf(__uint_as_float(w.w & 0xffff0000u), x1.w, acc);
+    return acc;
 }
 
 }   // namespace lamina::kernels
