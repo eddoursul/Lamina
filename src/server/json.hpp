@@ -59,6 +59,7 @@ std::string_view rstrip_chars(std::string_view s, std::string_view chars);
 std::string_view strip_chars(std::string_view s, std::string_view chars);
 bool starts_with(std::string_view s, std::string_view p);
 bool ends_with(std::string_view s, std::string_view p);
+bool digits(std::string_view s, bool sign = false);   ///< ASCII digits alone, at least one (with `sign` a '-' first)
 /// s.startswith(p) for any of `ps`
 bool starts_with_any(std::string_view s, std::initializer_list<std::string_view> ps);
 bool contains_space(std::string_view s);   ///< any(c.isspace() for c in s)

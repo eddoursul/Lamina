@@ -28,15 +28,6 @@ constexpr double kPpFloorTokS = 50.0;    // ... read at the slowest PC's rate
 constexpr double kPpSlack = 3.0;         // a chunk may take this many times the last one's time
 constexpr int kQuitWaitS = 120;          // an engine's QUIT: the time to free its memory and save what it learned
 
-bool digits(const std::string& s, bool sign = false) {
-    if (s.empty()) return false;
-    size_t i = sign && s[0] == '-' ? 1 : 0;
-    if (i >= s.size()) return false;
-    for (; i < s.size(); ++i)
-        if (s[i] < '0' || s[i] > '9') return false;
-    return true;
-}
-
 /// Python's repr of a float, as the keys of a GEN line write it
 std::string fr(double v) { return py_repr(v); }
 

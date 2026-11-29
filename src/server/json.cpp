@@ -467,6 +467,11 @@ bool ends_with(std::string_view s, std::string_view p) {
     return s.size() >= p.size() && s.substr(s.size() - p.size()) == p;
 }
 
+bool digits(std::string_view s, bool sign) {
+    if (sign && !s.empty() && s[0] == '-') s.remove_prefix(1);
+    return !s.empty() && s.find_first_not_of("0123456789") == std::string_view::npos;
+}
+
 bool starts_with_any(std::string_view s, std::initializer_list<std::string_view> ps) {
     for (const std::string_view p : ps)
         if (starts_with(s, p)) return true;

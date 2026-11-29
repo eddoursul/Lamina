@@ -26,8 +26,6 @@ using Clock = std::chrono::steady_clock;
 
 double wall() { return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(); }
 
-bool digits(const std::string& s) { return !s.empty() && s.find_first_not_of("0123456789") == std::string::npos; }
-
 const std::set<int32_t> kEosIds = {248044, 248046};   // <|endoftext|>, <|im_end|>: the engine's default --eos-ids
 constexpr int32_t kTurnId = 248045;                   // <|im_start|>: the engine's turn checkpoint sits at the last one
 constexpr int kYieldsMax = 2;                         // #656: how often one request's read gives way
