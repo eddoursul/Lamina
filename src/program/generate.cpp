@@ -2205,26 +2205,17 @@ int lamina::program::run_paths(int argc, char** argv) {
                     ++follow_emitted;
                 }
             }
-            if (eos) {
-                drive.join_adapt();
-                if (!ver.wait_commit(err)) {
-                    std::fprintf(stderr, "lamina: %s\n", err.c_str());
-                    return 1;
-                }
-                total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-                break;
-            }
             // the next window's drafts: the lookup's when they are more than the draft layer's chain allows (the
-            // chain stops at its first draft then)
+            // chain stops at its first draft then); none after an end of turn, whose window ends as the others do
             lk = 0;
-            if (o.spec_lookup > 0 && (int64_t) produced.size() < max_new) {
+            if (o.spec_lookup > 0 && !eos && (int64_t) produced.size() < max_new) {
                 lk = lookup.propose(W - 1, ldrafts.data());
                 if (lk < o.spec) lk = 0;
                 for (int j = 0; j < lk; ++j) ver.ple_ahead(j + 1, ldrafts[(size_t) j]);
             }
             mtp.set_max_drafts(lk > 0 ? 1 : o.spec - 1);
             const bool drafted =
-                (!use_mtp || (int64_t) produced.size() >= max_new ||
+                (eos || (int64_t) produced.size() >= max_new || !use_mtp ||
                  mtp.draft(T, outv.data(), p, a, drafts.data(), err, nullptr, (float) o.spec_min_p, nullptr, &kept)) &&
                 ver.wait_commit(err);
             if (!drive.join_adapt()) {
@@ -2234,6 +2225,10 @@ int lamina::program::run_paths(int argc, char** argv) {
             if (!drafted) {
                 std::fprintf(stderr, "lamina: %s\n", err.c_str());
                 return 1;
+            }
+            if (eos) {
+                total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                break;
             }
             x = outv[(size_t) a];
             p += a + 1;
