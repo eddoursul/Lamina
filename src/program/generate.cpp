@@ -3151,6 +3151,25 @@ int lamina::program::run_paths(int argc, char** argv) {
     }
     // --prompt-tiers 2: the main GPU's prompt buffers hold a later tier's sums too
     const int prompt_helpers = o.prompt_tiers >= 2 && n_tiers >= 2 && !o.no_prompt_offload ? 1 : 0;
+    // A cache too small to lend the prompt path's buffers would make them allocate on top of a card the cache filled to
+    // its reserve, which then pages: the chunk halves until they fit in the lendable slots (it only reads slower).
+    // Before any loan is sized from the chunk (--arena-place, the elastic K/V's bound, the prompt path's buffers).
+    if (!o.no_prefill_borrow && d_res != nullptr && o.expert_cache > 0) {
+        const bool off = o.second_gpu >= 0 && !o.no_prompt_offload;
+        SlotLoan probe;
+        probe.cache = &xcache;
+        probe.keep = (int64_t) pin1.size();   // the pinned slots are never lent
+        int64_t chunk = o.prefill_chunk;
+        while (chunk > 256 &&
+               !probe.plan(lamina::prefill::Prefill::bytes_needed(g, xlay, ss, chunk, off, prompt_helpers)))
+            chunk /= 2;
+        if (chunk != o.prefill_chunk &&
+            probe.plan(lamina::prefill::Prefill::bytes_needed(g, xlay, ss, chunk, off, prompt_helpers))) {
+            std::fprintf(stderr, "lamina: prompt chunk %lld -> %lld tokens so its buffers fit in the expert cache\n",
+                         (long long) o.prefill_chunk, (long long) chunk);
+            o.prefill_chunk = chunk;
+        }
+    }
     // The largest loan the main GPU's prompt path can take: its buffers for the longest chunk with a whole layer
     // streamed (the prefetch area grows with the experts the cache does not hold).  The elastic K/V stays below it.
     auto worst_loan = [&](bool off) {
@@ -3251,25 +3270,6 @@ int lamina::program::run_paths(int argc, char** argv) {
     auto setup_prompt_path = [&](lamina::prefill::Prefill& prefill, lamina::prefill::ExpertRunner& offload,
                                  PromptBuffers& pbuf, lamina::prefill::PromptSplit& split, std::string& e) -> bool {
         const bool off = o.second_gpu >= 0 && !o.no_prompt_offload;
-        // a cache too small to lend the buffers would make them allocate on top of a card the cache filled to its
-        // reserve, which then pages: the chunk halves until they fit in the lendable slots (it only reads slower)
-        if (!o.no_prefill_borrow && d_res != nullptr && o.expert_cache > 0) {
-            SlotLoan probe;
-            probe.cache = &xcache;
-            probe.keep = (int64_t) pin1.size();   // the pinned slots are never lent
-            int64_t chunk = o.prefill_chunk;
-            while (chunk > 256 &&
-                   !probe.plan(lamina::prefill::Prefill::bytes_needed(g, xlay, ss, chunk, off, prompt_helpers)))
-                chunk /= 2;
-            if (chunk != o.prefill_chunk &&
-                probe.plan(lamina::prefill::Prefill::bytes_needed(g, xlay, ss, chunk, off, prompt_helpers))) {
-                std::fprintf(stderr,
-                             "lamina: prompt chunk %lld -> %lld tokens so its buffers fit in the expert "
-                             "cache\n",
-                             (long long) o.prefill_chunk, (long long) chunk);
-                o.prefill_chunk = chunk;
-            }
-        }
         if (off && !offload.init(o.second_gpu, o.main_gpu, nullptr, srcp, &gpu2.cache(),
                                  host_res2.empty() ? nullptr : host_res2.data(), g.n_expert, o.prefill_chunk, true, e))
             return false;
