@@ -102,8 +102,8 @@ const json& first_truthy(std::initializer_list<const json*> vs) {
 }
 
 /// #1997: the `wait` of POST /unload?wait=...: absent / 0 / false: 0; 1 / true / yes: `dflt`; seconds above 1
-double unload_wait(const std::string* value, double dflt) {
-    if (value == nullptr) return 0.0;
+double unload_wait(const std::optional<std::string>& value, double dflt) {
+    if (!value) return 0.0;
     const std::string v = lower(strip(*value));
     if (v.empty() || v == "0" || v == "false" || v == "no" || v == "off") return 0.0;
     if (v == "1" || v == "true" || v == "yes" || v == "on") return dflt;
@@ -222,11 +222,9 @@ public:
     bool reserved = false, streaming = false, finished = false;
 
     std::string header(const char* name) const { return req.get_header_value(name); }
-    const std::string* param(const char* name) const {
-        static thread_local std::string v;
-        if (!req.has_param(name)) return nullptr;
-        v = req.get_param_value(name);
-        return &v;
+    std::optional<std::string> param(const char* name) const {
+        if (!req.has_param(name)) return std::nullopt;
+        return req.get_param_value(name);
     }
 
     void note(const json& values) {
@@ -592,8 +590,7 @@ json config_view(Service& svc);   // (with POST /config's, below)
 
 void get_props(Exchange& x) {
     Service& svc = x.svc;
-    const std::string* m = x.param("model");
-    const std::string model = m != nullptr ? *m : svc.model;
+    const std::string model = x.param("model").value_or(svc.model);
     const auto names = svc.model_names();
     if (std::find(names.begin(), names.end(), model) == names.end()) {
         x.reply(404, {{"error", {{"message", "model not found"}}}});
@@ -777,16 +774,16 @@ void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httpl
             return;
         }
         // the last 12 requests; ?requests=all every one kept (the Monitor's "Show all", issue #35)
-        const std::string* all = x.param("requests");
-        if (x.authorized()) x.reply(200, svc.metrics(all != nullptr && *all == "all"));
+        const bool all = x.param("requests") == "all";
+        if (x.authorized()) x.reply(200, svc.metrics(all));
         return;
     }
     if (path == "/api/requests" && svc.api_monitor) {
         if (!x.authorized()) return;
-        const std::string* id = x.param("id");
-        const json records = svc.request_records(id != nullptr ? *id : "");
+        const std::optional<std::string> id = x.param("id");
+        const json records = svc.request_records(id.value_or(""));
         if (records.is_null()) x.reply(404, {{"error", {{"message", "request no longer retained"}}}});
-        else if (id != nullptr) x.reply(200, records);
+        else if (id) x.reply(200, records);
         else
             x.reply(200, {{"requests", records},
                           {"retention", 100},
