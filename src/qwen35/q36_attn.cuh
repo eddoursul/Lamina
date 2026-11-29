@@ -1,16 +1,13 @@
 // src/qwen35/q36_attn.cuh - the Qwen3.6 path's prompt attention on the tensor cores (flash attention, causal, the cache
 // in FP16 or q8_0 rows): a block takes 64 query rows, its tokens' G query heads of one KV head (row r: token r / G,
 // head r % G), and walks the cells its last token sees in tiles of 32, double-buffered through cp.async (q8_0: through
-// registers, scaled into FP16 tiles).  Per tile:
-//   scores   warp w: rows of m-tile w & 3, cells (w >> 2) * 16 .. +16; Q's FP16 fragments in registers, K through
-//            ldmatrix; mma m16n8k16, FP32 sums;
-//   softmax  the causal mask and the online max / sum, the two warps of an m-tile combined in shared memory; the
-//            probabilities to shared memory in FP16;
-//   values   warp w: rows of m-tile w & 3, dims (w >> 2) * 128 .. +128; P and V (ldmatrix.trans) through mma.
-// The output, divided by the sum and times sigmoid(gate), goes to `out` [T][H][256].  K and V tiles in shared memory:
-// cell c's 16-byte chunk j at j ^ (c & 7); the probabilities: row r's chunk j at j ^ ((r >> 1) & 3) (ldmatrix's eight
-// rows on distinct banks).
+// registers, scaled into FP16 tiles).  A tile's step - the scores, the causal mask and the online softmax, the values -
+// is lamina/kernels/fa_tile64.cuh's (warp w: the rows of m-tile w & 3, cells (w >> 2) * 16 .. +16 in the scores, dims
+// (w >> 2) * 128 .. +128 in the values; Q's FP16 fragments in registers).  The output, divided by the sum and times
+// sigmoid(gate), goes to `out` [T][H][256].
 #pragma once
+
+#include "lamina/kernels/fa_tile64.cuh"
 
 #include <cuda_fp16.h>
 
@@ -19,39 +16,15 @@
 
 namespace q36a {
 
-using lamina::kernels::cp_async16;
 using lamina::kernels::cp_commit;
 using lamina::kernels::cp_wait;
 using lamina::kernels::h2;
-using lamina::kernels::ldsm4;
-using lamina::kernels::ldsm4t;
-using lamina::kernels::mma16816;
+namespace fa64 = lamina::kernels::fa64;
 
-constexpr int kHD = 256;    // the head size
-constexpr int kBc = 32;     // cells a tile
-constexpr int kRows = 64;   // query rows a block
-
-// a K or V tile's cell c, 16-byte chunk j, in halves
-__device__ __forceinline__ int kv_at(int c, int j) { return c * kHD + ((j ^ (c & 7)) << 3); }
-// the probabilities' row r, 16-byte chunk j, in halves
-__device__ __forceinline__ int p_at(int r, int j) { return r * kBc + ((j ^ ((r >> 1) & 3)) << 3); }
-
-struct __align__(16) FaSmem {
-    __half k[2][kBc * kHD];
-    __half v[2][kBc * kHD];
-    __half p[kRows * kBc];
-    float red[2][2][kRows];   // [max | sum][the m-tile's warp: cells 0-15 | 16-31][row]
-};
-
-// cells [base, base + kBc) of a head's K or V (n of them there: zeros past them, which the mask keeps out) into a tile
-__device__ __forceinline__ void load_tile(__half* dst, const __half* src, int n) {
-    for (int i = (int) threadIdx.x; i < kBc * (kHD / 8); i += (int) blockDim.x) {
-        const int c = i >> 5, j = i & 31;
-        __half* d = dst + kv_at(c, j);
-        if (c < n) cp_async16(d, src + (size_t) c * kHD + j * 8);
-        else *reinterpret_cast<uint4*>(d) = make_uint4(0, 0, 0, 0);
-    }
-}
+constexpr int kHD = 256;   // the head size
+using fa64::kBc;
+using fa64::kRows;
+using FaSmem = fa64::Smem<kHD>;
 
 // The cache in q8_0 rows (a cell's 256 values in int8, then its eight blocks' FP16 scales): a tile's 8-value chunks,
 // four a thread (blockDim 256), held in registers from their load until they go to the tile as FP16 (value times scale)
@@ -80,7 +53,7 @@ __device__ __forceinline__ void q8_store(__half* dst, const Q8Stage& s) {
         const int i = (int) threadIdx.x + 256 * k, c = i >> 5, j = i & 31;
         const int8_t* b = reinterpret_cast<const int8_t*>(&s.v[k]);
         const float d = __half2float(s.d[k]);
-        *reinterpret_cast<uint4*>(dst + kv_at(c, j)) =
+        *reinterpret_cast<uint4*>(dst + fa64::kv_at<kHD>(c, j)) =
             make_uint4(h2(b[0] * d, b[1] * d), h2(b[2] * d, b[3] * d), h2(b[4] * d, b[5] * d), h2(b[6] * d, b[7] * d));
     }
 }
@@ -136,11 +109,10 @@ k_fa_prompt(const float* __restrict__ q, const __half* __restrict__ kc, const __
         q8_store(sm.k[0], sk);
         q8_store(sm.v[0], sv);
     } else {
-        load_tile(sm.k[0], kh, min(kBc, n_cells));
-        load_tile(sm.v[0], vh, min(kBc, n_cells));
+        fa64::load_tile<kHD, kHD>(sm.k[0], kh, min(kBc, n_cells));
+        fa64::load_tile<kHD, kHD>(sm.v[0], vh, min(kBc, n_cells));
         cp_commit();
     }
-    const int li = lane >> 3, lr = lane & 7;   // ldmatrix: this lane's matrix and row in it
     for (int it = 0; it < n_tiles; ++it) {
         const int st = it & 1, base = it * kBc;
         if constexpr (Q8) {
@@ -152,99 +124,16 @@ k_fa_prompt(const float* __restrict__ q, const __half* __restrict__ kc, const __
         } else {
             if (it + 1 < n_tiles) {
                 const int nb = base + kBc;
-                load_tile(sm.k[st ^ 1], kh + (size_t) nb * kHD, min(kBc, n_cells - nb));
-                load_tile(sm.v[st ^ 1], vh + (size_t) nb * kHD, min(kBc, n_cells - nb));
+                fa64::load_tile<kHD, kHD>(sm.k[st ^ 1], kh + (size_t) nb * kHD, min(kBc, n_cells - nb));
+                fa64::load_tile<kHD, kHD>(sm.v[st ^ 1], vh + (size_t) nb * kHD, min(kBc, n_cells - nb));
             }
             cp_commit();
             cp_wait<1>();
         }
         __syncthreads();
-        // scores: n-tiles 0 and 1 of this warp's 16 cells
-        float s[2][4];
-#pragma unroll
-        for (int n = 0; n < 2; ++n) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.f;
-        const __half* kt = sm.k[st];
-        const int nc0 = hf * 16;
-#pragma unroll
-        for (int k = 0; k < 16; ++k) {
-            unsigned b[4];
-            ldsm4(b, kt + kv_at(nc0 + ((li >> 1) << 3) + lr, 2 * k + (li & 1)));
-            mma16816(s[0], qa[k], b[0], b[1]);
-            mma16816(s[1], qa[k], b[2], b[3]);
-        }
-        // the mask, the tile's row maxima (the four lanes of a row, then the m-tile's other warp)
-        float xA = -INFINITY, xB = -INFINITY;
-#pragma unroll
-        for (int n = 0; n < 2; ++n)
-#pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                const int cell = base + nc0 + 8 * n + 2 * tig + e;
-                s[n][e] = cell <= posA ? s[n][e] * scale : -INFINITY;
-                s[n][2 + e] = cell <= posB ? s[n][2 + e] * scale : -INFINITY;
-                xA = fmaxf(xA, s[n][e]);
-                xB = fmaxf(xB, s[n][2 + e]);
-            }
-        xA = fmaxf(xA, __shfl_xor_sync(0xffffffffu, xA, 1));
-        xA = fmaxf(xA, __shfl_xor_sync(0xffffffffu, xA, 2));
-        xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 1));
-        xB = fmaxf(xB, __shfl_xor_sync(0xffffffffu, xB, 2));
-        if (tig == 0) {
-            sm.red[0][hf][rA] = xA;
-            sm.red[0][hf][rB] = xB;
-        }
-        __syncthreads();
-        const float nA = fmaxf(mA, fmaxf(sm.red[0][0][rA], sm.red[0][1][rA]));
-        const float nB = fmaxf(mB, fmaxf(sm.red[0][0][rB], sm.red[0][1][rB]));
-        const float aA = nA == -INFINITY ? 1.f : expf(mA - nA), aB = nB == -INFINITY ? 1.f : expf(mB - nB);
-        // the probabilities (FP16 into shared memory) and their row sums
-        float sA = 0.f, sB = 0.f;
-#pragma unroll
-        for (int n = 0; n < 2; ++n) {
-            const float p0A = s[n][0] == -INFINITY ? 0.f : expf(s[n][0] - nA);
-            const float p1A = s[n][1] == -INFINITY ? 0.f : expf(s[n][1] - nA);
-            const float p0B = s[n][2] == -INFINITY ? 0.f : expf(s[n][2] - nB);
-            const float p1B = s[n][3] == -INFINITY ? 0.f : expf(s[n][3] - nB);
-            sA += p0A + p1A;
-            sB += p0B + p1B;
-            const int c = nc0 + 8 * n + 2 * tig;   // the pair's first cell in the tile
-            *reinterpret_cast<unsigned*>(sm.p + p_at(rA, c >> 3) + (c & 7)) = h2(p0A, p1A);
-            *reinterpret_cast<unsigned*>(sm.p + p_at(rB, c >> 3) + (c & 7)) = h2(p0B, p1B);
-        }
-        sA += __shfl_xor_sync(0xffffffffu, sA, 1);
-        sA += __shfl_xor_sync(0xffffffffu, sA, 2);
-        sB += __shfl_xor_sync(0xffffffffu, sB, 1);
-        sB += __shfl_xor_sync(0xffffffffu, sB, 2);
-        if (tig == 0) {
-            sm.red[1][hf][rA] = sA;
-            sm.red[1][hf][rB] = sB;
-        }
-        __syncthreads();
-        lA = lA * aA + sm.red[1][0][rA] + sm.red[1][1][rA];
-        lB = lB * aB + sm.red[1][0][rB] + sm.red[1][1][rB];
-        mA = nA;
-        mB = nB;
-        // values: this warp's 128 dims of its m-tile's rows
-#pragma unroll
-        for (int n = 0; n < 16; ++n) {
-            o[n][0] *= aA;
-            o[n][1] *= aA;
-            o[n][2] *= aB;
-            o[n][3] *= aB;
-        }
-        const __half* vt = sm.v[st];
-#pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            unsigned a[4];
-            const int row = mt * 16 + ((li & 1) << 3) + lr;
-            ldsm4(a, sm.p + p_at(row, 2 * k + (li >> 1)));
-#pragma unroll
-            for (int n2 = 0; n2 < 8; ++n2) {
-                unsigned b[4];
-                ldsm4t(b, vt + kv_at(16 * k + ((li & 1) << 3) + lr, ((hf * 128 + n2 * 16) >> 3) + (li >> 1)));
-                mma16816(o[2 * n2], a, b[0], b[1]);
-                mma16816(o[2 * n2 + 1], a, b[2], b[3]);
-            }
-        }
+        fa64::step<kHD, 16, 8>(
+            sm, st, base, qa, scale, [&](int cell) { return cell <= posA; }, [&](int cell) { return cell <= posB; }, mA,
+            mB, lA, lB, o, hf * 16, 8);
         if constexpr (Q8) {   // the next tile, into the stage the last iteration
                               // read (all done since the barrier above)
             if (it + 1 < n_tiles) {
