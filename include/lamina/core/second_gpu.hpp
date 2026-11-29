@@ -73,8 +73,8 @@ public:
 
 private:
     const lamina::kernels::cpu::ExpertLayout* lay_ = nullptr;   // init's
-    bool graph_for(int gu_type, int d_type, int gu_act, int d_act, int groups, int part, bool prep,
-                   cudaGraphExec_t& exec, std::string& err);
+    bool graph_for(const lamina::kernels::cpu::NativeFmt& f, int groups, int part, bool prep, cudaGraphExec_t& exec,
+                   std::string& err);
 
     int dev_ = -1, main_ = 0, max_t_ = 0;
     int64_t n_embd_ = 0, n_ff_ = 0, cap_ = 0;

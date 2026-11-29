@@ -44,6 +44,23 @@ struct NativeFmt {
     /// gate/up rows take theirs before the activation; the down rows' products are left without (the caller's,
     /// where it sums the experts' rows).
     size_t scale_off = 0;
+    /// --expert-math exact, the run's for every layer (false: fast, the default).  The CPU pool always runs ggml's own
+    /// contract (the vec_dot types above); this decides what the GPU does with the experts it holds:
+    ///  - fast: llama.cpp's CUDA contract - q8_1 activations for gate/up and the hidden, lane-strided warp sums.  A GPU
+    ///    hit agrees with the CPU computing the same expert to rounding (~1e-2 relative at the expert output, the
+    ///    CPU's own distance from fp32), not bit for bit, so greedy output can change with which experts are resident.
+    ///  - exact: the CPU pool's ggml arithmetic - Q8_K / Q8_0 / Q8_1 per the vec_dot types, the accumulation and
+    ///    reduction order of ggml's x86 dots (AVX2 code: an AVX-512 build of the pinned ggml has no other branches for
+    ///    these formats), and `expf_contract`, which the pool's SwiGLU takes too here - so a GPU hit is bit-identical
+    ///    to the CPU's result and the output does not depend on residency.  Slower; for regression tests, A/B runs and
+    ///    reproducible output.  Another CPU back end would need its own contract.
+    bool exact = false;
+    /// How this build's ggml rounds the Q5_K dot's mins (ggml_q5_K_mins_rounding() == 1: one FMA), which exact's Q5_K
+    /// kernels follow (NativeExpertLayout::q5k_fma)
+    bool q5k_fma = true;
+    /// The activation types the GPU's kernels take: the vec_dot types under `exact`, else q8_1 (9)
+    int gpu_gu_act() const { return exact ? gu_act : 9; }
+    int gpu_d_act() const { return exact ? d_act : 9; }
 };
 
 /// Fills `f` for a layer; false (with a reason) when ggml-cpu has no dot product for a type.
@@ -57,17 +74,13 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst);
 /// From how many tokens native_gu_rows gives this gate/up type to a multi-token kernel (#152; ggml-cpu's per-token dot
 /// below that).  1: a token's rows are the same alone and in any group.
 int native_gu_mt_min(int gu_type);
-/// --expert-math exact: the SwiGLU of the formats the GPU's exact kernels cover (the K-quant gate/up rows) takes
-/// `expf_contract`, as those kernels do, instead of the C runtime's expf.  Set once, before any expert work.
-void set_native_exact_swiglu(bool on) noexcept;
-bool native_exact_swiglu() noexcept;
 /// silu(g) * u through `expf_contract`: the exact SwiGLU (swiglu_expf_parity checks it against the GPU's).
 float native_swiglu_exact(float g, float u) noexcept;
 /// How this build's ggml rounds ggml_vec_dot_q5_K_q8_K's `summs += dmin * total` (C, so the compiler decides): 1 one
 /// FMA, 0 a product then a sum, -1 neither.  Probed on two blocks whose quants are zero; --expert-math exact's GPU
-/// dots follow it (`set_exact_q5_K_fma`).
+/// dots follow it (NativeFmt::q5k_fma, which native_fmt sets from it).
 int ggml_q5_K_mins_rounding();
-/// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]) for rows r in [r0, r1), `nt` tokens.
+/// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]) for rows r in [r0, r1), `nt` tokens (the SwiGLU as f.exact says).
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
                     int r1);
 /// out[t][r] = down_r . hq[t] for rows r in [r0, r1).

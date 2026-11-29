@@ -266,8 +266,7 @@ void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int n
 }   // namespace
 
 void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
-                   float* const* ff, int r0, int r1) {
-    const bool exact = native_exact_swiglu();
+                   float* const* ff, int r0, int r1, bool exact) {
     for (int t0 = 0; t0 < nt; t0 += MAXT) {
         const int m = nt - t0 < MAXT ? nt - t0 : MAXT;
         float g[MAXT], u[MAXT];

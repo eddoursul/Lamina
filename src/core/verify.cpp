@@ -346,7 +346,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     Bump real;
     real.base = (uint8_t*) arena_;
     carve(real);
-    if (lamina::kernels::expert_math() == lamina::kernels::ExpertMath::Exact &&
+    const auto& fmts = hits_.layout->fmt;   // --expert-math exact: the hits' Q8_K rows
+    if (std::any_of(fmts.begin(), fmts.end(), [](const auto& f) { return f.exact; }) &&
         cudaMalloc((void**) &xk_dev_, (size_t) T * (size_t) (N / 256) * 292) != cudaSuccess) {
         err = "verify: the exact hits' Q8_K rows";
         return false;
@@ -975,8 +976,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         auto grouped = [&](const Plan& p, const unsigned long long* gp, const int32_t* gs, const int32_t* gn) {
             // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
             const auto& f = lay.fmt[(size_t) l];
-            NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, gpu_expert_act(f.gu_act),
-                                                        gpu_expert_act(f.d_act));
+            NativeExpertLayout L =
+                native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.gpu_gu_act(), f.gpu_d_act());
+            L.q5k_fma = f.q5k_fma;
             if (f.had_d) {
                 L.had_block = f.had_block;
                 L.d_signs = had_sh_;

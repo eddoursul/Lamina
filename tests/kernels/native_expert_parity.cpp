@@ -300,9 +300,9 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             const void* hxp[NT];
             float* oxp[NT];
             for (int k = 0; k < NT; ++k) ffxp[k] = ffx[k].data();
-            cpu::set_native_exact_swiglu(true);
-            cpu::native_gu_rows(f, blob.data(), a, NT, ffxp, 0, (int) FF);
-            cpu::set_native_exact_swiglu(false);
+            cpu::NativeFmt fx = f;
+            fx.exact = true;
+            cpu::native_gu_rows(fx, blob.data(), a, NT, ffxp, 0, (int) FF);
             for (int k = 0; k < NT; ++k) {
                 cpu::native_quant_h(f, ffx[k].data(), cpu_hqx[k].data());
                 hxp[k] = cpu_hqx[k].data();
@@ -355,6 +355,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
         auto run = [&](bool contract, std::vector<float>& out) {
             auto L = contract ? lamina::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF, f.gu_act, f.d_act)
                               : lamina::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF);
+            L.q5k_fma = f.q5k_fma;
             if (f.had_d) {
                 L.had_block = f.had_block;
                 L.d_signs = lamina::kernels::hadamard_device_signs(f.d_signs, (int) FF);
@@ -416,7 +417,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                 for (const auto& set : sets) {
                     cudaMemcpy(dact, set.a, set.ab, cudaMemcpyHostToDevice);
                     lamina::kernels::native_exact_dot_rows(set.type, (const uint8_t*) dblob + set.off, set.row_bytes,
-                                                           (int) set.rows, dact, set.n, drow, s);
+                                                           (int) set.rows, dact, set.n, f.q5k_fma, drow, s);
                     cudaStreamSynchronize(s);
                     cudaMemcpy(gd.data(), drow, (size_t) set.rows * 4, cudaMemcpyDeviceToHost);
                     const auto* tc = ggml_get_type_traits_cpu((ggml_type) set.type);
@@ -529,8 +530,7 @@ int main(int argc, char** argv) {
     int failures = 0;
     cudaStream_t s;
     cudaStreamCreate(&s);
-    const int q5k = cpu::ggml_q5_K_mins_rounding();   // the exact Q5_K dots follow this build's ggml, as the engine's
-    lamina::kernels::set_exact_q5_K_fma(q5k == 1);
+    const int q5k = cpu::ggml_q5_K_mins_rounding();   // the exact Q5_K dots follow this build's ggml (each NativeFmt's)
     std::printf("ggml's Q5_K mins: %s\n", q5k == 1 ? "one FMA" : q5k == 0 ? "a product, then a sum" : "UNKNOWN");
     if (q5k < 0) ++failures;
     failures += q8_0_tie_fixture(s);

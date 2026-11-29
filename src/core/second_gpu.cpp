@@ -151,8 +151,9 @@ bool SecondGpu::prefetch(int64_t layer, const int32_t* ids, const uint8_t* const
     return true;
 }
 
-bool SecondGpu::graph_for(int gu_type, int d_type, int gu_act, int d_act, int groups, int part, bool prep,
+bool SecondGpu::graph_for(const lamina::kernels::cpu::NativeFmt& f, int groups, int part, bool prep,
                           cudaGraphExec_t& exec, std::string& err) {
+    const int gu_type = f.gu_type, d_type = f.d_type, gu_act = f.gpu_gu_act(), d_act = f.gpu_d_act();
     for (const auto& gr : graphs_)
         if (gr.gu == gu_type && gr.d == d_type && gr.gu_act == gu_act && gr.d_act == d_act && gr.groups == groups &&
             gr.part == part && gr.prep == prep) {
@@ -161,6 +162,7 @@ bool SecondGpu::graph_for(int gu_type, int d_type, int gu_act, int d_act, int gr
         }
     lamina::kernels::NativeExpertLayout L =
         lamina::kernels::native_expert_layout(gu_type, d_type, n_embd_, n_ff_, gu_act, d_act);
+    L.q5k_fma = f.q5k_fma;
     if (lamina::kernels::cpu::tq_supported(d_type)) {   // the trellis formats are Hadamard-folded (core::PackImage)
         L.had_block = lamina::kernels::cpu::hadamard_spec().block;
         L.d_signs =
@@ -250,14 +252,13 @@ bool SecondGpu::submit(int64_t layer, const uint8_t* x, int64_t x_stride, int n_
     p64[2 * cap_ + 1] = ng[1] == 0 ? (unsigned long long) flag : 0;   // the last launch raises it
     p64[2 * cap_ + 2] = ng[1] > 0 ? (unsigned long long) flag : 0;
     const auto& f = lay_->fmt[(size_t) layer];
-    const int gu_act = lamina::kernels::gpu_expert_act(f.gu_act), d_act = lamina::kernels::gpu_expert_act(f.d_act);
-    const int64_t act_bytes = gu_act == 15 ? (n_embd_ / 256) * 292 : (n_embd_ / 32) * 36;
+    const int64_t act_bytes = f.gpu_gu_act() == 15 ? (n_embd_ / 256) * 292 : (n_embd_ / 32) * 36;
     for (int t = 0; t < n_tok; ++t)
         std::memcpy(h_x_ + (size_t) t * act_bytes, x + (size_t) t * x_stride, (size_t) act_bytes);
     DeviceScope scope(dev_, main_);
     cudaGraphExec_t own = nullptr, pre = nullptr;
-    if ((ng[0] > 0 && !graph_for(f.gu_type, f.d_type, gu_act, d_act, bucket(ng[0]), 0, true, own, err)) ||
-        (ng[1] > 0 && !graph_for(f.gu_type, f.d_type, gu_act, d_act, bucket(ng[1]), 1, ng[0] == 0, pre, err)))
+    if ((ng[0] > 0 && !graph_for(f, bucket(ng[0]), 0, true, own, err)) ||
+        (ng[1] > 0 && !graph_for(f, bucket(ng[1]), 1, ng[0] == 0, pre, err)))
         return false;
     if ((own != nullptr && cudaGraphLaunch(own, s_) != cudaSuccess) ||
         (pre != nullptr &&

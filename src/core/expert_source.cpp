@@ -320,7 +320,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // the layer's gate/up activations as the tiers' kernels take them: Q8_K rows under --expert-math exact on a
         // K-quant layer, else q8_1
         const auto& nf = s.d->src->layout().fmt[(size_t) s.d->layers];
-        const bool xk = lamina::kernels::gpu_expert_act(nf.gu_act) == 15;
+        const bool xk = nf.gpu_gu_act() == 15;
         const uint8_t* xa = xk ? S.xk : S.x1;
         const int64_t xs = xk ? S.xk_stride : (int64_t) (lamina::kernels::cpu::H / 32) * 36;
         for (int t = 0; t < s.d->n_tiers && s.ok; ++t) {   // (the last tier first measured within 1.4% either way)

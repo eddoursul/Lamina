@@ -1351,21 +1351,16 @@ bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_
     const int qg = fmt_qk(gu_type), qd = fmt_qk(d_type);
     return qg > 0 && qd > 0 && is_iq(gu_type) && is_iq(d_type) && n_embd % qg == 0 && n_ff % qd == 0;
 }
-namespace {
-ExpertMath g_expert_math = ExpertMath::Fast;
-bool g_q5k_fma = true;
-}   // namespace
-
 void native_exact_dot_rows(int type, const void* rows, size_t row_bytes, int n_rows, const void* x, int64_t n,
-                           float* out, void* stream) {
+                           bool q5k_fma, float* out, void* stream) {
     const int qk = type == 12 || type == 13 ? 256 : 32;
     if (n_rows <= 0 || n % qk != 0 || (type != 7 && type != 8 && type != 12 && type != 13)) {
         std::fprintf(stderr, "native_exact_dot_rows: type %d, %lld values\n", type, (long long) n);
         std::exit(1);
     }
     const unsigned warps = (unsigned) ((n_rows + 3) / 4);
-    exact_dot_rows_kernel<<<(warps + 7) / 8, 256, 0, (cudaStream_t) stream>>>(
-        type, (const uint8_t*) rows, row_bytes, n_rows, x, (int) (n / qk), g_q5k_fma, out);
+    exact_dot_rows_kernel<<<(warps + 7) / 8, 256, 0, (cudaStream_t) stream>>>(type, (const uint8_t*) rows, row_bytes,
+                                                                              n_rows, x, (int) (n / qk), q5k_fma, out);
     check("native_exact_dot_rows");
 }
 
@@ -1378,11 +1373,6 @@ void native_q8_0_contract_probe(const float* x, int64_t n, void* y, void* stream
                                                                                             (int) (n / 32));
     check("native_q8_0_contract_probe");
 }
-
-void set_expert_math(ExpertMath m) noexcept { g_expert_math = m; }
-void set_exact_q5_K_fma(bool fused) noexcept { g_q5k_fma = fused; }
-ExpertMath expert_math() noexcept { return g_expert_math; }
-int gpu_expert_act(int cpu_act) noexcept { return g_expert_math == ExpertMath::Exact ? cpu_act : 9; }
 
 bool native_expert_exact_supported(int gu_type, int d_type, int gu_act, int d_act) noexcept {
     // native_expert_grouped's contract dispatch: Q8_K gate/up kernels, then the contract down kernels.  A Q4_K / Q5_K
@@ -1406,7 +1396,6 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
     if (d_act < 0) d_act = 9;
     L.gu_act = gu_act;
     L.d_act = d_act;
-    L.q5k_fma = g_q5k_fma;
     L.n_embd = n_embd;
     L.n_ff = n_ff;
     L.gu_row = iq_row_bytes(gu_type, n_embd);

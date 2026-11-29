@@ -46,7 +46,7 @@ void iq_dequant_experts_f16(int gu_type, int d_type, const uint8_t* const* blobs
 struct NativeExpertLayout {
     int gu_type = -1, d_type = -1;
     int gu_act = 9, d_act = 9;   // ggml vec_dot activation types
-    bool q5k_fma = true;         // exact Q5_K dots: the mins' sum as one FMA (set_exact_q5_K_fma)
+    bool q5k_fma = true;         // exact Q5_K dots: the mins' sum as one FMA (cpu::NativeFmt::q5k_fma)
     int64_t n_embd = 0, n_ff = 0;
     size_t gu_row = 0, d_row = 0;      // bytes per row
     size_t up_off = 0, down_off = 0;   // byte offsets inside the blob
@@ -70,29 +70,9 @@ bool native_expert_il(const NativeExpertLayout& L);
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int gu_act = -1,
                                         int d_act = -1);
 
-/// How the GPU's native expert kernels quantize and sum (`--expert-math`).  The CPU pool always runs ggml's own
-/// contract (each layer's vec_dot types); this decides what the GPU does with the experts it holds.
-///  - Fast (the default): llama.cpp's CUDA contract - q8_1 activations for gate/up and the hidden, lane-strided warp
-///    sums.  A GPU hit agrees with the CPU computing the same expert to rounding (~1e-2 relative at the expert output,
-///    the same as the CPU's own distance from fp32), not bit for bit, so greedy output can change with which experts
-///    happen to be resident.
-///  - Exact: the CPU pool's ggml arithmetic - Q8_K / Q8_0 / Q8_1 per the layer's vec_dot types, the accumulation and
-///    reduction order of ggml's x86 dots (AVX2 code: an AVX-512 build of the pinned ggml has no other branches for
-///    these formats), and
-///    `expf_contract`, which the pool's SwiGLU takes too under Exact (`cpu::set_native_exact_swiglu`) - so a GPU hit is
-///    bit-identical to the CPU's result and the output does not depend on residency.  Slower; for regression
-///    tests, A/B runs and reproducible output.  Another CPU back end would need its own contract.
-enum class ExpertMath { Fast, Exact };
-void set_expert_math(ExpertMath m) noexcept;   ///< once, before any expert work
-/// Exact's Q5_K dots round the mins' sum as ggml's compiled C does: one FMA (GCC, Clang) or a product then a sum
-/// (MSVC).  `cpu::ggml_q5_K_mins_rounding()` probes it; set before any layout is built.
-void set_exact_q5_K_fma(bool fused) noexcept;
-ExpertMath expert_math() noexcept;
-/// The activation type the GPU's kernels take for a layer whose CPU vec_dot type is `cpu_act`: `cpu_act` under Exact,
-/// q8_1 (9) under Fast.
-int gpu_expert_act(int cpu_act) noexcept;
-/// Whether Exact has bit-exact GPU kernels for these weight and CPU activation types (Q4_K/Q5_K gate/up with Q8_K, and
-/// Q5_1 + Q8_1, Q8_0 + Q8_0 or Q4_K/Q5_K + Q8_K down).  Other formats only have the Fast kernels.
+/// Whether --expert-math exact (cpu::NativeFmt::exact: the CPU pool's ggml arithmetic on the GPU) has bit-exact GPU
+/// kernels for these weight and CPU activation types (Q4_K/Q5_K gate/up with Q8_K, and Q5_1 + Q8_1, Q8_0 + Q8_0 or
+/// Q4_K/Q5_K + Q8_K down).  Other formats only have the fast kernels.
 bool native_expert_exact_supported(int gu_type, int d_type, int gu_act, int d_act) noexcept;
 /// Whether the GPU has the dot products (native_expert_grouped) and the dequantizers (the prompt path) for a layer's
 /// gate/up and down formats at this geometry.  `fp_rows`: BF16, MXFP4 and NVFP4 too - the Inkling 2 path's, which
@@ -100,9 +80,10 @@ bool native_expert_exact_supported(int gu_type, int d_type, int gu_act, int d_ac
 /// the other paths' loaders and prompt kernels do neither.
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, bool fp_rows = false) noexcept;
 /// Exact's dot products alone, for their test: `n_rows` rows of `type` (Q4_K, Q5_K, Q5_1, Q8_0; `row_bytes` apart,
-/// device) against one activation row in the CPU's vec_dot type (`n` values, device) -> out[r] (device).
+/// device) against one activation row in the CPU's vec_dot type (`n` values, device) -> out[r] (device); `q5k_fma`:
+/// the Q5_K mins' rounding (cpu::NativeFmt::q5k_fma).
 void native_exact_dot_rows(int type, const void* rows, size_t row_bytes, int n_rows, const void* x, int64_t n,
-                           float* out, void* stream);
+                           bool q5k_fma, float* out, void* stream);
 /// Exact's Q8_0 quantizer of the hidden rows, for its test: n floats (device) -> n / 32 blocks of Q8_0 (device).
 void native_q8_0_contract_probe(const float* x, int64_t n, void* y, void* stream);
 

@@ -46,6 +46,8 @@ bool iq256_supported(int type) noexcept {
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
     init_once();
+    static const bool q5k_fma = ggml_q5_K_mins_rounding() == 1;   // this build's, probed once
+    f.q5k_fma = q5k_fma;
     if (tq_supported(gu_type) || tq_supported(d_type)) {   // not ggml types here: tq_cpu.hpp's
                                                            // kernels, q8_1 activations
         if (!tq_supported(gu_type) || !tq_supported(d_type)) {
@@ -134,12 +136,8 @@ bool q8k_avx1(int type) {
     return on && type == (int) GGML_TYPE_Q8_K;
 }
 #endif
-
-bool g_exact_swiglu = false;
 }   // namespace
 
-void set_native_exact_swiglu(bool on) noexcept { g_exact_swiglu = on; }
-bool native_exact_swiglu() noexcept { return g_exact_swiglu; }
 // the GPU's exact kernels' operations in their order: expf_contract(-g), 1 + it, g over that, times u
 float native_swiglu_exact(float g, float u) noexcept { return (g / (1.f + expf_contract(-g))) * u; }
 
@@ -344,7 +342,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         return cpu_avx2_ok() && v != nullptr && std::atoi(v) != 0;
     }();
     if (kq && f.gu_type == 12 && nt >= 2) {   // one token: ggml's own dot below (the same bits, less overhead)
-        kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+        kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1, f.exact);
         return;
     }
     // A format with only an AVX-2 kernel (IQ4_XS, #415) takes it on AVX-2 CPUs only: an AVX-512 CPU keeps ggml-cpu for
@@ -368,7 +366,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 #endif
     const ggml_vec_dot_t dot = traits(f.gu_type)->vec_dot;
     const int n = (int) f.n_embd;
-    const bool exact = g_exact_swiglu;
+    const bool exact = f.exact;
     for (int r = r0; r < r1; ++r) {
         const uint8_t* gr = blob + (size_t) r * f.gu_row;
         const uint8_t* ur = blob + f.up_off + (size_t) r * f.gu_row;

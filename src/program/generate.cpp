@@ -711,12 +711,8 @@ int lamina::program::run_paths(int argc, char** argv) {
         o.tier_cards.clear();
         o.adapt_every = 0;
     }
-    // before anything builds an expert layout or runs an expert: the GPU's kernels and the CPU pool's SwiGLU
-    lamina::kernels::set_expert_math(o.expert_math == "exact" ? lamina::kernels::ExpertMath::Exact
-                                                              : lamina::kernels::ExpertMath::Fast);
-    lamina::kernels::cpu::set_native_exact_swiglu(o.expert_math == "exact");
+    // how this build's ggml rounds the Q5_K dot's mins: --expert-math exact's Q5_K kernels need it known (below)
     const int q5k_mins = lamina::kernels::cpu::ggml_q5_K_mins_rounding();
-    lamina::kernels::set_exact_q5_K_fma(q5k_mins == 1);
     // every CUDA call from here on uses this device; the adaptive tier sets it on its own thread too
     const std::vector<lamina::core::GpuInfo> gpus = lamina::core::list_gpus();
     std::string gpu_why;
@@ -850,7 +846,7 @@ int lamina::program::run_paths(int argc, char** argv) {
         lamina::core::FileCheckOptions fo;
         fo.ple_gguf = o.ple_gguf;
         fo.hc_q8 = o.hc_q8;
-        fo.expert_exact = lamina::kernels::expert_math() == lamina::kernels::ExpertMath::Exact;
+        fo.expert_exact = o.expert_math == "exact";
         if (const std::string e = lamina::core::flash_file_problem(native_shards, fo); !e.empty()) {
             std::fprintf(stderr, "lamina: %s\n", e.c_str());
             return 1;
@@ -896,6 +892,8 @@ int lamina::program::run_paths(int argc, char** argv) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
+        // the run's expert math, each layer's: the GPU's kernels and the CPU pool's SwiGLU read it there
+        for (lamina::kernels::cpu::NativeFmt& f : xlay.fmt) f.exact = o.expert_math == "exact";
     }
     for (int64_t l = 0; l < xlay.n_layers; ++l) {
         const auto& f = xlay.fmt[(size_t) l];
@@ -905,9 +903,8 @@ int lamina::program::run_paths(int argc, char** argv) {
             return 1;
         }
         // exact's kernels cover the K-quant files' formats: refuse others here rather than at the first hit
-        if (lamina::kernels::expert_math() == lamina::kernels::ExpertMath::Exact &&
-            (!lamina::kernels::native_expert_exact_supported(f.gu_type, f.d_type, f.gu_act, f.d_act) ||
-             ((f.gu_type == 13 || f.d_type == 13) && q5k_mins < 0))) {
+        if (f.exact && (!lamina::kernels::native_expert_exact_supported(f.gu_type, f.d_type, f.gu_act, f.d_act) ||
+                        ((f.gu_type == 13 || f.d_type == 13) && q5k_mins < 0))) {
             std::fprintf(stderr,
                          "lamina: --expert-math exact has no bit-exact GPU kernels for layer "
                          "%lld's experts (GGML types %d / %d, activations %d / %d; Q5_K needs this build's "
