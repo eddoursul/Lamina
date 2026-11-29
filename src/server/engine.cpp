@@ -45,8 +45,9 @@ std::string fr(double v) { return py_repr(v); }
 // ---------------------------------------------------------------------------------------------- LaminaEngine
 double LaminaEngine::ready_timeout_s = 900.0;
 
-LaminaEngine::LaminaEngine(std::vector<std::string> args, std::string log, bool lazy)
-    : args_(std::move(args)), log_(std::move(log)) {
+LaminaEngine::LaminaEngine(std::vector<std::string> args, std::string log, bool lazy, EngineRunner runner)
+    : args_(std::move(args)), log_(std::move(log)),
+      runner_(runner ? std::move(runner) : EngineRunner(lamina::program::run)) {
     for (size_t i = 0; i + 1 < args_.size(); ++i) {
         if (args_[i] == "--native") model_path = args_[i + 1];
         if (args_[i] == "--max-context") max_context_ = std::atoll(args_[i + 1].c_str());
@@ -124,7 +125,7 @@ void LaminaEngine::start() {
         for (auto& a : own) ptrs.push_back(a.data());
         ptrs.push_back(nullptr);
         try {   // an error the engine throws ends it, not the server
-            rc_ = lamina::program::run((int) own.size(), ptrs.data());
+            rc_ = runner_((int) own.size(), ptrs.data());
         } catch (const std::exception& e) {
             std::fprintf(stderr, "lamina: the engine failed: %s\n", e.what());
             rc_ = 1;
@@ -414,6 +415,21 @@ bool LaminaEngine::note_line(const std::string& line) {
     return false;
 }
 
+bool LaminaEngine::progress_line(const std::string& line, int64_t* read, double* mean) {
+    const std::vector<std::string> f = split_ws(line);
+    if (f.size() < 3 || !digits(f[1]) || !digits(f[2])) return false;
+    const std::pair<int64_t, int64_t> pp(std::atoll(f[1].c_str()), std::atoll(f[2].c_str()));
+    const double ms = f.size() >= 4 ? std::atof(f[3].c_str()) : 0.0, m = f.size() >= 5 ? std::atof(f[4].c_str()) : -1;
+    update_progress([&](Progress& p) {
+        p.read = pp;
+        p.ms = ms;
+        p.tok_s_mean = m;
+    });
+    if (read) *read = pp.first;
+    if (mean) *mean = m;
+    return true;
+}
+
 void LaminaEngine::cache_line(const std::string& line) {
     json out = json::object();
     for (const auto& kv : split_ws(line)) {
@@ -674,19 +690,12 @@ void LaminaEngine::generate(const std::vector<int32_t>& ids, int64_t max_new, co
                 return;
             }
         } else if (starts_with(l, "PP ")) {
-            const std::vector<std::string> f = split_ws(l);
-            if (f.size() >= 3 && digits(f[1]) && digits(f[2])) {
-                const std::pair<int64_t, int64_t> pp(std::atoll(f[1].c_str()), std::atoll(f[2].c_str()));
-                const double ms = f.size() >= 4 ? std::atof(f[3].c_str()) : 0.0,
-                             mean = f.size() >= 5 ? std::atof(f[4].c_str()) : -1;
-                update_progress([&](Progress& p) {
-                    p.read = pp;
-                    p.ms = ms;
-                    p.tok_s_mean = mean;
-                });
+            int64_t read = 0;
+            double mean = -1;
+            if (progress_line(l, &read, &mean)) {
                 const double rate = mean > 0 ? mean : 0.0;
-                const int64_t chunk = pp.first - read_to;
-                read_to = pp.first;
+                const int64_t chunk = read - read_to;
+                read_to = read;
                 if (silence > 0 && rate > 0 && chunk > 0) allow = std::max(silence, kPpSlack * (double) chunk / rate);
             }
             if (cancel.is_set() || !calling(on_beat)) {

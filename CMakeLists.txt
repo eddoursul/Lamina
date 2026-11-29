@@ -1026,6 +1026,10 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     add_executable(media_path_test tests/server/media_path_test.cpp)
     target_link_libraries(media_path_test PRIVATE lamina_server_core)
     add_test(NAME media_path_test COMMAND media_path_test)
+    # the engine adapter against a scripted engine on its thread: the line protocol's two halves (CPU only)
+    add_executable(engine_peer_test tests/server/engine_peer_test.cpp)
+    target_link_libraries(engine_peer_test PRIVATE lamina_server_core)
+    add_test(NAME engine_peer_test COMMAND engine_peer_test)
     # the releases' programs: the server, with the engine in its process (the engine alone, `lamina-engine`, is for
     # tests and measurements and stays in the build folder)
     install(TARGETS lamina RUNTIME DESTINATION . COMPONENT lamina)
@@ -1061,6 +1065,7 @@ if(LAMINA_BUILD_TESTS)
              deterministic_adapt_help platform_memory_test
              platform_spill_test pretokenize_parity tokenizer_test sha256_base64_test
              ple_reader_selftest model_config_test params_test bench_test remote_model_test media_path_test
+             engine_peer_test
              cpu_floor_test q8_0_rows_test f16_bits_test)
     if(TEST ${_t})
       set_tests_properties(${_t} PROPERTIES LABELS cpu)

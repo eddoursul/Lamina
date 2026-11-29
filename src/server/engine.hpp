@@ -189,10 +189,15 @@ private:
     json info_ = json::object();
 };
 
+/// the engine's main, run on the engine's thread with the line protocol's channels set (lamina::program::run; a test's
+/// scripted engine)
+using EngineRunner = std::function<int(int argc, char** argv)>;
+
 class LaminaEngine : public Engine {
 public:
-    /// the engine's command line (without --serve), its log file (empty: none); starts it unless `lazy`
-    LaminaEngine(std::vector<std::string> args, std::string log, bool lazy = false);
+    /// the engine's command line (without --serve), its log file (empty: none); starts it unless `lazy`; `runner`: the
+    /// engine's main (none: lamina::program::run)
+    LaminaEngine(std::vector<std::string> args, std::string log, bool lazy = false, EngineRunner runner = {});
     ~LaminaEngine() override;
     void generate(const std::vector<int32_t>& ids, int64_t max_new, const json& sampling, Cancel& cancel,
                   const std::string& embeddings, const std::function<bool(int32_t)>& on_token,
@@ -230,6 +235,9 @@ private:
     /// an engine that ended under a request: EngineGivenUp with the fault's words, else EngineDied with its exit code
     [[noreturn]] void throw_stopped() const;
     bool note_line(const std::string& line);
+    /// a PP line (the prompt read so far: its tokens read and of all, the read's milliseconds, its mean rate) into the
+    /// progress, with the tokens read and the mean rate (-1: not given); false for a malformed one
+    bool progress_line(const std::string& line, int64_t* read = nullptr, double* mean = nullptr);
     /// a CACHE line: the prompt cache's state at READY and after each request (the Conversation cache card)
     void cache_line(const std::string& line);
     void parse_done(const std::string& line);
@@ -292,6 +300,7 @@ private:
 
     std::vector<std::string> args_;
     std::string log_;
+    EngineRunner runner_;
     std::thread thread_;
     std::shared_ptr<LineChannel> in_, out_;   // to the engine, from it
     std::atomic<bool> ended_{true};

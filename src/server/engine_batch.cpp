@@ -302,17 +302,7 @@ void LaminaEngine::control(Cancel& cancel, const std::function<void(int32_t)>& o
                 stopped = true;
             }
         } else if (starts_with(line, "PP ")) {
-            const std::vector<std::string> f = split_ws(line);
-            if (f.size() >= 3 && digits(f[1]) && digits(f[2])) {
-                const std::pair<int64_t, int64_t> pp(std::atoll(f[1].c_str()), std::atoll(f[2].c_str()));
-                const double ms = f.size() >= 4 ? std::atof(f[3].c_str()) : 0.0,
-                             mean = f.size() >= 5 ? std::atof(f[4].c_str()) : -1;
-                update_progress([&](Progress& p) {
-                    p.read = pp;
-                    p.ms = ms;
-                    p.tok_s_mean = mean;
-                });
-            }
+            progress_line(line);
             if (!stopped && cancel.is_set()) {   // #879: a Stop during the prompt read goes out at once
                 send("STOP");
                 stopped = true;
