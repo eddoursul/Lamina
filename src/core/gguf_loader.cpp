@@ -126,8 +126,8 @@ bool GgufLoader::read_ahead(const std::function<bool(const std::string&)>& want,
     pre_buf_.reset(new (std::nothrow) uint8_t[std::max<uint64_t>(total, 64)]);
     if (!pre_buf_) return true;   // the mapping's, then
     uint8_t* b = pre_buf_.get();
-    if (!lamina::platform::read_slices(runs, threads, uncached, (uint64_t) 32 << 20, [b](int) { return b; }, e))
-        return false;
+    const uint64_t piece = uncached ? lamina::platform::kUncachedPiece : lamina::platform::kCachedPiece;
+    if (!lamina::platform::read_slices(runs, threads, uncached, piece, [b](int) { return b; }, e)) return false;
     for (const auto& [t, o] : at) pre_[t] = b + o;
     return true;
 }

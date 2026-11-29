@@ -514,10 +514,10 @@ LoadStats load_experts_gguf(const std::vector<std::string>& shards, const std::v
     }
     std::string err;
     double seconds = 0.0;
-    // 2 MiB pieces through the OS file cache (IQ3_S's experts at 9.4-9.6 GiB/s on this PC, 9.3-9.5 at 4 MiB, 8.5 at
-    // 8, 7.5 at 32; at 1 MiB 9.5-9.6, but UD-Q4_K_XL's slices of up to 1.3 MB would be read in two parts), 8 MiB past
-    // it (4.4-4.5 GiB/s from this PC's drive, 8 to 64 MiB within 2%)
-    const uint64_t piece = (uint64_t) (uncached ? 8 : 2) << 20;
+    // the reader's pieces through the OS file cache (IQ3_S's experts at 9.4-9.6 GiB/s on this PC, 9.3-9.5 at 4 MiB, 8.5
+    // at 8, 7.5 at 32; at 1 MiB 9.5-9.6, but UD-Q4_K_XL's slices of up to 1.3 MB would be read in two parts), 8 MiB
+    // past it (4.4-4.5 GiB/s from this PC's drive, 8 to 64 MiB within 2%)
+    const uint64_t piece = uncached ? (uint64_t) 8 << 20 : lamina::platform::kCachedPiece;
     const bool ok = lamina::platform::read_slices(
         runs, std::max(1, threads), uncached, piece,
         [&](int g) -> uint8_t* { return ready && !ready(g) ? nullptr : layer_base[(size_t) g]; }, err, &seconds,

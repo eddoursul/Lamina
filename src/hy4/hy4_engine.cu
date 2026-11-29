@@ -598,8 +598,9 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
         read_bytes += (uint64_t) (2 * s.gsz + s.dsz) * (uint64_t) g.n_expert;
     }
     double read_s = 0;
-    const bool read_ok =
-        lamina::platform::read_slices(runs, std::max(1, threads), !file_cache, (uint64_t) 32 << 20, base, err, &read_s);
+    const bool read_ok = lamina::platform::read_slices(
+        runs, std::max(1, threads), !file_cache,
+        file_cache ? lamina::platform::kCachedPiece : lamina::platform::kUncachedPiece, base, err, &read_s);
     for (size_t i = 0; i < src.size(); ++i) base((int) i);   // every block made (or the allocation's end)
     if (alloc.joinable()) alloc.join();
     if (!read_ok) return false;

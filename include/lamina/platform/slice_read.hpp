@@ -29,6 +29,13 @@ struct SliceRun {
 /// for them; null: the read stops and fails).  `seconds`, if set, gets the time the reads took.  `done(group)`, if set,
 /// is called once every piece of the group's runs is in place, on the thread that read its last (the groups in no
 /// fixed order).
+/// The pieces through the OS file cache: each is read into a thread's buffer and copied out of it, fastest at a few
+/// MiB (this PC: Inkling 2's dense weights and experts at 14-15 GiB/s against 7.5-9.5 at 32 MiB, 12.5-13.3 at 1;
+/// Flash-Next's experts at 9.4-9.6 against 7.5).
+constexpr uint64_t kCachedPiece = (uint64_t) 2 << 20;
+/// Past the cache the drive sets the rate: 8 to 64 MiB within 2% from a file in large extents, and from one in some
+/// 150,000 (Hy4-flash's 105 GB shard here) 32 MiB 5% faster than 8.
+constexpr uint64_t kUncachedPiece = (uint64_t) 32 << 20;
 bool read_slices(const std::vector<SliceRun>& runs, int threads, bool uncached, uint64_t piece,
                  const std::function<uint8_t*(int)>& base, std::string& err, double* seconds = nullptr,
                  const std::function<void(int)>& done = nullptr);

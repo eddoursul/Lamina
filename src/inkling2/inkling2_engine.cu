@@ -701,6 +701,8 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
     }
 
     Loader L(gm);
+    // the reader's pieces (platform::kCachedPiece through the OS file cache)
+    const uint64_t read_piece = file_cache ? lamina::platform::kCachedPiece : lamina::platform::kUncachedPiece;
     if (!L.read_ahead(
             [](const std::string& n) {
                 return n.find("_exps.weight") == std::string::npos && n != "token_embd.weight";
@@ -721,7 +723,7 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
         uint8_t* b = m.embd.get();
         const std::vector<lamina::platform::SliceRun> run{
             {gm.shard(s).path(), gm.shard(s).data_start() + te->offset, n, 0, n, 1, 0}};
-        if (!lamina::platform::read_slices(run, threads, !file_cache, (uint64_t) 32 << 20, [b](int) { return b; }, err))
+        if (!lamina::platform::read_slices(run, threads, !file_cache, read_piece, [b](int) { return b; }, err))
             return false;
         m.tok_norm = L.floats("token_embd_norm.weight");
     }
@@ -832,8 +834,7 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
             {gm.shard(sg).path(), gm.shard(sg).data_start() + tg->offset, y.gl.down_off, 0, y.stride, E, 0},
             {gm.shard(sd).path(), gm.shard(sd).data_start() + td->offset, y.gl.bytes - y.gl.down_off, y.gl.down_off,
              y.stride, E, 0}};
-        if (!lamina::platform::read_slices(
-                runs, threads, !file_cache, (uint64_t) 32 << 20, [stage](int) { return stage; }, err))
+        if (!lamina::platform::read_slices(runs, threads, !file_cache, read_piece, [stage](int) { return stage; }, err))
             return false;
         // the bytes between one blob and the next: zeros (a prompt chunk's kernels read past a matrix's last row,
         // against zero activations: what they read there must be finite in the row's format)
