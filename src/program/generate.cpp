@@ -8,6 +8,7 @@
 #include "drive.hpp"
 #include "family_switch.hpp"
 #include "flash_options.hpp"
+#include "kv_grow.hpp"
 #include "lamina/artifact/draft_layer.hpp"
 #include "lamina/artifact/drafter.hpp"
 #include "lamina/artifact/gguf_split.hpp"
@@ -2446,30 +2447,13 @@ int lamina::program::run_paths(int argc, char** argv) {
             std::fprintf(stderr,
                          "lamina serve: the prompt path allocates its own buffers (too few cache slots to borrow)\n");
         mem_mark("the head and the prompt path");
-        // ---- THE ELASTIC K/V (--kv-grow; vmm.hpp; after Niko1221/Strata 0.1.40, 2fbe321 + 4da8a57).  Allocated for
-        // the whole --max-context up front, the K/V takes VRAM the expert cache could hold more experts in (at 200K,
-        // int8: 7,222 -> 6,142 slots on a 3090, -14% decode).  Now the K/V pools hold physical memory only for the
-        // cells the requests reach.  When a request needs more, the slots just below the prompt path's loan give up
-        // their experts (the CPU computes those from RAM, like any miss) and their whole chunks are mapped into the
-        // K/V; a later short request hands them back and the slots refill with the profile's hottest experts.
-        // Neither side's addresses move, so every captured graph stays valid.  The K/V's precision is unchanged.
-        struct KvGrow {
-            bool on = false;
-            int64_t top = 0, lo = 0;   // slots [lo, top) hold no expert; their
-                                       // whole chunks may be with the K/V
-            int64_t floor = 128;       // the cache keeps at least these slots
-            int64_t step = 8192;       // the K/V grows in whole steps of cells
-            int64_t cells = 0;         // what every K/V pool holds now
-            // out of the cache, not (yet) in the K/V; freed at the engine's end: they belong to no range (the
-            // in-process engine starts again in this process)
-            lamina::core::VmmPool spare;
-        } kvg;
-        int kv_short = 0;   // requests in a row far shorter than the K/V holds (kvg_trim after two)
+        // ---- the elastic K/V (--kv-grow, kv_grow.hpp).  The slots it takes must stay below every loan the prompt path
+        // can take.  Its buffers grow with the experts the cache does NOT hold (the prefetch area holds a layer's
+        // streamed experts, Prefill::bytes_for), and every slot given up adds one: so the bound is the loan for the
+        // longest chunk with a whole layer streamed, not the loan at start (that one let a later, larger loan reach the
+        // given-up slots).
+        KvGrow kvg;
         {
-            // The slots given up must stay below every loan the prompt path can take.  Its buffers grow with the
-            // experts the cache does NOT hold (the prefetch area holds a layer's streamed experts, Prefill::bytes_for),
-            // and every slot given up adds one: so the bound is the loan for the longest chunk with a whole layer
-            // streamed, not the loan at start (that one let a later, larger loan reach the given-up slots).
             int64_t top = xcache.slots();
             if (pbuf.lend) {
                 SlotLoan probe;
@@ -2478,250 +2462,25 @@ int lamina::program::run_paths(int argc, char** argv) {
                           ? std::min<int64_t>(probe.first, pbuf.loan.first >= 0 ? pbuf.loan.first : top)
                           : 0;   // no room for the worst loan: nothing can be given up
             }
-            if (const char* v = std::getenv("LAMINA_KV_GROW_STEP"); v != nullptr && std::atoll(v) > 0)
-                kvg.step = std::atoll(v);
-            // tests: the cache keeps this many slots (at or above the bound: the K/V grows into new VRAM only)
-            if (const char* v = std::getenv("LAMINA_KV_GROW_FLOOR"); v != nullptr && std::atoll(v) > 0)
-                kvg.floor = std::min<int64_t>(std::atoll(v), top);
-            kvg.floor = std::max<int64_t>(kvg.floor, (int64_t) pin1.size());   // the pinned slots stay
-                                                                               // with their experts
-            kvg.on = lamina::core::qsa_kv_elastic() && xcache.vmm_range() != nullptr && d_res != nullptr &&
-                     !host_res.empty() && srcp != nullptr && top >= kvg.floor;
-            if (kvg.on) {
-                // The whole context's K/V must fit: in the cache's slots between its floor (the pinned ones, if any)
-                // and the loan's, then in new VRAM once the cache is at its floor, as far as the VRAM free past
-                // --vram-reserve-mib goes (`--expert-cache auto` leaves the reserve alone; a smaller cache leaves
-                // more).  A context past that would stop the engine at its first request that long: "ERR the K/V
-                // cannot grow to this prompt" (917,504 cells on a 3090: 13.40 GiB needed, ~12.2 GiB of slots).
-                const uint64_t G = lamina::core::vmm_granularity();
-                const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.floor) + G - 1) / G);
-                const int64_t c1 = (int64_t) (xcache.slot_offset(top) / G);
-                size_t free_b = 0, total_b = 0;
-                cudaMemGetInfo(&free_b, &total_b);
-                const int64_t spare = std::max<int64_t>((int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20), 0);
-                const int64_t room = std::max<int64_t>(c1 - c0, 0) + spare / (int64_t) G;
-                auto need = [](int64_t cells) { return lamina::core::qsa_kv_elastic_need(cells + 64); };
-                if (need(o.max_context) > room) {
-                    int64_t fit = 0;   // the longest context, in whole K/V steps, whose K/V fits
-                    for (int64_t lo = 1, hi = o.max_context / kvg.step; lo <= hi;) {
-                        const int64_t mid = lo + (hi - lo) / 2;
-                        if (need(mid * kvg.step) <= room) {
-                            fit = mid * kvg.step;
-                            lo = mid + 1;
-                        } else hi = mid - 1;
-                    }
-                    const double gib = (double) G / 1073741824.0;
-                    char pins[64] = "";
-                    if (!pin1.empty())
-                        std::snprintf(pins, sizeof pins, ", or the main GPU's vram-only %.2f GiB lower",
-                                      (double) (need(o.max_context) - room) * gib + 0.05);
-                    std::fprintf(stderr,
-                                 "lamina serve: the elastic K/V needs %.2f GiB for the whole context and the main "
-                                 "GPU has %.2f for it (its cache's slots%s, the VRAM free past "
-                                 "--vram-reserve-mib): --max-context %lld at most here%s\n",
-                                 (double) need(o.max_context) * gib, (double) room * gib,
-                                 pin1.empty() ? "" : " past the pinned ones", (long long) fit, pins);
-                    return 1;
-                }
-            }
-            if (kvg.on) {
-                kvg.top = kvg.lo = top;
-                kvg.cells = lamina::core::qsa_kv_elastic_cells();
-                std::fprintf(stderr,
-                             "lamina serve: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB); the expert "
-                             "cache (%lld slots) gives the K/V room below slot %lld as the context grows\n",
-                             (long long) kvg.cells, (long long) o.max_context,
-                             (double) lamina::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
-                             (double) lamina::core::qsa_kv_elastic_full_bytes() / 1073741824.0,
-                             (long long) xcache.slots(), (long long) top);
-            } else if (lamina::core::qsa_kv_elastic()) {
-                // nothing can grow it later: the whole context now, in new VRAM
-                if (!lamina::core::qsa_kv_elastic_grow(o.max_context + 64, [] { return (lamina::core::VmmChunk) 0; })) {
-                    std::fprintf(stderr, "lamina serve: elastic K/V: the cache cannot give slots up here and the whole "
-                                         "K/V does not fit; start without --kv-grow\n");
-                    return 1;
-                }
-                std::fprintf(stderr,
-                             "lamina serve: elastic K/V: the cache cannot give slots up here; the whole K/V is "
-                             "mapped (%lld cells)\n",
-                             (long long) lamina::core::qsa_kv_elastic_cells());
-            }
+            KvGrow::Home home;
+            home.cache = &xcache;
+            home.res = &host_res;
+            home.d_res = d_res;
+            home.profile = &profile;
+            home.usage = &drive.d.usage;
+            home.src = srcp;
+            home.lay = &xlay;
+            home.n_expert = g.n_expert;
+            home.tier = &tier;
+            home.quiesce = [&] {
+                drive.join_adapt();
+                cudaDeviceSynchronize();
+                tier.apply_pending(true);
+                for (TierSlot& ts : tiers) ts.adapt.apply_pending(true);
+                cudaDeviceSynchronize();
+            };
+            if (!kvg.init(home, top, (int64_t) pin1.size(), o.max_context, o.vram_reserve_mib)) return 1;
         }
-        // nothing running on the device, the adaptive tiers' copies landed (a swap in flight could still be writing a
-        // slot given up here), and no adaptation round in progress
-        auto kv_quiesce = [&] {
-            drive.join_adapt();
-            cudaDeviceSynchronize();
-            tier.apply_pending(true);
-            for (TierSlot& ts : tiers) ts.adapt.apply_pending(true);
-            cudaDeviceSynchronize();
-        };
-        // Room for `cells` cells (rounded up to a step); false: no VRAM is left.
-        auto kvg_ensure = [&](int64_t cells) -> bool {
-            if (!kvg.on || cells <= kvg.cells) return true;
-            const int64_t target = std::min<int64_t>(o.max_context + 64, (cells + kvg.step - 1) / kvg.step * kvg.step);
-            const int64_t need = lamina::core::qsa_kv_elastic_need(target);
-            if (need == 0) {
-                kvg.cells = lamina::core::qsa_kv_elastic_cells();
-                return true;
-            }
-            kv_quiesce();
-            lamina::core::VmmRange& r = *xcache.vmm_range();
-            const uint64_t G = lamina::core::vmm_granularity();
-            std::vector<int32_t> owner;   // slot -> residency index
-            // The slots given up are the ones just below the prompt path's loan, and the loan is most of the cache:
-            // they hold experts of middling heat.  So an expert there that is hotter than the coldest one in the loan
-            // region moves into that one's slot (a device copy), and the coldest is given up instead - the cache then
-            // holds what a smaller cache would.  Heat: the adaptive tier's routing counts, then the profile's rank.
-            std::vector<int32_t> rank;
-            std::vector<std::pair<float, int32_t>> cold;   // the loan region's residents, hottest first
-            auto heat = [&](int32_t i) -> float {
-                const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) i];
-                return u * 1048576.0f - (float) rank[(size_t) i];
-            };
-            const auto& lay = xlay;
-            int64_t gave = 0, moved = 0;
-            auto freeable = [&]() -> int64_t {   // mapped chunks wholly inside [lo, top):
-                                                 // a chunk a live slot shares stays
-                const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.lo) + G - 1) / G);
-                const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
-                int64_t k = 0;
-                for (int64_t c = c0; c < c1; ++c) k += r.mapped(c) ? 1 : 0;
-                return k;
-            };
-            while ((int64_t) kvg.spare.size() + freeable() < need && kvg.lo > kvg.floor) {
-                if (owner.empty()) {
-                    owner.assign((size_t) xcache.slots(), -1);
-                    for (size_t i = 0; i < host_res.size(); ++i)
-                        if (host_res[i] >= 0 && host_res[i] < xcache.slots()) owner[(size_t) host_res[i]] = (int32_t) i;
-                    rank.assign(host_res.size(), (int32_t) profile.size());
-                    for (size_t k = 0; k < profile.size(); ++k)
-                        rank[(size_t) profile[k].first * (size_t) g.n_expert + (size_t) profile[k].second] =
-                            (int32_t) k;
-                    for (size_t i = 0; i < host_res.size(); ++i)
-                        if (host_res[i] >= kvg.top) cold.emplace_back(heat((int32_t) i), (int32_t) i);
-                    std::sort(cold.begin(), cold.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-                }
-                --kvg.lo;
-                ++gave;
-                if (const int32_t oi = owner[(size_t) kvg.lo]; oi >= 0) {
-                    const int64_t layer = oi / g.n_expert;
-                    int32_t vi = -1;
-                    if (!cold.empty() && cold.back().first < heat(oi)) {
-                        vi = cold.back().second;
-                        const int32_t vs = host_res[(size_t) vi];
-                        if (xcache.slot_offset(vs + 1) - xcache.slot_offset(vs) <
-                                (uint64_t) lamina::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(layer)) ||
-                            cudaMemcpy(xcache.device_slot(vs), xcache.device_slot((int32_t) kvg.lo),
-                                       (size_t) lay.blob_bytes(layer), cudaMemcpyDeviceToDevice) != cudaSuccess)
-                            vi = -1;
-                        else {
-                            cold.pop_back();
-                            host_res[(size_t) oi] = vs;
-                            host_res[(size_t) vi] = lamina::core::kNotResident;
-                            ++moved;
-                        }
-                    }
-                    if (vi < 0) host_res[(size_t) oi] = lamina::core::kNotResident;
-                }
-            }
-            // a device-to-device cudaMemcpy does not wait for the copy: the moves still read the slots given up, and
-            // a chunk unmapped under a copy faults it
-            if (gave > 0 && cudaDeviceSynchronize() != cudaSuccess) {
-                std::fprintf(stderr, "lamina serve: moving experts for the K/V failed: %s\n",
-                             cudaGetErrorString(cudaGetLastError()));
-                return false;
-            }
-            tier.drop_free_slots(kvg.lo, kvg.top);   // no adaptive move may target a slot given up
-            {
-                const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.lo) + G - 1) / G);
-                const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
-                kvg.spare.unmap_from(r, c0, c1);
-            }
-            if (gave > 0 && res_put(d_res, host_res) != cudaSuccess) return false;
-            int64_t fresh = 0;
-            const bool ok = lamina::core::qsa_kv_elastic_grow(target, [&]() -> lamina::core::VmmChunk {
-                if (kvg.spare.empty()) {
-                    ++fresh;
-                    return 0;
-                }   // the cache is at its floor: new memory
-                return kvg.spare.take();
-            });
-            kvg.cells = lamina::core::qsa_kv_elastic_cells();
-            std::fprintf(stderr,
-                         "lamina serve: K/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for "
-                         "it, %lld hotter experts moved to colder ones' slots (%lld of %lld slots hold experts)%s\n",
-                         (long long) kvg.cells, (double) lamina::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
-                         (long long) gave, (long long) moved, (long long) (kvg.lo + (xcache.slots() - kvg.top)),
-                         (long long) xcache.slots(), fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
-            if (!ok)
-                std::fprintf(stderr, "lamina serve: the K/V could not grow to %lld cells (%s)\n", (long long) target,
-                             cudaGetErrorString(cudaGetLastError()));
-            return ok;
-        };
-        // A request that needs far fewer cells than the K/V holds gives the rest back: the slots refill with the
-        // profile's hottest experts the GPU does not hold.  False: a CUDA failure left the tier half-changed.
-        auto kvg_trim = [&](int64_t cells) -> bool {
-            if (!kvg.on) return true;
-            const int64_t target = std::max<int64_t>(kvg.step, (cells + kvg.step - 1) / kvg.step * kvg.step);
-            if (kvg.cells < target + 2 * kvg.step || kvg.lo >= kvg.top) return true;
-            kv_quiesce();
-            lamina::core::qsa_kv_elastic_shrink(target, [&](lamina::core::VmmChunk h) { kvg.spare.give(h); });
-            kvg.cells = lamina::core::qsa_kv_elastic_cells();
-            lamina::core::VmmRange& r = *xcache.vmm_range();
-            const uint64_t G = lamina::core::vmm_granularity();
-            const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
-            {   // one run from the lowest unmapped chunk, as long as the chunks handed back last (one access call)
-                const int64_t c0 = (int64_t) (xcache.slot_offset(kvg.lo) / G);
-                int64_t cend = c0, need = (int64_t) kvg.spare.size();
-                while (cend < c1 && need > 0) need -= r.mapped(cend++) ? 0 : 1;
-                if (!r.map_range(c0, cend, [&] { return kvg.spare.take(); }))
-                    std::fprintf(stderr, "lamina serve: the expert cache could not take its VRAM back from the K/V\n");
-            }
-            const int64_t lo0 = kvg.lo;
-            while (kvg.lo < kvg.top) {   // a slot whose chunks are all mapped again holds an expert again
-                const int64_t a = (int64_t) (xcache.slot_offset(kvg.lo) / G);
-                const int64_t b = (int64_t) ((xcache.slot_offset(kvg.lo + 1) + G - 1) / G);
-                bool all = true;
-                for (int64_t c = a; c < b && all; ++c) all = r.mapped(c);
-                if (!all) break;
-                ++kvg.lo;
-            }
-            // the refills on one stream and one sync (a blocking copy each is a driver round trip per expert)
-            const auto& lay = xlay;
-            std::vector<std::pair<size_t, int32_t>> filled;   // (residency index, slot), resident once landed
-            size_t pi = 0;
-            for (int64_t s = lo0; s < kvg.lo; ++s) {
-                const uint64_t room = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
-                for (; pi < profile.size(); ++pi) {
-                    const int32_t l = profile[pi].first, e = profile[pi].second;
-                    const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
-                    if (host_res[i] >= 0 ||
-                        (uint64_t) lamina::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(l)) > room)
-                        continue;
-                    const uint8_t* b = srcp->blob(l, e);
-                    if (b == nullptr) continue;
-                    cudaMemcpyAsync(xcache.device_slot((int32_t) s), b, (size_t) lay.blob_bytes(l),
-                                    cudaMemcpyHostToDevice, nullptr);
-                    filled.emplace_back(i, (int32_t) s);
-                    ++pi;
-                    break;
-                }
-            }
-            if (cudaDeviceSynchronize() != cudaSuccess) {
-                std::fprintf(stderr, "lamina serve: refilling the expert cache failed: %s\n",
-                             cudaGetErrorString(cudaGetLastError()));
-                return false;
-            }
-            for (const auto& [i, s] : filled) host_res[i] = s;
-            if (res_put(d_res, host_res) != cudaSuccess) return false;
-            kvg.spare.release_all();   // new ones, if any
-            std::fprintf(stderr,
-                         "lamina serve: K/V trimmed to %lld cells; %lld slots back to the expert cache, refilled "
-                         "from the profile\n",
-                         (long long) kvg.cells, (long long) (kvg.lo - lo0));
-            return true;
-        };
         lamina::core::Verifier ver;
         lamina::core::VerifyHits vh;
         vh.res = host_res.data();
@@ -2782,7 +2541,7 @@ int lamina::program::run_paths(int argc, char** argv) {
         lamina::core::PromptCache pcache(g, ss, kv_states, main_cs, o.cache.chain, (uint64_t) o.cache.park_mib << 20,
                                          (size_t) o.cache.park_slots, o.cache.min_tokens);
         // the elastic K/V: a parked conversation's restore (or the live one's park) copies all its cells
-        if (kvg.on) pcache.ensure_kv = [&](int64_t cells) { return kvg_ensure(cells + 256); };
+        if (kvg.on) pcache.ensure_kv = [&](int64_t cells) { return kvg.ensure(cells + 256); };
         // --ram-reserve-mib: the expert arena is pinned, so the parked conversations are what the RAM gives way to.
         // A 16 GiB park beside a 101 GiB arena on a 125 GiB PC swapped the rest of the system to a halt for hours.
         uint64_t ram_now = 0;
@@ -2870,7 +2629,7 @@ int lamina::program::run_paths(int argc, char** argv) {
             tier.apply_pending(true);
             for (TierSlot& ts : tiers) ts.adapt.apply_pending(true);
             pbuf.use_helper(true);
-            if ((kvg.on && !kvg_ensure(wn + 256)) || !pbuf.take(wn, err) || !prefill.run(wtok.data(), wn, 0, err) ||
+            if ((kvg.on && !kvg.ensure(wn + 256)) || !pbuf.take(wn, err) || !prefill.run(wtok.data(), wn, 0, err) ||
                 !pbuf.give_back(*srcp, err)) {
                 std::fprintf(stderr, "lamina serve: the warm-up: %s\n",
                              err.empty() ? "no VRAM for its cells" : err.c_str());
@@ -3096,7 +2855,7 @@ int lamina::program::run_paths(int argc, char** argv) {
                         if (!l.plan((bytes + 255) & ~255ull)) {
                             why = "GPU " + std::to_string(dev) + "'s expert cache cannot spare " +
                                   std::to_string(bytes >> 20) + " MiB";
-                        } else if (l.cache == &xcache && kvg.on && l.first < kvg.top) {
+                        } else if (kvg.reaches(l)) {
                             // (the slots below the prompt path's worst loan are the elastic K/V's to take)
                             why = "the main GPU's cache lends " +
                                   std::to_string(((uint64_t) xcache.bytes() - l.offset(kvg.top)) >> 20) +
@@ -3222,27 +2981,10 @@ int lamina::program::run_paths(int argc, char** argv) {
                 mrope_identity = !geni;
             }
             prefill.embd_rows = geni ? row_ptr.data() : nullptr;
-            // the elastic K/V: room for this prompt before the prompt cache restores or the prompt path writes a cell
-            // (the decode grows it further).  A K/V far longer than the request is given back only after two such
-            // requests in a row: an agent's short side requests (a title, a summary) between the turns of a long
-            // conversation would otherwise shrink it and grow it again every turn.
-            if (kvg.on) {
-                if (n + 256 > kvg.cells) {
-                    kv_short = 0;
-                    if (!kvg_ensure(n + 256)) {   // the tier may be half-changed: stop, as for a CUDA failure
-                        serve_print("ERR the K/V cannot grow to this prompt: no VRAM is left\n");
-                        return 1;
-                    }
-                } else if (kvg.cells >=
-                           std::max<int64_t>(kvg.step, (n + 256 + kvg.step - 1) / kvg.step * kvg.step) + 2 * kvg.step) {
-                    // never below the live sequence: the prompt cache may stash all of its cells next
-                    if (++kv_short >= 2 && !kvg_trim(std::max<int64_t>(n, pcache.live_cells()) + 256)) {
-                        serve_print("ERR the K/V could not give its VRAM back to the expert cache\n");
-                        return 1;
-                    }
-                } else {
-                    kv_short = 0;
-                }
+            // the elastic K/V: room for this prompt (KvGrow::fit)
+            if (const char* no = kvg.fit(n, pcache.live_cells())) {
+                serve_print("ERR %s\n", no);
+                return 1;
             }
             const lamina::kernels::SamplerParams req_sp = lamina::program::sampler_params(req_smp);
             ver.set_sampling(req_sp);
@@ -3354,7 +3096,7 @@ int lamina::program::run_paths(int argc, char** argv) {
                 std::vector<lamina::prefill::PrefillStats> prof0_st;
                 for (int st = 0; o.prefill_profile && split_on && st < psplit.stages(); ++st)
                     prof0_st.push_back(psplit.stats(st));
-                if (kvg.on && pbuf.lend && pbuf.loan.first >= 0 && pbuf.loan.first < kvg.top && kvg.lo < kvg.top) {
+                if (pbuf.lend && kvg.reaches(pbuf.loan) && kvg.lo < kvg.top) {
                     report("the prompt path's loan reached the slots the elastic K/V took (a bug: --no-kv-grow)");
                     return 1;
                 }
@@ -3627,7 +3369,7 @@ int lamina::program::run_paths(int argc, char** argv) {
                 }
                 if (p + T > o.max_context) break;
                 // the elastic K/V: the window's cells and the drafter's beyond them
-                if (kvg.on && p + T + 64 > kvg.cells && !kvg_ensure(p + T + 64)) {
+                if (kvg.on && p + T + 64 > kvg.cells && !kvg.ensure(p + T + 64)) {
                     drive.join_adapt();
                     report("the K/V cannot grow: no VRAM is left");
                     return 1;
