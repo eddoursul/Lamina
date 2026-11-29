@@ -2088,15 +2088,15 @@ struct Engine {
                  : hy4p::k_attn_dec<false>) <<<dim3(n_split, H / hy4p::kQRows, T), 256, sizeof(hy4p::AttnSmem), st>>>(
                 qabs, l.kv, cells, counts, ld, H, per, 1.0f / sqrtf((float) g.k_head), part, n_split);
             if (fz)
-                hy4k::k_mla_merge_q<<<dim3(H, T), 128, 0, st>>>(part, l.sinks, reinterpret_cast<hy4k::Q81*>(attq), H,
-                                                                n_split);
-            else hy4k::k_mla_merge<<<dim3(H, T), 128, 0, st>>>(part, l.sinks, att, H, n_split);
+                hy4k::k_mla_merge<true>
+                    <<<dim3(H, T), 128, 0, st>>>(part, l.sinks, reinterpret_cast<hy4k::Q81*>(attq), H, n_split);
+            else hy4k::k_mla_merge<false><<<dim3(H, T), 128, 0, st>>>(part, l.sinks, att, H, n_split);
         } else {
             const int n_chunks = (ld + hy4k::kAttnChunk - 1) / hy4k::kAttnChunk;
             const size_t smem = (size_t) hy4k::kAttnChunk * hy4k::kKvRowPad * sizeof(__half);
             (l.kv_q8 ? hy4k::k_mla_chunk<true> : hy4k::k_mla_chunk<false>) <<<dim3(n_chunks, T), 256, smem, st>>>(
                 qabs, l.kv, cells, counts, ld, H, 1.0f / sqrtf((float) g.k_head), part, n_chunks);
-            hy4k::k_mla_merge<<<dim3(H, T), 128, 0, st>>>(part, l.sinks, att, H, n_chunks);
+            hy4k::k_mla_merge<false><<<dim3(H, T), 128, 0, st>>>(part, l.sinks, att, H, n_chunks);
         }
         ph(6);
         if (!fz || H % hy4p::kQRows != 0) quant(att, (int64_t) T * H, hy4k::kLatent, attq);
@@ -2308,7 +2308,7 @@ struct Engine {
     /// iHC's post of the decode's T rows: X += y * post, a thread a column of every stream
     void hc_post(int T) {
         const int N = (int) m->g.n_embd;
-        hy4k::k_hc_post_c<<<dim3((unsigned) ((N + 255) / 256), T), 256, 0, st>>>(X, y, post, (int) m->g.hc, N);
+        hy4k::k_hc_post<<<dim3((unsigned) ((N + 255) / 256), T), 256, 0, st>>>(X, y, post, (int) m->g.hc, N);
     }
     /// The MoE layer's output in y: the CPU's rows merged, the weighted sum, routed_up, the shared expert added, the
     /// norm `post_fused`: y left as routed_up's (the caller adds the shared expert's and norms it with iHC's post)
@@ -4233,7 +4233,7 @@ struct Prompt {
         hy4k::k_hc_pre<<<T, 256, 0, st>>>(Xc, l.hca_fn, l.hca_scale, l.hca_base, hc, N, 2 * hc, g.eps, g.hc_eps,
                                           g.hc_mag, postc, xh, l.attn_norm, xn, g.eps);
         attend(l, T, p0);
-        hy4k::k_hc_post<<<T, hy4k::kThreads, 0, st>>>(Xc, y, postc, hc, N);
+        hy4k::k_hc_post<<<dim3(1, T), hy4k::kThreads, 0, st>>>(Xc, y, postc, hc, N);
         hy4k::k_hc_pre<<<T, 256, 0, st>>>(Xc, l.hcf_fn, l.hcf_scale, l.hcf_base, hc, N, 2 * hc, g.eps, g.hc_eps,
                                           g.hc_mag, postc, xh, l.ffn_norm, xn, g.eps);
         q8(xn, T, N, xq);
@@ -4395,7 +4395,7 @@ struct Prompt {
             dense(l.f_down, subq, n, y + (size_t) r0 * N);
         }
         hy4k::k_rms_inplace<<<T, hy4k::kThreads, 0, st>>>(y, l.post_ffw, N, g.eps);
-        hy4k::k_hc_post<<<T, hy4k::kThreads, 0, st>>>(Xc, y, postc, hc, N);
+        hy4k::k_hc_post<<<dim3(1, T), hy4k::kThreads, 0, st>>>(Xc, y, postc, hc, N);
     }
 
     // ---- the routed experts.  The host takes each layer's routing, hands every entry to a GPU (its expert's slot,
@@ -4710,7 +4710,8 @@ struct Prompt {
         dense(l.r_up, mq, T, yr);
         hy4k::k_add<<<blocks((int64_t) T * N), hy4k::kThreads, 0, st>>>(yr, sy + (size_t) r0 * N, (int64_t) T * N);
         hy4k::k_rms_inplace<<<T, hy4k::kThreads, 0, st>>>(yr, l.post_ffw, N, g.eps);
-        hy4k::k_hc_post<<<T, hy4k::kThreads, 0, st>>>(X + (size_t) r0 * hc * N, yr, post + (size_t) r0 * hc, hc, N);
+        hy4k::k_hc_post<<<dim3(1, T), hy4k::kThreads, 0, st>>>(X + (size_t) r0 * hc * N, yr, post + (size_t) r0 * hc,
+                                                               hc, N);
     }
     /// The chunk's MoE over its T rows in one piece: the plan, every GPU's experts (the ones no GPU holds streamed
     /// once), the sums, routed_up, the shared expert's rows added, the norm, iHC's post.  `shared_done`: the sub-chunks

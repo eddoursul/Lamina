@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace hy4k {
 
@@ -203,21 +204,11 @@ __global__ void __launch_bounds__(256) k_hc_pre2(const float* X, const float* pa
     }
 }
 
-/// k_hc_post over columns: grid (ceil(n / 256), T), a thread a column of every stream.
-__global__ void k_hc_post_c(float* X, const float* y, const float* post, int hc, int n) {
-    const int t = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= n) return;
-    const float v = y[(size_t) t * n + c];
-    for (int i = 0; i < hc; ++i) {
-        float& x = X[((size_t) t * hc + i) * n + c];
-        x = x + v * post[(size_t) t * hc + i];
-    }
-}
-
-/// iHC's post: X[t][i] += y[t] * post[t][i] for every stream (y already post-normed).
+/// iHC's post: X[t][i] += y[t] * post[t][i] for every stream (y already post-normed). Grid (column blocks, T), a
+/// thread a column of every stream, striding over the columns past the grid's.
 __global__ void k_hc_post(float* X, const float* y, const float* post, int hc, int n) {
-    const int t = blockIdx.x;
-    for (int c = threadIdx.x; c < n; c += blockDim.x) {
+    const int t = blockIdx.y;
+    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < n; c += gridDim.x * blockDim.x) {
         const float v = y[(size_t) t * n + c];
         for (int i = 0; i < hc; ++i) {
             float& x = X[((size_t) t * hc + i) * n + c];
@@ -510,8 +501,11 @@ __global__ void __launch_bounds__(256) k_mla_chunk(const float* q, const void* c
 }
 
 /// The chunks merged with the sink: out[t][h] = (sum_k acc_k e^(m_k - M)) / (e^(sink_h - M) + sum_k l_k e^(m_k - M)),
-/// M = max(sink_h, m_k).  A block per (h, t), 128 threads (4 values of 512 each).
-__global__ void k_mla_merge(const float* part, const float* sinks, float* out, int H, int n_chunks) {
+/// M = max(sink_h, m_k), written as floats or (Q) quantized into q8_1 rows ([t][h] rows of 512).  A block per
+/// (h, t), 128 threads (4 values of 512 each).
+template <bool Q>
+__global__ void k_mla_merge(const float* part, const float* sinks, std::conditional_t<Q, Q81, float>* out, int H,
+                            int n_chunks) {
     const int h = blockIdx.x, t = blockIdx.y;
     const float* p0 = part + ((size_t) t * n_chunks * H + h) * (kLatent + 2);
     const size_t step = (size_t) H * (kLatent + 2);
@@ -529,7 +523,8 @@ __global__ void k_mla_merge(const float* part, const float* sinks, float* out, i
             const float m = p0[k * step];
             if (m != -INFINITY) acc += p0[k * step + 2 + d] * expf(m - M);
         }
-        out[((size_t) t * H + h) * kLatent + d] = acc * inv;
+        if constexpr (Q) q81_warp(acc * inv, out + (((size_t) t * H + h) * kLatent + d) / 32, threadIdx.x & 31);
+        else out[((size_t) t * H + h) * kLatent + d] = acc * inv;
     }
 }
 
@@ -594,30 +589,6 @@ __global__ void __launch_bounds__(256) k_qsplit_rope_q(const float* q, Q81* qnq,
             dq[2 * i] = x0 * c - x1 * s;
             dq[2 * i + 1] = x0 * s + x1 * c;
         }
-    }
-}
-
-/// k_mla_merge with its output quantized into q8_1 rows ([t][h] rows of 512) instead of written.  A block per (h, t),
-/// 128 threads.
-__global__ void k_mla_merge_q(const float* part, const float* sinks, Q81* out, int H, int n_chunks) {
-    const int h = blockIdx.x, t = blockIdx.y;
-    const float* p0 = part + ((size_t) t * n_chunks * H + h) * (kLatent + 2);
-    const size_t step = (size_t) H * (kLatent + 2);
-    float M = sinks[h];
-    for (int k = 0; k < n_chunks; ++k) M = fmaxf(M, p0[k * step]);
-    float L = expf(sinks[h] - M);
-    for (int k = 0; k < n_chunks; ++k) {
-        const float m = p0[k * step];
-        if (m != -INFINITY) L += p0[k * step + 1] * expf(m - M);
-    }
-    const float inv = 1.f / L;
-    for (int d = threadIdx.x; d < kLatent; d += blockDim.x) {
-        float acc = 0.f;
-        for (int k = 0; k < n_chunks; ++k) {
-            const float m = p0[k * step];
-            if (m != -INFINITY) acc += p0[k * step + 2 + d] * expf(m - M);
-        }
-        q81_warp(acc * inv, out + (((size_t) t * H + h) * kLatent + d) / 32, threadIdx.x & 31);
     }
 }
 
