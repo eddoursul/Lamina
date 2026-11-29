@@ -5060,10 +5060,9 @@ int lamina::program::run_paths(int argc, char** argv) {
         return 0;
     }
 
-    // ---- the prompt's conditioning positions [0, n_prompt - 1) in batched chunks.  The token loop
-    // then starts at the last prompt position, whose prediction is the first generated token.
+    // ---- the prompt's conditioning positions [0, n_prompt - 1) in batched chunks.  The verify windows then start
+    // at the last prompt position (0: a one-token prompt), whose prediction is the first generated token.
     int64_t pos_start = 0;
-    int64_t spec_pos = 0;   // where the speculative loop starts (0 = not used)
     lamina::prefill::Prefill prefill;
     lamina::prefill::ExpertRunner offload;
     lamina::prefill::PromptSplit psplit;   // (its second stage refers to the first: destroyed before it)
@@ -5206,8 +5205,6 @@ int lamina::program::run_paths(int argc, char** argv) {
         }
     }
 
-    spec_pos = pos_start;   // the last prompt token is the first verify window
-
     // ======================================= SPECULATIVE DECODING =======================================
     //
     // Each round verifies [the last emitted token, drafts...] in one window; the window's argmax after token t
@@ -5215,7 +5212,7 @@ int lamina::program::run_paths(int argc, char** argv) {
     // round emits (accepted drafts + 1) tokens.  `commit` keeps the state of the tokens that were emitted.
     const bool ended = o.stop_eos && !produced.empty() &&
                        std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) produced.back()) != o.eos_ids.end();
-    if (spec_pos > 0 && (int64_t) produced.size() < o.max_new && !ended) {
+    if ((int64_t) produced.size() < o.max_new && !ended) {
         auto read_ids = [](const std::string& path, std::vector<int64_t>& ids) {
             std::ifstream in(path);
             std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -5278,7 +5275,7 @@ int lamina::program::run_paths(int argc, char** argv) {
         const int64_t pcie0 = drive.d.pcie_experts;
         if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         if (o.prefill_chunk > 0 && n_prompt > 1) add_prompt_usage(drive.d.usage, prefill.routed(), g.n_expert);
-        int64_t p = spec_pos;
+        int64_t p = pos_start;   // the last prompt token is the first verify window
         int32_t x = (int32_t) tok;
         const int W = o.max_window();
         std::vector<int32_t> drafts((size_t) W, 0);
