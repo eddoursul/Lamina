@@ -668,10 +668,6 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
         return;
     } catch (const QueueWaitExpired&) {
         if (turn.owns_lock()) turn.unlock();
-        {
-            std::lock_guard<std::mutex> lk(status_mu);
-            ++queue_timeouts;
-        }
         outer_finally();
         throw;
     }

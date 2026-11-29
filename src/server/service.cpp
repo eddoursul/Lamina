@@ -498,10 +498,7 @@ std::optional<bool> Service::reserve_inference() {
     std::lock_guard<std::mutex> lk(status_mu);
     if (draining) return std::nullopt;
     const auto limit = admission_limit();
-    if (limit && admission_reserved >= *limit) {
-        ++admission_rejected;
-        return false;
-    }
+    if (limit && admission_reserved >= *limit) return false;
     ++admission_reserved;
     return true;
 }
@@ -702,13 +699,7 @@ void Service::apply_setting(const std::string& key, const json& v) {
 }
 
 void Service::note_client_disconnect(Cancel& cancel) {
-    // cancel once; count only work that was still queued or active when the client left
-    std::lock_guard<std::mutex> lk(status_mu);
-    if (!cancel.is_set()) {
-        const bool active = terminal_requests.count(cancel.request_id) > 0;
-        cancel.set();
-        if (active) ++client_disconnect_cancels;
-    }
+    cancel.set();   // the client left: its request stops, queued or at its next step
 }
 
 std::vector<std::string> Service::model_names() const {

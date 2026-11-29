@@ -112,7 +112,7 @@ public:
     double started_at;
     std::string instance_id;
     std::map<std::string, json> terminal_requests;   ///< queued or running requests, by id
-    int64_t admission_reserved = 0, admission_rejected = 0, queue_timeouts = 0, client_disconnect_cancels = 0;
+    int64_t admission_reserved = 0;
     bool draining = false;
     std::set<Cancel*> active_cancels;
     std::deque<std::shared_ptr<json>> api_requests;   ///< the request monitor (/api-monitor), when on
