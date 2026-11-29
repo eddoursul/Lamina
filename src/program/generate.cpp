@@ -2463,7 +2463,6 @@ int lamina::program::run_paths(int argc, char** argv) {
             // out of the cache, not (yet) in the K/V; freed at the engine's end: they belong to no range (the
             // in-process engine starts again in this process)
             lamina::core::VmmPool spare;
-            int64_t grows = 0, trims = 0, fresh = 0, evicted = 0, refilled = 0;
         } kvg;
         int kv_short = 0;   // requests in a row far shorter than the K/V holds (kvg_trim after two)
         {
@@ -2624,7 +2623,6 @@ int lamina::program::run_paths(int argc, char** argv) {
                         }
                     }
                     if (vi < 0) host_res[(size_t) oi] = lamina::core::kNotResident;
-                    ++kvg.evicted;
                 }
             }
             // a device-to-device cudaMemcpy does not wait for the copy: the moves still read the slots given up, and
@@ -2649,9 +2647,7 @@ int lamina::program::run_paths(int argc, char** argv) {
                 }   // the cache is at its floor: new memory
                 return kvg.spare.take();
             });
-            kvg.fresh += fresh;
             kvg.cells = lamina::core::qsa_kv_elastic_cells();
-            ++kvg.grows;
             std::fprintf(stderr,
                          "lamina serve: K/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for "
                          "it, %lld hotter experts moved to colder ones' slots (%lld of %lld slots hold experts)%s\n",
@@ -2718,10 +2714,8 @@ int lamina::program::run_paths(int argc, char** argv) {
                 return false;
             }
             for (const auto& [i, s] : filled) host_res[i] = s;
-            kvg.refilled += (int64_t) filled.size();
             if (res_put(d_res, host_res) != cudaSuccess) return false;
             kvg.spare.release_all();   // new ones, if any
-            ++kvg.trims;
             std::fprintf(stderr,
                          "lamina serve: K/V trimmed to %lld cells; %lld slots back to the expert cache, refilled "
                          "from the profile\n",
