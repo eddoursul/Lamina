@@ -5,6 +5,8 @@
 // for every q8_1 layout MMQ reads (D4: Q8_0 IQ4_NL Q2_0 IQ3_S, DS4: Q5_1 Q4_K, D2S6: Q2_K), on rows routed as the
 // prompt path routes them (10 of 512 experts a token, grouped by expert), with an all-zero token and row counts that
 // are multiples of nothing.  --bench: both forms at a batch of 8192 rows (the engine's), ms and the rows' bytes moved.
+// And the engine's own q8_1 rows (quantize_q8_1_rows, the GPU experts' activations) against ggml's
+// quantize_row_q8_1_cuda, built as llama.cpp builds it (fast math): the same blocks, scales, sums and codes.
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/prefill/kernels.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
@@ -23,6 +25,11 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+// ggml-cuda's quantize.cuh (its common.cuh's internals stay out of this file)
+void quantize_row_q8_1_cuda(const float* x, const int32_t* ids, void* vy, ggml_type type_src0, int64_t ne00,
+                            int64_t s01, int64_t s02, int64_t s03, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
+                            cudaStream_t stream);
 
 namespace {
 namespace mmq = lamina::prefill::mmq;
@@ -247,6 +254,46 @@ void bench(cudaStream_t s) {
                 (long long) rows, in2, in1, in2 / in1, h2, h1, h2 / h1);
 }
 
+// the engine's q8_1 rows against ggml's: `rows` rows of `cols` values (normal at `scale`, every 977th 300x larger, a
+// row of zeros), the blocks that part counted
+void plain_case(int64_t rows, int64_t cols, float scale, std::mt19937& rng, cudaStream_t s) {
+    std::normal_distribution<float> nd(0.0f, scale);
+    std::vector<float> x((size_t) (rows * cols));
+    for (int64_t i = 0; i < rows * cols; ++i) {
+        float v = nd(rng);
+        if (i % 977 == 0) v *= 300.0f;
+        if (rows > 1 && i / cols == 1) v = 0.0f;
+        x[(size_t) i] = v;
+    }
+    const size_t qb = (size_t) (rows * cols / 32) * 36;
+    Dev xd(x.size() * 4), qa(qb), qg(qb);
+    ck(cudaMemcpy(xd.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
+    ck(cudaMemset(qa.p, 0xA5, qb), "fill");
+    ck(cudaMemset(qg.p, 0x5A, qb), "fill");
+    lamina::kernels::quantize_q8_1_rows(xd.as<float>(), rows, cols, qa.p, s);
+    quantize_row_q8_1_cuda(xd.as<float>(), nullptr, qg.p, GGML_TYPE_Q8_0, cols, cols, rows * cols, rows * cols, cols,
+                           rows, 1, 1, s);
+    ck(cudaStreamSynchronize(s), "sync");
+    std::vector<uint8_t> a(qb), g(qb);
+    ck(cudaMemcpy(a.data(), qa.p, qb, cudaMemcpyDeviceToHost), "download");
+    ck(cudaMemcpy(g.data(), qg.p, qb, cudaMemcpyDeviceToHost), "download");
+    size_t blocks = 0, scales = 0, codes = 0;
+    for (size_t k = 0; k < qb / 36; ++k) {
+        const uint8_t* pa = a.data() + k * 36;
+        const uint8_t* pg = g.data() + k * 36;
+        const bool ds = std::memcmp(pa, pg, 4) != 0;
+        size_t c = 0;
+        for (int i = 4; i < 36; ++i) c += pa[i] != pg[i];
+        blocks += ds || c > 0;
+        scales += ds;
+        codes += c;
+    }
+    report(blocks == 0, "q8_1 rows against ggml's, " + std::to_string(rows) + " x " + std::to_string(cols) + " at " +
+                            std::to_string(scale) + ": " + std::to_string(blocks) + " of " + std::to_string(qb / 36) +
+                            " blocks part (" + std::to_string(scales) + " scale or sum, " + std::to_string(codes) +
+                            " codes)");
+}
+
 }   // namespace
 
 int main(int argc, char** argv) {
@@ -265,6 +312,7 @@ int main(int argc, char** argv) {
         for (int64_t T : {1, 7, 333}) rotated_case(T, rng, s);
         for (int64_t rows : {1, 3, 31, 1000, 8190})
             for (bool il : {false, true}) h_case(rows, il, rng, s);
+        for (float scale : {0.001f, 1.0f, 40.0f}) plain_case(8192, N, scale, rng, s);
         std::printf(g_fail ? "FAIL\n" : "PASS\n");
         return g_fail ? 1 : 0;
     } catch (const std::exception& e) {
