@@ -74,6 +74,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    lamina::kernels::shared_expert_set_native_bf16(false);   // the canonical gate first (the native one below)
 
     const long long n_embd = 256, n_ff = 64;   // small, so the host reference can be a plain loop
     const int tpr = 32;

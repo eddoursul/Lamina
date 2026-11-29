@@ -45,7 +45,6 @@
 #include "lamina/kernels/rope_scaling.hpp"
 #include "lamina/kernels/s2_expert_grouped.hpp"
 #include "lamina/kernels/sampler.hpp"
-#include "lamina/kernels/shared_expert.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/platform/cpu_arch.hpp"
 #include "lamina/platform/memory.hpp"
@@ -1014,9 +1013,6 @@ int lamina::program::run_paths(int argc, char** argv) {
                      (long long) t.first, (long long) t.last, t.layers.size(), files.c_str());
     }
 
-    // the native GR write and shared expert (the parity tests switch them off to compare)
-    lamina::kernels::gr_set_native_mmvf(true);
-    lamina::kernels::shared_expert_set_native_bf16(true);
     // The vision path: every rope kernel reads a cell's (t, h, w) from this table (lamina/kernels/mrope.hpp).  It is
     // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
     // --prompt-split's later stages run rope kernels on their GPUs: a copy of the table on each (PromptPath::setup)

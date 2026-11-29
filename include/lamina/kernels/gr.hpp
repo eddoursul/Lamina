@@ -30,7 +30,8 @@ namespace lamina::kernels {
 /// This changes activation precision only; the existing FP32 reduction trees remain unchanged.
 void gr_set_fp32_activations(bool enabled);
 
-/// Select pinned single-token BF16/F32 MMVF projections for subsequent gr_read launches (default false).
+/// Select pinned single-token BF16/F32 MMVF projections for subsequent gr_read launches (default true, the engine's;
+/// gr_parity switches it off to compare).
 /// This implies FP32 activations regardless of gr_set_fp32_activations. Configure before session capture;
 /// a captured graph retains its selected kernels. Requires even hc*n_embd and hc_lr, as MMVF reads pairs.
 /// This also selects pinned weighted F32 RMSNorm and nonlinear/combine arithmetic.

@@ -455,6 +455,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    lamina::kernels::gr_set_native_mmvf(false);   // the canonical GR first (the native one: mode 2)
 
     const long long n_embd = 256, hc = 4, hc_lr = 32;
     const long long hc_dim = hc * n_embd;

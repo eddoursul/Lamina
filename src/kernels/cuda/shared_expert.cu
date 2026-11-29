@@ -40,7 +40,7 @@ namespace lamina::kernels {
 namespace {
 
 constexpr int THREADS = 128;
-bool native_bf16 = false;
+bool native_bf16 = true;
 
 // `f32_to_f16` used to live here as a private copy.  It was found - with the identical one in
 // `quantize_act.cu` - returning a NaN for every FINITE value that overflows fp16 (1e30, 65536, 1e45) instead

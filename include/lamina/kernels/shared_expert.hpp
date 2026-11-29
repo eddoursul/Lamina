@@ -20,7 +20,8 @@
 
 namespace lamina::kernels {
 
-/// Opt in to pinned CUDA BF16/F32 MMVF and FP32 sigmoid for the shared scalar gate (default false).
+/// Pinned CUDA BF16/F32 MMVF and FP32 sigmoid for the shared scalar gate (default true, the engine's;
+/// shared_expert_parity switches it off to compare).
 /// Configure before session capture; captured graphs retain their selected kernels.
 /// In this mode shared_expert requires its optional unrounded x_f32 input.
 void shared_expert_set_native_bf16(bool enabled);

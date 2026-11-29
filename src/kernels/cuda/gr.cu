@@ -41,7 +41,7 @@ namespace {
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 bool fp32_activations = false;
-bool native_mmvf = false;
+bool native_mmvf = true;
 
 /// The bf16 conversions live in `lamina/kernels/bf16_bits.hpp`, and this file used to carry its own copies.
 /// Two files with a private copy of a conversion whose failure mode is silent wrong bits is one too many -
