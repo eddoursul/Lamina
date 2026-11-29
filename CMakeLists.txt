@@ -328,7 +328,7 @@ if(LAMINA_ENABLE_CUDA)
   add_executable(lamina-engine src/program/main.cpp src/platform/cpu_floor.cpp)
   target_link_libraries(lamina-engine PRIVATE lamina_program)
   # the hyper-connection read's fused up projection + mix against the product + gr_mix_r at every sub-chunk size (--bench)
-  add_executable(gr_upmix_parity src/prefill/gr_upmix_parity.cu)
+  add_executable(gr_upmix_parity tests/prefill/gr_upmix_parity.cu)
   target_link_libraries(gr_upmix_parity PRIVATE lamina_prefill CUDA::cudart_static)
   add_test(NAME gr_upmix_parity COMMAND gr_upmix_parity)
   set_tests_properties(gr_upmix_parity PROPERTIES SKIP_RETURN_CODE 77)
@@ -399,14 +399,14 @@ if(LAMINA_ENABLE_CUDA)
   endfunction()
 
   # the coalesced Q8_0 dequant against the per-block kernel: the same bytes in BF16, FP16 and FP32
-  lamina_kernel_test(dequant_q8_0_identity src/kernels/dequant_q8_0_identity.cu)
-  lamina_kernel_test(iq_parity src/kernels/iq_parity.cpp NO_TEST)
-  lamina_kernel_test(shared_expert_parity src/kernels/shared_expert_parity.cpp ARGS --selftest)
-  lamina_kernel_test(gr_parity src/kernels/gr_parity.cpp ARGS --selftest)
-  lamina_kernel_test(draft_proxy_parity src/kernels/draft_proxy_parity.cpp ARGS --selftest)
-  lamina_kernel_test(gdn_parity src/kernels/gdn_parity.cpp ARGS --selftest)
-  lamina_kernel_test(s2_gemv_q8_parity src/kernels/s2_gemv_q8_parity.cpp ARGS --selftest)
-  lamina_kernel_test(sampler_parity src/kernels/sampler_parity.cpp ARGS --selftest)
+  lamina_kernel_test(dequant_q8_0_identity tests/kernels/dequant_q8_0_identity.cu)
+  lamina_kernel_test(iq_parity tests/kernels/iq_parity.cpp NO_TEST)
+  lamina_kernel_test(shared_expert_parity tests/kernels/shared_expert_parity.cpp ARGS --selftest)
+  lamina_kernel_test(gr_parity tests/kernels/gr_parity.cpp ARGS --selftest)
+  lamina_kernel_test(draft_proxy_parity tests/kernels/draft_proxy_parity.cpp ARGS --selftest)
+  lamina_kernel_test(gdn_parity tests/kernels/gdn_parity.cpp ARGS --selftest)
+  lamina_kernel_test(s2_gemv_q8_parity tests/kernels/s2_gemv_q8_parity.cpp ARGS --selftest)
+  lamina_kernel_test(sampler_parity tests/kernels/sampler_parity.cpp ARGS --selftest)
   set_tests_properties(sampler_parity PROPERTIES ENVIRONMENT "LAMINA_OLD_SAMPLER=0;LAMINA_SAMPLER_ONE_BLOCK=0")
   # the same fixtures on the other two sampled paths: the one-block kernel and the 0.1.20 kernel
   add_test(NAME sampler_parity_one_block COMMAND sampler_parity --selftest)
@@ -414,12 +414,12 @@ if(LAMINA_ENABLE_CUDA)
   add_test(NAME sampler_parity_old COMMAND sampler_parity --selftest)
   set_tests_properties(sampler_parity_old PROPERTIES ENVIRONMENT "LAMINA_OLD_SAMPLER=1;LAMINA_SAMPLER_ONE_BLOCK=0")
 
-  lamina_kernel_test(rope_parity src/kernels/rope_parity.cpp ARGS --selftest)
-  lamina_kernel_test(quantize_act_parity src/kernels/quantize_act_parity.cpp ARGS --selftest)
-  lamina_kernel_test(s_gemv_parity src/kernels/s_gemv_parity.cpp ARGS --selftest)
-  lamina_kernel_test(elementwise_parity src/kernels/elementwise_parity.cpp ARGS --selftest)
-  lamina_kernel_test(s_gemv_q8k_parity src/kernels/s_gemv_q8k_parity.cpp ARGS --selftest)
-  lamina_kernel_test(qsa_parity src/kernels/qsa_parity.cpp ARGS --selftest)
+  lamina_kernel_test(rope_parity tests/kernels/rope_parity.cpp ARGS --selftest)
+  lamina_kernel_test(quantize_act_parity tests/kernels/quantize_act_parity.cpp ARGS --selftest)
+  lamina_kernel_test(s_gemv_parity tests/kernels/s_gemv_parity.cpp ARGS --selftest)
+  lamina_kernel_test(elementwise_parity tests/kernels/elementwise_parity.cpp ARGS --selftest)
+  lamina_kernel_test(s_gemv_q8k_parity tests/kernels/s_gemv_q8k_parity.cpp ARGS --selftest)
+  lamina_kernel_test(qsa_parity tests/kernels/qsa_parity.cpp ARGS --selftest)
 
   # ---- the PLE n-gram hash, the IQ4_NL table read, and the PLE block ----
   # `ngram.cpp` is host-only but lives in `lamina_kernels` because `ple.cu` shares its geometry constants, and
@@ -429,48 +429,48 @@ if(LAMINA_ENABLE_CUDA)
   # artifacts, so the working directory is pinned to the source tree and a missing input is a hard error
   # INSIDE the test.  A test that passes by finding nothing to compare is the failure mode this project keeps
   # re-learning.
-  lamina_kernel_test(kv_q8_parity src/kernels/kv_q8_parity.cpp)
+  lamina_kernel_test(kv_q8_parity tests/kernels/kv_q8_parity.cpp)
 
   # The control vector's kernel: against FP64, and bitwise against the writes and the norm it stands in for (synthetic)
-  lamina_kernel_test(cvec_parity src/kernels/cvec_parity.cpp LIBS lamina_prefill ARGS --selftest)
+  lamina_kernel_test(cvec_parity tests/kernels/cvec_parity.cpp LIBS lamina_prefill ARGS --selftest)
 
   # The verify window's batched kernels vs the per-token kernel sequences they replace, bitwise (synthetic data).
-  lamina_kernel_test(verify_parity src/kernels/verify_parity.cpp LIBS lamina_prefill lamina_kernels_cpu ARGS --selftest)
+  lamina_kernel_test(verify_parity tests/kernels/verify_parity.cpp LIBS lamina_prefill lamina_kernels_cpu ARGS --selftest)
 
   # The QSA block scores and top-k against the kernels they replaced, kept in the test: bitwise (synthetic data).
-  lamina_kernel_test(qsa_select_parity src/kernels/qsa_select_parity.cu)
+  lamina_kernel_test(qsa_select_parity tests/kernels/qsa_select_parity.cu)
   # The MMVQ of 2..8 tokens from interleaved activations against native_mmvq: bitwise (synthetic matrices).
-  lamina_kernel_test(mmvq_il_parity src/kernels/mmvq_il_parity.cu)
+  lamina_kernel_test(mmvq_il_parity tests/kernels/mmvq_il_parity.cu)
   # The qwen35 path's LoRA kernels against FP64, a row alone bitwise its window's (synthetic sites).
-  lamina_kernel_test(lora_parity src/kernels/lora_parity.cu)
+  lamina_kernel_test(lora_parity tests/kernels/lora_parity.cu)
   # The matrix products (halves and BF16 on the tensor cores, floats) against FP64 at shapes that take every form:
   # tiles past the rows and the outputs, K split, ragged and unaligned, the grouped launch; bitwise from run to run.
-  lamina_kernel_test(gemm_parity src/kernels/gemm_parity.cu)
+  lamina_kernel_test(gemm_parity tests/kernels/gemm_parity.cu)
   set_tests_properties(gemm_parity PROPERTIES SKIP_RETURN_CODE 77)   # no device, or one before sm_80
 
   # native_mmvq's multi_exact contract, bitwise: a T-column call against T single-column calls on the same Q8_1
   # bytes, with the flag off as the negative control (synthetic, GPU, no model; the control assumes 32-lane warps)
-  lamina_kernel_test(mmvq_multi_parity src/kernels/mmvq_multi_parity.cpp)
+  lamina_kernel_test(mmvq_multi_parity tests/kernels/mmvq_multi_parity.cpp)
   # Several Q8_0 products in one launch (native_mmvq_jobs) against a launch each: bitwise.
-  lamina_kernel_test(mmvq_jobs_parity src/kernels/mmvq_jobs_parity.cpp)
+  lamina_kernel_test(mmvq_jobs_parity tests/kernels/mmvq_jobs_parity.cpp)
   # A checkpoint inside an Inkling 2 prompt chunk (its window ring and convolution states at a row) against the state
   # a chunk that ends at that row leaves: bitwise (synthetic cells and rows).
-  lamina_kernel_test(ink_marks_parity src/inkling2/marks_parity.cu)
+  lamina_kernel_test(ink_marks_parity tests/inkling2/marks_parity.cu)
   set_tests_properties(ink_marks_parity PROPERTIES SKIP_RETURN_CODE 77)   # no device
 
   # Working-set lock of a host region (CPU only).
-  add_executable(platform_memory_test src/platform/memory_test.cpp)
+  add_executable(platform_memory_test tests/platform/memory_test.cpp)
   target_link_libraries(platform_memory_test PRIVATE lamina_core CUDA::cudart_static)
   add_test(NAME platform_memory_test COMMAND platform_memory_test)
   set_tests_properties(platform_memory_test PROPERTIES SKIP_RETURN_CODE 77)   # a lock ulimit -l does not allow
 
   # The prompt cache's disk tier: a process's folder, the folders of ended ones, unbuffered files (CPU only).
-  add_executable(platform_spill_test src/platform/spill_test.cpp)
+  add_executable(platform_spill_test tests/platform/spill_test.cpp)
   target_link_libraries(platform_spill_test PRIVATE lamina_core CUDA::cudart_static)
   add_test(NAME platform_spill_test COMMAND platform_spill_test)
 
   # The n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
-  add_executable(ple_reader_test src/ngram/ple_reader_test.cpp)
+  add_executable(ple_reader_test tests/ngram/ple_reader_test.cpp)
   target_include_directories(ple_reader_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
   target_link_libraries(ple_reader_test PRIVATE lamina_kernels CUDA::cudart_static)
   add_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
@@ -479,7 +479,7 @@ endif()
 # Speculation components that need no GPU.
 add_library(lamina_spec STATIC src/spec/suffix_drafter.cpp)
 target_include_directories(lamina_spec PUBLIC include)
-add_executable(suffix_drafter_test src/spec/suffix_drafter_test.cpp)
+add_executable(suffix_drafter_test tests/spec/suffix_drafter_test.cpp)
 target_link_libraries(suffix_drafter_test PRIVATE lamina_spec)
 add_test(NAME suffix_drafter_test COMMAND suffix_drafter_test)
 # --gpu's cards, the units of the engine's sizes and times and its options' help (the engine's parser and the server's
@@ -491,7 +491,7 @@ target_link_libraries(gpu_cards_test PRIVATE lamina_cards)
 add_test(NAME gpu_cards_test COMMAND gpu_cards_test)
 if(LAMINA_BUILD_TESTS)
   # the f32 -> bf16 rounding against ggml's, NaN included, over every f32 bit pattern (header-only, CPU)
-  add_executable(bf16_bits_test src/kernels/bf16_bits_test.cpp)
+  add_executable(bf16_bits_test tests/kernels/bf16_bits_test.cpp)
   target_include_directories(bf16_bits_test PRIVATE include)
   add_test(NAME bf16_bits_test COMMAND bf16_bits_test)
 endif()
@@ -556,7 +556,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(lamina_kernels_cpu PUBLIC Threads::Threads)
 # The expert pool against serial runs; `--stress` needs no pack (synthetic experts, idle gaps that put the workers
 # to sleep).
-add_executable(pool_test src/kernels/cpu/pool_test.cpp)
+add_executable(pool_test tests/kernels/cpu/pool_test.cpp)
 target_link_libraries(pool_test PRIVATE lamina_kernels_cpu)
 
 # ---- the i-quant models' CPU experts (IQ2_XS / IQ3_XXS files) ----
@@ -655,19 +655,19 @@ if(LAMINA_NATIVE_EXPERTS)
     # the AVX-2 expert kernels' variants (iq_avx2.cpp, q2_avx2.cpp; with AVX-VNNI where the CPU has it) bit for bit
     # against each other at 1..8 tokens and against ggml-cpu's dot, on random blocks; --bench: ms per expert on one
     # thread, the weights streamed from DRAM
-    add_executable(iq_avx2_parity src/kernels/cpu/iq_avx2_parity.cpp)
+    add_executable(iq_avx2_parity tests/kernels/cpu/iq_avx2_parity.cpp)
     target_link_libraries(iq_avx2_parity PRIVATE lamina_kernels_cpu)
     add_test(NAME iq_avx2_parity COMMAND iq_avx2_parity)
     # the AVX-2 Q8_K activation quantizer against ggml's, byte for byte (--bench: its time)
-    add_executable(q8k_quant_parity src/kernels/cpu/q8k_quant_parity.cpp)
+    add_executable(q8k_quant_parity tests/kernels/cpu/q8k_quant_parity.cpp)
     target_link_libraries(q8k_quant_parity PRIVATE lamina_kernels_cpu)
     add_test(NAME q8k_quant_parity COMMAND q8k_quant_parity)
     # the weights' Q8_0 quantizer (kernels/cpu/q8_0_rows) against ggml_quantize_chunk, byte for byte
-    add_executable(q8_0_rows_test src/kernels/cpu/q8_0_rows_test.cpp)
+    add_executable(q8_0_rows_test tests/kernels/cpu/q8_0_rows_test.cpp)
     target_link_libraries(q8_0_rows_test PRIVATE lamina_kernels_cpu)
     add_test(NAME q8_0_rows_test COMMAND q8_0_rows_test)
     # f16_bits.hpp's conversions against the CPU's F16C over every fp16 and every f32 pattern, and dequant.hpp's
-    add_executable(f16_bits_test src/kernels/f16_bits_test.cpp)
+    add_executable(f16_bits_test tests/kernels/f16_bits_test.cpp)
     target_include_directories(f16_bits_test PRIVATE include)
     add_test(NAME f16_bits_test COMMAND f16_bits_test)
   endif()
@@ -789,28 +789,28 @@ if(LAMINA_NATIVE_EXPERTS)
       target_link_libraries(vision_rows PRIVATE lamina_vision)
     endif()
     # the prompt path's routed-expert products by format at the engine's shapes (a bench, not a test)
-    add_executable(mmq_expert_bench src/prefill/mmq_expert_bench.cpp)
+    add_executable(mmq_expert_bench tests/prefill/mmq_expert_bench.cpp)
     target_include_directories(mmq_expert_bench PRIVATE ${_lamina_gg}/include)
     target_link_libraries(mmq_expert_bench PRIVATE lamina_mmq lamina_kernels CUDA::cudart_static)
     # the prompt experts' q8_1 inputs in one kernel each, byte for byte the pairs they replace (--bench: both forms)
-    add_executable(mmq_quant_parity src/prefill/mmq_quant_parity.cu)
+    add_executable(mmq_quant_parity tests/prefill/mmq_quant_parity.cu)
     target_include_directories(mmq_quant_parity PRIVATE ${_lamina_gg}/include)
     target_link_libraries(mmq_quant_parity PRIVATE lamina_prefill lamina_mmq CUDA::cudart_static)
     add_test(NAME mmq_quant_parity COMMAND mmq_quant_parity)
     # the prompt experts' gate/up product read in place (the pointer-table MMQ) byte for byte the gathered one
-    add_executable(mmq_tab_parity src/prefill/mmq_tab_parity.cu)
+    add_executable(mmq_tab_parity tests/prefill/mmq_tab_parity.cu)
     target_include_directories(mmq_tab_parity PRIVATE ${_lamina_gg}/include)
     target_link_libraries(mmq_tab_parity PRIVATE lamina_mmq CUDA::cudart_static)
     add_test(NAME mmq_tab_parity COMMAND mmq_tab_parity)
     set_tests_properties(mmq_tab_parity PROPERTIES SKIP_RETURN_CODE 77)
     # an MMQ MoE launch's reads of its row map stay within mmq::ids_table_rows: each map ends at an address that is
     # not mapped (lamina_engine's VmmRange), where a read past it faults
-    add_executable(mmq_ident_margin src/prefill/mmq_ident_margin.cu)
+    add_executable(mmq_ident_margin tests/prefill/mmq_ident_margin.cu)
     target_include_directories(mmq_ident_margin PRIVATE ${_lamina_gg}/include)
     target_link_libraries(mmq_ident_margin PRIVATE lamina_mmq lamina_engine CUDA::cudart_static)
     add_test(NAME mmq_ident_margin COMMAND mmq_ident_margin)
     set_tests_properties(mmq_ident_margin PROPERTIES SKIP_RETURN_CODE 77)
-    add_executable(native_expert_parity src/kernels/native_expert_parity.cpp)
+    add_executable(native_expert_parity tests/kernels/native_expert_parity.cpp)
     target_include_directories(native_expert_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(native_expert_parity PRIVATE lamina_engine lamina_kernels lamina_kernels_cpu lamina_artifact
                           CUDA::cudart_static)
@@ -819,16 +819,16 @@ if(LAMINA_NATIVE_EXPERTS)
     add_test(NAME native_expert_parity_trellis COMMAND native_expert_parity --synthetic tqp5/tqp5 tqp6/tqp6 tqp7/tqp7)
     add_test(NAME native_expert_parity_fp_rows COMMAND native_expert_parity --synthetic nvfp4/nvfp4 mxfp4/mxfp4 bf16/bf16)
     # --expert-math exact's expf: the CPU pool's (lamina_kernels_cpu) against the GPU's, over every float
-    add_executable(swiglu_expf_parity src/kernels/swiglu_expf_parity.cu)
+    add_executable(swiglu_expf_parity tests/kernels/swiglu_expf_parity.cu)
     target_link_libraries(swiglu_expf_parity PRIVATE lamina_kernels_cpu CUDA::cudart_static)
     add_test(NAME swiglu_expf_parity COMMAND swiglu_expf_parity)
     # The grouped native expert kernels against the ones they replaced, kept in the test: bitwise (synthetic experts).
-    add_executable(expert_grouped_parity src/kernels/expert_grouped_parity.cu)
+    add_executable(expert_grouped_parity tests/kernels/expert_grouped_parity.cu)
     target_include_directories(expert_grouped_parity PRIVATE third_party/ggml third_party/ggml-tq src/kernels/cuda)
     target_link_libraries(expert_grouped_parity PRIVATE lamina_kernels lamina_kernels_cpu CUDA::cudart_static)
     add_test(NAME expert_grouped_parity COMMAND expert_grouped_parity)
     # NVFP4 matrices against halves on the FP16 tensor cores (a prompt chunk's experts), against the host's sums.
-    add_executable(nvfp4_gemm_parity src/kernels/nvfp4_gemm_parity.cu)
+    add_executable(nvfp4_gemm_parity tests/kernels/nvfp4_gemm_parity.cu)
     target_link_libraries(nvfp4_gemm_parity PRIVATE lamina_kernels CUDA::cudart_static)
     add_test(NAME nvfp4_gemm_parity COMMAND nvfp4_gemm_parity)
 
@@ -889,17 +889,17 @@ if(LAMINA_BUILD_TESTS)
   # the device dequantizers vs the artifact's CPU dequantizers on the real shards (not a ctest: needs
   # the 38 GB model; run it by hand)
   if(LAMINA_ENABLE_CUDA)
-    add_executable(dequant_bf16_test src/kernels/dequant_bf16_test.cpp)
+    add_executable(dequant_bf16_test tests/kernels/dequant_bf16_test.cpp)
     target_link_libraries(dequant_bf16_test PRIVATE lamina_kernels lamina_artifact CUDA::cudart_static)
   endif()
 
   if(LAMINA_CPU_X86)   # the AVX-512 Q2_0 kernel's (expert.cpp)
-    add_executable(expert_multi_test src/kernels/cpu/expert_multi_test.cpp)
+    add_executable(expert_multi_test tests/kernels/cpu/expert_multi_test.cpp)
     target_link_libraries(expert_multi_test PRIVATE lamina_kernels_cpu)
     add_test(NAME expert_multi_test COMMAND expert_multi_test)
     set_tests_properties(expert_multi_test PROPERTIES SKIP_RETURN_CODE 77)   # a CPU without the AVX-512 it tests
 
-    add_executable(expert_parity src/kernels/cpu/expert_parity.cpp)
+    add_executable(expert_parity tests/kernels/cpu/expert_parity.cpp)
     target_link_libraries(expert_parity PRIVATE lamina_kernels_cpu)
     # With upstream's pack (pack/full/experts.bin) a real expert blob; without it - this fork computes its packs at
     # load - a synthetic one, which the test says: the kernel against its scalar oracle either way.
