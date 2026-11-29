@@ -494,6 +494,10 @@ if(LAMINA_BUILD_TESTS)
   add_executable(bf16_bits_test tests/kernels/bf16_bits_test.cpp)
   target_include_directories(bf16_bits_test PRIVATE include)
   add_test(NAME bf16_bits_test COMMAND bf16_bits_test)
+  # Flash-Next's read of a prompt: its batched part, its checkpoints, the first decode window (header-only, CPU)
+  add_executable(prompt_plan_test tests/core/prompt_plan_test.cpp)
+  target_include_directories(prompt_plan_test PRIVATE include)
+  add_test(NAME prompt_plan_test COMMAND prompt_plan_test)
 endif()
 
 # ---- lamina_kernels_cpu ----
@@ -1046,9 +1050,10 @@ endif()
 
 # The tests that need no GPU (nor a CUDA driver): `ctest -L cpu`, what CI runs (.github/workflows/build.yml)
 if(LAMINA_BUILD_TESTS)
-  foreach(_t suffix_drafter_test gpu_cards_test bf16_bits_test tool_args_test block_form_test pool_stress expert_multi_test iq_avx2_parity
-             q8k_quant_parity draft_pass_test adaptive_policy_test expert_profile_save_test prompt_cache_spread_test
-             conversation_cache_test disk_tier_test control_vector_test model_family_test pack_embed_test
+  foreach(_t suffix_drafter_test gpu_cards_test bf16_bits_test prompt_plan_test tool_args_test block_form_test
+             pool_stress expert_multi_test iq_avx2_parity q8k_quant_parity draft_pass_test adaptive_policy_test
+             expert_profile_save_test prompt_cache_spread_test conversation_cache_test disk_tier_test
+             control_vector_test model_family_test pack_embed_test
              deterministic_adapt_help platform_memory_test
              platform_spill_test pretokenize_parity tokenizer_test sha256_base64_test
              ple_reader_selftest model_config_test params_test bench_test remote_model_test media_path_test

@@ -51,6 +51,7 @@
 #include "lamina/program/engine.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "lamina/program/options.hpp"
+#include "lamina/program/prompt_plan.hpp"
 #include "lamina/program/sampling.hpp"
 #include "lamina/program/serve_io.hpp"
 #include "lamina/spec/suffix_drafter.hpp"
@@ -4141,19 +4142,15 @@ int lamina::program::run_paths(int argc, char** argv) {
         // prompt lookup: the text so far, kept across requests (a conversation's next request shares its prefix)
         lamina::spec::SuffixDrafter lookup(o.spec_lookup, 32, o.spec_lookup > 0 ? (size_t) o.max_context + 16 : 16);
         std::vector<int32_t> ids32, ldrafts((size_t) W, 0);
-        constexpr int64_t kImStart = 248045, kImEnd = 248046;   // <|im_start|>, <|im_end|>: a turn's first and last
-        // The previous request's prompt and its pictures: where a new one leaves it, it gets a checkpoint (see `fork`
-        // below).
+        // The previous request's prompt and its pictures: where a new one leaves it, it gets a checkpoint
+        // (prompt_plan.hpp's `fork`).
         std::vector<int64_t> prev_prompt;
         std::vector<lamina::core::ImgKey> prev_imgs;
         // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
         // or more of the image encoder's records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt
         // order, or a list of such files (read_vision_records); each image's rows go to its run of <|image_pad|> tokens
         // (a video's group: of <|video_pad|> tokens), whose M-RoPE positions are mtmd's: t = p, h = p + y, w = p + x,
-        // and the text after the image continues at p + max(nx, ny).
-        constexpr int64_t kImagePad = 248056;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
-        constexpr int64_t kVideoPad = 248057;   // <|video_pad|>: a video's cells (the PLE hash reads it there)
-        const auto media_pad = [](int64_t t) { return t == kImagePad || t == kVideoPad; };
+        // and the text after the image continues at p + max(nx, ny) (the pads: prompt_plan.hpp's kImagePad, kVideoPad).
         bool mrope_identity = true;
         std::vector<float> img_rows;
         std::vector<const float*> row_ptr;
@@ -4420,95 +4417,16 @@ int lamina::program::run_paths(int argc, char** argv) {
             std::vector<int32_t> drafts((size_t) W, 0), window((size_t) W), outv((size_t) W);
             std::vector<float> dprob((size_t) W, 0.0f);
             int kept = 0;   // the drafts the last round kept: the next window's
-            // ---- the rest of the prompt, [reuse, n - 1).  A turn usually shares everything before its prompt's
-            // last <|im_start|> with the next one (chat templates re-render the answer, e.g. without its
-            // reasoning), so that position gets a checkpoint, and so do the prompt's end (a regenerated answer)
-            // and the end of every `step` cells of a long prompt.  Short parts go through verify windows.  A
-            // message starts at an <|im_start|> right after the one before ends (its <|im_end|> and a newline), or
-            // at the prompt's first token: that token inside a message's text (code that quotes a chat template,
-            // which the server's tokenizer reads as the token) starts none.
-            const auto opens = [&](int64_t i) {
-                return ids[(size_t) i] == kImStart && (i == 0 || (i >= 2 && ids[(size_t) i - 2] == kImEnd));
-            };
-            // (a trailing effort turn stays out of the checkpoint)
-            int64_t q = track ? lamina::core::turn_mark(ids, reuse, opens, o.cache.tail_role) : 0;
-            // An agent sends one long prefix again and again with a different tail (a classifier's, a coder's, a
-            // critic's question after the same context; a transcript that grows inside one user message): none of
-            // the checkpoints above falls where those prompts part.  Two more for them: where this prompt leaves
-            // the previous one, its pictures compared too (the next request sharing that prefix resumes there), and,
-            // when the last message grows (the previous prompt held 256 tokens or more of it: a transcript, not two
-            // messages that open alike), a few cells before its <|im_end|> (the next request parts there; the margin
-            // covers a seam that tokenizes differently once text follows it).  An agent's turn adds a message instead,
-            // and takes neither.  One before the prompt's last message (`last_msg`, its <|im_start|>, 256 cells or
-            // more past the reuse): a client that sends that message again after each new turn (a block of state or
-            // reminders at the end) leaves this prompt there, a sibling with another first message after one system
-            // prompt too, and an edit of that message; a run leaves it out where it gets no buffer for it (below).  A
-            // place where this prompt leaves the one before up to kNearStart cells into that message (a sibling's: its
-            // role, the words the two share) is taken at the message's start instead, which serves both.  And one
-            // behind the last picture or video the request reads (`media_end`, one past its <|vision_end|>): another
-            // question about it, in a new conversation too, starts there.  None inside a picture.
-            int64_t media_end = 0;
-            if (!req_imgs.empty()) {
-                media_end = req_imgs.back().start;
-                while (media_end < n && media_pad(ids[(size_t) media_end])) ++media_end;
-                media_end = std::min(media_end + 1, n - 1);
-            }
-            int64_t fork = 0, msg_end = 0, last_msg = 0, pic = 0;
-            if (track) {
-                const int64_t d = lamina::core::shared_start(prev_prompt, prev_imgs, ids, req_imgs, n - 1);
-                fork = lamina::core::fork_mark(d, reuse, n, q);
-                const lamina::core::LastMessage lm = lamina::core::last_message(
-                    q > 0 ? q : n - 1, reuse, [&](int64_t i) { return ids[(size_t) i] == kImEnd; },
-                    [&](int64_t i) {
-                        int64_t start = i;   // the message's <|im_start|>; then its role and a newline
-                        while (start > 0 && !opens(start)) --start;
-                        return std::pair<int64_t, int64_t>(start, start + 3);
-                    });
-                const lamina::core::MessageMarks mm = lamina::core::message_marks(lm, d, reuse, fork, q > 0);
-                msg_end = mm.msg_end;
-                last_msg = mm.last_msg;
-                lamina::core::near_start(fork, last_msg);
-                // on the scan's grid from the read's start (Prefill::kMarkGrid): a checkpoint inside the run there
-                // leaves its arithmetic, and the answer, as they are without it; the next prompt reads up to 15 cells
-                // more.  (The one behind a picture stays where it is: another question about it starts there.)
-                for (int64_t* c : {&fork, &msg_end, &last_msg})
-                    if (*c > 0) *c -= (*c - reuse) % lamina::prefill::Prefill::kMarkGrid;
-                for (int64_t* c : {&fork, &msg_end, &last_msg})
-                    if (*c > 0 && media_pad(ids[(size_t) *c]) && media_pad(ids[(size_t) *c - 1])) *c = 0;
-                if (media_end > reuse && media_end < n - 1) pic = media_end;
-            }
+            // ---- the rest of the prompt, [reuse, n - 1): its batched part, the checkpoints on the way
+            // (prompt_plan.hpp)
+            PromptPlan plan = plan_prompt(
+                ids, req_imgs, prev_prompt, prev_imgs, reuse,
+                {track, o.cache.tail_role, o.feed_max, o.prefill_chunk, lamina::prefill::Prefill::kMarkGrid});
             prev_prompt.assign(ids.begin(), ids.end());
             prev_imgs = req_imgs;
-            std::vector<int64_t> wanted;   // those four, ascending (and the turn's, below)
-            for (int64_t c : {fork, msg_end, last_msg, pic})
-                if (c > 0) wanted.push_back(c);
-            // [reuse, batched_end) through the batched prompt path, which the pictures' and videos' rows reach alone.
-            // A read of them takes the text after them in the same run, to the last <|im_start|> where a short
-            // opening follows it; without them, short parts go through verify windows.  The `wanted` checkpoints
-            // inside it are taken inside its runs: no run ends there, so no expert streams twice.
-            int64_t batched_end = reuse;
-            if (media_end > reuse) batched_end = (q >= media_end && n - 1 - q <= o.feed_max) ? q : n - 1;
-            else if (n - 1 - reuse > o.feed_max) batched_end = (q > reuse && n - 1 - q <= o.feed_max) ? q : n - 1;
-            // Every batched chunk streams each expert its tokens use, however few tokens it holds, so a short last
-            // chunk goes through verify windows too (no picture's rows).  Chunks and checkpoint segments start at
-            // `reuse`.
-            if (batched_end > reuse) {
-                const int64_t last = reuse + (batched_end - 1 - reuse) / o.prefill_chunk * o.prefill_chunk;
-                if (last > reuse && last >= media_end && batched_end - last <= o.feed_max) batched_end = last;
-            }
-            // The turn's checkpoint is the batched part's end, or one between the windows; a batched part that runs
-            // past it (more than --feed-max tokens after it) takes it inside its run, on the grid, outside a picture
-            int64_t turn = 0;
-            if (track && q > reuse && q < batched_end) {
-                turn = q - (q - reuse) % lamina::prefill::Prefill::kMarkGrid;
-                if (turn <= reuse || (media_pad(ids[(size_t) turn]) && media_pad(ids[(size_t) turn - 1]))) turn = 0;
-                if (turn > 0) wanted.push_back(turn);
-            }
-            std::sort(wanted.begin(), wanted.end());
-            wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
-            // the last message's start where no other mark is: a run leaves it out where it gets no buffer for it
-            const int64_t optional =
-                last_msg != fork && last_msg != msg_end && last_msg != pic && last_msg != turn ? last_msg : 0;
+            const int64_t q = plan.q, media_end = plan.media_end, optional = plan.optional;
+            int64_t batched_end = plan.batched_end;   // (a run cut short below moves it)
+            std::vector<int64_t>& wanted = plan.wanted;
             if (batched_end > reuse) {
                 tr("prompt tiers", batched_end - reuse);
                 tier.apply_pending(true);   // no copy may still land in a lent slot
@@ -4794,18 +4712,11 @@ int lamina::program::run_paths(int argc, char** argv) {
                         }
                     return feed(from, to);
                 };
-                const int64_t split = q > batched_end ? q : batched_end;
-                // the last feed window takes the prompt's last token too when it has room for it: it runs as the
-                // first decode window, its prompt tokens committed as they are and the pick at the last one emitted
-                // (a window fewer: the first token 16-20 ms sooner on IQ3_S's follow-up turns); a scored request keeps
-                // the last token alone (its row is the first window's first), as does one that emits nothing
-                if (n - 1 > split && max_new > 0 && req_score.empty() && !ddump.on()) {
-                    int64_t s = split;   // the last piece feed_to runs: from the last checkpoint before the end
-                    for (int64_t c : wanted)
-                        if (track && c > s && c < n - 1) s = c;
-                    const int64_t k = s + (n - 2 - s) / W * W;
-                    if (n - 1 - k < W) merge_from = k;
-                }
+                // the turn's checkpoint, and the last feed window as the first decode window where it has room
+                const MergePoint mp =
+                    merge_point(n, q, batched_end, wanted, track, W, max_new > 0 && req_score.empty() && !ddump.on());
+                const int64_t split = mp.split;
+                merge_from = mp.merge_from;
                 if (!feed_to(batched_end, split)) {
                     report(err);
                     return 1;
