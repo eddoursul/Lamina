@@ -2244,7 +2244,7 @@ struct Engine {
         }
         // the stage's first layer's norm (later layers: from k_moe_out; a later stage: over the residual handed in),
         // its q8_1 image made by the layer
-        k_rms<<<T, kThreads, 0, st>>>(x, m->layers[l0].attn_norm, h, N, m->eps);
+        k_rms_ld<<<T, kThreads, 0, st>>>(x, N, m->layers[l0].attn_norm, h, N, N, m->eps);
         xq_ready = false;
         for (size_t l = l0; l < l1; ++l) {
             const bool last = l + 1 == m->layers.size();
@@ -2344,7 +2344,7 @@ struct Engine {
         k_rms_ld<<<T, kThreads, 0, st>>>(seeds, N, m->mtp_hnorm, mtp_cat + N, 2 * N, N, m->eps);   // [... | h]
         mm(m->eh_proj, mtp_cat, x, T);
         lora_site(mtp_cat, nullptr, 2 * N, 2 * N, T, {{m->eh_proj.lora, x, N, N}});
-        k_rms<<<T, kThreads, 0, st>>>(x, m->mtp.attn_norm, h, N, m->eps);
+        k_rms_ld<<<T, kThreads, 0, st>>>(x, N, m->mtp.attn_norm, h, N, N, m->eps);
         layer(m->mtp, m->layers.size(), T, p0, pos0_m, graph_mode, false, m->mtp_shnorm, hmtp);
         if (draft) head_draft(hmtp + (size_t) (T - 1) * N);
     }
@@ -2926,7 +2926,7 @@ struct Engine {
             k_rms_ld<<<T, kThreads, 0, st>>>(mtp_seed(), N, m->mtp_hnorm, mtp_cat + N, 2 * N, N, m->eps);   // [... | h]
             mm(m->eh_proj, mtp_cat, x, T);
             lora_site(mtp_cat, nullptr, 2 * N, 2 * N, T, {{m->eh_proj.lora, x, N, N}});
-            k_rms<<<T, kThreads, 0, st>>>(x, m->mtp.attn_norm, h, N, m->eps);
+            k_rms_ld<<<T, kThreads, 0, st>>>(x, N, m->mtp.attn_norm, h, N, N, m->eps);
             layer(m->mtp, m->layers.size(), T, pmax, pos0_m, graphed, false, m->mtp_shnorm, hmtp);
             mm(m->head, hmtp, logits_mr, T);
             lora_site(hmtp, nullptr, N, N, T, {{m->head.lora, logits_mr, (int) g.n_vocab, (int) g.n_vocab}});

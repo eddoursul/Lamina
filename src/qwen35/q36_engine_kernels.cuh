@@ -21,19 +21,8 @@ __device__ float block_sum(float v, float* sh) {
     return r;
 }
 
-/// y[r] = rms(x[r]) * w, one block per row of n.
-__global__ void k_rms(const float* x, const float* w, float* y, int n, float eps) {
-    __shared__ float sh[kThreads];
-    const float* xr = x + (size_t) blockIdx.x * n;
-    float* yr = y + (size_t) blockIdx.x * n;
-    float s = 0.f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) s += xr[i] * xr[i];
-    s = block_sum(s, sh);
-    const float r = rsqrtf(s / (float) n + eps);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = xr[i] * r * w[i];
-}
-/// x[r] += y[r]; h[r] = rms(x[r]) * w (one block per row of n): the residual add and the next norm in one launch.
-/// out[r * ld_out + i] = rms(x[r * ldx + ..]) * w (one block per row of n): a norm into a slice of a wider row.
+/// out[r * ld_out + i] = rms(x[r * ldx + ..]) * w (one block per row of n): a row's norm (ldx = ld_out = n), or into
+/// a slice of a wider row.
 __global__ void k_rms_ld(const float* x, int ldx, const float* w, float* out, int ld_out, int n, float eps) {
     __shared__ float sh[kThreads];
     const float* xr = x + (size_t) blockIdx.x * ldx;
@@ -44,6 +33,7 @@ __global__ void k_rms_ld(const float* x, int ldx, const float* w, float* out, in
     const float r = rsqrtf(s / (float) n + eps);
     for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = xr[i] * r * w[i];
 }
+/// x[r] += y[r]; h[r] = rms(x[r]) * w (one block per row of n): the residual add and the next norm in one launch.
 __global__ void k_add_rms(float* x, const float* y, const float* w, float* h, int n, float eps) {
     __shared__ float sh[kThreads];
     float* xr = x + (size_t) blockIdx.x * n;
