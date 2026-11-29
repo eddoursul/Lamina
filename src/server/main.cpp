@@ -110,10 +110,14 @@ void install_stop_handlers() {
 
 std::string g_command;   // the command line's command ("": none yet)
 
-[[noreturn]] void usage_error(const std::string& msg) {
+void say_usage_error(const std::string& msg) {
     say_err("usage: " + command_usage(g_command) + " (lamina " + (g_command.empty() ? "help" : g_command + " --help") +
             " lists them)");
     say_err("lamina: error: " + msg);
+}
+
+[[noreturn]] void usage_error(const std::string& msg) {
+    say_usage_error(msg);
     std::exit(2);
 }
 
@@ -1236,10 +1240,25 @@ int run(int argc, char** argv) {
     svc.observe_latencies = [lat](std::optional<double> ttft, int64_t n, double decode_s, double total_s) {
         lat->observe(ttft, n, decode_s, total_s);
     };
+    // what has started, stopped in this order: at the end, and where the start fails after the model's load
+    auto stop_all = [&] {
+        http.stop();
+        if (svc.telemetry != nullptr) svc.telemetry->close();
+        try {
+            engine->close();
+        } catch (const EngineStuck& e) {
+            say_err(std::string("[lamina] ") + e.what());
+            std::_Exit(1);
+        }
+        vision.reset();   // its directory goes with it (#914)
+        if (hub != nullptr) hub->close();
+    };
     try {
         http.bind(host, port);
-    } catch (const std::exception& e) {
-        usage_error(e.what());
+    } catch (const std::exception& e) {   // the port was free at the start's probe: taken during the load
+        say_usage_error(e.what());
+        stop_all();
+        return 2;
     }
     http.start();
     svc.start_idle_unload();
@@ -1288,8 +1307,7 @@ int run(int argc, char** argv) {
         std::FILE* f = std::fopen(ready_path.c_str(), "wx");
         if (f == nullptr || std::fputs((py_dumps(record, false) + "\n").c_str(), f) < 0 || std::fclose(f) != 0) {
             say_err("[lamina] could not write ready file (OSError)");
-            http.stop();
-            engine->close();
+            stop_all();
             return 6;
         }
     }
@@ -1321,16 +1339,7 @@ int run(int argc, char** argv) {
             say("[lamina] stopping " + std::to_string(n) + " request(s) ...");
         svc.wait_for_drain(5);
     }
-    http.stop();
-    if (svc.telemetry != nullptr) svc.telemetry->close();
-    try {
-        engine->close();
-    } catch (const EngineStuck& e) {
-        say_err(std::string("[lamina] ") + e.what());
-        std::_Exit(1);
-    }
-    vision.reset();   // its directory goes with it (#914)
-    if (hub != nullptr) hub->close();
+    stop_all();
     if (!ready_path.empty()) {   // only this instance's own record
         std::ifstream f(u8_path(ready_path), std::ios::binary);
         json rec;
