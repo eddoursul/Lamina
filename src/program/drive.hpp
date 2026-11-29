@@ -83,6 +83,11 @@ struct Drive {
     double cpu_ms0 = 0;
     int64_t misses0 = 0, calls0 = 0;
     int64_t pos = 0;   // the window's position (LAMINA_TIER_POWER_LOG)
+    /// LAMINA_TIER_POWER_LOG's file (tier_power): opened at the first round a tier's sleep is weighed, closed with the
+    /// drive, so an engine started again in lamina's process writes a log of its own
+    std::FILE* power_log = nullptr;
+    bool power_log_tried = false;
+    Clock::time_point power_last{};   // the round it last logged
     /// The adaptive tiers' update (ranking, the second tier's first copies) on a thread of its own, started at the
     /// window's tail and joined before the next window.
     std::function<bool()> adapt;
@@ -96,7 +101,10 @@ struct Drive {
         if (adapt_thr.joinable()) adapt_thr.join();
         return adapt_ok;
     }
-    ~Drive() { join_adapt(); }
+    ~Drive() {
+        join_adapt();
+        if (power_log != nullptr) std::fclose(power_log);
+    }
 };
 
 /// The second GPU's prefetch from a layer's predicted routing (Verifier::set_predict).

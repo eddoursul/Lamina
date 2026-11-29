@@ -62,22 +62,23 @@ void tier_power(Drive* t) {
     const double cost =
         std::clamp(t->reg_n > 30.0 && den > 1e-6 ? (t->reg_n * t->reg_xy - t->reg_x * t->reg_y) / den : 0.0,
                    t->expert_ms, 6.0 * t->expert_ms);
-    static std::FILE* const plog = [] {
+    if (!t->power_log_tried) {
+        t->power_log_tried = true;
         const char* f = std::getenv("LAMINA_TIER_POWER_LOG");
-        return f != nullptr ? std::fopen(f, "w") : nullptr;
-    }();
-    static Clock::time_point plast{};
-    if (plog != nullptr) {
+        t->power_log = f != nullptr ? std::fopen(f, "w") : nullptr;
+    }
+    if (t->power_log != nullptr) {
         const Clock::time_point now = Clock::now();
         if (round)
-            std::fprintf(plog, "%d %.3f %.3f %.0f %lld %d %d %.1f %.1f %.4f %lld %lld\n", t->win_t,
-                         plast == Clock::time_point{} ? 0.0
-                                                      : std::chrono::duration<double, std::milli>(now - plast).count(),
+            std::fprintf(t->power_log, "%d %.3f %.3f %.0f %lld %d %d %.1f %.1f %.4f %lld %lld\n", t->win_t,
+                         t->power_last == Clock::time_point{}
+                             ? 0.0
+                             : std::chrono::duration<double, std::milli>(now - t->power_last).count(),
                          pool_ms, cpu_exp, (long long) (t->d.tiers[1].groups - t->power[1].groups0),
                          t->power[1].asleep ? 1 : 0, t->d.tiers[1].asleep ? 1 : 0, t->power[1].avg, t->power[1].fast,
                          cost, (long long) (t->d.tiers[0].groups - t->power[0].groups0), (long long) t->pos);
         t->power[0].groups0 = t->d.tiers[0].groups;
-        plast = now;
+        t->power_last = now;
     }
     for (int i = 1; i < t->d.n_tiers; ++i) {
         Drive::TierPower& p = t->power[i];
