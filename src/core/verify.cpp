@@ -309,14 +309,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         slot_ptr_ = b.take<unsigned long long>((uint64_t) hits.slots);
         staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * hits_.layout->max_blob);
         nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
-        const bool rotated = lamina::kernels::cpu::hadamard_spec().any();
+        const lamina::kernels::cpu::HadamardSpec& had = hits_.layout->rotation();
+        const bool rotated = had.any();
         hit_scratch_ =
             b.take<uint8_t>(lamina::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff, rotated));
         if (rotated) {
             xr_ = b.take<float>(T * N);
-            had_sx_ = lamina::kernels::hadamard_device_signs(lamina::kernels::cpu::hadamard_signs((int) N), (int) N);
-            had_sh_ = lamina::kernels::hadamard_device_signs(lamina::kernels::cpu::hadamard_signs((int) g.n_ff),
-                                                             (int) g.n_ff);
+            had_sx_ = lamina::kernels::hadamard_device_signs(had.signs_of((int) N), (int) N);
+            had_sh_ = lamina::kernels::hadamard_device_signs(had.signs_of((int) g.n_ff), (int) g.n_ff);
         }
         head_mixed_ = b.take<float>(T * N);
         head_inj_ = b.take<float>(HC);

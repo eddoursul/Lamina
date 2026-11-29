@@ -56,7 +56,7 @@ public:
 
     const std::string& index_text() const override { return index_; }
     const std::string& native_experts_text() const { return experts_; }
-    /// prism.hadamard: the folded experts' rotation (block 0: none), for cpu::hadamard_set before the layout is read
+    /// prism.hadamard: the folded experts' rotation (block 0: none), which the expert layout is read with
     const lamina::kernels::cpu::HadamardSpec& hadamard() const { return hadamard_; }
     /// dense.bin's bytes [offset, offset + n): the pieces' bytes converted as they are read, the padding zeros.
     /// Opens the shards it needs for each call, so concurrent calls are safe.

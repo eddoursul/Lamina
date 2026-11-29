@@ -8,6 +8,7 @@
 #pragma once
 
 #include "lamina/kernels/cpu/expert.hpp"
+#include "lamina/kernels/cpu/hadamard.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
 
 #include <cstdint>
@@ -24,8 +25,16 @@ struct ExpertLayout {
     int version = 0;                       ///< native_experts.txt's header version (0 = none given)
     uint64_t max_blob = BLOB;
     uint64_t total = 0;   ///< every layer's blobs
+    /// The Hadamard spec the layout was read with (expert_layout_parse_text's, which its caller keeps while the layout
+    /// is used): the layers' sign vectors point into it.  Null: none read.
+    const HadamardSpec* hadamard = nullptr;
 
     uint64_t blob_bytes(int64_t layer) const { return native ? bytes[(size_t) layer] : (uint64_t) BLOB; }
+    /// The experts' rotation: that spec, or an empty one (none folded)
+    const HadamardSpec& rotation() const {
+        static const HadamardSpec none;
+        return hadamard != nullptr ? *hadamard : none;
+    }
 };
 
 /// Whether this CPU (and its OS) runs the AVX-512 kernels (F, BW, VL, VNNI, VBMI).  Probed in a
@@ -77,10 +86,10 @@ void q2_rows_any(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* co
 void act_quant_any(const float* x, int n, ActQ& a);
 
 /// Reads the native_experts.txt text of the pack computed from the model's GGUF (core::PackImage) into `out`: the
-/// model's layout (its run's, and core::model_file_problem's check of a file).  Versions up to kExpertLayoutVersion
-/// are read; a newer one is refused.
-bool expert_layout_parse_text(const std::string& native_experts, int64_t n_layers, int64_t n_expert, ExpertLayout& out,
-                              std::string& err);
+/// model's layout (its run's, and core::model_file_problem's check of a file), its layers folded as `hadamard` says
+/// (the pack's: kept while `out` is used).  Versions up to kExpertLayoutVersion are read; a newer one is refused.
+bool expert_layout_parse_text(const std::string& native_experts, int64_t n_layers, int64_t n_expert,
+                              const HadamardSpec& hadamard, ExpertLayout& out, std::string& err);
 /// The newest native_experts.txt this engine reads: v3, each layer's expert formats, offset and blob size.
 inline constexpr int kExpertLayoutVersion = 3;
 

@@ -372,11 +372,13 @@ void native_down_rows(const NativeFmt&, const uint8_t*, const void* const*, int,
 #endif
 
 namespace {
-/// A native_experts.txt read from `in` into `L` (the process-wide layout untouched).
-bool native_layout_parse(std::istream& in, int64_t n_layers, int64_t n_expert, ExpertLayout& L, std::string& err) {
+/// A native_experts.txt read from `in` into `L`, its layers folded as `h` says.
+bool native_layout_parse(std::istream& in, int64_t n_layers, int64_t n_expert, const HadamardSpec& h, ExpertLayout& L,
+                         std::string& err) {
     L = ExpertLayout{};
     L.n_layers = n_layers;
     L.n_expert = n_expert;
+    L.hadamard = &h;
 #if !defined(LAMINA_NATIVE_EXPERTS)
     (void) in;
     err = "this pack has native (IQ) experts but the engine was built without LAMINA_NATIVE_EXPERTS";
@@ -419,12 +421,12 @@ bool native_layout_parse(std::istream& in, int64_t n_layers, int64_t n_expert, E
         }
         NativeFmt f;
         if (!native_fmt((int) gt, (int) dt, H, FF, f, err)) return false;
-        if (const HadamardSpec& hs = hadamard_spec(); hs.any()) {
-            f.had_block = hs.block;
-            f.had_gu = hs.gu(l);
-            f.had_d = hs.down(l);
-            f.gu_signs = f.had_gu ? hadamard_signs((int) f.n_embd) : nullptr;
-            f.d_signs = f.had_d ? hadamard_signs((int) f.n_ff) : nullptr;
+        if (h.any()) {
+            f.had_block = h.block;
+            f.had_gu = h.gu(l);
+            f.had_d = h.down(l);
+            f.gu_signs = f.had_gu ? h.signs_of((int) f.n_embd) : nullptr;
+            f.d_signs = f.had_d ? h.signs_of((int) f.n_ff) : nullptr;
         }
         if (f.bytes != blob) {
             err = "native_experts.txt: layer " + std::to_string(l) + " blob is " + std::to_string(blob) +
@@ -450,10 +452,10 @@ bool native_layout_parse(std::istream& in, int64_t n_layers, int64_t n_expert, E
 }
 }   // namespace
 
-bool expert_layout_parse_text(const std::string& native_experts, int64_t n_layers, int64_t n_expert, ExpertLayout& out,
-                              std::string& err) {
+bool expert_layout_parse_text(const std::string& native_experts, int64_t n_layers, int64_t n_expert,
+                              const HadamardSpec& hadamard, ExpertLayout& out, std::string& err) {
     std::istringstream in(native_experts);
-    return native_layout_parse(in, n_layers, n_expert, out, err);
+    return native_layout_parse(in, n_layers, n_expert, hadamard, out, err);
 }
 
 }   // namespace lamina::kernels::cpu

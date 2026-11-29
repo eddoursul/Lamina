@@ -21,14 +21,12 @@ struct HadamardSpec {
     bool any() const { return block > 0; }
     bool gu(int64_t layer) const { return block > 0 && (roles[(size_t) layer] & 3u) != 0; }
     bool down(int64_t layer) const { return block > 0 && (roles[(size_t) layer] & 4u) != 0; }
+    /// The sign vector of `width`, or nullptr (identity signs)
+    const float* signs_of(int width) const {
+        const auto it = signs.find(width);
+        return it == signs.end() ? nullptr : it->second.data();
+    }
 };
-
-/// The process-wide spec: set before the expert layout is read (empty for every other file).
-const HadamardSpec& hadamard_spec();
-void hadamard_set(HadamardSpec h);
-/// The sign vector of `width` in the process-wide spec, or
-/// nullptr (identity signs).  Valid until the next hadamard_set.
-const float* hadamard_signs(int width);
 
 /// In place: x[i] *= signs[i] (when signs is not null), then each block of `block` values -> H_block x.
 /// `n` must be a multiple of `block`.

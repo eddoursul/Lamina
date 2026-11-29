@@ -89,9 +89,8 @@ bool SecondGpu::init(int device, int main_device, int64_t n_embd, int64_t n_ff, 
     run("mapped staging", cudaHostGetDevicePointer((void**) &m_plan_, h_plan_, 0));
     run("device buffers", cudaMalloc((void**) &d_xq_, xb));
     run("device buffers", cudaMalloc((void**) &d_plan_, pb));
-    run("device buffers",
-        cudaMalloc((void**) &d_scratch_, lamina::kernels::native_expert_scratch_bytes(
-                                             cap_, n_ff, lamina::kernels::cpu::hadamard_spec().any())));
+    run("device buffers", cudaMalloc((void**) &d_scratch_,
+                                     lamina::kernels::native_expert_scratch_bytes(cap_, n_ff, lay_->rotation().any())));
     run("device buffers", cudaMalloc((void**) &d_rows_, ob));
     run("device buffers", cudaMalloc((void**) &d_count_, sizeof(unsigned)));
     run("device buffers", cudaMemset(d_count_, 0, sizeof(unsigned)));
@@ -164,9 +163,9 @@ bool SecondGpu::graph_for(const lamina::kernels::cpu::NativeFmt& f, int groups, 
         lamina::kernels::native_expert_layout(gu_type, d_type, n_embd_, n_ff_, gu_act, d_act);
     L.q5k_fma = f.q5k_fma;
     if (lamina::kernels::cpu::tq_supported(d_type)) {   // the trellis formats are Hadamard-folded (core::PackImage)
-        L.had_block = lamina::kernels::cpu::hadamard_spec().block;
-        L.d_signs =
-            lamina::kernels::hadamard_device_signs(lamina::kernels::cpu::hadamard_signs((int) n_ff_), (int) n_ff_);
+        const lamina::kernels::cpu::HadamardSpec& had = lay_->rotation();
+        L.had_block = had.block;
+        L.d_signs = lamina::kernels::hadamard_device_signs(had.signs_of((int) n_ff_), (int) n_ff_);
     }
     const PlanLayout P(cap_);
     const auto* pi = (const int32_t*) d_plan_;

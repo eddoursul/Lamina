@@ -2,20 +2,8 @@
 #include "lamina/kernels/cpu/hadamard.hpp"
 
 #include <cmath>
-#include <utility>
 
 namespace lamina::kernels::cpu {
-namespace {
-HadamardSpec g_spec;
-}
-
-const HadamardSpec& hadamard_spec() { return g_spec; }
-void hadamard_set(HadamardSpec h) { g_spec = std::move(h); }
-
-const float* hadamard_signs(int width) {
-    const auto it = g_spec.signs.find(width);
-    return it == g_spec.signs.end() ? nullptr : it->second.data();
-}
 
 void hadamard_rotate(float* x, int n, int block, const float* signs) {
     if (signs)

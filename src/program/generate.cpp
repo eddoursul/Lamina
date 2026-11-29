@@ -883,12 +883,11 @@ int lamina::program::run_paths(int argc, char** argv) {
                                                // and the prompts take it
     {
         const lamina::core::ModelGeometry g0;
-        lamina::kernels::cpu::hadamard_set(pack_image.hadamard());
         if (pack_image.hadamard().any())
             std::fprintf(stderr, "lamina: Hadamard-folded experts, their inputs rotated per %d values\n",
                          pack_image.hadamard().block);
         if (!lamina::kernels::cpu::expert_layout_parse_text(pack_image.native_experts_text(), g0.n_layers, g0.n_expert,
-                                                            xlay, err)) {
+                                                            pack_image.hadamard(), xlay, err)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }

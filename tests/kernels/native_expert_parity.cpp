@@ -564,7 +564,6 @@ int main(int argc, char** argv) {
                 std::printf("%s\n", err.c_str());
                 return 1;
             }
-            cpu::hadamard_set(pack.hadamard());
         }
         std::vector<int> layers;
         for (int i = 2; i < argc; ++i) layers.push_back(std::atoi(argv[i]));
@@ -591,12 +590,12 @@ int main(int argc, char** argv) {
                 ++failures;
                 continue;
             }
-            if (const cpu::HadamardSpec& hs = cpu::hadamard_spec(); hs.any()) {
+            if (const cpu::HadamardSpec& hs = pack.hadamard(); hs.any()) {
                 f.had_block = hs.block;
                 f.had_gu = hs.gu(l);
                 f.had_d = hs.down(l);
-                f.gu_signs = f.had_gu ? cpu::hadamard_signs((int) H) : nullptr;
-                f.d_signs = f.had_d ? cpu::hadamard_signs((int) FF) : nullptr;
+                f.gu_signs = f.had_gu ? hs.signs_of((int) H) : nullptr;
+                f.d_signs = f.had_d ? hs.signs_of((int) FF) : nullptr;
             }
             std::vector<uint8_t> blob(f.bytes);
             std::memcpy(blob.data(), data[0] + (size_t) E * f.up_off, f.up_off);
