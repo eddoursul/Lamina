@@ -4956,7 +4956,9 @@ struct Serve {
         // picture or video; where it leaves the request before (its pictures compared: their cells' ids are their
         // keys') and a few cells before the end of a last message the request before held 256 tokens or more of, a
         // message that grows between requests; before the last message, its turn's first token (a client that sends
-        // that message again after each new turn leaves the prompt there)
+        // that message again after each new turn leaves the prompt there); a place where the prompt leaves the request
+        // before up to kNearStart cells into that message (a sibling's: its role, the words the two share) taken at the
+        // message's start instead, which serves both
         {
             const int64_t n = (int64_t) ids.size();
             E.wanted.clear();
@@ -4973,7 +4975,6 @@ struct Serve {
                 }
             int64_t d = 0;
             while (d < (int64_t) prev_prompt.size() && d < n - 1 && prev_prompt[(size_t) d] == ids[(size_t) d]) ++d;
-            want(d, lamina::core::kMarkReach);
             const Model& md = *E.m;
             const bool tags = md.turn_start >= 0 && md.turn_middle >= 0 && md.turn_end >= 0;
             int64_t q = n;   // the last message's turn (the answer's: the generation prompt)
@@ -4995,8 +4996,11 @@ struct Serve {
                            })
                      : lamina::core::LastMessage{};
             const lamina::core::MessageMarks mm = lamina::core::message_marks(lm, d, (int64_t) reuse, d, q < n);
+            int64_t fork = d, last_msg = mm.last_msg;
+            lamina::core::near_start(fork, last_msg);
+            want(fork, lamina::core::kMarkReach);
             if (mm.msg_end > 0) want(mm.msg_end, lamina::core::kMarkReach);
-            if (mm.last_msg > 0) want(mm.last_msg, lamina::core::kMarkReach);
+            if (last_msg > 0) want(last_msg, lamina::core::kMarkReach);
             std::sort(E.wanted.begin(), E.wanted.end());
             prev_prompt = ids;
         }

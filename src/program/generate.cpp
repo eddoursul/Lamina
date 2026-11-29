@@ -4438,9 +4438,11 @@ int lamina::program::run_paths(int argc, char** argv) {
             // and takes neither.  One before the prompt's last message (`last_msg`, its <|im_start|>, 256 cells or
             // more past the reuse): a client that sends that message again after each new turn (a block of state or
             // reminders at the end) leaves this prompt there, a sibling with another first message after one system
-            // prompt too, and an edit of that message.  And one behind the last picture or video the request reads
-            // (`media_end`, one past its <|vision_end|>): another question about it, in a new conversation too,
-            // starts there.  None inside a picture.
+            // prompt too, and an edit of that message; a run leaves it out where it gets no buffer for it (below).  A
+            // place where this prompt leaves the one before up to kNearStart cells into that message (a sibling's: its
+            // role, the words the two share) is taken at the message's start instead, which serves both.  And one
+            // behind the last picture or video the request reads (`media_end`, one past its <|vision_end|>): another
+            // question about it, in a new conversation too, starts there.  None inside a picture.
             int64_t media_end = 0;
             if (!req_imgs.empty()) {
                 media_end = req_imgs.back().start;
@@ -4461,6 +4463,7 @@ int lamina::program::run_paths(int argc, char** argv) {
                 const lamina::core::MessageMarks mm = lamina::core::message_marks(lm, d, reuse, fork, q > 0);
                 msg_end = mm.msg_end;
                 last_msg = mm.last_msg;
+                lamina::core::near_start(fork, last_msg);
                 // on the scan's grid from the read's start (Prefill::kMarkGrid): a checkpoint inside the run there
                 // leaves its arithmetic, and the answer, as they are without it; the next prompt reads up to 15 cells
                 // more.  (The one behind a picture stays where it is: another question about it starts there.)
@@ -4472,11 +4475,9 @@ int lamina::program::run_paths(int argc, char** argv) {
             }
             prev_prompt.assign(ids.begin(), ids.end());
             prev_imgs = req_imgs;
-            std::vector<int64_t> wanted;   // those four, ascending
+            std::vector<int64_t> wanted;   // those four, ascending (and the turn's, below)
             for (int64_t c : {fork, msg_end, last_msg, pic})
                 if (c > 0) wanted.push_back(c);
-            std::sort(wanted.begin(), wanted.end());
-            wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
             // [reuse, batched_end) through the batched prompt path, which the pictures' and videos' rows reach alone.
             // A read of them takes the text after them in the same run, to the last <|im_start|> where a short
             // opening follows it; without them, short parts go through verify windows.  The `wanted` checkpoints
@@ -4491,6 +4492,19 @@ int lamina::program::run_paths(int argc, char** argv) {
                 const int64_t last = reuse + (batched_end - 1 - reuse) / o.prefill_chunk * o.prefill_chunk;
                 if (last > reuse && last >= media_end && batched_end - last <= o.feed_max) batched_end = last;
             }
+            // The turn's checkpoint is the batched part's end, or one between the windows; a batched part that runs
+            // past it (more than --feed-max tokens after it) takes it inside its run, on the grid, outside a picture
+            int64_t turn = 0;
+            if (track && q > reuse && q < batched_end) {
+                turn = q - (q - reuse) % lamina::prefill::Prefill::kMarkGrid;
+                if (turn <= reuse || (media_pad(ids[(size_t) turn]) && media_pad(ids[(size_t) turn - 1]))) turn = 0;
+                if (turn > 0) wanted.push_back(turn);
+            }
+            std::sort(wanted.begin(), wanted.end());
+            wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
+            // the last message's start where no other mark is: a run leaves it out where it gets no buffer for it
+            const int64_t optional =
+                last_msg != fork && last_msg != msg_end && last_msg != pic && last_msg != turn ? last_msg : 0;
             if (batched_end > reuse) {
                 tr("prompt tiers", batched_end - reuse);
                 tier.apply_pending(true);   // no copy may still land in a lent slot
@@ -4581,23 +4595,36 @@ int lamina::program::run_paths(int argc, char** argv) {
                     // the run fills the checkpoint at its end as it goes (Prefill::set_checkpoint), and the `wanted`
                     // ones inside it (Prefill::set_marks; a split prompt's stages theirs), each into a pinned buffer of
                     // its own: the run ends at one that gets none, or at the first if the marks' device buffers are
-                    // not there (its checkpoint then the run's end)
+                    // not there (its checkpoint then the run's end); the `optional` one is left out there instead
                     void* const ck = track ? pcache.prepare() : nullptr;
                     std::vector<std::pair<int64_t, void*>> marks;
                     bool cut = false;
-                    for (int64_t c : wanted) {
-                        if (c <= a0 || c >= b0) continue;
+                    for (auto c = wanted.begin(); c != wanted.end();) {
+                        if (*c <= a0 || *c >= b0) {
+                            ++c;
+                            continue;
+                        }
                         void* const h = pcache.prepare_more();
+                        if (h == nullptr && *c == optional) {
+                            c = wanted.erase(c);
+                            continue;
+                        }
                         if (h == nullptr) {
-                            b0 = c;
+                            b0 = *c;
                             cut = true;
                             break;
                         }
-                        marks.emplace_back(c, h);
+                        marks.emplace_back(*c, h);
+                        ++c;
                     }
                     if ((split_on && !psplit.set_marks(marks)) || !prefill.set_marks(marks)) {
-                        b0 = marks.front().first;   // (set_marks fails with marks alone)
-                        cut = true;
+                        wanted.erase(std::remove(wanted.begin(), wanted.end(), optional), wanted.end());
+                        for (const auto& mk : marks)   // (set_marks fails with marks alone; they ascend)
+                            if (mk.first != optional) {
+                                b0 = mk.first;
+                                cut = true;
+                                break;
+                            }
                         marks.clear();   // (their buffers go back at the next prepare())
                         prefill.set_marks({});
                         if (split_on) psplit.set_marks({});

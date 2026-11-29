@@ -1,9 +1,9 @@
 // include/lamina/core/prompt_marks.hpp - where a prompt's read keeps checkpoints besides its periodic ones and its
 // end, the rules the four paths' reads share: the turn (the start of the prompt's last message, the paths of Qwen's
 // template), the fork (where the prompt leaves the request before), a few cells before the end of a last message that
-// grows between requests, that message's start; the 16-cell rule and the filter the qwen35 path and Inkling 2 put
-// their marks through.  Each path passes its messages' grammar and keeps its own grid (Flash-Next's scan, Hy4-flash's
-// indexer pool) and its pictures' rule.  CPU only.
+// grows between requests, that message's start; the 16-cell rule every path's read applies, and the filter the qwen35
+// path and Inkling 2 put their marks through.  Each path passes its messages' grammar and keeps its own grid
+// (Flash-Next's scan, Hy4-flash's indexer pool) and its pictures' rule.  CPU only.
 #pragma once
 
 #include <algorithm>
