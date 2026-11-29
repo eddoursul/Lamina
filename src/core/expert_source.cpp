@@ -338,10 +338,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }
     if (!shares) submit2 = nullptr;
     pt("run", njobs);
-    // LAMINA_POOL_FUSED=1 (opt-in): the layer's gate/up and down rows as one batch, no barrier between them
+    // the layer's gate/up and down rows as one phase, no barrier between them; LAMINA_POOL_FUSED=0 (a kill switch):
+    // the two phases
     static const bool pool_fused = [] {
         const char* v = std::getenv("LAMINA_POOL_FUSED");
-        return v != nullptr && std::atoi(v) != 0;
+        return v == nullptr || std::atoi(v) != 0;
     }();
     if (pool_fused) d.pool->run_fused_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs, submit2, &s2);
     else d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs, submit2, &s2);

@@ -594,7 +594,7 @@ void ExpertPool::run_fused_native(const NativeFmt& f, ExpertJobMulti* jobs, int 
         fstate_[(size_t) e].ready.store(0, std::memory_order_relaxed);
     }
     run_phase(7, n * fa_ + n * fb_, first, ctx);
-    ms_multi_gu += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    ms_multi_fused += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     multi_bytes += (int64_t) n * (int64_t) f.bytes;
     mode_ = 0;
     ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

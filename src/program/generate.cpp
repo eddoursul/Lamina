@@ -5494,10 +5494,12 @@ int lamina::program::run_paths(int argc, char** argv) {
                         (double) (drive.d.multi_misses - misses0) / (double) (rounds * g.n_layers),
                         (double) (drive.d.multi_entries - entries0) / (double) (rounds * g.n_layers));
         if (rounds > 0)
-            serve_print("%-24s gate/up %.3f  quantize %.3f  down %.3f ms/round; %.1f GB/s over the rows phases; "
-                        "CPU pool call %.3f ms/round; %u worker sleeps; %lld thread moves\n",
+            serve_print("%-24s gate/up %.3f  quantize %.3f  down %.3f  fused %.3f ms/round; %.1f GB/s over the rows "
+                        "phases; CPU pool call %.3f ms/round; %u worker sleeps; %lld thread moves\n",
                         "pool multi", pool.ms_multi_gu / rounds, pool.ms_multi_q / rounds, pool.ms_multi_down / rounds,
-                        (double) pool.multi_bytes / 1e6 / std::max(1e-9, pool.ms_multi_gu + pool.ms_multi_down),
+                        pool.ms_multi_fused / rounds,
+                        (double) pool.multi_bytes / 1e6 /
+                            std::max(1e-9, pool.ms_multi_gu + pool.ms_multi_down + pool.ms_multi_fused),
                         (drive.cpu_ms - pool_ms0) / rounds, pool.sleeps() - sleeps0, (long long) placement.moves);
         if (rounds > 0)
             serve_print("%-24s plan %.3f  activation quantize %.3f  jobs %.3f  run %.3f ms/round\n", "dispatch",
