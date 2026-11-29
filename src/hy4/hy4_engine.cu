@@ -1283,6 +1283,7 @@ struct Engine {
     int64_t kv_mapped = 0;
     lamina::core::VmmPool spare;                     // chunks out of every range for now
     std::vector<std::reference_wrapper<Layer>> cl;   // the layers with caches: the trunk, then the MTP block
+    // ---- the drafters' buffers: the MTP block's and DFly2's
     // the drafters' input: the trunk's normed final hidden rows of the last kHRing positions; the MTP block's buffers
     static constexpr int kHRing = 16;
     float *hring = nullptr, *mtp_cat = nullptr, *mtp_x = nullptr, *mtp_hs = nullptr, *mtp_h = nullptr,
@@ -1312,6 +1313,7 @@ struct Engine {
         if (route_dump) std::fclose(route_dump);
         spare.release_all();
     }
+    // ---- the K/V's growth: the chunks the sparse layers' ranges need, from free VRAM or the main GPU's slots
     int s_max = 0;   // the main GPU's slots at the start
     /// Chunks the sparse layers' ranges need mapped for `cells` cells that they do not have
     int64_t kv_need(int64_t cells) const {

@@ -1565,6 +1565,8 @@ struct Engine {
                                                                  // prompt GEMM's t, the GDN deltas
     std::vector<float> lora_default;                             // stage 0: a request's scales when it
                                                                  // names none (--lora's, --lora-scaled's)
+    // ---- the prompt's products: the GEMMs and their scratch, the F32 projections' split-K partials, the MMQ
+    // experts, a chunk's projection input; the graphs' switch
     lamina::prefill::Gemm gemm;
     lamina::kernels::GemmScratch gscratch;   // the prompt products' scratch (a K split's partial sums)
     static constexpr int kSplitK = 16;
@@ -1584,8 +1586,8 @@ struct Engine {
     float *mq_gu = nullptr, *mq_h = nullptr;
     __half* x16 = nullptr;
     bool use_graph = true;
-    // the layer split (--second-gpu): this stage runs layers [l0, l1) on GPU `dev`; nxt is the next stage (null: this
-    // one ends the model - the head, the MTP block, the logits), lst the last; stage 0 drives them all
+    // ---- the layer split (--second-gpu): this stage runs layers [l0, l1) on GPU `dev`; nxt is the next stage (null:
+    // this one ends the model - the head, the MTP block, the logits), lst the last; stage 0 drives them all
     int dev = 0;
     size_t l0 = 0, l1 = 0;
     Engine* nxt = nullptr;
@@ -1596,6 +1598,7 @@ struct Engine {
     // other; the stage before's ev_out: filled, this one's ev_free: copied into x (each recorded on its own GPU)
     float* x_in[2] = {nullptr, nullptr};
     cudaEvent_t ev_out[2] = {nullptr, nullptr}, ev_free[2] = {nullptr, nullptr};
+    // ---- the conversation cache's checkpoints: the state's image and the marks inside a chunk
     // The conversation cache's checkpoints leave through an image of the recurrent state on this stage's GPU (`snap`,
     // state_bytes_own: each GDN layer's conv history and state, then hlast): written as a chunk passes row snap_row
     // (layer(): the state after the chunk's first snap_row rows) or from the state a chunk leaves (snap_state), then
@@ -1650,6 +1653,7 @@ struct Engine {
     int ring_next = 0;
     bool ring_used[kRingSlots] = {}, tail_used = false;
     cudaEvent_t ev_ring_in = nullptr, ev_ring_free[kRingSlots] = {}, ev_tail_free = nullptr;
+    // ---- a stage's GPU and positions, the rows a picture gives it
     void on() const {
         if (split) CK(cudaSetDevice(dev));
     }
@@ -1675,6 +1679,7 @@ struct Engine {
     }
     /// a picture's rows replace embeddings: the main model's on the first stage, the MTP block's on the last
     bool takes_rows() const { return l0 == 0 || (lst == this && m->has_mtp); }
+    // ---- drafts: the MTP block's and prompt lookup's
     int mtp_d = 0;   // MTP drafts per speculative step (0: none)
     /// Prompt lookup (--spec-lookup N: a match of N tokens or more; null: off): where the text's last tokens occurred
     /// before, the tokens that followed there are a window's drafts when they outnumber the MTP block's

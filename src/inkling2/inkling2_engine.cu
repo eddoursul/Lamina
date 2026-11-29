@@ -1745,6 +1745,8 @@ struct Engine {
         if (n > 0) std::fwrite(ids, 4, (size_t) n, route_f);
     }
 
+    // ---- the cells and the sequence: the window visits' rings, the full visits' mapped cells, the positions the
+    // state holds, the decode's rows and a chunk's
     uint8_t* rings = nullptr;   // the window visits' cells
     size_t ring_bytes = 0;      // all of them
     int64_t ring_cap = 0;
@@ -1762,7 +1764,8 @@ struct Engine {
     // pinned memory behind events (a copy waits for the one before it on the other card, no host between them), and
     // the split's card driven by a thread of its own.  A chunk's experts wait for the host at every visit (their
     // routing), so the two drivers take turns at the host's work: stage_mu is held by the one that runs, and let go
-    // of only while it waits for its card's stream (stream_wait) or for the other driver.
+    // of only while it waits for its card's stream (stream_wait) or for the other driver. The chunks' product
+    // switches (tc_prod, group_rows, gate_fuse) sit among its own.
     Rows P2;
     bool tc_prod = true;                // LAMINA_INK_TC_PROD=0: no warps that widen q8_0 cells beside the products
     bool stages_on = true;              // LAMINA_INK_STAGES=0: a split's chunks one card after the other
@@ -1787,7 +1790,8 @@ struct Engine {
     int stage_failed = 0;   // the code of an error on that driver (the first card's ends the run with it)
     // (by a chunk's parity) the rows left this card / were taken there / left that card / were taken here
     cudaEvent_t ev_out[2] = {}, ev_took[2] = {}, ev_back[2] = {}, ev_home[2] = {};
-    cudaEvent_t ev_q[2] = {};    // a decode forward's q is in pinned memory for the cell cards (this card's, a split's)
+    cudaEvent_t ev_q[2] = {};   // a decode forward's q is in pinned memory for the cell cards (this card's, a split's)
+    // ---- the head's last rows and its logits; MMQ's context and the layouts a chunk's dense products take
     Rows* lg_rows = nullptr;     // whose logits the last head wrote
     float* logits_h = nullptr;   // pinned
     std::unique_ptr<MMQ::Context> mmq;
@@ -2837,6 +2841,8 @@ struct Engine {
         }
     }
 
+    // ---- a chunk's rows: how many (prefill, up to prefill_max while free VRAM holds them), their buffers on each
+    // card, given up to the cells and taken back
     bool elastic() const { return prefill > 0 && prefill_max > prefill; }
     int chunk_most() const { return elastic() ? prefill_max : prefill; }
     /// VRAM a chunk's buffers take a row, as measured (896 MiB at 1,024 rows, the products' scratch and MMQ's
@@ -3079,6 +3085,8 @@ struct Engine {
         return {};
     }
 
+    // ---- the start: the switches, the split's card, the RAM experts, the chunk buffers, the visits, the prompt
+    // cache's buffers, the context's size, the lots, the cell cards
     void init(const Model& model, int64_t max_ctx, bool q8, bool grow_cells, size_t reserve_bytes) {
         m = &model;
         kv_q8 = q8;
@@ -3726,6 +3734,7 @@ struct Engine {
                 : (", " + std::to_string(prefill_max) + " while this GPU's free VRAM holds their buffers").c_str());
     }
 
+    // ---- the cell cards (--cell-gpus): their room, copies and scans, and a forward's segments around them
     /// A cell card: its stream, the address ranges of the cells it has room for, a decode forward's buffers.  Left out
     /// (with a line) where it has no room for a unit.
     /// (at: the card's place among --cell-gpus, its clocks' and its reserve's)
@@ -4140,6 +4149,7 @@ struct Engine {
         if (capturing) CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
     }
 
+    // ---- the full visits' cells, mapped as the sequence grows
     /// Memory for the full visits' cells up to position n, in the live sequence's lot: where the main card has none
     /// left above its reserve, its oldest cells move to a card first.  False: neither holds them.
     bool ensure(int64_t n) {
@@ -6479,6 +6489,8 @@ struct Engine {
         return out;
     }
 
+    // ---- a pass's step record; a split's two cards (the one the launches go to, the rows that cross between
+    // them, the host's turns while one waits) and its chunks in stages
     /// The step record of T rows at p0 ..
     void steps(Rows& R, int64_t p0, int T) {
         const int64_t live = p0 + T;
@@ -6854,6 +6866,7 @@ struct Engine {
             CK(cudaEventRecord(ev_snap, st));
         }
     }
+    // ---- the forwards: a pass's launches, the rows a window keeps, a decode forward, a chunk, a prompt's feed
     /// The packed rows are in pinned memory once this card's stream is through; the other card is the current one
     /// after, and its segment takes them from there (a copy between the cards' own memory took 1.1 ms a crossing
     /// here, cudaMemcpyPeerAsync; outside the streams, cudaMemcpyPeer, it returned before the rows were there)
