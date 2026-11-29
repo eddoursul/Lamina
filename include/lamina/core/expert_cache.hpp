@@ -115,11 +115,15 @@ public:
     /// **CHECKS THE ALLOCATION AGAINST WHAT THE CARD ACTUALLY HAS** rather than assuming the planner was right.
     /// A cache that silently allocates less than it was asked for would report a hit rate for slots it does
     /// not have, which is the shape of error this project keeps paying for.
-    bool open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes, std::string& err);
+    /// `vmm`, for the elastic K/V (--kv-grow): the arena in a VMM range (vmm.hpp) instead of one cudaMalloc, so the K/V
+    /// can take single chunks of it and give them back; one cudaMalloc where VMM is not available.
+    bool open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes, std::string& err,
+              bool vmm = false);
     /// Slots of the given sizes, back to back (a native pack's blobs differ per layer, and a
     /// profile-filled tier never moves an expert to another layer's slot, so each slot keeps its first size), each
     /// taking slot_stride of its blob.
-    bool open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert, std::string& err);
+    bool open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert, std::string& err,
+                    bool vmm = false);
     /// A sized slot's bytes: its blob, then room for the bytes the prompt path's MMQ reads past the blob's last
     /// matrix where it reads the expert in its slot (prefill/experts.cpp; Q8_0's down 136), 256-byte aligned.  Every
     /// place that sizes slots counts them with it.
@@ -232,9 +236,6 @@ public:
     /// Slots filled so far, for the startup report.
     int64_t fills() const { return fills_; }
 
-    /// The elastic K/V (--kv-grow): the arena in a VMM range (vmm.hpp) instead of one cudaMalloc, so the K/V can take
-    /// single chunks of it and give them back. Applies to the next `open`; ignored where VMM is not available.
-    static void set_vmm(bool enabled);
     /// The arena's range (null: one cudaMalloc).
     VmmRange* vmm_range() { return vmm_.get(); }
     /// Byte offset of slot `s` in the arena (s == slots(): the end).
@@ -252,7 +253,7 @@ private:
     std::vector<unsigned long long> segs_;   ///< #533: each segment's physical handle (0: unmapped)
     std::vector<int64_t> seg_size_;          ///< #533: each segment's size (the last one may be shorter)
     int64_t mapped_segs_ = 0;                ///< #533: segments [0, mapped_segs_) are backed
-    std::unique_ptr<VmmRange> vmm_;          ///< the arena's range when it is in VMM (set_vmm)
+    std::unique_ptr<VmmRange> vmm_;          ///< the arena's range when it is in VMM (open's `vmm`)
     std::vector<int32_t> residency_;         ///< [n_layers * n_expert] -> slot or kNotResident
     int64_t slots_ = 0;
     int64_t n_layers_ = 0;

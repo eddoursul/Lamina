@@ -1967,17 +1967,17 @@ int lamina::program::run_paths(int argc, char** argv) {
     // does not grow), a profiled cache that can give slots up, and every expert in RAM for the CPU to compute the ones
     // it gives up.  The ranges are the main GPU's alone: nothing here reads another card's memory directly (the
     // second GPU's tier gets its rows through the host), so --second-gpu keeps it.
+    bool kv_elastic = false;   // (the main GPU's expert cache in a VMM range then: its open, below)
     {
         const char* ev = std::getenv("LAMINA_KV_GROW");
         const bool asked = !o.no_kv_grow && (ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow);
-        const bool on = asked && o.serve && !o.expert_profile.empty() && o.expert_cache != 0 && !o.disable_hit &&
-                        lamina::core::vmm_available();
-        if (asked && !on)
+        kv_elastic = asked && o.serve && !o.expert_profile.empty() && o.expert_cache != 0 && !o.disable_hit &&
+                     lamina::core::vmm_available();
+        if (asked && !kv_elastic)
             std::fprintf(stderr, "lamina: --kv-grow is off here: it needs --serve, --expert-profile, an expert "
                                  "cache with GPU hits (not --disable-hit) and CUDA virtual memory\n");
         const char* iv = std::getenv("LAMINA_KV_GROW_INIT");
-        lamina::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
-        lamina::core::ExpertCache::set_vmm(on);
+        lamina::core::qsa_set_kv_elastic(kv_elastic, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
     }
 
     void* sbuf = nullptr;
@@ -2579,11 +2579,14 @@ int lamina::program::run_paths(int argc, char** argv) {
         // high.  A cache sized from it filled the card to 0 MiB, the driver then paged, and a request that needed a
         // page back while the verify graph spun on a host flag never finished.  So the slots are zeroed and the
         // free figure read again; while it is short of the reserve the cache is reopened smaller.
+        // The elastic K/V's VMM arena is this cache alone: the GPU tiers open theirs on their own cards (vmm.cpp's
+        // chunks belong to the device current at its first call, the main one).
         int zero_reads = 0;
         for (int attempt = 0;; ++attempt) {
-            const bool ok = sized_slots.empty()
-                                ? xcache.open(o.expert_cache, g.n_layers, g.n_expert, (int64_t) xlay.max_blob, err)
-                                : xcache.open_sized(sized_slots, g.n_layers, g.n_expert, err);
+            const bool ok =
+                sized_slots.empty()
+                    ? xcache.open(o.expert_cache, g.n_layers, g.n_expert, (int64_t) xlay.max_blob, err, kv_elastic)
+                    : xcache.open_sized(sized_slots, g.n_layers, g.n_expert, err, kv_elastic);
             if (!ok) {
                 std::fprintf(stderr, "lamina: %s\n", err.c_str());
                 return 1;
@@ -2629,9 +2632,6 @@ int lamina::program::run_paths(int argc, char** argv) {
             }
         }
     }
-    // the elastic K/V's VMM arena is the main GPU's cache alone: the second GPU's tier opens its own cache on its own
-    // card (vmm.cpp's chunks belong to the device current at its first call, the main one)
-    lamina::core::ExpertCache::set_vmm(false);
     if (o.expert_cache > 0) {
         std::fprintf(stderr, "lamina: expert cache %lld slots, %.2f GiB of VRAM; policy is\n",
                      (long long) xcache.slots(), xcache.gib());
