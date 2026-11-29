@@ -5,6 +5,7 @@
 #include <httplib.h>
 
 #include "bench.hpp"
+#include "check.hpp"
 #include "process.hpp"
 #include "sha256.hpp"
 
@@ -22,15 +23,6 @@
 using lamina::json;
 namespace B = lamina::bench;
 namespace fs = std::filesystem;
-
-static int fails = 0;
-#define CHECK(c)                                                                                                       \
-    do {                                                                                                               \
-        if (!(c)) {                                                                                                    \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);                                          \
-            ++fails;                                                                                                   \
-        }                                                                                                              \
-    } while (0)
 
 namespace {
 

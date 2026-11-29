@@ -10,6 +10,7 @@
 //   4. ERR: the engine's refusal as an EngineError with its words;
 //   5. a callback that ends the request: STOP, the request read to its DONE, the next one answered;
 //   6. close(): STOP and QUIT, the engine thread returned.
+#include "check.hpp"
 #include "engine.hpp"
 #include "lamina/program/serve_io.hpp"
 
@@ -23,15 +24,6 @@
 
 namespace P = lamina::program;
 using lamina::json;
-
-static int fails = 0;
-#define CHECK(c)                                                                                                       \
-    do {                                                                                                               \
-        if (!(c)) {                                                                                                    \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);                                          \
-            ++fails;                                                                                                   \
-        }                                                                                                              \
-    } while (0)
 
 namespace {
 

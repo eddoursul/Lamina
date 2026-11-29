@@ -2,19 +2,11 @@
 // 'a's) and the padding's every case (55 bytes left of a block: one block; 56 to 63: two), the digests Python's hashlib
 // gives; the base64 encoder (src/server/base64.hpp) against RFC 4648's vectors and bytes above 0x7F. (CPU only.)
 #include "base64.hpp"
+#include "check.hpp"
 #include "sha256.hpp"
 
 #include <cstdio>
 #include <string>
-
-static int fails = 0;
-#define CHECK(c)                                                                                                       \
-    do {                                                                                                               \
-        if (!(c)) {                                                                                                    \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);                                          \
-            ++fails;                                                                                                   \
-        }                                                                                                              \
-    } while (0)
 
 int main() {
     using lamina::b64encode;

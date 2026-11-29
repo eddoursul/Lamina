@@ -3,6 +3,7 @@
 // again, NAME=VALUE pairs, JSON), the engine's options apart, each command's own options, the errors, a section merged
 // key by key, the config's keys the table lacks, and the commands' help naming every option, serve's the engine's a
 // server takes too.  (CPU only.)
+#include "check.hpp"
 #include "config.hpp"
 #include "lamina/program/options.hpp"
 #include "params.hpp"
@@ -15,15 +16,6 @@
 #include <vector>
 
 using lamina::json;
-
-static int fails = 0;
-#define CHECK(c)                                                                                                       \
-    do {                                                                                                               \
-        if (!(c)) {                                                                                                    \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);                                          \
-            ++fails;                                                                                                   \
-        }                                                                                                              \
-    } while (0)
 
 namespace {
 

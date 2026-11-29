@@ -2,6 +2,7 @@
 // parser's block mode, a character at a time and whole: the events, a call's arguments streamed as written, a call that
 // does not parse, a reply cut inside a call, a stop token quoted in a block; and the dialect's translations (a token's
 // piece, the server's Qwen-form text as tags, the template's effort). (CPU only.)
+#include "check.hpp"
 #include "dialect.hpp"
 #include "frontend.hpp"
 
@@ -11,15 +12,6 @@
 
 using lamina::Event;
 using lamina::json;
-
-static int fails = 0;
-#define CHECK(c)                                                                                                       \
-    do {                                                                                                               \
-        if (!(c)) {                                                                                                    \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);                                          \
-            ++fails;                                                                                                   \
-        }                                                                                                              \
-    } while (0)
 
 static const json kTools = json::parse(R"([{"name": "write_file", "parameters": {"type": "object", "properties": {
     "path": {"type": "string"}, "content": {"type": "string"}}}}])");

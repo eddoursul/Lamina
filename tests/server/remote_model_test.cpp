@@ -12,6 +12,7 @@
 #include "remote_model.hpp"
 
 #include "../core/gguf_fixture.hpp"
+#include "check.hpp"
 #include "lamina/artifact/drafter.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/control_vector.hpp"
@@ -40,15 +41,6 @@
 #endif
 
 namespace fs = std::filesystem;
-
-static int fails = 0;
-#define CHECK(c)                                                                                                       \
-    do {                                                                                                               \
-        if (!(c)) {                                                                                                    \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);                                          \
-            ++fails;                                                                                                   \
-        }                                                                                                              \
-    } while (0)
 
 namespace {
 

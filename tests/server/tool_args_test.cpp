@@ -2,21 +2,13 @@
 // streamed. A value declared boolean or null also takes the Python spellings the model sometimes writes (True, False,
 // None, any case), as vLLM's and llama.cpp's Qwen3-Coder parsers read them; a string stays the text; anything else
 // is JSON or, failing that, the text. (CPU only.)
+#include "check.hpp"
 #include "frontend.hpp"
 
 #include <cstdio>
 #include <string>
 
 using lamina::json;
-
-static int fails = 0;
-#define CHECK(c)                                                                                                       \
-    do {                                                                                                               \
-        if (!(c)) {                                                                                                    \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);                                          \
-            ++fails;                                                                                                   \
-        }                                                                                                              \
-    } while (0)
 
 static const json kTool = json::parse(R"({"name": "Agent", "parameters": {"type": "object", "properties": {
     "prompt": {"type": "string"}, "run_in_background": {"type": "boolean"}, "count": {"type": "integer"},

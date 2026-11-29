@@ -1,6 +1,7 @@
 // A picture's or video's file as a request names it (src/server/vision.hpp, media_file_path): paths and file:// URLs,
 // network shares (read on Windows as \\host\share\x, refused elsewhere), Windows' device paths refused in every
 // spelling. No file is opened.  (CPU only.)
+#include "check.hpp"
 #include "vision.hpp"
 
 #include <cstdio>
@@ -10,15 +11,6 @@
 using lamina::device_path;
 using lamina::media_file_path;
 using lamina::share_path;
-
-static int fails = 0;
-#define CHECK(c)                                                                                                       \
-    do {                                                                                                               \
-        if (!(c)) {                                                                                                    \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);                                          \
-            ++fails;                                                                                                   \
-        }                                                                                                              \
-    } while (0)
 
 namespace {
 
