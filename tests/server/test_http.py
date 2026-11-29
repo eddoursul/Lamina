@@ -2,13 +2,17 @@
 
 The requests cover the OpenAI, Anthropic and Responses APIs (streamed and not, tools, structured output, thinking
 budgets, stop strings, the guards), the errors, the security checks (Host, Origin, API keys) and the endpoints the web
-app and the Monitor read. Ids, timestamps and timings are normalized. The answers were recorded from lamina once
-it answered as the Python server it was ported from did, request by request.
+app and the Monitor read; each API answers each of the scripts once, a server a script. An answer is recorded as its
+status and headers on one line, then its body's bytes (a line each streamed event), the ids, timestamps, timings and
+this PC's readings masked: a change of a key's order, of a number's form or of a header shows. The answers were
+recorded from lamina once it answered as the Python server it was ported from did, request by request.
 
-    set LAMINA_TEST_GGUF=<a Qwen3.8-Flash-Next GGUF (its first shard)>   the tokenizer and chat template
+    set LAMINA_TEST_GGUF=<a Qwen3.8-Flash-Next GGUF (its first shard), or its metadata alone (tools/gguf_header.py)>
     python -m unittest discover -s tests/server            (from the clone's folder; skipped without the variable)
     python tests/server/test_http.py --record               writes http_golden.json from the server as it is now
+    python tests/server/test_http.py --ab OLD NEW           two servers' answers compared (OLD, NEW: lamina binaries)
 """
+import difflib
 import json
 import os
 import re
@@ -19,6 +23,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from json.decoder import scanstring
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -65,23 +70,24 @@ def chat(**kw):
     return {"model": "m", "messages": msgs(), **kw}
 
 
-CASES = []   # (name, method, path, body or None, headers)
+# each API streamed and not, on a server of one script (a phase a script: s0, s1, ...)
+SCRIPT_CASES = [("chat", "POST", "/v1/chat/completions", chat(tools=TOOLS), {}),
+                ("chat-stream", "POST", "/v1/chat/completions", chat(tools=TOOLS, stream=True), {}),
+                ("messages", "POST", "/v1/messages", {"model": "m", "max_tokens": 200, "system": "Be brief.",
+                                                      "messages": [{"role": "user", "content": "Hi"}], "tools": A_TOOLS}, {}),
+                ("messages-stream", "POST", "/v1/messages", {"model": "m", "max_tokens": 200, "stream": True,
+                                                             "messages": [{"role": "user", "content": "Hi"}], "tools": A_TOOLS}, {}),
+                ("responses", "POST", "/v1/responses", {"model": "m", "input": "Hi", "tools": R_TOOLS}, {}),
+                ("responses-stream", "POST", "/v1/responses", {"model": "m", "input": "Hi", "stream": True, "tools": R_TOOLS}, {})]
+
+CASES = []   # (name, method, path, body or None, headers), on a server that takes the scripts in turn
 
 
 def case(name, method, path, body=None, headers=None):
     CASES.append((name, method, path, body, headers or {}))
 
 
-# every request consumes one script (by position), so each case runs once per script index used
-for i in range(len(SCRIPTS)):
-    case(f"chat-{i}", "POST", "/v1/chat/completions", chat(tools=TOOLS))
-    case(f"chat-stream-{i}", "POST", "/v1/chat/completions", chat(tools=TOOLS, stream=True))
-    case(f"messages-{i}", "POST", "/v1/messages", {"model": "m", "max_tokens": 200, "system": "Be brief.",
-                                                     "messages": [{"role": "user", "content": "Hi"}], "tools": A_TOOLS})
-    case(f"messages-stream-{i}", "POST", "/v1/messages", {"model": "m", "max_tokens": 200, "stream": True,
-                                                            "messages": [{"role": "user", "content": "Hi"}], "tools": A_TOOLS})
-    case(f"responses-{i}", "POST", "/v1/responses", {"model": "m", "input": "Hi", "tools": R_TOOLS})
-    case(f"responses-stream-{i}", "POST", "/v1/responses", {"model": "m", "input": "Hi", "stream": True, "tools": R_TOOLS})
+# every request the engine answers takes the next script (by position)
 case("chat-stop", "POST", "/v1/chat/completions", chat(stop=["STOP"]))
 case("chat-json", "POST", "/v1/chat/completions", chat(response_format={"type": "json_object"}))
 case("chat-max-tokens", "POST", "/v1/chat/completions", chat(max_tokens=3))
@@ -170,36 +176,82 @@ case("detokenize-bad", "POST", "/detokenize", {"tokens": [1, -1]})
 case("apply-template", "POST", "/apply-template", chat(tools=TOOLS, chat_template_kwargs={"enable_thinking": False}))
 
 IDS = re.compile(r"\b(chatcmpl|msg|call|resp|rs|fc|msg_item|toolu)[-_][0-9A-Za-z]{6,}")
-
-
-REQUEST_ID = re.compile(r"^[0-9a-f]{12}$")
+REQUEST_ID = re.compile(r"^[0-9a-f]{12}$")   # a request's random id ("id")
 # Prometheus lines whose values are timings or this PC's live readings
 LIVE_METRIC = re.compile(r"^((?:vllm:\w+_seconds_(?:bucket|sum|count)|lamina:(?:gpu_\w+|cpu|ram_\w+|disk_\w+))(?:\{[^}]*\})?) .*$",
                          re.MULTILINE)
+# the keys whose values are times, and this PC's live readings
+TIME_KEYS = {"created", "created_at", "timings", "started", "uptime_s", "since", "time", "duration_s",
+             "first_engine_token_s", "decode_tok_s", "prompt_ms", "decode_ms", "seconds", "elapsed_s", "instance_id",
+             "last_request_at", "wallclock_s", "queued_at", "admitted_at", "finished_at", "started_at", "completed_at",
+             "queue_s", "load_s", "first_token_s", "tok_s", "tok_s_mean"}
+LIVE_KEYS = {"hardware", "hardware_static", "history"}
+# the headers that change from run to run (the length follows the masked values)
+VOLATILE_HEADERS = {"content-length", "date", "keep-alive"}
+_WS = re.compile(r"[ \t\n\r]*")
+_ATOM = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][-+]?\d+)?|true|false|null")
 
 
-def norm(v, path=""):
-    if isinstance(v, dict):
-        out = {}
-        for k, x in v.items():
-            if k in ("created", "created_at", "timings", "started", "uptime_s", "since", "time", "duration_s",
-                     "first_engine_token_s", "decode_tok_s", "prompt_ms", "decode_ms", "seconds", "elapsed_s",
-                     "instance_id", "last_request_at", "wallclock_s", "queued_at", "admitted_at", "finished_at",
-                     "started_at", "completed_at", "queue_s", "load_s", "first_token_s", "tok_s", "tok_s_mean"):
-                out[k] = "<t>"
-            elif k in ("hardware", "hardware_static", "history"):   # this PC's live readings
-                out[k] = "<hw>"
-            elif k == "id" and isinstance(x, str) and REQUEST_ID.match(x):   # a request's random id
-                out[k] = "<id>"
-            else:
-                out[k] = norm(x, path + "/" + k)
-        return out
-    if isinstance(v, list):
-        return [norm(x, path) for x in v]
-    if isinstance(v, str):
-        v = LIVE_METRIC.sub(lambda m: m.group(1) + " <v>", v)
-        return IDS.sub(lambda m: m.group(1) + "_<id>", v)
-    return v
+def _walk(s, i, cuts, key=None):
+    """The end of the JSON value at s[i:] (blanks first); `cuts` gets (start, end, text) for each value to mask, the
+    values of TIME_KEYS and LIVE_KEYS whole and a request's random id."""
+    i = _WS.match(s, i).end()
+    start, c, text = i, s[i], None
+    if c in "{[":
+        close = "}" if c == "{" else "]"
+        inner = [] if key in TIME_KEYS or key in LIVE_KEYS else cuts   # (a masked value goes whole)
+        i = _WS.match(s, i + 1).end()
+        while s[i] != close:
+            k = None
+            if c == "{":
+                k, i = scanstring(s, i + 1)
+                i = _WS.match(s, i).end() + 1   # (past the colon)
+            i = _WS.match(s, _walk(s, i, inner, k)).end()
+            if s[i] == ",":
+                i = _WS.match(s, i + 1).end()
+        end = i + 1
+    elif c == '"':
+        text, end = scanstring(s, i + 1)
+    else:
+        end = _ATOM.match(s, i).end()
+    if key in TIME_KEYS:
+        cuts.append((start, end, '"<t>"'))
+    elif key in LIVE_KEYS:
+        cuts.append((start, end, '"<hw>"'))
+    elif key == "id" and text is not None and REQUEST_ID.match(text):
+        cuts.append((start, end, '"<id>"'))
+    return end
+
+
+def mask(text):
+    """A body's text as it is, but for what changes from run to run: in a JSON body (or an event's data) the values
+    of TIME_KEYS and LIVE_KEYS and a request's random id; the response and call ids; Prometheus's live readings."""
+    try:
+        cuts = []
+        if not text.strip() or _WS.match(text, _walk(text, 0, cuts)).end() != len(text):
+            cuts = []   # not one JSON value
+    except (ValueError, IndexError, AttributeError):
+        cuts = []
+    for a, b, t in sorted(cuts, reverse=True):
+        text = text[:a] + t + text[b:]
+    text = LIVE_METRIC.sub(lambda m: m.group(1) + " <v>", text)
+    return IDS.sub(lambda m: m.group(1) + "_<id>", text)
+
+
+def record(status, headers, raw):
+    """An answer as the golden file holds it: its status and headers (sorted, the volatile ones left out) in one line,
+    then its body's text masked, a line each event of a stream (with its blank line; keep-alives, which differ in
+    number, left out)."""
+    head = " | ".join([str(status)] + sorted(f"{k}: {v}" for k, v in headers if k.lower() not in VOLATILE_HEADERS))
+    text = raw.decode("utf-8", "replace")
+    if not any(k.lower() == "content-type" and "text/event-stream" in v for k, v in headers):
+        return [head, mask(text)] if text else [head]
+    events = []
+    for block in text.split("\n\n"):
+        if block and not block.startswith(":"):
+            events.append("\n".join("data: " + mask(ln[6:]) if ln.startswith("data: ") else ln
+                                    for ln in block.split("\n")) + "\n\n")
+    return [head, *events]
 
 
 def parse_body(ctype, raw: bytes):
@@ -243,6 +295,20 @@ def call(port, method, path, body, headers):
         return e.code, e.headers.get("Content-Type", ""), e.read()
 
 
+def exchange(port, method, path, body, headers):
+    """A request's answer as record() takes it: its status, its headers' (name, value) pairs, its body's bytes."""
+    data = None
+    h = {"Content-Type": "application/json", **headers}
+    if body is not None:
+        data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method=method, headers=h)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.status, r.headers.items(), r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers.items(), e.read()
+
+
 KEY_CASES = []   # with --api-key k1,k2 --api-monitor
 
 
@@ -284,31 +350,27 @@ def wait_ready(port, proc, what, log):
     raise RuntimeError(f"{what} did not start")
 
 
-PHASES = (("base", lambda: CASES, []), ("key", lambda: KEY_CASES, ["--api-key", "k1,k2", "--api-monitor"]))
-
-
-def server_args(gguf, port, extra):
-    scripts = sum((["--script", s] for s in SCRIPTS), [])
-    return ["serve", "--engine", "mock", "--port", str(port), "--tokenizer", gguf, "--script-cycle", *scripts, *extra]
+# (label, cases, the server's scripts and options): a server each
+PHASES = (("base", CASES, SCRIPTS, ["--script-cycle"]),
+          *((f"s{i}", SCRIPT_CASES, [s], []) for i, s in enumerate(SCRIPTS)),
+          ("key", KEY_CASES, SCRIPTS, ["--script-cycle", "--api-key", "k1,k2", "--api-monitor"]))
 
 
 def answers(gguf, exe=None, log_dir=None):
-    """{phase: {case name: [status, normalized body]}} from one server per phase."""
+    """{phase: {case name: record()}} from one server per phase."""
     out = {}
     log_dir = Path(log_dir or os.environ.get("TEMP", "/tmp"))
-    for label, cases, extra in PHASES:
+    for label, cases, scripts, extra in PHASES:
         port = free_port()
         log = log_dir / f"lamina_http_test_{label}.log"
+        args = ["serve", "--engine", "mock", "--port", str(port), "--tokenizer", gguf,
+                *sum((["--script", s] for s in scripts), []), *extra]
         with open(log, "w", encoding="utf-8") as f:
-            proc = subprocess.Popen([str(exe or server_exe()), *server_args(gguf, port, extra)], cwd=ROOT, stdout=f,
-                                    stderr=subprocess.STDOUT)
+            proc = subprocess.Popen([str(exe or server_exe()), *args], cwd=ROOT, stdout=f, stderr=subprocess.STDOUT)
         try:
             wait_ready(port, proc, "lamina", log)
-            got = {}
-            for name, method, path, body, headers in cases():
-                status, ctype, raw = call(port, method, path, body, headers)
-                got[name] = [status, norm(parse_body(ctype, raw))]
-            out[label] = got
+            out[label] = {name: record(*exchange(port, method, path, body, headers))
+                          for name, method, path, body, headers in cases}
         finally:
             proc.terminate()
             try:
@@ -316,6 +378,19 @@ def answers(gguf, exe=None, log_dir=None):
             except subprocess.TimeoutExpired:
                 proc.kill()
     return out
+
+
+def differences(want, got):
+    """The cases whose records differ, each with a diff of its lines."""
+    lines = []
+    for label in sorted(set(want) | set(got)):
+        a, b = want.get(label, {}), got.get(label, {})
+        for name in [n for n in a if n not in b] + [n for n in b if n not in a]:
+            lines.append(f"{label}/{name}: in one of the two alone")
+        for name in [n for n in a if n in b and a[n] != b[n]]:
+            lines.append(f"{label}/{name}:")
+            lines += ["  " + d for d in difflib.unified_diff(a[name], b[name], lineterm="", n=0)][2:]
+    return lines
 
 
 def mock_server(test, *args):
@@ -743,18 +818,21 @@ class BigIntSchema(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("LAMINA_TEST_GGUF"), "LAMINA_TEST_GGUF names no model file")
 class HttpGolden(unittest.TestCase):
     def test_answers(self):
-        want = json.loads(GOLDEN.read_text(encoding="utf-8"))
-        got = answers(os.environ["LAMINA_TEST_GGUF"])
-        for label in want:
-            for name, expected in want[label].items():
-                with self.subTest(phase=label, case=name):
-                    self.assertEqual(got[label].get(name), expected)
+        diff = differences(json.loads(GOLDEN.read_text(encoding="utf-8")), answers(os.environ["LAMINA_TEST_GGUF"]))
+        self.assertFalse(diff, "\n".join(["the recorded answers (-) and the server's (+):", *diff]))
 
 
 if __name__ == "__main__":
-    if "--record" in sys.argv:
+    if "--record" in sys.argv or "--ab" in sys.argv:
         gguf = os.environ.get("LAMINA_TEST_GGUF") or sys.exit("set LAMINA_TEST_GGUF to a model's GGUF")
-        GOLDEN.write_text(json.dumps(answers(gguf), indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
-        print(f"wrote {GOLDEN}")
+        if "--record" in sys.argv:
+            GOLDEN.write_text(json.dumps(answers(gguf), indent=1, ensure_ascii=False) + "\n", encoding="utf-8",
+                              newline="\n")
+            print(f"wrote {GOLDEN}")
+        else:
+            old, new = sys.argv[sys.argv.index("--ab") + 1:][:2]
+            diff = differences(answers(gguf, old), answers(gguf, new))
+            print("\n".join(diff) if diff else "the same answers")
+            sys.exit(1 if diff else 0)
     else:
         unittest.main()

@@ -11,7 +11,8 @@ and the compilers' warnings as errors, the tests that need no GPU, and the relea
     python .github/ci.py build                  build-portable/: every program and test, and the image encoder (the
                                                  portable preset: the release's GPUs, for other PCs), a C++ warning
                                                  an error (LAMINA_WERROR)
-    python .github/ci.py test                   the tests that need no GPU: ctest -L cpu, the tools' unit tests
+    python .github/ci.py test                   the tests that need no GPU: ctest -L cpu, the tools' unit tests, the
+                                                 server's on its mock engine (tests/server)
     python .github/ci.py package [--version V]  dist/lamina-V-bin-<os>-cuda-<x.y>-<cpu>.zip (.tar.gz on Linux), flat:
                                                  the server with the CUDA runtime linked in, the script that
                                                  downloads Flash-Next's draft layer and the licenses, NVIDIA's among
@@ -56,6 +57,12 @@ PROGRAMS = [*EXECUTABLES, "download-draft-layer.bat" if WIN else "download-draft
 GLIBC_MAX = (2, 34)
 SYSTEM_LIBS = {"libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1", "ld-linux-x86-64.so.2",
                "ld-linux-aarch64.so.1", "libssl.so.3", "libcrypto.so.3"}
+# The server's tests (tests/server) read a Qwen3.8-Flash-Next tokenizer and chat template: the IQ3_S file's metadata
+# alone (tools/gguf_header.py: its first 12 MB, by range requests), from its repository at a pinned commit, the
+# result's SHA-256 checked
+TOKENIZER_URL = ("https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/"
+                 "ed59f92082b1e93c0e96d60a8b11aab089b52f09/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf")
+TOKENIZER_SHA256 = "724add4241255cbf8b51643ac5ff75b81ce8a2a382e8a0aa98ced8b136fa17bf"
 
 
 def say(msg=""):
@@ -212,6 +219,13 @@ def test():
     run([tool("ctest"), "--test-dir", BUILD, "-L", "cpu", "--output-on-failure", "--timeout", "900"], env=env())
     # the tools' tests (requirements.txt), from the checkout's folder as CONTRIBUTING.md runs them
     run([sys.executable, "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py"], cwd=ROOT, env=env())
+    # the server's on its mock engine, the tokenizer and chat template from TOKENIZER_URL's metadata alone
+    gguf = BUILD / "tokenizer.gguf"
+    if not gguf.is_file():
+        run([sys.executable, ROOT / "tools" / "gguf_header.py", TOKENIZER_URL, gguf, "--sha256", TOKENIZER_SHA256],
+            env=env())
+    run([sys.executable, "-m", "unittest", "discover", "-s", "tests/server"], cwd=ROOT,
+        env={**env(), "LAMINA_SERVER": str(BUILD / f"lamina{EXE}"), "LAMINA_TEST_GGUF": str(gguf)})
 
 
 def write_archive(base: Path, folder: Path) -> Path:

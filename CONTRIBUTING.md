@@ -37,10 +37,11 @@ the issue when there is one. For a large change or a new default, open an issue 
   error); the test suite builds with `build.bat native -DLAMINA_BUILD_TESTS=ON` (`./build.sh native
   -DLAMINA_BUILD_TESTS=ON`) and runs with `ctest --test-dir build`. The server's and the tools' tests run from the
   clone's folder: `python -m unittest discover -s tests/server` (with `LAMINA_TEST_GGUF` naming a Flash-Next GGUF, its
-  first shard: the server answers recorded requests on a mock engine) and `python -m unittest discover -s tools -p
-  "test_*.py"` (with `requirements.txt` installed). GitHub builds each pull request for Windows and Linux on x64 and
-  arm64 and runs the tests that need no GPU (`ctest -L cpu`) and the tools' tests there
-  (`.github/workflows/build.yml`); the GPU tests are for you to run.
+  first shard or its metadata alone, `python tools/gguf_header.py <file or URL> <out.gguf>`: the server answers
+  recorded requests on a mock engine; `python tests/server/test_http.py --ab OLD NEW` compares two builds' answers) and
+  `python -m unittest discover -s tools -p "test_*.py"` (with `requirements.txt` installed). GitHub builds each pull
+  request for Windows and Linux on x64 and arm64 and runs the tests that need no GPU (`ctest -L cpu`), the tools' tests
+  and the server's there (`.github/workflows/build.yml`); the GPU tests are for you to run.
 - **Formatting and checks.** The C, C++ and CUDA sources are laid out as [.clang-format](.clang-format) says, by the
   clang-format version `requirements-lint.txt` pins with the other checks' tools (`pip install -r
   requirements-lint.txt`; another version lays some lines out or reports differently): `python tools/format.py` formats
