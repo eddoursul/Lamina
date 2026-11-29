@@ -2278,36 +2278,6 @@ struct Engine {
                     what, tag.c_str(), i, n, (double) ha[i], (double) hb[i], *(unsigned*) &ha[i], *(unsigned*) &hb[i]);
         }
     }
-    /// A Q8_0 matrix of at most 2048 inputs for T <= 8 columns: one warp per row (q36k::k_q8_rows) in place of the
-    /// 4-warp block of native_small_mmvq_kernel; the same bits.
-    bool q8_small(const Mat& w, const void* xq81, float* out, int T) {
-        if (!fast_k || w.type != 8 || T < 1 || T > 8 || w.n_in % 32 != 0) return false;
-        const int nb = w.n_in / 32;
-        if (nb > 64) return false;
-        const void* wp = w.d;
-        const half* dpl = nullptr;
-        const int NJ = nb <= 32 ? 1 : 2;
-#define Q36_Q8(NCV)                                                                                                    \
-    case NCV:                                                                                                          \
-        if (NJ == 1) q36k::launch_q8_rows<NCV, 1, false>(wp, dpl, xq81, out, nb, w.n_out, st);                         \
-        else q36k::launch_q8_rows<NCV, 2, false>(wp, dpl, xq81, out, nb, w.n_out, st);                                 \
-        break;
-        switch (T) { Q36_Q8(1) Q36_Q8(2) Q36_Q8(3) Q36_Q8(4) Q36_Q8(5) Q36_Q8(6) Q36_Q8(7) Q36_Q8(8) }
-#undef Q36_Q8
-        if (verify_k) {
-            float* vb = vscratch((size_t) T * w.n_out);
-            const size_t qb = K::native_q8_1_bytes(w.n_in, 1);
-            for (int c0 = 0; c0 < T; c0 += 8) {
-                const int nc = std::min(8, T - c0);
-                K::native_mmvq(w.type, w.d, (const char*) xq81 + (size_t) c0 * qb, vb + (size_t) c0 * w.n_out, w.n_in,
-                               w.n_out, nc, st);
-            }
-            verify_cmp("q8_small", out, vb, (size_t) T * w.n_out,
-                       " n_in " + std::to_string(w.n_in) + " n_out " + std::to_string(w.n_out) + " T " +
-                           std::to_string(T));
-        }
-        return true;
-    }
     // ---- the q8_1 images produced by the norm kernels themselves (fast_k, T <= kGemmT): xq_ready = the layer's input
     // h is already quantized in xq (k_moe_out_small of the layer before), xq_post = the MoE input h is (k_add_rms_q)
     bool xq_ready = false, xq_post = false;
@@ -2379,54 +2349,6 @@ struct Engine {
             return;
         }
         k_add_rms<<<T, kThreads, 0, st>>>(x, y, L.post_norm, h, N, m->eps);
-    }
-    /// The shared expert's gate + up + SwiGLU + q8_1 image (into q8)
-    /// for T <= 4 rows in one launch (q36k::k_sh_gu), else false.
-    bool shared_gu(const Layer& L, int T) {
-        const int FS = (int) m->g.n_ff_shexp;
-        const Mat &a = L.sh_gate, &b = L.sh_up;
-        if (!fast_k || T < 1 || T > 4 || a.type != 8 || b.type != 8 || a.n_in != b.n_in || a.n_out != FS ||
-            b.n_out != FS || a.n_in % 32 != 0 || a.n_in / 32 > 64 || a.n_in / 32 <= 32 || FS % 32 != 0)
-            return false;
-        const int nb = a.n_in / 32;
-        const dim3 grid((unsigned) (FS / 32));
-        const bool pkd = false;
-        const uint8_t* wa = a.d;
-        const uint8_t* wb = b.d;
-        const half* da = nullptr;
-        const half* db = nullptr;
-#define Q36_SH(NCV)                                                                                                    \
-    case NCV:                                                                                                          \
-        if (pkd)                                                                                                       \
-            q36k::k_sh_gu<NCV, 2, true>                                                                                \
-                <<<grid, 1024, 0, st>>>(wa, da, wb, db, (const q36k::QB*) xq, (q36k::QB*) q8, nb, FS);                 \
-        else                                                                                                           \
-            q36k::k_sh_gu<NCV, 2, false>                                                                               \
-                <<<grid, 1024, 0, st>>>(wa, nullptr, wb, nullptr, (const q36k::QB*) xq, (q36k::QB*) q8, nb, FS);       \
-        break;
-        switch (T) { Q36_SH(1) Q36_SH(2) Q36_SH(3) Q36_SH(4) }
-        il_stale(q8);
-#undef Q36_SH
-        if (verify_k) {
-            if (!vq) CK(dmalloc(&vq, K::native_q8_1_bytes((int) m->g.n_embd, 1) * 8));
-            float* vg = vscratch((size_t) 16 * FS);
-            float* vu = vg + (size_t) 8 * FS;
-            mmq_ref(a, xq, vg, T);
-            mmq_ref(b, xq, vu, T);
-            K::native_swiglu_quantize_q8_1(vg, vu, vq, FS, T, st);
-            verify_cmp("shared_gu q8", (const float*) q8, (const float*) vq,
-                       K::native_q8_1_bytes(FS, 1) * (size_t) T / 4, " T " + std::to_string(T));
-        }
-        return true;
-    }
-    /// The old products (native MMVQ), for the checks.
-    void mmq_ref(const Mat& w, const void* xq81, float* out, int T) {
-        const size_t qb = K::native_q8_1_bytes(w.n_in, 1);
-        for (int c0 = 0; c0 < T; c0 += 8) {
-            const int nc = std::min(8, T - c0);
-            K::native_mmvq(w.type, w.d, (const char*) xq81 + (size_t) c0 * qb, out + (size_t) c0 * w.n_out, w.n_in,
-                           w.n_out, nc, st);
-        }
     }
     void group_old(const Layer& L, const int32_t* slot_of, int T, unsigned long long* o_ptr, int32_t* o_start,
                    int32_t* o_ng, int32_t* o_dst, int32_t* o_tok) {
@@ -2557,7 +2479,6 @@ struct Engine {
     }
     /// y [T][n_out] = W x from x's q8_1 image, 8 columns per launch.
     void mmq(const Mat& w, const void* xq81, float* out, int T) {
-        if (q8_small(w, xq81, out, T)) return;
         if (bool* ok = il_ok(xq81); ok && il_mode && T >= 2 && T <= 8 && il_pays(w.type, T)) {
             if (!*ok) {   // these rows' interleaved copy, on its first use
                 K::native_q8_1_il_from(xq81, il_buf(xq81), w.n_in, T, st);
@@ -2977,15 +2898,11 @@ struct Engine {
         // the shared expert, scaled by sigmoid(w . h)
         if (T > kGemmT) prep(h, N, T, xq);
         if (T <= kGemmT) {
-            // (an adapter's pairs need the gate and up products themselves: no fused gate + up + SwiGLU then)
-            const bool sh_lora = lora_live && (L.sh_gate.lora || L.sh_up.lora || L.sh_down.lora);
-            if (sh_lora || !shared_gu(L, T)) {
-                apply(L.sh_gate, xq, sg, T);
-                apply(L.sh_up, xq, su, T);
-                lora_site(h, nullptr, N, N, T, {{L.sh_gate.lora, sg, FS, FS}, {L.sh_up.lora, su, FS, FS}});
-                K::native_swiglu_quantize_q8_1(sg, su, q8, FS, T, st);   // SwiGLU and its q8_1 image in one launch
-                il_stale(q8);
-            }
+            apply(L.sh_gate, xq, sg, T);
+            apply(L.sh_up, xq, su, T);
+            lora_site(h, nullptr, N, N, T, {{L.sh_gate.lora, sg, FS, FS}, {L.sh_up.lora, su, FS, FS}});
+            K::native_swiglu_quantize_q8_1(sg, su, q8, FS, T, st);   // SwiGLU and its q8_1 image in one launch
+            il_stale(q8);
             mmq(L.sh_down, q8, sy, T);
             lora_site(sg, su, FS, FS, T, {{L.sh_down.lora, sy, N, N}});
         } else {
@@ -3124,13 +3041,9 @@ struct Engine {
             return;
         }   // (B's first draft_n rows)
         quant(hn, N, 1, q8);
-        if (fast_k && draft_n % 8 == 0 && hd.type == 8 && hd.n_in == N && N / 32 == 64) {
-            q36k::launch_q8_rows<1, 2, false>(hd.d, nullptr, q8, logits_m, 64, draft_n, st);
-        } else {   // the head's first draft_n rows: the matrix is row-major, so they are its first bytes
-            Mat sub = hd;
-            sub.n_out = draft_n;
-            mmq(sub, q8, logits_m, 1);
-        }
+        Mat sub = hd;   // the head's first draft_n rows: the matrix is row-major, so they are its first bytes
+        sub.n_out = draft_n;
+        mmq(sub, q8, logits_m, 1);
         lora_site(hn, nullptr, N, N, 1, {{hd.lora, logits_m, draft_n, draft_n}});   // (B's first draft_n rows)
         k_argmax<<<dim3(kArgBlocks, 1), kThreads, 0, st>>>(logits_m, draft_n, pick_m, amv, ami, false);
         k_argmax<<<dim3(1, 1), kThreads, 0, st>>>(logits_m, kArgBlocks, pick_m, amv, ami, true);
