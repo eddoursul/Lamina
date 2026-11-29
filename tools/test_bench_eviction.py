@@ -90,7 +90,7 @@ class LfuDecay(unittest.TestCase):
 
 class PerLayer(unittest.TestCase):
     def test_a_layers_quota_is_its_own_range(self):
-        # layer_slot_range's arithmetic, in capacity() form: q = 7 // 3 = 2, the last layer takes the rest
+        # q = 7 // 3 = 2, the last layer takes the rest
         sim = BE.FillOnly(NL, NE, 7, True)
         self.assertEqual([sim.capacity(l) for l in range(NL)], [2, 2, 3])
 

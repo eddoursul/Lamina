@@ -25,9 +25,9 @@ Policies (`--policies`, default all four):
               implementable online - it reads the trace ahead - but it is the upper bound any policy can
               reach on this trace, so it says how much headroom a real policy is leaving.
 
-Scope mirrors `ExpertCache`: global (one shared pool, the engine's default) or `--per-layer` (per-layer slot
-ranges: layer `l` owns slots `[l*q, (l+1)*q)`, `q = slots // n_layers`, the last layer taking the remainder, and
-eviction stays inside the layer's own range - `layer_slot_range` in `src/core/expert_cache.cpp`).
+Scope: global (one shared pool, as `ExpertCache` admits) or `--per-layer` (per-layer slot ranges: layer `l` owns
+slots `[l*q, (l+1)*q)`, `q = slots // n_layers`, the last layer taking the remainder, and eviction stays inside the
+layer's own range).
 
 `--prefill` starts the run with the profile's top pairs resident (rank 0 counts as most-recently-used),
 which is how the engine actually starts with `--expert-profile`; without it the run starts cold.
@@ -97,7 +97,7 @@ class Sim:
         return layer if self.per_layer else 0
 
     def capacity(self, layer):
-        """The slots a lookup on `layer` may use - ExpertCache::layer_slot_range's range, in size."""
+        """The slots a lookup on `layer` may use."""
         if not self.per_layer:
             return self.slots
         q = self.slots // self.n_layers

@@ -134,43 +134,14 @@ public:
     void close();
 
     bool valid() const { return base_ != nullptr; }
-    /// The slots usable now: all of them, unless `shrink` gave the tail's VRAM back (#533) - then the ones wholly
-    /// inside the VRAM still backed, always a prefix.  The prompt path's loan (the last slots) and every report
-    /// follow this; `full_slots()` is what `open` allocated.
-    int64_t slots() const { return live_slots_; }
-    int64_t full_slots() const { return slots_; }
+    /// The slots `open` allocated.
+    int64_t slots() const { return slots_; }
     /// Slots actually claimed.  Not the same as `slots()` - the cache does not evict, so a run that routes
     /// fewer distinct experts than there are slots leaves the rest empty.
-    int64_t resident() const { return per_layer_ ? admitted_ : next_free_; }
-    /// The bytes of `slots()` (all of the arena unless shrunk); `full_bytes()`: of every slot.
-    int64_t bytes() const { return slot_end(live_slots_); }
-    int64_t full_bytes() const { return slot_end(slots_); }
+    int64_t resident() const { return next_free_; }
+    /// The bytes of every slot.
+    int64_t bytes() const { return slot_end(slots_); }
     double gib() const { return (double) bytes() / 1073741824.0; }
-
-    /// **#533: HOT VRAM RESIZE, OPT-IN (--vram-elastic).**  With a segment size set before `open`/`open_sized`, the
-    /// arena is one reserved address range backed by physical segments of that size (CUDA virtual memory
-    /// management) instead of one cudaMalloc, so `shrink` can give the tail's VRAM back to the driver - for another
-    /// program - and `grow` can take it again, while every slot keeps its address (the captured graphs, the verify
-    /// plan's pointers and the prompt path's loan all hold addresses into it).  0 (the default): one cudaMalloc, as
-    /// always.  The slots past `slots()` after a shrink must hold no
-    /// resident expert and no loan: the CALLER evicts them first (they become CPU misses).
-    void set_segment_bytes(int64_t seg_bytes) { seg_req_ = seg_bytes > 0 ? seg_bytes : 0; }
-    bool segmented() const { return !segs_.empty(); }
-    int64_t segment_bytes() const { return seg_; }
-    /// Bytes of the arena backed by VRAM now (a whole number of segments; the arena when not segmented).
-    int64_t mapped_bytes() const;
-    /// Unmaps every segment past the first `keep_bytes` (rounded UP to a segment boundary): `slots()` becomes the
-    /// slots wholly inside what stays.  Waits for the device first.  False with `err` when not segmented or a driver
-    /// call failed.
-    bool shrink(int64_t keep_bytes, std::string& err);
-    /// Maps segments again up to `want_bytes` (rounded DOWN to a segment, at most the arena; the last, shorter
-    /// segment only when `want_bytes` covers the arena).  Stops at the first segment the driver cannot back (false,
-    /// `err`: what was mapped by then stays).  The new slots are empty until the caller fills them.
-    bool grow(int64_t want_bytes, std::string& err);
-    /// The number of leading slots that fit wholly inside the first `bytes` bytes.
-    int64_t slots_within(int64_t bytes) const;
-    /// The bytes the first `n` slots span.
-    int64_t bytes_of(int64_t n) const { return slot_end(n < 0 ? 0 : n > slots_ ? slots_ : n); }
 
     /// `(layer, expert)` -> slot index, or `kNotResident`.  Bounds-checked: a bad layer or expert returns
     /// `kNotResident` rather than reading whatever is adjacent in the table.
@@ -186,26 +157,6 @@ public:
         residency_[(size_t) layer * n_expert_ + new_expert] = old;
         old = kNotResident;
     }
-
-    /// **GIVE EACH LAYER ITS OWN SLOTS.  MEASURED: THE GLOBAL FORM CANNOT WORK.**
-    ///
-    /// `admit`'s original policy hands out slots in ARRIVAL ORDER from one counter shared by every layer
-    /// (`if (next_free_ >= slots_) return kNotResident;`).  A position looks at 10 experts in each of 48
-    /// layers, so the first `n_slots` distinct (layer, expert) pairs are **about 26 layers of POSITION 0** -
-    /// the cache fills entirely inside the first position it ever sees and never changes again, so hits are
-    /// confined to those few layers for the rest of the run.
-    ///
-    /// Measured, `--expert-cache 256`: **1781 of 60000 = 2.97%**.  Scoring the same run's routing per
-    /// layer says **8 slots per layer is worth 21.4%** and 64 is worth **70.4%**.  The cache
-    /// was never short of capacity - it was handing all of it to two layers.
-    ///
-    /// With this on, layer `l` may only use slots `[l*q, (l+1)*q)` where `q = slots()/n_layers`, the last
-    /// layer taking the remainder.  **`admit` STILL NEVER EVICTS** - only WHICH slot a layer may take changes.  Default
-    /// off, so every caller that predates this flag is bit-for-bit unaffected.
-    void set_per_layer_admission(bool on) { per_layer_ = on; }
-    bool per_layer_admission() const { return per_layer_; }
-    /// The slot range layer `l` may admit into under per-layer admission.  Exposed so a test can check it.
-    void layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const;
 
     /// The device address of one slot.
     uint8_t* device_slot(int32_t slot);
@@ -243,30 +194,16 @@ public:
 
 private:
     int64_t slot_end(int64_t n) const { return off_.empty() ? n * blob_ : (int64_t) off_[(size_t) n]; }
-    bool open_segmented(uint64_t want, std::string& err);
-    void release_segmented();
     uint8_t* base_ = nullptr;
-    int64_t live_slots_ = 0;                 ///< #533: slots() - all of them unless shrunk
-    int64_t seg_req_ = 0;                    ///< #533: the segment size asked for (0: one cudaMalloc)
-    int64_t seg_ = 0;                        ///< #533: the segment size used (a multiple of the driver's granularity)
-    uint64_t reserved_ = 0;                  ///< #533: the reserved address range's size
-    std::vector<unsigned long long> segs_;   ///< #533: each segment's physical handle (0: unmapped)
-    std::vector<int64_t> seg_size_;          ///< #533: each segment's size (the last one may be shorter)
-    int64_t mapped_segs_ = 0;                ///< #533: segments [0, mapped_segs_) are backed
-    std::unique_ptr<VmmRange> vmm_;          ///< the arena's range when it is in VMM (open's `vmm`)
-    std::vector<int32_t> residency_;         ///< [n_layers * n_expert] -> slot or kNotResident
+    std::unique_ptr<VmmRange> vmm_;    ///< the arena's range when it is in VMM (open's `vmm`)
+    std::vector<int32_t> residency_;   ///< [n_layers * n_expert] -> slot or kNotResident
     int64_t slots_ = 0;
     int64_t n_layers_ = 0;
     int64_t n_expert_ = 0;
     int64_t blob_ = 0;
     int64_t next_free_ = 0;
     int64_t fills_ = 0;
-    /// Per-layer admission.  `per_layer_` off (the default) leaves `next_free_` as the only admission counter, so the
-    /// pre-existing path is untouched.
-    bool per_layer_ = false;
-    std::vector<int32_t> layer_next_;   ///< [n_layers] -> that layer's next free slot
-    std::vector<uint64_t> off_;         ///< slot offsets (slots + 1 entries) when sized
-    int64_t admitted_ = 0;
+    std::vector<uint64_t> off_;   ///< slot offsets (slots + 1 entries) when sized
 };
 
 /// Copies `n` pinned host blobs into VRAM on `stream` as one submission (cudaMemcpyBatchAsync: the copies in any
