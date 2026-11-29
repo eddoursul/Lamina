@@ -2320,7 +2320,7 @@ struct Engine {
                 parts, h_out_d, h_miss_d, wts, reinterpret_cast<hy4k::Q81*>(moeq), Kk, Ld);
         } else {
             lamina::kernels::merge_cpu_rows<<<T * Kk, hy4k::kThreads, 0, st>>>(parts, h_out_d, h_miss_d, Ld);
-            hy4k::k_moe_sum_c<<<dim3((unsigned) ((Ld + 255) / 256), T), 256, 0, st>>>(parts, wts, moe, Kk, Ld);
+            hy4k::k_moe_sum<<<dim3((unsigned) ((Ld + 255) / 256), T), 256, 0, st>>>(parts, wts, moe, Kk, Ld);
             quant(moe, T, Ld, moeq);
         }
         mmvq(l.r_up, moeq, y, T);

@@ -545,7 +545,7 @@ __global__ void k_swiglu(const float* g, const float* u, float* h, int64_t n) {
 }
 // ------------------------------------------------------------------------------------------------ fused forms
 /// The MoE's end of row t in one: each entry's row (the CPU's or a tier's through the mapping where miss, else the
-/// GPU's own), weighted and summed in pick order (merge_cpu_rows then k_moe_sum_c), into q8_1 rows (n a multiple of
+/// GPU's own), weighted and summed in pick order (merge_cpu_rows then k_moe_sum), into q8_1 rows (n a multiple of
 /// 32). Grid (n / 256, T), 256.
 __global__ void k_moe_end_q(const float* __restrict__ parts, const float* cpu, const int32_t* miss, const float* w,
                             Q81* y, int k, int n) {
@@ -764,21 +764,8 @@ __global__ void k_route(const float* logits, const float* bias, int n_expert, in
 }
 
 /// The routed experts' rows combined: y[t] = sum_j w[t][j] * parts[t * k + j] (each product rounded, summed in pick
-/// order: ggml_mul then the add chain).
+/// order: ggml_mul then the add chain). Grid (ceil(n / 256), T), a thread a column.
 __global__ void k_moe_sum(const float* parts, const float* w, float* y, int k, int n) {
-    const int t = blockIdx.x;
-    for (int c = threadIdx.x; c < n; c += blockDim.x) {
-        float acc = parts[((size_t) t * k) * n + c] * w[(size_t) t * k];
-        for (int j = 1; j < k; ++j) {
-            const float p = parts[((size_t) t * k + j) * n + c] * w[(size_t) t * k + j];
-            acc = acc + p;
-        }
-        y[(size_t) t * n + c] = acc;
-    }
-}
-
-/// k_moe_sum over columns: grid (ceil(n / 256), T), a thread a column.
-__global__ void k_moe_sum_c(const float* parts, const float* w, float* y, int k, int n) {
     const int t = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= n) return;
     float acc = parts[((size_t) t * k) * n + c] * w[(size_t) t * k];
