@@ -25,6 +25,8 @@ const char* kPrefixEnd = "\x01lamina-prefix-end\x01";   // where a message's sha
 constexpr int kMarkerNames = 64;                        // the stop markers a reply may name
                                                         // in its text before one ends it
 
+/// a picture's source to download: Python's src.startswith(("http://", "https://")), case-sensitive (unlike a model's
+/// URL, remote_model.hpp's is_url)
 bool is_url(const std::string& s) { return starts_with(s, "http://") || starts_with(s, "https://"); }
 
 int64_t jint(const json& v, int64_t dflt = 0) { return v.is_number() ? v.get<int64_t>() : dflt; }
