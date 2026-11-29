@@ -356,7 +356,6 @@ void act_quant_any(const float*, int, ActQ&) { std::abort(); }
 
 #if !defined(LAMINA_NATIVE_EXPERTS)
 // Without ggml-cpu no native pack loads (expert_layout_parse_text refuses), so these are never reached.
-bool native_experts_available() noexcept { return false; }
 bool native_fmt(int, int, int64_t, int64_t, NativeFmt&, std::string& err) {
     err = "built without native experts";
     return false;

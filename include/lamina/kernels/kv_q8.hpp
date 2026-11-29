@@ -20,11 +20,6 @@ namespace lamina::kernels {
 
 inline constexpr int KV_Q8_GROUP = 64;
 
-/// Bytes per cell (one token, one layer): K and V codes plus their scales.
-inline uint64_t kv_q8_bytes_per_cell(const QsaShapes& s) {
-    return (uint64_t) s.n_head_kv * s.head_dim * 2 + (uint64_t) s.n_head_kv * (s.head_dim / KV_Q8_GROUP) * 2 * 2;
-}
-
 /// Append the cell at step[kStepPos] (graph-capturable: position and page come from device memory).
 void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, const int32_t* page_table,
                        const int32_t* step, const float* kcur, const float* vcur, const QsaShapes& s, void* stream);

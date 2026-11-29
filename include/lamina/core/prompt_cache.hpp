@@ -90,7 +90,6 @@ public:
     /// --conversation-spill-dir and --conversation-spill-mib (-1: the default budget, 0: none): open_disk where the
     /// cache is on and a folder is named, and its line in the log.
     void open_disk(const std::string& dir, int64_t mib);
-    bool disk_on() const { return disk_ != nullptr; }
     /// The elastic K/V (--kv-grow): called before any copy of `cells` K/V cells to or from the device (a parked
     /// conversation's restore, the live one's park), so the pools can grow to hold them first.  false: no room.
     std::function<bool(int64_t cells)> ensure_kv;

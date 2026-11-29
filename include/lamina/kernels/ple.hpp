@@ -64,7 +64,4 @@ struct PleWeights {
 /// Async on stream, allocation-free and capture-safe. Throws on null or overlapping regions.
 void ple_history_advance(float* hist, const float* normalized, void* stream);
 
-/// Whether the CUDA path is available.  The host hash and the table read work without it; the block does not.
-bool ple_block_available();
-
 }   // namespace lamina::kernels

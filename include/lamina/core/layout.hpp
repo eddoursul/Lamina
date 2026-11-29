@@ -1,18 +1,5 @@
-// include/lamina/core/layout.hpp - the pack's LAYOUT, resolved by name and checked against the kernels.
-//
-// `WeightTable` answers "where are the bytes".  This answers "is this the tensor I think it is", and it is
-// the layer where a pack and a kernel disagree - which is the failure this project keeps paying for.  Two
-// examples, both real:
-//
-//   * the planner once sized the indexer key store from `indexer.head_count = 4`, which counts QUERY heads.
-//     The cached key is ONE shared head of 128 (`indexer.k_proj` is [2560, 128]), so the term was 4x too big
-//     and the error survived because it moved in the direction that TIGHTENS the budget.
-//   * the GGUF metadata and the tensor manifest agree on every dimension here, but nothing CHECKED that a
-//     named tensor had the shape the kernel reading it assumes.
-//
-// So this header does two things: it names the tensors per layer type, and it asserts every shape the
-// kernels depend on.  A mismatch is reported with the tensor name, the shape found and the shape required,
-// at LOAD time - not as a wrong number inside a GEMV at token 4000.
+// include/lamina/core/layout.hpp - the pack's tensors resolved by name per layer, and the QSA kernels' shapes from the
+// model's geometry.
 #pragma once
 
 #include "lamina/core/geometry.hpp"
@@ -56,17 +43,5 @@ private:
     const WeightTable* table_;
     int64_t layer_;
 };
-
-/// Every shape the kernels depend on, asserted for ONE layer.  Returns false and fills `err` with the first
-/// mismatch, naming the tensor, what it has and what is required.
-///
-/// This is deliberately a separate function from `LayerView`: a caller that only wants the pointers should
-/// not pay for the checks, and a caller that wants the checks should get ALL of them rather than the ones
-/// its own call site happens to touch.
-bool check_layer(const WeightTable& table, const ModelGeometry& g, int64_t layer, std::string& err);
-
-/// `check_layer` over every layer, plus the cross-layer properties: exactly 12 QSA layers at the right
-/// indices, every GDN layer having the GDN set and no QSA tensor, and vice versa.  Returns the first failure.
-bool check_all(const WeightTable& table, const ModelGeometry& g, std::string& err);
 
 }   // namespace lamina::core

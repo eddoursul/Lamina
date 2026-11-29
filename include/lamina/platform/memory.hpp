@@ -34,12 +34,6 @@ void unlock_resident(void* p, uint64_t bytes);
 /// with a child.  False when the advice is refused.
 bool keep_from_children(void* p, uint64_t bytes);
 
-/// #243, Windows: the GPU's shared (non-local) memory budget and this process's use of it, from DXGI
-/// (IDXGIAdapter3::QueryVideoMemoryInfo, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL) for the adapter whose LUID is the
-/// 8 bytes at `luid` (cudaDeviceProp::luid).  Page-locked host memory the GPU maps is charged there.  False (and
-/// `why` says so) when the query is not possible - always elsewhere than Windows.
-bool gpu_shared_memory_budget(const void* luid, uint64_t& budget, uint64_t& usage, std::string& why);
-
 /// The RAM the system can still give without swapping, in `bytes`: MemAvailable on Linux, ullAvailPhys on Windows.
 /// False (and 0) when it cannot be read.
 bool available_ram(uint64_t& bytes);

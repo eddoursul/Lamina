@@ -34,8 +34,6 @@ void init_once() {
 
 }   // namespace
 
-bool native_experts_available() noexcept { return true; }
-
 // The "is this format handled by that kernel" questions, answered here and not next to the kernels: iq_avx512.cpp is
 // compiled for AVX-512 and iq_avx2.cpp / kq_avx2.cpp for AVX2, and native_gu_rows asks these on every CPU before it
 // has checked what the CPU can run.  A function in a wide-ISA file may use that ISA anywhere in its body, so an

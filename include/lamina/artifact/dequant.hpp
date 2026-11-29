@@ -1,8 +1,8 @@
 #pragma once
 // src/artifact/dequant.cpp - scalar reference dequantizers, transcribed from ggml.
 //
-// Every encoding present in the Q2_0 file (the routed experts are all Q2_0), the K-quants, IQ4_NL,
-// IQ4_XS and the trivial element types. Source of truth per encoding is quoted in each function.
+// Every encoding present in the Q2_0 file (the routed experts are all Q2_0), the K-quants, IQ4_NL
+// and IQ4_XS. Source of truth per encoding is quoted in each function.
 //
 // Q2_0 is the one that matters, and its contract is settled from source:
 //   block = { fp16 d; uint8 qs[16] }  = 64 elements, 18 bytes
@@ -256,14 +256,6 @@ inline void dequantize_iq4_xs(const uint8_t* block, float* out) {
         y += 32;
         qs += 16;
     }
-}
-// ---- element types
-inline void dequantize_f32(const uint8_t* p, float* out, int n) { std::memcpy(out, p, (size_t) n * 4); }
-inline void dequantize_f16(const uint8_t* p, float* out, int n) {
-    for (int i = 0; i < n; ++i) out[i] = fp16_to_fp32(read_u16(p + 2 * i));
-}
-inline void dequantize_bf16(const uint8_t* p, float* out, int n) {
-    for (int i = 0; i < n; ++i) out[i] = bf16_to_fp32(read_u16(p + 2 * i));
 }
 
 }   // namespace lamina

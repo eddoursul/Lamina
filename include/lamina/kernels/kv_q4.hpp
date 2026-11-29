@@ -21,11 +21,6 @@ namespace lamina::kernels {
 
 inline constexpr int KV_Q4_GROUP = 32;
 
-/// Bytes per cell (one token, one layer) of one 4-bit side, K or V: codes and scales of every KV head.
-inline uint64_t kv_q4_bytes_per_side(const QsaShapes& s) {
-    return (uint64_t) s.n_head_kv * ((uint64_t) s.head_dim / 2 + (uint64_t) (s.head_dim / KV_Q4_GROUP) * 2);
-}
-
 /// Appends n_tok cells (graph-capturable): token t's step record at step + t * step_stride (its position at
 /// kStepPos), its K and V rows at kcur/vcur + t * n_head_kv * head_dim.  K is rotated and stored when k_q4 is
 /// given, V when v_q4 is.

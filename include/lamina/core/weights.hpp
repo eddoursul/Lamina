@@ -93,7 +93,6 @@ struct WeightRef {
     /// with bias -16, and IQ4_NL and IQ4_XS differ in nothing the S-form holds.  The rule is ggml's
     /// `vec_dot_type` of each source type.
     int act_kind = 0;
-    bool wants_q8k() const { return act_kind == 1; }
 
     bool quantized() const { return code_bits != 0; }
 
