@@ -214,16 +214,6 @@ target_link_libraries(lamina-dequant PRIVATE lamina_artifact)
 # this file is now nothing but the CLI entry point, and its inherited guard spells that as a "selftest"
 target_compile_definitions(lamina-dequant PRIVATE LAMINA_DEQUANT_SELFTEST)
 
-# ---- lamina_plan ----------------------------------------------------------
-# Also header-only.  A "planner" that hides state would be one whose decision is not inspectable, and the
-# whole point of the planner is that the decision is arithmetic you can check by hand.
-add_library(lamina_plan INTERFACE)
-target_include_directories(lamina_plan INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(lamina_plan INTERFACE lamina_warnings)
-
-add_executable(lamina-plan src/plan/plan_main.cpp)
-target_link_libraries(lamina-plan PRIVATE lamina_plan)
-
 # ---- lamina_core (CUDA) ---------------------------------------------------
 # Only built when CUDA is on, so the targets above keep working on a machine with no toolkit.  The arch guard
 # above has already refused anything older than sm_80 by the time this runs.
@@ -234,7 +224,7 @@ if(LAMINA_ENABLE_CUDA)
   target_include_directories(lamina_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # CUDA::cudart_static is PUBLIC because host translation units call the runtime: the .cu sources get cudart through
   # the CUDA language rules, a .cpp does not.
-  target_link_libraries(lamina_core PUBLIC lamina_plan lamina_warnings CUDA::cudart_static)
+  target_link_libraries(lamina_core PUBLIC lamina_warnings CUDA::cudart_static)
 
   # ---- lamina_kernels ----
   # Naive first, each with a parity test against a reference that was itself validated against ggml.  The
