@@ -24,6 +24,11 @@ struct DraftDump {
     std::vector<uint16_t> h16;
     std::vector<int32_t> idx;
     int64_t overflow = 0;   // values past FP16's range
+    DraftDump() = default;
+    DraftDump(const DraftDump&) = delete;
+    DraftDump& operator=(const DraftDump&) = delete;
+    /// (a request that ends on an error leaves its files open: they are closed here, their last records written)
+    ~DraftDump() { close(); }
     bool on() const { return r16 != nullptr; }
     bool open(std::string& err);
     void close();
