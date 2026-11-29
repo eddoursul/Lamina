@@ -272,6 +272,7 @@ std::string default_model_name(const json& cfg, const std::string& arch) {
     if (!jstr(cfg, "model_name").empty()) return jstr(cfg, "model_name");
     if (arch == "qwen35moe") return "qwen3.6-35b-a3b";
     if (arch == "qwen35") return "qwen3.8-27b";
+    if (model_family_from_arch(arch) == ModelFamily::HyV4Flash) return "hy4-flash";
     if (model_family_from_arch(arch) == ModelFamily::Inkling2) return "inkling-2-mini";
     return "qwen3.8-flash-next";
 }
