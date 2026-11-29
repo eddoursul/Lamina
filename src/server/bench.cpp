@@ -947,12 +947,6 @@ fs::path unique_dir(const fs::path& parent, const std::string& name) {
     return p;
 }
 
-void write_file(const fs::path& p, const std::string& text) {
-    std::ofstream f(p, std::ios::binary);
-    f << text;
-    if (!f) throw std::runtime_error("cannot write " + u8_str(p));
-}
-
 /// the engine's log lines worth a report, of this run's part
 std::vector<std::string> log_excerpt(const std::string& path, uint64_t from, size_t limit = 80) {
     std::vector<std::string> out;

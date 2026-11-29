@@ -335,12 +335,6 @@ std::string read_file(const fs::path& p) {
     return std::string(std::istreambuf_iterator<char>(f), {});
 }
 
-void write_file(const fs::path& p, const std::string& data) {
-    std::ofstream f(p, std::ios::binary | std::ios::trunc);
-    f.write(data.data(), (std::streamsize) data.size());
-    if (!f) throw std::runtime_error("cannot write " + u8_str(p));
-}
-
 /// the stored images' names: ^[0-9a-f]{32}\.png$ (re's $ also takes a last "\n")
 bool stored_name(std::string_view name) {
     if (name.size() == 37 && name.back() == '\n') name.remove_suffix(1);

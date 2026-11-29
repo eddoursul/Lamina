@@ -105,5 +105,7 @@ std::string self_dir();
 /// a path from UTF-8 text, and back
 std::filesystem::path u8_path(std::string_view utf8);
 std::string u8_str(const std::filesystem::path& p);
+/// `data` as the file `p` (replaced); std::runtime_error "cannot write <p>" when it cannot be written
+void write_file(const std::filesystem::path& p, std::string_view data);
 
 }   // namespace lamina

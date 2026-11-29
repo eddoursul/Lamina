@@ -12,6 +12,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <mutex>
@@ -855,6 +856,12 @@ std::filesystem::path u8_path(std::string_view utf8) {
 std::string u8_str(const std::filesystem::path& p) {
     const std::u8string u = p.u8string();
     return std::string(u.begin(), u.end());
+}
+
+void write_file(const std::filesystem::path& p, std::string_view data) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f.write(data.data(), (std::streamsize) data.size());
+    if (!f) throw std::runtime_error("cannot write " + u8_str(p));
 }
 
 std::string Process::stderr_tail() {

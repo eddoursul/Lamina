@@ -20,7 +20,7 @@ namespace lamina {
 namespace fs = std::filesystem;
 namespace {
 
-void write_file(const fs::path& p, std::string_view data) {
+void write_video(const fs::path& p, std::string_view data) {
     std::ofstream f(p, std::ios::binary | std::ios::trunc);
     if (f) f.write(data.data(), (std::streamsize) data.size());
     if (!f) throw std::runtime_error("the video could not be written to " + u8_str(p));
@@ -121,7 +121,7 @@ std::shared_ptr<VideoFile> open_video(const std::string& source, bool is_bytes, 
         const fs::path p = u8_path(dir) / ("video-" + random_hex(12) + ".bin");
         f->path = u8_str(p);
         f->temporary = true;   // (removed with f, also when the write fails)
-        write_file(p, bytes);
+        write_video(p, bytes);
         f->key = sha256_hex(bytes).substr(0, 32);
     };
     if (is_bytes) {
