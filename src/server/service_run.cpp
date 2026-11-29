@@ -995,6 +995,10 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 engine->generate(prompt, max_new - n, sampling, cancel, emb, on_token, on_beat);
             } catch (const EngineNonFinite&) {
                 nonfinite = true;
+            } catch (const QueueWaitExpired&) {   // the engine's queue (batch slots) kept the deadline: nothing ran
+                finish = "error";
+                timed_out = true;   // not a request of the history and totals
+                throw;
             } catch (const EngineSilent& e) {   // #481: the STOP was never acknowledged: the engine was given up
                 finish = "error";
                 say_died(e);
