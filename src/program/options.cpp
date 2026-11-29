@@ -186,20 +186,17 @@ const std::vector<OptionHelp>& engine_options() {
 
         {"", "", 0, "The prompt cache (--serve)"},
         {"--prompt-cache", "N", S,
-         "Flash-Next, Qwen3.6, Qwen3.8-27B and Inkling 2: the checkpoints of the sequence state each conversation "
-         "keeps in RAM, so that a request continues from the longest start of its prompt the engine holds (default "
-         "16; 0: off)"},
+         "the checkpoints of the sequence state each conversation keeps in RAM, so that a request continues from the "
+         "longest start of its prompt the engine holds (default 16; 0: off)"},
         {"--prompt-cache-every", "N", S,
-         "Flash-Next, Qwen3.6, Qwen3.8-27B and Inkling 2: the checkpoints' interval inside a long prompt, in whole "
-         "chunks (default 16384)"},
+         "the checkpoints' interval inside a long prompt, in whole chunks (default 16384; Hy4-flash: 8192, at each "
+         "multiple inside a chunk)"},
         {"--conversation-cache-mib", "MIB", S,
          "RAM for the conversations another request replaced, their K/V and checkpoints, so that switching back "
          "continues where it was; the least recently used leaves first (default 16384; Hy4-flash: --park-mib too; 0: "
          "none in RAM)"},
-        {"--conversation-cache-slots", "N", S,
-         "Flash-Next, Qwen3.6, Qwen3.8-27B and Inkling 2: such conversations at most (default 0: as many as fit)"},
-        {"--conversation-cache-min-tokens", "N", S,
-         "Flash-Next, Qwen3.6, Qwen3.8-27B and Inkling 2: a shorter conversation is not kept (default 1024)"},
+        {"--conversation-cache-slots", "N", S, "such conversations at most (default 0: as many as fit)"},
+        {"--conversation-cache-min-tokens", "N", S, "a shorter conversation is not kept (default 1024)"},
         {"--ram-reserve-mib", "MIB", S,
          "the conversations take no RAM below MIB available to the system, and leave between requests when it runs "
          "below (default 6144; 0: only their budget limits them)"},

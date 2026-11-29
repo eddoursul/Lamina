@@ -24,6 +24,7 @@
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
+#include "lamina/core/prompt_cache.hpp"
 #include "lamina/core/prompt_marks.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/vmm.hpp"
@@ -899,18 +900,6 @@ struct CopyQueue {
     }
 };
 
-// A parked conversation's file: closing it takes it off the disk tier.  Outside Engine: nested there, its default
-// member initializer is not usable before Engine is complete, so GCC and Clang find it not default-constructible and
-// delete the default constructors of every class that holds one.
-struct FileGone {
-    lamina::core::DiskTier* tier = nullptr;
-    void operator()(lamina::core::DiskFile* f) const {
-        if (f == nullptr) return;
-        if (tier != nullptr) tier->remove(*f);
-        delete f;
-    }
-};
-
 struct Engine {
     Model* m = nullptr;
     int64_t ctx = 0;    // cells of the sparse layers' caches
@@ -1591,33 +1580,29 @@ struct Engine {
     // buffers (pass_fn(false) after the part gives them back)
     int64_t pass_cap = 0;
     std::function<bool(bool)> pass_fn;
+    /// The read's checkpoints (the conversation cache's, Serve): at each multiple of snap_every it passes and at the
+    /// places in `wanted`; take_snap(p, filled) hands one over - `filled` the buffer a snapshot inside a chunk went
+    /// to (Prompt::run, add_snapshot), null: the state now, at p == pos().  Unset: none taken.
+    std::function<void(int64_t, void*)> take_snap;
+    std::function<void*()> snap_buffer;   // a pinned checkpoint buffer for a snapshot inside a chunk (null: none)
+    int64_t snap_every = 8192;            // --prompt-cache-every (this path's default)
+    std::vector<int64_t> chunk_snaps;   // the snapshots inside the next chunk: the multiples of snap_every, `wanted`'s
+    std::vector<int64_t> wanted;        // the next read's places besides the multiples (request()), ascending
+    std::vector<std::pair<int64_t, void*>> inside;   // the chunk's snapshots taken and their buffers, until it ends
+    bool wanted_at(int64_t p) const { return std::find(wanted.begin(), wanted.end(), p) != wanted.end(); }
     /// n tokens into the state; `on(done)` after each piece (false: stop there).  Returns the logits row of the last
     /// token (host_logits), -1 when stopped first.
-    /// Why a snapshot is kept (keep_snap): a prompt's end (the last kSnaps), a multiple of kSnapEvery a read passed
-    /// (all), behind a prompt's last picture or video (the last kMediaSnaps), where a later prompt may part from this
-    /// one (the last kPartSnaps), before a prompt's last message (the last kLastSnaps)
-    enum class Kept : uint8_t { end, every, media, part, last };
-    std::vector<int64_t> chunk_snaps;   // the snapshots inside the next chunk: the multiples of kSnapEvery, `wanted`'s
-    // the next read's snapshots besides the multiples of kSnapEvery (request()), ascending, where the prompt path's
-    // pieces pass them: inside a piece or at a piece's end
-    std::vector<std::pair<int64_t, Kept>> wanted;
-    /// a snapshot's kind at p: a wanted one's, else a multiple's
-    Kept kept_at(int64_t p) const {
-        for (const auto& [at, k] : wanted)
-            if (at == p) return k;
-        return Kept::every;
-    }
     int feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on) {
         int64_t done = 0;
         int last = 0;
         while (done < n) {
             // the prompt path: the rest in pieces as even as chunk_cap allows, a piece that crosses a multiple of
-            // kSnapEvery taking its snapshot there; the decode's forwards: a segment up to the next multiple (a
-            // snapshot there) or the end
+            // snap_every taking its checkpoint there; the decode's forwards: a segment up to the next multiple (a
+            // checkpoint there) or the end
             const int64_t p = pos();
             const bool chunks = chunk_fn && n - done >= chunk_min;
             if (chunks && base_lent && base_fn) base_fn(false);
-            const int64_t seg = chunks ? n - done : std::min<int64_t>(n - done, (p / kSnapEvery + 1) * kSnapEvery - p);
+            const int64_t seg = chunks ? n - done : std::min<int64_t>(n - done, (p / snap_every + 1) * snap_every - p);
             const bool passes = chunks && pass_fn && pass_cap > chunk_cap && seg >= 2 * chunk_cap && pass_fn(true);
             const int64_t step = passes   ? pass_cap
                                  : chunks ? chunk_cap
@@ -1639,20 +1624,20 @@ struct Engine {
                 if (chunks) {
                     const int64_t p0 = pos();
                     chunk_snaps.clear();
-                    for (int64_t mk = (p0 / kSnapEvery + 1) * kSnapEvery; mk < p0 + T; mk += kSnapEvery)
-                        chunk_snaps.push_back(mk);
-                    for (const auto& w : wanted)
-                        if (w.first > p0 && w.first < p0 + T && w.first % kSnapEvery != 0)
-                            chunk_snaps.push_back(w.first);
-                    std::sort(chunk_snaps.begin(), chunk_snaps.end());
+                    if (take_snap) {
+                        for (int64_t mk = (p0 / snap_every + 1) * snap_every; mk < p0 + T; mk += snap_every)
+                            chunk_snaps.push_back(mk);
+                        for (const int64_t w : wanted)
+                            if (w > p0 && w < p0 + T && w % snap_every != 0) chunk_snaps.push_back(w);
+                        std::sort(chunk_snaps.begin(), chunk_snaps.end());
+                    }
                     chunk_fn(toks + done + sd, T);
                     chunk_snaps.clear();
+                    for (const auto& [at, buf] : inside) take_snap(at, buf);   // (in order)
+                    inside.clear();
                     // the piece ends at a multiple, or where a wanted one is
-                    if ((pos() % kSnapEvery == 0 || kept_at(pos()) != Kept::every) && done + sd + T < n) {
-                        std::vector<float> lg;
-                        host_logits(0, lg);
-                        snapshot(lg, kept_at(pos()));
-                    }
+                    if (take_snap && (pos() % snap_every == 0 || wanted_at(pos())) && done + sd + T < n)
+                        take_snap(pos(), nullptr);
                 } else {
                     const int64_t p0 = pos();
                     forward(toks + done + sd, T);
@@ -1663,60 +1648,20 @@ struct Engine {
                 if (on && !on(done + sd) && done + sd < n) return -1;
             }
             done += seg;
-            if (!chunks && pos() % kSnapEvery == 0 && done < n) {
-                std::vector<float> lg;
-                host_logits(last, lg);
-                snapshot(lg, Kept::every);
-            }
+            if (take_snap && !chunks && pos() % snap_every == 0 && done < n) take_snap(pos(), nullptr);
         }
         return last;
     }
-    /// A snapshot taken inside a chunk at `p` (Prompt::run): its bytes as snapshot() lays them out, no logits
-    void add_snapshot(int64_t p, std::vector<uint8_t>&& bytes, Kept kept) {
-        if (snap_at(p) != nullptr) return;
-        Snap sn;
-        sn.pos = p;
-        sn.kept = kept;
-        sn.bytes = std::move(bytes);
-        keep_snap(std::move(sn));
-    }
+    /// A snapshot taken inside a chunk at `p` (Prompt::run) into `buf`, snap_buffer()'s, laid out as state_out lays
+    /// a checkpoint out: for take_snap once the chunk has run
+    void add_snapshot(int64_t p, void* buf) { inside.emplace_back(p, buf); }
 
-    // ---- going back.  The sparse layers' cells and the pooled keys are by position: what a shorter state keeps is
-    // already right.  The window layers' rings and the indexer's tail hold the last cells only: going back up to
-    // kMaxT tokens leaves them whole (the ring has kMaxT cells to spare, the tail 16); further back takes a snapshot of
-    // both taken at or before the point (snapshot(): at each prompt's end), else the state starts over.  A read keeps
-    // one at each multiple of kSnapEvery it passes, and at the places a later prompt may part from this one: behind
-    // its last picture or video (another question about it in a new conversation continues there), where it leaves
-    // the request before (agents send one long start again with another tail), a few cells before the end of a last
-    // message that grows between requests, and before its last message (a client that sends that message again after
-    // each new turn leaves the prompt there, a sibling with another first message after one system prompt too).  Each
-    // at the last multiple of the indexer's pool at or before its place, where a snapshot inside a chunk needs no tail
-    // (it keeps the tails as the chunk leaves them).
-    struct Snap {
-        int64_t pos = 0;
-        std::vector<uint8_t> bytes;   // every window layer's ring, then every indexer layer's tail
-        std::vector<float> logits;    // the last row's (the next token's distribution there)
-        Kept kept = Kept::end;
-    };
-    std::vector<Snap> snaps;
-    static constexpr size_t kSnaps = 8;           // prompt ends kept
-    static constexpr size_t kMediaSnaps = 4;      // snapshots behind pictures kept
-    static constexpr size_t kPartSnaps = 4;       // snapshots where prompts part kept
-    static constexpr size_t kLastSnaps = 2;       // snapshots before a prompt's last message kept (the next request's)
-    static constexpr int64_t kSnapEvery = 8192;   // a read keeps a snapshot at each multiple of this it passes
-    /// s into snaps, the oldest of its kind out where it has its count already (all but the multiples')
-    void keep_snap(Snap&& s) {
-        if (s.kept != Kept::every) {
-            const size_t cap = s.kept == Kept::end     ? kSnaps
-                               : s.kept == Kept::media ? kMediaSnaps
-                               : s.kept == Kept::last  ? kLastSnaps
-                                                       : kPartSnaps;
-            const auto kind = [&](const Snap& x) { return x.kept == s.kept; };
-            if ((size_t) std::count_if(snaps.begin(), snaps.end(), kind) >= cap)
-                snaps.erase(std::find_if(snaps.begin(), snaps.end(), kind));
-        }
-        snaps.push_back(std::move(s));
-    }
+    // ---- the state the conversation cache keeps (Cache, Serve).  The sparse layers' cells and the pooled keys are by
+    // position: what a shorter state keeps is already right, and a parked conversation keeps a copy of them
+    // (cells_range).  The window layers' rings and the indexer's tail hold the last cells only: going back up to kMaxT
+    // tokens leaves them whole (the ring has kMaxT cells to spare, the tail 16: cut(), the cache's free rewind);
+    // further back takes a checkpoint of both taken at or before the point - its bytes (state_out), with a prompt end's
+    // logits.
     size_t snap_bytes() const {
         size_t n = 0;
         for (const Layer& l : cl) {
@@ -1726,173 +1671,80 @@ struct Engine {
         if (hring) n += (size_t) kHRing * (size_t) m->g.n_embd * 4;   // the MTP block's states
         return n;
     }
-    void snapshot(const std::vector<float>& logits_now, Kept kept = Kept::end) {
-        if (snap_at(pos()) != nullptr) return;
-        Snap s;
-        s.pos = pos();
-        s.kept = kept;
-        s.logits = logits_now;
-        s.bytes.resize(snap_bytes());
+    /// A checkpoint's buffer: the snapshot's bytes, a 16-byte header (whether its logits follow), the logits
+    size_t ckpt_bytes() const { return snap_bytes() + 16 + (size_t) m->g.n_vocab * 4; }
+    const std::vector<float>* end_logits = nullptr;   // a prompt end's logits, for the checkpoint state_out writes then
+    std::vector<float> held_logits;                   // a prompt end's, back from its checkpoint (state_in)
+    bool logits_held = false;
+    /// The state now into `host` (a ckpt_bytes() buffer): the rings, tails and the drafter's ring, then a header
+    /// (whether logits follow) and end_logits where they are set
+    bool state_out(uint8_t* host) {
+        const size_t sb = snap_bytes();
+        int32_t* const head = reinterpret_cast<int32_t*>(host + sb);
+        head[0] = 0;
         size_t at = 0;
         for (const Layer& l : cl) {
             if (l.swa) {
                 const size_t n = (size_t) l.kv_cells * l.kv_row();
-                CK(cudaMemcpyAsync(s.bytes.data() + at, l.kv, n, cudaMemcpyDeviceToHost, st));
+                CK(cudaMemcpyAsync(host + at, l.kv, n, cudaMemcpyDeviceToHost, st));
                 at += n;
             }
             if (l.has_idx) {
                 const size_t n = (size_t) kTail * 2 * (size_t) m->g.idx_dim * 4;
-                CK(cudaMemcpyAsync(s.bytes.data() + at, l.tail, n, cudaMemcpyDeviceToHost, st));
+                CK(cudaMemcpyAsync(host + at, l.tail, n, cudaMemcpyDeviceToHost, st));
                 at += n;
             }
         }
-        if (hring)
-            CK(cudaMemcpyAsync(s.bytes.data() + at, hring, (size_t) kHRing * m->g.n_embd * 4, cudaMemcpyDeviceToHost,
-                               st));
+        if (hring) CK(cudaMemcpyAsync(host + at, hring, (size_t) kHRing * m->g.n_embd * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
-        keep_snap(std::move(s));
+        if (end_logits != nullptr && end_logits->size() == (size_t) m->g.n_vocab) {
+            std::memcpy(host + sb + 16, end_logits->data(), end_logits->size() * 4);
+            head[0] = 1;
+        }
+        return true;
     }
-    /// The snapshot at exactly `p`, or null
-    const Snap* snap_at(int64_t p) const {
-        for (const Snap& s : snaps)
-            if (s.pos == p) return &s;
-        return nullptr;
-    }
-    /// The state back to (at most) its first `keep` tokens: the cells left whole, a snapshot's, or none.  Returns the
-    /// tokens kept.
-    int64_t rewind(int64_t keep, bool from_snap = false) {
-        keep = std::min<int64_t>(keep, pos());
-        if (pos() - keep <= kMaxT && !from_snap) {
-            seq.resize((size_t) keep);
-            sfx_ok = std::min(sfx_ok, seq.size());
-        } else {
-            const Snap* best = nullptr;
-            for (const Snap& s : snaps)
-                if (s.pos <= keep && (!best || s.pos > best->pos)) best = &s;
-            if (best == nullptr) {
-                seq.clear();
-                sfx_ok = 0;
-            } else {
-                size_t at = 0;
-                for (const Layer& l : cl) {
-                    if (l.swa) {
-                        const size_t n = (size_t) l.kv_cells * l.kv_row();
-                        CK(cudaMemcpyAsync(l.kv, best->bytes.data() + at, n, cudaMemcpyHostToDevice, st));
-                        at += n;
-                    }
-                    if (l.has_idx) {
-                        const size_t n = (size_t) kTail * 2 * (size_t) m->g.idx_dim * 4;
-                        CK(cudaMemcpyAsync(l.tail, best->bytes.data() + at, n, cudaMemcpyHostToDevice, st));
-                        at += n;
-                    }
-                }
-                if (hring)
-                    CK(cudaMemcpyAsync(hring, best->bytes.data() + at, (size_t) kHRing * m->g.n_embd * 4,
-                                       cudaMemcpyHostToDevice, st));
-                CK(cudaStreamSynchronize(st));
-                seq.resize((size_t) best->pos);
-                sfx_ok = std::min(sfx_ok, seq.size());
+    /// The state `host` holds, at `p`: the rings, tails and the drafter's ring on the device, its logits where it has
+    /// them (held_logits)
+    bool state_in(int64_t p, const uint8_t* host) {
+        size_t at = 0;
+        for (const Layer& l : cl) {
+            if (l.swa) {
+                const size_t n = (size_t) l.kv_cells * l.kv_row();
+                CK(cudaMemcpyAsync(l.kv, host + at, n, cudaMemcpyHostToDevice, st));
+                at += n;
             }
-            snap_base = -1;   // DFly's picks are not a snapshot's
+            if (l.has_idx) {
+                const size_t n = (size_t) kTail * 2 * (size_t) m->g.idx_dim * 4;
+                CK(cudaMemcpyAsync(l.tail, host + at, n, cudaMemcpyHostToDevice, st));
+                at += n;
+            }
         }
-        snaps.erase(std::remove_if(snaps.begin(), snaps.end(), [&](const Snap& s) { return s.pos > pos(); }),
-                    snaps.end());
-        if (live_file) {   // (the file it came back from: its cells and snapshots past here are no longer its own)
-            live_file->cut(pos());
-            for (size_t i = live_file->slots.size(); i-- > 0;)
-                if (live_file->slots[i].first > pos()) live_file->forget(live_file->slots[i].first);
-            if (pos() == 0) live_file.reset();
+        if (hring) CK(cudaMemcpyAsync(hring, host + at, (size_t) kHRing * m->g.n_embd * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaStreamSynchronize(st));
+        logits_held = reinterpret_cast<const int32_t*>(host + snap_bytes())[0] == 1;
+        if (logits_held) {
+            held_logits.resize((size_t) m->g.n_vocab);
+            std::memcpy(held_logits.data(), host + snap_bytes() + 16, held_logits.size() * 4);
         }
-        return pos();
+        seq.resize((size_t) p);   // (the tokens: the request's, set once the cache has chosen)
+        snap_base = -1;           // DFly's picks are not a checkpoint's
+        return true;
     }
-
-    // ---- parked conversations: one a request leaves goes to RAM (its sparse layers' cells and pooled keys up to its
-    // end, its snapshots and one at its end), for a later request that continues it; the least recently used leave
-    // when the park passes its budget or the RAM available to the system falls under the reserve, only where the one
-    // coming in then fits, and none while it lends its start.  A request starts from the longest start of its prompt
-    // that the live state or a parked conversation continues from (reusable()); a parked one's own next request
-    // (lamina::core::superseded) takes it back, any other request borrows its start and leaves it parked whole
-    // (borrow()).  With a disk tier (--conversation-spill-dir, lamina/core/disk_tier.hpp) one the RAM does not hold,
-    // or that leaves it, goes to files instead - its cells and pooled keys from the device a range at a time, its
-    // snapshots as records - and comes back from them; one that comes back keeps its file while it is live, so its
-    // next park writes only what it lacks.
-    using File = std::unique_ptr<lamina::core::DiskFile, FileGone>;
-    struct SnapRec {   // a snapshot in a file: its record is its bytes, then its logits
-        int64_t pos;
-        Kept kept;
-        size_t n_logits;
-    };
-    struct Parked {
-        std::vector<int32_t> seq;
-        std::vector<uint8_t> cells;   // per sparse layer: K/V rows [0, pos), then pooled keys [0, pos / pool)
-        std::vector<Snap> snaps;
-        uint64_t used = 0;
-        File file;   // on the disk tier: its cells and snapshots there (`cells` and `snaps` empty)
-        std::vector<SnapRec> recs;
-        bool pin = false;        // lends its start to the live state: it stays as it is meanwhile
-        size_t bytes() const {   // (its RAM)
-            size_t n = cells.size();
-            for (const Snap& x : snaps) n += x.bytes.size() + x.logits.size() * 4;
-            return n;
-        }
-    };
-    std::unique_ptr<lamina::core::DiskTier> disk;   // (before the files: they go first)
-    std::vector<Parked> park;
-    uint64_t park_clock = 0;
-    size_t park_budget = (size_t) 16384 << 20, ram_reserve = (size_t) 6144 << 20;
-    static constexpr int64_t kParkMin = 1024;   // shorter conversations are not parked
-    File live_file;                             // the live state's, back from the disk tier: its
-                                                // cells up to its `cells`, its snapshots' records
-    size_t parked_bytes() const {
-        size_t n = 0;
-        for (const Parked& c : park) n += c.bytes();
-        return n;
+    /// An empty sequence
+    void state_reset() {
+        seq.clear();
+        sfx_ok = 0;
+        snap_base = -1;
+        logits_held = false;
     }
-    struct SnapAt {   // a snapshot's place, and whether it has its last token's logits
-        int64_t pos;
-        bool logits;
-    };
-    static std::vector<SnapAt> snaps_at(const std::vector<Snap>& v) {
-        std::vector<SnapAt> r;
-        for (const Snap& x : v) r.push_back({x.pos, !x.logits.empty()});
-        return r;
+    /// The state back to its first `keep` tokens, kMaxT or fewer before its end: the cells and the rings as they are
+    void cut(int64_t keep) {
+        seq.resize((size_t) std::min<int64_t>(keep, pos()));
+        sfx_ok = std::min(sfx_ok, seq.size());
     }
-    static std::vector<SnapAt> snaps_at(const Parked& c) {
-        if (!c.file) return snaps_at(c.snaps);
-        std::vector<SnapAt> r;
-        for (const SnapRec& x : c.recs) r.push_back({x.pos, x.n_logits > 0});
-        return r;
-    }
-    /// The start of the prompt `ids` that a conversation of tokens `s` and snapshots `at` continues from (rewind()'s
-    /// rule): the start they share - less its last token where that is all of the prompt and no snapshot there has its
-    /// logits - where `s` ends within kMaxT tokens of it, else the last snapshot at or before it
-    static int64_t reusable(const std::vector<int32_t>& s, const std::vector<SnapAt>& at,
-                            const std::vector<int32_t>& ids) {
-        const int64_t L = (int64_t) s.size(), n = (int64_t) ids.size();
-        int64_t c = 0;
-        while (c < L && c < n && s[(size_t) c] == ids[(size_t) c]) ++c;
-        if (c == n && std::none_of(at.begin(), at.end(), [&](const SnapAt& x) { return x.pos == n && x.logits; })) --c;
-        if (L - c <= kMaxT) return std::max<int64_t>(c, 0);
-        int64_t r = 0;
-        for (const SnapAt& x : at)
-            if (x.pos <= c) r = std::max(r, x.pos);
-        return r;
-    }
-    /// --conversation-spill-dir / --conversation-spill-mib (-1: the default budget, 0: none)
-    void open_disk(const std::string& dir, int64_t mib) {
-        if (dir.empty() || mib == 0) return;
-        auto d = std::make_unique<lamina::core::DiskTier>();
-        std::string msg;
-        if (d->open(dir, mib > 0 ? (uint64_t) mib << 20 : 0, snap_bytes() + (size_t) m->g.n_vocab * 4, msg)) {
-            disk = std::move(d);
-            std::fprintf(stderr, "lamina: parked conversations the RAM does not hold go to %s\n", msg.c_str());
-        } else {
-            std::fprintf(stderr, "lamina: no disk tier for parked conversations: %s\n", msg.c_str());
-        }
-    }
-    File make_file() { return File(disk->make().release(), FileGone{disk.get()}); }
     /// The sparse layers' cells [lo, hi) and their pooled keys between the device and `host`, laid out as a copy of
-    /// cells [lo, held) (the park's for lo 0: a layer's K/V rows, then its pooled keys); lo a whole number of pools
+    /// cells [lo, held) (a parked conversation's for lo 0: a layer's K/V rows, then its pooled keys); lo a whole number
+    /// of pools
     bool cells_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host) {
         const int64_t per = m->g.idx_pool, g0 = lo / per, gn = hi / per - g0, gheld = held / per - g0;
         const size_t pk = (size_t) m->g.idx_dim * 4;
@@ -1919,7 +1771,7 @@ struct Engine {
                 n += (uint64_t) (held - lo) * l.kv_row() + (uint64_t) (held / per - lo / per) * m->g.idx_dim * 4;
         return n;
     }
-    /// Cells [lo, hi) of a park's copy of `held` cells into `out`, laid out as cells_range lays them out
+    /// Cells [lo, hi) of a parked copy of `held` cells into `out`, laid out as cells_range lays them out
     void cells_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const {
         const int64_t per = m->g.idx_pool, gn = hi / per - lo / per;
         const size_t pk = (size_t) m->g.idx_dim * 4;
@@ -1933,302 +1785,6 @@ struct Engine {
             out += (size_t) gn * pk;
             copy += (size_t) (held / per) * pk;
         }
-    }
-    lamina::core::DiskTier::Bytes disk_bytes_of() const {
-        return [this](int64_t lo, int64_t held) { return cells_bytes(lo, held); };
-    }
-    lamina::core::DiskTier::Copy disk_copy() {
-        return [this](int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool out) {
-            return cells_range(lo, hi, held, host, out);
-        };
-    }
-    uint64_t files_bytes() const {   // the parked ones'
-        uint64_t n = 0;
-        for (const Parked& c : park)
-            if (c.file) n += disk->bytes(*c.file);
-        return n;
-    }
-    /// Room on the disk tier for `need` bytes more beside its files (and `also`, a file in hand that a park appends
-    /// to): the live state's file gives its cells back first (its next park writes them whole), then the least
-    /// recently used parked files leave
-    bool disk_room(uint64_t need, uint64_t also) {
-        uint64_t phys = disk->room(), live = live_file ? disk->bytes(*live_file) : 0;
-        auto short_of = [&] { return files_bytes() + live + also + need > disk->budget() || need > phys; };
-        if (short_of() && live_file && live_file->kv_size > 0) {
-            const uint64_t b = live_file->kv_size;
-            disk->drop_cells(*live_file);
-            live -= b;
-            if (phys != UINT64_MAX) phys += b;
-        }
-        while (short_of()) {
-            auto lru = park.end();
-            for (auto it = park.begin(); it != park.end(); ++it)
-                if (it->file && !it->pin && (lru == park.end() || it->used < lru->used)) lru = it;
-            if (lru == park.end()) return false;
-            const uint64_t b = disk->bytes(*lru->file);
-            std::fprintf(stderr, "lamina: a parked conversation of %zu tokens leaves the disk (%.0f MiB)\n",
-                         lru->seq.size(), (double) b / (double) (1 << 20));
-            park.erase(lru);
-            if (phys != UINT64_MAX) phys += b;
-        }
-        return true;
-    }
-    /// A parked conversation in RAM to the disk tier (its RAM freed); false: no room, or a write failed
-    bool demote(Parked& c) {
-        const auto t0 = std::chrono::steady_clock::now();
-        const int64_t p = (int64_t) c.seq.size(), per = m->g.idx_pool;
-        const uint64_t need = disk->size_of(0, p, per, disk_bytes_of()) + c.snaps.size() * disk->slot_bytes();
-        if (!disk_room(need, 0)) return false;
-        File f = make_file();
-        bool ok = disk->put_copy(*f, p, per, disk_bytes_of(), [&](int64_t lo, int64_t hi, uint8_t* out) {
-            cells_pack(lo, hi, c.cells.data(), p, out);
-        });
-        std::vector<SnapRec> recs;
-        for (const Snap& x : c.snaps) {
-            ok = ok && disk->put_record(*f, x.pos,
-                                        {{x.bytes.data(), x.bytes.size()}, {x.logits.data(), x.logits.size() * 4}});
-            recs.push_back({x.pos, x.kept, x.logits.size()});
-        }
-        if (!ok) return false;
-        c.cells = std::vector<uint8_t>();   // (its RAM freed: `= {}` keeps a vector's capacity)
-        c.snaps = std::vector<Snap>();
-        c.recs = std::move(recs);
-        c.file = std::move(f);
-        std::fprintf(stderr, "lamina: a parked conversation of %lld tokens moved to the disk (%.0f MiB in %.0f ms)\n",
-                     (long long) p, (double) disk->bytes(*c.file) / (double) (1 << 20), ms_since(t0));
-        return true;
-    }
-    /// The live conversation into the park on the disk tier (the RAM does not hold it, or it came back from there):
-    /// its cells from where its file stops holding them, the snapshots the file lacks; the live state keeps copies
-    /// of its snapshots up to `keep`
-    void park_to_disk(int64_t keep) {
-        const auto t0 = std::chrono::steady_clock::now();
-        const int64_t p = pos(), per = m->g.idx_pool;
-        Parked c;
-        const uint64_t had = live_file ? disk->bytes(*live_file) : 0;
-        c.file = live_file ? std::move(live_file) : make_file();
-        const int64_t from = std::min<int64_t>(c.file->cells, p) / per * per;
-        size_t fresh = 0;
-        for (const Snap& x : snaps) fresh += c.file->slot(x.pos) == nullptr;
-        const uint64_t cells = disk->size_of(from, p, per, disk_bytes_of());
-        const uint64_t need =
-            cells + (fresh > c.file->free_slots.size() ? fresh - c.file->free_slots.size() : 0) * disk->slot_bytes();
-        bool ok = disk_room(need, had) && disk->put_cells(*c.file, from, p, per, disk_bytes_of(), disk_copy());
-        for (size_t i = c.file->slots.size(); ok && i-- > 0;) {   // (records of snapshots it no longer has)
-            const int64_t k = c.file->slots[i].first;
-            if (std::none_of(snaps.begin(), snaps.end(), [&](const Snap& x) { return x.pos == k; })) c.file->forget(k);
-        }
-        for (const Snap& x : snaps) {
-            if (ok && c.file->slot(x.pos) == nullptr)
-                ok = disk->put_record(*c.file, x.pos,
-                                      {{x.bytes.data(), x.bytes.size()}, {x.logits.data(), x.logits.size() * 4}});
-            c.recs.push_back({x.pos, x.kept, x.logits.size()});
-        }
-        if (!ok) {
-            std::fprintf(stderr,
-                         "lamina: a conversation of %lld tokens is not parked: the disk tier has no room for it, "
-                         "or its file could not be written\n",
-                         (long long) p);
-            return;
-        }
-        c.seq = seq;
-        std::vector<Snap> kept;
-        for (Snap& x : snaps)
-            if (x.pos <= keep) kept.push_back(std::move(x));
-        snaps = std::move(kept);
-        c.used = ++park_clock;
-        std::fprintf(stderr,
-                     "lamina: a conversation of %lld tokens parked on the disk (%.0f MiB written in %.0f ms, its "
-                     "file %.0f MiB, from token %lld)\n",
-                     (long long) p, (double) (cells + fresh * disk->slot_bytes()) / (double) (1 << 20), ms_since(t0),
-                     (double) disk->bytes(*c.file) / (double) (1 << 20), (long long) from);
-        park.push_back(std::move(c));
-    }
-    /// Non-finite logits: the live state, its snapshots and every parked conversation (their files off the disk tier)
-    /// forgotten, so nothing continues from them - the next request reads its prompt from the start
-    void forget() {
-        rewind(0, true);   // (no snapshot at 0: the sequence and its snapshots go, and the live state's file)
-        park.clear();
-    }
-    /// The live conversation into the park, with a snapshot at its end (the logits of its last token unknown: empty);
-    /// the live state keeps copies of its snapshots up to `keep` (the start the next request shares with it)
-    void park_live(int64_t keep) {
-        const auto& g = m->g;
-        const int64_t p = pos(), groups = p / g.idx_pool;
-        if (p < kParkMin) {
-            live_file.reset();
-            return;
-        }
-        snapshot({}, Kept::end);
-        if (disk && live_file) {   // back from the disk tier: its file holds most of it, the rest goes there
-            park_to_disk(keep);
-            return;
-        }
-        Parked c;
-        size_t n = 0;
-        for (const Layer& l : cl)
-            if (!l.swa) n += (size_t) p * l.kv_row() + (size_t) groups * (size_t) g.idx_dim * 4;
-        const size_t need = n + [&] {
-            size_t k = 0;
-            for (const Snap& x : snaps) k += x.bytes.size() + x.logits.size() * 4;
-            return k;
-        }();
-        // the budget counts the snapshots too; the RAM, the cells alone (the snapshots are in RAM already)
-        uint64_t avail = 0;
-        const bool known = lamina::platform::available_ram(avail);
-        auto short_of = [&] { return parked_bytes() + need > park_budget || (known && avail < n + ram_reserve); };
-        // the least recently used in RAM leave it, to the disk tier where there is one - only where this one then fits
-        // (with every one in RAM that lends nothing gone)
-        size_t movable = 0;
-        for (const Parked& x : park)
-            if (!x.file && !x.pin) movable += x.bytes();
-        const bool fits =
-            parked_bytes() - movable + need <= park_budget && (!known || avail + movable >= n + ram_reserve);
-        while (fits && short_of()) {
-            auto lru = park.end();
-            for (auto it = park.begin(); it != park.end(); ++it)
-                if (!it->file && !it->pin && (lru == park.end() || it->used < lru->used)) lru = it;
-            if (lru == park.end()) break;
-            Parked out = std::move(*lru);   // (out of the park first: the disk tier's room may take others)
-            park.erase(lru);
-            if (disk && demote(out)) {
-                park.push_back(std::move(out));   // (with its use as it was)
-            } else {
-                std::fprintf(stderr, "lamina: a parked conversation of %zu tokens leaves the park (%.0f MiB)\n",
-                             out.seq.size(), (double) out.bytes() / (double) (1 << 20));
-            }
-            if (known) lamina::platform::available_ram(avail);
-        }
-        if (short_of()) {
-            if (disk) {   // the RAM does not hold it even so: the disk tier does
-                park_to_disk(keep);
-                return;
-            }
-            std::fprintf(stderr,
-                         "lamina: a conversation of %lld tokens is not parked: %.0f MiB, over the park's budget "
-                         "or the RAM reserve\n",
-                         (long long) p, (double) need / (double) (1 << 20));
-            return;
-        }
-        c.cells.resize(n);
-        size_t at = 0;
-        for (const Layer& l : cl) {
-            if (l.swa) continue;
-            const size_t kb = (size_t) p * l.kv_row(), pb = (size_t) groups * (size_t) g.idx_dim * 4;
-            CK(cudaMemcpyAsync(c.cells.data() + at, l.kv, kb, cudaMemcpyDeviceToHost, st));
-            at += kb;
-            if (pb) CK(cudaMemcpyAsync(c.cells.data() + at, l.pooled, pb, cudaMemcpyDeviceToHost, st));
-            at += pb;
-        }
-        CK(cudaStreamSynchronize(st));
-        c.seq = seq;
-        c.snaps = std::move(snaps);
-        snaps.clear();
-        for (const Snap& x : c.snaps)
-            if (x.pos <= keep) snaps.push_back(x);
-        c.used = ++park_clock;
-        std::fprintf(stderr, "lamina: a conversation of %lld tokens parked (%.0f MiB; the park %zu, %.0f MiB)\n",
-                     (long long) p, (double) c.bytes() / (double) (1 << 20), park.size() + 1,
-                     (double) (parked_bytes() + c.bytes()) / (double) (1 << 20));
-        park.push_back(std::move(c));
-    }
-    /// A parked conversation (taken out of the park) as the live state: its cells and snapshots back, the state at its
-    /// last snapshot (its end); one from the disk tier keeps its file
-    void unpark(Parked c) {
-        const auto& g = m->g;
-        const auto t0 = std::chrono::steady_clock::now();
-        const int64_t p = (int64_t) c.seq.size(), groups = p / g.idx_pool;
-        ensure(p);
-        if (c.file) {
-            bool ok = disk->get_cells(*c.file, p, disk_copy());
-            snaps.clear();
-            for (const SnapRec& r : c.recs) {
-                Snap s;
-                s.pos = r.pos;
-                s.kept = r.kept;
-                s.bytes.resize(snap_bytes());
-                s.logits.resize(r.n_logits);
-                ok = ok && disk->get_record(*c.file, r.pos,
-                                            {{s.bytes.data(), s.bytes.size()}, {s.logits.data(), s.logits.size() * 4}});
-                snaps.push_back(std::move(s));
-            }
-            if (!ok) {   // (the state starts over)
-                std::fprintf(stderr,
-                             "lamina: a parked conversation of %lld tokens could not be read back from the disk\n",
-                             (long long) p);
-                snaps.clear();
-                seq.clear();
-                sfx_ok = 0;
-                return;
-            }
-            live_file = std::move(c.file);
-            seq = std::move(c.seq);
-            sfx_ok = 0;
-            rewind(pos(), true);   // the rings and tails from its end's snapshot
-            // its file within what the budget leaves beside the parked ones: its cells go first
-            if (files_bytes() + disk->bytes(*live_file) > disk->budget()) disk->drop_cells(*live_file);
-            std::fprintf(stderr, "lamina: a parked conversation of %lld tokens resumed from the disk (%.0f ms)\n",
-                         (long long) p, ms_since(t0));
-            return;
-        }
-        size_t at = 0;
-        for (const Layer& l : cl) {
-            if (l.swa) continue;
-            const size_t kb = (size_t) p * l.kv_row(), pb = (size_t) groups * (size_t) g.idx_dim * 4;
-            CK(cudaMemcpyAsync(l.kv, c.cells.data() + at, kb, cudaMemcpyHostToDevice, st));
-            at += kb;
-            if (pb) CK(cudaMemcpyAsync(l.pooled, c.cells.data() + at, pb, cudaMemcpyHostToDevice, st));
-            at += pb;
-        }
-        CK(cudaStreamSynchronize(st));
-        seq = std::move(c.seq);
-        sfx_ok = 0;
-        snaps = std::move(c.snaps);
-        rewind(pos(), true);   // the rings and tails from its end's snapshot
-        std::fprintf(stderr, "lamina: a parked conversation of %lld tokens resumed\n", (long long) p);
-    }
-    /// The first `r` tokens of the parked conversation `c` (at one of its snapshots) as the live state, for another
-    /// conversation that starts as it does: its cells up to there, copies of its snapshots up to there, the state at
-    /// that snapshot; `c` stays parked as it is
-    void borrow(Parked& c, int64_t r) {
-        const auto t0 = std::chrono::steady_clock::now();
-        const int64_t p = (int64_t) c.seq.size();
-        ensure(r);
-        std::vector<Snap> got;
-        bool ok = true;
-        if (c.file) {
-            ok = disk->get_cells(*c.file, r, disk_copy());
-            for (const SnapRec& x : c.recs) {
-                if (!ok || x.pos > r) continue;
-                Snap s;
-                s.pos = x.pos;
-                s.kept = x.kept;
-                s.bytes.resize(snap_bytes());
-                s.logits.resize(x.n_logits);
-                ok = disk->get_record(*c.file, x.pos,
-                                      {{s.bytes.data(), s.bytes.size()}, {s.logits.data(), s.logits.size() * 4}});
-                got.push_back(std::move(s));
-            }
-        } else {
-            ok = cells_range(0, r, p, c.cells.data(), false);   // (the park's copy: lo 0, `p` cells)
-            for (const Snap& x : c.snaps)
-                if (x.pos <= r) got.push_back(x);
-        }
-        c.used = ++park_clock;
-        live_file.reset();
-        sfx_ok = 0;
-        if (!ok) {   // (the state starts over)
-            std::fprintf(stderr, "lamina: the start of a parked conversation of %lld tokens could not be read\n",
-                         (long long) p);
-            snaps.clear();
-            seq.clear();
-            return;
-        }
-        seq.assign(c.seq.begin(), c.seq.begin() + r);
-        snaps = std::move(got);
-        rewind(r, true);   // the rings and tails from its snapshot there
-        std::fprintf(stderr, "lamina: the first %lld tokens of a parked conversation of %lld lent%s (%.0f ms)\n",
-                     (long long) r, (long long) p, c.file ? " from the disk" : "", ms_since(t0));
     }
 
     void quant(const float* x, int64_t rows, int64_t n, uint8_t* out, cudaStream_t s_ = nullptr) {
@@ -3099,7 +2655,7 @@ struct Engine {
                 break;
             }
         }
-        rewind(P + w.kept + 1);   // the window's rows after the kept drafts out (fewer than kMaxT: no snapshot)
+        cut(P + w.kept + 1);   // the window's rows after the kept drafts out (fewer than kMaxT: no checkpoint)
         rows.assign(win.begin(), win.begin() + 1 + w.kept);
         if (stopped) w.next = -2;
         return w;
@@ -4027,7 +3583,7 @@ struct Prompt {
     uint8_t *tq_h = nullptr, *tq_h2 = nullptr, *h_raw = nullptr;   // tq_h2: the second half's tiers' input
     uint32_t* h_rows = nullptr;
     std::vector<MoeDev> devs;   // [0] the main GPU, then the tiers in Engine::gpus' order
-    // the snapshots inside a chunk (Engine::chunk_snaps, one buffer each): their bytes on the main GPU as snapshot()
+    // the snapshots inside a chunk (Engine::chunk_snaps, one buffer each): their bytes on the main GPU as state_out()
     // lays them out, each window layer's ring at ring_off[il], each indexer layer's tail at tail_off[il] (of the cache
     // layers, the MTP block's at [n_layers]), the drafters' ring at hring_off
     std::vector<uint8_t*> snap_devs;
@@ -4197,8 +3753,8 @@ struct Prompt {
                 std::fprintf(stderr, "lamina: the snapshot's layout differs from the engine's\n");
                 return false;
             }
-            // the multiples of kSnapEvery a chunk can hold inside it
-            for (int64_t k = 0; k < ((int64_t) PR - 1) / Engine::kSnapEvery + 1; ++k)
+            // the multiples of snap_every a chunk can hold inside it
+            for (int64_t k = 0; k < ((int64_t) PR - 1) / E.snap_every + 1; ++k)
                 snap_devs.push_back(dalloc<uint8_t>(snap_size));
         }
         base_commit();
@@ -4422,7 +3978,7 @@ struct Prompt {
         MMQ::quantize(x, map, out, type, cols, ld ? ld : cols, rows, st);
     }
 
-    /// A chunk that holds wanted snapshots beside its multiples of kSnapEvery: their buffers more, of the VRAM the
+    /// A chunk that holds wanted snapshots beside its multiples of snap_every: their buffers more, of the VRAM the
     /// slots leave (the GPU's plan stays as it is; a buffer kept for the chunks after); one with no buffer is not taken
     void more_snap_devs() {
         auto& v = E.chunk_snaps;
@@ -4432,7 +3988,7 @@ struct Prompt {
                 snap_devs.push_back(static_cast<uint8_t*>(b));
                 continue;
             }
-            const auto w = std::find_if(v.rbegin(), v.rend(), [](int64_t p) { return p % Engine::kSnapEvery != 0; });
+            const auto w = std::find_if(v.rbegin(), v.rend(), [&](int64_t p) { return p % E.snap_every != 0; });
             if (w == v.rend()) break;   // (init() made the multiples' buffers)
             v.erase(std::next(w).base());
             if (!snap_dev_failed)
@@ -4599,24 +4155,30 @@ struct Prompt {
                 E.snap_rows = 1;
             }
         }
+        bool copied = false;
         for (size_t si = 0; si < E.chunk_snaps.size(); ++si) {   // the snapshots inside the chunk, in order
             const int64_t S = E.chunk_snaps[si];
             uint8_t* sd = snap_devs[si];
+            // each to a pinned checkpoint buffer of the cache's, its header saying no logits follow (none to give:
+            // not taken)
+            auto* const ck_host = static_cast<uint8_t*>(E.snap_buffer ? E.snap_buffer() : nullptr);
+            if (ck_host == nullptr) continue;
             for (const Layer& l : E.cl) {   // tails as they are (a snapshot at a multiple of the pool reads none)
                 if (!l.has_idx) continue;
                 const size_t li = l.mtp ? (size_t) g.n_layers : (size_t) l.il;
                 CK(cudaMemcpyAsync(sd + tail_off[li], l.tail, (size_t) kTail * 2 * (size_t) g.idx_dim * 4,
                                    cudaMemcpyDeviceToDevice, st));
             }
-            if (E.hring && !(E.drafts_on && m->has_mtp))   // DFly's: it re-anchors after a
-                                                           // restore (the MTP block's above)
+            // DFly's ring: it re-anchors after a restore (the MTP block's above)
+            if (E.hring && !(E.drafts_on && m->has_mtp))
                 CK(cudaMemcpyAsync(sd + hring_off, E.hring, (size_t) Engine::kHRing * N * 4, cudaMemcpyDeviceToDevice,
                                    st));
-            std::vector<uint8_t> bytes(snap_size);
-            CK(cudaMemcpyAsync(bytes.data(), sd, snap_size, cudaMemcpyDeviceToHost, st));
-            CK(cudaStreamSynchronize(st));
-            E.add_snapshot(S, std::move(bytes), E.kept_at(S));
+            reinterpret_cast<int32_t*>(ck_host + snap_size)[0] = 0;
+            CK(cudaMemcpyAsync(ck_host, sd, snap_size, cudaMemcpyDeviceToHost, st));
+            copied = true;
+            E.add_snapshot(S, ck_host);
         }
+        if (copied) CK(cudaStreamSynchronize(st));
         ++E.forwards;
         if (trace) {
             mark(5);
@@ -5166,14 +4728,89 @@ struct Prompt {
 /// <max_new> [keys] <file> <ids> (the file lamina-vision's rows of the prompt's pictures) -> RESUME (the tokens the
 /// state already held), PP lines while the prompt is read, a T line a token, DONE; STOP ends a request at its next
 /// step, QUIT the loop.
+/// --serve's conversation cache (lamina/core/prompt_cache.hpp, the other paths' options): a request continues from the
+/// longest start of its prompt the engine holds - the live conversation's end or a few cells before it (kMaxT: its
+/// rings keep them), one of its checkpoints, or a conversation another request replaced, parked in RAM or on the disk
+/// tier with its sparse layers' cells and pooled keys.
+struct Cache final : lamina::core::SequenceCache {
+    Engine& E;
+    Cache(Engine& e, const lamina::core::CacheOptions& o)
+        : SequenceCache(o.chain, e.ckpt_bytes(), (uint64_t) std::max<int64_t>(0, o.park_mib) << 20,
+                        (size_t) std::max<int64_t>(0, o.park_slots), o.min_tokens),
+          E(e) {}
+
+protected:
+    bool state_save(int64_t pos, void* host, bool filled) override {
+        (void) pos;   // (at the live length: the state now, or a buffer the run filled there)
+        return filled || E.state_out(static_cast<uint8_t*>(host));
+    }
+    bool state_load(int64_t pos, const void* host) override {
+        return E.state_in(pos, static_cast<const uint8_t*>(host));
+    }
+    void state_zero() override { E.state_reset(); }
+    bool state_rewind(int64_t pos) override {
+        E.cut(pos);
+        return true;
+    }
+    uint64_t kv_bytes(int64_t cells) const override { return E.cells_bytes(0, cells); }
+    bool kv_copy(int64_t cells, int64_t held, uint8_t* host, bool to_host) override {
+        return E.cells_range(0, cells, held, host, to_host);
+    }
+    bool disk_ready() const override { return true; }
+    bool kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host) override {
+        return E.cells_range(lo, hi, held, host, to_host);
+    }
+    uint64_t kv_range_bytes(int64_t lo, int64_t held) const override { return E.cells_bytes(lo, held); }
+    void kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const override {
+        E.cells_pack(lo, hi, copy, held, out);
+    }
+    int64_t kv_unit() const override { return E.m->g.idx_pool; }
+};
+
 struct Serve {
     Engine& E;
     int32_t eos = -1;
     lamina::program::ServeInput* in = nullptr;   // run()'s input lines, while it runs
 
-    Serve(Engine& e, int32_t eos_id, int drafts_) : E(e), eos(eos_id), drafts(drafts_) {}
+    Serve(Engine& e, int32_t eos_id, int drafts_, const lamina::core::CacheOptions& co)
+        : E(e), eos(eos_id), drafts(drafts_) {
+        copt = co;
+        if (copt.chain <= 0) {
+            std::fprintf(stderr,
+                         "lamina serve: prompt cache: off (the held conversation continues when a request extends "
+                         "it)\n");
+            return;
+        }
+        cache = std::make_unique<Cache>(E, copt);
+        cache->whole_prompt = true;   // (a prompt's end is a checkpoint with its logits)
+        cache->free_rewind = kMaxT;   // (the rings keep kMaxT cells to spare)
+        cache->ensure_kv = [this](int64_t cells) {
+            E.ensure(cells);
+            return cells <= E.ctx;
+        };
+        uint64_t ram_now = 0;
+        const bool ram_known = cache->reserve_ram(copt.ram_reserve_mib, &ram_now);
+        std::fprintf(stderr,
+                     "lamina serve: prompt cache on: up to %d checkpoints of %.1f MiB per conversation, one at each "
+                     "%lld cells of a read, %lld MiB for the conversations requests replace (%.1f KiB a token)%s%s\n",
+                     copt.chain, (double) cache->ckpt_bytes() / 1048576.0, (long long) copt.every,
+                     (long long) copt.park_mib, (double) E.cells_bytes(0, E.m->g.idx_pool) / E.m->g.idx_pool / 1024.0,
+                     copt.park_slots > 0 ? (", at most " + std::to_string(copt.park_slots) + " of them").c_str() : "",
+                     ram_known ? (", above a RAM reserve of " + std::to_string(copt.ram_reserve_mib) + " MiB (" +
+                                  std::to_string(ram_now >> 20) + " MiB available now)")
+                                     .c_str()
+                               : "");
+        cache->open_disk(copt.spill_dir, copt.spill_mib);   // the disk tier below the park
+    }
     int drafts = 0;                     // the drafts a window (E.drafts_on)
     std::vector<int32_t> prev_prompt;   // the request before's prompt: where the next one leaves it
+    lamina::core::CacheOptions copt;
+    std::unique_ptr<Cache> cache;   // null: off
+    bool poisoned = false;          // non-finite logits: whatever the cache holds may be bad
+    /// The CACHE line (the server's conversation cache card): at READY, then after each request before its DONE.
+    void print_cache() {
+        if (cache) serve_print("%s\n", cache->cache_line(1).c_str());
+    }
 
     // The server's image encoder, which runs in this process, holds no VRAM of its own between pictures where the
     // server has it borrow (its "vision" section's "lend"): for a new picture it asks for memory of the main GPU,
@@ -5274,60 +4911,48 @@ struct Serve {
         }
         E.mrope_set(geni ? &ir : nullptr);
         in->stop.store(false);
-        // what the state holds of this prompt: its common start, less one token when that is all of it (the last
-        // prompt token's logits are the first pick)
-        auto common_of = [&](const std::vector<int32_t>& s) {
-            size_t c = 0;
-            while (c < s.size() && c < ids.size() && s[c] == ids[c]) ++c;
-            return c;
-        };
-        size_t common = common_of(E.seq);
-        // a parked conversation the request continues from further on than from the live one: its own next request
-        // (one that continues it whole, or superseded()) takes it back, any other borrows its start and leaves it
-        // parked; the live one is parked in either case.  Else the live one is parked where the request leaves it (it
-        // drops kParkMin or more of its cells and a kParkShare-th of it or more: a sibling's first message after one
-        // long system prompt too) and is not its own next request.
-        size_t best = 0;
-        int64_t best_r = Engine::reusable(E.seq, Engine::snaps_at(E.snaps), ids);
-        for (size_t i = 0; i < E.park.size(); ++i)
-            if (const int64_t r = Engine::reusable(E.park[i].seq, Engine::snaps_at(E.park[i]), ids); r > best_r) {
-                best = i + 1;
-                best_r = r;
+        // what the state continues from: with the cache the longest start of the prompt it holds (the live
+        // conversation's end or a few cells before it, a checkpoint of it, a conversation parked in RAM or on the disk
+        // tier), the engine's state set there; without it the held sequence where the prompt extends it
+        size_t reuse = 0;
+        const std::vector<int32_t> was = E.seq;   // (the suffix drafter's history follows the tokens kept)
+        if (cache) {
+            if (poisoned) {
+                cache->clear();
+                poisoned = false;
             }
-        const int64_t drop = E.pos() - (int64_t) common;
-        if (best > 0) {
-            Engine::Parked& c = E.park[best - 1];
-            if (best_r >= (int64_t) c.seq.size() || lamina::core::superseded(c.seq, ids, best_r)) {
-                Engine::Parked back = std::move(c);
-                E.park.erase(E.park.begin() + (ptrdiff_t) (best - 1));
-                E.park_live(0);
-                E.unpark(std::move(back));
-            } else {
-                c.pin = true;
-                E.park_live(0);   // (the park may move: the lender found again)
-                const auto lender =
-                    std::find_if(E.park.begin(), E.park.end(), [](const Engine::Parked& x) { return x.pin; });
-                E.borrow(*lender, best_r);
-                lender->pin = false;
+            std::vector<lamina::core::ImgKey> keys;   // each picture's first cell, its key and its cells
+            for (const auto& pc : ir.pictures)
+                keys.push_back({pc.cell, pc.key ^ (0x9e3779b97f4a7c15ull * (uint64_t) (pc.n + 1))});
+            const int64_t held = cache->begin(std::vector<int64_t>(ids.begin(), ids.end()), keys);
+            reuse = (size_t) std::max<int64_t>(0, held);
+            if (reuse == ids.size() && !E.logits_held) {   // (a whole prompt without its logits: read again)
+                cache->set(0, static_cast<const int32_t*>(nullptr), 0);
+                E.state_reset();
+                reuse = 0;
             }
-            common = common_of(E.seq);
-        } else if (drop >= Engine::kParkMin && drop * lamina::core::kParkShare >= E.pos() &&
-                   !lamina::core::superseded(E.seq, ids, (int64_t) common)) {
-            E.park_live((int64_t) common);
+        } else {
+            size_t common = 0;
+            while (common < E.seq.size() && common < ids.size() && E.seq[common] == ids[common]) ++common;
+            if (common > 0 && common == E.seq.size() && common < ids.size()) reuse = common;
+            else E.state_reset();
+        }
+        E.seq.assign(ids.begin(), ids.begin() + (ptrdiff_t) reuse);
+        {
+            size_t same = 0;
+            while (same < was.size() && same < reuse && was[same] == ids[same]) ++same;
+            E.sfx_ok = std::min(E.sfx_ok, same);
         }
         std::vector<float> lg;
-        const Engine::Snap* whole = common == ids.size() ? E.snap_at((int64_t) common) : nullptr;
-        if (whole != nullptr && whole->logits.empty()) whole = nullptr;
-        if (whole) lg = whole->logits;   // the held prompt again: its snapshot has the first pick's logits
-        else if (common == ids.size()) --common;
-        const size_t reuse = (size_t) E.rewind((int64_t) common);
+        if (reuse == ids.size()) lg = E.held_logits;   // the held prompt again: its checkpoint has the first pick's
+        E.logits_held = false;
         if (reuse > 0) serve_print("RESUME %zu\n", reuse);
         const auto t0 = Clock::now();
         const int64_t fresh = (int64_t) (ids.size() - reuse);
         int64_t done = 0;
         auto last_pp = Clock::now();
-        // the read's snapshots besides the multiples of kSnapEvery, each at the last multiple of the indexer's pool at
-        // or before its place (and `past` cells or more past the start it resumes from): behind the prompt's last
+        // the read's checkpoints besides the multiples of snap_every, each at the last multiple of the indexer's pool
+        // at or before its place (and `past` cells or more past the start it resumes from): behind the prompt's last
         // picture or video; where it leaves the request before (its pictures compared: their cells' ids are their
         // keys') and a few cells before the end of a last message the request before held 256 tokens or more of, a
         // message that grows between requests; before the last message, its turn's first token (a client that sends
@@ -5335,20 +4960,20 @@ struct Serve {
         {
             const int64_t n = (int64_t) ids.size();
             E.wanted.clear();
-            auto want = [&](int64_t place, Engine::Kept why, int64_t past) {
+            auto want = [&](int64_t place, int64_t past) {
                 const int64_t at = place / g.idx_pool * g.idx_pool;
-                if (at > (int64_t) reuse + past && at < n && at % Engine::kSnapEvery != 0 && E.snap_at(at) == nullptr &&
-                    std::none_of(E.wanted.begin(), E.wanted.end(), [&](const auto& w) { return w.first == at; }))
-                    E.wanted.emplace_back(at, why);
+                if (cache && at > (int64_t) reuse + past && at < n && at % E.snap_every != 0 &&
+                    !cache->has_checkpoint(at) && !E.wanted_at(at))
+                    E.wanted.push_back(at);
             };
             for (int64_t i = geni ? n : 0; i-- > 0;)
                 if (ir.cell_row[(size_t) i] >= 0) {
-                    want(i + 1, Engine::Kept::media, 0);
+                    want(i + 1, 0);
                     break;
                 }
             int64_t d = 0;
             while (d < (int64_t) prev_prompt.size() && d < n - 1 && prev_prompt[(size_t) d] == ids[(size_t) d]) ++d;
-            want(d, Engine::Kept::part, lamina::core::kMarkReach);
+            want(d, lamina::core::kMarkReach);
             const Model& md = *E.m;
             const bool tags = md.turn_start >= 0 && md.turn_middle >= 0 && md.turn_end >= 0;
             int64_t q = n;   // the last message's turn (the answer's: the generation prompt)
@@ -5370,10 +4995,23 @@ struct Serve {
                            })
                      : lamina::core::LastMessage{};
             const lamina::core::MessageMarks mm = lamina::core::message_marks(lm, d, (int64_t) reuse, d, q < n);
-            if (mm.msg_end > 0) want(mm.msg_end, Engine::Kept::part, lamina::core::kMarkReach);
-            if (mm.last_msg > 0) want(mm.last_msg, Engine::Kept::last, lamina::core::kMarkReach);
+            if (mm.msg_end > 0) want(mm.msg_end, lamina::core::kMarkReach);
+            if (mm.last_msg > 0) want(mm.last_msg, lamina::core::kMarkReach);
             std::sort(E.wanted.begin(), E.wanted.end());
             prev_prompt = ids;
+        }
+        int64_t noted = (int64_t) reuse;   // the cache has the tokens up to `noted`
+        auto note = [&](int64_t upto) {
+            if (!cache || upto <= noted) return;
+            cache->set(noted, ids.data() + noted, upto - noted);
+            noted = upto;
+        };
+        if (cache) {
+            E.take_snap = [&](int64_t at, void* filled) {
+                note(at);
+                cache->checkpoint(at, filled);
+            };
+            E.snap_buffer = [&] { return cache->prepare_more(); };
         }
         E.img = geni ? &ir : nullptr;
         E.dump_route(2, 0, 0, nullptr);
@@ -5388,17 +5026,27 @@ struct Serve {
         });
         E.img = nullptr;
         E.wanted.clear();
+        E.take_snap = nullptr;
+        E.snap_buffer = nullptr;
+        note((int64_t) reuse + done);
         E.trace_print("the prompt");
         const bool cancelled = last < 0;
         const double prompt_ms = ms_since(t0);
         if (cancelled) {
+            if (cache) cache->shed();
+            print_cache();
             lamina::program::print_done({0, ids.size(), prompt_ms, 0.0, "cancel", 0, 0, reuse, 0, 0, (long long) done});
+            if (cache) cache->spare();
             return;
         }
         if (fresh > 0) {
             E.host_logits(last, lg);
-            E.snapshot(lg);
-        } else {   // (the snapshot's logits: the first pick's, back on the device)
+            if (cache && fresh > 1) {   // the prompt's end with its logits (not a stopped answer's one token going on)
+                E.end_logits = &lg;
+                cache->checkpoint((int64_t) ids.size(), nullptr, true);
+                E.end_logits = nullptr;
+            }
+        } else {   // (the checkpoint's logits: the first pick's, back on the device)
             E.logits_in(lg);
         }
         E.settle(false);
@@ -5461,17 +5109,26 @@ struct Serve {
             E.maybe_lend(produced);
         }
         if (std::strcmp(finish, "nonfinite") == 0) {   // the state holds the non-finite rows: not continued
-            E.forget();
+            E.state_reset();
+            poisoned = cache != nullptr;   // (nor is anything the cache holds: forgotten at the next request)
+            if (cache) cache->set(0, static_cast<const int32_t*>(nullptr), 0);
             std::fprintf(stderr,
                          "lamina serve: non-finite logits: the request ends, and the next one reads its prompt from "
                          "the start\n");
-        } else if (E.drafts_on && E.m->has_mtp && !rows.empty() && E.pos() >= (int64_t) rows.size()) {
+        } else {
             // the block caught up
-            E.mtp_catch_up(rows.data(), (int64_t) rows.size(), E.pos() - (int64_t) rows.size());
+            if (E.drafts_on && E.m->has_mtp && !rows.empty() && E.pos() >= (int64_t) rows.size())
+                E.mtp_catch_up(rows.data(), (int64_t) rows.size(), E.pos() - (int64_t) rows.size());
+            if (cache && E.pos() > noted) cache->set(noted, E.seq.data() + noted, E.pos() - noted);   // the answer's
         }
         const double decode_ms = ms_since(d0);
         E.trace_print("generation");
         const long long hits = E.hits - hits0, lookups = E.lookups - lookups0;
+        if (cache) {
+            cache->touch(0);
+            cache->shed();
+        }
+        print_cache();
         lamina::program::print_done({produced, ids.size(), prompt_ms, decode_ms, finish, kept, offered, reuse, hits,
                                      lookups, (long long) fresh});
         E.settle(false);
@@ -5486,10 +5143,15 @@ struct Serve {
         lamina::program::print_request_line(
             ids.size(), reuse, prompt_ms, produced, decode_ms, finish,
             offered > 0 ? ", drafts " + std::to_string(kept) + " of " + std::to_string(offered) : std::string());
+        if (cache) {
+            std::fprintf(stderr, "lamina serve: prompt cache: %s\n", cache->summary().c_str());
+            cache->spare();
+        }
     }
 
     int run() {
         serve_print("READY %lld stop\n", (long long) (E.ctx - kMaxT));
+        print_cache();
         const lamina::program::ServeIo& io = lamina::program::serve_io();
         // Ctrl+C in the console ends the engine as QUIT does, before any request queued (the running one stops at its
         // next token), then the exit work runs (the learned profile).  In-process the host handles it.
@@ -5528,9 +5190,8 @@ int run_engine(int argc, char** argv, bool check_only) {
     bool graphs = true;
     int prefill = 4096, prefill_min = 24, prefill_pass = 16384;
     double arena_pin = 72;
-    double park_mib = 16384, reserve_mib = 6144;
-    std::string spill_dir;    // --conversation-spill-dir: the park's disk tier (empty: none)
-    int64_t spill_mib = -1;   // --conversation-spill-mib: its files' MiB at most (-1: its default; 0: none)
+    lamina::core::CacheOptions copt;   // the conversation cache's flags (the other paths')
+    copt.every = 8192;                 // (this path's read: a checkpoint at each multiple of 8,192 cells)
     bool kv_grow = true;
     bool file_cache = true;   // the model file read through the OS file cache (--no-file-cache: past it)
     bool arena_place = false;
@@ -5585,11 +5246,9 @@ int run_engine(int argc, char** argv, bool check_only) {
                                                                             // the decode's forwards
         else if (a == "--prefill-pass") prefill_pass = std::atoi(next());   // rows of a long part's chunks (0: none)
         else if (a == "--arena-pin") arena_pin = std::atof(next());         // GiB of the arena in pinned memory at most
-        else if (a == "--park-mib" || a == "--conversation-cache-mib") park_mib = std::atof(next());
-        else if (a == "--ram-reserve-mib") reserve_mib = std::atof(next());
-        else if (a == "--conversation-spill-dir") spill_dir = next();
-        else if (a == "--conversation-spill-mib") spill_mib = std::max<int64_t>(0, std::atoll(next()));
-        else if (a == "--no-kv-grow") kv_grow = false;
+        else if (a == "--park-mib") copt.park_mib = std::max<int64_t>(0, std::atoll(next()));   // (its older name)
+        else if (copt.parse(a, [&] { return std::string(next()); }, false)) {
+        } else if (a == "--no-kv-grow") kv_grow = false;
         else if (a == "--file-cache") file_cache = true;
         else if (a == "--arena-place")
             arena_place = true;   // the pinned places timed, the CPU's experts in the fast ones
@@ -5688,10 +5347,8 @@ int run_engine(int argc, char** argv, bool check_only) {
         return 2;
     }
     E.init(m, max_ctx, threads);
-    E.park_budget = (size_t) (std::max(0.0, park_mib) * (double) (1 << 20));
-    E.ram_reserve = (size_t) (std::max(0.0, reserve_mib) * (double) (1 << 20));
-    E.open_disk(spill_dir, spill_mib);   // the park's disk tier
-    Prompt P(E);                         // its buffers before the slots take the GPUs' free memory
+    E.snap_every = copt.every;
+    Prompt P(E);   // its buffers before the slots take the GPUs' free memory
     // the MTP block kept up catches up over a chunk's rows at once: no passes past --prefill's
     const bool mtp_kept = E.drafts_on && m.has_mtp;
     if (prefill > 0 && P.init(prefill, tier_devs, mtp_kept ? 0 : prefill_pass)) {
@@ -5716,7 +5373,7 @@ int run_engine(int argc, char** argv, bool check_only) {
         E.place_arena(dry != nullptr && std::atoi(dry) != 0);
     }
     if (serve) {
-        Serve sv(E, m.eos, drafts);
+        Serve sv(E, m.eos, drafts, copt);
         const int rc = sv.run();
         E.save_profile(true);
         return rc;
