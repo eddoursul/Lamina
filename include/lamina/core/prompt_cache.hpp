@@ -107,9 +107,14 @@ public:
     /// conversation after it (an edited message, an answer in another rendering) continues from there.  Unset, a
     /// conversation keeps its last prompt's end only.
     bool keep_ends = false;
+    /// An engine that cuts its live state this many cells back without a checkpoint (state_rewind): a prompt that
+    /// leaves the live conversation within them continues from where it leaves it.  0: none.
+    int64_t free_rewind = 0;
     /// Cells the live sequence holds (a later park reads all of them): the session's the last begin() chose.
     int64_t live_cells() const { return (int64_t) live().tokens.size(); }
     uint64_t ckpt_bytes() const { return ckpt_bytes_; }
+    /// Whether the live conversation holds a checkpoint at `pos` (a read's marks skip one it has).
+    bool has_checkpoint(int64_t pos) const { return live().find(pos) != nullptr; }
 
     /// Sets the engine's state up for a prompt of `ids`: continues from the longest prefix (at most ids.size() - 1
     /// cells: the last token is always processed) whose token and image prefix matches the live sequence, a
@@ -197,6 +202,12 @@ protected:
     virtual bool state_load(int64_t pos, const void* host) = 0;
     /// An empty sequence.
     virtual void state_zero() = 0;
+    /// The live state cut back to `pos` (free_rewind cells or fewer before its end) without a checkpoint; false: it
+    /// could not be.
+    virtual bool state_rewind(int64_t pos) {
+        (void) pos;
+        return false;
+    }
     /// A parked copy's bytes for `cells` K/V cells.
     virtual uint64_t kv_bytes(int64_t cells) const = 0;
     /// The first `cells` K/V cells between the device and `host`, a parked copy of `held` >= cells cells.

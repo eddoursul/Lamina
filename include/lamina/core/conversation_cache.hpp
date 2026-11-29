@@ -139,14 +139,15 @@ inline int64_t shared_start(const std::vector<T>& a, const std::vector<ImgKey>& 
 }
 
 /// Cells of `seq` a prompt can continue from: the whole sequence when it is a prefix of the prompt (live only: the
-/// state is there), else its best checkpoint within the start they share (shared_start: its pictures the same ones;
-/// its position; -1: none).  One token at least is left to process - but with `ends` a checkpoint of a prompt's end
-/// (Ckpt::end) serves the whole prompt.
+/// state is there) - or the start they share where the sequence goes on past it by `free_rewind` cells at most (an
+/// engine that cuts its state that far back without a checkpoint) - else its best checkpoint within the start they
+/// share (shared_start: its pictures the same ones; its position; -1: none).  One token at least is left to process -
+/// but with `ends` a checkpoint of a prompt's end (Ckpt::end) serves the whole prompt.
 inline int64_t reusable(const Seq& seq, const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, bool live,
-                        bool ends = false) {
+                        bool ends = false, int64_t free_rewind = 0) {
     const int64_t most = (int64_t) ids.size() - 1;
     const int64_t lcp = shared_start(seq.tokens, seq.imgs, ids, imgs, most + (ends ? 1 : 0));
-    if (live && lcp > 0 && lcp == (int64_t) seq.tokens.size() && lcp <= most) return lcp;
+    if (live && lcp > 0 && (int64_t) seq.tokens.size() - lcp <= free_rewind && lcp <= most) return lcp;
     int64_t best = -1;
     for (const Ckpt& c : seq.ckpts)
         if (c.pos <= lcp && (c.pos <= most || c.end) && c.pos > best) best = c.pos;
@@ -208,8 +209,9 @@ struct Start {
 };
 
 /// The start of a prompt of `ids` among the sessions' conversations `lives` (bit s of `busy`: session s decodes, so
-/// it only lends) and the parked ones, of the request's `tag`; `ends` as reusable()'s.  The longest start wins; of
-/// equal ones a session that does not decode, then the park, then a decoding session.
+/// it only lends) and the parked ones, of the request's `tag`; `ends` and `free_rewind` (the sessions' conversations
+/// alone) as reusable()'s.  The longest start wins; of equal ones a session that does not decode, then the park,
+/// then a decoding session.
 ///   * A conversation's own next request (superseded: its end, few cells before it, the same request again, its last
 ///     answer in another rendering) continues it where it is: in its session, or back from the park.
 ///   * Any other request is a new conversation, which takes the session whose conversation is the smallest (one that
@@ -219,7 +221,8 @@ struct Start {
 ///     one's session or from the park.  Where the session it takes is the lender's own, it continues in place, and
 ///     the lender is parked first when a kParkShare-th of it or more is dropped.
 inline Start choose_start(const std::vector<Seq>& lives, uint64_t busy, const std::vector<Seq>& parked,
-                          const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag, bool ends) {
+                          const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag, bool ends,
+                          int64_t free_rewind = 0) {
     const int n = (int) lives.size();
     auto decodes = [&](int s) { return ((busy >> s) & 1) != 0; };
     Start st;
@@ -236,7 +239,7 @@ inline Start choose_start(const std::vector<Seq>& lives, uint64_t busy, const st
     int64_t best = 0;
     int at = -1;
     auto offer = [&](const Seq& c, bool live, int kind, int i) {
-        const int64_t r = c.tag == tag ? reusable(c, ids, imgs, live, ends) : -1;
+        const int64_t r = c.tag == tag ? reusable(c, ids, imgs, live, ends, live ? free_rewind : 0) : -1;
         if (r > best) {
             best = r;
             where = static_cast<decltype(where)>(kind);

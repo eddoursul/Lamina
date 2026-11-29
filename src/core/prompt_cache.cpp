@@ -687,7 +687,7 @@ int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::ve
     };
     // (a conversation of another tag holds another state for the same tokens: it is not continued)
     Start st;
-    if (enabled()) st = choose_start(lives_, busy, parked_.entries(), ids, imgs, tag, whole_prompt);
+    if (enabled()) st = choose_start(lives_, busy, parked_.entries(), ids, imgs, tag, whole_prompt, free_rewind);
     else st.session = cur_;
     if (st.session < 0) return -1;
     if (session != nullptr) *session = st.session;
@@ -723,9 +723,13 @@ int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::ve
             Seq& c = live();
             const int64_t L = (int64_t) c.tokens.size();
             if (st.park_rest) stash_live(best);
-            // (the whole prompt: its end's checkpoint brings the
-            // engine's output back, also where the state stands there)
-            if ((best < L || best == (int64_t) ids.size()) && !restore(c, best, false, false, true)) return zero();
+            // (the whole prompt: its end's checkpoint brings the engine's output back, also where the state stands
+            // there; a start free_rewind cells or fewer before the live end: the engine cuts its state back to it)
+            if (best < L && L - best <= free_rewind && best < (int64_t) ids.size()) {
+                if (!state_rewind(best)) return zero();
+            } else if ((best < L || best == (int64_t) ids.size()) && !restore(c, best, false, false, true)) {
+                return zero();
+            }
             release(c, best);
             cut(c, best);
             c.tokens.resize((size_t) best);

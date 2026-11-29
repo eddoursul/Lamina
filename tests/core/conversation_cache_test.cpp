@@ -128,6 +128,13 @@ int main() {
         std::vector<int64_t> edited = prompt(6000);
         edited[2500] = 8;
         check(reusable(live, edited, {}, true) == 1000, "an edit falls back to the checkpoint before it");
+        // an engine that cuts its state a few cells back without a checkpoint (free_rewind)
+        std::vector<int64_t> near = prompt(6000);
+        near[4995] = 8;   // parts from the live sequence 5 cells before its end
+        check(reusable(live, near, {}, true) == 4000 && reusable(live, near, {}, true, false, 8) == 4995,
+              "a prompt leaving the live sequence within free_rewind of its end continues from there");
+        check(reusable(live, edited, {}, true, false, 8) == 1000 && reusable(live, near, {}, false, false, 8) == 4000,
+              "further back, or a parked one, from a checkpoint as before");
         Seq pics = conv(5000, {1000, 4000});
         pics.imgs = {{2000, 11}};
         check(reusable(pics, prompt(6000), {{2000, 12}}, false) == 1000, "a changed image clamps the match before it");

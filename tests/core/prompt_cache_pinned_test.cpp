@@ -8,7 +8,10 @@
 //      the request took itself (a split prompt's stages may still be writing them) do not, and the states stay;
 //   3. between requests (SequenceCache::spare): two pinned buffers ready for the next run, pinned anew while the cache
 //      may pin more, then given up by a parked conversation's checkpoints, and prepare() takes a pinned one where the
-//      free list's last is pageable.
+//      free list's last is pageable;
+//   4. an engine that cuts its live state a few cells back without a checkpoint (SequenceCache::free_rewind): a
+//      prompt that leaves the live conversation within them continues there through state_rewind, one that leaves
+//      it further back from its checkpoint.
 // Needs a CUDA device for the pinned buffers (exit 77 without one).
 #include "lamina/core/prompt_cache.hpp"
 
@@ -39,6 +42,7 @@ class Fake : public SequenceCache {
 public:
     explicit Fake(int chain_cap) : SequenceCache(chain_cap, kBytes, 1ull << 30, 0, 0), state(kBytes), kv(kCells * 8) {}
     std::vector<uint8_t> state, kv;
+    int64_t rewound = -1;   // the last state_rewind's position
     void fill(uint8_t v) { std::fill(state.begin(), state.end(), v); }
     // a run's checkpoint: the state into a prepared buffer, as the prompt path copies it in
     void filled(void* host) { std::memcpy(host, state.data(), kBytes); }
@@ -53,6 +57,10 @@ protected:
         return true;
     }
     void state_zero() override { fill(0); }
+    bool state_rewind(int64_t pos) override {
+        rewound = pos;
+        return true;
+    }
     uint64_t kv_bytes(int64_t cells) const override { return (uint64_t) cells * 8; }
     bool kv_copy(int64_t cells, int64_t, uint8_t* host, bool to_host) override {
         if (to_host) std::memcpy(host, kv.data(), (size_t) cells * 8);
@@ -215,6 +223,31 @@ int main() {
         a3.insert(a3.end(), more.begin(), more.end());
         check(c.begin(a3, none) == 500, "A rewound to 500");
         check(all(c.state, 0xE1), "... with the state saved there");
+    }
+    // 4. a free rewind
+    {
+        Fake c(4);
+        c.free_rewind = 8;
+        const std::vector<int64_t> t = tokens(1, 2000);
+        check(c.begin(t, none) == 0, "the conversation starts empty");
+        c.fill(0xD1);
+        c.set(0, t.data(), 1000);
+        c.checkpoint(1000);
+        c.fill(0xD2);
+        c.set(1000, t.data() + 1000, 1000);   // the live state at 2,000, its checkpoint at 1,000
+        std::vector<int64_t> near = tokens(1, 1995);
+        const std::vector<int64_t> tail = tokens(600000, 50);
+        near.insert(near.end(), tail.begin(), tail.end());
+        check(c.begin(near, none) == 1995 && c.rewound == 1995,
+              "a prompt that leaves it 5 cells before its end continues there, cut without a checkpoint");
+        check(all(c.state, 0xD2), "... the state as it stood");
+        c.set(1995, near.data() + 1995, 50);   // the live state at 2,045
+        std::vector<int64_t> far(near.begin(), near.begin() + 2025);
+        const std::vector<int64_t> other = tokens(700000, 50);
+        far.insert(far.end(), other.begin(), other.end());
+        check(c.begin(far, none) == 1000 && c.rewound == 1995,
+              "one that leaves it 20 cells before its end continues from the checkpoint at 1,000");
+        check(all(c.state, 0xD1), "... with the state saved there");
     }
     std::printf(g_fail ? "FAILED: %d\n" : "all ok\n", g_fail);
     return g_fail ? 1 : 0;
