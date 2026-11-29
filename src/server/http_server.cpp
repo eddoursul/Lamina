@@ -1180,10 +1180,13 @@ void post_openai(std::shared_ptr<Exchange> xp, json req) {
     messages = std::move(formatted);
     if (validator != nullptr && (truthy(tools) || truthy(jget(req, "lamina_mcp"))))
         throw RequestError("structured response_format with tools/MCP is not supported");
-    svc.load();
     const int64_t max_req =
         py_int(first_truthy({&jget(req, "max_completion_tokens"), &jget(req, "max_tokens")}));   // 0/-1: the rest
     int64_t max_new = max_req;
+    svc.reasoning_budget(req);     // a bad value is a 400 before the model loads
+    stop_strings(req);             // ... and so is a bad stop / stop_sequences
+    check_request_sampling(req);   // ... and a sampling field of the wrong type
+    svc.load();
     validate_bias(req, *svc.engine, svc.tok.n_vocab());
     bool use_mcp = jget(req, "lamina_mcp") == true && svc.mcp != nullptr;   // the web app's opt-in
     std::set<std::string> own;                                              // #592: a second line of defence
@@ -1201,10 +1204,7 @@ void post_openai(std::shared_ptr<Exchange> xp, json req) {
         tools = all.empty() ? json(nullptr) : all;
     }
     if (force && use_mcp) throw RequestError("a forced tool_choice with MCP tools is not supported");
-    svc.reasoning_budget(req);           // a bad value is a 400 before anything is sent
-    stop_strings(req);                   // ... and so is a bad stop / stop_sequences
-    check_request_sampling(req);         // ... and a sampling field of the wrong type
-    svc.check_lora(req);                 // ... and a "lora" list the adapters do not take
+    svc.check_lora(req);                 // a "lora" list the adapters do not take (the engine's)
     Cancel& cancel = x.watch_client();   // #430 #431 (#1999: before prepare, which can take long)
     Prepared p = svc.prepare(messages, tools, kw, max_new, force, &req, &cancel);
     debug_request("openai", req, messages, tools, p.max_new, p.thinking, p.ids.size());
@@ -1284,7 +1284,6 @@ void post_openai(std::shared_ptr<Exchange> xp, json req) {
 void post_anthropic(std::shared_ptr<Exchange> xp, json req) {
     Exchange& x = *xp;
     Service& svc = x.svc;
-    svc.load();
     req = svc.with_shared(req, "anthropic");
     Converted conv = anthropic_to_messages(req, svc.anthropic_think_unasked);
     json messages = std::move(conv.messages), tools = std::move(conv.tools);
@@ -1296,10 +1295,11 @@ void post_anthropic(std::shared_ptr<Exchange> xp, json req) {
     const std::optional<std::string> force = forced_call(jget(req, "tool_choice"), tools);   // "any" / {"type": "tool"}
     const int64_t max_new = py_int(first_truthy({&jget(req, "max_tokens")}));                // 0/-1: the rest
                                                                                              // of the context
-    svc.reasoning_budget(req);
-    stop_strings(req);
-    check_request_sampling(req);
-    svc.check_lora(req);
+    svc.reasoning_budget(req);     // a bad value is a 400 before the model loads
+    stop_strings(req);             // ... and so is a bad stop_sequences
+    check_request_sampling(req);   // ... and a sampling field of the wrong type
+    svc.load();
+    svc.check_lora(req);   // a "lora" list the adapters do not take (the engine's)
     Cancel& cancel = x.watch_client();
     Prepared p = svc.prepare(messages, tools, kw, max_new, force, &req, &cancel);
     debug_request("anthropic", req, messages, tools, p.max_new, p.thinking, p.ids.size());
