@@ -1008,14 +1008,4 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     return true;
 }
 
-bool MtpDrafter::draft_first(const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
-                             float* probs, float min_p, int* n_drafts, int* n_kept) {
-    if (cudaMemcpy((void*) window_R_, R_row, (size_t) (g_->hc * g_->n_embd) * sizeof(float),
-                   cudaMemcpyDeviceToDevice) != cudaSuccess) {
-        err = "mtp: staging the first residual failed";
-        return false;
-    }
-    return draft(1, &token, cell, 0, drafts, err, probs, min_p, n_drafts, n_kept);
-}
-
 }   // namespace lamina::core

@@ -100,9 +100,6 @@ public:
     /// then takes them as they are.
     bool bind_head(const NativeHead* head, std::string& err);
     bool has_draft_head() const { return dhead_ != nullptr; }
-    /// The first round: one cell (`cell`) from `R_row` (device) and `token`.
-    bool draft_first(const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
-                     float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr, int* n_kept = nullptr);
 
     /// Called with each draft as soon as it is known (j = 0.., whether it is kept), while the chain goes on: the
     /// next window's PLE rows start there.

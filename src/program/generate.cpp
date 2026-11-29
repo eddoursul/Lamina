@@ -5214,9 +5214,7 @@ int lamina::program::run_paths(int argc, char** argv) {
     // Each round verifies [the last emitted token, drafts...] in one window; the window's argmax after token t
     // is exactly what greedy decode would emit there, so the first draft that differs ends the round and the
     // round emits (accepted drafts + 1) tokens.  `commit` keeps the state of the tokens that were emitted.
-    const bool ended = o.stop_eos && !produced.empty() &&
-                       std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) produced.back()) != o.eos_ids.end();
-    if ((int64_t) produced.size() < o.max_new && !ended) {
+    if (o.max_new > 0) {
         auto read_ids = [](const std::string& path, std::vector<int64_t>& ids) {
             std::ifstream in(path);
             std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -5288,11 +5286,6 @@ int lamina::program::run_paths(int argc, char** argv) {
         // the first window is the last prompt token alone (it produces the first generated token and the MTP's
         // first cell)
         bool first_window = true;
-        if (use_mtp && !first_window &&
-            !mtp.draft_first(ss.R, x, p - 1, drafts.data(), err, nullptr, (float) o.spec_min_p, nullptr, &kept)) {
-            std::fprintf(stderr, "lamina: %s\n", err.c_str());
-            return 1;
-        }
         std::vector<int32_t> window((size_t) W), outv((size_t) W);
         std::vector<uint8_t> fdiff((size_t) W, 0);
         std::FILE* hashes = o.window_hashes.empty() ? nullptr : std::fopen(o.window_hashes.c_str(), "w");
@@ -5327,10 +5320,8 @@ int lamina::program::run_paths(int argc, char** argv) {
         // prompt lookup: the text so far, the prompt and then each emitted token
         lamina::spec::SuffixDrafter lookup(o.spec_lookup, 32,
                                            o.spec_lookup > 0 ? (size_t) (n_prompt + max_new) + 16 : 16);
-        if (o.spec_lookup > 0) {
+        if (o.spec_lookup > 0)
             for (int64_t t : o.tokens) lookup.append((int32_t) t);
-            for (int64_t t : produced) lookup.append((int32_t) t);
-        }
         std::vector<int32_t> ldrafts((size_t) W, 0);
         int lk = 0;   // the next window's drafts from the lookup (0: the draft layer's)
         int64_t lookup_rounds = 0, lookup_drafts = 0, lookup_ok = 0;
