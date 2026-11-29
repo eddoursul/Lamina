@@ -1,4 +1,5 @@
-// src/server/service.hpp - the server's core between the HTTP routes and the engine (serve/server.py's Service).
+// src/server/service.hpp - the server's core between the HTTP routes and the engine (upstream's Service,
+// serve/server.py).
 //
 // One request at a time takes the engine's turn (the FIFO); with the engine's batch slots ("parallel") several run
 // at once. run() turns a prompt into events: the parsed output (reasoning, content, tool calls), heartbeats while
@@ -251,7 +252,7 @@ private:
     json lora_sync();
 };
 
-// ---- helpers (module functions of serve/server.py)
+// ---- helpers (module functions of upstream's serve/server.py)
 /// the request's stop strings (OpenAI's stop, Anthropic's stop_sequences); RequestError for a bad value
 std::vector<std::string> stop_strings(const json& req);
 /// cuts the answer at the first stop string; text that could still start one is held back

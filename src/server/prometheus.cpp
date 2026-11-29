@@ -1,7 +1,7 @@
-// src/server/prometheus.cpp - GET /metrics in the Prometheus text format (serve/prometheus.py's port): vLLM's names
-// read from the server's record (Service::metrics()) and the three latency histograms, then under `lamina:` the JSON's
-// facts vLLM has no name for. Every value prints as the Python prints it: ints as ints, floats as repr, round() as
-// Python rounds (the decimal nearest to the exact value, ties to even).
+// src/server/prometheus.cpp - GET /metrics in the Prometheus text format (a port of upstream's serve/prometheus.py):
+// vLLM's names read from the server's record (Service::metrics()) and the three latency histograms, then under
+// `lamina:` the JSON's facts vLLM has no name for. Every value prints as the Python prints it: ints as ints, floats as
+// repr, round() as Python rounds (the decimal nearest to the exact value, ties to even).
 #include "prometheus.hpp"
 
 #include <charconv>

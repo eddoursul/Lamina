@@ -1,5 +1,5 @@
 // src/server/images.hpp - image generation (Qwen-Image-2.1-Turbo) through stable-diffusion.cpp's sd-cli
-// (serve/images.py's port).
+// (a port of upstream's serve/images.py).
 //
 // POST /v1/images/generations takes OpenAI's request shape (prompt, size, n, response_format b64_json|url) plus
 // Lamina's own fields seed and steps. Each request runs one sd-cli process with the arguments the model's card gives

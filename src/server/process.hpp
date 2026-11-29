@@ -1,5 +1,5 @@
 // src/server/process.hpp - the programs the server starts (MCP servers, sd-cli, the before_load command, nvidia-smi),
-// tied to the server's lifetime (serve/lifeline.py, serve/winjob.py).
+// tied to the server's lifetime (upstream's serve/lifeline.py and serve/winjob.py).
 //
 // Windows: each contained child starts in a kill-on-close job object whose only handle is the server's, so it ends
 // however the server ends (a crash, Task Manager, the console closed), and kill() ends whatever it started too; it

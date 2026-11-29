@@ -1,5 +1,5 @@
-// src/server/mcp.cpp - tools from MCP servers for the web app's chats (mcp.hpp; serve/mcp.py's port): the stdio and
-// Streamable HTTP transports, a server's start (initialize, every page of tools/list) and calls, the hub's
+// src/server/mcp.cpp - tools from MCP servers for the web app's chats (mcp.hpp; a port of upstream's serve/mcp.py): the
+// stdio and Streamable HTTP transports, a server's start (initialize, every page of tools/list) and calls, the hub's
 // namespaced tool list and the config's checks. JSON-RPC 2.0 with nothing but the platform layer; no MCP SDK.
 #include "mcp.hpp"
 

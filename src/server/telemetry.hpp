@@ -1,5 +1,5 @@
-// src/server/telemetry.hpp - hardware readings for the web app's Monitor tab (serve/telemetry.py; idea from PR #22 by
-// code-martin).
+// src/server/telemetry.hpp - hardware readings for the web app's Monitor tab (upstream's serve/telemetry.py; idea from
+// PR #22 by code-martin).
 //
 // A background thread samples once a second and keeps the last 60 readings of each series for the sparklines: the
 // GPU through NVIDIA's own NVML library (nvml.dll / libnvidia-ml.so.1, installed with every driver, loaded at run

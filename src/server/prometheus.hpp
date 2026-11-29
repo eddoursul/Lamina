@@ -1,5 +1,6 @@
 // src/server/prometheus.hpp - GET /metrics in the Prometheus text format, with vLLM's metric names
-// (serve/prometheus.py's port), so the dashboards and alerts written for a vLLM server read a Lamina server unchanged.
+// (a port of upstream's serve/prometheus.py), so the dashboards and alerts written for a vLLM server read a Lamina
+// server unchanged.
 //
 // Everything comes from the server's own record (Service::metrics(), the object the JSON /metrics returns) plus three
 // latency histograms observed when a request finishes. What vLLM has no name for is the JSON's own facts under

@@ -1,5 +1,6 @@
 // src/server/responses.cpp - the Responses API: a request -> the chat path's messages, tools and kwargs; the parser's
-// events -> Responses output items and typed events (serve/responses.py's port; the overview is in responses.hpp).
+// events -> Responses output items and typed events (a port of upstream's serve/responses.py; the overview is in
+// responses.hpp).
 #include "responses.hpp"
 
 #include "base64.hpp"

@@ -114,7 +114,8 @@ double unload_wait(const std::optional<std::string>& value, double dflt) {
     }
 }
 
-// ---- logit_bias (serve/logit_bias.py): the engine has no token biases, so a non-empty one is refused before streaming
+// ---- logit_bias (upstream's serve/logit_bias.py): the engine has no token biases, so a non-empty one is refused
+// before streaming
 json normalize_bias(const json& value, int64_t vocab) {
     json out = json::object();
     if (value.is_null()) return out;
@@ -876,8 +877,8 @@ void do_options(Service& svc, HttpServer& server, const httplib::Request& req, h
 // ============================================================================================ POST
 namespace {
 
-/// the image job's turn on the GPU (serve/images.py's gpu_turn): the service's turn (with batch slots, once none is
-/// generating), and the text engine given room per the config's policy; -> the policy used
+/// the image job's turn on the GPU (upstream's gpu_turn, serve/images.py): the service's turn (with batch slots, once
+/// none is generating), and the text engine given room per the config's policy; -> the policy used
 std::string image_turn(Service& svc, images::ImageGen& gen, const images::Job& job, Cancel* cancel,
                        const std::function<void()>& work) {
     {

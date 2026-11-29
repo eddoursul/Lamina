@@ -1,5 +1,6 @@
 // src/server/main.cpp - lamina: the OpenAI, Anthropic and Responses APIs and the web app in front of the engine,
-// which runs on a thread of this process (serve/server.py's main), and the commands that check and measure it.
+// which runs on a thread of this process (upstream's main, serve/server.py), and the commands that check and measure
+// it.
 //
 //   lamina serve -m MODEL.gguf                      a model file, its config built from the preset for it
 //   lamina serve --config FILE                      the model a run config names

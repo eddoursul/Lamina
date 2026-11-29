@@ -1,4 +1,4 @@
-// src/server/vision.hpp - the resident image encoder (serve/server.py's Vision).
+// src/server/vision.hpp - the resident image encoder (upstream's Vision, serve/server.py).
 //
 // The engine's encoder (include/lamina/vision, on the model's mmproj file) in this process: on a GPU the engine's own
 // kernels, on a card the config names, its memory taken before the engine sizes its caches; on the CPU a ggml graph.

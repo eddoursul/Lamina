@@ -1,4 +1,5 @@
-// src/server/frontend.hpp - the request/response layer between API clients and the engine (serve/frontend.py's port).
+// src/server/frontend.hpp - the request/response layer between API clients and the engine (a port of upstream's
+// serve/frontend.py).
 //
 // Text only: no model, no GPU. It normalizes OpenAI Chat Completions and Anthropic Messages requests into the chat
 // template's message form, renders the model's own Jinja chat template as Hugging Face does, and parses the streamed

@@ -1,5 +1,5 @@
-// src/server/runconfig.hpp - #564: the web page's Settings view of the run config (serve/runconfig.py's
-// port).
+// src/server/runconfig.hpp - #564: the web page's Settings view of the run config (a port of upstream's
+// serve/runconfig.py).
 //
 // A short list of documented keys can be read and changed from Lamina's own page (GET / POST /config): the values
 // this session runs with (the command line's over the config file's over the preset's), changed for the session

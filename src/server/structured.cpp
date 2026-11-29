@@ -1,5 +1,5 @@
 // src/server/structured.cpp - JSON response formats at the HTTP boundary: prompt once, validate before delivery
-// (serve/structured.py's port).
+// (a port of upstream's serve/structured.py).
 //
 // The engine has no grammar decoder: failed generations are errors, never silently retried or returned as successful
 // structured output. json_object answers must be one JSON object. json_schema answers are checked as the Python server

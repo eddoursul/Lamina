@@ -1,4 +1,4 @@
-// src/server/telemetry.cpp - hardware readings for the web app's Monitor tab (serve/telemetry.py).
+// src/server/telemetry.cpp - hardware readings for the web app's Monitor tab (upstream's serve/telemetry.py).
 //
 // The GPU readings come from NVML, loaded at run time with its few entry points declared here (no NVML headers or
 // import library). CPU, RAM and disk are read as psutil reads them (the Python server's psutil path, so the same
@@ -270,7 +270,7 @@ const Nvml& nvml() {
     return n;
 }
 
-/// one card's readings (serve/telemetry.py's _Nvml)
+/// one card's readings (upstream's _Nvml, serve/telemetry.py)
 class GpuReader {
 public:
     explicit GpuReader(int index) {

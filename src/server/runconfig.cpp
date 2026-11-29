@@ -1,7 +1,7 @@
-// src/server/runconfig.cpp - #564: the Settings view of the run config (serve/runconfig.py's port): the editable keys
-// and their checks, a change made to a copy that keeps every other key, and the file written as the Python writes it
-// (json.dumps with indent 1, ASCII only, the platform's line ends, no newline at the end; the earlier file kept as
-// <name>.bak). Paths are read as pathlib reads them, and the messages quote values with Python's repr().
+// src/server/runconfig.cpp - #564: the Settings view of the run config (a port of upstream's serve/runconfig.py): the
+// editable keys and their checks, a change made to a copy that keeps every other key, and the file written as the
+// Python writes it (json.dumps with indent 1, ASCII only, the platform's line ends, no newline at the end; the earlier
+// file kept as <name>.bak). Paths are read as pathlib reads them, and the messages quote values with Python's repr().
 #include "runconfig.hpp"
 
 #include "config.hpp"

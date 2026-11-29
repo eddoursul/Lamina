@@ -1,6 +1,6 @@
 // src/server/api.hpp - a request's events in the APIs' shapes: OpenAI Chat Completions chunks, Anthropic Messages
 // events (streamed or collected into one answer), the structured-output buffer, and the MCP tool loop that runs the
-// web app's MCP tools between rounds of generation (serve/server.py's openai_chunks ... run_with_mcp).
+// web app's MCP tools between rounds of generation (upstream's openai_chunks ... run_with_mcp, serve/server.py).
 #pragma once
 
 #include "json.hpp"

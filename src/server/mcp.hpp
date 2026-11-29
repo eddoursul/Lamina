@@ -1,4 +1,5 @@
-// src/server/mcp.hpp - tools from MCP (Model Context Protocol) servers for the web app's chats (serve/mcp.py's port).
+// src/server/mcp.hpp - tools from MCP (Model Context Protocol) servers for the web app's chats (a port of upstream's
+// serve/mcp.py).
 //
 // The user lists servers in the run config ("mcp_servers", or Claude Desktop's "mcpServers" block pasted as is) or
 // in a separate file (--mcp-config). Each one is a program Lamina starts (command, args, env, cwd: the stdio
