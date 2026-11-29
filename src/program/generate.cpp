@@ -3,6 +3,7 @@
 // the CPU pool.  Generate mode reads pretokenized ids (--tokens) and prints the tokens it decodes; --serve keeps
 // the model loaded and takes requests on stdin, or on lamina's in-process channels (serve_io.hpp).
 
+#include "device_owners.hpp"
 #include "draft_dump.hpp"
 #include "drive.hpp"
 #include "family_switch.hpp"
@@ -70,7 +71,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -931,15 +931,6 @@ int lamina::program::run_paths(int argc, char** argv) {
 #endif
     }
     if (const int rc = family_switch(argc, argv); rc != kOwnFile) return rc;   // another family's path
-    // The engine may run in the server's process (lamina), which starts it again after an unload: what it holds
-    // outside the objects below (device buffers, the main stream, the image position tables) goes back at every
-    // return, after those objects.
-    struct AtExit {
-        std::vector<std::function<void()>> undo;
-        ~AtExit() {
-            for (auto f = undo.rbegin(); f != undo.rend(); ++f) (*f)();
-        }
-    } at_exit;
     Options o;
     bool help = false;
     if (const int rc = parse_options(argc, argv, o, help); rc != 0 || help) return rc;
@@ -1203,14 +1194,16 @@ int lamina::program::run_paths(int argc, char** argv) {
         std::fprintf(stderr, "lamina: %s\n", err.c_str());
         return 1;
     }
-    void* arena = nullptr;
-    if (cudaMalloc(&arena, pool_bytes) != cudaSuccess) {
+    // The engine may run in the server's process (lamina), which starts it again after an unload: what it holds outside
+    // its objects (device buffers, the main stream, the image position tables, the elastic K/V's ranges) has an owner
+    // (device_owners.hpp) declared before the objects that use it, which gives it back at every return.
+    DeviceBuffer arena;
+    if (!arena.alloc(pool_bytes)) {
         std::fprintf(stderr, "lamina: cudaMalloc(%llu) for the weight arena failed\n", (unsigned long long) pool_bytes);
         return 1;
     }
-    at_exit.undo.push_back([arena] { cudaFree(arena); });
     lamina::core::WeightTable wt;
-    if (!wt.load(pack_image, arena, pool_bytes, err, skipped)) {
+    if (!wt.load(pack_image, arena.get(), pool_bytes, err, skipped)) {
         std::fprintf(stderr, "lamina: %s\n", err.c_str());
         return 1;
     }
@@ -1264,47 +1257,18 @@ int lamina::program::run_paths(int argc, char** argv) {
     lamina::kernels::shared_expert_set_native_bf16(true);
     // The vision path: every rope kernel reads a cell's (t, h, w) from this table (lamina/kernels/mrope.hpp).  It is
     // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
-    int32_t* d_mrope = nullptr;
-    std::vector<int32_t> mrope_host;
     // --prompt-split's later stages run rope kernels on their GPUs: a copy of the table on each (setup_prompt_path)
-    std::vector<std::pair<int32_t*, int>> mrope_copies;   // (the copy, its GPU)
-    // the host table to each GPU's copy, landed when it returns: a pageable copy may return before its DMA lands, and
-    // the rope kernels read the table from non-blocking streams
-    auto mrope_upload = [&]() -> bool {
-        const size_t bytes = mrope_host.size() * sizeof(int32_t);
-        bool ok = cudaMemcpy(d_mrope, mrope_host.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
-                  cudaDeviceSynchronize() == cudaSuccess;
-        int cur = 0;
-        cudaGetDevice(&cur);
-        for (const auto& [t, dev] : mrope_copies) {
-            if (!ok) break;
-            cudaSetDevice(dev);
-            ok = cudaMemcpy(t, mrope_host.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
-                 cudaDeviceSynchronize() == cudaSuccess;
-        }
-        cudaSetDevice(cur);
-        return ok;
-    };
+    MropeTables mrope;
+    std::vector<int32_t> mrope_host;
     if (o.vision) {
         const int64_t cells = o.max_context + 64;
         mrope_host.resize((size_t) cells * 3);
         for (int64_t c = 0; c < cells; ++c)
             mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
-        if (cudaMalloc(&d_mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess) {
+        if (!mrope.add(o.main_gpu, mrope_host)) {
             std::fprintf(stderr, "lamina: cannot allocate the image position table\n");
             return 1;
         }
-        at_exit.undo.push_back([d_mrope, dev = o.main_gpu] {
-            cudaSetDevice(dev);
-            lamina::kernels::mrope_table_set(nullptr);
-            cudaFree(d_mrope);
-        });
-        if (cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
-            cudaSuccess) {
-            std::fprintf(stderr, "lamina: cannot allocate the image position table\n");
-            return 1;
-        }
-        lamina::kernels::mrope_table_set(d_mrope);
     }
     const lamina::core::ModelGeometry g;
     const int64_t K = 10;
@@ -1331,13 +1295,12 @@ int lamina::program::run_paths(int argc, char** argv) {
         lamina::core::qsa_set_kv_elastic(kv_elastic, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
     }
 
-    void* sbuf = nullptr;
-    if (cudaMalloc(&sbuf, lamina::core::session_bytes(g, o.max_context)) != cudaSuccess) {
+    DeviceBuffer sbuf;
+    if (!sbuf.alloc(lamina::core::session_bytes(g, o.max_context))) {
         std::fprintf(stderr, "lamina: session state allocation failed\n");
         return 1;
     }
-    at_exit.undo.push_back([sbuf] { cudaFree(sbuf); });
-    at_exit.undo.push_back([] { lamina::core::qsa_kv_elastic_release(); });   // the session's and the drafter's
+    const ElasticKvPools kv_pools;   // the session's and the drafter's
     // ---- the rope scaling, validated as a whole, then the process constant: session_init builds the rope table from
     // it and the captured graphs bake the rotation kernels' arguments
     {
@@ -1404,21 +1367,20 @@ int lamina::program::run_paths(int argc, char** argv) {
         ~SessionFree() { lamina::core::session_free(s, g); }
     } ss_free{ss, g};
     // the engine's own non-blocking stream: on WDDM the legacy default stream costs ~8x a launch
-    cudaStream_t main_stream = nullptr;
-    if (cudaStreamCreateWithFlags(&main_stream, cudaStreamNonBlocking) != cudaSuccess) {
+    Stream main_stream;
+    if (!main_stream.create(cudaStreamNonBlocking)) {
         std::fprintf(stderr, "lamina: cannot create the main stream\n");
         return 1;
     }
-    at_exit.undo.push_back([main_stream] { cudaStreamDestroy(main_stream); });
-    void* const main_cs = (void*) main_stream;
-    if (lamina::core::session_init(g, o.max_context, K, sbuf, ss) == 0) {
+    void* const main_cs = (void*) main_stream.get();
+    if (lamina::core::session_init(g, o.max_context, K, sbuf.get(), ss) == 0) {
         std::fprintf(stderr, "lamina: session_init failed\n");
         return 1;
     }
     // a run starts from a zeroed state (#167): a native pack's prompt goes through the batched path and verify
     // windows, which zero nothing, and the cudaMalloc'd state holds whatever the allocator last held
     lamina::core::session_zero(ss, g, nullptr, main_cs);
-    if (cudaStreamSynchronize(main_stream) != cudaSuccess) {
+    if (cudaStreamSynchronize(main_stream.get()) != cudaSuccess) {
         std::fprintf(stderr, "lamina: zeroing the session state failed\n");
         return 1;
     }
@@ -2212,6 +2174,7 @@ int lamina::program::run_paths(int argc, char** argv) {
     // with a profile-filled cache the residency is static: the verify windows decide the hits on the device from
     // this table
     std::vector<int32_t> host_res;
+    DeviceBuffer res_buf;   // its device copy
     int32_t* d_res = nullptr;
     lamina::core::TokenHits thits;
     const bool graph_hits = o.expert_cache > 0 && !profile.empty();
@@ -2229,11 +2192,11 @@ int lamina::program::run_paths(int argc, char** argv) {
                 host_res[(size_t) (l * g.n_expert + e)] = slot;
                 if (slot != lamina::core::kNotResident) ++resident;
             }
-        if (cudaMalloc((void**) &d_res, host_res.size() * sizeof(int32_t)) != cudaSuccess) {
+        if (!res_buf.alloc(host_res.size() * sizeof(int32_t))) {
             std::fprintf(stderr, "lamina: the device residency table could not be staged\n");
             return 1;
         }
-        at_exit.undo.push_back([d_res] { cudaFree(d_res); });
+        d_res = (int32_t*) res_buf.get();
         if (res_put(d_res, host_res) != cudaSuccess) {
             std::fprintf(stderr, "lamina: the device residency table could not be staged\n");
             return 1;
@@ -2686,23 +2649,8 @@ int lamina::program::run_paths(int argc, char** argv) {
             if (three) stage_devs.push_back(o.tier_gpus[1]);
             stage_devs.push_back(o.second_gpu);
             for (const int dev : stage_devs) {
-                bool have = d_mrope == nullptr;
-                for (const auto& c : mrope_copies) have = have || c.second == dev;
-                if (have || !se.empty()) continue;
-                const size_t bytes = mrope_host.size() * sizeof(int32_t);
-                cudaSetDevice(dev);
-                int32_t* t = nullptr;
-                const bool got = cudaMalloc(&t, bytes) == cudaSuccess;
-                if (got && cudaMemcpy(t, mrope_host.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess) {
-                    lamina::kernels::mrope_table_set(t);
-                    mrope_copies.emplace_back(t, dev);
-                    at_exit.undo.push_back([t, dev] {
-                        cudaSetDevice(dev);
-                        lamina::kernels::mrope_table_set(nullptr);
-                        cudaFree(t);
-                    });
-                } else {
-                    if (got) cudaFree(t);
+                if (mrope.empty() || mrope.on(dev) || !se.empty()) continue;
+                if (!mrope.add(dev, mrope_host)) {
                     (void) cudaGetLastError();
                     se = "no VRAM for the image position table on a stage's GPU";
                 }
@@ -3450,13 +3398,13 @@ int lamina::program::run_paths(int argc, char** argv) {
         }
         // the penalty-history buffer: one row per window row (`penalty_rows`), allocated once for the widest window
         constexpr size_t kHistSlots = (size_t) lamina::program::kPenaltyWindow * (size_t) lamina::kernels::kVerifyMaxT;
-        int32_t* d_hist = nullptr;
+        DeviceBuffer hist_buf;
         std::vector<int32_t> hist_stage(kHistSlots, -1);
-        if (cudaMalloc(&d_hist, kHistSlots * sizeof(int32_t)) != cudaSuccess) {
+        if (!hist_buf.alloc(kHistSlots * sizeof(int32_t))) {
             std::fprintf(stderr, "lamina serve: the penalty-history allocation failed\n");
             return 1;
         }
-        at_exit.undo.push_back([d_hist] { cudaFree(d_hist); });
+        int32_t* const d_hist = (int32_t*) hist_buf.get();
         {
             // what the server's Monitor tab shows; the experts in VRAM are every GPU's, as its VRAM figures
             size_t free_b = 0, total_b = 0;
@@ -3695,11 +3643,11 @@ int lamina::program::run_paths(int argc, char** argv) {
                 tr("positions built", (long long) img_rows.size());
                 cudaDeviceSynchronize();
                 tr("device idle");
-                if (ve.empty() && !mrope_upload()) ve = "the image position upload failed";
+                if (ve.empty() && !mrope.upload(mrope_host)) ve = "the image position upload failed";
                 if (!ve.empty()) {
                     // leave the table as the identity so the next text request is untouched
                     for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
-                    mrope_upload();
+                    mrope.upload(mrope_host);
                     mrope_identity = true;
                     serve_print("ERR %s\n", ve.c_str());
                     continue;
