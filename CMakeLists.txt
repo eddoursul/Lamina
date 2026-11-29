@@ -443,6 +443,10 @@ if(LAMINA_ENABLE_CUDA)
   lamina_kernel_test(mmvq_il_parity tests/kernels/mmvq_il_parity.cu)
   # The qwen35 path's LoRA kernels against FP64, a row alone bitwise its window's (synthetic sites).
   lamina_kernel_test(lora_parity tests/kernels/lora_parity.cu)
+  # The qwen35 path's decode kernels (the norms with their q8_1 images, the MoE block's end, the router and grouping in
+  # one launch) against the kernels they replace: bitwise (synthetic rows).
+  lamina_kernel_test(q36k_parity tests/kernels/q36k_parity.cu)
+  set_tests_properties(q36k_parity PROPERTIES SKIP_RETURN_CODE 77)   # no device
   # The matrix products (halves and BF16 on the tensor cores, floats) against FP64 at shapes that take every form:
   # tiles past the rows and the outputs, K split, ragged and unaligned, the grouped launch; bitwise from run to run.
   lamina_kernel_test(gemm_parity tests/kernels/gemm_parity.cu)

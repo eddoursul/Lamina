@@ -1528,77 +1528,11 @@ struct Engine {
             default: return false;
         }
     }
-    // ---- decode kernels of this engine (q36_kernels.cuh), each the old kernel's bits (LAMINA_Q36_VERIFY=1 compares)
+    // ---- decode kernels of this engine (q36_kernels.cuh), each the old kernel's bits (tests/kernels/q36k_parity.cu)
     bool fast_k = std::getenv("LAMINA_Q36_OLD_KERNELS") == nullptr;
-    bool verify_k = std::getenv("LAMINA_Q36_VERIFY") != nullptr;
-    float* vbuf = nullptr;   // verify scratch (vscratch)
-    size_t vbuf_n = 0;
-    /// the checks' scratch, of at least n floats: a bigger one when a check needs it (each goes at the end)
-    float* vscratch(size_t n) {
-        if (n > vbuf_n) {
-            CK(dmalloc((void**) &vbuf, n * 4));
-            vbuf_n = n;
-        }
-        return vbuf;
-    }
-    long long v_calls = 0, v_bad = 0;
-    std::map<std::string, long long> v_by;   // mismatches per check
-    void verify_cmp(const char* what, const float* a, const float* b, size_t n, const std::string& tag = "") {
-        CK(cudaStreamSynchronize(st));
-        std::vector<float> ha(n), hb(n);
-        CK(cudaMemcpy(ha.data(), a, n * 4, cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(hb.data(), b, n * 4, cudaMemcpyDeviceToHost));
-        ++v_calls;
-        if (std::memcmp(ha.data(), hb.data(), n * 4) != 0) {
-            ++v_bad;
-            size_t i = 0;
-            while (i < n && std::memcmp(&ha[i], &hb[i], 4) == 0) ++i;
-            if (++v_by[what] <= 3)
-                std::fprintf(
-                    stderr, "lamina-q36 VERIFY MISMATCH %s%s: first at %zu of %zu: new %g old %g (bits %08x %08x)\n",
-                    what, tag.c_str(), i, n, (double) ha[i], (double) hb[i], *(unsigned*) &ha[i], *(unsigned*) &hb[i]);
-        }
-    }
     // ---- the q8_1 images produced by the norm kernels themselves (fast_k, T <= kGemmT): xq_ready = the layer's input
     // h is already quantized in xq (k_moe_out_small of the layer before), xq_post = the MoE input h is (k_add_rms_q)
     bool xq_ready = false, xq_post = false;
-    void* vq = nullptr;
-    void verify_q8(const char* what, const float* hsrc, int T, const std::string& tag) {
-        const int N = (int) m->g.n_embd;
-        const size_t qb = K::native_q8_1_bytes(N, 1);
-        if (!vq) CK(dmalloc(&vq, qb * 8));
-        K::native_quantize_q8_1(hsrc, vq, N * T, 1, st);
-        const long long before = v_bad;
-        verify_cmp(what, (const float*) xq, (const float*) vq, qb * (size_t) T / 4, tag);
-        if (v_bad != before && std::getenv("LAMINA_Q36_VDEBUG") && v_by[what] <= 2) {   // a mismatching
-                                                                                        // block, on the host
-            std::vector<uint8_t> a(qb * (size_t) T), b(qb * (size_t) T);
-            std::vector<float> hv((size_t) N * T);
-            CK(cudaMemcpy(a.data(), xq, a.size(), cudaMemcpyDeviceToHost));
-            CK(cudaMemcpy(b.data(), vq, b.size(), cudaMemcpyDeviceToHost));
-            CK(cudaMemcpy(hv.data(), hsrc, hv.size() * 4, cudaMemcpyDeviceToHost));
-            for (size_t o = 0; o < a.size(); o += 36)
-                if (std::memcmp(&a[o], &b[o], 36) != 0) {
-                    const size_t blk = o / 36;
-                    float t[32];
-                    for (int l = 0; l < 32; ++l) t[l] = hv[blk * 32 + (size_t) l];
-                    for (int off = 16; off > 0; off >>= 1) {   // the xor butterfly, lane by lane
-                        float u[32];
-                        for (int l = 0; l < 32; ++l) u[l] = t[l] + t[l ^ off];
-                        std::memcpy(t, u, sizeof(u));
-                    }
-                    unsigned ds_a, ds_b;
-                    std::memcpy(&ds_a, &a[o], 4);
-                    std::memcpy(&ds_b, &b[o], 4);
-                    std::fprintf(
-                        stderr,
-                        "VDEBUG block %zu: ds new %08x old %08x, qs bytes %s, cpu butterfly sum %.9g (half %04x)\n",
-                        blk, ds_a, ds_b, std::memcmp(&a[o + 4], &b[o + 4], 32) == 0 ? "equal" : "DIFFER", (double) t[0],
-                        (unsigned) __half_as_ushort(__float2half(t[0])));
-                    break;
-                }
-        }
-    }
     void prep_in(int T) {
         if (xq_ready && T <= kGemmT) {
             xq_ready = false;
@@ -1611,22 +1545,9 @@ struct Engine {
         const int N = (int) m->g.n_embd;
         xq_post = false;
         if (fast_k && T <= kGemmT) {
-            if (verify_k) {
-                if (!vx_) {
-                    CK(dmalloc((void**) &vx_, (size_t) 8 * 2048 * 4));
-                    CK(dmalloc((void**) &vh_, (size_t) 8 * 2048 * 4));
-                }
-                CK(cudaMemcpyAsync(vx_, x, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, st));
-                k_add_rms<<<T, kThreads, 0, st>>>(vx_, y, L.post_norm, vh_, N, m->eps);
-            }
             q36k::k_add_rms_q<<<T, 256, 0, st>>>(x, y, L.post_norm, h, (q36k::QB*) xq, N, m->eps);
             il_stale(xq);
             xq_post = true;
-            if (verify_k) {
-                verify_cmp("add_rms x", x, vx_, (size_t) T * N, " T " + std::to_string(T));
-                verify_cmp("add_rms h", h, vh_, (size_t) T * N, " T " + std::to_string(T));
-                verify_q8("add_rms q8", h, T, " T " + std::to_string(T));
-            }
             return;
         }
         k_add_rms<<<T, kThreads, 0, st>>>(x, y, L.post_norm, h, N, m->eps);
@@ -1640,45 +1561,6 @@ struct Engine {
         else
             K::group_serial<512, false><<<1, kThreads, 0, st>>>(ids, n_ent, Kp, (int) m->g.n_expert, nullptr, L.blobs,
                                                                 L.stride, o_ptr, o_start, o_ng, o_dst, o_tok);
-    }
-    /// VERIFY: the old grouping of the current `ids` into scratch,
-    /// compared with grp_ptr / grp_start / n_groups / ent_dst / ent_tok.
-    void group_verify(const Layer& L, const int32_t* slot_of, int T) {
-        if (!vgrp) CK(dmalloc((void**) &vgrp, 2048));
-        unsigned long long* o_ptr = (unsigned long long*) vgrp;
-        int32_t* o_start = (int32_t*) (o_ptr + 65);
-        int32_t* o_ng = o_start + 66;
-        int32_t* o_dst = o_ng + 2;
-        int32_t* o_tok = o_dst + 64;
-        group_old(L, slot_of, T, o_ptr, o_start, o_ng, o_dst, o_tok);
-        CK(cudaStreamSynchronize(st));
-        int nn = 0, no = 0;
-        CK(cudaMemcpy(&nn, n_groups, 4, cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(&no, o_ng, 4, cudaMemcpyDeviceToHost));
-        ++v_calls;
-        bool bad = nn != no;
-        if (!bad) {
-            std::vector<unsigned long long> a((size_t) nn + 1), b((size_t) nn + 1);
-            std::vector<int32_t> sa((size_t) nn + 1), sb((size_t) nn + 1), da(64), db(64), ta(64), tb(64);
-            CK(cudaMemcpy(a.data(), grp_ptr, (size_t) nn * 8, cudaMemcpyDeviceToHost));
-            CK(cudaMemcpy(b.data(), o_ptr, (size_t) nn * 8, cudaMemcpyDeviceToHost));
-            CK(cudaMemcpy(sa.data(), grp_start, ((size_t) nn + 1) * 4, cudaMemcpyDeviceToHost));
-            CK(cudaMemcpy(sb.data(), o_start, ((size_t) nn + 1) * 4, cudaMemcpyDeviceToHost));
-            const int tot = sa[(size_t) nn];
-            CK(cudaMemcpy(da.data(), ent_dst, (size_t) tot * 4, cudaMemcpyDeviceToHost));
-            CK(cudaMemcpy(db.data(), o_dst, (size_t) tot * 4, cudaMemcpyDeviceToHost));
-            CK(cudaMemcpy(ta.data(), ent_tok, (size_t) tot * 4, cudaMemcpyDeviceToHost));
-            CK(cudaMemcpy(tb.data(), o_tok, (size_t) tot * 4, cudaMemcpyDeviceToHost));
-            bad = std::memcmp(a.data(), b.data(), (size_t) nn * 8) != 0 ||
-                  std::memcmp(sa.data(), sb.data(), ((size_t) nn + 1) * 4) != 0 ||
-                  std::memcmp(da.data(), db.data(), (size_t) tot * 4) != 0 ||
-                  std::memcmp(ta.data(), tb.data(), (size_t) tot * 4) != 0;
-        }
-        if (bad) {
-            ++v_bad;
-            if (v_bad <= 20)
-                std::fprintf(stderr, "lamina-q36 VERIFY MISMATCH group (T %d, groups %d vs %d)\n", T, nn, no);
-        }
     }
     bool grouped_by_route = false;   // route_group already filled the group arrays of this layer
     /// The router's top-k and the grouping of the picks in one launch (T <= 8, 256 experts, 8 picks); the logits are in
@@ -1695,16 +1577,6 @@ struct Engine {
             q36k::k_route_group<false><<<1, dim3(32, 8), 0, st>>>(
                 logits_r, ids, ewts, T, ld, nullptr, L.blobs, L.stride, grp_ptr, grp_start, n_groups, ent_dst, ent_tok);
         grouped_by_route = true;
-        if (verify_k) {
-            // the old top-k into scratch, the ids / weights compared, then the old grouping of the new ids
-            float* vs = vscratch((size_t) 2 * T * Kp);
-            int32_t* vid = (int32_t*) vs;
-            float* vw = vs + (size_t) T * Kp;
-            K::native_router_topk(logits_r, vid, vw, 256, Kp, T, st);
-            verify_cmp("route ids", (const float*) ids, (const float*) vid, (size_t) T * Kp, " T " + std::to_string(T));
-            verify_cmp("route weights", ewts, vw, (size_t) T * Kp, " T " + std::to_string(T));
-            group_verify(L, slot_of, T);
-        }
         return true;
     }
     /// The routed entries of T rows grouped per expert (expert_groups.cuh: the rank or the serial form; with slot_of
@@ -1722,37 +1594,21 @@ struct Engine {
             else
                 K::group_rank<false><<<1, 64, 0, st>>>(ids, n_ent, Kp, nullptr, L.blobs, L.stride, grp_ptr, grp_start,
                                                        n_groups, ent_dst, ent_tok);
-            if (verify_k) group_verify(L, slot_of, T);
             return;
         }
         group_old(L, slot_of, T, grp_ptr, grp_start, n_groups, ent_dst, ent_tok);
     }
-    void* vgrp = nullptr;
-    float *vx_ = nullptr, *vh_ = nullptr;
     /// The MoE block's end (k_moe_out) for T rows.
     void moe_end(int T, const int32_t* prow, const float* shared, const float* sgate_in, const float* wn, float* hout,
                  int sgs = 1) {
         const int N = (int) m->g.n_embd, Kp = (int) m->top_k;
         const bool small = fast_k && T <= 8 && N <= 2048 && N % 256 == 0 && Kp <= 15;
-        if (small && verify_k) {
-            if (!vx_) {
-                CK(dmalloc((void**) &vx_, (size_t) 8 * 2048 * 4));
-                CK(dmalloc((void**) &vh_, (size_t) 8 * 2048 * 4));
-            }
-            CK(cudaMemcpyAsync(vx_, x, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, st));
-            k_moe_out<<<T, kThreads, 0, st>>>(vx_, eparts, prow, ewts, Kp, shared, sgate_in, sgs, wn, vh_, N, m->eps);
-        }
         if (small) {
             const bool mkq = wn != nullptr && hout == h;   // the next layer's input, quantized here
             q36k::k_moe_out_small<<<T, 1024, 0, st>>>(x, eparts, prow, ewts, Kp, shared, sgate_in, sgs, wn, hout, N,
                                                       m->eps, mkq ? (q36k::QB*) xq : nullptr);
             if (mkq) il_stale(xq);
             xq_ready = mkq;
-            if (verify_k) {
-                if (mkq) verify_q8("moe_out q8", hout, T, " T " + std::to_string(T));
-                verify_cmp("moe_out x", x, vx_, (size_t) T * N, " T " + std::to_string(T));
-                if (wn) verify_cmp("moe_out h", hout, vh_, (size_t) T * N, " T " + std::to_string(T));
-            }
             return;
         }
         xq_ready = false;
@@ -2098,8 +1954,8 @@ struct Engine {
         // routed experts (one token: the router and the shared expert's gate in one product, the gate its last row)
         const bool one = T == 1;
         // a decode batch of up to 8 rows takes the router and the shared expert's gate in one product too (rows of 257)
-        // when the fused router follows; the prompt chunks and the checks keep the separate products
-        const bool ext = one || (fast_k && std::getenv("LAMINA_Q36_NO_EXT") == nullptr && !verify_k && T <= kGemmT &&
+        // when the fused router follows; the prompt chunks keep the separate products
+        const bool ext = one || (fast_k && std::getenv("LAMINA_Q36_NO_EXT") == nullptr && T <= kGemmT &&
                                  g.n_expert == 256 && Kp == 8);
         if (ext) f32mm(L.router_ext, h, logits_r, N, (int) g.n_expert + 1, T);
         else f32mm(L.router, h, logits_r, N, (int) g.n_expert, T);
@@ -5251,11 +5107,6 @@ static int run_engine(int argc, char** argv, bool check_only) {
     struct Report {
         Engine& E;
         ~Report() {
-            if (E.verify_k)
-                std::fprintf(stderr, "lamina-q36 VERIFY: %lld comparisons, %lld mismatches\n", E.v_calls, E.v_bad);
-            if (E.verify_k)
-                for (const auto& kv : E.v_by)
-                    std::fprintf(stderr, "lamina-q36 VERIFY   %s: %lld mismatches\n", kv.first.c_str(), kv.second);
             if (!E.m->hybrid) return;
             const long long n = E.hy_cpu + E.hy_gpu;
             std::fprintf(stderr,

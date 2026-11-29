@@ -1,7 +1,7 @@
 // q36_kernels.cuh - decode kernels of the Qwen3.6 engine (q36_engine.cu), written to give the SAME BITS as the shared
 // kernels they replace (k_moe_out, k_add_rms, the serial grouping, native_quantize_q8_1) with
-// a layout that keeps more bytes in flight and fewer launches.  Every kernel here is checked bit for bit against the
-// old one on the real activations (LAMINA_Q36_VERIFY=1, --no-graph).
+// a layout that keeps more bytes in flight and fewer launches.  tests/kernels/q36k_parity.cu checks every kernel here
+// bit for bit against the old one.
 #pragma once
 
 #include "lamina/kernels/q8_1_finite.hpp"
