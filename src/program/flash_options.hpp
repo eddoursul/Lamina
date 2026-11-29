@@ -231,6 +231,35 @@ struct Options {
     float adapt_decay = 0.7f;   ///< --adapt-decay: the routing counts kept after each update (upstream's option)
 };
 
+/// What Flash-Next's start decides of the options (Options keeps them as the command line gave them): the GPUs found
+/// and the tiers kept with their cards and settings, the main GPU's cache, the prompt chunk fitted, the draft layer
+/// found, the prompt path's shares; the serve loop's feed and split.  Each starts as the option and takes every
+/// decision after the parse.
+struct Resolved {
+    explicit Resolved(const Options& o)
+        : no_prompt_offload(o.no_prompt_offload), tier_names(o.tier_names), tier_cards(o.tier_cards),
+          adapt_every(o.adapt_every), main_gpu(o.main_gpu), tier_gpus(o.tier_gpus), second_gpu(o.second_gpu),
+          ple_gguf(o.ple_gguf), pcie_frac(o.pcie_frac), prompt_tiers(o.prompt_tiers), mtp(o.mtp), tier_set(o.tier_set),
+          expert_cache(o.expert_cache), prefill_chunk(o.prefill_chunk), feed_max(o.feed_max),
+          prompt_split(o.prompt_split) {}
+    bool no_prompt_offload;
+    std::vector<std::string> tier_names;
+    std::vector<lamina::program::GpuCard> tier_cards;
+    int adapt_every;
+    int main_gpu;
+    std::vector<int> tier_gpus;
+    int second_gpu;
+    std::string ple_gguf;
+    double pcie_frac;
+    double prompt_tiers;
+    std::string mtp;
+    std::vector<Options::TierSet> tier_set;
+    int expert_cache;
+    int64_t prefill_chunk;
+    int64_t feed_max;
+    double prompt_split;
+};
+
 /// The tiers by their GPU: the first tier is the second GPU.
 inline constexpr const char* kTierName[lamina::core::kMaxGpuTiers] = {"second", "third", "fourth"};
 

@@ -93,7 +93,9 @@ using Clock = std::chrono::steady_clock;
 double tier_value(const std::vector<double>& v, size_t t) { return v.empty() ? 0.0 : v[std::min(t, v.size() - 1)]; }
 
 /// Whether tier `t` sleeps under its threshold (its card's sleep): a tier after the first, in a run whose experts move.
-bool tier_sleeps(const Options& o, size_t t) { return t > 0 && o.adapt_every > 0 && !o.deterministic_adapt; }
+bool tier_sleeps(const Options& o, const Resolved& rv, size_t t) {
+    return t > 0 && rv.adapt_every > 0 && !o.deterministic_adapt;
+}
 
 /// What a Flash-Next run sets in the process-wide variables of the code it shares with the process: the session's
 /// and the drafter's K/V (its format, whether it grows and from how many cells), the prompt path's buffers (the
@@ -186,13 +188,13 @@ int FlashEngine::start() {
 int FlashEngine::select_gpus() {
     // exact: a prompt's experts on the main GPU, whatever it holds (llama.cpp's MMQ kernels round them differently on
     // the second GPU, so a residency would show in the output)
-    if (o.expert_math == "exact") o.no_prompt_offload = true;
+    if (o.expert_math == "exact") rv.no_prompt_offload = true;
     // every routed expert on the CPU: no tier may bring one back to a GPU
-    if (o.disable_hit && (!o.tier_names.empty() || o.adapt_every > 0)) {
+    if (o.disable_hit && (!rv.tier_names.empty() || rv.adapt_every > 0)) {
         std::fprintf(stderr, "lamina: --disable-hit: no second GPU, no adaptive tier\n");
-        o.tier_names.clear();
-        o.tier_cards.clear();
-        o.adapt_every = 0;
+        rv.tier_names.clear();
+        rv.tier_cards.clear();
+        rv.adapt_every = 0;
     }
     // how this build's ggml rounds the Q5_K dot's mins: --expert-math exact's Q5_K kernels need it known (below)
     q5k_mins = lamina::kernels::cpu::ggml_q5_K_mins_rounding();
@@ -201,50 +203,50 @@ int FlashEngine::select_gpus() {
     std::string gpu_why;
     const char* const main_flag = o.cards.empty() ? "--main-gpu" : "--gpu";   // the flag that named it, for its words
     const char* const tier_flag = o.cards.empty() ? "--second-gpu" : "--gpu";
-    o.main_gpu = lamina::core::find_gpu(gpus, o.main_gpu_name, gpu_why);
-    if (o.main_gpu < 0 || cudaSetDevice(o.main_gpu) != cudaSuccess) {
+    rv.main_gpu = lamina::core::find_gpu(gpus, o.main_gpu_name, gpu_why);
+    if (rv.main_gpu < 0 || cudaSetDevice(rv.main_gpu) != cudaSuccess) {
         std::fprintf(stderr, "lamina: %s %s: %s\n", main_flag, o.main_gpu_name.c_str(),
-                     o.main_gpu < 0 ? gpu_why.c_str() : "cannot use it");
+                     rv.main_gpu < 0 ? gpu_why.c_str() : "cannot use it");
         return 2;
     }
-    if (const std::string no = lamina::core::gpu_unusable(o.main_gpu); !no.empty()) {
-        std::fprintf(stderr, "lamina: %s %s: GPU %d, %s: %s\n", main_flag, o.main_gpu_name.c_str(), o.main_gpu,
-                     gpus[(size_t) o.main_gpu].name.c_str(), no.c_str());
+    if (const std::string no = lamina::core::gpu_unusable(rv.main_gpu); !no.empty()) {
+        std::fprintf(stderr, "lamina: %s %s: GPU %d, %s: %s\n", main_flag, o.main_gpu_name.c_str(), rv.main_gpu,
+                     gpus[(size_t) rv.main_gpu].name.c_str(), no.c_str());
         return 2;
     }
     {
-        const lamina::core::GpuInfo& gi = gpus[(size_t) o.main_gpu];
-        std::fprintf(stderr, "lamina: main GPU %d, %s (%s, %s)\n", o.main_gpu, gi.name.c_str(), gi.bus_id.c_str(),
+        const lamina::core::GpuInfo& gi = gpus[(size_t) rv.main_gpu];
+        std::fprintf(stderr, "lamina: main GPU %d, %s (%s, %s)\n", rv.main_gpu, gi.name.c_str(), gi.bus_id.c_str(),
                      gi.uuid.c_str());
     }
     // the GPU tiers: the ones named, a name no visible GPU answers to (a card taken out, a failed driver) left out, or
     // with "auto" every other GPU, ordered by the probe below (and one this build's kernels do not run on left out
     // once its context is made)
     // (each tier's card goes with it: its settings stay its own whichever tiers are left out)
-    tier_auto = o.tier_names.size() == 1 && o.tier_names[0] == "auto";
+    tier_auto = rv.tier_names.size() == 1 && rv.tier_names[0] == "auto";
     std::vector<lamina::program::GpuCard> kept_cards;
     auto card_of = [&](size_t i) {
-        if (i < o.tier_cards.size()) return o.tier_cards[i];
+        if (i < rv.tier_cards.size()) return rv.tier_cards[i];
         lamina::program::GpuCard card;
-        card.name = o.tier_names[i];
+        card.name = rv.tier_names[i];
         return card;
     };
     for (const lamina::core::GpuInfo& gi : gpus)
-        if (tier_auto && gi.ordinal != o.main_gpu) {
-            o.tier_gpus.push_back(gi.ordinal);
+        if (tier_auto && gi.ordinal != rv.main_gpu) {
+            rv.tier_gpus.push_back(gi.ordinal);
             kept_cards.push_back(card_of(0));
         }
-    if (tier_auto && o.tier_gpus.empty()) std::fprintf(stderr, "lamina: %s auto: no other GPU\n", tier_flag);
-    for (size_t i = 0; i < o.tier_names.size() && !tier_auto; ++i) {
-        const int d = lamina::core::find_gpu(gpus, o.tier_names[i], gpu_why);
-        const bool twice = std::find(o.tier_gpus.begin(), o.tier_gpus.end(), d) != o.tier_gpus.end();
-        const bool full = (int) o.tier_gpus.size() == lamina::core::kMaxGpuTiers;
-        if (d < 0 || d == o.main_gpu || twice || full) {
-            const std::string why = d < 0             ? gpu_why
-                                    : d == o.main_gpu ? "it is the main GPU"
+    if (tier_auto && rv.tier_gpus.empty()) std::fprintf(stderr, "lamina: %s auto: no other GPU\n", tier_flag);
+    for (size_t i = 0; i < rv.tier_names.size() && !tier_auto; ++i) {
+        const int d = lamina::core::find_gpu(gpus, rv.tier_names[i], gpu_why);
+        const bool twice = std::find(rv.tier_gpus.begin(), rv.tier_gpus.end(), d) != rv.tier_gpus.end();
+        const bool full = (int) rv.tier_gpus.size() == lamina::core::kMaxGpuTiers;
+        if (d < 0 || d == rv.main_gpu || twice || full) {
+            const std::string why = d < 0              ? gpu_why
+                                    : d == rv.main_gpu ? "it is the main GPU"
                                     : twice ? "it is named twice"
                                             : "the tiers are at most " + std::to_string(lamina::core::kMaxGpuTiers);
-            std::fprintf(stderr, "lamina: %s %s left out: %s\n", tier_flag, o.tier_names[i].c_str(), why.c_str());
+            std::fprintf(stderr, "lamina: %s %s left out: %s\n", tier_flag, rv.tier_names[i].c_str(), why.c_str());
             if (card_of(i).has_vram_only()) {   // the experts it would hold have no other home
                 std::fprintf(stderr, "lamina: --gpu %s: its vram-only experts need that GPU\n",
                              lamina::program::gpu_card_text(card_of(i)).c_str());
@@ -252,26 +254,27 @@ int FlashEngine::select_gpus() {
             }
             continue;
         }
-        o.tier_gpus.push_back(d);
+        rv.tier_gpus.push_back(d);
         kept_cards.push_back(card_of(i));
     }
-    o.tier_cards = std::move(kept_cards);
+    rv.tier_cards = std::move(kept_cards);
     // --second-gpu-pin-gib: the vram-only experts of the tier that comes first once the unusable ones are left out
     // and auto's are ordered by their links (each tier's settings), unless its card gives its own
-    first_tier_pins =
-        o.tier_cards.empty() || o.tier_cards[0].has_vram_only() ? 0 : (uint64_t) (o.second_gpu_pin_gib * 1073741824.0);
-    o.second_gpu = o.tier_gpus.empty() ? -1 : o.tier_gpus[0];
-    if (!set_stack_limit(o.main_gpu, o.main_gpu)) {   // the second GPU's before its tier sizes itself
+    first_tier_pins = rv.tier_cards.empty() || rv.tier_cards[0].has_vram_only()
+                          ? 0
+                          : (uint64_t) (o.second_gpu_pin_gib * 1073741824.0);
+    rv.second_gpu = rv.tier_gpus.empty() ? -1 : rv.tier_gpus[0];
+    if (!set_stack_limit(rv.main_gpu, rv.main_gpu)) {   // the second GPU's before its tier sizes itself
         std::fprintf(stderr, "lamina: cannot set the CUDA stack limit\n");
         return 2;
     }
     // the GPU tiers' contexts, each made on a thread of its own beside the loads: a first CUDA call took ~2 s here (the
     // head split's or the tier's, whichever came first), there asked whether this build's kernels run on each.  Joined
     // before either, and on any return.
-    tier_unusable = std::vector<std::string>(o.tier_gpus.size());
-    for (size_t i = 0; i < o.tier_gpus.size(); ++i)
+    tier_unusable = std::vector<std::string>(rv.tier_gpus.size());
+    for (size_t i = 0; i < rv.tier_gpus.size(); ++i)
         second_ctx.t.emplace_back(
-            [dev = o.tier_gpus[i], &no = tier_unusable[i]] { no = lamina::core::gpu_unusable(dev); });
+            [dev = rv.tier_gpus[i], &no = tier_unusable[i]] { no = lamina::core::gpu_unusable(dev); });
     return 0;
 }
 
@@ -288,8 +291,8 @@ int FlashEngine::read_model() {
             std::fprintf(stderr, "lamina: --native: %s\n", e.what());
             return 2;
         }
-        if (o.ple_gguf.empty()) o.ple_gguf = lamina::kernels::ple_table_shard(native_shards);
-        if (o.ple_gguf.empty()) {
+        if (rv.ple_gguf.empty()) rv.ple_gguf = lamina::kernels::ple_table_shard(native_shards);
+        if (rv.ple_gguf.empty()) {
             std::fprintf(stderr, "lamina: no shard of the --native model holds per_layer_token_embd; "
                                  "name the file with --ple-gguf\n");
             return 2;
@@ -311,7 +314,7 @@ int FlashEngine::read_model() {
         std::fprintf(stderr, "lamina: positive --max-new and --max-context must fit the prompt and generation\n");
         return 2;
     }
-    if (o.expert_cache < -1 || o.pool_workers < 0) {
+    if (rv.expert_cache < -1 || o.pool_workers < 0) {
         std::fprintf(stderr, "lamina: invalid --expert-cache or --pool-workers\n");
         return 2;
     }
@@ -319,7 +322,7 @@ int FlashEngine::read_model() {
     {   // what the file must hold for this path, before anything is allocated or read (lamina check says the
         // same of it): its pack, its experts' and dense matrices' formats, its tables and the tensors the windows read
         lamina::core::FileCheckOptions fo;
-        fo.ple_gguf = o.ple_gguf;
+        fo.ple_gguf = rv.ple_gguf;
         fo.hc_q8 = o.hc_q8;
         fo.expert_exact = o.expert_math == "exact";
         if (const std::string e = lamina::core::flash_file_problem(native_shards, fo); !e.empty()) {
@@ -384,13 +387,13 @@ int FlashEngine::read_model() {
         }
     }
     // the PCIe share of the missed experts (the paper, finding on PCIe)
-    if (o.pcie_frac < 0.0) o.pcie_frac = 0.55;
+    if (rv.pcie_frac < 0.0) rv.pcie_frac = 0.55;
 #if LAMINA_X86
     if (!lamina::kernels::cpu::cpu_avx512_ok())
         std::fprintf(stderr, "lamina: this CPU has no AVX-512: the expert kernels run on AVX2\n");
 #endif
     {
-        if (o.spec < 2 || (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
+        if (o.spec < 2 || (rv.prefill_chunk <= 0 && o.tokens.size() > 1)) {
             std::fprintf(stderr, "lamina: the engine needs --spec T (T >= 2) and --prefill CHUNK\n");
             return 2;
         }
@@ -484,7 +487,7 @@ int FlashEngine::read_model() {
         mrope_host.resize((size_t) cells * 3);
         for (int64_t c = 0; c < cells; ++c)
             mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
-        if (!mrope.add(o.main_gpu, mrope_host)) {
+        if (!mrope.add(rv.main_gpu, mrope_host)) {
             std::fprintf(stderr, "lamina: cannot allocate the image position table\n");
             return 1;
         }
@@ -507,7 +510,7 @@ int FlashEngine::make_session() {
     {
         const char* ev = std::getenv("LAMINA_KV_GROW");
         const bool asked = !o.no_kv_grow && (ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow);
-        kv_elastic = asked && o.serve && !o.expert_profile.empty() && o.expert_cache != 0 && !o.disable_hit &&
+        kv_elastic = asked && o.serve && !o.expert_profile.empty() && rv.expert_cache != 0 && !o.disable_hit &&
                      lamina::core::vmm_available();
         if (asked && !kv_elastic)
             std::fprintf(stderr, "lamina: --kv-grow is off here: it needs --serve, --expert-profile, an expert "
@@ -625,7 +628,7 @@ int FlashEngine::open_ple() {
         pio.mode = o.ple_io == "mmap"  ? lamina::kernels::PleIo::Mmap
                    : o.ple_io == "ram" ? lamina::kernels::PleIo::Ram
                                        : lamina::kernels::PleIo::Direct;
-        if (!ple_table.open(o.ple_gguf, err, pio)) {
+        if (!ple_table.open(rv.ple_gguf, err, pio)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
@@ -666,7 +669,7 @@ int FlashEngine::open_ple() {
             return 1;
         }
         std::fprintf(stderr, "lamina: PLE on, table %llu rows of %s\n", (unsigned long long) ple_table.rows(),
-                     o.ple_gguf.c_str());
+                     rv.ple_gguf.c_str());
     }
     return 0;
 }
@@ -689,11 +692,11 @@ int FlashEngine::place_experts() {
     {
         std::string why;
         if (o.vram_pin_auto) pin_auto = -1;
-        if (first_tier_pins > 0 && o.no_prompt_offload)
+        if (first_tier_pins > 0 && rv.no_prompt_offload)
             why = "--second-gpu-pin-gib: the first tier's vram-only experts need the prompt path's share there (not "
                   "--no-prompt-offload, nor --expert-math exact)";
-        for (size_t t = 0; t < o.tier_cards.size() && why.empty(); ++t) {
-            const lamina::program::GpuCard& c = o.tier_cards[t];
+        for (size_t t = 0; t < rv.tier_cards.size() && why.empty(); ++t) {
+            const lamina::program::GpuCard& c = rv.tier_cards[t];
             if (!c.has_vram_only()) continue;
             pinning = true;
             const std::string card = "--gpu " + lamina::program::gpu_card_text(c) + ": ";
@@ -701,18 +704,18 @@ int FlashEngine::place_experts() {
             if (c.vram_only_auto && pin_auto != -2) why = "vram-only=auto on one card only";
             else if (t >= 2)
                 why = card + "vram-only on the fourth GPU: it computes no prompts, so they would have no home";
-            else if (o.no_prompt_offload)
+            else if (rv.no_prompt_offload)
                 why = card + "a tier's vram-only experts need the prompt path's share there "
                              "(not --no-prompt-offload, nor --expert-math exact)";
-            else if (sleep_us > 0 && tier_sleeps(o, t))
+            else if (sleep_us > 0 && tier_sleeps(o, rv, t))
                 why = card + "a card with vram-only experts does not sleep (they have no other home)";
-            else if (t == 1 && o.prompt_split > 0 && o.prompt_split2 > o.prompt_split)
+            else if (t == 1 && rv.prompt_split > 0 && o.prompt_split2 > rv.prompt_split)
                 why = card + "--prompt-split L,M runs the third GPU's own layers there: its vram-only experts of the "
                              "other layers would have no home in prompts";
             if (c.vram_only_auto) pin_auto = (int) t;
             // its pins are its own to compute in prompts (auto's, once it knows it pins any)
-            if (t == 1 && why.empty() && o.prompt_tiers < 2 && !c.vram_only_auto) {
-                o.prompt_tiers = 2;
+            if (t == 1 && why.empty() && rv.prompt_tiers < 2 && !c.vram_only_auto) {
+                rv.prompt_tiers = 2;
                 std::fprintf(stderr,
                              "lamina: --gpu %s: its vram-only experts are its own to compute in prompts too: "
                              "--prompt-tiers 2\n",
@@ -734,7 +737,7 @@ int FlashEngine::place_experts() {
     // the PLE table (read in after them).  False when they cannot fit, said; a warning when they leave little.
     if (o.ple_io == "ram") {
         try {
-            const lamina::GgufFile f(o.ple_gguf);
+            const lamina::GgufFile f(rv.ple_gguf);
             if (const lamina::TensorInfo* t = f.find("per_layer_token_embd.weight"))
                 ple_ram = lamina::tensor_payload_bytes(*t);
         } catch (const std::exception&) {   // the table's open has said what is wrong with the file
@@ -745,7 +748,7 @@ int FlashEngine::place_experts() {
     if (pin_auto != -2) {
         const lamina::kernels::cpu::ExpertLayout& lay = xlay;
         uint64_t named = (uint64_t) (o.vram_pin_gib * 1073741824.0) + first_tier_pins;
-        for (const lamina::program::GpuCard& c : o.tier_cards) named += c.vram_only.value_or(0);
+        for (const lamina::program::GpuCard& c : rv.tier_cards) named += c.vram_only.value_or(0);
         const uint64_t in_ram = lay.total > named ? lay.total - named : 0;
         const uint64_t room = lamina::platform::ram_fit(0).room();
         if (in_ram + ple_ram <= room) {
@@ -753,15 +756,15 @@ int FlashEngine::place_experts() {
                          (double) in_ram / 1073741824.0, ple_ram > 0 ? " and the PLE table" : "");
             pin_auto = -2;
             bool named_pins = o.vram_pin_gib > 0 || first_tier_pins > 0;
-            for (const lamina::program::GpuCard& c : o.tier_cards)
+            for (const lamina::program::GpuCard& c : rv.tier_cards)
                 named_pins = named_pins || c.vram_only.value_or(0) > 0;
             pinning = named_pins;
-        } else if (pin_auto == 1 && o.prompt_tiers < 2) {
-            o.prompt_tiers = 2;
+        } else if (pin_auto == 1 && rv.prompt_tiers < 2) {
+            rv.prompt_tiers = 2;
             std::fprintf(stderr,
                          "lamina: --gpu %s: its vram-only experts are its own to compute in prompts too: "
                          "--prompt-tiers 2\n",
-                         lamina::program::gpu_card_text(o.tier_cards[1]).c_str());
+                         lamina::program::gpu_card_text(rv.tier_cards[1]).c_str());
         }
     }
     if (!pinning && !load_experts()) return 1;
@@ -771,22 +774,22 @@ int FlashEngine::place_experts() {
 // the MTP draft layer
 int FlashEngine::load_drafter() {
     // The MTP draft layer, loaded before the VRAM expert tier is sized from what is left.
-    if (!o.mtp.empty()) {
+    if (!rv.mtp.empty()) {
         if (o.spec < 2) {
             std::fprintf(stderr, "lamina: %s is ignored without --spec T (T >= 2)\n", o.mtp_flag.c_str());
-            o.mtp.clear();
+            rv.mtp.clear();
         }
         // a file that is not there, or another model's drafter: said as that
-        if (!o.mtp.empty())
+        if (!rv.mtp.empty())
             if (const std::string e =
-                    lamina::drafter_mismatch(o.mtp_flag, o.mtp, lamina::DrafterKind::DraftLayer, "Qwen3.8-Flash-Next",
+                    lamina::drafter_mismatch(o.mtp_flag, rv.mtp, lamina::DrafterKind::DraftLayer, "Qwen3.8-Flash-Next",
                                              (std::string("its draft layer, ") + kDraftLayerFile).c_str());
                 !e.empty()) {
                 std::fprintf(stderr, "lamina: %s\n", e.c_str());
                 return 1;
             }
-        if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
-        if (!o.mtp.empty() && !mtp.load(o.mtp, g, ss, o.max_window(), err, o.mtp_window)) {
+        if (!rv.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
+        if (!rv.mtp.empty() && !mtp.load(rv.mtp, g, ss, o.max_window(), err, o.mtp_window)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
@@ -805,52 +808,52 @@ int FlashEngine::load_drafter() {
 // the GPU tiers' probe: the ones that run, auto's order, each card's settings
 int FlashEngine::probe_tiers() {
     // a GPU tier this build's kernels do not run on is left out
-    if (!o.tier_gpus.empty()) {
+    if (!rv.tier_gpus.empty()) {
         second_ctx.join();
         std::vector<int> usable;
         std::vector<lamina::program::GpuCard> usable_cards;
-        for (size_t i = 0; i < o.tier_gpus.size(); ++i) {
-            const int d = o.tier_gpus[i];
+        for (size_t i = 0; i < rv.tier_gpus.size(); ++i) {
+            const int d = rv.tier_gpus[i];
             if (tier_unusable[i].empty()) {
                 usable.push_back(d);
-                usable_cards.push_back(o.tier_cards[i]);
+                usable_cards.push_back(rv.tier_cards[i]);
                 continue;
             }
             std::fprintf(stderr, "lamina: GPU %d, %s, left out: %s\n", d, gpus[(size_t) d].name.c_str(),
                          tier_unusable[i].c_str());
-            if (o.tier_cards[i].has_vram_only()) {
+            if (rv.tier_cards[i].has_vram_only()) {
                 std::fprintf(stderr, "lamina: --gpu %s: its vram-only experts need that GPU\n",
-                             lamina::program::gpu_card_text(o.tier_cards[i]).c_str());
+                             lamina::program::gpu_card_text(rv.tier_cards[i]).c_str());
                 return 2;
             }
         }
-        o.tier_gpus = usable;
-        o.tier_cards = usable_cards;
-        o.second_gpu = usable.empty() ? -1 : usable[0];
+        rv.tier_gpus = usable;
+        rv.tier_cards = usable_cards;
+        rv.second_gpu = usable.empty() ? -1 : usable[0];
     }
-    if (o.second_gpu_pin_gib > 0 && o.tier_cards.empty()) {
+    if (o.second_gpu_pin_gib > 0 && rv.tier_cards.empty()) {
         std::fprintf(stderr, "lamina: --second-gpu-pin-gib needs a GPU tier, and none is left\n");
         return 2;
     }
     // The GPU tiers' links measured, and whether the desktop uses each, while no load reads the RAM: "auto" puts the
     // fastest first (host-to-device rate x multiprocessors) and keeps the first kMaxGpuTiers; a reserve or a prefetch
     // budget not given comes from them.
-    if (!o.tier_gpus.empty()) {
+    if (!rv.tier_gpus.empty()) {
         second_ctx.join();
         const auto p0 = std::chrono::steady_clock::now();
-        const std::vector<lamina::core::GpuProbe> probe = lamina::core::probe_gpus(o.tier_gpus, o.main_gpu);
+        const std::vector<lamina::core::GpuProbe> probe = lamina::core::probe_gpus(rv.tier_gpus, rv.main_gpu);
         std::fprintf(stderr, "lamina: the GPU tiers' links probed in %.2f s\n",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - p0).count());
         std::vector<size_t> order;
         for (size_t i = 0; i < probe.size(); ++i) order.push_back(i);
-        auto score = [&](size_t i) { return probe[i].h2d_gbps * gpus[(size_t) o.tier_gpus[i]].sms; };
+        auto score = [&](size_t i) { return probe[i].h2d_gbps * gpus[(size_t) rv.tier_gpus[i]].sms; };
         if (tier_auto)
             std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return score(a) > score(b); });
         std::vector<int> devs;
         std::vector<lamina::program::GpuCard> dev_cards;
         std::vector<double> reserve, prefetch;   // the probe's, for a tier whose card and the lists give none
         for (const size_t i : order) {
-            const int d = o.tier_gpus[i];
+            const int d = rv.tier_gpus[i];
             if ((int) devs.size() == lamina::core::kMaxGpuTiers) {   // "auto" past the third: its context goes
                 std::fprintf(stderr, "lamina: GPU %d, %s, left out: the tiers are at most %d\n", d,
                              gpus[(size_t) d].name.c_str(), lamina::core::kMaxGpuTiers);
@@ -858,20 +861,20 @@ int FlashEngine::probe_tiers() {
                 continue;
             }
             devs.push_back(d);
-            dev_cards.push_back(o.tier_cards[i]);
+            dev_cards.push_back(rv.tier_cards[i]);
             reserve.push_back(probe[i].display ? 2048.0 : 512.0);
             prefetch.push_back(probe[i].h2d_gbps >= 20.0 ? 12.0 : 0.0);
         }
-        cudaSetDevice(o.main_gpu);
-        o.tier_gpus = devs;
-        o.tier_cards = dev_cards;
-        o.second_gpu = devs[0];
+        cudaSetDevice(rv.main_gpu);
+        rv.tier_gpus = devs;
+        rv.tier_cards = dev_cards;
+        rv.second_gpu = devs[0];
         // each tier's settings: its card's, else the per-tier list's (its last value for the tiers past it), else the
         // probe's
-        o.tier_set.assign(devs.size(), Options::TierSet{});
+        rv.tier_set.assign(devs.size(), Options::TierSet{});
         for (size_t t = 0; t < devs.size(); ++t) {
-            const lamina::program::GpuCard& c = o.tier_cards[t];
-            Options::TierSet& s = o.tier_set[t];
+            const lamina::program::GpuCard& c = rv.tier_cards[t];
+            Options::TierSet& s = rv.tier_set[t];
             s.gib = c.cache_auto    ? 0.0
                     : c.cache_bytes ? (double) *c.cache_bytes / 1073741824.0
                                     : tier_value(o.second_gpu_gib, t);
@@ -898,7 +901,7 @@ int FlashEngine::probe_tiers() {
                          !pr.display_known ? "its use unknown"
                          : pr.display      ? "a desktop"
                                            : "headless",
-                         o.tier_set[t].reserve_mib, o.tier_set[t].prefetch_mb);
+                         rv.tier_set[t].reserve_mib, rv.tier_set[t].prefetch_mb);
         }
     }
     return 0;
@@ -909,7 +912,7 @@ int FlashEngine::make_host() {
     if (!pinning) start_ple_ram();
     // where the host loop and the pool's workers run, moved off the processors that take interrupts as generation
     // goes (drive_window); with a second GPU, whose work raises most of them, the first core starts free
-    placement.emplace(/*spare_first=*/o.second_gpu >= 0);
+    placement.emplace(/*spare_first=*/rv.second_gpu >= 0);
     pool.emplace(o.pool_workers, /*pin=*/true, /*host_works=*/true, placement->workers());
     host_pin.emplace(placement->host());
     std::fprintf(stderr, "lamina: session is up; locating the head\n");
@@ -929,14 +932,14 @@ int FlashEngine::make_host() {
                      (unsigned long long) native_head.weight_bytes());
         // the head's last rows on the second GPU (split_head.hpp): each GPU streams its part after the last layer.
         // The drafter gathers its draft head's rows first; without one it needs the whole head here.
-        if (o.second_gpu >= 0 && o.head_split > 0.0 && o.head_split < 1.0 && o.spec >= 2) {
+        if (rv.second_gpu >= 0 && o.head_split > 0.0 && o.head_split < 1.0 && o.spec >= 2) {
             second_ctx.join();
             const int64_t split = (int64_t) ((1.0 - o.head_split) * (double) n_vocab) / 256 * 256;
             auto sh = std::make_unique<lamina::core::SplitHead>();
             std::string e2;
             const bool ok =
-                (o.mtp.empty() || mtp.bind_head(&native_head, e2)) && (o.mtp.empty() || mtp.has_draft_head()) &&
-                sh->init(o.second_gpu, o.main_gpu, head_shards, g.n_embd, n_vocab, split, o.max_window(), e2) &&
+                (rv.mtp.empty() || mtp.bind_head(&native_head, e2)) && (rv.mtp.empty() || mtp.has_draft_head()) &&
+                sh->init(rv.second_gpu, rv.main_gpu, head_shards, g.n_embd, n_vocab, split, o.max_window(), e2) &&
                 native_head.keep_rows(split, e2);
             if (ok) {
                 std::fprintf(stderr,
@@ -962,7 +965,7 @@ int FlashEngine::size_cache() {
     mem_mark("the weights, the session, the drafter and the head");
     if (o.expert_cache_bytes > 0)   // the main GPU's cache=SIZE: slots of the
                                     // largest blob, each sized for its pair below
-        o.expert_cache = (int) std::max<uint64_t>(1, o.expert_cache_bytes / xlay.max_blob);
+        rv.expert_cache = (int) std::max<uint64_t>(1, o.expert_cache_bytes / xlay.max_blob);
     if (!o.expert_profile.empty()) {
         int64_t pslots = 0;
         if (!lamina::core::read_expert_profile(o.expert_profile, g.n_layers, g.n_expert, profile, pslots, err)) {
@@ -972,12 +975,12 @@ int FlashEngine::size_cache() {
         // The profile knows how many slots it was built for.  `--expert-cache 0` means "take the profile's";
         // an explicit smaller number is allowed and simply truncates the ranked list, which is the right
         // behaviour for asking "what would 2,000 slots give" without rebuilding the file.
-        if (o.expert_cache == 0) o.expert_cache = (int) pslots;
+        if (rv.expert_cache == 0) rv.expert_cache = (int) pslots;
         std::fprintf(stderr, "lamina: profile %s: %zu ranked pairs, built for %lld slots\n", o.expert_profile.c_str(),
                      profile.size(), (long long) pslots);
     }
-    const bool auto_cache = o.expert_cache < 0;
-    if (o.expert_cache < 0) {
+    const bool auto_cache = rv.expert_cache < 0;
+    if (rv.expert_cache < 0) {
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
         // The batched prompt path's chunk buffers are allocated later, so they are reserved here -
@@ -985,29 +988,29 @@ int FlashEngine::size_cache() {
         // (with borrowing - the default with a profile - the prompt path lends cache slots instead)
         const bool borrow = !o.no_prefill_borrow && !o.expert_profile.empty();
         const int64_t prefill_mib =
-            (o.prefill_chunk > 0 && !borrow)
-                ? (int64_t) (lamina::prefill::Prefill::bytes_needed(g, xlay, ss, o.prefill_chunk,
-                                                                    o.second_gpu >= 0 && !o.no_prompt_offload) >>
+            (rv.prefill_chunk > 0 && !borrow)
+                ? (int64_t) (lamina::prefill::Prefill::bytes_needed(g, xlay, ss, rv.prefill_chunk,
+                                                                    rv.second_gpu >= 0 && !rv.no_prompt_offload) >>
                              20)
                 : 0;
         const int64_t reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;
         int64_t slots = ((int64_t) free_b - reserve) / (int64_t) xlay.max_blob;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
-        o.expert_cache = (int) std::max<int64_t>(slots, 0);
+        rv.expert_cache = (int) std::max<int64_t>(slots, 0);
         std::fprintf(stderr, "lamina: expert cache auto: %.2f GiB free, %d MiB reserved -> %d slots\n",
-                     (double) free_b / 1073741824.0, o.vram_reserve_mib, o.expert_cache);
-        if (o.expert_cache == 0)   // the verify window cannot run without it (#174)
+                     (double) free_b / 1073741824.0, o.vram_reserve_mib, rv.expert_cache);
+        if (rv.expert_cache == 0)   // the verify window cannot run without it (#174)
             std::fprintf(stderr, "lamina: no VRAM is left for the expert cache: lower --max-context or close "
                                  "other programs that use the GPU\n");
     }
     // a native pack's blobs differ per layer, so with a profile its slots are sized per pair: the
     // same VRAM holds ~30% more IQ3_XXS experts than slots of the largest blob would
     std::vector<int64_t> sized_slots;
-    if (o.expert_cache > 0 && !profile.empty()) {
+    if (rv.expert_cache > 0 && !profile.empty()) {
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
         const auto& lay = xlay;
-        const uint64_t budget = (uint64_t) o.expert_cache * lay.max_blob;   // what the uniform sizing granted
+        const uint64_t budget = (uint64_t) rv.expert_cache * lay.max_blob;   // what the uniform sizing granted
         uint64_t used = 0;
         size_t free_room =
             free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
@@ -1018,9 +1021,9 @@ int FlashEngine::size_cache() {
             used += b;
             sized_slots.push_back((int64_t) lay.blob_bytes(pr.first));
         }
-        o.expert_cache = (int) sized_slots.size();
+        rv.expert_cache = (int) sized_slots.size();
     }
-    if (o.expert_cache > 0) {
+    if (rv.expert_cache > 0) {
         // With `--expert-cache auto` the reserve must still be free once the slots are WRITTEN: under WDDM an
         // allocation is not resident until it is touched, and the free figure read before it can be ~1 GB too
         // high.  A cache sized from it filled the card to 0 MiB, the driver then paged, and a request that needed a
@@ -1032,7 +1035,7 @@ int FlashEngine::size_cache() {
         for (int attempt = 0;; ++attempt) {
             const bool ok =
                 sized_slots.empty()
-                    ? xcache.open(o.expert_cache, g.n_layers, g.n_expert, (int64_t) xlay.max_blob, err, kv_elastic)
+                    ? xcache.open(rv.expert_cache, g.n_layers, g.n_expert, (int64_t) xlay.max_blob, err, kv_elastic)
                     : xcache.open_sized(sized_slots, g.n_layers, g.n_expert, err, kv_elastic);
             if (!ok) {
                 std::fprintf(stderr, "lamina: %s\n", err.c_str());
@@ -1057,7 +1060,7 @@ int FlashEngine::size_cache() {
                          (long long) (free_b >> 20), o.vram_reserve_mib);
             xcache.close();
             if (keep_bytes <= 0) {
-                o.expert_cache = 0;
+                rv.expert_cache = 0;
                 sized_slots.clear();
                 break;
             }
@@ -1068,18 +1071,18 @@ int FlashEngine::size_cache() {
                        used + lamina::core::ExpertCache::slot_stride(sized_slots[keep]) <= keep_bytes)
                     used += lamina::core::ExpertCache::slot_stride(sized_slots[keep++]);
                 sized_slots.resize(keep);
-                o.expert_cache = (int) keep;
+                rv.expert_cache = (int) keep;
             } else {
-                o.expert_cache = (int) (keep_bytes / (int64_t) xlay.max_blob);
+                rv.expert_cache = (int) (keep_bytes / (int64_t) xlay.max_blob);
             }
-            if (o.expert_cache <= 0) {
-                o.expert_cache = 0;
+            if (rv.expert_cache <= 0) {
+                rv.expert_cache = 0;
                 sized_slots.clear();
                 break;
             }
         }
     }
-    if (o.expert_cache > 0) {
+    if (rv.expert_cache > 0) {
         std::fprintf(stderr, "lamina: expert cache %lld slots, %.2f GiB of VRAM; policy is\n",
                      (long long) xcache.slots(), xcache.gib());
         mem_mark("opening the expert cache");
@@ -1108,7 +1111,7 @@ int FlashEngine::fill_cache() {
     if (pinning) {
         const auto& lay = xlay;
         const size_t n_main = (size_t) std::min<int64_t>((int64_t) profile.size(), xcache.slots());
-        tier_pins.assign(o.tier_gpus.size(), {});
+        tier_pins.assign(rv.tier_gpus.size(), {});
         vram_only.assign((size_t) (g.n_layers * g.n_expert), 0);
         auto stride = [&](int64_t l) {
             return (uint64_t) lamina::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(l));
@@ -1116,7 +1119,7 @@ int FlashEngine::fill_cache() {
         // the RAM a pin saves: the main GPU's of the layers --prompt-split's later stages run stay in the arena too
         // (load_experts), a tier's leave it
         auto saves = [&](uint8_t code, int64_t l) -> uint64_t {
-            return code == 1 && o.prompt_split > 0 && l >= (int64_t) o.prompt_split ? 0 : lay.blob_bytes(l);
+            return code == 1 && rv.prompt_split > 0 && l >= (int64_t) rv.prompt_split ? 0 : lay.blob_bytes(l);
         };
         // into `out`: the profile's entries from `from` on, up to `budget` bytes of slots, or until `want` bytes of RAM
         // are saved (0: no such goal), past those pinned already and those of layers from `below` on
@@ -1141,45 +1144,45 @@ int FlashEngine::fill_cache() {
         };
         // where each tier's experts begin in the profile: after the main GPU's cache and the tiers' before it, each
         // tier's cache estimated from its VRAM now (its card's size, else what is free less its reserve)
-        std::vector<size_t> tier_from(o.tier_gpus.size(), n_main);
-        std::vector<uint64_t> tier_room(o.tier_gpus.size(), 0);
-        for (size_t t = 0; t < o.tier_gpus.size(); ++t) {
+        std::vector<size_t> tier_from(rv.tier_gpus.size(), n_main);
+        std::vector<uint64_t> tier_room(rv.tier_gpus.size(), 0);
+        for (size_t t = 0; t < rv.tier_gpus.size(); ++t) {
             size_t free_b = 0, total_b = 0;
-            cudaSetDevice(o.tier_gpus[t]);
+            cudaSetDevice(rv.tier_gpus[t]);
             cudaMemGetInfo(&free_b, &total_b);
-            const uint64_t reserve = (uint64_t) (o.tier_set[t].reserve_mib * 1048576.0);
-            tier_room[t] = o.tier_set[t].gib > 0 ? (uint64_t) (o.tier_set[t].gib * 1073741824.0)
-                                                 : (free_b > reserve ? (uint64_t) free_b - reserve : 0);
-            if (t + 1 == o.tier_gpus.size()) break;
+            const uint64_t reserve = (uint64_t) (rv.tier_set[t].reserve_mib * 1048576.0);
+            tier_room[t] = rv.tier_set[t].gib > 0 ? (uint64_t) (rv.tier_set[t].gib * 1073741824.0)
+                                                  : (free_b > reserve ? (uint64_t) free_b - reserve : 0);
+            if (t + 1 == rv.tier_gpus.size()) break;
             uint64_t used = 0;
             size_t i = tier_from[t];
             for (; i < profile.size() && used + stride(profile[i].first) <= tier_room[t]; ++i)
                 used += stride(profile[i].first);
             tier_from[t + 1] = i;
         }
-        cudaSetDevice(o.main_gpu);
+        cudaSetDevice(rv.main_gpu);
         // with --prompt-split the third GPU takes the layers before the split: the later stages stream theirs
-        const int64_t third_below = o.prompt_split > 0 ? (int64_t) o.prompt_split : g.n_layers;
+        const int64_t third_below = rv.prompt_split > 0 ? (int64_t) rv.prompt_split : g.n_layers;
         auto below_of = [&](size_t t) { return t == 1 ? third_below : g.n_layers; };
         Took main_took, tier_took[lamina::core::kMaxGpuTiers];
         if (pin_auto != -1)
             main_took = take(0, n_main, (uint64_t) (o.vram_pin_gib * 1073741824.0), 0, 1, g.n_layers, pin1);
-        for (size_t t = 0; t < o.tier_gpus.size(); ++t)
-            if (o.tier_set[t].vram_only > 0)
-                tier_took[t] = take(tier_from[t], profile.size(), o.tier_set[t].vram_only, 0, (uint8_t) (2 + t),
+        for (size_t t = 0; t < rv.tier_gpus.size(); ++t)
+            if (rv.tier_set[t].vram_only > 0)
+                tier_took[t] = take(tier_from[t], profile.size(), rv.tier_set[t].vram_only, 0, (uint8_t) (2 + t),
                                     below_of(t), tier_pins[t]);
         // vram-only=auto: what keeps the arena, beside the PLE table in RAM, within the RAM's room (and its spare)
         if (pin_auto != -2) {
             uint64_t saved = main_took.saved;
-            for (size_t t = 0; t < o.tier_gpus.size(); ++t) saved += tier_took[t].saved;
+            for (size_t t = 0; t < rv.tier_gpus.size(); ++t) saved += tier_took[t].saved;
             const uint64_t in_ram = lay.total - std::min(lay.total, saved);
             const uint64_t room = lamina::platform::ram_fit(0).room();
             const uint64_t margin = 256ull << 20;   // the RAM's availability as it moves until the arena takes it
             const uint64_t need =
                 room == UINT64_MAX || in_ram + ple_ram + margin <= room ? 0 : in_ram + ple_ram + margin - room;
             size_t at = 0;   // the auto card, tier `at` (pin_auto >= 0)
-            for (size_t t = 0; t < o.tier_set.size(); ++t)
-                if (o.tier_set[t].vram_only_auto) at = t;
+            for (size_t t = 0; t < rv.tier_set.size(); ++t)
+                if (rv.tier_set[t].vram_only_auto) at = t;
             const Took got = need == 0 ? Took{}
                              : pin_auto == -1
                                  ? (main_took = take(0, n_main, UINT64_MAX, need, 1, g.n_layers, pin1))
@@ -1209,7 +1212,7 @@ int FlashEngine::fill_cache() {
             line += b;
         };
         put("the main GPU", pin1.size(), main_took);
-        for (size_t t = 0; t < o.tier_gpus.size(); ++t)
+        for (size_t t = 0; t < rv.tier_gpus.size(); ++t)
             put((std::string("the ") + kTierName[t] + " GPU").c_str(), tier_pins[t].size(), tier_took[t]);
         std::fprintf(stderr,
                      "lamina: experts only in VRAM: %s; the RAM holds the others (the main GPU's cache holds "
@@ -1237,11 +1240,11 @@ int FlashEngine::fill_cache() {
             }
             ++prefilled;
         }
-        if (!fill_from_model(xcache, o.main_gpu, from_model, err)) {
+        if (!fill_from_model(xcache, rv.main_gpu, from_model, err)) {
             std::fprintf(stderr, "lamina: the VRAM-only experts: %s\n", err.c_str());
             return 1;
         }
-        cudaSetDevice(o.main_gpu);
+        cudaSetDevice(rv.main_gpu);
         // the pinned experts are the cache's lowest slots, in order (the rest of the engine keeps away from them)
         for (size_t k = 0; k < pin1.size(); ++k)
             if (xcache.slot_of(pin1[k].first, pin1[k].second) != (int32_t) k) {
@@ -1309,7 +1312,7 @@ int FlashEngine::make_drive() {
 int FlashEngine::upload_residency() {
     // with a profile-filled cache the residency is static: the verify windows decide the hits on the device from
     // this table
-    const bool graph_hits = o.expert_cache > 0 && !profile.empty();
+    const bool graph_hits = rv.expert_cache > 0 && !profile.empty();
     if (pinning && !graph_hits) {   // the residency table is their only path (checked with the options above)
         std::fprintf(stderr, "lamina: vram-only: the experts only in VRAM need the GPU hit path\n");
         return 2;
@@ -1343,9 +1346,9 @@ int FlashEngine::upload_residency() {
     }
     // the VRAM tier follows the conversation in both decode loops (--serve and the speculative loop):
     // moves every --adapt-every rounds on the adapt thread, admitted once their copies have landed
-    adaptive = !host_res.empty() && o.adapt_every > 0 && o.adapt_swaps > 0;
-    if (adaptive && !tier.init(xcache, *srcp, host_res, g.n_layers, g.n_expert, o.adapt_swaps, err, o.main_gpu,
-                               o.main_gpu, o.deterministic_adapt)) {
+    adaptive = !host_res.empty() && rv.adapt_every > 0 && o.adapt_swaps > 0;
+    if (adaptive && !tier.init(xcache, *srcp, host_res, g.n_layers, g.n_expert, o.adapt_swaps, err, rv.main_gpu,
+                               rv.main_gpu, o.deterministic_adapt)) {
         std::fprintf(stderr, "lamina: %s\n", err.c_str());
         return 1;
     }
@@ -1362,7 +1365,7 @@ int FlashEngine::make_tiers() {
     // the vram-only experts of each tier that works, by its place among them (their lowest slots, frozen)
     // the first (the "second GPU"): the prompt path's share, the head's rows, --prompt-split's second stage
     second_ctx.join();
-    if (!o.tier_gpus.empty() && (host_res.empty() || o.spec < 2)) {
+    if (!rv.tier_gpus.empty() && (host_res.empty() || o.spec < 2)) {
         std::fprintf(stderr, "lamina: the GPU tiers need --expert-profile and --spec\n");
         return 2;
     }
@@ -1370,16 +1373,16 @@ int FlashEngine::make_tiers() {
         const auto& lay = xlay;
         uint64_t min_blob = lay.max_blob;   // prefetch slots for the most of the smallest experts a budget holds
         for (int64_t l = 0; l < g.n_layers; ++l) min_blob = std::min<uint64_t>(min_blob, lay.blob_bytes(l));
-        const int main_dev = o.main_gpu;
-        for (size_t ti = 0; ti < o.tier_gpus.size(); ++ti) {
-            const int dev = o.tier_gpus[ti];
+        const int main_dev = rv.main_gpu;
+        for (size_t ti = 0; ti < rv.tier_gpus.size(); ++ti) {
+            const int dev = rv.tier_gpus[ti];
             const int t = n_tiers;       // its place among the tiers that work
             const bool first = t == 0;   // the prompt path's own buffers are the first's
             TierSlot& ts = tiers[(size_t) t];
             lamina::core::SecondGpu& gp = ts.gpu;
             cudaDeviceProp prop{};
             cudaGetDeviceProperties(&prop, dev);
-            const Options::TierSet& set = o.tier_set[ti];
+            const Options::TierSet& set = rv.tier_set[ti];
             const uint64_t pf_bytes = (uint64_t) (std::max(0.0, set.prefetch_mb) * 1048576.0);
             const double gib = set.gib;
             const int reserve_mib = (int) set.reserve_mib;
@@ -1403,11 +1406,11 @@ int FlashEngine::make_tiers() {
                 size_t free_b = 0, total_b = 0;
                 cudaMemGetInfo(&free_b, &total_b);
                 // the prompt path's buffers there borrow cache slots, else they are reserved here
-                const bool offload_own = first && o.prefill_chunk > 0 && !o.no_prompt_offload && o.no_prefill_borrow;
+                const bool offload_own = first && rv.prefill_chunk > 0 && !rv.no_prompt_offload && o.no_prefill_borrow;
                 const uint64_t reserve =
                     ((uint64_t) reserve_mib << 20) +
                     (offload_own
-                         ? lamina::prefill::ExpertRunner::bytes_needed(xlay, o.prefill_chunk, g.n_expert, true, true)
+                         ? lamina::prefill::ExpertRunner::bytes_needed(xlay, rv.prefill_chunk, g.n_expert, true, true)
                          : 0);
                 const uint64_t budget =
                     gib > 0 ? (uint64_t) (gib * 1073741824.0) : (free_b > reserve ? (uint64_t) free_b - reserve : 0);
@@ -1544,7 +1547,7 @@ int FlashEngine::make_tiers() {
                 drive.power[t].adapt = &ts.adapt;
                 work_pins[(size_t) t] = own;
                 if (const double us = set.sleep_us; us > 0) {
-                    if (!tier_sleeps(o, (size_t) t)) {
+                    if (!tier_sleeps(o, rv, (size_t) t)) {
                         std::fprintf(stderr, "lamina: the %s GPU does not sleep (%s)\n", kTierName[t],
                                      t == 0
                                          ? "the first tier carries the prompts' share, the head's rows and the prefetch"
@@ -1583,29 +1586,29 @@ int FlashEngine::make_tiers() {
         // an expert's time in the CPU pool, by its bytes at ~50 GB/s (IQ3_S's 2 MB: 0.04 ms; measured 0.04-0.06)
         drive.expert_ms = (double) lay.total / (double) (g.n_layers * g.n_expert) / 50e9 * 1e3;
         // the tiers that work, in order: the first takes the prompt path's share and the split
-        o.tier_gpus.clear();
-        for (int t = 0; t < n_tiers; ++t) o.tier_gpus.push_back(tiers[(size_t) t].gpu.device());
-        o.second_gpu = n_tiers > 0 ? o.tier_gpus[0] : -1;
+        rv.tier_gpus.clear();
+        for (int t = 0; t < n_tiers; ++t) rv.tier_gpus.push_back(tiers[(size_t) t].gpu.device());
+        rv.second_gpu = n_tiers > 0 ? rv.tier_gpus[0] : -1;
     }
     // --prompt-tiers 2: the main GPU's prompt buffers hold a later tier's sums too
-    prompt_helpers = o.prompt_tiers >= 2 && n_tiers >= 2 && !o.no_prompt_offload ? 1 : 0;
+    prompt_helpers = rv.prompt_tiers >= 2 && n_tiers >= 2 && !rv.no_prompt_offload ? 1 : 0;
     // A cache too small to lend the prompt path's buffers would make them allocate on top of a card the cache filled to
     // its reserve, which then pages: the chunk halves until they fit in the lendable slots (it only reads slower).
     // Before any loan is sized from the chunk (--arena-place, the elastic K/V's bound, the prompt path's buffers).
-    if (!o.no_prefill_borrow && d_res != nullptr && o.expert_cache > 0) {
-        const bool off = o.second_gpu >= 0 && !o.no_prompt_offload;
+    if (!o.no_prefill_borrow && d_res != nullptr && rv.expert_cache > 0) {
+        const bool off = rv.second_gpu >= 0 && !rv.no_prompt_offload;
         SlotLoan probe;
         probe.cache = &xcache;
         probe.keep = (int64_t) pin1.size();   // the pinned slots are never lent
-        int64_t chunk = o.prefill_chunk;
+        int64_t chunk = rv.prefill_chunk;
         while (chunk > 256 &&
                !probe.plan(lamina::prefill::Prefill::bytes_needed(g, xlay, ss, chunk, off, prompt_helpers)))
             chunk /= 2;
-        if (chunk != o.prefill_chunk &&
+        if (chunk != rv.prefill_chunk &&
             probe.plan(lamina::prefill::Prefill::bytes_needed(g, xlay, ss, chunk, off, prompt_helpers))) {
             std::fprintf(stderr, "lamina: prompt chunk %lld -> %lld tokens so its buffers fit in the expert cache\n",
-                         (long long) o.prefill_chunk, (long long) chunk);
-            o.prefill_chunk = chunk;
+                         (long long) rv.prefill_chunk, (long long) chunk);
+            rv.prefill_chunk = chunk;
         }
     }
     // --arena-place: the RAM's slow places go to the experts that stay on a GPU: below the slots each GPU's prompt
@@ -1614,7 +1617,7 @@ int FlashEngine::make_tiers() {
     if (o.arena_place && srcp == &arena_src) {
         if (ple_table.is_open() && ple_table.mode() == lamina::kernels::PleIo::Ram && !ple_table.ram_ready())
             ple_table.wait_ram_load();
-        const bool off = o.second_gpu >= 0 && !o.no_prompt_offload;
+        const bool off = rv.second_gpu >= 0 && !rv.no_prompt_offload;
         auto below_loan = [&](lamina::core::ExpertCache& c, size_t pinned, uint64_t need) -> int64_t {
             SlotLoan l;
             l.cache = &c;
@@ -1623,7 +1626,7 @@ int FlashEngine::make_tiers() {
         };
         // each GPU's loan for the longest chunk (Prefill::bytes_for, ExpertRunner::bytes_for)
         using lamina::prefill::ExpertRunner;
-        const int64_t chunk = o.prefill_chunk;
+        const int64_t chunk = rv.prefill_chunk;
         const int32_t* res1 = host_res.empty() ? nullptr : host_res.data();
         const int32_t* res2 = host_res2.empty() ? nullptr : host_res2.data();
         const uint64_t need1 = lamina::prefill::Prefill::bytes_needed(g, xlay, ss, chunk, off, prompt_helpers) +
@@ -1712,8 +1715,8 @@ bool FlashEngine::load_experts() {
         // stage's experts the main GPU lacks are the second GPU's, pinned there or streamed: as without the
         // split).  Before, a prompt of two chunks or more stopped at "the expert source has no blob".
         std::vector<uint8_t> left_out = vram_only;
-        if (o.prompt_split > 0)
-            for (int64_t l = (int64_t) o.prompt_split; l < g.n_layers; ++l)
+        if (rv.prompt_split > 0)
+            for (int64_t l = (int64_t) rv.prompt_split; l < g.n_layers; ++l)
                 for (int64_t e = 0; e < g.n_expert; ++e)
                     if (uint8_t& v = left_out[(size_t) (l * g.n_expert + e)]; v == 1) v = 0;
         for (int64_t l = 0; l < g.n_layers; ++l)
@@ -1805,7 +1808,7 @@ uint64_t FlashEngine::worst_loan(bool off) {
     // (with pinned experts and the second GPU's share of the prompt path, no layer streams here: the loan is its
     // buffers alone, Prefill::bytes_for)
     const uint64_t worst_pre = !pin1.empty() && off ? 0 : stride * (uint64_t) g.n_expert;
-    return lamina::prefill::Prefill::bytes_needed(g, xlay, ss, o.prefill_chunk, off, prompt_helpers) + worst_pre +
+    return lamina::prefill::Prefill::bytes_needed(g, xlay, ss, rv.prefill_chunk, off, prompt_helpers) + worst_pre +
            worst_pre / 10;
 }
 
@@ -1860,7 +1863,7 @@ void FlashEngine::hook_verifier(lamina::core::Verifier& ver) {
     for (int t = 0; t < n_tiers; ++t)
         prefetching =
             prefetching || (tiers[(size_t) t].gpu.prefetch_slots() > 0 && drive.d.tiers[t].prefetch_bytes > 0);
-    if (prefetching) ver.set_predict(&drive_predict, &drive, o.adapt_every > 0 && o.adapt_swaps > 0);
+    if (prefetching) ver.set_predict(&drive_predict, &drive, rv.adapt_every > 0 && o.adapt_swaps > 0);
     if (n_tiers > 0) {
         ver.set_tiers(n_tiers);
         ver.set_watch(&drive_watch, &drive);

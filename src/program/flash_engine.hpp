@@ -43,7 +43,7 @@ namespace lamina::program {
 /// the members are what the phases make, each declared where the start makes it.
 class FlashEngine {
 public:
-    explicit FlashEngine(Options& opts) : o(opts) {}
+    explicit FlashEngine(const Options& opts) : o(opts), rv(opts) {}
     FlashEngine(const FlashEngine&) = delete;
     FlashEngine& operator=(const FlashEngine&) = delete;
     int start();
@@ -74,7 +74,8 @@ public:
         lamina::core::AdaptiveTier adapt;
     };
 
-    Options& o;   // as the start leaves it (the GPUs, the cache and the chunk it decides are written there)
+    const Options& o;   // as the command line gave them
+    Resolved rv;        // what the start decides of them
     int q5k_mins{};
     std::vector<lamina::core::GpuInfo> gpus{};
     bool tier_auto{};

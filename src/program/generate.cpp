@@ -648,6 +648,7 @@ int lamina::program::run_paths(int argc, char** argv) {
     FlashEngine e(o);
     if (const int rc = e.start(); rc != 0) return rc;
     // what the serve loop and the generate mode read of the start
+    auto& rv = e.rv;
     auto& err = e.err;
     auto& xlay = e.xlay;
     auto& native_embed = e.native_embed;
@@ -708,14 +709,14 @@ int lamina::program::run_paths(int argc, char** argv) {
     // empty sequence (`session_zero`): the prompt goes through the batched prompt path and its last token through
     // the first verify window - the path all three model files share.  Decoding is greedy.
     if (o.serve) {
-        if (o.spec < 2 || o.prefill_chunk <= 0 || thits.d_res == nullptr || host_res.empty()) {
+        if (o.spec < 2 || rv.prefill_chunk <= 0 || thits.d_res == nullptr || host_res.empty()) {
             std::fprintf(stderr,
                          "lamina serve: needs --spec T, --prefill CHUNK, --expert-profile P and --expert-cache\n");
             return 2;
         }
         // without the draft layer (said at its place in the start) the windows hold the last token alone, or prompt
         // lookup's drafts: the same tokens, a window each
-        const bool use_mtp = !o.mtp.empty();
+        const bool use_mtp = !rv.mtp.empty();
         if (!use_mtp && !o.dump_draft_data.empty()) {
             std::fprintf(stderr, "lamina serve: --dump-draft-data needs the draft layer (--drafter FILE)\n");
             return 2;
@@ -728,10 +729,10 @@ int lamina::program::run_paths(int argc, char** argv) {
         DraftDump ddump;   // --dump-draft-data: every prompt position from the batched path, its final rows there
         ddump.dir = o.dump_draft_data;
         if (!ddump.dir.empty()) {
-            o.feed_max = 0;
-            o.prompt_split = 0;
+            rv.feed_max = 0;
+            rv.prompt_split = 0;
         }
-        if (!pp.setup(o, prompt_inputs(), err)) {
+        if (!pp.setup(o, rv, prompt_inputs(), err)) {
             std::fprintf(stderr, "lamina serve: %s\n", err.c_str());
             return 1;
         }
@@ -799,9 +800,9 @@ int lamina::program::run_paths(int argc, char** argv) {
         prefill.draft = use_mtp ? &mtp : nullptr;
         drive.d.plan = ver.plan_sink();
         drive.d.host_res = ver.residency();   // the snapshot the windows decide their GPU hits by
-        drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
+        drive.d.pcie_num = std::max(0, std::min(256, (int) (rv.pcie_frac * 256.0 + 0.5)));
         ver.set_pcie_share(drive.d.pcie_num > 0);
-        if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        if (rv.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         // ---- #477 --expert-profile-save: the routing counted since the start (the verify windows' entries, and each
         // prompt's as the tiers take it: kPromptUsage a layer),
         // saved as a profile.  Off: nothing is counted or written.
@@ -876,13 +877,13 @@ int lamina::program::run_paths(int argc, char** argv) {
         size_t replace_left = 0, replace_planned = 0;
         Clock::time_point replace_t0{};
         auto replan = [&] {
-            cudaSetDevice(o.main_gpu);
+            cudaSetDevice(rv.main_gpu);
             cudaDeviceSynchronize();
-            for (const int d : o.tier_gpus) {
+            for (const int d : rv.tier_gpus) {
                 cudaSetDevice(d);
                 cudaDeviceSynchronize();
             }
-            cudaSetDevice(o.main_gpu);
+            cudaSetDevice(rv.main_gpu);
             // the CPU's experts the most routed lately first (the tiers' counts), the profile's order between equals
             const size_t n = profile_rank.size();
             std::vector<int32_t> order(n), rank(n);
@@ -923,7 +924,7 @@ int lamina::program::run_paths(int argc, char** argv) {
         // part's routing), the session is as at load, and the tiers and the learned profile do not count its routing.
         if (!o.no_warmup) {
             const Clock::time_point w0 = Clock::now();
-            const int64_t wn = std::min<int64_t>(2048, o.prefill_chunk);
+            const int64_t wn = std::min<int64_t>(2048, rv.prefill_chunk);
             const std::vector<int64_t> wtok((size_t) wn, 198);   // newlines: any token does
             tier.apply_pending(true);
             for (TierSlot& ts : tiers) ts.adapt.apply_pending(true);
@@ -1010,11 +1011,11 @@ int lamina::program::run_paths(int argc, char** argv) {
             std::string others;
             for (int t = 0; t < n_tiers; ++t) {
                 size_t free_t = 0;
-                cudaSetDevice(o.tier_gpus[(size_t) t]);
+                cudaSetDevice(rv.tier_gpus[(size_t) t]);
                 cudaMemGetInfo(&free_t, &total_b);
                 others += ", " + std::to_string(free_t >> 20) + " MiB on the " + kTierName[t] + " GPU";
             }
-            cudaSetDevice(o.main_gpu);
+            cudaSetDevice(rv.main_gpu);
             std::fprintf(stderr, "lamina serve: %lld MiB of VRAM free with everything loaded%s%s\n",
                          (long long) (free_b >> 20), others.c_str(),
                          free_b < ((size_t) 128 << 20)
@@ -1044,7 +1045,7 @@ int lamina::program::run_paths(int argc, char** argv) {
                         "spec_min_p=%.2f second_gpu=%d tail_role_token=%lld engine=" LAMINA_VERSION " fork=lamina\n",
                         (long long) o.max_context, o.kv.c_str(), (long long) vram_slots, (long long) (vram_bytes >> 20),
                         o.spec, o.spec, o.spec_lookup, (long long) (free_b >> 20), (long long) (xlay.total >> 20),
-                        pool.workers(), o.pcie_frac, o.spec_min_p, o.second_gpu, (long long) o.cache.tail_role);
+                        pool.workers(), rv.pcie_frac, o.spec_min_p, rv.second_gpu, (long long) o.cache.tail_role);
         }
         print_cache();
         // --ple-io ram: READY only once the table is in RAM.  While it loads, its 28.8 GB of reads compete with the
@@ -1132,7 +1133,7 @@ int lamina::program::run_paths(int argc, char** argv) {
                     why = "the experts have no arena to come back from";
                 } else {
                     SlotLoan l;
-                    if (dev == o.main_gpu && d_res != nullptr && !host_res.empty()) {
+                    if (dev == rv.main_gpu && d_res != nullptr && !host_res.empty()) {
                         l.cache = &xcache;
                         l.res = &host_res;
                         l.d_res = d_res;
@@ -1145,7 +1146,7 @@ int lamina::program::run_paths(int argc, char** argv) {
                             l.keep = (int64_t) work_pins[(size_t) t].size();
                         }
                     l.device = (int) dev;
-                    l.main_device = o.main_gpu;
+                    l.main_device = rv.main_gpu;
                     if (l.cache == nullptr) {
                         why = "the engine has no expert cache on GPU " + std::to_string(dev);
                     } else {
@@ -1327,7 +1328,7 @@ int lamina::program::run_paths(int argc, char** argv) {
             // (prompt_plan.hpp)
             PromptPlan plan = plan_prompt(
                 ids, req_imgs, prev_prompt, prev_imgs, reuse,
-                {track, o.cache.tail_role, o.feed_max, o.prefill_chunk, lamina::prefill::Prefill::kMarkGrid});
+                {track, o.cache.tail_role, rv.feed_max, rv.prefill_chunk, lamina::prefill::Prefill::kMarkGrid});
             prev_prompt.assign(ids.begin(), ids.end());
             prev_imgs = req_imgs;
             const int64_t q = plan.q, media_end = plan.media_end, optional = plan.optional;
@@ -1351,7 +1352,7 @@ int lamina::program::run_paths(int argc, char** argv) {
                 if (pp.split_try && !split_on) tr("prompt split: the stages' caches cannot lend its bytes");
                 // (a part in two halves keeps its one checkpoint, at its end)
                 const int64_t step =
-                    halves && split_on ? part : std::max<int64_t>(1, o.cache.every / o.prefill_chunk) * chunk;
+                    halves && split_on ? part : std::max<int64_t>(1, o.cache.every / rv.prefill_chunk) * chunk;
                 pp_chunk = chunk;
                 tr("prompt slots lent", chunk);
                 // (a later tier that computes its experts in the prompt, or runs a stage of it, works from its first
@@ -1360,7 +1361,7 @@ int lamina::program::run_paths(int argc, char** argv) {
                 hold_from = tier_in_prompt || halves ? reuse : batched_end - chunk;
                 lead_on.store(false);
                 if (tier_in_prompt) {
-                    clocks.sleep(o.tier_gpus[1], false);   // (a tier that sleeps wakes for a prompt it computes in)
+                    clocks.sleep(rv.tier_gpus[1], false);   // (a tier that sleeps wakes for a prompt it computes in)
                 } else if (o.clocks_lead >= 0) {
                     hold_from = INT64_MAX;
                     lead_split = split_on;
@@ -1443,7 +1444,7 @@ int lamina::program::run_paths(int argc, char** argv) {
                         if (split_on) psplit.set_marks({});
                     }
                     // a short piece after such a cut goes through verify windows, as a short last chunk
-                    if (cut && b0 >= media_end && batched_end - b0 <= o.feed_max) batched_end = b0;
+                    if (cut && b0 >= media_end && batched_end - b0 <= rv.feed_max) batched_end = b0;
                     prefill.set_checkpoint(b0, ck);
                     tr("prompt run begins", a0, b0);   // (its checkpoints' buffers ready)
                     pp_at = a0;
@@ -1689,8 +1690,8 @@ int lamina::program::run_paths(int argc, char** argv) {
                 drive.pos = p;
                 drive_window(&drive, T);
                 tr("window", p, T);
-                drive.adapt_next = !drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0;
-                drive.flush_next = !drive.d.usage.empty() && ((rounds + 2) % o.adapt_every) == 0;
+                drive.adapt_next = !drive.d.usage.empty() && ((rounds + 1) % rv.adapt_every) == 0;
+                drive.flush_next = !drive.d.usage.empty() && ((rounds + 2) % rv.adapt_every) == 0;
                 if (!ver.run(T, window.data(), p, &drive_pool_multi, &drive, outv.data(), err) || drive.d.failed) {
                     drive.join_adapt();
                     report(drive.d.failed && drive.d.fail ? drive.d.fail : err);
@@ -1854,8 +1855,8 @@ int lamina::program::run_paths(int argc, char** argv) {
                                                 decode_ms, finish, "");
             if (pcache.enabled()) std::fprintf(stderr, "lamina serve: prompt cache: %s\n", pcache.summary().c_str());
             pcache.spare();   // (the next run's checkpoint buffers, pinned, after the answer)
-            check_stack_limit(o.main_gpu, o.main_gpu);
-            for (const int d : o.tier_gpus) check_stack_limit(d, o.main_gpu);
+            check_stack_limit(rv.main_gpu, rv.main_gpu);
+            for (const int d : rv.tier_gpus) check_stack_limit(d, rv.main_gpu);
             if (replace) replan();
             profile_dirty = true;
         }
@@ -1872,9 +1873,9 @@ int lamina::program::run_paths(int argc, char** argv) {
     lamina::prefill::PromptSplit& psplit = pp.split;
     PromptBuffers& pbuf = pp.buf;
     double prefill_batched_ms = 0;
-    if (o.prefill_chunk > 0 && n_prompt > 1) {
+    if (rv.prefill_chunk > 0 && n_prompt > 1) {
         const int64_t n_batched = n_prompt - 1;
-        if (!pp.setup(o, prompt_inputs(), err) || !pp.take_for(n_batched, n_batched, err)) {
+        if (!pp.setup(o, rv, prompt_inputs(), err) || !pp.take_for(n_batched, n_batched, err)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
@@ -1886,7 +1887,7 @@ int lamina::program::run_paths(int argc, char** argv) {
                          (long long) pbuf.loan.slots(), (double) pbuf.loan.bytes() / 1073741824.0,
                          (long long) pbuf.loan2.slots(), (double) pbuf.loan2.bytes() / 1073741824.0);
         else std::fprintf(stderr, "lamina: prompt path allocates its own buffers (no cache slots to borrow)\n");
-        if (!o.mtp.empty()) {
+        if (!rv.mtp.empty()) {
             if (!mtp.bind(wt, native_embed, &native_head, nullptr, err)) {
                 std::fprintf(stderr, "lamina: %s\n", err.c_str());
                 return 1;
@@ -2033,7 +2034,7 @@ int lamina::program::run_paths(int argc, char** argv) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
-        const bool use_mtp = !o.mtp.empty();
+        const bool use_mtp = !rv.mtp.empty();
         if (use_mtp && !mtp.bind(wt, native_embed, &native_head, ver.final_R_all(), err)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
@@ -2054,13 +2055,13 @@ int lamina::program::run_paths(int argc, char** argv) {
         hook_verifier(ver);
         drive.d.plan = ver.plan_sink();
         drive.d.host_res = ver.residency();   // the snapshot the windows decide their GPU hits by
-        drive.d.pcie_num = (int) (o.pcie_frac * 256.0 + 0.5);
+        drive.d.pcie_num = (int) (rv.pcie_frac * 256.0 + 0.5);
         if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;
         if (drive.d.pcie_num > 256) drive.d.pcie_num = 256;
         ver.set_pcie_share(drive.d.pcie_num > 0);
         const int64_t pcie0 = drive.d.pcie_experts;
-        if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
-        if (o.prefill_chunk > 0 && n_prompt > 1) add_prompt_usage(drive.d.usage, prefill.routed(), g.n_expert);
+        if (rv.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        if (rv.prefill_chunk > 0 && n_prompt > 1) add_prompt_usage(drive.d.usage, prefill.routed(), g.n_expert);
         int64_t p = pos_start;   // the last prompt token is the first verify window
         int32_t x = (int32_t) tok;
         const int W = o.max_window();
@@ -2133,8 +2134,8 @@ int lamina::program::run_paths(int argc, char** argv) {
             drive.d.failed = false;
             drive.pos = p;
             drive_window(&drive, T);
-            drive.adapt_next = !drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0;
-            drive.flush_next = !drive.d.usage.empty() && ((rounds + 2) % o.adapt_every) == 0;
+            drive.adapt_next = !drive.d.usage.empty() && ((rounds + 1) % rv.adapt_every) == 0;
+            drive.flush_next = !drive.d.usage.empty() && ((rounds + 2) % rv.adapt_every) == 0;
             if (!ver.run(T, window.data(), p, &drive_pool_multi, &drive, outv.data(), err)) {
                 drive.join_adapt();
                 std::fprintf(stderr, "lamina: %s\n", err.c_str());
@@ -2284,7 +2285,7 @@ int lamina::program::run_paths(int argc, char** argv) {
         if (rounds > 0 && !drive.d.usage.empty())
             serve_print("%-24s %lld experts swapped in and %lld into empty slots (every %d rounds, %.3f ms/round), "
                         "%lld moves dropped; %.1f MB/round copied\n",
-                        "adaptive tier", (long long) tier.swaps, (long long) tier.fills, o.adapt_every,
+                        "adaptive tier", (long long) tier.swaps, (long long) tier.fills, rv.adapt_every,
                         tier.ms / rounds, (long long) tier.dropped, (double) tier.sent_bytes / 1e6 / (double) rounds);
         for (int t = 0; rounds > 0 && t < n_tiers; ++t) {   // the layers left to the CPU and
                                                             // the predictions: all tiers'
@@ -2387,14 +2388,14 @@ int lamina::program::run_paths(int argc, char** argv) {
         // question, no k-fold - these are the ids the router actually produced on this run.  Reported as
         // hits/lookups so it can be read directly as the h the cache would deliver, and alongside `refused`
         // so a full cache is visible rather than silently capping the rate.
-        if (o.expert_cache > 0) {
+        if (rv.expert_cache > 0) {
             const int64_t look = drive.d.cache_hits + drive.d.cache_refused;
             serve_print("%-24s %lld of %lld = %.4f\n", "  expert-cache hits", (long long) drive.d.cache_hits,
                         (long long) look, look > 0 ? (double) drive.d.cache_hits / (double) look : 0.0);
         }
     }
 
-    check_stack_limit(o.main_gpu, o.main_gpu);
-    for (const int d : o.tier_gpus) check_stack_limit(d, o.main_gpu);
+    check_stack_limit(rv.main_gpu, rv.main_gpu);
+    for (const int d : rv.tier_gpus) check_stack_limit(d, rv.main_gpu);
     return 0;
 }

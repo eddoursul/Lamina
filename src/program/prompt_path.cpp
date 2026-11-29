@@ -35,8 +35,9 @@ int64_t prompt_chunk(int64_t len, int64_t cap, bool second_gpu) {
 
 }   // namespace
 
-bool PromptPath::setup(const Options& o, const Inputs& in, std::string& e) {
+bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, std::string& e) {
     o_ = &o;
+    rv_ = &rv;
     src_ = in.src;
     adapt_[0] = in.main.adapt;
     adapt_[1] = in.tiers[0].adapt;
@@ -64,12 +65,12 @@ bool PromptPath::setup(const Options& o, const Inputs& in, std::string& e) {
     const std::vector<int32_t>& mrope_host = *in.mrope_host;
     PromptBuffers& pbuf = buf;
 
-    const bool off = o.second_gpu >= 0 && !o.no_prompt_offload;
-    if (off && !offload.init(o.second_gpu, o.main_gpu, nullptr, srcp, &cache2,
-                             host_res2.empty() ? nullptr : host_res2.data(), g.n_expert, o.prefill_chunk, true, e))
+    const bool off = rv.second_gpu >= 0 && !rv.no_prompt_offload;
+    if (off && !offload.init(rv.second_gpu, rv.main_gpu, nullptr, srcp, &cache2,
+                             host_res2.empty() ? nullptr : host_res2.data(), g.n_expert, rv.prefill_chunk, true, e))
         return false;
-    if (!prefill.init(wt, *in.embed, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
-                      host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, off ? &offload : nullptr,
+    if (!prefill.init(wt, *in.embed, g, ss, srcp, rv.expert_cache > 0 ? &xcache : nullptr,
+                      host_res.empty() ? nullptr : host_res.data(), rv.prefill_chunk, main_cs, off ? &offload : nullptr,
                       e))
         return false;
     if (!profile.empty()) {   // the experts a layer streams are copied ahead in the profile's order
@@ -95,10 +96,10 @@ bool PromptPath::setup(const Options& o, const Inputs& in, std::string& e) {
     pbuf.prefill = &prefill;
     pbuf.offload = off ? &offload : nullptr;
     // --prompt-tiers 2: the tier after the first computes the experts its cache holds, for the main GPU's stage
-    if (off && o.prompt_tiers >= 2 && n_tiers >= 2) {
+    if (off && rv.prompt_tiers >= 2 && n_tiers >= 2) {
         std::string he;
-        if (pbuf.helper.init(o.tier_gpus[1], o.main_gpu, nullptr, srcp, &cache3, res3.data(), g.n_expert,
-                             o.prefill_chunk, false, he)) {
+        if (pbuf.helper.init(rv.tier_gpus[1], rv.main_gpu, nullptr, srcp, &cache3, res3.data(), g.n_expert,
+                             rv.prefill_chunk, false, he)) {
             pbuf.help = true;
             prefill.set_helpers({&pbuf.helper});
         } else {
@@ -106,52 +107,52 @@ bool PromptPath::setup(const Options& o, const Inputs& in, std::string& e) {
                          he.c_str());
             pbuf.helper.~ExpertRunner();
             new (&pbuf.helper) lamina::prefill::ExpertRunner();
-            cudaSetDevice(o.main_gpu);
+            cudaSetDevice(rv.main_gpu);
         }
     }
-    if (off && o.prompt_split > 0) {
+    if (off && rv.prompt_split > 0) {
         const auto ts = Clock::now();
         std::string se;
         // three stages with a later layer and a tier after the first: that tier's GPU runs the middle layers.
         // Without that tier (a card left out at the start), two stages split halfway between the two layers: the
         // middle stage's layers go to its neighbours
-        const bool ordered = o.prompt_split2 > o.prompt_split;
+        const bool ordered = o.prompt_split2 > rv.prompt_split;
         const bool three = ordered && n_tiers >= 2;
         const int64_t split_at =
-            ordered && !three ? ((int64_t) o.prompt_split + (int64_t) o.prompt_split2) / 2 : (int64_t) o.prompt_split;
+            ordered && !three ? ((int64_t) rv.prompt_split + (int64_t) o.prompt_split2) / 2 : (int64_t) rv.prompt_split;
         if (o.prompt_split2 > 0 && !three)
             std::fprintf(stderr, "lamina: --prompt-split %lld,%lld: %s: two stages, split at %lld\n",
-                         (long long) o.prompt_split, (long long) o.prompt_split2,
+                         (long long) rv.prompt_split, (long long) o.prompt_split2,
                          ordered ? "no GPU tier after the first" : "the second layer is not after the first",
                          (long long) split_at);
         // the vision path: a later stage's rope kernels read the image positions from their GPU's copy of the
         // table, set before any graph there captures one
         std::vector<int> stage_devs;
-        if (three) stage_devs.push_back(o.tier_gpus[1]);
-        stage_devs.push_back(o.second_gpu);
+        if (three) stage_devs.push_back(rv.tier_gpus[1]);
+        stage_devs.push_back(rv.second_gpu);
         for (const int dev : stage_devs) {
             if (mrope.empty() || mrope.on(dev) || !se.empty()) continue;
             if (!mrope.add(dev, mrope_host)) {
                 (void) cudaGetLastError();
                 se = "no VRAM for the image position table on a stage's GPU";
             }
-            cudaSetDevice(o.main_gpu);
+            cudaSetDevice(rv.main_gpu);
         }
         std::vector<lamina::prefill::PromptSplit::Stage> stages;
         const int32_t* const res2 = host_res2.empty() ? nullptr : host_res2.data();
         if (three && se.empty()) {
             // the middle stage's missing experts: a runner of the second GPU's, driven from that stage's thread
-            if (pbuf.offload_mid.init(o.second_gpu, o.tier_gpus[1], nullptr, srcp, &cache2, res2, g.n_expert,
-                                      o.prefill_chunk, true, se)) {
-                stages.push_back({(int64_t) o.prompt_split, o.tier_gpus[1], &cache3, res3.data(), &pbuf.offload_mid});
-                stages.push_back({(int64_t) o.prompt_split2, o.second_gpu, &cache2, res2, nullptr});
+            if (pbuf.offload_mid.init(rv.second_gpu, rv.tier_gpus[1], nullptr, srcp, &cache2, res2, g.n_expert,
+                                      rv.prefill_chunk, true, se)) {
+                stages.push_back({(int64_t) rv.prompt_split, rv.tier_gpus[1], &cache3, res3.data(), &pbuf.offload_mid});
+                stages.push_back({(int64_t) o.prompt_split2, rv.second_gpu, &cache2, res2, nullptr});
             }
-            cudaSetDevice(o.main_gpu);
+            cudaSetDevice(rv.main_gpu);
         } else if (se.empty()) {
-            stages.push_back({split_at, o.second_gpu, &cache2, res2, nullptr});
+            stages.push_back({split_at, rv.second_gpu, &cache2, res2, nullptr});
         }
-        if (se.empty() && split.init(prefill, wt, g, ss, o.mtp.empty() ? nullptr : in.mtp, stages, o.main_gpu, srcp,
-                                     o.prefill_chunk, se)) {
+        if (se.empty() && split.init(prefill, wt, g, ss, rv.mtp.empty() ? nullptr : in.mtp, stages, rv.main_gpu, srcp,
+                                     rv.prefill_chunk, se)) {
             pbuf.split = &split;
             pbuf.mid = three;
             if (three)
@@ -181,30 +182,30 @@ bool PromptPath::setup(const Options& o, const Inputs& in, std::string& e) {
         pbuf.loan.cache = &xcache;
         pbuf.loan.res = &host_res;
         pbuf.loan.d_res = d_res;
-        pbuf.loan.device = pbuf.loan.main_device = o.main_gpu;
+        pbuf.loan.device = pbuf.loan.main_device = rv.main_gpu;
         pbuf.loan.keep = (int64_t) pin1.size();
     }
     if (off) {
         pbuf.loan2.cache = &cache2;
         pbuf.loan2.res = &host_res2;
-        pbuf.loan2.device = o.second_gpu;
-        pbuf.loan2.main_device = o.main_gpu;
+        pbuf.loan2.device = rv.second_gpu;
+        pbuf.loan2.main_device = rv.main_gpu;
         pbuf.loan2.keep = (int64_t) pins2.size();
     }
     if (pbuf.help || pbuf.mid) {
         pbuf.loan3.cache = &cache3;
         pbuf.loan3.res = &res3;
-        pbuf.loan3.device = o.tier_gpus[1];
-        pbuf.loan3.main_device = o.main_gpu;
+        pbuf.loan3.device = rv.tier_gpus[1];
+        pbuf.loan3.main_device = rv.main_gpu;
         pbuf.loan3.keep = (int64_t) pins3.size();
     }
     if (pbuf.help) {
         // its own buffers where the card has the room beside its cache and its reserve: nothing to refill
         size_t free3 = 0, total3 = 0;
-        cudaSetDevice(o.tier_gpus[1]);
+        cudaSetDevice(rv.tier_gpus[1]);
         cudaMemGetInfo(&free3, &total3);
-        cudaSetDevice(o.main_gpu);
-        const uint64_t need3 = pbuf.helper_bytes(o.prefill_chunk);
+        cudaSetDevice(rv.main_gpu);
+        const uint64_t need3 = pbuf.helper_bytes(rv.prefill_chunk);
         pbuf.own3 = free3 >= need3 + ((uint64_t) 512 << 20);
         std::fprintf(stderr,
                      "lamina: --prompt-tiers: the %s GPU computes the experts it holds for the main GPU's "
@@ -212,7 +213,7 @@ bool PromptPath::setup(const Options& o, const Inputs& in, std::string& e) {
                      kTierName[1], pbuf.mid ? " that runs unsplit" : "", (double) need3 / 1073741824.0,
                      pbuf.own3 ? "of its own" : "in its cache's last slots");
     }
-    if (!pbuf.init(o.prefill_chunk, !o.no_prefill_borrow, e)) return false;
+    if (!pbuf.init(rv.prefill_chunk, !o.no_prefill_borrow, e)) return false;
     if (pin1.empty() && pins2.empty() && pins3.empty()) return true;
     if (!pins2.empty() && !off) {   // the main GPU's share would stream them from RAM
         e = "the second GPU's vram-only experts need the prompt path's share there";
@@ -245,7 +246,7 @@ bool PromptPath::setup(const Options& o, const Inputs& in, std::string& e) {
     }
     auto pre_area = [&](int64_t miss, bool remote) {
         const uint64_t b = (uint64_t) miss * stride;
-        return std::min(b + b / 10, lamina::prefill::ExpertRunner::area_cap(o.prefill_chunk, remote));
+        return std::min(b + b / 10, lamina::prefill::ExpertRunner::area_cap(rv.prefill_chunk, remote));
     };
     auto check = [&](bool lent, lamina::core::ExpertCache& cache, int64_t keep, uint64_t worst, const char* gpu,
                      const char* flag) {
@@ -264,13 +265,13 @@ bool PromptPath::setup(const Options& o, const Inputs& in, std::string& e) {
     };
     if (!o.no_prefill_borrow && !pin1.empty() &&
         !check(pbuf.lend, xcache, (int64_t) pin1.size(),
-               lamina::prefill::Prefill::bytes_needed(g, xlay, ss, o.prefill_chunk, off) +
+               lamina::prefill::Prefill::bytes_needed(g, xlay, ss, rv.prefill_chunk, off) +
                    (off ? 0 : pre_area(miss1, false)),
                "main GPU's", "its vram-only"))
         return false;
     if (!o.no_prefill_borrow && !pins2.empty() &&
         !check(pbuf.lend2, cache2, (int64_t) pins2.size(),
-               lamina::prefill::ExpertRunner::bytes_needed(xlay, o.prefill_chunk, g.n_expert, true, true) +
+               lamina::prefill::ExpertRunner::bytes_needed(xlay, rv.prefill_chunk, g.n_expert, true, true) +
                    pre_area(miss12, true),
                "second GPU's", "its vram-only"))
         return false;
@@ -279,10 +280,11 @@ bool PromptPath::setup(const Options& o, const Inputs& in, std::string& e) {
 
 bool PromptPath::take_for(int64_t part, int64_t end, std::string& err) {
     const Options& o = *o_;
-    halves = buf.split != nullptr && o.prompt_split_from > 0 && part <= o.prefill_chunk &&
+    const Resolved& rv = *rv_;
+    halves = buf.split != nullptr && o.prompt_split_from > 0 && part <= rv.prefill_chunk &&
              part >= (int64_t) o.prompt_split_from;
-    chunk = halves ? half_chunk(part) : prompt_chunk(part, o.prefill_chunk, buf.offload != nullptr);
-    split_try = buf.split != nullptr && (part > o.prefill_chunk || halves);
+    chunk = halves ? half_chunk(part) : prompt_chunk(part, rv.prefill_chunk, buf.offload != nullptr);
+    split_try = buf.split != nullptr && (part > rv.prefill_chunk || halves);
     buf.use_helper(!(split_try && buf.mid));   // (that tier runs a stage of its own then)
     std::vector<uint64_t> split_need;
     for (int st = 0; split_try && st < split.stages(); ++st) split_need.push_back(split.bytes_for(st, chunk, end));

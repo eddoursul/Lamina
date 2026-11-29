@@ -62,7 +62,7 @@ struct PromptPath {
     PromptBuffers buf;
 
     /// The prompt path on the start's GPUs, `o` as the start left it; false with the reason in `e`.
-    bool setup(const Options& o, const Inputs& in, std::string& e);
+    bool setup(const Options& o, const Resolved& rv, const Inputs& in, std::string& e);
 
     /// The batched part take_for took: its chunk, whether it runs in two chunks of one size through the stages
     /// (--prompt-split-from) and whether the stages were tried (a prompt of more than one chunk, or such halves).
@@ -76,13 +76,14 @@ struct PromptPath {
     bool take_for(int64_t part, int64_t end, std::string& err);
     /// Whether the lent slots go back through the GPUs' adaptive tiers (an adapting run, not --deterministic-adapt),
     /// else refilled at once.
-    bool through_tiers() const { return o_->adapt_every > 0 && !o_->deterministic_adapt; }
+    bool through_tiers() const { return rv_->adapt_every > 0 && !o_->deterministic_adapt; }
     /// After the part: the lent slots given back as through_tiers() says, by the part's routing.  False with the reason
     /// in `err`.
     bool give_back(std::string& err);
 
 private:
     const Options* o_ = nullptr;
+    const Resolved* rv_ = nullptr;
     lamina::core::ExpertSource* src_ = nullptr;
     lamina::core::AdaptiveTier* adapt_[3] = {};   // the main GPU's, then the two tiers' (Inputs's)
 };
