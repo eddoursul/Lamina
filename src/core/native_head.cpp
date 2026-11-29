@@ -119,14 +119,7 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
 
 // ======================================= THE NATIVE EMBEDDING =======================================
 
-namespace {
-const NativeEmbed* g_embed = nullptr;
-}
-void set_native_embed(const NativeEmbed* e) { g_embed = e; }
-const NativeEmbed* native_embed() { return g_embed; }
-
 NativeEmbed::~NativeEmbed() {
-    if (g_embed == this) g_embed = nullptr;
     if (host_) cudaFreeHost(host_);
     else if (dev_) cudaFree(const_cast<void*>(dev_));   // the VRAM fallback below
 }

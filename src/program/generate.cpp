@@ -929,7 +929,6 @@ int lamina::program::run_paths(int argc, char** argv) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
-        lamina::core::set_native_embed(&native_embed);
         std::fprintf(stderr,
                      "lamina: %s: the experts' largest blob %.2f MB, token embedding type %d in mapped "
                      "host memory (%.0f MiB)\n",
@@ -2348,6 +2347,7 @@ int lamina::program::run_paths(int argc, char** argv) {
     auto prompt_inputs = [&] {
         PromptPath::Inputs in;
         in.wt = &wt;
+        in.embed = &native_embed;
         in.g = &g;
         in.ss = &ss;
         in.src = srcp;
@@ -2486,8 +2486,9 @@ int lamina::program::run_paths(int argc, char** argv) {
         vh.blob = thits.blob;
         vh.layout = &xlay;
         ver.set_split_head(split_head.get());
-        if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.max_window(), err) ||
-            (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err))) {
+        if (!ver.init(wt, native_embed, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.max_window(),
+                      err) ||
+            (use_mtp && !mtp.bind(wt, native_embed, &native_head, ver.final_R_all(), err))) {
             std::fprintf(stderr, "lamina serve: %s\n", err.c_str());
             return 1;
         }
@@ -3584,7 +3585,7 @@ int lamina::program::run_paths(int argc, char** argv) {
                          (long long) pbuf.loan2.slots(), (double) pbuf.loan2.bytes() / 1073741824.0);
         else std::fprintf(stderr, "lamina: prompt path allocates its own buffers (no cache slots to borrow)\n");
         if (!o.mtp.empty()) {
-            if (!mtp.bind(wt, &native_head, nullptr, err)) {
+            if (!mtp.bind(wt, native_embed, &native_head, nullptr, err)) {
                 std::fprintf(stderr, "lamina: %s\n", err.c_str());
                 return 1;
             }
@@ -3725,12 +3726,13 @@ int lamina::program::run_paths(int argc, char** argv) {
         vh.layout = &xlay;
         ver.set_split_head(split_head.get());
         ver.set_logits_wanted(!o.window_logits.empty());
-        if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.max_window(), err)) {
+        if (!ver.init(wt, native_embed, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.max_window(),
+                      err)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
         const bool use_mtp = !o.mtp.empty();
-        if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
+        if (use_mtp && !mtp.bind(wt, native_embed, &native_head, ver.final_R_all(), err)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }

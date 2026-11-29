@@ -43,9 +43,8 @@ private:
 };
 
 /// `token_embd.weight` in its GGUF form (the IQ model files), in mapped pinned host memory: a row
-/// is read over PCIe per token, so the table costs no VRAM.  `embed_row`, the verify window and the MTP drafter
-/// use it instead of the canonical table when it is set (`set_native_embed`); its destructor unsets it (the engine's
-/// run returns in lamina's process, which may start another).
+/// is read over PCIe per token, so the table costs no VRAM.  The run's: the verify windows, the prompt path and the MTP
+/// drafter are given it (embed_rows).
 class NativeEmbed {
 public:
     NativeEmbed() = default;
@@ -69,7 +68,5 @@ private:
     int64_t n_embd_ = 0, n_vocab_ = 0;
     int type_ = -1;
 };
-void set_native_embed(const NativeEmbed* e);
-const NativeEmbed* native_embed();
 
 }   // namespace lamina::core

@@ -195,6 +195,7 @@ void append_kv(const core::QsaState& st, const float* Kr, const float* Vr, int64
 
 struct Prefill::Impl {
     const core::WeightTable* wt = nullptr;
+    const core::NativeEmbed* embed = nullptr;
     const core::ModelGeometry* g = nullptr;
     core::SessionState* ss = nullptr;
     core::ExpertSource* src = nullptr;
@@ -301,11 +302,12 @@ Prefill::~Prefill() {
     if (m.owned) cudaFree(m.owned);
 }
 
-bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, core::SessionState& ss,
-                   core::ExpertSource* src, const core::ExpertCache* cache, const int32_t* host_res, int64_t max_chunk,
-                   void* stream, ExpertRunner* offload, std::string& err) {
+bool Prefill::init(const core::WeightTable& wt, const core::NativeEmbed& embed, const core::ModelGeometry& g,
+                   core::SessionState& ss, core::ExpertSource* src, const core::ExpertCache* cache,
+                   const int32_t* host_res, int64_t max_chunk, void* stream, ExpertRunner* offload, std::string& err) {
     Impl& m = *impl_;
     m.wt = &wt;
+    m.embed = &embed;
     m.g = &g;
     m.ss = &ss;
     m.src = src;
@@ -438,6 +440,7 @@ void Prefill::set_fast_link(bool on) {
 float* Prefill::residual() const { return impl_->b.R; }
 void Prefill::set_in_events(const cudaEvent_t* ev, int64_t n) { impl_->in_ev.assign(ev, ev + n); }
 void Prefill::set_run_end(bool run_end) { impl_->run_end = run_end ? 1 : 0; }
+const core::NativeEmbed& Prefill::embed() const { return *impl_->embed; }
 cudaEvent_t Prefill::out_done(int64_t k) const {
     const Impl& m = *impl_;
     return m.out_live && k >= 0 && (size_t) k < m.ev_out.size() ? m.ev_out[(size_t) k] : nullptr;
@@ -692,7 +695,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         for (int64_t t0 = from; t0 < T; t0 += SUB) {
             const int64_t P = std::min(SUB, T - t0), pp = p0 + t0;
             float* R = b.R + t0 * D;
-            if (!core::embed_rows(*m.wt, g, b.ids + (t0 - from), P, b.emb, m.cs, err)) return false;
+            if (!core::embed_rows(*m.embed, b.ids + (t0 - from), P, b.emb, m.cs, err)) return false;
             rms_rows(b.emb, dk.norm_emb, P, N, N, EPS, m.cs);
             to_f16(b.emb, b.mixed_h, P * N, m.cs);
             m.gemm.f16(b.mixed_h, We, b.bo, P, N, N);
@@ -774,7 +777,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             if (m.out_live) cudaStreamWaitEvent(m.cs, m.ev_out[(size_t) (t0 / SUB)], 0);
             // the sub-chunk's rows in one gather (a launch a token took 117 ms of the 3090 a 16K prompt), a picture's
             // rows copied over theirs
-            if (!core::embed_rows(*m.wt, g, b.tok + t0, P, b.emb, m.cs, err)) return false;
+            if (!core::embed_rows(*m.embed, b.tok + t0, P, b.emb, m.cs, err)) return false;
             if (embd_rows)
                 for (int64_t t = t0; t < t0 + P; ++t)
                     if (const float* row = embd_rows[p0 + t];

@@ -68,7 +68,7 @@ bool PromptPath::setup(const Options& o, const Inputs& in, std::string& e) {
     if (off && !offload.init(o.second_gpu, o.main_gpu, nullptr, srcp, &cache2,
                              host_res2.empty() ? nullptr : host_res2.data(), g.n_expert, o.prefill_chunk, true, e))
         return false;
-    if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
+    if (!prefill.init(wt, *in.embed, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                       host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, off ? &offload : nullptr,
                       e))
         return false;

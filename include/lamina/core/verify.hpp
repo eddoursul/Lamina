@@ -79,9 +79,10 @@ public:
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
 
-    /// `max_t` <= kVerifyMaxT.  `head` may be null (the canonical head is then run per token).
-    bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
-              const NativeHead* head, int max_t, std::string& err);
+    /// `max_t` <= kVerifyMaxT.  `embed`: the token embedding (kept while this is used).  `head` may be null (the
+    /// canonical head is then run per token).
+    bool init(const WeightTable& wt, const NativeEmbed& embed, const ModelGeometry& g, SessionState& ss,
+              const VerifyHits& hits, const NativeHead* head, int max_t, std::string& err);
 
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows follow `ss.ple_prev` and the tokens: read while layer 0 runs (the graph waits for them before
@@ -228,6 +229,7 @@ private:
     const ModelGeometry* g_ = nullptr;
     SessionState* ss_ = nullptr;
     VerifyHits hits_;
+    const NativeEmbed* embed_ = nullptr;
     const NativeHead* head_ = nullptr;
     int max_t_ = 0;
     int last_t_ = 0;

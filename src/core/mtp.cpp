@@ -500,8 +500,10 @@ bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uin
     return true;
 }
 
-bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err) {
+bool MtpDrafter::bind(const WeightTable& wt, const NativeEmbed& embed, const NativeHead* head, const float* window_R,
+                      std::string& err) {
     wt_ = &wt;
+    embed_ = &embed;
     head_ = head;
     window_R_ = window_R;
     const WeightRef* wo = wt.find("output.weight");
@@ -600,7 +602,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
     const int32_t* pos = pos_ + row0 * NH;
     try {
         // ---- the two input branches
-        if (!embed_rows(*wt_, g, tok_, T, emb_, cs, err)) return false;
+        if (!embed_rows(*embed_, tok_, T, emb_, cs, err)) return false;
         native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
         native_quantize_q8_1(en_, xq_, (int) N, T, cs);
         native_mmvq(GGML_Q8_0, q8("fc_embedding.weight"), xq_, e2_, (int) N, (int) N, T, cs);

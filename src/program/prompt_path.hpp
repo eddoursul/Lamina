@@ -40,6 +40,7 @@ struct PromptPath {
     /// What the start built that the prompt path reads
     struct Inputs {
         const lamina::core::WeightTable* wt = nullptr;
+        const lamina::core::NativeEmbed* embed = nullptr;   // the token embedding
         const lamina::core::ModelGeometry* g = nullptr;
         lamina::core::SessionState* ss = nullptr;
         lamina::core::ExpertSource* src = nullptr;                           // the experts in RAM

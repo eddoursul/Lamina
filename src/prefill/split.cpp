@@ -546,7 +546,7 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
             return false;
         }
     // the last stage gathers the draft layer's token rows on its own GPU: from VRAM it could not
-    if (mtp != nullptr && (core::native_embed() == nullptr || !core::native_embed()->mapped())) {
+    if (mtp != nullptr && !first.embed().mapped()) {
         err = "--prompt-split: the draft layer's prompt K/V need the token embedding in mapped host memory";
         return false;
     }
@@ -686,7 +686,8 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
         t.p.draft = drafts ? mtp : nullptr;
         t.p.draft_kv = drafts ? &t.dkv2 : nullptr;
         if (!m.order.empty()) t.p.set_order(m.order);
-        if (!t.p.init(t.wt2, g, t.ss2, src, stages[i].cache, stages[i].res, max_chunk, t.s2, stages[i].offload, err)) {
+        if (!t.p.init(t.wt2, first.embed(), g, t.ss2, src, stages[i].cache, stages[i].res, max_chunk, t.s2,
+                      stages[i].offload, err)) {
             cudaSetDevice(main_device);
             err = "--prompt-split: " + err;
             return false;

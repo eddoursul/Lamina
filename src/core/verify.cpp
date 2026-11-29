@@ -124,8 +124,8 @@ int Verifier::nonfinite(int T) {
     return -1;
 }
 
-bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
-                    const NativeHead* head, int max_t, std::string& err) {
+bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const ModelGeometry& g, SessionState& ss,
+                    const VerifyHits& hits, const NativeHead* head, int max_t, std::string& err) {
     if (const char* v = std::getenv("LAMINA_NAN_GUARD")) nan_guard_ = !(v[0] == '0' && v[1] == '\0');
     if (const char* v = std::getenv("LAMINA_NAN_INJECT"))
         for (const char* c = v; *c != '\0';) {
@@ -139,6 +139,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     g_ = &g;
     ss_ = &ss;
     hits_ = hits;
+    embed_ = &embed;
     head_ = head;
     max_t_ = max_t;
     if (max_t < 2 || max_t > lamina::kernels::kVerifyMaxT || max_t > lamina::kernels::cpu::MAXT) {
@@ -520,24 +521,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     }
 
     // ---- the embeddings, broadcast to the hc streams
-    if (const NativeEmbed* ne = native_embed()) {   // the GGUF-form table
-        ne->gather_dev(tok_, T, emb_, cs);
-        broadcast_streams(emb_, R_, N, (int) HC, T, cs);
-    } else {
-        const WeightRef* w = wt.find("token_embd.weight");
-        if (w == nullptr || w->codebook_iq4nl || (w->code_bits != 2 && w->code_bits != 4 && w->code_bits != 8)) {
-            err = "verify: token_embd.weight is missing or not an S2/S4/S8 tensor";
-            return false;
-        }
-        const auto* codes = (const uint8_t*) w->data;
-        const auto* scales = (const float*) (codes + w->codes_bytes);
-        const auto* offsets = w->has_offset ? (const float*) (codes + w->codes_bytes + w->scales_bytes) : nullptr;
-        const uint64_t row_codes = (uint64_t) (w->ne0 / (8 / w->code_bits));
-        const uint64_t row_groups = (uint64_t) (w->ne0 / w->group_elems);
-        embedding_gather_dev(codes, scales, offsets, tok_, T, w->ne0, w->code_bits, w->code_bias, w->group_elems,
-                             row_codes, row_groups, emb_, cs);
-        broadcast_streams(emb_, R_, N, (int) HC, T, cs);
-    }
+    embed_->gather_dev(tok_, T, emb_, cs);   // the GGUF-form table
+    broadcast_streams(emb_, R_, N, (int) HC, T, cs);
 
     // set_predict: this layer's FFN read also estimates the next layer's FFN input (that layer's read of this state,
     // its gates their running average over the windows), and on a side branch forked after the read the next layer's

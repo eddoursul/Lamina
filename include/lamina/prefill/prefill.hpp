@@ -88,12 +88,15 @@ public:
     Prefill(const Prefill&) = delete;
     Prefill& operator=(const Prefill&) = delete;
 
-    /// For chunks of up to `max_chunk` tokens.  `host_res`: the static residency table (n_layers x n_expert, slot
-    /// or -1) or null; `cache` its slots.  `offload`: a runner on a second GPU (initialized, bound by the caller)
-    /// that computes the experts this GPU's cache does not hold; null: they stream here.
-    bool init(const core::WeightTable& wt, const core::ModelGeometry& g, core::SessionState& ss,
-              core::ExpertSource* src, const core::ExpertCache* cache, const int32_t* host_res, int64_t max_chunk,
-              void* stream, ExpertRunner* offload, std::string& err);
+    /// For chunks of up to `max_chunk` tokens.  `embed`: the token embedding (kept while this is used).  `host_res`:
+    /// the static residency table (n_layers x n_expert, slot or -1) or null; `cache` its slots.  `offload`: a runner
+    /// on a second GPU (initialized, bound by the caller) that computes the experts this GPU's cache does not hold;
+    /// null: they stream here.
+    bool init(const core::WeightTable& wt, const core::NativeEmbed& embed, const core::ModelGeometry& g,
+              core::SessionState& ss, core::ExpertSource* src, const core::ExpertCache* cache, const int32_t* host_res,
+              int64_t max_chunk, void* stream, ExpertRunner* offload, std::string& err);
+    /// init's token embedding
+    const core::NativeEmbed& embed() const;
 
     /// Device bytes of the buffers for chunks of `chunk` tokens (`helpers`: with that many of set_helpers' runners).
     static uint64_t bytes_needed(const core::ModelGeometry& g, const lamina::kernels::cpu::ExpertLayout& xl,

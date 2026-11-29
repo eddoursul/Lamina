@@ -83,7 +83,8 @@ public:
     /// another GPU (prefill/split.hpp).
     uint64_t tensor_bytes(const void* p) const;
     /// The main model's embedding and head, and the verify window's final residuals (T rows, hc*n_embd each).
-    bool bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err);
+    bool bind(const WeightTable& wt, const NativeEmbed& embed, const NativeHead* head, const float* window_R,
+              std::string& err);
 
     /// One round of a window of T cells from `p` (rows = the window's final residuals, `tokens` = the window's
     /// argmaxes: row t pairs R_{p+t} with the token at p+t+1): the catch-up over the cells up to the last accepted
@@ -135,6 +136,7 @@ private:
     const ModelGeometry* g_ = nullptr;
     SessionState* ss_ = nullptr;
     const WeightTable* wt_ = nullptr;
+    const NativeEmbed* embed_ = nullptr;
     const NativeHead* head_ = nullptr;
     const float* window_R_ = nullptr;
     int max_t_ = 0, max_drafts_ = 0;

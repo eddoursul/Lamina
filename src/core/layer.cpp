@@ -37,10 +37,6 @@
 #include <vector>
 namespace lamina::core {
 namespace {
-const std::string EMBEDDING_NAME = "token_embd.weight";
-}
-// namespace
-namespace {
 KvFormat g_kv_format = KvFormat::F16;
 }
 void qsa_set_kv_format(KvFormat f) { g_kv_format = f; }
@@ -547,65 +543,14 @@ uint64_t qsa_state_prompt_init(const ModelGeometry& g, int64_t max_cells, int64_
 }
 
 // ================================ THE TWO ENDS OF A TOKEN ================================
-namespace {
-// The pack's S2/S4/S8 embedding table, checked against its planes; null with `err` when it cannot be read.
-const WeightRef* s_embedding(const WeightTable& tables, const ModelGeometry& g, std::string& err) {
-    const WeightRef* w = tables.find(EMBEDDING_NAME);
-    if (w == nullptr) {
-        err = "token_embd.weight is missing";
-        return nullptr;
-    }
-    if (w->code_bits != 2 && w->code_bits != 4 && w->code_bits != 8) {
-        err = "embed_row: token_embd.weight is not an S2/S4/S8 tensor";
-        return nullptr;
-    }
-    if (w->codebook_iq4nl) {
-        err = "embed_row: an IQ4NL embedding is not supported";
-        return nullptr;
-    }
-    if (w->data == nullptr || w->ne0 <= 0 || w->ne1 <= 0 || w->ne0 != g.n_embd || w->group_elems <= 0 ||
-        w->ne0 % w->group_elems != 0 || w->ne0 % (8 / w->code_bits) != 0) {
-        err = "embed_row: invalid embedding pointers, dimensions or group size";
-        return nullptr;
-    }
-    const uint64_t row_codes = (uint64_t) (w->ne0 / (8 / w->code_bits));
-    const uint64_t row_groups = (uint64_t) (w->ne0 / w->group_elems);
-    const uint64_t rows = (uint64_t) w->ne1;
-    // Division-based checks avoid overflow in rows * row_bytes and reject partial
-    // code/group rows before any device pointer arithmetic.
-    if (w->codes_bytes > w->bytes || w->scales_bytes > w->bytes - w->codes_bytes ||
-        w->offset_bytes != w->bytes - w->codes_bytes - w->scales_bytes || w->codes_bytes % row_codes != 0 ||
-        w->codes_bytes / row_codes != rows || w->codes_bytes % alignof(float) != 0 ||
-        w->scales_bytes % sizeof(float) != 0 || (w->scales_bytes / sizeof(float)) % row_groups != 0 ||
-        (w->scales_bytes / sizeof(float)) / row_groups != rows || w->has_offset != (w->offset_bytes != 0) ||
-        (w->has_offset && w->offset_bytes != w->scales_bytes)) {
-        err = "embed_row: embedding planes do not match the loaded tensor shape";
-        return nullptr;
-    }
-    return w;
-}
-}   // namespace
-
-bool embed_rows(const WeightTable& tables, const ModelGeometry& g, const int32_t* tokens_dev, int64_t n, float* out_dev,
-                void* stream, std::string& err) {
+bool embed_rows(const NativeEmbed& embed, const int32_t* tokens_dev, int64_t n, float* out_dev, void* stream,
+                std::string& err) {
     if (n <= 0) return true;
     if (tokens_dev == nullptr || out_dev == nullptr) {
         err = "embed_rows: invalid tokens or output";
         return false;
     }
-    if (const NativeEmbed* ne = native_embed()) {
-        ne->gather_dev(tokens_dev, n, out_dev, stream);
-        return true;
-    }
-    const WeightRef* w = s_embedding(tables, g, err);
-    if (w == nullptr) return false;
-    const auto* codes = static_cast<const uint8_t*>(w->data);
-    const auto* scales = reinterpret_cast<const float*>(codes + w->codes_bytes);
-    const auto* offsets =
-        w->has_offset ? reinterpret_cast<const float*>(codes + w->codes_bytes + w->scales_bytes) : nullptr;
-    lamina::kernels::embedding_gather_dev(codes, scales, offsets, tokens_dev, (int) n, w->ne0, w->code_bits,
-                                          w->code_bias, w->group_elems, (uint64_t) (w->ne0 / (8 / w->code_bits)),
-                                          (uint64_t) (w->ne0 / w->group_elems), out_dev, stream);
+    embed.gather_dev(tokens_dev, n, out_dev, stream);
     return true;
 }
 

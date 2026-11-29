@@ -19,6 +19,8 @@
 
 namespace lamina::core {
 
+class NativeEmbed;
+
 // ================================ the MoE block ================================
 
 // ================================ the QSA mixer ================================
@@ -154,10 +156,10 @@ void qsa_kv_elastic_release();
 
 // ================================ THE TWO ENDS OF A TOKEN ================================
 
-/// The embeddings of `n` token ids in DEVICE memory (checked by the caller) into out_dev [n, n_embd], one launch:
-/// a column dequant of `token_embd.weight` (`[n_embd, n_vocab]`, so `out[i] = W[i][token]`), not a GEMV.
-bool embed_rows(const WeightTable& tables, const ModelGeometry& g, const int32_t* tokens_dev, int64_t n, float* out_dev,
-                void* stream, std::string& err);
+/// The embeddings of `n` token ids in DEVICE memory (checked by the caller) into out_dev [n, n_embd], one launch of
+/// the run's table (`token_embd.weight` in its GGUF form: a row per token, not a GEMV).
+bool embed_rows(const NativeEmbed& embed, const int32_t* tokens_dev, int64_t n, float* out_dev, void* stream,
+                std::string& err);
 
 // ================================ THE PLE (LAYER 1'S PER-LAYER EMBEDDING) ================================
 //

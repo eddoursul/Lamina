@@ -190,26 +190,6 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
                                                                        z[(size_t) t * value_dim + head * S + col]);
 }
 
-__global__ void embedding_gather_dev_kernel(const uint8_t* __restrict__ codes, const float* __restrict__ scales,
-                                            const float* __restrict__ offsets, const int32_t* __restrict__ tokens,
-                                            int64_t n, int code_bits, int code_bias, int group_elems,
-                                            unsigned long long row_codes, unsigned long long row_groups,
-                                            float* __restrict__ out) {
-    const int t = blockIdx.y;
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const unsigned long long token = (unsigned long long) tokens[t];
-    const uint8_t* c = codes + token * row_codes;
-    const float* sc = scales + token * row_groups;
-    const float* of = offsets ? offsets + token * row_groups : nullptr;
-    const int per_byte = 8 / code_bits;
-    const unsigned mask = (1u << code_bits) - 1u;
-    const int code = (c[i / per_byte] >> ((i % per_byte) * code_bits)) & mask;
-    const int64_t group = i / group_elems;
-    const float product = __fmul_rn((float) (code + code_bias), sc[group]);
-    out[(size_t) t * n + i] = __fadd_rn(product, of ? of[group] : 0.0f);
-}
-
 __global__ void broadcast_streams_kernel(const float* __restrict__ x, float* __restrict__ R, int64_t n, int hc) {
     const int t = blockIdx.y;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -693,15 +673,6 @@ __global__ void gpu_stamp_kernel(unsigned long long* dst) {
 void gpu_stamp(unsigned long long* dst, void* stream) {
     gpu_stamp_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(dst);
     check("gpu_stamp");
-}
-
-void embedding_gather_dev(const uint8_t* codes, const float* scales, const float* offsets, const int32_t* tokens,
-                          int n_tok, int64_t n, int code_bits, int code_bias, int group_elems, uint64_t row_codes,
-                          uint64_t row_groups, float* out, void* stream) {
-    embedding_gather_dev_kernel<<<dim3((unsigned) ((n + 255) / 256), (unsigned) n_tok), 256, 0,
-                                  (cudaStream_t) stream>>>(codes, scales, offsets, tokens, n, code_bits, code_bias,
-                                                           group_elems, row_codes, row_groups, out);
-    check("embedding_gather_dev");
 }
 
 void broadcast_streams(const float* x, float* R, int64_t n_embd, int hc, int n_tok, void* stream) {
