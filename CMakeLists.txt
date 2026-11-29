@@ -320,7 +320,7 @@ if(LAMINA_ENABLE_CUDA)
   add_library(lamina_serve_io STATIC src/program/serve_io.cpp)
   target_include_directories(lamina_serve_io PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(lamina_serve_io PRIVATE lamina_core)   # Ctrl+C as a QUIT (platform/console_quit.cpp)
-  add_library(lamina_program STATIC src/program/generate.cpp src/program/family_switch.cpp src/program/drive.cpp
+  add_library(lamina_program STATIC src/program/generate.cpp src/program/flash_engine.cpp src/program/family_switch.cpp src/program/drive.cpp
               src/program/prompt_buffers.cpp src/program/draft_dump.cpp src/program/prompt_path.cpp
               src/program/kv_grow.cpp)
   target_include_directories(lamina_program PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
