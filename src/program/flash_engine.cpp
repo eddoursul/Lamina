@@ -1573,12 +1573,7 @@ int FlashEngine::make_tiers() {
                     std::fprintf(stderr, "lamina: the %s GPU's vram-only experts have no other home\n", kTierName[t]);
                     return 1;
                 }
-                // a fresh slot for the next GPU (the adaptive tier before the cache it points to)
-                ts.adapt.~AdaptiveTier();
-                new (&ts.adapt) lamina::core::AdaptiveTier();
-                ts.res.clear();
-                gp.~SecondGpu();
-                new (&gp) lamina::core::SecondGpu();
+                ts.reset();   // a fresh slot for the next GPU
             }
         }
         drive.d.tier_min_bytes = (uint64_t) (o.second_gpu_min_mb * 1048576.0);

@@ -72,6 +72,14 @@ public:
         lamina::core::SecondGpu gpu;
         std::vector<int32_t> res;   // its residency (n_layers x n_expert, slot or kNotResident)
         lamina::core::AdaptiveTier adapt;
+        /// A fresh slot for the next GPU: the adaptive tier made again before the cache it points to
+        void reset() {
+            std::destroy_at(&adapt);
+            std::construct_at(&adapt);
+            res.clear();
+            std::destroy_at(&gpu);
+            std::construct_at(&gpu);
+        }
     };
 
     const Options& o;   // as the command line gave them
