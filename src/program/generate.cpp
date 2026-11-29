@@ -2827,15 +2827,19 @@ int lamina::program::run_paths(int argc, char** argv) {
     drive.placement = &placement;
     drive.d.src = srcp;
     drive.d.n_expert = g.n_expert;
-    // ---- the routing trace (--dump-routing): every verify window row's routed experts (drive_pool_multi)
-    std::FILE* routing = nullptr;
+    // ---- the routing trace (--dump-routing): every verify window row's routed experts (drive_pool_multi); closed at
+    // every return, the serve loop's too (lamina's process starts the engine again after an unload)
+    struct FileClose {
+        void operator()(std::FILE* f) const { std::fclose(f); }
+    };
+    std::unique_ptr<std::FILE, FileClose> routing;
     if (!o.dump_routing.empty()) {
-        routing = std::fopen(o.dump_routing.c_str(), "wb");
+        routing.reset(std::fopen(o.dump_routing.c_str(), "wb"));
         if (routing == nullptr) {
             std::fprintf(stderr, "lamina: cannot write %s\n", o.dump_routing.c_str());
             return 1;
         }
-        drive.routing = routing;
+        drive.routing = routing.get();
     }
     std::string on;
     for (int i = 0; i < pool.workers() && i < (int) placement.workers().size(); ++i)
@@ -5560,7 +5564,7 @@ int lamina::program::run_paths(int argc, char** argv) {
     }
 
     if (routing != nullptr) {
-        std::fclose(routing);
+        routing.reset();
         drive.routing = nullptr;
         serve_print("%-24s %s (%lld records of layer, k, ids, weights)\n", "routing dumped", o.dump_routing.c_str(),
                     (long long) drive.records);
