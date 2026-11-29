@@ -47,7 +47,8 @@ the issue when there is one. For a large change or a new default, open an issue 
   requirements-lint.txt`; another version lays some lines out or reports differently): `python tools/format.py` formats
   every tracked source in place, or the files it is given. `python tools/lint.py` checks the layout, Python's errors
   (ruff, as [ruff.toml](ruff.toml) selects: undefined and unused names, syntax errors; not the style), the shell
-  scripts (shellcheck), the workflows (actionlint) and the Markdown files' relative links, as GitHub does for each
+  scripts (shellcheck), the workflows (actionlint), the web app's JavaScript (`node --check`) and the Markdown files'
+  relative links, as GitHub does for each
   push and pull request; `git config core.hooksPath .githooks` runs it on each commit's staged files (`--staged`).
   Vendored code (`third_party/`, `src/server/vendor/`) keeps the layout of where it comes from. A table or a macro
   that clang-format would lay out worse than the code has it stays between `// clang-format off` and

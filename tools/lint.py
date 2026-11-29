@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 """The sources' checks, each tool at the version requirements-lint.txt pins: the C, C++ and CUDA sources' layout
 (clang-format: the files tools/format.py would change), Python's errors (ruff, as ruff.toml selects: undefined and
-unused names, syntax errors; not its style), the shell scripts (shellcheck), the workflows (actionlint) and the
-Markdown files' relative links (a file that exists, a heading GitHub makes the anchor from).
+unused names, syntax errors; not its style), the shell scripts (shellcheck), the workflows (actionlint), the web
+app's JavaScript (node --check: its syntax) and the Markdown files' relative links (a file that exists, a heading
+GitHub makes the anchor from).
 
     python tools/lint.py            the tracked files as the working tree has them (CI's lint job)
     python tools/lint.py --staged   the staged files as the index has them: what the commit takes (.githooks/pre-commit)
 
-Exit 1 with each problem named.  The tools: pip install -r requirements-lint.txt; each is the one beside this Python,
-else the PATH's.  Vendored code (third_party/, src/server/vendor/, tools/image/sdcpp_native/) is not checked.
+Exit 1 with each problem named.  The tools: pip install -r requirements-lint.txt; each is the one beside this Python
+(Node.js: inside its package), else the PATH's.  Vendored code (third_party/, src/server/vendor/, tools/image/sdcpp_native/) is not checked.
 """
 from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
 import difflib
+import importlib.util
 import os
 import posixpath
 import re
@@ -22,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -31,7 +34,8 @@ CPP = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".cu", ".cuh", 
 WORKFLOWS = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$")
 # each tool: its pip package and how it reports its version
 TOOLS = {"clang-format": ("clang-format", "--version"), "ruff": ("ruff", "--version"),
-         "shellcheck": ("shellcheck-py", "--version"), "actionlint": ("actionlint-py", "-version")}
+         "shellcheck": ("shellcheck-py", "--version"), "actionlint": ("actionlint-py", "-version"),
+         "node": ("nodejs-wheel-binaries", "--version")}
 
 
 def pinned(package: str) -> str:
@@ -42,9 +46,13 @@ def pinned(package: str) -> str:
 
 
 def find_tool(name: str) -> str | None:
-    """the tool pip installed beside this Python, else the PATH's"""
+    """the tool pip installed beside this Python (Node.js inside its package, nodejs_wheel), else the PATH's"""
     exe = name + (".exe" if os.name == "nt" else "")
-    for d in (Path(sys.executable).parent, Path(sysconfig.get_path("scripts"))):
+    dirs = [Path(sys.executable).parent, Path(sysconfig.get_path("scripts"))]
+    spec = importlib.util.find_spec("nodejs_wheel") if name == "node" else None
+    if spec is not None and spec.origin:
+        dirs.append(Path(spec.origin).parent / ("" if os.name == "nt" else "bin"))
+    for d in dirs:
         if (d / exe).is_file():
             return str(d / exe)
     return shutil.which(name)
@@ -152,6 +160,17 @@ def check_workflow(exe: str, shellcheck: str, tree: Tree, path: str) -> list[str
     return (text(r.stdout) + text(r.stderr)).strip().splitlines() or [f"{path}: actionlint failed"]
 
 
+def check_js(exe: str, tree: Tree, path: str) -> list[str]:
+    with tempfile.TemporaryDirectory() as d:   # (node reads a file: the index's text for --staged)
+        f = Path(d) / Path(path).name
+        f.write_bytes(tree.read(path))
+        r = subprocess.run([exe, "--check", str(f)], capture_output=True)
+        if r.returncode == 0:
+            return []
+        out = (text(r.stdout) + text(r.stderr)).strip().replace(str(f), path)
+    return out.splitlines() or [f"{path}: node --check failed"]
+
+
 def slug(heading: str) -> str:
     """the anchor GitHub makes from a heading"""
     h = re.sub(r"`|\*\*|\[|\]\([^)]*\)", "", heading.strip().lower())
@@ -205,6 +224,7 @@ def main() -> int:
         "ruff": [p for p in check if p.endswith(".py")],
         "shellcheck": [p for p in check if p.endswith(".sh")],
         "actionlint": [p for p in check if WORKFLOWS.match(p)],
+        "node": [p for p in check if p.endswith(".js")],
     }
     md = [p for p in check if p.endswith(".md")]
     exes = {name: tool(name, a.any_version) for name, paths in groups.items()   # actionlint runs shellcheck too
@@ -219,6 +239,8 @@ def main() -> int:
             jobs.append(pool.submit(check_shell, exes["shellcheck"], tree, p))
         for p in groups["actionlint"]:
             jobs.append(pool.submit(check_workflow, exes["actionlint"], exes["shellcheck"], tree, p))
+        for p in groups["node"]:
+            jobs.append(pool.submit(check_js, exes["node"], tree, p))
         for p in md:
             jobs.append(pool.submit(check_links, tree, p))
         problems = [line for job in jobs for line in job.result()]

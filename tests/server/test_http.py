@@ -816,6 +816,28 @@ class BigIntSchema(unittest.TestCase):
 
 
 @unittest.skipUnless(os.environ.get("LAMINA_TEST_GGUF"), "LAMINA_TEST_GGUF names no model file")
+class WebApp(unittest.TestCase):
+    """The web app's files as the server holds them (src/server/web, built in): the page at /, the Monitor's at
+    /api-monitor, the others at /web/ and /fonts/, each its source file's bytes with its type."""
+    TYPES = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml",
+             ".woff2": "font/woff2"}
+
+    def test_files(self):
+        port, proc, log = mock_server(self, "--api-monitor")
+        wait_ready(port, proc, "lamina", log)
+        web = ROOT / "src" / "server" / "web"
+        cases = [("/", web / "index.html", "text/html; charset=utf-8"),
+                 ("/api-monitor", web / "monitor.html", "text/html; charset=utf-8")]
+        cases += [(("/fonts/" if f.parent.name == "fonts" else "/web/") + f.name, f, self.TYPES[f.suffix])
+                  for f in sorted(web.rglob("*")) if f.suffix in self.TYPES]
+        self.assertGreater(len(cases), 8)
+        for url, f, ctype in cases:
+            with self.subTest(url=url):
+                status, got_type, raw = call(port, "GET", url, None, {})
+                self.assertEqual((status, got_type, raw == f.read_bytes()), (200, ctype, True))
+
+
+@unittest.skipUnless(os.environ.get("LAMINA_TEST_GGUF"), "LAMINA_TEST_GGUF names no model file")
 class HttpGolden(unittest.TestCase):
     def test_answers(self):
         diff = differences(json.loads(GOLDEN.read_text(encoding="utf-8")), answers(os.environ["LAMINA_TEST_GGUF"]))
