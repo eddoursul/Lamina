@@ -977,15 +977,12 @@ void configure_service(Service& svc, const json& cfg, const ServerOptions& so, c
     if (!mock) {   // the model card's sampling when nothing else is said
         svc.opt.model_arch = jstr(cfg, "arch").empty() ? tok.architecture : jstr(cfg, "arch");
         json requested = jget(cfg, "parallel");
-        if (requested.is_null()) {
-            const json& args = jget(cfg, "args");
-            for (size_t i = 0; args.is_array() && i + 1 < args.size(); ++i)
-                if ((args[i] == "--batch" || args[i] == "--slots") && args[i + 1].is_string()) {
-                    try {
-                        requested = std::stoi(args[i + 1].get<std::string>());
-                    } catch (const std::exception&) {}
-                }
-        }
+        if (requested.is_null())   // the engine's --batch (or --slots, its other name)
+            if (const auto n = EngineArgs(config_args(cfg)).value_of({"--batch", "--slots"})) {
+                try {
+                    requested = std::stoi(*n);
+                } catch (const std::exception&) {}
+            }
         svc.opt.requested_slots =
             requested.is_number_integer() && requested.get<int64_t>() > 0 ? requested.get<int64_t>() : 1;
     }

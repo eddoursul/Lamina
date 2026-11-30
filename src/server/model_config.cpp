@@ -750,7 +750,7 @@ void ModelReport::inkling() {
     const std::string line = resolve_drafter(probe, m.arch);
     const std::vector<std::string> pa = engine_args(probe);
     const EngineArgs ea(pa);
-    auto arg = [&](const char* flag) { return ea.first(flag).value_or(""); };
+    auto arg = [&](const char* flag) { return ea.value(flag).value_or(""); };
     q8 = arg("--kv") == "q8_0";
     per = (q8 ? kKvKibQ8 : kKvKibFp16) * 1024.0;
     reach_set = arg("--dspark-reach").empty() ? -1 : std::atoll(arg("--dspark-reach").c_str());

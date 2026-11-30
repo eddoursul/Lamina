@@ -145,7 +145,7 @@ int main() {
         const lamina::EngineArgs ea({"--native", "a.gguf", "--no-mtp", "--kv", "q8_0", "--slots", "2", "--gpu", "0",
                                      "--gpu", "1:layers=6-17", "--native", "b.gguf", "--batch-mtp", "--x",
                                      "--max-context", "--weird"});
-        CHECK(ea.value("--native") == "b.gguf" && ea.first("--native") == "a.gguf");
+        CHECK(ea.value("--native") == "b.gguf" && ea.value_of({"--batch", "--slots"}) == "2");
         CHECK(ea.has("--no-mtp") && ea.value("--no-mtp") == "");
         CHECK(ea.value("--kv") == "q8_0" && ea.value("--slots") == "2");   // (--slots: no option the table lists)
         CHECK((ea.values("--gpu") == std::vector<std::string>{"0", "1:layers=6-17"}));

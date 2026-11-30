@@ -534,11 +534,13 @@ std::optional<std::string> EngineArgs::value(std::string_view flag) const {
     return std::nullopt;
 }
 
-std::optional<std::string> EngineArgs::first(std::string_view flag) const {
-    for (const auto& [f, v] : opts_)
-        if (f == flag) return v;
+std::optional<std::string> EngineArgs::value_of(std::initializer_list<std::string_view> names) const {
+    for (auto it = opts_.rbegin(); it != opts_.rend(); ++it)
+        if (std::find(names.begin(), names.end(), it->first) != names.end()) return it->second;
     return std::nullopt;
 }
+
+std::vector<std::string> config_args(const json& cfg) { return args_of(cfg); }
 
 std::vector<std::string> EngineArgs::values(std::string_view flag) const {
     std::vector<std::string> out;
@@ -853,7 +855,7 @@ void apply_engine_options(json& cfg, const std::vector<EngineOption>& opts) {
 }
 
 std::string model_file(const json& cfg) {
-    if (const auto native = EngineArgs(args_of(cfg)).first("--native")) return here_path(cfg, *native);
+    if (const auto native = EngineArgs(args_of(cfg)).value("--native")) return here_path(cfg, *native);
     const std::string model = jstr(cfg, "model");   // the config's "model" when its args name none
     return model.empty() ? "" : here_path(cfg, model);
 }
