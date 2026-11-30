@@ -386,24 +386,25 @@ std::optional<std::string> held_departure(const Tokenizer& tok, const Held& held
            "; prompt " + pieces(ids, m);
 }
 
-int64_t prompt_tokens_seen(int64_t prompt_tokens, const json& last) {
-    const json& read = jget(last, "prompt_read");
-    if (read.is_null() || jstr(last, "finish") != "cancel") return prompt_tokens;
-    return std::min(prompt_tokens,
-                    (is_int(jget(last, "reused")) ? last["reused"].get<int64_t>() : 0) + read.get<int64_t>());
+namespace {
+json opt(const std::optional<int64_t>& v) { return v ? json(*v) : json(nullptr); }
+json opt(const std::optional<double>& v) { return v ? json(*v) : json(nullptr); }
+}   // namespace
+
+int64_t prompt_tokens_seen(int64_t prompt_tokens, const DoneFigures& last) {
+    if (!last.prompt_read || last.finish != "cancel") return prompt_tokens;
+    return std::min(prompt_tokens, last.reused.value_or(0) + *last.prompt_read);
 }
 
-json request_timings(int64_t prompt_tokens, int64_t generated, const json& last) {
-    if (!jget(last, "prompt_ms").is_number()) return nullptr;
-    int64_t cache_n = is_int(jget(last, "reused")) ? last["reused"].get<int64_t>() : 0;
-    if (is_int(jget(last, "prompt_read")) && jstr(last, "finish") != "cancel")
-        cache_n = std::max(cache_n, std::max<int64_t>(0, prompt_tokens - last["prompt_read"].get<int64_t>()));
+json request_timings(int64_t prompt_tokens, int64_t generated, const DoneFigures& last) {
+    if (!last.prompt_ms) return nullptr;
+    int64_t cache_n = last.reused.value_or(0);
+    if (last.prompt_read && last.finish != "cancel")
+        cache_n = std::max(cache_n, std::max<int64_t>(0, prompt_tokens - *last.prompt_read));
     const int64_t prompt_n = std::max<int64_t>(0, prompt_tokens - cache_n);
-    const double prompt_ms = last["prompt_ms"].get<double>();
-    const double decode_ms = jget(last, "decode_ms").is_number() ? last["decode_ms"].get<double>() : 0.0;
-    const int64_t decoded = is_int(jget(last, "generated")) && last["generated"].get<int64_t>()
-                                ? last["generated"].get<int64_t>()
-                                : generated;
+    const double prompt_ms = *last.prompt_ms;
+    const double decode_ms = last.decode_ms.value_or(0.0);
+    const int64_t decoded = last.generated.value_or(0) ? *last.generated : generated;
     json t = {{"cache_n", cache_n},
               {"prompt_n", prompt_n},
               {"prompt_ms", py_round(prompt_ms, 1)},
@@ -415,110 +416,120 @@ json request_timings(int64_t prompt_tokens, int64_t generated, const json& last)
               {"predicted_per_token_ms", decoded ? json(py_round(decode_ms / (double) decoded, 3)) : json(nullptr)},
               {"predicted_per_second",
                decoded && decode_ms > 0 ? json(py_round((double) decoded / (decode_ms / 1000), 1)) : json(nullptr)}};
-    if (!jget(last, "drafts_offered").is_null()) {
-        t["draft_n"] = last["drafts_offered"];
-        t["draft_n_accepted"] = jget(last, "drafts_accepted");
+    if (last.drafts_offered) {
+        t["draft_n"] = *last.drafts_offered;
+        t["draft_n_accepted"] = opt(last.drafts_accepted);
     }
-    if (truthy(jget(last, "expert_tiers"))) t["expert_tiers"] = last["expert_tiers"];
+    if (truthy(last.expert_tiers)) t["expert_tiers"] = last.expert_tiers;
     return t;
 }
 
-json request_stats(const std::vector<json>& segments) {
+DoneFigures request_stats(const std::vector<DoneFigures>& segments) {
     // input and cache accounting at the API request's boundary, the native work summed across continuations
-    if (segments.empty()) return json::object();
-    json result = segments.back();
-    for (const char* key : {"reused", "prompt_read", "chunk"}) {
-        if (segments.front().contains(key)) result[key] = segments.front()[key];
-        else result.erase(key);
-    }
-    for (const char* key : {"prompt_ms", "decode_ms", "generated", "drafts_offered", "drafts_accepted", "hits",
-                            "lookups", "offloaded", "ram_blobs", "file_blobs", "file_mb", "experts_streamed"}) {
-        bool any = false, is_float = false;
-        double sum = 0;
-        for (const auto& s : segments) {
-            const json& v = jget(s, key);
-            if (v.is_null()) continue;
-            any = true;
-            is_float = is_float || v.is_number_float();
-            sum += v.is_number() ? v.get<double>() : 0.0;
-        }
-        if (any) result[key] = is_float ? json(sum) : json((int64_t) sum);
-    }
-    std::vector<json> tiers;
-    for (const auto& s : segments)
-        if (truthy(jget(s, "expert_tiers"))) tiers.push_back(s["expert_tiers"]);
+    if (segments.empty()) return {};
+    DoneFigures r = segments.back();
+    r.reused = segments.front().reused;
+    r.prompt_read = segments.front().prompt_read;
+    auto sum = [&]<class T>(std::optional<T> DoneFigures::* field) {   // a figure any pass gave, summed in order
+        auto& out = r.*field;
+        out.reset();
+        for (const DoneFigures& s : segments)
+            if (const auto& v = s.*field) out = out.value_or(0) + *v;
+    };
+    sum(&DoneFigures::prompt_ms);
+    sum(&DoneFigures::decode_ms);
+    sum(&DoneFigures::generated);
+    sum(&DoneFigures::drafts_offered);
+    sum(&DoneFigures::drafts_accepted);
+    sum(&DoneFigures::hits);
+    sum(&DoneFigures::lookups);
+    sum(&DoneFigures::offloaded);
+    sum(&DoneFigures::ram_blobs);
+    sum(&DoneFigures::file_blobs);
+    sum(&DoneFigures::file_mb);
+    std::vector<const json*> tiers;
+    for (const DoneFigures& s : segments)
+        if (truthy(s.expert_tiers)) tiers.push_back(&s.expert_tiers);
     if (tiers.size() > 1) {
         json t = json::object();
-        for (auto it = tiers.back().begin(); it != tiers.back().end(); ++it) {
+        for (auto it = tiers.back()->begin(); it != tiers.back()->end(); ++it) {
             if (it.key() == "second_empty_slots" || it.key() == "deterministic_adapt") {
                 t[it.key()] = it.value();
             } else {
-                int64_t sum = 0;
-                for (const auto& x : tiers) sum += is_int(jget(x, it.key())) ? x[it.key()].get<int64_t>() : 0;
-                t[it.key()] = sum;
+                int64_t total = 0;
+                for (const json* x : tiers) total += is_int(jget(*x, it.key())) ? (*x)[it.key()].get<int64_t>() : 0;
+                t[it.key()] = total;
             }
         }
-        result["expert_tiers"] = t;
+        r.expert_tiers = t;
     }
-    return result;
+    return r;
 }
 
-json hit_rate_of(const json& last) {
-    return jint(jget(last, "lookups")) ? json(py_round((double) jint(last["hits"]) / (double) jint(last["lookups"]), 3))
-                                       : json(nullptr);
+json hit_rate_of(const DoneFigures& last) {
+    return last.lookups.value_or(0) ? json(py_round((double) last.hits.value_or(0) / (double) *last.lookups, 3))
+                                    : json(nullptr);
 }
 
-json pcie_share_of(const json& last) {
+json pcie_share_of(const DoneFigures& last) {
     // #588: the share another GPU computed or the GPU read over PCIe (not in the hit rate's lookups)
-    const int64_t routed = jint(jget(last, "lookups")) + jint(jget(last, "offloaded"));
-    return !jget(last, "offloaded").is_null() && routed
-               ? json(py_round((double) jint(last["offloaded"]) / (double) routed, 3))
-               : json(nullptr);
+    const int64_t routed = last.lookups.value_or(0) + last.offloaded.value_or(0);
+    return last.offloaded && routed ? json(py_round((double) *last.offloaded / (double) routed, 3)) : json(nullptr);
 }
 
-json history_row(const RequestOutcome& o, const json& last) {
+json history_row(const RequestOutcome& o, const DoneFigures& last) {
     json h = {{"id", o.id},
               {"time", o.started},
               {"duration_s", py_round(o.duration_s, 1)},
               {"finish", o.finish},
               {"prompt_tokens", o.prompt_tokens},
-              {"reused", jget(last, "reused")},
+              {"reused", opt(last.reused)},
               {"output_tokens", o.output_tokens},
               {"first_engine_token_s", o.first_engine_token_s ? json(*o.first_engine_token_s) : json(nullptr)},
               {"prompt_total", o.prompt_total},
-              {"prompt_read", jget(last, "prompt_read")},
+              {"prompt_read", opt(last.prompt_read)},
               {"reasoning_recoveries", o.reasoning_recoveries},
               {"reasoning_repeat_coverage", py_round(o.reasoning_repeat_coverage, 3)},
-              {"engine_generated", jget(last, "generated")},
-              {"prompt_ms", jget(last, "prompt_ms")},
-              {"decode_ms", jget(last, "decode_ms")},
-              {"decode_tok_s",
-               o.output_tokens && jint(jget(last, "generated")) && jget(last, "decode_ms").is_number() &&
-                       last["decode_ms"].get<double>() > 0
-                   ? json(py_round((double) jint(last["generated"]) / (last["decode_ms"].get<double>() / 1000), 1))
-                   : json(nullptr)},
+              {"engine_generated", opt(last.generated)},
+              {"prompt_ms", opt(last.prompt_ms)},
+              {"decode_ms", opt(last.decode_ms)},
+              {"decode_tok_s", o.output_tokens && last.generated.value_or(0) && last.decode_ms.value_or(0.0) > 0
+                                   ? json(py_round((double) *last.generated / (*last.decode_ms / 1000), 1))
+                                   : json(nullptr)},
               {"hit_rate", hit_rate_of(last)},
               {"pcie_share", pcie_share_of(last)},
-              {"ram_blobs", jget(last, "ram_blobs")},
-              {"file_blobs", jget(last, "file_blobs")},
-              {"file_mb", jget(last, "file_mb")},
-              {"drafts_offered", jget(last, "drafts_offered")},
-              {"drafts_accepted", jget(last, "drafts_accepted")}};
-    if (truthy(jget(last, "expert_tiers"))) h["expert_tiers"] = last["expert_tiers"];
+              {"ram_blobs", opt(last.ram_blobs)},
+              {"file_blobs", opt(last.file_blobs)},
+              {"file_mb", opt(last.file_mb)},
+              {"drafts_offered", opt(last.drafts_offered)},
+              {"drafts_accepted", opt(last.drafts_accepted)}};
+    if (truthy(last.expert_tiers)) h["expert_tiers"] = last.expert_tiers;
     return h;
 }
 
-void add_to_totals(json& t, int64_t seen, int64_t n, const json& last) {
-    t["requests"] = jint(t["requests"]) + 1;
-    t["prompt_tokens"] = jint(t["prompt_tokens"]) + seen;
-    t["reused"] = jint(t["reused"]) + jint(jget(last, "reused"));
-    t["output_tokens"] = jint(t["output_tokens"]) + n;
-    t["prompt_ms"] =
-        t["prompt_ms"].get<double>() + (jget(last, "prompt_ms").is_number() ? last["prompt_ms"].get<double>() : 0.0);
-    t["decode_ms"] =
-        t["decode_ms"].get<double>() + (jget(last, "decode_ms").is_number() ? last["decode_ms"].get<double>() : 0.0);
-    t["drafts_offered"] = jint(t["drafts_offered"]) + jint(jget(last, "drafts_offered"));
-    t["drafts_accepted"] = jint(t["drafts_accepted"]) + jint(jget(last, "drafts_accepted"));
+void Totals::add(int64_t seen, int64_t n, const DoneFigures& last) {
+    requests += 1;
+    prompt_tokens += seen;
+    reused += last.reused.value_or(0);
+    output_tokens += n;
+    prompt_ms += last.prompt_ms.value_or(0.0);
+    decode_ms += last.decode_ms.value_or(0.0);
+    drafts_offered += last.drafts_offered.value_or(0);
+    drafts_accepted += last.drafts_accepted.value_or(0);
+}
+
+json Totals::to_json() const {
+    json t = {{"since", since},
+              {"requests", requests},
+              {"prompt_tokens", prompt_tokens},
+              {"reused", reused},
+              {"output_tokens", output_tokens},
+              {"prompt_ms", prompt_ms},
+              {"decode_ms", decode_ms},
+              {"drafts_offered", drafts_offered},
+              {"drafts_accepted", drafts_accepted}};
+    if (tool_calls_from_reasoning) t["tool_calls_from_reasoning"] = *tool_calls_from_reasoning;
+    return t;
 }
 
 // ---------------------------------------------------------------------------------------------- Service
@@ -538,9 +549,7 @@ Service::Service(std::shared_ptr<Engine> engine_, const Tokenizer& tok_, std::sh
     prompts = std::make_unique<PromptEncoder>(tok);
     started_at = now_s();
     instance_id = random_hex(32);
-    totals = {{"since", started_at}, {"requests", 0},       {"prompt_tokens", 0},
-              {"reused", 0},         {"output_tokens", 0},  {"prompt_ms", 0.0},
-              {"decode_ms", 0.0},    {"drafts_offered", 0}, {"drafts_accepted", 0}};
+    totals.since = started_at;
     host_names = {"localhost", "127.0.0.1", "::1"};
 }
 
@@ -1176,7 +1185,7 @@ json Service::metrics(bool all_requests) {
             if (!all_requests && hist.size() >= 12) break;
             hist.push_back(*it);
         }
-        tot = totals;
+        tot = totals.to_json();
     }
     const double now = now_s();
     const bool busy = truthy(jget(s, "busy"));
@@ -1251,7 +1260,8 @@ json Service::metrics(bool all_requests) {
 std::string Service::prometheus() {
     // GET /metrics/prometheus: the totals and what runs under llama-server's names (llamacpp:*), the drafts and
     // requests as lamina:*; the two throughput gauges over the window between two scrapes, as llama.cpp keeps them
-    json s, t;
+    json s;
+    Totals t;
     size_t running;
     double d_prompt_n, d_prompt_s, d_pred_n, d_decode_s;
     int64_t prompt_n;
@@ -1261,24 +1271,23 @@ std::string Service::prometheus() {
         s = status;
         t = totals;
         running = live_reqs_.size() ? live_reqs_.size() : (size_t) truthy(jget(s, "busy"));
-        prompt_n = t["prompt_tokens"].get<int64_t>() - t["reused"].get<int64_t>();
-        prompt_s = t["prompt_ms"].get<double>() / 1000;
-        decode_s = t["decode_ms"].get<double>() / 1000;
+        prompt_n = t.prompt_tokens - t.reused;
+        prompt_s = t.prompt_ms / 1000;
+        decode_s = t.decode_ms / 1000;
         const auto [wpn, wps, wpred, wds] = scrape_bucket;
-        scrape_bucket = {prompt_n, prompt_s, t["output_tokens"].get<int64_t>(), decode_s};
+        scrape_bucket = {prompt_n, prompt_s, t.output_tokens, decode_s};
         d_prompt_n = (double) (prompt_n - wpn);
         d_prompt_s = prompt_s - wps;
-        d_pred_n = (double) (t["output_tokens"].get<int64_t>() - wpred);
+        d_pred_n = (double) (t.output_tokens - wpred);
         d_decode_s = decode_s - wds;
     }
     auto num = [](double v) { return py_repr(v); };
     const std::vector<std::tuple<std::string, std::string, std::string, std::string>> rows = {
         {"llamacpp:prompt_tokens_total", "counter", "Prompt tokens read", std::to_string(prompt_n)},
         {"llamacpp:prompt_tokens_cached_total", "counter", "Prompt tokens the conversation cache already held",
-         std::to_string(t["reused"].get<int64_t>())},
+         std::to_string(t.reused)},
         {"llamacpp:prompt_seconds_total", "counter", "Prompt read time", num(prompt_s)},
-        {"llamacpp:tokens_predicted_total", "counter", "Tokens generated",
-         std::to_string(t["output_tokens"].get<int64_t>())},
+        {"llamacpp:tokens_predicted_total", "counter", "Tokens generated", std::to_string(t.output_tokens)},
         {"llamacpp:tokens_predicted_seconds_total", "counter", "Generation time", num(decode_s)},
         {"llamacpp:prompt_tokens_seconds", "gauge", "Average prompt read throughput in tokens/s, since the last scrape",
          d_prompt_s > 0 ? num(d_prompt_n / d_prompt_s) : "0"},
@@ -1288,11 +1297,11 @@ std::string Service::prometheus() {
         {"llamacpp:requests_processing", "gauge", "Requests running", std::to_string(running)},
         {"llamacpp:requests_deferred", "gauge", "Requests waiting their turn",
          std::to_string(jget(s, "queued").get<int64_t>())},
-        {"lamina:requests_total", "counter", "Requests finished", std::to_string(t["requests"].get<int64_t>())},
+        {"lamina:requests_total", "counter", "Requests finished", std::to_string(t.requests)},
         {"lamina:drafts_offered_total", "counter", "Speculative draft tokens offered",
-         std::to_string(t["drafts_offered"].get<int64_t>())},
+         std::to_string(t.drafts_offered)},
         {"lamina:drafts_accepted_total", "counter", "Speculative draft tokens accepted",
-         std::to_string(t["drafts_accepted"].get<int64_t>())},
+         std::to_string(t.drafts_accepted)},
         {"lamina:model_loaded", "gauge", "1 while the model is loaded", loaded() ? "1" : "0"},
     };
     std::string out;
@@ -1309,7 +1318,7 @@ json Service::v1_status() {
     {
         std::lock_guard<std::mutex> lk(status_mu);
         s = status;
-        tot = totals;
+        tot = totals.to_json();
         last_t = last_timings;
         last_at = last_request_at;
         running = live_reqs_.size() ? live_reqs_.size() : (size_t) truthy(jget(s, "busy"));

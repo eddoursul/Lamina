@@ -49,7 +49,7 @@ int64_t admit_short_first() {
 /// the consumer stopped reading (a stop token, a stop string, a client that left): the request ends early
 struct ConsumerLeft {};
 
-thread_local json tl_last = json::object();
+thread_local DoneFigures tl_last;
 thread_local uint64_t tl_dones = 0;
 
 std::string join_ids(const std::vector<int32_t>& v) {
@@ -63,33 +63,37 @@ std::string join_ids(const std::vector<int32_t>& v) {
 
 /// #1869: a request that decoded in a slot and went back to the solo path ends with the solo DONE, which replaces the
 /// figures: the slot leg's decode time, tokens and prompt figures are kept to add to it
-void carry_leg(json& carry, const json& leg) {
-    auto num = [&](const char* k) { return jget(leg, k).is_number() ? leg[k].get<double>() : 0.0; };
-    carry["decode_ms"] = (carry.contains("decode_ms") ? carry["decode_ms"].get<double>() : 0.0) + num("decode_ms");
-    carry["generated"] =
-        (carry.contains("generated") ? carry["generated"].get<int64_t>() : 0) + (int64_t) num("generated");
-    if (!carry.contains("prompt_ms")) carry["prompt_ms"] = num("prompt_ms");
-    if (!jget(leg, "prompt_read").is_null() && !carry.contains("prompt_read"))
-        carry["prompt_read"] = leg["prompt_read"];
+struct Carry {
+    bool any = false;
+    double decode_ms = 0;
+    int64_t generated = 0;
+    std::optional<double> prompt_ms;      ///< the first leg's
+    std::optional<int64_t> prompt_read;   ///< the first leg's that had one
+};
+
+void carry_leg(Carry& carry, const DoneFigures& leg) {
+    carry.any = true;
+    carry.decode_ms += leg.decode_ms.value_or(0.0);
+    carry.generated += leg.generated.value_or(0);
+    if (!carry.prompt_ms) carry.prompt_ms = leg.prompt_ms.value_or(0.0);
+    if (leg.prompt_read && !carry.prompt_read) carry.prompt_read = leg.prompt_read;
 }
 
-json add_carry(const json& carry, json last) {
-    auto num = [&](const char* k) { return jget(last, k).is_number() ? last[k].get<double>() : 0.0; };
-    last["decode_ms"] = num("decode_ms") + jget(carry, "decode_ms").get<double>();
-    last["generated"] = (int64_t) num("generated") + jget(carry, "generated").get<int64_t>();
-    last["prompt_ms"] = std::max(num("prompt_ms"), jget(carry, "prompt_ms").get<double>());
-    if (carry.contains("prompt_read")) last["prompt_read"] = carry["prompt_read"];
-    return last;
+void add_carry(const Carry& carry, DoneFigures& last) {
+    last.decode_ms = last.decode_ms.value_or(0.0) + carry.decode_ms;
+    last.generated = last.generated.value_or(0) + carry.generated;
+    last.prompt_ms = std::max(last.prompt_ms.value_or(0.0), carry.prompt_ms.value_or(0.0));
+    if (carry.prompt_read) last.prompt_read = carry.prompt_read;
 }
 
 }   // namespace
 
-json& LaminaEngine::figures() { return batch_ ? tl_last : last; }
+DoneFigures& LaminaEngine::figures() { return batch_ ? tl_last : last; }
 void LaminaEngine::count_done() {
     if (batch_) ++tl_dones;
     else ++dones;
 }
-json LaminaEngine::last_figures() const { return batch_ ? tl_last : last; }
+DoneFigures LaminaEngine::last_figures() const { return batch_ ? tl_last : last; }
 uint64_t LaminaEngine::done_count() const { return batch_ ? tl_dones : dones.load(); }
 
 void LaminaEngine::start_batch() {
@@ -350,10 +354,10 @@ std::string LaminaEngine::drain_control(std::string_view until, int born, double
 void LaminaEngine::apply_bdone(const std::vector<std::string>& f) {
     // BDONE <slot> <produced> <finish> <ms> into this request's figures
     if (f.size() <= proto::kBdoneMs) return;
-    json& l = figures();
-    l["finish"] = f[proto::kBdoneFinish];
-    l["decode_ms"] = std::atof(f[proto::kBdoneMs].c_str());
-    if (digits(f[proto::kBdoneProduced])) l["generated"] = std::stoll(f[proto::kBdoneProduced]);
+    DoneFigures& l = figures();
+    l.finish = f[proto::kBdoneFinish];
+    l.decode_ms = std::atof(f[proto::kBdoneMs].c_str());
+    if (digits(f[proto::kBdoneProduced])) l.generated = std::stoll(f[proto::kBdoneProduced]);
 }
 
 std::string LaminaEngine::bdone_after_eos(int slot, double wait_s) {
@@ -518,14 +522,14 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
         p.ms = 0;
         p.reused = 0;
     });
-    tl_last = json::object();
+    tl_last = DoneFigures{};
     int born = gen_;
     const std::string keys = sampling_keys(sampling);
     std::vector<int32_t> out, prompt = ids;
     int64_t left = max_new;
-    json reused0;                  // the first read's reused tokens (a continued
-                                   // leg's count includes this request's own output)
-    json carry = json::object();   // #1869: the legs that ended in a hand-back to the solo path
+    std::optional<int64_t> reused0;   // the first read's reused tokens (a continued
+                                      // leg's count includes this request's own output)
+    Carry carry;                      // #1869: the legs that ended in a hand-back to the solo path
     auto beat = [&] {
         if (!on_beat()) throw ConsumerLeft();
     };
@@ -586,8 +590,8 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                 bdone_in = true;
             }
         }
-        if (!reused0.is_null()) tl_last["reused"] = reused0;
-        if (!carry.empty()) tl_last = add_carry(carry, tl_last);
+        if (reused0) tl_last.reused = reused0;
+        if (carry.any) add_carry(carry, tl_last);
         if (holding) {
             ctl_.unlock();
             holding = false;
@@ -659,12 +663,12 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                 phase = "none";   // its DONE is read
                 if (done_finish() == proto::kFinishNonfinite)
                     throw EngineNonFinite("the engine's logits became non-finite (#879)");
-                const std::string finish = jstr(tl_last, "finish");
+                const std::string finish = tl_last.finish;
                 left = max_new - (int64_t) out.size();
                 if (cancel.is_set() || left <= 0 || finish == proto::kFinishStop || finish == proto::kFinishLength ||
                     (!out.empty() && end_ids_.count(out.back())))
                     return;
-                if (reused0.is_null()) reused0 = jget(tl_last, "reused");
+                if (!reused0) reused0 = tl_last.reused;
                 carry_leg(carry, tl_last);   // #1869: the slot's admission and BDONE replace these figures
                 prompt = ids;                // promoted: it continues in a batch slot from here
                 prompt.insert(prompt.end(), out.begin(), out.end());
@@ -883,7 +887,7 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                         free_slot(*slot);
                         slot.reset();
                         gen0.reset();
-                        if (reused0.is_null()) reused0 = jget(tl_last, "reused");
+                        if (!reused0) reused0 = tl_last.reused;
                         prompt = ids;
                         prompt.insert(prompt.end(), out.begin(), out.end());
                         left = max_new - (int64_t) out.size();

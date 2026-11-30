@@ -49,6 +49,17 @@ struct Prepared {
     int64_t max_new = 0;
 };
 
+/// the requests answered since the server started (/metrics' "totals")
+struct Totals {
+    double since = 0;
+    int64_t requests = 0, prompt_tokens = 0, reused = 0, output_tokens = 0;
+    double prompt_ms = 0, decode_ms = 0;
+    int64_t drafts_offered = 0, drafts_accepted = 0;
+    std::optional<int64_t> tool_calls_from_reasoning;   ///< since the first request one was rescued or refused in
+    void add(int64_t seen, int64_t n, const DoneFigures& last);   ///< a request: its prompt seen, its tokens
+    json to_json() const;
+};
+
 class Service {
 public:
     Service(std::shared_ptr<Engine> engine, const Tokenizer& tok, std::shared_ptr<ChatTemplate> tpl, std::string model,
@@ -107,7 +118,7 @@ public:
     json status = {{"busy", false}, {"queued", 0}};
     std::deque<std::pair<double, int64_t>> rate;   ///< (time, generated) for the live tok/s window
     std::deque<json> history;                      ///< the last finished requests, newest last
-    json totals;
+    Totals totals;
     json last_timings;
     std::optional<double> last_request_at;
     double started_at;
@@ -280,9 +291,11 @@ std::optional<std::vector<int32_t>> focused_recovery_prompt(const Tokenizer& tok
                                                             const std::vector<int32_t>& generated);
 std::optional<std::string> held_departure(const Tokenizer& tok, const Held& held, const std::vector<int32_t>& ids,
                                           int64_t reused);
-int64_t prompt_tokens_seen(int64_t prompt_tokens, const json& last);
-json request_timings(int64_t prompt_tokens, int64_t generated, const json& last);
-json request_stats(const std::vector<json>& segments);
+int64_t prompt_tokens_seen(int64_t prompt_tokens, const DoneFigures& last);
+json request_timings(int64_t prompt_tokens, int64_t generated, const DoneFigures& last);
+/// one API request's figures from its passes' DONEs (a reasoning budget's continuation is another pass): the input
+/// and the cache as the first pass saw them, the work summed (no DONE: every field unset)
+DoneFigures request_stats(const std::vector<DoneFigures>& segments);
 /// what a finished request's history row holds beside its engine's figures
 struct RequestOutcome {
     std::string id;
@@ -295,12 +308,10 @@ struct RequestOutcome {
     int reasoning_recoveries = 0;
     double reasoning_repeat_coverage = 0;
 };
-json hit_rate_of(const json& last);     ///< the expert cache's hits a lookup (null: no lookups)
-json pcie_share_of(const json& last);   ///< the routed experts another GPU or PCIe took (null: none)
+json hit_rate_of(const DoneFigures& last);     ///< the expert cache's hits a lookup (null: no lookups)
+json pcie_share_of(const DoneFigures& last);   ///< the routed experts another GPU or PCIe took (null: none)
 /// the request's row of /v1/history (`last`: request_stats of its DONEs)
-json history_row(const RequestOutcome& o, const json& last);
-/// the request added to the totals (/metrics)
-void add_to_totals(json& totals, int64_t seen, int64_t n, const json& last);
+json history_row(const RequestOutcome& o, const DoneFigures& last);
 double now_s();    ///< time.time()
 double mono_s();   ///< time.perf_counter(): the request records' clock
 

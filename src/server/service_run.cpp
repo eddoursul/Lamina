@@ -594,7 +594,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
         if (!sampling.is_object()) sampling = json::object();
         sampling["lamina_lora"] = ls;
     }
-    std::vector<json> segments;   // each pass's own DONE (a reasoning-budget continuation is another pass)
+    std::vector<DoneFigures> segments;   // each pass's own DONE (a reasoning-budget continuation is another pass)
     json* tr = trace;
     const double waiting = mono_s();
     std::optional<double> first_engine_token_s;
@@ -676,7 +676,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
         // #266: this request's status, history and totals while still holding the turn
         std::lock_guard<std::mutex> lk(status_mu);
         if (truthy(jget(st, "busy")) && !timed_out) {
-            const json last = request_stats(segments);   // only this request's own DONEs count
+            const DoneFigures last = request_stats(segments);   // only this request's own DONEs count
             const double started = jget(st, "started").is_number() ? st["started"].get<double>() : now_s();
             const json hit_rate = hit_rate_of(last), pcie_share = pcie_share_of(last);
             const int64_t seen = prompt_tokens_seen((int64_t) ids.size(), last);
@@ -693,14 +693,13 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             o.reasoning_repeat_coverage = repeat_coverage;
             history.push_back(history_row(o, last));
             while (history.size() > 500) history.pop_front();
-            add_to_totals(totals, seen, n, last);
+            totals.add(seen, n, last);
             const std::optional<double> ft0 = jget(st, "first_token").is_number()
                                                   ? std::optional<double>(st["first_token"].get<double>())
                                                   : std::nullopt;
             if (observe_latencies)
                 observe_latencies(ft0 ? std::optional<double>(*ft0 - started) : std::nullopt, n,
-                                  (jget(last, "decode_ms").is_number() ? last["decode_ms"].get<double>() : 0.0) / 1000,
-                                  now_s() - started);
+                                  last.decode_ms.value_or(0.0) / 1000, now_s() - started);
             if (!segments.empty()) {   // the engine's clock for THIS request
                 timings = request_timings(seen, n, last);
                 if (timings.is_object()) {
@@ -929,7 +928,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             auto after_pass = [&] {
                 if (engine->done_count() != dones_before) segments.push_back(engine->last_figures());
                 if (held_before && !segments.empty()) {
-                    const auto note = held_departure(tok, *held_before, prompt, jint(jget(segments[0], "reused")));
+                    const auto note = held_departure(tok, *held_before, prompt, segments[0].reused.value_or(0));
                     held_before.reset();
                     if (note) say(*note);
                 }
@@ -1162,7 +1161,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
     if (parser.rescued || parser.refused) {
         {
             std::lock_guard<std::mutex> lk(status_mu);
-            totals["tool_calls_from_reasoning"] = jint(jget(totals, "tool_calls_from_reasoning")) + parser.rescued;
+            totals.tool_calls_from_reasoning = totals.tool_calls_from_reasoning.value_or(0) + parser.rescued;
         }
         say("[lamina] tool calls inside the thinking: " + std::to_string(parser.rescued) + " read as calls, " +
             std::to_string(parser.refused) + " kept as reasoning (quoted, or the turn did not end on a stop)");
@@ -1173,7 +1172,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
     }
     json done = {{"finish", finish},   {"completion_tokens", n},         {"reused", jint(jget(timings, "cache_n"))},
                  {"timings", timings}, {"reasoning_tokens", thinking_n}, {"reasoning_recoveries", recovery_count}};
-    if (!segments.empty() && segments.back().contains("scores")) done["scores"] = segments.back()["scores"];
+    if (!segments.empty() && !segments.back().scores.is_null()) done["scores"] = segments.back().scores;
     if (stops && stops->hit) done["stop_sequence"] = *stops->hit;
     sink("done", done, nullptr);
 }

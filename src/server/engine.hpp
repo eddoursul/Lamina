@@ -41,6 +41,22 @@ inline constexpr double kRateFloorS = 0.25;
 /// ...and over the last this many seconds where the request's token times reach that far
 inline constexpr double kRateWindowS = 2.0;
 
+/// A request's figures, as its DONE line (BDONE with batch slots) and the notes before it gave them: every field
+/// unset where the line said nothing of it (an older engine's shorter line, BDONE's few fields, no DONE yet)
+struct DoneFigures {
+    std::optional<int64_t> generated, prompt_tokens;
+    std::optional<double> prompt_ms, decode_ms;
+    std::string finish;   ///< the finish word (serve_protocol.hpp's), "" before one came
+    std::optional<int64_t> drafts_accepted, drafts_offered, reused;   ///< the speculative drafts, the reused prompt
+    std::optional<int64_t> hits, lookups;                             ///< the expert cache's
+    std::optional<int64_t> ram_blobs, file_blobs;                     ///< the experts read from RAM and the file
+    std::optional<double> file_mb;
+    std::optional<int64_t> prompt_read;   ///< the prompt's tokens the engine read (a cancel's: in part)
+    std::optional<int64_t> offloaded;     ///< routed experts another GPU computed or the GPU read over PCIe
+    json scores = nullptr;                ///< LP's: a token's logprob by its id (null: no LP line)
+    json expert_tiers = nullptr;          ///< TIERS' fields (null: no TIERS line)
+};
+
 /// a client left while its request waited for the engine
 struct QueueCancelled : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -142,7 +158,7 @@ public:
     virtual std::vector<int32_t> drained_tokens() const { return drained; }
 
     /// the figures of this thread's request's last DONE (with batch slots each request has its own)
-    virtual json last_figures() const { return last; }
+    virtual DoneFigures last_figures() const { return last; }
     /// DONE lines this thread's request read so far (a request's own came when this moved)
     virtual uint64_t done_count() const { return dones.load(); }
     /// --batch: each slot - kSlotIdle (the tokens it holds), kSlotReading or kSlotDecoding (null without batch slots)
@@ -154,7 +170,7 @@ public:
     virtual json cache_view() { return nullptr; }
 
     // what the last request left (read by its own thread after generate returns)
-    json last = json::object();   ///< the DONE line's figures (and its LP / TIERS notes)
+    DoneFigures last;   ///< the DONE line's figures (and its LP / TIERS notes)
     std::atomic<uint64_t> dones{0};
     std::optional<Held> held;       ///< after a text request that ended with DONE
     std::vector<int32_t> drained;   ///< the tokens the engine sent after a STOP (it holds them)
@@ -230,7 +246,7 @@ public:
     static std::string sampling_keys(const json& sampling);
     /// the engine's start: READY within this many seconds (0: no limit)
     static double ready_timeout_s;
-    json last_figures() const override;
+    DoneFigures last_figures() const override;
     uint64_t done_count() const override;
     json slots_view() override;
     std::pair<int, int> admission() override;
@@ -256,7 +272,7 @@ private:
     void cache_line(const std::string& line);
     void parse_done(const std::string& line);
     EngineSilent silent(const std::string& what);
-    json& figures();   ///< where parse_done writes: `last`, or this thread's with batch slots
+    DoneFigures& figures();   ///< where parse_done writes: `last`, or this thread's with batch slots
     void count_done();
 
     // ---- --batch (engine_batch.cpp): several requests at once in the engine's batch slots
@@ -317,7 +333,7 @@ private:
     std::atomic<bool> finished_{true};   ///< the engine thread has returned
     std::atomic<int> rc_{-1};
     bool unloaded_ = true;
-    json pending_ = json::object();   ///< the request's LP / TIERS notes until its DONE
+    json pending_scores_ = nullptr, pending_tiers_ = nullptr;   ///< the request's LP / TIERS notes until its DONE
     std::string silent_note_;
     std::mutex cache_mu_;
     json cache_ = json::object();   ///< the last CACHE line (the Monitor's Conversation cache card)

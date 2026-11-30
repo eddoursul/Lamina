@@ -411,7 +411,7 @@ bool LaminaEngine::note_line(const std::string& line) {
             if (c == std::string::npos) continue;
             scores[f[i].substr(0, c)] = std::atof(f[i].c_str() + c + 1);
         }
-        pending_["scores"] = scores;
+        pending_scores_ = scores;
         return true;
     }
     if (f[0] == proto::kTiers) {
@@ -422,7 +422,7 @@ bool LaminaEngine::note_line(const std::string& line) {
             const std::string v = f[i].substr(eq + 1);
             if (digits(v, true)) tiers[f[i].substr(0, eq)] = std::atoll(v.c_str());   // a malformed field is left out
         }
-        pending_["expert_tiers"] = tiers;
+        pending_tiers_ = tiers;
         return true;
     }
     return false;
@@ -470,38 +470,34 @@ void LaminaEngine::parse_done(const std::string& line) {
     const std::vector<std::string> f = split_ws(line);
     auto i = [&](size_t k) { return k < f.size() ? (int64_t) std::atoll(f[k].c_str()) : 0; };
     auto d = [&](size_t k) { return k < f.size() ? std::atof(f[k].c_str()) : 0.0; };
-    json& fig = figures();
-    fig = {{"generated", i(proto::kDoneGenerated)},
-           {"prompt_tokens", i(proto::kDonePrompt)},
-           {"prompt_ms", d(proto::kDonePromptMs)},
-           {"decode_ms", d(proto::kDoneDecodeMs)},
-           {"finish", f.size() > proto::kDoneFinish ? f[proto::kDoneFinish] : ""}};
-    for (auto it = pending_.begin(); it != pending_.end(); ++it) fig[it.key()] = it.value();
-    pending_ = json::object();
+    DoneFigures& fig = figures();
+    fig = DoneFigures{};
+    fig.generated = i(proto::kDoneGenerated);
+    fig.prompt_tokens = i(proto::kDonePrompt);
+    fig.prompt_ms = d(proto::kDonePromptMs);
+    fig.decode_ms = d(proto::kDoneDecodeMs);
+    fig.finish = f.size() > proto::kDoneFinish ? f[proto::kDoneFinish] : "";
+    fig.scores = std::move(pending_scores_);
+    fig.expert_tiers = std::move(pending_tiers_);
+    pending_scores_ = pending_tiers_ = nullptr;
     count_done();
-    // the fields an older engine leaves out: each group where the line has it
+    // the fields an older engine leaves out: each group where the line has it (its words name nothing the server reads)
     if (f.size() > proto::kDoneReused) {
-        fig["drafts_accepted"] = i(proto::kDoneAccepted);
-        fig["drafts_offered"] = i(proto::kDoneOffered);
-        fig["reused"] = i(proto::kDoneReused);
+        fig.drafts_accepted = i(proto::kDoneAccepted);
+        fig.drafts_offered = i(proto::kDoneOffered);
+        fig.reused = i(proto::kDoneReused);
     }
     if (f.size() > proto::kDoneLookups) {
-        fig["hits"] = i(proto::kDoneHits);
-        fig["lookups"] = i(proto::kDoneLookups);
+        fig.hits = i(proto::kDoneHits);
+        fig.lookups = i(proto::kDoneLookups);
     }
     if (f.size() > proto::kDoneFileMb) {
-        fig["ram_blobs"] = i(proto::kDoneRamBlobs);
-        fig["file_blobs"] = i(proto::kDoneFileBlobs);
-        fig["file_mb"] = d(proto::kDoneFileMb);
+        fig.ram_blobs = i(proto::kDoneRamBlobs);
+        fig.file_blobs = i(proto::kDoneFileBlobs);
+        fig.file_mb = d(proto::kDoneFileMb);
     }
-    if (f.size() > proto::kDonePromptRead) fig["prompt_read"] = i(proto::kDonePromptRead);
-    if (f.size() > proto::kDoneOffloaded) fig["offloaded"] = i(proto::kDoneOffloaded);
-    for (size_t k = proto::kDoneWords; k < f.size(); ++k) {
-        const size_t eq = f[k].find('=');
-        if (eq == std::string::npos) continue;
-        const std::string key = f[k].substr(0, eq), v = f[k].substr(eq + 1);
-        if ((key == "chunk" || key == "experts_streamed") && digits(v, true)) fig[key] = std::atoll(v.c_str());
-    }
+    if (f.size() > proto::kDonePromptRead) fig.prompt_read = i(proto::kDonePromptRead);
+    if (f.size() > proto::kDoneOffloaded) fig.offloaded = i(proto::kDoneOffloaded);
 }
 
 std::string LaminaEngine::sampling_keys(const json& s) {
@@ -576,7 +572,7 @@ void LaminaEngine::generate(const std::vector<int32_t>& ids, int64_t max_new, co
     }
     std::vector<int32_t> sent;   // every token of this request, the drained ones too
     update_progress([](Progress& p) { p = Progress{}; });
-    pending_ = json::object();
+    pending_scores_ = pending_tiers_ = nullptr;
     // an image request takes the same sampling keys as text
     std::string head = embeddings.empty()
                            ? "GEN " + std::to_string(max_new) + sampling_keys(sampling)
@@ -627,7 +623,7 @@ void LaminaEngine::generate(const std::vector<int32_t>& ids, int64_t max_new, co
             }
             if (proto::is_line(l, proto::kDone)) {
                 parse_done(l);
-                if (embeddings.empty() && jstr(last, "finish") != proto::kFinishNonfinite) {
+                if (embeddings.empty() && last.finish != proto::kFinishNonfinite) {
                     Held h{ids.size(), ids};
                     h.ids.insert(h.ids.end(), sent.begin(), sent.end());
                     held = std::move(h);
@@ -731,7 +727,7 @@ void LaminaEngine::generate(const std::vector<int32_t>& ids, int64_t max_new, co
         } else if (proto::is_line(l, proto::kDone)) {
             parse_done(l);
             done = true;
-            if (jstr(last, "finish") == proto::kFinishNonfinite)
+            if (last.finish == proto::kFinishNonfinite)
                 throw EngineNonFinite("the engine's logits became non-finite (#879)");
             if (embeddings.empty()) {
                 Held h{ids.size(), ids};
