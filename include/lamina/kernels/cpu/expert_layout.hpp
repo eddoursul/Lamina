@@ -7,6 +7,7 @@
 // takes the model's table, which its run reads from the pack (core::ExpertSource::layout() hands it on).
 #pragma once
 
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/cpu/hadamard.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
@@ -77,7 +78,7 @@ bool cpu_mwaitx_ok();
 /// Whether a native pack's layer of this ggml type runs on Lamina's own Q2_0 kernels (q2_rows_any's AVX-512, AVX2 and
 /// AVX rungs).  On a CPU without AVX (an older-CPU build: ggml-cpu compiled for its SSE; LAMINA_FORCE_ISA=sse) a Q2_0
 /// layer takes ggml-cpu's own Q2_0 vec_dot like every other native type: slower, but it runs.
-inline bool q2_native_kernels(int type) { return type == 42 && cpu_avx1_ok(); }
+inline bool q2_native_kernels(int type) { return type == GgmlType::Q2_0 && cpu_avx1_ok(); }
 /// The CPU's brand string (CPUID 0x80000002..4), for messages; "unknown" when it has none.
 std::string cpu_name();
 /// Q2_0 GGUF rows / activation quantizer on the kernels this CPU has.

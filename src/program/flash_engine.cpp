@@ -9,6 +9,7 @@
 #include "kv_grow.hpp"
 #include "lamina/artifact/draft_layer.hpp"
 #include "lamina/artifact/drafter.hpp"
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_split.hpp"
 #include "lamina/core/adaptive_tier.hpp"
 #include "lamina/core/control_vector.hpp"
@@ -393,7 +394,7 @@ int FlashEngine::read_model() {
         }
         // exact's kernels cover the K-quant files' formats: refuse others here rather than at the first hit
         if (f.exact && (!lamina::kernels::native_expert_exact_supported(f.gu_type, f.d_type, f.gu_act, f.d_act) ||
-                        ((f.gu_type == 13 || f.d_type == 13) && q5k_mins < 0))) {
+                        ((f.gu_type == GgmlType::Q5_K || f.d_type == GgmlType::Q5_K) && q5k_mins < 0))) {
             std::fprintf(stderr,
                          "lamina: --expert-math exact has no bit-exact GPU kernels for layer "
                          "%lld's experts (GGML types %d / %d, activations %d / %d; Q5_K needs this build's "

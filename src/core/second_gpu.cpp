@@ -1,6 +1,7 @@
 // src/core/second_gpu.cpp - see include/lamina/core/second_gpu.hpp.
 #include "lamina/core/second_gpu.hpp"
 
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/cpu/hadamard.hpp"
@@ -180,12 +181,12 @@ bool SecondGpu::graph_for(const lamina::kernels::cpu::NativeFmt& f, int groups, 
             // one kernel copies the plan and the activations in (a copy node costs ~15 us on this link: one each
             // made a share's rows ~10 us later); the grouped kernels read the group count from the plan and skip the
             // groups past it
-            const int64_t act_bytes = L.gu_act == 15 ? (n_embd_ / 256) * 292 : (n_embd_ / 32) * 36;
+            const int64_t act_bytes = L.gu_act == GgmlType::Q8_K ? (n_embd_ / 256) * 292 : (n_embd_ / 32) * 36;
             const lamina::kernels::MappedCopy in[2] = {{d_plan_, m_plan_, (int64_t) P.bytes / 4},
                                                        {d_xq_, m_x_, (max_t_ * act_bytes / 4 + 3) & ~3ll}};
             lamina::kernels::copy_from_mapped_multi(in, 2, s_);
         }
-        const int64_t xq_stride = L.gu_act == 15 ? (n_embd_ / 256) * 292 : (n_embd_ / 32) * 36;
+        const int64_t xq_stride = L.gu_act == GgmlType::Q8_K ? (n_embd_ / 256) * 292 : (n_embd_ / 32) * 36;
         lamina::kernels::native_expert_grouped(L, p64 + part * cap_, pi + P.starts[part], pi + part, pi + P.dst,
                                                pi + P.tok, groups, cap_, d_xq_, xq_stride, d_scratch_, d_rows_, s_);
         lamina::kernels::native_expert_rows_out(d_rows_, pi + part, pi + P.starts[part], pi + P.dst, n_embd_, cap_,

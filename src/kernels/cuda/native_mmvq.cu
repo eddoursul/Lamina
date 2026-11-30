@@ -23,6 +23,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/dp4a.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/native_mma.hpp"
@@ -1763,8 +1764,8 @@ void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y, int n
 bool native_mmvq_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_in, int ncols, void* stream) {
     using F = SmallTraits<Q80Block, 8>;
     // (a row of fewer blocks than an iteration takes, and the generic multi-column layout, are other kernels)
-    if (ggml_type != 8 || jobs == nullptr || n_jobs < 1 || n_jobs > kMmvqJobs || ncols < 1 || ncols > MAX_NCOLS ||
-        n_in <= 0 || n_in % 32 != 0 || n_in / F::DIV < F::BPI || !g_multi_exact)
+    if (ggml_type != GgmlType::Q8_0 || jobs == nullptr || n_jobs < 1 || n_jobs > kMmvqJobs || ncols < 1 ||
+        ncols > MAX_NCOLS || n_in <= 0 || n_in % 32 != 0 || n_in / F::DIV < F::BPI || !g_multi_exact)
         return false;
     MmvqJobTable jt{};
     int rows = 0;
@@ -1793,8 +1794,8 @@ bool native_mmvq_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_in, 
 
 bool native_mmvq_il_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_in, int ncols, void* stream) {
     constexpr int R = 2;   // (Q8_0's rows a warp at 3+ columns, il_rows)
-    if (ggml_type != 8 || jobs == nullptr || n_jobs < 1 || n_jobs > kMmvqJobs || ncols < 2 || ncols > MAX_NCOLS ||
-        n_in <= 0 || n_in % 32 != 0 || !g_multi_exact)
+    if (ggml_type != GgmlType::Q8_0 || jobs == nullptr || n_jobs < 1 || n_jobs > kMmvqJobs || ncols < 2 ||
+        ncols > MAX_NCOLS || n_in <= 0 || n_in % 32 != 0 || !g_multi_exact)
         return false;
     MmvqIlJobTable jt{};
     int groups = 0;
@@ -1825,61 +1826,63 @@ bool native_mmvq_il_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_i
 }
 
 bool native_mmvq_supported(int ggml_type) noexcept {
-    return ggml_type == 2 || ggml_type == 6 || ggml_type == 8 || ggml_type == 11 || ggml_type == 12 ||
-           ggml_type == 13 || ggml_type == 14 || ggml_type == 20 || ggml_type == 23 || ggml_type == 42 ||
-           ggml_type == 16 || ggml_type == 17 || ggml_type == 18 || ggml_type == 21 || ggml_type == 22 ||
-           ggml_type == 29;
+    return ggml_type == GgmlType::Q4_0 || ggml_type == GgmlType::Q5_0 || ggml_type == GgmlType::Q8_0 ||
+           ggml_type == GgmlType::Q3_K || ggml_type == GgmlType::Q4_K || ggml_type == GgmlType::Q5_K ||
+           ggml_type == GgmlType::Q6_K || ggml_type == GgmlType::IQ4_NL || ggml_type == GgmlType::IQ4_XS ||
+           ggml_type == GgmlType::Q2_0 || ggml_type == GgmlType::IQ2_XXS || ggml_type == GgmlType::IQ2_XS ||
+           ggml_type == GgmlType::IQ3_XXS || ggml_type == GgmlType::IQ3_S || ggml_type == GgmlType::IQ2_S ||
+           ggml_type == GgmlType::IQ1_M;
 }
 
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     int block_elems, block_bytes;
     switch (ggml_type) {
-        case 2:
+        case GgmlType::Q4_0:
             block_elems = 32;
             block_bytes = 18;
             break;
-        case 6:
+        case GgmlType::Q5_0:
             block_elems = 32;
             block_bytes = 22;
             break;
-        case 8:
+        case GgmlType::Q8_0:
             block_elems = 32;
             block_bytes = 34;
             break;
-        case 20:
+        case GgmlType::IQ4_NL:
             block_elems = 32;
             block_bytes = 18;
             break;
-        case 11:
+        case GgmlType::Q3_K:
             block_elems = 256;
             block_bytes = 110;
             break;
-        case 12:
+        case GgmlType::Q4_K:
             block_elems = 256;
             block_bytes = 144;
             break;
-        case 13:
+        case GgmlType::Q5_K:
             block_elems = 256;
             block_bytes = 176;
             break;
-        case 14:
+        case GgmlType::Q6_K:
             block_elems = 256;
             block_bytes = 210;
             break;
-        case 23:
+        case GgmlType::IQ4_XS:
             block_elems = 256;
             block_bytes = 136;
             break;
-        case 42:
+        case GgmlType::Q2_0:
             block_elems = 64;
             block_bytes = 18;
             break;
-        case 16:
-        case 17:
-        case 18:
-        case 21:
-        case 22:
-        case 29:
+        case GgmlType::IQ2_XXS:
+        case GgmlType::IQ2_XS:
+        case GgmlType::IQ3_XXS:
+        case GgmlType::IQ3_S:
+        case GgmlType::IQ2_S:
+        case GgmlType::IQ1_M:
             block_elems = 256;
             block_bytes = (int) iq_row_bytes(ggml_type, 256);
             break;
@@ -1897,22 +1900,22 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
                  void* stream) {
     switch (ggml_type) {
-        case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-        case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-        case 8: native_q8_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-        case 20: native_iq4_nl_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-        case 11: native_q3_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-        case 12: native_q4_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-        case 13: native_q5_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-        case 14: native_q6_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-        case 23: native_iq4_xs_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-        case 42: native_q2_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-        case 16:
-        case 17:
-        case 18:
-        case 21:
-        case 22:
-        case 29: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+        case GgmlType::Q4_0: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+        case GgmlType::Q5_0: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+        case GgmlType::Q8_0: native_q8_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+        case GgmlType::IQ4_NL: native_iq4_nl_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+        case GgmlType::Q3_K: native_q3_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+        case GgmlType::Q4_K: native_q4_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+        case GgmlType::Q5_K: native_q5_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+        case GgmlType::Q6_K: native_q6_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+        case GgmlType::IQ4_XS: native_iq4_xs_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+        case GgmlType::Q2_0: native_q2_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+        case GgmlType::IQ2_XXS:
+        case GgmlType::IQ2_XS:
+        case GgmlType::IQ3_XXS:
+        case GgmlType::IQ3_S:
+        case GgmlType::IQ2_S:
+        case GgmlType::IQ1_M: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
         default: throw std::invalid_argument("unsupported native MMVQ GGML type");
     }
 }
@@ -2001,7 +2004,8 @@ void native_mmvq_il_tune(int rows, bool one) {
 namespace {
 /// The formats with native_mmvq_il's own kernels (IQ4_XS, Q4_K, Q5_K, Q6_K, Q8_0; the i-quants' are iq_mmvq_il's)
 bool il_format(int ggml_type) noexcept {
-    return ggml_type == 23 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 8;
+    return ggml_type == GgmlType::IQ4_XS || ggml_type == GgmlType::Q4_K || ggml_type == GgmlType::Q5_K ||
+           ggml_type == GgmlType::Q6_K || ggml_type == GgmlType::Q8_0;
 }
 }   // namespace
 
@@ -2025,18 +2029,18 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
         iq_mmvq_il(ggml_type, weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream, r);
         return;
     }
-    validate_shape(n_in, ncols, ggml_type == 8 ? Q8K : QK);
+    validate_shape(n_in, ncols, ggml_type == GgmlType::Q8_0 ? Q8K : QK);
     validate_pointer(weights);
     validate_pointer(ncols == 1 ? x_q8_1 : x_il);
     validate_pointer(y);
     validate_stream(stream);
     const auto s = static_cast<cudaStream_t>(stream);
     switch (ggml_type) {
-        case 23: launch_il_rows<IlIQ4XS>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
-        case 12: launch_il_rows<IlQ4K>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
-        case 13: launch_il_rows<IlQ5K>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
-        case 14: launch_il_rows<IlQ6K>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
-        case 8: launch_il_rows<IlQ80>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
+        case GgmlType::IQ4_XS: launch_il_rows<IlIQ4XS>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
+        case GgmlType::Q4_K: launch_il_rows<IlQ4K>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
+        case GgmlType::Q5_K: launch_il_rows<IlQ5K>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
+        case GgmlType::Q6_K: launch_il_rows<IlQ6K>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
+        case GgmlType::Q8_0: launch_il_rows<IlQ80>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
     }
     launch_check();
 }

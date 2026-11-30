@@ -8,6 +8,8 @@
 // means in llama.cpp.  Activations are q8_1 (32 values, fp16 scale and fp16 sum), the llama.cpp CUDA contract.
 #pragma once
 
+#include "lamina/artifact/ggml_type.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -45,8 +47,8 @@ void iq_dequant_experts_f16(int gu_type, int d_type, const uint8_t* const* blobs
 /// The layout of one native expert blob: [gate rows | up rows | down rows], raw GGUF blocks.
 struct NativeExpertLayout {
     int gu_type = -1, d_type = -1;
-    int gu_act = 9, d_act = 9;   // ggml vec_dot activation types
-    bool q5k_fma = true;         // exact Q5_K dots: the mins' sum as one FMA (cpu::NativeFmt::q5k_fma)
+    int gu_act = GgmlType::Q8_1, d_act = GgmlType::Q8_1;   // ggml vec_dot activation types
+    bool q5k_fma = true;   // exact Q5_K dots: the mins' sum as one FMA (cpu::NativeFmt::q5k_fma)
     int64_t n_embd = 0, n_ff = 0;
     size_t gu_row = 0, d_row = 0;      // bytes per row
     size_t up_off = 0, down_off = 0;   // byte offsets inside the blob

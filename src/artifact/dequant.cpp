@@ -1,8 +1,11 @@
 // src/artifact/dequant.cpp - the `lamina-dequant` CLI (dequantize a GGUF tensor and dump F32).
 // The dequantizers themselves are header-only in include/lamina/artifact/dequant.hpp.
 #include "lamina/artifact/dequant.hpp"
+#include "lamina/artifact/ggml_type.hpp"
 
 #ifdef LAMINA_DEQUANT_SELFTEST
+using lamina::GgmlType;
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::printf("usage: dequant <file.gguf>\n");
@@ -12,7 +15,7 @@ int main(int argc, char** argv) {
         lamina::GgufFile g(argv[1]);
         int checked = 0, bad = 0;
         for (const auto& t : g.tensors()) {
-            if (t.type != 42) continue;   // Q2_0 only for now
+            if (t.type != GgmlType::Q2_0) continue;   // Q2_0 only for now
             if (checked >= 8) break;
             const uint8_t* base = g.tensor_data(t);
             const uint64_t nblocks = t.elements() / 64;
@@ -52,28 +55,23 @@ int main(int argc, char** argv) {
         }
         // Q5_0 cross-check on the same 64-block window gguf-py is given, using the first Q5_0 tensor.
         for (const auto& t : g.tensors()) {
-            if (t.type != 6 && t.type != 20 && t.type != 14 && t.type != 12 && t.type != 13 && t.type != 11 &&
-                t.type != 23)
+            if (t.type != GgmlType::Q5_0 && t.type != GgmlType::IQ4_NL && t.type != GgmlType::Q6_K &&
+                t.type != GgmlType::Q4_K && t.type != GgmlType::Q5_K && t.type != GgmlType::Q3_K &&
+                t.type != GgmlType::IQ4_XS)
                 continue;
             const uint8_t* base = g.tensor_data(t);
-            const int bsz =
-                (t.type == 20)
-                    ? 18
-                    : (t.type == 14
-                           ? 210
-                           : (t.type == 12 ? 144
-                                           : (t.type == 13 ? 176 : (t.type == 11 ? 110 : (t.type == 23 ? 136 : 22)))));
-            const int nel = (t.type == 14 || t.type == 12 || t.type == 13 || t.type == 11 || t.type == 23) ? 256 : 32;
+            int nel = 0, bsz = 0;   // elements and bytes a block
+            lamina::block_geometry(t.type, nel, bsz);
             const uint64_t nb = t.elements() / (uint64_t) nel;
             double sum = 0, sumabs = 0;
             for (uint64_t b = 0; b < nb && b < 64; ++b) {
                 float out[256];
-                if (t.type == 20) lamina::dequantize_iq4_nl(base + b * bsz, out);
-                else if (t.type == 14) lamina::dequantize_q6_K(base + b * bsz, out);
-                else if (t.type == 12) lamina::dequantize_q4_K(base + b * bsz, out);
-                else if (t.type == 13) lamina::dequantize_q5_K(base + b * bsz, out);
-                else if (t.type == 11) lamina::dequantize_q3_K(base + b * bsz, out);
-                else if (t.type == 23) lamina::dequantize_iq4_xs(base + b * bsz, out);
+                if (t.type == GgmlType::IQ4_NL) lamina::dequantize_iq4_nl(base + b * bsz, out);
+                else if (t.type == GgmlType::Q6_K) lamina::dequantize_q6_K(base + b * bsz, out);
+                else if (t.type == GgmlType::Q4_K) lamina::dequantize_q4_K(base + b * bsz, out);
+                else if (t.type == GgmlType::Q5_K) lamina::dequantize_q5_K(base + b * bsz, out);
+                else if (t.type == GgmlType::Q3_K) lamina::dequantize_q3_K(base + b * bsz, out);
+                else if (t.type == GgmlType::IQ4_XS) lamina::dequantize_iq4_xs(base + b * bsz, out);
                 else lamina::dequantize_q5_0(base + b * bsz, out);
                 for (int j = 0; j < nel; ++j) {
                     sum += out[j];
@@ -82,17 +80,17 @@ int main(int argc, char** argv) {
             }
             std::printf("  CHECKSUM %s %s sum=%.10g sumabs=%.10g\n", t.type_name(), t.name.c_str(), sum, sumabs);
             float f8[256];
-            if (t.type == 20) lamina::dequantize_iq4_nl(base, f8);
-            else if (t.type == 14) lamina::dequantize_q6_K(base, f8);
-            else if (t.type == 12) lamina::dequantize_q4_K(base, f8);
-            else if (t.type == 13) lamina::dequantize_q5_K(base, f8);
-            else if (t.type == 11) lamina::dequantize_q3_K(base, f8);
-            else if (t.type == 23) lamina::dequantize_iq4_xs(base, f8);
+            if (t.type == GgmlType::IQ4_NL) lamina::dequantize_iq4_nl(base, f8);
+            else if (t.type == GgmlType::Q6_K) lamina::dequantize_q6_K(base, f8);
+            else if (t.type == GgmlType::Q4_K) lamina::dequantize_q4_K(base, f8);
+            else if (t.type == GgmlType::Q5_K) lamina::dequantize_q5_K(base, f8);
+            else if (t.type == GgmlType::Q3_K) lamina::dequantize_q3_K(base, f8);
+            else if (t.type == GgmlType::IQ4_XS) lamina::dequantize_iq4_xs(base, f8);
             else lamina::dequantize_q5_0(base, f8);
             std::printf("  REF first8:");
             for (int j = 0; j < 8; ++j) std::printf(" %.6g", f8[j]);
             std::printf("\n");
-            if (t.type == 23) break;   // emit Q5_0 first, then IQ4_NL
+            if (t.type == GgmlType::IQ4_XS) break;   // emit Q5_0 first, then IQ4_NL
         }
         std::printf("%s\n  Q2_0 tensors spot-checked: %d\n  symbolic invariant violations: %d -> %s\n", argv[1],
                     checked, bad, bad ? "FAIL" : "PASS");

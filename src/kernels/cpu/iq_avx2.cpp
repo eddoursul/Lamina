@@ -9,9 +9,9 @@
 // with one, `vpsignb`.  The arithmetic is ggml's (ggml-cpu/quants.c, the `_generic` references) - only the
 // order of the float additions differs.
 //
-// Formats: IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ3_S (21), IQ2_S (22), IQ4_XS (23).  IQ1_M stays on ggml-cpu.
+// Formats: IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS.  IQ1_M stays on ggml-cpu.
 //
-// IQ3_XXS, IQ3_S and IQ2_S also have a gathered decode (Fmt32<118>, <121>, <122>): the grid indices built in a
+// IQ3_XXS, IQ3_S and IQ2_S also have a gathered decode (Fmt32 of the type + kGather): the grid indices built in a
 // register and read with one vpgather, the same words into the same lanes, so the same bits.  Where it is faster
 // depends on the core, so LAMINA_IQ256_GATHER picks it per thread (expert_layout.hpp, cpu_gather_fast_here).
 //
@@ -21,6 +21,7 @@
 // This file is compiled for AVX2 and must not run anything before the engine's cpu_avx2_ok() check: no runtime
 // initializer at namespace scope (#391, 016ea2e), the switches are read on first use.
 #include "lamina/kernels/cpu/iq_avx2.hpp"
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 
 #define GGML_COMMON_DECL_CPP
@@ -121,7 +122,10 @@ inline float hsum8(__m256 v) {
 // ---- per format: one 32-value half (values 64*j + 32*half .. +31) -> grid magnitudes, sign vector, scales
 template <int TY> struct Fmt32;
 
-template <> struct Fmt32<16> {   // IQ2_XXS: d, qs[32] u16
+// A gathered decode's tag: its format's type id plus this
+constexpr int kGather = 100;
+
+template <> struct Fmt32<GgmlType::IQ2_XXS> {   // IQ2_XXS: d, qs[32] u16
     static constexpr int bytes = 66;
     static constexpr float K = 0.125f;
     static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
@@ -135,7 +139,7 @@ template <> struct Fmt32<16> {   // IQ2_XXS: d, qs[32] u16
     }
 };
 
-template <> struct Fmt32<17> {   // IQ2_XS: d, qs[32] u16 (9-bit grid index + 7-bit sign index), scales[8]
+template <> struct Fmt32<GgmlType::IQ2_XS> {   // IQ2_XS: d, qs[32] u16 (9-bit grid index + 7-bit sign index), scales[8]
     static constexpr int bytes = 74;
     static constexpr float K = 0.125f;
     static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
@@ -152,7 +156,7 @@ template <> struct Fmt32<17> {   // IQ2_XS: d, qs[32] u16 (9-bit grid index + 7-
     }
 };
 
-template <> struct Fmt32<22> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign bytes), qh[8], scales[8]
+template <> struct Fmt32<GgmlType::IQ2_S> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign bytes), qh[8], scales[8]
     static constexpr int bytes = 82;
     static constexpr float K = 0.125f;
     static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
@@ -166,7 +170,8 @@ template <> struct Fmt32<22> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign byt
     }
 };
 
-template <> struct Fmt32<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 7-bit sign index + 4-bit scale)
+template <>
+struct Fmt32<GgmlType::IQ3_XXS> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 7-bit sign index + 4-bit scale)
     static constexpr int bytes = 98;
     static constexpr float K = 0.25f;
     static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
@@ -181,7 +186,7 @@ template <> struct Fmt32<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 
     }
 };
 
-template <> struct Fmt32<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
+template <> struct Fmt32<GgmlType::IQ3_S> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
     static constexpr int bytes = 110;
     static constexpr float K = 1.0f;
     static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
@@ -219,7 +224,7 @@ inline __m256i even_signs4(uint32_t w) {
 // IQ3_S: the eight 9-bit grid indices built in one register (8 low bits from qs, the 9th from bit k of qh) and read
 // with one gather; the scalar form spends ~7 shuffle-port uops per half on vpinsrd and runs the index arithmetic on
 // the scalar ports.  On a 14900KF's P-cores, gate/up rows of an IQ3_S expert at three tokens: 0.40 -> 0.27 ms.
-template <> struct Fmt32<121> {
+template <> struct Fmt32<GgmlType::IQ3_S + kGather> {
     static constexpr int bytes = 110;
     static constexpr float K = 1.0f;
     static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
@@ -238,7 +243,7 @@ template <> struct Fmt32<121> {
 
 // IQ3_XXS: the grid entries and the four even-sign masks each by one gather.  P-core gate/up rows at three tokens:
 // 0.26 -> 0.24 ms.
-template <> struct Fmt32<118> {
+template <> struct Fmt32<GgmlType::IQ3_XXS + kGather> {
     static constexpr int bytes = 98;
     static constexpr float K = 0.25f;
     static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
@@ -255,7 +260,7 @@ template <> struct Fmt32<118> {
 // explicit sign bits from one broadcast.  P-core gate/up rows at three tokens: 0.31 -> 0.27 ms.  IQ2_XXS measured 4%
 // slower gathered (its four 8-byte grid loads are few enough already) and IQ2_XS has its own sign decode, so both
 // keep their Fmt32 everywhere.
-template <> struct Fmt32<122> {
+template <> struct Fmt32<GgmlType::IQ2_S + kGather> {
     static constexpr int bytes = 82;
     static constexpr float K = 0.125f;
     static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
@@ -271,7 +276,7 @@ template <> struct Fmt32<122> {
     }
 };
 
-template <> struct Fmt32<23> {   // IQ4_XS: d, scales_h, scales_l[4], qs[128] - 136 B, 8 signed sub-scales
+template <> struct Fmt32<GgmlType::IQ4_XS> {   // IQ4_XS: d, scales_h, scales_l[4], qs[128] - 136 B, 8 signed sub-scales
     // ggml's ggml_vec_dot_iq4_xs_q8_K: the same 16-value codebook as IQ4_NL, but each of the eight 32-value
     // sub-blocks carries its own 6-bit scale, read as two nibbles of scales_l[p] plus two bits of scales_h, and
     // used SIGNED as (ls - 32).  The scale therefore folds into the int16 operand of madd_epi16 instead of
@@ -386,32 +391,38 @@ void iq256_gu_rows_exact_one(int type, const uint8_t* blob, size_t gu_row, size_
     const auto* y = (const block_q8_K*) act;
 #if LAMINA_AVXVNNI
     if (vnni_on()) {
-        if (type == 16) vnni::gu_ggml_one<16>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        else if (type == 17) vnni::gu_ggml_one<17>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        else if (type == 18) {
-            if (iq256_variant() & kIq256Gather) vnni::gu_ggml_one<118>(blob, gu_row, up_off, n, y, ff, r0, r1);
-            else vnni::gu_ggml_one<18>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        } else if (type == 21) {
-            if (iq256_variant() & kIq256Gather) vnni::gu_ggml_one<121>(blob, gu_row, up_off, n, y, ff, r0, r1);
-            else vnni::gu_ggml_one<21>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        } else if (type == 22) {
-            if (iq256_variant() & kIq256Gather) vnni::gu_ggml_one<122>(blob, gu_row, up_off, n, y, ff, r0, r1);
-            else vnni::gu_ggml_one<22>(blob, gu_row, up_off, n, y, ff, r0, r1);
+        if (type == GgmlType::IQ2_XXS) vnni::gu_ggml_one<GgmlType::IQ2_XXS>(blob, gu_row, up_off, n, y, ff, r0, r1);
+        else if (type == GgmlType::IQ2_XS) vnni::gu_ggml_one<GgmlType::IQ2_XS>(blob, gu_row, up_off, n, y, ff, r0, r1);
+        else if (type == GgmlType::IQ3_XXS) {
+            if (iq256_variant() & kIq256Gather)
+                vnni::gu_ggml_one<GgmlType::IQ3_XXS + kGather>(blob, gu_row, up_off, n, y, ff, r0, r1);
+            else vnni::gu_ggml_one<GgmlType::IQ3_XXS>(blob, gu_row, up_off, n, y, ff, r0, r1);
+        } else if (type == GgmlType::IQ3_S) {
+            if (iq256_variant() & kIq256Gather)
+                vnni::gu_ggml_one<GgmlType::IQ3_S + kGather>(blob, gu_row, up_off, n, y, ff, r0, r1);
+            else vnni::gu_ggml_one<GgmlType::IQ3_S>(blob, gu_row, up_off, n, y, ff, r0, r1);
+        } else if (type == GgmlType::IQ2_S) {
+            if (iq256_variant() & kIq256Gather)
+                vnni::gu_ggml_one<GgmlType::IQ2_S + kGather>(blob, gu_row, up_off, n, y, ff, r0, r1);
+            else vnni::gu_ggml_one<GgmlType::IQ2_S>(blob, gu_row, up_off, n, y, ff, r0, r1);
         }
         return;
     }
 #endif
-    if (type == 16) plain::gu_ggml_one<16>(blob, gu_row, up_off, n, y, ff, r0, r1);
-    else if (type == 17) plain::gu_ggml_one<17>(blob, gu_row, up_off, n, y, ff, r0, r1);
-    else if (type == 18) {
-        if (iq256_variant() & kIq256Gather) plain::gu_ggml_one<118>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        else plain::gu_ggml_one<18>(blob, gu_row, up_off, n, y, ff, r0, r1);
-    } else if (type == 21) {
-        if (iq256_variant() & kIq256Gather) plain::gu_ggml_one<121>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        else plain::gu_ggml_one<21>(blob, gu_row, up_off, n, y, ff, r0, r1);
-    } else if (type == 22) {
-        if (iq256_variant() & kIq256Gather) plain::gu_ggml_one<122>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        else plain::gu_ggml_one<22>(blob, gu_row, up_off, n, y, ff, r0, r1);
+    if (type == GgmlType::IQ2_XXS) plain::gu_ggml_one<GgmlType::IQ2_XXS>(blob, gu_row, up_off, n, y, ff, r0, r1);
+    else if (type == GgmlType::IQ2_XS) plain::gu_ggml_one<GgmlType::IQ2_XS>(blob, gu_row, up_off, n, y, ff, r0, r1);
+    else if (type == GgmlType::IQ3_XXS) {
+        if (iq256_variant() & kIq256Gather)
+            plain::gu_ggml_one<GgmlType::IQ3_XXS + kGather>(blob, gu_row, up_off, n, y, ff, r0, r1);
+        else plain::gu_ggml_one<GgmlType::IQ3_XXS>(blob, gu_row, up_off, n, y, ff, r0, r1);
+    } else if (type == GgmlType::IQ3_S) {
+        if (iq256_variant() & kIq256Gather)
+            plain::gu_ggml_one<GgmlType::IQ3_S + kGather>(blob, gu_row, up_off, n, y, ff, r0, r1);
+        else plain::gu_ggml_one<GgmlType::IQ3_S>(blob, gu_row, up_off, n, y, ff, r0, r1);
+    } else if (type == GgmlType::IQ2_S) {
+        if (iq256_variant() & kIq256Gather)
+            plain::gu_ggml_one<GgmlType::IQ2_S + kGather>(blob, gu_row, up_off, n, y, ff, r0, r1);
+        else plain::gu_ggml_one<GgmlType::IQ2_S>(blob, gu_row, up_off, n, y, ff, r0, r1);
     }
 }
 

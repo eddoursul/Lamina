@@ -2,6 +2,7 @@
 //
 // Built with --use_fast_math like native_mmvq.cu, whose Q6_K and Q8_0 x q8_1 dots the exact rescoring repeats (the
 // same thread-to-block mapping, sums in the same order: bitwise its logits).
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/dp4a.hpp"
 #include "lamina/kernels/draft_proxy.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -56,7 +57,7 @@ __device__ __forceinline__ float key_float(unsigned k) {
 }
 
 __host__ __device__ constexpr size_t row_bytes_of(int type) {
-    return type == 14 ? (size_t) (K / 256) * sizeof(Q6KBlock) : (size_t) G * sizeof(Q80Block);
+    return type == GgmlType::Q6_K ? (size_t) (K / 256) * sizeof(Q6KBlock) : (size_t) G * sizeof(Q80Block);
 }
 
 // ---- the copy: codes [tile][w4][lane] uint4 (two groups: 2 x 64 bits of 2-bit codes), then scales [tile][w4][lane]
@@ -93,8 +94,8 @@ __global__ void pack_kernel(const uint8_t* __restrict__ rows, int64_t n, uint4* 
     const int64_t row = i / G;
     const int g = (int) (i % G);
     float w[32], amax = 1e-9f;
-    if (TYPE == 14) group_q6k(rows + (size_t) row * row_bytes_of(14), g, w);
-    else group_q80(rows + (size_t) row * row_bytes_of(8), g, w);
+    if (TYPE == GgmlType::Q6_K) group_q6k(rows + (size_t) row * row_bytes_of(GgmlType::Q6_K), g, w);
+    else group_q80(rows + (size_t) row * row_bytes_of(GgmlType::Q8_0), g, w);
     for (int l = 0; l < 32; ++l) amax = fmaxf(amax, fabsf(w[l]));
     float best_s = amax / 1.5f, best_e = INFINITY;
     for (int t = 0; t < 6; ++t) {
@@ -298,7 +299,7 @@ rescore_kernel(const uint8_t* __restrict__ rows, const Q81Block* __restrict__ x,
     __shared__ int wbi[RS_W];
     __shared__ bool last;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    if (TYPE == 14)
+    if (TYPE == GgmlType::Q6_K)
         for (int i = tid; i < G * 8; i += RS_T) {
             const Q81Block* b = x + i / 8;
             xe[i] = make_int2(reinterpret_cast<const int*>(b->qs)[i % 8], __float_as_int(__low2float(b->ds)));
@@ -322,7 +323,8 @@ rescore_kernel(const uint8_t* __restrict__ rows, const Q81Block* __restrict__ x,
         if (!(c.x > ninf && c.x >= lo)) continue;
         const int row = __float_as_int(c.y);
         float y;
-        if (TYPE == 14) y = q6k_row(reinterpret_cast<const Q6KBlock*>(rows) + (size_t) row * (K / 256), xe, lane);
+        if (TYPE == GgmlType::Q6_K)
+            y = q6k_row(reinterpret_cast<const Q6KBlock*>(rows) + (size_t) row * (K / 256), xe, lane);
         else y = q80_row(reinterpret_cast<const Q80Block*>(rows) + (size_t) row * G, x, lane);
         if (lane == 0) {
             sum += __expf(y - m) - __expf(c.x - m);
@@ -390,7 +392,7 @@ void check(const char* what) {
 }   // namespace
 
 bool draft_proxy_supported(int ggml_type, int n_in) noexcept {
-    return n_in == K && (ggml_type == 14 || ggml_type == 8);
+    return n_in == K && (ggml_type == GgmlType::Q6_K || ggml_type == GgmlType::Q8_0);
 }
 
 size_t draft_proxy_bytes(int64_t n_rows) { return (size_t) tiles_of(n_rows) * W4 * 32 * (16 + 4); }
@@ -408,7 +410,7 @@ void draft_proxy_pack(int ggml_type, const void* rows, int64_t n_rows, void* pro
     uint4* wq = (uint4*) proxy;
     uint16_t* sc = (uint16_t*) ((char*) proxy + (size_t) tiles * W4 * 32 * 16);
     const unsigned blocks = (unsigned) ((n_rows * G + 127) / 128);
-    if (ggml_type == 14)
+    if (ggml_type == GgmlType::Q6_K)
         pack_kernel<14><<<blocks, 128, 0, (cudaStream_t) stream>>>((const uint8_t*) rows, n_rows, wq, sc);
     else pack_kernel<8><<<blocks, 128, 0, (cudaStream_t) stream>>>((const uint8_t*) rows, n_rows, wq, sc);
     check("draft_proxy_pack");
@@ -428,7 +430,7 @@ void draft_proxy_top1(int ggml_type, const void* proxy, const void* rows, const 
     const auto s = (cudaStream_t) stream;
     const auto* x = (const Q81Block*) x_q8_1;
     score_kernel<<<(unsigned) tiles, SCORE_WARPS * WARP, 0, s>>>(wq, sc, x, (int) n_rows, cand, part, gmax, nullptr);
-    if (ggml_type == 14)
+    if (ggml_type == GgmlType::Q6_K)
         rescore_kernel<14><<<RS_BLOCKS, RS_T, 0, s>>>((const uint8_t*) rows, x, (int) tiles, map, cand, part, blk, gmax,
                                                       gmax + 1, out_id, out_prob);
     else

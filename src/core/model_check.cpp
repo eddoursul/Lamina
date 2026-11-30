@@ -3,6 +3,7 @@
 #include "lamina/core/model_check.hpp"
 
 #include "lamina/artifact/drafter.hpp"
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/artifact/model_family.hpp"
 #include "lamina/core/family_layout.hpp"
@@ -31,6 +32,45 @@
 #include <string>
 #include <vector>
 
+// GgmlType's ids are ggml.h's, for every type ggml has
+#define LAMINA_GGML_ID(T) static_assert(lamina::GgmlType::T == (int) GGML_TYPE_##T);
+LAMINA_GGML_ID(F32)
+LAMINA_GGML_ID(F16)
+LAMINA_GGML_ID(Q4_0)
+LAMINA_GGML_ID(Q4_1)
+LAMINA_GGML_ID(Q5_0)
+LAMINA_GGML_ID(Q5_1)
+LAMINA_GGML_ID(Q8_0)
+LAMINA_GGML_ID(Q8_1)
+LAMINA_GGML_ID(Q2_K)
+LAMINA_GGML_ID(Q3_K)
+LAMINA_GGML_ID(Q4_K)
+LAMINA_GGML_ID(Q5_K)
+LAMINA_GGML_ID(Q6_K)
+LAMINA_GGML_ID(Q8_K)
+LAMINA_GGML_ID(IQ2_XXS)
+LAMINA_GGML_ID(IQ2_XS)
+LAMINA_GGML_ID(IQ3_XXS)
+LAMINA_GGML_ID(IQ1_S)
+LAMINA_GGML_ID(IQ4_NL)
+LAMINA_GGML_ID(IQ3_S)
+LAMINA_GGML_ID(IQ2_S)
+LAMINA_GGML_ID(IQ4_XS)
+LAMINA_GGML_ID(I8)
+LAMINA_GGML_ID(I16)
+LAMINA_GGML_ID(I32)
+LAMINA_GGML_ID(I64)
+LAMINA_GGML_ID(F64)
+LAMINA_GGML_ID(IQ1_M)
+LAMINA_GGML_ID(BF16)
+LAMINA_GGML_ID(TQ1_0)
+LAMINA_GGML_ID(TQ2_0)
+LAMINA_GGML_ID(MXFP4)
+LAMINA_GGML_ID(NVFP4)
+LAMINA_GGML_ID(Q1_0)
+LAMINA_GGML_ID(Q2_0)
+#undef LAMINA_GGML_ID
+
 namespace lamina::core {
 namespace {
 
@@ -39,11 +79,13 @@ namespace C = lamina::kernels::cpu;
 
 std::string blk(int64_t l, const char* suffix) { return "blk." + std::to_string(l) + "." + suffix; }
 
-bool is_float(uint32_t t) { return t == 0 || t == 1 || t == 30; }   // F32, F16, BF16
+bool is_float(uint32_t t) {
+    return t == GgmlType::F32 || t == GgmlType::F16 || t == GgmlType::BF16;
+}   // F32, F16, BF16
 
 /// ggml has a dequantizer for the type (Inkling 2's floats and embedding: ggml's to_float)
 bool ggml_reads(uint32_t t) {
-    if (t == 0) return true;
+    if (t == GgmlType::F32) return true;
     const ggml_type_traits* tr = t < GGML_TYPE_COUNT ? ggml_get_type_traits((ggml_type) t) : nullptr;
     return tr != nullptr && tr->to_float != nullptr;
 }
@@ -117,7 +159,7 @@ std::string flash_file_problem(const std::vector<std::string>& shards, const Fil
             return "layer " + std::to_string(l) + "'s experts (GGML types " + std::to_string(f.gu_type) + " / " +
                    std::to_string(f.d_type) + ") have no GPU kernels";
         if (o.expert_exact && (!K::native_expert_exact_supported(f.gu_type, f.d_type, f.gu_act, f.d_act) ||
-                               ((f.gu_type == 13 || f.d_type == 13) && q5k_mins < 0)))
+                               ((f.gu_type == GgmlType::Q5_K || f.d_type == GgmlType::Q5_K) && q5k_mins < 0)))
             return "--expert-math exact has no bit-exact GPU kernels for layer " + std::to_string(l) +
                    "'s experts (GGML "
                    "types " +
@@ -239,7 +281,7 @@ std::string qwen35_file_problem(const GgufModel& m, ModelGeometry* g_out, int64_
         const TensorInfo* t = m.find(name);
         if (!bad.empty()) return;
         if (t == nullptr) bad = "missing " + name;
-        else if (!is_float(t->type) && !(t->type == 8 && t->elements() % 32 == 0))
+        else if (!is_float(t->type) && !(t->type == GgmlType::Q8_0 && t->elements() % 32 == 0))
             bad = name + " is " + t->type_name() + ", expected F32, BF16, F16 or Q8_0";
     };
     auto mat = [&](const std::string& name) {
@@ -317,23 +359,24 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
         return bad.empty() ? t : nullptr;
     };
     auto f32 = [&](const std::string& name) {
-        if (const TensorInfo* t = find(name); t && t->type != 0 && t->type != 30)
+        if (const TensorInfo* t = find(name); t && t->type != GgmlType::F32 && t->type != GgmlType::BF16)
             bad = name + " is " + t->type_name() + ", expected F32 or BF16";
     };
     auto mat = [&](const std::string& name) {
         if (const TensorInfo* t = find(name);
-            t && t->type != 8 && ((t->type != 30 && t->type != 0) || t->shape[0] % 32 != 0))
+            t && t->type != GgmlType::Q8_0 &&
+            ((t->type != GgmlType::BF16 && t->type != GgmlType::F32) || t->shape[0] % 32 != 0))
             bad = name + " is " + t->type_name() +
                   "; this path reads its dense matrices as Q8_0 (or BF16 / F32 made Q8_0)";
     };
-    if (const TensorInfo* t = find("per_layer_token_embd.weight"); t && t->type != 43)
+    if (const TensorInfo* t = find("per_layer_token_embd.weight"); t && t->type != GgmlType::F8_E4M3)
         return "per_layer_token_embd.weight is " + std::string(t->type_name()) + ", expected F8_E4M3";
     if (const TensorInfo* t = find("token_embd.weight"); t && !K::iq_supported((int) t->type))
         return std::string("token_embd.weight is ") + t->type_name() + ", which iq_embed_rows does not read";
     for (const char* n :
          {"output_norm.weight", "output_hc_fn.weight", "output_hc_base.weight", "output_hc_scale.weight"})
         f32(n);
-    if (const TensorInfo* t = find("output.weight"); t && t->type != 30)
+    if (const TensorInfo* t = find("output.weight"); t && t->type != GgmlType::BF16)
         return std::string("output.weight is ") + t->type_name() + ", expected BF16";
     if (!bad.empty()) return bad;
     const bool has_mtp = o.mtp && g.n_mtp > 0;
@@ -387,7 +430,7 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
                          *td = find(p + "ffn_down_exps.weight");
         if (!bad.empty()) break;
         if (tg->type != tu->type) return p + "ffn_gate_exps and ffn_up_exps differ in type";
-        const bool bf16 = tg->type == 30 && td->type == 30;   // made Q8_0 as they are read
+        const bool bf16 = tg->type == GgmlType::BF16 && td->type == GgmlType::BF16;   // made Q8_0 as they are read
         const int gt = bf16 ? 8 : (int) tg->type, dt = bf16 ? 8 : (int) td->type;
         C::NativeFmt fmt;
         std::string err;
@@ -442,9 +485,9 @@ std::string inkling2_file_problem(const GgufModel& m, const FileCheckOptions& o)
         const int type = (int) t->type, n_in = (int) t->shape[0];
         uint64_t rows = 1;
         for (size_t i = 1; i < t->shape.size(); ++i) rows *= t->shape[i];
-        const bool takes = type == 30 ? n_in % 2 == 0
-                                      : (K::native_mmvq_supported(type) || K::iq_supported(type)) &&
-                                            K::iq_row_bytes(type, n_in) * rows == tensor_payload_bytes(*t);
+        const bool takes = type == GgmlType::BF16 ? n_in % 2 == 0
+                                                  : (K::native_mmvq_supported(type) || K::iq_supported(type)) &&
+                                                        K::iq_row_bytes(type, n_in) * rows == tensor_payload_bytes(*t);
         if (!takes)
             bad = name + " is " + t->type_name() + " with rows of " + std::to_string(n_in) +
                   " values, which this path's "
@@ -532,7 +575,8 @@ std::string lora_file_problem(const GgufFile& f, const GgufModel* m) {
         if (p.a->shape.size() != 2 || p.b->shape.size() != 2 || p.a->shape[1] != p.b->shape[0] || p.a->shape[1] == 0)
             return name + ": lora_a and lora_b do not pair (an adapter of llama.cpp's old finetune example?)";
         for (const TensorInfo* t : {p.a, p.b})
-            if (t->type != 0 && t->type != 1 && t->type != 8 && t->type != 30)
+            if (t->type != GgmlType::F32 && t->type != GgmlType::F16 && t->type != GgmlType::Q8_0 &&
+                t->type != GgmlType::BF16)
                 return t->name + " is " + t->type_name() + ": F32, F16, BF16 or Q8_0 pairs only";
     }
     if (pairs.empty()) return "no LoRA pairs";

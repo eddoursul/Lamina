@@ -1,6 +1,7 @@
 // src/prefill/moe_mmq.cu - see include/lamina/prefill/moe_mmq.hpp.  llama.cpp's MMQ (ggml-cuda, MIT) is compiled
 // from the pinned llama.cpp checkout the build already takes ggml from; src/prefill/ggml_cuda_host.cu supplies the
 // few host symbols of ggml-cuda.cu it references.
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
 
 #include "common.cuh"
@@ -27,11 +28,14 @@ void ck(cudaError_t e, const char* what) {
 int64_t pad512(int64_t n) { return (n + 511) / 512 * 512; }
 
 // ggml's tables stop at GGML_TYPE_COUNT: the trellis types' block sizes are here
-bool is_tq(int t) { return t >= 147 && t <= 149; }
+bool is_tq(int t) { return t >= GgmlType::TQP5 && t <= GgmlType::TQP7; }
 int64_t type_blck(int t) { return is_tq(t) ? 128 : (int64_t) ggml_blck_size((ggml_type) t); }
 size_t type_bytes(int t) { return is_tq(t) ? (size_t) (2 + 8 * (t - 142)) : ggml_type_size((ggml_type) t); }
 const char* type_str(int t) {
-    return t == 147 ? "tqp5" : t == 148 ? "tqp6" : t == 149 ? "tqp7" : ggml_type_name((ggml_type) t);
+    return t == GgmlType::TQP5   ? "tqp5"
+           : t == GgmlType::TQP6 ? "tqp6"
+           : t == GgmlType::TQP7 ? "tqp7"
+                                 : ggml_type_name((ggml_type) t);
 }
 
 // A warp's 128 values, four a lane, as H_128 (signs * x) (hadamard.hpp): hadamard_rotate's butterflies in its order

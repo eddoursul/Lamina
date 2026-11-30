@@ -12,6 +12,7 @@
 //
 // The gain is the weight-side work and the weight bytes, read once per verify window instead of once per token.
 #include "lamina/kernels/cpu/kq_avx2.hpp"
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
 
 #define GGML_COMMON_DECL_CPP
@@ -256,9 +257,9 @@ void nvfp4_dot(const block_nvfp4* x, int nb, const void* const* act, int nt, flo
 
 void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int nt, float* res) {
     switch (type) {
-        case 12: q4k_dot((const block_q4_K*) row, n / QK_K, act, nt, res); break;
-        case 7: q5_1_dot((const block_q5_1*) row, n / QK5_1, act, nt, res); break;
-        case 8: q8_0_dot((const block_q8_0*) row, n / QK8_0, act, nt, res); break;
+        case GgmlType::Q4_K: q4k_dot((const block_q4_K*) row, n / QK_K, act, nt, res); break;
+        case GgmlType::Q5_1: q5_1_dot((const block_q5_1*) row, n / QK5_1, act, nt, res); break;
+        case GgmlType::Q8_0: q8_0_dot((const block_q8_0*) row, n / QK8_0, act, nt, res); break;
         default: break;
     }
 }

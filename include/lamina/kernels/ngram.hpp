@@ -23,6 +23,8 @@
 // All of those are asserted observable in `ple_parity.cpp` rather than trusted.
 #pragma once
 
+#include "lamina/artifact/ggml_type.hpp"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -52,13 +54,13 @@ inline constexpr int PLE_ROW_BYTES_Q8_0 = (PLE_HEAD_DIM / 32) * 34;     // 170
 inline constexpr int PLE_ROW_BYTES_BF16 = PLE_HEAD_DIM * 2;             // 320
 inline constexpr int PLE_ROW_BYTES_MAX = PLE_ROW_BYTES_BF16;
 
-/// The bytes of one row of a table of GGML type `type`: IQ4_NL (20), Q5_1 (7), Q8_0 (8) or BF16 (30); 0 for another.
+/// The bytes of one row of a table of GGML type `type`: IQ4_NL, Q5_1, Q8_0 or BF16; 0 for another.
 inline constexpr int ple_row_bytes(int type) {
-    return type == 20   ? PLE_ROW_BYTES_IQ4_NL
-           : type == 7  ? PLE_ROW_BYTES_Q5_1
-           : type == 8  ? PLE_ROW_BYTES_Q8_0
-           : type == 30 ? PLE_ROW_BYTES_BF16
-                        : 0;
+    return type == GgmlType::IQ4_NL ? PLE_ROW_BYTES_IQ4_NL
+           : type == GgmlType::Q5_1 ? PLE_ROW_BYTES_Q5_1
+           : type == GgmlType::Q8_0 ? PLE_ROW_BYTES_Q8_0
+           : type == GgmlType::BF16 ? PLE_ROW_BYTES_BF16
+                                    : 0;
 }
 
 /// The artifact's own hash constants, transcribed from `docs/gguf-dump-shard1.txt`:

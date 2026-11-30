@@ -15,6 +15,7 @@
 #include "hy4_prompt.cuh"
 
 #include "lamina/artifact/drafter.hpp"
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/artifact/gguf_split.hpp"
 #include "lamina/core/arena_place.hpp"
@@ -82,6 +83,7 @@ namespace {
 
 namespace K = lamina::kernels;
 namespace C = lamina::kernels::cpu;
+using lamina::GgmlType;
 using lamina::core::ms_since;
 using Clock = std::chrono::steady_clock;
 
@@ -208,7 +210,7 @@ struct Model {
 /// bytes after it)
 Mat q8_mat(const float* w, int64_t rows, int64_t cols) {
     Mat m;
-    m.type = 8;
+    m.type = GgmlType::Q8_0;
     m.n_in = (int) cols;
     m.n_out = (int) rows;
     const size_t bytes = (size_t) rows * (size_t) (cols / 32) * 34;
@@ -230,16 +232,16 @@ struct Loader : lamina::core::GgufLoader {   // (the shared loader; this path's 
         const lamina::TensorInfo* t = nullptr;
         const uint8_t* src = host(name, &t);
         Mat m;
-        m.type = 8;
+        m.type = GgmlType::Q8_0;
         m.n_in = (int) t->shape[0];
         uint64_t rows = 1;
         for (size_t i = 1; i < t->shape.size(); ++i) rows *= t->shape[i];
         m.n_out = (int) rows;
-        if (t->type == 8) {
+        if (t->type == GgmlType::Q8_0) {
             m.d = device_bytes(name);
             return m;
         }
-        if ((t->type != 30 && t->type != 0) || m.n_in % 32 != 0) {
+        if ((t->type != GgmlType::BF16 && t->type != GgmlType::F32) || m.n_in % 32 != 0) {
             std::fprintf(stderr,
                          "lamina: %s is %s; this path reads its dense matrices as Q8_0 (or BF16 / F32 made "
                          "Q8_0)\n",
@@ -248,7 +250,7 @@ struct Loader : lamina::core::GgufLoader {   // (the shared loader; this path's 
         }
         const size_t n = (size_t) rows * (size_t) m.n_in;
         std::vector<float> f(n);
-        if (t->type == 0) std::memcpy(f.data(), src, n * 4);
+        if (t->type == GgmlType::F32) std::memcpy(f.data(), src, n * 4);
         else ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t*>(src), f.data(), (int64_t) n);
         return q8_mat(f.data(), (int64_t) rows, m.n_in);
     }
@@ -468,8 +470,8 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
         s.go = file_at(p + "ffn_gate_exps.weight", s.gp);
         s.uo = file_at(p + "ffn_up_exps.weight", s.up);
         s.dof = file_at(p + "ffn_down_exps.weight", s.dp);
-        s.bf16 = tg->type == 30 && td->type == 30;   // quantized here, to Q8_0 (gate and up of one type:
-                                                     // hy4_file_problem)
+        s.bf16 = tg->type == GgmlType::BF16 && td->type == GgmlType::BF16;   // quantized here, to Q8_0 (gate and up of
+                                                                             // one type: hy4_file_problem)
         const int gt = s.bf16 ? 8 : (int) tg->type, dt = s.bf16 ? 8 : (int) td->type;
         if (!C::native_fmt(gt, dt, g.n_latent, g.n_ff_exp, y.fmt, err)) {
             err = p + "routed experts: " + err;
@@ -3975,8 +3977,8 @@ struct Prompt {
         const size_t row_bytes = (size_t) w.n_in / 32 * 34;
         devs[0].mmq->run_dense(w.d + row0 * row_bytes, w.type, r, w.n_in, x, T, out, ld ? ld : r, st);
     }
-    void q8(const float* x, int64_t rows, int64_t cols, uint8_t* out, int type = 8, const int32_t* map = nullptr,
-            int64_t ld = 0) {
+    void q8(const float* x, int64_t rows, int64_t cols, uint8_t* out, int type = GgmlType::Q8_0,
+            const int32_t* map = nullptr, int64_t ld = 0) {
         MMQ::quantize(x, map, out, type, cols, ld ? ld : cols, rows, st);
     }
 

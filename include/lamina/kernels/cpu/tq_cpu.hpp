@@ -14,12 +14,14 @@
 // LAMINA_TQ_ISA=scalar|avx2|avx512 caps the choice (tests, A/B).
 #pragma once
 
+#include "lamina/artifact/ggml_type.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
 namespace lamina::kernels::cpu {
 
-inline bool tq_supported(int ggml_type) noexcept { return ggml_type >= 147 && ggml_type <= 149; }
+inline bool tq_supported(int ggml_type) noexcept { return ggml_type >= GgmlType::TQP5 && ggml_type <= GgmlType::TQP7; }
 /// Bits per step: 5, 6, 7 (0 for any other type).
 inline int tq_kbits(int ggml_type) noexcept { return tq_supported(ggml_type) ? ggml_type - 142 : 0; }
 /// Values per block of the trellis types, and bytes per block (2 + 8 * bits: 42, 50, 58).

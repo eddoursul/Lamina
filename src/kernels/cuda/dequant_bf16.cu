@@ -2,6 +2,7 @@
 //
 // Arithmetic transcribed from ggml/src/ggml-quants.c at the pinned llama.cpp (MIT License, Copyright (c) 2023-2026
 // The ggml authors): dequantize_row_q2_0/q4_0/q5_0/q8_0/q3_K/q4_K/q5_K/q6_K/iq4_nl/iq4_xs.
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/dequant_bf16.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/k_scales.hpp"
@@ -39,7 +40,7 @@ __constant__ int8_t kv_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1,
 // One 32-element group `g` (row-major over the whole slice); `out` points at that group's 32 outputs.
 template <int TYPE, typename T>
 __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row, T* out) {
-    if constexpr (TYPE == 42) {   // Q2_0: 64 per block of 18 B
+    if constexpr (TYPE == GgmlType::Q2_0) {   // Q2_0: 64 per block of 18 B
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 2) * 18;
         const float d = h2f(b);
         const int e0 = (gi_in_row % 2) * 32;
@@ -49,14 +50,14 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             const int q = (b[2 + e / 4] >> ((e % 4) * 2)) & 3;
             put(out, j, (float) (q - 1) * d);
         }
-    } else if constexpr (TYPE == 2) {   // Q4_0
+    } else if constexpr (TYPE == GgmlType::Q4_0) {   // Q4_0
         const uint8_t* b = row_blocks + (size_t) gi_in_row * 18;
         const float d = h2f(b);
         for (int j = 0; j < 16; ++j) {
             put(out, j, (float) ((b[2 + j] & 0x0F) - 8) * d);
             put(out, j + 16, (float) ((b[2 + j] >> 4) - 8) * d);
         }
-    } else if constexpr (TYPE == 6) {   // Q5_0
+    } else if constexpr (TYPE == GgmlType::Q5_0) {   // Q5_0
         const uint8_t* b = row_blocks + (size_t) gi_in_row * 22;
         const float d = h2f(b);
         const uint32_t qh =
@@ -67,7 +68,7 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             put(out, j, (float) (((b[6 + j] & 0x0F) | xh0) - 16) * d);
             put(out, j + 16, (float) (((b[6 + j] >> 4) | xh1) - 16) * d);
         }
-    } else if constexpr (TYPE == 7) {   // Q5_1
+    } else if constexpr (TYPE == GgmlType::Q5_1) {   // Q5_1
         const uint8_t* b = row_blocks + (size_t) gi_in_row * 24;
         const float d = h2f(b), m = h2f(b + 2);
         const uint32_t qh =
@@ -78,18 +79,18 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             put(out, j, (float) ((b[8 + j] & 15) | xh0) * d + m);
             put(out, j + 16, (float) ((b[8 + j] >> 4) | xh1) * d + m);
         }
-    } else if constexpr (TYPE == 8) {   // Q8_0
+    } else if constexpr (TYPE == GgmlType::Q8_0) {   // Q8_0
         const uint8_t* b = row_blocks + (size_t) gi_in_row * 34;
         const float d = h2f(b);
         for (int j = 0; j < 32; ++j) put(out, j, (float) (int8_t) b[2 + j] * d);
-    } else if constexpr (TYPE == 20) {   // IQ4_NL
+    } else if constexpr (TYPE == GgmlType::IQ4_NL) {   // IQ4_NL
         const uint8_t* b = row_blocks + (size_t) gi_in_row * 18;
         const float d = h2f(b);
         for (int j = 0; j < 16; ++j) {
             put(out, j, d * (float) kv_iq4nl[b[2 + j] & 0xf]);
             put(out, j + 16, d * (float) kv_iq4nl[b[2 + j] >> 4]);
         }
-    } else if constexpr (TYPE == 11) {   // Q3_K: hmask[32] qs[64] scales[12] d
+    } else if constexpr (TYPE == GgmlType::Q3_K) {   // Q3_K: hmask[32] qs[64] scales[12] d
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 110;
         const int gi = gi_in_row % 8, n = gi / 4, jj = gi % 4;
         const uint8_t* hm = b;
@@ -111,7 +112,7 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             const float dl = d_all * (float) (scales[is] - 32);
             put(out, t, dl * (float) ((int) ((q[t] >> shift) & 3) - ((hm[t] & m) ? 0 : 4)));
         }
-    } else if constexpr (TYPE == 12) {   // Q4_K: d dmin scales[12] qs[128]
+    } else if constexpr (TYPE == GgmlType::Q4_K) {   // Q4_K: d dmin scales[12] qs[128]
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 144;
         const int gi = gi_in_row % 8, j64 = gi / 2, hi = gi % 2;
         const float d = h2f(b), dmin = h2f(b + 2);
@@ -120,7 +121,7 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
         const float d1 = d * (float) sc, m1 = dmin * (float) m;
         const uint8_t* q = b + 16 + 32 * j64;
         for (int l = 0; l < 32; ++l) put(out, l, d1 * (float) (hi ? (q[l] >> 4) : (q[l] & 0xF)) - m1);
-    } else if constexpr (TYPE == 13) {   // Q5_K: d dmin scales[12] qh[32] qs[128]
+    } else if constexpr (TYPE == GgmlType::Q5_K) {   // Q5_K: d dmin scales[12] qh[32] qs[128]
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 176;
         const int gi = gi_in_row % 8, j64 = gi / 2, hi = gi % 2;
         const float d = h2f(b), dmin = h2f(b + 2);
@@ -134,7 +135,7 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             const int nib = hi ? (ql[l] >> 4) : (ql[l] & 0xF);
             put(out, l, d1 * (float) (nib + ((qh[l] & u) ? 16 : 0)) - m1);
         }
-    } else if constexpr (TYPE == 14) {   // Q6_K: ql[128] qh[64] scales[16] d
+    } else if constexpr (TYPE == GgmlType::Q6_K) {   // Q6_K: ql[128] qh[64] scales[16] d
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 210;
         const int gi = gi_in_row % 8, n = gi / 4, qu = gi % 4;
         const uint8_t* ql = b + 64 * n;
@@ -150,7 +151,7 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             else q = (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4);
             put(out, l, d * (float) sc[is + 2 * qu] * (float) (q - 32));
         }
-    } else if constexpr (TYPE == 23) {   // IQ4_XS: d scales_h scales_l[4] qs[128]
+    } else if constexpr (TYPE == GgmlType::IQ4_XS) {   // IQ4_XS: d scales_h scales_l[4] qs[128]
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 136;
         const int ib = gi_in_row % 8;
         const float d = h2f(b);
@@ -193,7 +194,7 @@ __device__ __forceinline__ uint64_t ld8(const uint8_t* p) {   // 8 bytes at a 2-
 template <int TYPE, typename T>
 __device__ __forceinline__ void wide8(const uint8_t* row_blocks, int gi_in_row, int piece, T* v) {
     const int l0 = 8 * piece;
-    if constexpr (TYPE == 12) {   // Q4_K: d dmin scales[12] qs[128]
+    if constexpr (TYPE == GgmlType::Q4_K) {   // Q4_K: d dmin scales[12] qs[128]
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 144;
         const int gi = gi_in_row % 8, j64 = gi / 2, hi = gi % 2;
         const float d = h2f(b), dmin = h2f(b + 2);
@@ -206,7 +207,7 @@ __device__ __forceinline__ void wide8(const uint8_t* row_blocks, int gi_in_row, 
             const int lb = (int) (q >> (8 * k)) & 0xFF;
             put(v, k, d1 * (float) (hi ? (lb >> 4) : (lb & 0xF)) - m1);
         }
-    } else if constexpr (TYPE == 13) {   // Q5_K: d dmin scales[12] qh[32] qs[128]
+    } else if constexpr (TYPE == GgmlType::Q5_K) {   // Q5_K: d dmin scales[12] qh[32] qs[128]
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 176;
         const int gi = gi_in_row % 8, j64 = gi / 2, hi = gi % 2;
         const float d = h2f(b), dmin = h2f(b + 2);
@@ -221,7 +222,7 @@ __device__ __forceinline__ void wide8(const uint8_t* row_blocks, int gi_in_row, 
             const int nib = hi ? (lb >> 4) : (lb & 0xF);
             put(v, k, d1 * (float) (nib + (((hb >> ub) & 1) ? 16 : 0)) - m1);
         }
-    } else if constexpr (TYPE == 14) {   // Q6_K: ql[128] qh[64] scales[16] d
+    } else if constexpr (TYPE == GgmlType::Q6_K) {   // Q6_K: ql[128] qh[64] scales[16] d
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 210;
         const int gi = gi_in_row % 8, n = gi / 4, qu = gi % 4;
         const uint64_t ql = ld8(b + 64 * n + ((qu & 1) ? 32 : 0) + l0);
@@ -235,7 +236,7 @@ __device__ __forceinline__ void wide8(const uint8_t* row_blocks, int gi_in_row, 
             const int q = ((qu >= 2) ? (lb >> 4) : (lb & 0xF)) | (((hb >> (2 * qu)) & 3) << 4);
             put(v, k, ds * (float) (q - 32));
         }
-    } else if constexpr (TYPE == 23) {   // IQ4_XS: d scales_h scales_l[4] qs[128]
+    } else if constexpr (TYPE == GgmlType::IQ4_XS) {   // IQ4_XS: d scales_h scales_l[4] qs[128]
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 136;
         const int ib = gi_in_row % 8;
         const float d = h2f(b);
@@ -264,7 +265,9 @@ __global__ void dequant_wide_kernel(const uint8_t* __restrict__ blocks, int64_t 
 #pragma unroll
     for (int k = 0; k < (int) (8 * sizeof(T) / 16); ++k) o[k] = ((const uint4*) v)[k];
 }
-bool wide_type(int type) { return type == 12 || type == 13 || type == 14 || type == 23; }
+bool wide_type(int type) {
+    return type == GgmlType::Q4_K || type == GgmlType::Q5_K || type == GgmlType::Q6_K || type == GgmlType::IQ4_XS;
+}
 bool dequant_wide_on() {
     static const int env = [] {
         const char* v = std::getenv("LAMINA_DEQUANT_WIDE");
@@ -316,47 +319,47 @@ __global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t 
 
 bool geometry(int type, int& block_elems, int& block_bytes) {
     switch (type) {
-        case 2:
+        case GgmlType::Q4_0:
             block_elems = 32;
             block_bytes = 18;
             return true;
-        case 6:
+        case GgmlType::Q5_0:
             block_elems = 32;
             block_bytes = 22;
             return true;
-        case 7:
+        case GgmlType::Q5_1:
             block_elems = 32;
             block_bytes = 24;
             return true;
-        case 8:
+        case GgmlType::Q8_0:
             block_elems = 32;
             block_bytes = 34;
             return true;
-        case 20:
+        case GgmlType::IQ4_NL:
             block_elems = 32;
             block_bytes = 18;
             return true;
-        case 11:
+        case GgmlType::Q3_K:
             block_elems = 256;
             block_bytes = 110;
             return true;
-        case 12:
+        case GgmlType::Q4_K:
             block_elems = 256;
             block_bytes = 144;
             return true;
-        case 13:
+        case GgmlType::Q5_K:
             block_elems = 256;
             block_bytes = 176;
             return true;
-        case 14:
+        case GgmlType::Q6_K:
             block_elems = 256;
             block_bytes = 210;
             return true;
-        case 23:
+        case GgmlType::IQ4_XS:
             block_elems = 256;
             block_bytes = 136;
             return true;
-        case 42:
+        case GgmlType::Q2_0:
             block_elems = 64;
             block_bytes = 18;
             return true;
@@ -378,7 +381,7 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     const unsigned grid = (unsigned) ((total + 255) / 256);
     const uint8_t* p = (const uint8_t*) blocks;
     cudaStream_t st = (cudaStream_t) stream;
-    if (type == 8 && ld == cols && (reinterpret_cast<uintptr_t>(blocks) & 1) == 0 &&
+    if (type == GgmlType::Q8_0 && ld == cols && (reinterpret_cast<uintptr_t>(blocks) & 1) == 0 &&
         (reinterpret_cast<uintptr_t>(out) & 15) == 0) {   // contiguous rows only (the kernel writes out + g * 32)
         dequant_q8_0_kernel<T>
             <<<(unsigned) ((4 * total + 255) / 256), 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out);
@@ -398,10 +401,10 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     dequant_wide_kernel<TY, T><<<wgrid, 256, 0, st>>>(p, row_bytes, row0, (uint32_t) rows, (uint32_t) gpr, ld, out);   \
     break
         switch (type) {
-            case 12: LAMINA_DQW(12);
-            case 13: LAMINA_DQW(13);
-            case 14: LAMINA_DQW(14);
-            case 23: LAMINA_DQW(23);
+            case GgmlType::Q4_K: LAMINA_DQW(12);
+            case GgmlType::Q5_K: LAMINA_DQW(13);
+            case GgmlType::Q6_K: LAMINA_DQW(14);
+            case GgmlType::IQ4_XS: LAMINA_DQW(23);
         }
 #undef LAMINA_DQW
         const cudaError_t e = cudaGetLastError();
@@ -416,17 +419,17 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     dequant_kernel<TY, T><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, ld, out);                               \
     break
     switch (type) {
-        case 2: LAMINA_DQ(2);
-        case 6: LAMINA_DQ(6);
-        case 7: LAMINA_DQ(7);
-        case 8: LAMINA_DQ(8);
-        case 11: LAMINA_DQ(11);
-        case 12: LAMINA_DQ(12);
-        case 13: LAMINA_DQ(13);
-        case 14: LAMINA_DQ(14);
-        case 20: LAMINA_DQ(20);
-        case 23: LAMINA_DQ(23);
-        case 42: LAMINA_DQ(42);
+        case GgmlType::Q4_0: LAMINA_DQ(2);
+        case GgmlType::Q5_0: LAMINA_DQ(6);
+        case GgmlType::Q5_1: LAMINA_DQ(7);
+        case GgmlType::Q8_0: LAMINA_DQ(8);
+        case GgmlType::Q3_K: LAMINA_DQ(11);
+        case GgmlType::Q4_K: LAMINA_DQ(12);
+        case GgmlType::Q5_K: LAMINA_DQ(13);
+        case GgmlType::Q6_K: LAMINA_DQ(14);
+        case GgmlType::IQ4_NL: LAMINA_DQ(20);
+        case GgmlType::IQ4_XS: LAMINA_DQ(23);
+        case GgmlType::Q2_0: LAMINA_DQ(42);
     }
 #undef LAMINA_DQ
     const cudaError_t e = cudaGetLastError();
@@ -445,7 +448,10 @@ bool dequant_bf16_supported(int ggml_type) noexcept {
 
 namespace {
 // the i-quant formats (llama.cpp's dequantizers, iq_kernels.cu)
-bool iq_only(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 29; }
+bool iq_only(int t) {
+    return t == GgmlType::IQ2_XXS || t == GgmlType::IQ2_XS || t == GgmlType::IQ3_XXS || t == GgmlType::IQ3_S ||
+           t == GgmlType::IQ2_S || t == GgmlType::IQ1_M;
+}
 }   // namespace
 
 void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,

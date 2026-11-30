@@ -3,6 +3,7 @@
 // See include/lamina/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
 #include "lamina/kernels/ngram.hpp"
 #include "lamina/artifact/dequant.hpp"
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/ngram/ple_reader.hpp"
 #include "lamina/platform/direct_file.hpp"
@@ -88,7 +89,7 @@ void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const 
 }
 
 void ple_dequant_row(int type, const uint8_t* row, float* out160) {
-    if (type == 30) {
+    if (type == GgmlType::BF16) {
         for (int j = 0; j < PLE_HEAD_DIM; ++j) out160[j] = lamina::bf16_to_fp32(lamina::read_u16(row + 2 * j));
         return;
     }
@@ -96,8 +97,8 @@ void ple_dequant_row(int type, const uint8_t* row, float* out160) {
     for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
         const uint8_t* blk = row + (size_t) b * bb;
         float* out = out160 + b * 32;
-        if (type == 20) lamina::dequantize_iq4_nl(blk, out);
-        else if (type == 7) lamina::dequantize_q5_1(blk, out);
+        if (type == GgmlType::IQ4_NL) lamina::dequantize_iq4_nl(blk, out);
+        else if (type == GgmlType::Q5_1) lamina::dequantize_q5_1(blk, out);
         else lamina::dequantize_q8_0(blk, out);
     }
 }
@@ -116,7 +117,7 @@ struct PleTable::Impl {
     GgufFile* file = nullptr;
     const uint8_t* data = nullptr;
     uint64_t n_rows = 0;
-    int type = 20;   // a type ple_row_bytes takes
+    int type = GgmlType::IQ4_NL;   // a type ple_row_bytes takes
     uint32_t row_bytes = PLE_ROW_BYTES_IQ4_NL;
     mutable uint64_t bytes_read = 0;
     // Direct mode: the mapping above is released after the header parse and every row comes

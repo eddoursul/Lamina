@@ -2,6 +2,7 @@
 // See the header.  Nothing here is Lamina arithmetic: the activation quantizers and the row dot products are
 // ggml-cpu's, so an IQ expert computes what llama.cpp's CPU backend computes for it.
 #include "lamina/kernels/cpu/native_expert.hpp"
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/cpu/hadamard.hpp"
@@ -38,10 +39,14 @@ void init_once() {
 // compiled for AVX-512 and iq_avx2.cpp / kq_avx2.cpp for AVX2, and native_gu_rows asks these on every CPU before it
 // has checked what the CPU can run.  A function in a wide-ISA file may use that ISA anywhere in its body, so an
 // answer that is only a comparison must not come from one (#795).
-bool iq512_supported(int type) noexcept { return type == 16 || type == 17 || type == 18 || type == 21 || type == 22; }
+bool iq512_supported(int type) noexcept {
+    return type == GgmlType::IQ2_XXS || type == GgmlType::IQ2_XS || type == GgmlType::IQ3_XXS ||
+           type == GgmlType::IQ3_S || type == GgmlType::IQ2_S;
+}
 
 bool iq256_supported(int type) noexcept {
-    return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23;
+    return type == GgmlType::IQ2_XXS || type == GgmlType::IQ2_XS || type == GgmlType::IQ3_XXS ||
+           type == GgmlType::IQ3_S || type == GgmlType::IQ2_S || type == GgmlType::IQ4_XS;
 }
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
@@ -60,7 +65,7 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         }
         f.gu_type = gu_type;
         f.d_type = d_type;
-        f.gu_act = f.d_act = (int) GGML_TYPE_Q8_1;
+        f.gu_act = f.d_act = GgmlType::Q8_1;
         f.n_embd = n_embd;
         f.n_ff = n_ff;
         f.gu_row = (size_t) (n_embd / kTqBlock) * tq_block_bytes(gu_type);
@@ -127,13 +132,13 @@ namespace {
 // ggml's on any CPU.
 bool q8k_avx2(int type) {
     static const bool on = cpu_avx2_ok() && std::getenv("LAMINA_NO_Q8K_AVX2") == nullptr;
-    return on && type == (int) GGML_TYPE_Q8_K;
+    return on && type == GgmlType::Q8_K;
 }
 // the older CPUs' copy (iq_avx1.cpp): byte-identical like the AVX-2 one, and only where AVX2 is absent (same
 // policy as LAMINA_NO_IQ128 above; LAMINA_NO_Q8K_AVX1=1 keeps ggml's scalar reference on those CPUs).
 bool q8k_avx1(int type) {
     static const bool on = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("LAMINA_NO_Q8K_AVX1") == nullptr;
-    return on && type == (int) GGML_TYPE_Q8_K;
+    return on && type == GgmlType::Q8_K;
 }
 #endif
 }   // namespace
@@ -146,7 +151,7 @@ int ggml_q5_K_mins_rounding() {
     // block_q5_K: d, dmin (fp16), 12 bytes of 6-bit scales and mins, qh[32], qs[128]; block_q8_K: d (float), qs[256],
     // bsums[16].  Quants 0, scale bytes 0 but byte 4 (block min 0 = m): the dot is the blocks' dmin * m * bsums[0].
     constexpr size_t QB = 176, YB = 292;
-    const auto* tr = traits((int) GGML_TYPE_Q5_K);
+    const auto* tr = traits(GgmlType::Q5_K);
     const float yd[] = {0.7310586f, 1.2345678f, 0.913f, 1.0571f, 0.3318f, 1.7779f, 0.6211f, 1.4142135f};
     for (int k = 0; k + 1 < (int) (sizeof yd / sizeof yd[0]); ++k) {
         uint8_t x[2 * QB] = {}, y[2 * YB] = {};
@@ -235,7 +240,7 @@ int native_gu_mt_min(int gu_type) {
     static const bool iq3s_one = env == nullptr && std::getenv("LAMINA_IQ3S_MT1") != nullptr && cpu_avx2_ok() &&
                                  std::getenv("LAMINA_NO_IQ256") == nullptr && !cpu_avx512_ok() &&
                                  iq256_gather_setting() != 0 && cpu_gather_fast();
-    return iq3s_one && gu_type == 21 ? 1 : mt_min;
+    return iq3s_one && gu_type == GgmlType::IQ3_S ? 1 : mt_min;
 }
 
 #if LAMINA_X86
@@ -261,7 +266,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         const float beta = f.act_beta, lbeta = f.act_lbeta;
 #if LAMINA_X86
         // NVFP4 rows of several tokens: each row decoded once for them (kq_avx2.cpp: ggml's AVX2 dot, its bits)
-        if (f.gu_type == 40 && nt >= 2 && nvfp4_mt() && (int) f.n_embd % 64 == 0) {
+        if (f.gu_type == GgmlType::NVFP4 && nt >= 2 && nvfp4_mt() && (int) f.n_embd % 64 == 0) {
             std::vector<float> g((size_t) nt), u((size_t) nt);
             for (int r = r0; r < r1; ++r) {
                 nvfp4_dots(blob + (size_t) r * f.gu_row, n, act, nt, g.data());
@@ -341,7 +346,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         const char* v = std::getenv("LAMINA_KQ256");
         return cpu_avx2_ok() && v != nullptr && std::atoi(v) != 0;
     }();
-    if (kq && f.gu_type == 12 && nt >= 2) {   // one token: ggml's own dot below (the same bits, less overhead)
+    if (kq && f.gu_type == GgmlType::Q4_K && nt >= 2) {   // one token: ggml's own dot below (the same bits, less
+                                                          // overhead)
         kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1, f.exact);
         return;
     }
@@ -400,13 +406,15 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     // Both multi-token kernels below are /arch:AVX2 translation units (kq_avx2.cpp and iq_avx2.cpp),
     // so a CPU without AVX2 has to reach ggml-cpu's vec_dot instead - same reasoning as the gate/up
     // rows above, where `avx512` tested cpu_avx512_ok() and `avx2` did not.
-    if (cpu_avx2_ok() && kq && nt >= 2 && (f.d_type == 7 || f.d_type == 8)) {   // Q5_1 / Q8_0 down:
-                                                                                // bit-exact, any group size
+    if (cpu_avx2_ok() && kq && nt >= 2 && (f.d_type == GgmlType::Q5_1 || f.d_type == GgmlType::Q8_0)) {   // Q5_1 / Q8_0
+                                                                                                          // down:
+        // bit-exact, any group size
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
-    if (cpu_avx2_ok() && nt >= 2 && f.d_type == 40 && nvfp4_mt() && f.n_ff % 64 == 0) {   // NVFP4 down: its
-                                                                                          // bits, any group
+    if (cpu_avx2_ok() && nt >= 2 && f.d_type == GgmlType::NVFP4 && nvfp4_mt() && f.n_ff % 64 == 0) {   // NVFP4 down:
+                                                                                                       // its
+        // bits, any group
         std::vector<float> s((size_t) nt);
         for (int r = r0; r < r1; ++r) {
             nvfp4_dots(blob + f.down_off + (size_t) r * f.d_row, (int) f.n_ff, hq, nt, s.data());
@@ -414,7 +422,8 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         }
         return;
     }
-    if (cpu_avx2_ok() && nt >= mt_min && f.d_type == 20 && iq4nl_mt) {   // #152: the same rule as the gate/up rows
+    if (cpu_avx2_ok() && nt >= mt_min && f.d_type == GgmlType::IQ4_NL && iq4nl_mt) {   // #152: the same rule as the
+                                                                                       // gate/up rows
         iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }

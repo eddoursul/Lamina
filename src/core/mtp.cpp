@@ -2,6 +2,7 @@
 #include "lamina/core/mtp.hpp"
 
 #include "lamina/artifact/draft_layer.hpp"
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/draft_pass.hpp"
@@ -44,7 +45,6 @@ namespace lamina::core {
 namespace {
 
 constexpr float EPS = 1e-6f;
-constexpr int GGML_Q8_0 = 8;
 using Clock = std::chrono::steady_clock;
 
 bool read_file(const std::string& path, std::vector<uint8_t>& out) {
@@ -309,7 +309,10 @@ bool MtpDrafter::load_file(const std::string& path, const ModelGeometry& g, uint
         std::sort(dense.begin(), dense.end(),
                   [](const TensorInfo* a, const TensorInfo* b) { return a->offset < b->offset; });
         for (const TensorInfo* t : dense) {
-            const char* kind = t->type == 0 ? "f32" : t->type == 30 ? "bf16" : t->type == GGML_Q8_0 ? "q8_0" : nullptr;
+            const char* kind = t->type == GgmlType::F32    ? "f32"
+                               : t->type == GgmlType::BF16 ? "bf16"
+                               : t->type == GgmlType::Q8_0 ? "q8_0"
+                                                           : nullptr;
             const uint64_t b = bytes_of(*t);
             if (kind == nullptr || t->shape.size() > 2 || b == 0) {
                 err = "mtp: " + path + ": " + t->name + " (" + t->type_name() +
@@ -342,7 +345,7 @@ bool MtpDrafter::load_file(const std::string& path, const ModelGeometry& g, uint
                   std::to_string(F) + ", " + std::to_string(N) + ", " + std::to_string(E) + "] of a known format";
             return false;
         }
-        const bool q2 = gu->type == 42 && dn->type == 42;
+        const bool q2 = gu->type == GgmlType::Q2_0 && dn->type == GgmlType::Q2_0;
         if (q2) {
             blob_ = lamina::kernels::cpu::BLOB;
         } else {
@@ -388,7 +391,7 @@ bool MtpDrafter::load_file(const std::string& path, const ModelGeometry& g, uint
     }
     // ---- the draft head's token ids (bind_head gathers their rows of the main head); without them the whole head
     if (dv != nullptr) {
-        if (dv->type != 26 || dv->shape.size() != 1 || bytes_of(*dv) == 0) {
+        if (dv->type != GgmlType::I32 || dv->shape.size() != 1 || bytes_of(*dv) == 0) {
             err = "mtp: " + path + "'s draft_vocab is not a one-dimensional I32 tensor";
             return false;
         }
@@ -605,12 +608,12 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         if (!embed_rows(*embed_, tok_, T, emb_, cs, err)) return false;
         native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
         native_quantize_q8_1(en_, xq_, (int) N, T, cs);
-        native_mmvq(GGML_Q8_0, q8("fc_embedding.weight"), xq_, e2_, (int) N, (int) N, T, cs);
+        native_mmvq(GgmlType::Q8_0, q8("fc_embedding.weight"), xq_, e2_, (int) N, (int) N, T, cs);
         native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
         for (int c0 = 0; c0 < T * HC; c0 += 8) {
             const int nc = (int) std::min<int64_t>(8, T * HC - c0);
             native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
-            native_mmvq(GGML_Q8_0, q8("fc_hidden.weight"), xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
+            native_mmvq(GgmlType::Q8_0, q8("fc_hidden.weight"), xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
         }
         add_streams_broadcast(h2_, e2_, R_, N, (int) HC, T, cs);
         // ---- the attention hyper-connection
@@ -634,8 +637,8 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         }
         // ---- attention: K/V into the layer's own cache
         native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
-        native_mmvq(GGML_Q8_0, q8("self_attn.k_proj.weight"), xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
-        native_mmvq(GGML_Q8_0, q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
+        native_mmvq(GgmlType::Q8_0, q8("self_attn.k_proj.weight"), xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
+        native_mmvq(GgmlType::Q8_0, q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
         for (int t = 0; t < T; ++t) {
             norm_rope(kcur_ + t * NKV * HD, f32("self_attn.k_norm.weight"), (int) NKV, (int) HD, pos + t * NH, cs);
             if (st_.kv_int8)
@@ -671,7 +674,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     const int32_t* pos = pos_ + step_row * NH;
     try {
         // ---- dense attention over every cell
-        native_mmvq(GGML_Q8_0, q8("self_attn.q_proj.weight"), xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
+        native_mmvq(GgmlType::Q8_0, q8("self_attn.q_proj.weight"), xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
         for (int t = 0; t < T; ++t) {
             float* qc = qcur_ + t * NH * HD;
             if (cudaMemcpy2DAsync(qc, (size_t) HD * 4, qfull_ + t * NH * 2 * HD, (size_t) HD * 2 * 4, (size_t) HD * 4,
@@ -695,7 +698,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
         qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn32_, T, cs, qfull_);
         native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
-        native_mmvq(GGML_Q8_0, q8("self_attn.o_proj.weight"), xq_, bo_, (int) (NH * HD), (int) N, T, cs);
+        native_mmvq(GgmlType::Q8_0, q8("self_attn.o_proj.weight"), xq_, bo_, (int) (NH * HD), (int) N, T, cs);
         // ---- the MLP hyper-connection (the attention write folded in)
         {
             FusedGrArgs fa[kFusedGrMaxT];
@@ -720,11 +723,11 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         // ---- MoE: the shared expert on a branch beside the router and the 512 resident experts, then the combine
         // and the write
         NativeSharedWeights nsw;
-        nsw.gate_type = GGML_Q8_0;
+        nsw.gate_type = GgmlType::Q8_0;
         nsw.gate_data = q8("mlp.shared_expert.gate_proj.weight");
-        nsw.up_type = GGML_Q8_0;
+        nsw.up_type = GgmlType::Q8_0;
         nsw.up_data = q8("mlp.shared_expert.up_proj.weight");
-        nsw.down_type = GGML_Q8_0;
+        nsw.down_type = GgmlType::Q8_0;
         nsw.down_data = q8("mlp.shared_expert.down_proj.weight");
         nsw.q8_1 = xq_;   // the routed experts read nat_xq_ / hit_xq_
         const SForm none{};

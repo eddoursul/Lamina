@@ -4,6 +4,7 @@
 #include <intrin.h>
 #endif
 
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/cuda_fault.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/native_head.hpp"
@@ -973,7 +974,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // (quantize_q8_K is bitwise ggml's quantize_row_q8_K, as the router kernel's rows for the pool are)
             const uint8_t* xa = nat_xq_ + (size_t) tb * (N / 32) * 36;
             int64_t xs = (int64_t) (N / 32) * 36;
-            if (L.gu_act == 15) {
+            if (L.gu_act == GgmlType::Q8_K) {
                 xs = (int64_t) (N / 256) * 292;
                 xa = xk_dev_ + (size_t) tb * (size_t) xs;
                 if (!xk_ready)

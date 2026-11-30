@@ -53,6 +53,7 @@
 #include "q36_kernels.cuh"
 #include "q36_lora.cuh"
 #if defined(LAMINA_Q36_CPU_POOL)
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/cpu/miss_jobs.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
 #include "lamina/kernels/cpu/pool.hpp"
@@ -88,6 +89,7 @@ namespace {
 
 namespace K = lamina::kernels;
 namespace MMQ = lamina::prefill::mmq;
+using lamina::GgmlType;
 
 #define CK(x) LAMINA_CK(x)
 using lamina::core::dfree;
@@ -421,7 +423,10 @@ void lora_read(const lamina::GgufFile& f, LoraAdapter& ad, std::vector<LoraPair>
 
 int lora_rank_pad(int r) { return (r + q36lora::kGroup - 1) / q36lora::kGroup * q36lora::kGroup; }
 /// a pair kept in F32 (a part in F32 or BF16) or F16 (both in F16 or Q8_0)
-bool lora_f32(const LoraPair& p) { return p.a->type == 0 || p.a->type == 30 || p.b->type == 0 || p.b->type == 30; }
+bool lora_f32(const LoraPair& p) {
+    return p.a->type == GgmlType::F32 || p.a->type == GgmlType::BF16 || p.b->type == GgmlType::F32 ||
+           p.b->type == GgmlType::BF16;
+}
 uint64_t lora_pair_bytes(const LoraPair& p) {
     return (p.a->shape[0] + p.b->shape[1]) * (uint64_t) lora_rank_pad((int) p.a->shape[1]) * (lora_f32(p) ? 4 : 2);
 }
@@ -1203,7 +1208,7 @@ struct Engine {
             for (const Layer& L : m->layers)
                 for (const Mat* w : {&L.qkv, &L.zg, &L.ssm_out, &L.wq, &L.wk, &L.wv, &L.wo, &L.sh_gate, &L.sh_up,
                                      &L.sh_down, &L.ffn_gate, &L.ffn_up, &L.ffn_down})
-                    il_quant = il_quant || (w->d != nullptr && w->type != 8 && il_pays(w->type, 3));
+                    il_quant = il_quant || (w->d != nullptr && w->type != GgmlType::Q8_0 && il_pays(w->type, 3));
         }
         x16 = dzero<__half>(T * (size_t) max_in);
         // the F32 projections' widest output: the router with the
@@ -1524,11 +1529,11 @@ struct Engine {
     /// from 2 rows, Q4_K / Q5_K / IQ4_XS from 3, Q8_0 from 4.
     static bool il_pays(int type, int T) {
         switch (type) {
-            case 14: return T >= 2;
-            case 12:
-            case 13:
-            case 23: return T >= 3;
-            case 8: return T >= 4;
+            case GgmlType::Q6_K: return T >= 2;
+            case GgmlType::Q4_K:
+            case GgmlType::Q5_K:
+            case GgmlType::IQ4_XS: return T >= 3;
+            case GgmlType::Q8_0: return T >= 4;
             default: return false;
         }
     }

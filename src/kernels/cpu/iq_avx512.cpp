@@ -9,6 +9,7 @@
 // Formats: IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ3_S (21), IQ2_S (22).  IQ1_M stays on ggml-cpu (no shipped
 // model has IQ1_M expert rows: the 'Coder IQ1_M' pack's gate/up are IQ2_S / IQ3_XXS / IQ3_S).
 #include "lamina/kernels/cpu/iq_avx512.hpp"
+#include "lamina/artifact/ggml_type.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -59,7 +60,7 @@ inline __m512i scales4(int s0, int s1, int s2, int s3) {
 // ---- per format: 64 values (chunk j of a 256-value block) -> grid magnitudes, sign mask, scales
 template <int TY> struct Fmt;
 
-template <> struct Fmt<16> {   // IQ2_XXS: d, qs[32] u16
+template <> struct Fmt<GgmlType::IQ2_XXS> {   // IQ2_XXS: d, qs[32] u16
     static constexpr int bytes = 66;
     static constexpr float K = 0.125f;
     static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
@@ -80,7 +81,7 @@ template <> struct Fmt<16> {   // IQ2_XXS: d, qs[32] u16
     }
 };
 
-template <> struct Fmt<17> {   // IQ2_XS: d, qs[32] u16 (9-bit grid index + 7-bit sign index), scales[8]
+template <> struct Fmt<GgmlType::IQ2_XS> {   // IQ2_XS: d, qs[32] u16 (9-bit grid index + 7-bit sign index), scales[8]
     static constexpr int bytes = 74;
     static constexpr float K = 0.125f;
     static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
@@ -99,7 +100,7 @@ template <> struct Fmt<17> {   // IQ2_XS: d, qs[32] u16 (9-bit grid index + 7-bi
     }
 };
 
-template <> struct Fmt<22> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign bytes), qh[8], scales[8]
+template <> struct Fmt<GgmlType::IQ2_S> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign bytes), qh[8], scales[8]
     static constexpr int bytes = 82;
     static constexpr float K = 0.125f;
     static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
@@ -116,7 +117,8 @@ template <> struct Fmt<22> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign bytes
     }
 };
 
-template <> struct Fmt<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 7-bit sign index + 4-bit scale)
+template <>
+struct Fmt<GgmlType::IQ3_XXS> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 7-bit sign index + 4-bit scale)
     static constexpr int bytes = 98;
     static constexpr float K = 0.25f;
     static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
@@ -138,7 +140,7 @@ template <> struct Fmt<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 7-
     }
 };
 
-template <> struct Fmt<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
+template <> struct Fmt<GgmlType::IQ3_S> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
     static constexpr int bytes = 110;
     static constexpr float K = 1.0f;
     static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
@@ -211,11 +213,11 @@ void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* 
 void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
     switch (type) {
-        case 16: gu_rows_nt<16>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 17: gu_rows_nt<17>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 18: gu_rows_nt<18>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 21: gu_rows_nt<21>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 22: gu_rows_nt<22>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case GgmlType::IQ2_XXS: gu_rows_nt<GgmlType::IQ2_XXS>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case GgmlType::IQ2_XS: gu_rows_nt<GgmlType::IQ2_XS>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case GgmlType::IQ3_XXS: gu_rows_nt<GgmlType::IQ3_XXS>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case GgmlType::IQ3_S: gu_rows_nt<GgmlType::IQ3_S>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case GgmlType::IQ2_S: gu_rows_nt<GgmlType::IQ2_S>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         default: break;
     }
 }
@@ -223,11 +225,11 @@ void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 void iq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
     switch (type) {
-        case 16: dot_rows_nt<16>(nt, w, row_bytes, n, act, out, r0, r1); break;
-        case 17: dot_rows_nt<17>(nt, w, row_bytes, n, act, out, r0, r1); break;
-        case 18: dot_rows_nt<18>(nt, w, row_bytes, n, act, out, r0, r1); break;
-        case 21: dot_rows_nt<21>(nt, w, row_bytes, n, act, out, r0, r1); break;
-        case 22: dot_rows_nt<22>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case GgmlType::IQ2_XXS: dot_rows_nt<GgmlType::IQ2_XXS>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case GgmlType::IQ2_XS: dot_rows_nt<GgmlType::IQ2_XS>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case GgmlType::IQ3_XXS: dot_rows_nt<GgmlType::IQ3_XXS>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case GgmlType::IQ3_S: dot_rows_nt<GgmlType::IQ3_S>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case GgmlType::IQ2_S: dot_rows_nt<GgmlType::IQ2_S>(nt, w, row_bytes, n, act, out, r0, r1); break;
         default: break;
     }
 }

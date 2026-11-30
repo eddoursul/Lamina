@@ -15,6 +15,7 @@
 // CPU only, and building reads the shards' headers only; the float tensors are read when `read` asks for them.
 #pragma once
 
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/weights.hpp"
 #include "lamina/kernels/cpu/hadamard.hpp"
 
@@ -46,7 +47,9 @@ public:
         uint64_t bytes = 0;   ///< in dense.bin (the row's src_bytes)
         /// A quantized tensor in the GGUF (not F32 0, F16 1 or BF16 30): its values are dequantized and rounded to
         /// the form.
-        bool dequantized() const { return conv != Conv::Copy && type != 0 && type != 1 && type != 30; }
+        bool dequantized() const {
+            return conv != Conv::Copy && type != GgmlType::F32 && type != GgmlType::F16 && type != GgmlType::BF16;
+        }
     };
 
     /// The pack of the model whose first shard is `gguf_first_shard` (the other shards are found by name; the index

@@ -6,6 +6,7 @@
 #include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/cpu/tq_cpu.hpp"
 
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/artifact/gguf_split.hpp"
 #include "lamina/core/native_dense.hpp"
@@ -30,7 +31,6 @@ namespace lamina::core {
 namespace {
 
 constexpr uint64_t kAlign = 64;   // ALIGN: every dense.bin piece and every arena row starts on 64 B
-constexpr uint32_t kF32 = 0, kF16 = 1, kBf16 = 30, kNvfp4 = 40;
 // elements converted at a time by `read`: a multiple of every block size, so only a range's ends split a block
 constexpr uint64_t kChunk = 1ull << 20;
 
@@ -64,18 +64,18 @@ std::string type_str(uint32_t t) {
     };
     if (t < sizeof names / sizeof names[0]) return names[t];
     switch (t) {
-        case 143: return "PTQ1_0";
-        case 144: return "TQ2_T";
-        case 145: return "TQK6";
-        case 146: return "TQK7";
-        case 147: return "TQP5";
-        case 148: return "TQP6";
-        case 149: return "TQP7";
+        case GgmlType::PTQ1_0: return "PTQ1_0";
+        case GgmlType::TQ2_T: return "TQ2_T";
+        case GgmlType::TQK6: return "TQK6";
+        case GgmlType::TQK7: return "TQK7";
+        case GgmlType::TQP5: return "TQP5";
+        case GgmlType::TQP6: return "TQP6";
+        case GgmlType::TQP7: return "TQP7";
         default: return "type" + std::to_string(t);
     }
 }
 
-bool is_float(uint32_t t) { return t == kF32 || t == kF16 || t == kBf16; }
+bool is_float(uint32_t t) { return t == GgmlType::F32 || t == GgmlType::F16 || t == GgmlType::BF16; }
 
 template <size_t N> bool one_of(uint32_t t, const uint32_t (&set)[N]) { return std::find(set, set + N, t) != set + N; }
 
@@ -196,22 +196,22 @@ int form_of(const std::string& name) {
         uint32_t type;
     };
     static const F forms[] = {
-        {"ffn_gate_inp.weight", kBf16},   {"ffn_gate_inp_shexp.weight", kBf16},
-        {"hc_attn_down.weight", kBf16},   {"hc_attn_up.weight", kBf16},
-        {"hc_attn_inject.weight", kBf16}, {"hc_ffn_down.weight", kBf16},
-        {"hc_ffn_up.weight", kBf16},      {"hc_ffn_inject.weight", kBf16},
-        {"output_hc_down.weight", kBf16}, {"output_hc_up.weight", kBf16},
-        {"indexer.k_proj.weight", kBf16}, {"indexer.q_proj.weight", kBf16},
-        {"ssm_alpha.weight", kBf16},      {"ssm_beta.weight", kBf16},
-        {"ple_key.weight", kBf16},        {"ple_value.weight", kBf16},
-        {"ple_conv1d.weight", kF16},      {"attn_q_norm.weight", kF32},
-        {"attn_k_norm.weight", kF32},     {"hc_attn_norm.weight", kF32},
-        {"hc_ffn_norm.weight", kF32},     {"output_hc_norm.weight", kF32},
-        {"indexer.q_norm.weight", kF32},  {"indexer.k_norm.weight", kF32},
-        {"ple_norm_conv.weight", kF32},   {"ple_norm_key.weight", kF32},
-        {"ple_norm_query.weight", kF32},  {"ssm_a", kF32},
-        {"ssm_conv1d.weight", kF32},      {"ssm_dt.bias", kF32},
-        {"ssm_norm.weight", kF32},
+        {"ffn_gate_inp.weight", GgmlType::BF16},   {"ffn_gate_inp_shexp.weight", GgmlType::BF16},
+        {"hc_attn_down.weight", GgmlType::BF16},   {"hc_attn_up.weight", GgmlType::BF16},
+        {"hc_attn_inject.weight", GgmlType::BF16}, {"hc_ffn_down.weight", GgmlType::BF16},
+        {"hc_ffn_up.weight", GgmlType::BF16},      {"hc_ffn_inject.weight", GgmlType::BF16},
+        {"output_hc_down.weight", GgmlType::BF16}, {"output_hc_up.weight", GgmlType::BF16},
+        {"indexer.k_proj.weight", GgmlType::BF16}, {"indexer.q_proj.weight", GgmlType::BF16},
+        {"ssm_alpha.weight", GgmlType::BF16},      {"ssm_beta.weight", GgmlType::BF16},
+        {"ple_key.weight", GgmlType::BF16},        {"ple_value.weight", GgmlType::BF16},
+        {"ple_conv1d.weight", GgmlType::F16},      {"attn_q_norm.weight", GgmlType::F32},
+        {"attn_k_norm.weight", GgmlType::F32},     {"hc_attn_norm.weight", GgmlType::F32},
+        {"hc_ffn_norm.weight", GgmlType::F32},     {"output_hc_norm.weight", GgmlType::F32},
+        {"indexer.q_norm.weight", GgmlType::F32},  {"indexer.k_norm.weight", GgmlType::F32},
+        {"ple_norm_conv.weight", GgmlType::F32},   {"ple_norm_key.weight", GgmlType::F32},
+        {"ple_norm_query.weight", GgmlType::F32},  {"ssm_a", GgmlType::F32},
+        {"ssm_conv1d.weight", GgmlType::F32},      {"ssm_dt.bias", GgmlType::F32},
+        {"ssm_norm.weight", GgmlType::F32},
     };
     std::string s = name;   // re.sub(r"^blk\.\d+\.", "", name)
     if (starts_with(name, "blk.")) {
@@ -259,15 +259,15 @@ bool dequantizable(uint32_t type) {
 /// `n` values of a `type` tensor's whole blocks at `src` as f32: floats exactly, quantized ones through ggml.
 void decode(uint32_t type, const uint8_t* src, size_t n, float* out) {
     switch (type) {
-        case kF32: std::memcpy(out, src, n * 4); return;
-        case kF16:
+        case GgmlType::F32: std::memcpy(out, src, n * 4); return;
+        case GgmlType::F16:
             for (size_t i = 0; i < n; ++i) {
                 uint16_t h;
                 std::memcpy(&h, src + i * 2, 2);
                 out[i] = lamina::kernels::f32_from_f16(h);
             }
             return;
-        case kBf16:
+        case GgmlType::BF16:
             for (size_t i = 0; i < n; ++i) {
                 uint16_t h;
                 std::memcpy(&h, src + i * 2, 2);
@@ -295,8 +295,8 @@ bool encode(const PackImage::Piece& p, const float* v, size_t n, uint8_t* out, s
                 std::memcpy(out + i * 2, &h, 2);
             }
             if (nonfinite) {
-                err = p.type == kF32 ? p.name + " is F32 with non-finite values; refused rather than converted"
-                                     : p.name + ": cannot convert non-finite weights to BF16";
+                err = p.type == GgmlType::F32 ? p.name + " is F32 with non-finite values; refused rather than converted"
+                                              : p.name + ": cannot convert non-finite weights to BF16";
                 return false;
             }
             return true;
@@ -467,7 +467,7 @@ bool PackImage::build(const std::string& gguf_first_shard, PackImage& out, std::
                 err = "layer " + std::to_string(l) + ": gate and up differ in type";
                 return false;
             }
-            if (ts[0]->type == kNvfp4 || ts[2]->type == kNvfp4) {
+            if (ts[0]->type == GgmlType::NVFP4 || ts[2]->type == GgmlType::NVFP4) {
                 // (the GGUF keeps these experts' scales beside their blobs, which the pack's layout has no room for)
                 err = "layer " + std::to_string(l) + ": NVFP4 experts, whose scales this path's pack does not take";
                 return false;
@@ -573,9 +573,12 @@ bool PackImage::build(const std::string& gguf_first_shard, PackImage& out, std::
             p.src_off = model.shard(d.shard).data_start() + t.offset;
             p.off = at;
             const uint32_t to = d.form < 0 ? t.type : (uint32_t) d.form;
-            p.conv = to == t.type ? Conv::Copy : to == kBf16 ? Conv::ToBf16 : to == kF16 ? Conv::ToF16 : Conv::ToF32;
+            p.conv = to == t.type           ? Conv::Copy
+                     : to == GgmlType::BF16 ? Conv::ToBf16
+                     : to == GgmlType::F16  ? Conv::ToF16
+                                            : Conv::ToF32;
             p.bytes = p.conv == Conv::Copy ? p.src_bytes : t.elements() * (p.conv == Conv::ToF32 ? 4 : 2);
-            const char kind = to == kBf16 ? '4' : to == kF16 ? '5' : '2';
+            const char kind = to == GgmlType::BF16 ? '4' : to == GgmlType::F16 ? '5' : '2';
             const std::string bytes = std::to_string(p.bytes);
             rows += t.name + " 0 " + kind + " " + std::to_string(p.off) + " " + bytes + " " + std::to_string(pool) +
                     " " + bytes + " " + shape + " 0 0 1 0 0 0 0 0 0 0\n";

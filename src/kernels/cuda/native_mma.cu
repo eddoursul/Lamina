@@ -12,6 +12,7 @@
 #include "lamina/kernels/native_mma.hpp"
 #include "lamina/kernels/warp.cuh"
 
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "q8_1_il.cuh"
 
@@ -482,10 +483,10 @@ bool native_mma(int ggml_type, const void* weights, const void* x_il, float* y, 
     const Acts a{parts.bm, parts.d, native_q8_1_il_cp(ncols)};
     const auto s = static_cast<cudaStream_t>(stream);
     switch (ggml_type) {
-        case 14: return run<Q6K>(*r, weights, a, y, n_in, n_out, ncols, s);
-        case 13: return run<QK<true>>(*r, weights, a, y, n_in, n_out, ncols, s);
-        case 12: return run<QK<false>>(*r, weights, a, y, n_in, n_out, ncols, s);
-        case 23: return run<IQ4XS>(*r, weights, a, y, n_in, n_out, ncols, s);
+        case GgmlType::Q6_K: return run<Q6K>(*r, weights, a, y, n_in, n_out, ncols, s);
+        case GgmlType::Q5_K: return run<QK<true>>(*r, weights, a, y, n_in, n_out, ncols, s);
+        case GgmlType::Q4_K: return run<QK<false>>(*r, weights, a, y, n_in, n_out, ncols, s);
+        case GgmlType::IQ4_XS: return run<IQ4XS>(*r, weights, a, y, n_in, n_out, ncols, s);
         default: return false;
     }
 }

@@ -39,7 +39,7 @@ template <int NT, bool GGML = false>
 LAMINA_ROWS_FN inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res);
 
 template <int TY> LAMINA_ROWS_FN inline float row_dot_ggml_one(const uint8_t* row, int nblocks, const block_q8_K* y) {
-    if constexpr (TY == 17) {
+    if constexpr (TY == GgmlType::IQ2_XS) {
         const block_q8_K* act[1] = {y};
         float result = 0.0f;
         row_dot_iq2xs<1, true>(row, nblocks, act, &result);
@@ -62,8 +62,10 @@ template <int TY> LAMINA_ROWS_FN inline float row_dot_ggml_one(const uint8_t* ro
         const float d = h2f(u16(blk)) * y[i].d;
         accum = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(_mm256_add_epi32(sums[0], sums[1])), accum);
     }
-    if constexpr (TY == 16 || TY == 17 || TY == 22 || TY == 122) return 0.125f * ggml_hsum8(accum);
-    else if constexpr (TY == 18 || TY == 118) return 0.25f * ggml_hsum8(accum);
+    if constexpr (TY == GgmlType::IQ2_XXS || TY == GgmlType::IQ2_XS || TY == GgmlType::IQ2_S ||
+                  TY == GgmlType::IQ2_S + kGather)
+        return 0.125f * ggml_hsum8(accum);
+    else if constexpr (TY == GgmlType::IQ3_XXS || TY == GgmlType::IQ3_XXS + kGather) return 0.25f * ggml_hsum8(accum);
     else return ggml_hsum8(accum);
 }
 
@@ -198,7 +200,7 @@ LAMINA_ROWS_FN inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const 
 
 template <int TY, int NT>
 LAMINA_ROWS_FN inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
-    if constexpr (TY == 17) row_dot_iq2xs<NT>(row, nblocks, y, res);
+    if constexpr (TY == GgmlType::IQ2_XS) row_dot_iq2xs<NT>(row, nblocks, y, res);
     else row_dot<TY, NT>(row, nblocks, y, res);
 }
 
@@ -264,12 +266,18 @@ template <bool G>
 LAMINA_ROWS_FN void gu_type(int type, int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
                             const void* const* act, float* const* ff, int r0, int r1) {
     switch (type) {
-        case 16: gu_rows_nt<16>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 17: gu_rows_nt<17>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 18: gu_rows_nt<G ? 118 : 18>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 21: gu_rows_nt<G ? 121 : 21>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 22: gu_rows_nt<G ? 122 : 22>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 23: gu_rows_nt<23>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case GgmlType::IQ2_XXS: gu_rows_nt<GgmlType::IQ2_XXS>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case GgmlType::IQ2_XS: gu_rows_nt<GgmlType::IQ2_XS>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case GgmlType::IQ3_XXS:
+            gu_rows_nt<GgmlType::IQ3_XXS + (G ? kGather : 0)>(nt, blob, gu_row, up_off, n, act, ff, r0, r1);
+            break;
+        case GgmlType::IQ3_S:
+            gu_rows_nt<GgmlType::IQ3_S + (G ? kGather : 0)>(nt, blob, gu_row, up_off, n, act, ff, r0, r1);
+            break;
+        case GgmlType::IQ2_S:
+            gu_rows_nt<GgmlType::IQ2_S + (G ? kGather : 0)>(nt, blob, gu_row, up_off, n, act, ff, r0, r1);
+            break;
+        case GgmlType::IQ4_XS: gu_rows_nt<GgmlType::IQ4_XS>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         default: break;
     }
 }
@@ -278,12 +286,18 @@ template <bool G>
 LAMINA_ROWS_FN void dot_type(int type, int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act,
                              float* const* out, int r0, int r1) {
     switch (type) {
-        case 16: dot_rows_nt<16>(nt, w, row_bytes, n, act, out, r0, r1); break;
-        case 17: dot_rows_nt<17>(nt, w, row_bytes, n, act, out, r0, r1); break;
-        case 18: dot_rows_nt<G ? 118 : 18>(nt, w, row_bytes, n, act, out, r0, r1); break;
-        case 21: dot_rows_nt<G ? 121 : 21>(nt, w, row_bytes, n, act, out, r0, r1); break;
-        case 22: dot_rows_nt<G ? 122 : 22>(nt, w, row_bytes, n, act, out, r0, r1); break;
-        case 23: dot_rows_nt<23>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case GgmlType::IQ2_XXS: dot_rows_nt<GgmlType::IQ2_XXS>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case GgmlType::IQ2_XS: dot_rows_nt<GgmlType::IQ2_XS>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case GgmlType::IQ3_XXS:
+            dot_rows_nt<GgmlType::IQ3_XXS + (G ? kGather : 0)>(nt, w, row_bytes, n, act, out, r0, r1);
+            break;
+        case GgmlType::IQ3_S:
+            dot_rows_nt<GgmlType::IQ3_S + (G ? kGather : 0)>(nt, w, row_bytes, n, act, out, r0, r1);
+            break;
+        case GgmlType::IQ2_S:
+            dot_rows_nt<GgmlType::IQ2_S + (G ? kGather : 0)>(nt, w, row_bytes, n, act, out, r0, r1);
+            break;
+        case GgmlType::IQ4_XS: dot_rows_nt<GgmlType::IQ4_XS>(nt, w, row_bytes, n, act, out, r0, r1); break;
         default: break;
     }
 }

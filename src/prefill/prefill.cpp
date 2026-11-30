@@ -1,6 +1,7 @@
 // src/prefill/prefill.cpp - see include/lamina/prefill/prefill.hpp.
 #include "lamina/prefill/prefill.hpp"
 
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/layout.hpp"
 #include "lamina/kernels/cvec.hpp"
@@ -45,7 +46,6 @@ constexpr int64_t UPMIX_MIN = 512;
 // (GDN: qkv, gate, out; QSA: q, k, v, out) and the shared expert's
 constexpr int64_t W16 = std::max(D * N, std::max(C + ZV + ZV, 12288 + 512 + 512 + ZV) * N + 3 * 640 * N);
 constexpr size_t GEMM_WS = 32u << 20;   // the products' scratch: the partial sums of a K split
-constexpr int GGML_Q8_0 = 8;
 
 // Bump allocation from a region; without one it only counts (bytes_needed).
 struct Alloc {
@@ -683,8 +683,8 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         if (from == T) return true;
         mark(kPsDraft);
         new_layer();
-        const uint16_t *We = w16(GGML_Q8_0, dk.fc_emb, N, N), *Wh = w16(GGML_Q8_0, dk.fc_hidden, N, N),
-                       *Wk = w16(GGML_Q8_0, dk.k_proj, 512, N), *Wv = w16(GGML_Q8_0, dk.v_proj, 512, N);
+        const uint16_t *We = w16(GgmlType::Q8_0, dk.fc_emb, N, N), *Wh = w16(GgmlType::Q8_0, dk.fc_hidden, N, N),
+                       *Wk = w16(GgmlType::Q8_0, dk.k_proj, 512, N), *Wv = w16(GgmlType::Q8_0, dk.v_proj, 512, N);
         if (!We || !Wh || !Wk || !Wv) {
             err = "prefill: the draft layer's projections do not fit the dequantization buffer";
             return false;

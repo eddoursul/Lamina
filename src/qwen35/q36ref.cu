@@ -30,6 +30,7 @@
 //   [pos][layer][2048]); --dump-logits writes each greedy step's top-2 (id, logit) pairs for the near-tie report;
 //   --force feeds the given continuation instead of the greedy ids and --dump-full-logits writes every step's
 //   logits (f32, [step][vocab]) for the teacher-forced KL check (tools/qwen35/kl.py).
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/family_layout.hpp"
 #include "lamina/kernels/fused_gdn.hpp"
@@ -51,6 +52,8 @@
 
 namespace {
 
+using lamina::GgmlType;
+
 #define CK(x)                                                                                                          \
     do {                                                                                                               \
         cudaError_t e_ = (x);                                                                                          \
@@ -62,7 +65,6 @@ namespace {
 
 // ------------------------------------------------------------------------------------------------ dequantisation
 // ggml's block formats, 32 values at a time ("chunk" c of a row).  The formulas are ggml-quants.c's dequantize_row_*.
-enum : int { T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_BF16 = 30 };
 
 __device__ __forceinline__ float h2f(uint16_t h) {
     const uint32_t s = (uint32_t) (h >> 15) << 31, e = (h >> 10) & 0x1f, m = h & 0x3ff;
@@ -87,21 +89,21 @@ __device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& d, in
 
 /// The 32 values of chunk `c` of one row (`row` = the row's first byte).
 template <int T> __device__ void deq32(const uint8_t* row, int c, float* out) {
-    if constexpr (T == T_F32) {
+    if constexpr (T == GgmlType::F32) {
         const float* r = (const float*) row + 32 * c;
         for (int l = 0; l < 32; ++l) out[l] = r[l];
-    } else if constexpr (T == T_F16) {
+    } else if constexpr (T == GgmlType::F16) {
         const uint8_t* r = row + 64 * c;
         for (int l = 0; l < 32; ++l) out[l] = h2f(ld16(r + 2 * l));
-    } else if constexpr (T == T_BF16) {
+    } else if constexpr (T == GgmlType::BF16) {
         const uint8_t* r = row + 64 * c;
         for (int l = 0; l < 32; ++l) out[l] = __uint_as_float((uint32_t) ld16(r + 2 * l) << 16);
-    } else if constexpr (T == T_Q8_0) {
+    } else if constexpr (T == GgmlType::Q8_0) {
         const uint8_t* b = row + 34 * c;
         const float d = h2f(ld16(b));
         const int8_t* q = (const int8_t*) (b + 2);
         for (int l = 0; l < 32; ++l) out[l] = d * (float) q[l];
-    } else if constexpr (T == T_Q4_K) {
+    } else if constexpr (T == GgmlType::Q4_K) {
         const uint8_t* b = row + 144 * (c >> 3);
         const int j = c & 7;
         const float d = h2f(ld16(b)), dmin = h2f(ld16(b + 2));
@@ -110,7 +112,7 @@ template <int T> __device__ void deq32(const uint8_t* row, int c, float* out) {
         const float d1 = d * (float) sc, m1 = dmin * (float) m;
         const uint8_t* qs = b + 16 + 32 * (j >> 1);
         for (int l = 0; l < 32; ++l) out[l] = d1 * (float) ((j & 1) ? (qs[l] >> 4) : (qs[l] & 0xF)) - m1;
-    } else if constexpr (T == T_Q5_K) {
+    } else if constexpr (T == GgmlType::Q5_K) {
         const uint8_t* b = row + 176 * (c >> 3);
         const int j = c & 7;
         const float d = h2f(ld16(b)), dmin = h2f(ld16(b + 2));
@@ -123,7 +125,7 @@ template <int T> __device__ void deq32(const uint8_t* row, int c, float* out) {
             const int q = ((j & 1) ? (qs[l] >> 4) : (qs[l] & 0xF)) + ((qh[l] >> j) & 1 ? 16 : 0);
             out[l] = d1 * (float) q - m1;
         }
-    } else if constexpr (T == T_Q6_K) {
+    } else if constexpr (T == GgmlType::Q6_K) {
         const uint8_t* b = row + 210 * (c >> 3);
         const int j = c & 7, n = j >> 2, r = j & 3;
         const uint8_t* ql = b + 64 * n;
@@ -403,7 +405,8 @@ std::vector<int> g_ids_host;   // the routed experts of the current layer (the n
 
 void gemv(const Tensor& w, const float* x, float* y, const int* ids = nullptr, int n_sel = 1, size_t x_stride = 0) {
     const size_t eb = w.shape.size() == 3 ? w.row_bytes * (size_t) w.shape[1] : 0;
-    const bool quant = w.type == T_Q8_0 || w.type == T_Q4_K || w.type == T_Q5_K || w.type == T_Q6_K;
+    const bool quant =
+        w.type == GgmlType::Q8_0 || w.type == GgmlType::Q4_K || w.type == GgmlType::Q5_K || w.type == GgmlType::Q6_K;
     if (quant && g_lamina) {
         const int n_in = (int) w.shape[0], n_out = (int) w.shape[1], cols = x_stride ? n_sel : 1;
         if (x_stride && x_stride != (size_t) n_in) {
@@ -431,13 +434,13 @@ void gemv(const Tensor& w, const float* x, float* y, const int* ids = nullptr, i
         x_stride = x_stride ? (size_t) n : 0;
     }
     switch (w.type) {
-        case T_F32: gemv_t<T_F32>(w, eb, ids, n_sel, x, x_stride, y); break;
-        case T_F16: gemv_t<T_F16>(w, eb, ids, n_sel, x, x_stride, y); break;
-        case T_BF16: gemv_t<T_BF16>(w, eb, ids, n_sel, x, x_stride, y); break;
-        case T_Q8_0: gemv_t<T_Q8_0>(w, eb, ids, n_sel, x, x_stride, y); break;
-        case T_Q4_K: gemv_t<T_Q4_K>(w, eb, ids, n_sel, x, x_stride, y); break;
-        case T_Q5_K: gemv_t<T_Q5_K>(w, eb, ids, n_sel, x, x_stride, y); break;
-        case T_Q6_K: gemv_t<T_Q6_K>(w, eb, ids, n_sel, x, x_stride, y); break;
+        case GgmlType::F32: gemv_t<GgmlType::F32>(w, eb, ids, n_sel, x, x_stride, y); break;
+        case GgmlType::F16: gemv_t<GgmlType::F16>(w, eb, ids, n_sel, x, x_stride, y); break;
+        case GgmlType::BF16: gemv_t<GgmlType::BF16>(w, eb, ids, n_sel, x, x_stride, y); break;
+        case GgmlType::Q8_0: gemv_t<GgmlType::Q8_0>(w, eb, ids, n_sel, x, x_stride, y); break;
+        case GgmlType::Q4_K: gemv_t<GgmlType::Q4_K>(w, eb, ids, n_sel, x, x_stride, y); break;
+        case GgmlType::Q5_K: gemv_t<GgmlType::Q5_K>(w, eb, ids, n_sel, x, x_stride, y); break;
+        case GgmlType::Q6_K: gemv_t<GgmlType::Q6_K>(w, eb, ids, n_sel, x, x_stride, y); break;
         default:
             std::fprintf(stderr, "q36ref: no kernel for ggml type %d (%s)\n", w.type,
                          lamina::ggml_type_name((uint32_t) w.type));
@@ -508,13 +511,13 @@ bool load(const std::string& path, Model& m, std::string& err) {
             if (ti.shape.size() == 1 || conv) {
                 // the small vectors (and the conv taps): f32 on the device
                 std::vector<float> h(ti.elements());
-                if (ti.type == T_F32) std::memcpy(h.data(), src, h.size() * 4);
-                else if (ti.type == T_BF16)
+                if (ti.type == GgmlType::F32) std::memcpy(h.data(), src, h.size() * 4);
+                else if (ti.type == GgmlType::BF16)
                     for (size_t i = 0; i < h.size(); ++i) {
                         const uint32_t u = (uint32_t) (src[2 * i] | (src[2 * i + 1] << 8)) << 16;
                         std::memcpy(&h[i], &u, 4);
                     }
-                else if (ti.type == T_F16)
+                else if (ti.type == GgmlType::F16)
                     for (size_t i = 0; i < h.size(); ++i)
                         h[i] = h2f_host((uint16_t) (src[2 * i] | (src[2 * i + 1] << 8)));
                 else {
@@ -617,11 +620,11 @@ void embed(const Model& m, State& s, int tok) {
     const Tensor& e = m.W("token_embd.weight");
     const int N = (int) m.g.n_embd;
     switch (e.type) {
-        case T_Q8_0: k_row<T_Q8_0><<<4, 128>>>(e.d, e.row_bytes, tok, N, s.x); break;
-        case T_Q4_K: k_row<T_Q4_K><<<4, 128>>>(e.d, e.row_bytes, tok, N, s.x); break;
-        case T_Q6_K: k_row<T_Q6_K><<<4, 128>>>(e.d, e.row_bytes, tok, N, s.x); break;
-        case T_BF16: k_row<T_BF16><<<4, 128>>>(e.d, e.row_bytes, tok, N, s.x); break;
-        case T_F16: k_row<T_F16><<<4, 128>>>(e.d, e.row_bytes, tok, N, s.x); break;
+        case GgmlType::Q8_0: k_row<GgmlType::Q8_0><<<4, 128>>>(e.d, e.row_bytes, tok, N, s.x); break;
+        case GgmlType::Q4_K: k_row<GgmlType::Q4_K><<<4, 128>>>(e.d, e.row_bytes, tok, N, s.x); break;
+        case GgmlType::Q6_K: k_row<GgmlType::Q6_K><<<4, 128>>>(e.d, e.row_bytes, tok, N, s.x); break;
+        case GgmlType::BF16: k_row<GgmlType::BF16><<<4, 128>>>(e.d, e.row_bytes, tok, N, s.x); break;
+        case GgmlType::F16: k_row<GgmlType::F16><<<4, 128>>>(e.d, e.row_bytes, tok, N, s.x); break;
         default: std::fprintf(stderr, "q36ref: token_embd type %d has no row reader\n", e.type); std::exit(1);
     }
     CK(cudaGetLastError());
@@ -713,7 +716,7 @@ void forward(const Model& m, State& s, int tok, float* layers) {
         {
             Tensor gs;
             gs.d = (const uint8_t*) m.F(L(l, "ffn_gate_inp_shexp.weight"));
-            gs.type = T_F32;
+            gs.type = GgmlType::F32;
             gs.shape = {N, 1};
             gs.row_bytes = (size_t) N * 4;
             gemv(gs, s.h, s.sgate);

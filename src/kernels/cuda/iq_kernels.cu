@@ -5,6 +5,7 @@
 // in iq_dot.cuh.
 #include "fwht.cuh"
 #include "iq_dot.cuh"
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/expf_contract.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
@@ -124,7 +125,9 @@ constexpr int DOWN_ROWS = 4, DOWN_WARPS = 8;
 
 // The K-quants' gate/up rows need more registers than the i-quants': with one block per SM they do not spill (Q4_K,
 // Q5_K 15-17% faster at 2-4 tokens), while the i-quants run best at the occupancy the compiler picks (0: no bound).
-template <int T> constexpr int gus_min_blocks() { return T == 12 || T == 13 || T == 14 ? 1 : 0; }
+template <int T> constexpr int gus_min_blocks() {
+    return T == GgmlType::Q4_K || T == GgmlType::Q5_K || T == GgmlType::Q6_K ? 1 : 0;
+}
 
 template <int TG>
 __global__ void __launch_bounds__(GUS_WARPS * 32, gus_min_blocks<TG>())
@@ -238,7 +241,7 @@ __device__ __forceinline__ void rows_sub(const uint8_t* const (&w)[R], const blo
             if (NS % G != 0 && k >= NS) continue;
             // k0 a multiple of the block's calls: the thread's lane alone picks the slice, its block a constant away
             // (not for IQ3_S: see native_gus80_kernel)
-            constexpr bool aligned = G % F::ipb == 0 && 32 % F::ipb == 0 && TY != 21;
+            constexpr bool aligned = G % F::ipb == 0 && 32 % F::ipb == 0 && TY != GgmlType::IQ3_S;
             const int kbx = aligned ? k0 / F::ipb + t / F::ipb : k / F::ipb;
             const int iqs = F::step * ((aligned ? t : k) % F::ipb);
             typename S::W wv[R];
@@ -310,7 +313,7 @@ native_gus80_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_
     const uint8_t* wg = (const uint8_t*) grp_ptr[g] + (size_t) (32 * c + col) * L.gu_row;
     // global loads save registers and 2-9% on the tiers' GPUs, but IQ3_S's
     // kernel then spills 368 bytes on sm_120 and runs 4-19% slower
-    if constexpr (TG != 21) __builtin_assume(__isGlobal(wg));
+    if constexpr (TG != GgmlType::IQ3_S) __builtin_assume(__isGlobal(wg));
     const uint8_t* wu = wg + L.up_off;
     const int hb = (int) (L.n_ff / 32);
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
@@ -609,14 +612,14 @@ bool gu80(const NativeExpertLayout& L) {
     // clang-format on
 }
 bool il_fits(const NativeExpertLayout& L) {
-    return L.gu_type == 40 && L.d_type == 40 && L.gu_act == 9 && L.d_act == 9 && L.had_block == 0 &&
-           L.n_embd == IL_GU_NS * 32 && L.n_ff == IL_DOWN_NS * 32;
+    return L.gu_type == GgmlType::NVFP4 && L.d_type == GgmlType::NVFP4 && L.gu_act == GgmlType::Q8_1 &&
+           L.d_act == GgmlType::Q8_1 && L.had_block == 0 && L.n_embd == IL_GU_NS * 32 && L.n_ff == IL_DOWN_NS * 32;
 }
 constexpr int DOWN_G_IQ4_NL = 8, DOWN_G_Q2_0 = 4;
 int down_sub_g(const NativeExpertLayout& L) {
     const int G = L.n_ff != 640 || L.scale_off != 0 ? 0
-                  : L.d_type == 20                  ? DOWN_G_IQ4_NL
-                  : L.d_type == 42                  ? DOWN_G_Q2_0
+                  : L.d_type == GgmlType::IQ4_NL    ? DOWN_G_IQ4_NL
+                  : L.d_type == GgmlType::Q2_0      ? DOWN_G_Q2_0
                                                     : 0;
     return G > 0 && L.n_embd % (DOWN_WARPS * 32 / G) == 0 ? G : 0;
 }
@@ -661,7 +664,7 @@ native_gus_contract_kernel(const unsigned long long* __restrict__ grp_ptr, const
                            const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
                            const void* __restrict__ xq, int64_t x_stride, NativeExpertLayout L, void* __restrict__ hq) {
     using F = Fmt<TG>;
-    static_assert(TG == 12 || TG == 13, "native Q8_K GU is only defined for K-quants");
+    static_assert(TG == GgmlType::Q4_K || TG == GgmlType::Q5_K, "native Q8_K GU is only defined for K-quants");
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     __shared__ float sh[GUS_BATCH][32];
@@ -681,8 +684,8 @@ native_gus_contract_kernel(const unsigned long long* __restrict__ grp_ptr, const
             // bitwise those of the four dots in turn.
             static_assert(GUS_ROWS == 2, "four eight-lane groups: the gate and up dots of two rows");
             const int q = lane >> 3;
-            const float dv = row_dot_k_q8_k_stride<TG == 13>((q & 1 ? wu : wg) + (size_t) (q >> 1) * L.gu_row,
-                                                             block_stride, x, nb, lane, L.q5k_fma);
+            const float dv = row_dot_k_q8_k_stride<TG == GgmlType::Q5_K>(
+                (q & 1 ? wu : wg) + (size_t) (q >> 1) * L.gu_row, block_stride, x, nb, lane, L.q5k_fma);
             float sg[GUS_ROWS], su[GUS_ROWS];
             sg[0] = __shfl_sync(0xffffffffu, dv, 0);
             su[0] = __shfl_sync(0xffffffffu, dv, 8);
@@ -707,7 +710,7 @@ native_gus_contract_kernel(const unsigned long long* __restrict__ grp_ptr, const
             float amax = fabsf(xi);
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-            if (L.d_act == 8) {
+            if (L.d_act == GgmlType::Q8_0) {
                 uint8_t* y = (uint8_t*) hq + (size_t) e * (size_t) hb * 34 + (size_t) c * 34;
                 const float d32 = amax / 127.0f;
                 if (lane == 0) {
@@ -748,10 +751,11 @@ __global__ void exact_dot_rows_kernel(int type, const uint8_t* __restrict__ rows
     const uint8_t* row = rows + (size_t) min(r, n_rows - 1) * row_bytes;   // every lane takes part in the shuffles
     const size_t bs = row_bytes / (size_t) nb;
     float v = 0.0f;
-    if (type == 12) v = row_dot_k_q8_k_stride<false>(row, bs, (const block_q8_K*) x, nb, lane, fma_mins);
-    else if (type == 13) v = row_dot_k_q8_k_stride<true>(row, bs, (const block_q8_K*) x, nb, lane, fma_mins);
-    else if (type == 8) v = row_dot_q8_0_q8_0(row, bs, (const block_q8_0*) x, nb, lane);
-    else if (type == 7) v = row_dot_q5_1_q8_1_cpu_avx2(row, (const block_q8_1*) x, nb, lane);
+    if (type == GgmlType::Q4_K) v = row_dot_k_q8_k_stride<false>(row, bs, (const block_q8_K*) x, nb, lane, fma_mins);
+    else if (type == GgmlType::Q5_K)
+        v = row_dot_k_q8_k_stride<true>(row, bs, (const block_q8_K*) x, nb, lane, fma_mins);
+    else if (type == GgmlType::Q8_0) v = row_dot_q8_0_q8_0(row, bs, (const block_q8_0*) x, nb, lane);
+    else if (type == GgmlType::Q5_1) v = row_dot_q5_1_q8_1_cpu_avx2(row, (const block_q8_1*) x, nb, lane);
     if ((lane & 7) == 0 && r < n_rows) out[r] = v;
 }
 
@@ -779,13 +783,17 @@ native_down_contract_kernel(const unsigned long long* __restrict__ grp_ptr, cons
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r0 = (blockIdx.x * DOWN_WARPS + warp) * DOWN_ROWS;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
-    const int nb = L.d_act == 8 ? (int) (L.n_ff / 32) : L.d_act == 15 ? (int) (L.n_ff / 256) : (int) (L.n_ff / 32);
+    const int nb = L.d_act == GgmlType::Q8_0   ? (int) (L.n_ff / 32)
+                   : L.d_act == GgmlType::Q8_K ? (int) (L.n_ff / 256)
+                                               : (int) (L.n_ff / 32);
     const size_t block_stride = L.d_row / (size_t) nb;
-    const int hb = L.d_act == 8 ? (int) (L.n_ff / 32) : L.d_act == 15 ? (int) (L.n_ff / 256) : (int) (L.n_ff / 32);
+    const int hb = L.d_act == GgmlType::Q8_0   ? (int) (L.n_ff / 32)
+                   : L.d_act == GgmlType::Q8_K ? (int) (L.n_ff / 256)
+                                               : (int) (L.n_ff / 32);
     for (int e = e0; e < e1; ++e) {
         const uint8_t* blob = (const uint8_t*) grp_ptr[g] + L.down_off;
         float v[DOWN_ROWS];
-        if (L.d_act == 9 && TD != 7) {
+        if (L.d_act == GgmlType::Q8_1 && TD != GgmlType::Q5_1) {
             // a q8_1 hidden with no CPU-order dot: llama.cpp's lane-strided one, the whole warp on each row
             const block_q8_1* x = (const block_q8_1*) ((const uint8_t*) hq + (size_t) e * hb * 36);
 #pragma unroll
@@ -796,14 +804,14 @@ native_down_contract_kernel(const unsigned long long* __restrict__ grp_ptr, cons
             static_assert(DOWN_ROWS == 4, "four eight-lane groups: one row each");
             const uint8_t* wrow = blob + (size_t) (r0 + (lane >> 3)) * L.d_row;
             float vq = 0.0f;
-            if (L.d_act == 8) {
+            if (L.d_act == GgmlType::Q8_0) {
                 const block_q8_0* x = (const block_q8_0*) ((const uint8_t*) hq + (size_t) e * hb * 34);
                 vq = row_dot_q8_0_q8_0(wrow, block_stride, x, nb, lane);
-            } else if (L.d_act == 15) {
+            } else if (L.d_act == GgmlType::Q8_K) {
                 const block_q8_K* x = (const block_q8_K*) ((const uint8_t*) hq + (size_t) e * hb * 292);
-                if constexpr (TD == 12 || TD == 13)
-                    vq = row_dot_k_q8_k_stride<TD == 13>(wrow, block_stride, x, nb, lane, L.q5k_fma);
-            } else if constexpr (TD == 7) {
+                if constexpr (TD == GgmlType::Q4_K || TD == GgmlType::Q5_K)
+                    vq = row_dot_k_q8_k_stride<TD == GgmlType::Q5_K>(wrow, block_stride, x, nb, lane, L.q5k_fma);
+            } else if constexpr (TD == GgmlType::Q5_1) {
                 const block_q8_1* x = (const block_q8_1*) ((const uint8_t*) hq + (size_t) e * hb * 36);
                 vq = row_dot_q5_1_q8_1_cpu_avx2(wrow, x, nb, lane);
             }
@@ -1132,29 +1140,29 @@ template <typename dst_t> __device__ void dq_nvfp4(const void* vx, int64_t ibs, 
 template <typename dst_t>
 __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs, dst_t* y, int tid) {
     switch (ty) {
-        case 30: dq_bf16(vx, ibs, y, tid); break;
-        case 39: dq_mxfp4(vx, ibs, y, tid); break;
-        case 40: dq_nvfp4(vx, ibs, y, tid); break;
-        case 147: dq_tqp<5>(vx, ibs, y, tid); break;
-        case 148: dq_tqp<6>(vx, ibs, y, tid); break;
-        case 149: dq_tqp<7>(vx, ibs, y, tid); break;
-        case 16: dq_iq2_xxs(vx, ibs, y, tid); break;
-        case 17: dq_iq2_xs(vx, ibs, y, tid); break;
-        case 18: dq_iq3_xxs(vx, ibs, y, tid); break;
-        case 20: dq_iq4_nl(vx, ibs, y, tid); break;
-        case 21: dq_iq3_s(vx, ibs, y, tid); break;
-        case 22: dq_iq2_s(vx, ibs, y, tid); break;
-        case 29: dq_iq1_m(vx, ibs, y, tid); break;
-        case 23: dq_iq4_xs(vx, ibs, y, tid); break;
-        case 11: dq_q3_k(vx, ibs, y, tid); break;
-        case 42: dq_q2_0(vx, ibs, y, tid); break;
-        case 12: dq_q4_k(vx, ibs, y, tid); break;
-        case 13: dq_q5_k(vx, ibs, y, tid); break;
-        case 6: dq_q5_0(vx, ibs, y, tid); break;
-        case 7: dq_q5_1(vx, ibs, y, tid); break;
-        case 8: dq_q8_0(vx, ibs, y, tid); break;
-        case 14: dq_q6_k(vx, ibs, y, tid); break;
-        case 19: dq_iq1_s(vx, ibs, y, tid); break;
+        case GgmlType::BF16: dq_bf16(vx, ibs, y, tid); break;
+        case GgmlType::MXFP4: dq_mxfp4(vx, ibs, y, tid); break;
+        case GgmlType::NVFP4: dq_nvfp4(vx, ibs, y, tid); break;
+        case GgmlType::TQP5: dq_tqp<5>(vx, ibs, y, tid); break;
+        case GgmlType::TQP6: dq_tqp<6>(vx, ibs, y, tid); break;
+        case GgmlType::TQP7: dq_tqp<7>(vx, ibs, y, tid); break;
+        case GgmlType::IQ2_XXS: dq_iq2_xxs(vx, ibs, y, tid); break;
+        case GgmlType::IQ2_XS: dq_iq2_xs(vx, ibs, y, tid); break;
+        case GgmlType::IQ3_XXS: dq_iq3_xxs(vx, ibs, y, tid); break;
+        case GgmlType::IQ4_NL: dq_iq4_nl(vx, ibs, y, tid); break;
+        case GgmlType::IQ3_S: dq_iq3_s(vx, ibs, y, tid); break;
+        case GgmlType::IQ2_S: dq_iq2_s(vx, ibs, y, tid); break;
+        case GgmlType::IQ1_M: dq_iq1_m(vx, ibs, y, tid); break;
+        case GgmlType::IQ4_XS: dq_iq4_xs(vx, ibs, y, tid); break;
+        case GgmlType::Q3_K: dq_q3_k(vx, ibs, y, tid); break;
+        case GgmlType::Q2_0: dq_q2_0(vx, ibs, y, tid); break;
+        case GgmlType::Q4_K: dq_q4_k(vx, ibs, y, tid); break;
+        case GgmlType::Q5_K: dq_q5_k(vx, ibs, y, tid); break;
+        case GgmlType::Q5_0: dq_q5_0(vx, ibs, y, tid); break;
+        case GgmlType::Q5_1: dq_q5_1(vx, ibs, y, tid); break;
+        case GgmlType::Q8_0: dq_q8_0(vx, ibs, y, tid); break;
+        case GgmlType::Q6_K: dq_q6_k(vx, ibs, y, tid); break;
+        case GgmlType::IQ1_S: dq_iq1_s(vx, ibs, y, tid); break;
         default: break;
     }
 }
@@ -1186,9 +1194,12 @@ __global__ void dequant_experts_kernel(int gu_ty, int d_ty, const uint8_t* const
 
 // the formats dq_dispatch dequantizes
 bool is_iq(int t) {
-    return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 11 ||
-           t == 12 || t == 13 || t == 14 || t == 19 || t == 6 || t == 7 || t == 8 || t == 30 || t == 39 || t == 40 ||
-           (t >= 147 && t <= 149);
+    return t == GgmlType::IQ2_XXS || t == GgmlType::IQ2_XS || t == GgmlType::IQ3_XXS || t == GgmlType::IQ4_NL ||
+           t == GgmlType::IQ3_S || t == GgmlType::IQ2_S || t == GgmlType::IQ4_XS || t == GgmlType::IQ1_M ||
+           t == GgmlType::Q2_0 || t == GgmlType::Q3_K || t == GgmlType::Q4_K || t == GgmlType::Q5_K ||
+           t == GgmlType::Q6_K || t == GgmlType::IQ1_S || t == GgmlType::Q5_0 || t == GgmlType::Q5_1 ||
+           t == GgmlType::Q8_0 || t == GgmlType::BF16 || t == GgmlType::MXFP4 || t == GgmlType::NVFP4 ||
+           (t >= GgmlType::TQP5 && t <= GgmlType::TQP7);
 }
 
 }   // namespace
@@ -1197,29 +1208,29 @@ bool iq_supported(int t) noexcept { return is_iq(t); }
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
     switch (t) {
-        case 16: return (size_t) (n / 256) * sizeof(block_iq2_xxs);
-        case 17: return (size_t) (n / 256) * sizeof(block_iq2_xs);
-        case 18: return (size_t) (n / 256) * sizeof(block_iq3_xxs);
-        case 20: return (size_t) (n / 32) * sizeof(block_iq4_nl);
-        case 21: return (size_t) (n / 256) * sizeof(block_iq3_s);
-        case 22: return (size_t) (n / 256) * sizeof(block_iq2_s);
-        case 29: return (size_t) (n / 256) * sizeof(block_iq1_m);
-        case 23: return (size_t) (n / 256) * sizeof(block_iq4_xs);
-        case 11: return (size_t) (n / 256) * sizeof(block_q3_K);
-        case 42: return (size_t) (n / 64) * sizeof(block_q2_0);
-        case 12: return (size_t) (n / 256) * sizeof(block_q4_K);
-        case 13: return (size_t) (n / 256) * sizeof(block_q5_K);
-        case 14: return (size_t) (n / 256) * sizeof(block_q6_K);
-        case 19: return (size_t) (n / 256) * sizeof(block_iq1_s);
-        case 6: return (size_t) (n / 32) * sizeof(block_q5_0);
-        case 7: return (size_t) (n / 32) * sizeof(block_q5_1);
-        case 8: return (size_t) (n / 32) * sizeof(block_q8_0);
-        case 30: return (size_t) n * 2;
-        case 39: return (size_t) (n / 32) * sizeof(block_mxfp4);
-        case 40: return (size_t) (n / 64) * sizeof(block_nvfp4);
-        case 147: return (size_t) (n / 128) * sizeof(block_tqp5);
-        case 148: return (size_t) (n / 128) * sizeof(block_tqp6);
-        case 149: return (size_t) (n / 128) * sizeof(block_tqp7);
+        case GgmlType::IQ2_XXS: return (size_t) (n / 256) * sizeof(block_iq2_xxs);
+        case GgmlType::IQ2_XS: return (size_t) (n / 256) * sizeof(block_iq2_xs);
+        case GgmlType::IQ3_XXS: return (size_t) (n / 256) * sizeof(block_iq3_xxs);
+        case GgmlType::IQ4_NL: return (size_t) (n / 32) * sizeof(block_iq4_nl);
+        case GgmlType::IQ3_S: return (size_t) (n / 256) * sizeof(block_iq3_s);
+        case GgmlType::IQ2_S: return (size_t) (n / 256) * sizeof(block_iq2_s);
+        case GgmlType::IQ1_M: return (size_t) (n / 256) * sizeof(block_iq1_m);
+        case GgmlType::IQ4_XS: return (size_t) (n / 256) * sizeof(block_iq4_xs);
+        case GgmlType::Q3_K: return (size_t) (n / 256) * sizeof(block_q3_K);
+        case GgmlType::Q2_0: return (size_t) (n / 64) * sizeof(block_q2_0);
+        case GgmlType::Q4_K: return (size_t) (n / 256) * sizeof(block_q4_K);
+        case GgmlType::Q5_K: return (size_t) (n / 256) * sizeof(block_q5_K);
+        case GgmlType::Q6_K: return (size_t) (n / 256) * sizeof(block_q6_K);
+        case GgmlType::IQ1_S: return (size_t) (n / 256) * sizeof(block_iq1_s);
+        case GgmlType::Q5_0: return (size_t) (n / 32) * sizeof(block_q5_0);
+        case GgmlType::Q5_1: return (size_t) (n / 32) * sizeof(block_q5_1);
+        case GgmlType::Q8_0: return (size_t) (n / 32) * sizeof(block_q8_0);
+        case GgmlType::BF16: return (size_t) n * 2;
+        case GgmlType::MXFP4: return (size_t) (n / 32) * sizeof(block_mxfp4);
+        case GgmlType::NVFP4: return (size_t) (n / 64) * sizeof(block_nvfp4);
+        case GgmlType::TQP5: return (size_t) (n / 128) * sizeof(block_tqp5);
+        case GgmlType::TQP6: return (size_t) (n / 128) * sizeof(block_tqp6);
+        case GgmlType::TQP7: return (size_t) (n / 128) * sizeof(block_tqp7);
         default: return 0;
     }
 }
@@ -1248,7 +1259,7 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
     check("iq_mmvq");
 }
 
-bool iq_mmvq_il_supported(int t) noexcept { return t == 21; }
+bool iq_mmvq_il_supported(int t) noexcept { return t == GgmlType::IQ3_S; }
 
 namespace {
 template <int R>
@@ -1271,7 +1282,7 @@ void launch_iq3_s_il(const uint8_t* w, size_t rb, const void* x_q8_1, const void
 
 void iq_mmvq_il(int t, const void* w, const void* x_q8_1, const void* x_il, float* y, int n_in, int n_out, int ncols,
                 void* stream, int rows) {
-    if (t != 21 || ncols < 1 || ncols > 8 || n_in % 256 != 0) {
+    if (t != GgmlType::IQ3_S || ncols < 1 || ncols > 8 || n_in % 256 != 0) {
         std::fprintf(stderr, "iq_mmvq_il: type %d, %d columns are not supported\n", t, ncols);
         std::exit(1);
     }
@@ -1346,15 +1357,16 @@ void iq_dequant_experts_f16(int gu_type, int d_type, const uint8_t* const* blobs
 }
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, bool fp_rows) noexcept {
-    auto fp = [](int t) { return t == 30 || t == 39 || t == 40; };
+    auto fp = [](int t) { return t == GgmlType::BF16 || t == GgmlType::MXFP4 || t == GgmlType::NVFP4; };
     if (!fp_rows && (fp(gu_type) || fp(d_type))) return false;
     const int qg = fmt_qk(gu_type), qd = fmt_qk(d_type);
     return qg > 0 && qd > 0 && is_iq(gu_type) && is_iq(d_type) && n_embd % qg == 0 && n_ff % qd == 0;
 }
 void native_exact_dot_rows(int type, const void* rows, size_t row_bytes, int n_rows, const void* x, int64_t n,
                            bool q5k_fma, float* out, void* stream) {
-    const int qk = type == 12 || type == 13 ? 256 : 32;
-    if (n_rows <= 0 || n % qk != 0 || (type != 7 && type != 8 && type != 12 && type != 13)) {
+    const int qk = type == GgmlType::Q4_K || type == GgmlType::Q5_K ? 256 : 32;
+    if (n_rows <= 0 || n % qk != 0 ||
+        (type != GgmlType::Q5_1 && type != GgmlType::Q8_0 && type != GgmlType::Q4_K && type != GgmlType::Q5_K)) {
         std::fprintf(stderr, "native_exact_dot_rows: type %d, %lld values\n", type, (long long) n);
         std::exit(1);
     }
@@ -1377,8 +1389,9 @@ void native_q8_0_contract_probe(const float* x, int64_t n, void* y, void* stream
 bool native_expert_exact_supported(int gu_type, int d_type, int gu_act, int d_act) noexcept {
     // native_expert_grouped's contract dispatch: Q8_K gate/up kernels, then the contract down kernels.  A Q4_K / Q5_K
     // down's Q8_K hidden is not among them: the gate/up kernel writes Q8_0 or Q8_1 (n_ff 640 has no K-quant down)
-    const bool gu = gu_act == 15 && (gu_type == 12 || gu_type == 13);
-    const bool dn = (d_act == 8 && d_type == 8) || (d_act == 9 && d_type == 7);
+    const bool gu = gu_act == GgmlType::Q8_K && (gu_type == GgmlType::Q4_K || gu_type == GgmlType::Q5_K);
+    const bool dn =
+        (d_act == GgmlType::Q8_0 && d_type == GgmlType::Q8_0) || (d_act == GgmlType::Q8_1 && d_type == GgmlType::Q5_1);
     return gu && dn;
 }
 
@@ -1392,8 +1405,8 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
     // Native production paths pass NativeFmt.gu_act/d_act explicitly; do not
     // infer those values here because tests and future formats may use the
     // same weight types with a different contract.
-    if (gu_act < 0) gu_act = 9;
-    if (d_act < 0) d_act = 9;
+    if (gu_act < 0) gu_act = GgmlType::Q8_1;
+    if (d_act < 0) d_act = GgmlType::Q8_1;
     L.gu_act = gu_act;
     L.d_act = d_act;
     L.n_embd = n_embd;
@@ -1458,7 +1471,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         std::exit(1);
     }
     // the Q8_1 kernels read their rows unpadded (n_embd / 32 blocks of 36 bytes); only the Q8_K ones take x_stride
-    if (L.gu_act != 15 && x_stride != (L.n_embd / 32) * 36) {
+    if (L.gu_act != GgmlType::Q8_K && x_stride != (L.n_embd / 32) * 36) {
         std::fprintf(stderr, "native_expert_grouped: q8_1 rows of %lld bytes, the kernels read %lld\n",
                      (long long) x_stride, (long long) (L.n_embd / 32) * 36);
         std::exit(1);
@@ -1516,13 +1529,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         return;
     }
     // clang-format on
-    if (L.gu_act == 15) {
+    if (L.gu_act == GgmlType::Q8_K) {
         switch (L.gu_type) {
-            case 12:
+            case GgmlType::Q4_K:
                 native_gus_contract_kernel<12><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
                                                                               x_q8_1, x_stride, L, scratch);
                 break;
-            case 13:
+            case GgmlType::Q5_K:
                 native_gus_contract_kernel<13><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
                                                                               x_q8_1, x_stride, L, scratch);
                 break;
@@ -1546,21 +1559,21 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // clang-format on
     check("native_expert_grouped/gu");
     const dim3 gd((unsigned) (L.n_embd / (DOWN_WARPS * DOWN_ROWS)), (unsigned) cap_groups);
-    if (L.d_act == 8 && L.d_type == 8) {
+    if (L.d_act == GgmlType::Q8_0 && L.d_type == GgmlType::Q8_0) {
         native_down_contract_kernel<8>
             <<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, scratch, L, out);
-    } else if (L.gu_act == 15 && L.d_act == 9 && L.d_type == 7) {
+    } else if (L.gu_act == GgmlType::Q8_K && L.d_act == GgmlType::Q8_1 && L.d_type == GgmlType::Q5_1) {
         native_down_contract_kernel<7>
             <<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, scratch, L, out);
-    } else if (L.d_act == 15 && L.d_type == 12) {
+    } else if (L.d_act == GgmlType::Q8_K && L.d_type == GgmlType::Q4_K) {
         native_down_contract_kernel<12>
             <<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, scratch, L, out);
-    } else if (L.d_act == 15 && L.d_type == 13) {
+    } else if (L.d_act == GgmlType::Q8_K && L.d_type == GgmlType::Q5_K) {
         native_down_contract_kernel<13>
             <<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, scratch, L, out);
     } else if (const int G = down_sub_g(L); G > 0) {
         const dim3 gs((unsigned) (L.n_embd / (DOWN_WARPS * 32 / G)), (unsigned) cap_groups);
-        if (L.d_type == 20)
+        if (L.d_type == GgmlType::IQ4_NL)
             native_down_sub_kernel<20, DOWN_G_IQ4_NL, 40>
                 <<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else

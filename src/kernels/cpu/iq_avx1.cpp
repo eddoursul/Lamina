@@ -19,6 +19,7 @@
 // calls it only behind cpu_avx1_ok().  No static constructors at namespace scope (#391): its tables
 // (iq_common.inc, iq_avx2.cpp's too) are constexpr.
 #include "lamina/kernels/cpu/iq_avx1.hpp"
+#include "lamina/artifact/ggml_type.hpp"
 
 #include "ggml.h"
 
@@ -98,7 +99,8 @@ inline float hsum4(__m128 v) {
 // scales as TWO 16-value halves (g0/g1, s0/s1, c0/c1).
 template <int TY> struct Fmt128;
 
-template <> struct Fmt128<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 7-bit sign index + 4-bit scale)
+template <>
+struct Fmt128<GgmlType::IQ3_XXS> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 7-bit sign index + 4-bit scale)
     static constexpr int bytes = 98;
     static constexpr float K = 0.25f;
     static inline void decode(const uint8_t* b, int j, int half, __m128i& g0, __m128i& g1, __m128i& s0, __m128i& s1,
@@ -115,7 +117,7 @@ template <> struct Fmt128<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x
     }
 };
 
-template <> struct Fmt128<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
+template <> struct Fmt128<GgmlType::IQ3_S> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
     static constexpr int bytes = 110;
     static constexpr float K = 1.0f;
     static inline void decode(const uint8_t* b, int j, int half, __m128i& g0, __m128i& g1, __m128i& s0, __m128i& s1,
@@ -134,7 +136,7 @@ template <> struct Fmt128<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[
     }
 };
 
-template <> struct Fmt128<22> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign bytes), qh[8], scales[8]
+template <> struct Fmt128<GgmlType::IQ2_S> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign bytes), qh[8], scales[8]
     static constexpr int bytes = 82;
     static constexpr float K = 0.125f;
     static inline void decode(const uint8_t* b, int j, int half, __m128i& g0, __m128i& g1, __m128i& s0, __m128i& s1,
@@ -154,7 +156,8 @@ template <> struct Fmt128<22> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign by
     }
 };
 
-template <> struct Fmt128<23> {   // IQ4_XS: d, scales_h, scales_l[4], qs[128] - 136 B, 8 signed sub-scales
+template <>
+struct Fmt128<GgmlType::IQ4_XS> {   // IQ4_XS: d, scales_h, scales_l[4], qs[128] - 136 B, 8 signed sub-scales
     // ggml's ggml_vec_dot_iq4_xs_q8_K: the same 16-value codebook as IQ4_NL, one 6-bit scale per 32-value
     // sub-block read as two nibbles of scales_l plus two bits of scales_h, used SIGNED as (ls - 32): the
     // scale folds into the int16 operand of madd_epi16.  The codebook sign rides on sign_epi8, |w| is the
@@ -309,18 +312,18 @@ bool iq128_supported(int type) noexcept {
     // grid kernel (0.7-1.0x in iq_avx1_parity --bench on an E5-2470 v2); the generic stays for that format's
     // gate/up rows.  Its down rows (IQ4_NL/Q2_0) still take iq128_down_rows.  The kernel itself stays built
     // and parity-tested.
-    return type == 18 || type == 21 || type == 22;
+    return type == GgmlType::IQ3_XXS || type == GgmlType::IQ3_S || type == GgmlType::IQ2_S;
 }
 
-bool iq128_down_supported(int type) noexcept { return type == 20 || type == 42; }
+bool iq128_down_supported(int type) noexcept { return type == GgmlType::IQ4_NL || type == GgmlType::Q2_0; }
 
 void iq128_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
     switch (type) {
-        case 18: gu_rows_nt<18>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 21: gu_rows_nt<21>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 22: gu_rows_nt<22>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 23: gu_rows_nt<23>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case GgmlType::IQ3_XXS: gu_rows_nt<GgmlType::IQ3_XXS>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case GgmlType::IQ3_S: gu_rows_nt<GgmlType::IQ3_S>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case GgmlType::IQ2_S: gu_rows_nt<GgmlType::IQ2_S>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case GgmlType::IQ4_XS: gu_rows_nt<GgmlType::IQ4_XS>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         default: break;
     }
 }
@@ -329,7 +332,7 @@ void iq128_down_rows(int type, const uint8_t* w, size_t row_bytes, int n, const 
                      float* const* out, int r0, int r1) {
     const block_q8_0* y[8];
     for (int t = 0; t < nt && t < 8; ++t) y[t] = (const block_q8_0*) hq[t];
-    if (type == 20) {
+    if (type == GgmlType::IQ4_NL) {
         for (int t0 = 0; t0 < nt; t0 += 4) {
             const int k = nt - t0 < 4 ? nt - t0 : 4;
             switch (k) {

@@ -21,6 +21,7 @@
 //      the end into the next expert's bytes without faulting.
 #pragma once
 
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/cpu/pool.hpp"
@@ -132,7 +133,9 @@ struct GpuPlanSink {
 
 /// Whether the pool takes a native layer's gate/up activation as ggml's Q8_K rows (`GpuPlanSink::xk`): its format's
 /// vec_dot_type (the i-quants', the K-quants'), and not the Q2_0 kernels' own.
-inline bool pool_takes_q8k(const lamina::kernels::cpu::NativeFmt& f) { return f.gu_type != 42 && f.gu_act == 15; }
+inline bool pool_takes_q8k(const lamina::kernels::cpu::NativeFmt& f) {
+    return f.gu_type != GgmlType::Q2_0 && f.gu_act == GgmlType::Q8_K;
+}
 /// Whether it takes the q8_1 rows: a Hadamard-folded layer's, rotated on the GPU for its own experts.
 inline bool pool_takes_q8_1(const lamina::kernels::cpu::NativeFmt& f) { return f.had_gu; }
 

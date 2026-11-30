@@ -16,6 +16,7 @@
 #include "inkling2_kernels.cuh"
 
 #include "lamina/artifact/drafter.hpp"
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/expert_cache.hpp"
@@ -87,6 +88,7 @@ namespace MMQ = lamina::prefill::mmq;
 using ik::kMaxT;
 using ik::stretch_of;
 using ik::stretches;
+using lamina::GgmlType;
 using lamina::core::ms_since;
 using lamina::inkling2::Geometry;
 using Clock = std::chrono::steady_clock;
@@ -317,7 +319,7 @@ struct Loader : lamina::core::GgufLoader {   // (the shared loader; this path's 
         uint64_t rows = 1;
         for (size_t i = 1; i < t->shape.size(); ++i) rows *= t->shape[i];
         m.n_out = (int) rows;
-        const bool takes = m.type == 30
+        const bool takes = m.type == GgmlType::BF16
                                ? m.n_in % 2 == 0
                                : (K::native_mmvq_supported(m.type) || K::iq_supported(m.type)) &&
                                      K::iq_row_bytes(m.type, m.n_in) * rows == lamina::tensor_payload_bytes(*t);
@@ -335,7 +337,7 @@ struct Loader : lamina::core::GgufLoader {   // (the shared loader; this path's 
         const uint8_t* src = host(name, &t);
         const size_t n = (size_t) t->elements();
         std::vector<float> h(n);
-        if (t->type == 0) {
+        if (t->type == GgmlType::F32) {
             std::memcpy(h.data(), src, n * 4);
             return h;
         }
@@ -1037,7 +1039,7 @@ struct SparkFile {
         if (L) {
             const lamina::TensorInfo* t = nullptr;
             const uint8_t* src = L->host(name, &t);
-            if (t->type != 30) return nullptr;
+            if (t->type != GgmlType::BF16) return nullptr;
             uint16_t* d = dalloc<uint16_t>((size_t) t->elements());
             CK(cudaMemcpy(d, src, (size_t) t->elements() * 2, cudaMemcpyHostToDevice));
             return d;
@@ -1240,7 +1242,8 @@ bool load_spark(const std::string& path, const Model& m, Spark& s, std::string& 
             y.down.n_in != s.F || y.down.n_out != s.N)
             return no("a layer's matrices of another shape");
         for (const Mat* W : {&y.wk_ctx, &y.wv_ctx})
-            if (W->type != 30 && !(MMQ::built() && MMQ::fits(W->type, W->n_out) && !MMQ::native_fp4(W->type)))
+            if (W->type != GgmlType::BF16 &&
+                !(MMQ::built() && MMQ::fits(W->type, W->n_out) && !MMQ::native_fp4(W->type)))
                 return no("context projections in a format a prompt chunk's kernels do not read");
         y.attn_norm = vec(b + "attn_norm.weight", (size_t) s.N);
         y.ffn_norm = vec(b + "ffn_norm.weight", (size_t) s.N);
@@ -3067,16 +3070,17 @@ struct Engine {
         const Geometry& g = m->g;
         for (const Layer& L : m->layers) {
             for (const Mat* W : {&L.wq, &L.wk, &L.wv, &L.wrel, &L.wgate, &L.wo}) {
-                if (W->type == 30) {   // BF16: widened and through a GEMM
+                if (W->type == GgmlType::BF16) {   // BF16: widened and through a GEMM
                     bf16_chunks = true;
                     continue;
                 }
                 if (!MMQ::fits(W->type, W->n_out)) return "a dense matrix's format has no MMQ kernel here";
                 lay_used[MMQ::ds_layout(W->type)] = true;
             }
-            if (L.gl.gu_type == 30 || L.gl.d_type == 30) bf16_chunks = true;   // (BF16 experts: a GEMM an expert)
-            if ((L.gl.gu_type != 30 && !MMQ::fits(L.gl.gu_type, 2 * g.n_ff)) ||
-                (L.gl.d_type != 30 && !MMQ::fits(L.gl.d_type, g.n_embd)))
+            if (L.gl.gu_type == GgmlType::BF16 || L.gl.d_type == GgmlType::BF16)
+                bf16_chunks = true;   // (BF16 experts: a GEMM an expert)
+            if ((L.gl.gu_type != GgmlType::BF16 && !MMQ::fits(L.gl.gu_type, 2 * g.n_ff)) ||
+                (L.gl.d_type != GgmlType::BF16 && !MMQ::fits(L.gl.d_type, g.n_embd)))
                 return "an expert format has no MMQ kernel here";
             // (a gate/up row that ends inside a kernel's step - FP4 rows on an RTX 50, whose step is 512 values - is
             // read on into the next row, the last one into the blob's down rows, against the zeros that pad the
@@ -4904,10 +4908,10 @@ struct Engine {
     }
     /// y[t] = W x[t] for T rows: x as q8_1 images (xq), or as floats (xf) for a BF16 matrix
     void mm(const Mat& W, const ik::Q81* xq, const float* xf, float* y, int T) {
-        if (W.type == 30) {
+        if (W.type == GgmlType::BF16) {
             K::bf16_gemv_fp32_mmvf_multi(xf, (const uint16_t*) W.d, y, W.n_in, W.n_out, T, st);
-        } else if (mma_q8 && W.type == 8 && T >= mma_rows && W.n_in <= kIlIn) {   // (Q8_0 of a window on
-                                                                                  // the int8 tensor cores)
+        } else if (mma_q8 && W.type == GgmlType::Q8_0 && T >= mma_rows && W.n_in <= kIlIn) {   // (Q8_0 of a window on
+                                                                                               // the int8 tensor cores)
             K::native_q8_1_il_from(xq, il_buf, (int) W.n_in, T, st);
             const K::MmaJob j{W.d, il_buf, y, (int) W.n_out};
             if (!K::native_mma_q8_0(&j, 1, (int) W.n_in, T, st))
@@ -4926,7 +4930,7 @@ struct Engine {
     /// The same for a chunk's T rows: MMQ over the rows' image for W's layout, made once an input (`input` 0-2 the
     /// attention's inputs, 3 its output)
     void mmb(Rows& R, const Mat& W, int input, const float* xf, float* y, int T) {
-        if (W.type == 30) {   // BF16: its floats, then a GEMM
+        if (W.type == GgmlType::BF16) {   // BF16: its floats, then a GEMM
             const long long n = (long long) W.n_out * W.n_in;
             ik::bf16_floats_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>((const uint16_t*) W.d, R.wf, n);
             gemm(R, R.wf, W.n_out, W.n_in, xf, T, y);
@@ -5144,8 +5148,8 @@ struct Engine {
         // An NVFP4 matrix on the FP16 tensor cores (a card without FP4 tensor cores): the card's places in tiles of 64
         // entries, the entries' rows as halves
         const bool tc = tc_on && T >= tc_min;
-        const bool tc_gu = tc && L.gl.gu_type == 40 && K::nvfp4_gemm_fits(2 * F, N);
-        const bool tc_d = tc && L.gl.d_type == 40 && K::nvfp4_gemm_fits(N, F);
+        const bool tc_gu = tc && L.gl.gu_type == GgmlType::NVFP4 && K::nvfp4_gemm_fits(2 * F, N);
+        const bool tc_d = tc && L.gl.d_type == GgmlType::NVFP4 && K::nvfp4_gemm_fits(N, F);
         // The entries by expert: each expert's bounds, an entry's token row and its row of the output.  A chunk of up
         // to group_rows rows outside a staged run has them grouped on the card where every expert is in its own slot,
         // and the host goes on without the routing; else (and for MMQ on FP4 tensor cores, whose grid for an expert
@@ -5153,7 +5157,7 @@ struct Engine {
         // for an expert's mean.
         const bool fp4 = (!tc_gu && MMQ::native_fp4(L.gl.gu_type)) || (!tc_d && MMQ::native_fp4(L.gl.d_type));
         const bool dev = T <= group_rows && !staging && !m->in_ram && !prof && route_f == nullptr &&
-                         L.gl.gu_type != 30 && L.gl.d_type != 30 && !fp4;
+                         L.gl.gu_type != GgmlType::BF16 && L.gl.d_type != GgmlType::BF16 && !fp4;
         if (dev) {
             group_on_card(R, L, T);
         } else {
@@ -5363,7 +5367,7 @@ struct Engine {
                 gemm(R, R.wf, w_rows, w_cols, x + (size_t) b0 * w_cols, n, y + (size_t) b0 * w_rows);
             }
         };
-        if (L.gl.gu_type == 30) {   // the entries' inputs in their experts' order first
+        if (L.gl.gu_type == GgmlType::BF16) {   // the entries' inputs in their experts' order first
             const long long cnt = (long long) n_ent * N;
             ik::rows_index_kernel<<<(unsigned) ((cnt + 255) / 256), 256, 0, st>>>(R.nrm, R.ent_row, R.rows, n_ent, N,
                                                                                   0);
@@ -5385,7 +5389,8 @@ struct Engine {
         const long long cnt = (long long) n_ent * F;
         ik::situ_rows_kernel<<<(unsigned) ((cnt + 255) / 256), 256, 0, st>>>(R.gu, R.ent_exp, L.gu_scale, R.h, n_ent, F,
                                                                              g.situ_beta, g.situ_lbeta);
-        if (L.gl.d_type == 30) {   // (gu is free again: the down rows in the experts' order, then to their entries)
+        if (L.gl.d_type == GgmlType::BF16) {   // (gu is free again: the down rows in the experts' order, then to their
+                                               // entries)
             bf16_product(L.gl.down_off, N, F, R.h, R.gu);
             const long long all = (long long) n_ent * N;
             ik::rows_index_kernel<<<(unsigned) ((all + 255) / 256), 256, 0, st>>>(R.gu, R.ent_dst, R.rows, n_ent, N, 1);
@@ -5545,7 +5550,8 @@ struct Engine {
         }
         tick_part("inputs: the loop gates");
         bool ilp = !batch && il_proj && fuse_products && T >= il_proj_min;   // the projections from interleaved columns
-        for (const Mat* W : {&L.wq, &L.wgate, &L.wrel, &L.wk, &L.wv}) ilp = ilp && W->type == 8 && W->n_in == N;
+        for (const Mat* W : {&L.wq, &L.wgate, &L.wrel, &L.wk, &L.wv})
+            ilp = ilp && W->type == GgmlType::Q8_0 && W->n_in == N;
         {
             ik::NormIn a{};
             for (int c = 0; c < n_in; ++c) {
@@ -5821,7 +5827,8 @@ struct Engine {
                 if (capturing) cur_segs->back().at = at;
             }
             run(L.full ? "a: attention's sums, full" : "a: attention's sums, window", [&] { scan(at, T, st); });
-            ik::AttnOutIn a{R.part, R.graw, L.wo.type == 30 ? R.aout : nullptr, R.aimg, at.dyn, H, D_, at.n_chunks};
+            ik::AttnOutIn a{R.part, R.graw,     L.wo.type == GgmlType::BF16 ? R.aout : nullptr, R.aimg, at.dyn, H,
+                            D_,     at.n_chunks};
             if (carded) {
                 (void) cudaStreamQuery(st);   // (this card's scan runs beside theirs)
                 seg_begin();
@@ -5850,7 +5857,7 @@ struct Engine {
             ik::range_to_ring_kernel<<<dim3((unsigned) std::min<int64_t>(T, ring_cap), 2), 256, 0, st>>>(
                 V.cells, R.wk, R.wv, (long long) p0, T, win, (int) cell_bytes);
         tick(L.full ? "attention, full" : "attention, window");
-        if (batch || L.wo.type == 30) probe("the attention's output", R.aout, (size_t) T, (size_t) H * D_);
+        if (batch || L.wo.type == GgmlType::BF16) probe("the attention's output", R.aout, (size_t) T, (size_t) H * D_);
         if (batch) mmb(R, L.wo, 3, R.aout, oraw, T);
         else run("a: the output's product", [&] { mm(L.wo, R.aimg, R.aout, oraw, T); });
         const dim3 gN((unsigned) ((N + ik::kTB - 1) / ik::kTB), (unsigned) T);
@@ -6054,7 +6061,8 @@ struct Engine {
     void embed_row(int32_t tok, float* row) {
         const Geometry& g = m->g;
         const size_t N = (size_t) g.n_embd;
-        const ggml_type_traits* tr = m->embd_type != 0 ? ggml_get_type_traits((ggml_type) m->embd_type) : nullptr;
+        const ggml_type_traits* tr =
+            m->embd_type != GgmlType::F32 ? ggml_get_type_traits((ggml_type) m->embd_type) : nullptr;
         const uint8_t* src = m->embd.get() + (size_t) tok * m->embd_row;
         if (tr) tr->to_float(src, row, (int64_t) N);
         else std::memcpy(row, src, N * 4);
@@ -6117,7 +6125,8 @@ struct Engine {
         }
         frnn = dzero<float>(T * N);
         for (const SparkLayer& y : s.layers)
-            if ((y.wk_ctx.type == 30 || y.wv_ctx.type == 30) && sp_wf == nullptr) sp_wf = dzero<float>(KV * N);
+            if ((y.wk_ctx.type == GgmlType::BF16 || y.wv_ctx.type == GgmlType::BF16) && sp_wf == nullptr)
+                sp_wf = dzero<float>(KV * N);
         SparkBlock& b = sb;
         b.x = dzero<float>(T * N);
         b.x0 = dzero<float>(T * N);
@@ -6241,7 +6250,7 @@ struct Engine {
             if (R.batch) {   // MMQ over the rows' image, made once a layout; a BF16 matrix widened, then a GEMM
                 int have = -1;
                 for (const auto& [W, out] : {std::pair<const Mat*, float*>{&y.wk_ctx, R.f_kc}, {&y.wv_ctx, R.f_vc}}) {
-                    if (W->type == 30) {
+                    if (W->type == GgmlType::BF16) {
                         const long long cnt = (long long) W->n_out * W->n_in;
                         ik::bf16_floats_kernel<<<(unsigned) ((cnt + 255) / 256), 256, 0, st>>>((const uint16_t*) W->d,
                                                                                                sp_wf, cnt);
