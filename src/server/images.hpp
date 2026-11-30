@@ -46,6 +46,7 @@ inline constexpr std::string_view kTurboSigmas = "1.0,0.978453,0.95418,0.926626,
 inline constexpr int64_t kTurboSteps = 8;
 inline constexpr std::string_view kModelName = "qwen-image-2.1-turbo";
 inline constexpr std::array<std::string_view, 3> kPolicies = {"auto", "keep", "unload"};
+inline constexpr std::string_view kImageFilesPath = "/v1/images/files/";   ///< + a file's name: its URL
 inline constexpr int64_t kSizeStep = 32;   ///< sd.cpp's Qwen-Image-2.1 docs: dimensions divisible by 32
 inline constexpr int64_t kMinSide = 256;
 

@@ -463,6 +463,10 @@ std::string_view strip_chars(std::string_view s, std::string_view chars) {
 }
 
 bool starts_with(std::string_view s, std::string_view p) { return s.substr(0, p.size()) == p; }
+std::optional<std::string_view> after_prefix(std::string_view s, std::string_view p) {
+    if (!starts_with(s, p)) return std::nullopt;
+    return s.substr(p.size());
+}
 bool ends_with(std::string_view s, std::string_view p) {
     return s.size() >= p.size() && s.substr(s.size() - p.size()) == p;
 }

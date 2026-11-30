@@ -621,7 +621,7 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
                 const std::string line = resolve_draft_layer(probe, m.arch);
                 const std::vector<std::string> pa = engine_args(probe);
                 const std::string layer = drafter_arg(pa);   // (--drafter, or an earlier name of it)
-                if (!line.empty()) say("  " + std::string(starts_with(line, "[lamina] ") ? line.substr(9) : line));
+                if (!line.empty()) say("  " + std::string(after_prefix(line, kLogPrefix).value_or(line)));
                 else if (!layer.empty()) say("  draft layer: " + layer);
             } else if (inkling) {
                 // The whole file and ~1.5 GiB beside it (the window layers' cells, a prompt chunk's buffers, the
@@ -656,7 +656,7 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
                     return (double) inkling2::drafter_weights_bytes(ds, size) + (double) rings + 0.16 * kGiB;
                 };
                 const double drafter = drafter_at(false);
-                auto bare = [](const std::string& l) { return starts_with(l, "[lamina] ") ? l.substr(9) : l; };
+                auto bare = [](const std::string& l) { return std::string(after_prefix(l, kLogPrefix).value_or(l)); };
                 if (!named.empty()) say(!line.empty() ? "  " + bare(line) : "  drafter: " + named);
                 else if (!line.empty()) say("  " + bare(line));
                 // (a card's reserve= in place of the VRAM it leaves free by its use, as the engine's
@@ -857,7 +857,7 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
                     for (size_t i = 0; i + 1 < pa.size(); ++i)
                         if (pa[i] == "--drafts-per-step") per_step = pa[i + 1];
                     const std::string dfly = drafter_arg(pa);
-                    if (!line.empty()) say("  " + (starts_with(line, "[lamina] ") ? line.substr(9) : line));
+                    if (!line.empty()) say("  " + std::string(after_prefix(line, kLogPrefix).value_or(line)));
                     if (per_step.empty() || per_step == "0")
                         say("  drafts: none (--drafts-per-step N: up to N a window)");
                     else if (!dfly.empty())

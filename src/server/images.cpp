@@ -889,7 +889,7 @@ json ImageGen::response(const std::vector<std::string>& images, const Job& job, 
     json data = json::array();
     for (size_t i = 0; i < images.size(); ++i) {
         json item = {{"revised_prompt", job.prompt}, {"seed", job.seed + (int64_t) i}};
-        if (job.response_format == "url") item["url"] = base_url + "/v1/images/files/" + store(images[i]);
+        if (job.response_format == "url") item["url"] = base_url + std::string(kImageFilesPath) + store(images[i]);
         else item["b64_json"] = b64encode(images[i]);
         data.push_back(std::move(item));
     }

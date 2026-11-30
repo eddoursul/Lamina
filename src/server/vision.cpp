@@ -668,8 +668,9 @@ std::string Vision::load(const std::string& source) {
 }
 
 std::string media_file_path(const std::string& source, const char* what) {
-    const bool file_url = starts_with(source, "file://");
-    std::string path = file_url ? source.substr(7) : source;
+    const auto local = after_prefix(source, "file://");
+    const bool file_url = local.has_value();
+    std::string path(local.value_or(source));
     // file://host/share/x.png is \\host\share\x.png ("file://C:/x.png", a drive, is a client's spelling of
     // file:///C:/x.png)
     std::string host;

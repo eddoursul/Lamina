@@ -292,8 +292,8 @@ const Param* find_param(std::string_view flag, bool* negated) {
     if (negated != nullptr) *negated = false;
     for (const Param& p : kParams)
         if (names(p, flag)) return &p;
-    if (starts_with(flag, "--no-")) {   // a switch's off form
-        const std::string on = "--" + std::string(flag.substr(5));
+    if (const auto rest = after_prefix(flag, "--no-")) {   // a switch's off form
+        const std::string on = "--" + std::string(*rest);
         for (const Param& p : kParams)
             if (p.kind == K::Bool && names(p, on)) {
                 if (negated != nullptr) *negated = true;

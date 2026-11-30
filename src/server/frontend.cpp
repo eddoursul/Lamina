@@ -574,8 +574,9 @@ json env_to_user(json messages) {
     // re.search((?:[^\n]*environment you are running in:\n)?<env>\n.*?\n</env>\n?, re.S): the first <env> block
     // that closes, from the start of the line before it when that line ends in the phrase
     size_t start = std::string::npos, end = 0;
+    constexpr std::string_view open = "<env>";
     for (size_t o = s.find("<env>\n"); o != std::string::npos; o = s.find("<env>\n", o + 1)) {
-        const size_t close = s.find("\n</env>", o + 5);
+        const size_t close = s.find("\n</env>", o + open.size());
         if (close == std::string::npos) continue;
         start = o;
         const std::string_view lead = "environment you are running in:\n";

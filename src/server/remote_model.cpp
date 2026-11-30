@@ -89,7 +89,7 @@ UrlParts split_url(const std::string& url) {
 }
 
 /// a host as the Hub's are compared: without "www."
-std::string bare_host(const std::string& h) { return starts_with(h, "www.") ? h.substr(4) : h; }
+std::string bare_host(const std::string& h) { return std::string(after_prefix(h, "www.").value_or(h)); }
 
 /// where a URL's requests go, as the token's one place is compared: scheme://host[:port], the host without "www.",
 /// the scheme's own port left out

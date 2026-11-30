@@ -175,10 +175,11 @@ void LaminaEngine::start() {
             max_context_ = f.size() > 1 ? std::atoll(f[1].c_str()) : 0;
             can_stop = std::find(f.begin() + std::min<size_t>(2, f.size()), f.end(), "stop") != f.end();
             for (size_t k = 2; k < f.size(); ++k) {   // eos=ID,ID,... turn=ID: the batch slots' (the qwen35 path's)
-                if (starts_with(f[k], "eos="))
-                    for (const std::string& id : split(f[k].substr(4), ","))
+                if (const auto ids = after_prefix(f[k], "eos="))
+                    for (const std::string& id : split(*ids, ","))
                         if (digits(id)) end_ids_.insert((int32_t) std::atoll(id.c_str()));
-                if (starts_with(f[k], "turn=") && digits(f[k].substr(5))) turn_id_ = std::atoi(f[k].c_str() + 5);
+                if (const auto turn = after_prefix(f[k], "turn="); turn && digits(*turn))
+                    turn_id_ = std::atoi(std::string(*turn).c_str());
             }
             break;
         }

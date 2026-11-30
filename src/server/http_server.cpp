@@ -726,8 +726,8 @@ void serve_asset(Exchange& x, const std::string& name, const char* type, const c
 void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res) {
     Exchange x(svc, server, req, res);
     const std::string& path = x.path;
-    if (starts_with(path, "/fonts/")) {   // the web app's font (Outfit, OFL); the page falls back to the system font
-        const std::string name = path.substr(7);
+    if (const auto font = after_prefix(path, "/fonts/")) {   // the web app's font (Outfit, OFL); else the system's
+        const std::string name(*font);
         if (name.find_first_of("/\\") != std::string::npos || !ends_with(name, ".woff2")) {
             x.reply(404, {{"error", {{"message", "not found"}}}});
             return;
@@ -735,8 +735,8 @@ void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httpl
         serve_asset(x, "fonts/" + name, "font/woff2", "max-age=86400");
         return;
     }
-    if (starts_with(path, "/web/")) {   // the web app's own files: same origin, no CDN
-        const std::string name = path.substr(5);
+    if (const auto file = after_prefix(path, "/web/")) {   // the web app's own files: same origin, no CDN
+        const std::string name(*file);
         const std::string ext = name.find('.') == std::string::npos ? "" : name.substr(name.rfind('.'));
         const char* type = ext == ".css"   ? "text/css; charset=utf-8"
                            : ext == ".js"  ? "text/javascript; charset=utf-8"
@@ -824,9 +824,9 @@ void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httpl
                       {"image_generation", svc.images != nullptr},
                       {"loaded", svc.loaded()},
                       {"service", "lamina"}});
-    } else if (starts_with(path, "/v1/images/files/")) {
+    } else if (const auto image = after_prefix(path, images::kImageFilesPath)) {
         // response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
-        const auto f = svc.images != nullptr ? svc.images->file(path.substr(17)) : std::nullopt;
+        const auto f = svc.images != nullptr ? svc.images->file(std::string(*image)) : std::nullopt;
         std::string body;
         if (f) {
             std::ifstream in(*f, std::ios::binary);

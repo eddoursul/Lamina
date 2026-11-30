@@ -793,7 +793,8 @@ void apply_engine_options(json& cfg, const std::vector<EngineOption>& opts) {
         drafter = drafter || file;
         // its other form; not between a drafter's --mtp FILE and Hy4-flash's --no-mtp (the file's MTP block left
         // out), which are no one option's two forms
-        const std::string other = starts_with(o[0], "--no-") ? "--" + o[0].substr(5) : "--no-" + o[0].substr(2);
+        const auto on = after_prefix(o[0], "--no-");
+        const std::string other = on ? "--" + std::string(*on) : "--no-" + o[0].substr(2);
         const auto& names = lamina::drafter_flags();
         if (!file && std::find(names.begin(), names.end(), other) == names.end()) drop.insert(other);
     }

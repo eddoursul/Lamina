@@ -11,6 +11,8 @@
 
 namespace lamina {
 
+inline constexpr std::string_view kLogPrefix = "[lamina] ";   ///< the server's console lines begin with it
+
 /// one line (or several) on the console, stdout, written whole
 void say(std::string_view text);
 /// the same on stderr

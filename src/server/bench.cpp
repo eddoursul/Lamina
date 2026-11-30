@@ -257,8 +257,9 @@ Reply stream_chat(const Target& t, const json& body, double timeout_s, const std
         bool done = false, halted = false;
         auto line_in = [&](std::string_view raw) {
             const std::string_view line = strip(raw);
-            if (!starts_with(line, "data:")) return;
-            const std::string_view d = strip(line.substr(5));
+            const auto data = after_prefix(line, "data:");
+            if (!data) return;
+            const std::string_view d = strip(*data);
             if (d == "[DONE]") {
                 done = true;
                 return;
@@ -1502,8 +1503,8 @@ json without_profile_save(const json& cfg, const std::string& scratch) {
                 copy_from(py_str(args[i + 1]));
                 args[i + 1] = scratch;
                 ++i;
-            } else if (starts_with(a, "--expert-profile-save=")) {
-                copy_from(a.substr(22));
+            } else if (const auto saved = after_prefix(a, "--expert-profile-save=")) {
+                copy_from(std::string(*saved));
                 args[i] = "--expert-profile-save=" + scratch;
             }
         }

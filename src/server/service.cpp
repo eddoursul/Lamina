@@ -744,10 +744,10 @@ json Service::sampling_defaults_now() const {
 }
 
 void Service::apply_setting(const std::string& key, const json& v) {
-    if (starts_with(key, "sampling.")) {
+    if (const auto field = after_prefix(key, "sampling.")) {
         std::lock_guard<std::mutex> lk(live_mu_);
-        if (v.is_null()) sampling_defaults_.erase(key.substr(9));
-        else sampling_defaults_[key.substr(9)] = v;
+        if (v.is_null()) sampling_defaults_.erase(std::string(*field));
+        else sampling_defaults_[std::string(*field)] = v;
     } else if (key == "reasoning_budget_tokens") {
         set_reasoning_budget_tokens(v.is_null() ? json(0) : v);
     } else if (key == "fit_max_tokens") {

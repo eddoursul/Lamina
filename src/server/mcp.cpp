@@ -190,8 +190,8 @@ struct EventReader {
     bool line(std::string_view raw) {
         const std::string text = decode_replace(raw);
         const std::string_view l = rstrip_chars(text, "\r\n");
-        if (starts_with(l, "data:")) {
-            data.emplace_back(lstrip_chars(l.substr(5), " "));
+        if (const auto d = after_prefix(l, "data:")) {
+            data.emplace_back(lstrip_chars(*d, " "));
             return false;
         }
         if (!l.empty() || data.empty()) return false;
