@@ -1250,7 +1250,7 @@ __device__ __forceinline__ float row_dot_q5_1_q8_1_cpu_avx2(const uint8_t* row, 
             }
         }
     }
-    const unsigned mask = 0xffffffffu;
+    const unsigned mask = kFullMask;
     // Every lane must execute the same shuffle instructions.  Having only
     // lane 0 issue these shuffles would read undefined values because lanes
     // 1..7 would be at a different shuffle instruction.
@@ -1390,7 +1390,7 @@ __device__ __forceinline__ float row_dot_k_q8_k_cpu_avx2(const uint8_t* row, siz
             acc_m = fmaf(dmin, (float) mi, acc_m);
         }
     }
-    const unsigned mask = 0xffffffffu;
+    const unsigned mask = kFullMask;
     const float v = acc;
     // Every lane executes every shuffle.  Keeping the shuffles out of the
     // lane-zero branch is required by CUDA's warp-synchronous contract.
@@ -1443,7 +1443,7 @@ __device__ __forceinline__ float row_dot_q8_0_q8_0(const uint8_t* row, size_t ro
         const float d = __fmul_rn(__half2float(w->d), __half2float(a->d));
         acc = fmaf(d, (float) si, acc);
     }
-    const unsigned mask = 0xffffffffu;
+    const unsigned mask = kFullMask;
     const float v = acc;
     const float a0 = __shfl_sync(mask, v, 0, 8), a1 = __shfl_sync(mask, v, 1, 8);
     const float a2 = __shfl_sync(mask, v, 2, 8), a3 = __shfl_sync(mask, v, 3, 8);

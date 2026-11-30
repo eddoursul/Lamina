@@ -20,6 +20,7 @@
 //   - `sampler_kernel` (`LAMINA_OLD_SAMPLER=1`), the kernel of engine 0.1.20, kept as the reference.
 // The two new ones share `sampled_tail_warp` (top_p / min_p / temperature / draw on one warp).
 #include "lamina/core/emulate.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -123,8 +124,8 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
         }
     }
     for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
-        const int oi = __shfl_down_sync(0xFFFFFFFFu, best, off);
+        const float ov = __shfl_down_sync(kFullMask, bv, off);
+        const int oi = __shfl_down_sync(kFullMask, best, off);
         if (ov > bv || (ov == bv && oi < best)) {
             bv = ov;
             best = oi;
@@ -143,8 +144,8 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
         float wv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
         int wi = lane < nw ? si[lane] : n_vocab;
         for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_down_sync(0xFFFFFFFFu, wv, off);
-            const int oi = __shfl_down_sync(0xFFFFFFFFu, wi, off);
+            const float ov = __shfl_down_sync(kFullMask, wv, off);
+            const int oi = __shfl_down_sync(kFullMask, wi, off);
             if (ov > wv || (ov == wv && oi < wi)) {
                 wv = ov;
                 wi = oi;
@@ -215,7 +216,7 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
     }
     for (; v < n_vocab; v += S) am_take(l[v], v, bv, best);
     for (int off = 16; off > 0; off >>= 1)
-        am_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
+        am_merge(__shfl_down_sync(kFullMask, bv, off), __shfl_down_sync(kFullMask, best, off), bv, best);
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
     if (lane == 0) {
         sv[warp] = bv;
@@ -226,7 +227,7 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
         bv = sv[lane];
         best = si[lane];
         for (int off = 16; off > 0; off >>= 1)
-            am_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
+            am_merge(__shfl_down_sync(kFullMask, bv, off), __shfl_down_sync(kFullMask, best, off), bv, best);
     }
     asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");   // CTA 0 runs
     if (threadIdx.x == 0) {
@@ -243,7 +244,7 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
         bv = lane < kAmCtas ? cv[lane] : __int_as_float(0xff800000);
         best = lane < kAmCtas ? ci[lane] : n_vocab;
         for (int off = 16; off > 0; off >>= 1)
-            am_merge(__shfl_down_sync(0xFFFFFFFFu, bv, off), __shfl_down_sync(0xFFFFFFFFu, best, off), bv, best);
+            am_merge(__shfl_down_sync(kFullMask, bv, off), __shfl_down_sync(kFullMask, best, off), bv, best);
         if (lane == 0) out[blockIdx.y] = (best < n_vocab) ? best : 0;
     }
 #else
@@ -345,8 +346,8 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
             }
         }
         for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
-            const int oi = __shfl_down_sync(0xFFFFFFFFu, best, off);
+            const float ov = __shfl_down_sync(kFullMask, bv, off);
+            const int oi = __shfl_down_sync(kFullMask, best, off);
             if (ov > bv || (ov == bv && oi < best)) {
                 bv = ov;
                 best = oi;
@@ -363,8 +364,8 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
             float wv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
             int wi = lane < nw ? si[lane] : n_vocab;
             for (int off = 16; off > 0; off >>= 1) {
-                const float ov = __shfl_down_sync(0xFFFFFFFFu, wv, off);
-                const int oi = __shfl_down_sync(0xFFFFFFFFu, wi, off);
+                const float ov = __shfl_down_sync(kFullMask, wv, off);
+                const int oi = __shfl_down_sync(kFullMask, wi, off);
                 if (ov > wv || (ov == wv && oi < wi)) {
                     wv = ov;
                     wi = oi;
@@ -441,7 +442,6 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
 // from -inf fails); a round that finds nothing yields the SENTINEL (-inf, n_vocab), stored as id 0.
 
 constexpr int kSelMax = kTopKMax;
-constexpr unsigned kFullMask = 0xFFFFFFFFu;
 
 // top_k 1..64 as given; 0 ("off") and anything wider keep 64; never more than the vocabulary
 __host__ __device__ __forceinline__ int sampled_k(int top_k, int n_vocab) {
@@ -596,8 +596,8 @@ __global__ void __launch_bounds__(1024) sampler_one_block_kernel(const float* __
             }
         }
         for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
-            const int oi = __shfl_down_sync(0xFFFFFFFFu, best, off);
+            const float ov = __shfl_down_sync(kFullMask, bv, off);
+            const int oi = __shfl_down_sync(kFullMask, best, off);
             if (ov > bv || (ov == bv && oi < best)) {
                 bv = ov;
                 best = oi;
@@ -613,8 +613,8 @@ __global__ void __launch_bounds__(1024) sampler_one_block_kernel(const float* __
             float wv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
             int wi = lane < nw ? si[lane] : n_vocab;
             for (int off = 16; off > 0; off >>= 1) {
-                const float ov = __shfl_down_sync(0xFFFFFFFFu, wv, off);
-                const int oi = __shfl_down_sync(0xFFFFFFFFu, wi, off);
+                const float ov = __shfl_down_sync(kFullMask, wv, off);
+                const int oi = __shfl_down_sync(kFullMask, wi, off);
                 if (ov > wv || (ov == wv && oi < wi)) {
                     wv = ov;
                     wi = oi;
@@ -892,7 +892,7 @@ int2* split_scratch(void* stream, size_t entries) {
 
 bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream) {
     if (n_tokens <= 0 || n_vocab <= 0) return true;
-    if (n_tokens > 65535) return false;
+    if (n_tokens > kMaxGridYZ) return false;
     // Per device (a layer split runs on several): 1 the cluster kernel runs here, 2 it does not - sm_90+ (the card's,
     // or LAMINA_EMULATE_CC's), code built for it (an older build's PTX holds a trap: the PTX version says which), and
     // room for one cluster of kAmCtas CTAs.

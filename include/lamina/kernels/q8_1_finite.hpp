@@ -10,14 +10,13 @@
 #pragma once
 
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/kernels/f16_bits.hpp"
 
 #include <cuda_fp16.h>
 
 #include <cstdint>
 
 namespace lamina::kernels {
-
-constexpr float kHalfMax = 65504.0f;
 
 /// The q8_1 block as ggml has it (block_q8_1): the scale and the values' sum as halves, then the values
 struct BlockQ8_1 {

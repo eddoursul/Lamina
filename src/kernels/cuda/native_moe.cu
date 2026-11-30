@@ -116,7 +116,7 @@ bool overlap(const void* a, size_t an, const void* b, size_t bn) {
 }   // namespace
 void native_moe_combine(const float* parts, const float* weights, const float* shared, float* output, int64_t n_embd,
                         int64_t k, void* stream) {
-    if (!stream || n_embd <= 0 || n_embd > std::numeric_limits<int>::max() || k < 1 || k > 15)
+    if (!stream || n_embd <= 0 || n_embd > std::numeric_limits<int>::max() || k < 1 || k > kMaxK)
         throw std::invalid_argument("native MoE combine requires a stream, positive width and 1..15 experts");
     const size_t row_bytes = size_t(n_embd) * sizeof(float);
     const size_t part_bytes = row_bytes * size_t(k), weight_bytes = size_t(k) * sizeof(float);

@@ -4,6 +4,7 @@
 
 #include "decode_round.hpp"
 
+#include "lamina/core/hash.hpp"
 #include "lamina/core/verify.hpp"
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/prefill/prefill.hpp"
@@ -256,9 +257,7 @@ int GenerateMode::decode() {
         if (wlog != nullptr && !ver.copy_logits(T, wl.data(), e)) return false;
         if (hashes != nullptr) {   // FNV-1a over the window's final residual rows
             const size_t n_floats = (size_t) T * (size_t) (g.hc * g.n_embd);
-            uint64_t h = 1469598103934665603ull;
-            const auto* bytes = (const uint8_t*) ver.final_R_host();
-            for (size_t i = 0; i < n_floats * sizeof(float); ++i) h = (h ^ bytes[i]) * 1099511628211ull;
+            const uint64_t h = core::fnv1a(ver.final_R_host(), n_floats * sizeof(float));
             std::fprintf(hashes, "%lld %lld %d %016llx", (long long) rounds, (long long) dr.p, T,
                          (unsigned long long) h);
             for (int i = 0; i < T; ++i) std::fprintf(hashes, " %d", (int) dr.outv[(size_t) i]);

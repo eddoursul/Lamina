@@ -3827,7 +3827,7 @@ struct Serve {
     /// The pictures as the conversation cache compares them: a picture is its rows' hash and their count.
     static std::vector<lamina::core::ImgKey> cache_keys(const std::vector<ImgKey>& imgs) {
         std::vector<lamina::core::ImgKey> keys;
-        for (const ImgKey& k : imgs) keys.push_back({k.cell, k.hash ^ (0x9e3779b97f4a7c15ull * (uint64_t) (k.n + 1))});
+        for (const ImgKey& k : imgs) keys.push_back({k.cell, lamina::core::picture_key(k.hash, k.n)});
         return keys;
     }
 

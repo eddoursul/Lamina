@@ -15,10 +15,12 @@
 // header only moves them and counts their bytes, so the policy is testable without a device.
 #pragma once
 
+#include "lamina/core/hash.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
+
 #include <utility>
 #include <vector>
 
@@ -31,6 +33,11 @@ struct ImgKey {
     uint64_t hash = 0;
     bool operator==(const ImgKey& other) const { return start == other.start && hash == other.hash; }
 };
+
+/// A picture as the conversation cache compares it: its rows' hash and their count, in one key
+inline uint64_t picture_key(uint64_t rows_hash, int64_t n_rows) {
+    return rows_hash ^ (kGolden64 * (uint64_t) (n_rows + 1));
+}
 
 /// One checkpoint of a conversation's chain: the session's fixed-size state at `pos`, in a buffer the chain owns.
 struct Ckpt {

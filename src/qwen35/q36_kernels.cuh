@@ -5,6 +5,7 @@
 #pragma once
 
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -190,7 +191,7 @@ k_route_group(const float* __restrict__ logits, int32_t* __restrict__ ids, float
             }
             if (rank == lane) selected = best;
         }
-        selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
+        selected_sum = max(warp_sum(selected_sum), lamina::kernels::kF16MinNormal);
         const float inverse_selected_sum = frcp_fm(selected_sum);
         if (lane < K) weights[(size_t) tk * K + lane] = selected * inverse_selected_sum;
     }

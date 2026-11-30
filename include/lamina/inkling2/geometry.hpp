@@ -340,6 +340,15 @@ inline int64_t drafter_window(const GgufFile& f) {
     return w > 0 && drafter_folded(f) ? w - 1 : w;
 }
 
+/// The drafter's reach over the context: --dspark-reach where given (`set` >= 0), else 131,072 cells (a conversation of
+/// 86K tokens keeps 3.54 tokens a block's window there where 32,768 keep 3.20; 4.5 KiB a cell: 590 MiB against 148),
+/// 32,768 with the experts in RAM (the VRAM is theirs), and no more than a context set lower (`max_ctx` > 0)
+inline int64_t drafter_reach(int64_t set, bool experts_in_ram, int64_t max_ctx) {
+    if (set >= 0) return set;
+    const int64_t reach = experts_in_ram ? 32768 : 131072;
+    return max_ctx > 0 ? std::min(reach, max_ctx) : reach;
+}
+
 constexpr int64_t kDrafterRows = 8;       ///< a block's rows (the engine's kMaxT)
 constexpr int64_t kDrafterTile = 32;      ///< an attention tile's cells (the engine's ik::kTcCells)
 constexpr int64_t kDrafterSlack = 4096;   ///< cells a ring keeps past its layer's: a state may step back that far

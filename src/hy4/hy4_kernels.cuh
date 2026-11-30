@@ -11,6 +11,7 @@
 
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/expert_groups.cuh"
+#include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/q8_halves.cuh"
 #include "lamina/kernels/warp.cuh"
@@ -727,7 +728,7 @@ __global__ void k_route(const float* logits, const float* bias, int n_expert, in
     if (e == 0) {
         float sum = 0.f;
         for (int j = 0; j < k; ++j) sum += prob[pick[j]];
-        sum = fmaxf(sum, 6.103515625e-5f);
+        sum = fmaxf(sum, lamina::kernels::kF16MinNormal);
         for (int j = 0; j < k; ++j) {
             float v = prob[pick[j]];
             if (norm) v = v / sum;
@@ -808,7 +809,7 @@ __global__ void __launch_bounds__(256) k_route_w(const float* logits, const floa
             my_p = pp;
         }
     }
-    sum = fmaxf(sum, 6.103515625e-5f);
+    sum = fmaxf(sum, lamina::kernels::kF16MinNormal);
     if (lane < k) {
         float v = my_p;
         if (norm) v = v / sum;

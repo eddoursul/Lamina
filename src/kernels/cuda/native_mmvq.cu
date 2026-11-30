@@ -49,7 +49,6 @@ constexpr int Q8K = 32;
 constexpr int QI = 32;
 constexpr int VDR = 2;
 constexpr int WARPS = 4;
-constexpr int WARP = 32;
 constexpr int QUANT_THREADS = 256;
 
 struct Q5KBlock {
@@ -214,12 +213,12 @@ __device__ __forceinline__ float q5_q8_dot(const Q5KBlock* __restrict__ bq5, con
 // The generic ncols=1 oracle uses 4 warps and 1 row (or 4 rows for small K),
 // eight weight blocks per K iteration, warp-ascending shared sum, then XOR tree.
 template <bool SmallK>
-__launch_bounds__(WARPS* WARP, 1) __global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
-                                                                          const BlockQ8_1* __restrict__ x,
-                                                                          float* __restrict__ y, int n_in, int n_out) {
+__launch_bounds__(WARPS* kWarpSize, 1) __global__ void
+native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w, const BlockQ8_1* __restrict__ x, float* __restrict__ y,
+                        int n_in, int n_out) {
     constexpr int ROWS = SmallK ? WARPS : 1;
-    constexpr int BLOCKS_PER_ITER = VDR * WARPS * WARP / QI;
-    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    constexpr int BLOCKS_PER_ITER = VDR * WARPS * kWarpSize / QI;
+    const int tid = kWarpSize * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / QK;
     float tmp[ROWS] = {};
@@ -236,7 +235,7 @@ __launch_bounds__(WARPS* WARP, 1) __global__ void native_q5_k_mmvq_kernel(const 
             }
         }
     }
-    __shared__ float partial[WARPS - 1][ROWS][WARP];
+    __shared__ float partial[WARPS - 1][ROWS][kWarpSize];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
@@ -280,12 +279,12 @@ __device__ __forceinline__ float q2_q8_dot(const Q20Block* __restrict__ w, const
 // Q2_0 generic MMVQ: QK=64, QI=2, VDR=1, 64 blocks per iteration.
 // Preserve the same outer accumulation and cross-warp reduction as the oracle.
 template <bool SmallK>
-__launch_bounds__(WARPS* WARP, 1) __global__ void native_q2_0_mmvq_kernel(const Q20Block* __restrict__ w,
-                                                                          const BlockQ8_1* __restrict__ x,
-                                                                          float* __restrict__ y, int n_in, int n_out) {
+__launch_bounds__(WARPS* kWarpSize, 1) __global__ void
+native_q2_0_mmvq_kernel(const Q20Block* __restrict__ w, const BlockQ8_1* __restrict__ x, float* __restrict__ y,
+                        int n_in, int n_out) {
     constexpr int ROWS = SmallK ? WARPS : 1;
-    constexpr int BLOCKS_PER_ITER = WARPS * WARP / 2;
-    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    constexpr int BLOCKS_PER_ITER = WARPS * kWarpSize / 2;
+    const int tid = kWarpSize * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / 64;
     float tmp[ROWS] = {};
@@ -300,7 +299,7 @@ __launch_bounds__(WARPS* WARP, 1) __global__ void native_q2_0_mmvq_kernel(const 
             }
         }
     }
-    __shared__ float partial[WARPS - 1][ROWS][WARP];
+    __shared__ float partial[WARPS - 1][ROWS][kWarpSize];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
@@ -365,12 +364,12 @@ __device__ __forceinline__ float q3_q8_dot(const Q3KBlock* __restrict__ w, const
 
 // Q3_K generic MMVQ: QK=256, QI=16, VDR=1, eight blocks per iteration.
 template <bool SmallK>
-__launch_bounds__(WARPS* WARP, 1) __global__ void native_q3_k_mmvq_kernel(const Q3KBlock* __restrict__ w,
-                                                                          const BlockQ8_1* __restrict__ x,
-                                                                          float* __restrict__ y, int n_in, int n_out) {
+__launch_bounds__(WARPS* kWarpSize, 1) __global__ void
+native_q3_k_mmvq_kernel(const Q3KBlock* __restrict__ w, const BlockQ8_1* __restrict__ x, float* __restrict__ y,
+                        int n_in, int n_out) {
     constexpr int ROWS = SmallK ? WARPS : 1;
-    constexpr int BLOCKS_PER_ITER = WARPS * WARP / 16;
-    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    constexpr int BLOCKS_PER_ITER = WARPS * kWarpSize / 16;
+    const int tid = kWarpSize * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / 256;
     float tmp[ROWS] = {};
@@ -385,7 +384,7 @@ __launch_bounds__(WARPS* WARP, 1) __global__ void native_q3_k_mmvq_kernel(const 
             }
         }
     }
-    __shared__ float partial[WARPS - 1][ROWS][WARP];
+    __shared__ float partial[WARPS - 1][ROWS][kWarpSize];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
@@ -443,12 +442,12 @@ __device__ __forceinline__ float iq4_xs_q8_dot(const IQ4XSBlock* __restrict__ w,
 
 // IQ4_XS generic MMVQ: QK=256, QI=32, VDR=4,16 blocks per iteration.
 template <bool SmallK>
-__launch_bounds__(WARPS* WARP, 1) __global__ void
+__launch_bounds__(WARPS* kWarpSize, 1) __global__ void
 native_iq4_xs_mmvq_kernel(const IQ4XSBlock* __restrict__ w, const BlockQ8_1* __restrict__ x, float* __restrict__ y,
                           int n_in, int n_out) {
     constexpr int ROWS = SmallK ? WARPS : 1;
-    constexpr int BLOCKS_PER_ITER = 4 * WARPS * WARP / 32;
-    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    constexpr int BLOCKS_PER_ITER = 4 * WARPS * kWarpSize / 32;
+    const int tid = kWarpSize * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / 256;
     float tmp[ROWS] = {};
@@ -463,7 +462,7 @@ native_iq4_xs_mmvq_kernel(const IQ4XSBlock* __restrict__ w, const BlockQ8_1* __r
             }
         }
     }
-    __shared__ float partial[WARPS - 1][ROWS][WARP];
+    __shared__ float partial[WARPS - 1][ROWS][kWarpSize];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
@@ -534,12 +533,12 @@ __device__ __forceinline__ float q4_q8_dot(const Q4KBlock* __restrict__ bq4, con
 // The generic ncols=1 oracle uses 4 warps and 1 row (or 4 rows for small K),
 // eight weight blocks per K iteration, warp-ascending shared sum, then XOR tree.
 template <bool SmallK>
-__launch_bounds__(WARPS* WARP, 1) __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
-                                                                          const BlockQ8_1* __restrict__ x,
-                                                                          float* __restrict__ y, int n_in, int n_out) {
+__launch_bounds__(WARPS* kWarpSize, 1) __global__ void
+native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w, const BlockQ8_1* __restrict__ x, float* __restrict__ y,
+                        int n_in, int n_out) {
     constexpr int ROWS = SmallK ? WARPS : 1;
-    constexpr int BLOCKS_PER_ITER = VDR * WARPS * WARP / QI;
-    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    constexpr int BLOCKS_PER_ITER = VDR * WARPS * kWarpSize / QI;
+    const int tid = kWarpSize * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / QK;
     float tmp[ROWS] = {};
@@ -556,7 +555,7 @@ __launch_bounds__(WARPS* WARP, 1) __global__ void native_q4_k_mmvq_kernel(const 
             }
         }
     }
-    __shared__ float partial[WARPS - 1][ROWS][WARP];
+    __shared__ float partial[WARPS - 1][ROWS][kWarpSize];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
@@ -607,12 +606,12 @@ __device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w, const
 
 // Q6_K generic MMVQ: QK=256, QI=32, VDR=1, four blocks per iteration.
 template <bool SmallK>
-__launch_bounds__(WARPS* WARP, 1) __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
-                                                                          const BlockQ8_1* __restrict__ x,
-                                                                          float* __restrict__ y, int n_in, int n_out) {
+__launch_bounds__(WARPS* kWarpSize, 1) __global__ void
+native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w, const BlockQ8_1* __restrict__ x, float* __restrict__ y,
+                        int n_in, int n_out) {
     constexpr int ROWS = SmallK ? WARPS : 1;
-    constexpr int BLOCKS_PER_ITER = WARPS * WARP / 32;
-    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    constexpr int BLOCKS_PER_ITER = WARPS * kWarpSize / 32;
+    const int tid = kWarpSize * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / 256;
     float tmp[ROWS] = {};
@@ -627,7 +626,7 @@ __launch_bounds__(WARPS* WARP, 1) __global__ void native_q6_k_mmvq_kernel(const 
             }
         }
     }
-    __shared__ float partial[WARPS - 1][ROWS][WARP];
+    __shared__ float partial[WARPS - 1][ROWS][kWarpSize];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
@@ -718,12 +717,12 @@ __device__ __forceinline__ float small_q8_dot(const IQ4NLBlock* __restrict__ w, 
 // QI=4 for Q4_0/Q5_0/IQ4_NL and QI=8 for Q8_0. With VDR=2 this preserves
 // the pinned 64/32-block iteration and 2048/1024-element small-K thresholds.
 template <typename Weight, int Qi, bool SmallK>
-__launch_bounds__(WARPS* WARP, 1) __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
-                                                                           const BlockQ8_1* __restrict__ x,
-                                                                           float* __restrict__ y, int n_in, int n_out) {
+__launch_bounds__(WARPS* kWarpSize, 1) __global__ void
+native_small_mmvq_kernel(const Weight* __restrict__ w, const BlockQ8_1* __restrict__ x, float* __restrict__ y, int n_in,
+                         int n_out) {
     constexpr int ROWS = SmallK ? WARPS : 1;
-    constexpr int BLOCKS_PER_ITER = 2 * WARPS * WARP / Qi;
-    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    constexpr int BLOCKS_PER_ITER = 2 * WARPS * kWarpSize / Qi;
+    const int tid = kWarpSize * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / 32;
     float tmp[ROWS] = {};
@@ -737,7 +736,7 @@ __launch_bounds__(WARPS* WARP, 1) __global__ void native_small_mmvq_kernel(const
             }
         }
     }
-    __shared__ float partial[WARPS - 1][ROWS][WARP];
+    __shared__ float partial[WARPS - 1][ROWS][kWarpSize];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
@@ -770,7 +769,7 @@ constexpr int MAX_NCOLS = 8;
 // every column bitwise equal to it.
 struct Q5KTraits {
     using Block = Q5KBlock;
-    static constexpr int DIV = QK, T = QI / VDR, KBY = QK / Q8K, BPI = VDR * WARPS * WARP / QI;
+    static constexpr int DIV = QK, T = QI / VDR, KBY = QK / Q8K, BPI = VDR * WARPS * kWarpSize / QI;
     __device__ static int kqs(int tid) { return VDR * (tid % (QI / VDR)); }
     struct W {
         int vl[2], vh[2];
@@ -816,7 +815,7 @@ struct Q5KTraits {
 };
 struct Q4KTraits {
     using Block = Q4KBlock;
-    static constexpr int DIV = QK, T = QI / VDR, KBY = QK / Q8K, BPI = VDR * WARPS * WARP / QI;
+    static constexpr int DIV = QK, T = QI / VDR, KBY = QK / Q8K, BPI = VDR * WARPS * kWarpSize / QI;
     __device__ static int kqs(int tid) { return VDR * (tid % (QI / VDR)); }
     struct W {
         int v[2];
@@ -859,7 +858,7 @@ struct Q4KTraits {
 };
 struct Q20Traits {
     using Block = Q20Block;
-    static constexpr int DIV = 64, T = 2, KBY = 2, BPI = WARPS * WARP / 2;
+    static constexpr int DIV = 64, T = 2, KBY = 2, BPI = WARPS * kWarpSize / 2;
     __device__ static int kqs(int tid) { return tid % 2; }
     struct W {
         int qx[4], qy[4];
@@ -894,7 +893,7 @@ struct Q20Traits {
 };
 struct Q3KTraits {
     using Block = Q3KBlock;
-    static constexpr int DIV = 256, T = 16, KBY = 8, BPI = WARPS * WARP / 16;
+    static constexpr int DIV = 256, T = 16, KBY = 8, BPI = WARPS * kWarpSize / 16;
     __device__ static int kqs(int tid) { return tid % 16; }
     struct W {
         int vl, vh;
@@ -925,7 +924,7 @@ struct Q3KTraits {
 };
 struct Q6KTraits {
     using Block = Q6KBlock;
-    static constexpr int DIV = 256, T = 32, KBY = 8, BPI = WARPS * WARP / 32;
+    static constexpr int DIV = 256, T = 32, KBY = 8, BPI = WARPS * kWarpSize / 32;
     __device__ static int kqs(int tid) { return tid % 32; }
     struct W {
         int vl, vh;
@@ -957,7 +956,7 @@ struct Q6KTraits {
 };
 struct IQ4XSTraits {
     using Block = IQ4XSBlock;
-    static constexpr int DIV = 256, T = 8, KBY = 8, BPI = 4 * WARPS * WARP / 32;
+    static constexpr int DIV = 256, T = 8, KBY = 8, BPI = 4 * WARPS * kWarpSize / 32;
     __device__ static int kqs(int tid) { return 4 * (tid % 8); }
     struct W {
         int2 v[4];
@@ -990,7 +989,7 @@ struct IQ4XSTraits {
 // the unchanged small_q8_dot. Their per-column cost is small; the win above is for the K and IQ formats.
 template <typename Weight, int Qi> struct SmallTraits {
     using Block = Weight;
-    static constexpr int DIV = 32, T = Qi / 2, KBY = 1, BPI = 2 * WARPS * WARP / Qi;
+    static constexpr int DIV = 32, T = Qi / 2, KBY = 1, BPI = 2 * WARPS * kWarpSize / Qi;
     __device__ static int kqs(int tid) { return 2 * (tid % (Qi / 2)); }
     struct W {
         const Weight* w;
@@ -1011,11 +1010,11 @@ template <typename Weight, int Qi> struct SmallTraits {
 bool g_multi_exact = true;
 
 template <typename F, int NCOLS, int NW, int ROWS>
-__launch_bounds__(NW* WARP, 1) __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w,
-                                                                        const BlockQ8_1* __restrict__ x,
-                                                                        float* __restrict__ y, int n_in, int n_out) {
+__launch_bounds__(NW* kWarpSize, 1) __global__ void
+native_mmvq_multi_kernel(const typename F::Block* __restrict__ w, const BlockQ8_1* __restrict__ x,
+                         float* __restrict__ y, int n_in, int n_out) {
     constexpr int BPI = F::BPI * NW / WARPS;   // blocks per iteration scale with the warp count
-    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int tid = kWarpSize * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / F::DIV;
     const int x_stride = n_in / Q8K;   // Q8_1 blocks per activation column
@@ -1034,7 +1033,7 @@ __launch_bounds__(NW* WARP, 1) __global__ void native_mmvq_multi_kernel(const ty
             }
         }
     }
-    __shared__ float partial[NW - 1 > 0 ? NW - 1 : 1][NCOLS][ROWS][WARP];
+    __shared__ float partial[NW - 1 > 0 ? NW - 1 : 1][NCOLS][ROWS][kWarpSize];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int j = 0; j < NCOLS; ++j)
@@ -1062,10 +1061,10 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     if (!g_multi_exact) {
         constexpr int NW = NCOLS <= 4 ? 4 : 2;
         const unsigned blocks = unsigned((std::size_t(n_out) + 1) / 2);
-        native_mmvq_multi_kernel<F, NCOLS, NW, 2><<<blocks, dim3(WARP, NW), 0, s>>>(w, x, y, n_in, n_out);
+        native_mmvq_multi_kernel<F, NCOLS, NW, 2><<<blocks, dim3(kWarpSize, NW), 0, s>>>(w, x, y, n_in, n_out);
         return;
     }
-    const dim3 threads(WARP, WARPS);
+    const dim3 threads(kWarpSize, WARPS);
     if (n_in / F::DIV < F::BPI) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_mmvq_multi_kernel<F, NCOLS, WARPS, WARPS><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
@@ -1100,7 +1099,7 @@ struct MmvqJobTable {
     int end[kMmvqJobs];   // the first block past job j's rows
 };
 template <typename F, int NCOLS>
-__launch_bounds__(WARPS* WARP, 1) __global__ void native_mmvq_jobs_kernel(MmvqJobTable jt, int n_jobs, int n_in) {
+__launch_bounds__(WARPS* kWarpSize, 1) __global__ void native_mmvq_jobs_kernel(MmvqJobTable jt, int n_jobs, int n_in) {
     int job = 0;
 #pragma unroll
     for (int j = 0; j + 1 < kMmvqJobs; ++j) job += (j + 1 < n_jobs && int(blockIdx.x) >= jt.end[j]) ? 1 : 0;
@@ -1108,7 +1107,7 @@ __launch_bounds__(WARPS* WARP, 1) __global__ void native_mmvq_jobs_kernel(MmvqJo
     const int row = int(blockIdx.x) - first, n_out = jt.end[job] - first;
     const auto* w = static_cast<const typename F::Block*>(jt.w[job]);
     const BlockQ8_1* x = jt.x[job];
-    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int tid = kWarpSize * int(threadIdx.y) + int(threadIdx.x);
     const int blocks_per_row = n_in / F::DIV;
     const int x_stride = n_in / Q8K;
     float tmp[NCOLS] = {};
@@ -1119,7 +1118,7 @@ __launch_bounds__(WARPS* WARP, 1) __global__ void native_mmvq_jobs_kernel(MmvqJo
 #pragma unroll
         for (int j = 0; j < NCOLS; ++j) tmp[j] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
     }
-    __shared__ float partial[WARPS - 1][NCOLS][WARP];
+    __shared__ float partial[WARPS - 1][NCOLS][kWarpSize];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int j = 0; j < NCOLS; ++j) partial[threadIdx.y - 1][j][threadIdx.x] = tmp[j];
@@ -1324,7 +1323,7 @@ template <typename I, int NC, int R, class X>
 __device__ __forceinline__ void il_group(const typename I::F::Block* __restrict__ w, const X& x, float* __restrict__ y,
                                          int bpr, int n_out, int row0, int lane, int kqs, int nm) {
     using F = typename I::F;
-    constexpr int SUB = WARP / F::T;   // weight blocks a chunk covers
+    constexpr int SUB = kWarpSize / F::T;   // weight blocks a chunk covers
     float acc[4][R][NC];
 #pragma unroll
     for (int v = 0; v < 4; ++v)
@@ -1363,12 +1362,12 @@ __device__ __forceinline__ void il_group(const typename I::F::Block* __restrict_
 }
 
 template <typename I, int NC, int R>
-__launch_bounds__(4 * WARP) __global__ void
+__launch_bounds__(4 * kWarpSize) __global__ void
 native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w, const void* __restrict__ xq,
                       const float* __restrict__ xd, float* __restrict__ y, int n_in, int n_out) {
     using F = typename I::F;
-    constexpr int SUB = WARP / F::T;
-    const int lane = int(threadIdx.x) & (WARP - 1);
+    constexpr int SUB = kWarpSize / F::T;
+    const int lane = int(threadIdx.x) & (kWarpSize - 1);
     const auto x = q8_1_cols<NC, I::PM>(xq, xd, n_in / Q8K);
     const int bpr = n_in / F::DIV;
     const int kqs = F::kqs(lane);
@@ -1397,10 +1396,10 @@ template <class T> __device__ __forceinline__ T job_of(T const (&v)[kMmvqJobs], 
     return r;
 }
 template <typename I, int NC, int R>
-__launch_bounds__(4 * WARP) __global__ void native_mmvq_il_jobs_kernel(MmvqIlJobTable jt, int n_jobs, int n_in) {
+__launch_bounds__(4 * kWarpSize) __global__ void native_mmvq_il_jobs_kernel(MmvqIlJobTable jt, int n_jobs, int n_in) {
     using F = typename I::F;
-    constexpr int SUB = WARP / F::T;
-    const int lane = int(threadIdx.x) & (WARP - 1);
+    constexpr int SUB = kWarpSize / F::T;
+    const int lane = int(threadIdx.x) & (kWarpSize - 1);
     const int grp = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5);
     int job = 0;
 #pragma unroll
@@ -1420,7 +1419,7 @@ void launch_il(const void* weights, const void* x_q8_1, const void* x_il, float*
     const auto* w = static_cast<const typename I::F::Block*>(weights);
     const unsigned blocks = unsigned(((n_out + R - 1) / R + 3) / 4);
     if (ncols == 1) {
-        native_mmvq_il_kernel<I, 1, R><<<blocks, 4 * WARP, 0, s>>>(w, x_q8_1, nullptr, y, n_in, n_out);
+        native_mmvq_il_kernel<I, 1, R><<<blocks, 4 * kWarpSize, 0, s>>>(w, x_q8_1, nullptr, y, n_in, n_out);
         return;
     }
     const Q81IlParts parts = q8_1_il_parts(x_il, n_in, ncols);
@@ -1428,7 +1427,7 @@ void launch_il(const void* weights, const void* x_q8_1, const void* x_il, float*
     const float* xd = parts.d;
     switch (ncols) {
         // clang-format off
-#define LAMINA_IL_CASE(N) case N: native_mmvq_il_kernel<I, N, R><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); break;
+#define LAMINA_IL_CASE(N) case N: native_mmvq_il_kernel<I, N, R><<<blocks, 4 * kWarpSize, 0, s>>>(w, xq, xd, y, n_in, n_out); break;
         LAMINA_IL_CASE(2) LAMINA_IL_CASE(3) LAMINA_IL_CASE(4) LAMINA_IL_CASE(5) LAMINA_IL_CASE(6) LAMINA_IL_CASE(7)
         LAMINA_IL_CASE(8)
 #undef LAMINA_IL_CASE
@@ -1518,8 +1517,8 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int
     const auto* w = static_cast<const Weight*>(weights);
     const auto* x = static_cast<const BlockQ8_1*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
-    const dim3 threads(WARP, WARPS);
-    if (n_in / 32 < 2 * WARPS * WARP / Qi) {
+    const dim3 threads(kWarpSize, WARPS);
+    if (n_in / 32 < 2 * WARPS * kWarpSize / Qi) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_small_mmvq_kernel<Weight, Qi, true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
@@ -1594,8 +1593,8 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y, int n_i
     const auto* w = static_cast<const Q5KBlock*>(weights);
     const auto* x = static_cast<const BlockQ8_1*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
-    const dim3 threads(WARP, WARPS);
-    if (n_in / QK < VDR * WARPS * WARP / QI) {
+    const dim3 threads(kWarpSize, WARPS);
+    if (n_in / QK < VDR * WARPS * kWarpSize / QI) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_q5_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
@@ -1633,8 +1632,8 @@ void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y, int n_i
     const auto* w = static_cast<const Q20Block*>(weights);
     const auto* x = static_cast<const BlockQ8_1*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
-    const dim3 threads(WARP, WARPS);
-    if (n_in / 64 < WARPS * WARP / 2) {
+    const dim3 threads(kWarpSize, WARPS);
+    if (n_in / 64 < WARPS * kWarpSize / 2) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_q2_0_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
@@ -1658,8 +1657,8 @@ void native_q3_k_mmvq(const void* weights, const void* x_q8_1, float* y, int n_i
     const auto* w = static_cast<const Q3KBlock*>(weights);
     const auto* x = static_cast<const BlockQ8_1*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
-    const dim3 threads(WARP, WARPS);
-    if (n_in / 256 < WARPS * WARP / 16) {
+    const dim3 threads(kWarpSize, WARPS);
+    if (n_in / 256 < WARPS * kWarpSize / 16) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_q3_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
@@ -1684,8 +1683,8 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y, int n
     const auto* w = static_cast<const IQ4XSBlock*>(weights);
     const auto* x = static_cast<const BlockQ8_1*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
-    const dim3 threads(WARP, WARPS);
-    if (n_in / 256 < 4 * WARPS * WARP / 32) {
+    const dim3 threads(kWarpSize, WARPS);
+    if (n_in / 256 < 4 * WARPS * kWarpSize / 32) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_iq4_xs_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
@@ -1709,8 +1708,8 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y, int n_i
     const auto* w = static_cast<const Q4KBlock*>(weights);
     const auto* x = static_cast<const BlockQ8_1*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
-    const dim3 threads(WARP, WARPS);
-    if (n_in / 256 < WARPS * WARP / 16) {
+    const dim3 threads(kWarpSize, WARPS);
+    if (n_in / 256 < WARPS * kWarpSize / 16) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_q4_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
@@ -1734,8 +1733,8 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y, int n_i
     const auto* w = static_cast<const Q6KBlock*>(weights);
     const auto* x = static_cast<const BlockQ8_1*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
-    const dim3 threads(WARP, WARPS);
-    if (n_in / 256 < WARPS * WARP / 32) {
+    const dim3 threads(kWarpSize, WARPS);
+    if (n_in / 256 < WARPS * kWarpSize / 32) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_q6_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
@@ -1778,7 +1777,7 @@ bool native_mmvq_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_in, 
         jt.end[j] = rows += jobs[j].n_out;
     }
     const auto s = static_cast<cudaStream_t>(stream);
-    const dim3 threads(WARP, WARPS);
+    const dim3 threads(kWarpSize, WARPS);
     switch (ncols) {
         // clang-format off
 #define LAMINA_JOBS_CASE(N) case N: native_mmvq_jobs_kernel<F, N><<<unsigned(rows), threads, 0, s>>>(jt, n_jobs, n_in); break;
@@ -1814,7 +1813,7 @@ bool native_mmvq_il_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_i
     const unsigned blocks = unsigned((groups + 3) / 4);
     switch (ncols) {
         // clang-format off
-#define LAMINA_IL_JOBS_CASE(N) case N: native_mmvq_il_jobs_kernel<IlQ80, N, R><<<blocks, 4 * WARP, 0, s>>>(jt, n_jobs, n_in); break;
+#define LAMINA_IL_JOBS_CASE(N) case N: native_mmvq_il_jobs_kernel<IlQ80, N, R><<<blocks, 4 * kWarpSize, 0, s>>>(jt, n_jobs, n_in); break;
         LAMINA_IL_JOBS_CASE(2) LAMINA_IL_JOBS_CASE(3) LAMINA_IL_JOBS_CASE(4) LAMINA_IL_JOBS_CASE(5) LAMINA_IL_JOBS_CASE(6)
         LAMINA_IL_JOBS_CASE(7) LAMINA_IL_JOBS_CASE(8)
 #undef LAMINA_IL_JOBS_CASE

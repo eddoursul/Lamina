@@ -24,6 +24,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
+#include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/native_router.hpp"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -110,7 +111,7 @@ __device__ __forceinline__ void route_token(const float* __restrict__ logits, in
         }
         if (rank == lane) selected = best;
     }
-    selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
+    selected_sum = max(warp_sum(selected_sum), kF16MinNormal);
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < kTopK) {
         const float wv = selected * inverse_selected_sum;
@@ -340,7 +341,7 @@ __launch_bounds__(256, 1) __global__ void route_topk(const float* __restrict__ l
         }
         if (rank == lane) selected = best;
     }
-    selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
+    selected_sum = max(warp_sum(selected_sum), kF16MinNormal);
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < K) weights[lane] = selected * inverse_selected_sum;
 }

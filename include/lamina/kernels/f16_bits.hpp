@@ -22,6 +22,11 @@
 #include <cstdint>
 #include <cstring>
 
+namespace lamina::kernels {
+constexpr float kHalfMax = 65504.0f;        ///< the largest finite half
+constexpr float kF16MinNormal = 0x1p-14f;   ///< the smallest normal half (6.103515625e-5)
+}   // namespace lamina::kernels
+
 #if defined(__CUDACC__)
 #define LAMINA_HD __host__ __device__
 #else

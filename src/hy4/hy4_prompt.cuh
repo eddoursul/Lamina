@@ -8,6 +8,7 @@
 #pragma once
 
 #include "hy4_kernels.cuh"
+#include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/fa_tile32.cuh"
 #include "lamina/kernels/warp.cuh"
 
@@ -449,7 +450,7 @@ __global__ void k_head_bounds(int32_t* b, int G, int T) {
 /// n floats as halves, saturating at the half's range (a tier's sums crossing the links)
 __global__ void k_to_half(const float* __restrict__ x, __half* __restrict__ y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = __float2half_rn(fminf(fmaxf(x[i], -65504.f), 65504.f));
+    if (i < n) y[i] = __float2half_rn(fminf(fmaxf(x[i], -lamina::kernels::kHalfMax), lamina::kernels::kHalfMax));
 }
 /// y[i] += b[i], b halves
 __global__ void k_add_half(float* __restrict__ y, const __half* __restrict__ b, int64_t n) {

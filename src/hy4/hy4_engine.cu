@@ -4930,8 +4930,7 @@ struct Serve {
                 poisoned = false;
             }
             std::vector<lamina::core::ImgKey> keys;   // each picture's first cell, its key and its cells
-            for (const auto& pc : ir.pictures)
-                keys.push_back({pc.cell, pc.key ^ (0x9e3779b97f4a7c15ull * (uint64_t) (pc.n + 1))});
+            for (const auto& pc : ir.pictures) keys.push_back({pc.cell, lamina::core::picture_key(pc.key, pc.n)});
             const int64_t held = cache->begin(std::vector<int64_t>(ids.begin(), ids.end()), keys);
             reuse = (size_t) std::max<int64_t>(0, held);
             if (reuse == ids.size() && !E.logits_held) {   // (a whole prompt without its logits: read again)

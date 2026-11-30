@@ -20,17 +20,18 @@
 namespace lamina::kernels {
 namespace {
 
-constexpr int WARP = 32;
 constexpr int K = 2560;   // a row's weights
 static_assert(K == lamina::core::kCompiledGeometry.n_embd, "draft_proxy is compiled for core/geometry.hpp");
 constexpr int G = K / 32;        // its 32-weight groups (one q8_1 block each)
 constexpr int W4 = G / 2;        // its uint4 of codes, two groups each
 constexpr int SCORE_WARPS = 4;   // a tile's warps, a quarter of the row each
 constexpr int W4_WARP = W4 / SCORE_WARPS;
-constexpr int PER = 4;                                           // candidates a tile of 32 rows keeps
-constexpr float WINDOW = 8.0f;                                   // rescored: a copy score within this of the best one
-constexpr int RS_BLOCKS = 64, RS_T = 256, RS_W = RS_T / WARP;    // the rescoring: a warp a row, a fixed 64-block grid
-static_assert(W4 % SCORE_WARPS == 0 && RS_BLOCKS == 2 * WARP);   // the last block folds 2 * WARP = RS_BLOCKS shares
+constexpr int PER = 4;           // candidates a tile of 32 rows keeps
+constexpr float WINDOW = 8.0f;   // rescored: a copy score within this of the best one
+constexpr int RS_BLOCKS = 64, RS_T = 256, RS_W = RS_T / kWarpSize;    // the rescoring: a warp a row, a fixed 64-block
+                                                                      // grid
+static_assert(W4 % SCORE_WARPS == 0 && RS_BLOCKS == 2 * kWarpSize);   // the last block folds 2 * kWarpSize = RS_BLOCKS
+                                                                      // shares
 
 struct Q6KBlock {
     uint8_t ql[128];
@@ -134,13 +135,13 @@ __global__ void pack_kernel(const uint8_t* __restrict__ rows, int64_t n, uint4* 
 // One tile of 32 rows a block, four warps splitting the row, lane = row: the approximate scores; the tile's best PER
 // (score, row), its softmax partial (max, sum of exp(score - max)) and its max into `gmax`; with `scores`, every row's
 // score.
-__global__ void __launch_bounds__(SCORE_WARPS* WARP)
+__global__ void __launch_bounds__(SCORE_WARPS* kWarpSize)
 score_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc, const BlockQ8_1* __restrict__ x, int n_rows,
              float2* __restrict__ cand, float2* __restrict__ part, unsigned* __restrict__ gmax,
              float* __restrict__ scores) {
     __shared__ __align__(16) int xi[G * 8];
     __shared__ float xs[G], xdd[G];
-    __shared__ float red[SCORE_WARPS][WARP];
+    __shared__ float red[SCORE_WARPS][kWarpSize];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, tile = blockIdx.x;
     const size_t base = ((size_t) tile * W4 + warp * W4_WARP) * 32 + lane;
     uint4 w[W4_WARP];
@@ -150,7 +151,7 @@ score_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc, cons
         w[j] = __ldcs(wq + base + (size_t) j * 32);
         s[j] = __ldcs(sc + base + (size_t) j * 32);
     }
-    for (int i = tid; i < G * 8; i += SCORE_WARPS * WARP) xi[i] = reinterpret_cast<const int*>(x[i / 8].qs)[i % 8];
+    for (int i = tid; i < G * 8; i += SCORE_WARPS * kWarpSize) xi[i] = reinterpret_cast<const int*>(x[i / 8].qs)[i % 8];
     if (tid < G) {
         const int* q = reinterpret_cast<const int*>(x[tid].qs);
         int sum = 0;
@@ -358,7 +359,7 @@ rescore_kernel(const uint8_t* __restrict__ rows, const BlockQ8_1* __restrict__ x
     __syncthreads();
     if (!last || warp != 0) return;
     __threadfence();
-    const float4 qa = __ldcg(blk + lane), qb = __ldcg(blk + lane + WARP);
+    const float4 qa = __ldcg(blk + lane), qb = __ldcg(blk + lane + kWarpSize);
     float s = qa.x + qb.x, v = qa.y;
     int i0 = __float_as_int(qa.z);
     if (qb.y > v || (qb.y == v && __float_as_int(qb.z) < i0)) {
@@ -428,7 +429,8 @@ void draft_proxy_top1(int ggml_type, const void* proxy, const void* rows, const 
     unsigned* gmax = (unsigned*) (blk + RS_BLOCKS);
     const auto s = (cudaStream_t) stream;
     const auto* x = (const BlockQ8_1*) x_q8_1;
-    score_kernel<<<(unsigned) tiles, SCORE_WARPS * WARP, 0, s>>>(wq, sc, x, (int) n_rows, cand, part, gmax, nullptr);
+    score_kernel<<<(unsigned) tiles, SCORE_WARPS * kWarpSize, 0, s>>>(wq, sc, x, (int) n_rows, cand, part, gmax,
+                                                                      nullptr);
     if (ggml_type == GgmlType::Q6_K)
         rescore_kernel<14><<<RS_BLOCKS, RS_T, 0, s>>>((const uint8_t*) rows, x, (int) tiles, map, cand, part, blk, gmax,
                                                       gmax + 1, out_id, out_prob);

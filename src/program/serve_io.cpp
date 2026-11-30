@@ -1,4 +1,5 @@
 #include "lamina/program/serve_io.hpp"
+#include "lamina/core/hash.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -211,13 +212,9 @@ std::string read_vision_records(const std::string& path, int64_t n_embd, std::ve
 }
 
 uint64_t vision_image_key(const VisionImage& im, const uint64_t* key, const float* rows, int64_t n_embd) {
-    auto fnv1a = [](const void* data, size_t n, uint64_t h) {
-        const uint8_t* p = static_cast<const uint8_t*>(data);
-        for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
-        return h;
-    };
+    using core::fnv1a;
     const int64_t grid[3] = {im.n, im.nx, im.ny};
-    const uint64_t h = fnv1a(grid, sizeof grid, 1469598103934665603ull);
+    const uint64_t h = fnv1a(grid, sizeof grid);
     return key != nullptr ? fnv1a(key, sizeof(uint64_t), h)
                           : fnv1a(rows + im.off, (size_t) im.n * (size_t) n_embd * sizeof(float), h);
 }
@@ -378,7 +375,7 @@ std::string image_cells(const std::string& path, std::vector<int32_t>& ids, cons
     if (std::string ve = picture_cells(path, ids, pads, n_embd, keys, r); !ve.empty()) return ve;
     for (const ImageCells::Picture& pic : r.pictures)
         for (int64_t j = 0; j < pic.n; ++j) {
-            uint64_t h = pic.key + (uint64_t) j * 0x9E3779B97F4A7C15ull;   // splitmix64 of the key and the row
+            uint64_t h = pic.key + (uint64_t) j * core::kGolden64;   // splitmix64 of the key and the row
             h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
             h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
             ids[(size_t) (pic.cell + j)] = -1 - (int32_t) ((h ^ (h >> 31)) & 0x3fffffff);

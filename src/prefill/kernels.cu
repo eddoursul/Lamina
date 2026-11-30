@@ -2,7 +2,9 @@
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/cpu/expert.hpp"
+#include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/gdn_norm.cuh"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -53,7 +55,9 @@ __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x
 __device__ __forceinline__ uint16_t hf(float f) { return __half_as_ushort(__float2half_rn(f)); }
 // A SwiGLU product for an FP16 GEMM, saturated: a token with a massive activation would turn into inf there and NaN
 // after the down projection (decode's q8_1 has room to ~8e6). A NaN stays NaN; finite values round as before.
-__device__ __forceinline__ uint16_t hf_sat(float f) { return hf(isnan(f) ? f : fminf(fmaxf(f, -65504.0f), 65504.0f)); }
+__device__ __forceinline__ uint16_t hf_sat(float f) {
+    return hf(isnan(f) ? f : fminf(fmaxf(f, -lamina::kernels::kHalfMax), lamina::kernels::kHalfMax));
+}
 // block-wide sum for blockDim.x <= 1024, result broadcast
 __device__ __forceinline__ float block_sum(float v, float* sh) { return lamina::kernels::block_sum_wide(v, sh); }
 void check(const char* what) {
@@ -374,7 +378,7 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
         if (lane == 0) ids[t * TOPK + rank] = ex;
         if (rank == lane) selected = best;
     }
-    selected_sum = fmaxf(warp_sum(selected_sum), 6.103515625e-5f);
+    selected_sum = fmaxf(warp_sum(selected_sum), lamina::kernels::kF16MinNormal);
     if (lane < TOPK) wout[t * TOPK + lane] = selected / selected_sum;
 }
 // The CPU experts' blob (kernels/cpu/expert.hpp): gate/up codes [2 FF][ROW_GU B], down codes [H][ROW_D B], gate/up
@@ -987,9 +991,10 @@ void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate
     check("gdn_gates");
 }
 void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream) {
-    for (int64_t t0 = 0; t0 < T; t0 += 65535)
+    for (int64_t t0 = 0; t0 < T; t0 += lamina::kernels::kMaxGridYZ)
         lamina::kernels::gdn_conv_l2_multi(history, qkv, conv_w, h, C, 2 * HK, eps,
-                                           (int) std::min<int64_t>(65535, T - t0), stream, (int) t0);
+                                           (int) std::min<int64_t>(lamina::kernels::kMaxGridYZ, T - t0), stream,
+                                           (int) t0);
     gdn_conv_hist_kernel<<<C / 256, 256, 0, (cudaStream_t) stream>>>(history, qkv, T);
     check("gdn_conv");
 }
@@ -1011,8 +1016,8 @@ void gdn_scan(float* state, const float* h, const float* gate, const float* beta
 }
 void gdn_out_norm(float* y, const float* z, const float* gamma, float eps, uint16_t* y16, int64_t T, void* stream,
                   bool y32) {
-    for (int64_t t0 = 0; t0 < T; t0 += 65535) {
-        const int64_t n = std::min<int64_t>(65535, T - t0);
+    for (int64_t t0 = 0; t0 < T; t0 += lamina::kernels::kMaxGridYZ) {
+        const int64_t n = std::min<int64_t>(lamina::kernels::kMaxGridYZ, T - t0);
         const dim3 grid(HV, (unsigned) n);
         if (y32)
             gdn_norm_kernel<true><<<grid, S, 0, (cudaStream_t) stream>>>(y + t0 * HV * S, z + t0 * HV * S, gamma, eps,
@@ -1048,7 +1053,7 @@ void gather_rows16_f32(const uint16_t* x16, const int32_t* src, float* dst, int6
 }
 __global__ void sums_to_f16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = hf(fminf(fmaxf(x[i], -65504.0f), 65504.0f));
+    if (i < n) y[i] = hf(fminf(fmaxf(x[i], -lamina::kernels::kHalfMax), lamina::kernels::kHalfMax));
 }
 void sums_to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
     sums_to_f16_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(x, y, n);

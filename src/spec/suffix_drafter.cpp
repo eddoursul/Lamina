@@ -1,5 +1,6 @@
 // src/spec/suffix_drafter.cpp - see include/lamina/spec/suffix_drafter.hpp.
 #include "lamina/spec/suffix_drafter.hpp"
+#include "lamina/core/hash.hpp"
 
 #include <algorithm>
 
@@ -35,7 +36,7 @@ void SuffixDrafter::reset() {
 
 uint64_t SuffixDrafter::key_at(size_t end) const {
     const uint64_t a = (uint32_t) hist_[end - 2], b = (uint32_t) hist_[end - 1], c = (uint32_t) hist_[end];
-    return mix(a * 0x9E3779B97F4A7C15ull ^ mix(b + 0x632BE59BD9B4E019ull) ^ (c << 1)) | 1ull;   // never 0
+    return mix(a * core::kGolden64 ^ mix(b + 0x632BE59BD9B4E019ull) ^ (c << 1)) | 1ull;   // never 0
 }
 
 SuffixDrafter::Slot* SuffixDrafter::find_slot(uint64_t key, bool insert) {

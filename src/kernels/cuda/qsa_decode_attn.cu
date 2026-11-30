@@ -2,6 +2,7 @@
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/kv_q4.hpp"
 #include "lamina/kernels/kv_q8.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/qsa_decode_attn.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -1048,8 +1049,8 @@ void qsa_prefill_attn(const float* q, const QsaAttnPools& pools, const int32_t* 
     }
     const float scale = 1.0f / sqrtf((float) HD);
     cudaStream_t st = (cudaStream_t) stream;
-    for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
-        const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
+    for (int64_t q0 = 0; q0 < n_q; q0 += kMaxGridYZ) {
+        const int64_t nb = n_q - q0 < kMaxGridYZ ? n_q - q0 : kMaxGridYZ;
         const dim3 grid((unsigned) s.n_head_kv, (unsigned) nb);
         const size_t qo = (size_t) q0 * (size_t) s.n_head * HD;
         launch_kv<false>(kv, grid, st, q + qo, pools, ids + (size_t) q0 * (size_t) cap,
@@ -1068,7 +1069,7 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     if (n_q <= 0) return;
     const Kv kv = kv_of(pools);
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
-        !pools.page_table || n_q > 65535 || !kv_complete(pools, kv)) {
+        !pools.page_table || n_q > kMaxGridYZ || !kv_complete(pools, kv)) {
         std::fprintf(stderr, "qsa_decode_attn: unsupported geometry or missing buffers\n");
         std::exit(1);
     }

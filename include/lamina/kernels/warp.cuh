@@ -8,21 +8,24 @@
 
 namespace lamina::kernels {
 
+constexpr unsigned kFullMask = 0xffffffffu;   ///< every lane of a warp
+constexpr int kWarpSize = 32;
+
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(kFullMask, v, o);
     return v;
 }
 
 __device__ __forceinline__ int warp_sum(int v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(kFullMask, v, o);
     return v;
 }
 
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(kFullMask, v, o));
     return v;
 }
 
@@ -30,8 +33,8 @@ __device__ __forceinline__ float warp_max(float v) {
 __device__ __forceinline__ void warp_argmax(float& v, int& i) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, v, o);
-        const int oi = __shfl_xor_sync(0xffffffffu, i, o);
+        const float ov = __shfl_xor_sync(kFullMask, v, o);
+        const int oi = __shfl_xor_sync(kFullMask, i, o);
         if (ov > v || (ov == v && oi < i)) {
             v = ov;
             i = oi;

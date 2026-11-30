@@ -1,6 +1,7 @@
 // src/kernels/cuda/kv_q4.cu - see include/lamina/kernels/kv_q4.hpp.
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/kv_q4.hpp"
+#include "lamina/kernels/launch.hpp"
 
 #include "fwht.cuh"
 
@@ -89,8 +90,8 @@ void kv_append_q4_rows(uint8_t* k_q4, uint16_t* k_q4s, uint8_t* v_q4, uint16_t* 
     validate(s, "kv_append_q4_rows");
     const unsigned sides = (k_q4 != nullptr ? 1u : 0u) + (v_q4 != nullptr ? 1u : 0u);
     if (T < 1 || sides == 0) return;
-    for (int64_t t0 = 0; t0 < T; t0 += 65535) {
-        const int64_t n = T - t0 < 65535 ? T - t0 : 65535;
+    for (int64_t t0 = 0; t0 < T; t0 += kMaxGridYZ) {
+        const int64_t n = T - t0 < kMaxGridYZ ? T - t0 : kMaxGridYZ;
         const dim3 grid((unsigned) n, (unsigned) s.n_head_kv, sides);
         kv_append_q4_kernel<false><<<grid, 32, 0, (cudaStream_t) stream>>>(
             k_q4, k_q4s, v_q4, v_q4s, page_table, nullptr, 0, pos0 + t0, K + t0 * ld, V + t0 * ld, ld,

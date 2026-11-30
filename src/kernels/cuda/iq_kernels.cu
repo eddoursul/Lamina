@@ -11,6 +11,7 @@
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/k_scales.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/q8_1_il16.hpp"
 #include "q8_1_il.cuh"
@@ -1352,7 +1353,7 @@ void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream)
 void iq_dequant_experts_f16(int gu_type, int d_type, const uint8_t* const* blobs, int n, size_t up_off, size_t down_off,
                             int64_t n_ff, int64_t n_embd, uint16_t* gu, uint16_t* dn, void* stream) {
     if (n <= 0) return;
-    if (n_embd % 256 != 0 || (n_embd * n_ff) % 256 != 0 || !is_iq(gu_type) || !is_iq(d_type) || n > 65535) {
+    if (n_embd % 256 != 0 || (n_embd * n_ff) % 256 != 0 || !is_iq(gu_type) || !is_iq(d_type) || n > kMaxGridYZ) {
         std::fprintf(stderr, "iq_dequant_experts_f16: bad arguments\n");
         std::exit(1);
     }

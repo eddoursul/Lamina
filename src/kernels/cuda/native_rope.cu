@@ -22,6 +22,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/native_rope.hpp"
 #include <cuda_runtime.h>
@@ -110,7 +111,7 @@ void native_rope_apply(const float* x, float* out, int rows, int head_dim, int n
 }
 void native_rope_apply_tokens(const float* x, float* out, int rows, int head_dim, int n_rot, const RopeScaling& scaling,
                               const int* positions, int heads, int pos_stride, void* stream) {
-    if (!x || !out || !positions || !stream || rows < 1 || rows > 65535 || heads < 1 || pos_stride < heads ||
+    if (!x || !out || !positions || !stream || rows < 1 || rows > kMaxGridYZ || heads < 1 || pos_stride < heads ||
         (head_dim != 128 && head_dim != 256) || n_rot != 64 || rope_scaling_invalid(scaling) != nullptr ||
         reinterpret_cast<uintptr_t>(x) % 4 || reinterpret_cast<uintptr_t>(out) % 4 ||
         reinterpret_cast<uintptr_t>(positions) % 4) {

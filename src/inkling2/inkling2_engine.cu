@@ -8507,11 +8507,7 @@ int run_engine(int argc, char** argv, bool check_only) {
         }
         if (m.sat_reserve > 0) lo.sat_reserve = m.sat_reserve;
     }
-    // The drafter's reach over the context: a conversation of 86K tokens keeps 3.54 tokens a block's window with
-    // 131,072 cells where 32,768 keep 3.20 (4.5 KiB a cell: 590 MiB against 148); with experts in RAM the VRAM is
-    // theirs, and a context set lower needs no more than itself.
-    int64_t reach = dspark_reach >= 0 ? dspark_reach : m.in_ram ? 32768 : 131072;
-    if (dspark_reach < 0 && max_ctx > 0) reach = std::min<int64_t>(reach, max_ctx);
+    const int64_t reach = lamina::inkling2::drafter_reach(dspark_reach, m.in_ram, max_ctx);
     Spark spark;
     if (!dspark.empty() && drafts != 0) {
         // The drafter is VRAM the cells do not get (its file, its rings at that reach, ~0.16 GiB of its head's tables

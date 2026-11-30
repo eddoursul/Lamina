@@ -1,5 +1,6 @@
 // src/ngram/ple_reader.cpp - see include/lamina/ngram/ple_reader.hpp.
 #include "lamina/ngram/ple_reader.hpp"
+#include "lamina/core/hash.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -49,7 +50,7 @@ struct RowCache {
         used = 0;
     }
     static uint64_t mix(uint32_t r) {
-        uint64_t x = r * 0x9E3779B97F4A7C15ull;
+        uint64_t x = r * core::kGolden64;
         return x ^ (x >> 29);
     }
     const uint8_t* find(uint32_t row) const {
@@ -119,7 +120,7 @@ struct PleReader::Impl {
     double keep_window_us = 0;
     double last_issue_us = 0;   // the last `issue`
     double last_read_us = 0;    // the last read that went out, rows or keep-alive
-    uint64_t rng = 0x9E3779B97F4A7C15ull;
+    uint64_t rng = core::kGolden64;
 
     bool threaded = false;
     bool stop = false;
@@ -380,7 +381,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->error.clear();
     impl_->keep_us = 0;
     impl_->last_issue_us = impl_->last_read_us = 0;
-    impl_->rng = 0x9E3779B97F4A7C15ull ^ (uint64_t) now_us();
+    impl_->rng = core::kGolden64 ^ (uint64_t) now_us();
     if (impl_->rng == 0) impl_->rng = 1;
     reset_stats();
     impl_->stop = false;

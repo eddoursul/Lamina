@@ -1,4 +1,5 @@
 // src/kernels/cuda/qsa_select.cu - see include/lamina/kernels/qsa_select.hpp.
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/qsa_select.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -16,7 +17,6 @@ namespace lamina::kernels {
 namespace {
 
 constexpr int IDX_DIM = 128, IDX_HEADS = 4, R = 4;
-constexpr unsigned FULL = 0xffffffffu;
 constexpr int SCORE_WARPS = 8;
 constexpr int SCORE_KB = 2;                              // key blocks per 8-lane group
 constexpr int SCORE_TILE = SCORE_WARPS * 4 * SCORE_KB;   // key blocks per thread block and round
@@ -69,9 +69,9 @@ __device__ __forceinline__ void group_scores(const float4 (&k)[SCORE_KB][4], con
                 d[i] = dot4(k4, q4[i]);
             }
             float c = (d[0] + d[2]) + (d[1] + d[3]);
-            c += __shfl_xor_sync(FULL, c, 4);
-            c += __shfl_xor_sync(FULL, c, 2);
-            c += __shfl_xor_sync(FULL, c, 1);
+            c += __shfl_xor_sync(kFullMask, c, 4);
+            c += __shfl_xor_sync(kFullMask, c, 2);
+            c += __shfl_xor_sync(kFullMask, c, 1);
             score[kb] += c > 0.0f ? c : 0.0f;
         }
     }
@@ -119,7 +119,7 @@ block_scores_kernel(const float* __restrict__ pooled, const float* __restrict__ 
                 const float* q = qs + qq * IDX_HEADS * IDX_DIM;
                 float score[SCORE_KB];
                 // warp-uniform branches: every lane of the warp runs the group shuffles
-                if (__any_sync(FULL, tail_kb >= 0)) group_scores<true>(k, dead, tail_kb, q, j, score);
+                if (__any_sync(kFullMask, tail_kb >= 0)) group_scores<true>(k, dead, tail_kb, q, j, score);
                 else group_scores<false>(k, dead, -1, q, j, score);
                 if (j == 0) {
                     float* o = out + (int64_t) (q0 + qq) * max_blocks;
@@ -208,17 +208,17 @@ block_scores_reg_kernel(const float* __restrict__ pooled, const float* __restric
                     for (int i = 0; i < V / 2; ++i) {
                         if (i < half) {
                             const float send = hi ? v[i] : v[i + half], keep = hi ? v[i + half] : v[i];
-                            v[i] = keep + __shfl_xor_sync(FULL, send, o);
+                            v[i] = keep + __shfl_xor_sync(kFullMask, send, o);
                         }
                     }
                     cnt = half;
                 } else {
-                    v[0] += __shfl_xor_sync(FULL, v[0], o);
+                    v[0] += __shfl_xor_sync(kFullMask, v[0], o);
                 }
             }
-            const float d1 = __shfl_sync(FULL, v[0], (lane + (1 << SH)) & 31);
-            const float d2 = __shfl_sync(FULL, v[0], (lane + (2 << SH)) & 31);
-            const float d3 = __shfl_sync(FULL, v[0], (lane + (3 << SH)) & 31);
+            const float d1 = __shfl_sync(kFullMask, v[0], (lane + (1 << SH)) & 31);
+            const float d2 = __shfl_sync(kFullMask, v[0], (lane + (2 << SH)) & 31);
+            const float d3 = __shfl_sync(kFullMask, v[0], (lane + (3 << SH)) & 31);
             if (writer && b <= w_last) {
                 const float d[IDX_HEADS] = {v[0], d1, d2, d3};
                 float score = 0.0f;
@@ -262,7 +262,7 @@ batch_scores_kernel(const float* __restrict__ pooled, const float* __restrict__ 
             const int n_bid = steps[(int64_t) i * kStepCount + kStepNBid];
             top = max(top, (int64_t) n_bid < max_blocks - 1 ? n_bid : (int) (max_blocks - 1));
         }
-        top = __reduce_max_sync(FULL, top);
+        top = __reduce_max_sync(kFullMask, top);
         if (t == 0) s_top = -1;
         __syncthreads();
         if (lane == 0) atomicMax(&s_top, top);
@@ -383,7 +383,7 @@ batch_scores_kernel(const float* __restrict__ pooled, const float* __restrict__ 
                         float d = dot4(
                             k4, *reinterpret_cast<const float4*>(q_idx + (int64_t) qi * QD + h * IDX_DIM + 4 * lane));
 #pragma unroll
-                        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(FULL, d, o);
+                        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(kFullMask, d, o);
                         score += d > 0.0f ? d : 0.0f;
                     }
                     if (lane == 0) out[(int64_t) qi * max_blocks + n_bid[a]] = n_kv[a] % R != 0 ? score + 1e9f : score;
@@ -401,7 +401,7 @@ __device__ __forceinline__ void block_exclusive2(int a, int b, int& ea, int& eb,
     int ia = a, ib = b;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const int ya = __shfl_up_sync(FULL, ia, o), yb = __shfl_up_sync(FULL, ib, o);
+        const int ya = __shfl_up_sync(kFullMask, ia, o), yb = __shfl_up_sync(kFullMask, ib, o);
         if (lane >= o) {
             ia += ya;
             ib += yb;
@@ -417,7 +417,7 @@ __device__ __forceinline__ void block_exclusive2(int a, int b, int& ea, int& eb,
         int xa = wa, xb = wb;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-            const int ya = __shfl_up_sync(FULL, xa, o), yb = __shfl_up_sync(FULL, xb, o);
+            const int ya = __shfl_up_sync(kFullMask, xa, o), yb = __shfl_up_sync(kFullMask, xb, o);
             if (lane >= o) {
                 xa += ya;
                 xb += yb;
@@ -522,7 +522,7 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
             int incl = s;
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
-                const int y = __shfl_up_sync(FULL, incl, o);
+                const int y = __shfl_up_sync(kFullMask, incl, o);
                 if (lane >= o) incl += y;
             }
             int run = incl - s, below = 0;
@@ -558,7 +558,8 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
     for (int i = 0; i < TOPK_ROWS; ++i) {
         if (i >= nrows) break;
         const bool in = (int64_t) i * TOPK_T + t < n_bid;
-        const unsigned mg = __ballot_sync(FULL, in && key[i] > thr), me = __ballot_sync(FULL, in && key[i] == thr);
+        const unsigned mg = __ballot_sync(kFullMask, in && key[i] > thr),
+                       me = __ballot_sync(kFullMask, in && key[i] == thr);
         if (lane == 0) {
             tab_gt[i * 32 + warp] = R * __popc(mg);
             tab_eq[i * 32 + warp] = R * __popc(me);
@@ -567,7 +568,7 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
     for (int i = TOPK_ROWS; i < nrows; ++i) {
         const bool in = (int64_t) i * TOPK_T + t < n_bid;
         const uint32_t k = in ? row_key(i) : 0u;
-        const unsigned mg = __ballot_sync(FULL, in && k > thr), me = __ballot_sync(FULL, in && k == thr);
+        const unsigned mg = __ballot_sync(kFullMask, in && k > thr), me = __ballot_sync(kFullMask, in && k == thr);
         if (lane == 0) {
             tab_gt[i * 32 + warp] = R * __popc(mg);
             tab_eq[i * 32 + warp] = R * __popc(me);
@@ -599,7 +600,7 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
     const unsigned lt = (1u << lane) - 1u;
     auto emit = [&](int i, uint32_t k, bool in) {
         const bool g = in && k > thr, q = in && k == thr;
-        const unsigned mg = __ballot_sync(FULL, g), me = __ballot_sync(FULL, q);
+        const unsigned mg = __ballot_sync(kFullMask, g), me = __ballot_sync(kFullMask, q);
         if (!g && !q) return;
         const int gb = tab_gt[i * 32 + warp] + R * __popc(mg & lt);
         const int eb = tab_eq[i * 32 + warp] + R * __popc(me & lt);
@@ -750,7 +751,7 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
             int incl = sum;
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
-                const int y = __shfl_up_sync(FULL, incl, o);
+                const int y = __shfl_up_sync(kFullMask, incl, o);
                 if (lane >= o) incl += y;
             }
             int run = incl - sum, below = 0;
@@ -849,7 +850,7 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
             if (r == i) k = key[r];
         if (i >= MT_ROWS && in) k = order_key(sc[b]);
         const bool g = in && k > thr, e = in && k == thr;
-        const unsigned mg = __ballot_sync(FULL, g), me = __ballot_sync(FULL, e);
+        const unsigned mg = __ballot_sync(kFullMask, g), me = __ballot_sync(kFullMask, e);
         if (lane == 0) {
             s_g[warp] = R * __popc(mg);
             s_e[warp] = R * __popc(me);
@@ -891,7 +892,7 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t grid_blocks) {
     if (nq <= 0) return;
-    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 || grid_blocks < 1) {
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > kMaxGridYZ || grid_blocks < 1) {
         std::fprintf(stderr, "qsa_block_scores: unsupported indexer geometry\n");
         std::exit(1);
     }

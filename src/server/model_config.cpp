@@ -646,8 +646,7 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
                     std::error_code ec;
                     const auto size = std::filesystem::file_size(u8_path(ds), ec);
                     if (ec) return 0.0;
-                    int64_t reach = reach_set >= 0 ? reach_set : in_ram ? 32768 : 131072;
-                    if (reach_set < 0 && ctx_set > 0) reach = std::min(reach, ctx_set);
+                    const int64_t reach = inkling2::drafter_reach(reach_set, in_ram, ctx_set);
                     uint64_t rings = 0;
                     try {
                         rings = inkling2::drafter_file_rings_bytes(ds, reach, q8);

@@ -5,6 +5,7 @@
 #include "hit_plan.cuh"
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/gdn_norm.cuh"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -598,7 +599,7 @@ void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_str
 
 void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
                        int qk_heads, float eps, int n_tok, void* stream, int t_begin, bool commit) {
-    if (!history || !qkv || !conv_w || !h || channels % S != 0 || n_tok < 1 || n_tok > 65535 ||
+    if (!history || !qkv || !conv_w || !h || channels % S != 0 || n_tok < 1 || n_tok > kMaxGridYZ ||
         (commit && (n_tok != 1 || t_begin != 0))) {
         std::fprintf(stderr, "gdn_conv_l2_multi: invalid arguments\n");
         std::exit(1);
