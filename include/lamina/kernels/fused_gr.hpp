@@ -29,10 +29,13 @@
 
 namespace lamina::kernels {
 
+// Its padding is explicit fields, zero from the defaults: a captured graph's argument holds no byte the host's stack
+// left there (the static_assert below holds it to that).
 struct FusedGrArgs {
-    const float* R = nullptr;             ///< (hc, n_embd); `up` updates it in place when apply
-    float* R_out = nullptr;               ///< == R for the in-place update
-    bool apply = false;                   ///< fold the previous half's gr_write
+    const float* R = nullptr;   ///< (hc, n_embd); `up` updates it in place when apply
+    float* R_out = nullptr;     ///< == R for the in-place update
+    bool apply = false;         ///< fold the previous half's gr_write
+    uint8_t apply_pad[7] = {};
     const float* bo_prev = nullptr;       ///< that half's block output, n_embd
     const float* inj_prev = nullptr;      ///< that half's injection, hc
     const float* w_norm = nullptr;        ///< (hc * n_embd) f32
@@ -44,6 +47,7 @@ struct FusedGrArgs {
     const int8_t* q_up = nullptr;         ///< w_up in 8 bits [hc*n_embd][hc_lr], or null (w_up)
     const uint16_t* s_up = nullptr;       ///< its f16 scales [hc*n_embd][hc_lr/32]
     float eps = (float) lamina::core::kCompiledGeometry.rms_eps;
+    uint32_t eps_pad = 0;
     float* lo = nullptr;                ///< workspace, hc_lr floats
     float* rs = nullptr;                ///< workspace, hc floats
     float* inject_out = nullptr;        ///< hc floats (when w_inject)
@@ -53,6 +57,8 @@ struct FusedGrArgs {
     const float* est_gates = nullptr;   ///< (hc, n_embd): the gates for its estimate
     float* est = nullptr;               ///< n_embd: the estimate
 };
+static_assert(sizeof(FusedGrArgs) == 20 * sizeof(void*) + sizeof(bool) + 7 + sizeof(float) + sizeof(uint32_t),
+              "FusedGrArgs: a field the compiler pads after (make its padding a field)");
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
 
