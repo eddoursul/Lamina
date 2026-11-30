@@ -30,7 +30,7 @@ namespace {
 //
 // `decode_tbl` below reads a SHARED copy instead: 16 bytes loaded once per block, then an index into shared
 // memory that costs at most a four-way bank conflict.  The `__constant__` array stays as the source of it.
-__constant__ signed char kIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+__constant__ signed char kIq4Nl[16] = LAMINA_IQ4NL_VALUES;
 
 template <int CODE_BITS> __device__ __forceinline__ float decode(int code, int bias, int codebook) {
     if (codebook == (int) Codebook::Iq4Nl) return (float) kIq4Nl[code & 0x0F];

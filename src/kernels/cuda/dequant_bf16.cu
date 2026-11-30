@@ -36,7 +36,7 @@ struct H16 {
 __device__ __forceinline__ void put(H16* o, int i, float v) { o[i].v = __half_as_ushort(__float2half_rn(v)); }
 __device__ __forceinline__ void put(float* o, int i, float v) { o[i] = v; }
 
-__constant__ int8_t kv_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+__constant__ int8_t kv_iq4nl[16] = LAMINA_IQ4NL_VALUES;
 
 // One 32-element group `g` (row-major over the whole slice); `out` points at that group's 32 outputs.
 template <int TYPE, typename T>

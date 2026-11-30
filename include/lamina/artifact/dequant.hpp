@@ -24,6 +24,7 @@
 #include <vector>
 
 #define LAMINA_GGUF_MAIN_DISABLED 1
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/f16_bits.hpp"
@@ -95,11 +96,9 @@ inline void dequantize_q5_1(const uint8_t* block, float* out) {
         out[j + 16] = (float) x1 * d + m;
     }
 }
-// ---- IQ4_NL: 32 elements from an 18-byte block. Non-linear 4-bit codebook, NOT a linear grid, so
-// the table must be exact. Copied verbatim from ggml-common.h `kvalues_iq4nl` at 3cf03257:
-//     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+// ---- IQ4_NL: 32 elements from an 18-byte block through its non-linear 4-bit codebook (LAMINA_IQ4NL_VALUES).
 // Layout matches dequantize_row_iq4_nl (ggml-quants.c): low nibble is element j, high nibble j+16.
-static const int8_t kvalues_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+static const int8_t kvalues_iq4nl[16] = LAMINA_IQ4NL_VALUES;
 
 inline void dequantize_iq4_nl(const uint8_t* block, float* out) {
     const float d = fp16_to_fp32(read_u16(block));

@@ -239,8 +239,7 @@ template <bool Q5> struct QK {
 // d (half), scales_h (u16), scales_l[4], qs[128]: sub-block ib of 32 (q8_1 block 8b + ib), values 32ib + l from
 // qs[16ib + l % 16], the low nibble below 16 and the high one above, through the IQ4 codebook; its 6-bit scale - 32.
 // A stage holds 2 blocks; unit u: block u >> 1's sub-blocks 4(u & 1) .. + 3.
-__device__ __align__(4) int8_t mma_iq4_values[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
-                                                     1,    13,   25,  38,  53,  69,  89,  113};
+__device__ __align__(4) int8_t mma_iq4_values[16] = LAMINA_IQ4NL_VALUES;
 __device__ __forceinline__ int2 iq4_lookup(int q4, const uint32_t (&tb)[4]) {   // the low nibbles', the high ones'
     uint32_t tmp[2];
     const uint32_t sel = 0x32103210 | ((q4 & 0x88888888) >> 1);

@@ -402,8 +402,7 @@ native_q3_k_mmvq_kernel(const Q3KBlock* __restrict__ w, const BlockQ8_1* __restr
 
 // The pinned nonlinear IQ4 codebook and its CUDA two-stage byte lookup. The
 // explicit alignment satisfies the four 32-bit table loads; values are unchanged.
-__device__ __align__(4) int8_t iq4nl_values[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
-                                                   1,    13,   25,  38,  53,  69,  89,  113};
+__device__ __align__(4) int8_t iq4nl_values[16] = LAMINA_IQ4NL_VALUES;
 
 __device__ __forceinline__ int2 iq4_table_lookup(int q4) {
     const uint32_t* table32 = reinterpret_cast<const uint32_t*>(iq4nl_values);

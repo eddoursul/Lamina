@@ -1,15 +1,15 @@
 // include/lamina/artifact/ggml_type.hpp - ggml's tensor type ids as a GGUF file stores them, their names and block
-// sizes: dependency-free, for the loaders and the kernels alike.
+// sizes, IQ4_NL's codebook: dependency-free, for the loaders and the kernels alike.
 #pragma once
 
 #include <cstdint>
 
+/// IQ4_NL's codebook (ggml-common.h's kvalues_iq4nl: non-linear, so exact) as a brace initializer, for the
+/// tables that keep it in their own memory space
+#define LAMINA_IQ4NL_VALUES {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113}
+
 namespace lamina {
 
-// ggml.h's enum ggml_type (model_check.cpp static_asserts the ids it shares) and the ids of the forks this engine
-// reads: Q2_0 (42) is PrismML's ternary 2-bit encoding, F8_E4M3 (43) one byte a value with no scale, 143-149
-// Agention's APR trellis types (the engine's kernels take TQP5-TQP7, Gyro-L's).  Unscoped in a struct: the names
-// are scoped, the values compare and switch as the int literals they name.
 // The q8 blocks' sizes: q8_0 and q8_1 (32 int8 values with an fp16 scale; q8_1 also their sum) and q8_K (256 int8
 // values, a float scale and 16 sums of 16), as the activations, the q8_0 weights and the K/V cells hold them
 inline constexpr int kQ8Values = 32;     // QK8_0, QK8_1
@@ -18,6 +18,10 @@ inline constexpr int kQ8_1Bytes = 36;    // block_q8_1
 inline constexpr int kQ8KValues = 256;   // QK_K
 inline constexpr int kQ8KBytes = 292;    // block_q8_K
 
+// ggml.h's enum ggml_type (model_check.cpp static_asserts the ids it shares) and the ids of the forks this engine
+// reads: Q2_0 (42) is PrismML's ternary 2-bit encoding, F8_E4M3 (43) one byte a value with no scale, 143-149
+// Agention's APR trellis types (the engine's kernels take TQP5-TQP7, Gyro-L's).  Unscoped in a struct: the names
+// are scoped, the values compare and switch as the int literals they name.
 struct GgmlType {
     enum : int {
         F32 = 0,
