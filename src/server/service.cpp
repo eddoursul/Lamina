@@ -414,12 +414,12 @@ json request_timings(int64_t prompt_tokens, int64_t generated, const DoneFigures
               {"prompt_ms", py_round(prompt_ms, 1)},
               {"prompt_per_token_ms", prompt_n ? json(py_round(prompt_ms / (double) prompt_n, 3)) : json(nullptr)},
               {"prompt_per_second",
-               prompt_n && prompt_ms > 0 ? json(py_round((double) prompt_n / (prompt_ms / 1000), 1)) : json(nullptr)},
+               prompt_n && prompt_ms > 0 ? json(py_round(per_second((double) prompt_n, prompt_ms), 1)) : json(nullptr)},
               {"predicted_n", generated},
               {"predicted_ms", py_round(decode_ms, 1)},
               {"predicted_per_token_ms", decoded ? json(py_round(decode_ms / (double) decoded, 3)) : json(nullptr)},
               {"predicted_per_second",
-               decoded && decode_ms > 0 ? json(py_round((double) decoded / (decode_ms / 1000), 1)) : json(nullptr)}};
+               decoded && decode_ms > 0 ? json(py_round(per_second((double) decoded, decode_ms), 1)) : json(nullptr)}};
     if (last.drafts_offered) {
         t["draft_n"] = *last.drafts_offered;
         t["draft_n_accepted"] = opt(last.drafts_accepted);
@@ -498,7 +498,7 @@ json history_row(const RequestOutcome& o, const DoneFigures& last) {
               {"prompt_ms", opt(last.prompt_ms)},
               {"decode_ms", opt(last.decode_ms)},
               {"decode_tok_s", o.output_tokens && last.generated.value_or(0) && last.decode_ms.value_or(0.0) > 0
-                                   ? json(py_round((double) *last.generated / (*last.decode_ms / 1000), 1))
+                                   ? json(py_round(per_second((double) *last.generated, *last.decode_ms), 1))
                                    : json(nullptr)},
               {"hit_rate", hit_rate_of(last)},
               {"pcie_share", pcie_share_of(last)},

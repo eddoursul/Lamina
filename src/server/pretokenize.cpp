@@ -8,8 +8,6 @@
 namespace lamina {
 namespace {
 
-constexpr uint32_t kReplacement = 0xFFFD;
-
 /// the code point at s[i] and its length, as llama.cpp's decoder reads it: a byte that starts no well-formed sequence
 /// is U+FFFD of one byte
 uint32_t decode_at(std::string_view s, size_t i, size_t& n) {
@@ -31,13 +29,13 @@ uint32_t decode_at(std::string_view s, size_t i, size_t& n) {
         c = b & 0x07;
         least = 0x10000;
     } else {
-        return kReplacement;   // a continuation byte, or 0xF8-0xFF
+        return kReplacementChar;   // a continuation byte, or 0xF8-0xFF
     }
     for (size_t k = 1; k < len; ++k) {
-        if (i + k >= s.size() || ((unsigned char) s[i + k] & 0xC0) != 0x80) return kReplacement;
+        if (i + k >= s.size() || ((unsigned char) s[i + k] & 0xC0) != 0x80) return kReplacementChar;
         c = (c << 6) | ((unsigned char) s[i + k] & 0x3Fu);
     }
-    if (c < least || c > 0x10FFFF) return kReplacement;
+    if (c < least || c > 0x10FFFF) return kReplacementChar;
     n = len;
     return c;
 }
@@ -328,11 +326,11 @@ std::vector<std::string_view> pretokenize(PreTokenizer kind, std::string_view te
 
 std::optional<std::string> replace_invalid_utf8(std::string_view text) {
     size_t i = 0, n = 1;
-    while (i < text.size() && !(decode_at(text, i, n) == kReplacement && n == 1)) i += n;
+    while (i < text.size() && !(decode_at(text, i, n) == kReplacementChar && n == 1)) i += n;
     if (i == text.size()) return std::nullopt;
     std::string out(text.substr(0, i));
     for (; i < text.size(); i += n) {
-        if (decode_at(text, i, n) == kReplacement && n == 1) out += "\xEF\xBF\xBD";
+        if (decode_at(text, i, n) == kReplacementChar && n == 1) out += kReplacementUtf8;
         else out.append(text.substr(i, n));
     }
     return out;

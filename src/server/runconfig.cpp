@@ -116,7 +116,7 @@ bool num_eq(const json& a, const json& b) {
         const double d = a.is_number_float() ? a.get<double>() : b.get<double>();
         const json& i = a.is_number_float() ? b : a;
         if (!std::isfinite(d) || d != std::trunc(d)) return false;
-        if (i.is_number_unsigned()) return d >= 0 && d < 18446744073709551616.0 && (uint64_t) d == i.get<uint64_t>();
+        if (i.is_number_unsigned()) return d >= 0 && d < kTwoPow64 && (uint64_t) d == i.get<uint64_t>();
         int64_t x;
         as_i64(i, x);
         return d >= -kTwoPow63 && d < kTwoPow63 && (int64_t) d == x;
@@ -438,7 +438,7 @@ json list_of(const json& x) {
 /// int(d) of a whole float: beyond 64 bits it stays a float, as json.hpp holds such an integer
 json whole_value(double d) {
     if (d >= -kTwoPow63 && d < kTwoPow63) return (int64_t) d;
-    if (d >= 0 && d < 18446744073709551616.0) return (uint64_t) d;
+    if (d >= 0 && d < kTwoPow64) return (uint64_t) d;
     return d;
 }
 

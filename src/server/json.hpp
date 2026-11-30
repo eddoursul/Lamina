@@ -14,6 +14,13 @@ namespace lamina {
 
 /// 2^63: a double from here on is past int64_t (Python's int() of it is a big integer)
 inline constexpr double kTwoPow63 = 9223372036854775808.0;
+inline constexpr double kTwoPow64 = 18446744073709551616.0;
+/// a finite float as an int64 (Python's int(), cut toward zero), saturated at the int64 bounds
+inline int64_t clamp_i64(double d) {
+    if (d >= kTwoPow63) return INT64_MAX;
+    if (d < -kTwoPow63) return INT64_MIN;
+    return (int64_t) d;
+}
 
 using json = nlohmann::ordered_json;
 

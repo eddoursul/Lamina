@@ -50,17 +50,6 @@ std::string commas(unsigned long long n) {
     return s;
 }
 
-/// the first n characters (code points) of UTF-8 text
-std::string first_chars(std::string_view s, size_t n) {
-    size_t i = 0;
-    for (size_t k = 0; i < s.size() && k < n; ++k) {
-        size_t len = 1;
-        utf8_at(s, i, &len);
-        i += len;
-    }
-    return std::string(s.substr(0, i));
-}
-
 /// json.loads of a str: as py_loads, but a leading BOM is refused (nlohmann's parser would skip it)
 bool loads_str(std::string_view text, json& out, std::string* err = nullptr) {
     if (starts_with(text, kBom)) {
@@ -371,7 +360,7 @@ std::string StdioTransport::Impl::tail() {
         }
         if (last.empty()) last = stdout_line;
     }
-    return last.empty() ? "" : ": " + first_chars(last, kDetailChars);
+    return last.empty() ? "" : ": " + head_chars(last, kDetailChars);
 }
 
 void StdioTransport::Impl::dispatch(const json& m) {
@@ -540,7 +529,7 @@ json HttpTransport::Impl::exchange(const json& msg, long long rid, double timeou
             return answer && !events.feed(chunk) && mono() < until;
         });
     if (r.status < 200 || r.status >= 300) {
-        const std::string detail = first_chars(decode_replace(body), kDetailChars);
+        const std::string detail = head_chars(decode_replace(body), kDetailChars);
         {
             std::lock_guard<std::mutex> lk(mu);
             if (r.status == 404 && !session.empty())
@@ -996,7 +985,7 @@ json McpHub::call(const std::string& name, const json& arguments, Cancel* cancel
     const size_t full = utf8_len(text);
     const bool truncated = cap > 0 && full > (unsigned long long) cap;
     if (truncated)
-        text = first_chars(text, (size_t) cap) + "\n\n[... truncated: the tool returned " + commas(full) +
+        text = head_chars(text, (size_t) cap) + "\n\n[... truncated: the tool returned " + commas(full) +
                " characters; only the first " + commas((unsigned long long) cap) + " are shown]";
     out["ok"] = ok;
     out["text"] = text;
@@ -1029,7 +1018,7 @@ json McpHub::status() {
             const json& description = jget(t, "description");
             tl.push_back({{"name", it != names.end() ? json(it->second) : jget(t, "name")},
                           {"tool", jget(t, "name")},
-                          {"description", first_chars(truthy(description) ? py_str(description) : "", 300)}});
+                          {"description", head_chars(truthy(description) ? py_str(description) : "", 300)}});
         }
         list.push_back({{"name", s->name},
                         {"transport", s->kind},

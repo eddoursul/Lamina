@@ -106,43 +106,6 @@ double time_time() {
     return ns % 1000000000 == 0 ? (double) (ns / 1000000000) : (double) ns / 1e9;
 }
 
-/// bytes.decode("utf-8", errors="replace"): each maximal invalid subpart becomes one U+FFFD
-std::string utf8_replace(std::string_view b) {
-    std::string out;
-    out.reserve(b.size());
-    for (size_t i = 0; i < b.size();) {
-        const auto c = (unsigned char) b[i];
-        if (c < 0x80) {
-            out += (char) c;
-            ++i;
-            continue;
-        }
-        int need = 0;
-        unsigned char lo = 0x80, hi = 0xBF;   // the second byte's range
-        if (c >= 0xC2 && c <= 0xDF) {
-            need = 1;
-        } else if (c >= 0xE0 && c <= 0xEF) {
-            need = 2;
-            if (c == 0xE0) lo = 0xA0;
-            if (c == 0xED) hi = 0x9F;
-        } else if (c >= 0xF0 && c <= 0xF4) {
-            need = 3;
-            if (c == 0xF0) lo = 0x90;
-            if (c == 0xF4) hi = 0x8F;
-        }
-        size_t j = i + 1;
-        int got = 0;
-        for (; got < need && j < b.size(); ++got, ++j) {
-            const auto d = (unsigned char) b[j];
-            if (d < (got ? 0x80 : lo) || d > (got ? 0xBF : hi)) break;
-        }
-        if (need && got == need) out.append(b.substr(i, j - i));
-        else out += "\xEF\xBF\xBD";
-        i = need ? j : i + 1;
-    }
-    return out;
-}
-
 /// a disk's byte counters (psutil.disk_io_counters' read_bytes and write_bytes)
 struct DiskBytes {
     std::string name;
@@ -286,7 +249,7 @@ public:
         const Nvml& n = nvml_state();
         char buf[96] = {};
         if (!ok_ || !n.name || n.name(dev_, buf, (unsigned) sizeof buf) != 0) return nullptr;
-        return utf8_replace(std::string_view(buf, (size_t) (std::find(buf, buf + sizeof buf, '\0') - buf)));
+        return decode_replace(std::string_view(buf, (size_t) (std::find(buf, buf + sizeof buf, '\0') - buf)));
     }
 
     std::optional<NvmlMemory> memory() const {
@@ -737,7 +700,7 @@ std::pair<json, json> topology(const std::string& sys) {
 json cpu_name(const std::string& proc) {
     std::string text;
     if (!read_file(proc + "/cpuinfo", text)) return nullptr;
-    const std::string decoded = utf8_replace(text);
+    const std::string decoded = decode_replace(text);
     for (const auto line : lines(decoded)) {
         if (!starts_with(line, "model name")) continue;
         const size_t colon = line.find(':');

@@ -26,7 +26,7 @@ void dump_string(std::string& out, std::string_view s, bool ensure_ascii) {
         size_t n = 1;
         const uint32_t cp = utf8_at(s, i, &n);
         const bool invalid = n == 1 && (unsigned char) s[i] >= 0x80;
-        const uint32_t c = invalid ? 0xFFFD : cp;
+        const uint32_t c = invalid ? kReplacementChar : cp;
         i += n;
         switch (c) {
             case '"': out += "\\\""; continue;
@@ -47,7 +47,7 @@ void dump_string(std::string& out, std::string_view s, bool ensure_ascii) {
             }
             out += buf;
         } else if (invalid) {
-            utf8_append(out, 0xFFFD);
+            utf8_append(out, kReplacementChar);
         } else {
             out.append(s.data() + i - n, n);
         }
@@ -237,7 +237,7 @@ void py_repr_str(std::string& out, std::string_view s) {
     for (size_t i = 0; i < s.size();) {
         size_t n = 1;
         uint32_t cp = utf8_at(s, i, &n);
-        if (n == 1 && cp >= 0x80) cp = 0xFFFD;
+        if (n == 1 && cp >= 0x80) cp = kReplacementChar;
         if (cp == (uint32_t) quote || cp == '\\') {
             out += '\\';
             out += (char) cp;
@@ -398,7 +398,7 @@ std::string decode_replace(std::string_view b) {
             while (k <= need && i + k < b.size() && ((unsigned char) b[i + k] & 0xC0) == 0x80) ++k;
         }
         if (need > 0 && k == need + 1) out.append(b.data() + i, k);
-        else utf8_append(out, 0xFFFD);
+        else utf8_append(out, kReplacementChar);
         i += k;
     }
     return out;

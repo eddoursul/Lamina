@@ -3,8 +3,13 @@
 #pragma once
 
 #include <cstdint>
+#include <string_view>
 
 namespace lamina {
+
+/// U+FFFD, what a decoder writes for bytes that are no UTF-8, and its bytes
+inline constexpr uint32_t kReplacementChar = 0xFFFD;
+inline constexpr std::string_view kReplacementUtf8 = "\xEF\xBF\xBD";
 
 /// a code point's classes: its general category, one of the first eight bits, and kCpWhitespace for White_Space
 enum : uint16_t {

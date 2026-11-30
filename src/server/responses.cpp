@@ -123,17 +123,6 @@ size_t last_char_len(std::string_view s) {
     return start + n == s.size() ? n : 1;
 }
 
-/// s[:chars]
-std::string_view prefix_chars(std::string_view s, size_t chars) {
-    size_t i = 0;
-    for (size_t k = 0; k < chars && i < s.size(); ++k) {
-        size_t n = 1;
-        utf8_at(s, i, &n);
-        i += n;
-    }
-    return s.substr(0, i);
-}
-
 /// base64.b64decode(s, validate=True): the alphabet only, whole quads, padding only at the end of the last one
 bool b64decode(std::string_view s, std::string& out) {
     size_t data = s.size();
@@ -430,7 +419,7 @@ std::string title_text(const json& req) {
         if (std::find(std::begin(ends), std::end(ends), last) == std::end(ends)) break;
         line = std::string(rstrip(std::string_view(line).substr(0, line.size() - last.size())));
     }
-    const std::string cut(rstrip(prefix_chars(line, 36)));
+    const std::string cut(rstrip(head_chars(line, 36)));
     return cut.empty() ? "Untitled" : cut;
 }
 

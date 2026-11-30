@@ -71,16 +71,6 @@ std::string type_of(const json& part) {
     return t.is_string() ? t.get<std::string>() : std::string();
 }
 
-std::string utf8_prefix(std::string_view s, size_t chars) {
-    size_t i = 0;
-    for (size_t k = 0; k < chars && i < s.size(); ++k) {
-        size_t n = 1;
-        utf8_at(s, i, &n);
-        i += n;
-    }
-    return std::string(s.substr(0, i));
-}
-
 }   // namespace
 
 // ---------------------------------------------------------------------------------------------- template
@@ -1004,7 +994,7 @@ std::optional<std::string> forced_call(const json& tool_choice, const json& tool
     }
     if (kind == "required" && !names.empty()) return std::string(kCallStart) + "\n<function=";
     if (kind == "named" && names.count(name)) return std::string(kCallStart) + "\n<function=" + name + ">\n";
-    say("[lamina] tool_choice " + utf8_prefix(py_dumps(tool_choice), 200) +
+    say("[lamina] tool_choice " + head_chars(py_dumps(tool_choice), 200) +
         " is not supported here (or names no tool of the request): the model decides, as with \"auto\"");
     return std::nullopt;
 }
@@ -1075,7 +1065,7 @@ static json param_value(const std::string& value, const json& decl) {
 ToolCall parse_tool_call(std::string_view body0, const json& schema) {
     const std::string_view body = strip(body0);
     if (!starts_with(body, kFuncStart) || body.find('>') == std::string_view::npos)
-        throw std::invalid_argument("malformed tool call: " + utf8_prefix(body, 80));
+        throw std::invalid_argument("malformed tool call: " + head_chars(body, 80));
     const size_t gt = body.find('>');
     ToolCall call;
     call.name = std::string(strip(body.substr(kFuncStart.size(), gt - kFuncStart.size())));

@@ -1,6 +1,7 @@
 #include "tokenizer.hpp"
 
 #include "json.hpp"
+#include "unicode.hpp"
 
 #include "gguf_header.h"
 
@@ -353,7 +354,6 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, bool parse_special
 
 std::string Utf8Decoder::push(std::string_view bytes, bool final) {
     // Python's UTF-8 decoder with errors="replace": each maximal invalid subpart becomes one U+FFFD
-    static const char kRepl[] = "\xEF\xBF\xBD";
     std::string in = held_;
     in.append(bytes);
     held_.clear();
@@ -379,7 +379,7 @@ std::string Utf8Decoder::push(std::string_view bytes, bool final) {
             if (c == 0xF0) lo = 0x90;
             if (c == 0xF4) hi = 0x8F;
         } else {
-            out += kRepl;
+            out += kReplacementUtf8;
             ++i;
             continue;
         }
@@ -394,13 +394,13 @@ std::string Utf8Decoder::push(std::string_view bytes, bool final) {
             }
         }
         if (bad) {   // the valid prefix so far is one replacement; the byte that broke it starts afresh
-            out += kRepl;
+            out += kReplacementUtf8;
             i += k;
             continue;
         }
         if (k < need) {   // the input ends inside a character
             if (final) {
-                out += kRepl;
+                out += kReplacementUtf8;
             } else {
                 held_ = in.substr(i);
             }

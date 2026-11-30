@@ -265,12 +265,11 @@ bool truthy(const Val& v) {
 }
 
 // ============================================================================================ code points
-constexpr uint32_t kReplacement = 0xFFFD;
 
 /// the code point at s[i] and its length (an invalid byte reads as U+FFFD)
 uint32_t cp_at(std::string_view s, size_t i, size_t* n) {
     const uint32_t cp = utf8_at(s, i, n);
-    return *n == 1 && (unsigned char) s[i] >= 0x80 ? kReplacement : cp;
+    return *n == 1 && (unsigned char) s[i] >= 0x80 ? kReplacementChar : cp;
 }
 
 std::u32string code_points(std::string_view s) {
@@ -297,7 +296,7 @@ std::string sanitized(std::string_view s) {
     for (size_t i = 0; i < s.size();) {
         size_t n = 1;
         const uint32_t cp = cp_at(s, i, &n);
-        if (cp == kReplacement && n == 1) utf8_append(out, kReplacement);
+        if (cp == kReplacementChar && n == 1) utf8_append(out, kReplacementChar);
         else out.append(s.data() + i, n);
         i += n;
     }

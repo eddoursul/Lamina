@@ -301,6 +301,8 @@ std::optional<std::string> held_departure(const Tokenizer& tok, const Held& held
                                           int64_t reused);
 int64_t prompt_tokens_seen(int64_t prompt_tokens, const DoneFigures& last);
 json request_timings(int64_t prompt_tokens, int64_t generated, const DoneFigures& last);
+/// n things in ms milliseconds, a second's
+inline double per_second(double n, double ms) { return n / (ms / 1000); }
 /// one API request's figures from its passes' DONEs (a reasoning budget's continuation is another pass): the input
 /// and the cache as the first pass saw them, the work summed (no DONE: every field unset)
 DoneFigures request_stats(const std::vector<DoneFigures>& segments);
