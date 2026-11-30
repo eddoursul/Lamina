@@ -258,6 +258,10 @@ public:
     std::string death_note() override;
     std::string given_up() override;
     static std::string sampling_keys(const json& sampling);
+    /// the scheduler's own keys in a request's sampling, for sampling_keys: the pictures' keys (#2228) and the
+    /// LoRA adapters' scales
+    static constexpr const char* kImgKeysKey = "lamina_img_keys";
+    static constexpr const char* kLoraKey = "lamina_lora";
     /// the engine's start: READY within this many seconds (0: no limit)
     static double ready_timeout_s;
     DoneFigures last_figures() const override;

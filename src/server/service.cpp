@@ -1334,11 +1334,11 @@ json Service::v1_status() {
     const bool img = vision != nullptr;
     json machine = {{"at", (int64_t) now_s()}};
     machine["gpu"] = truthy(jget(st, "gpu_name")) ? json{{"name", st["gpu_name"]},
-                                                         {"used_mib", scaled(jget(hw, "gpu_mem_used"), kMiB, 0)},
-                                                         {"total_mib", scaled(jget(hw, "gpu_mem_total"), kMiB, 0)},
-                                                         {"util_pct", jget(hw, "gpu_util")},
-                                                         {"temp_c", jget(hw, "gpu_temp")},
-                                                         {"power_w", jget(hw, "gpu_power")}}
+                                                         {"used_mib", scaled(jget(hw, kGpuMemUsed), kMiB, 0)},
+                                                         {"total_mib", scaled(jget(hw, kGpuMemTotal), kMiB, 0)},
+                                                         {"util_pct", jget(hw, kGpuUtil)},
+                                                         {"temp_c", jget(hw, kGpuTemp)},
+                                                         {"power_w", jget(hw, kGpuPower)}}
                                                   : json(nullptr);
     machine["ram"] = truthy(jget(hw, "ram_total")) ? json{{"used_gib", scaled(jget(hw, "ram_used"), kGiB, 1)},
                                                           {"total_gib", scaled(jget(hw, "ram_total"), kGiB, 1)}}

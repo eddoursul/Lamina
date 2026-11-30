@@ -52,8 +52,8 @@ namespace {
 
 constexpr size_t kHistory = 60;
 // the series the sparklines draw
-constexpr const char* kSeries[] = {"gpu_util", "gpu_mem_used", "gpu_temp",     "gpu_power", "gpu_pcie_rx_mb",
-                                   "cpu",      "ram_used",     "disk_read_mb", "tok_s",     "prefill_tok_s_mean"};
+constexpr const char* kSeries[] = {kGpuUtil, kGpuMemUsed, kGpuTemp,       kGpuPower, "gpu_pcie_rx_mb",
+                                   "cpu",    "ram_used",  "disk_read_mb", "tok_s",   "prefill_tok_s_mean"};
 
 // ---------------------------------------------------------------------------------------------- Python's numbers
 

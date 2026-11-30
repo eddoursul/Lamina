@@ -537,7 +537,7 @@ std::string LaminaEngine::sampling_keys(const json& s) {
         for (size_t k = 0; k < score.size(); ++k) keys += (k ? ":" : "") + std::to_string(score[k].get<int64_t>());
     }
     // the LoRA adapters' scales, every adapter's in their order (the engine keeps a conversation's state per choice)
-    if (const json& ls = jget(s, "lamina_lora"); ls.is_array() && !ls.empty()) {
+    if (const json& ls = jget(s, kLoraKey); ls.is_array() && !ls.empty()) {
         keys += " lora=";
         for (size_t k = 0; k < ls.size(); ++k)
             keys += (k ? "," : "") + fr(ls[k].is_number() ? ls[k].get<double>() : 0.0);
@@ -545,7 +545,7 @@ std::string LaminaEngine::sampling_keys(const json& s) {
     // "lamina_checkpoint": false - a one-shot call no later request extends: no conversation checkpoint for it (#830)
     if (const json& c = jget(s, "lamina_checkpoint"); c.is_boolean() && !c.get<bool>()) keys += " ckpt=0";
     // #2228: the pictures' keys (hex, in prompt order): the engine matches a picture by them
-    if (const json& ik = jget(s, "lamina_img_keys"); ik.is_array() && !ik.empty()) {
+    if (const json& ik = jget(s, kImgKeysKey); ik.is_array() && !ik.empty()) {
         bool ok = true;
         for (const auto& k : ik)
             ok = ok && k.is_string() && !k.get_ref<const std::string&>().empty() &&

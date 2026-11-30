@@ -385,6 +385,15 @@ json budget_effort(const json& tokens) {
 // ---- literal tags
 namespace {
 
+// a literal tag's mark: a private-use code point, the default tags' from kMarkBase + 1, the control tokens' from
+// kMarkControls; each is four bytes of UTF-8 that start with kMarkLead (the decoder below finds them so)
+constexpr uint32_t kMarkBase = 0xF0E00, kMarkControls = 0xF0E10;
+constexpr unsigned char kMarkLead = 0xF3;
+constexpr size_t kMarkBytes = 4;
+// (U+C0000 to U+FFFFF: a vocabulary's control tokens fit below its end, 61,935 of them)
+static_assert(kMarkBase >= 0xC0000 && kMarkControls < 0x100000, "a mark: four bytes of UTF-8, lead 0xF3");
+static_assert(kMarkControls > kMarkBase + 10, "the control tokens' marks after the ten default tags'");
+
 std::string mark_char(uint32_t cp) {
     std::string s;
     utf8_append(s, cp);
@@ -482,11 +491,11 @@ const LiteralTags& default_literal_tags() {
     // #537: <think> / </think> inside a message's text is text, not the model's markers; #554: the vision markers;
     // #2026 / 0.1.44: the tool-call and tool-result tags (all type 4: the tokenizer matches them everywhere)
     static const LiteralTags tags = {
-        {"<think>", mark_char(0xF0E01)},          {"</think>", mark_char(0xF0E02)},
-        {"<|vision_start|>", mark_char(0xF0E03)}, {"<|image_pad|>", mark_char(0xF0E04)},
-        {"<|vision_end|>", mark_char(0xF0E05)},   {"<|video_pad|>", mark_char(0xF0E06)},
-        {"</tool_call>", mark_char(0xF0E07)},     {"<tool_call>", mark_char(0xF0E08)},
-        {"<tool_response>", mark_char(0xF0E09)},  {"</tool_response>", mark_char(0xF0E0A)}};
+        {"<think>", mark_char(kMarkBase + 0x1)},          {"</think>", mark_char(kMarkBase + 0x2)},
+        {"<|vision_start|>", mark_char(kMarkBase + 0x3)}, {"<|image_pad|>", mark_char(kMarkBase + 0x4)},
+        {"<|vision_end|>", mark_char(kMarkBase + 0x5)},   {"<|video_pad|>", mark_char(kMarkBase + 0x6)},
+        {"</tool_call>", mark_char(kMarkBase + 0x7)},     {"<tool_call>", mark_char(kMarkBase + 0x8)},
+        {"<tool_response>", mark_char(kMarkBase + 0x9)},  {"</tool_response>", mark_char(kMarkBase + 0xA)}};
     return tags;
 }
 
@@ -497,7 +506,7 @@ LiteralTags literal_tags(const std::vector<std::string>& controls) {
     uint32_t k = 0;
     for (const std::string& c : controls) {
         if (std::any_of(tags.begin(), tags.end(), [&](const auto& t) { return t.first == c; })) continue;
-        tags.emplace_back(c, mark_char(0xF0E10 + k++));
+        tags.emplace_back(c, mark_char(kMarkControls + k++));
     }
     std::stable_sort(tags.begin(), tags.end(),
                      [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
@@ -543,14 +552,14 @@ std::pair<std::string, std::vector<std::pair<size_t, size_t>>> unmark_think_lite
     std::vector<std::pair<size_t, size_t>> spans;
     out.reserve(prompt.size());
     size_t pos = 0;
-    for (size_t i = 0; i + 4 <= prompt.size();) {
-        if ((unsigned char) prompt[i] == 0xF3) {
-            const auto it = back.find(prompt.substr(i, 4));
+    for (size_t i = 0; i + kMarkBytes <= prompt.size();) {
+        if ((unsigned char) prompt[i] == kMarkLead) {
+            const auto it = back.find(prompt.substr(i, kMarkBytes));
             if (it != back.end()) {
                 out.append(prompt, pos, i - pos);
                 spans.emplace_back(out.size(), out.size() + it->second.size());
                 out += it->second;
-                i += 4;
+                i += kMarkBytes;
                 pos = i;
                 continue;
             }

@@ -16,6 +16,14 @@
 
 namespace lamina {
 
+// The hardware snapshot's GPU keys: "gpu_" and a GPU reading's field (telemetry.cpp's sampler writes them
+// so; /metrics, its exporters and the Settings view read these)
+inline constexpr const char* kGpuUtil = "gpu_util";
+inline constexpr const char* kGpuMemUsed = "gpu_mem_used";
+inline constexpr const char* kGpuMemTotal = "gpu_mem_total";
+inline constexpr const char* kGpuTemp = "gpu_temp";
+inline constexpr const char* kGpuPower = "gpu_power";
+
 class Telemetry {
 public:
     /// `extra()`: more series to record each second (the server's tok/s). `gpu_index`: the card the engine runs on,

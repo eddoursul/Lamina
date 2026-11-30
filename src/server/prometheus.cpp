@@ -5,6 +5,7 @@
 #include "prometheus.hpp"
 
 #include "engine.hpp"
+#include "telemetry.hpp"
 
 #include <charconv>
 #include <cmath>
@@ -101,13 +102,13 @@ void lamina_metrics(const json& m, std::string& out, const std::string& lab) {
     json gpus = jget(hw, "gpus");
     if (!truthy(gpus)) {   // an older telemetry: one card's figures at the top level
         gpus = json::array();
-        if (!jget(hw, "gpu_util").is_null())
+        if (!jget(hw, kGpuUtil).is_null())
             gpus.push_back(json{{"index", 0},
-                                {"util", jget(hw, "gpu_util")},
-                                {"mem_used", jget(hw, "gpu_mem_used")},
-                                {"mem_total", jget(hw, "gpu_mem_total")},
-                                {"temp", jget(hw, "gpu_temp")},
-                                {"power", jget(hw, "gpu_power")}});
+                                {"util", jget(hw, kGpuUtil)},
+                                {"mem_used", jget(hw, kGpuMemUsed)},
+                                {"mem_total", jget(hw, kGpuMemTotal)},
+                                {"temp", jget(hw, kGpuTemp)},
+                                {"power", jget(hw, kGpuPower)}});
     }
     static constexpr std::array<std::array<std::string_view, 3>, 5> families = {{
         {"gpu_util", "util", "GPU busy, percent (hardware.gpu_util)."},

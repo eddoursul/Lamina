@@ -587,12 +587,12 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
     embeddings = Embeddings{};
     if (!emb.empty() && !img_keys.empty()) {
         if (!sampling.is_object()) sampling = json::object();
-        sampling["lamina_img_keys"] = img_keys;   // #2228: sent beside the embeddings file
+        sampling[LaminaEngine::kImgKeysKey] = img_keys;   // #2228: sent beside the embeddings file
     }
     // the LoRA adapters' scales: the request's "lora", else the server's (every adapter's, in their order)
     if (const std::vector<double> ls = lora_for(sampling.is_object() ? sampling : json::object()); !ls.empty()) {
         if (!sampling.is_object()) sampling = json::object();
-        sampling["lamina_lora"] = ls;
+        sampling[LaminaEngine::kLoraKey] = ls;
     }
     std::vector<DoneFigures> segments;   // each pass's own DONE (a reasoning-budget continuation is another pass)
     json* tr = trace;
