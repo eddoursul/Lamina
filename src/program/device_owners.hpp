@@ -1,8 +1,10 @@
 // src/program/device_owners.hpp - what Flash-Next's engine holds outside its objects, each given back when its owner
-// ends, on every return: a device allocation, a stream, the vision path's position tables, the elastic K/V's ranges.
-// The engine may run in the server's process (lamina), which starts it again after an unload.
+// ends, on every return: the vision path's position tables, the elastic K/V's ranges (a device allocation and a
+// stream: core/cuda_owners.hpp's).  The engine may run in the server's process (lamina), which starts it again after
+// an unload.
 #pragma once
 
+#include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/layer.hpp"
 #include "lamina/kernels/mrope.hpp"
 
@@ -14,48 +16,6 @@
 #include <vector>
 
 namespace lamina::program {
-
-/// A device allocation, freed at the owner's end.
-class DeviceBuffer {
-public:
-    DeviceBuffer() = default;
-    DeviceBuffer(const DeviceBuffer&) = delete;
-    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-    ~DeviceBuffer() {
-        if (p_ != nullptr) cudaFree(p_);
-    }
-    /// `bytes` on the current device; false when they cannot be had (nothing held then).
-    bool alloc(size_t bytes) {
-        if (cudaMalloc(&p_, bytes) == cudaSuccess) return true;
-        p_ = nullptr;
-        return false;
-    }
-    void* get() const { return p_; }
-
-private:
-    void* p_ = nullptr;
-};
-
-/// A stream, destroyed at the owner's end.
-class Stream {
-public:
-    Stream() = default;
-    Stream(const Stream&) = delete;
-    Stream& operator=(const Stream&) = delete;
-    ~Stream() {
-        if (s_ != nullptr) cudaStreamDestroy(s_);
-    }
-    /// One with `flags` on the current device; false when it cannot be made.
-    bool create(unsigned flags) {
-        if (cudaStreamCreateWithFlags(&s_, flags) == cudaSuccess) return true;
-        s_ = nullptr;
-        return false;
-    }
-    cudaStream_t get() const { return s_; }
-
-private:
-    cudaStream_t s_ = nullptr;
-};
 
 /// The vision path's position table (kernels/mrope.hpp: a cell's (t, h, w), which every rope kernel of the GPU reads)
 /// on each GPU that runs the model's layers: the main GPU's, then --prompt-split's later stages'.  At the owner's end

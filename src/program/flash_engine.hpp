@@ -10,6 +10,7 @@
 
 #include "lamina/core/adaptive_tier.hpp"
 #include "lamina/core/control_vector.hpp"
+#include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/expert_source.hpp"
 #include "lamina/core/geometry.hpp"
@@ -97,7 +98,7 @@ public:
     lamina::kernels::cpu::ExpertLayout xlay;   // the experts' layout (the pack's): the arena, the tiers, the windows
                                                // and the prompts take it
     lamina::core::NativeEmbed native_embed;
-    DeviceBuffer arena;
+    lamina::core::DeviceBuffer arena;
     lamina::core::WeightTable wt;
     lamina::core::NativeDense native_dense;
     lamina::core::HcQ8 hc_q8;
@@ -107,11 +108,11 @@ public:
     const lamina::core::ModelGeometry g;
     const int64_t K = 10;
     bool kv_elastic = false;   // (the main GPU's expert cache in a VMM range then: its open, below)
-    DeviceBuffer sbuf;
+    lamina::core::DeviceBuffer sbuf;
     std::optional<ElasticKvPools> kv_pools;   // the session's and the drafter's
     lamina::core::SessionState ss;
     std::optional<SessionFree> ss_free;
-    Stream main_stream;
+    lamina::core::Stream main_stream;
     void* main_cs{};
     lamina::kernels::PleTable ple_table;
     std::vector<std::pair<int32_t, int32_t>> pin1;                     // the main GPU's
@@ -142,7 +143,7 @@ public:
     int64_t n_prompt{};
     int64_t tok{};   // the first verify window's token: the prompt's last, once the batched path read the rest
     std::vector<int32_t> host_res;
-    DeviceBuffer res_buf;   // its device copy
+    lamina::core::DeviceBuffer res_buf;   // its device copy
     int32_t* d_res = nullptr;
     lamina::core::TokenHits thits;
     lamina::core::AdaptiveTier tier;

@@ -11,6 +11,7 @@
 #include "prompt_buffers.hpp"
 #include "prompt_path.hpp"
 
+#include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/core/verify.hpp"
 #include "lamina/program/prompt_plan.hpp"
@@ -193,7 +194,7 @@ private:
     int64_t lead_from = 0, lead_seg = 0, lead_total = 1;
     Clock::time_point lead_t0{};
     /// the penalty-history buffer: one row per window row (`penalty_rows`), allocated once for the widest window
-    DeviceBuffer hist_buf;
+    lamina::core::DeviceBuffer hist_buf;
     std::vector<int32_t> hist_stage;
     int32_t* d_hist = nullptr;
     int64_t rounds = 0;
