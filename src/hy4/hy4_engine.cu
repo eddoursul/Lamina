@@ -2039,7 +2039,7 @@ struct Engine {
         mmvq(l.gate, xq, gt, T, s2);
         mmvq(l.q_a, xq, qa, T);
         if (fz && g.q_lora % 256 == 0) {
-            hy4k::k_rms_q<<<T, 256, 0, st>>>(qa, (int) g.q_lora, l.q_a_norm, reinterpret_cast<hy4k::Q81*>(qrq),
+            hy4k::k_rms_q<<<T, 256, 0, st>>>(qa, (int) g.q_lora, l.q_a_norm, reinterpret_cast<K::BlockQ8_1*>(qrq),
                                              (int) g.q_lora, g.eps);
         } else {
             hy4k::k_rms<<<T, hy4k::kThreads, 0, st>>>(qa, (int) g.q_lora, l.q_a_norm, qa, (int) g.q_lora,
@@ -2072,7 +2072,7 @@ struct Engine {
         mmvq(l.q_b, qrq, q, T);
         ph(3);
         if (fz && g.nope() % 32 == 0 && g.n_rot <= 64) {
-            hy4k::k_qsplit_rope_q<<<dim3(H, T), 256, 0, st>>>(q, reinterpret_cast<hy4k::Q81*>(qnq), qabs, H,
+            hy4k::k_qsplit_rope_q<<<dim3(H, T), 256, 0, st>>>(q, reinterpret_cast<K::BlockQ8_1*>(qnq), qabs, H,
                                                               (int) g.k_head, (int) g.nope(), (int) g.n_rot, pos_d,
                                                               l.theta, mr);
         } else {
@@ -2093,7 +2093,7 @@ struct Engine {
                 qabs, l.kv, cells, counts, ld, H, per, 1.0f / sqrtf((float) g.k_head), part, n_split);
             if (fz)
                 hy4k::k_mla_merge<true>
-                    <<<dim3(H, T), 128, 0, st>>>(part, l.sinks, reinterpret_cast<hy4k::Q81*>(attq), H, n_split);
+                    <<<dim3(H, T), 128, 0, st>>>(part, l.sinks, reinterpret_cast<K::BlockQ8_1*>(attq), H, n_split);
             else hy4k::k_mla_merge<false><<<dim3(H, T), 128, 0, st>>>(part, l.sinks, att, H, n_split);
         } else {
             const int n_chunks = (ld + hy4k::kAttnChunk - 1) / hy4k::kAttnChunk;
@@ -2108,7 +2108,7 @@ struct Engine {
             l.v_b.d, attq, o, H, hy4k::kLatent, (int) g.v_head, H * (int) g.v_head, (int) g.v_head, T);
         if (fz && (H * g.v_head) % 32 == 0) {
             hy4k::k_gate_mul_q<<<blocks((int64_t) T * H * g.v_head), hy4k::kThreads, 0, st>>>(
-                o, gt, reinterpret_cast<hy4k::Q81*>(oq), (int64_t) T * H * g.v_head);
+                o, gt, reinterpret_cast<K::BlockQ8_1*>(oq), (int64_t) T * H * g.v_head);
         } else {
             hy4k::k_gate_mul<<<blocks((int64_t) T * H * g.v_head), hy4k::kThreads, 0, st>>>(o, gt,
                                                                                             (int64_t) T * H * g.v_head);
@@ -2321,7 +2321,7 @@ struct Engine {
         const int N = (int) g.n_embd, Kk = (int) g.top_k, Ld = (int) g.n_latent;
         if (fuse && trace < 3 && Ld % 256 == 0) {
             hy4k::k_moe_end_q<<<dim3((unsigned) (Ld / 256), T), 256, 0, st>>>(
-                parts, h_out_d, h_miss_d, wts, reinterpret_cast<hy4k::Q81*>(moeq), Kk, Ld);
+                parts, h_out_d, h_miss_d, wts, reinterpret_cast<K::BlockQ8_1*>(moeq), Kk, Ld);
         } else {
             lamina::kernels::merge_cpu_rows<<<T * Kk, hy4k::kThreads, 0, st>>>(parts, h_out_d, h_miss_d, Ld);
             hy4k::k_moe_sum<<<dim3((unsigned) ((Ld + 255) / 256), T), 256, 0, st>>>(parts, wts, moe, Kk, Ld);

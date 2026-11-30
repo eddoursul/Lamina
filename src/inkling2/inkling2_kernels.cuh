@@ -24,6 +24,7 @@
 #include <cstdint>
 
 namespace ik {
+using lamina::kernels::BlockQ8_1;
 
 using lamina::kQ8_0Bytes;
 using lamina::kQ8_1Bytes;
@@ -49,13 +50,6 @@ constexpr int kTB = lamina::inkling2::sizes::kTB;       // threads of the row ke
 constexpr int kWide = lamina::inkling2::sizes::kWide;   // of those whose time is their threads' loop
                                                         // over a row: the mix, the norm, the bias
 
-/// a q8_1 block as ggml has it: the scale and the values' sum as halves, 32 values
-struct Q81 {
-    half2 ds;
-    int8_t qs[32];
-};
-static_assert(sizeof(Q81) == kQ8_1Bytes, "q8_1 block");
-
 // An element of a kernel parameter's small array by a value known only at run time.  Indexing the array itself
 // (a.x[c]) makes the compiler copy the struct onto every thread's stack - local memory written and read by each
 // thread: a chunk's K and V convolution took 1.2 ms for 65,536 blocks that way, 0.05 without - so the elements are
@@ -66,7 +60,7 @@ template <class P> __device__ __forceinline__ P at3(P const (&v)[3], int c) {
 }
 
 /// A warp's 32 values (lane i: value i) as a q8_1 block, as native_quantize_q8_1 rounds them
-__device__ __forceinline__ void q8_1_store(Q81* b, float x, int lane) {
+__device__ __forceinline__ void q8_1_store(BlockQ8_1* b, float x, int lane) {
     const float amax = warp_max(fabsf(x)), s = warp_sum(x);
     const float d = q8_1_finite(amax / 127.0f);
     b->qs[lane] = q8_1_quant(x, d, amax);
@@ -306,7 +300,7 @@ struct NormIn {
     const float* x[3];
     const float* w[3];
     float* y[3];
-    Q81* q[3];
+    BlockQ8_1* q[3];
     int* bm[3];
     int* pm[3];
     float* dl[3];
@@ -322,7 +316,7 @@ __device__ __forceinline__ void norm_do(const NormIn& a, int t, int c, float4 x)
     const bool on = i4 < a.N / 4;
     const float* const wc = at3(a.w, c);
     float* const yc = at3(a.y, c);
-    Q81* const qc = at3(a.q, c);
+    BlockQ8_1* const qc = at3(a.q, c);
     float v[1] = {dot4(x, x)};
     block_sums_wide<1>(v, red, tot);
     float4 y = mul4(x, rsqrtf(v[0] / (float) a.N + a.eps));
@@ -341,7 +335,7 @@ __device__ __forceinline__ void norm_do(const NormIn& a, int t, int c, float4 x)
     }
     if (!on) return;
     const float d = q8_1_finite(amax / 127.0f);
-    Q81* q = qc + (size_t) t * (a.N / 32) + i4 / 8;
+    BlockQ8_1* q = qc + (size_t) t * (a.N / 32) + i4 / 8;
     if (a.il) {   // (a thread's four values stand two bytes apart there)
         const int l = (i4 & 7) * 4;
         q->qs[lamina::kernels::q8_1_il16(l)] = q8_1_quant(y.x, d, amax);
@@ -832,7 +826,7 @@ struct AttnOutIn {
     const float* part;    // [T][H][n_chunks][D + 2]
     const float* gate;    // [T][H * D], the gate's projection
     float* out;           // [T][H * D] or null
-    Q81* q;               // [T][H * D / 32]
+    BlockQ8_1* q;         // [T][H * D / 32]
     const int32_t* dyn;   // null, or AttnIn's (the stretches in use second)
     int H, D, n_chunks;
     const float* extra;   // [n_extra][T][H][D + 2]: other cards' sums over their cells (attn_join_kernel), or null

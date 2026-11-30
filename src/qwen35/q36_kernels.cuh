@@ -16,17 +16,12 @@
 #include <cstdint>
 
 namespace q36k {
+using lamina::kernels::BlockQ8_1;
 
 using lamina::kQ8_1Bytes;
 
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
-
-struct QB {   // a q8_1 activation block (what native_quantize_q8_1 writes)
-    half2 ds;
-    int8_t qs[32];
-};
-static_assert(sizeof(QB) == kQ8_1Bytes, "q8_1 block");
 
 __device__ __forceinline__ float sigm(float v) { return 1.0f / (1.0f + expf(-v)); }
 
@@ -53,7 +48,7 @@ __device__ __forceinline__ float fexp_fm(float a) { return expf(a); }
 
 /// One lane's element `v` of a 32-element q8_1 block (the warp is the block): native_quantize_q8_1_kernel's body.
 /// `y` points at the row's blocks, `i` is the element index within the row.
-__device__ __forceinline__ void q8_store(QB* __restrict__ y, int i, float v, int lane) {
+__device__ __forceinline__ void q8_store(BlockQ8_1* __restrict__ y, int i, float v, int lane) {
     const float amax = warp_max(fabsf(v));
     const float sum = warp_sum(v);
     const float d = lamina::kernels::q8_1_finite(fdiv_fm(amax, 127.0f));
@@ -67,13 +62,13 @@ __device__ __forceinline__ void q8_store(QB* __restrict__ y, int i, float v, int
 }
 
 /// k_add_rms (x += y; h = rms(x) * w, one block of 256 per row) and the q8_1 image of h in the same launch.
-__global__ void __launch_bounds__(256) k_add_rms_q(float* x, const float* y, const float* w, float* h, QB* hq, int n,
-                                                   float eps) {
+__global__ void __launch_bounds__(256) k_add_rms_q(float* x, const float* y, const float* w, float* h, BlockQ8_1* hq,
+                                                   int n, float eps) {
     __shared__ float sh[256];
     float* xr = x + (size_t) blockIdx.x * n;
     const float* yr = y + (size_t) blockIdx.x * n;
     float* hr = h + (size_t) blockIdx.x * n;
-    QB* qr = hq + (size_t) blockIdx.x * (n >> 5);
+    BlockQ8_1* qr = hq + (size_t) blockIdx.x * (n >> 5);
     float s = 0.f;
     for (int i = threadIdx.x; i < n; i += 256) {
         const float v = xr[i] + yr[i];
@@ -103,7 +98,7 @@ __global__ void __launch_bounds__(256) k_add_rms_q(float* x, const float* y, con
 __global__ void __launch_bounds__(1024) k_moe_out_small(float* x, const float* parts, const int32_t* prow,
                                                         const float* wts, int K_, const float* shared,
                                                         const float* sgate, int sg_stride, const float* wn, float* h,
-                                                        int n, float eps, QB* hq = nullptr) {
+                                                        int n, float eps, BlockQ8_1* hq = nullptr) {
     __shared__ float vv[2048];
     __shared__ float sh[256];
     __shared__ const float* pk[16];

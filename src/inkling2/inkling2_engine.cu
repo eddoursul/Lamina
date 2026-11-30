@@ -1272,7 +1272,7 @@ struct Rows {
     bool batch = false;
     float *x = nullptr, *prelude = nullptr, *pass_out = nullptr, *sblk = nullptr, *vblk = nullptr, *mixed = nullptr,
           *ctl = nullptr, *msg = nullptr, *nrm = nullptr;
-    ik::Q81 *img = nullptr, *aimg = nullptr;
+    K::BlockQ8_1 *img = nullptr, *aimg = nullptr;
     float *qraw = nullptr, *graw = nullptr, *rraw = nullptr, *sink = nullptr, *kraw = nullptr, *vraw = nullptr,
           *dynk = nullptr, *dynv = nullptr, *tau = nullptr, *q = nullptr, *bias = nullptr, *kc = nullptr, *vc = nullptr,
           *part = nullptr, *aout = nullptr, *oraw = nullptr, *fraw = nullptr, *w = nullptr, *rows = nullptr,
@@ -1311,7 +1311,7 @@ struct Rows {
     // context K and V projections and K rotated, the rows' rotations [cap][D / 2][2] (their pinned source), the mixes'
     // q8_1 images (a decode forward's) or one's MMQ image (a chunk's)
     float *f_fused = nullptr, *f_kc = nullptr, *f_vc = nullptr, *f_kn = nullptr, *f_cs = nullptr, *f_cs_h = nullptr;
-    ik::Q81* f_img = nullptr;
+    K::BlockQ8_1* f_img = nullptr;
     uint8_t* f_q = nullptr;
     int32_t *ent_row = nullptr, *ent_exp = nullptr, *bounds = nullptr, *ident = nullptr;
     int64_t ids_rows = 0;
@@ -1602,7 +1602,7 @@ struct Engine {
               *kn = nullptr, *cs = nullptr, *zero = nullptr, *part = nullptr, *sum = nullptr, *ao = nullptr,
               *o = nullptr, *g = nullptr, *u = nullptr, *h = nullptr, *d = nullptr, *hn = nullptr, *base = nullptr,
               *pre = nullptr, *state = nullptr, *vpart = nullptr, *ctx = nullptr, *c0 = nullptr, *mscale = nullptr;
-        ik::Q81 *img = nullptr, *aimg = nullptr, *himg = nullptr, *hnimg = nullptr;
+        K::BlockQ8_1 *img = nullptr, *aimg = nullptr, *himg = nullptr, *hnimg = nullptr;
         int8_t *M8 = nullptr, *lat = nullptr;   // [V][R]: the target's head over hidden_out's
                                                 // columns, a scale a token; a step's latent
         // the step record: the rows' position for the scan (the block's last: every row sees the block), the cells in
@@ -1939,7 +1939,7 @@ struct Engine {
             R.ids = dzero<int32_t>(n_ent + 3 * T * N);
             R.nrm = (float*) (R.ids + n_ent);
         }
-        R.img = dzero<ik::Q81>(3 * Th * (N / 32));
+        R.img = dzero<K::BlockQ8_1>(3 * Th * (N / 32));
         R.qraw = dzero<float>(T * Q);
         R.graw = dzero<float>(T * Q);
         R.rraw = dzero<float>(T * H * Rr);
@@ -1954,7 +1954,7 @@ struct Engine {
         R.kc = dzero<float>(T * KV);
         R.vc = dzero<float>(T * KV);
         R.aout = dzero<float>(T * Q);
-        R.aimg = dzero<ik::Q81>(Th * (Q / 32));
+        R.aimg = dzero<K::BlockQ8_1>(Th * (Q / 32));
         R.oraw = dzero<float>(T * N);
         R.fraw = dzero<float>(T * N);
         R.w = dzero<float>(n_ent);
@@ -1972,7 +1972,7 @@ struct Engine {
             R.f_cs = dzero<float>(T * (size_t) sp->D);
             R.f_cs_h = hzero<float>(T * (size_t) sp->D);
             if (batch) R.f_q = dzero<uint8_t>(MMQ::q8_bytes((int64_t) T, (int64_t) N));
-            else R.f_img = dzero<ik::Q81>(L * T * (N / 32));
+            else R.f_img = dzero<K::BlockQ8_1>(L * T * (N / 32));
         }
         R.step_d = dzero<int32_t>(T + 4);
         R.pos_d = R.step_d;
@@ -4909,7 +4909,7 @@ struct Engine {
         CK(cudaMemcpyAsync(dst, src, n * 4, cudaMemcpyDeviceToDevice, st));
     }
     /// y[t] = W x[t] for T rows: x as q8_1 images (xq), or as floats (xf) for a BF16 matrix
-    void mm(const Mat& W, const ik::Q81* xq, const float* xf, float* y, int T) {
+    void mm(const Mat& W, const K::BlockQ8_1* xq, const float* xf, float* y, int T) {
         if (W.type == GgmlType::BF16) {
             K::bf16_gemv_fp32_mmvf_multi(xf, (const uint16_t*) W.d, y, W.n_in, W.n_out, T, st);
         } else if (mma_q8 && W.type == GgmlType::Q8_0 && T >= mma_rows && W.n_in <= kIlIn) {   // (Q8_0 of a window on
@@ -5589,7 +5589,7 @@ struct Engine {
             mmb(R, L.wk, ki, fk, kraw, T);
             mmb(R, L.wv, vi, fv, vraw, T);
         } else {
-            const ik::Q81 *iq = R.img, *ikk = R.img + (size_t) ki * TB, *iv = R.img + (size_t) vi * TB;
+            const K::BlockQ8_1 *iq = R.img, *ikk = R.img + (size_t) ki * TB, *iv = R.img + (size_t) vi * TB;
             // the five in one launch where their format has that kernel (the same values: a launch's own time once)
             const void *lq = ilp ? il_att[0] : nullptr, *lk = ilp ? il_att[ki] : nullptr,
                        *lv = ilp ? il_att[vi] : nullptr;
@@ -6024,7 +6024,7 @@ struct Engine {
     }
     /// The head's logits of n normed rows (`q8rows`: their q8_1 image) into R's logits rows [0, n), softcapped, a row
     /// with a non-finite one marked
-    void head_logits(Rows& R, const ik::Q81* q8rows, const float* nrm, int n) {
+    void head_logits(Rows& R, const K::BlockQ8_1* q8rows, const float* nrm, int n) {
         const Geometry& g = m->g;
         mm(m->head, q8rows, nrm, R.logits, n);
         CK(cudaMemsetAsync(R.bad, 0, (size_t) n * 4, st));
@@ -6049,7 +6049,7 @@ struct Engine {
         spark_inject(R, T);
         if (n > 0) {
             const int N = (int) m->g.n_embd, r0 = T - n;
-            const ik::Q81* rows_q8 = R.img + (size_t) r0 * (size_t) (N / 32);
+            const K::BlockQ8_1* rows_q8 = R.img + (size_t) r0 * (size_t) (N / 32);
             if (R.batch) {   // (a chunk's rows have no images: its last row's)
                 K::native_quantize_q8_1(R.nrm + (size_t) r0 * N, R.img, N, n, st);
                 rows_q8 = R.img;
@@ -6133,7 +6133,7 @@ struct Engine {
         b.x = dzero<float>(T * N);
         b.x0 = dzero<float>(T * N);
         b.xn = dzero<float>(T * N);
-        b.img = dzero<ik::Q81>(T * (N / 32));
+        b.img = dzero<K::BlockQ8_1>(T * (N / 32));
         b.qr = dzero<float>(T * Q);
         b.q = dzero<float>(T * Q);
         b.kr = dzero<float>(T * KV);
@@ -6144,15 +6144,15 @@ struct Engine {
         b.part = dzero<float>(T * (size_t) s.H * (size_t) max_ch * (size_t) (s.D + 2));
         b.sum = dzero<float>(T * (size_t) s.H * (size_t) (s.D + 2));
         b.ao = dzero<float>(T * Q);
-        b.aimg = dzero<ik::Q81>(T * (Q / 32));
+        b.aimg = dzero<K::BlockQ8_1>(T * (Q / 32));
         b.o = dzero<float>(T * N);
         b.g = dzero<float>(T * F);
         b.u = dzero<float>(T * F);
         b.h = dzero<float>(T * F);
-        b.himg = dzero<ik::Q81>(T * (F / 32));
+        b.himg = dzero<K::BlockQ8_1>(T * (F / 32));
         b.d = dzero<float>(T * N);
         b.hn = dzero<float>(T * N);
-        b.hnimg = dzero<ik::Q81>(T * (N / 32));
+        b.hnimg = dzero<K::BlockQ8_1>(T * (N / 32));
         b.base = dzero<float>(T * V);
         b.pre = dzero<float>(T * 3 * R_);
         b.state = dzero<float>(R_);
@@ -6266,7 +6266,7 @@ struct Engine {
                     mmq->run_dense(W->d, W->type, W->n_out, N, R.f_q, T, out, W->n_out, st);
                 }
             } else {
-                const ik::Q81* ctx_q8 = R.f_img + (size_t) l * (size_t) R.cap * (size_t) (N / 32);
+                const K::BlockQ8_1* ctx_q8 = R.f_img + (size_t) l * (size_t) R.cap * (size_t) (N / 32);
                 run("d: context k's product", [&] { mm(y.wk_ctx, ctx_q8, cx, R.f_kc, T); });
                 run("d: context v's product", [&] { mm(y.wv_ctx, ctx_q8, cx, R.f_vc, T); });
             }
@@ -6340,7 +6340,7 @@ struct Engine {
         CK(cudaMemsetAsync(b.out, 0xff, (size_t) 2 * T * 4, st));
         const int32_t *pos_scan = b.step, *live = b.step + T, *pos_own = b.step + T + 1, *dyn0 = b.step + 2 * T + 1;
         const dim3 gN((unsigned) ((TN + 255) / 256));
-        auto norm = [&](const float* x, const float* w, float* y, ik::Q81* q) {
+        auto norm = [&](const float* x, const float* w, float* y, K::BlockQ8_1* q) {
             ik::NormIn a{};
             a.x[0] = x;
             a.w[0] = w;

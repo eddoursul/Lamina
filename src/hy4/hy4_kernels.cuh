@@ -22,6 +22,7 @@
 #include <type_traits>
 
 namespace hy4k {
+using lamina::kernels::BlockQ8_1;
 
 using lamina::kQ8_0Bytes;
 using lamina::kQ8_1Bytes;
@@ -56,14 +57,9 @@ __device__ __forceinline__ float block_sum(float v, float* sh) {
     return s;
 }
 
-/// llama.cpp's q8_1 block (half2 d / sum, 32 int8)
-struct Q81 {
-    __half2 ds;
-    int8_t qs[32];
-};
 /// Value `xi` of a warp's 32 consecutive values into their q8_1 block `b` (quantize_q8_1_kernel's arithmetic and order:
 /// the same bytes); every lane of the warp calls it
-__device__ __forceinline__ void q81_warp(float xi, Q81* b, int lane) {
+__device__ __forceinline__ void q81_warp(float xi, BlockQ8_1* b, int lane) {
     lamina::kernels::q8_1_warp_block(xi, [&] { return b; }, lane, lane == 0);
 }
 
@@ -204,7 +200,7 @@ __global__ void __launch_bounds__(256) k_hc_pre2(const float* X, const float* pa
     for (int c = threadIdx.x; c < n; c += blockDim.x) {
         const float v = xh[(size_t) t * n + c] * r2 * wn[c];
         xn[(size_t) t * n + c] = v;
-        if (xq) q81_warp(v, reinterpret_cast<Q81*>(xq) + ((size_t) t * n + c) / 32, threadIdx.x & 31);
+        if (xq) q81_warp(v, reinterpret_cast<BlockQ8_1*>(xq) + ((size_t) t * n + c) / 32, threadIdx.x & 31);
     }
 }
 
@@ -508,7 +504,7 @@ __global__ void __launch_bounds__(256) k_mla_chunk(const float* q, const void* c
 /// M = max(sink_h, m_k), written as floats or (Q) quantized into q8_1 rows ([t][h] rows of 512).  A block per
 /// (h, t), 128 threads (4 values of 512 each).
 template <bool Q>
-__global__ void k_mla_merge(const float* part, const float* sinks, std::conditional_t<Q, Q81, float>* out, int H,
+__global__ void k_mla_merge(const float* part, const float* sinks, std::conditional_t<Q, BlockQ8_1, float>* out, int H,
                             int n_chunks) {
     const int h = blockIdx.x, t = blockIdx.y;
     const float* p0 = part + ((size_t) t * n_chunks * H + h) * (kLatent + 2);
@@ -547,7 +543,7 @@ __global__ void k_swiglu(const float* g, const float* u, float* h, int64_t n) {
 /// GPU's own), weighted and summed in pick order (merge_cpu_rows then k_moe_sum), into q8_1 rows (n a multiple of
 /// 32). Grid (n / 256, T), 256.
 __global__ void k_moe_end_q(const float* __restrict__ parts, const float* cpu, const int32_t* miss, const float* w,
-                            Q81* y, int k, int n) {
+                            BlockQ8_1* y, int k, int n) {
     const int t = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= n) return;
     auto row = [&](int j) {
@@ -563,7 +559,8 @@ __global__ void k_moe_end_q(const float* __restrict__ parts, const float* cpu, c
 }
 
 /// k_rms of row t (a block, 256) with its result quantized into q8_1 rows (n a multiple of 32) instead of written
-__global__ void __launch_bounds__(256) k_rms_q(const float* x, int ldx, const float* w, Q81* y, int n, float eps) {
+__global__ void __launch_bounds__(256) k_rms_q(const float* x, int ldx, const float* w, BlockQ8_1* y, int n,
+                                               float eps) {
     __shared__ float sh[32];
     const float* xr = x + (size_t) blockIdx.x * ldx;
     float s = 0.f;
@@ -576,7 +573,7 @@ __global__ void __launch_bounds__(256) k_rms_q(const float* x, int ldx, const fl
 
 /// k_q_split, k_rope_norm of the rope part and the q8_1 rows of the nope part in one: block (h, t) of 256; the nope
 /// part's 32-value blocks a warp each, the rope's pairs by the last warp
-__global__ void __launch_bounds__(256) k_qsplit_rope_q(const float* q, Q81* qnq, float* qabs, int H, int k_head,
+__global__ void __launch_bounds__(256) k_qsplit_rope_q(const float* q, BlockQ8_1* qnq, float* qabs, int H, int k_head,
                                                        int nope, int n_rot, const int32_t* pos, float theta_scale,
                                                        MRope mr) {
     const int t = blockIdx.y, h = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -597,7 +594,7 @@ __global__ void __launch_bounds__(256) k_qsplit_rope_q(const float* q, Q81* qnq,
 }
 
 /// o * sigmoid(g) for n values (a multiple of 32) into q8_1 rows (k_gate_mul then the quantization)
-__global__ void k_gate_mul_q(const float* o, const float* g, Q81* y, int64_t n) {
+__global__ void k_gate_mul_q(const float* o, const float* g, BlockQ8_1* y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     q81_warp(o[i] * sigm(g[i]), y + i / 32, threadIdx.x & 31);

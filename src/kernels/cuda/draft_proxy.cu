@@ -5,6 +5,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/dp4a.hpp"
 #include "lamina/kernels/draft_proxy.hpp"
+#include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/warp.cuh"
 
 #include <cuda_fp16.h>
@@ -29,10 +30,6 @@ constexpr float WINDOW = 8.0f;                                   // rescored: a 
 constexpr int RS_BLOCKS = 64, RS_T = 256, RS_W = RS_T / WARP;    // the rescoring: a warp a row, a fixed 64-block grid
 static_assert(W4 % SCORE_WARPS == 0 && RS_BLOCKS == 2 * WARP);   // the last block folds 2 * WARP = RS_BLOCKS shares
 
-struct Q81Block {
-    half2 ds;
-    int8_t qs[32];
-};
 struct Q6KBlock {
     uint8_t ql[128];
     uint8_t qh[64];
@@ -43,7 +40,7 @@ struct Q80Block {
     half d;
     int8_t qs[32];
 };
-static_assert(sizeof(Q81Block) == kQ8_1Bytes && sizeof(Q6KBlock) == 210 && sizeof(Q80Block) == kQ8_0Bytes);
+static_assert(sizeof(Q6KBlock) == 210 && sizeof(Q80Block) == kQ8_0Bytes);
 
 int64_t tiles_of(int64_t n_rows) { return (n_rows + 31) / 32; }
 
@@ -136,7 +133,7 @@ __global__ void pack_kernel(const uint8_t* __restrict__ rows, int64_t n, uint4* 
 // (score, row), its softmax partial (max, sum of exp(score - max)) and its max into `gmax`; with `scores`, every row's
 // score.
 __global__ void __launch_bounds__(SCORE_WARPS* WARP)
-score_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc, const Q81Block* __restrict__ x, int n_rows,
+score_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc, const BlockQ8_1* __restrict__ x, int n_rows,
              float2* __restrict__ cand, float2* __restrict__ part, unsigned* __restrict__ gmax,
              float* __restrict__ scores) {
     __shared__ __align__(16) int xi[G * 8];
@@ -255,7 +252,7 @@ __device__ float q6k_row(const Q6KBlock* __restrict__ w, const int2* __restrict_
 }
 
 // Q8_0 (native_small_mmvq_kernel, Qi 8, not small-K: thread t's blocks t / 4 + 32k, ints 2 (t % 4) and the next)
-__device__ __forceinline__ float q80_dot(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x, int iqs) {
+__device__ __forceinline__ float q80_dot(const Q80Block* __restrict__ w, const BlockQ8_1* __restrict__ x, int iqs) {
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -268,7 +265,7 @@ __device__ __forceinline__ float q80_dot(const Q80Block* __restrict__ w, const Q
     return d0 * d1 * float(sumi);
 }
 
-__device__ float q80_row(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x, int lane) {
+__device__ float q80_row(const Q80Block* __restrict__ w, const BlockQ8_1* __restrict__ x, int lane) {
     const int kqs = 2 * (lane % 4);
     float p[4];
 #pragma unroll
@@ -290,7 +287,7 @@ __device__ float q80_row(const Q80Block* __restrict__ w, const Q81Block* __restr
 // depend on timing.  It leaves `gmax` and `ticket` zero for the next launch.
 template <int TYPE>
 __global__ void __launch_bounds__(RS_T)
-rescore_kernel(const uint8_t* __restrict__ rows, const Q81Block* __restrict__ x, int n_tiles,
+rescore_kernel(const uint8_t* __restrict__ rows, const BlockQ8_1* __restrict__ x, int n_tiles,
                const int32_t* __restrict__ map, const float2* __restrict__ cand, const float2* __restrict__ part,
                float4* __restrict__ blk, unsigned* __restrict__ gmax, unsigned* __restrict__ ticket,
                int32_t* __restrict__ out_id, float* __restrict__ out_prob) {
@@ -301,7 +298,7 @@ rescore_kernel(const uint8_t* __restrict__ rows, const Q81Block* __restrict__ x,
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     if (TYPE == GgmlType::Q6_K)
         for (int i = tid; i < G * 8; i += RS_T) {
-            const Q81Block* b = x + i / 8;
+            const BlockQ8_1* b = x + i / 8;
             xe[i] = make_int2(reinterpret_cast<const int*>(b->qs)[i % 8], __float_as_int(__low2float(b->ds)));
         }
     const float ninf = __int_as_float(0xff800000);
@@ -428,7 +425,7 @@ void draft_proxy_top1(int ggml_type, const void* proxy, const void* rows, const 
     float4* blk = (float4*) ((char*) scratch + ((size_t) tiles * (PER + 1) * sizeof(float2) + 15) / 16 * 16);
     unsigned* gmax = (unsigned*) (blk + RS_BLOCKS);
     const auto s = (cudaStream_t) stream;
-    const auto* x = (const Q81Block*) x_q8_1;
+    const auto* x = (const BlockQ8_1*) x_q8_1;
     score_kernel<<<(unsigned) tiles, SCORE_WARPS * WARP, 0, s>>>(wq, sc, x, (int) n_rows, cand, part, gmax, nullptr);
     if (ggml_type == GgmlType::Q6_K)
         rescore_kernel<14><<<RS_BLOCKS, RS_T, 0, s>>>((const uint8_t*) rows, x, (int) tiles, map, cand, part, blk, gmax,

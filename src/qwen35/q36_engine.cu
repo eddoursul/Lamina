@@ -1555,7 +1555,7 @@ struct Engine {
         const int N = (int) m->g.n_embd;
         xq_post = false;
         if (fast_k && T <= kGemmT) {
-            q36k::k_add_rms_q<<<T, 256, 0, st>>>(x, y, L.post_norm, h, (q36k::QB*) xq, N, m->eps);
+            q36k::k_add_rms_q<<<T, 256, 0, st>>>(x, y, L.post_norm, h, (K::BlockQ8_1*) xq, N, m->eps);
             il_stale(xq);
             xq_post = true;
             return;
@@ -1616,7 +1616,7 @@ struct Engine {
         if (small) {
             const bool mkq = wn != nullptr && hout == h;   // the next layer's input, quantized here
             q36k::k_moe_out_small<<<T, 1024, 0, st>>>(x, eparts, prow, ewts, Kp, shared, sgate_in, sgs, wn, hout, N,
-                                                      m->eps, mkq ? (q36k::QB*) xq : nullptr);
+                                                      m->eps, mkq ? (K::BlockQ8_1*) xq : nullptr);
             if (mkq) il_stale(xq);
             xq_ready = mkq;
             return;

@@ -114,7 +114,7 @@ void add_rms() {
             void *qa = zeros(qbytes), *qb = zeros(qbytes);
             k_add_rms<<<T, kThreads, 0, g_st>>>(xa, dy, dw, ha, n, eps);
             K::native_quantize_q8_1(ha, qa, n * T, 1, g_st);
-            q36k::k_add_rms_q<<<T, 256, 0, g_st>>>(xb, dy, dw, hb, (q36k::QB*) qb, n, eps);
+            q36k::k_add_rms_q<<<T, 256, 0, g_st>>>(xb, dy, dw, hb, (q36k::BlockQ8_1*) qb, n, eps);
             CK(cudaGetLastError());
             const std::string c = "add_rms n " + std::to_string(n) + " T " + std::to_string(T);
             same(xa, xb, (size_t) T * n * 4, c + ": x");
@@ -161,7 +161,7 @@ void moe_out() {
                         k_moe_out<<<T, kThreads, 0, g_st>>>(xa, dp, pr, dw, Kp, ds, dg, sgs, nw, ha, n, eps);
                         if (norm) K::native_quantize_q8_1(ha, qa, n * T, 1, g_st);
                         q36k::k_moe_out_small<<<T, 1024, 0, g_st>>>(xb, dp, pr, dw, Kp, ds, dg, sgs, nw, hb, n, eps,
-                                                                    norm ? (q36k::QB*) qb : nullptr);
+                                                                    norm ? (q36k::BlockQ8_1*) qb : nullptr);
                         CK(cudaGetLastError());
                         const std::string c = "moe_out n " + std::to_string(n) + " K " + std::to_string(Kp) + " T " +
                                               std::to_string(T) + (norm ? " norm" : "") + (table ? " table" : "");

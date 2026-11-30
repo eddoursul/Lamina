@@ -67,7 +67,7 @@ __global__ void __launch_bounds__(128) head_rope_kernel(const float* __restrict_
 /// The joined sums of a row and head (attn_join_kernel's: the largest logit, the sum, the weighted V) as the
 /// attention's output without a sink: out [T][H * D] and its q8_1 image.  A block a row and a head; D threads.
 __global__ void __launch_bounds__(128) attn_avg_kernel(const float* __restrict__ sum, float* __restrict__ out,
-                                                       Q81* __restrict__ q, int H, int D) {
+                                                       BlockQ8_1* __restrict__ q, int H, int D) {
     const int t = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
     const float* p = sum + ((size_t) t * H + h) * (D + 2);
     const float y = p[1] != 0.f ? p[2 + i] / p[1] : 0.f;
@@ -84,7 +84,7 @@ __global__ void add_kernel(float* __restrict__ x, const float* __restrict__ y, l
 
 /// h = silu(g) u over rows of n values, and its q8_1 image (n / 32 blocks a row).  A warp a block.
 __global__ void __launch_bounds__(kTB) swiglu_kernel(const float* __restrict__ g, const float* __restrict__ u,
-                                                     float* __restrict__ h, Q81* __restrict__ q, int n) {
+                                                     float* __restrict__ h, BlockQ8_1* __restrict__ q, int n) {
     const int t = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int b = blockIdx.x * (kTB / 32) + warp;
     if (b >= n / 32) return;
