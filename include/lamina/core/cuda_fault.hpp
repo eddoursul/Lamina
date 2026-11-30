@@ -1,12 +1,19 @@
 // include/lamina/core/cuda_fault.hpp - a CUDA fault (an illegal address, a launch failure: a GPU's context is lost for
 // the whole process, and every later call on it fails) wherever a model path sees it: the clock locks released at
 // once, then the fault handed on - lamina's server gives the engine up (no new engine in its process), a standalone
-// engine ends.  An out-of-memory is no fault: the context goes on.
+// engine ends.  An out-of-memory is no fault: the context goes on.  The verify graph's hangs lose the engine's state
+// too: their messages are named here, where the engine writes them and the server reads them.
 #pragma once
 
 #include <string>
 
 namespace lamina::core {
+
+/// The verify graph's hangs, after which the engine's state is lost (the server ends the engine on them): a layer whose
+/// flag did not ring in time, and one whose flag will never ring (its graph ended or failed).  Each message starts with
+/// one, the layer and the cause after it.
+inline constexpr const char* kVerifyTimedOut = "verify: timed out at layer ";
+inline constexpr const char* kVerifyNeverRang = "verify: never rang at layer ";
 
 /// A run's exit code when a CUDA fault ended it
 constexpr int kCudaFault = 3;

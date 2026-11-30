@@ -4,6 +4,7 @@
 #include <intrin.h>
 #endif
 
+#include "lamina/core/cuda_fault.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/native_head.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
@@ -1357,14 +1358,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 last_flush = now;
                 const cudaError_t q = cudaStreamQuery(cs_);
                 if (q != cudaErrorNotReady && *seq < want) {
-                    err = "verify: layer " + std::to_string(l) + " never rang (" +
+                    err = kVerifyNeverRang + std::to_string(l) + " (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
                     return release();
                 }
                 if (watch_ != nullptr && !watch_(watch_user_, err)) return release();
             }
             if (now - a > std::chrono::seconds(20)) {
-                err = "verify: timed out at layer " + std::to_string(l);
+                err = kVerifyTimedOut + std::to_string(l);
                 return release();
             }
         }

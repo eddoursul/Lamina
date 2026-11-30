@@ -9,9 +9,11 @@
 //   3. GENI: the pictures' file after the keys;
 //   4. ERR: the engine's refusal as an EngineError with its words;
 //   5. a callback that ends the request: STOP, the request read to its DONE, the next one answered;
-//   6. close(): STOP and QUIT, the engine thread returned.
+//   6. close(): STOP and QUIT, the engine thread returned;
+//   7. the verify graph's hangs (cuda_fault.hpp's messages): the engine ended.
 #include "check.hpp"
 #include "engine.hpp"
+#include "lamina/core/cuda_fault.hpp"
 #include "lamina/program/serve_io.hpp"
 
 #include <cmath>
@@ -184,6 +186,22 @@ int main() {
     // 6. close(): QUIT, the engine's thread returned
     eng.close();
     CHECK(heard("QUIT") && !eng.alive());
+
+    // 7. the verify graph's hangs: the engine's state is lost, so the adapter ends it (EngineDied), where any other ERR
+    //    refuses the request alone
+    for (const std::string& line : {std::string("ERR ") + lamina::core::kVerifyTimedOut + "3",
+                                    std::string("ERR ") + lamina::core::kVerifyNeverRang + "3 (graph finished)"}) {
+        lamina::LaminaEngine dead({"--max-context", "4096"}, "", false, peer);
+        script([&](const std::string&) { P::serve_print("%s\n", line.c_str()); });
+        bool died = false;
+        try {
+            dead.generate({1}, 1, json::object(), cancel, "", take, [] { return true; });
+        } catch (const lamina::EngineDied&) {
+            died = true;
+        } catch (const std::exception&) {}
+        CHECK(died && !dead.alive());
+        dead.close();
+    }
 
     std::printf(fails ? "engine_peer_test: %d failed\n" : "engine_peer_test: all passed\n", fails);
     return fails ? 1 : 0;

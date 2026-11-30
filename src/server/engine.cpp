@@ -18,10 +18,13 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-// the engine's own words for a verifier that cannot go on: it may even print DONE, but must not take another request
-const char* kFatalPrefixes[] = {"ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
-                                "ERR verify: an earlier window never finished",
-                                "ERR verify batch: an earlier window never finished"};
+// the engine's words for a verifier that cannot go on (its ERR line): it may even print DONE, but must not take another
+// request
+bool verify_lost(const std::string& line) {
+    if (!starts_with(line, "ERR ")) return false;
+    const std::string_view m = std::string_view(line).substr(4);
+    return starts_with(m, lamina::core::kVerifyTimedOut) || starts_with(m, lamina::core::kVerifyNeverRang);
+}
 
 constexpr int64_t kPenaltyLastNDefault = 64;   // llama.cpp's penalty_last_n where a request names none
 constexpr int64_t kPpChunkMax = 32768;         // the longest prompt chunk before the first PP line
@@ -666,13 +669,12 @@ void LaminaEngine::generate(const std::vector<int32_t>& ids, int64_t max_new, co
             done = true;
             throw EngineGivenUp(silent_note_);
         }
-        for (const char* p : kFatalPrefixes)
-            if (starts_with(l, p)) {
-                silent_note_ = "Unrecoverable native verification failure: " + l.substr(4);
-                ended_ = true;
-                done = true;
-                throw EngineDied(silent_note_);
-            }
+        if (verify_lost(l)) {
+            silent_note_ = "Unrecoverable native verification failure: " + l.substr(4);
+            ended_ = true;
+            done = true;
+            throw EngineDied(silent_note_);
+        }
         heard = beat = Clock::now();   // any line is output: T, PP, INFO ...
         if (starts_with(l, "T ")) {
             allow = silence;
