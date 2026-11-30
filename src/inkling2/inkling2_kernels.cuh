@@ -9,6 +9,7 @@
 // lamina/inkling2/geometry.hpp.
 #pragma once
 
+#include "inkling2_types.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/inkling2/kernel_sizes.hpp"
 #include "lamina/kernels/fa_tile32.cuh"
@@ -42,15 +43,6 @@ using lamina::kernels::q8_1_finite;
 using lamina::kernels::q8_1_quant;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
-
-constexpr int kMaxT = lamina::inkling2::sizes::kMaxT;         // rows a forward takes at most (native_mmvq's columns)
-constexpr int kHeadDim = lamina::inkling2::sizes::kHeadDim;   // a head's values
-constexpr int kMarkovRank = lamina::inkling2::sizes::kMarkovRank;   // the Markov head's rank
-constexpr int kBlk = lamina::inkling2::sizes::kBlk;                 // block inputs a mix reads at most (the
-                                                                    // embedding and three blocks' outputs)
-constexpr int kTB = lamina::inkling2::sizes::kTB;                   // threads of the row kernels
-constexpr int kWide = lamina::inkling2::sizes::kWide;               // of those whose time is their threads' loop
-                                                                    // over a row: the mix, the norm, the bias
 
 // An element of a kernel parameter's small array by a value known only at run time.  Indexing the array itself
 // (a.x[c]) makes the compiler copy the struct onto every thread's stack - local memory written and read by each
@@ -822,7 +814,6 @@ __host__ __device__ __forceinline__ int stretches(long long cells) {
     return 96 + (int) ((cells - 36864 + 2047) / 2048);
 }
 __host__ __device__ __forceinline__ int stretch_of(long long cell) { return stretches(cell + 1) - 1; }
-constexpr int kQH = lamina::inkling2::sizes::kQH;   // query heads a K/V head at most
 
 /// The stretches' partial sums joined with the zero sink, times sigmoid(gate): the attention's output of T rows as
 /// floats ([T][H * D]) and as its q8_1 image.  A block a row and a query head; D threads (a warp a q8_1 block).
@@ -1299,7 +1290,6 @@ __global__ void __launch_bounds__(32) pick_kernel(PickIn a) {
 /// writes its bounds, its entries' token rows, outputs and expert, its tiles of kGroupTile entries for the FP16 tiles'
 /// product (nvfp4_gemm's; the last expert's block fills the list up to tiles_cap with tiles of no entries) and its
 /// matrices' address.
-constexpr int kGroupTile = 64;   // entries a tile (K::kNvfp4GemmEntries)
 struct GroupIn {
     const int32_t* ids;   // [n_ent]: token t's k-th expert at t top_k + k
     int n_ent, top_k, E, W;
@@ -1582,10 +1572,9 @@ __device__ __forceinline__ uint2 q8_widen4(uint32_t w, __half2 d) {
     return make_uint2(*reinterpret_cast<const unsigned*>(&lo), *reinterpret_cast<const unsigned*>(&hi));
 }
 
-constexpr int kTcCells = lamina::inkling2::sizes::kTcCells;   // cells a tile
-constexpr int kTcPad = 136;                                   // a row of 128 halves in shared memory (272 bytes)
-constexpr int kTcRows = lamina::kernels::fa32::kRows;         // a decode forward's rows and query
-                                                              // heads a block (attn_rows_kernel)
+constexpr int kTcPad = 136;                             // a row of 128 halves in shared memory (272 bytes)
+constexpr int kTcRows = lamina::kernels::fa32::kRows;   // a decode forward's rows and query
+                                                        // heads a block (attn_rows_kernel)
 
 struct __align__(16) TcSmem {
     __half q[kTcRows * kTcPad];
