@@ -29,8 +29,6 @@ constexpr int kMarkerNames = 64;                        // the stop markers a re
 /// URL, remote_model.hpp's is_url)
 bool is_url(const std::string& s) { return starts_with(s, "http://") || starts_with(s, "https://"); }
 
-int64_t jint(const json& v, int64_t dflt = 0) { return v.is_number() ? v.get<int64_t>() : dflt; }
-
 }   // namespace
 
 std::unique_lock<std::timed_mutex> Service::turn(Cancel* cancel) {
@@ -680,57 +678,22 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
         if (truthy(jget(st, "busy")) && !timed_out) {
             const json last = request_stats(segments);   // only this request's own DONEs count
             const double started = jget(st, "started").is_number() ? st["started"].get<double>() : now_s();
-            const json hit_rate = jint(jget(last, "lookups"))
-                                      ? json(py_round((double) jint(last["hits"]) / (double) jint(last["lookups"]), 3))
-                                      : json(nullptr);
-            // #588: the share another GPU computed or the GPU read over PCIe (not in the hit rate's lookups)
-            const int64_t routed = jint(jget(last, "lookups")) + jint(jget(last, "offloaded"));
-            const json pcie_share = !jget(last, "offloaded").is_null() && routed
-                                        ? json(py_round((double) jint(last["offloaded"]) / (double) routed, 3))
-                                        : json(nullptr);
+            const json hit_rate = hit_rate_of(last), pcie_share = pcie_share_of(last);
             const int64_t seen = prompt_tokens_seen((int64_t) ids.size(), last);
-            json h = {
-                {"id", request_id},
-                {"time", started},
-                {"duration_s", py_round(now_s() - started, 1)},
-                {"finish", finish},
-                {"prompt_tokens", seen},
-                {"reused", jget(last, "reused")},
-                {"output_tokens", n},
-                {"first_engine_token_s", first_engine_token_s ? json(*first_engine_token_s) : json(nullptr)},
-                {"prompt_total", ids.size()},
-                {"prompt_read", jget(last, "prompt_read")},
-                {"reasoning_recoveries", recovery_count},
-                {"reasoning_repeat_coverage", py_round(repeat_coverage, 3)},
-                {"engine_generated", jget(last, "generated")},
-                {"prompt_ms", jget(last, "prompt_ms")},
-                {"decode_ms", jget(last, "decode_ms")},
-                {"decode_tok_s",
-                 n && jint(jget(last, "generated")) && jget(last, "decode_ms").is_number() &&
-                         last["decode_ms"].get<double>() > 0
-                     ? json(py_round((double) jint(last["generated"]) / (last["decode_ms"].get<double>() / 1000), 1))
-                     : json(nullptr)},
-                {"hit_rate", hit_rate},
-                {"pcie_share", pcie_share},
-                {"ram_blobs", jget(last, "ram_blobs")},
-                {"file_blobs", jget(last, "file_blobs")},
-                {"file_mb", jget(last, "file_mb")},
-                {"drafts_offered", jget(last, "drafts_offered")},
-                {"drafts_accepted", jget(last, "drafts_accepted")}};
-            if (truthy(jget(last, "expert_tiers"))) h["expert_tiers"] = last["expert_tiers"];
-            history.push_back(h);
+            RequestOutcome o;
+            o.id = request_id;
+            o.started = started;
+            o.duration_s = now_s() - started;
+            o.finish = finish;
+            o.prompt_tokens = seen;
+            o.output_tokens = n;
+            o.first_engine_token_s = first_engine_token_s;
+            o.prompt_total = ids.size();
+            o.reasoning_recoveries = recovery_count;
+            o.reasoning_repeat_coverage = repeat_coverage;
+            history.push_back(history_row(o, last));
             while (history.size() > 500) history.pop_front();
-            json& t = totals;
-            t["requests"] = jint(t["requests"]) + 1;
-            t["prompt_tokens"] = jint(t["prompt_tokens"]) + seen;
-            t["reused"] = jint(t["reused"]) + jint(jget(last, "reused"));
-            t["output_tokens"] = jint(t["output_tokens"]) + n;
-            t["prompt_ms"] = t["prompt_ms"].get<double>() +
-                             (jget(last, "prompt_ms").is_number() ? last["prompt_ms"].get<double>() : 0.0);
-            t["decode_ms"] = t["decode_ms"].get<double>() +
-                             (jget(last, "decode_ms").is_number() ? last["decode_ms"].get<double>() : 0.0);
-            t["drafts_offered"] = jint(t["drafts_offered"]) + jint(jget(last, "drafts_offered"));
-            t["drafts_accepted"] = jint(t["drafts_accepted"]) + jint(jget(last, "drafts_accepted"));
+            add_to_totals(totals, seen, n, last);
             const std::optional<double> ft0 = jget(st, "first_token").is_number()
                                                   ? std::optional<double>(st["first_token"].get<double>())
                                                   : std::nullopt;

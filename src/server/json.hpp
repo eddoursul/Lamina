@@ -40,6 +40,8 @@ std::string py_type_name(const json& v);
 
 /// dict.get: the member, or a null value (also when `o` is not an object)
 const json& jget(const json& o, std::string_view key);
+/// a number as an int64 (Python's int() of a JSON number), `dflt` for anything else
+inline int64_t jint(const json& v, int64_t dflt = 0) { return v.is_number() ? v.get<int64_t>() : dflt; }
 /// Python's bool(): None, False, 0, "", [] and {} are false
 bool truthy(const json& v);
 /// a string member, or `dflt` when it is missing or not a string

@@ -283,6 +283,24 @@ std::optional<std::string> held_departure(const Tokenizer& tok, const Held& held
 int64_t prompt_tokens_seen(int64_t prompt_tokens, const json& last);
 json request_timings(int64_t prompt_tokens, int64_t generated, const json& last);
 json request_stats(const std::vector<json>& segments);
+/// what a finished request's history row holds beside its engine's figures
+struct RequestOutcome {
+    std::string id;
+    double started = 0, duration_s = 0;
+    std::string finish;
+    int64_t prompt_tokens = 0;   ///< those the engine saw (prompt_tokens_seen)
+    int64_t output_tokens = 0;
+    std::optional<double> first_engine_token_s;
+    size_t prompt_total = 0;
+    int reasoning_recoveries = 0;
+    double reasoning_repeat_coverage = 0;
+};
+json hit_rate_of(const json& last);     ///< the expert cache's hits a lookup (null: no lookups)
+json pcie_share_of(const json& last);   ///< the routed experts another GPU or PCIe took (null: none)
+/// the request's row of /v1/history (`last`: request_stats of its DONEs)
+json history_row(const RequestOutcome& o, const json& last);
+/// the request added to the totals (/metrics)
+void add_to_totals(json& totals, int64_t seen, int64_t n, const json& last);
 double now_s();    ///< time.time()
 double mono_s();   ///< time.perf_counter(): the request records' clock
 

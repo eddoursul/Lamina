@@ -463,6 +463,64 @@ json request_stats(const std::vector<json>& segments) {
     return result;
 }
 
+json hit_rate_of(const json& last) {
+    return jint(jget(last, "lookups")) ? json(py_round((double) jint(last["hits"]) / (double) jint(last["lookups"]), 3))
+                                       : json(nullptr);
+}
+
+json pcie_share_of(const json& last) {
+    // #588: the share another GPU computed or the GPU read over PCIe (not in the hit rate's lookups)
+    const int64_t routed = jint(jget(last, "lookups")) + jint(jget(last, "offloaded"));
+    return !jget(last, "offloaded").is_null() && routed
+               ? json(py_round((double) jint(last["offloaded"]) / (double) routed, 3))
+               : json(nullptr);
+}
+
+json history_row(const RequestOutcome& o, const json& last) {
+    json h = {{"id", o.id},
+              {"time", o.started},
+              {"duration_s", py_round(o.duration_s, 1)},
+              {"finish", o.finish},
+              {"prompt_tokens", o.prompt_tokens},
+              {"reused", jget(last, "reused")},
+              {"output_tokens", o.output_tokens},
+              {"first_engine_token_s", o.first_engine_token_s ? json(*o.first_engine_token_s) : json(nullptr)},
+              {"prompt_total", o.prompt_total},
+              {"prompt_read", jget(last, "prompt_read")},
+              {"reasoning_recoveries", o.reasoning_recoveries},
+              {"reasoning_repeat_coverage", py_round(o.reasoning_repeat_coverage, 3)},
+              {"engine_generated", jget(last, "generated")},
+              {"prompt_ms", jget(last, "prompt_ms")},
+              {"decode_ms", jget(last, "decode_ms")},
+              {"decode_tok_s",
+               o.output_tokens && jint(jget(last, "generated")) && jget(last, "decode_ms").is_number() &&
+                       last["decode_ms"].get<double>() > 0
+                   ? json(py_round((double) jint(last["generated"]) / (last["decode_ms"].get<double>() / 1000), 1))
+                   : json(nullptr)},
+              {"hit_rate", hit_rate_of(last)},
+              {"pcie_share", pcie_share_of(last)},
+              {"ram_blobs", jget(last, "ram_blobs")},
+              {"file_blobs", jget(last, "file_blobs")},
+              {"file_mb", jget(last, "file_mb")},
+              {"drafts_offered", jget(last, "drafts_offered")},
+              {"drafts_accepted", jget(last, "drafts_accepted")}};
+    if (truthy(jget(last, "expert_tiers"))) h["expert_tiers"] = last["expert_tiers"];
+    return h;
+}
+
+void add_to_totals(json& t, int64_t seen, int64_t n, const json& last) {
+    t["requests"] = jint(t["requests"]) + 1;
+    t["prompt_tokens"] = jint(t["prompt_tokens"]) + seen;
+    t["reused"] = jint(t["reused"]) + jint(jget(last, "reused"));
+    t["output_tokens"] = jint(t["output_tokens"]) + n;
+    t["prompt_ms"] =
+        t["prompt_ms"].get<double>() + (jget(last, "prompt_ms").is_number() ? last["prompt_ms"].get<double>() : 0.0);
+    t["decode_ms"] =
+        t["decode_ms"].get<double>() + (jget(last, "decode_ms").is_number() ? last["decode_ms"].get<double>() : 0.0);
+    t["drafts_offered"] = jint(t["drafts_offered"]) + jint(jget(last, "drafts_offered"));
+    t["drafts_accepted"] = jint(t["drafts_accepted"]) + jint(jget(last, "drafts_accepted"));
+}
+
 // ---------------------------------------------------------------------------------------------- Service
 thread_local Service::Embeddings Service::embeddings;
 thread_local json* Service::trace = nullptr;
