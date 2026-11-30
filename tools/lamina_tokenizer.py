@@ -65,6 +65,10 @@ QWEN35_PATTERN = (
     r"|\s+"
 )
 
+# The texts of the tokens an answer ends with besides the GGUF's eos and eot ids: Qwen's two, which its engine paths
+# stop on (llama.cpp's end-of-generation list holds both)
+END_TEXTS = ("<|endoftext|>", "<|im_end|>")
+
 
 class Tokenizer:
     def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
@@ -296,6 +300,13 @@ class Tokenizer:
         """encode() and its resume points: (end offset in `text`, ids so far) after every special-token match."""
         marks: list[tuple[int, int]] = []
         return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain, marks), marks
+
+    @property
+    def end_ids(self) -> frozenset[int]:
+        """The ids an answer ends with: the GGUF's eos and eot tokens, and the tokens whose text is in END_TEXTS."""
+        ids = {self.special_ids[k] for k in ("tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id")
+               if k in self.special_ids}
+        return frozenset(ids | {self.ids[t] for t in END_TEXTS if t in self.ids})
 
     def token_bytes(self, i: int) -> bytes:
         """The raw bytes of one token (a multi-byte character can be split across tokens)."""
