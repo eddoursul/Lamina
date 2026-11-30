@@ -851,7 +851,8 @@ if(LAMINA_NATIVE_EXPERTS)
     # Qwen3.6-35B-A3B (GGUF architecture qwen35moe): its own engine path, a library `lamina-engine` switches to for
     # such a model (the family switch at the top of its main) and lamina-q36 wraps on its own; the experts that do not
     # fit in VRAM run on the CPU pool.  lamina-q36ref: the reference path tools/qwen35/ checks against llama.cpp.
-    add_library(lamina_qwen35 STATIC src/qwen35/q36_engine.cu src/qwen35/q36_load.cpp)
+    add_library(lamina_qwen35 STATIC src/qwen35/q36_engine.cu src/qwen35/q36_engine.cpp
+                src/qwen35/q36_serve.cpp src/qwen35/q36_load.cpp)
     target_include_directories(lamina_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(lamina_qwen35 PRIVATE lamina_prefill lamina_kernels lamina_kernels_cpu lamina_warnings

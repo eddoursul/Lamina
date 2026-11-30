@@ -487,7 +487,6 @@ __global__ void k_argmax(const float* x, int n, int32_t* out, float* pv, int32_t
         }
     }
 }
-constexpr int kArgBlocks = 128;   // (the row stride of k_argmax's partials)
 
 unsigned grid1(int64_t n, int b = kThreads) { return (unsigned) ((n + b - 1) / b); }
 
