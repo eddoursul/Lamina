@@ -312,9 +312,9 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
         return history_count(hrow, hlen, v);
     };
 
-    // top_k in 1..64 is taken as given; 0 ("off") and anything wider mean the widest shortlist the kernel
-    // keeps, 64.  Every row writes out[t]: a verify window reads all of them.
-    const int KMAX = 64;
+    // top_k in 1..kTopKMax is taken as given; 0 ("off") and anything wider mean the widest shortlist the kernel
+    // keeps.  Every row writes out[t]: a verify window reads all of them.
+    constexpr int KMAX = kTopKMax;
     int k = (p.top_k > 0 && p.top_k < KMAX) ? p.top_k : KMAX;
     if (k > n_vocab) k = n_vocab;
 
@@ -440,7 +440,7 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
 // fall to the id, as there), so round i picks the i-th logit of the order.  NaN and -inf are never picked (`s > bv`
 // from -inf fails); a round that finds nothing yields the SENTINEL (-inf, n_vocab), stored as id 0.
 
-constexpr int kSelMax = 64;   // the widest top_k list, `sampler_kernel`'s KMAX
+constexpr int kSelMax = kTopKMax;
 constexpr unsigned kFullMask = 0xFFFFFFFFu;
 
 // top_k 1..64 as given; 0 ("off") and anything wider keep 64; never more than the vocabulary

@@ -3,6 +3,7 @@
 #include "images.hpp"
 #include "keepawake.hpp"
 #include "lamina/artifact/model_family.hpp"
+#include "lamina/kernels/sampler.hpp"
 #include "log.hpp"
 #include "telemetry.hpp"
 #include "unicode.hpp"   // code point classes and lower case (the loop check's words)
@@ -185,7 +186,8 @@ json clean_shared_defaults(const json& d) {
         } else if (key == "top_p") {
             if (!number || !(v > 0 && v <= 1)) throw RequestError("top_p: 0 < top_p <= 1");
         } else if (key == "top_k") {
-            if (!number || v != std::floor(v) || !(v >= 1 && v <= 64)) throw RequestError("top_k: an integer 1..64");
+            if (!number || v != std::floor(v) || !(v >= 1 && v <= kernels::kTopKMax))
+                throw RequestError("top_k: an integer 1.." + std::to_string(kernels::kTopKMax));
             value = (int64_t) v;
         } else if (key == "seed" || key == "max_tokens") {
             if (!number || v != std::floor(v) || v <= 0) throw RequestError(key + ": a positive integer");
@@ -233,7 +235,8 @@ json sampling_defaults_from_config(const json& cfg) {
             if (!number || !(v >= 0 && v <= 1)) bad("expected 0 <= min_p <= 1");
             out[key] = v;
         } else if (key == "top_k") {
-            if (!number || v != std::floor(v) || !(v >= 1 && v <= 64)) bad("the sampled path takes an integer 1..64");
+            if (!number || v != std::floor(v) || !(v >= 1 && v <= kernels::kTopKMax))
+                bad("the sampled path takes an integer 1.." + std::to_string(kernels::kTopKMax));
             out[key] = (int64_t) v;
         } else if (key == "presence_penalty" || key == "frequency_penalty") {
             if (!number || v < 0) bad("expected a number >= 0");
@@ -265,7 +268,7 @@ json model_card_sampling(const std::string& arch, bool thinking) {
                         : json{{"temperature", 0.7}, {"top_p", 0.8}, {"top_k", 20}, {"presence_penalty", 1.5}};
     if (model_family_from_arch(arch) == ModelFamily::Inkling2)   // Inkling 2 Mini's: the plain
                                                                  // distribution, of the 64 likeliest here
-        return json{{"temperature", 1.0}, {"top_p", 1.0}, {"top_k", 64}};
+        return json{{"temperature", 1.0}, {"top_p", 1.0}, {"top_k", kernels::kTopKMax}};
     return json::object();
 }
 

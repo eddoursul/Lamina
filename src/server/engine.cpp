@@ -1,6 +1,7 @@
 #include "engine.hpp"
 
 #include "lamina/core/cuda_fault.hpp"
+#include "lamina/kernels/sampler.hpp"
 #include "lamina/program/engine.hpp"
 #include "lamina/program/serve_io.hpp"
 #include "lamina/program/serve_protocol.hpp"
@@ -508,10 +509,10 @@ std::string LaminaEngine::sampling_keys(const json& s) {
     if (auto t = num("temperature"); t && *t > 0.0) keys += " temperature=" + fr(*t);
     if (auto tp = num("top_p"); tp && *tp < 1.0) keys += " top_p=" + fr(*tp);
     if (const json& tk = jget(s, "top_k"); is_int(tk)) {
-        // the engine's sampled path keeps at most 64 candidates: 0 or -1 ("off": llama.cpp's, vLLM's) and wider lists
-        // get all 64
+        // the engine's sampled path keeps at most kTopKMax candidates: 0 or -1 ("off": llama.cpp's, vLLM's) and wider
+        // lists get all of them
         const int64_t k = tk.get<int64_t>();
-        keys += " top_k=" + std::to_string(k >= 1 && k <= 64 ? k : 64);
+        keys += " top_k=" + std::to_string(k >= 1 && k <= kernels::kTopKMax ? k : kernels::kTopKMax);
     }
     if (auto mp = num("min_p"); mp && *mp > 0.0 && *mp <= 1.0) keys += " min_p=" + fr(*mp);
     const auto rp = num("repetition_penalty"), pf = num("frequency_penalty"), pp = num("presence_penalty");

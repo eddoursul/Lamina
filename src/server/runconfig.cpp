@@ -5,6 +5,7 @@
 #include "runconfig.hpp"
 
 #include "config.hpp"
+#include "lamina/kernels/sampler.hpp"
 #include "lamina/program/gpu_cards.hpp"
 
 #include <algorithm>
@@ -628,7 +629,7 @@ json check(const std::string& key, const json& v, const json& cfg) {
     if (rule == "num>=0") return as_float(number(key, v));
     if (rule == "0<x<=1") return as_float(number(key, v, false, 0.0, 1.0, true));
     if (rule == "0<=x<=1") return as_float(number(key, v, false, 0.0, 1.0));
-    return number(key, v, true, 1.0, 64.0);
+    return number(key, v, true, 1.0, (double) kernels::kTopKMax);
 }
 
 std::pair<json, std::vector<std::string>> apply(const json& cfg, const json& changes) {

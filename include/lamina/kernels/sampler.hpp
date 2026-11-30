@@ -37,8 +37,11 @@ LAMINA_SAMPLER_HD float philox_uniform(uint64_t seed, uint64_t counter) {
     return (float) (c0 >> 8) * (1.0f / 16777216.0f);
 }
 
+/// The widest top_k list the sampled path keeps
+inline constexpr int kTopKMax = 64;
+
 struct SamplerParams {
-    int top_k = 20;             // sampled path: 1..64 as given; 0 (off) or more than 64 keep the widest list, 64
+    int top_k = 20;             // sampled path: 1..kTopKMax as given; 0 (off) or more keep the widest list
     float top_p = 0.95f;        // 1.0 disables the filter
     float min_p = 0.0f;         // 0 disables; keeps tokens with p >= min_p * p_max (a prefix of the top_k list)
     float temperature = 1.0f;   // <= 0 means greedy
