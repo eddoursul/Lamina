@@ -44,11 +44,28 @@ class KeepAwake;
 enum class SinkKind { kPing, kEvent, kDone, kMcp };
 using Sink = std::function<bool(SinkKind kind, const json& value, const Event* ev)>;
 
-/// (ids, thinking, max_new) of a prepared request
+class Vision;
+/// a request's pictures and videos for GENI, as prepare() leaves them for run(): the list of the encoder's files
+/// (vision.hpp, write_media_list), the records' keys (#2228), the files it holds in the encoder's caches. run() takes
+/// them over; what it did not take is given back with the holder
+struct Media {
+    std::string path;
+    std::vector<std::string> keys;
+    std::vector<std::string> parts;
+    std::shared_ptr<Vision> vision;   ///< the encoder holding `parts`
+    Media() = default;
+    Media(const Media&) = delete;
+    Media& operator=(const Media&) = delete;
+    ~Media();
+};
+
+/// a prepared request: its prompt's ids, thinking or not, its max_new, its pictures (shared: a streamed answer's
+/// lambdas copy it)
 struct Prepared {
     std::vector<int32_t> ids;
     bool thinking = true;
     int64_t max_new = 0;
+    std::shared_ptr<Media> media;   ///< null: none
 };
 
 /// A request's figures on the live status (/status, the Monitor's live card, /metrics): set as it starts and as it
@@ -246,9 +263,9 @@ public:
     json resolve_prefix(const json& spec, const json& messages, const json& tools, const json& kwargs,
                         const std::vector<int32_t>& ids, bool has_images);
     json choose(const json& req, Cancel& cancel);
-    void drop_embeddings();
-    void run(const std::vector<int32_t>& ids, bool thinking, const json& tools, int64_t max_new, json sampling,
-             Cancel& cancel, std::optional<std::string> force, const Sink& sink);
+    /// the request's events (its pictures taken from p.media)
+    void run(const Prepared& p, const json& tools, json sampling, Cancel& cancel, std::optional<std::string> force,
+             const Sink& sink);
     std::string say_died(const std::exception& e);
     /// the engine's single turn (an image encode or job takes it as a request does); a client that leaves while
     /// waiting for it gives its place up (#1999: ClientGone)
@@ -265,20 +282,13 @@ public:
     /// POST /v1/load: the engine started now, when no request runs or waits; false (nothing done) when one does
     bool load_idle();
 
-    /// the current request's image embeddings (GENI): set by prepare, taken by run (per thread)
-    struct Embeddings {
-        std::string path;   ///< the list of its media's files (vision.hpp, write_media_list)
-        std::vector<std::string> keys;
-        std::vector<std::string> parts;   ///< the files it names, held in the encoder's caches (Vision::hold)
-    };
-    static thread_local Embeddings embeddings;
     /// the request monitor's record of the request on this thread
     static thread_local json* trace;
 
 private:
     class Generation;   ///< one request's generation (service_run.cpp)
-    void run_inner(const std::vector<int32_t>& ids, bool thinking, const json& tools, int64_t max_new, json sampling,
-                   Cancel& cancel, std::optional<std::string> force, const Sink& sink);
+    void run_inner(const Prepared& p, const json& tools, json sampling, Cancel& cancel,
+                   std::optional<std::string> force, const Sink& sink);
     void note(int64_t n, const std::vector<Event>& evs, RequestLive& st, std::deque<std::pair<double, int64_t>>& rt);
     double progress_line(double last_print, const RequestLive& st, double every = 1.0);
     json note_unreadable_tool_images(json& messages, Cancel* cancel);

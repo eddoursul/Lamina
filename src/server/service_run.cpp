@@ -241,7 +241,6 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
                                                   true);
         ids.insert(ids.end(), f.begin(), f.end());
     }
-    drop_embeddings();   // (a list an earlier prepare() left untaken, and its files' hold)
     const std::vector<MediaRef> media = media_of(messages);
     std::vector<EncodedMedium> encoded;
     if (!media.empty()) {
@@ -358,25 +357,28 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
                  "); \"fit_max_tokens\": false answers 400 instead");
         max_new = std::max<int64_t>(1, room);   // a shorter completion beats a 400 (the default)
     }
+    std::shared_ptr<Media> media_files;
     if (!encoded.empty()) {
         // the request's pictures and videos for GENI: a list of the encoder's files, written once nothing above
-        // refuses the request, the files held in its caches until the request ends (a video's rows are read in place,
-        // not copied: 578 MB took 2.7 s)
+        // refuses the request, the files held in its caches until the request ends (a video's rows are read in
+        // place, not copied: 578 MB took 2.7 s)
+        media_files = std::make_shared<Media>();
+        media_files->vision = vision;
         std::vector<std::string> parts;
         for (const EncodedMedium& e : encoded) {
             parts.push_back(e.file);
             // #2228: a record's key: a picture's normalized bytes' hash (the encoder's file name), a video group's
-            embeddings.keys.insert(embeddings.keys.end(), e.keys.begin(), e.keys.end());
+            media_files->keys.insert(media_files->keys.end(), e.keys.begin(), e.keys.end());
         }
-        embeddings.path = media_list_path(vision->dir);
-        write_media_list(embeddings.path, parts);
+        media_files->path = media_list_path(vision->dir);
+        write_media_list(media_files->path, parts);
         vision->hold(parts);
-        embeddings.parts = std::move(parts);
+        media_files->parts = std::move(parts);
     }
     if (req != nullptr && !jget(*req, "lamina_prefix").is_null())
         (*req)["lamina_prefix"] =
             resolve_prefix((*req)["lamina_prefix"], messages, tools, kwargs, ids, !encoded.empty());
-    return {ids, !thinking_off, max_new};
+    return {ids, !thinking_off, max_new, media_files};
 }
 
 json Service::resolve_prefix(const json& spec, const json& messages, const json& tools, const json& kwargs,
@@ -502,20 +504,19 @@ json Service::choose(const json& req, Cancel& cancel) {
     Prepared p = prepare(c.messages, c.tools, json{{"enable_thinking", false}}, 1);
     const std::vector<int32_t> pre = tok.encode(prefix, false);
     p.ids.insert(p.ids.end(), pre.begin(), pre.end());
-    if ((int64_t) p.ids.size() + 1 + kCtxSlack > engine->max_context()) {
-        drop_embeddings();
+    if ((int64_t) p.ids.size() + 1 + kCtxSlack > engine->max_context())
         throw RequestError("choose: the prompt (" + std::to_string(p.ids.size()) +
                            " tokens) does not fit the context (" + std::to_string(engine->max_context()) + ")");
-    }
     const double t0 = now_s();
     json done = json::object();
     json score = json::array();
     for (const int32_t t : cand) score.push_back(t);
-    run(p.ids, false, nullptr, 1, json{{"score", score}}, cancel, std::nullopt,
-        [&](SinkKind kind, const json& value, const Event*) {
-            if (kind == SinkKind::kDone) done = value;
-            return true;
-        });
+    p.thinking = false;
+    p.max_new = 1;
+    run(p, nullptr, json{{"score", score}}, cancel, std::nullopt, [&](SinkKind kind, const json& value, const Event*) {
+        if (kind == SinkKind::kDone) done = value;
+        return true;
+    });
     const json& lp = jget(done, "scores");
     bool all = lp.is_object();
     for (const int32_t t : cand) all = all && lp.contains(std::to_string(t));
@@ -554,8 +555,8 @@ json Service::choose(const json& req, Cancel& cancel) {
             {"seconds", py_round(now_s() - t0, 3)}};
 }
 
-void Service::run(const std::vector<int32_t>& ids, bool thinking, const json& tools, int64_t max_new, json sampling,
-                  Cancel& cancel, std::optional<std::string> force, const Sink& sink) {
+void Service::run(const Prepared& p, const json& tools, json sampling, Cancel& cancel, std::optional<std::string> force,
+                  const Sink& sink) {
     // the request's events; with "prevent_sleep" the PC stays awake while it runs or waits
     if (keep_awake != nullptr) keep_awake->acquire();
     struct Release {
@@ -564,7 +565,7 @@ void Service::run(const std::vector<int32_t>& ids, bool thinking, const json& to
             if (k != nullptr) k->release();
         }
     } release{keep_awake};
-    run_inner(ids, thinking, tools, max_new, std::move(sampling), cancel, std::move(force), sink);
+    run_inner(p, tools, std::move(sampling), cancel, std::move(force), sink);
 }
 
 // ---------------------------------------------------------------------------------------------- one generation
@@ -573,8 +574,8 @@ void Service::run(const std::vector<int32_t>& ids, bool thinking, const json& to
 /// thinking closed once, a thinking budget's wrap-up or a forced call's opening), the records, the reply's end
 class Service::Generation {
 public:
-    Generation(Service& svc, const std::vector<int32_t>& ids, bool thinking, const json& tools, int64_t max_new,
-               json sampling, Cancel& cancel, std::optional<std::string> force, const Sink& sink);
+    Generation(Service& svc, const Prepared& p, const json& tools, json sampling, Cancel& cancel,
+               std::optional<std::string> force, const Sink& sink);
     void run();
 
 private:
@@ -657,12 +658,11 @@ private:
     void reply_end();
 };
 
-Service::Generation::Generation(Service& svc, const std::vector<int32_t>& ids_, bool thinking_, const json& tools_,
-                                int64_t max_new_, json sampling_, Cancel& cancel_, std::optional<std::string> force_,
-                                const Sink& sink_)
-    : s(svc), ids(ids_), thinking(thinking_), tools(tools_), max_new(max_new_), sampling(std::move(sampling_)),
+Service::Generation::Generation(Service& svc, const Prepared& p, const json& tools_, json sampling_, Cancel& cancel_,
+                                std::optional<std::string> force_, const Sink& sink_)
+    : s(svc), ids(p.ids), thinking(p.thinking), tools(tools_), max_new(p.max_new), sampling(std::move(sampling_)),
       cancel(cancel_), force(std::move(force_)), sink(sink_),
-      parser(thinking_, tools_, true, svc.tool_call_recovery, svc.tok.blocks.has_value()), detok(svc.tok), tr(trace),
+      parser(p.thinking, tools_, true, svc.tool_call_recovery, svc.tok.blocks.has_value()), detok(svc.tok), tr(trace),
       waiting(mono_s()), par(svc.engine->batch() > 0), st(par ? own_st : svc.status.cur), rt(par ? own_rate : svc.rate),
       request_id(random_hex(12)), turn(svc.fifo_, std::defer_lock) {
     // the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
@@ -705,10 +705,11 @@ Service::Generation::Generation(Service& svc, const std::vector<int32_t>& ids_, 
                                            : *force);
         force.reset();
     }
-    emb = embeddings.path;
-    img_keys = embeddings.keys;
-    emb_parts = std::move(embeddings.parts);
-    embeddings = Embeddings{};
+    if (p.media) {   // the request's pictures, taken over (outer_finally gives them back)
+        emb = std::exchange(p.media->path, {});
+        img_keys = std::exchange(p.media->keys, {});
+        emb_parts = std::exchange(p.media->parts, {});
+    }
     if (!emb.empty() && !img_keys.empty()) {
         if (!sampling.is_object()) sampling = json::object();
         sampling[LaminaEngine::kImgKeysKey] = img_keys;   // #2228: sent beside the embeddings file
@@ -1334,9 +1335,9 @@ void Service::Generation::run() {
     reply_end();
 }
 
-void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const json& tools, int64_t max_new,
-                        json sampling, Cancel& cancel, std::optional<std::string> force, const Sink& sink) {
-    Generation(*this, ids, thinking, tools, max_new, std::move(sampling), cancel, std::move(force), sink).run();
+void Service::run_inner(const Prepared& p, const json& tools, json sampling, Cancel& cancel,
+                        std::optional<std::string> force, const Sink& sink) {
+    Generation(*this, p, tools, std::move(sampling), cancel, std::move(force), sink).run();
 }
 
 }   // namespace lamina

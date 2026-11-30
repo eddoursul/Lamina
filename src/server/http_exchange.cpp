@@ -322,7 +322,6 @@ void Exchange::finish() {
     if (finished) return;
     finished = true;
     if (reserved) svc.release_inference();
-    svc.drop_embeddings();   // the images' file of a request that never got to run()
     watch.reset();
     if (cancel != nullptr) {
         std::lock_guard<std::mutex> lk(svc.status_mu);

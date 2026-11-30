@@ -29,9 +29,8 @@ using EventSink = std::function<bool(const std::string* name, const json* event)
 json prompt_progress(Service& svc);
 /// `run`: the events to send instead of Service::run's (the MCP loop), whose "mcp" items become chunks with an empty
 /// delta and a lamina_mcp field
-void openai_chunks(Service& svc, const json& req, const std::vector<int32_t>& ids, bool thinking, const json& tools,
-                   int64_t max_new, Cancel& cancel, const Runner* run, const std::optional<std::string>& force,
-                   const ChunkSink& out);
+void openai_chunks(Service& svc, const json& req, const Prepared& p, const json& tools, Cancel& cancel,
+                   const Runner* run, const std::optional<std::string>& force, const ChunkSink& out);
 /// the chunks (heartbeats left out) as one chat.completion
 json openai_collect(const std::vector<json>& chunks);
 
@@ -51,8 +50,8 @@ private:
     double heartbeat_ = 0;
 };
 
-void anthropic_events(Service& svc, const json& req, const std::vector<int32_t>& ids, bool thinking, const json& tools,
-                      int64_t max_new, Cancel& cancel, const std::optional<std::string>& force, const EventSink& out);
+void anthropic_events(Service& svc, const json& req, const Prepared& p, const json& tools, Cancel& cancel,
+                      const std::optional<std::string>& force, const EventSink& out);
 /// the events (heartbeats left out) as one message
 json anthropic_collect(const std::vector<std::pair<std::string, json>>& events);
 
@@ -62,8 +61,8 @@ json anthropic_collect(const std::vector<std::pair<std::string, json>>& events);
 /// is the client's and ends the turn as always. `cancel` is shared with each tool's thread, which can outlive the
 /// request when a tool does not notice its Stop.
 void run_with_mcp(Service& svc, const std::shared_ptr<McpHub>& hub, json messages, const json& tools, const json& kw,
-                  std::vector<int32_t> ids, bool thinking, int64_t max_new, int64_t max_req, const json& sampling,
-                  const std::shared_ptr<Cancel>& cancel, const std::set<std::string>& mcp_names, const Sink& sink);
+                  Prepared p, int64_t max_req, const json& sampling, const std::shared_ptr<Cancel>& cancel,
+                  const std::set<std::string>& mcp_names, const Sink& sink);
 
 /// one line per request while diagnosing blank turns (LAMINA_DEBUG=1)
 void debug_request(const std::string& api, const json& req, const json& messages, const json& tools, int64_t max_new,

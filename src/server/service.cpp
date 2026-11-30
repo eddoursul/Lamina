@@ -567,7 +567,6 @@ constexpr size_t kTailBytes = 600;        // the live answer's end the Monitor s
 }   // namespace
 
 // ---------------------------------------------------------------------------------------------- Service
-thread_local Service::Embeddings Service::embeddings;
 thread_local json* Service::trace = nullptr;
 
 Service::Service(std::shared_ptr<Engine> engine_, const Tokenizer& tok_, std::shared_ptr<ChatTemplate> tpl_,
@@ -1506,11 +1505,10 @@ std::vector<int32_t> Service::encode_prompt(const json& messages, const json& to
 
 void Service::forget_prompt(const std::vector<int32_t>& ids) { prompts->forget(ids); }
 
-void Service::drop_embeddings() {
+Media::~Media() {
     // the list of image files prepare() wrote when no run() took it over, and its files' hold
-    if (!embeddings.path.empty()) std::remove(embeddings.path.c_str());
-    if (!embeddings.parts.empty() && vision) vision->release(embeddings.parts);
-    embeddings = Embeddings{};
+    if (!path.empty()) std::remove(path.c_str());
+    if (!parts.empty() && vision) vision->release(parts);
 }
 
 void Service::note(int64_t n, const std::vector<Event>& evs, RequestLive& st,

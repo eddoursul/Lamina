@@ -180,17 +180,16 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
             if (!emit(e)) return;
         json done;
         bool gone = false;
-        x.svc.run(p.ids, p.thinking, tools, p.max_new, req, *x.cancel, std::nullopt,
-                  [&](SinkKind kind, const json& v, const Event* ev) -> bool {
-                      if (kind == SinkKind::kPing) return out(nullptr) || !(gone = true);
-                      if (kind == SinkKind::kEvent) {
-                          for (const auto& e : asm_->feed(*ev))
-                              if (!emit(e)) return !(gone = true);
-                      } else if (kind == SinkKind::kDone) {
-                          done = v;
-                      }
-                      return true;
-                  });
+        x.svc.run(p, tools, req, *x.cancel, std::nullopt, [&](SinkKind kind, const json& v, const Event* ev) -> bool {
+            if (kind == SinkKind::kPing) return out(nullptr) || !(gone = true);
+            if (kind == SinkKind::kEvent) {
+                for (const auto& e : asm_->feed(*ev))
+                    if (!emit(e)) return !(gone = true);
+            } else if (kind == SinkKind::kDone) {
+                done = v;
+            }
+            return true;
+        });
         if (gone || done.is_null() || jstr(done, "finish") == "cancel" || x.cancel->is_set()) return;
         std::function<std::string(const std::string&, const std::string&)> check;
         if (validator != nullptr)

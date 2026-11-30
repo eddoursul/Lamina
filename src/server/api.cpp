@@ -36,9 +36,8 @@ json prompt_progress(Service& svc) {
     return {{"total", total}, {"cache", pr.reused}, {"processed", read}, {"time_ms", (int64_t) pr.ms}};
 }
 
-void openai_chunks(Service& svc, const json& req, const std::vector<int32_t>& ids, bool thinking, const json& tools,
-                   int64_t max_new, Cancel& cancel, const Runner* run, const std::optional<std::string>& force,
-                   const ChunkSink& out) {
+void openai_chunks(Service& svc, const json& req, const Prepared& p, const json& tools, Cancel& cancel,
+                   const Runner* run, const std::optional<std::string>& force, const ChunkSink& out) {
     const std::string cid = "chatcmpl-" + random_hex(24);
     const int64_t created = (int64_t) now_s();
     const std::string model = svc.model_for(req);
@@ -118,7 +117,7 @@ void openai_chunks(Service& svc, const json& req, const std::vector<int32_t>& id
         const std::string finish = whole && f == "stop" ? "tool_calls" : f == "cancel" ? "stop" : f;
         json last = chunk(json::object(), finish);
         const int64_t pt =
-            jget(x, "prompt_tokens").is_number() ? x["prompt_tokens"].get<int64_t>() : (int64_t) ids.size();
+            jget(x, "prompt_tokens").is_number() ? x["prompt_tokens"].get<int64_t>() : (int64_t) p.ids.size();
         const int64_t ct = x["completion_tokens"].get<int64_t>();
         // cached_tokens: the part of the prompt the conversation cache already held (OpenAI's field)
         last["usage"] = {
@@ -131,7 +130,7 @@ void openai_chunks(Service& svc, const json& req, const std::vector<int32_t>& id
         return out(&last);
     };
     if (run != nullptr) (*run)(sink);
-    else svc.run(ids, thinking, tools, max_new, req, cancel, force, sink);
+    else svc.run(p, tools, req, cancel, force, sink);
 }
 
 json openai_collect(const std::vector<json>& chunks) {
@@ -212,8 +211,8 @@ bool StructuredBuffer::finish() {
     return out_(&buffered_.back());
 }
 
-void anthropic_events(Service& svc, const json& req, const std::vector<int32_t>& ids, bool thinking, const json& tools,
-                      int64_t max_new, Cancel& cancel, const std::optional<std::string>& force, const EventSink& out) {
+void anthropic_events(Service& svc, const json& req, const Prepared& p, const json& tools, Cancel& cancel,
+                      const std::optional<std::string>& force, const EventSink& out) {
     const std::string mid = "msg_" + random_hex(24);
     auto send = [&](const char* name, const json& e) {
         const std::string n = name;
@@ -228,7 +227,7 @@ void anthropic_events(Service& svc, const json& req, const std::vector<int32_t>&
                                   {"content", json::array()},
                                   {"stop_reason", nullptr},
                                   {"stop_sequence", nullptr},
-                                  {"usage", {{"input_tokens", ids.size()}, {"output_tokens", 0}}}}}}))
+                                  {"usage", {{"input_tokens", p.ids.size()}, {"output_tokens", 0}}}}}}))
         return;
     int64_t index = -1;
     std::string open_kind;
@@ -300,7 +299,7 @@ void anthropic_events(Service& svc, const json& req, const std::vector<int32_t>&
         else throw std::out_of_range(f);
         // Anthropic's counts: input_tokens leaves out what the conversation cache held (cache_read_input_tokens). At
         // least the last prompt token is always read: Claude Code takes input_tokens 0 as "not given" (#1013)
-        const int64_t n = (int64_t) ids.size();
+        const int64_t n = (int64_t) p.ids.size();
         const int64_t reused = std::max<int64_t>(
             0, std::min<int64_t>(jget(x, "reused").is_number() ? x["reused"].get<int64_t>() : 0, n - 1));
         if (!send("message_delta", {{"type", "message_delta"},
@@ -312,7 +311,7 @@ void anthropic_events(Service& svc, const json& req, const std::vector<int32_t>&
             return false;
         return send("message_stop", {{"type", "message_stop"}});
     };
-    svc.run(ids, thinking, tools, max_new, req, cancel, force, sink);
+    svc.run(p, tools, req, cancel, force, sink);
 }
 
 json anthropic_collect(const std::vector<std::pair<std::string, json>>& events) {
@@ -349,9 +348,8 @@ json anthropic_collect(const std::vector<std::pair<std::string, json>>& events) 
 }
 
 void run_with_mcp(Service& svc, const std::shared_ptr<McpHub>& hub, json messages, const json& tools, const json& kw,
-                  std::vector<int32_t> ids, bool thinking, int64_t max_new, int64_t max_req, const json& sampling,
-                  const std::shared_ptr<Cancel>& cancel_owner, const std::set<std::string>& mcp_names,
-                  const Sink& sink) {
+                  Prepared p, int64_t max_req, const json& sampling, const std::shared_ptr<Cancel>& cancel_owner,
+                  const std::set<std::string>& mcp_names, const Sink& sink) {
     Cancel& cancel = *cancel_owner;
     const int64_t max_rounds = hub->settings["max_rounds"].get<int64_t>();
     int64_t total = 0, rounds = 0;
@@ -361,31 +359,29 @@ void run_with_mcp(Service& svc, const std::shared_ptr<McpHub>& hub, json message
         std::vector<std::shared_ptr<ToolCall>> calls;
         int own_calls = 0;
         bool gone = false;
-        svc.run(
-            ids, thinking, tools, max_new, sampling, cancel, std::nullopt,
-            [&](SinkKind kind, const json& x, const Event* ev) -> bool {
-                if (kind == SinkKind::kDone) {
-                    done = x;
-                    return true;
-                }
-                if (kind == SinkKind::kEvent) {
-                    if (ev->call != nullptr && mcp_names.count(ev->call->name)) {
-                        if (ev->kind == EventKind::kToolStart) {   // the model has started writing a call: said at once
-                            if (!sink(SinkKind::kMcp,
-                                      {{"event", "start"}, {"id", ev->call->id}, {"name", ev->call->name}}, nullptr))
-                                return !(gone = true);
-                        } else if (ev->kind == EventKind::kToolCall) {
-                            calls.push_back(ev->call);
-                        }
-                        return true;   // its argument pieces are not streamed to the client
-                    }
-                    if (ev->kind == EventKind::kToolCall) ++own_calls;
-                    else if (ev->kind == EventKind::kContent) text += ev->text;
-                    else if (ev->kind == EventKind::kReasoning) reasoning += ev->text;
-                }
-                if (!sink(kind, x, ev)) return !(gone = true);
+        svc.run(p, tools, sampling, cancel, std::nullopt, [&](SinkKind kind, const json& x, const Event* ev) -> bool {
+            if (kind == SinkKind::kDone) {
+                done = x;
                 return true;
-            });
+            }
+            if (kind == SinkKind::kEvent) {
+                if (ev->call != nullptr && mcp_names.count(ev->call->name)) {
+                    if (ev->kind == EventKind::kToolStart) {   // the model has started writing a call: said at once
+                        if (!sink(SinkKind::kMcp, {{"event", "start"}, {"id", ev->call->id}, {"name", ev->call->name}},
+                                  nullptr))
+                            return !(gone = true);
+                    } else if (ev->kind == EventKind::kToolCall) {
+                        calls.push_back(ev->call);
+                    }
+                    return true;   // its argument pieces are not streamed to the client
+                }
+                if (ev->kind == EventKind::kToolCall) ++own_calls;
+                else if (ev->kind == EventKind::kContent) text += ev->text;
+                else if (ev->kind == EventKind::kReasoning) reasoning += ev->text;
+            }
+            if (!sink(kind, x, ev)) return !(gone = true);
+            return true;
+        });
         if (gone || done.is_null()) return;
         total += done["completion_tokens"].get<int64_t>();
         bool run_them = !calls.empty() && !own_calls && jstr(done, "finish") == "stop" && !cancel.is_set();
@@ -494,10 +490,7 @@ void run_with_mcp(Service& svc, const std::shared_ptr<McpHub>& hub, json message
         messages.push_back(assistant);
         for (const auto& r : results) messages.push_back({{"role", "tool"}, {"content", r}});
         try {
-            Prepared p = svc.prepare(messages, tools, kw, max_req, std::nullopt, nullptr, &cancel);
-            ids = std::move(p.ids);
-            thinking = p.thinking;
-            max_new = p.max_new;
+            p = svc.prepare(messages, tools, kw, max_req, std::nullopt, nullptr, &cancel);
         } catch (const ClientGone&) {   // #1999: the client left while a picture was prepared
             done["finish"] = "cancel";
             break;
@@ -505,7 +498,7 @@ void run_with_mcp(Service& svc, const std::shared_ptr<McpHub>& hub, json message
     }
     json last = done;
     last["completion_tokens"] = total;
-    last["prompt_tokens"] = ids.size();
+    last["prompt_tokens"] = p.ids.size();
     sink(SinkKind::kDone, last, nullptr);
 }
 

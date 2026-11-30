@@ -45,11 +45,10 @@ void post_anthropic(std::shared_ptr<Exchange> xp, json req) {
     debug_request("anthropic", req, messages, tools, p.max_new, p.thinking, p.ids.size());
     auto produce = [xp, req, p, tools, force](const EventSink& out) {
         Exchange& x = *xp;
-        anthropic_events(x.svc, req, p.ids, p.thinking, tools, p.max_new, *x.cancel, force,
-                         [&](const std::string* name, const json* e) {
-                             if (e != nullptr) x.capture("anthropic", *e);
-                             return out(name, e);
-                         });
+        anthropic_events(x.svc, req, p, tools, *x.cancel, force, [&](const std::string* name, const json* e) {
+            if (e != nullptr) x.capture("anthropic", *e);
+            return out(name, e);
+        });
     };
     if (!truthy(jget(req, "stream"))) {
         std::vector<std::pair<std::string, json>> events;

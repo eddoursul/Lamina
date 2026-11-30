@@ -149,8 +149,7 @@ void post_openai(std::shared_ptr<Exchange> xp, json req) {
     if (use_mcp) {
         auto hub = svc.mcp;
         *runner = [&svc, hub, messages, tools, kw, p, max_req, req, cancel = x.cancel, mcp_names](const Sink& sink) {
-            run_with_mcp(svc, hub, messages, tools, kw, p.ids, p.thinking, p.max_new, max_req, req, cancel, mcp_names,
-                         sink);
+            run_with_mcp(svc, hub, messages, tools, kw, p, max_req, req, cancel, mcp_names, sink);
         };
     }
     std::shared_ptr<const Validator> keep_validator = validator;
@@ -164,12 +163,11 @@ void post_openai(std::shared_ptr<Exchange> xp, json req) {
             StructuredBuffer buf(keep_validator.get(), captured);
             const ChunkSink in = buf.sink();
             bool gone = false;
-            openai_chunks(x.svc, req, p.ids, p.thinking, tools, p.max_new, *x.cancel, nullptr, force,
+            openai_chunks(x.svc, req, p, tools, *x.cancel, nullptr, force,
                           [&](const json* c) { return in(c) || !(gone = true); });
             if (!gone) buf.finish();
         } else {
-            openai_chunks(x.svc, req, p.ids, p.thinking, tools, p.max_new, *x.cancel, use_mcp ? runner.get() : nullptr,
-                          force, captured);
+            openai_chunks(x.svc, req, p, tools, *x.cancel, use_mcp ? runner.get() : nullptr, force, captured);
         }
     };
     if (!truthy(jget(req, "stream"))) {
