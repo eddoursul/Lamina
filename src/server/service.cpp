@@ -181,7 +181,7 @@ json clean_shared_defaults(const json& d) {
             if (e != "none" && e != "low" && e != "medium" && e != "high")
                 throw RequestError("reasoning_effort: none, low, medium or high");
         } else if (key == "temperature") {
-            if (!number || !(v >= 0 && v <= 2)) throw RequestError("temperature: 0..2");
+            if (!number || !(v >= 0)) throw RequestError("temperature: a number >= 0 (0 = greedy)");
         } else if (key == "top_p") {
             if (!number || !(v > 0 && v <= 1)) throw RequestError("top_p: 0 < top_p <= 1");
         } else if (key == "top_k") {
