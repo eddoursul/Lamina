@@ -34,13 +34,14 @@
 namespace lamina::kernels {
 namespace {
 constexpr int N = NG_N_EMBD, H = NG_HC, D = NG_HC_DIM, HISTORY = NG_HIST;
+constexpr int kGateThreads = 512;   // gate_kernel's block: SUM_ROWS's for these rows
 __global__ void gate_kernel(const float* key, const float* query, float* gate, float scale) {
     // SUM_ROWS selects 512 threads for four rows on the target GPU. Preserve
     // its eight partial lanes and materialized MUL rounding (never a dot FMA).
     float sums[8] = {};
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        const int d = threadIdx.x + j * 512;
+        const int d = threadIdx.x + j * kGateThreads;
         const float p = d < N ? __fmul_rn(key[blockIdx.x * N + d], query[blockIdx.x * N + d]) : 0.0f;
         sums[j] += p;
     }
@@ -52,7 +53,7 @@ __global__ void gate_kernel(const float* key, const float* query, float* gate, f
     const int lane = threadIdx.x % 32;
     if (!lane) partials[threadIdx.x / 32] = sum;
     __syncthreads();
-    sum = lane < 16 ? partials[lane] : 0.0f;
+    sum = lane < kGateThreads / 32 ? partials[lane] : 0.0f;
     sum = warp_sum(sum);
     if (threadIdx.x == 0) {
         const float s = __fmaf_rn(scale, sum, 0.0f);   // ggml SCALE's zero bias
@@ -169,7 +170,7 @@ void native_ple_postops(const float* projected_key, const float* hidden, const f
     native_gr_rms_norm_weighted(projected_key, w.norm_key, b.key, N, H, NG_RMS_EPS, stream);
     native_gr_rms_norm_weighted(hidden, w.norm_query, b.query, N, H, NG_RMS_EPS, stream);
     auto st = static_cast<cudaStream_t>(stream);
-    gate_kernel<<<H, 512, 0, st>>>(b.key, b.query, b.gate, 1.0f / std::sqrt(float(N)));
+    gate_kernel<<<H, kGateThreads, 0, st>>>(b.key, b.query, b.gate, 1.0f / std::sqrt(float(N)));
     broadcast_kernel<<<D / 256, 256, 0, st>>>(value, b.gate, b.gated);
     launch_check();
     native_gr_rms_norm_weighted(b.gated, w.norm_conv, b.normalized, N, H, NG_RMS_EPS, stream);
@@ -212,7 +213,7 @@ void native_ple_postops_tokens(const float* projected_key, const float* hidden, 
     auto st = static_cast<cudaStream_t>(stream);
     native_gr_rms_norm_weighted_repeat(projected_key, w.norm_key, b.key, N, R, H, NG_RMS_EPS, stream);
     native_gr_rms_norm_weighted_repeat(hidden, w.norm_query, b.query, N, R, H, NG_RMS_EPS, stream);
-    gate_kernel<<<R, 512, 0, st>>>(b.key, b.query, b.gate, 1.0f / std::sqrt(float(N)));
+    gate_kernel<<<R, kGateThreads, 0, st>>>(b.key, b.query, b.gate, 1.0f / std::sqrt(float(N)));
     broadcast_tokens_kernel<<<blocks, 256, 0, st>>>(value, b.gate, b.gated, n_tok);
     launch_check();
     native_gr_rms_norm_weighted_repeat(b.gated, w.norm_conv, b.normalized, N, R, H, NG_RMS_EPS, stream);

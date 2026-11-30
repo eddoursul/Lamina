@@ -63,11 +63,12 @@ __global__ void norm(const float* input, const float* __restrict__ gamma, float*
 }
 // `norm<256>`, then native_rope.cu's `apply` on its output, one block a row of at most 256 columns: the normalized
 // row waits in shared memory.  Row r is read at input + r * in_stride.
+constexpr int kNormRopeThreads = 256;   // norm_rope's block
 template <int MODE>
 __global__ void norm_rope(const float* input, int in_stride, const float* __restrict__ gamma, float* output, int n_cols,
                           float epsilon, int n_rot, float theta_scale, const int* __restrict__ positions,
                           const int32_t* __restrict__ mtab, int heads, int pos_stride, RopeKernelArgs k, RopeTab rt) {
-    constexpr int BlockSize = 256;
+    constexpr int BlockSize = kNormRopeThreads;
     const int tid = threadIdx.x, row = blockIdx.x;
     input += std::size_t(row) * in_stride;
     output += std::size_t(row) * n_cols;
@@ -174,17 +175,17 @@ void native_qsa_norm_rope_tokens(const float* input, int in_stride, const float*
     const int mode = rope_mode(scaling, rt);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     if (mode == ROPE_TABLE)
-        norm_rope<ROPE_TABLE><<<unsigned(n_rows), 256, 0, st>>>(input, in_stride, gamma, output, n_cols, epsilon, n_rot,
-                                                                theta_scale, positions, mrope_table(), heads,
-                                                                pos_stride, k, rt);
+        norm_rope<ROPE_TABLE><<<unsigned(n_rows), kNormRopeThreads, 0, st>>>(input, in_stride, gamma, output, n_cols,
+                                                                             epsilon, n_rot, theta_scale, positions,
+                                                                             mrope_table(), heads, pos_stride, k, rt);
     else if (mode == ROPE_SCALED)
-        norm_rope<ROPE_SCALED><<<unsigned(n_rows), 256, 0, st>>>(input, in_stride, gamma, output, n_cols, epsilon,
-                                                                 n_rot, theta_scale, positions, mrope_table(), heads,
-                                                                 pos_stride, k, rt);
+        norm_rope<ROPE_SCALED><<<unsigned(n_rows), kNormRopeThreads, 0, st>>>(input, in_stride, gamma, output, n_cols,
+                                                                              epsilon, n_rot, theta_scale, positions,
+                                                                              mrope_table(), heads, pos_stride, k, rt);
     else
-        norm_rope<ROPE_PLAIN><<<unsigned(n_rows), 256, 0, st>>>(input, in_stride, gamma, output, n_cols, epsilon, n_rot,
-                                                                theta_scale, positions, mrope_table(), heads,
-                                                                pos_stride, k, rt);
+        norm_rope<ROPE_PLAIN><<<unsigned(n_rows), kNormRopeThreads, 0, st>>>(input, in_stride, gamma, output, n_cols,
+                                                                             epsilon, n_rot, theta_scale, positions,
+                                                                             mrope_table(), heads, pos_stride, k, rt);
     check_launch();
 }
 void native_qsa_gate_apply(const float* attn, const float* q_full, float* output, int n_head, int head_dim,

@@ -92,9 +92,10 @@ __global__ void k_streams_init(const float* e, float* X, int hc, int n) {
 /// layer, hc for the head); pre = sigmoid(mix[0:hc] * scale[0] + base[0:hc]) + eps; for a layer also post =
 /// sigmoid(mix[hc:2hc] * scale[1] + base[hc:2hc]) * mag + eps into post[t][hc]; xh[t] = sum_i pre_i X[t][i] (in stream
 /// order); with `wn`, xn[t] = rms(xh[t]) * wn (the sublayer's input norm, eps `eps_n`).
-__global__ void __launch_bounds__(256) k_hc_pre(const float* X, const float* fn, const float* scale, const float* base,
-                                                int hc, int n, int m, float eps_rms, float hc_eps, float mag,
-                                                float* post, float* xh, const float* wn, float* xn, float eps_n) {
+__global__ void __launch_bounds__(kThreads) k_hc_pre(const float* X, const float* fn, const float* scale,
+                                                     const float* base, int hc, int n, int m, float eps_rms,
+                                                     float hc_eps, float mag, float* post, float* xh, const float* wn,
+                                                     float* xn, float eps_n) {
     __shared__ float sh[32];
     __shared__ float mix[16];
     __shared__ float wpre[8];
@@ -138,8 +139,8 @@ __global__ void __launch_bounds__(256) k_hc_pre(const float* X, const float* fn,
 /// blocks a row each sum over a slice of the row's hc*n values the m mixes' fn . x and the squares (part[t][g][0..m]:
 /// the mixes, then the squares); then a block a row the rest of k_hc_pre (the mixes times the rms).
 constexpr int kHcSlices = 16;
-__global__ void __launch_bounds__(256) k_hc_pre1(const float* __restrict__ X, const float* __restrict__ fn, int flat,
-                                                 int m, float* __restrict__ part) {
+__global__ void __launch_bounds__(kThreads) k_hc_pre1(const float* __restrict__ X, const float* __restrict__ fn,
+                                                      int flat, int m, float* __restrict__ part) {
     __shared__ float sh[8][9];
     const int t = blockIdx.y, g = blockIdx.x;
     const int slice = (flat + kHcSlices - 1) / kHcSlices, i0 = g * slice, i1 = min(flat, i0 + slice);
@@ -168,10 +169,10 @@ __global__ void __launch_bounds__(256) k_hc_pre1(const float* __restrict__ X, co
         part[((size_t) t * kHcSlices + g) * (m + 1) + threadIdx.x] = v;
     }
 }
-__global__ void __launch_bounds__(256) k_hc_pre2(const float* X, const float* part, const float* scale,
-                                                 const float* base, int hc, int n, int m, float eps_rms, float hc_eps,
-                                                 float mag, float* post, float* xh, const float* wn, float* xn,
-                                                 float eps_n, void* xq = nullptr) {
+__global__ void __launch_bounds__(kThreads) k_hc_pre2(const float* X, const float* part, const float* scale,
+                                                      const float* base, int hc, int n, int m, float eps_rms,
+                                                      float hc_eps, float mag, float* post, float* xh, const float* wn,
+                                                      float* xn, float eps_n, void* xq = nullptr) {
     __shared__ float sh[32];
     __shared__ float mix[9];
     __shared__ float wpre[8];
@@ -422,9 +423,9 @@ __global__ void k_swa_cells(const int32_t* pos, int n_swa, int ring, int32_t* ce
 /// exp(s - m) V_c (V the latent, a row's first 512) to part[t][chunk][h] (514 floats).  A warp per head in turn, lane =
 /// cell.
 template <bool Q8>
-__global__ void __launch_bounds__(256) k_mla_chunk(const float* q, const void* cache, const int32_t* cells,
-                                                   const int32_t* n, int ld_cells, int H, float scale, float* part,
-                                                   int n_chunks) {
+__global__ void __launch_bounds__(kThreads) k_mla_chunk(const float* q, const void* cache, const int32_t* cells,
+                                                        const int32_t* n, int ld_cells, int H, float scale, float* part,
+                                                        int n_chunks) {
     extern __shared__ __half kt[];   // [kAttnChunk][kKvRowPad]
     const int t = blockIdx.y, ch = blockIdx.x;
     const int cnt = n[t];
@@ -563,8 +564,8 @@ __global__ void k_moe_end_q(const float* __restrict__ parts, const float* cpu, c
 }
 
 /// k_rms of row t (a block, 256) with its result quantized into q8_1 rows (n a multiple of 32) instead of written
-__global__ void __launch_bounds__(256) k_rms_q(const float* x, int ldx, const float* w, BlockQ8_1* y, int n,
-                                               float eps) {
+__global__ void __launch_bounds__(kThreads) k_rms_q(const float* x, int ldx, const float* w, BlockQ8_1* y, int n,
+                                                    float eps) {
     __shared__ float sh[32];
     const float* xr = x + (size_t) blockIdx.x * ldx;
     float s = 0.f;
@@ -577,9 +578,9 @@ __global__ void __launch_bounds__(256) k_rms_q(const float* x, int ldx, const fl
 
 /// k_q_split, k_rope_norm of the rope part and the q8_1 rows of the nope part in one: block (h, t) of 256; the nope
 /// part's 32-value blocks a warp each, the rope's pairs by the last warp
-__global__ void __launch_bounds__(256) k_qsplit_rope_q(const float* q, BlockQ8_1* qnq, float* qabs, int H, int k_head,
-                                                       int nope, int n_rot, const int32_t* pos, float theta_scale,
-                                                       MRope mr) {
+__global__ void __launch_bounds__(kThreads) k_qsplit_rope_q(const float* q, BlockQ8_1* qnq, float* qabs, int H,
+                                                            int k_head, int nope, int n_rot, const int32_t* pos,
+                                                            float theta_scale, MRope mr) {
     const int t = blockIdx.y, h = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const float* src = q + ((size_t) t * H + h) * k_head;
     const int nb = nope / 32;
@@ -607,8 +608,8 @@ __global__ void k_gate_mul_q(const float* o, const float* g, BlockQ8_1* y, int64
 /// k_add, k_rms_inplace and iHC's post of row t in one (y + add, `add` optional, normed by w into X[t][i] += v *
 /// post[t][i]; y itself left as it was): grid (n / 256, T) of 256, each block its row's sum of squares as
 /// k_rms_inplace's 256 threads take it (the same rms in every block), then its 256 columns
-__global__ void __launch_bounds__(256) k_rms_post(const float* y, const float* add, const float* w, float* X,
-                                                  const float* post, int hc, int n, float eps) {
+__global__ void __launch_bounds__(kThreads) k_rms_post(const float* y, const float* add, const float* w, float* X,
+                                                       const float* post, int hc, int n, float eps) {
     __shared__ float sh[32];
     const int t = blockIdx.y;
     const float* yr = y + (size_t) t * n;
@@ -826,7 +827,8 @@ __global__ void __launch_bounds__(kThreads) k_route_w(const float* logits, const
 /// A draft's pick from one row of logits (n values): out[0] its argmax (the first of equal ones, as std::max_element),
 /// out[1] (a float's bits) sum exp(l - max), the probability's denominator.  One block of 1024; an online max and sum a
 /// thread, then the block's.
-__global__ void __launch_bounds__(1024) k_pick(const float* __restrict__ lg, int n, int32_t* __restrict__ out) {
+constexpr int kPickThreads = 1024;   // k_pick's one block
+__global__ void __launch_bounds__(kPickThreads) k_pick(const float* __restrict__ lg, int n, int32_t* __restrict__ out) {
     __shared__ float sm_m[32], sm_s[32];
     __shared__ int sm_i[32];
     float m = -INFINITY, sum = 0.f;
@@ -913,9 +915,9 @@ __global__ void k_engram_rows(const uint8_t* raw, const float* lnorm, const floa
 /// hc keys and the value; dot_i = sum_c rms(X_i)_c rms(key_i)_c gate[i][c] / sqrt(n); g_i = sigmoid(sign(dot_i)
 /// sqrt(max(|dot_i|, 1e-6))); X_i += rms(value) * gamma * (g_i + hc_scale[i]) when the row has a valid n-gram (any[t]).
 /// rms at `eps` (the reference's FLT_EPSILON).
-__global__ void __launch_bounds__(256) k_engram_mix(float* X, const float* kv, const float* bias, const float* gate,
-                                                    const float* gamma, const float* hc_scale, const float* any, int hc,
-                                                    int n, float eps) {
+__global__ void __launch_bounds__(kThreads) k_engram_mix(float* X, const float* kv, const float* bias,
+                                                         const float* gate, const float* gamma, const float* hc_scale,
+                                                         const float* any, int hc, int n, float eps) {
     __shared__ float sh[32];
     __shared__ float g[8];
     const int t = blockIdx.x;
@@ -1023,9 +1025,9 @@ __global__ void k_pool_rows(const float* tail, int n_tail, int dim, int pool, co
 /// The indexer's scores of row t over its visible groups 0 .. pos / pool when they outnumber `reach` (else none: the
 /// row attends every cell): s_g = sum_h w[t][h] relu(q[t][h] . k_g).  A warp a group, in a grid-stride loop over
 /// `gridDim.x` blocks of 8 warps (a fixed grid, for the graphs).
-__global__ void __launch_bounds__(256) k_index_scores_pos(const float* q, const float* w, const float* pooled,
-                                                          const int32_t* pos, int pool, int reach, int heads, int dim,
-                                                          float* scores, int ld_scores) {
+__global__ void __launch_bounds__(kThreads) k_index_scores_pos(const float* q, const float* w, const float* pooled,
+                                                               const int32_t* pos, int pool, int reach, int heads,
+                                                               int dim, float* scores, int ld_scores) {
     extern __shared__ float qs[];   // [heads][dim], then w [heads]
     const int t = blockIdx.y;
     const int vis = pos[t] / pool;
@@ -1060,11 +1062,13 @@ __device__ __forceinline__ uint32_t f2key(float f) {   // larger float, larger k
 /// A sparse layer's cells for row t (a block of 1024 per row): every position 0 .. p while its visible groups (pos /
 /// pool) are at most `reach`, else the cells of the `reach` top-scoring groups (a radix select over the scores' keys,
 /// ties by ascending group) in ascending group order, then its own group's cells up to itself.  cells [T][ld].
-__global__ void __launch_bounds__(1024) k_select_cells(const float* scores, int ld_scores, const int32_t* pos, int pool,
-                                                       int reach, int32_t* cells, int ld, int32_t* n) {
+constexpr int kSelectThreads = 1024;   // k_select_cells' block: a row's groups split over its threads
+__global__ void __launch_bounds__(kSelectThreads) k_select_cells(const float* scores, int ld_scores, const int32_t* pos,
+                                                                 int pool, int reach, int32_t* cells, int ld,
+                                                                 int32_t* n) {
     __shared__ uint32_t hist[256];
     __shared__ uint32_t s_prefix, s_mask, s_need;
-    __shared__ int s_counts[1024];
+    __shared__ int s_counts[kSelectThreads];
     const int t = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
     const int p = pos[t], vis = p / pool;
     int32_t* row = cells + (size_t) t * ld;
@@ -1124,7 +1128,7 @@ __global__ void __launch_bounds__(1024) k_select_cells(const float* scores, int 
     // `row` follow from the counts of the picks before them, which the two scans give per kind but not interleaved:
     // the picks are written per thread in its order, then the list is ascending as a whole because a later thread's
     // groups are all larger - so a pick's slot is (its thread's picks before it) + (picks of earlier threads)
-    __shared__ int s_picked[1024];
+    __shared__ int s_picked[kSelectThreads];
     int my_eq_base = s_counts[tid];
     int mine = 0;
     for (int i = a; i < b; ++i) {

@@ -70,6 +70,7 @@ void check(const char* what) {
 unsigned blocks_for(int64_t n, int t = 256) { return (unsigned) ((n + t - 1) / t); }
 
 // ---------------------------------------------------------------- hyper-connection
+constexpr int kGrNormThreads = 256;   // the GR norms' block: their reduction order, rs's bits
 __global__ void gr_norm_kernel(const float* __restrict__ R, const float* __restrict__ w, float eps,
                                float* __restrict__ xn, uint16_t* __restrict__ xn16) {
     __shared__ float sh[32];
@@ -126,8 +127,9 @@ __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __rest
 // blocks in flight (the 5070 Ti's 48 MB: 1.71x the pair at 2048 tokens against 1.41x without; on the 3090's 6 MB it
 // costs 8%).  The last tile's missing rows are zeros (a cp.async of 0 bytes): read from one row, they ran 2-3x slower.
 constexpr int UM_BM = 128, UM_BD = 32, UM_KC = 32, UM_LD = UM_KC + 8;   // tokens, columns a stream, k a slice, a row
+constexpr int kUpmixThreads = 256;   // gr_upmix_kernel's block: 8 warps, 4 by 2 over its tile
 template <bool PF>
-__global__ void __launch_bounds__(256, 2)
+__global__ void __launch_bounds__(kUpmixThreads, 2)
 gr_upmix_kernel(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ wu, const float* __restrict__ R,
                 const float* __restrict__ rs, const float* __restrict__ w, float* __restrict__ mixed,
                 uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h, int64_t T) {
@@ -138,17 +140,17 @@ gr_upmix_kernel(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ 
     const int64_t t0 = (int64_t) blockIdx.y * UM_BM;
     const int d0 = blockIdx.x * UM_BD;
     if (PF)
-        for (int i = tid; i < UM_BM * HC; i += 256) {
+        for (int i = tid; i < UM_BM * HC; i += kUpmixThreads) {
             const int64_t t = t0 + i / HC;
             if (t < T) asm volatile("prefetch.global.L2 [%0];" ::"l"(R + t * D + (i % HC) * N + d0));
         }
     auto stage = [&](int kc, int buf) {
-        for (int i = tid; i < UM_BM * (UM_KC / 8); i += 256) {
+        for (int i = tid; i < UM_BM * (UM_KC / 8); i += kUpmixThreads) {
             const int r = i / (UM_KC / 8), q = i % (UM_KC / 8);
             const bool in = t0 + r < T;
             cp_async16_fill(&sA[buf][r][q * 8], lo16 + (in ? t0 + r : 0) * LR + kc * UM_KC + q * 8, in ? 16 : 0);
         }
-        for (int i = tid; i < HC * UM_BD * (UM_KC / 8); i += 256) {
+        for (int i = tid; i < HC * UM_BD * (UM_KC / 8); i += kUpmixThreads) {
             const int r = i / (UM_KC / 8), q = i % (UM_KC / 8);
             cp_async16_fill(&sB[buf][r][q * 8],
                             wu + ((int64_t) (r / UM_BD) * N + d0 + r % UM_BD) * LR + kc * UM_KC + q * 8, 16);
@@ -227,14 +229,13 @@ gr_upmix_kernel(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ 
         }
 }
 // gr_write_kernel for one row (t, c), then gr_norm_rs_kernel's reduction over it with the next read's norm weights:
-// the same thread-to-element mapping (256 threads, stride 256) and block_sum, so rs and the BF16 image are the same
-// bits, and R is not read back
-constexpr int GRW_PER = N / 256;
-__global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict__ R, const float* __restrict__ bo,
-                                                               const float* __restrict__ inj, int64_t inj_ld,
-                                                               const float* __restrict__ w, float eps,
-                                                               float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
-                                                               const uint16_t* __restrict__ partial) {
+// the same thread-to-element mapping (kGrNormThreads threads and stride) and block_sum, so rs and the BF16 image are
+// the same bits, and R is not read back
+constexpr int GRW_PER = N / kGrNormThreads;
+__global__ void __launch_bounds__(kGrNormThreads)
+gr_write_norm_rs_kernel(float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj,
+                        int64_t inj_ld, const float* __restrict__ w, float eps, float* __restrict__ rs_out,
+                        uint16_t* __restrict__ xn16, const uint16_t* __restrict__ partial) {
     __shared__ float sh[32];
     const int64_t row = blockIdx.x;   // t * 4 + c
     const int64_t t = row / HC;
@@ -245,7 +246,7 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
     float ss = 0.0f;
 #pragma unroll
     for (int k = 0; k < GRW_PER; ++k) {
-        const int d = threadIdx.x + 256 * k;
+        const int d = threadIdx.x + kGrNormThreads * k;
         const float b = partial ? bo[t * N + d] + __half2float(__ushort_as_half(partial[t * N + d])) : bo[t * N + d];
         const float x = fmaf(b, sc, r[d]);
         r[d] = x;
@@ -256,7 +257,7 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
     if (threadIdx.x == 0) rs_out[row] = rs;
 #pragma unroll
     for (int k = 0; k < GRW_PER; ++k) {
-        const int d = threadIdx.x + 256 * k;
+        const int d = threadIdx.x + kGrNormThreads * k;
         xn16[row * N + d] = bf(v[k] * rs * w[c * N + d]);
     }
 }
@@ -501,7 +502,10 @@ __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __res
     o16[i] = hf(a[i] * (1.0f / (1.0f + expf(-qf[t * NH * 2 * HD + h * 2 * HD + HD + d]))));
 }
 
-// one block per (token, kv head, 64-value group[, side]); 64 threads
+// one block per (token, kv head, kKvGroup-value group[, side]); kKvGroup threads, its two warps' maximum the group's
+// scale
+constexpr int kKvGroup = 64;
+static_assert(kKvGroup == 64 && HD % kKvGroup == 0, "kv_append_kernel's two warps");
 __global__ void kv_append_kernel(const float* __restrict__ K, const float* __restrict__ V, int64_t pos0,
                                  const int32_t* __restrict__ table, int64_t page_size, uint16_t* k_pool,
                                  uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
@@ -509,7 +513,7 @@ __global__ void kv_append_kernel(const float* __restrict__ K, const float* __res
     const int64_t t = blockIdx.x;
     const int kvh = blockIdx.y, g = sides == 3 ? blockIdx.z >> 1 : blockIdx.z;
     const bool is_v = sides == 3 ? (blockIdx.z & 1) != 0 : sides == 2;
-    const int d = g * 64 + threadIdx.x;
+    const int d = g * kKvGroup + threadIdx.x;
     const float x = (is_v ? V : K)[t * NKV * HD + kvh * HD + d];
     const int64_t pos = pos0 + t;
     const int64_t page = table[pos / page_size];
@@ -520,7 +524,7 @@ __global__ void kv_append_kernel(const float* __restrict__ K, const float* __res
     }
     float a = fabsf(x);
     for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-    __shared__ float wm[2];
+    __shared__ float wm[kKvGroup / 32];
     if ((threadIdx.x & 31) == 0) wm[threadIdx.x >> 5] = a;
     __syncthreads();
     const float amax = fmaxf(wm[0], wm[1]);
@@ -531,8 +535,8 @@ __global__ void kv_append_kernel(const float* __restrict__ K, const float* __res
         q = __float2int_rn(x / sf);
         q = q < -127 ? -127 : (q > 127 ? 127 : q);
     }
-    (is_v ? v_q : k_q)[row * 256 + d] = (int8_t) q;
-    if (threadIdx.x == 0) (is_v ? v_scale : k_scale)[row * 4 + g] = sb;
+    (is_v ? v_q : k_q)[row * HD + d] = (int8_t) q;
+    if (threadIdx.x == 0) (is_v ? v_scale : k_scale)[row * (HD / kKvGroup) + g] = sb;
 }
 __global__ void to_f16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
@@ -902,8 +906,9 @@ void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const in
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                void* stream, int sides) {
     if (T <= 0 || sides < 1 || sides > 3) return;
-    kv_append_kernel<<<dim3((unsigned) T, 2, sides == 3 ? 8 : 4), 64, 0, (cudaStream_t) stream>>>(
-        K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, sides);
+    kv_append_kernel<<<dim3((unsigned) T, NKV, sides == 3 ? 2 * (HD / kKvGroup) : HD / kKvGroup), kKvGroup, 0,
+                       (cudaStream_t) stream>>>(K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale,
+                                                v_scale, sides);
     check("kv_append");
 }
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
@@ -927,11 +932,11 @@ void q8_to_bf16(const int8_t* q, const uint16_t* scales, int64_t n, uint16_t* y,
 }
 
 void gr_norm(const float* R, const float* w_norm, float eps, float* xn, uint16_t* xn16, int64_t T, void* stream) {
-    gr_norm_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(R, w_norm, eps, xn, xn16);
+    gr_norm_kernel<<<(unsigned) (T * HC), kGrNormThreads, 0, (cudaStream_t) stream>>>(R, w_norm, eps, xn, xn16);
     check("gr_norm");
 }
 void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream) {
-    gr_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(R, w_norm, eps, rs, xn16);
+    gr_norm_rs_kernel<<<(unsigned) (T * HC), kGrNormThreads, 0, (cudaStream_t) stream>>>(R, w_norm, eps, rs, xn16);
     check("gr_norm_rs");
 }
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
@@ -957,14 +962,14 @@ void gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
     const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
     const cudaStream_t s = (cudaStream_t) stream;
     if (pf.load() == 1)
-        gr_upmix_kernel<true><<<grid, 256, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
-    else gr_upmix_kernel<false><<<grid, 256, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        gr_upmix_kernel<true><<<grid, kUpmixThreads, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+    else gr_upmix_kernel<false><<<grid, kUpmixThreads, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
     check("gr_upmix");
 }
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, const uint16_t* partial) {
-    gr_write_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, inj_ld, w_norm, eps, rs,
-                                                                                    xn16, partial);
+    gr_write_norm_rs_kernel<<<(unsigned) (T * HC), kGrNormThreads, 0, (cudaStream_t) stream>>>(
+        R, bo, inj, inj_ld, w_norm, eps, rs, xn16, partial);
     check("gr_write_norm_rs");
 }
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream) {

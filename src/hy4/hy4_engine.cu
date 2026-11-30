@@ -1970,9 +1970,9 @@ struct Engine {
         size_t li = 0;
         if (s == 0) {
             K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, g.n_vocab, tok_d, T, N, emb, st);
-            if (vision) lamina::kernels::put_rows<<<T, 256, 0, st>>>(emb, img_rows_d, img_slot_d, N);
+            if (vision) lamina::kernels::put_rows<<<T, hy4k::kThreads, 0, st>>>(emb, img_rows_d, img_slot_d, N);
             hy4k::k_streams_init<<<T, hy4k::kThreads, 0, st>>>(emb, X, hc, N);
-            hy4k::k_swa_cells<<<T, 256, 0, st>>>(pos_d, (int) g.n_swa, (int) ring, cells_swa, n_swa);
+            hy4k::k_swa_cells<<<T, hy4k::kThreads, 0, st>>>(pos_d, (int) g.n_swa, (int) ring, cells_swa, n_swa);
             ph(0);
         } else {
             const int lm = moe_layers[(size_t) s - 1];
@@ -1993,7 +1993,7 @@ struct Engine {
         // the head: the streams reduced, output_norm, the BF16 head
         hc_pre(m->ohc_fn, m->ohc_scale, m->ohc_base, hc, 0.f, nullptr, m->out_norm, T);
         K::bf16_gemv_fp32_mmvf_multi(xn, m->head, logits, N, g.n_vocab, T, st);
-        if (hring) hy4k::k_ring_store<<<T, 256, 0, st>>>(xn, hring, pos_d, kHRing, N);
+        if (hring) hy4k::k_ring_store<<<T, hy4k::kThreads, 0, st>>>(xn, hring, pos_d, kHRing, N);
     }
 
     /// Engram, the attention, and the FFN's input (xn, its q8_1 rows in xq; iHC's post weights in `post`)
@@ -2006,8 +2006,8 @@ struct Engine {
                                                              erows, eh, ed, kEngramEps);
             quant(erows, T, (int64_t) eh * ed, erq);
             mmvq(l.e_kv, erq, ekv, T);
-            hy4k::k_engram_mix<<<T, 256, 0, st>>>(X, ekv, l.e_kv_b, l.e_gate, l.e_gamma, l.e_hcs, evalid, hc, N,
-                                                  kEngramEps);
+            hy4k::k_engram_mix<<<T, hy4k::kThreads, 0, st>>>(X, ekv, l.e_kv_b, l.e_gate, l.e_gamma, l.e_hcs, evalid, hc,
+                                                             N, kEngramEps);
             ph(1);
         }
         const bool xq_made = hc_pre(l.hca_fn, l.hca_scale, l.hca_base, 2 * hc, g.hc_mag, post, l.attn_norm, T, true);
@@ -2015,8 +2015,8 @@ struct Engine {
         const bool post_fused = fuse && trace < 3;
         attend(l, T, xq_made, post_fused);
         if (post_fused)   // the post-attention norm and iHC's post in one
-            hy4k::k_rms_post<<<dim3((unsigned) ((N + 255) / 256), T), 256, 0, st>>>(y, nullptr, l.post_attn, X, post,
-                                                                                    hc, N, g.eps);
+            hy4k::k_rms_post<<<dim3(blocks(N), T), hy4k::kThreads, 0, st>>>(y, nullptr, l.post_attn, X, post, hc, N,
+                                                                            g.eps);
         else hc_post(T);
         if (!hc_pre(l.hcf_fn, l.hcf_scale, l.hcf_base, 2 * hc, g.hc_mag, post, l.ffn_norm, T, true))
             quant(xn, T, N, xq);
@@ -2042,8 +2042,8 @@ struct Engine {
         mmvq(l.gate, xq, gt, T, s2);
         mmvq(l.q_a, xq, qa, T);
         if (fz && g.q_lora % 256 == 0) {
-            hy4k::k_rms_q<<<T, 256, 0, st>>>(qa, (int) g.q_lora, l.q_a_norm, reinterpret_cast<K::BlockQ8_1*>(qrq),
-                                             (int) g.q_lora, g.eps);
+            hy4k::k_rms_q<<<T, hy4k::kThreads, 0, st>>>(qa, (int) g.q_lora, l.q_a_norm,
+                                                        reinterpret_cast<K::BlockQ8_1*>(qrq), (int) g.q_lora, g.eps);
         } else {
             hy4k::k_rms<<<T, hy4k::kThreads, 0, st>>>(qa, (int) g.q_lora, l.q_a_norm, qa, (int) g.q_lora,
                                                       (int) g.q_lora, g.eps);
@@ -2075,11 +2075,11 @@ struct Engine {
         mmvq(l.q_b, qrq, q, T);
         ph(3);
         if (fz && g.nope() % 32 == 0 && g.n_rot <= 64) {
-            hy4k::k_qsplit_rope_q<<<dim3(H, T), 256, 0, st>>>(q, reinterpret_cast<K::BlockQ8_1*>(qnq), qabs, H,
-                                                              (int) g.k_head, (int) g.nope(), (int) g.n_rot, pos_d,
-                                                              l.theta, mr);
+            hy4k::k_qsplit_rope_q<<<dim3(H, T), hy4k::kThreads, 0, st>>>(q, reinterpret_cast<K::BlockQ8_1*>(qnq), qabs,
+                                                                         H, (int) g.k_head, (int) g.nope(),
+                                                                         (int) g.n_rot, pos_d, l.theta, mr);
         } else {
-            hy4k::k_q_split<<<dim3(H, T), 256, 0, st>>>(q, qnope, qabs, H, (int) g.k_head, (int) g.nope());
+            hy4k::k_q_split<<<dim3(H, T), hy4k::kThreads, 0, st>>>(q, qnope, qabs, H, (int) g.k_head, (int) g.nope());
             hy4k::k_rope_norm<<<dim3(H, T), 32, 0, st>>>(qabs, H, hy4k::kKvRow, hy4k::kLatent, (int) g.n_rot, pos_d, 0,
                                                          l.theta, mr);
             quant(qnope, (int64_t) T * H, g.nope(), qnq);
@@ -2093,7 +2093,8 @@ struct Engine {
             const int per = std::max(64, (ld / 16 + 31) / 32 * 32), n_split = (ld + per - 1) / per;
             (l.kv_q8
                  ? hy4p::k_attn_dec<true>
-                 : hy4p::k_attn_dec<false>) <<<dim3(n_split, H / hy4p::kQRows, T), 256, sizeof(hy4p::AttnSmem), st>>>(
+                 : hy4p::k_attn_dec<
+                       false>) <<<dim3(n_split, H / hy4p::kQRows, T), hy4p::kAttnThreads, sizeof(hy4p::AttnSmem), st>>>(
                 qabs, l.kv, cells, counts, ld, H, per, 1.0f / sqrtf((float) g.k_head), part, n_split);
             if (fz)
                 hy4k::k_mla_merge<true>
@@ -2102,7 +2103,8 @@ struct Engine {
         } else {
             const int n_chunks = (ld + hy4k::kAttnChunk - 1) / hy4k::kAttnChunk;
             const size_t smem = (size_t) hy4k::kAttnChunk * hy4k::kKvRowPad * sizeof(__half);
-            (l.kv_q8 ? hy4k::k_mla_chunk<true> : hy4k::k_mla_chunk<false>) <<<dim3(n_chunks, T), 256, smem, st>>>(
+            (l.kv_q8 ? hy4k::k_mla_chunk<true>
+                     : hy4k::k_mla_chunk<false>) <<<dim3(n_chunks, T), hy4k::kThreads, smem, st>>>(
                 qabs, l.kv, cells, counts, ld, H, 1.0f / sqrtf((float) g.k_head), part, n_chunks);
             hy4k::k_mla_merge<false><<<dim3(H, T), 128, 0, st>>>(part, l.sinks, att, H, n_chunks);
         }
@@ -2147,8 +2149,8 @@ struct Engine {
         const size_t smem = ((size_t) ih * idd + ih) * sizeof(float);
         hy4k::k_index_scores_pos<<<dim3(kScoreBlocks, T), hy4k::kThreads, smem, is>>>(
             iq, iw, l.pooled, pos_d, pool_n, reach, ih, idd, scores, (int) (ctx / pool_n));
-        hy4k::k_select_cells<<<T, 1024, 0, is>>>(scores, (int) (ctx / pool_n), pos_d, pool_n, reach, cells_sel,
-                                                 (int) g.idx_top_k, n_sel);
+        hy4k::k_select_cells<<<T, hy4k::kSelectThreads, 0, is>>>(scores, (int) (ctx / pool_n), pos_d, pool_n, reach,
+                                                                 cells_sel, (int) g.idx_top_k, n_sel);
     }
 
     void dense_ffn(Layer& l, int T) {
@@ -2289,7 +2291,7 @@ struct Engine {
         const bool post_fused = fuse && trace < 3;
         moe_out(l, T, post_fused);
         if (post_fused)   // y + the shared expert's, the FFN's norm and iHC's post in one
-            hy4k::k_rms_post<<<dim3((unsigned) ((m->g.n_embd + 255) / 256), T), 256, 0, st>>>(
+            hy4k::k_rms_post<<<dim3(blocks(m->g.n_embd), T), hy4k::kThreads, 0, st>>>(
                 y, sy, l.post_ffw, X, post, (int) m->g.hc, (int) m->g.n_embd, m->g.eps);
         else hc_post(T);
     }
@@ -2301,9 +2303,9 @@ struct Engine {
         const auto& g = m->g;
         const int N = (int) g.n_embd, hc = (int) g.hc;
         const bool fq = with_q && fuse_pre && wn != nullptr && N % 256 == 0;
-        hy4k::k_hc_pre1<<<dim3(hy4k::kHcSlices, T), 256, 0, st>>>(X, fn, hc * N, m_mix, hc_part);
-        hy4k::k_hc_pre2<<<T, 256, 0, st>>>(X, hc_part, scale, base, hc, N, m_mix, g.eps, g.hc_eps, mag, post_out, xh,
-                                           wn, xn, g.eps, fq ? (void*) xq : nullptr);
+        hy4k::k_hc_pre1<<<dim3(hy4k::kHcSlices, T), hy4k::kThreads, 0, st>>>(X, fn, hc * N, m_mix, hc_part);
+        hy4k::k_hc_pre2<<<T, hy4k::kThreads, 0, st>>>(X, hc_part, scale, base, hc, N, m_mix, g.eps, g.hc_eps, mag,
+                                                      post_out, xh, wn, xn, g.eps, fq ? (void*) xq : nullptr);
         return fq;
     }
     /// The entries the slots hold grouped by expert (expert_groups.cuh's scan form, or the serial one for more)
@@ -2320,7 +2322,7 @@ struct Engine {
     /// iHC's post of the decode's T rows: X += y * post, a thread a column of every stream
     void hc_post(int T) {
         const int N = (int) m->g.n_embd;
-        hy4k::k_hc_post<<<dim3((unsigned) ((N + 255) / 256), T), 256, 0, st>>>(X, y, post, (int) m->g.hc, N);
+        hy4k::k_hc_post<<<dim3(blocks(N), T), hy4k::kThreads, 0, st>>>(X, y, post, (int) m->g.hc, N);
     }
     /// The MoE layer's output in y: the CPU's rows merged, the weighted sum, routed_up, the shared expert added, the
     /// norm `post_fused`: y left as routed_up's (the caller adds the shared expert's and norms it with iHC's post)
@@ -2328,11 +2330,11 @@ struct Engine {
         const auto& g = m->g;
         const int N = (int) g.n_embd, Kk = (int) g.top_k, Ld = (int) g.n_latent;
         if (fuse && trace < 3 && Ld % 256 == 0) {
-            hy4k::k_moe_end_q<<<dim3((unsigned) (Ld / 256), T), 256, 0, st>>>(
+            hy4k::k_moe_end_q<<<dim3((unsigned) (Ld / hy4k::kThreads), T), hy4k::kThreads, 0, st>>>(
                 parts, h_out_d, h_miss_d, wts, reinterpret_cast<K::BlockQ8_1*>(moeq), Kk, Ld);
         } else {
             lamina::kernels::merge_cpu_rows<<<T * Kk, hy4k::kThreads, 0, st>>>(parts, h_out_d, h_miss_d, Ld);
-            hy4k::k_moe_sum<<<dim3((unsigned) ((Ld + 255) / 256), T), 256, 0, st>>>(parts, wts, moe, Kk, Ld);
+            hy4k::k_moe_sum<<<dim3(blocks(Ld), T), hy4k::kThreads, 0, st>>>(parts, wts, moe, Kk, Ld);
             quant(moe, T, Ld, moeq);
         }
         mmvq(l.r_up, moeq, y, T);
@@ -2359,7 +2361,7 @@ struct Engine {
         CK(cudaMemcpyAsync(tok_d, h_tok, (size_t) T * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(pos_d, h_pos, (size_t) T * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(mtp_src, h_src, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        hy4k::k_gather_states<<<T, 256, 0, st>>>(hring, mtp_h, mtp_src, mtp_hs, N);
+        hy4k::k_gather_states<<<T, hy4k::kThreads, 0, st>>>(hring, mtp_h, mtp_src, mtp_hs, N);
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, g.n_vocab, tok_d, T, N, emb, st);
         hy4k::k_rms<<<T, hy4k::kThreads, 0, st>>>(emb, N, m->mtp_enorm, mtp_cat, 2 * N, N, g.eps);
         hy4k::k_rms<<<T, hy4k::kThreads, 0, st>>>(mtp_hs, N, m->mtp_hnorm, mtp_cat + N, 2 * N, N, g.eps);
@@ -2405,9 +2407,9 @@ struct Engine {
         const auto& d = m->dfly;
         const int N = (int) g.n_embd;
         for (size_t i = 0; i < d.layers.size(); ++i)
-            hy4k::k_dfly_cells_d<<<W, 256, 0, st>>>(snap_cells, snap_n, dfly_prm_d, (int) i, kMaxT, (int) g.idx_top_k,
-                                                    dfly_cells + i * d.width * (size_t) dfly_ld, dfly_n + i * d.width,
-                                                    dfly_ld);
+            hy4k::k_dfly_cells_d<<<W, hy4k::kThreads, 0, st>>>(
+                snap_cells, snap_n, dfly_prm_d, (int) i, kMaxT, (int) g.idx_top_k,
+                dfly_cells + i * d.width * (size_t) dfly_ld, dfly_n + i * d.width, dfly_ld);
         // the block's rows; row 0 += gate * eh_proj([enorm(row 0) | hnorm(the trunk's state of anchor - 1)])
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, g.n_vocab, tok_d, W, N, dfly_h, st);
         if (dump) {
@@ -2415,7 +2417,7 @@ struct Engine {
             CK(cudaMemcpyAsync(dfly_dump_emb.data(), dfly_h, dfly_dump_emb.size() * 4, cudaMemcpyDeviceToHost, st));
         }
         hy4k::k_rms<<<1, hy4k::kThreads, 0, st>>>(dfly_h, N, d.enorm, dfly_cat, 2 * N, N, g.eps);
-        hy4k::k_ring_row<<<(N + 255) / 256, 256, 0, st>>>(hring, dfly_prm_d, dfly_ring, N);
+        hy4k::k_ring_row<<<blocks(N), hy4k::kThreads, 0, st>>>(hring, dfly_prm_d, dfly_ring, N);
         hy4k::k_rms<<<1, hy4k::kThreads, 0, st>>>(dfly_ring, N, d.hnorm, dfly_cat + N, 2 * N, N, g.eps);
         quant(dfly_cat, 1, 2 * N, dfly_catq);
         mmvq(d.eh_proj, dfly_catq, dfly_d, 1);
@@ -2681,7 +2683,7 @@ struct Engine {
     /// (1 / sum exp(l - max)) by k_pick, 8 bytes to the host; -1 once the drafts' joint probability falls below
     /// --spec-min-p (`joint` the product so far)
     int32_t pick_draft(const float* lg_d, double& joint) {
-        hy4k::k_pick<<<1, 1024, 0, st>>>(lg_d, (int) m->g.n_vocab, pick_d);
+        hy4k::k_pick<<<1, hy4k::kPickThreads, 0, st>>>(lg_d, (int) m->g.n_vocab, pick_d);
         CK(cudaMemcpyAsync(h_pick, pick_d, 8, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
         if (spec_min_p > 0.f) {
@@ -4079,7 +4081,7 @@ struct Prompt {
             erawc = eraw + (size_t) r0 * ew;
             evalidc = evalid + r0;
             if (ts != hids_T && ts <= cap) {
-                hy4p::k_head_ids<<<(unsigned) ((kG * ts + 255) / 256), 256, 0, st>>>(hids, kG, ts);
+                hy4p::k_head_ids<<<blocks(kG * ts), hy4k::kThreads, 0, st>>>(hids, kG, ts);
                 hy4p::k_head_bounds<<<1, 64, 0, st>>>(hb, kG, ts);
                 hids_T = ts;
             }
@@ -4143,8 +4145,8 @@ struct Prompt {
         // the head over the last row; with the MTP block kept up, every row's normed final hidden (y) for its catch-up;
         // with DFly's, the last row's in the ring (its picks kept above)
         if (E.drafts_on && m->has_mtp) {
-            hy4k::k_hc_pre<<<T, 256, 0, st>>>(X, m->ohc_fn, m->ohc_scale, m->ohc_base, hc, N, hc, g.eps, g.hc_eps, 0.f,
-                                              nullptr, xh, m->out_norm, y, g.eps);
+            hy4k::k_hc_pre<<<T, hy4k::kThreads, 0, st>>>(X, m->ohc_fn, m->ohc_scale, m->ohc_base, hc, N, hc, g.eps,
+                                                         g.hc_eps, 0.f, nullptr, xh, m->out_norm, y, g.eps);
             K::bf16_gemv_fp32_mmvf_multi(y + (size_t) (T - 1) * N, m->head, E.logits, N, g.n_vocab, 1, st);
             // the ring as of each snapshot inside the chunk (the block's first row after a restore there takes the
             // state of the row before): the ring before the chunk, the chunk's rows up to the snapshot; before the
@@ -4160,11 +4162,11 @@ struct Prompt {
             mtp_catch_up(T, p0);
         } else {
             const float* Xl = X + (size_t) (T - 1) * hc * N;
-            hy4k::k_hc_pre<<<1, 256, 0, st>>>(Xl, m->ohc_fn, m->ohc_scale, m->ohc_base, hc, N, hc, g.eps, g.hc_eps, 0.f,
-                                              nullptr, xh, m->out_norm, xn, g.eps);
+            hy4k::k_hc_pre<<<1, hy4k::kThreads, 0, st>>>(Xl, m->ohc_fn, m->ohc_scale, m->ohc_base, hc, N, hc, g.eps,
+                                                         g.hc_eps, 0.f, nullptr, xh, m->out_norm, xn, g.eps);
             K::bf16_gemv_fp32_mmvf_multi(xn, m->head, E.logits, N, g.n_vocab, 1, st);
             if (E.drafts_on) {
-                hy4k::k_ring_store<<<1, 256, 0, st>>>(xn, E.hring, pos_d + (T - 1), Engine::kHRing, N);
+                hy4k::k_ring_store<<<1, hy4k::kThreads, 0, st>>>(xn, E.hring, pos_d + (T - 1), Engine::kHRing, N);
                 E.snap_base = p0 + T - 1;
                 E.snap_rows = 1;
             }
@@ -4212,11 +4214,11 @@ struct Prompt {
         // states: sy row 0 from the ring (zeros at position 0), rows 1 .. from y
         E.h_src[0] = Engine::ring_src(p0);
         CK(cudaMemcpyAsync(E.mtp_src, E.h_src, 4, cudaMemcpyHostToDevice, st));
-        hy4k::k_gather_states<<<1, 256, 0, st>>>(E.hring, nullptr, E.mtp_src, sy, N);
+        hy4k::k_gather_states<<<1, hy4k::kThreads, 0, st>>>(E.hring, nullptr, E.mtp_src, sy, N);
         if (T > 1) CK(cudaMemcpyAsync(sy + N, y, (size_t) (T - 1) * N * 4, cudaMemcpyDeviceToDevice, st));
         const int keep = std::min(T, (int) Engine::kHRing);
-        hy4k::k_ring_store<<<keep, 256, 0, st>>>(y + (size_t) (T - keep) * N, E.hring, pos_d + (T - keep),
-                                                 Engine::kHRing, N);
+        hy4k::k_ring_store<<<keep, hy4k::kThreads, 0, st>>>(y + (size_t) (T - keep) * N, E.hring, pos_d + (T - keep),
+                                                            Engine::kHRing, N);
         // [enorm(embedding) | hnorm(state)] in X (free now: 2N of its hc N a row), eh_proj into emb, its attention
         hy4k::k_rms<<<T, hy4k::kThreads, 0, st>>>(emb, N, m->mtp_enorm, X, 2 * N, N, g.eps);
         hy4k::k_rms<<<T, hy4k::kThreads, 0, st>>>(sy, N, m->mtp_hnorm, X + N, 2 * N, N, g.eps);
@@ -4238,16 +4240,16 @@ struct Prompt {
                 const int n = std::min(kSub, T - r0);
                 q8(erows + (size_t) r0 * w, n, w, subq);
                 dense(l.e_kv, subq, n, ekv);
-                hy4k::k_engram_mix<<<n, 256, 0, st>>>(Xc + (size_t) r0 * hc * N, ekv, l.e_kv_b, l.e_gate, l.e_gamma,
-                                                      l.e_hcs, evalidc + r0, hc, N, kEngramEps);
+                hy4k::k_engram_mix<<<n, hy4k::kThreads, 0, st>>>(Xc + (size_t) r0 * hc * N, ekv, l.e_kv_b, l.e_gate,
+                                                                 l.e_gamma, l.e_hcs, evalidc + r0, hc, N, kEngramEps);
             }
         }
-        hy4k::k_hc_pre<<<T, 256, 0, st>>>(Xc, l.hca_fn, l.hca_scale, l.hca_base, hc, N, 2 * hc, g.eps, g.hc_eps,
-                                          g.hc_mag, postc, xh, l.attn_norm, xn, g.eps);
+        hy4k::k_hc_pre<<<T, hy4k::kThreads, 0, st>>>(Xc, l.hca_fn, l.hca_scale, l.hca_base, hc, N, 2 * hc, g.eps,
+                                                     g.hc_eps, g.hc_mag, postc, xh, l.attn_norm, xn, g.eps);
         attend(l, T, p0);
         hy4k::k_hc_post<<<dim3(1, T), hy4k::kThreads, 0, st>>>(Xc, y, postc, hc, N);
-        hy4k::k_hc_pre<<<T, 256, 0, st>>>(Xc, l.hcf_fn, l.hcf_scale, l.hcf_base, hc, N, 2 * hc, g.eps, g.hc_eps,
-                                          g.hc_mag, postc, xh, l.ffn_norm, xn, g.eps);
+        hy4k::k_hc_pre<<<T, hy4k::kThreads, 0, st>>>(Xc, l.hcf_fn, l.hcf_scale, l.hcf_base, hc, N, 2 * hc, g.eps,
+                                                     g.hc_eps, g.hc_mag, postc, xh, l.ffn_norm, xn, g.eps);
         q8(xn, T, N, xq);
     }
 
@@ -4320,11 +4322,11 @@ struct Prompt {
             kb.ld_dst = hy4k::kLatent;
             devs[0].mmq->run(kb, st);
             if (l.swa)
-                hy4p::k_attn_prompt<false><<<T, 256, sizeof(hy4p::AttnSmem), st>>>(
+                hy4p::k_attn_prompt<false><<<T, hy4p::kAttnThreads, sizeof(hy4p::AttnSmem), st>>>(
                     ql, qg, lin, nullptr, nullptr, 0, posc, n_swa, lin0, l.sinks + h0, scale);
             else
                 (l.kv_q8 ? hy4p::k_attn_prompt<true, true>
-                         : hy4p::k_attn_prompt<true, false>) <<<T, 256, sizeof(hy4p::AttnSmem), st>>>(
+                         : hy4p::k_attn_prompt<true, false>) <<<T, hy4p::kAttnThreads, sizeof(hy4p::AttnSmem), st>>>(
                     ql, qg, l.kv, cells, ncells, (int) g.idx_top_k, posc, 0, 0, l.sinks + h0, scale);
             q8(ql, (int64_t) kG * T, hy4k::kLatent, hdq, 8, hids);
             MMQ::Product vb = kb;
@@ -4391,9 +4393,9 @@ struct Prompt {
                                            hy4k::kThreads, 0, st>>>(iq, iw, l.pooled, posc, pool_n, reach, r0, rr, per,
                                                                     scores, ld);
             }
-            hy4k::k_select_cells<<<rr, 1024, 0, st>>>(scores, ld, posc + r0, pool_n, reach,
-                                                      cells + (size_t) r0 * g.idx_top_k, (int) g.idx_top_k,
-                                                      ncells + r0);
+            hy4k::k_select_cells<<<rr, hy4k::kSelectThreads, 0, st>>>(scores, ld, posc + r0, pool_n, reach,
+                                                                      cells + (size_t) r0 * g.idx_top_k,
+                                                                      (int) g.idx_top_k, ncells + r0);
         }
     }
 
@@ -4601,9 +4603,9 @@ struct Prompt {
         dn.dst = d.rows;
         dn.ld_dst = Ld;
         d.mmq->run(dn, d.st);
-        hy4p::k_accum_runs<<<gr.n_runs, 256, 0, d.st>>>(d.rows, d.plan + gr.o_rtok, d.plan + gr.o_rstart,
-                                                        d.plan + gr.o_rent,
-                                                        reinterpret_cast<const float*>(d.plan + gr.o_rw), acc, Ld);
+        hy4p::k_accum_runs<<<gr.n_runs, hy4k::kThreads, 0, d.st>>>(
+            d.rows, d.plan + gr.o_rtok, d.plan + gr.o_rstart, d.plan + gr.o_rent,
+            reinterpret_cast<const float*>(d.plan + gr.o_rw), acc, Ld);
     }
 
     /// GPU d's share of half hf's experts (T rows from row r0 of the chunk): its plan, its input (a tier's from the

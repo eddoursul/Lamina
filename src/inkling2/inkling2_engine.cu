@@ -4150,8 +4150,8 @@ struct Engine {
     /// (attn_rows_kernel), each row's sums what they are when it is scored alone
     void scan(const ik::AttnIn& at, int T, cudaStream_t s) {
         const dim3 grid((unsigned) at.n_chunks, (unsigned) at.HK);
-        if (kv_q8) ik::attn_rows_kernel<true><<<grid, 256, 0, s>>>(at, T);
-        else ik::attn_rows_kernel<false><<<grid, 256, 0, s>>>(at, T);
+        if (kv_q8) ik::attn_rows_kernel<true><<<grid, ik::kRowsThreads, 0, s>>>(at, T);
+        else ik::attn_rows_kernel<false><<<grid, ik::kRowsThreads, 0, s>>>(at, T);
     }
     /// The cards' sums are in pinned memory: the next segment takes them
     void seg_begin() {
@@ -4796,7 +4796,7 @@ struct Engine {
         if (!nan_probe || nan_found) return;
         const long long n = (long long) (rows * width), none = -1;
         CK(cudaMemcpyAsync(nan_at, &none, 8, cudaMemcpyHostToDevice, st));
-        ik::nonfinite_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(x, n, nan_at);
+        ik::nonfinite_kernel<<<(unsigned) ((n + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(x, n, nan_at);
         long long at = -1;
         CK(cudaMemcpyAsync(&at, nan_at, 8, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
@@ -4940,7 +4940,8 @@ struct Engine {
     void mmb(Rows& R, const Mat& W, int input, const float* xf, float* y, int T) {
         if (W.type == GgmlType::BF16) {   // BF16: its floats, then a GEMM
             const long long n = (long long) W.n_out * W.n_in;
-            ik::bf16_floats_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>((const uint16_t*) W.d, R.wf, n);
+            ik::bf16_floats_kernel<<<(unsigned) ((n + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(
+                (const uint16_t*) W.d, R.wf, n);
             gemm(R, R.wf, W.n_out, W.n_in, xf, T, y);
             return;
         }
@@ -5014,10 +5015,12 @@ struct Engine {
             N % (2 * N / S) == 0 && 65 * S <= 2 * N) {
             float* const part = R.cz;   // (the slices' sums, then their rows' squares: z's room, 2 N a row)
             float* const sq = R.cz + (size_t) S * T * 64;
-            ik::gate_h_part_kernel<<<dim3((unsigned) bt, (unsigned) S), 256, 0, st>>>(u, msg, Dm, part, sq, T, N);
-            ik::gate_h_join_kernel<<<(unsigned) ((T * 64 + 255) / 256), 256, 0, st>>>(part, sq, R.ctl_h, T, N, S);
-            ik::gate_apply_rows_kernel<<<dim3((unsigned) (N / 64), (unsigned) bt), 256, 0, st>>>(u, msg, R.ctl_h, G, F,
-                                                                                                 out, T, N);
+            ik::gate_h_part_kernel<<<dim3((unsigned) bt, (unsigned) S), ik::kGateThreads, 0, st>>>(u, msg, Dm, part, sq,
+                                                                                                   T, N);
+            ik::gate_h_join_kernel<<<(unsigned) ((T * 64 + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(
+                part, sq, R.ctl_h, T, N, S);
+            ik::gate_apply_rows_kernel<<<dim3((unsigned) (N / 64), (unsigned) bt), ik::kGateThreads, 0, st>>>(
+                u, msg, R.ctl_h, G, F, out, T, N);
             return;
         }
         ik::ctrl_cat_kernel<<<(unsigned) T, ik::kTB, 0, st>>>(u, msg, R.cz, N);
@@ -5025,10 +5028,12 @@ struct Engine {
         gemm(R, G, N, rank, R.ctl_h, T, R.cs1);
         gemm(R, F, N, rank, R.ctl_h, T, R.cs2);
         const long long cnt = (long long) T * N;
-        ik::ctrl_gate_kernel<<<(unsigned) ((cnt + 255) / 256), 256, 0, st>>>(u, msg, R.cs1, R.cs2, out, cnt);
+        ik::ctrl_gate_kernel<<<(unsigned) ((cnt + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(u, msg, R.cs1, R.cs2,
+                                                                                               out, cnt);
     }
     void conv_keep(float* state, const float* raw, int n, int T) {
-        ik::conv_state_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(state, raw, n, T, (int) m->g.n_conv);
+        ik::conv_state_kernel<<<(unsigned) ((n + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(state, raw, n, T,
+                                                                                              (int) m->g.n_conv);
     }
     // ---- the checkpoints inside a chunk: a visit's parts through the current card's MarkBufs
     /// The next device buffer of a window visit's ring, once its last copy to the host has landed (waited for on the
@@ -5140,7 +5145,7 @@ struct Engine {
         a.pptr = R.pptr;
         a.slots = L.slots;
         a.stride = L.stride;
-        ik::group_mark_kernel<<<(unsigned) ((n_ent + 255) / 256), 256, 0, st>>>(a);
+        ik::group_mark_kernel<<<(unsigned) ((n_ent + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(a);
         ik::group_kernel<<<(unsigned) E, 64, 0, st>>>(a);
         const int c = at_sat ? 1 : 0;
         CK(cudaEventRecord(lag_ev[c][lag_n[c] % kLag], st));
@@ -5370,15 +5375,15 @@ struct Engine {
                 const int b0 = R.bounds_h[i], n = R.bounds_h[i + 1] - b0;
                 if (n == 0) continue;
                 const long long cnt = (long long) w_rows * w_cols;
-                ik::bf16_floats_kernel<<<(unsigned) ((cnt + 255) / 256), 256, 0, st>>>(
+                ik::bf16_floats_kernel<<<(unsigned) ((cnt + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(
                     (const uint16_t*) (blob_at(i) + off), R.wf, cnt);
                 gemm(R, R.wf, w_rows, w_cols, x + (size_t) b0 * w_cols, n, y + (size_t) b0 * w_rows);
             }
         };
         if (L.gl.gu_type == GgmlType::BF16) {   // the entries' inputs in their experts' order first
             const long long cnt = (long long) n_ent * N;
-            ik::rows_index_kernel<<<(unsigned) ((cnt + 255) / 256), 256, 0, st>>>(R.nrm, R.ent_row, R.rows, n_ent, N,
-                                                                                  0);
+            ik::rows_index_kernel<<<(unsigned) ((cnt + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(
+                R.nrm, R.ent_row, R.rows, n_ent, N, 0);
             bf16_product(0, 2 * F, N, R.rows, R.gu);
         } else if (tc_gu) {   // (the halves in the rows' buffer, which the down product fills after)
             tc_product(0, L.gl.gu_row, 2 * F, N, R.nrm, R.ent_row, R.rows, nullptr, R.gu);
@@ -5395,13 +5400,14 @@ struct Engine {
             launch(0);
         }
         const long long cnt = (long long) n_ent * F;
-        ik::situ_rows_kernel<<<(unsigned) ((cnt + 255) / 256), 256, 0, st>>>(R.gu, R.ent_exp, L.gu_scale, R.h, n_ent, F,
-                                                                             g.situ_beta, g.situ_lbeta);
+        ik::situ_rows_kernel<<<(unsigned) ((cnt + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(
+            R.gu, R.ent_exp, L.gu_scale, R.h, n_ent, F, g.situ_beta, g.situ_lbeta);
         if (L.gl.d_type == GgmlType::BF16) {   // (gu is free again: the down rows in the experts' order, then to their
                                                // entries)
             bf16_product(L.gl.down_off, N, F, R.h, R.gu);
             const long long all = (long long) n_ent * N;
-            ik::rows_index_kernel<<<(unsigned) ((all + 255) / 256), 256, 0, st>>>(R.gu, R.ent_dst, R.rows, n_ent, N, 1);
+            ik::rows_index_kernel<<<(unsigned) ((all + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(
+                R.gu, R.ent_dst, R.rows, n_ent, N, 1);
         } else if (tc_d) {   // (h's halves in the gate/up product's MMQ image, free by now)
             tc_product(L.gl.down_off, L.gl.d_row, N, F, R.h, nullptr, R.tq, R.ent_dst, R.rows);
         } else {
@@ -5460,7 +5466,8 @@ struct Engine {
         CK(cudaMemcpyAsync(x_rows, crow_p, (size_t) k * N * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(x_dst, cdst_p, (size_t) k * 4, cudaMemcpyHostToDevice, st));
         const long long all = (long long) k * N;
-        ik::rows_index_kernel<<<(unsigned) ((all + 255) / 256), 256, 0, st>>>(x_rows, x_dst, R.rows, k, N, 1);
+        ik::rows_index_kernel<<<(unsigned) ((all + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(x_rows, x_dst, R.rows,
+                                                                                                k, N, 1);
     }
 
     /// Visit v over T rows of R at positions p0 ..: x in, x out
@@ -5675,8 +5682,8 @@ struct Engine {
                           L.ext};
             tick_part("q, k, v: q's and r's clips");
             run("a: bias by cell", [&] {
-                if (Rr == 16) ik::bias_ring_kernel<4><<<(unsigned) T, 256, 0, st>>>(rb);
-                else ik::bias_ring_kernel<0><<<(unsigned) T, 256, 0, st>>>(rb);
+                if (Rr == 16) ik::bias_ring_kernel<4><<<(unsigned) T, ik::kTB, 0, st>>>(rb);
+                else ik::bias_ring_kernel<0><<<(unsigned) T, ik::kTB, 0, st>>>(rb);
             });
             tick_part("q, k, v: the bias by cell");
         }
@@ -5735,8 +5742,8 @@ struct Engine {
             });
         tick_part("q, k, v: the states kept");
         if (slide) {
-            ik::ring_to_range_kernel<<<dim3((unsigned) (win - 1), 2), 256, 0, st>>>(V.cells, R.wk, R.wv, (long long) p0,
-                                                                                    win, (int) cell_bytes);
+            ik::ring_to_range_kernel<<<dim3((unsigned) (win - 1), 2), ik::kTB, 0, st>>>(
+                V.cells, R.wk, R.wv, (long long) p0, win, (int) cell_bytes);
             cells.k = R.wk;
             cells.v = R.wv;
             cells.first = p0 - (win - 1);
@@ -5746,8 +5753,8 @@ struct Engine {
         tick_part("q, k, v: a window's range");
         if (batch)
             run("a: cells stored", [&] {
-                ik::cells_put_kernel<<<dim3((unsigned) T, 2, (unsigned) HK), 128, 0, st>>>(cells, R.kc, R.vc, R.pos_d,
-                                                                                           HK, D_);
+                ik::cells_put_kernel<<<dim3((unsigned) T, 2, (unsigned) HK), ik::kPutThreads, 0, st>>>(
+                    cells, R.kc, R.vc, R.pos_d, HK, D_);
             });
         tick("q, k, v, bias");
         xten("Qcur", v, R.q, T, H, D_);
@@ -5779,7 +5786,7 @@ struct Engine {
             if (carded) {
                 if (q_half) {   // (the cards' kernel rounds q to halves itself: they go as halves)
                     const long long n2 = (long long) T * H * D_ / 2;
-                    ik::q_halves_kernel<<<(unsigned) ((n2 + 255) / 256), 256, 0, st>>>(
+                    ik::q_halves_kernel<<<(unsigned) ((n2 + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(
                         R.q, reinterpret_cast<__half2*>(R.qh), n2);
                     CK(cudaMemcpyAsync(second() ? pq_h2 : pq_h, R.qh, (size_t) T * H * D_ * 2, cudaMemcpyDeviceToHost,
                                        st));
@@ -5828,7 +5835,8 @@ struct Engine {
             // scores its own, and their sums come back for the join
             const bool carded = far_mode && L.full;
             if (carded) {
-                ik::nsink_kernel<<<(unsigned) ((T * H + 255) / 256), 256, 0, st>>>(R.bias, R.ns, T * H, L.ext);
+                ik::nsink_kernel<<<(unsigned) ((T * H + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(R.bias, R.ns,
+                                                                                                     T * H, L.ext);
                 CK(cudaMemcpyAsync(xq_h, R.q, (size_t) T * H * D_ * 4, cudaMemcpyDeviceToHost, st));
                 CK(cudaMemcpyAsync(xs_h, R.ns, (size_t) T * H * 4, cudaMemcpyDeviceToHost, st));
                 seg_end(full_of[(size_t) v], T);
@@ -5855,14 +5863,14 @@ struct Engine {
             const int s = mark_ring(mb);
             const size_t side = (size_t) ring_cap * cell_bytes;
             uint8_t* const kp = mb.ring + (size_t) s * 2 * side;
-            ik::ring_at_kernel<<<dim3((unsigned) ring_cap, 2), 256, 0, st>>>(
+            ik::ring_at_kernel<<<dim3((unsigned) ring_cap, 2), ik::kTB, 0, st>>>(
                 V.cells, R.wk, R.wv, kp, kp + side, (long long) p0, (long long) (p0 + R.marks[k].row), win,
                 (int) cell_bytes);
             mark_out(mb, R.marks[k].host, (size_t) V.ring_at * 2 * side, kp, 2 * side, mb.ev_ring[s]);
             mb.ring_used[s] = true;
         }
         if (slide)
-            ik::range_to_ring_kernel<<<dim3((unsigned) std::min<int64_t>(T, ring_cap), 2), 256, 0, st>>>(
+            ik::range_to_ring_kernel<<<dim3((unsigned) std::min<int64_t>(T, ring_cap), 2), ik::kTB, 0, st>>>(
                 V.cells, R.wk, R.wv, (long long) p0, T, win, (int) cell_bytes);
         tick(L.full ? "attention, full" : "attention, window");
         if (batch || L.wo.type == GgmlType::BF16) probe("the attention's output", R.aout, (size_t) T, (size_t) H * D_);
@@ -6035,8 +6043,8 @@ struct Engine {
         mm(m->head, q8rows, nrm, R.logits, n);
         CK(cudaMemsetAsync(R.bad, 0, (size_t) n * 4, st));
         const long long cnt = (long long) n * g.n_vocab;
-        ik::softcap_kernel<<<(unsigned) ((cnt + 255) / 256), 256, 0, st>>>(R.logits, cnt, g.softcap, (int) g.n_vocab,
-                                                                           R.bad);
+        ik::softcap_kernel<<<(unsigned) ((cnt + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(R.logits, cnt, g.softcap,
+                                                                                             (int) g.n_vocab, R.bad);
         lg_rows = &R;
     }
 
@@ -6163,7 +6171,7 @@ struct Engine {
         b.pre = dzero<float>(T * 3 * R_);
         b.state = dzero<float>(R_);
         b.lat = dzero<int8_t>(R_);
-        b.vpart = dzero<float>((V + 255) / 256 * 3);
+        b.vpart = dzero<float>((V + (ik::kTB - 1)) / ik::kTB * 3);
         b.ctx = dzero<float>(N);
         b.c0 = dzero<float>(V);
         b.M8 = dzero<int8_t>(V * R_);
@@ -6188,7 +6196,8 @@ struct Engine {
             for (size_t i = 0; i < n; i += step) {
                 const size_t k = std::min(step, n - i);
                 CK(cudaMemcpyAsync(w, s.w2.data() + i, k * 4, cudaMemcpyHostToDevice, st));
-                ik::half_rows_kernel<<<(unsigned) ((k + 255) / 256), 256, 0, st>>>(w, M + i, (long long) k);
+                ik::half_rows_kernel<<<(unsigned) ((k + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(w, M + i,
+                                                                                                     (long long) k);
             }
             CK(cudaMemcpyAsync(b.c0, s.w2_bias.data(), V * 4, cudaMemcpyHostToDevice, st));
             CK(cudaStreamSynchronize(st));
@@ -6204,8 +6213,8 @@ struct Engine {
                 const int nm = (int) std::min<size_t>((size_t) n, R_ - std::min(c, R_));
                 if (nm > 0) {
                     const long long cnt = (long long) nm * (long long) V;
-                    ik::head_m_kernel<<<(unsigned) ((cnt + 255) / 256), 256, 0, st>>>(b.base, M, (int) V, (int) R_,
-                                                                                      (int) c, nm);
+                    ik::head_m_kernel<<<(unsigned) ((cnt + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(
+                        b.base, M, (int) V, (int) R_, (int) c, nm);
                 }
                 if (c + (size_t) n > R_)   // the bias's row is this pass's last
                     CK(cudaMemcpyAsync(b.c0, b.base + (size_t) (n - 1) * V, V * 4, cudaMemcpyDeviceToDevice, st));
@@ -6260,8 +6269,8 @@ struct Engine {
                 for (const auto& [W, out] : {std::pair<const Mat*, float*>{&y.wk_ctx, R.f_kc}, {&y.wv_ctx, R.f_vc}}) {
                     if (W->type == GgmlType::BF16) {
                         const long long cnt = (long long) W->n_out * W->n_in;
-                        ik::bf16_floats_kernel<<<(unsigned) ((cnt + 255) / 256), 256, 0, st>>>((const uint16_t*) W->d,
-                                                                                               sp_wf, cnt);
+                        ik::bf16_floats_kernel<<<(unsigned) ((cnt + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(
+                            (const uint16_t*) W->d, sp_wf, cnt);
                         gemm(R, sp_wf, W->n_out, W->n_in, cx, T, out);
                         continue;
                     }
@@ -6283,7 +6292,7 @@ struct Engine {
                 const ik::Cells& rc = sp_ring[(size_t) l].cells;
                 const int n = (int) std::min<int64_t>(T, rc.cap), t0 = T - n;
                 const size_t kv0 = (size_t) t0 * (size_t) s.HK * (size_t) s.D;
-                ik::cells_put_kernel<<<dim3((unsigned) n, 2, (unsigned) s.HK), 128, 0, st>>>(
+                ik::cells_put_kernel<<<dim3((unsigned) n, 2, (unsigned) s.HK), ik::kPutThreads, 0, st>>>(
                     rc, R.f_kn + kv0, R.f_vc + kv0, R.pos_d + t0, s.HK, s.D);
             });
         }
@@ -6313,7 +6322,7 @@ struct Engine {
     void spark_steps(int i0, int i1) {
         const Spark& s = *sp;
         SparkBlock& b = sb;
-        const int N = s.N, V = s.V, R_ = s.R, T = kMaxT, nb = (V + 255) / 256;
+        const int N = s.N, V = s.V, R_ = s.R, T = kMaxT, nb = (V + (ik::kTB - 1)) / ik::kTB;
         int32_t* prev = b.step + 2 * T + 1 + 3 * s.n_layer;
         int32_t* ctl = prev + 1;
         mm(m->head, b.hnimg + (size_t) i0 * (size_t) (N / 32), b.hn + (size_t) i0 * N,
@@ -6323,11 +6332,11 @@ struct Engine {
             ik::StepIn si{
                 s.joint_w, b.pre + (size_t) i * 3 * (size_t) R_, s.w1, prev, b.state, b.lat, R_, 2 * R_ + 2 * N,
                 ctl + 2};
-            ik::head_step_kernel<<<1, 256, 0, st>>>(si);
+            ik::head_step_kernel<<<1, ik::kMarkovRank, 0, st>>>(si);
             ik::VocabIn vi{
                 b.base + (size_t) i * (size_t) V, b.c0, b.mscale, b.M8, b.lat, b.vpart, V, R_, s.cap, ctl + 2};
             ik::head_vocab_kernel<<<(unsigned) nb, ik::kTB, 0, st>>>(vi);
-            ik::head_pick_kernel<<<1, 1024, 0, st>>>(b.vpart, nb, b.out + 2 * (i - 1), prev, ctl, i - 1);
+            ik::head_pick_kernel<<<1, ik::kPickThreads, 0, st>>>(b.vpart, nb, b.out + 2 * (i - 1), prev, ctl, i - 1);
         }
         tick("drafter: the head's steps");
         CK(cudaMemcpyAsync(b.out_h, b.out, (size_t) 2 * T * 4, cudaMemcpyDeviceToHost, st));
@@ -6345,7 +6354,7 @@ struct Engine {
         CK(cudaMemsetAsync(b.state, 0, (size_t) R_ * 4, st));
         CK(cudaMemsetAsync(b.out, 0xff, (size_t) 2 * T * 4, st));
         const int32_t *pos_scan = b.step, *live = b.step + T, *pos_own = b.step + T + 1, *dyn0 = b.step + 2 * T + 1;
-        const dim3 gN((unsigned) ((TN + 255) / 256));
+        const dim3 gN((unsigned) ((TN + (ik::kTB - 1)) / ik::kTB));
         auto norm = [&](const float* x, const float* w, float* y, K::BlockQ8_1* q) {
             ik::NormIn a{};
             a.x[0] = x;
@@ -6368,8 +6377,8 @@ struct Engine {
                                                                                               s.H, s.D, s.eps);
             ik::head_rope_kernel<<<dim3((unsigned) T, (unsigned) s.HK), ik::kHeadDim, 0, st>>>(b.kr, y.k_norm, b.cs,
                                                                                                b.kn, s.HK, s.D, s.eps);
-            ik::cells_put_kernel<<<dim3((unsigned) T, 2, (unsigned) s.HK), 128, 0, st>>>(r.cells, b.kn, b.vr, pos_own,
-                                                                                         s.HK, s.D);
+            ik::cells_put_kernel<<<dim3((unsigned) T, 2, (unsigned) s.HK), ik::kPutThreads, 0, st>>>(
+                r.cells, b.kn, b.vr, pos_own, s.HK, s.D);
             ik::AttnIn at{};
             at.c = r.cells;
             at.q = b.q;
@@ -6384,14 +6393,18 @@ struct Engine {
             at.win = (int) (r.see + T);
             at.chunk = r.chunk;
             at.n_chunks = r.n_chunks;
-            if (sp_q8) ik::attn_rows_kernel<true><<<dim3((unsigned) r.n_chunks, (unsigned) s.HK), 256, 0, st>>>(at, T);
-            else ik::attn_rows_kernel<false><<<dim3((unsigned) r.n_chunks, (unsigned) s.HK), 256, 0, st>>>(at, T);
+            if (sp_q8)
+                ik::attn_rows_kernel<true>
+                    <<<dim3((unsigned) r.n_chunks, (unsigned) s.HK), ik::kRowsThreads, 0, st>>>(at, T);
+            else
+                ik::attn_rows_kernel<false>
+                    <<<dim3((unsigned) r.n_chunks, (unsigned) s.HK), ik::kRowsThreads, 0, st>>>(at, T);
             ik::JoinIn jn{b.part, b.sum, at.dyn, s.H, s.D, r.n_chunks};
             ik::attn_join_kernel<<<dim3((unsigned) T, (unsigned) s.H), (unsigned) s.D, 0, st>>>(jn);
             ik::attn_avg_kernel<<<dim3((unsigned) T, (unsigned) s.H), (unsigned) s.D, 0, st>>>(b.sum, b.ao, b.aimg, s.H,
                                                                                                s.D);
             mm(y.wo, b.aimg, b.ao, b.o, T);
-            ik::add_kernel<<<gN, 256, 0, st>>>(b.x, b.o, (long long) TN);
+            ik::add_kernel<<<gN, ik::kTB, 0, st>>>(b.x, b.o, (long long) TN);
             tick("drafter: attention");
             norm(b.x, y.ffn_norm, b.xn, b.img);
             mm(y.gate, b.img, b.xn, b.g, T);
@@ -6399,7 +6412,7 @@ struct Engine {
             ik::swiglu_kernel<<<dim3((unsigned) ((F / 32 + 7) / 8), (unsigned) T), ik::kTB, 0, st>>>(b.g, b.u, b.h,
                                                                                                      b.himg, F);
             mm(y.down, b.himg, b.h, b.d, T);
-            ik::add_kernel<<<gN, 256, 0, st>>>(b.x, b.d, (long long) TN);
+            ik::add_kernel<<<gN, ik::kTB, 0, st>>>(b.x, b.d, (long long) TN);
             tick("drafter: the MLP");
         }
         norm(b.x, s.out_norm, b.hn, b.hnimg);

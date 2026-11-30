@@ -165,10 +165,10 @@ struct StepIn {
     int R, stride;
     const int32_t* stop;   // not 0: the drafts have ended (nothing is done)
 };
-__global__ void __launch_bounds__(256) head_step_kernel(StepIn a) {
+__global__ void __launch_bounds__(kMarkovRank) head_step_kernel(StepIn a) {
     if (*a.stop) return;
     const int r = threadIdx.x;
-    __shared__ __align__(16) float in[512];
+    __shared__ __align__(16) float in[2 * kMarkovRank];
     in[r] = a.s[r];
     in[a.R + r] = __uint_as_float((unsigned) a.w1[(size_t) *a.prev * a.R + r] << 16);
     __syncthreads();
@@ -266,16 +266,17 @@ __device__ __forceinline__ float draft_chance(int j, float q, float u, float T) 
 /// nothing, and their out[0] stays what it was (-1).  A sampled request (ctl[3]) joins each draft's chance to pass
 /// under its position's draw instead (draft_chance: Philox(seed ctl[4..5], the position ctl[6..7] + j), the
 /// temperature ctl[8]).  One block; a thread up to four parts.  j: the draft's step.
-__global__ void __launch_bounds__(1024) head_pick_kernel(const float* __restrict__ part, int nb,
-                                                         int32_t* __restrict__ out, int32_t* __restrict__ prev,
-                                                         int32_t* __restrict__ ctl, int j) {
+constexpr int kPickThreads = 1024;   // head_pick_kernel's one block
+__global__ void __launch_bounds__(kPickThreads) head_pick_kernel(const float* __restrict__ part, int nb,
+                                                                 int32_t* __restrict__ out, int32_t* __restrict__ prev,
+                                                                 int32_t* __restrict__ ctl, int j) {
     if (ctl[2]) return;
-    __shared__ float rv[32];
-    __shared__ int ri[32];
+    __shared__ float rv[kPickThreads / 32];
+    __shared__ int ri[kPickThreads / 32];
     const int i = threadIdx.x, warp = i >> 5, lane = i & 31;
     float bv = -FLT_MAX;
     int bi = 0x7fffffff;
-    for (int b = i; b < nb; b += 1024) {
+    for (int b = i; b < nb; b += kPickThreads) {
         const float m = part[(size_t) b * 3];
         const int tk = (int) part[(size_t) b * 3 + 1];
         if (m > bv || (m == bv && tk < bi)) {
@@ -291,20 +292,20 @@ __global__ void __launch_bounds__(1024) head_pick_kernel(const float* __restrict
     __syncthreads();
     float mx = rv[0];
     int mi = ri[0];
-    for (int w = 1; w < 32; ++w)
+    for (int w = 1; w < kPickThreads / 32; ++w)
         if (rv[w] > mx || (rv[w] == mx && ri[w] < mi)) {
             mx = rv[w];
             mi = ri[w];
         }
     __syncthreads();
     float s = 0.f;
-    for (int b = i; b < nb; b += 1024) s += part[(size_t) b * 3 + 2] * __expf(part[(size_t) b * 3] - mx);
+    for (int b = i; b < nb; b += kPickThreads) s += part[(size_t) b * 3 + 2] * __expf(part[(size_t) b * 3] - mx);
     s = warp_sum(s);
     if (lane == 0) rv[warp] = s;
     __syncthreads();
     if (i == 0) {
         float z = 0.f;
-        for (int w = 0; w < 32; ++w) z += rv[w];
+        for (int w = 0; w < kPickThreads / 32; ++w) z += rv[w];
         float joint = __int_as_float(ctl[0]) / z;
         if (ctl[3] != 0) {
             const uint64_t seed = (uint64_t) (uint32_t) ctl[4] | (uint64_t) (uint32_t) ctl[5] << 32;

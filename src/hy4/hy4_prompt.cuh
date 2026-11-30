@@ -31,6 +31,10 @@ namespace fa32 = lamina::kernels::fa32;
 constexpr int kQRows = fa32::kRows;        // query rows of a block: one row's head group
 constexpr int kTileCells = fa32::kCells;   // cells a tile
 constexpr int kPad = 584;                  // a query or cell row in shared memory, halves (1,168 bytes)
+constexpr int kAttnThreads = 256;          // the attention kernels' block: 8 warps, the tiles' layout
+constexpr int kCellChunks = kKvRow / 8;    // a cell's 16-byte chunks of halves
+constexpr int kChunksPer = kTileCells * kCellChunks / kAttnThreads;   // a thread's of a tile
+static_assert(kTileCells * kCellChunks % kAttnThreads == 0, "a tile's chunks over the block");
 
 struct __align__(16) AttnSmem {
     __half q[kQRows * kPad];
@@ -44,14 +48,15 @@ struct __align__(16) AttnSmem {
 /// with its block's scale), 5 a thread, each widened into two chunks of halves.  row(c): cell c's row in the cache,
 /// for the cells below cnt.
 template <bool Q8> struct CellTile {
-    static constexpr int kQ8Pieces = kKvRow / 16, kQ8PerThread = (kTileCells * kQ8Pieces + 255) / 256;
-    uint4 nx[Q8 ? kQ8PerThread : 9];
+    static constexpr int kQ8Pieces = kKvRow / 16,
+                         kQ8PerThread = (kTileCells * kQ8Pieces + (kAttnThreads - 1)) / kAttnThreads;
+    uint4 nx[Q8 ? kQ8PerThread : kChunksPer];
     __half2 nd[Q8 ? kQ8PerThread : 1];
     template <class Row> __device__ __forceinline__ void fetch(int tid, int base, int cnt, Row row) {
         if constexpr (Q8) {
 #pragma unroll
             for (int j = 0; j < kQ8PerThread; ++j) {
-                const int i = tid + 256 * j, c = i / kQ8Pieces, pc = i % kQ8Pieces;
+                const int i = tid + kAttnThreads * j, c = i / kQ8Pieces, pc = i % kQ8Pieces;
                 if (i < kTileCells * kQ8Pieces && base + c < cnt) {
                     const uint8_t* r = row(base + c);
                     nx[j] = *reinterpret_cast<const uint4*>(r + pc * 16);
@@ -63,8 +68,8 @@ template <bool Q8> struct CellTile {
             }
         } else {
 #pragma unroll
-            for (int j = 0; j < 9; ++j) {
-                const int i = tid + 256 * j, c = i / 72, ch = i % 72;
+            for (int j = 0; j < kChunksPer; ++j) {
+                const int i = tid + kAttnThreads * j, c = i / kCellChunks, ch = i % kCellChunks;
                 if (base + c < cnt) nx[j] = *reinterpret_cast<const uint4*>(row(base + c) + ch * 8);
                 else nx[j] = make_uint4(0, 0, 0, 0);
             }
@@ -74,7 +79,7 @@ template <bool Q8> struct CellTile {
         if constexpr (Q8) {
 #pragma unroll
             for (int j = 0; j < kQ8PerThread; ++j) {
-                const int i = tid + 256 * j, c = i / kQ8Pieces, pc = i % kQ8Pieces;
+                const int i = tid + kAttnThreads * j, c = i / kQ8Pieces, pc = i % kQ8Pieces;
                 if (i >= kTileCells * kQ8Pieces) continue;
                 const uint32_t qw[4] = {nx[j].x, nx[j].y, nx[j].z, nx[j].w};
                 __half2 hv[8];
@@ -89,8 +94,8 @@ template <bool Q8> struct CellTile {
             }
         } else {
 #pragma unroll
-            for (int j = 0; j < 9; ++j) {
-                const int i = tid + 256 * j, c = i / 72, ch = i % 72;
+            for (int j = 0; j < kChunksPer; ++j) {
+                const int i = tid + kAttnThreads * j, c = i / kCellChunks, ch = i % kCellChunks;
                 *reinterpret_cast<uint4*>(k + c * kPad + ch * 8) = nx[j];
             }
         }
@@ -106,7 +111,7 @@ template <bool Q8> struct CellTile {
 /// the output, divided by l, replaces the row's queries in qa.  The next tile waits in registers through the current
 /// one's products.  Block 256, shared sizeof(AttnSmem).
 template <bool GATHER, bool Q8 = false>
-__global__ void __launch_bounds__(256, 1)
+__global__ void __launch_bounds__(kAttnThreads, 1)
 k_attn_prompt(float* qa, const float* __restrict__ qg, const void* __restrict__ kv_, const int32_t* __restrict__ cells,
               const int32_t* __restrict__ n, int ld_cells, const int32_t* __restrict__ pos, int n_swa, int lin0,
               const float* __restrict__ sinks, float scale) {
@@ -129,13 +134,13 @@ k_attn_prompt(float* qa, const float* __restrict__ qg, const void* __restrict__ 
     }
     // the queries as halves: [512 absorbed | 64 roped]
     const float* qt = qa + (size_t) t * kQRows * kLatent;
-    for (int i = tid; i < kQRows * (kLatent / 4); i += 256) {
+    for (int i = tid; i < kQRows * (kLatent / 4); i += kAttnThreads) {
         const int r = i / (kLatent / 4), c4 = i % (kLatent / 4);
         const float4 v = *reinterpret_cast<const float4*>(qt + (size_t) r * kLatent + 4 * c4);
         *reinterpret_cast<uint2*>(sm.q + r * kPad + 4 * c4) = make_uint2(h2(v.x, v.y), h2(v.z, v.w));
     }
     const float* qp = qg + (size_t) t * kQRows * kHead + (kHead - kRot);   // each head's rotated values
-    for (int i = tid; i < kQRows * (kRot / 4); i += 256) {
+    for (int i = tid; i < kQRows * (kRot / 4); i += kAttnThreads) {
         const int r = i / (kRot / 4), c4 = i % (kRot / 4);
         const float4 v = *reinterpret_cast<const float4*>(qp + (size_t) r * kHead + 4 * c4);
         *reinterpret_cast<uint2*>(sm.q + r * kPad + kLatent + 4 * c4) = make_uint2(h2(v.x, v.y), h2(v.z, v.w));
@@ -184,10 +189,10 @@ k_attn_prompt(float* qa, const float* __restrict__ qg, const void* __restrict__ 
 /// k_mla_chunk's layout; m = -inf for a split without cells).  Block 256, shared sizeof(AttnSmem); `per` a multiple of
 /// kTileCells.
 template <bool Q8>
-__global__ void __launch_bounds__(256, 1) k_attn_dec(const float* __restrict__ q, const void* __restrict__ kv_,
-                                                     const int32_t* __restrict__ cells, const int32_t* __restrict__ n,
-                                                     int ld_cells, int H, int per, float scale,
-                                                     float* __restrict__ part, int n_split) {
+__global__ void __launch_bounds__(kAttnThreads, 1)
+k_attn_dec(const float* __restrict__ q, const void* __restrict__ kv_, const int32_t* __restrict__ cells,
+           const int32_t* __restrict__ n, int ld_cells, int H, int per, float scale, float* __restrict__ part,
+           int n_split) {
     extern __shared__ __align__(16) unsigned char attn_raw[];
     AttnSmem& sm = *reinterpret_cast<AttnSmem*>(attn_raw);
     const __half* kv = reinterpret_cast<const __half*>(kv_);
@@ -206,7 +211,7 @@ __global__ void __launch_bounds__(256, 1) k_attn_dec(const float* __restrict__ q
     }
     const int32_t* cl = cells + (size_t) t * ld_cells + c0;
     const float* qt = q + ((size_t) t * H + (size_t) hg * kQRows) * kKvRow;
-    for (int i = tid; i < kQRows * (kKvRow / 4); i += 256) {
+    for (int i = tid; i < kQRows * (kKvRow / 4); i += kAttnThreads) {
         const int r = i / (kKvRow / 4), c4 = i % (kKvRow / 4);
         const float4 v = *reinterpret_cast<const float4*>(qt + (size_t) r * kKvRow + 4 * c4);
         *reinterpret_cast<uint2*>(sm.q + r * kPad + 4 * c4) = make_uint2(h2(v.x, v.y), h2(v.z, v.w));
@@ -262,10 +267,10 @@ constexpr int kIdxPad = 136;   // a key row in shared memory, halves (272 bytes)
 /// sum_h w[t][h] relu(q[t][h] . k_g) for g below pos / pool (the others are not written).  A warp a row (its 16 heads
 /// one m-tile, the queries as halves in registers); the block's 8 rows over blockIdx.y's share of the groups, `per`
 /// of them, in tiles of 64 keys (halves in shared memory).  Grid (ceil(R / 8), shares), block 256.
-__global__ void __launch_bounds__(256) k_index_scores_mma(const float* __restrict__ q, const float* __restrict__ w,
-                                                          const float* __restrict__ pooled,
-                                                          const int32_t* __restrict__ pos, int pool, int reach, int r0,
-                                                          int R, int per, float* __restrict__ scores, int ld) {
+__global__ void __launch_bounds__(hy4k::kThreads)
+k_index_scores_mma(const float* __restrict__ q, const float* __restrict__ w, const float* __restrict__ pooled,
+                   const int32_t* __restrict__ pos, int pool, int reach, int r0, int R, int per,
+                   float* __restrict__ scores, int ld) {
     __shared__ __align__(16) __half ks[kIdxTile * kIdxPad];
     __shared__ int s_vis[hy4k::kRowWarps];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, tig = lane & 3, g8 = lane >> 2;

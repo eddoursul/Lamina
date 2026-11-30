@@ -566,7 +566,7 @@ struct RingIn {
 };
 constexpr int kRingRs = lamina::inkling2::sizes::kRingRs;   // a row's r values, every head's
 constexpr int kRingHeads = lamina::inkling2::sizes::kRingHeads;
-template <int R4> __global__ void __launch_bounds__(256) bias_ring_kernel(RingIn a) {
+template <int R4> __global__ void __launch_bounds__(kTB) bias_ring_kernel(RingIn a) {
     const int t = blockIdx.x, i = threadIdx.x;
     __shared__ float r[kRingRs];
     __shared__ float sk[kRingHeads];
@@ -720,16 +720,17 @@ __device__ __forceinline__ void cell_put32(const Cells& c, uint8_t* dst, int g, 
     }
 }
 /// T rows' K and V into their cells (positions pos[t]).  A block a row, a side and a head; a warp a group of 32 values.
-__global__ void __launch_bounds__(128) cells_put_kernel(Cells c, const float* __restrict__ k,
-                                                        const float* __restrict__ v, const int32_t* __restrict__ pos,
-                                                        int HK, int D) {
+constexpr int kPutThreads = 128;   // cells_put_kernel's block
+__global__ void __launch_bounds__(kPutThreads) cells_put_kernel(Cells c, const float* __restrict__ k,
+                                                                const float* __restrict__ v,
+                                                                const int32_t* __restrict__ pos, int HK, int D) {
     const int t = blockIdx.x, side = blockIdx.y, g = blockIdx.z;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int64_t p = pos[t];
     if (!c.ring && (p < c.first || p >= c.first + c.cap)) return;   // another range's
     const float* src = (side ? v : k) + ((size_t) t * HK + g) * D;
     uint8_t* dst = (side ? c.v : c.k) + (size_t) cell_slot(c, p) * cell_bytes(c, HK, D);
-    for (int b = warp; b < D / 32; b += 4) cell_put32(c, dst, g, b, lane, src[b * 32 + lane], D);
+    for (int b = warp; b < D / 32; b += kPutThreads / 32) cell_put32(c, dst, g, b, lane, src[b * 32 + lane], D);
 }
 
 /// A decode forward's K and V in one launch: kv_conv_kernel's rows into their cells (cells_put_kernel's store), and
@@ -744,7 +745,7 @@ struct KvCellsIn {
 __device__ __forceinline__ void kv_cells_do(const KvCellsIn& b, int t, int side, int g) {
     const KvIn& a = b.kv;
     const int i = threadIdx.x;
-    __shared__ float part[4];
+    __shared__ float part[kHeadDim / 32];
     const int n = a.HK * a.D, ch = g * a.D + i;
     const float* raw = at2(a.raw, side);
     const float* st = at2(a.state, side);
@@ -772,7 +773,7 @@ __device__ __forceinline__ void kv_cells_do(const KvCellsIn& b, int t, int side,
     uint8_t* dst = (side ? c.v : c.k) + (size_t) cell_slot(c, p) * cell_bytes(c, a.HK, a.D);
     cell_put32(c, dst, g, i >> 5, i & 31, val, a.D);   // (thread i: group i / 32's value i % 32)
 }
-__global__ void __launch_bounds__(128) kv_cells_kernel(KvCellsIn b) {
+__global__ void __launch_bounds__(kHeadDim) kv_cells_kernel(KvCellsIn b) {
     kv_cells_do(b, blockIdx.x, blockIdx.y, blockIdx.z);
 }
 /// q_bias_kernel's and kv_cells_kernel's work in one launch (the two read and write apart): block (t, y) with y < H
@@ -784,7 +785,7 @@ template <int R4> __global__ void __launch_bounds__(kWide) qkv_cells_kernel(QbIn
         q_bias_do<R4>(a, blockIdx.x, y);
         return;
     }
-    if (threadIdx.x >= 128) return;
+    if (threadIdx.x >= kHeadDim) return;
     kv_cells_do(b, blockIdx.x, (y - a.H) / b.kv.HK, (y - a.H) % b.kv.HK);
 }
 
@@ -1188,7 +1189,7 @@ __global__ void __launch_bounds__(kTB) expert_sum_kernel(const float* __restrict
 /// A window visit's cells in position order for a chunk at positions p0 ..: range slot j is position p0 - (win - 1) +
 /// j.  The win - 1 cells before the chunk come from the ring (a position before 0: left as it is, never read).  A
 /// block a cell and a side.
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(kTB)
 ring_to_range_kernel(Cells ring, uint8_t* __restrict__ rk, uint8_t* __restrict__ rv, long long p0, int win, int bytes) {
     const long long pos = p0 - (win - 1) + blockIdx.x;
     if (pos < 0) return;
@@ -1198,7 +1199,7 @@ ring_to_range_kernel(Cells ring, uint8_t* __restrict__ rk, uint8_t* __restrict__
 }
 /// The chunk's last cells back into the ring (its n rows' cells are range slots win - 1 ..): the positions the ring
 /// holds after the chunk that are the chunk's own.  A block a cell and a side, the last cell first.
-__global__ void __launch_bounds__(256) range_to_ring_kernel(Cells ring, const uint8_t* __restrict__ rk,
+__global__ void __launch_bounds__(kTB) range_to_ring_kernel(Cells ring, const uint8_t* __restrict__ rk,
                                                             const uint8_t* __restrict__ rv, long long p0, int n,
                                                             int win, int bytes) {
     const long long pos = p0 + n - 1 - blockIdx.x;   // (the grid: min(n, the ring's cells))
@@ -1210,7 +1211,7 @@ __global__ void __launch_bounds__(256) range_to_ring_kernel(Cells ring, const ui
 /// inside the chunk), into `ok` and `ov` laid out as the ring: the slot of position q in [at - cap, at) holds q's cell,
 /// from the chunk's range where it has q (range slot j is position p0 - (win - 1) + j), else from the ring, which
 /// holds the positions before the chunk until range_to_ring_kernel writes the chunk's.  A block a slot and a side.
-__global__ void __launch_bounds__(256) ring_at_kernel(Cells ring, const uint8_t* __restrict__ rk,
+__global__ void __launch_bounds__(kTB) ring_at_kernel(Cells ring, const uint8_t* __restrict__ rk,
                                                       const uint8_t* __restrict__ rv, uint8_t* __restrict__ ok,
                                                       uint8_t* __restrict__ ov, long long p0, long long at, int win,
                                                       int bytes) {
@@ -1309,7 +1310,7 @@ struct GroupIn {
     const uint8_t* slots;
     size_t stride;
 };
-__global__ void __launch_bounds__(256) group_mark_kernel(GroupIn a) {
+__global__ void __launch_bounds__(kTB) group_mark_kernel(GroupIn a) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= a.n_ent) return;
     const int e = a.ids[i], t = i / a.top_k;
@@ -1417,9 +1418,10 @@ __global__ void __launch_bounds__(kTB) ctrl_cat_kernel(const float* __restrict__
 /// rows' squares into sq[slice][t]; gate_h_join_kernel scales and joins them.  256 threads, a thread 4 rows by 4
 /// outputs; the tiles k-major in shared memory.
 constexpr int kGateRows = 64, kGateK = 16;
-__global__ void __launch_bounds__(256) gate_h_part_kernel(const float* __restrict__ u, const float* __restrict__ m,
-                                                          const float* __restrict__ D, float* __restrict__ part,
-                                                          float* __restrict__ sq, int T, int N) {
+constexpr int kGateThreads = 256;   // the gate's tile kernels' block: 16 by 16 threads, a thread 4 rows by 4 outputs
+__global__ void __launch_bounds__(kGateThreads)
+gate_h_part_kernel(const float* __restrict__ u, const float* __restrict__ m, const float* __restrict__ D,
+                   float* __restrict__ part, float* __restrict__ sq, int T, int N) {
     constexpr int R = 64;
     __shared__ __align__(16) float as[kGateK][kGateRows + 4];
     __shared__ __align__(16) float bs[kGateK][R + 4];
@@ -1487,10 +1489,10 @@ __global__ void gate_h_join_kernel(const float* __restrict__ part, const float* 
 }
 /// out = (1 - tanh(F h)) u + tanh(G h) m: the gate's two products (R = 64) and its application in one launch, a block
 /// 64 rows by 64 of the N outputs (grid (N / 64, ceil(T / 64))), 256 threads, a thread 4 rows by 4 outputs.
-__global__ void __launch_bounds__(256) gate_apply_rows_kernel(const float* __restrict__ u, const float* __restrict__ m,
-                                                              const float* __restrict__ h, const float* __restrict__ G,
-                                                              const float* __restrict__ F, float* __restrict__ out,
-                                                              int T, int N) {
+__global__ void __launch_bounds__(kGateThreads)
+gate_apply_rows_kernel(const float* __restrict__ u, const float* __restrict__ m, const float* __restrict__ h,
+                       const float* __restrict__ G, const float* __restrict__ F, float* __restrict__ out, int T,
+                       int N) {
     constexpr int R = 64, KS = 32;
     __shared__ __align__(16) float hs[KS][kGateRows + 4];
     __shared__ __align__(16) float gs[KS][64 + 4];
@@ -1499,7 +1501,8 @@ __global__ void __launch_bounds__(256) gate_apply_rows_kernel(const float* __res
     const int o0 = blockIdx.x * 64, t0 = blockIdx.y * kGateRows;
     float ag[4][4] = {}, af[4][4] = {};
     for (int k0 = 0; k0 < R; k0 += KS) {
-        for (int e = tid; e < kGateRows * KS / 4; e += 256) {   // (a row or output, four of the step's columns)
+        for (int e = tid; e < kGateRows * KS / 4; e += kGateThreads) {   // (a row or output, four of the step's
+                                                                         // columns)
             const int r = e / (KS / 4), q = (e % (KS / 4)) * 4;
             float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
             if (t0 + r < T) a = *reinterpret_cast<const float4*>(h + (size_t) (t0 + r) * R + k0 + q);
@@ -1955,7 +1958,9 @@ template <int NW, bool Q8, int NP = 0> __global__ void __launch_bounds__((NW + N
 /// probabilities as halves.  A tile's step is lamina/kernels/fa_tile32.cuh's (warps: scores m-tile w & 1 x cells
 /// (w >> 1) * 8 .. +8; values m-tile w & 1 x dims (w >> 1) * 32 .. +32).  The next tile waits in registers through the
 /// current one's products.  Grid (stretches, K/V heads), block 256.
-template <bool Q8> __global__ void __launch_bounds__(256, 1) attn_rows_kernel(AttnIn a, int T) {
+constexpr int kRowsThreads = 256;   // attn_rows_kernel's block: 8 warps, a cell's eighth (Q8) or two of its chunks each
+static_assert(kRowsThreads == 8 * kTcCells && 2 * kRowsThreads == kTcCells * (kHeadDim / 8), "attn_rows_kernel's tile");
+template <bool Q8> __global__ void __launch_bounds__(kRowsThreads, 1) attn_rows_kernel(AttnIn a, int T) {
     constexpr int D = kHeadDim;
     __shared__ TcSmem sm;
     const int cb = blockIdx.x, g = blockIdx.y;
@@ -1980,7 +1985,7 @@ template <bool Q8> __global__ void __launch_bounds__(256, 1) attn_rows_kernel(At
     const size_t cbytes = cell_bytes(a.c, a.HK, D);
     auto slot_of = [&](int col) { return wrap ? (s_lo + col) % cap : s_lo + col; };
     // the queries as halves
-    for (int i = tid; i < kTcRows * (D / 4); i += 256) {
+    for (int i = tid; i < kTcRows * (D / 4); i += kRowsThreads) {
         const int r = i / (D / 4), c4 = i % (D / 4);
         float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
         if (r < NQ)
@@ -2007,7 +2012,7 @@ template <bool Q8> __global__ void __launch_bounds__(256, 1) attn_rows_kernel(At
         } else {
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
-                const int i = tid + 256 * j, c = i / 16, ch = i % 16;
+                const int i = tid + kRowsThreads * j, c = i / 16, ch = i % 16;
                 if (base + c < cnt) {
                     const size_t at = (size_t) slot_of(base + c) * cbytes + (size_t) g * D * 2 + ch * 16;
                     nk[j] = *reinterpret_cast<const uint4*>(a.c.k + at);
@@ -2035,7 +2040,7 @@ template <bool Q8> __global__ void __launch_bounds__(256, 1) attn_rows_kernel(At
         } else {
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
-                const int i = tid + 256 * j, c = i / 16, ch = i % 16;
+                const int i = tid + kRowsThreads * j, c = i / 16, ch = i % 16;
                 *reinterpret_cast<uint4*>(sm.k + c * kTcPad + ch * 8) = nk[j];
                 *reinterpret_cast<uint4*>(sm.v + c * kTcPad + ch * 8) = nv[j];
             }
