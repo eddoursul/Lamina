@@ -139,7 +139,9 @@ struct Engine {
     const Model* m = nullptr;
     cudaStream_t st = nullptr;
     int ctx = 32768, tmax = 512;
-    int64_t pos = 0;   // cells holding a processed token
+    /// Cells holding a processed token: the current session's (sess[cur].pos, the one copy)
+    int64_t& pos() { return sess[(size_t) cur].pos; }
+    int64_t pos() const { return sess[(size_t) cur].pos; }
     // activations [tmax][...]
     float *x, *h, *y, *qkv, *hc, *z, *alpha, *beta, *gdn_y, *qg, *kx, *vx, *q, *gate, *att, *logits_r, *eparts,
         *moe_out, *sg, *su, *shh, *sy, *sgate, *ewts, *logits;
@@ -301,7 +303,7 @@ struct Engine {
         });
     }
     void advance(int64_t n) {
-        for (Engine* e = this; e != nullptr; e = e->nxt) e->pos += n;
+        for (Engine* e = this; e != nullptr; e = e->nxt) e->pos() += n;
     }
     /// a picture's rows replace embeddings: the main model's on the first stage, the MTP block's on the last
     bool takes_rows() const { return l0 == 0 || (lst == this && m->has_mtp); }
@@ -333,7 +335,7 @@ struct Engine {
 
     // ---- sessions: the conversation states.  One for a single-request engine; --batch N keeps N, each with its own
     // recurrent state and KV cache, so N requests run at once: their rows share one decode window (forward_rows).  The
-    // members conv / S / kc / vc / pos / hlast above are the CURRENT session's (select() swaps them).
+    // members conv / S / kc / vc / hlast above are the CURRENT session's (select() swaps them); pos() is its position.
     struct Sess {
         std::vector<float*> conv, S;
         std::vector<__half*> kc, vc;
@@ -435,7 +437,7 @@ struct Engine {
     void after_rows(int n) {   // a decode step / verify window kept n rows: count them, rebalance at the boundary
         if (!m->hybrid) return;
         count_rows(n);
-        if (pos % kRebalanceEvery == 0) {
+        if (pos() % kRebalanceEvery == 0) {
             CK(cudaStreamSynchronize(st));
             rebalance(8);
         }
@@ -470,13 +472,13 @@ struct Engine {
         ss.hlast = dzero<float>((size_t) g.n_embd);
     }
 
-    /// The current session: `i`'s state, cache and position become the engine's (conv / S / kc / vc / pos / hlast).
+    /// The current session: `i`'s state and cache become the engine's (conv / S / kc / vc / hlast), its position
+    /// pos()'s.
     void select(int i) {
         for_each([&](Engine& e) { e.select_own(i); });
     }
     void select_own(int i) {
         if (i == cur) return;
-        sess[(size_t) cur].pos = pos;
         cur = i;
         load_cur();
     }
@@ -487,7 +489,6 @@ struct Engine {
         kc = ss.kc;
         vc = ss.vc;
         hlast = ss.hlast;
-        pos = ss.pos;
         ss.used = ++use_clock;
         set_delta_own(ss.rdelta);
     }
@@ -772,7 +773,6 @@ struct Engine {
         }
         CK(cudaMemsetAsync(hlast, 0, (size_t) g.n_embd * 4, st));
         CK(cudaStreamSynchronize(st));
-        pos = 0;
         sess[(size_t) cur].pos = 0;
         set_delta_own(0);
     }
@@ -1876,14 +1876,14 @@ struct Engine {
             sync_all();   // the pinned staging is free again
             hpin[0] = toks[0];
             CK(cudaMemcpyAsync(tok, hpin, 4, cudaMemcpyHostToDevice, st));
-            put_pos(pos);
-            pictures(pos, 1);
+            put_pos(pos());
+            pictures(pos(), 1);
             rows_deferred = true;
             // a prompt cell of a picture request (its rotary position
             // is in the table, its row a picture's) runs eagerly
             bool eager = false;
             for (Engine* e = this; e != nullptr; e = e->nxt) eager = eager || e->mtab_now || e->map_on;
-            pass(g1, !eager, 1, pos, 1, false);
+            pass(g1, !eager, 1, pos(), 1, false);
             pictures_off();
             rows_deferred = false;
             L.on();
@@ -1906,10 +1906,10 @@ struct Engine {
                 const Chunk ck = i == 0 ? first : chunk_at(i);
                 const int T = ck.T;
                 CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-                for_each([&](Engine& e) { k_set_i32<<<1, 1, 0, e.st>>>(e.pos0, (int32_t) pos); });
+                for_each([&](Engine& e) { k_set_i32<<<1, 1, 0, e.st>>>(e.pos0, (int32_t) pos()); });
                 snap_rows(ck.snap);
                 mark_rows(ck.marks);
-                pass_chunk(T, pos, i + T == n ? 1 : 0, slot);
+                pass_chunk(T, pos(), i + T == n ? 1 : 0, slot);
                 L.on();
                 if (m->has_mtp && mtp_d > 0) {
                     CK(cudaMemcpyAsync(L.mtp_seed(), L.hlast, (size_t) N * 4, cudaMemcpyDeviceToDevice, L.st));
@@ -1917,8 +1917,8 @@ struct Engine {
                         CK(cudaMemcpyAsync(L.mtp_seed() + N, L.hmain, (size_t) (T - 1) * N * 4,
                                            cudaMemcpyDeviceToDevice, L.st));
                     CK(cudaMemcpyAsync(L.tok_m, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, L.st));
-                    k_set_i32<<<1, 1, 0, L.st>>>(L.pos0_m, (int32_t) pos);
-                    L.forward_mtp(T, pos, L.mtp_seed(), false, false);
+                    k_set_i32<<<1, 1, 0, L.st>>>(L.pos0_m, (int32_t) pos());
+                    L.forward_mtp(T, pos(), L.mtp_seed(), false, false);
                 }
                 CK(cudaMemcpyAsync(L.hlast, L.hmain + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice,
                                    L.st));
@@ -1937,11 +1937,11 @@ struct Engine {
             const int T = ck.T;
             sync_all();
             CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-            put_pos(pos);
-            pictures(pos, T);
+            put_pos(pos());
+            pictures(pos(), T);
             snap_rows(ck.snap);
             mark_rows(ck.marks);
-            pass(g1, false, T, pos, i + T == n ? 1 : 0, false);
+            pass(g1, false, T, pos(), i + T == n ? 1 : 0, false);
             L.on();
             if (m->has_mtp && mtp_d > 0) {
                 // seeds: h_{q-1} for each row q: hlast, then this chunk's rows 0 .. T - 2 (in `y`, free here)
@@ -1951,7 +1951,7 @@ struct Engine {
                                        L.st));
                 CK(cudaMemcpyAsync(L.tok_m, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, L.st));
                 CK(cudaMemcpyAsync(L.pos0_m, L.hpin + 1, 4, cudaMemcpyHostToDevice, L.st));
-                L.forward_mtp(T, pos, L.mtp_seed(), false, false);
+                L.forward_mtp(T, pos(), L.mtp_seed(), false, false);
             }
             CK(cudaMemcpyAsync(L.hlast, L.hmain + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice,
                                L.st));
@@ -2001,7 +2001,6 @@ struct Engine {
     /// writes it for the kept rows) and the sessions' positions stay.  The greedy picks end up in rows_pick (one per
     /// row), every row's logits in `logits`.  Without verify the sessions' positions advance by their rows.
     void run_rows(const Group* gr, int G, bool verify) {
-        sess[(size_t) cur].pos = pos;
         CK(cudaStreamSynchronize(st));   // the pinned staging is free again
         int64_t pmax = 0;
         int T = 0;
@@ -2042,7 +2041,6 @@ struct Engine {
         for (int r = 0; r < T; ++r) rows_pick[r] = hrow[32 + r];
         if (!verify)
             for (int g = 0; g < G; ++g) sess[(size_t) gr[g].slot].pos += gr[g].n;
-        pos = sess[(size_t) cur].pos;
         rows_G_last = G;
         if (m->hybrid) {
             count_rows(T);
@@ -2060,7 +2058,6 @@ struct Engine {
     void commit_rows(const Group* gr, const int* keep, int G) {
         const auto& g = m->g;
         const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, C = (int) g.ssm_conv_channels;
-        sess[(size_t) cur].pos = pos;
         for (int i = 0; i < G; ++i)
             hrow[56 + i] = keep[i];   // (hrow's slot / first-row words are the window's, unchanged)
         CK(cudaMemcpyAsync(d_gcnt, hrow + 56, (size_t) G * 4, cudaMemcpyHostToDevice, st));
@@ -2081,7 +2078,6 @@ struct Engine {
         rows_mode = false;
         CK(cudaStreamSynchronize(st));
         for (int i = 0; i < G; ++i) sess[(size_t) gr[i].slot].pos += keep[i];
-        pos = sess[(size_t) cur].pos;
     }
 
     /// The MTP block over rows of several sessions: row r reads token tok at cell `cell` of session `slot` and the seed
@@ -2103,7 +2099,6 @@ struct Engine {
             logits_mr = dzero<float>((size_t) kVerify * g.n_vocab);
             pick_mr = dzero<int32_t>(kVerify);
         }
-        sess[(size_t) cur].pos = pos;
         CK(cudaStreamSynchronize(st));
         int64_t pmax = 0;
         int row_sess[kVerify];
@@ -2158,7 +2153,6 @@ struct Engine {
     }
     void copy_session_own(int src, int dst) {
         if (src == dst) return;
-        sess[(size_t) cur].pos = pos;
         const auto& g = m->g;
         const Sess& a = sess[(size_t) src];
         Sess& b = sess[(size_t) dst];
@@ -2403,7 +2397,6 @@ struct Engine {
     /// The current session holds `p` cells (after a state_copy from a checkpoint there).
     void set_cells(int64_t p) {
         for (Engine* e = this; e != nullptr; e = e->nxt) {
-            e->pos = p;
             e->sess[(size_t) e->cur].pos = p;
         }
     }
@@ -2499,7 +2492,7 @@ struct Engine {
         const bool lk = look != nullptr && !look->empty();
         const bool mtp = m->has_mtp && mtp_d > 0;
         if (lk) D = (int) look->size();
-        if (main_hybrid) D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
+        if (main_hybrid) D = std::min<int>(D, (int) (kRebalanceEvery - pos() % kRebalanceEvery) - 1);
         const int T0 = (int) fix.size() + 1;   // the redo rows and the row of x
         sync_all();
         L.on();
@@ -2509,7 +2502,7 @@ struct Engine {
             // pos
             for (int i = 0; i < (int) fix.size(); ++i) L.hpin[16 + i] = fix[(size_t) i];
             L.hpin[16 + fix.size()] = x_tok;
-            L.hpin[1] = (int32_t) (pos - (int64_t) fix.size());
+            L.hpin[1] = (int32_t) (pos() - (int64_t) fix.size());
             CK(cudaMemcpyAsync(L.tok_m, L.hpin + 16, (size_t) T0 * 4, cudaMemcpyHostToDevice, L.st));
             CK(cudaMemcpyAsync(L.pos0_m, L.hpin + 1, 4, cudaMemcpyHostToDevice, L.st));
             // seeds: hmain rows 0 .. fix - 1 are the h of the positions before the fixed rows; hlast is that before x
@@ -2517,7 +2510,7 @@ struct Engine {
                 CK(cudaMemcpyAsync(seeds, L.hmain, fix.size() * (size_t) N * 4, cudaMemcpyDeviceToDevice, L.st));
             CK(cudaMemcpyAsync(seeds + fix.size() * (size_t) N, L.hlast, (size_t) N * 4, cudaMemcpyDeviceToDevice,
                                L.st));
-            L.forward_mtp(T0, pos - (int64_t) fix.size(), seeds, D > 0 && !lk, false);   // (lk: its cache alone)
+            L.forward_mtp(T0, pos() - (int64_t) fix.size(), seeds, D > 0 && !lk, false);   // (lk: its cache alone)
         }
         drafts.assign((size_t) D, 0);
         // a draft's pick, and with --spec-min-p whether the drafts so far are together sure enough (the product of
@@ -2543,13 +2536,13 @@ struct Engine {
         int last_row = T0 - 1;                 // the row of the previous MTP call whose output seeds the next draft
         for (int d = 1; d < D && !lk; ++d) {   // chained: (the block's own output, the last draft) at the next position
             L.hpin[0] = drafts[(size_t) d - 1];
-            L.hpin[1] = (int32_t) (pos + d);
+            L.hpin[1] = (int32_t) (pos() + d);
             CK(cudaMemcpyAsync(L.tok_m, L.hpin, 4, cudaMemcpyHostToDevice, L.st));
             CK(cudaMemcpyAsync(L.pos0_m, L.hpin + 1, 4, cudaMemcpyHostToDevice, L.st));
             CK(cudaMemcpyAsync(seeds, L.hmtp + (size_t) last_row * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, L.st));
             last_row = 0;
-            if (L.mtp_graph) L.graph_run(L.gs().gm1, [&] { L.forward_mtp(1, pos + d, seeds, true, L.use_graph); });
-            else L.forward_mtp(1, pos + d, seeds, true, false);
+            if (L.mtp_graph) L.graph_run(L.gs().gm1, [&] { L.forward_mtp(1, pos() + d, seeds, true, L.use_graph); });
+            else L.forward_mtp(1, pos() + d, seeds, true, false);
             take(d);
         }
         drafts.resize((size_t) D);
@@ -2559,16 +2552,16 @@ struct Engine {
         hpin[16] = x_tok;
         for (int d = 0; d < D; ++d) hpin[17 + d] = drafts[(size_t) d];
         CK(cudaMemcpyAsync(tok, hpin + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        put_pos(pos);
+        put_pos(pos());
         rows_deferred = true;
-        pass([T](Engine& e) -> cudaGraphExec_t& { return e.gs().gv[T]; }, true, T, pos, T, true);
+        pass([T](Engine& e) -> cudaGraphExec_t& { return e.gs().gv[T]; }, true, T, pos(), T, true);
         rows_deferred = false;
         L.on();
         if (sp == nullptr) {
             CK(cudaMemcpyAsync(L.hpin + 2, L.pick, (size_t) T * 4, cudaMemcpyDeviceToHost, L.st));
             CK(cudaStreamSynchronize(L.st));
         } else {   // (the tail: the text before x; hpin + 16 holds the window's tokens)
-            L.sampler.pick(*sp, L.logits, T, (int) m->g.n_vocab, pos + 1, hist->data(), (int64_t) hist->size() - 1,
+            L.sampler.pick(*sp, L.logits, T, (int) m->g.n_vocab, pos() + 1, hist->data(), (int64_t) hist->size() - 1,
                            hpin + 16, L.st, L.hpin + 2);
         }
         int a = 0;
@@ -2644,7 +2637,8 @@ struct Engine {
         Engine& L = *lst;
         L.on();
         int32_t t = -1;
-        L.sampler.pick(sp, L.logits, 1, (int) m->g.n_vocab, pos, hist.data(), (int64_t) hist.size(), nullptr, L.st, &t);
+        L.sampler.pick(sp, L.logits, 1, (int) m->g.n_vocab, pos(), hist.data(), (int64_t) hist.size(), nullptr, L.st,
+                       &t);
         on();
         return t;
     }
@@ -3915,7 +3909,6 @@ struct Serve {
             ss.imgs.clear();
             if (cache) cache->set(0, static_cast<const int32_t*>(nullptr), 0);
         }
-        E.sess[(size_t) E.cur].pos = E.pos;
         const double prompt_ms = begin_ms + ms_since(t0);
         if (cancelled) {
             if (cache) {
@@ -3975,7 +3968,7 @@ struct Serve {
             ++produced;
             hist.push_back(nx);
             const char* fin =
-                lamina::program::finish_of(is_eos(nx), in->stop.load(), max_new <= 1 || E.pos + 1 > E.ctx);
+                lamina::program::finish_of(is_eos(nx), in->stop.load(), max_new <= 1 || E.pos() + 1 > E.ctx);
             const bool cont = fin == nullptr;
             print_cache();
             lamina::program::print_done({produced, ids.size(), prompt_ms, ms_since(d0),
@@ -4025,11 +4018,11 @@ struct Serve {
             look.clear();
             if (!adm && n_active == 0) {   // prompt lookup: the text before x is hist's but its last token
                 look = E.look_up(hist, hist.size() - 1, nx, E.mtp_d);
-                if ((int64_t) look.size() > E.ctx - E.pos - 1)
-                    look.resize((size_t) std::max<int64_t>(0, E.ctx - E.pos - 1));
+                if ((int64_t) look.size() > E.ctx - E.pos() - 1)
+                    look.resize((size_t) std::max<int64_t>(0, E.ctx - E.pos() - 1));
             }
             if ((spec || !look.empty()) && n_active == 0 &&
-                E.pos + std::max<int>(E.mtp_d, (int) look.size()) + 1 <= E.ctx) {
+                E.pos() + std::max<int>(E.mtp_d, (int) look.size()) + 1 <= E.ctx) {
                 const int a =
                     E.spec_step(nx, fix, E.mtp_d, drafts, picks, &in->stop, drawn ? &sp : nullptr, &hist, &look);
                 offered += (long long) drafts.size();   // the drafts made (--spec-min-p can end them early)
@@ -4048,7 +4041,7 @@ struct Serve {
                 nx = picks[a];
                 continue;
             }
-            if (E.pos + 1 > E.ctx) break;
+            if (E.pos() + 1 > E.ctx) break;
             const int32_t one = nx;
             E.process(&one, 1, [](int64_t) {});
             ss.live.push_back(nx);
@@ -4066,7 +4059,6 @@ struct Serve {
         } else if (cache && ss.live.size() > ids.size()) {   // the tokens the state took while it decoded
             cache->set((int64_t) ids.size(), ss.live.data() + ids.size(), (int64_t) (ss.live.size() - ids.size()));
         }
-        E.sess[(size_t) E.cur].pos = E.pos;
         const double decode_ms = ms_since(d0);
         if (cache) {
             cache->touch(s);
@@ -4558,8 +4550,8 @@ static int run_engine(int argc, char** argv, bool check_only) {
             text.push_back(nx);
             if ((int) gen.size() >= n_gen) break;
             std::vector<int32_t> look = E.look_up(text, text.size() - 1, nx, E.mtp_d);
-            if ((int64_t) look.size() > E.ctx - E.pos - 1)
-                look.resize((size_t) std::max<int64_t>(0, E.ctx - E.pos - 1));
+            if ((int64_t) look.size() > E.ctx - E.pos() - 1)
+                look.resize((size_t) std::max<int64_t>(0, E.ctx - E.pos() - 1));
             const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, nullptr, nullptr, nullptr, &look);
             offered += (long long) drafts.size();
             accepted += a;
