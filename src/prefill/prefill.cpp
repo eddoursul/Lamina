@@ -557,7 +557,7 @@ struct PleRead {
 class Prefill::ChunkRun {
 public:
     ChunkRun(Prefill& owner, const int64_t* ids, int64_t count, int64_t start, std::string& error);
-    ~ChunkRun() { m.local.set_pace(nullptr); }
+    ~ChunkRun();
     ChunkRun(const ChunkRun&) = delete;
     ChunkRun& operator=(const ChunkRun&) = delete;
     /// The chunks in order; false, with `err` set, at the first step that fails, or "cancelled" where should_stop
@@ -611,7 +611,7 @@ private:
     const Clock::time_point t_start;
     const uint64_t gdn_floats;                     // a GDN layer's state: the recurrence's, then the convolution's
     int32_t prev[2];                               // the two tokens before the next chunk (ss.ple_prev's)
-    std::vector<std::pair<int, cudaEvent_t>> ev;   // --prefill-profile: mark()'s events
+    std::vector<std::pair<int, cudaEvent_t>> ev;   // --prefill-profile: the chunk's events (mark())
     bool paced_ok = true;                          // pace(): false once a wait failed (`err` says why)
     // set_layers: [L0, L1) here; the draft layer's K/V with the last layer
     const int64_t L0, L1;
@@ -669,6 +669,13 @@ Prefill::ChunkRun::ChunkRun(Prefill& owner, const int64_t* ids, int64_t count, i
     for (const auto& k : m.marks)
         if (k.first > pos0 && k.first < pos0 + n) marks.push_back(k);
     if (m.mk_ring == nullptr) marks.clear();   // (set_marks took none)
+}
+
+// The local runner's pacing hook cleared; the profile's events of a chunk the run failed in, which its end did not
+// destroy, destroyed (the engine may run in the server's process, which runs another engine after a failed request)
+Prefill::ChunkRun::~ChunkRun() {
+    m.local.set_pace(nullptr);
+    for (const auto& e : ev) cudaEventDestroy(e.second);
 }
 
 bool Prefill::ChunkRun::run() {
