@@ -44,27 +44,36 @@ void iq_embed_rows(int ggml_type, const void* table, size_t row_bytes, int64_t n
 void iq_dequant_experts_f16(int gu_type, int d_type, const uint8_t* const* blobs, int n, size_t up_off, size_t down_off,
                             int64_t n_ff, int64_t n_embd, uint16_t* gu, uint16_t* dn, void* stream);
 
-/// The layout of one native expert blob: [gate rows | up rows | down rows], raw GGUF blocks.
+/// The layout of one native expert blob: [gate rows | up rows | down rows], raw GGUF blocks.  The kernels take it by
+/// value: its padding is explicit fields, zero from the defaults, so a captured graph's argument holds no byte the
+/// host's stack left there (the static_assert below holds it to that).
 struct NativeExpertLayout {
     int gu_type = -1, d_type = -1;
     int gu_act = GgmlType::Q8_1, d_act = GgmlType::Q8_1;   // ggml vec_dot activation types
     bool q5k_fma = true;   // exact Q5_K dots: the mins' sum as one FMA (cpu::NativeFmt::q5k_fma)
+    uint8_t q5k_fma_pad[7] = {};
     int64_t n_embd = 0, n_ff = 0;
     size_t gu_row = 0, d_row = 0;      // bytes per row
     size_t up_off = 0, down_off = 0;   // byte offsets inside the blob
     size_t bytes = 0;                  // the whole blob
     int had_block = 0;                 // Hadamard-folded down weights: h is rotated
                                        // before it is quantized (hadamard.hpp)
-    const float* d_signs = nullptr;    // their sign vector, n_ff floats on this device, or null
-    float swiglu_limit = 0.f;          // SwiGLU's clamp: silu(min(g, L)) * clamp(u, -L, L) (Hy4-flash); 0: none
-    int act = 0;                       // 0: SwiGLU; 1: beta tanh(g / beta)
-                                       // sigmoid(g) * lbeta tanh(u / lbeta) (Inkling 2)
+    int32_t had_block_pad = 0;
+    const float* d_signs = nullptr;   // their sign vector, n_ff floats on this device, or null
+    float swiglu_limit = 0.f;         // SwiGLU's clamp: silu(min(g, L)) * clamp(u, -L, L) (Hy4-flash); 0: none
+    int act = 0;                      // 0: SwiGLU; 1: beta tanh(g / beta)
+                                      // sigmoid(g) * lbeta tanh(u / lbeta) (Inkling 2)
     float act_beta = 0.f, act_lbeta = 0.f;
     size_t scale_off = 0;   // > 0: two floats there in the blob, the scales of its gate/up and down rows'
                             // products (NVFP4's per-expert scales); the q8_1 kernels alone read them
     bool x_il = false;      // the caller's q8_1 activations are interleaved (q8_1_il16.hpp): the kernels
                             // that decode an NVFP4 word once take them, where native_expert_il says so
+    uint8_t x_il_pad[7] = {};
 };
+static_assert(sizeof(NativeExpertLayout) == 6 * sizeof(int) + 3 * sizeof(float) + sizeof(int32_t) +
+                                                2 * (sizeof(bool) + 7) + 2 * sizeof(int64_t) + 6 * sizeof(size_t) +
+                                                sizeof(const float*),
+              "NativeExpertLayout: a field the compiler pads after (make its padding a field)");
 /// `native_expert_grouped` has kernels for this layout that read interleaved activations (NVFP4 gate/up and down rows
 /// at Inkling 2 Mini's shape): a caller sets `x_il` and writes its q8_1 blocks in that order; the rows are the same
 /// to the bit as with plain blocks.
