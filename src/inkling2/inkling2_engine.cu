@@ -7208,7 +7208,8 @@ struct Serve {
     }
 };
 
-int run_engine(int argc, char** argv, bool check_only) {
+/// The engine's command line (run_engine's parse: lamina-engine's flag names where they mean the same thing)
+struct Args {
     std::string model, tokens, force, dump_full, emb_file, kv = "fp16";
     bool vision = false;
     int64_t max_ctx = 0;
@@ -7232,6 +7233,11 @@ int run_engine(int argc, char** argv, bool check_only) {
                                                      // experts in RAM, no more than a set context)
     lamina::program::Sampling gen_smp;               // generate mode's sampling (greedy)
     CacheOpts copt;
+    int split_dev = -1, split_a = 0, split_b = -1;   // --layer-split DEV:A-B
+};
+
+/// The command line into `o`: 0, else the exit code with the reason on stderr
+int parse_args(int argc, char** argv, Args& o) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* {
@@ -7241,16 +7247,16 @@ int run_engine(int argc, char** argv, bool check_only) {
             }
             return argv[++i];
         };
-        if (a == "--native" || a == "--model") model = next();
-        else if (a == "--no-graph") graphs = false;   // every launch issued each forward
+        if (a == "--native" || a == "--model") o.model = next();
+        else if (a == "--no-graph") o.graphs = false;   // every launch issued each forward
         else if (a == "--prefill")
-            prefill = std::max(0, std::atoi(next()));   // rows a prompt chunk (0: the decode's forwards)
+            o.prefill = std::max(0, std::atoi(next()));   // rows a prompt chunk (0: the decode's forwards)
         else if (a == "--prefill-max")
-            prefill_max = std::max(0, std::atoi(next()));   // rows it grows to while VRAM is free
+            o.prefill_max = std::max(0, std::atoi(next()));   // rows it grows to while VRAM is free
         else if (a == "--park-vram")
-            park_vram = std::atoi(next()) != 0;   // a parked conversation's cells left in place
-        else if (a == "--max-context") max_ctx = std::atoll(next());
-        else if (a == "--tokens") tokens = next();
+            o.park_vram = std::atoi(next()) != 0;   // a parked conversation's cells left in place
+        else if (a == "--max-context") o.max_ctx = std::atoll(next());
+        else if (a == "--tokens") o.tokens = next();
         else if (a == "--tokens-file") {
             const char* f = next();
             FILE* fp = std::fopen(f, "rb");
@@ -7260,168 +7266,178 @@ int run_engine(int argc, char** argv, bool check_only) {
             }
             char buf[1 << 16];
             size_t n;
-            tokens.clear();   // (the last of --tokens and --tokens-file is the prompt)
-            while ((n = std::fread(buf, 1, sizeof buf, fp)) > 0) tokens.append(buf, n);
+            o.tokens.clear();   // (the last of --tokens and --tokens-file is the prompt)
+            while ((n = std::fread(buf, 1, sizeof buf, fp)) > 0) o.tokens.append(buf, n);
             std::fclose(fp);
-        } else if (a == "--n") n_gen = std::atoi(next());
-        else if (a == "--force") force = next();
-        else if (a == "--dump-full-logits") dump_full = next();
-        else if (a == "--serve") serve = true;
-        else if (a == "--vision") vision = true;    // pictures: GENI requests (their rows the image encoder's)
-        else if (a == "--emb") emb_file = next();   // generate mode: --tokens' pictures, a file of the encoder's rows
-        else if (a == "--kv") kv = next();          // the cells: fp16 or q8_0
-        else if (a == "--kv-grow") kv_grow = true;
-        else if (a == "--no-kv-grow") kv_grow = false;   // the full visits' cells allocated whole at the start
-        else if (a == "--file-cache") file_cache = true;
-        else if (a == "--no-file-cache") file_cache = false;   // the model file read past the OS file cache
-        else if (a == "--load-threads") threads = std::max(1, std::atoi(next()));
-        else if (a == "--vram-reserve-mib") reserve = (uint64_t) std::max(0, std::atoi(next())) << 20;
-        else if (a == "--cell-gpus") cell_gpus = next();   // cards for the full visits' cells (CUDA ordinals)
+        } else if (a == "--n") o.n_gen = std::atoi(next());
+        else if (a == "--force") o.force = next();
+        else if (a == "--dump-full-logits") o.dump_full = next();
+        else if (a == "--serve") o.serve = true;
+        else if (a == "--vision") o.vision = true;    // pictures: GENI requests (their rows the image encoder's)
+        else if (a == "--emb") o.emb_file = next();   // generate mode: --tokens' pictures, a file of the encoder's rows
+        else if (a == "--kv") o.kv = next();          // the cells: fp16 or q8_0
+        else if (a == "--kv-grow") o.kv_grow = true;
+        else if (a == "--no-kv-grow") o.kv_grow = false;   // the full visits' cells allocated whole at the start
+        else if (a == "--file-cache") o.file_cache = true;
+        else if (a == "--no-file-cache") o.file_cache = false;   // the model file read past the OS file cache
+        else if (a == "--load-threads") o.threads = std::max(1, std::atoi(next()));
+        else if (a == "--vram-reserve-mib") o.reserve = (uint64_t) std::max(0, std::atoi(next())) << 20;
+        else if (a == "--cell-gpus") o.cell_gpus = next();   // cards for the full visits' cells (CUDA ordinals)
         else if (a == "--expert-gpu")
-            expert_gpu = std::atoi(next());                    // a card for the RAM experts' entries (a CUDA ordinal)
-        else if (a == "--layer-split") layer_split = next();   // DEV:A-B: the layers A .. B on card DEV
+            o.expert_gpu = std::atoi(next());                    // a card for the RAM experts' entries (a CUDA ordinal)
+        else if (a == "--layer-split") o.layer_split = next();   // DEV:A-B: the layers A .. B on card DEV
         else if (a == "--layer-split-back")
-            split_back = std::max<int64_t>(0, std::atoll(next()));     // the loop's last applications here
-        else if (a == "--layer-split-clocks") split_clocks = next();   // that card's clocks locked while a request runs
+            o.split_back = std::max<int64_t>(0, std::atoll(next()));   // the loop's last applications here
+        else if (a == "--layer-split-clocks")
+            o.split_clocks = next();   // that card's clocks locked while a request runs
         else if (a == "--layer-split-reserve-mib")
-            split_keep = std::max(0, std::atoi(next()));              // the VRAM it leaves free
-        else if (a == "--main-gpu-clocks") main_clocks = next();      // this card's clocks locked while a request runs
-        else if (a == "--cell-gpu-clocks") cell_clocks = next();      // their clocks locked while a request runs
-        else if (a == "--cell-gpu-reserve-mib") cell_keep = next();   // the VRAM each leaves free ("-": by its use)
-        else if (a == "--clocks-hold") {                              // a time with its unit (1s, 500ms)
+            o.split_keep = std::max(0, std::atoi(next()));           // the VRAM it leaves free
+        else if (a == "--main-gpu-clocks") o.main_clocks = next();   // this card's clocks locked while a request runs
+        else if (a == "--cell-gpu-clocks") o.cell_clocks = next();   // their clocks locked while a request runs
+        else if (a == "--cell-gpu-reserve-mib") o.cell_keep = next();   // the VRAM each leaves free ("-": by its use)
+        else if (a == "--clocks-hold") {                                // a time with its unit (1s, 500ms)
             std::string e;
-            if (!lamina::program::parse_seconds(next(), clocks_hold, e)) {
+            if (!lamina::program::parse_seconds(next(), o.clocks_hold, e)) {
                 std::fprintf(stderr, "lamina: --clocks-hold %s\n", e.c_str());
                 return 2;
             }
         } else if (a == "--main-cells")
-            main_cells = std::max<int64_t>(0, std::atoll(next()));   // (tests: fewer on this card)
-        else if (a == "--cell-spread") cell_spread = std::max<int64_t>(0, std::atoll(next()));
-        else if (a == "--spec-lookup") lookup = std::max(0, std::atoi(next()));   // prompt lookup's match (0: none)
+            o.main_cells = std::max<int64_t>(0, std::atoll(next()));   // (tests: fewer on this card)
+        else if (a == "--cell-spread") o.cell_spread = std::max<int64_t>(0, std::atoll(next()));
+        else if (a == "--spec-lookup") o.lookup = std::max(0, std::atoi(next()));   // prompt lookup's match (0: none)
         else if (a == "--drafter" || a == "--dspark" || a == "--mtp" || a == "--dfly") {
             // the model's block drafter (dspark-*.gguf or mtp.safetensors)
-            dspark_flag = a;
-            dspark = next();
-            if (!lamina::is_drafter_flag(a, dspark)) {   // --mtp N: another path's earlier draft count
+            o.dspark_flag = a;
+            o.dspark = next();
+            if (!lamina::is_drafter_flag(a, o.dspark)) {   // --mtp N: another path's earlier draft count
                 std::fprintf(stderr, "lamina: %s %s is no file: Inkling 2's drafts a window are --drafts-per-step N\n",
-                             a.c_str(), dspark.c_str());
+                             a.c_str(), o.dspark.c_str());
                 return 2;
             }
         } else if (a == "--expert-vram")
-            expert_vram = (uint64_t) (std::max(0.0, std::atof(next())) * kGiB);   // (in GiB, as the hy4 path's)
-        else if (a == "--expert-cache") {                                         // the experts' VRAM at most:
-                                                                                  // auto (what the card has),
-                                                                                  // or a size (6G, 9500M)
+            o.expert_vram = (uint64_t) (std::max(0.0, std::atof(next())) * kGiB);   // (in GiB, as the hy4 path's)
+        else if (a == "--expert-cache") {                                           // the experts' VRAM at most:
+                                                                                    // auto (what the card has),
+                                                                                    // or a size (6G, 9500M)
             const std::string v = next();
             std::string e;
-            if (v != "auto" && (!lamina::program::parse_size(v, expert_vram, e) || expert_vram == 0)) {
+            if (v != "auto" && (!lamina::program::parse_size(v, o.expert_vram, e) || o.expert_vram == 0)) {
                 std::fprintf(stderr, "lamina: --expert-cache takes auto or a size above 0 (6G, 9500M) on this path\n");
                 return 2;
             }
-        } else if (a == "--expert-profile") expert_profile = next();   // the ranking the experts are placed by
-        else if (a == "--expert-profile-save") expert_save = next();   // what the routing made of it, written there
+        } else if (a == "--expert-profile") o.expert_profile = next();   // the ranking the experts are placed by
+        else if (a == "--expert-profile-save") o.expert_save = next();   // what the routing made of it, written there
         else if (a == "--expert-profile-save-every")
-            expert_save_every = std::max(0.0, std::atof(next()));   // minutes (0: at the end)
-        else if (a == "--cpu-threads" || a == "--pool-workers") cpu_threads = std::max(0, std::atoi(next()));
-        else if (a == "--drafts-per-step") drafts = std::max(0, std::min(kMaxT - 1, std::atoi(next())));
-        else if (a == "--spec-min-p") spec_min_p = (float) std::atof(next());
+            o.expert_save_every = std::max(0.0, std::atof(next()));   // minutes (0: at the end)
+        else if (a == "--cpu-threads" || a == "--pool-workers") o.cpu_threads = std::max(0, std::atoi(next()));
+        else if (a == "--drafts-per-step") o.drafts = std::max(0, std::min(kMaxT - 1, std::atoi(next())));
+        else if (a == "--spec-min-p") o.spec_min_p = (float) std::atof(next());
         else if (a == "--dspark-reach")
-            dspark_reach = std::max<int64_t>(0, std::atoll(next()));   // context cells the
-                                                                       // drafter's layer
-                                                                       // without a window
-                                                                       // keeps
-        else if (a == "--temperature") gen_smp.temperature = (float) std::atof(next());
-        else if (a == "--top-p") gen_smp.top_p = (float) std::atof(next());
-        else if (a == "--top-k") gen_smp.top_k = std::atoi(next());
-        else if (a == "--min-p") gen_smp.min_p = (float) std::atof(next());
-        else if (a == "--seed") gen_smp.seed = std::strtoull(next(), nullptr, 10);
-        else if (copt.parse(a, [&] { return std::string(next()); }, false)) {   // the prompt cache's flags
+            o.dspark_reach = std::max<int64_t>(0, std::atoll(next()));   // context cells the
+                                                                         // drafter's layer
+                                                                         // without a window
+                                                                         // keeps
+        else if (a == "--temperature") o.gen_smp.temperature = (float) std::atof(next());
+        else if (a == "--top-p") o.gen_smp.top_p = (float) std::atof(next());
+        else if (a == "--top-k") o.gen_smp.top_k = std::atoi(next());
+        else if (a == "--min-p") o.gen_smp.min_p = (float) std::atof(next());
+        else if (a == "--seed") o.gen_smp.seed = std::strtoull(next(), nullptr, 10);
+        else if (o.copt.parse(a, [&] { return std::string(next()); }, false)) {   // the prompt cache's flags
         } else {
             std::fprintf(stderr, "lamina: Inkling 2's path does not take %s\n", a.c_str());
             return 2;
         }
     }
-    if (model.empty()) {
+    if (o.model.empty()) {
         std::fprintf(stderr, "lamina: --native MODEL is required\n");
         return 2;
     }
-    if (kv != "fp16" && kv != "q8_0") {
+    if (o.kv != "fp16" && o.kv != "q8_0") {
         std::fprintf(stderr, "lamina: --kv takes fp16 or q8_0 on this path\n");
         return 2;
     }
-    if (max_ctx < 0) {
+    if (o.max_ctx < 0) {
         std::fprintf(stderr, "lamina: --max-context takes a number of tokens\n");
         return 2;
     }
-    if (!dspark.empty() && drafts != 0)   // a file that is not there, or another model's drafter: said as that
+    if (!o.dspark.empty() && o.drafts != 0)   // a file that is not there, or another model's drafter: said as that
         if (const std::string e =
-                lamina::drafter_mismatch(dspark_flag, dspark, lamina::DrafterKind::DSpark, "Inkling 2",
+                lamina::drafter_mismatch(o.dspark_flag, o.dspark, lamina::DrafterKind::DSpark, "Inkling 2",
                                          "DSpark, a dspark-*.gguf or the checkpoint's mtp.safetensors");
             !e.empty()) {
             std::fprintf(stderr, "lamina: %s\n", e.c_str());
             return 2;
         }
-    int split_dev = -1, split_a = 0, split_b = -1;   // --layer-split DEV:A-B
-    if (!layer_split.empty() && layer_split != "0" &&
-        (std::sscanf(layer_split.c_str(), "%d:%d-%d", &split_dev, &split_a, &split_b) != 3 || split_dev < 0)) {
+    if (!o.layer_split.empty() && o.layer_split != "0" &&
+        (std::sscanf(o.layer_split.c_str(), "%d:%d-%d", &o.split_dev, &o.split_a, &o.split_b) != 3 ||
+         o.split_dev < 0)) {
         std::fprintf(stderr, "lamina: --layer-split takes DEV:A-B, a card's CUDA ordinal and its layers\n");
         return 2;
     }
-    // (the cards' count is the run's: check_args makes no CUDA call, which would fix CUDA's cards before lamina
-    // narrows them)
-    if (check_only) return 0;
+    return 0;
+}
+
+/// What the load leaves the engine's setup: the loader's options (the split card's reserve among them), the VRAM
+/// this card keeps free for the image encoder's loan, the drafter's reach
+struct Loaded {
+    LoadOpts lo;
+    uint64_t loan = 0;
+    int64_t reach = 0;
+};
+
+/// The cards' checks, the model's load over them (the cell cards a split may take one of) and the drafter's, where
+/// this card has room for it: 0, else the exit code with the reason on stderr
+int load_all(Args& o, Model& m, Spark& spark, Loaded& ld) {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess) n_dev = 0;
-    if (split_dev >= n_dev) {
+    if (o.split_dev >= n_dev) {
         std::fprintf(stderr,
                      "lamina: --layer-split takes DEV:A-B, a card's CUDA ordinal (this PC has %d) and its layers\n",
                      n_dev);
         return 2;
     }
-    if (expert_gpu >= n_dev) {
+    if (o.expert_gpu >= n_dev) {
         std::fprintf(stderr, "lamina: --expert-gpu takes a card's CUDA ordinal (this PC has %d)\n", n_dev);
         return 2;
     }
     int main_dev = 0;
     CK(cudaGetDevice(&main_dev));
-    if (!reserve)
-        reserve = lamina::core::gpu_default_reserve(main_dev);   // (a card the desktop draws on keeps more free)
-    Model m;
+    if (!o.reserve)
+        o.reserve = lamina::core::gpu_default_reserve(main_dev);   // (a card the desktop draws on keeps more free)
     std::string err;
-    LoadOpts lo;
-    lo.threads = threads;
-    lo.file_cache = file_cache;
+    ld.lo.threads = o.threads;
+    ld.lo.file_cache = o.file_cache;
     // (what the server's image encoder will borrow on this card for a picture: experts in RAM give way to it; a card
     // that holds every expert keeps it free of cells)
     for (;;) {   // (a card that runs the model's layers - this one, the split's - is no cell card of theirs)
-        const std::vector<int32_t> ids = lamina::program::parse_ids(cell_gpus.c_str());
+        const std::vector<int32_t> ids = lamina::program::parse_ids(o.cell_gpus.c_str());
         const auto it =
-            std::find_if(ids.begin(), ids.end(), [&](int32_t d) { return d == main_dev || d == split_dev; });
+            std::find_if(ids.begin(), ids.end(), [&](int32_t d) { return d == main_dev || d == o.split_dev; });
         if (it == ids.end()) break;
         std::fprintf(stderr, "lamina: --cell-gpus: GPU %d runs the model's layers: left out\n", (int) *it);
         const size_t at = (size_t) (it - ids.begin());
-        list_take(cell_gpus, at);
-        list_take(cell_keep, at);
-        if (cell_clocks.find(',') != std::string::npos) list_take(cell_clocks, at);   // (one spec: every card's)
+        list_take(o.cell_gpus, at);
+        list_take(o.cell_keep, at);
+        if (o.cell_clocks.find(',') != std::string::npos) list_take(o.cell_clocks, at);   // (one spec: every card's)
     }
-    if (expert_gpu == main_dev) {
-        std::fprintf(stderr, "lamina: --expert-gpu %d is the card that runs the model: left out\n", expert_gpu);
-        expert_gpu = -1;
+    if (o.expert_gpu == main_dev) {
+        std::fprintf(stderr, "lamina: --expert-gpu %d is the card that runs the model: left out\n", o.expert_gpu);
+        o.expert_gpu = -1;
     }
-    const uint64_t loan = lamina::core::gpu_loan_asked(main_dev);
-    lo.reserve = (size_t) (*reserve + loan);
-    lo.expert_vram = expert_vram;
-    lo.profile = expert_profile;
-    lo.max_ctx = max_ctx;
-    lo.q8 = kv == "q8_0";
-    lo.cache = serve && copt.chain > 0;
-    lo.cell_cards = !cell_gpus.empty();
-    lo.sat_back = split_back;
-    if (layer_split.empty() && !cell_gpus.empty()) {
+    ld.loan = lamina::core::gpu_loan_asked(main_dev);
+    ld.lo.reserve = (size_t) (*o.reserve + ld.loan);
+    ld.lo.expert_vram = o.expert_vram;
+    ld.lo.profile = o.expert_profile;
+    ld.lo.max_ctx = o.max_ctx;
+    ld.lo.q8 = o.kv == "q8_0";
+    ld.lo.cache = o.serve && o.copt.chain > 0;
+    ld.lo.cell_cards = !o.cell_gpus.empty();
+    ld.lo.sat_back = o.split_back;
+    if (o.layer_split.empty() && !o.cell_gpus.empty()) {
         // the next card: the loader's own split, where it comes to one (the card's clocks= and reserve= are then its)
-        const std::vector<int32_t> ids = lamina::program::parse_ids(cell_gpus.c_str());
-        if (!ids.empty()) lo.split_try = ids.front();
-        lo.more_cards = ids.size() > 1;
+        const std::vector<int32_t> ids = lamina::program::parse_ids(o.cell_gpus.c_str());
+        if (!ids.empty()) ld.lo.split_try = ids.front();
+        ld.lo.more_cards = ids.size() > 1;
         if (ids.size() > 1) {   // (the candidates in turn, the fastest link first: the split's crossings are its)
             const std::vector<int> devs(ids.begin(), ids.end());
             const std::vector<lamina::core::GpuProbe> pr = lamina::core::probe_gpus(devs, main_dev);
@@ -7429,13 +7445,13 @@ int run_engine(int argc, char** argv, bool check_only) {
             for (size_t i = 0; i < order.size(); ++i) order[i] = i;
             std::stable_sort(order.begin(), order.end(),
                              [&](size_t a, size_t b) { return pr[a].h2d_gbps > pr[b].h2d_gbps; });
-            const std::vector<std::string> keeps = split_list(cell_keep);
+            const std::vector<std::string> keeps = split_list(o.cell_keep);
             for (const size_t i : order) {
-                lo.split_cands.push_back(ids[i]);
+                ld.lo.split_cands.push_back(ids[i]);
                 const bool set = i < keeps.size() && !keeps[i].empty() && std::isdigit((unsigned char) keeps[i][0]);
-                lo.split_reserves.push_back(split_keep >= 0 ? (uint64_t) split_keep << 20
-                                            : set           ? (uint64_t) std::atoll(keeps[i].c_str()) << 20
-                                                            : lamina::core::gpu_default_reserve(ids[i]));
+                ld.lo.split_reserves.push_back(o.split_keep >= 0 ? (uint64_t) o.split_keep << 20
+                                               : set             ? (uint64_t) std::atoll(keeps[i].c_str()) << 20
+                                                                 : lamina::core::gpu_default_reserve(ids[i]));
             }
             std::string said;
             for (const size_t i : order)
@@ -7444,63 +7460,64 @@ int run_engine(int argc, char** argv, bool check_only) {
             said.pop_back();
             std::fprintf(stderr, "lamina: a split's card by the links:%s\n", said.c_str());
         }
-        if (split_keep < 0 && !cell_keep.empty() && std::isdigit((unsigned char) cell_keep[0]))
-            split_keep = std::atoi(cell_keep.c_str());
+        if (o.split_keep < 0 && !o.cell_keep.empty() && std::isdigit((unsigned char) o.cell_keep[0]))
+            o.split_keep = std::atoi(o.cell_keep.c_str());
     }
-    if (split_dev >= 0) {
-        lo.sat_dev = split_dev;
-        lo.sat_lo = split_a;
-        lo.sat_hi = split_b;
-        lo.more_cards = !cell_gpus.empty();
+    if (o.split_dev >= 0) {
+        ld.lo.sat_dev = o.split_dev;
+        ld.lo.sat_lo = o.split_a;
+        ld.lo.sat_hi = o.split_b;
+        ld.lo.more_cards = !o.cell_gpus.empty();
     }
-    if (const int card = lo.sat_dev >= 0 ? lo.sat_dev : lo.split_try; card >= 0)
-        lo.sat_reserve = split_keep >= 0 ? (uint64_t) split_keep << 20 : lamina::core::gpu_default_reserve(card);
-    lo.prefill = prefill;
-    lo.ram_reserve = (uint64_t) copt.ram_reserve_mib << 20;
-    const bool own_split = lo.sat_dev < 0;
-    if (!load(model, m, lo, err)) {
+    if (const int card = ld.lo.sat_dev >= 0 ? ld.lo.sat_dev : ld.lo.split_try; card >= 0)
+        ld.lo.sat_reserve = o.split_keep >= 0 ? (uint64_t) o.split_keep << 20 : lamina::core::gpu_default_reserve(card);
+    ld.lo.prefill = o.prefill;
+    ld.lo.ram_reserve = (uint64_t) o.copt.ram_reserve_mib << 20;
+    const bool own_split = ld.lo.sat_dev < 0;
+    if (!load(o.model, m, ld.lo, err)) {
         std::fprintf(stderr, "lamina: %s\n", err.c_str());
         return 1;
     }
     if (own_split && m.sat_dev >= 0) {
         // the loader's own split: that cell card runs layers (its clocks= and reserve= the split's), the others hold
         // cells as before
-        const std::vector<int32_t> ids = lamina::program::parse_ids(cell_gpus.c_str());
+        const std::vector<int32_t> ids = lamina::program::parse_ids(o.cell_gpus.c_str());
         const size_t at = (size_t) (std::find(ids.begin(), ids.end(), m.sat_dev) - ids.begin());
-        list_take(cell_gpus, at);
-        list_take(cell_keep, at);
-        if (cell_clocks.find(',') == std::string::npos) {   // (one lock for every card)
-            if (split_clocks.empty()) split_clocks = cell_clocks;
-        } else if (const std::string its = list_take(cell_clocks, at); split_clocks.empty()) {
-            split_clocks = its;
+        list_take(o.cell_gpus, at);
+        list_take(o.cell_keep, at);
+        if (o.cell_clocks.find(',') == std::string::npos) {   // (one lock for every card)
+            if (o.split_clocks.empty()) o.split_clocks = o.cell_clocks;
+        } else if (const std::string its = list_take(o.cell_clocks, at); o.split_clocks.empty()) {
+            o.split_clocks = its;
         }
-        if (m.sat_reserve > 0) lo.sat_reserve = m.sat_reserve;
+        if (m.sat_reserve > 0) ld.lo.sat_reserve = m.sat_reserve;
     }
-    const int64_t reach = lamina::inkling2::drafter_reach(dspark_reach, m.in_ram, max_ctx);
-    Spark spark;
-    if (!dspark.empty() && drafts != 0) {
+    ld.reach = lamina::inkling2::drafter_reach(o.dspark_reach, m.in_ram, o.max_ctx);
+    if (!o.dspark.empty() && o.drafts != 0) {
         // The drafter is VRAM the cells do not get (its file, its rings at that reach, ~0.16 GiB of its head's tables
         // and buffers): where this card alone holds the context and would hold under the floor with it, it is left out.
         bool room = true;
-        if (cell_gpus.empty()) {
+        if (o.cell_gpus.empty()) {
             size_t fr = 0, tot = 0;
             CK(cudaMemGetInfo(&fr, &tot));
             std::error_code ec;
-            const std::filesystem::path ds(std::u8string(dspark.begin(), dspark.end()));
+            const std::filesystem::path ds(std::u8string(o.dspark.begin(), o.dspark.end()));
             const uint64_t file = (uint64_t) std::filesystem::file_size(ds, ec);
             const Geometry& g = m.g;
-            const uint64_t cell = (uint64_t) g.cell_bytes(kv == "q8_0");
+            const uint64_t cell = (uint64_t) g.cell_bytes(o.kv == "q8_0");
             const uint64_t ring = (uint64_t) (g.n_visits() - g.n_full_visits()) * 2 * cell * (uint64_t) ring_cells(g);
-            const uint64_t want = (uint64_t) (max_ctx > 0 ? std::min<int64_t>(max_ctx, kContextFloor) : kContextFloor) *
-                                  (uint64_t) g.n_full_visits() * 2 * cell;
+            const uint64_t want =
+                (uint64_t) (o.max_ctx > 0 ? std::min<int64_t>(o.max_ctx, kContextFloor) : kContextFloor) *
+                (uint64_t) g.n_full_visits() * 2 * cell;
             // (a chunk of 128 rows at least, the rings and the cache's image of them, the graphs)
             const uint64_t rest =
-                ring * (serve && copt.chain > 0 ? 2 : 1) + (prefill > 0 ? 230ull << 20 : 0) + (64ull << 20);
-            const uint64_t its = ec ? 0
-                                    : lamina::inkling2::drafter_weights_bytes(dspark, file) +
-                                          lamina::inkling2::drafter_file_rings_bytes(dspark, reach, kv == "q8_0") +
-                                          (160ull << 20);
-            room = ec || its + want + rest + *reserve <= fr;
+                ring * (o.serve && o.copt.chain > 0 ? 2 : 1) + (o.prefill > 0 ? 230ull << 20 : 0) + (64ull << 20);
+            const uint64_t its =
+                ec ? 0
+                   : lamina::inkling2::drafter_weights_bytes(o.dspark, file) +
+                         lamina::inkling2::drafter_file_rings_bytes(o.dspark, ld.reach, o.kv == "q8_0") +
+                         (160ull << 20);
+            room = ec || its + want + rest + *o.reserve <= fr;
             if (!room)
                 std::fprintf(stderr,
                              "lamina: the drafter is left out: beside it this GPU's VRAM would hold a context under "
@@ -7508,7 +7525,7 @@ int run_engine(int argc, char** argv, bool check_only) {
                              (long long) (want / ((uint64_t) g.n_full_visits() * 2 * cell)));
         }
         if (room) {
-            if (!load_spark(dspark, m, spark, err)) {
+            if (!load_spark(o.dspark, m, spark, err)) {
                 std::fprintf(stderr, "lamina: %s\n", err.c_str());
                 return 1;
             }
@@ -7517,74 +7534,79 @@ int run_engine(int argc, char** argv, bool check_only) {
                          spark.n_layer, spark.block, spark.gib, spark.load_s);
         }
     }
-    Engine E;
-    E.vision = vision || !emb_file.empty();
+    return 0;
+}
+
+/// The engine's settings from the command line and the load, its start (init) and the drafts': 0, else the exit
+/// code with the reason on stderr
+int configure(const Args& o, const Model& m, Spark& spark, const Loaded& ld, Engine& E, Drafts& dr) {
+    E.vision = o.vision || !o.emb_file.empty();
     if (E.vision && m.image_pad < 0) {
         std::fprintf(stderr,
                      "lamina: the model's chat template names no token for a picture's rows, so --vision has no "
                      "cells to fill\n");
         return 2;
     }
-    E.cpu_threads = cpu_threads;
-    E.expert_gpu = m.in_ram ? expert_gpu : -1;
-    E.profile_save = expert_save;
-    E.profile_every = expert_save_every > 0 ? expert_save_every * 60.0 : 1e18;
+    E.cpu_threads = o.cpu_threads;
+    E.expert_gpu = m.in_ram ? o.expert_gpu : -1;
+    E.profile_save = o.expert_save;
+    E.profile_every = o.expert_save_every > 0 ? o.expert_save_every * 60.0 : 1e18;
     if (!spark.layers.empty()) E.sp = &spark;
-    E.sp_reach = reach;
-    E.use_graphs = graphs;
-    E.cache_on = serve && copt.chain > 0;
-    for (const int d : lamina::program::parse_ids(cell_gpus.c_str())) E.cell_devs.push_back(d);
-    E.main_limit = main_cells;
-    E.spread = cell_spread;
-    E.clocks_hold = clocks_hold;
-    E.sat_clocks = split_clocks;
-    E.main_clocks = main_clocks;
-    E.sat_keep = lo.sat_reserve;
-    E.cell_clocks = split_list(cell_clocks);
-    for (const std::string& v : split_list(cell_keep))
+    E.sp_reach = ld.reach;
+    E.use_graphs = o.graphs;
+    E.cache_on = o.serve && o.copt.chain > 0;
+    for (const int d : lamina::program::parse_ids(o.cell_gpus.c_str())) E.cell_devs.push_back(d);
+    E.main_limit = o.main_cells;
+    E.spread = o.cell_spread;
+    E.clocks_hold = o.clocks_hold;
+    E.sat_clocks = o.split_clocks;
+    E.main_clocks = o.main_clocks;
+    E.sat_keep = ld.lo.sat_reserve;
+    E.cell_clocks = split_list(o.cell_clocks);
+    for (const std::string& v : split_list(o.cell_keep))
         E.cell_keep.push_back(v.empty() || v == "-" ? -1 : std::max<int64_t>(0, std::atoll(v.c_str())));
-    E.prefill = prefill;
-    if (prefill_max >= 0) E.prefill_max = prefill_max;
-    if (park_vram >= 0) E.park_here = park_vram != 0;
-    if (loan > 0 && !m.in_ram)
+    E.prefill = o.prefill;
+    if (o.prefill_max >= 0) E.prefill_max = o.prefill_max;
+    if (o.park_vram >= 0) E.park_here = o.park_vram != 0;
+    if (ld.loan > 0 && !m.in_ram)
         std::fprintf(stderr, "lamina: %llu MiB of this GPU stay free of cells for the image encoder's loan\n",
-                     (unsigned long long) (loan >> 20));
-    E.init(m, max_ctx, kv == "q8_0", kv_grow, (size_t) (*reserve + (m.in_ram ? 0 : loan)));
+                     (unsigned long long) (ld.loan >> 20));
+    E.init(m, o.max_ctx, o.kv == "q8_0", o.kv_grow, (size_t) (*o.reserve + (m.in_ram ? 0 : ld.loan)));
     std::vector<float>().swap(spark.w2);   // (a folded head's floats: on the card as bytes now)
     std::vector<float>().swap(spark.w2_bias);
-    Drafts dr;
-    dr.init(lookup, E.ctx);
+    dr.init(o.lookup, E.ctx);
     if (E.sp != nullptr) {
         dr.E = &E;
-        dr.per_step = drafts < 0 ? kMaxT - 1 : drafts;
-        dr.min_p = spec_min_p;
+        dr.per_step = o.drafts < 0 ? kMaxT - 1 : o.drafts;
+        dr.min_p = o.spec_min_p;
     }
-    if (serve) {
-        Serve sv(E, m.eos, copt, dr);
-        const int rc = sv.run();
-        E.profile_write(true);
-        return rc;
-    }
-    if (tokens.empty()) {
+    return 0;
+}
+
+/// Generate mode: --tokens (with --emb's pictures), --n tokens greedy, sampled or drafted, --force's ids fed in
+/// their place, --dump-full-logits
+int generate(Engine& E, Drafts& dr, const Model& m, Args& o) {
+    if (o.tokens.empty()) {
         std::fprintf(stderr, "lamina: --tokens is required\n");
         return 2;
     }
     std::vector<int32_t> prompt, forced;
-    if (const std::string e = lamina::program::gen_inputs(tokens, force, m.g.n_vocab, E.ctx, prompt, forced, n_gen);
+    if (const std::string e =
+            lamina::program::gen_inputs(o.tokens, o.force, m.g.n_vocab, E.ctx, prompt, forced, o.n_gen);
         !e.empty()) {
         std::fprintf(stderr, "lamina: %s\n", e.c_str());
         return 2;
     }
     ImgReq ir;
-    if (!emb_file.empty()) {
-        if (const std::string ve = lamina::program::image_cells(emb_file, prompt, {m.image_pad}, m.g.n_embd, {}, ir);
+    if (!o.emb_file.empty()) {
+        if (const std::string ve = lamina::program::image_cells(o.emb_file, prompt, {m.image_pad}, m.g.n_embd, {}, ir);
             !ve.empty()) {
             std::fprintf(stderr, "lamina: --emb: %s\n", ve.c_str());
             return 2;
         }
         E.img = &ir;
     }
-    FILE* ff = dump_full.empty() ? nullptr : std::fopen(dump_full.c_str(), "wb");
+    FILE* ff = o.dump_full.empty() ? nullptr : std::fopen(o.dump_full.c_str(), "wb");
     if (E.sat || E.main_locked) E.clocks.hold();   // (the run is one request)
     const auto t0 = Clock::now();
     if (E.feed(prompt.data(), (int64_t) prompt.size(), nullptr) != 0) {
@@ -7601,11 +7623,11 @@ int run_engine(int argc, char** argv, bool check_only) {
                                                                       // at a time, each row's logits kept
         std::vector<float> lg;
         E.host_logits(0, lg);
-        for (int i = 0; i < n_gen; ++i) {
+        for (int i = 0; i < o.n_gen; ++i) {
             const int a = argmax_row(lg);
             gen.push_back(a);
             if (ff) std::fwrite(lg.data(), 4, lg.size(), ff);
-            if (i + 1 == n_gen) break;
+            if (i + 1 == o.n_gen) break;
             const int32_t nx = i < (int) forced.size() ? forced[(size_t) i] : a;
             if (nx < 0) break;
             if (dr.fake > 0) {   // (a test's: the token as a window's first row, its drafts dropped)
@@ -7619,16 +7641,16 @@ int run_engine(int argc, char** argv, bool check_only) {
             E.host_logits(0, lg);
         }
     } else {   // as a request's: the sampler's tokens (greedy unless --temperature), windows of a token and its drafts
-        E.sampling(gen_smp);
+        E.sampling(o.gen_smp);
         dr.begin();
         std::vector<int32_t> seq = prompt, hist;   // (the penalties' history: the prompt's text, not a picture's cells)
         for (const int32_t t : prompt)
             if (t >= 0) hist.push_back(t);
         run_windows(
-            E, dr, seq, hist, along ? (long long) forced.size() : n_gen,
+            E, dr, seq, hist, along ? (long long) forced.size() : o.n_gen,
             [&](int32_t t) {
                 gen.push_back(t);
-                return (int) gen.size() < (along ? (int) forced.size() : n_gen);
+                return (int) gen.size() < (along ? (int) forced.size() : o.n_gen);
             },
             nullptr, along ? &forced : nullptr);
     }
@@ -7643,6 +7665,28 @@ int run_engine(int argc, char** argv, bool check_only) {
                  gen.size() / (tg_ms / 1000.0), dr.summary().c_str(), E.ram_summary().c_str(), E.vram_free().c_str());
     E.profile_write(true);
     return 0;
+}
+
+int run_engine(int argc, char** argv, bool check_only) {
+    Args o;
+    if (const int rc = parse_args(argc, argv, o); rc != 0) return rc;
+    // (the cards' count is the run's: check_args makes no CUDA call, which would fix CUDA's cards before lamina
+    // narrows them)
+    if (check_only) return 0;
+    Model m;
+    Spark spark;
+    Loaded ld;
+    if (const int rc = load_all(o, m, spark, ld); rc != 0) return rc;
+    Engine E;
+    Drafts dr;
+    if (const int rc = configure(o, m, spark, ld, E, dr); rc != 0) return rc;
+    if (o.serve) {
+        Serve sv(E, m.eos, o.copt, dr);
+        const int rc = sv.run();
+        E.profile_write(true);
+        return rc;
+    }
+    return generate(E, dr, m, o);
 }
 
 }   // namespace lamina::inkling2
