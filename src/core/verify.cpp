@@ -8,6 +8,7 @@
 #include "lamina/core/cuda_fault.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/geometry.hpp"
+#include "lamina/core/graph_dump.hpp"
 #include "lamina/core/native_head.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
 #include "lamina/kernels/cpu/expert.hpp"
@@ -1159,6 +1160,7 @@ bool Verifier::capture(int T, std::string& err) {
         err = std::string("verify: end capture: ") + cudaGetErrorString(ce);
         return false;
     }
+    dump_graph_if_asked(graph, "verify_" + std::to_string(T));
     const cudaError_t ie = cudaGraphInstantiate(&exec_[T], graph, 0);
     cudaGraphDestroy(graph);
     if (ie != cudaSuccess) {
@@ -1234,6 +1236,7 @@ bool Verifier::capture_commit(std::string& err) {
         if (graph) cudaGraphDestroy(graph);
         return false;
     }
+    if (ce == cudaSuccess) dump_graph_if_asked(graph, "verify_commit");
     if (ce != cudaSuccess || cudaGraphInstantiate(&commit_exec_, graph, 0) != cudaSuccess) {
         if (graph) cudaGraphDestroy(graph);
         err = std::string("verify: commit capture: ") + cudaGetErrorString(ce);
