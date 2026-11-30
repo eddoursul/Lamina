@@ -9,8 +9,8 @@
 // to the Q8_0 matrices, the rope of rope.cu's rope_norm.
 #pragma once
 
+#include "hy4_types.hpp"
 #include "lamina/artifact/ggml_type.hpp"
-#include "lamina/hy4/kernel_sizes.hpp"
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/q8_1_finite.hpp"
@@ -24,7 +24,6 @@
 #include <type_traits>
 
 namespace hy4k {
-namespace sizes = lamina::hy4::sizes;
 using lamina::kernels::BlockQ8_1;
 
 using lamina::kQ8_0Bytes;
@@ -33,20 +32,6 @@ using lamina::kQ8_1Bytes;
 using lamina::kernels::q8_widen4;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
-
-constexpr int kThreads = 256;
-constexpr int kRowWarps = kThreads / 32;   // the warp-a-row kernels' warps a block
-constexpr int kAttnChunk = 32;             // cells a block of the latent attention takes (a warp's lanes)
-constexpr int kLatent = sizes::kLatent;
-constexpr int kRot = sizes::kRot;        // a head's rotated values (n_rot)
-constexpr int kKvRow = kLatent + kRot;   // halves of a cached latent row: the kernels' fixed width
-constexpr int kKvRowPad = kKvRow + 2;    // in shared memory: 289 words, so lane c's word d / 2 is bank-conflict free
-constexpr int kHead = sizes::kHead;      // a query head's values before absorption (k_head: its nope, then kRot)
-/// A cached latent row in q8_0 (--kv q8_0): its 576 values in int8, then its eighteen 32-value blocks' scales in FP16
-/// (llama.cpp's q8_0 rounding: d = amax / 127, q = round(x / d)), padded to whole 16-byte pieces: 624 bytes against
-/// FP16's 1,152.  The attention widens a row into the halves it reads (d * q rounded to FP16).
-constexpr int kKvQ8Row = 624;
-static_assert(kKvRow + kKvRow / 32 * 2 <= kKvQ8Row && kKvQ8Row % 16 == 0, "the q8_0 row's bytes");
 
 __device__ __forceinline__ float sigm(float v) { return 1.0f / (1.0f + expf(-v)); }
 __device__ __forceinline__ float silu(float v) { return v / (1.0f + expf(-v)); }
