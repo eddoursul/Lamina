@@ -26,9 +26,11 @@ inline int tq_kbits(int ggml_type) noexcept { return tq_supported(ggml_type) ? g
 inline constexpr int kTqBlock = 128;
 inline size_t tq_block_bytes(int ggml_type) noexcept { return (size_t) (2 + 8 * tq_kbits(ggml_type)); }
 inline constexpr int kTqMaxTokens = 8;
+/// A row's weights at most: Flash-Next's n_embd (the trellis types are its experts'; tq_cpu.cpp asserts it)
+inline constexpr int kTqMaxWidth = 2560;
 
-/// Rows [r0, r1) of a trellis matrix (`row_bytes` per row, `n` weights per row) against `nt` (<= 8) q8_1 activations of
-/// n values: out[t][r] = w_r . a[t].
+/// Rows [r0, r1) of a trellis matrix (`row_bytes` per row, `n` (<= kTqMaxWidth) weights per row) against `nt`
+/// (<= kTqMaxTokens) q8_1 activations of n values: out[t][r] = w_r . a[t].
 void tq_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
              float* const* out, int r0, int r1);
 /// Gate and up rows [r0, r1) (gate at blob, up at blob + up_off): ff[t][r] = silu(g) * u, native_gu_rows' SwiGLU.

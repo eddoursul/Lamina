@@ -2,6 +2,7 @@
 // the activation scales and the run-time ISA choice.  Compiled for the baseline x86-64, so everything here runs on any
 // CPU; the AVX2 and AVX-512 kernels are in their own translation units (x86-64 only: arm64 runs the scalar kernel).
 #include "lamina/kernels/cpu/tq_cpu.hpp"
+#include "lamina/core/geometry.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/platform/cpu_arch.hpp"
 
@@ -16,6 +17,9 @@
 #include <vector>
 
 namespace lamina::kernels::cpu {
+
+static_assert(kTqMaxWidth == lamina::core::kCompiledGeometry.n_embd, "the trellis rows' bound is Flash-Next's width");
+
 namespace {
 
 using tq_detail::TqAct;
@@ -84,7 +88,7 @@ void rows_scalar_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* a, in
 // A call's activation scales, once for all its rows (the q8_1 rows themselves are read in place)
 struct ActSet {
     TqAct act[kTqMaxTokens];
-    alignas(64) float d[kTqMaxTokens][2560 / 32];
+    alignas(64) float d[kTqMaxTokens][kTqMaxWidth / 32];
 };
 
 ActSet& unpack_all(const void* const* act, int n, int nt) {
