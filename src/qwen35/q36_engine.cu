@@ -3894,16 +3894,13 @@ struct Serve {
     }
     static constexpr int64_t kEndNear = 64;   // a turn's checkpoint this near the prompt's end serves as its end's too
 
-    /// BSTOP / BYIELD lines among the queued ones: applied now (a window is a moment away at most).
+    /// BSTOP lines among the queued ones: applied now (a window is a moment away at most).
     void poll_control() {
         in->locked([&](auto& q) {
             for (auto it = q.lines.begin(); it != q.lines.end();) {
                 if (proto::has_fields(*it, proto::kBStop)) {
                     const int b = std::atoi(it->c_str() + proto::kBStop.size() + 1);
                     if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
-                    it = q.lines.erase(it);
-                } else if (proto::is_line(*it, proto::kBYield)) {   // (a read here does not give way: the server then
-                                                                    // goes on)
                     it = q.lines.erase(it);
                 } else {
                     ++it;
@@ -4268,16 +4265,14 @@ struct Serve {
             lend(line);
         }
     }
-    /// The encoder's lines that are next among the queued ones (a slot's BSTOP / BYIELD apart), answered now: called
+    /// The encoder's lines that are next among the queued ones (a slot's BSTOP apart), answered now: called
     /// between a request's decode steps, where no prompt is being read.
     void poll_loan() {
         for (;;) {
             std::string l;
             const bool got = in->locked([&](auto& q) {
                 auto it = q.lines.begin();
-                while (it != q.lines.end() &&
-                       (proto::has_fields(*it, proto::kBStop) || proto::is_line(*it, proto::kBYield)))
-                    ++it;
+                while (it != q.lines.end() && proto::has_fields(*it, proto::kBStop)) ++it;
                 if (it == q.lines.end() || !(*it == proto::kUnlend || proto::has_fields(*it, proto::kLend)))
                     return false;
                 l = std::move(*it);
@@ -4775,8 +4770,6 @@ struct Serve {
             if (proto::has_fields(line, proto::kBStop)) {
                 const int b = std::atoi(line.c_str() + proto::kBStop.size() + 1);
                 if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
-            } else if (proto::is_line(line, proto::kBYield)) {
-                // (a read that has ended)
             } else if (proto::is_line(line, proto::kGen) || proto::is_line(line, proto::kGenI) ||
                        proto::is_line(line, proto::kBGen) || proto::is_line(line, proto::kBGenI)) {
                 request(line);

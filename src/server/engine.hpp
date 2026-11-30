@@ -263,8 +263,7 @@ private:
                           const std::function<bool()>& on_beat);
     void start_batch();   ///< after READY: the slots' state and the line pump
     void pump();
-    bool take_control(Cancel& cancel, size_t plen, std::optional<int64_t> after_epoch, bool is_new,
-                      const std::function<void()>& beat);
+    bool take_control(Cancel& cancel, size_t plen, bool is_new, const std::function<void()>& beat);
     void control(Cancel& cancel, const std::function<void(int32_t)>& on_token, const std::function<bool()>& stop_when,
                  const std::function<void()>& on_quiet, const std::function<void()>& beat);
     std::string drain_control(std::string_view until, int born, double timeout_s = 300.0);
@@ -275,7 +274,6 @@ private:
     std::vector<int> reap_orphan_slots();
     std::optional<int> pick_slot(const std::vector<int32_t>& prompt);
     bool may_go_solo(int64_t left, int times, const std::string& embeddings);
-    bool shorter_waiting(size_t plen);
     std::string done_finish() const;
 
     struct WaitEntry {
@@ -298,7 +296,6 @@ private:
     std::condition_variable slot_cv_;
     int waiting_ = 0, admitting_ = 0;
     std::list<WaitEntry*> wait_lens_;
-    int64_t ctl_epoch_ = 0;
     std::timed_mutex ctl_;   ///< one admission or solo request on the control lines at a time
     std::shared_ptr<LineChannel> ctl_lines_;
     std::shared_ptr<LineChannel> loan_lines_;    ///< the engine's answers to LEND / UNLEND (LENT, UNLENT, ERR no loan)
@@ -306,7 +303,6 @@ private:
     std::thread pump_;
     std::atomic<int> bg_{0};   ///< the slots' background waits still running (close() waits for them)
     bool ctl_erred_ = false;
-    std::optional<std::pair<int, int64_t>> yielded_;
     std::string ctl_mode_, last_done_;
     std::optional<std::pair<std::string, bool>> ctl_result_;
 
