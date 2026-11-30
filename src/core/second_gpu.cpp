@@ -67,7 +67,8 @@ bool SecondGpu::init(int device, int main_device, int64_t n_embd, int64_t n_ff, 
     DeviceScope scope(dev_, main_);
     // whole float4s: copy_from_mapped's unit (Q8_K's 730 words a token are not, for an odd max_t)
     const size_t xb =
-        ((size_t) max_t * std::max((size_t) (n_embd / 32) * 36, (size_t) (n_embd / 256) * 292) + 15) & ~(size_t) 15;
+        ((size_t) max_t * std::max((size_t) (n_embd / 32) * kQ8_1Bytes, (size_t) (n_embd / 256) * kQ8KBytes) + 15) &
+        ~(size_t) 15;
     const size_t ob = (size_t) cap_ * (size_t) n_embd * sizeof(float);
     const size_t pb = PlanLayout(cap_).bytes;
     const unsigned pm = cudaHostAllocPortable | cudaHostAllocMapped;
@@ -181,12 +182,14 @@ bool SecondGpu::graph_for(const lamina::kernels::cpu::NativeFmt& f, int groups, 
             // one kernel copies the plan and the activations in (a copy node costs ~15 us on this link: one each
             // made a share's rows ~10 us later); the grouped kernels read the group count from the plan and skip the
             // groups past it
-            const int64_t act_bytes = L.gu_act == GgmlType::Q8_K ? (n_embd_ / 256) * 292 : (n_embd_ / 32) * 36;
+            const int64_t act_bytes =
+                L.gu_act == GgmlType::Q8_K ? (n_embd_ / 256) * kQ8KBytes : (n_embd_ / 32) * kQ8_1Bytes;
             const lamina::kernels::MappedCopy in[2] = {{d_plan_, m_plan_, (int64_t) P.bytes / 4},
                                                        {d_xq_, m_x_, (max_t_ * act_bytes / 4 + 3) & ~3ll}};
             lamina::kernels::copy_from_mapped_multi(in, 2, s_);
         }
-        const int64_t xq_stride = L.gu_act == GgmlType::Q8_K ? (n_embd_ / 256) * 292 : (n_embd_ / 32) * 36;
+        const int64_t xq_stride =
+            L.gu_act == GgmlType::Q8_K ? (n_embd_ / 256) * kQ8KBytes : (n_embd_ / 32) * kQ8_1Bytes;
         lamina::kernels::native_expert_grouped(L, p64 + part * cap_, pi + P.starts[part], pi + part, pi + P.dst,
                                                pi + P.tok, groups, cap_, d_xq_, xq_stride, d_scratch_, d_rows_, s_);
         lamina::kernels::native_expert_rows_out(d_rows_, pi + part, pi + P.starts[part], pi + P.dst, n_embd_, cap_,
@@ -252,7 +255,8 @@ bool SecondGpu::submit(int64_t layer, const uint8_t* x, int64_t x_stride, int n_
     p64[2 * cap_ + 1] = ng[1] == 0 ? (unsigned long long) flag : 0;   // the last launch raises it
     p64[2 * cap_ + 2] = ng[1] > 0 ? (unsigned long long) flag : 0;
     const auto& f = lay_->fmt[(size_t) layer];
-    const int64_t act_bytes = f.gpu_gu_act() == 15 ? (n_embd_ / 256) * 292 : (n_embd_ / 32) * 36;
+    const int64_t act_bytes =
+        f.gpu_gu_act() == GgmlType::Q8_K ? (n_embd_ / 256) * kQ8KBytes : (n_embd_ / 32) * kQ8_1Bytes;
     for (int t = 0; t < n_tok; ++t)
         std::memcpy(h_x_ + (size_t) t * act_bytes, x + (size_t) t * x_stride, (size_t) act_bytes);
     DeviceScope scope(dev_, main_);

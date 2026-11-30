@@ -10,6 +10,14 @@ namespace lamina {
 // reads: Q2_0 (42) is PrismML's ternary 2-bit encoding, F8_E4M3 (43) one byte a value with no scale, 143-149
 // Agention's APR trellis types (the engine's kernels take TQP5-TQP7, Gyro-L's).  Unscoped in a struct: the names
 // are scoped, the values compare and switch as the int literals they name.
+// The q8 blocks' sizes: q8_0 and q8_1 (32 int8 values with an fp16 scale; q8_1 also their sum) and q8_K (256 int8
+// values, a float scale and 16 sums of 16), as the activations, the q8_0 weights and the K/V cells hold them
+inline constexpr int kQ8Values = 32;     // QK8_0, QK8_1
+inline constexpr int kQ8_0Bytes = 34;    // block_q8_0
+inline constexpr int kQ8_1Bytes = 36;    // block_q8_1
+inline constexpr int kQ8KValues = 256;   // QK_K
+inline constexpr int kQ8KBytes = 292;    // block_q8_K
+
 struct GgmlType {
     enum : int {
         F32 = 0,
@@ -93,7 +101,7 @@ inline const char* ggml_type_name(uint32_t t) {
         case GgmlType::Q1_0: return "Q1_0";
         case GgmlType::Q2_0: return "Q2_0";
         case GgmlType::F8_E4M3: return "F8_E4M3";
-        // Agention's llama.cpp fork: the APR trellis expert types (the engine's kernels: 147-149, Gyro-L's)
+        // Agention's llama.cpp fork: the APR trellis expert types (the engine's kernels: TQP5-TQP7, Gyro-L's)
         case GgmlType::PTQ1_0: return "PTQ1_0";
         case GgmlType::TQ2_T: return "TQ2_T";
         case GgmlType::TQK6: return "TQK6";
@@ -135,12 +143,12 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
             bytes = 24;
             return true;
         case GgmlType::Q8_0:
-            elems = 32;
-            bytes = 34;
+            elems = kQ8Values;
+            bytes = kQ8_0Bytes;
             return true;
         case GgmlType::Q8_1:
-            elems = 32;
-            bytes = 36;
+            elems = kQ8Values;
+            bytes = kQ8_1Bytes;
             return true;
         case GgmlType::Q2_K:
             elems = 256;
@@ -162,9 +170,9 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
             elems = 256;
             bytes = 210;
             return true;
-        case GgmlType::Q8_K:   // Q8_K
-            elems = 256;
-            bytes = 292;
+        case GgmlType::Q8_K:
+            elems = kQ8KValues;
+            bytes = kQ8KBytes;
             return true;
         case GgmlType::IQ2_XXS:
             elems = 256;
@@ -178,7 +186,7 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
             elems = 256;
             bytes = 98;
             return true;
-        case GgmlType::IQ1_S:   // IQ1_S
+        case GgmlType::IQ1_S:
             elems = 256;
             bytes = 50;
             return true;
@@ -186,11 +194,11 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
             elems = 32;
             bytes = 18;
             return true;
-        case GgmlType::IQ3_S:   // IQ3_S
+        case GgmlType::IQ3_S:
             elems = 256;
             bytes = 110;
             return true;
-        case GgmlType::IQ2_S:   // IQ2_S
+        case GgmlType::IQ2_S:
             elems = 256;
             bytes = 82;
             return true;
@@ -198,28 +206,28 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
             elems = 256;
             bytes = 136;
             return true;
-        case GgmlType::IQ1_M:   // IQ1_M
+        case GgmlType::IQ1_M:
             elems = 256;
             bytes = 56;
             return true;
-        case GgmlType::I8:        // I8: raw bytes (the FP8 PLE table of tools/ple_fp8_pack.py)
-        case GgmlType::F8_E4M3:   // F8_E4M3: one byte a value, no scale (Hy4-flash's Engram table)
+        case GgmlType::I8:        // raw bytes (the FP8 PLE table of tools/ple_fp8_pack.py)
+        case GgmlType::F8_E4M3:   // one byte a value, no scale (Hy4-flash's Engram table)
             elems = 1;
             bytes = 1;
             return true;
-        case GgmlType::I32:   // I32: the draft layer's draft_vocab (tools/mtp_rt.py)
+        case GgmlType::I32:   // the draft layer's draft_vocab (tools/mtp_rt.py)
             elems = 1;
             bytes = 4;
             return true;
-        case GgmlType::F64:   // F64
+        case GgmlType::F64:
             elems = 1;
             bytes = 8;
             return true;
-        case GgmlType::NVFP4:   // NVFP4: 64 values = 4 UE4M3 sub-block scales + 32 bytes of E2M1 codes
+        case GgmlType::NVFP4:   // 64 values = 4 UE4M3 sub-block scales + 32 bytes of E2M1 codes
             elems = 64;
             bytes = 36;
             return true;
-        case GgmlType::MXFP4:   // MXFP4: one E8M0 scale + 16 bytes of 4-bit values (Qwen3.6's MXFP4_MOE experts)
+        case GgmlType::MXFP4:   // one E8M0 scale + 16 bytes of 4-bit values (Qwen3.6's MXFP4_MOE experts)
             elems = 32;
             bytes = 17;
             return true;

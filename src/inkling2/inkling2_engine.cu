@@ -89,6 +89,8 @@ using ik::kMaxT;
 using ik::stretch_of;
 using ik::stretches;
 using lamina::GgmlType;
+using lamina::kQ8_0Bytes;
+using lamina::kQ8_1Bytes;
 using lamina::core::ms_since;
 using lamina::inkling2::Geometry;
 using Clock = std::chrono::steady_clock;
@@ -3295,7 +3297,7 @@ struct Engine {
                 CK(cudaHostGetDevicePointer((void**) &moe_d, moe_h, 0));
                 xc->nrm_d = (const float*) (moe_d + n_ent);
                 CK(cudaHostGetDevicePointer((void**) &xc->rows_d, rows_h, 0));
-                xc->xq_d = dzero<uint8_t>((size_t) kMaxT * (N / 32) * 36);
+                xc->xq_d = dzero<uint8_t>((size_t) kMaxT * (N / 32) * kQ8_1Bytes);
                 xc->scratch = dzero<uint8_t>(K::native_expert_scratch_bytes((int64_t) n_ent, g.n_ff));
                 std::fprintf(
                     stderr,
@@ -4771,7 +4773,7 @@ struct Engine {
             K::NativeExpertLayout xl = L.gl;
             xl.x_il = false;
             K::native_expert_grouped(xl, x.ptr_d, x.tab_d, x.tab_d + ng + 1, x.tab_d + ng + 2, x.tab_d + ng + 2 + k, ng,
-                                     k, x.xq_d, (int64_t) (N / 32) * 36, x.scratch, x.rows_d, x.st);
+                                     k, x.xq_d, (int64_t) (N / 32) * kQ8_1Bytes, x.scratch, x.rows_d, x.st);
             CK(cudaEventRecord(x.ev, x.st));
         } else {
             pool->run_split_multi_native(L.fmt, jobs.data(), (int) jobs.size());
@@ -5962,7 +5964,7 @@ struct Engine {
             }
             run("f: experts", [&] {
                 K::native_expert_grouped(L.gl, R.grp_ptr, R.grp_start, R.n_groups, R.ent_dst, R.ent_tok, n_ent, n_ent,
-                                         R.img, (int64_t) (N / 32) * 36, R.scratch, R.rows, st);
+                                         R.img, (int64_t) (N / 32) * kQ8_1Bytes, R.scratch, R.rows, st);
             });
             if (moe_cuts) {
                 moe_cut(v, T);
@@ -6109,7 +6111,7 @@ struct Engine {
         // (its cells in the model's format: q8_0 halves their VRAM - 590 -> 314 MiB at a reach of 131,072 cells)
         sp_q8 = kv_q8;
         if (const char* e = std::getenv("LAMINA_INK_SPARK_KV")) sp_q8 = std::string(e) == "q8_0";
-        const size_t sp_cell = sp_q8 ? (size_t) s.HK * (size_t) (s.D / 32) * 34 : KV * 2;
+        const size_t sp_cell = sp_q8 ? (size_t) s.HK * (size_t) (s.D / 32) * kQ8_0Bytes : KV * 2;
         for (int l = 0; l < s.n_layer; ++l) {
             SparkRing& r = sp_ring[(size_t) l];
             r.see = s.layers[(size_t) l].window ? s.n_swa : std::max<int64_t>(sp_reach, s.n_swa);

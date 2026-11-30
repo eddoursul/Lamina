@@ -228,9 +228,9 @@ bool MtpDrafter::load(const std::string& path, const ModelGeometry& g, SessionSt
         grp_ptr_ = b.take<unsigned long long>(T * K);
         grp_start_ = b.take<int32_t>(T * K + 1);
         grp_counts_ = b.take<int32_t>(4);
-        hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34);
+        hit_xq_ = b.take<uint8_t>(T * (N / 32) * kQ8_0Bytes);
         hit_xs_ = b.take<float>(T * (N / 32));
-        nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
+        nat_xq_ = b.take<uint8_t>(T * (N / 32) * kQ8_1Bytes);
         rseq_ = b.take<uint32_t>(4);
         rcount_ = b.take<unsigned>(4);
         hit_scratch_ = b.take<uint8_t>(
@@ -435,7 +435,7 @@ bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uin
             const uint64_t n = t.rows > 0 && t.cols > 0 ? (uint64_t) t.rows * (uint64_t) t.cols : 0;
             const uint64_t want = t.kind == "f32"                        ? n * 4
                                   : t.kind == "bf16"                     ? n * 2
-                                  : t.kind == "q8_0" && t.cols % 32 == 0 ? n / 32 * 34
+                                  : t.kind == "q8_0" && t.cols % 32 == 0 ? n / 32 * kQ8_0Bytes
                                                                          : 0;
             if (want == 0 || t.bytes != want || t.off % 4 != 0 || t.off > blob.size() ||
                 t.bytes > blob.size() - t.off) {
@@ -762,7 +762,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                            hit_dst_, hit_slot_, cs);
         if (nat_.gu_type >= 0) {
             native_expert_grouped(nat_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K,
-                                  (int64_t) T * K, nat_xq_, (int64_t) (N / 32) * 36, hit_scratch_, parts_, cs);
+                                  (int64_t) T * K, nat_xq_, (int64_t) (N / 32) * kQ8_1Bytes, hit_scratch_, parts_, cs);
         } else {
             quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
             moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K,

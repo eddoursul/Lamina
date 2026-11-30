@@ -107,7 +107,7 @@ struct IQ4NLBlock {
     uint8_t qs[16];
 };
 static_assert(sizeof(Q5KBlock) == 176 && alignof(Q5KBlock) == 4);
-static_assert(sizeof(Q81Block) == 36 && alignof(Q81Block) == 4);
+static_assert(sizeof(Q81Block) == kQ8_1Bytes && alignof(Q81Block) == 4);
 static_assert(sizeof(Q20Block) == 18 && alignof(Q20Block) == 2 && offsetof(Q20Block, qs) == 2);
 static_assert(sizeof(Q3KBlock) == 110 && alignof(Q3KBlock) == 2 && offsetof(Q3KBlock, qs) == 32 &&
               offsetof(Q3KBlock, scales) == 96 && offsetof(Q3KBlock, d) == 108);
@@ -122,7 +122,7 @@ static_assert(sizeof(Q6KBlock) == 210 && alignof(Q6KBlock) == 2 && offsetof(Q6KB
 static_assert(sizeof(Q40Block) == 18 && alignof(Q40Block) == 2 && offsetof(Q40Block, qs) == 2);
 static_assert(sizeof(Q50Block) == 22 && alignof(Q50Block) == 2 && offsetof(Q50Block, qh) == 2 &&
               offsetof(Q50Block, qs) == 6);
-static_assert(sizeof(Q80Block) == 34 && alignof(Q80Block) == 2 && offsetof(Q80Block, qs) == 2);
+static_assert(sizeof(Q80Block) == kQ8_0Bytes && alignof(Q80Block) == 2 && offsetof(Q80Block, qs) == 2);
 static_assert(sizeof(IQ4NLBlock) == 18 && alignof(IQ4NLBlock) == 2 && offsetof(IQ4NLBlock, qs) == 2);
 
 __launch_bounds__(QUANT_THREADS, 1) __global__ void native_quantize_q8_1_kernel(const float* __restrict__ x,
@@ -1847,7 +1847,7 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
             break;
         case GgmlType::Q8_0:
             block_elems = 32;
-            block_bytes = 34;
+            block_bytes = kQ8_0Bytes;
             break;
         case GgmlType::IQ4_NL:
             block_elems = 32;

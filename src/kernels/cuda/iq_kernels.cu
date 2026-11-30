@@ -23,6 +23,11 @@
 #include <mutex>
 #include <tuple>
 
+// The q8 blocks' sizes (ggml_type.hpp) are ggml-common.h's
+static_assert(sizeof(block_q8_0) == lamina::kQ8_0Bytes && sizeof(block_q8_1) == lamina::kQ8_1Bytes &&
+              sizeof(block_q8_K) == lamina::kQ8KBytes && QK8_0 == lamina::kQ8Values && QK8_1 == lamina::kQ8Values &&
+              QK_K == lamina::kQ8KValues);
+
 namespace lamina::kernels {
 namespace {
 
@@ -711,7 +716,7 @@ native_gus_contract_kernel(const unsigned long long* __restrict__ grp_ptr, const
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
             if (L.d_act == GgmlType::Q8_0) {
-                uint8_t* y = (uint8_t*) hq + (size_t) e * (size_t) hb * 34 + (size_t) c * 34;
+                uint8_t* y = (uint8_t*) hq + (size_t) e * (size_t) hb * kQ8_0Bytes + (size_t) c * kQ8_0Bytes;
                 const float d32 = amax / 127.0f;
                 if (lane == 0) {
                     const uint16_t bits = f16_from_f32(d32);
@@ -721,7 +726,7 @@ native_gus_contract_kernel(const unsigned long long* __restrict__ grp_ptr, const
                 const int q = native_q8_0_contract_code(xi, amax);
                 y[2 + lane] = (uint8_t) (int8_t) q;
             } else {
-                uint8_t* y = (uint8_t*) hq + (size_t) e * (size_t) hb * 36 + (size_t) c * 36;
+                uint8_t* y = (uint8_t*) hq + (size_t) e * (size_t) hb * kQ8_1Bytes + (size_t) c * kQ8_1Bytes;
                 const float d32 = __fdiv_rn(amax, 127.0f);
                 // ggml's AVX2 quantize_row_q8_1 computes the reciprocal once,
                 // multiplies by 127/max, and converts with _MM_ROUND_NEAREST
@@ -763,7 +768,7 @@ __global__ void native_q8_0_contract_probe_kernel(const float* x, uint8_t* y, in
     const int b = blockIdx.x;
     if (b >= nblocks || threadIdx.x != 0) return;
     const float* xb = x + (size_t) b * 32;
-    uint8_t* out = y + (size_t) b * 34;
+    uint8_t* out = y + (size_t) b * kQ8_0Bytes;
     float amax = 0.0f;
     for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(xb[i]));
     const float d32 = amax / 127.0f;
@@ -795,7 +800,7 @@ native_down_contract_kernel(const unsigned long long* __restrict__ grp_ptr, cons
         float v[DOWN_ROWS];
         if (L.d_act == GgmlType::Q8_1 && TD != GgmlType::Q5_1) {
             // a q8_1 hidden with no CPU-order dot: llama.cpp's lane-strided one, the whole warp on each row
-            const block_q8_1* x = (const block_q8_1*) ((const uint8_t*) hq + (size_t) e * hb * 36);
+            const block_q8_1* x = (const block_q8_1*) ((const uint8_t*) hq + (size_t) e * hb * kQ8_1Bytes);
 #pragma unroll
             for (int i = 0; i < DOWN_ROWS; ++i) v[i] = row_dot<TD>(blob + (size_t) (r0 + i) * L.d_row, x, nb, lane);
         } else {
@@ -805,14 +810,14 @@ native_down_contract_kernel(const unsigned long long* __restrict__ grp_ptr, cons
             const uint8_t* wrow = blob + (size_t) (r0 + (lane >> 3)) * L.d_row;
             float vq = 0.0f;
             if (L.d_act == GgmlType::Q8_0) {
-                const block_q8_0* x = (const block_q8_0*) ((const uint8_t*) hq + (size_t) e * hb * 34);
+                const block_q8_0* x = (const block_q8_0*) ((const uint8_t*) hq + (size_t) e * hb * kQ8_0Bytes);
                 vq = row_dot_q8_0_q8_0(wrow, block_stride, x, nb, lane);
             } else if (L.d_act == GgmlType::Q8_K) {
-                const block_q8_K* x = (const block_q8_K*) ((const uint8_t*) hq + (size_t) e * hb * 292);
+                const block_q8_K* x = (const block_q8_K*) ((const uint8_t*) hq + (size_t) e * hb * kQ8KBytes);
                 if constexpr (TD == GgmlType::Q4_K || TD == GgmlType::Q5_K)
                     vq = row_dot_k_q8_k_stride<TD == GgmlType::Q5_K>(wrow, block_stride, x, nb, lane, L.q5k_fma);
             } else if constexpr (TD == GgmlType::Q5_1) {
-                const block_q8_1* x = (const block_q8_1*) ((const uint8_t*) hq + (size_t) e * hb * 36);
+                const block_q8_1* x = (const block_q8_1*) ((const uint8_t*) hq + (size_t) e * hb * kQ8_1Bytes);
                 vq = row_dot_q5_1_q8_1_cpu_avx2(wrow, x, nb, lane);
             }
 #pragma unroll
@@ -1421,8 +1426,8 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
 
 size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff, bool rotated) {
     const size_t q81 = (size_t) (n_ff / 32) * sizeof(block_q8_1);
-    const size_t q80 = (size_t) (n_ff / 32) * 34;
-    const size_t q8k = (size_t) (n_ff / 256) * 292;
+    const size_t q80 = (size_t) (n_ff / 32) * kQ8_0Bytes;
+    const size_t q8k = (size_t) (n_ff / 256) * kQ8KBytes;
     const size_t quant = ((size_t) cap * std::max(q81, std::max(q80, q8k)) + 255) & ~(size_t) 255;
     return rotated ? quant + (size_t) cap * (size_t) n_ff * sizeof(float) : quant;   // the rotated layers' h
                                                                                      // in floats, after it
@@ -1471,9 +1476,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         std::exit(1);
     }
     // the Q8_1 kernels read their rows unpadded (n_embd / 32 blocks of 36 bytes); only the Q8_K ones take x_stride
-    if (L.gu_act != GgmlType::Q8_K && x_stride != (L.n_embd / 32) * 36) {
+    if (L.gu_act != GgmlType::Q8_K && x_stride != (L.n_embd / 32) * kQ8_1Bytes) {
         std::fprintf(stderr, "native_expert_grouped: q8_1 rows of %lld bytes, the kernels read %lld\n",
-                     (long long) x_stride, (long long) (L.n_embd / 32) * 36);
+                     (long long) x_stride, (long long) (L.n_embd / 32) * kQ8_1Bytes);
         std::exit(1);
     }
     cudaStream_t s = (cudaStream_t) stream;

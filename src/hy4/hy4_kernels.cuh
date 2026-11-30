@@ -9,6 +9,7 @@
 // to the Q8_0 matrices, the rope of rope.cu's rope_norm.
 #pragma once
 
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/q8_halves.cuh"
@@ -21,6 +22,9 @@
 #include <type_traits>
 
 namespace hy4k {
+
+using lamina::kQ8_0Bytes;
+using lamina::kQ8_1Bytes;
 
 using lamina::kernels::q8_widen4;
 using lamina::kernels::warp_max;
@@ -285,12 +289,12 @@ __global__ void k_head_q8_0(const uint8_t* w, const uint8_t* xq, float* y, int H
     if (r >= H * n_out) return;
     const int h = r / n_out, j = r % n_out;
     const int nb = n_in / 32;
-    const uint8_t* wr = w + (size_t) r * nb * 34;
-    const uint8_t* xr = xq + ((size_t) t * H + h) * nb * 36;
+    const uint8_t* wr = w + (size_t) r * nb * kQ8_0Bytes;
+    const uint8_t* xr = xq + ((size_t) t * H + h) * nb * kQ8_1Bytes;
     float acc = 0.f;
     for (int b = 0; b < nb; ++b) {
-        const uint8_t* wb = wr + b * 34;
-        const uint8_t* xb = xr + b * 36;
+        const uint8_t* wb = wr + b * kQ8_0Bytes;
+        const uint8_t* xb = xr + b * kQ8_1Bytes;
         const float dw = __half2float(*reinterpret_cast<const __half*>(wb));
         const float dx = __half2float(*reinterpret_cast<const __half*>(xb));
         int sumi = 0;
@@ -318,16 +322,16 @@ __global__ void __launch_bounds__(256) k_head_q8_0_w2(const uint8_t* __restrict_
     if (r >= H * n_out) return;
     const int h = r / n_out, j = r % n_out;
     const int nb = n_in / 32, g = lane >> 3, k = lane & 7;
-    const uint8_t* w0 = w + (size_t) r * nb * 34;
-    const uint8_t* w1 = w0 + (size_t) nb * 34;
-    const uint8_t* xh = xq + (size_t) h * nb * 36;
-    const size_t xt = (size_t) H * nb * 36;   // a row's stride in xq
+    const uint8_t* w0 = w + (size_t) r * nb * kQ8_0Bytes;
+    const uint8_t* w1 = w0 + (size_t) nb * kQ8_0Bytes;
+    const uint8_t* xh = xq + (size_t) h * nb * kQ8_1Bytes;
+    const size_t xt = (size_t) H * nb * kQ8_1Bytes;   // a row's stride in xq
     float a0[8], a1[8];
 #pragma unroll
     for (int t = 0; t < 8; ++t) a0[t] = a1[t] = 0.f;
     for (int b = g; b < nb; b += 4) {
-        const uint8_t* b0 = w0 + (size_t) b * 34;
-        const uint8_t* b1 = w1 + (size_t) b * 34;
+        const uint8_t* b0 = w0 + (size_t) b * kQ8_0Bytes;
+        const uint8_t* b1 = w1 + (size_t) b * kQ8_0Bytes;
         const int i0 = (int) ((uint32_t) *reinterpret_cast<const uint16_t*>(b0 + 2 + 4 * k) |
                               ((uint32_t) *reinterpret_cast<const uint16_t*>(b0 + 4 + 4 * k) << 16));
         const int i1 = (int) ((uint32_t) *reinterpret_cast<const uint16_t*>(b1 + 2 + 4 * k) |
@@ -337,7 +341,7 @@ __global__ void __launch_bounds__(256) k_head_q8_0_w2(const uint8_t* __restrict_
 #pragma unroll
         for (int t = 0; t < 8; ++t) {
             if (t >= T) break;
-            const uint8_t* xb = xh + t * xt + (size_t) b * 36;
+            const uint8_t* xb = xh + t * xt + (size_t) b * kQ8_1Bytes;
             const int xi = *reinterpret_cast<const int*>(xb + 4 + 4 * k);
             const float dx = __half2float(*reinterpret_cast<const __half*>(xb));
             a0[t] += d0 * dx * (float) __dp4a(i0, xi, 0);

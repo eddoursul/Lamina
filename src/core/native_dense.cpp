@@ -1,5 +1,6 @@
 #include "lamina/core/native_dense.hpp"
 
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/weights.hpp"
@@ -307,10 +308,10 @@ bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std:
                         int8_t* qr = q.data() + r * cols;
                         uint16_t* sr = s.data() + r * (cols / 32);
                         if (j.q8_0) {   // as stored: {f16 d, 32 codes} a block
-                            const uint8_t* bl = src + (size_t) (r * (cols / 32)) * 34;
+                            const uint8_t* bl = src + (size_t) (r * (cols / 32)) * kQ8_0Bytes;
                             for (int64_t b = 0; b < cols / 32; ++b) {
-                                std::memcpy(sr + b, bl + b * 34, 2);
-                                std::memcpy(qr + b * 32, bl + b * 34 + 2, 32);
+                                std::memcpy(sr + b, bl + b * kQ8_0Bytes, 2);
+                                std::memcpy(qr + b * 32, bl + b * kQ8_0Bytes + 2, 32);
                             }
                             continue;
                         }
@@ -348,7 +349,7 @@ bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std:
                 return false;
             }
             for (const Job& j : jobs) {
-                bytes_ += (uint64_t) (j.ref->ne0 * j.ref->ne1) / 32 * 34;   // the codes and an f16 scale a 32
+                bytes_ += (uint64_t) (j.ref->ne0 * j.ref->ne1) / 32 * kQ8_0Bytes;   // the codes and an f16 scale a 32
                 if (j.q8_0) ++q8_0_;
                 j.ref->hc_codes = (const int8_t*) j.dq;
                 j.ref->hc_scales = (const uint16_t*) j.ds;

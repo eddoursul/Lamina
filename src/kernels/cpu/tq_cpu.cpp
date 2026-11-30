@@ -2,6 +2,7 @@
 // the activation scales and the run-time ISA choice.  Compiled for the baseline x86-64, so everything here runs on any
 // CPU; the AVX2 and AVX-512 kernels are in their own translation units (x86-64 only: arm64 runs the scalar kernel).
 #include "lamina/kernels/cpu/tq_cpu.hpp"
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/platform/cpu_arch.hpp"
@@ -75,7 +76,7 @@ void rows_scalar_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* a, in
                 }
             for (int t = 0; t < nt; ++t)
                 for (int k = 0; k < 4; ++k) {
-                    const int8_t* q = (const int8_t*) a[t].blocks + (size_t) (4 * i + k) * 36 + 4;
+                    const int8_t* q = (const int8_t*) a[t].blocks + (size_t) (4 * i + k) * kQ8_1Bytes + 4;
                     int32_t s = 0;
                     for (int j = 0; j < 32; ++j) s += (int32_t) wv[32 * k + j] * q[j];
                     acc[t][k] = std::fma((float) s, dx * a[t].d[4 * i + k], acc[t][k]);
@@ -96,7 +97,7 @@ ActSet& unpack_all(const void* const* act, int n, int nt) {
     for (int t = 0; t < nt; ++t) {
         const uint8_t* p = (const uint8_t*) act[t];
         for (int b = 0; b < n / 32; ++b)
-            set.d[t][b] = tq_detail::tq_half_to_float(tq_detail::tq_ld16(p + (size_t) b * 36));
+            set.d[t][b] = tq_detail::tq_half_to_float(tq_detail::tq_ld16(p + (size_t) b * kQ8_1Bytes));
         set.act[t].blocks = p;
         set.act[t].d = set.d[t];
     }

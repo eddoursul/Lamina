@@ -73,8 +73,8 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         f.up_off = f.gu_row * (size_t) n_ff;
         f.down_off = 2 * f.up_off;
         f.bytes = f.down_off + f.d_row * (size_t) n_embd;
-        f.act_bytes = (size_t) (n_embd / 32) * 36;
-        f.h_bytes = (size_t) (n_ff / 32) * 36;
+        f.act_bytes = (size_t) (n_embd / 32) * kQ8_1Bytes;
+        f.h_bytes = (size_t) (n_ff / 32) * kQ8_1Bytes;
         if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
             err = "native experts: activation larger than the pool's buffers";
             return false;
@@ -150,7 +150,7 @@ int ggml_q5_K_mins_rounding() {
     init_once();
     // block_q5_K: d, dmin (fp16), 12 bytes of 6-bit scales and mins, qh[32], qs[128]; block_q8_K: d (float), qs[256],
     // bsums[16].  Quants 0, scale bytes 0 but byte 4 (block min 0 = m): the dot is the blocks' dmin * m * bsums[0].
-    constexpr size_t QB = 176, YB = 292;
+    constexpr size_t QB = 176, YB = kQ8KBytes;
     const auto* tr = traits(GgmlType::Q5_K);
     const float yd[] = {0.7310586f, 1.2345678f, 0.913f, 1.0571f, 0.3318f, 1.7779f, 0.6211f, 1.4142135f};
     for (int k = 0; k + 1 < (int) (sizeof yd / sizeof yd[0]); ++k) {

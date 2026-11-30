@@ -14,6 +14,7 @@
 // Layout: activations are (n_in/32) ggml Q8_0 blocks, 34 bytes each - `fp16 d` then `int8 qs[32]` - produced by
 // `lamina::kernels::quantize_q8_0`.  A quad of four elements lies inside one 32-element block, so the block
 // scale is constant across it and is loaded once.
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/s2_gemv_q8.hpp"
 
 #include <cuda_fp16.h>
@@ -46,7 +47,7 @@ __global__ void s2_gemv_q8_kernel(const uint8_t* __restrict__ act, const uint8_t
         const float d = s[q >> 4];   // (q*4) >> 6, the S2 group index as a shift
         // the activation quad: four int8 in one 32-element block, so one block scale
         const long long ablk = (q * 4) / QK8_0;
-        const uint8_t* blk = act + ablk * 34;
+        const uint8_t* blk = act + ablk * kQ8_0Bytes;
         const uint16_t dbits = (uint16_t) (blk[0] | (blk[1] << 8));
         const float dx = __half2float(__ushort_as_half(dbits));
         const int8_t* xq = reinterpret_cast<const int8_t*>(blk + 2);

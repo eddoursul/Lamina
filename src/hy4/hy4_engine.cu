@@ -84,6 +84,8 @@ namespace {
 namespace K = lamina::kernels;
 namespace C = lamina::kernels::cpu;
 using lamina::GgmlType;
+using lamina::kQ8_0Bytes;
+using lamina::kQ8_1Bytes;
 using lamina::core::ms_since;
 using Clock = std::chrono::steady_clock;
 
@@ -213,7 +215,7 @@ Mat q8_mat(const float* w, int64_t rows, int64_t cols) {
     m.type = GgmlType::Q8_0;
     m.n_in = (int) cols;
     m.n_out = (int) rows;
-    const size_t bytes = (size_t) rows * (size_t) (cols / 32) * 34;
+    const size_t bytes = (size_t) rows * (size_t) (cols / 32) * kQ8_0Bytes;
     std::vector<uint8_t> q(bytes);
     lamina::kernels::cpu::quantize_q8_0_rows(w, rows, cols, q.data(), 8);
     uint8_t* d = dalloc<uint8_t>(bytes + kWeightPad);
@@ -1094,7 +1096,7 @@ struct Engine {
         size_t hmax = 0;
         for (const Layer& ly : m->layers) hmax = std::max<size_t>(hmax, (size_t) ly.H);
         const size_t QH = hmax * (size_t) g.k_head, VH = hmax * (size_t) g.v_head;
-        const size_t q81 = 36;   // bytes of a q8_1 block of 32
+        const size_t q81 = kQ8_1Bytes;
         const size_t widest = std::max<size_t>({N, (size_t) g.n_ff, QH, VH});
         X = dalloc<float>(T * hc * N);
         xh = dalloc<float>(T * N);
@@ -2185,7 +2187,7 @@ struct Engine {
                         n_groups, ent_dst, ent_tok, st);
             K::native_expert_grouped(l.gl, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
                                      std::min<int64_t>((int64_t) T * Kk, E), (int64_t) T * Kk, rinq,
-                                     (int64_t) (Ld / 32) * 36, escr, parts, st);
+                                     (int64_t) (Ld / 32) * kQ8_1Bytes, escr, parts, st);
             ph(9);
         }
         mmvq(l.s_gate, xq, sg, T);
@@ -2791,7 +2793,7 @@ struct Engine {
             const size_t n_ent = (size_t) kMaxT * (size_t) g.top_k;
             t.ids_d = dalloc<int32_t>(n_ent);
             t.rin_d = dalloc<float>((size_t) kMaxT * (size_t) g.n_latent);
-            t.rinq_d = dalloc<uint8_t>((size_t) kMaxT * (size_t) g.n_latent / 32 * 36);
+            t.rinq_d = dalloc<uint8_t>((size_t) kMaxT * (size_t) g.n_latent / 32 * kQ8_1Bytes);
             t.grp_ptr = dalloc<unsigned long long>(n_ent + 1);
             t.grp_start = dalloc<int32_t>(n_ent + 2);
             t.n_groups = dalloc<int32_t>(1);
@@ -3272,7 +3274,7 @@ struct Engine {
                     gp.ent_dst, gp.ent_tok, gp.st);
         K::native_expert_grouped(l.gl, gp.grp_ptr, gp.grp_start, gp.n_groups, gp.ent_dst, gp.ent_tok,
                                  std::min<int64_t>((int64_t) T * Kk, E), (int64_t) T * Kk, gp.rinq_d,
-                                 (int64_t) (Ld / 32) * 36, gp.escr, gp.rows_d, gp.st);
+                                 (int64_t) (Ld / 32) * kQ8_1Bytes, gp.escr, gp.rows_d, gp.st);
         K::native_expert_rows_out(gp.rows_d, gp.n_groups, gp.grp_start, gp.ent_dst, Ld, (int64_t) T * Kk, gp.out_d,
                                   gp.flag_d, nullptr, gp.counter_d, gp.st);
         if (use_graphs) CK(cudaEventRecordWithFlags(done ? done : gp.ev, gp.st, cudaEventRecordExternal));
@@ -3974,7 +3976,7 @@ struct Prompt {
     unsigned blocks(int64_t n) const { return (unsigned) ((n + hy4k::kThreads - 1) / hy4k::kThreads); }
     void dense(const Mat& w, const uint8_t* x, int T, float* out, int64_t rows = 0, size_t row0 = 0, int64_t ld = 0) {
         const int64_t r = rows ? rows : w.n_out;
-        const size_t row_bytes = (size_t) w.n_in / 32 * 34;
+        const size_t row_bytes = (size_t) w.n_in / 32 * kQ8_0Bytes;
         devs[0].mmq->run_dense(w.d + row0 * row_bytes, w.type, r, w.n_in, x, T, out, ld ? ld : r, st);
     }
     void q8(const float* x, int64_t rows, int64_t cols, uint8_t* out, int type = GgmlType::Q8_0,
@@ -4286,8 +4288,8 @@ struct Prompt {
             }
         }
         const float scale = 1.0f / sqrtf((float) g.k_head);
-        const size_t kb_bytes = (size_t) hy4k::kLatent * ((size_t) g.nope() / 32 * 34);
-        const size_t vb_bytes = (size_t) g.v_head * ((size_t) hy4k::kLatent / 32 * 34);
+        const size_t kb_bytes = (size_t) hy4k::kLatent * ((size_t) g.nope() / 32 * kQ8_0Bytes);
+        const size_t vb_bytes = (size_t) g.v_head * ((size_t) hy4k::kLatent / 32 * kQ8_0Bytes);
         for (int h0 = 0; h0 < H; h0 += kG) {
             dense(l.q_b, qrq, T, qg, kG * g.k_head, (size_t) h0 * g.k_head);
             hy4k::k_rope_norm<<<dim3(kG, T), 32, 0, st>>>(qg, kG, (int) g.k_head, (int) g.nope(), (int) g.n_rot, posc,

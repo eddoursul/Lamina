@@ -9,6 +9,7 @@
 // lamina/inkling2/geometry.hpp.
 #pragma once
 
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/inkling2/kernel_sizes.hpp"
 #include "lamina/kernels/fa_tile32.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
@@ -23,6 +24,9 @@
 #include <cstdint>
 
 namespace ik {
+
+using lamina::kQ8_0Bytes;
+using lamina::kQ8_1Bytes;
 
 using lamina::kernels::cp_async16;
 using lamina::kernels::cp_async8;
@@ -50,7 +54,7 @@ struct Q81 {
     half2 ds;
     int8_t qs[32];
 };
-static_assert(sizeof(Q81) == 36, "q8_1 block");
+static_assert(sizeof(Q81) == kQ8_1Bytes, "q8_1 block");
 
 // An element of a kernel parameter's small array by a value known only at run time.  Indexing the array itself
 // (a.x[c]) makes the compiler copy the struct onto every thread's stack - local memory written and read by each
@@ -702,7 +706,7 @@ __device__ __forceinline__ int64_t cell_slot(const Cells& c, int64_t pos) {
     return c.ring ? pos % c.cap : pos - c.first;
 }
 __device__ __forceinline__ size_t cell_bytes(const Cells& c, int HK, int D) {
-    return c.q8 ? (size_t) HK * (D / 32) * 34 : (size_t) HK * D * 2;
+    return c.q8 ? (size_t) HK * (D / 32) * kQ8_0Bytes : (size_t) HK * D * 2;
 }
 
 /// Value `lane` of group b (32 values) of head g of a cell (`dst`: its K or V), a warp the group: halves, or ggml's
@@ -711,7 +715,7 @@ __device__ __forceinline__ void cell_put32(const Cells& c, uint8_t* dst, int g, 
     if (c.q8) {
         float d;
         const int8_t q = lamina::kernels::q8_0_code(x, d);
-        uint8_t* blk = dst + ((size_t) g * (D / 32) + b) * 34;
+        uint8_t* blk = dst + ((size_t) g * (D / 32) + b) * kQ8_0Bytes;
         blk[2 + lane] = (uint8_t) q;
         if (lane == 0) *(__half*) blk = __float2half(d);
     } else {
@@ -1640,7 +1644,7 @@ __global__ void q_halves_kernel(const float* __restrict__ q, __half2* __restrict
 template <int NW, bool Q8, int NP = 0> __global__ void __launch_bounds__((NW + NP) * 32) attn_tc_kernel(TcIn a) {
     static_assert(NP == 0 || Q8, "producer warps widen q8_0 cells");
     constexpr int D = 128, ROWS = 16 * NW, NT = 32 * NW;
-    constexpr int kRawCell = (D / 32) * 34;                                              // a cell's q8_0 blocks
+    constexpr int kRawCell = (D / 32) * kQ8_0Bytes;                                      // a cell's q8_0 blocks
                                                                                          // of one K/V head
     __shared__ __align__(16) __half tile[Q8 && NP == 0 ? 1 : 2][2][kTcCells * kTcPad];   // [buffer][K | V]
     __shared__ __align__(16) uint8_t raw[2][Q8 ? kTcCells * kRawCell : 16];              // Q8: [K | V] as stored
@@ -1692,9 +1696,9 @@ template <int NW, bool Q8, int NP = 0> __global__ void __launch_bounds__((NW + N
         for (int i = ft; i < 2 * kTcCells * 16; i += fn) {
             const int side = i >= kTcCells * 16, j = i - side * kTcCells * 16, c = j / 16, u = j % 16, blk = u / 4;
             const uint8_t* cell = raw[side] + c * kRawCell;
-            const __half dh = *reinterpret_cast<const __half*>(cell + blk * 34);
+            const __half dh = *reinterpret_cast<const __half*>(cell + blk * kQ8_0Bytes);
             const __half2 d = __halves2half2(dh, dh);
-            const int at = blk * 34 + 2 + (u % 4) * 8;   // the codes: at a word, or two bytes into one
+            const int at = blk * kQ8_0Bytes + 2 + (u % 4) * 8;   // the codes: at a word, or two bytes into one
             const uint32_t* wp = reinterpret_cast<const uint32_t*>(cell + (at & ~3));
             uint32_t w0 = wp[0], w1 = wp[1];
             if (at & 2) {
@@ -1995,11 +1999,11 @@ template <bool Q8> __global__ void __launch_bounds__(256, 1) attn_rows_kernel(At
             nk[0] = nv[0] = make_uint4(0, 0, 0, 0);
             dk = dv = __float2half(0.f);
             if (base + c < cnt) {   // (a head's 136 bytes start at a word; block j's codes 34 j + 2 bytes in)
-                const size_t head = (size_t) slot_of(base + c) * cbytes + (size_t) g * (D / 32) * 34;
-                const int o = (pc / 2) * 34 + 2 + (pc % 2) * 16;
+                const size_t head = (size_t) slot_of(base + c) * cbytes + (size_t) g * (D / 32) * kQ8_0Bytes;
+                const int o = (pc / 2) * kQ8_0Bytes + 2 + (pc % 2) * 16;
                 const uint8_t *kb = a.c.k + head, *vb = a.c.v + head;
-                dk = *reinterpret_cast<const __half*>(kb + (pc / 2) * 34);
-                dv = *reinterpret_cast<const __half*>(vb + (pc / 2) * 34);
+                dk = *reinterpret_cast<const __half*>(kb + (pc / 2) * kQ8_0Bytes);
+                dv = *reinterpret_cast<const __half*>(vb + (pc / 2) * kQ8_0Bytes);
                 nk[0] = q8_codes16(reinterpret_cast<const unsigned long long*>(kb) + o / 8, o % 8);
                 nv[0] = q8_codes16(reinterpret_cast<const unsigned long long*>(vb) + o / 8, o % 8);
             }

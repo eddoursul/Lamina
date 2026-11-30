@@ -90,6 +90,7 @@ namespace {
 namespace K = lamina::kernels;
 namespace MMQ = lamina::prefill::mmq;
 using lamina::GgmlType;
+using lamina::kQ8_1Bytes;
 
 #define CK(x) LAMINA_CK(x)
 using lamina::core::dfree;
@@ -2038,8 +2039,8 @@ struct Engine {
             group_entries(L, nullptr, T);
             if (!xq_post) quant(h, N, T, xq);   // the experts' and the shared expert's input
             K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
-                                     std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, (int64_t) (N / 32) * 36, escr,
-                                     eparts, st);
+                                     std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, (int64_t) (N / 32) * kQ8_1Bytes,
+                                     escr, eparts, st);
         }
         // the shared expert, scaled by sigmoid(w . h)
         if (T > kGemmT) prep(h, N, T, xq);
@@ -2301,8 +2302,8 @@ struct Engine {
         group_entries(L, hy[li].slot_of_d, T);
         if (!xq_post) quant(h, N, T, xq);   // the experts' and the shared expert's input
         K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
-                                 std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, (int64_t) (N / 32) * 36, escr, eparts,
-                                 st);
+                                 std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, (int64_t) (N / 32) * kQ8_1Bytes, escr,
+                                 eparts, st);
     }
     /// The CPU half: the entries without a slot on the pool (ggml-cpu's arithmetic for the layer's formats), their
     /// rows uploaded and merged into the entries' rows.

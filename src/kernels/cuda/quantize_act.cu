@@ -20,6 +20,7 @@
 //      `rintf` differs from the reference wherever the f32 quotient rounds across a .5 boundary.
 //   3. The DEQUANTIZED value is `q * d16`, the fp16 scale, not `q * d32`.  The block stores fp16 and that is
 //      what a reader multiplies by.
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/quantize_act.hpp"
 
@@ -46,7 +47,7 @@ __global__ void quantize_q8_0_kernel(const float* __restrict__ x, uint8_t* __res
     const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= n_blocks) return;
     const float* xb = x + b * QK8_0;
-    uint8_t* out = blocks + b * 34;   // { fp16 d ; int8 qs[32] }
+    uint8_t* out = blocks + b * kQ8_0Bytes;   // { fp16 d ; int8 qs[32] }
 
     float amax = 0.0f;
     for (int i = 0; i < QK8_0; ++i) amax = fmaxf(amax, fabsf(xb[i]));
@@ -101,7 +102,7 @@ __global__ void quantize_q8_0_scaled_kernel(const float* __restrict__ x, uint8_t
     const int i = (int) (threadIdx.x & 31);
     if (b >= n_blocks) return;
     const float xi = x[b * QK8_0 + i];
-    uint8_t* out = blocks + b * 34;
+    uint8_t* out = blocks + b * kQ8_0Bytes;
 
     float amax = fmaxf(0.0f, fabsf(xi));
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
@@ -127,7 +128,7 @@ __global__ void quantize_q8_0_scaled_kernel(const float* __restrict__ x, uint8_t
 __global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, float* __restrict__ x, long long n_blocks) {
     const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= n_blocks) return;
-    const uint8_t* blk = blocks + b * 34;
+    const uint8_t* blk = blocks + b * kQ8_0Bytes;
     const uint16_t dbits = (uint16_t) (blk[0] | (blk[1] << 8));
     const float d = f32_from_f16(dbits);
     float* out = x + b * QK8_0;
@@ -140,7 +141,6 @@ __global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, float* _
 // (`static_assert` in ggml-common.h).  QK_K = 256.
 
 constexpr int QK_K = 256;
-constexpr int Q8K_BYTES = 292;
 
 /// ggml's `nearest_int` (ggml-quants.c L621), transcribed rather than replaced.
 ///
@@ -159,7 +159,7 @@ __global__ void quantize_q8_K_kernel(const float* __restrict__ x, uint8_t* __res
     const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= n_blocks) return;
     const float* xb = x + b * QK_K;
-    uint8_t* out = blocks + b * Q8K_BYTES;
+    uint8_t* out = blocks + b * kQ8KBytes;
     float* d = (float*) out;
     int8_t* qs = (int8_t*) (out + 4);
     int16_t* bsums = (int16_t*) (out + 4 + QK_K);
@@ -206,7 +206,7 @@ __global__ void quantize_q8_K_kernel(const float* __restrict__ x, uint8_t* __res
 __global__ void dequant_q8_K_kernel(const uint8_t* __restrict__ blocks, float* __restrict__ x, long long n_blocks) {
     const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= n_blocks) return;
-    const uint8_t* blk = blocks + b * Q8K_BYTES;
+    const uint8_t* blk = blocks + b * kQ8KBytes;
     float d;
     memcpy(&d, blk, 4);
     const int8_t* qs = (const int8_t*) (blk + 4);

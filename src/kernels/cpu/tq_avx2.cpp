@@ -4,6 +4,7 @@
 // make the 16 int16 weights of a register, two registers a q8_1 block's 32), then per token VPMADDWD against the
 // sign-extended int8 activations, one exact int32 sum per q8_1 block, and the scalar kernel's float steps lane for
 // lane.  The weights are decoded once per block for all the tokens of the group.
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/cpu/tq_cpu.hpp"
 
 #include "tq_states.hpp"
@@ -36,11 +37,11 @@ void rows_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* a, int nt, f
             for (int l = 0; l < 8; ++l) wv[l] = lane_weights<KB>(tab, word[l]);
             const __m128 dx = _mm_set1_ps(tq_half_to_float(tq_ld16(blk)));
             for (int t = 0; t < nt; ++t) {
-                const uint8_t* q = a[t].blocks + (size_t) (4 * i) * 36 + 4;
+                const uint8_t* q = a[t].blocks + (size_t) (4 * i) * kQ8_1Bytes + 4;
                 int32_t sum[4];
                 for (int k = 0; k < 4; ++k) {
-                    const __m128i lo = _mm_loadu_si128((const __m128i*) (q + (size_t) k * 36));
-                    const __m128i hi = _mm_loadu_si128((const __m128i*) (q + (size_t) k * 36 + 16));
+                    const __m128i lo = _mm_loadu_si128((const __m128i*) (q + (size_t) k * kQ8_1Bytes));
+                    const __m128i hi = _mm_loadu_si128((const __m128i*) (q + (size_t) k * kQ8_1Bytes + 16));
                     const __m256i p = _mm256_add_epi32(_mm256_madd_epi16(wv[2 * k], _mm256_cvtepi8_epi16(lo)),
                                                        _mm256_madd_epi16(wv[2 * k + 1], _mm256_cvtepi8_epi16(hi)));
                     __m128i s = _mm_add_epi32(_mm256_castsi256_si128(p), _mm256_extracti128_si256(p, 1));

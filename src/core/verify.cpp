@@ -197,7 +197,7 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
         xk_layer_[(size_t) l] = pool_takes_q8k(lay.fmt[(size_t) l]);
         x1_layer_[(size_t) l] = pool_takes_q8_1(lay.fmt[(size_t) l]);
     }
-    xk_stride_ = ((int64_t) (N / 256) * 292 + 15) & ~15ll;
+    xk_stride_ = ((int64_t) (N / 256) * kQ8KBytes + 15) & ~15ll;
     bool ok =
         mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
         mapped(T * lamina::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
@@ -214,7 +214,7 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
         mapped(2 * kMaxGpuTiers * 64, (void**) &h_flag2_, (void**) &m_flag2_, portable) &&
         mapped((size_t) (2 * list2_stride_) * 4, (void**) &h_list2_, (void**) &m_list2_) &&
         mapped(T * (uint64_t) xk_stride_, (void**) &h_xk_, (void**) &m_xk_) &&
-        mapped(T * (N / 32) * 36, (void**) &h_xq1_, (void**) &m_xq1_) &&
+        mapped(T * (N / 32) * kQ8_1Bytes, (void**) &h_xq1_, (void**) &m_xq1_) &&
         mapped(2 * T * K * 4, (void**) &h_pids_, (void**) &m_pids_) &&
         mapped(2 * T * K * 4, (void**) &h_pw_, (void**) &m_pw_) && mapped(64, (void**) &h_pseq_, (void**) &m_pseq_) &&
         mapped(64, (void**) &h_pleflag_, (void**) &m_pleflag_) &&
@@ -311,7 +311,7 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
         res_ = b.take<int32_t>((uint64_t) res_words_);
         slot_ptr_ = b.take<unsigned long long>((uint64_t) hits.slots);
         staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * hits_.layout->max_blob);
-        nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
+        nat_xq_ = b.take<uint8_t>(T * (N / 32) * kQ8_1Bytes);
         const lamina::kernels::cpu::HadamardSpec& had = hits_.layout->rotation();
         const bool rotated = had.any();
         hit_scratch_ =
@@ -351,7 +351,7 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
     carve(real);
     const auto& fmts = hits_.layout->fmt;   // --expert-math exact: the hits' Q8_K rows
     if (std::any_of(fmts.begin(), fmts.end(), [](const auto& f) { return f.exact; }) &&
-        cudaMalloc((void**) &xk_dev_, (size_t) T * (size_t) (N / 256) * 292) != cudaSuccess) {
+        cudaMalloc((void**) &xk_dev_, (size_t) T * (size_t) (N / 256) * kQ8KBytes) != cudaSuccess) {
         err = "verify: the exact hits' Q8_K rows";
         return false;
     }
@@ -838,8 +838,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         ra.w_out = m_w_ + tb * K;
         ra.seq = m_seq_;
         // the q8_1 rows for both GPUs' experts, the Q8_K rows for the CPU's
-        ra.xq1 = nat_xq_ + (size_t) tb * (N / 32) * 36;
-        ra.xq1_out = n_tiers_ > 0 || x1_layer_[(size_t) l] ? m_xq1_ + (size_t) tb * (N / 32) * 36 : nullptr;
+        ra.xq1 = nat_xq_ + (size_t) tb * (N / 32) * kQ8_1Bytes;
+        ra.xq1_out = n_tiers_ > 0 || x1_layer_[(size_t) l] ? m_xq1_ + (size_t) tb * (N / 32) * kQ8_1Bytes : nullptr;
         ra.xk_out = xk_layer_[(size_t) l] ? m_xk_ + (size_t) tb * (size_t) xk_stride_ : nullptr;
         ra.xk_stride = (int) xk_stride_;
         ra.ring = (uint32_t) (l * G + grp + 1);   // the rings so far (the host waits for this one)
@@ -972,10 +972,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             // --expert-math exact on a K-quant layer: the CPU's Q8_K rows, quantized here from the FFN input
             // (quantize_q8_K is bitwise ggml's quantize_row_q8_K, as the router kernel's rows for the pool are)
-            const uint8_t* xa = nat_xq_ + (size_t) tb * (N / 32) * 36;
-            int64_t xs = (int64_t) (N / 32) * 36;
+            const uint8_t* xa = nat_xq_ + (size_t) tb * (N / 32) * kQ8_1Bytes;
+            int64_t xs = (int64_t) (N / 32) * kQ8_1Bytes;
             if (L.gu_act == GgmlType::Q8_K) {
-                xs = (int64_t) (N / 256) * 292;
+                xs = (int64_t) (N / 256) * kQ8KBytes;
                 xa = xk_dev_ + (size_t) tb * (size_t) xs;
                 if (!xk_ready)
                     quantize_q8_K(mixed_ + (size_t) tb * N, xk_dev_ + (size_t) tb * (size_t) xs, (int64_t) n * N, cs);
@@ -1376,11 +1376,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         cur_group_ = grp;
         set_plan_slot(grp);
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
-        sink_.x1 = h_xq1_ + (size_t) tb * (size_t) (g.n_embd / 32) * 36;
+        sink_.x1 = h_xq1_ + (size_t) tb * (size_t) (g.n_embd / 32) * kQ8_1Bytes;
         sink_.xk = xk_layer_[(size_t) l]   ? h_xk_ + (size_t) tb * (size_t) xk_stride_
                    : x1_layer_[(size_t) l] ? sink_.x1
                                            : nullptr;
-        sink_.xk_stride = x1_layer_[(size_t) l] ? (g.n_embd / 32) * 36 : xk_stride_;
+        sink_.xk_stride = x1_layer_[(size_t) l] ? (g.n_embd / 32) * kQ8_1Bytes : xk_stride_;
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, h_w_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);

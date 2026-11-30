@@ -6,6 +6,7 @@
 // the AVX-512 kernels': codes 0..3 against the int8 activation per 32-value chunk, times the weight scale and the
 // chunk scale, minus the weight scale times the chunk's `hx` (the -1 code offset); the quantizer is the scalar rule,
 // bit for bit.
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 
@@ -89,7 +90,7 @@ template <int NT> inline void row_bp_acc(const uint8_t* row, const ActQ* const* 
     const __m256i ones = _mm256_set1_epi16(1);
     const __m256i didx = _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1);
     for (int p = 0; p < npairs; ++p) {
-        const uint8_t* blk = row + (size_t) p * 36;
+        const uint8_t* blk = row + (size_t) p * kQ8_1Bytes;
         uint16_t d0, d1;
         std::memcpy(&d0, blk, 2);
         std::memcpy(&d1, blk + 18, 2);

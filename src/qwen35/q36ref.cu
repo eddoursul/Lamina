@@ -53,6 +53,7 @@
 namespace {
 
 using lamina::GgmlType;
+using lamina::kQ8_0Bytes;
 
 #define CK(x)                                                                                                          \
     do {                                                                                                               \
@@ -99,7 +100,7 @@ template <int T> __device__ void deq32(const uint8_t* row, int c, float* out) {
         const uint8_t* r = row + 64 * c;
         for (int l = 0; l < 32; ++l) out[l] = __uint_as_float((uint32_t) ld16(r + 2 * l) << 16);
     } else if constexpr (T == GgmlType::Q8_0) {
-        const uint8_t* b = row + 34 * c;
+        const uint8_t* b = row + kQ8_0Bytes * c;
         const float d = h2f(ld16(b));
         const int8_t* q = (const int8_t*) (b + 2);
         for (int l = 0; l < 32; ++l) out[l] = d * (float) q[l];

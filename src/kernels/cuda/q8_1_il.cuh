@@ -2,6 +2,7 @@
 // multi-column dot products read it, for native_mmvq.cu and iq_kernels.cu.
 #pragma once
 
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 
 #include <cuda_fp16.h>
@@ -68,10 +69,10 @@ template <int NC, bool PM> struct Q81Il {
 struct Q81One {
     const uint8_t* __restrict__ x;
     __device__ __forceinline__ void u(int b, int p, int (&o)[1]) const {
-        o[0] = reinterpret_cast<const int*>(x + std::size_t(b) * 36 + 4)[p];
+        o[0] = reinterpret_cast<const int*>(x + std::size_t(b) * kQ8_1Bytes + 4)[p];
     }
     __device__ __forceinline__ void scales(int b, float (&o)[1]) const {
-        o[0] = __low2float(*reinterpret_cast<const half2*>(x + std::size_t(b) * 36));
+        o[0] = __low2float(*reinterpret_cast<const half2*>(x + std::size_t(b) * kQ8_1Bytes));
     }
 };
 

@@ -48,10 +48,10 @@ inline constexpr float NG_RMS_EPS = 1e-6f;
 // (IQ4_NL 18 bytes a block, Q5_1 24, Q8_0 34) or 160 BF16 values.  The head-slowest flatten then makes 16 rows
 // exactly n_embd = 2560.
 inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;
-inline constexpr int PLE_ROW_BYTES_IQ4_NL = (PLE_HEAD_DIM / 32) * 18;   // 90
-inline constexpr int PLE_ROW_BYTES_Q5_1 = (PLE_HEAD_DIM / 32) * 24;     // 120
-inline constexpr int PLE_ROW_BYTES_Q8_0 = (PLE_HEAD_DIM / 32) * 34;     // 170
-inline constexpr int PLE_ROW_BYTES_BF16 = PLE_HEAD_DIM * 2;             // 320
+inline constexpr int PLE_ROW_BYTES_IQ4_NL = (PLE_HEAD_DIM / 32) * 18;         // 90
+inline constexpr int PLE_ROW_BYTES_Q5_1 = (PLE_HEAD_DIM / 32) * 24;           // 120
+inline constexpr int PLE_ROW_BYTES_Q8_0 = (PLE_HEAD_DIM / 32) * kQ8_0Bytes;   // 170
+inline constexpr int PLE_ROW_BYTES_BF16 = PLE_HEAD_DIM * 2;                   // 320
 inline constexpr int PLE_ROW_BYTES_MAX = PLE_ROW_BYTES_BF16;
 
 /// The bytes of one row of a table of GGML type `type`: IQ4_NL, Q5_1, Q8_0 or BF16; 0 for another.

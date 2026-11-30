@@ -4,6 +4,7 @@
 #include "lamina/core/second_gpu.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/pinned.hpp"
 #include "lamina/kernels/elementwise.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
@@ -320,9 +321,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // the layer's gate/up activations as the tiers' kernels take them: Q8_K rows under --expert-math exact on a
         // K-quant layer, else q8_1
         const auto& nf = s.d->src->layout().fmt[(size_t) s.d->layers];
-        const bool xk = nf.gpu_gu_act() == 15;
+        const bool xk = nf.gpu_gu_act() == GgmlType::Q8_K;
         const uint8_t* xa = xk ? S.xk : S.x1;
-        const int64_t xs = xk ? S.xk_stride : (int64_t) (lamina::kernels::cpu::H / 32) * 36;
+        const int64_t xs = xk ? S.xk_stride : (int64_t) (lamina::kernels::cpu::H / 32) * kQ8_1Bytes;
         for (int t = 0; t < s.d->n_tiers && s.ok; ++t) {   // (the last tier first measured within 1.4% either way)
             if (s.n_groups[t] <= 0) continue;
             s.ok = xa != nullptr &&

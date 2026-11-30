@@ -18,6 +18,7 @@
 #pragma once
 
 #include "lamina/artifact/drafter.hpp"
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 
 #include <algorithm>
@@ -96,7 +97,7 @@ struct Geometry {
     int64_t q_width() const { return n_head * head_dim; }       ///< 3,072
     int64_t kv_width() const { return n_head_kv * head_dim; }   ///< 1,024: a cell's K, and its V
     /// a cell's K (or V) bytes: halves, or q8_0 blocks (34 bytes a 32 values)
-    int64_t cell_bytes(bool q8) const { return q8 ? n_head_kv * (head_dim / 32) * 34 : kv_width() * 2; }
+    int64_t cell_bytes(bool q8) const { return q8 ? n_head_kv * (head_dim / 32) * kQ8_0Bytes : kv_width() * 2; }
     int64_t rel_width() const { return n_head * n_rel; }   ///< 384
     /// a visit's convolution state: K, V, the attention's output and the MoE's, n_conv - 1 earlier rows each
     int64_t conv_channels() const { return 2 * kv_width() + 2 * n_embd; }
@@ -358,7 +359,7 @@ inline DrafterRing drafter_ring(int64_t see) {
 /// layer sees `swa`), in halves or q8_0 blocks
 inline uint64_t drafter_rings_bytes(int64_t HK, int64_t D, int64_t swa, const std::vector<uint64_t>& pat, int64_t reach,
                                     bool q8) {
-    const uint64_t cell = (uint64_t) (q8 ? HK * (D / 32) * 34 : HK * D * 2);
+    const uint64_t cell = (uint64_t) (q8 ? HK * (D / 32) * kQ8_0Bytes : HK * D * 2);
     uint64_t n = 0;
     for (const uint64_t w : pat) n += (uint64_t) drafter_ring(w ? swa : std::max(reach, swa)).cap * 2 * cell;
     return n;
@@ -454,7 +455,7 @@ inline uint64_t mtp_weights_bytes(const std::string& path, uint64_t file_bytes) 
             if (a < end && std::sscanf(h.c_str() + a, "[%llu ,%llu", &b0, &b1) == 2 && b1 > b0) table = b1 - b0;
         }
     }
-    return file_bytes > table ? table + (file_bytes - table) * 34 / 64 : file_bytes;
+    return file_bytes > table ? table + (file_bytes - table) * kQ8_0Bytes / (2 * kQ8Values) : file_bytes;
 }
 /// A drafter file's VRAM before its rings, whichever form it has (a dspark GGUF: its size)
 inline uint64_t drafter_weights_bytes(const std::string& path, uint64_t file_bytes) {

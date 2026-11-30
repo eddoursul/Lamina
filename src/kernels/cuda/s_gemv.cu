@@ -4,6 +4,7 @@
 // vector loads.  The kernel is templated on the code WIDTH (a compile-time property of the unpacking loop) and
 // takes the rest of the per-type attributes as run-time arguments, because the manifest supplies them per
 // tensor and a 13-way switch inside the inner loop would be the naive-but-wrong kind of naive.
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/s_gemv.hpp"
 
 #include <cuda_fp16.h>
@@ -52,11 +53,10 @@ __device__ __forceinline__ float decode_tbl(int code, int bias, int codebook, co
 //
 // The block's `d` sits at a 4-byte-aligned offset from the buffer base as long as the base is aligned, which
 // `cudaMalloc` guarantees.
-constexpr int Q8K_BLOCK_BYTES = 292;
 constexpr int Q8K_BLOCK_ELEMS = 256;
 
 __device__ __forceinline__ float q8k_at(const uint8_t* __restrict__ x, long long i) {
-    const uint8_t* blk = x + (i / Q8K_BLOCK_ELEMS) * Q8K_BLOCK_BYTES;
+    const uint8_t* blk = x + (i / Q8K_BLOCK_ELEMS) * kQ8KBytes;
     const float d = __ldg((const float*) blk);
     const int8_t q = ((const int8_t*) (blk + 4))[i % Q8K_BLOCK_ELEMS];
     return d * (float) q;
@@ -70,11 +70,10 @@ __device__ __forceinline__ float q8k_at(const uint8_t* __restrict__ x, long long
 /// layer, whose `vec_dot_type` is Q8_0 - and its `n_in` is 640, which is not a multiple of 256, so **Q8_K is
 /// STRUCTURALLY IMPOSSIBLE for it rather than merely absent**.  Every other legacy tensor in the pack is Q2_0,
 /// whose attributes happen to be S2's, which is how the S2-only kernel covered them and the hole stayed hidden.
-constexpr int Q8_0_BLOCK_BYTES = 34;
 constexpr int Q8_0_BLOCK_ELEMS = 32;
 
 __device__ __forceinline__ float q8_0_at(const uint8_t* __restrict__ x, long long i) {
-    const uint8_t* blk = x + (i / Q8_0_BLOCK_ELEMS) * Q8_0_BLOCK_BYTES;
+    const uint8_t* blk = x + (i / Q8_0_BLOCK_ELEMS) * kQ8_0Bytes;
     // a `uint16_t` needs 2-byte alignment and the stride is 34, so every block's `d` is aligned
     const float d = __half2float(__ushort_as_half(*(const uint16_t*) blk));
     const int8_t q = ((const int8_t*) (blk + 2))[i % Q8_0_BLOCK_ELEMS];
@@ -253,7 +252,7 @@ __global__ void s_gemv_q8_split_kernel(const uint8_t* __restrict__ x, const uint
         // lane-iteration can straddle a block boundary.  The tail loop below still uses the accessors because
         // its elements do not share a block, and it runs at most once per lane.
         const int blk_elems = Q8K ? Q8K_BLOCK_ELEMS : Q8_0_BLOCK_ELEMS;
-        const uint8_t* xb = x + (i / blk_elems) * (Q8K ? Q8K_BLOCK_BYTES : Q8_0_BLOCK_BYTES);
+        const uint8_t* xb = x + (i / blk_elems) * (Q8K ? kQ8KBytes : kQ8_0Bytes);
         const int xi = (int) (i % blk_elems);
         const float xd = Q8K ? __ldg((const float*) xb) : __half2float(__ushort_as_half(*(const uint16_t*) xb));
         const int8_t* xq = (const int8_t*) (xb + (Q8K ? 4 : 2)) + xi;

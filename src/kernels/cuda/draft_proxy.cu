@@ -43,7 +43,7 @@ struct Q80Block {
     half d;
     int8_t qs[32];
 };
-static_assert(sizeof(Q81Block) == 36 && sizeof(Q6KBlock) == 210 && sizeof(Q80Block) == 34);
+static_assert(sizeof(Q81Block) == kQ8_1Bytes && sizeof(Q6KBlock) == 210 && sizeof(Q80Block) == kQ8_0Bytes);
 
 int64_t tiles_of(int64_t n_rows) { return (n_rows + 31) / 32; }
 

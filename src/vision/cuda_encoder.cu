@@ -31,6 +31,7 @@
 // LAMINA_VISION_MEM=1 prints the device's free memory and the time after each step of the start.
 #include "backends.hpp"
 
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/fa_tile64.cuh"
 #include "lamina/kernels/gemm.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -87,7 +88,7 @@ __global__ void k_bf16_to_f16(uint16_t* w, int64_t n) {
 __global__ void k_q8_to_f16(const uint8_t* blocks, __half* y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const uint8_t* b = blocks + (i / 32) * 34;
+    const uint8_t* b = blocks + (i / 32) * kQ8_0Bytes;
     const float d = __half2float(*reinterpret_cast<const __half*>(b));
     y[i] = __float2half(d * (float) (int8_t) b[2 + i % 32]);
 }

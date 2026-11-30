@@ -13,6 +13,7 @@
 // Compiled with -msse4.2 -mavx -mno-avx2 -mno-fma -mno-f16c (CMakeLists.txt, the iq_avx1.cpp pattern) and called
 // only behind cpu_avx1_ok() && !cpu_avx2_ok(), so no CPU that lacks those features can reach it - and no CPU that
 // has AVX2 changes what it runs.
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 
@@ -140,7 +141,7 @@ template <int NT> inline void row_bp_acc(const uint8_t* row, const ActQ* const* 
     const __m128i m3 = _mm_set1_epi8(3);
     const __m128i ones = _mm_set1_epi16(1);
     for (int p = 0; p < npairs; ++p) {
-        const uint8_t* blk = row + (size_t) p * 36;
+        const uint8_t* blk = row + (size_t) p * kQ8_1Bytes;
         for (int h = 0; h < 2; ++h) {
             uint16_t dh;
             std::memcpy(&dh, blk + h * 18, 2);   // the block's fp16 scale: bytes 0..1 (block 1 at +18)

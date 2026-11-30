@@ -4,6 +4,7 @@
 // Per 128-weight block the AVX2 kernel's decode, a ZMM of 32 int16 weights per q8_1 block; per token four VPDPWSSD
 // against the sign-extended int8 activations, an unpack/add tree to the
 // four exact sums, and the scalar kernel's float steps lane for lane.
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/cpu/tq_cpu.hpp"
 
 #include "tq_states.hpp"
@@ -49,11 +50,12 @@ void rows_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* a, int nt, f
             const __m128 dx = _mm_set1_ps(tq_half_to_float(tq_ld16(blk)));
             const __m512i z = _mm512_setzero_si512();
             for (int t = 0; t < nt; ++t) {
-                const uint8_t* q = a[t].blocks + (size_t) (4 * i) * 36 + 4;
+                const uint8_t* q = a[t].blocks + (size_t) (4 * i) * kQ8_1Bytes + 4;
                 __m512i p[4];
                 for (int k = 0; k < 4; ++k)
                     p[k] = _mm512_dpwssd_epi32(
-                        z, wv[k], _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i*) (q + (size_t) k * 36))));
+                        z, wv[k],
+                        _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i*) (q + (size_t) k * kQ8_1Bytes))));
                 const __m128i s = reduce4(p[0], p[1], p[2], p[3]);
                 const __m128 sc = _mm_mul_ps(dx, _mm_loadu_ps(a[t].d + 4 * i));
                 acc[t] = _mm_fmadd_ps(_mm_cvtepi32_ps(s), sc, acc[t]);

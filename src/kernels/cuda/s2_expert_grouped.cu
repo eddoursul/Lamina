@@ -19,6 +19,7 @@
 #include "lamina/kernels/s2_expert_grouped.hpp"
 #include "lamina/kernels/warp.cuh"
 
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/quantize_act.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 
@@ -78,7 +79,7 @@ __global__ void swiglu_quantize_q8_0_scaled_kernel(float* __restrict__ gate_up, 
     const float u = gate_up[n_pairs + idx];
     const float xv = (g / (1.0f + __expf(-g))) * u;
     gate_up[idx] = xv;
-    uint8_t* out = blocks + b * 34;
+    uint8_t* out = blocks + b * kQ8_0Bytes;
 
     float amax = fabsf(xv);
 #pragma unroll
@@ -206,7 +207,7 @@ bool new_grouped(const void* x_q8_0, const void* scratch) {
 uint64_t moe_hit_grouped_scratch_bytes(int64_t n_hits, int64_t n_embd, int64_t n_ff) {
     if (n_hits <= 0) return 0;
     const uint64_t gu = (uint64_t) n_hits * (uint64_t) (2 * n_ff) * 4;
-    const uint64_t q8 = (uint64_t) n_hits * (uint64_t) (n_ff / 32) * 34;
+    const uint64_t q8 = (uint64_t) n_hits * (uint64_t) (n_ff / 32) * kQ8_0Bytes;
     // the fp32 scales for the INTERMEDIATE's own quantization, one per 32-element chunk per hit.
     const uint64_t hs = (uint64_t) n_hits * (uint64_t) (n_ff / 32) * 4;
     const uint64_t xh = (uint64_t) (n_embd / 32) * 4;
@@ -270,7 +271,8 @@ gu_grouped_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t*
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     for (int i = t; i < ne * (H / 32); i += blockDim.x) {
         const int k = i / (H / 32), c = i - k * (H / 32);
-        const uint8_t* xb = x_q8_0 + (size_t) ent_tok[e0 + k] * (size_t) (H / 32) * 34 + (size_t) c * 34;
+        const uint8_t* xb =
+            x_q8_0 + (size_t) ent_tok[e0 + k] * (size_t) (H / 32) * kQ8_0Bytes + (size_t) c * kQ8_0Bytes;
         xs_d[k][c] = x_scales ? x_scales[(size_t) ent_tok[e0 + k] * (H / 32) + c] : f16_at(xb);
         const int8_t* q = (const int8_t*) (xb + 2);
 #pragma unroll
@@ -329,7 +331,7 @@ down_grouped_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     for (int i = t; i < ne * (FF / 32); i += blockDim.x) {
         const int k = i / (FF / 32), c = i - k * (FF / 32);
-        const uint8_t* xb = h_q8_0 + (size_t) (e0 + k) * (size_t) (FF / 32) * 34 + (size_t) c * 34;
+        const uint8_t* xb = h_q8_0 + (size_t) (e0 + k) * (size_t) (FF / 32) * kQ8_0Bytes + (size_t) c * kQ8_0Bytes;
         hs_d[k][c] = h_scales ? h_scales[(size_t) (e0 + k) * (FF / 32) + c] : f16_at(xb);
         const int8_t* q = (const int8_t*) (xb + 2);
 #pragma unroll
@@ -402,7 +404,7 @@ gu_grouped_t_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_
     for (int i = t; i < ne * NC; i += blockDim.x) {
         const int k = i / NC, c = i - k * NC;
         const int tok = ent_tok[e0 + k];
-        const uint8_t* xb = x_q8_0 + (size_t) tok * (size_t) NC * 34 + (size_t) c * 34;
+        const uint8_t* xb = x_q8_0 + (size_t) tok * (size_t) NC * kQ8_0Bytes + (size_t) c * kQ8_0Bytes;
         const float dx = x_scales ? x_scales[(size_t) tok * NC + c] : f16_ld(xb);
         stage_chunk<GMAX * NC>(xb, dx, xs_w, xs_dh, i);
     }
@@ -464,7 +466,7 @@ down_grouped_t_kernel(const unsigned long long* __restrict__ grp_ptr, const int3
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     for (int i = t; i < ne * NC; i += blockDim.x) {
         const int k = i / NC, c = i - k * NC;
-        const uint8_t* xb = h_q8_0 + (size_t) (e0 + k) * (size_t) NC * 34 + (size_t) c * 34;
+        const uint8_t* xb = h_q8_0 + (size_t) (e0 + k) * (size_t) NC * kQ8_0Bytes + (size_t) c * kQ8_0Bytes;
         const float dx = h_scales ? h_scales[(size_t) (e0 + k) * NC + c] : f16_ld(xb);
         stage_chunk<GMAX * NC>(xb, dx, hs_w, hs_dh, i);
     }
@@ -575,7 +577,7 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
     if (cap_groups <= 0 || cap_entries <= 0) return;
     cudaStream_t cs = (cudaStream_t) stream;
     const uint64_t gu_bytes = ((uint64_t) cap_entries * (uint64_t) (2 * FF) * 4 + 15) & ~15ull;
-    const uint64_t q8_bytes = ((uint64_t) cap_entries * (uint64_t) (FF / 32) * 34 + 15) & ~15ull;
+    const uint64_t q8_bytes = ((uint64_t) cap_entries * (uint64_t) (FF / 32) * kQ8_0Bytes + 15) & ~15ull;
     float* gate_up = (float*) scratch;
     uint8_t* h_q8_0 = (uint8_t*) scratch + gu_bytes;
     float* h_scales = (float*) ((uint8_t*) scratch + gu_bytes + q8_bytes);

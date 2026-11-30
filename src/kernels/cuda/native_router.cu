@@ -21,6 +21,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "hit_plan.cuh"
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/native_router.hpp"
 #include "lamina/kernels/q8_1_finite.hpp"
@@ -133,7 +134,8 @@ __launch_bounds__(256, 1) __global__ void route(const float* __restrict__ logits
 // bytes each), so its rows go out in 16-byte stores, full PCIe transactions: a block each, written 4 bytes at a time,
 // cost twice as much a byte.
 constexpr int VR_THREADS = 256;   // mmvf_block_size of n_embd a multiple of 512
-constexpr int kQ81Bytes = 36, kQ8KBytes = 292;
+using lamina::kQ8_1Bytes;
+using lamina::kQ8KBytes;
 __device__ __forceinline__ float add_rn(float x, float y) {
     float r;
     asm("add.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(x), "f"(y));
@@ -154,7 +156,7 @@ __device__ __forceinline__ float div_rn(float x, float y) {
 // x_out, each when given
 constexpr int kGroup = 4;
 __device__ __forceinline__ void quantize_rows(const VerifyRouterArgs& a, int b) {
-    __shared__ uint4 s_q1[kGroup * 8 * kQ81Bytes / 16];
+    __shared__ uint4 s_q1[kGroup * 8 * kQ8_1Bytes / 16];
     __shared__ uint4 s_qk[(kGroup * kQ8KBytes + 15) / 16];
     __shared__ unsigned s_amax[kGroup][8];
     __shared__ float s_max[kGroup][8];
@@ -180,7 +182,7 @@ __device__ __forceinline__ void quantize_rows(const VerifyRouterArgs& a, int b) 
             const float v = div_rn(x[j], d), r = truncf(v);
             q = fminf(fmaxf(fabsf(v - r) >= 0.5f ? r + copysignf(1.0f, v) : r, -127.0f), 127.0f);
         }
-        uint8_t* q1 = reinterpret_cast<uint8_t*>(s_q1) + (j * 8 + warp) * kQ81Bytes;
+        uint8_t* q1 = reinterpret_cast<uint8_t*>(s_q1) + (j * 8 + warp) * kQ8_1Bytes;
         q1[4 + lane] = (uint8_t) (int8_t) q;
         if (lane == 0) *reinterpret_cast<half2*>(q1) = q8_1_ds(d, sum);
         if (a.xk_out == nullptr) continue;
@@ -222,8 +224,8 @@ __device__ __forceinline__ void quantize_rows(const VerifyRouterArgs& a, int b) 
         if ((lane & 15) == 0) reinterpret_cast<int16_t*>(blk + 4 + 256)[t >> 4] = (int16_t) bsum;
     }
     __syncthreads();
-    const size_t row1 = (size_t) per * 8 * kQ81Bytes, at1 = (size_t) sb0 * 8 * kQ81Bytes;
-    const int n1 = ns * 8 * kQ81Bytes / 16, nk = (ns * kQ8KBytes + 15) / 16;
+    const size_t row1 = (size_t) per * 8 * kQ8_1Bytes, at1 = (size_t) sb0 * 8 * kQ8_1Bytes;
+    const int n1 = ns * 8 * kQ8_1Bytes / 16, nk = (ns * kQ8KBytes + 15) / 16;
     if (t < n1) {
         const uint4 v = s_q1[t];
         reinterpret_cast<uint4*>(a.xq1 + tok * row1 + at1)[t] = v;

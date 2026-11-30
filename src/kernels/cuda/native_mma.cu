@@ -297,19 +297,19 @@ struct IQ4XS {
 // the high half of the word two bytes before (odd j). Stages of 24 blocks, 4 warps of 6 (the
 // fastest of three layouts on the RTX 3090, within 3% of the best on the RTX 5070 Ti).
 struct Q80 {
-    static constexpr int VALUES = 32, BLOCK = 34, UPT = 4, NK = 6, SB = UPT * NK, PITCH = 848;
+    static constexpr int VALUES = kQ8Values, BLOCK = kQ8_0Bytes, UPT = 4, NK = 6, SB = UPT * NK, PITCH = 848;
     static_assert(NK % 2 == 0 && SB % 8 == 0, "whole words");
     __device__ __forceinline__ static int kb0(int s, int u) { return SB * s + NK * u; }
     __device__ __forceinline__ static void unit(const uint8_t* r0, const uint8_t* r1, int u, int t, const Pre<NK>& x,
                                                 float (&acc)[4]) {
-        const uint8_t* p[2] = {r0 + 34 * NK * u, r1 + 34 * NK * u};
+        const uint8_t* p[2] = {r0 + BLOCK * NK * u, r1 + BLOCK * NK * u};
 #pragma unroll
         for (int k = 0; k < NK; ++k) {
             int a[2][2];
             float dw[2];
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
-                const uint8_t* b = p[r] + 34 * k;
+                const uint8_t* b = p[r] + BLOCK * k;
                 if (k & 1) {
                     a[r][0] = rd<true>(b + 2 + 4 * t);
                     a[r][1] = rd<true>(b + 18 + 4 * t);

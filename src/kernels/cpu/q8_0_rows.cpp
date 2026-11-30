@@ -1,6 +1,7 @@
 // src/kernels/cpu/q8_0_rows.cpp - see q8_0_rows.hpp
 #include "lamina/kernels/cpu/q8_0_rows.hpp"
 
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 
 #include <algorithm>
@@ -28,7 +29,7 @@ void rows(const float* x, int64_t r0, int64_t r1, int64_t cols, uint8_t* dst) {
     const int64_t nb = cols / 32;
     for (int64_t r = r0; r < r1; ++r)
         for (int64_t b = 0; b < nb; ++b) {
-            uint8_t* blk = dst + ((size_t) r * (size_t) nb + (size_t) b) * 34;
+            uint8_t* blk = dst + ((size_t) r * (size_t) nb + (size_t) b) * kQ8_0Bytes;
             uint16_t d16 = 0;
             q8_0_block(x + (size_t) r * (size_t) cols + (size_t) b * 32, d16, reinterpret_cast<int8_t*>(blk + 2));
             std::memcpy(blk, &d16, 2);

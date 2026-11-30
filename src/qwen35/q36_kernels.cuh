@@ -4,6 +4,7 @@
 // bit for bit against the old one.
 #pragma once
 
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -16,6 +17,8 @@
 
 namespace q36k {
 
+using lamina::kQ8_1Bytes;
+
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 
@@ -23,7 +26,7 @@ struct QB {   // a q8_1 activation block (what native_quantize_q8_1 writes)
     half2 ds;
     int8_t qs[32];
 };
-static_assert(sizeof(QB) == 36, "q8_1 block");
+static_assert(sizeof(QB) == kQ8_1Bytes, "q8_1 block");
 
 __device__ __forceinline__ float sigm(float v) { return 1.0f / (1.0f + expf(-v)); }
 

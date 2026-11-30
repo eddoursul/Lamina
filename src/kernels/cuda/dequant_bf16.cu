@@ -80,7 +80,7 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             put(out, j + 16, (float) ((b[8 + j] >> 4) | xh1) * d + m);
         }
     } else if constexpr (TYPE == GgmlType::Q8_0) {   // Q8_0
-        const uint8_t* b = row_blocks + (size_t) gi_in_row * 34;
+        const uint8_t* b = row_blocks + (size_t) gi_in_row * kQ8_0Bytes;
         const float d = h2f(b);
         for (int j = 0; j < 32; ++j) put(out, j, (float) (int8_t) b[2 + j] * d);
     } else if constexpr (TYPE == GgmlType::IQ4_NL) {   // IQ4_NL
@@ -302,7 +302,7 @@ __global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t 
     if (i >= rows * groups_per_row * 4) return;
     const int64_t g = i >> 2, r = g / groups_per_row, gi = g % groups_per_row;
     const int piece = (int) (i & 3);
-    const uint8_t* b = blocks + (row0 + r) * row_bytes + gi * 34;
+    const uint8_t* b = blocks + (row0 + r) * row_bytes + gi * kQ8_0Bytes;
     const float d = h2f(b);
     const uint16_t* q = (const uint16_t*) (b + 2 + 8 * piece);   // blocks are 2-byte aligned
     __align__(16) T v[8];
@@ -333,7 +333,7 @@ bool geometry(int type, int& block_elems, int& block_bytes) {
             return true;
         case GgmlType::Q8_0:
             block_elems = 32;
-            block_bytes = 34;
+            block_bytes = kQ8_0Bytes;
             return true;
         case GgmlType::IQ4_NL:
             block_elems = 32;

@@ -17,6 +17,7 @@
 // The legacy canonical projections use their explicit Q8_0/Q8_K activation images. The optional native
 // BF16 path affects only the scalar gate: it reads the original F32 input and uses pinned CUDA MMVF plus
 // an FP32 sigmoid. Native projection overrides independently select CUDA Q8_1 MMVQ and FP32 SwiGLU.
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
 #include "lamina/kernels/f16_bits.hpp"
@@ -195,8 +196,8 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
 uint64_t shared_expert_scratch_bytes(int64_t n_ff) {
     // gate (n_ff f32) | up (n_ff f32) | q8_0 (n_ff/32*34) | q8k (n_ff/256*292) | g (1 f32), 16-byte aligned
     const uint64_t a = ((uint64_t) n_ff * 4 + 15) & ~15ull;
-    const uint64_t q0 = ((uint64_t) (n_ff / 32) * 34 + 15) & ~15ull;
-    const uint64_t qk = ((uint64_t) (n_ff / 256) * 292 + 15) & ~15ull;
+    const uint64_t q0 = ((uint64_t) (n_ff / 32) * kQ8_0Bytes + 15) & ~15ull;
+    const uint64_t qk = ((uint64_t) (n_ff / 256) * kQ8KBytes + 15) & ~15ull;
     return a * 2 + q0 + qk + 32;
 }
 
@@ -232,8 +233,8 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     // is illegal during stream capture AND an allocation on the token path, which allocates nothing.
     uint8_t* p = (uint8_t*) scratch;
     const uint64_t a = ((uint64_t) n_ff * 4 + 15) & ~15ull;
-    const uint64_t q0 = ((uint64_t) (n_ff / 32) * 34 + 15) & ~15ull;
-    const uint64_t qk = ((uint64_t) (n_ff / 256) * 292 + 15) & ~15ull;
+    const uint64_t q0 = ((uint64_t) (n_ff / 32) * kQ8_0Bytes + 15) & ~15ull;
+    const uint64_t qk = ((uint64_t) (n_ff / 256) * kQ8KBytes + 15) & ~15ull;
     float* gate = (float*) p;
     float* up = (float*) (p + a);
     uint8_t* h_q8_0 = (uint8_t*) (p + a * 2);
