@@ -20,6 +20,7 @@ constexpr int64_t kAnswerRoomMinCap = 1024, kAnswerReserveMin = 512;
 constexpr int64_t kAnswerRoomSayMax = 32768;   // a thinking limit for the answer's room is said for caps up to this
 constexpr size_t kHistoryKeep = 500;           // /v1/history's finished requests, the newest
 constexpr int kTurnPollMs = 250;               // a request waiting for the turn looks at its cancel this often
+constexpr int kJobSlotsPollMs = 250;           // an exclusive job's wait for the batch slots' requests
 constexpr int64_t kLoopCheckEvery = 512;
 constexpr double kLoopCoverage = 0.25;
 const char* kReasoningClose = "\n</think>\n\n";
@@ -51,6 +52,67 @@ std::unique_lock<std::timed_mutex> Service::turn(Cancel* cancel) {
 bool Service::slots_busy() {
     std::lock_guard<std::mutex> lk(status_mu);
     return !live_reqs_.empty();
+}
+
+void Service::exclusive_job(Cancel* cancel, const std::string& phase, const std::function<void()>& work) {
+    {
+        std::lock_guard<std::mutex> lk(status_mu);
+        ++status.queued;
+    }
+    bool queued = true;
+    auto unqueue = [&] {
+        if (!queued) return;
+        queued = false;
+        std::lock_guard<std::mutex> lk(status_mu);
+        --status.queued;
+    };
+    try {
+        const auto held = turn(cancel);
+        unqueue();
+        while (slots_busy()) {   // running parallel requests finish first
+            if (cancel != nullptr && cancel->is_set()) throw ClientGone();
+            std::this_thread::sleep_for(std::chrono::milliseconds(kJobSlotsPollMs));
+        }
+        {
+            std::lock_guard<std::mutex> lk(status_mu);
+            status.cur.busy = true;
+            RequestStatus& job = status.cur.req ? *status.cur.req : status.cur.req.emplace();
+            job.phase = phase;
+            job.started = now_s();
+            job.first_token.reset();
+            job.prompt_tokens.reset();
+            job.generated.reset();
+            job.max_tokens.reset();
+        }
+        auto idle = [&] {
+            std::lock_guard<std::mutex> lk(status_mu);
+            status.cur.busy = false;
+            last_request_at = now_s();
+        };
+        try {
+            work();
+        } catch (...) {
+            idle();
+            throw;
+        }
+        idle();
+    } catch (...) {
+        unqueue();
+        throw;
+    }
+}
+
+bool Service::load_idle() {
+    auto held = try_turn();
+    if (!held.owns_lock()) return false;
+    {
+        std::lock_guard<std::mutex> lk(status_mu);
+        if (status.cur.busy || status.queued) return false;
+    }
+    ensure_loaded();
+    std::lock_guard<std::mutex> lk(status_mu);
+    last_request_at = now_s();
+    return true;
 }
 
 json Service::note_unreadable_tool_images(json& messages, Cancel* cancel) {

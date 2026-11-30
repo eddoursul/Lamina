@@ -50,9 +50,8 @@ constexpr int kIoTimeoutS = 60;                         // a connection's read a
 constexpr const char* kCorsMaxAge = "600";              // a CORS preflight's answer is cached this long (s)
 constexpr const char* kAssetMaxAge = "max-age=86400";   // the web app's fonts and the generated images, a day
 const std::string kImageMaxAge = std::string("private, ") + kAssetMaxAge;   // (an image's URL is its access)
-constexpr double kCodexBeatS = 15;       // a Responses stream's in_progress while a prompt is read
-constexpr double kMcpStartWaitS = 10;    // the MCP servers still starting, waited for once
-constexpr int kImageSlotsPollMs = 250;   // an image job's wait for the batch slots' requests to finish
+constexpr double kCodexBeatS = 15;      // a Responses stream's in_progress while a prompt is read
+constexpr double kMcpStartWaitS = 10;   // the MCP servers still starting, waited for once
 
 constexpr size_t kChunkedBodyMax = 256u << 20;   // a million-token conversation with room to spare
 constexpr size_t kControlBodyMax = 65536;
@@ -880,29 +879,12 @@ void do_options(Service& svc, HttpServer& server, const httplib::Request& req, h
 // ============================================================================================ POST
 namespace {
 
-/// the image job's turn on the GPU (upstream's gpu_turn, serve/images.py): the service's turn (with batch slots, once
-/// none is generating), and the text engine given room per the config's policy; -> the policy used
+/// the image job's turn on the GPU (upstream's gpu_turn, serve/images.py): the service's exclusive job, the text
+/// engine given room per the config's policy; -> the policy used
 std::string image_turn(Service& svc, images::ImageGen& gen, const images::Job& job, Cancel* cancel,
                        const std::function<void()>& work) {
-    {
-        std::lock_guard<std::mutex> lk(svc.status_mu);
-        ++svc.status.queued;
-    }
-    bool queued = true;
-    auto unqueue = [&] {
-        if (!queued) return;
-        queued = false;
-        std::lock_guard<std::mutex> lk(svc.status_mu);
-        --svc.status.queued;
-    };
     std::string policy;
-    try {
-        const auto turn = svc.turn(cancel);
-        unqueue();
-        while (svc.slots_busy()) {   // running parallel requests finish first
-            if (cancel != nullptr && cancel->is_set()) throw ClientGone();
-            std::this_thread::sleep_for(std::chrono::milliseconds(kImageSlotsPollMs));
-        }
+    svc.exclusive_job(cancel, "generating an image", [&] {
         const int64_t need = images::need_mib(gen.cfg, job.width, job.height);
         // auto -> keep or unload: the text engine stays unless the job's VRAM is not free beside it
         if (!svc.engine->alive() || !svc.engine->auto_load()) {
@@ -915,46 +897,28 @@ std::string image_turn(Service& svc, images::ImageGen& gen, const images::Job& j
             const auto free = svc.free_vram_mib();
             policy = !free || *free >= need ? "keep" : "unload";
         }
-        {
-            std::lock_guard<std::mutex> lk(svc.status_mu);
-            svc.status.cur.busy = true;
-            RequestStatus& job_req = svc.status.cur.req ? *svc.status.cur.req : svc.status.cur.req.emplace();
-            job_req.phase = "generating an image";
-            job_req.started = now_s();
-            job_req.first_token.reset();
-            job_req.prompt_tokens.reset();
-            job_req.generated.reset();
-            job_req.max_tokens.reset();
-        }
         const bool unloaded = policy == "unload";
         if (unloaded) {
             svc.engine->unload();
             if (svc.vision != nullptr) svc.vision->unload();
         }
-        auto give_back = [&] {
-            if (unloaded && gen.reload == "eager") {
-                try {
-                    svc.ensure_loaded();   // the turn is still held
-                } catch (const std::exception& e) {
-                    gen.say(std::string("image job: the model did not load again yet (") + e.what() +
-                            "); the next request loads it");
-                }
+        auto reload = [&] {
+            if (!unloaded || gen.reload != "eager") return;
+            try {
+                svc.ensure_loaded();   // the turn is still held
+            } catch (const std::exception& e) {
+                gen.say(std::string("image job: the model did not load again yet (") + e.what() +
+                        "); the next request loads it");
             }
-            std::lock_guard<std::mutex> lk(svc.status_mu);
-            svc.status.cur.busy = false;
-            svc.last_request_at = now_s();
         };
         try {
             work();
         } catch (...) {
-            give_back();
+            reload();
             throw;
         }
-        give_back();
-    } catch (...) {
-        unqueue();
-        throw;
-    }
+        reload();
+    });
     return policy;
 }
 
@@ -963,11 +927,9 @@ void post_images(Exchange& x, const json& req) {
     if (svc.images == nullptr) {
         x.reply(
             404,
-            {{"error",
-              {{"type", "invalid_request_error"},
-               {"code", "images_not_set_up"},
-               {"message",
-                "image generation is not set up on this server (the config's images section: docs/USING.md, Image generation)"}}}});
+            error_json(
+                "image generation is not set up on this server (the config's images section: docs/USING.md, Image generation)",
+                "invalid_request_error", "images_not_set_up"));
         return;
     }
     images::ImageGen& gen = *svc.images;
@@ -1792,17 +1754,7 @@ void do_post(Service& svc, HttpServer& server, const httplib::Request& req, http
                 if (r == UnloadResult::kBusy) throw ModelBusy("a request is running or queued");
                 result = unload_result_name(r);
             } else {
-                auto turn = svc.try_turn();
-                if (!turn.owns_lock()) throw ModelBusy("a request is running or queued");
-                {
-                    std::lock_guard<std::mutex> lk(svc.status_mu);
-                    if (svc.status.cur.busy || svc.status.queued) throw ModelBusy("a request is running or queued");
-                }
-                svc.ensure_loaded();
-                {
-                    std::lock_guard<std::mutex> lk(svc.status_mu);
-                    svc.last_request_at = now_s();
-                }
+                if (!svc.load_idle()) throw ModelBusy("a request is running or queued");
                 result = "loaded";
             }
             json out = {{"status", result}};

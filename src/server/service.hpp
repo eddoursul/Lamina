@@ -259,6 +259,11 @@ public:
     }
     /// a request is running in the engine's batch slots
     bool slots_busy();
+    /// a job that has the GPU to itself (an image job): counted as waiting until it has the turn and the batch
+    /// slots' requests have finished, then the live status busy with `phase` while `work` runs (the turn held)
+    void exclusive_job(Cancel* cancel, const std::string& phase, const std::function<void()>& work);
+    /// POST /v1/load: the engine started now, when no request runs or waits; false (nothing done) when one does
+    bool load_idle();
 
     /// the current request's image embeddings (GENI): set by prepare, taken by run (per thread)
     struct Embeddings {
