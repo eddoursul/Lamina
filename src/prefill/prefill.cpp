@@ -3,6 +3,7 @@
 
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/cuda_host.hpp"
+#include "lamina/core/geometry.hpp"
 #include "lamina/core/layout.hpp"
 #include "lamina/kernels/cvec.hpp"
 #include "lamina/kernels/dequant_bf16.hpp"
@@ -34,6 +35,16 @@ using Clock = std::chrono::steady_clock;
 constexpr float EPS = 1e-6f;
 constexpr int64_t N = 2560, HC = 4, D = N * HC, LR = 320, K = 10, NE = 512;
 constexpr int64_t C = 10240, ZV = 6144, HV = 48;
+// the attention's query and K/V heads and its head width, the shared expert's width
+constexpr int64_t NH = 24, NKV = 2, HD = 256, FF_SH = 640;
+using lamina::core::kCompiledGeometry;
+static_assert(EPS == (float) kCompiledGeometry.rms_eps && N == kCompiledGeometry.n_embd && HC == kCompiledGeometry.hc &&
+                  LR == kCompiledGeometry.hc_lr && K == kCompiledGeometry.n_expert_used &&
+                  NE == kCompiledGeometry.n_expert && C == kCompiledGeometry.ssm_conv_channels &&
+                  ZV == kCompiledGeometry.ssm_value_dim && HV == kCompiledGeometry.ssm_v_heads &&
+                  NH == kCompiledGeometry.n_head && NKV == kCompiledGeometry.n_head_kv &&
+                  HD == kCompiledGeometry.head_dim && FF_SH == kCompiledGeometry.n_ff_shexp,
+              "the prompt path is compiled for core/geometry.hpp");
 constexpr int64_t SUB = 2048;        // tokens of a sub-chunk: everything but the routed experts
 constexpr int64_t kIdxRow = 128;     // an indexer key's floats (idx_raw's rows)
 constexpr int kMarkSlots = 2;        // set_marks: device buffers a layer's part leaves through, in turn
@@ -44,7 +55,8 @@ constexpr int64_t SEL_BATCH = 256;   // queries per block-score launch
 constexpr int64_t UPMIX_MIN = 512;
 // A layer's quantized projections, dequantized to FP16 once for all its sub-chunks: the PLE key, or the mixer's
 // (GDN: qkv, gate, out; QSA: q, k, v, out) and the shared expert's
-constexpr int64_t W16 = std::max(D * N, std::max(C + ZV + ZV, 12288 + 512 + 512 + ZV) * N + 3 * 640 * N);
+constexpr int64_t W16 =
+    std::max(D * N, std::max(C + ZV + ZV, NH * 2 * HD + 2 * NKV * HD + NH * HD) * N + 3 * FF_SH * N);
 constexpr size_t GEMM_WS = 32u << 20;   // the products' scratch: the partial sums of a K split
 
 // Bump allocation from a region; without one it only counts (bytes_needed).

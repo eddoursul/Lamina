@@ -1,4 +1,5 @@
 // src/kernels/cuda/qsa_decode_attn.cu - see include/lamina/kernels/qsa_decode_attn.hpp.
+#include "lamina/core/geometry.hpp"
 #include "lamina/kernels/kv_q4.hpp"
 #include "lamina/kernels/kv_q8.hpp"
 #include "lamina/kernels/qsa_decode_attn.hpp"
@@ -20,6 +21,9 @@ namespace {
 
 constexpr int HD = 256;   // head_dim
 constexpr int G = 12;     // query heads per KV head (24 / 2)
+static_assert(HD == lamina::core::kCompiledGeometry.head_dim &&
+                  G == lamina::core::kCompiledGeometry.n_head / lamina::core::kCompiledGeometry.n_head_kv,
+              "qsa_decode_attn is compiled for core/geometry.hpp");
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int PT = 64;          // cells per tile

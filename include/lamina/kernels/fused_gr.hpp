@@ -21,6 +21,8 @@
 // and `inject_out` must be different buffers (every block reads the former while one block writes the latter).
 #pragma once
 
+#include "lamina/core/geometry.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -40,7 +42,7 @@ struct FusedGrArgs {
     const uint16_t* s_down = nullptr;     ///< its f16 scales [hc_lr][hc*n_embd/32]
     const int8_t* q_up = nullptr;         ///< w_up in 8 bits [hc*n_embd][hc_lr], or null (w_up)
     const uint16_t* s_up = nullptr;       ///< its f16 scales [hc*n_embd][hc_lr/32]
-    float eps = 1e-6f;
+    float eps = (float) lamina::core::kCompiledGeometry.rms_eps;
     float* lo = nullptr;                ///< workspace, hc_lr floats
     float* rs = nullptr;                ///< workspace, hc floats
     float* inject_out = nullptr;        ///< hc floats (when w_inject)

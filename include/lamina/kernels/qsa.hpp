@@ -132,7 +132,7 @@ inline QsaShapes qsa_shapes(const core::ModelGeometry& g) {
 }
 
 /// The one legal RMSNorm epsilon for this artifact (`attention.layer_norm_rms_epsilon`).
-inline float qsa_rms_eps() { return 1e-6f; }
+inline float qsa_rms_eps() { return (float) lamina::core::kCompiledGeometry.rms_eps; }
 /// `rope.freq_base`, the DEFAULT frequency base.  The artifact ships no `rope.scaling` keys, so the
 /// process's rope scaling starts at none - the runtime configuration lives in `rope_scaling.hpp`
 /// (`rope_scaling_set`, once at startup, before the table is built and any graph captured), and this

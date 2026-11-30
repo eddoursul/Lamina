@@ -13,7 +13,8 @@ namespace lamina::inkling2 {
 inline std::string kernel_limits(const Geometry& g) {
     namespace k = sizes;
     auto no = [](const std::string& what) { return "Inkling 2's path does not run " + what; };
-    if (g.head_dim != 128) return no("a head of " + std::to_string(g.head_dim) + " values (its kernels take 128)");
+    if (g.head_dim != k::kHeadDim)
+        return no("a head of " + std::to_string(g.head_dim) + " values (its kernels take 128)");
     if (g.n_head / g.n_head_kv > k::kQH) return no("more than 4 query heads a K/V head");
     if (g.n_rel > k::kRelMax) return no("a distance bias of more than 32 values a head");
     if (g.n_head > k::kRingHeads || g.n_head * g.n_rel > k::kRingRs) return no("that many heads");

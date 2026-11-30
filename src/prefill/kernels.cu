@@ -1,5 +1,7 @@
 // src/prefill/kernels.cu - see include/lamina/prefill/kernels.hpp.
+#include "lamina/core/geometry.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
+#include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/gdn_norm.cuh"
 #include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
@@ -33,6 +35,18 @@ using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
 constexpr int S = 128, HK = 16, HV = 48, C = 10240;
+constexpr int NH = 24, NKV = 2, HD = 256;   // the attention's query and K/V heads, a head's width
+constexpr int NE = 512, TOPK = 10;          // the routed experts, those a token takes
+static_assert(N == lamina::core::kCompiledGeometry.n_embd && HC == lamina::core::kCompiledGeometry.hc &&
+                  LR == lamina::core::kCompiledGeometry.hc_lr && S == lamina::core::kCompiledGeometry.ssm_state_size &&
+                  HK == lamina::core::kCompiledGeometry.ssm_k_heads &&
+                  HV == lamina::core::kCompiledGeometry.ssm_v_heads &&
+                  C == lamina::core::kCompiledGeometry.ssm_conv_channels &&
+                  NH == lamina::core::kCompiledGeometry.n_head && NKV == lamina::core::kCompiledGeometry.n_head_kv &&
+                  HD == lamina::core::kCompiledGeometry.head_dim && NE == lamina::core::kCompiledGeometry.n_expert &&
+                  TOPK == lamina::core::kCompiledGeometry.n_expert_used,
+              "the prompt path's kernels are compiled for core/geometry.hpp");
+namespace ce = lamina::kernels::cpu;   // the experts' blob (cpu/expert.hpp)
 
 __device__ __forceinline__ uint16_t bf(float f) { return lamina::kernels::bf16_from_f32(f); }
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
@@ -322,32 +336,32 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
     const int64_t t = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (t >= T) return;
     const int lane = threadIdx.x & 31;
-    const float* lg = logits + t * 512;
-    float v[16];
+    const float* lg = logits + t * NE;
+    float v[NE / 32];
 #pragma unroll
-    for (int i = 0; i < 16; ++i) v[i] = lg[lane + i * 32];
+    for (int i = 0; i < NE / 32; ++i) v[i] = lg[lane + i * 32];
     float mx = -INFINITY;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) mx = fmaxf(mx, v[i]);
+    for (int i = 0; i < NE / 32; ++i) mx = fmaxf(mx, v[i]);
     mx = warp_max(mx);
     float sum = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < NE / 32; ++i) {
         v[i] = expf(v[i] - mx);
         sum += v[i];
     }
     const float rcp = 1.0f / warp_sum(sum);
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < NE / 32; ++i) {
         v[i] *= rcp;
         if (isnan(v[i])) v[i] = -FLT_MAX;
     }
     float selected = 0.0f, selected_sum = 0.0f;
-    for (int rank = 0; rank < 10; ++rank) {
+    for (int rank = 0; rank < TOPK; ++rank) {
         float best = v[0];
         int ex = lane;
 #pragma unroll
-        for (int i = 1; i < 16; ++i)
+        for (int i = 1; i < NE / 32; ++i)
             if (v[i] > best) {
                 best = v[i];
                 ex = lane + i * 32;
@@ -357,38 +371,36 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
             v[ex / 32] = -INFINITY;
             selected_sum += best;
         }
-        if (lane == 0) ids[t * 10 + rank] = ex;
+        if (lane == 0) ids[t * TOPK + rank] = ex;
         if (rank == lane) selected = best;
     }
     selected_sum = fmaxf(warp_sum(selected_sum), 6.103515625e-5f);
-    if (lane < 10) wout[t * 10 + lane] = selected / selected_sum;
+    if (lane < TOPK) wout[t * TOPK + lane] = selected / selected_sum;
 }
-// Lamina blob: gate/up codes [1280][640 B], down codes [2560][160
-// B], gate/up scales [1280][40] f16, down scales [2560][10] f16
+// The CPU experts' blob (kernels/cpu/expert.hpp): gate/up codes [2 FF][ROW_GU B], down codes [H][ROW_D B], gate/up
+// scales [2 FF][SC_GU] f16, down scales [H][SC_D] f16; 2-bit codes, four a byte
 template <bool HALF>
 __global__ void blob_dequant_kernel(const uint8_t* __restrict__ blob, uint16_t* __restrict__ gu16,
                                     uint16_t* __restrict__ d16) {
-    constexpr size_t O_D_CODES = (size_t) 1280 * 640, O_GU_SC = O_D_CODES + (size_t) 2560 * 160,
-                     O_D_SC = O_GU_SC + (size_t) 1280 * 40 * 2;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // one thread per 4 weights (one code byte)
-    const int64_t n_gu = 1280LL * 640, n_d = 2560LL * 160;
+    const int64_t n_gu = 2LL * ce::FF * ce::ROW_GU, n_d = (int64_t) ce::H * ce::ROW_D;
     if (i < n_gu) {
-        const int64_t row = i / 640, byte = i % 640;
-        const uint8_t c = blob[row * 640 + byte];
-        const uint8_t* sp = blob + O_GU_SC + (size_t) (row * 40 + (byte * 4) / 64) * 2;
+        const int64_t row = i / ce::ROW_GU, byte = i % ce::ROW_GU;
+        const uint8_t c = blob[row * ce::ROW_GU + byte];
+        const uint8_t* sp = blob + ce::O_GU_SCALES + (size_t) (row * ce::SC_GU + (byte * 4) / ce::QK) * 2;
         const float d = __half2float(__ushort_as_half((uint16_t) (sp[0] | (sp[1] << 8))));
-        uint16_t* o = gu16 + row * 2560 + byte * 4;
+        uint16_t* o = gu16 + row * ce::H + byte * 4;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const float v = (float) (((c >> (2 * k)) & 3) - 1) * d;
             o[k] = HALF ? hf(v) : bf(v);
         }
     } else if (i < n_gu + n_d) {
-        const int64_t j = i - n_gu, row = j / 160, byte = j % 160;
-        const uint8_t c = blob[O_D_CODES + row * 160 + byte];
-        const uint8_t* sp = blob + O_D_SC + (size_t) (row * 10 + (byte * 4) / 64) * 2;
+        const int64_t j = i - n_gu, row = j / ce::ROW_D, byte = j % ce::ROW_D;
+        const uint8_t c = blob[ce::O_D_CODES + row * ce::ROW_D + byte];
+        const uint8_t* sp = blob + ce::O_D_SCALES + (size_t) (row * ce::SC_D + (byte * 4) / ce::QK) * 2;
         const float d = __half2float(__ushort_as_half((uint16_t) (sp[0] | (sp[1] << 8))));
-        uint16_t* o = d16 + row * 640 + byte * 4;
+        uint16_t* o = d16 + row * ce::FF + byte * 4;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const float v = (float) (((c >> (2 * k)) & 3) - 1) * d;
@@ -398,15 +410,15 @@ __global__ void blob_dequant_kernel(const uint8_t* __restrict__ blob, uint16_t* 
 }
 __global__ void swiglu_il_kernel(const float* __restrict__ gu, uint16_t* __restrict__ h16, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n * 640) return;
-    const int64_t r = i / 640, k = i % 640;
-    const float g = gu[r * 1280 + 2 * k], u = gu[r * 1280 + 2 * k + 1];
+    if (i >= n * ce::FF) return;
+    const int64_t r = i / ce::FF, k = i % ce::FF;
+    const float g = gu[r * 2 * ce::FF + 2 * k], u = gu[r * 2 * ce::FF + 2 * k + 1];
     h16[i] = hf_sat(g / (1.0f + __expf(-g)) * u);
 }
 __global__ void swiglu_pair_kernel(const float* __restrict__ g, const float* __restrict__ u, uint16_t* __restrict__ h16,
                                    int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n * 640) return;
+    if (i >= n * ce::FF) return;
     const float a = g[i];
     h16[i] = hf_sat(a / (1.0f + __expf(-a)) * u[i]);
 }
@@ -473,16 +485,16 @@ __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, i
 }
 __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * 24 * 256) return;
-    const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
-    q[i] = qf[t * 24 * 512 + h * 512 + d];
+    if (i >= T * NH * HD) return;
+    const int64_t t = i / (NH * HD), h = (i / HD) % NH, d = i % HD;
+    q[i] = qf[t * NH * 2 * HD + h * 2 * HD + d];
 }
 __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __restrict__ qf, uint16_t* __restrict__ o16,
                                  int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * 24 * 256) return;
-    const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
-    o16[i] = hf(a[i] * (1.0f / (1.0f + expf(-qf[t * 24 * 512 + h * 512 + 256 + d]))));
+    if (i >= T * NH * HD) return;
+    const int64_t t = i / (NH * HD), h = (i / HD) % NH, d = i % HD;
+    o16[i] = hf(a[i] * (1.0f / (1.0f + expf(-qf[t * NH * 2 * HD + h * 2 * HD + HD + d]))));
 }
 
 // one block per (token, kv head, 64-value group[, side]); 64 threads
@@ -494,12 +506,12 @@ __global__ void kv_append_kernel(const float* __restrict__ K, const float* __res
     const int kvh = blockIdx.y, g = sides == 3 ? blockIdx.z >> 1 : blockIdx.z;
     const bool is_v = sides == 3 ? (blockIdx.z & 1) != 0 : sides == 2;
     const int d = g * 64 + threadIdx.x;
-    const float x = (is_v ? V : K)[t * 512 + kvh * 256 + d];
+    const float x = (is_v ? V : K)[t * NKV * HD + kvh * HD + d];
     const int64_t pos = pos0 + t;
     const int64_t page = table[pos / page_size];
-    const int64_t row = (page * 2 + kvh) * page_size + pos % page_size;
+    const int64_t row = (page * NKV + kvh) * page_size + pos % page_size;
     if (k_pool != nullptr) {
-        (is_v ? v_pool : k_pool)[row * 256 + d] = hf(x);
+        (is_v ? v_pool : k_pool)[row * HD + d] = hf(x);
         return;
     }
     float a = fabsf(x);
@@ -1017,11 +1029,11 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, void* s
 }
 void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream) {
     if (n <= 0) return;
-    swiglu_il_kernel<<<blocks_for(n * 640), 256, 0, (cudaStream_t) stream>>>(gu, h16, n);
+    swiglu_il_kernel<<<blocks_for(n * ce::FF), 256, 0, (cudaStream_t) stream>>>(gu, h16, n);
     check("swiglu_interleaved");
 }
 void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream) {
-    swiglu_pair_kernel<<<blocks_for(n * 640), 256, 0, (cudaStream_t) stream>>>(g, u, h16, n);
+    swiglu_pair_kernel<<<blocks_for(n * ce::FF), 256, 0, (cudaStream_t) stream>>>(g, u, h16, n);
     check("swiglu_pair");
 }
 void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int64_t n, int64_t width, void* stream) {
@@ -1102,11 +1114,11 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
     check("rope");
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
-    split_q_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(q_full, q, T);
+    split_q_kernel<<<blocks_for(T * NH * HD), 256, 0, (cudaStream_t) stream>>>(q_full, q, T);
     check("split_q");
 }
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream) {
-    gate_attn_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T);
+    gate_attn_kernel<<<blocks_for(T * NH * HD), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T);
     check("gate_attn");
 }
 

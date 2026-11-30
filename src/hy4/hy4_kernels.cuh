@@ -36,6 +36,8 @@ constexpr int kAttnChunk = 32;   // cells a block of the latent attention takes 
 constexpr int kKvRow = 576;      // halves of a cached latent row (kv_lora 512 + n_rot 64): the kernels' fixed width
 constexpr int kKvRowPad = 578;   // the row in shared memory: 289 words, so lane c's word d / 2 is bank-conflict free
 constexpr int kLatent = 512;
+constexpr int kRot = kKvRow - kLatent;   // a head's rotated values (n_rot)
+constexpr int kHead = 256;               // a query head's values before absorption (k_head: its nope, then kRot)
 /// A cached latent row in q8_0 (--kv q8_0): its 576 values in int8, then its eighteen 32-value blocks' scales in FP16
 /// (llama.cpp's q8_0 rounding: d = amax / 127, q = round(x / d)), padded to whole 16-byte pieces: 624 bytes against
 /// FP16's 1,152.  The attention widens a row into the halves it reads (d * q rounded to FP16).

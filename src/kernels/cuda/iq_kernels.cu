@@ -6,6 +6,7 @@
 #include "fwht.cuh"
 #include "iq_dot.cuh"
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/core/geometry.hpp"
 #include "lamina/kernels/expf_contract.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
@@ -546,6 +547,7 @@ native_gu_h_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t
     __builtin_assume(__isGlobal(wg));
     const uint8_t* wu = wg + L.up_off;
     constexpr int n_ff = 640;   // native_expert_grouped takes no other
+    static_assert(n_ff == lamina::core::kCompiledGeometry.n_ff);
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     for (int e = e0; e < e1; e += 2) {
         float* h = hf + (size_t) e * n_ff + col;
@@ -611,7 +613,7 @@ bool gu80(const NativeExpertLayout& L) {
 #define LAMINA_GU80(T) case T:
         LAMINA_GU80_FMTS(LAMINA_GU80)
 #undef LAMINA_GU80
-            return L.n_embd == 2560;
+            return L.n_embd == lamina::core::kCompiledGeometry.n_embd;
         default: return false;
     }
     // clang-format on
@@ -622,10 +624,10 @@ bool il_fits(const NativeExpertLayout& L) {
 }
 constexpr int DOWN_G_IQ4_NL = 8, DOWN_G_Q2_0 = 4;
 int down_sub_g(const NativeExpertLayout& L) {
-    const int G = L.n_ff != 640 || L.scale_off != 0 ? 0
-                  : L.d_type == GgmlType::IQ4_NL    ? DOWN_G_IQ4_NL
-                  : L.d_type == GgmlType::Q2_0      ? DOWN_G_Q2_0
-                                                    : 0;
+    const int G = L.n_ff != lamina::core::kCompiledGeometry.n_ff || L.scale_off != 0 ? 0
+                  : L.d_type == GgmlType::IQ4_NL                                     ? DOWN_G_IQ4_NL
+                  : L.d_type == GgmlType::Q2_0                                       ? DOWN_G_Q2_0
+                                                                                     : 0;
     return G > 0 && L.n_embd % (DOWN_WARPS * 32 / G) == 0 ? G : 0;
 }
 
@@ -1509,7 +1511,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         return;
     }
     if (L.had_block > 0) {   // Hadamard-folded: the trellis formats, at the geometry their kernels take
-        if (L.had_block != 128 || L.n_embd != 2560 || L.n_ff != 640) {
+        if (L.had_block != 128 || L.n_embd != lamina::core::kCompiledGeometry.n_embd ||
+            L.n_ff != lamina::core::kCompiledGeometry.n_ff) {
             std::fprintf(stderr, "native_expert_grouped: a rotation of %d over %lld x %lld\n", L.had_block,
                          (long long) L.n_embd, (long long) L.n_ff);
             std::exit(1);

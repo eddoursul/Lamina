@@ -3,6 +3,7 @@
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "hit_plan.cuh"
+#include "lamina/core/geometry.hpp"
 #include "lamina/kernels/gdn_norm.cuh"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -17,6 +18,7 @@ namespace lamina::kernels {
 namespace {
 
 constexpr int S = 128;   // GDN state size
+static_assert(S == lamina::core::kCompiledGeometry.ssm_state_size, "verify_kernels is compiled for core/geometry.hpp");
 constexpr int RG = 4;
 constexpr int RPG = S / RG;
 

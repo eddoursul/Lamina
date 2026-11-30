@@ -24,6 +24,7 @@
 #pragma once
 
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/core/geometry.hpp"
 
 #include <cstdint>
 #include <string>
@@ -43,6 +44,9 @@ inline constexpr int NG_HC_DIM = NG_HC * NG_N_EMBD;                      // 1024
 inline constexpr int NG_HIST = (PLE_CONV_KERNEL - 1) * NGRAM_SIZE;       // 9
 inline constexpr int32_t TOKEN_NULL = -1;                                // LLAMA_TOKEN_NULL
 inline constexpr float NG_RMS_EPS = 1e-6f;
+static_assert(NG_N_EMBD == lamina::core::kCompiledGeometry.n_embd && NG_HC == lamina::core::kCompiledGeometry.hc &&
+                  NG_RMS_EPS == (float) lamina::core::kCompiledGeometry.rms_eps,
+              "the n-gram path is compiled for core/geometry.hpp");
 
 // The table: [160, 320001536].  ne0 = 160 is the FAST axis, so one row is 160 contiguous elements: 5 blocks of 32
 // (IQ4_NL 18 bytes a block, Q5_1 24, Q8_0 34) or 160 BF16 values.  The head-slowest flatten then makes 16 rows

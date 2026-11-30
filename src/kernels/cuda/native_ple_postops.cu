@@ -33,7 +33,7 @@
 
 namespace lamina::kernels {
 namespace {
-constexpr int N = 2560, H = 4, D = N * H, HISTORY = 9;
+constexpr int N = NG_N_EMBD, H = NG_HC, D = NG_HC_DIM, HISTORY = NG_HIST;
 __global__ void gate_kernel(const float* key, const float* query, float* gate, float scale) {
     // SUM_ROWS selects 512 threads for four rows on the target GPU. Preserve
     // its eight partial lanes and materialized MUL rounding (never a dot FMA).
@@ -72,7 +72,7 @@ __global__ void conv_residual_kernel(const float* history, const float* normaliz
     float sum = 0;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        const float x = k == 3 ? normalized[c] : history[c * HISTORY + 3 * k];
+        const float x = k == 3 ? normalized[c] : history[c * HISTORY + NGRAM_SIZE * k];
         const float w = __half2float(__ushort_as_half(weights[c * 4 + k]));
         const float term = __fmul_rn(x, w);
         sum = k == 0 ? term : __fadd_rn(sum, term);
@@ -96,7 +96,7 @@ __global__ void conv_residual_tokens_kernel(const float* history, const float* n
     float sum = 0;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        const int j = t - HISTORY + 3 * k;
+        const int j = t - HISTORY + NGRAM_SIZE * k;
         const float x = j >= 0 ? normalized[size_t(j) * D + c] : history[c * HISTORY + j + HISTORY];
         const float w = __half2float(__ushort_as_half(weights[c * 4 + k]));
         const float term = __fmul_rn(x, w);

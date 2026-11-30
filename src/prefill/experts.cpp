@@ -2,6 +2,7 @@
 #include "lamina/prefill/experts.hpp"
 
 #include "lamina/core/cuda_host.hpp"
+#include "lamina/core/geometry.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/prefill/gemm.hpp"
@@ -21,6 +22,9 @@ namespace {
 using lamina::core::OnDevice;
 
 constexpr int64_t N = 2560, FF2 = 1280, FF = 640, K = 10;
+static_assert(N == lamina::core::kCompiledGeometry.n_embd && FF == lamina::core::kCompiledGeometry.n_ff &&
+                  FF2 == 2 * FF && K == lamina::core::kCompiledGeometry.n_expert_used,
+              "the prompt path's experts are compiled for core/geometry.hpp");
 // Batches of consecutive ids, at most G experts and ROWS rows (an expert with more rows is a batch of its own, in
 // pieces of ROWS).  Per-expert launches made the host, not the GPU, the limit (~10 calls for each of ~500 experts a
 // layer); with ROWS 4096 the second GPU's share of a 16K chunk still took ~9-13 ms of launches a layer, which the main

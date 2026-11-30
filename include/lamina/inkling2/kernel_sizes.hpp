@@ -6,6 +6,7 @@
 namespace lamina::inkling2::sizes {
 
 inline constexpr int kMaxT = 8;          // rows a forward takes at most (native_mmvq's columns)
+inline constexpr int kHeadDim = 128;     // a head's values: the attention's and the rotated heads'
 inline constexpr int kBlk = 4;           // block inputs a mix reads at most (the embedding and three blocks' outputs)
 inline constexpr int kTB = 256;          // threads of the row kernels
 inline constexpr int kWide = 1024;       // of those whose time is their threads' loop

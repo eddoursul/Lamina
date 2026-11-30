@@ -1,4 +1,5 @@
 // src/kernels/cuda/fused_gr.cu - see include/lamina/kernels/fused_gr.hpp.
+#include "lamina/core/geometry.hpp"
 #include "lamina/kernels/fused_gr.hpp"
 #include "lamina/kernels/warp.cuh"
 #include "xor_scatter.cuh"
@@ -17,6 +18,9 @@ constexpr int HC = 4;         // streams
 constexpr int D = N * HC;     // 10240
 constexpr int LR = 320;       // hc_lr
 constexpr int NR = LR + HC;   // the down projection's rows: w_down's 320, then w_inject's 4
+static_assert(N == lamina::core::kCompiledGeometry.n_embd && HC == lamina::core::kCompiledGeometry.hc &&
+                  LR == lamina::core::kCompiledGeometry.hc_lr,
+              "fused_gr is compiled for core/geometry.hpp");
 
 // down: the NR rows in DG groups of DRB = DW warps x DR rows, the input in DS slices of DCS columns (a slice lies in
 // one stream); a block per (slice, group), up to DT tokens a launch

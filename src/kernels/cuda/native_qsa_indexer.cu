@@ -18,6 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include "lamina/core/geometry.hpp"
 #include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/native_qsa_indexer.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -32,7 +33,10 @@
 
 namespace lamina::kernels {
 namespace {
-constexpr int D = 128, R = 4, ROT = 64, THREADS = 256;
+constexpr int D = 128, R = 4, ROT = 64, THREADS = 256;   // a key's width, the cells a pooled key, the rotated part
+static_assert(D == lamina::core::kCompiledGeometry.idx_key_dim && R == lamina::core::kCompiledGeometry.idx_block &&
+                  ROT == lamina::core::kCompiledGeometry.n_rot,
+              "the indexer is compiled for core/geometry.hpp");
 // One token's append; every thread of the block calls it (it synchronizes the block), a later call sees this one's
 // tail writes.
 template <int MODE>

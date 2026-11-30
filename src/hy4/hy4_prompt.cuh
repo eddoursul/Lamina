@@ -17,8 +17,10 @@
 
 namespace hy4p {
 
+using hy4k::kHead;
 using hy4k::kKvRow;
 using hy4k::kLatent;
+using hy4k::kRot;
 using lamina::kernels::h2;
 using lamina::kernels::ldsm4;
 using lamina::kernels::mma16816;
@@ -131,10 +133,10 @@ k_attn_prompt(float* qa, const float* __restrict__ qg, const void* __restrict__ 
         const float4 v = *reinterpret_cast<const float4*>(qt + (size_t) r * kLatent + 4 * c4);
         *reinterpret_cast<uint2*>(sm.q + r * kPad + 4 * c4) = make_uint2(h2(v.x, v.y), h2(v.z, v.w));
     }
-    const float* qp = qg + (size_t) t * kQRows * 256 + 192;
-    for (int i = tid; i < kQRows * 16; i += 256) {
-        const int r = i / 16, c4 = i % 16;
-        const float4 v = *reinterpret_cast<const float4*>(qp + (size_t) r * 256 + 4 * c4);
+    const float* qp = qg + (size_t) t * kQRows * kHead + (kHead - kRot);   // each head's rotated values
+    for (int i = tid; i < kQRows * (kRot / 4); i += 256) {
+        const int r = i / (kRot / 4), c4 = i % (kRot / 4);
+        const float4 v = *reinterpret_cast<const float4*>(qp + (size_t) r * kHead + 4 * c4);
         *reinterpret_cast<uint2*>(sm.q + r * kPad + kLatent + 4 * c4) = make_uint2(h2(v.x, v.y), h2(v.z, v.w));
     }
     CellTile<Q8> tile;

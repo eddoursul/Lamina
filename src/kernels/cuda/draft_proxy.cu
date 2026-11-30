@@ -3,6 +3,7 @@
 // Built with --use_fast_math like native_mmvq.cu, whose Q6_K and Q8_0 x q8_1 dots the exact rescoring repeats (the
 // same thread-to-block mapping, sums in the same order: bitwise its logits).
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/core/geometry.hpp"
 #include "lamina/kernels/dp4a.hpp"
 #include "lamina/kernels/draft_proxy.hpp"
 #include "lamina/kernels/q8_1_finite.hpp"
@@ -20,7 +21,8 @@ namespace lamina::kernels {
 namespace {
 
 constexpr int WARP = 32;
-constexpr int K = 2560;          // a row's weights
+constexpr int K = 2560;   // a row's weights
+static_assert(K == lamina::core::kCompiledGeometry.n_embd, "draft_proxy is compiled for core/geometry.hpp");
 constexpr int G = K / 32;        // its 32-weight groups (one q8_1 block each)
 constexpr int W4 = G / 2;        // its uint4 of codes, two groups each
 constexpr int SCORE_WARPS = 4;   // a tile's warps, a quarter of the row each

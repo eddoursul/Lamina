@@ -6271,8 +6271,8 @@ struct Engine {
                 run("d: context v's product", [&] { mm(y.wv_ctx, ctx_q8, cx, R.f_vc, T); });
             }
             run("d: context cells", [&] {
-                ik::head_rope_kernel<<<dim3((unsigned) T, (unsigned) s.HK), 128, 0, st>>>(R.f_kc, y.k_ctx_norm, R.f_cs,
-                                                                                          R.f_kn, s.HK, s.D, s.eps);
+                ik::head_rope_kernel<<<dim3((unsigned) T, (unsigned) s.HK), ik::kHeadDim, 0, st>>>(
+                    R.f_kc, y.k_ctx_norm, R.f_cs, R.f_kn, s.HK, s.D, s.eps);
                 // (a chunk's last rows, as many as the ring holds: an earlier row's slot is a later one's)
                 const ik::Cells& rc = sp_ring[(size_t) l].cells;
                 const int n = (int) std::min<int64_t>(T, rc.cap), t0 = T - n;
@@ -6358,10 +6358,10 @@ struct Engine {
             mm(y.wq, b.img, b.xn, b.qr, T);
             mm(y.wk, b.img, b.xn, b.kr, T);
             mm(y.wv, b.img, b.xn, b.vr, T);
-            ik::head_rope_kernel<<<dim3((unsigned) T, (unsigned) s.H), 128, 0, st>>>(b.qr, y.q_norm, b.cs, b.q, s.H,
-                                                                                     s.D, s.eps);
-            ik::head_rope_kernel<<<dim3((unsigned) T, (unsigned) s.HK), 128, 0, st>>>(b.kr, y.k_norm, b.cs, b.kn, s.HK,
-                                                                                      s.D, s.eps);
+            ik::head_rope_kernel<<<dim3((unsigned) T, (unsigned) s.H), ik::kHeadDim, 0, st>>>(b.qr, y.q_norm, b.cs, b.q,
+                                                                                              s.H, s.D, s.eps);
+            ik::head_rope_kernel<<<dim3((unsigned) T, (unsigned) s.HK), ik::kHeadDim, 0, st>>>(b.kr, y.k_norm, b.cs,
+                                                                                               b.kn, s.HK, s.D, s.eps);
             ik::cells_put_kernel<<<dim3((unsigned) T, 2, (unsigned) s.HK), 128, 0, st>>>(r.cells, b.kn, b.vr, pos_own,
                                                                                          s.HK, s.D);
             ik::AttnIn at{};

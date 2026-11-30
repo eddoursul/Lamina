@@ -1,4 +1,5 @@
 // src/kernels/cuda/cvec.cu - see include/lamina/kernels/cvec.hpp.
+#include "lamina/core/geometry.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/cvec.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -13,6 +14,7 @@ namespace lamina::kernels {
 namespace {
 
 constexpr int N = 2560, THREADS = 256, PER = N / THREADS;
+static_assert(N == lamina::core::kCompiledGeometry.n_embd, "cvec is compiled for core/geometry.hpp");
 
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
 

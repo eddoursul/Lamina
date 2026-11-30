@@ -45,15 +45,16 @@ __global__ void __launch_bounds__(kTB) fuse_kernel(FuseIn a) {
 
 /// T rows' heads of D values normed (x rsqrt(mean(x^2) + eps) w) and rotated by their row's position: cs [T][D / 2][2],
 /// the cosines and sines of pos theta_i (the host's), pairs i and i + D / 2.  y [T][heads][D].  A block a row and a
-/// head; D = 128 threads.
-__global__ void __launch_bounds__(128) head_rope_kernel(const float* __restrict__ x, const float* __restrict__ w,
-                                                        const float* __restrict__ cs, float* __restrict__ y, int heads,
-                                                        int D, float eps) {
+/// head; D = kHeadDim threads.
+__global__ void __launch_bounds__(kHeadDim) head_rope_kernel(const float* __restrict__ x, const float* __restrict__ w,
+                                                             const float* __restrict__ cs, float* __restrict__ y,
+                                                             int heads, int D, float eps) {
     const int t = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
     __shared__ float part[4];
-    __shared__ float val[128];
+    __shared__ float val[kHeadDim];
     const size_t at = ((size_t) t * heads + h) * D + i;
     float v = x[at];
+    static_assert(kHeadDim == 128, "block128_sum's block");
     const float ss = lamina::kernels::block128_sum(v * v, part);
     val[i] = v * rsqrtf(ss / (float) D + eps) * w[i];
     __syncthreads();

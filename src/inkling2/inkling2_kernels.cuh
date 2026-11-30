@@ -43,12 +43,13 @@ using lamina::kernels::q8_1_quant;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 
-constexpr int kMaxT = lamina::inkling2::sizes::kMaxT;   // rows a forward takes at most (native_mmvq's columns)
-constexpr int kBlk = lamina::inkling2::sizes::kBlk;     // block inputs a mix reads at most (the
-                                                        // embedding and three blocks' outputs)
-constexpr int kTB = lamina::inkling2::sizes::kTB;       // threads of the row kernels
-constexpr int kWide = lamina::inkling2::sizes::kWide;   // of those whose time is their threads' loop
-                                                        // over a row: the mix, the norm, the bias
+constexpr int kMaxT = lamina::inkling2::sizes::kMaxT;         // rows a forward takes at most (native_mmvq's columns)
+constexpr int kHeadDim = lamina::inkling2::sizes::kHeadDim;   // a head's values
+constexpr int kBlk = lamina::inkling2::sizes::kBlk;           // block inputs a mix reads at most (the
+                                                              // embedding and three blocks' outputs)
+constexpr int kTB = lamina::inkling2::sizes::kTB;             // threads of the row kernels
+constexpr int kWide = lamina::inkling2::sizes::kWide;         // of those whose time is their threads' loop
+                                                              // over a row: the mix, the norm, the bias
 
 // An element of a kernel parameter's small array by a value known only at run time.  Indexing the array itself
 // (a.x[c]) makes the compiler copy the struct onto every thread's stack - local memory written and read by each
@@ -1637,7 +1638,7 @@ __global__ void q_halves_kernel(const float* __restrict__ q, __half2* __restrict
 /// own (named barrier 1) around the raw tile they share.  0: every warp widens between two barriers.
 template <int NW, bool Q8, int NP = 0> __global__ void __launch_bounds__((NW + NP) * 32) attn_tc_kernel(TcIn a) {
     static_assert(NP == 0 || Q8, "producer warps widen q8_0 cells");
-    constexpr int D = 128, ROWS = 16 * NW, NT = 32 * NW;
+    constexpr int D = kHeadDim, ROWS = 16 * NW, NT = 32 * NW;
     constexpr int kRawCell = (D / 32) * kQ8_0Bytes;                                      // a cell's q8_0 blocks
                                                                                          // of one K/V head
     __shared__ __align__(16) __half tile[Q8 && NP == 0 ? 1 : 2][2][kTcCells * kTcPad];   // [buffer][K | V]
@@ -1953,7 +1954,7 @@ template <int NW, bool Q8, int NP = 0> __global__ void __launch_bounds__((NW + N
 /// (w >> 1) * 8 .. +8; values m-tile w & 1 x dims (w >> 1) * 32 .. +32).  The next tile waits in registers through the
 /// current one's products.  Grid (stretches, K/V heads), block 256.
 template <bool Q8> __global__ void __launch_bounds__(256, 1) attn_rows_kernel(AttnIn a, int T) {
-    constexpr int D = 128;
+    constexpr int D = kHeadDim;
     __shared__ TcSmem sm;
     const int cb = blockIdx.x, g = blockIdx.y;
     if (a.dyn && cb >= a.dyn[1]) return;

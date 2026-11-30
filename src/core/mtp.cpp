@@ -6,6 +6,7 @@
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/draft_pass.hpp"
+#include "lamina/core/geometry.hpp"
 #include "lamina/core/native_head.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
 #include "lamina/kernels/cpu/expert.hpp"
@@ -45,6 +46,7 @@ namespace lamina::core {
 namespace {
 
 constexpr float EPS = 1e-6f;
+static_assert(EPS == (float) lamina::core::kCompiledGeometry.rms_eps, "the model's RMS norm epsilon");
 using Clock = std::chrono::steady_clock;
 
 bool read_file(const std::string& path, std::vector<uint8_t>& out) {
