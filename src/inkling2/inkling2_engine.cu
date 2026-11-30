@@ -673,6 +673,16 @@ struct Engine {
     int lag_n[2] = {};
     bool staging = false;   // a staged run is under way
     std::mutex stage_mu;
+    /// A staged run's wait: the host given to the other driver (the stage lock released) and back after it however the
+    /// wait ends, a check that throws inside it too (the drivers hold the lock through a unique_lock); the waiter
+    /// makes its card the current one again after
+    struct HostTurn {
+        std::mutex& mu;
+        explicit HostTurn(std::mutex& m) : mu(m) { mu.unlock(); }
+        ~HostTurn() { mu.lock(); }
+        HostTurn(const HostTurn&) = delete;
+        HostTurn& operator=(const HostTurn&) = delete;
+    };
     std::condition_variable stage_cv;
     std::thread stage_thread;   // the split's card's driver
     std::function<void()> stage_job;
@@ -2997,23 +3007,23 @@ struct Engine {
     /// host's work meanwhile)
     void cards_wait() {
         const bool mine = at_sat, two = second();
-        if (staging) stage_mu.unlock();
-        for (bool all = false; !all;) {
-            all = true;
-            for (Card& c : cards) {
-                if (c.cells == 0) continue;
-                CK(cudaSetDevice(c.dev));
-                const cudaError_t q = cudaEventQuery(two ? c.ev2 : c.ev);
-                if (q == cudaErrorNotReady) all = false;
-                else CK(q);
+        {
+            std::optional<HostTurn> turn;
+            if (staging) turn.emplace(stage_mu);
+            for (bool all = false; !all;) {
+                all = true;
+                for (Card& c : cards) {
+                    if (c.cells == 0) continue;
+                    CK(cudaSetDevice(c.dev));
+                    const cudaError_t q = cudaEventQuery(two ? c.ev2 : c.ev);
+                    if (q == cudaErrorNotReady) all = false;
+                    else CK(q);
+                }
+                if (!all) lamina::platform::cpu_relax();
             }
-            if (!all) lamina::platform::cpu_relax();
+            (void) cudaGetLastError();   // (a query that was not ready leaves its code behind)
         }
-        (void) cudaGetLastError();   // (a query that was not ready leaves its code behind)
-        if (staging) {
-            stage_mu.lock();
-            use_card(mine);
-        }
+        if (staging) use_card(mine);
         CK(cudaSetDevice(cur_dev()));
     }
     /// A forward with cells on cards, at a full visit: the launches so far run (as a graph segment of their own while
@@ -5512,9 +5522,11 @@ struct Engine {
             return;
         }
         const bool mine = at_sat;
-        stage_mu.unlock();
-        const cudaError_t r = cudaEventSynchronize(ev);
-        stage_mu.lock();
+        cudaError_t r;
+        {
+            const HostTurn turn(stage_mu);
+            r = cudaEventSynchronize(ev);
+        }
         use_card(mine);
         CK(r);
     }
@@ -5527,9 +5539,11 @@ struct Engine {
         }
         const bool mine = at_sat;
         const cudaStream_t s = st;
-        stage_mu.unlock();
-        const cudaError_t e = cudaStreamSynchronize(s);
-        stage_mu.lock();
+        cudaError_t e;
+        {
+            const HostTurn turn(stage_mu);
+            e = cudaStreamSynchronize(s);
+        }
         use_card(mine);
         CK(e);
     }
