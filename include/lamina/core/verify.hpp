@@ -397,18 +397,10 @@ private:
     float* ple_gate_ = nullptr;
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
 
-    // --window-profile: stamps [window size][layer, then one row for the window][stage]: a layer's main-stream stages,
-    // then the ends of its shared expert's branch and of each GPU tier's rows' branch
-    static constexpr int kLayerStamps = 13, kStamps = kLayerStamps + 1 + kMaxGpuTiers;
+    // --window-profile (set_profile): its stamps and sums (verify.cpp), made at the first capture
+    class WindowProfile;
     bool profile_ = false;
-    DeviceBuffer stamps_;
-    std::vector<unsigned long long> h_stamps_;
-    std::vector<double> prof_ns_;     // [mixer kind (GDN, QSA)][stage], summed
-    double prof_window_ns_[4] = {};   // inputs + embeddings, head, whole window, stamp gap
-    int64_t prof_windows_ = 0, prof_layers_[2] = {};
-    static constexpr int kWaitBuckets = 7;   // the wait for the CPU's rows, by bucket (us)
-    static constexpr double kWaitEdges[kWaitBuckets - 1] = {6, 8, 12, 20, 50, 100};
-    int64_t prof_wait_hist_[2][kWaitBuckets] = {};
+    std::unique_ptr<WindowProfile> prof_;
 };
 
 }   // namespace lamina::core

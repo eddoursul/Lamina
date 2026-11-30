@@ -86,6 +86,113 @@ bool native_of(const WeightRef* w, const std::string& name, std::string& err) {
 
 }   // namespace
 
+// --window-profile: GPU timestamps between the stages of every layer of the windows of one token group, a table for
+// each window size, rows [layer, then one for the window][stage], summed over the windows by mixer kind.
+class Verifier::WindowProfile {
+public:
+    // a layer's main-stream stages, then the ends of its shared expert's branch and of each GPU tier's rows' branch
+    static constexpr int kLayerStamps = 13, kStamps = kLayerStamps + 1 + kMaxGpuTiers;
+
+    /// Every window size's stamps on the current device; false when they do not fit.
+    bool alloc(int64_t n_layers) {
+        n_layers_ = n_layers;
+        return stamps_.alloc((size_t) (lamina::kernels::kVerifyMaxT + 1) * (size_t) (n_layers + 1) * kStamps *
+                             sizeof(unsigned long long));
+    }
+    /// Where stamp `i` of row `row` (a layer, or n_layers: the window's own) of the T-token window's graph goes.
+    unsigned long long* at(int T, int64_t row, int i) const {
+        return (unsigned long long*) stamps_.get() + ((size_t) T * (size_t) (n_layers_ + 1) + (size_t) row) * kStamps +
+               i;
+    }
+    /// The last T-token window's stamps, read back after its graph, into the sums.
+    void add(int T, const ModelGeometry& g, int n_tiers);
+    /// The table of the sums, per stage and mixer kind (stdout).
+    void print(int n_tiers) const;
+
+private:
+    DeviceBuffer stamps_;
+    int64_t n_layers_ = 0;
+    std::vector<unsigned long long> h_stamps_;
+    std::vector<double> ns_ = std::vector<double>(2 * kStamps, 0.0);   // [mixer kind (GDN, QSA)][stage], summed
+    double window_ns_[4] = {};   // inputs + embeddings, head, whole window, stamp gap
+    int64_t windows_ = 0, layers_[2] = {};
+    static constexpr int kWaitBuckets = 7;   // the wait for the CPU's rows, by bucket (us)
+    static constexpr double kWaitEdges[kWaitBuckets - 1] = {6, 8, 12, 20, 50, 100};
+    int64_t wait_hist_[2][kWaitBuckets] = {};
+};
+
+void Verifier::WindowProfile::add(int T, const ModelGeometry& g, int n_tiers) {
+    const int64_t NL = g.n_layers;
+    h_stamps_.resize((size_t) (NL + 1) * kStamps);
+    cudaMemcpy(h_stamps_.data(), at(T, 0, 0), h_stamps_.size() * sizeof(unsigned long long), cudaMemcpyDeviceToHost);
+    const unsigned long long* w = h_stamps_.data() + (size_t) NL * kStamps;
+    for (int64_t l = 0; l < NL; ++l) {
+        const unsigned long long* st = h_stamps_.data() + (size_t) l * kStamps;
+        const int kind = is_qsa_layer(g, l) ? 1 : 0;
+        const unsigned long long before = l == 0 ? w[1] : (st - kStamps)[kLayerStamps - 1];
+        ns_[(size_t) kind * kStamps] += (double) (st[0] - before);
+        for (int i = 1; i < kLayerStamps; ++i) ns_[(size_t) kind * kStamps + i] += (double) (st[i] - st[i - 1]);
+        // the shared expert's branch and the GPU tiers' rows', from the doorbell (they fork there) to their ends; a
+        // branch that ended before the doorbell (a Q8_0 shared expert beside a rotation and a router) counts as none
+        const auto after_ring = [&](unsigned long long end) { return end > st[4] ? (double) (end - st[4]) : 0.0; };
+        ns_[(size_t) kind * kStamps + kLayerStamps] += after_ring(st[kLayerStamps]);
+        for (int t = 0; t < n_tiers; ++t)
+            ns_[(size_t) kind * kStamps + kLayerStamps + 1 + t] += after_ring(st[kLayerStamps + 1 + t]);
+        {   // the wait for the CPU's rows, by bucket
+            const double us = (double) (st[9] - st[8]) / 1e3;
+            int b = 0;
+            while (b < kWaitBuckets - 1 && us >= kWaitEdges[b]) ++b;
+            ++wait_hist_[kind][b];
+        }
+        ++layers_[kind];
+    }
+    window_ns_[0] += (double) (w[1] - w[0]);
+    window_ns_[1] += (double) (w[3] - w[2]);
+    window_ns_[2] += (double) (w[3] - w[0]);
+    window_ns_[3] += (double) (w[4] - w[3]);
+    ++windows_;
+}
+
+void Verifier::WindowProfile::print(int n_tiers) const {
+    if (windows_ == 0) return;
+    static const char* const names[kStamps] = {"stamp gap",
+                                               "HC read, mixer",
+                                               "mixer",
+                                               "HC read, FFN",
+                                               "router, ring, hits",
+                                               "expert inputs",
+                                               "VRAM experts",
+                                               "wait for PCIe plan",
+                                               "PCIe experts",
+                                               "wait for CPU",
+                                               "wait for GPU tiers",
+                                               "rows + combine",
+                                               "last HC write",
+                                               "shared expert, beside",
+                                               "2nd GPU rows, beside",
+                                               "3rd GPU rows, beside",
+                                               "4th GPU rows, beside"};
+    const double nw = (double) windows_;
+    std::printf("%-24s GPU time over %lld windows, ms per window: inputs %.3f, head %.3f, whole window %.3f; "
+                "one stamp %.2f us (each stage below includes one; the branches \"beside\" run from the ring beside "
+                "the six before \"rows + combine\")\n",
+                "window profile", (long long) windows_, window_ns_[0] / nw / 1e6, window_ns_[1] / nw / 1e6,
+                window_ns_[2] / nw / 1e6, window_ns_[3] / nw / 1e3);
+    std::printf("  %-22s %12s %12s %14s\n", "stage", "GDN us/layer", "QSA us/layer", "ms per window");
+    for (int i = 0; i < kLayerStamps + 1 + n_tiers; ++i) {
+        const double a = ns_[(size_t) i], b = ns_[(size_t) kStamps + i];
+        std::printf("  %-22s %12.1f %12.1f %14.3f\n", names[i], layers_[0] ? a / (double) layers_[0] / 1e3 : 0.0,
+                    layers_[1] ? b / (double) layers_[1] / 1e3 : 0.0, (a + b) / nw / 1e6);
+    }
+    std::printf("  %-22s", "wait for CPU, layers");
+    for (int b = 0; b < kWaitBuckets; ++b) {
+        const double f = 100.0 * (double) (wait_hist_[0][b] + wait_hist_[1][b]) /
+                         (double) std::max<int64_t>(1, layers_[0] + layers_[1]);
+        if (b < kWaitBuckets - 1) std::printf(" <%.0f us %.0f%%,", kWaitEdges[b], f);
+        else std::printf(" more %.0f%%\n", f);
+    }
+}
+
 Verifier::Verifier() = default;
 
 Verifier::~Verifier() {
@@ -422,10 +529,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     groups_[T] = G;
     // --window-profile: row l < n_layers holds layer l's stages, row n_layers the window's own stamps
     auto stamp = [&](int64_t row, int i, cudaStream_t st) {
-        if (stamps_.get() != nullptr && G == 1)
-            gpu_stamp((unsigned long long*) stamps_.get() +
-                          ((size_t) T * (size_t) (g.n_layers + 1) + (size_t) row) * kStamps + i,
-                      st);
+        if (prof_ != nullptr && G == 1) gpu_stamp(prof_->at(T, row, i), st);
     };
     stamp(g.n_layers, 0, cs);
     // the layer's short branches: `fork` starts stream `to` from the main stream's work so far, `mark` records what
@@ -541,7 +645,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             return false;
         }
         if (beside) {
-            stamp(l, kLayerStamps, shs_);
+            stamp(l, WindowProfile::kLayerStamps, shs_);
             if (cudaEventRecord(shjoin_, shs_) != cudaSuccess || cudaEventRecord(sgjoin_, sgs_) != cudaSuccess) {
                 err = "verify: the shared expert's branch could not join";
                 return false;
@@ -831,7 +935,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             fetch_listed_rows(io_.list2.d + grp * list2_stride_, io_.ymiss.d + (size_t) tb * K * N,
                               hit_out_ + (size_t) tb * K * N, list2_ + grp * list2_stride_, (int) (n * K), N, g2s_[t],
                               t);
-            stamp(l, kLayerStamps + 1 + t, g2s_[t]);
+            stamp(l, WindowProfile::kLayerStamps + 1 + t, g2s_[t]);
             if (!mark(g2s_[t], g2join_[grp][t])) return false;
         }
         if (!fork(cps_, cpfork_)) return false;
@@ -1087,11 +1191,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 
 bool Verifier::capture(int T, std::string& err) {
     if (exec_[T] != nullptr) return true;
-    if (profile_ && stamps_.get() == nullptr &&
-        !stamps_.alloc((size_t) (lamina::kernels::kVerifyMaxT + 1) * (size_t) (g_->n_layers + 1) * kStamps *
-                       sizeof(unsigned long long))) {
-        err = "verify: the profile's stamp buffer does not fit";
-        return false;
+    if (profile_ && prof_ == nullptr) {
+        prof_ = std::make_unique<WindowProfile>();
+        if (!prof_->alloc(g_->n_layers)) {
+            prof_.reset();
+            err = "verify: the profile's stamp buffer does not fit";
+            return false;
+        }
     }
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";
@@ -1457,42 +1563,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
     }
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) io_.out.h)[t];
-    if (stamps_.get() != nullptr && G == 1) {
-        const int64_t NL = g.n_layers;
-        h_stamps_.resize((size_t) (NL + 1) * kStamps);
-        cudaMemcpy(h_stamps_.data(),
-                   (const unsigned long long*) stamps_.get() + (size_t) T * (size_t) (NL + 1) * kStamps,
-                   h_stamps_.size() * sizeof(unsigned long long), cudaMemcpyDeviceToHost);
-        if (prof_ns_.empty()) prof_ns_.assign(2 * kStamps, 0.0);
-        const unsigned long long* w = h_stamps_.data() + (size_t) NL * kStamps;
-        for (int64_t l = 0; l < NL; ++l) {
-            const unsigned long long* st = h_stamps_.data() + (size_t) l * kStamps;
-            const int kind = is_qsa_layer(g, l) ? 1 : 0;
-            const unsigned long long before = l == 0 ? w[1] : (st - kStamps)[kLayerStamps - 1];
-            prof_ns_[(size_t) kind * kStamps] += (double) (st[0] - before);
-            for (int i = 1; i < kLayerStamps; ++i)
-                prof_ns_[(size_t) kind * kStamps + i] += (double) (st[i] - st[i - 1]);
-            // the shared expert's branch and the second GPU's rows', from the doorbell (they fork there) to their ends;
-            // a branch that ended before the doorbell (a Q8_0 shared
-            // expert beside a rotation and a router) counts as none
-            const auto after_ring = [&](unsigned long long end) { return end > st[4] ? (double) (end - st[4]) : 0.0; };
-            prof_ns_[(size_t) kind * kStamps + kLayerStamps] += after_ring(st[kLayerStamps]);
-            for (int t = 0; t < n_tiers_; ++t)
-                prof_ns_[(size_t) kind * kStamps + kLayerStamps + 1 + t] += after_ring(st[kLayerStamps + 1 + t]);
-            {   // the wait for the CPU's rows, by bucket
-                const double us = (double) (st[9] - st[8]) / 1e3;
-                int b = 0;
-                while (b < kWaitBuckets - 1 && us >= kWaitEdges[b]) ++b;
-                ++prof_wait_hist_[kind][b];
-            }
-            ++prof_layers_[kind];
-        }
-        prof_window_ns_[0] += (double) (w[1] - w[0]);
-        prof_window_ns_[1] += (double) (w[3] - w[2]);
-        prof_window_ns_[2] += (double) (w[3] - w[0]);
-        prof_window_ns_[3] += (double) (w[4] - w[3]);
-        ++prof_windows_;
-    }
+    if (prof_ != nullptr && G == 1) prof_->add(T, g, n_tiers_);
     VDBG("window done\n");
     ++windows;
     return true;
@@ -1532,44 +1603,7 @@ bool Verifier::candidate_logprobs(const int32_t* cand, int n, float* out, std::s
 }
 
 void Verifier::print_profile() const {
-    if (prof_windows_ == 0) return;
-    static const char* const names[kStamps] = {"stamp gap",
-                                               "HC read, mixer",
-                                               "mixer",
-                                               "HC read, FFN",
-                                               "router, ring, hits",
-                                               "expert inputs",
-                                               "VRAM experts",
-                                               "wait for PCIe plan",
-                                               "PCIe experts",
-                                               "wait for CPU",
-                                               "wait for GPU tiers",
-                                               "rows + combine",
-                                               "last HC write",
-                                               "shared expert, beside",
-                                               "2nd GPU rows, beside",
-                                               "3rd GPU rows, beside",
-                                               "4th GPU rows, beside"};
-    const double nw = (double) prof_windows_;
-    std::printf("%-24s GPU time over %lld windows, ms per window: inputs %.3f, head %.3f, whole window %.3f; "
-                "one stamp %.2f us (each stage below includes one; the branches \"beside\" run from the ring beside "
-                "the six before \"rows + combine\")\n",
-                "window profile", (long long) prof_windows_, prof_window_ns_[0] / nw / 1e6,
-                prof_window_ns_[1] / nw / 1e6, prof_window_ns_[2] / nw / 1e6, prof_window_ns_[3] / nw / 1e3);
-    std::printf("  %-22s %12s %12s %14s\n", "stage", "GDN us/layer", "QSA us/layer", "ms per window");
-    for (int i = 0; i < kLayerStamps + 1 + n_tiers_; ++i) {
-        const double a = prof_ns_[(size_t) i], b = prof_ns_[(size_t) kStamps + i];
-        std::printf("  %-22s %12.1f %12.1f %14.3f\n", names[i],
-                    prof_layers_[0] ? a / (double) prof_layers_[0] / 1e3 : 0.0,
-                    prof_layers_[1] ? b / (double) prof_layers_[1] / 1e3 : 0.0, (a + b) / nw / 1e6);
-    }
-    std::printf("  %-22s", "wait for CPU, layers");
-    for (int b = 0; b < kWaitBuckets; ++b) {
-        const double f = 100.0 * (double) (prof_wait_hist_[0][b] + prof_wait_hist_[1][b]) /
-                         (double) std::max<int64_t>(1, prof_layers_[0] + prof_layers_[1]);
-        if (b < kWaitBuckets - 1) std::printf(" <%.0f us %.0f%%,", kWaitEdges[b], f);
-        else std::printf(" more %.0f%%\n", f);
-    }
+    if (prof_ != nullptr) prof_->print(n_tiers_);
 }
 
 void Verifier::ple_ahead(int t, int32_t token) {
