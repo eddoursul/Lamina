@@ -434,6 +434,26 @@ struct Engine {
         const auto& g = m->g;
         ctx = (max_ctx + g.idx_pool - 1) / g.idx_pool * g.idx_pool;
         ring = g.n_swa + kMaxT;
+        make_streams();
+        make_buffers();
+        const size_t kv_bytes = make_caches();
+        attention_smem();
+        drafter_buffers();
+        std::fprintf(stderr, "lamina: %lld cells of context: K/V (%s) and pooled keys %.2f GiB%s\n", (long long) ctx,
+                     kv_q8 ? "q8_0" : "fp16", (double) kv_bytes / (double) (1ull << 30),
+                     elastic ? ", mapped as the context grows (the main GPU's expert slots give way)" : "");
+        pool = std::make_unique<C::ExpertPool>(threads);
+        std::string err;
+        if (!reader.open(m->table_path, m->table_off, m->g.eng_rows, 256, (uint64_t) 1 << 20, err, true,
+                         (uint32_t) m->g.eng_dim)) {
+            std::fprintf(stderr, "lamina: the Engram table: %s\n", err.c_str());
+            throw Fatal{1};
+        }
+        reader.set_keepalive(100.0, 30.0);
+    }
+
+    /// init's streams and events: the decode's, the MTP block's routing event, the branches' fork and joins
+    void make_streams() {
         st = stream_new();
         ev = event_new();
         ev_mtp = event_new();
@@ -444,6 +464,12 @@ struct Engine {
             *e = event_new();
         }
         ev_moe = ev;
+    }
+
+    /// init's buffers of a forward's kMaxT rows: on the device and in pinned host memory (the CPU's experts' input
+    /// and output, Engram's rows), the pictures' (--vision), the routed entries' grouping
+    void make_buffers() {
+        const auto& g = m->g;
         const size_t T = kMaxT, N = (size_t) g.n_embd, hc = (size_t) g.hc;
         size_t hmax = 0;
         for (const Layer& ly : m->layers) hmax = std::max<size_t>(hmax, (size_t) ly.H);
@@ -540,6 +566,12 @@ struct Engine {
         h_miss = hmapped<int32_t>(n_ent, &h_miss_d);
         rinq = dalloc<uint8_t>(T * (size_t) g.n_latent / 32 * q81);
         escr = dalloc<uint8_t>(K::native_expert_scratch_bytes((int64_t) n_ent, g.n_ff_exp));
+    }
+
+    /// init's caches (the window layers' rings, the sparse layers' cells and pooled keys); their bytes
+    size_t make_caches() {
+        const auto& g = m->g;
+        const size_t idd = (size_t) g.idx_dim;
         // the caches: the window layers' rings; the sparse layers' cells and pooled keys for the whole context, or
         // (grown) address ranges for it that ensure() maps as the positions come
         elastic = elastic && lamina::core::vmm_available();
@@ -567,10 +599,22 @@ struct Engine {
             if (l.has_idx) l.tail = dalloc<float>((size_t) kTail * 2 * idd);
         }
         if (elastic) ensure(std::min<int64_t>(ctx, kKvStep));
+        return kv_bytes;
+    }
+
+    /// The decode attention's shared memory: its kernels' limit raised
+    void attention_smem() {
         CK(cudaFuncSetAttribute(hy4p::k_attn_dec<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 (int) sizeof(hy4p::AttnSmem)));
         CK(cudaFuncSetAttribute(hy4p::k_attn_dec<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 (int) sizeof(hy4p::AttnSmem)));
+    }
+
+    /// The drafters' buffers: DFly2's block, the trunk's hidden rows' ring, the MTP block's
+    void drafter_buffers() {
+        const auto& g = m->g;
+        const size_t T = kMaxT, N = (size_t) g.n_embd;
+        const size_t q81 = kQ8_1Bytes;
         if (m->dfly.on) {
             const size_t nl = m->dfly.layers.size(), W = (size_t) m->dfly.width;
             snap_cells = dalloc<int32_t>(nl * T * (size_t) g.idx_top_k);
@@ -612,17 +656,6 @@ struct Engine {
             m->mtp.use.assign((size_t) g.n_expert, 0.f);
             m->mtp.total.assign((size_t) g.n_expert, 0.f);
         }
-        std::fprintf(stderr, "lamina: %lld cells of context: K/V (%s) and pooled keys %.2f GiB%s\n", (long long) ctx,
-                     kv_q8 ? "q8_0" : "fp16", (double) kv_bytes / (double) (1ull << 30),
-                     elastic ? ", mapped as the context grows (the main GPU's expert slots give way)" : "");
-        pool = std::make_unique<C::ExpertPool>(threads);
-        std::string err;
-        if (!reader.open(m->table_path, m->table_off, m->g.eng_rows, 256, (uint64_t) 1 << 20, err, true,
-                         (uint32_t) m->g.eng_dim)) {
-            std::fprintf(stderr, "lamina: the Engram table: %s\n", err.c_str());
-            throw Fatal{1};
-        }
-        reader.set_keepalive(100.0, 30.0);
     }
 
     int64_t pos() const { return (int64_t) seq.size(); }
@@ -2918,12 +2951,46 @@ struct Prompt {
     /// The buffers of a chunk of `rows` on the main GPU and on each of `tier_devs` (before their slots take the rest);
     /// false (with a note) where MMQ cannot run one of the model's products.
     bool init(int rows, const std::vector<int>& tier_devs, int pass_rows = 0) {
-        const auto& g = m->g;
         if (const char* v = std::getenv("LAMINA_HY4_SUM_F16")) sum_f16 = std::atoi(v) != 0;
         if (const char* v = std::getenv("LAMINA_HY4_HALVES")) halves_on = std::atoi(v) != 0;
         lend_base = E.lend_after > 0 && E.elastic;
         cap = std::max(kMaxT + 1, rows);
         pass = std::max(cap, pass_rows);
+        if (!products_fit()) return false;
+        CK(cudaGetDevice(&main_dev));
+        st = E.st;
+        for (cudaEvent_t* e : {&routed, &routed2}) {
+            *e = event_new();
+        }
+        make_buffers();
+        if (!snapshot_layout()) return false;
+        base_commit();
+        make_devs(tier_devs);
+        const double best = place_streamer();
+        attention_smem();
+        base = take();
+        rows_now = cap;
+        if (pass > cap && E.elastic) {
+            lent_vm = std::make_unique<lamina::core::VmmRange>();
+            if (!lent_vm->reserve(lent_total())) lent_vm.reset();
+        }
+        if (pass > cap && !lent_vm) pass = cap;   // no VMM: no passes
+        char lend_note[192] = "";
+        if (pass > cap)
+            std::snprintf(lend_note, sizeof lend_note,
+                          " (a part of two or more: of up to %d, the experts' pass over them "
+                          "all, %.2f GiB of the main GPU's slots lent to it)",
+                          pass, (double) lent_total() / (double) (1ull << 30));
+        std::fprintf(stderr, "lamina: prompts in chunks of up to %d rows%s; the experts no GPU holds on GPU %d%s\n",
+                     cap, lend_note, devs[(size_t) streamer].dev,
+                     devs.size() > 1 ? (" (" + std::to_string((int) best) + " GB/s from pinned memory)").c_str() : "");
+        ok = true;
+        return true;
+    }
+
+    /// init's check of every product a chunk runs: MMQ takes its type and rows (false, said: it does not)
+    bool products_fit() const {
+        const auto& g = m->g;
         std::vector<const Layer*> checked;
         for (const Layer& l : m->layers) checked.push_back(&l);
         if (m->has_mtp) checked.push_back(&m->mtp);
@@ -2957,17 +3024,16 @@ struct Prompt {
                 return false;
             }
         }
-        CK(cudaGetDevice(&main_dev));
-        st = E.st;
-        for (cudaEvent_t* e : {&routed, &routed2}) {
-            *e = event_new();
-        }
+        return true;
+    }
+
+    /// init's buffers of a chunk's rows (a pass's where the stream's buffers and the MoE pass take it): on the
+    /// main GPU and in pinned host memory
+    void make_buffers() {
+        const auto& g = m->g;
         const size_t T = (size_t) cap, N = (size_t) g.n_embd, hc = (size_t) g.hc, Ld = (size_t) g.n_latent,
                      F = (size_t) g.n_ff_exp, Ex = (size_t) g.n_expert, K = (size_t) g.top_k;
         const size_t PR = (size_t) pass;   // a pass's rows: the streams' buffers and the MoE pass's
-        // a tier's rows at once: a half's (Prompt::run's halves, one after the other on its stream), else the pass's
-        const size_t TR =
-            pass > cap && halves_on && !trace ? (size_t) (((pass + cap - 1) / cap + 1) / 2) * (size_t) cap : PR;
         size_t hmax = 0;
         for (const Layer& l : m->layers) hmax = std::max<size_t>(hmax, (size_t) l.H);
         lalloc(X, T * hc * N);
@@ -3037,33 +3103,48 @@ struct Prompt {
         tq_h = halloc<uint8_t>(MMQ::q8_bytes((int64_t) PR, (int64_t) Ld));
         if (pass > cap) tq_h2 = halloc<uint8_t>(MMQ::q8_bytes((int64_t) PR, (int64_t) Ld));
         for (const Layer& l : m->layers) stage_bytes = std::max(stage_bytes, l.stride);
-        {
-            ring_off.assign((size_t) g.n_layers + 1, 0);
-            tail_off.assign((size_t) g.n_layers + 1, 0);
-            size_t at = 0;
-            for (const Layer& l : E.cl) {
-                const size_t li = l.mtp ? (size_t) g.n_layers : (size_t) l.il;
-                if (l.swa) {
-                    ring_off[li] = at;
-                    at += (size_t) l.kv_cells * l.kv_row();
-                }
-                if (l.has_idx) {
-                    tail_off[li] = at;
-                    at += (size_t) kTail * 2 * (size_t) g.idx_dim * 4;
-                }
+    }
+
+    /// init's snapshot of the state inside a chunk: its parts' places (the engine's checkpoint's layout; false,
+    /// said, where it differs) and a buffer for each multiple of snap_every a chunk can hold
+    bool snapshot_layout() {
+        const auto& g = m->g;
+        const size_t PR = (size_t) pass;
+        ring_off.assign((size_t) g.n_layers + 1, 0);
+        tail_off.assign((size_t) g.n_layers + 1, 0);
+        size_t at = 0;
+        for (const Layer& l : E.cl) {
+            const size_t li = l.mtp ? (size_t) g.n_layers : (size_t) l.il;
+            if (l.swa) {
+                ring_off[li] = at;
+                at += (size_t) l.kv_cells * l.kv_row();
             }
-            hring_off = at;
-            if (E.hring) at += (size_t) Engine::kHRing * (size_t) g.n_embd * 4;
-            snap_size = at;
-            if (snap_size != E.snap_bytes()) {
-                std::fprintf(stderr, "lamina: the snapshot's layout differs from the engine's\n");
-                return false;
+            if (l.has_idx) {
+                tail_off[li] = at;
+                at += (size_t) kTail * 2 * (size_t) g.idx_dim * 4;
             }
-            // the multiples of snap_every a chunk can hold inside it
-            for (int64_t k = 0; k < ((int64_t) PR - 1) / E.snap_every + 1; ++k)
-                snap_devs.push_back(dalloc<uint8_t>(snap_size));
         }
-        base_commit();
+        hring_off = at;
+        if (E.hring) at += (size_t) Engine::kHRing * (size_t) g.n_embd * 4;
+        snap_size = at;
+        if (snap_size != E.snap_bytes()) {
+            std::fprintf(stderr, "lamina: the snapshot's layout differs from the engine's\n");
+            return false;
+        }
+        // the multiples of snap_every a chunk can hold inside it
+        for (int64_t k = 0; k < ((int64_t) PR - 1) / E.snap_every + 1; ++k)
+            snap_devs.push_back(dalloc<uint8_t>(snap_size));
+        return true;
+    }
+
+    /// init's GPUs' shares of the routed experts: the main GPU's, then each tier's (streams, events, MMQ, buffers)
+    void make_devs(const std::vector<int>& tier_devs) {
+        const auto& g = m->g;
+        const size_t T = (size_t) cap, Ld = (size_t) g.n_latent, F = (size_t) g.n_ff_exp, K = (size_t) g.top_k;
+        const size_t PR = (size_t) pass;
+        // a tier's rows at once: a half's (Prompt::run's halves, one after the other on its stream), else the pass's
+        const size_t TR =
+            pass > cap && halves_on && !trace ? (size_t) (((pass + cap - 1) / cap + 1) / 2) * (size_t) cap : PR;
         // the GPUs' shares: the main GPU, then the tiers
         std::vector<int> all{main_dev};
         all.insert(all.end(), tier_devs.begin(), tier_devs.end());
@@ -3102,6 +3183,11 @@ struct Prompt {
             if (i > 0 && sum_f16) d.acc16 = dalloc<__half>(TR * Ld);
             devs.push_back(std::move(d));
         }
+    }
+
+    /// The GPU that streams the experts no GPU holds (the one whose link copies fastest) with its staging buffers,
+    /// every GPU's work done; the link's rate (0: one GPU)
+    double place_streamer() {
         // the experts no GPU holds go to the GPU whose link copies fastest (core::probe_gpus: the links woken first)
         double best = 0;
         if (devs.size() > 1) {
@@ -3122,30 +3208,17 @@ struct Prompt {
             lamina::core::DeviceScope ds(d.dev, main_dev, d.gi > 0);
             CK(cudaDeviceSynchronize());
         }
+        return best;
+    }
+
+    /// The prompt attention's shared memory: its kernels' limit raised
+    void attention_smem() {
         CK(cudaFuncSetAttribute(hy4p::k_attn_prompt<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 (int) sizeof(hy4p::AttnSmem)));
         CK(cudaFuncSetAttribute(hy4p::k_attn_prompt<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 (int) sizeof(hy4p::AttnSmem)));
         CK(cudaFuncSetAttribute(hy4p::k_attn_prompt<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 (int) sizeof(hy4p::AttnSmem)));
-        base = take();
-        rows_now = cap;
-        if (pass > cap && E.elastic) {
-            lent_vm = std::make_unique<lamina::core::VmmRange>();
-            if (!lent_vm->reserve(lent_total())) lent_vm.reset();
-        }
-        if (pass > cap && !lent_vm) pass = cap;   // no VMM: no passes
-        char lend_note[192] = "";
-        if (pass > cap)
-            std::snprintf(lend_note, sizeof lend_note,
-                          " (a part of two or more: of up to %d, the experts' pass over them "
-                          "all, %.2f GiB of the main GPU's slots lent to it)",
-                          pass, (double) lent_total() / (double) (1ull << 30));
-        std::fprintf(stderr, "lamina: prompts in chunks of up to %d rows%s; the experts no GPU holds on GPU %d%s\n",
-                     cap, lend_note, devs[(size_t) streamer].dev,
-                     devs.size() > 1 ? (" (" + std::to_string((int) best) + " GB/s from pinned memory)").c_str() : "");
-        ok = true;
-        return true;
     }
     int main_dev = 0;
     std::unique_ptr<lamina::core::VmmRange> lent_vm;   // the lent set's addresses (mapped while a part runs in passes)
