@@ -720,8 +720,7 @@ native_gus_contract_kernel(const unsigned long long* __restrict__ grp_ptr, const
         for (int e = b0 + warp; e < b1; e += GUS_WARPS) {
             const float xi = sh[e - b0][lane];
             float amax = fabsf(xi);
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            amax = warp_max(amax);
             if (L.d_act == GgmlType::Q8_0) {
                 uint8_t* y = (uint8_t*) hq + (size_t) e * (size_t) hb * kQ8_0Bytes + (size_t) c * kQ8_0Bytes;
                 const float d32 = amax / 127.0f;
@@ -743,8 +742,7 @@ native_gus_contract_kernel(const unsigned long long* __restrict__ grp_ptr, const
                 const float z = amax == 0.0f ? 0.0f : __fmul_rn(xi, id);
                 const int q = amax == 0.0f ? 0 : __float2int_rn(z);
                 int sumq = q;
-#pragma unroll
-                for (int o = 16; o > 0; o >>= 1) sumq += __shfl_xor_sync(0xffffffffu, sumq, o);
+                sumq = warp_sum(sumq);
                 if (lane == 0)
                     *reinterpret_cast<half2*>(y) =
                         __halves2half2(__float2half(d32), __float2half(__fmul_rn((float) sumq, d32)));

@@ -82,8 +82,7 @@ __global__ void swiglu_quantize_q8_0_scaled_kernel(float* __restrict__ gate_up, 
     uint8_t* out = blocks + b * kQ8_0Bytes;
 
     float amax = fabsf(xv);
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    amax = warp_max(amax);
     const float s = amax > 0.f ? amax / 127.f : 0.f;
     const float inv = s > 0.f ? 1.f / s : 0.f;
     if (lane == 0) {

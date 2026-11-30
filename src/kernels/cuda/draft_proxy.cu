@@ -194,11 +194,9 @@ score_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc, cons
     else if (scores != nullptr) scores[row] = v;
     if (cand == nullptr) return;
     float m = v;
-#pragma unroll
-    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    m = warp_max(m);
     float e = v > ninf ? __expf(v - m) : 0.0f;
-#pragma unroll
-    for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
+    e = warp_sum(e);
     if (lane == 0) {
         part[tile] = make_float2(m, e);
         atomicMax(gmax, order_key(m));
@@ -334,8 +332,7 @@ rescore_kernel(const uint8_t* __restrict__ rows, const BlockQ8_1* __restrict__ x
             }
         }
     }
-#pragma unroll
-    for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    sum = warp_sum(sum);
     if (lane == 0) {
         wsum[warp] = sum;
         wbv[warp] = bv;

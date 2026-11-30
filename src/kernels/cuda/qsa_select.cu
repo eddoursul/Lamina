@@ -382,8 +382,7 @@ batch_scores_kernel(const float* __restrict__ pooled, const float* __restrict__ 
                     for (int h = 0; h < IDX_HEADS; ++h) {
                         float d = dot4(
                             k4, *reinterpret_cast<const float4*>(q_idx + (int64_t) qi * QD + h * IDX_DIM + 4 * lane));
-#pragma unroll
-                        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(kFullMask, d, o);
+                        d = warp_sum(d);
                         score += d > 0.0f ? d : 0.0f;
                     }
                     if (lane == 0) out[(int64_t) qi * max_blocks + n_bid[a]] = n_kv[a] % R != 0 ? score + 1e9f : score;

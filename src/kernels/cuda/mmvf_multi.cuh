@@ -7,6 +7,7 @@
 #pragma once
 
 #include "lamina/kernels/bf16_bits.hpp"
+#include "lamina/kernels/warp.cuh"
 
 #include <cuda_runtime.h>
 
@@ -16,12 +17,6 @@ namespace lamina::kernels {
 namespace {
 
 constexpr int kMmvfMaxRows = 8;
-
-__device__ __forceinline__ float mmvf_warp_sum(float value) {
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
-    return value;
-}
 
 // `bf16_f32_mmvf_kernel` for up to kMmvfMaxRows activation rows (x: n_tok rows of n_in): each thread walks the same
 // pairs in the same order for every row, and each row is reduced exactly as the single-row kernel reduces it; thread 0
@@ -53,7 +48,7 @@ __device__ __forceinline__ void mmvf_multi_row(const float* __restrict__ x, cons
 #pragma unroll
     for (int k = 0; k < kMmvfMaxRows; ++k) {
         if (k >= n_tok) break;
-        acc[k] = mmvf_warp_sum(acc[k]);
+        acc[k] = warp_sum(acc[k]);
     }
     if constexpr (BLOCK_SIZE > 32) {
         if ((t & 31) == 0)
@@ -63,7 +58,7 @@ __device__ __forceinline__ void mmvf_multi_row(const float* __restrict__ x, cons
 #pragma unroll
             for (int k = 0; k < kMmvfMaxRows; ++k) {
                 if (k >= n_tok) break;
-                acc[k] = mmvf_warp_sum(partials[k][t]);
+                acc[k] = warp_sum(partials[k][t]);
             }
         }
     }
@@ -113,7 +108,7 @@ __device__ __forceinline__ void mmvf_multi_rows(const float* __restrict__ x, con
 #pragma unroll
         for (int k = 0; k < kMmvfMaxRows; ++k) {
             if (k >= n_tok) break;
-            acc[r][k] = mmvf_warp_sum(acc[r][k]);
+            acc[r][k] = warp_sum(acc[r][k]);
         }
     if constexpr (BLOCK_SIZE > 32) {
         if ((t & 31) == 0)
@@ -131,7 +126,7 @@ __device__ __forceinline__ void mmvf_multi_rows(const float* __restrict__ x, con
 #pragma unroll
                 for (int k = 0; k < kMmvfMaxRows; ++k) {
                     if (k >= n_tok) break;
-                    acc[r][k] = mmvf_warp_sum(partials[r][k][t]);
+                    acc[r][k] = warp_sum(partials[r][k][t]);
                 }
         }
     }

@@ -14,6 +14,7 @@
 #pragma once
 
 #include "lamina/core/lora_limits.hpp"
+#include "lamina/kernels/warp.cuh"
 
 #include <cuda_fp16.h>
 
@@ -167,8 +168,7 @@ __global__ void __launch_bounds__(256) k_lora_a(const Site s) {
             d = fmaf(w[c][7], xb.w, d);
             acc += d;
         }
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+        acc = lamina::kernels::warp_sum(acc);
         if (lane == 0) s.part[((size_t) ksp * kRows + row) * s.R + sg.r0 + r] = acc;
     }
 }

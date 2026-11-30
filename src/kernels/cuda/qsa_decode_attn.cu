@@ -693,8 +693,7 @@ attn_mma_kernel(const float* __restrict__ q, QsaAttnPools p, const int32_t* __re
                         return __half2float(__ushort_as_half((unsigned short) (wd >> (16 * hb))));
                     };
                     float vmax = fmaxf(fabsf(vsc(lane)), fabsf(vsc(lane + 32)));
-#pragma unroll
-                    for (int o_ = 16; o_ > 0; o_ >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o_));
+                    vmax = warp_max(vmax);
                     float inv[2], ps[2];
 #pragma unroll
                     for (int r = 0; r < 2; ++r) {
@@ -770,8 +769,7 @@ attn_mma_kernel(const float* __restrict__ q, QsaAttnPools p, const int32_t* __re
             } else {
                 // the fixed point of p * vs: 2^-23 of the tile's largest p times its largest V scale in this group
                 float vmax = fmaxf(scale_of(sm.vs[s][lane], g), scale_of(sm.vs[s][lane + 32], g));
-#pragma unroll
-                for (int o_ = 16; o_ > 0; o_ >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o_));
+                vmax = warp_max(vmax);
                 float inv[2], ps[2], al[2];
 #pragma unroll
                 for (int r = 0; r < 2; ++r) {

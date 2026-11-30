@@ -1,6 +1,7 @@
 // src/kernels/cuda/kv_q8.cu - see include/lamina/kernels/kv_q8.hpp.
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/kv_q8.hpp"
+#include "lamina/kernels/warp.cuh"
 
 #include <cuda_runtime.h>
 
@@ -44,11 +45,11 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
     const float x = (is_v ? vcur : kcur)[h * head_dim + g * KV_Q8_GROUP + t];
     // max |x| over the 64 values: two warps, then combine through shared memory in a fixed order
     float a = fabsf(x);
-    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-    __shared__ float warp_max[2];
-    if ((t & 31) == 0) warp_max[t >> 5] = a;
+    a = warp_max(a);
+    __shared__ float wmax[2];
+    if ((t & 31) == 0) wmax[t >> 5] = a;
     __syncthreads();
-    const float amax = fmaxf(warp_max[0], warp_max[1]);
+    const float amax = fmaxf(wmax[0], wmax[1]);
     const uint16_t sbits = f16_from_f32(amax / 127.0f);
     const float sf = f32_from_f16(sbits);   // quantize against the STORED scale
     int q = 0;

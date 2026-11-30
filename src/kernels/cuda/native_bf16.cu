@@ -54,12 +54,12 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
         acc = __fmaf_rn(f32_from_bf16((uint16_t) weight), input.x, acc);
         acc = __fmaf_rn(f32_from_bf16((uint16_t) (weight >> 16)), input.y, acc);
     }
-    acc = mmvf_warp_sum(acc);
+    acc = warp_sum(acc);
     if constexpr (BLOCK_SIZE > 32) {
         // All lanes have the same reduced value; one store avoids a same-value shared-memory race.
         if ((t & 31) == 0) partials[t / 32] = acc;
         __syncthreads();
-        if (t < 32) acc = mmvf_warp_sum(partials[t]);
+        if (t < 32) acc = warp_sum(partials[t]);
     }
     if (t == 0) y[blockIdx.x] = acc;
 }

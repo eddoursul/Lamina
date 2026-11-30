@@ -82,7 +82,7 @@ gdn_seq_kernel(float* state, const float* q, const float* k, const float* v, int
             sq_part = oc * oc;
         }
         // RMS over the head's 128 outputs: warps of row group 0 are threads 0..127.
-        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+        sq_part = warp_sum(sq_part);
         if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
         __syncthreads();
         if (rg == 0 && y != nullptr)
@@ -127,7 +127,7 @@ gdn_ab_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa, cons
         const float4 xb = *reinterpret_cast<const float4*>(x + j * 8 + 4);
         acc = bf16x8_fma(acc, wv, xa, xb);
     }
-    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    acc = warp_sum(acc);
     if (lane != 0) return;
     if (is_beta) {
         beta[r] = 1.0f / (1.0f + __expf(-acc));

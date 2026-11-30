@@ -23,6 +23,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/quantize_act.hpp"
+#include "lamina/kernels/warp.cuh"
 
 #include <cuda_runtime.h>
 
@@ -105,7 +106,7 @@ __global__ void quantize_q8_0_scaled_kernel(const float* __restrict__ x, uint8_t
     uint8_t* out = blocks + b * kQ8_0Bytes;
 
     float amax = fmaxf(0.0f, fabsf(xi));
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    amax = warp_max(amax);
     // VERBATIM from `cpu/expert.cpp:144-145`, including the `amax > 0` guard, so the fp32 value written here
     // is bit-identical to the `s` the CPU path used.
     const float s = amax > 0.f ? amax / 127.f : 0.f;

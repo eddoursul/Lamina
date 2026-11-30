@@ -98,7 +98,7 @@ __global__ void k_gdn_ab(const float* Wa, const float* Wb, const float* x, const
         const float4 a = wr[i], b = xr[i];
         acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
     }
-    for (int m = 16; m > 0; m >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, m);
+    acc = warp_sum(acc);
     if (lane != 0) return;
     if (dab != nullptr) acc += dab[(size_t) blockIdx.y * 2 * HV + o];
     if (isb) beta[(size_t) blockIdx.y * HV + r] = sigm(acc);
@@ -121,7 +121,7 @@ __global__ void k_gemv_f32(const float* W, const float* x, float* y, int n_in, i
         const float4 a = wr[i], b = xr[i];
         acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
     }
-    for (int m = 16; m > 0; m >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, m);
+    acc = warp_sum(acc);
     if (lane == 0) y[(size_t) blockIdx.y * n_out + o] = acc;
 }
 unsigned rows8(int n) { return (unsigned) ((n + (kGemvRows - 1)) / kGemvRows); }
