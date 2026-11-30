@@ -37,11 +37,9 @@ void post_anthropic(std::shared_ptr<Exchange> xp, json req) {
     const std::optional<std::string> force = forced_call(jget(req, "tool_choice"), tools);   // "any" / {"type": "tool"}
     const int64_t max_new = py_int(first_truthy({&jget(req, "max_tokens")}));                // 0/-1: the rest
                                                                                              // of the context
-    svc.reasoning_budget(req);     // a bad value is a 400 before the model loads
-    stop_strings(req);             // ... and so is a bad stop_sequences
-    check_request_sampling(req);   // ... and a sampling field of the wrong type
+    check_fields(svc, req);   // a bad one is a 400 before the model loads
     svc.load();
-    svc.check_lora(req);   // a "lora" list the adapters do not take (the engine's)
+    check_lora(svc, req);   // a "lora" list the adapters do not take (the engine's)
     Cancel& cancel = x.watch_client();
     Prepared p = svc.prepare(messages, tools, kw, max_new, force, &req, &cancel);
     debug_request("anthropic", req, messages, tools, p.max_new, p.thinking, p.ids.size());

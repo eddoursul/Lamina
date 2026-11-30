@@ -3,6 +3,7 @@
 // its client watch), a streamed answer, the error answers' forms, a request field read as Python's int().
 #pragma once
 
+#include "frontend.hpp"
 #include "service.hpp"
 
 #include <httplib.h>
@@ -34,6 +35,18 @@ struct ModelBusy : std::runtime_error {
 int64_t py_int(const json& v);
 /// `or` of request fields as Python reads them: the first truthy one
 const json& first_truthy(std::initializer_list<const json*> vs);
+/// a request field that is not what it must be, named (the Responses API's param)
+struct FieldError : RequestError {
+    FieldError(std::string field, const std::string& message) : RequestError(message), field(std::move(field)) {}
+    std::string field;
+};
+/// a generation request's own fields, checked before the model loads (a bad one is a 400, and loads nothing): the
+/// thinking budget, the stop strings, the sampling fields' types (llama.cpp's names read as OpenAI's, numbers sent as
+/// strings read); FieldError
+void check_fields(Service& svc, json& req);
+/// after the load: the LoRA scales against the engine's adapters (Service::check_lora skips while no engine runs);
+/// FieldError
+void check_lora(Service& svc, const json& req);
 /// the API key a request sends: "Authorization: Bearer KEY", else x-api-key (Anthropic's)
 std::string given_key(const httplib::Request& req);
 

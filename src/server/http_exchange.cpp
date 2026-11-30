@@ -82,6 +82,28 @@ const json& first_truthy(std::initializer_list<const json*> vs) {
 }
 
 /// the API key a request sends: "Authorization: Bearer KEY", else x-api-key (Anthropic's)
+namespace {
+/// a check's failure as a FieldError naming `field` (nullptr: its message's start, up to the colon)
+void named(const char* field, const std::function<void()>& check) {
+    try {
+        check();
+    } catch (const std::invalid_argument& e) {
+        const std::string m = e.what();
+        throw FieldError(field != nullptr ? field : m.substr(0, m.find(':')), m);
+    }
+}
+}   // namespace
+
+void check_fields(Service& svc, json& req) {
+    named("reasoning_budget_tokens", [&] { svc.reasoning_budget(req); });
+    named("stop", [&] { stop_strings(req); });
+    named(nullptr, [&] { check_request_sampling(req); });
+}
+
+void check_lora(Service& svc, const json& req) {
+    named(nullptr, [&] { svc.check_lora(req); });
+}
+
 std::string given_key(const httplib::Request& req) {
     const std::string auth = req.get_header_value("Authorization");
     return lower(auth.substr(0, 7)) == "bearer " ? std::string(strip(auth.substr(7)))

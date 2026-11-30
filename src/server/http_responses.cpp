@@ -129,28 +129,13 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
         }
         if (const json shared = svc.shared(); jget(req, "max_output_tokens").is_null() && shared.contains("max_tokens"))
             req["max_output_tokens"] = shared["max_tokens"];   // the shared Chat settings
-        try {
-            svc.reasoning_budget(req);
-        } catch (const std::invalid_argument& e) {
-            throw responses::ResponsesError(e.what(), "reasoning_budget_tokens");
+        try {   // the request is also the sampling dict; a bad field is the error's param
+            check_fields(svc, req);
+            svc.load();
+            check_lora(svc, req);
+        } catch (const FieldError& e) {
+            throw responses::ResponsesError(e.what(), e.field);
         }
-        try {
-            stop_strings(req);
-        } catch (const std::invalid_argument& e) {
-            throw responses::ResponsesError(e.what(), "stop");
-        }
-        // a check whose message starts with the field's name: the param
-        auto named = [](const std::function<void()>& check) {
-            try {
-                check();
-            } catch (const std::invalid_argument& e) {
-                const std::string m = e.what();
-                throw responses::ResponsesError(m, m.substr(0, m.find(':')));
-            }
-        };
-        named([&] { check_request_sampling(req); });   // the request is also the sampling dict
-        svc.load();
-        named([&] { svc.check_lora(req); });   // the engine's adapters: after the load, as on the chat routes
         // #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt starts as
         // the cached one did; the parser and the response keep the request's own tools
         json shown = svc.codex_compaction_cache ? responses::prompt_tools(req, tools) : tools;
