@@ -1095,8 +1095,20 @@ namespace {
 constexpr size_t kRcallMax = 32768;   // the most of a <tool_call> inside the reasoning held while waiting for its end
 }
 
+const char* event_kind_name(EventKind k) {
+    switch (k) {
+        case EventKind::kReasoning: return "reasoning";
+        case EventKind::kContent: return "content";
+        case EventKind::kToolCall: return "tool_call";
+        case EventKind::kToolStart: return "tool_start";
+        case EventKind::kToolArgs: break;
+    }
+    return "tool_args";
+}
+
 OutputParser::OutputParser(bool thinking, const json& tools, bool stream_tools, bool recover, bool blocks)
-    : state_(thinking ? "reasoning" : "content"), stream_tools_(stream_tools), recover_(recover), blocks_(blocks) {
+    : state_(thinking ? ParseState::kReasoning : ParseState::kContent), stream_tools_(stream_tools), recover_(recover),
+      blocks_(blocks) {
     if (tools.is_array())
         for (const auto& t : tools) schemas_[jstr(t, "name")] = t;
     reset_scan();
@@ -1201,11 +1213,11 @@ std::vector<Event> OutputParser::release(bool deliver) {
     std::vector<Event> out;
     for (auto& [raw, call] : pending_) {
         if (call != nullptr && deliver) {
-            out.push_back({"tool_call", "", call});
+            out.push_back({EventKind::kToolCall, "", call});
             ++rescued;
         } else {
             if (call != nullptr) ++refused;
-            if (!raw.empty()) out.push_back({"reasoning", track(raw), nullptr});
+            if (!raw.empty()) out.push_back({EventKind::kReasoning, track(raw), nullptr});
         }
     }
     pending_.clear();
@@ -1267,7 +1279,7 @@ std::string json_string_body(const std::string& s) {
 std::vector<Event> OutputParser::scan() {
     std::vector<Event> out;
     auto args = [&](const std::string& s) {
-        if (!s.empty()) out.push_back({"tool_args", s, scall_});
+        if (!s.empty()) out.push_back({EventKind::kToolArgs, s, scall_});
     };
     while (true) {
         std::string_view rest = std::string_view(buf_).substr(std::min(sp_, buf_.size()));
@@ -1281,7 +1293,7 @@ std::vector<Event> OutputParser::scan() {
             sdeclared_ = json::object();
             if (props.is_object())
                 for (auto it = props.begin(); it != props.end(); ++it) sdeclared_[it.key()] = jget(it.value(), "type");
-            out.push_back({"tool_start", "", scall_});
+            out.push_back({EventKind::kToolStart, "", scall_});
             args("{");
             sp_ += b + 1;
             ss_ = "between";
@@ -1361,7 +1373,7 @@ std::vector<Event> OutputParser::close_scan() {
         tail +=
             py_dumps(json(std::string(strip_chars(std::string_view(buf_).substr(std::min(sp_, buf_.size())), "\n"))));
     tail += "}";
-    out.push_back({"tool_args", tail, scall_});
+    out.push_back({EventKind::kToolArgs, tail, scall_});
     ss_ = "done";
     return out;
 }
@@ -1453,14 +1465,14 @@ void OutputParser::block_text(std::string& text, std::vector<Event>& out) {
     switch (bk_) {
         case Blk::Header: hdr_ += text; break;
         case Blk::Think:
-            if (tsep_) out.push_back({"reasoning", "\n\n", nullptr});
+            if (tsep_) out.push_back({EventKind::kReasoning, "\n\n", nullptr});
             tsep_ = false;
             thinks_ = true;
-            out.push_back({"reasoning", text, nullptr});
+            out.push_back({EventKind::kReasoning, text, nullptr});
             break;
         case Blk::Call:
             if (schemas_.empty()) {   // a request that declares no tools gets the model's text
-                out.push_back({"content", text, nullptr});
+                out.push_back({EventKind::kContent, text, nullptr});
             } else {
                 body_ += text;
                 if (scall_ != nullptr) {
@@ -1468,21 +1480,21 @@ void OutputParser::block_text(std::string& text, std::vector<Event>& out) {
                     for (const char c : text)
                         if (as_.push(c)) piece.push_back(c);
                     if (!piece.empty()) {
-                        out.push_back({"tool_args", piece, scall_});
+                        out.push_back({EventKind::kToolArgs, piece, scall_});
                         args_sent_ = true;
                     }
                 }
             }
             break;
         default:   // a text block; text outside any block is the reply's too (thinking where none was closed yet)
-            if (bk_ == Blk::None && state_ == "reasoning") {
-                out.push_back({"reasoning", text, nullptr});
+            if (bk_ == Blk::None && state_ == ParseState::kReasoning) {
+                out.push_back({EventKind::kReasoning, text, nullptr});
                 break;
             }
-            if (sep_) out.push_back({"content", "\n\n", nullptr});
+            if (sep_) out.push_back({EventKind::kContent, "\n\n", nullptr});
             sep_ = false;
             texts_ = true;
-            out.push_back({"content", text, nullptr});
+            out.push_back({EventKind::kContent, text, nullptr});
     }
     text.clear();
 }
@@ -1490,9 +1502,9 @@ void OutputParser::block_text(std::string& text, std::vector<Event>& out) {
 void OutputParser::block_close(std::vector<Event>& out) {
     const Blk was = bk_;
     bk_ = Blk::None;
-    if (was == Blk::Think || was == Blk::Header) state_ = "content";
+    if (was == Blk::Think || was == Blk::Header) state_ = ParseState::kContent;
     if (was != Blk::Call) return;
-    state_ = "content";
+    state_ = ParseState::kContent;
     const std::shared_ptr<ToolCall> streamed = scall_;
     const bool sent = args_sent_;
     scall_ = nullptr;
@@ -1521,7 +1533,7 @@ void OutputParser::block_close(std::vector<Event>& out) {
     if (name.empty() && ok) name = jstr(obj, "name");
     if (!ok || name.empty()) {
         if (!recover_) throw ToolCallError("the model wrote a tool call that does not parse (its JSON)");
-        out.push_back({"content", body, nullptr});
+        out.push_back({EventKind::kContent, body, nullptr});
         return;
     }
     auto call = std::make_shared<ToolCall>();
@@ -1529,9 +1541,9 @@ void OutputParser::block_close(std::vector<Event>& out) {
     call->arguments = args;
     if (streamed != nullptr) {
         call->id = streamed->id;
-        if (!sent) out.push_back({"tool_args", py_dumps(args, false), streamed});
+        if (!sent) out.push_back({EventKind::kToolArgs, py_dumps(args, false), streamed});
     }
-    out.push_back({"tool_call", "", call});
+    out.push_back({EventKind::kToolCall, "", call});
 }
 
 std::vector<Event> OutputParser::feed_blocks(std::string_view delta) {
@@ -1549,15 +1561,15 @@ std::vector<Event> OutputParser::feed_blocks(std::string_view delta) {
             hdr_.clear();
         } else if (c == kBlkThink) {
             bk_ = Blk::Think;
-            state_ = "reasoning";
+            state_ = ParseState::kReasoning;
             tsep_ = thinks_;
         } else if (c == kBlkText) {
             bk_ = Blk::Text;
-            state_ = "content";
+            state_ = ParseState::kContent;
             sep_ = texts_;
         } else if (c == kBlkCall) {
             bk_ = Blk::Call;
-            state_ = "call";
+            state_ = ParseState::kCall;
             body_.clear();
             as_ = ArgScan{};
             args_sent_ = false;
@@ -1566,7 +1578,7 @@ std::vector<Event> OutputParser::feed_blocks(std::string_view delta) {
             if (stream_tools_ && !schemas_.empty() && !name.empty()) {
                 scall_ = std::make_shared<ToolCall>();
                 scall_->name = name;
-                out.push_back({"tool_start", "", scall_});
+                out.push_back({EventKind::kToolStart, "", scall_});
             }
         } else {
             block_close(out);
@@ -1580,7 +1592,7 @@ std::vector<Event> OutputParser::finish_blocks() {
     std::vector<Event> out;
     // the output ended inside a call: one that was announced ends as it is, any other is the text it was
     if (bk_ == Blk::Call && scall_ == nullptr && !body_.empty() && !schemas_.empty())
-        out.push_back({"content", body_, nullptr});
+        out.push_back({EventKind::kContent, body_, nullptr});
     body_.clear();
     scall_ = nullptr;
     bk_ = Blk::None;
@@ -1595,7 +1607,7 @@ std::vector<Event> OutputParser::feed(std::string_view delta) {
         for (auto& e : evs) out.push_back(std::move(e));
     };
     while (true) {
-        if (state_ == "rcall") {
+        if (state_ == ParseState::kRcall) {
             // #804: a <tool_call> inside the reasoning, with tools declared: held whole until it ends; a declared
             // name is then a tool call, anything else stays reasoning text
             const std::string body = buf_.substr(kCallStart.size());
@@ -1615,24 +1627,24 @@ std::vector<Event> OutputParser::feed(std::string_view delta) {
                 if (call != nullptr || !pending_.empty()) {
                     pending_.push_back({raw, call});   // settled by what follows it
                 } else {
-                    out.push_back({"reasoning", track(raw), nullptr});
+                    out.push_back({EventKind::kReasoning, track(raw), nullptr});
                 }
                 buf_ = body.substr(std::min(body.size(), (size_t) end + kCallEnd.size()));
-                state_ = "reasoning";
+                state_ = ParseState::kReasoning;
             } else if (think != std::string::npos) {   // the thinking ended inside it: it never was a call
                 append(release(false));
-                out.push_back({"reasoning", track(buf_.substr(0, kCallStart.size() + think)), nullptr});
+                out.push_back({EventKind::kReasoning, track(buf_.substr(0, kCallStart.size() + think)), nullptr});
                 buf_ = body.substr(think);
-                state_ = "reasoning";
+                state_ = ParseState::kReasoning;
             } else if (utf8_len(body) > kRcallMax) {   // a tag in the prose that never closes
                 append(release(false));
-                out.push_back({"reasoning", track(buf_), nullptr});
+                out.push_back({EventKind::kReasoning, track(buf_), nullptr});
                 buf_.clear();
-                state_ = "reasoning";
+                state_ = ParseState::kReasoning;
             } else {
                 return out;
             }
-        } else if (state_ == "reasoning") {
+        } else if (state_ == ParseState::kReasoning) {
             if (!pending_.empty()) {
                 // calls wait for what follows: more calls or whitespace keep them, </think> makes them acts, any
                 // other text means they were quoted
@@ -1643,7 +1655,7 @@ std::vector<Event> OutputParser::feed(std::string_view delta) {
                 }
                 if (buf_.empty()) return out;
                 if (starts_with(buf_, kCallStart)) {
-                    state_ = "rcall";
+                    state_ = ParseState::kRcall;
                 } else if (starts_with(buf_, kThinkEnd)) {
                     append(release(true));
                 } else if (starts_with(kCallStart, buf_) || starts_with(kThinkEnd, buf_)) {
@@ -1656,12 +1668,12 @@ std::vector<Event> OutputParser::feed(std::string_view delta) {
             const size_t i = buf_.find(kThinkEnd);
             const size_t tool = schemas_.empty() ? std::string::npos : buf_.find(kCallStart);
             if (tool != std::string::npos && (i == std::string::npos || tool < i)) {
-                if (tool) out.push_back({"reasoning", track(buf_.substr(0, tool)), nullptr});
+                if (tool) out.push_back({EventKind::kReasoning, track(buf_.substr(0, tool)), nullptr});
                 if (opener_ok()) {
                     buf_ = buf_.substr(tool);
-                    state_ = "rcall";
+                    state_ = ParseState::kRcall;
                 } else {   // mid-sentence, in a fence or in inline code: a quote
-                    out.push_back({"reasoning", track(std::string(kCallStart)), nullptr});
+                    out.push_back({EventKind::kReasoning, track(std::string(kCallStart)), nullptr});
                     buf_ = buf_.substr(tool + kCallStart.size());
                 }
                 continue;
@@ -1669,7 +1681,7 @@ std::vector<Event> OutputParser::feed(std::string_view delta) {
             if (i == std::string::npos) {
                 const size_t keep = schemas_.empty() ? hold(buf_, {kThinkEnd}) : hold(buf_, {kThinkEnd, kCallStart});
                 if (buf_.size() > keep) {
-                    out.push_back({"reasoning", track(buf_.substr(0, buf_.size() - keep)), nullptr});
+                    out.push_back({EventKind::kReasoning, track(buf_.substr(0, buf_.size() - keep)), nullptr});
                     buf_ = buf_.substr(buf_.size() - keep);
                 }
                 return out;
@@ -1677,24 +1689,24 @@ std::vector<Event> OutputParser::feed(std::string_view delta) {
             const std::optional<bool> quoted = quoted_think_end(i);
             if (!quoted.has_value()) {   // held like a partial tag until the character after it is here
                 if (i) {
-                    out.push_back({"reasoning", track(buf_.substr(0, i)), nullptr});
+                    out.push_back({EventKind::kReasoning, track(buf_.substr(0, i)), nullptr});
                     buf_ = buf_.substr(i);
                 }
                 return out;
             }
             if (*quoted) {   // #537: a quoted </think> is reasoning text
-                out.push_back({"reasoning", track(buf_.substr(0, i + kThinkEnd.size())), nullptr});
+                out.push_back({EventKind::kReasoning, track(buf_.substr(0, i + kThinkEnd.size())), nullptr});
                 buf_ = buf_.substr(i + kThinkEnd.size());
                 continue;
             }
-            if (i) out.push_back({"reasoning", track(buf_.substr(0, i)), nullptr});
+            if (i) out.push_back({EventKind::kReasoning, track(buf_.substr(0, i)), nullptr});
             buf_ = buf_.substr(i + kThinkEnd.size());
-            state_ = "content";
+            state_ = ParseState::kContent;
             lead_ = true;
             fence_.clear();   // the answer's own text starts here
             line_.clear();
             ticks_ = 0;
-        } else if (state_ == "content") {
+        } else if (state_ == ParseState::kContent) {
             if (lead_) {   // newlines right after </think> or a call
                 const std::string_view stripped = lstrip_chars(buf_, "\n");
                 if (stripped.empty()) {
@@ -1712,13 +1724,13 @@ std::vector<Event> OutputParser::feed(std::string_view delta) {
                 size_t j = (size_t) b;
                 while (j > 0 && buf_[j - 1] == '\n') --j;
                 if (j > 0 && !strip(std::string_view(buf_).substr(0, j)).empty())
-                    out.push_back({"content", track(buf_.substr(0, j)), nullptr});
+                    out.push_back({EventKind::kContent, track(buf_.substr(0, j)), nullptr});
                 if (!decided) {
                     buf_ = buf_.substr(j);
                     return out;
                 }
                 buf_ = buf_.substr((size_t) b);
-                state_ = "call";
+                state_ = ParseState::kCall;
                 bare_ = true;
                 continue;
             }
@@ -1733,7 +1745,7 @@ std::vector<Event> OutputParser::feed(std::string_view delta) {
                 }
                 while (j > 0 && buf_[j - 1] == '\n') --j;
                 if (j > 0) {
-                    out.push_back({"content", track(buf_.substr(0, j)), nullptr});
+                    out.push_back({EventKind::kContent, track(buf_.substr(0, j)), nullptr});
                     buf_ = buf_.substr(j);
                 }
                 return out;
@@ -1748,7 +1760,7 @@ std::vector<Event> OutputParser::feed(std::string_view delta) {
                 line_ = line;
                 ticks_ = ticks;
                 if (code) {
-                    out.push_back({"content", track(buf_.substr(0, i + kCallStart.size())), nullptr});
+                    out.push_back({EventKind::kContent, track(buf_.substr(0, i + kCallStart.size())), nullptr});
                     buf_ = buf_.substr(i + kCallStart.size());
                     continue;
                 }
@@ -1759,7 +1771,7 @@ std::vector<Event> OutputParser::feed(std::string_view delta) {
             const std::string kind = recover_ ? follower(after) : "";
             if (kind == "param" || kind == "json") {
                 if (i && !strip(std::string_view(buf_).substr(0, i)).empty())
-                    out.push_back({"content",
+                    out.push_back({EventKind::kContent,
                                    track(std::string(rstrip_chars(std::string_view(buf_).substr(0, i), "\n"))),
                                    nullptr});
                 std::string rest = buf_.substr(i + kCallStart.size());
@@ -1768,12 +1780,12 @@ std::vector<Event> OutputParser::feed(std::string_view delta) {
                     rest = rest.substr(0, at) + std::string(kFuncStart) + after.substr(kParamStart.size());
                 }
                 buf_ = rest;
-                state_ = kind == "param" ? "call" : "json";
+                state_ = kind == "param" ? ParseState::kCall : ParseState::kJson;
                 continue;
             }
             if (kind == "wait") after.clear();
             if (!after.empty() && !starts_with(after, kFuncStart) && !starts_with(kFuncStart, after)) {
-                out.push_back({"content", track(buf_.substr(0, i + kCallStart.size())), nullptr});
+                out.push_back({EventKind::kContent, track(buf_.substr(0, i + kCallStart.size())), nullptr});
                 buf_ = buf_.substr(i + kCallStart.size());
                 continue;
             }
@@ -1781,30 +1793,30 @@ std::vector<Event> OutputParser::feed(std::string_view delta) {
                 size_t j = i;
                 while (j > 0 && buf_[j - 1] == '\n') --j;
                 if (j > 0) {
-                    out.push_back({"content", track(buf_.substr(0, j)), nullptr});
+                    out.push_back({EventKind::kContent, track(buf_.substr(0, j)), nullptr});
                     buf_ = buf_.substr(j);
                 }
                 return out;
             }
             if (i && !strip(std::string_view(buf_).substr(0, i)).empty())
-                out.push_back(
-                    {"content", track(std::string(rstrip_chars(std::string_view(buf_).substr(0, i), "\n"))), nullptr});
+                out.push_back({EventKind::kContent,
+                               track(std::string(rstrip_chars(std::string_view(buf_).substr(0, i), "\n"))), nullptr});
             buf_ = buf_.substr(i + kCallStart.size());
-            state_ = "call";
-        } else if (state_ == "json") {
+            state_ = ParseState::kCall;
+        } else if (state_ == ParseState::kJson) {
             // recover: {"name": ..., "arguments": {...}} inside the wrapper is the call once its </tool_call> has
             // arrived and it names a declared tool; anything else is the text it is
             const size_t i = buf_.find(kCallEnd);
             if (i == std::string::npos) return out;
             auto call = json_tool_call(strip(std::string_view(buf_).substr(0, i)), schemas_);
             if (call == nullptr) {
-                out.push_back(
-                    {"content", track(std::string(kCallStart) + buf_.substr(0, i + kCallEnd.size())), nullptr});
+                out.push_back({EventKind::kContent,
+                               track(std::string(kCallStart) + buf_.substr(0, i + kCallEnd.size())), nullptr});
             } else {
-                out.push_back({"tool_call", "", call});
+                out.push_back({EventKind::kToolCall, "", call});
             }
             buf_ = buf_.substr(i + kCallEnd.size());
-            state_ = "content";
+            state_ = ParseState::kContent;
             lead_ = call != nullptr;
         } else {
             long i = -1;
@@ -1854,8 +1866,8 @@ std::vector<Event> OutputParser::feed(std::string_view delta) {
             const bool batch = batch_;
             batch_ = false;
             append(finish_call(body));
-            if (batch && !out.empty() && out.back().kind == "tool_call") {
-                state_ = "call";
+            if (batch && !out.empty() && out.back().kind == EventKind::kToolCall) {
+                state_ = ParseState::kCall;
                 lead_ = false;
             }
         }
@@ -1869,17 +1881,18 @@ std::vector<Event> OutputParser::finish(std::string_view reason) {
         for (auto& e : evs) out.push_back(std::move(e));
     };
     if (!pending_.empty())
-        append(release((reason.empty() || reason == "stop") && state_ == "reasoning" && buf_.empty()));
-    if (state_ == "call" && bare_ && function_end(buf_) >= 0) {   // recover: a bare call is whole at its </function>
+        append(release((reason.empty() || reason == "stop") && state_ == ParseState::kReasoning && buf_.empty()));
+    if (state_ == ParseState::kCall && bare_ && function_end(buf_) >= 0) {   // recover: a bare call is whole at its
+                                                                             // </function>
         const long i = function_end(buf_);
         const std::string body = buf_.substr(0, (size_t) i);
         const std::string rest(strip(std::string_view(buf_).substr((size_t) i)));
         buf_.clear();
         append(finish_call(body));
-        if (!rest.empty() && !starts_with(kCallEnd, rest)) out.push_back({"content", track(rest), nullptr});
+        if (!rest.empty() && !starts_with(kCallEnd, rest)) out.push_back({EventKind::kContent, track(rest), nullptr});
         return out;
     }
-    if (state_ == "call" && stream_tools_ && scall_ != nullptr) {
+    if (state_ == ParseState::kCall && stream_tools_ && scall_ != nullptr) {
         append(scan());   // the output ended inside a call that was already announced
         const long i = ss_ == "done" ? function_end(buf_) : -1;
         if (i >= 0) {   // only its </tool_call> is missing: the call parsed (the streamed view holds no arguments)
@@ -1887,22 +1900,25 @@ std::vector<Event> OutputParser::finish(std::string_view reason) {
             const std::string rest(strip(std::string_view(buf_).substr((size_t) i)));
             buf_.clear();
             append(finish_call(body));
-            if (!rest.empty() && !starts_with(kCallEnd, rest)) out.push_back({"content", track(rest), nullptr});
+            if (!rest.empty() && !starts_with(kCallEnd, rest))
+                out.push_back({EventKind::kContent, track(rest), nullptr});
             return out;
         }
         buf_.clear();
         reset_scan();
         return out;
     }
-    if (state_ == "reasoning" && buf_ == kThinkEnd) {   // the output ends on a held </think>: its end
+    if (state_ == ParseState::kReasoning && buf_ == kThinkEnd) {   // the output ends on a held </think>: its end
         buf_.clear();
-        state_ = "content";
+        state_ = ParseState::kContent;
     }
     if (!buf_.empty()) {
         // an unfinished call inside the reasoning (#804) is reasoning text, never a call
-        const std::string kind = state_ == "reasoning" || state_ == "rcall" ? "reasoning" : "content";
-        const std::string text =
-            (state_ == "call" || state_ == "json") && !bare_ ? std::string(kCallStart) + buf_ : buf_;
+        const EventKind kind = state_ == ParseState::kReasoning || state_ == ParseState::kRcall ? EventKind::kReasoning
+                                                                                                : EventKind::kContent;
+        const std::string text = (state_ == ParseState::kCall || state_ == ParseState::kJson) && !bare_
+                                     ? std::string(kCallStart) + buf_
+                                     : buf_;
         out.push_back({kind, text, nullptr});
         buf_.clear();
     }
@@ -1922,17 +1938,18 @@ std::vector<Event> OutputParser::finish_call(std::string body) {
         if (!recover_)
             throw ToolCallError(std::string("the model wrote a tool call that does not parse (") + e.what() + ")");
         reset_scan();
-        state_ = "content";
-        return {{"content", track(bare ? body : std::string(kCallStart) + body + std::string(kCallEnd)), nullptr}};
+        state_ = ParseState::kContent;
+        return {{EventKind::kContent, track(bare ? body : std::string(kCallStart) + body + std::string(kCallEnd)),
+                 nullptr}};
     }
     if (scall_ != nullptr) call.id = scall_->id;
     reset_scan();
-    state_ = "content";
+    state_ = ParseState::kContent;
     lead_ = true;
-    return {{"tool_call", "", std::make_shared<ToolCall>(std::move(call))}};
+    return {{EventKind::kToolCall, "", std::make_shared<ToolCall>(std::move(call))}};
 }
 
-bool names_stop_marker(std::string_view text, const std::string& state, const BlockTags* blocks) {
+bool names_stop_marker(std::string_view text, ParseState state, const BlockTags* blocks) {
     constexpr size_t none = std::string_view::npos;
     if (blocks != nullptr) {   // the open block's text, after its kind's tag
         size_t at = none;
@@ -1949,9 +1966,9 @@ bool names_stop_marker(std::string_view text, const std::string& state, const Bl
         const size_t i = text.rfind(open), j = text.rfind(close);
         return i != none && (j == none || j < i);
     };
-    if (state == "call" || state == "rcall") return opened("<parameter=", "</parameter>");
-    if (state != "reasoning" && state != "content") return false;
-    const bool thinking = state == "reasoning";
+    if (state == ParseState::kCall || state == ParseState::kRcall) return opened("<parameter=", "</parameter>");
+    if (state != ParseState::kReasoning && state != ParseState::kContent) return false;
+    const bool thinking = state == ParseState::kReasoning;
     if (const size_t e = text.rfind(kThinkEnd); !thinking && e != none) text = text.substr(e + kThinkEnd.size());
     bool fence = false;
     size_t line = 0;

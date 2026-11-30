@@ -443,8 +443,8 @@ json Service::choose(const json& req, Cancel& cancel) {
     json score = json::array();
     for (const int32_t t : cand) score.push_back(t);
     run(p.ids, false, nullptr, 1, json{{"score", score}}, cancel, std::nullopt,
-        [&](const std::string& kind, const json& value, const Event*) {
-            if (kind == "done") done = value;
+        [&](SinkKind kind, const json& value, const Event*) {
+            if (kind == SinkKind::kDone) done = value;
             return true;
         });
     const json& lp = jget(done, "scores");
@@ -555,13 +555,13 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
         std::vector<Event> out;
         for (auto& ev : evs) {
             if (stops->hit) break;
-            if (ev.kind == "content") {
+            if (ev.kind == EventKind::kContent) {
                 const std::string text = stops->push(ev.text);
-                if (!text.empty()) out.push_back({"content", text, nullptr});
+                if (!text.empty()) out.push_back({EventKind::kContent, text, nullptr});
                 continue;
             }
             const std::string held = stops->flush();   // a stop string does not run across a tool call or thinking
-            if (!held.empty()) out.push_back({"content", held, nullptr});
+            if (!held.empty()) out.push_back({EventKind::kContent, held, nullptr});
             out.push_back(std::move(ev));
         }
         return out;
@@ -647,7 +647,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                     if (cancel.is_set()) throw QueueCancelled("the client disconnected while waiting for the engine");
                     if (deadline && mono_s() >= *deadline)
                         throw QueueWaitExpired("the inference queue wait deadline expired; retry later");
-                } else if (!sink("ping", nullptr, nullptr)) {
+                } else if (!sink(SinkKind::kPing, nullptr, nullptr)) {
                     leaving = true;
                     outer_finally();
                     return;
@@ -657,7 +657,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
     } catch (const QueueCancelled&) {
         if (turn.owns_lock()) turn.unlock();
         outer_finally();
-        sink("done",
+        sink(SinkKind::kDone,
              json{{"finish", "cancel"},
                   {"completion_tokens", 0},
                   {"reused", 0},
@@ -729,7 +729,8 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             std::snprintf(buf, sizeof buf, "[lamina] done: %lld tokens in %.0f s (%.1f tok/s) (%s, cancel=%s)",
                           (long long) n, el, r, finish.c_str(), cancel.is_set() ? "True" : "False");
             say(std::string(buf) + hit_msg);
-            if (finish == "length" && (parser.state() == "reasoning" || parser.state() == "rcall"))
+            if (finish == "length" &&
+                (parser.state() == ParseState::kReasoning || parser.state() == ParseState::kRcall))
                 say("[lamina] the reply reached max tokens while still thinking, so it has no answer: a thinking budget "
                     "(reasoning_budget_tokens, in the request or in the config for every request) leaves room to answer");
             if (std::getenv("LAMINA_DEBUG") != nullptr && !raw_ids.empty())
@@ -803,7 +804,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
         int64_t thought = 0;   // the reasoning tokens so far (the budget's count)
         std::optional<Held> held_before = par || !emb.empty() ? std::nullopt : engine->held;
         for (const Event& ev : opening)
-            if (!sink("event", nullptr, &ev)) {
+            if (!sink(SinkKind::kEvent, nullptr, &ev)) {
                 leaving = true;
                 break;
             }
@@ -830,7 +831,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                         (*tr)["first_token_s"] = py_round(mono_s() - (*tr)["_clock"].get<double>(), 3);
                 }
                 if (stop_ids.count(t)) {
-                    if (force && parser.state() == "reasoning" && parser.buf() == kThinkEnd) {
+                    if (force && parser.state() == ParseState::kReasoning && parser.buf() == kThinkEnd) {
                         opens = true;   // #537: the held </think> was the end: the call opens there
                         return false;
                     }
@@ -848,7 +849,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 }
                 raw_ids.push_back(t);
                 seg.push_back(t);
-                thinking_n += parser.state() == "reasoning" || parser.state() == "rcall";
+                thinking_n += parser.state() == ParseState::kReasoning || parser.state() == ParseState::kRcall;
                 run_len = t == run_tok ? run_len + 1 : 1;
                 run_tok = t;
                 if (repeat_stop_tokens && run_len >= repeat_stop_tokens) {
@@ -862,9 +863,11 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 note(n, evs, st, rt);
                 last_print = progress_line(last_print, st);
                 for (const Event& ev : evs) {
-                    if (!reasoning_loop_recovery.empty() && ev.kind == "reasoning") reasoning_text += ev.text;
-                    if (ev.kind == "content" || ev.kind == "tool_start" || ev.kind == "tool_call") answered = true;
-                    if (!sink("event", nullptr, &ev)) {
+                    if (!reasoning_loop_recovery.empty() && ev.kind == EventKind::kReasoning) reasoning_text += ev.text;
+                    if (ev.kind == EventKind::kContent || ev.kind == EventKind::kToolStart ||
+                        ev.kind == EventKind::kToolCall)
+                        answered = true;
+                    if (!sink(SinkKind::kEvent, nullptr, &ev)) {
                         leaving = true;
                         return false;
                     }
@@ -873,7 +876,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                     last_out = mono_s();
                 } else if (mono_s() - last_out >= kKeepaliveS) {
                     last_out = mono_s();
-                    if (!sink("ping", nullptr, nullptr)) {
+                    if (!sink(SinkKind::kPing, nullptr, nullptr)) {
                         leaving = true;
                         return false;
                     }
@@ -882,7 +885,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                     finish = "stop";   // the engine is stopped, as for a stop token
                     return false;
                 }
-                if (!reasoning_loop_recovery.empty() && !recovery_count && parser.state() == "reasoning" &&
+                if (!reasoning_loop_recovery.empty() && !recovery_count && parser.state() == ParseState::kReasoning &&
                     n >= next_loop_check && parser.buf().empty() && !parser.has_pending() && !detok.pending()) {
                     next_loop_check = n + kLoopCheckEvery;
                     repeat_coverage = reasoning_repeat_coverage(reasoning_text);
@@ -897,7 +900,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                         }
                     }
                 }
-                if (budget && parser.state() == "reasoning") {
+                if (budget && parser.state() == ParseState::kReasoning) {
                     ++thought;
                     // at a clean point: no tag held back, no character split across tokens
                     if (thought >= *budget && parser.buf().empty() && !detok.pending()) {
@@ -906,10 +909,11 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                     }
                 }
                 if (force) {
-                    if (std::any_of(evs.begin(), evs.end(),
-                                    [](const Event& e) { return e.kind == "tool_start" || e.kind == "tool_call"; })) {
+                    if (std::any_of(evs.begin(), evs.end(), [](const Event& e) {
+                            return e.kind == EventKind::kToolStart || e.kind == EventKind::kToolCall;
+                        })) {
                         force.reset();   // the model is writing a call of its own
-                    } else if (parser.state() == "content" && parser.buf().empty() && !detok.pending()) {
+                    } else if (parser.state() == ParseState::kContent && parser.buf().empty() && !detok.pending()) {
                         opens = true;
                         return false;
                     }
@@ -919,7 +923,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             auto on_beat = [&]() -> bool {
                 last_print = progress_line(last_print, st);
                 last_out = mono_s();
-                if (!sink("ping", nullptr, nullptr)) {
+                if (!sink(SinkKind::kPing, nullptr, nullptr)) {
                     leaving = true;
                     return false;
                 }
@@ -939,16 +943,19 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                     ++n;
                     raw_ids.push_back(t);
                     seg.push_back(t);
-                    thinking_n += parser.state() == "reasoning" || parser.state() == "rcall";
+                    thinking_n += parser.state() == ParseState::kReasoning || parser.state() == ParseState::kRcall;
                     const std::string piece = detok.push(t);
                     tail = tail + piece;
                     if (tail.size() > 2) tail = tail.substr(tail.size() - 2);
                     std::vector<Event> evs = cut(parser.feed(piece));
                     note(n, evs, st, rt);
                     for (const Event& ev : evs) {
-                        if (!reasoning_loop_recovery.empty() && ev.kind == "reasoning") reasoning_text += ev.text;
-                        if (ev.kind == "content" || ev.kind == "tool_start" || ev.kind == "tool_call") answered = true;
-                        if (!sink("event", nullptr, &ev)) leaving = true;
+                        if (!reasoning_loop_recovery.empty() && ev.kind == EventKind::kReasoning)
+                            reasoning_text += ev.text;
+                        if (ev.kind == EventKind::kContent || ev.kind == EventKind::kToolStart ||
+                            ev.kind == EventKind::kToolCall)
+                            answered = true;
+                        if (!sink(SinkKind::kEvent, nullptr, &ev)) leaving = true;
                     }
                 }
             };
@@ -1048,8 +1055,8 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 continue;
             }
             if (reasoning_close_retry && thinking && finish == "stop" && !close_retried && !answered && !wrap &&
-                !opens && parser.state() == "reasoning" && parser.buf() != kThinkEnd && !(stops && stops->hit) &&
-                !cancel.is_set()) {
+                !opens && parser.state() == ParseState::kReasoning && parser.buf() != kThinkEnd &&
+                !(stops && stops->hit) && !cancel.is_set()) {
                 // #1053: the model wrote its reasoning and stopped before
                 // </think>: close the thinking once and let it answer
                 close_retried = true;
@@ -1060,11 +1067,11 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                     for (const int32_t t : extra) {
                         ++n;
                         raw_ids.push_back(t);
-                        thinking_n += parser.state() == "reasoning" || parser.state() == "rcall";
+                        thinking_n += parser.state() == ParseState::kReasoning || parser.state() == ParseState::kRcall;
                         std::vector<Event> evs = cut(parser.feed(detok.push(t)));
                         note(n, evs, st, rt);
                         for (const Event& ev : evs)
-                            if (!sink("event", nullptr, &ev)) leaving = true;
+                            if (!sink(SinkKind::kEvent, nullptr, &ev)) leaving = true;
                     }
                     prompt.insert(prompt.end(), seg.begin(), seg.end());
                     prompt.insert(prompt.end(), extra.begin(), extra.end());
@@ -1108,11 +1115,11 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             for (const int32_t t : extra) {
                 ++n;
                 raw_ids.push_back(t);
-                thinking_n += parser.state() == "reasoning" || parser.state() == "rcall";
+                thinking_n += parser.state() == ParseState::kReasoning || parser.state() == ParseState::kRcall;
                 std::vector<Event> evs = cut(parser.feed(detok.push(t)));
                 note(n, evs, st, rt);
                 for (const Event& ev : evs)
-                    if (!sink("event", nullptr, &ev)) leaving = true;
+                    if (!sink(SinkKind::kEvent, nullptr, &ev)) leaving = true;
             }
             if (stops && stops->hit) {
                 finish = "stop";
@@ -1157,7 +1164,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
     outer_finally();
     if (leaving) return;   // nothing more is sent to a client that left
     for (const Event& ev : cut(parser.finish(finish)))
-        if (!sink("event", nullptr, &ev)) return;
+        if (!sink(SinkKind::kEvent, nullptr, &ev)) return;
     if (parser.rescued || parser.refused) {
         {
             std::lock_guard<std::mutex> lk(status_mu);
@@ -1167,14 +1174,14 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             std::to_string(parser.refused) + " kept as reasoning (quoted, or the turn did not end on a stop)");
     }
     if (stops && !stops->hit && !stops->held().empty()) {
-        const Event ev{"content", stops->flush(), nullptr};   // the held tail was not a stop string after all
-        if (!sink("event", nullptr, &ev)) return;
+        const Event ev{EventKind::kContent, stops->flush(), nullptr};   // the held tail was not a stop string after all
+        if (!sink(SinkKind::kEvent, nullptr, &ev)) return;
     }
     json done = {{"finish", finish},   {"completion_tokens", n},         {"reused", jint(jget(timings, "cache_n"))},
                  {"timings", timings}, {"reasoning_tokens", thinking_n}, {"reasoning_recoveries", recovery_count}};
     if (!segments.empty() && !segments.back().scores.is_null()) done["scores"] = segments.back().scores;
     if (stops && stops->hit) done["stop_sequence"] = *stops->hit;
-    sink("done", done, nullptr);
+    sink(SinkKind::kDone, done, nullptr);
 }
 
 }   // namespace lamina

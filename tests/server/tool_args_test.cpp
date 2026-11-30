@@ -38,8 +38,8 @@ int main() {
     json final_args;
     auto take = [&](const std::vector<lamina::Event>& evs) {
         for (const auto& e : evs) {
-            if (e.kind == "tool_args") args += e.text;
-            if (e.kind == "tool_call" && e.call) final_args = e.call->arguments;
+            if (e.kind == lamina::EventKind::kToolArgs) args += e.text;
+            if (e.kind == lamina::EventKind::kToolCall && e.call) final_args = e.call->arguments;
         }
     };
     for (size_t i = 0; i < text.size(); i += 7) take(p.feed(std::string_view(text).substr(i, 7)));

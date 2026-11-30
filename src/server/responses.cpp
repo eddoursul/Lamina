@@ -386,7 +386,8 @@ void append(std::vector<json>& out, std::vector<json> more) {
 }
 
 const ToolCall& call_of(const Event& ev) {
-    if (ev.call == nullptr) throw std::logic_error("a " + ev.kind + " event without its call");
+    if (ev.call == nullptr)
+        throw std::logic_error(std::string("a ") + event_kind_name(ev.kind) + " event without its call");
     return *ev.call;
 }
 
@@ -853,8 +854,8 @@ std::vector<json> Assembler::close(const std::string& status) {
 
 std::vector<json> Assembler::feed(const Event& ev) {
     std::vector<json> out;
-    const std::string& kind = ev.kind;
-    if (kind == "reasoning") {
+    const EventKind kind = ev.kind;
+    if (kind == EventKind::kReasoning) {
         if (ev.text.empty()) return out;
         if (!item_ || !is_str(item()["type"], "reasoning")) {
             append(out, close());
@@ -869,7 +870,7 @@ std::vector<json> Assembler::feed(const Event& ev) {
         out.push_back(
             event("response.reasoning_text.delta",
                   {{"item_id", item()["id"]}, {"output_index", index()}, {"content_index", 0}, {"delta", ev.text}}));
-    } else if (kind == "content") {
+    } else if (kind == EventKind::kContent) {
         if (ev.text.empty()) return out;
         if (json_mode_) {   // sent once it is checked (finish)
             append(out, close());
@@ -886,11 +887,11 @@ std::vector<json> Assembler::feed(const Event& ev) {
                                                            {"content_index", 0},
                                                            {"delta", ev.text},
                                                            {"logprobs", json::array()}}));
-    } else if (kind == "tool_start") {
+    } else if (kind == EventKind::kToolStart) {
         append(out, close());
         append(out, call_started());
         append(out, open(call_item(call_of(ev))));
-    } else if (kind == "tool_args") {
+    } else if (kind == EventKind::kToolArgs) {
         if (!item_ || !same_call(item(), ev)) return out;
         json& it = item();
         if (is_str(it["type"], "function_call")) {   // a custom tool's input is sent whole, at its end
@@ -898,7 +899,7 @@ std::vector<json> Assembler::feed(const Event& ev) {
             out.push_back(event("response.function_call_arguments.delta",
                                 {{"item_id", it["id"]}, {"output_index", index()}, {"delta", ev.text}}));
         }
-    } else if (kind == "tool_call") {
+    } else if (kind == EventKind::kToolCall) {
         const ToolCall& call = call_of(ev);
         if (!item_ || !same_call(item(), ev)) {   // a call that was not announced while written
             append(out, close());

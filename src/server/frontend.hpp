@@ -122,8 +122,14 @@ struct ToolCall {
     std::string id = "call_" + random_hex(24);
 };
 
+/// what an answer's piece is: its reasoning, its text, a tool call whole, or one streamed: its start, its args
+enum class EventKind { kReasoning, kContent, kToolCall, kToolStart, kToolArgs };
+const char* event_kind_name(EventKind k);   ///< "reasoning", "content", "tool_call", "tool_start", "tool_args"
+/// where the output parser is: the reasoning, the text, a tool call (an XML one, inside the reasoning, a JSON one)
+enum class ParseState { kReasoning, kContent, kCall, kRcall, kJson };
+
 struct Event {
-    std::string kind;   ///< "reasoning" | "content" | "tool_call" | "tool_start" | "tool_args"
+    EventKind kind;
     std::string text;
     std::shared_ptr<ToolCall> call;
 };
@@ -144,7 +150,7 @@ long param_end(std::string_view text, bool final = false);
 /// turn the text opened, in a call's open parameter, nor, while thinking, anywhere but after a sentence or a line.
 /// `blocks`: a block form's tags: the open block's text alone is read, and with none open (after a block's end, in a
 /// block's header) the token is the turn's end.
-bool names_stop_marker(std::string_view text, const std::string& state, const BlockTags* blocks = nullptr);
+bool names_stop_marker(std::string_view text, ParseState state, const BlockTags* blocks = nullptr);
 /// where a tool call's body ends (the </tool_call> after its own </function>); -1: not complete
 long call_end(std::string_view text);
 /// where a <function=NAME>...</function> at the start of `text` ends; -1: not complete or not that form
@@ -169,7 +175,7 @@ public:
     std::vector<Event> finish(std::string_view reason = "");
     int rescued = 0;   ///< calls delivered from the reasoning
     int refused = 0;   ///< declared calls kept as reasoning text
-    const std::string& state() const { return state_; }
+    ParseState state() const { return state_; }
     const std::string& buf() const { return buf_; }          ///< text held back (a tag still arriving)
     bool has_pending() const { return !pending_.empty(); }   ///< calls from the reasoning waiting to settle
     bool in_block() const {
@@ -191,7 +197,8 @@ private:
     std::vector<Event> close_scan();
     std::vector<Event> finish_call(std::string body);
 
-    std::string state_, buf_;
+    ParseState state_;
+    std::string buf_;
     bool lead_ = false;
     json schemas_ = json::object();   ///< name -> tool
     bool stream_tools_ = false, recover_ = false, bare_ = false, batch_ = false;

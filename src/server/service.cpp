@@ -1479,12 +1479,12 @@ void Service::note(int64_t n, const std::vector<Event>& evs, json& st, std::dequ
     rt.emplace_back(now_s(), n);
     while (rt.size() > 32) rt.pop_front();
     for (const Event& ev : evs) {
-        if (ev.kind == "reasoning") st["phase"] = "thinking";
-        else if (ev.kind == "content") st["phase"] = "answering";
-        else if (ev.kind == "tool_start") {
+        if (ev.kind == EventKind::kReasoning) st["phase"] = "thinking";
+        else if (ev.kind == EventKind::kContent) st["phase"] = "answering";
+        else if (ev.kind == EventKind::kToolStart) {
             st["phase"] = "writing a tool call: " + ev.call->name;
             st["tool"] = ev.call->name;
-        } else if (ev.kind == "tool_call") {
+        } else if (ev.kind == EventKind::kToolCall) {
             st["phase"] = "tool call complete";
         }
         std::string tail = jstr(st, "tail") + ev.text;

@@ -24,19 +24,19 @@ struct Got {
 
 static void take(Got& g, const std::vector<Event>& evs) {
     for (const Event& e : evs) {
-        if (e.kind == "reasoning") g.reasoning += e.text;
-        else if (e.kind == "content") g.content += e.text;
-        else if (e.kind == "tool_start") g.started = e.call->name;
-        else if (e.kind == "tool_args") {
+        if (e.kind == lamina::EventKind::kReasoning) g.reasoning += e.text;
+        else if (e.kind == lamina::EventKind::kContent) g.content += e.text;
+        else if (e.kind == lamina::EventKind::kToolStart) g.started = e.call->name;
+        else if (e.kind == lamina::EventKind::kToolArgs) {
             g.args += e.text;
             ++g.arg_pieces;
-        } else if (e.kind == "tool_call") g.calls.emplace_back(e.call->name, e.call->arguments);
+        } else if (e.kind == lamina::EventKind::kToolCall) g.calls.emplace_back(e.call->name, e.call->arguments);
     }
 }
 
 /// the reply's tokens through block_piece into a parser, `step` characters of plain text at a time
 static Got run(const std::vector<std::string>& tokens, bool thinking, const json& tools, bool recover, size_t step,
-               std::string* state = nullptr) {
+               lamina::ParseState* state = nullptr) {
     const lamina::BlockTags t;
     lamina::OutputParser p(thinking, tools, true, recover, true);
     Got g;
@@ -87,22 +87,23 @@ int main() {
         // tells whether it quotes the marker (a closed thinking block's fence is not
         // the answer's); after a block's end, or in a block's header, the turn ends
         const std::string fenced = t.model + t.think + "Like this:\n```\ncode" + t.end;
-        CHECK(lamina::names_stop_marker(fenced + t.model + t.text + "Done.", "content"));   // the form unread: a fence
-        CHECK(!lamina::names_stop_marker(fenced + t.model + t.text + "Done.", "content", &t));
-        CHECK(lamina::names_stop_marker(fenced + t.model + t.text + "Write `", "content", &t));
-        CHECK(!lamina::names_stop_marker(fenced, "content", &t));
-        CHECK(!lamina::names_stop_marker(fenced + t.model, "content", &t));
-        CHECK(lamina::names_stop_marker(t.model + t.think + "Then the", "reasoning", &t));
-        CHECK(!lamina::names_stop_marker(t.model + t.think + "Done.", "reasoning", &t));
+        CHECK(lamina::names_stop_marker(fenced + t.model + t.text + "Done.",
+                                        lamina::ParseState::kContent));   // the form unread: a fence
+        CHECK(!lamina::names_stop_marker(fenced + t.model + t.text + "Done.", lamina::ParseState::kContent, &t));
+        CHECK(lamina::names_stop_marker(fenced + t.model + t.text + "Write `", lamina::ParseState::kContent, &t));
+        CHECK(!lamina::names_stop_marker(fenced, lamina::ParseState::kContent, &t));
+        CHECK(!lamina::names_stop_marker(fenced + t.model, lamina::ParseState::kContent, &t));
+        CHECK(lamina::names_stop_marker(t.model + t.think + "Then the", lamina::ParseState::kReasoning, &t));
+        CHECK(!lamina::names_stop_marker(t.model + t.think + "Done.", lamina::ParseState::kReasoning, &t));
     }
     {   // the states the service's budgets and forced calls read
-        std::string state;
+        lamina::ParseState state = lamina::ParseState::kReasoning;
         run({t.model, t.think, "thinking"}, true, kTools, false, 4, &state);
-        CHECK(state == "reasoning");
+        CHECK(state == lamina::ParseState::kReasoning);
         run({t.model, t.think, "thinking", t.end}, true, kTools, false, 4, &state);
-        CHECK(state == "content");
+        CHECK(state == lamina::ParseState::kContent);
         run({t.model, "write_file", t.call, "{\"na"}, true, kTools, false, 4, &state);
-        CHECK(state == "call");
+        CHECK(state == lamina::ParseState::kCall);
     }
     {   // arguments that are no object: read at the call's end, sent whole; a name in the JSON alone
         const Got g = run({t.model, "write_file", t.call, R"({"args":"{\"path\":\"x\"}","name":"write_file"})", t.end},

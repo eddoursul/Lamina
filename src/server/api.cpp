@@ -58,29 +58,29 @@ void openai_chunks(Service& svc, const json& req, const std::vector<int32_t>& id
     int64_t calls = 0;
     std::map<std::string, int64_t> streamed;   // a call sent piece by piece -> its index
     std::set<std::string> finished;            // ... and the ones whose final tool_call came (#211)
-    const Sink sink = [&](const std::string& kind, const json& x, const Event* ev) -> bool {
-        if (kind == "ping") {
+    const Sink sink = [&](SinkKind kind, const json& x, const Event* ev) -> bool {
+        if (kind == SinkKind::kPing) {
             const json pp = want_progress ? prompt_progress(svc) : json(nullptr);
             if (pp.is_null()) return out(nullptr);
             json c = chunk(json::object());
             c["prompt_progress"] = pp;
             return out(&c);
         }
-        if (kind == "mcp") {
+        if (kind == SinkKind::kMcp) {
             json c = chunk(json::object());
             c["lamina_mcp"] = x;
             return out(&c);
         }
-        if (kind == "event") {
-            if (ev->kind == "reasoning" && !ev->text.empty()) {
+        if (kind == SinkKind::kEvent) {
+            if (ev->kind == EventKind::kReasoning && !ev->text.empty()) {
                 const json c = chunk({{"reasoning_content", ev->text}});
                 return out(&c);
             }
-            if (ev->kind == "content" && !ev->text.empty()) {
+            if (ev->kind == EventKind::kContent && !ev->text.empty()) {
                 const json c = chunk({{"content", ev->text}});
                 return out(&c);
             }
-            if (ev->kind == "tool_start") {
+            if (ev->kind == EventKind::kToolStart) {
                 streamed[ev->call->id] = calls++;
                 const json c = chunk(
                     {{"tool_calls", json::array({{{"index", streamed[ev->call->id]},
@@ -89,16 +89,16 @@ void openai_chunks(Service& svc, const json& req, const std::vector<int32_t>& id
                                                   {"function", {{"name", ev->call->name}, {"arguments", ""}}}}})}});
                 return out(&c);
             }
-            if (ev->kind == "tool_args") {
+            if (ev->kind == EventKind::kToolArgs) {
                 const json c = chunk({{"tool_calls", json::array({{{"index", streamed[ev->call->id]},
                                                                    {"function", {{"arguments", ev->text}}}}})}});
                 return out(&c);
             }
-            if (ev->kind == "tool_call" && streamed.count(ev->call->id)) {
+            if (ev->kind == EventKind::kToolCall && streamed.count(ev->call->id)) {
                 finished.insert(ev->call->id);
                 return true;
             }
-            if (ev->kind == "tool_call") {
+            if (ev->kind == EventKind::kToolCall) {
                 const json c =
                     chunk({{"tool_calls", json::array({{{"index", calls},
                                                         {"id", ev->call->id},
@@ -235,21 +235,23 @@ void anthropic_events(Service& svc, const json& req, const std::vector<int32_t>&
     bool used_tool = false;
     std::set<std::string> streamed, finished;   // calls sent piece by piece; those whose final tool_call came (#211)
     auto close = [&] { return send("content_block_stop", {{"type", "content_block_stop"}, {"index", index}}); };
-    const Sink sink = [&](const std::string& kind, const json& x, const Event* ev) -> bool {
-        if (kind == "ping") return out(nullptr, nullptr);
-        if (kind == "event") {
-            if (ev->kind == "tool_args")
+    const Sink sink = [&](SinkKind kind, const json& x, const Event* ev) -> bool {
+        if (kind == SinkKind::kPing) return out(nullptr, nullptr);
+        if (kind == SinkKind::kEvent) {
+            if (ev->kind == EventKind::kToolArgs)
                 return send("content_block_delta",
                             {{"type", "content_block_delta"},
                              {"index", index},
                              {"delta", {{"type", "input_json_delta"}, {"partial_json", ev->text}}}});
-            if (ev->kind == "tool_call" && streamed.count(ev->call->id)) {
+            if (ev->kind == EventKind::kToolCall && streamed.count(ev->call->id)) {
                 finished.insert(ev->call->id);
                 return true;
             }
-            const std::string want = ev->kind == "reasoning" ? "thinking" : ev->kind == "content" ? "text" : "tool_use";
-            if (ev->kind != "tool_call" && ev->kind != "tool_start" && ev->text.empty()) return true;
-            if (ev->kind == "tool_start") {
+            const std::string want = ev->kind == EventKind::kReasoning ? "thinking"
+                                     : ev->kind == EventKind::kContent ? "text"
+                                                                       : "tool_use";
+            if (ev->kind != EventKind::kToolCall && ev->kind != EventKind::kToolStart && ev->text.empty()) return true;
+            if (ev->kind == EventKind::kToolStart) {
                 streamed.insert(ev->call->id);
                 used_tool = true;
             }
@@ -277,7 +279,7 @@ void anthropic_events(Service& svc, const json& req, const std::vector<int32_t>&
                 return send("content_block_delta", {{"type", "content_block_delta"},
                                                     {"index", index},
                                                     {"delta", {{"type", "text_delta"}, {"text", ev->text}}}});
-            if (ev->kind == "tool_start") return true;   // its input follows as tool_args pieces
+            if (ev->kind == EventKind::kToolStart) return true;   // its input follows as tool_args pieces
             used_tool = true;
             return send(
                 "content_block_delta",
@@ -285,7 +287,7 @@ void anthropic_events(Service& svc, const json& req, const std::vector<int32_t>&
                  {"index", index},
                  {"delta", {{"type", "input_json_delta"}, {"partial_json", py_dumps(ev->call->arguments, false)}}}});
         }
-        if (kind != "done") return true;
+        if (kind != SinkKind::kDone) return true;
         if (!open_kind.empty() && !close()) return false;
         bool all_finished = true;
         for (const auto& id : streamed) all_finished = all_finished && finished.count(id);
@@ -359,40 +361,41 @@ void run_with_mcp(Service& svc, const std::shared_ptr<McpHub>& hub, json message
         std::vector<std::shared_ptr<ToolCall>> calls;
         int own_calls = 0;
         bool gone = false;
-        svc.run(ids, thinking, tools, max_new, sampling, cancel, std::nullopt,
-                [&](const std::string& kind, const json& x, const Event* ev) -> bool {
-                    if (kind == "done") {
-                        done = x;
-                        return true;
-                    }
-                    if (kind == "event") {
-                        if (ev->call != nullptr && mcp_names.count(ev->call->name)) {
-                            if (ev->kind == "tool_start") {   // the model has started writing a call: said at once
-                                if (!sink("mcp", {{"event", "start"}, {"id", ev->call->id}, {"name", ev->call->name}},
-                                          nullptr))
-                                    return !(gone = true);
-                            } else if (ev->kind == "tool_call") {
-                                calls.push_back(ev->call);
-                            }
-                            return true;   // its argument pieces are not streamed to the client
-                        }
-                        if (ev->kind == "tool_call") ++own_calls;
-                        else if (ev->kind == "content") text += ev->text;
-                        else if (ev->kind == "reasoning") reasoning += ev->text;
-                    }
-                    if (!sink(kind, x, ev)) return !(gone = true);
+        svc.run(
+            ids, thinking, tools, max_new, sampling, cancel, std::nullopt,
+            [&](SinkKind kind, const json& x, const Event* ev) -> bool {
+                if (kind == SinkKind::kDone) {
+                    done = x;
                     return true;
-                });
+                }
+                if (kind == SinkKind::kEvent) {
+                    if (ev->call != nullptr && mcp_names.count(ev->call->name)) {
+                        if (ev->kind == EventKind::kToolStart) {   // the model has started writing a call: said at once
+                            if (!sink(SinkKind::kMcp,
+                                      {{"event", "start"}, {"id", ev->call->id}, {"name", ev->call->name}}, nullptr))
+                                return !(gone = true);
+                        } else if (ev->kind == EventKind::kToolCall) {
+                            calls.push_back(ev->call);
+                        }
+                        return true;   // its argument pieces are not streamed to the client
+                    }
+                    if (ev->kind == EventKind::kToolCall) ++own_calls;
+                    else if (ev->kind == EventKind::kContent) text += ev->text;
+                    else if (ev->kind == EventKind::kReasoning) reasoning += ev->text;
+                }
+                if (!sink(kind, x, ev)) return !(gone = true);
+                return true;
+            });
         if (gone || done.is_null()) return;
         total += done["completion_tokens"].get<int64_t>();
         bool run_them = !calls.empty() && !own_calls && jstr(done, "finish") == "stop" && !cancel.is_set();
         if (run_them && rounds >= max_rounds) {
-            if (!sink("mcp", {{"event", "limit"}, {"max_rounds", max_rounds}}, nullptr)) return;
+            if (!sink(SinkKind::kMcp, {{"event", "limit"}, {"max_rounds", max_rounds}}, nullptr)) return;
             run_them = false;
         }
         if (!run_them) {
             for (const auto& c : calls)   // announced, never run: closed in the client's view
-                if (!sink("mcp",
+                if (!sink(SinkKind::kMcp,
                           {{"event", "result"},
                            {"id", c->id},
                            {"ok", false},
@@ -413,7 +416,7 @@ void run_with_mcp(Service& svc, const std::shared_ptr<McpHub>& hub, json message
             const json server =
                 it != routes.end() && it->second.first != nullptr ? json(it->second.first->name) : json(nullptr);
             const std::string tool = it != routes.end() ? it->second.second : c->name;
-            if (!sink("mcp",
+            if (!sink(SinkKind::kMcp,
                       {{"event", "call"},
                        {"id", c->id},
                        {"name", c->name},
@@ -455,7 +458,7 @@ void run_with_mcp(Service& svc, const std::shared_ptr<McpHub>& hub, json message
                 std::unique_lock<std::mutex> lk(box->mu);
                 if (box->cv.wait_for(lk, std::chrono::seconds(1), [&] { return box->finished; })) break;
                 lk.unlock();
-                if (!sink("ping", nullptr, nullptr)) {
+                if (!sink(SinkKind::kPing, nullptr, nullptr)) {
                     cancel.set();   // the client is gone: the tool is stopped too
                     std::unique_lock<std::mutex> wait(box->mu);
                     box->cv.wait_for(wait, std::chrono::seconds(10), [&] { return box->finished; });
@@ -476,7 +479,7 @@ void run_with_mcp(Service& svc, const std::shared_ptr<McpHub>& hub, json message
             results.push_back(r["text"].get<std::string>());
             json ev = {{"event", "result"}, {"id", c->id}};
             for (const char* k : {"ok", "text", "chars", "truncated", "ms"}) ev[k] = r[k];
-            if (!sink("mcp", ev, nullptr)) return;
+            if (!sink(SinkKind::kMcp, ev, nullptr)) return;
         }
         if (cancel.is_set() || results.size() < calls.size()) {
             done["finish"] = "cancel";
@@ -503,7 +506,7 @@ void run_with_mcp(Service& svc, const std::shared_ptr<McpHub>& hub, json message
     json last = done;
     last["completion_tokens"] = total;
     last["prompt_tokens"] = ids.size();
-    sink("done", last, nullptr);
+    sink(SinkKind::kDone, last, nullptr);
 }
 
 void debug_request(const std::string& api, const json& req, const json& messages, const json& tools, int64_t max_new,

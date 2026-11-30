@@ -40,7 +40,9 @@ class KeepAwake;
 
 /// the request's events: kind "event" (ev set), "ping" (a keep-alive), "mcp" (value), "done" (value); false: the
 /// client is gone
-using Sink = std::function<bool(const std::string& kind, const json& value, const Event* ev)>;
+/// what a request's sink is given: a keep-alive, an answer's event, the end (its figures), an MCP round's note
+enum class SinkKind { kPing, kEvent, kDone, kMcp };
+using Sink = std::function<bool(SinkKind kind, const json& value, const Event* ev)>;
 
 /// (ids, thinking, max_new) of a prepared request
 struct Prepared {

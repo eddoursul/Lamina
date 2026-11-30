@@ -58,10 +58,10 @@ template <class F> int each_case(const char* path, F&& f) {
 json events_json(const std::vector<Event>& evs) {
     json out = json::array();
     for (const Event& e : evs) {
-        json j = {{"kind", e.kind}, {"text", e.text}};
+        json j = {{"kind", event_kind_name(e.kind)}, {"text", e.text}};
         if (e.call != nullptr) {
             j["name"] = e.call->name;
-            if (e.kind == "tool_call") j["arguments"] = e.call->arguments;
+            if (e.kind == EventKind::kToolCall) j["arguments"] = e.call->arguments;
         }
         out.push_back(j);
     }

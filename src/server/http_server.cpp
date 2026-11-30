@@ -1564,12 +1564,12 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
         json done;
         bool gone = false;
         x.svc.run(p.ids, p.thinking, tools, p.max_new, req, *x.cancel, std::nullopt,
-                  [&](const std::string& kind, const json& v, const Event* ev) -> bool {
-                      if (kind == "ping") return out(nullptr) || !(gone = true);
-                      if (kind == "event") {
+                  [&](SinkKind kind, const json& v, const Event* ev) -> bool {
+                      if (kind == SinkKind::kPing) return out(nullptr) || !(gone = true);
+                      if (kind == SinkKind::kEvent) {
                           for (const auto& e : asm_->feed(*ev))
                               if (!emit(e)) return !(gone = true);
-                      } else if (kind == "done") {
+                      } else if (kind == SinkKind::kDone) {
                           done = v;
                       }
                       return true;
