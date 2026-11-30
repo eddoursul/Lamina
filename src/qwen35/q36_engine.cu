@@ -1910,6 +1910,21 @@ struct Engine {
     };
     template <class F>
     int64_t process(const int32_t* toks, int64_t n, F on_chunk_, const std::function<Chunk(int64_t)>* plan = nullptr) {
+        return process_tokens(
+            toks, n,
+            [&](int64_t done) -> bool {   // a callback returning void never cancels
+                if constexpr (std::is_void_v<decltype(on_chunk_(done))>) {
+                    on_chunk_(done);
+                    return true;
+                } else {
+                    return on_chunk_(done);
+                }
+            },
+            plan);
+    }
+    /// process() past its callback's adapter: on_chunk(done) false ends the read
+    int64_t process_tokens(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk,
+                           const std::function<Chunk(int64_t)>* plan) {
         const int N = (int) m->g.n_embd;
         auto chunk_at = [&](int64_t i) {   // the chunk that starts at token i
             const int most = (int) std::min<int64_t>(tmax, n - i);
@@ -1921,16 +1936,8 @@ struct Engine {
             }
             return c;
         };
-        lora_rows(nullptr, 0);                        // the current session's adapters
-        auto on_chunk = [&](int64_t done) -> bool {   // a callback returning void never cancels
-            if constexpr (std::is_void_v<decltype(on_chunk_(done))>) {
-                on_chunk_(done);
-                return true;
-            } else {
-                return on_chunk_(done);
-            }
-        };
-        Engine& L = *lst;   // the head, the MTP block and hlast are the last stage's
+        lora_rows(nullptr, 0);   // the current session's adapters
+        Engine& L = *lst;        // the head, the MTP block and hlast are the last stage's
         auto g1 = [](Engine& e) -> cudaGraphExec_t& { return e.gs().g1; };
         if (n == 1) {
             sync_all();   // the pinned staging is free again
