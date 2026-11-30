@@ -23,6 +23,16 @@
 
 namespace lamina {
 namespace {
+constexpr double kSlotPollS = 0.05;      // a call's wait looks at the stop button and the deadline this often
+constexpr double kStderrSettleS = 1.2;   // a stopped server's last stderr lines, waited for
+constexpr int kReaderJoinMs = 1500;      // a server's reader thread, waited for at its end
+constexpr double kPostGraceS = 5;        // a call's post outlives its own wait by this much
+constexpr double kNotifyTimeoutS = 10;   // a notification's post
+constexpr int kListPagesMax = 100;       // tools/list's pages: a server that never stops paging is cut off
+constexpr size_t kToolNamesShown = 8;    // a server's tools named in its ready line
+constexpr double kRestartGuardS = 10;    // a failed server is not started again sooner
+constexpr size_t kToolNameMax = 64;      // OpenAI's function names; a numbered duplicate's stem a few less
+constexpr size_t kToolNameStem = kToolNameMax - 4;
 
 constexpr std::string_view kBom = "\xEF\xBB\xBF";
 
@@ -149,7 +159,7 @@ struct Slot {
 /// waits for a response, looking at the chat's stop button and the deadline a few times a second
 json wait_slot(Slot& slot, double timeout, Cancel* cancel, const std::string& what) {
     const double deadline = mono() + timeout;
-    while (!slot.wait(0.05)) {
+    while (!slot.wait(kSlotPollS)) {
         if (cancel != nullptr && cancel->is_set()) throw McpCancelled("stopped");
         if (mono() > deadline) throw McpTimeout(what + " timed out after " + fmt_g(timeout) + " s");
     }
@@ -320,7 +330,7 @@ void StdioTransport::Impl::read() {
     ended = true;
     // the server's last log line says why it stopped: its stderr is let in first (the pipe ends with the process),
     // or the error raced it and said only "the server stopped"
-    const double until = mono() + 1.2;
+    const double until = mono() + kStderrSettleS;
     proc->wait(1.0);
     for (std::string before = proc->stderr_tail(); mono() < until;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -361,7 +371,7 @@ std::string StdioTransport::Impl::tail() {
         }
         if (last.empty()) last = stdout_line;
     }
-    return last.empty() ? "" : ": " + first_chars(last, 300);
+    return last.empty() ? "" : ": " + first_chars(last, kDetailChars);
 }
 
 void StdioTransport::Impl::dispatch(const json& m) {
@@ -459,7 +469,7 @@ void StdioTransport::close() {
     // its reader ends with the output (Python closes the pipe under it; here its end is awaited, briefly: a program
     // it started may hold the pipe open)
     std::unique_lock<std::mutex> lk(s.mu);
-    s.reader_cv.wait_for(lk, std::chrono::milliseconds(1500), [&] { return s.reader_done; });
+    s.reader_cv.wait_for(lk, std::chrono::milliseconds(kReaderJoinMs), [&] { return s.reader_done; });
 }
 
 std::string StdioTransport::protocol() const {
@@ -530,7 +540,7 @@ json HttpTransport::Impl::exchange(const json& msg, long long rid, double timeou
             return answer && !events.feed(chunk) && mono() < until;
         });
     if (r.status < 200 || r.status >= 300) {
-        const std::string detail = first_chars(decode_replace(body), 300);
+        const std::string detail = first_chars(decode_replace(body), kDetailChars);
         {
             std::lock_guard<std::mutex> lk(mu);
             if (r.status == 404 && !session.empty())
@@ -600,14 +610,16 @@ json HttpTransport::request(const std::string& method, const json& params, doubl
     auto slot = std::make_shared<Slot>();
     json msg = {{"jsonrpc", "2.0"}, {"id", rid}, {"method", method}, {"params", params}};
     // the POST runs on its own thread so the stop button and the deadline are noticed while it waits
-    std::thread([s, slot, msg = std::move(msg), rid, timeout] { s->post(msg, rid, timeout + 5, slot.get()); }).detach();
+    std::thread([s, slot, msg = std::move(msg), rid, timeout] {
+        s->post(msg, rid, timeout + kPostGraceS, slot.get());
+    }).detach();
     auto cancelled = [&](const char* reason) {
         json note = {{"jsonrpc", "2.0"},
                      {"method", "notifications/cancelled"},
                      {"params", {{"requestId", rid}, {"reason", reason}}}};
         std::thread([s, note = std::move(note)] {
             try {
-                s->post(note, 0, 10, nullptr);
+                s->post(note, 0, kNotifyTimeoutS, nullptr);
             } catch (const std::exception&) {}
         }).detach();
     };
@@ -625,7 +637,7 @@ json HttpTransport::request(const std::string& method, const json& params, doubl
 void HttpTransport::notify(const std::string& method, const json& params) {
     json msg = {{"jsonrpc", "2.0"}, {"method", method}};
     if (!params.is_null()) msg["params"] = params;
-    impl_->post(msg, 0, 10, nullptr);
+    impl_->post(msg, 0, kNotifyTimeoutS, nullptr);
 }
 
 void HttpTransport::close() {
@@ -700,7 +712,7 @@ bool McpServer::start_locked(Cancel* cancel) {
         }
         t->notify("notifications/initialized");
         json listed = json::array(), cursor;
-        for (int page_no = 0; page_no < 100; ++page_no) {   // pages; a server that never stops paging is cut off
+        for (int page_no = 0; page_no < kListPagesMax; ++page_no) {
             json page;
             try {
                 page = t->request("tools/list", truthy(cursor) ? json{{"cursor", cursor}} : json::object(), timeout,
@@ -723,8 +735,9 @@ bool McpServer::start_locked(Cancel* cancel) {
             status = "ready";
         }
         std::string names;
-        for (size_t i = 0; i < listed.size() && i < 8; ++i) names += (i ? ", " : "") + tool_name(listed[i]);
-        if (listed.size() > 8) names += ", ...";
+        for (size_t i = 0; i < listed.size() && i < kToolNamesShown; ++i)
+            names += (i ? ", " : "") + tool_name(listed[i]);
+        if (listed.size() > kToolNamesShown) names += ", ...";
         say("[lamina] MCP server " + py_repr_str(name) + ": " + std::to_string(listed.size()) + " tool" +
             (listed.size() != 1 ? "s" : "") + (listed.empty() ? "" : " (" + names + ")"));
         return true;
@@ -768,7 +781,7 @@ json McpServer::call(const std::string& tool, const json& arguments, double time
                 was = status;
                 why = error;
             }
-            if (was == "failed" && mono() - last_start_ < 10)
+            if (was == "failed" && mono() - last_start_ < kRestartGuardS)
                 throw McpError("the server is not running (" +
                                (why && !why->empty() ? *why : std::string("it stopped")) + ")");
             say("[lamina] MCP server " + py_repr_str(name) + " had stopped; starting it again");
@@ -899,9 +912,10 @@ McpRoutes McpHub::routes() {
             listed = s->tools;
         }
         for (const auto& t : listed) {
-            std::string n = (clean(s->name) + "__" + clean(tool_name(t))).substr(0, 64);
+            std::string n = (clean(s->name) + "__" + clean(tool_name(t))).substr(0, kToolNameMax);
             for (int k = 2; out.count(n) != 0; ++k)
-                n = n.substr(0, 60) + "_" + std::to_string(k);   // two names that differ only in cleaned characters
+                n = n.substr(0, kToolNameStem) + "_" + std::to_string(k);   // two names that differ only in cleaned
+                                                                            // characters
             out[n] = {s.get(), tool_name(t)};
         }
     }

@@ -47,6 +47,11 @@ inline constexpr int64_t kTurboSteps = 8;
 inline constexpr std::string_view kModelName = "qwen-image-2.1-turbo";
 inline constexpr std::array<std::string_view, 3> kPolicies = {"auto", "keep", "unload"};
 inline constexpr std::string_view kImageFilesPath = "/v1/images/files/";   ///< + a file's name: its URL
+// the "images" section's defaults and a request's bounds
+inline constexpr int64_t kDefaultSide = 1024;   ///< a size of "auto", and a job's
+inline constexpr int64_t kMaxSideDefault = 2048, kMaxNDefault = 4, kKeepFilesDefault = 64;
+inline constexpr double kTimeoutDefaultS = 3600;
+inline constexpr int64_t kPromptCharsMax = 16000, kStepsMax = 100;
 inline constexpr int64_t kSizeStep = 32;   ///< sd.cpp's Qwen-Image-2.1 docs: dimensions divisible by 32
 inline constexpr int64_t kMinSide = 256;
 
@@ -70,7 +75,7 @@ struct ConfigTypeError : std::invalid_argument {
 /// one job: parse_request's fields
 struct Job {
     std::string prompt;
-    int64_t width = 1024, height = 1024, n = 1, steps = kTurboSteps, seed = 0;
+    int64_t width = kDefaultSide, height = kDefaultSide, n = 1, steps = kTurboSteps, seed = 0;
     std::string response_format = "b64_json";
 };
 

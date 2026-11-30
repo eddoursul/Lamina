@@ -36,10 +36,12 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr uint64_t kMiB = 1048576;
-constexpr uint64_t kHeaderMax = 256 * kMiB;       // a GGUF header past this is refused (the largest known: ~20 MB)
-constexpr uint64_t kJsonMax = 1 * kMiB;           // a JSON file read whole
-constexpr uint64_t kSafetensorsMax = 64 * kMiB;   // as artifact/drafter.hpp's safetensors_header reads one
-constexpr double kTimeout = 60.0;                 // the connection and each read
+constexpr uint64_t kHeaderMax = 256 * kMiB;         // a GGUF header past this is refused (the largest known: ~20 MB)
+constexpr uint64_t kJsonMax = 1 * kMiB;             // a JSON file read whole
+constexpr uint64_t kSafetensorsMax = 64 * kMiB;     // as artifact/drafter.hpp's safetensors_header reads one
+constexpr double kTimeout = 60.0;                   // the connection and each read
+constexpr int kRedirectsMax = 10;                   // a GET's redirects followed at most
+constexpr uint64_t kHeaderProbeBytes = 64 * 1024;   // a safetensors header is looked at first after this much
 
 /// %XX for each byte but the URL's unreserved ones (and '/' with `keep_slash`)
 std::string encode(std::string_view s, bool keep_slash) {
@@ -150,7 +152,7 @@ std::string refusal(const HttpReply& r, bool token) {
     std::string said;
     json j;
     if (py_loads(r.body, j) && j.is_object()) said = jstr(j, "error");
-    if (said.size() > 300) said = said.substr(0, 300) + "...";
+    if (said.size() > kDetailChars) said = said.substr(0, kDetailChars) + "...";
     const std::string status = "HTTP " + std::to_string(r.status) + (said.empty() ? "" : ", \"" + said + "\"");
     if (r.status == 401)
         return "refused (" + status + ")" +
@@ -170,7 +172,7 @@ HttpReply get(const std::string& url, const std::string& hub, const std::string&
               size_t max_bytes, const std::function<bool(std::string_view)>& on_data,
               const std::function<void()>& on_hop, std::string* final_url = nullptr) {
     std::string at = url;
-    for (int hop = 0; hop < 10; ++hop) {
+    for (int hop = 0; hop < kRedirectsMax; ++hop) {
         HttpHeaders h = extra;
         h.emplace_back("User-Agent", "lamina");
         if (!token.empty() && !hub.empty() && origin_key(at) == hub) h.emplace_back("Authorization", "Bearer " + token);
@@ -184,7 +186,7 @@ HttpReply get(const std::string& url, const std::string& hub, const std::string&
         if (final_url != nullptr) *final_url = at;
         return r;
     }
-    throw RemoteError(url + ": more than 10 redirects");
+    throw RemoteError(url + ": more than " + std::to_string(kRedirectsMax) + " redirects");
 }
 
 /// the Hub's JSON at `url`; `next` the Link header's rel="next" (a listing's next page), "" where there is none (`url`
@@ -492,7 +494,7 @@ RemoteCopies::Read RemoteCopies::read_one(const RemoteFile& f) {
     std::string buf;
     bool done = false, foreign = false;
     std::string bad;
-    uint64_t next_check = 64 * 1024;
+    uint64_t next_check = kHeaderProbeBytes;
     auto on_data = [&](std::string_view chunk) {
         buf.append(chunk.data(), chunk.size());
         if (kind == Kind::Gguf) {
@@ -542,7 +544,7 @@ RemoteCopies::Read RemoteCopies::read_one(const RemoteFile& f) {
                     buf.clear();   // a redirect's body is not the file's
                     done = foreign = false;
                     bad.clear();
-                    next_check = 64 * 1024;
+                    next_check = kHeaderProbeBytes;
                 });
     } catch (const HttpError& e) {
         out.error = e.what();

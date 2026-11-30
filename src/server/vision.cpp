@@ -56,6 +56,15 @@
 namespace lamina {
 namespace fs = std::filesystem;
 namespace {
+/// the warm-up's picture: a grey square well above any limit (the encoder scales it down: a picture at its limit)
+vision::Rgb warmup_picture() {
+    constexpr int kSide = 2048;
+    constexpr uint8_t kGrey = 128;
+    vision::Rgb grey;
+    grey.w = grey.h = kSide;
+    grey.px.assign((size_t) grey.w * grey.h * 3, kGrey);
+    return grey;
+}
 
 std::string read_file(const fs::path& p) {
     std::ifstream f(p, std::ios::binary);
@@ -489,9 +498,7 @@ void Vision::start() {
         // is taken before the engine sizes its caches from what is left, and the first picture's time is a
         // picture's.  (A square well above any limit; the encoder scales it down.)
         const auto w0 = Clock::now();
-        vision::Rgb grey;
-        grey.w = grey.h = 2048;
-        grey.px.assign((size_t) grey.w * grey.h * 3, 128);
+        const vision::Rgb grey = warmup_picture();
         vision::Rows rows;
         if (!loaded->encoder->encode(grey, rows, err))
             throw std::runtime_error("the vision encoder did not start: a picture at its limit failed (" + err + ")");
@@ -610,9 +617,7 @@ void Vision::warm_up() {
         return;
     }
     if (loaded_ == nullptr) return;   // (the CPU: nothing to warm)
-    vision::Rgb grey;
-    grey.w = grey.h = 2048;
-    grey.px.assign((size_t) grey.w * grey.h * 3, 128);
+    const vision::Rgb grey = warmup_picture();
     vision::Rows rows;
     if (!enc->encode(grey, rows, err))
         std::fprintf(stderr, LAMINA_VISION_LOG "the image encoder's warm-up picture failed (%s)\n", err.c_str());
@@ -710,7 +715,7 @@ std::string Vision::download(const std::string& url) {
     const std::string too_big = "the image URL's file is over " + std::to_string(kImageBytesMax >> 20) + " MiB";
     HttpReply r;
     try {
-        r = http_request("GET", url, {{"User-Agent", "lamina"}}, "", 60, kImageBytesMax);
+        r = http_request("GET", url, {{"User-Agent", "lamina"}}, "", kImageFetchTimeoutS, kImageBytesMax);
     } catch (const HttpError& e) {
         if (std::string(e.what()).find("larger than") != std::string::npos) throw std::invalid_argument(too_big);
         throw std::invalid_argument(std::string("the image URL could not be read: ") + e.what());

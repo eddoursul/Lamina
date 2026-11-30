@@ -61,6 +61,8 @@
 using namespace lamina;
 
 namespace {
+constexpr auto kConsoleCloseWait = std::chrono::milliseconds(4500);   // the system ends the process soon after
+constexpr double kCancelledDrainS = 5;   // a drain's cancelled requests (or a stop's at once) ending
 
 // a config or a command line that asks for replicas (an engine on each group of the cards) is refused
 constexpr const char* kOneEngine = "replicas are no longer supported, a server runs one engine";
@@ -86,7 +88,9 @@ BOOL WINAPI on_console(DWORD event) {
             request_stop(event == CTRL_CLOSE_EVENT    ? "console-close"
                          : event == CTRL_LOGOFF_EVENT ? "logoff"
                                                       : "shutdown");
-            for (int i = 0; i < 45 && !g_finished; ++i) Sleep(100);
+            for (const auto until = std::chrono::steady_clock::now() + kConsoleCloseWait;
+                 !g_finished && std::chrono::steady_clock::now() < until;)
+                Sleep(100);
             return TRUE;
         default: return FALSE;
     }
@@ -1334,14 +1338,14 @@ int run(int argc, char** argv) {
         if (pending) {
             const int64_t cancelled = svc.cancel_owned_requests();
             say("[lamina] drain deadline expired; cancelling " + std::to_string(cancelled) + " owned request(s) ...");
-            svc.wait_for_drain(5);
+            svc.wait_for_drain(kCancelledDrainS);
             drained = false;
         }
     } else {   // no time given to finish: the running and the queued requests stop now (a console close allows 4.5 s)
         svc.begin_drain();
         if (const int64_t n = svc.cancel_owned_requests())
             say("[lamina] stopping " + std::to_string(n) + " request(s) ...");
-        svc.wait_for_drain(5);
+        svc.wait_for_drain(kCancelledDrainS);
     }
     stop_all();
     if (!ready_path.empty()) {   // only this instance's own record

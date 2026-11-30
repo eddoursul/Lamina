@@ -29,6 +29,7 @@ namespace lamina {
 
 /// an image URL or file is read up to this much (the web app attaches pictures of up to 20 MB)
 inline constexpr size_t kImageBytesMax = 32u << 20;
+inline constexpr int kImageFetchTimeoutS = 60;   ///< an image URL's download
 /// the pixels a picture the server decodes may have: Pillow's limit (twice Image.MAX_IMAGE_PIXELS), where it
 /// refuses a decompression bomb
 inline constexpr uint64_t kImagePixelsMax = 178956970;

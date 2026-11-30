@@ -379,7 +379,8 @@ json budget_effort(const json& tokens) {
     } else {
         return json::object();
     }
-    return {{"reasoning_effort", n < 2048 ? "low" : n < 8192 ? "medium" : "xhigh"}};
+    constexpr int64_t kLowBelow = 2048, kMediumBelow = 8192;   // a budget's tokens: the effort it reads as
+    return {{"reasoning_effort", n < kLowBelow ? "low" : n < kMediumBelow ? "medium" : "xhigh"}};
 }
 
 // ---- literal tags

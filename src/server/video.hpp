@@ -20,6 +20,7 @@ namespace lamina {
 
 /// a data: or http(s) URL's video is read up to this much (a local file is read by ffmpeg where it is)
 inline constexpr size_t kVideoBytesMax = (size_t) 1 << 30;
+inline constexpr int kVideoFetchTimeoutS = 600;   ///< a video URL's download
 
 /// ffmpeg and ffprobe, or why there are none
 struct FfmpegTools {

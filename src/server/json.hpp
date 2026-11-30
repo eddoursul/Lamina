@@ -63,6 +63,7 @@ std::string_view strip(std::string_view s);
 std::string_view lstrip_chars(std::string_view s, std::string_view chars);
 std::string_view rstrip_chars(std::string_view s, std::string_view chars);
 std::string_view strip_chars(std::string_view s, std::string_view chars);
+inline constexpr size_t kDetailChars = 300;   ///< a remote's error text quoted in a message, cut here
 bool starts_with(std::string_view s, std::string_view p);
 /// s.removeprefix(p) where s starts with p, else nothing
 std::optional<std::string_view> after_prefix(std::string_view s, std::string_view p);

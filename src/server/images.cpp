@@ -477,7 +477,7 @@ template <class F> OnExit(F) -> OnExit<F>;
 
 // ================================================================================================= the request
 std::pair<int64_t, int64_t> parse_size(const json& value, int64_t max_side) {
-    if (value.is_null() || is_str(value, "auto")) return {1024, 1024};
+    if (value.is_null() || is_str(value, "auto")) return {kDefaultSide, kDefaultSide};
     if (!value.is_string()) throw ImageRequestError("size: a string WIDTHxHEIGHT, e.g. \"1024x1024\"");
     // re.fullmatch(r"\s*(\d{2,5})\s*[xX×]\s*(\d{2,5})\s*")
     const std::string& s = value.get_ref<const std::string&>();
@@ -545,17 +545,19 @@ Job parse_request(const json& req, const json& cfg) {
         throw ImageRequestError("prompt: a non-empty string");
     Job job;
     job.prompt = prompt.get<std::string>();
-    if (utf8_len(job.prompt) > 16000) throw ImageRequestError("prompt: at most 16000 characters");
+    if ((int64_t) utf8_len(job.prompt) > kPromptCharsMax)
+        throw ImageRequestError("prompt: at most " + std::to_string(kPromptCharsMax) + " characters");
     if (has_nul(job.prompt)) throw ImageRequestError("prompt: no NUL characters");
     const json fmt = or_else(jget(req, "response_format"), "b64_json");
     if (!is_str(fmt, "b64_json") && !is_str(fmt, "url")) throw ImageRequestError("response_format: b64_json or url");
     const json& out_fmt = jget(req, "output_format");
     if (!out_fmt.is_null() && !is_str(out_fmt, "png")) throw ImageRequestError("output_format: only png");
-    std::tie(job.width, job.height) = parse_size(jget(req, "size"), py_int(or_else(jget(cfg, "max_side"), 2048)));
-    const int64_t max_n = py_int(or_else(jget(cfg, "max_n"), 4));
+    std::tie(job.width, job.height) =
+        parse_size(jget(req, "size"), py_int(or_else(jget(cfg, "max_side"), kMaxSideDefault)));
+    const int64_t max_n = py_int(or_else(jget(cfg, "max_n"), kMaxNDefault));
     job.n = *int_field(req, "n", 1, max_n, 1);
     const int64_t steps = py_int(or_else(jget(cfg, "steps"), kTurboSteps));
-    job.steps = *int_field(req, "steps", 1, 100, steps);
+    job.steps = *int_field(req, "steps", 1, kStepsMax, steps);
     const auto seed = int_field(req, "seed", 0, int64_t(1) << 62, std::nullopt);
     job.seed = seed ? *seed : (int64_t) (std::random_device{}() & 0x7FFFFFFFu);   // SystemRandom().randrange(0, 2**31)
     job.response_format = fmt.get<std::string>();
@@ -684,7 +686,7 @@ ImageGen::ImageGen(const json& cfg_, std::string log_) : cfg(cfg_), log(std::mov
     dir =
         truthy(out) ? u8_path(path_str(out.get<std::string>())) : make_temp_dir(u8_path(temp_dir()), "lamina-images-");
     fs::create_directories(dir);
-    keep_files = py_int(or_else(jget(cfg, "keep_files"), 64));
+    keep_files = py_int(or_else(jget(cfg, "keep_files"), kKeepFilesDefault));
 }
 
 std::vector<std::string> ImageGen::missing() const {
@@ -748,7 +750,7 @@ std::pair<std::vector<std::string>, json> ImageGen::run(const Job& job, Cancel* 
         progress_.reset();
     }};
     const std::vector<std::string> cmd = sd_cli_args(cfg, job, u8_str(work / "img_%d.png"));
-    const double timeout = py_float(or_else(jget(cfg, "timeout_s"), 3600));
+    const double timeout = py_float(or_else(jget(cfg, "timeout_s"), kTimeoutDefaultS));
     const auto t0 = Clock::now();
     {
         std::lock_guard<std::mutex> lk(state_mu_);

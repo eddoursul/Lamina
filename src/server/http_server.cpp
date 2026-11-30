@@ -31,6 +31,13 @@
 
 namespace lamina {
 namespace {
+constexpr double kUnloadWaitMaxS = 3600;                // ?wait= of /unload and /v1/unload, at most
+constexpr int kIoTimeoutS = 60;                         // a connection's read and write timeouts
+constexpr const char* kCorsMaxAge = "600";              // a CORS preflight's answer is cached this long (s)
+constexpr const char* kAssetMaxAge = "max-age=86400";   // the web app's fonts and the generated images, a day
+const std::string kImageMaxAge = std::string("private, ") + kAssetMaxAge;   // (an image's URL is its access)
+constexpr double kCodexBeatS = 15;       // a Responses stream's in_progress while a prompt is read
+constexpr double kMcpStartWaitS = 10;    // the MCP servers still starting, waited for once
 constexpr int kImageSlotsPollMs = 250;   // an image job's wait for the batch slots' requests to finish
 
 constexpr size_t kChunkedBodyMax = 256u << 20;   // a million-token conversation with room to spare
@@ -96,7 +103,7 @@ double unload_wait(const std::optional<std::string>& value, double dflt) {
     if (v.empty() || v == "0" || v == "false" || v == "no" || v == "off") return 0.0;
     if (v == "1" || v == "true" || v == "yes" || v == "on") return dflt;
     try {
-        return std::min(3600.0, std::max(0.0, std::stod(v)));
+        return std::min(kUnloadWaitMaxS, std::max(0.0, std::stod(v)));
     } catch (const std::exception&) {
         return dflt;
     }
@@ -242,7 +249,7 @@ public:
         res.set_header("Access-Control-Allow-Headers",
                        asked.empty() ? "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta"
                                      : asked);
-        res.set_header("Access-Control-Max-Age", "600");
+        res.set_header("Access-Control-Max-Age", kCorsMaxAge);
     }
 
     void reply(int code, const json& obj, const json& headers = json::object(),
@@ -473,8 +480,8 @@ void do_options(Service& svc, HttpServer& server, const httplib::Request& req, h
 HttpServer::HttpServer(Service& svc) : svc_(svc), http_(std::make_unique<httplib::Server>()) {
     auto& h = *http_;
     h.set_payload_max_length(body_limit());
-    h.set_read_timeout(60, 0);
-    h.set_write_timeout(60, 0);
+    h.set_read_timeout(kIoTimeoutS, 0);
+    h.set_write_timeout(kIoTimeoutS, 0);
     // on Windows SO_REUSEADDR lets a second server bind a port that is already serving (requests then land on either);
     // without it a forgotten second start fails loudly
     h.set_socket_options([](socket_t sock) {
@@ -733,7 +740,7 @@ void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httpl
             x.reply(404, {{"error", {{"message", "not found"}}}});
             return;
         }
-        serve_asset(x, "fonts/" + name, "font/woff2", "max-age=86400");
+        serve_asset(x, "fonts/" + name, "font/woff2", kAssetMaxAge);
         return;
     }
     if (const auto file = after_prefix(path, "/web/")) {   // the web app's own files: same origin, no CDN
@@ -837,7 +844,7 @@ void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httpl
             x.reply(404, {{"error", {{"message", "not found (the server keeps the newest images only)"}}}});
             return;
         }
-        x.raw(200, std::move(body), "image/png", "private, max-age=86400");
+        x.raw(200, std::move(body), "image/png", kImageMaxAge.c_str());
     } else if (path == "/status") {
         get_status(x);
     } else if (path == "/v1/models" || path == "/models") {
@@ -1182,7 +1189,7 @@ void post_openai(std::shared_ptr<Exchange> xp, json req) {
     json extra = json::array();
     if (use_mcp) {
         if (!x.own_page("MCP tools can be used")) return;   // tools run with the user's rights on this PC
-        svc.mcp->wait(10);                                  // servers still starting (only right after start)
+        svc.mcp->wait(kMcpStartWaitS);                      // servers still starting (only right after start)
         extra = svc.mcp->template_tools(own);               // the request's own tools win a name clash
         use_mcp = !extra.empty();
         json all = tools.is_array() ? tools : json::array();
@@ -1631,8 +1638,8 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
                 bool ok;
                 if (e == nullptr) {
                     // Codex's idle timeout counts events, not SSE comments: while a long prompt is read, a
-                    // response.in_progress every 15 s tells it the server is still working
-                    if (mono_s() - last >= 15) {
+                    // response.in_progress every kCodexBeatS tells it the server is still working
+                    if (mono_s() - last >= kCodexBeatS) {
                         ok = send(asm_->in_progress());
                         last = mono_s();
                     } else {

@@ -266,7 +266,7 @@ Reply stream_chat(const Target& t, const json& body, double timeout_s, const std
             }
             json j;
             if (!py_loads(d, j) || !j.is_object()) return;
-            if (truthy(jget(j, "error"))) r.err = py_str(j["error"]).substr(0, 300);
+            if (truthy(jget(j, "error"))) r.err = py_str(j["error"]).substr(0, kDetailChars);
             const json& choices = jget(j, "choices");
             if (choices.is_array())
                 for (const json& ch : choices) {
