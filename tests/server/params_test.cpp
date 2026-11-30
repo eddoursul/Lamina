@@ -249,6 +249,34 @@ int main() {
     const std::string kept = "last " + std::to_string(lamina::kApiMonitorKeep) + " requests";
     CHECK(says(flag_help("--api-monitor"), kept) && says(view_help("api_monitor"), kept));
 
+    // the Settings view's keys (runconfig::kEditable) are the command line's options, of a kind that agrees; an
+    // engine option ("arg") is one the engine takes; the help says the defaults the code holds
+    for (const auto& e : lamina::runconfig::kEditable) {
+        if (e.kind == "arg") {
+            const auto& eo = lamina::program::engine_options();
+            CHECK(std::any_of(eo.begin(), eo.end(), [&](const auto& o) { return e.rule == o.flag; }) ||
+                  lamina::program::deprecated_option(std::string(e.rule).c_str()) != nullptr);
+            continue;
+        }
+        const auto p = std::find_if(lamina::kParams.begin(), lamina::kParams.end(),
+                                    [&](const lamina::Param& x) { return x.key == e.key; });
+        CHECK(p != lamina::kParams.end());
+        if (p == lamina::kParams.end()) continue;
+        using K = lamina::ParamKind;
+        const lamina::SamplingRule* rule = e.kind == "sampling" ? lamina::sampling_rule(e.key.substr(9)) : nullptr;
+        const bool agrees = e.kind == "bool"       ? p->kind == K::Bool
+                            : e.kind == "int>=0"   ? p->kind == K::Int
+                            : e.kind == "num>=0"   ? p->kind == K::Num
+                            : e.kind == "enum"     ? p->kind == K::Str
+                            : e.kind == "names"    ? p->kind == K::List
+                            : e.kind == "sampling" ? rule != nullptr && p->kind == (rule->integer ? K::Int : K::Num)
+                                                   : false;
+        if (!agrees) std::fprintf(stderr, "FAIL the Settings view's %s and its option\n", std::string(e.key).c_str());
+        CHECK(agrees);
+        if (e.key == "engine_silence_s")
+            CHECK(e.help.find("default " + std::to_string((int) lamina::kEngineSilenceDefaultS) + " s") !=
+                  std::string_view::npos);
+    }
     if (fails == 0) std::printf("params_test: ok (%zu options)\n", keys.size());
     return fails == 0 ? 0 : 1;
 }
