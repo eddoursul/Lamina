@@ -4630,7 +4630,8 @@ struct Serve {
     }
 };
 
-int run_engine(int argc, char** argv, bool check_only) {
+/// The engine's command line (run_engine's parse: lamina-engine's flag names where they mean the same thing)
+struct Args {
     std::string model, tokens, force, dump_full, emb_file;
     bool vision = false;
     int64_t max_ctx = 8192;
@@ -4643,7 +4644,6 @@ int run_engine(int argc, char** argv, bool check_only) {
     int prefill = 4096, prefill_min = 24, prefill_pass = 16384;
     double arena_pin = 72;
     lamina::core::CacheOptions copt;   // the conversation cache's flags (the other paths')
-    copt.every = 8192;                 // (this path's read: a checkpoint at each multiple of 8,192 cells)
     bool kv_grow = true;
     bool file_cache = true;   // the model file read through the OS file cache (--no-file-cache: past it)
     bool arena_place = false;
@@ -4658,6 +4658,12 @@ int run_engine(int argc, char** argv, bool check_only) {
     bool adapt = true;
     bool tier_doorbell = false;
     std::vector<int> tier_devs;
+};
+
+/// The command line into `o`, DFly's file read now (its config and the shard's header): 0, else the exit code
+/// with the reason on stderr
+int parse_args(int argc, char** argv, Args& o) {
+    o.copt.every = 8192;   // (this path's read: a checkpoint at each multiple of 8,192 cells)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* {
@@ -4667,9 +4673,9 @@ int run_engine(int argc, char** argv, bool check_only) {
             }
             return argv[++i];
         };
-        if (a == "--native" || a == "--model") model = next();
-        else if (a == "--max-context") max_ctx = std::atoll(next());
-        else if (a == "--tokens") tokens = next();
+        if (a == "--native" || a == "--model") o.model = next();
+        else if (a == "--max-context") o.max_ctx = std::atoll(next());
+        else if (a == "--tokens") o.tokens = next();
         else if (a == "--tokens-file") {
             const char* f = next();
             FILE* fp = std::fopen(f, "rb");
@@ -4679,81 +4685,81 @@ int run_engine(int argc, char** argv, bool check_only) {
             }
             char buf[1 << 16];
             size_t n;
-            tokens.clear();   // (the last of --tokens and --tokens-file is the prompt)
-            while ((n = std::fread(buf, 1, sizeof buf, fp)) > 0) tokens.append(buf, n);
+            o.tokens.clear();   // (the last of --tokens and --tokens-file is the prompt)
+            while ((n = std::fread(buf, 1, sizeof buf, fp)) > 0) o.tokens.append(buf, n);
             std::fclose(fp);
-        } else if (a == "--n") n_gen = std::atoi(next());
-        else if (a == "--force") force = next();
-        else if (a == "--dump-full-logits") dump_full = next();
-        else if (a == "--cpu-threads" || a == "--pool-workers") threads = std::atoi(next());
-        else if (a == "--serve") serve = true;
-        else if (a == "--expert-vram") expert_vram = std::atof(next());
-        else if (a == "--expert-profile") profile = next();
-        else if (a == "--expert-profile-save") profile_save = next();
-        else if (a == "--expert-profile-save-every") save_every = std::atof(next());
-        else if (a == "--no-graph") graphs = false;
-        else if (a == "--prefill") prefill = std::atoi(next());   // rows a prompt chunk (0: the decode's forwards)
+        } else if (a == "--n") o.n_gen = std::atoi(next());
+        else if (a == "--force") o.force = next();
+        else if (a == "--dump-full-logits") o.dump_full = next();
+        else if (a == "--cpu-threads" || a == "--pool-workers") o.threads = std::atoi(next());
+        else if (a == "--serve") o.serve = true;
+        else if (a == "--expert-vram") o.expert_vram = std::atof(next());
+        else if (a == "--expert-profile") o.profile = next();
+        else if (a == "--expert-profile-save") o.profile_save = next();
+        else if (a == "--expert-profile-save-every") o.save_every = std::atof(next());
+        else if (a == "--no-graph") o.graphs = false;
+        else if (a == "--prefill") o.prefill = std::atoi(next());   // rows a prompt chunk (0: the decode's forwards)
         else if (a == "--prefill-min")
-            prefill_min = std::atoi(next());                                // a shorter prompt part:
-                                                                            // the decode's forwards
-        else if (a == "--prefill-pass") prefill_pass = std::atoi(next());   // rows of a long part's chunks (0: none)
-        else if (a == "--arena-pin") arena_pin = std::atof(next());         // GiB of the arena in pinned memory at most
-        else if (a == "--park-mib") copt.park_mib = std::max<int64_t>(0, std::atoll(next()));   // (its older name)
-        else if (copt.parse(a, [&] { return std::string(next()); }, false)) {
-        } else if (a == "--no-kv-grow") kv_grow = false;
-        else if (a == "--file-cache") file_cache = true;
+            o.prefill_min = std::atoi(next());                                // a shorter prompt part:
+                                                                              // the decode's forwards
+        else if (a == "--prefill-pass") o.prefill_pass = std::atoi(next());   // rows of a long part's chunks (0: none)
+        else if (a == "--arena-pin") o.arena_pin = std::atof(next());   // GiB of the arena in pinned memory at most
+        else if (a == "--park-mib") o.copt.park_mib = std::max<int64_t>(0, std::atoll(next()));   // (its older name)
+        else if (o.copt.parse(a, [&] { return std::string(next()); }, false)) {
+        } else if (a == "--no-kv-grow") o.kv_grow = false;
+        else if (a == "--file-cache") o.file_cache = true;
         else if (a == "--arena-place")
-            arena_place = true;   // the pinned places timed, the CPU's experts in the fast ones
-        else if (a == "--no-arena-place") arena_place = false;
-        else if (a == "--no-file-cache") file_cache = false;
-        else if (a == "--kv") kv = next();           // the sparse layers' K / V: fp16 or q8_0
-        else if (a == "--no-mtp") use_mtp = false;   // the MTP block not loaded (no drafts)
+            o.arena_place = true;   // the pinned places timed, the CPU's experts in the fast ones
+        else if (a == "--no-arena-place") o.arena_place = false;
+        else if (a == "--no-file-cache") o.file_cache = false;
+        else if (a == "--kv") o.kv = next();           // the sparse layers' K / V: fp16 or q8_0
+        else if (a == "--no-mtp") o.use_mtp = false;   // the MTP block not loaded (no drafts)
         else if (a == "--drafter" || a == "--dfly" || a == "--mtp" || a == "--dspark") {
             // DFly2's drafts (the checkpoint's last shard) in place of the MTP block; --mtp N, a number, is the earlier
             // releases' --drafts-per-step, taken with a warning so their configs still start
             const std::string v = next();
             if (!lamina::is_drafter_flag(a, v)) {
-                drafts = std::max(0, std::min(kMaxT - 1, std::atoi(v.c_str())));
+                o.drafts = std::max(0, std::min(kMaxT - 1, std::atoi(v.c_str())));
                 std::fprintf(stderr,
                              "lamina: --mtp %s is --drafts-per-step %s on this path (--drafter names a drafter "
                              "file)\n",
                              v.c_str(), v.c_str());
             } else {
-                dfly_flag = a;
-                dfly_path = v;
+                o.dfly_flag = a;
+                o.dfly_path = v;
             }
-        } else if (a == "--drafts-per-step") drafts = std::max(0, std::min(kMaxT - 1, std::atoi(next())));
-        else if (a == "--spec-min-p") spec_min_p = (float) std::atof(next());
-        else if (a == "--spec-lookup") lookup = std::max(0, std::atoi(next()));   // prompt lookup's match (0: none)
+        } else if (a == "--drafts-per-step") o.drafts = std::max(0, std::min(kMaxT - 1, std::atoi(next())));
+        else if (a == "--spec-min-p") o.spec_min_p = (float) std::atof(next());
+        else if (a == "--spec-lookup") o.lookup = std::max(0, std::atoi(next()));   // prompt lookup's match (0: none)
         else if (a == "--warm-ms")
-            warm_ms = std::max(0, std::atoi(next()));   // a request after a pause: the cards kept running
+            o.warm_ms = std::max(0, std::atoi(next()));   // a request after a pause: the cards kept running
         else if (a == "--prefill-lend")
-            prefill_lend = std::max(0, std::atoi(next()));   // the prompt buffers lent after N tokens
+            o.prefill_lend = std::max(0, std::atoi(next()));   // the prompt buffers lent after N tokens
         else if (a == "--adapt-every")
-            adapt = std::atoi(next()) != 0;                      // 0: the start's placement stays (Engine::adapt)
-        else if (a == "--tier-doorbell") tier_doorbell = true;   // the tiers' shares queued behind doorbells
-        else if (a == "--kv-grow") kv_grow = true;
-        else if (a == "--vision") vision = true;    // pictures: GENI requests, --emb (the rows lamina-vision's)
-        else if (a == "--emb") emb_file = next();   // generate mode: --tokens' pictures, a lamina-vision file
-        else if (a == "--tier-gpus") {              // the expert tiers' GPUs (CUDA ordinals, the family switch's)
-            for (const int32_t d : lamina::program::parse_ids(next())) tier_devs.push_back((int) d);
+            o.adapt = std::atoi(next()) != 0;                      // 0: the start's placement stays (Engine::adapt)
+        else if (a == "--tier-doorbell") o.tier_doorbell = true;   // the tiers' shares queued behind doorbells
+        else if (a == "--kv-grow") o.kv_grow = true;
+        else if (a == "--vision") o.vision = true;    // pictures: GENI requests, --emb (the rows lamina-vision's)
+        else if (a == "--emb") o.emb_file = next();   // generate mode: --tokens' pictures, a lamina-vision file
+        else if (a == "--tier-gpus") {                // the expert tiers' GPUs (CUDA ordinals, the family switch's)
+            for (const int32_t d : lamina::program::parse_ids(next())) o.tier_devs.push_back((int) d);
         } else {
             std::fprintf(stderr, "lamina: Hy4-flash's path does not take %s\n", a.c_str());
             return 2;
         }
     }
-    if (model.empty()) {
+    if (o.model.empty()) {
         std::fprintf(stderr, "lamina: --native MODEL is required\n");
         return 2;
     }
-    if (kv != "fp16" && kv != "q8_0") {
+    if (o.kv != "fp16" && o.kv != "q8_0") {
         std::fprintf(stderr, "lamina: --kv takes fp16 or q8_0 on this path\n");
         return 2;
     }
     std::string err;
-    if (!dfly_path.empty()) {   // DFly's file read now: its config and the shard's header
+    if (!o.dfly_path.empty()) {   // DFly's file read now: its config and the shard's header
         if (const std::string e = lamina::drafter_mismatch(
-                dfly_flag, dfly_path, lamina::DrafterKind::DFly2, "Hy4-flash",
+                o.dfly_flag, o.dfly_path, lamina::DrafterKind::DFly2, "Hy4-flash",
                 "DFly2, the tencent/Hy4-flash checkpoint's last shard with its config.json beside it (the model file's "
                 "MTP block without one)");
             !e.empty()) {
@@ -4762,80 +4768,64 @@ int run_engine(int argc, char** argv, bool check_only) {
         }
         lamina::hy4::DFlyConfig c;
         lamina::SafeTensors st;
-        if (!lamina::hy4::read_dfly_config(std::filesystem::path(dfly_path).parent_path().string(), c, err) ||
-            !st.open(dfly_path, err)) {
+        if (!lamina::hy4::read_dfly_config(std::filesystem::path(o.dfly_path).parent_path().string(), c, err) ||
+            !st.open(o.dfly_path, err)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 2;
         }
     }
-    if (check_only) return 0;
-    Model m;
-    if (!load(model, m, 8, arena_pin, use_mtp && dfly_path.empty(), file_cache, {profile_save, profile}, serve, err) ||
-        (!dfly_path.empty() && !load_dfly(dfly_path, m, err))) {
-        std::fprintf(stderr, "lamina: %s\n", err.c_str());
-        return 1;
-    }
-    Engine E;
-    E.profile_path = profile;
-    E.save_path = profile_save;
-    E.save_every_min = save_every;
-    E.use_graphs = graphs && E.trace < 3;
-    E.elastic = kv_grow;
-    E.kv_q8 = kv == "q8_0";
-    E.drafts_on = (m.has_mtp || m.dfly.on) && drafts > 0;
-    E.spec_min_p = spec_min_p;
-    E.lookup_min = lookup;
-    E.warm_ms = warm_ms;
-    E.lend_after = prefill_lend;
-    E.adapt = adapt;
-    if (!adapt) E.move_at_start = E.move_budget = 0;
-    E.tier_doorbell = tier_doorbell;
-    if (lookup > 0)
-        E.sfx = std::make_unique<lamina::spec::SuffixDrafter>(lookup, 32, (size_t) std::max<int64_t>(4096, max_ctx));
-    E.vision = vision || !emb_file.empty();
+    return 0;
+}
+
+/// The engine's settings from the command line, then its buffers and caches (Engine::init): 0, else the exit
+/// code with the reason on stderr
+int configure(Engine& E, Model& m, const Args& o) {
+    E.profile_path = o.profile;
+    E.save_path = o.profile_save;
+    E.save_every_min = o.save_every;
+    E.use_graphs = o.graphs && E.trace < 3;
+    E.elastic = o.kv_grow;
+    E.kv_q8 = o.kv == "q8_0";
+    E.drafts_on = (m.has_mtp || m.dfly.on) && o.drafts > 0;
+    E.spec_min_p = o.spec_min_p;
+    E.lookup_min = o.lookup;
+    E.warm_ms = o.warm_ms;
+    E.lend_after = o.prefill_lend;
+    E.adapt = o.adapt;
+    if (!o.adapt) E.move_at_start = E.move_budget = 0;
+    E.tier_doorbell = o.tier_doorbell;
+    if (o.lookup > 0)
+        E.sfx =
+            std::make_unique<lamina::spec::SuffixDrafter>(o.lookup, 32, (size_t) std::max<int64_t>(4096, o.max_ctx));
+    E.vision = o.vision || !o.emb_file.empty();
     if (E.vision && m.image_pad < 0) {
         std::fprintf(stderr,
                      "lamina: the model's vocabulary has no image pad token, so --vision has no cells to fill\n");
         return 2;
     }
-    E.init(m, max_ctx, threads);
-    E.snap_every = copt.every;
-    Prompt P(E);   // its buffers before the slots take the GPUs' free memory
-    // the MTP block kept up catches up over a chunk's rows at once: no passes past --prefill's
-    const bool mtp_kept = E.drafts_on && m.has_mtp;
-    if (prefill > 0 && P.init(prefill, tier_devs, mtp_kept ? 0 : prefill_pass)) {
-        E.prompt = &P;
-        E.chunk_cap = P.cap;
-        E.pass_cap = P.pass;
-        E.chunk_min = std::max(1, prefill_min);
-    }
-    E.place_slots(expert_vram, tier_devs);
-    E.warm_streams();
-    if (arena_place) {
-        const char* dry = std::getenv("LAMINA_ARENA_PLACE_DRY");
-        E.place_arena(dry != nullptr && std::atoi(dry) != 0);
-    }
-    if (serve) {
-        Serve sv(E, m.eos, drafts, copt);
-        const int rc = sv.run();
-        E.save_profile(true);
-        return rc;
-    }
-    if (tokens.empty()) {
+    E.init(m, o.max_ctx, o.threads);
+    E.snap_every = o.copt.every;
+    return 0;
+}
+
+/// Generate mode: --tokens (with --emb's pictures) read, --n tokens greedy (--force's ids fed in their place),
+/// the full logits (--dump-full-logits) and the run's numbers
+int generate(Engine& E, const Model& m, Args& o) {
+    if (o.tokens.empty()) {
         std::fprintf(stderr, "lamina: --tokens is required\n");
         return 2;
     }
     std::vector<int32_t> prompt, forced;
     if (const std::string e =
-            lamina::program::gen_inputs(tokens, force, m.g.n_vocab, E.ctx - kMaxT, prompt, forced, n_gen);
+            lamina::program::gen_inputs(o.tokens, o.force, m.g.n_vocab, E.ctx - kMaxT, prompt, forced, o.n_gen);
         !e.empty()) {
         std::fprintf(stderr, "lamina: %s\n", e.c_str());
         return 2;
     }
     ImgReq ir;
-    if (!emb_file.empty()) {
+    if (!o.emb_file.empty()) {
         if (const std::string ve =
-                lamina::program::image_cells(emb_file, prompt, {m.image_pad, m.video_pad}, m.g.n_embd, {}, ir);
+                lamina::program::image_cells(o.emb_file, prompt, {m.image_pad, m.video_pad}, m.g.n_embd, {}, ir);
             !ve.empty()) {
             std::fprintf(stderr, "lamina: --emb: %s\n", ve.c_str());
             return 2;
@@ -4843,7 +4833,7 @@ int run_engine(int argc, char** argv, bool check_only) {
         E.img = &ir;
         E.mrope_set(&ir);
     }
-    FILE* ff = dump_full.empty() ? nullptr : std::fopen(dump_full.c_str(), "wb");
+    FILE* ff = o.dump_full.empty() ? nullptr : std::fopen(o.dump_full.c_str(), "wb");
     const auto t0 = Clock::now();
     E.dump_route(2, 0, 0, nullptr);
     const int last = E.feed(prompt.data(), (int64_t) prompt.size(), nullptr);
@@ -4874,9 +4864,9 @@ int run_engine(int argc, char** argv, bool check_only) {
             }
             gen.push_back(x);
             if (ff) std::fwrite(lg.data(), 4, lg.size(), ff);
-            if ((int) gen.size() >= n_gen) break;
+            if ((int) gen.size() >= o.n_gen) break;
             rows.push_back(x);
-            const int n = std::min(drafts, n_gen - (int) gen.size());
+            const int n = std::min(o.drafts, o.n_gen - (int) gen.size());
             const size_t before = gen.size();
             const Engine::Window w = E.drafted(rows, n, greedy, nullptr, 0, [&](int32_t t, int k) {
                 gen.push_back(t);
@@ -4884,23 +4874,23 @@ int run_engine(int argc, char** argv, bool check_only) {
                     E.host_logits(k, lg);
                     std::fwrite(lg.data(), 4, lg.size(), ff);
                 }
-                return (int) gen.size() < n_gen;
+                return (int) gen.size() < o.n_gen;
             });
             ++windows;
             offered += (int64_t) w.drafts.size();
             kept += w.kept;
-            if ((int) gen.size() >= n_gen) break;
+            if ((int) gen.size() >= o.n_gen) break;
             x = w.next;
             if (ff) E.host_logits(w.kept, lg);   // (the row x came from)
             if (gen.size() / 128 != before / 128) E.plan_moves(E.move_budget, true);
             E.maybe_lend((int64_t) gen.size());
         }
     } else {
-        for (int i = 0; i < n_gen; ++i) {
+        for (int i = 0; i < o.n_gen; ++i) {
             const int a = argmax_row(lg);
             gen.push_back(a);
             if (ff) std::fwrite(lg.data(), 4, lg.size(), ff);
-            if (i + 1 == n_gen) break;
+            if (i + 1 == o.n_gen) break;
             const int32_t nx = i < (int) forced.size() ? forced[(size_t) i] : a;
             E.step_moves();
             E.forward(&nx, 1);
@@ -4930,6 +4920,44 @@ int run_engine(int argc, char** argv, bool check_only) {
                      offered ? 100.0 * (double) kept / (double) offered : 0.0, (double) gen.size() / (double) windows);
     E.save_profile(true);
     return 0;
+}
+
+int run_engine(int argc, char** argv, bool check_only) {
+    Args o;
+    if (const int rc = parse_args(argc, argv, o); rc != 0) return rc;
+    if (check_only) return 0;
+    std::string err;
+    Model m;
+    if (!load(o.model, m, 8, o.arena_pin, o.use_mtp && o.dfly_path.empty(), o.file_cache, {o.profile_save, o.profile},
+              o.serve, err) ||
+        (!o.dfly_path.empty() && !load_dfly(o.dfly_path, m, err))) {
+        std::fprintf(stderr, "lamina: %s\n", err.c_str());
+        return 1;
+    }
+    Engine E;
+    if (const int rc = configure(E, m, o); rc != 0) return rc;
+    Prompt P(E);   // its buffers before the slots take the GPUs' free memory
+    // the MTP block kept up catches up over a chunk's rows at once: no passes past --prefill's
+    const bool mtp_kept = E.drafts_on && m.has_mtp;
+    if (o.prefill > 0 && P.init(o.prefill, o.tier_devs, mtp_kept ? 0 : o.prefill_pass)) {
+        E.prompt = &P;
+        E.chunk_cap = P.cap;
+        E.pass_cap = P.pass;
+        E.chunk_min = std::max(1, o.prefill_min);
+    }
+    E.place_slots(o.expert_vram, o.tier_devs);
+    E.warm_streams();
+    if (o.arena_place) {
+        const char* dry = std::getenv("LAMINA_ARENA_PLACE_DRY");
+        E.place_arena(dry != nullptr && std::atoi(dry) != 0);
+    }
+    if (o.serve) {
+        Serve sv(E, m.eos, o.drafts, o.copt);
+        const int rc = sv.run();
+        E.save_profile(true);
+        return rc;
+    }
+    return generate(E, m, o);
 }
 
 }   // namespace lamina::hy4
