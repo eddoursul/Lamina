@@ -1,8 +1,8 @@
 // src/qwen35/q36_engine_kernels.cuh - the Qwen3.6 engine's own kernels beside the shared ones: the norms, the MoE
 // output's sum, SwiGLU, the GDN's gates, conv and recurrence for a prompt, the attention's preparation (the K/V
 // cells' rows), decode and merge, the routed entries' grouping, the argmax and the top probability, the F32
-// products and conversions. A part of q36_engine.cu: included there alone, inside its anonymous namespace after its
-// constants (kThreads, kChunkCells, kConvTile) and using-declarations, so the kernels keep their names.
+// products and conversions. A part of q36_engine.cu: included there alone, inside an anonymous namespace after the
+// using-declarations of what they read (q36_types.hpp's constants among them), so the kernels keep their names.
 #pragma once
 
 constexpr int kGemvRows = kThreads / 32;   // the warp-a-row kernels' rows a block of kThreads
@@ -146,9 +146,6 @@ struct RowSel {
     __half* const* vc = nullptr;
 };
 
-/// K and V in q8_0 (--kv q8_0): a KV head's cell is a row of its 256 values in int8, then its eight 32-value blocks'
-/// scales in FP16 (llama.cpp's q8_0 rounding: d = amax / 127, q = round(x / d)), 272 bytes against FP16's 512.
-constexpr int kKvQ8Row = 256 + 8 * 2;
 static_assert(kKvQ8Row == q36a::kQ8Row, "the prompt attention reads the same rows");
 /// Value i of a q8_0 row, from the lanes of i's warp (each warp a 32-value block)
 __device__ __forceinline__ void q8_put(uint8_t* row, int i, float v) {
