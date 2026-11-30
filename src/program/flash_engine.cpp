@@ -167,6 +167,15 @@ void mem_mark(const char* where) {
     }
 }
 
+void print_sections(const char* stage, const lamina::prefill::PrefillStats& now,
+                    const lamina::prefill::PrefillStats* before) {
+    std::fprintf(stderr, "lamina: prefill GPU ms by section%s:", stage);
+    for (int i = 0; i < lamina::prefill::kPsCount; ++i)
+        std::fprintf(stderr, "%s %s %.1f", i ? ";" : "", lamina::prefill::prefill_section_name(i),
+                     now.ms_section[i] - (before != nullptr ? before->ms_section[i] : 0.0));
+    std::fprintf(stderr, "\n");
+}
+
 int FlashEngine::start() {
     if (const int rc = select_gpus(); rc != 0) return rc;
     if (const int rc = read_model(); rc != 0) return rc;

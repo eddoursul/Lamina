@@ -26,6 +26,7 @@
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/cpu/pool.hpp"
 #include "lamina/kernels/ngram.hpp"
+#include "lamina/prefill/prefill.hpp"
 
 #include <array>
 #include <chrono>
@@ -197,5 +198,8 @@ private:
 void mem_mark(const char* where);
 /// Says once a GPU's CUDA stack limit was grown by a kernel's frame (the modes ask after each request)
 void check_stack_limit(int dev, int main_dev);
+/// --prefill-profile: a stage's GPU ms per section since `before` (null: since the start)
+void print_sections(const char* stage, const lamina::prefill::PrefillStats& now,
+                    const lamina::prefill::PrefillStats* before);
 
 }   // namespace lamina::program
