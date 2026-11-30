@@ -28,8 +28,7 @@ using lamina::kernels::mma16816;
 
 // ------------------------------------------------------------------------------------------------ the attention
 namespace fa32 = lamina::kernels::fa32;
-constexpr int kQRows = fa32::kRows;   // query rows of a block: one row's head group
-static_assert(kQRows == lamina::hy4::sizes::kHeadGroup, "a layer's heads in the attention's groups");
+static_assert(kQRows == fa32::kRows, "a block's query rows (hy4_types.hpp): one tile's rows");
 constexpr int kTileCells = fa32::kCells;   // cells a tile
 constexpr int kPad = 584;                  // a query or cell row in shared memory, halves (1,168 bytes)
 constexpr int kAttnThreads = 256;          // the attention kernels' block: 8 warps, the tiles' layout

@@ -125,7 +125,6 @@ __global__ void __launch_bounds__(kThreads) k_hc_pre(const float* X, const float
 /// iHC's pre-mix of T rows in two passes (k_hc_pre's results; the decode's few rows over many blocks): kHcSlices
 /// blocks a row each sum over a slice of the row's hc*n values the m mixes' fn . x and the squares (part[t][g][0..m]:
 /// the mixes, then the squares); then a block a row the rest of k_hc_pre (the mixes times the rms).
-constexpr int kHcSlices = 16;
 constexpr int kHcMixes = 2 * sizes::kHcMax;   // the mixes k_hc_pre1 and k_hc_pre2 take at most: a layer's 2 hc
 static_assert(sizes::kHcMax <= 8, "k_hc_pre's, k_hc_pre2's and k_engram_mix's per-stream arrays");
 __global__ void __launch_bounds__(kThreads) k_hc_pre1(const float* __restrict__ X, const float* __restrict__ fn,
@@ -227,10 +226,6 @@ __global__ void k_rms_inplace(float* y, const float* w, int n, float eps) {
 /// picture's or a video frame's cell (p, p + row, p + column), a text cell's (p, p, p)), the pairs interleaved (h at
 /// i % 3 == 1 below 3 s1, w at i % 3 == 2 below 3 s2, t the rest), as transformers' and vLLM's HY4 rotate them.  `tab`
 /// null: the cell's index, a request without pictures.
-struct MRope {
-    const int32_t* tab = nullptr;
-    int s1 = 0, s2 = 0;
-};
 __device__ __forceinline__ float rope_pos(const MRope& m, int cell, int i) {
     if (m.tab == nullptr) return (float) cell;
     const int sec = (i % 3 == 1 && i < 3 * m.s1) ? 1 : (i % 3 == 2 && i < 3 * m.s2) ? 2 : 0;
@@ -1159,7 +1154,6 @@ __global__ void k_ring_store(const float* x, float* ring, const int32_t* pos, in
 }
 /// The MTP block's input states: row t from src[t] (>= 0: the ring's slot; < 0 and above kNoState: row -1 - src of
 /// `own`; kNoState: zeros, the first position's)
-constexpr int kNoState = -1000000;
 __global__ void k_gather_states(const float* ring, const float* own, const int32_t* src, float* hs, int n) {
     const int t = blockIdx.x, sr = src[t];
     const float* from = sr >= 0 ? ring + (size_t) sr * n : sr == kNoState ? nullptr : own + (size_t) (-1 - sr) * n;

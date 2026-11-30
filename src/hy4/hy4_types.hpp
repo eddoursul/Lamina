@@ -1,8 +1,12 @@
-// src/hy4/hy4_types.hpp - the constants of Hy4-flash's kernels that the path's host code reads too (hy4_kernels.cuh
-// includes it): the row kernels' threads, the latent attention's chunk, a cached latent row's widths.  No CUDA in it.
+// src/hy4/hy4_types.hpp - the constants and plain structs of Hy4-flash's kernels that the path's host code reads too
+// (hy4_kernels.cuh and hy4_prompt.cuh include it): the row kernels' threads, the latent attention's chunk, a
+// cached latent row's widths, iHC's slices, the MTP block's empty state, M-RoPE's table, the prompt attention's
+// rows.  No CUDA in it.
 #pragma once
 
 #include "lamina/hy4/kernel_sizes.hpp"
+
+#include <cstdint>
 
 namespace hy4k {
 namespace sizes = lamina::hy4::sizes;
@@ -20,5 +24,19 @@ constexpr int kHead = sizes::kHead;      // a query head's values before absorpt
 /// FP16's 1,152.  The attention widens a row into the halves it reads (d * q rounded to FP16).
 constexpr int kKvQ8Row = 624;
 static_assert(kKvRow + kKvRow / 32 * 2 <= kKvQ8Row && kKvQ8Row % 16 == 0, "the q8_0 row's bytes");
+constexpr int kHcSlices = 16;   // iHC's pre-mix in two passes (k_hc_pre1, k_hc_pre2): the first's blocks a row
+/// The MTP block's input state of the first position (k_gather_states: zeros), as a ring slot's index
+constexpr int kNoState = -1000000;
+/// M-RoPE's positions (rope_pos): a cell's three (time, row, column) in `tab`, the sections' pairs s1 and s2; `tab`
+/// null: the cell's index
+struct MRope {
+    const int32_t* tab = nullptr;
+    int s1 = 0, s2 = 0;
+};
 
 }   // namespace hy4k
+
+namespace hy4p {
+/// Query rows of a prompt attention block: one row's head group (a layer's heads in whole groups)
+constexpr int kQRows = lamina::hy4::sizes::kHeadGroup;
+}   // namespace hy4p
