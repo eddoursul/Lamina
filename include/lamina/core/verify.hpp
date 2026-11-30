@@ -29,6 +29,7 @@
 // expert tier.
 #pragma once
 
+#include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/expert_source.hpp"
 #include "lamina/core/layer.hpp"
 #include "lamina/core/session.hpp"
@@ -119,13 +120,13 @@ public:
 
     /// The residency the window decides the main GPU's hits by: `VerifyHits::res` as `init` and the last `run` found
     /// it.  The pool reads this one (`ExpertDispatch::host_res`), so it leaves exactly the GPU's rows to the GPU.
-    const int32_t* residency() const { return h_res_; }
+    const int32_t* residency() const { return io_.res.h; }
 
     const float* final_R_all() const { return R_; }
     /// With `set_host_rows(true)` (before the first `run`), the same rows in host memory once `run` returns: the
     /// graph writes them there itself, so reading them waits for no copy engine.
     void set_host_rows(bool on) { host_rows_ = on; }
-    const float* final_R_host() const { return h_rows_; }
+    const float* final_R_host() const { return io_.rows.h; }
     /// The head's logits of the last window's first `T` tokens, T * n_vocab floats, copied to host memory `out`.
     bool copy_logits(int T, float* out, std::string& err) const;
     /// Log-probabilities (a log-softmax over the whole vocabulary) of `n` candidate token ids after the last window's
@@ -236,28 +237,51 @@ private:
     int64_t last_pos0_ = 0;
     int32_t last_tokens_[8] = {};
     int64_t n_vocab_ = 0;
-    cudaStream_t cs_ = nullptr;
-    cudaGraphExec_t exec_[9] = {};
-    cudaGraphExec_t commit_exec_ = nullptr;
+    Stream cs_;
+    GraphExec exec_[9];
+    GraphExec commit_exec_;
     bool commit_pending_ = false;
 
-    // mapped staging (host pointer, device alias)
-    int32_t* h_tok_ = nullptr;
-    int32_t* m_tok_ = nullptr;   // T
-    int32_t* h_step_ = nullptr;
-    int32_t* m_step_ = nullptr;   // T * kStepCount
-    int32_t* h_pos_ = nullptr;
-    int32_t* m_pos_ = nullptr;   // T * n_head
-    int32_t* h_commit_ = nullptr;
-    int32_t* m_commit_ = nullptr;   // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]
-    float* h_ple_ = nullptr;
-    float* m_ple_ = nullptr;   // T * n_embd
-    int32_t* h_out_ = nullptr;
-    int32_t* m_out_ = nullptr;   // T argmax ids
-    float* h_val_ = nullptr;
-    float* m_val_ = nullptr;   // their logits (a split head's merge)
-    uint32_t* h_bad_ = nullptr;
-    uint32_t* m_bad_ = nullptr;   // T: a NaN or an infinity among the token's logits
+    // mapped staging: what the host and the window's graphs exchange, `h` the host's side and `d` the device's
+    // (portable where the GPU tiers write: their rows and flags)
+    struct Staging {
+        Mapped<int32_t> tok;      // T
+        Mapped<int32_t> step;     // T * kStepCount
+        Mapped<int32_t> pos;      // T * n_head
+        Mapped<int32_t> commit;   // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]
+        Mapped<float> ple;        // T * n_embd: the PLE rows
+        Mapped<int32_t> out;      // T argmax ids
+        Mapped<float> val;        // their logits (a split head's merge)
+        Mapped<uint32_t> bad;     // T: a NaN or an infinity among the token's logits
+        Mapped<float> x;          // the doorbell's payload: T * n_embd
+        Mapped<int32_t> ids;      // T * k
+        Mapped<float> w;          // T * k
+        Mapped<uint32_t> seq;     // the rings so far
+        Mapped<uint32_t> flag;    // the CPU's rows are in
+        Mapped<uint32_t> flagA;   // the PCIe share's plan is in place
+        // the PCIe share's DMA copies have landed: one flag a token group (a split window's two are raised apart, the
+        // second's empty share before the first's copies land)
+        Mapped<uint32_t> flagB;
+        Mapped<float> ymiss;   // T * k * n_embd: the pool's rows
+        // the GPU tiers' shares (set_tiers), per token group: the flag each raises (64 bytes apart; token group g,
+        // tier t at line g * kMaxGpuTiers + t) and their entries, [n, each tier's end, entries] (`list2_` their device
+        // copies, which the combine reads)
+        Mapped<uint32_t> flag2;
+        Mapped<int32_t> list2;
+        // the FFN input as the router kernel writes it: Q8_K rows `xk_stride_` bytes apart for the layers the pool
+        // takes them (xk_layer_), q8_1 rows for the GPU tiers, T rows each
+        Mapped<uint8_t> xk;
+        Mapped<uint8_t> xq1;
+        // the next layer's predicted experts: two halves by layer parity, so a prediction stays put until the host
+        // has taken it; the counter holds the predictions published in this window
+        Mapped<int32_t> pids;   // 2 x T * k
+        Mapped<float> pw;       // 2 x T * k
+        Mapped<uint32_t> pseq;
+        Mapped<uint32_t> pleflag;   // the PLE rows are in `ple`
+        Mapped<float> rows;         // T * hc * n_embd: the final rows (set_host_rows)
+        Mapped<int32_t> plan;       // the PCIe share's plan block per token group (`init`)
+        Mapped<int32_t> res;        // the residency snapshot (`residency`)
+    } io_;
     bool nan_guard_ = true;
     uint64_t guard_calls_ = 0;
     std::vector<uint64_t> nan_inject_;
@@ -266,29 +290,9 @@ private:
     int64_t head_rows_ = 0;              // the head's rows here: n_vocab, or the split
     float* head_full_ = nullptr;         // T whole logits rows (a split head, when wanted)
     uint32_t hand_n_ = 0, done_n_ = 0;   // the split head's counts so far
-    float* h_x_ = nullptr;
-    float* m_x_ = nullptr;   // doorbell payload: T * n_embd
-    int32_t* h_ids_ = nullptr;
-    int32_t* m_ids_ = nullptr;   // T * k
-    float* h_w_ = nullptr;
-    float* m_w_ = nullptr;   // T * k
-    uint32_t* h_seq_ = nullptr;
-    uint32_t* m_seq_ = nullptr;
-    uint32_t* h_flag_ = nullptr;
-    uint32_t* m_flag_ = nullptr;
-    uint32_t* h_flagA_ = nullptr;
-    uint32_t* m_flagA_ = nullptr;   // the PCIe share's plan is in place
-    // the PCIe share's DMA copies have landed: one flag a token group (a split window's two are raised apart, the
-    // second's empty share before the first's copies land)
-    uint32_t* h_flagB_ = nullptr;
-    uint32_t* m_flagB_ = nullptr;
-    uint32_t* h_pleflag_ = nullptr;
-    uint32_t* m_pleflag_ = nullptr;   // the PLE rows are in h_ple_
     bool host_rows_ = false;
-    float* h_rows_ = nullptr;
-    float* m_rows_ = nullptr;       // T * hc * n_embd: the final rows (set_host_rows)
-    int32_t ahead_tok_[8] = {};     // the tokens ple_ahead read for
-    cudaStream_t copy_ = nullptr;   // the copy engine's stream (DMA of missed experts)
+    int32_t ahead_tok_[8] = {};   // the tokens ple_ahead read for
+    Stream copy_;                 // the copy engine's stream (DMA of missed experts)
     struct FlagSet {
         uint32_t* flag;
         uint32_t value;
@@ -296,48 +300,28 @@ private:
     FlagSet flag_sets_[2 * 64 * 2] = {};   // host-function arguments, one per (layer, group)
     static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);
     static void raise_flag(uint32_t* flag, uint32_t value);
-    int32_t* h_plan_ = nullptr;
-    int32_t* m_plan_ = nullptr;                                   // the PCIe share's plan block per token group
     int64_t plan_i32_ = 0, plan_ptr_off_ = 0, plan_stride_ = 0;   // a plan block's int32 words, its ptr field, the
                                                                   // device blocks' stride (see `init`)
-    int32_t* h_res_ = nullptr;
-    int32_t* m_res_ = nullptr;   // the residency snapshot (`residency`)
     int64_t res_words_ = 0;
     GpuPlanSink sink_;
     uint32_t cur_layer_ = 0;
-    int cur_group_ = 0;   // cur_layer_'s token group (h_flagB_'s index)
+    int cur_group_ = 0;   // cur_layer_'s token group (io_.flagB's index)
     static void publish_plan(void* ctx);
     void set_plan_slot(int grp);
     bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
     bool pcie_share_ = true;
     int groups_[9] = {};
-    float* h_ymiss_ = nullptr;
-    float* m_ymiss_ = nullptr;   // T * k * n_embd
-    // the FFN input as the router kernel writes it: Q8_K rows `xk_stride_` bytes apart for the layers the pool takes
-    // them (xk_layer_), q8_1 rows for the GPU tiers
+    // the layers the pool takes the router's Q8_K rows (io_.xk), and its q8_1 rows (io_.xq1: pool_takes_q8_1)
     std::vector<uint8_t> xk_layer_, x1_layer_;            // x1_layer_: the pool takes the q8_1 rows (pool_takes_q8_1)
     float* xr_ = nullptr;                                 // Hadamard-folded layers: the FFN input rotated (T rows)
     const float *had_sx_ = nullptr, *had_sh_ = nullptr;   // their sign vectors on this GPU, n_embd and n_ff floats
     int64_t xk_stride_ = 0;
-    uint8_t* h_xk_ = nullptr;
-    uint8_t* m_xk_ = nullptr;   // T rows
-    uint8_t* h_xq1_ = nullptr;
-    uint8_t* m_xq1_ = nullptr;   // T rows of n_embd / 32 blocks
-    // the GPU tiers' shares (set_tiers), per token group: the flag each raises (64 bytes apart; token group g, tier t
-    // at line g * kMaxGpuTiers + t) and their entries, [n, each tier's end, entries] (mapped; `list2_` their device
-    // copies, which the combine reads)
-    int n_tiers_ = 0;
-    uint32_t* h_flag2_ = nullptr;
-    uint32_t* m_flag2_ = nullptr;
-    uint32_t* tier_flag(int grp, int t) const { return h_flag2_ + (size_t) (grp * kMaxGpuTiers + t) * 16; }
-    int32_t* h_list2_ = nullptr;
-    int32_t* m_list2_ = nullptr;
+    int n_tiers_ = 0;   // the GPU tiers (set_tiers)
+    uint32_t* tier_flag(int grp, int t) const { return io_.flag2.h + (size_t) (grp * kMaxGpuTiers + t) * 16; }
     int32_t* list2_ = nullptr;
     int64_t list2_stride_ = 0;
     WatchFn watch_ = nullptr;
     void* watch_user_ = nullptr;
-    // the next layer's predicted experts: two halves by layer parity, so a prediction stays put until the host has
-    // taken it; the counter holds the predictions published in this window
     PredictFn predict_ = nullptr;
     void* predict_user_ = nullptr;
     bool learn_ = false;
@@ -346,36 +330,30 @@ private:
     RowsFn rows_in_ = nullptr;
     bool rows_after_tiers_ = false;
     void* rows_user_ = nullptr;
-    int32_t* h_pids_ = nullptr;
-    int32_t* m_pids_ = nullptr;   // 2 x T * k
-    float* h_pw_ = nullptr;
-    float* m_pw_ = nullptr;   // 2 x T * k
-    uint32_t* h_pseq_ = nullptr;
-    uint32_t* m_pseq_ = nullptr;
     // short branches beside the main stream: on side_ the GDN gates or the QSA indexer (the mixer) and the experts'
     // activations (beside the router), then the prediction; on shs_ the GDN gate projection or the QSA queries (the
     // mixer), then the shared expert
-    cudaStream_t side_ = nullptr;
-    cudaEvent_t join_ = nullptr;                      // the prediction's
-    cudaEvent_t bfork_ = nullptr, bjoin_ = nullptr;   // side_'s others
-    cudaEvent_t pfork_ = nullptr, pjoin_ = nullptr;   // shs_'s projections
-    cudaStream_t shs_ = nullptr;                      // the shared expert's branch (and the snapshot's copy)
-    cudaEvent_t shfork_ = nullptr, shjoin_ = nullptr, res_ready_ = nullptr;
-    cudaStream_t ples_ = nullptr;   // the PLE block's projections, beside layer 0
-    cudaEvent_t plefork_ = nullptr, plejoin_ = nullptr;
-    cudaStream_t g2s_[kMaxGpuTiers] = {};   // each GPU tier's rows, per token group
-    cudaEvent_t g2fork_ = nullptr, g2join_[2][kMaxGpuTiers] = {};
-    cudaStream_t cps_ = nullptr;   // the wait for the CPU's rows, per token group
-    cudaEvent_t cpfork_ = nullptr, cpjoin_[2] = {};
-    cudaStream_t kst_ = nullptr;                      // the QSA mixer's keys
-    cudaEvent_t kjoin_ = nullptr, iproj_ = nullptr;   // and the end of its indexer's projections
-    cudaStream_t sgs_ = nullptr;                      // the shared expert's scalar gate
-    cudaEvent_t sgjoin_ = nullptr;
-    cudaEvent_t efork_ = nullptr, rdone_ = nullptr;   // the FFN read's end, the router's
-    cudaEvent_t done_ = nullptr;                      // after the last window's graph
+    Stream side_;
+    Event join_;            // the prediction's
+    Event bfork_, bjoin_;   // side_'s others
+    Event pfork_, pjoin_;   // shs_'s projections
+    Stream shs_;            // the shared expert's branch (and the snapshot's copy)
+    Event shfork_, shjoin_, res_ready_;
+    Stream ples_;   // the PLE block's projections, beside layer 0
+    Event plefork_, plejoin_;
+    Stream g2s_[kMaxGpuTiers];   // each GPU tier's rows, per token group
+    Event g2fork_, g2join_[2][kMaxGpuTiers];
+    Stream cps_;   // the wait for the CPU's rows, per token group
+    Event cpfork_, cpjoin_[2];
+    Stream kst_;            // the QSA mixer's keys
+    Event kjoin_, iproj_;   // and the end of its indexer's projections
+    Stream sgs_;            // the shared expert's scalar gate
+    Event sgjoin_;
+    Event efork_, rdone_;   // the FFN read's end, the router's
+    Event done_;            // after the last window's graph
 
     // device
-    void* arena_ = nullptr;
+    DeviceBuffer arena_;
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr;
@@ -407,7 +385,7 @@ private:
     uint8_t* staging_ = nullptr;               // VRAM slots for the PCIe share of the misses
     static constexpr int64_t kStagingBlobs = 16;
     uint8_t* nat_xq_ = nullptr;   // q8_1 activations for a native pack's grouped experts
-    uint8_t* xk_dev_ = nullptr;   // --expert-math exact: the window's Q8_K rows for the hits (their own allocation)
+    DeviceBuffer xk_dev_;         // --expert-math exact: the window's Q8_K rows for the hits (their own allocation)
     void* hit_scratch_ = nullptr;
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
     uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' partials and counters
@@ -423,7 +401,7 @@ private:
     // then the ends of its shared expert's branch and of each GPU tier's rows' branch
     static constexpr int kLayerStamps = 13, kStamps = kLayerStamps + 1 + kMaxGpuTiers;
     bool profile_ = false;
-    unsigned long long* stamps_ = nullptr;
+    DeviceBuffer stamps_;
     std::vector<unsigned long long> h_stamps_;
     std::vector<double> prof_ns_;     // [mixer kind (GDN, QSA)][stage], summed
     double prof_window_ns_[4] = {};   // inputs + embeddings, head, whole window, stamp gap
