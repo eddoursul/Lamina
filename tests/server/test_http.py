@@ -597,6 +597,22 @@ class RepetitionPenalty(unittest.TestCase):
 
 
 @unittest.skipUnless(os.environ.get("LAMINA_TEST_GGUF"), "LAMINA_TEST_GGUF names no model file")
+class MonitorRecord(unittest.TestCase):
+    """The API monitor keeps a request's first 262,144 characters (its JSON as the record shows it): a longer one is
+    cut there, between two characters, and marked truncated."""
+
+    def test_cut_in_characters(self):
+        port, proc, log = mock_server(self, "--api-monitor", "--script", "</think>\n\nFine.")
+        wait_ready(port, proc, "lamina", log)
+        # (the mock's context refuses it: the record is kept with the 400)
+        call(port, "POST", "/v1/chat/completions", {"model": "m", "messages": [
+            {"role": "user", "content": "€" * 270000}]}, {})
+        rid = json.loads(call(port, "GET", "/api/requests", None, {})[2])["requests"][0]["id"]
+        rec = json.loads(call(port, "GET", f"/api/requests?id={rid}", None, {})[2])
+        self.assertEqual((len(rec["input"]), rec["input_truncated"], rec["input"][-1]), (262144, True, "€"))
+
+
+@unittest.skipUnless(os.environ.get("LAMINA_TEST_GGUF"), "LAMINA_TEST_GGUF names no model file")
 class SchemaBudget(unittest.TestCase):
     """Unions whose two branches name the same next $def double the work per level (Python's too): refused quickly,
     the schema's with a 400, an answer's check with a 502."""

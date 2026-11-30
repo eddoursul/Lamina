@@ -33,7 +33,6 @@ namespace lamina {
 namespace {
 
 constexpr size_t kChunkedBodyMax = 256u << 20;   // a million-token conversation with room to spare
-constexpr size_t kRecordMax = 262144;            // the monitor keeps this much of a request's text
 constexpr size_t kControlBodyMax = 65536;
 
 /// explicit model controls must not interrupt running or queued requests: a 409
@@ -44,18 +43,6 @@ struct ModelBusy : std::runtime_error {
 // Anthropic clients add /v1/messages to their base URL: a base that already ends in /v1 posts /v1/v1/messages
 const std::map<std::string, std::string> kV1V1 = {{"/v1/v1/messages", "/v1/messages"},
                                                   {"/v1/v1/messages/count_tokens", "/v1/messages/count_tokens"}};
-
-/// the first n characters of UTF-8 text
-std::string head_chars(const std::string& s, size_t n) {
-    size_t i = 0, c = 0;
-    while (i < s.size() && c < n) {
-        size_t k = 1;
-        utf8_at(s, i, &k);
-        i += k;
-        ++c;
-    }
-    return s.substr(0, i);
-}
 
 /// int() of a request field: an int, a float (truncated), a bool or a string of digits; RequestError otherwise
 int64_t py_int(const json& v) {

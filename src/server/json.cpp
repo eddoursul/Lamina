@@ -579,6 +579,16 @@ size_t utf8_len(std::string_view s) {
     return n;
 }
 
+std::string head_chars(std::string_view s, size_t n) {
+    size_t i = 0;
+    for (size_t c = 0; i < s.size() && c < n; ++c) {
+        size_t k = 1;
+        utf8_at(s, i, &k);
+        i += k;
+    }
+    return std::string(s.substr(0, i));
+}
+
 std::string random_hex(size_t n) {
     thread_local std::mt19937_64 rng{std::random_device{}()};
     static const char* hex = "0123456789abcdef";

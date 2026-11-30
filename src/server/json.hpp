@@ -71,7 +71,8 @@ std::vector<std::string_view> splitlines(std::string_view s);
 std::string lower(std::string_view s);   ///< ASCII lower case (str.lower on the inputs that reach it)
 /// urllib.parse.unquote_to_bytes: each %XX as its byte, the rest (a % without two hex digits too) as it is
 std::string unquote_to_bytes(std::string_view s);
-size_t utf8_len(std::string_view s);   ///< len() of the decoded text
+size_t utf8_len(std::string_view s);                    ///< len() of the decoded text
+std::string head_chars(std::string_view s, size_t n);   ///< the first n characters of UTF-8 text
 /// the code point at s[i] and its length (an invalid byte reads as itself, length 1)
 uint32_t utf8_at(std::string_view s, size_t i, size_t* n);
 void utf8_append(std::string& out, uint32_t cp);
