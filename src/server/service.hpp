@@ -222,6 +222,8 @@ public:
     json set_shared(const json& defaults, bool save = true);
     std::string effort_default() const;
     json with_shared(const json& req, const std::string& api) const;
+    /// the live status with the newest running request's own view (batch slots: each request has one)
+    LiveStatus live_view();
     double tok_s();
     double tok_s_mean();
     json prefill_tok_s_mean();
@@ -282,6 +284,7 @@ private:
     /// a row a cell as a picture's
     std::string video_text(const VideoJob& v) const;
     double rate_of(const RequestLive& s, const std::deque<std::pair<double, int64_t>>& rt);
+    LiveStatus live_view_locked() const;   ///< live_view() under status_mu
 
     std::timed_mutex fifo_;
     std::map<const RequestLive*, std::pair<RequestLive*, std::deque<std::pair<double, int64_t>>*>> live_reqs_;

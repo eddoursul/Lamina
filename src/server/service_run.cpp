@@ -744,12 +744,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
         st.answer.reset();   // #212: the answer's end is not kept once it is done
         if (par) {
             live_reqs_.erase(&st);
-            if (!live_reqs_.empty()) {
-                status.cur = *live_reqs_.rbegin()->second.first;
-            } else {
-                status.cur.busy = false;
-                status.cur.answer.reset();
-            }
+            status.cur = live_reqs_.empty() ? st : *live_reqs_.rbegin()->second.first;   // (st: as it ended)
         }
     };
     try {

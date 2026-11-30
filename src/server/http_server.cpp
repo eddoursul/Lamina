@@ -715,11 +715,7 @@ void get_slots(Exchange& x) {
 void get_status(Exchange& x) {
     Service& svc = x.svc;
     if (!x.authorized()) return;   // #212: it shows the end of the last answer
-    json s;
-    {
-        std::lock_guard<std::mutex> lk(svc.status_mu);
-        s = svc.status.to_json();
-    }
+    json s = svc.live_view().to_json();
     if (truthy(jget(s, "busy")) && jget(s, "started").is_number()) {
         s["elapsed_s"] = py_round(now_s() - s["started"].get<double>(), 1);
         if (truthy(jget(s, "first_token"))) {

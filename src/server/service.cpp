@@ -1106,6 +1106,17 @@ double Service::rate_of(const RequestLive& s, const std::deque<std::pair<double,
     return (double) s.req->generated.value_or(0) / std::max(kRateFloorS, now - *s.req->first_token);
 }
 
+LiveStatus Service::live_view_locked() const {
+    LiveStatus s = status;
+    if (!live_reqs_.empty()) s.cur = *live_reqs_.rbegin()->second.first;
+    return s;
+}
+
+LiveStatus Service::live_view() {
+    std::lock_guard<std::mutex> lk(status_mu);
+    return live_view_locked();
+}
+
 double Service::tok_s() {
     std::lock_guard<std::mutex> lk(status_mu);
     if (!live_reqs_.empty()) {
@@ -1208,7 +1219,7 @@ json Service::metrics(bool all_requests) {
     {
         std::lock_guard<std::mutex> lk(status_mu);
         s = status;
-        if (!live_reqs_.empty()) s.cur = *live_reqs_.rbegin()->second.first;
+        s = live_view_locked();
         for (auto it = history.rbegin(); it != history.rend(); ++it) {
             if (!all_requests && hist.size() >= kRecentRequests) break;
             hist.push_back(*it);
