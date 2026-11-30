@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace lamina::kernels {
 namespace {
@@ -588,7 +589,10 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* 
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments\n");
         std::exit(1);
     }
+    // zeroed first: the slots past n_tok reach the kernels too, and no argument byte of a captured graph is left
+    // indeterminate (a graph's arguments are then the same run to run)
     GrMulti m;
+    std::memset(&m, 0, sizeof m);
     for (int t = 0; t < n_tok; ++t) {
         m.a[t] = a[t];
         const FusedGrArgs& x = a[t];
@@ -608,6 +612,7 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* 
     const dim3 down_grid(DS, DG);
     for (int t0 = 0; t0 < n_tok; t0 += DT) {   // DT tokens a down launch; each token's arithmetic is the same
         GrMulti md;
+        std::memset(&md, 0, sizeof md);
         md.T = std::min(DT, n_tok - t0);
         for (int k = 0; k < md.T; ++k) md.a[k] = a[t0 + k];
         if (a[0].q_down != nullptr) {
