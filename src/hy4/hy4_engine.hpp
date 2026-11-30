@@ -10,9 +10,9 @@
 //     the sparse layers, over the cells the indexer picks, the dense FFN of layer 0, the latent MoE elsewhere; the
 //     head after the streams' reduce;
 //   * generate mode: --tokens IDS [--n N] [--force IDS] [--dump-full-logits F] (parity runs against llama.cpp).
-// The engine's classes: hy4_engine.cpp holds their host methods, hy4_engine.cu the ones that launch kernels (it
-// alone includes the kernel headers); the model and its loading: hy4_model.hpp, hy4_load.cpp; the protocol and
-// the command line: hy4_serve.cpp.
+// The engine's classes: hy4_engine.cpp holds their host methods (the expert slots': hy4_slots.cpp), hy4_engine.cu
+// the ones that launch kernels (it alone includes the kernel headers); the model and its loading: hy4_model.hpp,
+// hy4_load.cpp; the protocol and the command line: hy4_serve.cpp.
 #pragma once
 
 #include "hy4_model.hpp"
