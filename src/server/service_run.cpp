@@ -606,9 +606,9 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
     std::optional<double> first_engine_token_s;
     bool first_token_noted = false;   // the record's first_token_s: read and written under status_mu, once
     const bool par = engine->batch() > 0;
-    json own_st = json::object();
+    RequestLive own_st;
     std::deque<std::pair<double, int64_t>> own_rate;
-    json& st = par ? own_st : status;
+    RequestLive& st = par ? own_st : status.cur;
     std::deque<std::pair<double, int64_t>>& rt = par ? own_rate : rate;
     const std::string request_id = random_hex(12);
     const std::optional<double> deadline =
@@ -622,7 +622,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
     bool queued_counted = true;
     {
         std::lock_guard<std::mutex> lk(status_mu);
-        status["queued"] = jint(status["queued"]) + 1;
+        ++status.queued;
         cancel.request_id = request_id;   // (the client watch reads it under the lock)
         terminal_requests[request_id] = {{"id", request_id},
                                          {"state", "queued"},
@@ -633,7 +633,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
     }
     auto outer_finally = [&] {
         std::lock_guard<std::mutex> lk(status_mu);
-        if (queued_counted) status["queued"] = jint(status["queued"]) - 1;
+        if (queued_counted) --status.queued;
         terminal_requests.erase(request_id);
         active_cancels.erase(&cancel);
         if (!emb.empty()) std::remove(emb.c_str());
@@ -680,9 +680,9 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
     auto bookkeeping = [&] {
         // #266: this request's status, history and totals while still holding the turn
         std::lock_guard<std::mutex> lk(status_mu);
-        if (truthy(jget(st, "busy")) && !timed_out) {
+        if (st.busy && !timed_out) {
             const DoneFigures last = request_stats(segments);   // only this request's own DONEs count
-            const double started = jget(st, "started").is_number() ? st["started"].get<double>() : now_s();
+            const double started = st.req ? st.req->started : now_s();
             const json hit_rate = hit_rate_of(last), pcie_share = pcie_share_of(last);
             const int64_t seen = prompt_tokens_seen((int64_t) ids.size(), last);
             RequestOutcome o;
@@ -699,9 +699,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             history.push_back(history_row(o, last));
             while (history.size() > kHistoryKeep) history.pop_front();
             totals.add(seen, n, last);
-            const std::optional<double> ft0 = jget(st, "first_token").is_number()
-                                                  ? std::optional<double>(st["first_token"].get<double>())
-                                                  : std::nullopt;
+            const std::optional<double> ft0 = st.req ? st.req->first_token : std::nullopt;
             if (observe_latencies)
                 observe_latencies(ft0 ? std::optional<double>(*ft0 - started) : std::nullopt, n,
                                   last.decode_ms.value_or(0.0) / 1000, now_s() - started);
@@ -742,19 +740,15 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             if (std::getenv("LAMINA_DEBUG") != nullptr && !raw_ids.empty())
                 log_line("raw: " + py_repr_value(json(tok.decode(raw_ids))));
         }
-        st["busy"] = false;
-        st.erase("tail");   // #212: the answer's end is not kept once it is done
-        st.erase("tool");
+        st.busy = false;
+        st.answer.reset();   // #212: the answer's end is not kept once it is done
         if (par) {
             live_reqs_.erase(&st);
             if (!live_reqs_.empty()) {
-                for (auto it = live_reqs_.rbegin()->second.first->begin();
-                     it != live_reqs_.rbegin()->second.first->end(); ++it)
-                    status[it.key()] = it.value();
+                status.cur = *live_reqs_.rbegin()->second.first;
             } else {
-                status["busy"] = false;
-                status.erase("tail");
-                status.erase("tool");
+                status.cur.busy = false;
+                status.cur.answer.reset();
             }
         }
     };
@@ -766,7 +760,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 (*tr)["state"] = "generating";
             }
             if (!par) {
-                status["queued"] = jint(status["queued"]) - 1;
+                --status.queued;
                 queued_counted = false;
                 terminal_requests[request_id]["state"] = "admitted";
                 terminal_requests[request_id]["admitted_at"] = now_s();
@@ -782,25 +776,23 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
         {
             std::lock_guard<std::mutex> lk(status_mu);
             if (par) {
-                status["queued"] = jint(status["queued"]) - 1;
+                --status.queued;
                 queued_counted = false;
                 terminal_requests[request_id]["state"] = "waiting";
                 terminal_requests[request_id]["admitted_at"] = now_s();
             }
-            st["busy"] = true;
-            st["phase"] = "reading the prompt";
-            st["prompt_tokens"] = ids.size();
-            st["generated"] = 0;
-            st["started"] = now_s();
-            st["first_token"] = nullptr;
-            st["tool"] = nullptr;
-            st["tail"] = "";
-            st["max_tokens"] = max_new;
-            st["reasoning_recoveries"] = 0;
-            st["thinking_budget"] = budget ? json(*budget) : json(nullptr);
+            st.busy = true;
+            RequestStatus& started_req = st.req.emplace();
+            started_req.phase = "reading the prompt";
+            started_req.prompt_tokens = (int64_t) ids.size();
+            started_req.generated = 0;
+            started_req.started = now_s();
+            started_req.max_tokens = max_new;
+            started_req.thinking_budget = budget;
+            st.answer.emplace();
             if (par) {
                 live_reqs_[&st] = {&st, &rt};
-                for (auto it = st.begin(); it != st.end(); ++it) status[it.key()] = it.value();
+                status.cur = st;
             }
             last_request_at = now_s();
             rt.clear();   // the previous request's samples must not leak into this one
@@ -1031,7 +1023,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 prompt = *recover_prompt;
                 {
                     std::lock_guard<std::mutex> lk(status_mu);
-                    st["reasoning_recoveries"] = recovery_count;
+                    if (st.req) st.req->reasoning_recoveries = recovery_count;
                     if (tr != nullptr) {
                         (*tr)["reasoning_recoveries"] = recovery_count;
                         (*tr)["reasoning_repeat_coverage"] = py_round(repeat_coverage, 3);
@@ -1105,7 +1097,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 budget.reset();
                 {
                     std::lock_guard<std::mutex> lk(status_mu);
-                    st["thinking_budget"] = nullptr;
+                    if (st.req) st.req->thinking_budget.reset();
                 }
                 text = std::string(kReasoningWrapUp) + force.value_or("");
             } else {

@@ -512,6 +512,26 @@ json history_row(const RequestOutcome& o, const DoneFigures& last) {
     return h;
 }
 
+json LiveStatus::to_json() const {
+    json s = {{"busy", cur.busy}, {"queued", queued}};
+    auto opt = [](const auto& v) { return v ? json(*v) : json(nullptr); };
+    if (const auto& r = cur.req) {
+        s["phase"] = r->phase;
+        s["prompt_tokens"] = opt(r->prompt_tokens);
+        s["generated"] = opt(r->generated);
+        s["started"] = r->started;
+        s["first_token"] = opt(r->first_token);
+        s["max_tokens"] = opt(r->max_tokens);
+        s["reasoning_recoveries"] = r->reasoning_recoveries;
+        s["thinking_budget"] = opt(r->thinking_budget);
+    }
+    if (const auto& a = cur.answer) {
+        s["tool"] = opt(a->tool);
+        s["tail"] = a->tail;
+    }
+    return s;
+}
+
 void Totals::add(int64_t seen, int64_t n, const DoneFigures& last) {
     requests += 1;
     prompt_tokens += seen;
@@ -944,21 +964,21 @@ void Service::load() {
     if (loaded() && !(vision != nullptr && !vision->alive())) return;
     {
         std::lock_guard<std::mutex> lk(status_mu);
-        status["queued"] = status["queued"].get<int64_t>() + 1;
+        ++status.queued;
     }
     bool counted = true;
     try {
         std::lock_guard<std::timed_mutex> turn(fifo_);
         {
             std::lock_guard<std::mutex> lk(status_mu);
-            status["queued"] = status["queued"].get<int64_t>() - 1;
+            --status.queued;
         }
         counted = false;
         ensure_loaded();
     } catch (...) {
         if (counted) {
             std::lock_guard<std::mutex> lk(status_mu);
-            status["queued"] = status["queued"].get<int64_t>() - 1;
+            --status.queued;
         }
         throw;
     }
@@ -971,7 +991,7 @@ UnloadResult Service::unload(std::optional<double> idle_for) {
     if (!engine->alive()) return UnloadResult::kNotLoaded;
     {
         std::lock_guard<std::mutex> lk(status_mu);
-        if (truthy(jget(status, "busy")) || truthy(jget(status, "queued"))) return UnloadResult::kBusy;
+        if (status.cur.busy || status.queued) return UnloadResult::kBusy;
         if (idle_for && now_s() - last_request_at.value_or(started_at) < *idle_for) return UnloadResult::kBusy;
     }
     engine->unload();
@@ -1071,8 +1091,8 @@ json Service::with_shared(const json& req0, const std::string& api) const {
     return req;
 }
 
-double Service::rate_of(const json& s, const std::deque<std::pair<double, int64_t>>& rt) {
-    if (!truthy(jget(s, "busy")) || !jget(s, "first_token").is_number()) return 0.0;
+double Service::rate_of(const RequestLive& s, const std::deque<std::pair<double, int64_t>>& rt) {
+    if (!s.busy || !s.req || !s.req->first_token) return 0.0;
     const double now = now_s();
     if (!rt.empty()) {
         const auto& newest = rt.back();
@@ -1083,7 +1103,7 @@ double Service::rate_of(const json& s, const std::deque<std::pair<double, int64_
                 break;
             }
     }
-    return (double) s["generated"].get<int64_t>() / std::max(kRateFloorS, now - s["first_token"].get<double>());
+    return (double) s.req->generated.value_or(0) / std::max(kRateFloorS, now - *s.req->first_token);
 }
 
 double Service::tok_s() {
@@ -1093,20 +1113,19 @@ double Service::tok_s() {
         for (const auto& [k, v] : live_reqs_) sum += rate_of(*v.first, *v.second);
         return sum;
     }
-    return rate_of(status, rate);
+    return rate_of(status.cur, rate);
 }
 
 double Service::tok_s_mean() {
     std::lock_guard<std::mutex> lk(status_mu);
     double sum = 0;
-    auto one = [&](const json& s) {
-        if (truthy(jget(s, "busy")) && jget(s, "first_token").is_number())
-            sum += (double) s["generated"].get<int64_t>() /
-                   std::max(kRateFloorS, now_s() - s["first_token"].get<double>());
+    auto one = [&](const RequestLive& s) {
+        if (s.busy && s.req && s.req->first_token)
+            sum += (double) s.req->generated.value_or(0) / std::max(kRateFloorS, now_s() - *s.req->first_token);
     };
     if (!live_reqs_.empty())
         for (const auto& [k, v] : live_reqs_) one(*v.first);
-    else one(status);
+    else one(status.cur);
     return sum;
 }
 
@@ -1114,7 +1133,7 @@ json Service::prefill_tok_s_mean() {
     bool reading;
     {
         std::lock_guard<std::mutex> lk(status_mu);
-        reading = truthy(jget(status, "busy")) && jget(status, "first_token").is_null();
+        reading = status.cur.reading();
     }
     if (!reading) return 0.0;
     const double mean = engine->progress().tok_s_mean;
@@ -1184,17 +1203,12 @@ json Service::request_records(const std::string& request_id) {
 
 json Service::metrics(bool all_requests) {
     // GET /metrics: what the Monitor shows - the engine's facts, what it is doing, the last requests, the hardware
-    json s, hist = json::array(), tot;
+    LiveStatus s;
+    json hist = json::array(), tot;
     {
         std::lock_guard<std::mutex> lk(status_mu);
         s = status;
-        if (!live_reqs_.empty()) {
-            const json q = jget(s, "queued");
-            for (auto it = live_reqs_.rbegin()->second.first->begin(); it != live_reqs_.rbegin()->second.first->end();
-                 ++it)
-                s[it.key()] = it.value();
-            s["queued"] = q;
-        }
+        if (!live_reqs_.empty()) s.cur = *live_reqs_.rbegin()->second.first;
         for (auto it = history.rbegin(); it != history.rend(); ++it) {
             if (!all_requests && hist.size() >= kRecentRequests) break;
             hist.push_back(*it);
@@ -1202,23 +1216,23 @@ json Service::metrics(bool all_requests) {
         tot = totals.to_json();
     }
     const double now = now_s();
-    const bool busy = truthy(jget(s, "busy"));
-    const LiveState state = busy && jget(s, "first_token").is_null() ? LiveState::kReading
-                            : busy                                   ? LiveState::kGenerating
-                            : !loaded()                              ? LiveState::kUnloaded
-                                                                     : LiveState::kIdle;
+    const bool busy = s.cur.busy;
+    const RequestStatus* r = busy && s.cur.req ? &*s.cur.req : nullptr;
+    auto opt = [](const auto& v) { return v ? json(*v) : json(nullptr); };
+    const LiveState state = s.cur.reading() ? LiveState::kReading
+                            : busy          ? LiveState::kGenerating
+                            : !loaded()     ? LiveState::kUnloaded
+                                            : LiveState::kIdle;
     const Engine::Progress pr = engine->progress();
     json live = {{"state", live_state_name(state)},
-                 {"queued", jget(s, "queued")},
-                 {"phase", busy ? jget(s, "phase") : json(nullptr)},
-                 {"prompt_tokens", busy ? jget(s, "prompt_tokens") : json(nullptr)},
+                 {"queued", s.queued},
+                 {"phase", r ? json(r->phase) : json(nullptr)},
+                 {"prompt_tokens", r ? opt(r->prompt_tokens) : json(nullptr)},
                  {"prompt_read", nullptr},
                  {"prompt_total", nullptr},
-                 {"generated", busy ? jget(s, "generated") : json(nullptr)},
-                 {"max_tokens", busy ? jget(s, "max_tokens") : json(nullptr)},
-                 {"elapsed_s", busy && jget(s, "started").is_number()
-                                   ? json(py_round(now - s["started"].get<double>(), 1))
-                                   : json(nullptr)},
+                 {"generated", r ? opt(r->generated) : json(nullptr)},
+                 {"max_tokens", r ? opt(r->max_tokens) : json(nullptr)},
+                 {"elapsed_s", r ? json(py_round(now - r->started, 1)) : json(nullptr)},
                  {"tok_s", state == LiveState::kGenerating ? json(py_round(tok_s(), 1)) : json(nullptr)},
                  {"tok_s_mean", state == LiveState::kGenerating ? json(py_round(tok_s_mean(), 1)) : json(nullptr)},
                  {"prefill_tok_s_mean", busy && pr.tok_s_mean >= 0 ? json(pr.tok_s_mean) : json(nullptr)},
@@ -1274,7 +1288,7 @@ json Service::metrics(bool all_requests) {
 std::string Service::prometheus() {
     // GET /metrics/prometheus: the totals and what runs under llama-server's names (llamacpp:*), the drafts and
     // requests as lamina:*; the two throughput gauges over the window between two scrapes, as llama.cpp keeps them
-    json s;
+    LiveStatus s;
     Totals t;
     size_t running;
     double d_prompt_n, d_prompt_s, d_pred_n, d_decode_s;
@@ -1284,7 +1298,7 @@ std::string Service::prometheus() {
         std::lock_guard<std::mutex> lk(status_mu);
         s = status;
         t = totals;
-        running = live_reqs_.size() ? live_reqs_.size() : (size_t) truthy(jget(s, "busy"));
+        running = live_reqs_.size() ? live_reqs_.size() : (size_t) s.cur.busy;
         prompt_n = t.prompt_tokens - t.reused;
         prompt_s = t.prompt_ms / 1000;
         decode_s = t.decode_ms / 1000;
@@ -1309,8 +1323,7 @@ std::string Service::prometheus() {
          "Average generation throughput in tokens/s, since the last scrape",
          d_decode_s > 0 ? num(d_pred_n / d_decode_s) : "0"},
         {"llamacpp:requests_processing", "gauge", "Requests running", std::to_string(running)},
-        {"llamacpp:requests_deferred", "gauge", "Requests waiting their turn",
-         std::to_string(jget(s, "queued").get<int64_t>())},
+        {"llamacpp:requests_deferred", "gauge", "Requests waiting their turn", std::to_string(s.queued)},
         {"lamina:requests_total", "counter", "Requests finished", std::to_string(t.requests)},
         {"lamina:drafts_offered_total", "counter", "Speculative draft tokens offered",
          std::to_string(t.drafts_offered)},
@@ -1328,7 +1341,8 @@ std::string Service::prometheus() {
 
 json Service::v1_status() {
     // GET /v1/status: what this server is and does, for a client that would rather ask than guess
-    json s, tot, last_t;
+    LiveStatus s;
+    json tot, last_t;
     std::optional<double> last_at;
     size_t running;
     {
@@ -1337,7 +1351,7 @@ json Service::v1_status() {
         tot = totals.to_json();
         last_t = last_timings;
         last_at = last_request_at;
-        running = live_reqs_.size() ? live_reqs_.size() : (size_t) truthy(jget(s, "busy"));
+        running = live_reqs_.size() ? live_reqs_.size() : (size_t) s.cur.busy;
     }
     const json tel =
         telemetry != nullptr ? telemetry->snapshot() : json{{"now", json::object()}, {"static", json::object()}};
@@ -1381,7 +1395,7 @@ json Service::v1_status() {
             {"image_generation", images != nullptr ? images->status() : json{{"enabled", false}}},
             {"activity",
              {{"requests", tot["requests"].get<int64_t>() + (int64_t) running},
-              {"in_flight", (int64_t) running + jget(s, "queued").get<int64_t>()},
+              {"in_flight", (int64_t) running + s.queued},
               {"last_request_at", last_at ? json((int64_t) *last_at) : json(nullptr)}}},
             {"last_timings", last_t},
             {"machine", machine}};
@@ -1488,42 +1502,46 @@ void Service::drop_embeddings() {
     embeddings = Embeddings{};
 }
 
-void Service::note(int64_t n, const std::vector<Event>& evs, json& st, std::deque<std::pair<double, int64_t>>& rt) {
+void Service::note(int64_t n, const std::vector<Event>& evs, RequestLive& st,
+                   std::deque<std::pair<double, int64_t>>& rt) {
     std::lock_guard<std::mutex> lk(status_mu);
-    st["generated"] = n;
-    if (jget(st, "first_token").is_null()) st["first_token"] = now_s();
+    RequestStatus& r = st.req ? *st.req : st.req.emplace();
+    r.generated = n;
+    if (!r.first_token) r.first_token = now_s();
     rt.emplace_back(now_s(), n);
     while (rt.size() > kRateSamples) rt.pop_front();
+    AnswerLive& a = st.answer ? *st.answer : st.answer.emplace();
     for (const Event& ev : evs) {
-        if (ev.kind == EventKind::kReasoning) st["phase"] = "thinking";
-        else if (ev.kind == EventKind::kContent) st["phase"] = "answering";
+        if (ev.kind == EventKind::kReasoning) r.phase = "thinking";
+        else if (ev.kind == EventKind::kContent) r.phase = "answering";
         else if (ev.kind == EventKind::kToolStart) {
-            st["phase"] = "writing a tool call: " + ev.call->name;
-            st["tool"] = ev.call->name;
+            r.phase = "writing a tool call: " + ev.call->name;
+            a.tool = ev.call->name;
         } else if (ev.kind == EventKind::kToolCall) {
-            st["phase"] = "tool call complete";
+            r.phase = "tool call complete";
         }
-        std::string tail = jstr(st, "tail") + ev.text;
+        std::string tail = a.tail + ev.text;
         if (tail.size() > kTailBytes) tail = tail.substr(tail.size() - kTailBytes);
         // a character cut at the start is dropped (the Python tail counted characters)
         size_t i = 0;
         while (i < tail.size() && ((unsigned char) tail[i] & 0xC0) == 0x80) ++i;
-        st["tail"] = tail.substr(i);
+        a.tail = tail.substr(i);
     }
 }
 
-double Service::progress_line(double last_print, json& st, double every) {
+double Service::progress_line(double last_print, const RequestLive& st, double every) {
     // a progress line in the server window every `every` seconds while a request runs
     const double now = now_s();
     if (now - last_print < every) return last_print;
-    json s;
+    RequestStatus s;
     {
         std::lock_guard<std::mutex> lk(status_mu);
-        s = st;
+        if (st.req) s = *st.req;
+        else s.started = now;
     }
-    const double el = now - (jget(s, "started").is_number() ? s["started"].get<double>() : now);
+    const double el = now - s.started;
     char buf[256];
-    if (jget(s, "first_token").is_null()) {
+    if (!s.first_token) {
         auto with_commas = [](int64_t v) {
             std::string d = std::to_string(v), out;
             for (size_t i = 0; i < d.size(); ++i) {
@@ -1533,20 +1551,19 @@ double Service::progress_line(double last_print, json& st, double every) {
             return out;
         };
         const auto pr = engine->progress().read;
-        const std::string done =
-            pr && pr->second
-                ? with_commas(pr->first) + " of " + with_commas(pr->second)
-                : with_commas(jget(s, "prompt_tokens").is_number() ? s["prompt_tokens"].get<int64_t>() : 0);
+        const std::string done = pr && pr->second ? with_commas(pr->first) + " of " + with_commas(pr->second)
+                                                  : with_commas(s.prompt_tokens.value_or(0));
         std::snprintf(buf, sizeof buf, "[lamina] reading the prompt: %s tokens, %.0f s so far", done.c_str(), el);
     } else {
-        const int64_t gen = s["generated"].get<int64_t>();
+        const int64_t gen = s.generated.value_or(0);
         // the span floored as the live rate floors it: at the first token the rate is not a rate yet
-        const double r = (double) gen / std::max(kRateFloorS, now - s["first_token"].get<double>());
-        const std::string limit = jstr(s, "phase") == "thinking" && truthy(jget(s, "thinking_budget"))
-                                      ? "budget " + py_repr_value(s["thinking_budget"]) + " (max " +
-                                            py_repr_value(jget(s, "max_tokens")) + ")"
-                                      : "max " + py_repr_value(jget(s, "max_tokens"));
-        std::snprintf(buf, sizeof buf, "[lamina] %s: %lld of %s tokens, %.1f tok/s, %.0f s", jstr(s, "phase").c_str(),
+        const double r = (double) gen / std::max(kRateFloorS, now - *s.first_token);
+        const json max_tokens = s.max_tokens ? json(*s.max_tokens) : json(nullptr);
+        const std::string limit =
+            s.phase == "thinking" && s.thinking_budget.value_or(0)
+                ? "budget " + py_repr_value(json(*s.thinking_budget)) + " (max " + py_repr_value(max_tokens) + ")"
+                : "max " + py_repr_value(max_tokens);
+        std::snprintf(buf, sizeof buf, "[lamina] %s: %lld of %s tokens, %.1f tok/s, %.0f s", s.phase.c_str(),
                       (long long) gen, limit.c_str(), r, el);
     }
     say(buf);

@@ -51,6 +51,37 @@ struct Prepared {
     int64_t max_new = 0;
 };
 
+/// A request's figures on the live status (/status, the Monitor's live card, /metrics): set as it starts and as it
+/// runs, kept after it (the last one's); an image job sets its own (no tokens)
+struct RequestStatus {
+    std::string phase;
+    std::optional<int64_t> prompt_tokens, generated;
+    double started = 0;
+    std::optional<double> first_token;   ///< none before the first token
+    std::optional<int64_t> max_tokens;
+    int reasoning_recoveries = 0;
+    std::optional<int64_t> thinking_budget;
+};
+/// a text request's answer while it runs: the tool call it writes (none: null) and the answer's end (#212: not kept
+/// once it is done)
+struct AnswerLive {
+    std::optional<std::string> tool;
+    std::string tail;
+};
+/// a request's live status: the server's, or with batch slots each request's own (the server shows the newest)
+struct RequestLive {
+    bool busy = false;
+    std::optional<RequestStatus> req;                                     ///< since the first request
+    std::optional<AnswerLive> answer;                                     ///< while a text request runs
+    bool reading() const { return busy && !(req && req->first_token); }   ///< no token yet
+};
+/// what the server does now (GET /status): the requests waiting for their turn, the running one's (or the last's)
+struct LiveStatus {
+    int64_t queued = 0;
+    RequestLive cur;
+    json to_json() const;   ///< busy, queued, the request's figures, then the answer's
+};
+
 /// Service::unload's answer, /unload's and /v1/unload's "status"
 enum class UnloadResult { kUnloaded, kNotLoaded, kBusy };
 inline const char* unload_result_name(UnloadResult r) {
@@ -123,7 +154,7 @@ public:
     std::unique_ptr<PromptEncoder> prompts;
     std::mutex status_mu;
     std::condition_variable admission_changed;
-    json status = {{"busy", false}, {"queued", 0}};
+    LiveStatus status;
     std::deque<std::pair<double, int64_t>> rate;   ///< (time, generated) for the live tok/s window
     std::deque<json> history;                      ///< the last finished requests, newest last
     Totals totals;
@@ -240,8 +271,8 @@ public:
 private:
     void run_inner(const std::vector<int32_t>& ids, bool thinking, const json& tools, int64_t max_new, json sampling,
                    Cancel& cancel, std::optional<std::string> force, const Sink& sink);
-    void note(int64_t n, const std::vector<Event>& evs, json& st, std::deque<std::pair<double, int64_t>>& rt);
-    double progress_line(double last_print, json& st, double every = 1.0);
+    void note(int64_t n, const std::vector<Event>& evs, RequestLive& st, std::deque<std::pair<double, int64_t>>& rt);
+    double progress_line(double last_print, const RequestLive& st, double every = 1.0);
     json note_unreadable_tool_images(json& messages, Cancel* cancel);
     /// the request's videos planned, in prompt order (a tool's video that cannot be read becomes a note, as its
     /// picture does); RequestError for a user's
@@ -250,10 +281,10 @@ private:
     /// group's tags (Qwen's <|vision_start|> <|vision_end|>; Hy4's picture tags inside its video tags), the pad then
     /// a row a cell as a picture's
     std::string video_text(const VideoJob& v) const;
-    double rate_of(const json& s, const std::deque<std::pair<double, int64_t>>& rt);
+    double rate_of(const RequestLive& s, const std::deque<std::pair<double, int64_t>>& rt);
 
     std::timed_mutex fifo_;
-    std::map<const json*, std::pair<json*, std::deque<std::pair<double, int64_t>>*>> live_reqs_;
+    std::map<const RequestLive*, std::pair<RequestLive*, std::deque<std::pair<double, int64_t>>*>> live_reqs_;
     std::thread idle_thread_;
     std::atomic<bool> stopping_{false};
     mutable std::mutex shared_mu_;

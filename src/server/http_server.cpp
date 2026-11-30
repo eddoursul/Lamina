@@ -690,9 +690,9 @@ void get_slots(Exchange& x) {
     int64_t in_use;
     {
         std::lock_guard<std::mutex> lk(svc.status_mu);
-        busy = truthy(jget(svc.status, "busy"));
+        busy = svc.status.cur.busy;
         // llama.cpp's name for what the slot's context holds (#562: a context meter divides it by n_ctx)
-        in_use = jget(svc.status, "prompt_tokens").is_number() ? svc.status["prompt_tokens"].get<int64_t>() : 0;
+        in_use = svc.status.cur.req ? svc.status.cur.req->prompt_tokens.value_or(0) : 0;
     }
     json slots = json::array();
     const json view = svc.engine->batch() ? svc.engine->slots_view() : json(nullptr);
@@ -718,7 +718,7 @@ void get_status(Exchange& x) {
     json s;
     {
         std::lock_guard<std::mutex> lk(svc.status_mu);
-        s = svc.status;
+        s = svc.status.to_json();
     }
     if (truthy(jget(s, "busy")) && jget(s, "started").is_number()) {
         s["elapsed_s"] = py_round(now_s() - s["started"].get<double>(), 1);
@@ -890,14 +890,14 @@ std::string image_turn(Service& svc, images::ImageGen& gen, const images::Job& j
                        const std::function<void()>& work) {
     {
         std::lock_guard<std::mutex> lk(svc.status_mu);
-        svc.status["queued"] = svc.status["queued"].get<int64_t>() + 1;
+        ++svc.status.queued;
     }
     bool queued = true;
     auto unqueue = [&] {
         if (!queued) return;
         queued = false;
         std::lock_guard<std::mutex> lk(svc.status_mu);
-        svc.status["queued"] = svc.status["queued"].get<int64_t>() - 1;
+        --svc.status.queued;
     };
     std::string policy;
     try {
@@ -921,14 +921,14 @@ std::string image_turn(Service& svc, images::ImageGen& gen, const images::Job& j
         }
         {
             std::lock_guard<std::mutex> lk(svc.status_mu);
-            for (const auto& [k, v] : std::vector<std::pair<const char*, json>>{{"busy", true},
-                                                                                {"phase", "generating an image"},
-                                                                                {"started", now_s()},
-                                                                                {"first_token", nullptr},
-                                                                                {"prompt_tokens", nullptr},
-                                                                                {"generated", nullptr},
-                                                                                {"max_tokens", nullptr}})
-                svc.status[k] = v;
+            svc.status.cur.busy = true;
+            RequestStatus& job_req = svc.status.cur.req ? *svc.status.cur.req : svc.status.cur.req.emplace();
+            job_req.phase = "generating an image";
+            job_req.started = now_s();
+            job_req.first_token.reset();
+            job_req.prompt_tokens.reset();
+            job_req.generated.reset();
+            job_req.max_tokens.reset();
         }
         const bool unloaded = policy == "unload";
         if (unloaded) {
@@ -945,7 +945,7 @@ std::string image_turn(Service& svc, images::ImageGen& gen, const images::Job& j
                 }
             }
             std::lock_guard<std::mutex> lk(svc.status_mu);
-            svc.status["busy"] = false;
+            svc.status.cur.busy = false;
             svc.last_request_at = now_s();
         };
         try {
@@ -1800,8 +1800,7 @@ void do_post(Service& svc, HttpServer& server, const httplib::Request& req, http
                 if (!turn.owns_lock()) throw ModelBusy("a request is running or queued");
                 {
                     std::lock_guard<std::mutex> lk(svc.status_mu);
-                    if (truthy(jget(svc.status, "busy")) || truthy(jget(svc.status, "queued")))
-                        throw ModelBusy("a request is running or queued");
+                    if (svc.status.cur.busy || svc.status.queued) throw ModelBusy("a request is running or queued");
                 }
                 svc.ensure_loaded();
                 {
