@@ -267,7 +267,6 @@ __global__ void __launch_bounds__(kTB) ctrl_apply_kernel(CtrlIn a) {
 // ---------------------------------------------------------------------------------------------- a layer split
 /// The rows that carry a forward's state from a card to the next one: T rows of each of n buffers ([cap][N] each)
 /// packed in a row for the copy (OUT), and unpacked on the other side.  Grid (ceil(N / 4 / kTB), T, n).
-constexpr int kCarry = 12;
 struct CarryIn {
     float* buf[kCarry];
     float* pack;
@@ -680,17 +679,6 @@ template <int R4> __global__ void __launch_bounds__(kWide) q_bias_kernel(QbIn a)
 }
 
 // ---------------------------------------------------------------------------------------------- the cells
-/// A visit's cells: K and V of each position, HK heads of D values, halves or q8_0 blocks.  A window visit keeps a ring
-/// of `cap` cells (position p in slot p % cap, cap the window and a forward's rows); a full visit a range from position
-/// `first`.
-struct Cells {
-    uint8_t* k;   // [cap][HK][D] halves, or [cap][HK][D / 32] q8_0 blocks
-    uint8_t* v;
-    int64_t first;   // a range's first position (0 for a ring)
-    int64_t cap;     // cells
-    int ring;        // 1: slot = pos % cap
-    int q8;          // 1: q8_0 blocks (34 bytes a 32 values), else halves
-};
 __device__ __forceinline__ int64_t cell_slot(const Cells& c, int64_t pos) {
     return c.ring ? pos % c.cap : pos - c.first;
 }
@@ -782,38 +770,7 @@ template <int R4> __global__ void __launch_bounds__(kWide) qkv_cells_kernel(QbIn
 }
 
 // ---------------------------------------------------------------------------------------------- the attention
-/// A decode forward's rows against a visit's cells, in stretches: attn_rows_kernel (with the chunks' kernel, below)
-/// keeps for a row and query head each stretch's largest logit m, the sum of exp(logit - m) and that-weighted sum of
-/// V (D values): the softmax's partial sums, which attn_out_kernel joins over the stretches (another card's cells send
-/// theirs joined: attn_join_kernel).  logit = q . k / sqrt(D) + bias[min(distance, ext)]; a cell after the row, or
-/// outside a window layer's `win` positions, is left out.
-struct AttnIn {
-    Cells c;
-    const float* q;        // [T][H][D]
-    const float* bias;     // [T][H][ext + 1]
-    const int32_t* pos;    // [T]
-    const int32_t* live;   // the cells in use: a range's count (its positions first
-                           // .. first + *live - 1), a ring's last position + 1
-    const int32_t* dyn;    // a ring: null, its every slot, `chunk` cells a stretch; else the stretches from the device
-                           // (a launch captured in a graph serves any number of cells) {cells a stretch, stretches in
-                           // use, the first slot}, going on past its end to its start.  A range: {the first cell in
-                           // use, stretches in use, the first one's number}, stretch_lo's stretches
-    float* part;           // [T][H][n_chunks][D + 2]: m, s, the D sums (D: 128)
-    int H, HK, ext, win;   // win: a window layer's cells (0: every cell)
-    int chunk, n_chunks;
-};
-/// A range's stretches that do not depend on how many cells it has (so a row's sums are the same whatever was scored
-/// with it, and whenever): stretch i starts at this cell - 32 of 128 cells, 64 of 512, then of 2,048 (590 for 2^20).
-__host__ __device__ __forceinline__ long long stretch_lo(int i) {
-    return i < 32 ? i * 128LL : i < 96 ? 4096 + (i - 32) * 512LL : 36864 + (i - 96) * 2048LL;
-}
-/// The stretches that cover a range's first `cells` cells, and the one that holds cell `cell`
-__host__ __device__ __forceinline__ int stretches(long long cells) {
-    if (cells <= 4096) return (int) ((cells + 127) / 128);
-    if (cells <= 36864) return 32 + (int) ((cells - 4096 + 511) / 512);
-    return 96 + (int) ((cells - 36864 + 2047) / 2048);
-}
-__host__ __device__ __forceinline__ int stretch_of(long long cell) { return stretches(cell + 1) - 1; }
+// (AttnIn, the attention's arguments, and the stretches a range's cells are scored in: inkling2_types.hpp)
 
 /// The stretches' partial sums joined with the zero sink, times sigmoid(gate): the attention's output of T rows as
 /// floats ([T][H * D]) and as its q8_1 image.  A block a row and a query head; D threads (a warp a q8_1 block).
@@ -1011,7 +968,6 @@ struct PlanIn {
     int T, E, top_k;
     float scale;
 };
-constexpr int kExpertMax = lamina::inkling2::sizes::kExpertMax;
 constexpr int kTopMax = 32;
 /// An expert's score as the picks rank it (a non-finite router row picks each expert once: NaN as the least of the
 /// finite), and the mark of one picked
@@ -1617,7 +1573,6 @@ struct TcIn {
                         // first one's to `part`)
     const __half* qh;   // not null: q as halves in place of `q` (a cell card's copy, rounded as the kernel rounds)
 };
-constexpr int kTcSegs = 8;   // segments at most
 /// q as halves, two values a thread as the chunk kernel rounds them (__floats2half2_rn): a cell card's copy of a
 /// chunk's q, half the bytes over the link
 __global__ void q_halves_kernel(const float* __restrict__ q, __half2* __restrict__ h, long long n2) {

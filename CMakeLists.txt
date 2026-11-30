@@ -888,7 +888,10 @@ if(LAMINA_NATIVE_EXPERTS)
 
     # Inkling 2 (GGUF architectures inkling2 and inkling2_loop): its own engine path, a library `lamina-engine` switches
     # to for such a model, and lamina-inkling2 wraps on its own.  Fast math as ggml-cuda (llama.cpp, the reference).
-    add_library(lamina_inkling2 STATIC src/inkling2/inkling2_engine.cu src/inkling2/inkling2_load.cpp)
+    add_library(lamina_inkling2 STATIC src/inkling2/inkling2_engine.cu src/inkling2/inkling2_engine.cpp
+                src/inkling2/inkling2_cards.cpp src/inkling2/inkling2_experts.cpp
+                src/inkling2/inkling2_lots.cpp src/inkling2/inkling2_state.cpp
+                src/inkling2/inkling2_serve.cpp src/inkling2/inkling2_load.cpp)
     target_include_directories(lamina_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(lamina_inkling2 PRIVATE lamina_core lamina_engine lamina_kernels lamina_kernels_cpu
