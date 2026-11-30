@@ -214,7 +214,7 @@ public:
 private:
     bool capture(int T, std::string& err);
     bool capture_commit(std::string& err);
-    bool record_window(int T, cudaStream_t cs, std::string& err);
+    class WindowRecorder;   // one window size's graph, as captured (verify.cpp)
 
     lamina::kernels::SamplerParams sampling_ = [] {
         lamina::kernels::SamplerParams s;

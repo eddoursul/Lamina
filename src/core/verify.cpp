@@ -51,6 +51,8 @@
 #include <tuple>
 
 namespace lamina::core {
+using namespace lamina::kernels;
+
 namespace {
 
 constexpr float EPS = 1e-6f;
@@ -503,619 +505,739 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
 // so the CPU computes A's experts of layer l while the GPU runs B's mixer and router of layer l, and B's experts
 // while the GPU combines A and runs A's layer l+1.  B's mixer only needs A's mixer of the same layer (K/V, GDN
 // state), never A's experts, so nothing waits that did not wait before.  Every token's arithmetic is unchanged.
-bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
-    using namespace lamina::kernels;
-    const ModelGeometry& g = *g_;
-    const WeightTable& wt = *wt_;
-    SessionState& ss = *ss_;
-    const int64_t N = g.n_embd, HC = g.hc, K = ss.k, C = g.ssm_conv_channels, ZV = g.ssm_value_dim;
-    const int64_t HV = g.ssm_v_heads, HK = g.ssm_k_heads, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
-    const int64_t IQ = g.idx_q_heads, ID = g.idx_key_dim, NE = g.n_expert, MT = max_t_;
-    const QsaShapes s = lamina::kernels::qsa_shapes(g);
-    const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
-    const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
-    const int64_t TS = (s.idx_block - 1) * ID;
-    const bool ple_on = ss.ple.ready();
-    auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
+//
+// The window's graph is the capturing thread's sequence of calls, each stream's in the order they are made: events
+// are recorded again every layer and each wait takes the latest record, every branch joins the main stream before
+// the capture ends, and nothing inside allocates or synchronizes.  WindowRecorder makes them for one window size
+// (capture): its methods are the window's steps, record() calls them in order.
+class Verifier::WindowRecorder {
+public:
+    WindowRecorder(Verifier& owner, int window, cudaStream_t stream, std::string& error);
+    /// The window's calls in their order; false, with `err` set, at the first that fails.
+    bool record();
+
+private:
+    float* Rt(int t) const { return ver.R_ + (size_t) t * HC * N; }
     // a control vector after layer l's FFN write (core/control_vector.hpp): its kernel applies the write itself
-    auto cvec = [&](int64_t l) {
-        const WeightRef* w = LayerView(wt, l).get("cvec");
-        return w != nullptr ? (const float*) w->data : nullptr;
-    };
-    const int G = (split_ && T >= 2) ? 2 : 1;
-    const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
-    groups_[T] = G;
+    const float* cvec(int64_t l) const;
     // --window-profile: row l < n_layers holds layer l's stages, row n_layers the window's own stamps
-    auto stamp = [&](int64_t row, int i, cudaStream_t st) {
-        if (prof_ != nullptr && G == 1) gpu_stamp(prof_->at(T, row, i), st);
-    };
-    stamp(g.n_layers, 0, cs);
+    void stamp(int64_t row, int i, cudaStream_t st) const;
     // the layer's short branches: `fork` starts stream `to` from the main stream's work so far, `mark` records what
     // `from` has queued, `wait` makes the main stream wait for a mark
-    auto fork = [&](cudaStream_t to, cudaEvent_t ev) {
-        if (cudaEventRecord(ev, cs) == cudaSuccess && cudaStreamWaitEvent(to, ev, 0) == cudaSuccess) return true;
-        err = "verify: a branch could not fork";
-        return false;
-    };
-    auto mark = [&](cudaStream_t from, cudaEvent_t ev) {
-        if (cudaEventRecord(ev, from) == cudaSuccess) return true;
-        err = "verify: a branch could not join";
-        return false;
-    };
-    auto wait = [&](cudaEvent_t ev) {
-        if (cudaStreamWaitEvent(cs, ev, 0) == cudaSuccess) return true;
-        err = "verify: a branch could not join";
-        return false;
-    };
-
-    // ---- the window's inputs, from mapped staging; the residency snapshot on the shared expert's branch (the first
-    // hit plan waits for it)
-    copy_i32_from_mapped(tok_, io_.tok.d, T, cs);
-    copy_i32_from_mapped(step_, io_.step.d, (int64_t) T * kStepCount, cs);
-    copy_i32_from_mapped(pos_, io_.pos.d, (int64_t) T * NH, cs);
-    if (cudaEventRecord(shfork_, cs) != cudaSuccess || cudaStreamWaitEvent(shs_, shfork_, 0) != cudaSuccess) {
-        err = "verify: the residency copy could not fork";
-        return false;
-    }
-    copy_from_mapped((float*) res_, (const float*) io_.res.d, res_words_, shs_);   // int32 words, copied as they are
-    if (cudaEventRecord(res_ready_, shs_) != cudaSuccess) {
-        err = "verify: the residency copy could not join";
-        return false;
-    }
-    // the PLE block's key and value projections read only the window's PLE rows: on a branch from the window's start,
-    // beside layer 0 (from jesdga95/basalt 2ad5813), for every token at once (each row's bits as in its own call);
-    // layer 1 joins it
-    const bool ple_beside = ple_on && ss.ple.w.key_bf16 != nullptr;
-    if (ple_beside) {
-        if (!fork(ples_, plefork_)) return false;
-        wait_flag_ge(io_.pleflag.d, 1, ples_);   // the host reads the rows while layer 0 runs
-        copy_from_mapped(ple_, io_.ple.d, (int64_t) T * N, ples_);
-        try {
-            bf16_gemv_fp32_mmvf_multi(ple_, ss.ple.w.key_bf16, ple_key_, N, NG_HC_DIM, T, ples_);
-            bf16_gemv_fp32_mmvf_multi(ple_, ss.ple.w.value_bf16, ple_val_, N, N, T, ples_);
-        } catch (const std::exception& e) {
-            err = std::string("verify PLE: ") + e.what();
-            return false;
-        }
-        if (!mark(ples_, plejoin_)) return false;
-    }
-
-    // ---- the embeddings, broadcast to the hc streams
-    embed_->gather_dev(tok_, T, emb_, cs);   // the GGUF-form table
-    broadcast_streams(emb_, R_, N, (int) HC, T, cs);
-
+    bool fork(cudaStream_t to, cudaEvent_t ev);
+    bool mark(cudaStream_t from, cudaEvent_t ev);
+    bool wait(cudaEvent_t ev);
     // set_predict: this layer's FFN read also estimates the next layer's FFN input (that layer's read of this state,
     // its gates their running average over the windows), and on a side branch forked after the read the next layer's
     // router runs on it with that layer's logit bias.  When learning, the FFN read of a layer the previous one
     // predicts keeps its gates' average, and the layer corrects its bias by its own logits on that branch.
-    auto predicts = [&](int64_t l) { return predict_ != nullptr && G == 1 && l + 1 < g.n_layers; };
-    auto corrects = [&](int64_t l) { return learn_ && l > 0 && predicts(l - 1); };
-    auto branches = [&](int64_t l) { return predicts(l) || corrects(l); };
+    bool predicts(int64_t l) const { return ver.predict_ != nullptr && G == 1 && l + 1 < g.n_layers; }
+    bool corrects(int64_t l) const { return ver.learn_ && l > 0 && predicts(l - 1); }
+    bool branches(int64_t l) const { return predicts(l) || corrects(l); }
 
+    // the window's steps
+    bool inputs();
+    bool ple_branch();
+    void embeddings();
+    bool shared(int64_t l, int grp);
+    bool pre(int64_t l, int grp);    // a layer of a token group up to the ring
+    bool post(int64_t l, int grp);   // its experts and the combine
+    bool head();
+
+    Verifier& ver;
+    const ModelGeometry& g;
+    const WeightTable& wt;
+    SessionState& ss;
+    const int T;
+    const cudaStream_t cs;
+    std::string& err;
+    const int64_t N, HC, K, C, ZV, HV, HK, NH, HD, NKV, IQ, ID, NE, MT;
+    const QsaShapes s;
+    const GrShapes hc_shape;
+    const uint64_t gdn_floats;
+    const int64_t HS, TS;
+    const bool ple_on;
+    const int G;                // token groups: 2 in a split window
+    const int tb_[2], te_[2];   // each group's tokens [tb, te)
+    // the PLE block's key and value projections read only the window's PLE rows: on a branch from the window's start,
+    // beside layer 0 (from jesdga95/basalt 2ad5813), for every token at once (each row's bits as in its own call);
+    // layer 1 joins it
+    const bool ple_beside;
+    const bool beside;   // the shared expert on a branch of its own (a window of one token group: shared())
     // per-layer state indices (GDN and QSA layers are numbered separately)
-    std::vector<int64_t> gdn_idx((size_t) g.n_layers, -1), qsa_idx((size_t) g.n_layers, -1);
-    {
-        int64_t qi = 0, gi = 0;
-        for (int64_t l = 0; l < g.n_layers; ++l) {
-            if (is_qsa_layer(g, l)) qsa_idx[(size_t) l] = qi++;
-            else gdn_idx[(size_t) l] = gi++;
-        }
+    std::vector<int64_t> gdn_idx, qsa_idx;
+};
+
+Verifier::WindowRecorder::WindowRecorder(Verifier& owner, int window, cudaStream_t stream, std::string& error)
+    : ver(owner), g(*owner.g_), wt(*owner.wt_), ss(*owner.ss_), T(window), cs(stream), err(error), N(g.n_embd),
+      HC(g.hc), K(ss.k), C(g.ssm_conv_channels), ZV(g.ssm_value_dim), HV(g.ssm_v_heads), HK(g.ssm_k_heads),
+      NH(g.n_head), HD(g.head_dim), NKV(g.n_head_kv), IQ(g.idx_q_heads), ID(g.idx_key_dim), NE(g.n_expert),
+      MT(owner.max_t_), s(qsa_shapes(g)), hc_shape{g.n_embd, g.hc, g.hc_lr},
+      gdn_floats((uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1)),
+      HS((int64_t) NG_HIST * NG_HC_DIM), TS((s.idx_block - 1) * ID), ple_on(ss.ple.ready()),
+      G((owner.split_ && T >= 2) ? 2 : 1), tb_{0, (T + 1) / 2}, te_{G == 2 ? (T + 1) / 2 : T, T},
+      ple_beside(ple_on && ss.ple.w.key_bf16 != nullptr), beside(G == 1), gdn_idx((size_t) g.n_layers, -1),
+      qsa_idx((size_t) g.n_layers, -1) {
+    int64_t qi = 0, gi = 0;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        if (is_qsa_layer(g, l)) qsa_idx[(size_t) l] = qi++;
+        else gdn_idx[(size_t) l] = gi++;
     }
+}
 
-    // the shared expert: in a window of one token group on a branch of its own forked after the FFN read (`efork_`),
-    // beside the router and the routed experts (joined before the combine); in a split window inline.  It ends with
-    // its down projection: the combine applies its scalar gate, whose logits come from a branch of their own.
-    const bool beside = G == 1;
-    auto shared = [&](int64_t l, int grp) -> bool {
-        const int tb = tb_[grp], te = te_[grp], n = te - tb;
-        const LayerView v(wt, l);
-        const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
-                        *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
-        if (!wgi || !wsg || !wsu || !wsd) return false;
-        if (!native_of(wsg, v.name("ffn_gate_shexp.weight"), err) ||
-            !native_of(wsu, v.name("ffn_up_shexp.weight"), err) ||
-            !native_of(wsd, v.name("ffn_down_shexp.weight"), err))
-            return false;
-        NativeSharedWeights nsw;
-        nsw.gate_type = wsg->native_type;
-        nsw.gate_data = wsg->native_data;
-        nsw.up_type = wsu->native_type;
-        nsw.up_data = wsu->native_data;
-        nsw.down_type = wsd->native_type;
-        nsw.down_data = wsd->native_data;
-        nsw.q8_1 = xq_;   // the main stream's next use is the next layer's mixer
-        nsw.q8_1_il = xil_;
-        cudaStream_t ws = cs, gs = cs;
-        if (beside) {
-            if (cudaStreamWaitEvent(shs_, efork_, 0) != cudaSuccess ||
-                cudaStreamWaitEvent(sgs_, efork_, 0) != cudaSuccess) {
-                err = "verify: the shared expert's branch could not fork";
-                return false;
-            }
-            ws = shs_;
-            gs = sgs_;
-        }
-        try {
-            shared_expert_multi(n, mixed_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
-                                sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, ws, gs);
-        } catch (const std::exception& e) {
-            err = std::string("verify shared expert: ") + e.what();
-            return false;
-        }
-        if (beside) {
-            stamp(l, WindowProfile::kLayerStamps, shs_);
-            if (cudaEventRecord(shjoin_, shs_) != cudaSuccess || cudaEventRecord(sgjoin_, sgs_) != cudaSuccess) {
-                err = "verify: the shared expert's branch could not join";
-                return false;
-            }
-        }
-        return true;
-    };
+const float* Verifier::WindowRecorder::cvec(int64_t l) const {
+    const WeightRef* w = LayerView(wt, l).get("cvec");
+    return w != nullptr ? (const float*) w->data : nullptr;
+}
 
-    // ---------------------------------------------------------------- pre(l, group): up to the ring
-    auto pre = [&](int64_t l, int grp) -> bool {
-        const int tb = tb_[grp], te = te_[grp], n = te - tb;
-        stamp(l, 0, cs);
-        const LayerView v(wt, l);
-        const char* pfx[2] = {"hc_attn_", "hc_ffn_"};
-        const WeightRef *wn[2], *wd[2], *wu[2], *wi[2];
-        for (int h = 0; h < 2; ++h) {
-            wn[h] = need(v, (std::string(pfx[h]) + "norm.weight").c_str(), err);
-            wd[h] = need(v, (std::string(pfx[h]) + "down.weight").c_str(), err);
-            wu[h] = need(v, (std::string(pfx[h]) + "up.weight").c_str(), err);
-            wi[h] = need(v, (std::string(pfx[h]) + "inject.weight").c_str(), err);
-            if (!wn[h] || !wd[h] || !wu[h] || !wi[h]) return false;
-        }
-        // the previous layer's FFN write, folded into this layer's first read (a control vector after it applied it)
-        bool pending = l > 0 && cvec(l - 1) == nullptr;
-        // the projections of the group's tokens: 2+ tokens are quantized with the interleaved copy the multi-token
-        // kernels read
-        auto quant = [&](const float* x, int64_t n_in) {
-            if (n >= 2) native_quantize_q8_1_il(x, xq_, xil_, (int) n_in, n, cs);
-            else native_quantize_q8_1(x, xq_, (int) n_in, n, cs);
-        };
-        auto mm = [&](int type, const void* w, float* y, int64_t n_in, int64_t n_out, cudaStream_t ps) {
-            native_mmvq_il(type, w, xq_, xil_, y, (int) n_in, (int) n_out, n, ps);
-        };
-        auto proj = [&](const WeightRef* w, float* y, int64_t n_in, int64_t n_out, cudaStream_t ps) {   // after quant
-            mm(w->native_type, w->native_data, y, n_in, n_out, ps);
-        };
-        if (l == 1 && ple_on) {
-            if (grp == 0 && ple_beside) {
-                if (!wait(plejoin_)) return false;
-            } else if (grp == 0) {   // the host reads the rows while layer 0 runs
-                wait_flag_ge(io_.pleflag.d, 1, cs);
-                copy_from_mapped(ple_, io_.ple.d, (int64_t) T * N, cs);
-            }
-            if (pending)
-                for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
-            // the PLE block: the group's projections with each weight read once, then the rest of the block over its
-            // tokens in order, which leaves the history after each of them for the commit
-            const PleWeights& pw = ss.ple.w;
-            const float* emb = ple_ + tb * N;
-            float* key = ple_key_ + (size_t) tb * NG_HC_DIM;
-            float* norm = ple_norm_ + (size_t) tb * NG_HC_DIM;
-            try {
-                if (!ple_beside) {
-                    quant(emb, N);
-                    mm(pw.key_native_type, pw.key_native_data, key, N, NG_HC_DIM, cs);
-                    bf16_gemv_fp32_mmvf_multi(emb, pw.value_bf16, ple_val_ + tb * N, N, N, n, cs);
-                }
-                const NativePleTokensBuffers pb{ple_nkey_ + (size_t) tb * NG_HC_DIM,  norm, ple_gate_ + tb * HC,
-                                                ple_gated_ + (size_t) tb * NG_HC_DIM, norm, Rt(tb)};
-                native_ple_postops_tokens(key, Rt(tb), ple_val_ + tb * N, ss.ple.hist, pw, pb, n, cs,
-                                          hist_snap_ + (size_t) tb * HS);
-            } catch (const std::exception& e) {
-                err = std::string("verify PLE: ") + e.what();
-                return false;
-            }
-            pending = false;
-        }
-        auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out, float* gate_ema,
-                                 const float* est_norm, const float* est_gates) {
-            FusedGrArgs fa[kFusedGrMaxT];
-            for (int t = tb; t < te; ++t) {
-                FusedGrArgs& a = fa[t - tb];
-                a.R = Rt(t);
-                a.R_out = Rt(t);
-                a.apply = apply;
-                a.bo_prev = bo_ + t * N;
-                a.inj_prev = inj_prev + t * HC;
-                a.w_norm = (const float*) wn[half]->data;
-                a.w_down = (const uint16_t*) wd[half]->data;
-                a.w_up = (const uint16_t*) wu[half]->data;
-                a.w_inject = (const uint16_t*) wi[half]->data;
-                a.q_down = wd[half]->hc_codes;
-                a.s_down = wd[half]->hc_scales;
-                a.q_up = wu[half]->hc_codes;
-                a.s_up = wu[half]->hc_scales;
-                a.eps = EPS;
-                a.lo = lo_ + t * g.hc_lr;
-                a.rs = rs_ + t * HC;
-                a.inject_out = inj_out + t * HC;
-                a.mixed = mixed_ + t * N;
-                a.gate_ema = gate_ema;
-                a.est_norm = est_norm;
-                a.est_gates = est_gates;
-                a.est = pmixed_ + t * N;
-            }
-            fused_gr_read_multi(fa, n, grs_, cs);
-        };
-        gr_read_group(0, pending, inj2_, inj_, nullptr, nullptr, nullptr);
-        stamp(l, 1, cs);
-        float* xm = mixed_ + tb * N;
-        try {
-            if (!is_qsa_layer(g, l)) {
-                // ======================= GDN =======================
-                const WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
-                                *wout = need(v, "ssm_out.weight", err), *wa = need(v, "ssm_alpha.weight", err),
-                                *wb = need(v, "ssm_beta.weight", err), *wc = need(v, "ssm_conv1d.weight", err),
-                                *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
-                                *wsa = need(v, "ssm_a", err);
-                if (!wqkv || !wg || !wout || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
-                if (!native_of(wqkv, v.name("attn_qkv.weight"), err) ||
-                    !native_of(wg, v.name("attn_gate.weight"), err) || !native_of(wout, v.name("ssm_out.weight"), err))
-                    return false;
-                const int64_t gi = gdn_idx[(size_t) l];
-                float* state = ss.gdn_state + (size_t) gi * gdn_floats;
-                float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                float* qkv = qkv_L_ + (size_t) gi * MT * C;
-                float* hb = h_L_ + (size_t) gi * MT * C;
-                float* gate = gate_L_ + (size_t) gi * MT * HV;
-                float* beta = beta_L_ + (size_t) gi * MT * HV;
-                // beside qkv and the conv: alpha/beta (a few blocks, latency-bound) and the gate projection, joined
-                // before the recurrence.  qkv's grid is recorded first, so it is dispatched first and the conv runs
-                // beside the gate projection's last blocks.
-                if (!fork(side_, bfork_)) return false;
-                gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
-                             (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
-                             (int) HV, n, side_);
-                if (!mark(side_, bjoin_)) return false;
-                quant(xm, N);
-                if (!fork(shs_, pfork_)) return false;
-                proj(wqkv, qkv + (size_t) tb * C, N, C, cs);
-                proj(wg, z_ + (size_t) tb * ZV, N, ZV, shs_);
-                if (!mark(shs_, pjoin_)) return false;
-                // a one-token window keeps its token: it advances the conv history and the state itself (commit)
-                gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb,
-                                  T == 1);
-                if (!wait(bjoin_) || !wait(pjoin_)) return false;
-                // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
-                gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
-                                    (int) HV, te, T == 1 ? one_ : nullptr, cs, tb);
-                quant(y_ + (size_t) tb * ZV, ZV);
-                proj(wout, bo_ + tb * N, ZV, N, cs);
-            } else {
-                // ======================= QSA =======================
-                const int64_t qi = qsa_idx[(size_t) l];
-                const QsaState& st = ss.qsa_states[qi];
-                const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
-                                *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
-                                *wo = need(v, "attn_output.weight", err), *wiq = need(v, "indexer.q_proj.weight", err),
-                                *wqn = need(v, "attn_q_norm.weight", err), *wkn = need(v, "attn_k_norm.weight", err),
-                                *wiqn = need(v, "indexer.q_norm.weight", err),
-                                *wikn = need(v, "indexer.k_norm.weight", err);
-                if (!wik || !wq || !wk || !wv || !wo || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
-                if (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
-                    !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err))
-                    return false;
-                // the rms norm and rope of the group's heads in one launch: rows of `cols` read at in + r * stride,
-                // token t's positions at pos_ + t * NH
-                auto norm_rope = [&](const float* in, int stride, float* out, const WeightRef* norm, int heads,
-                                     int cols, cudaStream_t ns) {
-                    native_qsa_norm_rope_tokens(in, stride, (const float*) norm->data, out, cols, n * heads, EPS,
-                                                (int) s.n_rot, rope_scaling(), pos_ + tb * NH, heads, (int) NH, ns);
-                };
-                // three branches beside the values, joined before the attention: the indexer (its key and query
-                // projections in one launch, the keys appended, the queries' block scores and top-k), the keys and the
-                // queries.  A grid is dispatched whole before a later kernel's blocks, so the keys' and values'
-                // projections go ahead of the queries' grid, and that grid waits for the indexer's projections: the
-                // append is dispatched ahead of it, and the indexer's last kernels end about when the queries' do.
-                if (!fork(side_, bfork_)) return false;
-                float* idx_raw = idx_raw_L_ + (size_t) qi * MT * ID;
-                bf16_gemv_fp32_mmvf_multi(xm, (const uint16_t*) wik->data, idx_raw + tb * ID, N, ID, n, side_,
-                                          (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, IQ * ID);
-                if (!mark(side_, iproj_)) return false;
-                const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
-                native_qsa_indexer_append_multi(idx_raw + tb * ID, step_ + tb * kStepCount + kStepPos, (int) kStepCount,
-                                                n, 0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
-                                                rope_scaling(), side_,
-                                                grp == 0 ? tail_snap_ + (size_t) qi * TS : nullptr);
-                norm_rope(qidx_ + tb * IQ * ID, (int) ID, qidx_ + tb * IQ * ID, wiqn, (int) IQ, (int) ID, side_);
-                qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n,
-                                 max_blocks_, s, scores_ + (size_t) tb * max_blocks_, side_, qsa_score_grid_blocks);
-                qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_, cap_, s,
-                               sel_ + (size_t) tb * cap_, side_);
-                if (!mark(side_, bjoin_)) return false;
-                quant(xm, N);
-                if (cudaEventRecord(pfork_, cs) != cudaSuccess || cudaStreamWaitEvent(kst_, pfork_, 0) != cudaSuccess ||
-                    cudaStreamWaitEvent(shs_, pfork_, 0) != cudaSuccess ||
-                    cudaStreamWaitEvent(shs_, iproj_, 0) != cudaSuccess) {
-                    err = "verify: a branch could not fork";
-                    return false;
-                }
-                proj(wk, kcur_ + tb * NKV * HD, N, NKV * HD, kst_);
-                norm_rope(kcur_ + tb * NKV * HD, (int) HD, kcur_ + tb * NKV * HD, wkn, (int) NKV, (int) HD, kst_);
-                if (!mark(kst_, kjoin_)) return false;
-                proj(wv, vcur_ + tb * NKV * HD, N, NKV * HD, cs);
-                proj(wq, qfull_ + tb * NH * 2 * HD, N, NH * 2 * HD, shs_);
-                // the query halves of every token's heads (rows of 2 * HD: query, then gate)
-                norm_rope(qfull_ + tb * NH * 2 * HD, (int) (2 * HD), qcur_ + tb * NH * HD, wqn, (int) NH, (int) HD,
-                          shs_);
-                if (!mark(shs_, pjoin_) || !wait(kjoin_)) return false;
-                qsa_kv_append_steps(st, g, step_ + tb * kStepCount, (int) kStepCount, kcur_ + tb * NKV * HD,
-                                    vcur_ + tb * NKV * HD, n, cs);
-                if (!wait(bjoin_) || !wait(pjoin_)) return false;
-                const QsaAttnPools pools = qsa_attn_pools(st);
-                qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount,
-                                      cap_, s, attn_scratch_ + (size_t) tb * attn_scratch_floats_,
-                                      attn32_ + tb * NH * HD, n, cs, qfull_ + tb * NH * 2 * HD);
-                quant(attn32_ + tb * NH * HD, NH * HD);
-                proj(wo, bo_ + tb * N, NH * HD, N, cs);
-            }
-        } catch (const std::exception& e) {
-            err = "verify layer " + std::to_string(l) + ": " + e.what();
-            return false;
-        }
-        stamp(l, 2, cs);
-        // the FFN read, and the next layer's estimated FFN input for the prediction (set_predict)
-        const WeightRef* wn1 = predicts(l) ? need(LayerView(wt, l + 1), "hc_ffn_norm.weight", err) : nullptr;
-        if (predicts(l) && !wn1) return false;
-        gr_read_group(1, true, inj_, inj2_, corrects(l) ? gate_ema_ + (size_t) l * HC * N : nullptr,
-                      wn1 != nullptr ? (const float*) wn1->data : nullptr,
-                      wn1 != nullptr ? gate_ema_ + (size_t) (l + 1) * HC * N : nullptr);
-        stamp(l, 3, cs);
-        // the branches that need only the FFN read fork here; they are recorded after the router, whose blocks are
-        // then dispatched first, and run beside its routing, the ring and the hit plan
-        if (beside && cudaEventRecord(efork_, cs) != cudaSuccess) {
-            err = "verify: the FFN read's branches could not fork";
-            return false;
-        }
-        // the router, the doorbell and the main GPU's routed experts - the ones its VRAM tier holds, decided here from
-        // the residency snapshot the pool reads too (it leaves their rows to the GPU)
-        if (l == 0 && grp == 0 && cudaStreamWaitEvent(cs, res_ready_, 0) != cudaSuccess) {
-            err = "verify: the residency copy could not join";
-            return false;
-        }
-        int32_t* hit_plan = dplan_ + (size_t) grp * (size_t) plan_stride_;
-        // one kernel: logits, top 10, ring, hit plan
-        const WeightRef* wr = need(v, "ffn_gate_inp.weight", err);
-        if (!wr) return false;
-        VerifyRouterArgs ra;
-        ra.x = xm;
-        ra.w = (const uint16_t*) wr->data;
-        ra.logits = logits_ + tb * NE;
-        ra.ids = ids_ + tb * K;
-        ra.weights = w_ + tb * K;
-        ra.x_out = xk_layer_[(size_t) l] || x1_layer_[(size_t) l] ? nullptr : io_.x.d + tb * N;
-        if (x1_layer_[(size_t) l]) {   // the rows the experts take, from the rotated input
-            hadamard_rows(xm, xr_ + tb * N, n, N, had_sx_, cs);
-            ra.x_rows = xr_ + tb * N;
-        }
-        ra.ids_out = io_.ids.d + tb * K;
-        ra.w_out = io_.w.d + tb * K;
-        ra.seq = io_.seq.d;
-        // the q8_1 rows for both GPUs' experts, the Q8_K rows for the CPU's
-        ra.xq1 = nat_xq_ + (size_t) tb * (N / 32) * kQ8_1Bytes;
-        ra.xq1_out = n_tiers_ > 0 || x1_layer_[(size_t) l] ? io_.xq1.d + (size_t) tb * (N / 32) * kQ8_1Bytes : nullptr;
-        ra.xk_out = xk_layer_[(size_t) l] ? io_.xk.d + (size_t) tb * (size_t) xk_stride_ : nullptr;
-        ra.xk_stride = (int) xk_stride_;
-        ra.ring = (uint32_t) (l * G + grp + 1);   // the rings so far (the host waits for this one)
-        ra.res = res_ + (size_t) l * NE;
-        ra.slot_ptr = slot_ptr_;
-        ra.plan = hit_plan;
-        ra.cap = (int) (MT * K);
-        ra.ptr_off = (int) plan_ptr_off_;
-        ra.counter = ring_count_;
-        ra.n_tok = n;
-        ra.n_embd = (int) N;
-        ra.n_expert = (int) NE;
-        try {
-            verify_router(ra, cs);
-        } catch (const std::exception& e) {
-            err = "verify layer " + std::to_string(l) + " router: " + e.what();
-            return false;
-        }
-        stamp(l, 4, cs);
-        // after the doorbell: each GPU tier's rows of this token group, taken into VRAM once its flag rises, and the
-        // wait for the CPU's rows, each on a branch beside the routed experts; then the branches forked after the FFN
-        // read: the shared expert, and the next layer's prediction
-        if (n_tiers_ > 0 && cudaEventRecord(g2fork_, cs) != cudaSuccess) {
-            err = "verify: a branch could not fork";
-            return false;
-        }
-        for (int t = 0; t < n_tiers_; ++t) {
-            if (cudaStreamWaitEvent(g2s_[t], g2fork_, 0) != cudaSuccess) {
-                err = "verify: a branch could not fork";
-                return false;
-            }
-            wait_flag_ge(io_.flag2.d + (size_t) (grp * kMaxGpuTiers + t) * 16, (uint32_t) (l * G + grp + 1), g2s_[t]);
-            fetch_listed_rows(io_.list2.d + grp * list2_stride_, io_.ymiss.d + (size_t) tb * K * N,
-                              hit_out_ + (size_t) tb * K * N, list2_ + grp * list2_stride_, (int) (n * K), N, g2s_[t],
-                              t);
-            stamp(l, WindowProfile::kLayerStamps + 1 + t, g2s_[t]);
-            if (!mark(g2s_[t], g2join_[grp][t])) return false;
-        }
-        if (!fork(cps_, cpfork_)) return false;
-        wait_flag_ge(io_.flag.d, (uint32_t) (l * G + grp + 1), cps_);   // the CPU's share is in the mapped rows
-        if (!mark(cps_, cpjoin_[grp])) return false;
-        if (beside && cudaEventRecord(rdone_, cs) != cudaSuccess) {
-            err = "verify: the router's end could not be marked";
-            return false;
-        }
-        if (beside && !shared(l, grp)) return false;
-        if (branches(l) && cudaStreamWaitEvent(side_, efork_, 0) != cudaSuccess) {
-            err = "verify: the prediction branch could not fork";
-            return false;
-        }
-        if (predicts(l)) {
-            const WeightRef* wr1 = need(LayerView(wt, l + 1), "ffn_gate_inp.weight", err);
-            if (!wr1) return false;
-            const size_t half = (size_t) ((l + 1) & 1) * (size_t) (MT * K);
-            VerifyRouterArgs pa;
-            pa.x = pmixed_;
-            pa.w = (const uint16_t*) wr1->data;
-            pa.logits = plogits_ + (size_t) ((l + 1) & 1) * MT * NE;
-            pa.ids = pids_;
-            pa.weights = pw_;
-            pa.ids_out = io_.pids.d + half;
-            pa.w_out = io_.pw.d + half;
-            pa.seq = io_.pseq.d;
-            pa.ring = (uint32_t) (l + 1);   // the predictions published so far
-            pa.counter = ring_count_ + 1;
-            pa.n_tok = n;
-            pa.n_embd = (int) N;
-            pa.n_expert = (int) NE;
-            if (learn_) pa.bias = pbias_ + (size_t) (l + 1) * NE;
-            try {
-                verify_router(pa, side_);
-            } catch (const std::exception& e) {
-                err = "verify layer " + std::to_string(l) + " prediction: " + e.what();
-                return false;
-            }
-        }
-        if (corrects(l)) {   // after the prediction and the router, from the prediction the previous layer made
-            if (cudaStreamWaitEvent(side_, rdone_, 0) != cudaSuccess) {
-                err = "verify: the prediction's bias could not wait for the router";
-                return false;
-            }
-            try {
-                verify_router_bias_update(logits_ + tb * NE, plogits_ + (size_t) (l & 1) * MT * NE, n,
-                                          pbias_ + (size_t) l * NE, side_);
-            } catch (const std::exception& e) {
-                err = "verify layer " + std::to_string(l) + " prediction bias: " + e.what();
-                return false;
-            }
-        }
-        if (branches(l) && cudaEventRecord(join_, side_) != cudaSuccess) {
-            err = "verify: the prediction branch could not join";
-            return false;
-        }
-        stamp(l, 5, cs);
-        return beside || shared(l, grp);
-    };
+void Verifier::WindowRecorder::stamp(int64_t row, int i, cudaStream_t st) const {
+    if (ver.prof_ != nullptr && G == 1) gpu_stamp(ver.prof_->at(T, row, i), st);
+}
 
-    // ---------------------------------------------------------------- post(l, group): experts, combine
-    auto post = [&](int64_t l, int grp) -> bool {
-        const int tb = tb_[grp], te = te_[grp], n = te - tb;
-        const uint32_t ring = (uint32_t) (l * G + grp + 1);
-        const int64_t cap = (int64_t) n * K, capx = (int64_t) max_t_ * K;
-        struct Plan {   // a plan block's fields (`init`)
-            const int32_t *counts = nullptr, *start = nullptr, *dst = nullptr, *tok = nullptr, *start2 = nullptr;
-            const unsigned long long *ptr = nullptr, *ptr2 = nullptr;
-        };
-        auto plan_at = [&](const int32_t* pl) {
-            Plan p;
-            p.counts = pl;
-            p.start = pl + 4;
-            p.dst = p.start + capx + 1;
-            p.tok = p.dst + capx;
-            p.ptr = (const unsigned long long*) (pl + plan_ptr_off_);
-            p.ptr2 = p.ptr + capx;
-            p.start2 = pl + plan_ptr_off_ + 4 * capx;
-            return p;
-        };
-        float* hit_out = hit_out_ + (size_t) tb * K * N;
-        const auto& lay = *hits_.layout;
-        bool xk_ready = false;   // --expert-math exact: this group's Q8_K rows quantized for the hits
-        auto grouped = [&](const Plan& p, const unsigned long long* gp, const int32_t* gs, const int32_t* gn) {
-            // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
-            const auto& f = lay.fmt[(size_t) l];
-            NativeExpertLayout L =
-                native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.gpu_gu_act(), f.gpu_d_act());
-            L.q5k_fma = f.q5k_fma;
-            if (f.had_d) {
-                L.had_block = f.had_block;
-                L.d_signs = had_sh_;
-            }
-            // --expert-math exact on a K-quant layer: the CPU's Q8_K rows, quantized here from the FFN input
-            // (quantize_q8_K is bitwise ggml's quantize_row_q8_K, as the router kernel's rows for the pool are)
-            const uint8_t* xa = nat_xq_ + (size_t) tb * (N / 32) * kQ8_1Bytes;
-            int64_t xs = (int64_t) (N / 32) * kQ8_1Bytes;
-            if (L.gu_act == GgmlType::Q8_K) {
-                xs = (int64_t) (N / 256) * kQ8KBytes;
-                xa = (const uint8_t*) xk_dev_.get() + (size_t) tb * (size_t) xs;
-                if (!xk_ready)
-                    quantize_q8_K(mixed_ + (size_t) tb * N, (uint8_t*) xk_dev_.get() + (size_t) tb * (size_t) xs,
-                                  (int64_t) n * N, cs);
-                xk_ready = true;
-            }
-            native_expert_grouped(L, gp, gs, gn, p.dst, p.tok, cap, cap, xa, xs, hit_scratch_, hit_out, cs);
-        };
-        // the VRAM groups at once; the PCIe groups once the pool has published them and the copy engine
-        // has landed them in staging
-        const Plan vram = plan_at(dplan_ + (size_t) grp * (size_t) plan_stride_);
-        grouped(vram, vram.ptr, vram.start, vram.counts);
-        stamp(l, 6, cs);
-        Plan pcie;
-        if (pcie_share_) {
-            wait_flag_ge(io_.flagA.d, ring, cs);   // the pool published this group's PCIe share
-            stamp(l, 7, cs);
-            int32_t* pl = plan_ + (size_t) grp * (size_t) plan_stride_;
-            copy_i32_from_mapped(pl, io_.plan.d + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
-            pcie = plan_at(pl);
-            wait_flag_ge(io_.flagB.d + grp, ring, cs);   // it is in staging (DMA) or mapped
-            if (sink_.pcie_mode == 2) {                  // stage it with a copy kernel, then point at staging
-                const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
-                uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
-                fetch_blobs(pcie.ptr2, pcie.counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
-                rebase_ptrs((unsigned long long*) pcie.ptr2, pcie.counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
-            }
-            grouped(pcie, pcie.ptr2, pcie.start2, pcie.counts + 2);
-        } else {
-            stamp(l, 7, cs);
+bool Verifier::WindowRecorder::fork(cudaStream_t to, cudaEvent_t ev) {
+    if (cudaEventRecord(ev, cs) == cudaSuccess && cudaStreamWaitEvent(to, ev, 0) == cudaSuccess) return true;
+    err = "verify: a branch could not fork";
+    return false;
+}
+
+bool Verifier::WindowRecorder::mark(cudaStream_t from, cudaEvent_t ev) {
+    if (cudaEventRecord(ev, from) == cudaSuccess) return true;
+    err = "verify: a branch could not join";
+    return false;
+}
+
+bool Verifier::WindowRecorder::wait(cudaEvent_t ev) {
+    if (cudaStreamWaitEvent(cs, ev, 0) == cudaSuccess) return true;
+    err = "verify: a branch could not join";
+    return false;
+}
+
+// ---- the window's inputs, from mapped staging; the residency snapshot on the shared expert's branch (the first
+// hit plan waits for it)
+bool Verifier::WindowRecorder::inputs() {
+    copy_i32_from_mapped(ver.tok_, ver.io_.tok.d, T, cs);
+    copy_i32_from_mapped(ver.step_, ver.io_.step.d, (int64_t) T * kStepCount, cs);
+    copy_i32_from_mapped(ver.pos_, ver.io_.pos.d, (int64_t) T * NH, cs);
+    if (cudaEventRecord(ver.shfork_, cs) != cudaSuccess ||
+        cudaStreamWaitEvent(ver.shs_, ver.shfork_, 0) != cudaSuccess) {
+        err = "verify: the residency copy could not fork";
+        return false;
+    }
+    copy_from_mapped((float*) ver.res_, (const float*) ver.io_.res.d, ver.res_words_, ver.shs_);   // int32 words,
+                                                                                                   // copied as they are
+    if (cudaEventRecord(ver.res_ready_, ver.shs_) != cudaSuccess) {
+        err = "verify: the residency copy could not join";
+        return false;
+    }
+    return true;
+}
+
+bool Verifier::WindowRecorder::ple_branch() {
+    if (ple_beside) {
+        if (!fork(ver.ples_, ver.plefork_)) return false;
+        wait_flag_ge(ver.io_.pleflag.d, 1, ver.ples_);   // the host reads the rows while layer 0 runs
+        copy_from_mapped(ver.ple_, ver.io_.ple.d, (int64_t) T * N, ver.ples_);
+        try {
+            bf16_gemv_fp32_mmvf_multi(ver.ple_, ss.ple.w.key_bf16, ver.ple_key_, N, NG_HC_DIM, T, ver.ples_);
+            bf16_gemv_fp32_mmvf_multi(ver.ple_, ss.ple.w.value_bf16, ver.ple_val_, N, N, T, ver.ples_);
+        } catch (const std::exception& e) {
+            err = std::string("verify PLE: ") + e.what();
+            return false;
         }
-        stamp(l, 8, cs);
-        if (!wait(cpjoin_[grp])) return false;   // the CPU's share is in the mapped rows
-        stamp(l, 9, cs);
-        for (int t = 0; t < n_tiers_; ++t)   // the GPU tiers', in `hit_out`
-            if (!wait(g2join_[grp][t])) return false;
-        stamp(l, 10, cs);
-        if (beside && (cudaStreamWaitEvent(cs, shjoin_, 0) != cudaSuccess ||
-                       cudaStreamWaitEvent(cs, sgjoin_, 0) != cudaSuccess)) {
+        if (!mark(ver.ples_, ver.plejoin_)) return false;
+    }
+    return true;
+}
+
+// ---- the embeddings, broadcast to the hc streams
+void Verifier::WindowRecorder::embeddings() {
+    ver.embed_->gather_dev(ver.tok_, T, ver.emb_, cs);   // the GGUF-form table
+    broadcast_streams(ver.emb_, ver.R_, N, (int) HC, T, cs);
+}
+
+// the shared expert: in a window of one token group on a branch of its own forked after the FFN read (`efork_`),
+// beside the router and the routed experts (joined before the combine); in a split window inline.  It ends with
+// its down projection: the combine applies its scalar gate, whose logits come from a branch of their own.
+bool Verifier::WindowRecorder::shared(int64_t l, int grp) {
+    const int tb = tb_[grp], te = te_[grp], n = te - tb;
+    const LayerView v(wt, l);
+    const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
+                    *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
+    if (!wgi || !wsg || !wsu || !wsd) return false;
+    if (!native_of(wsg, v.name("ffn_gate_shexp.weight"), err) || !native_of(wsu, v.name("ffn_up_shexp.weight"), err) ||
+        !native_of(wsd, v.name("ffn_down_shexp.weight"), err))
+        return false;
+    NativeSharedWeights nsw;
+    nsw.gate_type = wsg->native_type;
+    nsw.gate_data = wsg->native_data;
+    nsw.up_type = wsu->native_type;
+    nsw.up_data = wsu->native_data;
+    nsw.down_type = wsd->native_type;
+    nsw.down_data = wsd->native_data;
+    nsw.q8_1 = ver.xq_;   // the main stream's next use is the next layer's mixer
+    nsw.q8_1_il = ver.xil_;
+    cudaStream_t ws = cs, gs = cs;
+    if (beside) {
+        if (cudaStreamWaitEvent(ver.shs_, ver.efork_, 0) != cudaSuccess ||
+            cudaStreamWaitEvent(ver.sgs_, ver.efork_, 0) != cudaSuccess) {
+            err = "verify: the shared expert's branch could not fork";
+            return false;
+        }
+        ws = ver.shs_;
+        gs = ver.sgs_;
+    }
+    try {
+        shared_expert_multi(n, ver.mixed_ + tb * N, nsw, (const uint16_t*) wgi->data,
+                            ver.sh_gate_ + (size_t) tb * g.n_ff, ver.sh_up_ + (size_t) tb * g.n_ff, ver.sh_g_ + tb,
+                            ver.shared_ + tb * N, N, g.n_ff, ws, gs);
+    } catch (const std::exception& e) {
+        err = std::string("verify shared expert: ") + e.what();
+        return false;
+    }
+    if (beside) {
+        stamp(l, WindowProfile::kLayerStamps, ver.shs_);
+        if (cudaEventRecord(ver.shjoin_, ver.shs_) != cudaSuccess ||
+            cudaEventRecord(ver.sgjoin_, ver.sgs_) != cudaSuccess) {
             err = "verify: the shared expert's branch could not join";
             return false;
         }
-        // only the CPU's rows cross PCIe here; the GPUs' come from `hit_out` (the pool leaves their rows unwritten)
-        const int32_t* list2 = n_tiers_ > 0 ? list2_ + grp * list2_stride_ : nullptr;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------- pre(l, group): up to the ring
+bool Verifier::WindowRecorder::pre(int64_t l, int grp) {
+    const int tb = tb_[grp], te = te_[grp], n = te - tb;
+    stamp(l, 0, cs);
+    const LayerView v(wt, l);
+    const char* pfx[2] = {"hc_attn_", "hc_ffn_"};
+    const WeightRef *wn[2], *wd[2], *wu[2], *wi[2];
+    for (int h = 0; h < 2; ++h) {
+        wn[h] = need(v, (std::string(pfx[h]) + "norm.weight").c_str(), err);
+        wd[h] = need(v, (std::string(pfx[h]) + "down.weight").c_str(), err);
+        wu[h] = need(v, (std::string(pfx[h]) + "up.weight").c_str(), err);
+        wi[h] = need(v, (std::string(pfx[h]) + "inject.weight").c_str(), err);
+        if (!wn[h] || !wd[h] || !wu[h] || !wi[h]) return false;
+    }
+    // the previous layer's FFN write, folded into this layer's first read (a control vector after it applied it)
+    bool pending = l > 0 && cvec(l - 1) == nullptr;
+    // the projections of the group's tokens: 2+ tokens are quantized with the interleaved copy the multi-token
+    // kernels read
+    auto quant = [&](const float* x, int64_t n_in) {
+        if (n >= 2) native_quantize_q8_1_il(x, ver.xq_, ver.xil_, (int) n_in, n, cs);
+        else native_quantize_q8_1(x, ver.xq_, (int) n_in, n, cs);
+    };
+    auto mm = [&](int type, const void* w, float* y, int64_t n_in, int64_t n_out, cudaStream_t ps) {
+        native_mmvq_il(type, w, ver.xq_, ver.xil_, y, (int) n_in, (int) n_out, n, ps);
+    };
+    auto proj = [&](const WeightRef* w, float* y, int64_t n_in, int64_t n_out, cudaStream_t ps) {   // after quant
+        mm(w->native_type, w->native_data, y, n_in, n_out, ps);
+    };
+    if (l == 1 && ple_on) {
+        if (grp == 0 && ple_beside) {
+            if (!wait(ver.plejoin_)) return false;
+        } else if (grp == 0) {   // the host reads the rows while layer 0 runs
+            wait_flag_ge(ver.io_.pleflag.d, 1, cs);
+            copy_from_mapped(ver.ple_, ver.io_.ple.d, (int64_t) T * N, cs);
+        }
+        if (pending)
+            for (int t = tb; t < te; ++t) gr_write(Rt(t), ver.bo_ + t * N, ver.inj2_ + t * HC, hc_shape, Rt(t), cs);
+        // the PLE block: the group's projections with each weight read once, then the rest of the block over its
+        // tokens in order, which leaves the history after each of them for the commit
+        const PleWeights& pw = ss.ple.w;
+        const float* emb = ver.ple_ + tb * N;
+        float* key = ver.ple_key_ + (size_t) tb * NG_HC_DIM;
+        float* norm = ver.ple_norm_ + (size_t) tb * NG_HC_DIM;
         try {
-            native_moe_gather_combine(hit_out, io_.ymiss.d + (size_t) tb * K * N, vram.dst, vram.counts + 1, pcie.dst,
-                                      pcie.counts != nullptr ? pcie.counts + 1 : nullptr,
-                                      list2 != nullptr ? list2 + 4 : nullptr, list2, w_ + tb * K, shared_ + tb * N,
-                                      sh_g_ + tb, bo_ + tb * N, N, K, n, cs);
+            if (!ple_beside) {
+                quant(emb, N);
+                mm(pw.key_native_type, pw.key_native_data, key, N, NG_HC_DIM, cs);
+                bf16_gemv_fp32_mmvf_multi(emb, pw.value_bf16, ver.ple_val_ + tb * N, N, N, n, cs);
+            }
+            const NativePleTokensBuffers pb{ver.ple_nkey_ + (size_t) tb * NG_HC_DIM,  norm, ver.ple_gate_ + tb * HC,
+                                            ver.ple_gated_ + (size_t) tb * NG_HC_DIM, norm, Rt(tb)};
+            native_ple_postops_tokens(key, Rt(tb), ver.ple_val_ + tb * N, ss.ple.hist, pw, pb, n, cs,
+                                      ver.hist_snap_ + (size_t) tb * HS);
         } catch (const std::exception& e) {
-            err = "verify layer " + std::to_string(l) + " combine: " + e.what();
+            err = std::string("verify PLE: ") + e.what();
             return false;
         }
-        stamp(l, 11, cs);
-        if (branches(l) && cudaStreamWaitEvent(cs, join_, 0) != cudaSuccess) {
-            err = "verify: the prediction branch could not join";
-            return false;
+        pending = false;
+    }
+    auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out, float* gate_ema,
+                             const float* est_norm, const float* est_gates) {
+        FusedGrArgs fa[kFusedGrMaxT];
+        for (int t = tb; t < te; ++t) {
+            FusedGrArgs& a = fa[t - tb];
+            a.R = Rt(t);
+            a.R_out = Rt(t);
+            a.apply = apply;
+            a.bo_prev = ver.bo_ + t * N;
+            a.inj_prev = inj_prev + t * HC;
+            a.w_norm = (const float*) wn[half]->data;
+            a.w_down = (const uint16_t*) wd[half]->data;
+            a.w_up = (const uint16_t*) wu[half]->data;
+            a.w_inject = (const uint16_t*) wi[half]->data;
+            a.q_down = wd[half]->hc_codes;
+            a.s_down = wd[half]->hc_scales;
+            a.q_up = wu[half]->hc_codes;
+            a.s_up = wu[half]->hc_scales;
+            a.eps = EPS;
+            a.lo = ver.lo_ + t * g.hc_lr;
+            a.rs = ver.rs_ + t * HC;
+            a.inject_out = inj_out + t * HC;
+            a.mixed = ver.mixed_ + t * N;
+            a.gate_ema = gate_ema;
+            a.est_norm = est_norm;
+            a.est_gates = est_gates;
+            a.est = ver.pmixed_ + t * N;
         }
-        if (const float* cv = cvec(l)) {   // the layer's write and its control vector
-            CvecRows r;
-            r.R = Rt(tb);
-            r.T = n;
-            r.n_embd = N;
-            r.hc = HC;
-            r.bo = bo_ + tb * N;
-            r.inj = inj2_ + tb * HC;
-            r.inj_ld = HC;
-            try {
-                cvec_apply(r, cv, cs);
-            } catch (const std::exception& e) {
-                err = "verify layer " + std::to_string(l) + " control vector: " + e.what();
+        fused_gr_read_multi(fa, n, ver.grs_, cs);
+    };
+    gr_read_group(0, pending, ver.inj2_, ver.inj_, nullptr, nullptr, nullptr);
+    stamp(l, 1, cs);
+    float* xm = ver.mixed_ + tb * N;
+    try {
+        if (!is_qsa_layer(g, l)) {
+            // ======================= GDN =======================
+            const WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
+                            *wout = need(v, "ssm_out.weight", err), *wa = need(v, "ssm_alpha.weight", err),
+                            *wb = need(v, "ssm_beta.weight", err), *wc = need(v, "ssm_conv1d.weight", err),
+                            *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
+                            *wsa = need(v, "ssm_a", err);
+            if (!wqkv || !wg || !wout || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
+            if (!native_of(wqkv, v.name("attn_qkv.weight"), err) || !native_of(wg, v.name("attn_gate.weight"), err) ||
+                !native_of(wout, v.name("ssm_out.weight"), err))
+                return false;
+            const int64_t gi = gdn_idx[(size_t) l];
+            float* state = ss.gdn_state + (size_t) gi * gdn_floats;
+            float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+            float* qkv = ver.qkv_L_ + (size_t) gi * MT * C;
+            float* hb = ver.h_L_ + (size_t) gi * MT * C;
+            float* gate = ver.gate_L_ + (size_t) gi * MT * HV;
+            float* beta = ver.beta_L_ + (size_t) gi * MT * HV;
+            // beside qkv and the conv: alpha/beta (a few blocks, latency-bound) and the gate projection, joined
+            // before the recurrence.  qkv's grid is recorded first, so it is dispatched first and the conv runs
+            // beside the gate projection's last blocks.
+            if (!fork(ver.side_, ver.bfork_)) return false;
+            gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+                         (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,
+                         n, ver.side_);
+            if (!mark(ver.side_, ver.bjoin_)) return false;
+            quant(xm, N);
+            if (!fork(ver.shs_, ver.pfork_)) return false;
+            proj(wqkv, qkv + (size_t) tb * C, N, C, cs);
+            proj(wg, ver.z_ + (size_t) tb * ZV, N, ZV, ver.shs_);
+            if (!mark(ver.shs_, ver.pjoin_)) return false;
+            // a one-token window keeps its token: it advances the conv history and the state itself (commit)
+            gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb, T == 1);
+            if (!wait(ver.bjoin_) || !wait(ver.pjoin_)) return false;
+            // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
+            gdn_step_norm_multi(state, hb, (int) C, gate, beta, ver.z_, (const float*) wnm->data, EPS, ver.y_, (int) HK,
+                                (int) HV, te, T == 1 ? ver.one_ : nullptr, cs, tb);
+            quant(ver.y_ + (size_t) tb * ZV, ZV);
+            proj(wout, ver.bo_ + tb * N, ZV, N, cs);
+        } else {
+            // ======================= QSA =======================
+            const int64_t qi = qsa_idx[(size_t) l];
+            const QsaState& st = ss.qsa_states[qi];
+            const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
+                            *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
+                            *wo = need(v, "attn_output.weight", err), *wiq = need(v, "indexer.q_proj.weight", err),
+                            *wqn = need(v, "attn_q_norm.weight", err), *wkn = need(v, "attn_k_norm.weight", err),
+                            *wiqn = need(v, "indexer.q_norm.weight", err),
+                            *wikn = need(v, "indexer.k_norm.weight", err);
+            if (!wik || !wq || !wk || !wv || !wo || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+            if (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
+                !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err))
+                return false;
+            // the rms norm and rope of the group's heads in one launch: rows of `cols` read at in + r * stride,
+            // token t's positions at pos_ + t * NH
+            auto norm_rope = [&](const float* in, int stride, float* out, const WeightRef* norm, int heads, int cols,
+                                 cudaStream_t ns) {
+                native_qsa_norm_rope_tokens(in, stride, (const float*) norm->data, out, cols, n * heads, EPS,
+                                            (int) s.n_rot, rope_scaling(), ver.pos_ + tb * NH, heads, (int) NH, ns);
+            };
+            // three branches beside the values, joined before the attention: the indexer (its key and query
+            // projections in one launch, the keys appended, the queries' block scores and top-k), the keys and the
+            // queries.  A grid is dispatched whole before a later kernel's blocks, so the keys' and values'
+            // projections go ahead of the queries' grid, and that grid waits for the indexer's projections: the
+            // append is dispatched ahead of it, and the indexer's last kernels end about when the queries' do.
+            if (!fork(ver.side_, ver.bfork_)) return false;
+            float* idx_raw = ver.idx_raw_L_ + (size_t) qi * MT * ID;
+            bf16_gemv_fp32_mmvf_multi(xm, (const uint16_t*) wik->data, idx_raw + tb * ID, N, ID, n, ver.side_,
+                                      (const uint16_t*) wiq->data, ver.qidx_ + tb * IQ * ID, IQ * ID);
+            if (!mark(ver.side_, ver.iproj_)) return false;
+            const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+            native_qsa_indexer_append_multi(idx_raw + tb * ID, ver.step_ + tb * kStepCount + kStepPos, (int) kStepCount,
+                                            n, 0, (const float*) wikn->data, EPS, ib, s, st.max_cells, rope_scaling(),
+                                            ver.side_, grp == 0 ? ver.tail_snap_ + (size_t) qi * TS : nullptr);
+            norm_rope(ver.qidx_ + tb * IQ * ID, (int) ID, ver.qidx_ + tb * IQ * ID, wiqn, (int) IQ, (int) ID,
+                      ver.side_);
+            qsa_block_scores(st.idx_pooled, st.idx_dead, ver.qidx_ + tb * IQ * ID, ver.step_ + tb * kStepCount, n,
+                             ver.max_blocks_, s, ver.scores_ + (size_t) tb * ver.max_blocks_, ver.side_,
+                             qsa_score_grid_blocks);
+            qsa_block_topk(ver.scores_ + (size_t) tb * ver.max_blocks_, ver.step_ + tb * kStepCount, n, ver.max_blocks_,
+                           ver.cap_, s, ver.sel_ + (size_t) tb * ver.cap_, ver.side_);
+            if (!mark(ver.side_, ver.bjoin_)) return false;
+            quant(xm, N);
+            if (cudaEventRecord(ver.pfork_, cs) != cudaSuccess ||
+                cudaStreamWaitEvent(ver.kst_, ver.pfork_, 0) != cudaSuccess ||
+                cudaStreamWaitEvent(ver.shs_, ver.pfork_, 0) != cudaSuccess ||
+                cudaStreamWaitEvent(ver.shs_, ver.iproj_, 0) != cudaSuccess) {
+                err = "verify: a branch could not fork";
                 return false;
             }
-        } else if (l == g.n_layers - 1) {
-            for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
+            proj(wk, ver.kcur_ + tb * NKV * HD, N, NKV * HD, ver.kst_);
+            norm_rope(ver.kcur_ + tb * NKV * HD, (int) HD, ver.kcur_ + tb * NKV * HD, wkn, (int) NKV, (int) HD,
+                      ver.kst_);
+            if (!mark(ver.kst_, ver.kjoin_)) return false;
+            proj(wv, ver.vcur_ + tb * NKV * HD, N, NKV * HD, cs);
+            proj(wq, ver.qfull_ + tb * NH * 2 * HD, N, NH * 2 * HD, ver.shs_);
+            // the query halves of every token's heads (rows of 2 * HD: query, then gate)
+            norm_rope(ver.qfull_ + tb * NH * 2 * HD, (int) (2 * HD), ver.qcur_ + tb * NH * HD, wqn, (int) NH, (int) HD,
+                      ver.shs_);
+            if (!mark(ver.shs_, ver.pjoin_) || !wait(ver.kjoin_)) return false;
+            qsa_kv_append_steps(st, g, ver.step_ + tb * kStepCount, (int) kStepCount, ver.kcur_ + tb * NKV * HD,
+                                ver.vcur_ + tb * NKV * HD, n, cs);
+            if (!wait(ver.bjoin_) || !wait(ver.pjoin_)) return false;
+            const QsaAttnPools pools = qsa_attn_pools(st);
+            qsa_decode_attn_batch(ver.qcur_ + tb * NH * HD, pools, ver.sel_ + (size_t) tb * ver.cap_,
+                                  ver.step_ + tb * kStepCount, ver.cap_, s,
+                                  ver.attn_scratch_ + (size_t) tb * ver.attn_scratch_floats_,
+                                  ver.attn32_ + tb * NH * HD, n, cs, ver.qfull_ + tb * NH * 2 * HD);
+            quant(ver.attn32_ + tb * NH * HD, NH * HD);
+            proj(wo, ver.bo_ + tb * N, NH * HD, N, cs);
         }
-        stamp(l, 12, cs);
-        return true;
-    };
+    } catch (const std::exception& e) {
+        err = "verify layer " + std::to_string(l) + ": " + e.what();
+        return false;
+    }
+    stamp(l, 2, cs);
+    // the FFN read, and the next layer's estimated FFN input for the prediction (set_predict)
+    const WeightRef* wn1 = predicts(l) ? need(LayerView(wt, l + 1), "hc_ffn_norm.weight", err) : nullptr;
+    if (predicts(l) && !wn1) return false;
+    gr_read_group(1, true, ver.inj_, ver.inj2_, corrects(l) ? ver.gate_ema_ + (size_t) l * HC * N : nullptr,
+                  wn1 != nullptr ? (const float*) wn1->data : nullptr,
+                  wn1 != nullptr ? ver.gate_ema_ + (size_t) (l + 1) * HC * N : nullptr);
+    stamp(l, 3, cs);
+    // the branches that need only the FFN read fork here; they are recorded after the router, whose blocks are
+    // then dispatched first, and run beside its routing, the ring and the hit plan
+    if (beside && cudaEventRecord(ver.efork_, cs) != cudaSuccess) {
+        err = "verify: the FFN read's branches could not fork";
+        return false;
+    }
+    // the router, the doorbell and the main GPU's routed experts - the ones its VRAM tier holds, decided here from
+    // the residency snapshot the pool reads too (it leaves their rows to the GPU)
+    if (l == 0 && grp == 0 && cudaStreamWaitEvent(cs, ver.res_ready_, 0) != cudaSuccess) {
+        err = "verify: the residency copy could not join";
+        return false;
+    }
+    int32_t* hit_plan = ver.dplan_ + (size_t) grp * (size_t) ver.plan_stride_;
+    // one kernel: logits, top 10, ring, hit plan
+    const WeightRef* wr = need(v, "ffn_gate_inp.weight", err);
+    if (!wr) return false;
+    VerifyRouterArgs ra;
+    ra.x = xm;
+    ra.w = (const uint16_t*) wr->data;
+    ra.logits = ver.logits_ + tb * NE;
+    ra.ids = ver.ids_ + tb * K;
+    ra.weights = ver.w_ + tb * K;
+    ra.x_out = ver.xk_layer_[(size_t) l] || ver.x1_layer_[(size_t) l] ? nullptr : ver.io_.x.d + tb * N;
+    if (ver.x1_layer_[(size_t) l]) {   // the rows the experts take, from the rotated input
+        hadamard_rows(xm, ver.xr_ + tb * N, n, N, ver.had_sx_, cs);
+        ra.x_rows = ver.xr_ + tb * N;
+    }
+    ra.ids_out = ver.io_.ids.d + tb * K;
+    ra.w_out = ver.io_.w.d + tb * K;
+    ra.seq = ver.io_.seq.d;
+    // the q8_1 rows for both GPUs' experts, the Q8_K rows for the CPU's
+    ra.xq1 = ver.nat_xq_ + (size_t) tb * (N / 32) * kQ8_1Bytes;
+    ra.xq1_out =
+        ver.n_tiers_ > 0 || ver.x1_layer_[(size_t) l] ? ver.io_.xq1.d + (size_t) tb * (N / 32) * kQ8_1Bytes : nullptr;
+    ra.xk_out = ver.xk_layer_[(size_t) l] ? ver.io_.xk.d + (size_t) tb * (size_t) ver.xk_stride_ : nullptr;
+    ra.xk_stride = (int) ver.xk_stride_;
+    ra.ring = (uint32_t) (l * G + grp + 1);   // the rings so far (the host waits for this one)
+    ra.res = ver.res_ + (size_t) l * NE;
+    ra.slot_ptr = ver.slot_ptr_;
+    ra.plan = hit_plan;
+    ra.cap = (int) (MT * K);
+    ra.ptr_off = (int) ver.plan_ptr_off_;
+    ra.counter = ver.ring_count_;
+    ra.n_tok = n;
+    ra.n_embd = (int) N;
+    ra.n_expert = (int) NE;
+    try {
+        verify_router(ra, cs);
+    } catch (const std::exception& e) {
+        err = "verify layer " + std::to_string(l) + " router: " + e.what();
+        return false;
+    }
+    stamp(l, 4, cs);
+    // after the doorbell: each GPU tier's rows of this token group, taken into VRAM once its flag rises, and the
+    // wait for the CPU's rows, each on a branch beside the routed experts; then the branches forked after the FFN
+    // read: the shared expert, and the next layer's prediction
+    if (ver.n_tiers_ > 0 && cudaEventRecord(ver.g2fork_, cs) != cudaSuccess) {
+        err = "verify: a branch could not fork";
+        return false;
+    }
+    for (int t = 0; t < ver.n_tiers_; ++t) {
+        if (cudaStreamWaitEvent(ver.g2s_[t], ver.g2fork_, 0) != cudaSuccess) {
+            err = "verify: a branch could not fork";
+            return false;
+        }
+        wait_flag_ge(ver.io_.flag2.d + (size_t) (grp * kMaxGpuTiers + t) * 16, (uint32_t) (l * G + grp + 1),
+                     ver.g2s_[t]);
+        fetch_listed_rows(ver.io_.list2.d + grp * ver.list2_stride_, ver.io_.ymiss.d + (size_t) tb * K * N,
+                          ver.hit_out_ + (size_t) tb * K * N, ver.list2_ + grp * ver.list2_stride_, (int) (n * K), N,
+                          ver.g2s_[t], t);
+        stamp(l, WindowProfile::kLayerStamps + 1 + t, ver.g2s_[t]);
+        if (!mark(ver.g2s_[t], ver.g2join_[grp][t])) return false;
+    }
+    if (!fork(ver.cps_, ver.cpfork_)) return false;
+    wait_flag_ge(ver.io_.flag.d, (uint32_t) (l * G + grp + 1), ver.cps_);   // the CPU's share is in the mapped rows
+    if (!mark(ver.cps_, ver.cpjoin_[grp])) return false;
+    if (beside && cudaEventRecord(ver.rdone_, cs) != cudaSuccess) {
+        err = "verify: the router's end could not be marked";
+        return false;
+    }
+    if (beside && !shared(l, grp)) return false;
+    if (branches(l) && cudaStreamWaitEvent(ver.side_, ver.efork_, 0) != cudaSuccess) {
+        err = "verify: the prediction branch could not fork";
+        return false;
+    }
+    if (predicts(l)) {
+        const WeightRef* wr1 = need(LayerView(wt, l + 1), "ffn_gate_inp.weight", err);
+        if (!wr1) return false;
+        const size_t half = (size_t) ((l + 1) & 1) * (size_t) (MT * K);
+        VerifyRouterArgs pa;
+        pa.x = ver.pmixed_;
+        pa.w = (const uint16_t*) wr1->data;
+        pa.logits = ver.plogits_ + (size_t) ((l + 1) & 1) * MT * NE;
+        pa.ids = ver.pids_;
+        pa.weights = ver.pw_;
+        pa.ids_out = ver.io_.pids.d + half;
+        pa.w_out = ver.io_.pw.d + half;
+        pa.seq = ver.io_.pseq.d;
+        pa.ring = (uint32_t) (l + 1);   // the predictions published so far
+        pa.counter = ver.ring_count_ + 1;
+        pa.n_tok = n;
+        pa.n_embd = (int) N;
+        pa.n_expert = (int) NE;
+        if (ver.learn_) pa.bias = ver.pbias_ + (size_t) (l + 1) * NE;
+        try {
+            verify_router(pa, ver.side_);
+        } catch (const std::exception& e) {
+            err = "verify layer " + std::to_string(l) + " prediction: " + e.what();
+            return false;
+        }
+    }
+    if (corrects(l)) {   // after the prediction and the router, from the prediction the previous layer made
+        if (cudaStreamWaitEvent(ver.side_, ver.rdone_, 0) != cudaSuccess) {
+            err = "verify: the prediction's bias could not wait for the router";
+            return false;
+        }
+        try {
+            verify_router_bias_update(ver.logits_ + tb * NE, ver.plogits_ + (size_t) (l & 1) * MT * NE, n,
+                                      ver.pbias_ + (size_t) l * NE, ver.side_);
+        } catch (const std::exception& e) {
+            err = "verify layer " + std::to_string(l) + " prediction bias: " + e.what();
+            return false;
+        }
+    }
+    if (branches(l) && cudaEventRecord(ver.join_, ver.side_) != cudaSuccess) {
+        err = "verify: the prediction branch could not join";
+        return false;
+    }
+    stamp(l, 5, cs);
+    return beside || shared(l, grp);
+}
 
+// ---------------------------------------------------------------- post(l, group): experts, combine
+bool Verifier::WindowRecorder::post(int64_t l, int grp) {
+    const int tb = tb_[grp], te = te_[grp], n = te - tb;
+    const uint32_t ring = (uint32_t) (l * G + grp + 1);
+    const int64_t cap = (int64_t) n * K, capx = (int64_t) ver.max_t_ * K;
+    struct Plan {   // a plan block's fields (`init`)
+        const int32_t *counts = nullptr, *start = nullptr, *dst = nullptr, *tok = nullptr, *start2 = nullptr;
+        const unsigned long long *ptr = nullptr, *ptr2 = nullptr;
+    };
+    auto plan_at = [&](const int32_t* pl) {
+        Plan p;
+        p.counts = pl;
+        p.start = pl + 4;
+        p.dst = p.start + capx + 1;
+        p.tok = p.dst + capx;
+        p.ptr = (const unsigned long long*) (pl + ver.plan_ptr_off_);
+        p.ptr2 = p.ptr + capx;
+        p.start2 = pl + ver.plan_ptr_off_ + 4 * capx;
+        return p;
+    };
+    float* hit_out = ver.hit_out_ + (size_t) tb * K * N;
+    const auto& lay = *ver.hits_.layout;
+    bool xk_ready = false;   // --expert-math exact: this group's Q8_K rows quantized for the hits
+    auto grouped = [&](const Plan& p, const unsigned long long* gp, const int32_t* gs, const int32_t* gn) {
+        // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
+        const auto& f = lay.fmt[(size_t) l];
+        NativeExpertLayout L =
+            native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.gpu_gu_act(), f.gpu_d_act());
+        L.q5k_fma = f.q5k_fma;
+        if (f.had_d) {
+            L.had_block = f.had_block;
+            L.d_signs = ver.had_sh_;
+        }
+        // --expert-math exact on a K-quant layer: the CPU's Q8_K rows, quantized here from the FFN input
+        // (quantize_q8_K is bitwise ggml's quantize_row_q8_K, as the router kernel's rows for the pool are)
+        const uint8_t* xa = ver.nat_xq_ + (size_t) tb * (N / 32) * kQ8_1Bytes;
+        int64_t xs = (int64_t) (N / 32) * kQ8_1Bytes;
+        if (L.gu_act == GgmlType::Q8_K) {
+            xs = (int64_t) (N / 256) * kQ8KBytes;
+            xa = (const uint8_t*) ver.xk_dev_.get() + (size_t) tb * (size_t) xs;
+            if (!xk_ready)
+                quantize_q8_K(ver.mixed_ + (size_t) tb * N, (uint8_t*) ver.xk_dev_.get() + (size_t) tb * (size_t) xs,
+                              (int64_t) n * N, cs);
+            xk_ready = true;
+        }
+        native_expert_grouped(L, gp, gs, gn, p.dst, p.tok, cap, cap, xa, xs, ver.hit_scratch_, hit_out, cs);
+    };
+    // the VRAM groups at once; the PCIe groups once the pool has published them and the copy engine
+    // has landed them in staging
+    const Plan vram = plan_at(ver.dplan_ + (size_t) grp * (size_t) ver.plan_stride_);
+    grouped(vram, vram.ptr, vram.start, vram.counts);
+    stamp(l, 6, cs);
+    Plan pcie;
+    if (ver.pcie_share_) {
+        wait_flag_ge(ver.io_.flagA.d, ring, cs);   // the pool published this group's PCIe share
+        stamp(l, 7, cs);
+        int32_t* pl = ver.plan_ + (size_t) grp * (size_t) ver.plan_stride_;
+        copy_i32_from_mapped(pl, ver.io_.plan.d + (size_t) grp * (size_t) ver.plan_i32_, ver.plan_i32_, cs);
+        pcie = plan_at(pl);
+        wait_flag_ge(ver.io_.flagB.d + grp, ring, cs);   // it is in staging (DMA) or mapped
+        if (ver.sink_.pcie_mode == 2) {                  // stage it with a copy kernel, then point at staging
+            const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+            uint8_t* stage = ver.staging_ + (size_t) (grp * per) * lay.max_blob;
+            fetch_blobs(pcie.ptr2, pcie.counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
+            rebase_ptrs((unsigned long long*) pcie.ptr2, pcie.counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+        }
+        grouped(pcie, pcie.ptr2, pcie.start2, pcie.counts + 2);
+    } else {
+        stamp(l, 7, cs);
+    }
+    stamp(l, 8, cs);
+    if (!wait(ver.cpjoin_[grp])) return false;   // the CPU's share is in the mapped rows
+    stamp(l, 9, cs);
+    for (int t = 0; t < ver.n_tiers_; ++t)   // the GPU tiers', in `hit_out`
+        if (!wait(ver.g2join_[grp][t])) return false;
+    stamp(l, 10, cs);
+    if (beside && (cudaStreamWaitEvent(cs, ver.shjoin_, 0) != cudaSuccess ||
+                   cudaStreamWaitEvent(cs, ver.sgjoin_, 0) != cudaSuccess)) {
+        err = "verify: the shared expert's branch could not join";
+        return false;
+    }
+    // only the CPU's rows cross PCIe here; the GPUs' come from `hit_out` (the pool leaves their rows unwritten)
+    const int32_t* list2 = ver.n_tiers_ > 0 ? ver.list2_ + grp * ver.list2_stride_ : nullptr;
+    try {
+        native_moe_gather_combine(hit_out, ver.io_.ymiss.d + (size_t) tb * K * N, vram.dst, vram.counts + 1, pcie.dst,
+                                  pcie.counts != nullptr ? pcie.counts + 1 : nullptr,
+                                  list2 != nullptr ? list2 + 4 : nullptr, list2, ver.w_ + tb * K, ver.shared_ + tb * N,
+                                  ver.sh_g_ + tb, ver.bo_ + tb * N, N, K, n, cs);
+    } catch (const std::exception& e) {
+        err = "verify layer " + std::to_string(l) + " combine: " + e.what();
+        return false;
+    }
+    stamp(l, 11, cs);
+    if (branches(l) && cudaStreamWaitEvent(cs, ver.join_, 0) != cudaSuccess) {
+        err = "verify: the prediction branch could not join";
+        return false;
+    }
+    if (const float* cv = cvec(l)) {   // the layer's write and its control vector
+        CvecRows r;
+        r.R = Rt(tb);
+        r.T = n;
+        r.n_embd = N;
+        r.hc = HC;
+        r.bo = ver.bo_ + tb * N;
+        r.inj = ver.inj2_ + tb * HC;
+        r.inj_ld = HC;
+        try {
+            cvec_apply(r, cv, cs);
+        } catch (const std::exception& e) {
+            err = "verify layer " + std::to_string(l) + " control vector: " + e.what();
+            return false;
+        }
+    } else if (l == g.n_layers - 1) {
+        for (int t = tb; t < te; ++t) gr_write(Rt(t), ver.bo_ + t * N, ver.inj2_ + t * HC, hc_shape, Rt(t), cs);
+    }
+    stamp(l, 12, cs);
+    return true;
+}
+
+// ---- the head, T columns, and the argmax of each
+bool Verifier::WindowRecorder::head() {
+    const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
+                    *hu = wt.find("output_hc_up.weight");
+    if (!hn || !hd || !hu) {
+        err = "verify: an output_hc_* weight is missing";
+        return false;
+    }
+    if (ver.head_ != nullptr && ver.head_->loaded()) {   // the final mixer, the window's tokens in one read
+        if (hn->kind != WeightKind::F32 || hd->kind != WeightKind::Bf16InF32 || hu->kind != WeightKind::Bf16InF32) {
+            err = "verify: the output_hc_* weights have the wrong engine forms";
+            return false;
+        }
+        FusedGrArgs fa[kFusedGrMaxT];
+        for (int t = 0; t < T; ++t) {
+            fa[t].R = Rt(t);
+            fa[t].R_out = Rt(t);
+            fa[t].apply = false;
+            fa[t].w_norm = (const float*) hn->data;
+            fa[t].w_down = (const uint16_t*) hd->data;
+            fa[t].w_up = (const uint16_t*) hu->data;
+            fa[t].eps = EPS;
+            fa[t].q_down = hd->hc_codes;
+            fa[t].s_down = hd->hc_scales;
+            fa[t].q_up = hu->hc_codes;
+            fa[t].s_up = hu->hc_scales;
+            fa[t].lo = ver.lo_ + t * g.hc_lr;
+            fa[t].rs = ver.rs_ + t * HC;
+            fa[t].mixed = ver.head_mixed_ + t * N;
+        }
+        fused_gr_read_multi(fa, T, ver.grs_, cs);
+    } else {
+        err = "verify: the model's head is not loaded";
+        return false;
+    }
+    if (ver.head_ != nullptr && ver.head_->loaded()) {
+        try {
+            if (ver.shead_ != nullptr) {   // the second GPU's part starts once the host sees the count
+                copy_from_mapped(ver.shead_->input(), ver.head_mixed_, (int64_t) T * N, cs);
+                mapped_bump(ver.shead_->handoff(), cs);
+            }
+            if (T >= 2) {
+                native_quantize_q8_1_il(ver.head_mixed_, ver.xq_, ver.xil_, (int) N, T, cs);
+                native_mmvq_il(ver.head_->type(), ver.head_->weights(), ver.xq_, ver.xil_, ver.head_logits_, (int) N,
+                               (int) ver.head_rows_, T, cs);
+            } else {
+                native_quantize_q8_1(ver.head_mixed_, ver.xq_, (int) N, T, cs);
+                native_mmvq(ver.head_->type(), ver.head_->weights(), ver.xq_, ver.head_logits_, (int) N,
+                            (int) ver.head_rows_, T, cs);
+            }
+        } catch (const std::exception& e) {
+            err = std::string("verify head: ") + e.what();
+            return false;
+        }
+    }
+    argmax_rows(ver.head_logits_, T, (int) ver.head_rows_, ver.arg_scratch_, ver.io_.out.d, cs, ver.io_.val.d,
+                ver.nan_guard_ ? ver.io_.bad.d : nullptr);
+    return true;
+}
+
+bool Verifier::WindowRecorder::record() {
+    ver.groups_[T] = G;
+    stamp(g.n_layers, 0, cs);
+    if (!inputs() || !ple_branch()) return false;
+    embeddings();
     stamp(g.n_layers, 1, cs);
     for (int grp = 0; grp < G; ++grp)
         if (!pre(0, grp)) return false;
@@ -1125,65 +1247,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (l + 1 < g.n_layers && !pre(l + 1, grp)) return false;
         }
     stamp(g.n_layers, 2, cs);
-
-    // ---- the head, T columns, and the argmax of each
-    {
-        const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
-                        *hu = wt.find("output_hc_up.weight");
-        if (!hn || !hd || !hu) {
-            err = "verify: an output_hc_* weight is missing";
-            return false;
-        }
-        if (head_ != nullptr && head_->loaded()) {   // the final mixer, the window's tokens in one read
-            if (hn->kind != WeightKind::F32 || hd->kind != WeightKind::Bf16InF32 || hu->kind != WeightKind::Bf16InF32) {
-                err = "verify: the output_hc_* weights have the wrong engine forms";
-                return false;
-            }
-            FusedGrArgs fa[kFusedGrMaxT];
-            for (int t = 0; t < T; ++t) {
-                fa[t].R = Rt(t);
-                fa[t].R_out = Rt(t);
-                fa[t].apply = false;
-                fa[t].w_norm = (const float*) hn->data;
-                fa[t].w_down = (const uint16_t*) hd->data;
-                fa[t].w_up = (const uint16_t*) hu->data;
-                fa[t].eps = EPS;
-                fa[t].q_down = hd->hc_codes;
-                fa[t].s_down = hd->hc_scales;
-                fa[t].q_up = hu->hc_codes;
-                fa[t].s_up = hu->hc_scales;
-                fa[t].lo = lo_ + t * g.hc_lr;
-                fa[t].rs = rs_ + t * HC;
-                fa[t].mixed = head_mixed_ + t * N;
-            }
-            fused_gr_read_multi(fa, T, grs_, cs);
-        } else {
-            err = "verify: the model's head is not loaded";
-            return false;
-        }
-        if (head_ != nullptr && head_->loaded()) {
-            try {
-                if (shead_ != nullptr) {   // the second GPU's part starts once the host sees the count
-                    copy_from_mapped(shead_->input(), head_mixed_, (int64_t) T * N, cs);
-                    mapped_bump(shead_->handoff(), cs);
-                }
-                if (T >= 2) {
-                    native_quantize_q8_1_il(head_mixed_, xq_, xil_, (int) N, T, cs);
-                    native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, head_logits_, (int) N, (int) head_rows_,
-                                   T, cs);
-                } else {
-                    native_quantize_q8_1(head_mixed_, xq_, (int) N, T, cs);
-                    native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) head_rows_, T, cs);
-                }
-            } catch (const std::exception& e) {
-                err = std::string("verify head: ") + e.what();
-                return false;
-            }
-        }
-        argmax_rows(head_logits_, T, (int) head_rows_, arg_scratch_, io_.out.d, cs, io_.val.d,
-                    nan_guard_ ? io_.bad.d : nullptr);
-    }
-    if (host_rows_) copy_from_mapped(io_.rows.d, R_, (int64_t) T * HC * N, cs);   // a plain copy kernel, here to host
+    if (!head()) return false;
+    if (ver.host_rows_)
+        copy_from_mapped(ver.io_.rows.d, ver.R_, (int64_t) T * HC * N, cs);   // a plain copy kernel, here to host
     stamp(g.n_layers, 3, cs);
     stamp(g.n_layers, 4, cs);   // right after the last: one stamp's own cost
     return true;
@@ -1204,7 +1270,7 @@ bool Verifier::capture(int T, std::string& err) {
         return false;
     }
     std::string rerr;
-    const bool ok = record_window(T, cs_, rerr);
+    const bool ok = WindowRecorder(*this, T, cs_, rerr).record();
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) {
@@ -1238,7 +1304,6 @@ bool Verifier::capture_all(std::string& err) {
 
 bool Verifier::capture_commit(std::string& err) {
     if (commit_exec_ != nullptr) return true;
-    using namespace lamina::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     const QsaShapes s = lamina::kernels::qsa_shapes(g);
@@ -1304,7 +1369,6 @@ bool Verifier::capture_commit(std::string& err) {
 
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err) {
-    using namespace lamina::kernels;
     if (T < 1 || T > max_t_) {
         err = "verify: window size out of range";
         return false;
@@ -1607,7 +1671,6 @@ void Verifier::print_profile() const {
 }
 
 void Verifier::ple_ahead(int t, int32_t token) {
-    using namespace lamina::kernels;
     SessionState& ss = *ss_;
     if (!ss.ple.ready() || t < 0 || t >= max_t_) return;
     ahead_tok_[t] = token;
@@ -1693,7 +1756,7 @@ bool Verifier::commit(int n_keep, std::string& err, bool wait) {
     io_.commit.h[0] = n_keep;
     io_.commit.h[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) io_.commit.h[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
-    if (last_t_ > 1) {   // a one-token window has advanced the state itself (record_window)
+    if (last_t_ > 1) {   // a one-token window has advanced the state itself (WindowRecorder::pre)
         std::atomic_thread_fence(std::memory_order_seq_cst);
         const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
         if (le != cudaSuccess) {

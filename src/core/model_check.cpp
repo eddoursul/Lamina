@@ -213,7 +213,7 @@ std::string flash_file_problem(const std::vector<std::string>& shards, const Fil
                     return "the pack has no blk.1.ple_* tensors, so the PLE cannot be wired - and running without it is a "
                            "DIFFERENT MODEL";
         }
-        // what the verify window and the prompt path read of each layer (Verifier::record_window, Prefill::run): every
+        // what the verify window and the prompt path read of each layer (Verifier::WindowRecorder, Prefill::run): every
         // tensor there, the projections served natively (an MMVQ type)
         for (int64_t l = 0; l < g0.n_layers; ++l) {
             std::vector<const char*> need = {
