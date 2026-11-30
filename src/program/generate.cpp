@@ -434,7 +434,7 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
     }
     if (!have_tokens) {
         std::fprintf(stderr, "lamina: --tokens is required (this build has no tokenizer; see the "
-                             "header of src/program/generate.cpp)\n");
+                             "header of src/program/generate_mode.hpp)\n");
         if (usage_on_error) usage();
         return 2;
     }

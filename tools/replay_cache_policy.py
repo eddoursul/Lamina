@@ -4,9 +4,10 @@
 
 Trace record = int32 layer, int32 k, k int32 ids, k float32 weights; the verify window writes one record per token and
 layer, so a layer group is the run of records with one layer and a window starts when the layer does not rise.
-The simulated adaptive tier is generate.cpp's adapt(): usage += 1 per routed entry, a round every `every` windows, per
-layer the best non-resident (usage >= mincand) against the worst resident (needs margin), the best `swaps` over all
-layers, usage *= decay.  Reports the share of routed entries served by the cache (the engine's "hits / all routed").
+The simulated adaptive tier is the engine's adapt (flash_engine.cpp's make_tiers): usage += 1 per routed entry, a
+round every `every` windows, per layer the best non-resident (usage >= mincand) against the worst resident (needs
+margin), the best `swaps` over all layers, usage *= decay.  Reports the share of routed entries served by the cache
+(the engine's "hits / all routed").
 """
 import sys
 import numpy as np

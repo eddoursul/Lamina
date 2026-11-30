@@ -1,6 +1,6 @@
 // src/program/flash_engine.hpp - Qwen3.8-Flash-Next's engine as its start leaves it: the objects the start makes, in
 // the order it makes them (and gives them back in reverse), and the start itself as ordered phases.  The serve loop
-// and the generate mode (generate.cpp) run on its members.
+// (serve_loop.hpp) and the generate mode (generate_mode.hpp) run on its members.
 #pragma once
 
 #include "device_owners.hpp"
