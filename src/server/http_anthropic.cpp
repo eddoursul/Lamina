@@ -1,0 +1,89 @@
+// src/server/http_anthropic.cpp - Anthropic's Messages route, and its token count.
+#include "http_exchange.hpp"
+
+#include "api.hpp"
+#include "frontend.hpp"
+
+namespace lamina::http {
+
+void post_anthropic(std::shared_ptr<Exchange> xp, json req) {
+    Exchange& x = *xp;
+    Service& svc = x.svc;
+    req = svc.with_shared(req, "anthropic");
+    Converted conv = anthropic_to_messages(req, svc.anthropic_think_unasked);
+    json messages = std::move(conv.messages), tools = std::move(conv.tools);
+    const json kw = std::move(conv.kwargs);
+    x.no_local_images(messages);
+    if (tool_choice_of(jget(req, "tool_choice")).first == "none")
+        tools = nullptr;                                                                     // {"type": "none"}:
+                                                                                             // none offered
+    const std::optional<std::string> force = forced_call(jget(req, "tool_choice"), tools);   // "any" / {"type": "tool"}
+    const int64_t max_new = py_int(first_truthy({&jget(req, "max_tokens")}));                // 0/-1: the rest
+                                                                                             // of the context
+    svc.reasoning_budget(req);     // a bad value is a 400 before the model loads
+    stop_strings(req);             // ... and so is a bad stop_sequences
+    check_request_sampling(req);   // ... and a sampling field of the wrong type
+    svc.load();
+    svc.check_lora(req);   // a "lora" list the adapters do not take (the engine's)
+    Cancel& cancel = x.watch_client();
+    Prepared p = svc.prepare(messages, tools, kw, max_new, force, &req, &cancel);
+    debug_request("anthropic", req, messages, tools, p.max_new, p.thinking, p.ids.size());
+    auto produce = [xp, req, p, tools, force](const EventSink& out) {
+        Exchange& x = *xp;
+        anthropic_events(x.svc, req, p.ids, p.thinking, tools, p.max_new, *x.cancel, force,
+                         [&](const std::string* name, const json* e) {
+                             if (e != nullptr) x.capture("anthropic", *e);
+                             return out(name, e);
+                         });
+    };
+    if (!truthy(jget(req, "stream"))) {
+        std::vector<std::pair<std::string, json>> events;
+        produce([&](const std::string* name, const json* e) {
+            if (name != nullptr) events.emplace_back(*name, *e);
+            return true;
+        });
+        x.reply(200, anthropic_collect(events));
+        return;
+    }
+    stream(xp, [xp, produce](httplib::DataSink& sink) {
+        Exchange& x = *xp;
+        bool gone = false;
+        auto fail = [&](const json& err) {
+            x.note({{"error", err["error"]}});
+            write(sink, "event: error\ndata: " + py_dumps(err) + "\n\n");
+        };
+        try {
+            produce([&](const std::string* name, const json* e) {
+                const bool ok =
+                    write(sink, name == nullptr ? std::string(": keep-alive\n\n")
+                                                : "event: " + *name + "\ndata: " + py_dumps(*e, false) + "\n\n");
+                if (!ok) gone = true;
+                return ok;
+            });
+            if (gone) {
+                x.note({{"outcome", "disconnected"}});
+                x.svc.note_client_disconnect(*x.cancel);
+            }
+        } catch (const EngineDied& e) {   // mid-stream: Anthropic's error event
+            fail({{"type", "error"}, {"error", {{"type", "api_error"}, {"message", died_text(e)}}}});
+        } catch (const QueueWaitExpired& e) {
+            fail({{"type", "error"},
+                  {"error", {{"type", "rate_limit_error"}, {"code", "queue_wait_timeout"}, {"message", e.what()}}}});
+        } catch (const std::invalid_argument& e) {   // the engine's ERR after the stream started
+            fail({{"type", "error"}, {"error", {{"type", "api_error"}, {"message", e.what()}}}});
+        }
+    });
+}
+
+void post_count_tokens(Exchange& x, json req) {
+    // Anthropic's token count (Claude Code's context figures):
+    // the prompt this server would read, rendered and tokenized
+    Service& svc = x.svc;
+    req = svc.with_shared(req, "anthropic");
+    Converted conv = anthropic_to_messages(req, svc.anthropic_think_unasked);
+    stop_strings(req);
+    check_request_sampling(req);
+    x.reply(200, {{"input_tokens", svc.encode_prompt(conv.messages, conv.tools, conv.kwargs, false).size()}});
+}
+
+}   // namespace lamina::http
