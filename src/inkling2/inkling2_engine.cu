@@ -216,9 +216,23 @@ struct Rows {
     int head_rows() const { return batch ? 1 : cap; }
 };
 
-struct Engine {
-    const Model* m = nullptr;
+/// What a card's driver works with, swapped between the engine and the split's card (Engine::use_card): the engine's
+/// fields are the current card's
+struct CardState {
     cudaStream_t st = nullptr;
+    void* il_buf = nullptr;                          // a decode forward's rows interleaved (native_mmvq_il)
+    void* il_att[3] = {nullptr, nullptr, nullptr};   // the attention's inputs interleaved (il_proj_min rows and more)
+    float* conv_all = nullptr;                       // every visit's convolution state
+    float* win_raw = nullptr;   // a decode forward of several rows: every visit's convolution inputs [kMaxT] rows
+    int main_sms_ = 0, main_arch_ = 0;   // the card's multiprocessors and arch (main_sms(): read at the first use)
+    int il_proj_min = 0;                 // (0: by the card)
+    std::unique_ptr<MMQ::Context> mmq;
+    bool tc_on = false;
+    long long* nan_at = nullptr;   // LAMINA_INK_NAN: the first non-finite value's place
+};
+
+struct Engine : CardState {
+    const Model* m = nullptr;
     int64_t ctx = 0;   // positions a sequence may take
     bool kv_q8 = false;
     bool grow = true;     // the full visits' cells mapped as the context grows (CUDA virtual memory)
@@ -257,17 +271,13 @@ struct Engine {
     // A decode forward's products of several rows from the rows' interleaved copy, where the library has a kernel for
     // the format and shape (native_mmvq_il: native_mmvq's values to the bit; LAMINA_INK_IL=0: native_mmvq)
     bool il_on = true;
-    void* il_buf = nullptr;
     // A forward of il_proj_min rows or more: the attention's five projections read their columns interleaved too,
     // from copies the norm writes (native_mmvq_il_jobs: the same values).  The RTX 3090 gains from 3 rows (1% of a
     // forward, 2.8% at 8); the RTX 5070 Ti, whose plain kernel is as fast up to 6 columns, at 8 alone (1%).
     bool il_proj = true;
-    int il_proj_min = 0;   // (0: by the card)
-    void* il_att[3] = {nullptr, nullptr, nullptr};
     static constexpr int kIlIn = 8192;   // values a row of such a product has at most
     // A chunk's NVFP4 experts on the FP16 tensor cores (nvfp4_gemm) instead of MMQ: where the card has no FP4 tensor
     // cores of its own, from tc_min rows a chunk (LAMINA_INK_TC=0: never; LAMINA_INK_TC_MIN: tests')
-    bool tc_on = false;
     int tc_min = 48;
     int feed_rows = kMaxT;   // rows a decode forward of a prompt part takes (LAMINA_INK_ROWS: fewer, a test's)
 
@@ -284,10 +294,8 @@ struct Engine {
         std::unique_ptr<CellRange> k_lot[kLots], v_lot[kLots];
     };
     std::vector<Visit> visits;
-    float* conv_all = nullptr;   // every visit's convolution state
-    size_t conv_floats = 0;      // a visit's
-    float* win_raw = nullptr;    // a decode forward of several rows: every visit's convolution inputs [kMaxT] rows
-    int64_t win_p0 = -1;         // a window's first position while its rows wait for keep() (-1: none)
+    size_t conv_floats = 0;   // a visit's
+    int64_t win_p0 = -1;      // a window's first position while its rows wait for keep() (-1: none)
     int win_T = 0;
     // ---- the full visits' cells over other cards (--cell-gpus).  The main card keeps the newest [lo, pos); the
     // positions before `lo` are on the cards, in units of `unit` positions in the order they left the main card
@@ -405,7 +413,7 @@ struct Engine {
         bool ring_used[kMarkRings] = {}, conv_used[kMaxMarks] = {};
         cudaEvent_t ev_in = nullptr, ev_ring[kMarkRings] = {}, ev_conv[kMaxMarks] = {};
     };
-    struct Sat {
+    struct Sat : CardState {   // (its CardState: the engine's while that card is the current one, use_card)
         int dev = -1;
         int v0 = 0, v1 = 0;
         int w0 = 0, w1 = 0;                  // the window visits among them, counted over all
@@ -414,16 +422,6 @@ struct Engine {
         float* cpin = nullptr;               // pinned: a chunk's rows on their way between the cards [carry_n][rows][N]
         float* cpin_back = nullptr;          // and on their way back, where chunks run in stages
         int carry_rows = 0, back_rows = 0;   // the rows those two hold: the largest chunk's so far (kept across sizes)
-        // what the engine swaps for its own while that card is the current one: st, il_buf, il_att, conv_all,
-        // win_raw, main_sms_, main_arch_, il_proj_min, mmq, tc_on, nan_at
-        std::unique_ptr<MMQ::Context> mmq;
-        bool tc_on = false;
-        cudaStream_t st = nullptr;
-        void* il_buf = nullptr;
-        void* il_att[3] = {nullptr, nullptr, nullptr};
-        float *conv_all = nullptr, *win_raw = nullptr;
-        int sms = 0, arch = 0, il_proj_min = 0;
-        long long* nan_at = nullptr;
         uint8_t* rings = nullptr;
         // (a checkpoint's image of its visits' rings and states, its stream and events, the buffers of the checkpoints
         // inside a chunk: as the engine's own)
@@ -694,9 +692,8 @@ struct Engine {
     // ---- the head's last rows and its logits; MMQ's context and the layouts a chunk's dense products take
     Rows* lg_rows = nullptr;     // whose logits the last head wrote
     float* logits_h = nullptr;   // pinned
-    std::unique_ptr<MMQ::Context> mmq;
-    bool lay_used[3] = {};      // the MMQ activation layouts the dense formats take
-    bool bf16_chunks = false;   // a BF16 matrix among a chunk's products
+    bool lay_used[3] = {};       // the MMQ activation layouts the dense formats take
+    bool bf16_chunks = false;    // a BF16 matrix among a chunk's products
     ~Engine() {
         if (stage_thread.joinable()) {
             {
@@ -1684,7 +1681,7 @@ struct Engine {
     }
 
     // ---- a chunk's attention (attn_tc_kernel): its blocks, and the segments its cells are scored in
-    int main_sms_ = 0, main_arch_ = 0, tc_segs = 0;   // (LAMINA_INK_TC_SEGS: that many segments, a test's)
+    int tc_segs = 0;   // (LAMINA_INK_TC_SEGS: that many segments, a test's)
     /// this card's SMs (called with it current)
     int main_sms() {
         if (main_sms_ == 0) {
@@ -2070,8 +2067,8 @@ struct Engine {
             for (void*& b : sat->il_att) b = dzero<uint8_t>(K::native_q8_1_il_bytes((int) g.n_embd, kMaxT));
             cudaDeviceProp prop{};
             CK(cudaGetDeviceProperties(&prop, sat->dev));
-            sat->sms = std::max(1, prop.multiProcessorCount);
-            sat->arch = prop.major;
+            sat->main_sms_ = std::max(1, prop.multiProcessorCount);
+            sat->main_arch_ = prop.major;
             sat->il_proj_min = il_min(prop.major);
             carry_n = carry_most();
             if (carry_n > ik::kCarry) {
@@ -3681,7 +3678,6 @@ struct Engine {
 
     // ---- the steps
     bool nan_probe = false, nan_found = false;   // LAMINA_INK_NAN: the first non-finite value named
-    long long* nan_at = nullptr;
     int nan_visit = 0;
     void probe(const char* what, const float* x, size_t rows, size_t width) {
         if (!nan_probe || nan_found) return;
@@ -5425,17 +5421,7 @@ struct Engine {
     /// The card the next visits run on: its stream and its buffers are the engine's from here
     void use_card(bool there) {
         if (!sat || there == at_sat) return;
-        std::swap(st, sat->st);
-        std::swap(il_buf, sat->il_buf);
-        for (int i = 0; i < 3; ++i) std::swap(il_att[i], sat->il_att[i]);
-        std::swap(conv_all, sat->conv_all);
-        std::swap(win_raw, sat->win_raw);
-        std::swap(main_sms_, sat->sms);
-        std::swap(main_arch_, sat->arch);
-        std::swap(il_proj_min, sat->il_proj_min);
-        std::swap(mmq, sat->mmq);
-        std::swap(tc_on, sat->tc_on);
-        std::swap(nan_at, sat->nan_at);
+        std::swap(static_cast<CardState&>(*this), static_cast<CardState&>(*sat));
         at_sat = there;
         CK(cudaSetDevice(there ? sat->dev : main_dev));
     }
