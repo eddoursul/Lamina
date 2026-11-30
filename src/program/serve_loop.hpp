@@ -34,7 +34,7 @@ namespace lamina::program {
 ///
 /// and each generated token is written to stdout as `T <id>` as soon as its verify window is done, followed by
 ///
-///     DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length>
+///     DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> ... (serve_io.hpp's print_done)
 ///
 /// (`ERR <message>` instead when a request cannot run; `QUIT` ends the loop).  A request continues from the longest
 /// prefix the prompt cache holds, or from an empty sequence: the rest of its prompt goes through the batched prompt

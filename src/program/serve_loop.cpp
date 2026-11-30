@@ -1049,11 +1049,11 @@ void ServeLoop::answer(Request& rq) {
                 (long long) (t1.main_dropped - t0.main_dropped), per_tier.c_str(), o.deterministic_adapt ? 1 : 0);
     pcache->shed();
     print_cache();
-    // DONE <generated> <prompt> <prompt ms> <decode ms> <finish> <drafts accepted> <drafts offered> <reused>
-    // <expert-cache hits> <lookups>
-    serve_print("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld\n", (long long) rq.dr.produced, (long long) rq.n,
-                rq.prompt_ms, decode_ms, rq.finish, (long long) rq.draft_accepted, (long long) rq.draft_offered,
-                (long long) rq.reuse, (long long) (hits1 - rq.hits0), (long long) (look1 - rq.look0));
+    // (the whole prompt is read: a stop is looked at in the decode)
+    lamina::program::print_done({(long long) rq.dr.produced, (size_t) rq.n, rq.prompt_ms, decode_ms, rq.finish,
+                                 (long long) rq.draft_accepted, (long long) rq.draft_offered, (size_t) rq.reuse,
+                                 (long long) (hits1 - rq.hits0), (long long) (look1 - rq.look0),
+                                 (long long) (rq.n - rq.reuse)});
     clocks.release_after(o.clocks_hold);
     lamina::program::print_request_line((size_t) rq.n, (size_t) rq.reuse, rq.prompt_ms, (long long) rq.dr.produced,
                                         decode_ms, rq.finish, "");

@@ -4,7 +4,7 @@
 //   1. the start: INFO, CACHE and READY read (the context; no batch slots);
 //   2. a request: the GEN line the server writes from a request's sampling, read by the engine's parse_gen (max_new,
 //      every sampler key, the path's own keys, the ids); RESUME and PP into the progress; the tokens to the callback;
-//      TIERS and LP notes, and DONE as the engine's print_done writes it, into the request's figures; Flash-Next's DONE
+//      TIERS and LP notes, and DONE as the engine's print_done writes it, into the request's figures; a shorter DONE
 //      of ten fields;
 //   3. GENI: the pictures' file after the keys;
 //   4. ERR: the engine's refusal as an EngineError with its words;
@@ -129,7 +129,7 @@ int main() {
     CHECK(fig.contains("scores") && near(fig["scores"].value("5", 0.0), -0.5) &&
           near(fig["scores"].value("7", 0.0), -1.25));
     CHECK(eng.done_count() == 1);
-    //    a request with no sampling keys: greedy, and Flash-Next's DONE of ten fields
+    //    a request with no sampling keys: greedy, and a DONE of ten fields (the figures the line holds)
     script([&](const std::string& line) {
         bad = P::parse_gen(line.c_str() + 4, false, got);
         P::serve_io().write("T 12\nDONE 1 4 2.0 3.0 stop 0 0 0 5 6\n");
