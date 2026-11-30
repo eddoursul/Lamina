@@ -43,6 +43,7 @@
 #include "lamina/platform/cpu_arch.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/slice_read.hpp"
+#include "lamina/platform/units.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "lamina/program/head_sampler.hpp"
@@ -90,6 +91,8 @@ using ik::kMaxT;
 using ik::stretch_of;
 using ik::stretches;
 using lamina::GgmlType;
+using lamina::kGiB;
+using lamina::kMiB;
 using lamina::kQ8_0Bytes;
 using lamina::kQ8_1Bytes;
 using lamina::core::ms_since;
@@ -3723,7 +3726,7 @@ struct Engine {
             "lamina: a context of %lld tokens (%s cells: %.1f KiB a token over %lld full-attention "
             "applications, %.0f MiB of window cells), %s%s%s; prompts %d rows a chunk%s\n",
             (long long) ctx, kv_q8 ? "q8_0" : "FP16", (double) per_all / 1024.0, (long long) g.n_full_visits(),
-            (double) ring_bytes / 1048576.0, grow ? "mapped as it grows" : "allocated whole",
+            (double) ring_bytes / kMiB, grow ? "mapped as it grows" : "allocated whole",
             cards.empty()
                 ? ""
                 : (": " + std::to_string(fits) + (sat ? " on the two cards with the layers" : " on this GPU")).c_str(),
@@ -7842,7 +7845,7 @@ struct Serve {
         std::fprintf(stderr,
                      "lamina serve: prompt cache on: up to %d checkpoints of %.1f MiB per conversation, %lld MiB "
                      "for the conversations requests replace (%.1f KiB a token)%s%s\n",
-                     copt.chain, (double) cache->ckpt_bytes() / 1048576.0, (long long) copt.park_mib,
+                     copt.chain, (double) cache->ckpt_bytes() / kMiB, (long long) copt.park_mib,
                      (double) E.kv_bytes(1) / 1024.0,
                      copt.park_slots > 0 ? (", at most " + std::to_string(copt.park_slots) + " of them").c_str() : "",
                      ram_known ? (", above a RAM reserve of " + std::to_string(copt.ram_reserve_mib) + " MiB (" +
@@ -8339,10 +8342,10 @@ int run_engine(int argc, char** argv, bool check_only) {
                 return 2;
             }
         } else if (a == "--expert-vram")
-            expert_vram = (uint64_t) (std::max(0.0, std::atof(next())) * 1073741824.0);   // (in GiB, as the hy4 path's)
-        else if (a == "--expert-cache") {                                                 // the experts' VRAM at most:
-                                                                                          // auto (what the card has),
-                                                                                          // or a size (6G, 9500M)
+            expert_vram = (uint64_t) (std::max(0.0, std::atof(next())) * kGiB);   // (in GiB, as the hy4 path's)
+        else if (a == "--expert-cache") {                                         // the experts' VRAM at most:
+                                                                                  // auto (what the card has),
+                                                                                  // or a size (6G, 9500M)
             const std::string v = next();
             std::string e;
             if (v != "auto" && (!lamina::program::parse_size(v, expert_vram, e) || expert_vram == 0)) {

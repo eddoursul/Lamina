@@ -11,6 +11,9 @@
 
 namespace lamina {
 
+/// 2^63: a double from here on is past int64_t (Python's int() of it is a big integer)
+inline constexpr double kTwoPow63 = 9223372036854775808.0;
+
 using json = nlohmann::ordered_json;
 
 /// json.dumps: separators ", " and ": " (or `compact`: "," and ":"), floats as repr, NaN / Infinity, non-ASCII as

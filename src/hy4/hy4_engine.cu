@@ -43,6 +43,7 @@
 #include "lamina/ngram/ple_reader.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/slice_read.hpp"
+#include "lamina/platform/units.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
 #include "lamina/program/head_sampler.hpp"
 #include "lamina/program/sampling.hpp"
@@ -85,6 +86,8 @@ namespace K = lamina::kernels;
 namespace C = lamina::kernels::cpu;
 namespace proto = lamina::program::proto;
 using lamina::GgmlType;
+using lamina::kGiB;
+using lamina::kMiB;
 using lamina::kQ8_0Bytes;
 using lamina::kQ8_1Bytes;
 using lamina::core::ms_since;
@@ -493,8 +496,7 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
         const std::string what = "the routed experts (in RAM, every one)";
         if (ram.total > 0)
             std::fprintf(stderr, "lamina: RAM: %s take %.1f GiB, %.1f of this PC's %.1f GiB available\n", what.c_str(),
-                         (double) total / 1073741824.0, (double) ram.available / 1073741824.0,
-                         (double) ram.total / 1073741824.0);
+                         (double) total / kGiB, (double) ram.available / kGiB, (double) ram.total / kGiB);
         if (ram.too_much()) {
             err = ram.say(what, "a smaller quant of the model takes less");
             return false;
@@ -4801,8 +4803,8 @@ struct Serve {
         std::fprintf(stderr,
                      "lamina serve: prompt cache on: up to %d checkpoints of %.1f MiB per conversation, one at each "
                      "%lld cells of a read, %lld MiB for the conversations requests replace (%.1f KiB a token)%s%s\n",
-                     copt.chain, (double) cache->ckpt_bytes() / 1048576.0, (long long) copt.every,
-                     (long long) copt.park_mib, (double) E.cells_bytes(0, E.m->g.idx_pool) / E.m->g.idx_pool / 1024.0,
+                     copt.chain, (double) cache->ckpt_bytes() / kMiB, (long long) copt.every, (long long) copt.park_mib,
+                     (double) E.cells_bytes(0, E.m->g.idx_pool) / E.m->g.idx_pool / 1024.0,
                      copt.park_slots > 0 ? (", at most " + std::to_string(copt.park_slots) + " of them").c_str() : "",
                      ram_known ? (", above a RAM reserve of " + std::to_string(copt.ram_reserve_mib) + " MiB (" +
                                   std::to_string(ram_now >> 20) + " MiB available now)")

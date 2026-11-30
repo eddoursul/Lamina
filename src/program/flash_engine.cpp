@@ -47,6 +47,7 @@
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/platform/cpu_arch.hpp"
 #include "lamina/platform/memory.hpp"
+#include "lamina/platform/units.hpp"
 #include "lamina/prefill/experts.hpp"
 #include "lamina/prefill/prefill.hpp"
 #include "lamina/prefill/split.hpp"
@@ -270,9 +271,8 @@ int FlashEngine::select_gpus() {
     rv.tier_cards = std::move(kept_cards);
     // --second-gpu-pin-gib: the vram-only experts of the tier that comes first once the unusable ones are left out
     // and auto's are ordered by their links (each tier's settings), unless its card gives its own
-    first_tier_pins = rv.tier_cards.empty() || rv.tier_cards[0].has_vram_only()
-                          ? 0
-                          : (uint64_t) (o.second_gpu_pin_gib * 1073741824.0);
+    first_tier_pins =
+        rv.tier_cards.empty() || rv.tier_cards[0].has_vram_only() ? 0 : (uint64_t) (o.second_gpu_pin_gib * kGiB);
     rv.second_gpu = rv.tier_gpus.empty() ? -1 : rv.tier_gpus[0];
     if (!set_stack_limit(rv.main_gpu, rv.main_gpu)) {   // the second GPU's before its tier sizes itself
         std::fprintf(stderr, "lamina: cannot set the CUDA stack limit\n");
@@ -366,7 +366,7 @@ int FlashEngine::read_model() {
                      "lamina: %s in %.0f ms: %zu float tensors (dense.bin %.0f MiB; %zu converted to the "
                      "engine's form, %zu of them dequantized), %zu served from the GGUF\n",
                      pack_image.where().c_str(), std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
-                     pack_image.pieces().size(), (double) pack_image.dense_bytes() / 1048576.0, converted, dequantized,
+                     pack_image.pieces().size(), (double) pack_image.dense_bytes() / kMiB, converted, dequantized,
                      pack_image.served());
     }
     const std::string pack_name = pack_image.where();
@@ -423,7 +423,7 @@ int FlashEngine::read_model() {
                      "lamina: %s: the experts' largest blob %.2f MB, token embedding type %d in mapped "
                      "host memory (%.0f MiB)\n",
                      pack_name.c_str(), (double) xlay.max_blob / 1e6, native_embed.type(),
-                     (double) native_embed.bytes() / 1048576.0);
+                     (double) native_embed.bytes() / kMiB);
     }
     // the tensors served in their GGUF form are not loaded from the pack
     std::set<std::string> skip;
@@ -476,7 +476,7 @@ int FlashEngine::read_model() {
         std::fprintf(stderr,
                      "lamina: %zu hyper-connection matrices in 8 bits (%zu as the GGUF stores them), "
                      "%.2f MiB\n",
-                     hc_q8.matrices(), hc_q8.stored_q8_0(), (double) hc_q8.bytes() / 1048576.0);
+                     hc_q8.matrices(), hc_q8.stored_q8_0(), (double) hc_q8.bytes() / kMiB);
     }
 
     // a control vector: layer weights the verify windows and the prompt path apply (and a prompt split copies)
@@ -765,13 +765,13 @@ int FlashEngine::place_experts() {
     // then they load once the main GPU's cache is sized, as with any pins, and take() works out how many
     if (pin_auto != -2) {
         const lamina::kernels::cpu::ExpertLayout& lay = xlay;
-        uint64_t named = (uint64_t) (o.vram_pin_gib * 1073741824.0) + first_tier_pins;
+        uint64_t named = (uint64_t) (o.vram_pin_gib * kGiB) + first_tier_pins;
         for (const lamina::program::GpuCard& c : rv.tier_cards) named += c.vram_only.value_or(0);
         const uint64_t in_ram = lay.total > named ? lay.total - named : 0;
         const uint64_t room = lamina::platform::ram_fit(0).room();
         if (in_ram + ple_ram <= room) {
             std::fprintf(stderr, "lamina: vram-only=auto: the experts (%.1f GiB%s) fit the RAM, none only in VRAM\n",
-                         (double) in_ram / 1073741824.0, ple_ram > 0 ? " and the PLE table" : "");
+                         (double) in_ram / kGiB, ple_ram > 0 ? " and the PLE table" : "");
             pin_auto = -2;
             bool named_pins = o.vram_pin_gib > 0 || first_tier_pins > 0;
             for (const lamina::program::GpuCard& c : rv.tier_cards)
@@ -894,12 +894,12 @@ int FlashEngine::probe_tiers() {
             const lamina::program::GpuCard& c = rv.tier_cards[t];
             Options::TierSet& s = rv.tier_set[t];
             s.gib = c.cache_auto    ? 0.0
-                    : c.cache_bytes ? (double) *c.cache_bytes / 1073741824.0
+                    : c.cache_bytes ? (double) *c.cache_bytes / kGiB
                                     : tier_value(o.second_gpu_gib, t);
-            s.reserve_mib = c.reserve                           ? (double) *c.reserve / 1048576.0
+            s.reserve_mib = c.reserve                           ? (double) *c.reserve / kMiB
                             : !o.second_gpu_reserve_mib.empty() ? tier_value(o.second_gpu_reserve_mib, t)
                                                                 : reserve[t];
-            s.prefetch_mb = c.prefetch                          ? (double) *c.prefetch / 1048576.0
+            s.prefetch_mb = c.prefetch                          ? (double) *c.prefetch / kMiB
                             : !o.second_gpu_prefetch_mb.empty() ? tier_value(o.second_gpu_prefetch_mb, t)
                                                                 : prefetch[t];
             s.clocks = c.clocks                      ? *c.clocks
@@ -963,8 +963,7 @@ int FlashEngine::make_host() {
                 std::fprintf(stderr,
                              "lamina: the head's rows %lld-%lld on the second GPU (%.0f MiB), the "
                              "first %lld here\n",
-                             (long long) split, (long long) n_vocab, (double) sh->bytes() / 1048576.0,
-                             (long long) split);
+                             (long long) split, (long long) n_vocab, (double) sh->bytes() / kMiB, (long long) split);
                 split_head = std::move(sh);
             } else {
                 std::fprintf(stderr, "lamina: the head stays on the main GPU: %s\n",
@@ -1016,7 +1015,7 @@ int FlashEngine::size_cache() {
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
         rv.expert_cache = (int) std::max<int64_t>(slots, 0);
         std::fprintf(stderr, "lamina: expert cache auto: %.2f GiB free, %d MiB reserved -> %d slots\n",
-                     (double) free_b / 1073741824.0, o.vram_reserve_mib, rv.expert_cache);
+                     (double) free_b / kGiB, o.vram_reserve_mib, rv.expert_cache);
         if (rv.expert_cache == 0)   // the verify window cannot run without it (#174)
             std::fprintf(stderr, "lamina: no VRAM is left for the expert cache: lower --max-context or close "
                                  "other programs that use the GPU\n");
@@ -1168,8 +1167,8 @@ int FlashEngine::fill_cache() {
             size_t free_b = 0, total_b = 0;
             cudaSetDevice(rv.tier_gpus[t]);
             cudaMemGetInfo(&free_b, &total_b);
-            const uint64_t reserve = (uint64_t) (rv.tier_set[t].reserve_mib * 1048576.0);
-            tier_room[t] = rv.tier_set[t].gib > 0 ? (uint64_t) (rv.tier_set[t].gib * 1073741824.0)
+            const uint64_t reserve = (uint64_t) (rv.tier_set[t].reserve_mib * kMiB);
+            tier_room[t] = rv.tier_set[t].gib > 0 ? (uint64_t) (rv.tier_set[t].gib * kGiB)
                                                   : (free_b > reserve ? (uint64_t) free_b - reserve : 0);
             if (t + 1 == rv.tier_gpus.size()) break;
             uint64_t used = 0;
@@ -1183,8 +1182,7 @@ int FlashEngine::fill_cache() {
         const int64_t third_below = rv.prompt_split > 0 ? (int64_t) rv.prompt_split : g.n_layers;
         auto below_of = [&](size_t t) { return t == 1 ? third_below : g.n_layers; };
         Took main_took, tier_took[lamina::core::kMaxGpuTiers];
-        if (pin_auto != -1)
-            main_took = take(0, n_main, (uint64_t) (o.vram_pin_gib * 1073741824.0), 0, 1, g.n_layers, pin1);
+        if (pin_auto != -1) main_took = take(0, n_main, (uint64_t) (o.vram_pin_gib * kGiB), 0, 1, g.n_layers, pin1);
         for (size_t t = 0; t < rv.tier_gpus.size(); ++t)
             if (rv.tier_set[t].vram_only > 0)
                 tier_took[t] = take(tier_from[t], profile.size(), rv.tier_set[t].vram_only, 0, (uint8_t) (2 + t),
@@ -1210,14 +1208,14 @@ int FlashEngine::fill_cache() {
             std::fprintf(stderr,
                          "lamina: vram-only=auto: the experts in RAM %.1f GiB%s, its room %.1f GiB: %.2f GiB "
                          "of them only in the %s GPU's VRAM\n",
-                         (double) in_ram / 1073741824.0, ple_ram > 0 ? " beside the PLE table" : "",
-                         (double) room / 1073741824.0, (double) got.saved / 1073741824.0, who.c_str());
+                         (double) in_ram / kGiB, ple_ram > 0 ? " beside the PLE table" : "", (double) room / kGiB,
+                         (double) got.saved / kGiB, who.c_str());
             if (got.saved < need) {
                 std::fprintf(stderr,
                              "lamina: vram-only=auto: %.2f GiB of experts must leave the RAM, and the %s GPU "
                              "holds %.2f GiB of them: a smaller quant of the model, or vram-only on another card "
                              "too\n",
-                             (double) need / 1073741824.0, who.c_str(), (double) got.saved / 1073741824.0);
+                             (double) need / kGiB, who.c_str(), (double) got.saved / kGiB);
                 return 1;
             }
         }
@@ -1226,7 +1224,7 @@ int FlashEngine::fill_cache() {
             if (n == 0) return;
             char b[160];
             std::snprintf(b, sizeof b, "%s%s %zu (%.2f GiB of slots, %.2f GiB fewer in RAM)", line.empty() ? "" : ", ",
-                          who, n, (double) t.slots / 1073741824.0, (double) t.saved / 1073741824.0);
+                          who, n, (double) t.slots / kGiB, (double) t.saved / kGiB);
             line += b;
         };
         put("the main GPU", pin1.size(), main_took);
@@ -1401,7 +1399,7 @@ int FlashEngine::make_tiers() {
             cudaDeviceProp prop{};
             cudaGetDeviceProperties(&prop, dev);
             const Options::TierSet& set = rv.tier_set[ti];
-            const uint64_t pf_bytes = (uint64_t) (std::max(0.0, set.prefetch_mb) * 1048576.0);
+            const uint64_t pf_bytes = (uint64_t) (std::max(0.0, set.prefetch_mb) * kMiB);
             const double gib = set.gib;
             const int reserve_mib = (int) set.reserve_mib;
             // its vram-only experts: the lowest slots, read from the model's files
@@ -1431,7 +1429,7 @@ int FlashEngine::make_tiers() {
                          ? lamina::prefill::ExpertRunner::bytes_needed(xlay, rv.prefill_chunk, g.n_expert, true, true)
                          : 0);
                 const uint64_t budget =
-                    gib > 0 ? (uint64_t) (gib * 1073741824.0) : (free_b > reserve ? (uint64_t) free_b - reserve : 0);
+                    gib > 0 ? (uint64_t) (gib * kGiB) : (free_b > reserve ? (uint64_t) free_b - reserve : 0);
                 uint64_t used = 0;
                 for (const auto& pr : own) {   // first: its own, in the lowest slots
                     used += (uint64_t) lamina::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(pr.first));
@@ -1594,7 +1592,7 @@ int FlashEngine::make_tiers() {
                 ts.reset();   // a fresh slot for the next GPU
             }
         }
-        drive.d.tier_min_bytes = (uint64_t) (o.second_gpu_min_mb * 1048576.0);
+        drive.d.tier_min_bytes = (uint64_t) (o.second_gpu_min_mb * kMiB);
         drive.clocks = &clocks;
         // an expert's time in the CPU pool, by its bytes at ~50 GB/s (IQ3_S's 2 MB: 0.04 ms; measured 0.04-0.06)
         drive.expert_ms = (double) lay.total / (double) (g.n_layers * g.n_expert) / 50e9 * 1e3;
@@ -1703,8 +1701,7 @@ bool FlashEngine::ram_fits(uint64_t arena_bytes) {
     const lamina::platform::RamFit ram = lamina::platform::ram_fit(need);
     if (ram.total > 0)
         std::fprintf(stderr, "lamina: RAM: %s take %.1f GiB, %.1f of this PC's %.1f GiB available\n", what.c_str(),
-                     (double) need / 1073741824.0, (double) ram.available / 1073741824.0,
-                     (double) ram.total / 1073741824.0);
+                     (double) need / kGiB, (double) ram.available / kGiB, (double) ram.total / kGiB);
     if (ram.too_much()) {
         std::fprintf(stderr, "lamina: %s\n",
                      ram.say(what, "a smaller quant of the model takes less, and a card's vram-only=auto (--gpu) "

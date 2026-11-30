@@ -469,8 +469,8 @@ int cmp_signed(std::string_view a, std::string_view b) {
 }
 
 int cmp_int_float(int64_t a, double b) {
-    if (b >= 9223372036854775808.0) return -1;
-    if (b < -9223372036854775808.0) return 1;
+    if (b >= kTwoPow63) return -1;
+    if (b < -kTwoPow63) return 1;
     const double t = std::trunc(b);
     const int64_t ti = (int64_t) t;
     if (a != ti) return a < ti ? -1 : 1;
@@ -4651,7 +4651,7 @@ bool maybe_big(const json& root) {
     while (!todo.empty()) {
         const json* v = todo.back();
         todo.pop_back();
-        if (v->is_number_float() && std::fabs(v->get<double>()) >= 9223372036854775808.0 &&
+        if (v->is_number_float() && std::fabs(v->get<double>()) >= kTwoPow63 &&
             std::trunc(v->get<double>()) == v->get<double>())
             return true;
         if (v->is_structured())

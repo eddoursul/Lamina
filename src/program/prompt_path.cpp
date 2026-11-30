@@ -1,5 +1,7 @@
 // src/program/prompt_path.cpp - the batched prompt path on the start's GPUs, a part's chunk and buffers, and its lent
 // slots given back (prompt_path.hpp).
+#include "lamina/platform/units.hpp"
+
 #include "prompt_path.hpp"
 
 #include <cuda_runtime.h>
@@ -161,15 +163,13 @@ bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, s
                              "and the second GPU layers %lld-%lld, their %.0f MiB of weights copied from this "
                              "GPU at each prompt (%.0f ms)\n",
                              kTierName[1], (long long) split.at(0), (long long) split.at(1) - 1,
-                             (long long) split.at(1), (long long) g.n_layers - 1,
-                             (double) split.weight_bytes / 1048576.0,
+                             (long long) split.at(1), (long long) g.n_layers - 1, (double) split.weight_bytes / kMiB,
                              std::chrono::duration<double, std::milli>(Clock::now() - ts).count());
             else
                 std::fprintf(stderr,
                              "lamina: --prompt-split: the second GPU runs layers %lld-%lld of a prompt's "
                              "chunks, their %.0f MiB of weights copied from this GPU at each prompt (%.0f ms)\n",
-                             (long long) split.at(), (long long) g.n_layers - 1,
-                             (double) split.weight_bytes / 1048576.0,
+                             (long long) split.at(), (long long) g.n_layers - 1, (double) split.weight_bytes / kMiB,
                              std::chrono::duration<double, std::milli>(Clock::now() - ts).count());
         } else {
             std::fprintf(stderr, "lamina: --prompt-split off: %s\n", se.c_str());
@@ -210,7 +210,7 @@ bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, s
         std::fprintf(stderr,
                      "lamina: --prompt-tiers: the %s GPU computes the experts it holds for the main GPU's "
                      "layers of a prompt%s, %.2f GiB of buffers %s\n",
-                     kTierName[1], pbuf.mid ? " that runs unsplit" : "", (double) need3 / 1073741824.0,
+                     kTierName[1], pbuf.mid ? " that runs unsplit" : "", (double) need3 / kGiB,
                      pbuf.own3 ? "of its own" : "in its cache's last slots");
     }
     if (!pbuf.init(rv.prefill_chunk, !o.no_prefill_borrow, e)) return false;
@@ -254,12 +254,12 @@ bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, s
         probe.cache = &cache;
         probe.keep = keep;
         if (lent && probe.plan(worst)) return true;
-        const double left = (double) (cache.bytes() - (int64_t) probe.offset(keep)) / 1073741824.0;
+        const double left = (double) (cache.bytes() - (int64_t) probe.offset(keep)) / kGiB;
         char text[400];
         std::snprintf(text, sizeof text,
                       "the prompt path needs %.2f GiB of the %s cache above its pinned experts, "
                       "which leave %.2f GiB: lower %s by %.2f",
-                      (double) worst / 1073741824.0, gpu, left, flag, (double) worst / 1073741824.0 - left + 0.05);
+                      (double) worst / kGiB, gpu, left, flag, (double) worst / kGiB - left + 0.05);
         e = text;
         return false;
     };

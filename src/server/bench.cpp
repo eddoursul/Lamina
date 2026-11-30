@@ -10,6 +10,7 @@
 
 #include "lamina/embedded.hpp"
 #include "lamina/platform/memory.hpp"
+#include "lamina/platform/units.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -778,7 +779,7 @@ json git_commit() {
 json ram_gib() {
     uint64_t total = 0;
     if (!platform::total_ram(total) || total == 0) return nullptr;
-    return py_round((double) total / 1073741824.0, 1);
+    return py_round((double) total / kGiB, 1);
 }
 
 /// a path cut to its file name (the report's settings): a value that starts as a path does (a drive, a separator, ~,

@@ -9,6 +9,7 @@
 #include "lamina/core/session.hpp"
 #include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/sampler.hpp"
+#include "lamina/platform/units.hpp"
 #include "lamina/prefill/prefill.hpp"
 #include "lamina/prefill/split.hpp"
 #include "lamina/program/engine.hpp"
@@ -81,8 +82,8 @@ int ServeLoop::start() {
         std::fprintf(stderr,
                      "lamina serve: the prompt path borrows up to %lld cache slots (%.2f GiB), %lld (%.2f GiB) "
                      "on the second GPU\n",
-                     (long long) pbuf.loan.slots(), (double) pbuf.loan.bytes() / 1073741824.0,
-                     (long long) pbuf.loan2.slots(), (double) pbuf.loan2.bytes() / 1073741824.0);
+                     (long long) pbuf.loan.slots(), (double) pbuf.loan.bytes() / kGiB, (long long) pbuf.loan2.slots(),
+                     (double) pbuf.loan2.bytes() / kGiB);
     else
         std::fprintf(stderr,
                      "lamina serve: the prompt path allocates its own buffers (too few cache slots to borrow)\n");
@@ -153,7 +154,7 @@ int ServeLoop::start() {
         std::fprintf(stderr,
                      "lamina serve: prompt cache on: up to %d checkpoints of %.1f MiB per conversation, "
                      "%lld MiB for the conversations requests replace%s%s\n",
-                     o.cache.chain, (double) pcache->ckpt_bytes() / 1048576.0, (long long) o.cache.park_mib,
+                     o.cache.chain, (double) pcache->ckpt_bytes() / kMiB, (long long) o.cache.park_mib,
                      o.cache.park_slots > 0 ? (", at most " + std::to_string(o.cache.park_slots) + " of them").c_str()
                                             : "",
                      ram_known ? (", above a RAM reserve of " + std::to_string(o.cache.ram_reserve_mib) + " MiB (" +

@@ -28,6 +28,7 @@
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/kernels/shared_expert.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
+#include "lamina/platform/units.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -274,8 +275,8 @@ bool MtpDrafter::load(const std::string& path, const ModelGeometry& g, SessionSt
     if (nat_.gu_type >= 0) std::snprintf(fmts, sizeof fmts, "ggml types %d/%d", nat_.gu_type, nat_.d_type);
     std::fprintf(stderr,
                  "lamina mtp: draft layer loaded, %.0f MiB of VRAM (experts %.0f as %s, dense %.0f), in %.2f s\n",
-                 (double) vram_ / 1048576.0, (double) g.n_expert * blob_ / 1048576.0, fmts,
-                 (double) dense_bytes / 1048576.0, std::chrono::duration<double>(Clock::now() - t_load).count());
+                 (double) vram_ / kMiB, (double) g.n_expert * blob_ / kMiB, fmts, (double) dense_bytes / kMiB,
+                 std::chrono::duration<double>(Clock::now() - t_load).count());
     return true;
 }
 
@@ -562,7 +563,7 @@ bool MtpDrafter::bind_head(const NativeHead* head, std::string& err) {
             cudaDeviceSynchronize();
             vram_ += (uint64_t) (n_dvocab_ * row_bytes) + ids_bytes;
             std::fprintf(stderr, "lamina mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) n_dvocab_,
-                         (double) (n_dvocab_ * row_bytes) / 1048576.0);
+                         (double) (n_dvocab_ * row_bytes) / kMiB);
             // its 2-bit copy finds each draft's row (LAMINA_DRAFT_PROXY=0: the exact head over every row)
             const char* px = std::getenv("LAMINA_DRAFT_PROXY");
             const bool copy = px == nullptr || std::atoi(px) != 0;

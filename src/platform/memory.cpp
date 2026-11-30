@@ -1,5 +1,6 @@
 // src/platform/memory.cpp - see include/lamina/platform/memory.hpp.
 #include "lamina/platform/memory.hpp"
+#include "lamina/platform/units.hpp"
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -184,7 +185,7 @@ constexpr uint64_t kSpareRam = 6ull << 30;    // available once it is taken: --r
 
 std::string gib(uint64_t bytes) {
     char s[32];
-    std::snprintf(s, sizeof s, "%.1f GiB", (double) bytes / 1073741824.0);
+    std::snprintf(s, sizeof s, "%.1f GiB", (double) bytes / kGiB);
     return s;
 }
 }   // namespace

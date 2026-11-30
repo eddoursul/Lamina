@@ -7,6 +7,7 @@
 #include "lamina/core/hash.hpp"
 #include "lamina/core/verify.hpp"
 #include "lamina/kernels/sampler.hpp"
+#include "lamina/platform/units.hpp"
 #include "lamina/prefill/prefill.hpp"
 #include "lamina/prefill/split.hpp"
 #include "lamina/program/sampling.hpp"
@@ -47,8 +48,8 @@ int GenerateMode::prompt() {
             std::fprintf(stderr,
                          "lamina: prompt path borrows %lld cache slots (%.2f GiB), %lld (%.2f GiB) on the "
                          "second GPU\n",
-                         (long long) pbuf.loan.slots(), (double) pbuf.loan.bytes() / 1073741824.0,
-                         (long long) pbuf.loan2.slots(), (double) pbuf.loan2.bytes() / 1073741824.0);
+                         (long long) pbuf.loan.slots(), (double) pbuf.loan.bytes() / kGiB,
+                         (long long) pbuf.loan2.slots(), (double) pbuf.loan2.bytes() / kGiB);
         else std::fprintf(stderr, "lamina: prompt path allocates its own buffers (no cache slots to borrow)\n");
         if (!rv.mtp.empty()) {
             if (!mtp.bind(wt, native_embed, &native_head, nullptr, err)) {
@@ -402,7 +403,7 @@ int GenerateMode::decode() {
     (void) pool_ms0;
     if (use_mtp && rounds > 0)
         serve_print("%-24s %.3f ms/round drafting (%lld rounds), %.0f MiB of VRAM\n", "mtp",
-                    mtp.ms_draft / (double) mtp.rounds, (long long) mtp.rounds, (double) mtp.vram_bytes() / 1048576.0);
+                    mtp.ms_draft / (double) mtp.rounds, (long long) mtp.rounds, (double) mtp.vram_bytes() / kMiB);
     drive.d.host_res = host_res.data();   // the verifier's snapshot goes with it
     return 0;
 }

@@ -10,6 +10,7 @@
 #include "lamina/inkling2/geometry.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/platform/memory.hpp"
+#include "lamina/platform/units.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "log.hpp"
 #include "process.hpp"
@@ -36,7 +37,7 @@ std::string fixed(double v, int digits = 1) {
     std::snprintf(buf, sizeof buf, "%.*f", digits, v);
     return buf;
 }
-std::string gib(double bytes) { return fixed(bytes / 1073741824.0) + " GiB"; }
+std::string gib(double bytes) { return fixed(bytes / kGiB) + " GiB"; }
 std::string gb(double bytes) { return fixed(bytes / 1e9) + " GB"; }
 
 std::string meta_str(const GgufFile& g, const std::string& key) {
@@ -516,7 +517,7 @@ std::vector<std::string> check_pc(const std::vector<GpuInfo>& gpus, bool show) {
     } else {
         say("GPUs (NVIDIA driver " + gpus.front().driver + "):");
         for (const GpuInfo& g : gpus)
-            say("  " + std::to_string(g.index) + "  " + g.name + ", " + gib((double) g.memory_mib * 1048576.0) +
+            say("  " + std::to_string(g.index) + "  " + g.name + ", " + gib((double) g.memory_mib * kMiB) +
                 (g.cc ? ", compute capability " + std::to_string(g.cc / 10) + "." + std::to_string(g.cc % 10) : "") +
                 (g.display ? ", drives a display" : "") +
                 (g.cc != 0 && g.cc < 80 ? " (older than the RTX 30 series: the engine leaves it out)" : ""));
@@ -635,7 +636,7 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
                     return at != pa.end() && at + 1 != pa.end() ? *(at + 1) : std::string();
                 };
                 const bool q8 = arg("--kv") == "q8_0";
-                const double per = (q8 ? 17.0 : 32.0) * 1024.0, gibi = 1073741824.0;
+                const double per = (q8 ? 17.0 : 32.0) * 1024.0;
                 // (its reach over the context: 131,072 cells, 32,768 with experts in RAM, no more than a set context)
                 const int64_t reach_set =
                                   arg("--dspark-reach").empty() ? -1 : std::atoll(arg("--dspark-reach").c_str()),
@@ -652,7 +653,7 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
                         rings = inkling2::drafter_file_rings_bytes(ds, reach, q8);
                     } catch (const std::exception&) {}
                     // (the checkpoint's mtp.safetensors: its matrices as the engine makes them, Q8_0)
-                    return (double) inkling2::drafter_weights_bytes(ds, size) + (double) rings + 0.16 * gibi;
+                    return (double) inkling2::drafter_weights_bytes(ds, size) + (double) rings + 0.16 * kGiB;
                 };
                 const double drafter = drafter_at(false);
                 auto bare = [](const std::string& l) { return starts_with(l, "[lamina] ") ? l.substr(9) : l; };
@@ -680,19 +681,19 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
                     std::error_code ec;
                     const auto size = std::filesystem::file_size(u8_path(jstr(v, "mmproj")), ec);
                     enc_gpu = find_gpu(str_of(v["cuda_device"]), gpus);
-                    enc = ec ? 0.0 : (double) size + 64.0 * 1048576.0;
+                    enc = ec ? 0.0 : (double) size + 64.0 * kMiB;
                 }
                 auto beside_it = [&](const GpuInfo& g) { return g.index == enc_gpu ? enc : 0.0; };
                 double room = 0, others = 0;
                 std::vector<std::pair<const GpuInfo*, double>> rooms;   // the other cards' room for K and V
                 if (main != nullptr)
-                    room = (double) main->memory_mib * 1048576.0 - (double) m.bytes - drafter - 1.5 * gibi -
+                    room = (double) main->memory_mib * kMiB - (double) m.bytes - drafter - 1.5 * kGiB -
                            beside_it(*main) - keeps(*main);
                 for (size_t i = 1; i < on.size(); ++i)
                     if (const GpuInfo* g = gpu_by_index(gpus, on[i]);
                         g != nullptr && g->index != split_gpu && g->index != xgpu) {
-                        rooms.emplace_back(g, std::max(0.0, (double) g->memory_mib * 1048576.0 - 1.0 * gibi -
-                                                                beside_it(*g) - keeps(*g)));
+                        rooms.emplace_back(
+                            g, std::max(0.0, (double) g->memory_mib * kMiB - 1.0 * kGiB - beside_it(*g) - keeps(*g)));
                         others += rooms.back().second;
                     }
                 // The context said plainly: how many of the model's 1,048,576 tokens the cards have room for, in
@@ -745,18 +746,18 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
                     // cards after them hold more.
                     double w2 = 0, kv1 = 0, kv2 = 0;
                     if (main != nullptr && shares(split_lo, split_hi, w2, kv1, kv2)) {
-                        const double r1 = (double) main->memory_mib * 1048576.0 - ((double) m.bytes - w2) - drafter -
-                                          2.3 * gibi - beside_it(*main) - keeps(*main);
+                        const double r1 = (double) main->memory_mib * kMiB - ((double) m.bytes - w2) - drafter -
+                                          2.3 * kGiB - beside_it(*main) - keeps(*main);
                         // (a card that draws the desktop and has a reserve= keeps that free beside the desktop's own)
                         bool reserved = false;
                         for (const auto& [name, bytes] : kept)
                             reserved = reserved || (name != "auto" && find_gpu(name, gpus) == g->index);
-                        const double r2 = (double) g->memory_mib * 1048576.0 - w2 - 1.9 * gibi - beside_it(*g) -
-                                          keeps(*g) - (g->display && reserved ? 0.5 * gibi : 0.0);
+                        const double r2 = (double) g->memory_mib * kMiB - w2 - 1.9 * kGiB - beside_it(*g) - keeps(*g) -
+                                          (g->display && reserved ? 0.5 * kGiB : 0.0);
                         const double near_ = std::max(0.0, std::min(r1 / kv1, r2 / kv2));
                         const bool first_spare = r1 - near_ * kv1 >= r2 - near_ * kv2;
                         const double spare =
-                            std::max(0.0, (first_spare ? r1 - near_ * kv1 : r2 - near_ * kv2) - 2.6 * gibi) / per;
+                            std::max(0.0, (first_spare ? r1 - near_ * kv1 : r2 - near_ * kv2) - 2.6 * kGiB) / per;
                         say("  VRAM: layers " + split_layers + " on " + no(*g) + " (" + gib(w2) +
                             "), the other layers on " + no(*main) + " (" + gib((double) m.bytes - w2) +
                             "), each card with the context of its own layers");
@@ -771,11 +772,11 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
                     // A card smaller than the model and the least context: the experts in RAM, the card's VRAM for
                     // those used most (fewer as the context grows); the ones RAM has no room for stay on the card.
                     const double experts = (double) m.expert_bytes, dense = (double) m.bytes - experts;
-                    const double beside = (double) main->memory_mib * 1048576.0 - dense - drafter_at(true) -
-                                          (main->display ? 3.0 : 2.2) * gibi;
+                    const double beside = (double) main->memory_mib * kMiB - dense - drafter_at(true) -
+                                          (main->display ? 3.0 : 2.2) * kGiB;
                     uint64_t ram_free = 0;
                     const double ram =
-                        platform::available_ram(ram_free) ? std::max(0.0, (double) ram_free - 6.0 * gibi) : experts;
+                        platform::available_ram(ram_free) ? std::max(0.0, (double) ram_free - 6.0 * kGiB) : experts;
                     const double alone = std::max(0.0, experts - ram);
                     const double first =
                         std::max(0.0, std::min(experts, beside - (on.size() > 1 ? 16384.0 : 32768.0) * per));
@@ -801,8 +802,8 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
                     const GpuInfo* next = on.size() > 1 ? gpu_by_index(gpus, on[1]) : nullptr;
                     const double least = on.size() > 2 ? 16384.0 : 32768.0;
                     if (next != nullptr && first < 0.8 * experts && shares(m.loop_first, m.loop_last, w2, kv1, kv2) &&
-                        (double) next->memory_mib * 1048576.0 - w2 - 1.9 * gibi - keeps(*next) > least * kv2 &&
-                        (double) main->memory_mib * 1048576.0 - ((double) m.bytes - w2) - drafter - 2.3 * gibi -
+                        (double) next->memory_mib * kMiB - w2 - 1.9 * kGiB - keeps(*next) > least * kv2 &&
+                        (double) main->memory_mib * kMiB - ((double) m.bytes - w2) - drafter - 2.3 * kGiB -
                                 keeps(*main) >
                             least * kv1)
                         say("  note: with about " +
@@ -817,16 +818,16 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
                                         " nor the RAM that is free: a smaller quant of the model");
                 } else if (main != nullptr) {
                     say("  VRAM: the whole model on " + no(*main) + " (" +
-                        gib((double) m.bytes + drafter + 1.5 * gibi + beside_it(*main)) + " with its buffers" +
+                        gib((double) m.bytes + drafter + 1.5 * kGiB + beside_it(*main)) + " with its buffers" +
                         (drafter > 0 ? " and the drafter" : "") + "), the rest of the card's " +
-                        gib((double) main->memory_mib * 1048576.0) + " for the context");
+                        gib((double) main->memory_mib * kMiB) + " for the context");
                     context((std::max(0.0, room) + others) / per,
                             kt(room / per) + " on " + no(*main) + (rooms.empty() ? "" : ", " + on_others()));
                 }
             } else {
                 double vram = 0;
                 for (const int i : on)
-                    if (const GpuInfo* g = gpu_by_index(gpus, i)) vram += (double) g->memory_mib * 1048576.0;
+                    if (const GpuInfo* g = gpu_by_index(gpus, i)) vram += (double) g->memory_mib * kMiB;
                 const bool fits = (double) m.bytes <= vram;
                 const std::string lead =
                     main != nullptr ? "GPU " + std::to_string(main->index) : std::string("its first GPU");

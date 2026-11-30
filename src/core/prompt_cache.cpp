@@ -4,6 +4,7 @@
 #include "lamina/kernels/qsa.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/spill.hpp"
+#include "lamina/platform/units.hpp"
 
 #include <cuda_runtime.h>
 
@@ -22,7 +23,7 @@ using lamina::platform::spill_align_up;
 using Clock = std::chrono::steady_clock;
 
 double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
-double mib(uint64_t b) { return (double) b / 1048576.0; }
+double mib(uint64_t b) { return (double) b / kMiB; }
 }   // namespace
 
 // ---- the disk tier (lamina/core/disk_tier.hpp): the files' folder, budget and stage are the tier's; the cache says
@@ -276,8 +277,8 @@ void SequenceCache::park_on_disk(int64_t keep_upto) {
     std::fprintf(stderr,
                  "lamina serve: prompt cache: a conversation of %lld cells parked on the disk (%.0f MiB written "
                  "in %.0f ms, %.2f GiB/s; its file %.0f MiB, from cell %lld)\n",
-                 (long long) L, mib(wrote), ms, ms > 0 ? (double) wrote / 1073741824.0 / (ms / 1000.0) : 0.0,
-                 mib(s.disk_bytes), (long long) from);
+                 (long long) L, mib(wrote), ms, ms > 0 ? (double) wrote / kGiB / (ms / 1000.0) : 0.0, mib(s.disk_bytes),
+                 (long long) from);
     parked_.park(std::move(s));
 }
 
@@ -601,8 +602,8 @@ void SequenceCache::stash_live(int64_t keep_upto) {
             std::fprintf(stderr,
                          "lamina serve: prompt cache: a conversation of %lld cells (%.0f MiB) not parked: the "
                          "system's available RAM is %.0f MiB %s the reserve\n",
-                         (long long) L, (double) incoming / 1048576.0,
-                         (double) (spare < 0 ? -spare : spare) / 1048576.0, spare < 0 ? "below" : "above");
+                         (long long) L, (double) incoming / kMiB, (double) (spare < 0 ? -spare : spare) / kMiB,
+                         spare < 0 ? "below" : "above");
         return;
     }
     for (Seq& s : evicted) evict(std::move(s), "");   // to the disk tier where there is one, else gone
@@ -858,7 +859,7 @@ size_t SequenceCache::shed() {
     const size_t n = parked_.shed(spare, evicted);
     char why[96];
     std::snprintf(why, sizeof why, ": the system's available RAM is %.0f MiB below the reserve",
-                  (double) -spare / 1048576.0);
+                  (double) -spare / kMiB);
     for (Seq& s : evicted) evict(std::move(s), why);
     // The evicted chains' buffers went to the free list, which keeps the pinned ones for the next chains: below the
     // reserve no idle buffer is kept, so the RAM the evictions counted goes back to the system.
@@ -949,8 +950,8 @@ std::string SequenceCache::summary() const {
     std::snprintf(buf, sizeof buf,
                   "live %lld cells%s, %zu checkpoints (%.0f MiB in RAM); %zu parked conversations (%.0f MiB, %zu "
                   "evicted)%s; %zu idle checkpoint buffers",
-                  (long long) s.live_cells, in, s.checkpoints, (double) in_ram * (double) ckpt_bytes_ / 1048576.0,
-                  s.parked, mib(s.parked_bytes), s.evictions, disk, free_.size());
+                  (long long) s.live_cells, in, s.checkpoints, (double) in_ram * (double) ckpt_bytes_ / kMiB, s.parked,
+                  mib(s.parked_bytes), s.evictions, disk, free_.size());
     return buf;
 }
 

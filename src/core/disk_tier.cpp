@@ -1,5 +1,6 @@
 // src/core/disk_tier.cpp - see include/lamina/core/disk_tier.hpp.
 #include "lamina/core/disk_tier.hpp"
+#include "lamina/platform/units.hpp"
 
 #include <cuda_runtime.h>
 
@@ -14,7 +15,7 @@ namespace {
 using lamina::platform::kSpillAlign;
 using lamina::platform::spill_align_up;
 
-double mib(uint64_t b) { return (double) b / 1048576.0; }
+double mib(uint64_t b) { return (double) b / kMiB; }
 
 bool failed(const std::string& why) {
     std::fprintf(stderr, "lamina serve: prompt cache: the disk tier: %s\n", why.c_str());

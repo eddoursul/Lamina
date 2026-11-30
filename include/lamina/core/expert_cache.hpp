@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "lamina/core/vmm.hpp"
+#include "lamina/platform/units.hpp"
 
 namespace lamina::core {
 
@@ -141,7 +142,7 @@ public:
     int64_t resident() const { return next_free_; }
     /// The bytes of every slot.
     int64_t bytes() const { return slot_end(slots_); }
-    double gib() const { return (double) bytes() / 1073741824.0; }
+    double gib() const { return (double) bytes() / kGiB; }
 
     /// `(layer, expert)` -> slot index, or `kNotResident`.  Bounds-checked: a bad layer or expert returns
     /// `kNotResident` rather than reading whatever is adjacent in the table.

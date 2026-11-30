@@ -2,6 +2,7 @@
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/embedded.hpp"
 #include "lamina/platform/memory.hpp"
+#include "lamina/platform/units.hpp"
 
 #include <cuda_runtime.h>
 
@@ -301,9 +302,8 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
             std::snprintf(buf, sizeof buf,
                           "ExpertCache: %lld slots x %lld B = %.2f GiB, but only %.2f GiB of VRAM is free "
                           "(%.2f GiB of %.2f GiB total). Lower --expert-cache.",
-                          (long long) n_slots, (long long) blob_bytes, (double) want / 1073741824.0,
-                          (double) free_b / 1073741824.0, (double) (total_b - free_b) / 1073741824.0,
-                          (double) total_b / 1073741824.0);
+                          (long long) n_slots, (long long) blob_bytes, (double) want / kGiB, (double) free_b / kGiB,
+                          (double) (total_b - free_b) / kGiB, (double) total_b / kGiB);
             err = buf;
             return false;
         }
@@ -315,7 +315,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         if (!r->reserve(want) || !r->map_range(0, r->chunks(), [] { return (VmmChunk) 0; })) {
             char buf[256];
             std::snprintf(buf, sizeof buf, "ExpertCache: mapping %.2f GiB of VRAM failed: out of memory",
-                          (double) want / 1073741824.0);
+                          (double) want / kGiB);
             err = buf;
             return false;
         }
@@ -324,7 +324,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     } else if (cudaMalloc((void**) &base_, (size_t) want) != cudaSuccess) {
         base_ = nullptr;
         char buf[256];
-        std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc(%.2f GiB) failed: %s", (double) want / 1073741824.0,
+        std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc(%.2f GiB) failed: %s", (double) want / kGiB,
                       cudaGetErrorString(cudaGetLastError()));
         err = buf;
         return false;

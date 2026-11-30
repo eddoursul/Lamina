@@ -12,6 +12,7 @@
 #include "lamina/kernels/s2_expert_grouped.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/slice_read.hpp"
+#include "lamina/platform/units.hpp"
 
 #include <cuda_runtime.h>
 
@@ -785,7 +786,7 @@ bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, st
         int64_t n = 0;
         for (const uint8_t v : vram_only_) n += v != 0;
         std::snprintf(buf, sizeof buf, "; %lld experts (%.2f GiB) only in VRAM, left out", (long long) n,
-                      (double) vram_only_bytes_ / 1073741824.0);
+                      (double) vram_only_bytes_ / kGiB);
         note_ += buf;
     }
     for (const GgufSpan& sp : spans) spans_.emplace_back(sp.shard, sp.offset);

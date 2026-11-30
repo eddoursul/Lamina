@@ -37,6 +37,7 @@
 #include "lamina/kernels/shared_expert.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/platform/cpu_arch.hpp"
+#include "lamina/platform/units.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -430,7 +431,7 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
             return false;
         }
     std::fprintf(stderr, "lamina verify: window up to %d tokens, %.1f MiB of device buffers\n", max_t,
-                 (double) count.used / 1048576.0);
+                 (double) count.used / kMiB);
     return true;
 }
 

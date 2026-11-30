@@ -54,8 +54,8 @@ int64_t py_int(const json& v) {
     if (v.is_number_float()) {
         const double d = v.get<double>();
         if (!std::isfinite(d)) throw RequestError("cannot convert float " + py_repr(d) + " to integer");
-        if (d >= 9223372036854775808.0) return kMax;
-        if (d < -9223372036854775808.0) return kMin;
+        if (d >= kTwoPow63) return kMax;
+        if (d < -kTwoPow63) return kMin;
         return (int64_t) std::trunc(d);
     }
     if (v.is_string()) {

@@ -6,6 +6,8 @@
 // IOCTL_DISK_PERFORMANCE on each PhysicalDriveN; on Linux /proc/stat, /proc/meminfo, /proc/diskstats (the whole disks
 // /sys/block lists) and the CPU topology in /sys. Python's arithmetic is kept where it shows in the figures: round()
 // (correctly rounded), sum() of floats (Python 3.12's compensated sum), time.time().
+#include "lamina/platform/units.hpp"
+
 #include "telemetry.hpp"
 
 #include <algorithm>
@@ -896,7 +898,7 @@ public:
                 wr += v.second - p->second.second;
             }
         const double dt = t - prev->t;
-        return {(double) rd / dt / 1048576.0, (double) wr / dt / 1048576.0};
+        return {(double) rd / dt / kMiB, (double) wr / dt / kMiB};
     }
 
 private:

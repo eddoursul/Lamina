@@ -3,6 +3,7 @@
 #include "kv_grow.hpp"
 
 #include "lamina/core/layer.hpp"
+#include "lamina/platform/units.hpp"
 
 #include <cuda_runtime.h>
 
@@ -46,7 +47,7 @@ bool KvGrow::init(const Home& home, int64_t bound, int64_t pins, int64_t max_con
                     l = mid + 1;
                 } else h = mid - 1;
             }
-            const double gib = (double) G / 1073741824.0;
+            const double gib = (double) G / kGiB;
             char pins_text[64] = "";
             if (pins > 0)
                 std::snprintf(pins_text, sizeof pins_text, ", or the main GPU's vram-only %.2f GiB lower",
@@ -63,13 +64,12 @@ bool KvGrow::init(const Home& home, int64_t bound, int64_t pins, int64_t max_con
     if (on) {
         top = lo = bound;
         cells = lamina::core::qsa_kv_elastic_cells();
-        std::fprintf(stderr,
-                     "lamina serve: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB); the expert cache "
-                     "(%lld slots) gives the K/V room below slot %lld as the context grows\n",
-                     (long long) cells, (long long) max_context,
-                     (double) lamina::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
-                     (double) lamina::core::qsa_kv_elastic_full_bytes() / 1073741824.0, (long long) xcache.slots(),
-                     (long long) bound);
+        std::fprintf(
+            stderr,
+            "lamina serve: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB); the expert cache "
+            "(%lld slots) gives the K/V room below slot %lld as the context grows\n",
+            (long long) cells, (long long) max_context, (double) lamina::core::qsa_kv_elastic_mapped_bytes() / kGiB,
+            (double) lamina::core::qsa_kv_elastic_full_bytes() / kGiB, (long long) xcache.slots(), (long long) bound);
     } else if (lamina::core::qsa_kv_elastic()) {
         // nothing can grow it later: the whole context now, in new VRAM
         if (!lamina::core::qsa_kv_elastic_grow(max_context + 64, [] { return (lamina::core::VmmChunk) 0; })) {
@@ -183,9 +183,9 @@ bool KvGrow::ensure(int64_t want) {
     std::fprintf(stderr,
                  "lamina serve: K/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for it, %lld "
                  "hotter experts moved to colder ones' slots (%lld of %lld slots hold experts)%s\n",
-                 (long long) cells, (double) lamina::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
-                 (long long) gave, (long long) moved, (long long) (lo + (xcache.slots() - top)),
-                 (long long) xcache.slots(), fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
+                 (long long) cells, (double) lamina::core::qsa_kv_elastic_mapped_bytes() / kGiB, (long long) gave,
+                 (long long) moved, (long long) (lo + (xcache.slots() - top)), (long long) xcache.slots(),
+                 fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
     if (!ok)
         std::fprintf(stderr, "lamina serve: the K/V could not grow to %lld cells (%s)\n", (long long) target,
                      cudaGetErrorString(cudaGetLastError()));

@@ -35,6 +35,7 @@
 #include "lamina/kernels/fa_tile64.cuh"
 #include "lamina/kernels/gemm.hpp"
 #include "lamina/kernels/warp.cuh"
+#include "lamina/platform/units.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
 #include "lamina/vision/projector.hpp"
 
@@ -476,7 +477,7 @@ public:
         const std::string took =
             mem_last_ == 0 ? "" : " (-" + std::to_string(((long long) mem_last_ - (long long) fr) / 1048576) + " MiB)";
         const auto now = std::chrono::steady_clock::now();
-        std::fprintf(stderr, "vision mem: %s: %.0f MiB free%s, %.0f ms\n", step, (double) fr / 1048576.0, took.c_str(),
+        std::fprintf(stderr, "vision mem: %s: %.0f MiB free%s, %.0f ms\n", step, (double) fr / kMiB, took.c_str(),
                      mem_last_ == 0 ? 0.0 : std::chrono::duration<double, std::milli>(now - mem_at_).count());
         mem_at_ = now;
         mem_last_ = fr;

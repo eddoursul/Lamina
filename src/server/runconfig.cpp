@@ -119,7 +119,7 @@ bool num_eq(const json& a, const json& b) {
         if (i.is_number_unsigned()) return d >= 0 && d < 18446744073709551616.0 && (uint64_t) d == i.get<uint64_t>();
         int64_t x;
         as_i64(i, x);
-        return d >= -9223372036854775808.0 && d < 9223372036854775808.0 && (int64_t) d == x;
+        return d >= -kTwoPow63 && d < kTwoPow63 && (int64_t) d == x;
     }
     int64_t x, y;
     const bool small_a = as_i64(a, x), small_b = as_i64(b, y);
@@ -437,7 +437,7 @@ json list_of(const json& x) {
 
 /// int(d) of a whole float: beyond 64 bits it stays a float, as json.hpp holds such an integer
 json whole_value(double d) {
-    if (d >= -9223372036854775808.0 && d < 9223372036854775808.0) return (int64_t) d;
+    if (d >= -kTwoPow63 && d < kTwoPow63) return (int64_t) d;
     if (d >= 0 && d < 18446744073709551616.0) return (uint64_t) d;
     return d;
 }

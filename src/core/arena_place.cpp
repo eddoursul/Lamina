@@ -14,6 +14,7 @@
 
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/cpu/pool.hpp"
+#include "lamina/platform/units.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -276,12 +277,12 @@ bool ArenaExpertSource::place(const std::vector<int32_t>& rank, const std::vecto
                             slow_gbs.size());
     if (!slow_gbs.empty())
         len += std::snprintf(buf + len, sizeof buf - (size_t) len, " (%.2f GiB, ~%.1f GB/s)",
-                             (double) slow_bytes / 1073741824.0, (double) slow_gbs[slow_gbs.size() / 2]);
+                             (double) slow_bytes / kGiB, (double) slow_gbs[slow_gbs.size() / 2]);
     std::snprintf(buf + len, sizeof buf - (size_t) len,
                   "; of the %lld experts on no GPU, %lld were in them, %lld are; %zu pairs %s (%.2f GiB in %.1f s)",
                   (long long) cpu_n, (long long) cpu_slow, (long long) cpu_in_slow(), swaps.size(),
-                  place_dry_ ? "to swap (LAMINA_ARENA_PLACE_DRY: none moved)" : "swapped",
-                  (double) moved / 1073741824.0, std::chrono::duration<double>(Clock::now() - t1).count());
+                  place_dry_ ? "to swap (LAMINA_ARENA_PLACE_DRY: none moved)" : "swapped", (double) moved / kGiB,
+                  std::chrono::duration<double>(Clock::now() - t1).count());
     line = buf;
     // LAMINA_LOAD_VERIFY=1: every moved blob read again from the model and compared (a test)
     if (const char* v = std::getenv("LAMINA_LOAD_VERIFY"); v != nullptr && std::atoi(v) != 0 && !place_dry_) {

@@ -10,6 +10,7 @@
 #include "lamina/core/control_vector.hpp"
 #include "lamina/core/cuda_fault.hpp"
 #include "lamina/core/expert_cache.hpp"
+#include "lamina/platform/units.hpp"
 #include "lamina/program/engine.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "lamina/program/options.hpp"
@@ -30,6 +31,8 @@
 
 namespace {
 
+using lamina::kGiB;
+using lamina::kMiB;
 using lamina::program::Options;
 using lamina::program::parse_i64_list;
 
@@ -70,7 +73,7 @@ bool apply_cards(Options& o, bool main_after, bool tiers_after) {
     else if (m.cache_bytes) o.expert_cache_bytes = *m.cache_bytes;
     if (m.reserve) o.vram_reserve_mib = (int) (*m.reserve >> 20);
     if (m.vram_only_auto) o.vram_pin_auto = true;
-    else if (m.vram_only) o.vram_pin_gib = (double) *m.vram_only / 1073741824.0;
+    else if (m.vram_only) o.vram_pin_gib = (double) *m.vram_only / kGiB;
     if (tiers_after) return true;   // --second-gpu's names, their settings the per-tier lists'
     o.tier_names.clear();
     o.tier_cards.clear();
@@ -196,7 +199,7 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
                     std::fprintf(stderr, "lamina: --tier-min %s\n", e.c_str());
                     return 2;
                 }
-                o.second_gpu_min_mb = (double) b / 1048576.0;
+                o.second_gpu_min_mb = (double) b / kMiB;
                 continue;
             }
             if (a.rfind("--control-vector", 0) == 0 || a.rfind("--cvec-", 0) == 0) {   // core/control_vector.hpp

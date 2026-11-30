@@ -4,6 +4,7 @@
 #include "keepawake.hpp"
 #include "lamina/artifact/model_family.hpp"
 #include "lamina/kernels/sampler.hpp"
+#include "lamina/platform/units.hpp"
 #include "log.hpp"
 #include "telemetry.hpp"
 #include "unicode.hpp"   // code point classes and lower case (the loop check's words)
@@ -1266,14 +1267,14 @@ json Service::v1_status() {
     const bool img = vision != nullptr;
     json machine = {{"at", (int64_t) now_s()}};
     machine["gpu"] = truthy(jget(st, "gpu_name")) ? json{{"name", st["gpu_name"]},
-                                                         {"used_mib", scaled(jget(hw, "gpu_mem_used"), 1048576.0, 0)},
-                                                         {"total_mib", scaled(jget(hw, "gpu_mem_total"), 1048576.0, 0)},
+                                                         {"used_mib", scaled(jget(hw, "gpu_mem_used"), kMiB, 0)},
+                                                         {"total_mib", scaled(jget(hw, "gpu_mem_total"), kMiB, 0)},
                                                          {"util_pct", jget(hw, "gpu_util")},
                                                          {"temp_c", jget(hw, "gpu_temp")},
                                                          {"power_w", jget(hw, "gpu_power")}}
                                                   : json(nullptr);
-    machine["ram"] = truthy(jget(hw, "ram_total")) ? json{{"used_gib", scaled(jget(hw, "ram_used"), 1073741824.0, 1)},
-                                                          {"total_gib", scaled(jget(hw, "ram_total"), 1073741824.0, 1)}}
+    machine["ram"] = truthy(jget(hw, "ram_total")) ? json{{"used_gib", scaled(jget(hw, "ram_used"), kGiB, 1)},
+                                                          {"total_gib", scaled(jget(hw, "ram_total"), kGiB, 1)}}
                                                    : json(nullptr);
     const int serving = std::max(1, engine->batch());
     return {{"service", "lamina"},

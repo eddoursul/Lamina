@@ -124,8 +124,8 @@ int64_t py_int(const json& v) {
             const double d = v.get<double>();
             if (std::isnan(d)) throw std::invalid_argument("cannot convert float NaN to integer");
             if (std::isinf(d)) throw std::overflow_error("cannot convert float infinity to integer");
-            if (d >= 9223372036854775808.0) return std::numeric_limits<int64_t>::max();
-            if (d < -9223372036854775808.0) return std::numeric_limits<int64_t>::min();
+            if (d >= kTwoPow63) return std::numeric_limits<int64_t>::max();
+            if (d < -kTwoPow63) return std::numeric_limits<int64_t>::min();
             return (int64_t) d;
         }
         case json::value_t::string: return int_of_str(v.get_ref<const std::string&>());

@@ -1,5 +1,6 @@
 // src/program/gpu_cards.cpp - --gpu's cards and the units of sizes and times (gpu_cards.hpp).
 #include "lamina/program/gpu_cards.hpp"
+#include "lamina/platform/units.hpp"
 
 #include <cctype>
 #include <cmath>
@@ -66,12 +67,12 @@ bool parse_size(std::string_view text, uint64_t& bytes, std::string& err) {
                                   {"k", 1024.0},
                                   {"kb", 1024.0},
                                   {"kib", 1024.0},
-                                  {"m", 1048576.0},
-                                  {"mb", 1048576.0},
-                                  {"mib", 1048576.0},
-                                  {"g", 1073741824.0},
-                                  {"gb", 1073741824.0},
-                                  {"gib", 1073741824.0},
+                                  {"m", kMiB},
+                                  {"mb", kMiB},
+                                  {"mib", kMiB},
+                                  {"g", kGiB},
+                                  {"gb", kGiB},
+                                  {"gib", kGiB},
                                   {"t", 1099511627776.0},
                                   {"tb", 1099511627776.0},
                                   {"tib", 1099511627776.0}};

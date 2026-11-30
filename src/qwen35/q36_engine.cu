@@ -57,6 +57,7 @@
 #include "lamina/kernels/cpu/miss_jobs.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
 #include "lamina/kernels/cpu/pool.hpp"
+#include "lamina/platform/units.hpp"
 #endif
 
 #include <cuda_fp16.h>
@@ -91,6 +92,8 @@ namespace K = lamina::kernels;
 namespace MMQ = lamina::prefill::mmq;
 namespace proto = lamina::program::proto;
 using lamina::GgmlType;
+using lamina::kGiB;
+using lamina::kMiB;
 using lamina::kQ8_1Bytes;
 
 #define CK(x) LAMINA_CK(x)
@@ -599,7 +602,7 @@ bool load_loras(Model& m, const std::vector<LoraSpec>& specs, std::string& err) 
                          "%.1f s\n",
                          ai, ad.path.c_str(), ad.pairs, ad.rank_min, ad.rank_max != ad.rank_min ? " to " : "",
                          ad.rank_max != ad.rank_min ? std::to_string(ad.rank_max).c_str() : "", (double) ad.alpha,
-                         (double) ad.bytes / 1048576.0, ms_since(t0) / 1000.0);
+                         (double) ad.bytes / kMiB, ms_since(t0) / 1000.0);
             m.loras.push_back(std::move(ad));
         } catch (const std::exception& e) {
             err = specs[ai].path + ": " + e.what();
@@ -3455,8 +3458,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         const std::string what = mtp_only ? "the MTP block's routed experts" : "the routed experts (in RAM, every one)";
         if (ram.total > 0)
             std::fprintf(stderr, "lamina: RAM: %s take %.1f GiB, %.1f of this PC's %.1f GiB available\n", what.c_str(),
-                         (double) host / 1073741824.0, (double) ram.available / 1073741824.0,
-                         (double) ram.total / 1073741824.0);
+                         (double) host / kGiB, (double) ram.available / kGiB, (double) ram.total / kGiB);
         if (ram.too_much()) {
             err =
                 ram.say(what, "with the layers over more GPUs (--second-gpu) or a shorter --max-context, every expert "
@@ -3762,7 +3764,7 @@ struct Serve {
         std::fprintf(stderr,
                      "lamina serve: prompt cache on: up to %d checkpoints of %.1f MiB per conversation%s, %lld MiB "
                      "for the conversations requests replace%s%s\n",
-                     copt.chain, (double) cache->ckpt_bytes() / 1048576.0,
+                     copt.chain, (double) cache->ckpt_bytes() / kMiB,
                      E.n_sess > 1 ? (", one in each of the " + std::to_string(E.n_sess) + " sessions").c_str() : "",
                      (long long) copt.park_mib,
                      copt.park_slots > 0 ? (", at most " + std::to_string(copt.park_slots) + " of them").c_str() : "",
@@ -5054,7 +5056,7 @@ static int run_engine(int argc, char** argv, bool check_only) {
             const double loan_room = (double) loan_keep(E.dev);
             for (int c : {4096, 2048, 1024})
                 if (c <= cap &&
-                    (double) experts + 2.75 * GiB + (double) (c - 512) * 0.5 * 1048576.0 + sess_extra + loan_room <=
+                    (double) experts + 2.75 * GiB + (double) (c - 512) * 0.5 * kMiB + sess_extra + loan_room <=
                         (double) fr) {
                     chunk = c;
                     break;
@@ -5068,8 +5070,8 @@ static int run_engine(int argc, char** argv, bool check_only) {
         if (const char* cv = std::getenv("LAMINA_Q36_CHUNK"))
             chunk = std::max(256, std::min(4096, std::atoi(cv)));   // force a chunk (512: the old default)
         if (std::getenv("LAMINA_Q36_PLACE_DEBUG"))
-            std::fprintf(stderr, "lamina: chunk rule: free %.2f GiB, main experts %.2f GiB, chunk %d\n",
-                         fr / 1073741824.0, experts / 1073741824.0, chunk);
+            std::fprintf(stderr, "lamina: chunk rule: free %.2f GiB, main experts %.2f GiB, chunk %d\n", fr / kGiB,
+                         experts / kGiB, chunk);
     }
     for (auto& S : stages) {
         S->init(m, ctx, chunk, batch, vision, serve_mode && cache_opts.chain > 0);
