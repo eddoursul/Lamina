@@ -121,10 +121,12 @@ void say_usage_error(const std::string& msg) {
     say_err("lamina: error: " + msg);
 }
 
-[[noreturn]] void usage_error(const std::string& msg) {
-    say_usage_error(msg);
-    std::exit(2);
-}
+/// a command line or a config lamina refuses: main says it under the command's usage line, exit code 2 (no
+/// std::exception, which a step's own catch would take for its failure)
+struct UsageError {
+    std::string message;
+};
+[[noreturn]] void usage_error(const std::string& msg) { throw UsageError{msg}; }
 
 void open_browser(const std::string& url) {
 #ifdef _WIN32
@@ -329,6 +331,93 @@ std::string remote_read(const RemoteModels& r) {
            secs + " s";
 }
 
+/// where a run config's settings come from
+struct RunSources {
+    bool from_preset = false;   // -m, or a config's "model" when it has no "args": the preset's config under the rest
+    std::string model;          // the model's file (-m's, the file's, a download's copy)
+    std::string mmproj;         // the vision section's projector ("": the one beside the model)
+    bool no_mmproj = false;     // --no-mmproj
+    std::string written;        // the config file that describes the run: what it writes goes beside it
+    std::vector<int> allowed_gpus;                       // --gpu: the cards the engine sees
+    const json* file = nullptr;                          // the config file's settings
+    const json* settings = nullptr;                      // the command line's
+    const std::vector<EngineOption>* engine = nullptr;   // the command line's engine options
+};
+
+/// what a start, a check or write-config runs
+struct RunConfig {
+    json cfg = json::object();
+    std::string model_arch;                 // the preset's model's general.architecture
+    std::vector<std::string> preset_keys;   // its keys, which write-config renews
+    std::vector<std::string> notes;         // the preset's lines for the window: the model, the pictures, the log
+    json preset_base = json::object();      // the preset's settings, under the file's (the Settings view compares)
+    bool options_ok = true;                 // the engine of this model takes the command line's options (else said)
+};
+
+/// a run config: the preset's (from_preset), the file's settings over it, the command line's over both; its args in
+/// one form; the command line's engine options in place of the preset's or the config's, read as the engine reads them;
+/// the vision section settled. ConfigError
+RunConfig build_run_config(const RunSources& s, std::vector<GpuInfo>& gpus) {
+    RunConfig rc;
+    json& cfg = rc.cfg;
+    if (s.from_preset) {
+        ModelOptions mo;
+        mo.model = s.model;
+        mo.no_mmproj = s.no_mmproj;
+        mo.mmproj = s.mmproj;
+        mo.written = s.written;
+        mo.allowed_gpus = s.allowed_gpus;
+        ModelConfig mc = config_from_model(mo, gpus);
+        cfg = std::move(mc.cfg);
+        rc.preset_base = cfg;
+        rc.model_arch = mc.model.arch;
+        rc.preset_keys = std::move(mc.preset_keys);
+        rc.notes = std::move(mc.notes);
+    }
+    merge_settings(cfg, *s.file);
+    merge_settings(cfg, *s.settings);
+    // -m with "gpu" numbers (the cards it may use): the preset's cards as config_from_model picked them among those
+    if (s.from_preset && !gpu_list(cfg).empty() && gpu_cards(rc.preset_base)) cfg["gpu"] = rc.preset_base["gpu"];
+    if (!s.from_preset && !s.model.empty()) use_model(cfg, s.model);
+    split_joined_args(cfg);
+    lift_reasoning_effort_arg(cfg);
+    if (!s.engine->empty()) {
+        apply_engine_options(cfg, *s.engine);
+        rc.options_ok = engine_options_ok(cfg, *s.engine);
+        if (!rc.options_ok) return rc;
+    }
+    settle_vision(cfg);
+    return rc;
+}
+
+/// write-config: the run config in the form a config is written in now (its cards, its options past the engine's
+/// defaults, an object; an earlier file kept as <path>.bak), and the draft layer or the drafter as a start would find
+/// them said; the exit code
+int write_config_file(const std::string& path, const json& cfg, const RunConfig& rc) {
+    json out;
+    std::string arch = rc.model_arch;   // (a config's own args: its model file's)
+    try {
+        if (arch.empty()) arch = read_model(model_file(cfg)).arch;
+        out = modern_config(cfg, arch == "qwen4exp");
+    } catch (const std::exception& e) {
+        log_err(e.what());
+        return 1;
+    }
+    try {
+        const std::vector<std::string> kept = write_config(path, out, rc.preset_keys);
+        json probe = cfg;   // the draft layer, or the drafter, as a start would find it
+        if (const std::string w = resolve_draft_layer(probe, arch); !w.empty()) say(w);
+        if (const std::string w = resolve_drafter(probe, arch); !w.empty()) say(w);
+        log_line("wrote " + path +
+                 (kept.empty() ? "" : " (kept from the earlier file, now " + path + ".bak: " + join(kept, ", ") + ")") +
+                 "; start it with  lamina serve --config " + path);
+    } catch (const std::exception& e) {
+        log_err(e.what());
+        return 1;
+    }
+    return 0;
+}
+
 /// check -m URL where the URL holds several models: this PC, then a row of each model - whether the engine reads its
 /// files, whether it would start here once downloaded (its config built as -m builds one, with the file's and the
 /// command line's settings) - and why not.  0 when one can start.
@@ -383,7 +472,6 @@ int check_table(const RemoteModels& r, const json& file_cfg, const json& given, 
             rows.push_back(std::move(row));
             continue;
         }
-        json cfg = json::object();
         std::string why;
         ModelCheck mc;
         {
@@ -392,37 +480,24 @@ int check_table(const RemoteModels& r, const json& file_cfg, const json& given, 
                 if (err) print_line(stderr, text);
             });
             try {
-                if (from_preset) {
-                    ModelOptions mo;
-                    mo.model = local;
-                    const json& v = jget(given, "vision");
-                    mo.no_mmproj = v.is_boolean() && !v.get<bool>();
-                    mo.mmproj = v.is_object() ? jstr(v, "mmproj") : "";
-                    mo.written = cl.config;
-                    mo.allowed_gpus = gpu_list(given);
-                    ModelConfig built = config_from_model(mo, gpus);
-                    cfg = std::move(built.cfg);
-                    const json base = cfg;
-                    merge_settings(cfg, file);
-                    merge_settings(cfg, settings);
-                    if (!gpu_list(cfg).empty() && gpu_cards(base)) cfg["gpu"] = base["gpu"];
+                RunSources s;
+                s.from_preset = from_preset;
+                s.model = local;
+                const json& v = jget(given, "vision");
+                s.no_mmproj = v.is_boolean() && !v.get<bool>();
+                s.mmproj = v.is_object() ? jstr(v, "mmproj") : "";
+                s.written = cl.config;
+                s.allowed_gpus = gpu_list(given);
+                s.file = &file;
+                s.settings = &settings;
+                s.engine = &cl.engine;
+                RunConfig rc = build_run_config(s, gpus);
+                if (!rc.options_ok) {
+                    why = "the engine of this model does not take an option of the command line";
                 } else {
-                    merge_settings(cfg, file);
-                    merge_settings(cfg, settings);
-                    use_model(cfg, local);
-                }
-                split_joined_args(cfg);
-                lift_reasoning_effort_arg(cfg);
-                if (!cl.engine.empty()) {
-                    apply_engine_options(cfg, cl.engine);
-                    if (!engine_options_ok(cfg, cl.engine))
-                        why = "the engine of this model does not take an option of the command line";
-                }
-                if (why.empty()) {
-                    settle_vision(cfg);
                     std::string lend_no;
-                    settle_vision_gpu(cfg, gpus, read_model(local).arch, lend_no, false);
-                    mc = check_model(cfg, gpus);
+                    settle_vision_gpu(rc.cfg, gpus, read_model(local).arch, lend_no, false);
+                    mc = check_model(rc.cfg, gpus);
                 }
             } catch (const std::exception& e) {   // (ConfigError: a model no preset is for, one the guard refuses)
                 mc.refused = e.what();
@@ -567,9 +642,15 @@ int check_table(const RemoteModels& r, const json& file_cfg, const json& given, 
     return can > 0 ? 0 : 1;
 }
 
-int run(int argc, char** argv) {
-    no_throttle_self();   // #691: a minimized console window must not slow the engine down
-    // what is answered before a command line is read: the commands (none given too), a command's options, the version
+// ============================================================================================ a run's steps
+/// lamina's end after what ended it was said: run() returns its code
+struct Exit {
+    int code;
+};
+
+/// the answers before a command line is read: the commands (none given too), a command's options, the version;
+/// else the command named, for the usage line before an error of its command line
+std::optional<int> answer_early(int argc, char** argv) {
     const std::string first = argc > 1 ? argv[1] : "help";
     if (first == "help" || first == "-h" || first == "--help") {
         const std::string of = argc > 2 ? argv[2] : "";
@@ -587,7 +668,620 @@ int run(int argc, char** argv) {
         return 0;
     }
     for (const Command& c : kCommands)
-        if (c.name == first) g_command = first;   // (its usage line before an error of its command line)
+        if (c.name == first) g_command = first;
+    return std::nullopt;
+}
+
+/// bench's options from the command line, and the command its report names
+bench::Options bench_options(const CommandLine& cl) {
+    bench::Options o;
+    o.runs = cl.bench_runs;
+    o.clients = cl.bench_clients;
+    o.long_prompt = cl.bench_long;
+    o.think = cl.bench_think;
+    o.out = cl.bench_out;
+    o.compare = cl.bench_compare.empty() ? "" : cl.bench_compare[0];
+    o.command = !cl.bench_url.empty() ? "lamina bench --url " + cl.bench_url : "lamina bench";
+    if (cl.bench_clients > 0) o.command += " --clients " + std::to_string(cl.bench_clients);
+    if (cl.bench_long) o.command += " --long";
+    if (cl.bench_think) o.command += " --think";
+    if (cl.bench_runs != 3) o.command += " --runs " + std::to_string(cl.bench_runs);
+    return o;
+}
+
+/// the engine options the server sets itself: a usage error
+void refuse_server_options(const std::vector<EngineOption>& engine) {
+    for (const EngineOption& eo : engine) {
+        if (eo[0] == "--replicas" || starts_with(eo[0], "--replica-") || eo[0] == "--no-replica-cpus")
+            usage_error(eo[0] + ": " + kOneEngine +
+                        "; for engines on other cards start a server for each, with its own "
+                        "--gpu and --port");
+        if (eo[0] == "--native") usage_error("--native: the model is -m MODEL.gguf, or the config's");
+        if (eo[0] == "--serve") usage_error("--serve: the server runs the engine in serve mode itself");
+        if (eo[0] == "--vision")
+            usage_error("--vision: pictures come with a projector (--mmproj; with -m one beside the model, in a config "
+                        "its \"vision\" section)");
+    }
+}
+
+/// bench --url: a server that runs, measured from here (nothing is loaded here: the client alone)
+int bench_attached(const CommandLine& cl, const bench::Options& o) {
+    if (!cl.config.empty() || cl.settings.contains("model") || !cl.engine.empty())
+        usage_error("--url measures a server that runs: no -m, --config or engine options with it");
+    std::string url(rstrip_chars(cl.bench_url, "/"));
+    const json given = cl.settings.contains("api_key") ? cl.settings["api_key"] : json(nullptr);
+    const char* env_key = std::getenv("LAMINA_API_KEY");
+    const std::vector<std::string> keys = key_list(truthy(given) ? given : json(env_key != nullptr ? env_key : ""));
+    return bench::run({url, keys.empty() ? "" : keys[0]}, json(nullptr), o, "", 0, [] { return g_stops.load() > 0; });
+}
+
+/// the config file's settings (none: an empty object), its path made absolute first (before the change to its cwd);
+/// the keys lamina does not read, said. Exit: a file it cannot read, one that asks for replicas
+json read_file_config(CommandLine& cl) {
+    if (!cl.config.empty()) cl.config = u8_str(std::filesystem::absolute(u8_path(cl.config)));
+    json file_cfg = json::object();
+    try {
+        if (!cl.config.empty()) file_cfg = read_config(cl.config);
+    } catch (const ConfigError& e) {
+        log_err(e.what());
+        throw Exit{1};
+    }
+    if (file_cfg.contains("replicas")) {   // refused, not run as one engine on every card of its "gpu"
+        log_err(std::string("config \"replicas\": ") + kOneEngine +
+                "; remove the key, and for engines on other "
+                "cards start a server for each, with its own \"gpu\" and \"port\"");
+        throw Exit{1};
+    }
+    for (const std::string& k : unknown_keys(file_cfg))
+        log_line("the config's \"" + k + "\" is no key lamina reads (lamina serve --help lists them): ignored");
+    return file_cfg;
+}
+
+/// -m URL, check's alone: the model's files' headers read into copies laid out as a download keeps them (the Hub's
+/// listing at one commit, or the file the URL names). A table where the URL holds no model or several, or files beside
+/// the one model that its report does not take up (a LoRA adapter, a control vector, an Engram table ...): its exit
+/// code. One model: its lines from here with the download's paths (`lines`), the settings' "model" its copy's
+std::optional<int> read_url_models(const std::string& url, CommandLine& cl, json& file_cfg, json& given,
+                                   std::vector<GpuInfo>& gpus, std::unique_ptr<RemoteModels>& remote,
+                                   std::optional<SayRedirect>& lines) {
+    if (!cl.check)
+        usage_error("-m " + url +
+                    ": a model at a URL is checked (lamina check -m URL), not run here: download its "
+                    "files, then name the first one's path");
+    gpus = nvidia_gpus();
+    log_err("reading the GGUF files' headers at " + url);
+    try {
+        remote = std::make_unique<RemoteModels>(read_remote_models(url));
+    } catch (const std::exception& e) {
+        return check_report(nullptr, gpus, e.what()) ? 0 : 1;
+    }
+    const std::vector<const RemoteFound*> found = remote->models();
+    const bool others = std::any_of(remote->found.begin(), remote->found.end(), [](const RemoteFound& f) {
+        return f.kind != "model" && f.kind != "projector" && f.kind != "drafter";
+    });
+    if (found.size() != 1 || others) return check_table(*remote, file_cfg, given, cl, gpus);
+    const RemoteFound& one = *found.front();
+    const std::string local = remote->copies->local(one.model.path);
+    if (!one.error.empty() || local.empty())
+        return check_report(nullptr, gpus, one.error.empty() ? one.model.path + ": not read" : one.error) ? 0 : 1;
+    const RemoteModels& r = *remote;
+    lines.emplace([&r](std::string_view text, bool err) { print_line(err ? stderr : stdout, shown_remote(r, text)); });
+    say(remote_read(r) + "; below, <download> is the folder a download of it keeps its files in");
+    for (json* j : {&given, &cl.settings, &file_cfg})
+        if (j->contains("model")) (*j)["model"] = local;
+    return std::nullopt;
+}
+
+/// a run's checks before the minutes of loading, and the server's options from them: where the config's relative
+/// paths start (its log's made absolute), the ready file, the drain's time, the queue, where it listens, its API key.
+/// A usage error for a value out of its range; Exit (said) for a key that cannot be one
+struct ServerOptions {
+    std::string cfg_cwd;
+    std::filesystem::path cfg_dir;
+    std::string ready_path;
+    std::optional<double> shutdown_timeout;
+    json max_queue, queue_timeout;
+    std::string host;
+    int port = kDefaultPort;
+    json api_key;
+    bool loopback = true;
+};
+
+ServerOptions server_options(json& cfg, const CommandLine& cl) {
+    ServerOptions so;
+    // the config's relative paths are its cwd's (itself the start directory's), some read before the change to it
+    so.cfg_cwd = jstr(cfg, "cwd");
+    so.cfg_dir = std::filesystem::absolute(u8_path(so.cfg_cwd.empty() ? "." : so.cfg_cwd));
+    if (const std::string log = jstr(cfg, "log"); !log.empty() && !u8_path(log).is_absolute())
+        cfg["log"] = u8_str(so.cfg_dir / u8_path(log));   // the engine's stderr goes to it
+                                                          // before the change, the rest after
+    if (const std::string rf = jstr(cfg, "ready_file"); !rf.empty()) {
+        const std::filesystem::path p = u8_path(rf);
+        std::error_code ec;
+        if (!p.is_absolute()) usage_error("ready_file (--ready-file) must be an absolute path");
+        if (!std::filesystem::is_directory(p.parent_path(), ec))
+            usage_error("ready_file (--ready-file): its folder must exist");
+        if (std::filesystem::exists(std::filesystem::symlink_status(p, ec)))
+            usage_error("ready_file (--ready-file) already exists; verify and remove a stale file before reuse");
+        so.ready_path = rf;
+    }
+    if (const json& st = jget(cfg, "shutdown_timeout"); !st.is_null()) {
+        if (st.is_boolean() || !st.is_number() || !(st.get<double>() >= 0 && st.get<double>() <= kShutdownTimeoutMaxS))
+            usage_error("shutdown_timeout (--shutdown-timeout) must be in 0.." + std::to_string(kShutdownTimeoutMaxS) +
+                        " seconds");
+        so.shutdown_timeout = st.get<double>();
+    }
+    so.max_queue = jget(cfg, "max_queue");
+    const json& max_queue = so.max_queue;
+    if (!max_queue.is_null() &&
+        (!max_queue.is_number_integer() || max_queue.get<int64_t>() < 0 || max_queue.get<int64_t>() > kMaxQueueMax))
+        usage_error("max_queue (--max-queue) must be a whole number in 0.." + std::to_string(kMaxQueueMax));
+    so.queue_timeout = jget(cfg, "queue_timeout");
+    const json& queue_timeout = so.queue_timeout;
+    if (!queue_timeout.is_null() &&
+        (queue_timeout.is_boolean() || !queue_timeout.is_number() || !std::isfinite(queue_timeout.get<double>()) ||
+         queue_timeout.get<double>() < kQueueTimeoutMinS || queue_timeout.get<double>() > kQueueTimeoutMaxS))
+        usage_error("queue_timeout (--queue-timeout) must be finite seconds in " + py_repr(kQueueTimeoutMinS) + ".." +
+                    std::to_string(kQueueTimeoutMaxS));
+    if (!queue_timeout.is_null() && max_queue.is_null())
+        usage_error("queue_timeout (--queue-timeout) needs max_queue (--max-queue) to bound pending calls");
+    if (cl.settings.contains("parallel")) {   // the command line's (a config's is taken as it always was: engine_args)
+        const int64_t n = cl.settings["parallel"].get<int64_t>();
+        if (n < 1 || n > kParallelFlagMax)
+            usage_error("--parallel must be in 1.." + std::to_string(kParallelFlagMax) +
+                        "; the engine may reduce it to the supported count");
+        const json& args = jget(cfg, "args");
+        if (args.is_array() &&
+            std::any_of(args.begin(), args.end(), [](const json& x) { return x == "--batch" || x == "--slots"; }))
+            usage_error("--parallel conflicts with an explicit --batch/--slots in the saved engine args");
+    }
+    so.host = jstr(cfg, "host").empty() ? kDefaultHost : jstr(cfg, "host");
+    if (cfg.contains("port")) {
+        if (!cfg["port"].is_number_integer() || cfg["port"].get<int64_t>() < 0 || cfg["port"].get<int64_t>() > 65535)
+            usage_error("port (--port) must be a whole number in 0..65535");
+        so.port = (int) cfg["port"].get<int64_t>();
+    }
+    // the API key: the command line's, else $LAMINA_API_KEY, else the config's
+    json key_value = cfg.contains("api_key") ? cfg["api_key"] : json("");
+    bool key_given = cl.settings.contains("api_key");
+    if (!key_given)
+        if (const char* k = std::getenv("LAMINA_API_KEY")) {
+            key_value = k;
+            key_given = true;
+        }
+    if (key_given && key_value.is_string() && strip(key_value.get<std::string>()).empty()) {
+        log_err("an API key was given but it is empty: set a key, or leave it out");
+        throw Exit{2};
+    }
+    try {
+        so.api_key = api_key_of(key_value);
+    } catch (const std::invalid_argument& e) {
+        log_err(std::string(e.what()) + ": set a key, or leave it out");
+        throw Exit{2};
+    }
+    so.loopback = so.host == "127.0.0.1" || so.host == "localhost" || so.host == "::1";
+    if (!so.loopback && !truthy(so.api_key)) {
+        log_err("a non-loopback bind requires an inference API key");
+        throw Exit{2};
+    }
+    if (so.port != 0) {   // before the minutes of loading: is the port free?
+        if (const int code = probe_listen(so.host, so.port)) usage_error(listen_problem(so.host, so.port, code));
+    }
+    return so;
+}
+
+/// what a start made: the engine and the image encoder (started, or lazy: on the first request), what the config
+/// asked of them that the service takes up
+struct Started {
+    std::shared_ptr<Engine> engine;
+    std::shared_ptr<Vision> vision;
+    json sampling_defaults = json::object();
+    std::optional<std::vector<std::string>> effort_end;
+    bool lazy = false;
+    // the Monitor's cards (#112), read before the engine loads: engine_gpus runs nvidia-smi when the args name a card,
+    // and on Linux a child forked once the expert arena is pinned would copy it where madvise refuses MADV_DONTFORK
+    // (platform::keep_from_children)
+    std::optional<std::vector<int>> monitor_gpus;
+    uint64_t bench_log_from = 0;   // bench: the report's excerpt, this run's part of the engine's log
+};
+
+/// the engine (the mock's scripts, or lamina-engine's in this process) and the image encoder; ConfigError and others
+/// thrown, said by the caller
+Started start_engine(json& cfg, const json& file_cfg, const ServerOptions& so, const Tokenizer& tok,
+                     std::vector<GpuInfo>& gpus, const std::string& lend_no, bool mock, bool bench) {
+    Started st;
+    if (mock) {
+        std::vector<std::string> scripts;
+        for (const auto& x : jget(cfg, "scripts"))
+            scripts.push_back(x.is_string() ? x.get<std::string>() : py_dumps(x));
+        if (scripts.empty()) scripts.push_back("Thinking about it.</think>\n\nHello from the mock engine.");
+        const json& delay = jget(cfg, "script_delay");
+        st.engine = std::make_shared<MockEngine>(tok, scripts, MockEngine::kDefaultContext,
+                                                 delay.is_number() ? delay.get<double>() : 0.0,
+                                                 jget(cfg, "script_cycle") == true);
+        return st;
+    }
+    const std::string log = jstr(cfg, "log");
+    if (bench && !log.empty()) {   // the report's excerpt: this run's part of the log
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(u8_path(log), ec);
+        st.bench_log_from = ec ? 0 : (uint64_t) size;
+    }
+    const bool offline = jget(cfg, "offline") == true;
+    apply_engine_env(cfg, offline);           // the engine runs in this process: its environment is this one
+    show_vision_gpu(cfg, gpus);               // and the image encoder's
+    if (!log.empty()) redirect_stderr(log);   // the engine's messages go to its log; the server's stay here
+    st.monitor_gpus = engine_gpus(cfg);       // in the config's "env", before the
+                                              // engine and the image encoder start
+    st.sampling_defaults = sampling_defaults_from_config(cfg);
+    if (!st.sampling_defaults.empty()) log_line("sampling defaults from the config: " + items(st.sampling_defaults));
+    std::vector<std::string> args = engine_args(cfg);
+    if (const std::vector<std::string> old = deprecated_options(file_cfg, args); !old.empty()) {
+        log_line("deprecated options, still taken (lamina write-config FILE writes a config with what "
+                 "takes their place; a --gpu card is an item of its \"gpu\"):");
+        for (const std::string& o : old) say("         " + o);
+    }
+    st.lazy = jget(cfg, "lazy_load") == true;
+    const bool lazy = st.lazy;
+    bool vision_lends = false;   // its section's "lend", where the engine can lend
+    if (truthy(jget(cfg, "vision"))) {
+        if (!vision_built()) throw ConfigError(std::string("\"vision\": ") + vision_not_built());
+        say(lazy ? "vision encoder unloaded; it starts with the model ..." : "loading the vision encoder ...");
+        // in this process, before the engine: what it takes of a GPU is taken when the engine sizes its caches
+        json vcfg = cfg["vision"];   // a relative path is the config's cwd's, as for the engine
+        for (const char* key : {"mmproj", "ffmpeg"})
+            if (const std::string f = jstr(vcfg, key); !f.empty() && !u8_path(f).is_absolute())
+                vcfg[key] = u8_str(so.cfg_dir / u8_path(f));
+        // "lend": where the engine can lend VRAM on the encoder's card; else the encoder keeps its own (the
+        // CPU's borrows none: said where its card was settled)
+        if (truthy(jget(vcfg, "lend")) && !truthy(jget(vcfg, "gpu"))) vcfg["lend"] = false;
+        if (truthy(jget(vcfg, "lend")) && !lend_no.empty()) {
+            log_line("the vision section's \"lend\" is left out (" + lend_no +
+                     "): the image encoder keeps "
+                     "its VRAM");
+            vcfg["lend"] = false;
+        }
+        vision_lends = truthy(jget(vcfg, "lend"));
+        st.vision = std::make_shared<Vision>(vcfg, lazy);
+    }
+    say(lazy ? "model unloaded; the first request loads it ..."
+             : "loading the model (the first start takes a minute or two) ...");
+    const double silence = engine_silence_s(cfg);   // #481: checked before the (minutes-long) start
+    st.effort_end = effort_end_args(cfg, tok);      // #458
+    if (st.effort_end) args.insert(args.end(), st.effort_end->begin(), st.effort_end->end());
+    if (!so.cfg_cwd.empty()) {
+        std::error_code ec;
+        std::filesystem::current_path(so.cfg_dir, ec);   // the engine's relative paths are the config's cwd's
+        if (ec) throw ConfigError("\"cwd\": " + so.cfg_cwd + " is not a directory");
+    }
+    auto le = std::make_shared<LaminaEngine>(args, log, lazy);
+    le->silence_s = silence;
+    st.engine = le;
+    if (st.vision != nullptr && vision_lends) {   // the encoder's loans for its pictures, and the first one now
+        std::shared_ptr<Engine> engine = st.engine;
+        st.vision->set_lender(
+            [engine](int device, uint64_t bytes, std::string& why) { return engine->lend(device, bytes, why); },
+            [engine] { engine->unlend(); });
+        if (!lazy) st.vision->warm_up();
+    }
+    return st;
+}
+
+/// the service's settings from the config, past its constructor's: ConfigError or std::invalid_argument for a value
+/// it refuses
+void configure_service(Service& svc, const json& cfg, const ServerOptions& so, const Tokenizer& tok, bool mock,
+                       const Started& st) {
+    svc.offline = jget(cfg, "offline") == true;
+    if (!so.max_queue.is_null()) svc.max_queue = so.max_queue.get<int64_t>();
+    if (!so.queue_timeout.is_null()) svc.queue_timeout_s = so.queue_timeout.get<double>();
+    if (!mock) {   // the model card's sampling when nothing else is said
+        svc.model_arch = jstr(cfg, "arch").empty() ? tok.architecture : jstr(cfg, "arch");
+        json requested = jget(cfg, "parallel");
+        if (requested.is_null()) {
+            const json& args = jget(cfg, "args");
+            for (size_t i = 0; args.is_array() && i + 1 < args.size(); ++i)
+                if ((args[i] == "--batch" || args[i] == "--slots") && args[i + 1].is_string()) {
+                    try {
+                        requested = std::stoi(args[i + 1].get<std::string>());
+                    } catch (const std::exception&) {}
+                }
+        }
+        svc.requested_slots =
+            requested.is_number_integer() && requested.get<int64_t>() > 0 ? requested.get<int64_t>() : 1;
+    }
+    svc.answer_room = jget(cfg, "answer_room") != false;
+    svc.reasoning_close_retry = jget(cfg, "reasoning_close_retry") == true;   // #1053: opt-in
+    svc.literal_markers = jget(cfg, "literal_markers") != false;
+    if (const json& n = jget(cfg, "short_opening_tokens"); !n.is_null()) {
+        if (!n.is_number_integer() || n.get<int64_t>() < 0)
+            throw ConfigError("\"short_opening_tokens\" must be a whole number, 0 or more, not " + py_repr_value(n));
+        svc.short_opening_tokens = n.get<int64_t>();
+    }
+    if (truthy(jget(cfg, "images"))) {   // image generation (docs/USING.md, Image generation)
+        json icfg = cfg["images"];
+        for (const char* k : {"exe", "diffusion_model", "vae", "llm", "out_dir"})
+            if (jget(icfg, k).is_string() && !u8_path(icfg[k].get<std::string>()).is_absolute())
+                icfg[k] = u8_str(so.cfg_dir / u8_path(icfg[k].get<std::string>()));
+        svc.images = std::make_shared<images::ImageGen>(icfg, jstr(cfg, "log"));
+        const std::vector<std::string> gone = svc.images->missing();
+        if (!gone.empty())
+            log_line("image generation: missing " + join(gone, ", ") +
+                     " - requests fail until the images section names files that are there");
+        log_line("image generation: " + py_str(svc.images->model) + " " + jstr(icfg, "quant") + " on " +
+                 (jstr(icfg, "backend").empty() ? "?" : jstr(icfg, "backend")) +
+                 " (POST /v1/images/generations; GPU policy " + svc.images->policy + ")");
+    }
+    const json& ps = jget(cfg, "prevent_sleep");
+    if (!ps.is_null() && !ps.is_boolean())
+        throw ConfigError("\"prevent_sleep\" must be true or false, not " + py_repr_value(ps));
+    svc.keep_awake = KeepAwake::create(ps == true);   // #1727: opt-in, Windows only
+    if (!jget(cfg, "reasoning_effort").is_null()) {   // #1641: the thinking level of requests that name none
+        svc.config_effort =
+            jstr(clean_shared_defaults({{"reasoning_effort", cfg["reasoning_effort"]}}), "reasoning_effort");
+        if (!svc.config_effort.empty())
+            log_line("thinking level: " + svc.config_effort +
+                     " (reasoning_effort in the config; a request, or the Chat "
+                     "settings shared with other apps, can set its own)");
+    }
+    svc.codex_thread_titles = jget(cfg, "codex_thread_titles") == true;         // #923: opt-in
+    svc.codex_compaction_cache = jget(cfg, "codex_compaction_cache") == true;   // #924: opt-in
+    svc.set_aliases(jget(cfg, "aliases"));                                      // #297: other names
+                                                                                // the model answers to
+    if (!svc.aliases_now().empty()) log_line("model aliases: " + join(svc.aliases_now(), ", "));
+    svc.set_lora_models(jget(cfg, "lora_models"));   // names that pick LoRA adapters
+    if (const json lm = svc.lora_models_now(); !lm.empty()) {
+        std::vector<std::string> names;
+        for (auto it = lm.begin(); it != lm.end(); ++it) names.push_back(it.key());
+        log_line("LoRA model names: " + join(names, ", "));
+    }
+    svc.api_key = so.api_key;
+    if (!truthy(svc.api_key) && cfg.contains("api_key"))   // #569: written, but empty: a warning, not a stop
+        say_err(
+            "[lamina] the api_key in the config is empty: this server has no API key (anyone who can reach it can use "
+            "it); set one, or leave api_key out");
+    svc.cors_origins = origins_of(jget(cfg, "cors_origins"), "cors_origins", true);
+    svc.trusted_origins = origins_of(jget(cfg, "trusted_origins"), "trusted_origins", false);
+    const char* env_hosts = std::getenv("LAMINA_ALLOWED_HOSTS");
+    svc.allowed_hosts = allowed_hosts_of(jget(cfg, "allowed_hosts"), env_hosts != nullptr ? env_hosts : "");
+    if (!svc.allowed_hosts.empty())
+        say(std::find(svc.allowed_hosts.begin(), svc.allowed_hosts.end(), "*") != svc.allowed_hosts.end()
+                ? "[lamina] Host check off: any name reaches this server (allowed_hosts \"*\")"
+                : "[lamina] also answers to the host names " + join(svc.allowed_hosts, ", ") + " (allowed_hosts)");
+    svc.api_monitor = jget(cfg, "api_monitor") == true;
+    if (svc.api_monitor)
+        log_line(std::string("API request monitor on (/api-monitor): the last ") + std::to_string(kApiMonitorKeep) +
+                 " requests' prompts and answers are kept in memory" +
+                 (truthy(svc.api_key) ? "" : "; anyone who can reach this server can read them (no API key)"));
+    if (!svc.cors_origins.empty())
+        log_line("CORS on /v1/* for " + join(svc.cors_origins, ", ") +
+                 (truthy(svc.api_key) ||
+                          std::find(svc.cors_origins.begin(), svc.cors_origins.end(), "*") == svc.cors_origins.end()
+                      ? ""
+                      : " - WARNING: any web page may use the model (no API key)"));
+    svc.idle_unload_s = jget(cfg, "idle_unload_s").is_number() ? cfg["idle_unload_s"].get<double>() : 0.0;
+    svc.min_free_vram_mib = jget(cfg, "min_free_vram_mib").is_number() ? cfg["min_free_vram_mib"].get<int64_t>() : 0;
+    svc.before_load = truthy(jget(cfg, "before_load")) ? cfg["before_load"] : json(nullptr);
+    const json& blt = jget(cfg, "before_load_timeout_s");
+    if (truthy(blt)) {
+        if (blt.is_number()) svc.before_load_timeout_s = blt.get<double>();
+        else
+            log_line("\"before_load_timeout_s\" in the config is not a number; using " +
+                     py_g(svc.before_load_timeout_s) + " s");
+    }
+    svc.before_load_ignore_failure = jget(cfg, "before_load_ignore_failure") == true;
+    svc.before_load_strict = jget(cfg, "before_load_strict") == true;
+    const std::string mode =
+        jget(cfg, "anthropic_thinking").is_string() && !cfg["anthropic_thinking"].get<std::string>().empty()
+            ? cfg["anthropic_thinking"].get<std::string>()
+            : "model";   // #278
+    if (mode != "model" && mode != "on_request")
+        throw ConfigError("anthropic_thinking must be \"model\" or \"on_request\", not " + py_repr_value(json(mode)));
+    svc.anthropic_think_unasked = mode == "model";
+    const json recovery = cfg.contains("tool_call_recovery") ? cfg["tool_call_recovery"] : json(false);
+    if (!recovery.is_boolean())
+        throw ConfigError("\"tool_call_recovery\" must be true or false, not " + py_repr_value(recovery));
+    svc.tool_call_recovery = recovery.get<bool>();
+    const json etu = cfg.contains("env_to_user") ? cfg["env_to_user"] : json(false);
+    if (!etu.is_boolean()) throw ConfigError("\"env_to_user\" must be true or false, not " + py_repr_value(etu));
+    g_env_to_user = etu.get<bool>();
+    const json rs = cfg.contains("repeat_stop_tokens") ? cfg["repeat_stop_tokens"] : json(256);   // #606: 0 turns it
+                                                                                                  // off
+    if (!rs.is_number_integer() || rs.get<int64_t>() < 0)
+        throw ConfigError("\"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not " + py_repr_value(rs));
+    svc.repeat_stop_tokens = rs.get<int64_t>();
+    svc.effort_end = st.effort_end.has_value();
+    if (!jget(cfg, "reasoning_budget_tokens").is_null()) {   // #123: a default thinking budget for every request
+        svc.set_reasoning_budget_tokens(cfg["reasoning_budget_tokens"]);
+        const auto budget = svc.reasoning_budget(json::object());
+        if (budget && *budget)
+            log_line("thinking budget: " + std::to_string(*budget) +
+                     " tokens (reasoning_budget_tokens; a request can set its own)");
+    }
+    json loop = cfg.contains("reasoning_loop_recovery") ? cfg["reasoning_loop_recovery"] : json(false);   // #728
+    if (loop == true) loop = "recover";
+    if (loop != false && loop != "stop" && loop != "recover")
+        throw ConfigError("\"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", not " +
+                          py_repr_value(loop));
+    svc.reasoning_loop_recovery = loop.is_string() ? loop.get<std::string>() : "";
+    // the Monitor reads every card the engine uses (#112), the first its own (#51)
+    svc.gpu_indices = st.monitor_gpus ? *st.monitor_gpus : engine_gpus(cfg);
+    svc.gpu_index = svc.gpu_indices.empty() ? 0 : svc.gpu_indices[0];
+}
+
+/// #564: the Settings view's settings - this session's (the merged config), the preset's under the file's, the keys
+/// the command line set - and the Chat settings shared with other apps, from last time
+void settings_view(Service& svc, const json& cfg, const json& preset_base, const CommandLine& cl) {
+    svc.live_config = cfg;
+    svc.started_config = cfg;
+    svc.preset_config = preset_base;
+    for (const auto& e : runconfig::kEditable) {
+        bool on_line = false;
+        if (e.kind == "arg") {
+            for (const EngineOption& eo : cl.engine) on_line = on_line || eo[0] == e.rule;
+        } else {
+            const json* at = &cl.settings;
+            for (const std::string& part : split(std::string(e.key), "."))
+                at = at != nullptr && at->is_object() && at->contains(part) ? &(*at)[part] : nullptr;
+            on_line = at != nullptr;
+        }
+        if (on_line) svc.command_line_keys.insert(std::string(e.key));
+    }
+    if (cl.config.empty()) return;
+    svc.config_path = cl.config;   // #564: the web page's Settings view saves into it
+    std::filesystem::path sp = u8_path(cl.config);
+    sp.replace_extension("");
+    svc.shared_path = u8_str(sp) + ".shared-settings.json";
+    try {
+        std::ifstream f(u8_path(svc.shared_path), std::ios::binary);
+        json saved;
+        if (f && py_loads(std::string(std::istreambuf_iterator<char>(f), {}), saved)) {
+            const json shared = svc.set_shared(saved, false);
+            if (!shared.empty()) log_line("other apps use the Chat settings: " + items(shared));
+        }
+    } catch (const std::exception&) {
+        svc.set_shared(json::object(), false);
+    }
+}
+
+/// the HTTP side: the server bound and serving, its ready lines (and ready file), the requests until a stop (bench:
+/// its suite against it), then the drain and the stop in order; the exit code
+int serve(Service& svc, const json& cfg, const ServerOptions& so, const CommandLine& cl, const Started& st,
+          const std::shared_ptr<McpHub>& hub, const json& bench_cfg, const bench::Options& bench_opts) {
+    const std::string& host = so.host;
+    svc.host_names = host_names_for(host, svc.allowed_hosts, svc.trusted_origins);
+    svc.telemetry = std::make_shared<Telemetry>(
+        [&svc] {
+            return json{{"tok_s", svc.tok_s()},
+                        {"tok_s_mean", svc.tok_s_mean()},
+                        {"prefill_tok_s_mean", svc.prefill_tok_s_mean()}};
+        },
+        svc.gpu_index, svc.gpu_indices);
+    HttpServer http(svc);
+    http.latencies = std::make_shared<prometheus::Latencies>();
+    auto lat = http.latencies;
+    svc.observe_latencies = [lat](std::optional<double> ttft, int64_t n, double decode_s, double total_s) {
+        lat->observe(ttft, n, decode_s, total_s);
+    };
+    std::shared_ptr<Vision> vision = st.vision;
+    // what has started, stopped in this order: at the end, and where the start fails after the model's load
+    auto stop_all = [&] {
+        http.stop();
+        if (svc.telemetry != nullptr) svc.telemetry->close();
+        try {
+            st.engine->close();
+        } catch (const EngineStuck& e) {
+            log_err(e.what());
+            std::_Exit(1);
+        }
+        vision.reset();   // its directory goes with it (#914)
+        if (hub != nullptr) hub->close();
+    };
+    try {
+        http.bind(host, so.port);
+    } catch (const std::exception& e) {   // the port was free at the start's probe: taken during the load
+        say_usage_error(e.what());
+        stop_all();
+        return 2;
+    }
+    http.start();
+    svc.start_idle_unload();
+    const int bound = http.port();
+    const std::string here = host == "0.0.0.0" || host.empty() || host == "::" ? "127.0.0.1" : host;
+    say("ready: http://" + here + ":" + std::to_string(bound) +
+        "/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "
+        "context " +
+        std::to_string(st.engine->max_context()) + " tokens" + (st.vision != nullptr ? ", images on" : "") +
+        (truthy(svc.api_key) ? ", API key required" : "") + ")");
+    if (!cl.bench)
+        say("       open http://" + here + ":" + std::to_string(bound) +
+            "/ in a browser to chat; close this window to stop the model");
+    if (!so.loopback) {   // issue #26: reachable from other devices - at which address, and what can still block it
+        const std::vector<std::string> ips = lan_addresses();
+        for (const auto& ip : ips)
+            say("       from other devices: http://" + ip + ":" + std::to_string(bound) + "/   (API: http://" + ip +
+                ":" + std::to_string(bound) + "/v1)");
+        if (ips.empty()) say("       from other devices: http://<this PC's IP address>:" + std::to_string(bound) + "/");
+        if (!truthy(svc.api_key))
+            say("       WARNING: no API key - anyone on your network can use this model. Add \"api_key\": \"...\" to the config "
+                "(clients send it as their API key; the web page asks for it)");
+#ifdef _WIN32
+        say("       nothing arrives? Windows Firewall blocks it until allowed: accept its prompt for lamina, or run in an "
+            "admin PowerShell:\n         New-NetFirewallRule -DisplayName \"Lamina " +
+            std::to_string(bound) +
+            "\" -Direction "
+            "Inbound -Protocol TCP -LocalPort " +
+            std::to_string(bound) +
+            " -Action Allow -Profile Private\n       (and set "
+            "this network to Private in Windows' network settings)");
+#endif
+    }
+    if (jget(cfg, "open_browser") == true) {   // --open-browser (--open), or the config's
+        const std::string url = "http://" + std::string(host == "0.0.0.0" || host.empty() ? "127.0.0.1" : host) + ":" +
+                                std::to_string(bound) + "/";
+        std::thread([url] { open_browser(url); }).detach();
+    }
+    if (!so.ready_path.empty()) {
+        const std::string rh = here.find(':') != std::string::npos && !starts_with(here, "[") ? "[" + here + "]" : here;
+        json record = {{"api_state", "ready"},  {"api_url", "http://" + rh + ":" + std::to_string(bound)},
+                       {"bound_host", host},    {"bound_port", bound},
+                       {"created_at", now_s()}, {"instance_id", svc.instance_id},
+                       {"model_id", svc.model}, {"model_state", st.lazy ? "unloaded" : "ready"},
+                       {"pid", self_pid()},     {"schema_version", 1}};   // sorted keys, as json.dumps(sort_keys=True)
+        std::FILE* f = std::fopen(so.ready_path.c_str(), "wx");
+        if (f == nullptr || std::fputs((py_dumps(record, false) + "\n").c_str(), f) < 0 || std::fclose(f) != 0) {
+            log_err("could not write ready file (OSError)");
+            stop_all();
+            return kExitReadyFile;
+        }
+    }
+    int bench_rc = 0;
+    if (cl.bench) {   // the suite against this server, then the stop as after Ctrl+C
+        const std::vector<std::string> keys = key_list(svc.api_key);
+        bench_rc = bench::run({"http://127.0.0.1:" + std::to_string(bound), keys.empty() ? "" : keys[0]}, bench_cfg,
+                              bench_opts, jstr(cfg, "log"), st.bench_log_from, [] { return g_stops.load() > 0; });
+    } else {
+        while (g_stops.load() == 0) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    say("\n[lamina] stopping (Ctrl+C again to end the engine at once) ...");
+    bool drained = true;
+    if (so.shutdown_timeout) {
+        int64_t pending = svc.begin_drain();
+        if (pending)
+            log_line("draining " + std::to_string(pending) + " inference call(s) for up to " +
+                     py_g(*so.shutdown_timeout) + " s ...");
+        pending = svc.wait_for_drain(*so.shutdown_timeout);
+        if (pending) {
+            const int64_t cancelled = svc.cancel_owned_requests();
+            log_line("drain deadline expired; cancelling " + std::to_string(cancelled) + " owned request(s) ...");
+            svc.wait_for_drain(kCancelledDrainS);
+            drained = false;
+        }
+    } else {   // no time given to finish: the running and the queued requests stop now (a console close allows 4.5 s)
+        svc.begin_drain();
+        if (const int64_t n = svc.cancel_owned_requests())
+            log_line("stopping " + std::to_string(n) + " request(s) ...");
+        svc.wait_for_drain(kCancelledDrainS);
+    }
+    stop_all();
+    if (!so.ready_path.empty()) {   // only this instance's own record
+        std::ifstream f(u8_path(so.ready_path), std::ios::binary);
+        json rec;
+        if (f && py_loads(std::string(std::istreambuf_iterator<char>(f), {}), rec) &&
+            jstr(rec, "instance_id") == svc.instance_id && jget(rec, "pid") == self_pid()) {
+            f.close();
+            std::error_code ec;
+            std::filesystem::remove(u8_path(so.ready_path), ec);
+        }
+    }
+    g_finished = true;
+    log_line("stopped");
+    if (bench_rc != 0) return bench_rc;
+    return drained ? 0 : kExitNotDrained;
+}
+
+int run(int argc, char** argv) {
+    no_throttle_self();   // #691: a minimized console window must not slow the engine down
+    if (const std::optional<int> early = answer_early(argc, argv)) return *early;
     CommandLine cl;
     try {
         cl = parse_command_line(argc, argv);
@@ -608,57 +1302,11 @@ int run(int argc, char** argv) {
             usage_error("--compare OLD NEW compares two reports: nothing is run, and no other option goes with it");
         return bench::compare_only(cl.bench_compare[0], cl.bench_compare[1]);
     }
-    bench::Options bench_opts;
-    bench_opts.runs = cl.bench_runs;
-    bench_opts.clients = cl.bench_clients;
-    bench_opts.long_prompt = cl.bench_long;
-    bench_opts.think = cl.bench_think;
-    bench_opts.out = cl.bench_out;
-    bench_opts.compare = cl.bench_compare.empty() ? "" : cl.bench_compare[0];
-    bench_opts.command = attached ? "lamina bench --url " + cl.bench_url : "lamina bench";
-    if (cl.bench_clients > 0) bench_opts.command += " --clients " + std::to_string(cl.bench_clients);
-    if (cl.bench_long) bench_opts.command += " --long";
-    if (cl.bench_think) bench_opts.command += " --think";
-    if (cl.bench_runs != 3) bench_opts.command += " --runs " + std::to_string(cl.bench_runs);
-    for (const EngineOption& eo : cl.engine) {   // the ones the server sets itself
-        if (eo[0] == "--replicas" || starts_with(eo[0], "--replica-") || eo[0] == "--no-replica-cpus")
-            usage_error(eo[0] + ": " + kOneEngine +
-                        "; for engines on other cards start a server for each, with its own "
-                        "--gpu and --port");
-        if (eo[0] == "--native") usage_error("--native: the model is -m MODEL.gguf, or the config's");
-        if (eo[0] == "--serve") usage_error("--serve: the server runs the engine in serve mode itself");
-        if (eo[0] == "--vision")
-            usage_error("--vision: pictures come with a projector (--mmproj; with -m one beside the model, in a config "
-                        "its \"vision\" section)");
-    }
+    const bench::Options bench_opts = bench_options(cl);
+    refuse_server_options(cl.engine);
     install_stop_handlers();
-    if (attached) {   // nothing is loaded here: the client alone
-        if (!cl.config.empty() || cl.settings.contains("model") || !cl.engine.empty())
-            usage_error("--url measures a server that runs: no -m, --config or engine options with it");
-        std::string url(rstrip_chars(cl.bench_url, "/"));
-        const json given = cl.settings.contains("api_key") ? cl.settings["api_key"] : json(nullptr);
-        const char* env_key = std::getenv("LAMINA_API_KEY");
-        const std::vector<std::string> keys = key_list(truthy(given) ? given : json(env_key != nullptr ? env_key : ""));
-        return bench::run({url, keys.empty() ? "" : keys[0]}, json(nullptr), bench_opts, "", 0,
-                          [] { return g_stops.load() > 0; });
-    }
-    if (!cl.config.empty())
-        cl.config = u8_str(std::filesystem::absolute(u8_path(cl.config)));   // before the change to its cwd
-    json file_cfg = json::object();
-    try {
-        if (!cl.config.empty()) file_cfg = read_config(cl.config);
-    } catch (const ConfigError& e) {
-        log_err(e.what());
-        return 1;
-    }
-    if (file_cfg.contains("replicas")) {   // refused, not run as one engine on every card of its "gpu"
-        log_err(std::string("config \"replicas\": ") + kOneEngine +
-                "; remove the key, and for engines on other "
-                "cards start a server for each, with its own \"gpu\" and \"port\"");
-        return 1;
-    }
-    for (const std::string& k : unknown_keys(file_cfg))
-        log_line("the config's \"" + k + "\" is no key lamina reads (lamina serve --help lists them): ignored");
+    if (attached) return bench_attached(cl, bench_opts);
+    json file_cfg = read_file_config(cl);
     // the settings: the preset's (with -m, or a config's "model" when it has no "args"), the file's over them, the
     // command line's over both
     json given = file_cfg;
@@ -668,42 +1316,11 @@ int run(int argc, char** argv) {
         usage_error("engine (--engine): lamina or mock, not '" + engine_kind + "'");
     const bool mock = engine_kind == "mock";
     std::vector<GpuInfo> gpus;   // nvidia-smi's: the preset's main GPU, check's list
-    // -m URL, check's alone: the model's files' headers read into copies laid out as a download keeps them (the Hub's
-    // listing at one commit, or the file the URL names); one model is then checked as a file on disk is, its lines with
-    // the download's paths, several in a table
     std::unique_ptr<RemoteModels> remote;
     std::optional<SayRedirect> remote_lines;
-    if (const std::string url = jstr(given, "model"); !mock && is_url(url)) {
-        if (!cl.check)
-            usage_error("-m " + url +
-                        ": a model at a URL is checked (lamina check -m URL), not run here: download its "
-                        "files, then name the first one's path");
-        gpus = nvidia_gpus();
-        log_err("reading the GGUF files' headers at " + url);
-        try {
-            remote = std::make_unique<RemoteModels>(read_remote_models(url));
-        } catch (const std::exception& e) {
-            return check_report(nullptr, gpus, e.what()) ? 0 : 1;
-        }
-        const std::vector<const RemoteFound*> found = remote->models();
-        // A table where the URL holds no model or several, or files beside the one model that its report does not take
-        // up (a LoRA adapter, a control vector, an Engram table ...); a model's own report where it holds one, with
-        // the projectors and drafters it says it takes
-        const bool others = std::any_of(remote->found.begin(), remote->found.end(), [](const RemoteFound& f) {
-            return f.kind != "model" && f.kind != "projector" && f.kind != "drafter";
-        });
-        if (found.size() != 1 || others) return check_table(*remote, file_cfg, given, cl, gpus);
-        const RemoteFound& one = *found.front();
-        const std::string local = remote->copies->local(one.model.path);
-        if (!one.error.empty() || local.empty())
-            return check_report(nullptr, gpus, one.error.empty() ? one.model.path + ": not read" : one.error) ? 0 : 1;
-        const RemoteModels& r = *remote;
-        remote_lines.emplace(
-            [&r](std::string_view text, bool err) { print_line(err ? stderr : stdout, shown_remote(r, text)); });
-        say(remote_read(r) + "; below, <download> is the folder a download of it keeps its files in");
-        for (json* j : {&given, &cl.settings, &file_cfg})
-            if (j->contains("model")) (*j)["model"] = local;
-    }
+    if (const std::string url = jstr(given, "model"); !mock && is_url(url))
+        if (const std::optional<int> answered = read_url_models(url, cl, file_cfg, given, gpus, remote, remote_lines))
+            return *answered;
     const std::string model = jstr(given, "model");
     if (mock) {
         if (cl.check || !cl.write_config.empty() || !cl.engine.empty())
@@ -714,59 +1331,42 @@ int run(int argc, char** argv) {
         usage_error("a model is needed: -m MODEL.gguf (a model file) or --config FILE (a run config)");
     }
     const bool from_preset = !mock && !model.empty() && !jget(file_cfg, "args").is_array();
-    json cfg = json::object();
-    std::string model_arch;                 // the preset's model's general.architecture
-    std::vector<std::string> preset_keys;   // its keys, which write-config renews
-    std::vector<std::string> notes;         // the preset's lines for the window: the model, the pictures, the log
-    json preset_base = json::object();      // the preset's settings, under the file's (the Settings view compares)
     if ((from_preset || cl.check) && gpus.empty()) gpus = nvidia_gpus();
+    RunConfig rc;
     try {
-        if (from_preset) {
-            // a relative path of the file's starts from its cwd (the command line's are absolute already)
-            auto files = [&](const std::string& p) {
-                const std::string cwd = jstr(file_cfg, "cwd");
-                return cwd.empty() || p.empty() || u8_path(p).is_absolute() ? p : u8_str(u8_path(cwd) / u8_path(p));
-            };
-            ModelOptions mo;
-            mo.model = files(model);
-            const json& v = jget(given, "vision");
-            mo.no_mmproj = v.is_boolean() && !v.get<bool>();
-            mo.mmproj = v.is_object() ? files(jstr(v, "mmproj")) : "";
-            mo.written = !cl.write_config.empty() ? cl.write_config : cl.config;   // what a run writes goes beside it
-            mo.allowed_gpus = gpu_list(given);
-            ModelConfig mc = config_from_model(mo, gpus);
-            cfg = std::move(mc.cfg);
-            preset_base = cfg;
-            model_arch = mc.model.arch;
-            preset_keys = std::move(mc.preset_keys);
-            notes = std::move(mc.notes);
-        }
-        merge_settings(cfg, file_cfg);
-        merge_settings(cfg, cl.settings);
-        // -m with "gpu" numbers (the cards it may use): the preset's cards as config_from_model picked them among those
-        if (from_preset && !gpu_list(cfg).empty() && gpu_cards(preset_base)) cfg["gpu"] = preset_base["gpu"];
-        if (!from_preset && !model.empty()) use_model(cfg, model);
+        // a relative path of the file's starts from its cwd (the command line's are absolute already)
+        auto files = [&](const std::string& p) {
+            const std::string cwd = jstr(file_cfg, "cwd");
+            return cwd.empty() || p.empty() || u8_path(p).is_absolute() ? p : u8_str(u8_path(cwd) / u8_path(p));
+        };
+        RunSources s;
+        s.from_preset = from_preset;
+        s.model = from_preset ? files(model) : model;
+        const json& v = jget(given, "vision");
+        s.no_mmproj = v.is_boolean() && !v.get<bool>();
+        s.mmproj = v.is_object() ? files(jstr(v, "mmproj")) : "";
+        s.written = !cl.write_config.empty() ? cl.write_config : cl.config;   // what a run writes goes beside it
+        s.allowed_gpus = gpu_list(given);
+        s.file = &file_cfg;
+        s.settings = &cl.settings;
+        s.engine = &cl.engine;
+        rc = build_run_config(s, gpus);
     } catch (const ConfigError& e) {
         if (cl.check) return check_report(nullptr, gpus, e.what()) ? 0 : 1;
         log_err(e.what());
         return 1;
     }
-    split_joined_args(cfg);
-    lift_reasoning_effort_arg(cfg);
-    if (!cl.engine.empty()) {   // in place of the preset's or the config's, read as the engine reads them
-        apply_engine_options(cfg, cl.engine);
-        if (!engine_options_ok(cfg, cl.engine)) return 2;
-    }
-    settle_vision(cfg);
+    if (!rc.options_ok) return 2;
+    json& cfg = rc.cfg;
     if (from_preset && !cl.check) {
-        for (const std::string& n : notes) say(n);
+        for (const std::string& n : rc.notes) say(n);
         say_main_gpu(cfg, gpus);
     }
     // the pictures' card, and with "lend" whether this model's engine can lend (the model's architecture)
     std::string lend_no;
     {
         const json& v = jget(cfg, "vision");
-        std::string arch = model_arch;
+        std::string arch = rc.model_arch;
         if (!mock && v.is_object() && truthy(jget(v, "lend"))) {
             try {
                 if (arch.empty()) arch = read_model(model_file(cfg)).arch;
@@ -775,33 +1375,7 @@ int run(int argc, char** argv) {
         }
         settle_vision_gpu(cfg, gpus, arch, lend_no, !cl.check);   // (check: its pictures line names the card)
     }
-    if (!cl.write_config.empty()) {
-        json out;
-        std::string arch = model_arch;   // (a config's own args: its model file's)
-        try {                            // the form a config is written in now: its cards,
-                                         // its options past the engine's defaults, an object
-            if (arch.empty()) arch = read_model(model_file(cfg)).arch;
-            out = modern_config(cfg, arch == "qwen4exp");
-        } catch (const std::exception& e) {
-            log_err(e.what());
-            return 1;
-        }
-        try {
-            const std::vector<std::string> kept = write_config(cl.write_config, out, preset_keys);
-            json probe = cfg;   // the draft layer, or the drafter, as a start would find it
-            if (const std::string w = resolve_draft_layer(probe, arch); !w.empty()) say(w);
-            if (const std::string w = resolve_drafter(probe, arch); !w.empty()) say(w);
-            log_line("wrote " + cl.write_config +
-                     (kept.empty() ? ""
-                                   : " (kept from the earlier file, now " + cl.write_config +
-                                         ".bak: " + join(kept, ", ") + ")") +
-                     "; start it with  lamina serve --config " + cl.write_config);
-        } catch (const std::exception& e) {
-            log_err(e.what());
-            return 1;
-        }
-        return 0;
-    }
+    if (!cl.write_config.empty()) return write_config_file(cl.write_config, cfg, rc);
     if (cl.check)
         return check_report(cl.config.empty() && model.empty() ? nullptr : &cfg, gpus, "",
                             remote ? "Once downloaded, it can start." : "It can start.")
@@ -811,7 +1385,6 @@ int run(int argc, char** argv) {
     // the one the user's clients use), loaded at once and kept loaded, the expert profile saved into a copy
     json bench_cfg;
     RemovedAtEnd bench_scratch;
-    uint64_t bench_log_from = 0;
     if (cl.bench) {
         bench_cfg = cfg;
         const int64_t listed = jget(cfg, "port").is_number_integer() ? cfg["port"].get<int64_t>() : kDefaultPort;
@@ -832,86 +1405,7 @@ int run(int argc, char** argv) {
             u8_str(u8_path(temp_dir()) / ("lamina-bench-" + std::to_string(self_pid()) + ".profile.bin"));
         cfg = bench::without_profile_save(cfg, bench_scratch.path);
     }
-    // the config's relative paths are its cwd's (itself the start directory's), some read before the change to it
-    const std::string cfg_cwd = jstr(cfg, "cwd");
-    const std::filesystem::path cfg_dir = std::filesystem::absolute(u8_path(cfg_cwd.empty() ? "." : cfg_cwd));
-    if (const std::string log = jstr(cfg, "log"); !log.empty() && !u8_path(log).is_absolute())
-        cfg["log"] = u8_str(cfg_dir / u8_path(log));   // the engine's stderr goes to it
-                                                       // before the change, the rest after
-    std::string ready_path;
-    if (const std::string rf = jstr(cfg, "ready_file"); !rf.empty()) {
-        const std::filesystem::path p = u8_path(rf);
-        std::error_code ec;
-        if (!p.is_absolute()) usage_error("ready_file (--ready-file) must be an absolute path");
-        if (!std::filesystem::is_directory(p.parent_path(), ec))
-            usage_error("ready_file (--ready-file): its folder must exist");
-        if (std::filesystem::exists(std::filesystem::symlink_status(p, ec)))
-            usage_error("ready_file (--ready-file) already exists; verify and remove a stale file before reuse");
-        ready_path = rf;
-    }
-    std::optional<double> shutdown_timeout;
-    if (const json& st = jget(cfg, "shutdown_timeout"); !st.is_null()) {
-        if (st.is_boolean() || !st.is_number() || !(st.get<double>() >= 0 && st.get<double>() <= kShutdownTimeoutMaxS))
-            usage_error("shutdown_timeout (--shutdown-timeout) must be in 0.." + std::to_string(kShutdownTimeoutMaxS) +
-                        " seconds");
-        shutdown_timeout = st.get<double>();
-    }
-    const json max_queue = jget(cfg, "max_queue");
-    if (!max_queue.is_null() &&
-        (!max_queue.is_number_integer() || max_queue.get<int64_t>() < 0 || max_queue.get<int64_t>() > kMaxQueueMax))
-        usage_error("max_queue (--max-queue) must be a whole number in 0.." + std::to_string(kMaxQueueMax));
-    const json queue_timeout = jget(cfg, "queue_timeout");
-    if (!queue_timeout.is_null() &&
-        (queue_timeout.is_boolean() || !queue_timeout.is_number() || !std::isfinite(queue_timeout.get<double>()) ||
-         queue_timeout.get<double>() < kQueueTimeoutMinS || queue_timeout.get<double>() > kQueueTimeoutMaxS))
-        usage_error("queue_timeout (--queue-timeout) must be finite seconds in " + py_repr(kQueueTimeoutMinS) + ".." +
-                    std::to_string(kQueueTimeoutMaxS));
-    if (!queue_timeout.is_null() && max_queue.is_null())
-        usage_error("queue_timeout (--queue-timeout) needs max_queue (--max-queue) to bound pending calls");
-    if (cl.settings.contains("parallel")) {   // the command line's (a config's is taken as it always was: engine_args)
-        const int64_t n = cl.settings["parallel"].get<int64_t>();
-        if (n < 1 || n > kParallelFlagMax)
-            usage_error("--parallel must be in 1.." + std::to_string(kParallelFlagMax) +
-                        "; the engine may reduce it to the supported count");
-        const json& args = jget(cfg, "args");
-        if (args.is_array() &&
-            std::any_of(args.begin(), args.end(), [](const json& x) { return x == "--batch" || x == "--slots"; }))
-            usage_error("--parallel conflicts with an explicit --batch/--slots in the saved engine args");
-    }
-    const std::string host = jstr(cfg, "host").empty() ? kDefaultHost : jstr(cfg, "host");
-    int port = kDefaultPort;
-    if (cfg.contains("port")) {
-        if (!cfg["port"].is_number_integer() || cfg["port"].get<int64_t>() < 0 || cfg["port"].get<int64_t>() > 65535)
-            usage_error("port (--port) must be a whole number in 0..65535");
-        port = (int) cfg["port"].get<int64_t>();
-    }
-    // the API key: the command line's, else $LAMINA_API_KEY, else the config's
-    json key_value = cfg.contains("api_key") ? cfg["api_key"] : json("");
-    bool key_given = cl.settings.contains("api_key");
-    if (!key_given)
-        if (const char* k = std::getenv("LAMINA_API_KEY")) {
-            key_value = k;
-            key_given = true;
-        }
-    if (key_given && key_value.is_string() && strip(key_value.get<std::string>()).empty()) {
-        log_err("an API key was given but it is empty: set a key, or leave it out");
-        return 2;
-    }
-    json api_key;
-    try {
-        api_key = api_key_of(key_value);
-    } catch (const std::invalid_argument& e) {
-        log_err(std::string(e.what()) + ": set a key, or leave it out");
-        return 2;
-    }
-    const bool loopback = host == "127.0.0.1" || host == "localhost" || host == "::1";
-    if (!loopback && !truthy(api_key)) {
-        log_err("a non-loopback bind requires an inference API key");
-        return 2;
-    }
-    if (port != 0) {   // before the minutes of loading: is the port free?
-        if (const int code = probe_listen(host, port)) usage_error(listen_problem(host, port, code));
-    }
+    const ServerOptions so = server_options(cfg, cl);
     // the model's file: its tokenizer and chat template (and, for the engine, its weights)
     const std::string gguf = mock ? jstr(cfg, "tokenizer") : model_file(cfg);
     if (gguf.empty()) usage_error("the config's args name no model file (--native <gguf>)");
@@ -942,87 +1436,9 @@ int run(int argc, char** argv) {
         if (!blocked.empty())
             usage_error("offline (--offline) cannot be strict for this profile: " + join(blocked, "; "));
     }
-    std::shared_ptr<Engine> engine;
-    std::shared_ptr<Vision> vision;
-    bool vision_lends = false;   // its section's "lend", where the engine can lend
-    json sampling_defaults = json::object();
-    std::optional<std::vector<std::string>> effort_end;
-    bool lazy = false;
-    // the Monitor's cards (#112), read before the engine loads: engine_gpus runs nvidia-smi when the args name a card,
-    // and on Linux a child forked once the expert arena is pinned would copy it where madvise refuses MADV_DONTFORK
-    // (platform::keep_from_children)
-    std::optional<std::vector<int>> monitor_gpus;
+    Started st;
     try {
-        if (!mock) {
-            const std::string log = jstr(cfg, "log");
-            if (cl.bench && !log.empty()) {   // the report's excerpt: this run's part of the log
-                std::error_code ec;
-                const auto size = std::filesystem::file_size(u8_path(log), ec);
-                bench_log_from = ec ? 0 : (uint64_t) size;
-            }
-            apply_engine_env(cfg, offline);           // the engine runs in this process: its environment is this one
-            show_vision_gpu(cfg, gpus);               // and the image encoder's
-            if (!log.empty()) redirect_stderr(log);   // the engine's messages go to its log; the server's stay here
-            monitor_gpus = engine_gpus(cfg);          // in the config's "env", before the
-                                                      // engine and the image encoder start
-            sampling_defaults = sampling_defaults_from_config(cfg);
-            if (!sampling_defaults.empty()) log_line("sampling defaults from the config: " + items(sampling_defaults));
-            std::vector<std::string> args = engine_args(cfg);
-            if (const std::vector<std::string> old = deprecated_options(file_cfg, args); !old.empty()) {
-                log_line("deprecated options, still taken (lamina write-config FILE writes a config with what "
-                         "takes their place; a --gpu card is an item of its \"gpu\"):");
-                for (const std::string& o : old) say("         " + o);
-            }
-            lazy = jget(cfg, "lazy_load") == true;
-            if (truthy(jget(cfg, "vision"))) {
-                if (!vision_built()) throw ConfigError(std::string("\"vision\": ") + vision_not_built());
-                say(lazy ? "vision encoder unloaded; it starts with the model ..." : "loading the vision encoder ...");
-                // in this process, before the engine: what it takes of a GPU is taken when the engine sizes its caches
-                json vcfg = cfg["vision"];   // a relative path is the config's cwd's, as for the engine
-                for (const char* key : {"mmproj", "ffmpeg"})
-                    if (const std::string f = jstr(vcfg, key); !f.empty() && !u8_path(f).is_absolute())
-                        vcfg[key] = u8_str(cfg_dir / u8_path(f));
-                // "lend": where the engine can lend VRAM on the encoder's card; else the encoder keeps its own (the
-                // CPU's borrows none: said where its card was settled)
-                if (truthy(jget(vcfg, "lend")) && !truthy(jget(vcfg, "gpu"))) vcfg["lend"] = false;
-                if (truthy(jget(vcfg, "lend")) && !lend_no.empty()) {
-                    log_line("the vision section's \"lend\" is left out (" + lend_no +
-                             "): the image encoder keeps "
-                             "its VRAM");
-                    vcfg["lend"] = false;
-                }
-                vision_lends = truthy(jget(vcfg, "lend"));
-                vision = std::make_shared<Vision>(vcfg, lazy);
-            }
-            say(lazy ? "model unloaded; the first request loads it ..."
-                     : "loading the model (the first start takes a minute or two) ...");
-            const double silence = engine_silence_s(cfg);   // #481: checked before the (minutes-long) start
-            effort_end = effort_end_args(cfg, *tok);        // #458
-            if (effort_end) args.insert(args.end(), effort_end->begin(), effort_end->end());
-            if (!cfg_cwd.empty()) {
-                std::error_code ec;
-                std::filesystem::current_path(cfg_dir, ec);   // the engine's relative paths are the config's cwd's
-                if (ec) throw ConfigError("\"cwd\": " + cfg_cwd + " is not a directory");
-            }
-            auto le = std::make_shared<LaminaEngine>(args, log, lazy);
-            le->silence_s = silence;
-            engine = le;
-            if (vision != nullptr && vision_lends) {   // the encoder's loans for its pictures, and the first one now
-                vision->set_lender(
-                    [engine](int device, uint64_t bytes, std::string& why) { return engine->lend(device, bytes, why); },
-                    [engine] { engine->unlend(); });
-                if (!lazy) vision->warm_up();
-            }
-        } else {
-            std::vector<std::string> scripts;
-            for (const auto& x : jget(cfg, "scripts"))
-                scripts.push_back(x.is_string() ? x.get<std::string>() : py_dumps(x));
-            if (scripts.empty()) scripts.push_back("Thinking about it.</think>\n\nHello from the mock engine.");
-            const json& delay = jget(cfg, "script_delay");
-            engine = std::make_shared<MockEngine>(*tok, scripts, MockEngine::kDefaultContext,
-                                                  delay.is_number() ? delay.get<double>() : 0.0,
-                                                  jget(cfg, "script_cycle") == true);
-        }
+        st = start_engine(cfg, file_cfg, so, *tok, gpus, lend_no, mock, cl.bench);
     } catch (const ConfigError& e) {
         log_err(std::string("config ") + e.what());
         return 1;
@@ -1032,7 +1448,7 @@ int run(int argc, char** argv) {
     }
     if (const std::string file = jstr(cfg, "chat_template_file"); !file.empty()) {   // in place of the GGUF's
         std::filesystem::path path = u8_path(file);
-        if (!path.is_absolute()) path = cfg_dir / path;
+        if (!path.is_absolute()) path = so.cfg_dir / path;
         std::ifstream f(path, std::ios::binary);
         if (!f) {
             log_err("config \"chat_template_file\": cannot read " + u8_str(path));
@@ -1043,146 +1459,9 @@ int run(int argc, char** argv) {
     }
     auto tpl = std::make_shared<ChatTemplate>(tok->chat_template, tok->hy4, tok->blocks);
     const bool fit = jget(cfg, "fit_max_tokens") != false;
-    Service svc(engine, *tok, tpl, default_model_name(cfg, tok->architecture), vision, sampling_defaults, fit);
-    svc.offline = offline;
-    if (!max_queue.is_null()) svc.max_queue = max_queue.get<int64_t>();
-    if (!queue_timeout.is_null()) svc.queue_timeout_s = queue_timeout.get<double>();
+    Service svc(st.engine, *tok, tpl, default_model_name(cfg, tok->architecture), st.vision, st.sampling_defaults, fit);
     try {
-        if (!mock) {   // the model card's sampling when nothing else is said
-            svc.model_arch = jstr(cfg, "arch").empty() ? tok->architecture : jstr(cfg, "arch");
-            json requested = jget(cfg, "parallel");
-            if (requested.is_null()) {
-                const json& args = jget(cfg, "args");
-                for (size_t i = 0; args.is_array() && i + 1 < args.size(); ++i)
-                    if ((args[i] == "--batch" || args[i] == "--slots") && args[i + 1].is_string()) {
-                        try {
-                            requested = std::stoi(args[i + 1].get<std::string>());
-                        } catch (const std::exception&) {}
-                    }
-            }
-            svc.requested_slots =
-                requested.is_number_integer() && requested.get<int64_t>() > 0 ? requested.get<int64_t>() : 1;
-        }
-        svc.answer_room = jget(cfg, "answer_room") != false;
-        svc.reasoning_close_retry = jget(cfg, "reasoning_close_retry") == true;   // #1053: opt-in
-        svc.literal_markers = jget(cfg, "literal_markers") != false;
-        if (const json& n = jget(cfg, "short_opening_tokens"); !n.is_null()) {
-            if (!n.is_number_integer() || n.get<int64_t>() < 0)
-                throw ConfigError("\"short_opening_tokens\" must be a whole number, 0 or more, not " +
-                                  py_repr_value(n));
-            svc.short_opening_tokens = n.get<int64_t>();
-        }
-        if (truthy(jget(cfg, "images"))) {   // image generation (docs/USING.md, Image generation)
-            json icfg = cfg["images"];
-            for (const char* k : {"exe", "diffusion_model", "vae", "llm", "out_dir"})
-                if (jget(icfg, k).is_string() && !u8_path(icfg[k].get<std::string>()).is_absolute())
-                    icfg[k] = u8_str(cfg_dir / u8_path(icfg[k].get<std::string>()));
-            svc.images = std::make_shared<images::ImageGen>(icfg, jstr(cfg, "log"));
-            const std::vector<std::string> gone = svc.images->missing();
-            if (!gone.empty())
-                log_line("image generation: missing " + join(gone, ", ") +
-                         " - requests fail until the images section names files that are there");
-            log_line("image generation: " + py_str(svc.images->model) + " " + jstr(icfg, "quant") + " on " +
-                     (jstr(icfg, "backend").empty() ? "?" : jstr(icfg, "backend")) +
-                     " (POST /v1/images/generations; GPU policy " + svc.images->policy + ")");
-        }
-        const json& ps = jget(cfg, "prevent_sleep");
-        if (!ps.is_null() && !ps.is_boolean())
-            throw ConfigError("\"prevent_sleep\" must be true or false, not " + py_repr_value(ps));
-        svc.keep_awake = KeepAwake::create(ps == true);   // #1727: opt-in, Windows only
-        if (!jget(cfg, "reasoning_effort").is_null()) {   // #1641: the thinking level of requests that name none
-            svc.config_effort =
-                jstr(clean_shared_defaults({{"reasoning_effort", cfg["reasoning_effort"]}}), "reasoning_effort");
-            if (!svc.config_effort.empty())
-                log_line("thinking level: " + svc.config_effort +
-                         " (reasoning_effort in the config; a request, or the Chat "
-                         "settings shared with other apps, can set its own)");
-        }
-        svc.codex_thread_titles = jget(cfg, "codex_thread_titles") == true;         // #923: opt-in
-        svc.codex_compaction_cache = jget(cfg, "codex_compaction_cache") == true;   // #924: opt-in
-        svc.set_aliases(jget(cfg, "aliases"));                                      // #297: other names
-                                                                                    // the model answers to
-        if (!svc.aliases_now().empty()) log_line("model aliases: " + join(svc.aliases_now(), ", "));
-        svc.set_lora_models(jget(cfg, "lora_models"));   // names that pick LoRA adapters
-        if (const json lm = svc.lora_models_now(); !lm.empty()) {
-            std::vector<std::string> names;
-            for (auto it = lm.begin(); it != lm.end(); ++it) names.push_back(it.key());
-            log_line("LoRA model names: " + join(names, ", "));
-        }
-        svc.api_key = api_key;
-        if (!truthy(svc.api_key) && cfg.contains("api_key"))   // #569: written, but empty: a warning, not a stop
-            say_err(
-                "[lamina] the api_key in the config is empty: this server has no API key (anyone who can reach it can use "
-                "it); set one, or leave api_key out");
-        svc.cors_origins = origins_of(jget(cfg, "cors_origins"), "cors_origins", true);
-        svc.trusted_origins = origins_of(jget(cfg, "trusted_origins"), "trusted_origins", false);
-        const char* env_hosts = std::getenv("LAMINA_ALLOWED_HOSTS");
-        svc.allowed_hosts = allowed_hosts_of(jget(cfg, "allowed_hosts"), env_hosts != nullptr ? env_hosts : "");
-        if (!svc.allowed_hosts.empty())
-            say(std::find(svc.allowed_hosts.begin(), svc.allowed_hosts.end(), "*") != svc.allowed_hosts.end()
-                    ? "[lamina] Host check off: any name reaches this server (allowed_hosts \"*\")"
-                    : "[lamina] also answers to the host names " + join(svc.allowed_hosts, ", ") + " (allowed_hosts)");
-        svc.api_monitor = jget(cfg, "api_monitor") == true;
-        if (svc.api_monitor)
-            log_line(std::string("API request monitor on (/api-monitor): the last ") + std::to_string(kApiMonitorKeep) +
-                     " requests' prompts and answers are kept in memory" +
-                     (truthy(svc.api_key) ? "" : "; anyone who can reach this server can read them (no API key)"));
-        if (!svc.cors_origins.empty())
-            log_line("CORS on /v1/* for " + join(svc.cors_origins, ", ") +
-                     (truthy(svc.api_key) ||
-                              std::find(svc.cors_origins.begin(), svc.cors_origins.end(), "*") == svc.cors_origins.end()
-                          ? ""
-                          : " - WARNING: any web page may use the model (no API key)"));
-        svc.idle_unload_s = jget(cfg, "idle_unload_s").is_number() ? cfg["idle_unload_s"].get<double>() : 0.0;
-        svc.min_free_vram_mib =
-            jget(cfg, "min_free_vram_mib").is_number() ? cfg["min_free_vram_mib"].get<int64_t>() : 0;
-        svc.before_load = truthy(jget(cfg, "before_load")) ? cfg["before_load"] : json(nullptr);
-        const json& blt = jget(cfg, "before_load_timeout_s");
-        if (truthy(blt)) {
-            if (blt.is_number()) svc.before_load_timeout_s = blt.get<double>();
-            else
-                log_line("\"before_load_timeout_s\" in the config is not a number; using " +
-                         py_g(svc.before_load_timeout_s) + " s");
-        }
-        svc.before_load_ignore_failure = jget(cfg, "before_load_ignore_failure") == true;
-        svc.before_load_strict = jget(cfg, "before_load_strict") == true;
-        const std::string mode =
-            jget(cfg, "anthropic_thinking").is_string() && !cfg["anthropic_thinking"].get<std::string>().empty()
-                ? cfg["anthropic_thinking"].get<std::string>()
-                : "model";   // #278
-        if (mode != "model" && mode != "on_request")
-            throw ConfigError("anthropic_thinking must be \"model\" or \"on_request\", not " +
-                              py_repr_value(json(mode)));
-        svc.anthropic_think_unasked = mode == "model";
-        const json recovery = cfg.contains("tool_call_recovery") ? cfg["tool_call_recovery"] : json(false);
-        if (!recovery.is_boolean())
-            throw ConfigError("\"tool_call_recovery\" must be true or false, not " + py_repr_value(recovery));
-        svc.tool_call_recovery = recovery.get<bool>();
-        const json etu = cfg.contains("env_to_user") ? cfg["env_to_user"] : json(false);
-        if (!etu.is_boolean()) throw ConfigError("\"env_to_user\" must be true or false, not " + py_repr_value(etu));
-        g_env_to_user = etu.get<bool>();
-        const json rs = cfg.contains("repeat_stop_tokens") ? cfg["repeat_stop_tokens"] : json(256);   // #606: 0 turns
-                                                                                                      // it off
-        if (!rs.is_number_integer() || rs.get<int64_t>() < 0)
-            throw ConfigError("\"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not " + py_repr_value(rs));
-        svc.repeat_stop_tokens = rs.get<int64_t>();
-        svc.effort_end = effort_end.has_value();
-        if (!jget(cfg, "reasoning_budget_tokens").is_null()) {   // #123: a default thinking budget for every request
-            svc.set_reasoning_budget_tokens(cfg["reasoning_budget_tokens"]);
-            const auto budget = svc.reasoning_budget(json::object());
-            if (budget && *budget)
-                log_line("thinking budget: " + std::to_string(*budget) +
-                         " tokens (reasoning_budget_tokens; a request can set its own)");
-        }
-        json loop = cfg.contains("reasoning_loop_recovery") ? cfg["reasoning_loop_recovery"] : json(false);   // #728
-        if (loop == true) loop = "recover";
-        if (loop != false && loop != "stop" && loop != "recover")
-            throw ConfigError("\"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", not " +
-                              py_repr_value(loop));
-        svc.reasoning_loop_recovery = loop.is_string() ? loop.get<std::string>() : "";
-        // the Monitor reads every card the engine uses (#112), the first its own (#51)
-        svc.gpu_indices = monitor_gpus ? *monitor_gpus : engine_gpus(cfg);
-        svc.gpu_index = svc.gpu_indices.empty() ? 0 : svc.gpu_indices[0];
+        configure_service(svc, cfg, so, *tok, mock, st);
     } catch (const ConfigError& e) {
         log_err(std::string("config ") + e.what());
         return 1;
@@ -1190,175 +1469,14 @@ int run(int argc, char** argv) {
         log_err(std::string("config ") + e.what());
         return 1;
     }
-    // #564: the Settings view's settings: this session's (the merged config), the preset's under the file's, the keys
-    // the command line set
-    svc.live_config = cfg;
-    svc.started_config = cfg;
-    svc.preset_config = preset_base;
-    for (const auto& e : runconfig::kEditable) {
-        bool on_line = false;
-        if (e.kind == "arg") {
-            for (const EngineOption& eo : cl.engine) on_line = on_line || eo[0] == e.rule;
-        } else {
-            const json* at = &cl.settings;
-            for (const std::string& part : split(std::string(e.key), "."))
-                at = at != nullptr && at->is_object() && at->contains(part) ? &(*at)[part] : nullptr;
-            on_line = at != nullptr;
-        }
-        if (on_line) svc.command_line_keys.insert(std::string(e.key));
-    }
-    if (!cl.config.empty()) {
-        svc.config_path = cl.config;   // #564: the web page's Settings view saves into it
-        // the Chat settings shared with other apps, from last time
-        std::filesystem::path sp = u8_path(cl.config);
-        sp.replace_extension("");
-        svc.shared_path = u8_str(sp) + ".shared-settings.json";
-        try {
-            std::ifstream f(u8_path(svc.shared_path), std::ios::binary);
-            json saved;
-            if (f && py_loads(std::string(std::istreambuf_iterator<char>(f), {}), saved)) {
-                const json shared = svc.set_shared(saved, false);
-                if (!shared.empty()) log_line("other apps use the Chat settings: " + items(shared));
-            }
-        } catch (const std::exception&) {
-            svc.set_shared(json::object(), false);
-        }
-    }
+    settings_view(svc, cfg, rc.preset_base, cl);
     if (hub != nullptr) {
         svc.mcp = hub;
         log_line("starting " + std::to_string(hub->servers.size()) + " MCP server" +
                  (hub->servers.size() != 1 ? "s" : "") + " for the web app's chat: " + server_names(*hub));
         hub->start();
     }
-    // the HTTP side
-    svc.host_names = host_names_for(host, svc.allowed_hosts, svc.trusted_origins);
-    svc.telemetry = std::make_shared<Telemetry>(
-        [&svc] {
-            return json{{"tok_s", svc.tok_s()},
-                        {"tok_s_mean", svc.tok_s_mean()},
-                        {"prefill_tok_s_mean", svc.prefill_tok_s_mean()}};
-        },
-        svc.gpu_index, svc.gpu_indices);
-    HttpServer http(svc);
-    http.latencies = std::make_shared<prometheus::Latencies>();
-    auto lat = http.latencies;
-    svc.observe_latencies = [lat](std::optional<double> ttft, int64_t n, double decode_s, double total_s) {
-        lat->observe(ttft, n, decode_s, total_s);
-    };
-    // what has started, stopped in this order: at the end, and where the start fails after the model's load
-    auto stop_all = [&] {
-        http.stop();
-        if (svc.telemetry != nullptr) svc.telemetry->close();
-        try {
-            engine->close();
-        } catch (const EngineStuck& e) {
-            log_err(e.what());
-            std::_Exit(1);
-        }
-        vision.reset();   // its directory goes with it (#914)
-        if (hub != nullptr) hub->close();
-    };
-    try {
-        http.bind(host, port);
-    } catch (const std::exception& e) {   // the port was free at the start's probe: taken during the load
-        say_usage_error(e.what());
-        stop_all();
-        return 2;
-    }
-    http.start();
-    svc.start_idle_unload();
-    const int bound = http.port();
-    const std::string here = host == "0.0.0.0" || host.empty() || host == "::" ? "127.0.0.1" : host;
-    say("ready: http://" + here + ":" + std::to_string(bound) +
-        "/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "
-        "context " +
-        std::to_string(engine->max_context()) + " tokens" + (vision != nullptr ? ", images on" : "") +
-        (truthy(svc.api_key) ? ", API key required" : "") + ")");
-    if (!cl.bench)
-        say("       open http://" + here + ":" + std::to_string(bound) +
-            "/ in a browser to chat; close this window to stop the model");
-    if (!loopback) {   // issue #26: reachable from other devices - at which address, and what can still block it
-        const std::vector<std::string> ips = lan_addresses();
-        for (const auto& ip : ips)
-            say("       from other devices: http://" + ip + ":" + std::to_string(bound) + "/   (API: http://" + ip +
-                ":" + std::to_string(bound) + "/v1)");
-        if (ips.empty()) say("       from other devices: http://<this PC's IP address>:" + std::to_string(bound) + "/");
-        if (!truthy(svc.api_key))
-            say("       WARNING: no API key - anyone on your network can use this model. Add \"api_key\": \"...\" to the config "
-                "(clients send it as their API key; the web page asks for it)");
-#ifdef _WIN32
-        say("       nothing arrives? Windows Firewall blocks it until allowed: accept its prompt for lamina, or run in an "
-            "admin PowerShell:\n         New-NetFirewallRule -DisplayName \"Lamina " +
-            std::to_string(bound) +
-            "\" -Direction "
-            "Inbound -Protocol TCP -LocalPort " +
-            std::to_string(bound) +
-            " -Action Allow -Profile Private\n       (and set "
-            "this network to Private in Windows' network settings)");
-#endif
-    }
-    if (jget(cfg, "open_browser") == true) {   // --open-browser (--open), or the config's
-        const std::string url = "http://" + std::string(host == "0.0.0.0" || host.empty() ? "127.0.0.1" : host) + ":" +
-                                std::to_string(bound) + "/";
-        std::thread([url] { open_browser(url); }).detach();
-    }
-    if (!ready_path.empty()) {
-        const std::string rh = here.find(':') != std::string::npos && !starts_with(here, "[") ? "[" + here + "]" : here;
-        json record = {{"api_state", "ready"},  {"api_url", "http://" + rh + ":" + std::to_string(bound)},
-                       {"bound_host", host},    {"bound_port", bound},
-                       {"created_at", now_s()}, {"instance_id", svc.instance_id},
-                       {"model_id", svc.model}, {"model_state", lazy ? "unloaded" : "ready"},
-                       {"pid", self_pid()},     {"schema_version", 1}};   // sorted keys, as json.dumps(sort_keys=True)
-        std::FILE* f = std::fopen(ready_path.c_str(), "wx");
-        if (f == nullptr || std::fputs((py_dumps(record, false) + "\n").c_str(), f) < 0 || std::fclose(f) != 0) {
-            log_err("could not write ready file (OSError)");
-            stop_all();
-            return kExitReadyFile;
-        }
-    }
-    int bench_rc = 0;
-    if (cl.bench) {   // the suite against this server, then the stop as after Ctrl+C
-        const std::vector<std::string> keys = key_list(svc.api_key);
-        bench_rc = bench::run({"http://127.0.0.1:" + std::to_string(bound), keys.empty() ? "" : keys[0]}, bench_cfg,
-                              bench_opts, jstr(cfg, "log"), bench_log_from, [] { return g_stops.load() > 0; });
-    } else {
-        while (g_stops.load() == 0) std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    }
-    say("\n[lamina] stopping (Ctrl+C again to end the engine at once) ...");
-    bool drained = true;
-    if (shutdown_timeout) {
-        int64_t pending = svc.begin_drain();
-        if (pending)
-            log_line("draining " + std::to_string(pending) + " inference call(s) for up to " + py_g(*shutdown_timeout) +
-                     " s ...");
-        pending = svc.wait_for_drain(*shutdown_timeout);
-        if (pending) {
-            const int64_t cancelled = svc.cancel_owned_requests();
-            log_line("drain deadline expired; cancelling " + std::to_string(cancelled) + " owned request(s) ...");
-            svc.wait_for_drain(kCancelledDrainS);
-            drained = false;
-        }
-    } else {   // no time given to finish: the running and the queued requests stop now (a console close allows 4.5 s)
-        svc.begin_drain();
-        if (const int64_t n = svc.cancel_owned_requests())
-            log_line("stopping " + std::to_string(n) + " request(s) ...");
-        svc.wait_for_drain(kCancelledDrainS);
-    }
-    stop_all();
-    if (!ready_path.empty()) {   // only this instance's own record
-        std::ifstream f(u8_path(ready_path), std::ios::binary);
-        json rec;
-        if (f && py_loads(std::string(std::istreambuf_iterator<char>(f), {}), rec) &&
-            jstr(rec, "instance_id") == svc.instance_id && jget(rec, "pid") == self_pid()) {
-            f.close();
-            std::error_code ec;
-            std::filesystem::remove(u8_path(ready_path), ec);
-        }
-    }
-    g_finished = true;
-    log_line("stopped");
-    if (bench_rc != 0) return bench_rc;
-    return drained ? 0 : kExitNotDrained;
+    return serve(svc, cfg, so, cl, st, hub, bench_cfg, bench_opts);
 }
 
 }   // namespace
@@ -1370,6 +1488,11 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
         return run(argc, argv);
+    } catch (const UsageError& e) {
+        say_usage_error(e.message);
+        return 2;
+    } catch (const Exit& e) {
+        return e.code;
     } catch (const std::exception& e) {
         log_err(e.what());
         return 1;
