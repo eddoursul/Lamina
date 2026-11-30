@@ -971,11 +971,11 @@ Started start_engine(json& cfg, const json& file_cfg, const ServerOptions& so, c
 /// it refuses
 void configure_service(Service& svc, const json& cfg, const ServerOptions& so, const Tokenizer& tok, bool mock,
                        const Started& st) {
-    svc.offline = jget(cfg, "offline") == true;
-    if (!so.max_queue.is_null()) svc.max_queue = so.max_queue.get<int64_t>();
-    if (!so.queue_timeout.is_null()) svc.queue_timeout_s = so.queue_timeout.get<double>();
+    svc.opt.offline = jget(cfg, "offline") == true;
+    if (!so.max_queue.is_null()) svc.opt.max_queue = so.max_queue.get<int64_t>();
+    if (!so.queue_timeout.is_null()) svc.opt.queue_timeout_s = so.queue_timeout.get<double>();
     if (!mock) {   // the model card's sampling when nothing else is said
-        svc.model_arch = jstr(cfg, "arch").empty() ? tok.architecture : jstr(cfg, "arch");
+        svc.opt.model_arch = jstr(cfg, "arch").empty() ? tok.architecture : jstr(cfg, "arch");
         json requested = jget(cfg, "parallel");
         if (requested.is_null()) {
             const json& args = jget(cfg, "args");
@@ -986,16 +986,16 @@ void configure_service(Service& svc, const json& cfg, const ServerOptions& so, c
                     } catch (const std::exception&) {}
                 }
         }
-        svc.requested_slots =
+        svc.opt.requested_slots =
             requested.is_number_integer() && requested.get<int64_t>() > 0 ? requested.get<int64_t>() : 1;
     }
-    svc.answer_room = jget(cfg, "answer_room") != false;
-    svc.reasoning_close_retry = jget(cfg, "reasoning_close_retry") == true;   // #1053: opt-in
-    svc.literal_markers = jget(cfg, "literal_markers") != false;
+    svc.opt.answer_room = jget(cfg, "answer_room") != false;
+    svc.opt.reasoning_close_retry = jget(cfg, "reasoning_close_retry") == true;   // #1053: opt-in
+    svc.opt.literal_markers = jget(cfg, "literal_markers") != false;
     if (const json& n = jget(cfg, "short_opening_tokens"); !n.is_null()) {
         if (!n.is_number_integer() || n.get<int64_t>() < 0)
             throw ConfigError("\"short_opening_tokens\" must be a whole number, 0 or more, not " + py_repr_value(n));
-        svc.short_opening_tokens = n.get<int64_t>();
+        svc.opt.short_opening_tokens = n.get<int64_t>();
     }
     if (truthy(jget(cfg, "images"))) {   // image generation (docs/USING.md, Image generation)
         json icfg = cfg["images"];
@@ -1016,17 +1016,17 @@ void configure_service(Service& svc, const json& cfg, const ServerOptions& so, c
         throw ConfigError("\"prevent_sleep\" must be true or false, not " + py_repr_value(ps));
     svc.keep_awake = KeepAwake::create(ps == true);   // #1727: opt-in, Windows only
     if (!jget(cfg, "reasoning_effort").is_null()) {   // #1641: the thinking level of requests that name none
-        svc.config_effort =
+        svc.opt.config_effort =
             jstr(clean_shared_defaults({{"reasoning_effort", cfg["reasoning_effort"]}}), "reasoning_effort");
-        if (!svc.config_effort.empty())
-            log_line("thinking level: " + svc.config_effort +
+        if (!svc.opt.config_effort.empty())
+            log_line("thinking level: " + svc.opt.config_effort +
                      " (reasoning_effort in the config; a request, or the Chat "
                      "settings shared with other apps, can set its own)");
     }
-    svc.codex_thread_titles = jget(cfg, "codex_thread_titles") == true;         // #923: opt-in
-    svc.codex_compaction_cache = jget(cfg, "codex_compaction_cache") == true;   // #924: opt-in
-    svc.set_aliases(jget(cfg, "aliases"));                                      // #297: other names
-                                                                                // the model answers to
+    svc.opt.codex_thread_titles = jget(cfg, "codex_thread_titles") == true;         // #923: opt-in
+    svc.opt.codex_compaction_cache = jget(cfg, "codex_compaction_cache") == true;   // #924: opt-in
+    svc.set_aliases(jget(cfg, "aliases"));                                          // #297: other names
+                                                                                    // the model answers to
     if (!svc.aliases_now().empty()) log_line("model aliases: " + join(svc.aliases_now(), ", "));
     svc.set_lora_models(jget(cfg, "lora_models"));   // names that pick LoRA adapters
     if (const json lm = svc.lora_models_now(); !lm.empty()) {
@@ -1034,42 +1034,43 @@ void configure_service(Service& svc, const json& cfg, const ServerOptions& so, c
         for (auto it = lm.begin(); it != lm.end(); ++it) names.push_back(it.key());
         log_line("LoRA model names: " + join(names, ", "));
     }
-    svc.api_key = so.api_key;
-    if (!truthy(svc.api_key) && cfg.contains("api_key"))   // #569: written, but empty: a warning, not a stop
+    svc.opt.api_key = so.api_key;
+    if (!truthy(svc.opt.api_key) && cfg.contains("api_key"))   // #569: written, but empty: a warning, not a stop
         say_err(
             "[lamina] the api_key in the config is empty: this server has no API key (anyone who can reach it can use "
             "it); set one, or leave api_key out");
-    svc.cors_origins = origins_of(jget(cfg, "cors_origins"), "cors_origins", true);
-    svc.trusted_origins = origins_of(jget(cfg, "trusted_origins"), "trusted_origins", false);
+    svc.opt.cors_origins = origins_of(jget(cfg, "cors_origins"), "cors_origins", true);
+    svc.opt.trusted_origins = origins_of(jget(cfg, "trusted_origins"), "trusted_origins", false);
     const char* env_hosts = std::getenv("LAMINA_ALLOWED_HOSTS");
-    svc.allowed_hosts = allowed_hosts_of(jget(cfg, "allowed_hosts"), env_hosts != nullptr ? env_hosts : "");
-    if (!svc.allowed_hosts.empty())
-        say(std::find(svc.allowed_hosts.begin(), svc.allowed_hosts.end(), "*") != svc.allowed_hosts.end()
+    svc.opt.allowed_hosts = allowed_hosts_of(jget(cfg, "allowed_hosts"), env_hosts != nullptr ? env_hosts : "");
+    if (!svc.opt.allowed_hosts.empty())
+        say(std::find(svc.opt.allowed_hosts.begin(), svc.opt.allowed_hosts.end(), "*") != svc.opt.allowed_hosts.end()
                 ? "[lamina] Host check off: any name reaches this server (allowed_hosts \"*\")"
-                : "[lamina] also answers to the host names " + join(svc.allowed_hosts, ", ") + " (allowed_hosts)");
+                : "[lamina] also answers to the host names " + join(svc.opt.allowed_hosts, ", ") + " (allowed_hosts)");
     svc.api_monitor = jget(cfg, "api_monitor") == true;
     if (svc.api_monitor)
         log_line(std::string("API request monitor on (/api-monitor): the last ") + std::to_string(kApiMonitorKeep) +
                  " requests' prompts and answers are kept in memory" +
-                 (truthy(svc.api_key) ? "" : "; anyone who can reach this server can read them (no API key)"));
-    if (!svc.cors_origins.empty())
-        log_line("CORS on /v1/* for " + join(svc.cors_origins, ", ") +
-                 (truthy(svc.api_key) ||
-                          std::find(svc.cors_origins.begin(), svc.cors_origins.end(), "*") == svc.cors_origins.end()
+                 (truthy(svc.opt.api_key) ? "" : "; anyone who can reach this server can read them (no API key)"));
+    if (!svc.opt.cors_origins.empty())
+        log_line("CORS on /v1/* for " + join(svc.opt.cors_origins, ", ") +
+                 (truthy(svc.opt.api_key) || std::find(svc.opt.cors_origins.begin(), svc.opt.cors_origins.end(), "*") ==
+                                                 svc.opt.cors_origins.end()
                       ? ""
                       : " - WARNING: any web page may use the model (no API key)"));
     svc.idle_unload_s = jget(cfg, "idle_unload_s").is_number() ? cfg["idle_unload_s"].get<double>() : 0.0;
-    svc.min_free_vram_mib = jget(cfg, "min_free_vram_mib").is_number() ? cfg["min_free_vram_mib"].get<int64_t>() : 0;
-    svc.before_load = truthy(jget(cfg, "before_load")) ? cfg["before_load"] : json(nullptr);
+    svc.opt.min_free_vram_mib =
+        jget(cfg, "min_free_vram_mib").is_number() ? cfg["min_free_vram_mib"].get<int64_t>() : 0;
+    svc.opt.before_load = truthy(jget(cfg, "before_load")) ? cfg["before_load"] : json(nullptr);
     const json& blt = jget(cfg, "before_load_timeout_s");
     if (truthy(blt)) {
-        if (blt.is_number()) svc.before_load_timeout_s = blt.get<double>();
+        if (blt.is_number()) svc.opt.before_load_timeout_s = blt.get<double>();
         else
             log_line("\"before_load_timeout_s\" in the config is not a number; using " +
-                     py_g(svc.before_load_timeout_s) + " s");
+                     py_g(svc.opt.before_load_timeout_s) + " s");
     }
-    svc.before_load_ignore_failure = jget(cfg, "before_load_ignore_failure") == true;
-    svc.before_load_strict = jget(cfg, "before_load_strict") == true;
+    svc.opt.before_load_ignore_failure = jget(cfg, "before_load_ignore_failure") == true;
+    svc.opt.before_load_strict = jget(cfg, "before_load_strict") == true;
     const std::string mode =
         jget(cfg, "anthropic_thinking").is_string() && !cfg["anthropic_thinking"].get<std::string>().empty()
             ? cfg["anthropic_thinking"].get<std::string>()
@@ -1080,7 +1081,7 @@ void configure_service(Service& svc, const json& cfg, const ServerOptions& so, c
     const json recovery = cfg.contains("tool_call_recovery") ? cfg["tool_call_recovery"] : json(false);
     if (!recovery.is_boolean())
         throw ConfigError("\"tool_call_recovery\" must be true or false, not " + py_repr_value(recovery));
-    svc.tool_call_recovery = recovery.get<bool>();
+    svc.opt.tool_call_recovery = recovery.get<bool>();
     const json etu = cfg.contains("env_to_user") ? cfg["env_to_user"] : json(false);
     if (!etu.is_boolean()) throw ConfigError("\"env_to_user\" must be true or false, not " + py_repr_value(etu));
     g_env_to_user = etu.get<bool>();
@@ -1088,8 +1089,8 @@ void configure_service(Service& svc, const json& cfg, const ServerOptions& so, c
                                                                                                   // off
     if (!rs.is_number_integer() || rs.get<int64_t>() < 0)
         throw ConfigError("\"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not " + py_repr_value(rs));
-    svc.repeat_stop_tokens = rs.get<int64_t>();
-    svc.effort_end = st.effort_end.has_value();
+    svc.opt.repeat_stop_tokens = rs.get<int64_t>();
+    svc.opt.effort_end = st.effort_end.has_value();
     if (!jget(cfg, "reasoning_budget_tokens").is_null()) {   // #123: a default thinking budget for every request
         svc.set_reasoning_budget_tokens(cfg["reasoning_budget_tokens"]);
         const auto budget = svc.reasoning_budget(json::object());
@@ -1102,10 +1103,10 @@ void configure_service(Service& svc, const json& cfg, const ServerOptions& so, c
     if (loop != false && loop != "stop" && loop != "recover")
         throw ConfigError("\"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", not " +
                           py_repr_value(loop));
-    svc.reasoning_loop_recovery = loop.is_string() ? loop.get<std::string>() : "";
+    svc.opt.reasoning_loop_recovery = loop.is_string() ? loop.get<std::string>() : "";
     // the Monitor reads every card the engine uses (#112), the first its own (#51)
-    svc.gpu_indices = st.monitor_gpus ? *st.monitor_gpus : engine_gpus(cfg);
-    svc.gpu_index = svc.gpu_indices.empty() ? 0 : svc.gpu_indices[0];
+    svc.opt.gpu_indices = st.monitor_gpus ? *st.monitor_gpus : engine_gpus(cfg);
+    svc.opt.gpu_index = svc.opt.gpu_indices.empty() ? 0 : svc.opt.gpu_indices[0];
 }
 
 /// #564: the Settings view's settings - this session's (the merged config), the preset's under the file's, the keys
@@ -1127,12 +1128,12 @@ void settings_view(Service& svc, const json& cfg, const json& preset_base, const
         if (on_line) svc.command_line_keys.insert(std::string(e.key));
     }
     if (cl.config.empty()) return;
-    svc.config_path = cl.config;   // #564: the web page's Settings view saves into it
+    svc.opt.config_path = cl.config;   // #564: the web page's Settings view saves into it
     std::filesystem::path sp = u8_path(cl.config);
     sp.replace_extension("");
-    svc.shared_path = u8_str(sp) + ".shared-settings.json";
+    svc.opt.shared_path = u8_str(sp) + ".shared-settings.json";
     try {
-        std::ifstream f(u8_path(svc.shared_path), std::ios::binary);
+        std::ifstream f(u8_path(svc.opt.shared_path), std::ios::binary);
         json saved;
         if (f && py_loads(std::string(std::istreambuf_iterator<char>(f), {}), saved)) {
             const json shared = svc.set_shared(saved, false);
@@ -1148,14 +1149,14 @@ void settings_view(Service& svc, const json& cfg, const json& preset_base, const
 int serve(Service& svc, const json& cfg, const ServerOptions& so, const CommandLine& cl, const Started& st,
           const std::shared_ptr<McpHub>& hub, const json& bench_cfg, const bench::Options& bench_opts) {
     const std::string& host = so.host;
-    svc.host_names = host_names_for(host, svc.allowed_hosts, svc.trusted_origins);
+    svc.opt.host_names = host_names_for(host, svc.opt.allowed_hosts, svc.opt.trusted_origins);
     svc.telemetry = std::make_shared<Telemetry>(
         [&svc] {
             return json{{"tok_s", svc.tok_s()},
                         {"tok_s_mean", svc.tok_s_mean()},
                         {"prefill_tok_s_mean", svc.prefill_tok_s_mean()}};
         },
-        svc.gpu_index, svc.gpu_indices);
+        svc.opt.gpu_index, svc.opt.gpu_indices);
     HttpServer http(svc);
     http.latencies = std::make_shared<prometheus::Latencies>();
     auto lat = http.latencies;
@@ -1191,7 +1192,7 @@ int serve(Service& svc, const json& cfg, const ServerOptions& so, const CommandL
         "/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "
         "context " +
         std::to_string(st.engine->max_context()) + " tokens" + (st.vision != nullptr ? ", images on" : "") +
-        (truthy(svc.api_key) ? ", API key required" : "") + ")");
+        (truthy(svc.opt.api_key) ? ", API key required" : "") + ")");
     if (!cl.bench)
         say("       open http://" + here + ":" + std::to_string(bound) +
             "/ in a browser to chat; close this window to stop the model");
@@ -1201,7 +1202,7 @@ int serve(Service& svc, const json& cfg, const ServerOptions& so, const CommandL
             say("       from other devices: http://" + ip + ":" + std::to_string(bound) + "/   (API: http://" + ip +
                 ":" + std::to_string(bound) + "/v1)");
         if (ips.empty()) say("       from other devices: http://<this PC's IP address>:" + std::to_string(bound) + "/");
-        if (!truthy(svc.api_key))
+        if (!truthy(svc.opt.api_key))
             say("       WARNING: no API key - anyone on your network can use this model. Add \"api_key\": \"...\" to the config "
                 "(clients send it as their API key; the web page asks for it)");
 #ifdef _WIN32
@@ -1236,7 +1237,7 @@ int serve(Service& svc, const json& cfg, const ServerOptions& so, const CommandL
     }
     int bench_rc = 0;
     if (cl.bench) {   // the suite against this server, then the stop as after Ctrl+C
-        const std::vector<std::string> keys = key_list(svc.api_key);
+        const std::vector<std::string> keys = key_list(svc.opt.api_key);
         bench_rc = bench::run({"http://127.0.0.1:" + std::to_string(bound), keys.empty() ? "" : keys[0]}, bench_cfg,
                               bench_opts, jstr(cfg, "log"), st.bench_log_from, [] { return g_stops.load() > 0; });
     } else {

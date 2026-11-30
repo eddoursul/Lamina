@@ -501,19 +501,19 @@ json history_row(const RequestOutcome& o, const DoneFigures& last) {
 
 json LiveStatus::to_json() const {
     json s = {{"busy", cur.busy}, {"queued", queued}};
-    auto opt = [](const auto& v) { return v ? json(*v) : json(nullptr); };
+    auto or_null = [](const auto& v) { return v ? json(*v) : json(nullptr); };
     if (const auto& r = cur.req) {
         s["phase"] = r->phase;
-        s["prompt_tokens"] = opt(r->prompt_tokens);
-        s["generated"] = opt(r->generated);
+        s["prompt_tokens"] = or_null(r->prompt_tokens);
+        s["generated"] = or_null(r->generated);
         s["started"] = r->started;
-        s["first_token"] = opt(r->first_token);
-        s["max_tokens"] = opt(r->max_tokens);
+        s["first_token"] = or_null(r->first_token);
+        s["max_tokens"] = or_null(r->max_tokens);
         s["reasoning_recoveries"] = r->reasoning_recoveries;
-        s["thinking_budget"] = opt(r->thinking_budget);
+        s["thinking_budget"] = or_null(r->thinking_budget);
     }
     if (const auto& a = cur.answer) {
-        s["tool"] = opt(a->tool);
+        s["tool"] = or_null(a->tool);
         s["tail"] = a->tail;
     }
     return s;
@@ -570,7 +570,7 @@ Service::Service(std::shared_ptr<Engine> engine_, const Tokenizer& tok_, std::sh
     started_at = now_s();
     instance_id = random_hex(32);
     totals.since = started_at;
-    host_names = {"localhost", "127.0.0.1", "::1"};
+    opt.host_names = {"localhost", "127.0.0.1", "::1"};
 }
 
 Service::~Service() {
@@ -582,8 +582,8 @@ Service::~Service() {
 bool Service::loaded() { return engine->alive(); }
 
 std::optional<int64_t> Service::admission_limit() {
-    if (!max_queue) return std::nullopt;
-    return std::max(1, engine->batch()) + *max_queue;
+    if (!opt.max_queue) return std::nullopt;
+    return std::max(1, engine->batch()) + *opt.max_queue;
 }
 
 std::optional<bool> Service::reserve_inference() {
@@ -833,7 +833,7 @@ std::optional<int64_t> Service::reasoning_budget(const json& req) const {
 }
 
 std::optional<int64_t> Service::free_vram_mib() {
-    const int64_t f = Telemetry::free_vram_mib(gpu_index);
+    const int64_t f = Telemetry::free_vram_mib(opt.gpu_index);
     return f < 0 ? std::nullopt : std::optional<int64_t>(f);
 }
 
@@ -855,22 +855,22 @@ void Service::ensure_loaded() {
     const bool vision_down = vision != nullptr && !vision->alive();
     if (loaded() && !vision_down) return;
     std::string hook_failed;
-    if (truthy(before_load)) {
+    if (truthy(opt.before_load)) {
         std::string cmd;
-        if (before_load.is_string()) {
-            cmd = before_load.get<std::string>();
+        if (opt.before_load.is_string()) {
+            cmd = opt.before_load.get<std::string>();
         } else {
-            for (const auto& x : before_load)
+            for (const auto& x : opt.before_load)
                 cmd += (cmd.empty() ? "" : " ") + (x.is_string() ? x.get<std::string>() : py_dumps(x));
         }
         log_line("before loading: " + cmd);
         std::string why;
-        const int64_t rc = run_command(before_load, before_load_timeout_s, why);
+        const int64_t rc = run_command(opt.before_load, opt.before_load_timeout_s, why);
         if (why.empty() && rc != 0) why = "it exited with code " + std::to_string(rc);
         if (!why.empty()) {
             // a failing hook may mean the GPU was not given back; the free VRAM decides (min_free_vram_mib below),
             // "strict" always refuses, "ignore" always loads
-            if (before_load_strict && !before_load_ignore_failure) {
+            if (opt.before_load_strict && !opt.before_load_ignore_failure) {
                 log_line("the before_load command failed (" + why +
                          "); the model stays unloaded and this request "
                          "is answered 503 - try again (before_load_strict)");
@@ -880,38 +880,38 @@ void Service::ensure_loaded() {
                               kGpuBusyRetryS);
             }
             hook_failed = why;
-            if (before_load_ignore_failure || !min_free_vram_mib) {
+            if (opt.before_load_ignore_failure || !opt.min_free_vram_mib) {
                 log_line("the before_load command failed (" + why + "); loading anyway" +
-                         (before_load_ignore_failure ? ""
-                                                     : " (set min_free_vram_mib to have the free VRAM checked, or "
-                                                       "before_load_strict to refuse)"));
+                         (opt.before_load_ignore_failure ? ""
+                                                         : " (set min_free_vram_mib to have the free VRAM checked, or "
+                                                           "before_load_strict to refuse)"));
             } else {
                 log_line("the before_load command failed (" + why + "); checking the free VRAM");
             }
         }
     }
-    if (min_free_vram_mib && !(!hook_failed.empty() && before_load_ignore_failure)) {
+    if (opt.min_free_vram_mib && !(!hook_failed.empty() && opt.before_load_ignore_failure)) {
         auto free = free_vram_mib();
-        const double deadline = now_s() + vram_free_wait_s;   // memory another process gave back can take a moment
-        while (free && *free < min_free_vram_mib && now_s() < deadline) {
+        const double deadline = now_s() + opt.vram_free_wait_s;   // memory another process gave back can take a moment
+        while (free && *free < opt.min_free_vram_mib && now_s() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(kVramPollMs));
             free = free_vram_mib();
         }
-        if (free && *free < min_free_vram_mib) {
-            if (!hook_failed.empty() && !before_load_ignore_failure)
+        if (free && *free < opt.min_free_vram_mib) {
+            if (!hook_failed.empty() && !opt.before_load_ignore_failure)
                 log_line("the before_load command failed (" + hook_failed + ") and only " + std::to_string(*free) +
-                         " MiB of VRAM is free (the model needs " + std::to_string(min_free_vram_mib) +
+                         " MiB of VRAM is free (the model needs " + std::to_string(opt.min_free_vram_mib) +
                          "): not loading; 503");
             throw GpuBusy("the GPU is in use by another program: " + std::to_string(*free) +
                               " MiB of VRAM free, the model "
                               "needs " +
-                              std::to_string(min_free_vram_mib) +
+                              std::to_string(opt.min_free_vram_mib) +
                               " (min_free_vram_mib) - it stays unloaded until "
                               "that is free" +
                               (hook_failed.empty() ? "" : "; the before_load command failed (" + hook_failed + ")"),
                           kGpuBusyRetryS);
         }
-        if (!hook_failed.empty() && !before_load_ignore_failure)
+        if (!hook_failed.empty() && !opt.before_load_ignore_failure)
             log_line("the before_load command failed (" + hook_failed + "), but " + std::to_string(free.value_or(0)) +
                      " MiB of VRAM is free: loading");
     }
@@ -1032,13 +1032,13 @@ json Service::set_shared(const json& defaults, bool save) {
         std::lock_guard<std::mutex> lk(shared_mu_);
         shared_ = shared;
     }
-    if (save && !shared_path.empty()) {
+    if (save && !opt.shared_path.empty()) {
         try {
             if (!shared.empty()) {
-                std::ofstream f(shared_path, std::ios::binary);
+                std::ofstream f(opt.shared_path, std::ios::binary);
                 f << py_dumps(shared, true, false, 1);
             } else {
-                std::remove(shared_path.c_str());
+                std::remove(opt.shared_path.c_str());
             }
         } catch (const std::exception& e) {
             log_line(std::string("could not save the shared settings: ") + e.what());
@@ -1050,7 +1050,7 @@ json Service::set_shared(const json& defaults, bool save) {
 std::string Service::effort_default() const {
     // the thinking level of a request that names none: the shared Chat settings, then the config's (#1641)
     const std::string s = jstr(shared(), "reasoning_effort");
-    return !s.empty() ? s : config_effort;
+    return !s.empty() ? s : opt.config_effort;
 }
 
 json Service::with_shared(const json& req0, const std::string& api) const {
@@ -1215,7 +1215,7 @@ json Service::metrics(bool all_requests) {
     const double now = now_s();
     const bool busy = s.cur.busy;
     const RequestStatus* r = busy && s.cur.req ? &*s.cur.req : nullptr;
-    auto opt = [](const auto& v) { return v ? json(*v) : json(nullptr); };
+    auto or_null = [](const auto& v) { return v ? json(*v) : json(nullptr); };
     const LiveState state = s.cur.reading() ? LiveState::kReading
                             : busy          ? LiveState::kGenerating
                             : !loaded()     ? LiveState::kUnloaded
@@ -1224,11 +1224,11 @@ json Service::metrics(bool all_requests) {
     json live = {{"state", live_state_name(state)},
                  {"queued", s.queued},
                  {"phase", r ? json(r->phase) : json(nullptr)},
-                 {"prompt_tokens", r ? opt(r->prompt_tokens) : json(nullptr)},
+                 {"prompt_tokens", r ? or_null(r->prompt_tokens) : json(nullptr)},
                  {"prompt_read", nullptr},
                  {"prompt_total", nullptr},
-                 {"generated", r ? opt(r->generated) : json(nullptr)},
-                 {"max_tokens", r ? opt(r->max_tokens) : json(nullptr)},
+                 {"generated", r ? or_null(r->generated) : json(nullptr)},
+                 {"max_tokens", r ? or_null(r->max_tokens) : json(nullptr)},
                  {"elapsed_s", r ? json(py_round(now - r->started, 1)) : json(nullptr)},
                  {"tok_s", state == LiveState::kGenerating ? json(py_round(tok_s(), 1)) : json(nullptr)},
                  {"tok_s_mean", state == LiveState::kGenerating ? json(py_round(tok_s_mean(), 1)) : json(nullptr)},
@@ -1386,7 +1386,7 @@ json Service::v1_status() {
             {"cache_max_tokens", ctx},
             {"context", {{"native", ctx}, {"max_positions", ctx}}},
             {"concurrency",
-             {{"serving", serving}, {"requested", requested_slots > 0 ? requested_slots : (int64_t) serving}}},
+             {{"serving", serving}, {"requested", opt.requested_slots > 0 ? opt.requested_slots : (int64_t) serving}}},
             {"dialects", {"/v1/chat/completions", "/v1/messages", "/v1/responses"}},
             {"vision", {{"enabled", img}, {"available", img}, {"error", nullptr}}},
             {"image_generation", images != nullptr ? images->status() : json{{"enabled", false}}},
@@ -1416,7 +1416,7 @@ bool Service::short_opening(const json& messages) const {
             if (jstr(part, "type") != "text") return false;
             text += jstr(part, "text");
         }
-    return (int64_t) tok.encode(text, false).size() <= short_opening_tokens;
+    return (int64_t) tok.encode(text, false).size() <= opt.short_opening_tokens;
 }
 
 std::string Service::render_prompt(const json& messages, const json& tools, const json& kwargs) {
@@ -1429,13 +1429,13 @@ std::string Service::render_prompt(const json& messages, const json& tools, cons
     const bool off = jget(kwargs, "enable_thinking").is_boolean() && !kwargs["enable_thinking"].get<bool>();
     const std::string e = effort.is_string() ? effort.get<std::string>() : "";
     const bool top = !off && (effort.is_null() || e.empty() || e == "xhigh" || e == "high");
-    if (top && short_opening_tokens > 0 && !effort_end && short_opening(messages)) {
+    if (top && opt.short_opening_tokens > 0 && !opt.effort_end && short_opening(messages)) {
         // the top effort's sentence on a message with no task: the model goes looking for one and invents instructions
         json medium = kwargs;
         medium["reasoning_effort"] = "medium";
         return tpl->render(messages, tools, true, medium);
     }
-    if (!effort_end || top) return tpl->render(messages, tools, true, kwargs);
+    if (!opt.effort_end || top) return tpl->render(messages, tools, true, kwargs);
     json base = json::object();
     for (auto it = kwargs.begin(); it != kwargs.end(); ++it)
         if (it.key() != "reasoning_effort" && it.key() != "enable_thinking") base[it.key()] = it.value();

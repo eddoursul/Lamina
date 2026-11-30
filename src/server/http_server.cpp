@@ -101,7 +101,7 @@ HttpServer::HttpServer(Service& svc) : svc_(svc), http_(std::make_unique<httplib
     });
     h.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
         // with an API key a POST's body is read only once its key is right (here, before the body: up to 256 MiB of it)
-        if (req.method == "POST" && truthy(svc_.api_key) && !key_matches(given_key(req), svc_.api_key)) {
+        if (req.method == "POST" && truthy(svc_.opt.api_key) && !key_matches(given_key(req), svc_.opt.api_key)) {
             Exchange x(svc_, *this, req, res);
             x.authorized();                          // the 401, as a handler gives it
             res.set_header("Connection", "close");   // the unread body is not drained
@@ -110,9 +110,9 @@ HttpServer::HttpServer(Service& svc) : svc_(svc), http_(std::make_unique<httplib
         // without an API key every request first passes the Host check (DNS rebinding); with a key a rebinding page
         // cannot authenticate, so tunnels and proxies that pass their own name keep working
         const std::string host = req.get_header_value("Host");
-        const bool any =
-            std::find(svc_.allowed_hosts.begin(), svc_.allowed_hosts.end(), "*") != svc_.allowed_hosts.end();
-        if (truthy(svc_.api_key) || host_allowed(host, svc_.host_names, any))
+        const bool any = std::find(svc_.opt.allowed_hosts.begin(), svc_.opt.allowed_hosts.end(), "*") !=
+                         svc_.opt.allowed_hosts.end();
+        if (truthy(svc_.opt.api_key) || host_allowed(host, svc_.opt.host_names, any))
             return httplib::Server::HandlerResponse::Unhandled;
         log_line(
             "refused a request for Host " + py_repr_value(json(host)) + " from " + req.remote_addr +
@@ -202,7 +202,7 @@ void get_props(Exchange& x) {
         x.reply(503, error_json("the engine is not running"));
         return;
     }
-    json defaults = model_card_sampling(svc.model_arch, true);
+    json defaults = model_card_sampling(svc.opt.model_arch, true);
     const json config_defaults = svc.sampling_defaults_now();
     for (auto it = config_defaults.begin(); it != config_defaults.end(); ++it) defaults[it.key()] = it.value();
     const json shared = svc.shared();
@@ -430,7 +430,7 @@ void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httpl
                       {"model", svc.model},
                       {"images", svc.vision != nullptr},
                       {"videos", svc.vision != nullptr && svc.vision->video_refusal().empty()},
-                      {"api_key", truthy(svc.api_key)},
+                      {"api_key", truthy(svc.opt.api_key)},
                       {"image_generation", svc.images != nullptr},
                       {"loaded", svc.loaded()},
                       {"service", "lamina"}});
@@ -594,7 +594,7 @@ void post_settings(Exchange& x) {
 /// config that names a model and has no "args"); under config_mu
 runconfig::FileSettings file_settings(const Service& svc, const json& file) {
     runconfig::FileSettings fs;
-    fs.path = svc.config_path;
+    fs.path = svc.opt.config_path;
     fs.file = file;
     fs.preset = svc.preset_config;
     fs.gives = svc.preset_config;
@@ -607,13 +607,13 @@ runconfig::FileSettings file_settings(const Service& svc, const json& file) {
 /// one); under config_mu
 json config_view(Service& svc) {
     const std::vector<std::string> command_line(svc.command_line_keys.begin(), svc.command_line_keys.end());
-    if (svc.config_path.empty()) return runconfig::view(svc.live_config, svc.started_config, command_line, nullptr);
+    if (svc.opt.config_path.empty()) return runconfig::view(svc.live_config, svc.started_config, command_line, nullptr);
     json file;
     try {
-        file = runconfig::load(svc.config_path);
+        file = runconfig::load(svc.opt.config_path);
     } catch (const std::exception& e) {   // moved, or edited into something else: Apply still works, Save cannot
         json v = runconfig::view(svc.live_config, svc.started_config, command_line, nullptr);
-        v["file"] = u8_str(u8_path(svc.config_path).filename());
+        v["file"] = u8_str(u8_path(svc.opt.config_path).filename());
         v["note"] = "The config file cannot be read (" + std::string(e.what()) +
                     "): Apply's changes last for this "
                     "session, and Save configuration waits for the file.";
@@ -635,7 +635,7 @@ void post_config(Exchange& x) {
     // not the one the file gives; every other key of the file stays as it is
     if (!x.own_page("the run config can be changed")) return;
     Service& svc = x.svc;
-    const std::string name = u8_str(u8_path(svc.config_path).filename());
+    const std::string name = u8_str(u8_path(svc.opt.config_path).filename());
     json view;
     std::vector<std::string> changed, at_start, skipped;
     std::string bak;
@@ -646,13 +646,13 @@ void post_config(Exchange& x) {
         if (!py_loads(x.req.body.empty() ? "{}" : x.req.body, req, &err)) throw RequestError(err);
         const json set = req.is_object() ? jget(req, "set") : json(nullptr);
         save = req.is_object() && jget(req, "save") == true;
-        if (save && svc.config_path.empty())
+        if (save && svc.opt.config_path.empty())
             throw RequestError("this session runs without a config file: its changes last until the server stops");
         std::lock_guard<std::mutex> lk(svc.config_mu);
         std::optional<json> file;   // the config file as it is now, read once; a save's before anything changes
         const auto file_now = [&]() -> const json& {
             try {
-                if (!file) file = runconfig::load(svc.config_path);
+                if (!file) file = runconfig::load(svc.opt.config_path);
             } catch (const std::exception& e) {   // the file's fault, not the request's
                 throw runconfig::ConfigFileError(name + " cannot be read: " + e.what());
             }
@@ -663,7 +663,7 @@ void post_config(Exchange& x) {
             for (auto it = set.is_object() ? set.begin() : set.end(); it != set.end(); ++it) {
                 const runconfig::Editable* e = runconfig::editable(it.key());
                 if (e == nullptr || e->live) continue;   // a start-up setting the session cannot keep is refused
-                if (svc.config_path.empty())
+                if (svc.opt.config_path.empty())
                     throw RequestError(it.key() + " is read when the server starts, and this session has no config "
                                                   "file to keep it in: the command line sets it");
                 const runconfig::FileSettings fs = file_settings(svc, file_now());
@@ -684,7 +684,7 @@ void post_config(Exchange& x) {
             std::vector<std::string> in_file;
             const json written = runconfig::saved(svc.live_config, file_settings(svc, *file), in_file, skipped);
             try {
-                if (!in_file.empty()) bak = runconfig::save(svc.config_path, written);
+                if (!in_file.empty()) bak = runconfig::save(svc.opt.config_path, written);
             } catch (const std::exception& e) {
                 throw runconfig::ConfigFileError(name + " cannot be written: " + e.what());
             }

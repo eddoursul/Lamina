@@ -82,7 +82,7 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
     Service& svc = x.svc;
     std::optional<std::vector<json>> title;
     try {
-        if (svc.codex_thread_titles) title = responses::thread_title_events(req, svc.model_for(req));
+        if (svc.opt.codex_thread_titles) title = responses::thread_title_events(req, svc.model_for(req));
     } catch (const responses::ResponsesError& e) {
         x.reply(e.status, e.body());
         return;
@@ -138,7 +138,7 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
         }
         // #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt starts as
         // the cached one did; the parser and the response keep the request's own tools
-        json shown = svc.codex_compaction_cache ? responses::prompt_tools(req, tools) : tools;
+        json shown = svc.opt.codex_compaction_cache ? responses::prompt_tools(req, tools) : tools;
         const json& mo = jget(req, "max_output_tokens");
         const int64_t max_out = truthy(mo) ? py_int(mo) : 0;
         try {
@@ -156,7 +156,7 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
             throw responses::ResponsesError(m, "input",
                                             m.find("context") != std::string::npos ? "context_length_exceeded" : "");
         }
-        if (svc.codex_compaction_cache) responses::prompt_made(req, shown);
+        if (svc.opt.codex_compaction_cache) responses::prompt_made(req, shown);
         debug_request("responses", req, messages, tools, p.max_new, p.thinking, p.ids.size());
         const json& include = jget(req, "include");
         bool encrypted = false;

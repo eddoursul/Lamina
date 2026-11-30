@@ -185,13 +185,13 @@ void Exchange::note(const json& values) {
 }
 
 void Exchange::cors() {
-    if (svc.cors_origins.empty() || !starts_with(path, "/v1/")) return;
+    if (svc.opt.cors_origins.empty() || !starts_with(path, "/v1/")) return;
     const std::string origin(rstrip_chars(header("Origin"), "/"));
     std::string allow;
-    if (std::find(svc.cors_origins.begin(), svc.cors_origins.end(), "*") != svc.cors_origins.end()) {
+    if (std::find(svc.opt.cors_origins.begin(), svc.opt.cors_origins.end(), "*") != svc.opt.cors_origins.end()) {
         allow = "*";
-    } else if (!origin.empty() &&
-               std::find(svc.cors_origins.begin(), svc.cors_origins.end(), origin) != svc.cors_origins.end()) {
+    } else if (!origin.empty() && std::find(svc.opt.cors_origins.begin(), svc.opt.cors_origins.end(), origin) !=
+                                      svc.opt.cors_origins.end()) {
         allow = origin;
         res.set_header("Vary", "Origin");
     } else {
@@ -229,7 +229,7 @@ void Exchange::raw(int code, std::string body, const char* type, const char* cac
 }
 
 bool Exchange::authorized() {
-    if (!truthy(svc.api_key) || key_matches(given_key(req), svc.api_key)) return true;
+    if (!truthy(svc.opt.api_key) || key_matches(given_key(req), svc.opt.api_key)) return true;
     reply(401, error_json("missing or wrong API key", "authentication_error"));
     return false;
 }
@@ -239,16 +239,16 @@ bool Exchange::foreign_origin() {
     if (origin.empty()) return false;
     const size_t sep = origin.find("://");
     const std::string rest = sep == std::string::npos ? origin : origin.substr(sep + 3);
-    return rest != header("Host") &&
-           std::find(svc.trusted_origins.begin(), svc.trusted_origins.end(), origin) == svc.trusted_origins.end();
+    return rest != header("Host") && std::find(svc.opt.trusted_origins.begin(), svc.opt.trusted_origins.end(),
+                                               origin) == svc.opt.trusted_origins.end();
 }
 
 bool Exchange::foreign_page() {
     const std::string origin = header("Origin");
-    if (truthy(svc.api_key) || origin.empty()) return false;
-    std::vector<std::string> origins = svc.trusted_origins;
-    origins.insert(origins.end(), svc.cors_origins.begin(), svc.cors_origins.end());
-    if (!origin_allowed(origin, header("Host"), svc.host_names, origins)) {
+    if (truthy(svc.opt.api_key) || origin.empty()) return false;
+    std::vector<std::string> origins = svc.opt.trusted_origins;
+    origins.insert(origins.end(), svc.opt.cors_origins.begin(), svc.opt.cors_origins.end());
+    if (!origin_allowed(origin, header("Host"), svc.opt.host_names, origins)) {
         log_line("refused an API request from the web page " + py_repr_value(json(origin)) +
                  " (no API key; add its "
                  "host to \"allowed_hosts\" or its origin to \"cors_origins\" in the config)");

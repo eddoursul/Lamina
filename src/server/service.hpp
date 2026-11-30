@@ -116,6 +116,31 @@ struct Totals {
     json to_json() const;
 };
 
+/// the service's options, read once from the config at the start (main's configure_service; serve's host names)
+/// before the server takes a request: the same for the service's life
+struct ServiceOptions {
+    bool answer_room = true, reasoning_close_retry = false, literal_markers = true, codex_compaction_cache = false,
+         codex_thread_titles = false;
+    int64_t short_opening_tokens = 0;
+    bool effort_end = false, offline = false;
+    bool tool_call_recovery = false, before_load_strict = false, before_load_ignore_failure = false;
+    std::string reasoning_loop_recovery;   ///< "", "stop" or "recover"
+    int64_t repeat_stop_tokens = 256;
+    std::string model_arch;   ///< the family ("qwen4exp", "qwen35moe", "qwen35"): the model card's sampling
+    std::string shared_path, config_path, config_effort;
+    std::vector<std::string> cors_origins, trusted_origins, allowed_hosts;
+    json api_key = "";              ///< a key ("k1,k2": several) or a list of keys; "" none
+    int64_t requested_slots = 0;    ///< the slots the config asked for (0: what the engine has)
+    std::vector<int> gpu_indices;   ///< every card the engine uses (the Monitor's)
+    int gpu_index = 0;              ///< the first of them
+    std::set<std::string> host_names;
+    double before_load_timeout_s = 120, vram_free_wait_s = 15;
+    int64_t min_free_vram_mib = 0;
+    json before_load;   ///< a command: a string (shell) or a list
+    std::optional<int64_t> max_queue;
+    std::optional<double> queue_timeout_s;
+};
+
 class Service {
 public:
     Service(std::shared_ptr<Engine> engine, const Tokenizer& tok, std::shared_ptr<ChatTemplate> tpl, std::string model,
@@ -123,38 +148,20 @@ public:
             bool fit_max_tokens = true);
     ~Service();
 
-    // ---- configuration (main sets these; the Settings view's keys may change while requests run: apply_setting)
-    bool answer_room = true, reasoning_close_retry = false, literal_markers = true, codex_compaction_cache = false,
-         codex_thread_titles = false;
-    int64_t short_opening_tokens = 0;
-    bool effort_end = false, offline = false;
+    // ---- configuration: the options read once at the start (main's configure_service), the same for the service's
+    // life; the live settings the Settings view changes while requests run (apply_setting)
+    ServiceOptions opt;
     std::atomic<bool> api_monitor{false}, anthropic_think_unasked{true}, fit_max_tokens{true};
-    bool tool_call_recovery = false, before_load_strict = false, before_load_ignore_failure = false;
-    std::string reasoning_loop_recovery;   ///< "", "stop" or "recover"
-    int64_t repeat_stop_tokens = 256;
-    std::string model_arch;   ///< the family ("qwen4exp", "qwen35moe", "qwen35"): the model card's sampling
-    std::string shared_path, config_path, config_effort;
+    std::atomic<double> idle_unload_s{0};
     /// #564: the run's settings as the Settings view shows them: the merged config as it started (started_config),
     /// as this session has it now (live_config: POST /config's changes), the preset under the file, the keys the
     /// command line set; under config_mu
     json live_config = json::object(), started_config = json::object();
     json preset_config = json::object();   ///< the preset the config file's settings went over (empty: none)
     std::set<std::string> command_line_keys;
-    std::vector<std::string> cors_origins, trusted_origins, allowed_hosts;
-    json api_key = "";                              ///< a key ("k1,k2": several) or a list of keys; "" none
-    int64_t requested_slots = 0;                    ///< the slots the config asked for (0: what the engine has)
-    std::vector<int> gpu_indices;                   ///< every card the engine uses (the Monitor's)
     std::mutex config_mu;                           ///< POST /config: one change of the run config at a time
     std::set<std::string> hosted_tools_noted;       ///< /v1/responses' hosted tools said once each
     static constexpr double kUnloadWaitS = 300.0;   ///< POST /unload?wait=1 waits this long for the running turn
-    std::set<std::string> host_names;
-    std::atomic<double> idle_unload_s{0};
-    double before_load_timeout_s = 120, vram_free_wait_s = 15;
-    int64_t min_free_vram_mib = 0;
-    json before_load;   ///< a command: a string (shell) or a list
-    std::optional<int64_t> max_queue;
-    std::optional<double> queue_timeout_s;
-    int gpu_index = 0;
     std::shared_ptr<images::ImageGen> images;
     std::shared_ptr<McpHub> mcp;
     std::shared_ptr<Telemetry> telemetry;

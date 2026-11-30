@@ -130,7 +130,7 @@ json Service::note_unreadable_tool_images(json& messages, Cancel* cancel) {
                 const std::string src = jstr(item, "source");
                 try {
                     if (cancel != nullptr && cancel->is_set()) throw ClientGone();
-                    if (offline && is_url(src))
+                    if (opt.offline && is_url(src))
                         throw std::invalid_argument("offline mode cannot download an image URL");
                     std::string bytes;
                     bool raw = false;
@@ -181,7 +181,7 @@ std::vector<std::shared_ptr<VideoJob>> Service::plan_videos(json& messages, Canc
                 why = "this server was started without the vision encoder (an image projector beside the model, or "
                       "the config's vision section), so it cannot read videos";
             if (why.empty() && tok.blocks) why = "this model's chat template has no place for a video";
-            if (why.empty() && offline && is_url(src))
+            if (why.empty() && opt.offline && is_url(src))
                 why = "offline mode cannot download a video URL; send a data: video or a local file instead";
             if (why.empty()) {
                 try {
@@ -245,7 +245,7 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
     std::vector<EncodedMedium> encoded;
     if (!media.empty()) {
         const bool pictures = std::any_of(media.begin(), media.end(), [](const MediaRef& m) { return !m.video; });
-        if (offline &&
+        if (opt.offline &&
             std::any_of(media.begin(), media.end(), [](const MediaRef& m) { return !m.video && is_url(m.source); }))
             throw RequestError("offline mode cannot download an image URL; send a data: image instead");
         if (vision == nullptr)
@@ -421,7 +421,7 @@ json Service::resolve_prefix(const json& spec, const json& messages, const json&
         const std::string effort = jstr(kwargs, "reasoning_effort");
         const bool off = jget(kwargs, "enable_thinking").is_boolean() && !kwargs["enable_thinking"].get<bool>();
         json kw = json::object();
-        const bool strip_effort = effort_end && (off || !(effort.empty() || effort == "xhigh" || effort == "high"));
+        const bool strip_effort = opt.effort_end && (off || !(effort.empty() || effort == "xhigh" || effort == "high"));
         for (auto it = kwargs.begin(); it != kwargs.end(); ++it)
             if (!strip_effort || (it.key() != "reasoning_effort" && it.key() != "enable_thinking"))
                 kw[it.key()] = it.value();
@@ -662,12 +662,12 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
                                 std::optional<std::string> force_, const Sink& sink_)
     : s(svc), ids(p.ids), thinking(p.thinking), tools(tools_), max_new(p.max_new), sampling(std::move(sampling_)),
       cancel(cancel_), force(std::move(force_)), sink(sink_),
-      parser(p.thinking, tools_, true, svc.tool_call_recovery, svc.tok.blocks.has_value()), detok(svc.tok), tr(trace),
-      waiting(mono_s()), par(svc.engine->batch() > 0), st(par ? own_st : svc.status.cur), rt(par ? own_rate : svc.rate),
-      request_id(random_hex(12)), turn(svc.fifo_, std::defer_lock) {
+      parser(p.thinking, tools_, true, svc.opt.tool_call_recovery, svc.tok.blocks.has_value()), detok(svc.tok),
+      tr(trace), waiting(mono_s()), par(svc.engine->batch() > 0), st(par ? own_st : svc.status.cur),
+      rt(par ? own_rate : svc.rate), request_id(random_hex(12)), turn(svc.fifo_, std::defer_lock) {
     // the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
     // apps; the request's own fields win over all of them (a scored one, /v1/choose, reads the model's own logits)
-    json defaults = model_card_sampling(s.model_arch, thinking);
+    json defaults = model_card_sampling(s.opt.model_arch, thinking);
     const json config_defaults = s.sampling_defaults_now();
     for (auto it = config_defaults.begin(); it != config_defaults.end(); ++it) defaults[it.key()] = it.value();
     const json shared = s.shared();
@@ -680,7 +680,7 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
         sampling = std::move(merged);
     }
     budget = thinking ? s.reasoning_budget(sampling) : std::nullopt;
-    if (thinking && !budget && s.answer_room && max_new && max_new >= kAnswerRoomMinCap) {
+    if (thinking && !budget && s.opt.answer_room && max_new && max_new >= kAnswerRoomMinCap) {
         // max_tokens counts the thinking too: thinking is closed
         // early enough to leave the answer its quarter of the cap
         budget = max_new - answer_reserve(max_new);
@@ -719,7 +719,7 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
         if (!sampling.is_object()) sampling = json::object();
         sampling[LaminaEngine::kLoraKey] = ls;
     }
-    deadline = s.queue_timeout_s ? std::optional<double>(mono_s() + *s.queue_timeout_s) : std::nullopt;
+    deadline = s.opt.queue_timeout_s ? std::optional<double>(mono_s() + *s.opt.queue_timeout_s) : std::nullopt;
     cancel.queue_deadline = deadline;   // with batch slots the engine waits for its turn, and keeps the deadline
     cancel.queue_started = [svc_ = &s, id = request_id] {
         std::lock_guard<std::mutex> lk(svc_->status_mu);
@@ -949,7 +949,7 @@ bool Service::Generation::on_token(int32_t t) {
             opens = true;   // #537: the held </think> was the end: the call opens there
             return false;
         }
-        if (s.literal_markers && marker_names < kMarkerNames && parser.buf() != kThinkEnd &&
+        if (s.opt.literal_markers && marker_names < kMarkerNames && parser.buf() != kThinkEnd &&
             names_stop_marker(s.tok.hy4 ? TagTranslator(*s.tok.hy4).text(s.tok.decode(raw_ids)) : s.tok.decode(raw_ids),
                               parser.state(), s.tok.blocks ? &*s.tok.blocks : nullptr)) {
             --n;   // its text comes in plain tokens
@@ -965,7 +965,7 @@ bool Service::Generation::on_token(int32_t t) {
     thinking_n += parser.state() == ParseState::kReasoning || parser.state() == ParseState::kRcall;
     run_len = t == run_tok ? run_len + 1 : 1;
     run_tok = t;
-    if (s.repeat_stop_tokens && run_len >= s.repeat_stop_tokens) {
+    if (s.opt.repeat_stop_tokens && run_len >= s.opt.repeat_stop_tokens) {
         repeated = true;   // #606: a degenerate output, not an answer: end it here
         return false;
     }
@@ -976,7 +976,7 @@ bool Service::Generation::on_token(int32_t t) {
     s.note(n, evs, st, rt);
     last_print = s.progress_line(last_print, st);
     for (const Event& ev : evs) {
-        if (!s.reasoning_loop_recovery.empty() && ev.kind == EventKind::kReasoning) reasoning_text += ev.text;
+        if (!s.opt.reasoning_loop_recovery.empty() && ev.kind == EventKind::kReasoning) reasoning_text += ev.text;
         if (ev.kind == EventKind::kContent || ev.kind == EventKind::kToolStart || ev.kind == EventKind::kToolCall)
             answered = true;
         if (!sink(SinkKind::kEvent, nullptr, &ev)) {
@@ -997,12 +997,12 @@ bool Service::Generation::on_token(int32_t t) {
         finish = "stop";   // the engine is stopped, as for a stop token
         return false;
     }
-    if (!s.reasoning_loop_recovery.empty() && !recovery_count && parser.state() == ParseState::kReasoning &&
+    if (!s.opt.reasoning_loop_recovery.empty() && !recovery_count && parser.state() == ParseState::kReasoning &&
         n >= next_loop_check && parser.buf().empty() && !parser.has_pending() && !detok.pending()) {
         next_loop_check = n + kLoopCheckEvery;
         repeat_coverage = reasoning_repeat_coverage(reasoning_text);
         if (repeat_coverage >= kLoopCoverage) {
-            if (s.reasoning_loop_recovery == "stop") {
+            if (s.opt.reasoning_loop_recovery == "stop") {
                 looped = true;   // #728: end the reply here, as for a repeated token
                 return false;
             }
@@ -1070,7 +1070,8 @@ void Service::Generation::feed(const std::vector<int32_t>& tokens, bool own) {
         s.note(n, evs, st, rt);
         for (const Event& ev : evs) {
             if (own) {
-                if (!s.reasoning_loop_recovery.empty() && ev.kind == EventKind::kReasoning) reasoning_text += ev.text;
+                if (!s.opt.reasoning_loop_recovery.empty() && ev.kind == EventKind::kReasoning)
+                    reasoning_text += ev.text;
                 if (ev.kind == EventKind::kContent || ev.kind == EventKind::kToolStart ||
                     ev.kind == EventKind::kToolCall)
                     answered = true;
@@ -1191,8 +1192,8 @@ Service::Generation::Next Service::Generation::after_marker() {
 }
 
 Service::Generation::Next Service::Generation::after_close() {
-    if (!(s.reasoning_close_retry && thinking && finish == "stop" && !close_retried && !answered && !wrap && !opens &&
-          parser.state() == ParseState::kReasoning && parser.buf() != kThinkEnd && !(stops && stops->hit) &&
+    if (!(s.opt.reasoning_close_retry && thinking && finish == "stop" && !close_retried && !answered && !wrap &&
+          !opens && parser.state() == ParseState::kReasoning && parser.buf() != kThinkEnd && !(stops && stops->hit) &&
           !cancel.is_set()))
         return Next::kOn;
     // #1053: the model wrote its reasoning and stopped before
