@@ -3,6 +3,7 @@
 // the CPU pool.  Generate mode reads pretokenized ids (--tokens) and prints the tokens it decodes; --serve keeps
 // the model loaded and takes requests on stdin, or on lamina's in-process channels (serve_io.hpp).
 
+#include "decode_round.hpp"
 #include "device_owners.hpp"
 #include "draft_dump.hpp"
 #include "drive.hpp"
@@ -1062,10 +1063,10 @@ int lamina::program::run_paths(int argc, char** argv) {
         serve_print("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
         std::string line;
         int64_t rounds = 0;
-        const int S = o.spec, W = o.max_window();   // the draft layer's windows; with prompt lookup's
+        const int W = o.max_window();   // the widest window: the draft layer's, or prompt lookup's
         // prompt lookup: the text so far, kept across requests (a conversation's next request shares its prefix)
         lamina::spec::SuffixDrafter lookup(o.spec_lookup, 32, o.spec_lookup > 0 ? (size_t) o.max_context + 16 : 16);
-        std::vector<int32_t> ids32, ldrafts((size_t) W, 0);
+        std::vector<int32_t> ids32;
         // The previous request's prompt and its pictures: where a new one leaves it, it gets a checkpoint
         // (prompt_plan.hpp's `fork`).
         std::vector<int64_t> prev_prompt;
@@ -1321,9 +1322,8 @@ int lamina::program::run_paths(int argc, char** argv) {
                 };
             }
             mtp.set_prompt_len(n);
-            std::vector<int32_t> drafts((size_t) W, 0), window((size_t) W), outv((size_t) W);
+            DecodeRound dr(ver, mtp, drive, lookup, rounds, o, rv.adapt_every, use_mtp);   // the feed's windows too
             std::vector<float> dprob((size_t) W, 0.0f);
-            int kept = 0;   // the drafts the last round kept: the next window's
             // ---- the rest of the prompt, [reuse, n - 1): its batched part, the checkpoints on the way
             // (prompt_plan.hpp)
             PromptPlan plan = plan_prompt(
@@ -1553,13 +1553,8 @@ int lamina::program::run_paths(int argc, char** argv) {
                 mtp.set_max_drafts(1);
                 for (int64_t j = from; j < to;) {
                     const int T = (int) std::min<int64_t>(W, to - j);
-                    for (int i = 0; i < T; ++i) window[(size_t) i] = (int32_t) ids[(size_t) (j + i)];
-                    drive.d.layers = 0;
-                    drive.d.experts = 0;
-                    drive.d.failed = false;
-                    drive.adapt_next = drive.flush_next = false;
-                    drive_window(&drive, T, true);
-                    if (!ver.run(T, window.data(), j, &drive_pool_multi, &drive, outv.data(), err) || drive.d.failed) {
+                    for (int i = 0; i < T; ++i) dr.window[(size_t) i] = (int32_t) ids[(size_t) (j + i)];
+                    if (dr.run_window(T, j, true, err) != DecodeRound::Fail::None) {
                         if (drive.d.failed && drive.d.fail) err = drive.d.fail;
                         return false;
                     }
@@ -1568,8 +1563,8 @@ int lamina::program::run_paths(int argc, char** argv) {
                         return true;
                     }
                     if (!ver.commit(T, err, false)) return false;   // beside the draft
-                    for (int i = 0; i < T; ++i) outv[(size_t) i] = (int32_t) ids[(size_t) (j + i + 1)];
-                    if ((use_mtp && !mtp.draft(T, outv.data(), j, T - 1, drafts.data(), err, dprob.data(),
+                    for (int i = 0; i < T; ++i) dr.outv[(size_t) i] = (int32_t) ids[(size_t) (j + i + 1)];
+                    if ((use_mtp && !mtp.draft(T, dr.outv.data(), j, T - 1, dr.drafts.data(), err, dprob.data(),
                                                (float) o.spec_min_p)) ||
                         !ver.wait_commit(err))
                         return false;
@@ -1623,10 +1618,6 @@ int lamina::program::run_paths(int argc, char** argv) {
             const double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
             // the verify windows: the first holds the prompt's tokens from merge_from on (its last alone when the last
             // feed window was full, or none ran)
-            int64_t p = merge_from;
-            int32_t x = (int32_t) ids[(size_t) merge_from];
-            bool first_window = true;
-            int64_t produced_n = 0;
             const char* finish = poison_at >= 0 ? "nonfinite" : "length";
             const Clock::time_point d0 = Clock::now();
             int64_t draft_offered = 0, draft_accepted = 0;
@@ -1635,164 +1626,107 @@ int lamina::program::run_paths(int argc, char** argv) {
             std::vector<int32_t> consumed;   // what the state has read, for the penalties
             if (hist_n > 0)
                 for (int64_t i = 0; i < merge_from; ++i) consumed.push_back((int32_t) ids[(size_t) i]);
-            int lk = 0;   // the next window's drafts from the lookup (0: the draft layer's)
             if (o.spec_lookup > 0) {
                 ids32.resize((size_t) n);
                 for (int64_t i = 0; i < n; ++i) ids32[(size_t) i] = (int32_t) ids[(size_t) i];
                 lookup.assign(ids32.data(), ids32.size());
             }
-            mtp.on_draft = [&](int j, int32_t tok, bool keeps) {   // the drafts the next window will verify
-                if (lk == 0 && keeps) ver.ple_ahead(j + 1, tok);
-            };
+            // the client's next turn continues from the committed cells: the windows stop at max_new and at a drafted
+            // end-of-turn token, and at the context's end the decode does
+            dr.begin(merge_from, (int32_t) ids[(size_t) merge_from], max_new,
+                     {.first_T = (int) (n - merge_from),
+                      .first = ids.data() + merge_from,
+                      .cut = true,
+                      .nonfinite = true,
+                      .dprob = dprob.data(),
+                      .min_p = (float) req_spec_min_p});
             ver.set_logits_wanted(!req_score.empty() || ddump.on());   // score=: a split head's first row whole
             std::vector<float> dd_logits(ddump.on() ? (size_t) W * (size_t) n_vocab : 0);
-            while (poison_at < 0 && produced_n < max_new) {
+            dr.before_run = [&](int T, std::string& e) {
+                // the elastic K/V: the window's cells and the drafter's beyond them
+                if (kvg.on && dr.p + T + 64 > kvg.cells && !kvg.ensure(dr.p + T + 64)) {
+                    e = "the K/V cannot grow: no VRAM is left";
+                    return false;
+                }
+                if (hist_n > 0) {
+                    // row t counts what plain decode would have: the state's tokens, then window[0..t]
+                    lamina::kernels::penalty_rows(consumed.data(), (int64_t) consumed.size(), dr.window.data(), T,
+                                                  hist_n, hist_stage.data());
+                    cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
+                               cudaMemcpyHostToDevice);
+                }
+                tr("window", dr.p, T);
+                return true;
+            };
+            dr.after_run = [&](int, std::string& e) {
+                // score=: the first window's row is the distribution right after the prompt; the candidates'
+                // log-probabilities go out as one `LP id:logprob ...` line before the first `T` (an `LP` alone when
+                // the row cannot be read: the request fails, the engine goes on)
+                if (dr.first_window && !req_score.empty()) {
+                    std::vector<float> lp(req_score.size());
+                    serve_print("LP");
+                    if (ver.candidate_logprobs(req_score.data(), (int) req_score.size(), lp.data(), e))
+                        for (size_t i = 0; i < req_score.size(); ++i)
+                            serve_print(" %d:%.6g", (int) req_score[i], lp[i]);
+                    else std::fprintf(stderr, "lamina serve: score=: %s\n", e.c_str());
+                    serve_print("\n");
+                    ver.set_logits_wanted(false);
+                }
+                return true;
+            };
+            dr.on_commit = [&](int T, int a) {
+                if (track) pcache.set(dr.p, dr.window.data(), a + 1);   // the committed cells p .. p + a
+                if (hist_n > 0) consumed.insert(consumed.end(), dr.window.begin(), dr.window.begin() + a + 1);
+                if (!dr.first_window) {
+                    draft_offered += T - 1;
+                    draft_accepted += a;
+                }
+            };
+            dr.on_token = [](int, int32_t t) { serve_print("T %d\n", (int) t); };
+            dr.after_drafts = [&](int T, int a, bool eos, std::string& e) {
+                if (!ddump.on()) return true;
+                // the window's committed positions: rows, logits, and the drafts made after them
+                if (!ver.copy_logits(a + 1, dd_logits.data(), e)) return false;
+                ddump.put_rows(ver.final_R_all(), a + 1, g.hc * g.n_embd);
+                for (int i = 0; i <= a; ++i)
+                    ddump.put_meta((int32_t) (dr.p + i), dr.window[(size_t) i], dr.outv[(size_t) i],
+                                   dd_logits.data() + (size_t) i * (size_t) n_vocab, n_vocab);
+                const bool none = eos || dr.produced >= max_new;
+                const float* ch = mtp.chances();
+                const int32_t d3[3] = {none ? -1 : dr.drafts[0], none || W < 3 ? -1 : dr.drafts[1],
+                                       none || W < 4 ? -1 : dr.drafts[2]};
+                const float p3[3] = {none ? 0.0f : dprob[0], none || W < 3 ? 0.0f : dprob[1],
+                                     none || W < 4 ? 0.0f : dprob[2]};
+                const float c3[3] = {none ? 0.0f : ch[0], none || W < 3 ? 0.0f : ch[1], none || W < 4 ? 0.0f : ch[2]};
+                ddump.put_round((int32_t) dr.p, T, a, d3, p3, c3, none ? 0 : dr.kept);
+                return true;
+            };
+            while (poison_at < 0 && dr.produced < max_new) {
                 if (in.stop.load()) {
                     finish = "cancel";
                     break;
                 }   // the client went away
-                int T = 1 + kept;
-                if (lk > 0) T = 1 + lk;
-                if (first_window) T = (int) (n - merge_from);   // the prompt's last tokens (1: its last alone)
-                const std::vector<int32_t>& dr = lk > 0 ? ldrafts : drafts;
-                // Never verify past what this request emits: the committed cells then hold exactly the tokens the
-                // client saw, so its next turn continues from them.  So the window stops at the output limit and
-                // at a drafted end-of-turn token.
-                if (!first_window) {
-                    T = (int) std::min<int64_t>(T, max_new - produced_n);
-                    for (int i = 1; i < T; ++i)
-                        if (std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) dr[(size_t) i - 1]) !=
-                            o.eos_ids.end()) {
-                            T = i + 1;
-                            break;
-                        }
-                }
-                if (p + T > o.max_context) break;
-                // the elastic K/V: the window's cells and the drafter's beyond them
-                if (kvg.on && p + T + 64 > kvg.cells && !kvg.ensure(p + T + 64)) {
-                    drive.join_adapt();
-                    report("the K/V cannot grow: no VRAM is left");
+                const DecodeRound::Step s = dr.step(err);
+                if (s == DecodeRound::Step::Go) continue;
+                if (s == DecodeRound::Step::Failed) {
+                    using Fail = DecodeRound::Fail;
+                    if (dr.fail == Fail::Adapt) report("an adaptive refill failed");
+                    else if ((dr.fail == Fail::Run || dr.fail == Fail::Pool) && drive.d.failed && drive.d.fail)
+                        report(drive.d.fail);
+                    else report(err);
                     return 1;
                 }
-                window[0] = x;
-                for (int i = 1; i < T; ++i)
-                    window[(size_t) i] = first_window ? (int32_t) ids[(size_t) (merge_from + i)] : dr[(size_t) i - 1];
-                if (hist_n > 0) {
-                    // row t counts what plain decode would have: the state's tokens, then window[0..t]
-                    lamina::kernels::penalty_rows(consumed.data(), (int64_t) consumed.size(), window.data(), T, hist_n,
-                                                  hist_stage.data());
-                    cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
-                               cudaMemcpyHostToDevice);
-                }
-                drive.d.layers = 0;
-                drive.d.experts = 0;
-                drive.d.failed = false;
-                drive.pos = p;
-                drive_window(&drive, T);
-                tr("window", p, T);
-                drive.adapt_next = !drive.d.usage.empty() && ((rounds + 1) % rv.adapt_every) == 0;
-                drive.flush_next = !drive.d.usage.empty() && ((rounds + 2) % rv.adapt_every) == 0;
-                if (!ver.run(T, window.data(), p, &drive_pool_multi, &drive, outv.data(), err) || drive.d.failed) {
-                    drive.join_adapt();
-                    report(drive.d.failed && drive.d.fail ? drive.d.fail : err);
-                    return 1;
-                }
-                if (const int r = ver.nonfinite(T); r >= 0) {
-                    drive.join_adapt();
-                    poison_at = p + r;
+                if (s == DecodeRound::Step::Nonfinite) {
+                    poison_at = dr.nonfinite_at;
                     finish = "nonfinite";
-                    break;
-                }
-                // score=: the first window's row is the distribution right after the prompt; the candidates'
-                // log-probabilities go out as one `LP id:logprob ...` line before the first `T` (an `LP` alone when
-                // the row cannot be read: the request fails, the engine goes on)
-                if (first_window && !req_score.empty()) {
-                    std::vector<float> lp(req_score.size());
-                    serve_print("LP");
-                    if (ver.candidate_logprobs(req_score.data(), (int) req_score.size(), lp.data(), err))
-                        for (size_t i = 0; i < req_score.size(); ++i)
-                            serve_print(" %d:%.6g", (int) req_score[i], lp[i]);
-                    else std::fprintf(stderr, "lamina serve: score=: %s\n", err.c_str());
-                    serve_print("\n");
-                    ver.set_logits_wanted(false);
-                }
-                const bool fw = first_window;
-                int a = fw ? T - 1 : 0;   // the first window's prompt tokens are all committed
-                while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
-                if (!ver.commit(a + 1, err, false)) {   // beside the draft
-                    drive.join_adapt();
-                    report(err);
-                    return 1;
-                }
-                if (track) pcache.set(p, window.data(), a + 1);   // the committed cells p .. p + a
-                if (hist_n > 0) consumed.insert(consumed.end(), window.begin(), window.begin() + a + 1);
-                if (!fw) {
-                    draft_offered += T - 1;
-                    draft_accepted += a;
-                }
-                ver.ple_ahead(0, outv[(size_t) a]);
-                first_window = false;
-                bool eos = false;
-                for (int i = fw ? a : 0; i <= a && produced_n < max_new && !eos; ++i) {
-                    serve_print("T %d\n", (int) outv[(size_t) i]);
-                    if (o.spec_lookup > 0) lookup.append(outv[(size_t) i]);
-                    ++produced_n;
-                    eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
-                }
-                ++rounds;
-                // the next window's drafts: the lookup's when they are more than the draft layer's chain allows (the
-                // chain stops at its first draft then)
-                lk = 0;
-                if (o.spec_lookup > 0 && !eos && produced_n < max_new) {
-                    lk = lookup.propose(W - 1, ldrafts.data());
-                    if (lk < S) lk = 0;
-                    for (int j = 0; j < lk; ++j) ver.ple_ahead(j + 1, ldrafts[(size_t) j]);
-                }
-                mtp.set_max_drafts(lk > 0 ? 1 : S - 1);
-                if (fw)   // the draft layer catches up on the prompt tokens: each position's next token is the prompt's
-                    for (int i = 0; i < T - 1; ++i) outv[(size_t) i] = (int32_t) ids[(size_t) (merge_from + i + 1)];
-                const bool drafted = (eos || produced_n >= max_new || !use_mtp ||   // (no layer: kept stays 0)
-                                      mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
-                                                (float) req_spec_min_p, nullptr, &kept)) &&
-                                     ver.wait_commit(err);
-                if (!drive.join_adapt()) {
-                    report("an adaptive refill failed");
-                    return 1;
-                }
-                if (!drafted) {
-                    report(err);
-                    return 1;
-                }
-                if (ddump.on()) {   // the window's committed positions: rows, logits, and the drafts made after them
-                    if (!ver.copy_logits(a + 1, dd_logits.data(), err)) {
-                        report(err);
-                        return 1;
-                    }
-                    ddump.put_rows(ver.final_R_all(), a + 1, g.hc * g.n_embd);
-                    for (int i = 0; i <= a; ++i)
-                        ddump.put_meta((int32_t) (p + i), window[(size_t) i], outv[(size_t) i],
-                                       dd_logits.data() + (size_t) i * (size_t) n_vocab, n_vocab);
-                    const bool none = eos || produced_n >= max_new;
-                    const float* ch = mtp.chances();
-                    const int32_t d3[3] = {none ? -1 : drafts[0], none || W < 3 ? -1 : drafts[1],
-                                           none || W < 4 ? -1 : drafts[2]};
-                    const float p3[3] = {none ? 0.0f : dprob[0], none || W < 3 ? 0.0f : dprob[1],
-                                         none || W < 4 ? 0.0f : dprob[2]};
-                    const float c3[3] = {none ? 0.0f : ch[0], none || W < 3 ? 0.0f : ch[1],
-                                         none || W < 4 ? 0.0f : ch[2]};
-                    ddump.put_round((int32_t) p, T, a, d3, p3, c3, none ? 0 : kept);
-                }
-                if (eos) {
+                } else if (s == DecodeRound::Step::Eos) {
                     finish = "stop";
-                    break;
                 }
-                x = outv[(size_t) a];
-                p += a + 1;
+                break;   // (or the context's end)
             }
             // max_new reached where the client stopped too: "cancel", as finish_of has it on the other paths (a
             // stop is looked at a window's start)
             if (std::strcmp(finish, "length") == 0 && in.stop.load()) finish = "cancel";
-            mtp.on_draft = nullptr;
             ver.set_logits_wanted(false);
             if (ddump.on()) {
                 prefill.on_final = nullptr;
@@ -1847,11 +1781,12 @@ int lamina::program::run_paths(int argc, char** argv) {
             print_cache();
             // DONE <generated> <prompt> <prompt ms> <decode ms> <finish> <drafts accepted> <drafts offered> <reused>
             // <expert-cache hits> <lookups>
-            serve_print("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld\n", (long long) produced_n, (long long) n,
-                        prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
-                        (long long) reuse, (long long) (hits1 - hits0), (long long) (look1 - look0));
+            serve_print("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld\n", (long long) dr.produced,
+                        (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted,
+                        (long long) draft_offered, (long long) reuse, (long long) (hits1 - hits0),
+                        (long long) (look1 - look0));
             clocks.release_after(o.clocks_hold);
-            lamina::program::print_request_line((size_t) n, (size_t) reuse, prompt_ms, (long long) produced_n,
+            lamina::program::print_request_line((size_t) n, (size_t) reuse, prompt_ms, (long long) dr.produced,
                                                 decode_ms, finish, "");
             if (pcache.enabled()) std::fprintf(stderr, "lamina serve: prompt cache: %s\n", pcache.summary().c_str());
             pcache.spare();   // (the next run's checkpoint buffers, pinned, after the answer)
@@ -2062,16 +1997,8 @@ int lamina::program::run_paths(int argc, char** argv) {
         const int64_t pcie0 = drive.d.pcie_experts;
         if (rv.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         if (rv.prefill_chunk > 0 && n_prompt > 1) add_prompt_usage(drive.d.usage, prefill.routed(), g.n_expert);
-        int64_t p = pos_start;   // the last prompt token is the first verify window
-        int32_t x = (int32_t) tok;
         const int W = o.max_window();
-        std::vector<int32_t> drafts((size_t) W, 0);
-        int kept = 0;   // the drafts the last round kept: the next window's
         std::vector<int64_t> window_hist((size_t) W + 1, 0);
-        // the first window is the last prompt token alone (it produces the first generated token and the MTP's
-        // first cell)
-        bool first_window = true;
-        std::vector<int32_t> window((size_t) W), outv((size_t) W);
         std::vector<uint8_t> fdiff((size_t) W, 0);
         std::FILE* hashes = o.window_hashes.empty() ? nullptr : std::fopen(o.window_hashes.c_str(), "w");
         if (!o.window_hashes.empty() && hashes == nullptr) {
@@ -2107,134 +2034,80 @@ int lamina::program::run_paths(int argc, char** argv) {
                                            o.spec_lookup > 0 ? (size_t) (n_prompt + max_new) + 16 : 16);
         if (o.spec_lookup > 0)
             for (int64_t t : o.tokens) lookup.append((int32_t) t);
-        std::vector<int32_t> ldrafts((size_t) W, 0);
-        int lk = 0;   // the next window's drafts from the lookup (0: the draft layer's)
+        DecodeRound dr(ver, mtp, drive, lookup, rounds, o, rv.adapt_every, use_mtp);
         int64_t lookup_rounds = 0, lookup_drafts = 0, lookup_ok = 0;
         const double pool_ms0 = drive.cpu_ms;
         const int64_t misses0 = drive.d.multi_misses, entries0 = drive.d.multi_entries;
         const uint32_t sleeps0 = pool.sleeps();
         if (o.stats) drive.d.routed.assign((size_t) (g.n_layers * g.n_expert), 0);
-        if (use_mtp)
-            mtp.on_draft = [&](int j, int32_t tok, bool keeps) {   // the drafts the next window will verify
-                if (lk == 0 && keeps) ver.ple_ahead(j + 1, tok);
-            };
-        while ((int64_t) produced.size() < max_new) {
-            const Clock::time_point t0 = Clock::now();
-            int T = use_mtp ? 1 + kept : o.spec;   // (without a draft layer: windows of zeros, a measurement arm)
-            if (lk > 0) T = 1 + lk;
-            if (first_window) T = 1;
-            T = (int) std::min<int64_t>(T, o.max_context - p);   // near the context's end, the rows that fit
+        // the first window is the last prompt token alone (it produces the first generated token and the MTP's first
+        // cell); without a draft layer the windows are --spec wide, their drafts zeros (a measurement arm); at the
+        // context's end the rows that fit
+        dr.begin(pos_start, (int32_t) tok, max_new,
+                 {.bare_T = o.spec, .clamp = true, .eos = o.stop_eos, .min_p = (float) o.spec_min_p});
+        dr.before_run = [&](int T, std::string&) {
             ++window_hist[(size_t) T];
-            window[0] = x;
-            for (int i = 1; i < T; ++i) {
-                window[(size_t) i] = lk > 0 ? ldrafts[(size_t) i - 1] : use_mtp ? drafts[(size_t) i - 1] : 0;
-            }
-            drive.d.layers = 0;
-            drive.d.experts = 0;
-            drive.d.failed = false;
-            drive.pos = p;
-            drive_window(&drive, T);
-            drive.adapt_next = !drive.d.usage.empty() && ((rounds + 1) % rv.adapt_every) == 0;
-            drive.flush_next = !drive.d.usage.empty() && ((rounds + 2) % rv.adapt_every) == 0;
-            if (!ver.run(T, window.data(), p, &drive_pool_multi, &drive, outv.data(), err)) {
-                drive.join_adapt();
-                std::fprintf(stderr, "lamina: %s\n", err.c_str());
-                return 1;
-            }
-            if (drive.d.failed) {
-                drive.join_adapt();
-                std::fprintf(stderr, "lamina: the expert pool failed at layer %lld expert %lld: %s\n",
-                             (long long) drive.d.fail_layer, (long long) drive.d.fail_expert,
-                             drive.d.fail ? drive.d.fail : "(no message)");
-                return 1;
-            }
-            if (wlog != nullptr && !ver.copy_logits(T, wl.data(), err)) {
-                drive.join_adapt();
-                std::fprintf(stderr, "lamina: %s\n", err.c_str());
-                return 1;
-            }
+            return true;
+        };
+        dr.after_run = [&](int T, std::string& e) {
+            if (wlog != nullptr && !ver.copy_logits(T, wl.data(), e)) return false;
             if (hashes != nullptr) {   // FNV-1a over the window's final residual rows
                 const size_t n_floats = (size_t) T * (size_t) (g.hc * g.n_embd);
                 uint64_t h = 1469598103934665603ull;
                 const auto* bytes = (const uint8_t*) ver.final_R_host();
                 for (size_t i = 0; i < n_floats * sizeof(float); ++i) h = (h ^ bytes[i]) * 1099511628211ull;
-                std::fprintf(hashes, "%lld %lld %d %016llx", (long long) rounds, (long long) p, T,
+                std::fprintf(hashes, "%lld %lld %d %016llx", (long long) rounds, (long long) dr.p, T,
                              (unsigned long long) h);
-                for (int i = 0; i < T; ++i) std::fprintf(hashes, " %d", (int) outv[(size_t) i]);
+                for (int i = 0; i < T; ++i) std::fprintf(hashes, " %d", (int) dr.outv[(size_t) i]);
                 std::fprintf(hashes, "\n");
             }
             if (!follow.empty()) {   // the continuation stands in for the argmax
                 const size_t k0 = produced.size();
                 for (int i = 0; i < T && k0 + (size_t) i < follow.size(); ++i) {
-                    fdiff[(size_t) i] = outv[(size_t) i] != (int32_t) follow[k0 + (size_t) i];
-                    outv[(size_t) i] = (int32_t) follow[k0 + (size_t) i];
+                    fdiff[(size_t) i] = dr.outv[(size_t) i] != (int32_t) follow[k0 + (size_t) i];
+                    dr.outv[(size_t) i] = (int32_t) follow[k0 + (size_t) i];
                 }
             }
-            int a = 0;
-            while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
-            if (lk > 0) {
+            return true;
+        };
+        dr.on_accept = [&](int, int a) {
+            if (dr.lk > 0) {
                 ++lookup_rounds;
-                lookup_drafts += lk;
+                lookup_drafts += dr.lk;
                 lookup_ok += a;
             }
-            if (first_window) {
-                first_window = false;
-                ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
-            }
-            if (!ver.commit(a + 1, err, false)) {   // beside the draft
-                drive.join_adapt();
-                std::fprintf(stderr, "lamina: %s\n", err.c_str());
-                return 1;
-            }
-            ver.ple_ahead(0, outv[(size_t) a]);
-            ++rounds;
+            if (dr.first_window) ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+        };
+        dr.on_commit = [&](int T, int a) {
             drafts_total += T - 1;
             drafts_ok += a;
             ++accepted_hist[(size_t) a];
-            bool eos = false;
-            for (int i = 0; i <= a && (int64_t) produced.size() < max_new && !eos; ++i) {
-                if (wlog != nullptr)
-                    write_logits((int64_t) produced.size(), outv[(size_t) i],
-                                 wl.data() + (size_t) i * (size_t) n_vocab);
-                produced.push_back(outv[(size_t) i]);
-                if (o.spec_lookup > 0) lookup.append(outv[(size_t) i]);
-                eos = o.stop_eos &&
-                      std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
-                if (!follow.empty()) {
-                    follow_differ += fdiff[(size_t) i];
-                    ++follow_emitted;
-                }
+        };
+        dr.on_token = [&](int i, int32_t t) {
+            if (wlog != nullptr) write_logits((int64_t) produced.size(), t, wl.data() + (size_t) i * (size_t) n_vocab);
+            produced.push_back(t);
+            if (!follow.empty()) {
+                follow_differ += fdiff[(size_t) i];
+                ++follow_emitted;
             }
-            // the next window's drafts: the lookup's when they are more than the draft layer's chain allows (the
-            // chain stops at its first draft then); none after an end of turn, whose window ends as the others do
-            lk = 0;
-            if (o.spec_lookup > 0 && !eos && (int64_t) produced.size() < max_new) {
-                lk = lookup.propose(W - 1, ldrafts.data());
-                if (lk < o.spec) lk = 0;
-                for (int j = 0; j < lk; ++j) ver.ple_ahead(j + 1, ldrafts[(size_t) j]);
-            }
-            mtp.set_max_drafts(lk > 0 ? 1 : o.spec - 1);
-            const bool drafted =
-                (eos || (int64_t) produced.size() >= max_new || !use_mtp ||
-                 mtp.draft(T, outv.data(), p, a, drafts.data(), err, nullptr, (float) o.spec_min_p, nullptr, &kept)) &&
-                ver.wait_commit(err);
-            if (!drive.join_adapt()) {
-                std::fprintf(stderr, "lamina: %s\n", adapt_err.c_str());
+        };
+        while ((int64_t) produced.size() < max_new) {
+            const Clock::time_point t0 = Clock::now();
+            const DecodeRound::Step s = dr.step(err);
+            if (s == DecodeRound::Step::Failed) {
+                if (dr.fail == DecodeRound::Fail::Pool)
+                    std::fprintf(stderr, "lamina: the expert pool failed at layer %lld expert %lld: %s\n",
+                                 (long long) drive.d.fail_layer, (long long) drive.d.fail_expert,
+                                 drive.d.fail ? drive.d.fail : "(no message)");
+                else
+                    std::fprintf(stderr, "lamina: %s\n",
+                                 (dr.fail == DecodeRound::Fail::Adapt ? adapt_err : err).c_str());
                 return 1;
             }
-            if (!drafted) {
-                std::fprintf(stderr, "lamina: %s\n", err.c_str());
-                return 1;
-            }
-            if (eos) {
-                total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-                break;
-            }
-            x = outv[(size_t) a];
-            p += a + 1;
             total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            if (s != DecodeRound::Step::Go) break;   // (an end of turn)
             if (rounds % 64 == 0)
-                std::fprintf(stderr, "lamina: position %lld, %lld tokens, %lld rounds\n", (long long) p,
+                std::fprintf(stderr, "lamina: position %lld, %lld tokens, %lld rounds\n", (long long) dr.p,
                              (long long) produced.size(), (long long) rounds);
         }
         if (hashes != nullptr) std::fclose(hashes);
