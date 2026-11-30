@@ -2003,6 +2003,127 @@ struct Engine : CardState {
         m = &model;
         kv_q8 = q8;
         reserve = reserve_bytes;
+        read_switches();
+        // (by the card: a chunk's NVFP4 experts on the FP16 tensor cores where the current one has no FP4 ones, but
+        // with LAMINA_INK_TC=0; the projections' interleaved copy from 3 rows, on an RTX 50 from 8)
+        const char* const tc_set = std::getenv("LAMINA_INK_TC");
+        const bool tc_off = tc_set != nullptr && std::atoi(tc_set) == 0;
+        auto tc_here = [tc_off] { return !tc_off && MMQ::built() && !MMQ::native_fp4(40); };
+        const int il_set = il_proj_min;
+        auto il_min = [il_set](int arch) { return il_set > 0 ? il_set : arch >= 10 ? 8 : 3; };
+        tc_on = tc_here();
+        if (const char* r = std::getenv("LAMINA_INK_TC_MIN")) tc_min = std::max(0, std::atoi(r));
+        if (const char* r = std::getenv("LAMINA_INK_TC_SEGS")) tc_segs = std::max(0, std::atoi(r));
+        if (prof || nan_probe || xrow_on) use_graphs = false;
+        if (nan_probe) nan_at = dzero<long long>(1);
+        const Geometry& g = m->g;
+        const size_t N = (size_t) g.n_embd;
+        st = stream_new();
+        CK(cudaGetDevice(&main_dev));
+        cell_bytes = (size_t) g.cell_bytes(kv_q8);
+        make_rows(D, kMaxT, false);
+        logits_h = hzero<float>((size_t) g.n_vocab);
+        il_buf = dzero<uint8_t>(K::native_q8_1_il_bytes(kIlIn, kMaxT));   // (the drafter's start
+                                                                          // multiplies through the head)
+        for (void*& b : il_att) b = dzero<uint8_t>(K::native_q8_1_il_bytes((int) g.n_embd, kMaxT));
+        il_proj_min = il_min(main_arch());
+        if (const char* r = std::getenv("LAMINA_INK_STAGES")) {
+            stages_on = std::atoi(r) != 0;
+            stages_apart = std::atoi(r) == 2;
+        }
+        stage_log = env_on("LAMINA_INK_STAGE_LOG");
+        if (const char* r = std::getenv("LAMINA_INK_CHAIN")) chain_cross = std::atoi(r) != 0;
+        if (const char* r = std::getenv("LAMINA_INK_GROUP")) group_rows = std::max(0, std::atoi(r));
+        if (const char* r = std::getenv("LAMINA_INK_TC_PROD")) tc_prod = std::atoi(r) != 0;
+        if (const char* r = std::getenv("LAMINA_INK_GATE_FUSE")) gate_fuse = std::max(0, std::atoi(r));
+        ev_q[0] = event_new();
+        for (cudaEvent_t& ev : lag_ev[0]) ev = event_new();
+        if (m->sat_dev >= 0) make_sat(tc_here, il_min);
+        if (!main_clocks.empty() && main_clocks != "0") {
+            // The first card's own lock, held through every request: a card that works a part of the time (a split's,
+            // or beside the CPU's experts) is left by the driver at one clock or another.
+            std::string why;
+            main_locked = clocks.add(main_dev, main_clocks, why);
+            if (!main_locked)
+                std::fprintf(stderr, "lamina: --main-gpu-clocks %s: %s: GPU %d keeps the driver's clocks\n",
+                             main_clocks.c_str(), why.c_str(), main_dev);
+        }
+        if (sat) {
+            sat->pack_main = dzero<float>((size_t) ik::kCarry * kMaxT * N);
+            sat->pin = hzero<float>((size_t) ik::kCarry * kMaxT * N);
+            use_card(true);   // (a rows' start-up work goes to the current card's stream)
+            make_rows(sat->D, kMaxT, false);
+            use_card(false);
+        }
+        if (sp != nullptr) spark_init();
+        if (const char* f = std::getenv("LAMINA_INK_ROUTE")) {
+            route_f = std::fopen(f, "wb");
+            if (route_f != nullptr) {
+                const int32_t head[3] = {(int32_t) g.n_layers, (int32_t) g.n_expert, (int32_t) g.top_k};
+                std::fwrite("INKR", 1, 4, route_f);
+                std::fwrite(head, 4, 3, route_f);
+                for (const Layer& L : m->layers) {
+                    const int64_t b = (int64_t) L.stride;
+                    std::fwrite(&b, 8, 1, route_f);
+                }
+            }
+        }
+        if (m->in_ram) make_ram_experts();
+        if (prefill > 0) make_chunks(max_ctx);
+        make_visits();
+        if (cache_on) make_cache_bufs();
+        const int64_t fits = size_context(max_ctx, grow_cells);
+        make_lots();
+        if (!cards.empty()) make_card_bufs();
+        mapped = grow ? 0 : ctx;
+        if (!ensure(std::min<int64_t>(ctx, kGrow))) {
+            std::fprintf(stderr, "lamina: no VRAM for the first cells\n");
+            throw Fatal{1};
+        }
+        if (m->in_ram) {
+            if (env_on("LAMINA_INK_POOLBENCH")) pool_bench();
+            place();
+            std::fprintf(stderr,
+                         "lamina: %lld of the %zu experts on the GPU (%.2f GiB), the others the CPU's (%d threads); "
+                         "they give way to the cells as the context grows%s\n",
+                         (long long) n_held, m->ranked.size(), (double) slot_bytes() / (double) (1ull << 30),
+                         pool->workers() + 1,
+                         m->n_fixed > 0
+                             ? (", down to the " + std::to_string(m->n_fixed) + " that RAM has no room for").c_str()
+                             : "");
+        }
+        const uint64_t per_all = (uint64_t) g.n_full_visits() * 2 * cell_bytes;
+        std::string with;
+        for (const Card& c : cards)
+            with += ", " + std::to_string(c.cap) + (sat && (c.dev == main_dev || c.dev == sat->dev) ? " more" : "") +
+                    " on GPU " + std::to_string(c.dev) + " (" + c.name + ")";
+        std::fprintf(
+            stderr,
+            "lamina: a context of %lld tokens (%s cells: %.1f KiB a token over %lld full-attention "
+            "applications, %.0f MiB of window cells), %s%s%s; prompts %d rows a chunk%s\n",
+            (long long) ctx, kv_q8 ? "q8_0" : "FP16", (double) per_all / 1024.0, (long long) g.n_full_visits(),
+            (double) ring_bytes / kMiB, grow ? "mapped as it grows" : "allocated whole",
+            cards.empty()
+                ? ""
+                : (": " + std::to_string(fits) + (sat ? " on the two cards with the layers" : " on this GPU")).c_str(),
+            with.c_str(), prefill > 0 ? prefill : kMaxT,
+            sat && P2.cap > 0
+                ? (std::string(", the two cards at once") +
+                   (elastic() ? ", " + std::to_string(std::min(prefill_max, kStageRows)) + " for " +
+                                    std::to_string(8 * std::min(prefill_max, kStageRows)) + " tokens or more"
+                              : ""))
+                      .c_str()
+            : !elastic() ? ""
+            : m->in_ram
+                ? (", " + std::to_string(prefill_max) + " for a long part, in the VRAM of the experts used least")
+                      .c_str()
+                : (", " + std::to_string(prefill_max) + " while this GPU's free VRAM holds their buffers").c_str());
+    }
+
+    /// The environment's switches (LAMINA_INK_*): the profiles, the probes, a prompt's rows through
+    /// the decode's forwards, the products' and the interleaved rows' choices, the lots' images, the copies' mode, the
+    /// lookahead
+    void read_switches() {
         prof_level = std::getenv("LAMINA_INK_PROF") ? std::max(0, std::atoi(std::getenv("LAMINA_INK_PROF"))) : 0;
         if (prof_level == 2 && m->sat_dev >= 0) {   // (its events are one card's)
             std::fprintf(stderr, "lamina: LAMINA_INK_PROF=2 times one card's launches: with a layer split, 1\n");
@@ -2035,264 +2156,222 @@ struct Engine : CardState {
         }
         if (const char* r = std::getenv("LAMINA_INK_ILP")) il_proj_min = std::max(2, std::atoi(r));
         if (const char* r = std::getenv("LAMINA_INK_AHEAD")) ahead_on = std::atoi(r) != 0;
-        // (by the card: a chunk's NVFP4 experts on the FP16 tensor cores where the current one has no FP4 ones, but
-        // with LAMINA_INK_TC=0; the projections' interleaved copy from 3 rows, on an RTX 50 from 8)
-        const char* const tc_set = std::getenv("LAMINA_INK_TC");
-        const bool tc_off = tc_set != nullptr && std::atoi(tc_set) == 0;
-        auto tc_here = [tc_off] { return !tc_off && MMQ::built() && !MMQ::native_fp4(40); };
-        const int il_set = il_proj_min;
-        auto il_min = [il_set](int arch) { return il_set > 0 ? il_set : arch >= 10 ? 8 : 3; };
-        tc_on = tc_here();
-        if (const char* r = std::getenv("LAMINA_INK_TC_MIN")) tc_min = std::max(0, std::atoi(r));
-        if (const char* r = std::getenv("LAMINA_INK_TC_SEGS")) tc_segs = std::max(0, std::atoi(r));
-        if (prof || nan_probe || xrow_on) use_graphs = false;
-        if (nan_probe) nan_at = dzero<long long>(1);
+    }
+
+    /// The split's card: its stream, its decode rows' buffers, its products' interleaved copies, its clocks (tc_here
+    /// and il_min: init's choices of the tensor-core products and the interleaved projections, asked of the card
+    /// current)
+    void make_sat(const std::function<bool()>& tc_here, const std::function<int(int)>& il_min) {
         const Geometry& g = m->g;
-        const size_t N = (size_t) g.n_embd, D_ = (size_t) g.head_dim, C = (size_t) g.n_conv;
-        st = stream_new();
-        CK(cudaGetDevice(&main_dev));
-        cell_bytes = (size_t) g.cell_bytes(kv_q8);
-        make_rows(D, kMaxT, false);
-        logits_h = hzero<float>((size_t) g.n_vocab);
-        il_buf = dzero<uint8_t>(K::native_q8_1_il_bytes(kIlIn, kMaxT));   // (the drafter's start
-                                                                          // multiplies through the head)
-        for (void*& b : il_att) b = dzero<uint8_t>(K::native_q8_1_il_bytes((int) g.n_embd, kMaxT));
-        il_proj_min = il_min(main_arch());
-        if (const char* r = std::getenv("LAMINA_INK_STAGES")) {
-            stages_on = std::atoi(r) != 0;
-            stages_apart = std::atoi(r) == 2;
+        const size_t N = (size_t) g.n_embd;
+        sat = std::make_unique<Sat>();
+        sat->dev = m->sat_dev;
+        for (cudaEvent_t* e : {&ev_out[0], &ev_out[1], &ev_home[0], &ev_home[1]}) *e = event_new();
+        const OnDevice dv(sat->dev);
+        for (cudaEvent_t* e : {&ev_took[0], &ev_took[1], &ev_back[0], &ev_back[1], &ev_q[1]}) *e = event_new();
+        for (cudaEvent_t& ev : lag_ev[1]) ev = event_new();
+        sat->st = stream_new();
+        sat->il_buf = dzero<uint8_t>(K::native_q8_1_il_bytes(kIlIn, kMaxT));
+        for (void*& b : sat->il_att) b = dzero<uint8_t>(K::native_q8_1_il_bytes((int) g.n_embd, kMaxT));
+        cudaDeviceProp prop{};
+        CK(cudaGetDeviceProperties(&prop, sat->dev));
+        sat->main_sms_ = std::max(1, prop.multiProcessorCount);
+        sat->main_arch_ = prop.major;
+        sat->il_proj_min = il_min(prop.major);
+        carry_n = carry_most();
+        if (carry_n > ik::kCarry) {
+            std::fprintf(stderr,
+                         "lamina: --layer-split: a crossing carries %d rows of each token, more than %d (a drafter "
+                         "of %d layers among them)\n",
+                         carry_n, ik::kCarry, sp != nullptr ? sp->n_layer : 0);
+            throw Fatal{1};
         }
-        stage_log = env_on("LAMINA_INK_STAGE_LOG");
-        if (const char* r = std::getenv("LAMINA_INK_CHAIN")) chain_cross = std::atoi(r) != 0;
-        if (const char* r = std::getenv("LAMINA_INK_GROUP")) group_rows = std::max(0, std::atoi(r));
-        if (const char* r = std::getenv("LAMINA_INK_TC_PROD")) tc_prod = std::atoi(r) != 0;
-        if (const char* r = std::getenv("LAMINA_INK_GATE_FUSE")) gate_fuse = std::max(0, std::atoi(r));
-        ev_q[0] = event_new();
-        for (cudaEvent_t& ev : lag_ev[0]) ev = event_new();
-        if (m->sat_dev >= 0) {   // the split's card: its stream, its decode rows, its products' interleaved copies
-            sat = std::make_unique<Sat>();
-            sat->dev = m->sat_dev;
-            for (cudaEvent_t* e : {&ev_out[0], &ev_out[1], &ev_home[0], &ev_home[1]}) *e = event_new();
-            const OnDevice dv(sat->dev);
-            for (cudaEvent_t* e : {&ev_took[0], &ev_took[1], &ev_back[0], &ev_back[1], &ev_q[1]}) *e = event_new();
-            for (cudaEvent_t& ev : lag_ev[1]) ev = event_new();
-            sat->st = stream_new();
-            sat->il_buf = dzero<uint8_t>(K::native_q8_1_il_bytes(kIlIn, kMaxT));
-            for (void*& b : sat->il_att) b = dzero<uint8_t>(K::native_q8_1_il_bytes((int) g.n_embd, kMaxT));
-            cudaDeviceProp prop{};
-            CK(cudaGetDeviceProperties(&prop, sat->dev));
-            sat->main_sms_ = std::max(1, prop.multiProcessorCount);
-            sat->main_arch_ = prop.major;
-            sat->il_proj_min = il_min(prop.major);
-            carry_n = carry_most();
-            if (carry_n > ik::kCarry) {
+        sat->pack = dzero<float>((size_t) ik::kCarry * kMaxT * N);
+        sat->tc_on = tc_here();
+        if (nan_probe) sat->nan_at = dzero<long long>(1);
+        std::string why;
+        if (!sat_clocks.empty() && sat_clocks != "0" && !clocks.add(sat->dev, sat_clocks, why))
+            std::fprintf(stderr, "lamina: --layer-split-clocks %s: %s: GPU %d keeps the driver's clocks\n",
+                         sat_clocks.c_str(), why.c_str(), sat->dev);
+    }
+
+    /// The experts in RAM: each layer's slots and the start's heat (the ranking's order), the CPU pool and its pinned
+    /// rows, and on --expert-gpu, where it has room, a copy of every RAM expert for a decode forward's entries without
+    /// a slot
+    void make_ram_experts() {
+        const Geometry& g = m->g;
+        const size_t N = (size_t) g.n_embd;
+        const size_t nl = m->layers.size(), ne = (size_t) g.n_expert;
+        on_card.resize(nl);
+        slot_exp.resize(nl);
+        slot_at.assign(nl, std::vector<int32_t>(ne, -1));
+        heat.assign(nl, std::vector<float>(ne, 0.f));
+        for (size_t l = 0; l < nl; ++l) {
+            const Layer& L = m->layers[l];
+            on_card[l] = L.n_slots;
+            slot_exp[l].assign(L.order.begin(), L.order.begin() + L.n_slots);
+            for (int k = 0; k < L.n_slots; ++k) slot_at[l][(size_t) L.order[(size_t) k]] = k;
+        }
+        // (the start's heat: the ranking's order, a few entries' worth - more of a profile given (a learned one:
+        // the first request's routing then has to differ for
+        // longer before the experts move); LAMINA_INK_START_HEAT)
+        float h0 = m->ranking_given ? 64.f : 8.f;
+        if (const char* e = std::getenv("LAMINA_INK_START_HEAT")) h0 = std::max(0.f, (float) std::atof(e));
+        for (size_t r = 0; r < m->ranked.size(); ++r)
+            heat[(size_t) m->ranked[r].first][(size_t) m->ranked[r].second] =
+                h0 * (1.f - (float) r / (float) m->ranked.size());
+        n_held = m->n_fixed;
+        swap_h = hzero<int32_t>(2 * kSwaps);
+        pool = std::make_unique<C::ExpertPool>(cpu_threads);
+        const size_t n_ent = (size_t) kMaxT * (size_t) g.top_k;
+        moe_h = hzero<int32_t>(n_ent + (size_t) kMaxT * N);
+        bell_h = hzero<int32_t>(1);
+        rows_h = hzero<float>(n_ent * N);
+        D.crows = dzero<float>(n_ent * N);
+        size_t xbytes = 0;   // (every expert with a RAM copy: one on the card of the RAM experts too)
+        for (const Layer& L : m->layers)
+            for (size_t x = 0; x < L.blob_h.size(); ++x) xbytes += L.blob_h[x] != nullptr ? L.stride : 0;
+        const size_t xneed = xbytes + kWeightPad + (size_t) n_ent * (N * 8 + 64) +
+                             K::native_expert_scratch_bytes((int64_t) n_ent, g.n_ff) + (size_t) kMaxT * N * 5 +
+                             (256ull << 20);
+        size_t xfree = 0, xtotal = 0;
+        if (expert_gpu >= 0) {
+            const OnDevice dv(expert_gpu);
+            CK(cudaMemGetInfo(&xfree, &xtotal));
+            if (xfree < xneed) {
                 std::fprintf(stderr,
-                             "lamina: --layer-split: a crossing carries %d rows of each token, more than %d (a drafter "
-                             "of %d layers among them)\n",
-                             carry_n, ik::kCarry, sp != nullptr ? sp->n_layer : 0);
-                throw Fatal{1};
-            }
-            sat->pack = dzero<float>((size_t) ik::kCarry * kMaxT * N);
-            sat->tc_on = tc_here();
-            if (nan_probe) sat->nan_at = dzero<long long>(1);
-            std::string why;
-            if (!sat_clocks.empty() && sat_clocks != "0" && !clocks.add(sat->dev, sat_clocks, why))
-                std::fprintf(stderr, "lamina: --layer-split-clocks %s: %s: GPU %d keeps the driver's clocks\n",
-                             sat_clocks.c_str(), why.c_str(), sat->dev);
-        }
-        if (!main_clocks.empty() && main_clocks != "0") {
-            // The first card's own lock, held through every request: a card that works a part of the time (a split's,
-            // or beside the CPU's experts) is left by the driver at one clock or another.
-            std::string why;
-            main_locked = clocks.add(main_dev, main_clocks, why);
-            if (!main_locked)
-                std::fprintf(stderr, "lamina: --main-gpu-clocks %s: %s: GPU %d keeps the driver's clocks\n",
-                             main_clocks.c_str(), why.c_str(), main_dev);
-        }
-        if (sat) {
-            sat->pack_main = dzero<float>((size_t) ik::kCarry * kMaxT * N);
-            sat->pin = hzero<float>((size_t) ik::kCarry * kMaxT * N);
-            use_card(true);   // (a rows' start-up work goes to the current card's stream)
-            make_rows(sat->D, kMaxT, false);
-            use_card(false);
-        }
-        if (sp != nullptr) spark_init();
-        if (const char* f = std::getenv("LAMINA_INK_ROUTE")) {
-            route_f = std::fopen(f, "wb");
-            if (route_f != nullptr) {
-                const int32_t head[3] = {(int32_t) g.n_layers, (int32_t) g.n_expert, (int32_t) g.top_k};
-                std::fwrite("INKR", 1, 4, route_f);
-                std::fwrite(head, 4, 3, route_f);
-                for (const Layer& L : m->layers) {
-                    const int64_t b = (int64_t) L.stride;
-                    std::fwrite(&b, 8, 1, route_f);
-                }
+                             "lamina: --expert-gpu %d: %.2f GiB free, the RAM experts' copies take %.2f: the CPU "
+                             "computes their entries\n",
+                             expert_gpu, (double) xfree / (1 << 30), (double) xneed / (1 << 30));
+                expert_gpu = -1;
             }
         }
-        if (m->in_ram) {
-            const size_t nl = m->layers.size(), ne = (size_t) g.n_expert;
-            on_card.resize(nl);
-            slot_exp.resize(nl);
-            slot_at.assign(nl, std::vector<int32_t>(ne, -1));
-            heat.assign(nl, std::vector<float>(ne, 0.f));
+        if (expert_gpu >= 0) {
+            xc = std::make_unique<XCard>();
+            xc->dev = expert_gpu;
+            const OnDevice dv(xc->dev);
+            xc->st = stream_new();
+            xc->ev = event_new();
+            const size_t bytes = xbytes;
+            uint8_t* const at = dalloc<uint8_t>(bytes + kWeightPad);
+            size_t off = 0;
+            xc->blob.assign(nl, std::vector<unsigned long long>(ne, 0));
             for (size_t l = 0; l < nl; ++l) {
                 const Layer& L = m->layers[l];
-                on_card[l] = L.n_slots;
-                slot_exp[l].assign(L.order.begin(), L.order.begin() + L.n_slots);
-                for (int k = 0; k < L.n_slots; ++k) slot_at[l][(size_t) L.order[(size_t) k]] = k;
-            }
-            // (the start's heat: the ranking's order, a few entries' worth - more of a profile given (a learned one:
-            // the first request's routing then has to differ for
-            // longer before the experts move); LAMINA_INK_START_HEAT)
-            float h0 = m->ranking_given ? 64.f : 8.f;
-            if (const char* e = std::getenv("LAMINA_INK_START_HEAT")) h0 = std::max(0.f, (float) std::atof(e));
-            for (size_t r = 0; r < m->ranked.size(); ++r)
-                heat[(size_t) m->ranked[r].first][(size_t) m->ranked[r].second] =
-                    h0 * (1.f - (float) r / (float) m->ranked.size());
-            n_held = m->n_fixed;
-            swap_h = hzero<int32_t>(2 * kSwaps);
-            pool = std::make_unique<C::ExpertPool>(cpu_threads);
-            const size_t n_ent = (size_t) kMaxT * (size_t) g.top_k;
-            moe_h = hzero<int32_t>(n_ent + (size_t) kMaxT * N);
-            bell_h = hzero<int32_t>(1);
-            rows_h = hzero<float>(n_ent * N);
-            D.crows = dzero<float>(n_ent * N);
-            size_t xbytes = 0;   // (every expert with a RAM copy: one on the card of the RAM experts too)
-            for (const Layer& L : m->layers)
-                for (size_t x = 0; x < L.blob_h.size(); ++x) xbytes += L.blob_h[x] != nullptr ? L.stride : 0;
-            const size_t xneed = xbytes + kWeightPad + (size_t) n_ent * (N * 8 + 64) +
-                                 K::native_expert_scratch_bytes((int64_t) n_ent, g.n_ff) + (size_t) kMaxT * N * 5 +
-                                 (256ull << 20);
-            size_t xfree = 0, xtotal = 0;
-            if (expert_gpu >= 0) {
-                const OnDevice dv(expert_gpu);
-                CK(cudaMemGetInfo(&xfree, &xtotal));
-                if (xfree < xneed) {
-                    std::fprintf(stderr,
-                                 "lamina: --expert-gpu %d: %.2f GiB free, the RAM experts' copies take %.2f: the CPU "
-                                 "computes their entries\n",
-                                 expert_gpu, (double) xfree / (1 << 30), (double) xneed / (1 << 30));
-                    expert_gpu = -1;
+                for (size_t x = 0; x < L.blob_h.size(); ++x) {
+                    if (L.blob_h[x] == nullptr) continue;
+                    CK(cudaMemcpy(at + off, L.blob_h[x], L.stride, cudaMemcpyHostToDevice));
+                    xc->blob[l][x] = (unsigned long long) (uintptr_t) (at + off);
+                    off += L.stride;
                 }
             }
-            if (expert_gpu >= 0) {
-                xc = std::make_unique<XCard>();
-                xc->dev = expert_gpu;
-                const OnDevice dv(xc->dev);
-                xc->st = stream_new();
-                xc->ev = event_new();
-                const size_t bytes = xbytes;
-                uint8_t* const at = dalloc<uint8_t>(bytes + kWeightPad);
-                size_t off = 0;
-                xc->blob.assign(nl, std::vector<unsigned long long>(ne, 0));
-                for (size_t l = 0; l < nl; ++l) {
-                    const Layer& L = m->layers[l];
-                    for (size_t x = 0; x < L.blob_h.size(); ++x) {
-                        if (L.blob_h[x] == nullptr) continue;
-                        CK(cudaMemcpy(at + off, L.blob_h[x], L.stride, cudaMemcpyHostToDevice));
-                        xc->blob[l][x] = (unsigned long long) (uintptr_t) (at + off);
-                        off += L.stride;
-                    }
-                }
-                CK(cudaMemset(at + bytes, 0, kWeightPad));
-                xc->ptr_h = hzero<unsigned long long>(n_ent);
-                xc->ptr_d = dzero<unsigned long long>(n_ent);
-                xc->tab_h = hzero<int32_t>(3 * n_ent + 2);
-                xc->tab_d = dzero<int32_t>(3 * n_ent + 2);
-                int32_t* moe_d = nullptr;
-                CK(cudaHostGetDevicePointer((void**) &moe_d, moe_h, 0));
-                xc->nrm_d = (const float*) (moe_d + n_ent);
-                CK(cudaHostGetDevicePointer((void**) &xc->rows_d, rows_h, 0));
-                xc->xq_d = dzero<uint8_t>((size_t) kMaxT * (N / 32) * kQ8_1Bytes);
-                xc->scratch = dzero<uint8_t>(K::native_expert_scratch_bytes((int64_t) n_ent, g.n_ff));
-                std::fprintf(
-                    stderr,
-                    "lamina: the RAM experts' copies on GPU %d too: %.2f GiB, a decode forward's entries without "
-                    "a slot computed there\n",
-                    xc->dev, (double) bytes / (1 << 30));
-            }
-            acts.resize((size_t) kMaxT * C::kNativeActBytes);
+            CK(cudaMemset(at + bytes, 0, kWeightPad));
+            xc->ptr_h = hzero<unsigned long long>(n_ent);
+            xc->ptr_d = dzero<unsigned long long>(n_ent);
+            xc->tab_h = hzero<int32_t>(3 * n_ent + 2);
+            xc->tab_d = dzero<int32_t>(3 * n_ent + 2);
+            int32_t* moe_d = nullptr;
+            CK(cudaHostGetDevicePointer((void**) &moe_d, moe_h, 0));
+            xc->nrm_d = (const float*) (moe_d + n_ent);
+            CK(cudaHostGetDevicePointer((void**) &xc->rows_d, rows_h, 0));
+            xc->xq_d = dzero<uint8_t>((size_t) kMaxT * (N / 32) * kQ8_1Bytes);
+            xc->scratch = dzero<uint8_t>(K::native_expert_scratch_bytes((int64_t) n_ent, g.n_ff));
+            std::fprintf(stderr,
+                         "lamina: the RAM experts' copies on GPU %d too: %.2f GiB, a decode forward's entries without "
+                         "a slot computed there\n",
+                         xc->dev, (double) bytes / (1 << 30));
         }
-        if (prefill > 0) {
-            if (const std::string why = batch_problem(); !why.empty()) {
-                std::fprintf(stderr, "lamina: prompts go through the decode's forwards, %d rows at a time: %s\n", kMaxT,
-                             why.c_str());
-                prefill = 0;
-            } else {
-                // A chunk's buffers are VRAM the cells do not get (~0.75 MiB a row): where this card alone holds the
-                // context and would hold less than the one asked for (not set: the floor) with them, fewer rows.
-                if (cell_devs.empty()) {
-                    // (a split's cards each: their full visits' cells, a chunk's rows - the first card two sets where
-                    // the chunks run in stages)
-                    int64_t full_sat = 0;
-                    for (int64_t v = 0; v < g.n_visits(); ++v) full_sat += g.full(g.visit_layer(v)) && m->sat_visit(v);
-                    const uint64_t per_sat = (uint64_t) full_sat * 2 * cell_bytes;
-                    const uint64_t per_pos = (uint64_t) g.n_full_visits() * 2 * cell_bytes - per_sat;
-                    // (with experts in RAM they give way to a longer context: the floor's cells are what must fit)
-                    const int64_t want_ctx = max_ctx > 0 ? std::min<int64_t>(max_ctx, m->trained_ctx) : kContextFloor;
-                    const uint64_t want = (uint64_t) (m->in_ram ? std::min(want_ctx, kContextFloor) : want_ctx);
-                    // (still to come beside the cells: the window rings, the cache's image of them and the buffers of
-                    // the checkpoints inside a chunk; a chunk's rows with the products' scratch and MMQ's buffers
-                    // beside them, as measured: 896 MiB at 1,024 rows)
-                    const uint64_t ring =
-                        (uint64_t) (g.n_visits() - g.n_full_visits()) * 2 * cell_bytes * (uint64_t) ring_cells(g);
-                    const uint64_t rest = (cache_on ? 2 * ring + mark_bytes(g, kv_q8) : ring) + (32ull << 20);
-                    size_t fr = 0, fs = 0, tot = 0;
-                    CK(cudaMemGetInfo(&fr, &tot));
-                    if (sat) {
-                        const OnDevice dv(sat->dev);
-                        CK(cudaMemGetInfo(&fs, &tot));
-                    }
-                    auto short_of = [&](int rows) {   // (with the drafter: the rows' mixes of the target's states too)
-                        return chunk_bytes_here(rows) + (125ull << 20) + rest + want * per_pos + reserve > fr ||
-                               (sat && chunk_bytes(rows) + (125ull << 20) + rest + want * per_sat + sat_keep > fs);
-                    };
-                    const int asked = prefill;
-                    while (prefill >= 128 && short_of(prefill)) prefill /= 2;
-                    if (prefill < 128) prefill = 0;
-                    if (prefill != asked)
-                        std::fprintf(
-                            stderr,
-                            "lamina: prompts %s: %s VRAM beside the model holds a context of %lld tokens "
-                            "with no more\n",
-                            prefill > 0
-                                ? ("in chunks of " + std::to_string(prefill) + " rows, not " + std::to_string(asked))
-                                      .c_str()
-                                : ("through the decode's forwards, " + std::to_string(kMaxT) + " rows at a time")
-                                      .c_str(),
-                            sat ? "the cards'" : "this GPU's", (long long) want);
-                }
-            }
-            if (prefill > 0) {
-                mmq = std::make_unique<MMQ::Context>();
+        acts.resize((size_t) kMaxT * C::kNativeActBytes);
+    }
+
+    /// A prompt chunk's buffers: none where a chunk's products have no kernel (prompts through the decode's
+    /// forwards); fewer rows where this card alone holds the context and would hold less than asked (`max_ctx`)
+    /// beside them; MMQ's contexts; with experts in RAM the experts' scratch, their uploads and the start's rates
+    void make_chunks(int64_t max_ctx) {
+        const Geometry& g = m->g;
+        const size_t N = (size_t) g.n_embd;
+        if (const std::string why = batch_problem(); !why.empty()) {
+            std::fprintf(stderr, "lamina: prompts go through the decode's forwards, %d rows at a time: %s\n", kMaxT,
+                         why.c_str());
+            prefill = 0;
+        } else {
+            // A chunk's buffers are VRAM the cells do not get (~0.75 MiB a row): where this card alone holds the
+            // context and would hold less than the one asked for (not set: the floor) with them, fewer rows.
+            if (cell_devs.empty()) {
+                // (a split's cards each: their full visits' cells, a chunk's rows - the first card two sets where
+                // the chunks run in stages)
+                int64_t full_sat = 0;
+                for (int64_t v = 0; v < g.n_visits(); ++v) full_sat += g.full(g.visit_layer(v)) && m->sat_visit(v);
+                const uint64_t per_sat = (uint64_t) full_sat * 2 * cell_bytes;
+                const uint64_t per_pos = (uint64_t) g.n_full_visits() * 2 * cell_bytes - per_sat;
+                // (with experts in RAM they give way to a longer context: the floor's cells are what must fit)
+                const int64_t want_ctx = max_ctx > 0 ? std::min<int64_t>(max_ctx, m->trained_ctx) : kContextFloor;
+                const uint64_t want = (uint64_t) (m->in_ram ? std::min(want_ctx, kContextFloor) : want_ctx);
+                // (still to come beside the cells: the window rings, the cache's image of them and the buffers of
+                // the checkpoints inside a chunk; a chunk's rows with the products' scratch and MMQ's buffers
+                // beside them, as measured: 896 MiB at 1,024 rows)
+                const uint64_t ring =
+                    (uint64_t) (g.n_visits() - g.n_full_visits()) * 2 * cell_bytes * (uint64_t) ring_cells(g);
+                const uint64_t rest = (cache_on ? 2 * ring + mark_bytes(g, kv_q8) : ring) + (32ull << 20);
+                size_t fr = 0, fs = 0, tot = 0;
+                CK(cudaMemGetInfo(&fr, &tot));
                 if (sat) {
                     const OnDevice dv(sat->dev);
-                    sat->mmq = std::make_unique<MMQ::Context>();
+                    CK(cudaMemGetInfo(&fs, &tot));
                 }
-                chunk_alloc(prefill);
-                if (m->in_ram) {   // the experts' scratch and its uploads, the start's rates for a chunk's split
-                    size_t most = 0;
-                    for (const Layer& L : m->layers) most = std::max(most, (size_t) g.n_expert * L.stride);
-                    x_vm = std::make_unique<lamina::core::VmmRange>();
-                    if (!x_vm->reserve(most + kWeightPad)) {
-                        std::fprintf(stderr, "lamina: the address range of a chunk's experts could not be reserved\n");
-                        throw Fatal{1};
-                    }
-                    st_up = stream_new();
-                    for (cudaEvent_t& e : up_ev) e = event_new(cudaEventDefault);
-                    rates();
-                    nrm_p = hzero<float>((size_t) chunk_most() * N);
-                    crow_p = hzero<float>((size_t) kChunkCpu * N);
-                    cdst_p = hzero<int32_t>(kChunkCpu);
-                    x_rows = dzero<float>((size_t) kChunkCpu * N);
-                    x_dst = dzero<int32_t>(kChunkCpu);
-                    cacts.resize((size_t) chunk_most() * C::kNativeActBytes);
-                    cact_of.assign((size_t) chunk_most(), -1);
-                }
+                auto short_of = [&](int rows) {   // (with the drafter: the rows' mixes of the target's states too)
+                    return chunk_bytes_here(rows) + (125ull << 20) + rest + want * per_pos + reserve > fr ||
+                           (sat && chunk_bytes(rows) + (125ull << 20) + rest + want * per_sat + sat_keep > fs);
+                };
+                const int asked = prefill;
+                while (prefill >= 128 && short_of(prefill)) prefill /= 2;
+                if (prefill < 128) prefill = 0;
+                if (prefill != asked)
+                    std::fprintf(
+                        stderr,
+                        "lamina: prompts %s: %s VRAM beside the model holds a context of %lld tokens "
+                        "with no more\n",
+                        prefill > 0
+                            ? ("in chunks of " + std::to_string(prefill) + " rows, not " + std::to_string(asked))
+                                  .c_str()
+                            : ("through the decode's forwards, " + std::to_string(kMaxT) + " rows at a time").c_str(),
+                        sat ? "the cards'" : "this GPU's", (long long) want);
             }
         }
+        if (prefill > 0) {
+            mmq = std::make_unique<MMQ::Context>();
+            if (sat) {
+                const OnDevice dv(sat->dev);
+                sat->mmq = std::make_unique<MMQ::Context>();
+            }
+            chunk_alloc(prefill);
+            if (m->in_ram) {   // the experts' scratch and its uploads, the start's rates for a chunk's split
+                size_t most = 0;
+                for (const Layer& L : m->layers) most = std::max(most, (size_t) g.n_expert * L.stride);
+                x_vm = std::make_unique<lamina::core::VmmRange>();
+                if (!x_vm->reserve(most + kWeightPad)) {
+                    std::fprintf(stderr, "lamina: the address range of a chunk's experts could not be reserved\n");
+                    throw Fatal{1};
+                }
+                st_up = stream_new();
+                for (cudaEvent_t& e : up_ev) e = event_new(cudaEventDefault);
+                rates();
+                nrm_p = hzero<float>((size_t) chunk_most() * N);
+                crow_p = hzero<float>((size_t) kChunkCpu * N);
+                cdst_p = hzero<int32_t>(kChunkCpu);
+                x_rows = dzero<float>((size_t) kChunkCpu * N);
+                x_dst = dzero<int32_t>(kChunkCpu);
+                cacts.resize((size_t) chunk_most() * C::kNativeActBytes);
+                cact_of.assign((size_t) chunk_most(), -1);
+            }
+        }
+    }
 
-        // the visits: convolution state, cells
+    /// The visits: their convolution states and the window visits' rings, on the card that runs each (the split's
+    /// card's visits [v0, v1), its window visits [w0, w1) among all)
+    void make_visits() {
+        const Geometry& g = m->g;
+        const size_t C = (size_t) g.n_conv;
         conv_floats = (C - 1) * (size_t) g.conv_channels();
         const int64_t nv = g.n_visits();
         conv_all = dzero<float>((size_t) nv * conv_floats);
@@ -2338,37 +2417,46 @@ struct Engine : CardState {
                 ++wi;
             }
         }
-        if (cache_on) {   // (before the context is sized: the image and the marks' buffers are VRAM the cells do not
-                          // get)
-            auto mark_bufs_new = [&](MarkBufs& b) {   // (the card current)
-                b.ring = dalloc<uint8_t>((size_t) kMarkRings * 2 * (size_t) ring_cap * cell_bytes);
-                b.conv = dalloc<float>((size_t) kMaxMarks * conv_floats);
-                b.ev_in = event_new();
-                for (cudaEvent_t& e : b.ev_ring) e = event_new();
-                for (cudaEvent_t& e : b.ev_conv) e = event_new();
-            };
-            snap = dalloc<uint8_t>(state_bytes());
-            snap_via = hzero<uint8_t>(state_bytes());
-            st_snap = stream_new();
-            ev_snap = event_new();
-            ev_landed = event_new();
-            CK(cudaEventRecord(ev_landed, st_snap));
-            mark_bufs_new(mk);
-            if (sat) {   // (the split's card: its visits' part of the image, its marks' buffers)
-                const OnDevice dv(sat->dev);
-                const size_t per = 2 * (size_t) ring_cap * cell_bytes;
-                sat->snap = dalloc<uint8_t>((size_t) (sat->w1 - sat->w0) * per +
-                                            (size_t) (sat->v1 - sat->v0) * conv_floats * 4);
-                sat->st_snap = stream_new();
-                sat->ev_snap = event_new();
-                sat->ev_landed = event_new();
-                CK(cudaEventRecord(sat->ev_landed, sat->st_snap));
-                mark_bufs_new(sat->mk);
-            }
-        }
+    }
 
-        // the context: what was asked, else what the free VRAM holds of the trained one (the full visits' cells), on
-        // this card and on the cell cards
+    /// The prompt cache's buffers: a checkpoint's image of the rings and states, its stream and events, the buffers
+    /// of the checkpoints inside a chunk, on each card (made before the context is sized: VRAM the cells do not get)
+    void make_cache_bufs() {
+        // get)
+        auto mark_bufs_new = [&](MarkBufs& b) {   // (the card current)
+            b.ring = dalloc<uint8_t>((size_t) kMarkRings * 2 * (size_t) ring_cap * cell_bytes);
+            b.conv = dalloc<float>((size_t) kMaxMarks * conv_floats);
+            b.ev_in = event_new();
+            for (cudaEvent_t& e : b.ev_ring) e = event_new();
+            for (cudaEvent_t& e : b.ev_conv) e = event_new();
+        };
+        snap = dalloc<uint8_t>(state_bytes());
+        snap_via = hzero<uint8_t>(state_bytes());
+        st_snap = stream_new();
+        ev_snap = event_new();
+        ev_landed = event_new();
+        CK(cudaEventRecord(ev_landed, st_snap));
+        mark_bufs_new(mk);
+        if (sat) {   // (the split's card: its visits' part of the image, its marks' buffers)
+            const OnDevice dv(sat->dev);
+            const size_t per = 2 * (size_t) ring_cap * cell_bytes;
+            sat->snap =
+                dalloc<uint8_t>((size_t) (sat->w1 - sat->w0) * per + (size_t) (sat->v1 - sat->v0) * conv_floats * 4);
+            sat->st_snap = stream_new();
+            sat->ev_snap = event_new();
+            sat->ev_landed = event_new();
+            CK(cudaEventRecord(sat->ev_landed, sat->st_snap));
+            mark_bufs_new(sat->mk);
+        }
+    }
+
+    /// The context: what was asked (`max_ctx`), else what the free VRAM holds of the trained one (the full visits'
+    /// cells), on this card, the split's and the cell cards; the decode rows' partial sums, the cells' unit, whether
+    /// they are mapped as they grow (`grow_cells`).  Returns the tokens whose cells the layers' cards hold (near_cap)
+    int64_t size_context(int64_t max_ctx, bool grow_cells) {
+        const Geometry& g = m->g;
+        const size_t D_ = (size_t) g.head_dim;
+        const int64_t nv = g.n_visits();
         int64_t full_sat = 0;   // the full visits a split runs on its card: their cells are there
         for (int64_t v = 0; v < nv; ++v) full_sat += g.full(g.visit_layer(v)) && on_sat((int) v);
         const uint64_t per_pos = (uint64_t) (g.n_full_visits() - full_sat) * 2 * cell_bytes;
@@ -2476,6 +2564,12 @@ struct Engine : CardState {
                 throw Fatal{1};
             }
         }
+        return fits;
+    }
+
+    /// The full visits' cells: a lot's ranges (the whole context, or a window that follows the sequence where cell
+    /// cards take the older cells) and the lots after the first (the conversations parked on the cards)
+    void make_lots() {
         // A lot's ranges: the whole context where no cell card takes the older cells; else a window the layers' cards'
         // cells have room to move in - twice what the cards hold - that follows the sequence (window_for).  The
         // context's addresses a lot would not fit an RTX 3090's process at 1,048,576 tokens.
@@ -2549,101 +2643,63 @@ struct Engine : CardState {
             lots = l + 1;
         }
         if (stage_log) std::fprintf(stderr, "lamina: parked: %d lots of the cells' addresses\n", lots);
-        if (!cards.empty()) {
-            for (const Card& c : cards)
-                card_lock(c);   // (every lock is known by now: none is added after the first of these)
-            const size_t rows = (size_t) kMaxT * (size_t) g.n_head;
-            xq_h = hzero<float>(rows * D_);
-            xs_h = hzero<float>(rows);
-            D.rpart = dzero<float>(cards.size() * rows * (D_ + 2));
-            if (sat) {
-                const OnDevice dv(sat->dev);
-                sat->D.rpart = dzero<float>(cards.size() * rows * (D_ + 2));
-            }
-            if (prefill > 0) {   // a chunk's rows (the cards' and the pinned ones for the most a chunk grows to)
-                const size_t prow = (size_t) chunk_most() * (size_t) g.n_head;
-                pq_h = hzero<float>(prow * D_);
-                ps_h = hzero<float>(prow);
-                // (a staged run's second driver: its own, for the rows a staged chunk has at most)
-                const size_t srow =
-                    chunk_sets() > 1 ? (size_t) std::min(chunk_most(), kStageRows) * (size_t) g.n_head : 0;
-                if (srow > 0) {
-                    pq_h2 = hzero<float>(srow * D_);
-                    ps_h2 = hzero<float>(srow);
-                }
-                chunk_parts(P, ck_dev);
-                if (P2.cap > 0) chunk_parts(P2, ck_dev);
-                if (sat) {
-                    use_card(true);
-                    chunk_parts(sat->P, sat->ck_dev);
-                    CK(cudaDeviceSynchronize());
-                    use_card(false);
-                }
-                for (Card& c : cards) {
-                    CK(cudaSetDevice(c.dev));
-                    c.cq = (float*) c.dev_buf(prow * D_ * 4);
-                    c.cns = (float*) c.dev_buf(prow * 4);
-                    c.csum = (float*) c.dev_buf(prow * (D_ + 2) * 4);
-                    c.cseg = (float*) c.dev_buf((size_t) c.seg_rows * g.n_head * (D_ + 2) * 4);
-                    c.cpos = (int32_t*) c.dev_buf((size_t) chunk_most() * 4);
-                    const std::vector<int32_t> away((size_t) chunk_most(), kFar);
-                    CK(cudaMemcpy(c.cpos, away.data(), away.size() * 4, cudaMemcpyHostToDevice));
-                    c.csum_h = (float*) c.host_buf(prow * (D_ + 2) * 4);
-                    if (srow > 0) {
-                        c.cq2 = (float*) c.dev_buf(srow * D_ * 4);
-                        c.cns2 = (float*) c.dev_buf(srow * 4);
-                        c.csum2 = (float*) c.dev_buf(srow * (D_ + 2) * 4);
-                        c.cseg2 = (float*) c.dev_buf((size_t) c.seg_rows * g.n_head * (D_ + 2) * 4);
-                        c.csum_h2 = (float*) c.host_buf(srow * (D_ + 2) * 4);
-                        CK(cudaEventCreateWithFlags(&c.ev2, cudaEventDisableTiming));
-                    }
-                }
-                CK(cudaSetDevice(main_dev));
-            }
-            for (uint8_t*& h : stage_h) h = hzero<uint8_t>((size_t) unit * cell_bytes);
-        }
-        mapped = grow ? 0 : ctx;
-        if (!ensure(std::min<int64_t>(ctx, kGrow))) {
-            std::fprintf(stderr, "lamina: no VRAM for the first cells\n");
-            throw Fatal{1};
-        }
-        if (m->in_ram) {
-            if (env_on("LAMINA_INK_POOLBENCH")) pool_bench();
-            place();
-            std::fprintf(stderr,
-                         "lamina: %lld of the %zu experts on the GPU (%.2f GiB), the others the CPU's (%d threads); "
-                         "they give way to the cells as the context grows%s\n",
-                         (long long) n_held, m->ranked.size(), (double) slot_bytes() / (double) (1ull << 30),
-                         pool->workers() + 1,
-                         m->n_fixed > 0
-                             ? (", down to the " + std::to_string(m->n_fixed) + " that RAM has no room for").c_str()
-                             : "");
-        }
-        std::string with;
+    }
+
+    /// The cell cards' locks and buffers: the pinned rows a decode forward's scans take and give back, a chunk's on
+    /// each card (and a staged run's second set), the units' pinned staging
+    void make_card_bufs() {
+        const Geometry& g = m->g;
+        const size_t D_ = (size_t) g.head_dim;
         for (const Card& c : cards)
-            with += ", " + std::to_string(c.cap) + (sat && (c.dev == main_dev || c.dev == sat->dev) ? " more" : "") +
-                    " on GPU " + std::to_string(c.dev) + " (" + c.name + ")";
-        std::fprintf(
-            stderr,
-            "lamina: a context of %lld tokens (%s cells: %.1f KiB a token over %lld full-attention "
-            "applications, %.0f MiB of window cells), %s%s%s; prompts %d rows a chunk%s\n",
-            (long long) ctx, kv_q8 ? "q8_0" : "FP16", (double) per_all / 1024.0, (long long) g.n_full_visits(),
-            (double) ring_bytes / kMiB, grow ? "mapped as it grows" : "allocated whole",
-            cards.empty()
-                ? ""
-                : (": " + std::to_string(fits) + (sat ? " on the two cards with the layers" : " on this GPU")).c_str(),
-            with.c_str(), prefill > 0 ? prefill : kMaxT,
-            sat && P2.cap > 0
-                ? (std::string(", the two cards at once") +
-                   (elastic() ? ", " + std::to_string(std::min(prefill_max, kStageRows)) + " for " +
-                                    std::to_string(8 * std::min(prefill_max, kStageRows)) + " tokens or more"
-                              : ""))
-                      .c_str()
-            : !elastic() ? ""
-            : m->in_ram
-                ? (", " + std::to_string(prefill_max) + " for a long part, in the VRAM of the experts used least")
-                      .c_str()
-                : (", " + std::to_string(prefill_max) + " while this GPU's free VRAM holds their buffers").c_str());
+            card_lock(c);   // (every lock is known by now: none is added after the first of these)
+        const size_t rows = (size_t) kMaxT * (size_t) g.n_head;
+        xq_h = hzero<float>(rows * D_);
+        xs_h = hzero<float>(rows);
+        D.rpart = dzero<float>(cards.size() * rows * (D_ + 2));
+        if (sat) {
+            const OnDevice dv(sat->dev);
+            sat->D.rpart = dzero<float>(cards.size() * rows * (D_ + 2));
+        }
+        if (prefill > 0) {   // a chunk's rows (the cards' and the pinned ones for the most a chunk grows to)
+            const size_t prow = (size_t) chunk_most() * (size_t) g.n_head;
+            pq_h = hzero<float>(prow * D_);
+            ps_h = hzero<float>(prow);
+            // (a staged run's second driver: its own, for the rows a staged chunk has at most)
+            const size_t srow = chunk_sets() > 1 ? (size_t) std::min(chunk_most(), kStageRows) * (size_t) g.n_head : 0;
+            if (srow > 0) {
+                pq_h2 = hzero<float>(srow * D_);
+                ps_h2 = hzero<float>(srow);
+            }
+            chunk_parts(P, ck_dev);
+            if (P2.cap > 0) chunk_parts(P2, ck_dev);
+            if (sat) {
+                use_card(true);
+                chunk_parts(sat->P, sat->ck_dev);
+                CK(cudaDeviceSynchronize());
+                use_card(false);
+            }
+            for (Card& c : cards) {
+                CK(cudaSetDevice(c.dev));
+                c.cq = (float*) c.dev_buf(prow * D_ * 4);
+                c.cns = (float*) c.dev_buf(prow * 4);
+                c.csum = (float*) c.dev_buf(prow * (D_ + 2) * 4);
+                c.cseg = (float*) c.dev_buf((size_t) c.seg_rows * g.n_head * (D_ + 2) * 4);
+                c.cpos = (int32_t*) c.dev_buf((size_t) chunk_most() * 4);
+                const std::vector<int32_t> away((size_t) chunk_most(), kFar);
+                CK(cudaMemcpy(c.cpos, away.data(), away.size() * 4, cudaMemcpyHostToDevice));
+                c.csum_h = (float*) c.host_buf(prow * (D_ + 2) * 4);
+                if (srow > 0) {
+                    c.cq2 = (float*) c.dev_buf(srow * D_ * 4);
+                    c.cns2 = (float*) c.dev_buf(srow * 4);
+                    c.csum2 = (float*) c.dev_buf(srow * (D_ + 2) * 4);
+                    c.cseg2 = (float*) c.dev_buf((size_t) c.seg_rows * g.n_head * (D_ + 2) * 4);
+                    c.csum_h2 = (float*) c.host_buf(srow * (D_ + 2) * 4);
+                    CK(cudaEventCreateWithFlags(&c.ev2, cudaEventDisableTiming));
+                }
+            }
+            CK(cudaSetDevice(main_dev));
+        }
+        for (uint8_t*& h : stage_h) h = hzero<uint8_t>((size_t) unit * cell_bytes);
     }
 
     // ---- the cell cards (--cell-gpus): their room, copies and scans, and a forward's segments around them
