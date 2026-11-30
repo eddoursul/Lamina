@@ -1476,14 +1476,18 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
         } catch (const std::invalid_argument& e) {
             throw responses::ResponsesError(e.what(), "stop");
         }
-        try {
-            check_request_sampling(req);   // the request is also the sampling dict
-            svc.check_lora(req);
-        } catch (const std::invalid_argument& e) {
-            const std::string m = e.what();
-            throw responses::ResponsesError(m, m.substr(0, m.find(':')));
-        }
+        // a check whose message starts with the field's name: the param
+        auto named = [](const std::function<void()>& check) {
+            try {
+                check();
+            } catch (const std::invalid_argument& e) {
+                const std::string m = e.what();
+                throw responses::ResponsesError(m, m.substr(0, m.find(':')));
+            }
+        };
+        named([&] { check_request_sampling(req); });   // the request is also the sampling dict
         svc.load();
+        named([&] { svc.check_lora(req); });   // the engine's adapters: after the load, as on the chat routes
         // #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt starts as
         // the cached one did; the parser and the response keep the request's own tools
         json shown = svc.codex_compaction_cache ? responses::prompt_tools(req, tools) : tools;
