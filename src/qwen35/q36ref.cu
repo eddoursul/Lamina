@@ -33,6 +33,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/family_layout.hpp"
+#include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/fused_gdn.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_router.hpp"
@@ -54,6 +55,7 @@ namespace {
 
 using lamina::GgmlType;
 using lamina::kQ8_0Bytes;
+using lamina::kernels::f32_from_f16;
 
 #define CK(x)                                                                                                          \
     do {                                                                                                               \
@@ -67,15 +69,6 @@ using lamina::kQ8_0Bytes;
 // ------------------------------------------------------------------------------------------------ dequantisation
 // ggml's block formats, 32 values at a time ("chunk" c of a row).  The formulas are ggml-quants.c's dequantize_row_*.
 
-__device__ __forceinline__ float h2f(uint16_t h) {
-    const uint32_t s = (uint32_t) (h >> 15) << 31, e = (h >> 10) & 0x1f, m = h & 0x3ff;
-    if (e == 0) {
-        const float v = ldexpf((float) m, -24);
-        return s ? -v : v;
-    }
-    const uint32_t f = e == 31 ? (s | 0x7f800000u | (m << 13)) : (s | ((e + 112) << 23) | (m << 13));
-    return __uint_as_float(f);
-}
 __device__ __forceinline__ uint16_t ld16(const uint8_t* p) { return (uint16_t) (p[0] | (p[1] << 8)); }
 
 __device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& d, int& m) {
@@ -95,19 +88,19 @@ template <int T> __device__ void deq32(const uint8_t* row, int c, float* out) {
         for (int l = 0; l < 32; ++l) out[l] = r[l];
     } else if constexpr (T == GgmlType::F16) {
         const uint8_t* r = row + 64 * c;
-        for (int l = 0; l < 32; ++l) out[l] = h2f(ld16(r + 2 * l));
+        for (int l = 0; l < 32; ++l) out[l] = f32_from_f16(ld16(r + 2 * l));
     } else if constexpr (T == GgmlType::BF16) {
         const uint8_t* r = row + 64 * c;
         for (int l = 0; l < 32; ++l) out[l] = __uint_as_float((uint32_t) ld16(r + 2 * l) << 16);
     } else if constexpr (T == GgmlType::Q8_0) {
         const uint8_t* b = row + kQ8_0Bytes * c;
-        const float d = h2f(ld16(b));
+        const float d = f32_from_f16(ld16(b));
         const int8_t* q = (const int8_t*) (b + 2);
         for (int l = 0; l < 32; ++l) out[l] = d * (float) q[l];
     } else if constexpr (T == GgmlType::Q4_K) {
         const uint8_t* b = row + 144 * (c >> 3);
         const int j = c & 7;
-        const float d = h2f(ld16(b)), dmin = h2f(ld16(b + 2));
+        const float d = f32_from_f16(ld16(b)), dmin = f32_from_f16(ld16(b + 2));
         int sc, m;
         scale_min_k4(j, b + 4, sc, m);
         const float d1 = d * (float) sc, m1 = dmin * (float) m;
@@ -116,7 +109,7 @@ template <int T> __device__ void deq32(const uint8_t* row, int c, float* out) {
     } else if constexpr (T == GgmlType::Q5_K) {
         const uint8_t* b = row + 176 * (c >> 3);
         const int j = c & 7;
-        const float d = h2f(ld16(b)), dmin = h2f(ld16(b + 2));
+        const float d = f32_from_f16(ld16(b)), dmin = f32_from_f16(ld16(b + 2));
         int sc, m;
         scale_min_k4(j, b + 4, sc, m);
         const float d1 = d * (float) sc, m1 = dmin * (float) m;
@@ -132,7 +125,7 @@ template <int T> __device__ void deq32(const uint8_t* row, int c, float* out) {
         const uint8_t* ql = b + 64 * n;
         const uint8_t* qh = b + 128 + 32 * n;
         const int8_t* sc = (const int8_t*) (b + 192) + 8 * n;
-        const float d = h2f(ld16(b + 208));
+        const float d = f32_from_f16(ld16(b + 208));
         for (int l = 0; l < 32; ++l) {
             const int is = l / 16;
             int q;
@@ -477,15 +470,6 @@ struct Model {
     }
 };
 
-float h2f_host(uint16_t h) {
-    const uint32_t s = (uint32_t) (h >> 15) << 31, e = (h >> 10) & 0x1f, m = h & 0x3ff;
-    if (e == 0) return (s ? -1.f : 1.f) * std::ldexp((float) m, -24);
-    const uint32_t f = e == 31 ? (s | 0x7f800000u | (m << 13)) : (s | ((e + 112) << 23) | (m << 13));
-    float r;
-    std::memcpy(&r, &f, 4);
-    return r;
-}
-
 bool load(const std::string& path, Model& m, std::string& err) {
     const auto t0 = std::chrono::steady_clock::now();
     const lamina::GgufModel gm = lamina::GgufModel::open(path);
@@ -520,7 +504,7 @@ bool load(const std::string& path, Model& m, std::string& err) {
                     }
                 else if (ti.type == GgmlType::F16)
                     for (size_t i = 0; i < h.size(); ++i)
-                        h[i] = h2f_host((uint16_t) (src[2 * i] | (src[2 * i + 1] << 8)));
+                        h[i] = f32_from_f16((uint16_t) (src[2 * i] | (src[2 * i + 1] << 8)));
                 else {
                     err = ti.name + ": a 1-D tensor of type " + ti.type_name();
                     return false;

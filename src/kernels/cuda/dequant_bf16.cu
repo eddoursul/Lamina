@@ -3,6 +3,7 @@
 // Arithmetic transcribed from ggml/src/ggml-quants.c at the pinned llama.cpp (MIT License, Copyright (c) 2023-2026
 // The ggml authors): dequantize_row_q2_0/q4_0/q5_0/q8_0/q3_K/q4_K/q5_K/q6_K/iq4_nl/iq4_xs.
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/dequant_bf16.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/k_scales.hpp"
@@ -21,15 +22,7 @@ namespace {
 __device__ __forceinline__ float h2f(const uint8_t* p) {
     return __half2float(__ushort_as_half((uint16_t) (p[0] | (p[1] << 8))));
 }
-__device__ __forceinline__ uint16_t f2bf(float f) {
-    uint32_t u = __float_as_uint(f);
-    // a NaN (a NaN scale in the block) stays a quiet NaN, as in ggml_compute_fp32_to_bf16 and `bf16_from_f32`:
-    // the rounding add below would carry it into -0 or inf
-    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 64u);
-    u += 0x7fffu + ((u >> 16) & 1u);   // round to nearest even
-    return (uint16_t) (u >> 16);
-}
-__device__ __forceinline__ void put(uint16_t* o, int i, float v) { o[i] = f2bf(v); }
+__device__ __forceinline__ void put(uint16_t* o, int i, float v) { o[i] = bf16_from_f32(v); }
 struct H16 {
     uint16_t v;
 };
