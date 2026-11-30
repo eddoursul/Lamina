@@ -31,13 +31,17 @@
 #include <vector>
 
 #include "../../src/qwen35/q36_kernels.cuh"   // first, as q36_engine.cu includes it
+#include "../../src/qwen35/q36_types.hpp"
 
 namespace {
 using lamina::kernels::block128_sum;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
-constexpr int kThreads = 256, kChunkCells = 256, kConvTile = 16;   // q36_engine.cu's
-#include "../../src/qwen35/q36_engine_kernels.cuh"                 // the old kernels, where q36_engine.cu has them
+using lamina::qwen35::kChunkCells;   // (the constants q36_engine.cu's kernel block takes)
+using lamina::qwen35::kConvTile;
+using lamina::qwen35::kKvQ8Row;
+using lamina::qwen35::kThreads;
+#include "../../src/qwen35/q36_engine_kernels.cuh"   // the old kernels, where q36_engine.cu has them
 }   // namespace
 
 namespace {
