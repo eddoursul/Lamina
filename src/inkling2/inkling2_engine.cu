@@ -79,6 +79,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 using lamina::program::serve_print;
@@ -241,9 +242,19 @@ struct Engine : CardState {
                           // steps with their parts apart (tick_part)
     int prof_level = 0;
     bool use_graphs = true;   // a forward of T rows replayed from its captured graph
-    // by rows * 16 + head rows, + 256 a window that waits for
-    // keep(), + 4096 a lot (a graph holds its arrays' addresses)
-    std::map<int, cudaGraphExec_t> graphs;
+    /// A forward's captured graph (or its segments) by what it was captured for: its rows, the rows whose logits it
+    /// makes, a window's waits (keep()), the cells on cards (far_mode), the experts in RAM (moe_cuts), the lot whose
+    /// cells it reads (a graph holds its arrays' addresses)
+    struct GraphKey {
+        int T = 0, n_head = 0;
+        bool waits = false, far_mode = false, moe_cuts = false;   // (not `far`: a macro of the Windows headers)
+        int lot = 0;
+        bool operator<(const GraphKey& o) const {
+            return std::tie(lot, moe_cuts, far_mode, waits, T, n_head) <
+                   std::tie(o.lot, o.moe_cuts, o.far_mode, o.waits, o.T, o.n_head);
+        }
+    };
+    std::map<GraphKey, cudaGraphExec_t> graphs;
     int prefill = 1024;   // rows a prompt chunk takes (0: prompts through the decode's forwards)
     // A chunk grows to prefill_max rows for a part that long while the VRAM free above the reserve holds its larger
     // buffers beside the cells it will write (~0.75 MiB a row); they stay until the cells ask for their VRAM
@@ -387,9 +398,8 @@ struct Engine : CardState {
         int moe = -1;     // after it the host computes visit `moe`'s routed experts that the card has no slot for
         int cross = -1;   // after it the forward goes on on the split's card (1) or back on this one (0)
     };
-    std::map<int, std::vector<Seg>> seg_graphs;   // by the forward's key (graphs'), + 512
-                                                  // cells on cards, + 1024 experts in RAM
-    std::vector<Seg>* cur_segs = nullptr;         // the one being captured
+    std::map<GraphKey, std::vector<Seg>> seg_graphs;   // by the forward's key (graphs', far_mode and moe_cuts too)
+    std::vector<Seg>* cur_segs = nullptr;              // the one being captured
     bool capturing = false;
     /// The launches captured so far as a segment of their own (`sg`: what follows it), run
     void seg_cut(Seg sg) {
@@ -1198,6 +1208,25 @@ struct Engine : CardState {
             V.cells.v = V.v_vm->ptr();
         }
     }
+    /// Lot `l`'s graphs and segments dropped: the cells they read moved
+    void drop_lot(int l) {
+        for (auto it = graphs.begin(); it != graphs.end();) {
+            if (it->first.lot != l) {
+                ++it;
+                continue;
+            }
+            graph_drop(it->second);
+            it = graphs.erase(it);
+        }
+        for (auto it = seg_graphs.begin(); it != seg_graphs.end();) {
+            if (it->first.lot != l) {
+                ++it;
+                continue;
+            }
+            for (const Seg& sg : it->second) graph_drop(sg.exec);
+            it = seg_graphs.erase(it);
+        }
+    }
     /// The live lot's window starts at chunk `b` from here: its memory keeps its place in the context (moved in the
     /// ranges: 72 us a chunk), the kernels' pointers follow, and the graphs captured on the old ones are gone
     void window_to(int64_t b) {
@@ -1231,22 +1260,7 @@ struct Engine : CardState {
             V.cells.k = V.k_vm->ptr();
             V.cells.v = V.v_vm->ptr();
         }
-        for (auto it = graphs.begin(); it != graphs.end();) {
-            if (it->first / 4096 != lot) {
-                ++it;
-                continue;
-            }
-            graph_drop(it->second);
-            it = graphs.erase(it);
-        }
-        for (auto it = seg_graphs.begin(); it != seg_graphs.end();) {
-            if (it->first / 4096 != lot) {
-                ++it;
-                continue;
-            }
-            for (const Seg& sg : it->second) graph_drop(sg.exec);
-            it = seg_graphs.erase(it);
-        }
+        drop_lot(lot);
         if (stage_log)
             std::fprintf(stderr, "lamina: parked: lot %d's window from cell %lld\n", lot,
                          (long long) ((uint64_t) b * lamina::core::vmm_granularity() / cell_bytes));
@@ -5838,7 +5852,7 @@ struct Engine : CardState {
         // whatever the forwards' rows)
         if (p0 + T > ctx || !ensure(std::min<int64_t>(p0 + kMaxT, ctx))) return false;
         const bool waits = window && T > 1;   // (a window of one row: its states as any forward's)
-        const int key = T * 16 + n_head + (waits ? 256 : 0) + lot * 4096;
+        const GraphKey key{T, n_head, waits, false, false, lot};
         CK(cudaStreamSynchronize(st));   // the last forward has read the pinned rows
         prof_start();
         embed(D, tok, T, p0);
@@ -5852,7 +5866,7 @@ struct Engine : CardState {
             prof_collect();
         } else if (far_mode || moe_cuts || sat) {   // cells on cards, experts in RAM, a
                                                     // layer split: the graph in segments
-            std::vector<Seg>& segs = seg_graphs[key + (far_mode ? 512 : 0) + (moe_cuts ? 1024 : 0)];
+            std::vector<Seg>& segs = seg_graphs[{T, n_head, waits, far_mode, moe_cuts, lot}];
             if (segs.empty()) {
                 cur_segs = &segs;
                 capturing = true;
