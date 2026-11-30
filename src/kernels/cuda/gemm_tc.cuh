@@ -420,6 +420,7 @@ __global__ void tc_reduce_kernel(const float* __restrict__ part, void* __restric
 // adds into two sums an output (the even and the odd values), its granules in order; the lanes' sums are added over the
 // warp, the warps' in order.  One launch.  X's and W's rows 16-byte aligned, K a multiple of 8.
 constexpr int kRdN = 8;
+constexpr int kRdWarps = 8;   // rd_kernel's block: its warps share a row's sums (RdArgs::wpr at most)
 struct RdArgs {
     const uint16_t* x;
     const uint16_t* w;
@@ -434,9 +435,9 @@ template <bool BF> __device__ __forceinline__ float rd_f(uint32_t word, int hi) 
     if constexpr (BF) return __uint_as_float(v << 16);
     else return __half2float(__ushort_as_half((unsigned short) v));
 }
-template <bool BF> __global__ void __launch_bounds__(256) rd_kernel(const RdArgs a) {
-    __shared__ float part[8][kRdN];
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, rows = 8 / a.wpr;
+template <bool BF> __global__ void __launch_bounds__(kRdWarps * 32) rd_kernel(const RdArgs a) {
+    __shared__ float part[kRdWarps][kRdN];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, rows = kRdWarps / a.wpr;
     const int t = blockIdx.x * rows + warp / a.wpr, sl = warp % a.wpr;
     float acc[kRdN][2];
 #pragma unroll

@@ -413,12 +413,12 @@ void gemm16(const Gemm16& p, const GemmScratch& scratch, void* stream) {
         a.T = (int) p.T;
         a.N = (int) p.N;
         a.K = (int) p.K;
-        a.wpr = 8;
+        a.wpr = gemmk::kRdWarps;   // a row a block: every warp on it
         a.alpha = p.alpha;
         a.beta = p.beta;
         a.flags = p.y_half ? kYHalf : 0;
-        if (p.bf16) rd_kernel<true><<<(unsigned) p.T, 256, 0, st>>>(a);
-        else rd_kernel<false><<<(unsigned) p.T, 256, 0, st>>>(a);
+        if (p.bf16) rd_kernel<true><<<(unsigned) p.T, gemmk::kRdWarps * 32, 0, st>>>(a);
+        else rd_kernel<false><<<(unsigned) p.T, gemmk::kRdWarps * 32, 0, st>>>(a);
     } else {
         launch_tc(kTc[pl.cfg], pl.splits, pl.t_inner, p, ldx, ldy, scratch, st);
     }

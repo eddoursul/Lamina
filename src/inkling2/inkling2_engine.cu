@@ -5998,8 +5998,8 @@ struct Engine {
         for (size_t k = 0; marked && k < R.marks.size(); ++k) {   // (the convolutions' states at each mark's row)
             float* const cp = mark_conv(mb, k);
             const int per = (int) g.conv_channels();
-            ik::conv_at_kernel<<<(unsigned) ((per + 255) / 256), 256, 0, st>>>(cp, kraw, vraw, oraw, fraw, KV, N, C,
-                                                                               R.marks[k].row);
+            ik::conv_at_kernel<<<(unsigned) ((per + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(
+                cp, kraw, vraw, oraw, fraw, KV, N, C, R.marks[k].row);
             mark_out(mb, R.marks[k].host, ring_bytes + (size_t) v * conv_floats * 4, cp, conv_floats * 4,
                      mb.ev_conv[k]);
             mb.conv_used[k] = true;
@@ -6915,8 +6915,8 @@ struct Engine {
     void conv_commit(int rows) {
         const Geometry& g = m->g;
         const int KV = (int) g.kv_width(), N = (int) g.n_embd, per = (int) g.conv_channels();
-        ik::conv_commit_kernel<<<dim3((unsigned) ((per + 255) / 256), (unsigned) visits.size()), 256, 0, st>>>(
-            conv_all, win_raw, KV, N, (int) g.n_conv, rows, kMaxT);
+        ik::conv_commit_kernel<<<dim3((unsigned) ((per + (ik::kTB - 1)) / ik::kTB), (unsigned) visits.size()), ik::kTB,
+                                 0, st>>>(conv_all, win_raw, KV, N, (int) g.n_conv, rows, kMaxT);
     }
     /// The window's first `a` rows stay: the sequence ends after them
     void keep(int a) {

@@ -68,27 +68,28 @@ __device__ __forceinline__ void q8_store(BlockQ8_1* __restrict__ y, int i, float
 }
 
 /// k_add_rms (x += y; h = rms(x) * w, one block of 256 per row) and the q8_1 image of h in the same launch.
-__global__ void __launch_bounds__(256) k_add_rms_q(float* x, const float* y, const float* w, float* h, BlockQ8_1* hq,
-                                                   int n, float eps) {
-    __shared__ float sh[256];
+constexpr int kAddRmsThreads = 256;   // k_add_rms_q's block
+__global__ void __launch_bounds__(kAddRmsThreads) k_add_rms_q(float* x, const float* y, const float* w, float* h,
+                                                              BlockQ8_1* hq, int n, float eps) {
+    __shared__ float sh[kAddRmsThreads];
     float* xr = x + (size_t) blockIdx.x * n;
     const float* yr = y + (size_t) blockIdx.x * n;
     float* hr = h + (size_t) blockIdx.x * n;
     BlockQ8_1* qr = hq + (size_t) blockIdx.x * (n >> 5);
     float s = 0.f;
-    for (int i = threadIdx.x; i < n; i += 256) {
+    for (int i = threadIdx.x; i < n; i += kAddRmsThreads) {
         const float v = xr[i] + yr[i];
         xr[i] = v;
         s += v * v;
     }
     sh[threadIdx.x] = s;
     __syncthreads();
-    for (int o = 128; o > 0; o >>= 1) {
+    for (int o = kAddRmsThreads / 2; o > 0; o >>= 1) {
         if ((int) threadIdx.x < o) sh[threadIdx.x] += sh[threadIdx.x + o];
         __syncthreads();
     }
     const float r = rsqrtf(sh[0] / (float) n + eps);
-    for (int i = threadIdx.x; i < n; i += 256) {
+    for (int i = threadIdx.x; i < n; i += kAddRmsThreads) {
         const float hv = __fmul_rn(__fmul_rn(xr[i], r), w[i]);   // no FMA with the quantizer's
                                                                  // sums: the old h was stored first
         hr[i] = hv;

@@ -448,10 +448,10 @@ __global__ void conv_state_kernel(float* __restrict__ state, const float* __rest
 /// Every visit's states after the first `rows` rows of a decode forward of several: conv_state_kernel's for each of
 /// a visit's four convolutions, from the rows the forward left the visit (`raw`: [visits][K's | V's | the attention's
 /// output | the MoE's], `cap` rows each; `state` as
-/// Engine::Visit::conv).  A block 256 of a visit's 2 KV + 2 N channels.
-__global__ void __launch_bounds__(256) conv_commit_kernel(float* __restrict__ state, const float* __restrict__ raw,
+/// Engine::Visit::conv).  A block kTB of a visit's 2 KV + 2 N channels.
+__global__ void __launch_bounds__(kTB) conv_commit_kernel(float* __restrict__ state, const float* __restrict__ raw,
                                                           int KV, int N, int C, int rows, int cap) {
-    const int v = blockIdx.y, c = blockIdx.x * 256 + threadIdx.x, per = 2 * KV + 2 * N;
+    const int v = blockIdx.y, c = blockIdx.x * kTB + threadIdx.x, per = 2 * KV + 2 * N;
     if (c >= per) return;
     int n, i, before;   // the convolution's width, the channel in it, the channels of the convolutions before it
     if (c < 2 * KV) {
@@ -1226,10 +1226,10 @@ __global__ void __launch_bounds__(256) ring_at_kernel(Cells ring, const uint8_t*
 /// four convolutions the last C - 1 rows of [state | raw], as conv_state_kernel takes them after the whole chunk. `out`
 /// is laid out as Engine::Visit::conv and holds the states from before the chunk where r < C - 1 (read, then written
 /// over in place); the raws are the chunk's [T][KV] and [T][N].  A thread a channel of the visit's 2 KV + 2 N.
-__global__ void __launch_bounds__(256) conv_at_kernel(float* __restrict__ out, const float* __restrict__ kraw,
+__global__ void __launch_bounds__(kTB) conv_at_kernel(float* __restrict__ out, const float* __restrict__ kraw,
                                                       const float* __restrict__ vraw, const float* __restrict__ oraw,
                                                       const float* __restrict__ fraw, int KV, int N, int C, int r) {
-    const int c = blockIdx.x * 256 + threadIdx.x;
+    const int c = blockIdx.x * kTB + threadIdx.x;
     if (c >= 2 * KV + 2 * N) return;
     const int which = c < KV ? 0 : c < 2 * KV ? 1 : c < 2 * KV + N ? 2 : 3;
     const int before = which == 0 ? 0 : which == 1 ? KV : which == 2 ? 2 * KV : 2 * KV + N, n = which < 2 ? KV : N;

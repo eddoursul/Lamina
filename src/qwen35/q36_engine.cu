@@ -1559,7 +1559,7 @@ struct Engine {
         const int N = (int) m->g.n_embd;
         xq_post = false;
         if (fast_k && T <= kGemmT) {
-            q36k::k_add_rms_q<<<T, 256, 0, st>>>(x, y, L.post_norm, h, (K::BlockQ8_1*) xq, N, m->eps);
+            q36k::k_add_rms_q<<<T, q36k::kAddRmsThreads, 0, st>>>(x, y, L.post_norm, h, (K::BlockQ8_1*) xq, N, m->eps);
             il_stale(xq);
             xq_post = true;
             return;
