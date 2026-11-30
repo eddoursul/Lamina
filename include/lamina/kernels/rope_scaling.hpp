@@ -68,7 +68,7 @@ struct RopeScaling {
     double freq_base = 1e7;     ///< `rope.freq_base` (the value pinned by `qsa_freq_base()`)
     double factor = 1.0;        ///< `--rope-scale`: how far past the trained context the run goes
     double freq_scale_in = 0;   ///< `--rope-freq-scale`: the raw ggml knob; 0 = 1/factor
-    double orig_ctx = 262144;   ///< `--yarn-orig-ctx`: the context the model was trained over
+    double orig_ctx = 262144;   ///< `--yarn-orig-ctx`: the context the model was trained over (core::kTrainedContext)
     double ext_factor = 0;      ///< `--yarn-ext-factor`: correction depth; 0 = off, 1 = full YaRN
     double attn_factor = 1.0;   ///< `--yarn-attn-factor`: extra magnitude scale (ggml's attn_factor)
     double beta_fast = 32.0;    ///< `--yarn-beta-fast`

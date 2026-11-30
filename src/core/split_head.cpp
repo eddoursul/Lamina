@@ -150,11 +150,14 @@ bool SplitHead::submit(int T, bool logits, std::string& err) {
     return true;
 }
 
+// how long the head's part on the other card may take before it is given up
+enum : int { kPartTimeoutS = 5 };
+
 bool SplitHead::wait(uint32_t n, std::string& err) {
     const auto t0 = std::chrono::steady_clock::now();
     while (*(volatile uint32_t*) h_done_ < n) {
         platform::cpu_relax();
-        if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(5)) {
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(kPartTimeoutS)) {
             DeviceScope scope(dev_, main_);
             err = std::string("split head: its part never finished (") + cudaGetErrorString(cudaStreamQuery(s_)) + ")";
             return false;

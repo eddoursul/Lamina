@@ -2655,7 +2655,8 @@ struct Engine {
             body();
             return;
         }
-        graph_run(row_graphs[key + (lora_live ? 100000 : 0)], body);   // (the LoRA kernels: graphs of their own)
+        constexpr int kLoraKeys = 100000;   // the LoRA kernels' graphs: keys of their own, above every row count's
+        graph_run(row_graphs[key + (lora_live ? kLoraKeys : 0)], body);
     }
 
     /// One window over the groups' rows.  `verify`: a verify window - the GDN state is read, not written (commit_rows
@@ -4191,6 +4192,7 @@ struct Serve {
     bool in_process = false;                          // the server and the engine in one
                                                       // process (run): the only loan there is
     static constexpr double kLoanWaitMs = 300000.0;   // how long a request waits for a loan to come back
+    enum : int { kLoanPollMs = 20 };                  // that wait's step with no slot decoding
     void enc_back() {
         if (enc_at == nullptr) return;
         enc_on->on();
@@ -4301,7 +4303,7 @@ struct Serve {
                 } else if (q.eof || ms_since(t0) > kLoanWaitMs) {
                     give_up = true;
                 } else if (n_active == 0) {
-                    q.wait_for(std::chrono::milliseconds(20));
+                    q.wait_for(std::chrono::milliseconds(kLoanPollMs));
                 }
             });
             if (got) {
@@ -5155,7 +5157,8 @@ static int run_engine(int argc, char** argv, bool check_only) {
         }
         std::vector<int32_t> toks((size_t) std::max(bench_pp, 1));
         std::mt19937 rng(1234);
-        for (auto& t : toks) t = (int32_t) (rng() % 200000u);
+        constexpr uint32_t kBenchIds = 200000;   // the bench's random ids: under every vocabulary of this path
+        for (auto& t : toks) t = (int32_t) (rng() % kBenchIds);
         for (int rep = 0; rep < 3; ++rep) {
             E.reset();
             const auto t0 = Clock::now();

@@ -779,7 +779,8 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                         "); trying another slot (" + std::to_string(refused) + "/" + std::to_string(kBgenRefusalsMax) +
                         ") (issue #1994)");
                     if (refused > kBgenRefusalsMax)
-                        throw GpuBusy("the engine's batch slots are not free right now; try again in a moment", 5);
+                        throw GpuBusy("the engine's batch slots are not free right now; try again in a moment",
+                                      kSlotsBusyRetryS);
                     {
                         std::lock_guard<std::mutex> lk(slot_mu_);
                         slot_live_[(size_t) *slot] = nullptr;

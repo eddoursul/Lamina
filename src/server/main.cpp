@@ -71,7 +71,7 @@ std::atomic<bool> g_finished{false};   // the clean stop is over (a Windows cons
 
 void request_stop(const char* reason) {
     g_reason = reason;
-    if (g_stops.fetch_add(1) >= 1) std::_Exit(130);   // a second Ctrl+C: no waiting for the engine to free its memory
+    if (g_stops.fetch_add(1) >= 1) std::_Exit(kExitInterrupted);   // no waiting for the engine to free its memory
 }
 
 #ifdef _WIN32
@@ -1309,7 +1309,7 @@ int run(int argc, char** argv) {
         if (f == nullptr || std::fputs((py_dumps(record, false) + "\n").c_str(), f) < 0 || std::fclose(f) != 0) {
             say_err("[lamina] could not write ready file (OSError)");
             stop_all();
-            return 6;
+            return kExitReadyFile;
         }
     }
     int bench_rc = 0;
@@ -1354,7 +1354,7 @@ int run(int argc, char** argv) {
     g_finished = true;
     say("[lamina] stopped");
     if (bench_rc != 0) return bench_rc;
-    return drained ? 0 : 8;
+    return drained ? 0 : kExitNotDrained;
 }
 
 }   // namespace

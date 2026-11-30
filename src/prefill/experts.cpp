@@ -330,7 +330,12 @@ uint64_t ExpertRunner::bytes_for(int64_t chunk, const int32_t* skip) const {
     return bytes_needed(*m.lay, chunk, m.n_expert, m.remote, m.streams) + prefetch_area(chunk, skip);
 }
 
-uint64_t ExpertRunner::area_cap(int64_t chunk, bool fast) { return (uint64_t) chunk * (fast ? 300000ull : 30000ull); }
+// a chunk's token's bytes of prefetch area (area_cap): on an x16 link, on the main GPU's x4
+constexpr uint64_t kAreaTokenX16 = 300000, kAreaTokenX4 = 30000;
+
+uint64_t ExpertRunner::area_cap(int64_t chunk, bool fast) {
+    return (uint64_t) chunk * (fast ? kAreaTokenX16 : kAreaTokenX4);
+}
 
 uint64_t ExpertRunner::prefetch_area(int64_t chunk, const int32_t* skip) const {
     const Impl& m = *impl_;

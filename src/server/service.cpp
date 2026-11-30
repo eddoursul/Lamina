@@ -790,7 +790,7 @@ void Service::ensure_loaded() {
                 throw GpuBusy("the before_load command failed (" + why +
                                   "): the GPU was not given back, so the model "
                                   "was not loaded; try again in a moment",
-                              15);
+                              kGpuBusyRetryS);
             }
             hook_failed = why;
             if (before_load_ignore_failure || !min_free_vram_mib) {
@@ -822,7 +822,7 @@ void Service::ensure_loaded() {
                               " (min_free_vram_mib) - it stays unloaded until "
                               "that is free" +
                               (hook_failed.empty() ? "" : "; the before_load command failed (" + hook_failed + ")"),
-                          15);
+                          kGpuBusyRetryS);
         }
         if (!hook_failed.empty() && !before_load_ignore_failure)
             say("[lamina] the before_load command failed (" + hook_failed + "), but " +

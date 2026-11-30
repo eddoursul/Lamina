@@ -13,6 +13,13 @@
 
 namespace lamina {
 
+/// lamina's exit codes past 0 (stopped cleanly), 1 (an error) and 2 (a usage error)
+enum ExitCode : int {
+    kExitReadyFile = 6,       ///< --ready-file could not be written
+    kExitNotDrained = 8,      ///< a stop whose requests did not finish in time
+    kExitInterrupted = 130,   ///< a second Ctrl+C: no waiting for the engine
+};
+
 enum class ParamKind {
     Bool,    ///< a switch: --x is true, --no-x false, --x=true|false|1|0|yes|no|on|off
     Int,     ///< a whole number

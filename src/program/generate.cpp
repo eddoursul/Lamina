@@ -10,6 +10,8 @@
 #include "lamina/core/control_vector.hpp"
 #include "lamina/core/cuda_fault.hpp"
 #include "lamina/core/expert_cache.hpp"
+#include "lamina/core/geometry.hpp"
+#include "lamina/kernels/rope_scaling.hpp"
 #include "lamina/platform/units.hpp"
 #include "lamina/program/engine.hpp"
 #include "lamina/program/gpu_cards.hpp"
@@ -31,13 +33,13 @@
 
 namespace {
 
-using lamina::kGiB;
-using lamina::kMiB;
 using lamina::program::Options;
 using lamina::program::parse_i64_list;
 
-/// Qwen3.8-Flash-Next's trained context: --serve's --max-context by default.
-constexpr int64_t kTrainedContext = 262144;
+using lamina::core::kTrainedContext;
+static_assert(lamina::kernels::RopeScaling{}.orig_ctx == (double) kTrainedContext, "RoPE scaling's default");
+using lamina::kGiB;
+using lamina::kMiB;
 
 /// --gpu's cards into the options the engine reads: the first card names the main GPU and gives its settings, the
 /// others name the tiers (tier_names, tier_cards).  A --main-gpu after the last --gpu names the main GPU in the first

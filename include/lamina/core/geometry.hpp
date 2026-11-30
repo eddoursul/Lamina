@@ -67,6 +67,9 @@ struct ModelGeometry {
     constexpr int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }
 };
 
+/// Flash-Next's trained context (context_length): --serve's --max-context by default, RoPE scaling's orig_ctx
+inline constexpr int64_t kTrainedContext = 262144;
+
 /// The shape the kernels are compiled for.  A kernel that fixes a dimension at compile time asserts it here.
 inline constexpr ModelGeometry kCompiledGeometry{};
 

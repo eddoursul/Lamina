@@ -55,6 +55,10 @@ namespace {
 constexpr float EPS = 1e-6f;
 static_assert(EPS == (float) lamina::core::kCompiledGeometry.rms_eps, "the model's RMS norm epsilon");
 using Clock = std::chrono::steady_clock;
+enum : int {                // (prvalues: a duration's constructor binds them, as it did the literals)
+    kLayerQueryUs = 2000,   // a waiting layer asks its stream for a fault this often
+    kLayerTimeoutS = 20,    // a layer not rung by then: kVerifyTimedOut
+};
 const bool g_dbg = std::getenv("LAMINA_VERIFY_DEBUG") != nullptr;
 #define VDBG(...)                                                                                                      \
     do {                                                                                                               \
@@ -1358,7 +1362,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             platform::cpu_relax();
             if ((++spins & 1023u) != 0) continue;
             const auto now = Clock::now();
-            if (now - last_flush > std::chrono::microseconds(2000)) {
+            if (now - last_flush > std::chrono::microseconds(kLayerQueryUs)) {
                 last_flush = now;
                 const cudaError_t q = cudaStreamQuery(cs_);
                 if (q != cudaErrorNotReady && *seq < want) {
@@ -1368,7 +1372,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
                 if (watch_ != nullptr && !watch_(watch_user_, err)) return release();
             }
-            if (now - a > std::chrono::seconds(20)) {
+            if (now - a > std::chrono::seconds(kLayerTimeoutS)) {
                 err = kVerifyTimedOut + std::to_string(l);
                 return release();
             }

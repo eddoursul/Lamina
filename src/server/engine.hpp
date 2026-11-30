@@ -54,6 +54,8 @@ struct ClientGone : std::runtime_error {
     ClientGone() : std::runtime_error("the client left") {}
 };
 /// the GPU is in use by another program: a 503 with Retry-After
+inline constexpr int kGpuBusyRetryS = 15;    ///< a 503's Retry-After when the GPU is not ours (another program)
+inline constexpr int kSlotsBusyRetryS = 5;   ///< and when the engine's batch slots are not free
 struct GpuBusy : std::runtime_error {
     GpuBusy(const std::string& m, int retry) : std::runtime_error(m), retry_after(retry) {}
     int retry_after;

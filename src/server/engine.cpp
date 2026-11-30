@@ -21,6 +21,10 @@ namespace {
 namespace proto = program::proto;
 using Clock = std::chrono::steady_clock;
 
+// a loan's answer: with batch slots it comes after the prompt a request is reading (as long as a read can take),
+// without them between two requests; an UNLEND's, after every loan asked for
+constexpr double kLendWaitBatchS = 1800.0, kLendWaitS = 120.0, kUnlendWaitS = 300.0;
+
 // the engine's words for a verifier that cannot go on (its ERR line): it may even print DONE, but must not take another
 // request
 bool verify_lost(const std::string& line) {
@@ -290,7 +294,8 @@ void* LaminaEngine::lend(int device, uint64_t bytes, std::string& why) {
             return nullptr;
         }
         // (with batch slots the answer comes after the prompt a request is reading: as long as a read can take)
-        l = ask("LEND " + std::to_string(device) + " " + std::to_string(bytes), proto::kLent, batch_ ? 1800.0 : 120.0);
+        l = ask("LEND " + std::to_string(device) + " " + std::to_string(bytes), proto::kLent,
+                batch_ ? kLendWaitBatchS : kLendWaitS);
         if (l.empty()) {   // a loan made after all comes straight back
             loan_unanswered_ = true;
             (void) unlend_now();
@@ -325,7 +330,7 @@ void* LaminaEngine::lend(int device, uint64_t bytes, std::string& why) {
 bool LaminaEngine::unlend_now() {
     // UNLEND's answer is the last line of every loan asked for so far: once it is read none is out or to come
     if (in_ == nullptr || ended_.load()) return false;
-    if (ask("UNLEND", proto::kUnlent, 300.0).empty()) {
+    if (ask("UNLEND", proto::kUnlent, kUnlendWaitS).empty()) {
         loan_unanswered_ = !ended_.load();   // (an engine that ended has no loan)
         return false;
     }
