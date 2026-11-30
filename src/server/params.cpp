@@ -2,10 +2,12 @@
 #include "params.hpp"
 
 #include "config.hpp"
+#include "lamina/kernels/sampler.hpp"
 #include "lamina/program/options.hpp"
 #include "remote_model.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <iterator>
@@ -18,6 +20,33 @@ using K = ParamKind;
 // The keys and their options.  Named alike: an option is its key with "-" for "_" (a section's key after the section's
 // name: vision.max_tokens is --vision-max-tokens), but for the sampling defaults (llama.cpp's names) and the spellings
 // kept from before (--lazy, --idle-unload, --open, --mcp-config).
+const std::vector<SamplingRule> kSamplingRules = {
+    {"temperature", false, 0.0, std::nullopt, false, "a number >= 0 (0 = greedy)", true},
+    {"top_p", false, 0.0, 1.0, true, "0 < top_p <= 1", true},
+    {"min_p", false, 0.0, 1.0, false, "0 <= min_p <= 1"},
+    {"presence_penalty", false, 0.0, std::nullopt, false, "a number >= 0"},
+    {"frequency_penalty", false, 0.0, std::nullopt, false, "a number >= 0"},
+    {"repetition_penalty", false, 0.0, std::nullopt, true, "a number > 0 (1 = off)"},
+    {"top_k", true, 1.0, (double) kernels::kTopKMax, false, "an integer 1.." + std::to_string(kernels::kTopKMax), true,
+     "the sampled path takes "},
+    {"penalty_last_n", true, -1.0, std::nullopt, false, "an integer >= -1 (0: off, -1: the whole history)"},
+    {"seed", true, 0.0, std::nullopt, true, "a positive integer", true},
+};
+
+const SamplingRule* sampling_rule(std::string_view key) {
+    for (const SamplingRule& r : kSamplingRules)
+        if (r.key == key) return &r;
+    return nullptr;
+}
+
+bool sampling_ok(const SamplingRule& r, const json& v) {
+    if (!v.is_number()) return false;   // (a bool is none)
+    const double d = v.get<double>();
+    if (r.integer && d != std::floor(d)) return false;
+    if (r.lo_open ? !(d > r.lo) : !(d >= r.lo)) return false;
+    return !r.hi || d <= *r.hi;
+}
+
 const std::vector<Param> kParams = {
     {"", "", "", K::Str, "", "The model"},
     {"--model", "-m", "model", K::Path, "GGUF",

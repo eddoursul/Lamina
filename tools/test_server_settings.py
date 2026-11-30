@@ -30,8 +30,10 @@ OBJECTS = {
 FUNCTIONS = {"mcp.cpp": ("settings_from", "hub_from_config")}
 # keys read through a list of names: for (const char* k : {"exe", ...}) jget(cfg, k)
 LOOPED = re.compile(r'for \(const char\* k : \{([^}]*)\}\)\s*\{?\s*(?:const json& v = )?jget\(cfg, k\)')
-# keys compared in a function of their section: settings_from (mcp), sampling_defaults_from_config (sampling)
-COMPARED = {"mcp.cpp": ("settings_from", "mcp"), "service.cpp": ("sampling_defaults_from_config", "sampling")}
+# keys compared in a function of their section: settings_from (mcp)
+COMPARED = {"mcp.cpp": ("settings_from", "mcp")}
+# the sampling block's keys: kSamplingRules' (params.cpp), by which sampling_defaults_from_config reads it
+RULE = re.compile(r'\{"([a-z_]+)",\s*(?:true|false),')
 # read, and not settings: the config's engine options, the other spelling of mcp_servers, the sampling keys' other
 # spellings (repeat_penalty, repeat_last_n: merged into the table's), and replicas, which a config is refused for
 NOT_SETTINGS = {"args", "mcpServers", "sampling.repeat_penalty", "sampling.repeat_last_n", "replicas"}
@@ -62,6 +64,9 @@ def keys_read() -> set[str]:
     for name, (func, section) in COMPARED.items():
         text = body((SERVER / name).read_text(encoding="utf-8"), func)
         found |= {f"{section}.{k}" for k in re.findall(r'key == "([a-z_]+)"', text)}
+    params = (SERVER / "params.cpp").read_text(encoding="utf-8")
+    rules = params[params.index("const std::vector<SamplingRule> kSamplingRules"):]
+    found |= {f"sampling.{k}" for k in RULE.findall(rules[:rules.index("\n};\n")])}
     return found
 
 

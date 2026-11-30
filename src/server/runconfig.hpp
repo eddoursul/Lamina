@@ -35,9 +35,8 @@ struct ConfigFileError : std::runtime_error {
 /// a key the Settings view lists
 struct Editable {
     std::string_view key;
-    std::string_view kind;   ///< "bool", "int>=0", "num>=0", "enum", "names", "sampling" or "arg"
-    /// "sampling": the server's own rule for the key ("num>=0", "0<x<=1", "0<=x<=1", "1..64"); "arg": its flag
-    std::string_view rule;
+    std::string_view kind;   ///< "bool", "int>=0", "num>=0", "enum", "names", "sampling" (kSamplingRules) or "arg"
+    std::string_view rule;   ///< "arg": its flag
     std::vector<std::string_view> choices;   ///< "enum"
     std::string_view help;
     /// a change applies at once (Service::apply_setting); false: a start-up setting, read when lamina starts

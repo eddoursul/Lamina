@@ -6,6 +6,7 @@
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/platform/units.hpp"
 #include "log.hpp"
+#include "params.hpp"
 #include "prometheus.hpp"
 #include "telemetry.hpp"
 #include "unicode.hpp"   // code point classes and lower case (the loop check's words)
@@ -131,16 +132,9 @@ void check_request_sampling(json& req) {
         const json& rl = jget(req, "repeat_last_n");
         if (jget(req, "penalty_last_n").is_null() && is_int(rl)) req["penalty_last_n"] = rl;
     }
-    const std::pair<const char*, bool> keys[] = {{"temperature", false},
-                                                 {"top_p", false},
-                                                 {"min_p", false},
-                                                 {"presence_penalty", false},
-                                                 {"frequency_penalty", false},
-                                                 {"repetition_penalty", false},
-                                                 {"top_k", true},
-                                                 {"penalty_last_n", true},
-                                                 {"seed", true}};
-    for (const auto& [key, integer] : keys) {
+    for (const SamplingRule& rule : kSamplingRules) {
+        const char* key = rule.key.c_str();
+        const bool integer = rule.integer;
         const json value = jget(req, key);
         if (value.is_null()) continue;
         const std::string what = std::string(key) + ": " + (integer ? "an integer" : "a number");
@@ -183,15 +177,10 @@ json clean_shared_defaults(const json& d) {
             const std::string e = value.is_string() ? value.get<std::string>() : "";
             if (e != "none" && e != "low" && e != "medium" && e != "high")
                 throw RequestError("reasoning_effort: none, low, medium or high");
-        } else if (key == "temperature") {
-            if (!number || !(v >= 0)) throw RequestError("temperature: a number >= 0 (0 = greedy)");
-        } else if (key == "top_p") {
-            if (!number || !(v > 0 && v <= 1)) throw RequestError("top_p: 0 < top_p <= 1");
-        } else if (key == "top_k") {
-            if (!number || v != std::floor(v) || !(v >= 1 && v <= kernels::kTopKMax))
-                throw RequestError("top_k: an integer 1.." + std::to_string(kernels::kTopKMax));
-            value = (int64_t) v;
-        } else if (key == "seed" || key == "max_tokens") {
+        } else if (const SamplingRule* rule = sampling_rule(key); rule != nullptr && rule->shared) {
+            if (!sampling_ok(*rule, value)) throw RequestError(key + ": " + rule->says);
+            value = rule->integer ? json((int64_t) v) : json(v);
+        } else if (key == "max_tokens") {
             if (!number || v != std::floor(v) || v <= 0) throw RequestError(key + ": a positive integer");
             value = (int64_t) v;
         } else if (key == "reasoning_budget_tokens") {   // #123: 0 means no budget, so 0 is allowed here
@@ -201,7 +190,7 @@ json clean_shared_defaults(const json& d) {
         } else {
             throw RequestError("unknown setting '" + key + "'");
         }
-        out[key] = key == "temperature" || key == "top_p" ? json(v) : value;
+        out[key] = value;
     }
     return out;
 }
@@ -227,32 +216,9 @@ json sampling_defaults_from_config(const json& cfg) {
         const double v = number ? value.get<double>() : 0.0;
         const std::string shown = "config sampling." + key + "=" + py_repr_value(value);
         auto bad = [&](const std::string& want) { throw std::runtime_error(shown + ": " + want); };
-        if (key == "temperature") {
-            if (!number || v < 0) bad("expected a number >= 0 (0 = greedy)");
-            out[key] = v;
-        } else if (key == "top_p") {
-            if (!number || !(v > 0 && v <= 1)) bad("expected 0 < top_p <= 1");
-            out[key] = v;
-        } else if (key == "min_p") {
-            if (!number || !(v >= 0 && v <= 1)) bad("expected 0 <= min_p <= 1");
-            out[key] = v;
-        } else if (key == "top_k") {
-            if (!number || v != std::floor(v) || !(v >= 1 && v <= kernels::kTopKMax))
-                bad("the sampled path takes an integer 1.." + std::to_string(kernels::kTopKMax));
-            out[key] = (int64_t) v;
-        } else if (key == "presence_penalty" || key == "frequency_penalty") {
-            if (!number || v < 0) bad("expected a number >= 0");
-            out[key] = v;
-        } else if (key == "repetition_penalty") {
-            if (!number || v <= 0) bad("expected a number > 0 (1 = off)");
-            out[key] = v;
-        } else if (key == "penalty_last_n") {
-            if (!number || v != std::floor(v) || v < -1)
-                bad("expected an integer >= -1 (0: off, -1: the whole history)");
-            out[key] = (int64_t) v;
-        } else if (key == "seed") {
-            if (!number || v != std::floor(v) || v <= 0) bad("expected a positive integer");
-            out[key] = (int64_t) v;
+        if (const SamplingRule* rule = sampling_rule(key)) {
+            if (!sampling_ok(*rule, value)) bad(rule->config_lead + rule->says);
+            out[key] = rule->integer ? json((int64_t) v) : json(v);
         } else {
             log_line(shown + ": unknown key, ignored");
         }

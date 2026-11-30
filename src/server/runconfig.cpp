@@ -7,6 +7,7 @@
 #include "config.hpp"
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/program/gpu_cards.hpp"
+#include "params.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -32,13 +33,13 @@ namespace lamina::runconfig {
 const std::vector<Editable> kEditable = {
     {"sampling.temperature",
      "sampling",
-     "num>=0",
+     "",
      {},
      "Default temperature for requests that send none (0 = greedy; without it the model card's: Qwen 1.0 thinking "
      "and 0.7 not, Inkling 2 1.0; Hy4-flash has none, greedy)"},
-    {"sampling.top_p", "sampling", "0<x<=1", {}, "Default top_p for requests that send none"},
-    {"sampling.top_k", "sampling", "1..64", {}, "Default top_k for requests that send none (1-64)"},
-    {"sampling.min_p", "sampling", "0<=x<=1", {}, "Default min_p for requests that send none"},
+    {"sampling.top_p", "sampling", "", {}, "Default top_p for requests that send none"},
+    {"sampling.top_k", "sampling", "", {}, "Default top_k for requests that send none (1-64)"},
+    {"sampling.min_p", "sampling", "", {}, "Default min_p for requests that send none"},
     {"reasoning_budget_tokens",
      "int>=0",
      "",
@@ -625,11 +626,9 @@ json check(const std::string& key, const json& v, const json& cfg) {
     }
     if (k == "int>=0" || k == "arg") return number(key, v, true);
     if (k == "num>=0") return number(key, v);
-    const std::string_view rule = e->rule;   // a sampling key: the server's own rules
-    if (rule == "num>=0") return as_float(number(key, v));
-    if (rule == "0<x<=1") return as_float(number(key, v, false, 0.0, 1.0, true));
-    if (rule == "0<=x<=1") return as_float(number(key, v, false, 0.0, 1.0));
-    return number(key, v, true, 1.0, (double) kernels::kTopKMax);
+    const SamplingRule& rule = *sampling_rule(after_prefix(key, "sampling.").value_or(key));   // a sampling key
+    const json n = number(key, v, rule.integer, rule.lo, rule.hi, rule.lo_open);
+    return rule.integer ? n : as_float(n);
 }
 
 std::pair<json, std::vector<std::string>> apply(const json& cfg, const json& changes) {
