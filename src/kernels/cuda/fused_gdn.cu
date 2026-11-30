@@ -110,11 +110,12 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_kernel(float* __restrict__ hist
     h[c] = y;
 }
 
-__global__ void __launch_bounds__(256) gdn_ab_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
-                                                     const uint16_t* __restrict__ wb, const float* __restrict__ dt,
-                                                     const float* __restrict__ ssm_a, float* __restrict__ gate,
-                                                     float* __restrict__ beta, int n, int h_v) {
-    const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+constexpr int kAbRows = 8;   // gdn_ab_kernel's rows a block, a warp each
+__global__ void __launch_bounds__(kAbRows * 32)
+gdn_ab_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
+              const float* __restrict__ dt, const float* __restrict__ ssm_a, float* __restrict__ gate,
+              float* __restrict__ beta, int n, int h_v) {
+    const int row = blockIdx.x * kAbRows + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= 2 * h_v) return;
     const bool is_beta = row >= h_v;
     const int r = is_beta ? row - h_v : row;
@@ -160,8 +161,8 @@ void fused_gdn_ab(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         std::fprintf(stderr, "fused_gdn_ab: invalid arguments\n");
         std::exit(1);
     }
-    gdn_ab_kernel<<<(unsigned) ((2 * h_v + 7) / 8), 256, 0, (cudaStream_t) stream>>>(x, w_alpha, w_beta, dt, ssm_a,
-                                                                                     gate, beta, n_embd, h_v);
+    gdn_ab_kernel<<<(unsigned) ((2 * h_v + (kAbRows - 1)) / kAbRows), kAbRows * 32, 0, (cudaStream_t) stream>>>(
+        x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "fused_gdn_ab: %s\n", cudaGetErrorString(e));

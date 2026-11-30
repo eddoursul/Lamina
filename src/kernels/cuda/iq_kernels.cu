@@ -7,11 +7,13 @@
 #include "iq_dot.cuh"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/geometry.hpp"
+#include "lamina/kernels/cpu/hadamard.hpp"
 #include "lamina/kernels/expf_contract.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/k_scales.hpp"
 #include "lamina/kernels/launch.hpp"
+#include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/q8_1_il16.hpp"
 #include "q8_1_il.cuh"
@@ -498,9 +500,9 @@ native_down_il_kernel(const unsigned long long* __restrict__ grp_ptr, const int3
 constexpr int IL_GU_G = 8, IL_GU_NS = 72, IL_DOWN_G = 4, IL_DOWN_NS = 36;
 /// The entries a pass of the interleaved kernels on the current card: 4, and 2 on an RTX 50 (see above)
 int il_pass() {
-    static std::atomic<int8_t> of_device[64] = {};   // (any host thread's launches ask)
+    static std::atomic<int8_t> of_device[kMaxDevices] = {};   // (any host thread's launches ask)
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 2;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) return 2;
     int8_t p = of_device[dev].load(std::memory_order_relaxed);
     if (p == 0) {
         int major = 0;
@@ -558,19 +560,21 @@ native_gu_h_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t
 }
 
 // The plan's entries' h: 128 values a warp, signs and rotation in registers, each register a q8_1 block
-__global__ void __launch_bounds__(256) h_rotate_q8_1_kernel(const float* __restrict__ hf, block_q8_1* __restrict__ hq,
-                                                            const float* __restrict__ signs, float scale,
-                                                            const int32_t* __restrict__ grp_start,
-                                                            const int32_t* __restrict__ n_groups, int n_ff) {
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, parts = n_ff / 128;
-    const int i = blockIdx.x * 8 + warp, e = grp_start[0] + i / parts, b = i % parts;
+constexpr int kHadRows = 8;   // the Hadamard rotations' blocks of 128 a block, a warp each
+__global__ void __launch_bounds__(kHadRows * 32) h_rotate_q8_1_kernel(const float* __restrict__ hf,
+                                                                      block_q8_1* __restrict__ hq,
+                                                                      const float* __restrict__ signs, float scale,
+                                                                      const int32_t* __restrict__ grp_start,
+                                                                      const int32_t* __restrict__ n_groups, int n_ff) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, parts = n_ff / cpu::kHadamardBlock;
+    const int i = blockIdx.x * kHadRows + warp, e = grp_start[0] + i / parts, b = i % parts;
     if (e >= grp_start[*n_groups]) return;
-    const float* h = hf + (size_t) e * n_ff + b * 128;
+    const float* h = hf + (size_t) e * n_ff + b * cpu::kHadamardBlock;
     float v[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int at = j * 32 + lane;
-        v[j] = signs != nullptr ? h[at] * signs[b * 128 + at] : h[at];
+        v[j] = signs != nullptr ? h[at] * signs[b * cpu::kHadamardBlock + at] : h[at];
     }
     fwht128_warp(v, lane, scale);
     block_q8_1* y = hq + (size_t) e * (n_ff / 32) + b * 4;
@@ -584,18 +588,18 @@ template <> __device__ __forceinline__ float had_ld<__half>(const __half* p) { r
 template <typename T> __device__ __forceinline__ void had_st(T* p, float v) { *p = v; }
 template <> __device__ __forceinline__ void had_st<__half>(__half* p, float v) { *p = __float2half(v); }
 template <typename T>
-__global__ void __launch_bounds__(256) hadamard_rows_kernel(const T* x, T* y, const float* __restrict__ signs,
-                                                            float scale, int64_t rows, int64_t width) {
+__global__ void __launch_bounds__(kHadRows * 32) hadamard_rows_kernel(const T* x, T* y, const float* __restrict__ signs,
+                                                                      float scale, int64_t rows, int64_t width) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int64_t i = (int64_t) blockIdx.x * 8 + warp, parts = width / 128, row = i / parts;
+    const int64_t i = (int64_t) blockIdx.x * kHadRows + warp, parts = width / cpu::kHadamardBlock, row = i / parts;
     if (row >= rows) return;
     const int b = (int) (i % parts);
-    const int64_t r0 = row * width + b * 128;
+    const int64_t r0 = row * width + b * cpu::kHadamardBlock;
     float v[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int at = j * 32 + lane;
-        v[j] = signs != nullptr ? had_ld<T>(x + r0 + at) * signs[b * 128 + at] : had_ld<T>(x + r0 + at);
+        v[j] = signs != nullptr ? had_ld<T>(x + r0 + at) * signs[b * cpu::kHadamardBlock + at] : had_ld<T>(x + r0 + at);
     }
     fwht128_warp(v, lane, scale);
 #pragma unroll
@@ -1290,7 +1294,7 @@ void launch_iq3_s_il(const uint8_t* w, size_t rb, const void* x_q8_1, const void
 
 void iq_mmvq_il(int t, const void* w, const void* x_q8_1, const void* x_il, float* y, int n_in, int n_out, int ncols,
                 void* stream, int rows) {
-    if (t != GgmlType::IQ3_S || ncols < 1 || ncols > 8 || n_in % 256 != 0) {
+    if (t != GgmlType::IQ3_S || ncols < 1 || ncols > kMmvqMaxCols || n_in % 256 != 0) {
         std::fprintf(stderr, "iq_mmvq_il: type %d, %d columns are not supported\n", t, ncols);
         std::exit(1);
     }
@@ -1438,17 +1442,17 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff, bool rotated) {
 
 void hadamard_rows(const float* x, float* y, int64_t rows, int64_t width, const float* signs, void* stream) {
     if (rows <= 0) return;
-    const unsigned blocks = (unsigned) ((rows * (width / 128) + 7) / 8);
-    hadamard_rows_kernel<float>
-        <<<blocks, 256, 0, (cudaStream_t) stream>>>(x, y, signs, 1.0f / std::sqrt(128.0f), rows, width);
+    const unsigned blocks = (unsigned) ((rows * (width / cpu::kHadamardBlock) + (kHadRows - 1)) / kHadRows);
+    hadamard_rows_kernel<float><<<blocks, kHadRows * 32, 0, (cudaStream_t) stream>>>(
+        x, y, signs, 1.0f / std::sqrt((float) cpu::kHadamardBlock), rows, width);
     check("hadamard_rows");
 }
 
 void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, const float* signs, void* stream) {
     if (rows <= 0) return;
-    const unsigned blocks = (unsigned) ((rows * (width / 128) + 7) / 8);
-    hadamard_rows_kernel<__half><<<blocks, 256, 0, (cudaStream_t) stream>>>((const __half*) x, (__half*) x, signs,
-                                                                            1.0f / std::sqrt(128.0f), rows, width);
+    const unsigned blocks = (unsigned) ((rows * (width / cpu::kHadamardBlock) + (kHadRows - 1)) / kHadRows);
+    hadamard_rows_kernel<__half><<<blocks, kHadRows * 32, 0, (cudaStream_t) stream>>>(
+        (const __half*) x, (__half*) x, signs, 1.0f / std::sqrt((float) cpu::kHadamardBlock), rows, width);
     check("hadamard_rows_f16");
 }
 
@@ -1512,7 +1516,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         return;
     }
     if (L.had_block > 0) {   // Hadamard-folded: the trellis formats, at the geometry their kernels take
-        if (L.had_block != 128 || L.n_embd != lamina::core::kCompiledGeometry.n_embd ||
+        if (L.had_block != cpu::kHadamardBlock || L.n_embd != lamina::core::kCompiledGeometry.n_embd ||
             L.n_ff != lamina::core::kCompiledGeometry.n_ff) {
             std::fprintf(stderr, "native_expert_grouped: a rotation of %d over %lld x %lld\n", L.had_block,
                          (long long) L.n_embd, (long long) L.n_ff);
@@ -1527,8 +1531,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #undef LAMINA_GU_H
         // clang-format on
         check("native_expert_grouped/gu");
-        h_rotate_q8_1_kernel<<<(unsigned) (((size_t) cap_entries * parts + 7) / 8), 256, 0, s>>>(
-            hf, hq, L.d_signs, 1.0f / std::sqrt(128.0f), grp_start, n_groups, (int) L.n_ff);
+        h_rotate_q8_1_kernel<<<(unsigned) (((size_t) cap_entries * parts + (kHadRows - 1)) / kHadRows), kHadRows * 32,
+                               0, s>>>(hf, hq, L.d_signs, 1.0f / std::sqrt((float) cpu::kHadamardBlock), grp_start,
+                                       n_groups, (int) L.n_ff);
         check("native_expert_grouped/rotate");
         // clang-format off
 #define LAMINA_DOWN_H(T) case T: native_down_sub_kernel<T, 8, 40><<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;

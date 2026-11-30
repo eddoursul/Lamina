@@ -1143,7 +1143,7 @@ bool load_spark(const std::string& path, const Model& m, Spark& s, std::string& 
         loader.reset(new Loader(*gm));
     }
     SparkFile L{loader.get(), mtp ? &st : nullptr};
-    if (s.R != 256 || !L.has("markov_w1.weight"))
+    if (s.R != ik::kMarkovRank || !L.has("markov_w1.weight"))
         return no("no Markov head of rank 256 (the model's own DSpark has one)");
     if (s.block != kMaxT)
         return no("a block of " + std::to_string(s.block) + " rows, where the kernels take " + std::to_string(kMaxT));
@@ -4900,7 +4900,9 @@ struct Engine {
     }
     /// a.n inputs' norms of T rows: a block a row, or for a chunk's rows (no q8_1 image) a warp a row
     void norm(const ik::NormIn& a, int T, bool rows) {
-        if (rows) ik::norm_rows_kernel<<<dim3((unsigned) ((T + 7) / 8), (unsigned) a.n), 256, 0, st>>>(a, T);
+        if (rows)
+            ik::norm_rows_kernel<<<dim3((unsigned) ((T + (ik::kNormRows - 1)) / ik::kNormRows), (unsigned) a.n),
+                                   ik::kNormRows * 32, 0, st>>>(a, T);
         else ik::norm_kernel<<<dim3((unsigned) T, (unsigned) a.n), row4(), 0, st>>>(a);
     }
     /// A part of a step, timed apart at level 3 (the step's own name then holds what follows its last part)
@@ -6212,7 +6214,7 @@ struct Engine {
             CK(cudaFree(cols));
         }
         // then as bytes
-        ik::head_m8_kernel<<<(unsigned) V, 256, 0, st>>>(M, b.M8, b.mscale, (int) R_);
+        ik::head_m8_kernel<<<(unsigned) V, ik::kMarkovRank, 0, st>>>(M, b.M8, b.mscale, (int) R_);
         CK(cudaStreamSynchronize(st));
         CK(cudaFree(M));
     }
@@ -6324,7 +6326,7 @@ struct Engine {
             ik::head_step_kernel<<<1, 256, 0, st>>>(si);
             ik::VocabIn vi{
                 b.base + (size_t) i * (size_t) V, b.c0, b.mscale, b.M8, b.lat, b.vpart, V, R_, s.cap, ctl + 2};
-            ik::head_vocab_kernel<<<(unsigned) nb, 256, 0, st>>>(vi);
+            ik::head_vocab_kernel<<<(unsigned) nb, ik::kTB, 0, st>>>(vi);
             ik::head_pick_kernel<<<1, 1024, 0, st>>>(b.vpart, nb, b.out + 2 * (i - 1), prev, ctl, i - 1);
         }
         tick("drafter: the head's steps");

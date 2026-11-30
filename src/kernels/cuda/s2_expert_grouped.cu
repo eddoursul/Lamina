@@ -512,12 +512,14 @@ down_grouped_t_kernel(const unsigned long long* __restrict__ grp_ptr, const int3
 
 namespace {
 // Groups built on the device when every expert is resident at `base + id * blob` (the MTP layer):
-// one block of 128 threads, groups in first-appearance order, entries of a group in routing order.
+// one block of kResidentEntries threads, groups in first-appearance order, entries of a group in routing order.
+constexpr int kResidentEntries = 128;
 __global__ void group_resident_kernel(const int32_t* __restrict__ ids, int n, int k_per_tok, const uint8_t* base,
                                       long long blob, unsigned long long* __restrict__ grp_ptr,
                                       int32_t* __restrict__ grp_start, int32_t* __restrict__ counts,
                                       int32_t* __restrict__ ent_dst, int32_t* __restrict__ ent_tok) {
-    __shared__ int e_s[128], first_s[128], size_s[128], gidx_s[128], gstart_s[129];
+    __shared__ int e_s[kResidentEntries], first_s[kResidentEntries], size_s[kResidentEntries], gidx_s[kResidentEntries],
+        gstart_s[kResidentEntries + 1];
     const int i = threadIdx.x;
     const int e = i < n ? ids[i] : -1;
     e_s[i] = e;
@@ -562,12 +564,12 @@ __global__ void group_resident_kernel(const int32_t* __restrict__ ids, int n, in
 void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t* base, int64_t blob,
                         unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst,
                         int32_t* ent_tok, void* stream) {
-    if (n < 1 || n > 128) {
+    if (n < 1 || n > kResidentEntries) {
         std::fprintf(stderr, "moe_group_resident: n must be 1..128\n");
         std::exit(1);
     }
-    group_resident_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ids, n, k_per_tok, base, (long long) blob, grp_ptr,
-                                                                grp_start, counts, ent_dst, ent_tok);
+    group_resident_kernel<<<1, kResidentEntries, 0, (cudaStream_t) stream>>>(
+        ids, n, k_per_tok, base, (long long) blob, grp_ptr, grp_start, counts, ent_dst, ent_tok);
     check("moe_group_resident", stream);
 }
 

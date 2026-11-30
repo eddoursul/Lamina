@@ -25,6 +25,7 @@
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/f16_bits.hpp"
+#include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_router.hpp"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -383,8 +384,8 @@ void native_router_top10(const float* logits, int32_t* ids, float* weights, void
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 void verify_router(const VerifyRouterArgs& a, void* stream) {
-    if (!stream || a.n_tok < 1 || a.n_tok > 8 || a.n_expert != kExperts || a.n_embd <= 0 || a.n_embd % 512 != 0 ||
-        !a.x || !a.w || !a.logits || !a.ids || !a.weights || !a.seq || !a.counter ||
+    if (!stream || a.n_tok < 1 || a.n_tok > kMmvqMaxCols || a.n_expert != kExperts || a.n_embd <= 0 ||
+        a.n_embd % 512 != 0 || !a.x || !a.w || !a.logits || !a.ids || !a.weights || !a.seq || !a.counter ||
         (a.plan && (!a.res || !a.slot_ptr)))
         throw std::invalid_argument("verify_router: 1..8 tokens, 512 experts, n_embd a multiple of 512, and buffers");
     if ((a.xk_out != nullptr &&
@@ -406,7 +407,7 @@ void verify_router(const VerifyRouterArgs& a, void* stream) {
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 void verify_router_bias_update(const float* logits, const float* predicted, int n_tok, float* bias, void* stream) {
-    if (!stream || n_tok < 1 || n_tok > 8 || !logits || !predicted || !bias)
+    if (!stream || n_tok < 1 || n_tok > kMmvqMaxCols || !logits || !predicted || !bias)
         throw std::invalid_argument("verify_router_bias_update: 1..8 tokens and buffers");
     bias_update<<<1, kExperts, 0, static_cast<cudaStream_t>(stream)>>>(logits, predicted, n_tok, 0.125f / (float) n_tok,
                                                                        bias);

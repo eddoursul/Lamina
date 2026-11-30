@@ -45,11 +45,12 @@ using lamina::kernels::warp_sum;
 
 constexpr int kMaxT = lamina::inkling2::sizes::kMaxT;         // rows a forward takes at most (native_mmvq's columns)
 constexpr int kHeadDim = lamina::inkling2::sizes::kHeadDim;   // a head's values
-constexpr int kBlk = lamina::inkling2::sizes::kBlk;           // block inputs a mix reads at most (the
-                                                              // embedding and three blocks' outputs)
-constexpr int kTB = lamina::inkling2::sizes::kTB;             // threads of the row kernels
-constexpr int kWide = lamina::inkling2::sizes::kWide;         // of those whose time is their threads' loop
-                                                              // over a row: the mix, the norm, the bias
+constexpr int kMarkovRank = lamina::inkling2::sizes::kMarkovRank;   // the Markov head's rank
+constexpr int kBlk = lamina::inkling2::sizes::kBlk;                 // block inputs a mix reads at most (the
+                                                                    // embedding and three blocks' outputs)
+constexpr int kTB = lamina::inkling2::sizes::kTB;                   // threads of the row kernels
+constexpr int kWide = lamina::inkling2::sizes::kWide;               // of those whose time is their threads' loop
+                                                                    // over a row: the mix, the norm, the bias
 
 // An element of a kernel parameter's small array by a value known only at run time.  Indexing the array itself
 // (a.x[c]) makes the compiler copy the struct onto every thread's stack - local memory written and read by each
@@ -377,9 +378,10 @@ __global__ void __launch_bounds__(kWide) mix_norm_kernel(MixIn m, NormIn a) {
 /// block a row would be thousands of small blocks.  A lane holds the 16-byte loads i4 = 32 w + lane of its row (N <=
 /// 128 kNormW values); the row's sum of squares is norm_kernel's - each of its warps' sums by this warp's shuffles,
 /// then those sums' own.  Grid (ceil(T / 8), n), block 256.
-constexpr int kNormW = 32;   // 16-byte loads a lane at most: rows of up to 4,096 values
-__global__ void __launch_bounds__(256) norm_rows_kernel(NormIn a, int T) {
-    const int t = blockIdx.x * 8 + (threadIdx.x >> 5), c = blockIdx.y, lane = threadIdx.x & 31;
+constexpr int kNormW = 32;     // 16-byte loads a lane at most: rows of up to 4,096 values
+constexpr int kNormRows = 8;   // norm_rows_kernel's rows a block, a warp each
+__global__ void __launch_bounds__(kNormRows * 32) norm_rows_kernel(NormIn a, int T) {
+    const int t = blockIdx.x * kNormRows + (threadIdx.x >> 5), c = blockIdx.y, lane = threadIdx.x & 31;
     if (t >= T) return;
     const int n4 = a.N / 4, nw = (n4 + 31) / 32;
     const float* x = at3(a.x, c) + (size_t) t * a.N;

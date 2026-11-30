@@ -21,6 +21,7 @@
 #pragma once
 
 #include "lamina/core/geometry.hpp"
+#include "lamina/kernels/native_mmvq.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -121,7 +122,7 @@ void s2_expert_vnni_q(const uint8_t* blob, const ActQ& a1, float* out, ExpertScr
 /// window routes ~1.5 tokens to each distinct expert). The 1.38 MB blob is read and its 2-bit codes unpacked
 /// ONCE per block for all tokens; only the VNNI dot and the accumulation run per token. Every token's output
 /// is bitwise equal to `s2_expert_vnni_q` on that token (same operation order per token).
-inline constexpr int MAXT = 8;
+inline constexpr int MAXT = kMmvqMaxCols;
 void s2_expert_gu_rows(const uint8_t* blob, const ActQ& a1, float* ff, int r0, int r1);
 void s2_expert_down_rows(const uint8_t* blob, const ActQ& a2, float* out, int r0, int r1);
 

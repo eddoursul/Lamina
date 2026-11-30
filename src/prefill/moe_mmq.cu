@@ -2,6 +2,7 @@
 // from the pinned llama.cpp checkout the build already takes ggml from; src/prefill/ggml_cuda_host.cu supplies the
 // few host symbols of ggml-cuda.cu it references.
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/kernels/cpu/hadamard.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
 
 #include "common.cuh"
@@ -347,7 +348,7 @@ void quantize_f16(const uint16_t* x, const int32_t* ids, void* xq, int t, int64_
     const dim3 grid((unsigned) rows, (unsigned) ((ne0 + 4 * B - 1) / (4 * B)));
     const cudaStream_t s = (cudaStream_t) stream;
     const half* h = (const half*) x;
-    const float scale = 1.0f / sqrtf(128.0f);
+    const float scale = 1.0f / sqrtf((float) lamina::kernels::cpu::kHadamardBlock);
 #define LAMINA_QF16(L)                                                                                                 \
     (signs != nullptr                                                                                                  \
          ? quantize_mmq_q8_1_f16<L, true><<<grid, B, 0, s>>>(h, ids, xq, cols, ld, ne0, (int) rows, signs, scale)      \
@@ -629,7 +630,7 @@ void swiglu_quantize(const float* gu, void* xq, int t, int64_t rows, int64_t n_f
     constexpr int B = CUDA_QUANTIZE_BLOCK_SIZE_MMQ;
     const dim3 grid((unsigned) rows, (unsigned) ((ne0 + 4 * B - 1) / (4 * B)));
     const cudaStream_t s = (cudaStream_t) stream;
-    const float scale = 1.0f / sqrtf(128.0f);
+    const float scale = 1.0f / sqrtf((float) lamina::kernels::cpu::kHadamardBlock);
 #define LAMINA_SWQ(L)                                                                                                  \
     (signs != nullptr                                                                                                  \
          ? swiglu_quantize_mmq_q8_1<L, false, true><<<grid, B, 0, s>>>(gu, xq, n_ff, ne0, (int) rows, signs, scale)    \

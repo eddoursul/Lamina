@@ -14,6 +14,7 @@
 #include "lamina/kernels/cpu/kq_avx2.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
+#include "lamina/kernels/native_mmvq.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -27,7 +28,7 @@
 namespace lamina::kernels::cpu {
 namespace {
 
-constexpr int MAXT = 8;   // the verify window's tokens per group (kVerifyMaxT)
+constexpr int MAXT = kMmvqMaxCols;   // the verify window's tokens per group
 
 inline float h2f(ggml_half h) {
     uint16_t u;

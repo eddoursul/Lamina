@@ -106,7 +106,7 @@ using lamina::core::hmapped;
 using lamina::core::soft;
 using lamina::core::stream_new;
 
-constexpr int kMaxT = 8;                       // rows a forward takes at most (native_mmvq's columns)
+constexpr int kMaxT = K::kMmvqMaxCols;         // rows a forward takes at most
 constexpr int kTail = 16;                      // the indexer's per-cell value / gate rows kept (four groups of 4)
 constexpr int kScoreBlocks = 128;              // the indexer scores' grid (a grid-stride loop over the groups)
 constexpr float kEngramEps = 1.1920929e-07f;   // the reference's unset RMSNorm eps: FLT_EPSILON
@@ -2084,8 +2084,9 @@ struct Engine {
                                                          l.theta, mr);
             quant(qnope, (int64_t) T * H, g.nope(), qnq);
         }
-        hy4k::k_head_q8_0_w2<<<(unsigned) ((H * hy4k::kLatent + 15) / 16), 256, 0, st>>>(
-            l.k_b.d, qnq, qabs, H, (int) g.nope(), hy4k::kLatent, H * hy4k::kKvRow, hy4k::kKvRow, T);
+        hy4k::k_head_q8_0_w2<<<(unsigned) ((H * hy4k::kLatent + (2 * hy4k::kRowWarps - 1)) / (2 * hy4k::kRowWarps)),
+                               hy4k::kThreads, 0, st>>>(l.k_b.d, qnq, qabs, H, (int) g.nope(), hy4k::kLatent,
+                                                        H * hy4k::kKvRow, hy4k::kKvRow, T);
         if (br) join(sb1, sb2);
         ph(4);
         if (H % hy4p::kQRows == 0) {   // on the tensor cores, the cells in splits of `per`
@@ -2107,8 +2108,9 @@ struct Engine {
         }
         ph(6);
         if (!fz || H % hy4p::kQRows != 0) quant(att, (int64_t) T * H, hy4k::kLatent, attq);
-        hy4k::k_head_q8_0_w2<<<(unsigned) ((H * g.v_head + 15) / 16), 256, 0, st>>>(
-            l.v_b.d, attq, o, H, hy4k::kLatent, (int) g.v_head, H * (int) g.v_head, (int) g.v_head, T);
+        hy4k::k_head_q8_0_w2<<<(unsigned) ((H * g.v_head + (2 * hy4k::kRowWarps - 1)) / (2 * hy4k::kRowWarps)),
+                               hy4k::kThreads, 0, st>>>(l.v_b.d, attq, o, H, hy4k::kLatent, (int) g.v_head,
+                                                        H * (int) g.v_head, (int) g.v_head, T);
         if (fz && (H * g.v_head) % 32 == 0) {
             hy4k::k_gate_mul_q<<<blocks((int64_t) T * H * g.v_head), hy4k::kThreads, 0, st>>>(
                 o, gt, reinterpret_cast<K::BlockQ8_1*>(oq), (int64_t) T * H * g.v_head);
@@ -2139,11 +2141,12 @@ struct Engine {
         hy4k::k_pool_rows<<<T, 128, 0, is>>>(l.tail, kTail, idd, pool_n, l.ape, l.ipool_norm, g.eps, l.theta,
                                              (int) g.n_rot, pos_d, l.pooled, mr);
         const int reach = (int) (g.idx_top_k / pool_n - (g.idx_tail ? 1 : 0));
-        hy4k::k_gemv_f32<<<dim3((unsigned) ((ih + 7) / 8), T), 256, 0, is>>>(l.iproj, xn, iw, N, ih,
-                                                                             1.0f / sqrtf((float) (idd * ih)));
+        hy4k::
+            k_gemv_f32<<<dim3((unsigned) ((ih + (hy4k::kGemvRows - 1)) / hy4k::kGemvRows), T), hy4k::kThreads, 0, is>>>(
+                l.iproj, xn, iw, N, ih, 1.0f / sqrtf((float) (idd * ih)));
         const size_t smem = ((size_t) ih * idd + ih) * sizeof(float);
-        hy4k::k_index_scores_pos<<<dim3(kScoreBlocks, T), 256, smem, is>>>(iq, iw, l.pooled, pos_d, pool_n, reach, ih,
-                                                                           idd, scores, (int) (ctx / pool_n));
+        hy4k::k_index_scores_pos<<<dim3(kScoreBlocks, T), hy4k::kThreads, smem, is>>>(
+            iq, iw, l.pooled, pos_d, pool_n, reach, ih, idd, scores, (int) (ctx / pool_n));
         hy4k::k_select_cells<<<T, 1024, 0, is>>>(scores, (int) (ctx / pool_n), pos_d, pool_n, reach, cells_sel,
                                                  (int) g.idx_top_k, n_sel);
     }
@@ -2169,10 +2172,12 @@ struct Engine {
         const bool br = br_on();
         cudaStream_t s1 = br ? sb1 : st;
         if (br) fork(sb1);   // the router and its picks beside routed_down
-        hy4k::k_gemv_f32<<<dim3((unsigned) ((E + 7) / 8), T), 256, 0, s1>>>(l.router, xn, logits_r, N, E, 1.f);
-        if (E <= 1024 && Kk <= 32)
-            hy4k::k_route_w<<<(unsigned) ((T + 7) / 8), 256, 0, s1>>>(logits_r, l.bias, E, Kk, g.w_norm, g.w_scale, T,
-                                                                      ids, wts);
+        hy4k::
+            k_gemv_f32<<<dim3((unsigned) ((E + (hy4k::kGemvRows - 1)) / hy4k::kGemvRows), T), hy4k::kThreads, 0, s1>>>(
+                l.router, xn, logits_r, N, E, 1.f);
+        if (E <= 32 * hy4k::kRoutePer && Kk <= 32)   // (a pick a lane)
+            hy4k::k_route_w<<<(unsigned) ((T + (hy4k::kRowWarps - 1)) / hy4k::kRowWarps), hy4k::kThreads, 0, s1>>>(
+                logits_r, l.bias, E, Kk, g.w_norm, g.w_scale, T, ids, wts);
         else
             hy4k::k_route<<<T, std::max(32, ((E + 31) / 32) * 32), 0, s1>>>(logits_r, l.bias, E, Kk, g.w_norm,
                                                                             g.w_scale, ids, wts);
@@ -2305,12 +2310,12 @@ struct Engine {
     static void group_slots(const int32_t* ids_, int n_ent, int K_, int E_, const int32_t* slot_of,
                             const uint8_t* slots, size_t stride, unsigned long long* gptr, int32_t* gstart,
                             int32_t* ngroups, int32_t* edst, int32_t* etok, cudaStream_t s_) {
-        if (E_ <= 512 && n_ent <= 128)
-            lamina::kernels::group_scan<true>
-                <<<1, 512, 0, s_>>>(ids_, n_ent, K_, E_, slot_of, slots, stride, gptr, gstart, ngroups, edst, etok);
+        if (E_ <= K::kGroupScanExperts && n_ent <= K::kGroupScanEntries)
+            lamina::kernels::group_scan<true><<<1, K::kGroupScanExperts, 0, s_>>>(
+                ids_, n_ent, K_, E_, slot_of, slots, stride, gptr, gstart, ngroups, edst, etok);
         else
-            lamina::kernels::group_serial<1024, true>
-                <<<1, 512, 0, s_>>>(ids_, n_ent, K_, E_, slot_of, slots, stride, gptr, gstart, ngroups, edst, etok);
+            lamina::kernels::group_serial<1024, true><<<1, K::kGroupScanExperts, 0, s_>>>(
+                ids_, n_ent, K_, E_, slot_of, slots, stride, gptr, gstart, ngroups, edst, etok);
     }
     /// iHC's post of the decode's T rows: X += y * post, a thread a column of every stream
     void hc_post(int T) {
@@ -4364,8 +4369,9 @@ struct Prompt {
         const int keep = std::min(T, kTail);
         hy4k::k_tail_store<<<keep, 128, 0, st>>>(iv + (size_t) (T - keep) * idd, ig + (size_t) (T - keep) * idd, l.tail,
                                                  posc + (T - keep), kTail, idd);
-        hy4k::k_gemv_f32<<<dim3((unsigned) ((ih + 7) / 8), T), 256, 0, st>>>(l.iproj, xn, iw, N, ih,
-                                                                             1.0f / sqrtf((float) (idd * ih)));
+        hy4k::
+            k_gemv_f32<<<dim3((unsigned) ((ih + (hy4k::kGemvRows - 1)) / hy4k::kGemvRows), T), hy4k::kThreads, 0, st>>>(
+                l.iproj, xn, iw, N, ih, 1.0f / sqrtf((float) (idd * ih)));
         const int reach = (int) (g.idx_top_k / pool_n - (g.idx_tail ? 1 : 0));
         const int ld = (int) (E.ctx / pool_n);
         for (int r0 = 0; r0 < T; r0 += R) {
@@ -4374,14 +4380,16 @@ struct Prompt {
             static const bool f32 = std::getenv("LAMINA_HY4_IDX_F32") != nullptr;   // the decode's FP32 scores (A/B)
             if (vis_max > reach && f32) {
                 const size_t smem = ((size_t) ih * idd + ih) * sizeof(float);
-                hy4k::k_index_scores_pos<<<dim3(kScoreBlocks, rr), 256, smem, st>>>(
+                hy4k::k_index_scores_pos<<<dim3(kScoreBlocks, rr), hy4k::kThreads, smem, st>>>(
                     iq + (size_t) r0 * ih * idd, iw + (size_t) r0 * ih, l.pooled, posc + r0, pool_n, reach, ih, idd,
                     scores, ld);
             } else if (vis_max > reach) {
                 const int splits = std::max(1, std::min(64, (vis_max + 1023) / 1024));
                 const int per = (vis_max + splits - 1) / splits / hy4p::kIdxTile * hy4p::kIdxTile + hy4p::kIdxTile;
-                hy4p::k_index_scores_mma<<<dim3((unsigned) ((rr + 7) / 8), (unsigned) splits), 256, 0, st>>>(
-                    iq, iw, l.pooled, posc, pool_n, reach, r0, rr, per, scores, ld);
+                hy4p::k_index_scores_mma<<<dim3((unsigned) ((rr + (hy4k::kRowWarps - 1)) / hy4k::kRowWarps),
+                                                (unsigned) splits),
+                                           hy4k::kThreads, 0, st>>>(iq, iw, l.pooled, posc, pool_n, reach, r0, rr, per,
+                                                                    scores, ld);
             }
             hy4k::k_select_cells<<<rr, 1024, 0, st>>>(scores, ld, posc + r0, pool_n, reach,
                                                       cells + (size_t) r0 * g.idx_top_k, (int) g.idx_top_k,

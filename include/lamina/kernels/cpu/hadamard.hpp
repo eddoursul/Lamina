@@ -14,6 +14,9 @@
 
 namespace lamina::kernels::cpu {
 
+/// The block the rotation runs over: the one the format's files use, the kernels' registers and warps are cut for
+inline constexpr int kHadamardBlock = 128;
+
 struct HadamardSpec {
     int block = 0;                             ///< 0: no Hadamard-folded experts
     std::map<int, std::vector<float>> signs;   ///< width -> +1/-1 per input value (none: identity signs)

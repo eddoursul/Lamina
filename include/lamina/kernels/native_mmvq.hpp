@@ -3,6 +3,12 @@
 #include <cstddef>
 
 namespace lamina::kernels {
+/// The rows (tokens) one product takes at most, and with them a forward: a decode or verify window's, the
+/// kernels' and the CPU rows' bounds
+inline constexpr int kMmvqMaxCols = 8;
+}   // namespace lamina::kernels
+
+namespace lamina::kernels {
 
 // Native GGUF Q2_0, Q4_0, Q5_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL
 // and IQ4_XS / CUDA Q8_1 adapters, pinned to llama.cpp

@@ -64,7 +64,7 @@ __global__ void apply(const float* x, float* out, int rows, int width, int n_rot
 }   // namespace
 // one table per device (a layer split runs the rope kernels on several): set and read for the current device
 namespace {
-constexpr int kMropeDevices = 64;
+constexpr int kMropeDevices = kMaxDevices;
 std::atomic<const int32_t*> mrope_tab[kMropeDevices] = {};
 int mrope_dev() {
     int d = 0;

@@ -33,7 +33,8 @@ using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 
 constexpr int kThreads = 256;
-constexpr int kAttnChunk = 32;   // cells a block of the latent attention takes (a warp's lanes)
+constexpr int kRowWarps = kThreads / 32;   // the warp-a-row kernels' warps a block
+constexpr int kAttnChunk = 32;             // cells a block of the latent attention takes (a warp's lanes)
 constexpr int kKvRow = 576;      // halves of a cached latent row (kv_lora 512 + n_rot 64): the kernels' fixed width
 constexpr int kKvRowPad = 578;   // the row in shared memory: 289 words, so lane c's word d / 2 is bank-conflict free
 constexpr int kLatent = 512;
@@ -313,11 +314,11 @@ __global__ void k_head_q8_0(const uint8_t* w, const uint8_t* xq, float* y, int H
 /// r, r + 1; grid ceil(H * n_out / 16) of 256, n_out even), the weights read once, the input shared by both; eight
 /// lanes a 32-value block, each lane's int8 sum scaled by the block's d_w d_x into its own float partial, the lanes'
 /// partials summed once at the end.
-__global__ void __launch_bounds__(256) k_head_q8_0_w2(const uint8_t* __restrict__ w, const uint8_t* __restrict__ xq,
-                                                      float* __restrict__ y, int H, int n_in, int n_out, int ldy,
-                                                      int ld_head_y, int T) {
+__global__ void __launch_bounds__(kThreads) k_head_q8_0_w2(const uint8_t* __restrict__ w,
+                                                           const uint8_t* __restrict__ xq, float* __restrict__ y, int H,
+                                                           int n_in, int n_out, int ldy, int ld_head_y, int T) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int r = (blockIdx.x * 8 + warp) * 2;
+    const int r = (blockIdx.x * kRowWarps + warp) * 2;
     if (r >= H * n_out) return;
     const int h = r / n_out, j = r % n_out;
     const int nb = n_in / 32, g = lane >> 3, k = lane & 7;
@@ -668,11 +669,13 @@ __global__ void k_add(float* y, const float* a, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = y[i] + a[i];
 }
-/// y[t][i] = W[i] . x[t] for an F32 W [n_out][n_in] (n_in a multiple of 4), a warp a row (grid (ceil(n_out / 8), T)),
+constexpr int kGemvRows = kThreads / 32;   // k_gemv_f32's rows a block of kThreads: a warp a row
+/// y[t][i] = W[i] . x[t] for an F32 W [n_out][n_in] (n_in a multiple of 4), a warp a row (grid (ceil(n_out /
+/// kGemvRows), T)),
 /// times `mul`.
 __global__ void k_gemv_f32(const float* W, const float* x, float* y, int n_in, int n_out, float mul) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int o = blockIdx.x * 8 + warp;
+    const int o = blockIdx.x * kGemvRows + warp;
     if (o >= n_out) return;
     const float4* wr = reinterpret_cast<const float4*>(W + (size_t) o * n_in);
     const float4* xr = reinterpret_cast<const float4*>(x + (size_t) blockIdx.y * n_in);
@@ -751,16 +754,18 @@ __global__ void k_moe_sum(const float* parts, const float* w, float* y, int k, i
     y[(size_t) t * n + c] = acc;
 }
 
+constexpr int kRoutePer = 32;   // k_route_w's candidates a lane: n_expert <= 32 kRoutePer
+
 /// k_route as a warp a row (grid ceil(T / 8) of 256, n_expert <= 1024): each lane holds n_expert / 32 of the row's
 /// candidates; k rounds of a warp-wide pick (the largest p + bias, ties to the lower expert), no block syncs.  The same
 /// picks, order and weights as k_route.
-__global__ void __launch_bounds__(256) k_route_w(const float* logits, const float* bias, int n_expert, int k, bool norm,
-                                                 float scale, int T, int32_t* ids, float* w) {
+__global__ void __launch_bounds__(kThreads) k_route_w(const float* logits, const float* bias, int n_expert, int k,
+                                                      bool norm, float scale, int T, int32_t* ids, float* w) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int t = blockIdx.x * 8 + warp;
+    const int t = blockIdx.x * kRowWarps + warp;
     if (t >= T) return;
     const float* lg = logits + (size_t) t * n_expert;
-    constexpr int kPer = 32;   // n_expert <= 1024
+    constexpr int kPer = kRoutePer;
     float sel[kPer], prob[kPer];
     const int per = (n_expert + 31) / 32;
 #pragma unroll
@@ -1029,7 +1034,7 @@ __global__ void __launch_bounds__(256) k_index_scores_pos(const float* q, const 
     for (int i = threadIdx.x; i < heads; i += blockDim.x) qs[heads * dim + i] = w[(size_t) t * heads + i];
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    for (int gidx = blockIdx.x * 8 + warp; gidx < vis; gidx += gridDim.x * 8) {
+    for (int gidx = blockIdx.x * kRowWarps + warp; gidx < vis; gidx += gridDim.x * kRowWarps) {
         const float* kr = pooled + (size_t) gidx * dim;
         float kv[4];
 #pragma unroll

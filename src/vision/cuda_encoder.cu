@@ -106,10 +106,14 @@ __device__ __forceinline__ double block_sum(double v, double* part) {
     return s;
 }
 
-/// LayerNorm as ggml_norm computes it (the mean and the variance in double), times w, plus b: grid (rows), block 128.
+constexpr int kNormThreads = 128;      // k_norm's block: its partial sums a warp each
+constexpr int kSoftmaxThreads = 256;   // k_softmax_rows' block
+
+/// LayerNorm as ggml_norm computes it (the mean and the variance in double), times w, plus b: grid (rows), block
+/// kNormThreads.
 /// `rms`: no mean, x / sqrt(mean(x^2) + eps) (ggml_rms_norm), b unused.  y may be x.
 __global__ void k_norm(const float* x, const float* w, const float* b, float* y, int E, float eps, bool rms) {
-    __shared__ double part[4];
+    __shared__ double part[kNormThreads / 32];
     const float* xr = x + (size_t) blockIdx.x * E;
     float* yr = y + (size_t) blockIdx.x * E;
     float mean = 0.0f;
@@ -322,7 +326,7 @@ __global__ void __launch_bounds__(256) k_vit_attn(const __half* __restrict__ q, 
 
 /// a row of scores to its probabilities, in place: softmax(scale * s).  grid (rows), block 256.
 __global__ void k_softmax_rows(float* s, int N, float scale) {
-    __shared__ float part[8];
+    __shared__ float part[kSoftmaxThreads / 32];
     float* r = s + (size_t) blockIdx.x * N;
     float m = -INFINITY;
     for (int i = (int) threadIdx.x; i < N; i += (int) blockDim.x) m = fmaxf(m, r[i] * scale);
@@ -330,7 +334,7 @@ __global__ void k_softmax_rows(float* s, int N, float scale) {
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = m;
     __syncthreads();
     m = part[0];
-    for (int w = 1; w < 8; ++w) m = fmaxf(m, part[w]);
+    for (int w = 1; w < kSoftmaxThreads / 32; ++w) m = fmaxf(m, part[w]);
     __syncthreads();
     float sum = 0.f;
     for (int i = (int) threadIdx.x; i < N; i += (int) blockDim.x) {
@@ -342,7 +346,7 @@ __global__ void k_softmax_rows(float* s, int N, float scale) {
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sum;
     __syncthreads();
     sum = 0.f;
-    for (int w = 0; w < 8; ++w) sum += part[w];
+    for (int w = 0; w < kSoftmaxThreads / 32; ++w) sum += part[w];
     const float inv = 1.f / sum;
     for (int i = (int) threadIdx.x; i < N; i += (int) blockDim.x) r[i] *= inv;
 }
@@ -962,7 +966,7 @@ private:
                 sp.N = N;
                 sp.K = kHeadPad;
                 lamina::kernels::gemm16(sp, gsc_, st_);
-                k_softmax_rows<<<(unsigned) b, 256, 0, st_>>>(ref_s_, N, scale);
+                k_softmax_rows<<<(unsigned) b, kSoftmaxThreads, 0, st_>>>(ref_s_, N, scale);
                 lamina::kernels::Gemm32 op;   // O [b][80] = P V
                 op.x = ref_s_;
                 op.w = ref_v_;
@@ -1036,7 +1040,7 @@ private:
         // x = patches + bias + positions (Inkling 2's first row: the class token)
         k_add<<<grid1((int64_t) N * E), kThreads, 0, st_>>>(x_, h_, patch_b_, N, E);
         dump("embed", x_, (size_t) N * E);
-        if (ink) k_norm<<<(unsigned) N, 128, 0, st_>>>(x_, pre_w_, pre_b_, x_, E, proj_.eps, false);
+        if (ink) k_norm<<<(unsigned) N, kNormThreads, 0, st_>>>(x_, pre_w_, pre_b_, x_, E, proj_.eps, false);
         const float* cs = nullptr;
         if (ink) {
             // ggml's rope cache over a half of a head: position p's angles p * s^i, s = base^(-2 / (d_head / 2)), the
@@ -1076,7 +1080,7 @@ private:
         for (const Layer& l : layers_) {
             ++il;
             // attention
-            k_norm<<<(unsigned) N, 128, 0, st_>>>(x_, l.ln1_w, l.ln1_b, h_, E, proj_.eps, false);
+            k_norm<<<(unsigned) N, kNormThreads, 0, st_>>>(x_, l.ln1_w, l.ln1_b, h_, E, proj_.eps, false);
             if (il == 0) dump("ln0", h_, (size_t) N * E);
             for (int64_t t0 = 0; t0 < N; t0 += chunk_) {
                 const int64_t T = std::min<int64_t>(chunk_, N - t0);
@@ -1106,7 +1110,7 @@ private:
                 else k_add<<<grid1(T * E), kThreads, 0, st_>>>(x_ + t0 * E, c32_, l.o_b, T, E);
             }
             // feed-forward
-            k_norm<<<(unsigned) N, 128, 0, st_>>>(x_, l.ln2_w, l.ln2_b, h_, E, proj_.eps, false);
+            k_norm<<<(unsigned) N, kNormThreads, 0, st_>>>(x_, l.ln2_w, l.ln2_b, h_, E, proj_.eps, false);
             for (int64_t t0 = 0; t0 < N; t0 += chunk_) {
                 const int64_t T = std::min<int64_t>(chunk_, N - t0);
                 mul(l.up, h_ + t0 * E, T, c32_, n_ff_);
@@ -1125,7 +1129,7 @@ private:
             // group's four rows side by side through its first matrix into x_, the exact GELU, its second into h_
             const int ow = pw / 2, oh = ph / 2, cells = ow * oh;
             if (post_w_ != nullptr)
-                k_norm<<<(unsigned) N, 128, 0, st_>>>(x_, post_w_, post_b_, x_, E, proj_.eps, false);
+                k_norm<<<(unsigned) N, kNormThreads, 0, st_>>>(x_, post_w_, post_b_, x_, E, proj_.eps, false);
             ck(cudaMemcpyAsync(h_, x_ + E, (size_t) n_patch * E * 4, cudaMemcpyDeviceToDevice, st_),
                "the patches' rows");
             for (int64_t t0 = 0; t0 < cells; t0 += chunk_) {
@@ -1148,7 +1152,7 @@ private:
                "the rows' copy");
         } else if (qwen) {
             if (post_w_ != nullptr)
-                k_norm<<<(unsigned) N, 128, 0, st_>>>(x_, post_w_, post_b_, x_, E, proj_.eps, false);
+                k_norm<<<(unsigned) N, kNormThreads, 0, st_>>>(x_, post_w_, post_b_, x_, E, proj_.eps, false);
             // the rows into h_, free since the last block (alloc sizes it for them)
             n_rows = N / 4;
             for (int64_t t0 = 0; t0 < n_rows; t0 += chunk_) {
@@ -1169,7 +1173,7 @@ private:
             // the adapter between the two free buffers: the cells' rows [cells][n_mid] in x_, [cells][proj] in h_
             // (alloc sizes them for these)
             const int ow = pw / 2, oh = ph / 2, cells = ow * oh;
-            k_norm<<<(unsigned) N, 128, 0, st_>>>(x_, pre_norm_w_, nullptr, h_, E, proj_.eps, true);
+            k_norm<<<(unsigned) N, kNormThreads, 0, st_>>>(x_, pre_norm_w_, nullptr, h_, E, proj_.eps, true);
             for (int64_t t0 = 0; t0 < cells; t0 += chunk_) {
                 const int64_t T = std::min<int64_t>(chunk_, cells - t0);
                 k_gather_2x2<<<grid1(T * 4 * E), kThreads, 0, st_>>>(h_, c32_, pw, ow, (int) t0, (int) T, E);

@@ -30,6 +30,8 @@
 #include <string>
 #include <vector>
 
+#include "../../src/qwen35/q36_kernels.cuh"   // first, as q36_engine.cu includes it
+
 namespace {
 using lamina::kernels::block128_sum;
 using lamina::kernels::warp_max;
@@ -37,7 +39,6 @@ using lamina::kernels::warp_sum;
 constexpr int kThreads = 256, kChunkCells = 256, kConvTile = 16;   // q36_engine.cu's
 #include "../../src/qwen35/q36_engine_kernels.cuh"                 // the old kernels, where q36_engine.cu has them
 }   // namespace
-#include "../../src/qwen35/q36_kernels.cuh"
 
 namespace {
 

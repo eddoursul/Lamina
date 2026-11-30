@@ -41,6 +41,7 @@ namespace lamina::kernels {
 namespace {
 
 constexpr int THREADS = 128;
+constexpr int kGateThreads = 256;   // scalar_gate_kernel's block: one, for one scalar
 bool native_bf16 = true;
 
 // `f32_to_f16` used to live here as a private copy.  It was found - with the identical one in
@@ -103,7 +104,7 @@ __device__ __forceinline__ double warp_sum_d(double v) {
 
 __global__ void scalar_gate_kernel(const uint16_t* __restrict__ x_bf16, const uint16_t* __restrict__ w_bf16,
                                    float* __restrict__ out, int n_embd) {
-    __shared__ double scratch[8];   // 8 warps: the launch is <<<1, 256>>>
+    __shared__ double scratch[kGateThreads / 32];
     double acc = 0.0;
     for (int i = threadIdx.x; i < n_embd; i += blockDim.x)
         acc += (double) f32_from_bf16(x_bf16[i]) * (double) f32_from_bf16(w_bf16[i]);
@@ -301,7 +302,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
         bf16_gemv_fp32_mmvf(x_f32, gate_inp_bf16, g, n_embd, 1, stream);
         shared_expert_gate_rows(out, g, n_embd, 1, stream);
     } else {
-        scalar_gate_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(x_bf16, gate_inp_bf16, g, (int) n_embd);
+        scalar_gate_kernel<<<1, kGateThreads, 0, (cudaStream_t) stream>>>(x_bf16, gate_inp_bf16, g, (int) n_embd);
         scale_kernel<<<g_embd, THREADS, 0, (cudaStream_t) stream>>>(out, g, (int) n_embd);
     }
 

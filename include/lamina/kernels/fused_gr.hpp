@@ -22,6 +22,7 @@
 #pragma once
 
 #include "lamina/core/geometry.hpp"
+#include "lamina/kernels/native_mmvq.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -59,7 +60,7 @@ bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
 /// mixed, est; the weight pointers, gate_ema, est_norm, est_gates and eps must be the same for every t).
 /// `scratch` is `fused_gr_scratch_bytes()`, zeroed once when allocated (the kernels leave it zeroed); reads that share
 /// it must run in stream order.
-constexpr int kFusedGrMaxT = 8;
+constexpr int kFusedGrMaxT = kMmvqMaxCols;
 size_t fused_gr_scratch_bytes();
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream);
 

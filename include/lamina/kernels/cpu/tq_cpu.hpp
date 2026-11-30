@@ -15,6 +15,7 @@
 #pragma once
 
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/kernels/native_mmvq.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -27,7 +28,7 @@ inline int tq_kbits(int ggml_type) noexcept { return tq_supported(ggml_type) ? g
 /// Values per block of the trellis types, and bytes per block (2 + 8 * bits: 42, 50, 58).
 inline constexpr int kTqBlock = 128;
 inline size_t tq_block_bytes(int ggml_type) noexcept { return (size_t) (2 + 8 * tq_kbits(ggml_type)); }
-inline constexpr int kTqMaxTokens = 8;
+inline constexpr int kTqMaxTokens = kMmvqMaxCols;
 /// A row's weights at most: Flash-Next's n_embd (the trellis types are its experts'; tq_cpu.cpp asserts it)
 inline constexpr int kTqMaxWidth = 2560;
 

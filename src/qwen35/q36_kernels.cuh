@@ -21,6 +21,11 @@ using lamina::kernels::BlockQ8_1;
 
 using lamina::kQ8_1Bytes;
 
+constexpr int kMoeOutMaxK = 15;             // the picks a row at most (pk): the host's guard
+constexpr int kMoeOutSmallN = 2048;         // k_moe_out_small's row at most (vv)
+constexpr int kMoeOutSmallThreads = 1024;   // its block
+constexpr int kMoeOutTree = 256;            // its squares' tree: k_moe_out's block, for the same bits
+
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 
@@ -96,13 +101,14 @@ __global__ void __launch_bounds__(256) k_add_rms_q(float* x, const float* y, con
 /// 256 (the elements' loads in parallel), the squares summed per old thread (element t, t + 256, ... in order) and the
 /// 256-wide tree as before: the same bits.  x += sum_k w_k part_k (+ gate * shared); h = rms(x) * wn; with hq the q8_1
 /// image of h as well (the next layer's input).
-__global__ void __launch_bounds__(1024) k_moe_out_small(float* x, const float* parts, const int32_t* prow,
-                                                        const float* wts, int K_, const float* shared,
-                                                        const float* sgate, int sg_stride, const float* wn, float* h,
-                                                        int n, float eps, BlockQ8_1* hq = nullptr) {
-    __shared__ float vv[2048];
-    __shared__ float sh[256];
-    __shared__ const float* pk[16];
+__global__ void __launch_bounds__(kMoeOutSmallThreads) k_moe_out_small(float* x, const float* parts,
+                                                                       const int32_t* prow, const float* wts, int K_,
+                                                                       const float* shared, const float* sgate,
+                                                                       int sg_stride, const float* wn, float* h, int n,
+                                                                       float eps, BlockQ8_1* hq = nullptr) {
+    __shared__ float vv[kMoeOutSmallN];
+    __shared__ float sh[kMoeOutTree];
+    __shared__ const float* pk[kMoeOutMaxK + 1];
     const int t = blockIdx.x;
     float* xr = x + (size_t) t * n;
     if (threadIdx.x < K_)
@@ -110,7 +116,7 @@ __global__ void __launch_bounds__(1024) k_moe_out_small(float* x, const float* p
     __syncthreads();
     const float* wr = wts + (size_t) t * K_;
     const float gs = sigm(sgate[(size_t) t * sg_stride]);
-    for (int i = threadIdx.x; i < n; i += 1024) {
+    for (int i = threadIdx.x; i < n; i += kMoeOutSmallThreads) {
         float acc = wr[0] * pk[0][i];
         for (int k = 1; k < K_; ++k) acc = fmaf(wr[k], pk[k][i], acc);
         acc += gs * shared[(size_t) t * n + i];
@@ -120,18 +126,18 @@ __global__ void __launch_bounds__(1024) k_moe_out_small(float* x, const float* p
     }
     if (wn == nullptr) return;
     __syncthreads();
-    if (threadIdx.x < 256) {
+    if (threadIdx.x < kMoeOutTree) {
         float s = 0.f;
-        for (int i = threadIdx.x; i < n; i += 256) s += vv[i] * vv[i];
+        for (int i = threadIdx.x; i < n; i += kMoeOutTree) s += vv[i] * vv[i];
         sh[threadIdx.x] = s;
     }
     __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
+    for (int s = kMoeOutTree / 2; s > 0; s >>= 1) {
         if ((int) threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
         __syncthreads();
     }
     const float r = rsqrtf(sh[0] / (float) n + eps);
-    for (int i = threadIdx.x; i < n; i += 1024) {
+    for (int i = threadIdx.x; i < n; i += kMoeOutSmallThreads) {
         const float hv = __fmul_rn(__fmul_rn(vv[i], r), wn[i]);
         h[(size_t) t * n + i] = hv;
         if (hq) q8_store(hq + (size_t) t * (n >> 5), i, ((volatile float*) h)[(size_t) t * n + i], threadIdx.x & 31);

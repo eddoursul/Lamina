@@ -5,6 +5,8 @@
 // constants (kThreads, kChunkCells, kConvTile) and using-declarations, so the kernels keep their names.
 #pragma once
 
+constexpr int kGemvRows = kThreads / 32;   // the warp-a-row kernels' rows a block of kThreads
+
 __device__ __forceinline__ float silu(float v) { return v / (1.0f + expf(-v)); }
 __device__ __forceinline__ float sigm(float v) { return 1.0f / (1.0f + expf(-v)); }
 __device__ __forceinline__ float softplus(float v) { return v > 20.f ? v : log1pf(expf(v)); }
@@ -57,7 +59,7 @@ __global__ void k_moe_out(float* x, const float* parts, const int32_t* prow, con
                           const float* shared, const float* sgate, int sg_stride, const float* wn, float* h, int n,
                           float eps) {
     __shared__ float sh[kThreads];
-    __shared__ const float* pk[16];
+    __shared__ const float* pk[q36k::kMoeOutMaxK + 1];
     const int t = blockIdx.x;
     float* xr = x + (size_t) t * n;
     if (threadIdx.x < K_)   // pick k's row: t * K + k, or its sorted row (`prow`, the prompt's MMQ order)
@@ -85,7 +87,7 @@ __global__ void k_moe_out(float* x, const float* parts, const int32_t* prow, con
 __global__ void k_gdn_ab(const float* Wa, const float* Wb, const float* x, const float* dt, const float* ssm_a,
                          float* alpha, float* beta, int n_in, int HV, const float* dab) {
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int o = blockIdx.x * 8 + warp;
+    const int o = blockIdx.x * kGemvRows + warp;
     if (o >= 2 * HV) return;
     const bool isb = o >= HV;
     const int r = isb ? o - HV : o;
@@ -110,7 +112,7 @@ __global__ void k_swiglu(const float* g, const float* u, float* h, int64_t n) {
 /// block (grid (ceil(n_out / 8), T)).
 __global__ void k_gemv_f32(const float* W, const float* x, float* y, int n_in, int n_out) {
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int o = blockIdx.x * 8 + warp;
+    const int o = blockIdx.x * kGemvRows + warp;
     if (o >= n_out) return;
     const float4* wr = (const float4*) (W + (size_t) o * n_in);
     const float4* xr = (const float4*) (x + (size_t) blockIdx.y * n_in);
@@ -122,7 +124,7 @@ __global__ void k_gemv_f32(const float* W, const float* x, float* y, int n_in, i
     for (int m = 16; m > 0; m >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, m);
     if (lane == 0) y[(size_t) blockIdx.y * n_out + o] = acc;
 }
-unsigned rows8(int n) { return (unsigned) ((n + 7) / 8); }
+unsigned rows8(int n) { return (unsigned) ((n + (kGemvRows - 1)) / kGemvRows); }
 /// GDN gate / beta in place for T rows of HV: alpha -> softplus(alpha + dt) * ssm_a, beta -> sigmoid(beta).
 __global__ void k_gdn_gb(float* alpha, const float* dt, const float* ssm_a, float* beta, int HV, int T) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;

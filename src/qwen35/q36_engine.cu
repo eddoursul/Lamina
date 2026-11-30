@@ -1616,11 +1616,13 @@ struct Engine {
     void moe_end(int T, const int32_t* prow, const float* shared, const float* sgate_in, const float* wn, float* hout,
                  int sgs = 1) {
         const int N = (int) m->g.n_embd, Kp = (int) m->top_k;
-        const bool small = fast_k && T <= 8 && N <= 2048 && N % 256 == 0 && Kp <= 15;
+        const bool small = fast_k && T <= K::kMmvqMaxCols && N <= q36k::kMoeOutSmallN && N % q36k::kMoeOutTree == 0 &&
+                           Kp <= q36k::kMoeOutMaxK;
         if (small) {
             const bool mkq = wn != nullptr && hout == h;   // the next layer's input, quantized here
-            q36k::k_moe_out_small<<<T, 1024, 0, st>>>(x, eparts, prow, ewts, Kp, shared, sgate_in, sgs, wn, hout, N,
-                                                      m->eps, mkq ? (K::BlockQ8_1*) xq : nullptr);
+            q36k::k_moe_out_small<<<T, q36k::kMoeOutSmallThreads, 0, st>>>(x, eparts, prow, ewts, Kp, shared, sgate_in,
+                                                                           sgs, wn, hout, N, m->eps,
+                                                                           mkq ? (K::BlockQ8_1*) xq : nullptr);
             if (mkq) il_stale(xq);
             xq_ready = mkq;
             return;

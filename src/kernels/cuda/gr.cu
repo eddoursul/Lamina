@@ -106,7 +106,7 @@ __device__ float block_sumf(float v, double* scratch_raw) {
 template <bool FP32_ACT>
 __global__ void gr_norm_kernel(const float* __restrict__ R, const float* __restrict__ w_norm, float eps, int n_embd,
                                float* __restrict__ xn, uint16_t* __restrict__ xq) {
-    __shared__ double scratch[8];
+    __shared__ double scratch[THREADS / 32];
     const int c = blockIdx.x;
     const float* Rc = R + (size_t) c * n_embd;
     float* xnc = xn + (size_t) c * n_embd;

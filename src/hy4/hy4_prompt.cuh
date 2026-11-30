@@ -267,10 +267,10 @@ __global__ void __launch_bounds__(256) k_index_scores_mma(const float* __restric
                                                           const int32_t* __restrict__ pos, int pool, int reach, int r0,
                                                           int R, int per, float* __restrict__ scores, int ld) {
     __shared__ __align__(16) __half ks[kIdxTile * kIdxPad];
-    __shared__ int s_vis[8];
+    __shared__ int s_vis[hy4k::kRowWarps];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, tig = lane & 3, g8 = lane >> 2;
     const int li = lane >> 3, lr = lane & 7;
-    const int r = blockIdx.x * 8 + warp, t = r0 + r;
+    const int r = blockIdx.x * hy4k::kRowWarps + warp, t = r0 + r;
     const int vis = r < R ? pos[t] / pool : 0;
     const bool need = r < R && vis > reach;
     if (lane == 0) s_vis[warp] = need ? vis : 0;

@@ -896,9 +896,9 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
     // Per device (a layer split runs on several): 1 the cluster kernel runs here, 2 it does not - sm_90+ (the card's,
     // or LAMINA_EMULATE_CC's), code built for it (an older build's PTX holds a trap: the PTX version says which), and
     // room for one cluster of kAmCtas CTAs.
-    static int ok[64] = {};
+    static int ok[kMaxDevices] = {};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) {
         cudaGetLastError();
         return false;
     }

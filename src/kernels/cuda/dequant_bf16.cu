@@ -6,6 +6,7 @@
 #include "lamina/kernels/dequant_bf16.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/k_scales.hpp"
+#include "lamina/kernels/launch.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -274,10 +275,10 @@ bool dequant_wide_on() {
         return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     if (env >= 0) return env != 0;
-    static int per_dev[64];   // 0 unknown, 1 no, 2 yes: sm_61 (measured on a Tesla P40) and sm_86
-                              // (RTX 3060 / A4000, 0.1.45: short-prompt TTFT -12..-17%, bitwise)
+    static int per_dev[kMaxDevices];   // 0 unknown, 1 no, 2 yes: sm_61 (measured on a Tesla P40) and sm_86
+                                       // (RTX 3060 / A4000, 0.1.45: short-prompt TTFT -12..-17%, bitwise)
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) {
         (void) cudaGetLastError();
         return false;
     }

@@ -944,10 +944,10 @@ void gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
               float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h) {
     if (T <= 0) return;
     // per device: whether half its L2 holds the R tiles of two blocks an SM (0: not asked yet, 1: yes, 2: no)
-    static std::atomic<int> pf_of[64];
+    static std::atomic<int> pf_of[lamina::kernels::kMaxDevices];
     int dev = 0;
     cudaGetDevice(&dev);
-    std::atomic<int>& pf = pf_of[dev & 63];
+    std::atomic<int>& pf = pf_of[dev & (lamina::kernels::kMaxDevices - 1)];
     if (pf.load() == 0) {
         int sms = 0, l2 = 0;
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
@@ -1000,10 +1000,11 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
 }
 void gdn_scan(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T, void* stream) {
     if (T <= 0) return;
-    static std::atomic<bool> smem_set[64] = {};   // 97 KB, opted in on each device (a split prompt path runs on two)
+    static std::atomic<bool> smem_set[lamina::kernels::kMaxDevices] = {};   // 97 KB, opted in on each device (a split
+                                                                            // prompt path runs on two)
     int dev = 0;
     cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64 ||
+    if (dev < 0 || dev >= lamina::kernels::kMaxDevices ||
         (!smem_set[dev].load() && cudaFuncSetAttribute(gdn_chunk_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                        GDN_SMEM) != cudaSuccess)) {
         std::fprintf(stderr, "gdn_scan: the kernel's shared memory\n");

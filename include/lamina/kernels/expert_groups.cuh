@@ -58,12 +58,16 @@ __global__ void group_serial(const int32_t* ids, int n_ent, int K_, int n_expert
     }
 }
 
+constexpr int kGroupRankEntries = 64;    // group_rank: its block, an entry a thread
+constexpr int kGroupScanExperts = 512;   // group_scan: its block, an expert a thread
+constexpr int kGroupScanEntries = 128;   // and the entries it takes
+
 /// The rank form, n_ent <= 64: one block of 64 threads ranks each entry by (expert id, entry) in parallel
 template <bool HY>
 __global__ void group_rank(const int32_t* ids, int n_ent, int K_, const int32_t* slot_of, const uint8_t* blobs,
                            unsigned long long blob, unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups,
                            int32_t* ent_dst, int32_t* ent_tok) {
-    __shared__ int sid[64];
+    __shared__ int sid[kGroupRankEntries];
     const int e = threadIdx.x;
     const int id = e < n_ent ? ids[e] : 0;
     const bool valid = e < n_ent && group_held<HY>(slot_of, id);
@@ -99,13 +103,13 @@ __global__ void group_rank(const int32_t* ids, int n_ent, int K_, const int32_t*
 /// The scan form, n_ent <= 128 and n_expert <= 512: one block of 512 threads - the experts' counts, two scans over them
 /// (an expert's group and its first place), each entry's place by the entries of its expert before it
 template <bool HY>
-__global__ void __launch_bounds__(512) group_scan(const int32_t* ids, int n_ent, int K_, int n_expert,
-                                                  const int32_t* slot_of, const uint8_t* blobs, unsigned long long blob,
-                                                  unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups,
-                                                  int32_t* ent_dst, int32_t* ent_tok) {
-    __shared__ int cnt[512];
-    __shared__ int wsum[2][16];
-    __shared__ int e_ids[128];
+__global__ void __launch_bounds__(kGroupScanExperts)
+group_scan(const int32_t* ids, int n_ent, int K_, int n_expert, const int32_t* slot_of, const uint8_t* blobs,
+           unsigned long long blob, unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups,
+           int32_t* ent_dst, int32_t* ent_tok) {
+    __shared__ int cnt[kGroupScanExperts];
+    __shared__ int wsum[2][kGroupScanExperts / 32];
+    __shared__ int e_ids[kGroupScanEntries];
     const int x = threadIdx.x, lane = x & 31, warp = x >> 5;
     cnt[x] = 0;
     if (x < n_ent) e_ids[x] = ids[x];
@@ -138,9 +142,9 @@ __global__ void __launch_bounds__(512) group_scan(const int32_t* ids, int n_ent,
         grp_ptr[grp] = group_blob<HY>(blobs, blob, slot_of, x);
         grp_start[grp] = off;
     }
-    if (x == 511) {
+    if (x == kGroupScanExperts - 1) {
         int gt = 0, ot = 0;
-        for (int i = 0; i < 16; ++i) {
+        for (int i = 0; i < kGroupScanExperts / 32; ++i) {
             gt += wsum[0][i];
             ot += wsum[1][i];
         }

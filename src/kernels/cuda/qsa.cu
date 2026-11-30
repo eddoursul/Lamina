@@ -46,6 +46,7 @@
 
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/kv_stream.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/rope.hpp"
 
@@ -658,10 +659,10 @@ void qsa_attend_step(const float* q, const uint16_t* k_scratch, const uint16_t* 
     // exactly what it wants.  The opt-in therefore happens once, for the capacity.
     const size_t smem = (size_t) (max_ids + 32) * sizeof(float);
     // per DEVICE: the opt-in is a device setting (a layer split runs this on two cards)
-    static size_t s_configured_dev[64] = {};
+    static size_t s_configured_dev[kMaxDevices] = {};
     int cur_dev = 0;
     cudaGetDevice(&cur_dev);
-    size_t& s_configured = s_configured_dev[(cur_dev >= 0 && cur_dev < 64) ? cur_dev : 0];
+    size_t& s_configured = s_configured_dev[(cur_dev >= 0 && cur_dev < kMaxDevices) ? cur_dev : 0];
     if (smem > s_configured) {
         int dev = 0, max_shared = 0;
         cudaGetDevice(&dev);

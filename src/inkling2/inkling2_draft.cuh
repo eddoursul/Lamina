@@ -109,10 +109,11 @@ __global__ void half_rows_kernel(const float* __restrict__ w, __half* __restrict
     if (i < n) M[i] = __float2half(w[i]);
 }
 /// Its rows as signed bytes: scale[v] = max |M[v]| / 127 / 127 (a latent's bytes are its values times 127), M8[v] =
-/// round(M[v] / (max / 127)).  A block a token; R = 256 threads.
-__global__ void __launch_bounds__(256) head_m8_kernel(const __half* __restrict__ M, int8_t* __restrict__ M8,
-                                                      float* __restrict__ scale, int R) {
-    __shared__ float rv[8];
+/// round(M[v] / (max / 127)).  A block a token; R = kMarkovRank threads.
+__global__ void __launch_bounds__(kMarkovRank) head_m8_kernel(const __half* __restrict__ M, int8_t* __restrict__ M8,
+                                                              float* __restrict__ scale, int R) {
+    static_assert(kMarkovRank / 32 == 8, "the maxima's tree below");
+    __shared__ float rv[kMarkovRank / 32];
     const int v = blockIdx.x, i = threadIdx.x;
     const float x = __half2float(M[(size_t) v * R + i]);
     const float wm = warp_max(fabsf(x));
@@ -195,12 +196,12 @@ struct VocabIn {
     float cap;
     const int32_t* stop;
 };
-__global__ void __launch_bounds__(256) head_vocab_kernel(VocabIn a) {
+__global__ void __launch_bounds__(kTB) head_vocab_kernel(VocabIn a) {
     if (*a.stop) return;
-    __shared__ __align__(16) int sl[64];
-    __shared__ float rv[8];
-    __shared__ int ri[8];
-    const int i = threadIdx.x, warp = i >> 5, lane = i & 31, v = blockIdx.x * 256 + i;
+    __shared__ __align__(16) int sl[kMarkovRank / 4];
+    __shared__ float rv[kTB / 32];
+    __shared__ int ri[kTB / 32];
+    const int i = threadIdx.x, warp = i >> 5, lane = i & 31, v = blockIdx.x * kTB + i;
     if (i < a.R / 4) sl[i] = reinterpret_cast<const int*>(a.lat)[i];
     __syncthreads();
     float l = -FLT_MAX;
@@ -228,7 +229,7 @@ __global__ void __launch_bounds__(256) head_vocab_kernel(VocabIn a) {
     float mx = rv[0];
     int mi = ri[0];
 #pragma unroll
-    for (int w = 1; w < 8; ++w)
+    for (int w = 1; w < kTB / 32; ++w)
         if (rv[w] > mx || (rv[w] == mx && ri[w] < mi)) {
             mx = rv[w];
             mi = ri[w];

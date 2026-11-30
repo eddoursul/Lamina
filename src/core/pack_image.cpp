@@ -11,6 +11,7 @@
 #include "lamina/artifact/gguf_split.hpp"
 #include "lamina/core/native_dense.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
+#include "lamina/kernels/cpu/hadamard.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
@@ -106,7 +107,7 @@ bool read_hadamard(const lamina::GgufFile& meta, int64_t n_layers, lamina::kerne
     }
     const lamina::MetaValue* blk = meta.get("prism.hadamard.block_size");
     const int block = blk != nullptr ? (int) blk->num() : 0;
-    if (block != 128) {   // the kernels' registers and warps are cut for it
+    if (block != kernels::cpu::kHadamardBlock) {   // the kernels' registers and warps are cut for it
         err = "prism.hadamard: a block of " + std::to_string(block) + " values; this engine rotates 128";
         return false;
     }
