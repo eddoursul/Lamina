@@ -3711,44 +3711,83 @@ struct Serve {
                      taken ? ", which did not come back: taken back" : "");
     }
 
+    /// A GEN, GENI or BGEN request through its steps (request()): its line parsed (BGEN's slot, the adapters'
+    /// scales, the pictures), its session and where its state continues from, what the read and the first pick
+    /// leave for the steps after them, the decode's counts
+    struct Request {
+        bool adm = false, geni = false;   // BGEN (a batch slot's request), a request with pictures
+        int slot = -1;                    // BGEN's slot
+        std::vector<float> lsc;           // the adapters' scales (lora=: the request's, in their order)
+        lamina::program::GenRequest rq;   // max_new, the sampler's keys, img_keys, GENI's file, the ids
+        ImgReq ir;
+        int s = -1;   // its session
+        size_t reuse = 0;
+        double begin_ms = 0.0;   // the cache's own work: a conversation parked or taken back
+        int64_t fresh = 0;       // the prompt's tokens past `reuse`
+        double prompt_ms = 0;
+        lamina::kernels::SamplerParams sp;
+        bool drawn = false;          // a token by the request's chain on the GPU, else the greedy pick
+        std::vector<int32_t> hist;   // the penalties' history
+        Clock::time_point d0;        // the decode's start
+        long long produced = 0, offered = 0, accepted = 0;
+        const char* finish = proto::kFinishLength;
+        int64_t looked0 = 0;   // the windows prompt lookup drafted before the request
+        int nx = 0;            // the next token
+        double decode_ms = 0;
+    };
+
     void request(const std::string& line) {
-        in->stop.store(false);   // a STOP that came between requests is stale; one from here on is this request's
-        await_unlend();          // (a loan that is out: the prompt is read once the staging buffers are back)
-        const bool adm = line[0] == 'B';
-        const bool geni = proto::has_fields(line, adm ? proto::kBGenI : proto::kGenI);
-        if (!adm && !geni && !proto::has_fields(line, proto::kGen)) {
-            serve_print(
-                "ERR expected: GEN <max_new> [key=value ...] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
+        Request r;
+        if (!parse(line, r)) return;
+        if (!resume(r)) return;
+        if (!read(r)) return;
+        first_token(r);
+        if (r.adm) {
+            admit(r);
             return;
         }
-        char* p = const_cast<char*>(line.c_str()) + (adm ? (geni ? 6 : 5) : (geni ? 5 : 4));
-        int slot = -1;
-        if (adm) {
+        decode(r);
+        answer(r);
+    }
+
+    /// The line into `r` (BGEN's slot, the adapters' scales) and its pictures: false, the ERR line sent, where the
+    /// request does not run
+    bool parse(const std::string& line, Request& r) {
+        in->stop.store(false);   // a STOP that came between requests is stale; one from here on is this request's
+        await_unlend();          // (a loan that is out: the prompt is read once the staging buffers are back)
+        r.adm = line[0] == 'B';
+        r.geni = proto::has_fields(line, r.adm ? proto::kBGenI : proto::kGenI);
+        if (!r.adm && !r.geni && !proto::has_fields(line, proto::kGen)) {
+            serve_print(
+                "ERR expected: GEN <max_new> [key=value ...] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
+            return false;
+        }
+        char* p = const_cast<char*>(line.c_str()) + (r.adm ? (r.geni ? 6 : 5) : (r.geni ? 5 : 4));
+        if (r.adm) {
             char* e1 = nullptr;
             const long b = std::strtol(p, &e1, 10);
             p = e1;
-            slot = (int) b;
+            r.slot = (int) b;
             if (e1 == line.c_str() || b < 0 || b >= (long) slots.size() || slots[(size_t) b].active || E.n_sess < 2) {
                 serve_print("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", E.n_sess < 2 ? 0 : E.n_sess);
-                return;
+                return false;
             }
         }
-        std::vector<float> lsc = E.lora_default;   // the adapters' scales (lora=: the request's, in their order)
+        r.lsc = E.lora_default;   // the adapters' scales (lora=: the request's, in their order)
         bool bad_lora = false;
-        lamina::program::GenRequest rq;   // max_new, the sampler's keys, img_keys, GENI's file, the ids
-        std::string bad = lamina::program::parse_gen(p, geni, rq, [&](const std::string& key, const char* v) {
+        std::string bad = lamina::program::parse_gen(p, r.geni, r.rq, [&](const std::string& key, const char* v) {
             if (key != "lora")
                 return;   // every adapter's scale, comma-separated in --lora's order (the ones left out: 0)
-            lsc.assign((size_t) E.n_ad, 0.f);
+            r.lsc.assign((size_t) E.n_ad, 0.f);
             size_t k = 0;
             for (const char* q = v; *q;) {
                 char* qe = nullptr;
                 const float s_ = std::strtof(q, &qe);
-                if (qe == q || k >= lsc.size() || !std::isfinite(s_)) {
+                if (qe == q || k >= r.lsc.size() || !std::isfinite(s_)) {
                     bad_lora = true;
                     break;
                 }
-                lsc[k++] = s_;
+                r.lsc[k++] = s_;
                 q = *qe == ',' ? qe + 1 : qe;
                 if (*qe != ',' && *qe != '\0') {
                     bad_lora = true;
@@ -3756,86 +3795,98 @@ struct Serve {
                 }
             }
         });
-        if (bad.empty()) bad = lamina::program::gen_fits(rq, E.m->g.n_vocab, E.ctx);
+        if (bad.empty()) bad = lamina::program::gen_fits(r.rq, E.m->g.n_vocab, E.ctx);
         if (!bad.empty()) {
             serve_print("ERR %s\n", bad.c_str());
-            return;
+            return false;
         }
-        if (geni && !E.vision) {
+        if (r.geni && !E.vision) {
             serve_print("ERR this engine was started without --vision\n");
-            return;
+            return false;
         }
         if (bad_lora) {
             serve_print("ERR lora=: a scale for each of the %d LoRA adapters at most, comma-separated\n", E.n_ad);
-            return;
+            return false;
         }
-        const long long max_new = rq.max_new;
-        const Sampling& smp = rq.smp;
-        const std::vector<int32_t>& ids = rq.ids;
-        const std::vector<uint64_t>& img_keys = rq.img_keys;
-        const std::string& emb = rq.emb;
-        ImgReq ir;
-        if (geni) {
-            const std::string ve = build_images(emb, ids, E.m->g.n_embd, img_keys, E.m->chat, ir);
+        const std::vector<int32_t>& ids = r.rq.ids;
+        const std::vector<uint64_t>& img_keys = r.rq.img_keys;
+        const std::string& emb = r.rq.emb;
+        if (r.geni) {
+            const std::string ve = build_images(emb, ids, E.m->g.n_embd, img_keys, E.m->chat, r.ir);
             if (!ve.empty()) {
                 serve_print("ERR %s\n", ve.c_str());
-                return;
+                return false;
             }
         }
+        return true;
+    }
+
+    /// The session and where its state continues from: the held state where the request extends it, with the
+    /// conversation cache a checkpoint or a parked conversation (the session the cache's choice); the pictures'
+    /// rows.  False, ERR sent: every session decodes in a slot
+    bool resume(Request& r) {
+        const std::vector<int32_t>& ids = r.rq.ids;
         // ---- the session: the held state continues when the request extends it (the recurrent state cannot step
         // back); with the conversation cache also from a checkpoint of it, or from a conversation parked in RAM - and
         // the session is then the cache's choice, whichever slot the server named: the one that holds the conversation
-        int s = adm ? slot : -1;
-        size_t reuse = 0;
-        double begin_ms = 0.0;   // the cache's own work: a conversation parked or taken back (the prompt's time has it)
+        r.s = r.adm ? r.slot : -1;
+        r.begin_ms = 0.0;   // the cache's own work: a conversation parked or taken back (the prompt's time has it)
         if (cache) {
             const auto tb = Clock::now();
-            const int64_t held = cache_begin(ids, ir.imgs, lsc, s);
-            begin_ms = ms_since(tb);
-            if (held < 0) s = -1;
-            else reuse = (size_t) held;
-        } else if (!adm) {
-            s = pick_session(ids, ir.imgs, lsc);
+            const int64_t held = cache_begin(ids, r.ir.imgs, r.lsc, r.s);
+            r.begin_ms = ms_since(tb);
+            if (held < 0) r.s = -1;
+            else r.reuse = (size_t) held;
+        } else if (!r.adm) {
+            r.s = pick_session(ids, r.ir.imgs, r.lsc);
         }
-        if (s < 0) {   // every session decodes in a slot: a request alone has none to run in
+        if (r.s < 0) {   // every session decodes in a slot: a request alone has none to run in
             serve_print("ERR every session is busy (batch slots decoding)\n");
-            return;
+            return false;
         }
-        Engine::Sess& ss = E.sess[(size_t) s];
+        Engine::Sess& ss = E.sess[(size_t) r.s];
         if (cache) {
-            ss.live.assign(ids.begin(), ids.begin() + (long) reuse);
+            ss.live.assign(ids.begin(), ids.begin() + (long) r.reuse);
             ss.imgs.clear();
         } else {
-            reuse = match_len(ss, ids, ir.imgs, lsc);
+            r.reuse = match_len(ss, ids, r.ir.imgs, r.lsc);
         }
-        if (adm && !cache) {   // another session holding more of this prompt (the
-                               // conversation was read alone): copy its state
+        if (r.adm && !cache) {   // another session holding more of this prompt (the
+                                 // conversation was read alone): copy its state
             int src = -1;
-            size_t best = reuse;
+            size_t best = r.reuse;
             for (int i = 0; i < E.n_sess; ++i) {
-                if (i == s || E.sess[(size_t) i].active) continue;
-                const size_t l = match_len(E.sess[(size_t) i], ids, ir.imgs, lsc);
+                if (i == r.s || E.sess[(size_t) i].active) continue;
+                const size_t l = match_len(E.sess[(size_t) i], ids, r.ir.imgs, r.lsc);
                 if (l > best) {
                     best = l;
                     src = i;
                 }
             }
             if (src >= 0) {
-                E.copy_session(src, s);
-                reuse = best;
+                E.copy_session(src, r.s);
+                r.reuse = best;
             }
         }
-        E.select(s);
-        if (reuse == 0 && !cache) {   // (the cache has set the state: an empty sequence where it found none)
+        E.select(r.s);
+        if (r.reuse == 0 && !cache) {   // (the cache has set the state: an empty sequence where it found none)
             E.reset();
             ss.live.clear();
             ss.imgs.clear();
         }
-        ss.lora = lsc;   // the scales its state is read with from here (the same ones when it continues)
-        if (geni) E.set_images(ir.rows, ir.cell_row, ir.mrope, (int64_t) ids.size(), ir.delta);
+        ss.lora = r.lsc;   // the scales its state is read with from here (the same ones when it continues)
+        if (r.geni) E.set_images(r.ir.rows, r.ir.cell_row, r.ir.mrope, (int64_t) ids.size(), r.ir.delta);
         else E.clear_images();
+        return true;
+    }
+
+    /// The prompt's tokens past the start through the engine, the cache's checkpoints on the way and at its end:
+    /// false, DONE sent, where a STOP ended it
+    bool read(Request& r) {
+        const std::vector<int32_t>& ids = r.rq.ids;
+        Engine::Sess& ss = E.sess[(size_t) r.s];
         const auto t0 = Clock::now();
-        const int64_t fresh = (int64_t) (ids.size() - reuse);
+        r.fresh = (int64_t) (ids.size() - r.reuse);
         bool cancelled = false;
         // The cache's checkpoints are taken as the read passes them: at its marks, and in a long prompt at a chunk's
         // end once --prompt-cache-every cells came since the last (not where a mark follows within a chunk, nor inside
@@ -3847,9 +3898,9 @@ struct Serve {
         // one, checkpoint_marks, is dropped instead).
         std::vector<int64_t> marks;
         int64_t optional = 0;
-        if (cache) marks = checkpoint_marks(ids, (int64_t) reuse, ir.imgs, optional);
+        if (cache) marks = checkpoint_marks(ids, (int64_t) r.reuse, r.ir.imgs, optional);
         const int64_t every = std::max<int64_t>(1, copt.every / E.tmax) * E.tmax;
-        int64_t noted = (int64_t) reuse, saved = (int64_t) reuse;   // the cache has the tokens up to `noted`
+        int64_t noted = (int64_t) r.reuse, saved = (int64_t) r.reuse;   // the cache has the tokens up to `noted`
         auto note = [&](int64_t upto) {
             if (!cache || upto <= noted) return;
             cache->set(noted, ids.data() + noted, upto - noted);
@@ -3876,7 +3927,7 @@ struct Serve {
             }
         };
         const std::function<Engine::Chunk(int64_t)> plan = [&](int64_t i) -> Engine::Chunk {
-            const int64_t c0 = (int64_t) reuse + i;
+            const int64_t c0 = (int64_t) r.reuse + i;
             Engine::Chunk c;
             c.T = (int) std::min<int64_t>(E.tmax, (int64_t) ids.size() - c0);
             // the marks inside it (one at its end is the callback's): the first into the engine's image, the later
@@ -3911,44 +3962,44 @@ struct Serve {
         };
         // (a prompt whose end the cache held: nothing to read, the engine's output there is back with its state)
         const int64_t got =
-            fresh == 0 ? 0
-                       : E.process(
-                             ids.data() + reuse, fresh,
-                             [&](int64_t done) -> bool {
-                                 if (cache) settle_inside((int64_t) reuse + done);
-                                 if (cache && done < fresh) {
-                                     const int64_t here = (int64_t) reuse + done;
-                                     const auto next = std::lower_bound(marks.begin(), marks.end(), here);
-                                     bool take = next != marks.end() && *next == here;
-                                     if (!take && here - saved >= every &&
-                                         (next != marks.end() ? *next : (int64_t) ids.size()) - here >= E.tmax) {
-                                         take = true;
-                                         for (const ImgKey& k : ir.imgs)
-                                             take = take && !(k.cell < here && here < k.cell + k.n);
-                                     }
-                                     if (take) checkpoint(here);
-                                 }
-                                 serve_print("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh,
-                                             ms_since(t0), (double) done / std::max(1e-9, ms_since(t0) / 1000.0));
-                                 if (n_active > 0 && done < fresh) {
-                                     poll_control();
-                                     // the slots decoding go on between a read's chunks (the last chunk's
-                                     for (int w = 0; w < read_windows && n_active > 0; ++w)
-                                         window();   // logits must stay for the first token)
-                                 } else {
-                                     poll_control();
-                                 }
-                                 if (in->stop.load() && done < fresh) {
-                                     cancelled = true;
-                                     return false;
-                                 }
-                                 return true;
-                             },
-                             cache ? &plan : nullptr);
-        if (cache) settle_inside((int64_t) reuse + got);
+            r.fresh == 0 ? 0
+                         : E.process(
+                               ids.data() + r.reuse, r.fresh,
+                               [&](int64_t done) -> bool {
+                                   if (cache) settle_inside((int64_t) r.reuse + done);
+                                   if (cache && done < r.fresh) {
+                                       const int64_t here = (int64_t) r.reuse + done;
+                                       const auto next = std::lower_bound(marks.begin(), marks.end(), here);
+                                       bool take = next != marks.end() && *next == here;
+                                       if (!take && here - saved >= every &&
+                                           (next != marks.end() ? *next : (int64_t) ids.size()) - here >= E.tmax) {
+                                           take = true;
+                                           for (const ImgKey& k : r.ir.imgs)
+                                               take = take && !(k.cell < here && here < k.cell + k.n);
+                                       }
+                                       if (take) checkpoint(here);
+                                   }
+                                   serve_print("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) r.fresh,
+                                               ms_since(t0), (double) done / std::max(1e-9, ms_since(t0) / 1000.0));
+                                   if (n_active > 0 && done < r.fresh) {
+                                       poll_control();
+                                       // the slots decoding go on between a read's chunks (the last chunk's
+                                       for (int w = 0; w < read_windows && n_active > 0; ++w)
+                                           window();   // logits must stay for the first token)
+                                   } else {
+                                       poll_control();
+                                   }
+                                   if (in->stop.load() && done < r.fresh) {
+                                       cancelled = true;
+                                       return false;
+                                   }
+                                   return true;
+                               },
+                               cache ? &plan : nullptr);
+        if (cache) settle_inside((int64_t) r.reuse + got);
         inside.clear();
-        note((int64_t) reuse + got);
-        if (cache && cache->whole_prompt && fresh > 1 && got == fresh && !cancelled) {
+        note((int64_t) r.reuse + got);
+        if (cache && cache->whole_prompt && r.fresh > 1 && got == r.fresh && !cancelled) {
             // the prompt's end: its state and the logits the read left, before the first decode step moves them (not
             // after a read of one token - a stopped answer going on, as the server hands a request to a slot and
             // back: the conversation keeps the end of the prompt it was asked with)
@@ -3957,10 +4008,10 @@ struct Serve {
             if (h != nullptr && E.snap_state(static_cast<uint8_t*>(h), pinned, true))
                 cache->checkpoint((int64_t) ids.size(), h, true);
         }
-        ss.live.insert(ss.live.end(), ids.begin() + (long) reuse, ids.begin() + (long) reuse + (long) got);
+        ss.live.insert(ss.live.end(), ids.begin() + (long) r.reuse, ids.begin() + (long) r.reuse + (long) got);
         ss.imgs.clear();
         bool cut = false;
-        for (const ImgKey& k : ir.imgs) {
+        for (const ImgKey& k : r.ir.imgs) {
             if (k.cell + k.n <= (int64_t) ss.live.size()) ss.imgs.push_back(k);
             else if (k.cell < (int64_t) ss.live.size()) cut = true;
         }
@@ -3969,7 +4020,7 @@ struct Serve {
             ss.imgs.clear();
             if (cache) cache->set(0, static_cast<const int32_t*>(nullptr), 0);
         }
-        const double prompt_ms = begin_ms + ms_since(t0);
+        r.prompt_ms = r.begin_ms + ms_since(t0);
         if (cancelled) {
             if (cache) {
                 E.snap_wait();
@@ -3977,138 +4028,155 @@ struct Serve {
             }
             print_cache();
             lamina::program::print_done(
-                {0, ids.size(), prompt_ms, 0.0, proto::kFinishCancel, 0, 0, reuse, 0, 0, (long long) got});
-            if (adm) serve_print("BADM %d 0\n", slot);
+                {0, ids.size(), r.prompt_ms, 0.0, proto::kFinishCancel, 0, 0, r.reuse, 0, 0, (long long) got});
+            if (r.adm) serve_print("BADM %d 0\n", r.slot);
             cache_idle();
-            return;
+            return false;
         }
-        const lamina::kernels::SamplerParams sp = sampler_params(smp);
-        const bool drawn = !plain_argmax(sp);   // a token by the request's chain on the GPU, else the greedy pick
+        return true;
+    }
+
+    /// The sampler, the penalties' history, prompt lookup's start and the first token
+    void first_token(Request& r) {
+        const Sampling& smp = r.rq.smp;
+        const std::vector<int32_t>& ids = r.rq.ids;
+        r.sp = sampler_params(smp);
+        r.drawn = !plain_argmax(r.sp);   // a token by the request's chain on the GPU, else the greedy pick
         // the penalties' history: the prompt's text (as llama.cpp's sampler counts it: no picture's cells), then each
         // token emitted
-        std::vector<int32_t> hist;
-        if (ir.imgs.empty()) {
-            hist = ids;
+        if (r.ir.imgs.empty()) {
+            r.hist = ids;
         } else {
             std::vector<char> pic(ids.size(), 0);
-            for (const ImgKey& k : ir.imgs)
+            for (const ImgKey& k : r.ir.imgs)
                 std::fill(pic.begin() + k.cell, pic.begin() + std::min<int64_t>(k.cell + k.n, (int64_t) ids.size()),
                           (char) 1);
             for (size_t c = 0; c < ids.size(); ++c)
-                if (!pic[c]) hist.push_back(ids[c]);
+                if (!pic[c]) r.hist.push_back(ids[c]);
         }
-        const auto d0 = Clock::now();
-        long long produced = 0, offered = 0, accepted = 0;
-        const char* finish = proto::kFinishLength;
+        r.d0 = Clock::now();
+        r.looked0 = E.looked;
+        if (!r.adm) E.look_start(r.hist);
+        r.nx = r.drawn ? E.sampled(r.sp, r.hist) : E.greedy();
+    }
+
+    /// A BGEN request's first token and its slot: the slot decodes beside the others from the next window (BADM)
+    void admit(Request& r) {
+        const long long max_new = r.rq.max_new;
+        const std::vector<int32_t>& ids = r.rq.ids;
+        Engine::Sess& ss = E.sess[(size_t) r.s];
+        if (r.nx < 0) {   // no finite logit: the slot is not taken, and its state is not continued
+            ss.live.clear();
+            ss.imgs.clear();
+            if (cache) {   // (nor is anything the cache holds: forgotten at the next request)
+                cache->drop(r.s);
+                poisoned = true;
+            }
+            std::fprintf(stderr, "lamina batch: slot %d: non-finite logits after the prompt: the request ends\n",
+                         r.slot);
+            lamina::program::print_done({0, ids.size(), r.prompt_ms, ms_since(r.d0), proto::kFinishNonfinite, 0, 0,
+                                         r.reuse, 0, 0, (long long) r.fresh});
+            serve_print("BADM %d 0\n", r.slot);
+            return;
+        }
+        serve_print("T %d\n", r.nx);
+        ++r.produced;
+        r.hist.push_back(r.nx);
+        const char* fin =
+            lamina::program::finish_of(is_eos(r.nx), in->stop.load(), max_new <= 1 || E.pos() + 1 > E.ctx);
+        const bool cont = fin == nullptr;
+        print_cache();
+        lamina::program::print_done({r.produced, ids.size(), r.prompt_ms, ms_since(r.d0),
+                                     cont ? proto::kFinishLength : fin, 0, 0, r.reuse, 0, 0, (long long) r.fresh});
+        if (cont) {
+            Slot& sl = slots[(size_t) r.slot];
+            sl = Slot{};
+            sl.active = true;
+            sl.sess = r.s;
+            sl.x = r.nx;
+            sl.produced = 1;
+            sl.max_new = max_new;
+            sl.sp = r.sp;
+            sl.hist = r.hist;
+            sl.t0 = Clock::now();
+            ss.active = true;
+            ++n_active;
+        }
+        serve_print("BADM %d %d\n", r.slot, cont ? 1 : 0);
+        std::fprintf(stderr,
+                     "lamina batch: slot %d (session %d) takes a prompt of %zu tokens = %zu reused + %lld read in "
+                     "%.0f ms (%.1f tok/s)%s\n",
+                     r.slot, r.s, ids.size(), r.reuse, (long long) r.fresh, r.prompt_ms,
+                     r.prompt_ms > 0 ? 1000.0 * (double) r.fresh / r.prompt_ms : 0.0, cont ? "" : ", done at once");
+        if (cache) std::fprintf(stderr, "lamina serve: prompt cache: %s\n", cache->summary().c_str());
+        cache_idle();
+    }
+
+    /// A request alone: its tokens (T lines), speculative steps where the MTP block or prompt lookup drafts, to its
+    /// end; the state's tokens kept
+    void decode(Request& r) {
+        const long long max_new = r.rq.max_new;
+        const std::vector<int32_t>& ids = r.rq.ids;
+        Engine::Sess& ss = E.sess[(size_t) r.s];
         // a request alone with the MTP block: speculative steps of mtp_d drafts, verified (a greedy request's text is
         // the greedy text, a sampled one's the text its draws give: a draft passes only as the token drawn); requests
         // beside others, one token at a time
-        const bool spec = E.mtp_d > 0 && !adm;
+        const bool spec = E.mtp_d > 0 && !r.adm;
         std::vector<int32_t> fix, drafts, look;
         int32_t picks[16];
-        const int64_t looked0 = E.looked;
-        if (!adm) E.look_start(hist);
-        int nx = drawn ? E.sampled(sp, hist) : E.greedy();
-        if (adm) {
-            if (nx < 0) {   // no finite logit: the slot is not taken, and its state is not continued
-                ss.live.clear();
-                ss.imgs.clear();
-                if (cache) {   // (nor is anything the cache holds: forgotten at the next request)
-                    cache->drop(s);
-                    poisoned = true;
-                }
-                std::fprintf(stderr, "lamina batch: slot %d: non-finite logits after the prompt: the request ends\n",
-                             slot);
-                lamina::program::print_done({0, ids.size(), prompt_ms, ms_since(d0), proto::kFinishNonfinite, 0, 0,
-                                             reuse, 0, 0, (long long) fresh});
-                serve_print("BADM %d 0\n", slot);
-                return;
-            }
-            serve_print("T %d\n", nx);
-            ++produced;
-            hist.push_back(nx);
-            const char* fin =
-                lamina::program::finish_of(is_eos(nx), in->stop.load(), max_new <= 1 || E.pos() + 1 > E.ctx);
-            const bool cont = fin == nullptr;
-            print_cache();
-            lamina::program::print_done({produced, ids.size(), prompt_ms, ms_since(d0),
-                                         cont ? proto::kFinishLength : fin, 0, 0, reuse, 0, 0, (long long) fresh});
-            if (cont) {
-                Slot& sl = slots[(size_t) slot];
-                sl = Slot{};
-                sl.active = true;
-                sl.sess = s;
-                sl.x = nx;
-                sl.produced = 1;
-                sl.max_new = max_new;
-                sl.sp = sp;
-                sl.hist = hist;
-                sl.t0 = Clock::now();
-                ss.active = true;
-                ++n_active;
-            }
-            serve_print("BADM %d %d\n", slot, cont ? 1 : 0);
-            std::fprintf(stderr,
-                         "lamina batch: slot %d (session %d) takes a prompt of %zu tokens = %zu reused + %lld read in "
-                         "%.0f ms (%.1f tok/s)%s\n",
-                         slot, s, ids.size(), reuse, (long long) fresh, prompt_ms,
-                         prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, cont ? "" : ", done at once");
-            if (cache) std::fprintf(stderr, "lamina serve: prompt cache: %s\n", cache->summary().c_str());
-            cache_idle();
-            return;
-        }
         for (;;) {
             poll_loan();               // (the encoder's loan beside this request's decoding: its prompt is read)
             auto emit = [&](int t) {   // false: the answer ends here
                 if (t < 0) {
-                    finish = proto::kFinishNonfinite;
+                    r.finish = proto::kFinishNonfinite;
                     return false;
                 }   // no finite logit: nothing of the row goes out
                 serve_print("T %d\n", t);
-                ++produced;
-                hist.push_back(t);
-                if (const char* f = lamina::program::finish_of(is_eos(t), in->stop.load(), produced >= max_new)) {
-                    finish = f;
+                ++r.produced;
+                r.hist.push_back(t);
+                if (const char* f = lamina::program::finish_of(is_eos(t), in->stop.load(), r.produced >= max_new)) {
+                    r.finish = f;
                     return false;
                 }
                 return true;
             };
-            if (!emit(nx)) break;
+            if (!emit(r.nx)) break;
             if (n_active > 0) window();
             look.clear();
-            if (!adm && n_active == 0) {   // prompt lookup: the text before x is hist's but its last token
-                look = E.look_up(hist, hist.size() - 1, nx, E.mtp_d);
+            if (!r.adm && n_active == 0) {   // prompt lookup: the text before x is hist's but its last token
+                look = E.look_up(r.hist, r.hist.size() - 1, r.nx, E.mtp_d);
                 if ((int64_t) look.size() > E.ctx - E.pos() - 1)
                     look.resize((size_t) std::max<int64_t>(0, E.ctx - E.pos() - 1));
             }
             if ((spec || !look.empty()) && n_active == 0 &&
                 E.pos() + std::max<int>(E.mtp_d, (int) look.size()) + 1 <= E.ctx) {
-                const int a =
-                    E.spec_step(nx, fix, E.mtp_d, drafts, picks, &in->stop, drawn ? &sp : nullptr, &hist, &look);
-                offered += (long long) drafts.size();   // the drafts made (--spec-min-p can end them early)
-                accepted += a;
+                const int a = E.spec_step(r.nx, fix, E.mtp_d, drafts, picks, &in->stop, r.drawn ? &r.sp : nullptr,
+                                          &r.hist, &look);
+                r.offered += (long long) drafts.size();   // the drafts made (--spec-min-p can end them early)
+                r.accepted += a;
                 // the state now holds x and every accepted draft, whether or not the answer ends inside them (an end of
                 // answer, max_new): the held tokens say so, so a later request that continues this conversation matches
                 // them (a prompt that has the same tokens next reuses the state, any other reads from the start) and
                 // never reads a token twice
-                ss.live.push_back(nx);
+                ss.live.push_back(r.nx);
                 for (int i = 0; i < a; ++i) ss.live.push_back(drafts[(size_t) i]);
                 fix.assign(drafts.begin(), drafts.begin() + a);
                 bool ended = false;
                 for (int i = 0; i < a && !ended; ++i)
                     if (!emit(drafts[(size_t) i])) ended = true;
                 if (ended) break;
-                nx = picks[a];
+                r.nx = picks[a];
                 continue;
             }
             if (E.pos() + 1 > E.ctx) break;
-            const int32_t one = nx;
+            const int32_t one = r.nx;
             E.process(&one, 1, [](int64_t) {});
-            ss.live.push_back(nx);
+            ss.live.push_back(r.nx);
             fix.clear();
-            nx = drawn ? E.sampled(sp, hist) : E.greedy();
+            r.nx = r.drawn ? E.sampled(r.sp, r.hist) : E.greedy();
         }
-        if (std::strcmp(finish, proto::kFinishNonfinite) == 0) {   // the state holds the non-finite rows: not continued
+        if (std::strcmp(r.finish, proto::kFinishNonfinite) == 0) {   // the state holds the non-finite rows: not
+                                                                     // continued
             ss.live.clear();
             ss.imgs.clear();
             poisoned = true;   // (nor is anything the cache holds: forgotten at the next request)
@@ -4119,19 +4187,24 @@ struct Serve {
         } else if (cache && ss.live.size() > ids.size()) {   // the tokens the state took while it decoded
             cache->set((int64_t) ids.size(), ss.live.data() + ids.size(), (int64_t) (ss.live.size() - ids.size()));
         }
-        const double decode_ms = ms_since(d0);
+        r.decode_ms = ms_since(r.d0);
+    }
+
+    /// CACHE and DONE, the request's line, the cache's work between requests
+    void answer(Request& r) {
+        const std::vector<int32_t>& ids = r.rq.ids;
         if (cache) {
-            cache->touch(s);
+            cache->touch(r.s);
             E.snap_wait();   // (shed may free a buffer)
             cache->shed();
         }
         print_cache();
-        lamina::program::print_done(
-            {produced, ids.size(), prompt_ms, decode_ms, finish, accepted, offered, reuse, 0, 0, (long long) fresh});
-        lamina::program::print_request_line(ids.size(), reuse, prompt_ms, produced, decode_ms, finish,
-                                            "; session " + std::to_string(s) + ", drafts accepted " +
-                                                std::to_string(accepted) + " of " + std::to_string(offered) + ", " +
-                                                std::to_string(E.looked - looked0) + " windows looked up");
+        lamina::program::print_done({r.produced, ids.size(), r.prompt_ms, r.decode_ms, r.finish, r.accepted, r.offered,
+                                     r.reuse, 0, 0, (long long) r.fresh});
+        lamina::program::print_request_line(ids.size(), r.reuse, r.prompt_ms, r.produced, r.decode_ms, r.finish,
+                                            "; session " + std::to_string(r.s) + ", drafts accepted " +
+                                                std::to_string(r.accepted) + " of " + std::to_string(r.offered) + ", " +
+                                                std::to_string(E.looked - r.looked0) + " windows looked up");
         if (cache) std::fprintf(stderr, "lamina serve: prompt cache: %s\n", cache->summary().c_str());
         cache_idle();
     }
