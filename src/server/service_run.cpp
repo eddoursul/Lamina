@@ -646,13 +646,12 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             // #1619: a request waiting for the single turn sends a keep-alive every kQueueBeatS; a client that left
             // while queued gives its place up
             while (!turn.owns_lock()) {
-                if (cancel.is_set()) throw QueueCancelled("the client disconnected while waiting for the engine");
+                if (cancel.is_set()) throw QueueCancelled();
                 const double left = deadline ? *deadline - mono_s() : kQueueBeatS;
-                if (left <= 0) throw QueueWaitExpired("the inference queue wait deadline expired; retry later");
+                if (left <= 0) throw QueueWaitExpired();
                 if (turn.try_lock_for(std::chrono::duration<double>(std::min(kQueueBeatS, left)))) {
-                    if (cancel.is_set()) throw QueueCancelled("the client disconnected while waiting for the engine");
-                    if (deadline && mono_s() >= *deadline)
-                        throw QueueWaitExpired("the inference queue wait deadline expired; retry later");
+                    if (cancel.is_set()) throw QueueCancelled();
+                    if (deadline && mono_s() >= *deadline) throw QueueWaitExpired();
                 } else if (!sink(SinkKind::kPing, nullptr, nullptr)) {
                     leaving = true;
                     outer_finally();

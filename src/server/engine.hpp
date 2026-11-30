@@ -79,11 +79,11 @@ struct DoneFigures {
 
 /// a client left while its request waited for the engine
 struct QueueCancelled : std::runtime_error {
-    using std::runtime_error::runtime_error;
+    QueueCancelled() : std::runtime_error("the client disconnected while waiting for the engine") {}
 };
 /// a request waited longer than the queue's deadline for its first turn
 struct QueueWaitExpired : std::runtime_error {
-    using std::runtime_error::runtime_error;
+    QueueWaitExpired() : std::runtime_error("the inference queue wait deadline expired; retry later") {}
 };
 /// the client hung up while its request was prepared
 struct ClientGone : std::runtime_error {
@@ -101,9 +101,10 @@ struct GpuBusy : std::runtime_error {
 struct EngineStuck : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
-/// the engine ended in the middle of a request, or is unavailable
+/// the engine ended in the middle of a request, or is unavailable (by default: this request was not sent)
 struct EngineDied : std::runtime_error {
     using std::runtime_error::runtime_error;
+    EngineDied() : std::runtime_error("the engine is unavailable; this request was not sent") {}
 };
 /// the engine said nothing for too long, or did not finish after a STOP: it was ended
 struct EngineSilent : EngineDied {
@@ -125,6 +126,7 @@ struct EngineStarting : std::runtime_error {
 /// the engine's logits became non-finite (#879)
 struct EngineNonFinite : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
+    EngineNonFinite() : std::invalid_argument("the engine's logits became non-finite (#879)") {}
 };
 /// the engine refused the request (its ERR line): a 400 with its words
 struct EngineError : std::invalid_argument {

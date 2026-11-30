@@ -715,7 +715,7 @@ std::string Vision::download(const std::string& url) {
     const std::string too_big = "the image URL's file is over " + std::to_string(kImageBytesMax >> 20) + " MiB";
     HttpReply r;
     try {
-        r = http_request("GET", url, {{"User-Agent", "lamina"}}, "", kImageFetchTimeoutS, kImageBytesMax);
+        r = http_request("GET", url, {{"User-Agent", kUserAgent}}, "", kImageFetchTimeoutS, kImageBytesMax);
     } catch (const HttpError& e) {
         if (std::string(e.what()).find("larger than") != std::string::npos) throw std::invalid_argument(too_big);
         throw std::invalid_argument(std::string("the image URL could not be read: ") + e.what());

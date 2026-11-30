@@ -174,7 +174,7 @@ HttpReply get(const std::string& url, const std::string& hub, const std::string&
     std::string at = url;
     for (int hop = 0; hop < kRedirectsMax; ++hop) {
         HttpHeaders h = extra;
-        h.emplace_back("User-Agent", "lamina");
+        h.emplace_back("User-Agent", kUserAgent);
         if (!token.empty() && !hub.empty() && origin_key(at) == hub) h.emplace_back("Authorization", "Bearer " + token);
         HttpReply r = http_request("GET", at, h, "", kTimeout, max_bytes, on_data, false);
         const std::string loc = r.header("location");

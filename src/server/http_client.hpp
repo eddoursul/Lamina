@@ -12,6 +12,8 @@
 
 namespace lamina {
 
+inline constexpr const char* kUserAgent = "lamina";   ///< the server's own requests' User-Agent
+
 using HttpHeaders = std::vector<std::pair<std::string, std::string>>;
 
 struct HttpReply {

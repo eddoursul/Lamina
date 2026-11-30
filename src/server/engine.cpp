@@ -569,7 +569,7 @@ std::string LaminaEngine::sampling_keys(const json& s) {
 void LaminaEngine::generate(const std::vector<int32_t>& ids, int64_t max_new, const json& sampling, Cancel& cancel,
                             const std::string& embeddings, const std::function<bool(int32_t)>& on_token,
                             const std::function<bool()>& on_beat) {
-    if (!alive()) throw EngineDied("the engine is unavailable; this request was not sent");
+    if (!alive()) throw EngineDied();
     held.reset();
     drained.clear();
     if (batch_) {
@@ -733,8 +733,7 @@ void LaminaEngine::generate(const std::vector<int32_t>& ids, int64_t max_new, co
         } else if (proto::is_line(l, proto::kDone)) {
             parse_done(l);
             done = true;
-            if (last.finish == proto::kFinishNonfinite)
-                throw EngineNonFinite("the engine's logits became non-finite (#879)");
+            if (last.finish == proto::kFinishNonfinite) throw EngineNonFinite();
             if (embeddings.empty()) {
                 Held h{ids.size(), ids};
                 h.ids.insert(h.ids.end(), sent.begin(), sent.end());

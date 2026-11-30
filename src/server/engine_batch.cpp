@@ -217,8 +217,7 @@ bool LaminaEngine::take_control(Cancel& cancel, size_t plen, bool is_new, const 
         Leave leave{*this, &entry};
         for (;;) {
             const std::optional<double> deadline = cancel.queue_deadline;
-            if (deadline && mono() >= *deadline)
-                throw QueueWaitExpired("the inference queue wait deadline expired; retry later");
+            if (deadline && mono() >= *deadline) throw QueueWaitExpired();
             if (!alive() && !starting())
                 // #1012: the engine is gone and nobody starts it again: this request was not sent, so it ends now
                 throw EngineDied("the engine stopped while this request waited; it was not sent");
@@ -242,7 +241,7 @@ bool LaminaEngine::take_control(Cancel& cancel, size_t plen, bool is_new, const 
                 if (alive()) {
                     if (deadline && mono() >= *deadline) {
                         ctl_.unlock();
-                        throw QueueWaitExpired("the inference queue wait deadline expired; retry later");
+                        throw QueueWaitExpired();
                     }
                     break;
                 }
@@ -516,7 +515,7 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                                     Cancel& cancel, const std::string& embeddings,
                                     const std::function<bool(int32_t)>& on_token,
                                     const std::function<bool()>& on_beat) {
-    if (!alive()) throw EngineDied("the engine is unavailable; this request was not sent");
+    if (!alive()) throw EngineDied();
     update_progress([](Progress& p) {
         p.read.reset();
         p.ms = 0;
@@ -556,8 +555,7 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
         if (cancel.queue_started) cancel.queue_started();
     };
     auto check_deadline = [&] {
-        if (cancel.queue_deadline && mono() >= *cancel.queue_deadline)
-            throw QueueWaitExpired("the inference queue wait deadline expired; retry later");
+        if (cancel.queue_deadline && mono() >= *cancel.queue_deadline) throw QueueWaitExpired();
     };
     auto free_slot = [&](int b) {
         {
@@ -664,8 +662,7 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                 };
                 control(cancel, emit, others, nullptr, beat);
                 phase = Phase::kNone;   // its DONE is read
-                if (done_finish() == proto::kFinishNonfinite)
-                    throw EngineNonFinite("the engine's logits became non-finite (#879)");
+                if (done_finish() == proto::kFinishNonfinite) throw EngineNonFinite();
                 const std::string finish = tl_last.finish;
                 left = max_new - (int64_t) out.size();
                 if (cancel.is_set() || left <= 0 || finish == proto::kFinishStop || finish == proto::kFinishLength ||
@@ -802,8 +799,7 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                 }
                 cont = ctl_result_.value_or(false);
                 phase = cont ? Phase::kSlot : Phase::kNone;
-                if (!cont && done_finish() == proto::kFinishNonfinite)
-                    throw EngineNonFinite("the engine's logits became non-finite (#879)");
+                if (!cont && done_finish() == proto::kFinishNonfinite) throw EngineNonFinite();
                 break;
             }
             ctl_.unlock();
@@ -874,7 +870,7 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                                 : h;
                     }
                     if (f.size() > proto::kBdoneFinish && f[proto::kBdoneFinish] == proto::kFinishNonfinite)
-                        throw EngineNonFinite("the engine's logits became non-finite (#879)");
+                        throw EngineNonFinite();
                     if (going_solo && f.size() > proto::kBdoneFinish &&
                         f[proto::kBdoneFinish] == proto::kFinishCancel && !cancel.is_set() &&
                         (int64_t) out.size() < max_new && !(!out.empty() && end_ids_.count(out.back()))) {

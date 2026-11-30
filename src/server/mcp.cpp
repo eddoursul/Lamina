@@ -496,7 +496,7 @@ HttpTransport::HttpTransport(std::string name, const json& cfg) : impl_(std::mak
 HttpHeaders HttpTransport::Impl::request_headers() const {
     HttpHeaders h = {{"Content-Type", "application/json"},
                      {"Accept", "application/json, text/event-stream"},
-                     {"User-Agent", "lamina"}};
+                     {"User-Agent", kUserAgent}};
     auto set = [&h](const std::string& k, const std::string& v) {   // urllib keys them
                                                                     // case-insensitively: the last wins
         for (auto& [hk, hv] : h)

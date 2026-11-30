@@ -140,7 +140,7 @@ std::shared_ptr<VideoFile> open_video(const std::string& source, bool is_bytes, 
         const std::string too_big = "the video URL's file is over " + std::to_string(kVideoBytesMax >> 20) + " MiB";
         HttpReply r;
         try {
-            r = http_request("GET", source, {{"User-Agent", "lamina"}}, "", kVideoFetchTimeoutS, kVideoBytesMax);
+            r = http_request("GET", source, {{"User-Agent", kUserAgent}}, "", kVideoFetchTimeoutS, kVideoBytesMax);
         } catch (const HttpError& e) {
             if (std::string(e.what()).find("larger than") != std::string::npos) throw std::invalid_argument(too_big);
             throw std::invalid_argument(std::string("the video URL could not be read: ") + e.what());
