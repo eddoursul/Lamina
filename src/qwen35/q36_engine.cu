@@ -4186,7 +4186,8 @@ int serve(Engine& E, const CacheOpts& cache) {
 }
 
 /// The engine's run, or with `check_only` its command line's parse alone (no CUDA call, nothing loaded).
-static int run_engine(int argc, char** argv, bool check_only) {
+/// The engine's command line (run_engine's parse: lamina-engine's flag names where they mean the same thing)
+struct Args {
     std::string model, tokens, force, dump_full, emb_file, kv = "fp16";
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0, hybrid_rows = 128;
     double expert_vram = -1.0;
@@ -4198,6 +4199,12 @@ static int run_engine(int argc, char** argv, bool check_only) {
                                                 // the main one) and their layer counts
     std::vector<LoraSpec> lora_specs;           // --lora / --lora-scaled, in their order
     bool lora_no_apply = false;                 // --lora-init-without-apply: every adapter at scale 0 to start
+    bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
+    CacheOpts cache_opts;
+};
+
+/// The command line into `o`, the adapters' headers read now: 0, else the exit code with the reason on stderr
+int parse_args(int argc, char** argv, Args& o) {
     auto int_list = [](const std::string& v) {
         std::vector<int> out;
         for (size_t i = 0; i < v.size();) {
@@ -4208,8 +4215,6 @@ static int run_engine(int argc, char** argv, bool check_only) {
         }
         return out;
     };
-    bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
-    CacheOpts cache_opts;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -4220,20 +4225,20 @@ static int run_engine(int argc, char** argv, bool check_only) {
             return argv[++i];
         };
         // lamina-engine's names where they mean the same thing (the family switch passes its command line on)
-        if (a == "--model" || a == "--native") model = next();
-        else if (a == "--max-new") n_gen = std::atoi(next().c_str());
-        else if (a == "--no-token-graph") graph = false;
-        else if (a == "--pool-workers") cpu_threads = std::atoi(next().c_str());
+        if (a == "--model" || a == "--native") o.model = next();
+        else if (a == "--max-new") o.n_gen = std::atoi(next().c_str());
+        else if (a == "--no-token-graph") o.graph = false;
+        else if (a == "--pool-workers") o.cpu_threads = std::atoi(next().c_str());
         else if (a == "--gpu") (void) next();   // applied by lamina-engine before the switch (CUDA/HIP_VISIBLE_DEVICES)
         else if (a == "--greedy") {
         }   // --tokens decodes greedily here anyway
         else if (a == "--serve")
-            serve_mode = true;
-        else if (a == "--max-context" || a == "--ctx") ctx = std::atoi(next().c_str());
+            o.serve_mode = true;
+        else if (a == "--max-context" || a == "--ctx") o.ctx = std::atoi(next().c_str());
         else if (a == "--chunk" || a == "--prefill") {
             const std::string v = next();
-            chunk = v == "auto" ? 0 : std::atoi(v.c_str());
-        } else if (a == "--tokens") tokens = next();
+            o.chunk = v == "auto" ? 0 : std::atoi(v.c_str());
+        } else if (a == "--tokens") o.tokens = next();
         else if (a == "--tokens-file") {   // the prompt's ids in a file (commas or
                                            // whitespace): past a command line's length
             const std::string path = next();
@@ -4243,25 +4248,25 @@ static int run_engine(int argc, char** argv, bool check_only) {
                 return 2;
             }
             char buf[65536];
-            tokens.clear();
-            for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) tokens.append(buf, n);
+            o.tokens.clear();
+            for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) o.tokens.append(buf, n);
             std::fclose(f);
-        } else if (a == "--n") n_gen = std::atoi(next().c_str());
-        else if (a == "--force") force = next();
+        } else if (a == "--n") o.n_gen = std::atoi(next().c_str());
+        else if (a == "--force") o.force = next();
         else if (a == "--emb")
-            emb_file = next();   // --tokens with pictures: a lamina-vision file (the ids carry <|image_pad|> runs)
-        else if (a == "--dump-full-logits") dump_full = next();
-        else if (a == "--bench-pp") bench_pp = std::atoi(next().c_str());
-        else if (a == "--bench-tg") bench_tg = std::atoi(next().c_str());
-        else if (a == "--no-graph") graph = false;
-        else if (a == "--no-warmup") warm = false;
-        else if (a == "--drafts-per-step") mtp_d = std::atoi(next().c_str());   // the GGUF's own MTP block's drafts
+            o.emb_file = next();   // --tokens with pictures: a lamina-vision file (the ids carry <|image_pad|> runs)
+        else if (a == "--dump-full-logits") o.dump_full = next();
+        else if (a == "--bench-pp") o.bench_pp = std::atoi(next().c_str());
+        else if (a == "--bench-tg") o.bench_tg = std::atoi(next().c_str());
+        else if (a == "--no-graph") o.graph = false;
+        else if (a == "--no-warmup") o.warm = false;
+        else if (a == "--drafts-per-step") o.mtp_d = std::atoi(next().c_str());   // the GGUF's own MTP block's drafts
         else if (a == "--drafter" || a == "--mtp" || a == "--dspark" || a == "--dfly") {
             // a drafter file, which this family has no use for; --mtp N, a number, is the earlier releases'
             // --drafts-per-step, taken with a warning so their configs still start
             const std::string v = next();
             if (!lamina::is_drafter_flag(a, v)) {
-                mtp_d = std::atoi(v.c_str());
+                o.mtp_d = std::atoi(v.c_str());
                 std::fprintf(stderr,
                              "lamina: --mtp %s is --drafts-per-step %s on this path (--drafter names a drafter "
                              "file)\n",
@@ -4273,25 +4278,25 @@ static int run_engine(int argc, char** argv, bool check_only) {
                              a.c_str(), v.c_str());
             }
         } else if (a == "--draft-vocab")
-            draft_vocab = std::atoi(next().c_str());   // the MTP drafts pick among the first N token ids
-        else if (a == "--kv") kv = next();             // the K / V cache's format: fp16 or q8_0
+            o.draft_vocab = std::atoi(next().c_str());   // the MTP drafts pick among the first N token ids
+        else if (a == "--kv") o.kv = next();             // the K / V cache's format: fp16 or q8_0
         else if (a == "--spec-min-p")
-            spec_min_p = (float) std::atof(next().c_str());   // drafts while this sure (0: all of them)
+            o.spec_min_p = (float) std::atof(next().c_str());   // drafts while this sure (0: all of them)
         else if (a == "--spec-lookup")
-            spec_lookup = std::max(0, std::atoi(next().c_str()));   // prompt lookup's match (0: none)
+            o.spec_lookup = std::max(0, std::atoi(next().c_str()));   // prompt lookup's match (0: none)
         else if (a == "--vision")
-            vision = true;                                                              // pictures (GENI): the
-                                                                                        // encoder is lamina-vision's
-        else if (a == "--batch" || a == "--slots") batch = std::atoi(next().c_str());   // sessions decoding together
-        else if (a == "--batch-mtp") batch_mtp = true;                            // ... each verifying an MTP proposal
-        else if (a == "--expert-vram") expert_vram = std::atof(next().c_str());   // GiB for the routed experts
-        else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
-        else if (a == "--expert-slots") expert_slots = std::atoi(next().c_str());
+            o.vision = true;                                                              // pictures (GENI): the
+                                                                                          // encoder is lamina-vision's
+        else if (a == "--batch" || a == "--slots") o.batch = std::atoi(next().c_str());   // sessions decoding together
+        else if (a == "--batch-mtp") o.batch_mtp = true;   // ... each verifying an MTP proposal
+        else if (a == "--expert-vram") o.expert_vram = std::atof(next().c_str());   // GiB for the routed experts
+        else if (a == "--cpu-threads") o.cpu_threads = std::atoi(next().c_str());
+        else if (a == "--expert-slots") o.expert_slots = std::atoi(next().c_str());
         else if (a == "--stage-gpus")
-            stage_gpus = int_list(next());   // CUDA ordinals: the family switch's --second-gpu
+            o.stage_gpus = int_list(next());   // CUDA ordinals: the family switch's --second-gpu
         else if (a == "--layer-split")
-            layer_split = int_list(next());   // a layer count per GPU (default: fill the first)
-        else if (a == "--hybrid-rows") hybrid_rows = std::atoi(next().c_str());
+            o.layer_split = int_list(next());   // a layer count per GPU (default: fill the first)
+        else if (a == "--hybrid-rows") o.hybrid_rows = std::atoi(next().c_str());
         else if (a == "--lora" || a == "--lora-scaled") {
             // llama.cpp's: --lora F[,F] at scale 1, --lora-scaled F:S[,F:S] (the scale after the last ':', so that a
             // drive's colon stays the path's)
@@ -4316,11 +4321,11 @@ static int run_engine(int argc, char** argv, bool check_only) {
                     sp.path = item.substr(0, c);
                     sp.scale = s_;
                 }
-                lora_specs.push_back(sp);
+                o.lora_specs.push_back(sp);
             }
         } else if (a == "--lora-init-without-apply")
-            lora_no_apply = true;               // loaded at scale 0: a request names its own
-        else if (cache_opts.parse(a, next)) {   // --serve's prompt cache (every path's flags)
+            o.lora_no_apply = true;               // loaded at scale 0: a request names its own
+        else if (o.cache_opts.parse(a, next)) {   // --serve's prompt cache (every path's flags)
         } else if (a.rfind("--control-vector", 0) == 0 || a.rfind("--cvec-", 0) == 0) {   // not a skip: it steers
             std::fprintf(stderr, "lamina: %s: control vectors run on Qwen3.8-Flash-Next's engine only\n", a.c_str());
             return 2;
@@ -4333,23 +4338,24 @@ static int run_engine(int argc, char** argv, bool check_only) {
             return 2;
         }
     }
-    if (model.empty()) {
+    if (o.model.empty()) {
         std::fprintf(stderr, "lamina: --model is required\n");
         return 2;
     }
-    if (mtp_d < 0 || mtp_d > 7) {
+    if (o.mtp_d < 0 || o.mtp_d > 7) {
         std::fprintf(stderr, "lamina: --drafts-per-step takes 0 .. 7\n");
         return 2;
     }
-    if (chunk < 0 || chunk > 4096 || ctx < 256) {
+    if (o.chunk < 0 || o.chunk > 4096 || o.ctx < 256) {
         std::fprintf(stderr, "lamina: bad --chunk / --max-context\n");
         return 2;
     }
-    if (kv != "fp16" && kv != "q8_0") {
+    if (o.kv != "fp16" && o.kv != "q8_0") {
         std::fprintf(stderr, "lamina: --kv takes fp16 or q8_0 on this path\n");
         return 2;
     }
-    for (const LoraSpec& sp : lora_specs) {   // the adapters' headers now (no GPU yet): a wrong file fails a check too
+    for (const LoraSpec& sp : o.lora_specs) {   // the adapters' headers now (no GPU yet): a wrong file fails a check
+                                                // too
         try {
             const lamina::GgufFile f(sp.path);
             if (const std::string pe = lamina::core::lora_file_problem(f); !pe.empty()) {
@@ -4361,27 +4367,33 @@ static int run_engine(int argc, char** argv, bool check_only) {
             return 2;
         }
     }
-    if (check_only) return 0;
+    return 0;
+}
+
+/// The stages: the model's load over the GPUs, an engine a stage, the prompt chunk (--chunk auto: the largest that
+/// fits), each stage's buffers and experts, the adapters' scales a request starts with: 0, else the exit code
+/// with the reason on stderr
+int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
 #if !defined(_WIN32)
     setenv("CUDA_MODULE_LOADING", "EAGER", 0);   // every kernel loaded with the context, not in the first prompt
 #else
     if (std::getenv("CUDA_MODULE_LOADING") == nullptr) _putenv_s("CUDA_MODULE_LOADING", "EAGER");
 #endif
-    if (stage_gpus.empty()) {
+    if (o.stage_gpus.empty()) {
         int cur = 0;
         CK(cudaGetDevice(&cur));
-        stage_gpus.push_back(cur);
+        o.stage_gpus.push_back(cur);
     }
-    if (stage_gpus.size() > 1 && batch > 1) {
+    if (o.stage_gpus.size() > 1 && o.batch > 1) {
         std::fprintf(stderr, "lamina: the batch slots (\"parallel\" / --batch) run on one GPU: drop --second-gpu or "
                              "--batch\n");
         return 2;
     }
-    Model m;
-    m.kv_q8 = kv == "q8_0";
+    m.kv_q8 = o.kv == "q8_0";
     std::string err;
     try {
-        if (!load(model, m, err, mtp_d > 0, stage_gpus, layer_split, ctx, chunk > 0 ? chunk : 2048, lora_specs)) {
+        if (!load(o.model, m, err, o.mtp_d > 0, o.stage_gpus, o.layer_split, o.ctx, o.chunk > 0 ? o.chunk : 2048,
+                  o.lora_specs)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
@@ -4390,7 +4402,6 @@ static int run_engine(int argc, char** argv, bool check_only) {
         return 1;
     }
     // a stage per GPU, chained; stage 0 drives them
-    std::vector<std::unique_ptr<Engine>> stages;
     for (size_t i = 0; i < m.stage_dev.size(); ++i) stages.push_back(std::make_unique<Engine>());
     for (size_t i = 0; i < stages.size(); ++i) {
         Engine& S = *stages[i];
@@ -4400,7 +4411,7 @@ static int run_engine(int argc, char** argv, bool check_only) {
         S.split = stages.size() > 1;
         S.nxt = i + 1 < stages.size() ? stages[i + 1].get() : nullptr;
         S.lst = stages.back().get();
-        S.use_graph = graph;
+        S.use_graph = o.graph;
     }
     Engine& E = *stages[0];
     if (E.split) {
@@ -4410,9 +4421,9 @@ static int run_engine(int argc, char** argv, bool check_only) {
                      std::to_string(stages[i]->l1 - 1) + " on GPU " + std::to_string(stages[i]->dev);
         std::fprintf(stderr, "lamina: the layer split: %s (the head%s on the last)\n", where.c_str(),
                      m.has_mtp ? " and the MTP block" : "");
-        if (chunk == 0) chunk = 2048;   // every expert in VRAM: MMQ's rows at a 2048-token chunk
+        if (o.chunk == 0) o.chunk = 2048;   // every expert in VRAM: MMQ's rows at a 2048-token chunk
     }
-    if (chunk == 0) {
+    if (o.chunk == 0) {
         // auto: the largest chunk (4096 .. 1024) that fits beside every expert in VRAM; 2048 when they will not all fit
         // (a prompt chunk streams every layer's experts over PCIe
         // once, so a bigger chunk pays that once for more tokens)
@@ -4423,18 +4434,18 @@ static int run_engine(int argc, char** argv, bool check_only) {
         // and what the sessions' K / V take past 8K cells: per cell
         // a session's K / V and the decode attention's partials
         const double GiB = (double) (1ull << 30);
-        const int ns = std::max(1, batch);
+        const int ns = std::max(1, o.batch);
         int kv_layers = m.has_mtp ? 1 : 0;   // the attention layers' K / V and the MTP block's
         for (const Layer& L : m.layers) kv_layers += L.attn ? 1 : 0;
         const double kv_one = (double) kv_layers * (double) m.g.n_head_kv * (double) m.kv_row() * 2.0,
                      kv_shared = 512.0;
         const double sess_extra =
-            std::max(0.0, (double) ctx * (kv_one * ns + kv_shared) - 8192.0 * (kv_one + kv_shared));
+            std::max(0.0, (double) o.ctx * (kv_one * ns + kv_shared) - 8192.0 * (kv_one + kv_shared));
         const double want = (double) experts + 1.1 * GiB + sess_extra;
         const bool fits =
-            expert_slots <= 0 && (expert_vram < 0 ? want <= (double) fr : (double) experts <= expert_vram * GiB);
-        chunk = fits ? 512 : 2048;
-        if (fits && expert_vram < 0) {
+            o.expert_slots <= 0 && (o.expert_vram < 0 ? want <= (double) fr : (double) experts <= o.expert_vram * GiB);
+        o.chunk = fits ? 512 : 2048;
+        if (fits && o.expert_vram < 0) {
             // a bigger prompt chunk feeds the MMQ expert kernels more rows per expert (R9700, UD-Q4_K_XL, pp4096: 512
             // 3390, 1024 4495, 2048 5353, 4096 5750 tok/s): the largest that fits beside the experts.  Its buffers grow
             // by about 0.5 MiB per token (measured 0.47: 1.66 GiB more at 4096 than at 512), the sessions' K / V caches
@@ -4448,24 +4459,24 @@ static int run_engine(int argc, char** argv, bool check_only) {
                 if (c <= cap &&
                     (double) experts + 2.75 * GiB + (double) (c - 512) * 0.5 * kMiB + sess_extra + loan_room <=
                         (double) fr) {
-                    chunk = c;
+                    o.chunk = c;
                     break;
                 }
         } else if (!fits) {
             // the hybrid mode: 2048 (a chunk streams every layer's experts over PCIe once); a small card, where the
             // chunk's buffers would take the slots' room, falls back to less
             const double fr_gib = (double) fr / GiB;
-            chunk = fr_gib >= 7.5 ? 2048 : fr_gib >= 5.5 ? 1024 : 512;
+            o.chunk = fr_gib >= 7.5 ? 2048 : fr_gib >= 5.5 ? 1024 : 512;
         }
         if (const char* cv = std::getenv("LAMINA_Q36_CHUNK"))
-            chunk = std::max(256, std::min(4096, std::atoi(cv)));   // force a chunk (512: the old default)
+            o.chunk = std::max(256, std::min(4096, std::atoi(cv)));   // force a chunk (512: the old default)
         if (std::getenv("LAMINA_Q36_PLACE_DEBUG"))
             std::fprintf(stderr, "lamina: chunk rule: free %.2f GiB, main experts %.2f GiB, chunk %d\n", fr / kGiB,
-                         experts / kGiB, chunk);
+                         experts / kGiB, o.chunk);
     }
     for (auto& S : stages) {
-        S->init(m, ctx, chunk, batch, vision, serve_mode && cache_opts.chain > 0);
-        if (!place_experts(m, *S, expert_vram, cpu_threads, hybrid_rows, expert_slots, serve_mode, err)) {
+        S->init(m, o.ctx, o.chunk, o.batch, o.vision, o.serve_mode && o.cache_opts.chain > 0);
+        if (!place_experts(m, *S, o.expert_vram, o.cpu_threads, o.hybrid_rows, o.expert_slots, o.serve_mode, err)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
@@ -4505,45 +4516,44 @@ static int run_engine(int argc, char** argv, bool check_only) {
     m.file.reset();
     E.on();
     // the adapters' scales a request that names none takes (every session starts with them)
-    E.lora_default.assign(lora_specs.size(), 0.f);
-    for (size_t a = 0; a < lora_specs.size(); ++a) E.lora_default[a] = lora_no_apply ? 0.f : lora_specs[a].scale;
+    E.lora_default.assign(o.lora_specs.size(), 0.f);
+    for (size_t a = 0; a < o.lora_specs.size(); ++a) E.lora_default[a] = o.lora_no_apply ? 0.f : o.lora_specs[a].scale;
     for (Engine::Sess& ss : E.sess) ss.lora = E.lora_default;
-    struct Report {
-        Engine& E;
-        ~Report() {
-            if (!E.m->hybrid) return;
-            const long long n = E.hy_cpu + E.hy_gpu;
-            std::fprintf(stderr,
-                         "lamina: hybrid experts: %lld of %lld batch entries on the GPU (%.1f%%), %lld on the "
-                         "CPU pool in %.0f ms, %lld slot replacements\n",
-                         E.hy_gpu, n, n ? 100.0 * E.hy_gpu / n : 0.0, E.hy_cpu, E.hy_cpu_ms, E.hy_swaps);
-        }
-    } report{E};
+    return 0;
+}
+
+/// The drafts' settings of every stage, prompt lookup, the batch's MTP proposals, the warm-up
+void start(Args& o, const Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
+    Engine& E = *stages[0];
     E.reset();
-    if (draft_vocab < 0 && std::getenv("LAMINA_Q36_DRAFT_VOCAB") != nullptr)
-        draft_vocab = std::atoi(std::getenv("LAMINA_Q36_DRAFT_VOCAB"));
+    if (o.draft_vocab < 0 && std::getenv("LAMINA_Q36_DRAFT_VOCAB") != nullptr)
+        o.draft_vocab = std::atoi(std::getenv("LAMINA_Q36_DRAFT_VOCAB"));
     for (auto& S : stages) {
-        S->mtp_d = m.has_mtp ? mtp_d : 0;
-        S->draft_n = std::max(0, draft_vocab);
-        S->draft_min_p = spec_min_p;
+        S->mtp_d = m.has_mtp ? o.mtp_d : 0;
+        S->draft_n = std::max(0, o.draft_vocab);
+        S->draft_min_p = o.spec_min_p;
     }
-    if (spec_lookup > 0)   // (the first stage's: its requests' loop drafts)
-        E.sfx = std::make_unique<lamina::spec::SuffixDrafter>(spec_lookup, 32, (size_t) std::max(4096, ctx));
-    E.bmtp = (batch_mtp ||
+    if (o.spec_lookup > 0)   // (the first stage's: its requests' loop drafts)
+        E.sfx = std::make_unique<lamina::spec::SuffixDrafter>(o.spec_lookup, 32, (size_t) std::max(4096, o.ctx));
+    E.bmtp = (o.batch_mtp ||
               (std::getenv("LAMINA_BATCH_MTP") != nullptr && std::string(std::getenv("LAMINA_BATCH_MTP")) != "0")) &&
              E.n_sess > 1 && E.mtp_d > 0;
-    if (batch_mtp && !E.bmtp)
+    if (o.batch_mtp && !E.bmtp)
         std::fprintf(stderr, "lamina: --batch-mtp needs --batch N (2 or more) and --drafts-per-step N: ignored\n");
-    if (warm) E.warmup();
-    if (serve_mode) return serve(E, cache_opts);
-    if (bench_pp > 0 || bench_tg > 0) {
+    if (o.warm) E.warmup();
+}
+
+/// The bench mode (--bench-pp, --bench-tg: llama-bench's shapes) or generate mode (--tokens with --emb's
+/// pictures, --n tokens greedy or drafted, --force's ids fed in their place, --dump-full-logits)
+int generate(Engine& E, const Model& m, Args& o) {
+    if (o.bench_pp > 0 || o.bench_tg > 0) {
         // llama-bench's shapes: a prompt of bench_pp tokens from a fresh state, then bench_tg tokens one at a time
-        if (bench_tg < 0 || (int64_t) std::max(bench_pp, 1) + bench_tg + 8 > E.ctx) {
-            std::fprintf(stderr, "lamina: --bench-pp %d and --bench-tg %d exceed the context (%d)\n", bench_pp,
-                         bench_tg, E.ctx);
+        if (o.bench_tg < 0 || (int64_t) std::max(o.bench_pp, 1) + o.bench_tg + 8 > E.ctx) {
+            std::fprintf(stderr, "lamina: --bench-pp %d and --bench-tg %d exceed the context (%d)\n", o.bench_pp,
+                         o.bench_tg, E.ctx);
             return 2;
         }
-        std::vector<int32_t> toks((size_t) std::max(bench_pp, 1));
+        std::vector<int32_t> toks((size_t) std::max(o.bench_pp, 1));
         std::mt19937 rng(1234);
         constexpr uint32_t kBenchIds = 200000;   // the bench's random ids: under every vocabulary of this path
         for (auto& t : toks) t = (int32_t) (rng() % kBenchIds);
@@ -4555,38 +4565,39 @@ static int run_engine(int argc, char** argv, bool check_only) {
             const double pp_ms = ms_since(t0);
             const auto t1 = Clock::now();
             int nx = E.greedy();
-            for (int i = 0; i < bench_tg; ++i) {
+            for (int i = 0; i < o.bench_tg; ++i) {
                 const int32_t one = nx;
                 E.process(&one, 1, [](int64_t) {});
                 nx = E.greedy();
             }
             const double tg_ms = ms_since(t1);
             serve_print("bench %d: pp%d %.1f tok/s, tg%d %.1f tok/s\n", rep, (int) toks.size(),
-                        (double) toks.size() / (pp_ms / 1000.0), bench_tg,
-                        bench_tg > 0 ? (double) bench_tg / (tg_ms / 1000.0) : 0.0);
+                        (double) toks.size() / (pp_ms / 1000.0), o.bench_tg,
+                        o.bench_tg > 0 ? (double) o.bench_tg / (tg_ms / 1000.0) : 0.0);
         }
         return 0;
     }
-    if (tokens.empty()) {
+    if (o.tokens.empty()) {
         std::fprintf(stderr, "lamina: --tokens, --serve or --bench-pp is required\n");
         return 2;
     }
     std::vector<int32_t> prompt, forced;   // (as a request's: the vocabulary's ids, the context)
-    if (const std::string e = lamina::program::gen_inputs(tokens, force, m.g.n_vocab, E.ctx - 8, prompt, forced, n_gen);
+    if (const std::string e =
+            lamina::program::gen_inputs(o.tokens, o.force, m.g.n_vocab, E.ctx - 8, prompt, forced, o.n_gen);
         !e.empty()) {
         std::fprintf(stderr, "lamina: %s\n", e.c_str());
         return 2;
     }
-    FILE* ff = dump_full.empty() ? nullptr : std::fopen(dump_full.c_str(), "wb");
+    FILE* ff = o.dump_full.empty() ? nullptr : std::fopen(o.dump_full.c_str(), "wb");
     std::vector<float> lg;
     std::vector<int32_t> gen;
-    if (!emb_file.empty()) {
-        if (!vision) {
+    if (!o.emb_file.empty()) {
+        if (!o.vision) {
             std::fprintf(stderr, "lamina: --emb needs --vision\n");
             return 2;
         }
         ImgReq ir;
-        const std::string ve = build_images(emb_file, prompt, m.g.n_embd, {}, m.chat, ir);
+        const std::string ve = build_images(o.emb_file, prompt, m.g.n_embd, {}, m.chat, ir);
         if (!ve.empty()) {
             std::fprintf(stderr, "lamina: %s\n", ve.c_str());
             return 2;
@@ -4605,10 +4616,10 @@ static int run_engine(int argc, char** argv, bool check_only) {
         int32_t picks[16];
         E.look_start(text);
         int nx = E.greedy();
-        while ((int) gen.size() < n_gen) {
+        while ((int) gen.size() < o.n_gen) {
             gen.push_back(nx);
             text.push_back(nx);
-            if ((int) gen.size() >= n_gen) break;
+            if ((int) gen.size() >= o.n_gen) break;
             std::vector<int32_t> look = E.look_up(text, text.size() - 1, nx, E.mtp_d);
             if ((int64_t) look.size() > E.ctx - E.pos() - 1)
                 look.resize((size_t) std::max<int64_t>(0, E.ctx - E.pos() - 1));
@@ -4616,13 +4627,13 @@ static int run_engine(int argc, char** argv, bool check_only) {
             offered += (long long) drafts.size();
             accepted += a;
             fix.assign(drafts.begin(), drafts.begin() + a);
-            for (int i = 0; i < a && (int) gen.size() < n_gen; ++i) {
+            for (int i = 0; i < a && (int) gen.size() < o.n_gen; ++i) {
                 gen.push_back(drafts[(size_t) i]);
                 text.push_back(drafts[(size_t) i]);
             }
             nx = picks[a];
         }
-        gen.resize((size_t) n_gen);
+        gen.resize((size_t) o.n_gen);
         lamina::program::print_gen(gen);
         std::fprintf(stderr,
                      "lamina: prompt %zu tokens in %.1f ms, %zu generated in %.1f ms (%.1f tok/s), MTP %d drafts: "
@@ -4631,14 +4642,14 @@ static int run_engine(int argc, char** argv, bool check_only) {
                      accepted, offered, offered ? 100.0 * accepted / offered : 0.0, (long long) E.looked);
         return 0;
     }
-    for (int i = 0; i < n_gen; ++i) {
+    for (int i = 0; i < o.n_gen; ++i) {
         const int a = E.greedy();
         gen.push_back(a);
         if (ff) {
             E.host_logits(lg);
             std::fwrite(lg.data(), 4, lg.size(), ff);
         }
-        if (i + 1 == n_gen) break;
+        if (i + 1 == o.n_gen) break;
         const int32_t nx = i < (int) forced.size() ? forced[(size_t) i] : a;
         E.process(&nx, 1, [](int64_t) {});
     }
@@ -4648,6 +4659,30 @@ static int run_engine(int argc, char** argv, bool check_only) {
                  prompt.size(), pp_ms, prompt.size() / (pp_ms / 1000.0), gen.size(), ms_since(t1),
                  gen.size() / (ms_since(t1) / 1000.0));
     return 0;
+}
+
+static int run_engine(int argc, char** argv, bool check_only) {
+    Args o;
+    if (const int rc = parse_args(argc, argv, o); rc != 0) return rc;
+    if (check_only) return 0;
+    Model m;
+    std::vector<std::unique_ptr<Engine>> stages;
+    if (const int rc = setup(o, m, stages); rc != 0) return rc;
+    Engine& E = *stages[0];
+    struct Report {
+        Engine& E;
+        ~Report() {
+            if (!E.m->hybrid) return;
+            const long long n = E.hy_cpu + E.hy_gpu;
+            std::fprintf(stderr,
+                         "lamina: hybrid experts: %lld of %lld batch entries on the GPU (%.1f%%), %lld on the "
+                         "CPU pool in %.0f ms, %lld slot replacements\n",
+                         E.hy_gpu, n, n ? 100.0 * E.hy_gpu / n : 0.0, E.hy_cpu, E.hy_cpu_ms, E.hy_swaps);
+        }
+    } report{E};
+    start(o, m, stages);
+    if (o.serve_mode) return serve(E, o.cache_opts);
+    return generate(E, m, o);
 }
 
 }   // namespace lamina::qwen35
