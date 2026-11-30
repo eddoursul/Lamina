@@ -20,6 +20,9 @@
 
 namespace lamina::prometheus {
 
+/// a metric family's HELP and TYPE lines, before its first sample
+void put_family(std::string& out, std::string_view name, std::string_view kind, std::string_view help);
+
 /// vLLM's buckets for the request latencies (seconds)
 inline constexpr std::array<double, 22> kBuckets = {0.001, 0.005, 0.01, 0.02,  0.04,  0.06,  0.08, 0.1,
                                                     0.25,  0.5,   0.75, 1.0,   2.5,   5.0,   7.5,  10.0,

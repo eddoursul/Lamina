@@ -67,7 +67,7 @@ void lamina_metrics(const json& m, std::string& out, const std::string& lab) {
                       const std::string& labels = "") {
         if (!is_num(value)) return;      // unknown here (no GPU telemetry, an older engine): no sample
         if (typed.insert(name).second)   // one HELP / TYPE per family, before its first sample
-            put(out, "# HELP lamina:", name, " ", help, "\n# TYPE lamina:", name, " ", kind, "\n");
+            put_family(out, "lamina:" + std::string(name), kind, help);
         put(out, "lamina:", name, "{", lab, labels, "} ", py_str(value), "\n");
     };
     auto or0 = [](const json& v) { return truthy(v) ? v : json(0); };
@@ -128,6 +128,10 @@ void lamina_metrics(const json& m, std::string& out, const std::string& lab) {
 
 }   // namespace
 
+void put_family(std::string& out, std::string_view name, std::string_view kind, std::string_view help) {
+    put(out, "# HELP ", name, " ", help, "\n# TYPE ", name, " ", kind, "\n");
+}
+
 bool wants_prometheus(std::string_view accept, std::string_view query) {
     return query.find("format=prometheus") != std::string_view::npos ||
            accept.find("openmetrics") != std::string_view::npos || accept.find("text/plain") != std::string_view::npos;
@@ -167,8 +171,8 @@ std::string render(const json& m, const json& lat) {
     const std::string lab = "model_name=\"" + replace_all(replace_all(model_name, "\\", "\\\\"), "\"", "\\\"") + "\"";
     std::string out;
     auto metric = [&](std::string_view name, std::string_view kind, std::string_view help, const json& value) {
-        put(out, "# HELP ", name, " ", help, "\n# TYPE ", name, " ", kind, "\n", name, "{", lab, "} ", py_str(value),
-            "\n");
+        put_family(out, name, kind, help);
+        put(out, name, "{", lab, "} ", py_str(value), "\n");
     };
 
     const json& state = jget(live, "state");
@@ -206,7 +210,7 @@ std::string render(const json& m, const json& lat) {
         const json& h = lat.at(std::string(key));   // [counts, sum, n]
         const json& counts = h.at(0);
         const std::string n = py_str(h.at(2));
-        put(out, "# HELP ", name, " ", help, "\n# TYPE ", name, " histogram\n");
+        put_family(out, name, "histogram", help);
         for (size_t i = 0; i < kBuckets.size() && i < counts.size(); ++i)
             put(out, name, "_bucket{", lab, ",le=\"", py_repr(kBuckets[i]), "\"} ", py_str(counts[i]), "\n");
         put(out, name, "_bucket{", lab, ",le=\"+Inf\"} ", n, "\n");

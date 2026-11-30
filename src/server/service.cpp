@@ -6,6 +6,7 @@
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/platform/units.hpp"
 #include "log.hpp"
+#include "prometheus.hpp"
 #include "telemetry.hpp"
 #include "unicode.hpp"   // code point classes and lower case (the loop check's words)
 #include "vision.hpp"
@@ -1319,8 +1320,10 @@ std::string Service::prometheus() {
         {"lamina:model_loaded", "gauge", "1 while the model is loaded", loaded() ? "1" : "0"},
     };
     std::string out;
-    for (const auto& [name, kind, help, value] : rows)
-        out += "# HELP " + name + " " + help + "\n# TYPE " + name + " " + kind + "\n" + name + " " + value + "\n";
+    for (const auto& [name, kind, help, value] : rows) {
+        prometheus::put_family(out, name, kind, help);
+        out += name + " " + value + "\n";
+    }
     return out;
 }
 

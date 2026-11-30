@@ -31,6 +31,20 @@
 
 namespace lamina {
 namespace {
+/// llama-server's error answer, {"error": {"type": type, "code": code, "message": message}}: the type and the
+/// code where given
+json error_json(const std::string& message, std::string_view type = {}, std::string_view code = {}) {
+    json e = json::object();
+    if (!type.empty()) e["type"] = type;
+    if (!code.empty()) e["code"] = code;
+    e["message"] = message;
+    return {{"error", e}};
+}
+/// a server error in the Responses API's shape
+json responses_server_error(const std::string& message) {
+    return responses::error_body(message, "server_error", nullptr, "server_error");
+}
+
 constexpr double kUnloadWaitMaxS = 3600;                // ?wait= of /unload and /v1/unload, at most
 constexpr int kIoTimeoutS = 60;                         // a connection's read and write timeouts
 constexpr const char* kCorsMaxAge = "600";              // a CORS preflight's answer is cached this long (s)
@@ -276,7 +290,7 @@ public:
 
     bool authorized() {
         if (!truthy(svc.api_key) || key_matches(given_key(req), svc.api_key)) return true;
-        reply(401, {{"error", {{"type", "authentication_error"}, {"message", "missing or wrong API key"}}}});
+        reply(401, error_json("missing or wrong API key", "authentication_error"));
         return false;
     }
 
@@ -310,7 +324,7 @@ public:
             return true;
         }
         if (!starts_with(header("Content-Type"), "application/json")) {
-            reply(415, {{"error", {{"message", "send application/json"}}}});
+            reply(415, error_json("send application/json"));
             return true;
         }
         return false;
@@ -319,7 +333,7 @@ public:
     /// only JSON (no form can send it without a preflight, which is never granted) and no foreign Origin
     bool own_page(const std::string& what) {
         if (!starts_with(header("Content-Type"), "application/json")) {
-            reply(415, {{"error", {{"message", "send application/json"}}}});
+            reply(415, error_json("send application/json"));
             return false;
         }
         if (foreign_origin()) {
@@ -346,7 +360,7 @@ public:
 
     bool control_body() {
         if (req.body.size() <= kControlBodyMax) return true;
-        reply(413, {{"error", {{"message", "control request body is limited to 64 KiB"}}}});
+        reply(413, error_json("control request body is limited to 64 KiB"));
         return false;
     }
 
@@ -542,8 +556,7 @@ HttpServer::HttpServer(Service& svc) : svc_(svc), http_(std::make_unique<httplib
         } catch (...) {}
         say("[lamina] 500: " + what);
         res.status = 500;
-        res.set_content(py_dumps({{"error", {{"type", "server_error"}, {"message", what}}}}, false),
-                        "application/json");
+        res.set_content(py_dumps(error_json(what, "server_error"), false), "application/json");
     });
     auto route = [this](void (*fn)(Service&, HttpServer&, const httplib::Request&, httplib::Response&)) {
         return [this, fn](const httplib::Request& req, httplib::Response& res) { fn(svc_, *this, req, res); };
@@ -587,11 +600,11 @@ void get_props(Exchange& x) {
     const std::string model = x.param("model").value_or(svc.model);
     const auto names = svc.model_names();
     if (std::find(names.begin(), names.end(), model) == names.end()) {
-        x.reply(404, {{"error", {{"message", "model not found"}}}});
+        x.reply(404, error_json("model not found"));
         return;
     }
     if (!svc.loaded() && !svc.engine->unloaded()) {
-        x.reply(503, {{"error", {{"message", "the engine is not running"}}}});
+        x.reply(503, error_json("the engine is not running"));
         return;
     }
     json defaults = model_card_sampling(svc.model_arch, true);
@@ -721,7 +734,7 @@ void get_status(Exchange& x) {
 void serve_asset(Exchange& x, const std::string& name, const char* type, const char* cache) {
     const EmbeddedFile* a = web_asset(name);
     if (a == nullptr) {
-        x.reply(404, {{"error", {{"message", "not found"}}}});
+        x.reply(404, error_json("not found"));
         return;
     }
     x.raw(200, std::string(a->data), type, cache);
@@ -735,7 +748,7 @@ void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httpl
     if (const auto font = after_prefix(path, "/fonts/")) {   // the web app's font (Outfit, OFL); else the system's
         const std::string name(*font);
         if (name.find_first_of("/\\") != std::string::npos || !ends_with(name, ".woff2")) {
-            x.reply(404, {{"error", {{"message", "not found"}}}});
+            x.reply(404, error_json("not found"));
             return;
         }
         serve_asset(x, "fonts/" + name, "font/woff2", kAssetMaxAge);
@@ -749,7 +762,7 @@ void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httpl
                            : ext == ".svg" ? "image/svg+xml"
                                            : nullptr;
         if (name.find_first_of("/\\") != std::string::npos || type == nullptr) {
-            x.reply(404, {{"error", {{"message", "not found"}}}});
+            x.reply(404, error_json("not found"));
             return;
         }
         serve_asset(x, name, type, "no-cache");
@@ -776,7 +789,7 @@ void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httpl
         if (!x.authorized()) return;
         const std::optional<std::string> id = x.param("id");
         const json records = svc.request_records(id.value_or(""));
-        if (records.is_null()) x.reply(404, {{"error", {{"message", "request no longer retained"}}}});
+        if (records.is_null()) x.reply(404, error_json("request no longer retained"));
         else if (id) x.reply(200, records);
         else
             x.reply(200, {{"requests", records},
@@ -839,7 +852,7 @@ void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httpl
             body.assign(std::istreambuf_iterator<char>(in), {});
         }
         if (!f || body.empty()) {
-            x.reply(404, {{"error", {{"message", "not found (the server keeps the newest images only)"}}}});
+            x.reply(404, error_json("not found (the server keeps the newest images only)"));
             return;
         }
         x.raw(200, std::move(body), "image/png", kImageMaxAge.c_str());
@@ -856,7 +869,7 @@ void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httpl
     } else if (path == "/v1/status") {
         if (x.authorized()) x.reply(200, svc.v1_status());
     } else {
-        x.reply(404, {{"error", {{"message", "not found"}}}});
+        x.reply(404, error_json("not found"));
     }
 }
 
@@ -975,8 +988,7 @@ void post_images(Exchange& x, const json& req) {
     try {
         policy = image_turn(svc, gen, job, &cancel, [&] { std::tie(pictures, figures) = gen.run(job, &cancel); });
     } catch (const images::ImageJobFailed& e) {
-        x.reply(500,
-                {{"error", {{"type", "server_error"}, {"code", "image_generation_failed"}, {"message", e.what()}}}});
+        x.reply(500, error_json(e.what(), "server_error", "image_generation_failed"));
         return;
     }
     figures["gpu_policy"] = policy;
@@ -995,7 +1007,7 @@ void post_settings(Exchange& x) {
     json req;
     std::string err;
     if (!py_loads(x.req.body.empty() ? "{}" : x.req.body, req, &err)) {
-        x.reply(400, {{"error", {{"type", "invalid_request_error"}, {"message", err}}}});
+        x.reply(400, error_json(err, "invalid_request_error"));
         return;
     }
     if (!req.is_object() || !req.contains("defaults")) {
@@ -1010,7 +1022,7 @@ void post_settings(Exchange& x) {
     try {
         shared = x.svc.set_shared(req["defaults"]);
     } catch (const std::invalid_argument& e) {
-        x.reply(400, {{"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}});
+        x.reply(400, error_json(e.what(), "invalid_request_error"));
         return;
     }
     if (truthy(shared)) {
@@ -1125,10 +1137,10 @@ void post_config(Exchange& x) {
         }
         view = config_view(svc);
     } catch (const std::invalid_argument& e) {
-        x.reply(400, {{"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}});
+        x.reply(400, error_json(e.what(), "invalid_request_error"));
         return;
     } catch (const std::exception& e) {
-        x.reply(500, {{"error", {{"type", "server_error"}, {"message", e.what()}}}});
+        x.reply(500, error_json(e.what(), "server_error"));
         return;
     }
     if (!changed.empty()) {
@@ -1258,16 +1270,16 @@ void post_openai(std::shared_ptr<Exchange> xp, json req) {
             }
             write(sink, "data: [DONE]\n\n");
         } catch (const EngineDied& e) {   // mid-stream: said, then the stream ends properly
-            fail({{"error", {{"type", "server_error"}, {"message", died_text(e)}}}});
+            fail(error_json(died_text(e), "server_error"));
         } catch (const QueueWaitExpired& e) {
-            fail({{"error", {{"type", "rate_limit_error"}, {"code", "queue_wait_timeout"}, {"message", e.what()}}}});
+            fail(error_json(e.what(), "rate_limit_error", "queue_wait_timeout"));
         } catch (const StructuredOutputError& e) {
             fail({{"error",
                    {{"type", "structured_output_failed"},
                     {"code", "structured_output_failed"},
                     {"message", e.what()}}}});
         } catch (const std::invalid_argument& e) {   // the engine's ERR after the stream started: no 400 now
-            fail({{"error", {{"type", "server_error"}, {"message", e.what()}}}});
+            fail(error_json(e.what(), "server_error"));
         }
     });
 }
@@ -1550,13 +1562,13 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
         x.reply(409, responses::error_body(e.what(), "server_error", nullptr, "model_busy"));
         return;
     } catch (const GpuBusy& e) {
-        x.reply(503, responses::error_body(e.what(), "server_error", nullptr, "server_error"));
+        x.reply(503, responses_server_error(e.what()));
         return;
     } catch (const EngineStarting& e) {
-        x.reply(503, responses::error_body(e.what(), "server_error", nullptr, "server_error"));
+        x.reply(503, responses_server_error(e.what()));
         return;
     } catch (const EngineDied& e) {
-        x.reply(503, responses::error_body(e.what(), "server_error", nullptr, "server_error"));
+        x.reply(503, responses_server_error(e.what()));
         return;
     }
     auto produce = [xp, req, p, tools, asm_, validator](const std::function<bool(const json*)>& out) {
@@ -1607,13 +1619,13 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
             x.reply(503, responses::error_body(died_text(e), "server_error", nullptr, "server_error"));
             return;
         } catch (const EngineNonFinite& e) {   // #879, twice: not the request's fault
-            x.reply(503, responses::error_body(e.what(), "server_error", nullptr, "server_error"));
+            x.reply(503, responses_server_error(e.what()));
             return;
         } catch (const ToolCallError& e) {
             x.reply(502, responses::error_body(e.what(), "server_error", nullptr, "tool_call_failed"));
             return;
         } catch (const std::invalid_argument& e) {   // the engine's ERR line
-            x.reply(500, responses::error_body(e.what(), "server_error", nullptr, "server_error"));
+            x.reply(500, responses_server_error(e.what()));
             return;
         }
         x.reply(200, responses::collect(items));
@@ -1703,14 +1715,14 @@ void do_post(Service& svc, HttpServer& server, const httplib::Request& req, http
                 const UnloadResult r = wait_s ? svc.unload_waiting(wait_s) : svc.unload();
                 x.reply(r == UnloadResult::kBusy ? 409 : 200, {{"status", unload_result_name(r)}});
             } catch (const EngineStuck& e) {
-                x.reply(503, {{"error", {{"type", "server_error"}, {"message", e.what()}}}});
+                x.reply(503, error_json(e.what(), "server_error"));
             }
         } else {   // load now, e.g. ahead of a request
             try {
                 svc.load();
                 x.reply(200, {{"status", "loaded"}});
             } catch (const GpuBusy& e) {
-                x.reply(503, {{"error", {{"type", "server_error"}, {"message", e.what()}}}},
+                x.reply(503, error_json(e.what(), "server_error"),
                         e.retry_after ? json{{"Retry-After", e.retry_after}} : json::object());
             }
         }
@@ -1725,7 +1737,7 @@ void do_post(Service& svc, HttpServer& server, const httplib::Request& req, http
             svc.set_lora(body);
             x.reply(200, {{"success", true}});
         } catch (const std::invalid_argument& e) {
-            x.reply(400, {{"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}});
+            x.reply(400, error_json(e.what(), "invalid_request_error"));
         }
         return;
     }
@@ -1771,7 +1783,7 @@ void do_post(Service& svc, HttpServer& server, const httplib::Request& req, http
                 return;
             }
             if (!body["model"].is_null() && body["model"] != svc.model) {
-                x.reply(404, {{"error", {{"message", "model not found"}}}});
+                x.reply(404, error_json("model not found"));
                 x.finish();
                 return;
             }
@@ -1814,7 +1826,7 @@ void do_post(Service& svc, HttpServer& server, const httplib::Request& req, http
         else if (path == "/apply-template") post_apply_template(x, std::move(body));
         else if (path == "/v1/choose") post_choose(x, body);
         else if (path == "/v1/images/generations") post_images(x, body);
-        else x.reply(404, {{"error", {{"message", "not found"}}}});
+        else x.reply(404, error_json("not found"));
     } catch (const EngineNonFinite& e) {   // #879, twice: not the request's fault
         say(std::string("[lamina] 503: ") + e.what());
         x.reply(503, error_for(path, e.what(), "server_error", nullptr));
@@ -1823,11 +1835,10 @@ void do_post(Service& svc, HttpServer& server, const httplib::Request& req, http
         x.reply(502, error_for(path, e.what(), "server_error", "tool_call_failed"));
     } catch (const std::invalid_argument& e) {   // Python's ValueError
         say(std::string("[lamina] 400 invalid request: ") + e.what());
-        x.reply(400, path == "/v1/responses"
-                         ? responses::error_body(e.what())
-                         : json{{"error", {{"type", "invalid_request_error"}, {"message", e.what()}}}});
+        x.reply(400, path == "/v1/responses" ? responses::error_body(e.what())
+                                             : error_json(e.what(), "invalid_request_error"));
     } catch (const ModelBusy& e) {
-        x.reply(409, {{"error", {{"type", "model_busy"}, {"message", e.what()}}}});
+        x.reply(409, error_json(e.what(), "model_busy"));
     } catch (const QueueWaitExpired& e) {
         const json error = {{"type", "rate_limit_error"}, {"code", "queue_wait_timeout"}, {"message", e.what()}};
         x.note({{"error", error}});
@@ -1841,21 +1852,20 @@ void do_post(Service& svc, HttpServer& server, const httplib::Request& req, http
             {{"error",
               {{"type", "structured_output_failed"}, {"code", "structured_output_failed"}, {"message", e.what()}}}});
     } catch (const GpuBusy& e) {   // #1997: a refusal worth retrying
-        x.reply(503, {{"error", {{"type", "server_error"}, {"message", e.what()}}}},
+        x.reply(503, error_json(e.what(), "server_error"),
                 e.retry_after ? json{{"Retry-After", e.retry_after}} : json::object());
     } catch (const EngineStarting& e) {
-        x.reply(503, {{"error", {{"type", "server_error"}, {"message", e.what()}}}});
+        x.reply(503, error_json(e.what(), "server_error"));
     } catch (const json::exception& e) {
         // a body that is JSON but of the wrong shape: a 400 that says so instead of a dropped connection
         if (x.streaming) throw;
         say(std::string("[lamina] 400 malformed request (") + e.what() + ")");
         const std::string m = std::string("the request is malformed (") + e.what() + ")";
-        x.reply(400, path == "/v1/responses" ? responses::error_body(m)
-                                             : json{{"error", {{"type", "invalid_request_error"}, {"message", m}}}});
+        x.reply(400, path == "/v1/responses" ? responses::error_body(m) : error_json(m, "invalid_request_error"));
     } catch (const EngineDied& e) {   // before the answer started (not streamed)
-        x.reply(503, {{"error", {{"type", "server_error"}, {"message", died_text(e)}}}});
+        x.reply(503, error_json(died_text(e), "server_error"));
     } catch (const EngineStuck& e) {   // an unload or restart that could not end the engine
-        x.reply(503, {{"error", {{"type", "server_error"}, {"message", e.what()}}}});
+        x.reply(503, error_json(e.what(), "server_error"));
     } catch (const ClientGone&) {   // #1999: the client left while the request was prepared
         x.note({{"outcome", "disconnected"}});
     }
