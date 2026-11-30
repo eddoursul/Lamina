@@ -6,6 +6,7 @@
 
 #include "lamina/platform/console_quit.hpp"
 #include "lamina/program/sampling.hpp"
+#include "lamina/program/serve_protocol.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -165,7 +166,7 @@ void print_gen(const std::vector<int32_t>& gen);
 /// asked for ("cancel", where the length is reached too), the request's max_new or the context ("length"); null: it
 /// goes on.
 inline const char* finish_of(bool eos, bool stopped, bool at_length) {
-    return eos ? "stop" : stopped ? "cancel" : at_length ? "length" : nullptr;
+    return eos ? proto::kFinishStop : stopped ? proto::kFinishCancel : at_length ? proto::kFinishLength : nullptr;
 }
 
 /// A request's DONE line, the server's fields in their order (parse_done): the tokens generated, the prompt's tokens,
@@ -175,7 +176,7 @@ struct DoneLine {
     long long produced = 0;
     size_t prompt = 0;
     double prompt_ms = 0.0, decode_ms = 0.0;
-    const char* finish = "length";
+    const char* finish = proto::kFinishLength;
     long long accepted = 0, offered = 0;
     size_t reused = 0;
     long long hits = 0, lookups = 0, read = 0;

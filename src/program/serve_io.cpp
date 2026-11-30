@@ -47,7 +47,7 @@ ServeInput::ServeInput(bool console_quit) : q_(std::make_shared<Queue>()), stop(
         std::string l;
         while (io.read_line(l)) {
             if (!l.empty() && l.back() == '\r') l.pop_back();
-            if (l == "STOP") {
+            if (l == proto::kStop) {
                 q->stop.store(true);
                 continue;
             }

@@ -239,7 +239,7 @@ private:
     void send(const std::string& line);
     /// a loan's `line` (LEND, UNLEND) to the engine and its answer, the first line that starts with `answer` or is
     /// its ERR ("": none within `timeout_s`, or the engine ended); with batch slots from the pump's loan_lines_
-    std::string ask(const std::string& line, const char* answer, double timeout_s);
+    std::string ask(const std::string& line, std::string_view answer, double timeout_s);
     /// UNLEND and its answer: false when none came (the next lend() asks again before it borrows)
     bool unlend_now();
     /// the words for a CUDA fault the engine reported (FAULT): the engine given up, the server to be restarted
@@ -267,7 +267,7 @@ private:
                       const std::function<void()>& beat);
     void control(Cancel& cancel, const std::function<void(int32_t)>& on_token, const std::function<bool()>& stop_when,
                  const std::function<void()>& on_quiet, const std::function<void()>& beat);
-    std::string drain_control(const std::string& until, int born, double timeout_s = 300.0);
+    std::string drain_control(std::string_view until, int born, double timeout_s = 300.0);
     void apply_bdone(const std::vector<std::string>& f);
     std::string bdone_after_eos(int slot, double wait_s = 2.0);
     void release_slot_when_done(int slot, std::optional<std::vector<int32_t>> stream);

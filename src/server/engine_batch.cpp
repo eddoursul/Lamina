@@ -10,6 +10,7 @@
 // a slot is BSTOPped and freed at its BDONE.
 #include "engine.hpp"
 
+#include "lamina/program/serve_protocol.hpp"
 #include "log.hpp"
 #include "vision.hpp"
 
@@ -21,6 +22,8 @@
 
 namespace lamina {
 namespace {
+
+namespace proto = program::proto;
 
 using Clock = std::chrono::steady_clock;
 
@@ -120,18 +123,21 @@ void LaminaEngine::pump() {
     std::vector<std::shared_ptr<LineChannel>> qs = slot_q_;
     std::string line;
     while (out->pop(line, -1) == 1) {
-        if (starts_with(line, "BT ") || starts_with(line, "BDONE ")) {
+        if (proto::has_fields(line, proto::kBToken) || proto::has_fields(line, proto::kBDone)) {
             const std::vector<std::string> f = split_ws(line);
-            if (f.size() > 1 && digits(f[1]) && std::stoul(f[1]) < qs.size()) {
-                qs[std::stoul(f[1])]->push(line);
+            if (f.size() > proto::kBtSlot && digits(f[proto::kBtSlot]) && std::stoul(f[proto::kBtSlot]) < qs.size()) {
+                qs[std::stoul(f[proto::kBtSlot])]->push(line);
                 continue;
             }
         }
-        if (starts_with(line, "LENT ") || line == "UNLENT" || starts_with(line, "ERR no loan:")) {
+        if (proto::has_fields(line, proto::kLent) || line == proto::kUnlent ||
+            (proto::has_fields(line, proto::kErr) &&
+             starts_with(proto::fields_of(line, proto::kErr), proto::kNoLoan))) {
             loan->push(line);
             continue;
         }
-        if (starts_with(line, "FAULT ")) {   // a CUDA fault: every slot's request ends with it (throw_stopped)
+        if (proto::has_fields(line, proto::kFault)) {   // a CUDA fault: every slot's request ends with it
+                                                        // (throw_stopped)
             ended_ = true;
             for (const auto& q : qs) q->close();
         }
@@ -290,40 +296,42 @@ void LaminaEngine::control(Cancel& cancel, const std::function<void(int32_t)>& o
             ended_ = true;
             throw_stopped();
         }
-        if (starts_with(line, "T ")) {
-            on_token((int32_t) std::atoi(line.c_str() + 2));
+        if (proto::has_fields(line, proto::kToken)) {
+            on_token((int32_t) std::atoi(line.c_str() + proto::kToken.size() + 1));
             if (!stopped && (cancel.is_set() || (stop_when && stop_when()))) {
                 send("STOP");
                 stopped = true;
             }
-        } else if (starts_with(line, "PP ")) {
+        } else if (proto::has_fields(line, proto::kPrompt)) {
             progress_line(line);
             if (!stopped && cancel.is_set()) {   // #879: a Stop during the prompt read goes out at once
                 send("STOP");
                 stopped = true;
             }
             beat();
-        } else if (starts_with(line, "DONE")) {
+        } else if (proto::is_line(line, proto::kDone)) {
             parse_done(line);
             last_done_ = line;
-        } else if (starts_with(line, "BADM ")) {
+        } else if (proto::has_fields(line, proto::kBAdmit)) {
             const std::vector<std::string> f = split_ws(line);
-            ctl_result_ = std::make_pair(std::string("badm"), f.size() >= 3 && f[2] == "1");
+            ctl_result_ =
+                std::make_pair(std::string("badm"), f.size() > proto::kBadmAdmitted && f[proto::kBadmAdmitted] == "1");
             return;
         } else if (starts_with(line, "YIELDED ")) {   // the read gave way (BYIELD): <slot> <tokens read>
             const std::vector<std::string> f = split_ws(line);
             if (f.size() >= 3 && digits(f[2]) &&
                 (digits(f[1]) || (f[1].size() > 1 && f[1][0] == '-' && digits(f[1].substr(1)))))
                 yielded_ = std::make_pair(std::stoi(f[1]), (int64_t) std::stoll(f[2]));
-        } else if (starts_with(line, "CACHE ")) {   // the prompt cache's state: the Monitor's Conversation cache card
+        } else if (proto::has_fields(line, proto::kCache)) {   // the prompt cache's state: the Monitor's Conversation
+                                                               // cache card
             cache_line(line);
-        } else if (starts_with(line, "ERR")) {
+        } else if (proto::is_line(line, proto::kErr)) {
             ctl_erred_ = true;   // #1059: the engine refused it and is idle: no DONE follows
             throw EngineError(std::string(strip(line.substr(std::min<size_t>(4, line.size())))));
         } else {
             note_line(line);
         }
-        if (starts_with(line, "DONE") && ctl_mode_ == "solo") {
+        if (proto::is_line(line, proto::kDone) && ctl_mode_ == "solo") {
             ctl_result_ = std::make_pair(std::string("done"), false);
             return;
         }
@@ -332,10 +340,10 @@ void LaminaEngine::control(Cancel& cancel, const std::function<void(int32_t)>& o
 
 std::string LaminaEngine::done_finish() const {
     const std::vector<std::string> f = split_ws(last_done_);
-    return f.size() > 5 ? f[5] : "";
+    return f.size() > proto::kDoneFinish ? f[proto::kDoneFinish] : "";
 }
 
-std::string LaminaEngine::drain_control(const std::string& until, int born, double timeout_s) {
+std::string LaminaEngine::drain_control(std::string_view until, int born, double timeout_s) {
     // after a consumer left early: the control lines up to the next `until` line, so the next request does not read
     // this one's leftovers; "" when the engine ended (or is another one: #1012) or never answered
     const double end = mono() + timeout_s;
@@ -345,20 +353,21 @@ std::string LaminaEngine::drain_control(const std::string& until, int born, doub
         const int got = ctl_lines_->pop(line, std::max(0.1, std::min(1.0, end - mono())));
         if (got == 0) continue;
         if (got < 0) return "";
-        if (starts_with(line, "DONE")) parse_done(line);
-        if (starts_with(line, "CACHE ")) cache_line(line);   // the card keeps the state a left-early request left
-        if (starts_with(line, until) || starts_with(line, "ERR")) return line;
+        if (proto::is_line(line, proto::kDone)) parse_done(line);
+        if (proto::has_fields(line, proto::kCache))
+            cache_line(line);   // the card keeps the state a left-early request left
+        if (proto::is_line(line, until) || proto::is_line(line, proto::kErr)) return line;
     }
     return "";
 }
 
 void LaminaEngine::apply_bdone(const std::vector<std::string>& f) {
     // BDONE <slot> <produced> <finish> <ms> into this request's figures
-    if (f.size() < 5) return;
+    if (f.size() <= proto::kBdoneMs) return;
     json& l = figures();
-    l["finish"] = f[3];
-    l["decode_ms"] = std::atof(f[4].c_str());
-    if (digits(f[2])) l["generated"] = std::stoll(f[2]);
+    l["finish"] = f[proto::kBdoneFinish];
+    l["decode_ms"] = std::atof(f[proto::kBdoneMs].c_str());
+    if (digits(f[proto::kBdoneProduced])) l["generated"] = std::stoll(f[proto::kBdoneProduced]);
 }
 
 std::string LaminaEngine::bdone_after_eos(int slot, double wait_s) {
@@ -370,7 +379,7 @@ std::string LaminaEngine::bdone_after_eos(int slot, double wait_s) {
         std::string line;
         const int got = slot_q_[(size_t) slot]->pop(line, std::max(0.05, end - mono()));
         if (got <= 0) return "";
-        if (starts_with(line, "BDONE ")) return line;
+        if (proto::has_fields(line, proto::kBDone)) return line;
     }
     return "";
 }
@@ -402,14 +411,16 @@ void LaminaEngine::release_slot_when_done(int slot, std::optional<std::vector<in
                 tail.clear();
                 break;
             }
-            if (starts_with(line, "BT ")) {
+            if (proto::has_fields(line, proto::kBToken)) {
                 const std::vector<std::string> f = split_ws(line);
-                if (f.size() > 2 && digits(f[2])) tail.push_back((int32_t) std::stol(f[2]));
+                if (f.size() > proto::kBtToken && digits(f[proto::kBtToken]))
+                    tail.push_back((int32_t) std::stol(f[proto::kBtToken]));
                 else tail.clear();
             }
-            if (starts_with(line, "BDONE ")) {
+            if (proto::has_fields(line, proto::kBDone)) {
                 const std::vector<std::string> f = split_ws(line);
-                if (f.size() > 3 && f[3] == "nonfinite") tail.clear();   // #879: the engine dropped the slot's state
+                if (f.size() > proto::kBdoneFinish && f[proto::kBdoneFinish] == proto::kFinishNonfinite)
+                    tail.clear();   // #879: the engine dropped the slot's state
                 break;
             }
         }
@@ -580,11 +591,13 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
             if ((phase == "solo" || phase == "admit") && ctl_erred_) phase = "none";   // #1059: no DONE follows an ERR
             if (phase == "solo") {
                 send("STOP");
-                drain_control("DONE", born);
+                drain_control(proto::kDone, born);
             } else if (phase == "admit") {
-                const std::string line = drain_control("BADM", born);
+                const std::string line = drain_control(proto::kBAdmit, born);
                 const std::vector<std::string> f = split_ws(line);
-                if (starts_with(line, "BADM ") && f.size() > 2 && f[2] == "1") phase = "slot";
+                if (proto::has_fields(line, proto::kBAdmit) && f.size() > proto::kBadmAdmitted &&
+                    f[proto::kBadmAdmitted] == "1")
+                    phase = "slot";
             }
         } catch (const EngineDied&) {}
         bool bdone_in = false;
@@ -685,7 +698,8 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                     beat();
                 });
                 phase = "none";   // its DONE is read
-                if (done_finish() == "nonfinite") throw EngineNonFinite("the engine's logits became non-finite (#879)");
+                if (done_finish() == proto::kFinishNonfinite)
+                    throw EngineNonFinite("the engine's logits became non-finite (#879)");
                 if (yielded_ && reserved && yielded_->first == *reserved) {
                     slot = reserved;   // gave way: the read goes on in that slot (below)
                     reserved.reset();
@@ -696,8 +710,8 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                 if (!slot) {
                     const std::string finish = jstr(tl_last, "finish");
                     left = max_new - (int64_t) out.size();
-                    if (cancel.is_set() || left <= 0 || finish == "stop" || finish == "length" ||
-                        (!out.empty() && end_ids_.count(out.back())))
+                    if (cancel.is_set() || left <= 0 || finish == proto::kFinishStop ||
+                        finish == proto::kFinishLength || (!out.empty() && end_ids_.count(out.back())))
                         return;
                     if (reused0.is_null()) reused0 = jget(tl_last, "reused");
                     carry_leg(carry, tl_last);   // #1869: the slot's admission and BDONE replace these figures
@@ -865,7 +879,7 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                 }
                 cont = ctl_result_ && ctl_result_->second;
                 phase = cont ? "slot" : "none";
-                if (!cont && done_finish() == "nonfinite")
+                if (!cont && done_finish() == proto::kFinishNonfinite)
                     throw EngineNonFinite("the engine's logits became non-finite (#879)");
                 if (!cont && yielded_ && yielded_->first == *slot && !cancel.is_set())
                     continue;   // gave way: again later
@@ -900,9 +914,9 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                     ended_ = true;
                     throw_stopped();
                 }
-                if (starts_with(line, "BT ")) {
+                if (proto::has_fields(line, proto::kBToken)) {
                     const std::vector<std::string> f = split_ws(line);
-                    const int32_t t = f.size() > 2 ? (int32_t) std::atoi(f[2].c_str()) : 0;
+                    const int32_t t = f.size() > proto::kBtToken ? (int32_t) std::atoi(f[proto::kBtToken].c_str()) : 0;
                     {
                         std::lock_guard<std::mutex> lk(slot_mu_);
                         if (live != nullptr) (*live)["generated"] = out.size() + 1;
@@ -921,7 +935,7 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                         send("BSTOP " + std::to_string(*slot));   // alone now: on with the drafts (below)
                         going_solo = true;
                     }
-                } else if (starts_with(line, "BDONE ")) {
+                } else if (proto::has_fields(line, proto::kBDone)) {
                     phase = "none";
                     const std::vector<std::string> f = split_ws(line);
                     apply_bdone(f);
@@ -934,11 +948,14 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                             h.insert(h.end(), out.begin() + (ptrdiff_t) *gen0, out.end() - 1);
                         }
                         (*slot_held_)[(size_t) *slot] =
-                            f.size() > 3 && f[3] == "nonfinite" ? std::vector<int32_t>{} : h;
+                            f.size() > proto::kBdoneFinish && f[proto::kBdoneFinish] == proto::kFinishNonfinite
+                                ? std::vector<int32_t>{}
+                                : h;
                     }
-                    if (f.size() > 3 && f[3] == "nonfinite")
+                    if (f.size() > proto::kBdoneFinish && f[proto::kBdoneFinish] == proto::kFinishNonfinite)
                         throw EngineNonFinite("the engine's logits became non-finite (#879)");
-                    if (going_solo && f.size() > 3 && f[3] == "cancel" && !cancel.is_set() &&
+                    if (going_solo && f.size() > proto::kBdoneFinish &&
+                        f[proto::kBdoneFinish] == proto::kFinishCancel && !cancel.is_set() &&
                         (int64_t) out.size() < max_new && !(!out.empty() && end_ids_.count(out.back()))) {
                         // the solo path continues it: the engine copies
                         // the slot's sessions back and decodes with drafts

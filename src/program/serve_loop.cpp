@@ -50,7 +50,7 @@ int ServeLoop::run() {
     if (const int rc = start(); rc != 0) return rc;
     std::string line;
     while (next_line(line)) {
-        if (line == "QUIT") break;
+        if (line == proto::kQuit) break;
         if (loan_line(line)) continue;
         if (const int rc = request(line); rc != 0) return rc;
     }
@@ -380,7 +380,7 @@ bool ServeLoop::enc_unlend(std::string& why) {
 }
 
 bool ServeLoop::loan_line(const std::string& line) {
-    if (line.rfind("LEND ", 0) == 0) {
+    if (proto::has_fields(line, proto::kLend)) {
         long long dev = -1;
         unsigned long long bytes = 0;
         std::string why;
@@ -434,7 +434,7 @@ bool ServeLoop::loan_line(const std::string& line) {
         else serve_print("ERR no loan: %s\n", why.c_str());
         return true;
     }
-    if (line == "UNLEND") {
+    if (line == proto::kUnlend) {
         std::string why;
         if (enc_unlend(why)) serve_print("UNLENT\n");
         else serve_print("ERR refilling a lent slot failed: %s\n", why.c_str());
@@ -461,8 +461,8 @@ int ServeLoop::request(const std::string& line) {
     }
     in->stop.store(false);   // a STOP that arrived between requests is stale
     err.clear();             // and so is a stopped request's "cancelled"
-    const bool geni = line.rfind("GENI ", 0) == 0;
-    if (!geni && line.rfind("GEN ", 0) != 0) {
+    const bool geni = proto::has_fields(line, proto::kGenI);
+    if (!geni && !proto::has_fields(line, proto::kGen)) {
         serve_print("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n");
         return 0;
     }
@@ -890,7 +890,7 @@ int ServeLoop::decode(Request& rq) {
     DecodeRound& dr = rq.dr;
     // the verify windows: the first holds the prompt's tokens from merge_from on (its last alone when the last
     // feed window was full, or none ran)
-    rq.finish = rq.poison_at >= 0 ? "nonfinite" : "length";
+    rq.finish = rq.poison_at >= 0 ? proto::kFinishNonfinite : proto::kFinishLength;
     rq.d0 = Clock::now();
     // the expert-cache hits of the decode: rows either GPU computes from its VRAM cache, of all routed rows
     rq.hits0 = drive.d.cache_hits + drive.d.tier_entries;
@@ -974,7 +974,7 @@ int ServeLoop::decode(Request& rq) {
     };
     while (rq.poison_at < 0 && dr.produced < rq.max_new) {
         if (in->stop.load()) {
-            rq.finish = "cancel";
+            rq.finish = proto::kFinishCancel;
             break;
         }   // the client went away
         const DecodeRound::Step s = dr.step(err);
@@ -989,15 +989,15 @@ int ServeLoop::decode(Request& rq) {
         }
         if (s == DecodeRound::Step::Nonfinite) {
             rq.poison_at = dr.nonfinite_at;
-            rq.finish = "nonfinite";
+            rq.finish = proto::kFinishNonfinite;
         } else if (s == DecodeRound::Step::Eos) {
-            rq.finish = "stop";
+            rq.finish = proto::kFinishStop;
         }
         break;   // (or the context's end)
     }
     // max_new reached where the client stopped too: "cancel", as finish_of has it on the other paths (a
     // stop is looked at a window's start)
-    if (std::strcmp(rq.finish, "length") == 0 && in->stop.load()) rq.finish = "cancel";
+    if (std::strcmp(rq.finish, proto::kFinishLength) == 0 && in->stop.load()) rq.finish = proto::kFinishCancel;
     ver.set_logits_wanted(false);
     if (ddump.on()) {
         prefill.on_final = nullptr;

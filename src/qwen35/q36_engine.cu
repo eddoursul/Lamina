@@ -89,6 +89,7 @@ namespace {
 
 namespace K = lamina::kernels;
 namespace MMQ = lamina::prefill::mmq;
+namespace proto = lamina::program::proto;
 using lamina::GgmlType;
 using lamina::kQ8_1Bytes;
 
@@ -3897,11 +3898,12 @@ struct Serve {
     void poll_control() {
         in->locked([&](auto& q) {
             for (auto it = q.lines.begin(); it != q.lines.end();) {
-                if (it->rfind("BSTOP ", 0) == 0) {
-                    const int b = std::atoi(it->c_str() + 6);
+                if (proto::has_fields(*it, proto::kBStop)) {
+                    const int b = std::atoi(it->c_str() + proto::kBStop.size() + 1);
                     if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
                     it = q.lines.erase(it);
-                } else if (it->rfind("BYIELD", 0) == 0) {   // (a read here does not give way: the server then goes on)
+                } else if (proto::is_line(*it, proto::kBYield)) {   // (a read here does not give way: the server then
+                                                                    // goes on)
                     it = q.lines.erase(it);
                 } else {
                     ++it;
@@ -4259,7 +4261,7 @@ struct Serve {
         else serve_print("ERR no loan: %s\n", why.c_str());
     }
     void loan_line(const std::string& line) {   // LEND <device> <bytes>, or UNLEND
-        if (line == "UNLEND") {
+        if (line == proto::kUnlend) {
             enc_back();
             serve_print("UNLENT\n");
         } else {
@@ -4273,8 +4275,11 @@ struct Serve {
             std::string l;
             const bool got = in->locked([&](auto& q) {
                 auto it = q.lines.begin();
-                while (it != q.lines.end() && (it->rfind("BSTOP ", 0) == 0 || it->rfind("BYIELD", 0) == 0)) ++it;
-                if (it == q.lines.end() || !(*it == "UNLEND" || it->rfind("LEND ", 0) == 0)) return false;
+                while (it != q.lines.end() &&
+                       (proto::has_fields(*it, proto::kBStop) || proto::is_line(*it, proto::kBYield)))
+                    ++it;
+                if (it == q.lines.end() || !(*it == proto::kUnlend || proto::has_fields(*it, proto::kLend)))
+                    return false;
                 l = std::move(*it);
                 q.lines.erase(it);
                 return true;
@@ -4319,8 +4324,8 @@ struct Serve {
         in->stop.store(false);   // a STOP that came between requests is stale; one from here on is this request's
         await_unlend();          // (a loan that is out: the prompt is read once the staging buffers are back)
         const bool adm = line[0] == 'B';
-        const bool geni = line.rfind(adm ? "BGENI " : "GENI ", 0) == 0;
-        if (!adm && !geni && line.rfind("GEN ", 0) != 0) {
+        const bool geni = proto::has_fields(line, adm ? proto::kBGenI : proto::kGenI);
+        if (!adm && !geni && !proto::has_fields(line, proto::kGen)) {
             serve_print(
                 "ERR expected: GEN <max_new> [key=value ...] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
             return;
@@ -4581,7 +4586,8 @@ struct Serve {
                 cache->shed();
             }
             print_cache();
-            lamina::program::print_done({0, ids.size(), prompt_ms, 0.0, "cancel", 0, 0, reuse, 0, 0, (long long) got});
+            lamina::program::print_done(
+                {0, ids.size(), prompt_ms, 0.0, proto::kFinishCancel, 0, 0, reuse, 0, 0, (long long) got});
             if (adm) serve_print("BADM %d 0\n", slot);
             cache_idle();
             return;
@@ -4603,7 +4609,7 @@ struct Serve {
         }
         const auto d0 = Clock::now();
         long long produced = 0, offered = 0, accepted = 0;
-        const char* finish = "length";
+        const char* finish = proto::kFinishLength;
         // a request alone with the MTP block: speculative steps of mtp_d drafts, verified (a greedy request's text is
         // the greedy text, a sampled one's the text its draws give: a draft passes only as the token drawn); requests
         // beside others, one token at a time
@@ -4623,8 +4629,8 @@ struct Serve {
                 }
                 std::fprintf(stderr, "lamina batch: slot %d: non-finite logits after the prompt: the request ends\n",
                              slot);
-                lamina::program::print_done(
-                    {0, ids.size(), prompt_ms, ms_since(d0), "nonfinite", 0, 0, reuse, 0, 0, (long long) fresh});
+                lamina::program::print_done({0, ids.size(), prompt_ms, ms_since(d0), proto::kFinishNonfinite, 0, 0,
+                                             reuse, 0, 0, (long long) fresh});
                 serve_print("BADM %d 0\n", slot);
                 return;
             }
@@ -4635,8 +4641,8 @@ struct Serve {
                 lamina::program::finish_of(is_eos(nx), in->stop.load(), max_new <= 1 || E.pos + 1 > E.ctx);
             const bool cont = fin == nullptr;
             print_cache();
-            lamina::program::print_done({produced, ids.size(), prompt_ms, ms_since(d0), cont ? "length" : fin, 0, 0,
-                                         reuse, 0, 0, (long long) fresh});
+            lamina::program::print_done({produced, ids.size(), prompt_ms, ms_since(d0),
+                                         cont ? proto::kFinishLength : fin, 0, 0, reuse, 0, 0, (long long) fresh});
             if (cont) {
                 Slot& sl = slots[(size_t) slot];
                 sl = Slot{};
@@ -4665,7 +4671,7 @@ struct Serve {
             poll_loan();               // (the encoder's loan beside this request's decoding: its prompt is read)
             auto emit = [&](int t) {   // false: the answer ends here
                 if (t < 0) {
-                    finish = "nonfinite";
+                    finish = proto::kFinishNonfinite;
                     return false;
                 }   // no finite logit: nothing of the row goes out
                 serve_print("T %d\n", t);
@@ -4712,7 +4718,7 @@ struct Serve {
             fix.clear();
             nx = drawn ? E.sampled(sp, hist) : E.greedy();
         }
-        if (std::strcmp(finish, "nonfinite") == 0) {   // the state holds the non-finite rows: not continued
+        if (std::strcmp(finish, proto::kFinishNonfinite) == 0) {   // the state holds the non-finite rows: not continued
             ss.live.clear();
             ss.imgs.clear();
             poisoned = true;   // (nor is anything the cache holds: forgotten at the next request)
@@ -4766,16 +4772,18 @@ struct Serve {
                 continue;
             }
             if (line.empty()) continue;
-            if (line.rfind("BSTOP ", 0) == 0) {
-                const int b = std::atoi(line.c_str() + 6);
+            if (proto::has_fields(line, proto::kBStop)) {
+                const int b = std::atoi(line.c_str() + proto::kBStop.size() + 1);
                 if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
-            } else if (line.rfind("BYIELD", 0) == 0) {
+            } else if (proto::is_line(line, proto::kBYield)) {
                 // (a read that has ended)
-            } else if (line.rfind("GEN", 0) == 0 || line.rfind("BGEN", 0) == 0) {
+            } else if (proto::is_line(line, proto::kGen) || proto::is_line(line, proto::kGenI) ||
+                       proto::is_line(line, proto::kBGen) || proto::is_line(line, proto::kBGenI)) {
                 request(line);
-            } else if (line.rfind("LEND ", 0) == 0 || line == "UNLEND") {
+            } else if (proto::has_fields(line, proto::kLend) || line == proto::kUnlend) {
                 loan_line(line);
-            } else if (line == "QUIT") {   // as the input's end: the running requests finish (STOP ends them first)
+            } else if (line == proto::kQuit) {   // as the input's end: the running requests finish (STOP ends them
+                                                 // first)
                 in->quit();
             } else {
                 serve_print("ERR expected: GEN <max_new> [key=value ...] <id,id,...>\n");

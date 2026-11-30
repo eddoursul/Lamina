@@ -83,6 +83,7 @@ namespace {
 
 namespace K = lamina::kernels;
 namespace C = lamina::kernels::cpu;
+namespace proto = lamina::program::proto;
 using lamina::GgmlType;
 using lamina::kQ8_0Bytes;
 using lamina::kQ8_1Bytes;
@@ -4890,7 +4891,7 @@ struct Serve {
                 e.served = true;
             }
         } ended{E};
-        const bool geni = line.rfind("GENI ", 0) == 0;
+        const bool geni = proto::has_fields(line, proto::kGenI);
         lamina::program::GenRequest rq;   // max_new, the sampler's keys, img_keys, GENI's file, the ids
         std::string bad = lamina::program::parse_gen(line.c_str() + (geni ? 5 : 4), geni, rq);
         if (bad.empty()) bad = lamina::program::gen_fits(rq, g.n_vocab, E.ctx - kMaxT);
@@ -5046,7 +5047,8 @@ struct Serve {
         if (cancelled) {
             if (cache) cache->shed();
             print_cache();
-            lamina::program::print_done({0, ids.size(), prompt_ms, 0.0, "cancel", 0, 0, reuse, 0, 0, (long long) done});
+            lamina::program::print_done(
+                {0, ids.size(), prompt_ms, 0.0, proto::kFinishCancel, 0, 0, reuse, 0, 0, (long long) done});
             if (cache) cache->spare();
             return;
         }
@@ -5074,7 +5076,7 @@ struct Serve {
         E.dump_route(3, 0, 0, nullptr);
         const auto d0 = Clock::now();
         long long produced = 0;
-        const char* finish = "length";
+        const char* finish = proto::kFinishLength;
         long long offered = 0, kept = 0;
         std::vector<int32_t> rows;   // drafted: the tokens the MTP block has not caught up with
         // the next token: the prompt's last row's pick (the read's logits row, or row 0 for a snapshot's), then each
@@ -5095,7 +5097,7 @@ struct Serve {
         while (true) {
             E.step_moves();
             if (nx < 0) {
-                finish = "nonfinite";
+                finish = proto::kFinishNonfinite;
                 break;
             }
             if (!emit(nx)) break;
@@ -5119,7 +5121,7 @@ struct Serve {
             if (produced / 128 != before / 128) E.plan_moves(E.move_budget, true);
             E.maybe_lend(produced);
         }
-        if (std::strcmp(finish, "nonfinite") == 0) {   // the state holds the non-finite rows: not continued
+        if (std::strcmp(finish, proto::kFinishNonfinite) == 0) {   // the state holds the non-finite rows: not continued
             E.state_reset();
             poisoned = cache != nullptr;   // (nor is anything the cache holds: forgotten at the next request)
             if (cache) cache->set(0, static_cast<const int32_t*>(nullptr), 0);
@@ -5172,14 +5174,14 @@ struct Serve {
             std::string line;
             if (!in->next(line)) return 0;
             if (line.empty()) continue;
-            if (line.rfind("GEN ", 0) == 0 || line.rfind("GENI ", 0) == 0) {
+            if (proto::has_fields(line, proto::kGen) || proto::has_fields(line, proto::kGenI)) {
                 request(line);
-            } else if (line.rfind("LEND ", 0) == 0) {
+            } else if (proto::has_fields(line, proto::kLend)) {
                 lend(line, io.in_process);
-            } else if (line == "UNLEND") {
+            } else if (line == proto::kUnlend) {
                 enc_back();
                 serve_print("UNLENT\n");
-            } else if (line == "QUIT") {
+            } else if (line == proto::kQuit) {
                 in->quit();
             } else {
                 serve_print("ERR expected: GEN <max_new> [key=value ...] <id,id,...> or GENI <max_new> [keys] <file> "

@@ -85,6 +85,7 @@ namespace {
 namespace K = lamina::kernels;
 namespace C = lamina::kernels::cpu;
 namespace MMQ = lamina::prefill::mmq;
+namespace proto = lamina::program::proto;
 using ik::kMaxT;
 using ik::stretch_of;
 using ik::stretches;
@@ -7690,8 +7691,8 @@ const char* run_windows(Engine& E, Drafts& dr, std::vector<int32_t>& seq, std::v
     the_text(1);
     int32_t x = picks[0];
     for (;;) {
-        if (x == -2) return "length";
-        if (x < 0) return "nonfinite";
+        if (x == -2) return proto::kFinishLength;
+        if (x < 0) return proto::kFinishNonfinite;
         ++produced;
         hist.push_back(x);
         if (!emit(x)) return "";
@@ -7703,7 +7704,7 @@ const char* run_windows(Engine& E, Drafts& dr, std::vector<int32_t>& seq, std::v
         win.insert(win.end(), drafts.begin(), drafts.end());
         const int T = (int) win.size();
         const int64_t p0 = E.pos();
-        if (!E.forward(win.data(), T, T, true)) return "length";
+        if (!E.forward(win.data(), T, T, true)) return proto::kFinishLength;
         E.pick(T, p0 + 1, hist.data(), (int64_t) hist.size() - 1, win.data(), picks);   // (the tail: the text before x)
         the_text(T);
         seq.push_back(x);
@@ -8143,8 +8144,9 @@ struct Serve {
                 cache->shed();
             }
             print_cache();
-            lamina::program::print_done(
-                {0, ids.size(), prompt_ms, 0.0, fed == -1 ? "cancel" : "length", 0, 0, reuse, 0, 0, (long long) done});
+            lamina::program::print_done({0, ids.size(), prompt_ms, 0.0,
+                                         fed == -1 ? proto::kFinishCancel : proto::kFinishLength, 0, 0, reuse, 0, 0,
+                                         (long long) done});
             if (cache) cache->spare();
             E.relax();
             return;
@@ -8160,7 +8162,7 @@ struct Serve {
             if (t >= 0) hist.push_back(t);
         const auto d0 = Clock::now();
         long long produced = 0;
-        const char* finish = "length";
+        const char* finish = proto::kFinishLength;
         const char* const why = run_windows(
             E, dr, live, hist, max_new,
             [&](int32_t t) {
@@ -8176,9 +8178,9 @@ struct Serve {
                 if (cache) cache->append(0, t);
             });
         if (*why)
-            finish = why;                              // "nonfinite", or "length": the context's
-                                                       // end, or no VRAM for more cells
-        if (std::strcmp(finish, "nonfinite") == 0) {   // the state holds the non-finite rows: not continued
+            finish = why;                                          // "nonfinite", or "length": the context's
+                                                                   // end, or no VRAM for more cells
+        if (std::strcmp(finish, proto::kFinishNonfinite) == 0) {   // the state holds the non-finite rows: not continued
             live.clear();
             poisoned = cache != nullptr;   // (nor is anything the cache holds: forgotten at the next request)
             if (cache) cache->set(0, static_cast<const int32_t*>(nullptr), 0);
@@ -8217,16 +8219,16 @@ struct Serve {
             std::string line;
             if (!in->next(line)) return 0;
             if (line.empty()) continue;
-            if (line.rfind("GEN ", 0) == 0) {
+            if (proto::has_fields(line, proto::kGen)) {
                 request(line, false);
-            } else if (line.rfind("GENI ", 0) == 0) {
+            } else if (proto::has_fields(line, proto::kGenI)) {
                 request(line, true);
-            } else if (line.rfind("LEND ", 0) == 0) {
+            } else if (proto::has_fields(line, proto::kLend)) {
                 lend(line, io.in_process);
-            } else if (line == "UNLEND") {
+            } else if (line == proto::kUnlend) {
                 enc_back();
                 serve_print("UNLENT\n");
-            } else if (line == "QUIT") {
+            } else if (line == proto::kQuit) {
                 in->quit();
             } else {
                 serve_print(

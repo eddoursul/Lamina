@@ -76,7 +76,7 @@ private:
         int64_t poison_at = -1;
         int64_t merge_from = 0;   // the first decode window's first position: [merge_from, n) are prompt tokens
         double prompt_ms = 0;
-        const char* finish = "length";
+        const char* finish = proto::kFinishLength;
         Clock::time_point d0{};   // the decode's start
         int64_t draft_offered = 0, draft_accepted = 0;
         int64_t hits0 = 0, look0 = 0;   // the expert-cache hits of the decode, of all routed rows: the counts before
