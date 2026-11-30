@@ -126,7 +126,7 @@ void check_request_sampling(json& req) {
         if (!jget(req, "repeat_penalty").is_null() && jget(req, "repetition_penalty").is_null())
             req["repetition_penalty"] = req["repeat_penalty"];
         const json& rl = jget(req, "repeat_last_n");
-        if (jget(req, "penalty_last_n").is_null() && is_int(rl) && rl.get<int64_t>() > 0) req["penalty_last_n"] = rl;
+        if (jget(req, "penalty_last_n").is_null() && is_int(rl)) req["penalty_last_n"] = rl;
     }
     const std::pair<const char*, bool> keys[] = {{"temperature", false},
                                                  {"top_p", false},
@@ -242,7 +242,8 @@ json sampling_defaults_from_config(const json& cfg) {
             if (!number || v <= 0) bad("expected a number > 0 (1 = off)");
             out[key] = v;
         } else if (key == "penalty_last_n") {
-            if (!number || v != std::floor(v) || v < 0) bad("expected a non-negative integer");
+            if (!number || v != std::floor(v) || v < -1)
+                bad("expected an integer >= -1 (0: off, -1: the whole history)");
             out[key] = (int64_t) v;
         } else if (key == "seed") {
             if (!number || v != std::floor(v) || v <= 0) bad("expected a positive integer");

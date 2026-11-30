@@ -140,7 +140,7 @@ const std::vector<Param> kParams = {
     {"--repetition-penalty", "--repeat-penalty", "sampling.repetition_penalty", K::Num, "X",
      "repetition_penalty (1: off)"},
     {"--penalty-last-n", "--repeat-last-n", "sampling.penalty_last_n", K::Int, "N",
-     "the tokens repetition_penalty looks back over"},
+     "the tokens the penalties look back over (default 64; 0: off; -1: the whole history, 4096 at most)"},
     {"--seed", "", "sampling.seed", K::Int, "N", "the seed"},
     {"--reasoning-effort", "", "reasoning_effort", K::Str, "LEVEL", "the thinking level"},
     {"--reasoning-budget-tokens", "--reasoning-budget", "reasoning_budget_tokens", K::Int, "N",

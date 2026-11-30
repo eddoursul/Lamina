@@ -20,6 +20,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace P = lamina::program;
@@ -131,6 +132,18 @@ int main() {
     CHECK(tokens == std::vector<int32_t>({12}) && fig.value("finish", std::string()) == "stop");
     CHECK(fig.value("hits", -1) == 5 && fig.value("lookups", -1) == 6 && !fig.contains("prompt_read"));
     CHECK(!fig.contains("expert_tiers"));   // (a request's notes are its own)
+    //    the penalties' window: llama.cpp's 64 where a request names none, 0 off, -1 the widest the engine keeps
+    script([&](const std::string& line) {
+        bad = P::parse_gen(line.c_str() + 4, false, got);
+        P::serve_io().write("DONE 0 1 1.0 0.0 length 0 0 0 0 0\n");
+    });
+    for (const auto& [given, want] :
+         std::vector<std::pair<json, int>>{{json(), 64}, {0, 0}, {-1, P::kPenaltyWindow}, {32, 32}}) {
+        json s = {{"repetition_penalty", 1.1}};
+        if (!given.is_null()) s["penalty_last_n"] = given;
+        eng.generate({1}, 1, s, cancel, "", take, [] { return true; });
+        CHECK(bad.empty() && got.smp.last_n == want);
+    }
 
     // 3. GENI: the pictures' file after the keys
     script([&](const std::string& line) {

@@ -23,10 +23,11 @@ const char* kFatalPrefixes[] = {"ERR verify: timed out at layer ", "ERR verify b
                                 "ERR verify: an earlier window never finished",
                                 "ERR verify batch: an earlier window never finished"};
 
-constexpr int64_t kPpChunkMax = 32768;   // the longest prompt chunk before the first PP line
-constexpr double kPpFloorTokS = 50.0;    // ... read at the slowest PC's rate
-constexpr double kPpSlack = 3.0;         // a chunk may take this many times the last one's time
-constexpr int kQuitWaitS = 120;          // an engine's QUIT: the time to free its memory and save what it learned
+constexpr int64_t kPenaltyLastNDefault = 64;   // llama.cpp's penalty_last_n where a request names none
+constexpr int64_t kPpChunkMax = 32768;         // the longest prompt chunk before the first PP line
+constexpr double kPpFloorTokS = 50.0;          // ... read at the slowest PC's rate
+constexpr double kPpSlack = 3.0;               // a chunk may take this many times the last one's time
+constexpr int kQuitWaitS = 120;                // an engine's QUIT: the time to free its memory and save what it learned
 
 /// Python's repr of a float, as the keys of a GEN line write it
 std::string fr(double v) { return py_repr(v); }
@@ -503,10 +504,11 @@ std::string LaminaEngine::sampling_keys(const json& s) {
     if (pf_on) keys += " penalty_freq=" + fr(*pf);
     if (pp_on) keys += " penalty_present=" + fr(*pp);
     if (rp_on || pf_on || pp_on) {
-        // a penalty without a window counts over nothing: the engine's default is the last 64 tokens
+        // llama.cpp's window: its 64 where the request names none, 0 the penalties off, -1 the whole history (the
+        // widest the engine keeps); the engine takes none where it is not given
         const json& pln = jget(s, "penalty_last_n");
-        keys +=
-            " penalty_last_n=" + (is_int(pln) && pln.get<int64_t>() > 0 ? std::to_string(pln.get<int64_t>()) : "64");
+        const int64_t n = is_int(pln) ? pln.get<int64_t>() : kPenaltyLastNDefault;
+        keys += " penalty_last_n=" + std::to_string(n < 0 ? lamina::program::kPenaltyWindow : n);
     }
     if (const json& seed = jget(s, "seed"); is_int(seed) && seed.get<int64_t>() > 0)
         keys += " seed=" + std::to_string(seed.get<int64_t>());

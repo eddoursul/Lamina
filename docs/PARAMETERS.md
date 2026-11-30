@@ -145,7 +145,7 @@ not thinking: 0.7, 0.8, 20, presence_penalty 1.5). The presets sample at tempera
 | `--presence-penalty X` | `sampling.presence_penalty` | | |
 | `--frequency-penalty X` | `sampling.frequency_penalty` | | |
 | `--repetition-penalty X` (`--repeat-penalty`) | `sampling.repetition_penalty` | 1: off | |
-| `--penalty-last-n N` (`--repeat-last-n`) | `sampling.penalty_last_n` | | The tokens the repetition penalty looks back over. |
+| `--penalty-last-n N` (`--repeat-last-n`) | `sampling.penalty_last_n` | 64 | The tokens the penalties look back over: 0 turns them off, -1 takes the whole history (4096 tokens at most), as llama.cpp's server does. |
 | `--seed N` | `sampling.seed` | | |
 | `--reasoning-effort LEVEL` | `reasoning_effort` | the model's own: `high` | `none`, `low`, `medium` or `high`. |
 | `--reasoning-budget-tokens N` (`--reasoning-budget`) | `reasoning_budget_tokens` | 0: no cap | The thinking at most: the server then ends it with a short wrap-up, and the model answers from there. |
