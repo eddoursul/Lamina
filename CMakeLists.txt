@@ -367,6 +367,9 @@ if(LAMINA_ENABLE_CUDA)
 
   add_executable(control_vector_test tests/core/control_vector_test.cpp)
   target_link_libraries(control_vector_test PRIVATE lamina_engine)
+  # Hy4-flash's file check: the widths its kernels are built for passed, others refused (synthetic GGUFs, CPU only)
+  add_executable(hy4_file_check_test tests/core/hy4_file_check_test.cpp)
+  target_link_libraries(hy4_file_check_test PRIVATE lamina_engine)
   # a sampled request's drafts: the number a position draws with, on the host, and a draft's chance to pass (CPU only)
   add_executable(draft_pass_test tests/core/draft_pass_test.cpp)
   target_include_directories(draft_pass_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -382,6 +385,7 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME model_family_test COMMAND model_family_test)
     add_test(NAME pack_embed_test COMMAND pack_embed_test)
     add_test(NAME control_vector_test COMMAND control_vector_test)
+    add_test(NAME hy4_file_check_test COMMAND hy4_file_check_test)
     add_test(NAME adaptive_policy_test COMMAND adaptive_policy_test)
     add_test(NAME deterministic_adapt_help COMMAND lamina-engine --deterministic-adapt --help-all)
     set_tests_properties(deterministic_adapt_help PROPERTIES
@@ -1068,7 +1072,7 @@ if(LAMINA_BUILD_TESTS)
   foreach(_t suffix_drafter_test gpu_cards_test bf16_bits_test prompt_plan_test tool_args_test block_form_test
              pool_stress expert_multi_test iq_avx2_parity q8k_quant_parity draft_pass_test adaptive_policy_test
              expert_profile_save_test prompt_cache_spread_test conversation_cache_test disk_tier_test
-             control_vector_test model_family_test pack_embed_test
+             control_vector_test hy4_file_check_test model_family_test pack_embed_test
              deterministic_adapt_help platform_memory_test
              platform_spill_test pretokenize_parity tokenizer_test sha256_base64_test
              ple_reader_selftest model_config_test params_test bench_test remote_model_test media_path_test

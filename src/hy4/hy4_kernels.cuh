@@ -10,6 +10,7 @@
 #pragma once
 
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/hy4/kernel_sizes.hpp"
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/q8_1_finite.hpp"
@@ -23,6 +24,7 @@
 #include <type_traits>
 
 namespace hy4k {
+namespace sizes = lamina::hy4::sizes;
 using lamina::kernels::BlockQ8_1;
 
 using lamina::kQ8_0Bytes;
@@ -35,11 +37,11 @@ using lamina::kernels::warp_sum;
 constexpr int kThreads = 256;
 constexpr int kRowWarps = kThreads / 32;   // the warp-a-row kernels' warps a block
 constexpr int kAttnChunk = 32;             // cells a block of the latent attention takes (a warp's lanes)
-constexpr int kKvRow = 576;      // halves of a cached latent row (kv_lora 512 + n_rot 64): the kernels' fixed width
-constexpr int kKvRowPad = 578;   // the row in shared memory: 289 words, so lane c's word d / 2 is bank-conflict free
-constexpr int kLatent = 512;
-constexpr int kRot = kKvRow - kLatent;   // a head's rotated values (n_rot)
-constexpr int kHead = 256;               // a query head's values before absorption (k_head: its nope, then kRot)
+constexpr int kLatent = sizes::kLatent;
+constexpr int kRot = sizes::kRot;        // a head's rotated values (n_rot)
+constexpr int kKvRow = kLatent + kRot;   // halves of a cached latent row: the kernels' fixed width
+constexpr int kKvRowPad = kKvRow + 2;    // in shared memory: 289 words, so lane c's word d / 2 is bank-conflict free
+constexpr int kHead = sizes::kHead;      // a query head's values before absorption (k_head: its nope, then kRot)
 /// A cached latent row in q8_0 (--kv q8_0): its 576 values in int8, then its eighteen 32-value blocks' scales in FP16
 /// (llama.cpp's q8_0 rounding: d = amax / 127, q = round(x / d)), padded to whole 16-byte pieces: 624 bytes against
 /// FP16's 1,152.  The attention widens a row into the halves it reads (d * q rounded to FP16).
@@ -139,31 +141,33 @@ __global__ void __launch_bounds__(kThreads) k_hc_pre(const float* X, const float
 /// blocks a row each sum over a slice of the row's hc*n values the m mixes' fn . x and the squares (part[t][g][0..m]:
 /// the mixes, then the squares); then a block a row the rest of k_hc_pre (the mixes times the rms).
 constexpr int kHcSlices = 16;
+constexpr int kHcMixes = 2 * sizes::kHcMax;   // the mixes k_hc_pre1 and k_hc_pre2 take at most: a layer's 2 hc
+static_assert(sizes::kHcMax <= 8, "k_hc_pre's, k_hc_pre2's and k_engram_mix's per-stream arrays");
 __global__ void __launch_bounds__(kThreads) k_hc_pre1(const float* __restrict__ X, const float* __restrict__ fn,
                                                       int flat, int m, float* __restrict__ part) {
-    __shared__ float sh[8][9];
+    __shared__ float sh[kRowWarps][kHcMixes + 1];
     const int t = blockIdx.y, g = blockIdx.x;
     const int slice = (flat + kHcSlices - 1) / kHcSlices, i0 = g * slice, i1 = min(flat, i0 + slice);
     const float* xr = X + (size_t) t * flat;
-    float acc[9];
+    float acc[kHcMixes + 1];
 #pragma unroll
-    for (int j = 0; j < 9; ++j) acc[j] = 0.f;
+    for (int j = 0; j < kHcMixes + 1; ++j) acc[j] = 0.f;
     for (int i = i0 + (int) threadIdx.x; i < i1; i += blockDim.x) {
         const float x = xr[i];
-        acc[8] += x * x;
+        acc[kHcMixes] += x * x;
 #pragma unroll
-        for (int j = 0; j < 8; ++j)
+        for (int j = 0; j < kHcMixes; ++j)
             if (j < m) acc[j] += fn[(size_t) j * flat + i] * x;
     }
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
 #pragma unroll
-    for (int j = 0; j < 9; ++j) {
+    for (int j = 0; j < kHcMixes + 1; ++j) {
         const float v = warp_sum(acc[j]);
         if (lane == 0) sh[warp][j] = v;
     }
     __syncthreads();
     if (threadIdx.x <= (unsigned) m) {
-        const int j = threadIdx.x == (unsigned) m ? 8 : (int) threadIdx.x;
+        const int j = threadIdx.x == (unsigned) m ? kHcMixes : (int) threadIdx.x;
         float v = 0.f;
         for (int w2 = 0; w2 < (int) (blockDim.x >> 5); ++w2) v += sh[w2][j];
         part[((size_t) t * kHcSlices + g) * (m + 1) + threadIdx.x] = v;
@@ -174,7 +178,7 @@ __global__ void __launch_bounds__(kThreads) k_hc_pre2(const float* X, const floa
                                                       float hc_eps, float mag, float* post, float* xh, const float* wn,
                                                       float* xn, float eps_n, void* xq = nullptr) {
     __shared__ float sh[32];
-    __shared__ float mix[9];
+    __shared__ float mix[kHcMixes + 1];
     __shared__ float wpre[8];
     const int t = blockIdx.x;
     const int flat = hc * n;
@@ -693,11 +697,11 @@ __global__ void k_gemv_f32(const float* W, const float* x, float* y, int n_in, i
 /// lower expert); their p normalized by their sum (clamped to 2^-14 from below) when `norm`, then * scale.
 __global__ void k_route(const float* logits, const float* bias, int n_expert, int k, bool norm, float scale,
                         int32_t* ids, float* w) {
-    __shared__ float sel[1024];
-    __shared__ float prob[1024];
-    __shared__ float wv[32];
-    __shared__ int wi[32];
-    __shared__ int pick[64];
+    __shared__ float sel[sizes::kExpertMax];
+    __shared__ float prob[sizes::kExpertMax];
+    __shared__ float wv[sizes::kExpertMax / 32];
+    __shared__ int wi[sizes::kExpertMax / 32];
+    __shared__ int pick[sizes::kPicksMax];
     const int t = blockIdx.x, e = threadIdx.x;
     const float* lg = logits + (size_t) t * n_expert;
     if (e < n_expert) {
@@ -897,7 +901,7 @@ __device__ __forceinline__ float e4m3(uint8_t x) {
 __global__ void k_engram_rows(const uint8_t* raw, const float* lnorm, const float* valid, float* out, int heads,
                               int dim, float eps) {
     __shared__ float sh[32];
-    __shared__ float v[256];
+    __shared__ float v[sizes::kEngramDimMax];
     const int h = blockIdx.x, t = blockIdx.y;
     const uint8_t* r = raw + ((size_t) t * heads + h) * dim;
     float s = 0.f;

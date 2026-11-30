@@ -28,7 +28,8 @@ using lamina::kernels::mma16816;
 
 // ------------------------------------------------------------------------------------------------ the attention
 namespace fa32 = lamina::kernels::fa32;
-constexpr int kQRows = fa32::kRows;        // query rows of a block: one row's head group
+constexpr int kQRows = fa32::kRows;   // query rows of a block: one row's head group
+static_assert(kQRows == lamina::hy4::sizes::kHeadGroup, "a layer's heads in the attention's groups");
 constexpr int kTileCells = fa32::kCells;   // cells a tile
 constexpr int kPad = 584;                  // a query or cell row in shared memory, halves (1,168 bytes)
 constexpr int kAttnThreads = 256;          // the attention kernels' block: 8 warps, the tiles' layout
@@ -258,8 +259,8 @@ k_attn_dec(const float* __restrict__ q, const void* __restrict__ kv_, const int3
 }
 
 // ------------------------------------------------------------------------------------------------ the indexer
-constexpr int kIdxHeads = 16;   // the indexer's heads: one m-tile
-constexpr int kIdxDim = 128;
+constexpr int kIdxHeads = lamina::hy4::sizes::kIdxHeads;   // the indexer's heads: one m-tile
+constexpr int kIdxDim = lamina::hy4::sizes::kIdxDim;
 constexpr int kIdxTile = 64;   // pooled keys a tile
 constexpr int kIdxPad = 136;   // a key row in shared memory, halves (272 bytes)
 

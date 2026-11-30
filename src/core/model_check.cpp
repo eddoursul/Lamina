@@ -12,6 +12,7 @@
 #include "lamina/core/native_dense.hpp"
 #include "lamina/core/pack_image.hpp"
 #include "lamina/hy4/geometry.hpp"
+#include "lamina/hy4/kernel_limits.hpp"
 #include "lamina/inkling2/geometry.hpp"
 #include "lamina/inkling2/kernel_limits.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
@@ -351,6 +352,7 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
     hy4::Geometry g;
     if (std::string e = hy4::read_geometry(m.meta(), g); !e.empty()) return e;
     if (std::string e = hy4::check_layout(m, g); !e.empty()) return e;
+    if (std::string e = hy4::kernel_limits(g); !e.empty()) return e;
     // each tensor's type as load() reads it (hy4_engine.cu): the Loader's f32 and mat, and the named ones
     std::string bad;
     auto find = [&](const std::string& name) {
