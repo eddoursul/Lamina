@@ -1842,8 +1842,25 @@ PromptPath::Inputs FlashEngine::prompt_inputs() {
     return in;
 }
 
-// the verifier's options and the tiers' hooks into it (prefetch, the watch, the updates at the tail), set after
-// init by the serve loop and the one-shot run alike
+// the verifier over the main GPU's expert cache (its residency and hits, the split head) and the draft layer bound to
+// its rows, for the serve loop and the one-shot run alike
+
+bool FlashEngine::make_verifier(lamina::core::Verifier& ver, bool use_mtp) {
+    lamina::core::VerifyHits vh;
+    vh.res = host_res.data();
+    vh.cache_base = thits.cache_base;
+    vh.slot_off = xcache.slot_offsets();
+    vh.slots = xcache.slots();
+    vh.blob = thits.blob;
+    vh.layout = &xlay;
+    ver.set_split_head(split_head.get());
+    return ver.init(wt, native_embed, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.max_window(), err) &&
+           (!use_mtp || mtp.bind(wt, native_embed, &native_head, ver.final_R_all(), err));
+}
+
+// the verifier's options, the tiers' hooks into it (prefetch, the watch, the updates at the tail) and the drive's view
+// of it (the plan sink, the residency snapshot, the PCIe share, the routing counts), set after init by the serve loop
+// and the one-shot run alike
 
 void FlashEngine::hook_verifier(lamina::core::Verifier& ver) {
     // --deterministic-adapt sends the main tier's moves at the window's tail: after the window's last layer read
@@ -1867,6 +1884,11 @@ void FlashEngine::hook_verifier(lamina::core::Verifier& ver) {
         ver.set_tail(&drive_tail, &drive);
         ver.set_rows_in(&drive_rows_in, &drive, tier.guarded());
     }
+    drive.d.plan = ver.plan_sink();
+    drive.d.host_res = ver.residency();   // the snapshot the windows decide their GPU hits by
+    drive.d.pcie_num = std::max(0, std::min(256, (int) (rv.pcie_frac * 256.0 + 0.5)));
+    ver.set_pcie_share(drive.d.pcie_num > 0);
+    if (rv.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
 }
 
 }   // namespace lamina::program

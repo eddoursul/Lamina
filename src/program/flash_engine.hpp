@@ -170,6 +170,7 @@ public:
     uint64_t worst_loan(bool off);
     std::vector<uint8_t> arena_on_gpu();
     PromptPath::Inputs prompt_inputs();
+    bool make_verifier(lamina::core::Verifier& ver, bool use_mtp);
     void hook_verifier(lamina::core::Verifier& ver);
 
 private:

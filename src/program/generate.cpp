@@ -668,7 +668,6 @@ int lamina::program::run_paths(int argc, char** argv) {
     auto& pool = *e.pool;
     auto& n_vocab = e.n_vocab;
     auto& native_head = e.native_head;
-    auto& split_head = e.split_head;
     auto& xcache = e.xcache;
     auto& profile = e.profile;
     auto& drive = e.drive;
@@ -693,6 +692,7 @@ int lamina::program::run_paths(int argc, char** argv) {
     auto arena_on_gpu = [&]() { return e.arena_on_gpu(); };
     auto& adapt_err = e.adapt_err;
     auto prompt_inputs = [&]() { return e.prompt_inputs(); };
+    auto make_verifier = [&](lamina::core::Verifier& ver, bool use_mtp) { return e.make_verifier(ver, use_mtp); };
     auto hook_verifier = [&](lamina::core::Verifier& ver) { return e.hook_verifier(ver); };
     using TierSlot = FlashEngine::TierSlot;
 
@@ -782,28 +782,13 @@ int lamina::program::run_paths(int argc, char** argv) {
             if (!kvg.init(home, top, (int64_t) pin1.size(), o.max_context, o.vram_reserve_mib)) return 1;
         }
         lamina::core::Verifier ver;
-        lamina::core::VerifyHits vh;
-        vh.res = host_res.data();
-        vh.cache_base = thits.cache_base;
-        vh.slot_off = xcache.slot_offsets();
-        vh.slots = xcache.slots();
-        vh.blob = thits.blob;
-        vh.layout = &xlay;
-        ver.set_split_head(split_head.get());
-        if (!ver.init(wt, native_embed, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.max_window(),
-                      err) ||
-            (use_mtp && !mtp.bind(wt, native_embed, &native_head, ver.final_R_all(), err))) {
+        if (!make_verifier(ver, use_mtp)) {
             std::fprintf(stderr, "lamina serve: %s\n", err.c_str());
             return 1;
         }
         mem_mark("the verifier and the drafter's binding");
         hook_verifier(ver);
         prefill.draft = use_mtp ? &mtp : nullptr;
-        drive.d.plan = ver.plan_sink();
-        drive.d.host_res = ver.residency();   // the snapshot the windows decide their GPU hits by
-        drive.d.pcie_num = std::max(0, std::min(256, (int) (rv.pcie_frac * 256.0 + 0.5)));
-        ver.set_pcie_share(drive.d.pcie_num > 0);
-        if (rv.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         // ---- #477 --expert-profile-save: the routing counted since the start (the verify windows' entries, and each
         // prompt's as the tiers take it: kPromptUsage a layer),
         // saved as a profile.  Off: nothing is counted or written.
@@ -1955,25 +1940,12 @@ int lamina::program::run_paths(int argc, char** argv) {
         }
         mem_mark("the head and the prompt path");
         lamina::core::Verifier ver;
-        lamina::core::VerifyHits vh;
-        vh.res = host_res.data();
-        vh.cache_base = thits.cache_base;
-        vh.slot_off = xcache.slot_offsets();
-        vh.slots = xcache.slots();
-        vh.blob = thits.blob;
-        vh.layout = &xlay;
-        ver.set_split_head(split_head.get());
-        ver.set_logits_wanted(!o.window_logits.empty());
-        if (!ver.init(wt, native_embed, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.max_window(),
-                      err)) {
-            std::fprintf(stderr, "lamina: %s\n", err.c_str());
-            return 1;
-        }
         const bool use_mtp = !rv.mtp.empty();
-        if (use_mtp && !mtp.bind(wt, native_embed, &native_head, ver.final_R_all(), err)) {
+        if (!make_verifier(ver, use_mtp)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
+        ver.set_logits_wanted(!o.window_logits.empty());
         if (o.temperature > 0.0) {   // a sampled run: its windows draw as a request with these settings does
             lamina::program::Sampling run_smp;
             run_smp.temperature = (float) o.temperature;
@@ -1988,14 +1960,7 @@ int lamina::program::run_paths(int argc, char** argv) {
         mem_mark("the verifier and the drafter's binding");
         ver.set_host_rows(!o.window_hashes.empty());
         hook_verifier(ver);
-        drive.d.plan = ver.plan_sink();
-        drive.d.host_res = ver.residency();   // the snapshot the windows decide their GPU hits by
-        drive.d.pcie_num = (int) (rv.pcie_frac * 256.0 + 0.5);
-        if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;
-        if (drive.d.pcie_num > 256) drive.d.pcie_num = 256;
-        ver.set_pcie_share(drive.d.pcie_num > 0);
         const int64_t pcie0 = drive.d.pcie_experts;
-        if (rv.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         if (rv.prefill_chunk > 0 && n_prompt > 1) add_prompt_usage(drive.d.usage, prefill.routed(), g.n_expert);
         const int W = o.max_window();
         std::vector<int64_t> window_hist((size_t) W + 1, 0);
