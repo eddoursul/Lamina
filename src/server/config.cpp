@@ -177,9 +177,9 @@ void split_joined_args(json& cfg) {
     cfg["args"] = out;
     std::string list;
     for (const auto& c : changed) list += (list.empty() ? "" : ", ") + py_repr_value(json(c));
-    say("[lamina] the config's args hold " + list +
-        " as one element each: split into the flag and its value (write them "
-        "as two elements, e.g. \"--ple-io\", \"mmap\")");
+    log_line("the config's args hold " + list +
+             " as one element each: split into the flag and its value (write them "
+             "as two elements, e.g. \"--ple-io\", \"mmap\")");
 }
 
 void lift_reasoning_effort_arg(json& cfg) {
@@ -202,9 +202,9 @@ void lift_reasoning_effort_arg(json& cfg) {
     if (value.is_null()) return;
     cfg["args"] = out;
     if (jget(cfg, "reasoning_effort").is_null()) cfg["reasoning_effort"] = value;
-    say("[lamina] '--reasoning-effort' in the config's args is not an engine option: taken out of them. The thinking level "
-        "is the config's 'reasoning_effort' key (outside 'args'); it is used as " +
-        py_repr_value(cfg["reasoning_effort"]));
+    log_line("'--reasoning-effort' in the config's args is not an engine option: taken out of them. The thinking level "
+             "is the config's 'reasoning_effort' key (outside 'args'); it is used as " +
+             py_repr_value(cfg["reasoning_effort"]));
 }
 
 namespace {
@@ -680,11 +680,12 @@ std::optional<std::vector<std::string>> effort_end_args(const json& cfg, const T
     if (pos == "start") return std::nullopt;
     const std::vector<int32_t> role = tok.encode("system", true);
     if (role.size() != 1) {
-        say("[lamina] effort_position \"end\" needs the role \"system\" to be one token: the reasoning effort stays at the "
-            "top of the prompt");
+        log_line("effort_position \"end\" needs the role \"system\" to be one token: the reasoning effort stays at the "
+                 "top of the prompt");
         return std::nullopt;
     }
-    say("[lamina] effort_position end: a request's non-default reasoning effort goes right before the answer, so changing it "
+    log_line(
+        "effort_position end: a request's non-default reasoning effort goes right before the answer, so changing it "
         "keeps the cached conversation");
     return std::vector<std::string>{"--tail-role-token", std::to_string(role[0])};
 }
@@ -725,14 +726,15 @@ std::vector<std::string> engine_args(const json& cfg) {
     const json& n = jget(cfg, "parallel");
     if (!has(args, "--batch") && !has(args, "--slots") && !n.is_null() && n != false) {
         if (n.is_boolean() || !n.is_number_integer()) {
-            say("[lamina] \"parallel\" must be a whole number of requests (2.." + std::to_string(kParallelMax) +
-                "), not " + py_repr_value(n) + ": ignored");
+            log_line("\"parallel\" must be a whole number of requests (2.." + std::to_string(kParallelMax) + "), not " +
+                     py_repr_value(n) + ": ignored");
         } else if (n.get<int64_t>() > 1) {
             const char* mtp = std::getenv("LAMINA_BATCH_MTP");
             if (n.get<int64_t>() > kParallelMax && !has(args, "--batch-mtp") &&
                 (mtp == nullptr || !*mtp || std::string(mtp) == "0"))
-                say("[lamina] \"parallel\": " + std::to_string(n.get<int64_t>()) + " - the engine runs at most " +
-                    std::to_string(kParallelMax) + " requests together; it will use " + std::to_string(kParallelMax));
+                log_line("\"parallel\": " + std::to_string(n.get<int64_t>()) + " - the engine runs at most " +
+                         std::to_string(kParallelMax) + " requests together; it will use " +
+                         std::to_string(kParallelMax));
             args.insert(args.end(), {"--batch", std::to_string(n.get<int64_t>())});
         }
     }

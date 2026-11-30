@@ -963,7 +963,7 @@ std::vector<std::string> log_excerpt(const std::string& path, uint64_t from, siz
     for (const std::string_view line : splitlines(text)) {
         if (out.size() >= limit) break;
         const std::string l = lower(line);
-        if (l.find("[lamina] done:") != std::string::npos) continue;
+        if (l.find(LAMINA_DONE_LINE) != std::string::npos) continue;
         for (const char* k : keep)
             if (l.find(k) != std::string::npos) {
                 out.emplace_back(line);
@@ -1576,7 +1576,7 @@ int run(const Target& t, const json& cfg, const Options& o, const std::string& l
         if (const std::vector<std::string> lines = log_excerpt(log_file, log_from); !lines.empty())
             write_file(dir / "engine-log-excerpt.txt", red(join(lines, "\n")) + "\n");
     } catch (const std::exception& e) {
-        say_err(std::string("[lamina] the report could not be written: ") + e.what());
+        log_err(std::string("the report could not be written: ") + e.what());
         return 1;
     }
     say("\nResults (median, range over the runs):");
@@ -1591,7 +1591,7 @@ int run(const Target& t, const json& cfg, const Options& o, const std::string& l
             say("\nCompared with " + o.compare + ":");
             say(red(compare_table(older, res)));
         } catch (const std::exception& e) {
-            say_err(std::string("[lamina] --compare: ") + e.what());
+            log_err(std::string("--compare: ") + e.what());
         }
     }
     say("\nReport: " + u8_str(dir / "README.md") + "\nShare it: paste README.md into an issue at " + kShare +
@@ -1604,7 +1604,7 @@ int compare_only(const std::string& older, const std::string& newer) {
         say(compare_table(load_results(older), load_results(newer)));
         return 0;
     } catch (const std::exception& e) {
-        say_err(std::string("[lamina] --compare: ") + e.what());
+        log_err(std::string("--compare: ") + e.what());
         return 2;
     }
 }

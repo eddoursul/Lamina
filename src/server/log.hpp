@@ -8,15 +8,24 @@
 /// The image encoder's lines on stderr (they go to the engine's log with the server's stderr): a prefix of their own,
 /// so they are not taken for the engine's (LaminaEngine::death_note quotes the engine's last line)
 #define LAMINA_VISION_LOG "lamina vision: "
+/// The engine thread's own failure lines on stderr, as the engine's lines begin
+#define LAMINA_ENGINE_LOG "lamina: "
+/// a request's end on the console (lamina bench reads its lines)
+#define LAMINA_DONE_LINE "[lamina] done:"
 
 namespace lamina {
 
-inline constexpr std::string_view kLogPrefix = "[lamina] ";   ///< the server's console lines begin with it
+inline constexpr std::string_view kLogPrefix = "[lamina] ";             ///< the server's console lines begin with it
+inline constexpr std::string_view kWarnPrefix = "[lamina] WARNING: ";   ///< and its warnings
 
 /// one line (or several) on the console, stdout, written whole
 void say(std::string_view text);
 /// the same on stderr
 void say_err(std::string_view text);
+/// say() and say_err() of a line that begins with kLogPrefix; log_warn(): with kWarnPrefix, on stdout
+void log_line(std::string_view text);
+void log_err(std::string_view text);
+void log_warn(std::string_view text);
 /// where say_err writes (the console's stderr, kept when the process's stderr goes to the engine's log)
 void set_err_stream(std::FILE* f);
 

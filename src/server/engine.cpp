@@ -65,7 +65,7 @@ LaminaEngine::LaminaEngine(std::vector<std::string> args, std::string log, bool 
             if (!thread_.joinable()) throw;
             // READY's deadline passed with the engine still running on its thread, which cannot be ended, and this
             // half-made object cannot go while it does: the start fails as the server's does, by ending the process
-            say_err(std::string("[lamina] ") + e.what());
+            log_err(e.what());
             std::fflush(nullptr);
             std::_Exit(1);
         }
@@ -132,10 +132,10 @@ void LaminaEngine::start() {
         try {   // an error the engine throws ends it, not the server
             rc_ = runner_((int) own.size(), ptrs.data());
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "lamina: the engine failed: %s\n", e.what());
+            std::fprintf(stderr, LAMINA_ENGINE_LOG "the engine failed: %s\n", e.what());
             rc_ = 1;
         } catch (...) {
-            std::fprintf(stderr, "lamina: the engine failed\n");
+            std::fprintf(stderr, LAMINA_ENGINE_LOG "the engine failed\n");
             rc_ = 1;
         }
         if (lamina::core::cuda_faulted()) rc_ = lamina::core::kCudaFault;
@@ -171,7 +171,7 @@ void LaminaEngine::start() {
             cache_line(line);
         } else if (proto::has_fields(line, proto::kWarn)) {   // the engine's warning, as its start goes (RAM that is
                                                               // tight)
-            say("[lamina] WARNING: " + std::string(proto::fields_of(line, proto::kWarn)));
+            log_warn(std::string(proto::fields_of(line, proto::kWarn)));
         } else if (proto::is_line(line, proto::kReady)) {
             const std::vector<std::string> f = split_ws(line);
             max_context_ = f.size() > 1 ? std::atoll(f[1].c_str()) : 0;
@@ -205,8 +205,8 @@ void LaminaEngine::start() {
     set_info(std::move(info));
     for (size_t i = 0; i + 1 < args_.size(); ++i)
         if ((args_[i] == "--batch" || args_[i] == "--slots") && std::atoi(args_[i + 1].c_str()) != batch_)
-            say("[lamina] parallel requests: " + args_[i + 1] + " asked, the engine runs " +
-                (batch_ ? std::to_string(batch_) : std::string("one at a time")) + " (its log says why)");
+            log_line("parallel requests: " + args_[i + 1] + " asked, the engine runs " +
+                     (batch_ ? std::to_string(batch_) : std::string("one at a time")) + " (its log says why)");
     ended_ = false;
     if (batch_) start_batch();
 }
@@ -583,8 +583,7 @@ void LaminaEngine::generate(const std::vector<int32_t>& ids, int64_t max_new, co
     std::string head = embeddings.empty()
                            ? "GEN " + std::to_string(max_new) + sampling_keys(sampling)
                            : "GENI " + std::to_string(max_new) + sampling_keys(sampling) + " " + embeddings;
-    if (std::getenv("LAMINA_DEBUG") != nullptr)
-        say("[lamina] to the engine: " + head);   // its sampling, without the ids
+    if (std::getenv("LAMINA_DEBUG") != nullptr) log_line("to the engine: " + head);   // its sampling, without the ids
     std::string line = head + " ";
     for (size_t k = 0; k < ids.size(); ++k) {
         if (k) line += ',';

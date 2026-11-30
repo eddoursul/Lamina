@@ -727,8 +727,8 @@ bool McpServer::start_locked(Cancel* cancel) {
         for (size_t i = 0; i < listed.size() && i < kToolNamesShown; ++i)
             names += (i ? ", " : "") + tool_name(listed[i]);
         if (listed.size() > kToolNamesShown) names += ", ...";
-        say("[lamina] MCP server " + py_repr_str(name) + ": " + std::to_string(listed.size()) + " tool" +
-            (listed.size() != 1 ? "s" : "") + (listed.empty() ? "" : " (" + names + ")"));
+        log_line("MCP server " + py_repr_str(name) + ": " + std::to_string(listed.size()) + " tool" +
+                 (listed.size() != 1 ? "s" : "") + (listed.empty() ? "" : " (" + names + ")"));
         return true;
     } catch (const McpCancelled&) {   // the requester left: not a failed start, the next call starts it again
         {
@@ -747,9 +747,9 @@ bool McpServer::start_locked(Cancel* cancel) {
             listed = !tools.empty();
         }
         t->close();
-        say("[lamina] MCP server " + py_repr_str(name) + " did not start: " + e.what() +
-            (listed ? ". Its tools stay listed; a call to one tries again."
-                    : ". Its tools are left out; the chat works without them."));
+        log_line("MCP server " + py_repr_str(name) + " did not start: " + e.what() +
+                 (listed ? ". Its tools stay listed; a call to one tries again."
+                         : ". Its tools are left out; the chat works without them."));
         return false;
     }
 }
@@ -773,7 +773,7 @@ json McpServer::call(const std::string& tool, const json& arguments, double time
             if (was == "failed" && mono() - last_start_ < kRestartGuardS)
                 throw McpError("the server is not running (" +
                                (why && !why->empty() ? *why : std::string("it stopped")) + ")");
-            say("[lamina] MCP server " + py_repr_str(name) + " had stopped; starting it again");
+            log_line("MCP server " + py_repr_str(name) + " had stopped; starting it again");
             if (!start_locked(cancel)) {
                 std::lock_guard<std::mutex> st(state_mu);
                 throw McpError("the server could not be started again: " + (error ? *error : std::string("None")));

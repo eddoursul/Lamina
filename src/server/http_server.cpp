@@ -312,9 +312,9 @@ public:
         std::vector<std::string> origins = svc.trusted_origins;
         origins.insert(origins.end(), svc.cors_origins.begin(), svc.cors_origins.end());
         if (!origin_allowed(origin, header("Host"), svc.host_names, origins)) {
-            say("[lamina] refused an API request from the web page " + py_repr_value(json(origin)) +
-                " (no API key; add its "
-                "host to \"allowed_hosts\" or its origin to \"cors_origins\" in the config)");
+            log_line("refused an API request from the web page " + py_repr_value(json(origin)) +
+                     " (no API key; add its "
+                     "host to \"allowed_hosts\" or its origin to \"cors_origins\" in the config)");
             reply(403, {{"error",
                          {{"type", "forbidden"},
                           {"message", "web pages of " + origin +
@@ -471,7 +471,7 @@ void stream(std::shared_ptr<Exchange> x, std::function<void(httplib::DataSink&)>
             try {
                 s->body(sink);
             } catch (const std::exception& e) {   // nothing may escape into the HTTP library
-                say(std::string("[lamina] the stream ended with an error: ") + e.what());
+                log_line(std::string("the stream ended with an error: ") + e.what());
             }
             sink.done();
             return true;
@@ -520,7 +520,8 @@ HttpServer::HttpServer(Service& svc) : svc_(svc), http_(std::make_unique<httplib
             std::find(svc_.allowed_hosts.begin(), svc_.allowed_hosts.end(), "*") != svc_.allowed_hosts.end();
         if (truthy(svc_.api_key) || host_allowed(host, svc_.host_names, any))
             return httplib::Server::HandlerResponse::Unhandled;
-        say("[lamina] refused a request for Host " + py_repr_value(json(host)) + " from " + req.remote_addr +
+        log_line(
+            "refused a request for Host " + py_repr_value(json(host)) + " from " + req.remote_addr +
             ": not a name this server answers to (add it to \"allowed_hosts\" in the config or LAMINA_ALLOWED_HOSTS, or "
             "set an API key)");
         res.status = 403;
@@ -554,7 +555,7 @@ HttpServer::HttpServer(Service& svc) : svc_(svc), http_(std::make_unique<httplib
         } catch (const std::exception& e) {
             what = e.what();
         } catch (...) {}
-        say("[lamina] 500: " + what);
+        log_line("500: " + what);
         res.status = 500;
         res.set_content(py_dumps(error_json(what, "server_error"), false), "application/json");
     });
@@ -980,8 +981,8 @@ void post_images(Exchange& x, const json& req) {
         svc.last_request_at = now_s();
     }
     Cancel& cancel = x.watch_client();
-    say("[lamina] image: " + std::to_string(job.width) + "x" + std::to_string(job.height) +
-        ", n=" + std::to_string(job.n) + ", " + std::to_string(job.steps) + " steps, seed " + std::to_string(job.seed));
+    log_line("image: " + std::to_string(job.width) + "x" + std::to_string(job.height) + ", n=" + std::to_string(job.n) +
+             ", " + std::to_string(job.steps) + " steps, seed " + std::to_string(job.seed));
     std::vector<std::string> pictures;
     json figures;
     std::string policy;
@@ -994,7 +995,7 @@ void post_images(Exchange& x, const json& req) {
     figures["gpu_policy"] = policy;
     char buf[64];
     std::snprintf(buf, sizeof buf, "%.1f", figures["seconds"].get<double>());
-    say("[lamina] image done in " + std::string(buf) + " s (" + policy + ")");
+    log_line("image done in " + std::string(buf) + " s (" + policy + ")");
     std::string host = x.header("Host");
     if (host.empty()) host = "127.0.0.1:" + std::to_string(x.server.port());
     const std::string scheme = lower(x.header("X-Forwarded-Proto")) == "https" ? "https" : "http";
@@ -1029,9 +1030,9 @@ void post_settings(Exchange& x) {
         std::string list;
         for (auto it = shared.begin(); it != shared.end(); ++it)
             list += (list.empty() ? "" : ", ") + it.key() + "=" + py_str(it.value());
-        say("[lamina] other apps now use the Chat settings: " + list);
+        log_line("other apps now use the Chat settings: " + list);
     } else {
-        say("[lamina] other apps use their own settings again");
+        log_line("other apps use their own settings again");
     }
     x.reply(200, {{"shared", truthy(shared)}, {"defaults", shared}});
 }
@@ -1150,10 +1151,11 @@ void post_config(Exchange& x) {
         std::string line = now.empty() ? "" : "applied " + joined(now) + " for this session";
         if (!at_start.empty())
             line += (line.empty() ? "changed " : "; ") + joined(at_start) + " for the next start (once saved)";
-        say("[lamina] the Settings view " + line);
+        log_line("the Settings view " + line);
     }
     if (save)
-        say("[lamina] the Settings view saved the session's settings to " + name +
+        log_line(
+            "the Settings view saved the session's settings to " + name +
             (bak.empty() ? " (nothing new for it)" : " (the earlier file: " + u8_str(u8_path(bak).filename()) + ")") +
             (skipped.empty() ? "" : "; " + joined(skipped) + " not: a config without \"args\" holds no engine option"));
     view["changed"] = changed;
@@ -1502,7 +1504,7 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
             std::sort(fresh.begin(), fresh.end());
             std::string list;
             for (const auto& s : fresh) list += (list.empty() ? "" : ", ") + s;
-            say("[lamina] /v1/responses: left out the hosted tools " + list + " (this server cannot run them)");
+            log_line("/v1/responses: left out the hosted tools " + list + " (this server cannot run them)");
         }
         if (const json shared = svc.shared(); jget(req, "max_output_tokens").is_null() && shared.contains("max_tokens"))
             req["max_output_tokens"] = shared["max_tokens"];   // the shared Chat settings
@@ -1828,13 +1830,13 @@ void do_post(Service& svc, HttpServer& server, const httplib::Request& req, http
         else if (path == "/v1/images/generations") post_images(x, body);
         else x.reply(404, error_json("not found"));
     } catch (const EngineNonFinite& e) {   // #879, twice: not the request's fault
-        say(std::string("[lamina] 503: ") + e.what());
+        log_line(std::string("503: ") + e.what());
         x.reply(503, error_for(path, e.what(), "server_error", nullptr));
     } catch (const ToolCallError& e) {   // the model's output, not the request
-        say(std::string("[lamina] 502: ") + e.what());
+        log_line(std::string("502: ") + e.what());
         x.reply(502, error_for(path, e.what(), "server_error", "tool_call_failed"));
     } catch (const std::invalid_argument& e) {   // Python's ValueError
-        say(std::string("[lamina] 400 invalid request: ") + e.what());
+        log_line(std::string("400 invalid request: ") + e.what());
         x.reply(400, path == "/v1/responses" ? responses::error_body(e.what())
                                              : error_json(e.what(), "invalid_request_error"));
     } catch (const ModelBusy& e) {
@@ -1859,7 +1861,7 @@ void do_post(Service& svc, HttpServer& server, const httplib::Request& req, http
     } catch (const json::exception& e) {
         // a body that is JSON but of the wrong shape: a 400 that says so instead of a dropped connection
         if (x.streaming) throw;
-        say(std::string("[lamina] 400 malformed request (") + e.what() + ")");
+        log_line(std::string("400 malformed request (") + e.what() + ")");
         const std::string m = std::string("the request is malformed (") + e.what() + ")";
         x.reply(400, path == "/v1/responses" ? responses::error_body(m) : error_json(m, "invalid_request_error"));
     } catch (const EngineDied& e) {   // before the answer started (not streamed)

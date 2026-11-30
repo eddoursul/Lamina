@@ -15,10 +15,10 @@ namespace lamina {
 std::shared_ptr<KeepAwake> KeepAwake::create(bool enabled) {
     if (!enabled) return nullptr;
 #ifdef _WIN32
-    say("[lamina] prevent_sleep: Windows stays awake while a request is running or queued");
+    log_line("prevent_sleep: Windows stays awake while a request is running or queued");
     return std::shared_ptr<KeepAwake>(new KeepAwake());
 #else
-    say("[lamina] \"prevent_sleep\" is for Windows only: ignored here");
+    log_line("\"prevent_sleep\" is for Windows only: ignored here");
     return nullptr;
 #endif
 }

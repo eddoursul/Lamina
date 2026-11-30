@@ -994,8 +994,8 @@ std::optional<std::string> forced_call(const json& tool_choice, const json& tool
     }
     if (kind == "required" && !names.empty()) return std::string(kCallStart) + "\n<function=";
     if (kind == "named" && names.count(name)) return std::string(kCallStart) + "\n<function=" + name + ">\n";
-    say("[lamina] tool_choice " + head_chars(py_dumps(tool_choice), 200) +
-        " is not supported here (or names no tool of the request): the model decides, as with \"auto\"");
+    log_line("tool_choice " + head_chars(py_dumps(tool_choice), 200) +
+             " is not supported here (or names no tool of the request): the model decides, as with \"auto\"");
     return std::nullopt;
 }
 

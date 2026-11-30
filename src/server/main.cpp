@@ -195,7 +195,7 @@ bool engine_options_ok(const json& cfg, const std::vector<EngineOption>& opts) {
     for (std::string& w : line) argv.push_back(w.data());
     argv.push_back(nullptr);
     if (lamina::program::check_args((int) line.size(), argv.data()) == 0) return true;
-    say_err("[lamina] the engine of this model does not take an option of the command line (above)");
+    log_err("the engine of this model does not take an option of the command line (above)");
     return false;
 }
 
@@ -204,7 +204,7 @@ void say_main_gpu(const json& cfg, const std::vector<GpuInfo>& gpus) {
     const std::vector<int> on = engine_gpus(cfg, gpus);
     for (const GpuInfo& g : gpus)
         if (!on.empty() && g.index == on.front())
-            say("[lamina] it runs on GPU " + std::to_string(g.index) + ", " + g.name + " (--gpu names another)");
+            log_line("it runs on GPU " + std::to_string(g.index) + ", " + g.name + " (--gpu names another)");
 }
 
 /// a model the file or the command line names for a config with its own engine options: in place of their --native,
@@ -306,9 +306,9 @@ void settle_vision_gpu(json& cfg, std::vector<GpuInfo>& gpus, const std::string&
         if (g.index == pick) {
             cfg["vision"]["cuda_device"] = g.uuid;
             if (tell)
-                say("[lamina] the image encoder on GPU " + std::to_string(g.index) + ", " + g.name +
-                    (lend ? ", the engine's main one, which lends it VRAM for a picture" : "") +
-                    " (--vision-cuda-device names another)");
+                log_line("the image encoder on GPU " + std::to_string(g.index) + ", " + g.name +
+                         (lend ? ", the engine's main one, which lends it VRAM for a picture" : "") +
+                         " (--vision-cuda-device names another)");
         }
 }
 
@@ -650,17 +650,17 @@ int run(int argc, char** argv) {
     try {
         if (!cl.config.empty()) file_cfg = read_config(cl.config);
     } catch (const ConfigError& e) {
-        say_err(std::string("[lamina] ") + e.what());
+        log_err(e.what());
         return 1;
     }
     if (file_cfg.contains("replicas")) {   // refused, not run as one engine on every card of its "gpu"
-        say_err(std::string("[lamina] config \"replicas\": ") + kOneEngine +
+        log_err(std::string("config \"replicas\": ") + kOneEngine +
                 "; remove the key, and for engines on other "
                 "cards start a server for each, with its own \"gpu\" and \"port\"");
         return 1;
     }
     for (const std::string& k : unknown_keys(file_cfg))
-        say("[lamina] the config's \"" + k + "\" is no key lamina reads (lamina serve --help lists them): ignored");
+        log_line("the config's \"" + k + "\" is no key lamina reads (lamina serve --help lists them): ignored");
     // the settings: the preset's (with -m, or a config's "model" when it has no "args"), the file's over them, the
     // command line's over both
     json given = file_cfg;
@@ -681,7 +681,7 @@ int run(int argc, char** argv) {
                         ": a model at a URL is checked (lamina check -m URL), not run here: download its "
                         "files, then name the first one's path");
         gpus = nvidia_gpus();
-        say_err("[lamina] reading the GGUF files' headers at " + url);
+        log_err("reading the GGUF files' headers at " + url);
         try {
             remote = std::make_unique<RemoteModels>(read_remote_models(url));
         } catch (const std::exception& e) {
@@ -750,7 +750,7 @@ int run(int argc, char** argv) {
         if (!from_preset && !model.empty()) use_model(cfg, model);
     } catch (const ConfigError& e) {
         if (cl.check) return check_report(nullptr, gpus, e.what()) ? 0 : 1;
-        say_err(std::string("[lamina] ") + e.what());
+        log_err(e.what());
         return 1;
     }
     split_joined_args(cfg);
@@ -785,7 +785,7 @@ int run(int argc, char** argv) {
             if (arch.empty()) arch = read_model(model_file(cfg)).arch;
             out = modern_config(cfg, arch == "qwen4exp");
         } catch (const std::exception& e) {
-            say_err(std::string("[lamina] ") + e.what());
+            log_err(e.what());
             return 1;
         }
         try {
@@ -793,13 +793,13 @@ int run(int argc, char** argv) {
             json probe = cfg;   // the draft layer, or the drafter, as a start would find it
             if (const std::string w = resolve_draft_layer(probe, arch); !w.empty()) say(w);
             if (const std::string w = resolve_drafter(probe, arch); !w.empty()) say(w);
-            say("[lamina] wrote " + cl.write_config +
-                (kept.empty()
-                     ? ""
-                     : " (kept from the earlier file, now " + cl.write_config + ".bak: " + join(kept, ", ") + ")") +
-                "; start it with  lamina serve --config " + cl.write_config);
+            log_line("wrote " + cl.write_config +
+                     (kept.empty() ? ""
+                                   : " (kept from the earlier file, now " + cl.write_config +
+                                         ".bak: " + join(kept, ", ") + ")") +
+                     "; start it with  lamina serve --config " + cl.write_config);
         } catch (const std::exception& e) {
-            say_err(std::string("[lamina] ") + e.what());
+            log_err(e.what());
             return 1;
         }
         return 0;
@@ -818,7 +818,7 @@ int run(int argc, char** argv) {
         bench_cfg = cfg;
         const int64_t listed = jget(cfg, "port").is_number_integer() ? cfg["port"].get<int64_t>() : kDefaultPort;
         if (listed > 0 && bench::lamina_answers("http://127.0.0.1:" + std::to_string(listed))) {
-            say_err("[lamina] a Lamina server answers on port " + std::to_string(listed) +
+            log_err("a Lamina server answers on port " + std::to_string(listed) +
                     ": the benchmark needs the GPUs "
                     "to itself. Stop that server, or measure it as it runs:  lamina bench --url http://127.0.0.1:" +
                     std::to_string(listed));
@@ -896,19 +896,19 @@ int run(int argc, char** argv) {
             key_given = true;
         }
     if (key_given && key_value.is_string() && strip(key_value.get<std::string>()).empty()) {
-        say_err("[lamina] an API key was given but it is empty: set a key, or leave it out");
+        log_err("an API key was given but it is empty: set a key, or leave it out");
         return 2;
     }
     json api_key;
     try {
         api_key = api_key_of(key_value);
     } catch (const std::invalid_argument& e) {
-        say_err(std::string("[lamina] ") + e.what() + ": set a key, or leave it out");
+        log_err(std::string(e.what()) + ": set a key, or leave it out");
         return 2;
     }
     const bool loopback = host == "127.0.0.1" || host == "localhost" || host == "::1";
     if (!loopback && !truthy(api_key)) {
-        say_err("[lamina] a non-loopback bind requires an inference API key");
+        log_err("a non-loopback bind requires an inference API key");
         return 2;
     }
     if (port != 0) {   // before the minutes of loading: is the port free?
@@ -921,7 +921,7 @@ int run(int argc, char** argv) {
     try {
         tok = Tokenizer::from_gguf(gguf);
     } catch (const std::exception& e) {
-        say_err(std::string("[lamina] the model's tokenizer could not be read from ") + gguf + ": " + e.what());
+        log_err(std::string("the model's tokenizer could not be read from ") + gguf + ": " + e.what());
         return 1;
     }
     if (!mock) {   // Flash-Next's draft layer and Inkling 2's drafter,
@@ -933,7 +933,7 @@ int run(int argc, char** argv) {
     try {
         hub = hub_from_config(cfg, jstr(cfg, "mcp_config"));   // before the minutes of loading: a bad entry stops here
     } catch (const std::invalid_argument& e) {
-        say_err(std::string("[lamina] ") + e.what());
+        log_err(e.what());
         return 1;
     }
     const bool offline = jget(cfg, "offline") == true;
@@ -968,12 +968,11 @@ int run(int argc, char** argv) {
             monitor_gpus = engine_gpus(cfg);          // in the config's "env", before the
                                                       // engine and the image encoder start
             sampling_defaults = sampling_defaults_from_config(cfg);
-            if (!sampling_defaults.empty())
-                say("[lamina] sampling defaults from the config: " + items(sampling_defaults));
+            if (!sampling_defaults.empty()) log_line("sampling defaults from the config: " + items(sampling_defaults));
             std::vector<std::string> args = engine_args(cfg);
             if (const std::vector<std::string> old = deprecated_options(file_cfg, args); !old.empty()) {
-                say("[lamina] deprecated options, still taken (lamina write-config FILE writes a config with what "
-                    "takes their place; a --gpu card is an item of its \"gpu\"):");
+                log_line("deprecated options, still taken (lamina write-config FILE writes a config with what "
+                         "takes their place; a --gpu card is an item of its \"gpu\"):");
                 for (const std::string& o : old) say("         " + o);
             }
             lazy = jget(cfg, "lazy_load") == true;
@@ -989,9 +988,9 @@ int run(int argc, char** argv) {
                 // CPU's borrows none: said where its card was settled)
                 if (truthy(jget(vcfg, "lend")) && !truthy(jget(vcfg, "gpu"))) vcfg["lend"] = false;
                 if (truthy(jget(vcfg, "lend")) && !lend_no.empty()) {
-                    say("[lamina] the vision section's \"lend\" is left out (" + lend_no +
-                        "): the image encoder keeps "
-                        "its VRAM");
+                    log_line("the vision section's \"lend\" is left out (" + lend_no +
+                             "): the image encoder keeps "
+                             "its VRAM");
                     vcfg["lend"] = false;
                 }
                 vision_lends = truthy(jget(vcfg, "lend"));
@@ -1027,10 +1026,10 @@ int run(int argc, char** argv) {
                                                   jget(cfg, "script_cycle") == true);
         }
     } catch (const ConfigError& e) {
-        say_err(std::string("[lamina] config ") + e.what());
+        log_err(std::string("config ") + e.what());
         return 1;
     } catch (const std::exception& e) {
-        say_err(std::string("[lamina] ") + e.what());
+        log_err(e.what());
         return 1;
     }
     if (const std::string file = jstr(cfg, "chat_template_file"); !file.empty()) {   // in place of the GGUF's
@@ -1038,11 +1037,11 @@ int run(int argc, char** argv) {
         if (!path.is_absolute()) path = cfg_dir / path;
         std::ifstream f(path, std::ios::binary);
         if (!f) {
-            say_err("[lamina] config \"chat_template_file\": cannot read " + u8_str(path));
+            log_err("config \"chat_template_file\": cannot read " + u8_str(path));
             return 1;
         }
         tok->set_chat_template(std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()));
-        say("[lamina] chat template: " + u8_str(path));
+        log_line("chat template: " + u8_str(path));
     }
     auto tpl = std::make_shared<ChatTemplate>(tok->chat_template, tok->hy4, tok->blocks);
     const bool fit = jget(cfg, "fit_max_tokens") != false;
@@ -1083,11 +1082,11 @@ int run(int argc, char** argv) {
             svc.images = std::make_shared<images::ImageGen>(icfg, jstr(cfg, "log"));
             const std::vector<std::string> gone = svc.images->missing();
             if (!gone.empty())
-                say("[lamina] image generation: missing " + join(gone, ", ") +
-                    " - requests fail until the images section names files that are there");
-            say("[lamina] image generation: " + py_str(svc.images->model) + " " + jstr(icfg, "quant") + " on " +
-                (jstr(icfg, "backend").empty() ? "?" : jstr(icfg, "backend")) +
-                " (POST /v1/images/generations; GPU policy " + svc.images->policy + ")");
+                log_line("image generation: missing " + join(gone, ", ") +
+                         " - requests fail until the images section names files that are there");
+            log_line("image generation: " + py_str(svc.images->model) + " " + jstr(icfg, "quant") + " on " +
+                     (jstr(icfg, "backend").empty() ? "?" : jstr(icfg, "backend")) +
+                     " (POST /v1/images/generations; GPU policy " + svc.images->policy + ")");
         }
         const json& ps = jget(cfg, "prevent_sleep");
         if (!ps.is_null() && !ps.is_boolean())
@@ -1097,20 +1096,20 @@ int run(int argc, char** argv) {
             svc.config_effort =
                 jstr(clean_shared_defaults({{"reasoning_effort", cfg["reasoning_effort"]}}), "reasoning_effort");
             if (!svc.config_effort.empty())
-                say("[lamina] thinking level: " + svc.config_effort +
-                    " (reasoning_effort in the config; a request, or the Chat "
-                    "settings shared with other apps, can set its own)");
+                log_line("thinking level: " + svc.config_effort +
+                         " (reasoning_effort in the config; a request, or the Chat "
+                         "settings shared with other apps, can set its own)");
         }
         svc.codex_thread_titles = jget(cfg, "codex_thread_titles") == true;         // #923: opt-in
         svc.codex_compaction_cache = jget(cfg, "codex_compaction_cache") == true;   // #924: opt-in
         svc.set_aliases(jget(cfg, "aliases"));                                      // #297: other names
                                                                                     // the model answers to
-        if (!svc.aliases_now().empty()) say("[lamina] model aliases: " + join(svc.aliases_now(), ", "));
+        if (!svc.aliases_now().empty()) log_line("model aliases: " + join(svc.aliases_now(), ", "));
         svc.set_lora_models(jget(cfg, "lora_models"));   // names that pick LoRA adapters
         if (const json lm = svc.lora_models_now(); !lm.empty()) {
             std::vector<std::string> names;
             for (auto it = lm.begin(); it != lm.end(); ++it) names.push_back(it.key());
-            say("[lamina] LoRA model names: " + join(names, ", "));
+            log_line("LoRA model names: " + join(names, ", "));
         }
         svc.api_key = api_key;
         if (!truthy(svc.api_key) && cfg.contains("api_key"))   // #569: written, but empty: a warning, not a stop
@@ -1127,15 +1126,15 @@ int run(int argc, char** argv) {
                     : "[lamina] also answers to the host names " + join(svc.allowed_hosts, ", ") + " (allowed_hosts)");
         svc.api_monitor = jget(cfg, "api_monitor") == true;
         if (svc.api_monitor)
-            say(std::string("[lamina] API request monitor on (/api-monitor): the last ") +
-                std::to_string(kApiMonitorKeep) + " requests' prompts and answers are kept in memory" +
-                (truthy(svc.api_key) ? "" : "; anyone who can reach this server can read them (no API key)"));
+            log_line(std::string("API request monitor on (/api-monitor): the last ") + std::to_string(kApiMonitorKeep) +
+                     " requests' prompts and answers are kept in memory" +
+                     (truthy(svc.api_key) ? "" : "; anyone who can reach this server can read them (no API key)"));
         if (!svc.cors_origins.empty())
-            say("[lamina] CORS on /v1/* for " + join(svc.cors_origins, ", ") +
-                (truthy(svc.api_key) ||
-                         std::find(svc.cors_origins.begin(), svc.cors_origins.end(), "*") == svc.cors_origins.end()
-                     ? ""
-                     : " - WARNING: any web page may use the model (no API key)"));
+            log_line("CORS on /v1/* for " + join(svc.cors_origins, ", ") +
+                     (truthy(svc.api_key) ||
+                              std::find(svc.cors_origins.begin(), svc.cors_origins.end(), "*") == svc.cors_origins.end()
+                          ? ""
+                          : " - WARNING: any web page may use the model (no API key)"));
         svc.idle_unload_s = jget(cfg, "idle_unload_s").is_number() ? cfg["idle_unload_s"].get<double>() : 0.0;
         svc.min_free_vram_mib =
             jget(cfg, "min_free_vram_mib").is_number() ? cfg["min_free_vram_mib"].get<int64_t>() : 0;
@@ -1144,8 +1143,8 @@ int run(int argc, char** argv) {
         if (truthy(blt)) {
             if (blt.is_number()) svc.before_load_timeout_s = blt.get<double>();
             else
-                say("[lamina] \"before_load_timeout_s\" in the config is not a number; using " +
-                    py_g(svc.before_load_timeout_s) + " s");
+                log_line("\"before_load_timeout_s\" in the config is not a number; using " +
+                         py_g(svc.before_load_timeout_s) + " s");
         }
         svc.before_load_ignore_failure = jget(cfg, "before_load_ignore_failure") == true;
         svc.before_load_strict = jget(cfg, "before_load_strict") == true;
@@ -1174,8 +1173,8 @@ int run(int argc, char** argv) {
             svc.set_reasoning_budget_tokens(cfg["reasoning_budget_tokens"]);
             const auto budget = svc.reasoning_budget(json::object());
             if (budget && *budget)
-                say("[lamina] thinking budget: " + std::to_string(*budget) +
-                    " tokens (reasoning_budget_tokens; a request can set its own)");
+                log_line("thinking budget: " + std::to_string(*budget) +
+                         " tokens (reasoning_budget_tokens; a request can set its own)");
         }
         json loop = cfg.contains("reasoning_loop_recovery") ? cfg["reasoning_loop_recovery"] : json(false);   // #728
         if (loop == true) loop = "recover";
@@ -1187,10 +1186,10 @@ int run(int argc, char** argv) {
         svc.gpu_indices = monitor_gpus ? *monitor_gpus : engine_gpus(cfg);
         svc.gpu_index = svc.gpu_indices.empty() ? 0 : svc.gpu_indices[0];
     } catch (const ConfigError& e) {
-        say_err(std::string("[lamina] config ") + e.what());
+        log_err(std::string("config ") + e.what());
         return 1;
     } catch (const std::invalid_argument& e) {
-        say_err(std::string("[lamina] config ") + e.what());
+        log_err(std::string("config ") + e.what());
         return 1;
     }
     // #564: the Settings view's settings: this session's (the merged config), the preset's under the file's, the keys
@@ -1221,7 +1220,7 @@ int run(int argc, char** argv) {
             json saved;
             if (f && py_loads(std::string(std::istreambuf_iterator<char>(f), {}), saved)) {
                 const json shared = svc.set_shared(saved, false);
-                if (!shared.empty()) say("[lamina] other apps use the Chat settings: " + items(shared));
+                if (!shared.empty()) log_line("other apps use the Chat settings: " + items(shared));
             }
         } catch (const std::exception&) {
             svc.set_shared(json::object(), false);
@@ -1229,8 +1228,8 @@ int run(int argc, char** argv) {
     }
     if (hub != nullptr) {
         svc.mcp = hub;
-        say("[lamina] starting " + std::to_string(hub->servers.size()) + " MCP server" +
-            (hub->servers.size() != 1 ? "s" : "") + " for the web app's chat: " + server_names(*hub));
+        log_line("starting " + std::to_string(hub->servers.size()) + " MCP server" +
+                 (hub->servers.size() != 1 ? "s" : "") + " for the web app's chat: " + server_names(*hub));
         hub->start();
     }
     // the HTTP side
@@ -1255,7 +1254,7 @@ int run(int argc, char** argv) {
         try {
             engine->close();
         } catch (const EngineStuck& e) {
-            say_err(std::string("[lamina] ") + e.what());
+            log_err(e.what());
             std::_Exit(1);
         }
         vision.reset();   // its directory goes with it (#914)
@@ -1314,7 +1313,7 @@ int run(int argc, char** argv) {
                        {"pid", self_pid()},     {"schema_version", 1}};   // sorted keys, as json.dumps(sort_keys=True)
         std::FILE* f = std::fopen(ready_path.c_str(), "wx");
         if (f == nullptr || std::fputs((py_dumps(record, false) + "\n").c_str(), f) < 0 || std::fclose(f) != 0) {
-            say_err("[lamina] could not write ready file (OSError)");
+            log_err("could not write ready file (OSError)");
             stop_all();
             return kExitReadyFile;
         }
@@ -1332,19 +1331,19 @@ int run(int argc, char** argv) {
     if (shutdown_timeout) {
         int64_t pending = svc.begin_drain();
         if (pending)
-            say("[lamina] draining " + std::to_string(pending) + " inference call(s) for up to " +
-                py_g(*shutdown_timeout) + " s ...");
+            log_line("draining " + std::to_string(pending) + " inference call(s) for up to " + py_g(*shutdown_timeout) +
+                     " s ...");
         pending = svc.wait_for_drain(*shutdown_timeout);
         if (pending) {
             const int64_t cancelled = svc.cancel_owned_requests();
-            say("[lamina] drain deadline expired; cancelling " + std::to_string(cancelled) + " owned request(s) ...");
+            log_line("drain deadline expired; cancelling " + std::to_string(cancelled) + " owned request(s) ...");
             svc.wait_for_drain(kCancelledDrainS);
             drained = false;
         }
     } else {   // no time given to finish: the running and the queued requests stop now (a console close allows 4.5 s)
         svc.begin_drain();
         if (const int64_t n = svc.cancel_owned_requests())
-            say("[lamina] stopping " + std::to_string(n) + " request(s) ...");
+            log_line("stopping " + std::to_string(n) + " request(s) ...");
         svc.wait_for_drain(kCancelledDrainS);
     }
     stop_all();
@@ -1359,7 +1358,7 @@ int run(int argc, char** argv) {
         }
     }
     g_finished = true;
-    say("[lamina] stopped");
+    log_line("stopped");
     if (bench_rc != 0) return bench_rc;
     return drained ? 0 : kExitNotDrained;
 }
@@ -1374,7 +1373,7 @@ int main(int argc, char** argv) {
     try {
         return run(argc, argv);
     } catch (const std::exception& e) {
-        say_err(std::string("[lamina] ") + e.what());
+        log_err(e.what());
         return 1;
     }
 }

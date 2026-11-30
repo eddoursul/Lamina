@@ -465,9 +465,9 @@ std::vector<int> LaminaEngine::reap_orphan_slots() {
     if (!freed.empty()) {
         std::string list;
         for (const int b : freed) list += (list.empty() ? "" : ", ") + std::to_string(b);
-        say("[lamina] parallel: slot(s) " + list +
-            " were marked busy with no request using them (issue #1603); freed, the "
-            "waiting request goes on");
+        log_line("parallel: slot(s) " + list +
+                 " were marked busy with no request using them (issue #1603); freed, the "
+                 "waiting request goes on");
         slot_cv_.notify_all();
     }
     return freed;
@@ -718,9 +718,9 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                                         ending += (ending.empty() ? "" : ", ") + std::to_string(b);
                                     char buf[64];
                                     std::snprintf(buf, sizeof buf, "%.0f", mono() - admit_since);
-                                    say(std::string("[lamina] parallel: a request has waited ") + buf +
-                                        " s for a free slot (busy: [" + busy + "], in use: [" + claims +
-                                        "], ending: [" + ending + "]) (issue #1603)");
+                                    log_line(std::string("parallel: a request has waited ") + buf +
+                                             " s for a free slot (busy: [" + busy + "], in use: [" + claims +
+                                             "], ending: [" + ending + "]) (issue #1603)");
                                 }
                                 reap_orphan_slots();
                             }
@@ -779,9 +779,9 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                     // read, so the slot is parked and another one tried - never a 400 for the conversation
                     if (!(ctl_erred_ && starts_with(e.what(), "BGEN:") && left >= 1 && !cancel.is_set())) throw;
                     ++refused;
-                    say("[lamina] parallel: the engine refused slot " + std::to_string(*slot) + " (" + e.what() +
-                        "); trying another slot (" + std::to_string(refused) + "/" + std::to_string(kBgenRefusalsMax) +
-                        ") (issue #1994)");
+                    log_line("parallel: the engine refused slot " + std::to_string(*slot) + " (" + e.what() +
+                             "); trying another slot (" + std::to_string(refused) + "/" +
+                             std::to_string(kBgenRefusalsMax) + ") (issue #1994)");
                     if (refused > kBgenRefusalsMax)
                         throw GpuBusy("the engine's batch slots are not free right now; try again in a moment",
                                       kSlotsBusyRetryS);

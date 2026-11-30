@@ -85,7 +85,7 @@ json Service::note_unreadable_tool_images(json& messages, Cancel* cancel) {
                 }
             }
             if (!why.empty()) {
-                say("[lamina] a picture a tool returned was left out of the prompt: " + why);
+                log_line("a picture a tool returned was left out of the prompt: " + why);
                 item = {{"type", "text"}, {"text", "[image omitted: " + why + "]"}};
             }
         }
@@ -130,7 +130,7 @@ std::vector<std::shared_ptr<VideoJob>> Service::plan_videos(json& messages, Canc
                 }
             }
             if (jstr(m, "role") != "tool") throw RequestError(why);
-            say("[lamina] a video a tool returned was left out of the prompt: " + why);
+            log_line("a video a tool returned was left out of the prompt: " + why);
             item = {{"type", "text"}, {"text", "[video omitted: " + why + "]"}};
         }
     }
@@ -289,10 +289,10 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
                                " here), or add \"fit_max_tokens\": "
                                "true to the config to shorten it to the room left (#545)");
         }
-        say("[lamina] max_tokens " + std::to_string(max_new) + " shortened to " +
-            std::to_string(std::max<int64_t>(1, room)) + ": the prompt (" + std::to_string(ids.size()) +
-            " tokens) leaves that much of the context (" + std::to_string(ctx) +
-            "); \"fit_max_tokens\": false answers 400 instead");
+        log_line("max_tokens " + std::to_string(max_new) + " shortened to " +
+                 std::to_string(std::max<int64_t>(1, room)) + ": the prompt (" + std::to_string(ids.size()) +
+                 " tokens) leaves that much of the context (" + std::to_string(ctx) +
+                 "); \"fit_max_tokens\": false answers 400 instead");
         max_new = std::max<int64_t>(1, room);   // a shorter completion beats a 400 (the default)
     }
     if (!encoded.empty()) {
@@ -340,7 +340,7 @@ json Service::resolve_prefix(const json& spec, const json& messages, const json&
             throw RequestError("lamina_prefix." + it.key() + ": a whole number (" + std::to_string(lo) + " or more)");
     }
     if (has_images) {
-        say("[lamina] lamina_prefix ignored: the request has images");
+        log_line("lamina_prefix ignored: the request has images");
         return json::object();
     }
     std::string what;
@@ -377,8 +377,8 @@ json Service::resolve_prefix(const json& spec, const json& messages, const json&
     } else if (spec.contains("messages")) {
         const int64_t k = spec["messages"].get<int64_t>();
         if (k >= (int64_t) messages.size()) {
-            say("[lamina] lamina_prefix.messages=" + std::to_string(k) + " ignored: the request has " +
-                std::to_string(messages.size()) + " message(s) and the prefix must leave at least the last one");
+            log_line("lamina_prefix.messages=" + std::to_string(k) + " ignored: the request has " +
+                     std::to_string(messages.size()) + " message(s) and the prefix must leave at least the last one");
             return json::object();
         }
         n = lcp(head_ids(json(std::vector<json>(messages.begin(), messages.begin() + k))), ids);
@@ -387,8 +387,8 @@ json Service::resolve_prefix(const json& spec, const json& messages, const json&
         const json text =
             i >= 0 && i < (int64_t) messages.size() ? jget(messages[(size_t) i], "content") : json(nullptr);
         if (!text.is_string() || chars > (int64_t) utf8_len(text.get_ref<const std::string&>())) {
-            say("[lamina] lamina_prefix ignored: message " + std::to_string(i) + " has no text of " +
-                std::to_string(chars) + " characters");
+            log_line("lamina_prefix ignored: message " + std::to_string(i) + " has no text of " +
+                     std::to_string(chars) + " characters");
             return json::object();
         }
         json cut(std::vector<json>(messages.begin(), messages.begin() + i));
@@ -405,8 +405,8 @@ json Service::resolve_prefix(const json& spec, const json& messages, const json&
         n = lcp(head_ids(cut), ids);
     }
     if (n < 1 || n >= (int64_t) ids.size() - 1) {
-        say("[lamina] lamina_prefix " + what + " ignored: it leaves no usable prefix of the " +
-            std::to_string(ids.size()) + "-token prompt (common start " + std::to_string(n) + ")");
+        log_line("lamina_prefix " + what + " ignored: it leaves no usable prefix of the " + std::to_string(ids.size()) +
+                 "-token prompt (common start " + std::to_string(n) + ")");
         return json::object();
     }
     return {{"tokens", n}};
@@ -526,16 +526,16 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
         // early enough to leave the answer its quarter of the cap
         budget = max_new - answer_reserve(max_new);
         if (max_new <= kAnswerRoomSayMax)
-            say("[lamina] thinking limited to " + std::to_string(*budget) + " of max_tokens " +
-                std::to_string(max_new) +
-                " so the answer has room (\"answer_room\": false in the config turns this off)");
+            log_line("thinking limited to " + std::to_string(*budget) + " of max_tokens " + std::to_string(max_new) +
+                     " so the answer has room (\"answer_room\": false in the config turns this off)");
     }
     if (budget && max_new > 0) {
         // #984: a budget at or near max_tokens never fires before the reply is cut off while still thinking
         const int64_t reserve = answer_reserve(max_new);
         if (*budget > max_new - reserve) {
-            say("[lamina] thinking capped at " + std::to_string(max_new - reserve) + " of max_tokens " +
-                std::to_string(max_new) + " to leave room for the answer (budget " + std::to_string(*budget) + ")");
+            log_line("thinking capped at " + std::to_string(max_new - reserve) + " of max_tokens " +
+                     std::to_string(max_new) + " to leave room for the answer (budget " + std::to_string(*budget) +
+                     ")");
             budget = std::max<int64_t>(1, max_new - reserve);
         }
     }
@@ -731,15 +731,16 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 }
             }
             char buf[256];
-            std::snprintf(buf, sizeof buf, "[lamina] done: %lld tokens in %.0f s (%.1f tok/s) (%s, cancel=%s)",
+            std::snprintf(buf, sizeof buf, LAMINA_DONE_LINE " %lld tokens in %.0f s (%.1f tok/s) (%s, cancel=%s)",
                           (long long) n, el, r, finish.c_str(), cancel.is_set() ? "True" : "False");
             say(std::string(buf) + hit_msg);
             if (finish == "length" &&
                 (parser.state() == ParseState::kReasoning || parser.state() == ParseState::kRcall))
-                say("[lamina] the reply reached max tokens while still thinking, so it has no answer: a thinking budget "
+                log_line(
+                    "the reply reached max tokens while still thinking, so it has no answer: a thinking budget "
                     "(reasoning_budget_tokens, in the request or in the config for every request) leaves room to answer");
             if (std::getenv("LAMINA_DEBUG") != nullptr && !raw_ids.empty())
-                say("[lamina] raw: " + py_repr_value(json(tok.decode(raw_ids))));
+                log_line("raw: " + py_repr_value(json(tok.decode(raw_ids))));
         }
         st["busy"] = false;
         st.erase("tail");   // #212: the answer's end is not kept once it is done
@@ -984,7 +985,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 throw;
             } catch (const EngineError& e) {   // the engine's ERR line
                 finish = "error";
-                say(std::string("[lamina] the engine reported an error: ") + e.what());
+                log_line(std::string("the engine reported an error: ") + e.what());
                 after_pass();
                 throw;
             }
@@ -995,19 +996,20 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 if (n == 0 && !nf_retried) {
                     nf_retried = true;
                     segments.resize(segments_before);   // the retry's DONE, not this one's, says what was reused
-                    say("[lamina] the engine's logits became non-finite before the first token (#879); it dropped its "
-                        "cached state: sending the request again once");
+                    log_line("the engine's logits became non-finite before the first token (#879); it dropped its "
+                             "cached state: sending the request again once");
                     continue;
                 }
                 if (n == 0) {
                     finish = "error";
-                    say("[lamina] the engine's logits became non-finite again on the retry (#879): the request ends "
-                        "with an error");
+                    log_line("the engine's logits became non-finite again on the retry (#879): the request ends "
+                             "with an error");
                     throw EngineNonFinite(
                         "the model's output became non-finite (NaN) twice in a row (#879); the engine "
                         "has dropped its cached state - send the request again");
                 }
-                say("[lamina] the engine's logits became non-finite after " + std::to_string(n) +
+                log_line(
+                    "the engine's logits became non-finite after " + std::to_string(n) +
                     " tokens (#879): the "
                     "reply ends here as \"length\"; the engine dropped its cached state, so the next request reads its "
                     "prompt from the start");
@@ -1049,8 +1051,8 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 const std::vector<int32_t> extra = tok.encode(tok.decode({*named_marker}), false);
                 if (max_new - n - (int64_t) extra.size() < 1) break;   // no room left: "length"
                 ++marker_names;
-                say("[lamina] the reply named " + tok.decode({*named_marker}) +
-                    " in its text: continuing past it (literal_markers)");
+                log_line("the reply named " + tok.decode({*named_marker}) +
+                         " in its text: continuing past it (literal_markers)");
                 join_tokens(extra);
                 if (stops && stops->hit) {
                     finish = "stop";
@@ -1067,8 +1069,8 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 close_retried = true;
                 const std::vector<int32_t> extra = tok.encode(to_model(kReasoningClose), true);
                 if (max_new - n - (int64_t) extra.size() >= 1) {
-                    say("[lamina] the reply ended inside its thinking with no answer: closing the thinking once and "
-                        "continuing (reasoning_close_retry)");
+                    log_line("the reply ended inside its thinking with no answer: closing the thinking once and "
+                             "continuing (reasoning_close_retry)");
                     for (const int32_t t : extra) {
                         ++n;
                         raw_ids.push_back(t);
@@ -1115,8 +1117,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             const std::vector<int32_t> extra = tok.encode(to_model(text), true);
             if (max_new - n - (int64_t) extra.size() < 1) break;   // no room left to answer: "length"
             if (wrap)
-                say("[lamina] thinking budget reached (" + std::to_string(thought) +
-                    " tokens): wrapping up the thinking");
+                log_line("thinking budget reached (" + std::to_string(thought) + " tokens): wrapping up the thinking");
             for (const int32_t t : extra) {
                 ++n;
                 raw_ids.push_back(t);
@@ -1152,10 +1153,10 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                           repeat_coverage, (long long) n);
             say(buf);
         } else if (repeated) {
-            say("[lamina] the reply repeated one token (" + py_repr_value(json(tok.decode({run_tok}))) + ") " +
-                std::to_string(run_len) +
-                " times in a row: ended as \"length\" (repeat_stop_tokens in the config; 0 turns this off). If a "
-                "new request with a short prompt does the same, restart the server and report it (#606)");
+            log_line("the reply repeated one token (" + py_repr_value(json(tok.decode({run_tok}))) + ") " +
+                     std::to_string(run_len) +
+                     " times in a row: ended as \"length\" (repeat_stop_tokens in the config; 0 turns this off). If a "
+                     "new request with a short prompt does the same, restart the server and report it (#606)");
         }
     } catch (...) {
         if (finish == "length") finish = "error";
@@ -1175,8 +1176,8 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             std::lock_guard<std::mutex> lk(status_mu);
             totals.tool_calls_from_reasoning = totals.tool_calls_from_reasoning.value_or(0) + parser.rescued;
         }
-        say("[lamina] tool calls inside the thinking: " + std::to_string(parser.rescued) + " read as calls, " +
-            std::to_string(parser.refused) + " kept as reasoning (quoted, or the turn did not end on a stop)");
+        log_line("tool calls inside the thinking: " + std::to_string(parser.rescued) + " read as calls, " +
+                 std::to_string(parser.refused) + " kept as reasoning (quoted, or the turn did not end on a stop)");
     }
     if (stops && !stops->hit && !stops->held().empty()) {
         const Event ev{EventKind::kContent, stops->flush(), nullptr};   // the held tail was not a stop string after all

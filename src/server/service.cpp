@@ -254,7 +254,7 @@ json sampling_defaults_from_config(const json& cfg) {
             if (!number || v != std::floor(v) || v <= 0) bad("expected a positive integer");
             out[key] = (int64_t) v;
         } else {
-            say("[lamina] " + shown + ": unknown key, ignored");
+            log_line(shown + ": unknown key, ignored");
         }
     }
     return out;
@@ -833,7 +833,7 @@ std::optional<int64_t> Service::free_vram_mib() {
 
 std::string Service::say_died(const std::exception& e) {
     if (const std::string why = engine->given_up(); !why.empty()) {   // (no new engine: its words say so)
-        say("[lamina] " + why);
+        log_line(why);
         return "[lamina] " + why;
     }
     const std::string note = engine->death_note();
@@ -857,7 +857,7 @@ void Service::ensure_loaded() {
             for (const auto& x : before_load)
                 cmd += (cmd.empty() ? "" : " ") + (x.is_string() ? x.get<std::string>() : py_dumps(x));
         }
-        say("[lamina] before loading: " + cmd);
+        log_line("before loading: " + cmd);
         std::string why;
         const int64_t rc = run_command(before_load, before_load_timeout_s, why);
         if (why.empty() && rc != 0) why = "it exited with code " + std::to_string(rc);
@@ -865,9 +865,9 @@ void Service::ensure_loaded() {
             // a failing hook may mean the GPU was not given back; the free VRAM decides (min_free_vram_mib below),
             // "strict" always refuses, "ignore" always loads
             if (before_load_strict && !before_load_ignore_failure) {
-                say("[lamina] the before_load command failed (" + why +
-                    "); the model stays unloaded and this request "
-                    "is answered 503 - try again (before_load_strict)");
+                log_line("the before_load command failed (" + why +
+                         "); the model stays unloaded and this request "
+                         "is answered 503 - try again (before_load_strict)");
                 throw GpuBusy("the before_load command failed (" + why +
                                   "): the GPU was not given back, so the model "
                                   "was not loaded; try again in a moment",
@@ -875,12 +875,12 @@ void Service::ensure_loaded() {
             }
             hook_failed = why;
             if (before_load_ignore_failure || !min_free_vram_mib) {
-                say("[lamina] the before_load command failed (" + why + "); loading anyway" +
-                    (before_load_ignore_failure ? ""
-                                                : " (set min_free_vram_mib to have the free VRAM checked, or "
-                                                  "before_load_strict to refuse)"));
+                log_line("the before_load command failed (" + why + "); loading anyway" +
+                         (before_load_ignore_failure ? ""
+                                                     : " (set min_free_vram_mib to have the free VRAM checked, or "
+                                                       "before_load_strict to refuse)"));
             } else {
-                say("[lamina] the before_load command failed (" + why + "); checking the free VRAM");
+                log_line("the before_load command failed (" + why + "); checking the free VRAM");
             }
         }
     }
@@ -893,9 +893,9 @@ void Service::ensure_loaded() {
         }
         if (free && *free < min_free_vram_mib) {
             if (!hook_failed.empty() && !before_load_ignore_failure)
-                say("[lamina] the before_load command failed (" + hook_failed + ") and only " + std::to_string(*free) +
-                    " MiB of VRAM is free (the model needs " + std::to_string(min_free_vram_mib) +
-                    "): not loading; 503");
+                log_line("the before_load command failed (" + hook_failed + ") and only " + std::to_string(*free) +
+                         " MiB of VRAM is free (the model needs " + std::to_string(min_free_vram_mib) +
+                         "): not loading; 503");
             throw GpuBusy("the GPU is in use by another program: " + std::to_string(*free) +
                               " MiB of VRAM free, the model "
                               "needs " +
@@ -906,12 +906,12 @@ void Service::ensure_loaded() {
                           kGpuBusyRetryS);
         }
         if (!hook_failed.empty() && !before_load_ignore_failure)
-            say("[lamina] the before_load command failed (" + hook_failed + "), but " +
-                std::to_string(free.value_or(0)) + " MiB of VRAM is free: loading");
+            log_line("the before_load command failed (" + hook_failed + "), but " + std::to_string(free.value_or(0)) +
+                     " MiB of VRAM is free: loading");
     }
     bool vision_started = false;
     if (vision != nullptr && !vision->alive()) {
-        say("[lamina] starting the vision encoder ...");
+        log_line("starting the vision encoder ...");
         try {
             vision->restart();
         } catch (const std::exception& e) {
@@ -922,9 +922,9 @@ void Service::ensure_loaded() {
     if (loaded()) return;
     if (const std::string why = engine->given_up(); !why.empty()) throw EngineGivenUp(why);
     if (engine->unloaded()) {
-        say("[lamina] loading the model again (it was unloaded) ...");
+        log_line("loading the model again (it was unloaded) ...");
     } else {
-        say("[lamina] the engine had stopped; starting it again (a minute or two) ...");
+        log_line("the engine had stopped; starting it again (a minute or two) ...");
     }
     try {
         engine->load();
@@ -932,7 +932,7 @@ void Service::ensure_loaded() {
         if (vision_started) vision->unload();
         throw;
     }
-    say("[lamina] the engine is running again");
+    log_line("the engine is running again");
 }
 
 void Service::load() {
@@ -976,9 +976,8 @@ UnloadResult Service::unload(std::optional<double> idle_for) {
     }
     engine->unload();
     if (vision != nullptr) vision->unload();
-    say(std::string("[lamina] model unloaded") +
-        (idle_for ? " after " + std::to_string((int) *idle_for) + " s idle" : "") +
-        "; the next request loads it again");
+    log_line(std::string("model unloaded") + (idle_for ? " after " + std::to_string((int) *idle_for) + " s idle" : "") +
+             "; the next request loads it again");
     return UnloadResult::kUnloaded;
 }
 
@@ -995,7 +994,7 @@ UnloadResult Service::unload_waiting(double wait_s) {
 void Service::start_idle_unload() {
     // at the start, and again when the Settings view sets the time: one thread, which reads the time as it goes
     const double idle = idle_unload_s;
-    if (idle > 0) say("[lamina] the model unloads after " + std::to_string((int) idle) + " s without requests");
+    if (idle > 0) log_line("the model unloads after " + std::to_string((int) idle) + " s without requests");
     if (idle <= 0 || idle_thread_.joinable()) return;
     idle_thread_ = std::thread([this] {
         while (!stopping_.load()) {
@@ -1009,7 +1008,7 @@ void Service::start_idle_unload() {
             try {
                 unload(now);
             } catch (const std::exception& e) {
-                say(std::string("[lamina] idle unload: ") + e.what());
+                log_line(std::string("idle unload: ") + e.what());
             }
         }
     });
@@ -1036,7 +1035,7 @@ json Service::set_shared(const json& defaults, bool save) {
                 std::remove(shared_path.c_str());
             }
         } catch (const std::exception& e) {
-            say(std::string("[lamina] could not save the shared settings: ") + e.what());
+            log_line(std::string("could not save the shared settings: ") + e.what());
         }
     }
     return shared;

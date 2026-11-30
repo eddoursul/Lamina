@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <mutex>
+#include <string>
 
 namespace lamina {
 namespace {
@@ -44,6 +45,10 @@ void say_err(std::string_view text) {
     }
     write(g_err != nullptr ? g_err : stderr, text);
 }
+
+void log_line(std::string_view text) { say(std::string(kLogPrefix) + std::string(text)); }
+void log_err(std::string_view text) { say_err(std::string(kLogPrefix) + std::string(text)); }
+void log_warn(std::string_view text) { say(std::string(kWarnPrefix) + std::string(text)); }
 
 void set_err_stream(std::FILE* f) {
     std::lock_guard<std::mutex> lk(mu());

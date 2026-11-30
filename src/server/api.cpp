@@ -474,8 +474,8 @@ void run_with_mcp(Service& svc, const std::shared_ptr<McpHub>& hub, json message
             std::snprintf(buf, sizeof buf, "%.1f", r["ms"].get<double>() / 1000);
             std::string chars = std::to_string(r["chars"].get<int64_t>());
             for (int i = (int) chars.size() - 3; i > 0; i -= 3) chars.insert((size_t) i, ",");
-            say("[lamina] tool " + c->name + ": " + (truthy(r["ok"]) ? "ok" : "error") + ", " + chars +
-                " characters in " + buf + " s" + (truthy(r["truncated"]) ? " (truncated for the model)" : ""));
+            log_line("tool " + c->name + ": " + (truthy(r["ok"]) ? "ok" : "error") + ", " + chars + " characters in " +
+                     buf + " s" + (truthy(r["truncated"]) ? " (truncated for the model)" : ""));
             results.push_back(r["text"].get<std::string>());
             json ev = {{"event", "result"}, {"id", c->id}};
             for (const char* k : {"ok", "text", "chars", "truncated", "ms"}) ev[k] = r[k];
@@ -530,13 +530,12 @@ void debug_request(const std::string& api, const json& req, const json& messages
         i += n;
     }
     preview = replace_all(preview, "\n", " ");
-    say("[lamina] req " + api + ": msgs=" + std::to_string(messages.size()) +
-        " tools=" + std::to_string(tools.is_array() ? tools.size() : 0) +
-        " max_tokens_raw=" + py_repr_value(jget(req, "max_tokens")) + "/" +
-        py_repr_value(jget(req, "max_completion_tokens")) + " max_new=" + std::to_string(max_new) +
-        " thinking=" + (thinking ? "True" : "False") + " stream=" + (truthy(jget(req, "stream")) ? "True" : "False") +
-        " prompt_tokens=" + std::to_string(prompt_tokens) + " last=" + py_repr_value(jget(last, "role")) + ":" +
-        py_repr_value(json(preview)));
+    log_line("req " + api + ": msgs=" + std::to_string(messages.size()) +
+             " tools=" + std::to_string(tools.is_array() ? tools.size() : 0) + " max_tokens_raw=" +
+             py_repr_value(jget(req, "max_tokens")) + "/" + py_repr_value(jget(req, "max_completion_tokens")) +
+             " max_new=" + std::to_string(max_new) + " thinking=" + (thinking ? "True" : "False") + " stream=" +
+             (truthy(jget(req, "stream")) ? "True" : "False") + " prompt_tokens=" + std::to_string(prompt_tokens) +
+             " last=" + py_repr_value(jget(last, "role")) + ":" + py_repr_value(json(preview)));
 }
 
 }   // namespace lamina
