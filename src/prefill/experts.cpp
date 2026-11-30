@@ -497,11 +497,13 @@ void ExpertRunner::stage_input(int64_t t0, int64_t rows, cudaEvent_t ready) {
     cudaMemcpyAsync(m.input + t0 * N, m.h_input + t0 * N, (size_t) rows * N * 2, cudaMemcpyHostToDevice, m.s);
 }
 
-bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t t_end,
-                             const std::vector<int32_t>& experts, const std::vector<int32_t>& off,
-                             const std::vector<int32_t>& src, const std::vector<float>& w, int64_t piece,
-                             const uint16_t* input, float* sum, std::string& err) {
+bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t t_end, const ExpertPass& pass,
+                             int64_t piece, const uint16_t* input, float* sum, std::string& err) {
     Impl& m = *impl_;
+    const std::vector<int32_t>& experts = pass.experts;
+    const std::vector<int32_t>& off = pass.off;
+    const std::vector<int32_t>& src = pass.src;
+    const std::vector<float>& w = pass.w;
     const size_t n_exp = experts.size(), n_rows = src.size();
     const int64_t pc = piece > 0 ? piece : T;
     if (T > m.T || off.size() != n_exp + 1 || w.size() != n_rows || (size_t) off.back() != n_rows ||

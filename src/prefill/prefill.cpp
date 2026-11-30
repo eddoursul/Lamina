@@ -239,17 +239,14 @@ struct Prefill::Impl {
     float* w_host = nullptr;
     std::vector<int32_t> steps_host, cnt, off, entry_of;
     std::vector<int32_t> tok_host;   // a chunk's token ids, pageable (its copy is staged at once)
-    // this GPU's experts; the second GPU's, the tokens of the first half and of the second (run_layer's passes)
-    std::vector<int32_t> ex1, off1, src1, ex2[2], off2[2], src2[2];
-    struct Share {   // a helper's, its passes as the second GPU's
-        std::vector<int32_t> ex[2], off[2], src[2];
-        std::vector<float> w[2];
-    } hshare[Prefill::kMaxHelpers];
+    // a layer's routed rows by runner (run_layer's passes): this GPU's in one; the second GPU's and each helper's in
+    // two, the tokens of the first half and of the second
+    ExpertPass local_pass, offload_pass[2], helper_pass[Prefill::kMaxHelpers][2];
+    std::vector<int32_t> ahead;     // a layer's experts that stream, the likeliest first: copied ahead as they fit
     double shift = 0.0;             // set_shift
     std::vector<uint8_t> shifted;   // per expert of the layer: held here, computed by the second GPU (set_shift)
     std::vector<uint8_t> both;      // per expert of the layer: the second GPU's second pass reads it
     std::vector<int32_t> kept;      // the experts both of its passes read, in the first one's order
-    std::vector<float> w1, w2[2];
     // a chunk's PLE rows, read on a thread while the chunk before runs: two pinned buffers, their row indices
     float* ple_host[2] = {};
     std::vector<uint32_t> ple_rows[2];
@@ -888,14 +885,14 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     if (m.helpers[h]->holds(l, e)) return (int) h;
                 return -1;
             };
-            m.ex1.clear();
+            m.ahead.clear();
             for (int32_t i = 0; i < NE; ++i) {
                 const int32_t e = m.order.empty() ? i : m.order[(size_t) l * NE + i];
                 const bool held =
                     m.host_res && m.cache && m.host_res[(size_t) l * NE + e] >= 0 && !m.shifted[(size_t) e];
-                if (!held && (m.shifted[(size_t) e] || helper_of(e) < 0)) m.ex1.push_back(e);
+                if (!held && (m.shifted[(size_t) e] || helper_of(e) < 0)) m.ahead.push_back(e);
             }
-            if (!streamer->prefetch_begin(l, T, m.ex1, err)) return false;
+            if (!streamer->prefetch_begin(l, T, m.ahead, err)) return false;
             mark(kPsPle);
             // ---- the PLE block at layer 1: the key and value projections, then the decode path's per-token
             // arithmetic (the conv reads the previous tokens' normalized rows)
@@ -1202,21 +1199,10 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             // as it ends: this GPU starts the next layer's first sub-chunks on the first half's while the second
             // GPU computes the second (an expert's entries are in token order)
             const int64_t th = std::min(T, (((T + SUB - 1) / SUB + 1) / 2) * SUB);
-            m.ex1.clear();
-            m.src1.clear();
-            m.w1.clear();
-            m.off1.assign(1, 0);
+            m.local_pass.clear();
             for (int h = 0; h < 2; ++h) {
-                m.ex2[h].clear();
-                m.src2[h].clear();
-                m.w2[h].clear();
-                m.off2[h].assign(1, 0);
-                for (Impl::Share& sh : m.hshare) {
-                    sh.ex[h].clear();
-                    sh.src[h].clear();
-                    sh.w[h].clear();
-                    sh.off[h].assign(1, 0);
-                }
+                m.offload_pass[h].clear();
+                for (auto& passes : m.helper_pass) passes[h].clear();
             }
             // the experts by their row count, most first, where a second GPU takes the experts this one lacks or
             // this one copies most of its streamed experts ahead over an x16 link (a second stage): a batch of
@@ -1240,30 +1226,24 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     held || m.shifted[(size_t) e] || (m.offload && m.offload->holds(l, e)) ? -1 : helper_of(e);
                 const bool here = hp < 0 && (!m.offload || held);
                 for (int h = 0; h < (here ? 1 : 2); ++h) {
-                    Impl::Share* const sh = hp >= 0 ? &m.hshare[hp] : nullptr;
-                    std::vector<int32_t>& ex = here ? m.ex1 : sh ? sh->ex[h] : m.ex2[h];
-                    std::vector<int32_t>& of = here ? m.off1 : sh ? sh->off[h] : m.off2[h];
-                    std::vector<int32_t>& sr = here ? m.src1 : sh ? sh->src[h] : m.src2[h];
-                    std::vector<float>& wv = here ? m.w1 : sh ? sh->w[h] : m.w2[h];
-                    const size_t n0 = sr.size();
+                    ExpertPass& to = here ? m.local_pass : hp >= 0 ? m.helper_pass[hp][h] : m.offload_pass[h];
+                    const size_t n0 = to.src.size();
                     for (int32_t p = m.off[(size_t) e]; p < m.off[(size_t) e + 1]; ++p) {
                         const int32_t i = m.entry_of[(size_t) p], t = i / (int32_t) K;
                         if (!here && (t >= th) != (h == 1)) continue;
-                        sr.push_back(t);
-                        wv.push_back(m.w_host[i]);
+                        to.src.push_back(t);
+                        to.w.push_back(m.w_host[i]);
                     }
-                    if (sr.size() == n0) continue;
-                    ex.push_back(e);
-                    of.push_back((int32_t) sr.size());
+                    if (to.src.size() == n0) continue;
+                    to.experts.push_back(e);
+                    to.off.push_back((int32_t) to.src.size());
                 }
             }
             auto helpers_run = [&](int pass, int64_t t_begin, int64_t t_end) -> bool {
-                for (size_t h = 0; h < m.helpers.size(); ++h) {
-                    const Impl::Share& sh = m.hshare[h];
-                    if (!m.helpers[h]->run_layer(l, T, t_begin, t_end, sh.ex[pass], sh.off[pass], sh.src[pass],
-                                                 sh.w[pass], SUB, nullptr, nullptr, err))
+                for (size_t h = 0; h < m.helpers.size(); ++h)
+                    if (!m.helpers[h]->run_layer(l, T, t_begin, t_end, m.helper_pass[h][pass], SUB, nullptr, nullptr,
+                                                 err))
                         return false;
-                }
                 return true;
             };
             // the experts both of the second GPU's passes read: the first pass's staging copies them into its
@@ -1271,9 +1251,9 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             // UD-Q4_K_XL's parts of 3K and 4K tokens 16% and 9% sooner)
             if (m.offload && th < T) {
                 m.both.assign((size_t) NE, 0);
-                for (const int32_t e : m.ex2[1]) m.both[(size_t) e] = 1;
+                for (const int32_t e : m.offload_pass[1].experts) m.both[(size_t) e] = 1;
                 m.kept.clear();
-                for (const int32_t e : m.ex2[0])
+                for (const int32_t e : m.offload_pass[0].experts)
                     if (m.both[(size_t) e]) m.kept.push_back(e);
                 m.offload->keep_for_pass(m.kept);
             }
@@ -1282,15 +1262,14 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             bool pass0 = false;
             auto run_pass0 = [&]() -> bool {
                 pass0 = true;
-                return (!m.offload || m.offload->run_layer(l, T, 0, th, m.ex2[0], m.off2[0], m.src2[0], m.w2[0], SUB,
-                                                           nullptr, nullptr, err)) &&
+                return (!m.offload ||
+                        m.offload->run_layer(l, T, 0, th, m.offload_pass[0], SUB, nullptr, nullptr, err)) &&
                        helpers_run(0, 0, th);
             };
             const int64_t sub0 = (th + SUB - 1) / SUB;   // the sub-chunks the first pass reads
             stage_inputs();
             if (k_in >= sub0 && !run_pass0()) return false;
-            if (!m.local.run_layer(l, T, 0, T, m.ex1, m.off1, m.src1, m.w1, SUB, b.mixed_h, b.bo_moe, err))
-                return false;
+            if (!m.local.run_layer(l, T, 0, T, m.local_pass, SUB, b.mixed_h, b.bo_moe, err)) return false;
             for (stage_inputs(); k_in < n_sub && in_err == cudaSuccess; stage_inputs()) {
                 if (!pass0 && k_in >= sub0 && !run_pass0()) return false;
                 std::this_thread::yield();
@@ -1301,7 +1280,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             }
             if (!pass0 && !run_pass0()) return false;
             if (m.offload && th < T &&
-                !m.offload->run_layer(l, T, th, T, m.ex2[1], m.off2[1], m.src2[1], m.w2[1], SUB, nullptr, nullptr, err))
+                !m.offload->run_layer(l, T, th, T, m.offload_pass[1], SUB, nullptr, nullptr, err))
                 return false;
             if (th < T && !helpers_run(1, th, T)) return false;
             // ---- the MoE output (+ the other GPUs' sums) goes into the residual stream as the next layer reads it
