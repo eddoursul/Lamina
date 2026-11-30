@@ -6,6 +6,7 @@
 #include "lamina/core/control_vector.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
+#include "lamina/core/prompt_cache.hpp"
 #include "lamina/embedded.hpp"
 #include "lamina/inkling2/geometry.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
@@ -173,6 +174,7 @@ ModelFacts read_model(const std::string& path) {
             m.quantized_by = meta_str(f, "general.quantized_by");
             m.n_embd = meta_int(f, m.arch + ".embedding_length");
             m.mtp_layers = meta_int(f, m.arch + ".nextn_predict_layers");
+            m.context = meta_int(f, m.arch + ".context_length");
             if (const GgufRole role = gguf_role(s); !role.kind.empty())   // (a drafter, an adapter ...: no model)
                 m.unsupported = role_refusal(role);
             else m.unsupported = check_architecture(f);
@@ -527,411 +529,504 @@ std::vector<std::string> check_pc(const std::vector<GpuInfo>& gpus, bool show) {
     return stops;
 }
 
-ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
-    ModelCheck out;
-    std::vector<std::string>& stops = out.stops;   // why the model would not start
-    {
-        const std::string path = model_file(c);
-        ModelFacts m;
-        try {
-            m = read_model(path);
-        } catch (const std::exception& e) {
-            out.refused = e.what();
-            stops.push_back(path + ": " + e.what());
-        }
-        if (!m.path.empty()) {
-            say("Model: " + m.path);
-            say("  " + (m.name.empty() ? std::string("(no name)") : m.name) + ", architecture " + m.arch +
-                (m.quantized_by.empty() ? "" : ", quantized by " + m.quantized_by) + ": " +
-                std::to_string(m.shards.size()) + (m.shards.size() == 1 ? " file, " : " shards, ") +
-                gb((double) m.bytes));
-            if (m.unsupported.empty()) {
-                // what the engine's load refuses of the file, read from its headers as it reads them: the options the
-                // start would give it, the drafter found beside the model among them
-                json probe = c;
-                (void) resolve_draft_layer(probe, m.arch);
-                (void) resolve_drafter(probe, m.arch);
-                m.unsupported = core::model_file_problem(m.path, core::file_check_options(engine_args(probe)));
-            }
-            if (!m.unsupported.empty()) {   // (where it would run and what it would take: moot)
-                out.refused = m.unsupported;
-                stops.push_back("the engine does not read this file: " + m.unsupported);
-                return out;
-            }
-            try {
-                (void) Tokenizer::from_gguf(m.path);
-            } catch (const std::exception& e) {
-                stops.push_back(std::string("its tokenizer: ") + e.what());
-            }
-            // where it runs
-            std::string gpu_why;
-            const std::vector<int> on = engine_gpus(c, gpus, &gpu_why);
-            if (!gpu_why.empty() && !gpus.empty()) stops.push_back(gpu_why);   // none listed: said above
-            const GpuInfo* main = on.empty() ? nullptr : gpu_by_index(gpus, on.front());
-            const bool inkling = model_family_from_arch(m.arch) == ModelFamily::Inkling2;
-            // (Inkling 2, as its switch reads the cards after the first: one with layers=A-B runs those layers, one
-            // with cache= holds the RAM experts' copies, the others the context's cells)
-            int split_gpu = -1, split_lo = -1, split_hi = -1, xgpu = -1;
-            if (inkling) {
-                const std::vector<std::string> cards = engine_cards(c);
-                for (size_t i = 1; i < cards.size(); ++i) {
-                    program::GpuCard gc;
-                    std::string e;
-                    if (!program::parse_gpu_card(cards[i].c_str(), gc, e) || gc.name == "auto") continue;
-                    if (gc.layers) {
-                        split_gpu = find_gpu(gc.name, gpus);
-                        split_lo = (int) gc.layers->first;
-                        split_hi = (int) gc.layers->second;
-                    } else if (gc.has_cache()) {
-                        xgpu = find_gpu(gc.name, gpus);
-                    }
-                }
-            }
-            const std::string split_layers = std::to_string(split_lo) + "-" + std::to_string(split_hi);
-            const GpuInfo* split_card = split_gpu < 0 ? nullptr : gpu_by_index(gpus, split_gpu);
-            const GpuInfo* x_card = xgpu < 0 ? nullptr : gpu_by_index(gpus, xgpu);
-            std::vector<std::string> others_on;   // (the cards after the first but those named above)
-            for (size_t i = 1; i < on.size(); ++i)
-                if (const GpuInfo* g = gpu_by_index(gpus, on[i]);
-                    g != nullptr && g->index != xgpu && g->index != split_gpu)
-                    others_on.push_back(gpu_line(*g));
-            std::string more;   // "A", "A and B", "A, B and C"
-            for (size_t i = 0; i < others_on.size(); ++i)
-                more += (i == 0 ? "" : i + 1 == others_on.size() ? " and " : ", ") + others_on[i];
-            const bool flash = m.arch == "qwen4exp";
-            const bool hy4 = model_family_from_arch(m.arch) == ModelFamily::HyV4Flash;   // (its later cards:
-                                                                                         // expert tiers)
-            if (main != nullptr)
-                say("  runs on " + gpu_line(*main) +
-                    (split_card != nullptr ? ", layers " + split_layers + " on " + gpu_line(*split_card) : "") +
-                    (more.empty()   ? ""
-                     : flash || hy4 ? ", the experts used most also on " + more
-                     : inkling      ? ", the context also on " + more
-                                    : ", its layers also on " + more + " where one card does not hold them") +
-                    (x_card != nullptr ? ", copies of the experts in RAM on " + gpu_line(*x_card) : ""));
-            // what it takes
-            if (flash) {
-                const platform::RamFit ram = platform::ram_fit(m.expert_bytes);
-                say("  RAM: its experts take " + gib((double) m.expert_bytes) + ", pinned");
-                if (ram.too_much())
-                    stops.push_back(ram.say("the model's experts", "a smaller quant of the model takes less"));
-                else if (ram.tight())
-                    say("  note: " + ram.say("the model's experts", "close other programs, or use a smaller quant"));
-                json probe = c;   // the draft layer as the start finds it
-                const std::string line = resolve_draft_layer(probe, m.arch);
-                const std::vector<std::string> pa = engine_args(probe);
-                const std::string layer = drafter_arg(pa);   // (--drafter, or an earlier name of it)
-                if (!line.empty()) say("  " + std::string(after_prefix(line, kLogPrefix).value_or(line)));
-                else if (!layer.empty()) say("  draft layer: " + layer);
-            } else if (inkling) {
-                // The whole file and ~1.5 GiB beside it (the window layers' cells, a prompt chunk's buffers, the
-                // graphs) on the first card; K and V of the 8 full-attention layer applications in what is left of it
-                // and on the other cards (which keep ~1 GiB for their own buffers and the reserve).
-                json probe = c;   // the drafter as the start finds it: its file,
-                                  // its rings at its reach, ~0.16 GiB beside
-                const std::string line = resolve_drafter(probe, m.arch);
-                const std::vector<std::string> pa = engine_args(probe);
-                auto arg = [&](const char* flag) {
-                    const auto at = std::find(pa.begin(), pa.end(), flag);
-                    return at != pa.end() && at + 1 != pa.end() ? *(at + 1) : std::string();
-                };
-                const bool q8 = arg("--kv") == "q8_0";
-                const double per = (q8 ? 17.0 : 32.0) * 1024.0;
-                // (its reach over the context: 131,072 cells, 32,768 with experts in RAM, no more than a set context)
-                const int64_t reach_set =
-                                  arg("--dspark-reach").empty() ? -1 : std::atoll(arg("--dspark-reach").c_str()),
-                              ctx_set = std::atoll(arg("--max-context").c_str());
-                const std::string named = drafter_arg(pa);   // (--drafter, or an earlier name of it)
-                auto drafter_at = [&, ds = named](bool in_ram) {
-                    if (ds.empty()) return 0.0;
-                    std::error_code ec;
-                    const auto size = std::filesystem::file_size(u8_path(ds), ec);
-                    if (ec) return 0.0;
-                    const int64_t reach = inkling2::drafter_reach(reach_set, in_ram, ctx_set);
-                    uint64_t rings = 0;
-                    try {
-                        rings = inkling2::drafter_file_rings_bytes(ds, reach, q8);
-                    } catch (const std::exception&) {}
-                    // (the checkpoint's mtp.safetensors: its matrices as the engine makes them, Q8_0)
-                    return (double) inkling2::drafter_weights_bytes(ds, size) + (double) rings + 0.16 * kGiB;
-                };
-                const double drafter = drafter_at(false);
-                auto bare = [](const std::string& l) { return std::string(after_prefix(l, kLogPrefix).value_or(l)); };
-                if (!named.empty()) say(!line.empty() ? "  " + bare(line) : "  drafter: " + named);
-                else if (!line.empty()) say("  " + bare(line));
-                // (a card's reserve= in place of the VRAM it leaves free by its use, as the engine's
-                // gpu_default_reserve; ~1.5 GiB of buffers beside the model on the first card, ~1 GiB on another)
-                std::vector<std::pair<std::string, double>> kept;   // each card's reserve=, by its name in the config
-                for (const std::string& card : engine_cards(c)) {
-                    program::GpuCard gc;
-                    std::string e;
-                    if (program::parse_gpu_card(card.c_str(), gc, e) && gc.reserve)
-                        kept.emplace_back(gc.name, (double) *gc.reserve);
-                }
-                auto keeps = [&](const GpuInfo& g) {
-                    for (const auto& [name, bytes] : kept)
-                        if (name != "auto" && find_gpu(name, gpus) == g.index) return bytes;
-                    return (double) (g.display ? core::kReserveDesktop : core::kReserveHeadless);
-                };
-                // (the image encoder where it stays on a card: its projector's bytes and a little beside them)
-                double enc = 0;
-                int enc_gpu = -1;
-                if (const json& v = jget(c, "vision"); v.is_object() && truthy(jget(v, "gpu")) &&
-                                                       !truthy(jget(v, "lend")) && !jget(v, "cuda_device").is_null()) {
-                    std::error_code ec;
-                    const auto size = std::filesystem::file_size(u8_path(jstr(v, "mmproj")), ec);
-                    enc_gpu = find_gpu(str_of(v["cuda_device"]), gpus);
-                    enc = ec ? 0.0 : (double) size + 64.0 * kMiB;
-                }
-                auto beside_it = [&](const GpuInfo& g) { return g.index == enc_gpu ? enc : 0.0; };
-                double room = 0, others = 0;
-                std::vector<std::pair<const GpuInfo*, double>> rooms;   // the other cards' room for K and V
-                if (main != nullptr)
-                    room = (double) main->memory_mib * kMiB - (double) m.bytes - drafter - 1.5 * kGiB -
-                           beside_it(*main) - keeps(*main);
-                for (size_t i = 1; i < on.size(); ++i)
-                    if (const GpuInfo* g = gpu_by_index(gpus, on[i]);
-                        g != nullptr && g->index != split_gpu && g->index != xgpu) {
-                        rooms.emplace_back(
-                            g, std::max(0.0, (double) g->memory_mib * kMiB - 1.0 * kGiB - beside_it(*g) - keeps(*g)));
-                        others += rooms.back().second;
-                    }
-                // The context said plainly: how many of the model's 1,048,576 tokens the cards have room for, in
-                // thousands, and where; "kv": "q8_0" stores a token in
-                // 17 KiB where FP16 takes 32 (its room: 32/17 more)
-                const double whole = 1048576.0;
-                auto kt = [](double tokens) {   // "1,762K"
-                    std::string d = std::to_string((long long) (std::max(0.0, tokens) / 1000.0));
-                    for (int at = (int) d.size() - 3; at > 0; at -= 3) d.insert((size_t) at, ",");
-                    return d + "K";
-                };
-                auto no = [](const GpuInfo& g) { return "GPU " + std::to_string(g.index); };
-                auto on_others = [&] {   // "439K on GPU 0, 730K on GPU 2"
-                    std::string s;
-                    for (const auto& [g, bytes] : rooms)
-                        s += (s.empty() ? "" : ", ") + kt(bytes / per) + " on " + no(*g);
-                    return s;
-                };
-                auto context = [&](double tokens, const std::string& where) {
-                    if (tokens >= whole) {
-                        say("  context: the model's whole context, 1,048,576 tokens, fits" +
-                            (where.empty() ? "" : " (room for " + kt(tokens) + ": " + where + ")"));
-                        return;
-                    }
-                    say("  context: about " + kt(tokens) + " of the model's 1,048,576 tokens fit" +
-                        (where.empty() ? "" : " (" + where + ")") +
-                        (q8 ? ""
-                            : "; with \"kv\": \"q8_0\", which stores a token in about half the memory, " +
-                                  (tokens * 32.0 / 17.0 >= whole ? std::string("all of them")
-                                                                 : "about " + kt(tokens * 32.0 / 17.0))));
-                };
-                // A layer split's two shares: the layers' weights (the file's other tensors with the first card's) and
-                // their full-attention applications' K and V a token; ~2.3 GiB beside the first card's (a second set
-                // of a prompt chunk's rows with the rest), ~1.9 beside the other's.
-                auto shares = [&](int lo, int hi, double& w2, double& kv1, double& kv2) {
-                    w2 = kv1 = kv2 = 0;
-                    if (lo < 0 || hi < lo || (size_t) hi >= m.layer_bytes.size()) return false;
-                    const double pair = (double) m.cell_pair_bytes * (q8 ? 17.0 / 32.0 : 1.0);
-                    for (size_t l = 0; l < m.layer_bytes.size(); ++l) {
-                        const bool there = (int) l >= lo && (int) l <= hi;
-                        if (there) w2 += (double) m.layer_bytes[l];
-                        (there ? kv2 : kv1) += pair * m.layer_full[l];
-                    }
-                    return kv1 > 0 && kv2 > 0;
-                };
-                if (const GpuInfo* g = split_card) {
-                    // A layer split: the model's weights are over the two cards, each with its layers' cells.  The two
-                    // hold the cells of as many tokens as the fuller one has room for; the other holds older cells of
-                    // every application in what it has free (less the room a longer prompt's chunks take), and the
-                    // cards after them hold more.
-                    double w2 = 0, kv1 = 0, kv2 = 0;
-                    if (main != nullptr && shares(split_lo, split_hi, w2, kv1, kv2)) {
-                        const double r1 = (double) main->memory_mib * kMiB - ((double) m.bytes - w2) - drafter -
-                                          2.3 * kGiB - beside_it(*main) - keeps(*main);
-                        // (a card that draws the desktop and has a reserve= keeps that free beside the desktop's own)
-                        bool reserved = false;
-                        for (const auto& [name, bytes] : kept)
-                            reserved = reserved || (name != "auto" && find_gpu(name, gpus) == g->index);
-                        const double r2 = (double) g->memory_mib * kMiB - w2 - 1.9 * kGiB - beside_it(*g) - keeps(*g) -
-                                          (g->display && reserved ? 0.5 * kGiB : 0.0);
-                        const double near_ = std::max(0.0, std::min(r1 / kv1, r2 / kv2));
-                        const bool first_spare = r1 - near_ * kv1 >= r2 - near_ * kv2;
-                        const double spare =
-                            std::max(0.0, (first_spare ? r1 - near_ * kv1 : r2 - near_ * kv2) - 2.6 * kGiB) / per;
-                        say("  VRAM: layers " + split_layers + " on " + no(*g) + " (" + gib(w2) +
-                            "), the other layers on " + no(*main) + " (" + gib((double) m.bytes - w2) +
-                            "), each card with the context of its own layers");
-                        context(near_ + spare + others / per, "");
-                    } else {
-                        say("  VRAM: layers " + split_layers + " on " + no(*g) + ", the other layers on " +
-                            (main != nullptr ? no(*main) : std::string("the first card")) +
-                            ", each card with the context of its own layers");
-                        say("  context: what the cards hold between them, which the engine's start says");
-                    }
-                } else if (main != nullptr && room < (on.size() > 1 ? 16384.0 : 32768.0) * per) {
-                    // A card smaller than the model and the least context: the experts in RAM, the card's VRAM for
-                    // those used most (fewer as the context grows); the ones RAM has no room for stay on the card.
-                    const double experts = (double) m.expert_bytes, dense = (double) m.bytes - experts;
-                    const double beside = (double) main->memory_mib * kMiB - dense - drafter_at(true) -
-                                          (main->display ? 3.0 : 2.2) * kGiB;
-                    uint64_t ram_free = 0;
-                    const double ram =
-                        platform::available_ram(ram_free) ? std::max(0.0, (double) ram_free - 6.0 * kGiB) : experts;
-                    const double alone = std::max(0.0, experts - ram);
-                    const double first =
-                        std::max(0.0, std::min(experts, beside - (on.size() > 1 ? 16384.0 : 32768.0) * per));
-                    say("  VRAM: the model does not fit " + no(*main) +
-                        " beside a context, so the card keeps its dense weights (" + gib(dense) +
-                        ") and the experts used most: about " + gib(first) + " of the " + gib(experts) +
-                        " of experts with a short context, fewer as the context grows");
-                    say("  RAM: " +
-                        (alone > 0 ? gib(ram) +
-                                         " of the experts (no more is free above the 6 GiB left to the system: "
-                                         "\"ram-reserve-mib\"), the other " +
-                                         gib(alone) + " on " + no(*main) + " alone"
-                                   : "all " + gib(experts) + " of experts, pinned") +
-                        "; the CPU computes the experts a token needs that the GPU does not hold");
-                    context((std::max(0.0, beside - alone) + others) / per,
-                            (rooms.empty() ? std::string() : on_others() + ", ") + "up to " +
-                                kt(std::max(0.0, beside - alone) / per) + " on " + no(*main) + " in place of experts");
-                    // (the start's own split: the looped layers on a card after it - the fastest link of those that
-                    // hold their share - where the first would keep under four fifths of the experts and both cards
-                    // hold their shares of the fewest cells: 32,768 tokens',
-                    // a few units' where cards after them take cells)
-                    double w2 = 0, kv1 = 0, kv2 = 0;
-                    const GpuInfo* next = on.size() > 1 ? gpu_by_index(gpus, on[1]) : nullptr;
-                    const double least = on.size() > 2 ? 16384.0 : 32768.0;
-                    if (next != nullptr && first < 0.8 * experts && shares(m.loop_first, m.loop_last, w2, kv1, kv2) &&
-                        (double) next->memory_mib * kMiB - w2 - 1.9 * kGiB - keeps(*next) > least * kv2 &&
-                        (double) main->memory_mib * kMiB - ((double) m.bytes - w2) - drafter - 2.3 * kGiB -
-                                keeps(*main) >
-                            least * kv1)
-                        say("  note: with about " +
-                            std::to_string((long long) (100.0 * first / std::max(1.0, experts))) +
-                            "% of the experts on " + no(*main) + " (under 80%), the engine's start moves layers " +
-                            std::to_string(m.loop_first) + "-" + std::to_string(m.loop_last) + " (" + gib(w2) +
-                            ") to " + gpu_line(*next) +
-                            " instead and keeps every expert on a GPU; its start says which it chose "
-                            "(\"layer-split\": 0 keeps the experts in RAM)");
-                    if (alone > first)
-                        stops.push_back("the model's " + gib(experts) + " of experts fit neither " + gpu_line(*main) +
-                                        " nor the RAM that is free: a smaller quant of the model");
-                } else if (main != nullptr) {
-                    say("  VRAM: the whole model on " + no(*main) + " (" +
-                        gib((double) m.bytes + drafter + 1.5 * kGiB + beside_it(*main)) + " with its buffers" +
-                        (drafter > 0 ? " and the drafter" : "") + "), the rest of the card's " +
-                        gib((double) main->memory_mib * kMiB) + " for the context");
-                    context((std::max(0.0, room) + others) / per,
-                            kt(room / per) + " on " + no(*main) + (rooms.empty() ? "" : ", " + on_others()));
-                }
-            } else {
-                double vram = 0;
-                for (const int i : on)
-                    if (const GpuInfo* g = gpu_by_index(gpus, i)) vram += (double) g->memory_mib * kMiB;
-                const bool fits = (double) m.bytes <= vram;
-                const std::string lead =
-                    main != nullptr ? "GPU " + std::to_string(main->index) : std::string("its first GPU");
-                if (hy4)
-                    say("  VRAM: " + lead +
-                        " holds the dense weights and the context, the GPUs' other memory the experts used "
-                        "most (the model is " +
-                        gib((double) m.bytes) + ", its GPUs " + gib(vram) + " in all)");
-                else
-                    say("  VRAM: the model (" + gib((double) m.bytes) +
-                        (fits ? ") fits its GPUs (" : ") is larger than its GPUs (") + gib(vram) + " in all)" +
-                        (fits                 ? ": its layers go to as few of them as hold them with the context"
-                         : m.expert_bytes > 0 ? ": the experts they cannot hold stay in RAM"
-                                              : ""));
-                if (m.expert_bytes > 0 && !fits) {
-                    const platform::RamFit ram = platform::ram_fit(m.expert_bytes);
-                    say("  RAM: up to " + gib((double) m.expert_bytes) + " of experts, those the GPUs do not hold");
-                    if (ram.too_much())
-                        stops.push_back(ram.say("the model's experts", "a smaller quant of the model takes less"));
-                }
-                if (hy4) {   // its drafts as the start takes them: DFly2 named
-                             // or found beside the model, else its MTP block
-                    json probe = c;
-                    const std::string line = resolve_drafter(probe, m.arch);
-                    const std::vector<std::string> pa = engine_args(probe);
-                    std::string per_step;
-                    for (size_t i = 0; i + 1 < pa.size(); ++i)
-                        if (pa[i] == "--drafts-per-step") per_step = pa[i + 1];
-                    const std::string dfly = drafter_arg(pa);
-                    if (!line.empty()) say("  " + std::string(after_prefix(line, kLogPrefix).value_or(line)));
-                    if (per_step.empty() || per_step == "0")
-                        say("  drafts: none (--drafts-per-step N: up to N a window)");
-                    else if (!dfly.empty())
-                        say("  drafts: DFly2 (" + dfly + "), up to " + per_step +
-                            " a window, in place of the file's MTP "
-                            "block (its 3.6 GiB of RAM not loaded; ~0.8 GiB of the first GPU)");
-                    else if (std::find(pa.begin(), pa.end(), "--no-mtp") != pa.end())
-                        say("  drafts: none (--no-mtp, and no DFly2 beside the model)");
-                    else
-                        say("  drafts: the file's MTP block, up to " + per_step +
-                            " a window (no DFly2 beside the model: "
-                            "its shard and config.json there, or in a folder inside the model's, draft in its place)");
-                } else {   // Qwen3.6 / Qwen3.8-27B: the file's MTP block drafts, where it holds one
-                    const std::vector<std::string> pa = engine_args(c);
-                    std::string per_step;
-                    for (size_t i = 0; i + 1 < pa.size(); ++i)
-                        if (pa[i] == "--drafts-per-step") per_step = pa[i + 1];
-                    if (m.mtp_layers <= 0)
-                        say("  drafts: none (the file holds no MTP block, as a model converted without it: one token a "
-                            "step)");
-                    else if (per_step.empty() || per_step == "0")
-                        say("  drafts: none (--drafts-per-step N: up to N a window from the file's MTP block)");
-                    else say("  drafts: the file's MTP block, up to " + per_step + " a window");
-                }
-            }
-            // pictures
-            const json& v = jget(c, "vision");
-            if (!v.is_object()) {
-                // why: none asked for, none built, or the projectors beside the model (mmproj*.gguf) and why each is
-                // none the start would take
-                std::string why;
-                if (v.is_boolean() && !v.get<bool>()) {
-                    why = "--no-mmproj";
-                } else if (!vision_built()) {
-                    why = vision_not_built();
-                } else {
-                    std::error_code ec;
-                    bool usable = false;
-                    for (fs::directory_iterator it(u8_path(m.path).parent_path(), ec), end; !ec && it != end;
-                         it.increment(ec)) {
-                        const std::string name = u8_str(it->path().filename());
-                        if (!starts_with(lower(name), "mmproj") || !ends_with(lower(name), ".gguf") ||
-                            !it->is_regular_file(ec))
-                            continue;
-                        if (const std::string p = projector_problem(u8_str(it->path()), m); p.empty()) usable = true;
-                        else why += (why.empty() ? "" : "; ") + name + ": " + p;
-                    }
-                    if (usable) why = "the config names no projector; --mmproj names one";
-                    else if (why.empty()) why = "no image projector, an mmproj*.gguf made for the model, beside it";
-                }
-                say("  pictures: off (" + why + ")");
-            } else {
-                const std::string mmproj = jstr(v, "mmproj");
-                const std::string why = projector_problem(mmproj, m);
-                if (!why.empty()) stops.push_back("the vision section's projector " + mmproj + ": " + why);
-                if (!vision_built())
-                    stops.push_back(std::string("the config has a \"vision\" section, and ") + vision_not_built());
-                // (the encoder's card by its number and name, as the line that says where the model runs names them)
-                std::string card = jget(v, "cuda_device").is_null() ? std::string("a GPU") : str_of(v["cuda_device"]);
-                if (const int i = jget(v, "cuda_device").is_null() ? -1 : find_gpu(card, gpus); i >= 0)
-                    if (const GpuInfo* g = gpu_by_index(gpus, i)) card = gpu_line(*g);
-                say("  pictures: " + mmproj + ", encoded " +
-                    (truthy(jget(v, "gpu"))
-                         ? "on " + card +
-                               (truthy(jget(v, "lend")) ? ", in VRAM borrowed from the engine for each "
-                                                          "new picture where it can lend"
-                                                        : "")
-                         : "on the CPU (" +
-                               (jget(v, "threads").is_null() ? std::string("its default") : str_of(v["threads"])) +
-                               " threads)"));
+namespace {
+// ---- lamina check's estimate for Inkling 2: what its engine's start keeps on a card beside the model's weights and
+// the context's cells (the start measures them; these are a little above)
+constexpr double kInkBesideModelGiB = 1.5;   // beside the whole model on its card: the window layers' cells, a prompt
+                                             // chunk's buffers, the graphs
+constexpr double kInkOtherCardGiB = 1.0;     // on a card after it: its own buffers and the reserve
+constexpr double kInkSplitFirstGiB = 2.3;    // beside a layer split's first share: a second set of a prompt chunk's
+                                             // rows with the rest
+constexpr double kInkSplitSecondGiB = 1.9;   // beside its second share
+constexpr double kInkSplitPromptGiB = 2.6;   // of the fuller card's room past the shared cells: longer prompts' chunks
+// a card that draws the desktop and has a reserve=: kept beside the desktop's own
+constexpr double kInkDesktopReserveGiB = 0.5;
+// beside the dense weights with the experts in RAM: on a card that draws the desktop, on one that does not
+constexpr double kInkDenseDesktopGiB = 3.0, kInkDenseHeadlessGiB = 2.2;
+constexpr double kInkDrafterGiB = 0.16;         // the drafter's buffers beside its weights and rings
+constexpr double kKvKibFp16 = 32.0;             // a token's K and V of the full-attention applications, KiB, in FP16
+constexpr double kKvKibQ8 = 17.0;               // and in q8_0 ("kv": "q8_0")
+constexpr double kLeastCellsAlone = 32768.0;    // the least context of a card alone (the engine's start: its floor)
+constexpr double kLeastCellsShared = 16384.0;   // and where cards after it take cells
+constexpr double kMoveBelowShare = 0.8;         // the start moves the looped layers where the first card would keep
+                                                // under this share of the experts
+constexpr double kEncoderSlackMiB = 64.0;       // beside the image encoder's projector on its card
+
+/// "1,048,576"
+std::string with_commas(int64_t n) {
+    std::string d = std::to_string(n);
+    for (int at = (int) d.size() - 3; at > 0; at -= 3) d.insert((size_t) at, ",");
+    return d;
+}
+
+/// lamina check's summary of a model whose file the engine reads: where the start puts it, what it takes of this PC,
+/// its drafts and its pictures (said), and why it would not start (`stops`)
+class ModelReport {
+public:
+    ModelReport(const json& c, const std::vector<GpuInfo>& gpus, const ModelFacts& m, std::vector<std::string>& stops,
+                std::optional<uint64_t> ram_free)
+        : c(c), gpus(gpus), m(m), stops(stops), ram_free(ram_free), family(model_family_from_arch(m.arch)) {}
+    void say_all() {
+        where();
+        if (family == ModelFamily::Qwen4Exp) flash();
+        else if (family == ModelFamily::Inkling2) inkling();
+        else layered();
+        pictures();
+    }
+
+private:
+    void where();
+    void flash();
+    void inkling();
+    void ink_split();
+    void ink_in_ram();
+    void ink_whole();
+    void layered();
+    void hy4_drafts();
+    void mtp_drafts();
+    void pictures();
+    // Inkling 2's figures
+    double keeps(const GpuInfo& g) const;
+    double beside_it(const GpuInfo& g) const { return g.index == enc_gpu ? enc : 0.0; }
+    double drafter_at(bool in_ram) const;
+    std::string on_others() const;
+    void context(double tokens, const std::string& where) const;
+    bool shares(int lo, int hi, double& w2, double& kv1, double& kv2) const;
+    static std::string kt(double tokens);
+    static std::string no(const GpuInfo& g) { return "GPU " + std::to_string(g.index); }
+
+    const json& c;
+    const std::vector<GpuInfo>& gpus;
+    const ModelFacts& m;
+    std::vector<std::string>& stops;
+    const std::optional<uint64_t> ram_free;   // (nullopt: this PC's)
+    const ModelFamily family;
+    std::vector<int> on;   // the engine's cards, its main one first
+    const GpuInfo* main = nullptr;
+    // (Inkling 2, as its switch reads the cards after the first: one with layers=A-B runs those layers, one with
+    // cache= holds the RAM experts' copies, the others the context's cells)
+    int split_gpu = -1, split_lo = -1, split_hi = -1, xgpu = -1;
+    std::string split_layers;
+    const GpuInfo* split_card = nullptr;
+    const GpuInfo* x_card = nullptr;
+    // Inkling 2's: its K/V cache, a token's bytes of it, the drafter, each card's reserve= by its name in the config,
+    // the image encoder where it stays on a card, the room for K and V on the first card and on the others
+    bool q8 = false;
+    double per = 0;
+    std::string drafter_named;
+    int64_t reach_set = -1, ctx_set = 0;
+    double drafter = 0;
+    std::vector<std::pair<std::string, double>> kept;
+    double enc = 0;
+    int enc_gpu = -1;
+    double room = 0, others = 0;
+    std::vector<std::pair<const GpuInfo*, double>> rooms;
+    double whole = 0;   // the model's context, tokens
+};
+
+void ModelReport::where() {
+    std::string gpu_why;
+    on = engine_gpus(c, gpus, &gpu_why);
+    if (!gpu_why.empty() && !gpus.empty()) stops.push_back(gpu_why);   // none listed: said above
+    main = on.empty() ? nullptr : gpu_by_index(gpus, on.front());
+    if (family == ModelFamily::Inkling2) {
+        const std::vector<std::string> cards = engine_cards(c);
+        for (size_t i = 1; i < cards.size(); ++i) {
+            program::GpuCard gc;
+            std::string e;
+            if (!program::parse_gpu_card(cards[i].c_str(), gc, e) || gc.name == "auto") continue;
+            if (gc.layers) {
+                split_gpu = find_gpu(gc.name, gpus);
+                split_lo = (int) gc.layers->first;
+                split_hi = (int) gc.layers->second;
+            } else if (gc.has_cache()) {
+                xgpu = find_gpu(gc.name, gpus);
             }
         }
     }
+    split_layers = std::to_string(split_lo) + "-" + std::to_string(split_hi);
+    split_card = split_gpu < 0 ? nullptr : gpu_by_index(gpus, split_gpu);
+    x_card = xgpu < 0 ? nullptr : gpu_by_index(gpus, xgpu);
+    std::vector<std::string> others_on;   // (the cards after the first but those named above)
+    for (size_t i = 1; i < on.size(); ++i)
+        if (const GpuInfo* g = gpu_by_index(gpus, on[i]); g != nullptr && g->index != xgpu && g->index != split_gpu)
+            others_on.push_back(gpu_line(*g));
+    std::string more;   // "A", "A and B", "A, B and C"
+    for (size_t i = 0; i < others_on.size(); ++i)
+        more += (i == 0 ? "" : i + 1 == others_on.size() ? " and " : ", ") + others_on[i];
+    // (Hy4-flash's later cards: expert tiers)
+    const bool tiers = family == ModelFamily::Qwen4Exp || family == ModelFamily::HyV4Flash;
+    if (main != nullptr)
+        say("  runs on " + gpu_line(*main) +
+            (split_card != nullptr ? ", layers " + split_layers + " on " + gpu_line(*split_card) : "") +
+            (more.empty() ? ""
+             : tiers      ? ", the experts used most also on " + more
+             : family == ModelFamily::Inkling2
+                 ? ", the context also on " + more
+                 : ", its layers also on " + more + " where one card does not hold them") +
+            (x_card != nullptr ? ", copies of the experts in RAM on " + gpu_line(*x_card) : ""));
+}
+
+void ModelReport::flash() {
+    // Qwen3.8-Flash-Next: its experts pinned in RAM, its draft layer
+    const platform::RamFit ram = platform::ram_fit(m.expert_bytes);
+    say("  RAM: its experts take " + gib((double) m.expert_bytes) + ", pinned");
+    if (ram.too_much()) stops.push_back(ram.say("the model's experts", "a smaller quant of the model takes less"));
+    else if (ram.tight())
+        say("  note: " + ram.say("the model's experts", "close other programs, or use a smaller quant"));
+    json probe = c;   // the draft layer as the start finds it
+    const std::string line = resolve_draft_layer(probe, m.arch);
+    const std::vector<std::string> pa = engine_args(probe);
+    const std::string layer = drafter_arg(pa);   // (--drafter, or an earlier name of it)
+    if (!line.empty()) say("  " + std::string(after_prefix(line, kLogPrefix).value_or(line)));
+    else if (!layer.empty()) say("  draft layer: " + layer);
+}
+
+// ---- Inkling 2: the whole file and its buffers on the first card, K and V of the full-attention layer applications
+// in what is left of it and on the other cards; a layer split's two shares; a card smaller than the model keeps its
+// dense weights and the experts used most, the others in RAM
+double ModelReport::keeps(const GpuInfo& g) const {
+    // (a card's reserve= in place of the VRAM it leaves free by its use, as the engine's gpu_default_reserve)
+    for (const auto& [name, bytes] : kept)
+        if (name != "auto" && find_gpu(name, gpus) == g.index) return bytes;
+    return (double) (g.display ? core::kReserveDesktop : core::kReserveHeadless);
+}
+
+double ModelReport::drafter_at(bool in_ram) const {
+    // the drafter's file, its rings at its reach (131,072 cells, 32,768 with experts in RAM, no more than a set
+    // context) and its buffers
+    if (drafter_named.empty()) return 0.0;
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(u8_path(drafter_named), ec);
+    if (ec) return 0.0;
+    const int64_t reach = inkling2::drafter_reach(reach_set, in_ram, ctx_set);
+    uint64_t rings = 0;
+    try {
+        rings = inkling2::drafter_file_rings_bytes(drafter_named, reach, q8);
+    } catch (const std::exception&) {}
+    // (the checkpoint's mtp.safetensors: its matrices as the engine makes them, Q8_0)
+    return (double) inkling2::drafter_weights_bytes(drafter_named, size) + (double) rings + kInkDrafterGiB * kGiB;
+}
+
+std::string ModelReport::kt(double tokens) {   // "1,762K"
+    return with_commas((long long) (std::max(0.0, tokens) / 1000.0)) + "K";
+}
+
+std::string ModelReport::on_others() const {   // "439K on GPU 0, 730K on GPU 2"
+    std::string s;
+    for (const auto& [g, bytes] : rooms) s += (s.empty() ? "" : ", ") + kt(bytes / per) + " on " + no(*g);
+    return s;
+}
+
+void ModelReport::context(double tokens, const std::string& where) const {
+    // the context said plainly: how many of the model's tokens the cards have room for, in thousands, and where; "kv":
+    // "q8_0" stores a token in 17 KiB where FP16 takes 32 (its room: 32/17 more)
+    if (tokens >= whole) {
+        say("  context: the model's whole context, " + with_commas((int64_t) whole) + " tokens, fits" +
+            (where.empty() ? "" : " (room for " + kt(tokens) + ": " + where + ")"));
+        return;
+    }
+    say("  context: about " + kt(tokens) + " of the model's " + with_commas((int64_t) whole) + " tokens fit" +
+        (where.empty() ? "" : " (" + where + ")") +
+        (q8 ? ""
+            : "; with \"kv\": \"q8_0\", which stores a token in about half the memory, " +
+                  (tokens * kKvKibFp16 / kKvKibQ8 >= whole ? std::string("all of them")
+                                                           : "about " + kt(tokens * kKvKibFp16 / kKvKibQ8))));
+}
+
+bool ModelReport::shares(int lo, int hi, double& w2, double& kv1, double& kv2) const {
+    // a layer split's two shares: the layers' weights (the file's other tensors with the first card's) and their
+    // full-attention applications' K and V a token
+    w2 = kv1 = kv2 = 0;
+    if (lo < 0 || hi < lo || (size_t) hi >= m.layer_bytes.size()) return false;
+    const double pair = (double) m.cell_pair_bytes * (q8 ? kKvKibQ8 / kKvKibFp16 : 1.0);
+    for (size_t l = 0; l < m.layer_bytes.size(); ++l) {
+        const bool there = (int) l >= lo && (int) l <= hi;
+        if (there) w2 += (double) m.layer_bytes[l];
+        (there ? kv2 : kv1) += pair * m.layer_full[l];
+    }
+    return kv1 > 0 && kv2 > 0;
+}
+
+void ModelReport::inkling() {
+    json probe = c;   // the drafter as the start finds it
+    const std::string line = resolve_drafter(probe, m.arch);
+    const std::vector<std::string> pa = engine_args(probe);
+    auto arg = [&](const char* flag) {
+        const auto at = std::find(pa.begin(), pa.end(), flag);
+        return at != pa.end() && at + 1 != pa.end() ? *(at + 1) : std::string();
+    };
+    q8 = arg("--kv") == "q8_0";
+    per = (q8 ? kKvKibQ8 : kKvKibFp16) * 1024.0;
+    reach_set = arg("--dspark-reach").empty() ? -1 : std::atoll(arg("--dspark-reach").c_str());
+    ctx_set = std::atoll(arg("--max-context").c_str());
+    drafter_named = drafter_arg(pa);   // (--drafter, or an earlier name of it)
+    drafter = drafter_at(false);
+    whole = (double) (m.context > 0 ? m.context : inkling2::kTrainedContext);
+    auto bare = [](const std::string& l) { return std::string(after_prefix(l, kLogPrefix).value_or(l)); };
+    if (!drafter_named.empty()) say(!line.empty() ? "  " + bare(line) : "  drafter: " + drafter_named);
+    else if (!line.empty()) say("  " + bare(line));
+    for (const std::string& card : engine_cards(c)) {
+        program::GpuCard gc;
+        std::string e;
+        if (program::parse_gpu_card(card.c_str(), gc, e) && gc.reserve)
+            kept.emplace_back(gc.name, (double) *gc.reserve);
+    }
+    if (const json& v = jget(c, "vision");
+        v.is_object() && truthy(jget(v, "gpu")) && !truthy(jget(v, "lend")) && !jget(v, "cuda_device").is_null()) {
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(u8_path(jstr(v, "mmproj")), ec);
+        enc_gpu = find_gpu(str_of(v["cuda_device"]), gpus);
+        enc = ec ? 0.0 : (double) size + kEncoderSlackMiB * kMiB;
+    }
+    if (main != nullptr)
+        room = (double) main->memory_mib * kMiB - (double) m.bytes - drafter - kInkBesideModelGiB * kGiB -
+               beside_it(*main) - keeps(*main);
+    for (size_t i = 1; i < on.size(); ++i)
+        if (const GpuInfo* g = gpu_by_index(gpus, on[i]); g != nullptr && g->index != split_gpu && g->index != xgpu) {
+            rooms.emplace_back(
+                g, std::max(0.0, (double) g->memory_mib * kMiB - kInkOtherCardGiB * kGiB - beside_it(*g) - keeps(*g)));
+            others += rooms.back().second;
+        }
+    if (split_card != nullptr) ink_split();
+    else if (main != nullptr && room < (on.size() > 1 ? kLeastCellsShared : kLeastCellsAlone) * per) ink_in_ram();
+    else if (main != nullptr) ink_whole();
+}
+
+void ModelReport::ink_split() {
+    // A layer split: the model's weights are over the two cards, each with its layers' cells.  The two hold the cells
+    // of as many tokens as the fuller one has room for; the other holds older cells of every application in what it
+    // has free (less the room a longer prompt's chunks take), and the cards after them hold more.
+    const GpuInfo* g = split_card;
+    double w2 = 0, kv1 = 0, kv2 = 0;
+    if (main != nullptr && shares(split_lo, split_hi, w2, kv1, kv2)) {
+        const double r1 = (double) main->memory_mib * kMiB - ((double) m.bytes - w2) - drafter -
+                          kInkSplitFirstGiB * kGiB - beside_it(*main) - keeps(*main);
+        // (a card that draws the desktop and has a reserve= keeps that free beside the desktop's own)
+        bool reserved = false;
+        for (const auto& [name, bytes] : kept)
+            reserved = reserved || (name != "auto" && find_gpu(name, gpus) == g->index);
+        const double r2 = (double) g->memory_mib * kMiB - w2 - kInkSplitSecondGiB * kGiB - beside_it(*g) - keeps(*g) -
+                          (g->display && reserved ? kInkDesktopReserveGiB * kGiB : 0.0);
+        const double near_ = std::max(0.0, std::min(r1 / kv1, r2 / kv2));
+        const bool first_spare = r1 - near_ * kv1 >= r2 - near_ * kv2;
+        const double spare =
+            std::max(0.0, (first_spare ? r1 - near_ * kv1 : r2 - near_ * kv2) - kInkSplitPromptGiB * kGiB) / per;
+        say("  VRAM: layers " + split_layers + " on " + no(*g) + " (" + gib(w2) + "), the other layers on " +
+            no(*main) + " (" + gib((double) m.bytes - w2) + "), each card with the context of its own layers");
+        context(near_ + spare + others / per, "");
+    } else {
+        say("  VRAM: layers " + split_layers + " on " + no(*g) + ", the other layers on " +
+            (main != nullptr ? no(*main) : std::string("the first card")) +
+            ", each card with the context of its own layers");
+        say("  context: what the cards hold between them, which the engine's start says");
+    }
+}
+
+void ModelReport::ink_in_ram() {
+    // A card smaller than the model and the least context: the experts in RAM, the card's VRAM for those used most
+    // (fewer as the context grows); the ones RAM has no room for stay on the card.
+    const double experts = (double) m.expert_bytes, dense = (double) m.bytes - experts;
+    const double beside = (double) main->memory_mib * kMiB - dense - drafter_at(true) -
+                          (main->display ? kInkDenseDesktopGiB : kInkDenseHeadlessGiB) * kGiB;
+    const int64_t reserve_mib = core::CacheOptions{}.ram_reserve_mib;   // (--ram-reserve-mib's default)
+    uint64_t avail = ram_free.value_or(0);
+    const double ram = ram_free || platform::available_ram(avail)
+                           ? std::max(0.0, (double) avail - (double) (reserve_mib >> 10) * kGiB)
+                           : experts;
+    const double alone = std::max(0.0, experts - ram);
+    const double first =
+        std::max(0.0, std::min(experts, beside - (on.size() > 1 ? kLeastCellsShared : kLeastCellsAlone) * per));
+    say("  VRAM: the model does not fit " + no(*main) + " beside a context, so the card keeps its dense weights (" +
+        gib(dense) + ") and the experts used most: about " + gib(first) + " of the " + gib(experts) +
+        " of experts with a short context, fewer as the context grows");
+    say("  RAM: " +
+        (alone > 0 ? gib(ram) + " of the experts (no more is free above the " + std::to_string(reserve_mib >> 10) +
+                         " GiB left to the system: \"ram-reserve-mib\"), the other " + gib(alone) + " on " + no(*main) +
+                         " alone"
+                   : "all " + gib(experts) + " of experts, pinned") +
+        "; the CPU computes the experts a token needs that the GPU does not hold");
+    context((std::max(0.0, beside - alone) + others) / per, (rooms.empty() ? std::string() : on_others() + ", ") +
+                                                                "up to " + kt(std::max(0.0, beside - alone) / per) +
+                                                                " on " + no(*main) + " in place of experts");
+    // (the start's own split: the looped layers on a card after it - the fastest link of those that hold their
+    // share - where the first would keep under four fifths of the experts and both cards hold their shares of the
+    // fewest cells: 32,768 tokens', a few units' where cards after them take cells)
+    double w2 = 0, kv1 = 0, kv2 = 0;
+    const GpuInfo* next = on.size() > 1 ? gpu_by_index(gpus, on[1]) : nullptr;
+    const double least = on.size() > 2 ? kLeastCellsShared : kLeastCellsAlone;
+    if (next != nullptr && first < kMoveBelowShare * experts && shares(m.loop_first, m.loop_last, w2, kv1, kv2) &&
+        (double) next->memory_mib * kMiB - w2 - kInkSplitSecondGiB * kGiB - keeps(*next) > least * kv2 &&
+        (double) main->memory_mib * kMiB - ((double) m.bytes - w2) - drafter - kInkSplitFirstGiB * kGiB - keeps(*main) >
+            least * kv1)
+        say("  note: with about " + std::to_string((long long) (100.0 * first / std::max(1.0, experts))) +
+            "% of the experts on " + no(*main) + " (under " + std::to_string(std::lround(kMoveBelowShare * 100)) +
+            "%), the engine's start moves layers " + std::to_string(m.loop_first) + "-" + std::to_string(m.loop_last) +
+            " (" + gib(w2) + ") to " + gpu_line(*next) +
+            " instead and keeps every expert on a GPU; its start says which it chose "
+            "(\"layer-split\": 0 keeps the experts in RAM)");
+    if (alone > first)
+        stops.push_back("the model's " + gib(experts) + " of experts fit neither " + gpu_line(*main) +
+                        " nor the RAM that is free: a smaller quant of the model");
+}
+
+void ModelReport::ink_whole() {
+    say("  VRAM: the whole model on " + no(*main) + " (" +
+        gib((double) m.bytes + drafter + kInkBesideModelGiB * kGiB + beside_it(*main)) + " with its buffers" +
+        (drafter > 0 ? " and the drafter" : "") + "), the rest of the card's " + gib((double) main->memory_mib * kMiB) +
+        " for the context");
+    context((std::max(0.0, room) + others) / per,
+            kt(room / per) + " on " + no(*main) + (rooms.empty() ? "" : ", " + on_others()));
+}
+
+void ModelReport::layered() {
+    // Hy4-flash, Qwen3.6, Qwen3.8-27B: the layers over the GPUs, the experts they cannot hold in RAM
+    const bool hy4 = family == ModelFamily::HyV4Flash;
+    double vram = 0;
+    for (const int i : on)
+        if (const GpuInfo* g = gpu_by_index(gpus, i)) vram += (double) g->memory_mib * kMiB;
+    const bool fits = (double) m.bytes <= vram;
+    const std::string lead = main != nullptr ? "GPU " + std::to_string(main->index) : std::string("its first GPU");
+    if (hy4)
+        say("  VRAM: " + lead +
+            " holds the dense weights and the context, the GPUs' other memory the experts used most (the model is " +
+            gib((double) m.bytes) + ", its GPUs " + gib(vram) + " in all)");
+    else
+        say("  VRAM: the model (" + gib((double) m.bytes) +
+            (fits ? ") fits its GPUs (" : ") is larger than its GPUs (") + gib(vram) + " in all)" +
+            (fits                 ? ": its layers go to as few of them as hold them with the context"
+             : m.expert_bytes > 0 ? ": the experts they cannot hold stay in RAM"
+                                  : ""));
+    if (m.expert_bytes > 0 && !fits) {
+        const platform::RamFit ram = platform::ram_fit(m.expert_bytes);
+        say("  RAM: up to " + gib((double) m.expert_bytes) + " of experts, those the GPUs do not hold");
+        if (ram.too_much()) stops.push_back(ram.say("the model's experts", "a smaller quant of the model takes less"));
+    }
+    if (hy4) hy4_drafts();
+    else mtp_drafts();
+}
+
+void ModelReport::hy4_drafts() {
+    // its drafts as the start takes them: DFly2 named or found beside the model, else its MTP block
+    json probe = c;
+    const std::string line = resolve_drafter(probe, m.arch);
+    const std::vector<std::string> pa = engine_args(probe);
+    std::string per_step;
+    for (size_t i = 0; i + 1 < pa.size(); ++i)
+        if (pa[i] == "--drafts-per-step") per_step = pa[i + 1];
+    const std::string dfly = drafter_arg(pa);
+    if (!line.empty()) say("  " + std::string(after_prefix(line, kLogPrefix).value_or(line)));
+    if (per_step.empty() || per_step == "0") say("  drafts: none (--drafts-per-step N: up to N a window)");
+    else if (!dfly.empty())
+        say("  drafts: DFly2 (" + dfly + "), up to " + per_step +
+            " a window, in place of the file's MTP block (its 3.6 GiB of RAM not loaded; ~0.8 GiB of the first GPU)");
+    else if (std::find(pa.begin(), pa.end(), "--no-mtp") != pa.end())
+        say("  drafts: none (--no-mtp, and no DFly2 beside the model)");
+    else
+        say("  drafts: the file's MTP block, up to " + per_step +
+            " a window (no DFly2 beside the model: its shard and config.json there, or in a folder inside the model's, "
+            "draft in its place)");
+}
+
+void ModelReport::mtp_drafts() {
+    // Qwen3.6 / Qwen3.8-27B: the file's MTP block drafts, where it holds one
+    const std::vector<std::string> pa = engine_args(c);
+    std::string per_step;
+    for (size_t i = 0; i + 1 < pa.size(); ++i)
+        if (pa[i] == "--drafts-per-step") per_step = pa[i + 1];
+    if (m.mtp_layers <= 0)
+        say("  drafts: none (the file holds no MTP block, as a model converted without it: one token a step)");
+    else if (per_step.empty() || per_step == "0")
+        say("  drafts: none (--drafts-per-step N: up to N a window from the file's MTP block)");
+    else say("  drafts: the file's MTP block, up to " + per_step + " a window");
+}
+
+void ModelReport::pictures() {
+    const json& v = jget(c, "vision");
+    if (!v.is_object()) {
+        // why: none asked for, none built, or the projectors beside the model (mmproj*.gguf) and why each is none the
+        // start would take
+        std::string why;
+        if (v.is_boolean() && !v.get<bool>()) {
+            why = "--no-mmproj";
+        } else if (!vision_built()) {
+            why = vision_not_built();
+        } else {
+            std::error_code ec;
+            bool usable = false;
+            for (fs::directory_iterator it(u8_path(m.path).parent_path(), ec), end; !ec && it != end;
+                 it.increment(ec)) {
+                const std::string name = u8_str(it->path().filename());
+                if (!starts_with(lower(name), "mmproj") || !ends_with(lower(name), ".gguf") || !it->is_regular_file(ec))
+                    continue;
+                if (const std::string p = projector_problem(u8_str(it->path()), m); p.empty()) usable = true;
+                else why += (why.empty() ? "" : "; ") + name + ": " + p;
+            }
+            if (usable) why = "the config names no projector; --mmproj names one";
+            else if (why.empty()) why = "no image projector, an mmproj*.gguf made for the model, beside it";
+        }
+        say("  pictures: off (" + why + ")");
+        return;
+    }
+    const std::string mmproj = jstr(v, "mmproj");
+    const std::string why = projector_problem(mmproj, m);
+    if (!why.empty()) stops.push_back("the vision section's projector " + mmproj + ": " + why);
+    if (!vision_built()) stops.push_back(std::string("the config has a \"vision\" section, and ") + vision_not_built());
+    // (the encoder's card by its number and name, as the line that says where the model runs names them)
+    std::string card = jget(v, "cuda_device").is_null() ? std::string("a GPU") : str_of(v["cuda_device"]);
+    if (const int i = jget(v, "cuda_device").is_null() ? -1 : find_gpu(card, gpus); i >= 0)
+        if (const GpuInfo* g = gpu_by_index(gpus, i)) card = gpu_line(*g);
+    say("  pictures: " + mmproj + ", encoded " +
+        (truthy(jget(v, "gpu"))
+             ? "on " + card +
+                   (truthy(jget(v, "lend"))
+                        ? ", in VRAM borrowed from the engine for each new picture where it can lend"
+                        : "")
+             : "on the CPU (" + (jget(v, "threads").is_null() ? std::string("its default") : str_of(v["threads"])) +
+                   " threads)"));
+}
+}   // namespace
+
+ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
+    ModelCheck out;
+    const std::string path = model_file(c);
+    ModelFacts m;
+    try {
+        m = read_model(path);
+    } catch (const std::exception& e) {
+        out.refused = e.what();
+        out.stops.push_back(path + ": " + e.what());
+    }
+    if (m.path.empty()) return out;
+    say("Model: " + m.path);
+    say("  " + (m.name.empty() ? std::string("(no name)") : m.name) + ", architecture " + m.arch +
+        (m.quantized_by.empty() ? "" : ", quantized by " + m.quantized_by) + ": " + std::to_string(m.shards.size()) +
+        (m.shards.size() == 1 ? " file, " : " shards, ") + gb((double) m.bytes));
+    if (m.unsupported.empty()) {
+        // what the engine's load refuses of the file, read from its headers as it reads them: the options the start
+        // would give it, the drafter found beside the model among them
+        json probe = c;
+        (void) resolve_draft_layer(probe, m.arch);
+        (void) resolve_drafter(probe, m.arch);
+        m.unsupported = core::model_file_problem(m.path, core::file_check_options(engine_args(probe)));
+    }
+    if (!m.unsupported.empty()) {   // (where it would run and what it would take: moot)
+        out.refused = m.unsupported;
+        out.stops.push_back("the engine does not read this file: " + m.unsupported);
+        return out;
+    }
+    try {
+        (void) Tokenizer::from_gguf(m.path);
+    } catch (const std::exception& e) {
+        out.stops.push_back(std::string("its tokenizer: ") + e.what());
+    }
+    report_model(c, gpus, m, out.stops);
     return out;
+}
+
+void report_model(const json& cfg, const std::vector<GpuInfo>& gpus, const ModelFacts& m,
+                  std::vector<std::string>& stops, std::optional<uint64_t> ram_free) {
+    ModelReport(cfg, gpus, m, stops, ram_free).say_all();
 }
 
 bool check_report(const json* cfg, const std::vector<GpuInfo>& gpus, const std::string& model_error,

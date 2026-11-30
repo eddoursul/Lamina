@@ -7,6 +7,7 @@
 #include "json.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -33,6 +34,7 @@ struct ModelFacts {
     std::string arch, name, quantized_by;
     int64_t n_embd = 0;          ///< <arch>.embedding_length: a projector made for it has that projection_dim
     int64_t mtp_layers = 0;      ///< <arch>.nextn_predict_layers: the MTP blocks the file holds (0: none)
+    int64_t context = 0;         ///< <arch>.context_length: the context it was trained for (0: the file names none)
     uint64_t bytes = 0;          ///< the shards' size
     uint64_t expert_bytes = 0;   ///< its routed experts' tensors (blk.N.ffn_{gate,up,down,gate_up}_exps)
     /// Inkling 2: a layer's tensors (blk.N.*), the full-attention applications it makes a token (0: a window layer;
@@ -127,5 +129,10 @@ struct ModelCheck {
 /// (core::model_file_problem, with the config's engine options), where it runs, what it takes of this PC, its drafter
 /// and its pictures
 ModelCheck check_model(const json& cfg, const std::vector<GpuInfo>& gpus);
+/// check_model's summary past the file's checks: where the start puts the model, what it takes of the cards and the
+/// RAM, its drafts and its pictures (said), and why it would not start (in `stops`). `ram_free`: the RAM available
+/// (nullopt: this PC's)
+void report_model(const json& cfg, const std::vector<GpuInfo>& gpus, const ModelFacts& m,
+                  std::vector<std::string>& stops, std::optional<uint64_t> ram_free = std::nullopt);
 
 }   // namespace lamina

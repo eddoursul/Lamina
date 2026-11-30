@@ -5,6 +5,7 @@
 // over an earlier one, an earlier config's GPU flags as cards, and the Settings view's
 // reserve on the main card.  The projectors are small GGUF headers written here.  (CPU only.)
 #include "config.hpp"
+#include "log.hpp"
 #include "model_config.hpp"
 #include "process.hpp"
 #include "runconfig.hpp"
@@ -105,6 +106,23 @@ lamina::GpuInfo gpu(int index, const char* name, const char* uuid, int64_t mib, 
 std::vector<std::string> args(const json& cfg) {
     std::vector<std::string> out;
     for (const auto& a : cfg["args"]) out.push_back(a.get<std::string>());
+    return out;
+}
+
+/// lamina check's lines for a model's facts (report_model) on `gpus`, the RAM free `ram_free`; `stops`: why it would
+/// not start
+std::string report_lines(const json& cfg, const std::vector<lamina::GpuInfo>& gpus, const lamina::ModelFacts& m,
+                         uint64_t ram_free, std::vector<std::string>* stops = nullptr) {
+    std::string out;
+    std::vector<std::string> st;
+    {
+        const lamina::SayRedirect lines([&](std::string_view text, bool) {
+            out += text;
+            out += "\n";
+        });
+        lamina::report_model(cfg, gpus, m, st, ram_free);
+    }
+    if (stops != nullptr) *stops = st;
     return out;
 }
 
@@ -675,6 +693,92 @@ int main() {
         std::ofstream(hidden / "config.json") << "{\"dfly_target_kv_layers\": [25]}";
         json h7 = {{"model", (hy2 / "h.gguf").string()}, {"args", {"--drafts-per-step", "4"}}};
         CHECK(lamina::resolve_drafter(h7, "hy_v4_flash").empty() && args(h7).size() == 2);
+    }
+
+    {   // lamina check on Inkling 2: a made-up file's facts (no file: nothing beside it is found) on made-up cards
+        lamina::ModelFacts ink;
+        ink.path = (dir / "inkling" / "Inkling-test.gguf").string();
+        ink.arch = "inkling2_loop";
+        ink.name = "Inkling-test";
+        ink.bytes = 16000000000ull;
+        ink.expert_bytes = 13ull << 30;
+        ink.context = 1048576;
+        ink.cell_pair_bytes = 4096;
+        ink.loop_first = 6;
+        ink.loop_last = 17;
+        for (int l = 0; l < 24; ++l) {   // a full-attention layer in four, the looped ones visited twice
+            ink.layer_bytes.push_back(600000000ull);
+            ink.layer_full.push_back(l % 4 != 3 ? 0 : l >= 6 && l <= 17 ? 2 : 1);
+        }
+        const std::vector<lamina::GpuInfo> cards = {
+            gpu(0, "RTX 5070 Ti", "GPU-b", 16303, 120, true), gpu(1, "RTX 3090", "GPU-a", 24576, 86, false),
+            gpu(2, "RTX 3090", "GPU-c", 24576, 86, false), gpu(3, "RTX 3060", "GPU-d", 12288, 86, false)};
+        auto ink_cfg = [&](json on, std::vector<std::string> more = {}) {
+            json a = json::array({"--drafts-per-step", "0"});
+            for (const std::string& x : more) a.push_back(x);
+            return json{{"model", ink.path}, {"gpu", std::move(on)}, {"args", a}, {"vision", false}};
+        };
+        const uint64_t plenty = 100ull << 30, short_ = 8ull << 30;
+        const json split = json::array({"GPU-a", {{"id", "GPU-b"}, {"layers", "6-17"}, {"reserve", "4G"}}, "GPU-c"});
+        struct Case {
+            const char* name;
+            json c;
+            uint64_t ram;
+            std::string want;
+        };
+        const std::vector<Case> all = {
+            {"one", ink_cfg(json::array({"GPU-a"})), plenty,
+             "  runs on GPU 1 (RTX 3090)\n"
+             "  VRAM: the whole model on GPU 1 (16.4 GiB with its buffers), the rest of the card's 24.0 GiB for the context\n"
+             "  context: about 226K of the model's 1,048,576 tokens fit (226K on GPU 1); with \"kv\": \"q8_0\", which stores a token in about half the memory, about 426K\n"
+             "  pictures: off (--no-mmproj)\n"},
+            {"one-q8", ink_cfg(json::array({"GPU-a"}), {"--kv", "q8_0"}), plenty,
+             "  runs on GPU 1 (RTX 3090)\n"
+             "  VRAM: the whole model on GPU 1 (16.4 GiB with its buffers), the rest of the card's 24.0 GiB for the context\n"
+             "  context: about 426K of the model's 1,048,576 tokens fit (426K on GPU 1)\n"
+             "  pictures: off (--no-mmproj)\n"},
+            {"two", ink_cfg(json::array({"GPU-a", "GPU-c"})), plenty,
+             "  runs on GPU 1 (RTX 3090), the context also on GPU 2 (RTX 3090)\n"
+             "  VRAM: the whole model on GPU 1 (16.4 GiB with its buffers), the rest of the card's 24.0 GiB for the context\n"
+             "  context: about 957K of the model's 1,048,576 tokens fit (226K on GPU 1, 731K on GPU 2); with \"kv\": \"q8_0\", which stores a token in about half the memory, all of them\n"
+             "  pictures: off (--no-mmproj)\n"},
+            {"split", ink_cfg(split), plenty,
+             "  runs on GPU 1 (RTX 3090), layers 6-17 on GPU 0 (RTX 5070 Ti), the context also on GPU 2 (RTX 3090)\n"
+             "  VRAM: layers 6-17 on GPU 0 (6.7 GiB), the other layers on GPU 1 (8.2 GiB), each card with the context of its own layers\n"
+             "  context: the model's whole context, 1,048,576 tokens, fits\n"
+             "  pictures: off (--no-mmproj)\n"},
+            {"small", ink_cfg(json::array({"GPU-b"})), plenty,
+             "  runs on GPU 0 (RTX 5070 Ti)\n"
+             "  VRAM: the model does not fit GPU 0 beside a context, so the card keeps its dense weights (1.9 GiB) and the experts used most: about 10.0 GiB of the 13.0 GiB of experts with a short context, fewer as the context grows\n"
+             "  RAM: all 13.0 GiB of experts, pinned; the CPU computes the experts a token needs that the GPU does not hold\n"
+             "  context: about 361K of the model's 1,048,576 tokens fit (up to 361K on GPU 0 in place of experts); with \"kv\": \"q8_0\", which stores a token in about half the memory, about 679K\n"
+             "  pictures: off (--no-mmproj)\n"},
+            {"small-short", ink_cfg(json::array({"GPU-b"})), short_,
+             "  runs on GPU 0 (RTX 5070 Ti)\n"
+             "  VRAM: the model does not fit GPU 0 beside a context, so the card keeps its dense weights (1.9 GiB) and the experts used most: about 10.0 GiB of the 13.0 GiB of experts with a short context, fewer as the context grows\n"
+             "  RAM: 2.0 GiB of the experts (no more is free above the 6 GiB left to the system: \"ram-reserve-mib\"), the other 11.0 GiB on GPU 0 alone; the CPU computes the experts a token needs that the GPU does not hold\n"
+             "  context: about 0K of the model's 1,048,576 tokens fit (up to 0K on GPU 0 in place of experts); with \"kv\": \"q8_0\", which stores a token in about half the memory, about 1K\n"
+             "  pictures: off (--no-mmproj)\n"},
+            {"small-first", ink_cfg(json::array({"GPU-b", "GPU-a"})), plenty,
+             "  runs on GPU 0 (RTX 5070 Ti), the context also on GPU 1 (RTX 3090)\n"
+             "  VRAM: the model does not fit GPU 0 beside a context, so the card keeps its dense weights (1.9 GiB) and the experts used most: about 10.5 GiB of the 13.0 GiB of experts with a short context, fewer as the context grows\n"
+             "  RAM: all 13.0 GiB of experts, pinned; the CPU computes the experts a token needs that the GPU does not hold\n"
+             "  context: the model's whole context, 1,048,576 tokens, fits (room for 1,092K: 731K on GPU 1, up to 361K on GPU 0 in place of experts)\n"
+             "  pictures: off (--no-mmproj)\n"},
+            {"small-move", ink_cfg(json::array({"GPU-d", "GPU-a"})), plenty,
+             "  runs on GPU 3 (RTX 3060), the context also on GPU 1 (RTX 3090)\n"
+             "  VRAM: the model does not fit GPU 3 beside a context, so the card keeps its dense weights (1.9 GiB) and the experts used most: about 7.4 GiB of the 13.0 GiB of experts with a short context, fewer as the context grows\n"
+             "  RAM: all 13.0 GiB of experts, pinned; the CPU computes the experts a token needs that the GPU does not hold\n"
+             "  context: about 990K of the model's 1,048,576 tokens fit (731K on GPU 1, up to 258K on GPU 3 in place of experts); with \"kv\": \"q8_0\", which stores a token in about half the memory, all of them\n"
+             "  note: with about 56% of the experts on GPU 3 (under 80%), the engine's start moves layers 6-17 (6.7 GiB) to GPU 1 (RTX 3090) instead and keeps every expert on a GPU; its start says which it chose (\"layer-split\": 0 keeps the experts in RAM)\n"
+             "  pictures: off (--no-mmproj)\n"},
+        };
+        for (const Case& k : all) {
+            std::vector<std::string> stops;
+            const std::string got = report_lines(k.c, cards, ink, k.ram, &stops);
+            CHECK(got == k.want);
+            CHECK(stops.empty() == (std::string(k.name) != "small-short"));
+        }
     }
 
     fs::remove_all(dir, ec);

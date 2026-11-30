@@ -250,7 +250,7 @@ struct Model {
     bool message_start(int32_t t) const {
         return t >= 0 && std::find(std::begin(msg_start), std::end(msg_start), t) != std::end(msg_start);
     }
-    int64_t trained_ctx = 1048576;   // context_length (the model's 1,048,576 where the file says none)
+    int64_t trained_ctx = lamina::inkling2::kTrainedContext;   // context_length (the model's where the file says none)
     // A card smaller than the model and the context asked of it: the experts are in RAM (`arena`, but the ranking's
     // first `n_fixed`, which RAM had no room for: VRAM alone holds those), and the card has the ones used most, as
     // many as its VRAM holds beside the cells - fewer as the context grows (Engine: experts in RAM).  The CPU
