@@ -7,6 +7,7 @@
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/program/gpu_cards.hpp"
+#include "lamina/program/sampling.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -262,5 +263,13 @@ struct Resolved {
 
 /// The tiers by their GPU: the first tier is the second GPU.
 inline constexpr const char* kTierName[lamina::core::kMaxGpuTiers] = {"second", "third", "fourth"};
+
+/// parse_id_list's ids (a request's rule) as the 64-bit list the command line keeps
+inline bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) {
+    std::vector<int32_t> ids;
+    const bool ok = lamina::program::parse_id_list(s, ids, err);
+    out.assign(ids.begin(), ids.end());
+    return ok;
+}
 
 }   // namespace lamina::program
