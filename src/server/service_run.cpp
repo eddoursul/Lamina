@@ -1100,8 +1100,10 @@ void Service::Generation::pass() {
     } catch (const EngineSilent& e) {   // #481: the STOP was never acknowledged: the engine was given up
         finish = "error";
         s.say_died(e);
-        after_pass();
-        if (!leaving && !cancel.is_set()) throw;
+        if (!leaving && !cancel.is_set()) {
+            after_pass();
+            throw;
+        }
     } catch (const EngineDied& e) {
         finish = "error";
         s.say_died(e);
