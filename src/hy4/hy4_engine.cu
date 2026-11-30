@@ -254,6 +254,8 @@ struct CopyQueue {
     }
 };
 
+struct Prompt;
+
 struct Engine {
     Model* m = nullptr;
     int64_t ctx = 0;    // cells of the sparse layers' caches
@@ -928,88 +930,31 @@ struct Engine {
         spare.release_all();
     }
 
-    // ---- a prompt part: chunks through the prompt path (Prompt, when it is set up and the part has chunk_min tokens
-    // or more: pieces as even as chunk_cap allows), else forwards of kMaxT rows
-    std::function<void(const int32_t*, int)> chunk_fn;
+    // ---- a prompt part: chunks through the prompt path (`prompt`, when it is set up and the part has chunk_min
+    // tokens or more: pieces as even as chunk_cap allows), else forwards of kMaxT rows
+    Prompt* prompt = nullptr;
     int64_t chunk_cap = 0, chunk_min = 0;
-    // --prefill-pass: a part of two chunks or more in chunks of up to pass_cap rows while pass_fn(true) has their
-    // buffers (pass_fn(false) after the part gives them back)
+    // --prefill-pass: a part of two chunks or more in chunks of up to pass_cap rows while the prompt path has their
+    // buffers (Prompt::pass_begin; pass_end after the part gives them back)
     int64_t pass_cap = 0;
-    std::function<bool(bool)> pass_fn;
-    /// The read's checkpoints (the conversation cache's, Serve): at each multiple of snap_every it passes and at the
-    /// places in `wanted`; take_snap(p, filled) hands one over - `filled` the buffer a snapshot inside a chunk went
-    /// to (Prompt::run, add_snapshot), null: the state now, at p == pos().  Unset: none taken.
-    std::function<void(int64_t, void*)> take_snap;
-    std::function<void*()> snap_buffer;   // a pinned checkpoint buffer for a snapshot inside a chunk (null: none)
-    int64_t snap_every = 8192;            // --prompt-cache-every (this path's default)
+    /// A read's checkpoints (the conversation cache's, Serve): at each multiple of snap_every it passes and at the
+    /// places in `wanted` (ascending); take(p, filled) hands one over - `filled` the buffer a snapshot inside a chunk
+    /// went to (Prompt::run, add_snapshot), null: the state now, at p == pos(); buffer() a pinned checkpoint buffer
+    /// for a snapshot inside a chunk (null: none)
+    struct Snaps {
+        std::vector<int64_t> wanted;
+        std::function<void(int64_t, void*)> take;
+        std::function<void*()> buffer;
+        bool wants(int64_t p) const { return std::find(wanted.begin(), wanted.end(), p) != wanted.end(); }
+    };
+    int64_t snap_every = 8192;          // --prompt-cache-every (this path's default)
     std::vector<int64_t> chunk_snaps;   // the snapshots inside the next chunk: the multiples of snap_every, `wanted`'s
-    std::vector<int64_t> wanted;        // the next read's places besides the multiples (request()), ascending
     std::vector<std::pair<int64_t, void*>> inside;   // the chunk's snapshots taken and their buffers, until it ends
-    bool wanted_at(int64_t p) const { return std::find(wanted.begin(), wanted.end(), p) != wanted.end(); }
-    /// n tokens into the state; `on(done)` after each piece (false: stop there).  Returns the logits row of the last
-    /// token (host_logits), -1 when stopped first.
-    int feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on) {
-        int64_t done = 0;
-        int last = 0;
-        while (done < n) {
-            // the prompt path: the rest in pieces as even as chunk_cap allows, a piece that crosses a multiple of
-            // snap_every taking its checkpoint there; the decode's forwards: a segment up to the next multiple (a
-            // checkpoint there) or the end
-            const int64_t p = pos();
-            const bool chunks = chunk_fn && n - done >= chunk_min;
-            if (chunks && base_lent && base_fn) base_fn(false);
-            const int64_t seg = chunks ? n - done : std::min<int64_t>(n - done, (p / snap_every + 1) * snap_every - p);
-            const bool passes = chunks && pass_fn && pass_cap > chunk_cap && seg >= 2 * chunk_cap && pass_fn(true);
-            const int64_t step = passes   ? pass_cap
-                                 : chunks ? chunk_cap
-                                          : kMaxT,
-                          pieces = (seg + step - 1) / step, size = (seg + pieces - 1) / pieces;
-            struct PassEnd {   // the pass's buffers back however the part ends
-                const std::function<bool(bool)>* fn;
-                ~PassEnd() {
-                    if (fn) (*fn)(false);
-                }
-            } pass_end{passes ? &pass_fn : nullptr};
-            for (int64_t sd = 0; sd < seg;) {
-                const int T = (int) std::min<int64_t>(size, seg - sd);
-                settle(false);
-                if (moves_waiting()) {   // the slots it empties idle first: the last piece's work done
-                    CK(cudaStreamSynchronize(st));
-                    pump();
-                }
-                if (chunks) {
-                    const int64_t p0 = pos();
-                    chunk_snaps.clear();
-                    if (take_snap) {
-                        for (int64_t mk = (p0 / snap_every + 1) * snap_every; mk < p0 + T; mk += snap_every)
-                            chunk_snaps.push_back(mk);
-                        for (const int64_t w : wanted)
-                            if (w > p0 && w < p0 + T && w % snap_every != 0) chunk_snaps.push_back(w);
-                        std::sort(chunk_snaps.begin(), chunk_snaps.end());
-                    }
-                    chunk_fn(toks + done + sd, T);
-                    chunk_snaps.clear();
-                    for (const auto& [at, buf] : inside) take_snap(at, buf);   // (in order)
-                    inside.clear();
-                    // the piece ends at a multiple, or where a wanted one is
-                    if (take_snap && (pos() % snap_every == 0 || wanted_at(pos())) && done + sd + T < n)
-                        take_snap(pos(), nullptr);
-                } else {
-                    const int64_t p0 = pos();
-                    forward(toks + done + sd, T);
-                    if (drafts_on && m->has_mtp) mtp_catch_up(toks + done + sd, T, p0);
-                }
-                sd += T;
-                last = chunks ? 0 : T - 1;
-                if (on && !on(done + sd) && done + sd < n) return -1;
-            }
-            done += seg;
-            if (take_snap && !chunks && pos() % snap_every == 0 && done < n) take_snap(pos(), nullptr);
-        }
-        return last;
-    }
-    /// A snapshot taken inside a chunk at `p` (Prompt::run) into `buf`, snap_buffer()'s, laid out as state_out lays
-    /// a checkpoint out: for take_snap once the chunk has run
+    /// n tokens into the state; `on(done)` after each piece (false: stop there); `snaps`: the read's checkpoints
+    /// (null: none taken).  Returns the logits row of the last token (host_logits), -1 when stopped first.
+    int feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on, const Snaps* snaps = nullptr);
+    /// A snapshot taken inside a chunk at `p` (Prompt::run) into `buf`, Snaps::buffer()'s, laid out as state_out lays
+    /// a checkpoint out: for Snaps::take once the chunk has run
     void add_snapshot(int64_t p, void* buf) { inside.emplace_back(p, buf); }
 
     // ---- the state the conversation cache keeps (Cache, Serve).  The sparse layers' cells and the pooled keys are by
@@ -2750,15 +2695,13 @@ struct Engine {
     }
 
     // --prefill-lend: an answer that has run lend_after tokens lends the prompt path's buffers (lend_bytes) to the main
-    // GPU's slots, which may then grow lend_slots past s_max; the next prompt part takes them back (base_fn)
+    // GPU's slots, which may then grow lend_slots past s_max; the next prompt part takes them back (Prompt::base_give,
+    // base_take)
     int64_t lend_after = 0;
     size_t lend_bytes = 0;
     int lend_slots = 0;
     bool base_lent = false;
-    std::function<void(bool)> base_fn;   // true: give (an answer's tokens), false: take (a prompt part)
-    void maybe_lend(int64_t produced) {
-        if (lend_after > 0 && !base_lent && produced >= lend_after && base_fn) base_fn(true);
-    }
+    void maybe_lend(int64_t produced);
     // --warm-ms: a request after a pause keeps every GPU running that long from its start (warm_up), on a stream a GPU
     int warm_ms = 500;
     std::vector<cudaStream_t> warm_st;
@@ -3361,9 +3304,9 @@ struct Prompt {
         }
     }
 
-    /// T rows (tokens toks at positions pos() ..) through the
-    /// model; the last row's logits into the engine's logits row 0.
-    void run(const int32_t* toks, int T) {
+    /// T rows (tokens toks at positions pos() ..) through the model; the last row's logits into the engine's logits
+    /// row 0; the snapshots inside the chunk (Engine::chunk_snaps) into `snaps`' buffers.
+    void run(const int32_t* toks, int T, const Engine::Snaps* snaps) {
         const auto& g = m->g;
         if (T > rows_now) {
             std::fprintf(stderr, "lamina: a prompt chunk of %d rows, its buffers %d\n", T, rows_now);
@@ -3524,7 +3467,7 @@ struct Prompt {
             uint8_t* sd = snap_devs[si];
             // each to a pinned checkpoint buffer of the cache's, its header saying no logits follow (none to give:
             // not taken)
-            auto* const ck_host = static_cast<uint8_t*>(E.snap_buffer ? E.snap_buffer() : nullptr);
+            auto* const ck_host = static_cast<uint8_t*>(snaps && snaps->buffer ? snaps->buffer() : nullptr);
             if (ck_host == nullptr) continue;
             for (const Layer& l : E.cl) {   // tails as they are (a snapshot at a multiple of the pool reads none)
                 if (!l.has_idx) continue;
@@ -4090,6 +4033,71 @@ struct Prompt {
     }
 };
 
+int Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on, const Snaps* snaps) {
+    int64_t done = 0;
+    int last = 0;
+    while (done < n) {
+        // the prompt path: the rest in pieces as even as chunk_cap allows, a piece that crosses a multiple of
+        // snap_every taking its checkpoint there; the decode's forwards: a segment up to the next multiple (a
+        // checkpoint there) or the end
+        const int64_t p = pos();
+        const bool chunks = prompt != nullptr && n - done >= chunk_min;
+        if (chunks && base_lent) prompt->base_take();
+        const int64_t seg = chunks ? n - done : std::min<int64_t>(n - done, (p / snap_every + 1) * snap_every - p);
+        const bool passes = chunks && pass_cap > chunk_cap && seg >= 2 * chunk_cap && prompt->pass_begin();
+        const int64_t step = passes   ? pass_cap
+                             : chunks ? chunk_cap
+                                      : kMaxT,
+                      pieces = (seg + step - 1) / step, size = (seg + pieces - 1) / pieces;
+        struct PassEnd {   // the pass's buffers back however the part ends
+            Prompt* p;
+            ~PassEnd() {
+                if (p) p->pass_end();
+            }
+        } pass_end{passes ? prompt : nullptr};
+        for (int64_t sd = 0; sd < seg;) {
+            const int T = (int) std::min<int64_t>(size, seg - sd);
+            settle(false);
+            if (moves_waiting()) {   // the slots it empties idle first: the last piece's work done
+                CK(cudaStreamSynchronize(st));
+                pump();
+            }
+            if (chunks) {
+                const int64_t p0 = pos();
+                chunk_snaps.clear();
+                if (snaps) {
+                    for (int64_t mk = (p0 / snap_every + 1) * snap_every; mk < p0 + T; mk += snap_every)
+                        chunk_snaps.push_back(mk);
+                    for (const int64_t w : snaps->wanted)
+                        if (w > p0 && w < p0 + T && w % snap_every != 0) chunk_snaps.push_back(w);
+                    std::sort(chunk_snaps.begin(), chunk_snaps.end());
+                }
+                prompt->run(toks + done + sd, T, snaps);
+                chunk_snaps.clear();
+                for (const auto& [at, buf] : inside) snaps->take(at, buf);   // (in order)
+                inside.clear();
+                // the piece ends at a multiple, or where a wanted one is
+                if (snaps && (pos() % snap_every == 0 || snaps->wants(pos())) && done + sd + T < n)
+                    snaps->take(pos(), nullptr);
+            } else {
+                const int64_t p0 = pos();
+                forward(toks + done + sd, T);
+                if (drafts_on && m->has_mtp) mtp_catch_up(toks + done + sd, T, p0);
+            }
+            sd += T;
+            last = chunks ? 0 : T - 1;
+            if (on && !on(done + sd) && done + sd < n) return -1;
+        }
+        done += seg;
+        if (snaps && !chunks && pos() % snap_every == 0 && done < n) snaps->take(pos(), nullptr);
+    }
+    return last;
+}
+
+void Engine::maybe_lend(int64_t produced) {
+    if (lend_after > 0 && !base_lent && produced >= lend_after && prompt) prompt->base_give();
+}
+
 // ------------------------------------------------------------------------------------------------ serve
 /// lamina's engine protocol, one request at a time: GEN <max_new> [key=value ...] <ids>, or with --vision GENI
 /// <max_new> [keys] <file> <ids> (the file lamina-vision's rows of the prompt's pictures) -> RESUME (the tokens the
@@ -4325,14 +4333,14 @@ struct Serve {
         // that message again after each new turn leaves the prompt there); a place where the prompt leaves the request
         // before up to kNearStart cells into that message (a sibling's: its role, the words the two share) taken at the
         // message's start instead, which serves both
+        Engine::Snaps snaps;
         {
             const int64_t n = (int64_t) ids.size();
-            E.wanted.clear();
             auto want = [&](int64_t place, int64_t past) {
                 const int64_t at = place / g.idx_pool * g.idx_pool;
                 if (cache && at > (int64_t) reuse + past && at < n && at % E.snap_every != 0 &&
-                    !cache->has_checkpoint(at) && !E.wanted_at(at))
-                    E.wanted.push_back(at);
+                    !cache->has_checkpoint(at) && !snaps.wants(at))
+                    snaps.wanted.push_back(at);
             };
             for (int64_t i = geni ? n : 0; i-- > 0;)
                 if (ir.cell_row[(size_t) i] >= 0) {
@@ -4367,7 +4375,7 @@ struct Serve {
             want(fork, lamina::core::kMarkReach);
             if (mm.msg_end > 0) want(mm.msg_end, lamina::core::kMarkReach);
             if (last_msg > 0) want(last_msg, lamina::core::kMarkReach);
-            std::sort(E.wanted.begin(), E.wanted.end());
+            std::sort(snaps.wanted.begin(), snaps.wanted.end());
             prev_prompt = ids;
         }
         int64_t noted = (int64_t) reuse;   // the cache has the tokens up to `noted`
@@ -4377,27 +4385,27 @@ struct Serve {
             noted = upto;
         };
         if (cache) {
-            E.take_snap = [&](int64_t at, void* filled) {
+            snaps.take = [&](int64_t at, void* filled) {
                 note(at);
                 cache->checkpoint(at, filled);
             };
-            E.snap_buffer = [&] { return cache->prepare_more(); };
+            snaps.buffer = [&] { return cache->prepare_more(); };
         }
         E.img = geni ? &ir : nullptr;
         E.dump_route(2, 0, 0, nullptr);
-        const int last = E.feed(ids.data() + reuse, fresh, [&](int64_t d) {
-            done = d;
-            if (done == fresh || ms_since(last_pp) > 250) {
-                serve_print("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh, ms_since(t0),
-                            (double) done / std::max(1e-9, ms_since(t0) / 1000.0));
-                last_pp = Clock::now();
-            }
-            return !in->stop.load();
-        });
+        const int last = E.feed(
+            ids.data() + reuse, fresh,
+            [&](int64_t d) {
+                done = d;
+                if (done == fresh || ms_since(last_pp) > 250) {
+                    serve_print("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh, ms_since(t0),
+                                (double) done / std::max(1e-9, ms_since(t0) / 1000.0));
+                    last_pp = Clock::now();
+                }
+                return !in->stop.load();
+            },
+            cache ? &snaps : nullptr);
         E.img = nullptr;
-        E.wanted.clear();
-        E.take_snap = nullptr;
-        E.snap_buffer = nullptr;
         note((int64_t) reuse + done);
         E.trace_print("the prompt");
         const bool cancelled = last < 0;
@@ -4723,18 +4731,9 @@ int run_engine(int argc, char** argv, bool check_only) {
     // the MTP block kept up catches up over a chunk's rows at once: no passes past --prefill's
     const bool mtp_kept = E.drafts_on && m.has_mtp;
     if (prefill > 0 && P.init(prefill, tier_devs, mtp_kept ? 0 : prefill_pass)) {
-        E.chunk_fn = [&P](const int32_t* t, int n) { P.run(t, n); };
+        E.prompt = &P;
         E.chunk_cap = P.cap;
         E.pass_cap = P.pass;
-        E.base_fn = [&P](bool give) {
-            if (give) P.base_give();
-            else P.base_take();
-        };
-        E.pass_fn = [&P](bool on) {
-            if (on) return P.pass_begin();
-            P.pass_end();
-            return false;
-        };
         E.chunk_min = std::max(1, prefill_min);
     }
     E.place_slots(expert_vram, tier_devs);
