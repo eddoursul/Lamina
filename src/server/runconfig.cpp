@@ -33,8 +33,8 @@ const std::vector<Editable> kEditable = {
      "sampling",
      "num>=0",
      {},
-     "Default temperature for requests that send none (0 = greedy; without it the model card's: 1.0 thinking, "
-     "0.7 not)"},
+     "Default temperature for requests that send none (0 = greedy; without it the model card's: Qwen 1.0 thinking "
+     "and 0.7 not, Inkling 2 1.0; Hy4-flash has none, greedy)"},
     {"sampling.top_p", "sampling", "0<x<=1", {}, "Default top_p for requests that send none"},
     {"sampling.top_k", "sampling", "1..64", {}, "Default top_k for requests that send none (1-64)"},
     {"sampling.min_p", "sampling", "0<=x<=1", {}, "Default min_p for requests that send none"},
