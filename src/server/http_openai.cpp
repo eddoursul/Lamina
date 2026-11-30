@@ -15,6 +15,20 @@ namespace lamina::http {
 namespace {
 constexpr double kMcpStartWaitS = 10;   // the MCP servers still starting, waited for once
 
+/// a failure after the response started: the event before [DONE], data: {"error": {"type", "code", "message"}}
+/// (nullopt: the stream ends, its console line says why)
+std::optional<json> stream_error(const Failure& f) {
+    switch (f.kind) {
+        case Failure::Kind::kDied: return error_json(f.told, "server_error");
+        case Failure::Kind::kQueueWait: return error_json(f.what, "rate_limit_error", "queue_wait_timeout");
+        case Failure::Kind::kStructured:
+            return error_json(f.what, "structured_output_failed", "structured_output_failed");
+        default:   // the engine's ERR after the stream started: no 400 now
+            if (f.invalid()) return error_json(f.what, "server_error");
+            return std::nullopt;
+    }
+}
+
 // ---- logit_bias (upstream's serve/logit_bias.py): the engine has no token biases, so a non-empty one is refused
 // before streaming
 json normalize_bias(const json& value, int64_t vocab) {
@@ -189,17 +203,10 @@ void post_openai(std::shared_ptr<Exchange> xp, json req) {
                 return;
             }
             write(sink, "data: [DONE]\n\n");
-        } catch (const EngineDied& e) {   // mid-stream: said, then the stream ends properly
-            fail(error_json(died_text(e), "server_error"));
-        } catch (const QueueWaitExpired& e) {
-            fail(error_json(e.what(), "rate_limit_error", "queue_wait_timeout"));
-        } catch (const StructuredOutputError& e) {
-            fail({{"error",
-                   {{"type", "structured_output_failed"},
-                    {"code", "structured_output_failed"},
-                    {"message", e.what()}}}});
-        } catch (const std::invalid_argument& e) {   // the engine's ERR after the stream started: no 400 now
-            fail(error_json(e.what(), "server_error"));
+        } catch (...) {   // mid-stream: said, then the stream ends properly
+            const std::optional<json> err = stream_error(current_failure());
+            if (!err) throw;
+            fail(*err);
         }
     });
 }

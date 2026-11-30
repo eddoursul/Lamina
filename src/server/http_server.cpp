@@ -729,6 +729,45 @@ json error_for(const std::string& path, const std::string& message, const char* 
     return {{"error", e}};
 }
 
+/// a failure before the response started, in llama-server's form ({"error": {"type", "code", "message"}}): every
+/// route's answer after its own (the Responses API's in its form for five of them, as Python's server answered them
+/// there: error_for)
+ErrorAnswer server_error_answer(const Failure& f, const std::string& path) {
+    using K = Failure::Kind;
+    switch (f.kind) {
+        case K::kNonFinite:   // #879, twice: not the request's fault
+            return {503, error_for(path, f.what, "server_error", nullptr), std::nullopt, "503: " + f.what};
+        case K::kToolCall:   // the model's output, not the request
+            return {502, error_for(path, f.what, "server_error", "tool_call_failed"), std::nullopt, "502: " + f.what};
+        case K::kInvalid:   // Python's ValueError
+        case K::kResponses:
+            return {400, error_for(path, f.what, "invalid_request_error", nullptr), std::nullopt,
+                    "400 invalid request: " + f.what};
+        case K::kMalformed:   // a body that is JSON but of the wrong shape: a 400 that says so, not a dropped
+                              // connection
+            return {400, error_for(path, "the request is malformed (" + f.what + ")", "invalid_request_error", nullptr),
+                    std::nullopt, "400 malformed request (" + f.what + ")"};
+        case K::kModelBusy: return {409, error_json(f.what, "model_busy")};
+        case K::kQueueWait: {
+            const json error = error_json(f.what, "rate_limit_error", "queue_wait_timeout");
+            return {429,
+                    path == "/v1/responses" ? error_for(path, f.what, "server_error", "queue_wait_timeout") : error, 1,
+                    "", error};
+        }
+        case K::kStructured: return {502, error_json(f.what, "structured_output_failed", "structured_output_failed")};
+        case K::kGpuBusy:   // #1997: a refusal worth retrying
+            return {503, error_json(f.what, "server_error"),
+                    f.retry_after ? std::optional<int>(f.retry_after) : std::nullopt};
+        case K::kDied: return {503, error_json(f.told, "server_error")};   // before the answer started (not streamed)
+        case K::kStarting:
+        case K::kStuck:   // an unload or restart that could not end the engine
+            return {503, error_json(f.what, "server_error")};
+        case K::kGone:   // #1999: the client left while the request was prepared
+        case K::kOther: break;
+    }
+    return {0, nullptr, std::nullopt, "", {{"outcome", "disconnected"}}};
+}
+
 }   // namespace
 
 void do_post(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res) {
@@ -858,47 +897,10 @@ void do_post(Service& svc, HttpServer& server, const httplib::Request& req, http
         else if (path == "/v1/choose") post_choose(x, body);
         else if (path == "/v1/images/generations") post_images(x, body);
         else x.reply(404, error_json("not found"));
-    } catch (const EngineNonFinite& e) {   // #879, twice: not the request's fault
-        log_line(std::string("503: ") + e.what());
-        x.reply(503, error_for(path, e.what(), "server_error", nullptr));
-    } catch (const ToolCallError& e) {   // the model's output, not the request
-        log_line(std::string("502: ") + e.what());
-        x.reply(502, error_for(path, e.what(), "server_error", "tool_call_failed"));
-    } catch (const std::invalid_argument& e) {   // Python's ValueError
-        log_line(std::string("400 invalid request: ") + e.what());
-        x.reply(400, path == "/v1/responses" ? responses::error_body(e.what())
-                                             : error_json(e.what(), "invalid_request_error"));
-    } catch (const ModelBusy& e) {
-        x.reply(409, error_json(e.what(), "model_busy"));
-    } catch (const QueueWaitExpired& e) {
-        const json error = {{"type", "rate_limit_error"}, {"code", "queue_wait_timeout"}, {"message", e.what()}};
-        x.note({{"error", error}});
-        x.reply(429,
-                path == "/v1/responses" ? responses::error_body(e.what(), "server_error", nullptr, "queue_wait_timeout")
-                                        : json{{"error", error}},
-                json::object(), 1);
-    } catch (const StructuredOutputError& e) {
-        x.reply(
-            502,
-            {{"error",
-              {{"type", "structured_output_failed"}, {"code", "structured_output_failed"}, {"message", e.what()}}}});
-    } catch (const GpuBusy& e) {   // #1997: a refusal worth retrying
-        x.reply(503, error_json(e.what(), "server_error"),
-                e.retry_after ? json{{"Retry-After", e.retry_after}} : json::object());
-    } catch (const EngineStarting& e) {
-        x.reply(503, error_json(e.what(), "server_error"));
-    } catch (const json::exception& e) {
-        // a body that is JSON but of the wrong shape: a 400 that says so instead of a dropped connection
-        if (x.streaming) throw;
-        log_line(std::string("400 malformed request (") + e.what() + ")");
-        const std::string m = std::string("the request is malformed (") + e.what() + ")";
-        x.reply(400, path == "/v1/responses" ? responses::error_body(m) : error_json(m, "invalid_request_error"));
-    } catch (const EngineDied& e) {   // before the answer started (not streamed)
-        x.reply(503, error_json(died_text(e), "server_error"));
-    } catch (const EngineStuck& e) {   // an unload or restart that could not end the engine
-        x.reply(503, error_json(e.what(), "server_error"));
-    } catch (const ClientGone&) {   // #1999: the client left while the request was prepared
-        x.note({{"outcome", "disconnected"}});
+    } catch (...) {
+        const Failure f = current_failure();
+        if (f.kind == Failure::Kind::kOther || (f.kind == Failure::Kind::kMalformed && x.streaming)) throw;
+        x.fail(server_error_answer(f, path));
     }
     if (!x.streaming) x.finish();
 }

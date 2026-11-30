@@ -5,6 +5,23 @@
 #include "frontend.hpp"
 
 namespace lamina::http {
+namespace {
+/// a failure after the response started: Anthropic's error event, {"type": "error", "error": {"type", "code",
+/// "message"}} (nullopt: the stream ends, its console line says why)
+std::optional<json> stream_error(const Failure& f) {
+    json error;
+    if (f.kind == Failure::Kind::kDied) {
+        error = error_json(f.told, "api_error");
+    } else if (f.kind == Failure::Kind::kQueueWait) {
+        error = error_json(f.what, "rate_limit_error", "queue_wait_timeout");
+    } else if (f.invalid()) {   // the engine's ERR after the stream started
+        error = error_json(f.what, "api_error");
+    } else {
+        return std::nullopt;
+    }
+    return json{{"type", "error"}, {"error", error["error"]}};
+}
+}   // namespace
 
 void post_anthropic(std::shared_ptr<Exchange> xp, json req) {
     Exchange& x = *xp;
@@ -64,13 +81,10 @@ void post_anthropic(std::shared_ptr<Exchange> xp, json req) {
                 x.note({{"outcome", "disconnected"}});
                 x.svc.note_client_disconnect(*x.cancel);
             }
-        } catch (const EngineDied& e) {   // mid-stream: Anthropic's error event
-            fail({{"type", "error"}, {"error", {{"type", "api_error"}, {"message", died_text(e)}}}});
-        } catch (const QueueWaitExpired& e) {
-            fail({{"type", "error"},
-                  {"error", {{"type", "rate_limit_error"}, {"code", "queue_wait_timeout"}, {"message", e.what()}}}});
-        } catch (const std::invalid_argument& e) {   // the engine's ERR after the stream started
-            fail({{"type", "error"}, {"error", {{"type", "api_error"}, {"message", e.what()}}}});
+        } catch (...) {   // mid-stream: Anthropic's error event
+            const std::optional<json> err = stream_error(current_failure());
+            if (!err) throw;
+            fail(*err);
         }
     });
 }

@@ -24,8 +24,6 @@ namespace lamina::http {
 /// llama-server's error answer, {"error": {"type": type, "code": code, "message": message}}: the type and the
 /// code where given
 json error_json(const std::string& message, std::string_view type = {}, std::string_view code = {});
-/// a server error in the Responses API's shape
-json responses_server_error(const std::string& message);
 
 /// explicit model controls must not interrupt running or queued requests: a 409
 struct ModelBusy : std::runtime_error {
@@ -38,6 +36,51 @@ int64_t py_int(const json& v);
 const json& first_truthy(std::initializer_list<const json*> vs);
 /// the API key a request sends: "Authorization: Bearer KEY", else x-api-key (Anthropic's)
 std::string given_key(const httplib::Request& req);
+
+/// a failure a route answers: the exception being handled, sorted once (current_failure). Each API's answers for it
+/// are its route's (http_openai.cpp, http_anthropic.cpp, http_responses.cpp); llama-server's form, every route's
+/// before its response started, is server_error_answer's (http_server.cpp)
+struct Failure {
+    enum class Kind {
+        kInvalid,     ///< a request the server refuses: std::invalid_argument (a field, the template, the engine's ERR)
+        kResponses,   ///< the Responses API's own refusal (responses::ResponsesError): `status`, `body`
+        kToolCall,    ///< a tool call the model wrote that does not parse
+        kNonFinite,   ///< the model's output non-finite twice in a row (#879)
+        kMalformed,   ///< a JSON body of the wrong shape (json::exception)
+        kModelBusy,   ///< a model control while requests run or wait
+        kQueueWait,   ///< the queue's deadline passed before the request's turn
+        kStructured,   ///< the answer does not match its structured format
+        kGpuBusy,      ///< the GPU (or the batch slots) not free: worth retrying (`retry_after`)
+        kStarting,     ///< the engine is (re)starting
+        kDied,         ///< the engine ended, or is unavailable
+        kStuck,        ///< the engine did not end when asked
+        kGone,         ///< the client left while the request was prepared
+        kOther,        ///< none a route answers (the HTTP library's 500, a stream's console line)
+    };
+    Kind kind = Kind::kOther;
+    std::string what;      ///< the exception's text
+    std::string told;      ///< what a client is told of it (an engine that ended: died_text), else `what`
+    int retry_after = 0;   ///< kGpuBusy's Retry-After seconds (0: none)
+    int status = 0;        ///< kResponses: its status and body
+    json body = nullptr;
+    /// a std::invalid_argument: a stream answers them alike (the engine's ERR after the response started)
+    bool invalid() const {
+        return kind == Kind::kInvalid || kind == Kind::kResponses || kind == Kind::kToolCall ||
+               kind == Kind::kNonFinite;
+    }
+};
+/// the exception being handled, sorted (call it in a catch block)
+Failure current_failure();
+
+/// an error answer before the response started: its status and body, a Retry-After, its console line, its monitor
+/// record's fields (status 0: nothing is answered - the client left)
+struct ErrorAnswer {
+    int status = 0;
+    json body = nullptr;
+    std::optional<int> retry_after;
+    std::string log;
+    json note = nullptr;
+};
 
 struct Watch;
 
@@ -91,6 +134,8 @@ public:
     void capture(const std::string& api, const json& item);
     /// a streamed answer's status and headers
     void sse_headers();
+    /// an error answer: its record's fields, its console line, its reply
+    void fail(const ErrorAnswer& a);
 };
 
 /// a streamed answer (text/event-stream): `body` writes it on the connection's thread after the route returned

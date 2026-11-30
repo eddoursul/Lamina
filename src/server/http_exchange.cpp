@@ -6,6 +6,7 @@
 #include "log.hpp"
 #include "net.hpp"
 #include "responses.hpp"
+#include "structured.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -38,11 +39,6 @@ json error_json(const std::string& message, std::string_view type, std::string_v
     e["message"] = message;
     return {{"error", e}};
 }
-/// a server error in the Responses API's shape
-json responses_server_error(const std::string& message) {
-    return responses::error_body(message, "server_error", nullptr, "server_error");
-}
-
 /// int() of a request field: an int, a float (truncated), a bool or a string of digits; RequestError otherwise
 int64_t py_int(const json& v) {
     // Python's int has no bound: a value past int64's is the same "as many as fit" for every limit read with this
@@ -90,6 +86,56 @@ std::string given_key(const httplib::Request& req) {
     const std::string auth = req.get_header_value("Authorization");
     return lower(auth.substr(0, 7)) == "bearer " ? std::string(strip(auth.substr(7)))
                                                  : req.get_header_value("x-api-key");
+}
+
+Failure current_failure() {
+    using K = Failure::Kind;
+    const auto of = [](K kind, const std::exception& e) {
+        Failure f;
+        f.kind = kind;
+        f.what = f.told = e.what();
+        return f;
+    };
+    try {
+        throw;
+    } catch (const responses::ResponsesError& e) {
+        Failure f = of(K::kResponses, e);
+        f.status = e.status;
+        f.body = e.body();
+        return f;
+    } catch (const EngineNonFinite& e) {
+        return of(K::kNonFinite, e);
+    } catch (const ToolCallError& e) {
+        return of(K::kToolCall, e);
+    } catch (const std::invalid_argument& e) {   // Python's ValueError
+        return of(K::kInvalid, e);
+    } catch (const ModelBusy& e) {
+        return of(K::kModelBusy, e);
+    } catch (const QueueWaitExpired& e) {
+        return of(K::kQueueWait, e);
+    } catch (const StructuredOutputError& e) {
+        return of(K::kStructured, e);
+    } catch (const GpuBusy& e) {
+        Failure f = of(K::kGpuBusy, e);
+        f.retry_after = e.retry_after;
+        return f;
+    } catch (const EngineStarting& e) {
+        return of(K::kStarting, e);
+    } catch (const json::exception& e) {
+        return of(K::kMalformed, e);
+    } catch (const EngineDied& e) {
+        Failure f = of(K::kDied, e);
+        f.told = died_text(e);
+        return f;
+    } catch (const EngineStuck& e) {
+        return of(K::kStuck, e);
+    } catch (const ClientGone& e) {
+        return of(K::kGone, e);
+    } catch (const std::exception& e) {
+        return of(K::kOther, e);
+    } catch (...) {
+        return {};
+    }
 }
 
 // ============================================================================================ one request
@@ -313,6 +359,12 @@ void Exchange::sse_headers() {
     res.set_header("Cache-Control", "no-cache");
     res.set_header("X-Accel-Buffering", "no");   // nginx and similar proxies pass each event at once
     cors();
+}
+
+void Exchange::fail(const ErrorAnswer& a) {
+    if (!a.note.is_null()) note(a.note);
+    if (!a.log.empty()) log_line(a.log);
+    if (a.status != 0) reply(a.status, a.body, json::object(), a.retry_after);
 }
 
 /// a streamed answer: the provider runs the generation on the connection's thread after the route returned; the

@@ -13,6 +13,54 @@ namespace lamina::http {
 namespace {
 constexpr double kCodexBeatS = 15;   // a Responses stream's in_progress while a prompt is read
 
+/// a failure before the response started, in the API's form, {"error": {"message", "type", "param", "code"}}: the
+/// route's own answers while it prepares the request (`collecting` false) and while it collects an answer that is
+/// not streamed, as Python's server answered them; nullopt: do_post's (server_error_answer)
+std::optional<ErrorAnswer> answer_of(const Failure& f, bool collecting) {
+    using K = Failure::Kind;
+    const auto server = [](int status, const std::string& message, const char* code) {
+        return ErrorAnswer{status, responses::error_body(message, "server_error", nullptr, code)};
+    };
+    if (!collecting) {
+        switch (f.kind) {
+            case K::kGone: return ErrorAnswer{0, nullptr, std::nullopt, "", {{"outcome", "disconnected"}}};
+            case K::kResponses: return ErrorAnswer{f.status, f.body};
+            case K::kModelBusy: return server(409, f.what, "model_busy");
+            case K::kGpuBusy:
+            case K::kStarting:
+            case K::kDied: return server(503, f.what, "server_error");
+            default: return std::nullopt;
+        }
+    }
+    switch (f.kind) {
+        case K::kStructured: return server(502, f.what, "structured_output_failed");
+        case K::kQueueWait: {
+            ErrorAnswer a = server(429, f.what, "queue_wait_timeout");
+            a.retry_after = 1;
+            return a;
+        }
+        case K::kDied: return server(503, f.told, "server_error");
+        case K::kNonFinite: return server(503, f.what, "server_error");   // #879, twice: not the request's fault
+        case K::kToolCall: return server(502, f.what, "tool_call_failed");
+        case K::kInvalid:
+        case K::kResponses: return server(500, f.what, "server_error");   // the engine's ERR line
+        default: return std::nullopt;
+    }
+}
+
+/// a failure after the response started: response.failed's message and code (nullopt: the stream ends, its console
+/// line says why)
+std::optional<std::pair<std::string, std::string>> stream_error(const Failure& f) {
+    switch (f.kind) {
+        case Failure::Kind::kDied: return std::pair<std::string, std::string>{f.told, "server_error"};
+        case Failure::Kind::kQueueWait: return std::pair<std::string, std::string>{f.what, "queue_wait_timeout"};
+        case Failure::Kind::kStructured: return std::pair<std::string, std::string>{f.what, "structured_output_failed"};
+        default:   // the engine's ERR after the stream started
+            if (f.invalid()) return std::pair<std::string, std::string>{f.what, "server_error"};
+            return std::nullopt;
+    }
+}
+
 void responses_ready(std::shared_ptr<Exchange> xp, const json& req, std::vector<json> events) {
     if (!truthy(jget(req, "stream"))) {
         xp->reply(200, responses::collect(events));
@@ -131,23 +179,10 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
             for (const auto& i : include) encrypted = encrypted || i == "reasoning.encrypted_content";
         asm_ = std::make_shared<responses::Assembler>(req, svc.model_for(req), (int64_t) p.ids.size(), rt.names,
                                                       encrypted, validator != nullptr);
-    } catch (const ClientGone&) {
-        x.note({{"outcome", "disconnected"}});
-        return;
-    } catch (const responses::ResponsesError& e) {
-        x.reply(e.status, e.body());
-        return;
-    } catch (const ModelBusy& e) {
-        x.reply(409, responses::error_body(e.what(), "server_error", nullptr, "model_busy"));
-        return;
-    } catch (const GpuBusy& e) {
-        x.reply(503, responses_server_error(e.what()));
-        return;
-    } catch (const EngineStarting& e) {
-        x.reply(503, responses_server_error(e.what()));
-        return;
-    } catch (const EngineDied& e) {
-        x.reply(503, responses_server_error(e.what()));
+    } catch (...) {
+        const std::optional<ErrorAnswer> a = answer_of(current_failure(), false);
+        if (!a) throw;
+        x.fail(*a);
         return;
     }
     auto produce = [xp, req, p, tools, asm_, validator](const std::function<bool(const json*)>& out) {
@@ -187,24 +222,10 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
                 items.push_back(e != nullptr ? *e : json(nullptr));
                 return true;
             });
-        } catch (const StructuredOutputError& e) {
-            x.reply(502, responses::error_body(e.what(), "server_error", nullptr, "structured_output_failed"));
-            return;
-        } catch (const QueueWaitExpired& e) {
-            x.reply(429, responses::error_body(e.what(), "server_error", nullptr, "queue_wait_timeout"), json::object(),
-                    1);
-            return;
-        } catch (const EngineDied& e) {
-            x.reply(503, responses::error_body(died_text(e), "server_error", nullptr, "server_error"));
-            return;
-        } catch (const EngineNonFinite& e) {   // #879, twice: not the request's fault
-            x.reply(503, responses_server_error(e.what()));
-            return;
-        } catch (const ToolCallError& e) {
-            x.reply(502, responses::error_body(e.what(), "server_error", nullptr, "tool_call_failed"));
-            return;
-        } catch (const std::invalid_argument& e) {   // the engine's ERR line
-            x.reply(500, responses_server_error(e.what()));
+        } catch (...) {
+            const std::optional<ErrorAnswer> a = answer_of(current_failure(), true);
+            if (!a) throw;
+            x.fail(*a);
             return;
         }
         x.reply(200, responses::collect(items));
@@ -245,14 +266,10 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
                 x.note({{"outcome", "disconnected"}});
                 x.svc.note_client_disconnect(*x.cancel);
             }
-        } catch (const EngineDied& e) {   // mid-stream: response.failed, then the stream ends
-            failed(died_text(e), "server_error");
-        } catch (const QueueWaitExpired& e) {
-            failed(e.what(), "queue_wait_timeout");
-        } catch (const StructuredOutputError& e) {
-            failed(e.what(), "structured_output_failed");
-        } catch (const std::invalid_argument& e) {   // the engine's ERR after the stream started
-            failed(e.what(), "server_error");
+        } catch (...) {   // mid-stream: response.failed, then the stream ends
+            const auto err = stream_error(current_failure());
+            if (!err) throw;
+            failed(err->first, err->second);
         }
     });
 }
