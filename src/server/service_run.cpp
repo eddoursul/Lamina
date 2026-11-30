@@ -583,7 +583,6 @@ private:
     Service& s;
     const std::vector<int32_t>& ids;
     const bool thinking;
-    const json& tools;
     const int64_t max_new;
     json sampling;
     Cancel& cancel;
@@ -660,8 +659,8 @@ private:
 
 Service::Generation::Generation(Service& svc, const Prepared& p, const json& tools_, json sampling_, Cancel& cancel_,
                                 std::optional<std::string> force_, const Sink& sink_)
-    : s(svc), ids(p.ids), thinking(p.thinking), tools(tools_), max_new(p.max_new), sampling(std::move(sampling_)),
-      cancel(cancel_), force(std::move(force_)), sink(sink_),
+    : s(svc), ids(p.ids), thinking(p.thinking), max_new(p.max_new), sampling(std::move(sampling_)), cancel(cancel_),
+      force(std::move(force_)), sink(sink_),
       parser(p.thinking, tools_, true, svc.opt.tool_call_recovery, svc.tok.blocks.has_value()), detok(svc.tok),
       tr(trace), waiting(mono_s()), par(svc.engine->batch() > 0), st(par ? own_st : svc.status.cur),
       rt(par ? own_rate : svc.rate), request_id(random_hex(12)), turn(svc.fifo_, std::defer_lock) {
