@@ -14,9 +14,12 @@
 namespace lamina {
 namespace {
 
-constexpr double kQueueBeatS = 10.0;   // a request waiting for the single turn sends a keep-alive this often
-constexpr double kKeepaliveS = 10.0;   // a held-back tool argument leaves the stream quiet: ping at least this often
+constexpr double kQueueBeatS = kBeatS;   // a request waiting for the single turn sends a keep-alive this often
+constexpr double kKeepaliveS = kBeatS;   // a held-back tool argument leaves the stream quiet: ping at least this often
 constexpr int64_t kAnswerRoomMinCap = 1024, kAnswerReserveMin = 512;
+constexpr int64_t kAnswerRoomSayMax = 32768;   // a thinking limit for the answer's room is said for caps up to this
+constexpr size_t kHistoryKeep = 500;           // /v1/history's finished requests, the newest
+constexpr int kTurnPollMs = 250;               // a request waiting for the turn looks at its cancel this often
 constexpr int64_t kLoopCheckEvery = 512;
 constexpr double kLoopCoverage = 0.25;
 const char* kReasoningClose = "\n</think>\n\n";
@@ -29,6 +32,9 @@ constexpr int kMarkerNames = 64;                        // the stop markers a re
 /// URL, remote_model.hpp's is_url)
 bool is_url(const std::string& s) { return starts_with(s, "http://") || starts_with(s, "https://"); }
 
+/// the answer's part of a max_tokens cap a thinking limit leaves: a quarter, at least kAnswerReserveMin, at most half
+int64_t answer_reserve(int64_t max_new) { return std::min(std::max(kAnswerReserveMin, max_new / 4), max_new / 2); }
+
 }   // namespace
 
 std::unique_lock<std::timed_mutex> Service::turn(Cancel* cancel) {
@@ -37,7 +43,7 @@ std::unique_lock<std::timed_mutex> Service::turn(Cancel* cancel) {
         held.lock();
         return held;
     }
-    while (!held.try_lock_for(std::chrono::milliseconds(250)))
+    while (!held.try_lock_for(std::chrono::milliseconds(kTurnPollMs)))
         if (cancel->is_set()) throw ClientGone();
     return held;
 }
@@ -518,15 +524,15 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
     if (thinking && !budget && answer_room && max_new && max_new >= kAnswerRoomMinCap) {
         // max_tokens counts the thinking too: thinking is closed
         // early enough to leave the answer its quarter of the cap
-        budget = max_new - std::min(std::max(kAnswerReserveMin, max_new / 4), max_new / 2);
-        if (max_new <= 32768)
+        budget = max_new - answer_reserve(max_new);
+        if (max_new <= kAnswerRoomSayMax)
             say("[lamina] thinking limited to " + std::to_string(*budget) + " of max_tokens " +
                 std::to_string(max_new) +
                 " so the answer has room (\"answer_room\": false in the config turns this off)");
     }
     if (budget && max_new > 0) {
         // #984: a budget at or near max_tokens never fires before the reply is cut off while still thinking
-        const int64_t reserve = std::min(std::max(kAnswerReserveMin, max_new / 4), max_new / 2);
+        const int64_t reserve = answer_reserve(max_new);
         if (*budget > max_new - reserve) {
             say("[lamina] thinking capped at " + std::to_string(max_new - reserve) + " of max_tokens " +
                 std::to_string(max_new) + " to leave room for the answer (budget " + std::to_string(*budget) + ")");
@@ -692,7 +698,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             o.reasoning_recoveries = recovery_count;
             o.reasoning_repeat_coverage = repeat_coverage;
             history.push_back(history_row(o, last));
-            while (history.size() > 500) history.pop_front();
+            while (history.size() > kHistoryKeep) history.pop_front();
             totals.add(seen, n, last);
             const std::optional<double> ft0 = jget(st, "first_token").is_number()
                                                   ? std::optional<double>(st["first_token"].get<double>())

@@ -39,6 +39,8 @@ constexpr int64_t kPpChunkMax = 32768;         // the longest prompt chunk befor
 constexpr double kPpFloorTokS = 50.0;          // ... read at the slowest PC's rate
 constexpr double kPpSlack = 3.0;               // a chunk may take this many times the last one's time
 constexpr int kQuitWaitS = 120;                // an engine's QUIT: the time to free its memory and save what it learned
+constexpr double kBackgroundWaitS = 5.0;       // close(): the slots' background waits to end
+constexpr int64_t kContextUntilReady = 4096;   // the context before READY says the engine's (no --max-context)
 
 /// Python's repr of a float, as the keys of a GEN line write it
 std::string fr(double v) { return py_repr(v); }
@@ -55,7 +57,7 @@ LaminaEngine::LaminaEngine(std::vector<std::string> args, std::string log, bool 
         if (args_[i] == "--native") model_path = args_[i + 1];
         if (args_[i] == "--max-context") max_context_ = std::atoll(args_[i + 1].c_str());
     }
-    if (max_context_ <= 0) max_context_ = 4096;
+    if (max_context_ <= 0) max_context_ = kContextUntilReady;
     if (!lazy) {
         try {
             start();
@@ -152,7 +154,7 @@ void LaminaEngine::start() {
             timed_out = true;
             break;
         }
-        const int got = out_->pop(line, left < 0 ? -1.0 : std::min(left, 1.0));
+        const int got = out_->pop(line, left < 0 ? -1.0 : std::min(left, kPopSliceS));
         if (got == 0) continue;
         if (got < 0) break;
         if (proto::has_fields(line, proto::kInfo)) {
@@ -224,7 +226,7 @@ void LaminaEngine::close() {
         }
         in_->close();
     }
-    for (int i = 0; i < kQuitWaitS * 20 && !finished_.load(); ++i)
+    for (const auto until = Clock::now() + std::chrono::seconds(kQuitWaitS); !finished_.load() && Clock::now() < until;)
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     if (!finished_.load())
         throw EngineStuck("the engine did not stop within " + std::to_string(kQuitWaitS) +
@@ -233,7 +235,9 @@ void LaminaEngine::close() {
     if (thread_.joinable()) thread_.join();
     ended_ = true;
     if (pump_.joinable()) pump_.join();   // its output closed with the engine thread
-    for (int i = 0; i < 100 && bg_.load() > 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    for (const auto until = Clock::now() + std::chrono::duration<double>(kBackgroundWaitS);
+         bg_.load() > 0 && Clock::now() < until;)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
 }
 
 void LaminaEngine::unload() {
@@ -269,7 +273,7 @@ std::string LaminaEngine::ask(const std::string& line, std::string_view answer, 
         const double left = timeout_s - std::chrono::duration<double>(Clock::now() - t0).count();
         if (left <= 0) return "";
         std::string l;
-        const int got = from->pop(l, std::min(left, 1.0));
+        const int got = from->pop(l, std::min(left, kPopSliceS));
         if (got < 0 || (got == 0 && ended_.load())) return "";
         if (got == 0) continue;
         if (proto::is_line(l, answer)) return l;
@@ -648,7 +652,7 @@ void LaminaEngine::generate(const std::vector<int32_t>& ids, int64_t max_new, co
         }
     };
     while (true) {
-        double wait = 10.0;
+        double wait = kBeatS;
         if (allow > 0) {
             wait = std::min(wait, allow - since(heard));
             if (wait <= 0) {
@@ -658,14 +662,14 @@ void LaminaEngine::generate(const std::vector<int32_t>& ids, int64_t max_new, co
             }
         }
         std::string l;
-        const int got = out_->pop(l, std::min(wait, 0.5));
+        const int got = out_->pop(l, std::min(wait, kPollS));
         if (got == 0) {
             if (cancel.is_set()) {
                 stop_engine();
                 drain();
                 return;
             }
-            if (since(beat) >= 10.0) {
+            if (since(beat) >= kBeatS) {
                 beat = Clock::now();
                 if (!calling(on_beat)) {
                     stop_engine();

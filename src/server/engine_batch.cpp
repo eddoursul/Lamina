@@ -32,7 +32,8 @@ constexpr int kSoloAgainMax = 2;   // how often a request left alone in a slot g
 constexpr int64_t kSoloAgainMinLeft = 32;
 constexpr int kBgenRefusalsMax = 6;   // #1994: tries of other slots after the engine refused a BGEN
 constexpr double kSlotParkS = 2.0;
-constexpr double kOrphanSlotS = 3.0;   // #1603: a busy flag nobody owns this long is a leak
+constexpr double kOrphanSlotS = 3.0;                          // #1603: a busy flag nobody owns this long is a leak
+constexpr double kReleaseWaitS = 600.0, kReleasePopS = 5.0;   // a released slot's BDONE, read in the background
 
 const std::optional<double> kEngineStallS = timeout_env("LAMINA_ENGINE_STALL_S", 90.0);
 const std::optional<double> kAdmitMaxWaitS = timeout_env("LAMINA_ADMIT_MAX_WAIT_S", 30.0);
@@ -226,8 +227,8 @@ bool LaminaEngine::take_control(Cancel& cancel, size_t plen, bool is_new, const 
                 std::lock_guard<std::mutex> lk(slot_mu_);
                 turn = !(is_new && short_first > 0) || admit_next() == &entry;
             }
-            const double left = deadline ? *deadline - mono() : 0.5;
-            if (turn && left > 0 && ctl_.try_lock_for(std::chrono::duration<double>(std::min(0.5, left)))) {
+            const double left = deadline ? *deadline - mono() : kPollS;
+            if (turn && left > 0 && ctl_.try_lock_for(std::chrono::duration<double>(std::min(kPollS, left)))) {
                 bool first = true;
                 if (is_new && short_first > 0) {
                     std::lock_guard<std::mutex> lk(slot_mu_);   // a shorter one came while this one waited
@@ -250,10 +251,10 @@ bool LaminaEngine::take_control(Cancel& cancel, size_t plen, bool is_new, const 
             }
             if (!turn) {
                 std::unique_lock<std::mutex> lk(slot_mu_);
-                slot_cv_.wait_for(lk, std::chrono::duration<double>(std::min(0.5, std::max(0.0, left))));
+                slot_cv_.wait_for(lk, std::chrono::duration<double>(std::min(kPollS, std::max(0.0, left))));
             }
             if (cancel.is_set()) return false;
-            if (mono() - beat_at >= 10.0) {   // a heartbeat every 10 s, as the engine's own wait
+            if (mono() - beat_at >= kBeatS) {   // a heartbeat, as the engine's own wait's
                 beat_at = mono();
                 beat();
             }
@@ -272,7 +273,7 @@ void LaminaEngine::control(Cancel& cancel, const std::function<void(int32_t)>& o
     double beat_at = mono();
     for (;;) {
         std::string line;
-        const int got = ctl_lines_->pop(line, 0.5);
+        const int got = ctl_lines_->pop(line, kPollS);
         if (got == 0) {
             // a client can leave before the first PP or token: its cancel is polled as often as take_control's
             if (cancel.is_set() && !stopped) {
@@ -280,7 +281,7 @@ void LaminaEngine::control(Cancel& cancel, const std::function<void(int32_t)>& o
                 stopped = true;
             }
             if (on_quiet) on_quiet();
-            if (mono() - beat_at >= 10.0) {
+            if (mono() - beat_at >= kBeatS) {
                 beat_at = mono();
                 beat();
             }
@@ -339,7 +340,7 @@ std::string LaminaEngine::drain_control(std::string_view until, int born, double
     while (mono() < end) {
         if (gen_ != born || !alive()) return "";
         std::string line;
-        const int got = ctl_lines_->pop(line, std::max(0.1, std::min(1.0, end - mono())));
+        const int got = ctl_lines_->pop(line, std::max(kPopFloorS, std::min(kPopSliceS, end - mono())));
         if (got == 0) continue;
         if (got < 0) return "";
         if (proto::is_line(line, proto::kDone)) parse_done(line);
@@ -390,11 +391,11 @@ void LaminaEngine::release_slot_when_done(int slot, std::optional<std::vector<in
     }
     ++bg_;
     std::thread([this, slot, q, busy, holds, releasing, stream] {
-        const double end = mono() + 600.0;
+        const double end = mono() + kReleaseWaitS;
         std::vector<int32_t> tail = stream.value_or(std::vector<int32_t>{});
         while (mono() < end) {
             std::string line;
-            const int got = q->pop(line, 5.0);
+            const int got = q->pop(line, kReleasePopS);
             if (got == 0) continue;
             if (got < 0) {
                 tail.clear();
@@ -820,7 +821,7 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
             bool going_solo = false;
             for (;;) {
                 std::string line;
-                const int got = slot_q_[(size_t) *slot]->pop(line, 10.0);
+                const int got = slot_q_[(size_t) *slot]->pop(line, kBeatS);
                 if (got == 0) {
                     if (cancel.is_set() && !stop_sent) {
                         send("BSTOP " + std::to_string(*slot));

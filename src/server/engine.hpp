@@ -51,6 +51,11 @@ inline const char* live_state_name(LiveState s) {
     return "generating";
 }
 
+// The adapter's waits on the engine's lines
+inline constexpr double kBeatS = 10.0;   ///< a request's heartbeat while the engine is silent, as its own wait's
+inline constexpr double kPollS = 0.5;    ///< the control lines and a request's cancel, looked at this often
+inline constexpr double kPopSliceS = 1.0, kPopFloorS = 0.1;   ///< a long wait for a line in slices of 0.1-1 s
+
 /// A decode rate is taken over a span of this many seconds at least (at the first token it is no rate yet)...
 inline constexpr double kRateFloorS = 0.25;
 /// ...and over the last this many seconds where the request's token times reach that far
@@ -303,9 +308,11 @@ private:
     bool take_control(Cancel& cancel, size_t plen, bool is_new, const std::function<void()>& beat);
     void control(Cancel& cancel, const std::function<void(int32_t)>& on_token, const std::function<bool()>& stop_when,
                  const std::function<void()>& on_quiet, const std::function<void()>& beat);
-    std::string drain_control(std::string_view until, int born, double timeout_s = 300.0);
+    static constexpr double kDrainWaitS = 300.0;     ///< drain_control's wait for its line
+    static constexpr double kBdoneAfterEosS = 2.0;   ///< a slot's BDONE right behind its stop token
+    std::string drain_control(std::string_view until, int born, double timeout_s = kDrainWaitS);
     void apply_bdone(const std::vector<std::string>& f);
-    std::string bdone_after_eos(int slot, double wait_s = 2.0);
+    std::string bdone_after_eos(int slot, double wait_s = kBdoneAfterEosS);
     void release_slot_when_done(int slot, std::optional<std::vector<int32_t>> stream);
     void park_slot(int slot);
     std::vector<int> reap_orphan_slots();

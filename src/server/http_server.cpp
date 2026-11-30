@@ -31,6 +31,7 @@
 
 namespace lamina {
 namespace {
+constexpr int kImageSlotsPollMs = 250;   // an image job's wait for the batch slots' requests to finish
 
 constexpr size_t kChunkedBodyMax = 256u << 20;   // a million-token conversation with room to spare
 constexpr size_t kControlBodyMax = 65536;
@@ -885,7 +886,7 @@ std::string image_turn(Service& svc, images::ImageGen& gen, const images::Job& j
         unqueue();
         while (svc.slots_busy()) {   // running parallel requests finish first
             if (cancel != nullptr && cancel->is_set()) throw ClientGone();
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            std::this_thread::sleep_for(std::chrono::milliseconds(kImageSlotsPollMs));
         }
         const int64_t need = images::need_mib(gen.cfg, job.width, job.height);
         // auto -> keep or unload: the text engine stays unless the job's VRAM is not free beside it

@@ -364,22 +364,26 @@ std::optional<std::vector<int32_t>> focused_recovery_prompt(const Tokenizer& tok
 
 std::optional<std::string> held_departure(const Tokenizer& tok, const Held& held, const std::vector<int32_t>& ids,
                                           int64_t reused) {
-    // a prompt that leaves what the engine held at least 256 tokens after where it resumed: those were read again
+    // a prompt that leaves what the engine held kReadAgainMin tokens or more after where it resumed: they were read
+    // again (the note shows the kBefore tokens before the point, kPieces token pieces of each side)
+    constexpr int64_t kReadAgainMin = 256;
+    constexpr size_t kBefore = 24, kPieces = 8;
     const size_t plen = held.prompt_len;
     const std::vector<int32_t>& h = held.ids;
     const size_t lim = std::min(h.size(), ids.size());
     size_t m = 0;
     while (m < lim && h[m] == ids[m]) ++m;
-    if (m + 1 >= h.size() || (int64_t) m - reused < 256) return std::nullopt;
+    if (m + 1 >= h.size() || (int64_t) m - reused < kReadAgainMin) return std::nullopt;
     const std::string where =
         m >= plen ? std::to_string(m - plen) + " tokens into its reply of " + std::to_string(h.size() - plen)
                   : std::to_string(plen - m) + " before its end";
     auto pieces = [&](const std::vector<int32_t>& v, size_t from) {
         std::vector<std::string> out;
-        for (size_t k = from; k < std::min(v.size(), from + 8); ++k) out.push_back(tok.decode({v[k]}));
+        for (size_t k = from; k < std::min(v.size(), from + kPieces); ++k) out.push_back(tok.decode({v[k]}));
         return py_list_repr(out);
     };
-    const std::vector<int32_t> before(h.begin() + (ptrdiff_t) (m > 24 ? m - 24 : 0), h.begin() + (ptrdiff_t) m);
+    const std::vector<int32_t> before(h.begin() + (ptrdiff_t) (m > kBefore ? m - kBefore : 0),
+                                      h.begin() + (ptrdiff_t) m);
     return "[lamina] prompt cache: this prompt leaves the engine's last request at token " + std::to_string(m) + " (" +
            where + "); it resumed at " + std::to_string(reused) + ", so " + std::to_string((int64_t) m - reused) +
            " tokens were read again. Before: " + py_repr_str(tok.decode(before)) + "; held " + pieces(h, m) +
@@ -531,6 +535,15 @@ json Totals::to_json() const {
     if (tool_calls_from_reasoning) t["tool_calls_from_reasoning"] = *tool_calls_from_reasoning;
     return t;
 }
+
+namespace {
+constexpr int kVramPollMs = 500;          // the start's wait for the VRAM another program gives back
+constexpr int kUnloadPollMs = 250;        // an unload's wait for the turn, the idle unload's step
+constexpr double kIdleCheckMaxS = 30.0;   // the idle unload looks at least this often
+constexpr size_t kRecentRequests = 12;    // /metrics' requests (all with ?all=1)
+constexpr size_t kRateSamples = 32;       // the live rate's token times
+constexpr size_t kTailBytes = 600;        // the live answer's end the Monitor shows
+}   // namespace
 
 // ---------------------------------------------------------------------------------------------- Service
 thread_local Service::Embeddings Service::embeddings;
@@ -874,7 +887,7 @@ void Service::ensure_loaded() {
         auto free = free_vram_mib();
         const double deadline = now_s() + vram_free_wait_s;   // memory another process gave back can take a moment
         while (free && *free < min_free_vram_mib && now_s() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            std::this_thread::sleep_for(std::chrono::milliseconds(kVramPollMs));
             free = free_vram_mib();
         }
         if (free && *free < min_free_vram_mib) {
@@ -974,7 +987,7 @@ UnloadResult Service::unload_waiting(double wait_s) {
     while (true) {
         const UnloadResult r = unload();
         if (r != UnloadResult::kBusy || now_s() >= deadline) return r;
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        std::this_thread::sleep_for(std::chrono::milliseconds(kUnloadPollMs));
     }
 }
 
@@ -985,9 +998,10 @@ void Service::start_idle_unload() {
     if (idle <= 0 || idle_thread_.joinable()) return;
     idle_thread_ = std::thread([this] {
         while (!stopping_.load()) {
-            const double every = std::max(1.0, std::min(30.0, idle_unload_s / 4));
-            for (double t = 0; t < every && !stopping_.load(); t += 0.25)
-                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            const double every = std::max(1.0, std::min(kIdleCheckMaxS, idle_unload_s / 4));
+            for (const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(every);
+                 !stopping_.load() && std::chrono::steady_clock::now() < until;)
+                std::this_thread::sleep_for(std::chrono::milliseconds(kUnloadPollMs));
             if (stopping_.load()) break;
             const double now = idle_unload_s;
             if (now <= 0) continue;   // turned off (0: never)
@@ -1182,7 +1196,7 @@ json Service::metrics(bool all_requests) {
             s["queued"] = q;
         }
         for (auto it = history.rbegin(); it != history.rend(); ++it) {
-            if (!all_requests && hist.size() >= 12) break;
+            if (!all_requests && hist.size() >= kRecentRequests) break;
             hist.push_back(*it);
         }
         tot = totals.to_json();
@@ -1477,7 +1491,7 @@ void Service::note(int64_t n, const std::vector<Event>& evs, json& st, std::dequ
     st["generated"] = n;
     if (jget(st, "first_token").is_null()) st["first_token"] = now_s();
     rt.emplace_back(now_s(), n);
-    while (rt.size() > 32) rt.pop_front();
+    while (rt.size() > kRateSamples) rt.pop_front();
     for (const Event& ev : evs) {
         if (ev.kind == EventKind::kReasoning) st["phase"] = "thinking";
         else if (ev.kind == EventKind::kContent) st["phase"] = "answering";
@@ -1488,7 +1502,7 @@ void Service::note(int64_t n, const std::vector<Event>& evs, json& st, std::dequ
             st["phase"] = "tool call complete";
         }
         std::string tail = jstr(st, "tail") + ev.text;
-        if (tail.size() > 600) tail = tail.substr(tail.size() - 600);
+        if (tail.size() > kTailBytes) tail = tail.substr(tail.size() - kTailBytes);
         // a character cut at the start is dropped (the Python tail counted characters)
         size_t i = 0;
         while (i < tail.size() && ((unsigned char) tail[i] & 0xC0) == 0x80) ++i;
