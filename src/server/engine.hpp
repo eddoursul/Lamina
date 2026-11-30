@@ -36,6 +36,11 @@ inline constexpr const char* kSlotIdle = "idle";
 inline constexpr const char* kSlotReading = "reading";
 inline constexpr const char* kSlotDecoding = "decoding";
 
+/// A decode rate is taken over a span of this many seconds at least (at the first token it is no rate yet)...
+inline constexpr double kRateFloorS = 0.25;
+/// ...and over the last this many seconds where the request's token times reach that far
+inline constexpr double kRateWindowS = 2.0;
+
 /// a client left while its request waited for the engine
 struct QueueCancelled : std::runtime_error {
     using std::runtime_error::runtime_error;

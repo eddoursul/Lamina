@@ -750,7 +750,8 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             last_request_at = now_s();
             const double now = now_s();
             const double el = now - started;
-            const double r = ft0 ? (double) n / std::max(0.25, now - *ft0) : 0.0;   // floored as the live rate is
+            const double r = ft0 ? (double) n / std::max(kRateFloorS, now - *ft0) : 0.0;   // floored as the live rate
+                                                                                           // is
             std::string hit_msg;
             if (hit_rate.is_number()) {
                 char hb[96];

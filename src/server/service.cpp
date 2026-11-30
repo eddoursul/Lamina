@@ -992,13 +992,13 @@ double Service::rate_of(const json& s, const std::deque<std::pair<double, int64_
     if (!rt.empty()) {
         const auto& newest = rt.back();
         for (const auto& r : rt)
-            if (now - r.first <= 2.0) {   // RATE_WINDOW_S
-                if (newest.first - r.first >= 0.25)
+            if (now - r.first <= kRateWindowS) {
+                if (newest.first - r.first >= kRateFloorS)
                     return std::max(0.0, (double) (newest.second - r.second) / (newest.first - r.first));
                 break;
             }
     }
-    return (double) s["generated"].get<int64_t>() / std::max(0.25, now - s["first_token"].get<double>());
+    return (double) s["generated"].get<int64_t>() / std::max(kRateFloorS, now - s["first_token"].get<double>());
 }
 
 double Service::tok_s() {
@@ -1016,7 +1016,8 @@ double Service::tok_s_mean() {
     double sum = 0;
     auto one = [&](const json& s) {
         if (truthy(jget(s, "busy")) && jget(s, "first_token").is_number())
-            sum += (double) s["generated"].get<int64_t>() / std::max(1e-6, now_s() - s["first_token"].get<double>());
+            sum += (double) s["generated"].get<int64_t>() /
+                   std::max(kRateFloorS, now_s() - s["first_token"].get<double>());
     };
     if (!live_reqs_.empty())
         for (const auto& [k, v] : live_reqs_) one(*v.first);
@@ -1136,7 +1137,7 @@ json Service::metrics(bool all_requests) {
                  {"tok_s", state == "generating" ? json(py_round(tok_s(), 1)) : json(nullptr)},
                  {"tok_s_mean", state == "generating" ? json(py_round(tok_s_mean(), 1)) : json(nullptr)},
                  {"prefill_tok_s_mean", busy && pr.tok_s_mean >= 0 ? json(pr.tok_s_mean) : json(nullptr)},
-                 {"tok_s_window_s", state == "generating" ? json(2.0) : json(nullptr)}};
+                 {"tok_s_window_s", state == "generating" ? json(kRateWindowS) : json(nullptr)}};
     if (state == "reading" && pr.read) {
         live["prompt_read"] = pr.read->first;
         live["prompt_total"] = pr.read->second;
@@ -1453,7 +1454,7 @@ double Service::progress_line(double last_print, json& st, double every) {
     } else {
         const int64_t gen = s["generated"].get<int64_t>();
         // the span floored as the live rate floors it: at the first token the rate is not a rate yet
-        const double r = (double) gen / std::max(0.25, now - s["first_token"].get<double>());
+        const double r = (double) gen / std::max(kRateFloorS, now - s["first_token"].get<double>());
         const std::string limit = jstr(s, "phase") == "thinking" && truthy(jget(s, "thinking_budget"))
                                       ? "budget " + py_repr_value(s["thinking_budget"]) + " (max " +
                                             py_repr_value(jget(s, "max_tokens")) + ")"

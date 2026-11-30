@@ -156,17 +156,16 @@ json LaminaEngine::slots_view() {
             continue;
         }
         const json& ft = r["first_token"];
-        view.push_back(
-            {{"slot", b},
-             {"state", r["state"]},
-             {"prompt_tokens", r["prompt_tokens"]},
-             {"prompt_read", r["state"] == kSlotReading ? r["prompt_read"] : json(nullptr)},
-             {"generated", r["generated"]},
-             {"elapsed_s", std::round((now - r["started"].get<double>()) * 10) / 10},
-             {"tok_s",
-              ft.is_number()
-                  ? json(std::round(r["generated"].get<double>() / std::max(1e-6, now - ft.get<double>()) * 10) / 10)
-                  : json(nullptr)}});
+        view.push_back({{"slot", b},
+                        {"state", r["state"]},
+                        {"prompt_tokens", r["prompt_tokens"]},
+                        {"prompt_read", r["state"] == kSlotReading ? r["prompt_read"] : json(nullptr)},
+                        {"generated", r["generated"]},
+                        {"elapsed_s", std::round((now - r["started"].get<double>()) * 10) / 10},
+                        {"tok_s", ft.is_number() ? json(std::round(r["generated"].get<double>() /
+                                                                   std::max(kRateFloorS, now - ft.get<double>()) * 10) /
+                                                        10)
+                                                 : json(nullptr)}});
     }
     return view;
 }
