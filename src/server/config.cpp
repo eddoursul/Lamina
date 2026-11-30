@@ -1,9 +1,9 @@
 // src/server/config.cpp - the run config as the server reads it (config.hpp).
 #include "config.hpp"
 
+#include "family.hpp"
 #include "lamina/artifact/draft_layer.hpp"
 #include "lamina/artifact/drafter.hpp"
-#include "lamina/artifact/model_family.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/inkling2/geometry.hpp"
@@ -308,7 +308,8 @@ std::filesystem::path find_dfly(const std::filesystem::path& model_dir) {
 }   // namespace
 
 std::string resolve_draft_layer(json& cfg, const std::string& arch) {
-    if (arch != "qwen4exp" || !jget(cfg, "args").is_array()) return "";
+    if (lamina::family_facts(arch).drafts != lamina::DraftSource::kDraftLayer || !jget(cfg, "args").is_array())
+        return "";
     namespace fs = std::filesystem;
     json& args = cfg["args"];
     std::error_code ec;
@@ -359,9 +360,9 @@ std::string resolve_draft_layer(json& cfg, const std::string& arch) {
 }
 
 std::string resolve_drafter(json& cfg, const std::string& arch) {
-    const lamina::ModelFamily family = lamina::model_family_from_arch(arch);
-    const bool inkling = family == lamina::ModelFamily::Inkling2, hy4 = family == lamina::ModelFamily::HyV4Flash;
-    if ((!inkling && !hy4) || !jget(cfg, "args").is_array()) return "";
+    const lamina::DraftSource source = lamina::family_facts(arch).drafts;
+    const bool dspark = source == lamina::DraftSource::kDSpark, dfly = source == lamina::DraftSource::kDFly2;
+    if ((!dspark && !dfly) || !jget(cfg, "args").is_array()) return "";
     namespace fs = std::filesystem;
     json& args = cfg["args"];
     std::error_code ec;
@@ -369,7 +370,7 @@ std::string resolve_drafter(json& cfg, const std::string& arch) {
     for (size_t i = 0; i + 1 < args.size(); ++i)
         if (args[i] == "--drafts-per-step") per_step = arg_str(args[i + 1]);
     // drafts asked for: Inkling 2's 7 by default, Hy4-flash's none (its preset's 4)
-    const bool drafts = per_step.empty() ? inkling : per_step != "0";
+    const bool drafts = per_step.empty() ? dspark : per_step != "0";
     if (const ptrdiff_t i = last_drafter(args); i >= 0) {
         const std::string flag = arg_str(args[i]), name = arg_str(args[i + 1]);
         if (fs::is_regular_file(fs::absolute(u8_path(here_path(cfg, name)), ec), ec)) return "";
@@ -377,12 +378,12 @@ std::string resolve_drafter(json& cfg, const std::string& arch) {
         args.erase((size_t) i);
         if (!drafts) return "";
         return "[lamina] WARNING: no drafter (" + flag + " " + name + " is not there): " +
-               (hy4 ? "the model file's MTP block drafts instead (none with --no-mtp)"
-                    : "generation runs without its drafts");
+               (dfly ? "the model file's MTP block drafts instead (none with --no-mtp)"
+                     : "generation runs without its drafts");
     }
     if (!drafts) return "";
     const fs::path model_dir = fs::absolute(u8_path(model_file(cfg)), ec).parent_path().lexically_normal();
-    const fs::path found = inkling ? find_dspark(model_dir) : find_dfly(model_dir);
+    const fs::path found = dspark ? find_dspark(model_dir) : find_dfly(model_dir);
     if (found.empty()) return "";
     args.push_back(lamina::kDrafterFlag);
     args.push_back(u8_str(found.lexically_normal()));

@@ -1,8 +1,8 @@
 #include "service.hpp"
 
+#include "family.hpp"
 #include "images.hpp"
 #include "keepawake.hpp"
-#include "lamina/artifact/model_family.hpp"
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/platform/units.hpp"
 #include "log.hpp"
@@ -261,26 +261,13 @@ json sampling_defaults_from_config(const json& cfg) {
 }
 
 json model_card_sampling(const std::string& arch, bool thinking) {
-    // the model cards' sets: Qwen3.8-Flash-Next and Qwen3.8-27B; Qwen3.6-35B-A3B's general-task sets
-    if (arch == "qwen4exp" || arch == "qwen35")
-        return thinking ? json{{"temperature", 1.0}, {"top_p", 0.95}, {"top_k", 20}}
-                        : json{{"temperature", 0.7}, {"top_p", 0.8}, {"top_k", 20}, {"presence_penalty", 1.5}};
-    if (arch == "qwen35moe")
-        return thinking ? json{{"temperature", 1.0}, {"top_p", 0.95}, {"top_k", 20}, {"presence_penalty", 1.5}}
-                        : json{{"temperature", 0.7}, {"top_p", 0.8}, {"top_k", 20}, {"presence_penalty", 1.5}};
-    if (model_family_from_arch(arch) == ModelFamily::Inkling2)   // Inkling 2 Mini's: the plain
-                                                                 // distribution, of the 64 likeliest here
-        return json{{"temperature", 1.0}, {"top_p", 1.0}, {"top_k", kernels::kTopKMax}};
-    return json::object();
+    const FamilyFacts& f = family_facts(arch);
+    return thinking ? f.sampling_thinking : f.sampling_plain;
 }
 
 std::string default_model_name(const json& cfg, const std::string& arch) {
     if (!jstr(cfg, "model_name").empty()) return jstr(cfg, "model_name");
-    if (arch == "qwen35moe") return "qwen3.6-35b-a3b";
-    if (arch == "qwen35") return "qwen3.8-27b";
-    if (model_family_from_arch(arch) == ModelFamily::HyV4Flash) return "hy4-flash";
-    if (model_family_from_arch(arch) == ModelFamily::Inkling2) return "inkling-2-mini";
-    return "qwen3.8-flash-next";
+    return family_facts(arch).served_name;
 }
 
 double reasoning_repeat_coverage(const std::string& text) {

@@ -9,6 +9,7 @@
 #include "model_config.hpp"
 #include "process.hpp"
 #include "runconfig.hpp"
+#include "service.hpp"
 #include "vision.hpp"
 
 #include "../core/gguf_fixture.hpp"
@@ -139,6 +140,29 @@ int main() {
     CHECK(lamina::preset_name("hy_v4_flash", "") == "hy4-flash-q4_k_m");
     CHECK(lamina::preset_name("inkling2", "Unsloth") == "inkling2-mini-ud-iq4_xs");
     CHECK(lamina::preset_name("inkling2_loop", "") == "inkling2-mini-ud-iq4_xs");
+    CHECK(lamina::preset_name("llama", "").empty());
+    // each family's served name and model card sampling (family.cpp)
+    CHECK(lamina::default_model_name(json::object(), "qwen4exp") == "qwen3.8-flash-next");
+    CHECK(lamina::default_model_name(json::object(), "qwen35moe") == "qwen3.6-35b-a3b");
+    CHECK(lamina::default_model_name(json::object(), "qwen35") == "qwen3.8-27b");
+    CHECK(lamina::default_model_name(json::object(), "hy_v4_flash") == "hy4-flash");
+    CHECK(lamina::default_model_name(json::object(), "inkling2") == "inkling-2-mini");
+    CHECK(lamina::default_model_name(json::object(), "llama") == "qwen3.8-flash-next");
+    CHECK(lamina::default_model_name(json{{"model_name", "m"}}, "qwen35") == "m");
+    const std::string flash_think = R"({"temperature":1.0,"top_p":0.95,"top_k":20})",
+                      qwen_plain = R"({"temperature":0.7,"top_p":0.8,"top_k":20,"presence_penalty":1.5})",
+                      inkling_card = R"({"temperature":1.0,"top_p":1.0,"top_k":64})";
+    CHECK(lamina::model_card_sampling("qwen4exp", true).dump() == flash_think);
+    CHECK(lamina::model_card_sampling("qwen4exp", false).dump() == qwen_plain);
+    CHECK(lamina::model_card_sampling("qwen35", true).dump() == flash_think);
+    CHECK(lamina::model_card_sampling("qwen35", false).dump() == qwen_plain);
+    CHECK(lamina::model_card_sampling("qwen35moe", true).dump() ==
+          R"({"temperature":1.0,"top_p":0.95,"top_k":20,"presence_penalty":1.5})");
+    CHECK(lamina::model_card_sampling("qwen35moe", false).dump() == qwen_plain);
+    CHECK(lamina::model_card_sampling("inkling2_loop", true).dump() == inkling_card);
+    CHECK(lamina::model_card_sampling("inkling2_loop", false).dump() == inkling_card);
+    CHECK(lamina::model_card_sampling("hy_v4_flash", true).dump() == "{}");
+    CHECK(lamina::model_card_sampling("llama", false).dump() == "{}");
     CHECK(lamina::preset_name("llama", "Unsloth").empty());
     for (const char* name : {"iq3_s", "ud-q4_k_xl", "qwen36-ud-q4_k_xl", "qwen38-27b-ud-q6_k_m", "hy4-flash-q4_k_m",
                              "inkling2-mini-ud-iq4_xs"}) {

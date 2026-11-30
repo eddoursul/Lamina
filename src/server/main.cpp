@@ -11,6 +11,7 @@
 #include "bench.hpp"
 #include "config.hpp"
 #include "engine.hpp"
+#include "family.hpp"
 #include "frontend.hpp"
 #include "http_server.hpp"
 #include "images.hpp"
@@ -29,7 +30,6 @@
 #include "vision.hpp"
 
 #include "lamina/artifact/gguf_reader.hpp"
-#include "lamina/artifact/model_family.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/program/engine.hpp"
 
@@ -257,9 +257,7 @@ std::string no_lending(const json& cfg, const std::string& arch, std::vector<Gpu
     const int card = find_gpu(dev.is_string() ? dev.get<std::string>() : py_dumps(dev), gpus);
     if (card < 0 || on.empty()) return "";   // (nvidia-smi lists nothing: the engine answers when asked)
     if (std::find(on.begin(), on.end(), card) == on.end()) return "the engine does not work on the encoder's card";
-    if (arch == "hy_v4_flash" && card != on.front()) return "Hy4-flash's engine lends on its main GPU alone";
-    if (lamina::model_family_from_arch(arch) == lamina::ModelFamily::Inkling2 && card != on.front())
-        return "Inkling 2's engine lends on its own GPU alone";
+    if (const char* why = lamina::family_facts(arch).lends_main_only; *why != '\0' && card != on.front()) return why;
     return "";
 }
 

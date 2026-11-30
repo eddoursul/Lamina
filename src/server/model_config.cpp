@@ -1,6 +1,7 @@
 // src/server/model_config.cpp - the config -m builds, write-config and check (model_config.hpp).
 #include "model_config.hpp"
 
+#include "family.hpp"
 #include "lamina/artifact/drafter.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/control_vector.hpp"
@@ -210,12 +211,9 @@ ModelFacts read_model(const std::string& path) {
 }
 
 std::string preset_name(const std::string& arch, const std::string& quantized_by) {
-    if (arch == "qwen4exp") return quantized_by == "ISTA DASLab" ? "iq3_s" : "ud-q4_k_xl";
-    if (arch == "qwen35moe") return "qwen36-ud-q4_k_xl";
-    if (arch == "qwen35") return "qwen38-27b-ud-q6_k_m";
-    if (arch == "hy_v4_flash") return "hy4-flash-q4_k_m";
-    if (model_family_from_arch(arch) == ModelFamily::Inkling2) return "inkling2-mini-ud-iq4_xs";
-    return "";
+    // (ISTA-DASLab's Qwen3.8-Flash-Next files take a preset of their own)
+    if (model_family_from_arch(arch) == ModelFamily::Qwen4Exp && quantized_by == "ISTA DASLab") return "iq3_s";
+    return family_facts(arch).preset;
 }
 
 json preset(const std::string& name) {
@@ -654,8 +652,7 @@ void ModelReport::where() {
     std::string more;   // "A", "A and B", "A, B and C"
     for (size_t i = 0; i < others_on.size(); ++i)
         more += (i == 0 ? "" : i + 1 == others_on.size() ? " and " : ", ") + others_on[i];
-    // (Hy4-flash's later cards: expert tiers)
-    const bool tiers = family == ModelFamily::Qwen4Exp || family == ModelFamily::HyV4Flash;
+    const bool tiers = family_facts(family).expert_tiers;
     if (main != nullptr)
         say("  runs on " + gpu_line(*main) +
             (split_card != nullptr ? ", layers " + split_layers + " on " + gpu_line(*split_card) : "") +

@@ -991,7 +991,7 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     lamina_embed(${CMAKE_CURRENT_BINARY_DIR}/bench_files.cpp ${CMAKE_CURRENT_SOURCE_DIR}/data bench-agent-files.json
                  bench_file "Embedding the benchmark's texts")
     add_library(lamina_server_core STATIC src/server/api.cpp src/server/bench.cpp src/server/config.cpp
-                src/server/engine.cpp src/server/engine_batch.cpp src/server/http_anthropic.cpp src/server/http_client.cpp src/server/http_exchange.cpp
+                src/server/engine.cpp src/server/engine_batch.cpp src/server/family.cpp src/server/http_anthropic.cpp src/server/http_client.cpp src/server/http_exchange.cpp
                 src/server/http_openai.cpp src/server/http_responses.cpp src/server/http_server.cpp
                 src/server/images.cpp src/server/keepawake.cpp src/server/mcp.cpp src/server/model_config.cpp
                 src/server/net.cpp src/server/params.cpp src/server/process.cpp src/server/prometheus.cpp src/server/remote_model.cpp
