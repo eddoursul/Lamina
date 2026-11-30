@@ -133,8 +133,8 @@ std::string flash_file_problem(const std::vector<std::string>& shards, const Fil
         // the token embedding (NativeEmbed::load: its rows dequantized on the GPU)
         {
             const TensorInfo* t = m.find("token_embd.weight");
-            if (!t || t->shape.size() != 2 || t->shape[0] != (uint64_t) g0.n_embd || t->shape[1] != 248320 ||
-                !K::iq_supported((int) t->type) || g0.n_embd % 256)
+            if (!t || t->shape.size() != 2 || t->shape[0] != (uint64_t) g0.n_embd ||
+                t->shape[1] != (uint64_t) g0.n_vocab || !K::iq_supported((int) t->type) || g0.n_embd % 256)
                 return "native embedding: token_embd.weight is absent, of another shape, or of a type without a GPU dequantizer";
         }
         // the dense matrices served in their GGUF form (NativeDense::load), every shard's directory checked

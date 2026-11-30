@@ -209,7 +209,7 @@ private:
     /// or more of the image encoder's records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt
     /// order, or a list of such files (read_vision_records); each image's rows go to its run of <|image_pad|> tokens
     /// (a video's group: of <|video_pad|> tokens), whose M-RoPE positions are mtmd's: t = p, h = p + y, w = p + x,
-    /// and the text after the image continues at p + max(nx, ny) (the pads: prompt_plan.hpp's kImagePad, kVideoPad).
+    /// and the text after the image continues at p + max(nx, ny) (the pads: the model's ChatTokens).
     bool mrope_identity = true;
     std::vector<float> img_rows;
     std::vector<const float*> row_ptr;

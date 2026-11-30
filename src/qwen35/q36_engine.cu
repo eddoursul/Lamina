@@ -202,6 +202,8 @@ struct Model {
     Mat eh_proj;
     const float *mtp_enorm = nullptr, *mtp_hnorm = nullptr, *mtp_shnorm = nullptr;
     int64_t top_k = 8;
+    std::vector<int64_t> end_ids;   // the tokens an answer ends with (GgufFile::end_ids)
+    lamina::ChatTokens chat;        // the chat grammar's tokens: the checkpoints' turns, the pictures' pads
     float eps = 1e-6f, rope_base = 1e7f;
     int n_rot = 64;
     std::vector<Layer> layers;
@@ -616,6 +618,8 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     if (const lamina::MetaValue* v = gm.meta().get(p + "attention.layer_norm_rms_epsilon")) m.eps = (float) v->num();
     if (const lamina::MetaValue* v = gm.meta().get(p + "rope.freq_base")) m.rope_base = (float) v->num();
     if (const lamina::MetaValue* v = gm.meta().get(p + "rope.dimension_count")) m.n_rot = (int) v->u;
+    m.end_ids = gm.meta().end_ids();
+    m.chat = gm.meta().chat_tokens();
     // each adapter against the model, from their headers, before anything is placed (lamina check says the same)
     for (const LoraSpec& sp : lora_specs) {
         try {
@@ -3554,11 +3558,7 @@ using lamina::program::plain_argmax;
 using lamina::program::sampler_params;
 using lamina::program::Sampling;
 
-bool is_eos(int t) { return t == 248044 || t == 248046; }
-
 // ---------------------------------------------------------------------------------------------- the conversation cache
-constexpr int32_t kImStart = 248045, kImEnd = 248046;   // <|im_start|>, <|im_end|>: a turn's first and last token
-
 /// --serve's prompt cache (lamina/core/prompt_cache.hpp, Flash-Next's options): a request continues from the longest
 /// start of its prompt the engine holds - a session's conversation, one of its checkpoints, or a conversation another
 /// request replaced, parked in RAM with its K / V cells.  With batch slots every session holds a conversation, each
@@ -3625,9 +3625,6 @@ protected:
 };
 
 // ------------------------------------------------------------------------------------------------ pictures
-constexpr int32_t kImagePad = 248056;   // <|image_pad|>
-constexpr int32_t kVideoPad = 248057;   // <|video_pad|>: a video's group of frames, as a picture
-
 /// A request's pictures: the encoder's rows in prompt order, each picture's cell run, and the positions.
 struct ImgReq {
     std::vector<float> rows;
@@ -3643,9 +3640,10 @@ struct ImgReq {
 /// cells take (t, h, w) = (p, p + row, p + column) and the text after it continues at p + max(nx, ny).  "" or the
 /// error.  `keys`: the server's key for each picture (img_keys=), else the embeddings' hash.
 std::string build_images(const std::string& path, const std::vector<int32_t>& ids, int64_t n_embd,
-                         const std::vector<uint64_t>& keys, ImgReq& r) {
+                         const std::vector<uint64_t>& keys, const lamina::ChatTokens& chat, ImgReq& r) {
     lamina::program::ImageCells c;
-    if (std::string ve = lamina::program::picture_cells(path, ids, {kImagePad, kVideoPad}, n_embd, keys, c);
+    if (std::string ve = lamina::program::picture_cells(path, ids, {(int32_t) chat.image_pad, (int32_t) chat.video_pad},
+                                                        n_embd, keys, c);
         !ve.empty())
         return ve;
     r.rows = std::move(c.rows);
@@ -3698,6 +3696,9 @@ struct Slot {
 /// (--prompt-cache 0) slot b decodes in session b.
 struct Serve {
     Engine& E;
+    bool is_eos(int t) const {
+        return std::find(E.m->end_ids.begin(), E.m->end_ids.end(), (int64_t) t) != E.m->end_ids.end();
+    }
     lamina::program::ServeInput* in = nullptr;   // run()'s input lines, while it runs
     std::vector<Slot> slots;
     int n_active = 0;
@@ -3845,8 +3846,9 @@ struct Serve {
     std::vector<int64_t> checkpoint_marks(const std::vector<int32_t>& ids, int64_t reuse,
                                           const std::vector<ImgKey>& imgs, int64_t& optional) {
         const int64_t n = (int64_t) ids.size();
+        const lamina::ChatTokens& tk = E.m->chat;
         const auto opens = [&](int64_t i) {
-            return ids[(size_t) i] == kImStart && (i == 0 || (i >= 2 && ids[(size_t) i - 2] == kImEnd));
+            return ids[(size_t) i] == tk.im_start && (i == 0 || (i >= 2 && ids[(size_t) i - 2] == tk.im_end));
         };
         // (a trailing effort turn stays out of the checkpoint)
         const int64_t q = lamina::core::turn_mark(ids, reuse, opens, copt.tail_role);
@@ -3856,7 +3858,7 @@ struct Serve {
             const int64_t d = lamina::core::shared_start(prev_prompt, prev_keys, ids, keys, n - 1);
             fork = lamina::core::fork_mark(d, reuse, n, q);
             const lamina::core::LastMessage lm = lamina::core::last_message(
-                q > 0 ? q : n - 1, reuse, [&](int64_t i) { return ids[(size_t) i] == kImEnd; },
+                q > 0 ? q : n - 1, reuse, [&](int64_t i) { return ids[(size_t) i] == tk.im_end; },
                 [&](int64_t i) {
                     int64_t start = i;   // the message's <|im_start|>; then its role and a newline
                     while (start > 0 && !opens(start)) --start;
@@ -4372,7 +4374,7 @@ struct Serve {
         const std::string& emb = rq.emb;
         ImgReq ir;
         if (geni) {
-            const std::string ve = build_images(emb, ids, E.m->g.n_embd, img_keys, ir);
+            const std::string ve = build_images(emb, ids, E.m->g.n_embd, img_keys, E.m->chat, ir);
             if (!ve.empty()) {
                 serve_print("ERR %s\n", ve.c_str());
                 return;
@@ -4743,7 +4745,10 @@ struct Serve {
                         ad.pairs, json_escape(ad.task_name).c_str(), json_escape(ad.prompt_prefix).c_str());
         }
         print_cache();
-        serve_print("READY %d stop\n", E.ctx);
+        // the context, STOP honoured, the tokens an answer ends with and a turn's first (the server's batch slots')
+        std::string eos;
+        for (const int64_t id : E.m->end_ids) eos += (eos.empty() ? "" : ",") + std::to_string(id);
+        serve_print("READY %d stop eos=%s turn=%lld\n", E.ctx, eos.c_str(), (long long) E.m->chat.im_start);
         in_process = lamina::program::serve_io().in_process;
         lamina::program::ServeInput input(false);   // (no exit work: Ctrl+C ends the process)
         in = &input;
@@ -5181,7 +5186,7 @@ static int run_engine(int argc, char** argv, bool check_only) {
             return 2;
         }
         ImgReq ir;
-        const std::string ve = build_images(emb_file, prompt, m.g.n_embd, {}, ir);
+        const std::string ve = build_images(emb_file, prompt, m.g.n_embd, {}, m.chat, ir);
         if (!ve.empty()) {
             std::fprintf(stderr, "lamina: %s\n", ve.c_str());
             return 2;

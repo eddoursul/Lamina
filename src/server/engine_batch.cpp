@@ -26,10 +26,8 @@ using Clock = std::chrono::steady_clock;
 
 double wall() { return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(); }
 
-const std::set<int32_t> kEosIds = {248044, 248046};   // <|endoftext|>, <|im_end|>: the engine's default --eos-ids
-constexpr int32_t kTurnId = 248045;                   // <|im_start|>: the engine's turn checkpoint sits at the last one
-constexpr int kYieldsMax = 2;                         // #656: how often one request's read gives way
-constexpr int kSoloAgainMax = 2;                      // how often a request left alone in a slot goes back to solo
+constexpr int kYieldsMax = 2;      // #656: how often one request's read gives way
+constexpr int kSoloAgainMax = 2;   // how often a request left alone in a slot goes back to solo
 constexpr int64_t kSoloAgainMinLeft = 32;
 constexpr int kBgenRefusalsMax = 6;   // #1994: tries of other slots after the engine refused a BGEN
 constexpr double kSlotParkS = 2.0;
@@ -488,7 +486,7 @@ std::optional<int> LaminaEngine::pick_slot(const std::vector<int32_t>& prompt) {
         const std::vector<int32_t>& h = (*slot_held_)[(size_t) b];
         if (h.empty()) return 0;
         if (h.size() < prompt.size() && std::equal(h.begin(), h.end(), prompt.begin())) return h.size();
-        const auto rit = std::find(h.rbegin(), h.rend(), kTurnId);
+        const auto rit = std::find(h.rbegin(), h.rend(), turn_id_);
         const size_t k = rit == h.rend() ? 0 : (size_t) (h.rend() - rit) - 1;
         return k > 0 && k < prompt.size() && std::equal(h.begin(), h.begin() + (ptrdiff_t) k, prompt.begin()) ? k : 0;
     };
@@ -590,7 +588,7 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
             }
         } catch (const EngineDied&) {}
         bool bdone_in = false;
-        if (phase == "slot" && slot && !out.empty() && kEosIds.count(out.back()) && gen_ == born) {
+        if (phase == "slot" && slot && !out.empty() && end_ids_.count(out.back()) && gen_ == born) {
             const std::string bd = bdone_after_eos(*slot);   // (#1869) the slot's figures, not the admission's
             if (!bd.empty()) {
                 apply_bdone(split_ws(bd));
@@ -699,7 +697,7 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                     const std::string finish = jstr(tl_last, "finish");
                     left = max_new - (int64_t) out.size();
                     if (cancel.is_set() || left <= 0 || finish == "stop" || finish == "length" ||
-                        (!out.empty() && kEosIds.count(out.back())))
+                        (!out.empty() && end_ids_.count(out.back())))
                         return;
                     if (reused0.is_null()) reused0 = jget(tl_last, "reused");
                     carry_leg(carry, tl_last);   // #1869: the slot's admission and BDONE replace these figures
@@ -941,7 +939,7 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                     if (f.size() > 3 && f[3] == "nonfinite")
                         throw EngineNonFinite("the engine's logits became non-finite (#879)");
                     if (going_solo && f.size() > 3 && f[3] == "cancel" && !cancel.is_set() &&
-                        (int64_t) out.size() < max_new && !(!out.empty() && kEosIds.count(out.back()))) {
+                        (int64_t) out.size() < max_new && !(!out.empty() && end_ids_.count(out.back()))) {
                         // the solo path continues it: the engine copies
                         // the slot's sessions back and decodes with drafts
                         carry_leg(carry, tl_last);   // #1869: the solo DONE replaces these figures

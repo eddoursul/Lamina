@@ -43,7 +43,8 @@ void hand_on_cuda_fault() {
 }   // namespace
 
 ServeLoop::Request::Request(ServeLoop& s)
-    : dr(s.ver, s.mtp, s.drive, *s.lookup, s.rounds, s.o, s.rv.adapt_every, s.use_mtp), dprob((size_t) s.W, 0.0f) {}
+    : dr(s.ver, s.mtp, s.drive, *s.lookup, s.rounds, s.o, s.rv.eos_ids, s.rv.adapt_every, s.use_mtp),
+      dprob((size_t) s.W, 0.0f) {}
 
 int ServeLoop::run() {
     if (const int rc = start(); rc != 0) return rc;
@@ -518,7 +519,8 @@ int ServeLoop::request(const std::string& line) {
             for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
         } else {
             lamina::program::ImageCells ic;
-            ve = lamina::program::picture_cells(emb_path, rq.ids, {(int32_t) kImagePad, (int32_t) kVideoPad}, g.n_embd,
+            ve = lamina::program::picture_cells(emb_path, rq.ids,
+                                                {(int32_t) rv.chat.image_pad, (int32_t) rv.chat.video_pad}, g.n_embd,
                                                 req_img_keys, ic);
             if (ve.empty()) {
                 img_rows = std::move(ic.rows);
@@ -584,9 +586,9 @@ int ServeLoop::request(const std::string& line) {
     mtp.set_prompt_len(rq.n);
     // ---- the rest of the prompt, [reuse, n - 1): its batched part, the checkpoints on the way
     // (prompt_plan.hpp)
-    rq.plan =
-        plan_prompt(rq.ids, req_imgs, prev_prompt, prev_imgs, rq.reuse,
-                    {rq.track, o.cache.tail_role, rv.feed_max, rv.prefill_chunk, lamina::prefill::Prefill::kMarkGrid});
+    rq.plan = plan_prompt(
+        rq.ids, req_imgs, prev_prompt, prev_imgs, rq.reuse,
+        {rq.track, o.cache.tail_role, rv.feed_max, rv.prefill_chunk, lamina::prefill::Prefill::kMarkGrid}, rv.chat);
     prev_prompt.assign(rq.ids.begin(), rq.ids.end());
     prev_imgs = req_imgs;
     rq.batched_end = rq.plan.batched_end;

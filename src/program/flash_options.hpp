@@ -2,6 +2,7 @@
 // it (Options), and the names its messages give the GPU tiers.
 #pragma once
 
+#include "lamina/artifact/chat_tokens.hpp"
 #include "lamina/core/control_vector.hpp"
 #include "lamina/core/expert_source.hpp"
 #include "lamina/core/prompt_cache.hpp"
@@ -199,9 +200,10 @@ struct Options {
     int spec_lookup = 16;
     /// The verify windows' capacity: --spec, or the kernels' maximum with prompt lookup.
     int max_window() const { return spec_lookup > 0 ? std::max(spec, lamina::kernels::kVerifyMaxT) : spec; }
-    /// Stop when the model emits an end-of-turn token (<|endoftext|> 248044, <|im_end|> 248046, or --eos-ids).
+    /// Stop when the model emits an end-of-turn token: --eos-ids, else the model file's (GgufFile::end_ids:
+    /// <|endoftext|> and <|im_end|>).
     bool stop_eos = false;
-    std::vector<int64_t> eos_ids = {248044, 248046};
+    std::vector<int64_t> eos_ids;
     bool spec_split = false;        ///< opt-in split verify window (the overlap study: exact, ~7% slower)
     bool window_profile = false;    ///< GPU timestamps between the verify window's stages, printed by --stats
     std::string window_hashes;      ///< per verify window: a hash of its final residual rows and its argmaxes
@@ -242,7 +244,7 @@ struct Resolved {
           adapt_every(o.adapt_every), main_gpu(o.main_gpu), tier_gpus(o.tier_gpus), second_gpu(o.second_gpu),
           ple_gguf(o.ple_gguf), pcie_frac(o.pcie_frac), prompt_tiers(o.prompt_tiers), mtp(o.mtp), tier_set(o.tier_set),
           expert_cache(o.expert_cache), prefill_chunk(o.prefill_chunk), feed_max(o.feed_max),
-          prompt_split(o.prompt_split) {}
+          prompt_split(o.prompt_split), eos_ids(o.eos_ids) {}
     bool no_prompt_offload;
     std::vector<std::string> tier_names;
     std::vector<lamina::program::GpuCard> tier_cards;
@@ -259,6 +261,9 @@ struct Resolved {
     int64_t prefill_chunk;
     int64_t feed_max;
     double prompt_split;
+    std::vector<int64_t> eos_ids;   // the tokens an answer ends with: --eos-ids, else the model file's
+    lamina::ChatTokens chat;        // the model's chat tokens (the prompt plan's turns, the pictures' pads)
+    int64_t ple_eos = -1;           // the file's qwen4exp.ple.eos_token_id (-1: the artifact's, ple_artifact_consts)
 };
 
 /// The tiers by their GPU: the first tier is the second GPU.

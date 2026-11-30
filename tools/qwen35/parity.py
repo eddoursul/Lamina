@@ -20,9 +20,11 @@ from pathlib import Path
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from gguf_reader import GGUFFile  # noqa: E402
+
 TEMPLATE = "<|im_start|>user\n{p}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 N_EMBD, N_LAYER = 2048, 40
-EOS = 248046                                    # <|im_end|>
 
 
 def run(cmd: list[str], lock: str, log: Path) -> str:
@@ -54,6 +56,7 @@ def main() -> int:
     ap.add_argument("--skip-ref", action="store_true", help="reuse lamina-q36ref's outputs in --out")
     ap.add_argument("--past-eos", action="store_true", help="compare all --n tokens, not only up to the answer's end")
     a = ap.parse_args()
+    eos = int(GGUFFile(Path(a.model)).metadata["tokenizer.ggml.eos_token_id"])   # <|im_end|>
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     prompts = json.loads(Path(a.prompts).read_text(encoding="utf-8"))
@@ -73,8 +76,8 @@ def main() -> int:
         # the answer ends at llama.cpp's first <|im_end|> (included); past it both engines run on in a context no chat
         # ever reaches, so the comparison stops there (--past-eos compares all --n tokens)
         upto = min(len(sgen), len(lgen))
-        if not a.past_eos and EOS in lgen[:upto]:
-            upto = lgen.index(EOS) + 1
+        if not a.past_eos and eos in lgen[:upto]:
+            upto = lgen.index(eos) + 1
         same = 0
         while same < upto and sgen[same] == lgen[same]:
             same += 1

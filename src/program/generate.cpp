@@ -426,8 +426,8 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
     }
     if (!apply_cards(o, last_main > last_gpu, last_tiers > last_gpu)) return 2;
     if (o.max_context == 0) o.max_context = o.serve ? kTrainedContext : 4096;
-    if (!have_tokens && o.serve) {   // requests bring their own tokens
-        o.tokens = {248045};
+    if (!have_tokens && o.serve) {   // requests bring their own tokens (the run's prompt: a placeholder)
+        o.tokens = {0};
         o.max_new = 1;
         have_tokens = true;
         o.stop_eos = true;

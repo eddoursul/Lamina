@@ -335,7 +335,7 @@ const std::vector<OptionHelp>& engine_options() {
          "tokens to generate (Flash-Next: default 16; Qwen3.6 and Qwen3.8-27B: 64, --n too; Hy4-flash and Inkling 2: "
          "--n, 64)"},
         {"--stop-eos", "", 0, "Flash-Next: stop at an end-of-turn token (--serve always does)"},
-        {"--eos-ids", "LIST", 0, "Flash-Next: the end-of-turn tokens instead of 248044,248046 (with --stop-eos)"},
+        {"--eos-ids", "LIST", 0, "Flash-Next: the end-of-turn tokens instead of the model file's (with --stop-eos)"},
         {"--temperature", "F", 0, "Flash-Next and Inkling 2: sample at this temperature (default 0: greedy)"},
         {"--top-p", "F", 0, "Flash-Next and Inkling 2: top_p (default 1)"},
         {"--top-k", "N", 0, "Flash-Next and Inkling 2: top_k (default 20)"},

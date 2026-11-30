@@ -339,6 +339,13 @@ int FlashEngine::read_model() {
             return 1;
         }
     }
+    {   // the model's tokens: an answer's end (unless --eos-ids names others), the chat grammar's, the PLE hash's end
+        const lamina::GgufFile meta(native_shards[0]);
+        if (rv.eos_ids.empty()) rv.eos_ids = meta.end_ids();
+        rv.chat = meta.chat_tokens();
+        if (const lamina::MetaValue* v = meta.get("qwen4exp.ple.eos_token_id"); v != nullptr && v->is_num())
+            rv.ple_eos = (int64_t) v->u;
+    }
     // The pack, computed from --native's GGUF here (core::PackImage: the index and the expert table, dense.bin's bytes
     // made as the loader reads them; nothing on disk).
     {
@@ -407,7 +414,7 @@ int FlashEngine::read_model() {
             return 2;
         }
         const lamina::core::ModelGeometry g0;
-        if (!native_embed.load(native_shards, g0.n_embd, 248320, err)) {
+        if (!native_embed.load(native_shards, g0.n_embd, g0.n_vocab, err)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
@@ -671,6 +678,7 @@ int FlashEngine::open_ple() {
         ss.ple.w.norm_conv = (const float*) wnc->data;
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
         ss.ple.consts = lamina::kernels::ple_artifact_consts();
+        if (rv.ple_eos >= 0) ss.ple.consts.eos = rv.ple_eos;
         ss.ple.table = &ple_table;
         ss.ple.hist = ss.ple_hist;
         if (!ss.ple.ready()) {

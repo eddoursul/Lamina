@@ -19,6 +19,8 @@
 //
 // Run: lamina-gguf <file.gguf> [--check]
 
+#include "lamina/artifact/chat_tokens.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -543,9 +545,9 @@ public:
         }
         return true;
     }
-    /// The index of a string array's first element that starts with `prefix`, read from the mapping (MetaValue keeps
-    /// the first kMetaArrayKept), or -1
-    int64_t find_string(const std::string& key, const std::string& prefix) const {
+    /// The index of a string array's first element that starts with `prefix` (`exact`: that is `prefix`), read from
+    /// the mapping (MetaValue keeps the first kMetaArrayKept), or -1
+    int64_t find_string(const std::string& key, const std::string& prefix, bool exact = false) const {
         const MetaValue* v = get(key);
         if (v == nullptr || v->type != MetaType::ARRAY || v->elem != MetaType::STRING) return -1;
         uint64_t at = v->data;
@@ -555,16 +557,35 @@ public:
             std::memcpy(&n, base_ + at, 8);
             at += 8;
             if (n > size_ - at) return -1;
-            if (n >= prefix.size() && std::memcmp(base_ + at, prefix.data(), prefix.size()) == 0) return (int64_t) i;
+            if ((exact ? n == prefix.size() : n >= prefix.size()) &&
+                std::memcmp(base_ + at, prefix.data(), prefix.size()) == 0)
+                return (int64_t) i;
             at += n;
         }
         return -1;
     }
+    /// The vocabulary's token whose text is `text` (tokenizer.ggml.tokens), or -1
+    int64_t token_id(const std::string& text) const { return find_string("tokenizer.ggml.tokens", text, true); }
     /// The tokenizer's end-of-text token (tokenizer.ggml.eos_token_id), -1 where the file names none
     int32_t eos_id() const {
         const MetaValue* v = get("tokenizer.ggml.eos_token_id");
         return v && v->is_num() ? (int32_t) v->u : -1;
     }
+    /// The tokens an answer ends with: the tokenizer's eos and eot tokens and those whose text is in kEndTexts (Qwen's
+    /// <|endoftext|> and <|im_end|>, which llama.cpp's end-of-generation list holds too), each once, ascending
+    std::vector<int64_t> end_ids() const {
+        std::set<int64_t> ids;
+        for (const char* key : {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"})
+            if (const MetaValue* v = get(key); v && v->is_num()) ids.insert((int64_t) v->u);
+        for (const char* text : kEndTexts)
+            if (const int64_t id = token_id(text); id >= 0) ids.insert(id);
+        return {ids.begin(), ids.end()};
+    }
+    /// Qwen's chat grammar's tokens in this vocabulary, by their text
+    ChatTokens chat_tokens() const {
+        return {token_id("<|im_start|>"), token_id("<|im_end|>"), token_id("<|image_pad|>"), token_id("<|video_pad|>")};
+    }
+    static constexpr const char* kEndTexts[] = {"<|endoftext|>", "<|im_end|>"};
     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
 
 private:

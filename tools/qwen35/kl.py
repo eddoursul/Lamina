@@ -15,8 +15,8 @@ from pathlib import Path
 
 import numpy as np
 
-V = 248320
-EOS = 248046                                    # <|im_end|>
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from gguf_reader import GGUFFile  # noqa: E402
 
 
 def ids(path: Path, key: str) -> list[int]:
@@ -51,6 +51,8 @@ def main() -> int:
     ap.add_argument("--cache", default="", help="where llama.cpp's logits are kept between runs (default --out)")
     ap.add_argument("--ref-args", default="", help="extra lamina-q36ref arguments (e.g. '--act f32')")
     a = ap.parse_args()
+    md = GGUFFile(Path(a.model)).metadata
+    V, EOS = len(md["tokenizer.ggml.tokens"]), int(md["tokenizer.ggml.eos_token_id"])   # the vocabulary, <|im_end|>
     out, par = Path(a.out), Path(a.parity)
     out.mkdir(parents=True, exist_ok=True)
     tags = sorted(p.name.split(".")[0] for p in par.glob("p*.llama.log"))

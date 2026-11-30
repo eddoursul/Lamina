@@ -4,6 +4,7 @@
 // (tests/core/prompt_plan_test.cpp).
 #pragma once
 
+#include "lamina/artifact/chat_tokens.hpp"
 #include "lamina/core/conversation_cache.hpp"
 #include "lamina/core/prompt_marks.hpp"
 
@@ -13,11 +14,6 @@
 #include <vector>
 
 namespace lamina::program {
-
-constexpr int64_t kImStart = 248045, kImEnd = 248046;   // <|im_start|>, <|im_end|>: a turn's first and last token
-constexpr int64_t kImagePad = 248056;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
-constexpr int64_t kVideoPad = 248057;   // <|video_pad|>: a video's cells (the PLE hash reads it there)
-inline bool media_pad(int64_t t) { return t == kImagePad || t == kVideoPad; }
 
 /// What a read follows: the prompt cache's switch and --tail-role-token (-1: none), --feed-max, --prefill-chunk and
 /// the scan's grid (Prefill::kMarkGrid)
@@ -38,13 +34,14 @@ struct PromptPlan {
                                    // gets no buffer for it
 };
 
-/// The plan of a read of `ids` (its pictures `imgs`) from `reuse` on; `prev` and `prev_imgs`: the request before's.
-/// A turn usually shares everything before its prompt's last <|im_start|> with the next one (chat templates re-render
-/// the answer, e.g. without its reasoning), so that position gets a checkpoint (the serve loop adds the prompt's end, a
-/// regenerated answer, and the end of every --prompt-cache-every cells of a long prompt).  Short parts go through
-/// verify windows.  A message starts at an <|im_start|> right after the one before ends (its <|im_end|> and a
-/// newline), or at the prompt's first token: that token inside a message's text (code that quotes a chat template,
-/// which the server's tokenizer reads as the token) starts none.  A trailing effort turn stays out of the checkpoint.
+/// The plan of a read of `ids` (its pictures `imgs`) from `reuse` on; `prev` and `prev_imgs`: the request before's;
+/// `tk` the model's chat tokens (GgufFile::chat_tokens). A turn usually shares everything before its prompt's last
+/// <|im_start|> with the next one (chat templates re-render the answer, e.g. without its reasoning), so that position
+/// gets a checkpoint (the serve loop adds the prompt's end, a regenerated answer, and the end of every
+/// --prompt-cache-every cells of a long prompt).  Short parts go through verify windows.  A message starts at an
+/// <|im_start|> right after the one before ends (its <|im_end|> and a newline), or at the prompt's first token: that
+/// token inside a message's text (code that quotes a chat template, which the server's tokenizer reads as the token)
+/// starts none.  A trailing effort turn stays out of the checkpoint.
 ///
 /// An agent sends one long prefix again and again with a different tail (a classifier's, a coder's, a critic's question
 /// after the same context; a transcript that grows inside one user message): none of the checkpoints above falls where
@@ -62,11 +59,12 @@ struct PromptPlan {
 /// starts there.  None inside a picture.
 inline PromptPlan plan_prompt(const std::vector<int64_t>& ids, const std::vector<core::ImgKey>& imgs,
                               const std::vector<int64_t>& prev, const std::vector<core::ImgKey>& prev_imgs,
-                              int64_t reuse, const PlanRules& r) {
+                              int64_t reuse, const PlanRules& r, const ChatTokens& tk) {
     const int64_t n = (int64_t) ids.size();
     const auto opens = [&](int64_t i) {
-        return ids[(size_t) i] == kImStart && (i == 0 || (i >= 2 && ids[(size_t) i - 2] == kImEnd));
+        return ids[(size_t) i] == tk.im_start && (i == 0 || (i >= 2 && ids[(size_t) i - 2] == tk.im_end));
     };
+    const auto media_pad = [&](int64_t t) { return tk.media_pad(t); };
     PromptPlan p;
     p.q = r.track ? core::turn_mark(ids, reuse, opens, r.tail_role) : 0;
     if (!imgs.empty()) {
@@ -78,7 +76,7 @@ inline PromptPlan plan_prompt(const std::vector<int64_t>& ids, const std::vector
         const int64_t d = core::shared_start(prev, prev_imgs, ids, imgs, n - 1);
         p.fork = core::fork_mark(d, reuse, n, p.q);
         const core::LastMessage lm = core::last_message(
-            p.q > 0 ? p.q : n - 1, reuse, [&](int64_t i) { return ids[(size_t) i] == kImEnd; },
+            p.q > 0 ? p.q : n - 1, reuse, [&](int64_t i) { return ids[(size_t) i] == tk.im_end; },
             [&](int64_t i) {
                 int64_t start = i;   // the message's <|im_start|>; then its role and a newline
                 while (start > 0 && !opens(start)) --start;

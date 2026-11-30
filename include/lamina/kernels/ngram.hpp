@@ -36,11 +36,10 @@ inline constexpr int NGRAM_SIZE = 3;                                     // qwen
 inline constexpr int HEADS_PER_NGRAM = 8;                                // qwen4exp.ple.heads_per_ngram
 inline constexpr int PLE_N_HEADS = (NGRAM_SIZE - 1) * HEADS_PER_NGRAM;   // 16
 inline constexpr int PLE_CONV_KERNEL = 4;                                // qwen4exp.ple.conv_kernel
-inline constexpr int32_t PLE_EOS_TOKEN_ID = 248044;
-inline constexpr int NG_HC = 4;                                      // hyper_connection.count
-inline constexpr int NG_HC_DIM = NG_HC * NG_N_EMBD;                  // 10240
-inline constexpr int NG_HIST = (PLE_CONV_KERNEL - 1) * NGRAM_SIZE;   // 9
-inline constexpr int32_t TOKEN_NULL = -1;                            // LLAMA_TOKEN_NULL
+inline constexpr int NG_HC = 4;                                          // hyper_connection.count
+inline constexpr int NG_HC_DIM = NG_HC * NG_N_EMBD;                      // 10240
+inline constexpr int NG_HIST = (PLE_CONV_KERNEL - 1) * NGRAM_SIZE;       // 9
+inline constexpr int32_t TOKEN_NULL = -1;                                // LLAMA_TOKEN_NULL
 inline constexpr float NG_RMS_EPS = 1e-6f;
 
 // The table: [160, 320001536].  ne0 = 160 is the FAST axis, so one row is 160 contiguous elements: 5 blocks of 32
@@ -76,6 +75,7 @@ struct PleConsts {
     uint64_t mult[NGRAM_SIZE];
     uint64_t vocab[PLE_N_HEADS];
     uint64_t offset[PLE_N_HEADS];
+    int64_t eos;   ///< qwen4exp.ple.eos_token_id: the context before the prompt and past an end of text reads it
 };
 PleConsts ple_artifact_consts();
 

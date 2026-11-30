@@ -41,9 +41,11 @@ public:
     /// commit's wait
     enum class Fail { None, Run, Pool, Hook, Commit, Adapt, Draft };
 
-    /// `rounds`: the mode's count of decode windows (the adaptation's schedule; the serve loop's across requests)
+    /// `rounds`: the mode's count of decode windows (the adaptation's schedule; the serve loop's across requests);
+    /// `eos_ids`: the tokens an answer ends with (Resolved's)
     DecodeRound(lamina::core::Verifier& ver, lamina::core::MtpDrafter& mtp, Drive& drive,
-                lamina::spec::SuffixDrafter& lookup, int64_t& rounds, const Options& o, int adapt_every, bool use_mtp);
+                lamina::spec::SuffixDrafter& lookup, int64_t& rounds, const Options& o,
+                const std::vector<int64_t>& eos_ids, int adapt_every, bool use_mtp);
     ~DecodeRound();
     DecodeRound(const DecodeRound&) = delete;
     DecodeRound& operator=(const DecodeRound&) = delete;

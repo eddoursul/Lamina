@@ -189,6 +189,8 @@ public:
 
 protected:
     int64_t max_context_ = 0, known_ctx_ = 0;
+    std::set<int32_t> end_ids_;   // READY's eos=: the tokens an answer ends with (the batch slots read them)
+    int32_t turn_id_ = -1;        // READY's turn=: a turn's first token, where the engine's turn checkpoint sits
     std::atomic<bool> starting_{false};
     int batch_ = 0;
 

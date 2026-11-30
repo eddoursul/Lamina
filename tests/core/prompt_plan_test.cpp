@@ -21,8 +21,6 @@
 #include <vector>
 
 using lamina::core::ImgKey;
-using lamina::program::kImEnd;
-using lamina::program::kImStart;
 using lamina::program::merge_point;
 using lamina::program::MergePoint;
 using lamina::program::plan_prompt;
@@ -32,6 +30,9 @@ using lamina::program::PromptPlan;
 namespace {
 
 int g_fail = 0;
+// Qwen's chat tokens, as GgufFile::chat_tokens reads them from its vocabulary (the prompts below are written in it)
+const lamina::ChatTokens kChat{248045, 248046, 248056, 248057};
+const int64_t kImStart = kChat.im_start, kImEnd = kChat.im_end;
 
 void check(bool ok, const char* what) {
     std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
@@ -59,7 +60,7 @@ Prompt chat(const std::vector<Msg>& msgs, bool gen = true, uint64_t hash = 1) {
     auto picture = [&](int64_t pads) {
         p.ids.push_back(kVisionStart);
         p.imgs.push_back({(int64_t) p.ids.size(), hash});
-        p.ids.insert(p.ids.end(), (size_t) pads, lamina::program::kImagePad);
+        p.ids.insert(p.ids.end(), (size_t) pads, kChat.image_pad);
         p.ids.push_back(kVisionEnd);
     };
     for (const Msg& m : msgs) {
@@ -78,7 +79,7 @@ Prompt chat(const std::vector<Msg>& msgs, bool gen = true, uint64_t hash = 1) {
 PlanRules rules(bool track = true, int64_t tail_role = -1) { return {track, tail_role, 46, 256, 16}; }
 
 PromptPlan plan(const Prompt& now, const Prompt& prev, int64_t reuse, const PlanRules& r) {
-    return plan_prompt(now.ids, now.imgs, prev.ids, prev.imgs, reuse, r);
+    return plan_prompt(now.ids, now.imgs, prev.ids, prev.imgs, reuse, r, kChat);
 }
 
 bool marks(const PromptPlan& p, int64_t fork, int64_t msg_end, int64_t last_msg, int64_t pic, int64_t turn) {
