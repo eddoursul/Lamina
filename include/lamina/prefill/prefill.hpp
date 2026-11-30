@@ -216,6 +216,7 @@ public:
 
 private:
     struct Impl;
+    class ChunkRun;   // one run() call's chunks (prefill.cpp)
     std::unique_ptr<Impl> impl_;
     PrefillStats stats_;
     int64_t processed_ = 0;
