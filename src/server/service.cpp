@@ -149,7 +149,7 @@ void check_request_sampling(json& req) {
             char* end = nullptr;
             const double num = std::strtod(s.c_str(), &end);
             if (end == s.c_str() || *end != '\0' || std::isnan(num) || std::isinf(num)) throw RequestError(what);
-            const bool whole = num == std::floor(num) && std::fabs(num) < 9.2e18;
+            const bool whole = num == std::floor(num) && num >= -kTwoPow63 && num < kTwoPow63;
             if (integer) {
                 if (!whole) throw RequestError(what);
                 req[key] = (int64_t) num;

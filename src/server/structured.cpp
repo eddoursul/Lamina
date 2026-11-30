@@ -479,7 +479,7 @@ int cmp_int_float(int64_t a, double b) {
 
 int cmp_big_float(const std::string& big, double b) {
     if (std::isinf(b)) return b > 0 ? -1 : 1;
-    if (std::fabs(b) < 9.2e18) return big[0] == '-' ? -1 : 1;   // a Big is beyond int64
+    if (std::fabs(b) < kTwoPow63) return big[0] == '-' ? -1 : 1;   // a Big is beyond int64
     return cmp_signed(big, (b < 0 ? "-" : "") + exact_digits(b));
 }
 

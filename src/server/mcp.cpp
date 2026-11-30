@@ -70,7 +70,7 @@ std::optional<long long> answer_id(const json& id) {
     if (id.is_number_integer()) return id.get<long long>();
     if (id.is_number_float()) {
         const double d = id.get<double>();
-        if (std::isfinite(d) && d == std::floor(d) && std::fabs(d) < 9.2e18) return (long long) d;
+        if (std::isfinite(d) && d == std::floor(d) && d >= -kTwoPow63 && d < kTwoPow63) return (long long) d;
     }
     return std::nullopt;
 }
@@ -91,7 +91,7 @@ long long to_int(const json& v) {
     if (v.is_number_integer()) return v.get<long long>();
     if (v.is_number_float()) {
         const double d = std::trunc(v.get<double>());
-        return d >= 9.2e18 ? LLONG_MAX : d <= -9.2e18 ? LLONG_MIN : (long long) d;
+        return clamp_i64(d);
     }
     if (v.is_boolean()) return v.get<bool>() ? 1 : 0;
     return 0;
@@ -1136,8 +1136,8 @@ json settings_from(const json& cfg) {
             if (!number || (value.is_number_float() && d != std::trunc(d)) || d < 1)
                 throw McpConfigError(shown + ": expected a positive integer");
             if (!value.is_number_float()) out[key] = value;
-            else if (d < 9.2e18) out[key] = (long long) d;
-            else if (d < 1.8e19) out[key] = (unsigned long long) d;
+            else if (d < kTwoPow63) out[key] = (long long) d;
+            else if (d < kTwoPow64) out[key] = (unsigned long long) d;
             else out[key] = d;   // beyond 64 bits (Python keeps the int)
         } else {
             say(shown + ": unknown key, ignored");
