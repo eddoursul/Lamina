@@ -510,11 +510,46 @@ struct Engine {
         tmax = std::max(tmax_, kVerify);
         on();
         const auto& g = m->g;
-        const size_t T = (size_t) tmax, N = (size_t) g.n_embd, Kp = (size_t) std::max<int64_t>(1, m->top_k),
-                     FF = (size_t) g.n_ff;
+        const size_t T = (size_t) tmax, N = (size_t) g.n_embd;
+        st = stream_new();
+        make_activations();
+        setup_mmq();
+        make_gemm();
+        make_grouping();
+        make_attention();
+        make_verify_gdn();
+        if (m->has_mtp) make_mtp();
+        make_sessions();
+        if (vision) {
+            d_mtab = dzero<int32_t>((size_t) ctx * 3);
+            d_map = dzero<int32_t>(T);
+            CK(hmalloc((void**) &h_map, T * sizeof(int32_t), cudaHostAllocDefault));
+        }
+        d_delta = dzero<int32_t>(1);
+        if (nxt != nullptr) ev_hand = event_new();
+        for (int i = 0; i < 2 && split; ++i) {
+            if (nxt != nullptr) ev_out[i] = event_new();
+            if (l0 > 0) {
+                x_in[i] = dzero<float>(T * N);
+                ev_free[i] = event_new();
+            }
+        }
+        cur = 0;
+        load_cur();
+        if (snapshots) make_snapshots();
+        CK(cudaDeviceSynchronize());   // every legacy-stream cudaMemset of the buffers above is done
+        size_t fr = 0, tot = 0;
+        CK(cudaMemGetInfo(&fr, &tot));
+        std::fprintf(stderr, "lamina: context %d cells, prompt chunk %d%s, %.2f GiB of VRAM free\n", ctx, tmax,
+                     m->has_mtp ? ", MTP block loaded" : "", (double) fr / (1 << 30));
+    }
+
+    /// init's activations of a prompt chunk's rows (tmax), their q8_1 and FP16 images, the split-K partials
+    void make_activations() {
+        const auto& g = m->g;
+        const size_t T = (size_t) tmax, N = (size_t) g.n_embd, Kp = (size_t) std::max<int64_t>(1, m->top_k);
         const int64_t FW = m->moe ? g.n_ff_shexp : g.n_ff;   // the shared expert's width, or the dense FFN's
         const size_t C = (size_t) g.ssm_conv_channels;
-        st = stream_new();
         x = dzero<float>(T * N);
         h = dzero<float>(T * N);
         y = dzero<float>(T * N);
@@ -556,6 +591,14 @@ struct Engine {
         // the F32 projections' widest output: the router with the
         // shared expert's gate (n_expert + 1), or GDN alpha / beta
         sk_part = dzero<float>((size_t) kSplitK * T * (size_t) std::max<int64_t>(g.n_expert + 1, g.ssm_v_heads));
+    }
+
+    /// init's MMQ: the prompt's experts on it where every layer's types and widths take it (use_mmq), its context
+    void setup_mmq() {
+        const auto& g = m->g;
+        const size_t T = (size_t) tmax, Kp = (size_t) std::max<int64_t>(1, m->top_k), FF = (size_t) g.n_ff;
+        const int64_t FW = m->moe ? g.n_ff_shexp : g.n_ff;   // the shared expert's width, or the dense FFN's
+        const int max_in = (int) std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, FW});
         const bool mmq_built = MMQ::built() && std::getenv("LAMINA_Q36_NO_MMQ") == nullptr;
         use_mmq = mmq_built && m->moe;   // the prompt's experts on MMQ
         auto mmq_ok = [&](const Layer& L) {
@@ -588,26 +631,34 @@ struct Engine {
         if (m->moe)
             std::fprintf(stderr, "lamina: prompt experts on %s\n",
                          use_mmq ? "MMQ (int8)" : "the native grouped kernels");
-        {
-            int64_t big = 0;
-            auto take = [&](const Layer& L) {
-                for (const Mat* w :
-                     {&L.qkv, &L.zg, &L.ssm_out, &L.wq, &L.wk, &L.wv, &L.wo, &L.sh_gate, &L.sh_up, &L.sh_down})
-                    big = std::max<int64_t>(big, (int64_t) w->n_in * w->n_out);
-            };
-            for (const Layer& L : m->layers) take(L);
-            if (m->has_mtp) {
-                take(m->mtp);
-                big = std::max<int64_t>(big, (int64_t) m->eh_proj.n_in * m->eh_proj.n_out);
-            }
-            gemm.init(st);
-            constexpr size_t kGemmWs = 32u << 20;   // the products' scratch, as the Flash-Next prompt path's
-            uint16_t* gscr = dzero<uint16_t>((size_t) big);
-            void* gws = nullptr;
-            CK(dmalloc(&gws, kGemmWs));
-            gemm.set_buffers(gscr, big, gws, kGemmWs);
-            gscratch = {gws, kGemmWs};
+    }
+
+    /// init's GEMMs: their scratch for the widest product, their workspace
+    void make_gemm() {
+        int64_t big = 0;
+        auto take = [&](const Layer& L) {
+            for (const Mat* w :
+                 {&L.qkv, &L.zg, &L.ssm_out, &L.wq, &L.wk, &L.wv, &L.wo, &L.sh_gate, &L.sh_up, &L.sh_down})
+                big = std::max<int64_t>(big, (int64_t) w->n_in * w->n_out);
+        };
+        for (const Layer& L : m->layers) take(L);
+        if (m->has_mtp) {
+            take(m->mtp);
+            big = std::max<int64_t>(big, (int64_t) m->eh_proj.n_in * m->eh_proj.n_out);
         }
+        gemm.init(st);
+        constexpr size_t kGemmWs = 32u << 20;   // the products' scratch, as the Flash-Next prompt path's
+        uint16_t* gscr = dzero<uint16_t>((size_t) big);
+        void* gws = nullptr;
+        CK(dmalloc(&gws, kGemmWs));
+        gemm.set_buffers(gscr, big, gws, kGemmWs);
+        gscratch = {gws, kGemmWs};
+    }
+
+    /// init's routed entries' grouping, the tokens and positions, the argmax's partials, the pinned words
+    void make_grouping() {
+        const auto& g = m->g;
+        const size_t T = (size_t) tmax, Kp = (size_t) std::max<int64_t>(1, m->top_k), FF = (size_t) g.n_ff;
         CK(dmalloc(&escr, K::native_expert_scratch_bytes((int64_t) (T * Kp), (int64_t) FF)));
         ids = dzero<int32_t>(T * Kp);
         grp_ptr = dzero<unsigned long long>(std::min<size_t>(T * Kp, (size_t) g.n_expert) + 1);
@@ -621,6 +672,12 @@ struct Engine {
         amv = dzero<float>((size_t) kArgBlocks * kVerify);
         ami = dzero<int32_t>((size_t) kArgBlocks * kVerify);
         CK(hmalloc((void**) &hpin, 64 * sizeof(int32_t), cudaHostAllocDefault));
+    }
+
+    /// init's attention: its kernels' shared memory, the decode's split-K partials
+    void make_attention() {
+        const auto& g = m->g;
+        const size_t T = (size_t) tmax;
         n_chunk = (ctx + kChunkCells - 1) / kChunkCells;
         for (int r = 1; r <= kVerify; ++r)   // the decode attention's shared memory: past 48 KB from 3 rows
             CK(cudaFuncSetAttribute(kAttnDec[m->kv_q8][r - 1], cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -631,6 +688,12 @@ struct Engine {
         pacc = dzero<float>((size_t) att_rows * n_chunk * g.head_dim);
         pm = dzero<float>((size_t) att_rows * n_chunk);
         pl = dzero<float>((size_t) att_rows * n_chunk);
+    }
+
+    /// init's verify windows' GDN inputs (one set, whichever session runs)
+    void make_verify_gdn() {
+        const auto& g = m->g;
+        const size_t C = (size_t) g.ssm_conv_channels;
         for (size_t l = 0; l < m->layers.size(); ++l) {   // the verify windows' GDN inputs
                                                           // (one set, whichever session runs)
             const Layer& L = m->layers[l];
@@ -643,15 +706,28 @@ struct Engine {
                 v_beta.push_back(dzero<float>((size_t) kVerify * g.ssm_v_heads));
             }
         }
-        if (m->has_mtp) {
-            mtp_cat = dzero<float>(T * 2 * N);
-            hmtp = dzero<float>(T * N);
-            logits_m = dzero<float>((size_t) g.n_vocab);
-            tok_m = dzero<int32_t>(T);
-            pos0_m = dzero<int32_t>(1);
-            pick_m = dzero<int32_t>(1);
-            p_draft = dzero<float>(1);
-        }
+    }
+
+    /// init's MTP block's buffers
+    void make_mtp() {
+        const auto& g = m->g;
+        const size_t T = (size_t) tmax, N = (size_t) g.n_embd;
+        mtp_cat = dzero<float>(T * 2 * N);
+        hmtp = dzero<float>(T * N);
+        logits_m = dzero<float>((size_t) g.n_vocab);
+        tok_m = dzero<int32_t>(T);
+        pos0_m = dzero<int32_t>(1);
+        pick_m = dzero<int32_t>(1);
+        p_draft = dzero<float>(1);
+    }
+
+    /// init's sessions (each one's caches and recurrent state, checked against the VRAM first), the adapters'
+    /// rows, the batch rows' tables
+    void make_sessions() {
+        const auto& g = m->g;
+        const size_t T = (size_t) tmax;
+        const int64_t FW = m->moe ? g.n_ff_shexp : g.n_ff;   // the shared expert's width, or the dense FFN's
+        const int max_in = (int) std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, FW});
         sess.resize((size_t) n_sess);
         gsets.resize((size_t) n_sess * 2);
         n_ad = (int) m->loras.size();
@@ -713,51 +789,35 @@ struct Engine {
             d_gcnt = dzero<int32_t>(kVerify);
             CK(hmalloc((void**) &hrow, 128 * sizeof(int32_t), cudaHostAllocDefault));
         }
-        if (vision) {
-            d_mtab = dzero<int32_t>((size_t) ctx * 3);
-            d_map = dzero<int32_t>(T);
-            CK(hmalloc((void**) &h_map, T * sizeof(int32_t), cudaHostAllocDefault));
+    }
+
+    /// init's image of a checkpoint for the conversation cache (the session's that reads a prompt), its ring and
+    /// tails
+    void make_snapshots() {
+        const auto& g = m->g;
+        const size_t C = (size_t) g.ssm_conv_channels;
+        size_t at = 0;
+        for (size_t l = 0; l < conv.size(); ++l) {
+            snap_at.push_back(at);
+            if (conv[l])
+                at += C * (g.ssm_d_conv - 1) * 4 + (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4;
         }
-        d_delta = dzero<int32_t>(1);
-        if (nxt != nullptr) ev_hand = event_new();
-        for (int i = 0; i < 2 && split; ++i) {
-            if (nxt != nullptr) ev_out[i] = event_new();
-            if (l0 > 0) {
-                x_in[i] = dzero<float>(T * N);
-                ev_free[i] = event_new();
-            }
-        }
-        cur = 0;
-        load_cur();
-        if (snapshots) {   // the conversation cache's image of a checkpoint (the session's that reads a prompt)
-            size_t at = 0;
-            for (size_t l = 0; l < conv.size(); ++l) {
-                snap_at.push_back(at);
-                if (conv[l])
-                    at += C * (g.ssm_d_conv - 1) * 4 + (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4;
-            }
-            snap = dzero<uint8_t>((size_t) state_bytes_own());
-            snap_end = dzero<uint8_t>((size_t) state_bytes_own());
-            st_snap = stream_new();
-            ev_snap = event_new();
-            ev_landed = event_new();
-            ev_landed_end = event_new();
-            // (a GDN layer's part: its conv history and state; a tail: hlast's part and the word)
-            ring_slot =
-                ((C * (g.ssm_d_conv - 1) + (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size) * 4 + 255) &
-                ~(size_t) 255;
-            tail_slot = ((size_t) g.n_embd * 4 + 4 + 255) & ~(size_t) 255;
-            ring = dzero<uint8_t>(kRingSlots * ring_slot);
-            tail = dzero<uint8_t>(kMaxMarks * tail_slot);
-            ev_ring_in = event_new();
-            for (cudaEvent_t& e : ev_ring_free) e = event_new();
-            ev_tail_free = event_new();
-        }
-        CK(cudaDeviceSynchronize());   // every legacy-stream cudaMemset of the buffers above is done
-        size_t fr = 0, tot = 0;
-        CK(cudaMemGetInfo(&fr, &tot));
-        std::fprintf(stderr, "lamina: context %d cells, prompt chunk %d%s, %.2f GiB of VRAM free\n", ctx, tmax,
-                     m->has_mtp ? ", MTP block loaded" : "", (double) fr / (1 << 30));
+        snap = dzero<uint8_t>((size_t) state_bytes_own());
+        snap_end = dzero<uint8_t>((size_t) state_bytes_own());
+        st_snap = stream_new();
+        ev_snap = event_new();
+        ev_landed = event_new();
+        ev_landed_end = event_new();
+        // (a GDN layer's part: its conv history and state; a tail: hlast's part and the word)
+        ring_slot =
+            ((C * (g.ssm_d_conv - 1) + (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size) * 4 + 255) &
+            ~(size_t) 255;
+        tail_slot = ((size_t) g.n_embd * 4 + 4 + 255) & ~(size_t) 255;
+        ring = dzero<uint8_t>(kRingSlots * ring_slot);
+        tail = dzero<uint8_t>(kMaxMarks * tail_slot);
+        ev_ring_in = event_new();
+        for (cudaEvent_t& e : ev_ring_free) e = event_new();
+        ev_tail_free = event_new();
     }
 
     /// The recurrent state and the cache to a fresh sequence.
