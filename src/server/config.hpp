@@ -96,6 +96,9 @@ std::vector<int> engine_gpus(const json& cfg);
 /// #458: --tail-role-token for "effort_position": "end" (nullopt: the effort stays at the top); ConfigError for a
 /// value other than "start" / "end"
 std::optional<std::vector<std::string>> effort_end_args(const json& cfg, const Tokenizer& tok);
+/// engine_silence_s' default: a request ends when the engine says nothing this long
+inline constexpr double kEngineSilenceDefaultS = 300.0;
+
 /// #481: seconds the engine may print nothing during a request (0: no limit); ConfigError for a bad value
 double engine_silence_s(const json& cfg);
 /// the engine's arguments: the config's, with what "vision", "parallel" and "expert_profile_save" ask for

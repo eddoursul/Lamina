@@ -637,7 +637,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
     std::unique_lock<std::timed_mutex> turn(fifo_, std::defer_lock);
     try {
         if (!par) {
-            // #1619: a request waiting for the single turn sends a keep-alive every QUEUE_BEAT_S; a client that left
+            // #1619: a request waiting for the single turn sends a keep-alive every kQueueBeatS; a client that left
             // while queued gives its place up
             while (!turn.owns_lock()) {
                 if (cancel.is_set()) throw QueueCancelled("the client disconnected while waiting for the engine");

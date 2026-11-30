@@ -760,7 +760,7 @@ void Service::apply_setting(const std::string& key, const json& v) {
         idle_unload_s = v.is_number() ? v.get<double>() : 0.0;
         start_idle_unload();
     } else if (key == "engine_silence_s") {
-        engine->set_silence_s(v.is_number() ? v.get<double>() : 300.0);
+        engine->set_silence_s(v.is_number() ? v.get<double>() : kEngineSilenceDefaultS);
     } else if (key == "api_monitor") {
         api_monitor = v == true;
         if (!api_monitor) {   // the prompts and answers it kept go with it
@@ -1132,7 +1132,7 @@ std::shared_ptr<json> Service::begin_request(const std::string& path, const json
     auto kept = std::make_shared<json>(std::move(record));
     std::lock_guard<std::mutex> lk(status_mu);
     api_requests.push_back(kept);
-    while (api_requests.size() > 100) api_requests.pop_front();
+    while (api_requests.size() > kApiMonitorKeep) api_requests.pop_front();
     trace = kept.get();
     return kept;
 }

@@ -812,7 +812,7 @@ int run(int argc, char** argv) {
     uint64_t bench_log_from = 0;
     if (cl.bench) {
         bench_cfg = cfg;
-        const int64_t listed = jget(cfg, "port").is_number_integer() ? cfg["port"].get<int64_t>() : 8095;
+        const int64_t listed = jget(cfg, "port").is_number_integer() ? cfg["port"].get<int64_t>() : kDefaultPort;
         if (listed > 0 && bench::lamina_answers("http://127.0.0.1:" + std::to_string(listed))) {
             say_err("[lamina] a Lamina server answers on port " + std::to_string(listed) +
                     ": the benchmark needs the GPUs "
@@ -820,7 +820,7 @@ int run(int argc, char** argv) {
                     std::to_string(listed));
             return 2;
         }
-        cfg["host"] = "127.0.0.1";
+        cfg["host"] = kDefaultHost;
         if (!cl.settings.contains("port")) cfg["port"] = 0;
         cfg["lazy_load"] = false;
         cfg["idle_unload_s"] = 0;
@@ -849,32 +849,35 @@ int run(int argc, char** argv) {
     }
     std::optional<double> shutdown_timeout;
     if (const json& st = jget(cfg, "shutdown_timeout"); !st.is_null()) {
-        if (st.is_boolean() || !st.is_number() || !(st.get<double>() >= 0 && st.get<double>() <= 300))
-            usage_error("shutdown_timeout (--shutdown-timeout) must be in 0..300 seconds");
+        if (st.is_boolean() || !st.is_number() || !(st.get<double>() >= 0 && st.get<double>() <= kShutdownTimeoutMaxS))
+            usage_error("shutdown_timeout (--shutdown-timeout) must be in 0.." + std::to_string(kShutdownTimeoutMaxS) +
+                        " seconds");
         shutdown_timeout = st.get<double>();
     }
     const json max_queue = jget(cfg, "max_queue");
     if (!max_queue.is_null() &&
-        (!max_queue.is_number_integer() || max_queue.get<int64_t>() < 0 || max_queue.get<int64_t>() > 4096))
-        usage_error("max_queue (--max-queue) must be a whole number in 0..4096");
+        (!max_queue.is_number_integer() || max_queue.get<int64_t>() < 0 || max_queue.get<int64_t>() > kMaxQueueMax))
+        usage_error("max_queue (--max-queue) must be a whole number in 0.." + std::to_string(kMaxQueueMax));
     const json queue_timeout = jget(cfg, "queue_timeout");
     if (!queue_timeout.is_null() &&
         (queue_timeout.is_boolean() || !queue_timeout.is_number() || !std::isfinite(queue_timeout.get<double>()) ||
-         queue_timeout.get<double>() < 0.1 || queue_timeout.get<double>() > 600))
-        usage_error("queue_timeout (--queue-timeout) must be finite seconds in 0.1..600");
+         queue_timeout.get<double>() < kQueueTimeoutMinS || queue_timeout.get<double>() > kQueueTimeoutMaxS))
+        usage_error("queue_timeout (--queue-timeout) must be finite seconds in " + py_repr(kQueueTimeoutMinS) + ".." +
+                    std::to_string(kQueueTimeoutMaxS));
     if (!queue_timeout.is_null() && max_queue.is_null())
         usage_error("queue_timeout (--queue-timeout) needs max_queue (--max-queue) to bound pending calls");
     if (cl.settings.contains("parallel")) {   // the command line's (a config's is taken as it always was: engine_args)
         const int64_t n = cl.settings["parallel"].get<int64_t>();
-        if (n < 1 || n > 1024)
-            usage_error("--parallel must be in 1..1024; the engine may reduce it to the supported count");
+        if (n < 1 || n > kParallelFlagMax)
+            usage_error("--parallel must be in 1.." + std::to_string(kParallelFlagMax) +
+                        "; the engine may reduce it to the supported count");
         const json& args = jget(cfg, "args");
         if (args.is_array() &&
             std::any_of(args.begin(), args.end(), [](const json& x) { return x == "--batch" || x == "--slots"; }))
             usage_error("--parallel conflicts with an explicit --batch/--slots in the saved engine args");
     }
-    const std::string host = jstr(cfg, "host").empty() ? "127.0.0.1" : jstr(cfg, "host");
-    int port = 8095;
+    const std::string host = jstr(cfg, "host").empty() ? kDefaultHost : jstr(cfg, "host");
+    int port = kDefaultPort;
     if (cfg.contains("port")) {
         if (!cfg["port"].is_number_integer() || cfg["port"].get<int64_t>() < 0 || cfg["port"].get<int64_t>() > 65535)
             usage_error("port (--port) must be a whole number in 0..65535");
@@ -1015,7 +1018,8 @@ int run(int argc, char** argv) {
                 scripts.push_back(x.is_string() ? x.get<std::string>() : py_dumps(x));
             if (scripts.empty()) scripts.push_back("Thinking about it.</think>\n\nHello from the mock engine.");
             const json& delay = jget(cfg, "script_delay");
-            engine = std::make_shared<MockEngine>(*tok, scripts, 32768, delay.is_number() ? delay.get<double>() : 0.0,
+            engine = std::make_shared<MockEngine>(*tok, scripts, MockEngine::kDefaultContext,
+                                                  delay.is_number() ? delay.get<double>() : 0.0,
                                                   jget(cfg, "script_cycle") == true);
         }
     } catch (const ConfigError& e) {
@@ -1119,9 +1123,8 @@ int run(int argc, char** argv) {
                     : "[lamina] also answers to the host names " + join(svc.allowed_hosts, ", ") + " (allowed_hosts)");
         svc.api_monitor = jget(cfg, "api_monitor") == true;
         if (svc.api_monitor)
-            say(std::string(
-                    "[lamina] API request monitor on (/api-monitor): the last 100 requests' prompts and answers are kept "
-                    "in memory") +
+            say(std::string("[lamina] API request monitor on (/api-monitor): the last ") +
+                std::to_string(kApiMonitorKeep) + " requests' prompts and answers are kept in memory" +
                 (truthy(svc.api_key) ? "" : "; anyone who can reach this server can read them (no API key)"));
         if (!svc.cors_origins.empty())
             say("[lamina] CORS on /v1/* for " + join(svc.cors_origins, ", ") +

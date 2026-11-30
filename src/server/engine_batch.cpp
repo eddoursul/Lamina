@@ -426,7 +426,7 @@ void LaminaEngine::release_slot_when_done(int slot, std::optional<std::vector<in
 }
 
 void LaminaEngine::park_slot(int slot) {
-    // #1994: the engine refused a BGEN for this slot: busy here (owned by nobody) for SLOT_PARK_S, then given back
+    // #1994: the engine refused a BGEN for this slot: busy here (owned by nobody) for kSlotParkS, then given back
     auto busy = slot_busy_;
     auto releasing = slot_releasing_;
     {
@@ -447,7 +447,7 @@ void LaminaEngine::park_slot(int slot) {
 }
 
 std::vector<int> LaminaEngine::reap_orphan_slots() {
-    // #1603 (the caller holds slot_mu_): a busy flag nobody owns for ORPHAN_SLOT_S is given back
+    // #1603 (the caller holds slot_mu_): a busy flag nobody owns for kOrphanSlotS is given back
     const double now = mono();
     std::vector<int> freed;
     for (int b = 0; b < batch_; ++b) {

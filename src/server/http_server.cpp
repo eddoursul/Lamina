@@ -774,7 +774,7 @@ void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httpl
         else if (id) x.reply(200, records);
         else
             x.reply(200, {{"requests", records},
-                          {"retention", 100},
+                          {"retention", kApiMonitorKeep},
                           {"persistent", false},
                           {"loaded", svc.loaded()},
                           {"auto_load", svc.engine->auto_load()}});

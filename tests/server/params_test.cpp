@@ -5,8 +5,11 @@
 // server takes too.  (CPU only.)
 #include "check.hpp"
 #include "config.hpp"
+#include "engine.hpp"
 #include "lamina/program/options.hpp"
 #include "params.hpp"
+#include "runconfig.hpp"
+#include "service.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -229,6 +232,22 @@ int main() {
         CHECK(help.find(std::string("  ") + d.flag) != std::string::npos);
         CHECK(lamina::find_param(d.flag) == nullptr);
     }
+
+    //    the help's numbers are the named defaults and bounds the checks use (params.hpp, engine.hpp, service.hpp)
+    const auto says = [](std::string_view help, const std::string& what) {
+        return help.find(what) != std::string_view::npos;
+    };
+    const auto flag_help = [](const char* flag) { return lamina::find_param(flag)->help; };
+    const auto view_help = [](const char* key) { return lamina::runconfig::editable(key)->help; };
+    CHECK(says(flag_help("--host"), std::string(lamina::kDefaultHost) + " this PC only"));
+    CHECK(says(flag_help("--port"), "default " + std::to_string(lamina::kDefaultPort)));
+    const std::string silence = "default " + std::to_string((int) lamina::kEngineSilenceDefaultS);
+    CHECK(says(flag_help("--engine-silence-s"), silence) && says(view_help("engine_silence_s"), silence));
+    CHECK(says(flag_help("--queue-timeout"),
+               lamina::py_repr(lamina::kQueueTimeoutMinS) + ".." + std::to_string(lamina::kQueueTimeoutMaxS)));
+    CHECK(says(flag_help("--shutdown-timeout"), "0.." + std::to_string(lamina::kShutdownTimeoutMaxS)));
+    const std::string kept = "last " + std::to_string(lamina::kApiMonitorKeep) + " requests";
+    CHECK(says(flag_help("--api-monitor"), kept) && says(view_help("api_monitor"), kept));
 
     if (fails == 0) std::printf("params_test: ok (%zu options)\n", keys.size());
     return fails == 0 ? 0 : 1;

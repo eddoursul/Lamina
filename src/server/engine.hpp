@@ -9,6 +9,7 @@
 // the rest of it is read to its DONE).
 #pragma once
 
+#include "config.hpp"
 #include "json.hpp"
 #include "process.hpp"
 #include "sync.hpp"
@@ -213,7 +214,7 @@ public:
         std::lock_guard<std::mutex> lk(info_mu_);
         info_ = std::move(v);
     }
-    std::atomic<double> silence_s{300.0};   ///< the config's engine_silence_s (0: wait for ever)
+    std::atomic<double> silence_s{kEngineSilenceDefaultS};   ///< the config's engine_silence_s (0: wait for ever)
     /// the Settings view's engine_silence_s, for the requests from now on
     virtual void set_silence_s(double s) { silence_s = s; }
     std::string model_path;
@@ -363,8 +364,9 @@ private:
 /// several scripts each request gets the next and the last repeats (or `cycle`: by position)
 class MockEngine : public Engine {
 public:
-    MockEngine(const Tokenizer& tok, std::vector<std::string> scripts, int64_t max_context = 32768, double delay_s = 0,
-               bool cycle = false);
+    static constexpr int64_t kDefaultContext = 32768;
+    MockEngine(const Tokenizer& tok, std::vector<std::string> scripts, int64_t max_context = kDefaultContext,
+               double delay_s = 0, bool cycle = false);
     void generate(const std::vector<int32_t>& ids, int64_t max_new, const json& sampling, Cancel& cancel,
                   const std::string& embeddings, const std::function<bool(int32_t)>& on_token,
                   const std::function<bool()>& on_beat) override;

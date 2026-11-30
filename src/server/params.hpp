@@ -13,6 +13,16 @@
 
 namespace lamina {
 
+// the server's address unless the config or the command line names another
+inline constexpr const char* kDefaultHost = "127.0.0.1";
+inline constexpr int kDefaultPort = 8095;
+// the options' bounds (main.cpp's checks, the help's texts)
+inline constexpr int kShutdownTimeoutMaxS = 300;
+inline constexpr int64_t kMaxQueueMax = 4096;
+inline constexpr double kQueueTimeoutMinS = 0.1;
+inline constexpr int kQueueTimeoutMaxS = 600;
+inline constexpr int64_t kParallelFlagMax = 1024;
+
 /// lamina's exit codes past 0 (stopped cleanly), 1 (an error) and 2 (a usage error)
 enum ExitCode : int {
     kExitReadyFile = 6,       ///< --ready-file could not be written

@@ -323,7 +323,8 @@ json history_row(const RequestOutcome& o, const DoneFigures& last);
 double now_s();    ///< time.time()
 double mono_s();   ///< time.perf_counter(): the request records' clock
 
-inline constexpr size_t kRecordMax = 262144;   // the API monitor keeps this many characters of a request's text
-inline constexpr int64_t kCtxSlack = 8;        // `lamina-engine --serve` rejects prompt + max_new + 8 > context
+inline constexpr size_t kApiMonitorKeep = 100;   // the API monitor's requests (/api-monitor), the newest
+inline constexpr size_t kRecordMax = 262144;     // the API monitor keeps this many characters of a request's text
+inline constexpr int64_t kCtxSlack = 8;          // `lamina-engine --serve` rejects prompt + max_new + 8 > context
 
 }   // namespace lamina

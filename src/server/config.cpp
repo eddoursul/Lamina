@@ -7,6 +7,7 @@
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/inkling2/geometry.hpp"
+#include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/program/engine.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "lamina/program/options.hpp"
@@ -25,7 +26,7 @@
 namespace lamina {
 namespace {
 
-constexpr int kParallelMax = 8;   // the engine's batch window holds at most 8 rows (kVerifyMaxT)
+constexpr int kParallelMax = lamina::kernels::kVerifyMaxT;   // the rows the engine's batch window holds at most
 
 void set_env(const std::string& k, const std::string& v) {
 #ifdef _WIN32
@@ -690,7 +691,7 @@ std::optional<std::vector<std::string>> effort_end_args(const json& cfg, const T
 
 double engine_silence_s(const json& cfg) {
     const json& v = jget(cfg, "engine_silence_s");
-    if (v.is_null()) return 300.0;
+    if (v.is_null()) return kEngineSilenceDefaultS;
     if (v.is_boolean() || !v.is_number() || v.get<double>() < 0)
         throw ConfigError("\"engine_silence_s\" must be a number of seconds >= 0 (0 = no limit), not " +
                           py_repr_value(v));
