@@ -1,6 +1,6 @@
 // include/lamina/hy4/engine.hpp - the Hy4-flash (GGUF architecture hy_v4_flash) engine path as a library:
 // `lamina-engine` hands a hy_v4_flash model to it at the top of main (the family switch), and lamina-hy4 is a thin
-// wrapper around the same entry point.  See src/hy4/hy4_engine.cu.
+// wrapper around the same entry point.  See src/hy4/hy4_serve.cpp (and hy4_engine.hpp, the engine).
 #pragma once
 
 namespace lamina::hy4 {

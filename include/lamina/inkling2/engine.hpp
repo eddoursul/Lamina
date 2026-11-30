@@ -1,6 +1,7 @@
 // include/lamina/inkling2/engine.hpp - the Inkling 2 (GGUF architectures inkling2 and inkling2_loop) engine path as a
 // library: `lamina-engine` hands such a model to it at the top of main (the family switch), and lamina-inkling2 is
-// a thin wrapper around the same entry point.  See src/inkling2/inkling2_engine.cu.
+// a thin wrapper around the same entry point.  See src/inkling2/inkling2_serve.cpp (and inkling2_engine.hpp, the
+// engine).
 #pragma once
 
 namespace lamina::inkling2 {

@@ -1,6 +1,6 @@
 // include/lamina/qwen35/engine.hpp - the Qwen3.6-35B-A3B (GGUF architecture qwen35moe) engine path as a library:
 // `lamina-engine` hands a qwen35moe model to it at the top of main() (the family switch), and lamina-q36 is a thin
-// wrapper around the same entry point.  See src/qwen35/q36_engine.cu.
+// wrapper around the same entry point.  See src/qwen35/q36_serve.cpp (and q36_engine.hpp, the engine).
 #pragma once
 
 namespace lamina::qwen35 {

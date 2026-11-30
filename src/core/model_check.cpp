@@ -276,7 +276,7 @@ std::string qwen35_file_problem(const GgufModel& m, ModelGeometry* g_out, int64_
         g.n_head / g.n_head_kv > 8)
         return "a geometry this driver's kernels do not take (head 256, state 128, conv 4, <= 512 experts, top-k <= 15, "
                "<= 8 query heads a KV head)";
-    // each tensor's type as load() reads it (q36_engine.cu): f32 (upload_f32), mat (the native MMVQ), the experts
+    // each tensor's type as load() reads it (q36_load.cpp): f32 (upload_f32), mat (the native MMVQ), the experts
     std::string bad;
     auto f32 = [&](const std::string& name) {
         const TensorInfo* t = m.find(name);
@@ -353,7 +353,7 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
     if (std::string e = hy4::read_geometry(m.meta(), g); !e.empty()) return e;
     if (std::string e = hy4::check_layout(m, g); !e.empty()) return e;
     if (std::string e = hy4::kernel_limits(g); !e.empty()) return e;
-    // each tensor's type as load() reads it (hy4_engine.cu): the Loader's f32 and mat, and the named ones
+    // each tensor's type as load() reads it (hy4_load.cpp): the Loader's f32 and mat, and the named ones
     std::string bad;
     auto find = [&](const std::string& name) {
         const TensorInfo* t = m.find(name);
@@ -470,7 +470,7 @@ std::string inkling2_file_problem(const GgufModel& m, const FileCheckOptions& o)
             tensor_payload_bytes(*td) != (uint64_t) E * (gl.bytes - gl.down_off))
             return p + ": the experts' tensors are not " + std::to_string(E) + " blobs of the layout's rows";
     }
-    // each dense tensor as load() reads it (inkling2_engine.cu): floats (F32, or a type ggml dequantizes), mat
+    // each dense tensor as load() reads it (inkling2_load.cpp): floats (F32, or a type ggml dequantizes), mat
     std::string bad;
     auto find = [&](const std::string& name) {
         const TensorInfo* t = m.find(name);
@@ -538,7 +538,7 @@ std::string lora_file_problem(const GgufFile& f, const GgufModel* m) {
         const MetaValue* v = f.get(k);
         return v != nullptr && v->type == MetaType::STRING ? v->s : "";
     };
-    // the adapter's own (q36_engine.cu's lora_read)
+    // the adapter's own (q36_load.cpp's lora_read)
     if (str("general.type") != "adapter")
         return "general.type is '" + str("general.type") + "', not 'adapter' (a LoRA adapter's GGUF)";
     if (str("adapter.type") != "lora") return "adapter.type is '" + str("adapter.type") + "', not 'lora'";

@@ -1,6 +1,6 @@
 // src/qwen35/q36_types.hpp - the constants of the qwen35 path's kernels that its host code reads too (q36_lora.cuh
-// includes it, q36_engine.cu ahead of its kernels): the row kernels' threads, the attention's split-K chunk, the
-// prompt conv's tile, a K/V cell's row in q8_0, the LoRA kernels' ranks.  No CUDA in it.
+// and q36_engine.hpp include it): the row kernels' threads, the attention's split-K chunk, the prompt conv's tile, a
+// K/V cell's row in q8_0, the argmax's blocks, the LoRA kernels' ranks and input chunk.  No CUDA in it.
 #pragma once
 
 #include "lamina/core/lora_limits.hpp"
