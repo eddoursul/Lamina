@@ -540,7 +540,22 @@ private:
     bool ple_branch();
     void embeddings();
     bool shared(int64_t l, int grp);
-    bool pre(int64_t l, int grp);    // a layer of a token group up to the ring
+    bool pre(int64_t l, int grp);   // a layer of a token group up to the ring
+    // pre's: the HC read of a half (the weights of the mixer's, or of the FFN's), the group's projections, layer 1's
+    // PLE block, the mixer, the router (its doorbell and the VRAM tier's hits), the branches beside the experts
+    struct HcHalf {
+        const WeightRef *norm = nullptr, *down = nullptr, *up = nullptr, *inject = nullptr;
+    };
+    void hc_read(int grp, const HcHalf& w, bool apply, float* inj_prev, float* inj_out, float* gate_ema,
+                 const float* est_norm, const float* est_gates);
+    void quant(const float* x, int64_t n_in, int n);
+    void mm(int type, const void* w, float* y, int64_t n_in, int64_t n_out, int n, cudaStream_t ps);
+    void proj(const WeightRef* w, float* y, int64_t n_in, int64_t n_out, int n, cudaStream_t ps);
+    bool ple_block(int grp, bool pending);
+    bool gdn(int64_t l, int grp, const LayerView& v, float* xm);
+    bool qsa(int64_t l, int grp, const LayerView& v, float* xm);
+    bool router(int64_t l, int grp, const LayerView& v, float* xm);
+    bool ring_branches(int64_t l, int grp);
     bool post(int64_t l, int grp);   // its experts and the combine
     bool head();
 
@@ -708,208 +723,29 @@ bool Verifier::WindowRecorder::shared(int64_t l, int grp) {
 
 // ---------------------------------------------------------------- pre(l, group): up to the ring
 bool Verifier::WindowRecorder::pre(int64_t l, int grp) {
-    const int tb = tb_[grp], te = te_[grp], n = te - tb;
+    const int tb = tb_[grp];
     stamp(l, 0, cs);
     const LayerView v(wt, l);
     const char* pfx[2] = {"hc_attn_", "hc_ffn_"};
-    const WeightRef *wn[2], *wd[2], *wu[2], *wi[2];
+    HcHalf hw[2];   // the mixer's read, the FFN's
     for (int h = 0; h < 2; ++h) {
-        wn[h] = need(v, (std::string(pfx[h]) + "norm.weight").c_str(), err);
-        wd[h] = need(v, (std::string(pfx[h]) + "down.weight").c_str(), err);
-        wu[h] = need(v, (std::string(pfx[h]) + "up.weight").c_str(), err);
-        wi[h] = need(v, (std::string(pfx[h]) + "inject.weight").c_str(), err);
-        if (!wn[h] || !wd[h] || !wu[h] || !wi[h]) return false;
+        hw[h].norm = need(v, (std::string(pfx[h]) + "norm.weight").c_str(), err);
+        hw[h].down = need(v, (std::string(pfx[h]) + "down.weight").c_str(), err);
+        hw[h].up = need(v, (std::string(pfx[h]) + "up.weight").c_str(), err);
+        hw[h].inject = need(v, (std::string(pfx[h]) + "inject.weight").c_str(), err);
+        if (!hw[h].norm || !hw[h].down || !hw[h].up || !hw[h].inject) return false;
     }
     // the previous layer's FFN write, folded into this layer's first read (a control vector after it applied it)
     bool pending = l > 0 && cvec(l - 1) == nullptr;
-    // the projections of the group's tokens: 2+ tokens are quantized with the interleaved copy the multi-token
-    // kernels read
-    auto quant = [&](const float* x, int64_t n_in) {
-        if (n >= 2) native_quantize_q8_1_il(x, ver.xq_, ver.xil_, (int) n_in, n, cs);
-        else native_quantize_q8_1(x, ver.xq_, (int) n_in, n, cs);
-    };
-    auto mm = [&](int type, const void* w, float* y, int64_t n_in, int64_t n_out, cudaStream_t ps) {
-        native_mmvq_il(type, w, ver.xq_, ver.xil_, y, (int) n_in, (int) n_out, n, ps);
-    };
-    auto proj = [&](const WeightRef* w, float* y, int64_t n_in, int64_t n_out, cudaStream_t ps) {   // after quant
-        mm(w->native_type, w->native_data, y, n_in, n_out, ps);
-    };
     if (l == 1 && ple_on) {
-        if (grp == 0 && ple_beside) {
-            if (!wait(ver.plejoin_)) return false;
-        } else if (grp == 0) {   // the host reads the rows while layer 0 runs
-            wait_flag_ge(ver.io_.pleflag.d, 1, cs);
-            copy_from_mapped(ver.ple_, ver.io_.ple.d, (int64_t) T * N, cs);
-        }
-        if (pending)
-            for (int t = tb; t < te; ++t) gr_write(Rt(t), ver.bo_ + t * N, ver.inj2_ + t * HC, hc_shape, Rt(t), cs);
-        // the PLE block: the group's projections with each weight read once, then the rest of the block over its
-        // tokens in order, which leaves the history after each of them for the commit
-        const PleWeights& pw = ss.ple.w;
-        const float* emb = ver.ple_ + tb * N;
-        float* key = ver.ple_key_ + (size_t) tb * NG_HC_DIM;
-        float* norm = ver.ple_norm_ + (size_t) tb * NG_HC_DIM;
-        try {
-            if (!ple_beside) {
-                quant(emb, N);
-                mm(pw.key_native_type, pw.key_native_data, key, N, NG_HC_DIM, cs);
-                bf16_gemv_fp32_mmvf_multi(emb, pw.value_bf16, ver.ple_val_ + tb * N, N, N, n, cs);
-            }
-            const NativePleTokensBuffers pb{ver.ple_nkey_ + (size_t) tb * NG_HC_DIM,  norm, ver.ple_gate_ + tb * HC,
-                                            ver.ple_gated_ + (size_t) tb * NG_HC_DIM, norm, Rt(tb)};
-            native_ple_postops_tokens(key, Rt(tb), ver.ple_val_ + tb * N, ss.ple.hist, pw, pb, n, cs,
-                                      ver.hist_snap_ + (size_t) tb * HS);
-        } catch (const std::exception& e) {
-            err = std::string("verify PLE: ") + e.what();
-            return false;
-        }
+        if (!ple_block(grp, pending)) return false;
         pending = false;
     }
-    auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out, float* gate_ema,
-                             const float* est_norm, const float* est_gates) {
-        FusedGrArgs fa[kFusedGrMaxT];
-        for (int t = tb; t < te; ++t) {
-            FusedGrArgs& a = fa[t - tb];
-            a.R = Rt(t);
-            a.R_out = Rt(t);
-            a.apply = apply;
-            a.bo_prev = ver.bo_ + t * N;
-            a.inj_prev = inj_prev + t * HC;
-            a.w_norm = (const float*) wn[half]->data;
-            a.w_down = (const uint16_t*) wd[half]->data;
-            a.w_up = (const uint16_t*) wu[half]->data;
-            a.w_inject = (const uint16_t*) wi[half]->data;
-            a.q_down = wd[half]->hc_codes;
-            a.s_down = wd[half]->hc_scales;
-            a.q_up = wu[half]->hc_codes;
-            a.s_up = wu[half]->hc_scales;
-            a.eps = EPS;
-            a.lo = ver.lo_ + t * g.hc_lr;
-            a.rs = ver.rs_ + t * HC;
-            a.inject_out = inj_out + t * HC;
-            a.mixed = ver.mixed_ + t * N;
-            a.gate_ema = gate_ema;
-            a.est_norm = est_norm;
-            a.est_gates = est_gates;
-            a.est = ver.pmixed_ + t * N;
-        }
-        fused_gr_read_multi(fa, n, ver.grs_, cs);
-    };
-    gr_read_group(0, pending, ver.inj2_, ver.inj_, nullptr, nullptr, nullptr);
+    hc_read(grp, hw[0], pending, ver.inj2_, ver.inj_, nullptr, nullptr, nullptr);
     stamp(l, 1, cs);
     float* xm = ver.mixed_ + tb * N;
     try {
-        if (!is_qsa_layer(g, l)) {
-            // ======================= GDN =======================
-            const WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
-                            *wout = need(v, "ssm_out.weight", err), *wa = need(v, "ssm_alpha.weight", err),
-                            *wb = need(v, "ssm_beta.weight", err), *wc = need(v, "ssm_conv1d.weight", err),
-                            *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
-                            *wsa = need(v, "ssm_a", err);
-            if (!wqkv || !wg || !wout || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
-            if (!native_of(wqkv, v.name("attn_qkv.weight"), err) || !native_of(wg, v.name("attn_gate.weight"), err) ||
-                !native_of(wout, v.name("ssm_out.weight"), err))
-                return false;
-            const int64_t gi = gdn_idx[(size_t) l];
-            float* state = ss.gdn_state + (size_t) gi * gdn_floats;
-            float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-            float* qkv = ver.qkv_L_ + (size_t) gi * MT * C;
-            float* hb = ver.h_L_ + (size_t) gi * MT * C;
-            float* gate = ver.gate_L_ + (size_t) gi * MT * HV;
-            float* beta = ver.beta_L_ + (size_t) gi * MT * HV;
-            // beside qkv and the conv: alpha/beta (a few blocks, latency-bound) and the gate projection, joined
-            // before the recurrence.  qkv's grid is recorded first, so it is dispatched first and the conv runs
-            // beside the gate projection's last blocks.
-            if (!fork(ver.side_, ver.bfork_)) return false;
-            gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
-                         (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,
-                         n, ver.side_);
-            if (!mark(ver.side_, ver.bjoin_)) return false;
-            quant(xm, N);
-            if (!fork(ver.shs_, ver.pfork_)) return false;
-            proj(wqkv, qkv + (size_t) tb * C, N, C, cs);
-            proj(wg, ver.z_ + (size_t) tb * ZV, N, ZV, ver.shs_);
-            if (!mark(ver.shs_, ver.pjoin_)) return false;
-            // a one-token window keeps its token: it advances the conv history and the state itself (commit)
-            gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb, T == 1);
-            if (!wait(ver.bjoin_) || !wait(ver.pjoin_)) return false;
-            // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
-            gdn_step_norm_multi(state, hb, (int) C, gate, beta, ver.z_, (const float*) wnm->data, EPS, ver.y_, (int) HK,
-                                (int) HV, te, T == 1 ? ver.one_ : nullptr, cs, tb);
-            quant(ver.y_ + (size_t) tb * ZV, ZV);
-            proj(wout, ver.bo_ + tb * N, ZV, N, cs);
-        } else {
-            // ======================= QSA =======================
-            const int64_t qi = qsa_idx[(size_t) l];
-            const QsaState& st = ss.qsa_states[qi];
-            const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
-                            *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
-                            *wo = need(v, "attn_output.weight", err), *wiq = need(v, "indexer.q_proj.weight", err),
-                            *wqn = need(v, "attn_q_norm.weight", err), *wkn = need(v, "attn_k_norm.weight", err),
-                            *wiqn = need(v, "indexer.q_norm.weight", err),
-                            *wikn = need(v, "indexer.k_norm.weight", err);
-            if (!wik || !wq || !wk || !wv || !wo || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
-            if (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
-                !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err))
-                return false;
-            // the rms norm and rope of the group's heads in one launch: rows of `cols` read at in + r * stride,
-            // token t's positions at pos_ + t * NH
-            auto norm_rope = [&](const float* in, int stride, float* out, const WeightRef* norm, int heads, int cols,
-                                 cudaStream_t ns) {
-                native_qsa_norm_rope_tokens(in, stride, (const float*) norm->data, out, cols, n * heads, EPS,
-                                            (int) s.n_rot, rope_scaling(), ver.pos_ + tb * NH, heads, (int) NH, ns);
-            };
-            // three branches beside the values, joined before the attention: the indexer (its key and query
-            // projections in one launch, the keys appended, the queries' block scores and top-k), the keys and the
-            // queries.  A grid is dispatched whole before a later kernel's blocks, so the keys' and values'
-            // projections go ahead of the queries' grid, and that grid waits for the indexer's projections: the
-            // append is dispatched ahead of it, and the indexer's last kernels end about when the queries' do.
-            if (!fork(ver.side_, ver.bfork_)) return false;
-            float* idx_raw = ver.idx_raw_L_ + (size_t) qi * MT * ID;
-            bf16_gemv_fp32_mmvf_multi(xm, (const uint16_t*) wik->data, idx_raw + tb * ID, N, ID, n, ver.side_,
-                                      (const uint16_t*) wiq->data, ver.qidx_ + tb * IQ * ID, IQ * ID);
-            if (!mark(ver.side_, ver.iproj_)) return false;
-            const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
-            native_qsa_indexer_append_multi(idx_raw + tb * ID, ver.step_ + tb * kStepCount + kStepPos, (int) kStepCount,
-                                            n, 0, (const float*) wikn->data, EPS, ib, s, st.max_cells, rope_scaling(),
-                                            ver.side_, grp == 0 ? ver.tail_snap_ + (size_t) qi * TS : nullptr);
-            norm_rope(ver.qidx_ + tb * IQ * ID, (int) ID, ver.qidx_ + tb * IQ * ID, wiqn, (int) IQ, (int) ID,
-                      ver.side_);
-            qsa_block_scores(st.idx_pooled, st.idx_dead, ver.qidx_ + tb * IQ * ID, ver.step_ + tb * kStepCount, n,
-                             ver.max_blocks_, s, ver.scores_ + (size_t) tb * ver.max_blocks_, ver.side_,
-                             qsa_score_grid_blocks);
-            qsa_block_topk(ver.scores_ + (size_t) tb * ver.max_blocks_, ver.step_ + tb * kStepCount, n, ver.max_blocks_,
-                           ver.cap_, s, ver.sel_ + (size_t) tb * ver.cap_, ver.side_);
-            if (!mark(ver.side_, ver.bjoin_)) return false;
-            quant(xm, N);
-            if (cudaEventRecord(ver.pfork_, cs) != cudaSuccess ||
-                cudaStreamWaitEvent(ver.kst_, ver.pfork_, 0) != cudaSuccess ||
-                cudaStreamWaitEvent(ver.shs_, ver.pfork_, 0) != cudaSuccess ||
-                cudaStreamWaitEvent(ver.shs_, ver.iproj_, 0) != cudaSuccess) {
-                err = "verify: a branch could not fork";
-                return false;
-            }
-            proj(wk, ver.kcur_ + tb * NKV * HD, N, NKV * HD, ver.kst_);
-            norm_rope(ver.kcur_ + tb * NKV * HD, (int) HD, ver.kcur_ + tb * NKV * HD, wkn, (int) NKV, (int) HD,
-                      ver.kst_);
-            if (!mark(ver.kst_, ver.kjoin_)) return false;
-            proj(wv, ver.vcur_ + tb * NKV * HD, N, NKV * HD, cs);
-            proj(wq, ver.qfull_ + tb * NH * 2 * HD, N, NH * 2 * HD, ver.shs_);
-            // the query halves of every token's heads (rows of 2 * HD: query, then gate)
-            norm_rope(ver.qfull_ + tb * NH * 2 * HD, (int) (2 * HD), ver.qcur_ + tb * NH * HD, wqn, (int) NH, (int) HD,
-                      ver.shs_);
-            if (!mark(ver.shs_, ver.pjoin_) || !wait(ver.kjoin_)) return false;
-            qsa_kv_append_steps(st, g, ver.step_ + tb * kStepCount, (int) kStepCount, ver.kcur_ + tb * NKV * HD,
-                                ver.vcur_ + tb * NKV * HD, n, cs);
-            if (!wait(ver.bjoin_) || !wait(ver.pjoin_)) return false;
-            const QsaAttnPools pools = qsa_attn_pools(st);
-            qsa_decode_attn_batch(ver.qcur_ + tb * NH * HD, pools, ver.sel_ + (size_t) tb * ver.cap_,
-                                  ver.step_ + tb * kStepCount, ver.cap_, s,
-                                  ver.attn_scratch_ + (size_t) tb * ver.attn_scratch_floats_,
-                                  ver.attn32_ + tb * NH * HD, n, cs, ver.qfull_ + tb * NH * 2 * HD);
-            quant(ver.attn32_ + tb * NH * HD, NH * HD);
-            proj(wo, ver.bo_ + tb * N, NH * HD, N, cs);
-        }
+        if (!(is_qsa_layer(g, l) ? qsa(l, grp, v, xm) : gdn(l, grp, v, xm))) return false;
     } catch (const std::exception& e) {
         err = "verify layer " + std::to_string(l) + ": " + e.what();
         return false;
@@ -918,12 +754,214 @@ bool Verifier::WindowRecorder::pre(int64_t l, int grp) {
     // the FFN read, and the next layer's estimated FFN input for the prediction (set_predict)
     const WeightRef* wn1 = predicts(l) ? need(LayerView(wt, l + 1), "hc_ffn_norm.weight", err) : nullptr;
     if (predicts(l) && !wn1) return false;
-    gr_read_group(1, true, ver.inj_, ver.inj2_, corrects(l) ? ver.gate_ema_ + (size_t) l * HC * N : nullptr,
-                  wn1 != nullptr ? (const float*) wn1->data : nullptr,
-                  wn1 != nullptr ? ver.gate_ema_ + (size_t) (l + 1) * HC * N : nullptr);
+    hc_read(grp, hw[1], true, ver.inj_, ver.inj2_, corrects(l) ? ver.gate_ema_ + (size_t) l * HC * N : nullptr,
+            wn1 != nullptr ? (const float*) wn1->data : nullptr,
+            wn1 != nullptr ? ver.gate_ema_ + (size_t) (l + 1) * HC * N : nullptr);
     stamp(l, 3, cs);
-    // the branches that need only the FFN read fork here; they are recorded after the router, whose blocks are
-    // then dispatched first, and run beside its routing, the ring and the hit plan
+    if (!router(l, grp, v, xm) || !ring_branches(l, grp)) return false;
+    stamp(l, 5, cs);
+    return beside || shared(l, grp);
+}
+
+// a token group's HC read of one half, the previous half's write folded in when `apply`
+void Verifier::WindowRecorder::hc_read(int grp, const HcHalf& w, bool apply, float* inj_prev, float* inj_out,
+                                       float* gate_ema, const float* est_norm, const float* est_gates) {
+    const int tb = tb_[grp], te = te_[grp], n = te - tb;
+    FusedGrArgs fa[kFusedGrMaxT];
+    for (int t = tb; t < te; ++t) {
+        FusedGrArgs& a = fa[t - tb];
+        a.R = Rt(t);
+        a.R_out = Rt(t);
+        a.apply = apply;
+        a.bo_prev = ver.bo_ + t * N;
+        a.inj_prev = inj_prev + t * HC;
+        a.w_norm = (const float*) w.norm->data;
+        a.w_down = (const uint16_t*) w.down->data;
+        a.w_up = (const uint16_t*) w.up->data;
+        a.w_inject = (const uint16_t*) w.inject->data;
+        a.q_down = w.down->hc_codes;
+        a.s_down = w.down->hc_scales;
+        a.q_up = w.up->hc_codes;
+        a.s_up = w.up->hc_scales;
+        a.eps = EPS;
+        a.lo = ver.lo_ + t * g.hc_lr;
+        a.rs = ver.rs_ + t * HC;
+        a.inject_out = inj_out + t * HC;
+        a.mixed = ver.mixed_ + t * N;
+        a.gate_ema = gate_ema;
+        a.est_norm = est_norm;
+        a.est_gates = est_gates;
+        a.est = ver.pmixed_ + t * N;
+    }
+    fused_gr_read_multi(fa, n, ver.grs_, cs);
+}
+
+// the projections of a group's n tokens: 2+ tokens are quantized with the interleaved copy the multi-token
+// kernels read
+void Verifier::WindowRecorder::quant(const float* x, int64_t n_in, int n) {
+    if (n >= 2) native_quantize_q8_1_il(x, ver.xq_, ver.xil_, (int) n_in, n, cs);
+    else native_quantize_q8_1(x, ver.xq_, (int) n_in, n, cs);
+}
+
+void Verifier::WindowRecorder::mm(int type, const void* w, float* y, int64_t n_in, int64_t n_out, int n,
+                                  cudaStream_t ps) {
+    native_mmvq_il(type, w, ver.xq_, ver.xil_, y, (int) n_in, (int) n_out, n, ps);
+}
+
+void Verifier::WindowRecorder::proj(const WeightRef* w, float* y, int64_t n_in, int64_t n_out, int n,
+                                    cudaStream_t ps) {   // after quant
+    mm(w->native_type, w->native_data, y, n_in, n_out, n, ps);
+}
+
+// layer 1's PLE block over a group's tokens, the previous layer's write first when it is pending
+bool Verifier::WindowRecorder::ple_block(int grp, bool pending) {
+    const int tb = tb_[grp], te = te_[grp], n = te - tb;
+    if (grp == 0 && ple_beside) {
+        if (!wait(ver.plejoin_)) return false;
+    } else if (grp == 0) {   // the host reads the rows while layer 0 runs
+        wait_flag_ge(ver.io_.pleflag.d, 1, cs);
+        copy_from_mapped(ver.ple_, ver.io_.ple.d, (int64_t) T * N, cs);
+    }
+    if (pending)
+        for (int t = tb; t < te; ++t) gr_write(Rt(t), ver.bo_ + t * N, ver.inj2_ + t * HC, hc_shape, Rt(t), cs);
+    // the PLE block: the group's projections with each weight read once, then the rest of the block over its
+    // tokens in order, which leaves the history after each of them for the commit
+    const PleWeights& pw = ss.ple.w;
+    const float* emb = ver.ple_ + tb * N;
+    float* key = ver.ple_key_ + (size_t) tb * NG_HC_DIM;
+    float* norm = ver.ple_norm_ + (size_t) tb * NG_HC_DIM;
+    try {
+        if (!ple_beside) {
+            quant(emb, N, n);
+            mm(pw.key_native_type, pw.key_native_data, key, N, NG_HC_DIM, n, cs);
+            bf16_gemv_fp32_mmvf_multi(emb, pw.value_bf16, ver.ple_val_ + tb * N, N, N, n, cs);
+        }
+        const NativePleTokensBuffers pb{ver.ple_nkey_ + (size_t) tb * NG_HC_DIM,  norm, ver.ple_gate_ + tb * HC,
+                                        ver.ple_gated_ + (size_t) tb * NG_HC_DIM, norm, Rt(tb)};
+        native_ple_postops_tokens(key, Rt(tb), ver.ple_val_ + tb * N, ss.ple.hist, pw, pb, n, cs,
+                                  ver.hist_snap_ + (size_t) tb * HS);
+    } catch (const std::exception& e) {
+        err = std::string("verify PLE: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
+bool Verifier::WindowRecorder::gdn(int64_t l, int grp, const LayerView& v, float* xm) {
+    const int tb = tb_[grp], te = te_[grp], n = te - tb;
+    const WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
+                    *wout = need(v, "ssm_out.weight", err), *wa = need(v, "ssm_alpha.weight", err),
+                    *wb = need(v, "ssm_beta.weight", err), *wc = need(v, "ssm_conv1d.weight", err),
+                    *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
+                    *wsa = need(v, "ssm_a", err);
+    if (!wqkv || !wg || !wout || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
+    if (!native_of(wqkv, v.name("attn_qkv.weight"), err) || !native_of(wg, v.name("attn_gate.weight"), err) ||
+        !native_of(wout, v.name("ssm_out.weight"), err))
+        return false;
+    const int64_t gi = gdn_idx[(size_t) l];
+    float* state = ss.gdn_state + (size_t) gi * gdn_floats;
+    float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    float* qkv = ver.qkv_L_ + (size_t) gi * MT * C;
+    float* hb = ver.h_L_ + (size_t) gi * MT * C;
+    float* gate = ver.gate_L_ + (size_t) gi * MT * HV;
+    float* beta = ver.beta_L_ + (size_t) gi * MT * HV;
+    // beside qkv and the conv: alpha/beta (a few blocks, latency-bound) and the gate projection, joined
+    // before the recurrence.  qkv's grid is recorded first, so it is dispatched first and the conv runs
+    // beside the gate projection's last blocks.
+    if (!fork(ver.side_, ver.bfork_)) return false;
+    gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+                 (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV, n,
+                 ver.side_);
+    if (!mark(ver.side_, ver.bjoin_)) return false;
+    quant(xm, N, n);
+    if (!fork(ver.shs_, ver.pfork_)) return false;
+    proj(wqkv, qkv + (size_t) tb * C, N, C, n, cs);
+    proj(wg, ver.z_ + (size_t) tb * ZV, N, ZV, n, ver.shs_);
+    if (!mark(ver.shs_, ver.pjoin_)) return false;
+    // a one-token window keeps its token: it advances the conv history and the state itself (commit)
+    gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb, T == 1);
+    if (!wait(ver.bjoin_) || !wait(ver.pjoin_)) return false;
+    // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
+    gdn_step_norm_multi(state, hb, (int) C, gate, beta, ver.z_, (const float*) wnm->data, EPS, ver.y_, (int) HK,
+                        (int) HV, te, T == 1 ? ver.one_ : nullptr, cs, tb);
+    quant(ver.y_ + (size_t) tb * ZV, ZV, n);
+    proj(wout, ver.bo_ + tb * N, ZV, N, n, cs);
+    return true;
+}
+
+bool Verifier::WindowRecorder::qsa(int64_t l, int grp, const LayerView& v, float* xm) {
+    const int tb = tb_[grp], n = te_[grp] - tb;
+    const int64_t qi = qsa_idx[(size_t) l];
+    const QsaState& st = ss.qsa_states[qi];
+    const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
+                    *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
+                    *wo = need(v, "attn_output.weight", err), *wiq = need(v, "indexer.q_proj.weight", err),
+                    *wqn = need(v, "attn_q_norm.weight", err), *wkn = need(v, "attn_k_norm.weight", err),
+                    *wiqn = need(v, "indexer.q_norm.weight", err), *wikn = need(v, "indexer.k_norm.weight", err);
+    if (!wik || !wq || !wk || !wv || !wo || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+    if (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
+        !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err))
+        return false;
+    // the rms norm and rope of the group's heads in one launch: rows of `cols` read at in + r * stride,
+    // token t's positions at pos_ + t * NH
+    auto norm_rope = [&](const float* in, int stride, float* out, const WeightRef* norm, int heads, int cols,
+                         cudaStream_t ns) {
+        native_qsa_norm_rope_tokens(in, stride, (const float*) norm->data, out, cols, n * heads, EPS, (int) s.n_rot,
+                                    rope_scaling(), ver.pos_ + tb * NH, heads, (int) NH, ns);
+    };
+    // three branches beside the values, joined before the attention: the indexer (its key and query
+    // projections in one launch, the keys appended, the queries' block scores and top-k), the keys and the
+    // queries.  A grid is dispatched whole before a later kernel's blocks, so the keys' and values'
+    // projections go ahead of the queries' grid, and that grid waits for the indexer's projections: the
+    // append is dispatched ahead of it, and the indexer's last kernels end about when the queries' do.
+    if (!fork(ver.side_, ver.bfork_)) return false;
+    float* idx_raw = ver.idx_raw_L_ + (size_t) qi * MT * ID;
+    bf16_gemv_fp32_mmvf_multi(xm, (const uint16_t*) wik->data, idx_raw + tb * ID, N, ID, n, ver.side_,
+                              (const uint16_t*) wiq->data, ver.qidx_ + tb * IQ * ID, IQ * ID);
+    if (!mark(ver.side_, ver.iproj_)) return false;
+    const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+    native_qsa_indexer_append_multi(idx_raw + tb * ID, ver.step_ + tb * kStepCount + kStepPos, (int) kStepCount, n, 0,
+                                    (const float*) wikn->data, EPS, ib, s, st.max_cells, rope_scaling(), ver.side_,
+                                    grp == 0 ? ver.tail_snap_ + (size_t) qi * TS : nullptr);
+    norm_rope(ver.qidx_ + tb * IQ * ID, (int) ID, ver.qidx_ + tb * IQ * ID, wiqn, (int) IQ, (int) ID, ver.side_);
+    qsa_block_scores(st.idx_pooled, st.idx_dead, ver.qidx_ + tb * IQ * ID, ver.step_ + tb * kStepCount, n,
+                     ver.max_blocks_, s, ver.scores_ + (size_t) tb * ver.max_blocks_, ver.side_, qsa_score_grid_blocks);
+    qsa_block_topk(ver.scores_ + (size_t) tb * ver.max_blocks_, ver.step_ + tb * kStepCount, n, ver.max_blocks_,
+                   ver.cap_, s, ver.sel_ + (size_t) tb * ver.cap_, ver.side_);
+    if (!mark(ver.side_, ver.bjoin_)) return false;
+    quant(xm, N, n);
+    if (cudaEventRecord(ver.pfork_, cs) != cudaSuccess || cudaStreamWaitEvent(ver.kst_, ver.pfork_, 0) != cudaSuccess ||
+        cudaStreamWaitEvent(ver.shs_, ver.pfork_, 0) != cudaSuccess ||
+        cudaStreamWaitEvent(ver.shs_, ver.iproj_, 0) != cudaSuccess) {
+        err = "verify: a branch could not fork";
+        return false;
+    }
+    proj(wk, ver.kcur_ + tb * NKV * HD, N, NKV * HD, n, ver.kst_);
+    norm_rope(ver.kcur_ + tb * NKV * HD, (int) HD, ver.kcur_ + tb * NKV * HD, wkn, (int) NKV, (int) HD, ver.kst_);
+    if (!mark(ver.kst_, ver.kjoin_)) return false;
+    proj(wv, ver.vcur_ + tb * NKV * HD, N, NKV * HD, n, cs);
+    proj(wq, ver.qfull_ + tb * NH * 2 * HD, N, NH * 2 * HD, n, ver.shs_);
+    // the query halves of every token's heads (rows of 2 * HD: query, then gate)
+    norm_rope(ver.qfull_ + tb * NH * 2 * HD, (int) (2 * HD), ver.qcur_ + tb * NH * HD, wqn, (int) NH, (int) HD,
+              ver.shs_);
+    if (!mark(ver.shs_, ver.pjoin_) || !wait(ver.kjoin_)) return false;
+    qsa_kv_append_steps(st, g, ver.step_ + tb * kStepCount, (int) kStepCount, ver.kcur_ + tb * NKV * HD,
+                        ver.vcur_ + tb * NKV * HD, n, cs);
+    if (!wait(ver.bjoin_) || !wait(ver.pjoin_)) return false;
+    const QsaAttnPools pools = qsa_attn_pools(st);
+    qsa_decode_attn_batch(ver.qcur_ + tb * NH * HD, pools, ver.sel_ + (size_t) tb * ver.cap_,
+                          ver.step_ + tb * kStepCount, ver.cap_, s,
+                          ver.attn_scratch_ + (size_t) tb * ver.attn_scratch_floats_, ver.attn32_ + tb * NH * HD, n, cs,
+                          ver.qfull_ + tb * NH * 2 * HD);
+    quant(ver.attn32_ + tb * NH * HD, NH * HD, n);
+    proj(wo, ver.bo_ + tb * N, NH * HD, N, n, cs);
+    return true;
+}
+
+// the branches that need only the FFN read fork here; they are recorded after the router, whose blocks are
+// then dispatched first, and run beside its routing, the ring and the hit plan
+bool Verifier::WindowRecorder::router(int64_t l, int grp, const LayerView& v, float* xm) {
+    const int tb = tb_[grp], n = te_[grp] - tb;
     if (beside && cudaEventRecord(ver.efork_, cs) != cudaSuccess) {
         err = "verify: the FFN read's branches could not fork";
         return false;
@@ -975,9 +1013,14 @@ bool Verifier::WindowRecorder::pre(int64_t l, int grp) {
         return false;
     }
     stamp(l, 4, cs);
-    // after the doorbell: each GPU tier's rows of this token group, taken into VRAM once its flag rises, and the
-    // wait for the CPU's rows, each on a branch beside the routed experts; then the branches forked after the FFN
-    // read: the shared expert, and the next layer's prediction
+    return true;
+}
+
+// after the doorbell: each GPU tier's rows of this token group, taken into VRAM once its flag rises, and the
+// wait for the CPU's rows, each on a branch beside the routed experts; then the branches forked after the FFN
+// read: the shared expert, and the next layer's prediction
+bool Verifier::WindowRecorder::ring_branches(int64_t l, int grp) {
+    const int tb = tb_[grp], n = te_[grp] - tb;
     if (ver.n_tiers_ > 0 && cudaEventRecord(ver.g2fork_, cs) != cudaSuccess) {
         err = "verify: a branch could not fork";
         return false;
@@ -1050,8 +1093,7 @@ bool Verifier::WindowRecorder::pre(int64_t l, int grp) {
         err = "verify: the prediction branch could not join";
         return false;
     }
-    stamp(l, 5, cs);
-    return beside || shared(l, grp);
+    return true;
 }
 
 // ---------------------------------------------------------------- post(l, group): experts, combine
@@ -1756,7 +1798,7 @@ bool Verifier::commit(int n_keep, std::string& err, bool wait) {
     io_.commit.h[0] = n_keep;
     io_.commit.h[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) io_.commit.h[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
-    if (last_t_ > 1) {   // a one-token window has advanced the state itself (WindowRecorder::pre)
+    if (last_t_ > 1) {   // a one-token window has advanced the state itself (WindowRecorder::gdn)
         std::atomic_thread_fence(std::memory_order_seq_cst);
         const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
         if (le != cudaSuccess) {
