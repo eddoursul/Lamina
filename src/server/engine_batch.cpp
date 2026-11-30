@@ -152,7 +152,7 @@ json LaminaEngine::slots_view() {
     for (int b = 0; b < batch_; ++b) {
         const json& r = slot_live_[(size_t) b];
         if (r.is_null()) {
-            view.push_back({{"slot", b}, {"state", "idle"}, {"held_tokens", (*slot_held_)[(size_t) b].size()}});
+            view.push_back({{"slot", b}, {"state", kSlotIdle}, {"held_tokens", (*slot_held_)[(size_t) b].size()}});
             continue;
         }
         const json& ft = r["first_token"];
@@ -160,7 +160,7 @@ json LaminaEngine::slots_view() {
             {{"slot", b},
              {"state", r["state"]},
              {"prompt_tokens", r["prompt_tokens"]},
-             {"prompt_read", r["state"] == "reading" ? r["prompt_read"] : json(nullptr)},
+             {"prompt_read", r["state"] == kSlotReading ? r["prompt_read"] : json(nullptr)},
              {"generated", r["generated"]},
              {"elapsed_s", std::round((now - r["started"].get<double>()) * 10) / 10},
              {"tok_s",
@@ -801,10 +801,10 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                 check_deadline();
                 {
                     std::lock_guard<std::mutex> lk(slot_mu_);
-                    slot_live_[(size_t) *slot] = {{"slot", *slot},      {"request_id", cancel.request_id},
-                                                  {"state", "reading"}, {"prompt_tokens", prompt.size()},
-                                                  {"prompt_read", 0},   {"generated", 0},
-                                                  {"started", wall()},  {"first_token", nullptr}};
+                    slot_live_[(size_t) *slot] = {{"slot", *slot},         {"request_id", cancel.request_id},
+                                                  {"state", kSlotReading}, {"prompt_tokens", prompt.size()},
+                                                  {"prompt_read", 0},      {"generated", 0},
+                                                  {"started", wall()},     {"first_token", nullptr}};
                     live = &slot_live_[(size_t) *slot];
                 }
                 last_done_.clear();   // (#879: this admission's DONE decides below)
@@ -829,7 +829,8 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                 auto note_progress = [&] {   // the live prompt counter of the admission
                     std::lock_guard<std::mutex> lk(slot_mu_);
                     const auto read = progress().read;
-                    if (read && live != nullptr && (*live)["state"] == "reading") (*live)["prompt_read"] = read->first;
+                    if (read && live != nullptr && (*live)["state"] == kSlotReading)
+                        (*live)["prompt_read"] = read->first;
                 };
                 try {
                     control(
@@ -879,7 +880,7 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
             {
                 std::lock_guard<std::mutex> lk(slot_mu_);
                 if (live != nullptr) {
-                    (*live)["state"] = "decoding";
+                    (*live)["state"] = kSlotDecoding;
                     (*live)["first_token"] = wall();
                     (*live)["generated"] = out.size();
                 }

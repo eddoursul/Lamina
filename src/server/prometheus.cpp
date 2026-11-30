@@ -4,6 +4,8 @@
 // repr, round() as Python rounds (the decimal nearest to the exact value, ties to even).
 #include "prometheus.hpp"
 
+#include "engine.hpp"
+
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -79,7 +81,7 @@ void lamina_metrics(const json& m, std::string& out, const std::string& lab) {
     metric("live_prompt_read", "gauge", "Prompt tokens read so far by the running request (live.prompt_read).",
            or0(jget(live, "prompt_read")));
     const json& slots = jget(live, "slots");
-    for (const std::string_view state : {"idle", "reading", "generating"}) {
+    for (const std::string_view state : {kSlotIdle, kSlotReading, kSlotDecoding}) {
         if (!slots.is_array() || slots.empty()) continue;
         int64_t k = 0;
         for (const auto& x : slots)

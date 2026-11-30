@@ -31,6 +31,11 @@
 
 namespace lamina {
 
+/// A batch slot's state in slots_view(), the Monitor's live.slots and /metrics' lamina:live_slots
+inline constexpr const char* kSlotIdle = "idle";
+inline constexpr const char* kSlotReading = "reading";
+inline constexpr const char* kSlotDecoding = "decoding";
+
 /// a client left while its request waited for the engine
 struct QueueCancelled : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -133,7 +138,7 @@ public:
     virtual json last_figures() const { return last; }
     /// DONE lines this thread's request read so far (a request's own came when this moved)
     virtual uint64_t done_count() const { return dones.load(); }
-    /// --batch: each slot - idle (the tokens it holds), reading or decoding (null without batch slots)
+    /// --batch: each slot - kSlotIdle (the tokens it holds), kSlotReading or kSlotDecoding (null without batch slots)
     virtual json slots_view() { return nullptr; }
     /// --batch: requests waiting for the control lines, and those that gave them back to wait for a slot
     virtual std::pair<int, int> admission() { return {0, 0}; }

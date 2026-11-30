@@ -1033,6 +1033,10 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     add_executable(engine_peer_test tests/server/engine_peer_test.cpp)
     target_link_libraries(engine_peer_test PRIVATE lamina_server_core)
     add_test(NAME engine_peer_test COMMAND engine_peer_test)
+    # GET /metrics' Prometheus text from the server's record: the batch slots by state (CPU only)
+    add_executable(prometheus_test tests/server/prometheus_test.cpp)
+    target_link_libraries(prometheus_test PRIVATE lamina_server_core)
+    add_test(NAME prometheus_test COMMAND prometheus_test)
     # the releases' programs: the server, with the engine in its process (the engine alone, `lamina-engine`, is for
     # tests and measurements and stays in the build folder)
     install(TARGETS lamina RUNTIME DESTINATION . COMPONENT lamina)
@@ -1068,7 +1072,7 @@ if(LAMINA_BUILD_TESTS)
              deterministic_adapt_help platform_memory_test
              platform_spill_test pretokenize_parity tokenizer_test sha256_base64_test
              ple_reader_selftest model_config_test params_test bench_test remote_model_test media_path_test
-             engine_peer_test
+             engine_peer_test prometheus_test
              cpu_floor_test q8_0_rows_test f16_bits_test)
     if(TEST ${_t})
       set_tests_properties(${_t} PROPERTIES LABELS cpu)
