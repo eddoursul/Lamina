@@ -4,6 +4,7 @@
 // loading's declarations (inkling2_load.cpp).
 #pragma once
 
+#include "inkling2_marks.hpp"
 #include "inkling2_types.hpp"
 
 #include "lamina/core/gguf_loader.hpp"
@@ -109,7 +110,7 @@ struct Layer {
 /// The chunks a layer's first n slots take of its range (with the bytes a kernel may read past the last)
 int64_t slot_chunks(const Layer& L, int n);
 
-struct Model {
+struct Model : MessageTokens {   // (the message tokens: inkling2_marks.hpp)
     Geometry g;
     std::vector<Layer> layers;
     // the embedding table in host memory, as the file has it
@@ -120,14 +121,8 @@ struct Model {
     const float *out_norm = nullptr, *out_query = nullptr;
     Mat head;
     int32_t eos = -1;
-    int32_t image_pad = -1;   // the token the chat template writes for a
-                              // picture's rows (after <|content_image|>), or -1
-    // the message tokens, where a prompt's read places the cache's checkpoints: <|message_user|>, <|message_model|>,
-    // <|message_system|>, <|message_tool|> (-1: the vocabulary has none) and <|end_message|>
-    int32_t msg_start[4] = {-1, -1, -1, -1}, end_message = -1;
-    bool message_start(int32_t t) const {
-        return t >= 0 && std::find(std::begin(msg_start), std::end(msg_start), t) != std::end(msg_start);
-    }
+    int32_t image_pad = -1;                                    // the token the chat template writes for a
+                                                               // picture's rows (after <|content_image|>), or -1
     int64_t trained_ctx = lamina::inkling2::kTrainedContext;   // context_length (the model's where the file says none)
     // A card smaller than the model and the context asked of it: the experts are in RAM (`arena`, but the ranking's
     // first `n_fixed`, which RAM had no room for: VRAM alone holds those), and the card has the ones used most, as

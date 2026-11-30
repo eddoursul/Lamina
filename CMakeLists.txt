@@ -374,6 +374,10 @@ if(LAMINA_ENABLE_CUDA)
   # a sampled request's drafts: the number a position draws with, on the host, and a draft's chance to pass (CPU only)
   add_executable(draft_pass_test tests/core/draft_pass_test.cpp)
   target_include_directories(draft_pass_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  # Inkling 2's checkpoint marks against the rules they had before the shared glue, over generated conversations
+  # (CPU only)
+  add_executable(inkling2_marks_test tests/inkling2/checkpoint_marks_test.cpp src/inkling2/inkling2_marks.cpp)
+  target_include_directories(inkling2_marks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   if(LAMINA_BUILD_TESTS)
     add_test(NAME draft_pass_test COMMAND draft_pass_test)
     add_test(NAME expert_profile_save_test COMMAND expert_profile_save_test)
@@ -387,6 +391,7 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME pack_embed_test COMMAND pack_embed_test)
     add_test(NAME control_vector_test COMMAND control_vector_test)
     add_test(NAME hy4_file_check_test COMMAND hy4_file_check_test)
+    add_test(NAME inkling2_marks_test COMMAND inkling2_marks_test)
     add_test(NAME adaptive_policy_test COMMAND adaptive_policy_test)
     add_test(NAME deterministic_adapt_help COMMAND lamina-engine --deterministic-adapt --help-all)
     set_tests_properties(deterministic_adapt_help PROPERTIES
@@ -891,7 +896,7 @@ if(LAMINA_NATIVE_EXPERTS)
     add_library(lamina_inkling2 STATIC src/inkling2/inkling2_engine.cu src/inkling2/inkling2_engine.cpp
                 src/inkling2/inkling2_cards.cpp src/inkling2/inkling2_experts.cpp
                 src/inkling2/inkling2_lots.cpp src/inkling2/inkling2_state.cpp
-                src/inkling2/inkling2_serve.cpp src/inkling2/inkling2_load.cpp)
+                src/inkling2/inkling2_serve.cpp src/inkling2/inkling2_marks.cpp src/inkling2/inkling2_load.cpp)
     target_include_directories(lamina_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(lamina_inkling2 PRIVATE lamina_core lamina_engine lamina_kernels lamina_kernels_cpu
@@ -1079,7 +1084,7 @@ if(LAMINA_BUILD_TESTS)
   foreach(_t suffix_drafter_test gpu_cards_test bf16_bits_test prompt_plan_test tool_args_test block_form_test
              pool_stress expert_multi_test iq_avx2_parity q8k_quant_parity draft_pass_test adaptive_policy_test
              expert_profile_save_test prompt_cache_spread_test conversation_cache_test disk_tier_test
-             control_vector_test hy4_file_check_test model_family_test pack_embed_test
+             control_vector_test hy4_file_check_test inkling2_marks_test model_family_test pack_embed_test
              deterministic_adapt_help platform_memory_test
              platform_spill_test pretokenize_parity tokenizer_test sha256_base64_test
              ple_reader_selftest model_config_test params_test bench_test remote_model_test media_path_test

@@ -360,53 +360,6 @@ struct Serve {
         serve_print("%s\n", cache->cache_line(1).c_str());
     }
 
-    /// Where a prompt's read takes a checkpoint besides a long prompt's periodic ones and its end (which stays in the
-    /// chain: a prompt ends where a turn does, so a request that edits the next message continues from there),
-    /// ascending, each in (reuse, n) with two cells or more to its neighbours and the ends: where this prompt leaves
-    /// the one before (agents send one long start again with another tail: the next such request continues from
-    /// there), a few cells before the end of a last message that grows between requests (the request before held 256
-    /// tokens or more of it), before the last message 256 cells or more past the reuse (`optional`: a client that
-    /// sends that message again after each new turn leaves the prompt there, a sibling with another first message
-    /// after one system prompt too), and the end of the block of the prompt's last picture.  A place where this prompt
-    /// leaves the one before up to kNearStart cells into its last message (a sibling's: the role, the words the two
-    /// share) is taken at that message's start, which serves both.
-    std::vector<int64_t> checkpoint_marks(const std::vector<int32_t>& ids, int64_t reuse, int64_t& optional) {
-        const int64_t n = (int64_t) ids.size();
-        const int64_t lim = std::min<int64_t>((int64_t) prev_prompt.size(), n - 1);
-        int64_t d = 0;
-        while (d < lim && prev_prompt[(size_t) d] == ids[(size_t) d]) ++d;
-        int64_t fork = lamina::core::fork_mark(d, reuse, n, 0);
-        // a message starts at its role's token right after the one before ends (its <|end_message|>, and after the
-        // model's a token that ends its sampling), or at the prompt's first token: that token inside a message's text
-        // (which the server's tokenizer reads as the token) starts none
-        const auto opens = [&](int64_t i) {
-            return E.m->message_start(ids[(size_t) i]) && (i == 0 || ids[(size_t) i - 1] == E.m->end_message ||
-                                                           (i >= 2 && ids[(size_t) i - 2] == E.m->end_message));
-        };
-        const lamina::core::LastMessage lm = lamina::core::last_message(
-            n, reuse,
-            [&](int64_t i) {   // (a picture's cells are negative)
-                return E.m->end_message >= 0 && ids[(size_t) i] == E.m->end_message;
-            },
-            [&](int64_t i) {
-                int64_t start = i;   // the message's first token
-                while (start > 0 && !opens(start)) --start;
-                return std::pair<int64_t, int64_t>(start, start + 3);
-            });
-        const lamina::core::MessageMarks mm = lamina::core::message_marks(lm, d, reuse, fork, true);
-        int64_t last_msg = mm.last_msg;
-        prev_prompt = ids;
-        lamina::core::near_start(fork, last_msg);
-        int64_t pic = 0;   // behind the prompt's last picture (its block's end): another question about it starts there
-        for (int64_t i = n - 1; i > reuse; --i)
-            if (ids[(size_t) i] < 0) {
-                pic = i + 2;
-                break;
-            }
-        auto fits = [&](int64_t p) { return p >= reuse + 2 && p <= n - 2; };
-        return lamina::core::fit_marks({fork, mm.msg_end, pic}, last_msg, fits, optional);
-    }
-
     /// A GEN or GENI request through its steps (request()): what it asked (the ids, the sampler, the pictures' rows),
     /// where its state continues from, what the read leaves for the decode, the answer's counts
     struct Request {
@@ -529,7 +482,7 @@ struct Serve {
         // into the cache in order as the read passes them.
         int64_t optional = 0;
         std::vector<int64_t> marks, part_marks;
-        if (cache) marks = checkpoint_marks(ids, (int64_t) r.reuse, optional);
+        if (cache) marks = checkpoint_marks(*E.m, prev_prompt, ids, (int64_t) r.reuse, optional);
         if (E.stage_log) {
             std::string at;
             for (const int64_t mk : marks) at += " " + std::to_string(mk) + (mk == optional ? "?" : "");
