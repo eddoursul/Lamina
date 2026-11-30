@@ -90,8 +90,8 @@ Failure current_failure();
 struct ErrorAnswer {
     int status = 0;
     json body = nullptr;
-    std::optional<int> retry_after;
-    std::string log;
+    std::optional<int> retry_after = std::nullopt;
+    std::string log = {};
     json note = nullptr;
 };
 
