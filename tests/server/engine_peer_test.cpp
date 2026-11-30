@@ -10,14 +10,18 @@
 //   4. ERR: the engine's refusal as an EngineError with its words;
 //   5. a callback that ends the request: STOP, the request read to its DONE, the next one answered;
 //   6. close(): STOP and QUIT, the engine thread returned;
-//   7. the verify graph's hangs (cuda_fault.hpp's messages): the engine ended.
+//   7. the verify graph's hangs (cuda_fault.hpp's messages): the engine ended;
+//   8. an engine that ends itself: the note quotes its log's last line of its own, not the image encoder's.
 #include "check.hpp"
 #include "engine.hpp"
 #include "lamina/core/cuda_fault.hpp"
 #include "lamina/program/serve_io.hpp"
+#include "log.hpp"
 
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -33,6 +37,7 @@ namespace {
 std::mutex g_mu;
 std::function<void(const std::string&)> g_reply;   // a request's line: the engine's replies, written by the test's
 std::vector<std::string> g_heard;                  // every line the engine read
+bool g_die = false;                                // the engine ends itself after the reply (code 1)
 
 /// The scripted engine: its start's lines, then each request's replies (g_reply); STOP is noted, QUIT ends it
 int peer(int, char**) {
@@ -47,6 +52,8 @@ int peer(int, char**) {
         }
         if (line == "QUIT") return 0;
         if (line != "STOP" && reply) reply(line);
+        const std::lock_guard<std::mutex> g(g_mu);
+        if (g_die) return 1;
     }
     return 0;
 }
@@ -201,6 +208,35 @@ int main() {
         } catch (const std::exception&) {}
         CHECK(died && !dead.alive());
         dead.close();
+    }
+
+    // 8. the engine ends itself; its log's last line is the image encoder's (the server's stderr goes to the log too)
+    {
+        const std::filesystem::path log = std::filesystem::temp_directory_path() / "engine_peer_test.log";
+        {
+            std::ofstream f(log, std::ios::binary);
+            f << "lamina: the engine's own last words\n"
+              << LAMINA_VISION_LOG
+                "the image encoder borrowed 0.30 GiB for 1 picture: 0.10 s, and 0.01 s to give it back"
+              << "\n";
+        }
+        lamina::LaminaEngine dead({"--max-context", "4096"}, log.string(), false, peer);
+        script([&](const std::string&) {
+            const std::lock_guard<std::mutex> g(g_mu);
+            g_die = true;
+        });
+        bool ended = false;
+        try {
+            dead.generate({1}, 1, json::object(), cancel, "", take, [] { return true; });
+        } catch (const lamina::EngineDied&) {
+            ended = true;
+        }
+        const std::string note = dead.death_note();   // (what the server says of it)
+        CHECK(ended);
+        CHECK(note.find("lamina: the engine's own last words") != std::string::npos);
+        CHECK(note.find("image encoder") == std::string::npos);
+        dead.close();
+        std::filesystem::remove(log);
     }
 
     std::printf(fails ? "engine_peer_test: %d failed\n" : "engine_peer_test: all passed\n", fails);

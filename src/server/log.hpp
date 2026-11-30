@@ -5,6 +5,10 @@
 #include <functional>
 #include <string_view>
 
+/// The image encoder's lines on stderr (they go to the engine's log with the server's stderr): a prefix of their own,
+/// so they are not taken for the engine's (LaminaEngine::death_note quotes the engine's last line)
+#define LAMINA_VISION_LOG "lamina vision: "
+
 namespace lamina {
 
 /// one line (or several) on the console, stdout, written whole

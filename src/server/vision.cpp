@@ -256,7 +256,7 @@ std::string work_dir(lamina::platform::SpillDir& own) {
         int cleaned = 0;
         if (!own.open(root, err, &cleaned)) continue;
         if (cleaned > 0)
-            std::fprintf(stderr, "lamina: %s: the image encoder's folders of ended servers removed (%d)\n",
+            std::fprintf(stderr, LAMINA_VISION_LOG "%s: the image encoder's folders of ended servers removed (%d)\n",
                          root.c_str(), cleaned);
         return own.path();
     }
@@ -461,7 +461,7 @@ void Vision::start() {
         plan->need = vision::encoder_gpu_bytes(p, err);
         if (plan->need == 0)
             throw std::runtime_error("the vision encoder did not start: " + p.mmproj + " (" + err + ")");
-        std::fprintf(stderr, "lamina: the image encoder %s borrows %llu MiB of VRAM for a picture: %s\n",
+        std::fprintf(stderr, LAMINA_VISION_LOG "the image encoder %s borrows %llu MiB of VRAM for a picture: %s\n",
                      plan->where.c_str(), (unsigned long long) (plan->need >> 20), p.mmproj.c_str());
         // said before the engine loads: one without a cache to lend from then sizes itself so that it has the bytes
         core::gpu_loan_ask(p.device, plan->need);
@@ -480,8 +480,8 @@ void Vision::start() {
     loaded->encoder = vision::open_encoder(p, err);
     if (!loaded->encoder) throw std::runtime_error("the vision encoder did not start: " + p.mmproj + " (" + err + ")");
     const uint64_t vram = loaded->encoder->gpu_bytes();
-    std::fprintf(stderr, "lamina: the image encoder %s: %s loaded in %.1f s%s\n", plan->where.c_str(), p.mmproj.c_str(),
-                 seconds_since(t0),
+    std::fprintf(stderr, LAMINA_VISION_LOG "the image encoder %s: %s loaded in %.1f s%s\n", plan->where.c_str(),
+                 p.mmproj.c_str(), seconds_since(t0),
                  vram == 0 ? ""
                            : (", " + std::to_string(vram >> 20) + " MiB of VRAM for its weights and buffers").c_str());
     if (p.gpu) {
@@ -495,7 +495,7 @@ void Vision::start() {
         vision::Rows rows;
         if (!loaded->encoder->encode(grey, rows, err))
             throw std::runtime_error("the vision encoder did not start: a picture at its limit failed (" + err + ")");
-        std::fprintf(stderr, "lamina: the image encoder warmed up at %d image tokens in %.1f s\n", rows.n,
+        std::fprintf(stderr, LAMINA_VISION_LOG "the image encoder warmed up at %d image tokens in %.1f s\n", rows.n,
                      seconds_since(w0));
     }
     const std::lock_guard<std::mutex> lk(mu_);
@@ -546,7 +546,7 @@ void* Vision::encoder_now(std::string& err) {
         else err = std::to_string(free_now >> 20) + " MiB free, " + std::to_string(room >> 20) + " needed";
         if (lease->encoder && !plan_->said_free) {
             plan_->said_free = true;
-            std::fprintf(stderr, "lamina: the image encoder %s found no loan (%s): in the card's free VRAM\n",
+            std::fprintf(stderr, LAMINA_VISION_LOG "the image encoder %s found no loan (%s): in the card's free VRAM\n",
                          plan_->where.c_str(), why.c_str());
         }
     }
@@ -565,7 +565,8 @@ void* Vision::encoder_now(std::string& err) {
         if (!plan_->said_cpu) {
             plan_->said_cpu = true;
             std::fprintf(stderr,
-                         "lamina: the image encoder %s found no VRAM for a picture (no loan: %s; the card's free "
+                         LAMINA_VISION_LOG
+                         "the image encoder %s found no VRAM for a picture (no loan: %s; the card's free "
                          "VRAM: %s): the CPU encodes\n",
                          plan_->where.c_str(), why.c_str(), err.c_str());
         }
@@ -592,7 +593,8 @@ void Vision::lease_end() {
     char wait[96] = "";
     if (waited >= 1.0) std::snprintf(wait, sizeof wait, " (%.2f s of them waiting for the engine to lend)", waited);
     std::fprintf(stderr,
-                 "lamina: the image encoder borrowed %s for %d picture%s: %.2f s%s, and %.2f s to give it back\n",
+                 LAMINA_VISION_LOG
+                 "the image encoder borrowed %s for %d picture%s: %.2f s%s, and %.2f s to give it back\n",
                  where.c_str(), pictures, pictures == 1 ? "" : "s", used, wait, seconds_since(since) - used);
 #endif
 }
@@ -604,7 +606,7 @@ void Vision::warm_up() {
     std::string err;
     auto* enc = (vision::Encoder*) encoder_now(err);
     if (enc == nullptr) {
-        std::fprintf(stderr, "lamina: the image encoder's warm-up found no encoder (%s)\n", err.c_str());
+        std::fprintf(stderr, LAMINA_VISION_LOG "the image encoder's warm-up found no encoder (%s)\n", err.c_str());
         return;
     }
     if (loaded_ == nullptr) return;   // (the CPU: nothing to warm)
@@ -613,7 +615,7 @@ void Vision::warm_up() {
     grey.px.assign((size_t) grey.w * grey.h * 3, 128);
     vision::Rows rows;
     if (!enc->encode(grey, rows, err))
-        std::fprintf(stderr, "lamina: the image encoder's warm-up picture failed (%s)\n", err.c_str());
+        std::fprintf(stderr, LAMINA_VISION_LOG "the image encoder's warm-up picture failed (%s)\n", err.c_str());
     loaded_->pictures = 1;
     lease_end();
 #endif
@@ -892,8 +894,8 @@ void Vision::read_video(VideoJob& job, Cancel* cancel) {
             (size_t) (std::lower_bound(distinct.begin(), distinct.end(), job.frames[i]) - distinct.begin());
         job.pixels[i] = resized[k];
     }
-    std::fprintf(stderr, "lamina: a video's %zu frames (%zu read, %dx%d to %dx%d) in %.1f s\n", job.frames.size(), got,
-                 info.stored_w, info.stored_h, w, h, seconds_since(t0));
+    std::fprintf(stderr, LAMINA_VISION_LOG "a video's %zu frames (%zu read, %dx%d to %dx%d) in %.1f s\n",
+                 job.frames.size(), got, info.stored_w, info.stored_h, w, h, seconds_since(t0));
 #else
     (void) job;
     (void) cancel;
@@ -1004,7 +1006,7 @@ EncodedMedium Vision::encode_video(VideoJob& job, const std::vector<std::string>
     job.pixels.shrink_to_fit();
     int64_t tokens = 0;
     for (const int64_t n : enc.rows) tokens += n;
-    std::fprintf(stderr, "lamina: a video's %d groups (%lld image tokens) encoded in %.1f s\n", groups,
+    std::fprintf(stderr, LAMINA_VISION_LOG "a video's %d groups (%lld image tokens) encoded in %.1f s\n", groups,
                  (long long) tokens, seconds_since(t0));
     VideoEntry e;
     e.enc = enc;

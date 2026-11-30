@@ -367,6 +367,7 @@ std::string LaminaEngine::death_note() {
     static const std::regex message(R"(^lamina( [a-z0-9_-]+)?:)");   // not the usage's "lamina-engine --native ..."
     for (auto it = lines.rbegin(); it != lines.rend(); ++it) {
         const std::string_view s = strip(*it);
+        if (starts_with(s, LAMINA_VISION_LOG)) continue;   // the image encoder's, in the server's process
         if (std::regex_search(s.begin(), s.end(), message) || starts_with(s, "ERR"))
             return "The engine ended (code " + std::to_string(rc_.load()) + "). Its last log line: " + std::string(s) +
                    " - if that does not explain it, please report it at github.com/eddoursul/Lamina/issues with the log.";
