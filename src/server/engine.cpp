@@ -53,10 +53,9 @@ double LaminaEngine::ready_timeout_s = 900.0;
 LaminaEngine::LaminaEngine(std::vector<std::string> args, std::string log, bool lazy, EngineRunner runner)
     : args_(std::move(args)), log_(std::move(log)),
       runner_(runner ? std::move(runner) : EngineRunner(lamina::program::run)) {
-    for (size_t i = 0; i + 1 < args_.size(); ++i) {
-        if (args_[i] == "--native") model_path = args_[i + 1];
-        if (args_[i] == "--max-context") max_context_ = std::atoll(args_[i + 1].c_str());
-    }
+    const EngineArgs ea(args_);
+    model_path = ea.value("--native").value_or(model_path);
+    if (const auto n = ea.value("--max-context")) max_context_ = std::atoll(n->c_str());
     if (max_context_ <= 0) max_context_ = kContextUntilReady;
     if (!lazy) {
         try {
@@ -203,9 +202,10 @@ void LaminaEngine::start() {
     batch_ =
         info.contains("batch_slots") && info["batch_slots"].is_number_integer() ? info["batch_slots"].get<int>() : 0;
     set_info(std::move(info));
-    for (size_t i = 0; i + 1 < args_.size(); ++i)
-        if ((args_[i] == "--batch" || args_[i] == "--slots") && std::atoi(args_[i + 1].c_str()) != batch_)
-            log_line("parallel requests: " + args_[i + 1] + " asked, the engine runs " +
+    const EngineArgs ea(args_);
+    for (const char* f : {"--batch", "--slots"})
+        if (const auto n = ea.value(f); n && std::atoi(n->c_str()) != batch_)
+            log_line("parallel requests: " + *n + " asked, the engine runs " +
                      (batch_ ? std::to_string(batch_) : std::string("one at a time")) + " (its log says why)");
     ended_ = false;
     if (batch_) start_batch();

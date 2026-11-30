@@ -44,10 +44,6 @@ std::vector<std::string> args_of(const json& cfg) {
     return out;
 }
 
-bool has(const std::vector<std::string>& args, const char* flag) {
-    return std::find(args.begin(), args.end(), flag) != args.end();
-}
-
 /// an expert profile's (layers, experts per layer) from its header (tools/make_profile.py's format)
 std::optional<std::pair<uint32_t, uint32_t>> profile_shape(const std::string& path) {
     std::string bytes;
@@ -366,9 +362,7 @@ std::string resolve_drafter(json& cfg, const std::string& arch) {
     namespace fs = std::filesystem;
     json& args = cfg["args"];
     std::error_code ec;
-    std::string per_step;   // the last --drafts-per-step, the one the engine takes
-    for (size_t i = 0; i + 1 < args.size(); ++i)
-        if (args[i] == "--drafts-per-step") per_step = arg_str(args[i + 1]);
+    const std::string per_step = EngineArgs(args_of(cfg)).value("--drafts-per-step").value_or("");
     // drafts asked for: Inkling 2's 7 by default, Hy4-flash's none (its preset's 4)
     const bool drafts = per_step.empty() ? dspark : per_step != "0";
     if (const ptrdiff_t i = last_drafter(args); i >= 0) {
@@ -510,12 +504,53 @@ json gpu_canonical(const json& g) {
     return out;
 }
 
+EngineArgs::EngineArgs(const std::vector<std::string>& words) {
+    // an option's words: the engine's own table, else the next word that is no option
+    auto words_of = [](const std::string& flag) -> int {
+        for (const program::OptionHelp& o : program::engine_options())
+            if (flag == o.flag) return *o.value == '\0' ? 0 : 1;
+        if (const program::DeprecatedOption* d = program::deprecated_option(flag.c_str()))
+            return *d->value == '\0' ? 0 : 1;
+        return -1;
+    };
+    for (size_t i = 0; i < words.size(); ++i) {
+        const std::string& w = words[i];
+        if (w.size() <= 2 || w.compare(0, 2, "--") != 0) continue;   // (a word no option took)
+        const int n = words_of(w);
+        if (n == 0) {
+            opts_.emplace_back(w, "");
+        } else if (i + 1 < words.size() &&
+                   (n == 1 || !(words[i + 1].size() > 2 && words[i + 1].compare(0, 2, "--") == 0))) {
+            opts_.emplace_back(w, words[++i]);
+        } else if (n < 0) {
+            opts_.emplace_back(w, "");   // (one the table does not list, no word after it: a switch)
+        }
+    }
+}
+
+std::optional<std::string> EngineArgs::value(std::string_view flag) const {
+    for (auto it = opts_.rbegin(); it != opts_.rend(); ++it)
+        if (it->first == flag) return it->second;
+    return std::nullopt;
+}
+
+std::optional<std::string> EngineArgs::first(std::string_view flag) const {
+    for (const auto& [f, v] : opts_)
+        if (f == flag) return v;
+    return std::nullopt;
+}
+
+std::vector<std::string> EngineArgs::values(std::string_view flag) const {
+    std::vector<std::string> out;
+    for (const auto& [f, v] : opts_)
+        if (f == flag) out.push_back(v);
+    return out;
+}
+
 std::vector<std::string> engine_cards(const json& cfg) {
     if (auto cards = gpu_cards(cfg)) return *cards;
     const std::vector<std::string> args = args_of(cfg);
-    std::vector<std::string> out;
-    for (size_t i = 0; i + 1 < args.size(); ++i)
-        if (args[i] == "--gpu") out.push_back(args[i + 1]);
+    std::vector<std::string> out = EngineArgs(args).values("--gpu");
     if (!out.empty()) return out;
     std::optional<std::string> main;
     std::vector<std::string> tiers;
@@ -651,10 +686,9 @@ std::vector<int> engine_gpus(const json& cfg, const std::vector<GpuInfo>& gpus, 
         std::string w;
         main_gpu = index(m, &w);
         if (main_gpu < 0) {   // the engine stops at it; said with what named it
-            const std::vector<std::string> args = args_of(cfg);
-            const char* by = gpu_cards(cfg)                                               ? "\"gpu\""
-                             : std::find(args.begin(), args.end(), "--gpu") != args.end() ? "--gpu"
-                                                                                          : "--main-gpu";
+            const char* by = gpu_cards(cfg)                          ? "\"gpu\""
+                             : EngineArgs(args_of(cfg)).has("--gpu") ? "--gpu"
+                                                                     : "--main-gpu";
             if (why != nullptr) *why = std::string(by) + " " + m + ": " + w;
             return {};
         }
@@ -703,7 +737,7 @@ double engine_silence_s(const json& cfg) {
 std::vector<std::string> engine_args(const json& cfg) {
     std::vector<std::string> args = args_of(cfg);
     // the config's "model" when its args name none
-    if (!has(args, "--native") && !jstr(cfg, "model").empty())
+    if (!EngineArgs(args).has("--native") && !jstr(cfg, "model").empty())
         args.insert(args.begin(), {"--native", here_path(cfg, jstr(cfg, "model"))});
     // "gpu" as cards: a --gpu each, in place of the args' own GPU names
     if (const auto cards = gpu_cards(cfg)) {
@@ -722,16 +756,16 @@ std::vector<std::string> engine_args(const json& cfg) {
     }
     // the "vision" section is the engine's --vision (#1322: without it the server advertised images and the engine
     // refused every picture)
-    if (jget(cfg, "vision").is_object() && !has(args, "--vision")) args.push_back("--vision");
+    if (jget(cfg, "vision").is_object() && !EngineArgs(args).has("--vision")) args.push_back("--vision");
     // #465 (opt-in): "parallel": N - up to N requests decode together in the engine's batch slots
     const json& n = jget(cfg, "parallel");
-    if (!has(args, "--batch") && !has(args, "--slots") && !n.is_null() && n != false) {
+    if (const EngineArgs ea(args); !ea.has("--batch") && !ea.has("--slots") && !n.is_null() && n != false) {
         if (n.is_boolean() || !n.is_number_integer()) {
             log_line("\"parallel\" must be a whole number of requests (2.." + std::to_string(kParallelMax) + "), not " +
                      py_repr_value(n) + ": ignored");
         } else if (n.get<int64_t>() > 1) {
             const char* mtp = std::getenv("LAMINA_BATCH_MTP");
-            if (n.get<int64_t>() > kParallelMax && !has(args, "--batch-mtp") &&
+            if (n.get<int64_t>() > kParallelMax && !ea.has("--batch-mtp") &&
                 (mtp == nullptr || !*mtp || std::string(mtp) == "0"))
                 log_line("\"parallel\": " + std::to_string(n.get<int64_t>()) + " - the engine runs at most " +
                          std::to_string(kParallelMax) + " requests together; it will use " +
@@ -742,7 +776,8 @@ std::vector<std::string> engine_args(const json& cfg) {
     // #477 (opt-in): "expert_profile_save": the engine saves what its adaptive tier learned there, and the next start
     // begins from it when it is a profile of the same model
     const json& save = jget(cfg, "expert_profile_save");
-    if (!save.is_string() || strip(save.get<std::string>()).empty() || has(args, "--expert-profile-save")) return args;
+    if (!save.is_string() || strip(save.get<std::string>()).empty() || EngineArgs(args).has("--expert-profile-save"))
+        return args;
     args.insert(args.end(), {"--expert-profile-save", save.get<std::string>()});
     const json& every = jget(cfg, "expert_profile_save_every");
     if (every.is_number() && every.get<double>() >= 0)
@@ -772,7 +807,7 @@ std::vector<std::string> deprecated_options(const json& file, const std::vector<
     auto add = [&](const std::string& note) {
         if (std::find(out.begin(), out.end(), note) == out.end()) out.push_back(note);
     };
-    if (has(args_of(file), "--native")) add("--native: the config's \"model\"");
+    if (EngineArgs(args_of(file)).has("--native")) add("--native: the config's \"model\"");
     auto scan = [&](const std::vector<std::string>& args) {
         for (size_t i = 0; i < args.size(); ++i) {
             const program::DeprecatedOption* d = program::deprecated_option(args[i].c_str());
@@ -818,9 +853,7 @@ void apply_engine_options(json& cfg, const std::vector<EngineOption>& opts) {
 }
 
 std::string model_file(const json& cfg) {
-    const std::vector<std::string> args = args_of(cfg);
-    for (size_t i = 0; i + 1 < args.size(); ++i)
-        if (args[i] == "--native") return here_path(cfg, args[i + 1]);
+    if (const auto native = EngineArgs(args_of(cfg)).first("--native")) return here_path(cfg, *native);
     const std::string model = jstr(cfg, "model");   // the config's "model" when its args name none
     return model.empty() ? "" : here_path(cfg, model);
 }

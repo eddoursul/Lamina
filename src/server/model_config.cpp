@@ -749,10 +749,8 @@ void ModelReport::inkling() {
     json probe = c;   // the drafter as the start finds it
     const std::string line = resolve_drafter(probe, m.arch);
     const std::vector<std::string> pa = engine_args(probe);
-    auto arg = [&](const char* flag) {
-        const auto at = std::find(pa.begin(), pa.end(), flag);
-        return at != pa.end() && at + 1 != pa.end() ? *(at + 1) : std::string();
-    };
+    const EngineArgs ea(pa);
+    auto arg = [&](const char* flag) { return ea.first(flag).value_or(""); };
     q8 = arg("--kv") == "q8_0";
     per = (q8 ? kKvKibQ8 : kKvKibFp16) * 1024.0;
     reach_set = arg("--dspark-reach").empty() ? -1 : std::atoll(arg("--dspark-reach").c_str());
@@ -908,17 +906,15 @@ void ModelReport::hy4_drafts() {
     json probe = c;
     const std::string line = resolve_drafter(probe, m.arch);
     const std::vector<std::string> pa = engine_args(probe);
-    std::string per_step;
-    for (size_t i = 0; i + 1 < pa.size(); ++i)
-        if (pa[i] == "--drafts-per-step") per_step = pa[i + 1];
+    const EngineArgs ea(pa);
+    const std::string per_step = ea.value("--drafts-per-step").value_or("");
     const std::string dfly = drafter_arg(pa);
     if (!line.empty()) say("  " + std::string(after_prefix(line, kLogPrefix).value_or(line)));
     if (per_step.empty() || per_step == "0") say("  drafts: none (--drafts-per-step N: up to N a window)");
     else if (!dfly.empty())
         say("  drafts: DFly2 (" + dfly + "), up to " + per_step +
             " a window, in place of the file's MTP block (its 3.6 GiB of RAM not loaded; ~0.8 GiB of the first GPU)");
-    else if (std::find(pa.begin(), pa.end(), "--no-mtp") != pa.end())
-        say("  drafts: none (--no-mtp, and no DFly2 beside the model)");
+    else if (ea.has("--no-mtp")) say("  drafts: none (--no-mtp, and no DFly2 beside the model)");
     else
         say("  drafts: the file's MTP block, up to " + per_step +
             " a window (no DFly2 beside the model: its shard and config.json there, or in a folder inside the model's, "
@@ -927,10 +923,7 @@ void ModelReport::hy4_drafts() {
 
 void ModelReport::mtp_drafts() {
     // Qwen3.6 / Qwen3.8-27B: the file's MTP block drafts, where it holds one
-    const std::vector<std::string> pa = engine_args(c);
-    std::string per_step;
-    for (size_t i = 0; i + 1 < pa.size(); ++i)
-        if (pa[i] == "--drafts-per-step") per_step = pa[i + 1];
+    const std::string per_step = EngineArgs(engine_args(c)).value("--drafts-per-step").value_or("");
     if (m.mtp_layers <= 0)
         say("  drafts: none (the file holds no MTP block, as a model converted without it: one token a step)");
     else if (per_step.empty() || per_step == "0")

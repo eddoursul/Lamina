@@ -103,6 +103,25 @@ inline constexpr double kEngineSilenceDefaultS = 300.0;
 double engine_silence_s(const json& cfg);
 /// the engine's arguments: the config's, with what "vision", "parallel" and "expert_profile_save" ask for
 std::vector<std::string> engine_args(const json& cfg);
+
+/// Engine args read as the engine reads them: each option with the words its form takes - none for a switch, one for
+/// another (program::engine_options(), the deprecated spellings); an option they do not list (--slots, a drafter's
+/// other names) takes the next word that is no option. The engine takes a repeated option's last occurrence.
+class EngineArgs {
+public:
+    explicit EngineArgs(const std::vector<std::string>& words);
+    /// the value of `flag`'s last occurrence that has one ("" for a switch); nullopt where none
+    std::optional<std::string> value(std::string_view flag) const;
+    /// the value of its first such occurrence
+    std::optional<std::string> first(std::string_view flag) const;
+    /// the values of its occurrences, in their order (--gpu's cards)
+    std::vector<std::string> values(std::string_view flag) const;
+    /// `flag` is given (a switch, or an option with its value)
+    bool has(std::string_view flag) const { return value(flag).has_value(); }
+
+private:
+    std::vector<std::pair<std::string, std::string>> opts_;   ///< each option given its value, in order
+};
 /// the deprecated options a start uses, "FLAG VALUE: what takes its place" each, once: the engine's deprecated
 /// spellings (program::deprecated_option) in its command line
 /// `line` (engine_args), and --native in place of "model".  `file`: the config as its
