@@ -3,6 +3,7 @@
 #include "keepawake.hpp"
 #include "log.hpp"
 #include "service.hpp"
+#include "unicode.hpp"
 #include "vision.hpp"
 
 #include <algorithm>
@@ -566,14 +567,110 @@ void Service::run(const std::vector<int32_t>& ids, bool thinking, const json& to
     run_inner(ids, thinking, tools, max_new, std::move(sampling), cancel, std::move(force), sink);
 }
 
-void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const json& tools, int64_t max_new,
-                        json sampling, Cancel& cancel, std::optional<std::string> force, const Sink& sink) {
+// ---------------------------------------------------------------------------------------------- one generation
+/// One request's generation (run_inner): its state, and its steps - the wait for the turn, the live status's start,
+/// the engine's passes and what follows each (a non-finite retry, the loop recovery, a marker the reply named, the
+/// thinking closed once, a thinking budget's wrap-up or a forced call's opening), the records, the reply's end
+class Service::Generation {
+public:
+    Generation(Service& svc, const std::vector<int32_t>& ids, bool thinking, const json& tools, int64_t max_new,
+               json sampling, Cancel& cancel, std::optional<std::string> force, const Sink& sink);
+    void run();
+
+private:
+    enum class Next { kOn, kContinue, kBreak };   // after a step: the next step, another pass, the end of the passes
+    Service& s;
+    const std::vector<int32_t>& ids;
+    const bool thinking;
+    const json& tools;
+    const int64_t max_new;
+    json sampling;
+    Cancel& cancel;
+    std::optional<std::string> force;
+    const Sink& sink;
+    std::optional<int64_t> budget;
+    OutputParser parser;
+    Detokenizer detok;
+    int64_t n = 0;
+    std::string finish = "length";
+    int32_t run_tok = -1;
+    int64_t run_len = 0;
+    bool repeated = false;
+    int64_t thinking_n = 0;
+    std::optional<StopMatcher> stops;
+    std::vector<Event> opening;   // without thinking the prompt ends with the forced opening: parsed as the model's
+    std::string tail;             // the last characters written (the newlines before a call)
+    bool answered = false, close_retried = false, nf_retried = false, leaving = false, timed_out = false;
+    json timings = nullptr;
+    int recovery_count = 0, marker_names = 0;
+    std::string reasoning_text;
+    double repeat_coverage = 0.0;
+    bool looped = false;
+    int64_t next_loop_check = kLoopCheckEvery;
+    std::vector<int32_t> raw_ids;
+    std::string emb;
+    std::vector<std::string> img_keys, emb_parts;
+    std::vector<DoneFigures> segments;   // each pass's own DONE (a reasoning-budget continuation is another pass)
+    json* tr;
+    const double waiting;
+    std::optional<double> first_engine_token_s;
+    bool first_token_noted = false;   // the record's first_token_s: read and written under status_mu, once
+    const bool par;
+    RequestLive own_st;
+    std::deque<std::pair<double, int64_t>> own_rate;
+    RequestLive& st;
+    std::deque<std::pair<double, int64_t>>& rt;
+    const std::string request_id;
+    std::optional<double> deadline;
+    bool queued_counted = true;
+    std::unique_lock<std::timed_mutex> turn;
+    double last_print = 0;
+    std::vector<int32_t> prompt;
+    int64_t thought = 0;   // the reasoning tokens so far (the budget's count)
+    std::optional<Held> held_before;
+    // a pass's
+    uint64_t dones_before = 0;
+    size_t segments_before = 0;
+    std::optional<std::vector<int32_t>> recover_prompt;
+    std::optional<int32_t> named_marker;
+    std::vector<int32_t> seg;
+    bool wrap = false, nonfinite = false, opens = false;
+    double last_out = 0;
+
+    std::string to_model(const std::string& text);
+    std::vector<Event> cut(std::vector<Event> evs);
+    void outer_finally();
+    bool wait_turn();
+    void bookkeeping();
+    void start();
+    bool on_token(int32_t t);
+    bool on_beat();
+    void after_pass();
+    void feed(const std::vector<int32_t>& tokens, bool own);
+    void pass();
+    Next after_nonfinite();
+    Next after_loop();
+    Next after_marker();
+    Next after_close();
+    Next after_wrap();
+    void end_note();
+    void reply_end();
+};
+
+Service::Generation::Generation(Service& svc, const std::vector<int32_t>& ids_, bool thinking_, const json& tools_,
+                                int64_t max_new_, json sampling_, Cancel& cancel_, std::optional<std::string> force_,
+                                const Sink& sink_)
+    : s(svc), ids(ids_), thinking(thinking_), tools(tools_), max_new(max_new_), sampling(std::move(sampling_)),
+      cancel(cancel_), force(std::move(force_)), sink(sink_),
+      parser(thinking_, tools_, true, svc.tool_call_recovery, svc.tok.blocks.has_value()), detok(svc.tok), tr(trace),
+      waiting(mono_s()), par(svc.engine->batch() > 0), st(par ? own_st : svc.status.cur), rt(par ? own_rate : svc.rate),
+      request_id(random_hex(12)), turn(svc.fifo_, std::defer_lock) {
     // the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
     // apps; the request's own fields win over all of them (a scored one, /v1/choose, reads the model's own logits)
-    json defaults = model_card_sampling(model_arch, thinking);
-    const json config_defaults = sampling_defaults_now();
+    json defaults = model_card_sampling(s.model_arch, thinking);
+    const json config_defaults = s.sampling_defaults_now();
     for (auto it = config_defaults.begin(); it != config_defaults.end(); ++it) defaults[it.key()] = it.value();
-    const json shared = this->shared();
+    const json shared = s.shared();
     for (auto it = shared.begin(); it != shared.end(); ++it) defaults[it.key()] = it.value();
     if (!defaults.empty() && !truthy(jget(sampling, "score"))) {
         json merged = defaults;
@@ -582,8 +679,8 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 if (!it.value().is_null()) merged[it.key()] = it.value();
         sampling = std::move(merged);
     }
-    std::optional<int64_t> budget = thinking ? reasoning_budget(sampling) : std::nullopt;
-    if (thinking && !budget && answer_room && max_new && max_new >= kAnswerRoomMinCap) {
+    budget = thinking ? s.reasoning_budget(sampling) : std::nullopt;
+    if (thinking && !budget && s.answer_room && max_new && max_new >= kAnswerRoomMinCap) {
         // max_tokens counts the thinking too: thinking is closed
         // early enough to leave the answer its quarter of the cap
         budget = max_new - answer_reserve(max_new);
@@ -601,108 +698,80 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             budget = std::max<int64_t>(1, max_new - reserve);
         }
     }
-    OutputParser parser(thinking, tools, true, tool_call_recovery, tok.blocks.has_value());
-    // the server's own Qwen-form text (a close of thinking, a forced call's opening) in the model's form
-    auto to_model = [&](const std::string& text) {
-        if (tok.blocks) return qwen_to_blocks(text, *tok.blocks, parser.in_block());
-        return tok.hy4 ? qwen_to_hy4(text, *tok.hy4) : text;
-    };
-    Detokenizer detok(tok);
-    int64_t n = 0;
-    std::string finish = "length";
-    int32_t run_tok = -1;
-    int64_t run_len = 0;
-    bool repeated = false;
-    int64_t thinking_n = 0;
     const std::vector<std::string> stop_list = stop_strings(sampling);
-    std::optional<StopMatcher> stops;
     if (!stop_list.empty()) stops.emplace(stop_list);
-    auto cut = [&](std::vector<Event> evs) {
-        // the answer's text cut at a stop string; nothing after it is sent
-        if (!stops) return evs;
-        std::vector<Event> out;
-        for (auto& ev : evs) {
-            if (stops->hit) break;
-            if (ev.kind == EventKind::kContent) {
-                const std::string text = stops->push(ev.text);
-                if (!text.empty()) out.push_back({EventKind::kContent, text, nullptr});
-                continue;
-            }
-            const std::string held = stops->flush();   // a stop string does not run across a tool call or thinking
-            if (!held.empty()) out.push_back({EventKind::kContent, held, nullptr});
-            out.push_back(std::move(ev));
-        }
-        return out;
-    };
-    std::vector<Event> opening;   // without thinking the prompt ends with the forced opening: parsed as the model's
     if (force && !thinking) {
-        opening =
-            parser.feed(tok.blocks ? blocks_control(qwen_to_blocks(*force, *tok.blocks, false), *tok.blocks) : *force);
+        opening = parser.feed(s.tok.blocks ? blocks_control(qwen_to_blocks(*force, *s.tok.blocks, false), *s.tok.blocks)
+                                           : *force);
         force.reset();
     }
-    std::string tail;   // the last characters written (the newlines before a call)
-    bool answered = false, close_retried = false, nf_retried = false, leaving = false, timed_out = false;
-    json timings = nullptr;
-    int recovery_count = 0, marker_names = 0;
-    std::string reasoning_text;
-    double repeat_coverage = 0.0;
-    bool looped = false;
-    int64_t next_loop_check = kLoopCheckEvery;
-    std::vector<int32_t> raw_ids;
-    const std::string emb = embeddings.path;
-    const std::vector<std::string> img_keys = embeddings.keys;
-    std::vector<std::string> emb_parts = std::move(embeddings.parts);
+    emb = embeddings.path;
+    img_keys = embeddings.keys;
+    emb_parts = std::move(embeddings.parts);
     embeddings = Embeddings{};
     if (!emb.empty() && !img_keys.empty()) {
         if (!sampling.is_object()) sampling = json::object();
         sampling[LaminaEngine::kImgKeysKey] = img_keys;   // #2228: sent beside the embeddings file
     }
     // the LoRA adapters' scales: the request's "lora", else the server's (every adapter's, in their order)
-    if (const std::vector<double> ls = lora_for(sampling.is_object() ? sampling : json::object()); !ls.empty()) {
+    if (const std::vector<double> ls = s.lora_for(sampling.is_object() ? sampling : json::object()); !ls.empty()) {
         if (!sampling.is_object()) sampling = json::object();
         sampling[LaminaEngine::kLoraKey] = ls;
     }
-    std::vector<DoneFigures> segments;   // each pass's own DONE (a reasoning-budget continuation is another pass)
-    json* tr = trace;
-    const double waiting = mono_s();
-    std::optional<double> first_engine_token_s;
-    bool first_token_noted = false;   // the record's first_token_s: read and written under status_mu, once
-    const bool par = engine->batch() > 0;
-    RequestLive own_st;
-    std::deque<std::pair<double, int64_t>> own_rate;
-    RequestLive& st = par ? own_st : status.cur;
-    std::deque<std::pair<double, int64_t>>& rt = par ? own_rate : rate;
-    const std::string request_id = random_hex(12);
-    const std::optional<double> deadline =
-        queue_timeout_s ? std::optional<double>(mono_s() + *queue_timeout_s) : std::nullopt;
+    deadline = s.queue_timeout_s ? std::optional<double>(mono_s() + *s.queue_timeout_s) : std::nullopt;
     cancel.queue_deadline = deadline;   // with batch slots the engine waits for its turn, and keeps the deadline
-    cancel.queue_started = [this, request_id] {
-        std::lock_guard<std::mutex> lk(status_mu);
-        const auto it = terminal_requests.find(request_id);
-        if (it != terminal_requests.end() && jstr(it->second, "state") != "reading") it->second["state"] = "reading";
+    cancel.queue_started = [svc_ = &s, id = request_id] {
+        std::lock_guard<std::mutex> lk(svc_->status_mu);
+        const auto it = svc_->terminal_requests.find(id);
+        if (it != svc_->terminal_requests.end() && jstr(it->second, "state") != "reading")
+            it->second["state"] = "reading";
     };
-    bool queued_counted = true;
-    {
-        std::lock_guard<std::mutex> lk(status_mu);
-        ++status.queued;
-        cancel.request_id = request_id;   // (the client watch reads it under the lock)
-        terminal_requests[request_id] = {{"id", request_id},
-                                         {"state", "queued"},
-                                         {"queued_at", now_s()},
-                                         {"admitted_at", nullptr},
-                                         {"prompt_tokens", ids.size()}};
-        active_cancels.insert(&cancel);
+    std::lock_guard<std::mutex> lk(s.status_mu);
+    ++s.status.queued;
+    cancel.request_id = request_id;   // (the client watch reads it under the lock)
+    s.terminal_requests[request_id] = {{"id", request_id},
+                                       {"state", "queued"},
+                                       {"queued_at", now_s()},
+                                       {"admitted_at", nullptr},
+                                       {"prompt_tokens", ids.size()}};
+    s.active_cancels.insert(&cancel);
+}
+
+std::string Service::Generation::to_model(const std::string& text) {
+    // the server's own Qwen-form text (a close of thinking, a forced call's opening) in the model's form
+    if (s.tok.blocks) return qwen_to_blocks(text, *s.tok.blocks, parser.in_block());
+    return s.tok.hy4 ? qwen_to_hy4(text, *s.tok.hy4) : text;
+}
+
+std::vector<Event> Service::Generation::cut(std::vector<Event> evs) {
+    // the answer's text cut at a stop string; nothing after it is sent
+    if (!stops) return evs;
+    std::vector<Event> out;
+    for (auto& ev : evs) {
+        if (stops->hit) break;
+        if (ev.kind == EventKind::kContent) {
+            const std::string text = stops->push(ev.text);
+            if (!text.empty()) out.push_back({EventKind::kContent, text, nullptr});
+            continue;
+        }
+        const std::string held = stops->flush();   // a stop string does not run across a tool call or thinking
+        if (!held.empty()) out.push_back({EventKind::kContent, held, nullptr});
+        out.push_back(std::move(ev));
     }
-    auto outer_finally = [&] {
-        std::lock_guard<std::mutex> lk(status_mu);
-        if (queued_counted) --status.queued;
-        terminal_requests.erase(request_id);
-        active_cancels.erase(&cancel);
-        if (!emb.empty()) std::remove(emb.c_str());
-        if (!emb_parts.empty()) vision->release(emb_parts);
-        emb_parts.clear();
-    };
-    std::unique_lock<std::timed_mutex> turn(fifo_, std::defer_lock);
+    return out;
+}
+
+void Service::Generation::outer_finally() {
+    std::lock_guard<std::mutex> lk(s.status_mu);
+    if (queued_counted) --s.status.queued;
+    s.terminal_requests.erase(request_id);
+    s.active_cancels.erase(&cancel);
+    if (!emb.empty()) std::remove(emb.c_str());
+    if (!emb_parts.empty()) s.vision->release(emb_parts);
+    emb_parts.clear();
+}
+
+bool Service::Generation::wait_turn() {
     try {
         if (!par) {
             // #1619: a request waiting for the single turn sends a keep-alive every kQueueBeatS; a client that left
@@ -717,7 +786,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 } else if (!sink(SinkKind::kPing, nullptr, nullptr)) {
                     leaving = true;
                     outer_finally();
-                    return;
+                    return false;
                 }
             }
         }
@@ -732,498 +801,487 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                   {"reasoning_tokens", 0},
                   {"reasoning_recoveries", 0}},
              nullptr);
-        return;
+        return false;
     } catch (const QueueWaitExpired&) {
         if (turn.owns_lock()) turn.unlock();
         outer_finally();
         throw;
     }
-    // ---- the turn is held (one at a time), or not needed (batch slots)
-    auto bookkeeping = [&] {
-        // #266: this request's status, history and totals while still holding the turn
-        std::lock_guard<std::mutex> lk(status_mu);
-        if (st.busy && !timed_out) {
-            const DoneFigures last = request_stats(segments);   // only this request's own DONEs count
-            const double started = st.req ? st.req->started : now_s();
-            const json hit_rate = hit_rate_of(last), pcie_share = pcie_share_of(last);
-            const int64_t seen = prompt_tokens_seen((int64_t) ids.size(), last);
-            RequestOutcome o;
-            o.id = request_id;
-            o.started = started;
-            o.duration_s = now_s() - started;
-            o.finish = finish;
-            o.prompt_tokens = seen;
-            o.output_tokens = n;
-            o.first_engine_token_s = first_engine_token_s;
-            o.prompt_total = ids.size();
-            o.reasoning_recoveries = recovery_count;
-            o.reasoning_repeat_coverage = repeat_coverage;
-            history.push_back(history_row(o, last));
-            while (history.size() > kHistoryKeep) history.pop_front();
-            totals.add(seen, n, last);
-            const std::optional<double> ft0 = st.req ? st.req->first_token : std::nullopt;
-            if (observe_latencies)
-                observe_latencies(ft0 ? std::optional<double>(*ft0 - started) : std::nullopt, n,
-                                  last.decode_ms.value_or(0.0) / 1000, now_s() - started);
-            if (!segments.empty()) {   // the engine's clock for THIS request
-                timings = request_timings(seen, n, last);
-                if (timings.is_object()) {
-                    last_timings = timings;
-                    last_timings["at"] = (int64_t) now_s();
-                } else {
-                    last_timings = nullptr;
-                }
-            }
-            last_request_at = now_s();
-            const double now = now_s();
-            const double el = now - started;
-            const double r = ft0 ? (double) n / std::max(kRateFloorS, now - *ft0) : 0.0;   // floored as the live rate
-                                                                                           // is
-            std::string hit_msg;
-            if (hit_rate.is_number()) {
-                char hb[96];
-                std::snprintf(hb, sizeof hb, ", expert cache %.1f%% hit", hit_rate.get<double>() * 100);
-                hit_msg = hb;
-                if (pcie_share.is_number() && pcie_share.get<double>() > 0) {
-                    std::snprintf(hb, sizeof hb, " (+%.1f%% of the routed experts over PCIe)",
-                                  pcie_share.get<double>() * 100);
-                    hit_msg += hb;
-                }
-            }
-            char buf[256];
-            std::snprintf(buf, sizeof buf, LAMINA_DONE_LINE " %lld tokens in %.0f s (%.1f tok/s) (%s, cancel=%s)",
-                          (long long) n, el, r, finish.c_str(), cancel.is_set() ? "True" : "False");
-            say(std::string(buf) + hit_msg);
-            if (finish == "length" &&
-                (parser.state() == ParseState::kReasoning || parser.state() == ParseState::kRcall))
-                log_line(
-                    "the reply reached max tokens while still thinking, so it has no answer: a thinking budget "
-                    "(reasoning_budget_tokens, in the request or in the config for every request) leaves room to answer");
-            if (std::getenv("LAMINA_DEBUG") != nullptr && !raw_ids.empty())
-                log_line("raw: " + py_repr_value(json(tok.decode(raw_ids))));
-        }
-        st.busy = false;
-        st.answer.reset();   // #212: the answer's end is not kept once it is done
-        if (par) {
-            live_reqs_.erase(&st);
-            status.cur = live_reqs_.empty() ? st : *live_reqs_.rbegin()->second.first;   // (st: as it ended)
-        }
-    };
-    try {
-        {
-            std::lock_guard<std::mutex> lk(status_mu);
-            if (tr != nullptr) {
-                (*tr)["queue_s"] = py_round(jget(*tr, "queue_s").get<double>() + mono_s() - waiting, 3);
-                (*tr)["state"] = "generating";
-            }
-            if (!par) {
-                --status.queued;
-                queued_counted = false;
-                terminal_requests[request_id]["state"] = "admitted";
-                terminal_requests[request_id]["admitted_at"] = now_s();
-            }
-        }
-        // issue #27: it died in an earlier request (or was unloaded): start it again instead of failing
-        if (!par) {
-            ensure_loaded();
-        } else if (!(loaded() && !(vision != nullptr && !vision->alive()))) {
-            std::lock_guard<std::timed_mutex> load_turn(fifo_);
-            ensure_loaded();
-        }
-        {
-            std::lock_guard<std::mutex> lk(status_mu);
-            if (par) {
-                --status.queued;
-                queued_counted = false;
-                terminal_requests[request_id]["state"] = "waiting";
-                terminal_requests[request_id]["admitted_at"] = now_s();
-            }
-            st.busy = true;
-            RequestStatus& started_req = st.req.emplace();
-            started_req.phase = "reading the prompt";
-            started_req.prompt_tokens = (int64_t) ids.size();
-            started_req.generated = 0;
-            started_req.started = now_s();
-            started_req.max_tokens = max_new;
-            started_req.thinking_budget = budget;
-            st.answer.emplace();
-            if (par) {
-                live_reqs_[&st] = {&st, &rt};
-                status.cur = st;
-            }
-            last_request_at = now_s();
-            rt.clear();   // the previous request's samples must not leak into this one
-        }
-        double last_print = now_s();
-        std::vector<int32_t> prompt = ids;
-        int64_t thought = 0;   // the reasoning tokens so far (the budget's count)
-        std::optional<Held> held_before = par || !emb.empty() ? std::nullopt : engine->held;
-        for (const Event& ev : opening)
-            if (!sink(SinkKind::kEvent, nullptr, &ev)) {
-                leaving = true;
-                break;
-            }
-        while (!leaving) {
-            const uint64_t dones_before = engine->done_count();
-            const size_t segments_before = segments.size();
-            std::optional<std::vector<int32_t>> recover_prompt;
-            std::optional<int32_t> named_marker;
-            std::vector<int32_t> seg;
-            bool wrap = false, nonfinite = false, opens = false;
-            double last_out = mono_s();
-            auto on_token = [&](int32_t t) -> bool {
-                ++n;
-                if (!first_engine_token_s) {
-                    first_engine_token_s = py_round(mono_s() - waiting, 3);
-                    std::lock_guard<std::mutex> lk(status_mu);
-                    const auto it = terminal_requests.find(request_id);
-                    if (it != terminal_requests.end()) it->second["first_engine_token_s"] = *first_engine_token_s;
-                }
-                if (tr != nullptr && !first_token_noted) {   // (the client watch writes the record meanwhile)
-                    first_token_noted = true;
-                    std::lock_guard<std::mutex> lk(status_mu);
-                    if (jget(*tr, "first_token_s").is_null())
-                        (*tr)["first_token_s"] = py_round(mono_s() - (*tr)["_clock"].get<double>(), 3);
-                }
-                if (stop_ids.count(t)) {
-                    if (force && parser.state() == ParseState::kReasoning && parser.buf() == kThinkEnd) {
-                        opens = true;   // #537: the held </think> was the end: the call opens there
-                        return false;
-                    }
-                    if (literal_markers && marker_names < kMarkerNames && parser.buf() != kThinkEnd &&
-                        names_stop_marker(tok.hy4 ? TagTranslator(*tok.hy4).text(tok.decode(raw_ids))
-                                                  : tok.decode(raw_ids),
-                                          parser.state(), tok.blocks ? &*tok.blocks : nullptr)) {
-                        --n;   // its text comes in plain tokens
-                        named_marker = t;
-                        return false;
-                    }
-                    finish = "stop";
-                    raw_ids.push_back(t);
-                    return false;
-                }
-                raw_ids.push_back(t);
-                seg.push_back(t);
-                thinking_n += parser.state() == ParseState::kReasoning || parser.state() == ParseState::kRcall;
-                run_len = t == run_tok ? run_len + 1 : 1;
-                run_tok = t;
-                if (repeat_stop_tokens && run_len >= repeat_stop_tokens) {
-                    repeated = true;   // #606: a degenerate output, not an answer: end it here
-                    return false;
-                }
-                const std::string piece = detok.push(t);
-                tail = (tail + piece);
-                if (tail.size() > 2) tail = tail.substr(tail.size() - 2);
-                std::vector<Event> evs = cut(parser.feed(piece));
-                note(n, evs, st, rt);
-                last_print = progress_line(last_print, st);
-                for (const Event& ev : evs) {
-                    if (!reasoning_loop_recovery.empty() && ev.kind == EventKind::kReasoning) reasoning_text += ev.text;
-                    if (ev.kind == EventKind::kContent || ev.kind == EventKind::kToolStart ||
-                        ev.kind == EventKind::kToolCall)
-                        answered = true;
-                    if (!sink(SinkKind::kEvent, nullptr, &ev)) {
-                        leaving = true;
-                        return false;
-                    }
-                }
-                if (!evs.empty()) {
-                    last_out = mono_s();
-                } else if (mono_s() - last_out >= kKeepaliveS) {
-                    last_out = mono_s();
-                    if (!sink(SinkKind::kPing, nullptr, nullptr)) {
-                        leaving = true;
-                        return false;
-                    }
-                }
-                if (stops && stops->hit) {
-                    finish = "stop";   // the engine is stopped, as for a stop token
-                    return false;
-                }
-                if (!reasoning_loop_recovery.empty() && !recovery_count && parser.state() == ParseState::kReasoning &&
-                    n >= next_loop_check && parser.buf().empty() && !parser.has_pending() && !detok.pending()) {
-                    next_loop_check = n + kLoopCheckEvery;
-                    repeat_coverage = reasoning_repeat_coverage(reasoning_text);
-                    if (repeat_coverage >= kLoopCoverage) {
-                        if (reasoning_loop_recovery == "stop") {
-                            looped = true;   // #728: end the reply here, as for a repeated token
-                            return false;
-                        }
-                        if (emb.empty()) {   // "recover": not for a request with pictures
-                            recover_prompt = focused_recovery_prompt(tok, ids, raw_ids);
-                            if (recover_prompt) return false;
-                        }
-                    }
-                }
-                if (budget && parser.state() == ParseState::kReasoning) {
-                    ++thought;
-                    // at a clean point: no tag held back, no character split across tokens
-                    if (thought >= *budget && parser.buf().empty() && !detok.pending()) {
-                        wrap = true;
-                        return false;
-                    }
-                }
-                if (force) {
-                    if (std::any_of(evs.begin(), evs.end(), [](const Event& e) {
-                            return e.kind == EventKind::kToolStart || e.kind == EventKind::kToolCall;
-                        })) {
-                        force.reset();   // the model is writing a call of its own
-                    } else if (parser.state() == ParseState::kContent && parser.buf().empty() && !detok.pending()) {
-                        opens = true;
-                        return false;
-                    }
-                }
-                return true;
-            };
-            auto on_beat = [&]() -> bool {
-                last_print = progress_line(last_print, st);
-                last_out = mono_s();
-                if (!sink(SinkKind::kPing, nullptr, nullptr)) {
-                    leaving = true;
-                    return false;
-                }
-                return true;
-            };
-            auto after_pass = [&] {
-                if (engine->done_count() != dones_before) segments.push_back(engine->last_figures());
-                if (held_before && !segments.empty()) {
-                    const auto note = held_departure(tok, *held_before, prompt, segments[0].reused.value_or(0));
-                    held_before.reset();
-                    if (note) say(*note);
-                }
-            };
-            // tokens the engine did not draw this pass join the reply, and the next pass's prompt, as if it had
-            auto join_tokens = [&](const std::vector<int32_t>& tokens) {
-                for (const int32_t t : tokens) {
-                    ++n;
-                    raw_ids.push_back(t);
-                    seg.push_back(t);
-                    thinking_n += parser.state() == ParseState::kReasoning || parser.state() == ParseState::kRcall;
-                    const std::string piece = detok.push(t);
-                    tail = tail + piece;
-                    if (tail.size() > 2) tail = tail.substr(tail.size() - 2);
-                    std::vector<Event> evs = cut(parser.feed(piece));
-                    note(n, evs, st, rt);
-                    for (const Event& ev : evs) {
-                        if (!reasoning_loop_recovery.empty() && ev.kind == EventKind::kReasoning)
-                            reasoning_text += ev.text;
-                        if (ev.kind == EventKind::kContent || ev.kind == EventKind::kToolStart ||
-                            ev.kind == EventKind::kToolCall)
-                            answered = true;
-                        if (!sink(SinkKind::kEvent, nullptr, &ev)) leaving = true;
-                    }
-                }
-            };
-            try {
-                engine->generate(prompt, max_new - n, sampling, cancel, emb, on_token, on_beat);
-            } catch (const EngineNonFinite&) {
-                nonfinite = true;
-            } catch (const QueueWaitExpired&) {   // the engine's queue (batch slots) kept the deadline: nothing ran
-                finish = "error";
-                timed_out = true;   // not a request of the history and totals
-                throw;
-            } catch (const EngineSilent& e) {   // #481: the STOP was never acknowledged: the engine was given up
-                finish = "error";
-                say_died(e);
-                after_pass();
-                if (!leaving && !cancel.is_set()) throw;
-            } catch (const EngineDied& e) {
-                finish = "error";
-                say_died(e);
-                after_pass();
-                throw;
-            } catch (const EngineError& e) {   // the engine's ERR line
-                finish = "error";
-                log_line(std::string("the engine reported an error: ") + e.what());
-                after_pass();
-                throw;
-            }
-            after_pass();
-            if (leaving) break;
-            if (nonfinite && !cancel.is_set()) {
-                // #879: the engine emitted none of the poisoned window's tokens and reads its next prompt from token 0
-                if (n == 0 && !nf_retried) {
-                    nf_retried = true;
-                    segments.resize(segments_before);   // the retry's DONE, not this one's, says what was reused
-                    log_line("the engine's logits became non-finite before the first token (#879); it dropped its "
-                             "cached state: sending the request again once");
-                    continue;
-                }
-                if (n == 0) {
-                    finish = "error";
-                    log_line("the engine's logits became non-finite again on the retry (#879): the request ends "
-                             "with an error");
-                    throw EngineNonFinite(
-                        "the model's output became non-finite (NaN) twice in a row (#879); the engine "
-                        "has dropped its cached state - send the request again");
-                }
-                log_line(
-                    "the engine's logits became non-finite after " + std::to_string(n) +
-                    " tokens (#879): the "
-                    "reply ends here as \"length\"; the engine dropped its cached state, so the next request reads its "
-                    "prompt from the start");
-                finish = "length";
-                break;
-            }
-            if (recover_prompt && !cancel.is_set() && n < max_new) {
-                ++recovery_count;
-                // only the two settings that keep the same words coming are raised: temperature to at least 1.0,
-                // presence penalty to at least 1.5
-                const double t0 =
-                    jget(sampling, "temperature").is_number() ? sampling["temperature"].get<double>() : 0.0;
-                const double p0 =
-                    jget(sampling, "presence_penalty").is_number() ? sampling["presence_penalty"].get<double>() : 0.0;
-                if (std::max(1.0, t0) != t0 || std::max(1.5, p0) != p0) {
-                    sampling["temperature"] = std::max(1.0, t0);
-                    sampling["presence_penalty"] = std::max(1.5, p0);
-                }
-                prompt = *recover_prompt;
-                {
-                    std::lock_guard<std::mutex> lk(status_mu);
-                    if (st.req) st.req->reasoning_recoveries = recovery_count;
-                    if (tr != nullptr) {
-                        (*tr)["reasoning_recoveries"] = recovery_count;
-                        (*tr)["reasoning_repeat_coverage"] = py_round(repeat_coverage, 3);
-                    }
-                }
-                char buf[200];
-                std::snprintf(buf, sizeof buf,
-                              "[lamina] repeated reasoning detected at %lld tokens (coverage=%.3f); "
-                              "resuming the same output with the low-effort instruction (reasoning_loop_recovery)",
-                              (long long) n, repeat_coverage);
-                say(buf);
-                continue;
-            }
-            if (named_marker && !cancel.is_set()) {
-                // the marker's text in plain tokens, as a message's text
-                // reads it; the engine continues from what it holds
-                const std::vector<int32_t> extra = tok.encode(tok.decode({*named_marker}), false);
-                if (max_new - n - (int64_t) extra.size() < 1) break;   // no room left: "length"
-                ++marker_names;
-                log_line("the reply named " + tok.decode({*named_marker}) +
-                         " in its text: continuing past it (literal_markers)");
-                join_tokens(extra);
-                if (stops && stops->hit) {
-                    finish = "stop";
-                    break;
-                }
-                prompt.insert(prompt.end(), seg.begin(), seg.end());
-                continue;
-            }
-            if (reasoning_close_retry && thinking && finish == "stop" && !close_retried && !answered && !wrap &&
-                !opens && parser.state() == ParseState::kReasoning && parser.buf() != kThinkEnd &&
-                !(stops && stops->hit) && !cancel.is_set()) {
-                // #1053: the model wrote its reasoning and stopped before
-                // </think>: close the thinking once and let it answer
-                close_retried = true;
-                const std::vector<int32_t> extra = tok.encode(to_model(kReasoningClose), true);
-                if (max_new - n - (int64_t) extra.size() >= 1) {
-                    log_line("the reply ended inside its thinking with no answer: closing the thinking once and "
-                             "continuing (reasoning_close_retry)");
-                    for (const int32_t t : extra) {
-                        ++n;
-                        raw_ids.push_back(t);
-                        thinking_n += parser.state() == ParseState::kReasoning || parser.state() == ParseState::kRcall;
-                        std::vector<Event> evs = cut(parser.feed(detok.push(t)));
-                        note(n, evs, st, rt);
-                        for (const Event& ev : evs)
-                            if (!sink(SinkKind::kEvent, nullptr, &ev)) leaving = true;
-                    }
-                    prompt.insert(prompt.end(), seg.begin(), seg.end());
-                    prompt.insert(prompt.end(), extra.begin(), extra.end());
-                    finish = "length";
-                    continue;
-                }
-            }
-            if (!(wrap || opens) || cancel.is_set()) break;
-            // #123: the thinking reached its budget: close it the way the model would (a short wrap-up and </think>)
-            // and let it answer; the next pass's prompt is this one plus what was generated plus the wrap-up, so the
-            // engine continues from the prefix it already holds. A forced call opens the same way.
-            const std::vector<int32_t> spill = wrap ? engine->drained_tokens() : std::vector<int32_t>{};
-            const std::string spill_text = spill.empty() ? "" : tok.decode(spill);
-            if (!spill.empty() &&
-                std::none_of(spill.begin(), spill.end(), [&](int32_t t) { return stop_ids.count(t) > 0; }) &&
-                spill_text.find('<') == std::string::npos && spill_text.find("\xEF\xBF\xBD") == std::string::npos &&
-                max_new - n - (int64_t) spill.size() > 1) {
-                // the engine generated these past the budget's stop before the STOP reached it, and its session holds
-                // them: they join the thinking, so the wrap-up continuation extends the engine's state
-                join_tokens(spill);
-            }
-            std::string text;
-            if (wrap) {
-                budget.reset();
-                {
-                    std::lock_guard<std::mutex> lk(status_mu);
-                    if (st.req) st.req->thinking_budget.reset();
-                }
-                text = std::string(kReasoningWrapUp) + force.value_or("");
+    return true;
+}
+
+void Service::Generation::bookkeeping() {
+    // #266: this request's status, history and totals while still holding the turn
+    std::lock_guard<std::mutex> lk(s.status_mu);
+    if (st.busy && !timed_out) {
+        const DoneFigures last = request_stats(segments);   // only this request's own DONEs count
+        const double started = st.req ? st.req->started : now_s();
+        const json hit_rate = hit_rate_of(last), pcie_share = pcie_share_of(last);
+        const int64_t seen = prompt_tokens_seen((int64_t) ids.size(), last);
+        RequestOutcome o;
+        o.id = request_id;
+        o.started = started;
+        o.duration_s = now_s() - started;
+        o.finish = finish;
+        o.prompt_tokens = seen;
+        o.output_tokens = n;
+        o.first_engine_token_s = first_engine_token_s;
+        o.prompt_total = ids.size();
+        o.reasoning_recoveries = recovery_count;
+        o.reasoning_repeat_coverage = repeat_coverage;
+        s.history.push_back(history_row(o, last));
+        while (s.history.size() > kHistoryKeep) s.history.pop_front();
+        s.totals.add(seen, n, last);
+        const std::optional<double> ft0 = st.req ? st.req->first_token : std::nullopt;
+        if (s.observe_latencies)
+            s.observe_latencies(ft0 ? std::optional<double>(*ft0 - started) : std::nullopt, n,
+                                last.decode_ms.value_or(0.0) / 1000, now_s() - started);
+        if (!segments.empty()) {   // the engine's clock for THIS request
+            timings = request_timings(seen, n, last);
+            if (timings.is_object()) {
+                s.last_timings = timings;
+                s.last_timings["at"] = (int64_t) now_s();
             } else {
-                size_t nl = 0;
-                for (auto it = tail.rbegin(); it != tail.rend() && *it == '\n'; ++it) ++nl;
-                text = std::string(2 - std::min<size_t>(2, nl), '\n') + force.value_or("");
+                s.last_timings = nullptr;
             }
-            force.reset();
-            const std::vector<int32_t> extra = tok.encode(to_model(text), true);
-            if (max_new - n - (int64_t) extra.size() < 1) break;   // no room left to answer: "length"
-            if (wrap)
-                log_line("thinking budget reached (" + std::to_string(thought) + " tokens): wrapping up the thinking");
-            for (const int32_t t : extra) {
-                ++n;
-                raw_ids.push_back(t);
-                thinking_n += parser.state() == ParseState::kReasoning || parser.state() == ParseState::kRcall;
-                std::vector<Event> evs = cut(parser.feed(detok.push(t)));
-                note(n, evs, st, rt);
-                for (const Event& ev : evs)
-                    if (!sink(SinkKind::kEvent, nullptr, &ev)) leaving = true;
-            }
-            if (stops && stops->hit) {
-                finish = "stop";
-                break;
-            }
-            prompt.insert(prompt.end(), seg.begin(), seg.end());
-            prompt.insert(prompt.end(), extra.begin(), extra.end());
         }
-        // the engine holds this prompt and every token it sent: the next turn's prompt takes those ids up to where its
-        // text differs (PromptEncoder.remember_reply)
-        if (!par && emb.empty() && engine->held && engine->held->ids.size() >= ids.size() &&
-            std::equal(ids.begin(), ids.end(), engine->held->ids.begin()))
-            prompts->remember_reply(
-                ids, std::vector<int32_t>(engine->held->ids.begin() + (ptrdiff_t) ids.size(), engine->held->ids.end()));
-        if (leaving) {
-            finish = "disconnect";   // the client disconnected mid-stream
-        } else if (cancel.is_set()) {
-            finish = "cancel";
-        } else if (looped) {
-            char buf[256];
-            std::snprintf(buf, sizeof buf,
-                          "[lamina] the thinking repeated the same passages (coverage=%.3f) at %lld tokens: "
-                          "ended as \"length\" (reasoning_loop_recovery: \"stop\" in the config; remove it to turn "
-                          "this off)",
-                          repeat_coverage, (long long) n);
-            say(buf);
-        } else if (repeated) {
-            log_line("the reply repeated one token (" + py_repr_value(json(tok.decode({run_tok}))) + ") " +
-                     std::to_string(run_len) +
-                     " times in a row: ended as \"length\" (repeat_stop_tokens in the config; 0 turns this off). If a "
-                     "new request with a short prompt does the same, restart the server and report it (#606)");
+        s.last_request_at = now_s();
+        const double now = now_s();
+        const double el = now - started;
+        const double r = ft0 ? (double) n / std::max(kRateFloorS, now - *ft0) : 0.0;   // floored as the live rate is
+        std::string hit_msg;
+        if (hit_rate.is_number()) {
+            char hb[96];
+            std::snprintf(hb, sizeof hb, ", expert cache %.1f%% hit", hit_rate.get<double>() * 100);
+            hit_msg = hb;
+            if (pcie_share.is_number() && pcie_share.get<double>() > 0) {
+                std::snprintf(hb, sizeof hb, " (+%.1f%% of the routed experts over PCIe)",
+                              pcie_share.get<double>() * 100);
+                hit_msg += hb;
+            }
         }
-    } catch (...) {
-        if (finish == "length") finish = "error";
-        bookkeeping();
-        if (turn.owns_lock()) turn.unlock();
-        outer_finally();
+        char buf[256];
+        std::snprintf(buf, sizeof buf, LAMINA_DONE_LINE " %lld tokens in %.0f s (%.1f tok/s) (%s, cancel=%s)",
+                      (long long) n, el, r, finish.c_str(), cancel.is_set() ? "True" : "False");
+        say(std::string(buf) + hit_msg);
+        if (finish == "length" && (parser.state() == ParseState::kReasoning || parser.state() == ParseState::kRcall))
+            log_line(
+                "the reply reached max tokens while still thinking, so it has no answer: a thinking budget "
+                "(reasoning_budget_tokens, in the request or in the config for every request) leaves room to answer");
+        if (std::getenv("LAMINA_DEBUG") != nullptr && !raw_ids.empty())
+            log_line("raw: " + py_repr_value(json(s.tok.decode(raw_ids))));
+    }
+    st.busy = false;
+    st.answer.reset();   // #212: the answer's end is not kept once it is done
+    if (par) {
+        s.live_reqs_.erase(&st);
+        s.status.cur = s.live_reqs_.empty() ? st : *s.live_reqs_.rbegin()->second.first;   // (st: as it ended)
+    }
+}
+
+void Service::Generation::start() {
+    {
+        std::lock_guard<std::mutex> lk(s.status_mu);
+        if (tr != nullptr) {
+            (*tr)["queue_s"] = py_round(jget(*tr, "queue_s").get<double>() + mono_s() - waiting, 3);
+            (*tr)["state"] = "generating";
+        }
+        if (!par) {
+            --s.status.queued;
+            queued_counted = false;
+            s.terminal_requests[request_id]["state"] = "admitted";
+            s.terminal_requests[request_id]["admitted_at"] = now_s();
+        }
+    }
+    // issue #27: it died in an earlier request (or was unloaded): start it again instead of failing
+    if (!par) {
+        s.ensure_loaded();
+    } else if (!(s.loaded() && !(s.vision != nullptr && !s.vision->alive()))) {
+        std::lock_guard<std::timed_mutex> load_turn(s.fifo_);
+        s.ensure_loaded();
+    }
+    {
+        std::lock_guard<std::mutex> lk(s.status_mu);
+        if (par) {
+            --s.status.queued;
+            queued_counted = false;
+            s.terminal_requests[request_id]["state"] = "waiting";
+            s.terminal_requests[request_id]["admitted_at"] = now_s();
+        }
+        st.busy = true;
+        RequestStatus& started_req = st.req.emplace();
+        started_req.phase = "reading the prompt";
+        started_req.prompt_tokens = (int64_t) ids.size();
+        started_req.generated = 0;
+        started_req.started = now_s();
+        started_req.max_tokens = max_new;
+        started_req.thinking_budget = budget;
+        st.answer.emplace();
+        if (par) {
+            s.live_reqs_[&st] = {&st, &rt};
+            s.status.cur = st;
+        }
+        s.last_request_at = now_s();
+        rt.clear();   // the previous request's samples must not leak into this one
+    }
+    last_print = now_s();
+    prompt = ids;
+    held_before = par || !emb.empty() ? std::nullopt : s.engine->held;
+}
+
+bool Service::Generation::on_token(int32_t t) {
+    ++n;
+    if (!first_engine_token_s) {
+        first_engine_token_s = py_round(mono_s() - waiting, 3);
+        std::lock_guard<std::mutex> lk(s.status_mu);
+        const auto it = s.terminal_requests.find(request_id);
+        if (it != s.terminal_requests.end()) it->second["first_engine_token_s"] = *first_engine_token_s;
+    }
+    if (tr != nullptr && !first_token_noted) {   // (the client watch writes the record meanwhile)
+        first_token_noted = true;
+        std::lock_guard<std::mutex> lk(s.status_mu);
+        if (jget(*tr, "first_token_s").is_null())
+            (*tr)["first_token_s"] = py_round(mono_s() - (*tr)["_clock"].get<double>(), 3);
+    }
+    if (s.stop_ids.count(t)) {
+        if (force && parser.state() == ParseState::kReasoning && parser.buf() == kThinkEnd) {
+            opens = true;   // #537: the held </think> was the end: the call opens there
+            return false;
+        }
+        if (s.literal_markers && marker_names < kMarkerNames && parser.buf() != kThinkEnd &&
+            names_stop_marker(s.tok.hy4 ? TagTranslator(*s.tok.hy4).text(s.tok.decode(raw_ids)) : s.tok.decode(raw_ids),
+                              parser.state(), s.tok.blocks ? &*s.tok.blocks : nullptr)) {
+            --n;   // its text comes in plain tokens
+            named_marker = t;
+            return false;
+        }
+        finish = "stop";
+        raw_ids.push_back(t);
+        return false;
+    }
+    raw_ids.push_back(t);
+    seg.push_back(t);
+    thinking_n += parser.state() == ParseState::kReasoning || parser.state() == ParseState::kRcall;
+    run_len = t == run_tok ? run_len + 1 : 1;
+    run_tok = t;
+    if (s.repeat_stop_tokens && run_len >= s.repeat_stop_tokens) {
+        repeated = true;   // #606: a degenerate output, not an answer: end it here
+        return false;
+    }
+    const std::string piece = detok.push(t);
+    tail = (tail + piece);
+    if (tail.size() > 2) tail = tail.substr(tail.size() - 2);
+    std::vector<Event> evs = cut(parser.feed(piece));
+    s.note(n, evs, st, rt);
+    last_print = s.progress_line(last_print, st);
+    for (const Event& ev : evs) {
+        if (!s.reasoning_loop_recovery.empty() && ev.kind == EventKind::kReasoning) reasoning_text += ev.text;
+        if (ev.kind == EventKind::kContent || ev.kind == EventKind::kToolStart || ev.kind == EventKind::kToolCall)
+            answered = true;
+        if (!sink(SinkKind::kEvent, nullptr, &ev)) {
+            leaving = true;
+            return false;
+        }
+    }
+    if (!evs.empty()) {
+        last_out = mono_s();
+    } else if (mono_s() - last_out >= kKeepaliveS) {
+        last_out = mono_s();
+        if (!sink(SinkKind::kPing, nullptr, nullptr)) {
+            leaving = true;
+            return false;
+        }
+    }
+    if (stops && stops->hit) {
+        finish = "stop";   // the engine is stopped, as for a stop token
+        return false;
+    }
+    if (!s.reasoning_loop_recovery.empty() && !recovery_count && parser.state() == ParseState::kReasoning &&
+        n >= next_loop_check && parser.buf().empty() && !parser.has_pending() && !detok.pending()) {
+        next_loop_check = n + kLoopCheckEvery;
+        repeat_coverage = reasoning_repeat_coverage(reasoning_text);
+        if (repeat_coverage >= kLoopCoverage) {
+            if (s.reasoning_loop_recovery == "stop") {
+                looped = true;   // #728: end the reply here, as for a repeated token
+                return false;
+            }
+            if (emb.empty()) {   // "recover": not for a request with pictures
+                recover_prompt = focused_recovery_prompt(s.tok, ids, raw_ids);
+                if (recover_prompt) return false;
+            }
+        }
+    }
+    if (budget && parser.state() == ParseState::kReasoning) {
+        ++thought;
+        // at a clean point: no tag held back, no character split across tokens
+        if (thought >= *budget && parser.buf().empty() && !detok.pending()) {
+            wrap = true;
+            return false;
+        }
+    }
+    if (force) {
+        if (std::any_of(evs.begin(), evs.end(), [](const Event& e) {
+                return e.kind == EventKind::kToolStart || e.kind == EventKind::kToolCall;
+            })) {
+            force.reset();   // the model is writing a call of its own
+        } else if (parser.state() == ParseState::kContent && parser.buf().empty() && !detok.pending()) {
+            opens = true;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Service::Generation::on_beat() {
+    last_print = s.progress_line(last_print, st);
+    last_out = mono_s();
+    if (!sink(SinkKind::kPing, nullptr, nullptr)) {
+        leaving = true;
+        return false;
+    }
+    return true;
+}
+
+void Service::Generation::after_pass() {
+    if (s.engine->done_count() != dones_before) segments.push_back(s.engine->last_figures());
+    if (held_before && !segments.empty()) {
+        const auto departed = held_departure(s.tok, *held_before, prompt, segments[0].reused.value_or(0));
+        held_before.reset();
+        if (departed) say(*departed);
+    }
+}
+
+void Service::Generation::feed(const std::vector<int32_t>& tokens, bool own) {
+    // tokens the engine did not draw this pass join the reply: `own` the model's (a marker's text in plain tokens, a
+    // budget's spill: the next pass's prompt takes them), else the server's (a close of thinking, a wrap-up, a call's
+    // opening: the prompt takes them apart)
+    for (const int32_t t : tokens) {
+        ++n;
+        raw_ids.push_back(t);
+        if (own) seg.push_back(t);
+        thinking_n += parser.state() == ParseState::kReasoning || parser.state() == ParseState::kRcall;
+        const std::string piece = detok.push(t);
+        if (own) {
+            tail = tail + piece;
+            if (tail.size() > 2) tail = tail.substr(tail.size() - 2);
+        }
+        std::vector<Event> evs = cut(parser.feed(piece));
+        s.note(n, evs, st, rt);
+        for (const Event& ev : evs) {
+            if (own) {
+                if (!s.reasoning_loop_recovery.empty() && ev.kind == EventKind::kReasoning) reasoning_text += ev.text;
+                if (ev.kind == EventKind::kContent || ev.kind == EventKind::kToolStart ||
+                    ev.kind == EventKind::kToolCall)
+                    answered = true;
+            }
+            if (!sink(SinkKind::kEvent, nullptr, &ev)) leaving = true;
+        }
+    }
+}
+
+void Service::Generation::pass() {
+    dones_before = s.engine->done_count();
+    segments_before = segments.size();
+    recover_prompt.reset();
+    named_marker.reset();
+    seg.clear();
+    wrap = nonfinite = opens = false;
+    last_out = mono_s();
+    try {
+        s.engine->generate(
+            prompt, max_new - n, sampling, cancel, emb, [this](int32_t t) { return on_token(t); },
+            [this] { return on_beat(); });
+    } catch (const EngineNonFinite&) {
+        nonfinite = true;
+    } catch (const QueueWaitExpired&) {   // the engine's queue (batch slots) kept the deadline: nothing ran
+        finish = "error";
+        timed_out = true;   // not a request of the history and totals
+        throw;
+    } catch (const EngineSilent& e) {   // #481: the STOP was never acknowledged: the engine was given up
+        finish = "error";
+        s.say_died(e);
+        after_pass();
+        if (!leaving && !cancel.is_set()) throw;
+    } catch (const EngineDied& e) {
+        finish = "error";
+        s.say_died(e);
+        after_pass();
+        throw;
+    } catch (const EngineError& e) {   // the engine's ERR line
+        finish = "error";
+        log_line(std::string("the engine reported an error: ") + e.what());
+        after_pass();
         throw;
     }
-    bookkeeping();
-    if (turn.owns_lock()) turn.unlock();
-    outer_finally();
-    if (leaving) return;   // nothing more is sent to a client that left
+    after_pass();
+}
+
+Service::Generation::Next Service::Generation::after_nonfinite() {
+    if (!nonfinite || cancel.is_set()) return Next::kOn;
+    // #879: the engine emitted none of the poisoned window's tokens and reads its next prompt from token 0
+    if (n == 0 && !nf_retried) {
+        nf_retried = true;
+        segments.resize(segments_before);   // the retry's DONE, not this one's, says what was reused
+        log_line("the engine's logits became non-finite before the first token (#879); it dropped its "
+                 "cached state: sending the request again once");
+        return Next::kContinue;
+    }
+    if (n == 0) {
+        finish = "error";
+        log_line("the engine's logits became non-finite again on the retry (#879): the request ends "
+                 "with an error");
+        throw EngineNonFinite("the model's output became non-finite (NaN) twice in a row (#879); the engine "
+                              "has dropped its cached state - send the request again");
+    }
+    log_line("the engine's logits became non-finite after " + std::to_string(n) +
+             " tokens (#879): the "
+             "reply ends here as \"length\"; the engine dropped its cached state, so the next request reads its "
+             "prompt from the start");
+    finish = "length";
+    return Next::kBreak;
+}
+
+Service::Generation::Next Service::Generation::after_loop() {
+    if (!recover_prompt || cancel.is_set() || n >= max_new) return Next::kOn;
+    ++recovery_count;
+    // only the two settings that keep the same words coming are raised: temperature to at least 1.0,
+    // presence penalty to at least 1.5
+    const double t0 = jget(sampling, "temperature").is_number() ? sampling["temperature"].get<double>() : 0.0;
+    const double p0 = jget(sampling, "presence_penalty").is_number() ? sampling["presence_penalty"].get<double>() : 0.0;
+    if (std::max(1.0, t0) != t0 || std::max(1.5, p0) != p0) {
+        sampling["temperature"] = std::max(1.0, t0);
+        sampling["presence_penalty"] = std::max(1.5, p0);
+    }
+    prompt = *recover_prompt;
+    {
+        std::lock_guard<std::mutex> lk(s.status_mu);
+        if (st.req) st.req->reasoning_recoveries = recovery_count;
+        if (tr != nullptr) {
+            (*tr)["reasoning_recoveries"] = recovery_count;
+            (*tr)["reasoning_repeat_coverage"] = py_round(repeat_coverage, 3);
+        }
+    }
+    char buf[200];
+    std::snprintf(buf, sizeof buf,
+                  "[lamina] repeated reasoning detected at %lld tokens (coverage=%.3f); "
+                  "resuming the same output with the low-effort instruction (reasoning_loop_recovery)",
+                  (long long) n, repeat_coverage);
+    say(buf);
+    return Next::kContinue;
+}
+
+Service::Generation::Next Service::Generation::after_marker() {
+    if (!named_marker || cancel.is_set()) return Next::kOn;
+    // the marker's text in plain tokens, as a message's text
+    // reads it; the engine continues from what it holds
+    const std::vector<int32_t> extra = s.tok.encode(s.tok.decode({*named_marker}), false);
+    if (max_new - n - (int64_t) extra.size() < 1) return Next::kBreak;   // no room left: "length"
+    ++marker_names;
+    log_line("the reply named " + s.tok.decode({*named_marker}) + " in its text: continuing past it (literal_markers)");
+    feed(extra, true);
+    if (stops && stops->hit) {
+        finish = "stop";
+        return Next::kBreak;
+    }
+    prompt.insert(prompt.end(), seg.begin(), seg.end());
+    return Next::kContinue;
+}
+
+Service::Generation::Next Service::Generation::after_close() {
+    if (!(s.reasoning_close_retry && thinking && finish == "stop" && !close_retried && !answered && !wrap && !opens &&
+          parser.state() == ParseState::kReasoning && parser.buf() != kThinkEnd && !(stops && stops->hit) &&
+          !cancel.is_set()))
+        return Next::kOn;
+    // #1053: the model wrote its reasoning and stopped before
+    // </think>: close the thinking once and let it answer
+    close_retried = true;
+    const std::vector<int32_t> extra = s.tok.encode(to_model(kReasoningClose), true);
+    if (max_new - n - (int64_t) extra.size() < 1) return Next::kOn;
+    log_line("the reply ended inside its thinking with no answer: closing the thinking once and "
+             "continuing (reasoning_close_retry)");
+    feed(extra, false);
+    prompt.insert(prompt.end(), seg.begin(), seg.end());
+    prompt.insert(prompt.end(), extra.begin(), extra.end());
+    finish = "length";
+    return Next::kContinue;
+}
+
+Service::Generation::Next Service::Generation::after_wrap() {
+    if (!(wrap || opens) || cancel.is_set()) return Next::kBreak;
+    // #123: the thinking reached its budget: close it the way the model would (a short wrap-up and </think>)
+    // and let it answer; the next pass's prompt is this one plus what was generated plus the wrap-up, so the
+    // engine continues from the prefix it already holds. A forced call opens the same way.
+    const std::vector<int32_t> spill = wrap ? s.engine->drained_tokens() : std::vector<int32_t>{};
+    const std::string spill_text = spill.empty() ? "" : s.tok.decode(spill);
+    if (!spill.empty() &&
+        std::none_of(spill.begin(), spill.end(), [&](int32_t t) { return s.stop_ids.count(t) > 0; }) &&
+        spill_text.find('<') == std::string::npos && spill_text.find(kReplacementUtf8) == std::string::npos &&
+        max_new - n - (int64_t) spill.size() > 1) {
+        // the engine generated these past the budget's stop before the STOP reached it, and its session holds
+        // them: they join the thinking, so the wrap-up continuation extends the engine's state
+        feed(spill, true);
+    }
+    std::string text;
+    if (wrap) {
+        budget.reset();
+        {
+            std::lock_guard<std::mutex> lk(s.status_mu);
+            if (st.req) st.req->thinking_budget.reset();
+        }
+        text = std::string(kReasoningWrapUp) + force.value_or("");
+    } else {
+        size_t nl = 0;
+        for (auto it = tail.rbegin(); it != tail.rend() && *it == '\n'; ++it) ++nl;
+        text = std::string(2 - std::min<size_t>(2, nl), '\n') + force.value_or("");
+    }
+    force.reset();
+    const std::vector<int32_t> extra = s.tok.encode(to_model(text), true);
+    if (max_new - n - (int64_t) extra.size() < 1) return Next::kBreak;   // no room left to answer: "length"
+    if (wrap) log_line("thinking budget reached (" + std::to_string(thought) + " tokens): wrapping up the thinking");
+    feed(extra, false);
+    if (stops && stops->hit) {
+        finish = "stop";
+        return Next::kBreak;
+    }
+    prompt.insert(prompt.end(), seg.begin(), seg.end());
+    prompt.insert(prompt.end(), extra.begin(), extra.end());
+    return Next::kContinue;
+}
+
+void Service::Generation::end_note() {
+    // the engine holds this prompt and every token it sent: the next turn's prompt takes those ids up to where its
+    // text differs (PromptEncoder.remember_reply)
+    if (!par && emb.empty() && s.engine->held && s.engine->held->ids.size() >= ids.size() &&
+        std::equal(ids.begin(), ids.end(), s.engine->held->ids.begin()))
+        s.prompts->remember_reply(
+            ids, std::vector<int32_t>(s.engine->held->ids.begin() + (ptrdiff_t) ids.size(), s.engine->held->ids.end()));
+    if (leaving) {
+        finish = "disconnect";   // the client disconnected mid-stream
+    } else if (cancel.is_set()) {
+        finish = "cancel";
+    } else if (looped) {
+        char buf[256];
+        std::snprintf(buf, sizeof buf,
+                      "[lamina] the thinking repeated the same passages (coverage=%.3f) at %lld tokens: "
+                      "ended as \"length\" (reasoning_loop_recovery: \"stop\" in the config; remove it to turn "
+                      "this off)",
+                      repeat_coverage, (long long) n);
+        say(buf);
+    } else if (repeated) {
+        log_line("the reply repeated one token (" + py_repr_value(json(s.tok.decode({run_tok}))) + ") " +
+                 std::to_string(run_len) +
+                 " times in a row: ended as \"length\" (repeat_stop_tokens in the config; 0 turns this off). If a "
+                 "new request with a short prompt does the same, restart the server and report it (#606)");
+    }
+}
+
+void Service::Generation::reply_end() {
     for (const Event& ev : cut(parser.finish(finish)))
         if (!sink(SinkKind::kEvent, nullptr, &ev)) return;
     if (parser.rescued || parser.refused) {
         {
-            std::lock_guard<std::mutex> lk(status_mu);
-            totals.tool_calls_from_reasoning = totals.tool_calls_from_reasoning.value_or(0) + parser.rescued;
+            std::lock_guard<std::mutex> lk(s.status_mu);
+            s.totals.tool_calls_from_reasoning = s.totals.tool_calls_from_reasoning.value_or(0) + parser.rescued;
         }
         log_line("tool calls inside the thinking: " + std::to_string(parser.rescued) + " read as calls, " +
                  std::to_string(parser.refused) + " kept as reasoning (quoted, or the turn did not end on a stop)");
@@ -1237,6 +1295,46 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
     if (!segments.empty() && !segments.back().scores.is_null()) done["scores"] = segments.back().scores;
     if (stops && stops->hit) done["stop_sequence"] = *stops->hit;
     sink(SinkKind::kDone, done, nullptr);
+}
+
+void Service::Generation::run() {
+    if (!wait_turn()) return;
+    // ---- the turn is held (one at a time), or not needed (batch slots)
+    try {
+        start();
+        for (const Event& ev : opening)
+            if (!sink(SinkKind::kEvent, nullptr, &ev)) {
+                leaving = true;
+                break;
+            }
+        while (!leaving) {
+            pass();
+            if (leaving) break;
+            Next next = after_nonfinite();
+            if (next == Next::kOn) next = after_loop();
+            if (next == Next::kOn) next = after_marker();
+            if (next == Next::kOn) next = after_close();
+            if (next == Next::kOn) next = after_wrap();
+            if (next == Next::kBreak) break;
+        }
+        end_note();
+    } catch (...) {
+        if (finish == "length") finish = "error";
+        bookkeeping();
+        if (turn.owns_lock()) turn.unlock();
+        outer_finally();
+        throw;
+    }
+    bookkeeping();
+    if (turn.owns_lock()) turn.unlock();
+    outer_finally();
+    if (leaving) return;   // nothing more is sent to a client that left
+    reply_end();
+}
+
+void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const json& tools, int64_t max_new,
+                        json sampling, Cancel& cancel, std::optional<std::string> force, const Sink& sink) {
+    Generation(*this, ids, thinking, tools, max_new, std::move(sampling), cancel, std::move(force), sink).run();
 }
 
 }   // namespace lamina

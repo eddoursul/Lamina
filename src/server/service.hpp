@@ -276,6 +276,7 @@ public:
     static thread_local json* trace;
 
 private:
+    class Generation;   ///< one request's generation (service_run.cpp)
     void run_inner(const std::vector<int32_t>& ids, bool thinking, const json& tools, int64_t max_new, json sampling,
                    Cancel& cancel, std::optional<std::string> force, const Sink& sink);
     void note(int64_t n, const std::vector<Event>& evs, RequestLive& st, std::deque<std::pair<double, int64_t>>& rt);
