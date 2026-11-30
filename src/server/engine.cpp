@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "frontend.hpp"
 
 #include "lamina/core/cuda_fault.hpp"
 #include "lamina/kernels/sampler.hpp"
@@ -747,7 +748,7 @@ MockEngine::MockEngine(const Tokenizer& tok, std::vector<std::string> scripts, i
                        bool cycle)
     : delay_(delay_s), cycle_(cycle) {
     max_context_ = known_ctx_ = max_context;
-    const std::vector<int32_t> end = tok.encode("<|im_end|>", true);
+    const std::vector<int32_t> end = tok.encode(kImEnd, true);
     for (const auto& s : scripts) {
         std::vector<int32_t> ids = tok.encode(s, true);
         ids.insert(ids.end(), end.begin(), end.end());

@@ -232,7 +232,7 @@ json ChatTemplate::detect_caps() const {
          user});
     auto has = [&](const std::string& s, std::string_view x) { return s.find(x) != std::string::npos; };
     return {{"supports_tools", has(tool_prompt, "lamina_caps_call_0") && has(tool_prompt, "lamina_caps_description") &&
-                                   (blocks_ || (has(tool_prompt, "<tool_call>") && has(tool_prompt, "<function=")))},
+                                   (blocks_ || (has(tool_prompt, kCallStart) && has(tool_prompt, kFuncStart)))},
             {"supports_tool_calls", calls_supported(1)},
             {"supports_system_role",
              has(render_probe(json::array({{{"role", "system"}, {"content", "lamina_caps_system"}}, user})),
@@ -523,10 +523,10 @@ Marked mark_think_literals(const json& messages, const json& tools, const Litera
         if (role == "assistant" && content.is_string()) {
             const std::string& c = content.get_ref<const std::string&>();
             // a whole <think>...</think> block at its start (clients that send the reasoning inline) stays the markers
-            if (starts_with(lstrip(c), "<think>") && c.find("</think>") != std::string::npos) {
-                const size_t i = c.find("<think>") + 7, j = c.find("</think>");
-                m["content"] = c.substr(0, i) + mark(c.substr(i, j > i ? j - i : 0), own) + "</think>" +
-                               mark(c.substr(j + 8), own);
+            if (starts_with(lstrip(c), kThinkStart) && c.find(kThinkEnd) != std::string::npos) {
+                const size_t i = c.find(kThinkStart) + kThinkStart.size(), j = c.find(kThinkEnd);
+                m["content"] = c.substr(0, i) + mark(c.substr(i, j > i ? j - i : 0), own) + std::string(kThinkEnd) +
+                               mark(c.substr(j + kThinkEnd.size()), own);
             }
         }
         out.push_back(m);
@@ -1966,7 +1966,7 @@ bool names_stop_marker(std::string_view text, ParseState state, const BlockTags*
         const size_t i = text.rfind(open), j = text.rfind(close);
         return i != none && (j == none || j < i);
     };
-    if (state == ParseState::kCall || state == ParseState::kRcall) return opened("<parameter=", "</parameter>");
+    if (state == ParseState::kCall || state == ParseState::kRcall) return opened(kParamStart, kParamEnd);
     if (state != ParseState::kReasoning && state != ParseState::kContent) return false;
     const bool thinking = state == ParseState::kReasoning;
     if (const size_t e = text.rfind(kThinkEnd); !thinking && e != none) text = text.substr(e + kThinkEnd.size());
@@ -1980,7 +1980,7 @@ bool names_stop_marker(std::string_view text, ParseState state, const BlockTags*
     const size_t first = last.find_first_not_of(" \t");
     if (first != none && last.compare(first, 3, "```") == 0)
         return false;   // the line of a fence: a real end can follow
-    if (opened("<|im_start|>", "<|im_end|>") || (fence && (thinking || !last.empty()))) return true;
+    if (opened(kImStart, kImEnd) || (fence && (thinking || !last.empty()))) return true;
     if (std::count(last.begin(), last.end(), '`') % 2 == 1) return true;
     if (const std::string_view q[] = {"(", "[", "\xE2\x80\x9C", "\xE2\x80\x98", "\xC2\xAB"};   // ( [ left quotes
         std::any_of(std::begin(q), std::end(q), [&](std::string_view o) { return ends_with(last, o); }))

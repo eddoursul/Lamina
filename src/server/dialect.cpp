@@ -1,9 +1,16 @@
 // src/server/dialect.cpp - Hy4-flash's and Inkling 2's chat forms against Qwen's (dialect.hpp).
 #include "dialect.hpp"
+#include "frontend.hpp"
 
 #include <algorithm>
 
 namespace lamina {
+
+namespace {
+// Qwen's form: a call's start (its tag, then the function's), a thinking block's end before the answer
+const std::string kQwenCallOpen = std::string(kCallStart) + "\n" + std::string(kFuncStart);
+const std::string kQwenThinkClose = std::string(kThinkEnd) + "\n\n";
+}   // namespace
 
 std::optional<Hy4Tags> Hy4Tags::from_template(std::string_view src) {
     // {%- set HYTK = ':6124c78e' %} ... '<｜hy_start{}｜>'.format(HYTK)
@@ -40,14 +47,14 @@ std::optional<std::string> TagTranslator::tag(std::string_view s) {
         name_ = false;
         return std::string(was ? ">\n" : "");
     };
-    if (s == t_.think_open) return std::string("<think>\n");
-    if (s == t_.think_close) return std::string("</think>\n\n");
+    if (s == t_.think_open) return std::string(kThinkStart) + "\n";
+    if (s == t_.think_close) return kQwenThinkClose;
     if (s == t_.calls_open || s == t_.calls_close) return std::string();
     if (s == t_.call_open) {
         name_ = true;
-        return std::string("<tool_call>\n<function=");
+        return kQwenCallOpen;
     }
-    if (s == t_.key_open) return close_name() + "<parameter=";
+    if (s == t_.key_open) return close_name() + std::string(kParamStart);
     if (s == t_.key_close) return std::string(">\n");
     if (s == t_.val_open) return std::string();
     if (s == t_.val_close) return std::string("\n</parameter>\n");
@@ -89,7 +96,7 @@ std::string qwen_to_hy4(std::string_view s, const Hy4Tags& t) {
             out.replace(at, from.size(), to);
     };
     // a named call's opening "<tool_call>\n<function=NAME>\n": Hy4's call opening and the name
-    const std::string_view fs = "<tool_call>\n<function=";
+    const std::string_view fs = kQwenCallOpen;
     for (size_t at = 0; (at = out.find(fs, at)) != std::string::npos;) {
         size_t end = at + fs.size();
         const size_t gt = out.find(">\n", end);
@@ -102,8 +109,8 @@ std::string qwen_to_hy4(std::string_view s, const Hy4Tags& t) {
         out.replace(at, end - at, to);
         at += to.size();
     }
-    replace("</think>\n\n", t.think_close);
-    replace("</think>", t.think_close);
+    replace(kQwenThinkClose, t.think_close);
+    replace(std::string(kThinkEnd), t.think_close);
     return out;
 }
 
@@ -173,7 +180,7 @@ std::string blocks_control(std::string_view s, const BlockTags& t) {
 
 std::string qwen_to_blocks(std::string_view s, const BlockTags& t, bool in_block) {
     std::string out;
-    const std::string_view think = "</think>", call = "<tool_call>\n<function=";
+    const std::string_view think = kThinkEnd, call = kQwenCallOpen;
     auto drop_newlines = [&] {   // the newlines Qwen's form has around its tags are not this form's
         while (!out.empty() && out.back() == '\n') out.pop_back();
     };

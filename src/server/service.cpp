@@ -344,7 +344,7 @@ std::optional<std::vector<int32_t>> focused_recovery_prompt(const Tokenizer& tok
                                                             const std::vector<int32_t>& generated) {
     // the prompt with the xhigh effort sentence of the first system message replaced by the low one, then every
     // token generated so far: a splice of ids, so the prompt is never decoded and encoded again
-    const std::vector<int32_t> end = tok.encode("<|im_end|>", true);
+    const std::vector<int32_t> end = tok.encode(kImEnd, true);
     if (end.size() != 1) return std::nullopt;
     const auto at = std::find(ids.begin(), ids.end(), end[0]);
     if (at == ids.end()) return std::nullopt;
@@ -542,7 +542,7 @@ Service::Service(std::shared_ptr<Engine> engine_, const Tokenizer& tok_, std::sh
       model(std::move(model_)), vision(std::move(vision_)), sampling_defaults_(std::move(sampling_defaults_)) {
     literals = literal_tags(tok.control_tokens());
     // the turn's end: the GGUF's eos, and Qwen's markers where they are one token of this vocabulary
-    for (const char* s : {"<|im_end|>", "<|endoftext|>"})
+    for (const std::string_view s : {kImEnd, kEndOfText})
         if (const std::vector<int32_t> t = tok.encode(s, true); t.size() == 1) stop_ids.insert(t[0]);
     if (const auto e = tok.special_ids.find("eos"); e != tok.special_ids.end() && e->second >= 0)
         stop_ids.insert((int32_t) e->second);

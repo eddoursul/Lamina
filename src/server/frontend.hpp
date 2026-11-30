@@ -134,6 +134,7 @@ struct Event {
     std::shared_ptr<ToolCall> call;
 };
 
+inline constexpr std::string_view kThinkStart = "<think>";
 inline constexpr std::string_view kThinkEnd = "</think>";
 inline constexpr std::string_view kCallStart = "<tool_call>";
 inline constexpr std::string_view kCallEnd = "</tool_call>";
@@ -141,6 +142,10 @@ inline constexpr std::string_view kParamEnd = "</parameter>";
 inline constexpr std::string_view kParamStart = "<parameter=";
 inline constexpr std::string_view kFuncStart = "<function=";
 inline constexpr std::string_view kFuncEnd = "</function>";
+// Qwen's chat markers: a turn's start and end, the text's end (special tokens of its vocabulary)
+inline constexpr std::string_view kImStart = "<|im_start|>";
+inline constexpr std::string_view kImEnd = "<|im_end|>";
+inline constexpr std::string_view kEndOfText = "<|endoftext|>";
 
 /// where a parameter value ends (-1: none yet; -2: a candidate whose follower has not arrived, `final` accepts it)
 long param_end(std::string_view text, bool final = false);
