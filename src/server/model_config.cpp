@@ -4,6 +4,7 @@
 #include "lamina/artifact/drafter.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/control_vector.hpp"
+#include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/embedded.hpp"
 #include "lamina/inkling2/geometry.hpp"
@@ -658,8 +659,8 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
                 auto bare = [](const std::string& l) { return starts_with(l, "[lamina] ") ? l.substr(9) : l; };
                 if (!named.empty()) say(!line.empty() ? "  " + bare(line) : "  drafter: " + named);
                 else if (!line.empty()) say("  " + bare(line));
-                // (a card's reserve= in place of the VRAM it leaves free by its use: 0.7 GiB, 1.5 where it draws the
-                // desktop; ~1.5 GiB of buffers beside the model on the first card, ~1 GiB on another)
+                // (a card's reserve= in place of the VRAM it leaves free by its use, as the engine's
+                // gpu_default_reserve; ~1.5 GiB of buffers beside the model on the first card, ~1 GiB on another)
                 std::vector<std::pair<std::string, double>> kept;   // each card's reserve=, by its name in the config
                 for (const std::string& card : engine_cards(c)) {
                     program::GpuCard gc;
@@ -667,10 +668,10 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
                     if (program::parse_gpu_card(card.c_str(), gc, e) && gc.reserve)
                         kept.emplace_back(gc.name, (double) *gc.reserve);
                 }
-                auto keeps = [&](const GpuInfo& g, double by_use) {
+                auto keeps = [&](const GpuInfo& g) {
                     for (const auto& [name, bytes] : kept)
                         if (name != "auto" && find_gpu(name, gpus) == g.index) return bytes;
-                    return by_use;
+                    return (double) (g.display ? core::kReserveDesktop : core::kReserveHeadless);
                 };
                 // (the image encoder where it stays on a card: its projector's bytes and a little beside them)
                 double enc = 0;
@@ -687,13 +688,12 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
                 std::vector<std::pair<const GpuInfo*, double>> rooms;   // the other cards' room for K and V
                 if (main != nullptr)
                     room = (double) main->memory_mib * 1048576.0 - (double) m.bytes - drafter - 1.5 * gibi -
-                           beside_it(*main) - keeps(*main, (main->display ? 1.5 : 0.7) * gibi);
+                           beside_it(*main) - keeps(*main);
                 for (size_t i = 1; i < on.size(); ++i)
                     if (const GpuInfo* g = gpu_by_index(gpus, on[i]);
                         g != nullptr && g->index != split_gpu && g->index != xgpu) {
                         rooms.emplace_back(g, std::max(0.0, (double) g->memory_mib * 1048576.0 - 1.0 * gibi -
-                                                                beside_it(*g) -
-                                                                keeps(*g, (g->display ? 1.5 : 0.7) * gibi)));
+                                                                beside_it(*g) - keeps(*g)));
                         others += rooms.back().second;
                     }
                 // The context said plainly: how many of the model's 1,048,576 tokens the cards have room for, in
@@ -747,15 +747,13 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
                     double w2 = 0, kv1 = 0, kv2 = 0;
                     if (main != nullptr && shares(split_lo, split_hi, w2, kv1, kv2)) {
                         const double r1 = (double) main->memory_mib * 1048576.0 - ((double) m.bytes - w2) - drafter -
-                                          2.3 * gibi - beside_it(*main) -
-                                          keeps(*main, (main->display ? 1.5 : 0.7) * gibi);
+                                          2.3 * gibi - beside_it(*main) - keeps(*main);
                         // (a card that draws the desktop and has a reserve= keeps that free beside the desktop's own)
                         bool reserved = false;
                         for (const auto& [name, bytes] : kept)
                             reserved = reserved || (name != "auto" && find_gpu(name, gpus) == g->index);
                         const double r2 = (double) g->memory_mib * 1048576.0 - w2 - 1.9 * gibi - beside_it(*g) -
-                                          keeps(*g, (g->display ? 1.5 : 0.7) * gibi) -
-                                          (g->display && reserved ? 0.5 * gibi : 0.0);
+                                          keeps(*g) - (g->display && reserved ? 0.5 * gibi : 0.0);
                         const double near_ = std::max(0.0, std::min(r1 / kv1, r2 / kv2));
                         const bool first_spare = r1 - near_ * kv1 >= r2 - near_ * kv2;
                         const double spare =
@@ -804,11 +802,9 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
                     const GpuInfo* next = on.size() > 1 ? gpu_by_index(gpus, on[1]) : nullptr;
                     const double least = on.size() > 2 ? 16384.0 : 32768.0;
                     if (next != nullptr && first < 0.8 * experts && shares(m.loop_first, m.loop_last, w2, kv1, kv2) &&
-                        (double) next->memory_mib * 1048576.0 - w2 - 1.9 * gibi -
-                                keeps(*next, (next->display ? 1.5 : 0.7) * gibi) >
-                            least * kv2 &&
+                        (double) next->memory_mib * 1048576.0 - w2 - 1.9 * gibi - keeps(*next) > least * kv2 &&
                         (double) main->memory_mib * 1048576.0 - ((double) m.bytes - w2) - drafter - 2.3 * gibi -
-                                keeps(*main, (main->display ? 1.5 : 0.7) * gibi) >
+                                keeps(*main) >
                             least * kv1)
                         say("  note: with about " +
                             std::to_string((long long) (100.0 * first / std::max(1.0, experts))) +

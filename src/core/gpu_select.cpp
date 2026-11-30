@@ -149,7 +149,7 @@ bool gpu_in_desktop_use(const std::string& bus_id, bool& known) {
 uint64_t gpu_default_reserve(int device) {
     bool known = false;
     const bool in_use = gpu_in_desktop_use(info_of(device).bus_id, known);
-    return (uint64_t) (known && !in_use ? 700 : 1536) << 20;
+    return known && !in_use ? kReserveHeadless : kReserveDesktop;
 }
 
 namespace {
