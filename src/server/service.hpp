@@ -49,6 +49,12 @@ struct Prepared {
     int64_t max_new = 0;
 };
 
+/// Service::unload's answer, /unload's and /v1/unload's "status"
+enum class UnloadResult { kUnloaded, kNotLoaded, kBusy };
+inline const char* unload_result_name(UnloadResult r) {
+    return r == UnloadResult::kUnloaded ? "unloaded" : r == UnloadResult::kNotLoaded ? "not loaded" : "busy";
+}
+
 /// the requests answered since the server started (/metrics' "totals")
 struct Totals {
     double since = 0;
@@ -174,8 +180,8 @@ public:
     std::optional<int64_t> free_vram_mib();
     void ensure_loaded();
     void load();
-    std::string unload(std::optional<double> idle_for = std::nullopt);
-    std::string unload_waiting(double wait_s);
+    UnloadResult unload(std::optional<double> idle_for = std::nullopt);
+    UnloadResult unload_waiting(double wait_s);
     void start_idle_unload();
     /// the Chat settings shared with apps, a copy: POST /settings replaces them while requests read them
     json shared() const;

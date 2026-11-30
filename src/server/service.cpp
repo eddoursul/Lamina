@@ -950,30 +950,30 @@ void Service::load() {
     }
 }
 
-std::string Service::unload(std::optional<double> idle_for) {
-    // stop the engine between requests: "unloaded", "not loaded" or "busy"
+UnloadResult Service::unload(std::optional<double> idle_for) {
+    // stop the engine between requests
     std::unique_lock<std::timed_mutex> turn(fifo_, std::try_to_lock);
-    if (!turn.owns_lock()) return "busy";
-    if (!engine->alive()) return "not loaded";
+    if (!turn.owns_lock()) return UnloadResult::kBusy;
+    if (!engine->alive()) return UnloadResult::kNotLoaded;
     {
         std::lock_guard<std::mutex> lk(status_mu);
-        if (truthy(jget(status, "busy")) || truthy(jget(status, "queued"))) return "busy";
-        if (idle_for && now_s() - last_request_at.value_or(started_at) < *idle_for) return "busy";
+        if (truthy(jget(status, "busy")) || truthy(jget(status, "queued"))) return UnloadResult::kBusy;
+        if (idle_for && now_s() - last_request_at.value_or(started_at) < *idle_for) return UnloadResult::kBusy;
     }
     engine->unload();
     if (vision != nullptr) vision->unload();
     say(std::string("[lamina] model unloaded") +
         (idle_for ? " after " + std::to_string((int) *idle_for) + " s idle" : "") +
         "; the next request loads it again");
-    return "unloaded";
+    return UnloadResult::kUnloaded;
 }
 
-std::string Service::unload_waiting(double wait_s) {
+UnloadResult Service::unload_waiting(double wait_s) {
     // #1997: a running or queued request is waited for (up to wait_s) instead of answering "busy"
     const double deadline = now_s() + std::max(0.0, wait_s);
     while (true) {
-        const std::string r = unload();
-        if (r != "busy" || now_s() >= deadline) return r;
+        const UnloadResult r = unload();
+        if (r != UnloadResult::kBusy || now_s() >= deadline) return r;
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
 }
@@ -1189,12 +1189,12 @@ json Service::metrics(bool all_requests) {
     }
     const double now = now_s();
     const bool busy = truthy(jget(s, "busy"));
-    const std::string state = busy && jget(s, "first_token").is_null() ? "reading"
-                              : busy                                   ? "generating"
-                              : !loaded()                              ? "unloaded"
-                                                                       : "idle";
+    const LiveState state = busy && jget(s, "first_token").is_null() ? LiveState::kReading
+                            : busy                                   ? LiveState::kGenerating
+                            : !loaded()                              ? LiveState::kUnloaded
+                                                                     : LiveState::kIdle;
     const Engine::Progress pr = engine->progress();
-    json live = {{"state", state},
+    json live = {{"state", live_state_name(state)},
                  {"queued", jget(s, "queued")},
                  {"phase", busy ? jget(s, "phase") : json(nullptr)},
                  {"prompt_tokens", busy ? jget(s, "prompt_tokens") : json(nullptr)},
@@ -1205,11 +1205,11 @@ json Service::metrics(bool all_requests) {
                  {"elapsed_s", busy && jget(s, "started").is_number()
                                    ? json(py_round(now - s["started"].get<double>(), 1))
                                    : json(nullptr)},
-                 {"tok_s", state == "generating" ? json(py_round(tok_s(), 1)) : json(nullptr)},
-                 {"tok_s_mean", state == "generating" ? json(py_round(tok_s_mean(), 1)) : json(nullptr)},
+                 {"tok_s", state == LiveState::kGenerating ? json(py_round(tok_s(), 1)) : json(nullptr)},
+                 {"tok_s_mean", state == LiveState::kGenerating ? json(py_round(tok_s_mean(), 1)) : json(nullptr)},
                  {"prefill_tok_s_mean", busy && pr.tok_s_mean >= 0 ? json(pr.tok_s_mean) : json(nullptr)},
-                 {"tok_s_window_s", state == "generating" ? json(kRateWindowS) : json(nullptr)}};
-    if (state == "reading" && pr.read) {
+                 {"tok_s_window_s", state == LiveState::kGenerating ? json(kRateWindowS) : json(nullptr)}};
+    if (state == LiveState::kReading && pr.read) {
         live["prompt_read"] = pr.read->first;
         live["prompt_total"] = pr.read->second;
     }
@@ -1224,7 +1224,7 @@ json Service::metrics(bool all_requests) {
         json slots = engine->slots_view();
         if (!slots.is_array()) slots = json::array();
         const size_t in_slots = (size_t) std::count_if(slots.begin(), slots.end(),
-                                                       [](const json& x) { return jstr(x, "state") != "idle"; });
+                                                       [](const json& x) { return jstr(x, "state") != kSlotIdle; });
         const auto [waiting, admitting] = engine->admission();
         live["parallel"] = par;
         live["running"] = running;
@@ -1232,7 +1232,7 @@ json Service::metrics(bool all_requests) {
         live["outside_slots"] = running > in_slots ? running - in_slots : 0;
         live["waiting"] = waiting;
         live["admitting"] = admitting;
-        if (running && state == "idle") live["state"] = "generating";
+        if (running && state == LiveState::kIdle) live["state"] = live_state_name(LiveState::kGenerating);
     }
     if (const json cv = engine->cache_view(); !cv.is_null()) live["cache"] = cv;   // the Conversation cache card
     json eng = {{"model", model}, {"max_context", reported_ctx()}, {"images", vision != nullptr}};

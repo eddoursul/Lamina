@@ -309,8 +309,7 @@ void LaminaEngine::control(Cancel& cancel, const std::function<void(int32_t)>& o
             last_done_ = line;
         } else if (proto::has_fields(line, proto::kBAdmit)) {
             const std::vector<std::string> f = split_ws(line);
-            ctl_result_ =
-                std::make_pair(std::string("badm"), f.size() > proto::kBadmAdmitted && f[proto::kBadmAdmitted] == "1");
+            ctl_result_ = f.size() > proto::kBadmAdmitted && f[proto::kBadmAdmitted] == "1";
             return;
         } else if (proto::has_fields(line, proto::kCache)) {   // the prompt cache's state: the Monitor's Conversation
                                                                // cache card
@@ -321,8 +320,8 @@ void LaminaEngine::control(Cancel& cancel, const std::function<void(int32_t)>& o
         } else {
             note_line(line);
         }
-        if (proto::is_line(line, proto::kDone) && ctl_mode_ == "solo") {
-            ctl_result_ = std::make_pair(std::string("done"), false);
+        if (proto::is_line(line, proto::kDone) && ctl_solo_) {
+            ctl_result_ = false;
             return;
         }
     }
@@ -546,7 +545,8 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
     born = gen_;
     std::optional<int> slot;
     std::optional<size_t> gen0;
-    std::string phase = "none";   // solo -> (admit -> slot); "none" once the engine has finished with this request
+    enum class Phase { kNone, kSolo, kAdmit, kSlot };
+    Phase phase = Phase::kNone;   // solo -> (admit -> slot); none once the engine has finished with this request
     bool stop_sent = false, admit_wait = false, admit_said = false, cont = false;
     int solo_again = 0, refused = 0;
     double admit_since = 0;
@@ -569,21 +569,23 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
     auto cleanup = [&] {
         // a consumer that left early (or an error): the engine and this server stay in step
         try {
-            if ((phase == "solo" || phase == "admit") && (gen_ != born || !alive())) phase = "none";   // #1012: gone
-            if ((phase == "solo" || phase == "admit") && ctl_erred_) phase = "none";   // #1059: no DONE follows an ERR
-            if (phase == "solo") {
+            if ((phase == Phase::kSolo || phase == Phase::kAdmit) && (gen_ != born || !alive()))
+                phase = Phase::kNone;   // #1012: gone
+            if ((phase == Phase::kSolo || phase == Phase::kAdmit) && ctl_erred_)
+                phase = Phase::kNone;   // #1059: no DONE follows an ERR
+            if (phase == Phase::kSolo) {
                 send("STOP");
                 drain_control(proto::kDone, born);
-            } else if (phase == "admit") {
+            } else if (phase == Phase::kAdmit) {
                 const std::string line = drain_control(proto::kBAdmit, born);
                 const std::vector<std::string> f = split_ws(line);
                 if (proto::has_fields(line, proto::kBAdmit) && f.size() > proto::kBadmAdmitted &&
                     f[proto::kBadmAdmitted] == "1")
-                    phase = "slot";
+                    phase = Phase::kSlot;
             }
         } catch (const EngineDied&) {}
         bool bdone_in = false;
-        if (phase == "slot" && slot && !out.empty() && end_ids_.count(out.back()) && gen_ == born) {
+        if (phase == Phase::kSlot && slot && !out.empty() && end_ids_.count(out.back()) && gen_ == born) {
             const std::string bd = bdone_after_eos(*slot);   // (#1869) the slot's figures, not the admission's
             if (!bd.empty()) {
                 apply_bdone(split_ws(bd));
@@ -612,7 +614,7 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                 slot_live_[(size_t) *slot] = nullptr;
                 slot_used_[(size_t) *slot] = wall();
             }
-            if (phase == "slot" && bdone_in) {
+            if (phase == Phase::kSlot && bdone_in) {
                 {
                     std::lock_guard<std::mutex> lk(slot_mu_);   // as the BDONE wait leaves it
                     (*slot_held_)[(size_t) *slot] = stream && !stream->empty()
@@ -620,7 +622,7 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                                                         : std::vector<int32_t>{};
                 }
                 free_slot(*slot);
-            } else if (phase == "slot") {
+            } else if (phase == Phase::kSlot) {
                 {
                     std::lock_guard<std::mutex> lk(slot_mu_);
                     (*slot_held_)[(size_t) *slot].clear();
@@ -651,8 +653,8 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                 check_deadline();
                 send(head + " " + join_ids(prompt));
                 mark_sent();
-                phase = "solo";
-                ctl_mode_ = "solo";
+                phase = Phase::kSolo;
+                ctl_solo_ = true;
                 ctl_result_.reset();
                 ctl_erred_ = false;
                 auto others = [&] {
@@ -660,7 +662,7 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                     return waiting_ > 0;
                 };
                 control(cancel, emit, others, nullptr, beat);
-                phase = "none";   // its DONE is read
+                phase = Phase::kNone;   // its DONE is read
                 if (done_finish() == proto::kFinishNonfinite)
                     throw EngineNonFinite("the engine's logits became non-finite (#879)");
                 const std::string finish = tl_last.finish;
@@ -759,8 +761,8 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                     std::lock_guard<std::mutex> lk(slot_mu_);
                     (*slot_held_)[(size_t) *slot].clear();   // the admission overwrites what the slot held
                 }
-                phase = "admit";
-                ctl_mode_ = "batch";
+                phase = Phase::kAdmit;
+                ctl_solo_ = false;
                 ctl_result_.reset();
                 ctl_erred_ = false;
                 auto note_progress = [&] {   // the live prompt counter of the admission
@@ -791,14 +793,14 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                         (*slot_held_)[(size_t) *slot].clear();
                     }
                     live = nullptr;
-                    phase = "none";
+                    phase = Phase::kNone;
                     ctl_erred_ = false;
                     park_slot(*slot);
                     slot.reset();
                     continue;
                 }
-                cont = ctl_result_ && ctl_result_->second;
-                phase = cont ? "slot" : "none";
+                cont = ctl_result_.value_or(false);
+                phase = cont ? Phase::kSlot : Phase::kNone;
                 if (!cont && done_finish() == proto::kFinishNonfinite)
                     throw EngineNonFinite("the engine's logits became non-finite (#879)");
                 break;
@@ -828,7 +830,7 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                     continue;
                 }
                 if (got < 0) {
-                    phase = "none";
+                    phase = Phase::kNone;
                     ended_ = true;
                     throw_stopped();
                 }
@@ -854,7 +856,7 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                         going_solo = true;
                     }
                 } else if (proto::has_fields(line, proto::kBDone)) {
-                    phase = "none";
+                    phase = Phase::kNone;
                     const std::vector<std::string> f = split_ws(line);
                     apply_bdone(f);
                     {

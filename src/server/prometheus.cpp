@@ -72,9 +72,9 @@ void lamina_metrics(const json& m, std::string& out, const std::string& lab) {
     auto or0 = [](const json& v) { return truthy(v) ? v : json(0); };
     auto state_label = [](std::string_view s) { return ",state=\"" + std::string(s) + "\""; };
 
-    for (const std::string_view state : {"unloaded", "idle", "reading", "generating"})
+    for (const LiveState s : kLiveStates)
         metric("live_state", "gauge", "1 for what the engine is doing (live.state).",
-               (int) is_str(jget(live, "state"), state), state_label(state));
+               (int) is_str(jget(live, "state"), live_state_name(s)), state_label(live_state_name(s)));
     metric("live_tok_s", "gauge", "Decode rate over the last seconds (live.tok_s).", or0(jget(live, "tok_s")));
     metric("live_prefill_tok_s_mean", "gauge", "Prompt reading rate of the running request (live.prefill_tok_s_mean).",
            or0(jget(live, "prefill_tok_s_mean")));
@@ -171,7 +171,8 @@ std::string render(const json& m, const json& lat) {
     };
 
     const json& state = jget(live, "state");
-    const bool busy = is_str(state, "reading") || is_str(state, "generating");
+    const bool busy =
+        is_str(state, live_state_name(LiveState::kReading)) || is_str(state, live_state_name(LiveState::kGenerating));
     const json ctx = num(jget(eng, "max_context"), 0);
     const json used = busy ? add(num(jget(live, "prompt_tokens")), num(jget(live, "generated"))) : json(0);
     // "parallel": live.running / live.waiting count the requests together (waiting: for a slot or the control lines)

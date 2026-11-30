@@ -36,6 +36,20 @@ inline constexpr const char* kSlotIdle = "idle";
 inline constexpr const char* kSlotReading = "reading";
 inline constexpr const char* kSlotDecoding = "decoding";
 
+/// What the engine does, the Monitor's live.state and /metrics' lamina:live_state
+enum class LiveState { kUnloaded, kIdle, kReading, kGenerating };
+inline constexpr LiveState kLiveStates[] = {LiveState::kUnloaded, LiveState::kIdle, LiveState::kReading,
+                                            LiveState::kGenerating};
+inline const char* live_state_name(LiveState s) {
+    switch (s) {
+        case LiveState::kUnloaded: return "unloaded";
+        case LiveState::kIdle: return "idle";
+        case LiveState::kReading: return "reading";
+        case LiveState::kGenerating: break;
+    }
+    return "generating";
+}
+
 /// A decode rate is taken over a span of this many seconds at least (at the first token it is no rate yet)...
 inline constexpr double kRateFloorS = 0.25;
 /// ...and over the last this many seconds where the request's token times reach that far
@@ -321,8 +335,9 @@ private:
     std::thread pump_;
     std::atomic<int> bg_{0};   ///< the slots' background waits still running (close() waits for them)
     bool ctl_erred_ = false;
-    std::string ctl_mode_, last_done_;
-    std::optional<std::pair<std::string, bool>> ctl_result_;
+    bool ctl_solo_ = false;   ///< the control lines carry a solo request (its DONE answers it), else an admission
+    std::string last_done_;
+    std::optional<bool> ctl_result_;   ///< the control lines' answer: the admission's (admitted or not), a DONE's false
 
     std::vector<std::string> args_;
     std::string log_;

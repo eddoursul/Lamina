@@ -682,7 +682,7 @@ void get_slots(Exchange& x) {
             const json& pt = truthy(jget(s, "prompt_tokens")) ? s["prompt_tokens"] : jget(s, "held_tokens");
             slots.push_back({{"id", s["slot"]},
                              {"n_ctx", n_ctx},
-                             {"is_processing", jstr(s, "state") != "idle"},
+                             {"is_processing", jstr(s, "state") != kSlotIdle},
                              {"n_prompt_tokens", pt.is_number() ? pt.get<int64_t>() : 0}});
         }
     } else {
@@ -1694,8 +1694,8 @@ void do_post(Service& svc, HttpServer& server, const httplib::Request& req, http
         if (path == "/unload") {   // give the GPU back now (between requests)
             try {
                 const double wait_s = unload_wait(x.param("wait"), Service::kUnloadWaitS);
-                const std::string r = wait_s ? svc.unload_waiting(wait_s) : svc.unload();
-                x.reply(r == "busy" ? 409 : 200, {{"status", r}});
+                const UnloadResult r = wait_s ? svc.unload_waiting(wait_s) : svc.unload();
+                x.reply(r == UnloadResult::kBusy ? 409 : 200, {{"status", unload_result_name(r)}});
             } catch (const EngineStuck& e) {
                 x.reply(503, {{"error", {{"type", "server_error"}, {"message", e.what()}}}});
             }
@@ -1772,8 +1772,9 @@ void do_post(Service& svc, HttpServer& server, const httplib::Request& req, http
             std::string result;
             if (path == "/v1/unload") {
                 const double wait_s = unload_wait(x.param("wait"), Service::kUnloadWaitS);
-                result = wait_s ? svc.unload_waiting(wait_s) : svc.unload();
-                if (result == "busy") throw ModelBusy("a request is running or queued");
+                const UnloadResult r = wait_s ? svc.unload_waiting(wait_s) : svc.unload();
+                if (r == UnloadResult::kBusy) throw ModelBusy("a request is running or queued");
+                result = unload_result_name(r);
             } else {
                 auto turn = svc.try_turn();
                 if (!turn.owns_lock()) throw ModelBusy("a request is running or queued");
