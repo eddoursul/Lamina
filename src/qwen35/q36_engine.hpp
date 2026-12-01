@@ -493,6 +493,17 @@ struct Engine {
     /// `verify`: a verify window - the GDN state is read, not written (commit() writes it for the kept rows).
     void layer(const Layer& L, size_t li, int T, int64_t p0, const int32_t* dpos, bool graph_mode, bool verify,
                const float* wn, float* hout);
+    /// The GDN mixer of a layer without attention: the projections with their LoRA sites, the convolution and the
+    /// delta rule's state step (a batch's slots each on its own state), the gated norm and the output product
+    /// (`verify`: a verify window's own buffers, the state read alone)
+    void mixer_gdn(const Layer& L, size_t li, int T, bool verify);
+    /// The attention of an attention layer: q, k and v with their LoRA sites, the rope and the cells' store, the
+    /// scores over the cells (a prompt chunk's FP16 GEMMs, a decode window's flash-decoding), the output product
+    void mixer_attention(const Layer& L, size_t li, int T, int64_t p0, const int32_t* dpos, bool graph_mode);
+    /// The routed experts and the shared expert after the mixer: the router (the shared expert's gate in its product
+    /// where one takes both), the experts on the hybrid rows path, on MMQ for a prompt chunk or grouped on the device,
+    /// the shared expert, then the combine with the residual add and the next norm (`wn`, `hout`)
+    void ffn_moe(const Layer& L, size_t li, int T, const float* wn, float* hout);
 
     /// A qwen35 layer's dense FFN over h: x += down(silu(gate . h) * (up . h)), then h = rms(x) * wn (none: a stage's
     /// last layer hands x over).

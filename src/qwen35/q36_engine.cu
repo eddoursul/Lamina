@@ -298,151 +298,161 @@ void Engine::lora_gemms(const float* xin, int ldx, int n_in, int T, std::initial
 
 void Engine::layer(const Layer& L, size_t li, int T, int64_t p0, const int32_t* dpos, bool graph_mode, bool verify,
                    const float* wn, float* hout) {
-    const auto& g = m->g;
-    const int N = (int) g.n_embd, Kp = (int) m->top_k, FF = (int) g.n_ff, FS = (int) g.n_ff_shexp;
-    const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads;
-    const int C = (int) g.ssm_conv_channels;
-    const int H = (int) g.n_head, HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
-    if (!L.attn) {
-        float* qkv_b = verify ? v_qkv[li] : qkv;
-        float* hc_b = verify ? v_hc[li] : hc;
-        float* al_b = verify ? v_alpha[li] : alpha;
-        float* be_b = verify ? v_beta[li] : beta;
-        prep_in(T);
-        apply(L.qkv, xq, qkv_b, T);
-        apply(L.zg, xq, z, T);
-        lora_site(h, nullptr, N, N, T,
-                  {{L.qkv.lora, qkv_b, L.qkv.n_out, L.qkv.n_out}, {L.zg.lora, z, L.zg.n_out, L.zg.n_out}});
-        if (T <= kGemmT) {
-            const float* dab = nullptr;   // the adapters' alpha / beta deltas, added before the epilogues
-            if (lora_live && (L.lora_alpha != nullptr || L.lora_beta != nullptr)) {
-                lora_site(h, nullptr, N, N, T,
-                          {{L.lora_alpha, l_dab, 2 * HV, HV}, {L.lora_beta, l_dab + HV, 2 * HV, HV}}, true);
-                dab = l_dab;
-            }
-            k_gdn_ab<<<dim3(rows8(2 * HV), T), kThreads, 0, st>>>(L.alpha, L.beta, h, L.dt, L.ssm_a, al_b, be_b, N, HV,
-                                                                  dab);
-        } else {
-            f32mm(L.alpha, h, al_b, N, HV, T);
-            f32mm(L.beta, h, be_b, N, HV, T);
-            lora_site(h, nullptr, N, N, T, {{L.lora_alpha, al_b, HV, HV}, {L.lora_beta, be_b, HV, HV}});
-            k_gdn_gb<<<grid1((int64_t) HV * T), kThreads, 0, st>>>(al_b, L.dt, L.ssm_a, be_b, HV, T);
-        }
-        if (rows_mode) {   // batch rows: a slot's rows (one, or a verify window's two) in sequence on its own state
-            k_conv_seq<<<dim3(C / 128, rows_G), 128, 0, st>>>(nullptr, qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, 1,
-                                                              !verify, d_conv_tab + li * n_sess, d_gslot, d_grow0,
-                                                              d_gcnt);
-            lamina::kernels::fused_gdn_seq(nullptr, hc_b, hc_b + (size_t) HK * 128, hc_b + (size_t) 2 * HK * 128, C,
-                                           al_b, be_b, z, L.ssm_norm, m->eps, gdn_y, HK, HV, 1, !verify, true, st,
-                                           rows_G, d_S_tab + li * n_sess, d_gslot, d_grow0, d_gcnt);
-        } else {
-            // one token, a window or a chunk: the same kernels (every token in one launch each), so a decode step
-            // and a verify window compute bitwise the same rows and the MTP's greedy text is the plain greedy text.
-            // (Lamina's fused single-token kernels are not used here: fused_gdn_conv_l2's 4-tap sum contracts into
-            // FMAs differently from k_conv_seq's, a 1-ulp difference in h that the Q8_1 activation rounding can
-            // turn into a flipped near-tie later; with them the KL is the same, 1.05x / 0.81x the floor, but MTP
-            // would not be exact.) a prompt chunk: tiles of kConvTile tokens
-            // side by side (tile mode); else one block per head walks the tokens
-            const int tiles = (fast_k && T > kGemmT && !verify) ? (T + kConvTile - 1) / kConvTile : 1;
-            // the checkpoints inside the chunk: the state after its first `sr` rows goes into the image
-            // (snap_row), after each later one's rows out through the ring (`marks`).  The scan walks the tokens
-            // one after the other, so it runs in pieces between their rows with the state copied out between two,
-            // the same arithmetic as one launch; the conv history there is the last three inputs before the row
-            // (the image's taken before k_conv_seq moves the history on, which a row under 3 reads; the ring's rows
-            // are 2 or more past it)
-            const int sr = !verify && snap_row > 0 && snap_row < T ? snap_row : 0;
-            float* const image = sr ? reinterpret_cast<float*>(snap + snap_at[li]) : nullptr;
-            const bool mk = sr > 0 && !marks.empty();
-            const size_t cb = (size_t) C * (g.ssm_d_conv - 1), sb = (size_t) HV * g.ssm_state_size * g.ssm_state_size;
-            const size_t ZV = (size_t) HV * g.ssm_state_size;   // a row of z / gdn_y
-            if (sr) k_conv_hist<<<C / 128, 128, 0, st>>>(conv[li], qkv_b, image, C, sr);
-            k_conv_seq<<<dim3(C / 128, tiles), 128, 0, st>>>(conv[li], qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, T,
-                                                             !verify);
-            // a prompt chunk: the column-split delta rule, then the norm; a short one, decode, verify windows and
-            // commits: the decode kernel (one launch: a window's rows are a decode step's rows)
-            const bool cols = T > kGemmT && !verify;
-            auto scan = [&](int a, int b) {   // rows [a, b)
-                if (cols)
-                    k_gdn_seq_cols<<<dim3(HV, kGdnColGroups), dim3(128 / kGdnColGroups, 16), 0, st>>>(
-                        S[li], hc_b + (size_t) a * C, C, al_b + (size_t) a * HV, be_b + (size_t) a * HV,
-                        gdn_y + (size_t) a * ZV, HK, HV, b - a);
-                else {
-                    const float* const ha = hc_b + (size_t) a * C;   // a row: q | k | v
-                    lamina::kernels::fused_gdn_seq(S[li], ha, ha + (size_t) HK * 128, ha + (size_t) 2 * HK * 128, C,
-                                                   al_b + (size_t) a * HV, be_b + (size_t) a * HV, z + (size_t) a * ZV,
-                                                   L.ssm_norm, m->eps, gdn_y + (size_t) a * ZV, HK, HV, b - a, !verify,
-                                                   true, st);
-                }
-            };
-            int from = 0;
-            if (sr) {
-                scan(0, sr);
-                CK(cudaMemcpyAsync(image + cb, S[li], sb * 4, cudaMemcpyDeviceToDevice, st));
-                from = sr;
-            }
-            for (size_t k = 0; mk && k < marks.size(); ++k) {
-                const int slot = ring_take(), r = marks[k].row;
-                float* const part = ring_part(slot);
-                k_conv_hist<<<C / 128, 128, 0, st>>>(conv[li], qkv_b, part, C, r);
-                scan(from, r);
-                CK(cudaMemcpyAsync(part + cb, S[li], sb * 4, cudaMemcpyDeviceToDevice, st));
-                ring_out(slot, marks[k].host + snap_at[li], (cb + sb) * 4, marks[k].buf);
-                from = r;
-            }
-            scan(from, T);
-            if (cols) k_gdn_norm<<<dim3(HV, T), 128, 0, st>>>(gdn_y, z, L.ssm_norm, m->eps, gdn_y, HV);
-        }
-        mm(L.ssm_out, gdn_y, y, T);
-        lora_site(gdn_y, nullptr, L.ssm_out.n_in, L.ssm_out.n_in, T, {{L.ssm_out.lora, y, N, N}});
-    } else {
-        prep_in(T);
-        apply(L.wq, xq, qg, T);
-        apply(L.wk, xq, kx, T);
-        apply(L.wv, xq, vx, T);
-        lora_site(h, nullptr, N, N, T,
-                  {{L.wq.lora, qg, L.wq.n_out, L.wq.n_out},
-                   {L.wk.lora, kx, L.wk.n_out, L.wk.n_out},
-                   {L.wv.lora, vx, L.wv.n_out, L.wv.n_out}});
-        RowSel rs;
-        if (rows_mode) {
-            rs.cell = d_rcell;
-            rs.slot = d_rslot;
-            rs.delta = d_rdelta;
-            rs.kc = d_kc_tab + li * n_sess;
-            rs.vc = d_vc_tab + li * n_sess;
-        }
-        k_attn_prep<<<dim3(H + HKV, T), kThreads, 0, st>>>(
-            qg, kx, vx, L.q_norm, L.k_norm, q, gate, rows_mode ? nullptr : kc[li], rows_mode ? nullptr : vc[li], H, HKV,
-            HD, m->n_rot, dpos, ctx, m->rope_base, m->eps, d_delta, mtab_now, rs, m->kv_q8);
-        if (T > kGemmT) {
-            // a prompt chunk: flash attention on the tensor cores (q36_attn.cuh), the output gated
-            const int G = H / HKV, tt = q36a::kRows / G;
-            kFaPrompt[m->kv_q8][G - 1]<<<dim3((T + tt - 1) / tt, HKV), 256, sizeof(q36a::FaSmem), st>>>(
-                q, kc[li], vc[li], gate, att, T, H, ctx, (int) p0, 1.0f / sqrtf((float) HD));
-        } else {
-            // flash-decoding over 256-cell chunks (k_attn_dec); the chunk grid covers every cell a row can see
-            // (graph mode: the whole context, past-the-end chunks return at once)
-            const int rows_per = att_rows / H;
-            for (int t0 = 0; t0 < T; t0 += rows_per) {
-                const int nt = std::min(rows_per, T - t0);
-                const int nc = graph_mode
-                                   ? n_chunk
-                                   : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
-                const int nr = rows_mode ? 1 : nt, G = H / HKV;
-                kAttnDec[m->kv_q8][nr - 1]<<<dim3(nc, HKV, rows_mode ? nt : 1), 32 * G, attn_dec_smem(G, nr), st>>>(
-                    q, rows_mode ? nullptr : kc[li], rows_mode ? nullptr : vc[li], dpos, t0, H, ctx,
-                    1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
-                k_attn_merge<<<nt * H, HD, 0, st>>>(pacc, pm, pl, gate, dpos, t0, H, n_chunk, att, rs);
-            }
-        }
-        mm(L.wo, att, y, T);
-        lora_site(att, nullptr, L.wo.n_in, L.wo.n_in, T, {{L.wo.lora, y, N, N}});
-    }
+    if (!L.attn) mixer_gdn(L, li, T, verify);
+    else mixer_attention(L, li, T, p0, dpos, graph_mode);
     add_rms_post(L, T);
     if (!m->moe) {
         dense_ffn(L, T, wn, hout);
         return;
     }
+    ffn_moe(L, li, T, wn, hout);
+}
+
+void Engine::mixer_gdn(const Layer& L, size_t li, int T, bool verify) {
+    const auto& g = m->g;
+    const int N = (int) g.n_embd;
+    const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads;
+    const int C = (int) g.ssm_conv_channels;
+    float* qkv_b = verify ? v_qkv[li] : qkv;
+    float* hc_b = verify ? v_hc[li] : hc;
+    float* al_b = verify ? v_alpha[li] : alpha;
+    float* be_b = verify ? v_beta[li] : beta;
+    prep_in(T);
+    apply(L.qkv, xq, qkv_b, T);
+    apply(L.zg, xq, z, T);
+    lora_site(h, nullptr, N, N, T,
+              {{L.qkv.lora, qkv_b, L.qkv.n_out, L.qkv.n_out}, {L.zg.lora, z, L.zg.n_out, L.zg.n_out}});
+    if (T <= kGemmT) {
+        const float* dab = nullptr;   // the adapters' alpha / beta deltas, added before the epilogues
+        if (lora_live && (L.lora_alpha != nullptr || L.lora_beta != nullptr)) {
+            lora_site(h, nullptr, N, N, T, {{L.lora_alpha, l_dab, 2 * HV, HV}, {L.lora_beta, l_dab + HV, 2 * HV, HV}},
+                      true);
+            dab = l_dab;
+        }
+        k_gdn_ab<<<dim3(rows8(2 * HV), T), kThreads, 0, st>>>(L.alpha, L.beta, h, L.dt, L.ssm_a, al_b, be_b, N, HV,
+                                                              dab);
+    } else {
+        f32mm(L.alpha, h, al_b, N, HV, T);
+        f32mm(L.beta, h, be_b, N, HV, T);
+        lora_site(h, nullptr, N, N, T, {{L.lora_alpha, al_b, HV, HV}, {L.lora_beta, be_b, HV, HV}});
+        k_gdn_gb<<<grid1((int64_t) HV * T), kThreads, 0, st>>>(al_b, L.dt, L.ssm_a, be_b, HV, T);
+    }
+    if (rows_mode) {   // batch rows: a slot's rows (one, or a verify window's two) in sequence on its own state
+        k_conv_seq<<<dim3(C / 128, rows_G), 128, 0, st>>>(nullptr, qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, 1, !verify,
+                                                          d_conv_tab + li * n_sess, d_gslot, d_grow0, d_gcnt);
+        lamina::kernels::fused_gdn_seq(nullptr, hc_b, hc_b + (size_t) HK * 128, hc_b + (size_t) 2 * HK * 128, C, al_b,
+                                       be_b, z, L.ssm_norm, m->eps, gdn_y, HK, HV, 1, !verify, true, st, rows_G,
+                                       d_S_tab + li * n_sess, d_gslot, d_grow0, d_gcnt);
+    } else {
+        // one token, a window or a chunk: the same kernels (every token in one launch each), so a decode step
+        // and a verify window compute bitwise the same rows and the MTP's greedy text is the plain greedy text.
+        // (Lamina's fused single-token kernels are not used here: fused_gdn_conv_l2's 4-tap sum contracts into
+        // FMAs differently from k_conv_seq's, a 1-ulp difference in h that the Q8_1 activation rounding can
+        // turn into a flipped near-tie later; with them the KL is the same, 1.05x / 0.81x the floor, but MTP
+        // would not be exact.) a prompt chunk: tiles of kConvTile tokens
+        // side by side (tile mode); else one block per head walks the tokens
+        const int tiles = (fast_k && T > kGemmT && !verify) ? (T + kConvTile - 1) / kConvTile : 1;
+        // the checkpoints inside the chunk: the state after its first `sr` rows goes into the image
+        // (snap_row), after each later one's rows out through the ring (`marks`).  The scan walks the tokens
+        // one after the other, so it runs in pieces between their rows with the state copied out between two,
+        // the same arithmetic as one launch; the conv history there is the last three inputs before the row
+        // (the image's taken before k_conv_seq moves the history on, which a row under 3 reads; the ring's rows
+        // are 2 or more past it)
+        const int sr = !verify && snap_row > 0 && snap_row < T ? snap_row : 0;
+        float* const image = sr ? reinterpret_cast<float*>(snap + snap_at[li]) : nullptr;
+        const bool mk = sr > 0 && !marks.empty();
+        const size_t cb = (size_t) C * (g.ssm_d_conv - 1), sb = (size_t) HV * g.ssm_state_size * g.ssm_state_size;
+        const size_t ZV = (size_t) HV * g.ssm_state_size;   // a row of z / gdn_y
+        if (sr) k_conv_hist<<<C / 128, 128, 0, st>>>(conv[li], qkv_b, image, C, sr);
+        k_conv_seq<<<dim3(C / 128, tiles), 128, 0, st>>>(conv[li], qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, T, !verify);
+        // a prompt chunk: the column-split delta rule, then the norm; a short one, decode, verify windows and
+        // commits: the decode kernel (one launch: a window's rows are a decode step's rows)
+        const bool cols = T > kGemmT && !verify;
+        auto scan = [&](int a, int b) {   // rows [a, b)
+            if (cols)
+                k_gdn_seq_cols<<<dim3(HV, kGdnColGroups), dim3(128 / kGdnColGroups, 16), 0, st>>>(
+                    S[li], hc_b + (size_t) a * C, C, al_b + (size_t) a * HV, be_b + (size_t) a * HV,
+                    gdn_y + (size_t) a * ZV, HK, HV, b - a);
+            else {
+                const float* const ha = hc_b + (size_t) a * C;   // a row: q | k | v
+                lamina::kernels::fused_gdn_seq(S[li], ha, ha + (size_t) HK * 128, ha + (size_t) 2 * HK * 128, C,
+                                               al_b + (size_t) a * HV, be_b + (size_t) a * HV, z + (size_t) a * ZV,
+                                               L.ssm_norm, m->eps, gdn_y + (size_t) a * ZV, HK, HV, b - a, !verify,
+                                               true, st);
+            }
+        };
+        int from = 0;
+        if (sr) {
+            scan(0, sr);
+            CK(cudaMemcpyAsync(image + cb, S[li], sb * 4, cudaMemcpyDeviceToDevice, st));
+            from = sr;
+        }
+        for (size_t k = 0; mk && k < marks.size(); ++k) {
+            const int slot = ring_take(), r = marks[k].row;
+            float* const part = ring_part(slot);
+            k_conv_hist<<<C / 128, 128, 0, st>>>(conv[li], qkv_b, part, C, r);
+            scan(from, r);
+            CK(cudaMemcpyAsync(part + cb, S[li], sb * 4, cudaMemcpyDeviceToDevice, st));
+            ring_out(slot, marks[k].host + snap_at[li], (cb + sb) * 4, marks[k].buf);
+            from = r;
+        }
+        scan(from, T);
+        if (cols) k_gdn_norm<<<dim3(HV, T), 128, 0, st>>>(gdn_y, z, L.ssm_norm, m->eps, gdn_y, HV);
+    }
+    mm(L.ssm_out, gdn_y, y, T);
+    lora_site(gdn_y, nullptr, L.ssm_out.n_in, L.ssm_out.n_in, T, {{L.ssm_out.lora, y, N, N}});
+}
+
+void Engine::mixer_attention(const Layer& L, size_t li, int T, int64_t p0, const int32_t* dpos, bool graph_mode) {
+    const auto& g = m->g;
+    const int N = (int) g.n_embd;
+    const int H = (int) g.n_head, HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
+    prep_in(T);
+    apply(L.wq, xq, qg, T);
+    apply(L.wk, xq, kx, T);
+    apply(L.wv, xq, vx, T);
+    lora_site(h, nullptr, N, N, T,
+              {{L.wq.lora, qg, L.wq.n_out, L.wq.n_out},
+               {L.wk.lora, kx, L.wk.n_out, L.wk.n_out},
+               {L.wv.lora, vx, L.wv.n_out, L.wv.n_out}});
+    RowSel rs;
+    if (rows_mode) {
+        rs.cell = d_rcell;
+        rs.slot = d_rslot;
+        rs.delta = d_rdelta;
+        rs.kc = d_kc_tab + li * n_sess;
+        rs.vc = d_vc_tab + li * n_sess;
+    }
+    k_attn_prep<<<dim3(H + HKV, T), kThreads, 0, st>>>(
+        qg, kx, vx, L.q_norm, L.k_norm, q, gate, rows_mode ? nullptr : kc[li], rows_mode ? nullptr : vc[li], H, HKV, HD,
+        m->n_rot, dpos, ctx, m->rope_base, m->eps, d_delta, mtab_now, rs, m->kv_q8);
+    if (T > kGemmT) {
+        // a prompt chunk: flash attention on the tensor cores (q36_attn.cuh), the output gated
+        const int G = H / HKV, tt = q36a::kRows / G;
+        kFaPrompt[m->kv_q8][G - 1]<<<dim3((T + tt - 1) / tt, HKV), 256, sizeof(q36a::FaSmem), st>>>(
+            q, kc[li], vc[li], gate, att, T, H, ctx, (int) p0, 1.0f / sqrtf((float) HD));
+    } else {
+        // flash-decoding over 256-cell chunks (k_attn_dec); the chunk grid covers every cell a row can see
+        // (graph mode: the whole context, past-the-end chunks return at once)
+        const int rows_per = att_rows / H;
+        for (int t0 = 0; t0 < T; t0 += rows_per) {
+            const int nt = std::min(rows_per, T - t0);
+            const int nc =
+                graph_mode ? n_chunk : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
+            const int nr = rows_mode ? 1 : nt, G = H / HKV;
+            kAttnDec[m->kv_q8][nr - 1]<<<dim3(nc, HKV, rows_mode ? nt : 1), 32 * G, attn_dec_smem(G, nr), st>>>(
+                q, rows_mode ? nullptr : kc[li], rows_mode ? nullptr : vc[li], dpos, t0, H, ctx,
+                1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
+            k_attn_merge<<<nt * H, HD, 0, st>>>(pacc, pm, pl, gate, dpos, t0, H, n_chunk, att, rs);
+        }
+    }
+    mm(L.wo, att, y, T);
+    lora_site(att, nullptr, L.wo.n_in, L.wo.n_in, T, {{L.wo.lora, y, N, N}});
+}
+
+void Engine::ffn_moe(const Layer& L, size_t li, int T, const float* wn, float* hout) {
+    const auto& g = m->g;
+    const int N = (int) g.n_embd, Kp = (int) m->top_k, FF = (int) g.n_ff, FS = (int) g.n_ff_shexp;
     // routed experts (one token: the router and the shared expert's gate in one product, the gate its last row)
     const bool one = T == 1;
     // a decode batch of up to 8 rows takes the router and the shared expert's gate in one product too (rows of 257)
