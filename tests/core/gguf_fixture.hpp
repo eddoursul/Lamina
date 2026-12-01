@@ -27,6 +27,7 @@ struct Kv {
     uint32_t elem = 4;   ///< arrays: 4 u32 (`arr`) or 8 string (`sarr`)
     std::vector<uint64_t> arr;
     std::vector<std::string> sarr;
+    std::vector<uint8_t> raw;   ///< any type's value as its bytes, written as they are (`raw`)
 };
 // fields set by name: a braced Kv{...} that stops short warns under -Wmissing-field-initializers (clang -Wextra)
 inline Kv make_kv(const std::string& k, uint32_t type) {
@@ -72,6 +73,12 @@ inline Kv strs(const std::string& k, std::vector<std::string> v) {
     return r;
 }
 inline Kv str_array(const std::string& k, std::vector<std::string> v) { return strs(k, std::move(v)); }
+/// A value of any type, `bytes` its encoding (an array's: its element type, its count, its elements)
+inline Kv raw(const std::string& k, uint32_t type, std::vector<uint8_t> bytes) {
+    Kv r = make_kv(k, type);
+    r.raw = std::move(bytes);
+    return r;
+}
 
 struct Tensor {
     std::string name;
@@ -119,7 +126,8 @@ inline Written write(const std::filesystem::path& path, const std::vector<Kv>& k
     for (const auto& k : kv) {
         puts(k.key);
         put32(k.type);
-        if (k.type == 8) puts(k.s);
+        if (!k.raw.empty()) put(k.raw.data(), k.raw.size());
+        else if (k.type == 8) puts(k.s);
         else if (k.type == 2) {
             const uint16_t v = (uint16_t) k.u;
             put(&v, 2);

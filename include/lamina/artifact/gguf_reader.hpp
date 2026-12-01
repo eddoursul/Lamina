@@ -121,8 +121,13 @@ private:
 
 enum class MetaType : uint32_t { U8 = 0, I8, U16, I16, U32, I32, F32, BOOL, STRING, ARRAY, U64, I64, F64 };
 
-inline constexpr uint64_t kMetaArrayKept = 8192;   // of an array's values; prism.hadamard's
-                                                   // are read whole (3,200 signs)
+// An array's values are kept in MetaValue::items where it has kMetaArrayKept or fewer (prism.hadamard's 3,200 signs,
+// a layer list) and the header's room for kept values, kMetaKeptTotal, lasts; a longer one (the vocabulary) keeps
+// none, read from the mapping instead (GgufFile::numbers, find_string).  A value kept takes ~100 bytes, so the room
+// bounds what a header's arrays take whatever their count; kMetaKeysMax bounds its keys.
+inline constexpr uint64_t kMetaArrayKept = 8192;
+inline constexpr uint64_t kMetaKeptTotal = uint64_t{1} << 18;
+inline constexpr uint64_t kMetaKeysMax = uint64_t{1} << 16;
 struct MetaValue {
     MetaType type = MetaType::U32;
     uint64_t u = 0;                  // integer payloads
@@ -130,13 +135,14 @@ struct MetaValue {
     std::string s;                   // string payloads
     MetaType elem = MetaType::U32;   // arrays
     uint64_t count = 0;
-    std::vector<MetaValue> items;
-    uint64_t data = 0;   // an array's first element: its byte offset in the file (GgufFile::numbers)
+    std::vector<MetaValue> items;   // an array's values where it keeps them (kMetaArrayKept), else none
+    uint64_t data = 0;              // an array's first element: its byte offset in the file (GgufFile::numbers)
     bool is_num() const { return type != MetaType::STRING && type != MetaType::ARRAY; }
     double num() const { return (type == MetaType::F32 || type == MetaType::F64) ? f : (double) u; }
 };
 
-inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
+/// A value of type `t` at the cursor; `room`: the values the header's arrays may still keep (kMetaKeptTotal)
+inline MetaValue read_value(Cursor& c, MetaType t, uint64_t& room, int depth = 0) {
     if (depth > 2) throw std::runtime_error("GGUF: array nesting too deep");
     MetaValue v;
     v.type = t;
@@ -163,11 +169,14 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
             v.count = c.read<uint64_t>();
             if (v.count > (1u << 24)) throw std::runtime_error("GGUF: implausible array length");
             v.data = c.pos();
-            v.items.reserve((size_t) std::min<uint64_t>(v.count, kMetaArrayKept));
+            const bool keep = v.count <= kMetaArrayKept && v.count <= room;
+            if (keep) {
+                room -= v.count;
+                v.items.reserve((size_t) v.count);
+            }
             for (uint64_t i = 0; i < v.count; ++i) {
-                MetaValue e = read_value(c, v.elem, depth + 1);
-                if (i < kMetaArrayKept)
-                    v.items.push_back(std::move(e));   // a sample: of the vocabulary the count is what matters
+                MetaValue e = read_value(c, v.elem, room, depth + 1);
+                if (keep) v.items.push_back(std::move(e));
             }
             break;
         }
@@ -195,12 +204,14 @@ inline void read_gguf_header_bytes(const uint8_t* base, uint64_t size, GgufHeade
     if (h.version != 3) throw std::runtime_error("GGUF v" + std::to_string(h.version) + ", this reader handles v3");
     const uint64_t n_tensors = c.read<uint64_t>();
     const uint64_t n_kv = c.read<uint64_t>();
-
+    if (n_kv > kMetaKeysMax)
+        throw std::runtime_error("GGUF: " + std::to_string(n_kv) + " keys, more than " + std::to_string(kMetaKeysMax));
+    uint64_t room = kMetaKeptTotal;
     for (uint64_t i = 0; i < n_kv; ++i) {
         std::string key = c.str();
         MetaType t = (MetaType) c.read<uint32_t>();
         // a key twice is refused, as llama.cpp's gguf refuses it, not one of its values taken by position
-        const auto [at, fresh] = h.meta.emplace(std::move(key), read_value(c, t));
+        const auto [at, fresh] = h.meta.emplace(std::move(key), read_value(c, t, room));
         if (!fresh) throw std::runtime_error("GGUF: duplicate key '" + at->first + "'");
     }
     h.alignment = 32;
@@ -314,7 +325,7 @@ public:
         auto it = meta_.find(key);
         return it == meta_.end() ? nullptr : &it->second;
     }
-    /// A numeric array's every element, read from the mapping (MetaValue keeps the first kMetaArrayKept): integers
+    /// A numeric array's every element, read from the mapping (MetaValue keeps short arrays' alone): integers
     /// sign-extended to 64 bits as MetaValue::u holds them, BOOL as 0 / 1, floats converted.  False when the key is
     /// missing or not an array of numbers.
     bool numbers(const std::string& key, std::vector<uint64_t>* ints, std::vector<double>* reals = nullptr) const {
@@ -393,7 +404,7 @@ public:
         return true;
     }
     /// The index of a string array's first element that starts with `prefix` (`exact`: that is `prefix`), read from
-    /// the mapping (MetaValue keeps the first kMetaArrayKept), or -1
+    /// the mapping (MetaValue keeps short arrays' alone), or -1
     int64_t find_string(const std::string& key, const std::string& prefix, bool exact = false) const {
         const MetaValue* v = get(key);
         if (v == nullptr || v->type != MetaType::ARRAY || v->elem != MetaType::STRING) return -1;

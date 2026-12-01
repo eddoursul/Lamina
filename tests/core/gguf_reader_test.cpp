@@ -10,6 +10,8 @@
 //   * the offsets: in any order and with gaps, each a multiple of the alignment, no two payloads sharing a byte
 //   * type 43: F8_E4M3, or MXFP8 where unsloth's Inkling fork wrote that as 43, told apart by the bytes as the fork
 //     tells them apart
+//   * what a header's values take: an array of more than 8,192 keeps none (read from the file), the header's arrays
+//     keep 2^18 values at most however many and however nested, and 65,536 keys at most
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -17,6 +19,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -265,6 +268,73 @@ void type43(const fs::path& dir) {
     check(read("both-old.gguf", {small, rows, after}, {33, 132, 128}, 64) == "MXFP8 33 MXFP8 132",
           "bytes that fit both beside a tensor MXFP8 alone fits: MXFP8");
 }
+
+/// An array value's encoding: its element type, its count, `n` elements of `size` bytes each holding `byte`
+std::vector<uint8_t> array_bytes(uint32_t elem, uint64_t n, size_t size, uint8_t byte = 7) {
+    std::vector<uint8_t> b(12 + (size_t) n * size, byte);
+    std::memcpy(b.data(), &elem, 4);
+    std::memcpy(b.data() + 4, &n, 8);
+    return b;
+}
+/// The values a metadata value keeps, itself counted
+uint64_t kept(const lamina::MetaValue& v) {
+    uint64_t n = 1;
+    for (const lamina::MetaValue& e : v.items) n += kept(e);
+    return n;
+}
+
+void metadata_room(const fs::path& dir) {
+    std::printf("what a header's values take\n");
+    const uint64_t room = uint64_t{1} << 18;   // the values the header's arrays keep, at most
+    const uint32_t U8 = 0, U32 = 4, ARRAY = 9;
+    try {
+        const fs::path p = small_file(dir, "arrays.gguf",
+                                      {fixture::raw("long", ARRAY, array_bytes(U8, 8193, 1)),
+                                       fixture::raw("short", ARRAY, array_bytes(U32, 8192, 4))});
+        const lamina::GgufFile f(p.string());
+        std::vector<uint64_t> values;
+        check(f.get("long")->count == 8193 && f.get("long")->items.empty() && f.numbers("long", &values) &&
+                  values.size() == 8193 && values.back() == 7,
+              "an array of 8,193 keeps none of its values, and numbers() reads them all from the file");
+        check(f.get("short")->items.size() == 8192, "an array of 8,192 keeps them");
+    } catch (const std::exception& e) {
+        check(false, std::string("arrays: ") + e.what());
+    }
+    // 1,000 arrays of 8,192 one-byte values (8 MB of header): ~100 bytes a value kept
+    try {
+        std::vector<Kv> kv;
+        for (int i = 0; i < 1000; ++i)
+            kv.push_back(fixture::raw("a" + std::to_string(i), ARRAY, array_bytes(U8, 8192, 1)));
+        const fs::path p = small_file(dir, "many.gguf", kv);
+        const lamina::GgufFile f(p.string());
+        uint64_t n = 0;
+        for (const auto& [key, v] : f.metadata()) n += kept(v) - 1;
+        std::vector<uint64_t> last;
+        check(n <= room && f.numbers("a999", &last) && last.size() == 8192,
+              "1,000 arrays of 8,192 keep " + std::to_string(n) + " values (" +
+                  std::to_string(n * sizeof(lamina::MetaValue) >> 20) + " MiB), and the last is read whole");
+    } catch (const std::exception& e) {
+        check(false, std::string("1,000 arrays: ") + e.what());
+    }
+    // an array of 40 arrays of 8,192
+    try {
+        std::vector<uint8_t> nest = array_bytes(ARRAY, 40, 0);
+        for (int i = 0; i < 40; ++i) {
+            const std::vector<uint8_t> inner = array_bytes(U8, 8192, 1);
+            nest.insert(nest.end(), inner.begin(), inner.end());
+        }
+        const fs::path p = small_file(dir, "nested.gguf", {fixture::raw("nest", ARRAY, nest)});
+        const lamina::GgufFile f(p.string());
+        const uint64_t n = kept(*f.get("nest")) - 1;
+        check(n <= room, "an array of 40 arrays of 8,192 keeps " + std::to_string(n) + " values");
+    } catch (const std::exception& e) {
+        check(false, std::string("nested arrays: ") + e.what());
+    }
+    std::vector<Kv> keys;
+    for (int i = 0; i < 65537; ++i) keys.push_back(fixture::u32("k" + std::to_string(i), (uint64_t) i));
+    const std::string e = open_error(small_file(dir, "keys.gguf", keys));
+    check(has(e, "65538 keys, more than 65536"), "a header of 65,538 keys is refused: " + e);
+}
 }   // namespace
 
 int main() {
@@ -275,6 +345,7 @@ int main() {
     scalar_tensor(dir.path);
     offsets(dir.path);
     type43(dir.path);
+    metadata_room(dir.path);
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
 }
