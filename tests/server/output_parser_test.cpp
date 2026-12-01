@@ -51,6 +51,7 @@ const char* const kQwen[] = {
     "x</think>\n\n<function=read_file>\n<parameter=path>\nq.py\n</parameter>\n</function>\n</tool_call>",
     "He wrote \"</think>\" there. Still thinking.</think>\n"
     "Answer: \xC3\xA9 \xE4\xB8\xAD\xE6\x96\x87 \xF0\x9F\x98\x80",
+    "unterminated <tool_call>\n<function=bash>\n<parameter=command>\nls",
     "a</think>\n\n<tool_call>\n<function=edit>\n<parameter=old>\nline1\nline2\n</parameter>\n<parameter=new>\n"
     "new \xC3\xA9 \"q\"\n</parameter>\n<parameter=all>\ntrue\n</parameter>\n</function>\n</tool_call>",
     "no think end, cut off",
@@ -117,6 +118,9 @@ const char* const kQwen[] = {
     "</think>\n\n<tool_call>\n<parameter=get_time>\n<parameter=zone>\nUTC\n</parameter>\n</function>\n"
     "<parameter=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call>",
     "</think>\n\n<tool_call>\n```\nnot json\n```\n</tool_call>",
+    // spaces before a call
+    "</think>\n\nText.  <tool_call>\n<function=get_weather>\n<parameter=city>\nLima\n</parameter>\n</function>\n"
+    "</tool_call>",
 };
 
 // the block form, its tags as text (blocks_control makes them the parser's control characters)

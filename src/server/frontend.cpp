@@ -1770,11 +1770,10 @@ std::vector<Event> OutputParser::feed(std::string_view delta) {
             // prose that names the format; until its follower has arrived it is held, like a partial tag
             std::string after(lstrip(std::string_view(buf_).substr(i + kCallStart.size())));
             const std::string kind = recover_ ? follower(after) : "";
+            // the text before a call, the newlines right before it left out
+            const std::string before(rstrip_chars(std::string_view(buf_).substr(0, i), "\n"));
             if (kind == "param" || kind == "json") {
-                if (i && !strip(std::string_view(buf_).substr(0, i)).empty())
-                    out.push_back({EventKind::kContent,
-                                   track(std::string(rstrip_chars(std::string_view(buf_).substr(0, i), "\n"))),
-                                   nullptr});
+                if (!before.empty()) out.push_back({EventKind::kContent, track(before), nullptr});
                 std::string rest = buf_.substr(i + kCallStart.size());
                 if (kind == "param") {   // <parameter=NAME> as the opener: the call's <function=NAME>
                     const size_t at = rest.size() - after.size();
@@ -1799,9 +1798,7 @@ std::vector<Event> OutputParser::feed(std::string_view delta) {
                 }
                 return out;
             }
-            if (i && !strip(std::string_view(buf_).substr(0, i)).empty())
-                out.push_back({EventKind::kContent,
-                               track(std::string(rstrip_chars(std::string_view(buf_).substr(0, i), "\n"))), nullptr});
+            if (!before.empty()) out.push_back({EventKind::kContent, track(before), nullptr});
             buf_ = buf_.substr(i + kCallStart.size());
             state_ = ParseState::kCall;
         } else if (state_ == ParseState::kJson) {
