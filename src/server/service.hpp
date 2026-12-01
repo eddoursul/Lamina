@@ -263,7 +263,8 @@ public:
     json v1_status();
     std::string render_prompt(const json& messages, const json& tools, const json& kwargs);
     bool short_opening(const json& messages) const;
-    /// the rendered prompt's ids; `videos`: the text each video's template marker becomes (video_text), in order
+    /// the rendered prompt's ids; `videos`: the text each video's template marker becomes (ChatForm::video_text), in
+    /// order
     std::vector<int32_t> encode_prompt(const json& messages, const json& tools, const json& kwargs, bool store = true,
                                        const std::vector<std::string>* videos = nullptr);
     void forget_prompt(const std::vector<int32_t>& ids);
@@ -308,7 +309,6 @@ private:
     /// what a video's template marker becomes in the prompt's text: each group's time and one pad between the
     /// group's tags (Qwen's <|vision_start|> <|vision_end|>; Hy4's picture tags inside its video tags), the pad then
     /// a row a cell as a picture's
-    std::string video_text(const VideoJob& v) const;
     double rate_of(const RequestLive& s, const std::deque<std::pair<double, int64_t>>& rt);
     LiveStatus live_view_locked() const;   ///< live_view() under status_mu
 

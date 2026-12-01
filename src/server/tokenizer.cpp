@@ -205,8 +205,7 @@ std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const std::string& path) {
 
 void Tokenizer::set_chat_template(std::string source) {
     chat_template = std::move(source);
-    hy4 = Hy4Tags::from_template(chat_template);
-    blocks = hy4 ? std::nullopt : BlockTags::from_template(chat_template);
+    form = ChatForm::of_template(chat_template);
 }
 
 int32_t Tokenizer::literal_id(std::string_view text) const {

@@ -39,7 +39,7 @@ struct ToolCallError : std::invalid_argument {
 class ChatTemplate {
 public:
     /// a template and its chat form (Tokenizer::set_chat_template reads both from the source)
-    ChatTemplate(std::string source, std::optional<Hy4Tags> hy4, std::optional<BlockTags> blocks);
+    ChatTemplate(std::string source, ChatForm form);
     ~ChatTemplate();
     /// messages, tools (null: none), add_generation_prompt, the template's other variables (an object)
     std::string render(const json& messages, const json& tools = nullptr, bool add_generation_prompt = true,
@@ -51,8 +51,7 @@ public:
 private:
     json detect_caps() const;
     std::string source_;
-    std::optional<Hy4Tags> hy4_;        ///< Hy4-flash's tags: the probes read their renders translated
-    std::optional<BlockTags> blocks_;   ///< a block form's tags (Inkling 2's): the probes read its calls' JSON
+    ChatForm form_;   ///< the probes read Hy4-flash's renders translated, a block form's calls as their JSON
     std::unique_ptr<jinja::program> prog_;
     json caps_;
 };

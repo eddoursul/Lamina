@@ -180,7 +180,8 @@ std::vector<std::shared_ptr<VideoJob>> Service::plan_videos(json& messages, Canc
             if (why.empty() && vision == nullptr)
                 why = "this server was started without the vision encoder (an image projector beside the model, or "
                       "the config's vision section), so it cannot read videos";
-            if (why.empty() && tok.blocks) why = "this model's chat template has no place for a video";
+            if (why.empty() && tok.form.media_tags().video_pad.empty())
+                why = "this model's chat template has no place for a video";
             if (why.empty() && opt.offline && is_url(src))
                 why = "offline mode cannot download a video URL; send a data: video or a local file instead";
             if (why.empty()) {
@@ -200,22 +201,6 @@ std::vector<std::shared_ptr<VideoJob>> Service::plan_videos(json& messages, Canc
     return out;
 }
 
-std::string Service::video_text(const VideoJob& v) const {
-    // Qwen3VLProcessor's: "<1.5 seconds><|vision_start|>" pads "<|vision_end|>" a pair of frames; the HunYuan
-    // team's HY4 processor's: "<1.5 seconds><｜hy_image▁start｜>" pads "<｜hy_image▁end｜>" a frame, inside the
-    // video's own tags
-    std::string out = tok.hy4 ? tok.hy4->video_start : std::string();
-    for (int g = 0; g < v.groups(); ++g) {
-        char t[64];
-        std::snprintf(t, sizeof t, "<%.1f seconds>", g < (int) v.times.size() ? v.times[(size_t) g] : 0.0);
-        out += t;
-        out += tok.hy4 ? tok.hy4->image_start + tok.hy4->video_pad + tok.hy4->image_end
-                       : std::string("<|vision_start|><|video_pad|><|vision_end|>");
-    }
-    if (tok.hy4) out += tok.hy4->video_end;
-    return out;
-}
-
 Prepared Service::prepare(json& messages, const json& tools, const json& kwargs, std::optional<int64_t> max_new0,
                           const std::optional<std::string>& force, json* req, Cancel* cancel) {
     // -> (ids, thinking, max_new); an unset or non-positive max_new means the rest of the context. `force`: without
@@ -224,7 +209,7 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
     // the videos, planned before the prompt is written: each one's groups and their times are text of it
     const std::vector<std::shared_ptr<VideoJob>> videos = plan_videos(messages, cancel);
     std::vector<std::string> vtext;
-    for (const auto& v : videos) vtext.push_back(video_text(*v));
+    for (const auto& v : videos) vtext.push_back(tok.form.video_text(v->groups(), v->times));
     const std::vector<int32_t> encoded_ids = encode_prompt(messages, tools, kwargs, true, &vtext);
     std::vector<int32_t> ids = encoded_ids;
     // the prompt's end says, where a template decides for itself (a <|think_off|> or <|think_low|> in a message)
@@ -232,13 +217,11 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
     bool thinking_off =
         prompt_end == "</think>\n\n" || (prompt_end != "<think>\n" && jget(kwargs, "enable_thinking").is_boolean() &&
                                          !kwargs["enable_thinking"].get<bool>());
-    if (tok.hy4 && !ids.empty())
-        thinking_off = tok.token_bytes(ids.back()) != tok.hy4->think_open;   // its last tag says
+    if (!ids.empty())
+        if (const std::optional<bool> thinks = tok.form.thinks_after(tok.token_bytes(ids.back())))
+            thinking_off = !*thinks;
     if (force && thinking_off) {
-        const std::vector<int32_t> f = tok.encode(tok.blocks ? qwen_to_blocks(*force, *tok.blocks, false)
-                                                  : tok.hy4  ? qwen_to_hy4(*force, *tok.hy4)
-                                                             : *force,
-                                                  true);
+        const std::vector<int32_t> f = tok.encode(tok.form.to_model(*force, false), true);
         ids.insert(ids.end(), f.begin(), f.end());
     }
     const std::vector<MediaRef> media = media_of(messages);
@@ -252,20 +235,13 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
             throw RequestError(
                 "this server was started without the vision encoder (an image projector beside the model, or the "
                 "config's vision section), so it cannot read images");
-        // a picture's tags: Qwen's, or Hy4's (its template writes the same three), or a block form's (the marker
-        // its template writes after the picture block's tag); a video group's: Qwen's <|vision_start|> and
-        // <|video_pad|>, Hy4's picture start and video pad (video_text)
-        if (pictures && tok.blocks && tok.blocks->image_pad.empty())
+        // a picture's tags and a video group's pad, as the model's chat form writes them
+        const ChatForm::MediaTags tags = tok.form.media_tags();
+        if (pictures && tags.image_pad.empty())
             throw RequestError("this model's chat template has no place for a picture");
-        const std::string pad_tag = tok.blocks ? tok.blocks->image_pad
-                                    : tok.hy4  ? tok.hy4->image_pad
-                                               : "<|image_pad|>",
-                          start_tag = tok.blocks ? tok.blocks->image
-                                      : tok.hy4  ? tok.hy4->image_start
-                                                 : "<|vision_start|>",
-                          vpad_tag = tok.hy4 ? tok.hy4->video_pad : "<|video_pad|>";
-        const int32_t pad = pad_tag.empty() ? -1 : tok.encode(pad_tag, true)[0], start = tok.encode(start_tag, true)[0],
-                      vpad = tok.blocks ? -1 : tok.encode(vpad_tag, true)[0];
+        const int32_t pad = tags.image_pad.empty() ? -1 : tok.encode(tags.image_pad, true)[0],
+                      start = tok.encode(tags.image_start, true)[0],
+                      vpad = tags.video_pad.empty() ? -1 : tok.encode(tags.video_pad, true)[0];
         // an image URL is downloaded first, outside the turn: under it, a slow server held every other request; so
         // are a video's frames read
         std::vector<Medium> items;
@@ -297,10 +273,11 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
         // the records in prompt order: a picture's one, a video's one a group
         std::vector<int64_t> rows;
         for (const EncodedMedium& e : encoded) rows.insert(rows.end(), e.rows.begin(), e.rows.end());
-        // one pad per picture or video group -> one per row; only the markers the template (and video_text) write
-        // (right after their start tag) are media, the same text inside a message stays text
-        const std::vector<int32_t> literal = pad_tag.empty() ? std::vector<int32_t>() : tok.encode(pad_tag, false),
-                                   vliteral = vpad < 0 ? std::vector<int32_t>() : tok.encode(vpad_tag, false);
+        // one pad per picture or video group -> one per row; only the markers the template (and
+        // ChatForm::video_text) write (right after their start tag) are media, the same text inside a message stays
+        // text
+        const std::vector<int32_t> literal = pad < 0 ? std::vector<int32_t>() : tok.encode(tags.image_pad, false),
+                                   vliteral = vpad < 0 ? std::vector<int32_t>() : tok.encode(tags.video_pad, false);
         std::vector<int32_t> out;
         size_t k = 0;
         for (size_t j = 0; j < ids.size(); ++j) {
@@ -660,8 +637,8 @@ private:
 Service::Generation::Generation(Service& svc, const Prepared& p, const json& tools_, json sampling_, Cancel& cancel_,
                                 std::optional<std::string> force_, const Sink& sink_)
     : s(svc), ids(p.ids), thinking(p.thinking), max_new(p.max_new), sampling(std::move(sampling_)), cancel(cancel_),
-      force(std::move(force_)), sink(sink_),
-      parser(make_output_parser(svc.tok.blocks.has_value(), p.thinking, tools_, true, svc.opt.tool_call_recovery)),
+      force(std::move(force_)), sink(sink_), parser(make_output_parser(svc.tok.form.blocks() != nullptr, p.thinking,
+                                                                       tools_, true, svc.opt.tool_call_recovery)),
       detok(svc.tok), tr(trace), waiting(mono_s()), par(svc.engine->batch() > 0), st(par ? own_st : svc.status.cur),
       rt(par ? own_rate : svc.rate), request_id(random_hex(12)), turn(svc.fifo_, std::defer_lock) {
     // the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
@@ -700,8 +677,7 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
     const std::vector<std::string> stop_list = stop_strings(sampling);
     if (!stop_list.empty()) stops.emplace(stop_list);
     if (force && !thinking) {
-        opening = parser->feed(
-            s.tok.blocks ? blocks_control(qwen_to_blocks(*force, *s.tok.blocks, false), *s.tok.blocks) : *force);
+        opening = parser->feed(s.tok.form.to_parser(*force));
         force.reset();
     }
     if (p.media) {   // the request's pictures, taken over (outer_finally gives them back)
@@ -739,8 +715,7 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
 
 std::string Service::Generation::to_model(const std::string& text) {
     // the server's own Qwen-form text (a close of thinking, a forced call's opening) in the model's form
-    if (s.tok.blocks) return qwen_to_blocks(text, *s.tok.blocks, parser->in_block());
-    return s.tok.hy4 ? qwen_to_hy4(text, *s.tok.hy4) : text;
+    return s.tok.form.to_model(text, parser->in_block());
 }
 
 std::vector<Event> Service::Generation::cut(std::vector<Event> evs) {
@@ -949,8 +924,7 @@ bool Service::Generation::on_token(int32_t t) {
             return false;
         }
         if (s.opt.literal_markers && marker_names < kMarkerNames && parser->buf() != kThinkEnd &&
-            names_stop_marker(s.tok.hy4 ? TagTranslator(*s.tok.hy4).text(s.tok.decode(raw_ids)) : s.tok.decode(raw_ids),
-                              parser->state(), s.tok.blocks ? &*s.tok.blocks : nullptr)) {
+            names_stop_marker(s.tok.form.qwen_text(s.tok.decode(raw_ids)), parser->state(), s.tok.form.blocks())) {
             --n;   // its text comes in plain tokens
             named_marker = t;
             return false;

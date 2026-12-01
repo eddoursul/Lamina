@@ -74,8 +74,7 @@ std::string type_of(const json& part) {
 }   // namespace
 
 // ---------------------------------------------------------------------------------------------- template
-ChatTemplate::ChatTemplate(std::string source, std::optional<Hy4Tags> hy4, std::optional<BlockTags> blocks)
-    : source_(std::move(source)), hy4_(std::move(hy4)), blocks_(std::move(blocks)) {
+ChatTemplate::ChatTemplate(std::string source, ChatForm form) : source_(std::move(source)), form_(std::move(form)) {
     jinja::lexer lexer;
     const auto tokens = lexer.tokenize(source_);
     prog_ = std::make_unique<jinja::program>(jinja::parse_from_tokens(tokens));
@@ -132,8 +131,7 @@ std::string ChatTemplate::render(const json& messages, const json& tools, bool a
 json ChatTemplate::detect_caps() const {
     auto render_probe = [&](const json& messages, const json& tools = nullptr) -> std::string {
         try {
-            const std::string r = render(messages, tools);
-            return hy4_ ? TagTranslator(*hy4_).text(r) : r;
+            return form_.qwen_text(render(messages, tools));
         } catch (const std::exception&) {   // a hint only: a template that rejects a feature has it off
             return "";
         }
@@ -162,10 +160,10 @@ json ChatTemplate::detect_caps() const {
         }
         messages.push_back(user);
         const std::string prompt = render_probe(messages, tools);
-        if (blocks_) {   // a block form: each call's JSON after its header
+        if (const BlockTags* b = form_.blocks()) {   // a block form: each call's JSON after its header
             for (int i = 0; i < count; ++i) {
-                const std::string head = blocks_->model + jstr(calls[(size_t) i], "name") + blocks_->call;
-                const size_t at = prompt.find(head), end = at == std::string::npos ? at : prompt.find(blocks_->end, at);
+                const std::string head = b->model + jstr(calls[(size_t) i], "name") + b->call;
+                const size_t at = prompt.find(head), end = at == std::string::npos ? at : prompt.find(b->end, at);
                 json body;
                 if (end == std::string::npos ||
                     !py_loads(prompt.substr(at + head.size(), end - at - head.size()), body) ||
@@ -221,8 +219,9 @@ json ChatTemplate::detect_caps() const {
          {{"role", "assistant"}, {"content", "lamina_caps_answer"}, {"reasoning_content", "lamina_caps_reasoning"}},
          user});
     auto has = [&](const std::string& s, std::string_view x) { return s.find(x) != std::string::npos; };
-    return {{"supports_tools", has(tool_prompt, "lamina_caps_call_0") && has(tool_prompt, "lamina_caps_description") &&
-                                   (blocks_ || (has(tool_prompt, kCallStart) && has(tool_prompt, kFuncStart)))},
+    return {{"supports_tools",
+             has(tool_prompt, "lamina_caps_call_0") && has(tool_prompt, "lamina_caps_description") &&
+                 (form_.blocks() != nullptr || (has(tool_prompt, kCallStart) && has(tool_prompt, kFuncStart)))},
             {"supports_tool_calls", calls_supported(1)},
             {"supports_system_role",
              has(render_probe(json::array({{{"role", "system"}, {"content", "lamina_caps_system"}}, user})),

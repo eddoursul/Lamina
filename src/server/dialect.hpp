@@ -1,10 +1,11 @@
-// src/server/dialect.hpp - the chat forms of a template that are not Qwen's: Hy4-flash's and Inkling 2's (below).
-// Hy4-flash's tags carry the
-// template's suffix (HYTK, ":6124c78e"): reasoning in <think:..>; calls as <tool_calls:..><tool_call:..>NAME
-// <arg_key:..>K</arg_key:..><arg_value:..>V</arg_value:..></tool_call:..></tool_calls:..>; reasoning_effort no_think /
-// low / high / max.  They are translated to Qwen's forms (<think>, <tool_call>\n<function=NAME>\n<parameter=K>\nV\n
-// </parameter>\n</function>\n</tool_call>), which the output parser, the template's probes and the request flow read,
-// and the server's own Qwen-form text (a forced call's opening, the close of thinking) back to Hy4's for a prompt.
+// src/server/dialect.hpp - the chat forms of a template that are not Qwen's: Hy4-flash's and Inkling 2's (below), and
+// ChatForm, the one a template makes, which the server asks for whatever it writes or reads in the model's form.
+// Hy4-flash's tags carry the template's suffix (HYTK, ":6124c78e"): reasoning in <think:..>; calls as
+// <tool_calls:..><tool_call:..>NAME<arg_key:..>K</arg_key:..><arg_value:..>V</arg_value:..></tool_call:..>
+// </tool_calls:..>; reasoning_effort no_think / low / high / max.  They are translated to Qwen's forms (<think>,
+// <tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n</tool_call>), which the output parser,
+// the template's probes and the request flow read, and the server's own Qwen-form text (a forced call's opening, the
+// close of thinking) back to Hy4's for a prompt.
 #pragma once
 
 #include "json.hpp"
@@ -12,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace lamina {
 
@@ -75,5 +77,55 @@ std::string qwen_to_blocks(std::string_view s, const BlockTags& t, bool in_block
 /// a request's template kwargs (Qwen's: enable_thinking false, reasoning_effort low / medium / xhigh) as Inkling 2's
 /// reasoning_effort (none / low / medium / high, the template's default)
 json block_kwargs(const json& kwargs);
+
+/// The chat form a template's tags make: Qwen's (the server's own form, its tags as text), Hy4-flash's (Hy4Tags,
+/// translated to Qwen's and back) or a block form (BlockTags, BlockParser's). Whatever the server writes into a prompt
+/// or reads from a reply in the model's form goes through it. Read once with the template (Tokenizer).
+class ChatForm {
+public:
+    /// a template's form: Hy4-flash's tags, else a block form's, else Qwen's
+    static ChatForm of_template(std::string_view source);
+    const Hy4Tags* hy4() const { return hy4_ ? &*hy4_ : nullptr; }
+    const BlockTags* blocks() const { return blocks_ ? &*blocks_ : nullptr; }
+    bool qwen() const { return !hy4_ && !blocks_; }
+    /// the server's own Qwen-form text (the close of thinking, a forced call's opening) in this form, for a prompt;
+    /// `in_block`: the reply has a block open (a block form's), which that text ends first
+    std::string to_model(std::string_view text, bool in_block) const;
+    /// that text as the output parser reads a reply's (a block form's tags as its control characters)
+    std::string to_parser(std::string_view text) const;
+    /// a model's text with Hy4's tags as Qwen's forms (another form's as it is): what the stop markers' check reads
+    std::string qwen_text(std::string_view text) const;
+    /// a request's template kwargs (Qwen's levels) as this template takes them: Hy4's and a block form's own efforts
+    json kwargs(const json& kwargs) const;
+    /// the tags a prompt's pictures and video groups are written with: a picture's start and its rows' pad, a group's
+    /// pad ("": the template has no place for it)
+    struct MediaTags {
+        std::string image_start, image_pad, video_pad;
+    };
+    MediaTags media_tags() const;
+    /// a video's marker as the template writes it, and what takes its place: its frame groups' text, each its time
+    /// and its pad, in this form's processor's way
+    std::string video_marker() const;
+    std::string video_text(int groups, const std::vector<double>& times) const;
+    /// whether a prompt that ends in this token's text thinks, where the form's last tag says (Hy4's); nullopt: as
+    /// Qwen's form reads it (the prompt's end and the kwargs)
+    std::optional<bool> thinks_after(std::string_view last_piece) const;
+
+    /// a reply's tokens' texts as the output parser reads them: Hy4's tags as Qwen's forms, a block form's as its
+    /// control characters, Qwen's as they are. One a reply (Hy4's translation keeps a call's name open across pieces)
+    class Pieces {
+    public:
+        explicit Pieces(const ChatForm& form);
+        std::string piece(std::string_view s);
+
+    private:
+        const BlockTags* blocks_;
+        std::optional<TagTranslator> tr_;
+    };
+
+private:
+    std::optional<Hy4Tags> hy4_;
+    std::optional<BlockTags> blocks_;
+};
 
 }   // namespace lamina

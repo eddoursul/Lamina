@@ -1455,7 +1455,7 @@ int run(int argc, char** argv) {
         tok->set_chat_template(std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()));
         log_line("chat template: " + u8_str(path));
     }
-    auto tpl = std::make_shared<ChatTemplate>(tok->chat_template, tok->hy4, tok->blocks);
+    auto tpl = std::make_shared<ChatTemplate>(tok->chat_template, tok->form);
     const bool fit = jget(cfg, "fit_max_tokens") != false;
     Service svc(st.engine, *tok, tpl, default_model_name(cfg, tok->architecture), st.vision, st.sampling_defaults, fit);
     try {

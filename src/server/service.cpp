@@ -1386,9 +1386,8 @@ bool Service::short_opening(const json& messages) const {
 }
 
 std::string Service::render_prompt(const json& messages, const json& tools, const json& kwargs) {
-    if (tok.hy4)
-        return tpl->render(messages, tools, true, hy4_kwargs(kwargs));   // its own effort levels, no workarounds
-    if (tok.blocks) return tpl->render(messages, tools, true, block_kwargs(kwargs));
+    if (!tok.form.qwen())
+        return tpl->render(messages, tools, true, tok.form.kwargs(kwargs));   // its own effort levels, no workarounds
     // #458: with effort_end, a request with a non-default effort is rendered as a default one up to the answer (the
     // same prompt start, so the conversation cache keeps it) and its effort follows in a short system turn
     const json& effort = jget(kwargs, "reasoning_effort");
@@ -1430,8 +1429,7 @@ std::vector<int32_t> Service::encode_prompt(const json& messages, const json& to
     }
     if (videos != nullptr && !videos->empty()) {
         // each video's marker, as its template writes it (not a message's literal text), becomes its groups' text
-        const std::string marker = tok.hy4 ? tok.hy4->video_start + tok.hy4->video_pad + tok.hy4->video_end
-                                           : std::string("<|vision_start|><|video_pad|><|vision_end|>");
+        const std::string marker = tok.form.video_marker();
         size_t k = 0, at = 0;
         while ((at = prompt.find(marker, at)) != std::string::npos) {
             const bool literal =

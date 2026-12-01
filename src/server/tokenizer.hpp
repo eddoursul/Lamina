@@ -57,15 +57,14 @@ public:
     /// every literal's text (types 3 and 4)
     const std::vector<std::string>& literals() const { return literal_texts_; }
     size_t max_special_len() const { return max_special_len_; }
-    /// the chat template (the GGUF's, or a config's file in its place) and the chat form its tags make: hy4, blocks
+    /// the chat template (the GGUF's, or a config's file in its place) and the chat form its tags make
     void set_chat_template(std::string source);
 
     std::string chat_template;                    ///< tokenizer.chat_template
     std::string pre;                              ///< tokenizer.ggml.pre
     std::map<std::string, int64_t> special_ids;   ///< tokenizer.ggml.<name>_token_id
     std::string architecture;                     ///< general.architecture
-    std::optional<Hy4Tags> hy4;                   ///< the template's tags when it is Hy4-flash's (dialect.hpp)
-    std::optional<BlockTags> blocks;              ///< the template's tags when a reply is blocks (Inkling 2's)
+    ChatForm form;                                ///< the chat form the template's tags make (dialect.hpp)
 
 private:
     void encode_plain(std::string_view text, std::vector<int32_t>& out) const;
@@ -106,22 +105,15 @@ private:
 /// the text of ids one at a time
 class Detokenizer {
 public:
-    explicit Detokenizer(const Tokenizer& tok) : tok_(tok) {
-        if (tok.hy4) tr_.emplace(*tok.hy4);
-    }
-    /// the token's text; Hy4-flash's tags as Qwen's forms, a block form's as the control characters, which the
-    /// output parser reads
-    std::string push(int32_t id) {
-        std::string s = dec_.push(tok_.token_bytes(id));
-        if (tok_.blocks) return block_piece(s, *tok_.blocks);
-        return tr_ ? tr_->piece(s) : s;
-    }
+    explicit Detokenizer(const Tokenizer& tok) : tok_(tok), pieces_(tok.form) {}
+    /// the token's text as the output parser reads it (ChatForm::Pieces)
+    std::string push(int32_t id) { return pieces_.piece(dec_.push(tok_.token_bytes(id))); }
     bool pending() const { return dec_.pending(); }
 
 private:
     const Tokenizer& tok_;
     Utf8Decoder dec_;
-    std::optional<TagTranslator> tr_;
+    ChatForm::Pieces pieces_;
 };
 
 /// `tok.encode(text, true, plain)` for chat prompts, reusing the ids of an earlier prompt up to a literal boundary

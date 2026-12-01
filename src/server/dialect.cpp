@@ -1,8 +1,9 @@
-// src/server/dialect.cpp - Hy4-flash's and Inkling 2's chat forms against Qwen's (dialect.hpp).
+// src/server/dialect.cpp - Hy4-flash's and Inkling 2's chat forms against Qwen's, ChatForm (dialect.hpp).
 #include "dialect.hpp"
 #include "frontend.hpp"
 
 #include <algorithm>
+#include <cstdio>
 
 namespace lamina {
 
@@ -223,6 +224,75 @@ json block_kwargs(const json& kwargs) {
     if (e.is_string() && e.get_ref<const std::string&>() == "xhigh")
         out["reasoning_effort"] = "high";   // Qwen's top level
     return out;
+}
+
+// ---- the template's form
+ChatForm ChatForm::of_template(std::string_view source) {
+    ChatForm f;
+    f.hy4_ = Hy4Tags::from_template(source);
+    if (!f.hy4_) f.blocks_ = BlockTags::from_template(source);
+    return f;
+}
+
+std::string ChatForm::to_model(std::string_view text, bool in_block) const {
+    if (blocks_) return qwen_to_blocks(text, *blocks_, in_block);
+    return hy4_ ? qwen_to_hy4(text, *hy4_) : std::string(text);
+}
+
+std::string ChatForm::to_parser(std::string_view text) const {
+    // Hy4's reply reaches the parser in Qwen's form already (Pieces)
+    return blocks_ ? blocks_control(qwen_to_blocks(text, *blocks_, false), *blocks_) : std::string(text);
+}
+
+std::string ChatForm::qwen_text(std::string_view text) const {
+    return hy4_ ? TagTranslator(*hy4_).text(text) : std::string(text);
+}
+
+json ChatForm::kwargs(const json& kwargs) const {
+    if (hy4_) return hy4_kwargs(kwargs);
+    return blocks_ ? block_kwargs(kwargs) : kwargs;
+}
+
+ChatForm::MediaTags ChatForm::media_tags() const {
+    // a block form's picture block and the marker its template writes after the block's tag, no place for a video
+    if (blocks_) return {blocks_->image, blocks_->image_pad, ""};
+    if (hy4_) return {hy4_->image_start, hy4_->image_pad, hy4_->video_pad};
+    return {"<|vision_start|>", "<|image_pad|>", "<|video_pad|>"};
+}
+
+std::string ChatForm::video_marker() const {
+    return hy4_ ? hy4_->video_start + hy4_->video_pad + hy4_->video_end
+                : std::string("<|vision_start|><|video_pad|><|vision_end|>");
+}
+
+std::string ChatForm::video_text(int groups, const std::vector<double>& times) const {
+    // Qwen3VLProcessor's: "<1.5 seconds><|vision_start|>" pads "<|vision_end|>" a pair of frames; the HunYuan team's
+    // HY4 processor's: "<1.5 seconds><｜hy_image▁start｜>" pads "<｜hy_image▁end｜>" a frame, inside the video's own
+    // tags
+    std::string out = hy4_ ? hy4_->video_start : std::string();
+    for (int g = 0; g < groups; ++g) {
+        char t[64];
+        std::snprintf(t, sizeof t, "<%.1f seconds>", g < (int) times.size() ? times[(size_t) g] : 0.0);
+        out += t;
+        out += hy4_ ? hy4_->image_start + hy4_->video_pad + hy4_->image_end
+                    : std::string("<|vision_start|><|video_pad|><|vision_end|>");
+    }
+    if (hy4_) out += hy4_->video_end;
+    return out;
+}
+
+std::optional<bool> ChatForm::thinks_after(std::string_view last_piece) const {
+    if (hy4_) return last_piece == hy4_->think_open;   // its last tag says
+    return std::nullopt;
+}
+
+ChatForm::Pieces::Pieces(const ChatForm& form) : blocks_(form.blocks()) {
+    if (form.hy4_) tr_.emplace(*form.hy4_);
+}
+
+std::string ChatForm::Pieces::piece(std::string_view s) {
+    if (blocks_) return block_piece(s, *blocks_);
+    return tr_ ? tr_->piece(s) : std::string(s);
 }
 
 }   // namespace lamina
