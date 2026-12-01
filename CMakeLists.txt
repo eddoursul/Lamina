@@ -356,6 +356,10 @@ if(LAMINA_ENABLE_CUDA)
   # the native pack's token embedding: every type the engine's embedding reads taken (synthetic GGUFs, CPU only)
   add_executable(pack_embed_test tests/core/pack_embed_test.cpp)
   target_link_libraries(pack_embed_test PRIVATE lamina_engine)
+  # the expert arena's reads of the model's file against its blobs, every expert in it and one only in VRAM (a
+  # synthetic GGUF; CPU only: without a GPU the arena stays in pageable memory)
+  add_executable(arena_read_test tests/core/arena_read_test.cpp)
+  target_link_libraries(arena_read_test PRIVATE lamina_engine)
 
   add_executable(disk_tier_test tests/core/disk_tier_test.cpp)
   target_link_libraries(disk_tier_test PRIVATE lamina_core)
@@ -390,6 +394,7 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME tokens_file_test COMMAND tokens_file_test)
     add_test(NAME model_family_test COMMAND model_family_test)
     add_test(NAME pack_embed_test COMMAND pack_embed_test)
+    add_test(NAME arena_read_test COMMAND arena_read_test)
     add_test(NAME control_vector_test COMMAND control_vector_test)
     add_test(NAME hy4_file_check_test COMMAND hy4_file_check_test)
     add_test(NAME inkling2_marks_test COMMAND inkling2_marks_test)
@@ -1097,7 +1102,7 @@ if(LAMINA_BUILD_TESTS)
  output_parser_test jsonschema_suite pool_stress expert_multi_test iq_avx2_parity q8k_quant_parity draft_pass_test
              adaptive_policy_test expert_profile_save_test prompt_cache_spread_test conversation_cache_test disk_tier_test
              control_vector_test hy4_file_check_test inkling2_marks_test model_family_test pack_embed_test
-             tokens_file_test vision_records_test deterministic_adapt_help platform_memory_test
+             arena_read_test tokens_file_test vision_records_test deterministic_adapt_help platform_memory_test
              platform_spill_test pretokenize_parity tokenizer_test sha256_base64_test
              ple_reader_selftest model_config_test params_test bench_test remote_model_test media_path_test
              engine_peer_test prometheus_test

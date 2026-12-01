@@ -798,15 +798,15 @@ bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, st
     }
     for (const GgufSpan& sp : spans) spans_.emplace_back(sp.shard, sp.offset);
 #if !defined(_WIN32)
-    if (!vram_only_.empty())
-        for (const auto& path_s : gguf_) {
-            fds_.push_back(::open(path_s.c_str(), O_RDONLY | O_CLOEXEC));
-            if (fds_.back() < 0) {
-                close();
-                err = "ArenaExpertSource: cannot open " + path_s;
-                return false;
-            }
+    // read_file_blob's: an expert only in VRAM, and any other one LAMINA_LOAD_VERIFY compares after a move
+    for (const auto& path_s : gguf_) {
+        fds_.push_back(::open(path_s.c_str(), O_RDONLY | O_CLOEXEC));
+        if (fds_.back() < 0) {
+            close();
+            err = "ArenaExpertSource: cannot open " + path_s;
+            return false;
         }
+    }
 #endif
     blobs_ = n_layers * n_expert;
     n_expert_ = n_expert;
@@ -899,7 +899,7 @@ bool ArenaExpertSource::read_file_blob(int64_t layer, int64_t expert, uint8_t* d
         const uint64_t from = offset + (uint64_t) expert * per[r];
 #if !defined(_WIN32)
         if (shard >= fds_.size()) {
-            err = "ArenaExpertSource: the model's files are open only with experts only in VRAM";
+            err = "ArenaExpertSource: the model's files are not open";
             return false;
         }
         for (uint64_t got = 0; got < per[r];) {
