@@ -133,7 +133,7 @@ inline Written write(const std::filesystem::path& path, const std::vector<Kv>& k
     uint64_t at = 0;
     for (const auto& t : ts) {
         lamina::TensorInfo info;
-        info.shape = t.shape;
+        info.shape = t.shape.empty() ? std::vector<uint64_t>{1} : t.shape;   // no dimensions: a scalar, one value
         info.type = t.type;
         const uint64_t n = lamina::tensor_payload_bytes(info);
         if (n == 0) throw std::runtime_error("fixture: " + t.name + " has no whole-block byte count");

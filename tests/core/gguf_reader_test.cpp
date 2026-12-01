@@ -6,6 +6,7 @@
 //   * the errors name the file: a bad magic, a truncated header, an empty file, a missing one, a split model's bad
 //     shard; a header read without a file (gguf_header_length) names none
 //   * the header's refusals as llama.cpp's gguf: a key twice
+//   * a tensor of no dimensions (a 0-d array gguf-py wrote) read as ggml reads it: one value
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -175,6 +176,23 @@ void header_refusals(const fs::path& dir) {
     check(has(e, "duplicate key 'general.architecture'") && has(e, twice.string()),
           "a key twice is refused, by its name: " + e);
 }
+
+void scalar_tensor(const fs::path& dir) {
+    std::printf("a tensor of no dimensions\n");
+    const fs::path p = small_file(dir, "scalar.gguf", {}, {{"s.weight", {}, 0, 5}, {"t.weight", {32}, 0, 1}});
+    try {
+        const lamina::GgufModel m({p.string()});
+        size_t s = 0;
+        const lamina::TensorInfo* t = m.find("s.weight", &s);
+        const uint8_t* d = t ? m.shard(s).tensor_data(*t) : nullptr;
+        check(t && t->shape == std::vector<uint64_t>{1} && t->elements() == 1 &&
+                  lamina::tensor_payload_bytes(*t) == 4 && m.in_bounds(*t, s) && d[0] == fixture::pattern(5, 0) &&
+                  d[3] == fixture::pattern(5, 3),
+              "a scalar reads as one value of shape [1], its 4 bytes inside the file");
+    } catch (const std::exception& e) {
+        check(false, std::string("a scalar reads as one value: ") + e.what());
+    }
+}
 }   // namespace
 
 int main() {
@@ -182,6 +200,7 @@ int main() {
     type_table();
     errors_name_the_file(dir.path);
     header_refusals(dir.path);
+    scalar_tensor(dir.path);
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
 }

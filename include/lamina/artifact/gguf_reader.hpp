@@ -58,7 +58,7 @@ namespace lamina {
 
 struct TensorInfo {
     std::string name;
-    std::vector<uint64_t> shape;   // GGUF order: dim 0 varies fastest
+    std::vector<uint64_t> shape;   // GGUF order: dim 0 varies fastest; a scalar's {1}
     uint32_t type = 0;
     uint64_t offset = 0;
     uint64_t elements() const {
@@ -199,9 +199,10 @@ inline void read_gguf_header_bytes(const uint8_t* base, uint64_t size, GgufHeade
         t.name = c.str();
         if (!names.insert(t.name).second) throw std::runtime_error("GGUF: duplicate tensor name '" + t.name + "'");
         const uint32_t nd = c.read<uint32_t>();
-        if (nd == 0 || nd > 4) throw std::runtime_error("GGUF: bad n_dims for " + t.name);
+        if (nd > 4) throw std::runtime_error("GGUF: bad n_dims for " + t.name);
         t.shape.resize(nd);
         for (uint32_t d = 0; d < nd; ++d) t.shape[d] = c.read<uint64_t>();
+        if (nd == 0) t.shape = {1};   // a scalar (gguf-py writes a 0-d array so), one value as ggml reads it
         t.type = c.read<uint32_t>();
         t.offset = c.read<uint64_t>();
         h.tensors.push_back(std::move(t));
