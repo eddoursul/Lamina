@@ -8,6 +8,8 @@
 //   * the header's refusals as llama.cpp's gguf: a key twice
 //   * a tensor of no dimensions (a 0-d array gguf-py wrote) read as ggml reads it: one value
 //   * the offsets: in any order and with gaps, each a multiple of the alignment, no two payloads sharing a byte
+//   * type 43: F8_E4M3, or MXFP8 where unsloth's Inkling fork wrote that as 43, told apart by the bytes as the fork
+//     tells them apart
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -90,12 +92,12 @@ void type_table() {
     std::printf("the type table\n");
     using T = lamina::GgmlType;
     // every id GgmlType holds: a name and a block size
-    const int ids[] = {T::F32,     T::F16,   T::Q4_0,   T::Q4_1,    T::Q5_0,   T::Q5_1,   T::Q8_0,    T::Q8_1,
-                       T::Q2_K,    T::Q3_K,  T::Q4_K,   T::Q5_K,    T::Q6_K,   T::Q8_K,   T::IQ2_XXS, T::IQ2_XS,
-                       T::IQ3_XXS, T::IQ1_S, T::IQ4_NL, T::IQ3_S,   T::IQ2_S,  T::IQ4_XS, T::I8,      T::I16,
-                       T::I32,     T::I64,   T::F64,    T::IQ1_M,   T::BF16,   T::TQ1_0,  T::TQ2_0,   T::MXFP4,
-                       T::NVFP4,   T::Q1_0,  T::Q2_0,   T::F8_E4M3, T::PTQ1_0, T::TQ2_T,  T::TQK6,    T::TQK7,
-                       T::TQP5,    T::TQP6,  T::TQP7};
+    const int ids[] = {T::F32,     T::F16,   T::Q4_0,   T::Q4_1,    T::Q5_0,  T::Q5_1,   T::Q8_0,    T::Q8_1,
+                       T::Q2_K,    T::Q3_K,  T::Q4_K,   T::Q5_K,    T::Q6_K,  T::Q8_K,   T::IQ2_XXS, T::IQ2_XS,
+                       T::IQ3_XXS, T::IQ1_S, T::IQ4_NL, T::IQ3_S,   T::IQ2_S, T::IQ4_XS, T::I8,      T::I16,
+                       T::I32,     T::I64,   T::F64,    T::IQ1_M,   T::BF16,  T::TQ1_0,  T::TQ2_0,   T::MXFP4,
+                       T::NVFP4,   T::Q1_0,  T::Q2_0,   T::F8_E4M3, T::MXFP8, T::PTQ1_0, T::TQ2_T,   T::TQK6,
+                       T::TQK7,    T::TQP5,  T::TQP6,   T::TQP7};
     std::string unnamed, unsized;
     for (const int id : ids) {
         int el = 0, by = 0;
@@ -222,6 +224,47 @@ void offsets(const fs::path& dir) {
     const std::string e4 = at("same.gguf", {64, 64});
     check(has(e4, "runs into"), "two payloads at one offset: " + e4);
 }
+
+void type43(const fs::path& dir) {
+    std::printf("type 43: F8_E4M3, or MXFP8 as unsloth's Inkling fork wrote it\n");
+    using T = lamina::GgmlType;
+    const Tensor rows = {"m.weight", {64, 2}, T::F8_E4M3, 1};   // 128 values: F8_E4M3 128 bytes, MXFP8 132
+    const Tensor small = {"s.weight", {32}, T::F8_E4M3, 2};     // 32 values: 32 bytes or 33
+    const Tensor after = {"n.weight", {32}, T::F32, 3};
+    // the type each type-43 tensor reads as, or the refusal
+    auto read = [&](const char* name, std::vector<Tensor> ts, std::vector<uint64_t> sizes, uint64_t alignment,
+                    std::vector<Kv> kv = {}) -> std::string {
+        kv.insert(kv.begin(), fixture::str("general.architecture", "test"));
+        if (alignment != 32) kv.push_back(fixture::u32("general.alignment", alignment));
+        fixture::Layout lay;
+        lay.sizes = std::move(sizes);
+        lay.alignment = alignment;
+        fixture::write(dir / name, kv, ts, 0, lay);
+        try {
+            const lamina::GgufModel m({(dir / name).string()});
+            std::string types;
+            for (const lamina::TensorInfo& t : m.shard(0).tensors())
+                if (t.type != T::F32)
+                    types += (types.empty() ? "" : " ") + std::string(t.type_name()) + " " +
+                             std::to_string(lamina::tensor_payload_bytes(t)) + (m.in_bounds(t, 0) ? "" : " out");
+            return types;
+        } catch (const std::exception& e) {
+            return e.what();
+        }
+    };
+    check(read("mx.gguf", {rows, after}, {132, 128}, 32) == "MXFP8 132", "MXFP8's bytes before the next tensor: MXFP8");
+    check(read("f8.gguf", {rows, after}, {128, 128}, 32) == "F8_E4M3 128", "F8_E4M3's bytes: F8_E4M3");
+    check(read("mx-last.gguf", {after, rows}, {128, 132}, 32) == "MXFP8 132", "MXFP8's bytes at the file's end: MXFP8");
+    check(read("f8-last.gguf", {after, rows}, {128, 128}, 32) == "F8_E4M3 128", "F8_E4M3's at the file's end: F8_E4M3");
+    // 32 values at a 64-byte alignment pad to 64 bytes either way: the rest of the file decides, or nothing does
+    const std::string both = read("both.gguf", {small, after}, {32, 128}, 64);
+    check(has(both, "s.weight has type 43, and its bytes fit both"), "bytes that fit both, nothing else: refused");
+    check(read("both-ftype.gguf", {small, after}, {32, 128}, 64, {fixture::u32("general.file_type", 42)}) ==
+              "F8_E4M3 32",
+          "bytes that fit both in a MOSTLY_F8_E4M3 file: F8_E4M3");
+    check(read("both-old.gguf", {small, rows, after}, {33, 132, 128}, 64) == "MXFP8 33 MXFP8 132",
+          "bytes that fit both beside a tensor MXFP8 alone fits: MXFP8");
+}
 }   // namespace
 
 int main() {
@@ -231,6 +274,7 @@ int main() {
     header_refusals(dir.path);
     scalar_tensor(dir.path);
     offsets(dir.path);
+    type43(dir.path);
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
 }

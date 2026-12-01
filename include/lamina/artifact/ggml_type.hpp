@@ -18,10 +18,12 @@ inline constexpr int kQ8_1Bytes = 36;    // block_q8_1
 inline constexpr int kQ8KValues = 256;   // QK_K
 inline constexpr int kQ8KBytes = 292;    // block_q8_K
 
-// ggml.h's enum ggml_type (model_check.cpp static_asserts the ids it shares) and the ids of the forks this engine
-// reads: Q2_0 (42) is PrismML's ternary 2-bit encoding, F8_E4M3 (43) one byte a value with no scale, 143-149
-// Agention's APR trellis types (the engine's kernels take TQP5-TQP7, Gyro-L's).  Unscoped in a struct: the names
-// are scoped, the values compare and switch as the int literals they name.
+// ggml.h's enum ggml_type (model_check.cpp static_asserts the ids it shares with the build's ggml): Q2_0 (42) is
+// PrismML's ternary 2-bit encoding, F8_E4M3 (43) one byte a value with no scale, mainline's since after the build's
+// ggml; and the forks' ids this engine names: 143-149 Agention's APR trellis types (the engine's kernels take
+// TQP5-TQP7, Gyro-L's), MXFP8 (63) unsloth's Inkling fork's, which wrote it as 43 before mainline took 43 (GgufFile
+// tells the two apart by their bytes).  Unscoped in a struct: the names are scoped, the values compare and switch as
+// the int literals they name.
 struct GgmlType {
     enum : int {
         F32 = 0,
@@ -60,6 +62,7 @@ struct GgmlType {
         Q1_0 = 41,
         Q2_0 = 42,
         F8_E4M3 = 43,
+        MXFP8 = 63,
         PTQ1_0 = 143,
         TQ2_T = 144,
         TQK6 = 145,
@@ -109,6 +112,7 @@ inline const char* ggml_type_name(uint32_t t) {
         case GgmlType::Q1_0: return "Q1_0";
         case GgmlType::Q2_0: return "Q2_0";
         case GgmlType::F8_E4M3: return "F8_E4M3";
+        case GgmlType::MXFP8: return "MXFP8";
         // Agention's llama.cpp fork: the APR trellis expert types (the engine's kernels: TQP5-TQP7, Gyro-L's)
         case GgmlType::PTQ1_0: return "PTQ1_0";
         case GgmlType::TQ2_T: return "TQ2_T";
@@ -255,6 +259,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         case GgmlType::MXFP4:   // one E8M0 scale + 16 bytes of 4-bit values (Qwen3.6's MXFP4_MOE experts)
             elems = 32;
             bytes = 17;
+            return true;
+        case GgmlType::MXFP8:   // one E8M0 scale + 32 E4M3 values
+            elems = 32;
+            bytes = 33;
             return true;
         case GgmlType::Q2_0:
             elems = 64;

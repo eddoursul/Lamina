@@ -496,6 +496,64 @@ private:
             if (!tensors_.empty()) throw std::runtime_error(path_ + ": GGUF: data section starts past EOF");
             data_start_ = size_;
         }
+        resolve_type43();
+    }
+
+    /// unsloth's Inkling fork wrote MXFP8 (33 bytes a 32 values) as type 43 until mainline took 43 for F8_E4M3 (one
+    /// byte a value; the fork's MXFP8 is 63 since).  A type-43 tensor is MXFP8 where the bytes it spans in the data
+    /// section fit MXFP8 and not F8_E4M3, as the fork's own reader tells them apart: the span to the next tensor in
+    /// data order equals the padded size, the last one's lies between the size and the padded size.  Where both fit
+    /// (a small tensor at an alignment above 32), the rest of the file decides: a type-43 tensor that fits one alone,
+    /// a type-63 tensor or general.file_type 42 (MOSTLY_F8_E4M3); with nothing to go on the file is refused, not
+    /// guessed.
+    void resolve_type43() {
+        enum Fit { None, F8, Mx, Both };
+        const uint64_t data_end = size_ - data_start_;
+        std::vector<uint64_t> offsets;
+        offsets.reserve(tensors_.size());
+        for (const TensorInfo& t : tensors_) offsets.push_back(t.offset);
+        std::sort(offsets.begin(), offsets.end());
+        auto pad = [&](uint64_t n) { return (n + alignment_ - 1) / alignment_ * alignment_; };
+        std::vector<Fit> fit(tensors_.size(), None);
+        bool old_ids = false, new_ids = false;
+        for (size_t i = 0; i < tensors_.size(); ++i) {
+            const TensorInfo& t = tensors_[i];
+            if (t.type == GgmlType::MXFP8) new_ids = true;
+            if (t.type != GgmlType::F8_E4M3) continue;
+            const uint64_t f8 = tensor_payload_bytes(t);
+            if (f8 == 0 || t.shape[0] % 32 != 0) {   // (no whole MXFP8 rows)
+                fit[i] = F8;
+                new_ids = true;
+                continue;
+            }
+            const uint64_t mx = f8 / 32 * 33;
+            const auto next = std::upper_bound(offsets.begin(), offsets.end(), t.offset);
+            bool fits_mx = false, fits_f8 = false;
+            if (next != offsets.end()) {
+                fits_mx = *next - t.offset == pad(mx);
+                fits_f8 = *next - t.offset == pad(f8);
+            } else {
+                const uint64_t span = data_end > t.offset ? data_end - t.offset : 0;
+                fits_mx = span >= mx && span <= pad(mx);
+                fits_f8 = span >= f8 && span <= pad(f8);
+            }
+            fit[i] = fits_mx && fits_f8 ? Both : fits_mx ? Mx : fits_f8 ? F8 : None;
+            old_ids = old_ids || fit[i] == Mx;
+            new_ids = new_ids || fit[i] == F8;
+        }
+        if (const MetaValue* ft = get("general.file_type"); ft && ft->type == MetaType::U32 && ft->u == 42)
+            new_ids = true;
+        for (size_t i = 0; i < tensors_.size(); ++i) {
+            if (fit[i] == Both) {
+                if (old_ids == new_ids)
+                    throw std::runtime_error(path_ + ": GGUF: " + tensors_[i].name +
+                                             " has type 43, and its bytes fit both MXFP8 (43 in the files unsloth's "
+                                             "Inkling fork wrote before mainline took 43) and F8_E4M3 at alignment " +
+                                             std::to_string(alignment_) + "; nothing else in the file tells which");
+                fit[i] = old_ids ? Mx : F8;
+            }
+            if (fit[i] == Mx) tensors_[i].type = GgmlType::MXFP8;
+        }
     }
 
     std::string path_;
