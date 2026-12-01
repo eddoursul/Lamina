@@ -980,6 +980,10 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
   add_executable(output_parser_test tests/server/output_parser_test.cpp)
   target_link_libraries(output_parser_test PRIVATE lamina_text)
   add_test(NAME output_parser_test COMMAND output_parser_test)
+  # the Python-compatible layer against Python's jsonschema over the JSON-Schema-Test-Suite (tests/server/
+  # jsonschema_suite.jsonl: tools/jsonschema_suite.py) (CPU only)
+  add_test(NAME jsonschema_suite COMMAND lamina-check expect
+           ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/jsonschema_suite.jsonl)
   # the pre-tokenizers and the code point tables against llama.cpp's src/unicode.cpp, this test's alone (CPU only)
   add_library(llama_unicode_ref STATIC ${_lamina_llama_root}/src/unicode.cpp ${_lamina_llama_root}/src/unicode-data.cpp)
   target_include_directories(llama_unicode_ref PUBLIC ${_lamina_llama_root})
@@ -1089,7 +1093,7 @@ endif()
 # The tests that need no GPU (nor a CUDA driver): `ctest -L cpu`, what CI runs (.github/workflows/build.yml)
 if(LAMINA_BUILD_TESTS)
   foreach(_t suffix_drafter_test gpu_cards_test bf16_bits_test prompt_plan_test tool_args_test block_form_test
-             output_parser_test pool_stress expert_multi_test iq_avx2_parity q8k_quant_parity draft_pass_test
+ output_parser_test jsonschema_suite pool_stress expert_multi_test iq_avx2_parity q8k_quant_parity draft_pass_test
              adaptive_policy_test expert_profile_save_test prompt_cache_spread_test conversation_cache_test disk_tier_test
              control_vector_test hy4_file_check_test inkling2_marks_test model_family_test pack_embed_test
              deterministic_adapt_help platform_memory_test
