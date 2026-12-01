@@ -283,9 +283,9 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
     // cache, which reads ahead, or past it), each layer's block allocated on a thread of its own as the reads come to
     // it; BF16 experts made Q8_0 from the mapping after
     struct Src {
-        Layer* y;
-        const uint8_t *g, *u, *d;
-        size_t gsz, dsz;
+        Layer* y = nullptr;
+        const uint8_t *g = nullptr, *u = nullptr, *d = nullptr;
+        size_t gsz = 0, dsz = 0;
         bool bf16 = false;        // BF16 experts (the MTP block's): each matrix quantized to Q8_0 into the blob
         std::string gp, up, dp;   // the shards that hold the three tensors, and their places in them
         uint64_t go = 0, uo = 0, dof = 0;
@@ -306,13 +306,11 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
         if (y.dense) continue;
         const std::string p = "blk." + std::to_string(y.il) + ".";
         const lamina::TensorInfo *tg = nullptr, *tu = nullptr, *td = nullptr;
-        Src s{&y,
-              L.host(p + "ffn_gate_exps.weight", &tg),
-              L.host(p + "ffn_up_exps.weight", &tu),
-              L.host(p + "ffn_down_exps.weight", &td),
-              0,
-              0,
-              false};
+        Src s;
+        s.y = &y;
+        s.g = L.host(p + "ffn_gate_exps.weight", &tg);
+        s.u = L.host(p + "ffn_up_exps.weight", &tu);
+        s.d = L.host(p + "ffn_down_exps.weight", &td);
         s.go = file_at(p + "ffn_gate_exps.weight", s.gp);
         s.uo = file_at(p + "ffn_up_exps.weight", s.up);
         s.dof = file_at(p + "ffn_down_exps.weight", s.dp);

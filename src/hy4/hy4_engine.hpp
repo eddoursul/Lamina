@@ -248,8 +248,7 @@ struct Engine {
                                                          "the indexer",
                                                          "the attention",
                                                          "v_b, the gate and the output",
-                                                         "the router, routed_down "
-                                                         "and the copies",
+                                                         "the router, routed_down and the copies",
                                                          "its routed experts",
                                                          "the shared expert",
                                                          "the MoE's end",
