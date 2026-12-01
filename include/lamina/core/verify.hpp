@@ -80,8 +80,8 @@ public:
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
 
-    /// `max_t` <= kVerifyMaxT.  `embed`: the token embedding (kept while this is used).  `head` may be null (the
-    /// canonical head is then run per token).
+    /// `max_t` <= kVerifyMaxT.  `embed`: the token embedding (kept while this is used).  `head`: the model's native
+    /// head, which every window's graph ends with (without it no window is captured).
     bool init(const WeightTable& wt, const NativeEmbed& embed, const ModelGeometry& g, SessionState& ss,
               const VerifyHits& hits, const NativeHead* head, int max_t, std::string& err);
 
@@ -146,7 +146,7 @@ public:
     /// (`ExpertDispatch::plan`) before the first `run`.
     GpuPlanSink* plan_sink() { return &sink_; }
     /// Split the window into two token groups and pipeline the CPU experts of one with the GPU work
-    /// of the other (default on).  Set before the first `run`.
+    /// of the other (off by default: --spec-split).  Set before the first `run`.
     void set_split(bool on) { split_ = on; }
     /// How the PCIe share of the misses reaches the GPU: 0 = DMA into staging (the copy engine works
     /// beside the CPU; best when the CPU is compute-bound, the i-quants), 1 = the grouped kernel reads the mapped
