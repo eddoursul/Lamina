@@ -52,7 +52,7 @@ public:
     /// the next stage's first, the last stage's to the model's end, on `device` with its cache `cache` and residency
     /// `res` (n_layers x n_expert).  `offload`: a runner on another GPU for the experts its cache lacks (initialized by
     /// the caller with `device` as its caller's, bound before each prompt), or null: they stream to it over its own
-    /// link, an x16 one (ExpertRunner::set_fast_link), and its
+    /// link (ExpertRunner::set_incremental), and its
     /// GPU's queue is kept short (it runs other stages' shares).
     struct Stage {
         int64_t first = 0;
@@ -60,6 +60,7 @@ public:
         const core::ExpertCache* cache = nullptr;
         const int32_t* res = nullptr;
         ExpertRunner* offload = nullptr;
+        TransferPolicy transfer;
     };
     /// A stage's memory for a prompt: lent slots of its GPU's cache.
     struct Region {

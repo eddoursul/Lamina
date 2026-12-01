@@ -25,6 +25,17 @@ bool SlotLoan::plan(uint64_t need) {
     return first >= 0;
 }
 
+bool SlotLoan::plan_prefetch(uint64_t need, uint64_t fixed) {
+    const int64_t retained = std::max<int64_t>(128, keep);
+    const uint64_t room = retained <= cache->slots() ? (uint64_t) cache->bytes() - offset(retained) : 0;
+    uint64_t bytes = 0;
+    if (!lamina::prefill::fit_prefetch(fixed, need, room, bytes)) {
+        first = -1;
+        return false;
+    }
+    return plan(bytes);
+}
+
 void* SlotLoan::base() const { return first >= 0 ? (void*) cache->device_slot(first) : nullptr; }
 
 uint64_t SlotLoan::bytes() const { return first >= 0 ? (uint64_t) cache->bytes() - offset(first) : 0; }
@@ -144,7 +155,12 @@ bool PromptBuffers::take(int64_t chunk, std::string& err, const std::vector<uint
     const uint64_t need2 = lend2 ? offload->bytes_for(chunk, loan.res ? loan.res->data() : nullptr) : 0;
     split_regions.clear();
     if (lend) {
-        loan.plan(need);
+        const uint64_t fixed =
+            lamina::prefill::Prefill::bytes_needed(*g, *lay, *ss, chunk, offload != nullptr, helping ? 1 : 0);
+        if (!loan.plan_prefetch(need, fixed)) {
+            err = "prompt buffers no longer fit in the main GPU's lendable cache";
+            return false;
+        }
         loan.lend();
     }
     // no loan (none, or not this prompt's bytes): the runner's own buffers, carved for this chunk as a loan is,
@@ -162,7 +178,11 @@ bool PromptBuffers::take(int64_t chunk, std::string& err, const std::vector<uint
     bool with_split = want && lend2 && loan2.plan(r2 + r2m + up(split_need.back()));
     if (with_split && mid) with_split = borrow3 && loan3.plan(h3 + up(split_need.front()));
     if (lend2) {
-        if (!with_split) loan2.plan(need2);
+        if (!with_split && !loan2.plan_prefetch(need2, lamina::prefill::ExpertRunner::bytes_needed(
+                                                           *lay, chunk, g->n_expert, true, true))) {
+            err = "prompt buffers no longer fit in the offload GPU's lendable cache";
+            return false;
+        }
         loan2.lend();
     }
     if (!(with_split && mid)) {

@@ -45,8 +45,8 @@ static_assert(EPS == (float) kCompiledGeometry.rms_eps && N == kCompiledGeometry
                   NH == kCompiledGeometry.n_head && NKV == kCompiledGeometry.n_head_kv &&
                   HD == kCompiledGeometry.head_dim && FF_SH == kCompiledGeometry.n_ff_shexp,
               "the prompt path is compiled for core/geometry.hpp");
-constexpr int64_t SUB = 2048;        // tokens of a sub-chunk: everything but the routed experts
-constexpr int64_t kIdxRow = 128;     // an indexer key's floats (idx_raw's rows)
+constexpr int64_t SUB = ExpertRunner::kInputPieceTokens;   // everything but the routed experts
+constexpr int64_t kIdxRow = 128;                           // an indexer key's floats (idx_raw's rows)
 constexpr int kMarkSlots = 2;        // set_marks: device buffers a layer's part leaves through, in turn
 constexpr int64_t SEL_BATCH = 256;   // queries per block-score launch
 constexpr int64_t SC = lamina::kernels::kStepCount;   // a position's QSA step record (int32 words)
@@ -259,7 +259,9 @@ struct Prefill::Impl {
     bool out_live = false;
     int run_end = -1;   // set_run_end: what out_end is told of a chunk (-1: whether it ends this run() call)
     std::vector<cudaEvent_t> in_ev;
-    bool fast_local = false;   // set_fast_link
+    bool incremental_local = false;   // set_incremental
+    TransferWindow transfer_window;
+    cudaEvent_t transfer_start = nullptr, transfer_end = nullptr;
     // set_pacing: the sections of work queued on its GPU ahead of it (0: as fast as the host goes), an event a section
     int pacing = 0;
     std::vector<cudaEvent_t> pace_ev;
@@ -292,6 +294,8 @@ Prefill::~Prefill() {
     if (m.xfer) cudaStreamSynchronize(m.xfer);
     if (m.xsum) cudaStreamSynchronize(m.xsum);
     if (m.ck_s) cudaStreamSynchronize(m.ck_s);
+    if (m.transfer_start) cudaEventDestroy(m.transfer_start);
+    if (m.transfer_end) cudaEventDestroy(m.transfer_end);
     if (m.ev_mixed) cudaEventDestroy(m.ev_mixed);
     if (m.ev_routed) cudaEventDestroy(m.ev_routed);
     if (m.ck_ev) cudaEventDestroy(m.ck_ev);
@@ -342,7 +346,9 @@ bool Prefill::init(const core::WeightTable& wt, const core::NativeEmbed& embed, 
     for (auto* v : {&m.ev_in, &m.ev_piece, &m.ev_written, &m.ev_out, &m.pace_ev})
         for (cudaEvent_t& e : *v)
             pieces = pieces && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
-    if (!pieces || cudaStreamCreateWithFlags(&m.xfer, cudaStreamNonBlocking) != cudaSuccess ||
+    if (!pieces || cudaEventCreate(&m.transfer_start) != cudaSuccess ||
+        cudaEventCreate(&m.transfer_end) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&m.xfer, cudaStreamNonBlocking) != cudaSuccess ||
         cudaStreamCreateWithFlags(&m.xsum, cudaStreamNonBlocking) != cudaSuccess ||
         cudaStreamCreateWithFlags(&m.ck_s, cudaStreamNonBlocking) != cudaSuccess ||
         cudaEventCreateWithFlags(&m.ck_ev, cudaEventDisableTiming) != cudaSuccess ||
@@ -443,9 +449,11 @@ bool Prefill::checkpoint_wait() {
     for (bool& u : m.mk_used) u = false;
     return ok;
 }
-void Prefill::set_fast_link(bool on) {
-    impl_->fast_local = on;
-    impl_->local.set_fast_link(on);
+void Prefill::set_transfer(TransferPolicy policy) { impl_->local.set_transfer(policy); }
+
+void Prefill::set_incremental(bool on) {
+    impl_->incremental_local = on;
+    impl_->local.set_incremental(on);
 }
 float* Prefill::residual() const { return impl_->b.R; }
 void Prefill::set_in_events(const cudaEvent_t* ev, int64_t n) { impl_->in_ev.assign(ev, ev + n); }
@@ -707,6 +715,11 @@ bool Prefill::ChunkRun::run() {
         err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    if (m.transfer_window.finish()) {
+        streamer->set_overlap(m.transfer_window.us_per_token);
+        std::fprintf(stderr, "lamina: prompt dense window %.2f us/token, layers %lld-%lld (next binding)\n",
+                     m.transfer_window.us_per_token, (long long) L0, (long long) L1 - 1);
+    }
     pf.stats_.experts_streamed = m.local.experts_streamed;
     pf.stats_.experts_prefetched = m.local.experts_prefetched;
     pf.stats_.experts_resident = m.local.experts_resident;
@@ -821,6 +834,8 @@ bool Prefill::ChunkRun::layer(int64_t l) {
     const bool qsa = core::is_qsa_layer(g, l);
     new_layer();
     if (!copy_ahead(l)) return false;
+    const bool calibrate = !m.transfer_window.calibrated && T >= 2048 && l >= L0 + 2;
+    if (calibrate) cudaEventRecord(m.transfer_start, m.cs);
     mark(kPsPle);
     if (l == 1 && ple_on && !ple_block()) return false;
     if (!(wr = need(v, "ffn_gate_inp.weight", err)) || !(wgi = need(v, "ffn_gate_inp_shexp.weight", err)) ||
@@ -851,7 +866,13 @@ bool Prefill::ChunkRun::layer(int64_t l) {
     if (!qsa) ++gdn_index;
     else ++qsa_index;
     // ================ the routed experts of the whole chunk ================
+    if (calibrate) cudaEventRecord(m.transfer_end, m.cs);
     if (!routing_wait() || !group(l)) return false;
+    if (calibrate) {
+        float ms = 0;
+        if (cudaEventElapsedTime(&ms, m.transfer_start, m.transfer_end) == cudaSuccess)
+            m.transfer_window.observe(ms, T);
+    }
     split_passes(l);
     if (!run_experts(l)) return false;
     moe_out();
@@ -1126,10 +1147,10 @@ bool Prefill::ChunkRun::routing_wait() {
             std::this_thread::yield();
         }
     }
-    // a local runner with an x16 link (a second stage) has all of its copies ahead out before its experts are queued:
+    // a local runner in a later pipeline stage has all of its copies ahead out before its experts are queued:
     // their batches would stream the rest behind waits, which hold up every copy queued after them on its GPU's copy
     // engine (the first stage's too)
-    while (m.fast_local && streamer->prefetch_left()) {
+    while (m.incremental_local && streamer->prefetch_left()) {
         if (streamer->prefetch_pending() < 2) {
             if (!streamer->prefetch_next(err)) return false;
         } else {
@@ -1192,7 +1213,7 @@ void Prefill::ChunkRun::split_passes(int64_t l) {
         for (auto& passes : m.helper_pass) passes[h].clear();
     }
     // the experts by their row count, most first, where a second GPU takes the experts this one lacks or this one
-    // copies most of its streamed experts ahead over an x16 link (a second stage): a batch of consecutive ones
+    // pumps its copies ahead on the host (a later pipeline stage): a batch of consecutive ones
     // (experts.cpp) is then of experts of a size, and MMQ's tile width, which the batch's largest sets, fits them all
     // (the products' GPU time 15-43% below id order's, mmq_expert_bench --dump; a token's experts add up in this
     // order).  A main GPU alone keeps id order: there a batch mixes resident and streamed experts, so the copies into
@@ -1200,7 +1221,7 @@ void Prefill::ChunkRun::split_passes(int64_t l) {
     // first (its 16K IQ3_S prompt +2.6%)
     std::vector<int32_t> by_rows((size_t) NE);
     for (int32_t e = 0; e < NE; ++e) by_rows[(size_t) e] = e;
-    if (m.offload || m.fast_local)
+    if (m.offload || m.incremental_local)
         std::stable_sort(by_rows.begin(), by_rows.end(),
                          [&](int32_t x, int32_t y) { return m.cnt[(size_t) x] > m.cnt[(size_t) y]; });
     for (const int32_t e : by_rows) {
@@ -1429,7 +1450,7 @@ void Prefill::ChunkRun::new_layer() {
 }
 
 // set_pacing: at each section, until the GPU has started the section `pacing` sections back; the copies ahead of a
-// local runner with an x16 link go out meanwhile.  (Work queued on a GPU under WDDM is handed to it as the host calls
+// local pipeline stage go out meanwhile.  (Work queued on a GPU under WDDM is handed to it as the host calls
 // the driver, in submission order whatever the stream: what another stage queues on that GPU after a long queue of
 // these waits for all of it.)
 void Prefill::ChunkRun::pace() {
@@ -1446,7 +1467,7 @@ void Prefill::ChunkRun::pace() {
             paced_ok = false;
             return;
         }
-        if (m.fast_local && m.local.prefetch_left() && m.local.prefetch_pending() < 2) {
+        if (m.incremental_local && m.local.prefetch_left() && m.local.prefetch_pending() < 2) {
             if (!m.local.prefetch_next(err)) {
                 paced_ok = false;
                 return;

@@ -673,8 +673,9 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
         t.ss2.k = ss.k;
         t.ss2.max_cells = ss.max_cells;
         t.p.set_layers(t.at, t.last ? -1 : t.end, t.last ? nullptr : m.st[i + 1].get());
+        t.p.set_transfer(stages[i].transfer);
         if (stages[i].offload == nullptr) {
-            t.p.set_fast_link(true);
+            t.p.set_incremental(true);
             // its GPU's queue of this stage's work short: another stage's shares queued after it wait for all of it
             // (1, 2 and 4 sections measured alike)
             t.p.set_pacing(2);

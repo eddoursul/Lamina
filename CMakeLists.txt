@@ -339,6 +339,8 @@ if(LAMINA_ENABLE_CUDA)
   set_tests_properties(gr_upmix_parity PROPERTIES SKIP_RETURN_CODE 77)
 
   add_executable(adaptive_policy_test tests/core/adaptive_policy_test.cpp)
+  add_executable(transfer_policy_test tests/prefill/transfer_policy_test.cpp)
+  target_include_directories(transfer_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_include_directories(adaptive_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(adaptive_policy_test PRIVATE lamina_artifact)
   # #477: the learned expert profile (--expert-profile-save): its order and make_profile.py's file format (CPU only)
@@ -409,6 +411,7 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME hy4_file_check_test COMMAND hy4_file_check_test)
     add_test(NAME inkling2_marks_test COMMAND inkling2_marks_test)
     add_test(NAME adaptive_policy_test COMMAND adaptive_policy_test)
+    add_test(NAME transfer_policy_test COMMAND transfer_policy_test)
     add_test(NAME deterministic_adapt_help COMMAND lamina-engine --deterministic-adapt --help-all)
     set_tests_properties(deterministic_adapt_help PROPERTIES
                          PASS_REGULAR_EXPRESSION "--deterministic-adapt")
@@ -1115,7 +1118,7 @@ endif()
 if(LAMINA_BUILD_TESTS)
   foreach(_t suffix_drafter_test gpu_cards_test bf16_bits_test prompt_plan_test tool_args_test block_form_test
  output_parser_test jsonschema_suite pool_stress expert_multi_test iq_avx2_parity q8k_quant_parity draft_pass_test
-             adaptive_policy_test expert_profile_save_test prompt_cache_spread_test conversation_cache_test disk_tier_test
+             adaptive_policy_test transfer_policy_test expert_profile_save_test prompt_cache_spread_test conversation_cache_test disk_tier_test
              control_vector_test hy4_file_check_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test
              arena_read_test tokens_file_test vision_records_test deterministic_adapt_help platform_memory_test
              platform_spill_test pretokenize_parity tokenizer_test sha256_base64_test

@@ -44,6 +44,8 @@ struct SlotLoan {
     uint64_t offset(int64_t slot) const;
     /// The last slots that hold `need` bytes; false when the cache cannot spare them.
     bool plan(uint64_t need);
+    /// Optional prefetch may use the remaining lendable slots; fixed buffers must fit without another allocation.
+    bool plan_prefetch(uint64_t need, uint64_t fixed);
     void* base() const;
     uint64_t bytes() const;
     int64_t slots() const;

@@ -68,6 +68,9 @@ bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, s
     PromptBuffers& pbuf = buf;
 
     const bool off = rv.second_gpu >= 0 && !rv.no_prompt_offload;
+    prefill.set_transfer(rv.transfer_for(rv.main_gpu));
+    offload.set_transfer(rv.transfer_for(rv.second_gpu));
+    pbuf.offload_mid.set_transfer(rv.transfer_for(rv.second_gpu));
     if (off && !offload.init(rv.second_gpu, rv.main_gpu, nullptr, srcp, &cache2,
                              host_res2.empty() ? nullptr : host_res2.data(), g.n_expert, rv.prefill_chunk, true, e))
         return false;
@@ -146,12 +149,14 @@ bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, s
             // the middle stage's missing experts: a runner of the second GPU's, driven from that stage's thread
             if (pbuf.offload_mid.init(rv.second_gpu, rv.tier_gpus[1], nullptr, srcp, &cache2, res2, g.n_expert,
                                       rv.prefill_chunk, true, se)) {
-                stages.push_back({(int64_t) rv.prompt_split, rv.tier_gpus[1], &cache3, res3.data(), &pbuf.offload_mid});
-                stages.push_back({(int64_t) o.prompt_split2, rv.second_gpu, &cache2, res2, nullptr});
+                stages.push_back({(int64_t) rv.prompt_split, rv.tier_gpus[1], &cache3, res3.data(), &pbuf.offload_mid,
+                                  rv.transfer_for(rv.tier_gpus[1])});
+                stages.push_back(
+                    {(int64_t) o.prompt_split2, rv.second_gpu, &cache2, res2, nullptr, rv.transfer_for(rv.second_gpu)});
             }
             cudaSetDevice(rv.main_gpu);
         } else if (se.empty()) {
-            stages.push_back({split_at, rv.second_gpu, &cache2, res2, nullptr});
+            stages.push_back({split_at, rv.second_gpu, &cache2, res2, nullptr, rv.transfer_for(rv.second_gpu)});
         }
         if (se.empty() && split.init(prefill, wt, g, ss, rv.mtp.empty() ? nullptr : in.mtp, stages, rv.main_gpu, srcp,
                                      rv.prefill_chunk, se)) {
@@ -225,29 +230,7 @@ bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, s
             "(--prompt-tiers 2), which is off";
         return false;
     }
-    // With experts pinned in the lowest slots, the largest loan each GPU's prompt path can take must fit above
-    // them (one that did not would allocate its buffers on a card the cache fills).  Its prefetch area holds a
-    // layer's experts that neither GPU holds: at most those the pins leave.
-    const auto& lay = xlay;
-    uint64_t stride = 0;
-    for (int64_t l = 0; l < g.n_layers; ++l)
-        stride =
-            std::max<uint64_t>(stride, (uint64_t) lamina::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(l)));
-    std::vector<int64_t> held1((size_t) g.n_layers, 0), held12((size_t) g.n_layers, 0);
-    for (const auto& pr : pin1) {
-        ++held1[(size_t) pr.first];
-        ++held12[(size_t) pr.first];
-    }
-    for (const auto& pr : pins2) ++held12[(size_t) pr.first];
-    int64_t miss1 = 0, miss12 = 0;
-    for (int64_t l = 0; l < g.n_layers; ++l) {
-        miss1 = std::max<int64_t>(miss1, g.n_expert - held1[(size_t) l]);
-        miss12 = std::max<int64_t>(miss12, g.n_expert - held12[(size_t) l]);
-    }
-    auto pre_area = [&](int64_t miss, bool remote) {
-        const uint64_t b = (uint64_t) miss * stride;
-        return std::min(b + b / 10, lamina::prefill::ExpertRunner::area_cap(rv.prefill_chunk, remote));
-    };
+    // Fixed buffers must fit above pinned experts. Optional prefetch is clipped to the lendable slots.
     auto check = [&](bool lent, lamina::core::ExpertCache& cache, int64_t keep, uint64_t worst, const char* gpu,
                      const char* flag) {
         SlotLoan probe;
@@ -265,14 +248,12 @@ bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, s
     };
     if (!o.no_prefill_borrow && !pin1.empty() &&
         !check(pbuf.lend, xcache, (int64_t) pin1.size(),
-               lamina::prefill::Prefill::bytes_needed(g, xlay, ss, rv.prefill_chunk, off) +
-                   (off ? 0 : pre_area(miss1, false)),
-               "main GPU's", "its vram-only"))
+               lamina::prefill::Prefill::bytes_needed(g, xlay, ss, rv.prefill_chunk, off), "main GPU's",
+               "its vram-only"))
         return false;
     if (!o.no_prefill_borrow && !pins2.empty() &&
         !check(pbuf.lend2, cache2, (int64_t) pins2.size(),
-               lamina::prefill::ExpertRunner::bytes_needed(xlay, rv.prefill_chunk, g.n_expert, true, true) +
-                   pre_area(miss12, true),
+               lamina::prefill::ExpertRunner::bytes_needed(xlay, rv.prefill_chunk, g.n_expert, true, true),
                "second GPU's", "its vram-only"))
         return false;
     return true;

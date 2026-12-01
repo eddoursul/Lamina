@@ -39,11 +39,8 @@ constexpr size_t GEMM_WS = 8u << 20;                        // the FP16 products
                                                             // in pieces: its last, short piece)
 constexpr int NPTR = 7;                                     // per-expert device pointers: blob,
                                                             // xs, gate/up, gu, h, down, d
-// a prefetch piece: ~1 ms of copies, so an input queued behind two of them waits little (a GPU's copy engine runs
-// copies in submission order, whatever their stream)
-constexpr uint64_t PIECE_REMOTE = 32ull << 20, PIECE_LOCAL = 4ull << 20;   // its x16 link, the first GPU's x4
-constexpr size_t MMQ_TAIL = 4096;                                          // zeroed after a batch's gathered
-                                                                           // experts: MMQ reads past the last one
+constexpr size_t MMQ_TAIL = 4096;                           // zeroed after a batch's gathered
+                                                            // experts: MMQ reads past the last one
 
 // Bump allocation from a region; without one it only counts (bytes_needed).
 struct Alloc {
@@ -91,8 +88,9 @@ size_t up_bytes(int64_t chunk, int64_t n_expert) {
 struct ExpertRunner::Impl {
     int dev = -1, main = 0;
     bool remote = false, streams = false;
-    bool fast = false;            // its GPU's link to the arena is x16 (remote,
-                                  // or set_fast_link): pieces, the larger area
+    bool incremental = false;   // host-pumped copies; independent of link bandwidth
+    TransferPolicy transfer;
+    double overlap_us = TransferWindow::kBootstrapUs, bound_overlap_us = TransferWindow::kBootstrapUs;
     std::function<bool()> pace;   // set_pace
     double shift = 0.0;           // set_shift
     core::ExpertSource* src = nullptr;
@@ -131,7 +129,7 @@ struct ExpertRunner::Impl {
     // a layer's blobs copied ahead: at pre_off[e] in `pre` (-1: not there), covered by event pre_ev[pre_grp[e]] (its
     // piece); pre_list the experts to copy in order, pre_next the next one, pre_at the area's next free byte
     uint8_t* pre = nullptr;
-    uint64_t pre_cap = 0, pre_end = 0, pre_at = 0, piece_bytes = 0;   // pre_end: this layer's bound
+    uint64_t pre_cap = 0, pre_end = 0, pre_at = 0, piece_bytes = 0;   // pre_end: copies ahead; pre_cap: reuse too
     int64_t pre_layer = -1;
     std::vector<int64_t> pre_off;
     std::vector<int32_t> pre_grp, pre_list;
@@ -231,8 +229,8 @@ bool ExpertRunner::init(int device, int main_device, void* stream, core::ExpertS
     m.main = main_device;
     m.remote = stream == nullptr;
     m.streams = streams;
-    m.fast = m.fast || m.remote;
-    m.piece_bytes = m.fast ? PIECE_REMOTE : PIECE_LOCAL;
+    m.incremental = m.incremental || m.remote;
+    m.piece_bytes = m.transfer.piece_bytes();
     m.src = src;
     m.lay = &src->layout();
     m.cache = cache;
@@ -287,6 +285,7 @@ bool ExpertRunner::bind(void* region, uint64_t bytes, int64_t chunk, std::string
     Impl& m = *impl_;
     OnDevice on(m.dev, m.remote, m.main);
     m.pre_layer = -1;
+    m.bound_overlap_us = m.overlap_us;
     if (region == nullptr) {   // its own buffers, allocated once for the longest chunk, carved for this one
         if (m.owned == nullptr) {
             const uint64_t need = bytes_needed(*m.lay, m.max_chunk, m.n_expert, m.remote, m.streams);
@@ -330,17 +329,11 @@ uint64_t ExpertRunner::bytes_for(int64_t chunk, const int32_t* skip) const {
     return bytes_needed(*m.lay, chunk, m.n_expert, m.remote, m.streams) + prefetch_area(chunk, skip);
 }
 
-// a chunk's token's bytes of prefetch area (area_cap): on an x16 link, on the main GPU's x4
-constexpr uint64_t kAreaTokenX16 = 300000, kAreaTokenX4 = 30000;
-
-uint64_t ExpertRunner::area_cap(int64_t chunk, bool fast) {
-    return (uint64_t) chunk * (fast ? kAreaTokenX16 : kAreaTokenX4);
-}
-
 uint64_t ExpertRunner::prefetch_area(int64_t chunk, const int32_t* skip) const {
     const Impl& m = *impl_;
     const double shift = chunk >= kShiftMinTokens ? m.shift : 0.0;
-    return std::min(prefetch_need(*m.lay, m.res, skip, m.n_expert, m.streams, shift), area_cap(chunk, m.fast));
+    return m.transfer.storage_bytes(chunk, prefetch_need(*m.lay, m.res, skip, m.n_expert, m.streams, shift),
+                                    m.overlap_us, m.remote && chunk > kInputPieceTokens);
 }
 
 uint64_t ExpertRunner::prefetch_need(const int32_t* skip) const {
@@ -349,7 +342,9 @@ uint64_t ExpertRunner::prefetch_need(const int32_t* skip) const {
 }
 
 void ExpertRunner::set_shift(double fraction) { impl_->shift = std::min(1.0, std::max(0.0, fraction)); }
-void ExpertRunner::set_fast_link(bool on) { impl_->fast = on; }
+void ExpertRunner::set_incremental(bool on) { impl_->incremental = on; }
+void ExpertRunner::set_transfer(TransferPolicy policy) { impl_->transfer = policy; }
+void ExpertRunner::set_overlap(double us) { impl_->overlap_us = us; }
 void ExpertRunner::set_pace(std::function<bool()> f) { impl_->pace = std::move(f); }
 
 uint64_t ExpertRunner::prefetch_need(const lamina::kernels::cpu::ExpertLayout& lay, const int32_t* res,
@@ -383,12 +378,12 @@ bool ExpertRunner::prefetch_begin(int64_t layer, int64_t chunk, const std::vecto
     std::fill(m.keep.begin(), m.keep.end(), 0);
     std::fill(m.pre_due.begin(), m.pre_due.end(), 0);
     m.pre_layer = layer;
-    m.pre_end = std::min(m.pre_cap, area_cap(chunk, m.fast));
+    m.pre_end = std::min(m.pre_cap, m.transfer.area_cap(chunk, m.bound_overlap_us));
     const int32_t* res = m.res && m.cache ? m.res + (size_t) layer * (size_t) m.n_expert : nullptr;
     for (int32_t e : experts)
         if (!(res && res[e] >= 0)) m.pre_list.push_back(e);
     m.pre_gate = m.pre_live;
-    if (m.fast) return true;   // in pieces while the prompt path waits for the GPU (prefetch_next)
+    if (m.incremental) return true;   // in pieces while the prompt path waits for the GPU (prefetch_next)
     m.pre_list.resize(std::min<size_t>(m.pre_list.size(), (size_t) (m.pre_end / area_stride(*m.lay, layer))));
     std::sort(m.pre_list.begin(), m.pre_list.end());
     while (prefetch_left())
@@ -426,7 +421,7 @@ bool ExpertRunner::prefetch_next(std::string& err) {
     if (m.pre_gate) {   // the previous layer's batches have read the area
         // pieces go out once they have: a copy queued behind a wait holds up every copy queued after it on this GPU's
         // copy engine (another stage's too, prefill/split.hpp); the main GPU's, all queued at once, wait there
-        if (m.fast) {
+        if (m.incremental) {
             const cudaError_t q = cudaEventQuery(m.pre_used);
             if (q == cudaErrorNotReady) return true;
             if (q != cudaSuccess) {
@@ -575,7 +570,16 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
                 err = "prompt experts: an expert its cache does not hold, and no staging";
                 return false;
             }
-            if (slot < 0 && pre(e) < 0 && a_stride > 0 && m.keep[(size_t) e] && m.pre_at + a_stride <= m.pre_end) {
+            if (slot < 0 && pre(e) < 0 && a_stride > 0 && m.keep[(size_t) e] && m.pre_at + a_stride <= m.pre_cap) {
+                // No copy ahead may have opened the gate (even one expert can exceed its time budget).
+                if (m.pre_gate) {
+                    const cudaError_t q = cudaEventSynchronize(m.pre_used);
+                    if (q != cudaSuccess) {
+                        err = std::string("prompt reuse: ") + cudaGetErrorString(q);
+                        return false;
+                    }
+                    m.pre_gate = false;
+                }
                 m.pre_off[(size_t) e] = (int64_t) m.pre_at;   // keep_for_pass: its staging copies it into the area
                 m.pre_at += a_stride;
                 m.pre_due[(size_t) e] = 1;

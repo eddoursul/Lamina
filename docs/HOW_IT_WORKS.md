@@ -116,6 +116,19 @@ needs borrow the expert caches' last slots, refilled after the prompt. Before th
 reads a throw-away part of 2,048 tokens this way and captures every verify window's graph: a GPU loads each kernel
 at its first launch, which would otherwise slow the first request (`--no-warmup` skips the part).
 
+Prompt transfers use each GPU's measured host-to-device bandwidth, including the main GPU on a single-GPU setup.
+Copy pieces target 0.625 ms, bounded to 256 KiB–64 MiB (whole experts can exceed a piece). The copy-ahead budget
+is bandwidth times two thirds of a dense-work window, capped by the experts needed and the cache slots
+available to lend. The remaining third leaves headroom for competing transfers and avoids excessive cache borrowing.
+An offload runner with two passes also reserves space to retain their shared experts: its first pass can stage
+them into the unused area for the second to read. This reuse storage is independent of the copy-ahead time budget.
+GPU timestamps calibrate that window once per prompt stage from its first run with chunks of at least 2,048 tokens;
+the median excludes the stage's first two layers. The ordinary server warm-up calibrates the main stage. Until
+calibration, the estimate is 6 microseconds per token; a failed bandwidth probe uses a conservative 1 GB/s estimate.
+Calibration takes effect at the next buffer binding, leaving the current binding's buffers and copy budget unchanged.
+Copy scheduling and expert order depend on the execution path, independently of bandwidth. Startup reports the
+measured rates, piece sizes and calibrated windows; no hardware-specific switch is needed.
+
 A short new part of a prompt, up to 46 tokens in the configs (`--feed-max`), runs through verify windows instead,
 where the batched path's fixed cost would be the larger.
 

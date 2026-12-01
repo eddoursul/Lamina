@@ -7,6 +7,7 @@
 #include "lamina/core/expert_source.hpp"
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
+#include "lamina/prefill/transfer_policy.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "lamina/program/sampling.hpp"
 
@@ -252,6 +253,11 @@ struct Resolved {
     int main_gpu;
     std::vector<int> tier_gpus;
     int second_gpu;
+    std::vector<lamina::prefill::TransferPolicy> prompt_transfer;   // CUDA ordinal, unaffected by tier ordering
+    lamina::prefill::TransferPolicy transfer_for(int device) const {
+        return device >= 0 && (size_t) device < prompt_transfer.size() ? prompt_transfer[(size_t) device]
+                                                                       : lamina::prefill::TransferPolicy{};
+    }
     std::string ple_gguf;
     double pcie_frac;
     double prompt_tiers;

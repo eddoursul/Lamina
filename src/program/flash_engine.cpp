@@ -853,15 +853,28 @@ int FlashEngine::probe_tiers() {
         std::fprintf(stderr, "lamina: --second-gpu-pin-gib needs a GPU tier, and none is left\n");
         return 2;
     }
-    // The GPU tiers' links measured, and whether the desktop uses each, while no load reads the RAM: "auto" puts the
+    // Every GPU's link measured, and whether the desktop uses each, while no load reads the RAM: "auto" puts the
     // fastest first (host-to-device rate x multiprocessors) and keeps the first kMaxGpuTiers; a reserve or a prefetch
     // budget not given comes from them.
+    second_ctx.join();
+    const auto p0 = std::chrono::steady_clock::now();
+    std::vector<int> probe_devs = rv.tier_gpus;
+    probe_devs.push_back(rv.main_gpu);
+    auto probe = lamina::core::probe_gpus(probe_devs, rv.main_gpu);
+    rv.prompt_transfer.resize(gpus.size());
+    for (size_t i = 0; i < probe_devs.size(); ++i) {
+        const int dev = probe_devs[i];
+        auto& policy = rv.prompt_transfer[(size_t) dev];
+        policy.gbps = probe[i].h2d_gbps;
+        std::fprintf(stderr, "lamina: GPU %d prompt transfers: %.2f GB/s%s, %.2f MiB pieces\n", dev,
+                     policy.measured() ? policy.gbps : 1.0,
+                     policy.measured() ? "" : " (probe failed; conservative fallback)",
+                     (double) policy.piece_bytes() / kMiB);
+    }
+    probe.pop_back();   // the tier selection below keeps its input order
+    std::fprintf(stderr, "lamina: the GPU links probed in %.2f s\n",
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - p0).count());
     if (!rv.tier_gpus.empty()) {
-        second_ctx.join();
-        const auto p0 = std::chrono::steady_clock::now();
-        const std::vector<lamina::core::GpuProbe> probe = lamina::core::probe_gpus(rv.tier_gpus, rv.main_gpu);
-        std::fprintf(stderr, "lamina: the GPU tiers' links probed in %.2f s\n",
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - p0).count());
         std::vector<size_t> order;
         for (size_t i = 0; i < probe.size(); ++i) order.push_back(i);
         auto score = [&](size_t i) { return probe[i].h2d_gbps * gpus[(size_t) rv.tier_gpus[i]].sms; };
@@ -1633,22 +1646,20 @@ int FlashEngine::make_tiers() {
             SlotLoan l;
             l.cache = &c;
             l.keep = (int64_t) pinned;
-            return l.plan(need) ? (int64_t) l.first : c.slots();
+            return l.plan_prefetch(need, 0) ? (int64_t) l.first : c.slots();
         };
-        // each GPU's loan for the longest chunk (Prefill::bytes_for, ExpertRunner::bytes_for)
+        // A conservative loan bound: calibration can change the dense window between prompts.
+        // The largest layer's streamed experts bound every transfer budget.
         using lamina::prefill::ExpertRunner;
         const int64_t chunk = rv.prefill_chunk;
         const int32_t* res1 = host_res.empty() ? nullptr : host_res.data();
         const int32_t* res2 = host_res2.empty() ? nullptr : host_res2.data();
         const uint64_t need1 = lamina::prefill::Prefill::bytes_needed(g, xlay, ss, chunk, off, prompt_helpers) +
-                               (off ? 0
-                                    : std::min(ExpertRunner::prefetch_need(xlay, res1, nullptr, g.n_expert, true),
-                                               ExpertRunner::area_cap(chunk, false)));
+                               (off ? 0 : ExpertRunner::prefetch_need(xlay, res1, nullptr, g.n_expert, true));
         const uint64_t need2 =
             ExpertRunner::bytes_needed(xlay, chunk, g.n_expert, true, true) +
-            std::min(ExpertRunner::prefetch_need(xlay, res2, res1, g.n_expert, true,
-                                                 chunk >= ExpertRunner::kShiftMinTokens ? o.prompt_shift : 0.0),
-                     ExpertRunner::area_cap(chunk, true));
+            ExpertRunner::prefetch_need(xlay, res2, res1, g.n_expert, true,
+                                        chunk >= ExpertRunner::kShiftMinTokens ? o.prompt_shift : 0.0);
         const bool borrow = !o.no_prefill_borrow && d_res != nullptr;
         stay1 = host_res.empty() ? 0 : !borrow ? xcache.slots() : below_loan(xcache, pin1.size(), need1);
         if (lamina::core::qsa_kv_elastic() && xcache.vmm_range() != nullptr && stay1 > 0) {

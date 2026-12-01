@@ -147,8 +147,10 @@ public:
     /// state holds the layers from `first` on (its QSA states and GDN states indexed from there).  last < n_layers:
     /// the residual after layer last - 1 goes to `out`, and the draft layer's K/V are the last stage's.
     void set_layers(int64_t first, int64_t last, SplitOut* out);
-    /// Its own GPU's link to the arena is x16 (the second stage): ExpertRunner::set_fast_link.  Before init.
-    void set_fast_link(bool on);
+    /// Host-pumped copies in a later pipeline stage: ExpertRunner::set_incremental. Before init.
+    void set_incremental(bool on);
+    /// This GPU's measured link rate, for local streamed experts. Before init.
+    void set_transfer(TransferPolicy policy);
     /// A stage on a GPU that runs another stage's work too: at each section of a layer (and each batch of its experts)
     /// the host waits until the GPU has reached the section `sections` back, so that a GPU queue of this stage's
     /// work never holds the other's up for long (0: off).  Before init.

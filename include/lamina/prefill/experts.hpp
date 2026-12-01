@@ -1,7 +1,7 @@
 // include/lamina/prefill/experts.hpp - the prompt path's routed experts on one GPU.
 //
 // A prompt chunk uses nearly every expert of every layer.  Its experts go through in batches of consecutive ones in the
-// order run_layer gets them (Prefill: by row count with a second GPU or an x16 link, else by id): per batch one
+// order run_layer gets them (Prefill: by row count with offload or in a later stage, else by id): per batch one
 // submission of staging copies, one for each run of adjacent arena blobs among the experts the GPU's cache does not
 // hold, one dequantization launch, one gather of the batch's rows, the two GEMMs of each expert with a SwiGLU between
 // them, and one ordered add of every row, times its routing weight, into its token's sum.  A token's experts add up in
@@ -10,20 +10,20 @@
 // ones the routing picks that did not make it stream batch by batch.
 //
 // Local: on the prompt path's own GPU and stream, reading the chunk's MoE input and adding into its MoE output there.
-// Remote: on a second GPU.  The first GPU (the 3090) sits on a PCIe 4.0 x4 link, over which an expert its cache lacks
-// streams at 6.4 GB/s (~0.65 GB (IQ3_XXS) to ~1.4 GB (UD-Q4_K_XL) a layer); the second GPU sits on x16.  The first GPU
-// copies the chunk's MoE input (FP16) to pinned host memory; the second copies it in, computes the experts the first
-// one's cache lacks - from its own cache when it holds them - and returns their sums (FP16: they stay below ~20) the
-// same way, while the first computes the experts its cache holds.  Neither GPU reads the other's memory: Windows gives
-// GeForce cards no peer access.  A remote runner without staging (`streams` false) is a later tier's: it takes the
-// experts its cache holds alone, from the same host copy of the input (set_host_input), so the second GPU streams fewer
-// (Prefill::set_helpers); on a card behind an x4 link its rows cross two such links, which pays where the experts it
-// spares the second GPU are large (UD-Q4_K_XL's: a 2-4K-token part 15% sooner; IQ3_S's 4-10% later).
+// Remote: on another GPU. The first GPU copies the chunk's MoE input (FP16) to pinned host memory; the second copies it
+// in, computes the experts the first one's cache lacks - from its own cache when it holds them - and returns their sums
+// (FP16: they stay below ~20) the same way, while the first computes the experts its cache holds.  Neither GPU reads
+// the other's memory: Windows gives GeForce cards no peer access.  A remote runner without staging (`streams` false) is
+// a later tier's: it takes the experts its cache holds alone, from the same host copy of the input (set_host_input), so
+// the second GPU streams fewer (Prefill::set_helpers); on a card behind an x4 link its rows cross two such links, which
+// pays where the experts it spares the second GPU are large (UD-Q4_K_XL's: a 2-4K-token part 15% sooner; IQ3_S's 4-10%
+// later).
 #pragma once
 
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/expert_source.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
+#include "lamina/prefill/transfer_policy.hpp"
 
 #include <cuda_runtime.h>
 
@@ -51,6 +51,7 @@ struct ExpertPass {
 
 class ExpertRunner {
 public:
+    static constexpr int64_t kInputPieceTokens = 2048;
     ExpertRunner();
     ~ExpertRunner();
     ExpertRunner(const ExpertRunner&) = delete;
@@ -68,16 +69,15 @@ public:
     /// The same with its prefetch area (prefetch_area).
     uint64_t bytes_for(int64_t chunk, const int32_t* skip) const;
     /// The prefetch area for chunks of `chunk` tokens, for the residency `skip` (see prefetch_need) and its own as
-    /// they are now: at most what the chunk's dense steps leave time to copy ahead (area_cap), at most prefetch_need.
+    /// they are now: the measured copy-ahead window, or space for reuse between two passes, at most prefetch_need.
     /// A larger area lends more cache slots, refilled after the prompt.
     uint64_t prefetch_area(int64_t chunk, const int32_t* skip) const;
-    /// ~0.3 MB a token on a GPU with an x16 link (`fast`: a second GPU, or set_fast_link; its link takes ~50 GB/s
-    /// while the main GPU spends ~5.6 us a token on a layer's dense steps and the transfers of its input and sums),
-    /// ~0.03 MB on the main GPU (its x4 link, ~6 GB/s).
-    static uint64_t area_cap(int64_t chunk, bool fast);
-    /// A local runner on a GPU with an x16 link (the split prompt path's second stage, prefill/split.hpp): its copies
-    /// ahead go in pieces as a second GPU's do, into an area sized as a second GPU's.  Before init.
-    void set_fast_link(bool on);
+    /// Host-pumped copies for a local pipeline stage. Remote runners always use this scheduling. Before init.
+    void set_incremental(bool on);
+    /// Measured host-to-device rate for this device. Before init; independent of scheduling.
+    void set_transfer(TransferPolicy policy);
+    /// Dense-work microseconds per token, used at the next sizing/binding, never midway through a binding.
+    void set_overlap(double us);
     /// The buffers for chunks of up to `chunk` tokens, carved from `region` (`bytes` long, e.g. lent cache slots), or
     /// with a null region from its own allocation (made once, for `max_chunk` tokens).  Before the first layer of
     /// every prompt that uses a region, and of the next one.  `area`: device
@@ -98,7 +98,7 @@ public:
     static constexpr int64_t kShiftMinTokens = 8192;
     /// Copies ahead while the dense steps run.  `prefetch_begin`, before the routing of a layer of a chunk of `chunk`
     /// tokens: the experts to copy, the likeliest first (those its cache holds are skipped), up to the area's bytes
-    /// and the chunk's area_cap.  A second GPU's runner then takes them a piece at a time in that order:
+    /// and the bound transfer budget.  A second GPU's runner then takes them a piece at a time in that order:
     /// `prefetch_next` queues the next piece (~1 ms of copies) into the prefetch area on its copy stream,
     /// `prefetch_pending` counts the pieces that have not landed, `prefetch_left` whether experts remain that fit.
     /// The main GPU's queues the ones that fit at once, in id order (its host thread can sit in a full launch queue

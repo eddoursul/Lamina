@@ -69,7 +69,7 @@ void gpu_loan_ask(int device, uint64_t bytes);
 /// The bytes asked of `device` (0: none).
 uint64_t gpu_loan_asked(int device);
 
-/// A tier's GPU as a short probe saw it: the pinned host-to-device rate of 64 MiB copies (GB/s, the best of five
+/// A GPU as a short probe saw it: the pinned host-to-device rate of 64 MiB copies (GB/s, the best of five
 /// after the link is woken, and of five more for as long as those were faster), and whether the desktop or another
 /// graphics program uses it (NVML: a display active or a process's graphics context; unknown when NVML is not there:
 /// true, the larger reserve).
