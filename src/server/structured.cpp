@@ -4456,6 +4456,11 @@ const Meta& meta() {
     return m;
 }
 
+/// validator_for(schema, default): the class the schema's $schema names, else the default draft's
+const Dialect* validator_for(const Val& schema, Draft dflt) {
+    return dialect_for(schema, &meta().dialects[(int) dflt]);
+}
+
 /// Validator.check_schema: the first error of the schema under its draft's metaschema
 std::optional<std::string> check_schema(const Val& schema, const Dialect& d, Patterns& patterns) {
     Registry reg(meta());
@@ -4718,7 +4723,7 @@ std::pair<json, std::shared_ptr<const Validator>> prepare_format(const json& res
         try {
             if (maybe_big(schema)) exact = schema_in_text(request, schema_at);
             validator->schema = exact ? *exact : from_json(schema);
-            validator->dialect = dialect_for(validator->schema, &meta().dialects[(int) Draft::D2020]);
+            validator->dialect = validator_for(validator->schema, Draft::D2020);
             validator->patterns.add_from(validator->schema);
             if (const std::optional<std::string> error =
                     check_schema(validator->schema, *validator->dialect, validator->patterns))
