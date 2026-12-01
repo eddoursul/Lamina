@@ -184,7 +184,9 @@ inline void read_gguf_header_bytes(const uint8_t* base, uint64_t size, GgufHeade
     for (uint64_t i = 0; i < n_kv; ++i) {
         std::string key = c.str();
         MetaType t = (MetaType) c.read<uint32_t>();
-        h.meta.emplace(std::move(key), read_value(c, t));
+        // a key twice is refused, as llama.cpp's gguf refuses it, not one of its values taken by position
+        const auto [at, fresh] = h.meta.emplace(std::move(key), read_value(c, t));
+        if (!fresh) throw std::runtime_error("GGUF: duplicate key '" + at->first + "'");
     }
     // (a count no file could hold is refused before a reservation for it)
     if (n_tensors > size / 24) throw GgufTruncated("GGUF: unexpected end of file in header");

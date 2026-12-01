@@ -5,6 +5,7 @@
 //     (with LAMINA_GGUF_TEST_GGML: the build's ggml), the forks' ids too
 //   * the errors name the file: a bad magic, a truncated header, an empty file, a missing one, a split model's bad
 //     shard; a header read without a file (gguf_header_length) names none
+//   * the header's refusals as llama.cpp's gguf: a key twice
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -166,12 +167,21 @@ void errors_name_the_file(const fs::path& dir) {
     }
     check(has(e6, s2.string()), "a split model's bad shard is named: " + e6);
 }
+
+void header_refusals(const fs::path& dir) {
+    std::printf("the header's refusals\n");
+    const fs::path twice = small_file(dir, "key-twice.gguf", {fixture::str("general.architecture", "other")});
+    const std::string e = open_error(twice);
+    check(has(e, "duplicate key 'general.architecture'") && has(e, twice.string()),
+          "a key twice is refused, by its name: " + e);
+}
 }   // namespace
 
 int main() {
     TempDir dir;
     type_table();
     errors_name_the_file(dir.path);
+    header_refusals(dir.path);
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
 }
