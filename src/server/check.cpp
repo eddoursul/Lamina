@@ -3,8 +3,8 @@
 //
 //   lamina-check tokenize GGUF CASES   {"text", "parse_special", "plain": [[a, b], ...] (bytes)} -> {"ids"}
 //   lamina-check decode GGUF CASES     {"ids"} -> {"text"}
-//   lamina-check convert CASES         {"api": "openai"|"anthropic", "req", "think_unasked"} -> {"messages", "tools",
-//                                      "kwargs", "req"} or {"error"}
+//   lamina-check convert CASES         {"api": "openai"|"anthropic", "req", "think_unasked", "env_to_user"} ->
+//                                      {"messages", "tools", "kwargs", "req"} or {"error"}
 //   lamina-check render GGUF CASES     {"messages", "tools", "kwargs", "add_generation_prompt"} -> {"prompt"} or
 //                                      {"error"}
 //   lamina-check mark GGUF CASES       {"messages", "tools", "kwargs"} -> the server's prompt path: {"prompt"
@@ -85,10 +85,10 @@ int main(int argc, char** argv) {
         return each_case(argv[2], [&](json& c) -> json {
             if (mode == "convert") {
                 json req = c["req"];
-                const Converted r = jstr(c, "api") == "anthropic"
-                                        ? anthropic_to_messages(req, !jget(c, "think_unasked").is_boolean() ||
-                                                                         c["think_unasked"].get<bool>())
-                                        : openai_to_messages(req);
+                const ConvertOptions o{!jget(c, "think_unasked").is_boolean() || c["think_unasked"].get<bool>(),
+                                       truthy(jget(c, "env_to_user"))};
+                const Converted r =
+                    jstr(c, "api") == "anthropic" ? anthropic_to_messages(req, o) : openai_to_messages(req, o);
                 return {{"messages", r.messages}, {"tools", r.tools}, {"kwargs", r.kwargs}, {"req", req}};
             }
             const std::unique_ptr<OutputParser> p = make_output_parser(

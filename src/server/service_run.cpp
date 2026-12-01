@@ -499,7 +499,7 @@ json Service::choose(const json& req, Cancel& cancel) {
     const json& prefix_v = jget(req, "answer_prefix");
     if (!prefix_v.is_null() && !prefix_v.is_string()) throw RequestError("choose: `answer_prefix` must be a string");
     const std::string prefix = prefix_v.is_string() ? prefix_v.get<std::string>() : "";
-    Converted c = openai_to_messages(req);
+    Converted c = openai_to_messages(req, convert_options());
     load();
     Prepared p = prepare(c.messages, c.tools, json{{"enable_thinking", false}}, 1);
     const std::vector<int32_t> pre = tok.encode(prefix, false);

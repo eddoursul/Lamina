@@ -104,7 +104,7 @@ void post_openai(std::shared_ptr<Exchange> xp, json req) {
     Service& svc = x.svc;
     req = svc.with_shared(req, "openai");
     normalize_bias(jget(req, "logit_bias"), svc.tok.n_vocab());
-    Converted conv = openai_to_messages(req);
+    Converted conv = openai_to_messages(req, svc.convert_options());
     json messages = std::move(conv.messages), tools = std::move(conv.tools);
     const json kw = std::move(conv.kwargs);
     x.no_local_images(messages);
@@ -248,7 +248,7 @@ void post_apply_template(Exchange& x, json req) {
     // variables, as POST /v1/chat/completions takes them)
     Service& svc = x.svc;
     req = svc.with_shared(req, "openai");
-    Converted conv = openai_to_messages(req);
+    Converted conv = openai_to_messages(req, svc.convert_options());
     if (tool_choice_of(jget(req, "tool_choice")).first == "none") conv.tools = nullptr;
     auto formatted = prepare_format(jget(req, "response_format"), conv.messages, false, x.req.body,
                                     {"response_format", "json_schema", "schema"})
@@ -257,7 +257,7 @@ void post_apply_template(Exchange& x, json req) {
 }
 
 void post_choose(Exchange& x, const json& req) {
-    x.no_local_images(openai_to_messages(req).messages);
+    x.no_local_images(openai_to_messages(req, x.svc.convert_options()).messages);
     Cancel& cancel = x.watch_client();
     x.reply(200, x.svc.choose(req, cancel));
 }

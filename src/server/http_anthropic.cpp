@@ -27,7 +27,7 @@ void post_anthropic(std::shared_ptr<Exchange> xp, json req) {
     Exchange& x = *xp;
     Service& svc = x.svc;
     req = svc.with_shared(req, "anthropic");
-    Converted conv = anthropic_to_messages(req, svc.anthropic_think_unasked);
+    Converted conv = anthropic_to_messages(req, svc.convert_options());
     json messages = std::move(conv.messages), tools = std::move(conv.tools);
     const json kw = std::move(conv.kwargs);
     x.no_local_images(messages);
@@ -91,7 +91,7 @@ void post_count_tokens(Exchange& x, json req) {
     // the prompt this server would read, rendered and tokenized
     Service& svc = x.svc;
     req = svc.with_shared(req, "anthropic");
-    Converted conv = anthropic_to_messages(req, svc.anthropic_think_unasked);
+    Converted conv = anthropic_to_messages(req, svc.convert_options());
     stop_strings(req);
     check_request_sampling(req);
     x.reply(200, {{"input_tokens", svc.encode_prompt(conv.messages, conv.tools, conv.kwargs, false).size()}});

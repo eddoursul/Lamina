@@ -124,6 +124,7 @@ struct ServiceOptions {
     int64_t short_opening_tokens = 0;
     bool effort_end = false, offline = false;
     bool tool_call_recovery = false, before_load_strict = false, before_load_ignore_failure = false;
+    bool env_to_user = false;              ///< ConvertOptions' env_to_user
     std::string reasoning_loop_recovery;   ///< "", "stop" or "recover"
     int64_t repeat_stop_tokens = 256;
     std::string model_arch;   ///< the family ("qwen4exp", "qwen35moe", "qwen35"): the model card's sampling
@@ -246,6 +247,8 @@ public:
     json set_shared(const json& defaults, bool save = true);
     std::string effort_default() const;
     json with_shared(const json& req, const std::string& api) const;
+    /// how a request's messages are written for the template, as the settings are now
+    ConvertOptions convert_options() const { return {anthropic_think_unasked.load(), opt.env_to_user}; }
     /// the live status with the newest running request's own view (batch slots: each request has one)
     LiveStatus live_view();
     double tok_s();

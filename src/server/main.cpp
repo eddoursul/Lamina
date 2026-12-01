@@ -1081,7 +1081,7 @@ void configure_service(Service& svc, const json& cfg, const ServerOptions& so, c
     svc.opt.tool_call_recovery = recovery.get<bool>();
     const json etu = cfg.contains("env_to_user") ? cfg["env_to_user"] : json(false);
     if (!etu.is_boolean()) throw ConfigError("\"env_to_user\" must be true or false, not " + py_repr_value(etu));
-    g_env_to_user = etu.get<bool>();
+    svc.opt.env_to_user = etu.get<bool>();
     const json rs = cfg.contains("repeat_stop_tokens") ? cfg["repeat_stop_tokens"] : json(256);   // #606: 0 turns it
                                                                                                   // off
     if (!rs.is_number_integer() || rs.get<int64_t>() < 0)

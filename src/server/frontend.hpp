@@ -99,8 +99,14 @@ Marked mark_think_literals(const json& messages, const json& tools, const Litera
 std::pair<std::string, std::vector<std::pair<size_t, size_t>>> unmark_think_literals(const std::string& prompt,
                                                                                      const LiteralTags& tags);
 
-/// the config's "env_to_user": opencode's <env> block moved from the system message to the first user message
-extern bool g_env_to_user;
+/// how a request's messages are written for the template: the server's choices, read for each request
+struct ConvertOptions {
+    /// Anthropic's: a request without "thinking", an effort or a budget gets the template's default (it thinks); false
+    /// renders it without thinking
+    bool think_unasked = true;
+    /// the config's "env_to_user": opencode's <env> block moved from the system message to the first user message
+    bool env_to_user = false;
+};
 struct Converted {
     json messages = json::array();
     json tools = nullptr;
@@ -109,11 +115,10 @@ struct Converted {
 /// the template takes a system message only at the start: later ones (Claude Code's hook context, a late
 /// "developer" message) become user messages in place
 json late_system_to_user(json messages);
-Converted openai_to_messages(const json& req);
+Converted openai_to_messages(const json& req, const ConvertOptions& opt);
 std::string pin_billing_stamp(std::string system);
-/// `think_unasked`: a request without "thinking", an effort or a budget gets the template's default (it thinks);
-/// false renders it without thinking. May set req["reasoning_budget_tokens"] from Anthropic's budget_tokens.
-Converted anthropic_to_messages(json& req, bool think_unasked = true);
+/// May set req["reasoning_budget_tokens"] from Anthropic's budget_tokens.
+Converted anthropic_to_messages(json& req, const ConvertOptions& opt);
 
 // ---- the output parser
 struct ToolCall {

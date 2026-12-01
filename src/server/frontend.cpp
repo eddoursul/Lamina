@@ -562,12 +562,10 @@ std::pair<std::string, std::vector<std::pair<size_t, size_t>>> unmark_think_lite
 }
 
 // ---- conversions
-bool g_env_to_user = false;
-
 namespace {
 
 json env_to_user(json messages) {
-    if (!g_env_to_user || messages.empty() || jstr(messages[0], "role") != "system") return messages;
+    if (messages.empty() || jstr(messages[0], "role") != "system") return messages;
     const json& sys = jget(messages[0], "content");
     if (!sys.is_string()) return messages;
     const std::string& s = sys.get_ref<const std::string&>();
@@ -718,7 +716,7 @@ json tool_arguments(const json& raw) {
     return {{"arguments", py_dumps(raw, false)}};
 }
 
-Converted openai_to_messages(const json& req) {
+Converted openai_to_messages(const json& req, const ConvertOptions& opt) {
     Converted r;
     const json msgs = object_list(jget(req, "messages"), "messages");
     for (size_t i = 0; i < msgs.size(); ++i) {
@@ -767,7 +765,8 @@ Converted openai_to_messages(const json& req) {
                 merge(r.kwargs, effort_kwargs(it.value()));
             }
         }
-    r.messages = env_to_user(late_system_to_user(r.messages));
+    r.messages = late_system_to_user(r.messages);
+    if (opt.env_to_user) r.messages = env_to_user(std::move(r.messages));
     return r;
 }
 
@@ -798,7 +797,7 @@ std::string pin_billing_stamp(std::string system) {
     return s;
 }
 
-Converted anthropic_to_messages(json& req, bool think_unasked) {
+Converted anthropic_to_messages(json& req, const ConvertOptions& opt) {
     Converted r;
     const json& system = jget(req, "system");
     if (truthy(system))
@@ -875,11 +874,12 @@ Converted anthropic_to_messages(json& req, bool think_unasked) {
         merge(r.kwargs, effort_kwargs(effort));
     } else if (thinking.is_object() && truthy(jget(thinking, "budget_tokens"))) {
         merge(r.kwargs, budget_effort(thinking["budget_tokens"]));
-    } else if (thinking.is_null() && !truthy(jget(req, "reasoning_budget_tokens")) && !think_unasked) {
+    } else if (thinking.is_null() && !truthy(jget(req, "reasoning_budget_tokens")) && !opt.think_unasked) {
         // the config's "anthropic_thinking": "on_request": a request that asks for no thinking gets none
         r.kwargs["enable_thinking"] = false;
     }
-    r.messages = env_to_user(late_system_to_user(r.messages));
+    r.messages = late_system_to_user(r.messages);
+    if (opt.env_to_user) r.messages = env_to_user(std::move(r.messages));
     return r;
 }
 
