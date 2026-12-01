@@ -39,7 +39,7 @@ inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, i
     // a key the file carries replaces the default; `required` keys were checked present by the guard
     auto num = [&](const char* key, int64_t& dst) {
         if (const lamina::MetaValue* v = meta.get(p + key))
-            if (v->is_num()) dst = (int64_t) v->u;
+            if (v->is_int()) dst = (int64_t) v->u;
     };
     int64_t block_count = g.n_layers, key_length = g.head_dim, value_length = -1;
     num("block_count", block_count);

@@ -48,7 +48,7 @@ std::string meta_str(const GgufFile& g, const std::string& key) {
 }
 int64_t meta_int(const GgufFile& g, const std::string& key) {
     const MetaValue* v = g.get(key);
-    return v != nullptr && v->is_num() ? (int64_t) v->num() : 0;
+    return v != nullptr && v->is_int() ? (int64_t) v->u : 0;
 }
 
 /// a routed expert tensor: blk.N.ffn_gate_exps, ffn_up_exps, ffn_down_exps or ffn_gate_up_exps

@@ -121,6 +121,24 @@ private:
 
 enum class MetaType : uint32_t { U8 = 0, I8, U16, I16, U32, I32, F32, BOOL, STRING, ARRAY, U64, I64, F64 };
 
+/// The integer types, BOOL not among them
+inline bool meta_type_is_int(MetaType t) {
+    switch (t) {
+        case MetaType::U8:
+        case MetaType::I8:
+        case MetaType::U16:
+        case MetaType::I16:
+        case MetaType::U32:
+        case MetaType::I32:
+        case MetaType::U64:
+        case MetaType::I64: return true;
+        default: return false;
+    }
+}
+inline bool meta_type_is_signed(MetaType t) {
+    return t == MetaType::I8 || t == MetaType::I16 || t == MetaType::I32 || t == MetaType::I64;
+}
+
 // An array's values are kept in MetaValue::items where it has kMetaArrayKept or fewer (prism.hadamard's 3,200 signs,
 // a layer list) and the header's room for kept values, kMetaKeptTotal, lasts; a longer one (the vocabulary) keeps
 // none, read from the mapping instead (GgufFile::numbers, find_string).  A value kept takes ~100 bytes, so the room
@@ -138,7 +156,12 @@ struct MetaValue {
     std::vector<MetaValue> items;   // an array's values where it keeps them (kMetaArrayKept), else none
     uint64_t data = 0;              // an array's first element: its byte offset in the file (GgufFile::numbers)
     bool is_num() const { return type != MetaType::STRING && type != MetaType::ARRAY; }
-    double num() const { return (type == MetaType::F32 || type == MetaType::F64) ? f : (double) u; }
+    /// An integer's (its value in `u`, sign-extended where signed): a float's `u` is 0, so an integer read takes this
+    bool is_int() const { return meta_type_is_int(type); }
+    double num() const {
+        if (type == MetaType::F32 || type == MetaType::F64) return f;
+        return meta_type_is_signed(type) ? (double) (int64_t) u : (double) u;
+    }
 };
 
 /// A value of type `t` at the cursor; `room`: the values the header's arrays may still keep (kMetaKeptTotal)
@@ -395,11 +418,7 @@ public:
             const bool real = v->elem == MetaType::F32 || v->elem == MetaType::F64;
             if (ints) (*ints)[(size_t) i] = real ? (uint64_t) (int64_t) f : u;
             if (reals)
-                (*reals)[(size_t) i] = real ? f
-                                       : (v->elem == MetaType::I8 || v->elem == MetaType::I16 ||
-                                          v->elem == MetaType::I32 || v->elem == MetaType::I64)
-                                           ? (double) (int64_t) u
-                                           : (double) u;
+                (*reals)[(size_t) i] = real ? f : meta_type_is_signed(v->elem) ? (double) (int64_t) u : (double) u;
         }
         return true;
     }
@@ -427,14 +446,14 @@ public:
     /// The tokenizer's end-of-text token (tokenizer.ggml.eos_token_id), -1 where the file names none
     int32_t eos_id() const {
         const MetaValue* v = get("tokenizer.ggml.eos_token_id");
-        return v && v->is_num() ? (int32_t) v->u : -1;
+        return v && v->is_int() ? (int32_t) v->u : -1;
     }
     /// The tokens an answer ends with: the tokenizer's eos and eot tokens and those whose text is in kEndTexts (Qwen's
     /// <|endoftext|> and <|im_end|>, which llama.cpp's end-of-generation list holds too), each once, ascending
     std::vector<int64_t> end_ids() const {
         std::set<int64_t> ids;
         for (const char* key : {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"})
-            if (const MetaValue* v = get(key); v && v->is_num()) ids.insert((int64_t) v->u);
+            if (const MetaValue* v = get(key); v && v->is_int()) ids.insert((int64_t) v->u);
         for (const char* text : kEndTexts)
             if (const int64_t id = token_id(text); id >= 0) ids.insert(id);
         return {ids.begin(), ids.end()};
@@ -582,7 +601,8 @@ private:
 };
 
 /// A geometry's numbers under its key prefix ("<architecture>."): the first problem kept in `err` (a key that must be
-/// there and is not, a value that is not a number), the number's target then left as it was
+/// there and is not, a value that is not a number, or not an integer where one is read), the number's target then
+/// left as it was
 struct MetaNumbers {
     const GgufFile& f;
     std::string prefix;
@@ -594,7 +614,9 @@ struct MetaNumbers {
         return v && v->is_num() ? v : nullptr;
     }
     void i64(const std::string& k, int64_t& dst, bool need = true) {
-        if (const MetaValue* v = num(k, need)) dst = (int64_t) v->u;
+        const MetaValue* v = num(k, need);
+        if (v && !v->is_int() && err.empty()) err = prefix + k + " is not an integer";
+        if (v && v->is_int()) dst = (int64_t) v->u;
     }
     template <class T> void real(const std::string& k, T& dst, bool need = true) {
         if (const MetaValue* v = num(k, need)) dst = (T) v->num();
@@ -651,9 +673,16 @@ public:
     }
 
 private:
+    /// A split key of `g`, nullptr where it has none; one that is not an integer is refused, as llama.cpp's split
+    /// loading refuses it (its value would read as 0)
+    static const MetaValue* split_key(const GgufFile& g, const char* key) {
+        const MetaValue* v = g.get(key);
+        if (v && !v->is_int()) throw std::runtime_error("GGUF: " + g.path() + "'s " + key + " is not an integer");
+        return v;
+    }
     void validate_split() const {
         const size_t n = shards_.size();
-        const MetaValue* count0 = shards_[0]->get("split.count");
+        const MetaValue* count0 = split_key(*shards_[0], "split.count");
         if (n == 1) {
             if (count0 && count0->u > 1)
                 throw std::runtime_error("GGUF: " + shards_[0]->path() + " is shard 1 of " + std::to_string(count0->u) +
@@ -664,13 +693,13 @@ private:
             throw std::runtime_error("GGUF: " + shards_[0]->path() +
                                      " has no general.architecture; the first shard "
                                      "of a split model carries the metadata");
-        const MetaValue* total = shards_[0]->get("split.tensors.count");
+        const MetaValue* total = split_key(*shards_[0], "split.tensors.count");
         uint64_t tensors = 0;
         for (size_t i = 0; i < n; ++i) {
             const GgufFile& g = *shards_[i];
-            const MetaValue* count = g.get("split.count");
-            const MetaValue* no = g.get("split.no");
-            const MetaValue* tc = g.get("split.tensors.count");
+            const MetaValue* count = split_key(g, "split.count");
+            const MetaValue* no = split_key(g, "split.no");
+            const MetaValue* tc = split_key(g, "split.tensors.count");
             if (!count || !no || count->u != n || no->u != i || (total && (!tc || tc->u != total->u)))
                 throw std::runtime_error("GGUF: " + g.path() + " does not declare itself shard " +
                                          std::to_string(i + 1) + " of " + std::to_string(n) +
@@ -710,10 +739,10 @@ inline std::string check_architecture_qwen35(const GgufFile& g, const std::strin
         "expert_shared_feed_forward_length",
     };
     static const char* const dense[] = {"feed_forward_length"};
-    auto need = [&](const char* k) -> std::string {
+    auto need = [&](const char* k) -> std::string {   // (every one an integer)
         const MetaValue* v = g.get(arch + "." + k);
         if (!v) return "missing " + arch + "." + k;
-        if (!v->is_num()) return arch + "." + k + " is not a number";
+        if (!v->is_int()) return arch + "." + k + " is not an integer";
         return {};
     };
     for (const char* k : common)
@@ -727,7 +756,7 @@ inline std::string check_architecture_qwen35(const GgufFile& g, const std::strin
     }
     const MetaValue* nl = g.get(arch + ".block_count");
     if (const MetaValue* mtp = g.get(arch + ".nextn_predict_layers")) {
-        if (!mtp->is_num()) return arch + ".nextn_predict_layers is not a number";
+        if (!mtp->is_int()) return arch + ".nextn_predict_layers is not an integer";
         if (mtp->u >= nl->u) return arch + ".nextn_predict_layers is not smaller than " + arch + ".block_count";
     }
     if (g.get(arch + ".full_attention_interval")->u < 2)
@@ -944,11 +973,14 @@ inline std::string check_architecture_hy4(const GgufFile& g) {
         "feed_forward_length",
         "hyper_connection.count",
         "attention.sliding_window",
-        "rope.freq_base",
-        "rope.freq_base_swa",
-        "attention.layer_norm_rms_epsilon",
     };
+    static const char* const reals[] = {"rope.freq_base", "rope.freq_base_swa", "attention.layer_norm_rms_epsilon"};
     for (const char* k : nums) {
+        const MetaValue* v = g.get(a + k);
+        if (!v) return "missing " + a + k;
+        if (!v->is_int()) return a + k + " is not an integer";
+    }
+    for (const char* k : reals) {
         const MetaValue* v = g.get(a + k);
         if (!v) return "missing " + a + k;
         if (!v->is_num()) return a + k + " is not a number";
@@ -976,22 +1008,25 @@ inline std::string check_architecture_inkling2(const GgufFile& f) {
         "expert_feed_forward_length",
         "attention.key_length",
         "attention.value_length",
-        "attention.layer_norm_rms_epsilon",
         "attention.sliding_window",
         "attention.relative_length",
         "attention.relative_extent",
-        "attention.qk_clip",
-        "attention.relative_clip",
         "attention.log_scale_floor",
-        "attention.log_scale_alpha",
         "shortconv.l_cache",
         "attn_res.block_size",
-        "activation.situ_beta",
-        "activation.situ_linear_beta",
         "vocab_size",
         "vocab_size_unpadded",
     };
+    static const char* const reals[] = {
+        "attention.layer_norm_rms_epsilon", "attention.qk_clip",    "attention.relative_clip",
+        "attention.log_scale_alpha",        "activation.situ_beta", "activation.situ_linear_beta",
+    };
     for (const char* k : nums) {
+        const MetaValue* v = f.get(a + k);
+        if (!v) return "missing " + a + k;
+        if (!v->is_int()) return a + k + " is not an integer";
+    }
+    for (const char* k : reals) {
         const MetaValue* v = f.get(a + k);
         if (!v) return "missing " + a + k;
         if (!v->is_num()) return a + k + " is not a number";
@@ -1004,6 +1039,9 @@ inline std::string check_architecture_inkling2(const GgufFile& f) {
 inline std::string check_architecture(const GgufFile& f) {
     const MetaValue* arch = f.get("general.architecture");
     if (!arch) return "missing general.architecture";
+    // the ids an answer ends with, as llama.cpp takes them: integers, or the file is refused (a float's would read 0)
+    for (const char* key : {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"})
+        if (const MetaValue* v = f.get(key); v && !v->is_int()) return std::string(key) + " is not an integer";
     const ModelFamily family = model_family_from_arch(arch->s);
     if (family == ModelFamily::Qwen35Moe) return check_architecture_qwen35(f, "qwen35moe", true);
     if (family == ModelFamily::Qwen35) return check_architecture_qwen35(f, "qwen35", false);

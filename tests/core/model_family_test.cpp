@@ -225,6 +225,14 @@ int main(int argc, char** argv) {
         check(lamina::check_architecture(lamina::GgufFile(miss.string())).find("ssm.time_step_rank") !=
                   std::string::npos,
               "a qwen35moe file without ssm.time_step_rank is refused, naming the key");
+        std::vector<Kv> fk = metadata("qwen35moe", kQwen36, 8);
+        for (Kv& k : fk)
+            if (k.key == "qwen35moe.block_count") k = fixture::f32("qwen35moe.block_count", 41.0f);
+        const fs::path fl = d.path / "float.gguf";
+        fixture::write(fl, fk, {});
+        const std::string ef = lamina::check_architecture(lamina::GgufFile(fl.string()));
+        check(ef == "qwen35moe.block_count is not an integer",
+              "a qwen35moe block_count of F32 is refused as such: " + ef);
     }
     {
         // the geometry of the real models, from their metadata values

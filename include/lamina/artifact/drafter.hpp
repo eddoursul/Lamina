@@ -149,7 +149,7 @@ inline GgufDrafter gguf_drafter(const std::string& path) {
             const MetaValue* n = f.get(arch + ".nextn_predict_layers");
             const MetaValue* layers = f.get(arch + ".block_count");
             const MetaValue* split = f.get("split.count");
-            if (n != nullptr && layers != nullptr && n->is_num() && layers->is_num() && n->u > 0 && n->u < layers->u &&
+            if (n != nullptr && layers != nullptr && n->is_int() && layers->is_int() && n->u > 0 && n->u < layers->u &&
                 (split == nullptr || split->u <= 1)) {
                 bool any = false, trunk = false;
                 for (const TensorInfo& t : f.tensors())

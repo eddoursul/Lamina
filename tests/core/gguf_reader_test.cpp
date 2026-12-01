@@ -12,10 +12,13 @@
 //     tells them apart
 //   * what a header's values take: an array of more than 8,192 keeps none (read from the file), the header's arrays
 //     keep 2^18 values at most however many and however nested, and 65,536 keys at most
+//   * the metadata's numbers: signed values as signed, a float not read as an integer's 0 (MetaNumbers, the end ids,
+//     the split keys, the guard's refusal of a float eos_token_id)
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -335,6 +338,47 @@ void metadata_room(const fs::path& dir) {
     const std::string e = open_error(small_file(dir, "keys.gguf", keys));
     check(has(e, "65538 keys, more than 65536"), "a header of 65,538 keys is refused: " + e);
 }
+
+void numbers(const fs::path& dir) {
+    std::printf("the metadata's numbers\n");
+    try {
+        const fs::path p =
+            small_file(dir, "numbers.gguf",
+                       {fixture::raw("test.minus_one", 1, {0xFF}), fixture::i32("test.minus_five", (uint64_t) -5),
+                        fixture::f32("test.width", 2.0f), fixture::f32("tokenizer.ggml.eos_token_id", 2.0f)});
+        const lamina::GgufFile f(p.string());
+        check(f.get("test.minus_one")->num() == -1.0 && f.get("test.minus_five")->num() == -5.0,
+              "an I8 of -1 and an I32 of -5 are -1 and -5");
+        lamina::MetaNumbers m{f, "test.", {}};
+        double five = 0;
+        int64_t width = 7;
+        m.real("minus_five", five);
+        check(five == -5.0 && m.err.empty(), "MetaNumbers::real takes the I32 of -5 as -5");
+        m.i64("width", width);
+        check(width == 7 && m.err == "test.width is not an integer",
+              "MetaNumbers::i64 refuses an F32 and leaves its target: " + m.err);
+        const std::vector<int64_t> ends = f.end_ids();
+        check(f.eos_id() == -1 && std::find(ends.begin(), ends.end(), 0) == ends.end(),
+              "an F32 eos_token_id is no token 0 (eos_id, end_ids)");
+        const std::string e = lamina::check_architecture(f);
+        check(e == "tokenizer.ggml.eos_token_id is not an integer", "and the guard refuses the file: " + e);
+    } catch (const std::exception& e) {
+        check(false, std::string("numbers: ") + e.what());
+    }
+    // a split key of another type
+    const fs::path s1 = small_file(dir, "fsplit-00001-of-00002.gguf", fixture::split_keys(0, 2, 2));
+    const fs::path s2 = dir / "fsplit-00002-of-00002.gguf";
+    fixture::write(
+        s2, {fixture::f32("split.no", 1.0f), fixture::u16("split.count", 2), fixture::i32("split.tensors.count", 2)},
+        {{"u.weight", {32}, 0, 3}});
+    std::string e2;
+    try {
+        const lamina::GgufModel m({s1.string(), s2.string()});
+    } catch (const std::exception& ex) {
+        e2 = ex.what();
+    }
+    check(has(e2, "split.no is not an integer"), "a split.no of F32 is refused as one: " + e2);
+}
 }   // namespace
 
 int main() {
@@ -346,6 +390,7 @@ int main() {
     offsets(dir.path);
     type43(dir.path);
     metadata_room(dir.path);
+    numbers(dir.path);
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
 }
