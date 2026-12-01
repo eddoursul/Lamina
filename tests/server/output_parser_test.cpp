@@ -4,6 +4,8 @@
 // at a time and in random pieces, what it gives whole: the same events once a kind's text and a call's streamed
 // arguments are joined, the same calls read from the reasoning, the same error. A streamed call's pieces come after
 // its start, under its id, and join into JSON of the call's arguments. (CPU only.)
+// --dump: every feed's events as they came (a call's by its number), for comparing two builds' parsers event for
+// event (their outputs the same bytes).
 #include "check.hpp"
 #include "dialect.hpp"
 #include "frontend.hpp"
@@ -194,6 +196,27 @@ std::string describe(const Reply& r) {
 }
 
 int stream_fails = 0;
+bool g_dump = false;   ///< --dump
+
+/// --dump: a feed's events as they came, a call's by its number, then the counts or the error
+void dump(const std::string& label, const std::vector<Event>& evs, const lamina::OutputParser* p,
+          const std::string& error) {
+    std::string out = label + "\n";
+    std::vector<std::string> ids;
+    for (const Event& e : evs) {
+        out += std::string("  ") + lamina::event_kind_name(e.kind);
+        if (e.call != nullptr) {
+            const auto at = std::find(ids.begin(), ids.end(), e.call->id);
+            out += " #" + std::to_string(at - ids.begin()) + " " + e.call->name;
+            if (at == ids.end()) ids.push_back(e.call->id);
+            if (e.kind == EventKind::kToolCall) out += " " + lamina::py_dumps(e.call->arguments);
+        }
+        out += " " + lamina::py_dumps(json(e.text)) + "\n";
+    }
+    out += error.empty() ? "  rescued " + std::to_string(p->rescued) + " refused " + std::to_string(p->refused) + "\n"
+                         : "  error " + error + "\n";
+    std::fputs(out.c_str(), stdout);
+}
 
 /// the reply fed in these pieces, and its stream's own checks (a call's pieces after its start, joining into JSON
 /// of its arguments)
@@ -208,8 +231,10 @@ Reply run(const Setting& s, const std::vector<std::string_view>& pieces, const s
         for (Event& e : p->finish(s.reason)) evs.push_back(std::move(e));
     } catch (const lamina::ToolCallError& e) {
         r.error = e.what();
+        if (g_dump) dump(label, evs, p.get(), r.error);
         return r;
     }
+    if (g_dump) dump(label, evs, p.get(), "");
     r.rescued = p->rescued;
     r.refused = p->refused;
     std::vector<std::string> ids;
@@ -255,7 +280,8 @@ std::vector<size_t> boundaries(std::string_view text) {
 
 }   // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    g_dump = argc > 1 && std::string_view(argv[1]) == "--dump";
     std::vector<std::pair<std::string, bool>> replies;   // (text, block form)
     for (const char* t : kQwen) replies.emplace_back(t, false);
     for (const char* t : kBlocks) replies.emplace_back(lamina::blocks_control(t, lamina::BlockTags{}), true);
