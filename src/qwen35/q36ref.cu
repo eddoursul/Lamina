@@ -493,7 +493,7 @@ bool load(const std::string& path, Model& m, std::string& err) {
             // the MTP block (blk.40) is not run by this path: not loaded
             if (ti.name.rfind("blk." + std::to_string(m.g.n_layers) + ".", 0) == 0) continue;
             const bool conv = ti.name.size() > 17 && ti.name.compare(ti.name.size() - 17, 17, "ssm_conv1d.weight") == 0;
-            if (ti.shape.size() == 1 || conv) {
+            if (ti.n_dims() == 1 || conv) {
                 // the small vectors (and the conv taps): f32 on the device
                 std::vector<float> h(ti.elements());
                 if (ti.type == GgmlType::F32) std::memcpy(h.data(), src, h.size() * 4);

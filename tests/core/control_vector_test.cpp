@@ -32,8 +32,9 @@ void put_str(std::string& b, const std::string& s) {
     put_u64(b, s.size());
     b += s;
 }
+/// `column`: each direction written [n, 1], as a converter may write a vector
 std::string write_gguf(const std::filesystem::path& dir, const char* file, const std::vector<Tensor>& ts,
-                       const char* hint = "qwen4exp") {
+                       const char* hint = "qwen4exp", bool column = false) {
     std::string b = "GGUF";
     put_u32(b, 3);
     put_u64(b, ts.size());
@@ -47,8 +48,9 @@ std::string write_gguf(const std::filesystem::path& dir, const char* file, const
     uint64_t off = 0;
     for (const Tensor& t : ts) {
         put_str(b, t.name);
-        put_u32(b, 1);
+        put_u32(b, column ? 2 : 1);
         put_u64(b, t.type == 1 ? t.v.size() * 2 : t.v.size());   // F16: two values a float of `v`
+        if (column) put_u64(b, 1);
         put_u32(b, t.type);
         put_u64(b, off);
         off += (t.v.size() * 4 + 31) / 32 * 32;
@@ -126,6 +128,17 @@ int main() {
             }
         }
         check(same, "add: a = the sum, u = 0");
+    }
+    // ---- a direction written [n_embd, 1] reads as [n_embd], as llama.cpp's reader takes it (ggml_n_dims)
+    {
+        ControlVectorSpec a, b;
+        a.files = {{f1, 1.0f}};
+        b.files = {{write_gguf(dir, "column.gguf", one, "qwen4exp", true), 1.0f}};
+        ControlVectorTables ta, tb;
+        std::string err;
+        const bool ok = lamina::core::control_vector_tables(a, L, E, ta, err) &&
+                        lamina::core::control_vector_tables(b, L, E, tb, err);
+        check(ok && ta.rows == tb.rows && ta.layers == tb.layers, "[n_embd, 1] directions: the [n_embd] tables " + err);
     }
     // ---- project in a range: a zero, (h . u) u = |d| (h . v) v
     {

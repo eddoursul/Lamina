@@ -66,6 +66,12 @@ struct TensorInfo {
         for (auto d : shape) n *= d;
         return n;
     }
+    /// Its dimensions as ggml counts them (ggml_n_dims): up to the last that is not 1, one at least
+    uint32_t n_dims() const {
+        uint32_t n = (uint32_t) shape.size();
+        while (n > 1 && shape[n - 1] == 1) --n;
+        return n;
+    }
     const char* type_name() const { return ggml_type_name(type); }
 };
 
@@ -1072,10 +1078,11 @@ struct TensorWant {
     bool optional = false;
 };
 
-/// Every entry of `want` present in `m` (all shards) with its shape, inside its file, of a type with a known block
-/// size (an optional one may be missing), and with `complete` no tensor the table does not name: "" when they hold,
-/// else what does not (the first in the table's order).  `title` names the layout in the messages ("the
-/// Qwen3.6-35B-A3B layout", "Hy4-flash's layout"); `checked` counts the entries found.
+/// Every entry of `want` present in `m` (all shards) with its shape (a dimension of 1 past either's last ignored, as
+/// llama.cpp's loader ignores it), inside its file, of a type with a known block size (an optional one may be missing),
+/// and with `complete` no tensor the table does not name: "" when they hold, else what does not (the first in the
+/// table's order).  `title` names the layout in the messages ("the Qwen3.6-35B-A3B layout", "Hy4-flash's layout");
+/// `checked` counts the entries found.
 inline std::string check_tensor_table(const GgufModel& m, const std::vector<TensorWant>& want, const std::string& title,
                                       bool complete, size_t* checked = nullptr) {
     std::set<std::string> named;
@@ -1088,8 +1095,11 @@ inline std::string check_tensor_table(const GgufModel& m, const std::vector<Tens
             if (w.optional) continue;
             return "missing " + w.name;
         }
-        bool same = t->shape.size() == w.shape.size();
-        for (size_t i = 0; same && i < w.shape.size(); ++i) same = t->shape[i] == (uint64_t) w.shape[i];
+        // as llama.cpp's loader compares them (check_tensor_dims): a dimension past either's last is 1, so a
+        // vector written [N, 1] is the table's [N]
+        bool same = true;
+        for (size_t i = 0; same && i < std::max(t->shape.size(), w.shape.size()); ++i)
+            same = (i < t->shape.size() ? t->shape[i] : 1) == (i < w.shape.size() ? (uint64_t) w.shape[i] : 1);
         if (!same) {
             std::string got, wanted;
             for (uint64_t x : t->shape) got += (got.empty() ? "" : ", ") + std::to_string(x);

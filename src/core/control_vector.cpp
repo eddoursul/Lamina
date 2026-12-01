@@ -56,7 +56,7 @@ std::string control_vector_problem(const lamina::GgufFile& gguf, int64_t n_embd)
             l = std::strtol(t.name.c_str() + 10, &end, 10);
         if (l < 1 || end == nullptr || *end != '\0')
             return t.name + " is not a direction.<layer> tensor of a layer from 1 on";
-        if (t.type != GgmlType::F32 || t.shape.size() != 1 || t.shape[0] != (uint64_t) n_embd)
+        if (t.type != GgmlType::F32 || t.n_dims() != 1 || t.shape[0] != (uint64_t) n_embd)
             return t.name + " must be " + std::to_string((long long) n_embd) + " F32 values (the model's n_embd)";
         const uint64_t bytes = (uint64_t) n_embd * 4;
         if (t.offset > gguf.file_size() || gguf.data_start() + t.offset + bytes > gguf.file_size())

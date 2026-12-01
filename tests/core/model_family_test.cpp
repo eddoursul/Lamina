@@ -344,6 +344,19 @@ int main(int argc, char** argv) {
         });
         check(e.find("blk.1.ssm_conv1d.weight") != std::string::npos && e.find("wants") != std::string::npos,
               "a wrong shape is refused, naming the tensor and both shapes");
+        // a vector written [N, 1] (unsloth's Qwen3.6 BF16 holds ffn_gate_inp_shexp so): the table's [N], as llama.cpp
+        // takes it; [N, 2] is not
+        e = layout_error(d.path, "qwen35moe", kTiny36, 16, [](std::vector<Tensor>& ts) {
+            for (auto& t : ts)
+                if (t.name.find("ffn_gate_inp_shexp") != std::string::npos) t.shape.push_back(1);
+        });
+        check(e.empty(), "ffn_gate_inp_shexp written [N, 1] passes the layout" + (e.empty() ? "" : ": " + e));
+        e = layout_error(d.path, "qwen35moe", kTiny36, 16, [](std::vector<Tensor>& ts) {
+            for (auto& t : ts)
+                if (t.name == "blk.2.ffn_gate_inp_shexp.weight") t.shape.push_back(2);
+        });
+        check(e.find("blk.2.ffn_gate_inp_shexp.weight is [64, 2]") != std::string::npos,
+              "written [N, 2] it is refused: " + e);
         e = layout_error(d.path, "qwen35moe", kTiny36, 16, [](std::vector<Tensor>& ts) {
             for (auto it = ts.begin(); it != ts.end(); ++it)
                 if (it->name == "blk.4.nextn.eh_proj.weight") {
