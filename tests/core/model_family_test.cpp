@@ -16,6 +16,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -233,6 +234,28 @@ int main(int argc, char** argv) {
         const std::string ef = lamina::check_architecture(lamina::GgufFile(fl.string()));
         check(ef == "qwen35moe.block_count is not an integer",
               "a qwen35moe block_count of F32 is refused as such: " + ef);
+        // Flash-Next's layer split as attention.compress_ratios lists it: integers, or no split
+        auto ratios = [&](const char* name, uint32_t elem) {
+            std::vector<uint8_t> b(12);
+            const uint64_t n = kFlashNext.block_count;
+            std::memcpy(b.data(), &elem, 4);
+            std::memcpy(b.data() + 4, &n, 8);
+            for (uint64_t l = 0; l < n; ++l) {
+                const uint32_t r = l % 4 == 3 ? 4u : 0u;
+                const float f = (float) r;
+                b.insert(b.end(), (const uint8_t*) (elem == 6 ? (const void*) &f : (const void*) &r),
+                         (const uint8_t*) (elem == 6 ? (const void*) &f : (const void*) &r) + 4);
+            }
+            std::vector<Kv> kv = metadata("qwen4exp", kFlashNext, 8);
+            kv.push_back(fixture::raw("qwen4exp.attention.compress_ratios", 9, b));
+            const fs::path path = d.path / name;
+            fixture::write(path, kv, {});
+            return lamina::check_architecture(lamina::GgufFile(path.string()));
+        };
+        check(ratios("ratios-u32.gguf", 4).empty(), "compress_ratios as u32 (0 0 0 4 ...) is taken");
+        const std::string er = ratios("ratios-f32.gguf", 6);
+        check(er.find("compress_ratios must list one integer") != std::string::npos,
+              "compress_ratios as f32 is refused, not read as zeros: " + er);
     }
     {
         // the geometry of the real models, from their metadata values
