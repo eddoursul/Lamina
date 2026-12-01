@@ -1127,12 +1127,4 @@ inline std::string check_tensor_table(const GgufModel& m, const std::vector<Tens
     return {};
 }
 
-/// The engine's guard: `check_architecture`, then a family this engine has a path for.  A recognised family
-/// it does not run (Qwen3.6 in a build without src/qwen35's path) is refused with a message that says so.
-inline std::string check_engine_architecture(const GgufFile& g) {
-    std::string err = check_architecture(g);
-    if (!err.empty()) return err;
-    return model_family_not_supported(model_family(g));
-}
-
 }   // namespace lamina

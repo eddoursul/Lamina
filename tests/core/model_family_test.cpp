@@ -1,7 +1,7 @@
 // tests/core/model_family_test.cpp - the model families on synthetic GGUFs: no model, no GPU.
 //
-//   * the architecture guard accepts qwen4exp and qwen35moe and refuses anything else; the Flash-Next engine's guard
-//     refuses qwen35moe, naming its own engine path (src/qwen35, which `lamina-engine` switches to before that guard);
+//   * the architecture guard accepts qwen4exp and qwen35moe and refuses anything else (Flash-Next's path refuses
+//     qwen35moe by its geometry: compiled_geometry_mismatch, below);
 //   * geometry_from_gguf reads Qwen3.6-35B-A3B's real metadata values (hidden 2048, 40 + 1 MTP layers, 32 GDN V
 //     heads, conv 8192, no hyper-connections, no indexer) and Flash-Next's as exactly the compiled defaults;
 //   * the layout tables, on tiny files of either family: a complete file passes, a wrong shape, a missing tensor
@@ -160,10 +160,7 @@ int real_model(const std::string& any) {
     try {
         const lamina::GgufModel m = lamina::GgufModel::open(any);
         const std::string arch = lamina::check_architecture(m.meta());
-        std::printf(
-            "  %zu shard(s); architecture guard: %s; engine guard: %s\n", m.size(), arch.empty() ? "ok" : arch.c_str(),
-            lamina::check_engine_architecture(m.meta()).empty() ? "runs"
-                                                                : lamina::check_engine_architecture(m.meta()).c_str());
+        std::printf("  %zu shard(s); architecture guard: %s\n", m.size(), arch.empty() ? "ok" : arch.c_str());
         if (!arch.empty()) return 1;
         lamina::core::ModelGeometry g;
         int64_t k = 0;
@@ -213,10 +210,6 @@ int main(int argc, char** argv) {
         check(lamina::check_architecture(a).empty(), "the architecture guard accepts qwen35moe");
         check(lamina::check_architecture(b).empty(), "the architecture guard accepts qwen4exp");
         check(lamina::check_architecture(c).find("'llama'") != std::string::npos, "and refuses llama, naming it");
-        const std::string e = lamina::check_engine_architecture(a);
-        check(e.find("Qwen3.6-35B-A3B") != std::string::npos && e.find("its own engine path") != std::string::npos,
-              "the Flash-Next engine's guard refuses Qwen3.6: recognised, its own engine path");
-        check(lamina::check_engine_architecture(b).empty(), "the engine guard runs qwen4exp");
         std::vector<Kv> kv = metadata("qwen35moe", kQwen36, 8);
         for (auto it = kv.begin(); it != kv.end(); ++it)
             if (it->key == "qwen35moe.ssm.time_step_rank") {

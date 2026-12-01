@@ -4,8 +4,9 @@
 // cousin (same tokenizer, the same Gated-DeltaNet + gated-attention 3:1 layer pattern, the same head dims), so the
 // reader, the geometry and the layout tables know both.  Hy4-flash (`hy_v4_flash`) shares no layer with them: its
 // geometry and layout are lamina/hy4/geometry.hpp's; nor does Inkling 2 (`inkling2`, `inkling2_loop`:
-// lamina/inkling2/geometry.hpp).  The ENGINE runs only the families `model_family_runs` names; a
-// recognised family it does not run yet is refused with `model_family_not_supported`, not mis-run.
+// lamina/inkling2/geometry.hpp).  Each family runs on an engine path of its own, which `lamina-engine` switches to
+// by the file's family (src/program/family_switch.cpp); a build without a family's path runs its file on
+// Flash-Next's, which refuses another family's geometry by name (core::compiled_geometry_mismatch).
 //
 // No dependencies: the GGUF reader (the architecture guard) and the core geometry both include this.
 #pragma once
@@ -58,20 +59,6 @@ inline const char* model_family_title(ModelFamily f) {
         case ModelFamily::Inkling2: return "Inkling 2 Mini";
         default: return "an unknown model";
     }
-}
-
-/// Whether Flash-Next's engine path runs the family.  Qwen3.6, Hy4-flash and Inkling 2 have engine paths of their own
-/// (src/qwen35, src/hy4, src/inkling2), which `lamina-engine` switches to at the top of main (a build with CUDA and
-/// native experts); without them the family is refused with `model_family_not_supported`.
-inline bool model_family_runs(ModelFamily f) { return f == ModelFamily::Qwen4Exp; }
-
-/// The refusal for a recognised family the engine does not run (empty when it runs it).
-inline std::string model_family_not_supported(ModelFamily f) {
-    if (model_family_runs(f)) return {};
-    if (f == ModelFamily::Unknown) return "this is not a model family Lamina knows";
-    return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
-           "') needs its own engine path, which this build of Lamina does not have. Use a Qwen3.8-Flash-Next model "
-           "file";
 }
 
 }   // namespace lamina
