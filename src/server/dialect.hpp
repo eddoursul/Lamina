@@ -48,9 +48,9 @@ json hy4_kwargs(const json& kwargs);
 /// Inkling 2's chat form.  A reply is blocks between special tokens: <|message_model|>[NAME] then
 /// <|content_thinking|>, <|content_text|> or <|content_invoke_tool_json|>, the block's text, <|end_message|>; a
 /// call's text is the JSON {"name": NAME, "args": {...}}, its NAME in the header too.  The prompt has no generation
-/// prompt: the reply opens its own first block.  The output parser reads such a reply in its block mode
-/// (frontend.hpp), from the tags as control characters that no text of the model's holds (block_piece); the server's
-/// own Qwen-form text is written back as tags for a prompt (qwen_to_blocks).
+/// prompt: the reply opens its own first block.  BlockParser (frontend.hpp) reads such a reply, from the tags as
+/// control characters that no text of the model's holds (block_piece); the server's own Qwen-form text is written
+/// back as tags for a prompt (qwen_to_blocks).
 struct BlockTags {
     std::string model = "<|message_model|>", think = "<|content_thinking|>", text = "<|content_text|>",
                 call = "<|content_invoke_tool_json|>", end = "<|end_message|>", image = "<|content_image|>";
@@ -58,12 +58,12 @@ struct BlockTags {
     /// a template of this form's tags, or nullopt for another template
     static std::optional<BlockTags> from_template(std::string_view source);
 };
-/// the tags as the output parser's block mode reads them
+/// the tags as BlockParser reads them
 inline constexpr char kBlkModel = '\x1c', kBlkThink = '\x1d', kBlkText = '\x1e', kBlkCall = '\x1f', kBlkEnd = '\x1a';
 inline bool is_block_control(char c) {
     return c == kBlkModel || c == kBlkThink || c == kBlkText || c == kBlkCall || c == kBlkEnd;
 }
-/// a token's text for the block mode: a whole tag (the tags are special tokens) as its control character, any other
+/// a token's text for BlockParser: a whole tag (the tags are special tokens) as its control character, any other
 /// text without those characters
 std::string block_piece(std::string_view piece, const BlockTags& t);
 /// every tag in `text` as its control character (the server's own text fed to the parser as the model's)

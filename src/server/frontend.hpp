@@ -169,23 +169,40 @@ std::shared_ptr<ToolCall> json_tool_call(std::string_view body, const json& sche
 /// <function=NAME><parameter=P>VALUE</parameter>...</function> -> its call; std::invalid_argument when malformed
 ToolCall parse_tool_call(std::string_view body, const json& schema = nullptr);
 
-/// A reply in Qwen's form (the tags above, as text), or with `blocks` in a block form (dialect.hpp, BlockTags): the
-/// model's tags as control characters, a block of thinking, of text or of a call's JSON between them.
+/// The output parser: a reply's text as it arrives (a token's text at a time) -> its events, a tag never split
+/// between them. A chat form's own: QwenParser, BlockParser (make_output_parser).
 class OutputParser {
 public:
-    OutputParser(bool thinking = true, const json& tools = nullptr, bool stream_tools = false, bool recover = false,
-                 bool blocks = false);
-    std::vector<Event> feed(std::string_view delta);
+    virtual ~OutputParser() = default;
+    virtual std::vector<Event> feed(std::string_view delta) = 0;
     /// the end of generation: whatever is held; `reason` is how the turn ended (empty or "stop": a natural stop)
-    std::vector<Event> finish(std::string_view reason = "");
-    int rescued = 0;   ///< calls delivered from the reasoning
-    int refused = 0;   ///< declared calls kept as reasoning text
+    virtual std::vector<Event> finish(std::string_view reason) = 0;
     ParseState state() const { return state_; }
-    const std::string& buf() const { return buf_; }          ///< text held back (a tag still arriving)
-    bool has_pending() const { return !pending_.empty(); }   ///< calls from the reasoning waiting to settle
-    bool in_block() const {
-        return bk_ == Blk::Think || bk_ == Blk::Text || bk_ == Blk::Call;
-    }   ///< block mode: one is open
+    virtual std::string_view buf() const { return {}; }   ///< text held back (a tag still arriving)
+    virtual bool has_pending() const { return false; }    ///< calls from the reasoning waiting to settle
+    virtual bool in_block() const { return false; }       ///< a block form's block is open
+    int rescued = 0;                                      ///< calls delivered from the reasoning
+    int refused = 0;                                      ///< declared calls kept as reasoning text
+
+protected:
+    OutputParser(bool thinking, const json& tools, bool stream_tools, bool recover);
+    ParseState state_;
+    json schemas_ = json::object();   ///< name -> tool
+    bool stream_tools_ = false, recover_ = false;
+};
+
+/// the output parser of a reply in a block form (`blocks`) or in Qwen's
+std::unique_ptr<OutputParser> make_output_parser(bool blocks, bool thinking, const json& tools, bool stream_tools,
+                                                 bool recover);
+
+/// A reply in Qwen's form: the tags above, as text.
+class QwenParser final : public OutputParser {
+public:
+    QwenParser(bool thinking = true, const json& tools = nullptr, bool stream_tools = false, bool recover = false);
+    std::vector<Event> feed(std::string_view delta) override;
+    std::vector<Event> finish(std::string_view reason) override;
+    std::string_view buf() const override { return buf_; }
+    bool has_pending() const override { return !pending_.empty(); }
 
 private:
     bool ok_at(size_t p);
@@ -202,11 +219,9 @@ private:
     std::vector<Event> close_scan();
     std::vector<Event> finish_call(std::string body);
 
-    ParseState state_;
     std::string buf_;
     bool lead_ = false;
-    json schemas_ = json::object();   ///< name -> tool
-    bool stream_tools_ = false, recover_ = false, bare_ = false, batch_ = false;
+    bool bare_ = false, batch_ = false;
     struct Pending {
         std::string raw;
         std::shared_ptr<ToolCall> call;
@@ -222,13 +237,22 @@ private:
     bool sfirst_ = true, sval_started_ = false;
     json sdeclared_ = json::object();
     std::string sparam_;   ///< the parameter being streamed
-    // block mode
-    std::vector<Event> feed_blocks(std::string_view delta);
-    std::vector<Event> finish_blocks();
+};
+
+/// A reply in a block form (dialect.hpp, BlockTags): the model's tags as control characters, a block of thinking, of
+/// text or of a call's JSON between them.
+class BlockParser final : public OutputParser {
+public:
+    BlockParser(bool thinking = true, const json& tools = nullptr, bool stream_tools = false, bool recover = false);
+    std::vector<Event> feed(std::string_view delta) override;
+    std::vector<Event> finish(std::string_view reason) override;
+    bool in_block() const override { return bk_ == Blk::Think || bk_ == Blk::Text || bk_ == Blk::Call; }
+
+private:
     void block_text(std::string& text, std::vector<Event>& out);
     void block_close(std::vector<Event>& out);
-    bool blocks_ = false;
     enum class Blk { None, Header, Think, Text, Call } bk_ = Blk::None;
+    std::shared_ptr<ToolCall> scall_;      ///< the call being streamed
     std::string hdr_, body_;               ///< a block's header (a call's name), a call's JSON so far
     bool texts_ = false;                   ///< a text block has written something: the next one starts a paragraph
     bool sep_ = false;                     ///< that paragraph break is due

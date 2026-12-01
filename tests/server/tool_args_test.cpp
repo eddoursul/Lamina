@@ -32,7 +32,7 @@ int main() {
     check_args(lamina::parse_tool_call(kBody, kTool).arguments);
 
     // streamed: the tool_args deltas join into the same object, and the final call agrees
-    lamina::OutputParser p(false, json::array({kTool}), true);
+    lamina::QwenParser p(false, json::array({kTool}), true);
     const std::string text = "<tool_call>\n" + kBody + "\n</tool_call>";
     std::string args;
     json final_args;

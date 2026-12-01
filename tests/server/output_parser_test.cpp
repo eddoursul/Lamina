@@ -198,19 +198,20 @@ int stream_fails = 0;
 /// the reply fed in these pieces, and its stream's own checks (a call's pieces after its start, joining into JSON
 /// of its arguments)
 Reply run(const Setting& s, const std::vector<std::string_view>& pieces, const std::string& label) {
-    lamina::OutputParser p(s.thinking, s.tools ? kTools : json(nullptr), s.stream, s.recover, s.blocks);
+    const std::unique_ptr<lamina::OutputParser> p =
+        lamina::make_output_parser(s.blocks, s.thinking, s.tools ? kTools : json(nullptr), s.stream, s.recover);
     std::vector<Event> evs;
     Reply r;
     try {
         for (const std::string_view piece : pieces)
-            for (Event& e : p.feed(piece)) evs.push_back(std::move(e));
-        for (Event& e : p.finish(s.reason)) evs.push_back(std::move(e));
+            for (Event& e : p->feed(piece)) evs.push_back(std::move(e));
+        for (Event& e : p->finish(s.reason)) evs.push_back(std::move(e));
     } catch (const lamina::ToolCallError& e) {
         r.error = e.what();
         return r;
     }
-    r.rescued = p.rescued;
-    r.refused = p.refused;
+    r.rescued = p->rescued;
+    r.refused = p->refused;
     std::vector<std::string> ids;
     std::map<int, std::string> started, joined;
     auto fail = [&](const std::string& what) {

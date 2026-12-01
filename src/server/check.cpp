@@ -91,13 +91,14 @@ int main(int argc, char** argv) {
                                         : openai_to_messages(req);
                 return {{"messages", r.messages}, {"tools", r.tools}, {"kwargs", r.kwargs}, {"req", req}};
             }
-            OutputParser p(!jget(c, "thinking").is_boolean() || c["thinking"].get<bool>(), jget(c, "tools"),
-                           truthy(jget(c, "stream_tools")), truthy(jget(c, "recover")), truthy(jget(c, "blocks")));
+            const std::unique_ptr<OutputParser> p = make_output_parser(
+                truthy(jget(c, "blocks")), !jget(c, "thinking").is_boolean() || c["thinking"].get<bool>(),
+                jget(c, "tools"), truthy(jget(c, "stream_tools")), truthy(jget(c, "recover")));
             std::vector<Event> evs;
             for (const auto& d : c["deltas"])
-                for (auto& e : p.feed(d.get<std::string>())) evs.push_back(std::move(e));
-            for (auto& e : p.finish(jstr(c, "reason"))) evs.push_back(std::move(e));
-            return {{"events", events_json(evs)}, {"rescued", p.rescued}, {"refused", p.refused}};
+                for (auto& e : p->feed(d.get<std::string>())) evs.push_back(std::move(e));
+            for (auto& e : p->finish(jstr(c, "reason"))) evs.push_back(std::move(e));
+            return {{"events", events_json(evs)}, {"rescued", p->rescued}, {"refused", p->refused}};
         });
     }
     if (argc < 3) return usage();

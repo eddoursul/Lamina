@@ -589,7 +589,7 @@ private:
     std::optional<std::string> force;
     const Sink& sink;
     std::optional<int64_t> budget;
-    OutputParser parser;
+    std::unique_ptr<OutputParser> parser;
     Detokenizer detok;
     int64_t n = 0;
     std::string finish = "length";
@@ -661,8 +661,8 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
                                 std::optional<std::string> force_, const Sink& sink_)
     : s(svc), ids(p.ids), thinking(p.thinking), max_new(p.max_new), sampling(std::move(sampling_)), cancel(cancel_),
       force(std::move(force_)), sink(sink_),
-      parser(p.thinking, tools_, true, svc.opt.tool_call_recovery, svc.tok.blocks.has_value()), detok(svc.tok),
-      tr(trace), waiting(mono_s()), par(svc.engine->batch() > 0), st(par ? own_st : svc.status.cur),
+      parser(make_output_parser(svc.tok.blocks.has_value(), p.thinking, tools_, true, svc.opt.tool_call_recovery)),
+      detok(svc.tok), tr(trace), waiting(mono_s()), par(svc.engine->batch() > 0), st(par ? own_st : svc.status.cur),
       rt(par ? own_rate : svc.rate), request_id(random_hex(12)), turn(svc.fifo_, std::defer_lock) {
     // the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
     // apps; the request's own fields win over all of them (a scored one, /v1/choose, reads the model's own logits)
@@ -700,8 +700,8 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
     const std::vector<std::string> stop_list = stop_strings(sampling);
     if (!stop_list.empty()) stops.emplace(stop_list);
     if (force && !thinking) {
-        opening = parser.feed(s.tok.blocks ? blocks_control(qwen_to_blocks(*force, *s.tok.blocks, false), *s.tok.blocks)
-                                           : *force);
+        opening = parser->feed(
+            s.tok.blocks ? blocks_control(qwen_to_blocks(*force, *s.tok.blocks, false), *s.tok.blocks) : *force);
         force.reset();
     }
     if (p.media) {   // the request's pictures, taken over (outer_finally gives them back)
@@ -739,7 +739,7 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
 
 std::string Service::Generation::to_model(const std::string& text) {
     // the server's own Qwen-form text (a close of thinking, a forced call's opening) in the model's form
-    if (s.tok.blocks) return qwen_to_blocks(text, *s.tok.blocks, parser.in_block());
+    if (s.tok.blocks) return qwen_to_blocks(text, *s.tok.blocks, parser->in_block());
     return s.tok.hy4 ? qwen_to_hy4(text, *s.tok.hy4) : text;
 }
 
@@ -864,7 +864,7 @@ void Service::Generation::bookkeeping() {
         std::snprintf(buf, sizeof buf, LAMINA_DONE_LINE " %lld tokens in %.0f s (%.1f tok/s) (%s, cancel=%s)",
                       (long long) n, el, r, finish.c_str(), cancel.is_set() ? "True" : "False");
         say(std::string(buf) + hit_msg);
-        if (finish == "length" && (parser.state() == ParseState::kReasoning || parser.state() == ParseState::kRcall))
+        if (finish == "length" && (parser->state() == ParseState::kReasoning || parser->state() == ParseState::kRcall))
             log_line(
                 "the reply reached max tokens while still thinking, so it has no answer: a thinking budget "
                 "(reasoning_budget_tokens, in the request or in the config for every request) leaves room to answer");
@@ -944,13 +944,13 @@ bool Service::Generation::on_token(int32_t t) {
             (*tr)["first_token_s"] = py_round(mono_s() - (*tr)["_clock"].get<double>(), 3);
     }
     if (s.stop_ids.count(t)) {
-        if (force && parser.state() == ParseState::kReasoning && parser.buf() == kThinkEnd) {
+        if (force && parser->state() == ParseState::kReasoning && parser->buf() == kThinkEnd) {
             opens = true;   // #537: the held </think> was the end: the call opens there
             return false;
         }
-        if (s.opt.literal_markers && marker_names < kMarkerNames && parser.buf() != kThinkEnd &&
+        if (s.opt.literal_markers && marker_names < kMarkerNames && parser->buf() != kThinkEnd &&
             names_stop_marker(s.tok.hy4 ? TagTranslator(*s.tok.hy4).text(s.tok.decode(raw_ids)) : s.tok.decode(raw_ids),
-                              parser.state(), s.tok.blocks ? &*s.tok.blocks : nullptr)) {
+                              parser->state(), s.tok.blocks ? &*s.tok.blocks : nullptr)) {
             --n;   // its text comes in plain tokens
             named_marker = t;
             return false;
@@ -961,7 +961,7 @@ bool Service::Generation::on_token(int32_t t) {
     }
     raw_ids.push_back(t);
     seg.push_back(t);
-    thinking_n += parser.state() == ParseState::kReasoning || parser.state() == ParseState::kRcall;
+    thinking_n += parser->state() == ParseState::kReasoning || parser->state() == ParseState::kRcall;
     run_len = t == run_tok ? run_len + 1 : 1;
     run_tok = t;
     if (s.opt.repeat_stop_tokens && run_len >= s.opt.repeat_stop_tokens) {
@@ -971,7 +971,7 @@ bool Service::Generation::on_token(int32_t t) {
     const std::string piece = detok.push(t);
     tail = (tail + piece);
     if (tail.size() > 2) tail = tail.substr(tail.size() - 2);
-    std::vector<Event> evs = cut(parser.feed(piece));
+    std::vector<Event> evs = cut(parser->feed(piece));
     s.note(n, evs, st, rt);
     last_print = s.progress_line(last_print, st);
     for (const Event& ev : evs) {
@@ -996,8 +996,8 @@ bool Service::Generation::on_token(int32_t t) {
         finish = "stop";   // the engine is stopped, as for a stop token
         return false;
     }
-    if (!s.opt.reasoning_loop_recovery.empty() && !recovery_count && parser.state() == ParseState::kReasoning &&
-        n >= next_loop_check && parser.buf().empty() && !parser.has_pending() && !detok.pending()) {
+    if (!s.opt.reasoning_loop_recovery.empty() && !recovery_count && parser->state() == ParseState::kReasoning &&
+        n >= next_loop_check && parser->buf().empty() && !parser->has_pending() && !detok.pending()) {
         next_loop_check = n + kLoopCheckEvery;
         repeat_coverage = reasoning_repeat_coverage(reasoning_text);
         if (repeat_coverage >= kLoopCoverage) {
@@ -1011,10 +1011,10 @@ bool Service::Generation::on_token(int32_t t) {
             }
         }
     }
-    if (budget && parser.state() == ParseState::kReasoning) {
+    if (budget && parser->state() == ParseState::kReasoning) {
         ++thought;
         // at a clean point: no tag held back, no character split across tokens
-        if (thought >= *budget && parser.buf().empty() && !detok.pending()) {
+        if (thought >= *budget && parser->buf().empty() && !detok.pending()) {
             wrap = true;
             return false;
         }
@@ -1024,7 +1024,7 @@ bool Service::Generation::on_token(int32_t t) {
                 return e.kind == EventKind::kToolStart || e.kind == EventKind::kToolCall;
             })) {
             force.reset();   // the model is writing a call of its own
-        } else if (parser.state() == ParseState::kContent && parser.buf().empty() && !detok.pending()) {
+        } else if (parser->state() == ParseState::kContent && parser->buf().empty() && !detok.pending()) {
             opens = true;
             return false;
         }
@@ -1059,13 +1059,13 @@ void Service::Generation::feed(const std::vector<int32_t>& tokens, bool own) {
         ++n;
         raw_ids.push_back(t);
         if (own) seg.push_back(t);
-        thinking_n += parser.state() == ParseState::kReasoning || parser.state() == ParseState::kRcall;
+        thinking_n += parser->state() == ParseState::kReasoning || parser->state() == ParseState::kRcall;
         const std::string piece = detok.push(t);
         if (own) {
             tail = tail + piece;
             if (tail.size() > 2) tail = tail.substr(tail.size() - 2);
         }
-        std::vector<Event> evs = cut(parser.feed(piece));
+        std::vector<Event> evs = cut(parser->feed(piece));
         s.note(n, evs, st, rt);
         for (const Event& ev : evs) {
             if (own) {
@@ -1192,7 +1192,7 @@ Service::Generation::Next Service::Generation::after_marker() {
 
 Service::Generation::Next Service::Generation::after_close() {
     if (!(s.opt.reasoning_close_retry && thinking && finish == "stop" && !close_retried && !answered && !wrap &&
-          !opens && parser.state() == ParseState::kReasoning && parser.buf() != kThinkEnd && !(stops && stops->hit) &&
+          !opens && parser->state() == ParseState::kReasoning && parser->buf() != kThinkEnd && !(stops && stops->hit) &&
           !cancel.is_set()))
         return Next::kOn;
     // #1053: the model wrote its reasoning and stopped before
@@ -1279,15 +1279,15 @@ void Service::Generation::end_note() {
 }
 
 void Service::Generation::reply_end() {
-    for (const Event& ev : cut(parser.finish(finish)))
+    for (const Event& ev : cut(parser->finish(finish)))
         if (!sink(SinkKind::kEvent, nullptr, &ev)) return;
-    if (parser.rescued || parser.refused) {
+    if (parser->rescued || parser->refused) {
         {
             std::lock_guard<std::mutex> lk(s.status_mu);
-            s.totals.tool_calls_from_reasoning = s.totals.tool_calls_from_reasoning.value_or(0) + parser.rescued;
+            s.totals.tool_calls_from_reasoning = s.totals.tool_calls_from_reasoning.value_or(0) + parser->rescued;
         }
-        log_line("tool calls inside the thinking: " + std::to_string(parser.rescued) + " read as calls, " +
-                 std::to_string(parser.refused) + " kept as reasoning (quoted, or the turn did not end on a stop)");
+        log_line("tool calls inside the thinking: " + std::to_string(parser->rescued) + " read as calls, " +
+                 std::to_string(parser->refused) + " kept as reasoning (quoted, or the turn did not end on a stop)");
     }
     if (stops && !stops->hit && !stops->held().empty()) {
         const Event ev{EventKind::kContent, stops->flush(), nullptr};   // the held tail was not a stop string after all

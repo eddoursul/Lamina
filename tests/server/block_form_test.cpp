@@ -1,5 +1,5 @@
-// A reply in a block form (Inkling 2's: thinking, text and JSON call blocks between special tokens) through the output
-// parser's block mode, a character at a time and whole: the events, a call's arguments streamed as written, a call that
+// A reply in a block form (Inkling 2's: thinking, text and JSON call blocks between special tokens) through
+// BlockParser, a character at a time and whole: the events, a call's arguments streamed as written, a call that
 // does not parse, a reply cut inside a call, a stop token quoted in a block; and the dialect's translations (a token's
 // piece, the server's Qwen-form text as tags, the template's effort). (CPU only.)
 #include "check.hpp"
@@ -38,7 +38,7 @@ static void take(Got& g, const std::vector<Event>& evs) {
 static Got run(const std::vector<std::string>& tokens, bool thinking, const json& tools, bool recover, size_t step,
                lamina::ParseState* state = nullptr) {
     const lamina::BlockTags t;
-    lamina::OutputParser p(thinking, tools, true, recover, true);
+    lamina::BlockParser p(thinking, tools, true, recover);
     Got g;
     for (const std::string& tok : tokens) {
         const std::string piece = lamina::block_piece(tok, t);
