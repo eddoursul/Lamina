@@ -302,6 +302,7 @@ private:
     void count_done();
 
     // ---- --batch (engine_batch.cpp): several requests at once in the engine's batch slots
+    class BatchRequest;   ///< one request through the slots: its state and steps
     void generate_batched(const std::vector<int32_t>& ids, int64_t max_new, const json& sampling, Cancel& cancel,
                           const std::string& embeddings, const std::function<bool(int32_t)>& on_token,
                           const std::function<bool()>& on_beat);
