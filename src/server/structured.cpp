@@ -4470,6 +4470,22 @@ std::optional<std::string> check_schema(const Val& schema, const Dialect& d, Pat
     return s.message;
 }
 
+/// next(cls(schema, registry=...).iter_errors(value), None) for the class `d`, the schema's id `root` ("" without one)
+/// and its compiled patterns: (its path, its message)
+std::optional<std::pair<std::string, std::string>>
+first_error(const Val& schema, const Dialect& d, const std::string& root, const Patterns& compiled, const Val& value) {
+    Registry reg(meta());
+    reg.add_root(root, Resource{&schema, d.draft});
+    Patterns patterns = compiled;
+    Run run(reg, patterns);
+    const Ctx c{&d, Resolver{run.intern(root), nullptr}};
+    Sink s;
+    s.messages = true;
+    iter_errors(run, c, value, schema, s);
+    if (s.count == 0) return std::nullopt;
+    return std::make_pair("/" + joined(s.path, "/"), s.message);
+}
+
 // ---- the response format
 /// Python's recursion limit, less the server's frames below prepare_format
 constexpr int kMaxSchemaFrames = 980;
@@ -4608,21 +4624,12 @@ public:
 namespace {
 
 /// next(validator.iter_errors(value), None): (its path, its message)
-std::optional<std::pair<std::string, std::string>> first_error(const Validator& v, const Val& value) {
+std::optional<std::pair<std::string, std::string>> answer_error(const Validator& v, const Val& value) {
     if (v.object_only) {
         if (value.k == K::Dict) return std::nullopt;
         return std::make_pair(std::string("/"), std::string("the answer is not a JSON object"));
     }
-    Registry reg(meta());
-    reg.add_root(v.root, Resource{&v.schema, v.dialect->draft});
-    Patterns patterns = v.patterns;
-    Run run(reg, patterns);
-    const Ctx c{v.dialect, Resolver{run.intern(v.root), nullptr}};
-    Sink s;
-    s.messages = true;
-    iter_errors(run, c, value, v.schema, s);
-    if (s.count == 0) return std::nullopt;
-    return std::make_pair("/" + joined(s.path, "/"), s.message);
+    return first_error(v.schema, *v.dialect, v.root, v.patterns, value);
 }
 
 /// the schema at `at` in the request's text as json.loads read it there (its ints past 64 bits whole, which nlohmann
@@ -4772,7 +4779,7 @@ std::string validated_json(const std::string& text, const Validator* validator, 
     std::optional<std::pair<std::string, std::string>> error;
     try {
         if (validator == nullptr) raise("AttributeError", "'NoneType' object has no attribute 'iter_errors'");
-        error = first_error(*validator, value);
+        error = answer_error(*validator, value);
     } catch (const PyError& e) {
         throw StructuredOutputError("could not validate structured output: " + e.msg);
     }
