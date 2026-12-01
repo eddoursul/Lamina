@@ -1390,6 +1390,11 @@ std::vector<Event> OutputParser::close_scan() {
 }
 
 // ---- block mode
+namespace {
+/// a call's JSON holds its arguments under the first of these keys
+bool args_key(std::string_view k) { return k == "args" || k == "arguments" || k == "parameters"; }
+}   // namespace
+
 bool OutputParser::ArgScan::push(char c) {
     // st: 0 before the object, 1 between members, 2 in a key, 3 after a key, 4 before a value, 5 in a value
     switch (st) {
@@ -1418,7 +1423,7 @@ bool OutputParser::ArgScan::push(char c) {
         case 3:
             if (c == ':') {
                 st = 4;
-                is_args = !done && (key == "args" || key == "arguments" || key == "parameters");
+                is_args = !done && args_key(key);
             }
             return false;
         case 4:
@@ -1435,11 +1440,11 @@ bool OutputParser::ArgScan::push(char c) {
             } else {
                 kind = 's';
             }
-            is_args = is_args && c == '{';   // an object is streamed as written;
+            streams = is_args && c == '{';   // an object is streamed as written;
                                              // anything else is read at the call's end
-            return is_args;
+            return streams;
         case 5: {
-            const bool mine = is_args;
+            const bool mine = streams;
             if (kind == 's') {   // a number or a literal: up to the next separator
                 if (c == ',' || c == '}' || c == ' ' || c == '\n' || c == '\t' || c == '\r') {
                     end_value();
@@ -1466,8 +1471,8 @@ bool OutputParser::ArgScan::push(char c) {
 }
 
 void OutputParser::ArgScan::end_value() {
-    if (is_args) done = true;
-    is_args = false;
+    if (is_args) done = true;   // the first arguments' key is the call's, whatever its value
+    is_args = streams = false;
     st = 1;
 }
 
@@ -1528,10 +1533,12 @@ void OutputParser::block_close(std::vector<Event>& out) {
     json obj, args;
     bool ok = py_loads(strip(body), obj) && obj.is_object();
     if (ok) {
-        args = obj.contains("args")         ? obj["args"]
-               : obj.contains("arguments")  ? obj["arguments"]
-               : obj.contains("parameters") ? obj["parameters"]
-                                            : json::object();
+        args = json::object();
+        for (auto it = obj.begin(); it != obj.end(); ++it)   // the first arguments' key, as the stream read it
+            if (args_key(it.key())) {
+                args = it.value();
+                break;
+            }
         if (args.is_string()) {
             json v;
             ok = py_loads(args.get<std::string>(), v);

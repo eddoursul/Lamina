@@ -237,7 +237,7 @@ private:
     /// where a call's JSON {"name": ..., "args": {...}} holds its arguments' object, found as the text arrives
     struct ArgScan {
         int st = 0, depth = 0;
-        bool esc = false, in_str = false, is_args = false, done = false;
+        bool esc = false, in_str = false, is_args = false, streams = false, done = false;
         char kind = 0;
         std::string key;
         bool push(char c);

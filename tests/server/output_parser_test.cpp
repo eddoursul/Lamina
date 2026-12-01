@@ -146,6 +146,8 @@ const char* const kBlocks[] = {
     "{\"name\": \"get_time\", \"args\": \"{\\\"zone\\\": \\\"UTC\\\"}\"}<|end_message|>",
     "<|message_model|>get_time<|content_invoke_tool_json|>"
     "{\"name\": \"get_time\", \"args\": {\"zone\": [1, {\"x\": \"}\"}]}}<|end_message|>",
+    "<|message_model|>get_time<|content_invoke_tool_json|>"
+    "{\"name\": \"get_time\", \"arguments\": {\"zone\": \"UTC\"}, \"args\": {\"no\": 1}}<|end_message|>",
     "<|message_model|>get_time<|content_invoke_tool_json|>{not json<|end_message|><|message_model|>"
     "<|content_text|>Next.<|end_message|>",
     "<|message_model|>get_time<|content_invoke_tool_json|>{\"name\": \"get_time\", \"args\": {\"zone\": \"U",
@@ -155,6 +157,8 @@ const char* const kBlocks[] = {
     "<|message_model|><|content_text|>\xF0\x9F\x9A\x80<|end_message|>",
     "<|message_model|><|content_thinking|>Thinking<|message_model|><|content_text|>Text with no end, a new block "
     "opens.<|end_message|>",
+    "<|message_model|>get_time<|content_invoke_tool_json|>"
+    "{\"name\": \"get_time\", \"args\": \"{\\\"zone\\\": \\\"UTC\\\"}\", \"arguments\": {\"no\": 1}}<|end_message|>",
 };
 
 struct Setting {
