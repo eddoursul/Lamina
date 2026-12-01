@@ -111,7 +111,6 @@ using lamina::kMiB;
 using lamina::kQ8_0Bytes;
 using lamina::kQ8_1Bytes;
 using lamina::core::ms_since;
-using lamina::inkling2::Geometry;
 using Clock = std::chrono::steady_clock;
 
 #define CK(x) LAMINA_CK(x)
