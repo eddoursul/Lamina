@@ -14,7 +14,13 @@
 //      history row and the totals, as their JSON;
 //   7. close(): STOP and QUIT, the engine thread returned;
 //   8. the verify graph's hangs (cuda_fault.hpp's messages): the engine ended;
-//   9. an engine that ends itself: the note quotes its log's last line of its own, not the image encoder's.
+//   9. an engine that ends itself: the note quotes its log's last line of its own, not the image encoder's;
+//  10. batch slots (INFO batch_slots), the test writing the engine's lines as each step comes: a request alone on the
+//      solo path (GEN); two at once - the first STOPped when the second waits and continued in a slot (BGEN with what
+//      it generated), the second admitted into the other, each slot's tokens and BDONE its own request's, the solo
+//      leg's figures carried into the request's, what each slot holds after; a consumer that leaves in its slot
+//      (BSTOP, the slot free and holding its stream at its BDONE) beside a slot ending non-finite; a BGEN the engine
+//      refuses (the slot parked, another tried); a request left alone in its slot back on the solo path.
 #include "check.hpp"
 #include "engine.hpp"
 #include "lamina/core/cuda_fault.hpp"
@@ -22,6 +28,7 @@
 #include "log.hpp"
 #include "service.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +38,8 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -76,6 +85,128 @@ bool heard(const std::string& line) {
 }
 
 bool near(double a, double b) { return std::fabs(a - b) < 1e-6; }
+
+// ---- batch slots: an engine that reads and notes its lines; the test writes its replies (the only writer once it is
+// ready), each when the step it answers has come
+int g_slots = 2;
+bool g_slot_cache = false;
+
+int batch_peer(int, char**) {
+    P::serve_print("INFO engine=peer batch_slots=%d%s\nREADY 32768 stop eos=99 turn=98\n", g_slots,
+                   g_slot_cache ? " slot_cache=1" : "");
+    std::string line;
+    while (P::serve_io().read_line(line)) {
+        {
+            const std::lock_guard<std::mutex> g(g_mu);
+            g_heard.push_back(line);
+        }
+        if (line == "QUIT") return 0;
+    }
+    return 0;
+}
+
+/// polls `done` for up to ten seconds (by the clock: a short sleep lasts a timer tick here, ~15 ms)
+bool wait_for(const std::function<bool()>& done) {
+    for (const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+         std::chrono::steady_clock::now() < end;) {
+        if (done()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return done();
+}
+
+/// the first line heard that starts with `head`, waited for ("" when none came)
+std::string wait_heard(const std::string& head) {
+    std::string got;
+    wait_for([&] {
+        const std::lock_guard<std::mutex> g(g_mu);
+        for (const std::string& l : g_heard)
+            if (l.rfind(head, 0) == 0) {
+                got = l;
+                return true;
+            }
+        return false;
+    });
+    return got;
+}
+
+/// a line heard so far starts with `head`
+bool heard_from(const std::string& head) {
+    const std::lock_guard<std::mutex> g(g_mu);
+    for (const std::string& l : g_heard)
+        if (l.rfind(head, 0) == 0) return true;
+    return false;
+}
+
+void say(const std::string& lines) { P::serve_io().write(lines); }
+
+/// a request on a thread of its own: its tokens, its figures (the thread's), its error
+struct Run {
+    std::vector<int32_t> tokens;
+    lamina::DoneFigures fig;
+    std::string error;
+    std::thread th;
+    int leave_at = -1;   ///< the consumer stops after this many tokens (-1: never)
+    lamina::Cancel cancel;
+    std::mutex mu;
+
+    void start(lamina::LaminaEngine& eng, std::vector<int32_t> ids, int64_t max_new) {
+        th = std::thread([this, &eng, ids, max_new] {
+            try {
+                eng.generate(
+                    ids, max_new, json::object(), cancel, "",
+                    [this](int32_t t) {
+                        const std::lock_guard<std::mutex> g(mu);
+                        tokens.push_back(t);
+                        return leave_at < 0 || (int) tokens.size() < leave_at;
+                    },
+                    [] { return true; });
+                fig = eng.last_figures();
+            } catch (const std::exception& e) {
+                error = std::string(typeid(e).name()) + ": " + e.what();
+            }
+        });
+    }
+    size_t got() {
+        const std::lock_guard<std::mutex> g(mu);
+        return tokens.size();
+    }
+};
+
+/// a slot's state as GET /slots shows it, and what it holds
+std::pair<std::string, int64_t> slot_of(lamina::LaminaEngine& eng, int b) {
+    const json v = eng.slots_view();
+    return {v[(size_t) b]["state"].get<std::string>(), v[(size_t) b].value("held_tokens", (int64_t) -1)};
+}
+
+/// two requests at once: R1 ({1, 2, 3}) alone on the solo path, STOPped when R2 ({4, 5}) waits and continued in slot
+/// 0, R2 admitted into slot `r2_slot` (`refused`: the engine refuses its BGEN for slot 1 first); each admission's
+/// first token (12, 20) before its BADM
+void two_at_once(lamina::LaminaEngine& eng, Run& r1, Run& r2, int64_t r1_max, bool refused = false) {
+    r1.start(eng, {1, 2, 3}, r1_max);
+    CHECK(wait_heard("GEN ") == "GEN " + std::to_string(r1_max) + " 1,2,3");
+    say("T 10\n");
+    CHECK(wait_for([&] { return r1.got() == 1; }));
+    r2.start(eng, {4, 5}, 4);
+    CHECK(wait_for([&] { return eng.admission().first == 1; }));   // R2 waits for the control lines
+    say("T 11\n");                                                 // R1's next token: STOP, others wait
+    CHECK(wait_heard("STOP") == "STOP");
+    P::print_done({2, 3, 1.0, 2.0, "cancel", 0, 0, 0, 0, 0, 3});
+    CHECK(wait_heard("BGEN 0 ") == "BGEN 0 " + std::to_string(r1_max - 2) + " 1,2,3,10,11");
+    say("T 12\n");
+    P::print_done({1, 5, 0.5, 0.25, "length", 0, 0, 3, 0, 0, 2});
+    say("BADM 0 1\n");
+    if (refused) {
+        CHECK(wait_heard("BGEN 1 ") == "BGEN 1 4 4,5");
+        say("ERR BGEN: no such free slot (--batch 3) or a bad max_new\n");
+    }
+    const std::string slot = refused ? "2" : "1";
+    CHECK(wait_heard("BGEN " + slot + " ") == "BGEN " + slot + " 4 4,5");
+    say("T 20\n");
+    P::print_done({1, 2, 0.5, 0.25, "length", 0, 0, 0, 0, 0, 2});
+    say("BADM " + slot + " 1\n");
+    CHECK(wait_for([&] { return r2.got() == 1; }));
+}
 
 }   // namespace
 
@@ -300,6 +431,99 @@ int main() {
         CHECK(note.find("image encoder") == std::string::npos);
         dead.close();
         std::filesystem::remove(log);
+    }
+
+    // 10. batch slots
+    {   //    a request alone: the solo path (GEN), as without slots
+        g_heard.clear();
+        lamina::LaminaEngine slots({"--max-context", "4096"}, "", false, batch_peer);
+        CHECK(slots.batch() == 2);
+        Run r;
+        r.start(slots, {1, 2}, 4);
+        CHECK(wait_heard("GEN ") == "GEN 4 1,2");
+        say("T 7\n");
+        P::print_done({1, 2, 1.0, 1.0, "stop", 0, 0, 0, 0, 0, 2});
+        r.th.join();
+        CHECK(r.error.empty() && r.tokens == std::vector<int32_t>({7}) && r.fig.finish == "stop");
+        CHECK(!heard_from("BGEN"));   // (no slot)
+        slots.close();
+    }
+    {   //    two at once: R1 STOPped and continued in slot 0, R2 in slot 1
+        g_heard.clear();
+        lamina::LaminaEngine slots({"--max-context", "4096"}, "", false, batch_peer);
+        Run r1, r2;
+        two_at_once(slots, r1, r2, 8);
+        CHECK(wait_for([&] {
+            return slot_of(slots, 0).first == lamina::kSlotDecoding && slot_of(slots, 1).first == lamina::kSlotDecoding;
+        }));
+        say("BT 0 13\nBT 1 21\nBDONE 0 2 stop 5.0\nBDONE 1 2 length 3.0\n");
+        r1.th.join();
+        r2.th.join();
+        CHECK(r1.error.empty() && r2.error.empty());
+        CHECK(r1.tokens == std::vector<int32_t>({10, 11, 12, 13}) && r2.tokens == std::vector<int32_t>({20, 21}));
+        //    R1's figures: its slot's BDONE with the solo leg carried (#1869): the tokens and decode time of both,
+        //    the first read's reused tokens and prompt time
+        CHECK(r1.fig.finish == "stop" && r1.fig.generated == 4 && near(r1.fig.decode_ms.value_or(0), 7.0));
+        CHECK(r1.fig.reused == 0 && near(r1.fig.prompt_ms.value_or(0), 1.0) && r1.fig.prompt_read == 3);
+        CHECK(r2.fig.finish == "length" && r2.fig.generated == 2 && near(r2.fig.decode_ms.value_or(0), 3.0));
+        CHECK(r2.fig.reused == 0 && r2.fig.prompt_read == 2);
+        //    each slot holds its prompt and what it fed (all but the last token): the next turn's start
+        CHECK(slot_of(slots, 0) == std::make_pair(std::string(lamina::kSlotIdle), (int64_t) 6));
+        CHECK(slot_of(slots, 1) == std::make_pair(std::string(lamina::kSlotIdle), (int64_t) 3));
+        CHECK(!heard("BSTOP 0") && !heard("BSTOP 1"));
+        slots.close();
+    }
+    {   //    a consumer that leaves in its slot (R2 after two tokens) beside one that ends non-finite (R1)
+        g_heard.clear();
+        lamina::LaminaEngine slots({"--max-context", "4096"}, "", false, batch_peer);
+        Run r1, r2;
+        r2.leave_at = 2;
+        two_at_once(slots, r1, r2, 8);
+        say("BT 1 21\n");
+        r2.th.join();   // it returns at once; its slot ends in the background
+        CHECK(r2.error.empty() && r2.tokens == std::vector<int32_t>({20, 21}));
+        CHECK(wait_heard("BSTOP 1") == "BSTOP 1");
+        say("BT 1 22\nBDONE 1 3 cancel 2.0\n");   // the slot holds its stream once it has ended
+        CHECK(wait_for([&] { return slot_of(slots, 1).second == 4; }));
+        say("BDONE 0 1 nonfinite 1.0\n");
+        r1.th.join();
+        CHECK(r1.error.find("EngineNonFinite") != std::string::npos);
+        CHECK(slot_of(slots, 0) == std::make_pair(std::string(lamina::kSlotIdle), (int64_t) 0));   // its state dropped
+        slots.close();
+    }
+    {   //    the engine refuses R2's BGEN for slot 1 (#1994): that slot parked, slot 2 taken
+        g_heard.clear();
+        g_slots = 3;
+        lamina::LaminaEngine slots({"--max-context", "4096"}, "", false, batch_peer);
+        Run r1, r2;
+        two_at_once(slots, r1, r2, 8, true);
+        say("BDONE 0 1 stop 1.0\nBT 2 21\nBDONE 2 2 stop 2.0\n");
+        r1.th.join();
+        r2.th.join();
+        CHECK(r1.error.empty() && r2.error.empty() && r2.tokens == std::vector<int32_t>({20, 21}));
+        slots.close();
+        g_slots = 2;
+    }
+    {   //    alone in its slot with the slots' sessions kept (slot_cache): BSTOP, then the solo path on with drafts
+        g_heard.clear();
+        g_slot_cache = true;
+        lamina::LaminaEngine slots({"--max-context", "4096"}, "", false, batch_peer);
+        Run r1, r2;
+        two_at_once(slots, r1, r2, 100);
+        say("BT 1 21\nBDONE 1 2 length 3.0\n");
+        r2.th.join();
+        say("BT 0 13\n");   // R1 alone now
+        CHECK(wait_heard("BSTOP 0") == "BSTOP 0");
+        say("BDONE 0 2 cancel 4.0\n");
+        CHECK(wait_heard("GEN 96 ") == "GEN 96 1,2,3,10,11,12,13");
+        say("T 14\n");
+        P::print_done({1, 7, 0.1, 1.0, "stop", 0, 0, 6, 0, 0, 1});
+        r1.th.join();
+        CHECK(r1.error.empty() && r1.tokens == std::vector<int32_t>({10, 11, 12, 13, 14}));
+        CHECK(r1.fig.finish == "stop" && r1.fig.generated == 5 && near(r1.fig.decode_ms.value_or(0), 7.0));
+        CHECK(r1.fig.reused == 0);   // the first read's
+        slots.close();
+        g_slot_cache = false;
     }
 
     std::printf(fails ? "engine_peer_test: %d failed\n" : "engine_peer_test: all passed\n", fails);
