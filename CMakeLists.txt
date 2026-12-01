@@ -461,6 +461,9 @@ if(LAMINA_ENABLE_CUDA)
 
   # The verify window's batched kernels vs the per-token kernel sequences they replace, bitwise (synthetic data).
   lamina_kernel_test(verify_parity tests/kernels/verify_parity.cpp LIBS lamina_prefill lamina_kernels_cpu ARGS --selftest)
+  # A failed window's release while a GPU tier's share lands after it: the graph runs to its end (release_flags).
+  lamina_kernel_test(flag_release_test tests/kernels/flag_release_test.cu)
+  set_tests_properties(flag_release_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
 
   # The QSA block scores and top-k against the kernels they replaced, kept in the test: bitwise (synthetic data).
   lamina_kernel_test(qsa_select_parity tests/kernels/qsa_select_parity.cu)

@@ -45,6 +45,10 @@ void gdn_step_commit(float* state, const float* h, int conv_channels, const floa
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be
 /// outstanding at once (the split verify window keeps two).
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream);
+/// A failed window's release: the `n` mapped host flags its graph on `stream` waits on (wait_flag_ge) set to their top
+/// until that stream's work has ended, so every wait passes and the graph runs to its end.  Set again and again
+/// meanwhile: a writer still under way (a GPU tier's late share stores its ring there) cannot lower one for good.
+void release_flags(uint32_t* const* flags, int n, void* stream);
 /// *dst = the GPU's global nanosecond timer when the stream reaches this point (`--window-profile`).
 void gpu_stamp(unsigned long long* dst, void* stream);
 

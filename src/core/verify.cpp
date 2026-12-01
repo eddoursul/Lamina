@@ -1465,16 +1465,17 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     (void) cudaStreamQuery(cs_);
     VDBG("launched\n");
-    // on a failure every wait of the graph passes, so it runs to its end before the next window resets the flags
+    // on a failure every wait of the graph passes, so it runs to its end before the next window resets the flags: the
+    // flags held at their top until it has ended (a GPU tier's share still under way stores its ring over its flag)
     auto release = [&] {
         for (int grp = 0; grp < 2; ++grp)
             for (int i = 0; i < 4; ++i) io_.list2.h[grp * list2_stride_ + i] = 0;
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        for (uint32_t* f : {io_.flag.h, io_.flagA.h, io_.flagB.h, io_.flagB.h + 1, io_.pleflag.h})
-            *(volatile uint32_t*) f = 0xffffffffu;
+        uint32_t* flags[5 + 2 * kMaxGpuTiers] = {io_.flag.h, io_.flagA.h, io_.flagB.h, io_.flagB.h + 1, io_.pleflag.h};
+        int n = 5;
         for (int grp = 0; grp < 2; ++grp)
-            for (int t = 0; t < kMaxGpuTiers; ++t) *(volatile uint32_t*) tier_flag(grp, t) = 0xffffffffu;
-        cudaStreamSynchronize(cs_);
+            for (int t = 0; t < kMaxGpuTiers; ++t) flags[n++] = tier_flag(grp, t);
+        release_flags(flags, n, cs_);
         return false;
     };
     if (ple_on) {   // before layer 1: the graph waits for the flag, raised even when a read failed

@@ -665,6 +665,12 @@ void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
     check("wait_flag_ge");
 }
 
+void release_flags(uint32_t* const* flags, int n, void* stream) {
+    do {
+        for (int i = 0; i < n; ++i) *(volatile uint32_t*) flags[i] = 0xffffffffu;
+    } while (cudaStreamQuery((cudaStream_t) stream) == cudaErrorNotReady);
+}
+
 namespace {
 __global__ void gpu_stamp_kernel(unsigned long long* dst) {
     unsigned long long t;
