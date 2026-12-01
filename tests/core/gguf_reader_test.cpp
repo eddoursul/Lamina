@@ -3,6 +3,8 @@
 //
 //   * the type table: every id ggml knows named and sized as ggml_type_name, ggml_blck_size and ggml_type_size say
 //     (with LAMINA_GGUF_TEST_GGML: the build's ggml), the forks' ids too
+//   * the errors name the file: a bad magic, a truncated header, an empty file, a missing one, a split model's bad
+//     shard; a header read without a file (gguf_header_length) names none
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -11,7 +13,10 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifdef LAMINA_GGUF_TEST_GGML
@@ -40,6 +45,36 @@ struct TempDir {
         fs::remove_all(path, ignored);
     }
 };
+
+using fixture::Kv;
+using fixture::Tensor;
+
+std::vector<uint8_t> bytes_of(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+}
+void write_bytes(const fs::path& p, const std::vector<uint8_t>& b) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f.write((const char*) b.data(), (std::streamsize) b.size());
+}
+bool has(const std::string& s, const std::string& part) { return s.find(part) != std::string::npos; }
+/// What opening `p` throws, "" where it opens
+std::string open_error(const fs::path& p) {
+    try {
+        const lamina::GgufFile f(p.string());
+        return {};
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+}
+/// A file of one key and one F32 tensor
+fs::path small_file(const fs::path& dir, const std::string& name, std::vector<Kv> kv = {},
+                    std::vector<Tensor> ts = {{"t.weight", {32}, 0, 1}}) {
+    kv.insert(kv.begin(), fixture::str("general.architecture", "test"));
+    const fs::path p = dir / name;
+    fixture::write(p, kv, ts);
+    return p;
+}
 
 #ifdef LAMINA_GGUF_TEST_GGML
 std::string upper(std::string s) {
@@ -86,11 +121,57 @@ void type_table() {
                                                (differ.empty() ? "" : ", not:" + differ));
 #endif
 }
+
+void errors_name_the_file(const fs::path& dir) {
+    std::printf("the errors name the file\n");
+    const fs::path good = small_file(dir, "good.gguf");
+    check(open_error(good).empty(), "a good file opens");
+    const std::vector<uint8_t> b = bytes_of(good);
+    auto broken = [&](const char* name, std::vector<uint8_t> bytes) {
+        write_bytes(dir / name, bytes);
+        return std::make_pair((dir / name).string(), open_error(dir / name));
+    };
+    std::vector<uint8_t> magic = b;
+    magic[0] = 'X';
+    const auto [p1, e1] = broken("magic.gguf", magic);
+    check(has(e1, p1) && has(e1, "bad magic"), "a bad magic names the file: " + e1);
+    const auto [p2, e2] = broken("cut.gguf", std::vector<uint8_t>(b.begin(), b.begin() + 30));
+    check(has(e2, p2) && has(e2, "end of file"), "a header cut short names the file: " + e2);
+    const auto [p3, e3] = broken("empty.gguf", {});
+    check(has(e3, p3) && has(e3, "empty"), "an empty file is said so, by its name: " + e3);
+    const std::string e4 = open_error(dir / "none.gguf");
+    check(has(e4, (dir / "none.gguf").string()) && has(e4, "cannot open"), "a missing file names it: " + e4);
+    // the header alone, as the remote check reads it: no file to name, and no " in " left hanging
+    const fs::path twice = small_file(dir, "twice.gguf", {}, {{"a.weight", {32}, 0, 1}, {"a.weight", {32}, 0, 2}});
+    const std::vector<uint8_t> t = bytes_of(twice);
+    std::string e5;
+    try {
+        lamina::gguf_header_length(t.data(), t.size());
+    } catch (const std::exception& e) {
+        e5 = e.what();
+    }
+    check(has(e5, "duplicate tensor name 'a.weight'") && !has(e5, " in"), "a header without a file names none: " + e5);
+    // a split model's bad shard, by its name
+    const fs::path s1 = small_file(dir, "split-00001-of-00002.gguf", fixture::split_keys(0, 2, 2));
+    const fs::path s2 = dir / "split-00002-of-00002.gguf";
+    fixture::write(s2, fixture::split_keys(1, 2, 2), {{"u.weight", {32}, 0, 3}});
+    std::vector<uint8_t> b2 = bytes_of(s2);
+    b2[1] = 'X';
+    write_bytes(s2, b2);
+    std::string e6;
+    try {
+        const lamina::GgufModel m({s1.string(), s2.string()});
+    } catch (const std::exception& e) {
+        e6 = e.what();
+    }
+    check(has(e6, s2.string()), "a split model's bad shard is named: " + e6);
+}
 }   // namespace
 
 int main() {
     TempDir dir;
     type_table();
+    errors_name_the_file(dir.path);
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
 }

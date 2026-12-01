@@ -22,6 +22,7 @@
 #include "lamina/artifact/chat_tokens.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -32,6 +33,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -169,9 +171,8 @@ struct GgufHeader {
     uint64_t end = 0;
 };
 
-/// The header at the start of the `size` bytes at `base` (a file's, `path` in the errors).  Throws GgufTruncated where
-/// those bytes end inside it, std::runtime_error where they are no GGUF v3 header.
-inline void read_gguf_header(const uint8_t* base, uint64_t size, const std::string& path, GgufHeader& h) {
+/// read_gguf_header's parse, its errors without the file's path
+inline void read_gguf_header_bytes(const uint8_t* base, uint64_t size, GgufHeader& h) {
     Cursor c(base, (size_t) size);
     const uint32_t magic = c.read<uint32_t>();
     if (magic != 0x46554747u) throw std::runtime_error("not a GGUF file (bad magic)");
@@ -194,8 +195,7 @@ inline void read_gguf_header(const uint8_t* base, uint64_t size, const std::stri
     for (uint64_t i = 0; i < n_tensors; ++i) {
         TensorInfo t;
         t.name = c.str();
-        if (!names.insert(t.name).second)
-            throw std::runtime_error("GGUF: duplicate tensor name '" + t.name + "' in " + path);
+        if (!names.insert(t.name).second) throw std::runtime_error("GGUF: duplicate tensor name '" + t.name + "'");
         const uint32_t nd = c.read<uint32_t>();
         if (nd == 0 || nd > 4) throw std::runtime_error("GGUF: bad n_dims for " + t.name);
         t.shape.resize(nd);
@@ -208,10 +208,24 @@ inline void read_gguf_header(const uint8_t* base, uint64_t size, const std::stri
     if (const auto a = h.meta.find("general.alignment"); a != h.meta.end()) {   // as llama.cpp's gguf takes
                                                                                 // it: a uint32 power of two
         if (a->second.type != MetaType::U32 || a->second.u == 0 || (a->second.u & (a->second.u - 1)) != 0)
-            throw std::runtime_error("GGUF: general.alignment is not a power-of-two uint32 in " + path);
+            throw std::runtime_error("GGUF: general.alignment is not a power-of-two uint32");
         h.alignment = a->second.u;
     }
     h.end = c.pos();
+}
+
+/// The header at the start of the `size` bytes at `base`, a file's: `path` leads its errors (none where it is "").
+/// Throws GgufTruncated where those bytes end inside it, std::runtime_error where they are no GGUF v3 header.
+inline void read_gguf_header(const uint8_t* base, uint64_t size, const std::string& path, GgufHeader& h) {
+    try {
+        read_gguf_header_bytes(base, size, h);
+    } catch (const GgufTruncated& e) {
+        if (path.empty()) throw;
+        throw GgufTruncated(path + ": " + e.what());
+    } catch (const std::runtime_error& e) {
+        if (path.empty()) throw;
+        throw std::runtime_error(path + ": " + e.what());
+    }
 }
 
 /// How many bytes the GGUF header at the start of the `n` bytes at `p` takes (its metadata and tensor directory), or 0
@@ -220,7 +234,7 @@ inline void read_gguf_header(const uint8_t* base, uint64_t size, const std::stri
 inline uint64_t gguf_header_length(const uint8_t* p, uint64_t n) {
     GgufHeader h;
     try {
-        read_gguf_header(p, n, "", h);
+        read_gguf_header_bytes(p, n, h);
     } catch (const GgufTruncated&) {
         return 0;
     }
@@ -386,36 +400,35 @@ public:
     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
 
 private:
+    /// What failed on the file, its path and the system's words for `code`
+    [[noreturn]] void fail(const char* what, std::error_code code) const {
+        throw std::runtime_error(std::string(what) + " " + path_ + ": " + code.message());
+    }
     void open() {
 #ifdef _WIN32
         HANDLE h = CreateFileA(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path_);
+        if (h == INVALID_HANDLE_VALUE) fail("cannot open", {(int) GetLastError(), std::system_category()});
+        file_ = h;   // (close() releases what open() took, as far as it got)
         LARGE_INTEGER li{};
         GetFileSizeEx(h, &li);
         size_ = (uint64_t) li.QuadPart;
+        if (size_ == 0) throw std::runtime_error(path_ + " is empty: not a GGUF file");
         HANDLE m = CreateFileMappingA(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
-        if (!m) {
-            CloseHandle(h);
-            throw std::runtime_error("CreateFileMapping failed");
-        }
-        base_ = (const uint8_t*) MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
-        if (!base_) {
-            CloseHandle(m);
-            CloseHandle(h);
-            throw std::runtime_error("MapViewOfFile failed");
-        }
+        if (!m) fail("cannot map", {(int) GetLastError(), std::system_category()});
         map_ = m;
-        file_ = h;
+        base_ = (const uint8_t*) MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+        if (!base_) fail("cannot map", {(int) GetLastError(), std::system_category()});
 #else
-        int fd = ::open(path_.c_str(), O_RDONLY);
-        if (fd < 0) throw std::runtime_error("cannot open " + path_);
+        const int fd = ::open(path_.c_str(), O_RDONLY);
+        if (fd < 0) fail("cannot open", {errno, std::generic_category()});
         fd_ = fd;
         struct stat st{};
-        if (fstat(fd, &st) != 0) throw std::runtime_error("fstat failed");
+        if (fstat(fd, &st) != 0) fail("cannot read the size of", {errno, std::generic_category()});
         size_ = (uint64_t) st.st_size;
+        if (size_ == 0) throw std::runtime_error(path_ + " is empty: not a GGUF file");
         void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
-        if (p == MAP_FAILED) throw std::runtime_error("mmap failed");
+        if (p == MAP_FAILED) fail("cannot map", {errno, std::generic_category()});
         base_ = (const uint8_t*) p;
 #endif
         parse();
@@ -444,7 +457,7 @@ private:
             // shard) may end at its header, before the aligned start - unsloth's UD-Q5_K_XL and Dynamic 3.1
             // UD-Q4_K_XL shard 1 end 6 bytes short, and llama.cpp's gguf-py reads them.  Nothing is read there; the
             // clamp keeps `file_size() - data_start()` (the payload checks downstream) at 0 instead of wrapping.
-            if (!tensors_.empty()) throw std::runtime_error("GGUF: data section starts past EOF");
+            if (!tensors_.empty()) throw std::runtime_error(path_ + ": GGUF: data section starts past EOF");
             data_start_ = size_;
         }
     }
