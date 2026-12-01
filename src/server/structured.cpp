@@ -13,7 +13,7 @@
 // recursion limit).
 //
 // The stack: request threads have 1 MB. What Python's recursion limit stops stops here too, counted the same way
-// (Python's frames), and that stays below 400 KB; passes over JSON nest without recursion; a pattern may nest 100
+// (Python's frames), and that takes 420 KB at most; passes over JSON nest without recursion; a pattern may nest 100
 // groups (Python about 490), and patterns are compiled before validation starts. Too deep a schema or pattern is a
 // 400, too deep an answer a 502, with Python's "maximum recursion depth exceeded".
 //
