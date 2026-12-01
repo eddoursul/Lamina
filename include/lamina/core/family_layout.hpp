@@ -6,13 +6,16 @@
 //   * geometry_from_gguf: fills core::ModelGeometry from "<arch>.*" keys.  For qwen4exp the keys a file does not
 //     carry keep Flash-Next's values (the struct defaults, which every published qwen4exp file matches); for
 //     qwen35moe and qwen35 (a dense FFN: no experts) every key is required (check_architecture_qwen35) but
-//     nextn_predict_layers: absent, the file holds no MTP block.
+//     nextn_predict_layers: absent, the file holds no MTP block (in any family an MTP block inside the file, after
+//     the trunk, is counted in n_mtp_layers).
 //   * compiled_geometry_mismatch: the first field where a geometry differs from the shapes this engine's kernels
 //     are built for (the expert count and top-k are run-time values and are not compared).
 //   * layer_tensors / global_tensors: the layout tables.  Names are GGUF names (blk.N.<suffix>), shapes are in
 //     GGUF order (dim 0 contiguous), as tools/gguf_reader.py prints them.
 //   * check_gguf_layout: every table entry present with its shape, inside its file, of a type with a known block
 //     size; and, for a family whose table is complete (qwen35moe, qwen35), no blk.* tensor the table does not name.
+//     An MTP block's tensors are wanted where the path reads them (qwen35moe, qwen35): Flash-Next's path reads no
+//     block in the file, its draft layer being a file of its own.
 #pragma once
 
 #include "lamina/artifact/gguf_reader.hpp"
@@ -69,8 +72,8 @@ inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, i
         g.n_expert_used = 0;
         num("feed_forward_length", g.n_ff);
     }
+    num("nextn_predict_layers", g.n_mtp_layers);   // an MTP block inside the file, after the trunk
     if (family == lamina::ModelFamily::Qwen35Moe || dense) {
-        num("nextn_predict_layers", g.n_mtp_layers);
         g.hc = g.hc_lr = 0;                  // a plain pre-norm residual
         g.idx_q_heads = g.idx_key_dim = 0;   // dense attention, no sparse indexer
     } else {
@@ -136,7 +139,6 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
         {"hyper_connection.low_rank", g.hc_lr, c.hc_lr},
         {"expert_feed_forward_length", g.n_ff, c.n_ff},
         {"expert_shared_feed_forward_length", g.n_ff_shexp, c.n_ff_shexp},
-        {"the in-file MTP layers", g.n_mtp_layers, c.n_mtp_layers},
     };
     for (const F& f : fields)
         if (f.got != f.want) {
@@ -257,7 +259,9 @@ inline bool layout_table_complete(const ModelGeometry& g) {
 inline bool check_gguf_layout(const lamina::GgufModel& m, const ModelGeometry& g, std::string& err,
                               size_t* checked = nullptr) {
     std::vector<TensorWant> want = global_tensors(g);
-    for (int64_t l = 0; l < g.n_layers + g.n_mtp_layers; ++l)
+    // the MTP block's tensors where the path reads it (the qwen35 families'): Flash-Next's reads none in the file
+    const int64_t layers = g.n_layers + (g.family == lamina::ModelFamily::Qwen4Exp ? 0 : g.n_mtp_layers);
+    for (int64_t l = 0; l < layers; ++l)
         for (TensorWant& w : layer_tensors(g, l)) want.push_back({"blk." + std::to_string(l) + "." + w.name, w.shape});
     err = lamina::check_tensor_table(m, want, "the " + std::string(lamina::model_family_title(g.family)) + " layout",
                                      layout_table_complete(g), checked);

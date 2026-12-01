@@ -113,8 +113,9 @@ bool geometry_of(const fs::path& p, lamina::core::ModelGeometry& g, int64_t& k, 
     return lamina::core::geometry_from_gguf(f, g, k, err);
 }
 
+/// `mtp`: qwen4exp's MTP block inside the file, its last layers (the trunk block_count - mtp)
 std::string layout_error(const fs::path& dir, const char* arch, const Dims& d, uint64_t vocab,
-                         void (*mutate)(std::vector<Tensor>&)) {
+                         void (*mutate)(std::vector<Tensor>&), int64_t mtp = 0) {
     const fs::path meta = dir / "meta.gguf";
     fixture::write(meta, metadata(arch, d, vocab), {});
     lamina::core::ModelGeometry g;
@@ -124,7 +125,8 @@ std::string layout_error(const fs::path& dir, const char* arch, const Dims& d, u
         if (!geometry_of(meta, g, k, err)) return "geometry: " + err;
     } else {
         // the qwen4exp guard pins Flash-Next's own block count and widths, so the tiny model's geometry is set here
-        g.n_layers = (int64_t) d.block_count;
+        g.n_layers = (int64_t) d.block_count - mtp;
+        g.n_mtp_layers = mtp;
         g.n_embd = (int64_t) d.embd;
         g.n_head = (int64_t) d.heads;
         g.n_head_kv = (int64_t) d.heads_kv;
@@ -292,6 +294,20 @@ int main(int argc, char** argv) {
         fixture::write(cp, metadata("qwen4exp", coder, 8), {});
         check(geometry_of(cp, f, k, err) && f.n_expert == 256 && lamina::core::compiled_geometry_mismatch(f).empty(),
               "the Coder's 256 experts are a run-time size, not a kernel mismatch");
+        // an MTP block inside a Flash-Next file (block_count 49 counting it, nextn_predict_layers 1): the trunk's 48
+        // layers are the compiled geometry, the block apart, and compress_ratios lists all 49
+        Dims with_mtp = kFlashNext;
+        with_mtp.block_count = 49;
+        std::vector<Kv> mk = metadata("qwen4exp", with_mtp, 8);
+        mk.push_back(fixture::u32("qwen4exp.nextn_predict_layers", 1));
+        std::vector<uint64_t> r49(49, 0);
+        for (size_t l = 3; l < 49; l += 4) r49[l] = 4;
+        mk.push_back(fixture::u32s("qwen4exp.attention.compress_ratios", r49));
+        const fs::path mp = d.path / "fn-mtp.gguf";
+        fixture::write(mp, mk, {});
+        const bool okm = geometry_of(mp, f, k, err);
+        check(okm && f.n_layers == 48 && f.n_mtp_layers == 1 && lamina::core::compiled_geometry_mismatch(f).empty(),
+              "Flash-Next with its MTP block inside: 48 trunk layers, the block apart" + (okm ? "" : ": " + err));
         Dims wrong = kQwen36;
         wrong.inner = 4000;
         const fs::path wp = d.path / "wrong.gguf";
@@ -306,6 +322,22 @@ int main(int argc, char** argv) {
         const std::string ef = layout_error(d.path, "qwen4exp", kTinyFlash, 16, nullptr);
         check(ef.empty(), "a complete qwen4exp file passes its layout (hyper-connections, indexer)" +
                               (ef.empty() ? std::string() : ": " + ef));
+        // Flash-Next's path reads no MTP block in the file: its tensors (unsloth's carry no shared_head_norm) are
+        // neither wanted nor refused
+        Dims tiny_mtp = kTinyFlash;
+        tiny_mtp.block_count += 1;
+        const std::string em = layout_error(
+            d.path, "qwen4exp", tiny_mtp, 16,
+            [](std::vector<Tensor>& ts) {
+                for (auto it = ts.begin(); it != ts.end(); ++it)
+                    if (it->name == "blk.8.nextn.shared_head_norm.weight") {
+                        ts.erase(it);
+                        break;
+                    }
+            },
+            1);
+        check(em.empty(), "a qwen4exp file with an MTP block passes its layout, the block not checked" +
+                              (em.empty() ? std::string() : ": " + em));
         std::string e = layout_error(d.path, "qwen35moe", kTiny36, 16, [](std::vector<Tensor>& ts) {
             for (auto& t : ts)
                 if (t.name == "blk.1.ssm_conv1d.weight") t.shape[1] += 1;

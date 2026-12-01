@@ -133,6 +133,7 @@ bool read_hadamard(const lamina::GgufFile& meta, int64_t n_layers, lamina::kerne
     }
     h.roles.assign((size_t) n_layers, 0);
     for (const lamina::MetaValue& n : names->items) {
+        if (past_trunk(n.s)) continue;   // an in-file MTP block's experts, which are not read
         static const struct {
             const char* suffix;
             uint8_t bit;
@@ -397,6 +398,7 @@ bool PackImage::build(const std::string& gguf_first_shard, PackImage& out, std::
             const GgufFile& g = model.shard(s);
             const uint64_t payload = g.file_size() - g.data_start();
             for (const TensorInfo& t : g.tensors()) {
+                if (past_trunk(t.name)) continue;   // an in-file MTP block, which this path does not read
                 uint64_t size = 0;
                 if (!expected_bytes(t, size) || t.offset > payload || size > payload - t.offset) {
                     err = file_name(g.path()) + ": unsupported or truncated tensor " + t.name;
@@ -410,7 +412,7 @@ bool PackImage::build(const std::string& gguf_first_shard, PackImage& out, std::
         bool experts = false;
         for (size_t s = 0; s < model.size(); ++s)
             for (const TensorInfo& t : model.shard(s).tensors()) {
-                if (!is_expert(t.name)) continue;
+                if (!is_expert(t.name) || past_trunk(t.name)) continue;
                 const size_t dot = t.name.find('.', 4);
                 const std::string num = t.name.substr(4, dot - 4);
                 if (num.empty() || num.size() > 6 || num.find_first_not_of("0123456789") != std::string::npos) {
@@ -525,7 +527,8 @@ bool PackImage::build(const std::string& gguf_first_shard, PackImage& out, std::
         std::vector<std::string> problems;
         for (size_t s = 0; s < model.size(); ++s)
             for (const TensorInfo& t : model.shard(s).tensors()) {
-                if (is_expert(t.name) || t.name == "per_layer_token_embd.weight") continue;   // the PLE table
+                if (is_expert(t.name) || t.name == "per_layer_token_embd.weight" || past_trunk(t.name))
+                    continue;   // the PLE table, an in-file MTP block
                 if (t.shape.size() > 2) {
                     err = "tensor " + t.name + " has " + std::to_string(t.shape.size()) +
                           " dimensions; the index holds two";

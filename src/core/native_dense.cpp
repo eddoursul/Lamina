@@ -15,6 +15,7 @@
 #include <atomic>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -24,8 +25,12 @@
 #include <thread>
 
 namespace lamina::core {
+bool past_trunk(const std::string& name) {
+    return name.rfind("blk.", 0) == 0 && std::strtoll(name.c_str() + 4, nullptr, 10) >= kCompiledGeometry.n_layers;
+}
+
 bool native_dense_name(const std::string& name, bool include_ple_key) {
-    if (name.rfind("blk.", 0) != 0) return false;
+    if (name.rfind("blk.", 0) != 0 || past_trunk(name)) return false;
     if (include_ple_key && name == "blk.1.ple_key.weight") return true;
     static const char* suffixes[] = {".attn_qkv.weight",      ".attn_gate.weight",      ".ssm_out.weight",
                                      ".attn_q.weight",        ".attn_k.weight",         ".attn_v.weight",
@@ -38,6 +43,7 @@ bool native_dense_name(const std::string& name, bool include_ple_key) {
 
 bool hc_q8_name(const std::string& name) {
     if (name.rfind("blk.", 0) != 0) return name == "output_hc_down.weight" || name == "output_hc_up.weight";
+    if (past_trunk(name)) return false;
     return name.ends_with(".hc_attn_down.weight") || name.ends_with(".hc_attn_up.weight") ||
            name.ends_with(".hc_ffn_down.weight") || name.ends_with(".hc_ffn_up.weight");
 }

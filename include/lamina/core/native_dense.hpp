@@ -12,12 +12,15 @@ class GgufFile;
 namespace lamina::core {
 class WeightTable;
 
-/// The dense matrices NativeDense serves in their GGUF form: a layer's projections and its shared expert
+/// Whether `name` is a tensor of a layer past the trunk the kernels are compiled for (blk.48 and on): an in-file MTP
+/// block's, which Flash-Next's path does not read (its draft layer is a file of its own)
+bool past_trunk(const std::string& name);
+/// The dense matrices NativeDense serves in their GGUF form: a trunk layer's projections and its shared expert
 /// (blk.N.attn_qkv / attn_gate / ssm_out / attn_q / attn_k / attn_v / attn_output / ffn_{gate,up,down}_shexp), and
 /// with `include_ple_key` blk.1.ple_key.weight
 bool native_dense_name(const std::string& name, bool include_ple_key);
 /// The hyper-connection matrices HcQ8 keeps in 8 bits: hc_attn_down / hc_attn_up / hc_ffn_down / hc_ffn_up of each
-/// layer, output_hc_down and output_hc_up
+/// trunk layer, output_hc_down and output_hc_up
 bool hc_q8_name(const std::string& name);
 /// NativeDense::load's checks of the shards' directories, a shard at a time in their order: the split metadata of a
 /// later shard against the first's (its architecture checked by the caller), each tensor's block geometry, extent and

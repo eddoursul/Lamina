@@ -773,7 +773,8 @@ inline std::string check_architecture_qwen35(const GgufFile& g, const std::strin
 /// name first: its keys carry another prefix, and "missing qwen4exp.block_count" would hide what is wrong.  The six
 /// keys every qwen4exp file has carried since the first guard are required; any other key the file does not carry
 /// keeps the compiled value.  The keys that describe one thing twice (the interval and `compress_ratios`, the key
-/// and value head widths, the routed and shared expert widths) must agree.
+/// and value head widths, the routed and shared expert widths) must agree.  An MTP block inside the file
+/// (nextn_predict_layers) is counted in n_mtp_layers, not in the trunk's n_layers.
 inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     g = core::kCompiledGeometry;
     const MetaValue* arch = f.get("general.architecture");
@@ -828,6 +829,15 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     };
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
+    // an MTP block inside the file, after the trunk (nextn_predict_layers, which block_count counts, as llama.cpp
+    // writes it): this path runs the trunk alone (its draft layer is a file of its own), so the block is left out
+    const int64_t block_count = g.n_layers;
+    if (const MetaValue* v = f.get(p + "nextn_predict_layers")) {
+        if (!v->is_int() || (int64_t) v->u < 0 || (int64_t) v->u >= block_count)
+            return p + "nextn_predict_layers is not a count of layers below block_count";
+        g.n_mtp_layers = (int64_t) v->u;
+        g.n_layers = block_count - g.n_mtp_layers;
+    }
 
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
@@ -869,10 +879,10 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     // block) exactly on the full-attention layers.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
         // (an integer each: a float entry's MetaValue::u is 0, which would read as the placeholder below)
-        if (v->type != MetaType::ARRAY || !meta_type_is_int(v->elem) || v->count != (uint64_t) g.n_layers ||
+        if (v->type != MetaType::ARRAY || !meta_type_is_int(v->elem) || v->count != (uint64_t) block_count ||
             v->items.size() != v->count)
-            return p + "attention.compress_ratios must list one integer for each of the " + std::to_string(g.n_layers) +
-                   " layers";
+            return p + "attention.compress_ratios must list one integer for each of the " +
+                   std::to_string(block_count) + " layers";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
         // Qwen3.8-Flash-Next-Uncensored GGUFs carry 48 zeros; 0.1.43 never read the key): it is treated as absent
         // and the compiled pooling block is used.  A list with any non-zero entry is checked in full below.
