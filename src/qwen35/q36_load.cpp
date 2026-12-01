@@ -423,7 +423,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     if (err = lamina::core::qwen35_file_problem(gm, &m.g, &m.top_k, &checked); !err.empty()) return false;
     m.moe = m.g.family == lamina::ModelFamily::Qwen35Moe;
     const auto& g = m.g;
-    const std::string p = std::string(lamina::model_family_arch(m.g.family)) + ".";
+    const std::string p = lamina::architecture(gm.meta()) + ".";
     if (const lamina::MetaValue* v = gm.meta().get(p + "attention.layer_norm_rms_epsilon")) m.eps = (float) v->num();
     if (const lamina::MetaValue* v = gm.meta().get(p + "rope.freq_base")) m.rope_base = (float) v->num();
     if (const lamina::MetaValue* v = gm.meta().get(p + "rope.dimension_count")) m.n_rot = (int) v->u;

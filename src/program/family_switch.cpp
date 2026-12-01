@@ -38,6 +38,7 @@ namespace {
 /// the engine below says why), and the line without --main-gpu and --second-gpu, which the switch takes.
 struct Qwen35Line {
     lamina::ModelFamily family = lamina::ModelFamily::Unknown;
+    std::string arch;   ///< the file's own architecture string (a family may have more than one)
     std::string main_gpu = "0", second;
     std::string bad;                                          ///< a --gpu it cannot read
     std::string skipped;                                      ///< --gpu cards whose settings this path has no use for
@@ -119,6 +120,7 @@ Qwen35Line qwen35_line(int argc, char** argv) {
     try {
         const lamina::GgufFile meta(lamina::gguf_split_paths(model).front());
         q.family = lamina::model_family(meta);
+        q.arch = lamina::architecture(meta);
     } catch (const std::exception&) {}
     return q;
 }
@@ -191,9 +193,8 @@ int qwen35_switch(Qwen35Line& q) {
         rest.push_back(flag.data());
         rest.push_back(list.data());
     }
-    std::fprintf(stderr, "lamina: %s (%s) on GPU %d, %s%s%s\n", lamina::model_family_title(family),
-                 lamina::model_family_arch(family), dev, gpus[(size_t) dev].name.c_str(),
-                 more.empty() ? "" : "; a layer split may add ", more.c_str());
+    std::fprintf(stderr, "lamina: %s (%s) on GPU %d, %s%s%s\n", lamina::model_family_title(family), q.arch.c_str(), dev,
+                 gpus[(size_t) dev].name.c_str(), more.empty() ? "" : "; a layer split may add ", more.c_str());
     return lamina::qwen35::run((int) rest.size(), rest.data());
 }
 
@@ -381,8 +382,8 @@ int inkling2_switch(Qwen35Line& q) {
             q.rest.push_back(keeps.data());
         }
     }
-    std::fprintf(stderr, "lamina: %s (%s) on GPU %d, %s%s%s\n", lamina::model_family_title(q.family),
-                 lamina::model_family_arch(q.family), dev, gpus[(size_t) dev].name.c_str(),
+    std::fprintf(stderr, "lamina: %s (%s) on GPU %d, %s%s%s\n", lamina::model_family_title(q.family), q.arch.c_str(),
+                 dev, gpus[(size_t) dev].name.c_str(),
                  list.empty()                          ? ""
                  : list.find(',') == std::string::npos ? "; cells also on GPU "
                                                        : "; cells also on GPUs ",

@@ -730,6 +730,13 @@ inline ModelFamily model_family(const GgufFile& g) {
     const MetaValue* arch = g.get("general.architecture");
     return arch ? model_family_from_arch(arch->s) : ModelFamily::Unknown;
 }
+/// The metadata shard's own architecture string, "" where it has none: its keys' prefix ("<arch>.block_count"), and
+/// the name a message gives the file.  A family may have more than one (Inkling 2: inkling2, inkling2_loop), so
+/// model_family_arch's one name a family is not it.
+inline std::string architecture(const GgufFile& g) {
+    const MetaValue* arch = g.get("general.architecture");
+    return arch && arch->type == MetaType::STRING ? arch->s : std::string();
+}
 
 /// The guard of Qwen3.6-35B-A3B (qwen35moe) and Qwen3.8-27B (qwen35, a dense FFN): every key the geometry is read
 /// from must be present (core::geometry_from_gguf), and the few that the layer pattern depends on must have the values

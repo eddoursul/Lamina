@@ -548,8 +548,8 @@ std::string lora_file_problem(const GgufFile& f, const GgufModel* m) {
         int64_t top_k = 0;
         std::string err;
         if (!geometry_from_gguf(m->meta(), g, top_k, err)) return "the model: " + err;
-        if (arch != model_family_arch(g.family))
-            return "an adapter of " + arch + ", the model is " + model_family_arch(g.family);
+        if (arch != architecture(m->meta()))
+            return "an adapter of " + arch + ", the model is " + architecture(m->meta());
     } else if (const ModelFamily fam = model_family_from_arch(arch);
                fam != ModelFamily::Qwen35 && fam != ModelFamily::Qwen35Moe) {
         return "an adapter of " + (arch.empty() ? std::string("no architecture") : arch) +

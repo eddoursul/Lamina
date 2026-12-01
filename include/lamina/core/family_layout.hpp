@@ -36,7 +36,7 @@ inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, i
     err = lamina::check_architecture(meta);
     if (!err.empty()) return false;
     const lamina::ModelFamily family = lamina::model_family(meta);
-    const std::string p = std::string(lamina::model_family_arch(family)) + ".";
+    const std::string p = lamina::architecture(meta) + ".";
     g = ModelGeometry{};
     g.family = family;
     // a key the file carries replaces the default; `required` keys were checked present by the guard

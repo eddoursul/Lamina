@@ -35,7 +35,8 @@ inline ModelFamily model_family_from_arch(const std::string& arch) {
     return ModelFamily::Unknown;
 }
 
-/// The GGUF architecture string (also the metadata key prefix: "<arch>.block_count").
+/// The family's architecture string, Inkling 2's in unsloth's layout (mainline's says inkling2_loop): a file's own
+/// (its keys' prefix, what a message names it by) is lamina::architecture's.
 inline const char* model_family_arch(ModelFamily f) {
     switch (f) {
         case ModelFamily::Qwen4Exp: return "qwen4exp";
