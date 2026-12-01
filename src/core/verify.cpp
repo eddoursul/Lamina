@@ -287,6 +287,13 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
     for (int64_t l = 0; l < g.n_layers; ++l) {
         xk_layer_[(size_t) l] = pool_takes_q8k(lay.fmt[(size_t) l]);
         x1_layer_[(size_t) l] = pool_takes_q8_1(lay.fmt[(size_t) l]);
+        // the window rotates a Hadamard-folded layer's input into its q8_1 rows alone (the pack folds the trellis
+        // formats, which take those): a layer whose experts took Q8_K rows of it would get unrotated ones
+        if (xk_layer_[(size_t) l] && x1_layer_[(size_t) l]) {
+            err = "verify: layer " + std::to_string(l) +
+                  "'s experts take Q8_K rows of a Hadamard-rotated input, which the window does not write";
+            return false;
+        }
     }
     xk_stride_ = ((int64_t) (N / 256) * kQ8KBytes + 15) & ~15ll;
     bool ok = io_.tok.alloc(T * 4) && io_.step.alloc(T * lamina::kernels::kStepCount * 4) &&
@@ -1558,10 +1565,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         set_plan_slot(grp);
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         sink_.x1 = io_.xq1.h + (size_t) tb * (size_t) (g.n_embd / 32) * kQ8_1Bytes;
-        sink_.xk = xk_layer_[(size_t) l]   ? io_.xk.h + (size_t) tb * (size_t) xk_stride_
-                   : x1_layer_[(size_t) l] ? sink_.x1
-                                           : nullptr;
-        sink_.xk_stride = x1_layer_[(size_t) l] ? (g.n_embd / 32) * kQ8_1Bytes : xk_stride_;
+        // the rows the pool takes and their stride, chosen together
+        sink_.xk = nullptr;
+        sink_.xk_stride = xk_stride_;
+        if (xk_layer_[(size_t) l]) {
+            sink_.xk = io_.xk.h + (size_t) tb * (size_t) xk_stride_;
+        } else if (x1_layer_[(size_t) l]) {
+            sink_.xk = sink_.x1;
+            sink_.xk_stride = (g.n_embd / 32) * kQ8_1Bytes;
+        }
         if (pool != nullptr)
             pool(user, io_.x.h + (size_t) tb * g.n_embd, io_.ids.h + (size_t) tb * ss.k, io_.w.h + (size_t) tb * ss.k,
                  n, ss.k, io_.ymiss.h + (size_t) tb * ss.k * g.n_embd, l);
