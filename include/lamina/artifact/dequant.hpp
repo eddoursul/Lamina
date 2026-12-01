@@ -98,7 +98,7 @@ inline void dequantize_q5_1(const uint8_t* block, float* out) {
 }
 // ---- IQ4_NL: 32 elements from an 18-byte block through its non-linear 4-bit codebook (LAMINA_IQ4NL_VALUES).
 // Layout matches dequantize_row_iq4_nl (ggml-quants.c): low nibble is element j, high nibble j+16.
-static const int8_t kvalues_iq4nl[16] = LAMINA_IQ4NL_VALUES;
+inline constexpr int8_t kvalues_iq4nl[16] = LAMINA_IQ4NL_VALUES;   // (one object: the inline functions here use it)
 
 inline void dequantize_iq4_nl(const uint8_t* block, float* out) {
     const float d = fp16_to_fp32(read_u16(block));
@@ -143,7 +143,7 @@ inline void dequantize_q6_K(const uint8_t* block, float* out) {
 // Both functions transcribed from ggml-quants.c at 3cf03257. The 6-bit scale/min unpacking in
 // get_scale_min_k4 is the part that is impossible to recall reliably: the low 4 bits of the second
 // half come from q[j+4], and the high 2 bits from the low halves' top bits (q[j-4] and q[j]).
-static inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
     lamina::kernels::scale_min_k4(j, q, d, m);
 }
 

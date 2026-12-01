@@ -22,6 +22,7 @@
 #include "lamina/artifact/chat_tokens.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -483,7 +484,7 @@ private:
         if (h == INVALID_HANDLE_VALUE) fail("cannot open", {(int) GetLastError(), std::system_category()});
         file_ = h;   // (close() releases what open() took, as far as it got)
         LARGE_INTEGER li{};
-        GetFileSizeEx(h, &li);
+        if (!GetFileSizeEx(h, &li)) fail("cannot read the size of", {(int) GetLastError(), std::system_category()});
         size_ = (uint64_t) li.QuadPart;
         if (size_ == 0) throw std::runtime_error(path_ + " is empty: not a GGUF file");
         HANDLE m = CreateFileMappingA(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
@@ -905,9 +906,8 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         bool given = false;
         for (int64_t l = 0; l < g.n_layers && !given; ++l) given = v->items[(size_t) l].u != 0;
         if (!given) {
-            static bool said = false;   // the guard runs several times in one process: one line
-            if (!said) {
-                said = true;
+            static std::atomic<bool> said{false};   // the guard runs several times in one process: one line
+            if (!said.exchange(true)) {
                 std::fprintf(stderr,
                              "lamina: %sattention.compress_ratios is all zeros (a converter's placeholder): "
                              "using the compiled pooling block of %lld cells (#2396)\n",
