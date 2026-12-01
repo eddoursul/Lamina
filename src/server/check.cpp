@@ -9,16 +9,20 @@
 //                                      {"error"}
 //   lamina-check mark GGUF CASES       {"messages", "tools", "kwargs"} -> the server's prompt path: {"prompt"
 //                                      (unmarked), "spans", "ids"}
-//   lamina-check parse CASES           {"thinking", "tools", "stream_tools", "recover", "deltas", "reason"} ->
-//                                      {"events"}
+//   lamina-check parse CASES           {"thinking", "tools", "stream_tools", "recover", "blocks", "deltas", "reason"}
+//                                      -> {"events" (a call's events with its "call": calls numbered as they
+//                                      appear), "rescued", "refused"}; "blocks": the deltas in the block form's
+//                                      control characters
 //   lamina-check caps GGUF             the template's capabilities
 #include "frontend.hpp"
 #include "tokenizer.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <vector>
 
 using namespace lamina;
 
@@ -57,11 +61,15 @@ template <class F> int each_case(const char* path, F&& f) {
 
 json events_json(const std::vector<Event>& evs) {
     json out = json::array();
+    std::vector<std::string> ids;   // the calls by their ids, as they appear (a streamed call's events share one)
     for (const Event& e : evs) {
         json j = {{"kind", event_kind_name(e.kind)}, {"text", e.text}};
         if (e.call != nullptr) {
             j["name"] = e.call->name;
             if (e.kind == EventKind::kToolCall) j["arguments"] = e.call->arguments;
+            const auto at = std::find(ids.begin(), ids.end(), e.call->id);
+            j["call"] = at - ids.begin();
+            if (at == ids.end()) ids.push_back(e.call->id);
         }
         out.push_back(j);
     }
@@ -84,7 +92,7 @@ int main(int argc, char** argv) {
                 return {{"messages", r.messages}, {"tools", r.tools}, {"kwargs", r.kwargs}, {"req", req}};
             }
             OutputParser p(!jget(c, "thinking").is_boolean() || c["thinking"].get<bool>(), jget(c, "tools"),
-                           truthy(jget(c, "stream_tools")), truthy(jget(c, "recover")));
+                           truthy(jget(c, "stream_tools")), truthy(jget(c, "recover")), truthy(jget(c, "blocks")));
             std::vector<Event> evs;
             for (const auto& d : c["deltas"])
                 for (auto& e : p.feed(d.get<std::string>())) evs.push_back(std::move(e));
