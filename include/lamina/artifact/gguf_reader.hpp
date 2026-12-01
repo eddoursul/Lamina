@@ -4,20 +4,17 @@
 // or missing-declaration bug in code that is already validated.
 #pragma once
 //
-// The C++ counterpart of tools/gguf_reader.py, its reference (written because gguf-py cannot
-// represent type 42 / Q2_0). It must:
-//   * mmap the file and parse header, metadata KV (ALL value types incl. arrays), tensor directory
-//   * be multi-shard aware (split.* keys)
-//   * carry an architecture guard: general.architecture == "qwen4exp" and the compiled-in constants
-//     must match, refusing with a precise error otherwise
-//   * have no ggml dependency
+// The C++ counterpart of src/tools/gguf_reader.py. It:
+//   * maps the file and parses its header: the metadata (every value type, arrays too, a long one's values read
+//     from the mapping) and the tensor directory, refusing what llama.cpp's gguf refuses (a key or a tensor name
+//     twice, an offset off the alignment, payloads that overlap) and naming the file in its errors
+//   * opens a split model's shards together (GgufModel, the split.* keys checked) and finds a tensor in any of them
+//   * carries the architecture guards (check_architecture): Flash-Next's geometry (qwen4exp) against the shape the
+//     kernels are compiled for, and the keys the other families' paths read (qwen35moe, qwen35, Hy4-flash, Inkling 2)
+//   * has no ggml dependency
 //
-// This file is the reader plus a `--check` mode that validates it the way the Python one is
-// validated: parse the tiny model AND both real shards, and report counts that other harnesses have
-// already established independently (1,223 / 1 tensors; 202 Q2_0 in shard 1). Agreement with those
-// numbers is the test.
-//
-// Run: lamina-gguf <file.gguf> [--check]
+// Run: lamina-gguf <file.gguf> [--check]: the file's version and counts; with --check its tensors by kind and type,
+// each tensor's bytes against the gap to the next one's offset, and the architecture guard's verdict.
 
 #include "lamina/artifact/chat_tokens.hpp"
 
