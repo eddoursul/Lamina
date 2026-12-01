@@ -1130,8 +1130,10 @@ bool OutputParser::ok_at(size_t p) {
 std::string OutputParser::follower(std::string_view after) const {
     if (starts_with(after, kFuncStart)) return "call";
     if (starts_with(after, kParamStart)) {
+        // a line that ends before the tag does is prose, whether the tag's end has arrived or not
         const size_t gt = after.find('>');
-        if (gt == std::string_view::npos) return after.find('\n') == std::string_view::npos ? "wait" : "text";
+        if (after.find('\n') < gt) return "text";
+        if (gt == std::string_view::npos) return "wait";
         return schemas_.contains(std::string(strip(after.substr(kParamStart.size(), gt - kParamStart.size()))))
                    ? "param"
                    : "text";
