@@ -1,5 +1,6 @@
 #pragma once
-// src/artifact/dequant.cpp - scalar reference dequantizers, transcribed from ggml.
+// include/lamina/artifact/dequant.hpp - scalar reference dequantizers, transcribed from ggml; src/artifact/dequant.cpp
+// is the `lamina-dequant` CLI over them.
 //
 // Every encoding present in the Q2_0 file (the routed experts are all Q2_0), the K-quants, IQ4_NL
 // and IQ4_XS. Source of truth per encoding is quoted in each function.
@@ -11,7 +12,7 @@
 //   QK2_0 = 64 is PROVEN from the artifact's own offset brackets, not assumed (the llama.cpp PR that
 //   introduced the type used 128; this artifact is 64).
 //
-// Validation: `--check <file.gguf>` dequantizes real blocks and asserts the STRUCTURAL invariant that
+// Validation: `lamina-dequant <file.gguf>` dequantizes real blocks and asserts the STRUCTURAL invariant that
 // every output value is one of {-d, 0, +d, +2d} for that block's own scale. That catches bit-order,
 // sign and stride bugs, which are the failure modes a dequantizer actually has. It is deliberately
 // not a correctness-vs-ggml test.
@@ -23,7 +24,6 @@
 #include <string>
 #include <vector>
 
-#define LAMINA_GGUF_MAIN_DISABLED 1
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/kernels/bf16_bits.hpp"

@@ -3,10 +3,9 @@
 // from the library it exercises.
 #include "lamina/artifact/gguf_reader.hpp"
 
-#ifndef LAMINA_GGUF_MAIN_DISABLED
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::printf("usage: gguf_reader <file.gguf> [--check]\n");
+        std::printf("usage: lamina-gguf <file.gguf> [--check]\n");
         return 2;
     }
     const bool check = (argc > 2 && std::string(argv[2]) == "--check");
@@ -61,4 +60,3 @@ int main(int argc, char** argv) {
         return 1;
     }
 }
-#endif   // LAMINA_GGUF_MAIN_DISABLED
