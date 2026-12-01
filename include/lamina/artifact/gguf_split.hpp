@@ -7,6 +7,7 @@
 // is now an error that names it.
 #pragma once
 
+#include <cctype>
 #include <cstdio>
 #include <fstream>
 #include <stdexcept>
@@ -17,16 +18,16 @@ namespace lamina {
 
 // Split models: `<name>-00001-of-0000N.gguf` ... `<name>-0000N-of-0000N.gguf`, as llama.cpp's gguf-split names
 // them.  Given ANY shard's path, the shards in split order (the metadata shard, 00001, first); a file without that
-// suffix is a model of one shard.  Only the five digits of the shard number are rewritten, so the directory and
-// the stem are the caller's own spelling (a symlinked Hugging Face snapshot keeps its split names).  Throws when
-// a shard is missing.
+// suffix is a model of one shard.  Only the five digits of the shard number are rewritten, so the directory, the
+// stem and the extension's case are the caller's own spelling (a symlinked Hugging Face snapshot keeps its split
+// names).  Throws when a shard is missing.
 inline std::vector<std::string> gguf_split_paths(const std::string& any) {
     static const char tag[] = "-of-";
     const size_t at = any.rfind(tag);
-    // "...-NNNNN-of-MMMMM.gguf": five digits before the tag, five after it, then the extension
-    if (at == std::string::npos || at < 6 || any[at - 6] != '-' || any.size() != at + 4 + 5 + 5 ||
-        any.compare(at + 9, 5, ".gguf") != 0)
-        return {any};
+    // "...-NNNNN-of-MMMMM.gguf": five digits before the tag, five after it, then the extension in any case
+    if (at == std::string::npos || at < 6 || any[at - 6] != '-' || any.size() != at + 4 + 5 + 5) return {any};
+    for (size_t i = 0; i < 5; ++i)
+        if (std::tolower((unsigned char) any[at + 9 + i]) != ".gguf"[i]) return {any};
     int no = 0, n = 0;
     for (size_t i = 0; i < 5; ++i) {
         const char a = any[at - 5 + i], b = any[at + 4 + i];

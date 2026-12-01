@@ -14,6 +14,7 @@
 //     keep 2^18 values at most however many and however nested, and 65,536 keys at most
 //   * the metadata's numbers: signed values as signed, a float not read as an integer's 0 (MetaNumbers, the end ids,
 //     the split keys, the guard's refusal of a float eos_token_id)
+//   * a split model's shards: a lone later shard named by its number, a split named with .GGUF
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -379,6 +380,27 @@ void numbers(const fs::path& dir) {
     }
     check(has(e2, "split.no is not an integer"), "a split.no of F32 is refused as one: " + e2);
 }
+
+void split_names(const fs::path& dir) {
+    std::printf("a split model's shards\n");
+    // a later shard under a name without its split suffix, opened as a whole model: its own number in the refusal
+    const fs::path lone = dir / "lone.gguf";
+    fixture::write(lone, fixture::split_keys(1, 3, 3), {{"u.weight", {32}, 0, 3}});
+    std::string e;
+    try {
+        const lamina::GgufModel m({lone.string()});
+    } catch (const std::exception& ex) {
+        e = ex.what();
+    }
+    check(has(e, "is shard 2 of 3, but it was opened as a whole model"), "a lone later shard says its number: " + e);
+    // the extension in capitals: still the split's shards, in their order
+    const fs::path u1 = small_file(dir, "upper-00001-of-00002.GGUF", fixture::split_keys(0, 2, 2));
+    const fs::path u2 = dir / "upper-00002-of-00002.GGUF";
+    fixture::write(u2, fixture::split_keys(1, 2, 2), {{"u.weight", {32}, 0, 3}});
+    const std::vector<std::string> paths = lamina::gguf_split_paths(u2.string());
+    check(paths.size() == 2 && paths[0] == u1.string() && paths[1] == u2.string(),
+          ".GGUF names are a split's shards (" + std::to_string(paths.size()) + " found)");
+}
 }   // namespace
 
 int main() {
@@ -391,6 +413,7 @@ int main() {
     type43(dir.path);
     metadata_room(dir.path);
     numbers(dir.path);
+    split_names(dir.path);
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
 }

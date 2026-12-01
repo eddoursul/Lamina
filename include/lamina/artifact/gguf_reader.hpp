@@ -690,9 +690,12 @@ private:
         const size_t n = shards_.size();
         const MetaValue* count0 = split_key(*shards_[0], "split.count");
         if (n == 1) {
-            if (count0 && count0->u > 1)
-                throw std::runtime_error("GGUF: " + shards_[0]->path() + " is shard 1 of " + std::to_string(count0->u) +
-                                         ", but it was opened as a whole model");
+            if (count0 && count0->u > 1) {
+                const MetaValue* no = split_key(*shards_[0], "split.no");
+                throw std::runtime_error("GGUF: " + shards_[0]->path() + " is " +
+                                         (no ? "shard " + std::to_string(no->u + 1) : std::string("a shard")) + " of " +
+                                         std::to_string(count0->u) + ", but it was opened as a whole model");
+            }
             return;
         }
         if (!shards_[0]->get("general.architecture"))
