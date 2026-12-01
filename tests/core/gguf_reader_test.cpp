@@ -7,6 +7,7 @@
 //     shard; a header read without a file (gguf_header_length) names none
 //   * the header's refusals as llama.cpp's gguf: a key twice
 //   * a tensor of no dimensions (a 0-d array gguf-py wrote) read as ggml reads it: one value
+//   * the offsets: in any order and with gaps, each a multiple of the alignment, no two payloads sharing a byte
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -193,6 +194,34 @@ void scalar_tensor(const fs::path& dir) {
         check(false, std::string("a scalar reads as one value: ") + e.what());
     }
 }
+
+void offsets(const fs::path& dir) {
+    std::printf("the tensors' offsets\n");
+    const std::vector<Tensor> two = {{"a.weight", {64}, 0, 1}, {"b.weight", {32}, 0, 2}};   // 256 and 128 bytes
+    auto at = [&](const char* name, std::vector<uint64_t> offs, uint64_t alignment = 32) {
+        const fs::path p = dir / name;
+        std::vector<Kv> kv = {fixture::str("general.architecture", "test")};
+        if (alignment != 32) kv.push_back(fixture::u32("general.alignment", alignment));
+        fixture::Layout lay;
+        lay.offsets = std::move(offs);
+        lay.alignment = alignment;
+        fixture::write(p, kv, two, 0, lay);
+        return open_error(p);
+    };
+    check(at("packed.gguf", {0, 256}).empty(), "packed in order: read");
+    check(at("apart.gguf", {512, 0}).empty(), "in another order, with a gap: read");
+    check(at("wide.gguf", {0, 256}, 256).empty(), "at a 256-byte alignment: read");
+    const std::string e1 = at("unaligned.gguf", {0, 272});
+    check(has(e1, "b.weight's offset 272 is not a multiple of the alignment, 32"),
+          "an offset off the alignment: " + e1);
+    const std::string e2 = at("unaligned-wide.gguf", {0, 288}, 64);
+    check(has(e2, "b.weight's offset 288 is not a multiple of the alignment, 64"),
+          "an offset off general.alignment: " + e2);
+    const std::string e3 = at("overlap.gguf", {0, 224});
+    check(has(e3, "a.weight (256 bytes at 0) runs into b.weight (at 224)"), "two payloads sharing bytes: " + e3);
+    const std::string e4 = at("same.gguf", {64, 64});
+    check(has(e4, "runs into"), "two payloads at one offset: " + e4);
+}
 }   // namespace
 
 int main() {
@@ -201,6 +230,7 @@ int main() {
     errors_name_the_file(dir.path);
     header_refusals(dir.path);
     scalar_tensor(dir.path);
+    offsets(dir.path);
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
 }

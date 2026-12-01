@@ -69,6 +69,21 @@ struct TensorInfo {
     const char* type_name() const { return ggml_type_name(type); }
 };
 
+// Bytes of a tensor's payload from its shape and block geometry; 0 when the type is unknown, a row is not whole
+// blocks, or the count overflows.
+inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
+    int be = 0, bb = 0;
+    if (t.shape.empty() || !block_geometry(t.type, be, bb) || t.shape[0] % (uint64_t) be) return 0;
+    uint64_t elements = 1;
+    for (uint64_t d : t.shape) {
+        if (d == 0 || elements > (std::numeric_limits<uint64_t>::max)() / d) return 0;
+        elements *= d;
+    }
+    const uint64_t blocks = elements / (uint64_t) be;
+    if (blocks > (std::numeric_limits<uint64_t>::max)() / (uint64_t) bb) return 0;
+    return blocks * (uint64_t) bb;
+}
+
 /// A header that runs past the bytes given: a truncated file, or the first bytes of one (gguf_header_length)
 struct GgufTruncated : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -188,6 +203,13 @@ inline void read_gguf_header_bytes(const uint8_t* base, uint64_t size, GgufHeade
         const auto [at, fresh] = h.meta.emplace(std::move(key), read_value(c, t));
         if (!fresh) throw std::runtime_error("GGUF: duplicate key '" + at->first + "'");
     }
+    h.alignment = 32;
+    if (const auto a = h.meta.find("general.alignment"); a != h.meta.end()) {   // as llama.cpp's gguf takes
+                                                                                // it: a uint32 power of two
+        if (a->second.type != MetaType::U32 || a->second.u == 0 || (a->second.u & (a->second.u - 1)) != 0)
+            throw std::runtime_error("GGUF: general.alignment is not a power-of-two uint32");
+        h.alignment = a->second.u;
+    }
     // (a count no file could hold is refused before a reservation for it)
     if (n_tensors > size / 24) throw GgufTruncated("GGUF: unexpected end of file in header");
     h.tensors.reserve((size_t) n_tensors);
@@ -205,14 +227,25 @@ inline void read_gguf_header_bytes(const uint8_t* base, uint64_t size, GgufHeade
         if (nd == 0) t.shape = {1};   // a scalar (gguf-py writes a 0-d array so), one value as ggml reads it
         t.type = c.read<uint32_t>();
         t.offset = c.read<uint64_t>();
+        // where a reader may take the data's alignment for granted, as llama.cpp's gguf does
+        if (t.offset % h.alignment != 0)
+            throw std::runtime_error("GGUF: " + t.name + "'s offset " + std::to_string(t.offset) +
+                                     " is not a multiple of the alignment, " + std::to_string(h.alignment));
         h.tensors.push_back(std::move(t));
     }
-    h.alignment = 32;
-    if (const auto a = h.meta.find("general.alignment"); a != h.meta.end()) {   // as llama.cpp's gguf takes
-                                                                                // it: a uint32 power of two
-        if (a->second.type != MetaType::U32 || a->second.u == 0 || (a->second.u & (a->second.u - 1)) != 0)
-            throw std::runtime_error("GGUF: general.alignment is not a power-of-two uint32");
-        h.alignment = a->second.u;
+    // no two payloads share a byte (in data order; a tensor of no known size bounds none)
+    std::vector<const TensorInfo*> by_offset;
+    by_offset.reserve(h.tensors.size());
+    for (const TensorInfo& t : h.tensors) by_offset.push_back(&t);
+    std::sort(by_offset.begin(), by_offset.end(),
+              [](const TensorInfo* a, const TensorInfo* b) { return a->offset < b->offset; });
+    for (size_t i = 0; i + 1 < by_offset.size(); ++i) {
+        const TensorInfo& a = *by_offset[i];
+        const uint64_t bytes = tensor_payload_bytes(a);
+        if (bytes != 0 && bytes > by_offset[i + 1]->offset - a.offset)
+            throw std::runtime_error("GGUF: " + a.name + " (" + std::to_string(bytes) + " bytes at " +
+                                     std::to_string(a.offset) + ") runs into " + by_offset[i + 1]->name + " (at " +
+                                     std::to_string(by_offset[i + 1]->offset) + ")");
     }
     h.end = c.pos();
 }
@@ -478,21 +511,6 @@ private:
     std::vector<TensorInfo> tensors_;
     std::map<std::string, MetaValue> meta_;
 };
-
-// Bytes of a tensor's payload from its shape and block geometry; 0 when the type is unknown, a row is not whole
-// blocks, or the count overflows.
-inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
-    int be = 0, bb = 0;
-    if (t.shape.empty() || !block_geometry(t.type, be, bb) || t.shape[0] % (uint64_t) be) return 0;
-    uint64_t elements = 1;
-    for (uint64_t d : t.shape) {
-        if (d == 0 || elements > (std::numeric_limits<uint64_t>::max)() / d) return 0;
-        elements *= d;
-    }
-    const uint64_t blocks = elements / (uint64_t) be;
-    if (blocks > (std::numeric_limits<uint64_t>::max)() / (uint64_t) bb) return 0;
-    return blocks * (uint64_t) bb;
-}
 
 /// A geometry's numbers under its key prefix ("<architecture>."): the first problem kept in `err` (a key that must be
 /// there and is not, a value that is not a number), the number's target then left as it was

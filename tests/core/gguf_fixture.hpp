@@ -7,6 +7,7 @@
 
 #include "lamina/artifact/gguf_reader.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -92,9 +93,17 @@ struct Written {
     uint64_t size = 0;
 };
 
+/// Where write() puts the tensors, where it is not the default: each one's offset in the data section and its payload's
+/// bytes (default: packed in their order, each at a multiple of `alignment`, the data section's start too; a payload
+/// its type's size)
+struct Layout {
+    std::vector<uint64_t> offsets, sizes;
+    uint64_t alignment = 32;
+};
+
 /// Writes `path`; `cut` bytes are dropped from the end (a truncated download).
 inline Written write(const std::filesystem::path& path, const std::vector<Kv>& kv, const std::vector<Tensor>& ts,
-                     uint64_t cut = 0) {
+                     uint64_t cut = 0, const Layout& layout = {}) {
     std::vector<uint8_t> b;
     auto put = [&](const void* p, size_t n) { b.insert(b.end(), (const uint8_t*) p, (const uint8_t*) p + n); };
     auto put32 = [&](uint32_t v) { put(&v, 4); };
@@ -130,28 +139,30 @@ inline Written write(const std::filesystem::path& path, const std::vector<Kv>& k
     }
     Written w;
     std::vector<uint64_t> bytes;
-    uint64_t at = 0;
-    for (const auto& t : ts) {
+    const uint64_t align = layout.alignment;
+    uint64_t at = 0, end = 0;
+    for (size_t i = 0; i < ts.size(); ++i) {
+        const Tensor& t = ts[i];
         lamina::TensorInfo info;
         info.shape = t.shape.empty() ? std::vector<uint64_t>{1} : t.shape;   // no dimensions: a scalar, one value
         info.type = t.type;
-        const uint64_t n = lamina::tensor_payload_bytes(info);
+        const uint64_t n = layout.sizes.empty() ? lamina::tensor_payload_bytes(info) : layout.sizes[i];
         if (n == 0) throw std::runtime_error("fixture: " + t.name + " has no whole-block byte count");
+        const uint64_t off = layout.offsets.empty() ? at : layout.offsets[i];
         puts(t.name);
         put32((uint32_t) t.shape.size());
         for (uint64_t d : t.shape) put64(d);
         put32(t.type);
-        put64(at);
-        w.offsets.push_back(at);
+        put64(off);
+        w.offsets.push_back(off);
         bytes.push_back(n);
-        at = (at + n + 31) / 32 * 32;
+        at = (at + n + align - 1) / align * align;
+        end = std::max(end, off + n);
     }
-    w.data_start = (b.size() + 31) / 32 * 32;
-    b.resize((size_t) w.data_start, 0);
-    for (size_t i = 0; i < ts.size(); ++i) {
-        b.resize((size_t) (w.data_start + w.offsets[i]), 0);
-        for (uint64_t j = 0; j < bytes[i]; ++j) b.push_back(pattern(ts[i].seed, j));
-    }
+    w.data_start = (b.size() + align - 1) / align * align;
+    b.resize((size_t) (w.data_start + end), 0);
+    for (size_t i = 0; i < ts.size(); ++i)
+        for (uint64_t j = 0; j < bytes[i]; ++j) b[(size_t) (w.data_start + w.offsets[i] + j)] = pattern(ts[i].seed, j);
     if (cut > b.size()) cut = b.size();
     b.resize(b.size() - (size_t) cut);
     w.size = b.size();
