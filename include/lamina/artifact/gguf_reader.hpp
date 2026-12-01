@@ -974,11 +974,8 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
     return {};
 }
 
-/// The architecture guard: "" when the engine can read the model whose metadata shard is `f`.  Qwen3.8-Flash-Next
-/// (qwen4exp) is read and checked against the shape the kernels are compiled for; Qwen3.6-35B-A3B (qwen35moe) and
-/// Qwen3.8-27B (qwen35) must carry every key their geometry is read from (core::geometry_from_gguf).
-/// Hy4-flash's keys, present and numbers (arrays: per-layer arrays of `block_count`); the shapes and the rest are
-/// lamina/hy4/geometry.hpp's (hy4::read_geometry), which the engine path reads.
+/// Hy4-flash's keys, present and of their types (integers, reals; arrays: per-layer arrays of `block_count`); the
+/// shapes and the rest are lamina/hy4/geometry.hpp's (hy4::read_geometry), which the engine path reads.
 inline std::string check_architecture_hy4(const GgufFile& g) {
     const std::string a = "hy_v4_flash.";
     static const char* const nums[] = {
@@ -1019,8 +1016,8 @@ inline std::string check_architecture_hy4(const GgufFile& g) {
     return {};
 }
 
-/// Inkling 2's keys in either layout (inkling2: unsloth's files; inkling2_loop: mainline llama.cpp's), present and
-/// numbers; the shapes, the loop and the rest are lamina/inkling2/geometry.hpp's (inkling2::read_geometry).
+/// Inkling 2's keys in either layout (inkling2: unsloth's files; inkling2_loop: mainline llama.cpp's), present and of
+/// their types; the shapes, the loop and the rest are lamina/inkling2/geometry.hpp's (inkling2::read_geometry).
 inline std::string check_architecture_inkling2(const GgufFile& f) {
     const MetaValue* arch = f.get("general.architecture");
     if (!arch || (arch->s != "inkling2" && arch->s != "inkling2_loop")) return "not an Inkling 2 model";
@@ -1061,6 +1058,11 @@ inline std::string check_architecture_inkling2(const GgufFile& f) {
     return {};
 }
 
+/// The architecture guard: "" when the engine can read the model whose metadata shard is `f`, else the first problem.
+/// Qwen3.8-Flash-Next (qwen4exp) is read and checked against the shape the kernels are compiled for; Qwen3.6-35B-A3B
+/// (qwen35moe) and Qwen3.8-27B (qwen35) must carry every key their geometry is read from (core::geometry_from_gguf),
+/// Hy4-flash and Inkling 2 the keys their paths read (check_architecture_hy4, check_architecture_inkling2); in every
+/// family an end-of-text token id is an integer.
 inline std::string check_architecture(const GgufFile& f) {
     const MetaValue* arch = f.get("general.architecture");
     if (!arch) return "missing general.architecture";
