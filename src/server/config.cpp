@@ -766,9 +766,7 @@ std::vector<std::string> engine_args(const json& cfg) {
             log_line("\"parallel\" must be a whole number of requests (2.." + std::to_string(kParallelMax) + "), not " +
                      py_repr_value(n) + ": ignored");
         } else if (n.get<int64_t>() > 1) {
-            const char* mtp = std::getenv("LAMINA_BATCH_MTP");
-            if (n.get<int64_t>() > kParallelMax && !ea.has("--batch-mtp") &&
-                (mtp == nullptr || !*mtp || std::string(mtp) == "0"))
+            if (n.get<int64_t>() > kParallelMax && !ea.has("--batch-mtp"))
                 log_line("\"parallel\": " + std::to_string(n.get<int64_t>()) + " - the engine runs at most " +
                          std::to_string(kParallelMax) + " requests together; it will use " +
                          std::to_string(kParallelMax));

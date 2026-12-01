@@ -1318,7 +1318,7 @@ struct Args {
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0, hybrid_rows = 128;
     double expert_vram = -1.0;
     bool warm = true;
-    int expert_slots = 0, batch = 0, draft_vocab = -1;
+    int expert_slots = 0, batch = 0, draft_vocab = 0;
     float spec_min_p = 0.f;
     int spec_lookup = 16;                       // --spec-lookup: prompt lookup's match (0: none)
     std::vector<int> stage_gpus, layer_split;   // the layer split: the GPUs (the first
@@ -1594,8 +1594,6 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
             const double fr_gib = (double) fr / GiB;
             o.chunk = fr_gib >= 7.5 ? 2048 : fr_gib >= 5.5 ? 1024 : 512;
         }
-        if (const char* cv = std::getenv("LAMINA_Q36_CHUNK"))
-            o.chunk = std::max(256, std::min(4096, std::atoi(cv)));   // force a chunk (512: the old default)
         if (std::getenv("LAMINA_Q36_PLACE_DEBUG"))
             std::fprintf(stderr, "lamina: chunk rule: free %.2f GiB, main experts %.2f GiB, chunk %d\n", fr / kGiB,
                          experts / kGiB, o.chunk);
@@ -1652,8 +1650,6 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
 void start(Args& o, const Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
     Engine& E = *stages[0];
     E.reset();
-    if (o.draft_vocab < 0 && std::getenv("LAMINA_Q36_DRAFT_VOCAB") != nullptr)
-        o.draft_vocab = std::atoi(std::getenv("LAMINA_Q36_DRAFT_VOCAB"));
     for (auto& S : stages) {
         S->mtp_d = m.has_mtp ? o.mtp_d : 0;
         S->draft_n = std::max(0, o.draft_vocab);
@@ -1661,9 +1657,7 @@ void start(Args& o, const Model& m, std::vector<std::unique_ptr<Engine>>& stages
     }
     if (o.spec_lookup > 0)   // (the first stage's: its requests' loop drafts)
         E.sfx = std::make_unique<lamina::spec::SuffixDrafter>(o.spec_lookup, 32, (size_t) std::max(4096, o.ctx));
-    E.bmtp = (o.batch_mtp ||
-              (std::getenv("LAMINA_BATCH_MTP") != nullptr && std::string(std::getenv("LAMINA_BATCH_MTP")) != "0")) &&
-             E.n_sess > 1 && E.mtp_d > 0;
+    E.bmtp = o.batch_mtp && E.n_sess > 1 && E.mtp_d > 0;
     if (o.batch_mtp && !E.bmtp)
         std::fprintf(stderr, "lamina: --batch-mtp needs --batch N (2 or more) and --drafts-per-step N: ignored\n");
     if (o.warm) E.warmup();
