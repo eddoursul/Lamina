@@ -1,6 +1,6 @@
 // The matrix products' planner (src/kernels/cuda/gemm_plan.hpp) on cards described by hand, without a GPU: the two
 // fitted cards take their fits as they are, another card its lineage's fit (or both fits' mean) scaled by its own
-// facts, and every card's plans keep the planner's rules.
+// facts (its multiply-adds a clock, memory and SMs; not its clock), and every card's plans keep the planner's rules.
 #include "gemm_plan.hpp"
 
 #include <cmath>
@@ -105,38 +105,36 @@ int main() {
     const Fit& ti = kFits[1];
     const Facts& f1 = ti.facts;
 
-    // an RTX 5060 Ti: the 5070 Ti's lineage at the same clock, half its memory bus, about half its SMs
+    // an RTX 5060 Ti: the 5070 Ti's lineage, half its memory bus, about half its SMs
     const Device r5060 = card("RTX 5060 Ti", 120, 36, 32, 2572, 14001, 128, 256, 128);
     const Model m5060 = model_of(r5060);
     check(m5060.lineage == 1 && m5060.r_tc == ti.r_tc && m5060.r_f32 == ti.r_f32,
-          "RTX 5060 Ti: the 5070 Ti's rates (the same multiply-adds a clock, the same clock)");
+          "RTX 5060 Ti: the 5070 Ti's rates (the same multiply-adds a clock)");
     check(near(m5060.dram, ti.dram * 0.5), "RTX 5060 Ti: half the memory (128 bits)");
     check(near(m5060.rows, ti.rows * 36 / 70), "RTX 5060 Ti: the L2's rate by its SMs");
     check(m5060.l2 == 32.0 * 1048576 && m5060.floor == ti.floor && m5060.ob == ti.ob,
           "RTX 5060 Ti: its own L2, the fit's launch and block parts");
 
-    // an RTX 5090: the 5070 Ti's lineage at a lower clock, twice its memory bus, 170 SMs
+    // an RTX 5090: the 5070 Ti's lineage, twice its memory bus, 170 SMs, a lower clock that changes no rate
     const Device r5090 = card("RTX 5090", 120, 170, 96, 2407, 14001, 512, 256, 128);
     const Model m5090 = model_of(r5090);
-    check(m5090.lineage == 1 && near(m5090.r_tc, ti.r_tc * 2407e3 / (double) f1.clock_khz),
-          "RTX 5090: the tensor rate by its clock");
+    check(m5090.lineage == 1 && m5090.r_tc == ti.r_tc && m5090.ob == ti.ob,
+          "RTX 5090: the 5070 Ti's tensor rate and block part (its clock not counted)");
     check(near(m5090.dram, ti.dram * 2.0), "RTX 5090: twice the memory (512 bits)");
-    check(near(m5090.rows, ti.rows * 170 * 2407e3 / ((double) f1.sms * f1.clock_khz)), "RTX 5090: the L2's rate");
-    check(near(m5090.ob, ti.ob * (double) f1.clock_khz / 2407e3), "RTX 5090: a block's fixed part by its clock");
+    check(near(m5090.rows, ti.rows * 170 / (double) f1.sms), "RTX 5090: the L2's rate by its SMs");
     check(m5090.l2 == 96.0 * 1048576, "RTX 5090: its own L2");
 
     // a V100 (compute capability 7.0, which the engine's kernels do not run on: they need 8.0): neither lineage, both
-    // fits' mean on its facts - its tensor units summing FP32 at full rate (512 a clock), its 64 FP32 lanes an SM
+    // fits' mean on its facts - its tensor units summing FP32 at full rate (512 a clock), its 64 FP32 lanes an SM, its
+    // HBM2
     const Device v100 = card("V100", 70, 80, 6, 1530, 877, 4096, 512, 64);
     const Model mv = model_of(v100);
     const Facts& f0 = kFits[0].facts;
     const auto mean = [](double a, double b) { return std::sqrt(a * b); };
     check(lineage_of(70) < 0 && mv.lineage < 0, "V100: neither lineage");
-    check(near(mv.r_tc, mean(kFits[0].r_tc * 512 * 1530e3 / ((double) f0.mma * f0.clock_khz),
-                             ti.r_tc * 512 * 1530e3 / ((double) f1.mma * f1.clock_khz))),
-          "V100: the tensor rate, both fits' mean by its multiply-adds a clock and its clock");
-    check(near(mv.r_f32, mean(kFits[0].r_f32 * 64 * 1530e3 / ((double) f0.ffma * f0.clock_khz),
-                              ti.r_f32 * 64 * 1530e3 / ((double) f1.ffma * f1.clock_khz))),
+    check(near(mv.r_tc, mean(kFits[0].r_tc * 512 / f0.mma, ti.r_tc * 512 / f1.mma)),
+          "V100: the tensor rate, both fits' mean by its multiply-adds a clock");
+    check(near(mv.r_f32, mean(kFits[0].r_f32 * 64 / f0.ffma, ti.r_f32 * 64 / f1.ffma)),
           "V100: the FP32 rate at 64 a clock");
     check(
         near(mv.dram, mean(kFits[0].dram * v100.mem_rate() / f0.mem_rate(), ti.dram * v100.mem_rate() / f1.mem_rate())),
@@ -146,10 +144,10 @@ int main() {
     // an H100: neither lineage, the geometric mean of both fits scaled to it
     const Device h100 = card("H100", 90, 132, 50, 1980, 2619, 5120, 1024, 128);
     const Model mh = model_of(h100), m0 = scaled(kFits[0], h100, -1), m1 = scaled(kFits[1], h100, -1);
-    check(mh.lineage < 0 && near(mh.r_tc, std::sqrt(m0.r_tc * m1.r_tc)) && near(mh.floor, std::sqrt(7.2 * 6.1)) &&
-              mh.l2 == 50.0 * 1048576,
+    check(mh.lineage < 0 && near(mh.r_tc, std::sqrt(m0.r_tc * m1.r_tc)) &&
+              near(mh.floor, std::sqrt(kFits[0].floor * kFits[1].floor)) && mh.l2 == 50.0 * 1048576,
           "H100: both fits' mean on its facts");
-    const Form fh = form_of(kTc[0], mh);
+    const Form fh = form_of(kTc[0], mh, 0);
     check(near(fh.rate, std::sqrt(kTc[0].rate[0] * kTc[0].rate[1])), "H100: an instance's rate is both fits' mean");
 
     // the planner's rules on every card
@@ -172,6 +170,22 @@ int main() {
         std::snprintf(what, sizeof what, "%s: the FP32 plans keep the rules", d.name);
         check(rules(c, kSg, false), what);
     }
+
+    // the blocks an SM the card holds of an instance replace the shared-memory formula's, and an instance it cannot run
+    // is not planned
+    Device held = fitted(0);
+    const Form formula = form_of(kTc[0], model_of(held), held.tc_blocks[0]);
+    held.tc_blocks[0] = 3;
+    check(formula.cap == 2 && form_of(kTc[0], model_of(held), held.tc_blocks[0]).cap == 3,
+          "an instance's blocks an SM: the card's, else the shared-memory formula's");
+    Device none = fitted(0);
+    bool picked = false;
+    for (int i = 0; i < kTcCount; ++i) none.tc_blocks[i] = i == 5 ? 2 : -1;
+    for (const int T : {16, 512, 4096}) {
+        const Plan p = choose(card_of(none), kTc, T, 2560, 2560, 32 << 20, 1e300);
+        picked = picked || p.cfg != 5;
+    }
+    check(!picked, "an instance the card cannot run is not planned");
 
     // L2 decides the order alone: the 3090 with a 72 MiB L2 walks W's tiles inner where it walked X's
     Device big = fitted(0);

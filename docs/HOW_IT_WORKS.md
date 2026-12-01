@@ -130,9 +130,10 @@ Copy scheduling and expert order depend on the execution path, independently of 
 measured rates, piece sizes and calibrated windows; no hardware-specific switch is needed.
 
 The matrix products pick a tile, a split count of K and an order of the tiles for each shape by a cost model of the
-card they run on: its SMs, L2 cache, memory and clocks as the driver reports them, and the multiply-adds a clock its
-SMs issue, which a probe counts in the SM's own clocks at the card's first product (a GeForce card sums FP32 at half
-the rate of a professional card of the same generation). The rest of the model was fitted on an RTX 3090 and an RTX
+card they run on: its SMs, L2 cache and memory as the driver reports them, the blocks of each tile an SM holds at once
+(the occupancy calculator's, its registers and shared memory counted), and the multiply-adds a clock its SMs issue,
+which a probe counts in the SM's own clocks at the card's first product (a GeForce card sums FP32 at half the rate of
+a professional card of the same generation). The rest of the model was fitted on an RTX 3090 and an RTX
 5070 Ti: a card of compute capability 8.x takes the 3090's fit scaled to its own facts, 12.x the 5070 Ti's, another the
 mean of both. Nothing in it is timed, so a card plans a shape the same way at every run; the log names what it read of
 each card (`gemm: GPU ...`). A split count changes a product's rounding, so another card's products can differ in
