@@ -1071,7 +1071,8 @@ ToolCall parse_tool_call(std::string_view body0, const json& schema) {
     call.name = std::string(strip(body.substr(kFuncStart.size(), gt - kFuncStart.size())));
     std::string_view rest = body.substr(gt + 1);
     const json& props = jget(jget(schema, "parameters"), "properties");
-    while (rest.find(kParamStart) != std::string_view::npos) {
+    // the function's parameters, up to its </function>
+    while (!starts_with(lstrip(rest), kFuncEnd) && rest.find(kParamStart) != std::string_view::npos) {
         rest = rest.substr(rest.find(kParamStart) + kParamStart.size());
         const size_t pg = rest.find('>');
         if (pg == std::string_view::npos) throw std::invalid_argument("substring not found");
@@ -1088,6 +1089,13 @@ ToolCall parse_tool_call(std::string_view body0, const json& schema) {
         } else {
             call.arguments[pname] = param_value(value, decl);
         }
+    }
+    // another function or parameter after the function's end belongs to no call of the wrapper's form
+    if (const std::string_view tail = lstrip(rest); starts_with(tail, kFuncEnd)) {
+        const std::string_view after = tail.substr(kFuncEnd.size());
+        if (after.find(kFuncStart) != std::string_view::npos || after.find(kParamStart) != std::string_view::npos)
+            throw std::invalid_argument("malformed tool call: a call's text after its </function>: " +
+                                        head_chars(lstrip(after), 80));
     }
     return call;
 }

@@ -49,6 +49,8 @@ const char* const kQwen[] = {
     "x</think>\n\n<tool_call>\n{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}\n</tool_call>",
     "x</think>\n\n<tool_call>\n<parameter=bash>\n<parameter=command>\npwd\n</parameter>\n</function>\n</tool_call>",
     "x</think>\n\n<function=read_file>\n<parameter=path>\nq.py\n</parameter>\n</function>\n</tool_call>",
+    "x</think>\n\n<tool_call>\n<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>\n"
+    "<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>",
     "He wrote \"</think>\" there. Still thinking.</think>\n"
     "Answer: \xC3\xA9 \xE4\xB8\xAD\xE6\x96\x87 \xF0\x9F\x98\x80",
     "unterminated <tool_call>\n<function=bash>\n<parameter=command>\nls",
@@ -119,10 +121,13 @@ const char* const kQwen[] = {
     "<parameter=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call>",
     "</think>\n\n<tool_call>\n<parameter=\nget_time>\n</function>\n</tool_call>",
     "</think>\n\n<tool_call>\n```\nnot json\n```\n</tool_call>",
-    // spaces before a call, an indented call without its <tool_call>
+    // spaces before a call, an indented call without its <tool_call>, a function without parameters before
+    // another in its wrapper
     "</think>\n\nText.  <tool_call>\n<function=get_weather>\n<parameter=city>\nLima\n</parameter>\n</function>\n"
     "</tool_call>",
     "</think>\n\nText.\n  <function=get_weather>\n<parameter=city>\nLima\n</parameter>\n</function>",
+    "</think>\n\n<tool_call>\n<function=get_time>\n</function>\n<function=bash>\n<parameter=command>\nls\n"
+    "</parameter>\n</function>\n</tool_call>",
 };
 
 // the block form, its tags as text (blocks_control makes them the parser's control characters)
