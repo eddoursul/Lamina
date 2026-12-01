@@ -7,10 +7,10 @@
 // A block takes a tile of Y - rows of X against rows of W - and walks K in order through shared memory; a product
 // whose tiles are fewer than the card's SMs can use splits K between blocks, each split's sums in the scratch (T x N
 // floats a split), then added up in the splits' order: the same values at every run, another rounding than K in one
-// pass.  The tiles and the splits follow the shape and the card (src/kernels/cuda/gemm_plan.hpp: its SMs, L2, memory
-// and clocks as the driver reports them, the multiply-adds a clock its SMs issue), the same at every run on a card, so
-// another card may round a product otherwise.  Rows of X or W that are not 16-byte aligned (a K or a row distance that
-// is no multiple of 8 halves / 4 floats) take plain loads.
+// pass.  The tiles and the splits follow the shape and the card (src/kernels/cuda/gemm_plan.hpp: its SMs, L2 and memory
+// as the driver reports them, the blocks an SM holds of each tile, the multiply-adds a clock its SMs issue), the same
+// at every run on a card, so another card may round a product otherwise.  Rows of X or W that are not 16-byte aligned
+// (a K or a row distance that is no multiple of 8 halves / 4 floats) take plain loads.
 #pragma once
 
 #include <cstddef>
