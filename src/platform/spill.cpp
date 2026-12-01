@@ -281,8 +281,8 @@ void SpillDir::close() {
 
 uint64_t SpillDir::free_bytes() const {
     std::error_code ec;
-    const fs::space_info s = fs::space(u8_path(dir_), ec);
-    return ec ? 0 : (uint64_t) s.available;
+    const fs::space_info s = fs::space(u8_path(dir_), ec);   // (a figure it cannot give: uintmax_t(-1), kFreeUnknown)
+    return ec ? kFreeUnknown : (uint64_t) s.available;
 }
 
 }   // namespace lamina::platform

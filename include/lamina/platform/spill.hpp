@@ -62,8 +62,9 @@ public:
     const std::string& path() const { return dir_; }
     /// The path of file `name` in the folder.
     std::string file(const std::string& name) const;
-    /// The bytes free to this process on the folder's disk (0: unknown).
+    /// The bytes free to this process on the folder's disk; kFreeUnknown where they cannot be read (0 is a full disk).
     uint64_t free_bytes() const;
+    static constexpr uint64_t kFreeUnknown = UINT64_MAX;
 
 private:
     std::string dir_;

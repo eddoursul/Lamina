@@ -7,7 +7,9 @@
 //      to the new one, the file holds the new cells, the old ones before the cut stay;
 //   4. a copy in RAM (the park's layout) written as the same blocks, read back as the cells;
 //   5. records in slots: pieces back to back, a slot freed and reused, a record past its slot refused;
-//   6. the folder and its files go with the tier.
+//   6. the folder and its files go with the tier;
+//   7. the budget and the room by the disk's free bytes: unknown ones bound nothing (the budget does), a full disk's
+//      leave no room.
 #include "lamina/core/disk_tier.hpp"
 
 #include <cstdio>
@@ -150,6 +152,17 @@ int main() {
     check(!dir.empty() && !std::filesystem::exists(std::filesystem::path(
                               std::u8string(reinterpret_cast<const char8_t*>(dir.data()), dir.size()))),
           "the folder goes with the tier");
+    {   // 7. the budget and the room by the disk's free bytes
+        const uint64_t G = uint64_t(1) << 30, unknown = lamina::platform::SpillDir::kFreeUnknown;
+        check(DiskTier::room_of(unknown) == UINT64_MAX, "a disk whose free space cannot be read: no bound of its own");
+        check(DiskTier::budget_of(0, unknown) == 32 * G && DiskTier::budget_of(3 * G, unknown) == 3 * G,
+              "and the default budget there 32 GiB, an asked one as asked");
+        check(DiskTier::room_of(0) == 0 && DiskTier::budget_of(0, 0) == 0, "a full disk: no room");
+        check(DiskTier::room_of(DiskTier::kFloor + 5) == 5 && DiskTier::budget_of(0, 2 * G) == 0,
+              "a disk's bytes above the floor, none below it");
+        check(DiskTier::budget_of(0, 100 * G) == 25 * G && DiskTier::budget_of(0, 400 * G) == 32 * G,
+              "the default budget: a quarter of the free bytes, 32 GiB at most");
+    }
     std::filesystem::remove_all(root, ec);
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

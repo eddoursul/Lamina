@@ -30,16 +30,31 @@ DiskTier::~DiskTier() {
     }
 }
 
+uint64_t DiskTier::room_of(uint64_t free) {
+    if (free == lamina::platform::SpillDir::kFreeUnknown) return UINT64_MAX;   // (the budget alone)
+    return free > kFloor ? free - kFloor : 0;
+}
+
+uint64_t DiskTier::budget_of(uint64_t asked, uint64_t free) {
+    const uint64_t most = uint64_t(32) << 30;
+    const bool known = free != lamina::platform::SpillDir::kFreeUnknown;
+    return std::min(room_of(free), asked > 0 ? asked : known ? std::min(most, free / 4) : most);
+}
+
 bool DiskTier::open(const std::string& root, uint64_t budget, uint64_t slot_bytes, std::string& msg) {
     int cleaned = 0;
     if (!dir_.open(root, msg, &cleaned)) return false;
-    const uint64_t free = dir_.free_bytes(), room = free > kFloor ? free - kFloor : 0;
-    budget_ = std::min(room, budget > 0 ? budget : std::min<uint64_t>(uint64_t(32) << 30, free / 4));
+    const uint64_t free = dir_.free_bytes();
+    const bool known = free != lamina::platform::SpillDir::kFreeUnknown;
+    budget_ = budget_of(budget, free);
     slot_ = spill_align_up(slot_bytes);
-    char b[200];
+    char b[200], disk[80] = "its disk's free space unknown";
+    if (known) std::snprintf(disk, sizeof disk, "%.0f MiB free on its disk", mib(free));
     if (budget_ < 2 * std::max(slot_, half_)) {
-        std::snprintf(b, sizeof b, ": %.0f MiB free on its disk, %.0f MiB of them past the last %.0f MiB", mib(free),
-                      mib(room), mib(kFloor));
+        if (known)
+            std::snprintf(b, sizeof b, ": %s, %.0f MiB of them past the last %.0f MiB", disk, mib(room_of(free)),
+                          mib(kFloor));
+        else std::snprintf(b, sizeof b, ": a budget of %.0f MiB, %s", mib(budget_), disk);
         msg = "too little room in " + root + b;
         dir_.close();
         return false;
@@ -55,7 +70,7 @@ bool DiskTier::open(const std::string& root, uint64_t budget, uint64_t slot_byte
         registered_[h] = cudaHostRegister(stage_[h], (size_t) half_, cudaHostRegisterPortable) == cudaSuccess;
         if (!registered_[h]) (void) cudaGetLastError();
     }
-    std::snprintf(b, sizeof b, ", up to %.0f MiB (%.0f MiB free on its disk)%s", mib(budget_), mib(free),
+    std::snprintf(b, sizeof b, ", up to %.0f MiB (%s)%s", mib(budget_), disk,
                   registered_[0] && registered_[1] ? "" : ", through a pageable stage");
     msg = dir_.path() + b;
     if (cleaned > 0)
@@ -63,11 +78,7 @@ bool DiskTier::open(const std::string& root, uint64_t budget, uint64_t slot_byte
     return true;
 }
 
-uint64_t DiskTier::room() const {
-    const uint64_t free = dir_.free_bytes();
-    if (free == 0) return UINT64_MAX;   // (unknown: the budget alone)
-    return free > kFloor ? free - kFloor : 0;
-}
+uint64_t DiskTier::room() const { return room_of(dir_.free_bytes()); }
 
 std::unique_ptr<DiskFile> DiskTier::make() {
     auto f = std::make_unique<DiskFile>();

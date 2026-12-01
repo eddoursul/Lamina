@@ -92,6 +92,11 @@ public:
     uint64_t bytes(const DiskFile& f) const { return f.kv_size + (uint64_t) f.n_slots * slot_; }
     /// The bytes the disk can still take: its free bytes above kFloor (UINT64_MAX: unknown).
     uint64_t room() const;
+    /// open()'s and room()'s arithmetic for a disk with `free` bytes free (SpillDir::kFreeUnknown where they cannot be
+    /// read): the bytes above kFloor (UINT64_MAX when unknown); a budget asked for (0: min(32 GiB, a quarter of the
+    /// free bytes; 32 GiB when unknown)) within that room.
+    static uint64_t room_of(uint64_t free);
+    static uint64_t budget_of(uint64_t asked, uint64_t free);
     /// A new conversation's files (made when first written).
     std::unique_ptr<DiskFile> make();
     /// Its files go (the object stays the caller's).

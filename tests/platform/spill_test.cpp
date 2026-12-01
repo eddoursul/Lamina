@@ -1,7 +1,7 @@
 // tests/platform/spill_test.cpp - the prompt cache's disk tier, its platform part (CPU only, no GPU, no model):
 //
 //   1. a folder of this process's own under a root, named <pid>-<16 hex digits>, held while open and removed by
-//      close();
+//      close(); its disk's free bytes read, and unknown (not a full disk's 0) where they cannot be;
 //   2. a start removes the folders of that form whose lock nobody holds (an ended engine's), and keeps another
 //      engine's live folder and anything else under the root;
 //   3. unbuffered files: aligned writes and reads at offsets read back what was written, a file grows by a write
@@ -57,7 +57,7 @@ int main() {
         check(cleaned == 1 && !fs::exists(root / "123-0123456789abcdef"), "the ended engine's folder is removed");
         check(fs::exists(root / "keep-me") && fs::exists(root / "77-0123456789ABCDEF"),
               "folders of other names are kept");
-        check(a.free_bytes() > 0, "the disk's free bytes are read");
+        check(a.free_bytes() > 0 && a.free_bytes() != SpillDir::kFreeUnknown, "the disk's free bytes are read");
         SpillDir b;
         check(b.open(u8(root), err, &cleaned) && cleaned == 0 && fs::is_directory(pa),
               "a second engine on the root keeps the first one's live folder");
@@ -100,6 +100,7 @@ int main() {
         lamina::platform::spill_free(back);
         a.close();
         check(!fs::exists(pa), "close() removes the folder");
+        check(a.free_bytes() == SpillDir::kFreeUnknown, "free bytes it cannot read are unknown, not a full disk's 0");
     }
     fs::remove_all(root, ec);
     std::printf(g_fail == 0 ? "all passed\n" : "%d FAILED\n", g_fail);
