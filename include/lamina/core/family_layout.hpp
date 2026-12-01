@@ -9,7 +9,8 @@
 //     nextn_predict_layers: absent, the file holds no MTP block (in any family an MTP block inside the file, after
 //     the trunk, is counted in n_mtp_layers).
 //   * compiled_geometry_mismatch: the first field where a geometry differs from the shapes this engine's kernels
-//     are built for (the expert count and top-k are run-time values and are not compared).
+//     are built for (the expert count is a run-time size and not compared; top-k is pinned by the qwen4exp guard
+//     before it, geometry_unsupported).
 //   * layer_tensors / global_tensors: the layout tables.  Names are GGUF names (blk.N.<suffix>), shapes are in
 //     GGUF order (dim 0 contiguous), as tools/gguf_reader.py prints them.
 //   * check_gguf_layout: every table entry present with its shape, inside its file, of a type with a known block
@@ -108,7 +109,9 @@ inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, i
 
 /// The first geometry field that differs from the shapes this engine's kernels are built for (ModelGeometry's
 /// defaults, Flash-Next's), as "<what> is <got>, this engine's kernels are built for <want>"; empty when none.
-/// n_expert and top-k are run-time sizes (the Coder ships 256 experts) and n_vocab is the embedding's business.
+/// n_expert is a run-time size (the Coder ships 256 experts) and n_vocab the embedding's business; top-k is not
+/// compared here because the qwen4exp guard pins it to the compiled top-10 (geometry_unsupported, which
+/// geometry_from_gguf runs first).
 inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
     const ModelGeometry c;
     if (g.family != c.family)
