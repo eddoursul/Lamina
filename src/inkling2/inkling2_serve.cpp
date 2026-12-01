@@ -730,18 +730,11 @@ int parse_args(int argc, char** argv, Args& o) {
             o.park_vram = std::atoi(next()) != 0;   // a parked conversation's cells left in place
         else if (a == "--max-context") o.max_ctx = std::atoll(next());
         else if (a == "--tokens") o.tokens = next();
-        else if (a == "--tokens-file") {
-            const char* f = next();
-            FILE* fp = std::fopen(f, "rb");
-            if (!fp) {
-                std::fprintf(stderr, "lamina: cannot open %s\n", f);
+        else if (a == "--tokens-file") {   // (the last of --tokens and --tokens-file is the prompt)
+            if (const std::string e = lamina::program::read_tokens_file(next(), o.tokens); !e.empty()) {
+                std::fprintf(stderr, "lamina: %s\n", e.c_str());
                 return 2;
             }
-            char buf[1 << 16];
-            size_t n;
-            o.tokens.clear();   // (the last of --tokens and --tokens-file is the prompt)
-            while ((n = std::fread(buf, 1, sizeof buf, fp)) > 0) o.tokens.append(buf, n);
-            std::fclose(fp);
         } else if (a == "--n") o.n_gen = std::atoi(next());
         else if (a == "--force") o.force = next();
         else if (a == "--dump-full-logits") o.dump_full = next();

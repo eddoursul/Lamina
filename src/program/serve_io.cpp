@@ -297,6 +297,20 @@ std::string gen_inputs(const std::string& tokens, const std::string& force, int6
     return "";
 }
 
+std::string read_tokens_file(const std::string& path, std::string& text) {
+    const std::string err = "cannot read the tokens file " + path;
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) return err;
+    text.clear();
+    char buf[1 << 16];
+    for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) text.append(buf, n);
+    const bool failed = std::ferror(f) != 0;
+    std::fclose(f);
+    if (failed) return err;
+    if (text.find('\0') != std::string::npos) return err + ": it holds a NUL byte";
+    return "";
+}
+
 void print_gen(const std::vector<int32_t>& gen) {
     std::string line = "gen:";
     for (const int32_t t : gen) line += " " + std::to_string(t);

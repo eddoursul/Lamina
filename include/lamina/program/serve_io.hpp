@@ -159,6 +159,9 @@ std::string gen_fits(const GenRequest& r, int64_t n_vocab, int64_t room);
 /// n_gen inside `room` tokens of context; "" or the message
 std::string gen_inputs(const std::string& tokens, const std::string& force, int64_t n_vocab, int64_t room,
                        std::vector<int32_t>& prompt, std::vector<int32_t>& forced, int& n_gen);
+/// --tokens-file: the file's text in `text`, read as --tokens' list (a prompt past a command line's length): "" or the
+/// message (a file that cannot be read, or one holding a NUL byte, where the list would end unseen)
+std::string read_tokens_file(const std::string& path, std::string& text);
 /// Generate mode's answer: "gen: <id> <id> ..." on the serve output (stdout)
 void print_gen(const std::vector<int32_t>& gen);
 

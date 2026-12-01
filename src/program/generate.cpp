@@ -24,8 +24,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
-#include <iterator>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -324,18 +322,12 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
                     std::fprintf(stderr, "supply one token input only\n");
                     return 2;
                 }
-                std::ifstream input(next("--tokens-file"));
-                if (!input) {
-                    std::fprintf(stderr, "cannot open token file\n");
+                std::string text, error;
+                if (const std::string e = lamina::program::read_tokens_file(next("--tokens-file"), text); !e.empty()) {
+                    std::fprintf(stderr, "lamina: %s\n", e.c_str());
                     return 2;
                 }
-                std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-                if (input.bad()) {
-                    std::fprintf(stderr, "cannot read token file\n");
-                    return 2;
-                }
-                std::string error;
-                if (text.find('\0') != std::string::npos || !parse_i64_list(text.c_str(), o.tokens, error)) {
+                if (!parse_i64_list(text.c_str(), o.tokens, error)) {
                     std::fprintf(stderr, "malformed token file: %s\n", error.c_str());
                     return 2;
                 }

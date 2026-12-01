@@ -365,6 +365,9 @@ if(LAMINA_ENABLE_CUDA)
   # the picture rows' reader: a list of the encoder's files reads as one file of their records (CPU only)
   add_executable(vision_records_test tests/core/vision_records_test.cpp)
   target_link_libraries(vision_records_test PRIVATE lamina_serve_io)
+  # --tokens-file's reader, every path's: the file's bytes as --tokens' text (CPU only)
+  add_executable(tokens_file_test tests/core/tokens_file_test.cpp)
+  target_link_libraries(tokens_file_test PRIVATE lamina_serve_io)
 
   add_executable(control_vector_test tests/core/control_vector_test.cpp)
   target_link_libraries(control_vector_test PRIVATE lamina_engine)
@@ -387,6 +390,7 @@ if(LAMINA_ENABLE_CUDA)
     set_tests_properties(prompt_cache_pinned_test PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME disk_tier_test COMMAND disk_tier_test)
     add_test(NAME vision_records_test COMMAND vision_records_test)
+    add_test(NAME tokens_file_test COMMAND tokens_file_test)
     add_test(NAME model_family_test COMMAND model_family_test)
     add_test(NAME pack_embed_test COMMAND pack_embed_test)
     add_test(NAME control_vector_test COMMAND control_vector_test)
@@ -1096,7 +1100,7 @@ if(LAMINA_BUILD_TESTS)
  output_parser_test jsonschema_suite pool_stress expert_multi_test iq_avx2_parity q8k_quant_parity draft_pass_test
              adaptive_policy_test expert_profile_save_test prompt_cache_spread_test conversation_cache_test disk_tier_test
              control_vector_test hy4_file_check_test inkling2_marks_test model_family_test pack_embed_test
-             deterministic_adapt_help platform_memory_test
+             tokens_file_test deterministic_adapt_help platform_memory_test
              platform_spill_test pretokenize_parity tokenizer_test sha256_base64_test
              ple_reader_selftest model_config_test params_test bench_test remote_model_test media_path_test
              engine_peer_test prometheus_test

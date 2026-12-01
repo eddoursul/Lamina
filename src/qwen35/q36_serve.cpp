@@ -1365,18 +1365,11 @@ int parse_args(int argc, char** argv, Args& o) {
             const std::string v = next();
             o.chunk = v == "auto" ? 0 : std::atoi(v.c_str());
         } else if (a == "--tokens") o.tokens = next();
-        else if (a == "--tokens-file") {   // the prompt's ids in a file (commas or
-                                           // whitespace): past a command line's length
-            const std::string path = next();
-            FILE* f = std::fopen(path.c_str(), "rb");
-            if (f == nullptr) {
-                std::fprintf(stderr, "lamina: cannot read %s\n", path.c_str());
+        else if (a == "--tokens-file") {
+            if (const std::string e = lamina::program::read_tokens_file(next(), o.tokens); !e.empty()) {
+                std::fprintf(stderr, "lamina: %s\n", e.c_str());
                 return 2;
             }
-            char buf[65536];
-            o.tokens.clear();
-            for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) o.tokens.append(buf, n);
-            std::fclose(f);
         } else if (a == "--n") o.n_gen = std::atoi(next().c_str());
         else if (a == "--force") o.force = next();
         else if (a == "--emb")
