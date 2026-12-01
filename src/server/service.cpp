@@ -179,7 +179,7 @@ json clean_shared_defaults(const json& d) {
                 throw RequestError("reasoning_effort: none, low, medium or high");
         } else if (const SettingRule* rule = setting_rule(key); rule != nullptr && rule->shared) {
             if (!setting_ok(*rule, value)) throw RequestError(key + ": " + rule->says);
-            value = rule->integer ? json((int64_t) v) : json(v);
+            value = rule->integer ? json(clamp_i64(v)) : json(v);
         } else if (key == "max_tokens") {
             if (!number || v != std::floor(v) || v <= 0) throw RequestError(key + ": a positive integer");
             value = (int64_t) v;
@@ -214,7 +214,7 @@ json sampling_defaults_from_config(const json& cfg) {
         auto bad = [&](const std::string& want) { throw std::runtime_error(shown + ": " + want); };
         if (const SettingRule* rule = sampling_rule(key)) {
             if (!setting_ok(*rule, value)) bad("expected " + rule->says);
-            out[key] = rule->integer ? json((int64_t) v) : json(v);
+            out[key] = rule->integer ? json(clamp_i64(v)) : json(v);
         } else {
             log_line(shown + ": unknown key, ignored");
         }
@@ -788,7 +788,7 @@ std::optional<int64_t> Service::reasoning_budget(const json& req) const {
     const SettingRule& rule = *setting_rule("reasoning_budget_tokens");
     if (!setting_ok(rule, value))
         throw RequestError("reasoning_budget_tokens=" + py_repr_value(value) + ": expected " + rule.says);
-    if (value.is_number_float()) value = (int64_t) value.get<double>();
+    if (value.is_number_float()) value = clamp_i64(value.get<double>());
     const int64_t v = value.get<int64_t>();
     return v > 0 ? std::optional<int64_t>(v) : std::nullopt;
 }
