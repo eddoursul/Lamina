@@ -118,9 +118,10 @@ const char* const kQwen[] = {
     "</think>\n\n<tool_call>\n<parameter=get_time>\n<parameter=zone>\nUTC\n</parameter>\n</function>\n"
     "<parameter=get_weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n</tool_call>",
     "</think>\n\n<tool_call>\n```\nnot json\n```\n</tool_call>",
-    // spaces before a call
+    // spaces before a call, an indented call without its <tool_call>
     "</think>\n\nText.  <tool_call>\n<function=get_weather>\n<parameter=city>\nLima\n</parameter>\n</function>\n"
     "</tool_call>",
+    "</think>\n\nText.\n  <function=get_weather>\n<parameter=city>\nLima\n</parameter>\n</function>",
 };
 
 // the block form, its tags as text (blocks_control makes them the parser's control characters)

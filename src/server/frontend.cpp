@@ -1724,8 +1724,7 @@ std::vector<Event> OutputParser::feed(std::string_view delta) {
                 // recover: <function=NAME> alone at the start of a line - the call without its <tool_call>
                 size_t j = (size_t) b;
                 while (j > 0 && buf_[j - 1] == '\n') --j;
-                if (j > 0 && !strip(std::string_view(buf_).substr(0, j)).empty())
-                    out.push_back({EventKind::kContent, track(buf_.substr(0, j)), nullptr});
+                if (j > 0) out.push_back({EventKind::kContent, track(buf_.substr(0, j)), nullptr});
                 if (!decided) {
                     buf_ = buf_.substr(j);
                     return out;
@@ -1741,7 +1740,7 @@ std::vector<Event> OutputParser::feed(std::string_view delta) {
                 if (recover_ && !schemas_.empty()) {   // a line that may be becoming a bare <function=
                     const size_t nl = buf_.rfind('\n');
                     const size_t k = nl == std::string::npos ? 0 : nl + 1;
-                    const std::string tail = buf_.substr(k);
+                    const std::string_view tail = lstrip(std::string_view(buf_).substr(k));   // after its indent
                     if (!tail.empty() && starts_with(kFuncStart, tail) && ok_at(k)) j = std::min(j, k);
                 }
                 while (j > 0 && buf_[j - 1] == '\n') --j;
