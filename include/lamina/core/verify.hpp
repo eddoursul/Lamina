@@ -87,7 +87,9 @@ public:
 
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows follow `ss.ple_prev` and the tokens: read while layer 0 runs (the graph waits for them before
-    /// layer 1), unless `ple_ahead` already started them.  Captures the T-token graph on first use.
+    /// layer 1), unless `ple_ahead` already started them.  Captures the T-token graph on first use.  A window that
+    /// fails once launched is released (its graph's waits pass until it ends), and the sequence state is lost: from
+    /// then on `run` and `commit` refuse.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     /// Starts reading the PLE rows of the next window's token t (0, 1, ... in order, after `commit`): `run` takes
     /// them if its token t, and the ones before it, are these.  For the drafts, while the draft layer runs.
@@ -241,6 +243,7 @@ private:
     GraphExec exec_[9];
     GraphExec commit_exec_;
     bool commit_pending_ = false;
+    bool released_ = false;   // a window was given up (run's release): run and commit refuse from then on
 
     // mapped staging: what the host and the window's graphs exchange, `h` the host's side and `d` the device's
     // (portable where the GPU tiers write: their rows and flags)

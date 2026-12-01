@@ -62,6 +62,9 @@ enum : int {                // (prvalues: a duration's constructor binds them, a
     kLayerQueryUs = 2000,   // a waiting layer asks its stream for a fault this often
     kLayerTimeoutS = 20,    // a layer not rung by then: kVerifyTimedOut
 };
+// run() and commit() after a released window: its sequence state is lost, and what came in after the release (a late
+// tier share's flag, a DMA's host function, the head's handoff count) would mislead the next window
+constexpr const char* kReleased = "verify: a window failed before, and the sequence state is lost";
 const bool g_dbg = std::getenv("LAMINA_VERIFY_DEBUG") != nullptr;
 #define VDBG(...)                                                                                                      \
     do {                                                                                                               \
@@ -1411,6 +1414,10 @@ bool Verifier::capture_commit(std::string& err) {
 
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err) {
+    if (released_) {
+        err = kReleased;
+        return false;
+    }
     if (T < 1 || T > max_t_) {
         err = "verify: window size out of range";
         return false;
@@ -1476,6 +1483,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         for (int grp = 0; grp < 2; ++grp)
             for (int t = 0; t < kMaxGpuTiers; ++t) flags[n++] = tier_flag(grp, t);
         release_flags(flags, n, cs_);
+        released_ = true;
         return false;
     };
     if (ple_on) {   // before layer 1: the graph waits for the flag, raised even when a read failed
@@ -1791,6 +1799,10 @@ void Verifier::publish_plan(void* ctx) {
 }
 
 bool Verifier::commit(int n_keep, std::string& err, bool wait) {
+    if (released_) {
+        err = kReleased;
+        return false;
+    }
     if (n_keep < 1 || n_keep > last_t_) {
         err = "verify: commit count out of range";
         return false;
