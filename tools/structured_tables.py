@@ -1,14 +1,17 @@
-"""The tables of the server's Python-compatible layer: src/server/structured_tables.inc, from Python 3.12 and
-jsonschema-specifications 2025.9.1.
+"""The tables of the server's Python-compatible layer, from Python 3.12 and jsonschema-specifications 2025.9.1, a file
+for each module that reads them (src/server/<module>_tables.inc, the module's .cpp includes it):
 
-kDecimal (str.isdecimal(), re's \\d), kUpperExtended (sre's upper case where it is the first character of a
-multi-character mapping: the characters the simple mapping - unicode_tables.inc's kUpperCase, which sre_upper falls
-back to - leaves as they are), kXidStart and kXidContinue (str.isidentifier()'s first and further characters) and
-kExtraCases (re._casefix._EXTRA_CASES) come from Python 3.12, whose Unicode is 15.0.0; kMetaDocs, the metaschemas and
-vocabularies jsonschema checks schemas against, are jsonschema-specifications 2025.9.1's files, compacted.
-src/server/structured.cpp includes the file.
+- py_value_tables.inc: kDecimal (str.isdecimal(), re's \\d).
+- py_re_tables.inc: kUpperExtended (sre's upper case where it is the first character of a multi-character mapping:
+  the characters the simple mapping - unicode_tables.inc's kUpperCase, which sre_upper falls back to - leaves as they
+  are), kExtraCases (re._casefix._EXTRA_CASES), kXidStart and kXidContinue (str.isidentifier()'s first and further
+  characters).
+- jsonschema_tables.inc: kMetaDocs, the metaschemas and vocabularies jsonschema checks schemas against:
+  jsonschema-specifications 2025.9.1's files, compacted.
 
-    python tools/structured_tables.py [--specs DIR] [--out src/server/structured_tables.inc]
+Python's tables come from Python 3.12, whose Unicode is 15.0.0.
+
+    python tools/structured_tables.py [--specs DIR] [--dir src/server]
 
 DIR holds the package's schemas (its draft3 ... draft202012 folders); without it the package's wheel is downloaded
 from PyPI and checked by its SHA-256. Another Python than 3.12 stops the script: its tables are the reference.
@@ -103,7 +106,7 @@ def pairs(table: list[tuple[int, int]], per_line: int = 5) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--specs", help="jsonschema-specifications 2025.9.1's schemas folder (default: its wheel)")
-    ap.add_argument("--out", default=str(ROOT / "src/server/structured_tables.inc"))
+    ap.add_argument("--dir", default=str(ROOT / "src/server"), help="where the files go (default: src/server)")
     a = ap.parse_args()
     if sys.version_info[:2] != (3, 12) or unicodedata.unidata_version != "15.0.0":
         sys.exit(f"Python 3.12 (Unicode 15.0.0) is the reference, this is {sys.version.split()[0]} "
@@ -118,13 +121,16 @@ def main() -> None:
     docs = meta_docs(a.specs)
     case_rows = rows([f"{{0x{lo:X}, {{{', '.join(f'0x{c:X}' for c in others)}}}}}," for lo, others in cases], 4)
     doc_rows = "\n".join(f'    R"j({d})j",' for d in docs)
-    text = f"""// src/server/structured_tables.inc - the tables of the Python-compatible layer, written by tools/structured_tables.py
-// from Python 3.12 (Unicode 15.0.0) and jsonschema-specifications 2025.9.1; src/server/structured.cpp includes it.
+    value = f"""// src/server/py_value_tables.inc - str.isdecimal()'s characters, written by tools/structured_tables.py from
+// Python 3.12 (Unicode 15.0.0); src/server/py_value.cpp includes it.
 
 /// the Nd category (str.isdecimal(), re's \\d), as runs {{first, last}}
 constexpr std::pair<uint32_t, uint32_t> kDecimal[] = {{
 {pairs(decimal)}
 }};
+"""
+    re_tables = f"""// src/server/py_re_tables.inc - the case folding and identifiers of Python's re, written by
+// tools/structured_tables.py from Python 3.12 (Unicode 15.0.0); src/server/py_re.cpp includes it.
 
 /// sre's upper case where it is the first character of a multi-character mapping the simple one does not give:
 /// {{code point, that character}}
@@ -144,6 +150,9 @@ constexpr uint32_t kXidStart[][2] = {{
 constexpr uint32_t kXidContinue[][2] = {{
 {pairs(xid_continue)}
 }};
+"""
+    schemas = f"""// src/server/jsonschema_tables.inc - jsonschema's metaschemas, written by tools/structured_tables.py from
+// jsonschema-specifications 2025.9.1; src/server/jsonschema.cpp includes it.
 
 /// the metaschemas and vocabularies jsonschema checks schemas against, compact: each draft's metaschema, then its
 /// vocabularies by name
@@ -151,8 +160,11 @@ const char* const kMetaDocs[] = {{
 {doc_rows}
 }};
 """
-    pathlib.Path(a.out).write_bytes(text.encode("utf-8"))
-    print(f"{a.out}: {len(decimal)} decimal runs, {len(extended)} extended upper cases, {len(cases)} extra cases, "
+    out = pathlib.Path(a.dir)
+    for name, text in (("py_value_tables.inc", value), ("py_re_tables.inc", re_tables),
+                       ("jsonschema_tables.inc", schemas)):
+        (out / name).write_bytes(text.encode("utf-8"))
+    print(f"{out}: {len(decimal)} decimal runs, {len(extended)} extended upper cases, {len(cases)} extra cases, "
           f"{len(xid_start)} + {len(xid_continue)} identifier runs, {len(docs)} metaschemas and vocabularies")
 
 

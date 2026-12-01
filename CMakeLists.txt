@@ -944,8 +944,8 @@ endif()
 # ---- lamina: the server --------------------------------------------------
 # The HTTP server: the OpenAI, Anthropic and Responses APIs and the web app, with the engine on a thread of its own
 # (lamina_program through in-process channels). lamina_text is its text layer (no GPU): the tokenizer, the chat
-# template (Jinja, vendored from llama.cpp's common/jinja), the request conversions and the output parser;
-# lamina-check runs it on JSON-lines cases.
+# template (Jinja, vendored from llama.cpp's common/jinja), the request conversions, the output parser and the
+# response formats' checks; lamina-check runs it on JSON-lines cases.
 if(TARGET cpp-httplib AND TARGET ggml-base)
   file(GLOB _lamina_jinja CONFIGURE_DEPENDS src/server/vendor/jinja/*.cpp)
   add_library(lamina_jinja STATIC ${_lamina_jinja} src/server/vendor/common/json.cpp
@@ -958,10 +958,13 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     target_compile_options(lamina_jinja PRIVATE -w)
   endif()
   # the code point tables (src/server/unicode_tables.inc: tools/unicode_tables.py), the pre-tokenizers and the SHA-256
-  # (the image cache's keys) are its own
+  # (the image cache's keys) are its own; so are the response formats' checks (structured.cpp) and the Python-compatible
+  # layer they run on (Python's values, json, re, urllib.parse and jsonschema; their tables: tools/structured_tables.py)
   add_library(lamina_text STATIC src/server/json.cpp src/server/log.cpp src/server/tokenizer.cpp src/server/dialect.cpp
                                  src/server/frontend.cpp src/server/pretokenize.cpp src/server/unicode.cpp
-                                 src/server/sha256.cpp)
+                                 src/server/sha256.cpp src/server/structured.cpp src/server/py_value.cpp
+                                 src/server/py_json.cpp src/server/py_re.cpp src/server/py_url.cpp
+                                 src/server/jsonschema.cpp)
   target_include_directories(lamina_text PUBLIC src/server)
   target_link_libraries(lamina_text PUBLIC lamina_jinja nlohmann ggml-base lamina_warnings)
   add_executable(lamina-check src/server/check.cpp)
@@ -1010,7 +1013,7 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
                 src/server/http_openai.cpp src/server/http_responses.cpp src/server/http_server.cpp
                 src/server/images.cpp src/server/keepawake.cpp src/server/mcp.cpp src/server/model_config.cpp
                 src/server/net.cpp src/server/params.cpp src/server/process.cpp src/server/prometheus.cpp src/server/remote_model.cpp
-                src/server/responses.cpp src/server/runconfig.cpp src/server/service.cpp src/server/service_run.cpp src/server/structured.cpp
+                src/server/responses.cpp src/server/runconfig.cpp src/server/service.cpp src/server/service_run.cpp
                 src/server/telemetry.cpp src/server/video.cpp src/server/vision.cpp ${CMAKE_CURRENT_BINARY_DIR}/web_assets.cpp
                 ${CMAKE_CURRENT_BINARY_DIR}/presets.cpp ${CMAKE_CURRENT_BINARY_DIR}/bench_files.cpp)
     target_include_directories(lamina_server_core PUBLIC src/server)
