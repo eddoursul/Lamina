@@ -61,13 +61,7 @@ option(LAMINA_WERROR "Treat compiler warnings as errors" OFF)
 option(LAMINA_CUBLAS_NAMES "ggml-cuda's headers take cuBLAS's names from src/prefill/cublas_names even where the toolkit has cuBLAS" OFF)
 
 if(LAMINA_ENABLE_CUDA)
-  # nvcc: CMAKE_CUDA_COMPILER or CUDACXX, else the PATH's, CUDA_PATH's or NVIDIA's Linux install's
-  if(NOT CMAKE_CUDA_COMPILER AND "$ENV{CUDACXX}" STREQUAL "")
-    find_program(_lamina_nvcc nvcc PATHS "$ENV{CUDA_PATH}/bin" /usr/local/cuda/bin NO_CACHE)
-    if(_lamina_nvcc)
-      set(CMAKE_CUDA_COMPILER "${_lamina_nvcc}" CACHE FILEPATH "the CUDA compiler")
-    endif()
-  endif()
+  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/lamina_cuda.cmake)
   # nvcc compiles host code with the C++ compiler (CXX=g++-14 makes it nvcc's too; CUDAHOSTCXX names another); on
   # Windows it takes MSVC's cl alone, the PATH's
   if(NOT WIN32 AND NOT CMAKE_CUDA_HOST_COMPILER AND "$ENV{CUDAHOSTCXX}" STREQUAL "")
@@ -107,20 +101,14 @@ if(LAMINA_ENABLE_CUDA)
     endif()
     set(CMAKE_CUDA_ARCHITECTURES "${_archs}")   # this configure's list, over the cache's native
   endif()
-  enable_language(CUDA)
-  if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.0)   # #220, #224: crashes in long prompts on RTX 50 GPUs with 12.8
-    message(FATAL_ERROR "Lamina builds with the CUDA toolkit 13.0 or newer, and ${CMAKE_CUDA_COMPILER} is "
-                        "${CMAKE_CUDA_COMPILER_VERSION}. Name another nvcc with CUDACXX or -DCMAKE_CUDA_COMPILER, in a "
-                        "fresh build folder (cmake --fresh).")
-  endif()
-  # The .cu files are C++20 too (CUDA_STANDARD falls back to CXX_STANDARD), and CMake learnt nvcc's flag for it in
-  # 3.25.2: what that release sets, for the older ones (Ubuntu 22.04's 3.22, Debian 12's 3.25.1)
-  if(CMAKE_VERSION VERSION_LESS 3.25.2 AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
-    set(CMAKE_CUDA20_STANDARD_COMPILE_OPTION "-std=c++20")
-    set(CMAKE_CUDA20_EXTENSION_COMPILE_OPTION "-std=c++20")
+  # The newest compute capability built for, which decides the toolkits refused (CUDAARCHS's list when the cache has
+  # none: enable_language takes it)
+  set(_lamina_archs "${CMAKE_CUDA_ARCHITECTURES}")
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(_lamina_archs "$ENV{CUDAARCHS}")
   endif()
   set(_lamina_newest 0)
-  foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
+  foreach(_a IN LISTS _lamina_archs)
     string(REGEX REPLACE "[^0-9].*$" "" _base "${_a}")     # 120-real, 120-virtual, 120a: 120
     if(_base STREQUAL "")   # all, all-major
       continue()
@@ -128,18 +116,27 @@ if(LAMINA_ENABLE_CUDA)
     if(_base LESS 80)
       message(FATAL_ERROR
         "Lamina needs an NVIDIA GPU of compute capability 8.0 or newer (RTX 30 / 40 / 50 series), but "
-        "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}'.")
+        "CMAKE_CUDA_ARCHITECTURES is '${_lamina_archs}'.")
     endif()
     if(_base GREATER _lamina_newest)
       set(_lamina_newest ${_base})
     endif()
   endforeach()
-  # upstream #892, #968: 13.2.0's and 13.2.1's nvcc (builds below V13.2.86) made garbage answers on RTX 50 GPUs
-  if(_lamina_newest GREATER_EQUAL 120 AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.2 AND
-     CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.2.86)
-    message(FATAL_ERROR "CUDA ${CMAKE_CUDA_COMPILER_VERSION} (13.2.0 or 13.2.1) compiles some of the engine's kernels "
-                        "wrong for RTX 50 GPUs (sm_120): their answers are garbage. Use CUDA 13.0, 13.1 or 13.2.2 and "
-                        "newer (CUDACXX or -DCMAKE_CUDA_COMPILER, in a fresh build folder), or build for older GPUs only.")
+  # nvcc: CMAKE_CUDA_COMPILER or CUDACXX, else the first installed one Lamina builds with
+  if(NOT CMAKE_CUDA_COMPILER AND "$ENV{CUDACXX}" STREQUAL "")
+    lamina_find_nvcc(${_lamina_newest})
+  endif()
+  enable_language(CUDA)
+  lamina_cuda_refusal("${CMAKE_CUDA_COMPILER_VERSION}" ${_lamina_newest} _why)
+  if(NOT _why STREQUAL "")
+    message(FATAL_ERROR "${CMAKE_CUDA_COMPILER} is CUDA ${CMAKE_CUDA_COMPILER_VERSION}. ${_why} Name another nvcc with "
+                        "CUDACXX or -DCMAKE_CUDA_COMPILER, in a fresh build folder (cmake --fresh).")
+  endif()
+  # The .cu files are C++20 too (CUDA_STANDARD falls back to CXX_STANDARD), and CMake learnt nvcc's flag for it in
+  # 3.25.2: what that release sets, for the older ones (Ubuntu 22.04's 3.22, Debian 12's 3.25.1)
+  if(CMAKE_VERSION VERSION_LESS 3.25.2 AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
+    set(CMAKE_CUDA20_STANDARD_COMPILE_OPTION "-std=c++20")
+    set(CMAKE_CUDA20_EXTENSION_COMPILE_OPTION "-std=c++20")
   endif()
   # nvcc packs a fatbin's PTX alone and stores its machine code (SASS), nearly all of a program, unpacked; size packs
   # every entry with zstd: lamina 170 -> 44 MB built for 86-real;120-real, the same code unpacked. The driver

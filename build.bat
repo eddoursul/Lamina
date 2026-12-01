@@ -5,7 +5,8 @@ rem lamina-engine.exe run from there (the CUDA runtime is linked in).
 rem   build.bat [native or portable] [CMake options, e.g. -DLAMINA_BUILD_TESTS=ON; quote one that holds a ;]
 rem It takes the MSVC the shell has set up (a developer prompt, or a portable MSVC's setup_x64.bat: cl.exe on the PATH,
 rem INCLUDE and LIB), else Visual Studio's C++ tools (2022, else 2019 or 2026) and, unless the PATH has others, their
-rem CMake and Ninja; the CUDA toolkit's nvcc from the PATH or CUDA_PATH (CUDACXX names another).
+rem CMake and Ninja; the CUDA toolkit's nvcc (13.0 or newer) from the PATH, CUDA_PATH or NVIDIA's install folder
+rem (CUDACXX names another).
 setlocal
 cd /d "%~dp0"
 set "PRESET=native"

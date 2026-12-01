@@ -19,15 +19,20 @@ CMake and Ninja too, or run `build.bat` from a developer prompt of the one to us
 on Windows Visual Studio's "C++ CMake tools for Windows" (part of that workload) or cmake.org's; on Linux the
 distribution's `cmake` and `ninja-build`.
 
-**"No CMAKE_CUDA_COMPILER could be found".** The CUDA toolkit is not installed, or its nvcc is neither on the PATH nor
-in `CUDA_PATH` or `/usr/local/cuda`: install the toolkit 13.0 or newer, or name its nvcc, `CUDACXX=<path to nvcc>`,
-and build with `--fresh` (`build.bat --fresh`), as the build folder keeps the first compiler it found.
+**"No CUDA toolkit to build with: no nvcc on the PATH, ...".** The CUDA toolkit is not installed, or it is somewhere
+the build does not look (a toolkit unpacked from NVIDIA's archives): install the toolkit 13.0 or newer, or name its
+nvcc, `CUDACXX=<path to nvcc>` ([SETUP.md](SETUP.md#building), The tools: where the build looks).
 
-**"Lamina builds with the CUDA toolkit 13.0 or newer, and ... is 12.x".** Name a newer toolkit's nvcc with `CUDACXX`
-and build with `--fresh`.
+**"No CUDA toolkit to build with: the nvcc found are left out (above)".** Each toolkit found is too old (12.x) or, for
+RTX 50 GPUs, CUDA 13.2.0 or 13.2.1, as the lines above it say: install CUDA 13.0, 13.1 or 13.2.2 and newer, or name
+one with `CUDACXX`.
 
-**"CUDA 13.2.0 or 13.2.1 compiles some of the engine's kernels wrong for RTX 50 GPUs".** The answers would be
-garbage: use CUDA 13.0, 13.1 or 13.2.2 and newer (`CUDACXX`, `--fresh`), or build for older GPUs only
+**"... is CUDA 12.x. Lamina builds with the CUDA toolkit 13.0 or newer."** The nvcc `CUDACXX` names, or the one the
+build folder kept from its first configure: name a newer toolkit's nvcc with `CUDACXX` and build with `--fresh`
+(`build.bat --fresh`).
+
+**"... is CUDA 13.2.x. CUDA 13.2.0 and 13.2.1 compile some of the engine's kernels wrong for RTX 50 GPUs".** The
+answers would be garbage: use CUDA 13.0, 13.1 or 13.2.2 and newer (`CUDACXX`, `--fresh`), or build for older GPUs only
 (`-DCMAKE_CUDA_ARCHITECTURES=86`).
 
 **"CMAKE_CUDA_ARCHITECTURES is native, and nvidia-smi names no NVIDIA GPU ...".** The NVIDIA driver is missing, or

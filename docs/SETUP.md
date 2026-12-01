@@ -33,12 +33,16 @@ linked in. CMake options after the preset's name go to its configure (`build.bat
 - **The tools**: `build.bat` takes the MSVC the prompt has set up (a developer prompt's, or a portable one's: below),
   else finds Visual Studio 2022 (else 2019 or 2026) itself, and its CMake and Ninja unless the PATH has others; on
   Windows on Arm it compiles C and C++ with LLVM's clang-cl (Visual Studio's "C++ Clang Compiler for Windows" or
-  LLVM's own: ggml's CPU code for Arm does not build with MSVC). nvcc is the one on the PATH, in `CUDA_PATH` or in
-  `/usr/local/cuda`; `CUDACXX` names another, `CXX` the C++ compiler (on Linux nvcc's host compiler too:
-  `CXX=g++-14` when the GCC is newer than the toolkit takes).
-- **The checks**: a CUDA toolkit older than 13.0 stops the configure (engines built with CUDA 12.8 crashed in long
-  prompts on RTX 50 GPUs), as do 13.2.0 and 13.2.1 for RTX 50 GPUs (their nvcc compiled some of the kernels wrong: the
-  answers were garbage), and GPUs older than the RTX 30 series are left out.
+  LLVM's own: ggml's CPU code for Arm does not build with MSVC). nvcc is the first toolkit the checks below take, of
+  those on the PATH, in `CUDA_PATH` or `CUDAToolkit_ROOT`, and in the installers' folders, the newest first (Windows:
+  `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*`, so a prompt opened before the toolkit's install finds it
+  too; Linux: `/usr/local/cuda`, `/usr/local/cuda-*`, `/opt/cuda`); the configure names those it passes over and why.
+  `CUDACXX` names another, `CXX` the C++ compiler (on Linux nvcc's host compiler too: `CXX=g++-14` when the GCC is
+  newer than the toolkit takes).
+- **The checks**: a CUDA toolkit older than 13.0 (engines built with CUDA 12.8 crashed in long prompts on RTX 50 GPUs)
+  and, for RTX 50 GPUs, 13.2.0 and 13.2.1 (their nvcc compiled some of the kernels wrong: the answers were garbage)
+  are passed over, and named (`CUDACXX`, or the one a build folder keeps) they stop the configure; GPUs older than the
+  RTX 30 series are left out.
 - **Jobs**: half the logical cores compile and link at once, so that the PC stays usable, fewer when the free RAM holds
   fewer (1.5 GB a job: nvcc's largest files take up to 0.9 GB); `-DLAMINA_JOBS=N` sets another number. A build that
   stops is tried once more: CUDA's ptxas now and then fails to read a file it has just written.
