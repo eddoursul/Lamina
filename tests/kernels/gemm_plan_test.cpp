@@ -102,18 +102,46 @@ int main() {
     check(lineage_of(90) < 0 && lineage_of(100) < 0 && lineage_of(103) < 0 && lineage_of(110) < 0,
           "9.x, 10.x, 11.x: both fits' mean");
 
-    // an A100: the 3090's lineage, its rates a clock, clock, memory and L2 its own
-    const Device a100 = card("A100", 80, 108, 40, 1410, 1215, 5120, 1024, 64);
-    const Model ma = model_of(a100);
+    const Fit& ti = kFits[1];
+    const Facts& f1 = ti.facts;
+
+    // an RTX 5060 Ti: the 5070 Ti's lineage at the same clock, half its memory bus, about half its SMs
+    const Device r5060 = card("RTX 5060 Ti", 120, 36, 32, 2572, 14001, 128, 256, 128);
+    const Model m5060 = model_of(r5060);
+    check(m5060.lineage == 1 && m5060.r_tc == ti.r_tc && m5060.r_f32 == ti.r_f32,
+          "RTX 5060 Ti: the 5070 Ti's rates (the same multiply-adds a clock, the same clock)");
+    check(near(m5060.dram, ti.dram * 0.5), "RTX 5060 Ti: half the memory (128 bits)");
+    check(near(m5060.rows, ti.rows * 36 / 70), "RTX 5060 Ti: the L2's rate by its SMs");
+    check(m5060.l2 == 32.0 * 1048576 && m5060.floor == ti.floor && m5060.ob == ti.ob,
+          "RTX 5060 Ti: its own L2, the fit's launch and block parts");
+
+    // an RTX 5090: the 5070 Ti's lineage at a lower clock, twice its memory bus, 170 SMs
+    const Device r5090 = card("RTX 5090", 120, 170, 96, 2407, 14001, 512, 256, 128);
+    const Model m5090 = model_of(r5090);
+    check(m5090.lineage == 1 && near(m5090.r_tc, ti.r_tc * 2407e3 / (double) f1.clock_khz),
+          "RTX 5090: the tensor rate by its clock");
+    check(near(m5090.dram, ti.dram * 2.0), "RTX 5090: twice the memory (512 bits)");
+    check(near(m5090.rows, ti.rows * 170 * 2407e3 / ((double) f1.sms * f1.clock_khz)), "RTX 5090: the L2's rate");
+    check(near(m5090.ob, ti.ob * (double) f1.clock_khz / 2407e3), "RTX 5090: a block's fixed part by its clock");
+    check(m5090.l2 == 96.0 * 1048576, "RTX 5090: its own L2");
+
+    // a V100 (compute capability 7.0, which the engine's kernels do not run on: they need 8.0): neither lineage, both
+    // fits' mean on its facts - its tensor units summing FP32 at full rate (512 a clock), its 64 FP32 lanes an SM
+    const Device v100 = card("V100", 70, 80, 6, 1530, 877, 4096, 512, 64);
+    const Model mv = model_of(v100);
     const Facts& f0 = kFits[0].facts;
-    check(ma.lineage == 0 && near(ma.r_tc, kFits[0].r_tc * 1024 * 1410e3 / ((double) f0.mma * f0.clock_khz)),
-          "A100: the tensor rate by its multiply-adds a clock and its clock");
-    check(near(ma.r_f32, kFits[0].r_f32 * 64 * 1410e3 / ((double) f0.ffma * f0.clock_khz)), "A100: the FP32 rate");
-    check(near(ma.dram, kFits[0].dram * a100.mem_rate() / f0.mem_rate()) && ma.dram > 1.6 * kFits[0].dram,
-          "A100: the memory by its peak");
-    check(near(ma.rows, kFits[0].rows * 108 * 1410e3 / ((double) f0.sms * f0.clock_khz)), "A100: the L2's rate");
-    check(ma.l2 == 40.0 * 1048576 && ma.floor == kFits[0].floor, "A100: its own L2, the fit's launch");
-    check(near(ma.ob, kFits[0].ob * (double) f0.clock_khz / 1410e3), "A100: a block's fixed part by its clock");
+    const auto mean = [](double a, double b) { return std::sqrt(a * b); };
+    check(lineage_of(70) < 0 && mv.lineage < 0, "V100: neither lineage");
+    check(near(mv.r_tc, mean(kFits[0].r_tc * 512 * 1530e3 / ((double) f0.mma * f0.clock_khz),
+                             ti.r_tc * 512 * 1530e3 / ((double) f1.mma * f1.clock_khz))),
+          "V100: the tensor rate, both fits' mean by its multiply-adds a clock and its clock");
+    check(near(mv.r_f32, mean(kFits[0].r_f32 * 64 * 1530e3 / ((double) f0.ffma * f0.clock_khz),
+                              ti.r_f32 * 64 * 1530e3 / ((double) f1.ffma * f1.clock_khz))),
+          "V100: the FP32 rate at 64 a clock");
+    check(
+        near(mv.dram, mean(kFits[0].dram * v100.mem_rate() / f0.mem_rate(), ti.dram * v100.mem_rate() / f1.mem_rate())),
+        "V100: the memory by its peak");
+    check(mv.l2 == 6.0 * 1048576, "V100: its own L2");
 
     // an H100: neither lineage, the geometric mean of both fits scaled to it
     const Device h100 = card("H100", 90, 132, 50, 1980, 2619, 5120, 1024, 128);
@@ -127,7 +155,9 @@ int main() {
     // the planner's rules on every card
     const Device cards[] = {fitted(0),
                             fitted(1),
-                            a100,
+                            r5060,
+                            r5090,
+                            v100,
                             h100,
                             card("RTX 4090", 89, 128, 72, 2520, 10501, 384, 256, 128),
                             card("RTX 4060", 89, 24, 24, 2460, 8501, 128, 256, 128),
