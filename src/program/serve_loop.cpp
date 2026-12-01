@@ -363,7 +363,7 @@ void ServeLoop::lead_tick(double all) {
 ServeLoop::TierCounters ServeLoop::tier_counters() {
     TierCounters c{tier.swaps, tier.fills, tier.dropped, drive.d.tier_skipped, {}};
     for (int t = 0; t < n_tiers; ++t) {
-        const lamina::core::SecondGpu& gp = tiers[(size_t) t].gpu;
+        const lamina::core::TierGpu& gp = tiers[(size_t) t].gpu;
         const lamina::core::AdaptiveTier& ad = tiers[(size_t) t].adapt;
         const Drive::TierPower& pw = drive.power[t];
         c.gpu[t] = {gp.entries_done, gp.experts,         gp.layers,        ad.swaps,  ad.fills,

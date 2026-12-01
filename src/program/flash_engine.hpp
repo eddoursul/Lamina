@@ -19,9 +19,9 @@
 #include "lamina/core/native_dense.hpp"
 #include "lamina/core/native_head.hpp"
 #include "lamina/core/pack_image.hpp"
-#include "lamina/core/second_gpu.hpp"
 #include "lamina/core/session.hpp"
 #include "lamina/core/split_head.hpp"
+#include "lamina/core/tier_gpu.hpp"
 #include "lamina/core/verify.hpp"
 #include "lamina/core/weights.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
@@ -71,7 +71,7 @@ public:
     };
     /// A GPU tier: its cache, its residency and its adaptive tier
     struct TierSlot {
-        lamina::core::SecondGpu gpu;
+        lamina::core::TierGpu gpu;
         std::vector<int32_t> res;   // its residency (n_layers x n_expert, slot or kNotResident)
         lamina::core::AdaptiveTier adapt;
         /// A fresh slot for the next GPU: the adaptive tier made again before the cache it points to
@@ -152,7 +152,7 @@ public:
     std::array<std::vector<std::pair<int32_t, int32_t>>, lamina::core::kMaxGpuTiers> work_pins;
     lamina::core::GpuClocks clocks;   // --second-gpu-clocks: the tiers' clocks held while the engine generates
     int n_tiers = 0;
-    lamina::core::SecondGpu& gpu2 = tiers[0].gpu;
+    lamina::core::TierGpu& gpu2 = tiers[0].gpu;
     std::vector<int32_t>& host_res2 = tiers[0].res;
     lamina::core::AdaptiveTier& tier2 = tiers[0].adapt;
     int prompt_helpers{};

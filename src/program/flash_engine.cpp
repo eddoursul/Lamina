@@ -26,9 +26,9 @@
 #include "lamina/core/pack_image.hpp"
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/core/prompt_marks.hpp"
-#include "lamina/core/second_gpu.hpp"
 #include "lamina/core/session.hpp"
 #include "lamina/core/split_head.hpp"
+#include "lamina/core/tier_gpu.hpp"
 #include "lamina/core/verify.hpp"
 #include "lamina/core/weights.hpp"
 #include "lamina/kernels/cpu/expert.hpp"
@@ -1395,7 +1395,7 @@ int FlashEngine::make_tiers() {
             const int t = n_tiers;       // its place among the tiers that work
             const bool first = t == 0;   // the prompt path's own buffers are the first's
             TierSlot& ts = tiers[(size_t) t];
-            lamina::core::SecondGpu& gp = ts.gpu;
+            lamina::core::TierGpu& gp = ts.gpu;
             cudaDeviceProp prop{};
             cudaGetDeviceProperties(&prop, dev);
             const Options::TierSet& set = rv.tier_set[ti];

@@ -1,7 +1,7 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "lamina/core/expert_source.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
-#include "lamina/core/second_gpu.hpp"
+#include "lamina/core/tier_gpu.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"

@@ -33,7 +33,7 @@
 
 namespace lamina::core {
 
-class SecondGpu;
+class TierGpu;
 
 /// GPUs that hold experts beside the main GPU's cache (--second-gpu A[,B,C]): up to three, each computing the experts
 /// it holds of a verify window's layer beside the CPU pool.
@@ -182,7 +182,7 @@ struct ExpertDispatch {
     /// computed on the first tier that holds it (`res`, n_layers x n_expert, slot or -1) or has prefetched it, beside
     /// the CPU pool.
     struct GpuTier {
-        SecondGpu* gpu = nullptr;
+        TierGpu* gpu = nullptr;
         const int32_t* res = nullptr;
         uint64_t prefetch_bytes = 0;   ///< per layer, its likeliest experts no GPU holds, copied there ahead
         int64_t entries = 0;           ///< routed entries it served

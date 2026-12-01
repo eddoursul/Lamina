@@ -2,7 +2,7 @@
 // tiers' copies paced around the windows, and a tier's sleep under its threshold.
 #include "drive.hpp"
 
-#include "lamina/core/second_gpu.hpp"
+#include "lamina/core/tier_gpu.hpp"
 
 #include <algorithm>
 #include <chrono>

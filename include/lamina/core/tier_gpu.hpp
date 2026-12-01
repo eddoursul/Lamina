@@ -1,4 +1,4 @@
-// include/lamina/core/second_gpu.hpp - a GPU as another expert tier (--second-gpu's GPUs, one object each).
+// include/lamina/core/tier_gpu.hpp - a GPU as another expert tier (--second-gpu's GPUs, one object each).
 //
 // It holds experts no GPU before it holds (the profile's next ranks, then the conversation's, through its own
 // AdaptiveTier) and computes them for each layer of a verify window while the CPU pool computes the misses.
@@ -27,12 +27,12 @@
 
 namespace lamina::core {
 
-class SecondGpu {
+class TierGpu {
 public:
-    SecondGpu() = default;
-    ~SecondGpu();
-    SecondGpu(const SecondGpu&) = delete;
-    SecondGpu& operator=(const SecondGpu&) = delete;
+    TierGpu() = default;
+    ~TierGpu();
+    TierGpu(const TierGpu&) = delete;
+    TierGpu& operator=(const TierGpu&) = delete;
 
     /// Buffers for windows of up to `max_t` tokens with `k` routed experts each, on `device`; the caller then opens
     /// and fills `cache()` with that device current.  `main_device` is made current again after every call.

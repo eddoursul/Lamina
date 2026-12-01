@@ -1,5 +1,5 @@
-// src/core/second_gpu.cpp - see include/lamina/core/second_gpu.hpp.
-#include "lamina/core/second_gpu.hpp"
+// src/core/tier_gpu.cpp - see include/lamina/core/tier_gpu.hpp.
+#include "lamina/core/tier_gpu.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/cuda_host.hpp"
@@ -36,7 +36,7 @@ int bucket(int groups) {
 
 }   // namespace
 
-SecondGpu::~SecondGpu() {
+TierGpu::~TierGpu() {
     if (dev_ < 0) return;
     DeviceScope scope(dev_, main_);
     if (s_) cudaStreamSynchronize(s_);
@@ -55,8 +55,8 @@ SecondGpu::~SecondGpu() {
     if (pre_s_) cudaStreamDestroy(pre_s_);
 }
 
-bool SecondGpu::init(int device, int main_device, int64_t n_embd, int64_t n_ff, int max_t, int64_t k,
-                     const lamina::kernels::cpu::ExpertLayout& lay, std::string& err) {
+bool TierGpu::init(int device, int main_device, int64_t n_embd, int64_t n_ff, int max_t, int64_t k,
+                   const lamina::kernels::cpu::ExpertLayout& lay, std::string& err) {
     lay_ = &lay;
     dev_ = device;
     main_ = main_device;
@@ -109,7 +109,7 @@ bool SecondGpu::init(int device, int main_device, int64_t n_embd, int64_t n_ff, 
     return true;
 }
 
-bool SecondGpu::init_prefetch(int slots, uint64_t blob_bytes, std::string& err) {
+bool TierGpu::init_prefetch(int slots, uint64_t blob_bytes, std::string& err) {
     slots = std::min(slots, kPrefetchMax);
     if (slots <= 0) return true;
     DeviceScope scope(dev_, main_);
@@ -124,8 +124,8 @@ bool SecondGpu::init_prefetch(int slots, uint64_t blob_bytes, std::string& err) 
     return true;
 }
 
-bool SecondGpu::prefetch(int64_t layer, const int32_t* ids, const uint8_t* const* src, int n, uint64_t bytes,
-                         std::string& err) {
+bool TierGpu::prefetch(int64_t layer, const int32_t* ids, const uint8_t* const* src, int n, uint64_t bytes,
+                       std::string& err) {
     if (n <= 0) return true;
     if (n > pre_max_ || bytes > pre_cap_) {
         err = "second GPU: a prefetch does not fit its slots";
@@ -152,8 +152,8 @@ bool SecondGpu::prefetch(int64_t layer, const int32_t* ids, const uint8_t* const
     return true;
 }
 
-bool SecondGpu::graph_for(const lamina::kernels::cpu::NativeFmt& f, int groups, int part, bool prep,
-                          cudaGraphExec_t& exec, std::string& err) {
+bool TierGpu::graph_for(const lamina::kernels::cpu::NativeFmt& f, int groups, int part, bool prep,
+                        cudaGraphExec_t& exec, std::string& err) {
     const int gu_type = f.gu_type, d_type = f.d_type, gu_act = f.gpu_gu_act(), d_act = f.gpu_d_act();
     for (const auto& gr : graphs_)
         if (gr.gu == gu_type && gr.d == d_type && gr.gu_act == gu_act && gr.d_act == d_act && gr.groups == groups &&
@@ -214,9 +214,9 @@ bool SecondGpu::graph_for(const lamina::kernels::cpu::NativeFmt& f, int groups, 
     return true;
 }
 
-bool SecondGpu::submit(int64_t layer, const uint8_t* x, int64_t x_stride, int n_tok, int64_t k, const int32_t* slots,
-                       const int32_t* starts, const int32_t* entries, int n_groups, float* out, uint32_t* flag,
-                       uint32_t ring, std::string& err) {
+bool TierGpu::submit(int64_t layer, const uint8_t* x, int64_t x_stride, int n_tok, int64_t k, const int32_t* slots,
+                     const int32_t* starts, const int32_t* entries, int n_groups, float* out, uint32_t* flag,
+                     uint32_t ring, std::string& err) {
     const int n = starts[n_groups];
     if (n_groups <= 0 || n > cap_ || n_tok > max_t_) {
         err = "second GPU: a layer's share is out of range";
@@ -278,7 +278,7 @@ bool SecondGpu::submit(int64_t layer, const uint8_t* x, int64_t x_stride, int n_
     return true;
 }
 
-bool SecondGpu::healthy(std::string& err) const {
+bool TierGpu::healthy(std::string& err) const {
     const cudaError_t q = cudaEventQuery(ev_);
     if (q == cudaSuccess || q == cudaErrorNotReady) return true;
     err = std::string("second GPU: ") + cudaGetErrorString(q);

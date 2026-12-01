@@ -357,7 +357,7 @@ int GenerateMode::decode() {
                     (long long) tier.dropped, (double) tier.sent_bytes / 1e6 / (double) rounds);
     for (int t = 0; rounds > 0 && t < n_tiers; ++t) {   // the layers left to the CPU and
                                                         // the predictions: all tiers'
-        const lamina::core::SecondGpu& gp = tiers[(size_t) t].gpu;
+        const lamina::core::TierGpu& gp = tiers[(size_t) t].gpu;
         const lamina::core::AdaptiveTier& ad = tiers[(size_t) t].adapt;
         serve_print("%-24s %.2f routed entries and %.2f experts per round in %.2f layers (%.2f left to the CPU), "
                     "its rows after the CPU's in %.2f layers, %.3f ms/round; %lld experts swapped in and %lld into "
