@@ -1,6 +1,6 @@
 """No raw NUL byte in a source file.  A shell heredoc that loses the backslash of '\\0' leaves a literal 0x00 inside a
 character constant: gcc only warns ("null character(s) preserved in literal"), MSVC stops with an error (0.1.43.1's
-generate.cpp; expert_source.cpp and pinned.cu after it).  No binary, no GPU.
+generate.cpp; expert_source.cpp after it).  No binary, no GPU.
 
     python -m unittest tools.test_source_nul_bytes
 """

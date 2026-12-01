@@ -5,7 +5,6 @@
 #include "lamina/kernels/cpu/expert_layout.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
-#include "lamina/core/pinned.hpp"
 #include "lamina/kernels/elementwise.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/quantize_act.hpp"
@@ -469,6 +468,14 @@ bool locate_experts_gguf(const std::vector<std::string>& shards, const lamina::k
         return false;
     }
 }
+
+/// What the expert arena's load read, and how fast.
+struct LoadStats {
+    double seconds = 0.0;
+    uint64_t bytes = 0;
+    uint64_t layers = 0;
+    double gib_per_second() const { return seconds > 0 ? (double) bytes / (1024.0 * 1024 * 1024) / seconds : 0.0; }
+};
 
 // `idx` (empty, or per (layer, expert)): an expert's place among its layer's blobs, -1 for one left out (only in VRAM,
 // `skipped` bytes in all).  `ready` (or null): asked before each piece of a layer, until its place in `layer_base`

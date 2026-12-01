@@ -215,7 +215,7 @@ target_compile_definitions(lamina-dequant PRIVATE LAMINA_DEQUANT_SELFTEST)
 # Only built when CUDA is on, so the targets above keep working on a machine with no toolkit.  The arch guard
 # above has already refused anything older than sm_80 by the time this runs.
 if(LAMINA_ENABLE_CUDA)
-  add_library(lamina_core STATIC src/core/pinned.cu src/platform/memory.cpp src/core/weights.cpp src/core/layout.cpp
+  add_library(lamina_core STATIC src/platform/memory.cpp src/core/weights.cpp src/core/layout.cpp
                                  src/platform/console_quit.cpp src/platform/slice_read.cpp src/platform/spill.cpp
                                  src/core/disk_tier.cpp src/core/cuda_fault.cpp src/core/gguf_loader.cpp
                                  src/core/graph_dump.cpp)
