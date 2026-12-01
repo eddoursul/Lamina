@@ -136,19 +136,27 @@ model card's settings for the request's thinking state (Flash-Next thinking: tem
 not thinking: 0.7, 0.8, 20, presence_penalty 1.5). The presets sample at temperature 0.7, top_p 0.95, top_k 20, min_p
 0, presence_penalty 0; Hy4-flash's at 0.9, 1.0, 64 and Inkling 2's at 1.0, 1.0, 64.
 
+A setting takes one range wherever it is set: on the command line, in the config, in the Settings view, in the web app's
+shared Chat settings and in a request, where a value outside it is a 400. The ranges hold the values the engine gives a
+meaning to, as llama.cpp's and the OpenAI API's clients send them: `temperature` any number (0 or below: greedy),
+`top_p` 0-1, `min_p` 0 or more (0, or above 1: off), `presence_penalty` and `frequency_penalty` -2 to 2,
+`repetition_penalty` above 0, `top_k` -1 or more (0 or -1: off; the engine keeps 64 at most), `penalty_last_n` any
+integer (below 0: the whole history), `seed` any integer (0 or below: drawn from the clock), `reasoning_budget_tokens`
+-1 or more (0 or -1: no cap).
+
 | Option | Key | Default | What it does |
 | --- | --- | --- | --- |
 | `--temperature T` (`--temp`) | `sampling.temperature` | | 0: greedy. Sampled, fewer drafts pass than greedy: Flash-Next thinks 9-10% slower and writes code 5-9% slower; Qwen3.6 as fast as greedy, Qwen3.8-27B thinks 7% slower and edits as fast. |
 | `--top-p P` | `sampling.top_p` | | |
-| `--top-k K` | `sampling.top_k` | | 1-64. |
+| `--top-k K` | `sampling.top_k` | | 0 or -1: off; 64 at most. |
 | `--min-p P` | `sampling.min_p` | | |
 | `--presence-penalty X` | `sampling.presence_penalty` | | |
 | `--frequency-penalty X` | `sampling.frequency_penalty` | | |
 | `--repetition-penalty X` (`--repeat-penalty`) | `sampling.repetition_penalty` | 1: off | |
 | `--penalty-last-n N` (`--repeat-last-n`) | `sampling.penalty_last_n` | 64 | The tokens the penalties look back over: 0 turns them off, -1 takes the whole history (4096 tokens at most), as llama.cpp's server does. |
-| `--seed N` | `sampling.seed` | | |
+| `--seed N` | `sampling.seed` | | 0 or less: drawn from the clock. |
 | `--reasoning-effort LEVEL` | `reasoning_effort` | the model's own: `high` | `none`, `low`, `medium` or `high`. |
-| `--reasoning-budget-tokens N` (`--reasoning-budget`) | `reasoning_budget_tokens` | 0: no cap | The thinking at most: the server then ends it with a short wrap-up, and the model answers from there. |
+| `--reasoning-budget-tokens N` (`--reasoning-budget`) | `reasoning_budget_tokens` | 0 (or -1): no cap | The thinking at most: the server then ends it with a short wrap-up, and the model answers from there. |
 | `--answer-room` | `answer_room` | on | With thinking on, no budget and a `max_tokens` of 1,024 or more, the thinking is wrapped up when a quarter of `max_tokens` (at least 512 tokens) is left, so that the answer has room; without `max_tokens`, at three quarters of the context. |
 | `--fit-max-tokens` | `fit_max_tokens` | on | A `max_tokens` past the context is shortened to the room left; off: a 400, as llama.cpp answers. |
 | `--anthropic-thinking model\|on_request` | `anthropic_thinking` | `model` | An Anthropic request that asks for no thinking: `model` thinks as the model's template does, `on_request` gets none (Claude Code's short helper calls want it). |

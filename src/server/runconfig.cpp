@@ -38,13 +38,13 @@ const std::vector<Editable> kEditable = {
      "Default temperature for requests that send none (0 = greedy; without it the model card's: Qwen 1.0 thinking "
      "and 0.7 not, Inkling 2 1.0; Hy4-flash has none, greedy)"},
     {"sampling.top_p", "sampling", "", {}, "Default top_p for requests that send none"},
-    {"sampling.top_k", "sampling", "", {}, "Default top_k for requests that send none (1-64)"},
+    {"sampling.top_k", "sampling", "", {}, "Default top_k for requests that send none (0 or -1: off; 64 at most)"},
     {"sampling.min_p", "sampling", "", {}, "Default min_p for requests that send none"},
     {"reasoning_budget_tokens",
-     "int>=0",
+     "rule",
      "",
      {},
-     "Cap the thinking of every request at this many tokens (0 or empty: no cap)"},
+     "Cap the thinking of every request at this many tokens (0, -1 or empty: no cap)"},
     {"fit_max_tokens",
      "bool",
      "",
@@ -62,14 +62,10 @@ const std::vector<Editable> kEditable = {
      "Where a non-default reasoning effort goes: start (the default) or end (keeps the cache when it changes)",
      false},
     {"aliases", "names", "", {}, "Other model names the server lists and answers to (comma-separated)"},
-    {"idle_unload_s",
-     "num>=0",
-     "",
-     {},
-     "Unload the model after this many seconds without requests (0 or empty: never)"},
+    {"idle_unload_s", "rule", "", {}, "Unload the model after this many seconds without requests (0 or empty: never)"},
     {"lazy_load", "bool", "", {}, "Start without loading the model; the first request loads it (text only)", false},
     {"engine_silence_s",
-     "num>=0",
+     "rule",
      "",
      {},
      "End a request when the engine says nothing for this long (default 300 s, 0 = wait)"},
@@ -444,7 +440,7 @@ json whole_value(double d) {
 }
 
 /// _number: v when it is a number in range (an int for `whole`), else what is expected
-json number(const std::string& key, const json& v, bool whole = false, double lo = 0.0,
+json number(const std::string& name, const json& v, bool whole = false, std::optional<double> lo = 0.0,
             std::optional<double> hi = std::nullopt, bool lo_open = false) {
     bool bad = !v.is_number();                    // a bool too
     if (!bad && whole && v.is_number_float()) {   // int(v) first
@@ -455,13 +451,20 @@ json number(const std::string& key, const json& v, bool whole = false, double lo
     }
     if (!bad) {
         const double d = v.get<double>();   // exact against these bounds (0, 1, 64)
-        bad = (lo_open ? d <= lo : d < lo) || (hi && d > *hi);
+        bad = (lo && (lo_open ? d <= *lo : d < *lo)) || (hi && d > *hi);
     }
     if (bad) {
-        char rng[80];
-        if (hi) std::snprintf(rng, sizeof rng, "%s %g and at most %g", lo_open ? "more than" : "at least", lo, *hi);
-        else std::snprintf(rng, sizeof rng, "%s %g", lo_open ? "more than" : "at least", lo);
-        throw RequestError(key + ": expected a " + (whole ? "whole " : "") + "number, " + rng + ", not " +
+        std::string rng;
+        char b[40];
+        if (lo) {
+            std::snprintf(b, sizeof b, "%s %g", lo_open ? "more than" : "at least", *lo);
+            rng = std::string(", ") + b;
+        }
+        if (hi) {
+            std::snprintf(b, sizeof b, "at most %g", *hi);
+            rng += (rng.empty() ? ", " : " and ") + std::string(b);
+        }
+        throw RequestError(name + ": expected a " + (whole ? "whole " : "") + "number" + rng + ", not " +
                            py_repr_value(v));
     }
     return whole && v.is_number_float() ? whole_value(v.get<double>()) : v;
@@ -544,7 +547,7 @@ json view(const json& live, const json& started, const std::vector<std::string>&
           const FileSettings* file) {
     json keys = json::array();
     for (const auto& e : kEditable) {
-        const bool numeric = e.kind == "sampling" || e.kind == "arg" || e.kind == "int>=0" || e.kind == "num>=0";
+        const bool numeric = e.kind == "sampling" || e.kind == "rule" || e.kind == "arg";
         const json v = value_of(live, e.key);
         const bool keeps = savable(e, file);
         json k = {{"key", e.key},
@@ -585,25 +588,20 @@ json saved(const json& live, const FileSettings& file, std::vector<std::string>&
     return out;
 }
 
-json check(const std::string& key, const json& v, const json& cfg) {
-    const Editable* e = spec(key);
-    if (e == nullptr)
-        throw RequestError(py_repr_str(key) + " cannot be changed here (only the keys the Settings view lists)");
+json checked(const Editable& e, const json& v, const std::string& name) {
     if (v.is_null()) return nullptr;
-    const std::string_view k = e->kind;
+    const std::string_view k = e.kind;
     if (k == "bool") {
-        if (!v.is_boolean()) throw RequestError(key + ": expected true or false, not " + py_repr_value(v));
-        if (key == "lazy_load" && v.get<bool>() && truthy(jget(cfg, "vision")))
-            throw RequestError("lazy_load: lazy loading is text-only, and this model reads images (\"vision\")");
+        if (!v.is_boolean()) throw RequestError(name + ": expected true or false, not " + py_repr_value(v));
         return v;
     }
     if (k == "enum") {
-        const bool known = v.is_string() && std::find(e->choices.begin(), e->choices.end(),
-                                                      v.get_ref<const std::string&>()) != e->choices.end();
+        const bool known = v.is_string() && std::find(e.choices.begin(), e.choices.end(),
+                                                      v.get_ref<const std::string&>()) != e.choices.end();
         if (!known) {
             std::string choices;
-            for (const auto c : e->choices) choices += (choices.empty() ? "" : ", ") + std::string(c);
-            throw RequestError(key + ": expected one of " + choices + ", not " + py_repr_value(v));
+            for (const auto c : e.choices) choices += (choices.empty() ? "" : ", ") + std::string(c);
+            throw RequestError(name + ": expected one of " + choices + ", not " + py_repr_value(v));
         }
         return v;
     }
@@ -621,14 +619,25 @@ json check(const std::string& key, const json& v, const json& cfg) {
             ok = x.is_string() && !strip(x.get_ref<const std::string&>()).empty() &&
                  utf8_len(x.get_ref<const std::string&>()) <= 128;
         }
-        if (!ok) throw RequestError(key + ": expected a list of model names, not " + py_repr_value(names));
+        if (!ok) throw RequestError(name + ": expected a list of model names, not " + py_repr_value(names));
         return names.empty() ? json(nullptr) : names;
     }
-    if (k == "int>=0" || k == "arg") return number(key, v, true);
-    if (k == "num>=0") return number(key, v);
-    const SamplingRule& rule = *sampling_rule(after_prefix(key, "sampling.").value_or(key));   // a sampling key
-    const json n = number(key, v, rule.integer, rule.lo, rule.hi, rule.lo_open);
-    return rule.integer ? n : as_float(n);
+    if (k == "arg") return number(name, v, true);
+    const bool sampling = k == "sampling";   // a sampling key (a float as Python's float() makes it) or a "rule" one
+    const std::string_view key = sampling ? after_prefix(e.key, "sampling.").value_or(e.key) : e.key;
+    const SettingRule& rule = *(sampling ? sampling_rule(key) : setting_rule(key));
+    const json n = number(name, v, rule.integer, rule.lo, rule.hi, rule.lo_open);
+    return sampling && !rule.integer ? as_float(n) : n;
+}
+
+json check(const std::string& key, const json& v, const json& cfg) {
+    const Editable* e = spec(key);
+    if (e == nullptr)
+        throw RequestError(py_repr_str(key) + " cannot be changed here (only the keys the Settings view lists)");
+    json out = checked(*e, v, key);
+    if (key == "lazy_load" && out == true && truthy(jget(cfg, "vision")))
+        throw RequestError("lazy_load: lazy loading is text-only, and this model reads images (\"vision\")");
+    return out;
 }
 
 std::pair<json, std::vector<std::string>> apply(const json& cfg, const json& changes) {

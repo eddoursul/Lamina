@@ -65,7 +65,7 @@ def keys_read() -> set[str]:
         text = body((SERVER / name).read_text(encoding="utf-8"), func)
         found |= {f"{section}.{k}" for k in re.findall(r'key == "([a-z_]+)"', text)}
     params = (SERVER / "params.cpp").read_text(encoding="utf-8")
-    rules = params[params.index("const std::vector<SamplingRule> kSamplingRules"):]
+    rules = params[params.index("const std::vector<SettingRule> kSamplingRules"):]
     found |= {f"sampling.{k}" for k in RULE.findall(rules[:rules.index("\n};\n")])}
     return found
 

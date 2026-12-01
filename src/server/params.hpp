@@ -53,24 +53,29 @@ struct Param {
     std::string_view arg;   ///< the value's name in --help ("N", "FILE")
     std::string_view help;
 };
-/// A sampling setting's rule - its type, its range, the rule in words - by which the config's sampling block, the
-/// shared Chat settings, the Settings view and a request's fields check it (each with its own words around `says`)
-struct SamplingRule {
+/// A setting's one rule - its type, its range, the rule in words - by which every source that sets it checks it: the
+/// command line and the config, the Settings view, the shared Chat settings and a request's fields (each with its own
+/// words around `says`). The range holds the values the engine gives a meaning to (top_k 0 or -1: off, a seed of 0 or
+/// below: random), as llama.cpp's and the OpenAI API's clients send them.
+struct SettingRule {
     std::string key;
     bool integer = false;
-    double lo = 0;
-    std::optional<double> hi;   ///< none: no top
-    bool lo_open = false;       ///< lo itself left out
-    std::string says;           ///< the rule in words: after "<key>: " (the shared settings) or `config_lead`
-    bool shared = false;        ///< one of the shared Chat settings
-    std::string config_lead = "expected ";   ///< the config's words before `says`
+    std::optional<double> lo, hi;   ///< none: no bound
+    bool lo_open = false;           ///< lo itself left out
+    std::string says;               ///< the rule in words: after "<key>: " or the source's "expected "
+    bool shared = false;            ///< one of the shared Chat settings
 };
 /// the sampling settings, in the order a request's fields are checked
-extern const std::vector<SamplingRule> kSamplingRules;
-/// `key`'s rule; nullptr for another key
-const SamplingRule* sampling_rule(std::string_view key);
+extern const std::vector<SettingRule> kSamplingRules;
+/// the other settings with a range that more than one source sets: reasoning_budget_tokens (the shared settings' and a
+/// request's too), idle_unload_s and engine_silence_s (the Settings view's)
+extern const std::vector<SettingRule> kSettingRules;
+/// a sampling key's rule; nullptr for another key
+const SettingRule* sampling_rule(std::string_view key);
+/// `key`'s rule, a sampling key's or one of kSettingRules'; nullptr for another key
+const SettingRule* setting_rule(std::string_view key);
 /// `v` is a number `r` takes: of its type, in its range
-bool sampling_ok(const SamplingRule& r, const json& v);
+bool setting_ok(const SettingRule& r, const json& v);
 
 /// The table, in --help's order; a Param with an empty flag starts a group, its help the group's title.
 extern const std::vector<Param> kParams;

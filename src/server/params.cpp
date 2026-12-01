@@ -20,30 +20,43 @@ using K = ParamKind;
 // The keys and their options.  Named alike: an option is its key with "-" for "_" (a section's key after the section's
 // name: vision.max_tokens is --vision-max-tokens), but for the sampling defaults (llama.cpp's names) and the spellings
 // kept from before (--lazy, --idle-unload, --open, --mcp-config).
-const std::vector<SamplingRule> kSamplingRules = {
-    {"temperature", false, 0.0, std::nullopt, false, "a number >= 0 (0 = greedy)", true},
-    {"top_p", false, 0.0, 1.0, true, "0 < top_p <= 1", true},
-    {"min_p", false, 0.0, 1.0, false, "0 <= min_p <= 1"},
-    {"presence_penalty", false, 0.0, std::nullopt, false, "a number >= 0"},
-    {"frequency_penalty", false, 0.0, std::nullopt, false, "a number >= 0"},
+const std::vector<SettingRule> kSamplingRules = {
+    {"temperature", false, std::nullopt, std::nullopt, false, "a number (0 or below: greedy)", true},
+    {"top_p", false, 0.0, 1.0, false, "0 <= top_p <= 1", true},
+    {"min_p", false, 0.0, std::nullopt, false, "a number >= 0 (0, or above 1: off)"},
+    {"presence_penalty", false, -2.0, 2.0, false, "-2 <= presence_penalty <= 2"},
+    {"frequency_penalty", false, -2.0, 2.0, false, "-2 <= frequency_penalty <= 2"},
     {"repetition_penalty", false, 0.0, std::nullopt, true, "a number > 0 (1 = off)"},
-    {"top_k", true, 1.0, (double) kernels::kTopKMax, false, "an integer 1.." + std::to_string(kernels::kTopKMax), true,
-     "the sampled path takes "},
-    {"penalty_last_n", true, -1.0, std::nullopt, false, "an integer >= -1 (0: off, -1: the whole history)"},
-    {"seed", true, 0.0, std::nullopt, true, "a positive integer", true},
+    {"top_k", true, -1.0, std::nullopt, false,
+     "an integer >= -1 (0 or -1: off; the engine keeps " + std::to_string(kernels::kTopKMax) + " at most)", true},
+    {"penalty_last_n", true, std::nullopt, std::nullopt, false, "an integer (0: off, below 0: the whole history)"},
+    {"seed", true, std::nullopt, std::nullopt, false, "an integer (0 or below: random)", true},
 };
 
-const SamplingRule* sampling_rule(std::string_view key) {
-    for (const SamplingRule& r : kSamplingRules)
+const std::vector<SettingRule> kSettingRules = {
+    {"reasoning_budget_tokens", true, -1.0, std::nullopt, false, "a whole number of tokens (0 or -1: no budget)", true},
+    {"idle_unload_s", false, 0.0, std::nullopt, false, "a number of seconds >= 0 (0 = never)"},
+    {"engine_silence_s", false, 0.0, std::nullopt, false, "a number of seconds >= 0 (0 = no limit)"},
+};
+
+const SettingRule* sampling_rule(std::string_view key) {
+    for (const SettingRule& r : kSamplingRules)
         if (r.key == key) return &r;
     return nullptr;
 }
 
-bool sampling_ok(const SamplingRule& r, const json& v) {
+const SettingRule* setting_rule(std::string_view key) {
+    if (const SettingRule* r = sampling_rule(key)) return r;
+    for (const SettingRule& r : kSettingRules)
+        if (r.key == key) return &r;
+    return nullptr;
+}
+
+bool setting_ok(const SettingRule& r, const json& v) {
     if (!v.is_number()) return false;   // (a bool is none)
     const double d = v.get<double>();
-    if (r.integer && d != std::floor(d)) return false;
-    if (r.lo_open ? !(d > r.lo) : !(d >= r.lo)) return false;
+    if (!std::isfinite(d) || (r.integer && d != std::floor(d))) return false;
+    if (r.lo && (r.lo_open ? !(d > *r.lo) : !(d >= *r.lo))) return false;
     return !r.hi || d <= *r.hi;
 }
 
@@ -162,7 +175,7 @@ const std::vector<Param> kParams = {
     {"", "", "", K::Str, "", "Requests (the defaults of those that leave a setting out)"},
     {"--temperature", "--temp", "sampling.temperature", K::Num, "T", "the temperature (0: greedy)"},
     {"--top-p", "", "sampling.top_p", K::Num, "P", "top_p"},
-    {"--top-k", "", "sampling.top_k", K::Int, "K", "top_k, 1..64"},
+    {"--top-k", "", "sampling.top_k", K::Int, "K", "top_k (0 or -1: off; 64 at most)"},
     {"--min-p", "", "sampling.min_p", K::Num, "P", "min_p"},
     {"--presence-penalty", "", "sampling.presence_penalty", K::Num, "X", "presence_penalty"},
     {"--frequency-penalty", "", "sampling.frequency_penalty", K::Num, "X", "frequency_penalty"},
@@ -170,10 +183,10 @@ const std::vector<Param> kParams = {
      "repetition_penalty (1: off)"},
     {"--penalty-last-n", "--repeat-last-n", "sampling.penalty_last_n", K::Int, "N",
      "the tokens the penalties look back over (default 64; 0: off; -1: the whole history, 4096 at most)"},
-    {"--seed", "", "sampling.seed", K::Int, "N", "the seed"},
+    {"--seed", "", "sampling.seed", K::Int, "N", "the seed (0 or below: random)"},
     {"--reasoning-effort", "", "reasoning_effort", K::Str, "LEVEL", "the thinking level"},
     {"--reasoning-budget-tokens", "--reasoning-budget", "reasoning_budget_tokens", K::Int, "N",
-     "a request's thinking at most (0: no cap)"},
+     "a request's thinking at most (0 or -1: no cap)"},
     {"--answer-room", "", "answer_room", K::Bool, "",
      "a thinking is closed when a quarter of max_tokens is left, for the answer (default on)"},
     {"--fit-max-tokens", "", "fit_max_tokens", K::Bool, "",

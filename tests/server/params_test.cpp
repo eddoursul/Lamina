@@ -263,14 +263,15 @@ int main() {
         CHECK(p != lamina::kParams.end());
         if (p == lamina::kParams.end()) continue;
         using K = lamina::ParamKind;
-        const lamina::SamplingRule* rule = e.kind == "sampling" ? lamina::sampling_rule(e.key.substr(9)) : nullptr;
-        const bool agrees = e.kind == "bool"       ? p->kind == K::Bool
-                            : e.kind == "int>=0"   ? p->kind == K::Int
-                            : e.kind == "num>=0"   ? p->kind == K::Num
-                            : e.kind == "enum"     ? p->kind == K::Str
-                            : e.kind == "names"    ? p->kind == K::List
-                            : e.kind == "sampling" ? rule != nullptr && p->kind == (rule->integer ? K::Int : K::Num)
-                                                   : false;
+        const lamina::SettingRule* rule = e.kind == "sampling" ? lamina::sampling_rule(e.key.substr(9))
+                                          : e.kind == "rule"   ? lamina::setting_rule(e.key)
+                                                               : nullptr;
+        const bool agrees = e.kind == "bool"    ? p->kind == K::Bool
+                            : e.kind == "enum"  ? p->kind == K::Str
+                            : e.kind == "names" ? p->kind == K::List
+                            : e.kind == "sampling" || e.kind == "rule"
+                                ? rule != nullptr && p->kind == (rule->integer ? K::Int : K::Num)
+                                : false;
         if (!agrees) std::fprintf(stderr, "FAIL the Settings view's %s and its option\n", std::string(e.key).c_str());
         CHECK(agrees);
         if (e.key == "engine_silence_s")

@@ -112,10 +112,11 @@ A request's `temperature`, `top_p`, `top_k`, `min_p`, `seed`, stop strings (`sto
 penalties (`presence_penalty`, `frequency_penalty`, `repetition_penalty` with `penalty_last_n`; llama.cpp's
 `repeat_penalty` and `repeat_last_n` too) are honored. What a request leaves out comes from the config's `sampling`
 block, else from the model card's settings for the request's thinking state (both:
-[PARAMETERS.md](PARAMETERS.md#request-defaults)). `"temperature": 0` decodes greedy; `top_k` keeps at most 64
-candidates. The sampler runs on the GPU in llama.cpp's order: the penalties (over the text before the token, a
-picture's cells left out), top_k, top_p, min_p, then the temperature. A request without a `seed` (or with one of 0 or
-less) takes its draws' seed from the clock, so the same request sent again draws another text.
+[PARAMETERS.md](PARAMETERS.md#request-defaults), with each setting's range: a value outside it is a 400).
+`"temperature": 0` decodes greedy; `top_k` keeps at most 64 candidates (0 or -1: off, as llama.cpp's and vLLM's). The
+sampler runs on the GPU in llama.cpp's order: the penalties (over the text before the token, a picture's cells left
+out), top_k, top_p, min_p, then the temperature. A request without a `seed` (or with one of 0 or less) takes its draws'
+seed from the clock, so the same request sent again draws another text.
 
 Every token, drafted or not, is the model's own pick: with sampling, a draft is kept only when it equals the token the
 model sampled for its position, so the drafts change the speed, never the distribution. The expert caches adapt to the

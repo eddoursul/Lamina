@@ -12,6 +12,7 @@
 #include "lamina/program/gpu_cards.hpp"
 #include "lamina/program/options.hpp"
 #include "log.hpp"
+#include "params.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -711,10 +712,7 @@ std::vector<int> engine_gpus(const json& cfg, const std::vector<GpuInfo>& gpus, 
 }
 
 std::optional<std::vector<std::string>> effort_end_args(const json& cfg, const Tokenizer& tok) {
-    const json& pos = cfg.contains("effort_position") ? cfg["effort_position"] : json("start");
-    if (pos != "start" && pos != "end")
-        throw ConfigError("\"effort_position\" must be \"start\" (the default) or \"end\", not " + py_repr_value(pos));
-    if (pos == "start") return std::nullopt;
+    if (jget(cfg, "effort_position") != "end") return std::nullopt;
     const std::vector<int32_t> role = tok.encode("system", true);
     if (role.size() != 1) {
         log_line("effort_position \"end\" needs the role \"system\" to be one token: the reasoning effort stays at the "
@@ -729,11 +727,16 @@ std::optional<std::vector<std::string>> effort_end_args(const json& cfg, const T
 
 double engine_silence_s(const json& cfg) {
     const json& v = jget(cfg, "engine_silence_s");
-    if (v.is_null()) return kEngineSilenceDefaultS;
-    if (v.is_boolean() || !v.is_number() || v.get<double>() < 0)
-        throw ConfigError("\"engine_silence_s\" must be a number of seconds >= 0 (0 = no limit), not " +
-                          py_repr_value(v));
-    return v.get<double>();
+    return v.is_number() ? v.get<double>() : kEngineSilenceDefaultS;
+}
+
+std::optional<int64_t> parallel_of(const json& cfg) {
+    const json& n = jget(cfg, "parallel");
+    if (n.is_null() || n == false) return std::nullopt;
+    if (!n.is_number_integer() || n.get<int64_t>() < 1 || n.get<int64_t>() > kParallelFlagMax)
+        throw ConfigError("parallel (--parallel) must be a whole number of requests in 1.." +
+                          std::to_string(kParallelFlagMax) + ", not " + py_repr_value(n));
+    return n.get<int64_t>();
 }
 
 std::vector<std::string> engine_args(const json& cfg) {
@@ -760,18 +763,12 @@ std::vector<std::string> engine_args(const json& cfg) {
     // refused every picture)
     if (jget(cfg, "vision").is_object() && !EngineArgs(args).has("--vision")) args.push_back("--vision");
     // #465 (opt-in): "parallel": N - up to N requests decode together in the engine's batch slots
-    const json& n = jget(cfg, "parallel");
-    if (const EngineArgs ea(args); !ea.has("--batch") && !ea.has("--slots") && !n.is_null() && n != false) {
-        if (n.is_boolean() || !n.is_number_integer()) {
-            log_line("\"parallel\" must be a whole number of requests (2.." + std::to_string(kParallelMax) + "), not " +
-                     py_repr_value(n) + ": ignored");
-        } else if (n.get<int64_t>() > 1) {
-            if (n.get<int64_t>() > kParallelMax && !ea.has("--batch-mtp"))
-                log_line("\"parallel\": " + std::to_string(n.get<int64_t>()) + " - the engine runs at most " +
-                         std::to_string(kParallelMax) + " requests together; it will use " +
-                         std::to_string(kParallelMax));
-            args.insert(args.end(), {"--batch", std::to_string(n.get<int64_t>())});
-        }
+    const std::optional<int64_t> n = parallel_of(cfg);
+    if (const EngineArgs ea(args); n && *n > 1 && !ea.has("--batch") && !ea.has("--slots")) {
+        if (*n > kParallelMax && !ea.has("--batch-mtp"))
+            log_line("\"parallel\": " + std::to_string(*n) + " - the engine runs at most " +
+                     std::to_string(kParallelMax) + " requests together; it will use " + std::to_string(kParallelMax));
+        args.insert(args.end(), {"--batch", std::to_string(*n)});
     }
     // #477 (opt-in): "expert_profile_save": the engine saves what its adaptive tier learned there, and the next start
     // begins from it when it is a profile of the same model

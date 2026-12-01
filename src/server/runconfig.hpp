@@ -35,7 +35,7 @@ struct ConfigFileError : std::runtime_error {
 /// a key the Settings view lists
 struct Editable {
     std::string_view key;
-    std::string_view kind;   ///< "bool", "int>=0", "num>=0", "enum", "names", "sampling" (kSamplingRules) or "arg"
+    std::string_view kind;   ///< "bool", "enum", "names", "sampling" (kSamplingRules), "rule" (kSettingRules) or "arg"
     std::string_view rule;   ///< "arg": its flag
     std::vector<std::string_view> choices;   ///< "enum"
     std::string_view help;
@@ -75,7 +75,11 @@ json view(const json& live, const json& started, const std::vector<std::string>&
 /// keys that changed in `changed`, the keys it cannot keep in `skipped`
 json saved(const json& live, const FileSettings& file, std::vector<std::string>& changed,
            std::vector<std::string>& skipped);
-/// the value to store for `key`, or a RequestError naming what is expected; null removes the key (its default)
+/// `v` as `e` takes it - its type, its range or its choices, the rule every source of it checks (a config's and the
+/// command line's at the start too) - or a RequestError that calls it `name`; null passes (the default)
+json checked(const Editable& e, const json& v, const std::string& name);
+/// the value to store for `key` (checked, and lazy_load refused for a model that reads images), or a RequestError
+/// naming what is expected; null removes the key (its default)
 json check(const std::string& key, const json& v, const json& cfg);
 /// the config with `changes` ({key: value or null}) made, and the keys that changed. Every value is checked first,
 /// so a request with one bad value changes nothing. Call it as runconfig::apply: unqualified, with json arguments,

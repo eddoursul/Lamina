@@ -583,14 +583,25 @@ class HugeLimits(unittest.TestCase):
 
 
 @unittest.skipUnless(os.environ.get("LAMINA_TEST_GGUF"), "LAMINA_TEST_GGUF names no model file")
-class RepetitionPenalty(unittest.TestCase):
-    """repetition_penalty divides the repeated tokens' logits: 0 or less is a 400 (llama.cpp's name too)."""
+class RequestRanges(unittest.TestCase):
+    """A request's sampling fields and thinking budget by each setting's one range (params.cpp's rules, a config's and
+    the Settings view's too): the values the engine gives a meaning to are taken (top_k 0 or -1 and wider lists, a
+    seed of 0 or below, penalties down to -2, a negative temperature, a budget of -1), the rest is a 400.
+    repetition_penalty divides the repeated tokens' logits: 0 or less is a 400 (llama.cpp's name too)."""
 
     def test_range(self):
         port, proc, log = mock_server(self, "--script", "</think>\n\nFine.")
         wait_ready(port, proc, "lamina", log)
         for key, value, status in (("repetition_penalty", 0, 400), ("repeat_penalty", -1, 400),
-                                   ("repetition_penalty", "0", 400), ("repetition_penalty", 1.1, 200)):
+                                   ("repetition_penalty", "0", 400), ("repetition_penalty", 1.1, 200),
+                                   ("top_k", 0, 200), ("top_k", -1, 200), ("top_k", 100, 200), ("top_k", -2, 400),
+                                   ("seed", -1, 200), ("seed", 0, 200), ("presence_penalty", -2, 200),
+                                   ("frequency_penalty", "-1.5", 200), ("presence_penalty", 2.5, 400),
+                                   ("frequency_penalty", -2.1, 400), ("top_p", 0, 200), ("top_p", 1.5, 400),
+                                   ("min_p", 2, 200), ("min_p", -0.1, 400), ("temperature", -1, 200),
+                                   ("penalty_last_n", -5, 200), ("repeat_last_n", 64, 200),
+                                   ("reasoning_budget_tokens", -1, 200), ("reasoning_budget_tokens", -2, 400),
+                                   ("reasoning_budget_tokens", 1.5, 400)):
             with self.subTest(key=key, value=value):
                 got, ctype, raw = call(port, "POST", "/v1/chat/completions", chat(**{key: value}), {})
                 self.assertEqual(got, status, raw)

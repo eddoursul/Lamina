@@ -825,15 +825,28 @@ ServerOptions server_options(json& cfg, const CommandLine& cl) {
                     std::to_string(kQueueTimeoutMaxS));
     if (!queue_timeout.is_null() && max_queue.is_null())
         usage_error("queue_timeout (--queue-timeout) needs max_queue (--max-queue) to bound pending calls");
-    if (cl.settings.contains("parallel")) {   // the command line's (a config's is taken as it always was: engine_args)
-        const int64_t n = cl.settings["parallel"].get<int64_t>();
-        if (n < 1 || n > kParallelFlagMax)
-            usage_error("--parallel must be in 1.." + std::to_string(kParallelFlagMax) +
-                        "; the engine may reduce it to the supported count");
+    try {
+        parallel_of(cfg);   // the command line's or the config's
+    } catch (const ConfigError& e) {
+        usage_error(e.what());
+    }
+    if (cl.settings.contains("parallel")) {   // the command line's, over a config's own --batch or --slots
         const json& args = jget(cfg, "args");
         if (args.is_array() &&
             std::any_of(args.begin(), args.end(), [](const json& x) { return x == "--batch" || x == "--slots"; }))
             usage_error("--parallel conflicts with an explicit --batch/--slots in the saved engine args");
+    }
+    // the Settings view's keys by the rules a change there is checked by (the sampling block's are its reader's,
+    // sampling_defaults_from_config; an engine option the engine's)
+    for (const runconfig::Editable& e : runconfig::kEditable) {
+        if (e.kind == "sampling" || e.kind == "arg") continue;
+        const auto p = std::find_if(kParams.begin(), kParams.end(), [&](const Param& x) { return x.key == e.key; });
+        const std::string key(e.key);
+        try {
+            runconfig::checked(e, jget(cfg, key), p != kParams.end() ? key + " (" + std::string(p->flag) + ")" : key);
+        } catch (const RequestError& x) {
+            usage_error(x.what());
+        }
     }
     so.host = jstr(cfg, "host").empty() ? kDefaultHost : jstr(cfg, "host");
     if (cfg.contains("port")) {
@@ -946,7 +959,7 @@ Started start_engine(json& cfg, const json& file_cfg, const ServerOptions& so, c
     }
     say(lazy ? "model unloaded; the first request loads it ..."
              : "loading the model (the first start takes a minute or two) ...");
-    const double silence = engine_silence_s(cfg);   // #481: checked before the (minutes-long) start
+    const double silence = engine_silence_s(cfg);   // #481: checked by server_options
     st.effort_end = effort_end_args(cfg, tok);      // #458
     if (st.effort_end) args.insert(args.end(), st.effort_end->begin(), st.effort_end->end());
     if (!so.cfg_cwd.empty()) {
@@ -1068,13 +1081,7 @@ void configure_service(Service& svc, const json& cfg, const ServerOptions& so, c
     }
     svc.opt.before_load_ignore_failure = jget(cfg, "before_load_ignore_failure") == true;
     svc.opt.before_load_strict = jget(cfg, "before_load_strict") == true;
-    const std::string mode =
-        jget(cfg, "anthropic_thinking").is_string() && !cfg["anthropic_thinking"].get<std::string>().empty()
-            ? cfg["anthropic_thinking"].get<std::string>()
-            : "model";   // #278
-    if (mode != "model" && mode != "on_request")
-        throw ConfigError("anthropic_thinking must be \"model\" or \"on_request\", not " + py_repr_value(json(mode)));
-    svc.anthropic_think_unasked = mode == "model";
+    svc.anthropic_think_unasked = jget(cfg, "anthropic_thinking") != "on_request";   // #278: "model" by default
     const json recovery = cfg.contains("tool_call_recovery") ? cfg["tool_call_recovery"] : json(false);
     if (!recovery.is_boolean())
         throw ConfigError("\"tool_call_recovery\" must be true or false, not " + py_repr_value(recovery));

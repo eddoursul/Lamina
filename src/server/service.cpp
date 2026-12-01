@@ -132,7 +132,7 @@ void check_request_sampling(json& req) {
         const json& rl = jget(req, "repeat_last_n");
         if (jget(req, "penalty_last_n").is_null() && is_int(rl)) req["penalty_last_n"] = rl;
     }
-    for (const SamplingRule& rule : kSamplingRules) {
+    for (const SettingRule& rule : kSamplingRules) {
         const char* key = rule.key.c_str();
         const bool integer = rule.integer;
         const json value = jget(req, key);
@@ -154,13 +154,13 @@ void check_request_sampling(json& req) {
                     int_text = int_text && std::isdigit((unsigned char) s[i]);
                 req[key] = int_text && whole ? json((int64_t) num) : json(num);
             }
-            continue;
+        } else if (value.is_boolean() || !(integer ? value.is_number_integer() : value.is_number())) {
+            throw RequestError(what);
         }
-        if (value.is_boolean() || !(integer ? value.is_number_integer() : value.is_number())) throw RequestError(what);
+        // the setting's one range (the sampler divides the repeated tokens' logits by repetition_penalty: 0 made them
+        // infinite)
+        if (!setting_ok(rule, req[key])) throw RequestError(std::string(key) + ": " + rule.says);
     }
-    // the sampler divides the repeated tokens' logits by it: 0 made them infinite
-    if (const json& rp = jget(req, "repetition_penalty"); rp.is_number() && !(rp.get<double>() > 0))
-        throw RequestError("repetition_penalty: a number greater than 0");
 }
 
 json clean_shared_defaults(const json& d) {
@@ -177,15 +177,11 @@ json clean_shared_defaults(const json& d) {
             const std::string e = value.is_string() ? value.get<std::string>() : "";
             if (e != "none" && e != "low" && e != "medium" && e != "high")
                 throw RequestError("reasoning_effort: none, low, medium or high");
-        } else if (const SamplingRule* rule = sampling_rule(key); rule != nullptr && rule->shared) {
-            if (!sampling_ok(*rule, value)) throw RequestError(key + ": " + rule->says);
+        } else if (const SettingRule* rule = setting_rule(key); rule != nullptr && rule->shared) {
+            if (!setting_ok(*rule, value)) throw RequestError(key + ": " + rule->says);
             value = rule->integer ? json((int64_t) v) : json(v);
         } else if (key == "max_tokens") {
             if (!number || v != std::floor(v) || v <= 0) throw RequestError(key + ": a positive integer");
-            value = (int64_t) v;
-        } else if (key == "reasoning_budget_tokens") {   // #123: 0 means no budget, so 0 is allowed here
-            if (!number || v != std::floor(v) || v < 0)
-                throw RequestError("reasoning_budget_tokens: a whole number of tokens (0: no budget)");
             value = (int64_t) v;
         } else {
             throw RequestError("unknown setting '" + key + "'");
@@ -216,8 +212,8 @@ json sampling_defaults_from_config(const json& cfg) {
         const double v = number ? value.get<double>() : 0.0;
         const std::string shown = "config sampling." + key + "=" + py_repr_value(value);
         auto bad = [&](const std::string& want) { throw std::runtime_error(shown + ": " + want); };
-        if (const SamplingRule* rule = sampling_rule(key)) {
-            if (!sampling_ok(*rule, value)) bad(rule->config_lead + rule->says);
+        if (const SettingRule* rule = sampling_rule(key)) {
+            if (!setting_ok(*rule, value)) bad("expected " + rule->says);
             out[key] = rule->integer ? json((int64_t) v) : json(v);
         } else {
             log_line(shown + ": unknown key, ignored");
@@ -789,11 +785,10 @@ std::optional<int64_t> Service::reasoning_budget(const json& req) const {
         std::lock_guard<std::mutex> lk(live_mu_);
         value = reasoning_budget_tokens_;
     }
-    if (value.is_number_float() && value.get<double>() == std::floor(value.get<double>()))
-        value = (int64_t) value.get<double>();
-    if (!is_int(value))
-        throw RequestError("reasoning_budget_tokens=" + py_repr_value(value) +
-                           ": expected a whole number of tokens (0: no budget)");
+    const SettingRule& rule = *setting_rule("reasoning_budget_tokens");
+    if (!setting_ok(rule, value))
+        throw RequestError("reasoning_budget_tokens=" + py_repr_value(value) + ": expected " + rule.says);
+    if (value.is_number_float()) value = (int64_t) value.get<double>();
     const int64_t v = value.get<int64_t>();
     return v > 0 ? std::optional<int64_t>(v) : std::nullopt;
 }

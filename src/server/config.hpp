@@ -94,14 +94,16 @@ int find_gpu(const std::string& spec, const std::vector<GpuInfo>& gpus, std::str
 std::vector<int> engine_gpus(const json& cfg, const std::vector<GpuInfo>& gpus, std::string* why = nullptr);
 /// the same over nvidia-smi's list, read when the args name a GPU
 std::vector<int> engine_gpus(const json& cfg);
-/// #458: --tail-role-token for "effort_position": "end" (nullopt: the effort stays at the top); ConfigError for a
-/// value other than "start" / "end"
+/// #458: --tail-role-token for "effort_position": "end" (nullopt: the effort stays at the top)
 std::optional<std::vector<std::string>> effort_end_args(const json& cfg, const Tokenizer& tok);
 /// engine_silence_s' default: a request ends when the engine says nothing this long
 inline constexpr double kEngineSilenceDefaultS = 300.0;
 
-/// #481: seconds the engine may print nothing during a request (0: no limit); ConfigError for a bad value
+/// #481: seconds the engine may print nothing during a request (0: no limit)
 double engine_silence_s(const json& cfg);
+/// "parallel", the command line's or the config's: the requests that decode together in the engine's batch slots, a
+/// whole number in 1..kParallelFlagMax (params.hpp); nullopt when unset or false, ConfigError for another value
+std::optional<int64_t> parallel_of(const json& cfg);
 /// the engine's arguments: the config's, with what "vision", "parallel" and "expert_profile_save" ask for
 std::vector<std::string> engine_args(const json& cfg);
 /// a config's own engine args as words (its "args": a list, or the object form), as the engine is given them
