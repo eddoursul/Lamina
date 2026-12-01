@@ -153,6 +153,8 @@ uint64_t qsa_kv_elastic_full_bytes();
 /// Unmaps and frees every elastic range (the engine's end: no state may use them after; a server starts the engine
 /// again in its process).
 void qsa_kv_elastic_release();
+/// Tests: the `n`-th chunk the elastic K/V clears or fills from now on fails, as a failed cudaMemset would (0: none).
+void qsa_kv_elastic_fail_fill(int64_t n);
 
 // ================================ THE TWO ENDS OF A TOKEN ================================
 

@@ -128,6 +128,8 @@ int64_t pool_pages_mapped(const ElasticPool& p) {
     }
     return pages;
 }
+int64_t g_fail_fill = 0;   // (qsa_kv_elastic_fail_fill) the clears and fills to go until one fails; 0: none
+
 bool pool_grow(ElasticPool& p, int64_t cells, const std::function<VmmChunk()>& take) {
     const uint64_t G = vmm_granularity();
     const int64_t pages = pool_pages(p, cells);
@@ -147,17 +149,23 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<VmmChunk()>& t
         }
     }
     // what a chunk held before (another pool's cells, an expert) is not K/V: zeroed, as a new session is.  Or filled
-    // (the rotary tables): the k-th new chunk of every array in turn, so cos's and sin's of one range follow each other
+    // (the rotary tables): the k-th new chunk of every array in turn, so cos's and sin's of one range follow each
+    // other. One that cannot be is unmapped with every new chunk after it in that order: none counts as mapped (nor
+    // does a later growth pass it over) while it holds what it held before.
     for (size_t k = 0; k < most; ++k)
         for (size_t a = 0; a < p.off.size(); ++a) {
             if (k >= fresh[a].size() || !p.range.mapped(fresh[a][k])) continue;
             uint8_t* dst = p.range.base() + (uint64_t) fresh[a][k] * G;
             const uint64_t lo = (uint64_t) fresh[a][k] * G - p.off[a];
-            if (p.fill ? !p.fill(a, lo, lo + G, dst) : cudaMemset(dst, 0, (size_t) G) != cudaSuccess) {
-                std::fprintf(stderr, "lamina: the elastic K/V could not clear or fill a chunk: %s\n",
-                             cudaGetErrorString(cudaGetLastError()));
-                return false;
-            }
+            const bool fails = (g_fail_fill > 0 && --g_fail_fill == 0) ||
+                               (p.fill ? !p.fill(a, lo, lo + G, dst) : cudaMemset(dst, 0, (size_t) G) != cudaSuccess);
+            if (!fails) continue;
+            std::fprintf(stderr, "lamina: the elastic K/V could not clear or fill a chunk: %s\n",
+                         cudaGetErrorString(cudaGetLastError()));
+            for (size_t k2 = k; k2 < most; ++k2)
+                for (size_t a2 = k2 == k ? a : 0; a2 < p.off.size(); ++a2)
+                    if (k2 < fresh[a2].size()) vmm_chunk_free(p.range.unmap(fresh[a2][k2]));
+            return false;
         }
     return mapped_all;
 }
@@ -218,6 +226,7 @@ uint64_t qsa_kv_elastic_full_bytes() {
     return n;
 }
 void qsa_kv_elastic_release() { g_pools.clear(); }
+void qsa_kv_elastic_fail_fill(int64_t n) { g_fail_fill = n; }
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, KvFormat kv) {
     const QsaShapes s = qsa_shapes(g);
     const int64_t pages = (max_cells + s.page_size - 1) / s.page_size;
