@@ -210,6 +210,10 @@ add_executable(lamina-dequant src/artifact/dequant.cpp)
 target_link_libraries(lamina-dequant PRIVATE lamina_artifact)
 # this file is now nothing but the CLI entry point, and its inherited guard spells that as a "selftest"
 target_compile_definitions(lamina-dequant PRIVATE LAMINA_DEQUANT_SELFTEST)
+# the GGUF reader on synthetic files (CPU only; against ggml's type table where ggml is built: below)
+add_executable(gguf_reader_test tests/core/gguf_reader_test.cpp)
+target_link_libraries(gguf_reader_test PRIVATE lamina_artifact)
+add_test(NAME gguf_reader_test COMMAND gguf_reader_test)
 
 # ---- lamina_core (CUDA) ---------------------------------------------------
 # Only built when CUDA is on, so the targets above keep working on a machine with no toolkit.  The arch guard
@@ -682,6 +686,8 @@ if(LAMINA_NATIVE_EXPERTS)
     target_link_libraries(ple_reader_test PRIVATE ggml-base)
     target_compile_definitions(ple_reader_test PRIVATE LAMINA_NATIVE_EXPERTS=1)
   endif()
+  target_link_libraries(gguf_reader_test PRIVATE ggml-base)   # ggml's type table
+  target_compile_definitions(gguf_reader_test PRIVATE LAMINA_GGUF_TEST_GGML=1)
   if(LAMINA_CPU_X86)
     # the programs' CPU check at their start (src/platform/cpu_floor.cpp): this CPU meets the build's floor, and
     # LAMINA_FORCE_ISA, which caps the engine's own probes, leaves it alone
@@ -1110,7 +1116,7 @@ if(LAMINA_BUILD_TESTS)
   foreach(_t suffix_drafter_test gpu_cards_test bf16_bits_test prompt_plan_test tool_args_test block_form_test
  output_parser_test jsonschema_suite pool_stress expert_multi_test iq_avx2_parity q8k_quant_parity draft_pass_test
              adaptive_policy_test expert_profile_save_test prompt_cache_spread_test conversation_cache_test disk_tier_test
-             control_vector_test hy4_file_check_test inkling2_marks_test model_family_test pack_embed_test
+             control_vector_test hy4_file_check_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test
              arena_read_test tokens_file_test vision_records_test deterministic_adapt_help platform_memory_test
              platform_spill_test pretokenize_parity tokenizer_test sha256_base64_test
              ple_reader_selftest model_config_test params_test bench_test remote_model_test media_path_test

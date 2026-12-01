@@ -96,7 +96,11 @@ inline const char* ggml_type_name(uint32_t t) {
         case GgmlType::IQ2_S: return "IQ2_S";
         case GgmlType::IQ4_XS: return "IQ4_XS";
         case GgmlType::I8: return "I8";
+        case GgmlType::I16: return "I16";
         case GgmlType::I32: return "I32";
+        case GgmlType::I64: return "I64";
+        case GgmlType::F64: return "F64";
+        case GgmlType::IQ1_M: return "IQ1_M";
         case GgmlType::BF16: return "BF16";
         case GgmlType::TQ1_0: return "TQ1_0";
         case GgmlType::TQ2_0: return "TQ2_0";
@@ -219,13 +223,30 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
             elems = 1;
             bytes = 1;
             return true;
+        case GgmlType::I16:
+            elems = 1;
+            bytes = 2;
+            return true;
         case GgmlType::I32:   // the draft layer's draft_vocab (tools/mtp_rt.py)
             elems = 1;
             bytes = 4;
             return true;
+        case GgmlType::I64:
         case GgmlType::F64:
             elems = 1;
             bytes = 8;
+            return true;
+        case GgmlType::TQ1_0:   // 48 bytes of base-3 digits, 4 of their fifth digits, an fp16 scale
+            elems = 256;
+            bytes = 54;
+            return true;
+        case GgmlType::TQ2_0:   // 2 bits a value, an fp16 scale
+            elems = 256;
+            bytes = 66;
+            return true;
+        case GgmlType::Q1_0:   // an fp16 scale, 1 bit a value
+            elems = 128;
+            bytes = 18;
             return true;
         case GgmlType::NVFP4:   // 64 values = 4 UE4M3 sub-block scales + 32 bytes of E2M1 codes
             elems = 64;
