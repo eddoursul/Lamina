@@ -7,9 +7,10 @@
 // A block takes a tile of Y - rows of X against rows of W - and walks K in order through shared memory; a product
 // whose tiles are fewer than the card's SMs can use splits K between blocks, each split's sums in the scratch (T x N
 // floats a split), then added up in the splits' order: the same values at every run, another rounding than K in one
-// pass.  The tiles and the splits follow the shape and the card (its architecture and SM count), so a card of
-// another generation may round a product otherwise.  Rows of X or W that are not 16-byte aligned (a K or a row
-// distance that is no multiple of 8 halves / 4 floats) take plain loads.
+// pass.  The tiles and the splits follow the shape and the card (src/kernels/cuda/gemm_plan.hpp: its SMs, L2, memory
+// and clocks as the driver reports them, the multiply-adds a clock its SMs issue), the same at every run on a card, so
+// another card may round a product otherwise.  Rows of X or W that are not 16-byte aligned (a K or a row distance that
+// is no multiple of 8 halves / 4 floats) take plain loads.
 #pragma once
 
 #include <cstddef>
@@ -38,8 +39,10 @@ void gemm16(const Gemm16& p, const GemmScratch& scratch, void* stream);
 
 /// What gemm16 runs on the current device for rows of these sizes that are 16-byte aligned, for tools and tests:
 /// into `name` the instance as "MT.NT.WM.WN.BK.ST" (a warp's 16 MT x 16 NT sums, WM x WN warps a block, K in slabs of
-/// BK through ST buffers), or "rows" for the kernel of one to eight outputs a row; returns the split count.
-int gemm16_plan(int64_t T, int64_t N, int64_t K, size_t scratch_bytes, char* name, size_t name_size);
+/// BK through ST buffers), or "rows" for the kernel of one to eight outputs a row, into `x_inner` whether X's tiles are
+/// the grid's inner index; returns the split count.
+int gemm16_plan(int64_t T, int64_t N, int64_t K, size_t scratch_bytes, char* name, size_t name_size,
+                bool* x_inner = nullptr);
 
 /// For tests: the number of tensor-core instances (and instance `form`'s name into `name`, where it is one), and a
 /// product through instance `form` whatever its shape - rows that are 16-byte aligned, K in `splits` parts (1: whole;
@@ -63,11 +66,17 @@ void gemm32(const Gemm32& p, const GemmScratch& scratch, void* stream);
 
 /// gemm16_plan, gemm16_forms and gemm16_form for the float product: an instance's name is "sGM.GN.TM.TN.ST" (GM x GN
 /// threads of TM x TN sums, K in slabs of 32 through ST buffers).
-int gemm32_plan(int64_t T, int64_t N, int64_t K, size_t scratch_bytes, char* name, size_t name_size);
+int gemm32_plan(int64_t T, int64_t N, int64_t K, size_t scratch_bytes, char* name, size_t name_size,
+                bool* x_inner = nullptr);
 int gemm32_forms(int form, char* name, size_t name_size);
 void gemm32_form(int form, int splits, bool x_inner, const Gemm32& p, const GemmScratch& scratch, void* stream);
 
 /// The scratch a product of T x N outputs can use at most (bytes).
 size_t gemm_scratch_bytes(int64_t T, int64_t N);
+
+/// The current device as the plans see it, one line of key=value words (what the driver reports, the multiply-adds a
+/// clock its SMs issue, the fit it takes: "sm_86 sms=82 l2=6291456 ... fit=3090"); stderr has it once a device, at
+/// its first product.
+void gemm_device_text(char* text, size_t size);
 
 }   // namespace lamina::kernels

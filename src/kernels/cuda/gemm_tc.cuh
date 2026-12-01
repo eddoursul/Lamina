@@ -16,6 +16,7 @@
 // order and chunks that fit the cache are within 3% of each other: the blocks in flight span many tiles.)
 #pragma once
 
+#include "gemm_plan.hpp"
 #include "lamina/kernels/warp.cuh"
 
 #include <cuda_fp16.h>
@@ -78,7 +79,7 @@ __device__ __forceinline__ void tc_cp16f(void* s, const void* g) { lamina::kerne
 /// q ^ tc_swz(r), so that the eight rows an ldmatrix reads at one q lie in eight different bank groups.
 template <int BK> __device__ __forceinline__ constexpr int tc_swz(int r) { return BK == 64 ? r & 7 : (r >> 1) & 3; }
 template <int MT, int NT, int WM, int WN, int BK, int ST> constexpr int tc_smem_bytes() {
-    return ST * (16 * MT * WM + 16 * NT * WN) * BK * 2;
+    return gemm_plan::TcForm{MT, NT, WM, WN, BK, ST, {}, {}}.smem();
 }
 
 /// A block's product: rows t0 .. t0 + BM of x against rows n0 .. n0 + BN of w over k in [kb, ke), into y.
@@ -505,9 +506,9 @@ struct SgArgs {
     int flags;   // kTInner, kYQuad
 };
 
-constexpr int kSgK = 32;   // a slab
+constexpr int kSgK = gemm_plan::kSgSlab;   // a slab
 template <int GM, int GN, int TM, int TN, int ST> constexpr int sg_smem_bytes() {
-    return ST * (GM * TM + GN * TN) * kSgK * 4;
+    return gemm_plan::SgForm{GM, GN, TM, TN, ST, {}, {}}.smem();
 }
 
 template <int GM, int GN, int TM, int TN, int ST, bool PL>

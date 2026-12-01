@@ -1,15 +1,11 @@
 // src/kernels/cuda/gemm.cu - see include/lamina/kernels/gemm.hpp.
 //
-// The kernels are gemm_tc.cuh's templates; this file holds their instances and the choice among them.  A product's
-// time is its blocks' work at the instance's rate, a launch's and a block's fixed parts, and, with K split, the
-// second launch that adds the partials up: plan() prices every instance at a few split counts by that model, its
-// constants and the instances' rates fitted per card generation to measured sweeps of the paths' shapes, and takes
-// the cheapest.  What decides most: an SM has four tensor units, a warp is bound to one, and a unit takes one warp's
-// product at a time, so a card is full with as many blocks as it has SMs and a block's warps on every unit; a
-// product of few rows has few tiles, and K is split to make them enough.  A product of a few outputs a row has a
-// kernel of its own (a block a row), priced beside the tiles.
+// The kernels are gemm_tc.cuh's templates; this file holds their instances, launches the one gemm_plan.hpp chooses,
+// and describes each card to that choice: what the driver reports, and a probe of the multiply-adds a clock an SM
+// issues, counted in the SM's own clocks.
 #include "lamina/kernels/gemm.hpp"
 
+#include "gemm_plan.hpp"
 #include "gemm_tc.cuh"
 
 #include <cuda_runtime.h>
@@ -19,11 +15,13 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 
 namespace lamina::kernels {
 namespace {
 
 using namespace gemmk;
+namespace gp = gemm_plan;
 
 [[noreturn]] void die(const char* what, cudaError_t e) {
     std::fprintf(stderr, "gemm: %s: %s\n", what, cudaGetErrorString(e));
@@ -36,30 +34,152 @@ void check(const char* what) {
 
 constexpr int kMaxDevices = 16;
 
-// ---- the card: its SM count and the model's constants of its generation
-struct Model {
-    int gen;           // which of an instance's rates
-    double r_tc;       // products of 16 x 8 x 16 an SM a microsecond, its tensor units busy
-    double r_f32;      // float multiply-adds an SM a microsecond, in thousands
-    double floor;      // a launch (us)
-    double ob;         // a block's start and stores (us): the tensor-core kernel's
-    double ob_f32;     // the float kernel's
-    double red;        // the reduce's bytes a us
-    double dram;       // the card's memory, bytes a us
-    double rows;       // the row kernel: bytes a us through the cache (a row reads W whole)
-    double rows_min;   // its least time (us)
-    double l2;         // the L2 cache (bytes)
-};
-// RTX 3090 (sm_86) and RTX 5070 Ti (sm_120); a card of another generation takes the nearer one's
-constexpr Model kAmpere{0, 211.0, 89.0, 7.2, 2.9, 2.7, 1.05e6, 0.65e6, 2.5e6, 13.0, 6e6};
-constexpr Model kBlackwell{1, 357.0, 155.0, 6.1, 1.45, 0.6, 4.5e6, 0.71e6, 3.0e6, 8.0, 48e6};
-struct Card {
-    int sms = 0;
-    const Model* m = nullptr;
-};
-const Card& card() {
-    static Card cards[kMaxDevices];
+int device() {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    return dev;
+}
+
+// ---- the probe: mma.sync's and FFMA's multiply-adds a clock and SM, from clock64 around their loops on one SM -
+// the SM's own clocks, which neither its clock rate nor a power cap nor time-slicing by another context's work
+// lowers below what the issue rate gives (the least of three runs is taken).  Sixteen warps, four a sub-core: mma.sync
+// with sixteen sums a warp at 255 a clock of 256 on an RTX 3090 and an RTX 5070 Ti, FFMA as a GEMM's 8 x 8 sums a
+// thread from eight values each way at 122 and 108 of 128 (a loop of x = x y + z over shared y and z: 79).
+constexpr int kProbeWarps = 16, kProbeChains = 16, kProbeMmaSteps = 64, kProbeFmaSteps = 256;
+__device__ unsigned long long g_probe_clocks[2];
+__device__ float g_probe_sink[kProbeWarps * 32];
+
+__global__ void __launch_bounds__(kProbeWarps * 32) rate_probe_kernel() {
+    __shared__ unsigned long long t0[2], t1[2];
+    const unsigned lane = threadIdx.x & 31;
+    if (threadIdx.x < 2) {
+        t0[threadIdx.x] = ~0ull;
+        t1[threadIdx.x] = 0;
+    }
+    // any halves: the sums' values do not change the rate
+    const unsigned a[4] = {0x3c003c00u ^ lane, 0x38003800u, 0x34003400u, 0x30003000u};
+    const unsigned b0 = 0x2c002c00u, b1 = 0x28002800u;
+    float d[kProbeChains][4] = {};
+#pragma unroll
+    for (int j = 0; j < kProbeChains; ++j) mma16816(d[j], a, b0, b1);
+    __syncthreads();
+    unsigned long long s = clock64();
+#pragma unroll 1
+    for (int i = 0; i < kProbeMmaSteps; ++i)
+#pragma unroll
+        for (int j = 0; j < kProbeChains; ++j) mma16816(d[j], a, b0, b1);
+    unsigned long long e = clock64();
+    if (lane == 0) {
+        atomicMin(&t0[0], s);
+        atomicMax(&t1[0], e);
+    }
+    float sum = 0.0f;   // (the sums out of their registers before the FP32 loop's)
+#pragma unroll
+    for (int j = 0; j < kProbeChains; ++j) sum += d[j][0] + d[j][1] + d[j][2] + d[j][3];
+    float x[8], y[8], c[8][8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        x[i] = 0.5f + (float) lane * 1e-3f + (float) i;
+        y[i] = 0.25f + (float) i * 1e-3f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) c[i][j] = 0.0f;
+    }
+    __syncthreads();
+    s = clock64();
+#pragma unroll 1
+    for (int k = 0; k < kProbeFmaSteps; ++k)
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                asm volatile("fma.rn.f32 %0, %1, %2, %0;" : "+f"(c[i][j]) : "f"(x[i]), "f"(y[j]));
+    e = clock64();
+    if (lane == 0) {
+        atomicMin(&t0[1], s);
+        atomicMax(&t1[1], e);
+    }
+    __syncthreads();
+    if (threadIdx.x < 2) g_probe_clocks[threadIdx.x] = t1[threadIdx.x] - t0[threadIdx.x];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sum += c[i][j];
+    g_probe_sink[threadIdx.x] = sum;
+}
+
+/// The probe's multiply-adds a clock and SM, each rounded to a power of two (the probe reaches 0.6-1.2 of a rate: a
+/// card's rates are powers of two), 0 where it failed.  It runs on a stream of its own with the thread's capture mode
+/// relaxed: a card's first product may come inside a graph capture.
+void probe_rates(int& mma, int& ffma) {
+    mma = ffma = 0;
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+    if (cudaThreadExchangeStreamCaptureMode(&mode) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    cudaStream_t st = nullptr;
+    unsigned long long least[2] = {~0ull, ~0ull};
+    bool ok = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess;
+    for (int run = 0; ok && run < 3; ++run) {
+        rate_probe_kernel<<<1, kProbeWarps * 32, 0, st>>>();
+        unsigned long long clocks[2] = {};
+        ok = cudaGetLastError() == cudaSuccess &&
+             cudaMemcpyFromSymbolAsync(clocks, g_probe_clocks, sizeof clocks, 0, cudaMemcpyDeviceToHost, st) ==
+                 cudaSuccess &&
+             cudaStreamSynchronize(st) == cudaSuccess;
+        for (int i = 0; ok && i < 2; ++i) least[i] = std::min(least[i], clocks[i]);
+    }
+    if (st != nullptr) cudaStreamDestroy(st);
+    (void) cudaGetLastError();
+    cudaThreadExchangeStreamCaptureMode(&mode);
+    if (!ok || least[0] == 0 || least[1] == 0) return;
+    const auto power = [](double v) { return 1 << std::clamp((int) std::lround(std::log2(v) + 0.25), 0, 20); };
+    mma = power((double) kProbeWarps * kProbeMmaSteps * kProbeChains * 2048 / (double) least[0]);
+    ffma = power((double) kProbeWarps * 32 * kProbeFmaSteps * 64 / (double) least[1]);
+}
+
+/// A card as the driver reports it and the probe counts it
+gp::Device describe(int dev) {
+    gp::Device d;
+    const auto attr = [dev](cudaDeviceAttr a) {
+        int v = 0;
+        if (cudaDeviceGetAttribute(&v, a, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return 0;
+        }
+        return v;
+    };
+    int sms = 0, major = 0;
+    if (const cudaError_t e = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev); e != cudaSuccess)
+        die("the card's SM count", e);
+    if (const cudaError_t e = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev); e != cudaSuccess)
+        die("the card's architecture", e);
+    d.cc = 10 * major + attr(cudaDevAttrComputeCapabilityMinor);
+    d.sms = std::max(1, sms);
+    d.l2 = attr(cudaDevAttrL2CacheSize);
+    d.clock_khz = attr(cudaDevAttrClockRate);
+    d.mem_khz = attr(cudaDevAttrMemoryClockRate);
+    d.bus_bits = attr(cudaDevAttrGlobalMemoryBusWidth);
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) std::snprintf(d.name, sizeof d.name, "%s", p.name);
+    else (void) cudaGetLastError();
+    probe_rates(d.mma, d.ffma);
+    return d;
+}
+
+void describe_text(const gp::Card& c, char* out, size_t n) {
+    const gp::Device& d = c.d;
+    std::snprintf(out, n, "sm_%d sms=%d l2=%lld clock_khz=%lld mem_khz=%lld bus_bits=%d mma=%d ffma=%d fit=%s", d.cc,
+                  d.sms, (long long) d.l2, (long long) d.clock_khz, (long long) d.mem_khz, d.bus_bits, d.mma, d.ffma,
+                  c.m.lineage >= 0 ? gp::kFits[c.m.lineage].key : "mean");
+}
+
+/// The current card's description and model, made at its first product (the probe's few hundred microseconds) and
+/// told on stderr once
+const gp::Card& card() {
+    static gp::Card cards[kMaxDevices];
     static std::atomic<bool> have[kMaxDevices];
+    static std::mutex making;
     int dev = 0;
     if (const cudaError_t e = cudaGetDevice(&dev); e != cudaSuccess) die("cudaGetDevice", e);
     if (dev < 0 || dev >= kMaxDevices) {
@@ -67,22 +187,16 @@ const Card& card() {
         std::exit(1);
     }
     if (!have[dev].load(std::memory_order_acquire)) {
-        int sms = 0, major = 0;
-        if (const cudaError_t e = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev); e != cudaSuccess)
-            die("the card's SM count", e);
-        if (const cudaError_t e = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-            e != cudaSuccess)
-            die("the card's architecture", e);
-        cards[dev].sms = std::max(1, sms);   // (two threads may write the same values)
-        cards[dev].m = major >= 9 ? &kBlackwell : &kAmpere;
-        have[dev].store(true, std::memory_order_release);
+        const std::lock_guard<std::mutex> lock(making);
+        if (!have[dev].load(std::memory_order_relaxed)) {
+            cards[dev] = gp::card_of(describe(dev));
+            char text[256];
+            describe_text(cards[dev], text, sizeof text);
+            std::fprintf(stderr, "gemm: GPU %d (%s): %s\n", dev, cards[dev].d.name, text);
+            have[dev].store(true, std::memory_order_release);
+        }
     }
     return cards[dev];
-}
-int device() {
-    int dev = 0;
-    cudaGetDevice(&dev);
-    return dev;
 }
 
 // A kernel's dynamic shared memory above the default limit is set once a device.
@@ -98,60 +212,11 @@ struct SmemOnce {
     }
 };
 
-// ---- an instance as the model prices it
-struct Form {
-    int bm, bn;           // rows of X and of W a block
-    int warps, smem;      // a block's warps and shared memory
-    int bk, es;           // a slab of K; bytes a value
-    double work;          // a slab's: products of 16 x 8 x 16, or float multiply-adds in thousands
-    double rate, share;   // of the card's rate with an SM's units busy; of that with four warps an SM
-};
-
-/// An instance's time (us) at a split count by the model: its blocks in rounds over the SMs - as many at once as an
-/// SM's shared memory holds, then the rest - each round the blocks' work at the instance's rate and their starts and
-/// stores; a split's second launch; never under what the operands and the sums take through the card's memory.
-double price(const Card& c, const Form& f, int z, int64_t T, int64_t N, int64_t K) {
-    const Model& m = *c.m;
-    const bool f32 = f.es == 4;
-    const int64_t cap = std::max(1, std::min(4, 99000 / f.smem));
-    const int64_t blocks = ((T + f.bm - 1) / f.bm) * ((N + f.bn - 1) / f.bn) * z;
-    const int64_t slabs = ((K + z - 1) / z + f.bk - 1) / f.bk;
-    const double work = f.work * (double) slabs, r = (f32 ? m.r_f32 : m.r_tc) * f.rate;
-    const int64_t per_sm = (blocks + c.sms - 1) / c.sms, full = per_sm / cap, rest = per_sm % cap;
-    const auto with = [&](int64_t warps) { return warps >= 8 ? 1.0 : f.share * std::min(1.0, (double) warps / 4.0); };
-    double t = (double) (full * cap) * work / (r * with(cap * f.warps));
-    if (rest > 0) t += (double) rest * work / (r * with(rest * f.warps));
-    t += (double) (full + (rest > 0 ? 1 : 0)) * (f32 ? m.ob_f32 : m.ob) + m.floor;
-    if (z > 1) t += m.floor + (double) (z + 1) * (double) T * (double) N * 4 / m.red;
-    return std::max(t, m.floor + ((double) (T + N) * (double) K * f.es + (double) T * (double) N * 4) / m.dram);
-}
-
-/// The row kernel's time (us): a block a row, each reading X's row and W whole.
-double price_rows(const Card& c, int64_t T, int64_t N, int64_t K) {
-    const Model& m = *c.m;
-    const double x = (double) T * (double) K * 2;
-    return std::max(m.rows_min, m.floor + std::max(x * (double) (N + 1) / m.rows, x / m.dram));
-}
-
-// ---- the tensor-core instances
-struct TcCfg {
-    int MT, NT, WM, WN, BK, ST;
-    double rate[2], share[2];                            // [Model::gen]
-    void (*run[2])(const TcArgs&, dim3, cudaStream_t);   // [bf16]
-    constexpr int bm() const { return 16 * MT * WM; }
-    constexpr int bn() const { return 16 * NT * WN; }
-    Form form(int gen) const {
-        return {bm(),
-                bn(),
-                WM * WN,
-                ST * (bm() + bn()) * BK * 2,
-                BK,
-                2,
-                (double) (bm() / 16) * (bn() / 8) * (BK / 16),
-                rate[gen],
-                share[gen]};
-    }
-    void name(char* out, size_t n) const { std::snprintf(out, n, "%d.%d.%d.%d.%d.%d", MT, NT, WM, WN, BK, ST); }
+// ---- the instances' launches, in gemm_plan.hpp's order (the same lists)
+using TcRun = void (*)(const TcArgs&, dim3, cudaStream_t);
+using SgRun = void (*)(const SgArgs&, dim3, cudaStream_t);
+struct TcLaunch {
+    TcRun run[2];   // [bf16]
 };
 template <bool BF, int MT, int NT, int WM, int WN, int BK, int ST, bool PL>
 void run_tc(const TcArgs& a, dim3 grid, cudaStream_t st) {
@@ -161,68 +226,41 @@ void run_tc(const TcArgs& a, dim3 grid, cudaStream_t st) {
     tc_kernel<BF, MT, NT, WM, WN, BK, ST, PL><<<grid, 32 * WM * WN, smem, st>>>(a);
 }
 #define LAMINA_TC(MT, NT, WM, WN, BK, ST, R86, E86, R120, E120)                                                        \
-    TcCfg {                                                                                                            \
-        MT, NT, WM, WN, BK, ST, {R86, R120}, {E86, E120}, {                                                            \
-            &run_tc<false, MT, NT, WM, WN, BK, ST, false>, &run_tc<true, MT, NT, WM, WN, BK, ST, false>                \
-        }                                                                                                              \
+    TcLaunch {                                                                                                         \
+        { &run_tc<false, MT, NT, WM, WN, BK, ST, false>, &run_tc<true, MT, NT, WM, WN, BK, ST, false> }                \
     }
-constexpr TcCfg kTc[] = {
+constexpr TcLaunch kTcRun[] = {
 #include "gemm_tc_cfgs.inc"
 };
+#undef LAMINA_TC
+static_assert(sizeof kTcRun / sizeof kTcRun[0] == gp::kTcCount);
 // rows that are not 16-byte aligned: plain loads, one tile
-constexpr TcCfg kTcPlain{
-    2,          2,          2,
-    2,          32,         3,
-    {0.0, 0.0}, {0.0, 0.0}, {&run_tc<false, 2, 2, 2, 2, 32, 3, true>, &run_tc<true, 2, 2, 2, 2, 32, 3, true>}};
+constexpr TcLaunch kTcPlainRun{{&run_tc<false, 2, 2, 2, 2, 32, 3, true>, &run_tc<true, 2, 2, 2, 2, 32, 3, true>}};
 
-// ---- the FP32 instances: GM x GN threads of TM x TN sums
-struct SgCfg {
-    int GM, GN, TM, TN, ST;
-    double rate[2], share[2];   // [Model::gen]
-    void (*run)(const SgArgs&, dim3, cudaStream_t);
-    constexpr int bm() const { return GM * TM; }
-    constexpr int bn() const { return GN * TN; }
-    Form form(int gen) const {
-        return {bm(),
-                bn(),
-                GM * GN / 32,
-                ST * (bm() + bn()) * kSgK * 4,
-                kSgK,
-                4,
-                (double) bm() * bn() * kSgK / 1000.0,
-                rate[gen],
-                share[gen]};
-    }
-    void name(char* out, size_t n) const { std::snprintf(out, n, "s%d.%d.%d.%d.%d", GM, GN, TM, TN, ST); }
-};
 template <int GM, int GN, int TM, int TN, int ST, bool PL> void run_sg(const SgArgs& a, dim3 grid, cudaStream_t st) {
     static SmemOnce once;
     constexpr int smem = sg_smem_bytes<GM, GN, TM, TN, ST>();
     once(sg_kernel<GM, GN, TM, TN, ST, PL>, smem);
     sg_kernel<GM, GN, TM, TN, ST, PL><<<grid, GM * GN, smem, st>>>(a);
 }
-#define LAMINA_SG(GM, GN, TM, TN, ST, R86, E86, R120, E120)                                                            \
-    SgCfg { GM, GN, TM, TN, ST, {R86, R120}, {E86, E120}, &run_sg<GM, GN, TM, TN, ST, false> }
-constexpr SgCfg kSg[] = {
+#define LAMINA_SG(GM, GN, TM, TN, ST, R86, E86, R120, E120) &run_sg<GM, GN, TM, TN, ST, false>
+constexpr SgRun kSgRun[] = {
 #include "gemm_sg_cfgs.inc"
 };
-constexpr SgCfg kSgPlain{16, 16, 4, 4, 3, {0.0, 0.0}, {0.0, 0.0}, &run_sg<16, 16, 4, 4, 3, true>};
+#undef LAMINA_SG
+static_assert(sizeof kSgRun / sizeof kSgRun[0] == gp::kSgCount);
+constexpr SgRun kSgPlainRun = &run_sg<16, 16, 4, 4, 3, true>;
 
-struct Plan {
-    int cfg = -1;   // the instance's index (-1: the kernel outside the list - the row kernel)
-    int splits = 1;
-    bool t_inner = false;
-};
-
-/// The cheapest of a list's instances at a few split counts, or the kernel outside the list where its time `other`
-/// (us) is less.  A thread keeps its last plans: a chunk repeats its shapes layer after layer.
-template <typename Cfg, size_t n>
-Plan plan(const Card& c, const Cfg (&list)[n], int64_t T, int64_t N, int64_t K, size_t scratch_bytes, double other) {
+/// gemm_plan's choice for the current card.  A thread keeps its last plans: a chunk repeats its shapes layer after
+/// layer.
+template <typename F, size_t n>
+gp::Plan plan(const gp::Card& c, const F (&list)[n], int64_t T, int64_t N, int64_t K, size_t scratch_bytes,
+              double other) {
     struct Slot {
         int64_t T, N, K;
         size_t scratch;
         int dev;
-        Plan p;
+        gp::Plan p;
     };
     constexpr int kSlots = 32;
     thread_local Slot cache[kSlots];
@@ -232,35 +270,7 @@ Plan plan(const Card& c, const Cfg (&list)[n], int64_t T, int64_t N, int64_t K, 
         if (cache[i].T == T && cache[i].N == N && cache[i].K == K && cache[i].scratch == scratch_bytes &&
             cache[i].dev == dev)
             return cache[i].p;
-    Plan best;
-    double best_t = other;
-    int es = 2;
-    const size_t part = (size_t) ((T * N + 3) / 4 * 4) * 4;   // a split's partials
-    const int z_room = part > 0 ? (int) std::min<size_t>(scratch_bytes / part, 4096) : 1;
-    for (size_t i = 0; i < n; ++i) {
-        const Form f = list[i].form(c.m->gen);
-        es = f.es;
-        const int64_t tiles = ((T + f.bm - 1) / f.bm) * ((N + f.bn - 1) / f.bn);
-        const int z_max = (int) std::max<int64_t>(1, std::min<int64_t>((K + f.bk - 1) / f.bk, z_room));
-        int last = 0;
-        for (const int per : {0, 1, 2, 3, 4, 6, 8}) {   // blocks an SM (0: K whole)
-            int z = per == 0 ? 1 : (int) std::min<int64_t>(z_max, ((int64_t) per * c.sms + tiles - 1) / tiles);
-            if (z > 1) {   // as the launch rounds it: a split's K in whole slabs
-                const int64_t kz = ((K + z - 1) / z + f.bk - 1) / f.bk * f.bk;
-                z = (int) ((K + kz - 1) / kz);
-            }
-            if (z == last) continue;
-            last = z;
-            const double t = price(c, f, z, T, N, K);
-            if (t < best_t) {
-                best_t = t;
-                best.cfg = (int) i;
-                best.splits = z;
-            }
-        }
-    }
-    // X's tiles the inner index where W is past the cache and X the smaller: W then comes from the card's memory once
-    best.t_inner = (double) N * (double) K * es > c.m->l2 && T < N;
+    const gp::Plan best = gp::choose(c, list, T, N, K, scratch_bytes, other);
     cache[next] = {T, N, K, scratch_bytes, dev, best};
     next = (next + 1) % kSlots;
     filled = std::min(filled + 1, kSlots);
@@ -278,8 +288,8 @@ int whole_slabs(int64_t K, int splits, int slab, int64_t& kz) {
     return (int) ((K + kz - 1) / kz);
 }
 
-void launch_tc(const TcCfg& f, int splits, bool t_inner, const Gemm16& p, int64_t ldx, int64_t ldy,
-               const GemmScratch& scratch, cudaStream_t st) {
+void launch_tc(const gp::TcForm& f, const TcLaunch& r, int splits, bool t_inner, const Gemm16& p, int64_t ldx,
+               int64_t ldy, const GemmScratch& scratch, cudaStream_t st) {
     const int BM = f.bm(), BN = f.bn();
     const int nT = (int) ((p.T + BM - 1) / BM), nN = (int) ((p.N + BN - 1) / BN);
     TcArgs a{};
@@ -306,7 +316,7 @@ void launch_tc(const TcCfg& f, int splits, bool t_inner, const Gemm16& p, int64_
         a.alpha = 1.0f;
         a.beta = 0.0f;
         a.flags = (p.N % 2 == 0 ? kYPair : 0) | (t_inner ? kTInner : 0);
-        f.run[p.bf16](a, dim3((unsigned) (nT * nN), 1, (unsigned) splits), st);
+        r.run[p.bf16](a, dim3((unsigned) (nT * nN), 1, (unsigned) splits), st);
         const long long n4 = (p.T * p.N + 3) / 4;
         const unsigned blocks = (unsigned) ((n4 + 255) / 256);
         if (p.y_half)
@@ -322,11 +332,11 @@ void launch_tc(const TcCfg& f, int splits, bool t_inner, const Gemm16& p, int64_
         a.alpha = p.alpha;
         a.beta = p.beta;
         a.flags = (p.y_half ? kYHalf : 0) | (pair ? kYPair : 0) | (t_inner ? kTInner : 0);
-        f.run[p.bf16](a, dim3((unsigned) (nT * nN), 1, 1), st);
+        r.run[p.bf16](a, dim3((unsigned) (nT * nN), 1, 1), st);
     }
 }
 
-void launch_sg(const SgCfg& f, int splits, bool t_inner, const Gemm32& p, int64_t ldx, int64_t ldy,
+void launch_sg(const gp::SgForm& f, SgRun run, int splits, bool t_inner, const Gemm32& p, int64_t ldx, int64_t ldy,
                const GemmScratch& scratch, cudaStream_t st) {
     const int BM = f.bm(), BN = f.bn();
     const int nT = (int) ((p.T + BM - 1) / BM), nN = (int) ((p.N + BN - 1) / BN);
@@ -352,7 +362,7 @@ void launch_sg(const SgCfg& f, int splits, bool t_inner, const Gemm32& p, int64_
         a.beta = 0.0f;
         // a store of four values: Y's fours lie at multiples of 16 bytes
         a.flags = (t_inner ? kTInner : 0) | (aligned16(scratch.p) && p.N % 4 == 0 ? kYQuad : 0);
-        f.run(a, dim3((unsigned) (nT * nN), 1, (unsigned) splits), st);
+        run(a, dim3((unsigned) (nT * nN), 1, (unsigned) splits), st);
         const long long n4 = (p.T * p.N + 3) / 4;
         tc_reduce_kernel<false><<<(unsigned) ((n4 + 255) / 256), 256, 0, st>>>(
             (const float*) scratch.p, p.y, ldy, zs, (int) p.T, (int) p.N, splits, p.alpha, p.beta);
@@ -363,15 +373,15 @@ void launch_sg(const SgCfg& f, int splits, bool t_inner, const Gemm32& p, int64_
         a.alpha = p.alpha;
         a.beta = p.beta;
         a.flags = (t_inner ? kTInner : 0) | (aligned16(p.y) && ldy % 4 == 0 ? kYQuad : 0);
-        f.run(a, dim3((unsigned) (nT * nN), 1, 1), st);
+        run(a, dim3((unsigned) (nT * nN), 1, 1), st);
     }
 }
 
 /// Rows that take plain loads: 64 x 64 tiles, K split for a block an SM where the scratch has the room.
-int plain_splits(const Card& c, int64_t T, int64_t N, int64_t K, const GemmScratch& scratch) {
+int plain_splits(const gp::Card& c, int64_t T, int64_t N, int64_t K, const GemmScratch& scratch) {
     const size_t part = part_bytes(T, N);
     const int64_t tiles = ((T + 63) / 64) * ((N + 63) / 64);
-    int z = (int) std::min<int64_t>((c.sms + tiles - 1) / tiles, (K + 31) / 32);
+    int z = (int) std::min<int64_t>((c.d.sms + tiles - 1) / tiles, (K + 31) / 32);
     z = (int) std::min<size_t>((size_t) z, scratch.p != nullptr && part > 0 ? scratch.bytes / part : 1);
     return std::max(1, z);
 }
@@ -380,6 +390,11 @@ int plain_splits(const Card& c, int64_t T, int64_t N, int64_t K, const GemmScrat
     std::fprintf(stderr, "%s: instance %d, %d splits of %lld x %lld x %lld\n", what, form, splits, (long long) T,
                  (long long) N, (long long) K);
     std::exit(1);
+}
+
+/// the row kernel's time where it may run (a few outputs a row), else never cheaper
+double rows_price(const gp::Card& c, int64_t T, int64_t N, int64_t K) {
+    return N <= kRdN ? gp::price_rows(c, T, N, K) : 1e300;
 }
 
 }   // namespace
@@ -394,15 +409,15 @@ void gemm16(const Gemm16& p, const GemmScratch& scratch, void* stream) {
     }
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t ldx = p.ldx > 0 ? p.ldx : p.K, ldy = p.ldy > 0 ? p.ldy : p.N;
-    const Card& c = card();
+    const gp::Card& c = card();
     if (!(aligned16(p.x) && aligned16(p.w) && ldx % 8 == 0 && p.K % 8 == 0)) {
-        launch_tc(kTcPlain, plain_splits(c, p.T, p.N, p.K, scratch), false, p, ldx, ldy, scratch, st);
+        launch_tc(gp::kTcPlain, kTcPlainRun, plain_splits(c, p.T, p.N, p.K, scratch), false, p, ldx, ldy, scratch, st);
         check("gemm16");
         return;
     }
     // a few outputs a row: the row kernel where the model has it cheaper than the tiles
-    const Plan pl = plan(c, kTc, p.T, p.N, p.K, scratch.p != nullptr ? scratch.bytes : 0,
-                         p.N <= kRdN ? price_rows(c, p.T, p.N, p.K) : 1e300);
+    const gp::Plan pl =
+        plan(c, gp::kTc, p.T, p.N, p.K, scratch.p != nullptr ? scratch.bytes : 0, rows_price(c, p.T, p.N, p.K));
     if (pl.cfg < 0) {
         RdArgs a{};
         a.x = p.x;
@@ -420,33 +435,33 @@ void gemm16(const Gemm16& p, const GemmScratch& scratch, void* stream) {
         if (p.bf16) rd_kernel<true><<<(unsigned) p.T, gemmk::kRdWarps * 32, 0, st>>>(a);
         else rd_kernel<false><<<(unsigned) p.T, gemmk::kRdWarps * 32, 0, st>>>(a);
     } else {
-        launch_tc(kTc[pl.cfg], pl.splits, pl.t_inner, p, ldx, ldy, scratch, st);
+        launch_tc(gp::kTc[pl.cfg], kTcRun[pl.cfg], pl.splits, pl.t_inner, p, ldx, ldy, scratch, st);
     }
     check("gemm16");
 }
 
-int gemm16_plan(int64_t T, int64_t N, int64_t K, size_t scratch_bytes, char* name, size_t name_size) {
-    const Card& c = card();
-    const Plan pl = plan(c, kTc, T, N, K, scratch_bytes, N <= kRdN ? price_rows(c, T, N, K) : 1e300);
+int gemm16_plan(int64_t T, int64_t N, int64_t K, size_t scratch_bytes, char* name, size_t name_size, bool* x_inner) {
+    const gp::Card& c = card();
+    const gp::Plan pl = plan(c, gp::kTc, T, N, K, scratch_bytes, rows_price(c, T, N, K));
     if (pl.cfg < 0) std::snprintf(name, name_size, "rows");
-    else kTc[pl.cfg].name(name, name_size);
+    else gp::kTc[pl.cfg].name(name, name_size);
+    if (x_inner != nullptr) *x_inner = pl.t_inner;
     return pl.splits;
 }
 
 int gemm16_forms(int form, char* name, size_t name_size) {
-    constexpr int n = (int) (sizeof kTc / sizeof kTc[0]);
-    if (form >= 0 && form < n && name != nullptr) kTc[form].name(name, name_size);
-    return n;
+    if (form >= 0 && form < gp::kTcCount && name != nullptr) gp::kTc[form].name(name, name_size);
+    return gp::kTcCount;
 }
 
 void gemm16_form(int form, int splits, bool x_inner, const Gemm16& p, const GemmScratch& scratch, void* stream) {
     if (p.T <= 0 || p.N <= 0) return;
     const int64_t ldx = p.ldx > 0 ? p.ldx : p.K, ldy = p.ldy > 0 ? p.ldy : p.N;
-    if (form < 0 || form >= gemm16_forms(-1, nullptr, 0) || p.K <= 0 || !aligned16(p.x) || !aligned16(p.w) ||
-        ldx % 8 != 0 || p.K % 8 != 0 || splits < 1 ||
+    if (form < 0 || form >= gp::kTcCount || p.K <= 0 || !aligned16(p.x) || !aligned16(p.w) || ldx % 8 != 0 ||
+        p.K % 8 != 0 || splits < 1 ||
         (splits > 1 && (scratch.p == nullptr || scratch.bytes / part_bytes(p.T, p.N) < (size_t) splits)))
         bad_form("gemm16_form", form, splits, p.T, p.N, p.K);
-    launch_tc(kTc[form], splits, x_inner, p, ldx, ldy, scratch, (cudaStream_t) stream);
+    launch_tc(gp::kTc[form], kTcRun[form], splits, x_inner, p, ldx, ldy, scratch, (cudaStream_t) stream);
     check("gemm16_form");
 }
 
@@ -498,37 +513,39 @@ void gemm32(const Gemm32& p, const GemmScratch& scratch, void* stream) {
     }
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t ldx = p.ldx > 0 ? p.ldx : p.K, ldy = p.ldy > 0 ? p.ldy : p.N;
-    const Card& c = card();
+    const gp::Card& c = card();
     if (!(aligned16(p.x) && aligned16(p.w) && ldx % 4 == 0 && p.K % 4 == 0)) {
-        launch_sg(kSgPlain, plain_splits(c, p.T, p.N, p.K, scratch), false, p, ldx, ldy, scratch, st);
+        launch_sg(gp::kSgPlain, kSgPlainRun, plain_splits(c, p.T, p.N, p.K, scratch), false, p, ldx, ldy, scratch, st);
     } else {
-        const Plan pl = plan(c, kSg, p.T, p.N, p.K, scratch.p != nullptr ? scratch.bytes : 0, 1e300);
-        launch_sg(kSg[pl.cfg], pl.splits, pl.t_inner, p, ldx, ldy, scratch, st);
+        const gp::Plan pl = plan(c, gp::kSg, p.T, p.N, p.K, scratch.p != nullptr ? scratch.bytes : 0, 1e300);
+        launch_sg(gp::kSg[pl.cfg], kSgRun[pl.cfg], pl.splits, pl.t_inner, p, ldx, ldy, scratch, st);
     }
     check("gemm32");
 }
 
-int gemm32_plan(int64_t T, int64_t N, int64_t K, size_t scratch_bytes, char* name, size_t name_size) {
-    const Plan pl = plan(card(), kSg, T, N, K, scratch_bytes, 1e300);
-    kSg[pl.cfg].name(name, name_size);
+int gemm32_plan(int64_t T, int64_t N, int64_t K, size_t scratch_bytes, char* name, size_t name_size, bool* x_inner) {
+    const gp::Plan pl = plan(card(), gp::kSg, T, N, K, scratch_bytes, 1e300);
+    gp::kSg[pl.cfg].name(name, name_size);
+    if (x_inner != nullptr) *x_inner = pl.t_inner;
     return pl.splits;
 }
 
 int gemm32_forms(int form, char* name, size_t name_size) {
-    constexpr int n = (int) (sizeof kSg / sizeof kSg[0]);
-    if (form >= 0 && form < n && name != nullptr) kSg[form].name(name, name_size);
-    return n;
+    if (form >= 0 && form < gp::kSgCount && name != nullptr) gp::kSg[form].name(name, name_size);
+    return gp::kSgCount;
 }
 
 void gemm32_form(int form, int splits, bool x_inner, const Gemm32& p, const GemmScratch& scratch, void* stream) {
     if (p.T <= 0 || p.N <= 0) return;
     const int64_t ldx = p.ldx > 0 ? p.ldx : p.K, ldy = p.ldy > 0 ? p.ldy : p.N;
-    if (form < 0 || form >= gemm32_forms(-1, nullptr, 0) || p.K <= 0 || !aligned16(p.x) || !aligned16(p.w) ||
-        ldx % 4 != 0 || p.K % 4 != 0 || splits < 1 ||
+    if (form < 0 || form >= gp::kSgCount || p.K <= 0 || !aligned16(p.x) || !aligned16(p.w) || ldx % 4 != 0 ||
+        p.K % 4 != 0 || splits < 1 ||
         (splits > 1 && (scratch.p == nullptr || scratch.bytes / part_bytes(p.T, p.N) < (size_t) splits)))
         bad_form("gemm32_form", form, splits, p.T, p.N, p.K);
-    launch_sg(kSg[form], splits, x_inner, p, ldx, ldy, scratch, (cudaStream_t) stream);
+    launch_sg(gp::kSg[form], kSgRun[form], splits, x_inner, p, ldx, ldy, scratch, (cudaStream_t) stream);
     check("gemm32_form");
 }
+
+void gemm_device_text(char* text, size_t size) { describe_text(card(), text, size); }
 
 }   // namespace lamina::kernels

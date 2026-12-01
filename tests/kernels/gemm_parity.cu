@@ -7,7 +7,8 @@
 // an odd address: the plain loads), a row distance of Y past N, alpha and beta, halves out; every tensor-core instance
 // by name, whichever of them the card's plan takes (K whole and split, both orders of the tiles); gemm16_grouped at
 // several row counts.  Every output is compared with the FP64 sum of the same operands, the difference against the
-// sum of the products' magnitudes; each call is made twice and must give the same bits.
+// sum of the products' magnitudes; each call is made twice and must give the same bits.  The first call is the card's
+// first product, inside a graph capture.
 //   gemm_parity [device]
 #include "lamina/kernels/gemm.hpp"
 
@@ -90,6 +91,7 @@ struct Case {
     int form = -1;          // a tensor-core instance by its index (-1: the plan's)
     int splits = 1;         // its K in parts
     bool x_inner = false;   // its tiles' order
+    bool graph = false;     // the first of the two calls captured into a graph and launched
 };
 
 int g_fail = 0, g_cases = 0;
@@ -150,6 +152,12 @@ void run(const Case& c, cudaStream_t st) {
     std::vector<uint8_t> got[2];
     for (int rep = 0; rep < 2; ++rep) {
         cudaMemcpyAsync(g_dy, yb.data(), yb.size(), cudaMemcpyHostToDevice, st);
+        const bool captured = c.graph && rep == 0;
+        if (captured && !(ck(cudaStreamSynchronize(st), "before a capture") &&
+                          ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal), "cudaStreamBeginCapture"))) {
+            ++g_fail;
+            return;
+        }
         if (c.kind == 2) {
             Gemm32 p;
             p.x = (const float*) dx;
@@ -180,6 +188,20 @@ void run(const Case& c, cudaStream_t st) {
             p.y_half = c.y_half;
             if (c.form >= 0) lamina::kernels::gemm16_form(c.form, c.splits, c.x_inner, p, sc, st);
             else lamina::kernels::gemm16(p, sc, st);
+        }
+        if (captured) {
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            const bool ok = ck(cudaStreamEndCapture(st, &g), "cudaStreamEndCapture") &&
+                            ck(cudaGraphInstantiate(&ge, g, 0), "cudaGraphInstantiate") &&
+                            ck(cudaGraphLaunch(ge, st), "cudaGraphLaunch") &&
+                            ck(cudaStreamSynchronize(st), "the graph");
+            if (ge != nullptr) cudaGraphExecDestroy(ge);
+            if (g != nullptr) cudaGraphDestroy(g);
+            if (!ok) {
+                ++g_fail;
+                return;
+            }
         }
         if (!ck(cudaStreamSynchronize(st), "a product")) {
             ++g_fail;
@@ -354,6 +376,16 @@ int main(int argc, char** argv) {
     g_dw = dalloc<uint8_t>(kOperand + 64);
     g_dy = dalloc<uint8_t>(kOperand);
     g_scratch = dalloc<uint8_t>(kScratch);
+    // the card's first product inside a graph capture (its description is made then: the probe's launches on a
+    // stream of their own), K split, then the same outside the graph
+    {
+        Case c{0, 33, 320, 2560};
+        c.graph = true;
+        run(c, st);
+        char text[256];
+        lamina::kernels::gemm_device_text(text, sizeof text);
+        std::printf("the card as the plans see it: %s\n", text);
+    }
     for (int kind = 0; kind < 3; ++kind) {
         // the paths' shapes at a few row counts: tiles, splits, the row-dot kernel
         for (const int T : {1, 5, 17, 33, 100, 129, 300})

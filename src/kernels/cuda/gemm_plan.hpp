@@ -1,0 +1,278 @@
+// src/kernels/cuda/gemm_plan.hpp - how gemm.cu (include/lamina/kernels/gemm.hpp) picks an instance, a split count of
+// K and an order of the tiles for a product: host code over a card's description, which gemm.cu fills from the driver
+// and a test can write for any card.
+//
+// A product's time is its blocks' work at the instance's rate, a launch's and a block's fixed parts, and, with K split,
+// the second launch that adds the partials up: choose() prices every instance at a few split counts by that model and
+// takes the cheapest.  What decides most: an SM has four tensor units, a warp is bound to one, and a unit takes one
+// warp's product at a time, so a card is full with as many blocks as it has SMs and a block's warps on every unit; a
+// product of few rows has few tiles, and K is split to make them enough.  A product of a few outputs a row has a
+// kernel of its own (a block a row), priced beside the tiles.
+//
+// The model's constants follow the card.  What the driver reports is taken as it is (SMs, L2, the SMs' and the
+// memory's clocks); what it does not - the multiply-adds a clock an SM issues, which a GeForce card's FP32 sums halve
+// against a professional card of the same compute capability - gemm.cu's probe counts in the SM's own clocks.  The
+// rest was fitted to measured sweeps on two cards, each fit kept with its card's facts (a lineage): a card of the
+// lineage (8.x: the RTX 3090's, 12.x: the RTX 5070 Ti's; another: the geometric mean of both) takes the fit's rates
+// times the ratio of its own facts to that card's (the products' by multiply-adds a clock and clock, the memory's by
+// its peak, the L2's by SMs and clock) and a block's fixed part by the clocks (a launch's stays), so the two cards
+// themselves get their fits as they are.  Nothing here is timed: a card's plans are the same at every run.  (A split
+// count, with its slab, and the row kernel change the sums' rounding; the tile and the order do not.)
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+
+namespace lamina::kernels::gemm_plan {
+
+constexpr int kSgSlab = 32;   // the FP32 kernel's slab of K (gemm_tc.cuh's kSgK)
+
+/// A tensor-core instance: a warp's 16 MT x 16 NT sums, WM x WN warps a block, K in slabs of BK through ST buffers;
+/// its products' rate as a share of what the card's tensor units issue, and of that with four warps an SM, by lineage
+/// (gemm_tc_cfgs.inc)
+struct TcForm {
+    int MT, NT, WM, WN, BK, ST;
+    double rate[2], share[2];
+    constexpr int bm() const { return 16 * MT * WM; }
+    constexpr int bn() const { return 16 * NT * WN; }
+    constexpr int warps() const { return WM * WN; }
+    constexpr int smem() const { return ST * (bm() + bn()) * BK * 2; }
+    constexpr int bk() const { return BK; }
+    constexpr int es() const { return 2; }
+    /// a slab's products of 16 x 8 x 16
+    constexpr double work() const { return (double) (bm() / 16) * (bn() / 8) * (BK / 16); }
+    void name(char* out, size_t n) const { std::snprintf(out, n, "%d.%d.%d.%d.%d.%d", MT, NT, WM, WN, BK, ST); }
+};
+/// An FP32 instance: GM x GN threads of TM x TN sums, K in slabs of 32 through ST buffers; its rates as TcForm's
+/// (gemm_sg_cfgs.inc)
+struct SgForm {
+    int GM, GN, TM, TN, ST;
+    double rate[2], share[2];
+    constexpr int bm() const { return GM * TM; }
+    constexpr int bn() const { return GN * TN; }
+    constexpr int warps() const { return GM * GN / 32; }
+    constexpr int smem() const { return ST * (bm() + bn()) * kSgSlab * 4; }
+    constexpr int bk() const { return kSgSlab; }
+    constexpr int es() const { return 4; }
+    /// a slab's float multiply-adds, in thousands
+    constexpr double work() const { return (double) bm() * bn() * kSgSlab / 1000.0; }
+    void name(char* out, size_t n) const { std::snprintf(out, n, "s%d.%d.%d.%d.%d", GM, GN, TM, TN, ST); }
+};
+
+#define LAMINA_TC(MT, NT, WM, WN, BK, ST, R86, E86, R120, E120)                                                        \
+    TcForm {                                                                                                           \
+        MT, NT, WM, WN, BK, ST, {R86, R120}, { E86, E120 }                                                             \
+    }
+inline constexpr TcForm kTc[] = {
+#include "gemm_tc_cfgs.inc"
+};
+#undef LAMINA_TC
+#define LAMINA_SG(GM, GN, TM, TN, ST, R86, E86, R120, E120)                                                            \
+    SgForm {                                                                                                           \
+        GM, GN, TM, TN, ST, {R86, R120}, { E86, E120 }                                                                 \
+    }
+inline constexpr SgForm kSg[] = {
+#include "gemm_sg_cfgs.inc"
+};
+#undef LAMINA_SG
+constexpr int kTcCount = (int) (sizeof kTc / sizeof kTc[0]);
+constexpr int kSgCount = (int) (sizeof kSg / sizeof kSg[0]);
+/// rows that are not 16-byte aligned: one instance each, plain loads, not priced
+inline constexpr TcForm kTcPlain{2, 2, 2, 2, 32, 3, {0.0, 0.0}, {0.0, 0.0}};
+inline constexpr SgForm kSgPlain{16, 16, 4, 4, 3, {0.0, 0.0}, {0.0, 0.0}};
+
+/// What the driver reports of a card, and what the probe counts; 0 where it is not known (the lineage's card's value
+/// is taken)
+struct Facts {
+    int cc = 0;              // compute capability, 10 major + minor
+    int sms = 0;             // multiprocessors
+    int64_t l2 = 0;          // L2 cache (bytes)
+    int64_t clock_khz = 0;   // the SMs' peak clock
+    int64_t mem_khz = 0;     // the memory's peak clock
+    int bus_bits = 0;        // and its bus's width
+    int mma = 0;             // mma.sync m16n8k16, 16-bit operands and FP32 sums: multiply-adds a clock and SM
+    int ffma = 0;            // FP32 multiply-adds a clock and SM
+    /// the memory's peak rate, bytes a us (two transfers a clock)
+    double mem_rate() const { return 2.0 * (double) mem_khz * (double) bus_bits / 8.0 / 1000.0; }
+};
+
+/// A card as the planner sees it
+struct Device : Facts {
+    char name[64] = {};
+};
+
+/// A lineage's constants as fitted on its card, with that card's facts
+struct Fit {
+    const char* card;
+    const char* key;   // the card's short name, in gemm.cu's description of a card
+    Facts facts;
+    double r_tc;       // products of 16 x 8 x 16 an SM a microsecond, its tensor units busy
+    double r_f32;      // float multiply-adds an SM a microsecond, in thousands
+    double floor;      // a launch (us)
+    double ob;         // a block's start and stores (us): the tensor-core kernel's
+    double ob_f32;     // the float kernel's
+    double red;        // the reduce's bytes a us
+    double dram;       // the card's memory, bytes a us
+    double rows;       // the row kernel: bytes a us through the cache (a row reads W whole)
+    double rows_min;   // its least time (us)
+};
+/// [lineage]: the RTX 3090's (sm_86) and the RTX 5070 Ti's (sm_120), fitted to measured sweeps of the prompt paths'
+/// shapes; the facts are those cards' own, as gemm.cu reads them
+// clang-format off
+inline constexpr Fit kFits[2] = {
+    // card, key, facts (cc, SMs, L2, clock, memory clock, bus, mma, FFMA),
+    //   r_tc,  r_f32, floor, ob,   ob_f32, red,    dram,   rows,  rows_min
+    {"RTX 3090",    "3090",   {86,  82, 6291456,  1695000, 9751000,  384, 256, 128},
+         211.0, 89.0,  7.2,   2.9,  2.7,    1.05e6, 0.65e6, 2.5e6, 13.0},
+    {"RTX 5070 Ti", "5070ti", {120, 70, 50331648, 2572000, 14001000, 256, 256, 128},
+         357.0, 155.0, 6.1,   1.45, 0.6,    4.5e6,  0.71e6, 3.0e6, 8.0},
+};
+// clang-format on
+
+/// The model's constants on a card
+struct Model {
+    int lineage;   // kFits' index, -1: the geometric mean of both
+    double r_tc, r_f32, floor, ob, ob_f32, red, dram, rows, rows_min;
+    double l2;   // bytes
+};
+
+/// The lineage of a compute capability: 8.x the RTX 3090's, 12.x the RTX 5070 Ti's, -1 another
+inline int lineage_of(int cc) { return cc / 10 == 8 ? 0 : cc / 10 == 12 ? 1 : -1; }
+
+/// a / b of two facts, 1 where the card's is not known
+inline double ratio(double card, double fit) { return card > 0 && fit > 0 ? card / fit : 1.0; }
+
+/// A fit's constants on a card: its rates times the ratio of the card's facts to the fit's card's
+inline Model scaled(const Fit& f, const Facts& d, int lineage) {
+    const Facts& a = f.facts;
+    const double clock = (double) (d.clock_khz > 0 ? d.clock_khz : a.clock_khz);
+    const double mma = (double) (d.mma > 0 ? d.mma : a.mma), ffma = (double) (d.ffma > 0 ? d.ffma : a.ffma);
+    const double sms = (double) (d.sms > 0 ? d.sms : a.sms);
+    Model m{};
+    m.lineage = lineage;
+    m.r_tc = f.r_tc * ratio(mma * clock, (double) a.mma * (double) a.clock_khz);
+    m.r_f32 = f.r_f32 * ratio(ffma * clock, (double) a.ffma * (double) a.clock_khz);
+    m.floor = f.floor;
+    m.ob = f.ob * ratio((double) a.clock_khz, clock);   // a block's start and stores: the SM's clocks
+    m.ob_f32 = f.ob_f32 * ratio((double) a.clock_khz, clock);
+    m.red = f.red;
+    m.dram = f.dram * ratio(d.mem_rate(), a.mem_rate());
+    m.rows = f.rows * ratio(sms * clock, (double) a.sms * (double) a.clock_khz);
+    m.rows_min = f.rows_min;
+    m.l2 = (double) (d.l2 > 0 ? d.l2 : a.l2);
+    return m;
+}
+
+/// The model of a card: its lineage's fit on it, or for another lineage the geometric mean of both fits on it
+inline Model model_of(const Facts& d) {
+    const int lin = lineage_of(d.cc);
+    if (lin >= 0) return scaled(kFits[lin], d, lin);
+    const Model a = scaled(kFits[0], d, -1), b = scaled(kFits[1], d, -1);
+    const auto g = [](double x, double y) { return std::sqrt(x * y); };
+    return {-1,
+            g(a.r_tc, b.r_tc),
+            g(a.r_f32, b.r_f32),
+            g(a.floor, b.floor),
+            g(a.ob, b.ob),
+            g(a.ob_f32, b.ob_f32),
+            g(a.red, b.red),
+            g(a.dram, b.dram),
+            g(a.rows, b.rows),
+            g(a.rows_min, b.rows_min),
+            a.l2};
+}
+
+/// A card and its model
+struct Card {
+    Device d;
+    Model m;
+};
+inline Card card_of(const Device& d) { return {d, model_of(d)}; }
+
+/// An instance as price() sees it on a card
+struct Form {
+    int bm, bn;           // rows of X and of W a block
+    int warps, cap;       // a block's warps; the blocks an SM runs at once
+    int bk, es;           // a slab of K; bytes a value
+    double work;          // a slab's: products of 16 x 8 x 16, or float multiply-adds in thousands
+    double rate, share;   // of the card's rate with an SM's units busy; of that with four warps an SM
+};
+template <typename F> Form form_of(const F& f, const Model& m) {
+    const auto by = [&](const double (&v)[2]) { return m.lineage >= 0 ? v[m.lineage] : std::sqrt(v[0] * v[1]); };
+    return {f.bm(),   f.bn(),     f.warps(),  std::max(1, std::min(4, 99000 / f.smem())), f.bk(), f.es(),
+            f.work(), by(f.rate), by(f.share)};
+}
+
+/// An instance's time (us) at a split count by the model: its blocks in rounds over the SMs - as many at once as an
+/// SM holds, then the rest - each round the blocks' work at the instance's rate and their starts and stores; a split's
+/// second launch; never under what the operands and the sums take through the card's memory.
+inline double price(const Card& c, const Form& f, int z, int64_t T, int64_t N, int64_t K) {
+    const Model& m = c.m;
+    const bool f32 = f.es == 4;
+    const int64_t cap = f.cap;
+    const int64_t blocks = ((T + f.bm - 1) / f.bm) * ((N + f.bn - 1) / f.bn) * z;
+    const int64_t slabs = ((K + z - 1) / z + f.bk - 1) / f.bk;
+    const double work = f.work * (double) slabs, r = (f32 ? m.r_f32 : m.r_tc) * f.rate;
+    const int64_t per_sm = (blocks + c.d.sms - 1) / c.d.sms, full = per_sm / cap, rest = per_sm % cap;
+    const auto with = [&](int64_t warps) { return warps >= 8 ? 1.0 : f.share * std::min(1.0, (double) warps / 4.0); };
+    double t = (double) (full * cap) * work / (r * with(cap * f.warps));
+    if (rest > 0) t += (double) rest * work / (r * with(rest * f.warps));
+    t += (double) (full + (rest > 0 ? 1 : 0)) * (f32 ? m.ob_f32 : m.ob) + m.floor;
+    if (z > 1) t += m.floor + (double) (z + 1) * (double) T * (double) N * 4 / m.red;
+    return std::max(t, m.floor + ((double) (T + N) * (double) K * f.es + (double) T * (double) N * 4) / m.dram);
+}
+
+/// The row kernel's time (us): a block a row, each reading X's row and W whole.
+inline double price_rows(const Card& c, int64_t T, int64_t N, int64_t K) {
+    const Model& m = c.m;
+    const double x = (double) T * (double) K * 2;
+    return std::max(m.rows_min, m.floor + std::max(x * (double) (N + 1) / m.rows, x / m.dram));
+}
+
+struct Plan {
+    int cfg = -1;   // the instance's index (-1: the kernel outside the list - the row kernel)
+    int splits = 1;
+    bool t_inner = false;
+};
+
+/// The cheapest of a list's instances at a few split counts, or the kernel outside the list where its time `other`
+/// (us) is less.
+template <typename F, size_t n>
+Plan choose(const Card& c, const F (&list)[n], int64_t T, int64_t N, int64_t K, size_t scratch_bytes, double other) {
+    Plan best;
+    double best_t = other;
+    int es = 2;
+    const size_t part = (size_t) ((T * N + 3) / 4 * 4) * 4;   // a split's partials
+    const int z_room = part > 0 ? (int) std::min<size_t>(scratch_bytes / part, 4096) : 1;
+    for (size_t i = 0; i < n; ++i) {
+        const Form f = form_of(list[i], c.m);
+        es = f.es;
+        const int64_t tiles = ((T + f.bm - 1) / f.bm) * ((N + f.bn - 1) / f.bn);
+        const int z_max = (int) std::max<int64_t>(1, std::min<int64_t>((K + f.bk - 1) / f.bk, z_room));
+        int last = 0;
+        for (const int per : {0, 1, 2, 3, 4, 6, 8}) {   // blocks an SM (0: K whole)
+            int z = per == 0 ? 1 : (int) std::min<int64_t>(z_max, ((int64_t) per * c.d.sms + tiles - 1) / tiles);
+            if (z > 1) {   // as the launch rounds it: a split's K in whole slabs
+                const int64_t kz = ((K + z - 1) / z + f.bk - 1) / f.bk * f.bk;
+                z = (int) ((K + kz - 1) / kz);
+            }
+            if (z == last) continue;
+            last = z;
+            const double t = price(c, f, z, T, N, K);
+            if (t < best_t) {
+                best_t = t;
+                best.cfg = (int) i;
+                best.splits = z;
+            }
+        }
+    }
+    // X's tiles the inner index where W fills the cache or more and X is the smaller: W then comes from the card's
+    // memory once
+    best.t_inner = (double) N * (double) K * es >= c.m.l2 && T < N;
+    return best;
+}
+
+}   // namespace lamina::kernels::gemm_plan
