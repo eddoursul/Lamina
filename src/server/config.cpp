@@ -750,9 +750,9 @@ std::vector<int> engine_gpus(const json& cfg, const std::vector<GpuInfo>& gpus, 
     }
     for (size_t i = 1; i < cards.size(); ++i) tiers.push_back(name(cards[i]));
     std::vector<int> out = {main_gpu};
-    if (tiers.size() == 1 && tiers[0] == "auto") {
+    if (tiers.size() == 1 && tiers[0] == "auto") {   // as the engine's auto: the cards it runs on, three at most
         for (const auto& g : gpus)
-            if (g.index != main_gpu) out.push_back(g.index);
+            if (g.index != main_gpu && (g.cc == 0 || g.cc >= 80) && out.size() <= 3) out.push_back(g.index);
         return out;
     }
     for (const auto& t : tiers) {   // one no card matches the engine leaves out
