@@ -225,7 +225,7 @@ What `-m` sets for each model file beside the defaults below (the examples' conf
 | Flash-Next, ISTA-DASLab's IQ3_S (`iq3_s`) | `--drafter` (the draft layer beside the model), `--kv k8v4` |
 | Flash-Next, the others (`ud-q4_k_xl`) | `--drafter`, `--kv int8`, `--head-split 0` |
 | Qwen3.6 (`qwen36-ud-q4_k_xl`) | `--max-context 65536`, `--drafts-per-step 2` |
-| Qwen3.8-27B (`qwen38-27b-ud-q6_k_m`) | `--max-context auto`, `--prefill 1536`, `--kv q8_0`, `--drafts-per-step 7`, `--spec-min-p 0.3`, `--draft-vocab 65536` |
+| Qwen3.8-27B (`qwen38-27b-ud-q6_k_m`) | `--max-context auto`, `--kv q8_0`, `--drafts-per-step 7`, `--spec-min-p 0.3`, `--draft-vocab 65536` |
 | Hy4-flash (`hy4-flash-q4_k_m`) | `--max-context 524288`, `--kv q8_0`, `--drafts-per-step 4`, `--spec-min-p 0.3` |
 | Inkling 2 (`inkling2-mini-ud-iq4_xs`) | none; the server finds its drafter (`--drafter`) |
 

@@ -378,8 +378,9 @@ examples have the main GPU, then `auto`) the path splits the layers over the few
 the whole model (their settings are the Flash-Next path's: this one sizes its own):
 each takes the layers that fit beside their K/V and its buffers, the last the rest with the output head and the MTP
 block, and each pass hands its activations from one GPU to the next. `--layer-split N,N,..` sets each GPU's layer
-count. A prompt of several chunks (`--prefill`, the 27B's example 1,536 tokens) runs on the GPUs at once: the first
-takes the next chunk while the second runs this one. Split, every Qwen3.6 expert is in VRAM and none takes RAM: on the
+count. A prompt of several chunks (`--prefill`: 2,048 tokens with a split; 1,536 on the development PC's RTX 5070 Ti
+and RTX 3090, 2.8% sooner there, the same over two RTX 3090s) runs on the GPUs at once: the first takes the next
+chunk while the second runs this one. Split, every Qwen3.6 expert is in VRAM and none takes RAM: on the
 development PC, over the RTX 3090 and the RTX 5070 Ti (~4.7 GiB on the second), it generates 1.6-1.7x as fast and
 reads prompts 1.9-3.3x as fast as on the 3090 alone ([COMPARISON.md](COMPARISON.md#qwen36-35b-a3b)). Where no split
 holds every expert, or on one GPU, the main GPU keeps the experts that fit in its VRAM and the CPU computes the rest:

@@ -6,7 +6,6 @@
   ],
   "args": {
     "max-context": "auto",
-    "prefill": 1536,
     "kv": "q8_0",
     "drafts-per-step": 7,
     "spec-min-p": 0.3,
