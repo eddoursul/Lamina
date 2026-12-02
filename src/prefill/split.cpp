@@ -7,6 +7,7 @@
 #include "lamina/core/layer.hpp"
 #include "lamina/core/layout.hpp"
 #include "lamina/core/native_head.hpp"
+#include "lamina/core/peer_link.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -137,8 +138,12 @@ struct PromptSplit::Impl::St final : public SplitOut {
     cudaEvent_t ev_a = nullptr;       // its GPU's last use of the staging buffer
     cudaEvent_t ev_m = nullptr;       // the main GPU's last use of the staging buffer
     float* host_R = nullptr;          // pinned, portable: [max_chunk, hc * n_embd]
-    uint8_t* stage = nullptr;         // pinned, portable
+    uint8_t* stage = nullptr;         // pinned, portable (none with `peer`)
     uint64_t stage_bytes = 0;
+    bool peer = false;   // its GPU and the main one have peer access (core::PeerLinks): stage_copy's copies are direct
+    // (with `peer`) its GPU's stream for the copies it makes, beside cp2: a copy to the main GPU runs at that one's
+    // link's rate, and the residual's pieces on cp2 would wait behind it
+    cudaStream_t cpx = nullptr;
     // its thread and its queue
     std::thread th;
     std::mutex mu;
@@ -165,10 +170,10 @@ struct PromptSplit::Impl::St final : public SplitOut {
         }
         if (dev < 0) return;
         cudaSetDevice(dev);
-        for (cudaStream_t x : {s2, cp2})
+        for (cudaStream_t x : {s2, cp2, cpx})
             if (x) cudaStreamSynchronize(x);
         own_p.reset();
-        for (cudaStream_t x : {s2, cp2})
+        for (cudaStream_t x : {s2, cp2, cpx})
             if (x) cudaStreamDestroy(x);
         for (cudaEvent_t e : ev_in)
             if (e) cudaEventDestroy(e);
@@ -192,6 +197,46 @@ struct PromptSplit::Impl::St final : public SplitOut {
     bool stage_copy(const std::vector<Run>& runs, bool in, std::string& e) {
         int cur = 0;
         cudaGetDevice(&cur);
+        if (peer) {
+            // one copy each, on the stream of the card that makes it (its context has the other's memory: a copy on
+            // the other card's stream the driver would stage through host memory), behind the writer's work so far;
+            // the reader's stream after them, and the writer's next writes to the runs' sources after their reads
+            const int wdev = in ? im->main : dev, rdev = in ? dev : im->main;
+            cudaStream_t ws = in ? back : cp2, rs = in ? cp2 : back;
+            cudaEvent_t wev = in ? ev_m : ev_a, rev = in ? ev_a : ev_m;
+            const int maker = core::PeerLinks::get().maker(wdev, rdev);
+            // the maker's stream: this GPU's cpx, else the main GPU's side's own (`back`, its copies alone)
+            const bool here = maker == dev;
+            cudaStream_t ms = here ? cpx : (in ? ws : rs);
+            cudaSetDevice(wdev);
+            cudaEventRecord(wev, ws);   // the writer's work so far
+            cudaSetDevice(maker);
+            if (ms != ws) cudaStreamWaitEvent(ms, wev, 0);
+            for (const Run& r : runs)
+                if (r.bytes > 0) cudaMemcpyPeerAsync(r.dst, rdev, r.src, wdev, (size_t) r.bytes, ms);
+            // the maker's side's event after the copies, on their stream (its other streams go on: the residual's
+            // pieces on cp2), and the other side's stream behind it: the reader after the copies, the writer's next
+            // writes to the sources after their reads
+            if (maker == rdev) {
+                cudaEventRecord(rev, ms);
+                cudaSetDevice(wdev);
+                cudaStreamWaitEvent(ws, rev, 0);
+                cudaEventRecord(wev, ws);
+            } else {
+                cudaEventRecord(wev, ms);
+                cudaSetDevice(rdev);
+                cudaStreamWaitEvent(rs, wev, 0);
+                cudaEventRecord(rev, rs);
+            }
+            last_read = rev;
+            cudaSetDevice(cur);
+            const cudaError_t x = cudaGetLastError();
+            if (x != cudaSuccess) {
+                e = std::string("prompt split: peer copies: ") + cudaGetErrorString(x);
+                return false;
+            }
+            return true;
+        }
         std::vector<Run> batch;
         uint64_t used = 0;
         auto flush = [&]() -> bool {
@@ -656,10 +701,18 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
             t.stage_bytes = std::max<uint64_t>(
                 64ull << 20, up((uint64_t) (max_chunk + 4 * m.shapes.page_size) * per_cell + (4ull << 20)));
         }
+        // with peer access the copies are direct, and the staging buffer is not made (LAMINA_P2P_SPLIT=0, an A/B:
+        // through it as without peer access)
+        static const bool split_peer = [] {
+            const char* v = std::getenv("LAMINA_P2P_SPLIT");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        t.peer = split_peer && core::PeerLinks::get().maker(main_device, t.dev) >= 0;
+        if (t.peer) ok = ok && cudaStreamCreateWithFlags(&t.cpx, cudaStreamNonBlocking) == cudaSuccess;
         ok = ok &&
              cudaHostAlloc((void**) &t.host_R, (size_t) max_chunk * (size_t) D * 4, cudaHostAllocPortable) ==
                  cudaSuccess &&
-             cudaHostAlloc((void**) &t.stage, (size_t) t.stage_bytes, cudaHostAllocPortable) == cudaSuccess;
+             (t.peer || cudaHostAlloc((void**) &t.stage, (size_t) t.stage_bytes, cudaHostAllocPortable) == cudaSuccess);
         if (!ok) {
             (void) cudaGetLastError();
             cudaSetDevice(main_device);

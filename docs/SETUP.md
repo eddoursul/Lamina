@@ -350,8 +350,17 @@ while its own copies ran at its link's 6.4-6.6.
   between them, both ways (the card behind a chipset above).
 
 The log says each pair's setting with its times (`GPU 1 and GPU 0: peer copies made by GPU 0 ...`); `lamina check`
-lists every two of the PC's cards as `auto` finds them. So far the Qwen3.6 and Qwen3.8-27B layer split's hand-offs take
-it.
+lists every two of the PC's cards as `auto` finds them. The paths that take it:
+
+- Qwen3.6 and Qwen3.8-27B: the layer split's hand-offs, peer copies.
+- Qwen3.8-Flash-Next: a GPU tier whose kernels reach the main GPU's memory stores its rows of a verify window there
+  itself, and the main GPU copies none from host memory (on the development PC the 5070 Ti and the other RTX 3090:
+  generation 3.4% faster with the caches fixed, the same arithmetic); `--prompt-split`'s copies of the stages'
+  weights and cells, peer copies without the pinned staging buffer.
+- Hy4-flash: a GPU tier whose kernels reach the main GPU's memory stores its rows of a layer there itself, and the
+  merge takes none of them from host memory.
+- Inkling 2 Mini: the layer split's crossings, the card with the access reaching across with the kernels that pack
+  and unpack the rows (a token's) or copying a chunk's rows, no pinned memory between the cards.
 
 ## Engine options
 

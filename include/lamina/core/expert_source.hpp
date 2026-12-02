@@ -123,6 +123,10 @@ struct GpuPlanSink {
     int32_t* gpu2_list = nullptr;
     uint32_t* tier_flag[kMaxGpuTiers] = {};
     uint32_t ring = 0, tier_ring[kMaxGpuTiers] = {};
+    /// Per tier, where its rows go in place of `out` (the same rows of parts): the main GPU's own rows of the token
+    /// group, which the tier's kernel stores into over its peer access (core::PeerLinks), so that the main GPU takes
+    /// none from host memory; null: `out`.
+    float* tier_out[kMaxGpuTiers] = {};
     /// This token group's activations as the window's router wrote them (mapped): the rows the pool takes, `xk_stride`
     /// bytes apart, when it takes them so: ggml's Q8_K rows (`pool_takes_q8k`) or the q8_1 rows (`pool_takes_q8_1`),
     /// else null (the pool quantizes the floats); and the q8_1 rows (n_embd / 32 blocks each) the GPU tiers take.

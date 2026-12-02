@@ -3,6 +3,7 @@
 // lamina::inkling2::run and check_args (lamina/inkling2/engine.hpp).
 #include "inkling2_engine.hpp"
 #include "lamina/core/device_memory.hpp"
+#include "lamina/core/peer_link.hpp"
 
 using lamina::program::serve_print;
 
@@ -941,6 +942,9 @@ int load_all(Args& o, Model& m, Spark& spark, Loaded& ld) {
     ld.lo.prefill = o.prefill;
     ld.lo.ram_reserve = (uint64_t) o.copt.ram_reserve_mib << 20;
     const bool own_split = ld.lo.sat_dev < 0;
+    // the split's card's peer copies with this one, checked before the model fills them (a process of its own)
+    if (const int card = ld.lo.sat_dev >= 0 ? ld.lo.sat_dev : ld.lo.split_try; card >= 0 && card != main_dev)
+        lamina::core::PeerLinks::get().check({main_dev, card});
     if (!load(o.model, m, ld.lo, err)) {
         std::fprintf(stderr, "lamina: %s\n", err.c_str());
         return 1;

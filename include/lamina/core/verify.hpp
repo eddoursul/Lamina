@@ -196,6 +196,12 @@ public:
     /// writes its rows into the pool's rows and raises its flag for the token group, and a branch of the window per
     /// tier, forked at the ring, takes them into VRAM while the CPU works.  Set before the first `run`.
     void set_tiers(int n) { n_tiers_ = n; }
+    /// GPU tier `t` stores its rows into the main GPU's rows of the window over its peer access (its context reaches
+    /// the main GPU's memory: core::PeerLinks): the window takes none of its rows from host memory.  Before the
+    /// windows' graphs are made.
+    void set_tier_peer(int t, bool rows) {
+        if (t >= 0 && t < kMaxGpuTiers) tier_peer_[t] = rows;
+    }
     /// `fn` is asked every ~2 ms while the host waits for a ring: on failure the window's waits are released and `run`
     /// returns the reason.  Set before the first `run`.
     void set_watch(WatchFn fn, void* user) {
@@ -319,7 +325,8 @@ private:
     float* xr_ = nullptr;                                 // Hadamard-folded layers: the FFN input rotated (T rows)
     const float *had_sx_ = nullptr, *had_sh_ = nullptr;   // their sign vectors on this GPU, n_embd and n_ff floats
     int64_t xk_stride_ = 0;
-    int n_tiers_ = 0;   // the GPU tiers (set_tiers)
+    int n_tiers_ = 0;                     // the GPU tiers (set_tiers)
+    bool tier_peer_[kMaxGpuTiers] = {};   // (set_tier_peer)
     uint32_t* tier_flag(int grp, int t) const { return io_.flag2.h + (size_t) (grp * kMaxGpuTiers + t) * 16; }
     int32_t* list2_ = nullptr;
     int64_t list2_stride_ = 0;

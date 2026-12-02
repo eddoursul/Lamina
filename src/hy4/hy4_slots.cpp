@@ -3,6 +3,9 @@
 // and launch, the usage profile they start from and save.
 #include "hy4_engine.hpp"
 #include "lamina/core/device_memory.hpp"
+#include "lamina/core/peer_link.hpp"
+
+#include <cstdlib>
 
 namespace lamina::hy4 {
 
@@ -79,6 +82,21 @@ void Engine::place_slots(double main_gib, const std::vector<int>& tier_devs) {
     CK(cudaGetDeviceProperties(&pr, main_dev));
     g0.name = pr.name;
     gpus.push_back(std::move(g0));
+    // the tiers' pairs with the main GPU (core::PeerLinks): a tier whose kernels reach its memory stores its rows into
+    // the layer's `parts` there, and the merge takes none of them from host memory (LAMINA_P2P_TIER_ROWS=0, an A/B:
+    // through h_out)
+    if (!tier_devs.empty()) {
+        std::vector<std::pair<int, int>> crossings;
+        for (const int d : tier_devs) {
+            crossings.emplace_back(d, main_dev);
+            crossings.emplace_back(main_dev, d);
+        }
+        lamina::core::PeerLinks::get().setup(crossings, "the GPU tiers' rows");
+    }
+    static const bool tier_rows = [] {
+        const char* v = std::getenv("LAMINA_P2P_TIER_ROWS");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
     for (const int d : tier_devs) {
         lamina::core::DeviceScope ds(d, main_dev);
         Gpu t;
@@ -101,7 +119,8 @@ void Engine::place_slots(double main_gib, const std::vector<int>& tier_devs) {
         t.out_d = dalloc<float*>(1);
         t.flag_d = dalloc<uint32_t*>(1);
         t.counter_d = dalloc<unsigned>(1);
-        float* out = h_out_d;
+        t.peer_rows = tier_rows && lamina::core::PeerLinks::get().reaches(d, main_dev);
+        float* out = t.peer_rows ? parts : h_out_d;
         uint32_t* none = nullptr;
         CK(cudaMemcpy(t.out_d, &out, sizeof out, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(t.flag_d, &none, sizeof none, cudaMemcpyHostToDevice));

@@ -329,7 +329,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (s.n_groups[t] <= 0) continue;
             s.ok = xa != nullptr &&
                    s.d->tiers[t].gpu->submit(s.d->layers, xa, xs, s.n_tok, s.k, s.slots[t], s.starts[t], s.entries[t],
-                                             s.n_groups[t], s.out, S.tier_flag[t], S.ring, s.d->tier_err);
+                                             s.n_groups[t], S.tier_out[t] != nullptr ? S.tier_out[t] : s.out,
+                                             S.tier_flag[t], S.ring, s.d->tier_err);
             if (s.ok) S.tier_ring[t] = S.ring;
         }
     };

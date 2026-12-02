@@ -3,6 +3,7 @@
 // the drafter's host part, the forwards' host part; env_on.
 #include "inkling2_engine.hpp"
 #include "lamina/core/device_memory.hpp"
+#include "lamina/core/peer_link.hpp"
 
 namespace lamina::inkling2 {
 
@@ -531,6 +532,14 @@ void Engine::init(const Model& model, int64_t max_ctx, bool q8, bool grow_cells,
     if (sat) {
         sat->pack_main = dzero<float>((size_t) ik::kCarry * kMaxT * N);
         sat->pin = hzero<float>((size_t) ik::kCarry * kMaxT * N);
+        // the crossings both ways: the pair's peer access (LAMINA_P2P_INK_CROSS=0, an A/B: through pinned memory)
+        lamina::core::PeerLinks::get().setup({{main_dev, sat->dev}, {sat->dev, main_dev}},
+                                             "the layer split's crossings");
+        const char* pv = std::getenv("LAMINA_P2P_INK_CROSS");
+        const lamina::core::PeerLinks& pl = lamina::core::PeerLinks::get();
+        cross_peer = (pv == nullptr || std::atoi(pv) != 0) && pl.maker(main_dev, sat->dev) >= 0;
+        cross_pull[1] = pl.maker(main_dev, sat->dev) == sat->dev;   // to the split's card
+        cross_pull[0] = pl.maker(sat->dev, main_dev) == main_dev;   // back
         use_card(true);   // (a rows' start-up work goes to the current card's stream)
         make_rows(sat->D, kMaxT, false);
         use_card(false);

@@ -1425,6 +1425,19 @@ void Engine::cross(Rows& R, int T, int v) {
     a.T = T;
     Rows& from = at_sat ? sat_rows(R) : R;
     Rows& to = there ? sat_rows(R) : R;
+    const int from_dev = at_sat ? sat->dev : main_dev, to_dev = there ? sat->dev : main_dev;
+    const bool pull = cross_pull[there ? 1 : 0];   // the receiver makes the copies (on its stream)
+    if (R.batch && cross_peer) {                   // a chunk's rows: each buffer straight into the other card's
+        const size_t row = (size_t) T * (size_t) N;
+        float* src[ik::kCarry];
+        const int nb = carry_list(from, v, src);
+        (void) carry_list(to, v, a.buf);
+        if (pull) carry(there);   // (this card's rows are through: the other card reads them)
+        for (int i = 0; i < nb; ++i) CK(cudaMemcpyPeerAsync(a.buf[i], to_dev, src[i], from_dev, row * 4, st));
+        if (!pull) carry(there);
+        CK(cudaMemcpyAsync(to.step_d, R.step_h, (size_t) (R.cap + 4) * 4, cudaMemcpyHostToDevice, st));
+        return;
+    }
     if (R.batch) {   // a chunk's rows: each buffer through pinned memory as it lies
         const size_t row = (size_t) T * (size_t) N;
         const int nb = carry_list(from, v, a.buf);
@@ -1438,11 +1451,16 @@ void Engine::cross(Rows& R, int T, int v) {
         return;
     }
     const int n = carry_list(from, v, a.buf);
-    a.pack = at_sat ? sat->pack : sat->pack_main;
+    float* const from_pack = at_sat ? sat->pack : sat->pack_main;
+    float* const to_pack = there ? sat->pack : sat->pack_main;
+    // with peer access no copy (one between the cards cannot be captured into a graph here): the card that has it
+    // reaches across with the kernel it runs anyway - the sender's packing stores into the other card's pack, or the
+    // receiver's unpacking loads from this card's (the segments' order, an event between them, orders the two)
+    a.pack = cross_peer && !pull ? to_pack : from_pack;
     const dim3 grid((unsigned) ((N / 4 + ik::kTB - 1) / ik::kTB), (unsigned) T, (unsigned) n);
     ik::carry_kernel<true><<<grid, ik::kTB, 0, st>>>(a);
     const size_t bytes = (size_t) n * (size_t) T * (size_t) N * 4;
-    CK(cudaMemcpyAsync(sat->pin, a.pack, bytes, cudaMemcpyDeviceToHost, st));
+    if (!cross_peer) CK(cudaMemcpyAsync(sat->pin, a.pack, bytes, cudaMemcpyDeviceToHost, st));
     if (capturing) {
         Seg sg;
         sg.cross = there ? 1 : 0;
@@ -1451,8 +1469,8 @@ void Engine::cross(Rows& R, int T, int v) {
     carry(there);
     if (capturing) CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
     (void) carry_list(to, v, a.buf);
-    a.pack = there ? sat->pack : sat->pack_main;
-    CK(cudaMemcpyAsync(a.pack, sat->pin, bytes, cudaMemcpyHostToDevice, st));
+    a.pack = cross_peer && pull ? from_pack : to_pack;
+    if (!cross_peer) CK(cudaMemcpyAsync(a.pack, sat->pin, bytes, cudaMemcpyHostToDevice, st));
     ik::carry_kernel<false><<<grid, ik::kTB, 0, st>>>(a);
     CK(cudaMemcpyAsync(to.step_d, R.step_h, (size_t) (R.cap + 4) * 4, cudaMemcpyHostToDevice, st));
 }

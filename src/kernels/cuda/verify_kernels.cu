@@ -228,7 +228,7 @@ __global__ void fetch_listed_rows_kernel(const int32_t* list, const float4* src,
     if (i < lo || i >= hi) return;
     const int r = list[4 + i];
     if (first) list_dev[4 + i] = r;
-    if (r < 0 || r >= cap) return;
+    if (src == nullptr || r < 0 || r >= cap) return;   // (no src: the list words alone)
     const long long step = (long long) gridDim.x * blockDim.x;
     for (long long c = (long long) blockIdx.x * blockDim.x + threadIdx.x; c < n4; c += step)
         dst[r * n4 + c] = src[r * n4 + c];
@@ -320,7 +320,8 @@ void fetch_listed_rows(const int32_t* list, const float* src, float* dst, int32_
                        void* stream, int part) {
     if (cap <= 0) return;
     const long long n4 = n_embd / 4;
-    fetch_listed_rows_kernel<<<dim3((unsigned) ((n4 + 255) / 256), (unsigned) cap), 256, 0, (cudaStream_t) stream>>>(
+    const unsigned bx = src == nullptr ? 1u : (unsigned) ((n4 + 255) / 256);
+    fetch_listed_rows_kernel<<<dim3(bx, (unsigned) cap), 256, 0, (cudaStream_t) stream>>>(
         list, (const float4*) src, (float4*) dst, list_dev, cap, n4, part);
     check("fetch_listed_rows");
 }

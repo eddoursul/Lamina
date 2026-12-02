@@ -655,7 +655,10 @@ struct Engine {
         unsigned long long* grp_ptr = nullptr;
         int32_t *grp_start = nullptr, *n_groups = nullptr, *ent_dst = nullptr, *ent_tok = nullptr;
         float* rows_d = nullptr;
-        float** out_d = nullptr;       // h_out's address (the mapping's, the same on every GPU)
+        float** out_d = nullptr;       // h_out's address (the mapping's, the same on every GPU), or with peer_rows
+                                       // the main GPU's `parts`
+        bool peer_rows = false;        // its rows stored into the main GPU's `parts` by its kernel (its context
+                                       // reaches that memory: core::PeerLinks), none merged from h_out
         uint32_t** flag_d = nullptr;   // null: native_expert_rows_out raises no flag
         unsigned* counter_d = nullptr;
         std::map<int, cudaGraphExec_t> graphs;   // layer * 16 + rows

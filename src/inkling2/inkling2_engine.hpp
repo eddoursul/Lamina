@@ -421,6 +421,11 @@ struct Engine : CardState {
         float *pack = nullptr, *pack_main = nullptr;   // the rows on their way: there, and on this card,
         float* pin = nullptr;                          // and in pinned memory between the two
     };
+    // the split's crossings as peer copies, one card's buffers straight into the other's (the pair's peer access:
+    // core::PeerLinks), the pinned memory between them left out; not the staged prompt's (stage_a, stage_b).  The
+    // card whose context has the other's memory moves the rows: the receiver (it reads across: its unpacking, or a
+    // chunk's copies on its stream) where cross_pull[there], else the sender
+    bool cross_peer = false, cross_pull[2] = {};
     std::unique_ptr<Sat> sat;
     bool at_sat = false;
     int carry_n = 0;                    // the rows a crossing carries at most, a token's (carry_most)

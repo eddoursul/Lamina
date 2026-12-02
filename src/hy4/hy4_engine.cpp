@@ -876,7 +876,8 @@ void Engine::cpu_part(Layer& l, int T) {
         int holder = -1;
         for (size_t gi = 0; gi < l.held.size() && holder < 0; ++gi)
             if (l.held[gi].n > 0 && l.held[gi].slot_of[(size_t) ex] >= 0) holder = (int) gi;
-        h_miss[e] = holder != 0;
+        // (a tier with peer access stored its rows into `parts` itself: not merged from h_out)
+        h_miss[e] = holder != 0 && !(holder > 0 && gpus[(size_t) holder].peer_rows);
         if (holder >= 0) ++gpus[(size_t) holder].hits;
         if (holder > 0) tier_used[(size_t) holder] = 1;
         if (holder < 0) ++n_miss;

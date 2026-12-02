@@ -70,7 +70,9 @@ const std::vector<OptionHelp>& engine_options() {
          "or both: the driver makes a peer copy with the card that has it, the sender where both do), kept for the "
          "boot; off: through host memory; RULES name pairs, CARD+CARD=MODE comma-separated, the first that names a "
          "pair deciding it, * any card; MODE auto, off, both, or a card of the pair (its context alone: it makes every "
-         "copy between them). So far the Qwen3.6 and Qwen3.8-27B layer split's hand-offs take it"},
+         "copy between them). The paths that take it: the Qwen3.6 and Qwen3.8-27B layer split's hand-offs, Flash-Next's and "
+         "Hy4-flash's GPU tiers' rows (stored into the main GPU's memory), --prompt-split's copies, Inkling 2's layer "
+         "split's crossings"},
 
         {"", "", 0, "The tiers and the CPU"},
         {"--clocks-hold", "TIME", S,

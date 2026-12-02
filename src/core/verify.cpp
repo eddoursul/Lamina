@@ -1043,7 +1043,9 @@ bool Verifier::WindowRecorder::ring_branches(int64_t l, int grp) {
         }
         wait_flag_ge(ver.io_.flag2.d + (size_t) (grp * kMaxGpuTiers + t) * 16, (uint32_t) (l * G + grp + 1),
                      ver.g2s_[t]);
-        fetch_listed_rows(ver.io_.list2.d + grp * ver.list2_stride_, ver.io_.ymiss.d + (size_t) tb * K * N,
+        // its rows (a tier with peer access stored them into hit_out before its flag: the list's words alone)
+        fetch_listed_rows(ver.io_.list2.d + grp * ver.list2_stride_,
+                          ver.tier_peer_[t] ? nullptr : ver.io_.ymiss.d + (size_t) tb * K * N,
                           ver.hit_out_ + (size_t) tb * K * N, ver.list2_ + grp * ver.list2_stride_, (int) (n * K), N,
                           ver.g2s_[t], t);
         stamp(l, WindowProfile::kLayerStamps + 1 + t, ver.g2s_[t]);
@@ -1565,6 +1567,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         cur_group_ = grp;
         set_plan_slot(grp);
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
+        for (int t = 0; t < n_tiers_; ++t)   // a tier with peer access: its rows into the group's own on the GPU
+            sink_.tier_out[t] = tier_peer_[t] ? hit_out_ + (size_t) tb * (size_t) ss.k * (size_t) g.n_embd : nullptr;
         sink_.x1 = io_.xq1.h + (size_t) tb * (size_t) (g.n_embd / 32) * kQ8_1Bytes;
         // the rows the pool takes and their stride, chosen together
         sink_.xk = nullptr;

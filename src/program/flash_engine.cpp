@@ -25,6 +25,7 @@
 #include "lamina/core/native_dense.hpp"
 #include "lamina/core/native_head.hpp"
 #include "lamina/core/pack_image.hpp"
+#include "lamina/core/peer_link.hpp"
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/core/prompt_marks.hpp"
 #include "lamina/core/session.hpp"
@@ -874,6 +875,8 @@ int FlashEngine::probe_tiers() {
     const auto p0 = std::chrono::steady_clock::now();
     std::vector<int> probe_devs = rv.tier_gpus;
     probe_devs.push_back(rv.main_gpu);
+    // their peer copies too, before the caches fill the cards (a process of its own, kept for the boot)
+    if (probe_devs.size() > 1) lamina::core::PeerLinks::get().check(probe_devs);
     auto probe = lamina::core::probe_gpus(probe_devs, rv.main_gpu);
     rv.prompt_transfer.resize(gpus.size());
     for (size_t i = 0; i < probe_devs.size(); ++i) {
@@ -1667,6 +1670,15 @@ int FlashEngine::make_tiers() {
         rv.tier_gpus.clear();
         for (int t = 0; t < n_tiers; ++t) rv.tier_gpus.push_back(tiers[(size_t) t].gpu.device());
         rv.second_gpu = n_tiers > 0 ? rv.tier_gpus[0] : -1;
+        // the pairs' peer access (core::PeerLinks): each tier's rows to the main GPU, and the prompt path's copies
+        // both ways (its share, the prompt split's stages)
+        std::vector<std::pair<int, int>> crossings;
+        for (const int dev : rv.tier_gpus) {
+            crossings.emplace_back(dev, rv.main_gpu);
+            crossings.emplace_back(rv.main_gpu, dev);
+        }
+        if (!crossings.empty())
+            lamina::core::PeerLinks::get().setup(crossings, "the GPU tiers' rows and the prompt path's copies");
     }
     // --prompt-tiers 2: the main GPU's prompt buffers hold a later tier's sums too
     prompt_helpers = rv.prompt_tiers >= 2 && n_tiers >= 2 && !rv.no_prompt_offload ? 1 : 0;
@@ -1990,6 +2002,15 @@ void FlashEngine::hook_verifier(lamina::core::Verifier& ver) {
     if (n_tiers > 0) {
         ver.set_tiers(n_tiers);
         ver.set_watch(&drive_watch, &drive);
+        // a tier whose kernels reach the main GPU's memory stores its rows there (LAMINA_P2P_TIER_ROWS=0, an A/B:
+        // through host memory as without peer access)
+        static const bool tier_rows = [] {
+            const char* v = std::getenv("LAMINA_P2P_TIER_ROWS");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        for (int t = 0; t < n_tiers; ++t)
+            ver.set_tier_peer(t, tier_rows &&
+                                     lamina::core::PeerLinks::get().reaches(rv.tier_gpus[(size_t) t], rv.main_gpu));
     }
     if (drive.tier1 != nullptr || !drive.paced.empty()) {   // the tiers' updates start at the tail
         ver.set_tail(&drive_tail, &drive);

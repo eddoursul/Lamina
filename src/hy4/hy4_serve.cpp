@@ -3,6 +3,7 @@
 #include "hy4_dfly_file.hpp"
 #include "hy4_engine.hpp"
 #include "lamina/core/device_memory.hpp"
+#include "lamina/core/peer_link.hpp"
 
 using lamina::program::serve_print;
 
@@ -829,6 +830,13 @@ int run_engine(int argc, char** argv, bool check_only) {
 #else
         o.arena_pin = 1e6;
 #endif
+    }
+    // the tiers' peer copies with the main GPU, checked before the model fills them (a process of its own)
+    if (!o.tier_devs.empty()) {
+        std::vector<int> devs{0};
+        (void) cudaGetDevice(&devs[0]);
+        devs.insert(devs.end(), o.tier_devs.begin(), o.tier_devs.end());
+        lamina::core::PeerLinks::get().check(devs);
     }
     if (!load(o.model, m, 8, o.arena_pin, o.use_mtp && o.dfly_path.empty(), o.file_cache, {o.profile_save, o.profile},
               o.serve, err) ||

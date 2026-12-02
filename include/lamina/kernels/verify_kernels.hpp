@@ -67,7 +67,7 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
 /// words 1-3 unwritten).  At most `cap` rows; rows outside [0, cap) are not copied.  `part` >= 0 takes only that
 /// part's entries, [end of the part before (0 for part 0), its end), and their list words: the GPU tiers' rows of a
 /// verify window's layer, each tier's taken on a branch of its own once its flag rises, while the CPU works.  -1: the
-/// whole list.
+/// whole list.  `src` null: the list words alone (a tier that stored its rows into `dst` itself, over peer access).
 void fetch_listed_rows(const int32_t* list, const float* src, float* dst, int32_t* list_dev, int cap, int64_t n_embd,
                        void* stream, int part = -1);
 /// ptr[k] = base + k * blob_bytes for k < *n (the staged copies `fetch_blobs` made).
