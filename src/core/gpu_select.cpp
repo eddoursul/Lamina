@@ -2,6 +2,7 @@
 #include "lamina/core/gpu_select.hpp"
 
 #include "lamina/core/cuda_fault.hpp"
+#include "lamina/platform/notice.hpp"
 
 #include <cuda_runtime.h>
 
@@ -437,12 +438,25 @@ bool GpuClocks::add(int device, const std::string& spec, std::string& why) {
         return false;
     }
     g.nvml = Nvml::get().handle(info_of(device).bus_id);
+    // Tried once here, at the start: a card whose lock the driver refuses (the rights it needs, a card without one)
+    // runs at the driver's clocks from the start, said on the console, and is left out of the locks.
+    std::string refused;
+    if (!nvml_lock(g, true, &refused) || !nvml_lock(g, false, &refused)) {
+        platform::notice("GPU " + std::to_string(device) + " (" + info_of(device).name +
+                         "): its clocks are not locked (" + refused + "): it runs at the driver's clocks");
+        return true;
+    }
     gpus_.push_back(g);
     return true;
 }
 
-// One GPU's locks set or released; false when refused (said once: `off`), and then nothing of it stays locked.
-bool GpuClocks::set_one(const Gpu& g, bool lock) {
+bool GpuClocks::locks(int device) const {
+    return std::any_of(gpus_.begin(), gpus_.end(), [device](const Gpu& g) { return g.device == device; });
+}
+
+// One GPU's locks set or released by NVML; false when refused, with `why`: the clock, NVML's reason and what it needs
+// (then nothing of it stays locked).
+bool GpuClocks::nvml_lock(const Gpu& g, bool lock, std::string* why) {
     const Nvml& n = Nvml::get();
     int r = -1;
     const char* clock = "graphics";   // the one a refusal is about
@@ -465,13 +479,21 @@ bool GpuClocks::set_one(const Gpu& g, bool lock) {
     if (r == 0) return true;
     // 4: NVML_ERROR_NO_PERMISSION.  NVML documents the graphics clock's lock from Volta on (the RTX 20 series) and the
     // memory clock's from Ampere on (the RTX 30 series), "Not Supported" for a card without one.
+    if (why != nullptr)
+        *why = std::string(lock ? "its " : "the release of its ") + clock + " clock's lock: " +
+               (!nvml || r < 0       ? "no NVML (the NVIDIA driver's nvidia-ml library)"
+                : n.error != nullptr ? n.error(r)
+                                     : "NVML refused") +
+               (r == 4 ? ": the lock needs administrator rights, root on Linux" : "");
+    return false;
+}
+
+// One GPU's locks set or released; false when refused (said once: `off`), and then nothing of it stays locked.
+bool GpuClocks::set_one(const Gpu& g, bool lock) {
+    std::string why;
+    if (nvml_lock(g, lock, &why)) return true;
     if (lock && !st_->off.exchange(true))
-        std::fprintf(stderr, "lamina: GPU %d's %s clock could not be locked (%s%s): it runs at the driver's clocks\n",
-                     g.device, clock,
-                     g.nvml == nullptr || r < 0 ? "no NVML"
-                     : n.error != nullptr       ? n.error(r)
-                                                : "NVML refused",
-                     r == 4 ? ": the lock needs administrator rights, root on Linux" : "");
+        std::fprintf(stderr, "lamina: GPU %d: %s: it runs at the driver's clocks\n", g.device, why.c_str());
     return false;
 }
 

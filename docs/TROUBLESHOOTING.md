@@ -60,6 +60,14 @@ less than UD-Q4_K_XL. With GPUs of ample VRAM, a card's `vram-only=auto` in `"gp
 instead of in RAM as the RAM needs ([SETUP.md](SETUP.md#the-gpus)). Qwen3.6's experts take RAM only when they do not
 all fit in VRAM: more GPUs (cards in `"gpu"`) or a shorter context avoid it.
 
+**Lines at the start that name a feature the system refuses.** The start goes on without it, and the line says why
+and how to have it; each is below.
+
+**"GPU N (...): its clocks are not locked (...): it runs at the driver's clocks".** A card's `clocks=` in `"gpu"`
+locks its clocks through NVML while the engine works, and the driver refused it: the lock needs administrator rights
+(root on Linux). The card runs as without `clocks=` (a tier with little work answers later). Start the server as
+administrator (root) for the lock, or take `clocks=` out.
+
 **"RAM is tight: ...", or the PC pages heavily.** The model fits, but less than 6 GiB of RAM would stay available
 beside it: other programs hold the rest, or the model leaves little. Windows pages them out to disk while the model
 runs, and Linux may end the engine. Close other programs, or use a smaller quant.

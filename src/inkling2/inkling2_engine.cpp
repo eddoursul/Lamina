@@ -522,8 +522,9 @@ void Engine::init(const Model& model, int64_t max_ctx, bool q8, bool grow_cells,
         // The first card's own lock, held through every request: a card that works a part of the time (a split's,
         // or beside the CPU's experts) is left by the driver at one clock or another.
         std::string why;
-        main_locked = clocks.add(main_dev, main_clocks, why);
-        if (!main_locked)
+        const bool form = clocks.add(main_dev, main_clocks, why);
+        main_locked = form && clocks.locks(main_dev);   // (one the driver refuses: said at the add)
+        if (!form)
             std::fprintf(stderr, "lamina: --main-gpu-clocks %s: %s: GPU %d keeps the driver's clocks\n",
                          main_clocks.c_str(), why.c_str(), main_dev);
     }

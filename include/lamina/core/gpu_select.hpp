@@ -108,8 +108,12 @@ public:
     /// `spec` as "<graphics min>-<graphics max>/<memory>" MHz ("1395-2100/9751"; a memory clock of 0 leaves that
     /// one to the driver): that lock for `device` (a CUDA ordinal).  False with `why` for another form; values
     /// outside the card's range are NVML's to judge, and it takes them without a word (above the range: the card's
-    /// top clocks; below it: no lock).  Before the first hold().
+    /// top clocks; below it: no lock).  The lock is tried once here (set and released): one the driver refuses (the
+    /// rights it needs, a card without one) is said on the console (platform::notice) and left out, the card at the
+    /// driver's clocks, and add() returns true (locks(device) false).  Before the first hold().
     bool add(int device, const std::string& spec, std::string& why);
+    /// Whether `device` has a lock of its own: added and not refused at the start.
+    bool locks(int device) const;
     /// Generation nears or runs: the locks are set unless they are, and a release that was coming is off.  Returns at
     /// once.
     void hold();
@@ -138,6 +142,7 @@ private:
     void start();
     bool set(bool lock);
     bool set_one(const Gpu& g, bool lock);
+    static bool nvml_lock(const Gpu& g, bool lock, std::string* why);
     std::vector<Gpu> gpus_;
     State* st_ = nullptr;
 };

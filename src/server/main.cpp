@@ -31,6 +31,7 @@
 
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/model_check.hpp"
+#include "lamina/platform/notice.hpp"
 #include "lamina/program/engine.hpp"
 
 #include <atomic>
@@ -921,11 +922,14 @@ Started start_engine(json& cfg, const json& file_cfg, const ServerOptions& so, c
         st.bench_log_from = ec ? 0 : (uint64_t) size;
     }
     const bool offline = jget(cfg, "offline") == true;
-    apply_engine_env(cfg, offline);           // the engine runs in this process: its environment is this one
-    show_vision_gpu(cfg, gpus);               // and the image encoder's
-    if (!log.empty()) redirect_stderr(log);   // the engine's messages go to its log; the server's stay here
-    st.monitor_gpus = engine_gpus(cfg);       // in the config's "env", before the
-                                              // engine and the image encoder start
+    apply_engine_env(cfg, offline);   // the engine runs in this process: its environment is this one
+    show_vision_gpu(cfg, gpus);       // and the image encoder's
+    if (!log.empty()) {   // the engine's messages go to its log; the server's stay here, with the engine's notices
+        redirect_stderr(log);
+        lamina::platform::set_notice_sink([](const std::string& text) { log_line(text); });
+    }
+    st.monitor_gpus = engine_gpus(cfg);   // in the config's "env", before the
+                                          // engine and the image encoder start
     st.sampling_defaults = sampling_defaults_from_config(cfg);
     if (!st.sampling_defaults.empty()) log_line("sampling defaults from the config: " + items(st.sampling_defaults));
     std::vector<std::string> args = engine_args(cfg);

@@ -221,6 +221,7 @@ add_test(NAME gguf_reader_test COMMAND gguf_reader_test)
 if(LAMINA_ENABLE_CUDA)
   add_library(lamina_core STATIC src/platform/memory.cpp src/core/weights.cpp src/core/layout.cpp
                                  src/platform/console_quit.cpp src/platform/slice_read.cpp src/platform/spill.cpp
+                                 src/platform/notice.cpp
                                  src/core/disk_tier.cpp src/core/cuda_fault.cpp src/core/gguf_loader.cpp
                                  src/core/graph_dump.cpp src/core/device_memory.cpp)
   target_include_directories(lamina_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

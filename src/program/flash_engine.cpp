@@ -1617,8 +1617,9 @@ int FlashEngine::make_tiers() {
                     std::fprintf(stderr, "lamina: the %s GPU's clocks %s: %s\n", kTierName[t], cs.c_str(), why.c_str());
                     return 2;
                 }
-                std::fprintf(stderr, "lamina: %s GPU %d: its clocks locked at %s MHz while the engine generates\n",
-                             kTierName[t], dev, cs.c_str());
+                if (clocks.locks(dev))
+                    std::fprintf(stderr, "lamina: %s GPU %d: its clocks locked at %s MHz while the engine generates\n",
+                                 kTierName[t], dev, cs.c_str());
             }
             if (ok) {
                 drive.d.tiers[t].gpu = &gp;
