@@ -237,7 +237,7 @@ if(LAMINA_ENABLE_CUDA)
                                  src/platform/console_quit.cpp src/platform/slice_read.cpp src/platform/spill.cpp
                                  src/platform/notice.cpp
                                  src/core/disk_tier.cpp src/core/cuda_fault.cpp src/core/gguf_loader.cpp
-                                 src/core/graph_dump.cpp src/core/device_memory.cpp)
+                                 src/core/graph_dump.cpp src/core/device_memory.cpp src/core/peer_link.cpp)
   target_include_directories(lamina_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # CUDA::cudart_static is PUBLIC because host translation units call the runtime: the .cu sources get cudart through
   # the CUDA language rules, a .cpp does not.
@@ -355,6 +355,9 @@ if(LAMINA_ENABLE_CUDA)
 
   add_executable(adaptive_policy_test tests/core/adaptive_policy_test.cpp)
   add_executable(transfer_policy_test tests/prefill/transfer_policy_test.cpp)
+  # peer_link's choice of peer access between two GPUs on times measured (lamina/core/peer_link.hpp; CPU only)
+  add_executable(peer_pick_test tests/core/peer_pick_test.cpp)
+  target_include_directories(peer_pick_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # the matrix products' planner on cards described by hand (src/kernels/cuda/gemm_plan.hpp, host code alone)
   add_executable(gemm_plan_test tests/kernels/gemm_plan_test.cpp)
   target_include_directories(gemm_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda)
@@ -430,6 +433,7 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME inkling2_marks_test COMMAND inkling2_marks_test)
     add_test(NAME adaptive_policy_test COMMAND adaptive_policy_test)
     add_test(NAME transfer_policy_test COMMAND transfer_policy_test)
+    add_test(NAME peer_pick_test COMMAND peer_pick_test)
     add_test(NAME gemm_plan_test COMMAND gemm_plan_test)
     add_test(NAME deterministic_adapt_help COMMAND lamina-engine --deterministic-adapt --help-all)
     set_tests_properties(deterministic_adapt_help PROPERTIES
@@ -1155,7 +1159,7 @@ if(LAMINA_BUILD_TESTS)
              platform_spill_test pretokenize_parity tokenizer_test sha256_base64_test
              ple_reader_selftest model_config_test params_test bench_test remote_model_test media_path_test
              engine_peer_test prometheus_test
-             cpu_floor_test q8_0_rows_test f16_bits_test)
+             cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test)
     if(TEST ${_t})
       set_tests_properties(${_t} PROPERTIES LABELS cpu)
     endif()

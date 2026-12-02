@@ -68,6 +68,14 @@ locks its clocks through NVML while the engine works, and the driver refused it:
 (root on Linux). The card runs as without `clocks=` (a tier with little work answers later). Start the server as
 administrator (root) for the lock, or take `clocks=` out.
 
+**"GPU A and GPU B have no peer access (...): the layer split's hand-offs between them go through host memory ...".**
+A layer split (Qwen3.6, Qwen3.8-27B) hands each pass's activations from one card to the next. Without peer access
+each hand-off is the driver's copy out to host memory and back in: on the development PC (an RTX 3090 and an RTX
+5070 Ti, 4 PCIe lanes on the 3090) a pass's rows took 17 us against 14 with peer copies, a 2,048-token chunk's
+5.5 GB/s against 7.1. Peer access comes with NVLink and with drivers that offer it over PCIe; GeForce cards have it
+only under Linux, with a P2P-enabled open kernel module and the IOMMU in passthrough (`iommu=pt`). The engine runs
+the same either way.
+
 **"RAM is tight: ...", or the PC pages heavily.** The model fits, but less than 6 GiB of RAM would stay available
 beside it: other programs hold the rest, or the model leaves little. Windows pages them out to disk while the model
 runs, and Linux may end the engine. Close other programs, or use a smaller quant.

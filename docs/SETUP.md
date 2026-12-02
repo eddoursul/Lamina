@@ -379,7 +379,12 @@ examples have the main GPU, then `auto`) the path splits the layers over the few
 the whole model (their settings are the Flash-Next path's: this one sizes its own):
 each takes the layers that fit beside their K/V and its buffers, the last the rest with the output head and the MTP
 block, and each pass hands its activations from one GPU to the next. `--layer-split N,N,..` sets each GPU's layer
-count. A prompt of several chunks (`--prefill`: 2,048 tokens with a split; 1,536 on the development PC's RTX 5070 Ti
+count. A hand-off is a copy between the cards: where CUDA gives them peer access, the start times a pass's and a
+chunk's copy each way that access can be given (the first card's context, the second's, both: the driver makes a
+peer copy with the card that has it) against the driver's staging through host memory, and keeps the fastest (the
+log's `GPU A > GPU B: ...` line; `LAMINA_P2P=0` keeps the staging). A card behind a chipset can take another card's
+stores at a third of the staging's rate while its own copies run at its link's, so the measurement, not the access,
+decides. A prompt of several chunks (`--prefill`: 2,048 tokens with a split; 1,536 on the development PC's RTX 5070 Ti
 and RTX 3090, 2.8% sooner there, the same over two RTX 3090s) runs on the GPUs at once: the first takes the next
 chunk while the second runs this one. Split, every Qwen3.6 expert is in VRAM and none takes RAM: on the
 development PC, over the RTX 3090 and the RTX 5070 Ti (~4.7 GiB on the second), it generates 1.6-1.7x as fast and
