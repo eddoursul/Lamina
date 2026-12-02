@@ -5,7 +5,7 @@ is experts, and each token uses 10 of a layer's 512. Lamina keeps all of them in
 on the GPUs, computes the rest on the CPU beside the GPUs, and checks several tokens in each pass of the model. This
 page describes the parts; the options named here are in [PARAMETERS.md](PARAMETERS.md), the measured speeds in
 [COMPARISON.md](COMPARISON.md). The figures were measured on the development PC with an RTX 3090 as the main GPU and an
-RTX 5070 Ti and an RTX 5060 Ti as tiers, Ryzen 7 9700X, DDR5-5600.
+RTX 5070 Ti and a second RTX 3090 as tiers, Ryzen 7 9700X, DDR5-5600.
 
 ## The model
 
@@ -24,8 +24,8 @@ RTX 5070 Ti and an RTX 5060 Ti as tiers, Ryzen 7 9700X, DDR5-5600.
 - **The main GPU** runs everything each token passes through: the DeltaNet and attention layers, the hyper-connection
   mixes, the routers, the shared experts, the output head, the draft layer, the K/V cache of the attention layers and
   the DeltaNet states. The rest of its VRAM holds experts: on a 24 GB GPU about 9,200 of IQ3_S's, 5,600 of UD-Q4_K_XL's.
-- **Further GPUs** (the cards after the first in `"gpu"`) hold the next experts in line, about 6,300 and 7,500 of IQ3_S's on the two 16 GB
-  tiers, and compute them in each pass beside the CPU.
+- **Further GPUs** (the cards after the first in `"gpu"`) hold the next experts in line, about 6,600 of IQ3_S's on a 16 GB tier
+  and 8,800 on a 24 GB one after it, and compute them in each pass beside the CPU.
 - **RAM** holds every expert, in one pinned block per layer that the GPUs can copy from. The CPU computes the experts
   no GPU holds, where they lie: a pool of worker threads, one per physical core but the one that drives the GPUs, with
   AVX2 or AVX-512 kernels (ggml's and the engine's own).
@@ -141,8 +141,8 @@ tile). Nothing in it is timed, so a card plans a shape the same way at every run
 card (`gemm: GPU ...`). A split count changes a product's rounding, so another card's products can differ in their
 last bits.
 
-A short new part of a prompt, up to 46 tokens in the configs (`--feed-max`), runs through verify windows instead,
-where the batched path's fixed cost would be the larger.
+A short new part of a prompt (`--feed-max`: up to 46 tokens with GPU tiers, on one GPU up to what its link makes
+worth it) runs through verify windows instead, where the batched path's fixed cost would be the larger.
 
 `--prompt-split L` runs a prompt of several chunks in two stages: the first tier runs each chunk's layers from L on
 while the main GPU runs the next chunk's first layers. On the development PC it reads prompts of 32K-128K tokens
@@ -240,8 +240,8 @@ independent of where each expert is computed.
 Qwen3.6-35B-A3B and Qwen3.8-27B, a dense model of the same family, run on a path of their own (`src/qwen35`), chosen
 from the model file's header. It reads the GGUF as it is and drafts with the file's own MTP layer. With more cards
 than one in `"gpu"` it splits the layers over the fewest GPUs that hold the whole model, each running its layers and handing the
-activations to the next; where none do, or on one GPU, it keeps every expert that fits in VRAM and computes the rest on
-the CPU. The prompt cache is the same one over this path's state: a checkpoint is the DeltaNet layers' states (64 MiB
+activations to the next; where none do, or on one GPU, Qwen3.6 keeps every expert that fits in VRAM and computes the
+rest on the CPU, while the dense 27B needs GPUs that hold it (`--max-context auto`: the longest context they do). The prompt cache is the same one over this path's state: a checkpoint is the DeltaNet layers' states (64 MiB
 for Qwen3.6, 151 MiB for the 27B), taken as a prompt's read passes it without ending a chunk there, a parked
 conversation its attention layers' K and V besides; a prompt's end is kept with the logits, so the same request again
 reads nothing. With the config's

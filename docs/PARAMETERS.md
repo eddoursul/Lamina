@@ -239,8 +239,9 @@ GPU, the fastest link first. Numbers alone (`--gpu 0,1`) are the cards the engin
 no card named (or `auto` first) the main GPU is `lamina -m`'s pick: of the cards of compute capability 8.0 or newer,
 one that drives no display, then the one with the most VRAM, then the lower number.
 
-- **The first card runs the model.** Nothing else may use it: a display or another program on it makes the driver
-  share it in time slices, which slows generation to a few tokens a second.
+- **The first card runs the model.** On Flash-Next nothing else should use it: a display or another program on it
+  makes the driver share it in time slices, which slows its spin-waits' generation to a few tokens a second (the
+  qwen35 path runs on a card that drives the display too).
 - **Flash-Next**: the cards after it are expert tiers, in their order (up to three), each holding the next experts in
   line and computing them beside the CPU; the first tier also computes the prompts' experts the main GPU lacks and
   part of the output head. A tier may drive the display. A tier on a slow link (x1, x4) still pays: an expert crosses
