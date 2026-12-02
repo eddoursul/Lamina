@@ -442,6 +442,7 @@ int main() {
                                       {{"id", "GPU-f26e9ba6"}, {"clocks", "1395-2100/9751"}, {"sleep", "55us"}}}));
         CHECK((written["args"] == json{{"kv", "k8v4"},
                                        {"arena-place", true},
+                                       {"pcie-frac", 0},   // (0 is not the default, auto, any more)
                                        {"clocks-hold", "1s"},
                                        {"clocks-lead", "1s"},
                                        {"prompt-split", 26}}));
