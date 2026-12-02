@@ -36,9 +36,10 @@ namespace lamina::kernels {
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t grid_blocks);
 
-/// The block-score grid of the decode paths, whatever the context: 164 thread blocks of 64 key blocks, one wave on
-/// the RTX 3090 (two per SM); longer contexts go round.
-constexpr int64_t qsa_score_grid_blocks = 10496;
+/// The block-score grid of the decode paths, whatever the context: one wave of the windows' kernel on the current
+/// device, its SMs times the thread blocks an SM holds, 64 key blocks each (the RTX 3090's 82 SMs x 2: 10,496 key
+/// blocks); longer contexts go round.  Once a device (not a stream operation: capturable).
+int64_t qsa_score_grid_blocks();
 
 /// The most cells qsa_block_topk selects over on the current device, --max-context's limit: its tables take 512 bytes
 /// of shared memory per 4,096 cells (1,466,368 on the RTX 3090's 99 KiB, 630,784 on a 48 KiB card).

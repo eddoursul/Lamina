@@ -888,6 +888,22 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
 
 }   // namespace
 
+int64_t qsa_score_grid_blocks() {
+    static std::mutex mu;
+    static std::unordered_map<int, int64_t> of;   // per device (a split prompt path runs this on two)
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const std::lock_guard<std::mutex> lock(mu);
+    int64_t& g = of[dev];
+    if (g == 0) {
+        int sms = 0, per_sm = 0;
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, block_scores_reg_kernel<4>, SCORE_WARPS * 32, 0);
+        g = (int64_t) std::max(sms, 1) * std::max(per_sm, 1) * SCORE_TILE;
+    }
+    return g;
+}
+
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t grid_blocks) {
     if (nq <= 0) return;

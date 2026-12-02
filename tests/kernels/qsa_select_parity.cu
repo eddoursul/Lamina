@@ -295,7 +295,7 @@ int selftest(Data& d, cudaStream_t s) {
     for (int64_t p : pos_dec)
         for (int64_t nq : {1, 2, 3, 4, 5, 6, 7, 8}) {
             if (p + nq > d.max_cells) continue;
-            bad += compare(d, p, nq, qsa_score_grid_blocks, s, "decode");
+            bad += compare(d, p, nq, qsa_score_grid_blocks(), s, "decode");
             ++cases;
         }
     // prompt batches: 256 queries and a sub-chunk's last, shorter batch (11 go to the decode windows' kernel), the grid
@@ -323,7 +323,7 @@ int selftest_long(Data& d, cudaStream_t s) {
     for (int64_t p : pos_dec)
         for (int64_t nq : {1, 3, 4, 5, 8}) {
             if (p + nq > m) continue;
-            bad += compare(d, p, nq, qsa_score_grid_blocks, s, "decode (long)");
+            bad += compare(d, p, nq, qsa_score_grid_blocks(), s, "decode (long)");
             ++cases;
         }
     const int64_t pos_pre[][2] = {{16384, 256},        {262144 - 128, 256}, {393216 - 256, 256},
@@ -387,11 +387,12 @@ void bench(Data& d, cudaStream_t s) {
         {"decode 4 q, 524K cells", 524288 - 4, 4, false},  {"decode 8 q, 524K cells", 524288 - 8, 8, false},
         {"prompt 256 q at 262K", 262144 - 256, 256, true}, {"prompt 256 q at 393K", 393216 - 256, 256, true},
         {"prompt 256 q at 524K", 524288 - 256, 256, true}};
-    std::printf("(capacity %lld cells)\n", (long long) d.max_cells);
+    std::printf("(capacity %lld cells; the decode grid %lld key blocks)\n", (long long) d.max_cells,
+                (long long) qsa_score_grid_blocks());
     for (const Case& c : cs) {
         if (c.pos + c.nq > d.max_cells) continue;
         steps_from(d, c.pos, c.nq);
-        const int64_t grid = c.prompt ? (c.pos + c.nq) / 4 + 1 : qsa_score_grid_blocks;
+        const int64_t grid = c.prompt ? (c.pos + c.nq) / 4 + 1 : qsa_score_grid_blocks();
         const int reps = c.prompt ? 5 : 50;
         const float rs = time_ms(
             s, reps, [&] { ref::scores(d.pooled, d.dead, d.q, d.steps, c.nq, d.max_blocks, d.sc_ref, s, grid); });
