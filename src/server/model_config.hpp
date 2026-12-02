@@ -42,6 +42,8 @@ struct ModelFacts {
     std::vector<uint64_t> layer_bytes;
     std::vector<int> layer_full;
     uint64_t cell_pair_bytes = 0;
+    /// Qwen3.6, Qwen3.8-27B: a cell's K and V in FP16, of every attention layer and the MTP block
+    uint64_t cell_bytes_fp16 = 0;
     int loop_first = -1, loop_last = -1;
     std::string unsupported;   ///< why the engine refuses the file ("" when it reads it)
 };

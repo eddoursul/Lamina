@@ -5,6 +5,7 @@
 #include "lamina/artifact/drafter.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/control_vector.hpp"
+#include "lamina/core/family_layout.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/prompt_cache.hpp"
@@ -194,6 +195,17 @@ ModelFacts read_model(const std::string& path) {
         if (s == m.path && model_family_from_arch(m.arch) == ModelFamily::Inkling2) {
             inkling2::Geometry g;
             if (inkling2::read_geometry(f, g).empty()) ink = g;
+        }
+        if (const ModelFamily fam = model_family_from_arch(m.arch);
+            s == m.path && (fam == ModelFamily::Qwen35 || fam == ModelFamily::Qwen35Moe)) {
+            core::ModelGeometry g;
+            int64_t top_k = 0;
+            std::string why;
+            if (core::geometry_from_gguf(f, g, top_k, why) && g.qsa_interval > 0) {
+                int64_t attn = g.n_mtp_layers > 0 ? 1 : 0;
+                for (int64_t l = 0; l < g.n_layers; ++l) attn += core::is_qsa_layer(g, l) ? 1 : 0;
+                m.cell_bytes_fp16 = (uint64_t) (attn * g.n_head_kv * g.head_dim * 2 * 2);
+            }
         }
     }
     if (ink && (size_t) ink->n_layers == m.layer_bytes.size()) {
@@ -546,9 +558,15 @@ constexpr double kKvKibFp16 = 32.0;             // a token's K and V of the full
 constexpr double kKvKibQ8 = 17.0;               // and in q8_0 ("kv": "q8_0")
 constexpr double kLeastCellsAlone = 32768.0;    // the least context of a card alone (the engine's start: its floor)
 constexpr double kLeastCellsShared = 16384.0;   // and where cards after it take cells
-constexpr double kMoveBelowShare = 0.8;         // the start moves the looped layers where the first card would keep
-                                                // under this share of the experts
-constexpr double kEncoderSlackMiB = 64.0;       // beside the image encoder's projector on its card
+// Qwen3.6 / Qwen3.8-27B: what the engine keeps on a GPU beside its layers (1.5 GiB, a prompt chunk's buffers, the CUDA
+// context, a split's layer that did not fit: two RTX 3090s at reserve=8G held the 27B at 122,880 cells), the reserve
+// of its own (a card's reserve= past it stays free), the context without a "max-context"
+constexpr double kQwenBesideGiB = 3.8;
+constexpr double kQwenReserve = 768.0 * 1024 * 1024;
+constexpr double kQwenDefaultCtx = 32768.0;
+constexpr double kMoveBelowShare = 0.8;     // the start moves the looped layers where the first card would keep
+                                            // under this share of the experts
+constexpr double kEncoderSlackMiB = 64.0;   // beside the image encoder's projector on its card
 
 /// "1,048,576"
 std::string with_commas(int64_t n) {
@@ -580,6 +598,8 @@ private:
     void ink_in_ram();
     void ink_whole();
     void layered();
+    bool qwen_room();
+    void read_kept();
     void hy4_drafts();
     void mtp_drafts();
     void pictures();
@@ -761,12 +781,7 @@ void ModelReport::inkling() {
     auto bare = [](const std::string& l) { return std::string(after_prefix(l, kLogPrefix).value_or(l)); };
     if (!drafter_named.empty()) say(!line.empty() ? "  " + bare(line) : "  drafter: " + drafter_named);
     else if (!line.empty()) say("  " + bare(line));
-    for (const std::string& card : engine_cards(c)) {
-        program::GpuCard gc;
-        std::string e;
-        if (program::parse_gpu_card(card.c_str(), gc, e) && gc.reserve)
-            kept.emplace_back(gc.name, (double) *gc.reserve);
-    }
+    read_kept();
     if (const json& v = jget(c, "vision");
         v.is_object() && truthy(jget(v, "gpu")) && !truthy(jget(v, "lend")) && !jget(v, "cuda_device").is_null()) {
         std::error_code ec;
@@ -880,18 +895,13 @@ void ModelReport::layered() {
     double vram = 0;
     for (const int i : on)
         if (const GpuInfo* g = gpu_by_index(gpus, i)) vram += (double) g->memory_mib * kMiB;
-    const bool fits = (double) m.bytes <= vram;
+    bool fits = (double) m.bytes <= vram;
     const std::string lead = main != nullptr ? "GPU " + std::to_string(main->index) : std::string("its first GPU");
     if (hy4)
         say("  VRAM: " + lead +
             " holds the dense weights and the context, the GPUs' other memory the experts used most (the model is " +
             gib((double) m.bytes) + ", its GPUs " + gib(vram) + " in all)");
-    else
-        say("  VRAM: the model (" + gib((double) m.bytes) +
-            (fits ? ") fits its GPUs (" : ") is larger than its GPUs (") + gib(vram) + " in all)" +
-            (fits                 ? ": its layers go to as few of them as hold them with the context"
-             : m.expert_bytes > 0 ? ": the experts they cannot hold stay in RAM"
-                                  : ""));
+    else fits = qwen_room();
     if (m.expert_bytes > 0 && !fits) {
         const platform::RamFit ram = platform::ram_fit(m.expert_bytes);
         say("  RAM: up to " + gib((double) m.expert_bytes) + " of experts, those the GPUs do not hold");
@@ -899,6 +909,62 @@ void ModelReport::layered() {
     }
     if (hy4) hy4_drafts();
     else mtp_drafts();
+}
+
+bool ModelReport::qwen_room() {
+    // Qwen3.6, Qwen3.8-27B: the model and its context's K and V against the GPUs' room, each GPU's VRAM less what the
+    // engine keeps beside its layers (kQwenBesideGiB) and the reserve past its own 768 MiB (the card's reserve=, else
+    // the desktop's share); --max-context auto: the longest context that fits, in 4,096-cell steps (none: a model
+    // with experts in the CPU's mode at 32,768 cells); true: every weight in VRAM
+    const EngineArgs ea(engine_args(c));
+    q8 = ea.value("--kv").value_or("") == "q8_0";
+    whole = (double) (m.context > 0 ? m.context : kQwenDefaultCtx);
+    const std::string set = ea.value("--max-context").value_or(ea.value("--ctx").value_or(""));
+    const bool fit_auto = set == "auto";
+    double ctx = fit_auto ? whole : set.empty() ? kQwenDefaultCtx : (double) std::atoll(set.c_str());
+    read_kept();
+    double gpu_room = 0, vram = 0;
+    for (const int i : on)
+        if (const GpuInfo* g = gpu_by_index(gpus, i)) {
+            vram += (double) g->memory_mib * kMiB;
+            double past = g->display ? (double) (core::kReserveDesktop - core::kReserveHeadless) : 0.0;
+            for (const auto& [name, bytes] : kept)
+                if (name != "auto" && find_gpu(name, gpus) == g->index) past = std::max(0.0, bytes - kQwenReserve);
+            gpu_room += std::max(0.0, (double) g->memory_mib * kMiB - kQwenBesideGiB * kGiB - past);
+        }
+    const double cell = (double) m.cell_bytes_fp16 * (q8 ? kKvKibQ8 / kKvKibFp16 : 1.0);
+    const double longest = cell > 0 ? std::floor((gpu_room - (double) m.bytes) / cell / 4096.0) * 4096.0 : whole;
+    bool fits = (double) m.bytes + ctx * cell <= gpu_room;
+    if (!fits && fit_auto && longest >= 4096.0) {
+        ctx = std::min(longest, whole);
+        fits = true;
+    } else if (!fits && fit_auto && m.expert_bytes > 0) {
+        ctx = std::min(whole, kQwenDefaultCtx);
+    }
+    say("  VRAM: the model (" + gib((double) m.bytes) + ") and K and V at " + with_commas((int64_t) ctx) + " cells (" +
+        gib(ctx * cell) + (fits ? ") fit its GPUs' room (" : ") are more than its GPUs' room (") + gib(gpu_room) +
+        " of their " + gib(vram) + ")" +
+        (fits                 ? ": its layers go to as few of them as hold them"
+         : m.expert_bytes > 0 ? ": the experts they cannot hold stay in RAM"
+                              : ""));
+    if (fits && fit_auto) context(ctx, "");
+    if (!fits && m.expert_bytes == 0)
+        stops.push_back("its GPUs do not hold the model at " +
+                        (fit_auto ? std::string("any context") : with_commas((int64_t) ctx) + " cells") +
+                        (longest >= 4096.0
+                             ? ": \"max-context\": \"auto\" takes the longest they hold, about " + kt(longest)
+                             : ": another GPU, or a smaller quant of the model"));
+    return fits;
+}
+
+void ModelReport::read_kept() {
+    kept.clear();
+    for (const std::string& card : engine_cards(c)) {
+        program::GpuCard gc;
+        std::string e;
+        if (program::parse_gpu_card(card.c_str(), gc, e) && gc.reserve)
+            kept.emplace_back(gc.name, (double) *gc.reserve);
+    }
 }
 
 void ModelReport::hy4_drafts() {
