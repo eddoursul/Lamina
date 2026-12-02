@@ -31,6 +31,7 @@
 
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/model_check.hpp"
+#include "lamina/core/peer_link.hpp"
 #include "lamina/platform/notice.hpp"
 #include "lamina/program/engine.hpp"
 
@@ -40,6 +41,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -1513,6 +1515,10 @@ int main(int argc, char** argv) {
     SetConsoleOutputCP(CP_UTF8);
 #endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    // the check of peer copies between GPUs, in a process of its own (core::PeerLinks: the engine in this process
+    // and lamina check start it)
+    if (argc > 1 && std::strcmp(argv[1], "--peer-probe") == 0) return lamina::core::peer_probe_main(argc, argv);
+    lamina::core::peer_probe_answered(true);
     try {
         return run(argc, argv);
     } catch (const UsageError& e) {

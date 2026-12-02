@@ -83,6 +83,7 @@ writes.
 | Option | Key | Default | What it does |
 | --- | --- | --- | --- |
 | `--gpu CARD[,key=value...]` | `gpu` | with `-m`: the RTX 30 or newer with the most VRAM that drives no display, then `auto` | The GPUs in their roles: [GPUs](#gpus). |
+| `--p2p auto\|off\|RULES` | `p2p` | auto | Peer access between the GPUs, per pair: auto keeps the setting a check of the pair's copies (in a process of its own, kept for the boot) finds right and fastest, off copies through host memory, rules (`CARD+CARD=MODE`, a config's `{"CARD+CARD": "MODE"}`) set pairs, one card alone making their copies too: [SETUP.md](SETUP.md#the-gpus-peer-access). |
 | `--parallel N` | `parallel` | 1 | Qwen3.6 and Qwen3.8-27B: up to N requests (8 at most) decoding together in batch slots, on one GPU. Each slot holds a session's K/V. |
 | `--expert-profile-save FILE` | `expert_profile_save` | with `-m`: `<model>-learned.bin` beside the program | Flash-Next, Hy4-flash and Inkling 2 (with experts in RAM): the experts' use the run counted, blended with the ranking it started from, written at exit and between requests; the next start fills the GPUs from it. On the development PC, after a session of code and reasoning requests, fixed text took 9-14% less time on code (-4 to +1% on thinking and edits). |
 | `--expert-profile-save-every MIN` | `expert_profile_save_every` | 1 with `-m`; else Flash-Next 10, the others 1 | Minutes between those saves (0: at exit only). |

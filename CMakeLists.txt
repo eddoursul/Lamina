@@ -235,9 +235,9 @@ add_test(NAME gguf_reader_test COMMAND gguf_reader_test)
 if(LAMINA_ENABLE_CUDA)
   add_library(lamina_core STATIC src/platform/memory.cpp src/core/weights.cpp src/core/layout.cpp
                                  src/platform/console_quit.cpp src/platform/slice_read.cpp src/platform/spill.cpp
-                                 src/platform/notice.cpp
+                                 src/platform/notice.cpp src/platform/spawn.cpp
                                  src/core/disk_tier.cpp src/core/cuda_fault.cpp src/core/gguf_loader.cpp
-                                 src/core/graph_dump.cpp src/core/device_memory.cpp src/core/peer_link.cpp)
+                                 src/core/graph_dump.cpp src/core/device_memory.cpp)
   target_include_directories(lamina_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # CUDA::cudart_static is PUBLIC because host translation units call the runtime: the .cu sources get cudart through
   # the CUDA language rules, a .cpp does not.
@@ -313,7 +313,8 @@ if(LAMINA_ENABLE_CUDA)
   add_library(lamina_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp
     src/core/prompt_cache.cpp src/core/adaptive_tier.cpp src/core/tier_gpu.cpp src/core/arena_place.cpp
-    src/core/split_head.cpp src/core/vmm.cpp src/core/gpu_select.cpp src/core/gpu_usable.cu src/core/pack_image.cpp
+    src/core/split_head.cpp src/core/vmm.cpp src/core/gpu_select.cpp src/core/peer_link.cpp
+    src/core/peer_rules.cpp src/core/gpu_usable.cu src/core/pack_image.cpp
     src/core/control_vector.cpp src/core/model_check.cpp ${CMAKE_CURRENT_BINARY_DIR}/embedded_profile.cpp)
   # the architectures a GPU the build has no kernels for is told of (a definition's value cannot hold a ';')
   string(REPLACE ";" "," _lamina_archs "${CMAKE_CUDA_ARCHITECTURES}")
@@ -356,7 +357,7 @@ if(LAMINA_ENABLE_CUDA)
   add_executable(adaptive_policy_test tests/core/adaptive_policy_test.cpp)
   add_executable(transfer_policy_test tests/prefill/transfer_policy_test.cpp)
   # peer_link's choice of peer access between two GPUs on times measured (lamina/core/peer_link.hpp; CPU only)
-  add_executable(peer_pick_test tests/core/peer_pick_test.cpp)
+  add_executable(peer_pick_test tests/core/peer_pick_test.cpp src/core/peer_rules.cpp)
   target_include_directories(peer_pick_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # the matrix products' planner on cards described by hand (src/kernels/cuda/gemm_plan.hpp, host code alone)
   add_executable(gemm_plan_test tests/kernels/gemm_plan_test.cpp)

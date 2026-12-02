@@ -64,6 +64,13 @@ const std::vector<OptionHelp>& engine_options() {
          "pool would need less than TIME a layer without it: the card's awake power saved for some speed"},
         {"layers=A-B", "", C | S,
          "Inkling 2, a later card: it runs those layers (6-17) with their weights and their part of the context"},
+        {"--p2p", "auto|off|RULES", C,
+         "copies between the GPUs: auto (the default) gives two cards peer access where a check in a process of its "
+         "own finds their copies right and faster with it (one card's context given the other's memory, the other's, "
+         "or both: the driver makes a peer copy with the card that has it, the sender where both do), kept for the "
+         "boot; off: through host memory; RULES name pairs, CARD+CARD=MODE comma-separated, the first that names a "
+         "pair deciding it, * any card; MODE auto, off, both, or a card of the pair (its context alone: it makes every "
+         "copy between them). So far the Qwen3.6 and Qwen3.8-27B layer split's hand-offs take it"},
 
         {"", "", 0, "The tiers and the CPU"},
         {"--clocks-hold", "TIME", S,

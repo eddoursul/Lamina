@@ -106,6 +106,12 @@ const std::vector<Param> kParams = {
      "CARD: a name only one card has, a UUID's start, a PCI bus id, a number or auto (every other GPU), then its "
      "settings, which the engine's options below list; numbers alone (0,1): the cards the engine sees, as nvidia-smi "
      "numbers them"},
+    {"--p2p", "", "p2p", K::Value, "auto|off|RULES",
+     "copies between the GPUs: auto (the default) gives two cards peer access where a check in a process of its own "
+     "finds their copies right and faster with it (one card's context given the other's memory, the other's, or both); "
+     "off: through host memory; RULES name pairs, CARD+CARD=MODE comma-separated (a config's {\"CARD+CARD\": "
+     "\"MODE\"}), the first naming a pair deciding it, * any card; MODE auto, off, both, or a card of the pair: its "
+     "context alone, so it makes every copy between them (lamina check lists the pairs)"},
     {"--parallel", "", "parallel", K::Int, "N", "requests decoding together in the engine's batch slots"},
     {"--expert-profile-save", "", "expert_profile_save", K::Path, "FILE",
      "Flash-Next and Hy4-flash: what the run learned about the experts, which the next start begins from (with -m: "

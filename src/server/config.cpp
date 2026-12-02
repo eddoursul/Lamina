@@ -863,6 +863,20 @@ std::vector<std::string> engine_args(const json& cfg) {
         args = std::move(kept);
         for (const std::string& c : *cards) args.insert(args.end(), {"--gpu", c});
     }
+    // "p2p": the GPUs' peer access, the engine's --p2p - its text, or {"CARD+CARD": "MODE", ...} as its rules in order
+    if (const json& p2p = jget(cfg, "p2p"); !p2p.is_null() && !EngineArgs(args).has("--p2p")) {
+        std::string text;
+        if (p2p.is_string()) {
+            text = p2p.get<std::string>();
+        } else if (p2p.is_boolean()) {
+            text = p2p.get<bool>() ? "auto" : "off";
+        } else if (p2p.is_object()) {
+            for (const auto& [pair, mode] : p2p.items())
+                text +=
+                    (text.empty() ? "" : ",") + pair + "=" + (mode.is_string() ? mode.get<std::string>() : mode.dump());
+        }
+        if (!text.empty()) args.insert(args.end(), {"--p2p", text});
+    }
     // the "vision" section is the engine's --vision (#1322: without it the server advertised images and the engine
     // refused every picture)
     if (jget(cfg, "vision").is_object() && !EngineArgs(args).has("--vision")) args.push_back("--vision");

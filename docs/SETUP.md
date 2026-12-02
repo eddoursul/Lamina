@@ -320,6 +320,39 @@ one the programs have no kernels for, stops the start as the main GPU and is lef
 the log saying why. A build from the source is for this PC's GPUs: after a card is added, build again. The releases'
 programs run on the RTX 30, 40 and 50 series.
 
+### The GPUs' peer access
+
+Where two cards copy between them, CUDA may give them peer access: NVLink pairs, workstation and data-center cards,
+and under Linux GeForce cards with a P2P-enabled open kernel module and the IOMMU in passthrough (`iommu=pt`;
+Windows' drivers give GeForce cards none). A card's context is given the other's memory, one side or both, and the
+driver makes a copy between them with the card that has it (the sender where both do); where neither has it, the
+driver stages each copy through host memory. Which card makes them matters: on the development PC an RTX 3090 behind
+the chipset took another card's stores at 2 GB/s and its loads at 1.4, a third and a fifth of the staging's rate,
+while its own copies ran at its link's 6.4-6.6.
+
+`"p2p"` (`--p2p`) sets it per pair:
+
+```
+"p2p": "auto"
+"p2p": {"GPU-f26e9ba6+*": "GPU-f26e9ba6", "RTX 5070 Ti+GPU-75af3083": "both", "*": "auto"}
+--p2p "GPU-f26e9ba6+*=GPU-f26e9ba6,*=auto"
+```
+
+- `auto`, the default: the start checks the pair's copies in a process of its own - each setting's copies checked
+  word for word both ways and timed at 64 KiB and 32 MiB against the staging - and keeps the fastest that is no slower
+  at either size, the result kept for the boot (in the user's cache folder: `~/.cache/lamina/peer-links.txt`,
+  `%LOCALAPPDATA%\lamina\peer-links.txt`). A check that fails, or copies that come back wrong (the IOMMU translating
+  them), leave the pair to the staging, with a line at the start.
+- `off`: every copy through host memory.
+- Rules name pairs, `CARD+CARD=MODE`, the first that names a pair deciding it (a pair none names: `auto`), `*` any
+  card, a card named as in `"gpu"`. MODE: `auto`, `off`, `both` (each context given the other's memory: the sender
+  makes each copy), or one of the pair's cards: its context alone is given the other's memory, so it makes every copy
+  between them, both ways (the card behind a chipset above).
+
+The log says each pair's setting with its times (`GPU 1 and GPU 0: peer copies made by GPU 0 ...`); `lamina check`
+lists every two of the PC's cards as `auto` finds them. So far the Qwen3.6 and Qwen3.8-27B layer split's hand-offs take
+it.
+
 ## Engine options
 
 The engine's defaults are the examples' values: a config's `args` holds what differs. Every option, its default and
@@ -379,14 +412,11 @@ examples have the main GPU, then `auto`) the path splits the layers over the few
 the whole model (their settings are the Flash-Next path's: this one sizes its own):
 each takes the layers that fit beside their K/V and its buffers, the last the rest with the output head and the MTP
 block, and each pass hands its activations from one GPU to the next. `--layer-split N,N,..` sets each GPU's layer
-count. A hand-off is a copy between the cards: where CUDA gives them peer access, the start times a pass's and a
-chunk's copy each way that access can be given (the first card's context, the second's, both: the driver makes a
-peer copy with the card that has it) against the driver's staging through host memory, and keeps the fastest (the
-log's `GPU A > GPU B: ...` line; `LAMINA_P2P=0` keeps the staging). A card behind a chipset can take another card's
-stores at a third of the staging's rate while its own copies run at its link's, so the measurement, not the access,
-decides. A prompt of several chunks (`--prefill`: 2,048 tokens with a split; 1,536 on the development PC's RTX 5070 Ti
-and RTX 3090, 2.8% sooner there, the same over two RTX 3090s) runs on the GPUs at once: the first takes the next
-chunk while the second runs this one. Split, every Qwen3.6 expert is in VRAM and none takes RAM: on the
+count. A hand-off is a copy between the cards, a peer copy where `"p2p"` gives the pair peer access ([The GPUs'
+peer access](#the-gpus-peer-access)). A prompt of several chunks (`--prefill`: 2,048 tokens with a split; 1,536 on
+the development PC's RTX 5070 Ti and RTX 3090, 2.8% sooner there, the same over two RTX 3090s) runs on the GPUs at
+once: the first takes the next chunk while the second runs this one. Split, every Qwen3.6 expert is in VRAM and
+none takes RAM: on the
 development PC, over the RTX 3090 and the RTX 5070 Ti (~4.7 GiB on the second), it generates 1.6-1.7x as fast and
 reads prompts 1.9-3.3x as fast as on the 3090 alone ([COMPARISON.md](COMPARISON.md#qwen36-35b-a3b)). Where no split
 holds every expert, or on one GPU, the main GPU keeps the experts that fit in its VRAM and the CPU computes the rest:

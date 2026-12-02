@@ -68,13 +68,24 @@ locks its clocks through NVML while the engine works, and the driver refused it:
 (root on Linux). The card runs as without `clocks=` (a tier with little work answers later). Start the server as
 administrator (root) for the lock, or take `clocks=` out.
 
-**"GPU A and GPU B have no peer access (...): the layer split's hand-offs between them go through host memory ...".**
-A layer split (Qwen3.6, Qwen3.8-27B) hands each pass's activations from one card to the next. Without peer access
-each hand-off is the driver's copy out to host memory and back in: on the development PC (an RTX 3090 and an RTX
-5070 Ti, 4 PCIe lanes on the 3090) a pass's rows took 17 us against 14 with peer copies, a 2,048-token chunk's
-5.5 GB/s against 7.1. Peer access comes with NVLink and with drivers that offer it over PCIe; GeForce cards have it
-only under Linux, with a P2P-enabled open kernel module and the IOMMU in passthrough (`iommu=pt`). The engine runs
-the same either way.
+**"GPU A and GPU B have no peer access (...): ... go through host memory ...".** The engine copies between the two
+cards (a layer split's hand-offs), and CUDA gives them no peer access: each copy is the driver's, out to host memory
+and back in. On the development PC (an RTX 3090 and an RTX 5070 Ti, 4 PCIe lanes on the 3090) a pass's rows took
+17 us against 14 with peer copies, a 2,048-token chunk's 5.5 GB/s against 7.1. Peer access comes with NVLink and
+with drivers that offer it over PCIe; GeForce cards have it only under Linux, with a P2P-enabled open kernel module
+and the IOMMU in passthrough (`iommu=pt`). The engine runs the same either way; `"p2p": "off"` says it is meant.
+
+**"the check of GPU A's and GPU B's peer copies failed (...)".** With `"p2p": "auto"` (or a rule) the start checks
+the pair's copies in a process of its own, and that process failed: a crash of the driver's peer copies (an IOMMU
+translating them), no room on a card for the check's buffers, a driver that offers peer access but cannot make it.
+The copies go through host memory. The check's result is kept until the next boot (`~/.cache/lamina/peer-links.txt`;
+`%LOCALAPPDATA%\lamina\peer-links.txt`): delete the file to check again, `lamina check` rechecks every pair, and
+`"p2p": "off"` skips the check.
+
+**"peer copies between GPU A and GPU B came back wrong ... the usual cause (Linux: iommu=pt)".** A setting of the
+pair's peer access copied wrong data in the check: it is not used (another that copied right may be). The IOMMU
+translating the cards' copies is the usual cause: under Linux `iommu=pt` (or `amd_iommu=off`, `intel_iommu=off`) on
+the kernel's command line.
 
 **"RAM is tight: ...", or the PC pages heavily.** The model fits, but less than 6 GiB of RAM would stay available
 beside it: other programs hold the rest, or the model leaves little. Windows pages them out to disk while the model

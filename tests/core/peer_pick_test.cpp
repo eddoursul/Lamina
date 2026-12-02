@@ -1,11 +1,18 @@
-// tests/core/peer_pick_test.cpp - peer_link's choice of peer access (lamina::core::peer_pick) on times measured
-// between an RTX 3090 and an RTX 5070 Ti on a CPU's lanes and an RTX 3090 behind a chipset (32 KiB and 40 MiB copies,
-// each setting of peer access against the driver's staging through host memory).  CPU only.
+// tests/core/peer_pick_test.cpp - the choice of peer access (lamina::core::peer_pick) on times measured between an
+// RTX 3090 and an RTX 5070 Ti on a CPU's lanes and an RTX 3090 behind a chipset (32 KiB and 40 MiB copies, each
+// setting of peer access against the driver's staging through host memory); --p2p's rules (parse_peer_rules) and a
+// check's lines (check_line, parse_check_line).  CPU only.
 #include "lamina/core/peer_link.hpp"
 
 #include <cstdio>
+#include <string>
+#include <vector>
 
+using lamina::core::parse_check_line;
+using lamina::core::parse_peer_rules;
 using lamina::core::peer_pick;
+using lamina::core::PeerCheck;
+using lamina::core::PeerRule;
 
 namespace {
 
@@ -73,6 +80,31 @@ int main() {
     const Times slack(
         {{{10.0, 6.0}, {10.0, 6.0}}, {{10.1, 8.0}, {10.1, 8.0}}, {{10.5, 9.0}, {10.0, 6.0}}, {{7.0, 5.0}, {7.0, 5.0}}});
     check(peer_pick(slack.t, kAll, kBothWays) == 1, "1% slower at one size, faster at the other: taken");
+    // --p2p's rules
+    std::vector<PeerRule> r;
+    std::string err;
+    check(parse_peer_rules("auto", r, err) && r.empty(), "auto: no rule");
+    check(parse_peer_rules(" Off ", r, err) && r.size() == 1 && r[0].a == "*" && r[0].b == "*" && r[0].mode == "off",
+          "off: every pair off");
+    check(parse_peer_rules("GPU-f26e9ba6+*=GPU-f26e9ba6, *=auto", r, err) && r.size() == 2 &&
+              r[0].a == "GPU-f26e9ba6" && r[0].b == "*" && r[0].mode == "GPU-f26e9ba6" && r[1].a == "*" &&
+              r[1].b == "*" && r[1].mode == "auto",
+          "rules in their order, a card as the mode, * for every pair");
+    check(parse_peer_rules("RTX 5070 Ti+GPU-bcfe84b3=BOTH", r, err) && r.size() == 1 && r[0].a == "RTX 5070 Ti" &&
+              r[0].b == "GPU-bcfe84b3" && r[0].mode == "both",
+          "a name with spaces; the mode's case");
+    check(!parse_peer_rules("nonsense", r, err) && !err.empty(), "a rule without its parts refused");
+    check(!parse_peer_rules("GPU-a+GPU-b=", r, err), "a rule without its mode refused");
+    // a check's line read back
+    PeerCheck c, d;
+    c.offered[2] = c.right[2] = true;
+    c.t[2][0][0] = 1.25e-5;
+    c.t[2][1][1] = 0.0047;
+    int i = -1, j = -1;
+    check(parse_check_line(lamina::core::check_line(3, 4, c, 2), i, j, d) && i == 3 && j == 4 && d.done &&
+              d.offered[2] && d.right[2] && !d.offered[1] && d.t[2][0][0] == 1.25e-5 && d.t[2][1][1] == 0.0047,
+          "a check's line read back");
+    check(!parse_check_line("0 1 7 1 1 0 0 0 0", i, j, d), "a setting past both refused");
     std::printf(failed ? "%d FAILED\n" : "all passed\n", failed);
     return failed ? 1 : 0;
 }

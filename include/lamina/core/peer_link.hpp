@@ -1,34 +1,55 @@
-// include/lamina/core/peer_link.hpp - how copies between two GPUs go: staged through host memory by the driver, or
-// peer copies made by the card whose context was given the other card's memory, whichever measures faster.
+// include/lamina/core/peer_link.hpp - peer access between the engine's GPUs: one setting per pair of cards for the
+// whole process, from --p2p's rules or (auto) a check of the pair's copies made in a child process and kept per boot.
 #pragma once
 
 #include <cstddef>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace lamina::core {
 
-/// Which cards' contexts have peer access to the other card's memory.  The driver makes a copy between the two
-/// (cudaMemcpyPeerAsync, either way) with the card that has it - the sender where both do - and stages it through
-/// host memory where neither does.  Which card makes them matters: behind a chipset, a card can take another card's
-/// stores at a third of a copy through host memory, and its loads at a fifth, while its own run at its link's rate
-/// (an RTX 3090 on a chipset's lanes beside an RTX 3090 and an RTX 5070 Ti on the CPU's).
+/// Which cards' contexts have peer access to the other card's memory (first: the card of the lower PCI bus id).  The
+/// driver makes a copy between the two (cudaMemcpyPeerAsync, either way) with the card that has it - the sender where
+/// both do - and stages it through host memory where neither does; a kernel reaches the other card's memory only from
+/// a card that has it.  Which card makes the copies matters: behind a chipset, a card can take another card's stores
+/// at a third of a copy through host memory, and its loads at a fifth, while its own run at its link's rate (an RTX
+/// 3090 on a chipset's lanes beside an RTX 3090 and an RTX 5070 Ti on the CPU's).
 enum class PeerAccess { none, first, second, both };
 
-struct PeerLink {
-    PeerAccess access = PeerAccess::none;
-    std::string why;   // what decided it, with the times
+/// One of --p2p's rules: the cards `a` and `b` (as find_gpu reads a card, or "*": any) and the mode - "auto", "off",
+/// "both", or a card of the pair: its context alone is given the other's memory, so it makes every copy between them.
+struct PeerRule {
+    std::string a, b, mode;
 };
 
-/// peer_link's choice from its times `t[setting][direction][size]` (seconds; settings in PeerAccess's order, 0 the
-/// driver's staging; directions a > b, b > a; sizes small, large) for the settings the cards `offered` and the
-/// directions `made`: the fastest by the sum of its times as fractions of none's, among the settings no slower than
-/// none at either size in any direction made (2% of slack for noise); 0 where none is.  `best_tried` (if given) gets
-/// the fastest offered setting by that sum regardless, 0 if none was offered.
-inline int peer_pick(const double t[4][2][2], const bool offered[4], const bool made[2], int* best_tried = nullptr) {
+/// --p2p's text: "auto" (no rule), "off" (every pair off), or rules "A+B=MODE" comma-separated, the first that names a
+/// pair deciding it (a pair none names: auto).  false with `err` for text it cannot read.
+bool parse_peer_rules(const std::string& text, std::vector<PeerRule>& rules, std::string& err);
+
+/// A check of two cards' copies: for each setting (PeerAccess's order; 0 the driver's staging) whether the cards offer
+/// it, whether its copies came back right both ways, and their times in seconds, t[setting][direction: first >
+/// second, second > first][size: small, large].
+struct PeerCheck {
+    bool done = false;   ///< the check ran (else `why`)
+    std::string why;
+    bool offered[4] = {true, false, false, false};
+    bool right[4] = {};
+    double t[4][2][2] = {};
+};
+
+/// The sizes a check times: a few rows (a verify window's, a token's crossing) and a prompt chunk's
+constexpr size_t kPeerSmall = 64u << 10, kPeerLarge = 32u << 20;
+
+/// The setting auto keeps from a check's times `t` for the settings `usable` (offered, their copies right) and the
+/// directions `made` (first > second, second > first): the fastest by the sum of its times as fractions of the
+/// staging's, among those no slower than the staging at either size in any direction made (2% of slack for noise); 0
+/// where none is.  `best_tried` (if given) gets the fastest usable setting regardless (0: none).
+inline int peer_pick(const double t[4][2][2], const bool usable[4], const bool made[2], int* best_tried = nullptr) {
     int pick = 0, tried = 0;
     double best = 1e300, tried_best = 1e300;
     for (int s = 1; s < 4; ++s) {
-        if (!offered[s]) continue;
+        if (!usable[s]) continue;
         double score = 0;
         bool no_slower = true;
         for (int k = 0; k < 2; ++k)
@@ -50,15 +71,50 @@ inline int peer_pick(const double t[4][2][2], const bool offered[4], const bool 
     return pick;
 }
 
-/// Sets up the copies between GPUs `a` and `b` for the directions a caller makes (`a_to_b`, `b_to_a`).  Where the
-/// cards offer peer access (cudaDeviceCanAccessPeer), each way to give it - a's context, b's, both - is timed against
-/// none at `small` and `large` bytes, the best of several copies after the links are woken; the one kept is the
-/// fastest by its times as fractions of none's that is no slower than none at either size, in each direction made.
-/// Copies between `buf_a` (on a) and `buf_b` (on b), at least `large` bytes each, overwriting what a direction made
-/// writes into; both cards idle meanwhile (about half a second, 0.4 s of it the links' wake).  Where the cards have
-/// no peer access at all a notice says so at the start, naming `what` crosses.  LAMINA_P2P=0 leaves the copies to the
-/// driver's staging.  The current device is kept.
-PeerLink peer_link(int a, void* buf_a, int b, void* buf_b, size_t small, size_t large, bool a_to_b, bool b_to_a,
-                   const std::string& what);
+/// A check's line as the probe prints it and the cache keeps it: "I J SETTING OFFERED RIGHT T00 T01 T10 T11" (the
+/// cards' places, the setting's fields; times in seconds, t[direction][size]); parse_check_line adds a line's setting
+/// to `c` (false for a line it cannot read)
+std::string check_line(int i, int j, const PeerCheck& c, int setting);
+bool parse_check_line(const std::string& line, int& i, int& j, PeerCheck& c);
+
+/// The process's peer access.  CUDA's is a context's, so every path's copies between two cards go the same way: the
+/// program reads --p2p (configure) before the engine starts; a path checks its cards early (check) and names the
+/// crossings it makes (setup), each pair's setting decided once - a rule's, else auto's from the pair's check - and
+/// applied; the paths then ask which card makes a pair's copies (maker) and whose kernels reach the other's memory
+/// (reaches).
+class PeerLinks {
+public:
+    static PeerLinks& get();
+    /// --p2p's rules (parse_peer_rules); false with `err`
+    bool configure(const std::string& text, std::string& err);
+    /// The checks of every two of `devices` (CUDA ordinals) that offer peer access, best before the engine fills their
+    /// memory: this boot's cache (LAMINA_PEER_CACHE: its file, or 0: none), else a child process for those it lacks
+    /// (PROGRAM --peer-probe), else, in a program that answers no --peer-probe, this process.  Pairs whose rule is
+    /// off are left out.  setup checks what it lacks.
+    void check(const std::vector<int>& devices);
+    /// The crossings a path makes (from, to): each pair's setting decided and applied, a line on stderr each; `what`
+    /// names them in a notice where the cards have no peer access or their check failed.
+    void setup(const std::vector<std::pair<int, int>>& crossings, const std::string& what);
+    /// the pair's setting (first: the card of the lower bus id's context); none for a pair setup has not set
+    PeerAccess access(int a, int b) const;
+    /// the card whose context makes a copy from `from` to `to`; -1 where the driver stages it
+    int maker(int from, int to) const;
+    /// whether kernels on `x` may read and write `y`'s memory (x's context was given it)
+    bool reaches(int x, int y) const;
+    /// lamina check: every two of the cards at `bus_ids` checked in a child process (the cache rewritten), a line
+    /// each, its cards named by `names`: what auto would keep and the times against the staging's
+    std::vector<std::string> describe(const std::vector<std::string>& bus_ids, const std::vector<std::string>& names);
+
+private:
+    PeerLinks() = default;
+    struct State;
+    State& state() const;
+};
+
+/// The check's process: `PROGRAM --peer-probe BUS BUS [...]`, which lamina and lamina-engine answer before anything
+/// else: every two of the cards checked, check_line's lines, then "done"; 0 (1: unreadable arguments).
+int peer_probe_main(int argc, char** argv);
+/// That this program answers --peer-probe (its main calls peer_probe_main first): the checks run in a child process.
+void peer_probe_answered(bool yes);
 
 }   // namespace lamina::core

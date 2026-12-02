@@ -11,6 +11,7 @@
 #include "lamina/core/cuda_fault.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/geometry.hpp"
+#include "lamina/core/peer_link.hpp"
 #include "lamina/kernels/rope_scaling.hpp"
 #include "lamina/platform/units.hpp"
 #include "lamina/program/engine.hpp"
@@ -20,6 +21,7 @@
 #include "serve_loop.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -465,9 +467,38 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
     return 0;
 }
 
+/// --p2p taken out of the line (into `line`, argc and argv pointing at it), its rules given to core::PeerLinks: the
+/// GPUs' peer access, one setting per pair for every path.  0, else 2 with the reason said.
+int take_p2p(int& argc, char**& argv, std::vector<char*>& line) {
+    line.assign(argv, argv + argc);
+    for (size_t i = 1; i < line.size();) {
+        const std::string a = line[i];
+        if (a == "--p2p") {
+            if (i + 1 >= line.size()) {
+                std::fprintf(stderr, "lamina: --p2p needs a value: auto, off or rules (CARD+CARD=MODE, ...)\n");
+                return 2;
+            }
+            std::string err;
+            if (!lamina::core::PeerLinks::get().configure(line[i + 1], err)) {
+                std::fprintf(stderr, "lamina: --p2p %s\n", err.c_str());
+                return 2;
+            }
+            line.erase(line.begin() + (std::ptrdiff_t) i, line.begin() + (std::ptrdiff_t) i + 2);
+            continue;
+        }
+        ++i;
+    }
+    argc = (int) line.size();
+    line.push_back(nullptr);
+    argv = line.data();
+    return 0;
+}
+
 }   // namespace
 
 int lamina::program::check_args(int argc, char** argv) {
+    std::vector<char*> line;
+    if (const int rc = take_p2p(argc, argv, line); rc != 0) return rc;
     if (const int rc = family_check(argc, argv); rc != kOwnFile) return rc;
     Options o;
     bool help = false;
@@ -561,6 +592,8 @@ int lamina::program::run_paths(int argc, char** argv) {
         setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 0);
 #endif
     }
+    std::vector<char*> line;
+    if (const int rc = take_p2p(argc, argv, line); rc != 0) return rc;
     if (const int rc = family_switch(argc, argv); rc != kOwnFile) return rc;   // another family's path
     Options o;
     bool help = false;

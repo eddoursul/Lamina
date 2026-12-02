@@ -8,6 +8,7 @@
 #include "lamina/core/family_layout.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
+#include "lamina/core/peer_link.hpp"
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/embedded.hpp"
 #include "lamina/inkling2/geometry.hpp"
@@ -514,6 +515,18 @@ std::vector<std::string> check_pc(const std::vector<GpuInfo>& gpus, bool show) {
                 (g.cc != 0 && g.cc < 80 ? " (older than the RTX 30 series: the engine leaves it out)" : ""));
         if (pick_main_gpu(gpus, {}) < 0)
             stops.push_back("no GPU of compute capability 8.0 or newer (the RTX 30 series)");
+        // the cards' peer access as the engine's "p2p": "auto" finds it, checked in a process of its own (not with a
+        // stand-in nvidia-smi: tests)
+        std::vector<std::string> buses, names;
+        for (const GpuInfo& g : gpus)
+            if ((g.cc == 0 || g.cc >= 80) && !g.bus_id.empty()) {
+                buses.push_back(g.bus_id);
+                names.push_back("GPU " + std::to_string(g.index));
+            }
+        if (show && buses.size() >= 2 && std::getenv("LAMINA_NVIDIA_SMI") == nullptr) {
+            say("Peer access between them (\"p2p\": \"auto\", the copies checked in a process of its own):");
+            for (const std::string& l : lamina::core::PeerLinks::get().describe(buses, names)) say("  " + l);
+        }
     }
     return stops;
 }

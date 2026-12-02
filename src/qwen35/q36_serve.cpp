@@ -1522,6 +1522,8 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
     for (size_t i = 0; i < o.stage_reserve.size() && i < o.stage_gpus.size(); ++i)
         if (const std::string& r = o.stage_reserve[i]; !r.empty() && r != "-")
             set_vram_reserve(o.stage_gpus[i], (size_t) std::max(0LL, std::atoll(r.c_str())) << 20);
+    // the split's cards' peer copies checked before the model fills their memory (a process of its own)
+    if (o.stage_gpus.size() > 1) lamina::core::PeerLinks::get().check(o.stage_gpus);
     if (o.stage_gpus.size() > 1 && o.batch > 1) {
         std::fprintf(stderr, "lamina: the batch slots (\"parallel\" / --batch) run on one GPU: drop --second-gpu or "
                              "--batch\n");
@@ -1646,16 +1648,10 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
                                                     : ", too little (the model's placement comes first): the server "
                                                       "encodes elsewhere");
         }
-    // each stage's hand-off to the next (its x, a decode pass's rows or a prompt chunk's, by cudaMemcpyPeerAsync): peer
-    // copies where the two cards measure faster with them, at a verify window's rows and a chunk's
-    for (size_t i = 0; i + 1 < stages.size(); ++i) {
-        Engine &S = *stages[i], &N = *stages[i + 1];
-        const size_t row = (size_t) m.g.n_embd * sizeof(float);
-        const lamina::core::PeerLink pl =
-            lamina::core::peer_link(S.dev, S.x, N.dev, N.x, (size_t) Engine::kVerify * row, (size_t) S.tmax * row, true,
-                                    false, "the layer split's hand-offs between them");
-        if (!pl.why.empty()) std::fprintf(stderr, "lamina: GPU %d > GPU %d: %s\n", S.dev, N.dev, pl.why.c_str());
-    }
+    // each stage's hand-off to the next (its x, by cudaMemcpyPeerAsync): the pair's peer access (core::PeerLinks)
+    std::vector<std::pair<int, int>> crossings;
+    for (size_t i = 0; i + 1 < stages.size(); ++i) crossings.emplace_back(stages[i]->dev, stages[i + 1]->dev);
+    if (!crossings.empty()) lamina::core::PeerLinks::get().setup(crossings, "the layer split's hand-offs between them");
     E.on();
     // every tensor is in VRAM or the pinned arena: the file's mapping goes (its pages stay in the OS's file cache, out
     // of the process's working set)
