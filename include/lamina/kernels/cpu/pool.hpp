@@ -76,6 +76,17 @@ struct ExpertJobMulti {
 /// "the CPU path is slower than the model says" with no clue why.
 std::vector<std::vector<int>> physical_cores();
 
+/// The threads' places at the start: the host's logical processor and the workers', in order
+struct Placement {
+    int host = -1;
+    std::vector<int> workers;
+};
+/// The host on the last of `cores` (physical_cores' lists) of the fastest class (`classes`, a core's performance
+/// class: higher faster, as Windows' EfficiencyClass and Linux's cpu_capacity; all alike on a CPU of one kind), so a
+/// hybrid CPU's host loop runs on a performance core; the workers on the others (the efficiency cores among them:
+/// they claim fewer jobs).  With `spare_first` and more than four cores the first core takes no thread.
+Placement place_threads(const std::vector<std::vector<int>>& cores, const std::vector<int>& classes, bool spare_first);
+
 class ExpertPool;
 
 /// Where the host loop and the pool's workers run - one logical processor each, one thread per physical core - and
@@ -87,9 +98,9 @@ class ExpertPool;
 /// other one.  Without the counters (not Windows) the threads stay where they started.
 class CorePlacement {
 public:
-    /// The start: the host on the last physical core, the workers on the others; with `spare_first` (a second GPU,
-    /// whose work raises most of the interrupts) and more than four cores, the first core stays free: where Windows
-    /// sends interrupts first, and a place to move to.
+    /// The start (place_threads): the host on the last physical core of the fastest class, the workers on the others;
+    /// with `spare_first` (a second GPU, whose work raises most of the interrupts) and more than four cores, the first
+    /// core stays free: where Windows sends interrupts first, and a place to move to.
     explicit CorePlacement(bool spare_first);
     int host() const { return host_; }
     /// The workers' logical processors, by worker (the pool pins worker i to `workers()[i]`).

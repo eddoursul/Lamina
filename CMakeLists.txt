@@ -973,6 +973,7 @@ if(LAMINA_BUILD_TESTS)
 
   add_test(NAME pool_test COMMAND pool_test --selftest WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME pool_stress COMMAND pool_test --stress)
+  add_test(NAME pool_placement COMMAND pool_test --placement)
 endif()
 
 if(LAMINA_BUILD_TESTS)
@@ -1131,7 +1132,7 @@ endif()
 # The tests that need no GPU (nor a CUDA driver): `ctest -L cpu`, what CI runs (.github/workflows/build.yml)
 if(LAMINA_BUILD_TESTS)
   foreach(_t suffix_drafter_test gpu_cards_test bf16_bits_test prompt_plan_test tool_args_test block_form_test
- output_parser_test jsonschema_suite pool_stress expert_multi_test iq_avx2_parity q8k_quant_parity draft_pass_test
+ output_parser_test jsonschema_suite pool_stress pool_placement expert_multi_test iq_avx2_parity q8k_quant_parity draft_pass_test
              adaptive_policy_test transfer_policy_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test conversation_cache_test disk_tier_test
              control_vector_test hy4_file_check_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test
              arena_read_test tokens_file_test vision_records_test deterministic_adapt_help platform_memory_test

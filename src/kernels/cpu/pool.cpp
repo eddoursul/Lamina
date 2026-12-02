@@ -33,12 +33,45 @@
 
 namespace lamina::kernels::cpu {
 
-std::vector<std::vector<int>> physical_cores() {
+namespace {
+
+/// physical_cores' lists with each core's performance class (higher: faster; one class on a CPU of one kind)
+struct CoreList {
     std::vector<std::vector<int>> cores;
+    std::vector<int> classes;
+};
+
+#if !defined(_WIN32)
+/// A sysfs list of logical processors ("0-7,16,18-19") as their numbers
+std::vector<int> cpu_list(const std::string& text) {
+    std::vector<int> out;
+    for (size_t at = 0; at < text.size();) {
+        const size_t comma = std::min(text.find(',', at), text.size());
+        const std::string part = text.substr(at, comma - at);
+        at = comma + 1;
+        const size_t dash = part.find('-');
+        const int a = std::atoi(part.c_str()), b = dash == std::string::npos ? a : std::atoi(part.c_str() + dash + 1);
+        for (int i = a; i <= b && i - a < 4096; ++i) out.push_back(i);
+    }
+    return out;
+}
+
+std::string first_line(const std::string& path) {
+    std::ifstream f(path);
+    std::string line;
+    return f && std::getline(f, line) ? line : std::string();
+}
+#endif
+
+CoreList cores_and_classes() {
+    CoreList out;
+    auto& cores = out.cores;
+    auto& classes = out.classes;
 #if defined(_WIN32)
     // Ask the OS rather than assuming a layout.  `hardware_concurrency()` returns LOGICAL processors, and on
     // every SMT machine half of them are siblings - pinning one worker to each of the first N would put two
-    // workers on each physical core and halve the bandwidth the expert kernel is bound by.
+    // workers on each physical core and halve the bandwidth the expert kernel is bound by.  A hybrid CPU's cores
+    // differ in EfficiencyClass (a P-core's higher).
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
     std::vector<char> buf(len);
@@ -51,7 +84,10 @@ std::vector<std::vector<int>> physical_cores() {
                 std::vector<int> core;
                 for (int bit = 0; bit < 64; ++bit)
                     if (g.Mask & (1ull << bit)) core.push_back((int) (g.Group * 64 + bit));
-                if (!core.empty()) cores.push_back(core);
+                if (!core.empty()) {
+                    cores.push_back(core);
+                    classes.push_back((int) e->Processor.EfficiencyClass);
+                }
             }
             p += e->Size;
         }
@@ -61,23 +97,29 @@ std::vector<std::vector<int>> physical_cores() {
     // core's sibling list ("0,8" or "0-1"), in the order of each core's first processor.  Treating every logical
     // processor as a core put two workers on each core and the spinning host thread beside a worker: on a Ryzen 7
     // 5700X (8 cores, 16 threads, UD-Q4_K_XL on an RTX 3090) 15 workers decoded 51.3 tok/s, 7 on 7 cores 58.4.
-    // Without sysfs (a container hiding it) each processor stays a core of its own, as before.
+    // Without sysfs (a container hiding it) each processor stays a core of its own, as before.  The classes: a
+    // processor's cpu_capacity (Arm's big and little cores; some x86 hybrids), else Intel's hybrid lists (the E-cores
+    // in /sys/devices/cpu_atom/cpus).
     cpu_set_t set;
     CPU_ZERO(&set);
+    std::vector<int> atom;
+    for (const int i : cpu_list(first_line("/sys/devices/cpu_atom/cpus"))) atom.push_back(i);
+    auto class_of = [&](int i) {
+        const std::string cap = first_line("/sys/devices/system/cpu/cpu" + std::to_string(i) + "/cpu_capacity");
+        if (!cap.empty()) return std::atoi(cap.c_str());
+        return std::find(atom.begin(), atom.end(), i) != atom.end() ? 0 : 1;
+    };
     if (sched_getaffinity(0, sizeof set, &set) == 0) {
         std::map<std::string, size_t> core_at;
         for (int i = 0; i < CPU_SETSIZE; ++i) {
             if (!CPU_ISSET(i, &set)) continue;
-            std::string siblings;
-            std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(i) + "/topology/thread_siblings_list");
-            if (!(f && std::getline(f, siblings)) || siblings.empty()) {
-                cores.push_back({i});
-                continue;
-            }
-            const auto it = core_at.find(siblings);
+            const std::string siblings =
+                first_line("/sys/devices/system/cpu/cpu" + std::to_string(i) + "/topology/thread_siblings_list");
+            const auto it = siblings.empty() ? core_at.end() : core_at.find(siblings);
             if (it == core_at.end()) {
-                core_at.emplace(siblings, cores.size());
+                if (!siblings.empty()) core_at.emplace(siblings, cores.size());
                 cores.push_back({i});
+                classes.push_back(class_of(i));
             } else {
                 cores[it->second].push_back(i);
             }
@@ -86,7 +128,26 @@ std::vector<std::vector<int>> physical_cores() {
 #endif
     if (cores.empty())
         for (unsigned i = 0; i < std::thread::hardware_concurrency(); ++i) cores.push_back({(int) i});
-    return cores;
+    classes.resize(cores.size(), 0);
+    return out;
+}
+
+}   // namespace
+
+std::vector<std::vector<int>> physical_cores() { return cores_and_classes().cores; }
+
+Placement place_threads(const std::vector<std::vector<int>>& cores, const std::vector<int>& classes, bool spare_first) {
+    Placement p;
+    if (cores.empty()) return p;
+    // the host: the last core of the fastest class (the last core, where all are alike)
+    auto cls = [&](size_t c) { return c < classes.size() ? classes[c] : 0; };
+    size_t host = 0;
+    for (size_t c = 1; c < cores.size(); ++c)
+        if (cls(c) >= cls(host)) host = c;
+    p.host = cores[host].front();
+    for (size_t c = spare_first && cores.size() > 4 ? 1 : 0; c < cores.size(); ++c)
+        if (c != host) p.workers.push_back(cores[c].front());
+    return p;
 }
 
 namespace {
@@ -119,15 +180,17 @@ constexpr double kQuiet = 0.02;   // one below it may take a thread
 
 }   // namespace
 
-CorePlacement::CorePlacement(bool spare_first) : cores_(physical_cores()) {
+CorePlacement::CorePlacement(bool spare_first) {
+    const CoreList list = cores_and_classes();
+    cores_ = list.cores;
     for (size_t c = 0; c < cores_.size(); ++c)
         for (int p : cores_[c]) {
             if (p >= (int) core_of_.size()) core_of_.resize((size_t) p + 1, -1);
             core_of_[(size_t) p] = (int) c;
         }
-    host_ = cores_.back().front();
-    for (size_t c = spare_first && cores_.size() > 4 ? 1 : 0; c + 1 < cores_.size(); ++c)
-        workers_.push_back(cores_[c].front());
+    Placement p = place_threads(cores_, list.classes, spare_first);
+    host_ = p.host;
+    workers_ = std::move(p.workers);
 }
 
 // A quiet processor for a thread on `from`: the first of the quietest free core whose processors are all quiet, else

@@ -18,6 +18,9 @@
 //      wakes then must not join it: the host may already be writing the next phase.  Thousands of batches, with
 //      idle gaps either side of `kIdleSpin` and one-expert batches after the long ones, every output bitwise
 //      against a serial run of the same kernels.
+//   6. (--placement, no file) WHERE THE THREADS GO.  place_threads on CPUs this PC lacks: one kind of core, a hybrid
+//      Intel CPU (P-cores with SMT first, E-cores after), Arm's little cores before its big ones, and the first core
+//      spared; the host on a core of the fastest class, every other core a worker's, none twice.
 #include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/cpu/pool.hpp"
 #include "lamina/platform/cpu_arch.hpp"
@@ -265,6 +268,43 @@ int stress(int iters) {
     return bad ? 1 : 0;
 }
 
+int placement() {
+    using cpu::place_threads;
+    int bad = 0;
+    auto check = [&](const char* what, const cpu::Placement& p, int host, std::vector<int> workers) {
+        const bool ok = p.host == host && p.workers == workers;
+        std::printf("  %-44s host %3d, %2zu workers: %s\n", what, p.host, p.workers.size(), ok ? "ok" : "WRONG");
+        bad += ok ? 0 : 1;
+    };
+    // 8 cores of one kind, SMT pairs (0,1), (2,3), ...
+    std::vector<std::vector<int>> one;
+    for (int c = 0; c < 8; ++c) one.push_back({2 * c, 2 * c + 1});
+    check("one kind: the last core", place_threads(one, std::vector<int>(8, 0), false), 14, {0, 2, 4, 6, 8, 10, 12});
+    check("one kind, the first core spared", place_threads(one, std::vector<int>(8, 0), true), 14,
+          {2, 4, 6, 8, 10, 12});
+    // a 14900K's layout: 8 P-cores with SMT (processors 0-15, class 1), then 16 E-cores (16-31, class 0)
+    std::vector<std::vector<int>> hybrid = one;
+    std::vector<int> hc(8, 1);
+    std::vector<int> hw = {0, 2, 4, 6, 8, 10, 12};
+    for (int e = 16; e < 32; ++e) {
+        hybrid.push_back({e});
+        hc.push_back(0);
+        hw.push_back(e);
+    }
+    check("hybrid: the last P-core, the E-cores work", place_threads(hybrid, hc, false), 14, hw);
+    // Arm: 4 little cores (class 400) before 4 big ones (class 1024)
+    std::vector<std::vector<int>> arm;
+    for (int c = 0; c < 8; ++c) arm.push_back({c});
+    check("big.LITTLE: the last big core", place_threads(arm, {400, 400, 400, 400, 1024, 1024, 1024, 1024}, false), 7,
+          {0, 1, 2, 3, 4, 5, 6});
+    // the big cores first, then the little ones
+    check("big cores first: the last big one", place_threads(arm, {1024, 1024, 1024, 1024, 400, 400, 400, 400}, false),
+          3, {0, 1, 2, 4, 5, 6, 7});
+    check("one core: the host alone", place_threads({{0, 1}}, {0}, true), 0, {});
+    std::printf("\npool placement: %d failures\n", bad);
+    return bad ? 1 : 0;
+}
+
 }   // namespace
 
 int main(int argc, char** argv) {
@@ -276,12 +316,14 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--selftest") selftest = true;
         else if (a == "--stress") stress_iters = 1500;
+        else if (a == "--placement") return placement();
         else if (a == "--iters" && i + 1 < argc) stress_iters = std::atoi(argv[++i]);
         else if (a == "--file" && i + 1 < argc) path = argv[++i];
         else if (a == "--layer" && i + 1 < argc) layer = std::atoll(argv[++i]);
         else {
             std::fprintf(stderr, "usage: pool_test [--selftest] [--file P] [--layer N]\n"
-                                 "       pool_test --stress [--iters N]   (synthetic experts, no file)\n");
+                                 "       pool_test --stress [--iters N]   (synthetic experts, no file)\n"
+                                 "       pool_test --placement            (the threads' places on other CPUs)\n");
             return 2;
         }
     }
