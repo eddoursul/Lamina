@@ -623,7 +623,9 @@ std::vector<GpuInfo> nvidia_gpus() {
             const size_t dot = f[5].find('.');   // "8.6"; "[N/A]" where the driver does not say
             if (dot != std::string::npos && std::isdigit((unsigned char) f[5][0]))
                 g.cc = std::atoi(f[5].c_str()) * 10 + std::atoi(f[5].c_str() + dot + 1);
-            g.display = lower(f[6]) == "enabled" || core::gpu_in_desktop_use(f[2]);   // off while a monitor sleeps
+            bool known = false;   // (the display flag reads off while a monitor sleeps: NVML's desktop use too)
+            g.display = lower(f[6]) == "enabled" || core::gpu_in_desktop_use(f[2], known);
+            g.display_known = known || g.display;
             g.driver = f[7];
             if (visible(g)) out.push_back(std::move(g));
         }

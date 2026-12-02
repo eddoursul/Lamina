@@ -686,7 +686,7 @@ double ModelReport::keeps(const GpuInfo& g) const {
     // (a card's reserve= in place of the VRAM it leaves free by its use, as the engine's gpu_default_reserve)
     for (const auto& [name, bytes] : kept)
         if (name != "auto" && find_gpu(name, gpus) == g.index) return bytes;
-    return (double) (g.display ? core::kReserveDesktop : core::kReserveHeadless);
+    return (double) (g.display || !g.display_known ? core::kReserveDesktop : core::kReserveHeadless);
 }
 
 double ModelReport::drafter_at(bool in_ram) const {
@@ -907,7 +907,8 @@ bool ModelReport::qwen_room() {
     for (const int i : on)
         if (const GpuInfo* g = gpu_by_index(gpus, i)) {
             vram += (double) g->memory_mib * kMiB;
-            double past = g->display ? (double) (core::kReserveDesktop - core::kReserveHeadless) : 0.0;
+            double past =
+                g->display || !g->display_known ? (double) (core::kReserveDesktop - core::kReserveHeadless) : 0.0;
             for (const auto& [name, bytes] : kept)
                 if (name != "auto" && find_gpu(name, gpus) == g->index) past = std::max(0.0, bytes - kQwenReserve);
             gpu_room += std::max(0.0, (double) g->memory_mib * kMiB - kQwenBesideGiB * kGiB - past);

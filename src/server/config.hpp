@@ -78,10 +78,11 @@ json modern_config(json cfg, bool flash);
 struct GpuInfo {
     int index;
     std::string name, bus_id, uuid;
-    int64_t memory_mib = 0;   ///< its VRAM
-    int cc = 0;               ///< compute capability x 10 (86: 8.6), 0 when nvidia-smi does not say
-    bool display = false;     ///< a display is active on it
-    std::string driver{};     ///< the NVIDIA driver's version
+    int64_t memory_mib = 0;      ///< its VRAM
+    int cc = 0;                  ///< compute capability x 10 (86: 8.6), 0 when nvidia-smi does not say
+    bool display = false;        ///< a display is active on it, or the desktop draws on it (NVML)
+    bool display_known = true;   ///< false where NVML cannot say (the engine then keeps the desktop's reserve)
+    std::string driver{};        ///< the NVIDIA driver's version
 };
 /// the NVIDIA cards as nvidia-smi lists them (empty without nvidia-smi)
 std::vector<GpuInfo> nvidia_gpus();
