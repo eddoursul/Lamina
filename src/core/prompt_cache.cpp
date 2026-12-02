@@ -576,6 +576,9 @@ bool PromptCache::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, 
 void SequenceCache::stash_live(int64_t keep_upto) {
     Seq& live_ = live();
     const int64_t L = (int64_t) live_.tokens.size();
+    // an empty conversation offers no cell to reuse (choose_start never takes one): parked, it would only hold a
+    // checkpoint buffer, a pinned one first
+    if (L == 0) return;
     const bool ram = parked_.wants(L), disk = disk_ != nullptr && L >= parked_.min_tokens();
     if (!ram && !disk) return;
     if (ensure_kv && !ensure_kv(L)) return;

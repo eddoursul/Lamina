@@ -91,6 +91,7 @@ bool aligned(uint64_t offset, const void* buf, uint64_t bytes) {
 }   // namespace
 
 void* spill_alloc(uint64_t bytes) {
+    if (bytes == 0) return nullptr;
 #if defined(_WIN32)
     return VirtualAlloc(nullptr, (SIZE_T) bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
