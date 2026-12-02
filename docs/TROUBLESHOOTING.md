@@ -147,10 +147,22 @@ older than the CUDA runtime linked into the programs: install a driver for CUDA 
 need glibc 2.34 and OpenSSL 3, as Ubuntu 22.04, Debian 12, RHEL 9 and newer systems have them (OpenSSL 3 is the
 `libssl3` or `openssl-libs` package); an older system cannot run them.
 
-**Linux: "mlock failed (raise ulimit -l)".** The engine locks the experts it keeps in RAM without pinning them, so
-that the system does not page them out, and the locked-memory limit (`ulimit -l`) is below what they take: they stay
-pageable. Raise it for the server: `memlock` in `/etc/security/limits.conf`, `LimitMEMLOCK=infinity` in a systemd
-unit, `--ulimit memlock=-1` for a container.
+**"N GiB of the experts past those the driver pinned not locked in RAM (...)".** The engine locks the experts it
+keeps in RAM without pinning them, so that the system does not page them out, and the system refused: on Linux the
+locked-memory limit (`ulimit -l`, "mlock refused") is below what they take. They stay pageable. Raise it for the
+server: `memlock` in `/etc/security/limits.conf`, `LimitMEMLOCK=infinity` in a systemd unit, `--ulimit memlock=-1`
+for a container.
+
+**Linux: "the experts in RAM are on 4 KiB pages: ...".** The engine asks for transparent huge pages (2 MiB) for the
+experts it keeps in RAM (Qwen3.8-Flash-Next's and Inkling 2's), which spare the CPU's reads of them most of their TLB
+misses, and the kernel has none: built without `CONFIG_TRANSPARENT_HUGEPAGE`, or set to `never`. It runs on 4 KiB
+pages. As root, `echo madvise > /sys/kernel/mm/transparent_hugepage/enabled` turns them on until a reboot
+(`transparent_hugepage=madvise` on the kernel's command line keeps it); a kernel without them needs one built with
+them.
+
+**Linux: "madvise(MADV_DONTFORK) refused for the experts' RAM: ...".** The kernel refused to keep the pinned experts out
+of the programs the server starts (nvidia-smi, an MCP server, image generation): each such program takes a copy of
+them while it starts, as much RAM again.
 
 **"Windows blocked ... Smart App Control".** Smart App Control on Windows 11 refuses programs that are not signed, and
 the programs are built on this PC. Turn it off (Windows Security > App & browser control > Smart App Control

@@ -17,6 +17,7 @@
 #include "lamina/kernels/cpu/q8_0_rows.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/platform/memory.hpp"
+#include "lamina/platform/notice.hpp"
 #include "lamina/platform/slice_read.hpp"
 #include "lamina/platform/units.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
@@ -73,7 +74,10 @@ bool ArenaPages::make(const std::vector<uint64_t>& layer_bytes, uint64_t pin_mos
     base = (uint8_t*) lamina::platform::reserve_pageable(n);
     if (base == nullptr) return false;
     bytes = n;
-    (void) lamina::platform::keep_from_children(base, n);   // (fork() would copy registered pages at once)
+    lamina::platform::advise_huge_pages(base, n);         // (before the load touches it)
+    if (!lamina::platform::keep_from_children(base, n))   // (fork() would copy registered pages at once)
+        lamina::platform::notice("madvise(MADV_DONTFORK) refused for the experts' RAM: a program started after the "
+                                 "load (nvidia-smi, an MCP server) takes a copy of it");
     constexpr uint64_t kPiece = 256ull << 20;
     for (size_t l = 0; l < layer_bytes.size();) {
         uint64_t len = 0;   // whole layers, kPiece or more
@@ -87,7 +91,11 @@ bool ArenaPages::make(const std::vector<uint64_t>& layer_bytes, uint64_t pin_mos
         pieces.push_back(base + pinned);
         pinned += len;
     }
-    if (pinned < n) locked = lamina::platform::lock_resident(base + pinned, n - pinned).locked_bytes;
+    if (pinned < n) {
+        const lamina::platform::LockResult lr = lamina::platform::lock_resident(base + pinned, n - pinned);
+        lamina::platform::say_not_locked(lr, n - pinned, "the experts past those the driver pinned");
+        locked = lr.locked_bytes;
+    }
     return true;
 }
 
