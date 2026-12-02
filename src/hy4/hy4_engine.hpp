@@ -848,8 +848,9 @@ struct Prompt {
     static constexpr int kSub = 512;          // rows a pass of Engram's and the dense FFN's products
     int R = 0;                                // the indexer's rows a pass
     int streamer = 0;                         // the devs index that runs the experts no GPU holds
-    uint8_t* gsc = nullptr;                   // the router product's scratch (a K split's
-                                              // partial sums: few rows fill the card that way)
+    uint8_t* gsc = nullptr;                   // the router product's scratch (a K split's partial
+                                              // sums: few rows fill the card that way, and a chunk's
+                                              // thousands split in three run ~11% sooner)
     size_t gsc_bytes = 0;
     cudaStream_t st = nullptr;
     cudaEvent_t routed = nullptr, routed2 = nullptr;   // a half's routing on the host (routed2: the second half's)

@@ -1307,7 +1307,7 @@ void Prompt::make_buffers() {
     lalloc(fu, sub * (size_t) g.n_ff);
     lalloc(fh, sub * (size_t) g.n_ff);
     lalloc(logits_r, T * Ex);
-    gsc_bytes = std::min<size_t>(lamina::kernels::gemm_scratch_bytes((int64_t) T, (int64_t) Ex), (size_t) 8 << 20);
+    gsc_bytes = lamina::kernels::gemm_scratch_bytes((int64_t) T, (int64_t) Ex);
     lalloc(gsc, gsc_bytes);
     lalloc(ids, T * K);
     lalloc(wts, T * K);
