@@ -156,7 +156,8 @@ in time.
 
 **"MiB of VRAM free with everything loaded - LOW: requests may stall".** The expert cache and the K/V left the GPU
 almost no VRAM; Windows then pages the GPU's memory, and a request can stall. Raise the main GPU's `reserve` in the
-config's `"gpu"` (its first card: `{"id": "...", "reserve": "1G"}`; default 700 MiB), or lower `--max-context`, and close
+config's `"gpu"` (its first card: `{"id": "...", "reserve": "2G"}`; default 700 MiB, 1.5 GiB where the desktop draws on
+it), or lower `--max-context`, and close
 what else uses that GPU.
 
 ## While it answers

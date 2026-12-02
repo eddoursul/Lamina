@@ -1323,6 +1323,7 @@ struct Args {
     int spec_lookup = 16;                       // --spec-lookup: prompt lookup's match (0: none)
     std::vector<int> stage_gpus, layer_split;   // the layer split: the GPUs (the first
                                                 // the main one) and their layer counts
+    std::vector<std::string> stage_reserve;     // --stage-reserve-mib: each GPU's reserve= in MiB ("-": by its use)
     std::vector<LoraSpec> lora_specs;           // --lora / --lora-scaled, in their order
     bool lora_no_apply = false;                 // --lora-init-without-apply: every adapter at scale 0 to start
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
@@ -1414,8 +1415,16 @@ int parse_args(int argc, char** argv, Args& o) {
         else if (a == "--stage-gpus")
             o.stage_gpus = int_list(next());   // CUDA ordinals: the family switch's --second-gpu
         else if (a == "--layer-split")
-            o.layer_split = int_list(next());   // a layer count per GPU (default: fill the first)
-        else if (a == "--hybrid-rows") o.hybrid_rows = std::atoi(next().c_str());
+            o.layer_split = int_list(next());    // a layer count per GPU (default: fill the first)
+        else if (a == "--stage-reserve-mib") {   // the cards' reserve=, in --stage-gpus' order
+            o.stage_reserve.clear();
+            const std::string v = next();
+            for (size_t at = 0; at <= v.size();) {
+                const size_t j = std::min(v.find(',', at), v.size());
+                o.stage_reserve.push_back(v.substr(at, j - at));
+                at = j + 1;
+            }
+        } else if (a == "--hybrid-rows") o.hybrid_rows = std::atoi(next().c_str());
         else if (a == "--lora" || a == "--lora-scaled") {
             // llama.cpp's: --lora F[,F] at scale 1, --lora-scaled F:S[,F:S] (the scale after the last ':', so that a
             // drive's colon stays the path's)
@@ -1503,6 +1512,9 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
         CK(cudaGetDevice(&cur));
         o.stage_gpus.push_back(cur);
     }
+    for (size_t i = 0; i < o.stage_reserve.size() && i < o.stage_gpus.size(); ++i)
+        if (const std::string& r = o.stage_reserve[i]; !r.empty() && r != "-")
+            set_vram_reserve(o.stage_gpus[i], (size_t) std::max(0LL, std::atoll(r.c_str())) << 20);
     if (o.stage_gpus.size() > 1 && o.batch > 1) {
         std::fprintf(stderr, "lamina: the batch slots (\"parallel\" / --batch) run on one GPU: drop --second-gpu or "
                              "--batch\n");
@@ -1560,7 +1572,9 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
                      kv_shared = 512.0;
         const double sess_extra =
             std::max(0.0, (double) o.ctx * (kv_one * ns + kv_shared) - 8192.0 * (kv_one + kv_shared));
-        const double want = (double) experts + 1.1 * GiB + sess_extra;
+        // (the main card's reserve past kVramReserve: the desktop's share, or its reserve=)
+        const double past = (double) reserve_past(E.dev);
+        const double want = std::max(0.0, (double) experts + 1.1 * GiB + sess_extra + past);
         const bool fits =
             o.expert_slots <= 0 && (o.expert_vram < 0 ? want <= (double) fr : (double) experts <= o.expert_vram * GiB);
         o.chunk = fits ? 512 : 2048;
@@ -1576,7 +1590,7 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
             const double loan_room = (double) loan_keep(E.dev);
             for (int c : {4096, 2048, 1024})
                 if (c <= cap &&
-                    (double) experts + 2.75 * GiB + (double) (c - 512) * 0.5 * kMiB + sess_extra + loan_room <=
+                    (double) experts + 2.75 * GiB + (double) (c - 512) * 0.5 * kMiB + sess_extra + loan_room + past <=
                         (double) fr) {
                     o.chunk = c;
                     break;

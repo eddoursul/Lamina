@@ -274,6 +274,8 @@ int FlashEngine::select_gpus() {
     first_tier_pins =
         rv.tier_cards.empty() || rv.tier_cards[0].has_vram_only() ? 0 : (uint64_t) (o.second_gpu_pin_gib * kGiB);
     rv.second_gpu = rv.tier_gpus.empty() ? -1 : rv.tier_gpus[0];
+    // the VRAM the main GPU keeps free: the command line's, else the card's (more where the desktop draws on it)
+    if (rv.vram_reserve_mib < 0) rv.vram_reserve_mib = (int) (lamina::core::gpu_default_reserve(rv.main_gpu) >> 20);
     if (!set_stack_limit(rv.main_gpu, rv.main_gpu)) {   // the second GPU's before its tier sizes itself
         std::fprintf(stderr, "lamina: cannot set the CUDA stack limit\n");
         return 2;
@@ -1023,12 +1025,12 @@ int FlashEngine::size_cache() {
                                                                     rv.second_gpu >= 0 && !rv.no_prompt_offload) >>
                              20)
                 : 0;
-        const int64_t reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;
+        const int64_t reserve = ((int64_t) rv.vram_reserve_mib + prefill_mib) << 20;
         int64_t slots = ((int64_t) free_b - reserve) / (int64_t) xlay.max_blob;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
         rv.expert_cache = (int) std::max<int64_t>(slots, 0);
         std::fprintf(stderr, "lamina: expert cache auto: %.2f GiB free, %d MiB reserved -> %d slots\n",
-                     (double) free_b / kGiB, o.vram_reserve_mib, rv.expert_cache);
+                     (double) free_b / kGiB, rv.vram_reserve_mib, rv.expert_cache);
         if (rv.expert_cache == 0)   // the verify window cannot run without it (#174)
             std::fprintf(stderr, "lamina: no VRAM is left for the expert cache: lower --max-context or close "
                                  "other programs that use the GPU\n");
@@ -1043,7 +1045,7 @@ int FlashEngine::size_cache() {
         const uint64_t budget = (uint64_t) rv.expert_cache * lay.max_blob;   // what the uniform sizing granted
         uint64_t used = 0;
         size_t free_room =
-            free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
+            free_b > ((size_t) rv.vram_reserve_mib << 20) ? free_b - ((size_t) rv.vram_reserve_mib << 20) : 0;
         const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
         for (const auto& pr : profile) {
             const uint64_t b = (uint64_t) lamina::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(pr.first));
@@ -1076,7 +1078,7 @@ int FlashEngine::size_cache() {
             cudaDeviceSynchronize();
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
-            const int64_t want = (int64_t) o.vram_reserve_mib << 20;
+            const int64_t want = (int64_t) rv.vram_reserve_mib << 20;
             if ((int64_t) free_b >= want - (64ll << 20)) break;
             // short by (want - free); a figure of 0 only says "at least": the first two such reads give back 1 GiB
             // each (under WDDM the free figure read before the allocation runs ~0.7 GiB high), later ones a quarter
@@ -1087,7 +1089,7 @@ int FlashEngine::size_cache() {
             std::fprintf(stderr,
                          "lamina: only %lld MiB free once the slots are written (reserve %d MiB); "
                          "shrinking the expert cache\n",
-                         (long long) (free_b >> 20), o.vram_reserve_mib);
+                         (long long) (free_b >> 20), rv.vram_reserve_mib);
             xcache.close();
             if (keep_bytes <= 0) {
                 rv.expert_cache = 0;

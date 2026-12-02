@@ -81,8 +81,12 @@ Qwen35Line qwen35_line(int argc, char** argv) {
                 q.bad = "--gpu " + e;
                 continue;
             }
-            if (lamina::program::gpu_card_text(c) != c.name)
-                q.skipped += (q.skipped.empty() ? "" : "; ") + lamina::program::gpu_card_text(c);
+            {
+                lamina::program::GpuCard other = c;   // (the qwen35 path takes reserve=)
+                other.reserve.reset();
+                if (lamina::program::gpu_card_text(other) != other.name)
+                    q.skipped += (q.skipped.empty() ? "" : "; ") + lamina::program::gpu_card_text(other);
+            }
             {
                 std::string no;
                 if (c.has_vram_only()) no += ",vram-only";
@@ -144,8 +148,8 @@ int switch_main_gpu(const std::string& main_gpu, const std::vector<lamina::core:
 int qwen35_switch(Qwen35Line& q) {
     if (!q.skipped.empty())
         std::fprintf(stderr,
-                     "lamina: %s: this model's path takes the cards' order alone, their settings left out "
-                     "(its own flags size its experts' VRAM)\n",
+                     "lamina: %s: this model's path takes the cards' order and reserve= alone, their other "
+                     "settings left out (its own flags size its experts' VRAM)\n",
                      q.skipped.c_str());
     const lamina::ModelFamily family = q.family;
     const std::string main_gpu = q.main_gpu, second = q.second;
@@ -158,6 +162,8 @@ int qwen35_switch(Qwen35Line& q) {
     // answers to left out; auto: every other GPU in CUDA's order; -1: none), each one this build's kernels do not run
     // on left out; the engine takes the fewest that hold the model
     std::vector<int> stages{dev};
+    std::vector<std::optional<uint64_t>> keeps{q.main_reserve};   // the cards' reserve=, by stage
+    auto later_keep = [&](size_t k) { return k < q.reserves.size() ? q.reserves[k] : std::nullopt; };
     auto usable = [&](int d) {   // (the split's GPUs have their contexts made here, as its sizing would)
         const std::string no = lamina::core::gpu_unusable(d);
         if (!no.empty())
@@ -166,9 +172,12 @@ int qwen35_switch(Qwen35Line& q) {
     };
     if (second == "auto") {
         for (const lamina::core::GpuInfo& gi : gpus)
-            if (gi.ordinal != dev && usable(gi.ordinal)) stages.push_back(gi.ordinal);
+            if (gi.ordinal != dev && usable(gi.ordinal)) {
+                stages.push_back(gi.ordinal);
+                keeps.push_back(later_keep(0));   // (auto's settings, every GPU it stands for)
+            }
     } else if (!second.empty() && second != "-1") {
-        for (size_t at = 0; at <= second.size();) {
+        for (size_t at = 0, k = 0; at <= second.size(); ++k) {
             const size_t comma = std::min(second.find(',', at), second.size());
             const std::string name = second.substr(at, comma - at);
             at = comma + 1;
@@ -179,10 +188,23 @@ int qwen35_switch(Qwen35Line& q) {
                              d < 0 ? why.c_str() : "the split has that GPU already");
                 continue;
             }
-            if (usable(d)) stages.push_back(d);
+            if (usable(d)) {
+                stages.push_back(d);
+                keeps.push_back(later_keep(k));
+            }
         }
     }
     cudaSetDevice(dev);   // current again for the path's first CUDA call
+    std::string keep_list, keep_flag = "--stage-reserve-mib";
+    bool any_keep = false;
+    for (const std::optional<uint64_t>& r : keeps) {
+        keep_list += (keep_list.empty() ? "" : ",") + (r ? std::to_string(*r >> 20) : std::string("-"));
+        any_keep = any_keep || r.has_value();
+    }
+    if (any_keep) {
+        rest.push_back(keep_flag.data());
+        rest.push_back(keep_list.data());
+    }
     std::string list, more, flag = "--stage-gpus";
     for (const int d : stages) {
         list += (list.empty() ? "" : ",") + std::to_string(d);

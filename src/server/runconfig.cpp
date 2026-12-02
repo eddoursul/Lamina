@@ -75,7 +75,7 @@ const std::vector<Editable> kEditable = {
      "arg",
      "--vram-reserve-mib",
      {},
-     "VRAM in MiB the engine leaves free for other programs (engine default 700)",
+     "VRAM in MiB the engine leaves free for other programs (default: 1,536 where the desktop uses the GPU, else 700)",
      false,
      "reserve"},
 };

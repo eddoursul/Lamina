@@ -46,7 +46,8 @@ const std::vector<OptionHelp>& engine_options() {
          "its VRAM for experts: auto (the default) all but its reserve, or a size (22G); the first card's also N "
          "expert slots. Inkling 2: the first card's experts at most; a later card's, a copy of the experts in RAM"},
         {"reserve=SIZE", "", C | S,
-         "the VRAM it leaves free: the first card 700M (Inkling 2: 1.5G where the desktop draws on it); a tier 2G "
+         "the VRAM it leaves free: the first card 1.5G where the desktop draws on it, else 700M (Qwen3.6 and "
+         "Qwen3.8-27B: every card 1.6G / 768M); a tier 2G "
          "where the desktop draws on it, else 512M"},
         {"vram-only=SIZE|auto", "", C | S,
          "Flash-Next: the profile's experts it keeps only in its VRAM, out of the RAM, for experts that outgrow the "
@@ -307,6 +308,8 @@ const std::vector<OptionHelp>& engine_options() {
 
         {"", "", 0, "Set from the --gpu cards (CUDA numbers)"},
         {"--stage-gpus", "LIST", 0, "Qwen3.6 and Qwen3.8-27B: the layer split's GPUs, the cards in their order"},
+        {"--stage-reserve-mib", "R[,R]", 0,
+         "Qwen3.6 and Qwen3.8-27B: those cards' reserve= in MiB, the first card's first (-: by the card's use)"},
         {"--tier-gpus", "LIST", 0, "Hy4-flash: the expert tiers' GPUs, the cards after the first"},
         {"--cell-gpus", "LIST", 0, "Inkling 2: the cards that hold the context's cells the first has no room for"},
         {"--cell-gpu-clocks", "SPEC[,SPEC]", 0, "Inkling 2: their clocks= (0: none)"},

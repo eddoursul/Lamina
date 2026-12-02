@@ -507,7 +507,7 @@ int main() {
         // nothing named, nothing set: the engine's defaults, no "gpu"
         const json none = lamina::modern_config(
             {{"args",
-              {"--native", "m.gguf", "--second-gpu", "-1", "--vram-reserve-mib", "700", "--second-gpu-gib", "12"}}},
+              {"--native", "m.gguf", "--second-gpu", "-1", "--vram-reserve-mib", "auto", "--second-gpu-gib", "12"}}},
             true);
         CHECK(!none.contains("gpu") && none["args"].empty());
         const json carded = lamina::modern_config(

@@ -65,8 +65,9 @@ struct Options {
     double expert_profile_save_min = 10.0;
     bool stats = false;
     /// `--expert-cache auto` sizes the VRAM tier from what is free after the weights, the session
-    /// and the KV state, minus this reserve for the graphs, the hit scratch and the head.
-    int vram_reserve_mib = 700;
+    /// and the KV state, minus this reserve for the graphs, the hit scratch and the head.  -1 (the default): the main
+    /// card's (core::gpu_default_reserve: 700 MiB, 1,536 on a card the desktop or another graphics program uses)
+    int vram_reserve_mib = -1;
     /// Batched prompt processing in chunks of this many tokens (0 = the token path); auto, the
     /// default, 16384, halved until its buffers fit the caches' lendable slots.
     int64_t prefill_chunk = 16384;
@@ -244,8 +245,8 @@ struct Resolved {
         : no_prompt_offload(o.no_prompt_offload), tier_names(o.tier_names), tier_cards(o.tier_cards),
           adapt_every(o.adapt_every), main_gpu(o.main_gpu), tier_gpus(o.tier_gpus), second_gpu(o.second_gpu),
           ple_gguf(o.ple_gguf), pcie_frac(o.pcie_frac), prompt_tiers(o.prompt_tiers), mtp(o.mtp), tier_set(o.tier_set),
-          expert_cache(o.expert_cache), prefill_chunk(o.prefill_chunk), feed_max(o.feed_max),
-          prompt_split(o.prompt_split), eos_ids(o.eos_ids) {}
+          expert_cache(o.expert_cache), vram_reserve_mib(o.vram_reserve_mib), prefill_chunk(o.prefill_chunk),
+          feed_max(o.feed_max), prompt_split(o.prompt_split), eos_ids(o.eos_ids) {}
     bool no_prompt_offload;
     std::vector<std::string> tier_names;
     std::vector<lamina::program::GpuCard> tier_cards;
@@ -264,6 +265,7 @@ struct Resolved {
     std::string mtp;
     std::vector<Options::TierSet> tier_set;
     int expert_cache;
+    int vram_reserve_mib;   // the main GPU's, the card's own where the command line gave none (select_gpus)
     int64_t prefill_chunk;
     int64_t feed_max;
     double prompt_split;

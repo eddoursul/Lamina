@@ -344,8 +344,11 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
             else if (a == "--expert-cache") {
                 const std::string v = next("--expert-cache");
                 o.expert_cache = (v == "auto") ? -1 : std::atoi(v.c_str());
-            } else if (a == "--vram-reserve-mib") o.vram_reserve_mib = std::atoi(next("--vram-reserve-mib"));
-            else if (a == "--prefill") {   // auto: 16K-token chunks, halved until their buffers fit the lendable slots
+            } else if (a == "--vram-reserve-mib") {   // auto (or a negative number): the main card's own
+                const std::string v = next("--vram-reserve-mib");
+                o.vram_reserve_mib = v == "auto" ? -1 : std::max(-1, std::atoi(v.c_str()));
+            } else if (a == "--prefill") {   // auto: 16K-token chunks, halved until their buffers fit the lendable
+                                             // slots
                 const std::string v = next("--prefill");
                 o.prefill_chunk = v == "auto" ? 16384 : std::atoll(v.c_str());
             } else if (a == "--spec") o.spec = std::atoi(next("--spec"));
@@ -490,7 +493,7 @@ const char* lamina::program::option_default(const char* flag) {
             {"--prompt-tiers", num(o.prompt_tiers)},
             {"--prompt-cache", std::to_string(o.cache.chain)},
             {"--mtp-window", std::to_string(o.mtp_window)},
-            {"--vram-reserve-mib", std::to_string(o.vram_reserve_mib)},
+            {"--vram-reserve-mib", o.vram_reserve_mib < 0 ? "auto" : std::to_string(o.vram_reserve_mib)},
             {"--kv-grow", on(o.kv_grow)},
             {"--hc-q8", on(o.hc_q8)},
             {"--arena-place", on(o.arena_place)},

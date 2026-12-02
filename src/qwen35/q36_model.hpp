@@ -36,6 +36,15 @@ constexpr size_t kVramReserve = (size_t) 768 << 20;
 constexpr size_t kLoanFree = (size_t) 64 << 20;
 /// What `dev` keeps free for the loan asked of it (0: none asked).
 size_t loan_keep(int dev);
+/// The reserve `dev` keeps: its card's reserve= (--stage-reserve-mib), else kVramReserve and, on a card the desktop or
+/// another graphics program draws on (or where NVML cannot say), the desktop's share of the engine's default reserves
+/// (core::kReserveDesktop - kReserveHeadless: 836 MiB)
+size_t vram_reserve(int dev);
+/// --stage-reserve-mib: `dev`'s reserve= in bytes
+void set_vram_reserve(int dev, size_t bytes);
+/// What the reserve of `dev` keeps past kVramReserve, the amount the placement's own rules assume (negative: a
+/// reserve= under it)
+inline int64_t reserve_past(int dev) { return (int64_t) vram_reserve(dev) - (int64_t) kVramReserve; }
 
 // ------------------------------------------------------------------------------------------------ the model
 /// LoRA adapters (--lora, --lora-scaled: llama.cpp's GGUF adapters; q36_lora.cuh's kernels).  One adapter's pair at one

@@ -293,7 +293,8 @@ lists them), its PCI bus id, or its number as `nvidia-smi` numbers the GPUs (a n
 
 **The first card runs the model.** Nothing else may use it: the engine synchronizes the GPU with its host loop through
 spin-waits, and a display or another program on the same GPU makes the driver time-slice it, which slows generation to
-a few tokens per second. It leaves 700 MiB of its VRAM free and fills the rest with experts.
+a few tokens per second. It leaves 700 MiB of its VRAM free (1.5 GiB where the desktop or another graphics program
+draws on it, or where NVML cannot say) and fills the rest with experts.
 
 **The cards after it are expert tiers**; `auto` after the first (the examples' setting) makes every other GPU one, the
 fastest link first: a short copy test at the start measures each GPU's rate from the host, and the log shows it. Each

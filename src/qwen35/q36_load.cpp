@@ -39,6 +39,21 @@ size_t loan_keep(int dev) {
 }
 
 namespace {
+std::map<int, size_t>& reserves_set() {   // --stage-reserve-mib's, by device
+    static std::map<int, size_t> set;
+    return set;
+}
+}   // namespace
+
+void set_vram_reserve(int dev, size_t bytes) { reserves_set()[dev] = bytes; }
+
+size_t vram_reserve(int dev) {
+    if (const auto it = reserves_set().find(dev); it != reserves_set().end()) return it->second;
+    // (the desktop's share: the default reserves' difference, where the desktop draws on the card)
+    return kVramReserve + (size_t) (lamina::core::gpu_default_reserve(dev) - lamina::core::kReserveHeadless);
+}
+
+namespace {
 
 size_t row_bytes(int type, int64_t n) {
     int be = 0, bb = 0;
@@ -64,7 +79,8 @@ uint64_t buffer_bytes_per_row(const Model& m) {
 
 /// The layer split: one stage on the current GPU without --second-gpu; with `split`, its layer counts; else the fewest
 /// of `devs`, in order, that hold the model: the layers in order, each stage taking what its GPU holds (its free VRAM
-/// less the engine's buffers at a `chunk`-token prompt chunk and 1.5 GiB: a layer's tensors, the attention layers'
+/// less the engine's buffers at a `chunk`-token prompt chunk, 1.5 GiB and its reserve past kVramReserve (the desktop's
+/// share): a layer's tensors, the attention layers'
 /// K / V at `ctx` cells; the first stage's the embedding, the last's the head and the MTP block) but a layer for each
 /// later stage, and the last the rest. A model with experts that no split holds runs on the first GPU alone (hybrid).
 /// `lora`: the adapters' bytes per block (the MTP block at n_layers), the head's at n_layers + 1.
@@ -120,17 +136,19 @@ bool plan_stages(Model& m, const lamina::GgufModel& gm, const std::vector<int>& 
     tail += cost[nl];
     const uint64_t overhead = ((uint64_t) 3 << 29) + (uint64_t) chunk * buffer_bytes_per_row(m);
     // a loan asked of a card (kVramReserve): it stays free there past the 1.5 GiB, where the same number of GPUs
-    // still holds the model (room_loan; else the split is the one without the loan)
+    // still holds the model (room_loan; else the split is the one without the loan); the card's reserve past
+    // kVramReserve (the desktop's share, or its reserve=) stays free too
     std::vector<uint64_t> room_plain(devs.size()), room_loan(devs.size());
     bool any_loan = false;
     for (size_t i = 0; i < devs.size(); ++i) {
         size_t fr = 0, tot = 0;
         CK(cudaSetDevice(devs[i]));
         CK(cudaMemGetInfo(&fr, &tot));
-        const uint64_t keep = overhead + loan_keep(devs[i]);
-        room_plain[i] = fr > overhead ? fr - overhead : 0;
+        const uint64_t base = (uint64_t) std::max<int64_t>(0, (int64_t) overhead + reserve_past(devs[i]));
+        const uint64_t keep = base + loan_keep(devs[i]);
+        room_plain[i] = fr > base ? fr - base : 0;
         room_loan[i] = fr > keep ? fr - keep : 0;
-        any_loan = any_loan || keep != overhead;
+        any_loan = any_loan || keep != base;
     }
     CK(cudaSetDevice(devs[0]));
     const auto take = [&](size_t n, const std::vector<size_t>& ends) {

@@ -119,7 +119,7 @@ int ServeLoop::start() {
             for (TierSlot& ts : tiers) ts.adapt.apply_pending(true);
             cudaDeviceSynchronize();
         };
-        if (!kvg.init(home, top, (int64_t) pin1.size(), o.max_context, o.vram_reserve_mib)) return 1;
+        if (!kvg.init(home, top, (int64_t) pin1.size(), o.max_context, rv.vram_reserve_mib)) return 1;
     }
     if (!eng.make_verifier(ver, use_mtp)) {
         std::fprintf(stderr, "lamina serve: %s\n", err.c_str());

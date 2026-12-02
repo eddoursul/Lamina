@@ -1249,7 +1249,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     }
     size_t fr = 0, tot = 0;
     CK(cudaMemGetInfo(&fr, &tot));
-    const size_t reserve = kVramReserve;
+    const size_t reserve = vram_reserve(E.dev);
     // A loan asked of this card (kVramReserve, above) never changes where the experts go: an engine pushed into the
     // hybrid mode by the encoder's memory would write all its text slower for the pictures' sake.  With every
     // expert in VRAM the loan is of the VRAM left free, as much as that is.  In the hybrid mode it is the streamed
@@ -1261,24 +1261,25 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     size_t budget2 = vram_gib >= 0 ? budget : (fr > reserve ? fr - reserve : 0);
     // the MAIN layers' experts fit, the MTP block's not all (UD-Q6_K_XL on 32 GB): the main layers all in VRAM - the
     // text is the all-in-VRAM text, the decode graph stays - and the MTP block's experts on slots + the CPU pool (its
-    // drafts only).  When that needs it: the reserve at 256 MiB instead of 768 (said in the log; --expert-vram sets the
-    // budget instead).  LAMINA_Q36_NO_MTP_CPU=1: the plain hybrid mode for every layer.
+    // drafts only).  When that needs it: the reserve at 256 MiB instead of 768, the desktop's share kept (said in the
+    // log; --expert-vram sets the budget instead).  LAMINA_Q36_NO_MTP_CPU=1: the plain hybrid mode for every layer.
     size_t total_main = 0;
     for (size_t l = E.l0; l < E.l1; ++l) total_main += m.layers[l].stride * (size_t) ne + kMmqTail;
     bool mtp_only = false;
     if (slots <= 0 && vram_gib < 0 && m.has_mtp && total > budget2 && std::getenv("LAMINA_Q36_NO_MTP_CPU") == nullptr) {
-        const size_t small_reserve = (size_t) 256 << 20;
+        const size_t small_reserve = reserve > kVramReserve ? ((size_t) 256 << 20) + (reserve - kVramReserve)
+                                                            : std::min(reserve, (size_t) 256 << 20);
         const size_t room = fr > small_reserve ? fr - small_reserve : 0;
         if (total_main + ((size_t) 64 << 20) <= budget2) {
             mtp_only = true;
         } else if (total_main + ((size_t) 64 << 20) <= room) {
             budget2 = room;
             mtp_only = true;
-            std::fprintf(
-                stderr,
-                "lamina: the experts nearly fit: the VRAM reserve at 256 MiB (instead of 768) so that "
-                "every main layer's experts fit; a driver or another program needing more VRAM later can make it "
-                "fail - --expert-vram GiB sets the experts' budget instead\n");
+            std::fprintf(stderr,
+                         "lamina: the experts nearly fit: the VRAM reserve at %zu MiB (instead of %zu) so that "
+                         "every main layer's experts fit; a driver or another program needing more VRAM later can "
+                         "make it fail - --expert-vram GiB sets the experts' budget instead\n",
+                         small_reserve >> 20, reserve >> 20);
         }
     }
     if (slots <= 0 && total <= budget2 && total + ((size_t) 256 << 20) <= fr) {
