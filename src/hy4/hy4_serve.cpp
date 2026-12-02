@@ -531,7 +531,7 @@ struct Args {
     double save_every = 1.0;
     bool graphs = true;
     int prefill = 4096, prefill_min = 24, prefill_pass = 16384;
-    double arena_pin = 72;
+    double arena_pin = -1;             // --arena-pin: GiB pinned at most (-1: by the RAM, run())
     lamina::core::CacheOptions copt;   // the conversation cache's flags (the other paths')
     bool kv_grow = true;
     bool file_cache = true;   // the model file read through the OS file cache (--no-file-cache: past it)
@@ -586,8 +586,10 @@ int parse_args(int argc, char** argv, Args& o) {
             o.prefill_min = std::atoi(next());                                // a shorter prompt part:
                                                                               // the decode's forwards
         else if (a == "--prefill-pass") o.prefill_pass = std::atoi(next());   // rows of a long part's chunks (0: none)
-        else if (a == "--arena-pin") o.arena_pin = std::atof(next());   // GiB of the arena in pinned memory at most
-        else if (a == "--park-mib") o.copt.park_mib = std::max<int64_t>(0, std::atoll(next()));   // (its older name)
+        else if (a == "--arena-pin") {   // GiB of the arena in pinned memory at most (auto: by the RAM)
+            const std::string v = next();
+            o.arena_pin = v == "auto" ? -1.0 : std::max(0.0, std::atof(v.c_str()));
+        } else if (a == "--park-mib") o.copt.park_mib = std::max<int64_t>(0, std::atoll(next()));   // (its older name)
         else if (o.copt.parse(a, [&] { return std::string(next()); }, false)) {
         } else if (a == "--no-kv-grow") o.kv_grow = false;
         else if (a == "--file-cache") o.file_cache = true;
@@ -814,6 +816,19 @@ int run_engine(int argc, char** argv, bool check_only) {
     if (check_only) return 0;
     std::string err;
     Model m;
+    // --arena-pin auto: where a driver caps the pinned memory - Windows: WDDM gives each GPU half the RAM as shared
+    // memory and cudaHostAlloc stops a few GiB short of it (~75 GiB of 159.56 here) - half the RAM less 7 GiB, in whole
+    // GiB (72 here); elsewhere no cap (every block pinned)
+    if (o.arena_pin < 0) {
+#if defined(_WIN32)
+        uint64_t total = 0;
+        o.arena_pin = lamina::platform::total_ram(total)
+                          ? std::max(0.0, std::floor((double) total / (double) (1ull << 30) / 2.0) - 7.0)
+                          : 72.0;
+#else
+        o.arena_pin = 1e6;
+#endif
+    }
     if (!load(o.model, m, 8, o.arena_pin, o.use_mtp && o.dfly_path.empty(), o.file_cache, {o.profile_save, o.profile},
               o.serve, err) ||
         (!o.dfly_path.empty() && !load_dfly(o.dfly_path, m, err))) {

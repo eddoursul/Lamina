@@ -232,8 +232,9 @@ const std::vector<OptionHelp>& engine_options() {
          "slow regions (as unpaired DIMMs make; ~2-5 s more at the start, nothing gained on RAM without them; "
          "--no-arena-place: off, the default)"},
         {"--arena-pin", "G", S,
-         "Hy4-flash: GiB of the experts' RAM pinned (default 72): a pinned expert streams to a GPU over twice as fast, "
-         "and the start takes longer"},
+         "Hy4-flash: GiB of the experts' RAM pinned (default auto: under Windows half the RAM less 7 GiB, the most "
+         "its driver pins; elsewhere all): a pinned expert streams to a GPU over twice as fast, and the start takes "
+         "longer"},
         {"--ssd-keepalive", "", S,
          "Hy4-flash: while its Engram table is read, the drive gets a page read whenever none went out for 100 ms, "
          "until 30 s after the last, for a drive that stalls the first read after a short idle (some NVMe drives "
