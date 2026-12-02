@@ -444,15 +444,16 @@ double rows_price(const gp::Card& c, int64_t T, int64_t N, int64_t K) {
     return N <= kRdN ? gp::price_rows(c, T, N, K) : 1e300;
 }
 
-// ---- LAMINA_GEMM_LOG=<file>: every product counted by its card, kind, shape and plan, the table written to the file
-// as the process exits - the products a workload runs, for judging the planner by them.  A call made while its stream
-// captures a graph counts once, as captured: the graph's replays are not calls.
+// ---- LAMINA_GEMM_LOG=<file>: every product counted by its card, kind, shape, plan and scratch, the table written to
+// the file as the process exits - the products a workload runs, for judging the planner by them (the scratch bounds
+// its split counts).  A call made while its stream captures a graph counts once, as captured: the graph's replays are
+// not calls.
 struct CallCount {
     int64_t calls = 0, captured = 0;
 };
-// card, kind, output, accumulates, T, N, K, path, instance, splits, X's tiles inner
-using CallKey =
-    std::tuple<int, std::string, std::string, bool, int64_t, int64_t, int64_t, std::string, std::string, int, bool>;
+// card, kind, output, accumulates, T, N, K, path, instance, splits, X's tiles inner, the scratch's bytes
+using CallKey = std::tuple<int, std::string, std::string, bool, int64_t, int64_t, int64_t, std::string, std::string,
+                           int, bool, size_t>;
 struct CallLog {
     std::mutex mu;
     std::string path;
@@ -469,16 +470,16 @@ void write_call_log() {
         std::fprintf(stderr, "gemm: LAMINA_GEMM_LOG: cannot write %s\n", g.path.c_str());
         return;
     }
-    std::fprintf(f, "# the matrix products by card, kind, output, accumulation, shape and plan (LAMINA_GEMM_LOG); "
-                    "calls, of them made while a graph was captured\n");
+    std::fprintf(f, "# the matrix products by card, kind, output, accumulation, shape, plan and scratch "
+                    "(LAMINA_GEMM_LOG); calls, of them made while a graph was captured\n");
     for (const auto& [dev, text] : g.cards) std::fprintf(f, "# card %d: %s\n", dev, text.c_str());
-    std::fprintf(f, "card\tkind\tout\tacc\tT\tN\tK\tcalls\tcaptured\tpath\tinstance\tsplits\tx_inner\n");
+    std::fprintf(f, "card\tkind\tout\tacc\tT\tN\tK\tcalls\tcaptured\tpath\tinstance\tsplits\tx_inner\tscratch\n");
     for (const auto& [k, v] : g.counts)
-        std::fprintf(f, "%d\t%s\t%s\t%d\t%lld\t%lld\t%lld\t%lld\t%lld\t%s\t%s\t%d\t%d\n", std::get<0>(k),
+        std::fprintf(f, "%d\t%s\t%s\t%d\t%lld\t%lld\t%lld\t%lld\t%lld\t%s\t%s\t%d\t%d\t%zu\n", std::get<0>(k),
                      std::get<1>(k).c_str(), std::get<2>(k).c_str(), (int) std::get<3>(k), (long long) std::get<4>(k),
                      (long long) std::get<5>(k), (long long) std::get<6>(k), (long long) v.calls,
                      (long long) v.captured, std::get<7>(k).c_str(), std::get<8>(k).c_str(), std::get<9>(k),
-                     (int) std::get<10>(k));
+                     (int) std::get<10>(k), std::get<11>(k));
     std::fclose(f);
 }
 
@@ -496,7 +497,7 @@ bool logging() {
 }
 
 void log_call(const char* kind, bool half_out, bool acc, int64_t T, int64_t N, int64_t K, const char* path,
-              const std::string& instance, int splits, bool x_inner, cudaStream_t st) {
+              const std::string& instance, int splits, bool x_inner, const GemmScratch& scratch, cudaStream_t st) {
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(st, &cs) != cudaSuccess) (void) cudaGetLastError();
     const int dev = device();
@@ -507,7 +508,8 @@ void log_call(const char* kind, bool half_out, bool acc, int64_t T, int64_t N, i
         describe_text(card(), text, sizeof text);
         g.cards[dev] = std::string(card().d.name) + ": " + text;
     }
-    CallCount& c = g.counts[{dev, kind, half_out ? "f16" : "f32", acc, T, N, K, path, instance, splits, x_inner}];
+    CallCount& c = g.counts[{dev, kind, half_out ? "f16" : "f32", acc, T, N, K, path, instance, splits, x_inner,
+                             scratch.p != nullptr ? scratch.bytes : 0}];
     ++c.calls;
     if (cs == cudaStreamCaptureStatusActive) ++c.captured;
 }
@@ -535,7 +537,8 @@ void gemm16(const Gemm16& p, const GemmScratch& scratch, void* stream) {
     if (!(aligned16(p.x) && aligned16(p.w) && ldx % 8 == 0 && p.K % 8 == 0)) {
         const int z = plain_splits(c, p.T, p.N, p.K, scratch);
         if (logging())
-            log_call(kind, p.y_half, p.beta != 0.0f, p.T, p.N, p.K, "plain", name_of(gp::kTcPlain), z, false, st);
+            log_call(kind, p.y_half, p.beta != 0.0f, p.T, p.N, p.K, "plain", name_of(gp::kTcPlain), z, false, scratch,
+                     st);
         launch_tc(gp::kTcPlain, kTcPlainRun, z, false, p, ldx, ldy, scratch, st);
         check("gemm16");
         return;
@@ -545,7 +548,7 @@ void gemm16(const Gemm16& p, const GemmScratch& scratch, void* stream) {
         plan(c, gp::kTc, p.T, p.N, p.K, scratch.p != nullptr ? scratch.bytes : 0, rows_price(c, p.T, p.N, p.K));
     if (logging())
         log_call(kind, p.y_half, p.beta != 0.0f, p.T, p.N, p.K, pl.cfg < 0 ? "rows" : "plan",
-                 pl.cfg < 0 ? std::string() : name_of(gp::kTc[pl.cfg]), pl.splits, pl.t_inner, st);
+                 pl.cfg < 0 ? std::string() : name_of(gp::kTc[pl.cfg]), pl.splits, pl.t_inner, scratch, st);
     if (pl.cfg < 0) {
         RdArgs a{};
         a.x = p.x;
@@ -611,7 +614,7 @@ void gemm16_grouped(const uint16_t* const* x, const uint16_t* const* w, float* c
         for (int i = 0; i < n; ++i) total += std::max(rows[i], 0);
         if (total > 0)
             log_call(bf16 ? "bf16" : "f16", false, false, total, N, K, "grouped",
-                     name_of(gp::TcForm{MT, NT, WM, WN, BK, ST, {}, {}}), 1, false, st);
+                     name_of(gp::TcForm{MT, NT, WM, WN, BK, ST, {}, {}}), 1, false, GemmScratch{}, st);
     }
     for (int i0 = 0; i0 < n; i0 += kTcGroupMax) {
         TcGroupArgs a{};
@@ -652,13 +655,14 @@ void gemm32(const Gemm32& p, const GemmScratch& scratch, void* stream) {
     if (!(aligned16(p.x) && aligned16(p.w) && ldx % 4 == 0 && p.K % 4 == 0)) {
         const int z = plain_splits(c, p.T, p.N, p.K, scratch);
         if (logging())
-            log_call("f32", false, p.beta != 0.0f, p.T, p.N, p.K, "plain", name_of(gp::kSgPlain), z, false, st);
+            log_call("f32", false, p.beta != 0.0f, p.T, p.N, p.K, "plain", name_of(gp::kSgPlain), z, false, scratch,
+                     st);
         launch_sg(gp::kSgPlain, kSgPlainRun, z, false, p, ldx, ldy, scratch, st);
     } else {
         const gp::Plan pl = plan(c, gp::kSg, p.T, p.N, p.K, scratch.p != nullptr ? scratch.bytes : 0, 1e300);
         if (logging())
             log_call("f32", false, p.beta != 0.0f, p.T, p.N, p.K, "plan", name_of(gp::kSg[pl.cfg]), pl.splits,
-                     pl.t_inner, st);
+                     pl.t_inner, scratch, st);
         launch_sg(gp::kSg[pl.cfg], kSgRun[pl.cfg], pl.splits, pl.t_inner, p, ldx, ldy, scratch, st);
     }
     check("gemm32");

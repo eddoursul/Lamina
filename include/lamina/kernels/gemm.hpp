@@ -11,7 +11,7 @@
 // as the driver reports them, the blocks an SM holds of each tile, the multiply-adds a clock its SMs issue), the same
 // at every run on a card, so another card may round a product otherwise.  Rows of X or W that are not 16-byte aligned
 // (a K or a row distance that is no multiple of 8 halves / 4 floats) take plain loads.  LAMINA_GEMM_LOG=<file> counts
-// every product by its card, kind, shape and plan and writes the table to the file as the process exits.
+// every product by its card, kind, shape, plan and scratch and writes the table to the file as the process exits.
 #pragma once
 
 #include <cstddef>
