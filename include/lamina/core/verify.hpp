@@ -138,6 +138,10 @@ public:
     /// The head's rows [split, n_vocab) on another GPU (`head` then holds rows [0, split)): the window hands the head's
     /// input over, and `run` keeps each token's larger pick.  Set before `init`.
     void set_split_head(SplitHead* sh) { shead_ = sh; }
+    /// The split head's GPU reads the head's input from this GPU's rows (head_mixed(): SplitHead::set_source): the
+    /// window copies none to mapped memory.  After init, before the windows' graphs are made.
+    void set_head_peer(bool on) { head_peer_ = on; }
+    const float* head_mixed() const { return head_mixed_; }
     /// Whole logits rows after every window from the next one on (copy_logits, --window-logits, score=): with a split
     /// head the second GPU's part then copies its rows back.
     void set_logits_wanted(bool on) { logits_wanted_ = on; }
@@ -327,6 +331,7 @@ private:
     int64_t xk_stride_ = 0;
     int n_tiers_ = 0;                     // the GPU tiers (set_tiers)
     bool tier_peer_[kMaxGpuTiers] = {};   // (set_tier_peer)
+    bool head_peer_ = false;              // (set_head_peer)
     uint32_t* tier_flag(int grp, int t) const { return io_.flag2.h + (size_t) (grp * kMaxGpuTiers + t) * 16; }
     int32_t* list2_ = nullptr;
     int64_t list2_stride_ = 0;

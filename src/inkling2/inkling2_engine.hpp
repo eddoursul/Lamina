@@ -327,6 +327,7 @@ struct Engine : CardState {
                                                 // (0), the stretches in use, the first one's number (0)}
         int32_t* step_h = nullptr;              // pinned
         float* sum_h = nullptr;                 // pinned: its sums on their way to the main card
+        float* empty_d = nullptr;               // its empty sums (card_empty's), pushed in its place with cells_peer
         std::vector<void*> dev_mem, host_mem;   // its buffers, freed with it
         /// VRAM of the card's, zeroed (the card current), and pinned memory, freed with it
         void* dev_buf(size_t bytes) {
@@ -380,6 +381,10 @@ struct Engine : CardState {
         ik::AttnIn at{};
         int moe = -1;     // after it the host computes visit `moe`'s routed experts that the card has no slot for
         int cross = -1;   // after it the forward goes on on the split's card (1) or back on this one (0)
+        // (cells on cards) the card that scores visit `fi`'s own cells: its q and -sink rows, the sums' rows
+        const float *q = nullptr, *ns = nullptr;
+        float* sums = nullptr;
+        int home = -1;
     };
     std::map<GraphKey, std::vector<Seg>> seg_graphs;   // by the forward's key (graphs', far_mode and moe_cuts too)
     std::vector<Seg>* cur_segs = nullptr;              // the one being captured
@@ -421,6 +426,15 @@ struct Engine : CardState {
         float *pack = nullptr, *pack_main = nullptr;   // the rows on their way: there, and on this card,
         float* pin = nullptr;                          // and in pinned memory between the two
     };
+    // The cell cards' rows by peer copies (core::PeerLinks): each cell card's stream pulls the home card's q and
+    // -sink rows and pushes its sums into the home card's (an empty card its empty ones), no pinned memory between;
+    // per home card (0 this one, 1 the split's) where every cell card reaches it.  A decode forward's; a chunk's go
+    // through pinned memory.  cell_*: the carded forward under way's home rows (cards_scan), kept in its Seg.
+    bool cells_peer[2] = {};
+    const float *cell_q = nullptr, *cell_ns = nullptr;
+    float* cell_sums = nullptr;
+    int cell_home = -1;
+    bool cell_peer_now() const { return cell_home >= 0 && cells_peer[cell_home == main_dev ? 0 : 1]; }
     // the split's crossings as peer copies, one card's buffers straight into the other's (the pair's peer access:
     // core::PeerLinks), the pinned memory between them left out; not the staged prompt's (stage_a, stage_b).  The
     // card whose context has the other's memory moves the rows: the receiver (it reads across: its unpacking, or a

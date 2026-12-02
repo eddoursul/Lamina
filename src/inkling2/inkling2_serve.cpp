@@ -5,6 +5,8 @@
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/peer_link.hpp"
 
+#include <algorithm>
+
 using lamina::program::serve_print;
 
 namespace lamina::inkling2 {
@@ -942,9 +944,16 @@ int load_all(Args& o, Model& m, Spark& spark, Loaded& ld) {
     ld.lo.prefill = o.prefill;
     ld.lo.ram_reserve = (uint64_t) o.copt.ram_reserve_mib << 20;
     const bool own_split = ld.lo.sat_dev < 0;
-    // the split's card's peer copies with this one, checked before the model fills them (a process of its own)
-    if (const int card = ld.lo.sat_dev >= 0 ? ld.lo.sat_dev : ld.lo.split_try; card >= 0 && card != main_dev)
-        lamina::core::PeerLinks::get().check({main_dev, card});
+    // the split's card's and the cell cards' peer copies with this one, checked before the model fills them (a
+    // process of its own)
+    {
+        std::vector<int> devs{main_dev};
+        if (const int card = ld.lo.sat_dev >= 0 ? ld.lo.sat_dev : ld.lo.split_try; card >= 0 && card != main_dev)
+            devs.push_back(card);
+        for (const int32_t d : lamina::program::parse_ids(o.cell_gpus.c_str()))
+            if (d >= 0 && std::find(devs.begin(), devs.end(), (int) d) == devs.end()) devs.push_back((int) d);
+        if (devs.size() > 1) lamina::core::PeerLinks::get().check(devs);
+    }
     if (!load(o.model, m, ld.lo, err)) {
         std::fprintf(stderr, "lamina: %s\n", err.c_str());
         return 1;

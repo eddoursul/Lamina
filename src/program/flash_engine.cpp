@@ -1977,8 +1977,20 @@ bool FlashEngine::make_verifier(lamina::core::Verifier& ver, bool use_mtp) {
     vh.blob = thits.blob;
     vh.layout = &xlay;
     ver.set_split_head(split_head.get());
-    return ver.init(wt, native_embed, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.max_window(), err) &&
-           (!use_mtp || mtp.bind(wt, native_embed, &native_head, ver.final_R_all(), err));
+    if (!ver.init(wt, native_embed, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.max_window(), err))
+        return false;
+    // the split head's input: its GPU's kernel reads the main GPU's rows over its peer access (core::PeerLinks), none
+    // through mapped memory (LAMINA_P2P_HEAD=0, an A/B)
+    if (split_head != nullptr && split_head->on()) {
+        static const bool head_peer = [] {
+            const char* v = std::getenv("LAMINA_P2P_HEAD");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        const bool on = head_peer && lamina::core::PeerLinks::get().reaches(split_head->device(), rv.main_gpu);
+        split_head->set_source(on ? ver.head_mixed() : nullptr);
+        ver.set_head_peer(on);
+    }
+    return !use_mtp || mtp.bind(wt, native_embed, &native_head, ver.final_R_all(), err);
 }
 
 // the verifier's options, the tiers' hooks into it (prefetch, the watch, the updates at the tail) and the drive's view

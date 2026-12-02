@@ -34,6 +34,11 @@ public:
     uint64_t bytes() const { return bytes_; }
     /// Mapped: the head's input rows the main GPU writes (max_t x n_in floats) and the count it raises after them.
     float* input() const { return h_in_; }
+    /// Where this GPU's part reads the head's input: the main GPU's own rows, over this GPU's peer access
+    /// (core::PeerLinks), in place of input() (which the main GPU then leaves unwritten); null: input().  Before the
+    /// first submit.
+    void set_source(const float* rows) { src_ = rows; }
+    int device() const { return dev_; }
     uint32_t* handoff() const { return h_hand_; }
     /// Launches this GPU's part for a window of T tokens (after the handoff count has risen); `logits` copies its
     /// rows to logits() too.
@@ -57,7 +62,8 @@ private:
     void* w_ = nullptr;                         // the rows' GGUF blocks
     float *mixed_ = nullptr, *out_ = nullptr;   // device: the input, the logits
     uint8_t *xq_ = nullptr, *xil_ = nullptr, *scratch_ = nullptr;
-    float* h_in_ = nullptr;   // mapped (portable)
+    float* h_in_ = nullptr;        // mapped (portable)
+    const float* src_ = nullptr;   // set_source's
     uint32_t *h_hand_ = nullptr, *h_done_ = nullptr;
     int32_t* h_idx_ = nullptr;
     float *h_val_ = nullptr, *h_logits_ = nullptr;

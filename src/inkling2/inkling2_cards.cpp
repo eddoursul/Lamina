@@ -68,6 +68,8 @@ void Engine::cards_add(int dev, size_t at, uint64_t per_pos, int64_t& on_cards, 
     c.step_h = (int32_t*) c.host_buf((kMaxT + 4) * 4);
     c.sum_h = (float*) c.host_buf(rows * (D_ + 2) * 4);
     card_empty(c);
+    c.empty_d = (float*) c.dev_buf(rows * (D_ + 2) * 4);
+    CK(cudaMemcpy(c.empty_d, c.sum_h, rows * (D_ + 2) * 4, cudaMemcpyHostToDevice));
     on_cards += c.cap;
     cards.push_back(std::move(c));
 }
@@ -275,7 +277,7 @@ void Engine::cards_wait() {
         for (bool all = false; !all;) {
             all = true;
             for (Card& c : cards) {
-                if (c.cells == 0) continue;
+                if (c.cells == 0 && (two || !cell_peer_now())) continue;   // (with cells_peer an empty card's push)
                 CK(cudaSetDevice(c.dev));
                 const cudaError_t q = cudaEventQuery(two ? c.ev2 : c.ev);
                 if (q == cudaErrorNotReady) all = false;

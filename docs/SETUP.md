@@ -356,11 +356,13 @@ lists every two of the PC's cards as `auto` finds them. The paths that take it:
 - Qwen3.8-Flash-Next: a GPU tier whose kernels reach the main GPU's memory stores its rows of a verify window there
   itself, and the main GPU copies none from host memory (on the development PC the 5070 Ti and the other RTX 3090:
   generation 3.4% faster with the caches fixed, the same arithmetic); `--prompt-split`'s copies of the stages'
-  weights and cells, peer copies without the pinned staging buffer.
+  weights and cells, peer copies without the pinned staging buffer; the split output head's second GPU reads the
+  head's input from the main GPU's rows.
 - Hy4-flash: a GPU tier whose kernels reach the main GPU's memory stores its rows of a layer there itself, and the
   merge takes none of them from host memory.
 - Inkling 2 Mini: the layer split's crossings, the card with the access reaching across with the kernels that pack
-  and unpack the rows (a token's) or copying a chunk's rows, no pinned memory between the cards.
+  and unpack the rows (a token's) or copying a chunk's rows, no pinned memory between the cards; the cell cards take
+  a token's queries from the card whose cells they score and put their sums back there by peer copies.
 
 ## Engine options
 

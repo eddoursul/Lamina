@@ -25,18 +25,32 @@ void Engine::tc_launch(const ik::TcIn& a, int n_seg, cudaStream_t s, int arch) {
 void Engine::cards_scan(int fi, int T, cudaEvent_t after) {
     const Geometry& g = m->g;
     const int H = (int) g.n_head, HK = (int) g.n_head_kv, D_ = (int) g.head_dim;
-    for (Card& c : cards) {
-        if (c.cells == 0) continue;
+    const bool peer = cell_peer_now();
+    const size_t one = (size_t) kMaxT * H * (D_ + 2), sum_bytes = (size_t) T * H * (D_ + 2) * 4;
+    for (size_t ci = 0; ci < cards.size(); ++ci) {
+        Card& c = cards[ci];
+        if (c.cells == 0 && !peer) continue;
         CK(cudaSetDevice(c.dev));
         if (after != nullptr) CK(cudaStreamWaitEvent(c.st, after, 0));
+        if (c.cells == 0) {   // (peer) its empty sums in its place among the home card's
+            CK(cudaMemcpyPeerAsync(cell_sums + ci * one, cell_home, c.empty_d, c.dev, sum_bytes, c.st));
+            CK(cudaEventRecord(c.ev, c.st));
+            (void) cudaStreamQuery(c.st);
+            continue;
+        }
         for (int t = 0; t < kMaxT; ++t) c.step_h[t] = kFar;
         c.step_h[kMaxT] = (int32_t) c.cells;
         c.step_h[kMaxT + 1] = 0;
         c.step_h[kMaxT + 2] = (int32_t) stretches(c.cells);
         c.step_h[kMaxT + 3] = 0;
         CK(cudaMemcpyAsync(c.step, c.step_h, (kMaxT + 4) * 4, cudaMemcpyHostToDevice, c.st));
-        CK(cudaMemcpyAsync(c.q, xq_h, (size_t) T * H * D_ * 4, cudaMemcpyHostToDevice, c.st));
-        CK(cudaMemcpyAsync(c.ns, xs_h, (size_t) T * H * 4, cudaMemcpyHostToDevice, c.st));
+        if (peer) {   // the home card's rows read across
+            CK(cudaMemcpyPeerAsync(c.q, c.dev, cell_q, cell_home, (size_t) T * H * D_ * 4, c.st));
+            CK(cudaMemcpyPeerAsync(c.ns, c.dev, cell_ns, cell_home, (size_t) T * H * 4, c.st));
+        } else {
+            CK(cudaMemcpyAsync(c.q, xq_h, (size_t) T * H * D_ * 4, cudaMemcpyHostToDevice, c.st));
+            CK(cudaMemcpyAsync(c.ns, xs_h, (size_t) T * H * 4, cudaMemcpyHostToDevice, c.st));
+        }
         ik::AttnIn at{};
         at.c.k = c.k_vm[(size_t) fi]->base();
         at.c.v = c.v_vm[(size_t) fi]->base();
@@ -58,7 +72,9 @@ void Engine::cards_scan(int fi, int T, cudaEvent_t after) {
         scan(at, T, c.st);
         ik::JoinIn j{c.part, c.sum, at.dyn, H, D_, c.n_part};
         ik::attn_join_kernel<<<dim3((unsigned) T, (unsigned) H), (unsigned) D_, 0, c.st>>>(j);
-        CK(cudaMemcpyAsync(c.sum_h, c.sum, (size_t) T * H * (D_ + 2) * 4, cudaMemcpyDeviceToHost, c.st));
+        if (peer)   // its sums into its place among the home card's
+            CK(cudaMemcpyPeerAsync(cell_sums + ci * one, cell_home, c.sum, c.dev, sum_bytes, c.st));
+        else CK(cudaMemcpyAsync(c.sum_h, c.sum, sum_bytes, cudaMemcpyDeviceToHost, c.st));
         CK(cudaEventRecord(c.ev, c.st));
         (void) cudaStreamQuery(c.st);   // submit now, not at the next driver call: the cards score side by side
     }
@@ -925,13 +941,27 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
         // cells on cards: the rows' q and -sink go to them (pinned memory), they score their cells while this card
         // scores its own, and their sums come back for the join
         const bool carded = far_mode && L.full;
+        const bool cells_across = cells_peer[at_sat ? 1 : 0];   // the cell cards read and write this card's rows
         if (carded) {
             ik::nsink_kernel<<<(unsigned) ((T * H + (ik::kTB - 1)) / ik::kTB), ik::kTB, 0, st>>>(R.bias, R.ns, T * H,
                                                                                                  L.ext);
-            CK(cudaMemcpyAsync(xq_h, R.q, (size_t) T * H * D_ * 4, cudaMemcpyDeviceToHost, st));
-            CK(cudaMemcpyAsync(xs_h, R.ns, (size_t) T * H * 4, cudaMemcpyDeviceToHost, st));
+            if (!cells_across) {
+                CK(cudaMemcpyAsync(xq_h, R.q, (size_t) T * H * D_ * 4, cudaMemcpyDeviceToHost, st));
+                CK(cudaMemcpyAsync(xs_h, R.ns, (size_t) T * H * 4, cudaMemcpyDeviceToHost, st));
+            }
+            cell_q = R.q;
+            cell_ns = R.ns;
+            cell_sums = R.rpart;
+            cell_home = cur_dev();
             seg_end(full_of[(size_t) v], T);
-            if (capturing) cur_segs->back().at = at;
+            if (capturing) {
+                Seg& sg = cur_segs->back();
+                sg.at = at;
+                sg.q = R.q;
+                sg.ns = R.ns;
+                sg.sums = R.rpart;
+                sg.home = cur_dev();
+            }
         }
         run(L.full ? "a: attention's sums, full" : "a: attention's sums, window", [&] { scan(at, T, st); });
         ik::AttnOutIn a{R.part, R.graw,     L.wo.type == GgmlType::BF16 ? R.aout : nullptr, R.aimg, at.dyn, H,
@@ -940,7 +970,7 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
             (void) cudaStreamQuery(st);   // (this card's scan runs beside theirs)
             seg_begin();
             const size_t one = (size_t) kMaxT * H * (D_ + 2);
-            for (size_t ci = 0; ci < cards.size(); ++ci)
+            for (size_t ci = 0; ci < cards.size() && !cells_across; ++ci)
                 CK(cudaMemcpyAsync(R.rpart + ci * one, cards[ci].sum_h, (size_t) T * H * (D_ + 2) * 4,
                                    cudaMemcpyHostToDevice, st));
             a.extra = R.rpart;

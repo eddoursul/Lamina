@@ -1001,6 +1001,29 @@ int64_t Engine::size_context(int64_t max_ctx, bool grow_cells) {
                      (long long) (3 * unit));
     else
         for (size_t i = 0; i < cell_devs.size(); ++i) cards_add(cell_devs[i], i, per_all, on_cards);
+    // the cell cards' pairs with the cards whose cells they score (core::PeerLinks): with each one's peer access
+    // every cell card reaches, a decode forward's rows cross by peer copies (LAMINA_P2P_INK_CELLS=0, an A/B: through
+    // pinned memory)
+    if (!cards.empty()) {
+        std::vector<int> homes{main_dev};
+        if (sat) homes.push_back(sat->dev);
+        std::vector<std::pair<int, int>> crossings;
+        for (const Card& c : cards)
+            for (const int h : homes)
+                if (c.dev != h) {
+                    crossings.emplace_back(c.dev, h);
+                    crossings.emplace_back(h, c.dev);
+                }
+        lamina::core::PeerLinks& pl = lamina::core::PeerLinks::get();
+        if (!crossings.empty()) pl.setup(crossings, "the cell cards' rows");
+        const char* pv = std::getenv("LAMINA_P2P_INK_CELLS");
+        const bool on = pv == nullptr || std::atoi(pv) != 0;
+        for (size_t k = 0; k < homes.size(); ++k) {
+            bool all = on;
+            for (const Card& c : cards) all = all && (c.dev == homes[k] || pl.reaches(c.dev, homes[k]));
+            cells_peer[k] = all;
+        }
+    }
     CK(cudaSetDevice(main_dev));
     const int64_t trained = m->trained_ctx;
     const int64_t all = fits + on_cards;
@@ -1978,6 +2001,10 @@ bool Engine::forward(const int32_t* tok, int T, int n_head, bool window) {
                     CK(cudaStreamWaitEvent(st, ev, 0));
                 }
                 if (sg.fi < 0) continue;
+                cell_q = sg.q;   // (the rows the cell cards take, and where their sums go: cards_scan)
+                cell_ns = sg.ns;
+                cell_sums = sg.sums;
+                cell_home = sg.home;
                 if (chain_cross) {
                     // (the cards' scans behind this segment's end, this card's own beside them, the next segment
                     // behind the cards' sums: events, no host between)
@@ -1986,8 +2013,8 @@ bool Engine::forward(const int32_t* tok, int T, int n_head, bool window) {
                     cards_scan(sg.fi, T, evq);
                     scan(sg.at, T, st);
                     (void) cudaStreamQuery(st);
-                    for (Card& c : cards)
-                        if (c.cells > 0) CK(cudaStreamWaitEvent(st, c.ev, 0));
+                    for (Card& c : cards)   // (with cells_peer an empty card's push too)
+                        if (c.cells > 0 || cell_peer_now()) CK(cudaStreamWaitEvent(st, c.ev, 0));
                     continue;
                 }
                 CK(cudaStreamSynchronize(st));

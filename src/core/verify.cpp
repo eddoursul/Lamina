@@ -1266,7 +1266,8 @@ bool Verifier::WindowRecorder::head() {
     if (ver.head_ != nullptr && ver.head_->loaded()) {
         try {
             if (ver.shead_ != nullptr) {   // the second GPU's part starts once the host sees the count
-                copy_from_mapped(ver.shead_->input(), ver.head_mixed_, (int64_t) T * N, cs);
+                if (!ver.head_peer_)       // (with peer access it reads this GPU's rows itself)
+                    copy_from_mapped(ver.shead_->input(), ver.head_mixed_, (int64_t) T * N, cs);
                 mapped_bump(ver.shead_->handoff(), cs);
             }
             if (T >= 2) {
