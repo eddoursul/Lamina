@@ -389,8 +389,10 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
             else if (a == "--window-logits") o.window_logits = next("--window-logits");
             else if (a == "--pcie-mode") o.pcie_mode = next("--pcie-mode");
             else if (o.cache.parse(a, [&] { return std::string(next(a.c_str())); })) {   // the prompt cache's flags
-            } else if (a == "--feed-max") o.feed_max = std::max<int64_t>(0, std::atoll(next("--feed-max")));
-            else if (a == "--eos-ids") {
+            } else if (a == "--feed-max") {                                              // auto: by the setup
+                const std::string v = next("--feed-max");
+                o.feed_max = v == "auto" ? -1 : std::max<int64_t>(0, std::atoll(v.c_str()));
+            } else if (a == "--eos-ids") {
                 std::string e;
                 if (!parse_i64_list(next("--eos-ids"), o.eos_ids, e)) {
                     std::fprintf(stderr, "--eos-ids: %s\n", e.c_str());
@@ -483,7 +485,7 @@ const char* lamina::program::option_default(const char* flag) {
             {"--adapt-every", std::to_string(o.adapt_every)},
             {"--adapt-swaps", std::to_string(o.adapt_swaps)},
             {"--adapt-decay", num(o.adapt_decay)},
-            {"--feed-max", std::to_string(o.feed_max)},
+            {"--feed-max", o.feed_max < 0 ? "auto" : std::to_string(o.feed_max)},
             {"--pcie-frac", num(o.pcie_frac)},
             {"--pcie-mode", o.pcie_mode},
             {"--max-context", std::to_string(kTrainedContext)},

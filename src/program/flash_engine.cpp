@@ -938,6 +938,16 @@ int FlashEngine::probe_tiers() {
                          rv.tier_set[t].reserve_mib, rv.tier_set[t].prefetch_mb);
         }
     }
+    // --feed-max auto (flash_options.hpp): with tiers 46; on one GPU from its link's rate, IQ3_S's break-evens alone
+    // (27 tokens at 52 GB/s, 550 at 6.4: 3,817 / rate - 46), 16 to 768
+    if (rv.feed_max < 0) {
+        const lamina::prefill::TransferPolicy link = rv.transfer_for(rv.main_gpu);
+        rv.feed_max = !rv.tier_gpus.empty() || !link.measured()
+                          ? 46
+                          : std::clamp<int64_t>(std::llround(3817.0 / link.gbps) - 46, 16, 768);
+        std::fprintf(stderr, "lamina: prompt parts of up to %lld tokens through verify windows (--feed-max)\n",
+                     (long long) rv.feed_max);
+    }
     return 0;
 }
 

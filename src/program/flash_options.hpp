@@ -228,10 +228,12 @@ struct Options {
     lamina::core::CacheOptions cache;
     /// Prompt parts of up to this many tokens go through verify windows instead of the batched prompt path: a new
     /// part that short, and a last prompt chunk that short.  A batched call has a fixed cost (it lends and refills
-    /// expert-cache slots and reads every expert its tokens use): ~0.55 s with a second GPU, ~1.6 s with IQ3_XXS on
-    /// the 3090 alone; verify windows of 8 tokens (--spec-lookup) cost 5-8 ms per token.  They break even at ~73
-    /// (UD-Q4_K_XL) and ~113 (IQ3_XXS) tokens with a second GPU, ~400 without.
-    int64_t feed_max = 46;
+    /// expert-cache slots and streams every expert its tokens use over the main GPU's link); verify windows of 8 tokens
+    /// cost ~3 ms a token with GPU tiers, 6-7 without (the CPU computes the experts no GPU holds).  -1 (the default):
+    /// by the setup (probe_tiers): with tiers 46, the break-even of both models' (~45); on one GPU from its link's
+    /// measured rate, as fitted to IQ3_S's break-even alone on an RTX 5070 Ti at x16 (~27 tokens, 52 GB/s) and an RTX
+    /// 3090 at x4 (~550, 6.4 GB/s)
+    int64_t feed_max = -1;
     int adapt_swaps = 96;
     float adapt_decay = 0.7f;   ///< --adapt-decay: the routing counts kept after each update (upstream's option)
 };
