@@ -1,7 +1,9 @@
 // src/platform/spill.cpp - see include/lamina/platform/spill.hpp.
 #include "lamina/platform/spill.hpp"
+#include "lamina/platform/notice.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <filesystem>
 #include <random>
@@ -174,7 +176,13 @@ bool SpillFile::open(const std::string& path, bool create, std::string& err) {
     close();
     const int flags = O_RDWR | O_CLOEXEC | (create ? O_CREAT : 0);
     fd_ = ::open(path.c_str(), flags | O_DIRECT, 0600);
-    if (fd_ < 0 && errno == EINVAL) fd_ = ::open(path.c_str(), flags, 0600);   // no O_DIRECT here: through the cache
+    if (fd_ < 0 && errno == EINVAL) {   // no O_DIRECT here: through the cache
+        fd_ = ::open(path.c_str(), flags, 0600);
+        static std::atomic<bool> said{false};
+        if (fd_ >= 0 && !said.exchange(true))
+            notice(path + ": its file system refuses unbuffered reads and writes (O_DIRECT): the files there go "
+                          "through the page cache, which keeps a copy of what they hold in RAM");
+    }
     if (fd_ < 0) {
         err = "cannot open " + path + " (" + std::strerror(errno) + ")";
         return false;

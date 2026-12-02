@@ -1,7 +1,9 @@
 // src/platform/direct_file.cpp - see include/lamina/platform/direct_file.hpp.
 #include "lamina/platform/direct_file.hpp"
+#include "lamina/platform/notice.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -315,8 +317,16 @@ DirectFile::~DirectFile() {
 bool DirectFile::open(const std::string& path, std::string& err) {
     close();
     impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+    if (impl_->fd < 0 && errno == EINVAL) {
+        // a file system without unbuffered reads (tmpfs before Linux 6.6, eCryptfs, some FUSE mounts): the same
+        // reads through the page cache, which keeps a copy of what they read
+        impl_->fd = ::open(path.c_str(), O_RDONLY);
+        if (impl_->fd >= 0)
+            platform::notice(path + ": its file system refuses unbuffered reads (O_DIRECT): read through the page "
+                                    "cache instead, which keeps a copy of what is read in RAM");
+    }
     if (impl_->fd < 0) {
-        err = "DirectFile: cannot open " + path;
+        err = "DirectFile: cannot open " + path + ": " + std::strerror(errno);
         return false;
     }
     struct stat st;

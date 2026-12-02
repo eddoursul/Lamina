@@ -160,6 +160,11 @@ pages. As root, `echo madvise > /sys/kernel/mm/transparent_hugepage/enabled` tur
 (`transparent_hugepage=madvise` on the kernel's command line keeps it); a kernel without them needs one built with
 them.
 
+**Linux: "...: its file system refuses unbuffered reads (O_DIRECT): read through the page cache instead ...".** The
+model file (Qwen3.8-Flash-Next's PLE table, Hy4-flash's Engram table) or the disk tier's folder is on a file system
+without unbuffered reads (tmpfs before Linux 6.6, eCryptfs, some FUSE mounts): the engine reads it through the page
+cache, which keeps a copy of what it reads in RAM. A model on a disk's own file system (ext4, XFS, Btrfs) avoids it.
+
 **Linux: "madvise(MADV_DONTFORK) refused for the experts' RAM: ...".** The kernel refused to keep the pinned experts out
 of the programs the server starts (nvidia-smi, an MCP server, image generation): each such program takes a copy of
 them while it starts, as much RAM again.
