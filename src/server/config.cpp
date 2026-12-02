@@ -573,6 +573,34 @@ std::vector<std::string> engine_cards(const json& cfg) {
     return out;
 }
 
+namespace {
+// CUDA_VISIBLE_DEVICES as the process started with it (the server sets its own for the engine later): the cards CUDA
+// shows this process, numbers in the bus order (main sets it) or UUIDs or their starts; nullopt: not set, or a form
+// read here as all of them (MIG)
+const std::optional<std::vector<std::string>> g_visible = [] {
+    const char* v = std::getenv("CUDA_VISIBLE_DEVICES");
+    std::optional<std::vector<std::string>> out;
+    if (v == nullptr) return out;
+    out.emplace();
+    for (std::string item : split(v, ",")) {
+        item = std::string(strip(item));
+        if (item.empty()) break;   // (CUDA stops at the first item it cannot read)
+        if (lower(item).rfind("mig-", 0) == 0) return std::optional<std::vector<std::string>>();
+        out->push_back(lower(item));
+    }
+    return out;
+}();
+
+bool visible(const GpuInfo& g) {
+    if (!g_visible) return true;
+    for (const std::string& v : *g_visible) {
+        const bool number = std::all_of(v.begin(), v.end(), ::isdigit);
+        if (number ? std::strtol(v.c_str(), nullptr, 10) == g.index : lower(g.uuid).rfind(v, 0) == 0) return true;
+    }
+    return false;
+}
+}   // namespace
+
 std::vector<GpuInfo> nvidia_gpus() {
     std::vector<GpuInfo> out;
     try {
@@ -597,7 +625,7 @@ std::vector<GpuInfo> nvidia_gpus() {
                 g.cc = std::atoi(f[5].c_str()) * 10 + std::atoi(f[5].c_str() + dot + 1);
             g.display = lower(f[6]) == "enabled" || core::gpu_in_desktop_use(f[2]);   // off while a monitor sleeps
             g.driver = f[7];
-            out.push_back(std::move(g));
+            if (visible(g)) out.push_back(std::move(g));
         }
         p.wait(30);
     } catch (const std::exception&) {}
