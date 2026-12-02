@@ -138,7 +138,9 @@ __launch_bounds__(256, 1) __global__ void route(const float* __restrict__ logits
 //
 // The rows' forms: a mapped copy; or their q8_1 blocks for the GPUs' experts (quantize_q8_1_rows) and ggml's Q8_K
 // blocks for the CPU pool (quantize_row_q8_K_ref), bitwise: the quantizers' float operations are written in PTX, which
-// this file's fast-math flags (no denormals, approximate division) do not change.  A block takes four Q8_K blocks (292
+// this file's fast-math flags (no denormals, approximate division) do not change - q8_1's divisions approximate
+// (div.approx.f32, q8_1_warp_block's __fdividef in a file without fast math, as ggml's fast-math build divides), Q8_K's
+// IEEE (the CPU's).  A block takes four Q8_K blocks (292
 // bytes each), so its rows go out in 16-byte stores, full PCIe transactions: a block each, written 4 bytes at a time,
 // cost twice as much a byte.
 constexpr int VR_THREADS = 256;   // mmvf_block_size of n_embd a multiple of 512
@@ -157,6 +159,11 @@ __device__ __forceinline__ float mul_rn(float x, float y) {
 __device__ __forceinline__ float div_rn(float x, float y) {
     float r;
     asm("div.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(x), "f"(y));
+    return r;
+}
+__device__ __forceinline__ float div_approx(float x, float y) {   // __fdividef without flushing denormals
+    float r;
+    asm("div.approx.f32 %0, %1, %2;" : "=f"(r) : "f"(x), "f"(y));
     return r;
 }
 // four superblocks of 256 values a block (their 4 x 292 bytes of Q8_K and 4 x 288 of q8_1 are whole 16-byte stores;
@@ -179,15 +186,16 @@ __device__ __forceinline__ void quantize_rows(const VerifyRouterArgs& a, int b) 
     for (int j = 0; j < kGroup; ++j) {
         if (j >= ns) break;
         const unsigned ax = __float_as_uint(x[j]) & 0x7fffffffu;   // |x|, ordered as an integer
-        // q8_1 (quantize_q8_1_kernel): d = amax / 127, q = round(x / d), the warp's sum in xor-shuffle order
+        // q8_1 (q8_1_warp_block): d = amax / 127, q = round(x / d), both divisions approximate; the warp's sum in
+        // xor-shuffle order
         const unsigned amax = __reduce_max_sync(0xffffffffu, ax);
         float sum = x[j];
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) sum = add_rn(sum, __shfl_xor_sync(0xffffffffu, sum, o));
-        const float d = q8_1_finite(div_rn(__uint_as_float(amax), 127.0f));   // #606: q8_1_finite.hpp
+        const float d = q8_1_finite(div_approx(__uint_as_float(amax), 127.0f));   // #606: q8_1_finite.hpp
         float q = 0.0f;
         if (amax != 0u) {   // roundf: half away from zero
-            const float v = div_rn(x[j], d), r = truncf(v);
+            const float v = div_approx(x[j], d), r = truncf(v);
             q = fminf(fmaxf(fabsf(v - r) >= 0.5f ? r + copysignf(1.0f, v) : r, -127.0f), 127.0f);
         }
         uint8_t* q1 = reinterpret_cast<uint8_t*>(s_q1) + (j * 8 + warp) * kQ8_1Bytes;

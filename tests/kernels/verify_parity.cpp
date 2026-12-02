@@ -624,6 +624,48 @@ int test_router_rows(std::mt19937& rng, cudaStream_t s) {
             bad += b;
         }
     }
+    // A sweep of 640 calls of 8 tokens (409,600 q8_1 blocks): a code at a rounding boundary, where two divisions
+    // part in ~1 block of 40,000, shows here on any system - the inputs from mt19937's raw numbers (a library's
+    // distributions draw otherwise on another system), uniform over +-1, then scaled by 1e-3 to 1e3
+    {
+        std::mt19937 raw(20261202u);
+        const float scales[] = {1e-3f, 1.0f, 37.0f, 1e3f};
+        int64_t blocks = 0, parted = 0;
+        std::vector<float> x((size_t) 8 * N);
+        for (int call = 0; call < 640; ++call) {
+            const float sc = scales[call % 4];
+            for (auto& v : x) v = (float) ((int32_t) (raw() >> 8) - (1 << 23)) / (float) (1 << 23) * sc;
+            up(d_x, x);
+            lamina::kernels::VerifyRouterArgs a;
+            a.x = d_x;
+            a.w = d_w;
+            a.logits = d_logits;
+            a.ids = d_ids;
+            a.weights = d_wts;
+            a.xq1 = d_q1;
+            a.xq1_out = m_q1;
+            a.xk_out = call % 2 ? nullptr : m_xk;
+            a.xk_stride = (int) stride;
+            a.x_out = call % 2 ? m_x : nullptr;
+            a.seq = m_seq;
+            a.ring = 1;
+            a.counter = d_counter;
+            a.n_tok = 8;
+            a.n_embd = N;
+            a.n_expert = NE;
+            lamina::kernels::verify_router(a, s);
+            lamina::kernels::quantize_q8_1_rows(d_x, 8, N, d_ref, s);
+            check(cudaStreamSynchronize(s), "router rows sweep");
+            const std::vector<uint8_t> ref = down(d_ref, 8 * row1), got = down(d_q1, 8 * row1);
+            for (size_t i = 0; i < ref.size(); i += 36, ++blocks)
+                parted += std::memcmp(ref.data() + i, got.data() + i, 36) != 0;
+        }
+        if (parted != 0) {
+            std::fprintf(stderr, "router_rows: sweep: %lld of %lld q8_1 blocks differ from quantize_q8_1_rows'\n",
+                         (long long) parted, (long long) blocks);
+            ++bad;
+        }
+    }
     for (void* q : {(void*) h_q1, (void*) h_xk, (void*) h_x, (void*) h_seq}) cudaFreeHost(q);
     for (void* q : {(void*) d_w, (void*) d_x, (void*) d_logits, (void*) d_wts, (void*) d_ids, (void*) d_counter,
                     (void*) d_q1, (void*) d_ref})
@@ -631,7 +673,7 @@ int test_router_rows(std::mt19937& rng, cudaStream_t s) {
     std::printf("router_rows: %s\n", bad ? "MISMATCH"
                                          : "the q8_1 rows bitwise quantize_q8_1_rows', the Q8_K rows ggml's, the float "
                                            "copy the input (1-8 tokens, denormals, zero blocks, tied maxima; scales "
-                                           "and sums past 65504 held finite)");
+                                           "and sums past 65504 held finite; a sweep of 409,600 blocks)");
     return bad;
 }
 
