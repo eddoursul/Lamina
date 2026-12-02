@@ -86,7 +86,12 @@ inline float hsum_ps(__m256 v) {
 // products built for eight blocks at a time; the weight-independent correction is one FMA per eight blocks.
 // The sum order differs from the 256-bit kernel (last-bit differences); the verify window and plain decode both
 // use this kernel, so speculative decode still reproduces plain decode exactly.
-static const bool kZmm = std::getenv("LAMINA_CPU_YMM") == nullptr;
+// (read on first use: an initializer at namespace scope would run before main on every CPU, compiled for this file's
+// AVX-512)
+inline bool zmm() {
+    static const bool on = std::getenv("LAMINA_CPU_YMM") == nullptr;
+    return on;
+}
 
 inline __m512i unpack64_q2_0(const uint8_t* codes) {
     const __m128i packed = _mm_loadu_si128((const __m128i*) codes);   // 8 u16 = 64 codes
@@ -169,7 +174,7 @@ inline void row_dot_multi_z(const uint8_t* codes, const uint8_t* scales, const A
 /// 64-weight block (two 8-lane horizontal sums: a store plus 16 scalar adds) cost far more than the dot
 /// products themselves - it made the kernel compute-bound at 21 GB/s instead of DRAM-bound at 32.
 inline float row_dot(const uint8_t* codes, const uint8_t* scales, const ActQ& a, int nblocks) {
-    if (kZmm) return row_dot_z(codes, scales, a, nblocks);
+    if (zmm()) return row_dot_z(codes, scales, a, nblocks);
     __m256 acc = _mm256_setzero_ps();
     // The -sum(xhat) term is a SCALAR: broadcasting it into all 8 lanes and letting hsum_ps add them would
     // apply it eight times per block.
@@ -189,7 +194,7 @@ inline float row_dot(const uint8_t* codes, const uint8_t* scales, const ActQ& a,
 /// accumulator sees exactly the operations `row_dot` would apply to it, in the same order.
 template <int NT>
 inline void row_dot_multi(const uint8_t* codes, const uint8_t* scales, const ActQ* const* a, int nblocks, float* res) {
-    if (kZmm) {
+    if (zmm()) {
         row_dot_multi_z<NT>(codes, scales, a, nblocks, res);
         return;
     }

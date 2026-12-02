@@ -184,10 +184,14 @@ void rows_bp(const uint8_t* w, size_t row_bytes, int npairs, const ActQ* const* 
     }
 }
 
-const bool kBitplane = [] {
-    const char* e = std::getenv("LAMINA_Q2_BITPLANE");
-    return e != nullptr && e[0] == '1';
-}();
+// (read on first use: an initializer at namespace scope would run before main on every CPU)
+inline bool bitplane() {
+    static const bool on = [] {
+        const char* e = std::getenv("LAMINA_Q2_BITPLANE");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
 
 #include "q2_bitplane.inc"
 
@@ -210,7 +214,7 @@ void q2_0_gguf_rows_multi_avx1_legacy(const uint8_t* w, size_t row_bytes, int nb
 
 void q2_0_gguf_rows_multi_avx1(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                                float* const* out, int r0, int r1) {
-    bool bp = kBitplane && nblocks % 2 == 0;
+    bool bp = bitplane() && nblocks % 2 == 0;
     for (int t = 0; t < nt && bp; ++t) bp = a[t]->bp_pairs == nblocks / 2;
     if (!bp) {
         q2_0_gguf_rows_multi_avx1_legacy(w, row_bytes, nblocks, a, nt, out, r0, r1);
@@ -266,7 +270,7 @@ void act_quant_q8_1_avx1(const float* x, int n, ActQ& a) {
         a.sum[k] = total;
         a.hx[k] = s * (float) total;
     }
-    if (kBitplane) bitplane_image(a);
+    if (bitplane()) bitplane_image(a);
     else a.bp_pairs = 0;
 }
 

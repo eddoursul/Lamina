@@ -11,8 +11,9 @@ and the compilers' warnings as errors, the tests that need no GPU, and the relea
     python .github/ci.py build                  build-portable/: every program and test, and the image encoder (the
                                                  portable preset: the release's GPUs, for other PCs), a C++ warning
                                                  an error (LAMINA_WERROR)
-    python .github/ci.py test                   the tests that need no GPU: ctest -L cpu, the tools' unit tests, the
-                                                 server's on its mock engine (tests/server)
+    python .github/ci.py test                   the tests that need no GPU: ctest -L cpu, the ISA guard on the CPU
+                                                 kernels (x64 Linux), the tools' unit tests, the server's on its mock
+                                                 engine (tests/server)
     python .github/ci.py package [--version V]  dist/lamina-V-bin-<os>-cuda-<x.y>-<cpu>.zip (.tar.gz on Linux), flat:
                                                  the server with the CUDA runtime linked in, the script that
                                                  downloads Flash-Next's draft layer and the licenses, NVIDIA's among
@@ -217,6 +218,9 @@ def build():
 
 def test():
     run([tool("ctest"), "--test-dir", BUILD, "-L", "cpu", "--output-on-failure", "--timeout", "900"], env=env())
+    # no wider ISA than AVX2 reachable on a CPU without it (tools/check_isa_guard.py: objdump and nm; x64 Linux alone)
+    if not WIN and not ARM:
+        run([sys.executable, ROOT / "tools" / "check_isa_guard.py", BUILD / "liblamina_kernels_cpu.a"], env=env())
     # the tools' tests (requirements.txt), from the checkout's folder as CONTRIBUTING.md runs them
     run([sys.executable, "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py"], cwd=ROOT, env=env())
     # the server's on its mock engine, the tokenizer and chat template from TOKENIZER_URL's metadata alone

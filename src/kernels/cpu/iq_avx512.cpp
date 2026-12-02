@@ -43,10 +43,14 @@ inline uint64_t u64(const uint8_t* p) {
 
 // E-2: software prefetch distance in bytes (LAMINA_IQ_PREFETCH; 0 = off): -2-3% gate/up time on IQ3_S decode
 // (the rows are read at ~30 GB/s by 6 cores, near what DDR5 with 4 KB pages gives: the pool is memory-bound)
-const int prefetch_ahead = [] {
-    const char* v = std::getenv("LAMINA_IQ_PREFETCH");
-    return v ? std::atoi(v) : 2048;
-}();
+// (read on first use, as every switch of a file of a wider ISA: no initializer runs before main on every CPU)
+inline int prefetch_ahead() {
+    static const int bytes = [] {
+        const char* v = std::getenv("LAMINA_IQ_PREFETCH");
+        return v ? std::atoi(v) : 2048;
+    }();
+    return bytes;
+}
 
 // lanes 0-7 -> s0, 8-15 -> s1, 16-23 -> s2, 24-31 -> s3 (int16 lanes of a maddubs result: two values each)
 inline __m512i scales4(int s0, int s1, int s2, int s3) {
@@ -162,12 +166,13 @@ template <int TY, int NT> inline void row_dot(const uint8_t* row, int nblocks, c
     __m512 accf[NT];
     for (int t = 0; t < NT; ++t) accf[t] = _mm512_setzero_ps();
     const __m512i zero = _mm512_setzero_si512();
+    const int ahead_bytes = prefetch_ahead();
     for (int i = 0; i < nblocks; ++i) {
         const uint8_t* blk = row + (size_t) i * Fmt<TY>::bytes;
         // E-2: the weight rows stream from DRAM (4 KB pages when large pages are refused): ask for the bytes a few
         // blocks ahead (the next row's start included) before the decode needs them
-        if (prefetch_ahead > 0) {
-            const uint8_t* ahead = blk + (size_t) prefetch_ahead;
+        if (ahead_bytes > 0) {
+            const uint8_t* ahead = blk + (size_t) ahead_bytes;
             _mm_prefetch((const char*) ahead, _MM_HINT_T0);
             _mm_prefetch((const char*) ahead + 64, _MM_HINT_T0);
         }
