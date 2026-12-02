@@ -72,7 +72,9 @@ void Engine::place_slots(double main_gib, const std::vector<int>& tier_devs) {
     g0.st = st;
     g0.ev = ev;
     kReserve = (size_t) lamina::core::gpu_default_reserve(main_dev);
-    g0.S = slots_for(main_gib, kReserve);
+    // a main GPU that shares the system's memory keeps no copies of the experts: its slots are the arena (below)
+    const bool uma = lamina::core::gpu_shares_memory(main_dev);
+    g0.S = uma ? 0 : slots_for(main_gib, kReserve);
     cudaDeviceProp pr{};
     CK(cudaGetDeviceProperties(&pr, main_dev));
     g0.name = pr.name;
@@ -171,6 +173,39 @@ void Engine::place_slots(double main_gib, const std::vector<int>& tier_devs) {
             if (gp.S > 0 && sec > 0.05) gp.h2d_gbps = std::max(1.0, (double) gp.S * (double) blob / sec / 1e9);
             CK(cudaDeviceSynchronize());
         }
+    }
+    if (uma) {
+        // Where a layer's experts lie in one mapped block in their order (the arena pinned whole, as nothing caps it
+        // outside Windows), the main GPU's slot set is that block, expert e in slot e: every expert held where it
+        // lies, none copied, none left to the CPU. A layer that does not (its hottest experts pageable past a pin
+        // budget) computes them on the CPU. No moves: the set is the arena, not slots to fill.
+        int whole = 0, layers = 0;
+        for (Layer& l : m->layers) {
+            if (l.dense || l.blob.empty() || l.held.empty()) continue;
+            ++layers;
+            bool one = true;
+            for (size_t e = 0; e < l.blob.size() && one; ++e)
+                one = l.blob_pinned[e] != 0 && l.blob[e] == l.blob[0] + e * l.stride;
+            void* d = nullptr;
+            if (!one || cudaHostGetDevicePointer(&d, l.blob[0], 0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                continue;
+            }
+            SlotSet& s = l.held[0];
+            s.slots = (uint8_t*) d;
+            s.n = (int) g.n_expert;
+            s.slot_expert.resize((size_t) s.n);
+            for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) s.slot_of[(size_t) e] = s.slot_expert[(size_t) e] = e;
+            upload_table(l, 0);
+            ++whole;
+        }
+        adapt = false;
+        std::fprintf(
+            stderr,
+            "lamina: GPU %d shares the system's memory: %d of %d layers' experts read where they lie in RAM%s, "
+            "none copied\n",
+            main_dev, whole, layers,
+            whole < layers ? " (the others' on the CPU: their arena not one pinned block)" : "");
     }
     tier_used.assign(gpus.size(), 0);
     s_max = gpus.empty() ? 0 : std::max(gpus[0].S, 0);

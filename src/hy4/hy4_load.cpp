@@ -8,6 +8,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
+#include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/safetensors.hpp"
@@ -379,10 +380,13 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
         const auto ta = Clock::now();
         if (!serial) (void) cudaSetDevice(dev);   // no context made on another GPU for this thread
         size_t pinned = 0;
+        // (mapped on a GPU that shares the system's memory: its kernels read the experts there, Engine::place_slots)
+        const unsigned pin_flags =
+            cudaHostAllocPortable | (lamina::core::gpu_shares_memory(dev) ? cudaHostAllocMapped : 0u);
         auto pin = [&](size_t bytes) -> uint8_t* {   // pinned within the budget, else null
             void* h = nullptr;
             if (bytes == 0 || (double) (pinned + bytes) > pin_gib * (double) (1ull << 30)) return nullptr;
-            if (!soft(hmalloc(&h, bytes, cudaHostAllocPortable))) return nullptr;
+            if (!soft(hmalloc(&h, bytes, pin_flags))) return nullptr;
             pinned += bytes;
             return (uint8_t*) h;
         };
