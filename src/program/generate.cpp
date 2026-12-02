@@ -380,8 +380,10 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
             } else if (a == "--no-kv-grow") {
                 o.kv_grow = false;
                 o.no_kv_grow = true;
-            } else if (a == "--head-split") o.head_split = std::atof(next("--head-split"));
-            else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
+            } else if (a == "--head-split") {   // auto: by the cards' memory bandwidth
+                const std::string v = next("--head-split");
+                o.head_split = v == "auto" ? -1.0 : std::max(0.0, std::atof(v.c_str()));
+            } else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
             else if (a == "--adapt-every") o.adapt_every = std::atoi(next("--adapt-every"));
             else if (a == "--spec-min-p") o.spec_min_p = std::atof(next("--spec-min-p"));
             else if (a == "--spec-lookup") o.spec_lookup = std::max(0, std::atoi(next("--spec-lookup")));
@@ -490,7 +492,7 @@ const char* lamina::program::option_default(const char* flag) {
             {"--pcie-mode", o.pcie_mode},
             {"--max-context", std::to_string(kTrainedContext)},
             {"--kv", o.kv},
-            {"--head-split", num(o.head_split)},
+            {"--head-split", o.head_split < 0 ? "auto" : num(o.head_split)},
             {"--prompt-shift", num(o.prompt_shift)},
             {"--prompt-tiers", num(o.prompt_tiers)},
             {"--prompt-cache", std::to_string(o.cache.chain)},

@@ -6,8 +6,7 @@
   ],
   "args": {
     "drafter": "../Lamina-data/mtp/Lamina-Qwen3.8-Flash-Next-MTP.gguf",
-    "kv": "k8v4",
-    "prompt-shift": 0.2
+    "kv": "k8v4"
   },
   "cwd": ".",
   "model_name": "qwen3.8-flash-next-iq3_s",

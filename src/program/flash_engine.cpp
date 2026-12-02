@@ -975,10 +975,27 @@ int FlashEngine::make_host() {
         std::fprintf(stderr, "lamina: native head, type %d, %llu bytes\n", native_head.type(),
                      (unsigned long long) native_head.weight_bytes());
         // the head's last rows on the second GPU (split_head.hpp): each GPU streams its part after the last layer.
-        // The drafter gathers its draft head's rows first; without one it needs the whole head here.
-        if (rv.second_gpu >= 0 && o.head_split > 0.0 && o.head_split < 1.0 && o.spec >= 2) {
+        // The drafter gathers its draft head's rows first; without one it needs the whole head here.  The share,
+        // where the command line gives none: by the cards' memory bandwidth, as each reads its rows once a window -
+        // 0.45 measured with an RTX 5070 Ti (896 GB/s) beside an RTX 3090 (936), tier / (main + tier) scaled from
+        // there (a tier of a third of the main GPU's bandwidth ~0.23)
+        double share = o.head_split;
+        if (share < 0.0 && rv.second_gpu >= 0) {
+            auto bandwidth = [](int dev) {   // bytes a second at the memory's peak (a DDR bus: two transfers a clock)
+                int khz = 0, bits = 0;
+                return cudaDeviceGetAttribute(&khz, cudaDevAttrMemoryClockRate, dev) == cudaSuccess &&
+                               cudaDeviceGetAttribute(&bits, cudaDevAttrGlobalMemoryBusWidth, dev) == cudaSuccess
+                           ? 2.0 * khz * 1e3 * bits / 8.0
+                           : 0.0;
+            };
+            const double m_bw = bandwidth(rv.main_gpu), t_bw = bandwidth(rv.second_gpu);
+            share = m_bw > 0.0 && t_bw > 0.0 ? 0.92 * t_bw / (m_bw + t_bw) : 0.45;
+            std::fprintf(stderr, "lamina: the head's rows on the second GPU: %.0f%% (by the cards' memory bandwidth)\n",
+                         100.0 * share);
+        }
+        if (rv.second_gpu >= 0 && share > 0.0 && share < 1.0 && o.spec >= 2) {
             second_ctx.join();
-            const int64_t split = (int64_t) ((1.0 - o.head_split) * (double) n_vocab) / 256 * 256;
+            const int64_t split = (int64_t) ((1.0 - share) * (double) n_vocab) / 256 * 256;
             auto sh = std::make_unique<lamina::core::SplitHead>();
             std::string e2;
             const bool ok =

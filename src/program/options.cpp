@@ -79,8 +79,8 @@ const std::vector<OptionHelp>& engine_options() {
          "Flash-Next: the tiers keep the experts the start placed, while the main GPU's go on adapting "
          "(--tier-adapt: every card adapts, the default)"},
         {"--head-split", "F", S,
-         "Flash-Next with a tier: the first tier's share of the output head's rows (default 0.45; 0: the whole head "
-         "on the main GPU)"},
+         "Flash-Next with a tier: the first tier's share of the output head's rows (default auto: by the two cards' "
+         "memory bandwidth, 0.45 for an RTX 5070 Ti beside an RTX 3090; 0: the whole head on the main GPU)"},
         {"--pcie-frac", "F", S,
          "Flash-Next: the share of a layer's experts no GPU holds that the main GPU reads from RAM over its link "
          "instead of the CPU computing them (default 0: over an x4 link the CPU is sooner)"},

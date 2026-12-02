@@ -182,7 +182,9 @@ struct Options {
     bool hc_q8 = true;         ///< the hyper-connection matrices only in 8 bits (core::HcQ8)
     /// --control-vector*, --cvec-mode, --cvec-dir: a control vector on the residual stream (core::ControlVector)
     lamina::core::ControlVectorSpec cvec;
-    double head_split = 0.45;   ///< the second GPU's share of the head's rows (0: all on the main GPU)
+    /// the second GPU's share of the head's rows (0: all on the main GPU); -1 (the default): by the two cards' memory
+    /// bandwidth (FlashEngine::load_head)
+    double head_split = -1.0;
     /// The share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
     /// pinned arena while the CPU computes the rest (verify windows).
     /// 0 by default: over an x4 link the CPU computes them sooner (< 0: 0.55)

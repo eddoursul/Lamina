@@ -222,7 +222,7 @@ What `-m` sets for each model file beside the defaults below (the examples' conf
 
 | Preset | `"args"` |
 | --- | --- |
-| Flash-Next, ISTA-DASLab's IQ3_S (`iq3_s`) | `--drafter` (the draft layer beside the model), `--kv k8v4`, `--prompt-shift 0.2` |
+| Flash-Next, ISTA-DASLab's IQ3_S (`iq3_s`) | `--drafter` (the draft layer beside the model), `--kv k8v4` |
 | Flash-Next, the others (`ud-q4_k_xl`) | `--drafter`, `--kv int8`, `--head-split 0` |
 | Qwen3.6 (`qwen36-ud-q4_k_xl`) | `--max-context 65536`, `--drafts-per-step 2` |
 | Qwen3.8-27B (`qwen38-27b-ud-q6_k_m`) | `--max-context 262144`, `--prefill 1536`, `--kv q8_0`, `--drafts-per-step 7`, `--spec-min-p 0.3`, `--draft-vocab 65536` |
@@ -269,7 +269,7 @@ A card's settings, each optional:
 | `--clocks-lead TIME` | Flash-Next | off: from a batched prompt part's last chunk on | The locks are asked for this long before a batched prompt part ends, by its progress. Too short a lead starts generation on a card at its idle clocks. |
 | `--tier-min SIZE` | Flash-Next | `4M` | A layer's missed experts from which the tiers take their shares: below it the CPU is quicker than the tiers' ~100 us round trip. |
 | `--no-tier-adapt` | Flash-Next | off | The tiers keep the experts the start placed, while the main GPU's go on adapting. |
-| `--head-split F` | Flash-Next | 0.45 | With a tier: the first tier's share of the output head's rows, read in parallel with the main GPU's. IQ3_S at 0.45: code 5.8% faster than with the whole head on the main GPU; a tier busy at a window's end loses instead (UD-Q4_K_XL edits 6.5% faster at 0, which its preset sets). |
+| `--head-split F` | Flash-Next | auto | With a tier: the first tier's share of the output head's rows, read in parallel with the main GPU's. auto: by the two cards' memory bandwidth, 0.92 x tier / (main + tier): 0.45 for an RTX 5070 Ti beside an RTX 3090, less beside a slower tier. IQ3_S at 0.45: code 5.8% faster than with the whole head on the main GPU; a tier busy at a window's end loses instead (UD-Q4_K_XL edits 6.5% faster at 0, which its preset sets). |
 | `--pcie-frac F` | Flash-Next | 0 | The share of a layer's experts no GPU holds that the main GPU reads from RAM over its link instead of the CPU computing them. Over an x4 link the CPU is sooner. |
 | `--pcie-mode kernel\|dma\|direct` | Flash-Next | `kernel` | How that share reaches the main GPU: a copy kernel in the window's graph, the copy engine, or the expert kernels reading the mapped RAM. |
 | `--pool-workers N` | every model (`--cpu-threads` too, but on Flash-Next) | 0: a worker a physical core (Flash-Next: but the one that drives the GPUs) | The threads that compute the experts no GPU holds. They are bound by the RAM's bandwidth: SMT threads did not help. |
