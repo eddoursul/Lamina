@@ -43,7 +43,8 @@ The development PC's configs name their GPUs as cards (`"gpu": ["GPU-75af3083", 
 `auto`), and its Flash-Next configs add options measured for its hardware, which the examples leave out. Each pays only
 where a PC has the same trait: measure it through the server before keeping it. Its Qwen3.8-27B config puts the RTX
 5070 Ti first (the first card, which `-m` sets to a PC's own choice): that card reads
-prompts ~1.44x as fast as the RTX 3090 and takes the first 26 layers, the 3090 the other 38 with the head, and the
+prompts ~1.44x as fast as the RTX 3090 and takes the first 25 layers (it draws the desktop, so it keeps 1.6 GiB free),
+the 3090 the other 39 with the head, and the
 prompt chunks run on both at once, so the prompts read ~11% faster than in the other order.
 
 - **`--arena-place`** (both): for RAM whose regions read at different rates, as unpaired DIMMs make (here two 32 GB and
