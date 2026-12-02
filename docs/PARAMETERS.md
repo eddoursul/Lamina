@@ -235,7 +235,9 @@ What `-m` sets for each model file beside the defaults below (the examples' conf
 cards (`["RTX 3090", {"id": "GPU-f26e9ba6", "clocks": "1395-2100/9751"}]`). CARD is a name only one card has
 (`"RTX 5070 Ti"`), a UUID or its start (`GPU-f26e9ba6`, `nvidia-smi -L` lists them), a PCI bus id (`10:00.0`), or a
 number as `nvidia-smi` numbers the GPUs (it moves when a card is added); `auto` after the first card is every other
-GPU, the fastest link first. Numbers alone (`--gpu 0,1`) are the cards the engine sees, the first its main one.
+GPU, the fastest link first. Numbers alone (`--gpu 0,1`) are the cards the engine sees, the first its main one. With
+no card named (or `auto` first) the main GPU is `lamina -m`'s pick: of the cards of compute capability 8.0 or newer,
+one that drives no display, then the one with the most VRAM, then the lower number.
 
 - **The first card runs the model.** Nothing else may use it: a display or another program on it makes the driver
   share it in time slices, which slows generation to a few tokens a second.

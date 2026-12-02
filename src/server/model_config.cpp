@@ -237,26 +237,6 @@ json preset(const std::string& name) {
     return cfg;
 }
 
-int pick_main_gpu(const std::vector<GpuInfo>& gpus, const std::vector<int>& allowed) {
-    int best = -1;
-    for (size_t i = 0; i < gpus.size(); ++i) {
-        const GpuInfo& g = gpus[i];
-        // 0: nvidia-smi does not say, and the engine's own check decides
-        if ((g.cc != 0 && g.cc < 80) ||
-            (!allowed.empty() && std::find(allowed.begin(), allowed.end(), g.index) == allowed.end()))
-            continue;
-        if (best >= 0) {
-            const GpuInfo& b = gpus[(size_t) best];
-            if (g.display != b.display         ? g.display
-                : g.memory_mib != b.memory_mib ? g.memory_mib < b.memory_mib
-                                               : g.index > b.index)
-                continue;
-        }
-        best = (int) i;
-    }
-    return best;
-}
-
 int pick_vision_gpu(const std::vector<GpuInfo>& gpus, int main) {
     const GpuInfo* best = nullptr;
     for (const bool any : {false, true}) {   // the cards that drive no display first
@@ -347,7 +327,7 @@ ModelConfig config_from_model(const ModelOptions& o, const std::vector<GpuInfo>&
     const int main_gpu = pick_main_gpu(gpus, o.allowed_gpus);
     if (main_gpu < 0)
         mc.notes.push_back(gpus.empty()
-                               ? "[lamina] nvidia-smi lists no GPU: the engine starts on its GPU 0"
+                               ? "[lamina] nvidia-smi lists no GPU: the engine picks its own"
                                : "[lamina] no GPU of compute capability 8.0 or newer: the engine starts on its "
                                  "GPU 0");
 
@@ -421,7 +401,7 @@ ModelConfig config_from_model(const ModelOptions& o, const std::vector<GpuInfo>&
     if (preset_cards && !preset_cards->empty()) {
         const std::string& first = preset_cards->front();
         const size_t comma = first.find(',');
-        // (none picked: the engine starts on its GPU 0, as the note says)
+        // (none picked: the engine picks its own, as the note says)
         cards.push_back((main_gpu >= 0 ? gpu_spec(gpus[(size_t) main_gpu], gpus) : std::string("0")) +
                         (comma == std::string::npos ? "" : first.substr(comma)));
         if (!o.allowed_gpus.empty()) {

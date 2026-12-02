@@ -55,7 +55,7 @@ bool apply_cards(Options& o, bool main_after, bool tiers_after) {
         if (o.cards.size() > 1) return refuse(m, "auto stands for every GPU: name the main GPU first, then auto");
         if (m.has_cache() || m.reserve || m.has_vram_only() || m.prefetch || m.clocks || m.sleep)
             return refuse(m, "auto as the first card takes no settings (name the main GPU to give it some)");
-        if (!main_after) o.main_gpu_name = "0";
+        if (!main_after) o.main_gpu_name.clear();
         if (!tiers_after) {
             o.tier_names = {"auto"};
             o.tier_cards.assign(1, GpuCard{});

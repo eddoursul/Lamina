@@ -19,7 +19,8 @@ struct GpuInfo {
     std::string bus_id;   ///< "0000:10:00.0"
     std::string uuid;     ///< "GPU-f26e9ba6-34e6-e46a-a700-b8349f7e5456", as nvidia-smi prints it
     int sms = 0;
-    int cc = 0;   ///< compute capability x 10 (86: 8.6)
+    int cc = 0;            ///< compute capability x 10 (86: 8.6)
+    uint64_t memory = 0;   ///< cudaDeviceProp::totalGlobalMem
 };
 /// The engine's devices are CUDA's first `n`: lamina narrows its process to the engine's cards
 /// (CUDA_VISIBLE_DEVICES) and adds after them a card its image encoder runs on that is none of theirs.  n < 0 (as at
@@ -52,6 +53,11 @@ uint64_t gpu_default_reserve(int device);
 /// with `why` when none or several match (then each one's ordinal, name and UUID).  lamina's find_gpu
 /// (src/server/config.cpp) reads names the same way.
 int find_gpu(const std::vector<GpuInfo>& gpus, const std::string& spec, std::string& why);
+
+/// The main GPU where none is named, as lamina -m picks one (src/server/config.cpp pick_main_gpu): of the cards of
+/// compute capability 8.0 or newer, those not in the desktop's use (gpu_in_desktop_use) first, then the most VRAM,
+/// then the lower ordinal; -1 where none is.  No CUDA context is made.
+int pick_main_gpu(const std::vector<GpuInfo>& gpus);
 
 /// A GPU another part of this process keeps memory on (lamina's image encoder runs in the server's process,
 /// on a card of its own choice): counted, a keep for each one that holds it.  The engine's own use of a card needs

@@ -98,8 +98,8 @@ struct Options {
     std::string mtp, mtp_flag = "--drafter";
     int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
     /// the CUDA device (of the visible ones) the engine runs on: --main-gpu names it as find_gpu (gpu_select.hpp) reads
-    /// it, an ordinal, a UUID, a PCI bus id or a name
-    std::string main_gpu_name = "0";
+    /// it, an ordinal, a UUID, a PCI bus id or a name; "": core::pick_main_gpu's
+    std::string main_gpu_name;
     int main_gpu = 0;
     /// GPUs as further expert tiers, in order (--second-gpu A[,B,C], each named as --main-gpu is, or "auto": every
     /// other visible GPU, the fastest link first): `second_gpu` is the first, which also takes the prompt path's

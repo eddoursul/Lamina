@@ -52,6 +52,7 @@ GpuInfo info_of(int ordinal) {
     g.name = p.name;
     g.sms = p.multiProcessorCount;
     g.cc = p.major * 10 + p.minor;
+    g.memory = (uint64_t) p.totalGlobalMem;
     char buf[64];
     std::snprintf(buf, sizeof buf, "%04x:%02x:%02x.0", (unsigned) p.pciDomainID, (unsigned) p.pciBusID,
                   (unsigned) p.pciDeviceID);
@@ -168,6 +169,23 @@ std::vector<GpuInfo> list_gpus(bool all) {
     if (const int engine = g_engine_gpus.load(); !all && engine >= 0) n = std::min(n, engine);
     for (int i = 0; i < n; ++i) out.push_back(info_of(i));
     return out;
+}
+
+int pick_main_gpu(const std::vector<GpuInfo>& gpus) {
+    int best = -1;
+    bool best_display = false;
+    for (const GpuInfo& g : gpus) {
+        if (g.cc < 80) continue;
+        const bool display = gpu_in_desktop_use(g.bus_id);
+        if (best >= 0) {
+            const GpuInfo& b = gpus[(size_t) best];
+            if (display != best_display ? display : g.memory != b.memory ? g.memory < b.memory : g.ordinal > b.ordinal)
+                continue;
+        }
+        best = g.ordinal;
+        best_display = display;
+    }
+    return best;
 }
 
 int find_gpu(const std::vector<GpuInfo>& gpus, const std::string& spec_in, std::string& why) {

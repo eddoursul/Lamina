@@ -215,21 +215,24 @@ int FlashEngine::select_gpus() {
     std::string gpu_why;
     const char* const main_flag = o.cards.empty() ? "--main-gpu" : "--gpu";   // the flag that named it, for its words
     const char* const tier_flag = o.cards.empty() ? "--second-gpu" : "--gpu";
-    rv.main_gpu = lamina::core::find_gpu(gpus, o.main_gpu_name, gpu_why);
+    // none named: lamina -m's pick, a card without a display and with the most VRAM
+    const int picked = o.main_gpu_name.empty() ? lamina::core::pick_main_gpu(gpus) : -1;
+    const std::string main_spec = !o.main_gpu_name.empty() ? o.main_gpu_name : std::to_string(std::max(0, picked));
+    rv.main_gpu = lamina::core::find_gpu(gpus, main_spec, gpu_why);
     if (rv.main_gpu < 0 || cudaSetDevice(rv.main_gpu) != cudaSuccess) {
-        std::fprintf(stderr, "lamina: %s %s: %s\n", main_flag, o.main_gpu_name.c_str(),
+        std::fprintf(stderr, "lamina: %s %s: %s\n", main_flag, main_spec.c_str(),
                      rv.main_gpu < 0 ? gpu_why.c_str() : "cannot use it");
         return 2;
     }
     if (const std::string no = lamina::core::gpu_unusable(rv.main_gpu); !no.empty()) {
-        std::fprintf(stderr, "lamina: %s %s: GPU %d, %s: %s\n", main_flag, o.main_gpu_name.c_str(), rv.main_gpu,
+        std::fprintf(stderr, "lamina: %s %s: GPU %d, %s: %s\n", main_flag, main_spec.c_str(), rv.main_gpu,
                      gpus[(size_t) rv.main_gpu].name.c_str(), no.c_str());
         return 2;
     }
     {
         const lamina::core::GpuInfo& gi = gpus[(size_t) rv.main_gpu];
-        std::fprintf(stderr, "lamina: main GPU %d, %s (%s, %s)\n", rv.main_gpu, gi.name.c_str(), gi.bus_id.c_str(),
-                     gi.uuid.c_str());
+        std::fprintf(stderr, "lamina: main GPU %d, %s (%s, %s)%s\n", rv.main_gpu, gi.name.c_str(), gi.bus_id.c_str(),
+                     gi.uuid.c_str(), picked >= 0 ? ": none named, one without a display and with the most VRAM" : "");
     }
     // the GPU tiers: the ones named, a name no visible GPU answers to (a card taken out, a failed driver) left out, or
     // with "auto" every other GPU, ordered by the probe below (and one this build's kernels do not run on left out

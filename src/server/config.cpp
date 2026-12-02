@@ -632,6 +632,26 @@ std::vector<GpuInfo> nvidia_gpus() {
     return out;
 }
 
+int pick_main_gpu(const std::vector<GpuInfo>& gpus, const std::vector<int>& allowed) {
+    int best = -1;
+    for (size_t i = 0; i < gpus.size(); ++i) {
+        const GpuInfo& g = gpus[i];
+        // 0: nvidia-smi does not say, and the engine's own check decides
+        if ((g.cc != 0 && g.cc < 80) ||
+            (!allowed.empty() && std::find(allowed.begin(), allowed.end(), g.index) == allowed.end()))
+            continue;
+        if (best >= 0) {
+            const GpuInfo& b = gpus[(size_t) best];
+            if (g.display != b.display         ? g.display
+                : g.memory_mib != b.memory_mib ? g.memory_mib < b.memory_mib
+                                               : g.index > b.index)
+                continue;
+        }
+        best = (int) i;
+    }
+    return best;
+}
+
 int find_gpu(const std::string& spec_in, const std::vector<GpuInfo>& gpus, std::string* why) {
     // a number (or, when no card has it, a word of a name: "3090"), a UUID or its start, a PCI bus id, or a name or a
     // part of one (a whole name first), as src/core/gpu_select.cpp reads them
@@ -695,21 +715,23 @@ int find_gpu(const std::string& spec_in, const std::vector<GpuInfo>& gpus, std::
 }
 
 std::vector<int> engine_gpus(const json& cfg) {
-    const bool named = gpu_list(cfg).empty() && !engine_cards(cfg).empty();
-    return engine_gpus(cfg, named ? nvidia_gpus() : std::vector<GpuInfo>{});
+    // (numbers alone are as given; cards named, or none, are read against nvidia-smi's list)
+    return engine_gpus(cfg, gpu_list(cfg).empty() ? nvidia_gpus() : std::vector<GpuInfo>{});
 }
 
 std::vector<int> engine_gpus(const json& cfg, const std::vector<GpuInfo>& gpus, std::string* why) {
     const std::vector<int> listed = gpu_list(cfg);
     if (!listed.empty()) return listed;
     const std::vector<std::string> cards = engine_cards(cfg);
-    if (cards.empty()) return {};
+    // none named (or auto first): the engine's pick, core::pick_main_gpu's rule (0 where nvidia-smi lists nothing)
+    const int picked = pick_main_gpu(gpus, {});
+    int main_gpu = picked >= 0 ? gpus[(size_t) picked].index : 0;
+    if (cards.empty()) return gpus.empty() ? std::vector<int>{} : std::vector<int>{main_gpu};
     auto name = [](const std::string& card) { return std::string(strip(card.substr(0, card.find(',')))); };
     auto index = [&](const std::string& spec, std::string* w) {   // a number as given when nvidia-smi lists nothing
         if (gpus.empty() && !spec.empty() && std::all_of(spec.begin(), spec.end(), ::isdigit)) return std::stoi(spec);
         return find_gpu(spec, gpus, w);
     };
-    int main_gpu = 0;   // the engine's default
     std::vector<std::string> tiers;
     if (const std::string m = name(cards[0]); m == "auto") {
         tiers.push_back("auto");

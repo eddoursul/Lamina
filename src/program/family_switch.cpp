@@ -38,13 +38,13 @@ namespace {
 /// the engine below says why), and the line without --main-gpu and --second-gpu, which the switch takes.
 struct Qwen35Line {
     lamina::ModelFamily family = lamina::ModelFamily::Unknown;
-    std::string arch;   ///< the file's own architecture string (a family may have more than one)
-    std::string main_gpu = "0", second;
-    std::string bad;                                          ///< a --gpu it cannot read
-    std::string skipped;                                      ///< --gpu cards whose settings this path has no use for
-    std::string ink_unused;                                   ///< the cards' settings Inkling 2's path has no use for
-    std::vector<std::string> clocks;                          ///< each later --gpu card's clocks= ("" where
-                                                              ///< it gives none), as `second` lists them
+    std::string arch;                  ///< the file's own architecture string (a family may have more than one)
+    std::string main_gpu, second;      // (main_gpu "": none named, switch_main_gpu picks)
+    std::string bad;                   ///< a --gpu it cannot read
+    std::string skipped;               ///< --gpu cards whose settings this path has no use for
+    std::string ink_unused;            ///< the cards' settings Inkling 2's path has no use for
+    std::vector<std::string> clocks;   ///< each later --gpu card's clocks= ("" where
+                                       ///< it gives none), as `second` lists them
     std::vector<std::optional<uint64_t>> reserves;            ///< and its reserve=SIZE
     std::vector<std::optional<std::pair<int, int>>> layers;   ///< and its layers=A-B (Inkling 2's layer split)
     std::vector<char> caches;                                 ///< and whether it gives cache= (Inkling
@@ -103,7 +103,7 @@ Qwen35Line qwen35_line(int argc, char** argv) {
                 q.main_clocks = c.clocks.value_or("");
                 q.main_slots = c.cache_slots.has_value();
             }
-            if (cards++ == 0) q.main_gpu = c.name == "auto" ? "0" : c.name;
+            if (cards++ == 0) q.main_gpu = c.name == "auto" ? std::string() : c.name;
             if (c.name == "auto") q.second = "auto";
             else if (cards > 1) q.second += (q.second.empty() ? "" : ",") + c.name;
             if (cards > 1) {
@@ -131,14 +131,17 @@ Qwen35Line qwen35_line(int argc, char** argv) {
 
 /// The switch's main GPU (--main-gpu, or the first --gpu card) made current: its CUDA ordinal, or -1 (said)
 int switch_main_gpu(const std::string& main_gpu, const std::vector<lamina::core::GpuInfo>& gpus) {
+    // none named: lamina -m's pick, a card without a display and with the most VRAM
+    const std::string spec =
+        !main_gpu.empty() ? main_gpu : std::to_string(std::max(0, lamina::core::pick_main_gpu(gpus)));
     std::string why;
-    const int dev = lamina::core::find_gpu(gpus, main_gpu, why);
+    const int dev = lamina::core::find_gpu(gpus, spec, why);
     if (dev < 0 || cudaSetDevice(dev) != cudaSuccess) {
-        std::fprintf(stderr, "lamina: --main-gpu %s: %s\n", main_gpu.c_str(), dev < 0 ? why.c_str() : "cannot use it");
+        std::fprintf(stderr, "lamina: --main-gpu %s: %s\n", spec.c_str(), dev < 0 ? why.c_str() : "cannot use it");
         return -1;
     }
     if (const std::string no = lamina::core::gpu_unusable(dev); !no.empty()) {
-        std::fprintf(stderr, "lamina: --main-gpu %s: GPU %d, %s: %s\n", main_gpu.c_str(), dev,
+        std::fprintf(stderr, "lamina: --main-gpu %s: GPU %d, %s: %s\n", spec.c_str(), dev,
                      gpus[(size_t) dev].name.c_str(), no.c_str());
         return -1;
     }

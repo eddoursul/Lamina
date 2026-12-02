@@ -85,6 +85,11 @@ struct GpuInfo {
 };
 /// the NVIDIA cards as nvidia-smi lists them (empty without nvidia-smi)
 std::vector<GpuInfo> nvidia_gpus();
+/// The GPU a model runs on where none is named (-m, a config without a main card; the engine's
+/// core::pick_main_gpu the same): of the cards of compute capability 8.0 or newer (of those `allowed` lists, when it
+/// lists any), the one with the most VRAM among those that drive no display, else among all of them, the lower number
+/// on a tie; -1 when there is none.  Its position in `gpus`.
+int pick_main_gpu(const std::vector<GpuInfo>& gpus, const std::vector<int>& allowed);
 /// the card `spec` names, read as the engine reads --main-gpu / --second-gpu; -1 when none or several match, with
 /// the reason in `why` when given
 int find_gpu(const std::string& spec, const std::vector<GpuInfo>& gpus, std::string* why = nullptr);

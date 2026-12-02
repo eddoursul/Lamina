@@ -58,10 +58,6 @@ std::string preset_name(const std::string& arch, const std::string& quantized_by
 /// that preset's config; std::runtime_error when the build holds no such file
 json preset(const std::string& name);
 
-/// The GPU a model runs on: of the cards of compute capability 8.0 or newer (of those `allowed` lists, when it lists
-/// any), the one with the most VRAM among those that drive no display, else among all of them, the lower number on a
-/// tie; -1 when there is none.  Its position in `gpus`.
-int pick_main_gpu(const std::vector<GpuInfo>& gpus, const std::vector<int>& allowed);
 /// The image encoder's GPU when the vision section asks for one and names none: of the cards of compute capability
 /// 8.0 or newer besides the engine's main one (`main`, its nvidia-smi index, -1 unknown), the one with the least VRAM
 /// (where the encoder's ~1.3 GB matter least) among those that drive no display, else among all of them, the higher

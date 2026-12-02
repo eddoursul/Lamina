@@ -180,6 +180,8 @@ REQUEST_ID = re.compile(r"^[0-9a-f]{12}$")   # a request's random id ("id")
 # Prometheus lines whose values are timings or this PC's live readings
 LIVE_METRIC = re.compile(r"^((?:vllm:\w+_seconds_(?:bucket|sum|count)|lamina:(?:gpu_\w+|cpu|ram_\w+|disk_\w+))(?:\{[^}]*\})?) .*$",
                          re.MULTILINE)
+# the card a GPU reading is of: the engine's main GPU, this PC's pick where the config names none
+GPU_LABEL = re.compile(r'^(lamina:gpu_\w+\{[^}]*gpu=")\d+(")', re.MULTILINE)
 # the keys whose values are times, and this PC's live readings
 TIME_KEYS = {"created", "created_at", "timings", "started", "uptime_s", "since", "time", "duration_s",
              "first_engine_token_s", "decode_tok_s", "prompt_ms", "decode_ms", "seconds", "elapsed_s", "instance_id",
@@ -235,6 +237,7 @@ def mask(text):
     for a, b, t in sorted(cuts, reverse=True):
         text = text[:a] + t + text[b:]
     text = LIVE_METRIC.sub(lambda m: m.group(1) + " <v>", text)
+    text = GPU_LABEL.sub(lambda m: m.group(1) + "<n>" + m.group(2), text)
     return IDS.sub(lambda m: m.group(1) + "_<id>", text)
 
 
