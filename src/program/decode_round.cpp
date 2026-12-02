@@ -8,11 +8,11 @@ namespace lamina::program {
 
 DecodeRound::DecodeRound(lamina::core::Verifier& ver, lamina::core::MtpDrafter& mtp, Drive& drive,
                          lamina::spec::SuffixDrafter& lookup, int64_t& rounds, const Options& o,
-                         const std::vector<int64_t>& eos_ids, int adapt_every, bool use_mtp)
+                         const std::vector<int64_t>& eos_ids, int64_t max_context, int adapt_every, bool use_mtp)
     : window((size_t) o.max_window()), outv((size_t) o.max_window()), drafts((size_t) o.max_window(), 0),
       ldrafts((size_t) o.max_window(), 0), ver_(ver), mtp_(mtp), drive_(drive), lookup_(lookup), rounds_(rounds),
       eos_ids_(eos_ids), W_(o.max_window()), S_(o.spec), spec_lookup_(o.spec_lookup), adapt_every_(adapt_every),
-      max_context_(o.max_context), use_mtp_(use_mtp) {}
+      max_context_(max_context), use_mtp_(use_mtp) {}
 
 DecodeRound::~DecodeRound() { mtp_.on_draft = nullptr; }
 

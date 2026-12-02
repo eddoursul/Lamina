@@ -21,8 +21,12 @@ namespace lamina::program {
 struct Options {
     std::vector<int64_t> tokens;   // the prompt, PRE-TOKENIZED
     int64_t max_new = 16;
-    /// the K/V's cells; 0 until parse_options settles it: --serve the trained context (kTrainedContext), else 4096
+    /// the K/V's cells; 0 (or auto) until parse_options settles it: --serve the trained context (kTrainedContext),
+    /// else 4096
     int64_t max_context = 0;
+    /// --serve's context not given: the trained context, or the longest the main GPU holds where that one does not fit
+    /// (KvGrow::init; Resolved::max_context)
+    bool max_context_fit = false;
     std::string ple_gguf;   // the GGUF holding the PLE table (default: found among --native's)
     /// rope scaling past the trained 262K (upstream main's knobs, through the CLI: the model files carry no
     /// rope.scaling keys).  A process constant, resolved before session_init and any graph capture.
@@ -251,7 +255,7 @@ struct Resolved {
           adapt_every(o.adapt_every), main_gpu(o.main_gpu), tier_gpus(o.tier_gpus), second_gpu(o.second_gpu),
           ple_gguf(o.ple_gguf), pcie_frac(o.pcie_frac), prompt_tiers(o.prompt_tiers), mtp(o.mtp), tier_set(o.tier_set),
           expert_cache(o.expert_cache), vram_reserve_mib(o.vram_reserve_mib), prefill_chunk(o.prefill_chunk),
-          feed_max(o.feed_max), prompt_split(o.prompt_split), eos_ids(o.eos_ids) {}
+          feed_max(o.feed_max), prompt_split(o.prompt_split), max_context(o.max_context), eos_ids(o.eos_ids) {}
     bool no_prompt_offload;
     std::vector<std::string> tier_names;
     std::vector<lamina::program::GpuCard> tier_cards;
@@ -274,6 +278,7 @@ struct Resolved {
     int64_t prefill_chunk;
     int64_t feed_max;
     double prompt_split;
+    int64_t max_context;            // the requests' context: --max-context, else what the main GPU holds (KvGrow)
     std::vector<int64_t> eos_ids;   // the tokens an answer ends with: --eos-ids, else the model file's
     lamina::ChatTokens chat;        // the model's chat tokens (the prompt plan's turns, the pictures' pads)
     int64_t ple_eos = -1;           // the file's qwen4exp.ple.eos_token_id (-1: the artifact's, ple_artifact_consts)

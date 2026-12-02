@@ -53,9 +53,12 @@ public:
     /// The start's sizing, once the prompt path is set up: the slots below `bound` (below every loan the prompt path
     /// can take) may go to the K/V while the cache keeps `pins` slots at least (its experts only in VRAM); the step
     /// and the floor as LAMINA_KV_GROW_STEP and LAMINA_KV_GROW_FLOOR (tests) set them.  The whole context's K/V must
-    /// fit, in those slots and the VRAM free past `vram_reserve_mib`; without a cache that can give slots up, it is
-    /// mapped now.  False, said: it cannot be.
-    bool init(const Home& home, int64_t bound, int64_t pins, int64_t max_context, int vram_reserve_mib);
+    /// fit, in those slots and the VRAM free past `vram_reserve_mib`, or with `fit_auto` (no --max-context given) the
+    /// longest context that does, in whole steps (context()); without a cache that can give slots up, it is mapped
+    /// now.  False, said: it cannot be.
+    bool init(const Home& home, int64_t bound, int64_t pins, int64_t max_context, int vram_reserve_mib, bool fit_auto);
+    /// The context the K/V holds: init's, or the longest that fits
+    int64_t context() const { return max_context_; }
     /// Room for `cells` cells (rounded up to a step); false: no VRAM is left.
     bool ensure(int64_t cells);
     /// A request that needs far fewer cells than the K/V holds gives the rest back: the slots refill with the

@@ -45,7 +45,7 @@ void hand_on_cuda_fault() {
 }   // namespace
 
 ServeLoop::Request::Request(ServeLoop& s)
-    : dr(s.ver, s.mtp, s.drive, *s.lookup, s.rounds, s.o, s.rv.eos_ids, s.rv.adapt_every, s.use_mtp),
+    : dr(s.ver, s.mtp, s.drive, *s.lookup, s.rounds, s.o, s.rv.eos_ids, s.rv.max_context, s.rv.adapt_every, s.use_mtp),
       dprob((size_t) s.W, 0.0f) {}
 
 int ServeLoop::run() {
@@ -120,7 +120,9 @@ int ServeLoop::start() {
             for (TierSlot& ts : tiers) ts.adapt.apply_pending(true);
             cudaDeviceSynchronize();
         };
-        if (!kvg.init(home, top, (int64_t) pin1.size(), o.max_context, rv.vram_reserve_mib)) return 1;
+        if (!kvg.init(home, top, (int64_t) pin1.size(), rv.max_context, rv.vram_reserve_mib, o.max_context_fit))
+            return 1;
+        rv.max_context = kvg.context();
     }
     if (!eng.make_verifier(ver, use_mtp)) {
         std::fprintf(stderr, "lamina serve: %s\n", err.c_str());
@@ -253,7 +255,7 @@ int ServeLoop::start() {
         serve_print("INFO context=%lld kv=%s kv_resident=0 expert_slots=%lld expert_cache_mib=%lld spec=%d "
                     "mtp_max=%d lookup=%d vram_free_mib=%lld arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                     "spec_min_p=%.2f second_gpu=%d tail_role_token=%lld engine=" LAMINA_VERSION " fork=lamina\n",
-                    (long long) o.max_context, o.kv.c_str(), (long long) vram_slots, (long long) (vram_bytes >> 20),
+                    (long long) rv.max_context, o.kv.c_str(), (long long) vram_slots, (long long) (vram_bytes >> 20),
                     o.spec, o.spec, o.spec_lookup, (long long) (free_b >> 20), (long long) (xlay.total >> 20),
                     pool.workers(), rv.pcie_frac, o.spec_min_p, rv.second_gpu, (long long) o.cache.tail_role);
     }
@@ -269,8 +271,8 @@ int ServeLoop::start() {
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count(),
                      ple_table.ram_ready() ? "in RAM" : "its rows stay on the SSD");
     }
-    serve_print("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
-    lookup.emplace(o.spec_lookup, 32, o.spec_lookup > 0 ? (size_t) o.max_context + 16 : 16);
+    serve_print("READY %lld stop\n", (long long) rv.max_context);   // "stop": this engine honours STOP
+    lookup.emplace(o.spec_lookup, 32, o.spec_lookup > 0 ? (size_t) rv.max_context + 16 : 16);
     return 0;
 }
 
@@ -491,7 +493,7 @@ int ServeLoop::request(const std::string& line) {
             }
         });
     // the room: before a cell's position is written (the image path's table holds max_context + 64 of them)
-    if (bad.empty()) bad = lamina::program::gen_fits(gq, n_vocab, o.max_context - 8);
+    if (bad.empty()) bad = lamina::program::gen_fits(gq, n_vocab, rv.max_context - 8);
     if (!bad.empty()) {
         serve_print("ERR %s\n", bad.c_str());
         return 0;

@@ -239,7 +239,7 @@ int GenerateMode::decode() {
     lamina::spec::SuffixDrafter lookup(o.spec_lookup, 32, o.spec_lookup > 0 ? (size_t) (n_prompt + max_new) + 16 : 16);
     if (o.spec_lookup > 0)
         for (int64_t t : o.tokens) lookup.append((int32_t) t);
-    DecodeRound dr(ver, mtp, drive, lookup, rounds, o, rv.eos_ids, rv.adapt_every, use_mtp);
+    DecodeRound dr(ver, mtp, drive, lookup, rounds, o, rv.eos_ids, rv.max_context, rv.adapt_every, use_mtp);
     int64_t lookup_rounds = 0, lookup_drafts = 0, lookup_ok = 0;
     const double pool_ms0 = drive.cpu_ms;
     const int64_t misses0 = drive.d.multi_misses, entries0 = drive.d.multi_entries;

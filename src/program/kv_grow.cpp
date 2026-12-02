@@ -14,7 +14,8 @@
 
 namespace lamina::program {
 
-bool KvGrow::init(const Home& home, int64_t bound, int64_t pins, int64_t max_context, int vram_reserve_mib) {
+bool KvGrow::init(const Home& home, int64_t bound, int64_t pins, int64_t max_context, int vram_reserve_mib,
+                  bool fit_auto) {
     home_ = home;
     max_context_ = max_context;
     lamina::core::ExpertCache& xcache = *home.cache;
@@ -30,7 +31,8 @@ bool KvGrow::init(const Home& home, int64_t bound, int64_t pins, int64_t max_con
         // loan's, then in new VRAM once the cache is at its floor, as far as the VRAM free past --vram-reserve-mib
         // goes (`--expert-cache auto` leaves the reserve alone; a smaller cache leaves more).  A context past that
         // would stop the engine at its first request that long: "ERR the K/V cannot grow to this prompt" (917,504
-        // cells on a 3090: 13.40 GiB needed, ~12.2 GiB of slots).
+        // cells on a 3090: 13.40 GiB needed, ~12.2 GiB of slots).  Without a --max-context the context is the longest
+        // that fits, in whole K/V steps (a smaller card's).
         const uint64_t G = lamina::core::vmm_granularity();
         const int64_t c0 = (int64_t) ((xcache.slot_offset(floor) + G - 1) / G);
         const int64_t c1 = (int64_t) (xcache.slot_offset(bound) / G);
@@ -49,17 +51,27 @@ bool KvGrow::init(const Home& home, int64_t bound, int64_t pins, int64_t max_con
                 } else h = mid - 1;
             }
             const double gib = (double) G / kGiB;
-            char pins_text[64] = "";
-            if (pins > 0)
-                std::snprintf(pins_text, sizeof pins_text, ", or the main GPU's vram-only %.2f GiB lower",
-                              (double) (need(max_context) - room) * gib + 0.05);
-            std::fprintf(stderr,
-                         "lamina serve: the elastic K/V needs %.2f GiB for the whole context and the main GPU has "
-                         "%.2f for it (its cache's slots%s, the VRAM free past --vram-reserve-mib): --max-context "
-                         "%lld at most here%s\n",
-                         (double) need(max_context) * gib, (double) room * gib, pins > 0 ? " past the pinned ones" : "",
-                         (long long) fit, pins_text);
-            return false;
+            if (fit_auto && fit >= step) {
+                std::fprintf(stderr,
+                             "lamina serve: the context is %lld cells, what the main GPU holds: the trained %lld need "
+                             "%.2f GiB of K/V and it has %.2f (its cache's slots, the VRAM free past "
+                             "--vram-reserve-mib); --max-context sets one\n",
+                             (long long) fit, (long long) max_context, (double) need(max_context) * gib,
+                             (double) room * gib);
+                max_context_ = max_context = fit;
+            } else {
+                char pins_text[64] = "";
+                if (pins > 0)
+                    std::snprintf(pins_text, sizeof pins_text, ", or the main GPU's vram-only %.2f GiB lower",
+                                  (double) (need(max_context) - room) * gib + 0.05);
+                std::fprintf(stderr,
+                             "lamina serve: the elastic K/V needs %.2f GiB for the whole context and the main GPU has "
+                             "%.2f for it (its cache's slots%s, the VRAM free past --vram-reserve-mib): --max-context "
+                             "%lld at most here%s\n",
+                             (double) need(max_context) * gib, (double) room * gib,
+                             pins > 0 ? " past the pinned ones" : "", (long long) fit, pins_text);
+                return false;
+            }
         }
     }
     if (on) {
