@@ -170,6 +170,7 @@ public:
                            std::string& e);
     void start_ple_ram();
     uint64_t worst_loan(bool off);
+    uint64_t worst_loan(bool off, int64_t chunk);
     std::vector<uint8_t> arena_on_gpu();
     PromptPath::Inputs prompt_inputs();
     bool make_verifier(lamina::core::Verifier& ver, bool use_mtp);

@@ -1655,22 +1655,48 @@ int FlashEngine::make_tiers() {
     // Before any loan is sized from the chunk (--arena-place, the elastic K/V's bound, the prompt path's buffers).
     if (!o.no_prefill_borrow && d_res != nullptr && rv.expert_cache > 0) {
         const bool off = rv.second_gpu >= 0 && !rv.no_prompt_offload;
+        const auto bytes = [&](int64_t c) {
+            return lamina::prefill::Prefill::bytes_needed(g, xlay, ss, c, off, prompt_helpers);
+        };
         SlotLoan probe;
         probe.cache = &xcache;
         probe.keep = (int64_t) pin1.size();   // the pinned slots are never lent
         int64_t chunk = rv.prefill_chunk;
-        while (chunk > 256 &&
-               !probe.plan(lamina::prefill::Prefill::bytes_needed(g, xlay, ss, chunk, off, prompt_helpers)))
-            chunk /= 2;
+        while (chunk > 256 && !probe.plan(bytes(chunk))) chunk /= 2;
         // (none fits: the smallest, whose buffers of their own take the least of a card the cache filled)
+        const bool lent = probe.plan(bytes(chunk));
         if (chunk != rv.prefill_chunk) {
             std::fprintf(stderr,
-                         probe.plan(lamina::prefill::Prefill::bytes_needed(g, xlay, ss, chunk, off, prompt_helpers))
-                             ? "lamina: prompt chunk %lld -> %lld tokens so its buffers fit in the expert cache\n"
-                             : "lamina: prompt chunk %lld -> %lld tokens: the expert cache cannot lend a chunk's "
-                               "buffers, so they take VRAM of their own\n",
+                         lent ? "lamina: prompt chunk %lld -> %lld tokens so its buffers fit in the expert cache\n"
+                              : "lamina: prompt chunk %lld -> %lld tokens: the expert cache cannot lend a chunk's "
+                                "buffers, so they take VRAM of their own\n",
                          (long long) rv.prefill_chunk, (long long) chunk);
             rv.prefill_chunk = chunk;
+        }
+        // The served context first, up to 131,072 cells (the long contexts the engine is judged by): without a
+        // --max-context, a chunk whose worst loan (its buffers and a whole layer's streamed experts) leaves the elastic
+        // K/V's slots less than that halves, down to 4,096 (a 16K chunk's left a card of ~10 GB 16,384 cells; kv_grow
+        // then fits the context to what is left)
+        const auto kv_holds = [&](int64_t c) {
+            SlotLoan worst;
+            worst.cache = &xcache;
+            worst.keep = (int64_t) pin1.size();
+            const int64_t floor = std::max<int64_t>(128, (int64_t) pin1.size());
+            if (!worst.plan(worst_loan(off, c)) || worst.first < floor) return false;
+            const uint64_t G = lamina::core::vmm_granularity();
+            const int64_t room =
+                (int64_t) (xcache.slot_offset(worst.first) / G) - (int64_t) ((xcache.slot_offset(floor) + G - 1) / G);
+            return lamina::core::qsa_kv_elastic_need(std::min<int64_t>(o.max_context, 131072) + 64) <= room;
+        };
+        if (lent && o.max_context_fit && lamina::core::qsa_kv_elastic() && xcache.vmm_range() != nullptr) {
+            while (chunk > 4096 && !kv_holds(chunk)) chunk /= 2;
+            if (chunk != rv.prefill_chunk) {
+                std::fprintf(stderr,
+                             "lamina: prompt chunk %lld -> %lld tokens so the context's K/V keeps room beside its "
+                             "loan (no --max-context)\n",
+                             (long long) rv.prefill_chunk, (long long) chunk);
+                rv.prefill_chunk = chunk;
+            }
         }
     }
     // --arena-place: the RAM's slow places go to the experts that stay on a GPU: below the slots each GPU's prompt
@@ -1858,7 +1884,9 @@ void FlashEngine::start_ple_ram() {
 // The largest loan the main GPU's prompt path can take: its buffers for the longest chunk with a whole layer
 // streamed (the prefetch area grows with the experts the cache does not hold).  The elastic K/V stays below it.
 
-uint64_t FlashEngine::worst_loan(bool off) {
+uint64_t FlashEngine::worst_loan(bool off) { return worst_loan(off, rv.prefill_chunk); }
+
+uint64_t FlashEngine::worst_loan(bool off, int64_t chunk) {
     const auto& lay = xlay;
     uint64_t stride = 0;
     for (int64_t l = 0; l < lay.n_layers; ++l)
@@ -1867,8 +1895,7 @@ uint64_t FlashEngine::worst_loan(bool off) {
     // (with pinned experts and the second GPU's share of the prompt path, no layer streams here: the loan is its
     // buffers alone, Prefill::bytes_for)
     const uint64_t worst_pre = !pin1.empty() && off ? 0 : stride * (uint64_t) g.n_expert;
-    return lamina::prefill::Prefill::bytes_needed(g, xlay, ss, rv.prefill_chunk, off, prompt_helpers) + worst_pre +
-           worst_pre / 10;
+    return lamina::prefill::Prefill::bytes_needed(g, xlay, ss, chunk, off, prompt_helpers) + worst_pre + worst_pre / 10;
 }
 
 // per (layer, expert): whether it stays on a GPU, from the residency as it is now
