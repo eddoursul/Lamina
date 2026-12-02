@@ -189,8 +189,8 @@ but the embedding, the router and the routed experts; activated LoRA (aLoRA) ada
 With an image projector beside the model (or a config's `vision` section), OpenAI `image_url` parts and Anthropic
 `image` blocks (base64 data, http(s) URLs or file paths) go through the server's image encoder and reach the model as
 up to 1,024 tokens each in the presets (a 640x480 photo is ~300; Inkling 2 Mini's are not resized: a token a 40 x 40
-px patch, up to 4,096). JPEG, PNG, BMP and GIF are read as they are, WebP, TIFF, AVIF and others converted to PNG
-first. A picture is encoded once, also when a chat app sends it again every turn. On Windows a file path can be a
+px patch, up to 4,096). JPEG, PNG, BMP and GIF are read as they are; under Windows WebP, TIFF, AVIF and
+others are converted to PNG first (Windows' decoders), elsewhere refused. A picture is encoded once, also when a chat app sends it again every turn. On Windows a file path can be a
 network share's (`\\host\share\x.png` or `file://host/share/x.png`), read with the account the server runs under;
 elsewhere, mount the share and name the file by its path there.
 
