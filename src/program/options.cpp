@@ -125,7 +125,8 @@ const std::vector<OptionHelp>& engine_options() {
          "Hy4-flash: 4,096; Inkling 2: 1,024 (both 0: every prompt through the decode's forwards)"},
         {"--feed-max", "N", S,
          "Flash-Next, --serve: a new prompt part of up to N tokens runs through verify windows instead of the batched "
-         "prompt path, whose call has a fixed cost (default 46)"},
+         "prompt path, whose call has a fixed cost (default auto: 46 with GPU tiers, on one GPU by its link's rate: "
+         "~26 at PCIe 5.0 x16, ~520 at 4.0 x4)"},
         {"--prompt-shift", "F", S,
          "Flash-Next with a tier: in prompt chunks of 8K tokens or more the first tier also computes the likeliest "
          "share F (0-1) of each layer's experts the main GPU holds (default 0)"},
