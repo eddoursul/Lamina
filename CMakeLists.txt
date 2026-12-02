@@ -842,7 +842,8 @@ if(LAMINA_NATIVE_EXPERTS)
       target_include_directories(lamina_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
       # vendored headers: their warnings are not the build's (stb_image's code compiles in these files)
       target_include_directories(lamina_vision SYSTEM PRIVATE ${_lamina_llama_root}/vendor)
-      target_link_libraries(lamina_vision PUBLIC lamina_mmq lamina_kernels ggml CUDA::cudart_static lamina_warnings)
+      target_link_libraries(lamina_vision PUBLIC lamina_mmq lamina_kernels lamina_kernels_cpu ggml CUDA::cudart_static
+                                                 lamina_warnings)
       # the encoder as a program over picture files (READY, ENC <picture> <rows file>), for comparing its rows
       add_executable(vision_rows tools/vision/vision_rows.cpp)
       target_link_libraries(vision_rows PRIVATE lamina_vision)

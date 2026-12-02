@@ -436,15 +436,12 @@ ModelConfig config_from_model(const ModelOptions& o, const std::vector<GpuInfo>&
             if (mmproj.empty()) continue;
             json v = json::object();
             // the preset's encoder ("gpu", "lend": on the engine's main GPU, its VRAM borrowed from the engine for
-            // each new picture) on this PC's cards (no "cuda_device"), its CPU threads this PC's for the pictures
-            // that find no VRAM there
+            // each new picture) on this PC's cards (no "cuda_device"), its CPU threads the encoder's default for
+            // the pictures that find no VRAM there (a physical core each, at most 16)
             for (auto vt = it->begin(); vt != it->end(); ++vt) {
                 const std::string& vk = vt.key();
-                if (vk == "exe" || vk == "cuda_device") continue;
-                v[vk] = vk == "mmproj"    ? json(mmproj)
-                        : vk == "model"   ? json(m.path)
-                        : vk == "threads" ? json((int) std::max(1u, std::thread::hardware_concurrency()))
-                                          : *vt;
+                if (vk == "exe" || vk == "cuda_device" || vk == "threads") continue;
+                v[vk] = vk == "mmproj" ? json(mmproj) : vk == "model" ? json(m.path) : *vt;
             }
             for (const char* need : {"mmproj", "model"})
                 if (!v.contains(need)) v[need] = std::string(need) == "mmproj" ? mmproj : m.path;

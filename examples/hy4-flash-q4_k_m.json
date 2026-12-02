@@ -22,8 +22,7 @@
   "vision": {
     "mmproj": "../Lamina-data/models/hy4-flash-Q4_K_M/mmproj-Hy4-flash-bf16.gguf",
     "gpu": true,
-    "lend": true,
-    "threads": 16
+    "lend": true
   },
   "expert_profile_save": "./hy4-flash-q4_k_m-learned.bin",
   "expert_profile_save_every": 1

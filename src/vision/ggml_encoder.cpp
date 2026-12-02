@@ -7,6 +7,7 @@
 // come out the same.
 #include "backends.hpp"
 
+#include "lamina/kernels/cpu/pool.hpp"
 #include "lamina/vision/projector.hpp"
 
 #include "ggml-alloc.h"
@@ -522,9 +523,10 @@ public:
     /// throws std::runtime_error
     void open(const EncoderParams& p) {
         flash_ = p.flash_attention != FlashAttention::off;
-        // without a number of threads: one a core, at most 16 (a 256-thread server does not need 128 of them)
+        // without a number of threads: one a physical core the process may run on, at most 16 (a 256-thread server
+        // does not need 128 of them; a CPU without SMT has one thread a core, not half)
         threads_ =
-            p.threads > 0 ? p.threads : (int) std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2));
+            p.threads > 0 ? p.threads : (int) std::clamp<size_t>(lamina::kernels::cpu::physical_cores().size(), 1, 16);
 
         backend_ = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
         if (backend_ == nullptr) throw std::runtime_error("ggml's CPU backend did not start");

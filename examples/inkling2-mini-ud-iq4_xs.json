@@ -19,7 +19,6 @@
   "vision": {
     "mmproj": "../Lamina-data/models/Inkling-2-Mini-UD-IQ4_XS/mmproj-F32.gguf",
     "gpu": true,
-    "lend": true,
-    "threads": 16
+    "lend": true
   }
 }

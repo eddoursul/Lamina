@@ -24,7 +24,6 @@
     "mmproj": "../Lamina-data/models/mmproj/mmproj-Qwen3.8-Flash-Next-Q8_0.gguf",
     "gpu": true,
     "lend": true,
-    "threads": 16,
     "max_tokens": 1024
   },
   "expert_profile_save": "./ud-q4_k_xl-learned.bin",
