@@ -84,7 +84,33 @@ bool KvGrow::init(const Home& home, int64_t bound, int64_t pins, int64_t max_con
             (long long) cells, (long long) max_context, (double) lamina::core::qsa_kv_elastic_mapped_bytes() / kGiB,
             (double) lamina::core::qsa_kv_elastic_full_bytes() / kGiB, (long long) xcache.slots(), (long long) bound);
     } else if (lamina::core::qsa_kv_elastic()) {
-        // nothing can grow it later: the whole context now, in new VRAM
+        // nothing can grow it later: the whole context now, in new VRAM; without a --max-context the longest the VRAM
+        // free past the reserve holds, in whole steps
+        if (fit_auto) {
+            const uint64_t G = lamina::core::vmm_granularity();
+            size_t free_b = 0, total_b = 0;
+            lamina::core::device_mem_info(&free_b, &total_b);
+            const int64_t room =
+                std::max<int64_t>((int64_t) free_b - ((int64_t) vram_reserve_mib << 20), 0) / (int64_t) G;
+            auto need = [](int64_t c) { return lamina::core::qsa_kv_elastic_need(c + 64); };
+            if (need(max_context) > room) {
+                int64_t fit = 0;
+                for (int64_t c = step; c < max_context && need(c) <= room; c += step) fit = c;
+                if (fit == 0) {
+                    std::fprintf(stderr,
+                                 "lamina serve: elastic K/V: the cache cannot give slots up beside the prompt path's "
+                                 "loan and %.2f GiB is free past --vram-reserve-mib, short of %lld cells' K/V; a "
+                                 "smaller expert cache leaves the context VRAM\n",
+                                 (double) room * (double) G / kGiB, (long long) step);
+                    return false;
+                }
+                std::fprintf(stderr,
+                             "lamina serve: the context is %lld cells, what the VRAM free past --vram-reserve-mib "
+                             "holds (the cache cannot give slots up here); --max-context sets one\n",
+                             (long long) fit);
+                max_context_ = max_context = fit;
+            }
+        }
         if (!lamina::core::qsa_kv_elastic_grow(max_context + 64, [] { return (lamina::core::VmmChunk) 0; })) {
             std::fprintf(stderr, "lamina serve: elastic K/V: the cache cannot give slots up here and the whole K/V "
                                  "does not fit; start without --kv-grow\n");
