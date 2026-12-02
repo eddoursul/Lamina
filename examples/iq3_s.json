@@ -8,7 +8,7 @@
     "drafter": "../Lamina-data/mtp/Lamina-Qwen3.8-Flash-Next-MTP.gguf",
     "kv": "k8v4"
   },
-  "cwd": ".",
+  "cwd": "..",
   "model_name": "qwen3.8-flash-next-iq3_s",
   "port": 8081,
   "sampling": {

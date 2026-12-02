@@ -716,10 +716,13 @@ int bench_attached(const CommandLine& cl, const bench::Options& o) {
     return bench::run({url, keys.empty() ? "" : keys[0]}, json(nullptr), o, "", 0, [] { return g_stops.load() > 0; });
 }
 
-/// the config file's settings (none: an empty object), its path made absolute first (before the change to its cwd);
-/// the keys lamina does not read, said. Exit: a file it cannot read, one that asks for replicas
+/// the config file's settings (none: an empty object), its path made absolute first (before the change to its cwd),
+/// its folder where its relative paths start (set_config_origin); the keys lamina does not read, said. Exit: a file it
+/// cannot read, one that asks for replicas
 json read_file_config(CommandLine& cl) {
     if (!cl.config.empty()) cl.config = u8_str(std::filesystem::absolute(u8_path(cl.config)));
+    std::error_code ec;
+    set_config_origin(cl.config.empty() ? std::filesystem::current_path(ec) : u8_path(cl.config).parent_path());
     json file_cfg = json::object();
     try {
         if (!cl.config.empty()) file_cfg = read_config(cl.config);
@@ -779,6 +782,7 @@ std::optional<int> read_url_models(const std::string& url, CommandLine& cl, json
 struct ServerOptions {
     std::string cfg_cwd;
     std::filesystem::path cfg_dir;
+    bool cfg_chdir = false;   // the engine runs in cfg_dir: a config file's run, or a "cwd"
     std::string ready_path;
     std::optional<double> shutdown_timeout;
     json max_queue, queue_timeout;
@@ -790,9 +794,11 @@ struct ServerOptions {
 
 ServerOptions server_options(json& cfg, const CommandLine& cl) {
     ServerOptions so;
-    // the config's relative paths are its cwd's (itself the start directory's), some read before the change to it
+    // the config's relative paths start from its folder, or from its cwd (a relative one from its folder), some read
+    // before the change to it
     so.cfg_cwd = jstr(cfg, "cwd");
-    so.cfg_dir = std::filesystem::absolute(u8_path(so.cfg_cwd.empty() ? "." : so.cfg_cwd));
+    so.cfg_dir = config_base(cfg);
+    so.cfg_chdir = !so.cfg_cwd.empty() || !cl.config.empty();
     if (const std::string log = jstr(cfg, "log"); !log.empty() && !u8_path(log).is_absolute())
         cfg["log"] = u8_str(so.cfg_dir / u8_path(log));   // the engine's stderr goes to it
                                                           // before the change, the rest after
@@ -945,10 +951,9 @@ Started start_engine(json& cfg, const json& file_cfg, const ServerOptions& so, c
         if (!vision_built()) throw ConfigError(std::string("\"vision\": ") + vision_not_built());
         say(lazy ? "vision encoder unloaded; it starts with the model ..." : "loading the vision encoder ...");
         // in this process, before the engine: what it takes of a GPU is taken when the engine sizes its caches
-        json vcfg = cfg["vision"];   // a relative path is the config's cwd's, as for the engine
+        json vcfg = cfg["vision"];   // a relative path from where the config's start, as for the engine
         for (const char* key : {"mmproj", "ffmpeg"})
-            if (const std::string f = jstr(vcfg, key); !f.empty() && !u8_path(f).is_absolute())
-                vcfg[key] = u8_str(so.cfg_dir / u8_path(f));
+            if (const std::string f = jstr(vcfg, key); !f.empty()) vcfg[key] = config_path(cfg, f);
         // "lend": where the engine can lend VRAM on the encoder's card; else the encoder keeps its own (the
         // CPU's borrows none: said where its card was settled)
         if (truthy(jget(vcfg, "lend")) && !truthy(jget(vcfg, "gpu"))) vcfg["lend"] = false;
@@ -966,10 +971,12 @@ Started start_engine(json& cfg, const json& file_cfg, const ServerOptions& so, c
     const double silence = engine_silence_s(cfg);   // #481: checked by server_options
     st.effort_end = effort_end_args(cfg, tok);      // #458
     if (st.effort_end) args.insert(args.end(), st.effort_end->begin(), st.effort_end->end());
-    if (!so.cfg_cwd.empty()) {
+    if (so.cfg_chdir) {
         std::error_code ec;
-        std::filesystem::current_path(so.cfg_dir, ec);   // the engine's relative paths are the config's cwd's
-        if (ec) throw ConfigError("\"cwd\": " + so.cfg_cwd + " is not a directory");
+        std::filesystem::current_path(so.cfg_dir, ec);   // the engine's relative paths start where the config's do
+        if (ec)
+            throw ConfigError(so.cfg_cwd.empty() ? "its folder " + u8_str(so.cfg_dir) + " cannot be entered"
+                                                 : "\"cwd\": " + u8_str(so.cfg_dir) + " is not a directory");
     }
     auto le = std::make_shared<LaminaEngine>(args, log, lazy);
     le->silence_s = silence;
@@ -1014,8 +1021,7 @@ void configure_service(Service& svc, const json& cfg, const ServerOptions& so, c
     if (truthy(jget(cfg, "images"))) {   // image generation (docs/USING.md, Image generation)
         json icfg = cfg["images"];
         for (const char* k : {"exe", "diffusion_model", "vae", "llm", "out_dir"})
-            if (jget(icfg, k).is_string() && !u8_path(icfg[k].get<std::string>()).is_absolute())
-                icfg[k] = u8_str(so.cfg_dir / u8_path(icfg[k].get<std::string>()));
+            if (jget(icfg, k).is_string()) icfg[k] = config_path(cfg, icfg[k].get<std::string>());
         svc.images = std::make_shared<images::ImageGen>(icfg, jstr(cfg, "log"));
         const std::vector<std::string> gone = svc.images->missing();
         if (!gone.empty())
@@ -1343,11 +1349,8 @@ int run(int argc, char** argv) {
     if ((from_preset || cl.check) && gpus.empty()) gpus = nvidia_gpus();
     RunConfig rc;
     try {
-        // a relative path of the file's starts from its cwd (the command line's are absolute already)
-        auto files = [&](const std::string& p) {
-            const std::string cwd = jstr(file_cfg, "cwd");
-            return cwd.empty() || p.empty() || u8_path(p).is_absolute() ? p : u8_str(u8_path(cwd) / u8_path(p));
-        };
+        // a relative path of the file's starts from its folder or its cwd (the command line's are absolute already)
+        auto files = [&](const std::string& p) { return config_path(file_cfg, p); };
         RunSources s;
         s.from_preset = from_preset;
         s.model = from_preset ? files(model) : model;
@@ -1385,6 +1388,11 @@ int run(int argc, char** argv) {
         settle_vision_gpu(cfg, gpus, arch, lend_no, !cl.check);   // (check: its pictures line names the card)
     }
     if (!cl.write_config.empty()) return write_config_file(cl.write_config, cfg, rc);
+    // the vision section's files from where the config's paths start, for the check and the start (a config written
+    // above keeps them as given)
+    if (cfg.contains("vision") && cfg["vision"].is_object())
+        for (const char* key : {"mmproj", "model", "ffmpeg"})
+            if (const std::string f = jstr(cfg["vision"], key); !f.empty()) cfg["vision"][key] = config_path(cfg, f);
     if (cl.check)
         return check_report(cl.config.empty() && model.empty() ? nullptr : &cfg, gpus, "",
                             remote ? "Once downloaded, it can start." : "It can start.")
@@ -1416,7 +1424,7 @@ int run(int argc, char** argv) {
     }
     const ServerOptions so = server_options(cfg, cl);
     // the model's file: its tokenizer and chat template (and, for the engine, its weights)
-    const std::string gguf = mock ? jstr(cfg, "tokenizer") : model_file(cfg);
+    const std::string gguf = mock ? config_path(cfg, jstr(cfg, "tokenizer")) : model_file(cfg);
     if (gguf.empty()) usage_error("the config's args name no model file (--native <gguf>)");
     std::unique_ptr<Tokenizer> tok;
     try {
@@ -1432,7 +1440,8 @@ int run(int argc, char** argv) {
     }
     std::shared_ptr<McpHub> hub;
     try {
-        hub = hub_from_config(cfg, jstr(cfg, "mcp_config"));   // before the minutes of loading: a bad entry stops here
+        // before the minutes of loading: a bad entry stops here
+        hub = hub_from_config(cfg, config_path(cfg, jstr(cfg, "mcp_config")));
     } catch (const std::invalid_argument& e) {
         log_err(e.what());
         return 1;
@@ -1456,8 +1465,7 @@ int run(int argc, char** argv) {
         return 1;
     }
     if (const std::string file = jstr(cfg, "chat_template_file"); !file.empty()) {   // in place of the GGUF's
-        std::filesystem::path path = u8_path(file);
-        if (!path.is_absolute()) path = so.cfg_dir / path;
+        const std::filesystem::path path = u8_path(config_path(cfg, file));
         std::ifstream f(path, std::ios::binary);
         if (!f) {
             log_err("config \"chat_template_file\": cannot read " + u8_str(path));

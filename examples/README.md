@@ -29,8 +29,9 @@ which takes the model file, the GPU, the draft layer, the projector and the file
   through the repository's `mmproj-F32.gguf` (a picture is up to 4,096 tokens, a token a 40 x 40 px patch).
 
 `lamina write-config FILE -m MODEL.gguf` writes one with the PC's own files and GPUs. `run-<model>.bat.example`
-is a launcher for each: copied to `run-<model>.bat`, it starts the example from the clone's folder, the model's files
-where its paths say (`../Lamina-data`). Each names its model (`"model"`), its GPUs (`"gpu"`: the main one, then
+is a launcher for each: copied to `run-<model>.bat`, it starts the example, the model's files where its paths say
+(`../Lamina-data`, beside the clone: the examples' `"cwd"` is the clone's folder, `".."` from `examples/`, where their
+relative paths start). Each names its model (`"model"`), its GPUs (`"gpu"`: the main one, then
 `auto`) and in `"args"` the engine's options that differ from its defaults. Their `"vision"` section has the image
 encoder on the engine's main GPU, in VRAM it borrows from the engine for each new picture (`"gpu": true, "lend":
 true`, no card named: [SETUP.md](../docs/SETUP.md#a-model-file)); the development PC's configs keep it on a card with

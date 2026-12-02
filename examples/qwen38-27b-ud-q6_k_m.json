@@ -11,7 +11,7 @@
     "spec-min-p": 0.3,
     "draft-vocab": 65536
   },
-  "cwd": ".",
+  "cwd": "..",
   "model_name": "qwen3.8-27b-ud-q6_k_m",
   "port": 8084,
   "sampling": {

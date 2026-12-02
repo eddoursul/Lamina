@@ -10,7 +10,7 @@
     "drafts-per-step": 4,
     "spec-min-p": 0.3
   },
-  "cwd": ".",
+  "cwd": "..",
   "model_name": "hy4-flash-q4_k_m",
   "port": 8086,
   "sampling": {

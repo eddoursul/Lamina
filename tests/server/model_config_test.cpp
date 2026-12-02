@@ -130,6 +130,24 @@ std::string report_lines(const json& cfg, const std::vector<lamina::GpuInfo>& gp
 }   // namespace
 
 int main() {
+    {   // a config's relative paths: from the config file's folder, or from its cwd (a relative one from that folder)
+        const fs::path origin = fs::temp_directory_path() / "lamina-config-origin";
+        lamina::set_config_origin(origin);
+        auto at = [](const fs::path& p) { return lamina::u8_str(p.lexically_normal()); };
+        const lamina::json none = lamina::json::object();
+        CHECK(lamina::config_path(none, "models/m.gguf") == at(origin / "models/m.gguf"));
+        CHECK(lamina::config_path(none, "../data/t.jinja") == at(origin.parent_path() / "data/t.jinja"));
+        CHECK(lamina::config_path({{"cwd", "../src"}}, "data/t.jinja") ==
+              at(origin.parent_path() / "src/data/t.jinja"));
+        CHECK(lamina::config_path({{"cwd", "."}}, "x.bin") == at(origin / "x.bin"));
+        const fs::path elsewhere = fs::temp_directory_path() / "lamina-config-elsewhere";
+        CHECK(lamina::config_path({{"cwd", lamina::u8_str(elsewhere)}}, "x.bin") == at(elsewhere / "x.bin"));
+        const std::string absolute = lamina::u8_str(elsewhere / "y.bin");
+        CHECK(lamina::config_path({{"cwd", "../src"}}, absolute) == absolute);   // an absolute path as it is
+        CHECK(lamina::config_path(none, "").empty());
+        CHECK(lamina::config_base({{"cwd", "../src"}}) == (origin.parent_path() / "src").lexically_normal());
+        lamina::set_config_origin({});   // (the presets below: the folder the test runs in)
+    }
     // the presets: by architecture, and for Flash-Next by quantizer
     CHECK(lamina::preset_name("qwen4exp", "ISTA DASLab") == "iq3_s");
     CHECK(lamina::preset_name("qwen4exp", "Unsloth") == "ud-q4_k_xl");

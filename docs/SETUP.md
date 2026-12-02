@@ -258,7 +258,7 @@ from a preset ([above](#a-model-file)). Its keys:
 | `model` | the model's GGUF (its first shard) |
 | `gpu` | the GPUs as cards in their roles, each with its settings ([below](#the-gpus)) |
 | `args` | the engine's options that differ from its defaults, an object (`"kv": "k8v4"`) or a list of words ([PARAMETERS.md](PARAMETERS.md#the-engines-options)) |
-| `cwd` | the folder the engine runs in, where the config's relative paths start (the folder the server starts in when it has none); `lib_dirs`, an earlier version's, is taken and not read |
+| `cwd` | the folder the engine runs in, where the config's relative paths start; a relative one starts from the config file's folder, and without it the config's relative paths start from that folder, wherever the server was started; `lib_dirs`, an earlier version's, is taken and not read |
 | `model_name` | the name the API lists |
 | `port`, `log` | the server's port; the engine's log file |
 | `sampling` | the defaults for requests that send no sampling fields ([USING.md](USING.md#sampling)) |

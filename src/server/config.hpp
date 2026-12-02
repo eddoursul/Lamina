@@ -6,6 +6,7 @@
 #include "process.hpp"
 #include "tokenizer.hpp"
 
+#include <filesystem>
 #include <initializer_list>
 #include <optional>
 #include <string>
@@ -20,6 +21,14 @@ struct ConfigError : std::runtime_error {
 
 /// the file's JSON (a BOM allowed: Notepad writes one); a mistake is said with its place in the file
 json read_config(const std::string& path);
+/// Where a config's relative paths start from: the run's config file's folder (absolute), set by main before anything
+/// reads a path - without a config file (-m alone) the folder the server was started in
+void set_config_origin(const std::filesystem::path& folder);
+/// The folder a config's relative paths start from, absolute: its "cwd" (a relative one from the config file's
+/// folder), else the config file's folder (set_config_origin)
+std::filesystem::path config_base(const json& cfg);
+/// `p` from the config: as it is when absolute (or empty, or the builtin expert profile), else from config_base
+std::string config_path(const json& cfg, const std::string& p);
 /// #2267: an option written as one element of "args" ("--ple-io mmap", "--ple-io=mmap") is split into two (said once)
 void split_joined_args(json& cfg);
 /// #1641: "--reasoning-effort X" in the args is the config's reasoning_effort, not an engine option (said once)
@@ -152,7 +161,7 @@ using EngineOption = std::vector<std::string>;
 /// them), at the end in their order.  The engine takes an option's last value, so the command line's wins either way;
 /// the args stay without the old ones for a config that is written.
 void apply_engine_options(json& cfg, const std::vector<EngineOption>& opts);
-/// the model file of the engine's arguments (--native), relative ones the config's cwd's
+/// the model file of the engine's arguments (--native), relative ones from config_base
 std::string model_file(const json& cfg);
 /// the engine's environment, set in this process before the engine starts: "gpu" (CUDA_DEVICE_ORDER and
 /// CUDA_VISIBLE_DEVICES), the config's "env", the offline policy

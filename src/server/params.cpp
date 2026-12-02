@@ -117,7 +117,9 @@ const std::vector<Param> kParams = {
     {"--effort-position", "", "effort_position", K::Str, "start|end",
      "where a request's non-default reasoning effort goes: end keeps the cached conversation when it changes"},
     {"--log", "--log-file", "log", K::Path, "FILE", "the engine's log (with -m: beside the program)"},
-    {"--cwd", "", "cwd", K::Path, "DIR", "the folder the engine runs in, which the config's relative paths start from"},
+    {"--cwd", "", "cwd", K::Path, "DIR",
+     "the folder the engine runs in, where the config's relative paths start (a relative one from the config file's "
+     "folder; default: that folder)"},
     {"--env", "", "env", K::Pairs, "NAME=VALUE", "a variable of the engine's environment (again for more)"},
     {"--lib-dirs", "", "lib_dirs", K::List, "D1,D2",
      "taken and not read: the engine runs in this process, which "

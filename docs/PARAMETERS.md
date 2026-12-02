@@ -15,7 +15,8 @@ Every command and option of `lamina`: the commands, the server's options, then t
   `lamina write-config` writes the whole config.
 - **Values**: a switch takes `--no-<name>` for off. A list takes commas (`--aliases a,b`) or JSON. Sizes are binary
   (`8G`, `700M`), times have their unit (`55us`, `1.5ms`, `1s`). A path on the command line starts from the folder the
-  server was started in, one in a config from its `cwd`.
+  server was started in; one in a config from the config file's folder, or from its `cwd` (a relative `cwd` itself
+  from that folder), wherever the server was started.
 - **Models**: Flash-Next is Qwen3.8-Flash-Next, Qwen3.6 is Qwen3.6-35B-A3B, Inkling 2 is Inkling 2 Mini. Each model
   family runs on an engine path of its own, which takes its own options: an option its path does not take stops the
   start, the server saying which.
@@ -88,7 +89,7 @@ writes.
 | `--engine-silence-s S` | `engine_silence_s` | 300 | A request ends when the engine says nothing for S seconds, and the engine starts again (0: no limit). |
 | `--effort-position start\|end` | `effort_position` | `start` | `end`: a request's non-default reasoning effort goes into a short turn before the answer instead of the top of the prompt, so that a request that only changes the effort reuses the cached conversation. |
 | `--log FILE` (`--log-file`) | `log` | `<model>.log` beside the config file, or beside the program with `-m` alone | The engine's log. |
-| `--cwd DIR` | `cwd` | the folder the server starts in | The engine's folder, where the config's relative paths start. |
+| `--cwd DIR` | `cwd` | the config file's folder (without a config file: the folder the server starts in) | The engine's folder, where the config's relative paths start; a relative one starts from the config file's folder. |
 | `--env NAME=VALUE` | `env` | | A variable of the engine's environment (again for more). |
 | `--lib-dirs D1,D2` | `lib_dirs` | | Taken and not read: the engine runs in the server's process, which loads the CUDA libraries as it starts (earlier versions started the engine as a program of its own, these folders first on its library path). |
 

@@ -5,7 +5,7 @@
     "auto"
   ],
   "args": {},
-  "cwd": ".",
+  "cwd": "..",
   "model_name": "inkling-2-mini-ud-iq4_xs",
   "port": 8087,
   "sampling": {

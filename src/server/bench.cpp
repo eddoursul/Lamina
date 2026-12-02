@@ -1486,9 +1486,7 @@ json without_profile_save(const json& cfg, const std::string& scratch) {
     json out = cfg;
     auto copy_from = [&](const std::string& src) {
         if (src.empty()) return;
-        fs::path from = u8_path(src);
-        if (!from.is_absolute() && !jstr(cfg, "cwd").empty())
-            from = u8_path(jstr(cfg, "cwd")) / from;   // the engine's cwd
+        const fs::path from = u8_path(config_path(cfg, src));   // where the engine finds it
         std::error_code ec;
         if (fs::is_regular_file(from, ec))
             fs::copy_file(from, u8_path(scratch), fs::copy_options::overwrite_existing, ec);

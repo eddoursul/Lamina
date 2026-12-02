@@ -66,14 +66,29 @@ std::optional<std::pair<uint32_t, uint32_t>> profile_shape(const std::string& pa
     return std::make_pair(nl, ne);
 }
 
-std::string here_path(const json& cfg, const std::string& p) {
-    const std::filesystem::path x = u8_path(p);
-    if (x.is_absolute() || p == core::kBuiltinExpertProfile) return p;
-    const std::string cwd = jstr(cfg, "cwd", ".");
-    return u8_str(u8_path(cwd.empty() ? "." : cwd) / x);
+std::string here_path(const json& cfg, const std::string& p) { return config_path(cfg, p); }
+
+std::filesystem::path& config_origin() {
+    static std::filesystem::path origin;
+    return origin;
 }
 
 }   // namespace
+
+void set_config_origin(const std::filesystem::path& folder) { config_origin() = folder; }
+
+std::filesystem::path config_base(const json& cfg) {
+    std::error_code ec;
+    const std::filesystem::path origin = config_origin().empty() ? std::filesystem::current_path(ec) : config_origin();
+    const std::string cwd = jstr(cfg, "cwd");
+    // (an absolute "cwd" stands alone: the operator / of an absolute path is that path)
+    return std::filesystem::absolute(cwd.empty() ? origin : origin / u8_path(cwd), ec).lexically_normal();
+}
+
+std::string config_path(const json& cfg, const std::string& p) {
+    if (p.empty() || p == core::kBuiltinExpertProfile || u8_path(p).is_absolute()) return p;
+    return u8_str((config_base(cfg) / u8_path(p)).lexically_normal());
+}
 
 json read_config(const std::string& path) {
     std::ifstream f(u8_path(path), std::ios::binary);

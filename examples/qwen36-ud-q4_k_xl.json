@@ -8,7 +8,7 @@
     "max-context": 65536,
     "drafts-per-step": 2
   },
-  "cwd": ".",
+  "cwd": "..",
   "model_name": "qwen3.6-35b-a3b-ud-q4_k_xl",
   "port": 8083,
   "sampling": {

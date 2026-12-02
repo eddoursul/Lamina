@@ -9,7 +9,7 @@
     "kv": "int8",
     "head-split": 0
   },
-  "cwd": ".",
+  "cwd": "..",
   "model_name": "qwen3.8-flash-next-ud-q4_k_xl",
   "port": 8082,
   "sampling": {
