@@ -384,8 +384,8 @@ development PC, over the RTX 3090 and the RTX 5070 Ti (~4.7 GiB on the second), 
 reads prompts 1.9-3.3x as fast as on the 3090 alone ([COMPARISON.md](COMPARISON.md#qwen36-35b-a3b)). Where no split
 holds every expert, or on one GPU, the main GPU keeps the experts that fit in its VRAM and the CPU computes the rest:
 on a 24 GB GPU 212 of 256 a layer at the example's 65,536 cells, every one at 8,192 (`--context` sets another).
-Qwen3.8-27B needs a split where one GPU does not hold it: its full 262,144 cells with K and V in q8_0 take ~36 GB of
-VRAM (on the development PC the 5070 Ti first with 25 layers, then the 3090 with 39 and the head:
+Qwen3.8-27B's example takes the longest context its GPUs hold (`--max-context auto`), split over the fewest that
+hold the most: its full 262,144 cells with K and V in q8_0 take ~36 GB of VRAM (on the development PC the 5070 Ti first with 25 layers, then the 3090 with 39 and the head:
 [COMPARISON.md](COMPARISON.md#qwen38-27b)).
 
 The prompt cache is Flash-Next's, with its options ([PARAMETERS.md](PARAMETERS.md#the-prompt-cache)): checkpoints of the recurrent

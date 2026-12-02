@@ -5,7 +5,7 @@
     "auto"
   ],
   "args": {
-    "max-context": 262144,
+    "max-context": "auto",
     "prefill": 1536,
     "kv": "q8_0",
     "drafts-per-step": 7,

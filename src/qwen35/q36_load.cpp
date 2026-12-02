@@ -84,18 +84,26 @@ uint64_t buffer_bytes_per_row(const Model& m) {
 /// share): a layer's tensors, the attention layers'
 /// K / V at `ctx` cells; the first stage's the embedding, the last's the head and the MTP block) but a layer for each
 /// later stage, and the last the rest. A model with experts that no split holds runs on the first GPU alone (hybrid).
+/// `ctx_auto` (--max-context auto): `ctx` becomes the file's trained context where the GPUs hold it, else the longest
+/// they do in steps of kCtxStep, one GPU's too (the hybrid mode: at most kCtxDefault; --layer-split: the trained one).
 /// `lora`: the adapters' bytes per block (the MTP block at n_layers), the head's at n_layers + 1.
 bool plan_stages(Model& m, const lamina::GgufModel& gm, const std::vector<int>& devs, const std::vector<int>& split,
-                 int ctx, int chunk, const std::vector<uint64_t>& lora, std::string& err) {
+                 int& ctx, bool ctx_auto, int chunk, const std::vector<uint64_t>& lora, std::string& err) {
     const auto& g = m.g;
     const size_t nl = (size_t) g.n_layers;
     m.stage_dev = devs;
     m.stage_end.clear();
-    if (devs.size() == 1) {
+    int trained = kCtxDefault;
+    if (ctx_auto) {
+        const lamina::MetaValue* v = gm.meta().get(lamina::architecture(gm.meta()) + ".context_length");
+        if (v != nullptr && v->is_num() && v->num() >= kCtxStep) trained = (int) std::min(v->num(), 1073741824.0);
+        ctx = trained;
+    }
+    if (devs.size() == 1 && !ctx_auto) {
         m.stage_end.push_back(nl);
         return true;
     }
-    if (!split.empty()) {
+    if (devs.size() > 1 && !split.empty()) {
         if (split.size() != devs.size()) {
             err = "--layer-split takes a layer count for every GPU (" + std::to_string(devs.size()) + ")";
             return false;
@@ -116,7 +124,9 @@ bool plan_stages(Model& m, const lamina::GgufModel& gm, const std::vector<int>& 
         }
         return true;
     }
-    std::vector<uint64_t> cost(nl + 1, 0);   // per layer (the MTP block at nl); the rest: the embedding, the head
+    // per layer without its K / V (the MTP block at nl), and the K / V a cell of the attention layers and the MTP
+    // block; the rest: the embedding, the head
+    std::vector<uint64_t> cost(nl + 1, 0), kv(nl + 1, 0);
     uint64_t embd = 0, tail = 0;
     for (size_t si = 0; si < gm.size(); ++si)
         for (const lamina::TensorInfo& t : gm.shard(si).tensors()) {
@@ -130,9 +140,9 @@ bool plan_stages(Model& m, const lamina::GgufModel& gm, const std::vector<int>& 
                 tail += b;
             }
         }
-    const uint64_t kv = (uint64_t) g.n_head_kv * m.kv_row() * 2 * (uint64_t) ctx;
+    const uint64_t kv_cell = (uint64_t) g.n_head_kv * m.kv_row() * 2;
     for (size_t l = 0; l <= nl; ++l)
-        if (l == nl ? g.n_mtp_layers > 0 : lamina::core::is_qsa_layer(g, (int64_t) l)) cost[l] += kv;
+        if (l == nl ? g.n_mtp_layers > 0 : lamina::core::is_qsa_layer(g, (int64_t) l)) kv[l] = kv_cell;
     for (size_t l = 0; l < lora.size() && l <= nl + 1; ++l) (l <= nl ? cost[l] : tail) += lora[l];
     tail += cost[nl];
     const uint64_t overhead = ((uint64_t) 3 << 29) + (uint64_t) chunk * buffer_bytes_per_row(m);
@@ -159,50 +169,88 @@ bool plan_stages(Model& m, const lamina::GgufModel& gm, const std::vector<int>& 
         for (size_t i = n; i < devs.size(); ++i) lamina::core::gpu_reset_unused(devs[i]);
         CK(cudaSetDevice(devs[0]));
     };
-    for (size_t n = 1; n <= devs.size(); ++n)
-        for (const bool with_loan : {true, false}) {
-            if (with_loan && !any_loan) continue;
-            const std::vector<uint64_t>& room = with_loan ? room_loan : room_plain;
-            std::vector<size_t> ends;
-            size_t l = 0;
-            bool stuck = false;   // a GPU before the last holds no layer: more GPUs do not help
-            for (size_t i = 0; i < n; ++i) {
-                const uint64_t fixed = (i == 0 ? embd : 0) + (i + 1 == n ? tail : 0);
-                const uint64_t r = room[i] > fixed ? room[i] - fixed : 0;
-                const size_t first = l;
-                if (i + 1 == n) {
-                    uint64_t need = 0;
-                    for (; l < nl; ++l) need += cost[l];
-                    if (need > r) {
-                        err = "the GPUs do not hold the model at a context of " + std::to_string(ctx) +
-                              ", the last needing " + std::to_string(need >> 20) + " MiB of its " +
-                              std::to_string(r >> 20) + " MiB of room";
-                        break;
+    // the split at `c` cells: the fewest GPUs that hold the model (with a card's loan where as many still do), each
+    // stage's end; false where none do (said in err)
+    const auto split_at = [&](int64_t c, size_t& n_out, std::vector<size_t>& ends_out) {
+        const auto at = [&](size_t l) { return cost[l] + kv[l] * (uint64_t) c; };
+        const uint64_t last_fixed = tail + kv[nl] * (uint64_t) c;
+        for (size_t n = 1; n <= devs.size(); ++n)
+            for (const bool with_loan : {true, false}) {
+                if (with_loan && !any_loan) continue;
+                const std::vector<uint64_t>& room = with_loan ? room_loan : room_plain;
+                std::vector<size_t> ends;
+                size_t l = 0;
+                bool stuck = false;   // a GPU before the last holds no layer: more GPUs do not help
+                for (size_t i = 0; i < n; ++i) {
+                    const uint64_t fixed = (i == 0 ? embd : 0) + (i + 1 == n ? last_fixed : 0);
+                    const uint64_t r = room[i] > fixed ? room[i] - fixed : 0;
+                    const size_t first = l;
+                    if (i + 1 == n) {
+                        uint64_t need = 0;
+                        for (; l < nl; ++l) need += at(l);
+                        if (need > r) {
+                            err = "the GPUs do not hold the model at a context of " + std::to_string(c) +
+                                  ", the last needing " + std::to_string(need >> 20) + " MiB of its " +
+                                  std::to_string(r >> 20) + " MiB of room";
+                            break;
+                        }
+                    } else {
+                        for (uint64_t used = 0; l + (n - 1 - i) < nl && used + at(l) <= r; ++l) used += at(l);
+                        if (l == first) {
+                            err = "GPU " + std::to_string(devs[i]) + " holds no layer";
+                            stuck = true;
+                            break;
+                        }
                     }
-                } else {
-                    for (uint64_t used = 0; l + (n - 1 - i) < nl && used + cost[l] <= r; ++l) used += cost[l];
-                    if (l == first) {
-                        err = "GPU " + std::to_string(devs[i]) + " holds no layer";
-                        stuck = true;
-                        break;
-                    }
+                    ends.push_back(l);
                 }
-                ends.push_back(l);
+                if (ends.size() == n) {
+                    n_out = n;
+                    ends_out = std::move(ends);
+                    return true;
+                }
+                if (stuck && !with_loan) return false;
             }
-            if (ends.size() == n) {
-                take(n, ends);
-                if (n == 1) std::fprintf(stderr, "lamina: GPU %d holds the model: no layer split\n", devs[0]);
-                return true;
-            }
-            if (stuck && !with_loan) n = devs.size();   // (more GPUs do not help: the outer loop ends)
+        return false;
+    };
+    size_t n = 0;
+    std::vector<size_t> ends;
+    bool found = split_at(ctx, n, ends);
+    if (!found && ctx_auto) {   // the longest context the GPUs hold, in whole steps
+        int best = 0;
+        for (int lo = 1, hi = trained / kCtxStep; lo <= hi;) {
+            const int mid = lo + (hi - lo) / 2;
+            size_t n2 = 0;
+            std::vector<size_t> e2;
+            if (split_at((int64_t) mid * kCtxStep, n2, e2)) {
+                best = mid;
+                lo = mid + 1;
+            } else hi = mid - 1;
         }
+        if (best > 0) {
+            ctx = best * kCtxStep;
+            found = split_at(ctx, n, ends);
+            std::fprintf(stderr,
+                         "lamina: the context is %d cells, what the GPUs hold (the trained %d do not fit); "
+                         "--max-context sets one\n",
+                         ctx, trained);
+        }
+    }
+    if (found) {
+        take(n, ends);
+        if (n == 1) std::fprintf(stderr, "lamina: GPU %d holds the model: no layer split\n", devs[0]);
+        return true;
+    }
     if (m.moe) {   // the split needs every expert in VRAM; one GPU runs the rest of them on the CPU
+        if (ctx_auto) ctx = std::min(trained, kCtxDefault);
         take(1, {nl});
         std::fprintf(stderr, "lamina: no layer split, %s: GPU %d runs alone, the CPU computing the experts it lacks\n",
                      err.c_str(), devs[0]);
+        if (ctx_auto) std::fprintf(stderr, "lamina: the context is %d cells\n", ctx);
         return true;
     }
-    err += "; a shorter --max-context, --layer-split or another GPU";
+    err += ctx_auto ? "; another GPU, or a smaller quant of the model"
+                    : "; a shorter --max-context, --layer-split or another GPU";
     return false;
 }
 
@@ -432,7 +480,7 @@ bool load_loras(Model& m, const std::vector<LoraSpec>& specs, std::string& err) 
 }   // namespace
 
 bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, const std::vector<int>& devs,
-          const std::vector<int>& split, int ctx, int chunk, const std::vector<LoraSpec>& lora_specs) {
+          const std::vector<int>& split, int& ctx, bool ctx_auto, int chunk, const std::vector<LoraSpec>& lora_specs) {
     const auto t0 = Clock::now();
     m.file = std::make_shared<lamina::GgufModel>(lamina::GgufModel::open(path));
     const lamina::GgufModel& gm = *m.file;
@@ -463,7 +511,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     }
     std::vector<uint64_t> lora_cost;
     if (!lora_scan(lora_specs, m.g.n_layers, lora_cost, err)) return false;
-    if (!plan_stages(m, gm, devs, split, ctx, chunk, lora_cost, err)) return false;
+    if (!plan_stages(m, gm, devs, split, ctx, ctx_auto, chunk, lora_cost, err)) return false;
     uint64_t bytes = 0;
     const lamina::core::GgufLoader GL(gm);
     std::map<int, std::vector<lamina::core::Upload>> uploads;   // each GPU's matrices, sent at the load's end

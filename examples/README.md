@@ -10,7 +10,8 @@ which takes the model file, the GPU, the draft layer, the projector and the file
 - `qwen36-ud-q4_k_xl.json`: Qwen3.6-35B-A3B, unsloth's UD-Q4_K_XL, on the engine's qwen35 path: its layers split over
   the fewest GPUs that hold every expert, else on the main GPU with the CPU computing the experts it lacks.
 - `qwen38-27b-ud-q6_k_m.json`: Qwen3.8-27B, unsloth's UD-Q6_K_M, on the same path, its layers split over the fewest
-  GPUs that hold it at the full 262,144 cells, K and V in q8_0 (~36 GB of VRAM: a 24 GB and a 16 GB GPU).
+  GPUs that hold it at the longest context they hold, the full 262,144 cells where they can (K and V in q8_0: ~36
+  GB of VRAM, a 24 GB and a 16 GB GPU; a 24 GB GPU alone does not hold this quant).
 - `hy4-flash-q4_k_m.json`: Hy4-flash, AngelSlim's Q4_K_M (both shards), on the engine's hy4 path: its dense weights
   and 524,288 cells of K and V on the main GPU (~16 GB of VRAM; K and V in q8_0, `"kv": "q8_0"` in `"args"`: 4.4 GiB
   instead of FP16's 7.5, which leaves more of the routed experts to the GPU at long contexts), the routed experts in

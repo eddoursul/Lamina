@@ -1316,7 +1316,9 @@ int serve(Engine& E, const CacheOpts& cache) {
 /// The engine's command line (run_engine's parse: lamina-engine's flag names where they mean the same thing)
 struct Args {
     std::string model, tokens, force, dump_full, emb_file, kv = "fp16";
-    int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0, hybrid_rows = 128;
+    int ctx = kCtxDefault, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0,
+        hybrid_rows = 128;
+    bool ctx_auto = false;   // --max-context auto: the trained context, or the longest the GPUs hold (plan_stages)
     double expert_vram = -1.0;
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = 0;
@@ -1362,8 +1364,11 @@ int parse_args(int argc, char** argv, Args& o) {
         }   // --tokens decodes greedily here anyway
         else if (a == "--serve")
             o.serve_mode = true;
-        else if (a == "--max-context" || a == "--ctx") o.ctx = std::atoi(next().c_str());
-        else if (a == "--chunk" || a == "--prefill") {
+        else if (a == "--max-context" || a == "--ctx") {
+            const std::string v = next();
+            o.ctx_auto = v == "auto";
+            o.ctx = o.ctx_auto ? kCtxDefault : std::atoi(v.c_str());
+        } else if (a == "--chunk" || a == "--prefill") {
             const std::string v = next();
             o.chunk = v == "auto" ? 0 : std::atoi(v.c_str());
         } else if (a == "--tokens") o.tokens = next();
@@ -1461,7 +1466,7 @@ int parse_args(int argc, char** argv, Args& o) {
         } else {   // under --serve too: a flag this path does not have is refused, not skipped
             std::fprintf(stderr, "lamina: unknown argument for Qwen3.6-35B-A3B and Qwen3.8-27B: %s\n", a.c_str());
             std::fprintf(stderr,
-                         "usage: lamina-q36 --model GGUF [--max-context 32768] [--chunk 512] [--no-graph]\n"
+                         "usage: lamina-q36 --model GGUF [--max-context 32768|auto] [--chunk 512] [--no-graph]\n"
                          "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N "
                          "--bench-tg N)\n");
             return 2;
@@ -1524,8 +1529,8 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
     m.kv_q8 = o.kv == "q8_0";
     std::string err;
     try {
-        if (!load(o.model, m, err, o.mtp_d > 0, o.stage_gpus, o.layer_split, o.ctx, o.chunk > 0 ? o.chunk : 2048,
-                  o.lora_specs)) {
+        if (!load(o.model, m, err, o.mtp_d > 0, o.stage_gpus, o.layer_split, o.ctx, o.ctx_auto,
+                  o.chunk > 0 ? o.chunk : 2048, o.lora_specs)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }

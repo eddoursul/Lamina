@@ -34,6 +34,8 @@ namespace K = lamina::kernels;
 // 27B's split: 100 MiB in its first request).
 constexpr size_t kVramReserve = (size_t) 768 << 20;
 constexpr size_t kLoanFree = (size_t) 64 << 20;
+/// The context without a --max-context, and --max-context auto's steps (plan_stages)
+constexpr int kCtxDefault = 32768, kCtxStep = 4096;
 /// What `dev` keeps free for the loan asked of it (0: none asked).
 size_t loan_keep(int dev);
 /// The reserve `dev` keeps: its card's reserve= (--stage-reserve-mib), else kVramReserve and, on a card the desktop or
@@ -153,11 +155,11 @@ struct LoraSpec {
 };
 
 /// The model's file at `path` into `m`: its checks (lamina check's), the layer split over `devs` (`split`: its
-/// layer counts; the plan for a `ctx`-cell context and `chunk`-token prompt chunks), the dense tensors on their
-/// stage's GPU, the routed experts mapped until place_experts; then the adapters (`lora_specs`).  False, with the
-/// reason in `err`.
+/// layer counts; the plan for a `ctx`-cell context and `chunk`-token prompt chunks; `ctx_auto`: `ctx` becomes the
+/// trained context, or the longest the GPUs hold), the dense tensors on their stage's GPU, the routed experts mapped
+/// until place_experts; then the adapters (`lora_specs`).  False, with the reason in `err`.
 bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, const std::vector<int>& devs,
-          const std::vector<int>& split, int ctx, int chunk, const std::vector<LoraSpec>& lora_specs);
+          const std::vector<int>& split, int& ctx, bool ctx_auto, int chunk, const std::vector<LoraSpec>& lora_specs);
 
 /// Expert e of layer L as its native blob [gate | up | down] (L.L.bytes) at dst (host memory).
 void expert_blob(const Layer& L, int64_t e, uint8_t* dst);

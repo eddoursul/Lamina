@@ -93,11 +93,12 @@ const std::vector<OptionHelp>& engine_options() {
          "the GPUs); --cpu-threads on the other paths too"},
 
         {"", "", 0, "The context"},
-        {"--max-context", "N", C | S,
+        {"--max-context", "N|auto", C | S,
          "the context in tokens. Flash-Next: under --serve 262,144, the trained context, or with --kv-grow the "
          "longest the main GPU holds where that one does not fit (set: refused there), else 4096; Qwen3.6 and "
-         "Qwen3.8-27B: 32,768 (--ctx); Hy4-flash: 8,192; Inkling 2: what the free VRAM holds, up to 1,048,576 (set, "
-         "a sequence ends where the VRAM does)"},
+         "Qwen3.8-27B: 32,768 (--ctx), auto the trained context or the longest the GPUs hold (a model with experts no "
+         "split holds: 32,768 on the CPU's mode); Hy4-flash: 8,192; Inkling 2: what the free VRAM holds, up to "
+         "1,048,576 (set, a sequence ends where the VRAM does)"},
         {"--kv", "FORMAT", C | S,
          "the K/V's format. Flash-Next: fp16 (the default), int8 (half fp16's VRAM), k8v4 (8-bit keys, 4-bit values: "
          "23% less than int8) or q4_0 (45% less); the others: fp16 (the default) or q8_0 (about half). A smaller "
