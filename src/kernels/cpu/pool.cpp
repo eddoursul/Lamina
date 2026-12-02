@@ -163,22 +163,35 @@ namespace {
 #if defined(_WIN32)
 // Each logical processor's time in interrupts and DPCs so far (100 ns units), from NtQuerySystemInformation's
 // processor performance information (winternl.h names its DpcTime and InterruptTime Reserved1); the kernel adds to
-// them at each clock tick, so over a second they resolve ~1.6%.
+// them at each clock tick, so over a second they resolve ~1.6%.  Indexed as the cores' processors are, a group's
+// number times 64 plus its processor's: past 64 logical processors (several groups) each group is asked on its own
+// (NtQuerySystemInformationEx with the group), where the plain query answers for the calling thread's group alone.
 std::vector<uint64_t> interrupt_times() {
     struct Info {
         LARGE_INTEGER idle, kernel, user, dpc, interrupt;
         ULONG interrupts;
     };
     using Query = LONG(WINAPI*)(int, void*, ULONG, ULONG*);
-    static const Query query = reinterpret_cast<Query>(
-        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySystemInformation")));
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    std::vector<Info> v(si.dwNumberOfProcessors);
-    ULONG len = 0;
+    using QueryEx = LONG(WINAPI*)(int, void*, ULONG, void*, ULONG, ULONG*);
+    static const HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    static const Query query =
+        reinterpret_cast<Query>(reinterpret_cast<void*>(GetProcAddress(ntdll, "NtQuerySystemInformation")));
+    static const QueryEx query_ex =
+        reinterpret_cast<QueryEx>(reinterpret_cast<void*>(GetProcAddress(ntdll, "NtQuerySystemInformationEx")));
+    const WORD groups = GetActiveProcessorGroupCount();
     std::vector<uint64_t> t;
-    if (query == nullptr || query(8, v.data(), (ULONG) (v.size() * sizeof(Info)), &len) != 0) return t;
-    for (const Info& i : v) t.push_back((uint64_t) (i.dpc.QuadPart + i.interrupt.QuadPart));
+    for (WORD g = 0; g < groups; ++g) {
+        std::vector<Info> v(GetActiveProcessorCount(g));
+        ULONG len = 0;
+        USHORT group = g;
+        const ULONG bytes = (ULONG) (v.size() * sizeof(Info));
+        const LONG r = groups == 1           ? (query != nullptr ? query(8, v.data(), bytes, &len) : -1)
+                       : query_ex != nullptr ? query_ex(8, &group, sizeof group, v.data(), bytes, &len)
+                                             : -1;
+        if (r != 0) return {};
+        t.resize((size_t) g * 64, 0);   // (a group of fewer than 64: the numbers past it unused)
+        for (const Info& i : v) t.push_back((uint64_t) (i.dpc.QuadPart + i.interrupt.QuadPart));
+    }
     return t;
 }
 #endif
