@@ -141,6 +141,11 @@ int Engine::n_chunks_max() const {
 
 void Engine::init(Model& model, int64_t max_ctx, int threads) {
     m = &model;
+    {   // the main GPU's reserve before the K/V's first cells take the free VRAM (place_slots keeps it)
+        int dev = 0;
+        CK(cudaGetDevice(&dev));
+        kReserve = (size_t) lamina::core::gpu_default_reserve(dev);
+    }
     if (m->dfly.on)
         dfly_ld = (int) ((m->g.idx_top_k + m->dfly.width + hy4k::kAttnChunk - 1) / hy4k::kAttnChunk * hy4k::kAttnChunk);
     const auto& g = m->g;
