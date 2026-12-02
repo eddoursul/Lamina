@@ -383,8 +383,10 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
             } else if (a == "--head-split") {   // auto: by the cards' memory bandwidth
                 const std::string v = next("--head-split");
                 o.head_split = v == "auto" ? -1.0 : std::max(0.0, std::atof(v.c_str()));
-            } else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
-            else if (a == "--adapt-every") o.adapt_every = std::atoi(next("--adapt-every"));
+            } else if (a == "--pcie-frac") {   // auto: by the main GPU's link
+                const std::string v = next("--pcie-frac");
+                o.pcie_frac = v == "auto" ? -1.0 : std::max(0.0, std::min(1.0, std::atof(v.c_str())));
+            } else if (a == "--adapt-every") o.adapt_every = std::atoi(next("--adapt-every"));
             else if (a == "--spec-min-p") o.spec_min_p = std::atof(next("--spec-min-p"));
             else if (a == "--spec-lookup") o.spec_lookup = std::max(0, std::atoi(next("--spec-lookup")));
             else if (a == "--window-hashes") o.window_hashes = next("--window-hashes");
@@ -488,7 +490,7 @@ const char* lamina::program::option_default(const char* flag) {
             {"--adapt-swaps", std::to_string(o.adapt_swaps)},
             {"--adapt-decay", num(o.adapt_decay)},
             {"--feed-max", o.feed_max < 0 ? "auto" : std::to_string(o.feed_max)},
-            {"--pcie-frac", num(o.pcie_frac)},
+            {"--pcie-frac", o.pcie_frac < 0 ? "auto" : num(o.pcie_frac)},
             {"--pcie-mode", o.pcie_mode},
             {"--max-context", std::to_string(kTrainedContext)},
             {"--kv", o.kv},

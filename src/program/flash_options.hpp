@@ -186,9 +186,10 @@ struct Options {
     /// bandwidth (FlashEngine::load_head)
     double head_split = -1.0;
     /// The share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
-    /// pinned arena while the CPU computes the rest (verify windows).
-    /// 0 by default: over an x4 link the CPU computes them sooner (< 0: 0.55)
-    double pcie_frac = 0.0;
+    /// pinned arena while the CPU computes the rest (verify windows).  -1 (the default): by the main GPU's link as
+    /// the probe measured it - 0.55 at 20 GB/s or more (IQ3_S on an RTX 5070 Ti alone at x16: a round 30.3 ms
+    /// against 31.8 at 0 and 32.6 at 0.8), else 0 (over an RTX 3090's x4 the CPU computes them sooner)
+    double pcie_frac = -1.0;
     std::string pcie_mode = "kernel";   ///< auto (dma) | dma | kernel | direct
     /// Every `adapt_every` rounds, swap up to `adapt_swaps` of the most-routed missing experts into
     /// the VRAM tier in place of the least-routed resident ones (decayed counts).  0 = static residency.

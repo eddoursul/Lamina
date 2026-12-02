@@ -17,6 +17,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -118,8 +119,10 @@ struct PromptBuffers {
     /// slots take back (refill_plan, `routed` the prompt's counts) goes out as their moves at once, each admitted as
     /// it lands while the first windows run (the blocking refill held a prompt up 0.12 s after 2K tokens, 0.31 s
     /// after 16K: the 3090's share over its x4 link).
+    /// `gbps_of`: a card's link, the probe's GB/s (the refill's batches).
     bool give_back_tiers(lamina::core::AdaptiveTier* t1, lamina::core::AdaptiveTier* t2, lamina::core::AdaptiveTier* t3,
-                         const std::vector<uint32_t>* routed, lamina::core::ExpertSource& src, std::string& err);
+                         const std::vector<uint32_t>* routed, lamina::core::ExpertSource& src,
+                         const std::function<double(int)>& gbps_of, std::string& err);
 };
 
 }   // namespace lamina::program

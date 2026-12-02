@@ -406,8 +406,6 @@ int FlashEngine::read_model() {
             return 2;
         }
     }
-    // the PCIe share of the missed experts (the paper, finding on PCIe)
-    if (rv.pcie_frac < 0.0) rv.pcie_frac = 0.55;
 #if LAMINA_X86
     if (!lamina::kernels::cpu::cpu_avx512_ok())
         std::fprintf(stderr, "lamina: this CPU has no AVX-512: the expert kernels run on AVX2\n");
@@ -939,9 +937,14 @@ int FlashEngine::probe_tiers() {
         }
     }
     // --feed-max auto (flash_options.hpp): with tiers 46; on one GPU from its link's rate, IQ3_S's break-evens alone
-    // (27 tokens at 52 GB/s, 550 at 6.4: 3,817 / rate - 46), 16 to 768
+    // (27 tokens at 52 GB/s, 550 at 6.4: 3,817 / rate - 46), 16 to 768.  --pcie-frac auto: 0.55 at 20 GB/s or more
+    const lamina::prefill::TransferPolicy link = rv.transfer_for(rv.main_gpu);
+    if (rv.pcie_frac < 0.0) rv.pcie_frac = link.measured() && link.gbps >= 20.0 ? 0.55 : 0.0;
+    if (rv.pcie_frac > 0.0)
+        std::fprintf(stderr,
+                     "lamina: the main GPU reads %.0f%% of a layer's missed experts over its link (--pcie-frac)\n",
+                     100.0 * rv.pcie_frac);
     if (rv.feed_max < 0) {
-        const lamina::prefill::TransferPolicy link = rv.transfer_for(rv.main_gpu);
         rv.feed_max = !rv.tier_gpus.empty() || !link.measured()
                           ? 46
                           : std::clamp<int64_t>(std::llround(3817.0 / link.gbps) - 46, 16, 768);

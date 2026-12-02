@@ -212,7 +212,8 @@ bool PromptBuffers::give_back(lamina::core::ExpertSource& src, std::string& err)
 
 bool PromptBuffers::give_back_tiers(lamina::core::AdaptiveTier* t1, lamina::core::AdaptiveTier* t2,
                                     lamina::core::AdaptiveTier* t3, const std::vector<uint32_t>* routed,
-                                    lamina::core::ExpertSource& src, std::string& err) {
+                                    lamina::core::ExpertSource& src, const std::function<double(int)>& gbps_of,
+                                    std::string& err) {
     std::vector<uint8_t> taken(loan.res ? loan.res->size() : loan2.res ? loan2.res->size() : 0, 0);
     for (const SlotLoan* l : {&loan, &loan2, &loan3})
         if (l->res != nullptr)
@@ -229,7 +230,11 @@ bool PromptBuffers::give_back_tiers(lamina::core::AdaptiveTier* t1, lamina::core
         cudaSetDevice(l->main_device);
         const auto moves = refill_plan(*l, routed, taken, g->n_expert, src);
         l->lent.clear();
-        if (!t->refill(moves, l == &loan2 ? (256ull << 20) : (64ull << 20), err)) return false;
+        // the refill's batches: what the card's link moves in ~8 ms, 64 to 256 MiB (an RTX 3090's x4: 64; an RTX
+        // 5070 Ti's x16: 256)
+        const double batch = gbps_of(l->device) * 1e9 * 0.008;
+        if (!t->refill(moves, (uint64_t) std::clamp(batch, (double) (64ull << 20), (double) (256ull << 20)), err))
+            return false;
     }
     return true;
 }

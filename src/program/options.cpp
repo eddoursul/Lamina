@@ -83,7 +83,8 @@ const std::vector<OptionHelp>& engine_options() {
          "memory bandwidth, 0.45 for an RTX 5070 Ti beside an RTX 3090; 0: the whole head on the main GPU)"},
         {"--pcie-frac", "F", S,
          "Flash-Next: the share of a layer's experts no GPU holds that the main GPU reads from RAM over its link "
-         "instead of the CPU computing them (default 0: over an x4 link the CPU is sooner)"},
+         "instead of the CPU computing them (default auto: 0.55 on a link of 20 GB/s or more, else 0: over an x4 link "
+         "the CPU is sooner)"},
         {"--pcie-mode", "kernel|dma|direct", S,
          "Flash-Next: how that share reaches the main GPU: a copy kernel in the window's graph (the default), the "
          "copy engine, or the expert kernels reading the RAM"},

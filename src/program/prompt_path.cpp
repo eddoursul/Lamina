@@ -279,7 +279,9 @@ bool PromptPath::take_for(int64_t part, int64_t end, std::string& err) {
 }
 
 bool PromptPath::give_back(std::string& err) {
-    return through_tiers() ? buf.give_back_tiers(adapt_[0], adapt_[1], adapt_[2], &prefill.routed(), *src_, err)
+    return through_tiers() ? buf.give_back_tiers(
+                                 adapt_[0], adapt_[1], adapt_[2], &prefill.routed(), *src_,
+                                 [this](int dev) { return rv_->transfer_for(dev).gbps; }, err)
                            : buf.give_back(*src_, err);
 }
 
