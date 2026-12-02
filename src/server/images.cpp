@@ -3,6 +3,7 @@
 #include "images.hpp"
 
 #include "base64.hpp"
+#include "config.hpp"
 #include "log.hpp"
 
 #include <algorithm>
@@ -644,6 +645,15 @@ Environment image_env(const json& cfg, const Environment* base) {
         for (auto it = extra.begin(); it != extra.end(); ++it) env[it.key()] = py_str(it.value());
     }
     return env;
+}
+
+int job_card(const json& cfg) {
+    if (!is_str(jget(cfg, "backend"), "cuda")) return -1;
+    const std::vector<GpuInfo> gpus = nvidia_gpus();
+    const json& gpu = jget(cfg, "gpu");
+    if (gpu.is_null()) return gpus.empty() ? -1 : gpus.front().index;
+    const std::string first(strip(split(py_str(gpu), ",").front()));
+    return find_gpu(first, gpus);
 }
 
 int64_t need_mib(const json& cfg, int64_t width, int64_t height) {

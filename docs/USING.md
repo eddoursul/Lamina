@@ -271,7 +271,8 @@ before using the images commercially. It takes three things, then a start of the
 plus `seed` (the answer says which it used) and `steps` (8, Turbo's schedule). A job takes the server's turn on the GPU:
 a chat request waits for the image and the other way round. The section's `gpu_policy` keeps the engine loaded beside
 the job (`keep`), stops it for the job (`unload`: the next request starts it again and reads its conversation again),
-or picks by the free VRAM (`auto`, the default).
+or picks by the free VRAM of the job's card (`auto`, the default: the section's `gpu`, else the first card CUDA shows;
+the engine stops only where it uses that card).
 
 ## MCP tools
 

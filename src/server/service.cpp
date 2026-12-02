@@ -793,8 +793,10 @@ std::optional<int64_t> Service::reasoning_budget(const json& req) const {
     return v > 0 ? std::optional<int64_t>(v) : std::nullopt;
 }
 
-std::optional<int64_t> Service::free_vram_mib() {
-    const int64_t f = Telemetry::free_vram_mib(opt.gpu_index);
+std::optional<int64_t> Service::free_vram_mib() { return free_vram_mib(opt.gpu_index); }
+
+std::optional<int64_t> Service::free_vram_mib(int index) {
+    const int64_t f = Telemetry::free_vram_mib(index);
     return f < 0 ? std::nullopt : std::optional<int64_t>(f);
 }
 

@@ -12,7 +12,8 @@
 // text engine during the job (the service's GPU turn):
 //   keep    - it stays loaded and idle (an APU's shared memory, a card with room for both)
 //   unload  - the engine is stopped; the next request (or, with "reload": "eager", the job's end) starts it again
-//   auto    - (default) keep when there is room for the image job next to it (need_mib), else unload
+//   auto    - (default) keep when the job's card (job_card) has room for it (need_mib), or the engine does not use
+//             that card; else unload
 // The process per request keeps nothing on the GPU between images: when the job ends, all of its memory is free again.
 //
 // The config's "images" section (docs/USING.md, Image generation):
@@ -96,6 +97,9 @@ Environment image_env(const json& cfg, const Environment* base = nullptr);
 /// 4 GiB per megapixel at Turbo's settings; the 780M baseline peaked 7.4 GB over the weights at 1024x1024 on HIP); the
 /// config's "need_mib" overrides it
 int64_t need_mib(const json& cfg, int64_t width, int64_t height);
+/// The card a CUDA job runs on, as nvidia-smi numbers it: its "gpu" (the first of them: a number, a UUID or a name),
+/// else the first one CUDA shows (CUDA_VISIBLE_DEVICES; lamina sets the bus order); -1 for another backend or none
+int job_card(const json& cfg);
 
 /// one sd-cli process per request, one request at a time (the service's turn)
 class ImageGen {

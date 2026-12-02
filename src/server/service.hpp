@@ -236,6 +236,7 @@ public:
     /// default) for the requests from now on
     void apply_setting(const std::string& key, const json& value);
     std::optional<int64_t> free_vram_mib();
+    std::optional<int64_t> free_vram_mib(int index);   ///< nvidia-smi's card `index`
     void ensure_loaded();
     void load();
     UnloadResult unload(std::optional<double> idle_for = std::nullopt);

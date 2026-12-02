@@ -489,8 +489,13 @@ std::string image_turn(Service& svc, images::ImageGen& gen, const images::Job& j
         } else if (truthy(jget(gen.cfg, "uma"))) {
             policy = "keep";   // an APU: the job and the engine share the RAM either way
         } else {
-            const auto free = svc.free_vram_mib();
-            policy = !free || *free >= need ? "keep" : "unload";
+            // the job's own card (-1: not known, the engine's main one); unloading frees nothing on a card the engine
+            // does not use
+            const int card = images::job_card(gen.cfg);
+            const std::vector<int>& on = svc.opt.gpu_indices;
+            const bool shared = card < 0 || on.empty() || std::find(on.begin(), on.end(), card) != on.end();
+            const auto free = card < 0 ? svc.free_vram_mib() : svc.free_vram_mib(card);
+            policy = !free || *free >= need || !shared ? "keep" : "unload";
         }
         const bool unloaded = policy == "unload";
         if (unloaded) {
