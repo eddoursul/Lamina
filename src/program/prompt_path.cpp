@@ -219,7 +219,7 @@ bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, s
                      kTierName[1], pbuf.mid ? " that runs unsplit" : "", (double) need3 / kGiB,
                      pbuf.own3 ? "of its own" : "in its cache's last slots");
     }
-    if (!pbuf.init(rv.prefill_chunk, !o.no_prefill_borrow, e)) return false;
+    if (!pbuf.init(rv.prefill_chunk, rv.prefill_borrow, e)) return false;
     if (pin1.empty() && pins2.empty() && pins3.empty()) return true;
     if (!pins2.empty() && !off) {   // the main GPU's share would stream them from RAM
         e = "the second GPU's vram-only experts need the prompt path's share there";
@@ -247,7 +247,7 @@ bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, s
         e = text;
         return false;
     };
-    if (!o.no_prefill_borrow && !pin1.empty() &&
+    if (rv.prefill_borrow && !pin1.empty() &&
         !check(pbuf.lend, xcache, (int64_t) pin1.size(),
                lamina::prefill::Prefill::bytes_needed(g, xlay, ss, rv.prefill_chunk, off), "main GPU's",
                "its vram-only"))

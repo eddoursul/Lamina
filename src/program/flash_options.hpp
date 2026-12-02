@@ -194,7 +194,8 @@ struct Options {
     /// the probe measured it - 0.55 at 20 GB/s or more (IQ3_S on an RTX 5070 Ti alone at x16: a round 30.3 ms
     /// against 31.8 at 0 and 32.6 at 0.8), else 0 (over an RTX 3090's x4 the CPU computes them sooner)
     double pcie_frac = -1.0;
-    std::string pcie_mode = "kernel";   ///< auto (dma) | dma | kernel | direct
+    std::string pcie_mode;   ///< "" (not given: kernel; direct on a GPU that shares the system's memory) | auto (dma) |
+                             ///< dma | kernel | direct
     /// Every `adapt_every` rounds, swap up to `adapt_swaps` of the most-routed missing experts into
     /// the VRAM tier in place of the least-routed resident ones (decayed counts).  0 = static residency.
     int adapt_every = 1;
@@ -255,7 +256,8 @@ struct Resolved {
           adapt_every(o.adapt_every), main_gpu(o.main_gpu), tier_gpus(o.tier_gpus), second_gpu(o.second_gpu),
           ple_gguf(o.ple_gguf), pcie_frac(o.pcie_frac), prompt_tiers(o.prompt_tiers), mtp(o.mtp), tier_set(o.tier_set),
           expert_cache(o.expert_cache), vram_reserve_mib(o.vram_reserve_mib), prefill_chunk(o.prefill_chunk),
-          feed_max(o.feed_max), prompt_split(o.prompt_split), max_context(o.max_context), eos_ids(o.eos_ids) {}
+          feed_max(o.feed_max), prompt_split(o.prompt_split), max_context(o.max_context), pcie_mode(o.pcie_mode),
+          prefill_borrow(!o.no_prefill_borrow), eos_ids(o.eos_ids) {}
     bool no_prompt_offload;
     std::vector<std::string> tier_names;
     std::vector<lamina::program::GpuCard> tier_cards;
@@ -279,6 +281,9 @@ struct Resolved {
     int64_t feed_max;
     double prompt_split;
     int64_t max_context;            // the requests' context: --max-context, else what the main GPU holds (KvGrow)
+    std::string pcie_mode;          // --pcie-mode, else kernel (direct where the main GPU shares the system's memory)
+    bool prefill_borrow;            // the prompt path borrows cache slots (not --no-prefill-borrow, not uma)
+    bool uma = false;               // the main GPU shares the system's memory (core::gpu_shares_memory)
     std::vector<int64_t> eos_ids;   // the tokens an answer ends with: --eos-ids, else the model file's
     lamina::ChatTokens chat;        // the model's chat tokens (the prompt plan's turns, the pictures' pads)
     int64_t ple_eos = -1;           // the file's qwen4exp.ple.eos_token_id (-1: the artifact's, ple_artifact_consts)

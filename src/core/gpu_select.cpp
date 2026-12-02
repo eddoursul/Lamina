@@ -147,6 +147,15 @@ bool gpu_in_desktop_use(const std::string& bus_id, bool& known) {
     return desktop(Nvml::get().handle(bus_id), known);
 }
 
+bool gpu_shares_memory(int device) {
+    static const bool emulate = [] {
+        const char* v = std::getenv("LAMINA_EMULATE_UMA");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    int v = 0;
+    return emulate || (cudaDeviceGetAttribute(&v, cudaDevAttrIntegrated, device) == cudaSuccess && v != 0);
+}
+
 uint64_t gpu_default_reserve(int device) {
     bool known = false;
     const bool in_use = gpu_in_desktop_use(info_of(device).bus_id, known);

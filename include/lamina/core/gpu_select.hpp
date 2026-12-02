@@ -46,6 +46,11 @@ bool gpu_in_desktop_use(const std::string& bus_id, bool& known);
 inline constexpr uint64_t kReserveHeadless = 700ull << 20, kReserveDesktop = 1536ull << 20;
 uint64_t gpu_default_reserve(int device);
 
+/// Whether `device` shares the system's memory (cudaDevAttrIntegrated: the DGX Spark's GB10, a Jetson): the experts
+/// in RAM are where its kernels can read them, so the engines keep no second copy in its "VRAM".  LAMINA_EMULATE_UMA=1
+/// (tests): every device answers yes, for those choices alone (its free memory stays device_mem_info's).
+bool gpu_shares_memory(int device);
+
 /// The ordinal `spec` names: an ordinal ("2"), a UUID or a prefix of it that only one card has ("GPU-f26e9ba6"), a PCI
 /// bus id ("10:00.0", "0000:10:00.0", nvidia-smi's "00000000:10:00.0"), or a name or a part of one that only one card
 /// has ("RTX 3090", case-insensitive; a whole name wins over a part of another; a number no ordinal is, as a word of

@@ -494,7 +494,7 @@ const char* lamina::program::option_default(const char* flag) {
             {"--adapt-decay", num(o.adapt_decay)},
             {"--feed-max", o.feed_max < 0 ? "auto" : std::to_string(o.feed_max)},
             {"--pcie-frac", o.pcie_frac < 0 ? "auto" : num(o.pcie_frac)},
-            {"--pcie-mode", o.pcie_mode},
+            {"--pcie-mode", o.pcie_mode.empty() ? std::string("kernel") : o.pcie_mode},
             {"--max-context", std::to_string(kTrainedContext)},
             {"--kv", o.kv},
             {"--head-split", o.head_split < 0 ? "auto" : num(o.head_split)},

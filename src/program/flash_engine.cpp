@@ -126,6 +126,9 @@ void apply_process_config(const ProcessConfig& c) {
 // frame than the limit makes the driver grow the reservation at its first
 // launch, mid-request (a resize can wait for the device's queued work).
 constexpr size_t kStackBytes = 104;
+// The expert cache of a main GPU that shares the system's memory: the elastic K/V's and the prompt path's floor (128
+// slots kept), its experts read where they lie past it
+constexpr int64_t kUmaCacheSlots = 128;
 size_t g_stack_set[64] = {};   // the limit each GPU took (the driver rounds it up to 16 bytes)
 bool set_stack_limit(int dev, int main_dev) {
     cudaSetDevice(dev);
@@ -280,6 +283,13 @@ int FlashEngine::select_gpus() {
     rv.second_gpu = rv.tier_gpus.empty() ? -1 : rv.tier_gpus[0];
     // the VRAM the main GPU keeps free: the command line's, else the card's (more where the desktop draws on it)
     if (rv.vram_reserve_mib < 0) rv.vram_reserve_mib = (int) (lamina::core::gpu_default_reserve(rv.main_gpu) >> 20);
+    // A main GPU that shares the system's memory (the DGX Spark's GB10, a Jetson) reads the RAM experts where they lie
+    // at its own memory's rate: no second copy of them in its "VRAM" (the same memory) - every expert the cache does
+    // not hold read in place (--pcie-frac 1, --pcie-mode direct), a cache of kUmaCacheSlots, the prompt path's buffers
+    // its own (they cannot borrow from that cache)
+    rv.uma = lamina::core::gpu_shares_memory(rv.main_gpu);
+    if (rv.pcie_mode.empty()) rv.pcie_mode = rv.uma ? "direct" : "kernel";
+    if (rv.uma) rv.prefill_borrow = false;
     if (!set_stack_limit(rv.main_gpu, rv.main_gpu)) {   // the second GPU's before its tier sizes itself
         std::fprintf(stderr, "lamina: cannot set the CUDA stack limit\n");
         return 2;
@@ -942,7 +952,7 @@ int FlashEngine::probe_tiers() {
     // --feed-max auto (flash_options.hpp): with tiers 46; on one GPU from its link's rate, IQ3_S's break-evens alone
     // (27 tokens at 52 GB/s, 550 at 6.4: 3,817 / rate - 46), 16 to 768.  --pcie-frac auto: 0.55 at 20 GB/s or more
     const lamina::prefill::TransferPolicy link = rv.transfer_for(rv.main_gpu);
-    if (rv.pcie_frac < 0.0) rv.pcie_frac = link.measured() && link.gbps >= 20.0 ? 0.55 : 0.0;
+    if (rv.pcie_frac < 0.0) rv.pcie_frac = rv.uma ? 1.0 : link.measured() && link.gbps >= 20.0 ? 0.55 : 0.0;
     if (rv.pcie_frac > 0.0)
         std::fprintf(stderr,
                      "lamina: the main GPU reads %.0f%% of a layer's missed experts over its link (--pcie-frac)\n",
@@ -1052,7 +1062,7 @@ int FlashEngine::size_cache() {
         // The batched prompt path's chunk buffers are allocated later, so they are reserved here -
         // under WDDM an over-subscribed allocation does not fail, it pages to system memory and crawls.
         // (with borrowing - the default with a profile - the prompt path lends cache slots instead)
-        const bool borrow = !o.no_prefill_borrow && !o.expert_profile.empty();
+        const bool borrow = rv.prefill_borrow && !o.expert_profile.empty();
         const int64_t prefill_mib =
             (rv.prefill_chunk > 0 && !borrow)
                 ? (int64_t) (lamina::prefill::Prefill::bytes_needed(g, xlay, ss, rv.prefill_chunk,
@@ -1061,10 +1071,16 @@ int FlashEngine::size_cache() {
                 : 0;
         const int64_t reserve = ((int64_t) rv.vram_reserve_mib + prefill_mib) << 20;
         int64_t slots = ((int64_t) free_b - reserve) / (int64_t) xlay.max_blob;
+        if (rv.uma) slots = std::min<int64_t>(slots, kUmaCacheSlots);   // (the experts read where they lie)
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
         rv.expert_cache = (int) std::max<int64_t>(slots, 0);
         std::fprintf(stderr, "lamina: expert cache auto: %.2f GiB free, %d MiB reserved -> %d slots\n",
                      (double) free_b / kGiB, rv.vram_reserve_mib, rv.expert_cache);
+        if (rv.uma)
+            std::fprintf(stderr,
+                         "lamina: the main GPU shares the system's memory: %d slots, the other experts read where they "
+                         "lie in RAM (--pcie-mode %s), the prompt path's buffers its own\n",
+                         rv.expert_cache, rv.pcie_mode.c_str());
         if (rv.expert_cache == 0)   // the verify window cannot run without it (#174)
             std::fprintf(stderr, "lamina: no VRAM is left for the expert cache: lower --max-context or close "
                                  "other programs that use the GPU\n");
@@ -1472,7 +1488,7 @@ int FlashEngine::make_tiers() {
                 size_t free_b = 0, total_b = 0;
                 lamina::core::device_mem_info(&free_b, &total_b);
                 // the prompt path's buffers there borrow cache slots, else they are reserved here
-                const bool offload_own = first && rv.prefill_chunk > 0 && !rv.no_prompt_offload && o.no_prefill_borrow;
+                const bool offload_own = first && rv.prefill_chunk > 0 && !rv.no_prompt_offload && !rv.prefill_borrow;
                 const uint64_t reserve =
                     ((uint64_t) reserve_mib << 20) +
                     (offload_own
@@ -1656,7 +1672,7 @@ int FlashEngine::make_tiers() {
     // A cache too small to lend the prompt path's buffers would make them allocate on top of a card the cache filled to
     // its reserve, which then pages: the chunk halves until they fit in the lendable slots (it only reads slower).
     // Before any loan is sized from the chunk (--arena-place, the elastic K/V's bound, the prompt path's buffers).
-    if (!o.no_prefill_borrow && d_res != nullptr && rv.expert_cache > 0) {
+    if (rv.prefill_borrow && d_res != nullptr && rv.expert_cache > 0) {
         const bool off = rv.second_gpu >= 0 && !rv.no_prompt_offload;
         const auto bytes = [&](int64_t c) {
             return lamina::prefill::Prefill::bytes_needed(g, xlay, ss, c, off, prompt_helpers);
@@ -1727,7 +1743,7 @@ int FlashEngine::make_tiers() {
             ExpertRunner::bytes_needed(xlay, chunk, g.n_expert, true, true) +
             ExpertRunner::prefetch_need(xlay, res2, res1, g.n_expert, true,
                                         chunk >= ExpertRunner::kShiftMinTokens ? o.prompt_shift : 0.0);
-        const bool borrow = !o.no_prefill_borrow && d_res != nullptr;
+        const bool borrow = rv.prefill_borrow && d_res != nullptr;
         stay1 = host_res.empty() ? 0 : !borrow ? xcache.slots() : below_loan(xcache, pin1.size(), need1);
         if (lamina::core::qsa_kv_elastic() && xcache.vmm_range() != nullptr && stay1 > 0) {
             if (borrow) stay1 = std::min(stay1, below_loan(xcache, 0, worst_loan(off)));
@@ -1961,10 +1977,10 @@ void FlashEngine::hook_verifier(lamina::core::Verifier& ver) {
     if (o.deterministic_adapt && tier.on()) tier.set_after(ver.window_done());
     ver.set_split(o.spec_split);
     ver.set_profile(o.window_profile);
-    ver.set_pcie_mode(o.pcie_mode == "dma"      ? 0
-                      : o.pcie_mode == "direct" ? 1
-                      : o.pcie_mode == "kernel" ? 2
-                                                : 0);   // auto: DMA
+    ver.set_pcie_mode(rv.pcie_mode == "dma"      ? 0
+                      : rv.pcie_mode == "direct" ? 1
+                      : rv.pcie_mode == "kernel" ? 2
+                                                 : 0);   // auto: DMA
     bool prefetching = false;
     for (int t = 0; t < n_tiers; ++t)
         prefetching =
