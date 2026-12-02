@@ -834,7 +834,9 @@ bool Prefill::ChunkRun::layer(int64_t l) {
     const bool qsa = core::is_qsa_layer(g, l);
     new_layer();
     if (!copy_ahead(l)) return false;
-    const bool calibrate = !m.transfer_window.calibrated && T >= 2048 && l >= L0 + 2;
+    // (a full sub-chunk, or the card's whole chunk where it is shorter: TransferWindow)
+    const int64_t full = std::min<int64_t>(TransferWindow::kFull, m.max_chunk);
+    const bool calibrate = !m.transfer_window.calibrated && T >= full && l >= L0 + 2;
     if (calibrate) cudaEventRecord(m.transfer_start, m.cs);
     mark(kPsPle);
     if (l == 1 && ple_on && !ple_block()) return false;
@@ -871,7 +873,7 @@ bool Prefill::ChunkRun::layer(int64_t l) {
     if (calibrate) {
         float ms = 0;
         if (cudaEventElapsedTime(&ms, m.transfer_start, m.transfer_end) == cudaSuccess)
-            m.transfer_window.observe(ms, T);
+            m.transfer_window.observe(ms, T, full);
     }
     split_passes(l);
     if (!run_experts(l)) return false;

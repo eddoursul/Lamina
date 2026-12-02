@@ -41,6 +41,12 @@ int main() {
     const double frozen = window.us_per_token;
     window.observe(1000, 2048);
     check(!window.finish() && window.us_per_token == frozen, "calibration is fixed for the runner's lifetime");
+    TransferWindow small;   // a card whose chunks were halved to 1,024 tokens: its whole chunks calibrate
+    for (double ms : {5.0, 6.0, 7.0, 6.5}) small.observe(ms, 1024, 1024);
+    check(small.finish() && small.us_per_token == 6500.0 / 1024, "a shorter card's whole chunks calibrate");
+    TransferWindow part;   // a part of a 1,024-token chunk does not
+    for (double ms : {5.0, 6.0, 7.0, 6.5}) part.observe(ms, 512, 1024);
+    check(!part.finish() && part.us_per_token == TransferWindow::kBootstrapUs, "a part of a chunk does not");
     uint64_t bytes = 0;
     check(fit_prefetch(100, 500, 300, bytes) && bytes == 300, "optional prefetch shrinks to available memory");
     check(fit_prefetch(100, 500, 100, bytes) && bytes == 100, "fixed buffers fit without any prefetch");
