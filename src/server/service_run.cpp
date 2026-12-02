@@ -807,9 +807,12 @@ void Service::Generation::bookkeeping() {
         s.history.push_back(history_row(o, last));
         while (s.history.size() > kHistoryKeep) s.history.pop_front();
         s.totals.add(seen, n, last);
-        const std::optional<double> ft0 = st.req ? st.req->first_token : std::nullopt;
+        // the first token's time as a flag and a value: GCC 14 takes an optional's value read under its own check for
+        // "maybe uninitialized"
+        const bool has_ft0 = st.req && st.req->first_token.has_value();
+        const double ft0 = has_ft0 ? *st.req->first_token : 0.0;
         if (s.observe_latencies)
-            s.observe_latencies(ft0 ? std::optional<double>(*ft0 - started) : std::nullopt, n,
+            s.observe_latencies(has_ft0 ? std::optional<double>(ft0 - started) : std::nullopt, n,
                                 last.decode_ms.value_or(0.0) / 1000, now_s() - started);
         if (!segments.empty()) {   // the engine's clock for THIS request
             timings = request_timings(seen, n, last);
@@ -823,7 +826,7 @@ void Service::Generation::bookkeeping() {
         s.last_request_at = now_s();
         const double now = now_s();
         const double el = now - started;
-        const double r = ft0 ? (double) n / std::max(kRateFloorS, now - *ft0) : 0.0;   // floored as the live rate is
+        const double r = has_ft0 ? (double) n / std::max(kRateFloorS, now - ft0) : 0.0;   // floored as the live rate is
         std::string hit_msg;
         if (hit_rate.is_number()) {
             char hb[96];
