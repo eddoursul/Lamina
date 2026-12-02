@@ -425,8 +425,10 @@ class TemplateFile(unittest.TestCase):
         self.assertEqual((status, parse_body(ctype, raw)["prompt"]), (200, "XHi"))
 
     def test_the_shipped_template(self):
+        # an absolute path: a config's relative paths are its own folder's (the temporary one here)
+        tpl = ROOT / "data" / "chat-template-froggeric-v22.5.jinja"
         port, proc, log = mock_server(self, "--script", "Plain answer.", "--config",
-                                      config_file(chat_template_file="data/chat-template-froggeric-v22.5.jinja"))
+                                      config_file(chat_template_file=str(tpl)))
         wait_ready(port, proc, "lamina", log)
 
         def prompt(**body):
