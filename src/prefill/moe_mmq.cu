@@ -278,11 +278,12 @@ int ds_layout(int t) { return supported(t) ? (int) mmq_get_q8_1_ds_layout((ggml_
 
 bool native_fp4(int t) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    return blackwell_mma_available(cc) && (t == GGML_TYPE_MXFP4 || t == GGML_TYPE_NVFP4);
+    return blackwell_mma_available(cc) && (t == GGML_TYPE_MXFP4 || t == GGML_TYPE_NVFP4) && fp4_code_loads();
 }
 
 bool fits(int t, int64_t w_rows) {
     if (!supported(t)) return false;
+    if ((t == GGML_TYPE_MXFP4 || t == GGML_TYPE_NVFP4) && !fp4_code_loads()) return false;   // (no code for this GPU)
     // mul_mat_q_case's choice: the "fallback" configs when the rows are not a multiple of 128; then
     // mul_mat_q_switch_J's loop - a tile size whose config exists for this card and fits its shared memory
     const bool fallback = w_rows % 128 != 0;

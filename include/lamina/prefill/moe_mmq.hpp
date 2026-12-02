@@ -26,8 +26,11 @@ int ds_layout(int ggml_type);
 /// NVFP4 and MXFP4 on the current device run on its FP4 tensor cores (RTX 50 series), which read activations rounded
 /// to FP4 with a scale a row, not q8_1: quantize() writes that image for such a type (half a q8_1 image's bytes) and,
 /// for NVFP4, the rows' scales, which the experts' product takes (Product::scale).  Dense products of such a type
-/// are not this wrapper's.
+/// are not this wrapper's.  False where the FP4 instances have no code for the device (fp4_code_loads).
 bool native_fp4(int ggml_type);
+/// Whether the NVFP4 and MXFP4 instances' code loads on the current device: built for an RTX 50's 12Xa alone, which
+/// runs on that compute capability alone (src/prefill/fp4_probe.cu)
+bool fp4_code_loads();
 /// Bytes of one expert's gate+up ([2*n_ff, n_embd]) or down ([n_embd, n_ff]) weights in `ggml_type`.
 size_t matrix_bytes(int ggml_type, int64_t rows, int64_t cols);
 /// Bytes of `rows` activation rows of `cols` values quantized for MMQ (the row padded to 512 values).

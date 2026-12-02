@@ -742,14 +742,24 @@ if(LAMINA_NATIVE_EXPERTS)
     endforeach()
     # NVFP4 and MXFP4 (Inkling 2 Mini's experts): their instances hold the RTX 50's FP4 tensor-core instructions,
     # which assemble for the arch-specific 12Xa alone, so these two files are built for 12Xa where the build names 12X
-    # (llama.cpp's ggml-cuda rewrite)
+    # (llama.cpp's ggml-cuda rewrite).  12Xa runs on that compute capability alone: a build that names 12.0 with its PTX
+    # (for later GPUs: the portable preset) takes 121a-real too, the DGX Spark's GB10 (CUDA 12.9 on, as llama.cpp's
+    # releases); fp4_probe.cu, built the same way, tells the engine where the code does not load.
     add_library(lamina_mmq_fp4 OBJECT ${_lamina_mmq}/template-instances/mmq-instance-mxfp4.cu
-                                      ${_lamina_mmq}/template-instances/mmq-instance-nvfp4.cu)
+                                      ${_lamina_mmq}/template-instances/mmq-instance-nvfp4.cu src/prefill/fp4_probe.cu)
     set(_lamina_fp4_archs "")
+    set(_lamina_fp4_later FALSE)
     foreach(_a ${CMAKE_CUDA_ARCHITECTURES})
+      if(_a MATCHES "^120(-virtual)?$")
+        set(_lamina_fp4_later TRUE)
+      endif()
       string(REGEX REPLACE "^(12[0-9])((-real|-virtual)?)$" "\\1a\\2" _a "${_a}")
       list(APPEND _lamina_fp4_archs ${_a})
     endforeach()
+    if(_lamina_fp4_later AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9
+       AND NOT "121a-real" IN_LIST _lamina_fp4_archs AND NOT "121a" IN_LIST _lamina_fp4_archs)
+      list(APPEND _lamina_fp4_archs 121a-real)
+    endif()
     set_target_properties(lamina_mmq_fp4 PROPERTIES CUDA_ARCHITECTURES "${_lamina_fp4_archs}")
     target_sources(lamina_mmq PRIVATE $<TARGET_OBJECTS:lamina_mmq_fp4>)
     if(LAMINA_TQ_OVERLAY_OK)
