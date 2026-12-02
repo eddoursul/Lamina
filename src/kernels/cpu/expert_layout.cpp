@@ -278,6 +278,18 @@ bool cpu_mwaitx_ok() {
     return ok;
 }
 
+bool cpu_waitpkg_ok() {
+    static const bool ok = [] {
+        if (const char* v = std::getenv("LAMINA_NO_UMWAIT"); v != nullptr && std::atoi(v) != 0) return false;
+        unsigned r[4];
+        cpuid_regs(0, 0, r);
+        if (r[0] < 7u) return false;
+        cpuid_regs(7, 0, r);
+        return ((r[2] >> 5) & 1u) != 0;   // WAITPKG
+    }();
+    return ok;
+}
+
 std::string cpu_name() {
     unsigned r[12] = {};
 #if defined(_MSC_VER)
@@ -347,6 +359,7 @@ bool cpu_gather_fast() { return false; }
 bool cpu_gather_fast_here() { return false; }
 bool cpu_avxvnni_ok() { return false; }
 bool cpu_mwaitx_ok() { return false; }
+bool cpu_waitpkg_ok() { return false; }
 std::string cpu_name() { return "unknown"; }
 CpuFeatures cpu_features() { return {}; }
 // q2_native_kernels() is false here: a Q2_0 layer runs on ggml-cpu's Q2_0 dot

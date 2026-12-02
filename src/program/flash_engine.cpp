@@ -1329,8 +1329,9 @@ int FlashEngine::make_drive() {
     std::string on;
     for (int i = 0; i < pool->workers() && i < (int) placement->workers().size(); ++i)
         on += (i > 0 ? "," : "") + std::to_string(placement->workers()[(size_t) i]);
+    const std::string parked = *pool->park_wait() ? std::string(" (parked in ") + pool->park_wait() + ")" : "";
     std::fprintf(stderr, "lamina: %d pool workers on logical processors %s%s, the host thread on %d%s\n",
-                 pool->workers(), on.c_str(), pool->waits_in_mwaitx() ? " (parked in MWAITX)" : "", placement->host(),
+                 pool->workers(), on.c_str(), parked.c_str(), placement->host(),
                  pool->host_works() ? " (draining too)" : "");
 
     mem_mark("the expert cache");

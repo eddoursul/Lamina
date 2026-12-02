@@ -311,10 +311,32 @@ inline void mwaitx(uint32_t ticks) {
     __asm__ volatile(".byte 0x0f, 0x01, 0xfb" : : "a"(0u), "b"(ticks), "c"(2u));
 #endif
 }
+// UMONITOR / UMWAIT, Intel's: the same arming, then a wait in C0.1 (the lighter state, the quicker wake: control bit
+// 0) until a store to the line, an interrupt, the TSC reaching `deadline` or the OS's limit (IA32_UMWAIT_CONTROL).
+// Only where cpu_waitpkg_ok().
+inline void umonitor(const void* word) {
+#if defined(_MSC_VER)
+    _umonitor(const_cast<void*>(word));
+#else
+    __asm__ volatile(".byte 0xf3, 0x0f, 0xae, 0xf0" : : "a"(word));   // umonitor %rax
+#endif
+}
+inline void umwait(uint64_t deadline) {
+#if defined(_MSC_VER)
+    (void) _umwait(1, deadline);
+#else
+    __asm__ volatile(".byte 0xf2, 0x0f, 0xae, 0xf1"   // umwait %ecx, the deadline in edx:eax
+                     :
+                     : "c"(1u), "a"((uint32_t) deadline), "d"((uint32_t) (deadline >> 32))
+                     : "cc");
+#endif
+}
 #else
 inline uint64_t tsc() { return 0; }
 inline void monitorx(const void*) {}
 inline void mwaitx(uint32_t) {}
+inline void umonitor(const void*) {}
+inline void umwait(uint64_t) {}
 #endif
 using platform::cpu_relax;
 
@@ -373,7 +395,9 @@ void restore_thread_affinity(const ThreadAffinity& previous) {
 }
 
 ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, std::vector<int> cores)
-    : host_works_(host_works), mwaitx_(cpu_mwaitx_ok()) {
+    : host_works_(host_works), wait_(cpu_mwaitx_ok()    ? ParkWait::Mwaitx
+                                     : cpu_waitpkg_ok() ? ParkWait::Umwait
+                                                        : ParkWait::Spin) {
     if (cores.empty()) cores = CorePlacement(false).workers();
     n_ = n_workers > 0 ? n_workers : (int) cores.size();
     if (n_ < 1) n_ = 1;
@@ -422,7 +446,7 @@ void ExpertPool::worker(int id) {
         // goes to sleep after `kIdleSpin` without work.
         uint64_t s = state_.load(std::memory_order_acquire);
         auto idle_from = std::chrono::steady_clock::now();
-        const uint64_t parked_at = mwaitx_ ? tsc() : 0;
+        const uint64_t parked_at = wait_ != ParkWait::Spin ? tsc() : 0;
         for (uint32_t spins = 1;; ++spins) {
             if (stop_.load(std::memory_order_relaxed)) return;
             if (!(s & kClosed) && (uint32_t) (s >> 32) != seen) {
@@ -431,10 +455,15 @@ void ExpertPool::worker(int id) {
                 continue;
             }
             bool waited = false;
-            if (mwaitx_ && tsc() - parked_at > kParkSpinTicks) {
+            if (wait_ != ParkWait::Spin && tsc() - parked_at > kParkSpinTicks) {
                 // a store between the read of `s` and the monitor's arming would be waited out: read again
-                monitorx(&state_);
-                if (state_.load(std::memory_order_acquire) == s) mwaitx(kWaitTicks);
+                if (wait_ == ParkWait::Mwaitx) {
+                    monitorx(&state_);
+                    if (state_.load(std::memory_order_acquire) == s) mwaitx(kWaitTicks);
+                } else {
+                    umonitor(&state_);
+                    if (state_.load(std::memory_order_acquire) == s) umwait(tsc() + kWaitTicks);
+                }
                 waited = true;
             } else {
                 cpu_relax();
