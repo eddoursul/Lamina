@@ -536,6 +536,7 @@ struct Args {
     bool kv_grow = true;
     bool file_cache = true;   // the model file read through the OS file cache (--no-file-cache: past it)
     bool arena_place = false;
+    bool ssd_keepalive = false;   // --ssd-keepalive: the Engram table's drive kept awake (PleReader::set_keepalive)
     std::string kv = "fp16";
     bool use_mtp = true;
     std::string dfly_path, dfly_flag = "--drafter";   // (the name the line gave it: --drafter or an earlier one)
@@ -594,6 +595,8 @@ int parse_args(int argc, char** argv, Args& o) {
             o.arena_place = true;   // the pinned places timed, the CPU's experts in the fast ones
         else if (a == "--no-arena-place") o.arena_place = false;
         else if (a == "--no-file-cache") o.file_cache = false;
+        else if (a == "--ssd-keepalive") o.ssd_keepalive = true;
+        else if (a == "--no-ssd-keepalive") o.ssd_keepalive = false;
         else if (a == "--kv") o.kv = next();           // the sparse layers' K / V: fp16 or q8_0
         else if (a == "--no-mtp") o.use_mtp = false;   // the MTP block not loaded (no drafts)
         else if (a == "--drafter" || a == "--dfly" || a == "--mtp" || a == "--dspark") {
@@ -672,6 +675,7 @@ int configure(Engine& E, Model& m, const Args& o) {
     E.spec_min_p = o.spec_min_p;
     E.lookup_min = o.lookup;
     E.warm_ms = o.warm_ms;
+    E.ssd_keepalive = o.ssd_keepalive;
     E.lend_after = o.prefill_lend;
     E.adapt = o.adapt;
     if (!o.adapt) E.move_at_start = E.move_budget = 0;

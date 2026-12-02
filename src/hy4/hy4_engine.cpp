@@ -160,7 +160,7 @@ void Engine::init(Model& model, int64_t max_ctx, int threads) {
         std::fprintf(stderr, "lamina: the Engram table: %s\n", err.c_str());
         throw Fatal{1};
     }
-    reader.set_keepalive(100.0, 30.0);
+    if (ssd_keepalive) reader.set_keepalive(100.0, 30.0);
 }
 
 void Engine::make_streams() {

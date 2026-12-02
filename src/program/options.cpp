@@ -231,6 +231,10 @@ const std::vector<OptionHelp>& engine_options() {
         {"--arena-pin", "G", S,
          "Hy4-flash: GiB of the experts' RAM pinned (default 72): a pinned expert streams to a GPU over twice as fast, "
          "and the start takes longer"},
+        {"--ssd-keepalive", "", S,
+         "Hy4-flash: while its Engram table is read, the drive gets a page read whenever none went out for 100 ms, "
+         "until 30 s after the last, for a drive that stalls the first read after a short idle (some NVMe drives "
+         "under Windows: 50-150 ms); --no-ssd-keepalive: off, the default"},
         {"--hc-q8", "", S,
          "Flash-Next: the hyper-connection projections in 8 bits only (the default: 644 MiB of VRAM, read ~30% "
          "faster); --no-hc-q8: BF16 copies, 1.27 GiB"},

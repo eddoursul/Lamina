@@ -174,6 +174,9 @@ struct Engine {
     cudaStream_t st = nullptr;
     std::unique_ptr<C::ExpertPool> pool;
     lamina::ngram::PleReader reader;
+    /// --ssd-keepalive: while the table is in use, a page read whenever no read went out for 100 ms, until 30 s after
+    /// the last (PleReader::set_keepalive), for a drive that stalls the first read after a short idle
+    bool ssd_keepalive = false;
     std::vector<int32_t> seq;   // the tokens in the state, in order
 
     // buffers (kMaxT rows)
