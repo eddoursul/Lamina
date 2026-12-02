@@ -17,6 +17,12 @@
 #pragma GCC diagnostic ignored "-Wunused-function"
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #pragma GCC diagnostic ignored "-Wunused-but-set-variable"
+#if !defined(__clang__)
+// GCC 14 finds stbi__context's reader fields "maybe uninitialized" once stbi_load_from_memory is inlined into
+// decode_memory (stbi__start_mem sets them; its read callback is null there): the vendored folder's system-header
+// status does not cover a warning raised in the inlined copy
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
 #endif
 #include "stb/stb_image.h"
 #if defined(_MSC_VER)
