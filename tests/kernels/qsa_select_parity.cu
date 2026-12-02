@@ -2,7 +2,8 @@
 // replaced, kept here as the reference: scores bitwise, selections identical, for decode windows (1-8 queries,
 // the captured graph's fixed grid) and the prompt path's batches (up to 256 queries), from the identity case to the
 // trained 262,144 cells, then past it under the GPU's whole selection capacity (qsa_select_max_cells), with exact score
-// ties, zero scores and every tail length.  --bench times both.
+// ties, zero scores and every tail length; and a capacity whose tables pass 48 KiB of shared memory with the kernel's
+// static part alone.  --bench times both.
 #include "lamina/kernels/qsa.hpp"
 #include "lamina/kernels/qsa_select.hpp"
 #include "parity.hpp"
@@ -339,6 +340,21 @@ int selftest_long(Data& d, cudaStream_t s) {
     return bad;
 }
 
+// A capacity whose tables are just under 48 KiB of dynamic shared memory (640,000 cells: 157 rows, 48,396 bytes),
+// past 48 KiB with the kernel's static shared memory: the prompt path's batches (more than 8 queries)
+int selftest_band(Data& d, cudaStream_t s) {
+    int bad = 0, cases = 0;
+    const int64_t m = d.max_cells;
+    const int64_t pos_pre[][2] = {{0, 256}, {262144 - 128, 256}, {m - 256, 256}, {m - 300, 12}};
+    for (const auto& pq : pos_pre) {
+        const int64_t p = pq[0], nq = pq[1];
+        bad += compare(d, p, nq, (p + nq) / 4 + 1, s, "prompt (48 KiB)");
+        ++cases;
+    }
+    std::printf("qsa_select 48 KiB: %s (%d cases at %lld cells)\n", bad ? "MISMATCH" : "PASS", cases, (long long) m);
+    return bad;
+}
+
 // GPU time per call: `reps` calls captured in a graph, as the engine runs them (a launch outside a graph costs more
 // than these kernels on Windows)
 template <typename F> float time_ms(cudaStream_t s, int reps, const F& fn) {
@@ -427,6 +443,13 @@ int main(int argc, char** argv) {
         fill(d, rng);
         bad += selftest(d, s);
         if (do_bench) bench(d, s);
+        free_data(d);
+    }
+    {   // before the capacity's own opt-in, which stays the kernel's for the process
+        std::mt19937 rng_band(20261202);
+        Data d(640000);
+        fill(d, rng_band);
+        bad += selftest_band(d, s);
         free_data(d);
     }
     {

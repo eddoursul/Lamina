@@ -1021,8 +1021,9 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         }
         return;
     }
-    if (smem > 48 * 1024) {
-        // once a device for the largest size asked: a function attribute, not a stream operation (capturable)
+    {
+        // once a device for the largest size asked: a function attribute, not a stream operation (capturable).  Below
+        // 48 KiB too: the default limit counts the kernel's static shared memory, so tables just under 48 KiB pass it
         static std::mutex mu;
         static std::unordered_map<int, size_t> set;
         int dev = 0;
