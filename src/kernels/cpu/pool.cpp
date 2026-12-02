@@ -71,7 +71,13 @@ CoreList cores_and_classes() {
     // Ask the OS rather than assuming a layout.  `hardware_concurrency()` returns LOGICAL processors, and on
     // every SMT machine half of them are siblings - pinning one worker to each of the first N would put two
     // workers on each physical core and halve the bandwidth the expert kernel is bound by.  A hybrid CPU's cores
-    // differ in EfficiencyClass (a P-core's higher).
+    // differ in EfficiencyClass (a P-core's higher).  A process limited to some processors of one group (start
+    // /affinity, a job object) keeps to them.
+    DWORD_PTR proc_mask = 0, sys_mask = 0;
+    USHORT groups[8] = {};
+    USHORT n_groups = 8;
+    const bool one_group = GetProcessGroupAffinity(GetCurrentProcess(), &n_groups, groups) && n_groups == 1 &&
+                           GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) && proc_mask != 0;
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
     std::vector<char> buf(len);
@@ -83,7 +89,9 @@ CoreList cores_and_classes() {
                 const GROUP_AFFINITY& g = e->Processor.GroupMask[0];
                 std::vector<int> core;
                 for (int bit = 0; bit < 64; ++bit)
-                    if (g.Mask & (1ull << bit)) core.push_back((int) (g.Group * 64 + bit));
+                    if ((g.Mask & (1ull << bit)) &&
+                        (!one_group || (g.Group == groups[0] && (proc_mask & ((DWORD_PTR) 1 << bit)))))
+                        core.push_back((int) (g.Group * 64 + bit));
                 if (!core.empty()) {
                     cores.push_back(core);
                     classes.push_back((int) e->Processor.EfficiencyClass);
@@ -188,7 +196,12 @@ CorePlacement::CorePlacement(bool spare_first) {
             if (p >= (int) core_of_.size()) core_of_.resize((size_t) p + 1, -1);
             core_of_[(size_t) p] = (int) c;
         }
-    Placement p = place_threads(cores_, list.classes, spare_first);
+#if defined(_WIN32)
+    Placement p = place_threads(cores_, list.classes, spare_first);   // (Windows sends interrupts there first)
+#else
+    (void) spare_first;   // no such first processor, nor tick's moves: every core takes a thread
+    Placement p = place_threads(cores_, list.classes, false);
+#endif
     host_ = p.host;
     workers_ = std::move(p.workers);
 }

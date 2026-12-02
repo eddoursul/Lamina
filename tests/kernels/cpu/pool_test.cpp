@@ -301,6 +301,11 @@ int placement() {
     check("big cores first: the last big one", place_threads(arm, {1024, 1024, 1024, 1024, 400, 400, 400, 400}, false),
           3, {0, 1, 2, 4, 5, 6, 7});
     check("one core: the host alone", place_threads({{0, 1}}, {0}, true), 0, {});
+    // this machine's: the processors the process may run on (start /affinity, taskset) and no others
+    const cpu::CorePlacement here(true);
+    std::string list;
+    for (const int w : here.workers()) list += (list.empty() ? "" : ",") + std::to_string(w);
+    std::printf("  this machine (a second GPU's spare core): host %d, workers %s\n", here.host(), list.c_str());
     std::printf("\npool placement: %d failures\n", bad);
     return bad ? 1 : 0;
 }

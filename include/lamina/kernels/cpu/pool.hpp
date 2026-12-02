@@ -73,7 +73,8 @@ struct ExpertJobMulti {
 /// per physical core, so a worker is never scheduled onto an SMT sibling of another worker.  On the 6-core/12-thread
 /// machine this project measures on, `hardware_concurrency()/2` workers on logical processors 0..5 would put every
 /// worker on a sibling pair and halve the useful bandwidth - which is exactly the kind of error that shows up as
-/// "the CPU path is slower than the model says" with no clue why.
+/// "the CPU path is slower than the model says" with no clue why.  Only the processors the process may run on (its
+/// affinity: Linux's, and Windows' where it is of one processor group).
 std::vector<std::vector<int>> physical_cores();
 
 /// The threads' places at the start: the host's logical processor and the workers', in order
@@ -99,8 +100,8 @@ class ExpertPool;
 class CorePlacement {
 public:
     /// The start (place_threads): the host on the last physical core of the fastest class, the workers on the others;
-    /// with `spare_first` (a second GPU, whose work raises most of the interrupts) and more than four cores, the first
-    /// core stays free: where Windows sends interrupts first, and a place to move to.
+    /// under Windows with `spare_first` (a second GPU, whose work raises most of the interrupts) and more than four
+    /// cores, the first core stays free: where Windows sends interrupts first, and a place to move to.
     explicit CorePlacement(bool spare_first);
     int host() const { return host_; }
     /// The workers' logical processors, by worker (the pool pins worker i to `workers()[i]`).
