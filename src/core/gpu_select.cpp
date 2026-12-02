@@ -25,6 +25,8 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <regex>
 #include <thread>
@@ -124,10 +126,50 @@ bool awake(void* h) {
     return h != nullptr && Nvml::get().gen(h, &now) == 0 && Nvml::get().max_gen(h, &most) == 0 && now >= most;
 }
 
+#if !defined(_WIN32)
+// Linux's DRM, where the kernel lists the card's connectors (nvidia-drm with modeset, as Wayland needs): 1 when a
+// monitor is connected to one (its status "connected", a sleeping monitor too), 0 when none is, -1 when the kernel
+// lists none of that card's.  `bus_id` as CUDA or nvidia-smi write it ("0000:01:00.0", "00000000:01:00.0").
+int drm_display(const std::string& bus_id) {
+    namespace fs = std::filesystem;
+    unsigned dom = 0, bus = 0, dev = 0;
+    if (std::sscanf(bus_id.c_str(), "%x:%x:%x", &dom, &bus, &dev) != 3) return -1;
+    std::error_code ec;
+    int found = -1;
+    for (const fs::directory_entry& card : fs::directory_iterator("/sys/class/drm", ec)) {
+        const std::string name = card.path().filename().string();
+        if (name.rfind("card", 0) != 0 || name.find('-') != std::string::npos) continue;
+        unsigned d2 = 0, b2 = 0, v2 = 0;
+        const std::string pci = fs::canonical(card.path() / "device", ec).filename().string();
+        if (ec || std::sscanf(pci.c_str(), "%x:%x:%x", &d2, &b2, &v2) != 3 || d2 != dom || b2 != bus || v2 != dev)
+            continue;
+        for (const fs::directory_entry& conn : fs::directory_iterator(card.path(), ec)) {
+            const std::string cn = conn.path().filename().string();
+            if (cn.rfind(name + "-", 0) != 0) continue;
+            std::ifstream f(conn.path() / "status");
+            std::string status;
+            if (!(f >> status)) continue;
+            if (status == "connected") return 1;
+            found = 0;
+        }
+    }
+    return found;
+}
+#endif
+
 // The desktop's GPU, or another's in graphics use: a display active there or a process's graphics context (dwm.exe and
-// the desktop's apps on Windows).  The display flag alone was off for a few minutes while the PC sat unattended.  False
-// with `known` false when NVML cannot say.
-bool desktop(void* h, bool& known) {
+// the desktop's apps on Windows).  The display flag alone was off for a few minutes while the PC sat unattended.  Under
+// Linux the kernel's connectors decide where it lists them: a Wayland compositor (KDE's kwin_wayland) holds a graphics
+// context on every NVIDIA card, one without a monitor too.  False with `known` false when neither can say.
+bool desktop(void* h, const std::string& bus_id, bool& known) {
+#if !defined(_WIN32)
+    if (const int drm = drm_display(bus_id); drm >= 0) {
+        known = true;
+        return drm == 1;
+    }
+#else
+    (void) bus_id;
+#endif
     int active = 0;
     unsigned procs = 0;
     const int r = h != nullptr ? Nvml::get().graphics(h, &procs, nullptr) : -1;
@@ -140,12 +182,12 @@ bool desktop(void* h, bool& known) {
 
 bool gpu_in_desktop_use(const std::string& bus_id) {
     bool known = false;
-    return desktop(Nvml::get().handle(bus_id), known);
+    return desktop(Nvml::get().handle(bus_id), bus_id, known);
 }
 
 bool gpu_in_desktop_use(const std::string& bus_id, bool& known) {
     known = false;
-    return desktop(Nvml::get().handle(bus_id), known);
+    return desktop(Nvml::get().handle(bus_id), bus_id, known);
 }
 
 bool gpu_shares_memory(int device) {
@@ -324,7 +366,7 @@ std::vector<GpuProbe> probe_gpus(const std::vector<int>& devices, int main_devic
     for (size_t i = 0; i < n; ++i) {
         Dev& x = d[i];
         x.nvml = nvml.handle(info_of(devices[i]).bus_id);
-        out[i].display = desktop(x.nvml, out[i].display_known) || !out[i].display_known;
+        out[i].display = desktop(x.nvml, info_of(devices[i]).bus_id, out[i].display_known) || !out[i].display_known;
         x.ok = pinned && cudaSetDevice(devices[i]) == cudaSuccess && cudaMalloc(&x.buf, kBytes) == cudaSuccess &&
                cudaStreamCreateWithFlags(&x.s, cudaStreamNonBlocking) == cudaSuccess &&
                cudaEventCreate(&x.a) == cudaSuccess && cudaEventCreate(&x.b) == cudaSuccess &&
