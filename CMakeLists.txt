@@ -152,6 +152,20 @@ if(LAMINA_ENABLE_CUDA)
   message(STATUS "Lamina: CUDA ${CMAKE_CUDA_COMPILER_VERSION}, architectures ${CMAKE_CUDA_ARCHITECTURES}")
 endif()
 
+# GCC 12-14 miscompile with ipa-modref: the summary of a function kept out of line can miss its reads through a
+# lambda's by-reference capture passed by value, and the caller's store into the captured variable is then dropped as
+# dead (GCC bug 115033's kind, a regression since GCC 12; GCC 15 computes it right) - a std::all_of over a [&]
+# predicate, kept out of line at -O3, compared against the variable's earlier value.  Off for every file built here
+# (ggml's too) and for the CUDA files' host code where nvcc's host compiler is that GCC.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 12 AND
+   CMAKE_CXX_COMPILER_VERSION VERSION_LESS 15)
+  add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-fno-ipa-modref>)
+  if(LAMINA_ENABLE_CUDA AND (NOT CMAKE_CUDA_HOST_COMPILER OR CMAKE_CUDA_HOST_COMPILER STREQUAL CMAKE_CXX_COMPILER))
+    add_compile_options($<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CUDA_COMPILER_ID:NVIDIA>>:-Xcompiler=-fno-ipa-modref>)
+  endif()
+  message(STATUS "Lamina: GCC ${CMAKE_CXX_COMPILER_VERSION} builds with -fno-ipa-modref (a miscompile of GCC 12-14)")
+endif()
+
 # Warnings live on an INTERFACE target the project's own code links, NOT in add_compile_options: applied
 # globally they would also hit FetchContent'd Catch2, whose -W4 warnings are not this project's to fix and
 # whose /WX failures would be indistinguishable from our own.
