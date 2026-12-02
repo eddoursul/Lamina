@@ -2,6 +2,7 @@
 // its conversation cache) and its command line (run_engine: the parse, the load, the setup, generate mode);
 // lamina::inkling2::run and check_args (lamina/inkling2/engine.hpp).
 #include "inkling2_engine.hpp"
+#include "lamina/core/device_memory.hpp"
 
 using lamina::program::serve_print;
 
@@ -965,7 +966,7 @@ int load_all(Args& o, Model& m, Spark& spark, Loaded& ld) {
         bool room = true;
         if (o.cell_gpus.empty()) {
             size_t fr = 0, tot = 0;
-            CK(cudaMemGetInfo(&fr, &tot));
+            CK(lamina::core::device_mem_info(&fr, &tot));
             std::error_code ec;
             const std::filesystem::path ds(std::u8string(o.dspark.begin(), o.dspark.end()));
             const uint64_t file = (uint64_t) std::filesystem::file_size(ds, ec);

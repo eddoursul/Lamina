@@ -2,6 +2,7 @@
 // cells' addresses left on the cards, their windows and units, the copies between the cards and host buffers in
 // RAM, each card's on a thread of its own.
 #include "inkling2_engine.hpp"
+#include "lamina/core/device_memory.hpp"
 
 namespace lamina::inkling2 {
 
@@ -18,7 +19,7 @@ void Engine::image_keep(int l, const uint8_t* host) {
     auto room = [&](int dev, size_t bytes) {   // (what is free past the card's reserve)
         const OnDevice dv(dev);
         size_t fr = 0, tot = 0;
-        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) return false;
+        if (lamina::core::device_mem_info(&fr, &tot) != cudaSuccess) return false;
         return fr > bytes + (dev == main_dev || dev < 0 ? reserve : sat_keep) + (256ull << 20);
     };
     auto none = [&](const char* why) {
@@ -632,13 +633,13 @@ bool Engine::cells_map(int64_t a, int64_t b) {
         const int64_t h = holes(c0, c1, false), hs = ranges_sat > 0 ? holes(c0, c1, true) : 0;
         if (h == 0 && hs == 0) return true;
         size_t fr = 0, tot = 0;
-        CK(cudaMemGetInfo(&fr, &tot));
+        CK(lamina::core::device_mem_info(&fr, &tot));
         const int64_t have = spare.room(fr, reserve);
         bool room = h * ranges <= have;
         if (room && hs > 0) {
             const OnDevice dv(sat->dev);
             size_t fs = 0, ts = 0;
-            CK(cudaMemGetInfo(&fs, &ts));
+            CK(lamina::core::device_mem_info(&fs, &ts));
             room = (uint64_t) (hs * ranges_sat) * G + sat_keep <= fs;
         }
         if (room) break;

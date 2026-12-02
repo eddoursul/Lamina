@@ -16,48 +16,6 @@
 
 namespace lamina::core {
 
-// See the header.  NVIDIA's DGX Spark Porting Guide (section 5.5, "Memory reporting on UMA systems") recommends the
-// same: not to rely on cudaMemGetInfo alone but to count the memory the OS can reclaim.  Swap is not counted here
-// (unlike NVIDIA's reference snippet): an expert cache that pushes
-// the system into swap would be far slower than a smaller one.
-size_t device_free_bytes() {
-    size_t free_b = 0, total_b = 0;
-    cudaMemGetInfo(&free_b, &total_b);
-#if defined(__linux__)
-    // per device: a box can mix an integrated GPU (an APU) with a discrete one, and the answer is the CURRENT device's
-    static std::atomic<int> uma_cache[64];   // 0 unknown, 1 integrated (unified memory), 2 discrete
-    bool unified_memory = false;
-    {
-        int dev = 0, v = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
-            int c = uma_cache[dev].load(std::memory_order_acquire);
-            if (c == 0) {
-                c = cudaDeviceGetAttribute(&v, cudaDevAttrIntegrated, dev) == cudaSuccess && v ? 1 : 2;
-                uma_cache[dev].store(c, std::memory_order_release);
-            }
-            unified_memory = c == 1;
-        }
-    }
-    uint64_t avail = 0;
-    if (unified_memory && lamina::platform::available_ram(avail)) {
-        // LAMINA_UMA_HEADROOM_GIB: a whole number of GiB, 0..1024; anything else keeps the default 6 (said once)
-        static const long gib = [] {
-            const char* h = std::getenv("LAMINA_UMA_HEADROOM_GIB");
-            if (h == nullptr) return 6L;
-            char* end = nullptr;
-            const long v = std::strtol(h, &end, 10);
-            if (end != h && *end == '\0' && v >= 0 && v <= 1024) return v;
-            std::fprintf(stderr, "lamina: LAMINA_UMA_HEADROOM_GIB=%s is not a whole number of GiB (0-1024): using 6\n",
-                         h);
-            return 6L;
-        }();
-        const uint64_t head = (uint64_t) gib << 30;
-        if (avail > head && avail - head > free_b) free_b = (size_t) (avail - head);
-    }
-#endif
-    return free_b;
-}
-
 std::string_view builtin_expert_profile(int64_t n_layers, int64_t n_expert) {
     // data/expert-profiles' files: a model's profile is found by its shape (the header's layers and experts)
     for (const EmbeddedFile& f : profile_file_all()) {
@@ -295,8 +253,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     // `device_slot()` walks off the end. So the free-VRAM figure is read and compared BEFORE the allocation,
     // and the two numbers are named in the refusal.
     size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-        free_b = device_free_bytes();   // unified memory: what the OS can give back counts (see the header)
+    if (device_mem_info(&free_b, &total_b) == cudaSuccess) {   // (unified memory: what the OS can give back counts)
         if ((uint64_t) free_b < want) {
             char buf[320];
             std::snprintf(buf, sizeof buf,

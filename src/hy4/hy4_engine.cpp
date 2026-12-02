@@ -2,6 +2,7 @@
 // (hy4_slots.cpp): its buffers, caches and their growth, the state the conversation cache keeps, a forward's host
 // part and the CPU's experts, the drafters' host part; the prompt path's plans and buffers; Engram's hash.
 #include "hy4_engine.hpp"
+#include "lamina/core/device_memory.hpp"
 
 namespace lamina::hy4 {
 
@@ -387,7 +388,7 @@ void Engine::ensure(int64_t cells) {
     CK(cudaStreamSynchronize(st));
     const uint64_t G = lamina::core::vmm_granularity();
     size_t fr = 0, tot = 0;
-    CK(cudaMemGetInfo(&fr, &tot));
+    CK(lamina::core::device_mem_info(&fr, &tot));
     const int64_t free_chunks = fr > kReserve ? (int64_t) ((fr - kReserve) / G) : 0;
     if ((int64_t) spare.size() + free_chunks < need) {
         settle(true);   // no copy in flight into a slot that moves or goes
@@ -490,7 +491,7 @@ bool Engine::lend_chunks(int64_t n) {
     if ((int64_t) spare.size() >= n) return true;
     const uint64_t G = lamina::core::vmm_granularity();
     size_t fr = 0, tot = 0;
-    CK(cudaMemGetInfo(&fr, &tot));
+    CK(lamina::core::device_mem_info(&fr, &tot));
     const int64_t free_chunks = fr > kReserve ? (int64_t) ((fr - kReserve) / G) : 0;
     const int64_t short_by = n - (int64_t) spare.size() - free_chunks;
     if (short_by <= 0) return true;
@@ -579,7 +580,7 @@ void Engine::slots_back() {
     const int top = s_max + (base_lent ? lend_slots : 0);
     if (!elastic || gpus.empty() || gpus[0].S >= top) return;
     size_t fr = 0, tot = 0;
-    CK(cudaMemGetInfo(&fr, &tot));
+    CK(lamina::core::device_mem_info(&fr, &tot));
     const int64_t avail = spare.room(fr, kReserve);
     const int S = gpus[0].S;
     int s2 = S;

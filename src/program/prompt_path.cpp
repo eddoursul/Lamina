@@ -1,5 +1,6 @@
 // src/program/prompt_path.cpp - the batched prompt path on the start's GPUs, a part's chunk and buffers, and its lent
 // slots given back (prompt_path.hpp).
+#include "lamina/core/device_memory.hpp"
 #include "lamina/platform/units.hpp"
 
 #include "prompt_path.hpp"
@@ -208,7 +209,7 @@ bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, s
         // its own buffers where the card has the room beside its cache and its reserve: nothing to refill
         size_t free3 = 0, total3 = 0;
         cudaSetDevice(rv.tier_gpus[1]);
-        cudaMemGetInfo(&free3, &total3);
+        lamina::core::device_mem_info(&free3, &total3);
         cudaSetDevice(rv.main_gpu);
         const uint64_t need3 = pbuf.helper_bytes(rv.prefill_chunk);
         pbuf.own3 = free3 >= need3 + ((uint64_t) 512 << 20);

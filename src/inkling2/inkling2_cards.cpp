@@ -1,6 +1,7 @@
 // src/inkling2/inkling2_cards.cpp - the Inkling 2 engine's cell cards (--cell-gpus; inkling2_engine.hpp): their room,
 // the cells' copies to them and back, their scans, a forward's segments around them.
 #include "inkling2_engine.hpp"
+#include "lamina/core/device_memory.hpp"
 
 namespace lamina::inkling2 {
 
@@ -35,7 +36,7 @@ void Engine::cards_add(int dev, size_t at, uint64_t per_pos, int64_t& on_cards, 
                      (srow > 0 ? srow * (2 * D_ + 3) * 4 + seg : 0);
     }
     size_t fr = 0, tot = 0;
-    CK(cudaMemGetInfo(&fr, &tot));
+    CK(lamina::core::device_mem_info(&fr, &tot));
     if (own) fr = (size_t) std::min<uint64_t>(fr, budget);
     c.cap = fr > keep + own_bytes ? (int64_t) ((fr - keep - own_bytes) / per_pos) / unit * unit : 0;
     if (c.cap < unit || !lamina::core::vmm_available()) {

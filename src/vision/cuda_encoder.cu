@@ -32,6 +32,7 @@
 #include "backends.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/core/device_memory.hpp"
 #include "lamina/kernels/fa_tile64.cuh"
 #include "lamina/kernels/gemm.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -477,7 +478,7 @@ public:
     void mem(const char* step) {
         if (std::getenv("LAMINA_VISION_MEM") == nullptr) return;
         size_t fr = 0, total = 0;
-        if (cudaMemGetInfo(&fr, &total) != cudaSuccess) return;
+        if (lamina::core::device_mem_info(&fr, &total) != cudaSuccess) return;
         const std::string took =
             mem_last_ == 0 ? "" : " (-" + std::to_string(((long long) mem_last_ - (long long) fr) / 1048576) + " MiB)";
         const auto now = std::chrono::steady_clock::now();
@@ -1286,7 +1287,7 @@ private:
 
 uint64_t gpu_free_bytes(int device) {
     size_t fr = 0, total = 0;
-    if (cudaSetDevice(device) != cudaSuccess || cudaMemGetInfo(&fr, &total) != cudaSuccess) {
+    if (cudaSetDevice(device) != cudaSuccess || lamina::core::device_mem_info(&fr, &total) != cudaSuccess) {
         (void) cudaGetLastError();
         return 0;
     }

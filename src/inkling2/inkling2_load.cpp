@@ -7,6 +7,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
+#include "lamina/core/device_memory.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
@@ -240,7 +241,7 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
     std::vector<int> fixed((size_t) g.n_layers, 0);   // (a layer's experts that VRAM alone holds)
     {
         size_t fr = 0, tot = 0;
-        CK(cudaMemGetInfo(&fr, &tot));
+        CK(lamina::core::device_mem_info(&fr, &tot));
         const double gib = (double) (1ull << 30);
         const uint64_t cell = (uint64_t) g.cell_bytes(o.q8);
         const uint64_t per_pos = (uint64_t) g.n_full_visits() * 2 * cell;
@@ -268,7 +269,7 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
         auto there = [&](size_t& fs) {      // whether the split's card holds its own
             const OnDevice dv(m.sat_dev);
             size_t ts = 0;
-            CK(cudaMemGetInfo(&fs, &ts));
+            CK(lamina::core::device_mem_info(&fs, &ts));
             return sat_bytes + (uint64_t) asked * (uint64_t) full_sat * 2 * cell + beside + sat_res <= fs;
         };
         // (a split's cards: each its layers and its share of the fewest cells; the context is theirs together - the
@@ -887,7 +888,7 @@ bool load_spark(const std::string& path, const Model& m, Spark& s, std::string& 
         s.taps.push_back((int) tl[i]);
     }
     size_t fr0 = 0, tot = 0;
-    CK(cudaMemGetInfo(&fr0, &tot));
+    CK(lamina::core::device_mem_info(&fr0, &tot));
     const size_t nt = s.taps.size();
     s.fuse.resize(nt * (size_t) (s.n_layer + 1));
     if (folded) {   // each row of the mix (a layer's, then the head's) softmaxed, a tensor each
@@ -986,7 +987,7 @@ bool load_spark(const std::string& path, const Model& m, Spark& s, std::string& 
     }
     if (!wrong.empty()) return no(wrong + " of another length");
     size_t fr1 = 0;
-    CK(cudaMemGetInfo(&fr1, &tot));
+    CK(lamina::core::device_mem_info(&fr1, &tot));
     s.gib = (double) (fr0 - fr1) / (double) (1ull << 30);
     s.load_s = ms_since(t0) / 1000.0;
     return true;

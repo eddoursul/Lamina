@@ -1,7 +1,9 @@
 // tests/platform/memory_test.cpp - lock_resident on a 256 MiB region and its undoing, available_ram,
-// total_ram and the start's RAM check, RamFit, keep_from_children on Linux (CPU only, no GPU, no model).  On Linux a
+// total_ram and the start's RAM check, RamFit, keep_from_children on Linux, the free figure of a GPU that shares the
+// system's memory (core::uma_free) (CPU only, no GPU, no model).  On Linux a
 // lock that ulimit -l (RLIMIT_MEMLOCK) does not allow is skipped, not failed
 // (exit 77): the region cannot be locked there (8 MiB on CI's runners).
+#include "lamina/core/device_memory.hpp"
 #include "lamina/platform/memory.hpp"
 
 #include <cstdio>
@@ -23,6 +25,16 @@
 #endif
 
 int main() {
+    {
+        // a unified-memory GPU's free figure: MemAvailable less the headroom where that is more than MemFree's
+        using lamina::core::uma_free;
+        const uint64_t G = 1ull << 30;
+        const bool ok = uma_free(2 * G, 100 * G, 6 * G) == 94 * G &&   // the page cache counted
+                        uma_free(50 * G, 40 * G, 6 * G) == 50 * G &&   // cudaMemGetInfo's where it is more
+                        uma_free(1 * G, 5 * G, 6 * G) == 1 * G;        // less available than the headroom
+        std::printf("uma_free: %s\n", ok ? "ok" : "FAILED");
+        if (!ok) return 1;
+    }
     const uint64_t bytes = 256ull << 20;
     void* p = std::malloc(bytes);
     if (p == nullptr) return 2;

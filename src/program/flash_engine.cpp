@@ -14,6 +14,7 @@
 #include "lamina/core/adaptive_tier.hpp"
 #include "lamina/core/control_vector.hpp"
 #include "lamina/core/cuda_fault.hpp"
+#include "lamina/core/device_memory.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/expert_source.hpp"
 #include "lamina/core/gpu_select.hpp"
@@ -158,7 +159,7 @@ void mem_mark(const char* where) {
     static const char* const env = std::getenv("LAMINA_TRACE");
     if (env == nullptr) return;
     size_t free_b = 0, total_b = 0;
-    cudaMemGetInfo(&free_b, &total_b);
+    lamina::core::device_mem_info(&free_b, &total_b);
     std::fprintf(stderr, "lamina trace: %lld MiB free after %s\n", (long long) (free_b >> 20), where);
     if (env[0] == '2') {
         const cudaError_t sync_e = cudaDeviceSynchronize();
@@ -1014,7 +1015,7 @@ int FlashEngine::size_cache() {
     const bool auto_cache = rv.expert_cache < 0;
     if (rv.expert_cache < 0) {
         size_t free_b = 0, total_b = 0;
-        cudaMemGetInfo(&free_b, &total_b);
+        lamina::core::device_mem_info(&free_b, &total_b);
         // The batched prompt path's chunk buffers are allocated later, so they are reserved here -
         // under WDDM an over-subscribed allocation does not fail, it pages to system memory and crawls.
         // (with borrowing - the default with a profile - the prompt path lends cache slots instead)
@@ -1040,7 +1041,7 @@ int FlashEngine::size_cache() {
     std::vector<int64_t> sized_slots;
     if (rv.expert_cache > 0 && !profile.empty()) {
         size_t free_b = 0, total_b = 0;
-        cudaMemGetInfo(&free_b, &total_b);
+        lamina::core::device_mem_info(&free_b, &total_b);
         const auto& lay = xlay;
         const uint64_t budget = (uint64_t) rv.expert_cache * lay.max_blob;   // what the uniform sizing granted
         uint64_t used = 0;
@@ -1077,7 +1078,7 @@ int FlashEngine::size_cache() {
             cudaMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());
             cudaDeviceSynchronize();
             size_t free_b = 0, total_b = 0;
-            cudaMemGetInfo(&free_b, &total_b);
+            lamina::core::device_mem_info(&free_b, &total_b);
             const int64_t want = (int64_t) rv.vram_reserve_mib << 20;
             if ((int64_t) free_b >= want - (64ll << 20)) break;
             // short by (want - free); a figure of 0 only says "at least": the first two such reads give back 1 GiB
@@ -1181,7 +1182,7 @@ int FlashEngine::fill_cache() {
         for (size_t t = 0; t < rv.tier_gpus.size(); ++t) {
             size_t free_b = 0, total_b = 0;
             cudaSetDevice(rv.tier_gpus[t]);
-            cudaMemGetInfo(&free_b, &total_b);
+            lamina::core::device_mem_info(&free_b, &total_b);
             const uint64_t reserve = (uint64_t) (rv.tier_set[t].reserve_mib * kMiB);
             tier_room[t] = rv.tier_set[t].gib > 0 ? (uint64_t) (rv.tier_set[t].gib * kGiB)
                                                   : (free_b > reserve ? (uint64_t) free_b - reserve : 0);
@@ -1435,7 +1436,7 @@ int FlashEngine::make_tiers() {
             if (ok) {
                 cudaSetDevice(dev);
                 size_t free_b = 0, total_b = 0;
-                cudaMemGetInfo(&free_b, &total_b);
+                lamina::core::device_mem_info(&free_b, &total_b);
                 // the prompt path's buffers there borrow cache slots, else they are reserved here
                 const bool offload_own = first && rv.prefill_chunk > 0 && !rv.no_prompt_offload && o.no_prefill_borrow;
                 const uint64_t reserve =
@@ -1482,7 +1483,7 @@ int FlashEngine::make_tiers() {
                 for (int attempt = 0; ok && gib <= 0 && attempt < 6; ++attempt) {
                     cudaMemset(gp.cache().device_slot(0), 0, (size_t) gp.cache().bytes());
                     cudaDeviceSynchronize();
-                    cudaMemGetInfo(&free_b, &total_b);
+                    lamina::core::device_mem_info(&free_b, &total_b);
                     if ((uint64_t) free_b + (64ull << 20) >= reserve) break;
                     std::fprintf(stderr,
                                  "lamina: %s GPU: only %lld MiB free once its slots are written "

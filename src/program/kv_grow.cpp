@@ -2,6 +2,7 @@
 // trim back (kv_grow.hpp).
 #include "kv_grow.hpp"
 
+#include "lamina/core/device_memory.hpp"
 #include "lamina/core/layer.hpp"
 #include "lamina/platform/units.hpp"
 
@@ -34,7 +35,7 @@ bool KvGrow::init(const Home& home, int64_t bound, int64_t pins, int64_t max_con
         const int64_t c0 = (int64_t) ((xcache.slot_offset(floor) + G - 1) / G);
         const int64_t c1 = (int64_t) (xcache.slot_offset(bound) / G);
         size_t free_b = 0, total_b = 0;
-        cudaMemGetInfo(&free_b, &total_b);
+        lamina::core::device_mem_info(&free_b, &total_b);
         const int64_t spare = std::max<int64_t>((int64_t) free_b - ((int64_t) vram_reserve_mib << 20), 0);
         const int64_t room = std::max<int64_t>(c1 - c0, 0) + spare / (int64_t) G;
         auto need = [](int64_t cells) { return lamina::core::qsa_kv_elastic_need(cells + 64); };

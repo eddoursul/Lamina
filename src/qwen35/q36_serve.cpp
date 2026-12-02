@@ -1,6 +1,7 @@
 // src/qwen35/q36_serve.cpp - the qwen35 engine's protocol (--serve: Serve, its batch slots and its conversation
 // cache, the pictures) and its command line (run_engine: the parse, the stages' setup, generate and bench modes);
 // lamina::qwen35::run and check_args (lamina/qwen35/engine.hpp).
+#include "lamina/core/device_memory.hpp"
 #include "q36_engine.hpp"
 
 using lamina::program::serve_print;   // the --serve protocol's replies (serve_io.hpp)
@@ -682,7 +683,7 @@ struct Serve {
                 } else {
                     // asked of the driver first: an allocation past the free memory does not fail under WDDM, it pages
                     size_t fr = 0, tot = 0;
-                    CK(cudaMemGetInfo(&fr, &tot));
+                    CK(lamina::core::device_mem_info(&fr, &tot));
                     void* at = nullptr;
                     if (fr < bytes + kLoanFree) {
                         why = "GPU " + std::to_string(dev) + " has " + std::to_string(fr >> 20) +
@@ -1559,7 +1560,7 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
         // (a prompt chunk streams every layer's experts over PCIe
         // once, so a bigger chunk pays that once for more tokens)
         size_t fr = 0, tot = 0, experts = 0;
-        CK(cudaMemGetInfo(&fr, &tot));
+        CK(lamina::core::device_mem_info(&fr, &tot));
         for (const Layer& L : m.layers) experts += L.stride * (size_t) m.g.n_expert;
         // the engine's buffers at 512 (~1.1 GiB on gfx1201 at 8K, less the scores buffer's shrink) + the small reserve,
         // and what the sessions' K / V take past 8K cells: per cell
@@ -1624,7 +1625,7 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
         if (const size_t loan = (size_t) lamina::core::gpu_loan_asked(S->dev); loan > 0) {
             size_t fr = 0, tot = 0;
             S->on();
-            CK(cudaMemGetInfo(&fr, &tot));
+            CK(lamina::core::device_mem_info(&fr, &tot));
             if (S->stage_bytes >= loan)
                 std::fprintf(stderr,
                              "lamina: the image encoder borrows GPU %d's staging buffers for a picture (%.2f GiB; "

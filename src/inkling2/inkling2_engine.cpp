@@ -2,6 +2,7 @@
 // buffers, the full visits' mapped cells, a split's stages and crossings' host part, the checkpoints inside a chunk,
 // the drafter's host part, the forwards' host part; env_on.
 #include "inkling2_engine.hpp"
+#include "lamina/core/device_memory.hpp"
 
 namespace lamina::inkling2 {
 
@@ -339,12 +340,12 @@ void Engine::chunk_set(int rows) {
     for (;;) {   // (the lots' images, an idle lot and the parked conversations' newest cells give way to them, as
                  // room_bytes counts the cells: without cell cards those of a conversation asked for lately too)
         size_t fr = 0, tot = 0;
-        CK(cudaMemGetInfo(&fr, &tot));
+        CK(lamina::core::device_mem_info(&fr, &tot));
         bool room = fr >= reserve + chunk_bytes_here(rows) + (256ull << 20);
         if (room && sat && room_bytes(true) > 0) {
             const OnDevice dv(sat->dev);
             size_t fs = 0, ts = 0;
-            CK(cudaMemGetInfo(&fs, &ts));
+            CK(lamina::core::device_mem_info(&fs, &ts));
             room = fs >= sat_keep + chunk_bytes(rows) + (256ull << 20);
         }
         if (room || !(image_give() || lot_give() || parked_room() || (cards.empty() && parked_room(true)))) break;
@@ -370,7 +371,7 @@ bool Engine::cells_fit(int64_t n, int64_t extra) {
     const int64_t G = (int64_t) lamina::core::vmm_granularity();
     const int64_t need = cells_chunks(n, false);
     size_t fr = 0, tot = 0;
-    CK(cudaMemGetInfo(&fr, &tot));
+    CK(lamina::core::device_mem_info(&fr, &tot));
     // (the parked conversations' cells give way, and a lot no conversation is in)
     const int64_t above = (int64_t) fr + (int64_t) room_bytes(false) - (int64_t) reserve - extra;
     return above >= 0 && need <= (int64_t) spare.size() + above / G;
@@ -380,7 +381,7 @@ bool Engine::ram_room(uint64_t bytes) {
     const uint64_t G = lamina::core::vmm_granularity();
     for (int pass = 0; pass < 2; ++pass) {
         size_t fr = 0, tot = 0;
-        CK(cudaMemGetInfo(&fr, &tot));
+        CK(lamina::core::device_mem_info(&fr, &tot));
         if (fr >= reserve + bytes) return true;
         if (pass == 1) break;
         const int64_t need = (int64_t) ((reserve + bytes - fr + G - 1) / G);
@@ -412,7 +413,7 @@ void Engine::chunk_fit(int64_t left, bool whole) {
             const int64_t need = cells_chunks(n, true) * (int64_t) lamina::core::vmm_granularity();
             const OnDevice dv(sat->dev);
             size_t fs = 0, ts = 0;
-            CK(cudaMemGetInfo(&fs, &ts));
+            CK(lamina::core::device_mem_info(&fs, &ts));
             if ((int64_t) fs + (int64_t) room_bytes(true) <
                 need + (int64_t) sat_keep + (more > 0 ? more + (256ll << 20) : more))
                 return false;
@@ -703,7 +704,7 @@ void Engine::make_ram_experts() {
     size_t xfree = 0, xtotal = 0;
     if (expert_gpu >= 0) {
         const OnDevice dv(expert_gpu);
-        CK(cudaMemGetInfo(&xfree, &xtotal));
+        CK(lamina::core::device_mem_info(&xfree, &xtotal));
         if (xfree < xneed) {
             std::fprintf(stderr,
                          "lamina: --expert-gpu %d: %.2f GiB free, the RAM experts' copies take %.2f: the CPU "
@@ -777,10 +778,10 @@ void Engine::make_chunks(int64_t max_ctx) {
                 (uint64_t) (g.n_visits() - g.n_full_visits()) * 2 * cell_bytes * (uint64_t) ring_cells(g);
             const uint64_t rest = (cache_on ? 2 * ring + mark_bytes(g, kv_q8) : ring) + (32ull << 20);
             size_t fr = 0, fs = 0, tot = 0;
-            CK(cudaMemGetInfo(&fr, &tot));
+            CK(lamina::core::device_mem_info(&fr, &tot));
             if (sat) {
                 const OnDevice dv(sat->dev);
-                CK(cudaMemGetInfo(&fs, &tot));
+                CK(lamina::core::device_mem_info(&fs, &tot));
             }
             auto short_of = [&](int rows) {   // (with the drafter: the rows' mixes of the target's states too)
                 return chunk_bytes_here(rows) + (125ull << 20) + rest + want * per_pos + reserve > fr ||
@@ -919,7 +920,7 @@ int64_t Engine::size_context(int64_t max_ctx, bool grow_cells) {
         return per == 0 ? m->trained_ctx : (int64_t) ((free > keep ? free - keep : 0) / per);
     };
     size_t fr = 0, tot = 0;
-    CK(cudaMemGetInfo(&fr, &tot));
+    CK(lamina::core::device_mem_info(&fr, &tot));
     // (with experts in RAM what is free now is the cells' once every expert has given way: but a chunk's scratch
     // then holds a layer's)
     size_t x_most = 0;
@@ -933,7 +934,7 @@ int64_t Engine::size_context(int64_t max_ctx, bool grow_cells) {
         const int64_t cells = std::min<int64_t>(want, held_by(fr, reserve, per_pos));
         D.n_part = stretches(cells + 2 * 32768) + 2;
         D.part = dzero<float>((size_t) kMaxT * (size_t) g.n_head * (size_t) D.n_part * (D_ + 2));
-        CK(cudaMemGetInfo(&fr, &tot));
+        CK(lamina::core::device_mem_info(&fr, &tot));
         fr -= std::min(fr, x_most);
     }
     int64_t fits = held_by(fr, reserve, per_pos) / kGrow * kGrow;
@@ -944,7 +945,7 @@ int64_t Engine::size_context(int64_t max_ctx, bool grow_cells) {
         sat->D.n_part = D.n_part;
         sat->D.part = dzero<float>((size_t) kMaxT * (size_t) g.n_head * (size_t) D.n_part * (D_ + 2));
         size_t ts = 0;
-        CK(cudaMemGetInfo(&sat_free, &ts));
+        CK(lamina::core::device_mem_info(&sat_free, &ts));
         fits = std::min(fits, held_by(sat_free, sat_keep, per_sat) / kGrow * kGrow);
     }
     grow = grow_cells && lamina::core::vmm_available();
@@ -1063,7 +1064,7 @@ void Engine::make_lots() {
         auto free_on = [&](bool there) {
             const OnDevice dv(there ? sat->dev : -1);
             size_t fr = 0, tot = 0;
-            CK(cudaMemGetInfo(&fr, &tot));
+            CK(lamina::core::device_mem_info(&fr, &tot));
             return fr;
         };
         const size_t f0 = free_on(false), f1 = sat ? free_on(true) : 0;
@@ -1080,7 +1081,7 @@ void Engine::make_lots() {
             const OnDevice dv(there ? sat->dev : -1);
             lamina::core::VmmRange spare_addr;
             size_t fr_now = 0, tot_now = 0;
-            ok = spare_addr.reserve(kLotSpare) && cudaMemGetInfo(&fr_now, &tot_now) == cudaSuccess &&
+            ok = spare_addr.reserve(kLotSpare) && lamina::core::device_mem_info(&fr_now, &tot_now) == cudaSuccess &&
                  fr_now + (64ull << 20) >= (there ? f1 : f0);
         }
         if (!ok) {
@@ -1166,14 +1167,14 @@ bool Engine::ensure(int64_t n) {
         const int64_t c_lo = (int64_t) ((uint64_t) lo * cell_bytes / G);
         need = holes(c_lo, chunks(target), false) * ranges;
         size_t fr = 0, tot = 0;
-        CK(cudaMemGetInfo(&fr, &tot));
+        CK(lamina::core::device_mem_info(&fr, &tot));
         const int64_t have = spare.room(fr, reserve);
         const bool room = need <= have;
         bool room_sat = true;
         if (ranges_sat > 0) {   // (the split's card: what is free above what it leaves so)
             const OnDevice dv(sat->dev);
             size_t fs = 0, ts = 0;
-            CK(cudaMemGetInfo(&fs, &ts));
+            CK(lamina::core::device_mem_info(&fs, &ts));
             room_sat = (uint64_t) (holes(c_lo, chunks(target), true) * ranges_sat) * G + sat_keep <= fs;
         }
         if (room && room_sat && (main_limit <= 0 || target - lo <= std::max(3 * unit, main_limit))) break;

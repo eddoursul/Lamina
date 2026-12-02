@@ -6,6 +6,7 @@
 #include "lamina/artifact/dequant.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/cuda_host.hpp"
+#include "lamina/core/device_memory.hpp"
 #include "lamina/core/family_layout.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
@@ -143,7 +144,7 @@ bool plan_stages(Model& m, const lamina::GgufModel& gm, const std::vector<int>& 
     for (size_t i = 0; i < devs.size(); ++i) {
         size_t fr = 0, tot = 0;
         CK(cudaSetDevice(devs[i]));
-        CK(cudaMemGetInfo(&fr, &tot));
+        CK(lamina::core::device_mem_info(&fr, &tot));
         const uint64_t base = (uint64_t) std::max<int64_t>(0, (int64_t) overhead + reserve_past(devs[i]));
         const uint64_t keep = base + loan_keep(devs[i]);
         room_plain[i] = fr > base ? fr - base : 0;

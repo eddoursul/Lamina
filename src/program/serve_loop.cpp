@@ -4,6 +4,7 @@
 #include "serve_loop.hpp"
 
 #include "lamina/core/cuda_fault.hpp"
+#include "lamina/core/device_memory.hpp"
 #include "lamina/core/layer.hpp"
 #include "lamina/core/prompt_marks.hpp"
 #include "lamina/core/session.hpp"
@@ -218,12 +219,12 @@ int ServeLoop::start() {
         // what is left once everything is allocated: under WDDM a GPU filled to the brim does not fail, it pages -
         // and a page-in while the verify graph spins on a host flag stalls the request for good
         size_t free_b = 0, total_b = 0;
-        cudaMemGetInfo(&free_b, &total_b);
+        lamina::core::device_mem_info(&free_b, &total_b);
         std::string others;
         for (int t = 0; t < n_tiers; ++t) {
             size_t free_t = 0;
             cudaSetDevice(rv.tier_gpus[(size_t) t]);
-            cudaMemGetInfo(&free_t, &total_b);
+            lamina::core::device_mem_info(&free_t, &total_b);
             others += ", " + std::to_string(free_t >> 20) + " MiB on the " + kTierName[t] + " GPU";
         }
         cudaSetDevice(rv.main_gpu);
@@ -243,7 +244,7 @@ int ServeLoop::start() {
     {
         // what the server's Monitor tab shows; the experts in VRAM are every GPU's, as its VRAM figures
         size_t free_b = 0, total_b = 0;
-        cudaMemGetInfo(&free_b, &total_b);
+        lamina::core::device_mem_info(&free_b, &total_b);
         int64_t vram_slots = xcache.slots(), vram_bytes = xcache.bytes();
         for (int t = 0; t < n_tiers; ++t) {
             vram_slots += tiers[(size_t) t].gpu.cache().slots();

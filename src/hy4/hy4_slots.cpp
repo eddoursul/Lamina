@@ -2,6 +2,7 @@
 // the GPUs' slots (and the arena's), the moves the routing asks for and their copies (CopyQueue), a tier's queue
 // and launch, the usage profile they start from and save.
 #include "hy4_engine.hpp"
+#include "lamina/core/device_memory.hpp"
 
 namespace lamina::hy4 {
 
@@ -61,7 +62,7 @@ void Engine::place_slots(double main_gib, const std::vector<int>& tier_devs) {
         if (!l.dense) row += l.stride;
     auto slots_for = [&](double gib, size_t reserve) {
         size_t fr = 0, tot = 0;
-        CK(cudaMemGetInfo(&fr, &tot));
+        CK(lamina::core::device_mem_info(&fr, &tot));
         const size_t budget = gib >= 0 ? (size_t) (gib * (double) (1ull << 30)) : (fr > reserve ? fr - reserve : 0);
         return (int) std::min<size_t>((size_t) g.n_expert, row ? budget / row : 0);
     };
@@ -514,7 +515,7 @@ std::string Engine::vram_free() {
     for (const Gpu& gp : gpus) {
         lamina::core::DeviceScope ds(gp.dev, main_dev, gp.dev != main_dev);
         size_t fr = 0, tot = 0;
-        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) continue;
+        if (lamina::core::device_mem_info(&fr, &tot) != cudaSuccess) continue;
         char b[48];
         std::snprintf(b, sizeof b, "%sGPU %d %zu", out.empty() ? "" : ", ", gp.dev, fr >> 20);
         out += b;

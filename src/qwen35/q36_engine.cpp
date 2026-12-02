@@ -2,6 +2,7 @@
 // stages' hand-overs, the prompt's and the decode's host parts, the hybrid mode's slots and the CPU pool's experts,
 // the drafts' host part, the conversation cache's state; the experts' placement (place_experts).
 #include "q36_engine.hpp"
+#include "lamina/core/device_memory.hpp"
 
 namespace lamina::qwen35 {
 
@@ -173,7 +174,7 @@ void Engine::init(const Model& model, int ctx_, int tmax_, int n_sessions, bool 
     if (snapshots) make_snapshots();
     CK(cudaDeviceSynchronize());   // every legacy-stream cudaMemset of the buffers above is done
     size_t fr = 0, tot = 0;
-    CK(cudaMemGetInfo(&fr, &tot));
+    CK(lamina::core::device_mem_info(&fr, &tot));
     std::fprintf(stderr, "lamina: context %d cells, prompt chunk %d%s, %.2f GiB of VRAM free\n", ctx, tmax,
                  m->has_mtp ? ", MTP block loaded" : "", (double) fr / (1 << 30));
 }
@@ -354,7 +355,7 @@ void Engine::make_sessions() {
         const size_t per = (size_t) g.n_head_kv * m->kv_row() * 2 * (size_t) ctx * n_attn +
                            (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4 * n_gdn;
         size_t fr0 = 0, tot0 = 0;
-        CK(cudaMemGetInfo(&fr0, &tot0));
+        CK(lamina::core::device_mem_info(&fr0, &tot0));
         if (n_sess > 1)
             std::fprintf(stderr,
                          "lamina: %d sessions (--batch): %.2f GiB of VRAM each at a context of %d (%.2f GiB in "
@@ -1248,7 +1249,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         max_layer = std::max(max_layer, L->stride * (size_t) ne);
     }
     size_t fr = 0, tot = 0;
-    CK(cudaMemGetInfo(&fr, &tot));
+    CK(lamina::core::device_mem_info(&fr, &tot));
     const size_t reserve = vram_reserve(E.dev);
     // A loan asked of this card (kVramReserve, above) never changes where the experts go: an engine pushed into the
     // hybrid mode by the encoder's memory would write all its text slower for the pictures' sake.  With every

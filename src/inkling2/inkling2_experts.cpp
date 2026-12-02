@@ -1,6 +1,7 @@
 // src/inkling2/inkling2_experts.cpp - the Inkling 2 engine's experts in RAM (inkling2_engine.hpp): the slots on the
 // card, the placement by heat and its moves, the CPU's entries, a chunk's uploads.
 #include "inkling2_engine.hpp"
+#include "lamina/core/device_memory.hpp"
 
 namespace lamina::inkling2 {
 
@@ -110,7 +111,7 @@ void Engine::place() {
     const uint64_t G = lamina::core::vmm_granularity();
     const int32_t E = (int32_t) m->g.n_expert;
     size_t fr = 0, tot = 0;
-    CK(cudaMemGetInfo(&fr, &tot));
+    CK(lamina::core::device_mem_info(&fr, &tot));
     int64_t budget = (int64_t) (slot_bytes() / G) + spare.room(fr, reserve);
     if (m->expert_cap > 0) budget = std::min(budget, (int64_t) (m->expert_cap / G));
     // each layer's count: the ones in VRAM alone, then the hottest of the others while their chunks fit
@@ -340,7 +341,7 @@ void Engine::pool_bench() {
 
 bool Engine::chunks_room(int64_t need) {
     size_t fr = 0, tot = 0;
-    CK(cudaMemGetInfo(&fr, &tot));
+    CK(lamina::core::device_mem_info(&fr, &tot));
     const int64_t have = spare.room(fr, reserve);
     return have >= need || give_way(need - have);
 }

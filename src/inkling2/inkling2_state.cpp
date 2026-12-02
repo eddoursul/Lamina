@@ -1,6 +1,7 @@
 // src/inkling2/inkling2_state.cpp - the Inkling 2 engine's sequence start and the state the prompt cache keeps
 // (inkling2_engine.hpp): a checkpoint's image, the cells to and from the cache's buffers, a parked copy's settle.
 #include "inkling2_engine.hpp"
+#include "lamina/core/device_memory.hpp"
 
 namespace lamina::inkling2 {
 
@@ -405,7 +406,7 @@ void Engine::prof_print(const char* what) {
 
 std::string Engine::vram_free() const {
     size_t fr = 0, tot = 0;
-    if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) return "?";
+    if (lamina::core::device_mem_info(&fr, &tot) != cudaSuccess) return "?";
     return std::to_string(fr >> 20);
 }
 
