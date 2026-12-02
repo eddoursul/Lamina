@@ -544,24 +544,6 @@ LoadStats load_experts_gguf(const std::vector<std::string>& shards, const std::v
     st.seconds = seconds;
     return st;
 }
-// Pageable memory for the arena's layers past the pinning budget.
-void* reserve_pageable(uint64_t bytes) {
-#if defined(_WIN32)
-    return VirtualAlloc(nullptr, (SIZE_T) bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-#else
-    void* p = mmap(nullptr, (size_t) bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    return p == MAP_FAILED ? nullptr : p;
-#endif
-}
-
-void release_pageable(void* p, uint64_t bytes) {
-#if defined(_WIN32)
-    (void) bytes;
-    VirtualFree(p, 0, MEM_RELEASE);
-#else
-    munmap(p, (size_t) bytes);
-#endif
-}
 }   // namespace
 
 ArenaExpertSource::~ArenaExpertSource() { close(); }
@@ -656,7 +638,7 @@ bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, st
                 cudaSuccess) {
                 (void) cudaGetLastError();
                 for (int64_t m = l; m < n_layers; ++m) tail_bytes_ += room[(size_t) m];
-                tail_ = reserve_pageable(tail_bytes_);
+                tail_ = lamina::platform::reserve_pageable(tail_bytes_);
                 if (tail_ == nullptr) {
                     reserve_failed = true;
                     placed(n_layers);
@@ -835,7 +817,7 @@ void ArenaExpertSource::close() {
     pinned_layers_ = 0;
     if (tail_ != nullptr) {
         lamina::platform::unlock_resident(tail_, tail_locked_);
-        release_pageable(tail_, tail_bytes_);
+        lamina::platform::release_pageable(tail_, tail_bytes_);
         tail_ = nullptr;
         tail_bytes_ = 0;
         tail_locked_ = 0;

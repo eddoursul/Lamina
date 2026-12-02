@@ -230,4 +230,22 @@ RamFit ram_fit(uint64_t need) {
     return f;
 }
 
+void* reserve_pageable(uint64_t bytes) {
+#if defined(_WIN32)
+    return VirtualAlloc(nullptr, (SIZE_T) bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* p = mmap(nullptr, (size_t) bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? nullptr : p;
+#endif
+}
+
+void release_pageable(void* p, uint64_t bytes) {
+#if defined(_WIN32)
+    (void) bytes;
+    VirtualFree(p, 0, MEM_RELEASE);
+#else
+    munmap(p, (size_t) bytes);
+#endif
+}
+
 }   // namespace lamina::platform

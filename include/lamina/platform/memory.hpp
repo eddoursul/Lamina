@@ -34,6 +34,11 @@ void unlock_resident(void* p, uint64_t bytes);
 /// with a child.  False when the advice is refused.
 bool keep_from_children(void* p, uint64_t bytes);
 
+/// `bytes` of page-aligned pageable memory (VirtualAlloc, mmap), committed; nullptr when the system has none
+void* reserve_pageable(uint64_t bytes);
+/// Gives back reserve_pageable's region
+void release_pageable(void* p, uint64_t bytes);
+
 /// The RAM the system can still give without swapping, in `bytes`: MemAvailable on Linux, ullAvailPhys on Windows.
 /// False (and 0) when it cannot be read.
 bool available_ram(uint64_t& bytes);

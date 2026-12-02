@@ -60,6 +60,37 @@ uint64_t mark_bytes(const Geometry& g, bool q8) {
            (uint64_t) kMaxMarks * (uint64_t) (g.n_conv - 1) * (uint64_t) g.conv_channels() * 4;
 }
 
+ArenaPages::~ArenaPages() {
+    for (uint8_t* p : pieces) (void) cudaHostUnregister(p);
+    (void) cudaGetLastError();
+    if (locked > 0) lamina::platform::unlock_resident(base + pinned, locked);
+    if (base != nullptr) lamina::platform::release_pageable(base, bytes);
+}
+
+bool ArenaPages::make(const std::vector<uint64_t>& layer_bytes, uint64_t pin_most) {
+    uint64_t n = 0;
+    for (const uint64_t b : layer_bytes) n += b;
+    base = (uint8_t*) lamina::platform::reserve_pageable(n);
+    if (base == nullptr) return false;
+    bytes = n;
+    (void) lamina::platform::keep_from_children(base, n);   // (fork() would copy registered pages at once)
+    constexpr uint64_t kPiece = 256ull << 20;
+    for (size_t l = 0; l < layer_bytes.size();) {
+        uint64_t len = 0;   // whole layers, kPiece or more
+        while (l < layer_bytes.size() && (len < kPiece || layer_bytes[l] == 0)) len += layer_bytes[l++];
+        if (len == 0) break;
+        if (pinned + len > pin_most ||
+            cudaHostRegister(base + pinned, (size_t) len, cudaHostRegisterPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            break;
+        }
+        pieces.push_back(base + pinned);
+        pinned += len;
+    }
+    if (pinned < n) locked = lamina::platform::lock_resident(base + pinned, n - pinned).locked_bytes;
+    return true;
+}
+
 int64_t slot_chunks(const Layer& L, int n) {
     const uint64_t G = lamina::core::vmm_granularity();
     return n > 0 ? (int64_t) (((uint64_t) n * L.stride + kWeightPad + G - 1) / G) : 0;
@@ -453,13 +484,23 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
             }
             m.in_ram = true;
             if (m.arena_bytes > 0) {
-                if (!soft(hmalloc(&m.arena, m.arena_bytes, cudaHostAllocPortable))) {
-                    m.arena_heap.reset(new (std::nothrow) uint8_t[m.arena_bytes]);
-                    m.arena = m.arena_heap.get();
-                    if (m.arena == nullptr) {
+                // pinned in one piece, else in pieces as far as the driver allows (a 21K-token prompt of Inkling 2
+                // Mini's with 13 GiB of experts in RAM: 2,452 tok/s pinned, 1,932 pageable).  LAMINA_INK_ARENA_PIN_MIB
+                // (tests): the pieces at once, at most that many MiB pinned
+                const char* most = std::getenv("LAMINA_INK_ARENA_PIN_MIB");
+                if (most != nullptr || !soft(hmalloc(&m.arena, m.arena_bytes, cudaHostAllocPortable))) {
+                    std::vector<uint64_t> layer_bytes((size_t) g.n_layers);   // (the fill's order below)
+                    for (int64_t l = 0; l < g.n_layers; ++l)
+                        layer_bytes[(size_t) l] =
+                            (uint64_t) (g.n_expert - fixed[(size_t) l]) * m.layers[(size_t) l].stride;
+                    m.arena_pages = std::make_unique<ArenaPages>();
+                    if (!m.arena_pages->make(layer_bytes, most != nullptr
+                                                              ? (uint64_t) std::max(0LL, std::atoll(most)) << 20
+                                                              : UINT64_MAX)) {
                         err = "no memory for the experts in RAM";
                         return false;
                     }
+                    m.arena = m.arena_pages->base;
                 }
             }
         }
@@ -677,11 +718,18 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
         }
     }
     const double load_s = ms_since(t0) / 1000.0;
+    std::string pinned_note;   // (the arena in pieces: how much the driver pinned)
+    if (m.arena_pages) {
+        char b[96];
+        std::snprintf(b, sizeof b, ", %.2f GiB of it pinned in pieces",
+                      (double) m.arena_pages->pinned / (double) (1ull << 30));
+        pinned_note = m.arena_pages->pinned > 0 ? b : ", not pinned";
+    }
     char where[320];
     if (m.in_ram)
         std::snprintf(
             where, sizeof where, "%.2f GiB of dense weights on the GPU, %.2f GiB of experts in RAM%s%s (%s)", dense_gib,
-            (double) m.arena_bytes / (double) (1ull << 30), m.arena_heap ? ", not pinned" : "",
+            (double) m.arena_bytes / (double) (1ull << 30), pinned_note.c_str(),
             m.n_fixed > 0
                 ? (", the " + std::to_string(m.n_fixed) + " that RAM has no room for on the GPU alone").c_str()
                 : "",

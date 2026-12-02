@@ -110,6 +110,22 @@ struct Layer {
 /// The chunks a layer's first n slots take of its range (with the bytes a kernel may read past the last)
 int64_t slot_chunks(const Layer& L, int n);
 
+/// The experts' RAM arena where the driver would not pin it in one piece (a process's pinning limit, WSL2's small
+/// budget): page-aligned memory pinned in pieces as far as the driver allows (cudaHostRegister: a piece's uploads
+/// overlap the GPU's work, a pageable one's wait), the rest locked resident; given back at its end.  A piece is whole
+/// layers, 256 MiB or more: a copy may not span two registrations, and the uploads copy within a layer.
+struct ArenaPages {
+    uint8_t* base = nullptr;
+    uint64_t bytes = 0, pinned = 0, locked = 0;
+    std::vector<uint8_t*> pieces;
+    ArenaPages() = default;
+    ArenaPages(const ArenaPages&) = delete;
+    ArenaPages& operator=(const ArenaPages&) = delete;
+    ~ArenaPages();
+    /// The layers' bytes in their order, at most `pin_most` pinned: false when the system has no such memory
+    bool make(const std::vector<uint64_t>& layer_bytes, uint64_t pin_most);
+};
+
 struct Model : MessageTokens {   // (the message tokens: inkling2_marks.hpp)
     Geometry g;
     std::vector<Layer> layers;
@@ -132,7 +148,7 @@ struct Model : MessageTokens {   // (the message tokens: inkling2_marks.hpp)
     std::vector<std::pair<int32_t, int32_t>> ranked;   // every (layer, expert), the most used first
     int64_t n_fixed = 0;
     uint8_t* arena = nullptr;
-    std::unique_ptr<uint8_t[]> arena_heap;   // (where the driver did not pin it)
+    std::unique_ptr<ArenaPages> arena_pages;   // (where the driver did not pin it in one piece)
     uint64_t arena_bytes = 0;
     uint64_t expert_cap = 0;      // --expert-cache: the experts' VRAM at most (0: no limit)
     bool ranking_given = false;   // the ranking is a profile given (--expert-profile), not the built-in one
