@@ -78,13 +78,19 @@ json modern_config(json cfg, bool flash);
 struct GpuInfo {
     int index;
     std::string name, bus_id, uuid;
-    int64_t memory_mib = 0;      ///< its VRAM
+    int64_t memory_mib = 0;      ///< its VRAM (-1: nvidia-smi does not say, as of a GPU of unified memory)
     int cc = 0;                  ///< compute capability x 10 (86: 8.6), 0 when nvidia-smi does not say
     bool display = false;        ///< a display is active on it, or the desktop draws on it (NVML)
     bool display_known = true;   ///< false where NVML cannot say (the engine then keeps the desktop's reserve)
-    std::string driver{};        ///< the NVIDIA driver's version
+    std::string driver{};        ///< the NVIDIA driver's version ("": CUDA's list, where nvidia-smi gave none)
 };
-/// the NVIDIA cards as nvidia-smi lists them (empty without nvidia-smi)
+/// A line of nvidia-smi's --query-gpu=index,name,pci.bus_id,uuid,memory.total,compute_cap,display_active,
+/// driver_version (csv, no header, no units) as a card; nullopt for another line.  A field it does not say ("[N/A]",
+/// "[Not Supported]": a GPU of unified memory's memory, the DGX Spark's) is unknown.
+std::optional<GpuInfo> gpu_from_smi(const std::string& line);
+/// The NVIDIA cards as nvidia-smi lists them (LAMINA_NVIDIA_SMI, tests: another program in its place), the memory
+/// it does not say as CUDA gives it (a GPU of unified memory: the system's); where it lists none (no nvidia-smi, as
+/// on a Jetson) CUDA's devices; empty without either.
 std::vector<GpuInfo> nvidia_gpus();
 /// The GPU a model runs on where none is named (-m, a config without a main card; the engine's
 /// core::pick_main_gpu the same): of the cards of compute capability 8.0 or newer (of those `allowed` lists, when it

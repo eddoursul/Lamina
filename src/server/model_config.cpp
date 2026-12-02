@@ -501,12 +501,14 @@ std::vector<std::string> check_pc(const std::vector<GpuInfo>& gpus, bool show) {
     if (platform::total_ram(total) && platform::available_ram(avail))
         say("RAM: " + gib((double) total) + ", " + gib((double) avail) + " available");
     if (gpus.empty()) {
-        say("GPUs: nvidia-smi lists none (no NVIDIA driver, or nvidia-smi is not on the PATH)");
+        say("GPUs: neither nvidia-smi nor CUDA lists one (no NVIDIA driver)");
         stops.push_back("no NVIDIA GPU");
     } else {
-        say("GPUs (NVIDIA driver " + gpus.front().driver + "):");
+        say(gpus.front().driver.empty() ? std::string("GPUs (CUDA's: nvidia-smi lists none):")
+                                        : "GPUs (NVIDIA driver " + gpus.front().driver + "):");
         for (const GpuInfo& g : gpus)
-            say("  " + std::to_string(g.index) + "  " + g.name + ", " + gib((double) g.memory_mib * kMiB) +
+            say("  " + std::to_string(g.index) + "  " + g.name + ", " +
+                (g.memory_mib < 0 ? std::string("its memory not said") : gib((double) g.memory_mib * kMiB)) +
                 (g.cc ? ", compute capability " + std::to_string(g.cc / 10) + "." + std::to_string(g.cc % 10) : "") +
                 (g.display ? ", drives a display" : "") +
                 (g.cc != 0 && g.cc < 80 ? " (older than the RTX 30 series: the engine leaves it out)" : ""));

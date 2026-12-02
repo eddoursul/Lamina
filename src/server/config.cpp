@@ -601,11 +601,36 @@ bool visible(const GpuInfo& g) {
 }
 }   // namespace
 
+std::optional<GpuInfo> gpu_from_smi(const std::string& line) {
+    std::vector<std::string> f = split(line, ",");
+    for (auto& x : f) x = std::string(strip(x));
+    auto digits = [](const std::string& s) { return !s.empty() && std::all_of(s.begin(), s.end(), ::isdigit); };
+    if (f.size() != 8 || !digits(f[0])) return std::nullopt;
+    GpuInfo g{(int) std::strtol(f[0].c_str(), nullptr, 10), f[1], f[2], f[3]};
+    g.memory_mib = digits(f[4]) ? std::atoll(f[4].c_str()) : -1;
+    const size_t dot = f[5].find('.');   // "8.6"; "[N/A]" where the driver does not say
+    if (dot != std::string::npos && std::isdigit((unsigned char) f[5][0]))
+        g.cc = std::atoi(f[5].c_str()) * 10 + std::atoi(f[5].c_str() + dot + 1);
+    g.display = lower(f[6]) == "enabled";
+    g.driver = f[7];
+    return g;
+}
+
+namespace {
+// a PCI bus id's domain, bus and device, nvidia-smi's ("00000000:01:00.0") and CUDA's ("0000:01:00.0") alike
+bool same_bus(const std::string& a, const std::string& b) {
+    unsigned d1 = 0, b1 = 0, v1 = 0, d2 = 0, b2 = 0, v2 = 0;
+    return std::sscanf(a.c_str(), "%x:%x:%x", &d1, &b1, &v1) == 3 &&
+           std::sscanf(b.c_str(), "%x:%x:%x", &d2, &b2, &v2) == 3 && d1 == d2 && b1 == b2 && v1 == v2;
+}
+}   // namespace
+
 std::vector<GpuInfo> nvidia_gpus() {
     std::vector<GpuInfo> out;
     try {
         SpawnOptions o;
-        o.args = {"nvidia-smi",
+        const char* smi = std::getenv("LAMINA_NVIDIA_SMI");
+        o.args = {smi != nullptr && *smi != '\0' ? smi : "nvidia-smi",
                   "--query-gpu=index,name,pci.bus_id,uuid,memory.total,compute_cap,display_active,"
                   "driver_version",
                   "--format=csv,noheader,nounits"};
@@ -615,22 +640,34 @@ std::vector<GpuInfo> nvidia_gpus() {
         Process p(o);
         std::string line;
         while (p.read_line(line, 30) == 1) {
-            std::vector<std::string> f = split(line, ",");
-            for (auto& x : f) x = std::string(strip(x));
-            if (f.size() != 8 || f[0].empty() || !std::all_of(f[0].begin(), f[0].end(), ::isdigit)) continue;
-            GpuInfo g{std::stoi(f[0]), f[1], f[2], f[3]};
-            g.memory_mib = std::atoll(f[4].c_str());
-            const size_t dot = f[5].find('.');   // "8.6"; "[N/A]" where the driver does not say
-            if (dot != std::string::npos && std::isdigit((unsigned char) f[5][0]))
-                g.cc = std::atoi(f[5].c_str()) * 10 + std::atoi(f[5].c_str() + dot + 1);
+            std::optional<GpuInfo> g = gpu_from_smi(line);
+            if (!g) continue;
             bool known = false;   // (the display flag reads off while a monitor sleeps: NVML's desktop use too)
-            g.display = lower(f[6]) == "enabled" || core::gpu_in_desktop_use(f[2], known);
-            g.display_known = known || g.display;
-            g.driver = f[7];
-            if (visible(g)) out.push_back(std::move(g));
+            g->display = g->display || core::gpu_in_desktop_use(g->bus_id, known);
+            g->display_known = known || g->display;
+            if (visible(*g)) out.push_back(std::move(*g));
         }
         p.wait(30);
     } catch (const std::exception&) {}
+    const bool unknown = std::any_of(out.begin(), out.end(), [](const GpuInfo& g) { return g.memory_mib < 0; });
+    if (out.empty() || unknown) {
+        // CUDA's own list (its CUDA_VISIBLE_DEVICES applied; the bus order, main sets it): a card's memory nvidia-smi
+        // does not say (a GPU of unified memory: the system's), or every card where it lists none (no nvidia-smi)
+        const std::vector<core::GpuInfo> cuda = core::list_gpus(true);
+        if (out.empty()) {
+            for (const core::GpuInfo& c : cuda) {
+                GpuInfo g{c.ordinal, c.name, c.bus_id, c.uuid};
+                g.memory_mib = (int64_t) (c.memory >> 20);
+                g.cc = c.cc;
+                g.display_known = false;
+                out.push_back(std::move(g));
+            }
+        } else {
+            for (GpuInfo& g : out)
+                for (const core::GpuInfo& c : cuda)
+                    if (g.memory_mib < 0 && same_bus(g.bus_id, c.bus_id)) g.memory_mib = (int64_t) (c.memory >> 20);
+        }
+    }
     return out;
 }
 

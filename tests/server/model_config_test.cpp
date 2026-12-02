@@ -141,6 +141,20 @@ int main() {
     CHECK(lamina::preset_name("inkling2", "Unsloth") == "inkling2-mini-ud-iq4_xs");
     CHECK(lamina::preset_name("inkling2_loop", "") == "inkling2-mini-ud-iq4_xs");
     CHECK(lamina::preset_name("llama", "").empty());
+    {   // nvidia-smi's lines: a discrete card's, a GPU of unified memory's (GB10: its memory not said), another line
+        const auto d = lamina::gpu_from_smi(
+            "1, NVIDIA GeForce RTX 3090, 00000000:02:00.0, GPU-bcfe84b3-8115-a9d3-a906-cbeec064188d, 24576, 8.6, "
+            "Disabled, 580.88");
+        CHECK(d && d->index == 1 && d->memory_mib == 24576 && d->cc == 86 && !d->display && d->driver == "580.88");
+        const auto u = lamina::gpu_from_smi(
+            "0, NVIDIA GB10, 0000000F:01:00.0, GPU-00000000-0000-0000-0000-000000000000, [N/A], 12.1, Enabled, 580.95.05");
+        CHECK(u && u->memory_mib == -1 && u->cc == 121 && u->display);
+        const auto n =
+            lamina::gpu_from_smi("0, NVIDIA Thor, 00000000:01:00.0, GPU-0, [Not Supported], [N/A], Disabled, 580");
+        CHECK(n && n->memory_mib == -1 && n->cc == 0);
+        CHECK(!lamina::gpu_from_smi("No devices were found"));
+        CHECK(!lamina::gpu_from_smi("index, name"));
+    }
     {   // engine args read as the engine reads them (EngineArgs)
         const lamina::EngineArgs ea({"--native", "a.gguf", "--no-mtp", "--kv", "q8_0", "--slots", "2", "--gpu", "0",
                                      "--gpu", "1:layers=6-17", "--native", "b.gguf", "--batch-mtp", "--x",
