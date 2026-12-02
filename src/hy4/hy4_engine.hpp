@@ -293,9 +293,10 @@ struct Engine {
     bool elastic = true;
     bool kv_q8 = false;   // --kv q8_0: the sparse layers' cells in q8_0 rows (Layer::kv_q8)
     static constexpr int64_t kKvStep = 16384;
-    // the main GPU's VRAM left free (the slots and the K/V's growth stop there): 1.5 GiB on a GPU a display or a
-    // graphics program uses (NVML; also when it cannot say), 700 MiB on one without (a session's requests left 40 MiB
-    // of the 1.5 GiB used: graphs, the prompt path's first run)
+    // the main GPU's VRAM left free (the K/V's first cells, the prompt path's buffers, the slots and the K/V's growth
+    // stop there), set by init: 1.5 GiB on a GPU a display or a graphics program uses (NVML; also when it cannot say),
+    // 700 MiB on one without (a session's requests left 40 MiB of the 1.5 GiB used: graphs, the prompt path's first
+    // run)
     size_t kReserve = (size_t) 1536 << 20;
     int64_t kv_mapped = 0;
     lamina::core::VmmPool spare;                     // chunks out of every range for now

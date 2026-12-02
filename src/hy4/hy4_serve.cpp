@@ -2,6 +2,7 @@
 // line (run_engine: the parse, the setup, generate mode); lamina::hy4::run and check_args (lamina/hy4/engine.hpp).
 #include "hy4_dfly_file.hpp"
 #include "hy4_engine.hpp"
+#include "lamina/core/device_memory.hpp"
 
 using lamina::program::serve_print;
 
@@ -840,11 +841,32 @@ int run_engine(int argc, char** argv, bool check_only) {
     Prompt P(E);   // its buffers before the slots take the GPUs' free memory
     // the MTP block kept up catches up over a chunk's rows at once: no passes past --prefill's
     const bool mtp_kept = E.drafts_on && m.has_mtp;
-    if (o.prefill > 0 && P.init(o.prefill, o.tier_devs, mtp_kept ? 0 : o.prefill_pass)) {
+    size_t free0 = 0, free1 = 0, total = 0;
+    CK(lamina::core::device_mem_info(&free0, &total));
+    // Where the main GPU's VRAM past its reserve does not hold a chunk's buffers, fewer rows, down to 512, then none
+    // (prompts through the decode's forwards): measured with the main GPU streaming the experts no GPU holds, 912 MiB
+    // at 512 rows, 1,452 at 2,048, 2,166 at 4,096 (~0.35 MiB a row beside ~730)
+    int prefill = o.prefill;
+    {
+        const auto need = [](int rows) { return ((size_t) 768 << 20) + (size_t) rows * ((size_t) 368 << 10); };
+        const size_t room = free0 > E.kReserve ? free0 - E.kReserve : 0;
+        while (prefill > 0 && need(prefill) > room) prefill = prefill > 512 ? prefill / 2 : 0;
+        if (prefill != o.prefill)
+            std::fprintf(
+                stderr, "lamina: prompts %s: the main GPU has %.0f MiB past its reserve\n",
+                prefill > 0
+                    ? ("in chunks of " + std::to_string(prefill) + " rows, not " + std::to_string(o.prefill)).c_str()
+                    : "through the decode's forwards",
+                (double) room / (double) (1 << 20));
+    }
+    if (prefill > 0 && P.init(prefill, o.tier_devs, mtp_kept ? 0 : o.prefill_pass)) {
         E.prompt = &P;
         E.chunk_cap = P.cap;
         E.pass_cap = P.pass;
         E.chunk_min = std::max(1, o.prefill_min);
+        CK(lamina::core::device_mem_info(&free1, &total));
+        std::fprintf(stderr, "lamina: the prompt path's buffers take %.0f MiB of the main GPU\n",
+                     (double) (free0 > free1 ? free0 - free1 : 0) / (double) (1 << 20));
     }
     E.place_slots(o.expert_vram, o.tier_devs);
     E.warm_streams();
