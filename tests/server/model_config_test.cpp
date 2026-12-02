@@ -143,7 +143,7 @@ int main() {
     CHECK(lamina::preset_name("llama", "").empty());
     {   // nvidia-smi's lines: a discrete card's, a GPU of unified memory's (GB10: its memory not said), another line
         const auto d = lamina::gpu_from_smi(
-            "1, NVIDIA GeForce RTX 3090, 00000000:02:00.0, GPU-bcfe84b3-8115-a9d3-a906-cbeec064188d, 24576, 8.6, "
+            "1, NVIDIA GeForce RTX 3090, 00000000:02:00.0, GPU-11111111-2222-3333-4444-555555555555, 24576, 8.6, "
             "Disabled, 580.88");
         CHECK(d && d->index == 1 && d->memory_mib == 24576 && d->cc == 86 && !d->display && d->driver == "580.88");
         const auto u = lamina::gpu_from_smi(
