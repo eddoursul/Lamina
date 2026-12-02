@@ -178,7 +178,8 @@ __global__ void dequant_kernel(const uint8_t* __restrict__ blocks, int64_t row_b
 // aligned) and one 16-byte store (two for FP32), so a warp writes 512 consecutive bytes.  The arithmetic per value is
 // group32's - the same expression on the same operands - so the output is bitwise the same (dequant_wide_parity).  On
 // the P40: Q6_K 7.2 -> 0.33 ms (227 GB/s), Q4_K 1.67 -> 0.32 ms, Q5_K 1.24 -> 0.33 ms, IQ4_XS 1.21 -> 0.34 ms for that
-// shape.  Q4_K, Q5_K, Q6_K and IQ4_XS.  On by default on compute capability 6.1, where it was measured;
+// shape.  Q4_K, Q5_K, Q6_K and IQ4_XS.  On by default on compute capability 6.1 and 8.6, where it was measured faster
+// (dequant_wide_on; elsewhere as fast here: an RTX 5070 Ti's IQ3_S prompt the same either way);
 // LAMINA_DEQUANT_WIDE=0 / =1 turns it off / on for every card.
 __device__ __forceinline__ uint64_t ld8(const uint8_t* p) {   // 8 bytes at a 2-byte aligned address
     const uint16_t* q = reinterpret_cast<const uint16_t*>(p);
