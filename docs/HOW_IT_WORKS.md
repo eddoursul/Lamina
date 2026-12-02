@@ -135,9 +135,11 @@ card they run on: its SMs, L2 cache and memory as the driver reports them, the b
 which a probe counts in the SM's own clocks at the card's first product (a GeForce card sums FP32 at half the rate of
 a professional card of the same generation). The rest of the model was fitted on an RTX 3090 and an RTX
 5070 Ti: a card of compute capability 8.x takes the 3090's fit scaled to its own facts, 12.x the 5070 Ti's, another the
-mean of both. Nothing in it is timed, so a card plans a shape the same way at every run; the log names what it read of
-each card (`gemm: GPU ...`). A split count changes a product's rounding, so another card's products can differ in
-their last bits.
+mean of both. Where the memory's reads bound a product (few outputs over many inputs), every candidate costs the same
+by the model, and the one with the least work beside the reads is taken (a product of 4 outputs takes the narrowest
+tile). Nothing in it is timed, so a card plans a shape the same way at every run; the log names what it read of each
+card (`gemm: GPU ...`). A split count changes a product's rounding, so another card's products can differ in their
+last bits.
 
 A short new part of a prompt, up to 46 tokens in the configs (`--feed-max`), runs through verify windows instead,
 where the batched path's fixed cost would be the larger.

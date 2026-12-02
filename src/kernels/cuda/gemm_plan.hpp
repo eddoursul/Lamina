@@ -4,10 +4,11 @@
 //
 // A product's time is its blocks' work at the instance's rate, a launch's and a block's fixed parts, and, with K split,
 // the second launch that adds the partials up: choose() prices every instance at a few split counts by that model and
-// takes the cheapest.  What decides most: an SM has four tensor units, a warp is bound to one, and a unit takes one
-// warp's product at a time, so a card is full with as many blocks as it has SMs and a block's warps on every unit; a
-// product of few rows has few tiles, and K is split to make them enough.  A product of a few outputs a row has a
-// kernel of its own (a block a row), priced beside the tiles.
+// takes the cheapest (where the memory's reads bound several alike, the least work beside them).  What decides most: an
+// SM has four tensor units, a warp is bound to one, and a unit takes one warp's product at a time, so a card is full
+// with as many blocks as it has SMs and a block's warps on every unit; a product of few rows has few tiles, and K is
+// split to make them enough.  A product of a few outputs a row has a kernel of its own (a block a row), priced beside
+// the tiles.
 //
 // The model's constants follow the card.  What the driver reports is taken as it is (SMs, L2, the memory's clock and
 // bus); what it does not - the multiply-adds a clock an SM issues, which a GeForce card's FP32 sums halve against a
@@ -216,8 +217,9 @@ template <typename F> Form form_of(const F& f, const Model& m, int blocks) {
 
 /// An instance's time (us) at a split count by the model: its blocks in rounds over the SMs - as many at once as an
 /// SM holds, then the rest - each round the blocks' work at the instance's rate and their starts and stores; a split's
-/// second launch; never under what the operands and the sums take through the card's memory.
-inline double price(const Card& c, const Form& f, int z, int64_t T, int64_t N, int64_t K) {
+/// second launch; never under what the operands and the sums take through the card's memory.  `own`: that time short
+/// of the memory's floor.
+inline double price(const Card& c, const Form& f, int z, int64_t T, int64_t N, int64_t K, double* own = nullptr) {
     const Model& m = c.m;
     const bool f32 = f.es == 4;
     const int64_t cap = f.cap;
@@ -230,6 +232,7 @@ inline double price(const Card& c, const Form& f, int z, int64_t T, int64_t N, i
     if (rest > 0) t += (double) rest * work / (r * with(rest * f.warps));
     t += (double) (full + (rest > 0 ? 1 : 0)) * (f32 ? m.ob_f32 : m.ob) + m.floor;
     if (z > 1) t += m.floor + (double) (z + 1) * (double) T * (double) N * 4 / m.red;
+    if (own != nullptr) *own = t;
     return std::max(t, m.floor + ((double) (T + N) * (double) K * f.es + (double) T * (double) N * 4) / m.dram);
 }
 
@@ -247,11 +250,13 @@ struct Plan {
 };
 
 /// The cheapest of a list's instances at a few split counts, or the kernel outside the list where its time `other`
-/// (us) is less; an instance the card cannot run is passed over.
+/// (us) is less; an instance the card cannot run is passed over.  Every candidate the memory's floor bounds costs the
+/// same: of those, the one of the least time short of it (the least work beside the reads, which the reads then cover
+/// best; by the tables' order alone a tile 16 times as wide as a product of 4 outputs would be taken).
 template <typename F, size_t n>
 Plan choose(const Card& c, const F (&list)[n], int64_t T, int64_t N, int64_t K, size_t scratch_bytes, double other) {
     Plan best;
-    double best_t = other;
+    double best_t = other, best_own = 1e300;
     int es = 2;
     const size_t part = (size_t) ((T * N + 3) / 4 * 4) * 4;   // a split's partials
     const int z_room = part > 0 ? (int) std::min<size_t>(scratch_bytes / part, 4096) : 1;
@@ -271,9 +276,11 @@ Plan choose(const Card& c, const F (&list)[n], int64_t T, int64_t N, int64_t K, 
             }
             if (z == last) continue;
             last = z;
-            const double t = price(c, f, z, T, N, K);
-            if (t < best_t) {
+            double own = 0;
+            const double t = price(c, f, z, T, N, K, &own);
+            if (t < best_t || (t == best_t && own < best_own)) {
                 best_t = t;
+                best_own = own;
                 best.cfg = (int) i;
                 best.splits = z;
             }

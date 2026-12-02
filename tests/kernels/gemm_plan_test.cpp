@@ -3,6 +3,7 @@
 // facts (its multiply-adds a clock, memory and SMs; not its clock), and every card's plans keep the planner's rules.
 #include "gemm_plan.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -194,5 +195,19 @@ int main() {
     const Plan big_l2 = choose(card_of(big), kTc, 512, 6144, 2560, 32 << 20, 1e300);
     check(small_l2.t_inner && !big_l2.t_inner && small_l2.cfg == big_l2.cfg && small_l2.splits == big_l2.splits,
           "a larger L2 keeps a 30 MB W's tiles inner, the instance and splits the same");
+
+    // at the memory's floor the least work: a product of 4 outputs over 10,240 inputs, its reads the same in any
+    // tile, takes the narrowest
+    int narrow = 1 << 30;
+    for (int i = 0; i < kTcCount; ++i) narrow = std::min(narrow, kTc[i].bn());
+    for (const int lin : {0, 1}) {
+        bool ok = true;
+        for (const int T : {1830, 2048, 4096}) {
+            const Plan p = choose(card_of(fitted(lin)), kTc, T, 4, 10240, 32 << 20, 1e300);
+            ok = ok && p.cfg >= 0 && kTc[p.cfg].bn() == narrow;
+        }
+        check(ok, lin == 0 ? "RTX 3090: a product of 4 outputs at the memory's floor takes the narrowest tile"
+                           : "RTX 5070 Ti: a product of 4 outputs at the memory's floor takes the narrowest tile");
+    }
     return failed ? 1 : 0;
 }
