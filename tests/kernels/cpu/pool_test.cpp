@@ -223,7 +223,8 @@ int stress(int iters) {
     std::mt19937 rng(20260927);
     cpu::ExpertPool pool;
     std::printf("  %-34s %d + the host thread; parked they %s, and sleep after %lld ms without work\n", "workers",
-                pool.workers(), pool.waits_in_mwaitx() ? "spin, then wait in MWAITX" : "spin",
+                pool.workers(),
+                *pool.park_wait() ? (std::string("spin, then wait in ") + pool.park_wait()).c_str() : "spin",
                 (long long) cpu::ExpertPool::kIdleSpin.count());
     int bad = 0;
 #if LAMINA_X86
