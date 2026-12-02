@@ -1662,9 +1662,13 @@ int FlashEngine::make_tiers() {
         while (chunk > 256 &&
                !probe.plan(lamina::prefill::Prefill::bytes_needed(g, xlay, ss, chunk, off, prompt_helpers)))
             chunk /= 2;
-        if (chunk != rv.prefill_chunk &&
-            probe.plan(lamina::prefill::Prefill::bytes_needed(g, xlay, ss, chunk, off, prompt_helpers))) {
-            std::fprintf(stderr, "lamina: prompt chunk %lld -> %lld tokens so its buffers fit in the expert cache\n",
+        // (none fits: the smallest, whose buffers of their own take the least of a card the cache filled)
+        if (chunk != rv.prefill_chunk) {
+            std::fprintf(stderr,
+                         probe.plan(lamina::prefill::Prefill::bytes_needed(g, xlay, ss, chunk, off, prompt_helpers))
+                             ? "lamina: prompt chunk %lld -> %lld tokens so its buffers fit in the expert cache\n"
+                             : "lamina: prompt chunk %lld -> %lld tokens: the expert cache cannot lend a chunk's "
+                               "buffers, so they take VRAM of their own\n",
                          (long long) rv.prefill_chunk, (long long) chunk);
             rv.prefill_chunk = chunk;
         }
