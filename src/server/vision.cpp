@@ -1284,9 +1284,6 @@ std::pair<std::string, int64_t> Vision::encode(const std::string& source, bool i
                                                const std::vector<std::string>& keep) {
     // looked for by the bytes it came as first: a picture normalize() changes (a JPEG turned upright by its EXIF tag,
     // a format converted) is not decoded again each time a chat app sends the conversation with it
-    std::string loaded;
-    const std::string& raw = is_bytes ? source : (loaded = load(resolve_media(source)));
-    const std::string sent = sha256_hex(raw).substr(0, 32);
     const auto find = [&](const std::string& k) -> Picture* {   // (mu_ held) made the most recently used
         for (auto it = cache_.begin(); it != cache_.end(); ++it)
             if (it->key == k || it->sent == k) {
@@ -1297,6 +1294,18 @@ std::pair<std::string, int64_t> Vision::encode(const std::string& source, bool i
             }
         return nullptr;
     };
+    // an upload's id is that hash already: its file is not read (nor needed) while its rows are cached
+    if (const auto id = after_prefix(source, kMediaScheme); id && !is_bytes) {
+        {
+            const std::lock_guard<std::mutex> lk(media_mu_);
+            touch_media(std::string(*id));   // (the upload, where it is kept, made the most recently used)
+        }
+        const std::lock_guard<std::mutex> lk(mu_);
+        if (const Picture* hit = find(std::string(*id))) return hit->enc;
+    }
+    std::string loaded;
+    const std::string& raw = is_bytes ? source : (loaded = load(resolve_media(source)));
+    const std::string sent = sha256_hex(raw).substr(0, 32);
     {
         const std::lock_guard<std::mutex> lk(mu_);
         if (const Picture* hit = find(sent)) return hit->enc;

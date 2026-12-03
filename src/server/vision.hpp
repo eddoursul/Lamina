@@ -144,7 +144,8 @@ public:
     /// are never evicted for a later one (#1072); a request whose client left encodes no more (#1999: ClientGone)
     std::vector<EncodedMedium> encode_all(const std::vector<Medium>& media, Cancel* cancel);
     /// (its embeddings file, its image tokens); `source`: what load() reads, or the picture's bytes (`is_bytes`);
-    /// `keep`: files the caller still needs
+    /// `keep`: files the caller still needs.  An upload's reference is looked up by its id (its bytes' hash) before its
+    /// file is read: one whose rows are cached is not read at all.
     std::pair<std::string, int64_t> encode(const std::string& source, bool is_bytes = false,
                                            const std::vector<std::string>& keep = {});
     /// a picture's or video's bytes kept (the same bytes again: the one file) -> its id, 32 hex digits of their
