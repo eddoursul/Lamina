@@ -85,9 +85,11 @@ struct Placement {
     std::vector<int> workers;
 };
 /// The host on the last of `cores` (physical_cores' lists) of the fastest class (`classes`, a core's performance
-/// class: higher faster, as Windows' EfficiencyClass and Linux's cpu_capacity; all alike on a CPU of one kind), so a
-/// hybrid CPU's host loop runs on a performance core; the workers on the others (the efficiency cores among them:
-/// they claim fewer jobs).  With `spare_first` and more than four cores the first core takes no thread.
+/// class: higher faster, as Windows' EfficiencyClass and Linux's cpu_capacity, the latter ranked within by the
+/// firmware's preferred cores, acpi_cppc/highest_perf; all alike on a CPU of one kind without a ranking), so a hybrid
+/// CPU's host loop runs on a performance core and a ranked CPU's on its best; the workers on the others (the
+/// efficiency cores among them: they claim fewer jobs).  With `spare_first` and more than four cores the first core
+/// takes no thread.
 Placement place_threads(const std::vector<std::vector<int>>& cores, const std::vector<int>& classes, bool spare_first);
 
 class ExpertPool;

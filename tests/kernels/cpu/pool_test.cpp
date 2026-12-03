@@ -283,6 +283,11 @@ int placement() {
     check("one kind: the last core", place_threads(one, std::vector<int>(8, 0), false), 14, {0, 2, 4, 6, 8, 10, 12});
     check("one kind, the first core spared", place_threads(one, std::vector<int>(8, 0), true), 14,
           {2, 4, 6, 8, 10, 12});
+    // a Ryzen 7 9700X's preferred cores under Linux (one cpu_capacity, acpi_cppc/highest_perf within it): the last of
+    // the best two
+    std::vector<int> ranked;
+    for (const int perf : {196, 176, 196, 181, 191, 186, 171, 166}) ranked.push_back(1024 * 65536 + perf);
+    check("one kind, ranked: the last of the best", place_threads(one, ranked, false), 4, {0, 2, 6, 8, 10, 12, 14});
     // a 14900K's layout: 8 P-cores with SMT (processors 0-15, class 1), then 16 E-cores (16-31, class 0)
     std::vector<std::vector<int>> hybrid = one;
     std::vector<int> hc(8, 1);

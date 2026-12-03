@@ -107,15 +107,25 @@ CoreList cores_and_classes() {
     // 5700X (8 cores, 16 threads, UD-Q4_K_XL on an RTX 3090) 15 workers decoded 51.3 tok/s, 7 on 7 cores 58.4.
     // Without sysfs (a container hiding it) each processor stays a core of its own, as before.  The classes: a
     // processor's cpu_capacity (Arm's big and little cores; some x86 hybrids), else Intel's hybrid lists (the E-cores
-    // in /sys/devices/cpu_atom/cpus).
+    // in /sys/devices/cpu_atom/cpus); within one, the firmware's ranking of the cores (ACPI CPPC's highest_perf:
+    // AMD's preferred cores, Intel's favored ones, a Ryzen AI 300's Zen 5 cores over its Zen 5c ones), whose best
+    // boost highest.  All alike, every core had one class and the host went to the last: on a Ryzen 7 9700X the
+    // least of its cores (highest_perf 166 against 196 for cores 0 and 2).  LAMINA_CORE_RANK=0: no ranking.
     cpu_set_t set;
     CPU_ZERO(&set);
     std::vector<int> atom;
     for (const int i : cpu_list(first_line("/sys/devices/cpu_atom/cpus"))) atom.push_back(i);
+    static const bool ranked = [] {
+        const char* v = std::getenv("LAMINA_CORE_RANK");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
     auto class_of = [&](int i) {
-        const std::string cap = first_line("/sys/devices/system/cpu/cpu" + std::to_string(i) + "/cpu_capacity");
-        if (!cap.empty()) return std::atoi(cap.c_str());
-        return std::find(atom.begin(), atom.end(), i) != atom.end() ? 0 : 1;
+        const std::string cpu = "/sys/devices/system/cpu/cpu" + std::to_string(i);
+        int kind = std::find(atom.begin(), atom.end(), i) != atom.end() ? 0 : 1;
+        if (const std::string cap = first_line(cpu + "/cpu_capacity"); !cap.empty()) kind = std::atoi(cap.c_str());
+        const int rank =
+            ranked ? std::clamp(std::atoi(first_line(cpu + "/acpi_cppc/highest_perf").c_str()), 0, 65535) : 0;
+        return kind * 65536 + rank;   // (cpu_capacity is at most 1024)
     };
     if (sched_getaffinity(0, sizeof set, &set) == 0) {
         std::map<std::string, size_t> core_at;
