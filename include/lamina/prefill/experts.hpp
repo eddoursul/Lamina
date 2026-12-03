@@ -12,8 +12,9 @@
 // Local: on the prompt path's own GPU and stream, reading the chunk's MoE input and adding into its MoE output there.
 // Remote: on another GPU. The first GPU copies the chunk's MoE input (FP16) to pinned host memory; the second copies it
 // in, computes the experts the first one's cache lacks - from its own cache when it holds them - and returns their sums
-// (FP16: they stay below ~20) the same way, while the first computes the experts its cache holds.  Neither GPU reads
-// the other's memory: Windows gives GeForce cards no peer access.  A remote runner without staging (`streams` false) is
+// (FP16: they stay below ~20) the same way, while the first computes the experts its cache holds.  Where the two GPUs
+// have peer access (core::PeerLinks; Windows gives GeForce cards none) the input and the sums cross by peer copies
+// instead, one buffer straight into the other (set_peer).  A remote runner without staging (`streams` false) is
 // a later tier's: it takes the experts its cache holds alone, from the same host copy of the input (set_host_input), so
 // the second GPU streams fewer (Prefill::set_helpers); on a card behind an x4 link its rows cross two such links, which
 // pays where the experts it spares the second GPU are large (UD-Q4_K_XL's: a 2-4K-token part 15% sooner; IQ3_S's 4-10%
@@ -119,19 +120,28 @@ public:
     /// Remote: its input comes from `host`, another remote runner's host_input (the stage's GPU fills it once for all
     /// of them), in place of a buffer of its own.  After init.
     void set_host_input(uint16_t* host);
+    /// Remote, before a layer's stage_input and run_layer calls: `input`, the caller's FP16 MoE input [T, n_embd] on
+    /// its GPU (init's main_device), which stage_input copies the rows from, and `sums`, the caller's FP16 buffer
+    /// [T, n_embd], which run_layer copies its sums into: peer copies, made by the card whose context has the other's
+    /// memory (core::PeerLinks).  Null: through host memory (host_input, host_sum).
+    void set_peer(const uint16_t* input, uint16_t* sums);
+    /// Whether set_peer gave it the caller's buffers: its sums reach the caller's own at piece_done
+    bool peer() const;
+    /// Its GPU (init's device)
+    int device() const;
     /// Whether its cache holds `layer`'s expert `e`.
     bool holds(int64_t layer, int32_t e) const;
     /// Remote, before run_layer of the same layer: rows [t0, t0 + rows) of the input, copied in once `ready` (an
-    /// event of the first GPU, recorded once host_input holds them) has passed; a chunk's rows in pieces, as they
-    /// reach host_input.
+    /// event of the first GPU, recorded once host_input holds them, or with set_peer's input once they are written
+    /// there) has passed; a chunk's rows in pieces, as they reach host_input or are written.
     void stage_input(int64_t t0, int64_t rows, cudaEvent_t ready);
 
     /// Layer `layer` of a chunk of T tokens, the rows `pass` holds of tokens [t_begin, t_end): each row times its
     /// weight adds to its token's sum.  Local: reads `input` [T, n_embd] (FP16) and adds into `sum` [T, n_embd],
     /// queued on the prompt path's stream.  Remote: `input` and `sum` are null, the input came through stage_input,
-    /// and the sums of [t_begin, t_end) reach host_sum in pieces of `piece` rows (t_begin a multiple of it),
-    /// piece_done(k) recorded as piece k lands; a layer's calls cover [0, T) in order.  Returns once the work is
-    /// queued.
+    /// and the sums of [t_begin, t_end) reach host_sum (with set_peer the caller's sums buffer) in pieces of `piece`
+    /// rows (t_begin a multiple of it), piece_done(k) recorded as piece k lands; a layer's calls cover [0, T) in
+    /// order.  Returns once the work is queued.
     bool run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t t_end, const ExpertPass& pass, int64_t piece,
                    const uint16_t* input, float* sum, std::string& err);
     cudaEvent_t piece_done(int64_t k) const;

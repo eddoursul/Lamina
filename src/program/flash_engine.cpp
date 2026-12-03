@@ -1671,11 +1671,16 @@ int FlashEngine::make_tiers() {
         for (int t = 0; t < n_tiers; ++t) rv.tier_gpus.push_back(tiers[(size_t) t].gpu.device());
         rv.second_gpu = n_tiers > 0 ? rv.tier_gpus[0] : -1;
         // the pairs' peer access (core::PeerLinks): each tier's rows to the main GPU, and the prompt path's copies
-        // both ways (its share, the prompt split's stages)
+        // both ways (its share, the prompt split's stages); with three stages the middle one's with the second GPU
+        // too (its residual on to the last stage, its share of the experts it lacks)
         std::vector<std::pair<int, int>> crossings;
         for (const int dev : rv.tier_gpus) {
             crossings.emplace_back(dev, rv.main_gpu);
             crossings.emplace_back(rv.main_gpu, dev);
+        }
+        if (n_tiers >= 2 && rv.prompt_split > 0 && o.prompt_split2 > rv.prompt_split) {
+            crossings.emplace_back(rv.tier_gpus[1], rv.tier_gpus[0]);
+            crossings.emplace_back(rv.tier_gpus[0], rv.tier_gpus[1]);
         }
         if (!crossings.empty())
             lamina::core::PeerLinks::get().setup(crossings, "the GPU tiers' rows and the prompt path's copies");

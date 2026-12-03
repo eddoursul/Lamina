@@ -5,6 +5,7 @@
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/layout.hpp"
+#include "lamina/core/peer_link.hpp"
 #include "lamina/kernels/cvec.hpp"
 #include "lamina/kernels/dequant_bf16.hpp"
 #include "lamina/kernels/kv_q4.hpp"
@@ -216,6 +217,8 @@ struct Prefill::Impl {
     const int32_t* host_res = nullptr;
     ExpertRunner* offload = nullptr;
     std::vector<ExpertRunner*> helpers;   // set_helpers: other GPUs' runners for the experts their caches hold
+    int dev = 0;                          // its GPU
+    bool host_in = true;   // a runner on another GPU takes the MoE input from host memory (ChunkRun::peer_runners)
     ExpertRunner local;
     int64_t max_chunk = 0, T = 0;   // T: the chunk the buffers are bound for
     lamina::kernels::QsaShapes s;
@@ -377,6 +380,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::NativeEmbed& embed, 
     }
     int dev = 0;
     cudaGetDevice(&dev);
+    m.dev = dev;
     if (mmq::built()) m.mmq = std::make_unique<mmq::Context>();
     m.gemm.init(stream);
     return m.local.init(dev, dev, stream, src, cache, host_res, NE, max_chunk, offload == nullptr, err);
@@ -589,6 +593,7 @@ private:
     bool gdn_mixer(int64_t l, const core::LayerView& v, int64_t t0);
     bool qsa_mixer(int64_t l, const core::LayerView& v, int64_t t0);
     bool router(const core::LayerView& v, int64_t t0);
+    void peer_runners();
     bool routing_wait();
     void stage_inputs();
     bool group(int64_t l);
@@ -693,6 +698,7 @@ bool Prefill::ChunkRun::run() {
         return false;
     }
     if (ple_on && n > 0) ple_start(0, 0);
+    peer_runners();
     if (L0 > 0 && (int64_t) m.in_ev.size() < (std::min(m.T, n) + SUB - 1) / SUB) {
         err = "prefill: the second stage's residual has no events";
         return false;
@@ -980,13 +986,18 @@ bool Prefill::ChunkRun::sub_chunk(int64_t l, const core::LayerView& v, bool qsa,
         if (!wfn) return false;
         gr_write_norm_rs(b.R + t0 * D, b.bo, b.inj_a, HC, (const float*) wfn->data, EPS, b.rs, b.xn16, P, m.cs);
     }
-    // ---- the FFN half's input is ready: its trip to the other GPUs starts here (one host copy)
+    // ---- the FFN half's input is ready: its trip to the other GPUs starts here, through one host copy, or where
+    // each of them has peer access to this GPU by the copies their streams make once it is written (peer_runners)
     if (m.offload || !m.helpers.empty()) {
-        cudaEventRecord(m.ev_mixed, m.cs);
-        cudaStreamWaitEvent(m.xfer, m.ev_mixed, 0);
-        cudaMemcpyAsync((m.offload ? m.offload : m.helpers[0])->host_input() + t0 * N, mixed_h, (size_t) P * N * 2,
-                        cudaMemcpyDeviceToHost, m.xfer);
-        cudaEventRecord(m.ev_in[(size_t) (t0 / SUB)], m.xfer);   // on to the other GPUs (stage_inputs)
+        if (m.host_in) {
+            cudaEventRecord(m.ev_mixed, m.cs);
+            cudaStreamWaitEvent(m.xfer, m.ev_mixed, 0);
+            cudaMemcpyAsync((m.offload ? m.offload : m.helpers[0])->host_input() + t0 * N, mixed_h, (size_t) P * N * 2,
+                            cudaMemcpyDeviceToHost, m.xfer);
+            cudaEventRecord(m.ev_in[(size_t) (t0 / SUB)], m.xfer);   // on to the other GPUs (stage_inputs)
+        } else {
+            cudaEventRecord(m.ev_in[(size_t) (t0 / SUB)], m.cs);
+        }
     }
     return router(v, t0);
 }
@@ -1129,11 +1140,38 @@ bool Prefill::ChunkRun::router(const core::LayerView& v, int64_t t0) {
     return true;
 }
 
-// ---- until the routing is in host memory: each sub-chunk's input on to the other GPUs once it is in host memory
-// (queued ahead, its copy would hold up that GPU's copy engine, which runs copies in submission order, whatever
-// their stream), and the copies ahead, at most two pieces queued.  The last sub-chunk's input lands there ~1 ms after
-// the routing (a 2K-token sub-chunk's 10 MB over this GPU's x4 link): the experts are queued without waiting for it,
-// but for the passes that read it (run_experts)
+// ---- the runners on other GPUs: each one's input and sums by peer copies where its GPU and this one have peer access
+// (core::PeerLinks: one buffer straight into the other, made by the card whose context has the other's memory; for
+// the sums no new wait - the copy of a layer's piece into this GPU's buffer follows the rows of that layer the pass
+// read, which this GPU wrote after it had read the layer before's), else through host memory.  LAMINA_P2P_SHARE=0
+// (an A/B): through host memory, as without peer access
+void Prefill::ChunkRun::peer_runners() {
+    static const bool share_peer = [] {
+        const char* v = std::getenv("LAMINA_P2P_SHARE");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    const core::PeerLinks& pl = core::PeerLinks::get();
+    auto direct = [&](const ExpertRunner* r) {
+        return share_peer && pl.maker(m.dev, r->device()) >= 0 && pl.maker(r->device(), m.dev) >= 0;
+    };
+    m.host_in = false;
+    if (m.offload) {
+        const bool p = direct(m.offload);
+        m.offload->set_peer(p ? b.mixed_h : nullptr, p ? b.sums : nullptr);
+        m.host_in = m.host_in || !p;
+    }
+    for (size_t h = 0; h < m.helpers.size(); ++h) {
+        const bool p = direct(m.helpers[h]);
+        m.helpers[h]->set_peer(p ? b.mixed_h : nullptr, p ? b.hsums[h] : nullptr);
+        m.host_in = m.host_in || !p;
+    }
+}
+
+// ---- until the routing is in host memory: each sub-chunk's input on to the other GPUs once it is in host memory, or
+// by peer copies once it is written (peer_runners) - queued ahead, its copy would hold up that GPU's copy engine,
+// which runs copies in submission order, whatever their stream - and the copies ahead, at most two pieces queued.  The
+// last sub-chunk's input lands there ~1 ms after the routing (a 2K-token sub-chunk's 10 MB over this GPU's x4 link):
+// the experts are queued without waiting for it, but for the passes that read it (run_experts)
 bool Prefill::ChunkRun::routing_wait() {
     cudaEventRecord(m.ev_routed, m.cs);
     n_sub = (T + SUB - 1) / SUB;
@@ -1162,7 +1200,7 @@ bool Prefill::ChunkRun::routing_wait() {
     return paced_ok;
 }
 
-// the sub-chunks' FFN inputs that have reached host memory, in order, on to the other GPUs
+// the sub-chunks' FFN inputs that have reached host memory (or are written here), in order, on to the other GPUs
 void Prefill::ChunkRun::stage_inputs() {
     while (k_in < n_sub) {
         const cudaError_t q = cudaEventQuery(m.ev_in[(size_t) k_in]);
@@ -1303,14 +1341,18 @@ void Prefill::ChunkRun::moe_out() {
     if (m.offload || !m.helpers.empty()) {
         for (int64_t t0 = 0; t0 < T; t0 += SUB) {
             const size_t bytes = (size_t) std::min(SUB, T - t0) * N * 2;
+            // (a runner on peer copies has put its sums into this GPU's buffer by then)
             if (m.offload) {
                 cudaStreamWaitEvent(m.xsum, m.offload->piece_done(t0 / SUB), 0);
-                cudaMemcpyAsync(b.sums + t0 * N, m.offload->host_sum() + t0 * N, bytes, cudaMemcpyHostToDevice, m.xsum);
+                if (!m.offload->peer())
+                    cudaMemcpyAsync(b.sums + t0 * N, m.offload->host_sum() + t0 * N, bytes, cudaMemcpyHostToDevice,
+                                    m.xsum);
             }
             for (size_t h = 0; h < m.helpers.size(); ++h) {
                 cudaStreamWaitEvent(m.xsum, m.helpers[h]->piece_done(t0 / SUB), 0);
-                cudaMemcpyAsync(b.hsums[h] + t0 * N, m.helpers[h]->host_sum() + t0 * N, bytes, cudaMemcpyHostToDevice,
-                                m.xsum);
+                if (!m.helpers[h]->peer())
+                    cudaMemcpyAsync(b.hsums[h] + t0 * N, m.helpers[h]->host_sum() + t0 * N, bytes,
+                                    cudaMemcpyHostToDevice, m.xsum);
             }
             cudaEventRecord(m.ev_piece[(size_t) (t0 / SUB)], m.xsum);
         }

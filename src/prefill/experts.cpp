@@ -126,6 +126,15 @@ struct ExpertRunner::Impl {
     int up_cur = 0;
     uint16_t *h_input = nullptr, *h_sum = nullptr;
     bool own_input = true;   // h_input is its own (set_host_input: another runner's)
+    // set_peer: the caller's input rows and sums buffer on its GPU (`main`), crossed by peer copies (null: through
+    // h_input and h_sum), each way on a stream of its own (made at the first set_peer): over the slower link a copy
+    // takes ~8x the staging's leg on this GPU's, and on `s` the two ways and the products would run one after the
+    // other where the staging's legs on the caller's GPU ran beside them.  in_ev[k]: piece k of the input is here;
+    // sum_ev[k]: piece k of the sums is in `input` (in FP16), and piece_ev[k] then after their copy out
+    const uint16_t* peer_in = nullptr;
+    uint16_t* peer_sum = nullptr;
+    cudaStream_t px_in = nullptr, px_out = nullptr;
+    std::vector<cudaEvent_t> in_ev, sum_ev;
     // a layer's blobs copied ahead: at pre_off[e] in `pre` (-1: not there), covered by event pre_ev[pre_grp[e]] (its
     // piece); pre_list the experts to copy in order, pre_next the next one, pre_at the area's next free byte
     uint8_t* pre = nullptr;
@@ -193,6 +202,14 @@ ExpertRunner::~ExpertRunner() {
     OnDevice on(m.dev, m.remote, m.main);
     if (m.s) cudaStreamSynchronize(m.s);
     if (m.copy) cudaStreamSynchronize(m.copy);
+    for (cudaStream_t x : {m.px_in, m.px_out})
+        if (x) {
+            cudaStreamSynchronize(x);
+            cudaStreamDestroy(x);
+        }
+    for (auto* v : {&m.in_ev, &m.sum_ev})
+        for (cudaEvent_t e : *v)
+            if (e) cudaEventDestroy(e);
     for (int i = 0; i < SLOTS; ++i) {
         if (m.copied[i]) cudaEventDestroy(m.copied[i]);
         if (m.used[i]) cudaEventDestroy(m.used[i]);
@@ -478,6 +495,34 @@ void ExpertRunner::set_host_input(uint16_t* host) {
     m.own_input = false;
 }
 
+void ExpertRunner::set_peer(const uint16_t* input, uint16_t* sums) {
+    Impl& m = *impl_;
+    m.peer_in = m.remote ? input : nullptr;
+    m.peer_sum = m.remote ? sums : nullptr;
+    if ((m.peer_in == nullptr && m.peer_sum == nullptr) || m.px_in != nullptr) return;
+    OnDevice on(m.dev, m.remote, m.main);
+    int least = 0, greatest = 0;   // (the runner's own work goes first: s's priority)
+    cudaDeviceGetStreamPriorityRange(&least, &greatest);
+    const size_t pieces = (size_t) ((m.max_chunk + kInputPieceTokens - 1) / kInputPieceTokens);
+    bool ok = cudaStreamCreateWithPriority(&m.px_in, cudaStreamNonBlocking, greatest) == cudaSuccess &&
+              cudaStreamCreateWithPriority(&m.px_out, cudaStreamNonBlocking, greatest) == cudaSuccess;
+    m.in_ev.assign(pieces, nullptr);
+    m.sum_ev.assign(pieces, nullptr);
+    for (auto* v : {&m.in_ev, &m.sum_ev})
+        for (cudaEvent_t& e : *v) ok = ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
+    while (ok && m.piece_ev.size() < pieces) {
+        m.piece_ev.push_back(nullptr);
+        ok = cudaEventCreateWithFlags(&m.piece_ev.back(), cudaEventDisableTiming) == cudaSuccess;
+    }
+    if (!ok) {   // (through host memory, as without peer access)
+        (void) cudaGetLastError();
+        m.peer_in = nullptr;
+        m.peer_sum = nullptr;
+    }
+}
+bool ExpertRunner::peer() const { return impl_->peer_sum != nullptr; }
+int ExpertRunner::device() const { return impl_->dev; }
+
 bool ExpertRunner::holds(int64_t layer, int32_t e) const {
     const Impl& m = *impl_;
     return m.res != nullptr && m.cache != nullptr && m.res[(size_t) layer * (size_t) m.n_expert + (size_t) e] >= 0;
@@ -488,6 +533,15 @@ cudaEvent_t ExpertRunner::piece_done(int64_t k) const { return impl_->piece_ev[(
 void ExpertRunner::stage_input(int64_t t0, int64_t rows, cudaEvent_t ready) {
     Impl& m = *impl_;
     OnDevice on(m.dev, m.remote, m.main);
+    if (m.peer_in != nullptr) {   // (the copy goes to the card whose context has the other's memory)
+        // on its stream, once the rows are written there and the last layer's sums have left this piece of `input`
+        const size_t k = (size_t) (t0 / kInputPieceTokens);
+        if (k < m.piece_ev.size()) cudaStreamWaitEvent(m.px_in, m.piece_ev[k], 0);
+        cudaStreamWaitEvent(m.px_in, ready, 0);
+        cudaMemcpyPeerAsync(m.input + t0 * N, m.dev, m.peer_in + t0 * N, m.main, (size_t) rows * N * 2, m.px_in);
+        cudaEventRecord(m.in_ev[k], m.px_in);
+        return;
+    }
     cudaStreamWaitEvent(m.s, ready, 0);   // behind the previous layer's sums, which pass through `input`
     cudaMemcpyAsync(m.input + t0 * N, m.h_input + t0 * N, (size_t) rows * N * 2, cudaMemcpyHostToDevice, m.s);
 }
@@ -632,6 +686,9 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
         bounds_at[b] = n_adds;   // MMQ: the batch's experts' rows, from the batch's first
         for (size_t j = batches[b].first; j <= batches[b].second; ++j) h_adds[n_adds++] = off[j] - r0;
     }
+    if (m.peer_in != nullptr)   // (set_peer: the input's pieces this pass reads, copied on their own stream)
+        for (int64_t k = t_begin / kInputPieceTokens; k * kInputPieceTokens < t_end; ++k)
+            cudaStreamWaitEvent(m.s, m.in_ev[(size_t) k], 0);
     if (m.remote && t_begin == 0) cudaEventRecord(m.t0, m.s);
     const uint16_t* in = m.remote ? m.input : input;
     float* out = m.remote ? m.sum : sum;
@@ -836,6 +893,15 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
                 cudaEventCreateWithFlags(&m.piece_ev.back(), cudaEventDisableTiming);
             }
             sums_to_f16(m.sum + t0 * N, m.input + t0 * N, n * N, m.s);
+            if (m.peer_sum != nullptr) {
+                // into the caller's buffer, whose last reader - its write of the layer before - came before the rows
+                // of this layer this pass read, on its stream: the next pass goes on meanwhile
+                cudaEventRecord(m.sum_ev[(size_t) k], m.s);
+                cudaStreamWaitEvent(m.px_out, m.sum_ev[(size_t) k], 0);
+                cudaMemcpyPeerAsync(m.peer_sum + t0 * N, m.main, m.input + t0 * N, m.dev, (size_t) n * N * 2, m.px_out);
+                cudaEventRecord(m.piece_ev[(size_t) k], m.px_out);
+                continue;
+            }
             cudaMemcpyAsync(m.h_sum + t0 * N, m.input + t0 * N, (size_t) n * N * 2, cudaMemcpyDeviceToHost, m.s);
             cudaEventRecord(m.piece_ev[(size_t) k], m.s);
         }
