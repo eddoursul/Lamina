@@ -3,7 +3,10 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cstdlib>
 #include <mutex>
+#include <utility>
 
 namespace lamina::core {
 namespace {
@@ -66,6 +69,32 @@ const Api& api() {
     return a;
 }
 
+// The ranges reserved and not released, and the readers of each card's memory (vmm_peer): (owner, reader).  Never
+// destroyed, as the Api: ranges are released from static destructors at exit
+struct Registry {
+    std::mutex mu;
+    std::vector<VmmRange*> ranges;
+    std::vector<std::pair<int, int>> readers;
+};
+Registry& registry() {
+    static Registry& r = *new Registry;
+    return r;
+}
+bool peer_vmm() {
+    static const bool on = [] {
+        const char* v = std::getenv("LAMINA_P2P_VMM");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+CUmemAccessDesc rw(int dev) {
+    CUmemAccessDesc d{};
+    d.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    d.location.id = dev;
+    d.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    return d;
+}
+
 /// The device a chunk is made on and a range is opened to: the current one (the first one's where it cannot be
 /// asked), so a range reserved and mapped with another card current is that card's
 int current_device(const Api& a) {
@@ -80,6 +109,26 @@ int current_device(const Api& a) {
 }   // namespace
 
 bool vmm_available() { return api().ok; }
+
+void vmm_peer(int owner, int reader, bool on) {
+    if (!api().ok || owner == reader || owner < 0 || reader < 0 || !peer_vmm()) return;
+    Registry& g = registry();
+    const std::lock_guard<std::mutex> lk(g.mu);
+    const auto it = std::find(g.readers.begin(), g.readers.end(), std::make_pair(owner, reader));
+    if (!on) {   // (the chunks mapped keep it: a path asks PeerLinks before it reaches across)
+        if (it != g.readers.end()) g.readers.erase(it);
+        return;
+    }
+    if (it != g.readers.end()) return;
+    g.readers.emplace_back(owner, reader);
+    int cur = 0;
+    if (cudaGetDevice(&cur) != cudaSuccess) cur = -1;
+    (void) cudaSetDevice(owner);
+    for (VmmRange* r : g.ranges)
+        if (r->dev_ == owner) r->grant_mapped(reader);
+    if (cur >= 0) (void) cudaSetDevice(cur);
+    (void) cudaGetLastError();
+}
 uint64_t vmm_granularity() { return api().ok ? api().gran : 0; }
 
 VmmChunk vmm_chunk_new() {
@@ -106,12 +155,21 @@ bool VmmRange::reserve(uint64_t bytes) {
     CUdeviceptr p = 0;
     if (a.reserve(&p, (size_t) (n * a.gran), 0, 0, 0) != CUDA_SUCCESS) return false;
     base_ = (unsigned long long) p;
+    dev_ = current_device(a);
     h_.assign((size_t) n, 0);
+    Registry& g = registry();
+    const std::lock_guard<std::mutex> lk(g.mu);
+    g.ranges.push_back(this);
     return true;
 }
 
 void VmmRange::release() {
     if (base_ == 0) return;
+    {
+        Registry& g = registry();
+        const std::lock_guard<std::mutex> lk(g.mu);
+        g.ranges.erase(std::remove(g.ranges.begin(), g.ranges.end(), this), g.ranges.end());
+    }
     const Api& a = api();
     for (int64_t i = 0; i < chunks(); ++i) vmm_chunk_free(unmap(i));
     a.free_va((CUdeviceptr) base_, (size_t) ((uint64_t) h_.size() * a.gran));
@@ -137,12 +195,33 @@ bool VmmRange::map_one(int64_t i, VmmChunk h) {
 bool VmmRange::set_access(int64_t lo, int64_t hi) {
     if (hi <= lo) return true;
     const Api& a = api();
-    CUmemAccessDesc d{};
-    d.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    d.location.id = current_device(a);
-    d.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    return a.access((CUdeviceptr) (base_ + (uint64_t) lo * a.gran), (size_t) ((uint64_t) (hi - lo) * a.gran), &d, 1) ==
-           CUDA_SUCCESS;
+    std::vector<CUmemAccessDesc> d{rw(current_device(a))};   // its card's, then its readers' (vmm_peer)
+    {
+        Registry& g = registry();
+        const std::lock_guard<std::mutex> lk(g.mu);
+        for (const auto& [owner, reader] : g.readers)
+            if (owner == dev_) d.push_back(rw(reader));
+    }
+    const CUdeviceptr at = (CUdeviceptr) (base_ + (uint64_t) lo * a.gran);
+    const size_t n = (size_t) ((uint64_t) (hi - lo) * a.gran);
+    // (a reader the driver refuses here leaves the chunks to the card alone: copies to it go through host memory)
+    return a.access(at, n, d.data(), d.size()) == CUDA_SUCCESS ||
+           (d.size() > 1 && a.access(at, n, d.data(), 1) == CUDA_SUCCESS);
+}
+
+void VmmRange::grant_mapped(int reader) {
+    const Api& a = api();
+    const CUmemAccessDesc d = rw(reader);
+    for (int64_t i = 0; i < chunks();) {   // a run of mapped chunks at a time
+        if (!mapped(i)) {
+            ++i;
+            continue;
+        }
+        int64_t j = i;
+        while (j < chunks() && mapped(j)) ++j;
+        (void) a.access((CUdeviceptr) (base_ + (uint64_t) i * a.gran), (size_t) ((uint64_t) (j - i) * a.gran), &d, 1);
+        i = j;
+    }
 }
 
 bool VmmRange::commit_run(int64_t lo, int64_t hi) {

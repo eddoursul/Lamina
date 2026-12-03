@@ -12,6 +12,13 @@ namespace lamina::core {
 /// A physical chunk: the driver's allocation handle (CUmemGenericAllocationHandle); 0 = none.
 using VmmChunk = unsigned long long;
 
+/// Card `reader`'s context has card `owner`'s memory (peer access, core::PeerLinks) or no longer has it: a range is
+/// readable and writable by its card and by every reader of that card - the chunks mapped from now on, and with `on`
+/// those of the ranges mapped already - since cudaDeviceEnablePeerAccess leaves virtual memory out (its access is
+/// cuMemSetAccess's alone: without it a peer's kernels fault on the range, and the driver stages a copy between the
+/// cards through host memory).  LAMINA_P2P_VMM=0 (an A/B): the card alone, as before.
+void vmm_peer(int owner, int reader, bool on);
+
 /// The device current at the first call supports it and the entry points resolved.
 bool vmm_available();
 /// The chunk size (0 when not available): that device's (the cards of one PC have had one size).
@@ -43,12 +50,16 @@ public:
     VmmChunk unmap(int64_t i);
 
 private:
+    friend void vmm_peer(int owner, int reader, bool on);
     bool map_one(int64_t i, VmmChunk h);
+    /// The mapped chunks readable and writable by `reader` too (vmm_peer)
+    void grant_mapped(int reader);
     bool set_access(int64_t lo, int64_t hi);
     /// Readable and writable [lo, hi) (all newly mapped); when that fails they are unmapped and freed again, so no
     /// chunk counts as mapped without access.
     bool commit_run(int64_t lo, int64_t hi);
     unsigned long long base_ = 0;
+    int dev_ = -1;              // its card (reserve's current one)
     std::vector<VmmChunk> h_;   // per chunk: its physical chunk, 0 = unmapped
 };
 

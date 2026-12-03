@@ -22,6 +22,7 @@
 #include <sstream>
 
 #include "lamina/core/gpu_select.hpp"
+#include "lamina/core/vmm.hpp"
 #include "lamina/platform/notice.hpp"
 #include "lamina/platform/spawn.hpp"
 
@@ -97,8 +98,9 @@ cudaError_t access(int x, int y, bool on) {
     e = on ? cudaDeviceEnablePeerAccess(y, 0) : cudaDeviceDisablePeerAccess(y);
     if (e == cudaErrorPeerAccessAlreadyEnabled || e == cudaErrorPeerAccessNotEnabled) {
         (void) cudaGetLastError();
-        return cudaSuccess;
+        e = cudaSuccess;
     }
+    if (e == cudaSuccess) vmm_peer(y, x, on);   // (y's virtual memory ranges too: theirs is cuMemSetAccess's)
     return e;
 }
 

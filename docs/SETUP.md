@@ -351,7 +351,10 @@ while its own copies ran at its link's 6.4-6.6.
   between them, both ways (the card behind a chipset above).
 
 The log says each pair's setting with its times (`GPU 1 and GPU 0: peer copies made by GPU 0 ...`); `lamina check`
-lists every two of the PC's cards as `auto` finds them. The paths that take it:
+lists every two of the PC's cards as `auto` finds them. CUDA's virtual memory - the expert cache and the K/V with
+`--kv-grow`, Inkling 2's cells, Hy4-flash's slots - takes no peer access from the pair's setting: the engine gives each
+of its ranges to the cards whose contexts have that card's memory as it maps them (without it the driver stages a copy
+from the range through host memory, and a kernel of the other card cannot read it). The paths that take it:
 
 - Qwen3.6 and Qwen3.8-27B: the layer split's hand-offs, peer copies.
 - Qwen3.8-Flash-Next: a GPU tier whose kernels reach the main GPU's memory stores its rows of a verify window there
