@@ -1062,16 +1062,32 @@ bool Vision::in_use(const std::string& file) {
 
 std::pair<std::string, int64_t> Vision::encode(const std::string& source, bool is_bytes,
                                                const std::vector<std::string>& keep) {
-    const std::string data = normalize(is_bytes ? source : load(source));
-    const std::string key = sha256_hex(data).substr(0, 32);
+    // looked for by the bytes it came as first: a picture normalize() changes (a JPEG turned upright by its EXIF tag,
+    // a format converted) is not decoded again each time a chat app sends the conversation with it
+    std::string loaded;
+    const std::string& raw = is_bytes ? source : (loaded = load(source));
+    const std::string sent = sha256_hex(raw).substr(0, 32);
+    const auto find = [&](const std::string& k) -> Picture* {   // (mu_ held) made the most recently used
+        for (auto it = cache_.begin(); it != cache_.end(); ++it)
+            if (it->key == k || it->sent == k) {
+                Picture hit = std::move(*it);
+                cache_.erase(it);
+                cache_.push_back(std::move(hit));
+                return &cache_.back();
+            }
+        return nullptr;
+    };
+    {
+        const std::lock_guard<std::mutex> lk(mu_);
+        if (const Picture* hit = find(sent)) return hit->enc;
+    }
+    const std::string data = normalize(raw);
+    const std::string key = data == raw ? sent : sha256_hex(data).substr(0, 32);
     std::lock_guard<std::mutex> lk(mu_);
-    for (auto it = cache_.begin(); it != cache_.end(); ++it)
-        if (it->first == key) {
-            auto hit = *it;   // most recently used last
-            cache_.erase(it);
-            cache_.push_back(hit);
-            return hit.second;
-        }
+    if (Picture* hit = find(key)) {   // the same picture as other bytes
+        hit->sent = sent;
+        return hit->enc;
+    }
     const fs::path out = u8_path(dir) / (key + ".sve");
     int64_t ntok = 0;
 #if LAMINA_VISION
@@ -1101,13 +1117,13 @@ std::pair<std::string, int64_t> Vision::encode(const std::string& source, bool i
     throw std::invalid_argument(std::string("the image could not be read: ") + vision_not_built());
 #endif
     const std::pair<std::string, int64_t> result{u8_str(out), ntok};
-    cache_.push_back({key, result});
+    cache_.push_back({key, sent, result});
     std::vector<std::string> held = keep;
     held.push_back(u8_str(out));
     for (auto it = cache_.begin(); it != cache_.end() && cache_.size() > 64;) {   // oldest first, never one in use
-        if (std::find(held.begin(), held.end(), it->second.first) == held.end() && !in_use(it->second.first)) {
+        if (std::find(held.begin(), held.end(), it->enc.first) == held.end() && !in_use(it->enc.first)) {
             std::error_code ec;
-            fs::remove(u8_path(it->second.first), ec);
+            fs::remove(u8_path(it->enc.first), ec);
             it = cache_.erase(it);
         } else {
             ++it;

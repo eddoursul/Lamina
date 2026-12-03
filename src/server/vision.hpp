@@ -139,10 +139,15 @@ private:
     Lend lender_;
     std::function<void()> unlender_;
     std::atomic<bool> alive_{false};
-    std::mutex mu_;                                                                ///< the encoder and the cache:
-                                                                                   ///< a picture at a time
-    std::vector<std::pair<std::string, std::pair<std::string, int64_t>>> cache_;   ///< key -> (file,
-                                                                                   ///< tokens), oldest first
+    std::mutex mu_;   ///< the encoder and the cache:
+                      ///< a picture at a time
+    /// an encoded picture: `key` the hash of the bytes the encoder reads (its file's name), `sent` that of the bytes a
+    /// request last sent it as (where normalize() changed them: a JPEG turned upright, a format converted)
+    struct Picture {
+        std::string key, sent;
+        std::pair<std::string, int64_t> enc;   ///< (file, tokens)
+    };
+    std::vector<Picture> cache_;   ///< oldest first
     /// a video's rows and plan
     struct VideoEntry {
         EncodedMedium enc;

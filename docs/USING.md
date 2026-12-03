@@ -191,7 +191,8 @@ With an image projector beside the model (or a config's `vision` section), OpenA
 to 1,024 tokens each in the presets (a 640x480 photo is ~300; Inkling 2 Mini's are not resized: a token a 40 x 40 px
 patch, up to 4,096). JPEG, PNG, BMP and GIF are read as they are; under Windows WebP, TIFF, AVIF and others are
 converted to PNG first (Windows' decoders), elsewhere refused. A picture is encoded once, also when a chat app sends it
-again every turn. On Windows a file path can be a network share's (`\\host\share\x.png` or `file://host/share/x.png`),
+again every turn; a picture sent again is found by its bytes, so one that was turned upright or converted is not
+decoded again either. On Windows a file path can be a network share's (`\\host\share\x.png` or `file://host/share/x.png`),
 read with the account the server runs under; elsewhere, mount the share and name the file by its path there.
 
 By default the encoder runs on the engine's main GPU in VRAM it borrows from the engine for each new picture, so the
