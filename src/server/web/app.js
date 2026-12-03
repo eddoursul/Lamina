@@ -103,8 +103,8 @@ let health = {model: "lamina", images: false, videos: false, max_context: 0};
 async function loadHealth() {
   try {
     health = await (await fetch("health")).json();
-    $("attach-btn").title = health.videos ? "Attach a text file, a picture or a video (or drop it here)"
-                          : health.images ? "Attach a text file or a picture (or drop it here)"
+    $("attach-btn").title = health.videos ? "Attach a text file, a picture or a video (or drop it, or a link to one, here)"
+                          : health.images ? "Attach a text file or a picture (or drop it, or a link to one, here)"
                                           : "Attach a text file (or drop it here)";
     $("chat-empty-sub").textContent = `${health.model} runs on this PC. Nothing leaves it.`;
     $("tab-btn-images").hidden = !health.image_generation;
@@ -636,12 +636,15 @@ let settings = {...DEFAULTS, ...store.get("sampling", {})};
 if (samplingUntouched(settings)) settings.temperature = DEFAULTS.temperature;
 let messages = store.get("chat", []);
 // {kind: image | video | file, name, and a picture's or video's file, its object URL (shown) and its upload ({id,
-// url}: the server's reference, once sent), or a text file's text}
+// url}: the server's reference, once sent), or its link (a remote http(s) URL: shown and sent as it is, the browser's
+// cache its own), or a text file's text}
 let attachments = [];
 let busy = null;                      // {controller, msg}
 
 function saveChat() {
-  store.set("chat", messages.map((m) => ({...m, images: (m.images || []).map((i) => ({name: i.name, kind: i.kind})),
+  // a picture's or video's link is kept (it is sent and shown as before); a file's bytes are not
+  store.set("chat", messages.map((m) => ({...m, images: (m.images || []).map((i) => ({name: i.name, kind: i.kind,
+                                                                                          ...(i.link ? {link: i.link} : {})})),
                                            files: (m.files || []).map((f) => ({name: f.name}))})));
 }
 function timeStr(t) { return new Date(t).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}); }
@@ -667,8 +670,9 @@ function msgEl(m, i) {
       const wrap = document.createElement("div");
       wrap.className = "msg-images";
       for (const im of m.images) {
-        if (im.url && im.kind === "video") { const v = document.createElement("video"); v.src = im.url; v.controls = true; v.muted = true; v.title = im.name || "video"; wrap.appendChild(v); }
-        else if (im.url) { const img = document.createElement("img"); img.src = im.url; img.alt = im.name || "image"; wrap.appendChild(img); }
+        const src = im.url || im.link;   // (a link: the browser loads it, from its cache where it has it)
+        if (src && im.kind === "video") { const v = document.createElement("video"); v.src = src; v.controls = true; v.muted = true; v.title = im.name || "video"; wrap.appendChild(v); }
+        else if (src) { const img = document.createElement("img"); img.src = src; img.alt = im.name || "image"; wrap.appendChild(img); }
         else { const c = document.createElement("span"); c.className = "chip"; c.innerHTML = icon("image", "st-icon st-icon--sm"); c.append(im.name || im.kind || "image"); wrap.appendChild(c); }
       }
       el.appendChild(wrap);
@@ -803,11 +807,13 @@ function apiMessages() {
   const out = [];
   for (const m of messages) {
     if (m.role === "user") {
-      const imgs = (m.images || []).filter((i) => i.upload);   // (a chat restored from storage keeps no files)
+      // a link as it is (the server fetches it in the turn it is new, never again), an upload by its reference (a
+      // chat restored from storage keeps no files)
+      const imgs = (m.images || []).filter((i) => i.link || i.upload);
       const text = userText(m);
       out.push({role: "user", content: imgs.length ? [{type: "text", text},
-        ...imgs.map((i) => (i.kind === "video" ? {type: "video_url", video_url: {url: i.upload.url}}
-                                               : {type: "image_url", image_url: {url: i.upload.url}}))] : text});
+        ...imgs.map((i) => (i.kind === "video" ? {type: "video_url", video_url: {url: i.link || i.upload.url}}
+                                               : {type: "image_url", image_url: {url: i.link || i.upload.url}}))] : text});
     } else if (!(busy && busy.msg === m)) {            // the answer being asked for now is not history yet
       out.push(...assistantMessages(m));
     }
@@ -857,7 +863,7 @@ async function failure(r) {
 async function uploadMedia(signal) {
   for (const m of messages) {
     for (const im of m.role === "user" ? m.images || [] : []) {
-      if (!im.file) continue;
+      if (!im.file) continue;   // (a link is not uploaded)
       if (im.upload) {
         const r = await fetch(`v1/media/${im.upload.id}`, {headers: headers(), signal});
         if (r.ok) continue;
@@ -1058,24 +1064,52 @@ function renderAttachments() {
     const x = document.createElement("button");
     x.type = "button"; x.className = "st-btn st-btn--icon"; x.setAttribute("aria-label", "Remove");
     x.innerHTML = icon("trash");
-    x.onclick = () => { if (a.url) URL.revokeObjectURL(a.url); attachments.splice(i, 1); renderAttachments(); };
+    x.onclick = () => { if (a.file) URL.revokeObjectURL(a.url); attachments.splice(i, 1); renderAttachments(); };
     c.appendChild(x);
     box.appendChild(c);
   });
 }
 $("attach-btn").onclick = () => $("file").click();
+// a link to a picture or a video (dropped from another page, or pasted): attached as it is, its kind by the URL's
+// extension (or the dropped element), none for another link
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|avif|heic|heif|tiff?)$/i;
+const VIDEO_EXT = /\.(mp4|m4v|mkv|webm|mov|avi|mpe?g|ts|m2ts|3gp|ogv|wmv|flv)$/i;
+function linkKind(url, html = "") {
+  let path = "";
+  try { const u = new URL(url); if (!/^https?:$/.test(u.protocol)) return null; path = u.pathname; } catch (e) { return null; }
+  if (VIDEO_EXT.test(path) || /^\s*<video/i.test(html)) return health.videos ? "video" : null;
+  if (IMAGE_EXT.test(path) || /<img\b/i.test(html)) return health.images ? "image" : null;
+  return null;
+}
+function addLink(url, kind) {
+  const name = decodeURIComponent(new URL(url).pathname.split("/").pop() || "") || (kind === "video" ? "video" : "picture");
+  const a = {kind, name, link: url, url};
+  attachments.push(a);
+  renderAttachments();
+  return a;
+}
 // drop files on the chat or the message box
 for (const id of ["chat", "composer"]) {
   const el = $(id);
   el.addEventListener("dragover", (e) => {
-    if (![...(e.dataTransfer || {}).types || []].includes("Files")) return;
+    const types = [...(e.dataTransfer || {}).types || []];
+    if (!types.includes("Files") && !types.includes("text/uri-list")) return;
     e.preventDefault();
     $("composer").classList.add("dragging");
   });
   el.addEventListener("dragleave", () => $("composer").classList.remove("dragging"));
   el.addEventListener("drop", (e) => {
     $("composer").classList.remove("dragging");
-    if (!e.dataTransfer || !e.dataTransfer.files.length) return;
+    if (!e.dataTransfer) return;
+    if (!e.dataTransfer.files.length) {   // a link or a picture dragged from another page
+      const url = (e.dataTransfer.getData("text/uri-list") || "").split(/\r?\n/).find((l) => l && !l.startsWith("#"));
+      const kind = url && linkKind(url, e.dataTransfer.getData("text/html"));
+      if (!kind) return;
+      e.preventDefault();
+      addLink(url, kind);
+      $("input").focus();
+      return;
+    }
     e.preventDefault();
     addFiles(e.dataTransfer.files);
     $("input").focus();
@@ -1085,7 +1119,20 @@ $("file").onchange = () => { addFiles($("file").files); $("file").value = ""; };
 $("input").addEventListener("paste", (e) => {
   if (!health.images) return;
   const files = [...(e.clipboardData || {}).files || []].filter((f) => f.type.startsWith("image/"));
-  if (files.length) { e.preventDefault(); addFiles(files); }
+  if (files.length) { e.preventDefault(); addFiles(files); return; }
+  // a pasted link to a picture or a video alone: attached as one, "Paste as text" undoing it
+  const text = ((e.clipboardData && e.clipboardData.getData("text")) || "").trim();
+  const kind = /^https?:\/\/\S+$/i.test(text) && linkKind(text);
+  if (!kind) return;
+  e.preventDefault();
+  const a = addLink(text, kind);
+  toast("info", kind === "video" ? "Video link attached" : "Picture link attached", a.name, 6000, {label: "Paste as text", run: () => {
+    const i = attachments.indexOf(a);
+    if (i >= 0) { attachments.splice(i, 1); renderAttachments(); }
+    const t = $("input");
+    t.setRangeText(text, t.selectionStart, t.selectionEnd, "end");
+    autosize();
+  }});
 });
 
 // ------------------------------------------------------------------ the sampling drawer
