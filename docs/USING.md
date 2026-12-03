@@ -193,7 +193,8 @@ to 1,024 tokens each in the presets (a 640x480 photo is ~300; Inkling 2 Mini's a
 patch, up to 4,096). JPEG, PNG, BMP and GIF are read as they are; under Windows WebP, TIFF, AVIF and others are
 converted to PNG first (Windows' decoders), elsewhere refused. A picture is encoded once, also when a chat app sends it
 again every turn; a picture sent again is found by its bytes, so one that was turned upright or converted is not
-decoded again either.
+decoded again either, and one named by an http(s) URL is asked for with its server's `ETag` and `Last-Modified`, as a
+video's is ([Videos](#videos)): unchanged, it is not downloaded again.
 
 A client can send a picture or video once: `POST /v1/media` with its bytes as the body answers `{"id": ...,
 "url": "lamina-media:<id>", "bytes": ...}`, and that `url` then stands for it wherever a picture's or video's URL goes,
@@ -218,6 +219,18 @@ Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, Qwen3.8-27B and Hy4-flash read videos throu
 an Anthropic `image` block, each a data: URL, an http(s) URL (up to 1 GiB) or a file path (a network share's too, as
 a picture's). ffmpeg and ffprobe, 5.1 or newer, read the file (any format they read): on the PATH, or
 `--vision-ffmpeg` and `--vision-ffprobe` name them (ffprobe beside a named ffmpeg by default).
+
+A video's http(s) URL is downloaded up to `--vision-video-max` (1 GiB by default), held in RAM until it is whole (then
+written for ffmpeg to read, as a `data:` video is); with `--vision-download-dir` it is streamed into a file of that
+folder instead, so a larger limit costs the drive, not the RAM (without a folder the server refuses a limit over half
+the RAM). The server remembers what a URL held and its
+server's `ETag`, `Last-Modified` and caching headers. A URL in an earlier turn (before the conversation's last
+assistant message) is never fetched again: the model answered it and its answer is in the history, so the server uses
+the rows it holds, and where it no longer holds them (a restart, an eviction) its URL, as text, takes the picture's
+or video's place. Only the last turn's URLs are fetched: used without asking while their `Cache-Control: max-age` (or
+`Expires`) says they are fresh, then asked for with the validators, and one their server says is unchanged (`304 Not
+Modified`) is not downloaded again (`no-cache` and `no-store` ask every time); a server that gives neither validator
+nor freshness sends it every time.
 
 A video is sampled and sized as its model's own processor does it: 2 frames a second, each group of frames after its
 time in the prompt (`<12.5 seconds>`), so the model can tell when something happens.

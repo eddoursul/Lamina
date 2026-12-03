@@ -4,6 +4,7 @@
 #include "json.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <memory>
 
 #ifdef _WIN32
@@ -185,10 +186,93 @@ HttpReply http_request(const std::string& method, const std::string& url, const 
     };
     httplib::Result res = cli.send(req);
     if (too_big) throw HttpError("the reply is larger than " + std::to_string(max_bytes) + " bytes");
-    if (!res && !stopped) throw HttpError("the request failed: " + httplib::to_string(res.error()));
+    // (following redirects, httplib takes a 304 for one and fails it for its missing Location: its status and headers
+    // are the reply, a conditional request's "not modified")
+    if (!res && !stopped && reply.status != 304)
+        throw HttpError("the request failed: " + httplib::to_string(res.error()));
     return reply;
 }
 
 #endif
+
+namespace {
+
+/// days from 1970-01-01 to a date of the proleptic Gregorian calendar (Howard Hinnant's days_from_civil)
+int64_t days_from_civil(int64_t y, unsigned m, unsigned d) {
+    y -= m <= 2;
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const auto yoe = (unsigned) (y - era * 400);
+    const unsigned doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + (int64_t) doe - 719468;
+}
+
+}   // namespace
+
+std::optional<int64_t> http_date(std::string_view text) {
+    static const char* const months[] = {"jan", "feb", "mar", "apr", "may", "jun",
+                                         "jul", "aug", "sep", "oct", "nov", "dec"};
+    const std::string s(strip(text));
+    int d = 0, y = 0, hh = 0, mm = 0, ss = 0;
+    char mon[4] = {};
+    bool ok = false;
+    if (const size_t comma = s.find(','); comma != std::string::npos) {
+        const std::string rest = s.substr(comma + 1);
+        if (std::sscanf(rest.c_str(), " %d %3s %d %d:%d:%d", &d, mon, &y, &hh, &mm, &ss) == 6) {
+            ok = true;   // IMF-fixdate
+        } else if (std::sscanf(rest.c_str(), " %d-%3s-%d %d:%d:%d", &d, mon, &y, &hh, &mm, &ss) == 6) {
+            ok = true;   // RFC 850's: a two-digit year
+            if (y < 100) y += y < 70 ? 2000 : 1900;
+        }
+    } else if (std::sscanf(s.c_str(), "%*3s %3s %d %d:%d:%d %d", mon, &d, &hh, &mm, &ss, &y) == 6) {
+        ok = true;   // asctime's
+    }
+    if (!ok) return std::nullopt;
+    int m = 0;
+    for (int k = 0; k < 12; ++k)
+        if (lower(mon) == months[k]) m = k + 1;
+    if (m == 0 || d < 1 || d > 31 || hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 60 || y < 1970)
+        return std::nullopt;
+    return days_from_civil(y, (unsigned) m, (unsigned) d) * 86400 + hh * 3600 + mm * 60 + ss;
+}
+
+double http_fresh_seconds(const HttpHeaders& headers, double now_unix) {
+    std::string cache_control;
+    std::optional<std::string> expires, date, age;
+    for (const auto& [k, v] : headers) {
+        if (k == "cache-control") cache_control += (cache_control.empty() ? "" : ",") + v;
+        if (k == "expires" && !expires) expires = v;
+        if (k == "date" && !date) date = v;
+        if (k == "age" && !age) age = v;
+    }
+    const auto seconds = [](std::string_view v) -> std::optional<double> {   // a delta-seconds: digits alone
+        v = strip(v);
+        if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+        if (v.empty() || v.size() > 12 || !std::all_of(v.begin(), v.end(), [](char c) { return c >= '0' && c <= '9'; }))
+            return std::nullopt;
+        return std::stod(std::string(v));
+    };
+    std::optional<double> lifetime;
+    bool max_age_given = false;
+    for (const std::string& part : split(cache_control, ",")) {
+        const size_t eq = part.find('=');
+        const std::string name = lower(strip(part.substr(0, eq)));
+        if (name == "no-cache" || name == "no-store") return 0;
+        if (name == "max-age" && !max_age_given) {   // (a second one is ignored, as the first is the reply's)
+            max_age_given = true;
+            lifetime = eq == std::string::npos ? std::nullopt : seconds(part.substr(eq + 1));
+            if (!lifetime) return 0;   // an invalid max-age: stale
+        }
+    }
+    if (!lifetime && expires) {
+        const std::optional<int64_t> e = http_date(*expires);
+        if (!e) return 0;   // "Expires: 0" and the like: already expired
+        const std::optional<int64_t> at = date ? http_date(*date) : std::nullopt;
+        lifetime = (double) *e - (at ? (double) *at : now_unix);
+    }
+    if (!lifetime) return 0;
+    const double aged = age ? seconds(*age).value_or(0) : 0;
+    return std::max(0.0, *lifetime - aged);
+}
 
 }   // namespace lamina

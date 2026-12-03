@@ -1,10 +1,12 @@
 // The server's SHA-256 (src/server/sha256.hpp) against FIPS 180-4's examples (NIST's, one block, two blocks, a million
 // 'a's) and the padding's every case (55 bytes left of a block: one block; 56 to 63: two), the digests Python's hashlib
-// gives; the base64 encoder (src/server/base64.hpp) against RFC 4648's vectors and bytes above 0x7F. (CPU only.)
+// gives, whole and in pieces (Sha256::update); the base64 encoder (src/server/base64.hpp) against RFC 4648's vectors
+// and bytes above 0x7F. (CPU only.)
 #include "base64.hpp"
 #include "check.hpp"
 #include "sha256.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 
@@ -37,6 +39,28 @@ int main() {
     std::string bytes;
     for (int b = 0; b < 256; ++b) bytes += (char) b;
     CHECK(sha256_hex(bytes) == "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880");
+    // the same digests taken in pieces (a download's): every split of the 256 bytes and of 120 'a's, and the million
+    // 'a's in pieces of 1, 63, 64, 65 and 4,096
+    for (size_t cut = 0; cut <= bytes.size(); ++cut) {
+        lamina::Sha256 h;
+        h.update(std::string_view(bytes).substr(0, cut));
+        h.update(std::string_view(bytes).substr(cut));
+        CHECK(h.hex() == "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880");
+    }
+    for (size_t cut = 0; cut <= 120; ++cut) {
+        const std::string a(120, 'a');
+        lamina::Sha256 h;
+        h.update(std::string_view(a).substr(0, cut));
+        h.update(std::string_view(a).substr(cut));
+        CHECK(h.hex() == "2f3d335432c70b580af0e8e1b3674a7c020d683aa5f73aaaedfdc55af904c21c");
+    }
+    for (const size_t piece : {1, 63, 64, 65, 4096}) {
+        const std::string chunk(piece, 'a');
+        lamina::Sha256 h;
+        for (size_t n = 0; n < 1000000; n += piece)
+            h.update(std::string_view(chunk).substr(0, std::min(piece, 1000000 - n)));
+        CHECK(h.hex() == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+    }
 
     CHECK(b64encode("").empty());
     CHECK(b64encode("f") == "Zg==");

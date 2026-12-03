@@ -9,11 +9,14 @@
 #include "sha256.hpp"
 #include "vision.hpp"
 
+#include "lamina/program/gpu_cards.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <thread>
 
 namespace lamina {
@@ -111,6 +114,62 @@ FfmpegTools find_ffmpeg(const std::string& ffmpeg, const std::string& ffprobe) {
     return t;
 }
 
+VideoDownload download_video(const std::string& url, const HttpHeaders& validators, uint64_t max_bytes,
+                             const std::string& dir, const std::string& stream_dir) {
+    HttpHeaders headers = {{"User-Agent", kUserAgent}};
+    headers.insert(headers.end(), validators.begin(), validators.end());
+    VideoDownload d;
+    std::shared_ptr<VideoFile> f;
+    std::ofstream out;
+    Sha256 hash;
+    uint64_t bytes = 0;
+    bool unwritten = false;
+    std::function<bool(std::string_view)> sink;   // none: the body in RAM
+    if (!stream_dir.empty()) {
+        f = std::make_shared<VideoFile>();
+        f->path = u8_str(u8_path(stream_dir) / ("video-" + random_hex(12) + ".bin"));
+        f->temporary = true;   // (removed with f, also when the download fails)
+        out.open(u8_path(f->path), std::ios::binary | std::ios::trunc);
+        if (!out)
+            throw std::invalid_argument("the video URL could not be downloaded: " + stream_dir + " cannot be written");
+        sink = [&](std::string_view b) {
+            out.write(b.data(), (std::streamsize) b.size());
+            if (!out) {
+                unwritten = true;
+                return false;
+            }
+            hash.update(b);
+            bytes += b.size();
+            return true;
+        };
+    }
+    try {
+        d.reply = http_request("GET", url, headers, "", kVideoFetchTimeoutS, (size_t) max_bytes, sink);
+    } catch (const HttpError& e) {
+        if (std::string(e.what()).find("larger than") != std::string::npos)
+            throw std::invalid_argument("the video URL's file is over " + program::size_text(max_bytes) +
+                                        " (the vision \"video_max\", --vision-video-max, raises the limit)");
+        throw std::invalid_argument(std::string("the video URL could not be read: ") + e.what());
+    }
+    if (out.is_open()) out.close();
+    if (unwritten || (f != nullptr && !out))
+        throw std::invalid_argument("the video URL could not be downloaded: writing to " + stream_dir +
+                                    " failed (is its drive full?)");
+    if (d.reply.status == 304) return d;
+    if (d.reply.status >= 400)
+        throw std::invalid_argument("the video URL could not be read: HTTP Error " + std::to_string(d.reply.status) +
+                                    ": " + d.reply.reason);
+    if (f == nullptr) {   // in RAM: written for ffmpeg as a data: URL's bytes are
+        d.file = open_video(d.reply.body, true, dir);
+        std::string().swap(d.reply.body);
+        return d;
+    }
+    if (bytes == 0) throw std::invalid_argument("the video is empty");
+    f->key = hash.hex().substr(0, 32);   // (the key the same bytes get in RAM)
+    d.file = std::move(f);
+    return d;
+}
+
 VideoFile::~VideoFile() {
     if (!temporary || path.empty()) return;
     std::error_code ec;
@@ -139,19 +198,6 @@ std::shared_ptr<VideoFile> open_video(const std::string& source, bool is_bytes, 
             throw std::invalid_argument(std::string("the video's data: URL could not be read (") + e.what() + ")");
         }
         keep_bytes(bytes);
-    } else if (starts_with(source, "http://") || starts_with(source, "https://")) {
-        const std::string too_big = "the video URL's file is over " + std::to_string(kVideoBytesMax >> 20) + " MiB";
-        HttpReply r;
-        try {
-            r = http_request("GET", source, {{"User-Agent", kUserAgent}}, "", kVideoFetchTimeoutS, kVideoBytesMax);
-        } catch (const HttpError& e) {
-            if (std::string(e.what()).find("larger than") != std::string::npos) throw std::invalid_argument(too_big);
-            throw std::invalid_argument(std::string("the video URL could not be read: ") + e.what());
-        }
-        if (r.status >= 400)
-            throw std::invalid_argument("the video URL could not be read: HTTP Error " + std::to_string(r.status) +
-                                        ": " + r.reason);
-        keep_bytes(r.body);
     } else {
         const std::string path = media_file_path(source, "a video");
         std::error_code ec;

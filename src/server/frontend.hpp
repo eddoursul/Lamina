@@ -75,9 +75,13 @@ json parts_of(const json& content);
 struct MediaRef {
     bool video = false;
     std::string source;
+    bool earlier = false;   ///< in a turn before the last (last_turn_start)
 };
 /// the pictures and videos of the rendered conversation, in prompt order
 std::vector<MediaRef> media_of(const json& messages);
+/// where the conversation's last turn starts: the message after its last assistant message (0 without one); the
+/// messages before it are earlier turns, whose remote pictures and videos are taken as unchanged
+size_t last_turn_start(const json& messages);
 /// a reasoning effort as a client gives it -> the template's kwargs (RequestError for an unknown one)
 json effort_kwargs(const json& value);
 json budget_effort(const json& tokens);

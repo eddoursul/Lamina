@@ -317,14 +317,22 @@ json check_parts(const json& content) {
 
 }   // namespace
 
+size_t last_turn_start(const json& messages) {
+    size_t start = 0;
+    for (size_t i = 0; i < messages.size(); ++i)
+        if (jstr(messages[i], "role") == "assistant") start = i + 1;
+    return start;
+}
+
 std::vector<MediaRef> media_of(const json& messages) {
     std::vector<MediaRef> out;
-    for (const auto& m : messages) {
-        const json& c = jget(m, "content");
+    const size_t last = last_turn_start(messages);
+    for (size_t i = 0; i < messages.size(); ++i) {
+        const json& c = jget(messages[i], "content");
         if (!c.is_array()) continue;
         for (const auto& item : c) {
             const std::string kind = jstr(item, "type");
-            if (kind == "image" || kind == "video") out.push_back({kind == "video", jstr(item, "source")});
+            if (kind == "image" || kind == "video") out.push_back({kind == "video", jstr(item, "source"), i < last});
         }
     }
     return out;

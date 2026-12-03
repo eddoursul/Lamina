@@ -89,6 +89,12 @@ const std::vector<Param> kParams = {
     {"--vision-min-tokens", "", "vision.min_tokens", K::Int, "N", "a picture's tokens at least"},
     {"--vision-ffmpeg", "", "vision.ffmpeg", K::Path, "FILE",
      "videos: the ffmpeg program (5.1 or newer) that reads their frames (default: the PATH's)"},
+    {"--vision-video-max", "", "vision.video_max", K::Str, "SIZE",
+     "videos: the largest file an http(s) URL may download (default 1G); held in RAM until it is whole, so at most "
+     "half the RAM without --vision-download-dir"},
+    {"--vision-download-dir", "", "vision.download_dir", K::Path, "DIR",
+     "videos: an http(s) URL's file streamed into this folder as it downloads (a lamina-downloads folder made in it), "
+     "instead of held in RAM until it is whole (the default)"},
     {"--vision-ffprobe", "", "vision.ffprobe", K::Path, "FILE",
      "videos: the ffprobe program that reads their frame count, rate and size (default: the one beside "
      "--vision-ffmpeg, else the PATH's)"},

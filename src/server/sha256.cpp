@@ -1,6 +1,7 @@
 // src/server/sha256.cpp - SHA-256 (FIPS 180-4), see the header.
 #include "sha256.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 
@@ -62,30 +63,49 @@ void compress(uint32_t st[8], const unsigned char* p) {
 
 }   // namespace
 
-std::string sha256_hex(std::string_view data) {
-    uint32_t st[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+void Sha256::update(std::string_view data) {
     const auto* p = reinterpret_cast<const unsigned char*>(data.data());
-    const size_t n = data.size();
-    size_t i = 0;
-    for (; n - i >= 64; i += 64) compress(st, p + i);
+    size_t n = data.size();
+    total_ += n;
+    if (used_ > 0) {   // a block begun before
+        const size_t take = std::min(n, 64 - used_);
+        std::memcpy(block_ + used_, p, take);
+        used_ += take;
+        p += take;
+        n -= take;
+        if (used_ < 64) return;
+        compress(st_, block_);
+        used_ = 0;
+    }
+    for (; n >= 64; p += 64, n -= 64) compress(st_, p);
+    std::memcpy(block_, p, n);
+    used_ = n;
+}
+
+std::string Sha256::hex() {
     // what is left, the 0x80 byte, zeros and the length in bits (big-endian): one block, or two from 56 bytes left on
     unsigned char tail[128] = {};
-    const size_t rest = n - i;
-    if (rest > 0) std::memcpy(tail, p + i, rest);
-    tail[rest] = 0x80;
-    const size_t end = rest < 56 ? 64 : 128;
-    const uint64_t bits = (uint64_t) n * 8;
+    std::memcpy(tail, block_, used_);
+    tail[used_] = 0x80;
+    const size_t end = used_ < 56 ? 64 : 128;
+    const uint64_t bits = total_ * 8;
     for (int k = 0; k < 8; ++k) tail[end - 1 - k] = (unsigned char) (bits >> (8 * k));
-    compress(st, tail);
-    if (end == 128) compress(st, tail + 64);
+    compress(st_, tail);
+    if (end == 128) compress(st_, tail + 64);
     static const char hex[] = "0123456789abcdef";
     std::string out(64, '0');
     for (int k = 0; k < 32; ++k) {
-        const unsigned v = (st[k / 4] >> (24 - 8 * (k % 4))) & 0xff;
+        const unsigned v = (st_[k / 4] >> (24 - 8 * (k % 4))) & 0xff;
         out[2 * k] = hex[v >> 4];
         out[2 * k + 1] = hex[v & 15];
     }
     return out;
+}
+
+std::string sha256_hex(std::string_view data) {
+    Sha256 h;
+    h.update(data);
+    return h.hex();
 }
 
 }   // namespace lamina

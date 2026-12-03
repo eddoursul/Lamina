@@ -3,7 +3,9 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -38,5 +40,15 @@ struct HttpError : std::runtime_error {
 HttpReply http_request(const std::string& method, const std::string& url, const HttpHeaders& headers,
                        const std::string& body, double timeout_s, size_t max_bytes = 0,
                        const std::function<bool(std::string_view)>& on_data = nullptr, bool follow = true);
+
+/// an HTTP date (IMF-fixdate "Sun, 06 Nov 1994 08:49:37 GMT", RFC 850's "Sunday, 06-Nov-94 08:49:37 GMT", asctime's
+/// "Sun Nov  6 08:49:37 1994") as seconds since 1970, or none
+std::optional<int64_t> http_date(std::string_view text);
+
+/// How long a stored reply may still be used without asking its server again: RFC 9111's freshness as a cache that is
+/// not shared reads it, from `headers` (names in lower case: the reply's, or a 304's over the stored ones).
+/// Cache-Control's max-age, else Expires less Date (less `now_unix` where there is no Date), less the Age it has; 0
+/// for no-cache, no-store, an invalid max-age or Expires (a past one too), or neither given: no heuristic freshness.
+double http_fresh_seconds(const HttpHeaders& headers, double now_unix);
 
 }   // namespace lamina

@@ -30,6 +30,7 @@
 namespace lamina {
 
 class Vision;
+struct Medium;
 struct VideoJob;
 namespace images {
 class ImageGen;
@@ -45,6 +46,7 @@ enum class SinkKind { kPing, kEvent, kDone, kMcp };
 using Sink = std::function<bool(SinkKind kind, const json& value, const Event* ev)>;
 
 class Vision;
+struct Medium;
 /// a request's pictures and videos for GENI, as prepare() leaves them for run(): the list of the encoder's files
 /// (vision.hpp, write_media_list), the records' keys (#2228), the files it holds in the encoder's caches. run() takes
 /// them over; what it did not take is given back with the holder
@@ -303,7 +305,12 @@ private:
                    std::optional<std::string> force, const Sink& sink);
     void note(int64_t n, const std::vector<Event>& evs, RequestLive& st, std::deque<std::pair<double, int64_t>>& rt);
     double progress_line(double last_print, const RequestLive& st, double every = 1.0);
-    json note_unreadable_tool_images(json& messages, Cancel* cancel);
+    /// an earlier turn's pictures by URL: their held rows into `fetched` ("earlier " and the URL), its URL as text in
+    /// place of one this server no longer holds (never fetched again)
+    void hold_earlier_pictures(json& messages, std::map<std::string, Medium>& fetched);
+    /// `fetched`: a tool's picture URLs as fetched for the check ("earlier " or "last " and the URL: an earlier turn's
+    /// taken as unchanged), for the prompt's own pictures
+    void note_unreadable_tool_images(json& messages, Cancel* cancel, std::map<std::string, Medium>& fetched);
     /// the request's videos planned, in prompt order (a tool's video that cannot be read becomes a note, as its
     /// picture does); RequestError for a user's
     std::vector<std::shared_ptr<VideoJob>> plan_videos(json& messages, Cancel* cancel);

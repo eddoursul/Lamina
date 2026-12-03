@@ -71,6 +71,8 @@ writes.
 | `--vision-max-tokens N` | `vision.max_tokens` | the projector's own, 4,096; Flash-Next's, Qwen3.6's and Qwen3.8-27B's presets 1,024 | A picture's tokens at most: a larger one is scaled down (a Qwen video's frame too, below its own 768). More tokens show more detail and take longer to read. |
 | `--vision-min-tokens N` | `vision.min_tokens` | the projector's own | A picture's tokens at least. |
 | `--vision-ffmpeg FILE` | `vision.ffmpeg` | the PATH's `ffmpeg` | Videos: the ffmpeg program (5.1 or newer) that reads their frames ([USING.md](USING.md#videos)). |
+| `--vision-video-max SIZE` | `vision.video_max` | `1G` | Videos: the largest file an http(s) URL may download (a size with its unit: `4G`, `700M`). A download is held in RAM until it is whole, so the server does not start with a limit over half the RAM unless `--vision-download-dir` names a folder ([USING.md](USING.md#videos)). |
+| `--vision-download-dir DIR` | `vision.download_dir` | none: in RAM | Videos: an http(s) URL's file streamed into this folder as it downloads (in a `lamina-downloads` folder made there, removed after each request), so its size is bounded by the drive, not the RAM. |
 | `--vision-ffprobe FILE` | `vision.ffprobe` | the `ffprobe` beside `--vision-ffmpeg`, else the PATH's | Videos: the ffprobe program that reads their frame count, rate and size. |
 | `--vision-model GGUF` | `vision.model` | | Taken and not read (earlier versions read the encoder's vocabulary from it). |
 | `--model-name NAME` | `model_name` | with `-m`: the file's name | The model's name in `/v1/models`. Any name is served. |

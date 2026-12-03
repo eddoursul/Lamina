@@ -7,7 +7,10 @@
 // projectors) is planned as its model's processor plans it (include/lamina/vision/video.hpp), its frames read through
 // ffmpeg (video.hpp) and encoded a group at a time into one file, a record a group, cached by the video's key.  A
 // picture or video a client uploads (POST /v1/media) is kept in the same folder and named by "lamina-media:<id>"
-// after that, so a chat app's conversation carries a reference every turn, not the bytes.  A build without the
+// after that, so a chat app's conversation carries a reference every turn, not the bytes.  A picture's or video's
+// http(s) URL is remembered with its bytes' hash and its server's validators: named again while its rows are cached,
+// it is reused without a request while its server's Cache-Control max-age or Expires says it is fresh, then asked for
+// with the validators, and an unchanged one (304) is not downloaded again.  A build without the
 // encoder (LAMINA_BUILD_VISION=OFF) has the class and refuses to make one.
 #pragma once
 
@@ -18,11 +21,13 @@
 #include "lamina/platform/spill.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -39,6 +44,16 @@ inline constexpr uint64_t kImagePixelsMax = 178956970;
 inline constexpr std::string_view kMediaScheme = "lamina-media:";
 /// the uploads kept at most, the least recently used leaving first (never the newest)
 inline constexpr uintmax_t kMediaBytesMax = (uintmax_t) 4 << 30;
+/// the largest video an http(s) URL may download, where the section's "video_max" sets none
+inline constexpr uint64_t kVideoMaxDefault = (uint64_t) 1 << 30;
+/// the picture and video URLs remembered (their bytes' hashes and validators) at most
+inline constexpr size_t kUrlFilesMax = 256;
+
+/// an earlier turn's picture or video by URL whose rows this server no longer holds (a restart, an eviction): it is
+/// not fetched again (the model answered it; the history holds that), and leaves the prompt with its URL in its place
+struct MediaNotHeld : std::invalid_argument {
+    using std::invalid_argument::invalid_argument;
+};
 
 /// a request's video, before the turn: its plan, then its frames
 struct VideoJob {
@@ -51,6 +66,7 @@ struct VideoJob {
     std::vector<double> times;                  ///< each group's time in seconds
     std::vector<std::vector<uint8_t>> pixels;   ///< the frames read and resized (read_video), as `frames`
     bool cached = false;                        ///< the encoder had its rows when it was planned
+    std::shared_ptr<void> pin;                  ///< (cached) its rows held until the request is done with them
     int groups() const { return per_group > 0 ? (int) (frames.size() / (size_t) per_group) : 0; }
 };
 
@@ -59,6 +75,10 @@ struct Medium {
     std::string source;   ///< a picture's: what load() reads, or its bytes (`is_bytes`)
     bool is_bytes = false;
     std::shared_ptr<VideoJob> video;   ///< a video's, planned (and read) before the turn
+    /// a picture whose URL's server said it is unchanged: its cached rows (file, tokens), held by `pin` until the
+    /// request is done with them (none of the cache's evictions takes it)
+    std::optional<std::pair<std::string, int64_t>> cached;
+    std::shared_ptr<void> pin;
 };
 
 /// a medium's embeddings: its file (a record a picture, one each group of a video's), each record's rows and the key
@@ -71,9 +91,10 @@ struct EncodedMedium {
 
 class Vision {
 public:
-    /// the config's "vision" section (mmproj, gpu, cuda_device, threads, max_tokens, min_tokens, q8, lend; its paths
-    /// absolute); loaded now unless `lazy`.  std::runtime_error when the build has no encoder, the projector is not
-    /// one it reads, or its GPU is not there.
+    /// the config's "vision" section (mmproj, gpu, cuda_device, threads, max_tokens, min_tokens, q8, lend, ffmpeg,
+    /// ffprobe, video_max, download_dir; its paths absolute); loaded now unless `lazy`.  std::runtime_error when the
+    /// build has no encoder, the projector is not one it reads, its GPU is not there, "video_max" is not a size or is
+    /// over half the RAM without a "download_dir", or that folder cannot be used.
     explicit Vision(const json& cfg, bool lazy = false);
     /// "lend": on a GPU the encoder holds nothing between pictures.  For a request's new pictures it is loaded into
     /// VRAM `lend` gets from the engine (Engine::lend: its expert cache's last slots on that card, which a prompt's
@@ -95,11 +116,15 @@ public:
     /// loads it again after an unload; the cache is kept
     void restart();
     void close();
-    /// a picture's bytes from a data: URL, an http(s) URL or a local file, a URL's or file's at most kImageBytesMax
-    /// (std::invalid_argument when it cannot)
+    /// a picture's bytes from a data: URL or a local file, a file's at most kImageBytesMax (std::invalid_argument when
+    /// it cannot; an http(s) URL is fetch_picture()'s)
     static std::string load(const std::string& source);
-    /// an image URL's bytes, at most kImageBytesMax (std::invalid_argument when it cannot be read)
-    static std::string download(const std::string& url);
+    /// A picture's http(s) URL as a request's Medium, outside the turn: its bytes (at most kImageBytesMax), or, where
+    /// it was downloaded before and its rows are cached, those rows (Medium::cached): with no request while its
+    /// server's freshness holds, else when its server answers its validators (ETag, Last-Modified) with 304.  An
+    /// `earlier` turn's is never asked for: its cached rows, else MediaNotHeld.  std::invalid_argument when it cannot
+    /// be read.
+    Medium fetch_picture(const std::string& url, bool earlier = false);
     /// the formats the encoder's decoder reads pass through; any other is converted, a JPEG stored turned (its EXIF
     /// Orientation) is turned upright (std::invalid_argument when it cannot be read, or has over kImagePixelsMax)
     static std::string normalize(const std::string& data);
@@ -109,7 +134,9 @@ public:
     /// their size and its groups settled as its model's processor settles them, or its rows found in the cache. Its
     /// part from `start` to `end` seconds alone where either is 0 or more (vision::VideoRange).
     /// std::invalid_argument when it cannot be read.
-    std::shared_ptr<VideoJob> plan_video(const std::string& source, bool is_bytes, double start = -1, double end = -1);
+    /// An http(s) URL in an `earlier` turn is never asked for: its cached rows, else MediaNotHeld.
+    std::shared_ptr<VideoJob> plan_video(const std::string& source, bool is_bytes, double start = -1, double end = -1,
+                                         bool earlier = false);
     /// its frames decoded and resized (bicubic, a thread each of half the CPU's), outside the turn; nothing for a
     /// video the cache holds
     void read_video(VideoJob& job, Cancel* cancel);
@@ -138,6 +165,8 @@ private:
     struct Loaded;                         ///< an encoder: its GPU kept from the engine's resets, or the loan it is in
     struct Plan;                           ///< what the section asks for, settled at the start
     void start();
+    /// (mu_ taken) `job` as the cache's entry for `key`, where it has one
+    bool cached_video(VideoJob& job, const std::string& key);
     /// a video's groups through the encoder into its file (mu_ held by the caller's lock)
     EncodedMedium encode_video(VideoJob& job, const std::vector<std::string>& keep);
     /// the encoder for a picture (mu_ held): the resident one, or a borrowing one's lease, made now
@@ -168,6 +197,29 @@ private:
     };
     std::mutex media_mu_;
     std::vector<Upload> media_;   ///< the uploads, the least recently used first
+    /// a URL downloaded: its bytes' hash (a video's file key, a picture's `sent`), the validators and the caching
+    /// headers its server gave, and until when it is fresh (used without asking)
+    struct UrlFile {
+        std::string url, key, etag, modified, cache_control, expires;
+        std::chrono::steady_clock::time_point fresh_until{};
+    };
+    std::vector<UrlFile> url_files_;   ///< (media_mu_) the least recently downloaded first
+    /// a URL's last download: its key, its validators as a conditional request's headers, whether it is still fresh
+    struct UrlCheck {
+        std::string key;
+        HttpHeaders validators;
+        bool fresh = false;
+    };
+    /// (media_mu_ taken) what `url`'s last download left
+    UrlCheck url_file(const std::string& url);
+    /// (media_mu_ taken) `url` downloaded as `key`: its server's reply's validators and freshness
+    void remember_url(const std::string& url, const std::string& key, const HttpReply& reply);
+    /// (media_mu_ taken) `url` unchanged (a 304): the reply's validators and caching headers over the stored ones,
+    /// its freshness from them
+    void refresh_url(const std::string& url, const HttpReply& reply);
+    uint64_t video_max_ = kVideoMaxDefault;     ///< "video_max"
+    lamina::platform::SpillDir download_own_;   ///< "download_dir"'s folder of this process (none: in RAM)
+    std::string download_dir_;
     /// (media_mu_ held) the upload `id`, made the most recently used, or none
     Upload* touch_media(const std::string& id);
     /// a video's rows and plan

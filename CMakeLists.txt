@@ -1116,6 +1116,10 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     add_executable(media_path_test tests/server/media_path_test.cpp)
     target_link_libraries(media_path_test PRIVATE lamina_server_core)
     add_test(NAME media_path_test COMMAND media_path_test)
+    # HTTP dates and a stored reply's freshness: a picture's or video's URL asked for again only once stale (CPU only)
+    add_executable(http_fresh_test tests/server/http_fresh_test.cpp)
+    target_link_libraries(http_fresh_test PRIVATE lamina_server_core)
+    add_test(NAME http_fresh_test COMMAND http_fresh_test)
     # the engine adapter against a scripted engine on its thread: the line protocol's two halves (CPU only)
     add_executable(engine_peer_test tests/server/engine_peer_test.cpp)
     target_link_libraries(engine_peer_test PRIVATE lamina_server_core)
@@ -1158,7 +1162,7 @@ if(LAMINA_BUILD_TESTS)
              control_vector_test hy4_file_check_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test
              arena_read_test tokens_file_test vision_records_test deterministic_adapt_help platform_memory_test
              platform_spill_test pretokenize_parity tokenizer_test sha256_base64_test
-             ple_reader_selftest model_config_test params_test bench_test remote_model_test media_path_test
+             ple_reader_selftest model_config_test params_test bench_test remote_model_test media_path_test http_fresh_test
              engine_peer_test prometheus_test
              cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test)
     if(TEST ${_t})

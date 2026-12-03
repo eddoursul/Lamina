@@ -116,12 +116,37 @@ bool Service::load_idle() {
     return true;
 }
 
-json Service::note_unreadable_tool_images(json& messages, Cancel* cancel) {
+void Service::hold_earlier_pictures(json& messages, std::map<std::string, Medium>& fetched) {
+    // an earlier turn's picture by URL is never fetched again (the model answered it; the history holds that): its
+    // rows where this server holds them, held for the request, else its URL as text in its place
+    if (vision == nullptr) return;
+    const size_t last = last_turn_start(messages);
+    for (size_t i = 0; i < last; ++i) {
+        if (!jget(messages[i], "content").is_array()) continue;
+        for (auto& item : messages[i]["content"]) {
+            if (!item.is_object() || jstr(item, "type") != "image") continue;
+            const std::string src = jstr(item, "source");
+            if (!is_url(src)) continue;
+            try {
+                fetched["earlier " + src] = vision->fetch_picture(src, true);
+            } catch (const MediaNotHeld&) {
+                log_line("a picture of an earlier turn was left out of the prompt: this server no longer holds it, "
+                         "and an earlier turn's media are not fetched again");
+                item = {{"type", "text"}, {"text", src}};   // (its URL: what it was and where it came from)
+            }
+        }
+    }
+}
+
+void Service::note_unreadable_tool_images(json& messages, Cancel* cancel, std::map<std::string, Medium>& fetched) {
     // a picture a tool returned that this server cannot read becomes a short note in its place instead of a 400:
     // clients resend the whole history every turn, so one unreadable tool picture would fail every later request.
     // A picture that encodes stays in the encoder's cache, so the prompt's own encode below finds it.
-    json fetched = json::object();   // a URL's bytes, so prepare() does not download the same picture again
-    for (auto& m : messages) {
+    // (a URL's picture kept in `fetched`, so prepare() does not ask for it again; an earlier turn's taken as
+    // unchanged)
+    const size_t last = last_turn_start(messages);
+    for (size_t i = 0; i < messages.size(); ++i) {
+        json& m = messages[i];
         if (jstr(m, "role") != "tool" || !jget(m, "content").is_array()) continue;
         for (auto& item : m["content"]) {
             if (!item.is_object() || jstr(item, "type") != "image") continue;
@@ -130,17 +155,20 @@ json Service::note_unreadable_tool_images(json& messages, Cancel* cancel) {
                 const std::string src = jstr(item, "source");
                 try {
                     if (cancel != nullptr && cancel->is_set()) throw ClientGone();
+                    if (fetched.count((i < last ? "earlier " : "last ") + src)) continue;   // (held: it reads)
                     if (opt.offline && is_url(src))
                         throw std::invalid_argument("offline mode cannot download an image URL");
-                    std::string bytes;
-                    bool raw = false;
                     if (is_url(src)) {
-                        bytes = Vision::download(src);   // outside the turn, as in prepare()
-                        fetched[src] = bytes;
-                        raw = true;
+                        Medium f = vision->fetch_picture(src, i < last);   // outside the turn, as in prepare()
+                        if (!f.cached) {                                   // (one whose rows are cached reads)
+                            const auto held = turn(cancel);
+                            vision->encode(f.source, true);
+                        }
+                        fetched[(i < last ? "earlier " : "last ") + src] = std::move(f);
+                    } else {
+                        const auto held = turn(cancel);
+                        vision->encode(src);
                     }
-                    const auto held = turn(cancel);
-                    vision->encode(raw ? bytes : src, raw);
                 } catch (const ClientGone&) {
                     throw;
                 } catch (const std::exception& e) {
@@ -153,12 +181,13 @@ json Service::note_unreadable_tool_images(json& messages, Cancel* cancel) {
             }
         }
     }
-    return fetched;
 }
 
 std::vector<std::shared_ptr<VideoJob>> Service::plan_videos(json& messages, Cancel* cancel) {
     std::vector<std::shared_ptr<VideoJob>> out;
-    for (auto& m : messages) {
+    const size_t last = last_turn_start(messages);   // (an earlier turn's URL is taken as unchanged)
+    for (size_t i = 0; i < messages.size(); ++i) {
+        json& m = messages[i];
         if (!jget(m, "content").is_array()) continue;
         for (auto& item : m["content"]) {
             if (!item.is_object() || jstr(item, "type") != "video") continue;
@@ -167,13 +196,13 @@ std::vector<std::shared_ptr<VideoJob>> Service::plan_videos(json& messages, Canc
             if (cancel != nullptr && cancel->is_set()) throw ClientGone();
             // a part of it: qwen-vl-utils' video_start and video_end, seconds
             double range[2] = {-1, -1};
-            for (int i = 0; i < 2; ++i) {
-                const char* key = i ? "video_end" : "video_start";
+            for (int k = 0; k < 2; ++k) {
+                const char* key = k ? "video_end" : "video_start";
                 const json& v = jget(item, key);
                 if (v.is_null()) continue;
                 if (!v.is_number() || !std::isfinite(v.get<double>()) || v.get<double>() < 0)
                     why = std::string(key) + " must be a number of seconds, 0 or more";
-                else range[i] = v.get<double>();
+                else range[k] = v.get<double>();
             }
             if (why.empty() && range[0] >= 0 && range[1] >= 0 && range[1] <= range[0])
                 why = "video_end must be after video_start";
@@ -182,12 +211,17 @@ std::vector<std::shared_ptr<VideoJob>> Service::plan_videos(json& messages, Canc
                       "the config's vision section), so it cannot read videos";
             if (why.empty() && tok.form.media_tags().video_pad.empty())
                 why = "this model's chat template has no place for a video";
-            if (why.empty() && opt.offline && is_url(src))
+            if (why.empty() && opt.offline && is_url(src) && i >= last)
                 why = "offline mode cannot download a video URL; send a data: video or a local file instead";
             if (why.empty()) {
                 try {
-                    // (a URL downloaded outside the turn)
-                    out.push_back(vision->plan_video(src, false, range[0], range[1]));
+                    // (a URL downloaded outside the turn; an earlier turn's never)
+                    out.push_back(vision->plan_video(src, false, range[0], range[1], i < last));
+                    continue;
+                } catch (const MediaNotHeld& e) {
+                    log_line("a video of an earlier turn was left out of the prompt: this server no longer holds it, "
+                             "and an earlier turn's media are not fetched again");
+                    item = {{"type", "text"}, {"text", src}};   // (its URL: what it was and where it came from)
                     continue;
                 } catch (const std::invalid_argument& e) {
                     why = e.what();
@@ -205,7 +239,9 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
                           const std::optional<std::string>& force, json* req, Cancel* cancel) {
     // -> (ids, thinking, max_new); an unset or non-positive max_new means the rest of the context. `force`: without
     // thinking the reply starts with the forced call's opening, so it ends the prompt
-    const json fetched = note_unreadable_tool_images(messages, cancel);
+    std::map<std::string, Medium> fetched;
+    hold_earlier_pictures(messages, fetched);
+    note_unreadable_tool_images(messages, cancel, fetched);
     // the videos, planned before the prompt is written: each one's groups and their times are text of it
     const std::vector<std::shared_ptr<VideoJob>> videos = plan_videos(messages, cancel);
     std::vector<std::string> vtext;
@@ -228,8 +264,8 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
     std::vector<EncodedMedium> encoded;
     if (!media.empty()) {
         const bool pictures = std::any_of(media.begin(), media.end(), [](const MediaRef& m) { return !m.video; });
-        if (opt.offline &&
-            std::any_of(media.begin(), media.end(), [](const MediaRef& m) { return !m.video && is_url(m.source); }))
+        if (opt.offline && std::any_of(media.begin(), media.end(),
+                                       [](const MediaRef& m) { return !m.video && !m.earlier && is_url(m.source); }))
             throw RequestError("offline mode cannot download an image URL; send a data: image instead");
         if (vision == nullptr)
             throw RequestError(
@@ -252,12 +288,10 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
             if (m.video) {
                 if (v == videos.size()) throw RequestError("the prompt and its videos do not match");
                 it.video = videos[v++];
-            } else if (fetched.contains(m.source)) {
-                it.source = fetched[m.source].get<std::string>();
-                it.is_bytes = true;
-            } else if (is_url(m.source)) {
-                it.source = Vision::download(m.source);
-                it.is_bytes = true;
+            } else if (const auto f = fetched.find((m.earlier ? "earlier " : "last ") + m.source); f != fetched.end()) {
+                it = f->second;
+            } else if (is_url(m.source)) {   // its bytes, or its rows where its server says it is unchanged
+                it = vision->fetch_picture(m.source, m.earlier);
             } else {
                 it.source = m.source;
             }

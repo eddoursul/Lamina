@@ -1,7 +1,8 @@
 // src/server/video.hpp - a request's video through ffmpeg's programs: its file, its stream's facts, its frames.
 //
 // A video (a data: URL, an http(s) URL, a local file or a file:// URL) is a file ffmpeg reads: a local file in place,
-// the others' bytes in a temporary file of the image encoder's directory.  ffprobe gives its first video stream's
+// the others' bytes in a temporary file of the image encoder's directory, or an http(s) URL's streamed into one of the
+// download folder as they arrive where one is named (download_video).  ffprobe gives its first video stream's
 // frames, frame rate and displayed size (the pixel aspect ratio and the rotation applied); ffmpeg decodes it once and
 // hands over only the frames a plan names (its select filter: the others are decoded and dropped, never converted), as
 // RGB bytes at the stored size, rotated as ffmpeg rotates by default.  The programs: the vision section's "ffmpeg" and
@@ -9,6 +10,7 @@
 // newer (-fps_mode).
 #pragma once
 
+#include "http_client.hpp"
 #include "sync.hpp"
 
 #include <cstdint>
@@ -19,9 +21,7 @@
 
 namespace lamina {
 
-/// a data: or http(s) URL's video is read up to this much (a local file is read by ffmpeg where it is)
-inline constexpr size_t kVideoBytesMax = (size_t) 1 << 30;
-inline constexpr int kVideoFetchTimeoutS = 600;   ///< a video URL's download
+inline constexpr int kVideoFetchTimeoutS = 600;   ///< a video URL's download: its connection and each read
 
 /// ffmpeg and ffprobe, or why there are none
 struct FfmpegTools {
@@ -41,8 +41,21 @@ struct VideoFile {
     VideoFile& operator=(const VideoFile&) = delete;
     ~VideoFile();
 };
-/// `source` as such a file (`is_bytes`: the video's bytes themselves); std::invalid_argument when it cannot be read
+/// `source` (a data: URL, a local file or a file:// URL; `is_bytes`: the video's bytes themselves) as such a file;
+/// std::invalid_argument when it cannot be read
 std::shared_ptr<VideoFile> open_video(const std::string& source, bool is_bytes, const std::string& dir);
+
+/// a video URL's download: its server's reply (status and headers; a 304's has no file) and the file
+struct VideoDownload {
+    HttpReply reply;
+    std::shared_ptr<VideoFile> file;
+};
+/// An http(s) URL's video, its GET carrying `validators` (a conditional request's If-None-Match and If-Modified-Since),
+/// at most `max_bytes`: held in RAM until it is whole, then a temporary file of `dir` as a data: URL's bytes are
+/// (`stream_dir` empty), or streamed into a temporary file of `stream_dir` and hashed as it arrives.  Its key: the
+/// bytes' hash, either way.  std::invalid_argument when it cannot be read or is larger.
+VideoDownload download_video(const std::string& url, const HttpHeaders& validators, uint64_t max_bytes,
+                             const std::string& dir, const std::string& stream_dir);
 
 /// what ffprobe reports of the first video stream
 struct VideoInfo {
