@@ -290,6 +290,8 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             return false;
         }
         impl_->n_rows = n_rows;
+    } else {   // the mapping's page faults go through ntfs3's map of the file as the reader's reads do
+        lamina::ngram::note_scattered(gguf_path, impl_->file->data_start() + t->offset, need);
     }
     impl_->mode = io.mode;
     return true;

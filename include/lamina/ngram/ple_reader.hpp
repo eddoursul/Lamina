@@ -28,6 +28,17 @@ namespace lamina::ngram {
 inline constexpr uint32_t ROW_BYTES = 90;   ///< an IQ4_NL row; `open` takes the table's own size
 inline constexpr uint32_t PAGE = 4096;
 
+/// The pieces of a file whose map the kernel's ntfs3 keeps at most (fs/ntfs3/run.c: 64 KiB of runs of 12 bytes, as its
+/// default 32-bit clusters have them, halved when they reach half of it; 1,365 under CONFIG_NTFS3_64BIT_CLUSTER). A
+/// read of a table in more, at a random place, reloads part of the map under the file's lock: up to ten times slower.
+inline constexpr uint64_t NTFS3_MAP_PIECES = 0x10000 / 12 / 2;
+
+/// The notice for a table that lies in `pieces` pieces on ntfs3 (platform::ntfs3_pieces), its cost and the fix; ""
+/// for NTFS3_MAP_PIECES or fewer.
+std::string scattered_notice(const std::string& path, uint64_t pieces);
+/// platform::notice() it for the table at [offset, offset + length) of `path`, once a path in a process.
+void note_scattered(const std::string& path, uint64_t offset, uint64_t length);
+
 struct ReaderStats {
     uint64_t requests = 0;          ///< rows asked for
     uint64_t cache_hits = 0;        ///< rows served from the row cache

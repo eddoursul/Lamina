@@ -16,6 +16,11 @@
 #if defined(LAMINA_NATIVE_EXPERTS)
 #include "ggml.h"
 #endif
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/vfs.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -379,6 +384,44 @@ void ahead_slots_hold_their_rows(const std::string& dir, const Format& f) {
     std::filesystem::remove(path);
 }
 
+/// The notice of a table in more pieces than ntfs3 keeps the map of: none up to NTFS3_MAP_PIECES, past it one that
+/// names the file and its pieces; and the count itself on a file of the test's: one piece or more on ntfs3, 0 on any
+/// other file system (and system).
+void scattered_tables_are_named(const std::string& dir) {
+    const std::string few = ng::scattered_notice("t.gguf", ng::NTFS3_MAP_PIECES);
+    CHECK(ng::scattered_notice("t.gguf", 0).empty() && few.empty(), "a notice for a table in few pieces: %s",
+          few.c_str());
+    const std::string many = ng::scattered_notice("t.gguf", ng::NTFS3_MAP_PIECES + 1);
+    CHECK(many.rfind("t.gguf: ", 0) == 0 &&
+              many.find(" " + std::to_string(ng::NTFS3_MAP_PIECES + 1) + " pieces") != std::string::npos,
+          "the notice of a scattered table: \"%s\"", many.c_str());
+    const std::string path = write_format_table(dir, kFormats[0], 4096);
+    if (path.empty()) {
+        CHECK(false, "cannot write the pieces' table");
+        return;
+    }
+    bool ntfs3 = false;
+#if defined(__linux__)
+    if (const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) {   // its pieces on the drive, not delayed
+        (void) fsync(fd);
+        close(fd);
+    }
+    struct statfs sf{};
+    ntfs3 = statfs(path.c_str(), &sf) == 0 && (unsigned long) sf.f_type == 0x7366746eul;
+#endif
+    const uint64_t size = std::filesystem::file_size(path);
+    const uint64_t all = lamina::platform::ntfs3_pieces(path, 0, size);
+    const uint64_t part = lamina::platform::ntfs3_pieces(path, size / 2, size / 4);
+    CHECK(ntfs3 ? all >= 1 && part >= 1 && part <= all : all == 0 && part == 0,
+          "%s (%s): %llu pieces, %llu in its third quarter", path.c_str(), ntfs3 ? "ntfs3" : "not ntfs3",
+          (unsigned long long) all, (unsigned long long) part);
+    CHECK(lamina::platform::ntfs3_pieces(dir + "/no such file", 0, 1) == 0, "pieces of a file that is not there");
+    std::filesystem::remove(path);
+    if (g_fail == 0)
+        std::printf("ntfs3's pieces (%s: %s), the scattered table's notice: OK\n", dir.c_str(),
+                    ntfs3 ? "ntfs3" : "not ntfs3");
+}
+
 /// DirectFile's own contract, on a file of 37 pages and 1,000 bytes whose 8-byte words hold their own offsets: more
 /// reads than the depth (the rest wait their turn), each completed once with its bytes, the last page short at the end
 /// of the file and a read past it empty, a tag of wake()'s refused, wake() ending a wait with nothing in flight, a
@@ -480,6 +523,7 @@ void all_formats_round_trip(const std::string& dir) {
         ahead_slots_hold_their_rows(dir, f);
         format_round_trip(dir, f, 2000);
     }
+    scattered_tables_are_named(dir);
     if (g_fail == 0) {
         std::printf("ple formats");
         for (const Format& f : kFormats) std::printf(" %s", f.name);

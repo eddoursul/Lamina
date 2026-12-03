@@ -64,4 +64,8 @@ private:
 /// Monotonic time in microseconds, for latency accounting.
 double now_us();
 
+/// Under Linux, for a file on NTFS through the kernel's ntfs3: the pieces (extents, by FIEMAP) that [offset, offset +
+/// length) of it lies in. 0 on another file system or system, or where the file or the count is refused.
+uint64_t ntfs3_pieces(const std::string& path, uint64_t offset, uint64_t length);
+
 }   // namespace lamina::platform

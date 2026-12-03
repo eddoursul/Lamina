@@ -186,6 +186,14 @@ gives (a container's default seccomp profile, Docker's among them; `kernel.io_ur
 so threads read them, one read a thread (64). The engine runs as it did; those models' prompts read their rows
 more slowly (here a 16K-token prompt of Hy4-flash's took 5% longer). The line ends with what lets io_uring through.
 
+**Linux: "...: the table in it lies in N pieces on NTFS (the kernel's ntfs3) ...".** The model file that holds
+Qwen3.8-Flash-Next's PLE table or Hy4-flash's Engram table is on an NTFS drive (a disk shared with Windows) and
+fragmented: its table lies in more pieces than the kernel's NTFS driver keeps the map of (2,730), so nearly every row
+read at a random place reloads part of that map, under a lock the reads share. The rows come several times slower:
+on the development PC Hy4-flash's Engram table, in 150,625 pieces, took ~12% of its generation time this way, ~4
+times its time under Windows, whose NTFS has no such limit. Defragment the file (Windows' defragmenter, or copy it onto a drive whose free space
+takes it in one piece; `filefrag FILE` counts its pieces), or keep the model on a Linux file system (ext4, XFS, Btrfs).
+
 **Linux: "madvise(MADV_DONTFORK) refused for the experts' RAM: ...".** The kernel refused to keep the pinned experts out
 of the programs the server starts (nvidia-smi, an MCP server, image generation): each such program takes a copy of
 them while it starts, as much RAM again.

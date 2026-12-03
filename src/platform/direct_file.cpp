@@ -26,6 +26,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 // io_uring through its system calls: the kernel's own header (5.11's at least: waits with a timeout), no liburing
+#if defined(__linux__)
+#include <linux/fiemap.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#include <sys/vfs.h>
+#endif
 #if defined(__linux__) && __has_include(<linux/io_uring.h>)
 #include <linux/io_uring.h>
 #include <sys/mman.h>
@@ -58,6 +64,31 @@ void DirectFile::free_aligned(void* p) {
     VirtualFree(p, 0, MEM_RELEASE);
 #else
     std::free(p);
+#endif
+}
+
+uint64_t ntfs3_pieces(const std::string& path, uint64_t offset, uint64_t length) {
+#if defined(__linux__)
+    constexpr unsigned long kNtfs3Magic = 0x7366746e;   // "ntfs", fs/ntfs3/super.c's s_magic
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    uint64_t pieces = 0;
+    struct statfs sf;
+    if (fstatfs(fd, &sf) == 0 && (unsigned long) sf.f_type == kNtfs3Magic) {
+        struct fiemap fm;
+        std::memset(&fm, 0, sizeof fm);
+        fm.fm_start = offset;
+        fm.fm_length = length;
+        fm.fm_extent_count = 0;   // the count alone (fm_mapped_extents)
+        if (ioctl(fd, FS_IOC_FIEMAP, &fm) == 0) pieces = fm.fm_mapped_extents;
+    }
+    ::close(fd);
+    return pieces;
+#else
+    (void) path;
+    (void) offset;
+    (void) length;
+    return 0;
 #endif
 }
 

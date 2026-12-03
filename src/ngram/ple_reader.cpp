@@ -1,6 +1,7 @@
 // src/ngram/ple_reader.cpp - see include/lamina/ngram/ple_reader.hpp.
 #include "lamina/ngram/ple_reader.hpp"
 #include "lamina/core/hash.hpp"
+#include "lamina/platform/notice.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -9,6 +10,7 @@
 #include <deque>
 #include <exception>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <unordered_map>
 
@@ -17,6 +19,32 @@ namespace lamina::ngram {
 using platform::Completion;
 using platform::DirectFile;
 using platform::now_us;
+
+std::string scattered_notice(const std::string& path, uint64_t pieces) {
+    if (pieces <= NTFS3_MAP_PIECES) return {};
+    return path + ": the table in it lies in " + std::to_string(pieces) +
+           " pieces on NTFS (the kernel's ntfs3), which keeps the map of at most " + std::to_string(NTFS3_MAP_PIECES) +
+           " of a file's pieces: a read at a random place of the table reloads part of that map under the file's lock "
+           "(tens of microseconds of CPU), and its rows come up to ten times slower than the drive gives them; to "
+           "read them at the drive's speed, defragment the file (Windows' defragmenter, or a copy onto a drive whose "
+           "free space takes it in one piece) or keep it on another file system (ext4, XFS, Btrfs)";
+}
+
+void note_scattered(const std::string& path, uint64_t offset, uint64_t length) {
+    static std::mutex mu;
+    static std::set<std::string> told;   // the table opened again (another mode, a test) says nothing new
+    {
+        const std::lock_guard<std::mutex> lk(mu);
+        if (told.count(path) != 0) return;
+    }
+    const std::string text = scattered_notice(path, platform::ntfs3_pieces(path, offset, length));
+    if (text.empty()) return;
+    {
+        const std::lock_guard<std::mutex> lk(mu);
+        if (!told.insert(path).second) return;
+    }
+    platform::notice(text);
+}
 
 double ReaderStats::percentile(double q) const {
     if (read_us.empty()) return 0.0;
@@ -365,6 +393,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
         close();
         return false;
     }
+    note_scattered(path, table_offset, n_rows * (uint64_t) row_bytes);
     impl_->table_offset = table_offset;
     impl_->n_rows = n_rows;
     impl_->slab = (uint8_t*) DirectFile::alloc_aligned((size_t) max_inflight * 2 * PAGE);
