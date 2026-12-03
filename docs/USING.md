@@ -208,7 +208,7 @@ Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, Qwen3.8-27B and Hy4-flash read videos throu
 (`{"data": ...}` or `{"url": ...}`), a Responses API `input_video` part (its `video_url`) or a `video` block shaped as
 an Anthropic `image` block, each a data: URL, an http(s) URL (up to 1 GiB) or a file path (a network share's too, as
 a picture's). ffmpeg and ffprobe, 5.1 or newer, read the file (any format they read): on the PATH, or
-`--vision-ffmpeg` names ffmpeg (ffprobe beside it).
+`--vision-ffmpeg` and `--vision-ffprobe` name them (ffprobe beside a named ffmpeg by default).
 
 A video is sampled and sized as its model's own processor does it: 2 frames a second, each group of frames after its
 time in the prompt (`<12.5 seconds>`), so the model can tell when something happens.

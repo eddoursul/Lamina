@@ -425,7 +425,7 @@ void Vision::start() {
             plan->proj = header;
         } catch (const std::exception&) {}
     }
-    const FfmpegTools ff = find_ffmpeg(jstr(cfg, "ffmpeg"));
+    const FfmpegTools ff = find_ffmpeg(jstr(cfg, "ffmpeg"), jstr(cfg, "ffprobe"));
     const bool lend = p.gpu && truthy(jget(cfg, "lend"));
     auto loaded = std::make_unique<Loaded>();
     if (p.gpu) {

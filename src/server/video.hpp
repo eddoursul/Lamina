@@ -4,8 +4,9 @@
 // the others' bytes in a temporary file of the image encoder's directory.  ffprobe gives its first video stream's
 // frames, frame rate and displayed size (the pixel aspect ratio and the rotation applied); ffmpeg decodes it once and
 // hands over only the frames a plan names (its select filter: the others are decoded and dropped, never converted), as
-// RGB bytes at the stored size, rotated as ffmpeg rotates by default.  The programs: the vision section's "ffmpeg" (its
-// path, ffprobe beside it), else those on the PATH; ffmpeg 5.1 or newer (-fps_mode).
+// RGB bytes at the stored size, rotated as ffmpeg rotates by default.  The programs: the vision section's "ffmpeg" and
+// "ffprobe" (their paths; ffprobe beside a named ffmpeg where it names none), else those on the PATH; ffmpeg 5.1 or
+// newer (-fps_mode).
 #pragma once
 
 #include "sync.hpp"
@@ -27,8 +28,8 @@ struct FfmpegTools {
     std::string ffmpeg, ffprobe, why;
     bool ok() const { return why.empty(); }
 };
-/// `configured`: the vision section's "ffmpeg" ("": the PATH's)
-FfmpegTools find_ffmpeg(const std::string& configured);
+/// `ffmpeg`, `ffprobe`: the vision section's ("": ffprobe beside a named ffmpeg, else the PATH's)
+FfmpegTools find_ffmpeg(const std::string& ffmpeg, const std::string& ffprobe);
 
 /// the file ffmpeg reads: a local file, or a temporary copy of a URL's bytes (removed with this)
 struct VideoFile {

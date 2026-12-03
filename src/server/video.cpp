@@ -83,28 +83,31 @@ std::string run_output(const std::vector<std::string>& args, const char* what) {
 
 }   // namespace
 
-FfmpegTools find_ffmpeg(const std::string& configured) {
+FfmpegTools find_ffmpeg(const std::string& ffmpeg, const std::string& ffprobe) {
     FfmpegTools t;
-    if (!configured.empty()) {
-        std::error_code ec;
-        const fs::path p = u8_path(configured);
-        if (!fs::is_regular_file(p, ec)) {
-            t.why = "the config's vision \"ffmpeg\" is not a file: " + configured;
+    std::error_code ec;
+    for (const auto& [key, path] : {std::pair<const char*, const std::string&>{"ffmpeg", ffmpeg}, {"ffprobe", ffprobe}})
+        if (!path.empty() && !fs::is_regular_file(u8_path(path), ec)) {
+            t.why = std::string("the config's vision \"") + key + "\" is not a file: " + path;
             return t;
         }
-        t.ffmpeg = configured;
+    t.ffmpeg = !ffmpeg.empty() ? ffmpeg : which("ffmpeg");
+    if (!ffprobe.empty()) {
+        t.ffprobe = ffprobe;
+    } else if (!ffmpeg.empty()) {   // the one beside it, as ffmpeg's builds ship them
+        const fs::path p = u8_path(ffmpeg);
         const fs::path probe = p.parent_path() / ("ffprobe" + u8_str(p.extension()));
         t.ffprobe = fs::is_regular_file(probe, ec) ? u8_str(probe) : which("ffprobe");
     } else {
-        t.ffmpeg = which("ffmpeg");
         t.ffprobe = which("ffprobe");
     }
-    if (t.ffmpeg.empty() || t.ffprobe.empty())
-        t.why = std::string("videos are read through ffmpeg and ffprobe (5.1 or newer), and there is no ") +
-                (t.ffmpeg.empty() ? "ffmpeg" : "ffprobe") +
-                (configured.empty() ? " on this computer's PATH: install ffmpeg, or name it in the config's vision "
-                                      "\"ffmpeg\""
-                                    : " beside the config's vision \"ffmpeg\" or on the PATH");
+    if (t.ffmpeg.empty())
+        t.why = "videos are read through ffmpeg and ffprobe (5.1 or newer), and there is no ffmpeg on this computer's "
+                "PATH: install ffmpeg, or name it in the config's vision \"ffmpeg\" (--vision-ffmpeg)";
+    else if (t.ffprobe.empty())
+        t.why = std::string("videos are read through ffmpeg and ffprobe (5.1 or newer), and there is no ffprobe ") +
+                (ffmpeg.empty() ? "on this computer's PATH" : "beside the config's vision \"ffmpeg\" or on the PATH") +
+                ": install it, or name it in the config's vision \"ffprobe\" (--vision-ffprobe)";
     return t;
 }
 
