@@ -359,9 +359,11 @@ from the range through host memory, and a kernel of the other card cannot read i
 - Qwen3.6 and Qwen3.8-27B: the layer split's hand-offs, peer copies.
 - Qwen3.8-Flash-Next: a GPU tier whose kernels reach the main GPU's memory stores its rows of a verify window there
   itself, and the main GPU copies none from host memory (on the development PC the 5070 Ti and the other RTX 3090:
-  generation 3.4% faster with the caches fixed, the same arithmetic); `--prompt-split`'s copies of the stages'
-  weights and cells, peer copies without the pinned staging buffer; the split output head's second GPU reads the
-  head's input from the main GPU's rows.
+  generation 3.4% faster with the caches fixed, the same arithmetic); a prompt's share of the experts on another GPU
+  takes its input from the main GPU's rows and puts its sums back there by peer copies, each way on a stream of its
+  own; `--prompt-split`'s copies of the stages' weights and cells, peer copies without the pinned staging buffer, and
+  a stage takes a chunk's residual from the stage before's own rows, no pinned buffer between them; the split output
+  head's second GPU reads the head's input from the main GPU's rows.
 - Hy4-flash: a GPU tier whose kernels reach the main GPU's memory stores its rows of a layer there itself, and the
   merge takes none of them from host memory.
 - Inkling 2 Mini: the layer split's crossings, the card with the access reaching across with the kernels that pack

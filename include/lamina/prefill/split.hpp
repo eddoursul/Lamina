@@ -10,17 +10,18 @@
 //                 rest on another GPU's runner or streamed over its own link); the last one then the draft layer's
 //                 K/V over the chunk's cells
 //
-// A chunk's residual after a stage's last layer crosses to the next stage's GPU once (FP32, through a pinned buffer) a
-// sub-chunk at a time.  Each later stage runs on a thread of its own, on its own stream, below a remote runner's
-// priority, its GPU queue kept short where its GPU also runs another stage's share (Prefill::set_pacing: under WDDM
-// work queued behind a long queue waits for all of it); it works on copies in its GPU's lent cache slots: the dense
-// weights of its layers, and the session state of its layers - the K/V cells and the indexer of its QSA layers and
-// its GDN states - and, the last stage, the draft layer's cells of one chunk.  The weights and the state at the
-// prompt's start come from the main GPU's (through a staging buffer, while the first chunk runs there); each chunk's
-// new cells go back after it, the GDN states and the indexers' tails at `finish`, which the prompt's end waits for.
-// A prompt-cache checkpoint after a chunk is saved by every stage into one buffer, each its layers.  Copies on a
-// later stage's GPU go out once they can run, never behind a wait: a GPU's one copy engine would hold every later copy
-// behind it, another stage's too.
+// A chunk's residual after a stage's last layer crosses to the next stage's GPU once (FP32) a sub-chunk at a time:
+// through a pinned buffer, or where the two GPUs have peer access (core::PeerLinks) copied by the next stage from the
+// stage's own rows, which the stage's next chunk then waits for before it writes them.  Each later stage runs on a
+// thread of its own, on its own stream, below a remote runner's priority, its GPU queue kept short where its GPU also
+// runs another stage's share (Prefill::set_pacing: under WDDM work queued behind a long queue waits for all of it); it
+// works on copies in its GPU's lent cache slots: the dense weights of its layers, and the session state of its layers -
+// the K/V cells and the indexer of its QSA layers and its GDN states - and, the last stage, the draft layer's cells of
+// one chunk.  The weights and the state at the prompt's start come from the main GPU's (through a staging buffer, while
+// the first chunk runs there); each chunk's new cells go back after it, the GDN states and the indexers' tails at
+// `finish`, which the prompt's end waits for. A prompt-cache checkpoint after a chunk is saved by every stage into one
+// buffer, each its layers.  Copies on a later stage's GPU go out once they can run, never behind a wait: a GPU's one
+// copy engine would hold every later copy behind it, another stage's too.
 #pragma once
 
 #include "lamina/core/expert_cache.hpp"

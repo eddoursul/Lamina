@@ -463,9 +463,15 @@ float* Prefill::residual() const { return impl_->b.R; }
 void Prefill::set_in_events(const cudaEvent_t* ev, int64_t n) { impl_->in_ev.assign(ev, ev + n); }
 void Prefill::set_run_end(bool run_end) { impl_->run_end = run_end ? 1 : 0; }
 const core::NativeEmbed& Prefill::embed() const { return *impl_->embed; }
-cudaEvent_t Prefill::out_done(int64_t k) const {
-    const Impl& m = *impl_;
-    return m.out_live && k >= 0 && (size_t) k < m.ev_out.size() ? m.ev_out[(size_t) k] : nullptr;
+bool Prefill::out_gone(const cudaEvent_t*& gone, std::string& err) {
+    Impl& m = *impl_;
+    gone = nullptr;
+    if (!m.out_live || m.out == nullptr) return true;
+    if (!m.out->pulls()) {
+        gone = m.ev_out.data();
+        return true;
+    }
+    return m.out->out_taken(gone, err);
 }
 
 uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const lamina::kernels::cpu::ExpertLayout& xl,
@@ -640,6 +646,9 @@ private:
     const bool ple_on;   // the PLE block runs here, at layer 1
     // the chunk: tokens [c0, c0 + T) at positions from p0
     int64_t c0 = 0, T = 0, p0 = 0;
+    // a first stage that hands its residual on: the events its last chunk's rows had gone out at (out_gone), which
+    // this chunk's rows wait for before they take their place (null: none)
+    const cudaEvent_t* gone = nullptr;
     // a layer's FFN write, deferred to the sub-chunk that reads its rows next (ffn_write), with that layer's control
     // vector (core/control_vector.hpp) after the write
     bool pending = false;
@@ -748,6 +757,7 @@ bool Prefill::ChunkRun::chunk() {
     pending_cv = nullptr;
     qsa_index = gdn_index = 0;
     ++pf.stats_.chunks;
+    if (L0 == 0 && !pf.out_gone(gone, err)) return false;
     // ---- the QSA step records of every position in the chunk
     for (int64_t t = 0; t < T; ++t) lamina::kernels::qsa_step_fill(m.steps_host.data() + t * SC, p0 + t, s);
     cudaMemcpyAsync(b.steps, m.steps_host.data(), (size_t) T * SC * 4, cudaMemcpyHostToDevice, m.cs);
@@ -776,7 +786,7 @@ bool Prefill::ChunkRun::residual_in(int64_t t0, int64_t P) {
         cudaStreamWaitEvent(m.cs, m.in_ev[(size_t) (t0 / SUB)], 0);
         return true;
     }
-    if (m.out_live) cudaStreamWaitEvent(m.cs, m.ev_out[(size_t) (t0 / SUB)], 0);
+    if (gone != nullptr) cudaStreamWaitEvent(m.cs, gone[(size_t) (t0 / SUB)], 0);
     // the sub-chunk's rows in one gather (a launch a token took 117 ms of the 3090 a 16K prompt), a picture's rows
     // copied over theirs
     if (!core::embed_rows(*m.embed, b.tok + t0, P, b.emb, m.cs, err)) return false;
@@ -1371,24 +1381,27 @@ void Prefill::ChunkRun::checkpoint(int64_t l) {
 
 // ---- the chunk's end: the last layer's write, a first stage's residual out, the draft layer's K/V, the profile
 bool Prefill::ChunkRun::chunk_end() {
-    // the last layer's write; a first stage's residual then goes out a sub-chunk at a time
+    // the last layer's write; a first stage's residual then goes out a sub-chunk at a time, or (pulls) stays for the
+    // stage after to copy
     mark(kPsCombine);
     float* host_out = nullptr;
-    if (m.out != nullptr && (host_out = m.out->out_begin(err)) == nullptr) return false;
+    const bool pull = m.out != nullptr && m.out->pulls();
+    if (m.out != nullptr && !pull && (host_out = m.out->out_begin(err)) == nullptr) return false;
     for (int64_t t0 = 0; t0 < T; t0 += SUB) {
         const int64_t P = std::min(SUB, T - t0);
         if (!ffn_write(t0, P, nullptr)) return false;
-        if (host_out == nullptr) continue;
+        if (m.out == nullptr) continue;
         const size_t k = (size_t) (t0 / SUB);
         cudaEventRecord(m.ev_written[k], m.cs);
+        if (pull) continue;
         cudaStreamWaitEvent(m.xfer, m.ev_written[k], 0);
         cudaMemcpyAsync(host_out + t0 * D, b.R + t0 * D, (size_t) P * D * 4, cudaMemcpyDeviceToHost, m.xfer);
         cudaEventRecord(m.ev_out[k], m.xfer);
     }
-    if (host_out != nullptr) {
+    if (m.out != nullptr) {
         m.out_live = true;
-        if (!m.out->out_end(tokens + c0, T, p0, m.ev_out.data(), SUB, m.run_end >= 0 ? m.run_end != 0 : c0 + T >= n,
-                            err))
+        if (!m.out->out_end(tokens + c0, T, p0, (pull ? m.ev_written : m.ev_out).data(), SUB,
+                            m.run_end >= 0 ? m.run_end != 0 : c0 + T >= n, pull ? b.R : nullptr, m.dev, err))
             return false;
     }
     if (pf.on_final && L1 == g.n_layers) pf.on_final(b.R, T, p0, m.cs);

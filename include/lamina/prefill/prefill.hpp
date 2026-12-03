@@ -68,17 +68,25 @@ struct PrefillStats {
 };
 
 /// The first stage's side of a split prompt path (Prefill::set_layers, lamina/prefill/split.hpp): where a chunk's
-/// residual after the stage's last layer goes.
+/// residual after the stage's last layer goes - through pinned host memory, or (pulls()) the stage after copies it
+/// from this stage's own rows by peer copies.
 struct SplitOut {
     virtual ~SplitOut() = default;
-    /// Before a chunk's residual goes out: pinned host memory for it ([T, hc * n_embd] floats), once the second
-    /// stage has read the previous chunk's out of it (waited for on the host; null: an error).
+    /// The stage after takes a chunk's residual from this stage's rows itself (peer copies), no host memory between.
+    virtual bool pulls() const = 0;
+    /// Without pulls(), before a chunk's residual goes out: pinned host memory for it ([T, hc * n_embd] floats), once
+    /// the second stage has read the previous chunk's out of it (waited for on the host; null: an error).
     virtual float* out_begin(std::string& err) = 0;
-    /// The chunk's residual is on its way: piece k (the sub-chunk of `piece` tokens) lands at `landed[k]`.  `tokens`:
-    /// the chunk's and the one after it (the draft layer's), alive until the second stage is done; `run_end`: the
-    /// chunk ends the run() call (the prompt cache may checkpoint after it).
+    /// The chunk's residual is on its way: piece k (the sub-chunk of `piece` tokens) lands at `landed[k]`, or with
+    /// pulls() is written at `landed[k]` in `src`, this stage's rows ([T, hc * n_embd] floats on its GPU `src_dev`),
+    /// for the stage after to copy.  `tokens`: the chunk's and the one after it (the draft layer's), alive until the
+    /// second stage is done; `run_end`: the chunk ends the run() call (the prompt cache may checkpoint after it).
     virtual bool out_end(const int64_t* tokens, int64_t T, int64_t pos0, const cudaEvent_t* landed, int64_t piece,
-                         bool run_end, std::string& err) = 0;
+                         bool run_end, const float* src, int src_dev, std::string& err) = 0;
+    /// With pulls(), before this stage writes its rows again: waits on the host until the stage after has queued its
+    /// copies of the last chunk's, then `taken` the events at which piece k of them has been read (null: no chunk
+    /// went out).  false with `err` where that stage failed.
+    virtual bool out_taken(const cudaEvent_t*& taken, std::string& err) = 0;
 };
 
 class Prefill {
@@ -161,9 +169,11 @@ public:
     /// A later stage that hands its residual on, before each run() of one chunk: whether that chunk ends the first
     /// stage's run() call, which the stage after it is told in turn (SplitOut::out_end's run_end).
     void set_run_end(bool run_end);
-    /// A stage that hands its residual on: the event at which piece k of its last chunk's rows had gone out (null
-    /// before its first chunk); the next chunk's rows may take their place in `residual()` then.
-    cudaEvent_t out_done(int64_t k) const;
+    /// A stage that hands its residual on, before the next chunk's rows take its last chunk's place in `residual()`:
+    /// `gone` the events at which piece k of them had gone out (null before its first chunk) - with a stage after it
+    /// that copies them itself (SplitOut::pulls), its copies, once it has queued them (waited for on the host).
+    /// false with `err` where that stage failed.
+    bool out_gone(const cudaEvent_t*& gone, std::string& err);
     /// The draft layer's weights and cells in place of `draft->prompt_kv()` (the second stage's copies), or null.
     const core::MtpPromptKv* draft_kv = nullptr;
     /// Called after each chunk's last layer (with every layer here) with its final residual rows on the device

@@ -76,6 +76,8 @@ struct Job {
     int64_t T = 0, p0 = 0;
     bool run_end = false;
     std::vector<cudaEvent_t> landed;
+    const float* src = nullptr;   // the stage pulls: the stage before's rows, on its GPU src_dev
+    int src_dev = -1;
     std::vector<std::pair<int64_t, void*>> marks;   // set_marks' in (p0, p0 + T]
 };
 
@@ -135,10 +137,13 @@ struct PromptSplit::Impl::St final : public SplitOut {
     cudaStream_t s2 = nullptr, cp2 = nullptr, back = nullptr;
     std::vector<cudaEvent_t> ev_in;   // its GPU: a piece of the residual is in the stage's buffers
     cudaEvent_t ev_free = nullptr;    // its GPU: the pinned residual has been read
-    cudaEvent_t ev_a = nullptr;       // its GPU's last use of the staging buffer
-    cudaEvent_t ev_m = nullptr;       // the main GPU's last use of the staging buffer
-    float* host_R = nullptr;          // pinned, portable: [max_chunk, hc * n_embd]
-    uint8_t* stage = nullptr;         // pinned, portable (none with `peer`)
+    // it takes its residual from the stage before's rows by peer copies (that stage's GPU and its own have peer
+    // access), no pinned buffer between them: the stage before writes its next chunk's rows once they are copied
+    bool pull = false;
+    cudaEvent_t ev_a = nullptr;   // its GPU's last use of the staging buffer
+    cudaEvent_t ev_m = nullptr;   // the main GPU's last use of the staging buffer
+    float* host_R = nullptr;      // pinned, portable: [max_chunk, hc * n_embd] (none with `pull`)
+    uint8_t* stage = nullptr;     // pinned, portable (none with `peer`)
     uint64_t stage_bytes = 0;
     bool peer = false;   // its GPU and the main one have peer access (core::PeerLinks): stage_copy's copies are direct
     // (with `peer`) its GPU's stream for the copies it makes, beside cp2: a copy to the main GPU runs at that one's
@@ -381,19 +386,24 @@ struct PromptSplit::Impl::St final : public SplitOut {
         const core::ModelGeometry& g = *im->geo;
         const lamina::kernels::QsaShapes& s = im->shapes;
         const int64_t D = g.hc * g.n_embd, n = (j.T + SUB - 1) / SUB;
-        // the residual's pieces, each queued once it has landed in host memory (a copy queued behind a wait would hold
-        // up another stage's copies on this GPU's engine) and, a stage that hands its own on, once the last chunk's
-        // rows in its place have gone out
+        // the residual's pieces, each queued once it has landed in host memory - or (pull) is written in the stage
+        // before's rows, copied from there - (a copy queued behind a wait would hold up another stage's copies on
+        // this GPU's engine) and, a stage that hands its own on, once the last chunk's rows in its place have gone out
         float* R = p.residual();
+        const cudaEvent_t* gone = nullptr;
+        if (!p.out_gone(gone, e)) return false;
         for (int64_t k = 0; k < n; ++k) {
             const int64_t P = std::min(SUB, j.T - k * SUB);
-            const cudaEvent_t gone = p.out_done(k);
             if (cudaEventSynchronize(j.landed[(size_t) k]) != cudaSuccess ||
-                (gone != nullptr && cudaEventSynchronize(gone) != cudaSuccess)) {
+                (gone != nullptr && cudaEventSynchronize(gone[(size_t) k]) != cudaSuccess)) {
                 e = std::string("prompt split: the residual: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
-            cudaMemcpyAsync(R + k * SUB * D, host_R + k * SUB * D, (size_t) (P * D * 4), cudaMemcpyHostToDevice, cp2);
+            if (j.src != nullptr)
+                cudaMemcpyPeerAsync(R + k * SUB * D, dev, j.src + k * SUB * D, j.src_dev, (size_t) (P * D * 4), cp2);
+            else
+                cudaMemcpyAsync(R + k * SUB * D, host_R + k * SUB * D, (size_t) (P * D * 4), cudaMemcpyHostToDevice,
+                                cp2);
             cudaEventRecord(ev_in[(size_t) k], cp2);
         }
         cudaEventRecord(ev_free, cp2);
@@ -503,6 +513,8 @@ struct PromptSplit::Impl::St final : public SplitOut {
     }
 
     // ---- the stage before it hands a chunk on (its thread)
+    bool pulls() const override { return pull; }
+
     float* out_begin(std::string& e) override {
         const auto t0 = Clock::now();
         bool any = false;
@@ -526,8 +538,8 @@ struct PromptSplit::Impl::St final : public SplitOut {
     }
 
     bool out_end(const int64_t* tokens, int64_t T, int64_t pos0, const cudaEvent_t* landed, int64_t piece, bool run_end,
-                 std::string& e) override {
-        if (piece != SUB || T > im->max_chunk) {
+                 const float* src, int src_dev, std::string& e) override {
+        if (piece != SUB || T > im->max_chunk || (src != nullptr) != pull) {
             e = "prompt split: a chunk out of range";
             return false;
         }
@@ -538,6 +550,8 @@ struct PromptSplit::Impl::St final : public SplitOut {
         j.p0 = pos0;
         j.run_end = run_end;
         j.landed.assign(landed, landed + (T + SUB - 1) / SUB);
+        j.src = src;
+        j.src_dev = src_dev;
         for (const auto& k : im->marks)
             if (k.first > pos0 && k.first <= pos0 + T) j.marks.push_back(k);
         {
@@ -550,6 +564,18 @@ struct PromptSplit::Impl::St final : public SplitOut {
             ++pushed;
         }
         cv.notify_all();
+        return true;
+    }
+
+    bool out_taken(const cudaEvent_t*& read, std::string& e) override {
+        read = nullptr;
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return failed || taken >= pushed; });
+        if (failed) {
+            e = "prompt split: " + err;
+            return false;
+        }
+        if (pushed > 0) read = ev_in.data();   // (its copies of the last chunk's pieces: ev_in after each)
         return true;
     }
 };
@@ -709,9 +735,17 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
         }();
         t.peer = split_peer && core::PeerLinks::get().maker(main_device, t.dev) >= 0;
         if (t.peer) ok = ok && cudaStreamCreateWithFlags(&t.cpx, cudaStreamNonBlocking) == cudaSuccess;
+        // its residual from the stage before's rows by peer copies where that stage's GPU and this one have peer
+        // access, and no pinned buffer (LAMINA_P2P_RESIDUAL=0, an A/B: through it, as without peer access)
+        static const bool residual_peer = [] {
+            const char* v = std::getenv("LAMINA_P2P_RESIDUAL");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        const int from = i == 0 ? main_device : stages[i - 1].device;
+        t.pull = residual_peer && core::PeerLinks::get().maker(from, t.dev) >= 0;
         ok = ok &&
-             cudaHostAlloc((void**) &t.host_R, (size_t) max_chunk * (size_t) D * 4, cudaHostAllocPortable) ==
-                 cudaSuccess &&
+             (t.pull || cudaHostAlloc((void**) &t.host_R, (size_t) max_chunk * (size_t) D * 4, cudaHostAllocPortable) ==
+                            cudaSuccess) &&
              (t.peer || cudaHostAlloc((void**) &t.stage, (size_t) t.stage_bytes, cudaHostAllocPortable) == cudaSuccess);
         if (!ok) {
             (void) cudaGetLastError();
