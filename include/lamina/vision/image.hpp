@@ -39,9 +39,9 @@ inline void on_white(const uint8_t* rgba, size_t n, uint8_t* rgb) {
     }
 }
 
-/// The first frame of a picture file as stb_image reads it (PNG, JPEG, BMP, GIF, ...), its transparent parts on
-/// white (on_white: a PNG's or GIF's alpha, a palette's transparent colour).  False with `err` for a file that is not
-/// there or not such a picture.
+/// The first frame of a picture file as stb_image reads it (PNG, JPEG, BMP, GIF, ...) or libwebp a WebP file (an
+/// animation's first frame: webp.hpp), its transparent parts on white (on_white: a PNG's, GIF's or WebP's alpha, a
+/// palette's transparent colour).  False with `err` for a file that is not there or not such a picture.
 bool decode_file(const std::string& path, Rgb& out, std::string& err);
 bool decode_memory(const uint8_t* data, size_t n, Rgb& out, std::string& err);
 

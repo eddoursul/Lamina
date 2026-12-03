@@ -51,7 +51,8 @@ COMPONENTS = ("cuda_nvcc", "cuda_crt", "libnvvm", "cuda_cudart", "cccl")
 # engine runs in its process (the engine alone, lamina-engine, is for tests and measurements)
 EXECUTABLES = [f"lamina{EXE}"]
 PROGRAMS = [*EXECUTABLES, "download-draft-layer.bat" if WIN else "download-draft-layer.sh", "LICENSE",
-            "LICENSE-llama.cpp", "LICENSE-cpp-httplib", "LICENSE-jsonhpp", "LICENSE-Outfit", "LICENSE-cuda"]
+            "LICENSE-llama.cpp", "LICENSE-cpp-httplib", "LICENSE-jsonhpp", "LICENSE-libwebp", "PATENTS-libwebp",
+            "LICENSE-Outfit", "LICENSE-cuda"]
 # What the Linux programs may take from the system (docs/SETUP.md, Release binaries): glibc 2.34 at most (Ubuntu
 # 22.04, Debian 12, RHEL 9, Amazon Linux 2023), OpenSSL 3; the C++ runtime (the portable preset) and the CUDA runtime
 # are linked in, and the driver's libcuda is loaded by name at run time

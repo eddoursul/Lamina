@@ -10,6 +10,7 @@
 
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/vision/image.hpp"
+#include "lamina/vision/webp.hpp"
 #if LAMINA_VISION
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/platform/memory.hpp"
@@ -81,9 +82,19 @@ bool is_jpeg(const std::string& d) {
     return d.size() >= 3 && (unsigned char) d[0] == 0xff && (unsigned char) d[1] == 0xd8 &&
            (unsigned char) d[2] == 0xff;
 }
+/// a WebP file's canvas by its header (libwebp's, in the encoder's library)
+bool webp_header(const uint8_t* d, size_t n, int& w, int& h) {
+#if LAMINA_VISION
+    return vision::webp_size(d, n, w, h);
+#else
+    (void) d, (void) n, (void) w, (void) h;
+    return false;
+#endif
+}
 bool passes(const std::string& d) {
     return starts_with(d, std::string_view("\x89PNG\r\n\x1a\n", 8)) || starts_with(d, "BM") ||
-           starts_with(d, "GIF87a") || starts_with(d, "GIF89a");
+           starts_with(d, "GIF87a") || starts_with(d, "GIF89a") ||
+           (vision_built() && vision::is_webp((const uint8_t*) d.data(), d.size()));   // (libwebp's, in the encoder)
 }
 
 /// a JPEG's EXIF Orientation (1 when it has none): stb_image ignores the tag (#1229)
@@ -205,7 +216,7 @@ std::string bmp(const Pixels& p) {
 }
 
 #ifdef _WIN32
-/// the formats stb_image does not read (WebP, TIFF, ICO, HEIF ...) through Windows' own codecs
+/// the formats neither stb_image nor libwebp reads (TIFF, ICO, HEIF, AVIF ...) through Windows' own codecs
 std::optional<Pixels> wic_decode(const std::string& data, std::string& why) {
     const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     struct Uninit {
@@ -1020,7 +1031,8 @@ std::string Vision::normalize(const std::string& data) {
     // a header over the limit is refused before a decoder holds its pixels: this process's, or the encoder's for the
     // formats that pass through
     int w = 0, h = 0, n = 0;
-    if (stbi_info_from_memory((const stbi_uc*) data.data(), (int) data.size(), &w, &h, &n) &&
+    if ((stbi_info_from_memory((const stbi_uc*) data.data(), (int) data.size(), &w, &h, &n) ||
+         webp_header((const uint8_t*) data.data(), data.size(), w, h)) &&
         (uint64_t) w * (uint64_t) h > kImagePixelsMax)
         throw std::invalid_argument("the image could not be read (" + too_many_pixels((uint64_t) w, (uint64_t) h) +
                                     ")");

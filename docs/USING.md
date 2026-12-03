@@ -193,8 +193,9 @@ With an image projector beside the model (or a config's `vision` section), OpenA
 `image` blocks (base64 data, http(s) URLs or file paths: [Local files and private
 addresses](#local-files-and-private-addresses)) go through the server's image encoder and reach the model as up
 to 1,024 tokens each in the presets (a 640x480 photo is ~300; Inkling 2 Mini's are not resized: a token a 40 x 40 px
-patch, up to 4,096). JPEG, PNG, BMP and GIF are read as they are; under Windows WebP, TIFF, AVIF and others are
-converted to PNG first (Windows' decoders), elsewhere refused. A picture's transparent parts are put on white, as the
+patch, up to 4,096). JPEG, PNG, BMP, GIF and WebP (libwebp's decoder, built in) are read as they are, an animated
+GIF's, PNG's or WebP's first frame; under Windows TIFF, AVIF, HEIF and others are converted to PNG first (Windows'
+decoders), elsewhere refused. A picture's transparent parts are put on white, as the
 models' own processors (transformers', vLLM's) put them, and so are a video's (an animated GIF's or PNG's). A picture
 is encoded once, also when a chat app sends it
 again every turn; a picture sent again is found by its bytes, so one that was turned upright or converted is not

@@ -1,5 +1,6 @@
 // src/vision/image.cpp - see include/lamina/vision/image.hpp.
 #include "lamina/vision/image.hpp"
+#include "lamina/vision/webp.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -59,6 +60,10 @@ bool decode_memory(const uint8_t* data, size_t n, Rgb& out, std::string& err) {
     int w = 0, h = 0, channels = 0;
     // as RGBA (a grey, palette or RGB file with its alpha, or opaque), then on white
     unsigned char* px = n <= (size_t) INT32_MAX ? stbi_load_from_memory(data, (int) n, &w, &h, &channels, 4) : nullptr;
+    if (px == nullptr && is_webp(data, n)) {   // libwebp's: an animation's first frame
+        WebpFrames webp;
+        return webp.open(data, n, err) && webp.next(out, err);
+    }
     if (px == nullptr) {
         const char* why = n <= (size_t) INT32_MAX ? stbi_failure_reason() : "too large";
         err = std::string("not a picture this decoder reads (") + (why != nullptr ? why : "unknown format") + ")";

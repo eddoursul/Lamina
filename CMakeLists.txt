@@ -857,13 +857,20 @@ if(LAMINA_NATIVE_EXPERTS)
     # leaves it out: such a server reads no pictures, and refuses a config that has a "vision" section.
     option(LAMINA_BUILD_VISION "build the image encoder into lamina" ON)
     if(LAMINA_BUILD_VISION)
+      # libwebp's decoder (BSD-3-Clause; third_party/libwebp/VERSION.txt): WebP pictures, still and animated.  Its own
+      # SIMD choice (cpu.h): SSE2 on x86-64 and NEON on arm64 always, SSE4.1 and AVX2 under MSVC by the CPU at run
+      # time; its warnings are not the build's (no lamina_warnings)
+      enable_language(C)
+      file(GLOB _lamina_webp_c CONFIGURE_DEPENDS third_party/libwebp/src/*/*.c)
+      add_library(lamina_webp STATIC ${_lamina_webp_c})
+      target_include_directories(lamina_webp SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libwebp)
       add_library(lamina_vision STATIC src/vision/image.cpp src/vision/projector.cpp src/vision/video.cpp src/vision/ggml_encoder.cpp
-                                       src/vision/encoder.cpp src/vision/cuda_encoder.cu)
+                                       src/vision/encoder.cpp src/vision/cuda_encoder.cu src/vision/webp.cpp)
       target_include_directories(lamina_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
       # vendored headers: their warnings are not the build's (stb_image's code compiles in these files)
       target_include_directories(lamina_vision SYSTEM PRIVATE ${_lamina_llama_root}/vendor)
       target_link_libraries(lamina_vision PUBLIC lamina_mmq lamina_kernels lamina_kernels_cpu ggml CUDA::cudart_static
-                                                 lamina_warnings)
+                                                 lamina_warnings PRIVATE lamina_webp)
       # the encoder as a program over picture files (READY, ENC <picture> <rows file>), for comparing its rows
       add_executable(vision_rows tools/vision/vision_rows.cpp)
       target_link_libraries(vision_rows PRIVATE lamina_vision)
@@ -1156,6 +1163,10 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     install(FILES ${_lamina_llama_root}/vendor/cpp-httplib/LICENSE DESTINATION . RENAME LICENSE-cpp-httplib
             COMPONENT lamina)
     install(FILES ${_lamina_llama_root}/licenses/LICENSE-jsonhpp DESTINATION . COMPONENT lamina)
+    if(TARGET lamina_webp)
+      install(FILES third_party/libwebp/COPYING DESTINATION . RENAME LICENSE-libwebp COMPONENT lamina)
+      install(FILES third_party/libwebp/PATENTS DESTINATION . RENAME PATENTS-libwebp COMPONENT lamina)
+    endif()
     install(FILES src/server/web/fonts/OFL.txt DESTINATION . RENAME LICENSE-Outfit COMPONENT lamina)
 
     # NVIDIA's license, for the CUDA runtime linked into the server

@@ -1,0 +1,5 @@
+libwebp 1.6.0: https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0.tar.gz
+SHA-256 e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564
+The decoder alone, the files as released: src/Makefile.am's libwebpdecoder (dec; dsp's COMMON_SOURCES and its
+decode sets for SSE2, SSE4.1, AVX2 and NEON; utils' COMMON_SOURCES) and src/demux, with every header of those
+folders and src/webp. MIPS and MSA are left out.
