@@ -6,9 +6,11 @@
 // (download_video).  ffprobe gives its first video stream's
 // frames, frame rate and displayed size (the pixel aspect ratio and the rotation applied); ffmpeg decodes it once and
 // hands over only the frames a plan names (its select filter: the others are decoded and dropped, never converted), as
-// RGB bytes at the stored size, rotated as ffmpeg rotates by default.  The programs: the vision section's "ffmpeg" and
-// "ffprobe" (their paths; ffprobe beside a named ffmpeg where it names none), else those on the PATH; ffmpeg 5.1 or
-// newer (its -fps_mode, ffprobe's stream_side_data), each one's -version read before its first run.
+// RGB bytes at the stored size, rotated as ffmpeg rotates by default, a stream with alpha (a GIF's, an APNG's, a
+// video's with an alpha plane) read as RGBA and put on white as pictures are (vision::on_white).  The programs: the
+// vision section's "ffmpeg" and "ffprobe" (their paths; ffprobe beside a named ffmpeg where it names none), else those
+// on the PATH; ffmpeg 5.1 or newer (its -fps_mode, ffprobe's stream_side_data), each one's -version read before its
+// first run.
 #pragma once
 
 #include "http_client.hpp"
@@ -81,7 +83,10 @@ struct VideoInfo {
     double start = 0;                 ///< its first frame's time (start_time: an edit list's or a stream's offset)
     int stored_w = 0, stored_h = 0;   ///< a decoded frame's size, rotated
     int shown_w = 0, shown_h = 0;     ///< its displayed size (the pixel aspect ratio applied)
+    bool alpha = false;               ///< its pixel format has alpha (read as RGBA, put on white)
 };
+/// whether ffmpeg's pixel format `pix_fmt` ("rgba", "bgra", "pal8", "yuva420p", "gbrap", "ya8", ...) has alpha
+bool pixel_format_alpha(const std::string& pix_fmt);
 /// std::invalid_argument when ffprobe cannot read it as a video, or is older than 5.1
 VideoInfo probe_video(const FfmpegTools& t, const std::string& path);
 

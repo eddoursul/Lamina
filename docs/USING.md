@@ -194,7 +194,9 @@ With an image projector beside the model (or a config's `vision` section), OpenA
 addresses](#local-files-and-private-addresses)) go through the server's image encoder and reach the model as up
 to 1,024 tokens each in the presets (a 640x480 photo is ~300; Inkling 2 Mini's are not resized: a token a 40 x 40 px
 patch, up to 4,096). JPEG, PNG, BMP and GIF are read as they are; under Windows WebP, TIFF, AVIF and others are
-converted to PNG first (Windows' decoders), elsewhere refused. A picture is encoded once, also when a chat app sends it
+converted to PNG first (Windows' decoders), elsewhere refused. A picture's transparent parts are put on white, as the
+models' own processors (transformers', vLLM's) put them, and so are a video's (an animated GIF's or PNG's). A picture
+is encoded once, also when a chat app sends it
 again every turn; a picture sent again is found by its bytes, so one that was turned upright or converted is not
 decoded again either, and one named by an http(s) URL is asked for with its server's `ETag` and `Last-Modified`, as a
 video's is ([Videos](#videos)): unchanged, it is not downloaded again.

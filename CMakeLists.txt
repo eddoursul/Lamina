@@ -1124,6 +1124,13 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     add_executable(ffmpeg_version_test tests/server/ffmpeg_version_test.cpp)
     target_link_libraries(ffmpeg_version_test PRIVATE lamina_server_core)
     add_test(NAME ffmpeg_version_test COMMAND ffmpeg_version_test)
+    # pictures and videos as the processors read them: transparent parts on white, ffmpeg's formats with alpha (CPU
+    # only; the encoder's decoder, so with the image encoder alone)
+    if(TARGET lamina_vision)
+      add_executable(media_formats_test tests/server/media_formats_test.cpp)
+      target_link_libraries(media_formats_test PRIVATE lamina_server_core)
+      add_test(NAME media_formats_test COMMAND media_formats_test)
+    endif()
     # HTTP dates and a stored reply's freshness: a picture's or video's URL asked for again only once stale (CPU only)
     add_executable(http_fresh_test tests/server/http_fresh_test.cpp)
     target_link_libraries(http_fresh_test PRIVATE lamina_server_core)
@@ -1170,7 +1177,7 @@ if(LAMINA_BUILD_TESTS)
              control_vector_test hy4_file_check_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test
              arena_read_test tokens_file_test vision_records_test deterministic_adapt_help platform_memory_test
              platform_spill_test pretokenize_parity tokenizer_test sha256_base64_test
-             ple_reader_selftest model_config_test params_test bench_test remote_model_test media_path_test media_cache_test ffmpeg_version_test http_fresh_test
+             ple_reader_selftest model_config_test params_test bench_test remote_model_test media_path_test media_cache_test ffmpeg_version_test media_formats_test http_fresh_test
              engine_peer_test prometheus_test
              cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test)
     if(TEST ${_t})

@@ -9,6 +9,7 @@
 #include "sha256.hpp"
 
 #include "lamina/artifact/gguf_reader.hpp"
+#include "lamina/vision/image.hpp"
 #if LAMINA_VISION
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/platform/memory.hpp"
@@ -130,14 +131,10 @@ struct Pixels {
     std::vector<unsigned char> rgb;   // 3 bytes a pixel, rows top to bottom
 };
 
-/// RGBA pixels -> RGB, transparent areas white (not black)
+/// RGBA pixels -> RGB, transparent areas white (not black: vision::on_white)
 Pixels on_white(const unsigned char* rgba, int w, int h) {
     Pixels p{w, h, std::vector<unsigned char>((size_t) w * h * 3)};
-    for (size_t i = 0; i < (size_t) w * h; ++i) {
-        const unsigned a = rgba[4 * i + 3];
-        for (int c = 0; c < 3; ++c)
-            p.rgb[3 * i + c] = (unsigned char) ((rgba[4 * i + c] * a + 255 * (255 - a) + 127) / 255);
-    }
+    vision::on_white(rgba, (size_t) w * h, p.rgb.data());
     return p;
 }
 

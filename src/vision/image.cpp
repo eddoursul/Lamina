@@ -57,7 +57,8 @@ std::FILE* open_utf8(const std::string& path, bool write) {
 
 bool decode_memory(const uint8_t* data, size_t n, Rgb& out, std::string& err) {
     int w = 0, h = 0, channels = 0;
-    unsigned char* px = n <= (size_t) INT32_MAX ? stbi_load_from_memory(data, (int) n, &w, &h, &channels, 3) : nullptr;
+    // as RGBA (a grey, palette or RGB file with its alpha, or opaque), then on white
+    unsigned char* px = n <= (size_t) INT32_MAX ? stbi_load_from_memory(data, (int) n, &w, &h, &channels, 4) : nullptr;
     if (px == nullptr) {
         const char* why = n <= (size_t) INT32_MAX ? stbi_failure_reason() : "too large";
         err = std::string("not a picture this decoder reads (") + (why != nullptr ? why : "unknown format") + ")";
@@ -65,7 +66,8 @@ bool decode_memory(const uint8_t* data, size_t n, Rgb& out, std::string& err) {
     }
     out.w = w;
     out.h = h;
-    out.px.assign(px, px + (size_t) w * (size_t) h * 3);
+    out.px.resize((size_t) w * (size_t) h * 3);
+    on_white(px, (size_t) w * (size_t) h, out.px.data());
     stbi_image_free(px);
     return true;
 }

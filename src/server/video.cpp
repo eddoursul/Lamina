@@ -11,6 +11,7 @@
 #include "vision.hpp"
 
 #include "lamina/program/gpu_cards.hpp"
+#include "lamina/vision/image.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -135,6 +136,14 @@ std::string version_refusal(const std::string& exe, const char* name) {
 }
 
 }   // namespace
+
+bool pixel_format_alpha(const std::string& f) {
+    // libavutil's formats with AV_PIX_FMT_FLAG_ALPHA, by their names' alpha component (pal8's palette has one too)
+    const auto starts = [&](const char* p) { return f.rfind(p, 0) == 0; };
+    const auto has = [&](const char* p) { return f.find(p) != std::string::npos; };
+    return f == "pal8" || starts("yuva") || starts("gbrap") || starts("ya") || starts("ayuv") || starts("vuya") ||
+           starts("uyva") || has("rgba") || has("bgra") || has("argb") || has("abgr");
+}
 
 FfmpegVersion ffmpeg_version(const std::string& report) {
     FfmpegVersion v;
@@ -309,12 +318,13 @@ VideoInfo probe_video(const FfmpegTools& t, const std::string& path) {
     };
     const json j = probe({"-show_entries",
                           "stream=width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,nb_frames,duration,"
-                          "start_time:stream_side_data=rotation:format=duration"});
+                          "start_time,pix_fmt:stream_side_data=rotation:format=duration"});
     const json& streams = jget(j, "streams");
     if (!streams.is_array() || streams.empty() || !streams[0].is_object())
         throw std::invalid_argument("the file has no video stream ffprobe reads");
     const json& s = streams[0];
     VideoInfo v;
+    v.alpha = pixel_format_alpha(jstr(s, "pix_fmt"));
     v.stored_w = (int) integer(jget(s, "width"));
     v.stored_h = (int) integer(jget(s, "height"));
     double duration = number(jget(s, "duration"));
@@ -381,7 +391,7 @@ size_t read_video_frames(const FfmpegTools& t, const std::string& path, const Vi
     }
     o.args.insert(o.args.end(), {"-i", path, "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", select + "," + scale,
                                  "-fps_mode", "passthrough", "-frames:v", std::to_string(frames.size()), "-f",
-                                 "rawvideo", "-pix_fmt", "rgb24", "pipe:1"});
+                                 "rawvideo", "-pix_fmt", info.alpha ? "rgba" : "rgb24", "pipe:1"});
     o.in = SpawnOptions::null;
     o.out = SpawnOptions::pipe;
     o.raw_out = true;
@@ -393,12 +403,16 @@ size_t read_video_frames(const FfmpegTools& t, const std::string& path, const Vi
     } catch (const std::exception& e) {
         throw std::invalid_argument(std::string("ffmpeg could not start (") + e.what() + ")");
     }
-    const size_t bytes = (size_t) info.stored_w * (size_t) info.stored_h * 3;
+    const size_t pixels = (size_t) info.stored_w * (size_t) info.stored_h, bytes = pixels * (info.alpha ? 4 : 3);
     size_t k = 0;
     for (; k < frames.size(); ++k) {
         if (cancel != nullptr && cancel->is_set()) throw ClientGone();
         std::vector<uint8_t> px(bytes);
         if (p->read_raw(px.data(), bytes) != bytes) break;
+        if (info.alpha) {   // (in place: RGB on white)
+            vision::on_white(px.data(), pixels, px.data());
+            px.resize(pixels * 3);
+        }
         on_frame(k, std::move(px));
     }
     const std::optional<int> code = p->wait(k == frames.size() ? 30 : -1);

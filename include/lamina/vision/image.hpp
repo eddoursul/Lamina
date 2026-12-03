@@ -26,8 +26,22 @@ struct Rgb {
     std::vector<uint8_t> px;
 };
 
-/// The first frame of a picture file as stb_image reads it (PNG, JPEG, BMP, GIF, ...), any alpha dropped.  False
-/// with `err` for a file that is not there or not such a picture.
+/// `n` RGBA pixels as RGB on white: each channel (c a + 255 (255 - a)) / 255, rounded, as transformers'
+/// convert_to_rgb (Pillow's alpha_composite) and vLLM's and qwen-vl-utils' paste onto white give it, byte for byte;
+/// opaque pixels as they are.  `rgb` may be `rgba` itself (written front to back).
+inline void on_white(const uint8_t* rgba, size_t n, uint8_t* rgb) {
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned r = rgba[4 * i], g = rgba[4 * i + 1], b = rgba[4 * i + 2], a = rgba[4 * i + 3];
+        const unsigned w = 255 * (255 - a) + 127;
+        rgb[3 * i] = (uint8_t) ((r * a + w) / 255);
+        rgb[3 * i + 1] = (uint8_t) ((g * a + w) / 255);
+        rgb[3 * i + 2] = (uint8_t) ((b * a + w) / 255);
+    }
+}
+
+/// The first frame of a picture file as stb_image reads it (PNG, JPEG, BMP, GIF, ...), its transparent parts on
+/// white (on_white: a PNG's or GIF's alpha, a palette's transparent colour).  False with `err` for a file that is not
+/// there or not such a picture.
 bool decode_file(const std::string& path, Rgb& out, std::string& err);
 bool decode_memory(const uint8_t* data, size_t n, Rgb& out, std::string& err);
 
