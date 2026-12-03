@@ -1075,7 +1075,7 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     add_library(lamina_server_core STATIC src/server/api.cpp src/server/bench.cpp src/server/config.cpp
                 src/server/engine.cpp src/server/engine_batch.cpp src/server/family.cpp src/server/http_anthropic.cpp src/server/http_client.cpp src/server/http_exchange.cpp
                 src/server/http_openai.cpp src/server/http_responses.cpp src/server/http_server.cpp
-                src/server/images.cpp src/server/keepawake.cpp src/server/mcp.cpp src/server/model_config.cpp
+                src/server/images.cpp src/server/keepawake.cpp src/server/mcp.cpp src/server/media_cache.cpp src/server/model_config.cpp
                 src/server/net.cpp src/server/params.cpp src/server/process.cpp src/server/prometheus.cpp src/server/remote_model.cpp
                 src/server/responses.cpp src/server/runconfig.cpp src/server/service.cpp src/server/service_run.cpp
                 src/server/telemetry.cpp src/server/video.cpp src/server/vision.cpp ${CMAKE_CURRENT_BINARY_DIR}/web_assets.cpp
@@ -1116,6 +1116,10 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     add_executable(media_path_test tests/server/media_path_test.cpp)
     target_link_libraries(media_path_test PRIVATE lamina_server_core)
     add_test(NAME media_path_test COMMAND media_path_test)
+    # the cache folder of pictures and videos by their hash: kept, found, pruned to its size, others' files left alone
+    add_executable(media_cache_test tests/server/media_cache_test.cpp)
+    target_link_libraries(media_cache_test PRIVATE lamina_server_core)
+    add_test(NAME media_cache_test COMMAND media_cache_test)
     # HTTP dates and a stored reply's freshness: a picture's or video's URL asked for again only once stale (CPU only)
     add_executable(http_fresh_test tests/server/http_fresh_test.cpp)
     target_link_libraries(http_fresh_test PRIVATE lamina_server_core)
@@ -1162,7 +1166,7 @@ if(LAMINA_BUILD_TESTS)
              control_vector_test hy4_file_check_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test
              arena_read_test tokens_file_test vision_records_test deterministic_adapt_help platform_memory_test
              platform_spill_test pretokenize_parity tokenizer_test sha256_base64_test
-             ple_reader_selftest model_config_test params_test bench_test remote_model_test media_path_test http_fresh_test
+             ple_reader_selftest model_config_test params_test bench_test remote_model_test media_path_test media_cache_test http_fresh_test
              engine_peer_test prometheus_test
              cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test)
     if(TEST ${_t})

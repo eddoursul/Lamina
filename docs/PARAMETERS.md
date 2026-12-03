@@ -61,25 +61,34 @@ writes.
 | Option | Key | Default | What it does |
 | --- | --- | --- | --- |
 | `-m`, `--model GGUF` | `model` | | The model's file, a split one by any shard. Without the config's `"args"`, the file's preset supplies the engine's options, and the server picks the GPUs and finds the files beside the model ([SETUP.md](SETUP.md#a-model-file)). With `lamina check`, also a URL. |
-| `--mmproj FILE` | `vision.mmproj` | with `-m`: the `mmproj*.gguf` made for the model beside it | The image projector: pictures on ([USING.md](USING.md#pictures)). |
-| `--no-mmproj` | `vision` (`false`) | | No pictures. |
-| `--vision-gpu` | `vision.gpu` | on with `-m` | The image encoder on a GPU; `--no-vision-gpu`: on the CPU, 8-10 s for a picture of ~1,000 tokens instead of 0.3-0.6 s. |
-| `--vision-lend` | `vision.lend` | on with `-m` | The encoder holds no VRAM between pictures: for each new one it borrows VRAM the engine lends on its card ([SETUP.md](SETUP.md#a-model-file) says what each model lends). `--no-vision-lend`: it keeps 0.7-1.2 GB of VRAM and encodes a picture in ~0.2 s. |
-| `--vision-cuda-device UUID` | `vision.cuda_device` | with `lend`, the engine's main GPU; else the card with the least VRAM that drives no display | The encoder's GPU (`nvidia-smi -L` lists the UUIDs). |
-| `--vision-q8 mmq\|fp16` | `vision.q8` | `mmq` | A Q8_0 projector's products on a GPU: as llama.cpp computes them (the inputs rounded to 8 bits), or in FP16, nearer the unquantized projector. The answers measured the same. |
-| `--vision-threads N` | `vision.threads` | with `-m`: the logical cores | The encoder's threads on the CPU. |
-| `--vision-max-tokens N` | `vision.max_tokens` | the projector's own, 4,096; Flash-Next's, Qwen3.6's and Qwen3.8-27B's presets 1,024 | A picture's tokens at most: a larger one is scaled down (a Qwen video's frame too, below its own 768). More tokens show more detail and take longer to read. |
-| `--vision-min-tokens N` | `vision.min_tokens` | the projector's own | A picture's tokens at least. |
-| `--vision-ffmpeg FILE` | `vision.ffmpeg` | the PATH's `ffmpeg` | Videos: the ffmpeg program (5.1 or newer) that reads their frames ([USING.md](USING.md#videos)). |
-| `--vision-video-max SIZE` | `vision.video_max` | `1G` | Videos: the largest file an http(s) URL may download (a size with its unit: `4G`, `700M`). A download is held in RAM until it is whole, so the server does not start with a limit over half the RAM unless `--vision-download-dir` names a folder ([USING.md](USING.md#videos)). |
-| `--vision-download-dir DIR` | `vision.download_dir` | none: in RAM | Videos: an http(s) URL's file streamed into this folder as it downloads (in a `lamina-downloads` folder made there, removed after each request), so its size is bounded by the drive, not the RAM. |
-| `--vision-ffprobe FILE` | `vision.ffprobe` | the `ffprobe` beside `--vision-ffmpeg`, else the PATH's | Videos: the ffprobe program that reads their frame count, rate and size. |
-| `--vision-model GGUF` | `vision.model` | | Taken and not read (earlier versions read the encoder's vocabulary from it). |
 | `--model-name NAME` | `model_name` | with `-m`: the file's name | The model's name in `/v1/models`. Any name is served. |
 | `--aliases A,B` (`--alias`) | `aliases` | | More names the model is listed under. |
 | `--lora-models JSON` | `lora_models` | | Model names that run with the engine's LoRA adapters at given scales: `{"NAME": [{"id": 0, "scale": 1}]}` ([USING.md](USING.md#lora-adapters)). |
 | `--arch ARCH` | `arch` | the file's | The architecture whose model card gives the sampling a request leaves out. |
 | `--chat-template-file FILE` | `chat_template_file` | the model file's | A chat template in its place ([the README](../README.md#a-fixed-chat-template)). |
+
+### Vision
+
+| Option | Key | Default | What it does |
+| --- | --- | --- | --- |
+| `--mmproj FILE` | `vision.mmproj` | with `-m`: the `mmproj*.gguf` made for the model beside it | The image projector: pictures on ([USING.md](USING.md#pictures)). |
+| `--no-mmproj` | `vision` (`false`) | | No pictures. |
+| `--vision-gpu` | `vision.gpu` | on with `-m` | The image encoder on a GPU; `--no-vision-gpu`: on the CPU, 8-10 s for a picture of ~1,000 tokens instead of 0.3-0.6 s. |
+| `--vision-cuda-device UUID` | `vision.cuda_device` | with `lend`, the engine's main GPU; else the card with the least VRAM that drives no display | The encoder's GPU (`nvidia-smi -L` lists the UUIDs). |
+| `--vision-lend` | `vision.lend` | on with `-m` | The encoder holds no VRAM between pictures: for each new one it borrows VRAM the engine lends on its card ([SETUP.md](SETUP.md#a-model-file) says what each model lends). `--no-vision-lend`: it keeps 0.7-1.2 GB of VRAM and encodes a picture in ~0.2 s. |
+| `--vision-q8 mmq\|fp16` | `vision.q8` | `mmq` | A Q8_0 projector's products on a GPU: as llama.cpp computes them (the inputs rounded to 8 bits), or in FP16, nearer the unquantized projector. The answers measured the same. |
+| `--vision-threads N` | `vision.threads` | with `-m`: the logical cores | The encoder's threads on the CPU. |
+| `--vision-max-tokens N` | `vision.max_tokens` | the projector's own, 4,096; Flash-Next's, Qwen3.6's and Qwen3.8-27B's presets 1,024 | A picture's tokens at most: a larger one is scaled down (a Qwen video's frame too, below its own 768). More tokens show more detail and take longer to read. |
+| `--vision-min-tokens N` | `vision.min_tokens` | the projector's own | A picture's tokens at least. |
+| `--vision-ffmpeg FILE` | `vision.ffmpeg` | the PATH's `ffmpeg` | Videos: the ffmpeg program (5.1 or newer) that reads their frames ([USING.md](USING.md#videos)). |
+| `--vision-ffprobe FILE` | `vision.ffprobe` | the `ffprobe` beside `--vision-ffmpeg`, else the PATH's | Videos: the ffprobe program that reads their frame count, rate and size. |
+| `--vision-video-max SIZE` | `vision.video_max` | `1G` | Videos: the largest file an http(s) URL may download (a size with its unit: `4G`, `700M`). A download is held in RAM until it is whole, so the server does not start with a limit over half the RAM unless `--vision-temp-dir` names a folder ([USING.md](USING.md#videos)). |
+| `--vision-temp-dir DIR` | `vision.temp_dir` | none: downloads in RAM, the other files in the system's temporary folder | Videos: an http(s) URL's file streamed into this folder as it downloads (in a `lamina-temp` folder made there; the file removed after each request, or moved into the cache folder), so its size is bounded by the drive, not the RAM; the other temporary files of pictures and videos go there too (a `data:` video's bytes written for ffmpeg, uploads the server keeps itself). |
+| `--vision-cache-dir DIR` | `vision.cache_dir` | none: uploads kept until the server ends, downloads not kept | Uploads and the pictures and videos downloaded from URLs kept in this folder by their bytes' hash, with each URL's last download, after a restart too: a request naming them again reads them from it, an earlier turn's among them ([USING.md](USING.md#the-cache-folder)). |
+| `--vision-cache-dir-max-size SIZE` | `vision.cache_dir_max_size` | `1G` | The cache folder's files at most (a size with its unit): the least recently used leave first; a file larger than this is not kept. |
+| `--media-path DIR` | `media_path` | none: any file on `127.0.0.1`, no file listening beyond it | The folder whose files alone requests may name as pictures and videos (a path or a `file://` URL; a relative path from it); `/`: any file, on Windows too ([USING.md](USING.md#local-files-and-private-addresses)). |
+| `--media-allow-private-urls` | `media_allow_private_urls` | off | Picture and video URLs may name this computer's or a private network's addresses; without it only public ones are fetched ([USING.md](USING.md#local-files-and-private-addresses)). |
+| `--vision-model GGUF` | `vision.model` | | Taken and not read (earlier versions read the encoder's vocabulary from it). |
 
 ### Running the engine
 
@@ -108,8 +117,6 @@ writes.
 | `--trusted-origins O1,O2` | `trusted_origins` | | Origins trusted as the server's own pages: the web app's settings and MCP tools through a proxy or a tunnel. |
 | `--allowed-hosts H1,H2` | `allowed_hosts` | `$LAMINA_ALLOWED_HOSTS` | More `Host` names answered without an API key (`*`: any). |
 | `--offline` | `offline` | off | No image URLs fetched, no MCP servers started, no `before_load` command run. |
-| `--media-path DIR` | `media_path` | none: any file on `127.0.0.1`, no file listening beyond it | The folder whose files alone requests may name as pictures and videos (a path or a `file://` URL; a relative path from it); `/`: any file, on Windows too ([USING.md](USING.md#local-files-and-private-addresses)). |
-| `--media-allow-private-urls` | `media_allow_private_urls` | off | Picture and video URLs may name this computer's or a private network's addresses; without it only public ones are fetched ([USING.md](USING.md#local-files-and-private-addresses)). |
 | `--api-monitor` | `api_monitor` | off | The request monitor at `/api-monitor`: the last 100 prompts and answers, in memory. |
 | `--mcp-servers JSON` | `mcp_servers` | | MCP servers for the web app's chat, in Claude Desktop's form (`{"name": {"command": ...}}`). |
 | `--mcp-config FILE` | `mcp_config` | | MCP servers from a file in that form (`{"mcpServers": {...}}`). |

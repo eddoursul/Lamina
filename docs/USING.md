@@ -201,8 +201,9 @@ video's is ([Videos](#videos)): unchanged, it is not downloaded again.
 
 A client can send a picture or video once: `POST /v1/media` with its bytes as the body answers `{"id": ...,
 "url": "lamina-media:<id>", "bytes": ...}`, and that `url` then stands for it wherever a picture's or video's URL goes,
-so every turn carries the reference, not the bytes (the web app does this). The server keeps uploads in the image
-encoder's folder while it runs, up to 4 GiB, the least recently used leaving first; `GET /v1/media/<id>` answers 404
+so every turn carries the reference, not the bytes (the web app does this). The server keeps uploads while it runs, up
+to 4 GiB, the least recently used leaving first (in the image encoder's folder, or `--vision-temp-dir`'s), or in a
+cache folder, after a restart too ([below](#the-cache-folder)); `GET /v1/media/<id>` answers 404
 (`"code": "media_not_found"`) for one it no longer has, which is then uploaded again. A request naming such an upload
 in its last turn gets a 400 that says so; in an earlier turn (the web app's saved chats keep their references, not the
 files) the server uses the picture's encoded rows while it holds them, and where it holds neither those nor the upload,
@@ -214,8 +215,20 @@ By default the encoder runs on the engine's main GPU in VRAM it borrows from the
 GPUs keep their VRAM for the model: 0.3-0.6 s a picture of ~1,000 tokens, where the CPU takes 8-10 s. On the development
 PC the first question about such a picture takes 1.3 s with Qwen3.8-Flash-Next's IQ3_S. An encoder that keeps its own
 VRAM (`--no-vision-lend`, 0.7-1.2 GB) encodes such a picture in 0.2 s: for a card with VRAM to spare. The options:
-[PARAMETERS.md](PARAMETERS.md#the-model); what each model lends: [SETUP.md](SETUP.md#a-model-file). `--offline`
+[PARAMETERS.md](PARAMETERS.md#vision); what each model lends: [SETUP.md](SETUP.md#a-model-file). `--offline`
 refuses URLs.
+
+### The cache folder
+
+With `--vision-cache-dir DIR` the server keeps uploads and the pictures and videos it downloads from URLs in that
+folder, each a file named by its bytes' hash, with a small record of each URL's last download (named by the URL's
+hash: the URL itself is not written). They outlast a restart: an upload is still there, and an earlier turn's upload
+or URL whose encoded rows the server no longer holds is encoded again from the folder instead of leaving the prompt as
+text, so the conversation's cached prompt still matches; a last turn's URL is asked for with its validators and, where
+its server says it is unchanged, read from the folder. `--vision-cache-dir-max-size` (1 GB by default) caps the
+folder's files: the least recently used leave first (a file's time is set each time it is used), and a file larger
+than the cap is not kept (an upload then stays with the server until it ends). Several servers may share a folder;
+files that are not the cache's own are neither counted nor removed.
 
 ## Videos
 
@@ -227,13 +240,13 @@ a picture's). ffmpeg and ffprobe, 5.1 or newer, read the file (any format they r
 `--vision-ffmpeg` and `--vision-ffprobe` name them (ffprobe beside a named ffmpeg by default).
 
 A video's http(s) URL is downloaded up to `--vision-video-max` (1 GiB by default), held in RAM until it is whole (then
-written for ffmpeg to read, as a `data:` video is); with `--vision-download-dir` it is streamed into a file of that
+written for ffmpeg to read, as a `data:` video is); with `--vision-temp-dir` it is streamed into a file of that
 folder instead, so a larger limit costs the drive, not the RAM (without a folder the server refuses a limit over half
 the RAM). The server remembers what a URL held and its
 server's `ETag`, `Last-Modified` and caching headers. A URL in an earlier turn (before the conversation's last
 assistant message) is never fetched again: the model answered it and its answer is in the history, so the server uses
-the rows it holds, and where it no longer holds them (a restart, an eviction) its URL, as text, takes the picture's
-or video's place. Only the last turn's URLs are fetched: used without asking while their `Cache-Control: max-age` (or
+the rows it holds, else the bytes a cache folder keeps ([The cache folder](#the-cache-folder)), and where it holds neither (a
+restart, an eviction) its URL, as text, takes the picture's or video's place. Only the last turn's URLs are fetched: used without asking while their `Cache-Control: max-age` (or
 `Expires`) says they are fresh, then asked for with the validators, and one their server says is unchanged (`304 Not
 Modified`) is not downloaded again (`no-cache` and `no-store` ask every time); a server that gives neither validator
 nor freshness sends it every time.

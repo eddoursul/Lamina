@@ -67,12 +67,20 @@ const std::vector<Param> kParams = {
      "picked by the file's header) gives them, with this PC's GPUs and the files beside the model; with them, it takes "
      "the place of their --native. With lamina check also a URL: a Hugging Face repository's, a folder's or a "
      "file's in it, or a GGUF file's (its files' headers alone are read; several models: a table)"},
+    {"--model-name", "", "model_name", K::Str, "NAME", "the model's name in the API (with -m: the file's)"},
+    {"--aliases", "--alias", "aliases", K::List, "A,B", "other names the model answers to"},
+    {"--lora-models", "", "lora_models", K::Value, "JSON",
+     "model names that run with the engine's LoRA adapters, {\"NAME\": [{\"id\": 0, \"scale\": 1}], ...}: a request "
+     "naming one (and no \"lora\" of its own) takes those scales, the other adapters at 0"},
+    {"--arch", "", "arch", K::Str, "ARCH",
+     "the architecture whose model card gives the sampling a request leaves out "
+     "(default: the file's)"},
+    {"--chat-template-file", "", "chat_template_file", K::Path, "FILE", "a chat template in place of the model file's"},
+
+    {"", "", "", K::Str, "", "Vision"},
     {"--mmproj", "", "vision.mmproj", K::Path, "FILE",
      "pictures: the image projector (with -m by default the mmproj*.gguf made for the model beside it)"},
     {"--no-mmproj", "", "vision", K::Off, "", "no pictures"},
-    {"--vision-model", "", "vision.model", K::Path, "GGUF",
-     "taken and not read: the image encoder needs no model file "
-     "(earlier versions read its vocabulary)"},
     {"--vision-gpu", "", "vision.gpu", K::Bool, "",
      "the image encoder on a GPU, not the CPU (with -m: on, with --vision-lend; --no-vision-gpu: the CPU)"},
     {"--vision-cuda-device", "", "vision.cuda_device", K::Str, "UUID", "that GPU (nvidia-smi -L lists the UUIDs)"},
@@ -89,24 +97,29 @@ const std::vector<Param> kParams = {
     {"--vision-min-tokens", "", "vision.min_tokens", K::Int, "N", "a picture's tokens at least"},
     {"--vision-ffmpeg", "", "vision.ffmpeg", K::Path, "FILE",
      "videos: the ffmpeg program (5.1 or newer) that reads their frames (default: the PATH's)"},
-    {"--vision-video-max", "", "vision.video_max", K::Str, "SIZE",
-     "videos: the largest file an http(s) URL may download (default 1G); held in RAM until it is whole, so at most "
-     "half the RAM without --vision-download-dir"},
-    {"--vision-download-dir", "", "vision.download_dir", K::Path, "DIR",
-     "videos: an http(s) URL's file streamed into this folder as it downloads (a lamina-downloads folder made in it), "
-     "instead of held in RAM until it is whole (the default)"},
     {"--vision-ffprobe", "", "vision.ffprobe", K::Path, "FILE",
      "videos: the ffprobe program that reads their frame count, rate and size (default: the one beside "
      "--vision-ffmpeg, else the PATH's)"},
-    {"--model-name", "", "model_name", K::Str, "NAME", "the model's name in the API (with -m: the file's)"},
-    {"--aliases", "--alias", "aliases", K::List, "A,B", "other names the model answers to"},
-    {"--lora-models", "", "lora_models", K::Value, "JSON",
-     "model names that run with the engine's LoRA adapters, {\"NAME\": [{\"id\": 0, \"scale\": 1}], ...}: a request "
-     "naming one (and no \"lora\" of its own) takes those scales, the other adapters at 0"},
-    {"--arch", "", "arch", K::Str, "ARCH",
-     "the architecture whose model card gives the sampling a request leaves out "
-     "(default: the file's)"},
-    {"--chat-template-file", "", "chat_template_file", K::Path, "FILE", "a chat template in place of the model file's"},
+    {"--vision-video-max", "", "vision.video_max", K::Str, "SIZE",
+     "videos: the largest file an http(s) URL may download (default 1G); held in RAM until it is whole, so at most "
+     "half the RAM without --vision-temp-dir"},
+    {"--vision-temp-dir", "", "vision.temp_dir", K::Path, "DIR",
+     "videos: an http(s) URL's file streamed into this folder as it downloads, instead of held in RAM until it is "
+     "whole (the default); the other temporary files of pictures and videos there too (a lamina-temp folder made "
+     "in it; default: the system's temporary folder)"},
+    {"--vision-cache-dir", "", "vision.cache_dir", K::Path, "DIR",
+     "uploads and the pictures and videos downloaded from URLs kept in this folder by their hash, after a restart "
+     "too: a request naming them again reads them from it (default: none, uploads kept until the server ends)"},
+    {"--vision-cache-dir-max-size", "", "vision.cache_dir_max_size", K::Str, "SIZE",
+     "that folder's files at most (default 1G): the least recently used leave first"},
+    {"--media-path", "", "media_path", K::Path, "DIR",
+     "the folder whose files alone requests may name as pictures and videos (a path or a file:// URL; a relative "
+     "path from it; /: any file); without it any file, or none where the server listens beyond this computer"},
+    {"--media-allow-private-urls", "", "media_allow_private_urls", K::Bool, "",
+     "picture and video URLs may name this computer's or a private network's addresses (refused by default)"},
+    {"--vision-model", "", "vision.model", K::Path, "GGUF",
+     "taken and not read: the image encoder needs no model file "
+     "(earlier versions read its vocabulary)"},
 
     {"", "", "", K::Str, "", "Running the engine"},
     {"--gpu", "", "gpu", K::Many, "CARD[,key=value...]",
@@ -153,11 +166,6 @@ const std::vector<Param> kParams = {
     {"--allowed-hosts", "", "allowed_hosts", K::List, "H1,H2",
      "other host names it answers to (*: any; also $LAMINA_ALLOWED_HOSTS)"},
     {"--offline", "", "offline", K::Bool, "", "no image URLs fetched, no MCP servers or before_load commands"},
-    {"--media-path", "", "media_path", K::Path, "DIR",
-     "the folder whose files alone requests may name as pictures and videos (a path or a file:// URL; a relative "
-     "path from it; /: any file); without it any file, or none where the server listens beyond this computer"},
-    {"--media-allow-private-urls", "", "media_allow_private_urls", K::Bool, "",
-     "picture and video URLs may name this computer's or a private network's addresses (refused by default)"},
     {"--api-monitor", "", "api_monitor", K::Bool, "",
      "the request monitor at /api-monitor (the last 100 requests in "
      "memory)"},

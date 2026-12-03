@@ -9,9 +9,13 @@
 // picture or video a client uploads (POST /v1/media) is kept in the same folder and named by "lamina-media:<id>"
 // after that, so a chat app's conversation carries a reference every turn, not the bytes; its rows are found by the
 // id (its bytes' hash) without the upload being read, and an earlier turn's upload this server no longer has leaves
-// its reference in its place, as text.  A local file a request names (a path or a file:// URL) is read where the
-// server's "media_path" (--media-path) holds it; without one any file, unless the server listens beyond this
-// computer (then none).  A URL is fetched only from a public address unless "media_allow_private_urls"
+// its reference in its place, as text.  With a "cache_dir" (--vision-cache-dir) the uploads and the bytes of the
+// picture and video URLs downloaded are kept in that folder by their hash, across restarts (media_cache.hpp): an
+// upload named after a restart is still there, and a URL whose rows are gone is read from it, not downloaded again
+// while its server says it is unchanged (an earlier turn's: not asked).  A local file a request names (a path or a
+// file:// URL) is read where the server's "media_path" (--media-path) holds it; without one any file, unless the server
+// listens beyond this computer (then none).  A URL is fetched only from a public address unless
+// "media_allow_private_urls"
 // (--media-allow-private-urls) is set.  A picture's or video's
 // http(s) URL is remembered with its bytes' hash and its server's validators: named again while its rows are cached,
 // it is reused without a request while its server's Cache-Control max-age or Expires says it is fresh, then asked for
@@ -20,6 +24,7 @@
 #pragma once
 
 #include "json.hpp"
+#include "media_cache.hpp"
 #include "sync.hpp"
 #include "video.hpp"
 
@@ -98,12 +103,12 @@ struct EncodedMedium {
 class Vision {
 public:
     /// the config's "vision" section (mmproj, gpu, cuda_device, threads, max_tokens, min_tokens, q8, lend, ffmpeg,
-    /// ffprobe, video_max, download_dir; its paths absolute), with the server's own "media_path" (absolute, or "/")
-    /// and "media_allow_private_urls" beside them, and "media_local_files" false where a request's local files are
-    /// refused (a server listening beyond this computer without a "media_path"); loaded now unless `lazy`.
-    /// std::runtime_error when the build has no encoder, the projector is not one it reads, its GPU is not there,
-    /// "video_max" is not a size or is over half the RAM without a "download_dir", that folder cannot be used, or
-    /// "media_path" is not a folder.
+    /// ffprobe, video_max, temp_dir, cache_dir, cache_dir_max_size; its paths absolute), with the server's own
+    /// "media_path" (absolute, or "/") and "media_allow_private_urls" beside them, and "media_local_files" false where
+    /// a request's local files are refused (a server listening beyond this computer without a "media_path"); loaded now
+    /// unless `lazy`. std::runtime_error when the build has no encoder, the projector is not one it reads, its GPU is
+    /// not there, "video_max" is not a size or is over half the RAM without a "temp_dir", that folder or the
+    /// "cache_dir" cannot be used, "cache_dir_max_size" is not a size, or "media_path" is not a folder.
     explicit Vision(const json& cfg, bool lazy = false);
     /// "lend": on a GPU the encoder holds nothing between pictures.  For a request's new pictures it is loaded into
     /// VRAM `lend` gets from the engine (Engine::lend: its expert cache's last slots on that card, which a prompt's
@@ -164,9 +169,10 @@ public:
     std::pair<std::string, int64_t> encode(const std::string& source, bool is_bytes = false,
                                            const std::vector<std::string>& keep = {});
     /// a picture's or video's bytes kept (the same bytes again: the one file) -> its id, 32 hex digits of their
-    /// SHA-256 (std::invalid_argument for none, std::runtime_error when they cannot be written)
+    /// SHA-256: in the cache folder where there is one (and they fit), else this process's own
+    /// (std::invalid_argument for none, std::runtime_error when they cannot be written)
     std::string put_media(const std::string& bytes);
-    /// an upload's size, where this server has it (made the most recently used)
+    /// an upload's size, where this server has it (made the most recently used; the cache folder's too)
     std::optional<uintmax_t> media_bytes(const std::string& id);
     /// `source` as load() and open_video() read it: an upload's reference as its file's path, anything else as it is
     /// (std::invalid_argument for an upload this server does not have)
@@ -191,6 +197,8 @@ private:
     struct Loaded;                         ///< an encoder: its GPU kept from the engine's resets, or the loan it is in
     struct Plan;                           ///< what the section asks for, settled at the start
     void start();
+    /// `file` held from the caches' evictions and the cache folder's pruning until the pointer goes
+    std::shared_ptr<void> pinned(const std::string& file);
     /// (mu_ taken) `job` as the cache's entry for `key`, where it has one
     bool cached_video(VideoJob& job, const std::string& key);
     /// (mu_ taken) the cached rows of the picture `key` (the hash of the bytes it came as, or of those the encoder
@@ -225,7 +233,17 @@ private:
         uintmax_t bytes = 0;
     };
     std::mutex media_mu_;
-    std::vector<Upload> media_;   ///< the uploads, the least recently used first
+    std::vector<Upload> media_;   ///< the uploads this process keeps itself, the least recently used first
+    std::unique_ptr<MediaCache> media_cache_;   ///< "cache_dir"'s folder (none: no cache folder)
+    /// (media_mu_ taken) an upload's file, made the most recently used: this process's own, else the cache folder's;
+    /// "" for none
+    std::string media_file(const std::string& id);
+    /// a URL's bytes `key` read from the cache folder (none: "")
+    std::string kept_picture(const std::string& key);
+    /// a URL's download kept in the cache folder by its hash, where there is one
+    void keep_download(const std::string& key, std::string_view bytes);
+    /// a video URL's download moved into the cache folder by its hash, where there is one: `f` then names that file
+    void keep_download(VideoFile& f);
     /// a URL downloaded: its bytes' hash (a video's file key, a picture's `sent`), the validators and the caching
     /// headers its server gave, and until when it is fresh (used without asking)
     struct UrlFile {
@@ -246,9 +264,11 @@ private:
     /// (media_mu_ taken) `url` unchanged (a 304): the reply's validators and caching headers over the stored ones,
     /// its freshness from them
     void refresh_url(const std::string& url, const HttpReply& reply);
-    uint64_t video_max_ = kVideoMaxDefault;     ///< "video_max"
-    lamina::platform::SpillDir download_own_;   ///< "download_dir"'s folder of this process (none: in RAM)
-    std::string download_dir_;
+    uint64_t video_max_ = kVideoMaxDefault;   ///< "video_max"
+    lamina::platform::SpillDir temp_own_;     ///< "temp_dir"'s folder of this process (none: downloads in RAM)
+    std::string temp_dir_;
+    /// where a video's or an upload's bytes are written for a while: "temp_dir"'s folder, else `dir`
+    const std::string& temp_files() const { return temp_dir_.empty() ? dir : temp_dir_; }
     /// (media_mu_ held) the upload `id`, made the most recently used, or none
     Upload* touch_media(const std::string& id);
     /// a video's rows and plan

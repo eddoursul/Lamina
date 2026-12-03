@@ -954,7 +954,7 @@ Started start_engine(json& cfg, const json& file_cfg, const ServerOptions& so, c
         say(lazy ? "vision encoder unloaded; it starts with the model ..." : "loading the vision encoder ...");
         // in this process, before the engine: what it takes of a GPU is taken when the engine sizes its caches
         json vcfg = cfg["vision"];   // a relative path from where the config's start, as for the engine
-        for (const char* key : {"mmproj", "ffmpeg", "ffprobe", "download_dir"})
+        for (const char* key : {"mmproj", "ffmpeg", "ffprobe", "temp_dir", "cache_dir"})
             if (const std::string f = jstr(vcfg, key); !f.empty()) vcfg[key] = config_path(cfg, f);
         // "lend": where the engine can lend VRAM on the encoder's card; else the encoder keeps its own (the
         // CPU's borrows none: said where its card was settled)
@@ -1402,7 +1402,7 @@ int run(int argc, char** argv) {
     // the vision section's files from where the config's paths start, for the check and the start (a config written
     // above keeps them as given)
     if (cfg.contains("vision") && cfg["vision"].is_object())
-        for (const char* key : {"mmproj", "model", "ffmpeg", "ffprobe", "download_dir"})
+        for (const char* key : {"mmproj", "model", "ffmpeg", "ffprobe", "temp_dir", "cache_dir"})
             if (const std::string f = jstr(cfg["vision"], key); !f.empty()) cfg["vision"][key] = config_path(cfg, f);
     if (cl.check)
         return check_report(cl.config.empty() && model.empty() ? nullptr : &cfg, gpus, "",

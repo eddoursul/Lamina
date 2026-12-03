@@ -1,8 +1,9 @@
 // src/server/video.hpp - a request's video through ffmpeg's programs: its file, its stream's facts, its frames.
 //
 // A video (a data: URL, an http(s) URL, a local file or a file:// URL) is a file ffmpeg reads: a local file in place,
-// the others' bytes in a temporary file of the image encoder's directory, or an http(s) URL's streamed into one of the
-// download folder as they arrive where one is named (download_video).  ffprobe gives its first video stream's
+// the others' bytes in a temporary file (of the vision section's "temp_dir" where it names one, else of the image
+// encoder's directory), an http(s) URL's streamed into one of the temporary folder as they arrive where one is named
+// (download_video).  ffprobe gives its first video stream's
 // frames, frame rate and displayed size (the pixel aspect ratio and the rotation applied); ffmpeg decodes it once and
 // hands over only the frames a plan names (its select filter: the others are decoded and dropped, never converted), as
 // RGB bytes at the stored size, rotated as ffmpeg rotates by default.  The programs: the vision section's "ffmpeg" and
@@ -40,6 +41,7 @@ struct VideoFile {
     std::string path;
     std::string key;   ///< 32 hex digits: the bytes' SHA-256, or a local file's path, size and time
     bool temporary = false;
+    std::shared_ptr<void> pin;   ///< an upload's or the cache folder's file: held from pruning while this lasts
     VideoFile() = default;
     VideoFile(const VideoFile&) = delete;
     VideoFile& operator=(const VideoFile&) = delete;

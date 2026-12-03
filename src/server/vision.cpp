@@ -404,17 +404,17 @@ Vision::Vision(const json& cfg, bool lazy) : cfg_(cfg) {
             throw std::runtime_error("the vision \"video_max\" (--vision-video-max) is not a size: " + err);
         video_max_ = bytes;
     }
-    if (const std::string d = jstr(cfg, "download_dir"); !d.empty()) {
-        // the downloads streamed into a folder of this process's, under lamina-downloads (one a server that ended
-        // left there removed, as the encoder's folders are)
+    if (const std::string d = jstr(cfg, "temp_dir"); !d.empty()) {
+        // the downloads streamed (and the other temporary files) into a folder of this process's, under lamina-temp
+        // (one a server that ended left there removed, as the encoder's folders are)
         std::string err;
         int cleaned = 0;
-        if (!download_own_.open(u8_str(u8_path(d) / "lamina-downloads"), err, &cleaned))
-            throw std::runtime_error("the vision \"download_dir\" (--vision-download-dir) cannot be used: " + err);
+        if (!temp_own_.open(u8_str(u8_path(d) / "lamina-temp"), err, &cleaned))
+            throw std::runtime_error("the vision \"temp_dir\" (--vision-temp-dir) cannot be used: " + err);
         if (cleaned > 0)
-            std::fprintf(stderr, LAMINA_VISION_LOG "%s: the downloads of ended servers removed (%d)\n", d.c_str(),
+            std::fprintf(stderr, LAMINA_VISION_LOG "%s: the temporary files of ended servers removed (%d)\n", d.c_str(),
                          cleaned);
-        download_dir_ = download_own_.path();
+        temp_dir_ = temp_own_.path();
     } else if (uint64_t ram = 0; platform::total_ram(ram) && ram > 0 && video_max_ > ram / 2) {
         char gib[32];
         std::snprintf(gib, sizeof gib, "%.1f GiB", (double) ram / (1u << 30));
@@ -422,7 +422,31 @@ Vision::Vision(const json& cfg, bool lazy) : cfg_(cfg) {
             "the vision \"video_max\" (--vision-video-max) is " + program::size_text(video_max_) +
             ", over half of this computer's RAM (" + gib +
             "): a video URL's download is held in RAM until it is whole. Name a folder to stream downloads into "
-            "instead, the vision \"download_dir\" (--vision-download-dir), or set a smaller limit");
+            "instead, the vision \"temp_dir\" (--vision-temp-dir), or set a smaller limit");
+    }
+    uint64_t cache_max = kMediaCacheBytesDefault;
+    if (const json& v = jget(cfg, "cache_dir_max_size"); !v.is_null()) {
+        std::string err = "a size with its unit, as 1G or 500M";
+        if (!v.is_string() || !program::parse_size(v.get_ref<const std::string&>(), cache_max, err) || cache_max == 0)
+            throw std::runtime_error("the vision \"cache_dir_max_size\" (--vision-cache-dir-max-size) is not a size: " +
+                                     err);
+    }
+    if (const std::string c = jstr(cfg, "cache_dir"); !c.empty()) {
+        try {
+            media_cache_ =
+                std::make_unique<MediaCache>(c, cache_max, [this](const std::string& f) { return in_use(f); });
+        } catch (const std::exception& e) {
+            throw std::runtime_error(std::string("the vision \"cache_dir\" (--vision-cache-dir) cannot be used: ") +
+                                     e.what());
+        }
+        media_cache_->prune();   // (to a smaller size than the last start's)
+        const MediaCache::Usage u = media_cache_->usage();
+        std::fprintf(stderr, LAMINA_VISION_LOG "pictures and videos kept in %s: %zu files, %.0f of %.0f MiB\n",
+                     media_cache_->dir().c_str(), u.files, (double) u.bytes / (1u << 20),
+                     (double) cache_max / (1u << 20));
+    } else if (!jget(cfg, "cache_dir_max_size").is_null()) {
+        std::fprintf(stderr, LAMINA_VISION_LOG "the vision \"cache_dir_max_size\" (--vision-cache-dir-max-size) is "
+                                               "taken and not used: there is no \"cache_dir\" (--vision-cache-dir)\n");
     }
     dir = work_dir(own_dir_);
     if (!vision_built())
@@ -432,8 +456,8 @@ Vision::Vision(const json& cfg, bool lazy) : cfg_(cfg) {
 
 Vision::~Vision() {
     close();
-    own_dir_.close();        // (the folder, with what it holds)
-    download_own_.close();   // (a download folder's, where one was named)
+    own_dir_.close();    // (the folder, with what it holds)
+    temp_own_.close();   // (a temporary folder's, where one was named)
 }
 
 void Vision::set_lender(Lend lend, std::function<void()> unlend) {
@@ -793,32 +817,52 @@ std::string joined_header(const HttpReply& r, std::string_view name) {
     return out;
 }
 
-/// until when a URL's download is fresh: its stored Cache-Control and Expires, the reply's Date and Age
-std::chrono::steady_clock::time_point fresh_until(const std::string& cache_control, const std::string& expires,
-                                                  const HttpReply& r) {
+double unix_now() { return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(); }
+
+/// `seconds` from now
+std::chrono::steady_clock::time_point steady_in(double seconds) {
+    return std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                                  std::chrono::duration<double>(std::clamp(seconds, 0.0, 1.0e9)));
+}
+
+/// how long from now a URL's download is fresh: its stored Cache-Control and Expires, the reply's Date and Age
+double fresh_for(const std::string& cache_control, const std::string& expires, const HttpReply& r) {
     HttpHeaders h;
     if (!cache_control.empty()) h.emplace_back("cache-control", cache_control);
     if (!expires.empty()) h.emplace_back("expires", expires);
     for (const char* k : {"date", "age"})
         if (const std::string v = r.header(k); !v.empty()) h.emplace_back(k, v);
-    const double now_unix = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
-    return std::chrono::steady_clock::now() +
-           std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-               std::chrono::duration<double>(std::min(http_fresh_seconds(h, now_unix), 1.0e9)));
+    return std::min(http_fresh_seconds(h, unix_now()), 1.0e9);
+}
+
+/// a URL's download as the cache folder records it
+MediaCache::UrlRecord url_record(const std::string& key, const std::string& etag, const std::string& modified,
+                                 const std::string& cache_control, const std::string& expires, double fresh) {
+    return {key, etag, modified, cache_control, expires, unix_now() + std::max(fresh, 0.0)};
 }
 
 }   // namespace
 
 Vision::UrlCheck Vision::url_file(const std::string& url) {
     const std::lock_guard<std::mutex> lk(media_mu_);
-    UrlCheck c;
-    for (const UrlFile& u : url_files_)
-        if (u.url == url) {
-            c.key = u.key;
-            if (!u.etag.empty()) c.validators.emplace_back("If-None-Match", u.etag);
-            if (!u.modified.empty()) c.validators.emplace_back("If-Modified-Since", u.modified);
-            c.fresh = std::chrono::steady_clock::now() < u.fresh_until;
+    const UrlFile* u = nullptr;
+    for (const UrlFile& x : url_files_)
+        if (x.url == url) u = &x;
+    if (u == nullptr && media_cache_ != nullptr) {   // downloaded before this start, or by another server of the folder
+        if (const auto r = media_cache_->url(url)) {
+            UrlFile x{url, r->key, r->etag, r->modified, r->cache_control, r->expires};
+            x.fresh_until = steady_in(r->fresh_until - unix_now());
+            url_files_.push_back(std::move(x));
+            if (url_files_.size() > kUrlFilesMax) url_files_.erase(url_files_.begin());
+            u = &url_files_.back();
         }
+    }
+    UrlCheck c;
+    if (u == nullptr) return c;
+    c.key = u->key;
+    if (!u->etag.empty()) c.validators.emplace_back("If-None-Match", u->etag);
+    if (!u->modified.empty()) c.validators.emplace_back("If-Modified-Since", u->modified);
+    c.fresh = std::chrono::steady_clock::now() < u->fresh_until;
     return c;
 }
 
@@ -833,7 +877,10 @@ void Vision::remember_url(const std::string& url, const std::string& key, const 
               reply.header("last-modified"),
               joined_header(reply, "cache-control"),
               reply.header("expires")};
-    u.fresh_until = fresh_until(u.cache_control, u.expires, reply);
+    const double fresh = fresh_for(u.cache_control, u.expires, reply);
+    u.fresh_until = steady_in(fresh);
+    if (media_cache_ != nullptr)
+        media_cache_->put_url(url, url_record(u.key, u.etag, u.modified, u.cache_control, u.expires, fresh));
     url_files_.push_back(std::move(u));
     if (url_files_.size() > kUrlFilesMax) url_files_.erase(url_files_.begin());
 }
@@ -846,7 +893,10 @@ void Vision::refresh_url(const std::string& url, const HttpReply& reply) {
             if (const std::string v = reply.header("last-modified"); !v.empty()) u.modified = v;
             if (const std::string v = joined_header(reply, "cache-control"); !v.empty()) u.cache_control = v;
             if (const std::string v = reply.header("expires"); !v.empty()) u.expires = v;
-            u.fresh_until = fresh_until(u.cache_control, u.expires, reply);
+            const double fresh = fresh_for(u.cache_control, u.expires, reply);
+            u.fresh_until = steady_in(fresh);
+            if (media_cache_ != nullptr)
+                media_cache_->put_url(url, url_record(u.key, u.etag, u.modified, u.cache_control, u.expires, fresh));
         }
 }
 
@@ -858,12 +908,47 @@ bool Vision::held_picture(const std::string& key, Medium& m) {
             cache_.erase(it);
             cache_.push_back(std::move(hit));
             m.cached = cache_.back().enc;
-            const std::string file = m.cached->first;
-            hold({file});
-            m.pin = std::shared_ptr<void>(static_cast<void*>(this), [this, file](void*) { release({file}); });
+            m.pin = pinned(m.cached->first);
             return true;
         }
     return false;
+}
+
+std::shared_ptr<void> Vision::pinned(const std::string& file) {
+    hold({file});
+    return std::shared_ptr<void>(static_cast<void*>(this), [this, file](void*) { release({file}); });
+}
+
+std::string Vision::kept_picture(const std::string& key) {
+    const std::string path = media_cache_ != nullptr ? media_cache_->find(key) : std::string();
+    std::error_code ec;
+    if (path.empty() || fs::file_size(u8_path(path), ec) > kImageBytesMax || ec) return {};
+    try {
+        return read_file(u8_path(path));
+    } catch (const std::exception&) {
+        return {};   // (pruned meanwhile by another server of the folder)
+    }
+}
+
+void Vision::keep_download(const std::string& key, std::string_view bytes) {
+    std::string err;
+    if (media_cache_ != nullptr && media_cache_->put(key, bytes, err).empty())
+        std::fprintf(stderr, LAMINA_VISION_LOG "a download not kept in %s (%s)\n", media_cache_->dir().c_str(),
+                     err.c_str());
+}
+
+void Vision::keep_download(VideoFile& f) {
+    if (media_cache_ == nullptr || !f.temporary) return;
+    std::string err;
+    const std::string path = media_cache_->adopt(f.key, f.path, err);
+    if (path.empty()) {
+        std::fprintf(stderr, LAMINA_VISION_LOG "a video's download not kept in %s (%s)\n", media_cache_->dir().c_str(),
+                     err.c_str());
+        return;
+    }
+    f.path = path;
+    f.temporary = false;
+    f.pin = pinned(path);
 }
 
 Medium Vision::earlier_upload(const std::string& ref) {
@@ -876,14 +961,25 @@ Medium Vision::earlier_upload(const std::string& ref) {
 
 Medium Vision::fetch_picture(const std::string& url, bool earlier) {
     // downloaded before and its rows still cached: those rows held for the request, the server asked whether it
-    // changed (a chat app names the URL every turn)
+    // changed (a chat app names the URL every turn); its rows gone and its bytes in the cache folder: those bytes
     Medium m;
     auto [known, validators, fresh] = url_file(url);
-    if (!known.empty()) held_picture(known, m);
+    std::string kept;
+    if (!known.empty() && !held_picture(known, m)) kept = kept_picture(known);
+    else if (!known.empty() && media_cache_ != nullptr)
+        media_cache_->find(known);   // (its bytes there made the most recently used)
+    const bool have = m.cached || !kept.empty();
+    const auto from_kept = [&] {
+        if (!m.cached) {
+            m.source = std::move(kept);
+            m.is_bytes = true;
+        }
+        return m;
+    };
     // an earlier turn's, taken as unchanged; or its server said it may be used so long without asking
-    if (m.cached && (earlier || fresh)) return m;
+    if (have && (earlier || fresh)) return from_kept();
     if (earlier) throw MediaNotHeld("this server no longer holds it, and an earlier turn's URLs are not fetched again");
-    if (!m.cached) validators.clear();
+    if (!have) validators.clear();
     HttpHeaders headers = {{"User-Agent", kUserAgent}};
     headers.insert(headers.end(), validators.begin(), validators.end());
     // at most kImageBytesMax: a huge or endless response is not read whole; one that cannot be read is a 400 that
@@ -899,9 +995,9 @@ Medium Vision::fetch_picture(const std::string& url, bool earlier) {
                                         " MiB");
         throw std::invalid_argument(std::string("the image URL could not be read: ") + e.what());
     }
-    if (m.cached && !validators.empty() && r.status == 304) {
+    if (have && !validators.empty() && r.status == 304) {
         refresh_url(url, r);
-        return m;
+        return from_kept();
     }
     m.cached.reset();
     m.pin.reset();
@@ -909,7 +1005,9 @@ Medium Vision::fetch_picture(const std::string& url, bool earlier) {
         throw std::invalid_argument("the image URL could not be read: HTTP Error " + std::to_string(r.status) + ": " +
                                     r.reason);
     if (r.status == 304) throw std::invalid_argument("the image URL could not be read: HTTP Error 304: " + r.reason);
-    remember_url(url, sha256_hex(r.body).substr(0, 32), r);   // (the hash encode() looks it up by first)
+    const std::string key = sha256_hex(r.body).substr(0, 32);   // (the hash encode() looks it up by first)
+    remember_url(url, key, r);
+    keep_download(key, r.body);
     m.source = std::move(r.body);
     m.is_bytes = true;
     return m;
@@ -982,26 +1080,44 @@ std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, bool is_
             const std::lock_guard<std::mutex> lk(mu_);
             for (const auto& [k, e] : video_cache_) rows = rows || k == key_of(known);
         }
-        if (rows && (earlier || fresh)) {   // an earlier turn's, taken as unchanged; or fresh by its server
+        // else its bytes, where the cache folder has them: read from there while it is unchanged
+        const std::string kept = known.empty() || media_cache_ == nullptr ? std::string() : media_cache_->find(known);
+        const auto from_rows = [&] {
             job->file = std::make_shared<VideoFile>();   // (no file: the rows are the cache's)
             job->file->key = known;
-            if (cached_video(*job, key_of(known))) return job;
-        }
-        if (earlier)
-            throw MediaNotHeld("this server no longer holds it, and an earlier turn's URLs are not fetched again");
-        if (!rows) validators.clear();
-        VideoDownload d = download_video(source, validators, video_max_, dir, download_dir_, !private_urls_);
-        if (d.reply.status == 304 && !validators.empty()) {
-            refresh_url(source, d.reply);
-            job->file = std::make_shared<VideoFile>();   // (no file: the rows are the cache's)
+            if (cached_video(*job, key_of(known))) return true;
+            job->file.reset();
+            return false;
+        };
+        const auto from_kept = [&] {
+            if (media_cache_ == nullptr || media_cache_->find(known).empty()) return false;   // (pruned meanwhile)
+            job->file = std::make_shared<VideoFile>();
+            job->file->path = kept;
             job->file->key = known;
-            if (cached_video(*job, key_of(known))) return job;
-            d = download_video(source, {}, video_max_, dir, download_dir_,
-                               !private_urls_);   // (its rows left the cache meanwhile)
+            job->file->pin = pinned(kept);
+            return true;
+        };
+        // an earlier turn's, taken as unchanged; or fresh by its server
+        if ((earlier || fresh) && ((rows && from_rows()) || (!kept.empty() && from_kept()))) {
+            if (job->cached) return job;
+        } else {
+            if (earlier)
+                throw MediaNotHeld("this server no longer holds it, and an earlier turn's URLs are not fetched again");
+            if (!rows && kept.empty()) validators.clear();
+            VideoDownload d = download_video(source, validators, video_max_, temp_files(), temp_dir_, !private_urls_);
+            if (d.reply.status == 304 && !validators.empty()) {
+                refresh_url(source, d.reply);
+                if (rows && from_rows()) return job;
+                if (kept.empty() || !from_kept())   // (its rows or bytes left the caches meanwhile)
+                    d = download_video(source, {}, video_max_, temp_files(), temp_dir_, !private_urls_);
+            }
+            if (job->file == nullptr) {
+                if (d.file == nullptr) throw std::invalid_argument("the video URL could not be read: no file came");
+                remember_url(source, d.file->key, d.reply);
+                keep_download(*d.file);
+                job->file = d.file;
+            }
         }
-        if (d.file == nullptr) throw std::invalid_argument("the video URL could not be read: no file came");
-        job->file = d.file;
-        remember_url(source, d.file->key, d.reply);
     } else {
         // an upload's key is its id, its bytes' hash: the same as those bytes sent in a data: URL.  Its rows are found
         // by it before its file is looked for, and an earlier turn's this server no longer has is left out
@@ -1010,13 +1126,18 @@ std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, bool is_
         if (id) {
             job->file = std::make_shared<VideoFile>();   // (no file: the rows are the cache's)
             job->file->key = std::string(*id);
+            // (the upload, where it is kept, made the most recently used: its rows found count as a use)
+            const bool kept = media_bytes(job->file->key).has_value();
             if (cached_video(*job, key_of(job->file->key))) return job;
-            if (earlier && !media_bytes(job->file->key))
+            if (earlier && !kept)
                 throw MediaNotHeld("this server no longer has its upload (it was restarted, or later uploads took its "
                                    "room)");
         }
-        job->file = open_video(is_bytes ? source : readable(source, "a video"), is_bytes, dir);
-        if (id) job->file->key = std::string(*id);
+        job->file = open_video(is_bytes ? source : readable(source, "a video"), is_bytes, temp_files());
+        if (id) {
+            job->file->key = std::string(*id);
+            job->file->pin = pinned(job->file->path);   // (no later upload's room takes it before it is read)
+        }
     }
     job->key = key_of(job->file->key);
     if (cached_video(*job, job->key)) return job;
@@ -1052,9 +1173,7 @@ bool Vision::cached_video(VideoJob& job, const std::string& key) {
             job.file = file;
             job.key = key;
             job.cached = true;
-            const std::string rows = e.enc.file;   // held: no eviction takes it before this request encodes
-            hold({rows});
-            job.pin = std::shared_ptr<void>(static_cast<void*>(this), [this, rows](void*) { release({rows}); });
+            job.pin = pinned(e.enc.file);   // held: no eviction takes it before this request encodes
             return true;
         }
     return false;
@@ -1301,17 +1420,32 @@ Vision::Upload* Vision::touch_media(const std::string& id) {
     return nullptr;
 }
 
+std::string Vision::media_file(const std::string& id) {
+    if (const Upload* u = touch_media(id)) return u->path;
+    return media_cache_ != nullptr ? media_cache_->find(id) : std::string();
+}
+
 std::string Vision::put_media(const std::string& bytes) {
     if (bytes.empty()) throw std::invalid_argument("the upload is empty: send the picture's or video's bytes");
     const std::string id = sha256_hex(bytes).substr(0, 32);
     const std::lock_guard<std::mutex> lk(media_mu_);
-    if (touch_media(id) != nullptr) return id;   // (its file kept as it was: a video's key is its path, size and time)
-    const fs::path p = u8_path(dir) / ("upload-" + id);
+    if (!media_file(id).empty()) return id;   // (its file kept as it was: a video's key is its path, size and time)
+    if (media_cache_ != nullptr) {
+        std::string err;
+        if (!media_cache_->put(id, bytes, err).empty()) return id;
+        std::fprintf(stderr, LAMINA_VISION_LOG "an upload not kept in %s (%s): kept until this server ends\n",
+                     media_cache_->dir().c_str(), err.c_str());
+    }
+    const fs::path p = u8_path(temp_files()) / ("upload-" + id);
     write_file(p, bytes);
     media_.push_back({id, u8_str(p), bytes.size()});
     uintmax_t total = 0;
     for (const Upload& u : media_) total += u.bytes;
     for (auto it = media_.begin(); total > kMediaBytesMax && std::next(it) != media_.end();) {
+        if (in_use(it->path)) {   // (a video of a request not yet read)
+            ++it;
+            continue;
+        }
         std::error_code ec;
         fs::remove(u8_path(it->path), ec);
         total -= it->bytes;
@@ -1323,6 +1457,10 @@ std::string Vision::put_media(const std::string& bytes) {
 std::optional<uintmax_t> Vision::media_bytes(const std::string& id) {
     const std::lock_guard<std::mutex> lk(media_mu_);
     if (const Upload* u = touch_media(id)) return u->bytes;
+    if (const std::string path = media_cache_ != nullptr ? media_cache_->find(id) : std::string(); !path.empty()) {
+        std::error_code ec;
+        if (const uintmax_t size = fs::file_size(u8_path(path), ec); !ec) return size;
+    }
     return std::nullopt;
 }
 
@@ -1331,7 +1469,7 @@ std::string Vision::resolve_media(const std::string& source) {
     if (!id) return source;
     {
         const std::lock_guard<std::mutex> lk(media_mu_);
-        if (const Upload* u = touch_media(std::string(*id))) return u->path;
+        if (std::string path = media_file(std::string(*id)); !path.empty()) return path;
     }
     throw std::invalid_argument("the upload " + source +
                                 " is not on this server (it was restarted, or later uploads took its room): upload it "
@@ -1383,7 +1521,7 @@ std::pair<std::string, int64_t> Vision::encode(const std::string& source, bool i
     if (const auto id = after_prefix(source, kMediaScheme); id && !is_bytes) {
         {
             const std::lock_guard<std::mutex> lk(media_mu_);
-            touch_media(std::string(*id));   // (the upload, where it is kept, made the most recently used)
+            media_file(std::string(*id));   // (the upload, where it is kept, made the most recently used)
         }
         const std::lock_guard<std::mutex> lk(mu_);
         if (const Picture* hit = find(std::string(*id))) return hit->enc;
