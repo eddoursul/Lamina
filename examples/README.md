@@ -88,7 +88,9 @@ prompt chunks run on both at once, so the prompts read ~11% faster than in the o
   short shares, the Windows driver drops it to its idle clocks between them, its rows come late and its moves copy at
   a quarter of the link's rate, and generation takes 4-22% longer (with an RTX 5060 Ti in that place: 0-7%). A tier
   with more to do keeps its clocks: the same RTX 3090 as the only tier gains ~1% from the lock (1-3% on thinking
-  text), and the first of two tiers, the display's card, nothing. No Linux driver was measured.
+  text), and the first of two tiers, the display's card, nothing. Under Linux (NVIDIA's open module 620.85.02) the
+  driver keeps the card at its working clocks through these shares, and the lock measured the same: there the engine,
+  which NVML lets lock only as root, says so at the start and loses nothing.
   - The clocks are a card's own: `nvidia-smi --query-gpu=name,clocks.max.graphics,clocks.max.memory --format=csv`
     reads each card's highest. Here the memory clock is locked at its highest and the graphics range starts at two
     thirds of its highest: under these shares the driver holds the clock at the range's floor, and a higher floor

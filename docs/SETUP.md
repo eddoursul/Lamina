@@ -303,8 +303,9 @@ tier holds the next experts of the profile and of the conversation and computes 
 computes the experts of a prompt that the main GPU lacks and part of the output head. A tier may drive the display: one
 that does keeps 2 GiB free, a headless one 512 MiB. Only the first tier takes part in prompts (and the second with
 `--prompt-tiers 2`). The others help generation, where an expert crosses the link once and stays, so a GPU on a slow
-link (an x1 or x4 slot) still pays as a later tier. Such a tier gets only short pieces of work, and a driver may lower
-its clocks between them until its results come late: its `clocks` lock them while the engine generates.
+link (an x1 or x4 slot) still pays as a later tier. Such a tier gets only short pieces of work, and Windows' driver
+lowers its clocks between them until its results come late: its `clocks` lock them while the engine generates (Linux's
+driver keeps a working card's clocks up by itself).
 
 A card's settings (`cache=`, `reserve=`, `vram-only=`, `prefetch=`, `clocks=`, `sleep=`, Inkling 2 Mini's `layers=`),
 each optional, and what each trades: [PARAMETERS.md](PARAMETERS.md#gpus). `"gpu"` as numbers alone (`[0, 1]`,

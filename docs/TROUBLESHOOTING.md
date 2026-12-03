@@ -65,8 +65,10 @@ and how to have it; each is below.
 
 **"GPU N (...): its clocks are not locked (...): it runs at the driver's clocks".** A card's `clocks=` in `"gpu"`
 locks its clocks through NVML while the engine works, and the driver refused it: the lock needs administrator rights
-(root on Linux). The card runs as without `clocks=` (a tier with little work answers later). Start the server as
-administrator (root) for the lock, or take `clocks=` out.
+(root on Linux). The card runs as without `clocks=`: under Windows a tier with little work answers later (start the
+server as administrator for the lock); under Linux the driver keeps a working card's clocks up by itself, and the lock
+measured the same on the development PC's RTX 3090s and RTX 5070 Ti, so nothing is lost there. Taking `clocks=` out
+ends the notice.
 
 **"GPU A and GPU B have no peer access (...): ... go through host memory ...".** The engine copies between the two
 cards (a layer split's hand-offs), and CUDA gives them no peer access: each copy is the driver's, out to host memory
