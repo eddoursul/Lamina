@@ -454,6 +454,8 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     const bool rearm = m.keep_us > 0 && (m.last_issue_us <= 0 || now - m.last_issue_us > m.keep_window_us);
     m.last_issue_us = now;
     TicketState& ts = m.tickets[id];
+    // a closed reader (never opened, or its open failed) sends nothing: its tickets fail at collect
+    if (!m.file.is_open() && m.error.empty()) m.error = "PleReader: not open";
     // a failed reader queues nothing more (its worker no longer submits): collect reports the error at once
     if (!m.error.empty()) return Ticket{id};
     std::unordered_map<uint64_t, size_t> by_page;   // aligned offset -> index in `jobs`

@@ -665,9 +665,15 @@ int selftest(const std::string& dir, uint32_t rb) {
         std::string err;
         CHECK(rd.open(path, HEADER, N, 16, 0, err, true, rb), "open: %s", err.c_str());
         CHECK(!rd.open(path, HEADER, (uint64_t) N * 4, 16, 0, err, true, rb), "a table past the file's end opened");
-        CHECK(rd.open(path, HEADER, N, 16, 0, err, true, rb), "open after a failed one: %s", err.c_str());
         std::vector<uint32_t> rows(16);
         for (auto& r : rows) r = rng() % N;
+        {   // a ticket of the reader the failed open left closed: an error at once, no wait for reads never sent
+            std::vector<uint8_t> out(16 * rb);
+            err.clear();
+            CHECK(!rd.collect(rd.issue(rows.data(), rows.size(), out.data()), err) && !err.empty(),
+                  "a closed reader's ticket was collected");
+        }
+        CHECK(rd.open(path, HEADER, N, 16, 0, err, true, rb), "open after a failed one: %s", err.c_str());
         check_rows(rd, rows, N, rb, "after a failed open");
     }
     std::filesystem::remove(path);

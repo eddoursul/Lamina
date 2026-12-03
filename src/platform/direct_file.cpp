@@ -719,6 +719,7 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
 #if defined(LAMINA_IO_URING)
     if (impl_->ring >= 0) return impl_->ring_wait(out, max, timeout_ms);
 #endif
+    if (!is_open()) return 0;   // nothing will complete (as under Windows): no wait
     std::unique_lock<std::mutex> lk(impl_->mu);
     if (impl_->done.empty() && timeout_ms != 0) {
         auto ready = [&] { return !impl_->done.empty(); };
