@@ -172,13 +172,6 @@ locked-memory limit (`ulimit -l`, "mlock refused") is below what they take. They
 server: `memlock` in `/etc/security/limits.conf`, `LimitMEMLOCK=infinity` in a systemd unit, `--ulimit memlock=-1`
 for a container.
 
-**Linux: "the experts in RAM are on 4 KiB pages: ...".** The engine asks for transparent huge pages (2 MiB) for the
-experts it keeps in RAM (Qwen3.8-Flash-Next's and Inkling 2's), which spare the CPU's reads of them most of their TLB
-misses, and the kernel has none: built without `CONFIG_TRANSPARENT_HUGEPAGE`, or set to `never`. It runs on 4 KiB
-pages. As root, `echo madvise > /sys/kernel/mm/transparent_hugepage/enabled` turns them on until a reboot
-(`transparent_hugepage=madvise` on the kernel's command line keeps it); a kernel without them needs one built with
-them.
-
 **Linux: "...: its file system refuses unbuffered reads (O_DIRECT): read through the page cache instead ...".** The
 model file (Qwen3.8-Flash-Next's PLE table, Hy4-flash's Engram table) or the disk tier's folder is on a file system
 without unbuffered reads (tmpfs before Linux 6.6, eCryptfs, some FUSE mounts): the engine reads it through the page

@@ -16,11 +16,9 @@
 #include <cstdlib>
 #include <cstring>
 #endif
-#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
-#include <fstream>
 
 namespace lamina::platform {
 
@@ -115,7 +113,6 @@ bool total_ram(uint64_t& bytes) {
 }
 
 bool read_ahead_enabled() { return false; }
-void advise_huge_pages(void*, uint64_t) {}   // (Windows' large pages need a privilege, and CUDA pins fewer)
 void advise_willneed(const void*, uint64_t) {}
 void advise_willneed(int, uint64_t, uint64_t) {}
 #else
@@ -145,29 +142,6 @@ void unlock_resident(void* p, uint64_t bytes) {
 
 bool keep_from_children(void* p, uint64_t bytes) {
     return p != nullptr && bytes != 0 && madvise(p, (size_t) bytes, MADV_DONTFORK) == 0;
-}
-
-void advise_huge_pages(void* p, uint64_t bytes) {
-    if (p == nullptr || bytes == 0) return;
-    std::string line, mode;   // "always [madvise] never": the bracketed one is the setting
-    std::ifstream f("/sys/kernel/mm/transparent_hugepage/enabled");
-    const bool have = f && std::getline(f, line);
-    if (const size_t a = line.find('['), b = line.find(']'); have && a != std::string::npos && b > a)
-        mode = line.substr(a + 1, b - a - 1);
-    std::string why;
-    if (!have)
-        why = "this kernel has none: a kernel built with CONFIG_TRANSPARENT_HUGEPAGE=y has them (its \"madvise\" "
-              "setting is enough)";
-    else if (mode == "never")
-        why = "they are set to \"never\": as root, echo madvise > /sys/kernel/mm/transparent_hugepage/enabled (until "
-              "a reboot; transparent_hugepage=madvise on the kernel's command line keeps it)";
-    else if (madvise(p, (size_t) bytes, MADV_HUGEPAGE) != 0)
-        why = std::string("madvise(MADV_HUGEPAGE) refused: ") + std::strerror(errno);
-    static std::atomic<bool> said{false};
-    if (!why.empty() && !said.exchange(true))
-        notice("the experts in RAM are on 4 KiB pages: on transparent huge pages (2 MiB) the CPU's reads of them would "
-               "miss the TLB far less (on Windows' large pages the expert pool read 3% faster), but " +
-               why);
 }
 
 namespace {

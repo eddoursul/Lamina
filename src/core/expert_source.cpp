@@ -619,7 +619,6 @@ bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, st
         }
         void* m = mmap(nullptr, (size_t) total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (m != MAP_FAILED) {
-            lamina::platform::advise_huge_pages(m, total);   // (before the load touches it)
             // its layers are pinned as they load: kept out of the children the server starts later (fork() would
             // copy every pinned page into each of them: nvidia-smi once loaded took another 56 GiB on Flash-Next)
             if (!lamina::platform::keep_from_children(m, total))
@@ -647,7 +646,6 @@ bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, st
                     placed(n_layers);
                     return;
                 }
-                lamina::platform::advise_huge_pages(tail_, tail_bytes_);
                 const lamina::platform::LockResult lr = lamina::platform::lock_resident(tail_, tail_bytes_);
                 lamina::platform::say_not_locked(lr, tail_bytes_, "the experts past those the driver pinned");
                 tail_note = lr.note;

@@ -74,7 +74,6 @@ bool ArenaPages::make(const std::vector<uint64_t>& layer_bytes, uint64_t pin_mos
     base = (uint8_t*) lamina::platform::reserve_pageable(n);
     if (base == nullptr) return false;
     bytes = n;
-    lamina::platform::advise_huge_pages(base, n);         // (before the load touches it)
     if (!lamina::platform::keep_from_children(base, n))   // (fork() would copy registered pages at once)
         lamina::platform::notice("madvise(MADV_DONTFORK) refused for the experts' RAM: a program started after the "
                                  "load (nvidia-smi, an MCP server) takes a copy of it");

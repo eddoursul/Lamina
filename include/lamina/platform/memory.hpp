@@ -38,14 +38,6 @@ bool keep_from_children(void* p, uint64_t bytes);
 /// how to raise the limit; nothing when it locked them all.
 void say_not_locked(const LockResult& r, uint64_t bytes, const std::string& what);
 
-/// Transparent huge pages for [p, p + bytes), a large region not yet touched (an expert arena): Linux's
-/// madvise(MADV_HUGEPAGE), which a kernel set to "madvise" (most distributions' setting) needs and one set to
-/// "always" takes as well.  On 2 MiB pages the CPU's reads of the experts miss the TLB far less (on Windows' large
-/// pages the expert pool read 3% faster).  Where the kernel has none (built without CONFIG_TRANSPARENT_HUGEPAGE) or
-/// they are set to "never", the region stays on 4 KiB pages, said once at the start (platform::notice) with how to
-/// have them.  Nothing on other systems.
-void advise_huge_pages(void* p, uint64_t bytes);
-
 /// `bytes` of page-aligned pageable memory (VirtualAlloc, mmap), committed; nullptr when the system has none
 void* reserve_pageable(uint64_t bytes);
 /// Gives back reserve_pageable's region
