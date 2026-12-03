@@ -725,6 +725,8 @@ int generate(Engine& E, const Model& m, Args& o) {
     }
     FILE* ff = o.dump_full.empty() ? nullptr : std::fopen(o.dump_full.c_str(), "wb");
     const auto t0 = Clock::now();
+    const double tab_p = E.table_ms;
+    const lamina::ngram::ReaderStats rs0 = E.reader.snapshot();
     E.dump_route(2, 0, 0, nullptr);
     const int last = E.feed(prompt.data(), (int64_t) prompt.size(), nullptr);
     E.img = nullptr;
@@ -733,6 +735,15 @@ int generate(Engine& E, const Model& m, Args& o) {
     const double pp_ms = ms_since(t0);
     E.trace_print("the prompt");
     const double cpu0 = E.cpu_ms, tab0 = E.table_ms;
+    {   // the Engram table's part of the prompt: its rows, those the row cache held, the drive's reads
+        const lamina::ngram::ReaderStats rs = E.reader.snapshot();
+        const uint64_t rows = rs.requests - rs0.requests, hits = rs.cache_hits - rs0.cache_hits;
+        std::fprintf(stderr,
+                     "lamina: the prompt's Engram table: %.1f ms, %llu rows (%.1f%% from the row cache), %llu reads "
+                     "of the drive\n",
+                     tab0 - tab_p, (unsigned long long) rows, rows ? 100.0 * (double) hits / (double) rows : 0.0,
+                     (unsigned long long) (rs.reads - rs0.reads));
+    }
     E.dump_route(3, 0, 0, nullptr);
     E.settle(false);
     if (E.move_at_start > 0) {
