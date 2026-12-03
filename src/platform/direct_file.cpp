@@ -316,11 +316,12 @@ DirectFile::~DirectFile() {
 
 bool DirectFile::open(const std::string& path, std::string& err) {
     close();
-    impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+    // O_CLOEXEC: a child process (the peer check's) holds no table open
+    impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
     if (impl_->fd < 0 && errno == EINVAL) {
         // a file system without unbuffered reads (tmpfs before Linux 6.6, eCryptfs, some FUSE mounts): the same
         // reads through the page cache, which keeps a copy of what they read
-        impl_->fd = ::open(path.c_str(), O_RDONLY);
+        impl_->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (impl_->fd >= 0)
             platform::notice(path + ": its file system refuses unbuffered reads (O_DIRECT): read through the page "
                                     "cache instead, which keeps a copy of what is read in RAM");
