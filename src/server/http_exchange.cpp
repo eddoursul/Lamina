@@ -7,6 +7,7 @@
 #include "net.hpp"
 #include "responses.hpp"
 #include "structured.hpp"
+#include "vision.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -243,7 +244,7 @@ bool Exchange::foreign_origin() {
                                                origin) == svc.opt.trusted_origins.end();
 }
 
-bool Exchange::foreign_page() {
+bool Exchange::foreign_page(bool json_body) {
     const std::string origin = header("Origin");
     if (truthy(svc.opt.api_key) || origin.empty()) return false;
     std::vector<std::string> origins = svc.opt.trusted_origins;
@@ -260,8 +261,15 @@ bool Exchange::foreign_page() {
                                       "\"cors_origins\") in the config"}}}});
         return true;
     }
-    if (!starts_with(header("Content-Type"), "application/json")) {
+    const std::string type = lower(header("Content-Type"));
+    if (json_body && !starts_with(type, "application/json")) {
         reply(415, error_json("send application/json"));
+        return true;
+    }
+    if (!json_body && (type.empty() || starts_with(type, "text/plain") || starts_with(type, "multipart/form-data") ||
+                       starts_with(type, "application/x-www-form-urlencoded"))) {
+        reply(415, error_json("send the bytes with their media type (image/..., video/..., or "
+                              "application/octet-stream)"));
         return true;
     }
     return false;
@@ -284,11 +292,12 @@ bool Exchange::own_page(const std::string& what) {
 void Exchange::no_local_images(const json& messages) {
     if (!foreign_origin()) return;
     for (const MediaRef& m : media_of(messages))
-        if (!starts_with(m.source, "data:") && !starts_with(m.source, "http://") && !starts_with(m.source, "https://"))
+        if (!starts_with(m.source, "data:") && !starts_with(m.source, "http://") &&
+            !starts_with(m.source, "https://") && !starts_with(m.source, kMediaScheme))   // (an upload: its own bytes)
             throw RequestError(std::string("a web page of another origin cannot have a file read as ") +
                                (m.video ? "a video" : "an image") +
-                               ": send it as a data: URL (or add the page's origin to the config's "
-                               "trusted_origins)");
+                               ": send it as a data: URL or upload it (POST /v1/media), or add the page's origin to "
+                               "the config's trusted_origins");
 }
 
 bool Exchange::control_body() {

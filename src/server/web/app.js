@@ -635,7 +635,9 @@ function samplingUntouched(s) {
 let settings = {...DEFAULTS, ...store.get("sampling", {})};
 if (samplingUntouched(settings)) settings.temperature = DEFAULTS.temperature;
 let messages = store.get("chat", []);
-let attachments = [];                 // {kind: image | video | file, name, url or text}
+// {kind: image | video | file, name, and a picture's or video's file, its object URL (shown) and its upload ({id,
+// url}: the server's reference, once sent), or a text file's text}
+let attachments = [];
 let busy = null;                      // {controller, msg}
 
 function saveChat() {
@@ -801,11 +803,11 @@ function apiMessages() {
   const out = [];
   for (const m of messages) {
     if (m.role === "user") {
-      const imgs = (m.images || []).filter((i) => i.url);
+      const imgs = (m.images || []).filter((i) => i.upload);   // (a chat restored from storage keeps no files)
       const text = userText(m);
       out.push({role: "user", content: imgs.length ? [{type: "text", text},
-        ...imgs.map((i) => (i.kind === "video" ? {type: "video_url", video_url: {url: i.url}}
-                                               : {type: "image_url", image_url: {url: i.url}}))] : text});
+        ...imgs.map((i) => (i.kind === "video" ? {type: "video_url", video_url: {url: i.upload.url}}
+                                               : {type: "image_url", image_url: {url: i.upload.url}}))] : text});
     } else if (!(busy && busy.msg === m)) {            // the answer being asked for now is not history yet
       out.push(...assistantMessages(m));
     }
@@ -845,6 +847,31 @@ function setBusy(on) {
   $("composer-hint").textContent = on ? "" : "Shift+Enter: new line";
 }
 
+// an answer that is not 2xx as its error's message
+async function failure(r) {
+  if (r.status === 401) return "This server needs an API key: add it under About > Settings.";
+  try { return (await r.json()).error.message || `HTTP ${r.status}`; } catch (e) { return `HTTP ${r.status}`; }
+}
+// The conversation's pictures and videos go to the server once (POST v1/media) and are named by its reference after
+// that: the whole conversation is sent every turn. One it no longer has (restarted, or its room taken) is sent again.
+async function uploadMedia(signal) {
+  for (const m of messages) {
+    for (const im of m.role === "user" ? m.images || [] : []) {
+      if (!im.file) continue;
+      if (im.upload) {
+        const r = await fetch(`v1/media/${im.upload.id}`, {headers: headers(), signal});
+        if (r.ok) continue;
+        if (r.status !== 404) throw new Error(await failure(r));
+      }
+      const r = await fetch("v1/media", {method: "POST", body: im.file, signal,
+                                         headers: {...headers(), "Content-Type": im.file.type || "application/octet-stream"}});
+      if (!r.ok) throw new Error(await failure(r));
+      const j = await r.json();
+      im.upload = {id: j.id, url: j.url};
+    }
+  }
+}
+
 async function send() {
   const text = $("input").value.trim();
   if ((!text && !attachments.length) || busy) return;
@@ -862,28 +889,23 @@ async function send() {
   busy = {controller, msg: m};
   setBusy(true);
 
-  const body = {model: health.model, messages: apiMessages(), stream: true,
-                reasoning_effort: settings.thinking};
-  if (!(settings.temperature > 0)) {
-    body.temperature = 0;
-  } else if (!samplingUntouched(settings)) {
-    Object.assign(body, {temperature: +settings.temperature, top_p: +settings.top_p, top_k: +settings.top_k});
-  }
-  if (settings.seed) body.seed = +settings.seed;
-  if (settings.max) body.max_tokens = +settings.max;
-  if (settings.mcp !== false && mcpInfo.tools > 0) body.lamina_mcp = true;   // this server may run MCP tools for it
-
   let firstAt = null, thinkStart = null, usage = null, frame = 0;
   const paint = () => { frame = 0; updateAssistant(el, m, true); scrollDown(); };
   try {
+    await uploadMedia(controller.signal);
+    const body = {model: health.model, messages: apiMessages(), stream: true,
+                  reasoning_effort: settings.thinking};
+    if (!(settings.temperature > 0)) {
+      body.temperature = 0;
+    } else if (!samplingUntouched(settings)) {
+      Object.assign(body, {temperature: +settings.temperature, top_p: +settings.top_p, top_k: +settings.top_k});
+    }
+    if (settings.seed) body.seed = +settings.seed;
+    if (settings.max) body.max_tokens = +settings.max;
+    if (settings.mcp !== false && mcpInfo.tools > 0) body.lamina_mcp = true;   // this server may run MCP tools for it
     const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body),
                                                    signal: controller.signal});
-    if (!r.ok) {
-      let msg = `HTTP ${r.status}`;
-      try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
-      if (r.status === 401) msg = "This server needs an API key: add it under About > Settings.";
-      throw new Error(msg);
-    }
+    if (!r.ok) throw new Error(await failure(r));
     const reader = r.body.getReader(), dec = new TextDecoder();
     let buf = "";
     for (;;) {
@@ -989,19 +1011,17 @@ function addFiles(files) {
   for (const f of files) {
     if (f.type.startsWith("video/")) {
       if (!health.videos) { toast("warn", "Videos are off", "This model was set up without videos (or ffmpeg is missing)."); continue; }
-      // (a data: URL is 4/3 of the file: the server's request limit, 256 MiB, holds 150 MB)
-      if (f.size > 150e6) { toast("warn", "Video too large", `${f.name} is over 150 MB.`); continue; }
-      const r = new FileReader();
-      r.onload = () => { attachments.push({kind: "video", name: f.name || "video", url: r.result}); renderAttachments(); };
-      r.readAsDataURL(f);
+      // (its upload is a request of its own: the server's request limit, 256 MiB, holds 250 MB)
+      if (f.size > 250e6) { toast("warn", "Video too large", `${f.name} is over 250 MB.`); continue; }
+      attachments.push({kind: "video", name: f.name || "video", file: f, url: URL.createObjectURL(f)});
+      renderAttachments();
       continue;
     }
     if (f.type.startsWith("image/")) {
       if (!health.images) { toast("warn", "Pictures are off", "This model was set up for text only."); continue; }
       if (f.size > 20e6) { toast("warn", "Picture too large", `${f.name} is over 20 MB.`); continue; }
-      const r = new FileReader();
-      r.onload = () => { attachments.push({kind: "image", name: f.name || "pasted image", url: r.result}); renderAttachments(); };
-      r.readAsDataURL(f);
+      attachments.push({kind: "image", name: f.name || "pasted image", file: f, url: URL.createObjectURL(f)});
+      renderAttachments();
       continue;
     }
     if (!isTextFile(f)) { toast("warn", "Not a text file", `${f.name}: attach text files (code, notes, logs, data)${health.videos ? ", pictures or videos" : health.images ? " or pictures" : ""}.`); continue; }
@@ -1038,7 +1058,7 @@ function renderAttachments() {
     const x = document.createElement("button");
     x.type = "button"; x.className = "st-btn st-btn--icon"; x.setAttribute("aria-label", "Remove");
     x.innerHTML = icon("trash");
-    x.onclick = () => { attachments.splice(i, 1); renderAttachments(); };
+    x.onclick = () => { if (a.url) URL.revokeObjectURL(a.url); attachments.splice(i, 1); renderAttachments(); };
     c.appendChild(x);
     box.appendChild(c);
   });

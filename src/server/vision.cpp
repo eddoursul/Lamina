@@ -781,7 +781,9 @@ std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, bool is_
     }
     const vision::VideoRange range{start, end};
     auto job = std::make_shared<VideoJob>();
-    job->file = open_video(source, is_bytes, dir);
+    job->file = open_video(is_bytes ? source : resolve_media(source), is_bytes, dir);
+    // an upload's key is its id, its bytes' hash: the same as those bytes sent in a data: URL
+    if (const auto id = after_prefix(source, kMediaScheme); id && !is_bytes) job->file->key = std::string(*id);
     job->key = job->file->key;   // a part's rows are its own
     if (range.any())
         job->key = sha256_hex(job->key + "@" + std::to_string(start) + "-" + std::to_string(end)).substr(0, 32);
@@ -1044,6 +1046,54 @@ EncodedMedium Vision::encode_video(VideoJob& job, const std::vector<std::string>
 #endif
 }
 
+Vision::Upload* Vision::touch_media(const std::string& id) {
+    for (auto it = media_.begin(); it != media_.end(); ++it)
+        if (it->id == id) {
+            Upload u = std::move(*it);
+            media_.erase(it);
+            media_.push_back(std::move(u));
+            return &media_.back();
+        }
+    return nullptr;
+}
+
+std::string Vision::put_media(const std::string& bytes) {
+    if (bytes.empty()) throw std::invalid_argument("the upload is empty: send the picture's or video's bytes");
+    const std::string id = sha256_hex(bytes).substr(0, 32);
+    const std::lock_guard<std::mutex> lk(media_mu_);
+    if (touch_media(id) != nullptr) return id;   // (its file kept as it was: a video's key is its path, size and time)
+    const fs::path p = u8_path(dir) / ("upload-" + id);
+    write_file(p, bytes);
+    media_.push_back({id, u8_str(p), bytes.size()});
+    uintmax_t total = 0;
+    for (const Upload& u : media_) total += u.bytes;
+    for (auto it = media_.begin(); total > kMediaBytesMax && std::next(it) != media_.end();) {
+        std::error_code ec;
+        fs::remove(u8_path(it->path), ec);
+        total -= it->bytes;
+        it = media_.erase(it);
+    }
+    return id;
+}
+
+std::optional<uintmax_t> Vision::media_bytes(const std::string& id) {
+    const std::lock_guard<std::mutex> lk(media_mu_);
+    if (const Upload* u = touch_media(id)) return u->bytes;
+    return std::nullopt;
+}
+
+std::string Vision::resolve_media(const std::string& source) {
+    const auto id = after_prefix(source, kMediaScheme);
+    if (!id) return source;
+    {
+        const std::lock_guard<std::mutex> lk(media_mu_);
+        if (const Upload* u = touch_media(std::string(*id))) return u->path;
+    }
+    throw std::invalid_argument("the upload " + source +
+                                " is not on this server (it was restarted, or later uploads took its room): upload it "
+                                "again (POST /v1/media)");
+}
+
 void Vision::hold(const std::vector<std::string>& files) {
     const std::lock_guard<std::mutex> lk(use_mu_);
     for (const std::string& f : files) ++in_use_[f];
@@ -1065,7 +1115,7 @@ std::pair<std::string, int64_t> Vision::encode(const std::string& source, bool i
     // looked for by the bytes it came as first: a picture normalize() changes (a JPEG turned upright by its EXIF tag,
     // a format converted) is not decoded again each time a chat app sends the conversation with it
     std::string loaded;
-    const std::string& raw = is_bytes ? source : (loaded = load(source));
+    const std::string& raw = is_bytes ? source : (loaded = load(resolve_media(source)));
     const std::string sent = sha256_hex(raw).substr(0, 32);
     const auto find = [&](const std::string& k) -> Picture* {   // (mu_ held) made the most recently used
         for (auto it = cache_.begin(); it != cache_.end(); ++it)

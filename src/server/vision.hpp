@@ -6,7 +6,9 @@
 // that sends the same picture every turn (most clients do) encodes it once.  A video (Qwen's and Hy4-flash's
 // projectors) is planned as its model's processor plans it (include/lamina/vision/video.hpp), its frames read through
 // ffmpeg (video.hpp) and encoded a group at a time into one file, a record a group, cached by the video's key.  A
-// build without the encoder (LAMINA_BUILD_VISION=OFF) has the class and refuses to make one.
+// picture or video a client uploads (POST /v1/media) is kept in the same folder and named by "lamina-media:<id>"
+// after that, so a chat app's conversation carries a reference every turn, not the bytes.  A build without the
+// encoder (LAMINA_BUILD_VISION=OFF) has the class and refuses to make one.
 #pragma once
 
 #include "json.hpp"
@@ -33,6 +35,10 @@ inline constexpr int kImageFetchTimeoutS = 60;   ///< an image URL's download
 /// the pixels a picture the server decodes may have: Pillow's limit (twice Image.MAX_IMAGE_PIXELS), where it
 /// refuses a decompression bomb
 inline constexpr uint64_t kImagePixelsMax = 178956970;
+/// an upload's reference, where a picture's or a video's URL goes: kMediaScheme + its id
+inline constexpr std::string_view kMediaScheme = "lamina-media:";
+/// the uploads kept at most, the least recently used leaving first (never the newest)
+inline constexpr uintmax_t kMediaBytesMax = (uintmax_t) 4 << 30;
 
 /// a request's video, before the turn: its plan, then its frames
 struct VideoJob {
@@ -114,6 +120,14 @@ public:
     /// `keep`: files the caller still needs
     std::pair<std::string, int64_t> encode(const std::string& source, bool is_bytes = false,
                                            const std::vector<std::string>& keep = {});
+    /// a picture's or video's bytes kept (the same bytes again: the one file) -> its id, 32 hex digits of their
+    /// SHA-256 (std::invalid_argument for none, std::runtime_error when they cannot be written)
+    std::string put_media(const std::string& bytes);
+    /// an upload's size, where this server has it (made the most recently used)
+    std::optional<uintmax_t> media_bytes(const std::string& id);
+    /// `source` as load() and open_video() read it: an upload's reference as its file's path, anything else as it is
+    /// (std::invalid_argument for an upload this server does not have)
+    std::string resolve_media(const std::string& source);
     /// files of the caches (encode_all's) a request's list names: none of them leaves a cache until release()
     void hold(const std::vector<std::string>& files);
     void release(const std::vector<std::string>& files);
@@ -148,6 +162,14 @@ private:
         std::pair<std::string, int64_t> enc;   ///< (file, tokens)
     };
     std::vector<Picture> cache_;   ///< oldest first
+    struct Upload {
+        std::string id, path;
+        uintmax_t bytes = 0;
+    };
+    std::mutex media_mu_;
+    std::vector<Upload> media_;   ///< the uploads, the least recently used first
+    /// (media_mu_ held) the upload `id`, made the most recently used, or none
+    Upload* touch_media(const std::string& id);
     /// a video's rows and plan
     struct VideoEntry {
         EncodedMedium enc;

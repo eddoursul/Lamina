@@ -322,6 +322,24 @@ void get_status(Exchange& x) {
     x.reply(200, s);
 }
 
+/// an upload's facts: its id, the reference a request names it by, its size
+json media_json(const std::string& id, uintmax_t bytes) {
+    return {{"id", id}, {"object", "media"}, {"url", std::string(kMediaScheme) + id}, {"bytes", bytes}};
+}
+
+/// GET /v1/media/<id>: whether this server still has an upload (a client checks before it names one again)
+void get_media(Exchange& x, const std::string& id) {
+    const auto bytes = x.svc.vision != nullptr ? x.svc.vision->media_bytes(id) : std::nullopt;
+    if (!bytes) {
+        x.reply(404, error_json("no upload " + id +
+                                    " on this server (it was restarted, or later uploads took its "
+                                    "room): upload it again",
+                                "invalid_request_error", "media_not_found"));
+        return;
+    }
+    x.reply(200, media_json(id, *bytes));
+}
+
 void serve_asset(Exchange& x, const std::string& name, const char* type, const char* cache) {
     const EmbeddedFile* a = web_asset(name);
     if (a == nullptr) {
@@ -447,6 +465,8 @@ void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httpl
             return;
         }
         x.raw(200, std::move(body), "image/png", kImageMaxAge.c_str());
+    } else if (const auto media = after_prefix(path, "/v1/media/")) {
+        if (x.authorized()) get_media(x, std::string(*media));
     } else if (path == "/status") {
         get_status(x);
     } else if (path == "/v1/models" || path == "/models") {
@@ -775,6 +795,29 @@ ErrorAnswer server_error_answer(const Failure& f, const std::string& path) {
 
 }   // namespace
 
+namespace {
+
+/// POST /v1/media: a picture's or video's bytes (the body as it is), kept so that requests name them by the answer's
+/// "url" (lamina-media:<id>) in place of sending them again every turn
+void post_media(Exchange& x, const std::string& bytes) {
+    if (x.svc.vision == nullptr) {
+        x.reply(400, error_json("this server reads no pictures or videos (it was started without the vision encoder), "
+                                "so it keeps no uploads",
+                                "invalid_request_error"));
+        return;
+    }
+    try {
+        x.reply(200, media_json(x.svc.vision->put_media(bytes), bytes.size()));
+    } catch (const std::invalid_argument& e) {
+        x.reply(400, error_json(e.what(), "invalid_request_error"));
+    } catch (const std::exception& e) {
+        log_line(std::string("an upload could not be kept: ") + e.what());
+        x.reply(500, error_json(std::string("the upload could not be kept: ") + e.what(), "server_error"));
+    }
+}
+
+}   // namespace
+
 void do_post(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res) {
     auto xp = std::make_shared<Exchange>(svc, server, req, res);
     Exchange& x = *xp;
@@ -782,7 +825,12 @@ void do_post(Service& svc, HttpServer& server, const httplib::Request& req, http
     std::string path = x.path;   // issue #55: Claude Code posts /v1/messages?beta=true
     if (kV1V1.count(path)) path = kV1V1.at(path);
     x.path = path;
-    if (starts_with(path, "/v1/") && x.foreign_page()) return;
+    if (starts_with(path, "/v1/") && x.foreign_page(path != "/v1/media")) return;
+    if (path == "/v1/media") {
+        post_media(x, req.body);
+        x.finish();
+        return;
+    }
     if (path == "/settings") {
         post_settings(x);
         return;

@@ -130,8 +130,9 @@ public:
     /// a web page of another origin sent this (its Origin is neither this server's address nor a trusted origin)
     bool foreign_origin();
     /// without an API key, a /v1 POST from a browser page of another site would burn GPU time: an Origin must name an
-    /// allowed page, and the body must be JSON then
-    bool foreign_page();
+    /// allowed page, and the body must be JSON then (`json_body`), or else of a type no HTML form sends (an upload's
+    /// bytes: a page of another site cannot send either without a preflight, which is never granted)
+    bool foreign_page(bool json_body = true);
     /// only JSON (no form can send it without a preflight, which is never granted) and no foreign Origin
     bool own_page(const std::string& what);
     /// a web page of another origin must not have a file (this computer's or a network share's) read as an image or a

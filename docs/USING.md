@@ -29,6 +29,7 @@ its config file ([below](#the-config)).
 | Request totals in Prometheus' format under llama-server's names | `GET /metrics/prometheus` |
 | The MCP servers, their state and tools | `GET /mcp` |
 | The prompt a chat request is read as; a text's token ids and back (llama-server's fields) | `POST /apply-template`, `POST /tokenize`, `POST /detokenize` |
+| A picture or video uploaded once, named by a reference after that ([below](#pictures)) | `POST /v1/media`, `GET /v1/media/<id>` |
 | Image generation, when set up ([below](#image-generation)) | `POST /v1/images/generations` |
 | Unload the model now, or load it ahead of a request | `POST /unload`, `POST /load` |
 | The LoRA adapters and their scales (llama-server's; [below](#lora-adapters)) | `GET /lora-adapters`, `POST /lora-adapters` |
@@ -192,7 +193,14 @@ to 1,024 tokens each in the presets (a 640x480 photo is ~300; Inkling 2 Mini's a
 patch, up to 4,096). JPEG, PNG, BMP and GIF are read as they are; under Windows WebP, TIFF, AVIF and others are
 converted to PNG first (Windows' decoders), elsewhere refused. A picture is encoded once, also when a chat app sends it
 again every turn; a picture sent again is found by its bytes, so one that was turned upright or converted is not
-decoded again either. On Windows a file path can be a network share's (`\\host\share\x.png` or `file://host/share/x.png`),
+decoded again either.
+
+A client can send a picture or video once: `POST /v1/media` with its bytes as the body answers `{"id": ...,
+"url": "lamina-media:<id>", "bytes": ...}`, and that `url` then stands for it wherever a picture's or video's URL goes,
+so every turn carries the reference, not the bytes (the web app does this). The server keeps uploads in the image
+encoder's folder while it runs, up to 4 GiB, the least recently used leaving first; `GET /v1/media/<id>` answers 404
+(`"code": "media_not_found"`) for one it no longer has, which is then uploaded again. A request naming such an upload
+gets a 400 that says so. On Windows a file path can be a network share's (`\\host\share\x.png` or `file://host/share/x.png`),
 read with the account the server runs under; elsewhere, mount the share and name the file by its path there.
 
 By default the encoder runs on the engine's main GPU in VRAM it borrows from the engine for each new picture, so the
@@ -227,7 +235,7 @@ A 3:42 film at 720p comes to ~13,300 prompt tokens with the Qwen models and ~57,
 1.6 s and encoded in 2-8 s on the development PC, and the prompt is read at the model's usual rate. A video is encoded
 once and kept (up to 32 videos or 4 GiB of encoded rows), also when a chat app sends it again every turn, and the next
 turn of the conversation reads only what follows it, and so does another question about it in a new conversation.
-The web app attaches videos of up to 150 MB.
+The web app attaches videos of up to 250 MB and uploads each once ([Pictures](#pictures)): a turn carries a reference.
 
 ## Image generation
 
