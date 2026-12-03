@@ -7,7 +7,9 @@
 // projectors) is planned as its model's processor plans it (include/lamina/vision/video.hpp), its frames read through
 // ffmpeg (video.hpp) and encoded a group at a time into one file, a record a group, cached by the video's key.  A
 // picture or video a client uploads (POST /v1/media) is kept in the same folder and named by "lamina-media:<id>"
-// after that, so a chat app's conversation carries a reference every turn, not the bytes.  A picture's or video's
+// after that, so a chat app's conversation carries a reference every turn, not the bytes; its rows are found by the
+// id (its bytes' hash) without the upload being read, and an earlier turn's upload this server no longer has leaves
+// its reference in its place, as text.  A picture's or video's
 // http(s) URL is remembered with its bytes' hash and its server's validators: named again while its rows are cached,
 // it is reused without a request while its server's Cache-Control max-age or Expires says it is fresh, then asked for
 // with the validators, and an unchanged one (304) is not downloaded again.  A build without the
@@ -49,8 +51,9 @@ inline constexpr uint64_t kVideoMaxDefault = (uint64_t) 1 << 30;
 /// the picture and video URLs remembered (their bytes' hashes and validators) at most
 inline constexpr size_t kUrlFilesMax = 256;
 
-/// an earlier turn's picture or video by URL whose rows this server no longer holds (a restart, an eviction): it is
-/// not fetched again (the model answered it; the history holds that), and leaves the prompt with its URL in its place
+/// an earlier turn's picture or video by URL whose rows this server no longer holds (a restart, an eviction), or by an
+/// upload's reference that it no longer has: it is not fetched again (the model answered it; the history holds that),
+/// and leaves the prompt with its URL or reference in its place; what() says why, for the log
 struct MediaNotHeld : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
 };
@@ -125,6 +128,10 @@ public:
     /// `earlier` turn's is never asked for: its cached rows, else MediaNotHeld.  std::invalid_argument when it cannot
     /// be read.
     Medium fetch_picture(const std::string& url, bool earlier = false);
+    /// An earlier turn's upload (its lamina-media: reference) as a request's Medium: its cached rows (held as
+    /// fetch_picture's), else the reference, for encode() to read the upload; MediaNotHeld where this server has
+    /// neither (a restart, an eviction): the model answered it, the history holds that
+    Medium earlier_upload(const std::string& ref);
     /// the formats the encoder's decoder reads pass through; any other is converted, a JPEG stored turned (its EXIF
     /// Orientation) is turned upright (std::invalid_argument when it cannot be read, or has over kImagePixelsMax)
     static std::string normalize(const std::string& data);
@@ -134,7 +141,9 @@ public:
     /// their size and its groups settled as its model's processor settles them, or its rows found in the cache. Its
     /// part from `start` to `end` seconds alone where either is 0 or more (vision::VideoRange).
     /// std::invalid_argument when it cannot be read.
-    /// An http(s) URL in an `earlier` turn is never asked for: its cached rows, else MediaNotHeld.
+    /// An http(s) URL in an `earlier` turn is never asked for: its cached rows, else MediaNotHeld; an upload's rows
+    /// are found by its id before its file is, and one in an `earlier` turn that this server no longer has is
+    /// MediaNotHeld too.
     std::shared_ptr<VideoJob> plan_video(const std::string& source, bool is_bytes, double start = -1, double end = -1,
                                          bool earlier = false);
     /// its frames decoded and resized (bicubic, a thread each of half the CPU's), outside the turn; nothing for a
@@ -168,6 +177,9 @@ private:
     void start();
     /// (mu_ taken) `job` as the cache's entry for `key`, where it has one
     bool cached_video(VideoJob& job, const std::string& key);
+    /// (mu_ taken) the cached rows of the picture `key` (the hash of the bytes it came as, or of those the encoder
+    /// read) in `m`, held until the request is done with them and made the most recently used; false for none
+    bool held_picture(const std::string& key, Medium& m);
     /// a video's groups through the encoder into its file (mu_ held by the caller's lock)
     EncodedMedium encode_video(VideoJob& job, const std::vector<std::string>& keep);
     /// the encoder for a picture (mu_ held): the resident one, or a borrowing one's lease, made now

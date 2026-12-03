@@ -642,9 +642,12 @@ let attachments = [];
 let busy = null;                      // {controller, msg}
 
 function saveChat() {
-  // a picture's or video's link is kept (it is sent and shown as before); a file's bytes are not
+  // a picture's or video's link is kept (it is sent and shown as before), and an upload's reference (sent as before:
+  // the server reads its rows or the upload, or, where it has neither, puts the reference as text in its place); a
+  // file's bytes are not
   store.set("chat", messages.map((m) => ({...m, images: (m.images || []).map((i) => ({name: i.name, kind: i.kind,
-                                                                                          ...(i.link ? {link: i.link} : {})})),
+                                                                                          ...(i.link ? {link: i.link} : {}),
+                                                                                          ...(i.upload ? {upload: i.upload} : {})})),
                                            files: (m.files || []).map((f) => ({name: f.name}))})));
 }
 function timeStr(t) { return new Date(t).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}); }
@@ -808,7 +811,7 @@ function apiMessages() {
   for (const m of messages) {
     if (m.role === "user") {
       // a link as it is (the server fetches it in the turn it is new, never again), an upload by its reference (a
-      // chat restored from storage keeps no files)
+      // chat restored from storage keeps it, not the file)
       const imgs = (m.images || []).filter((i) => i.link || i.upload);
       const text = userText(m);
       out.push({role: "user", content: imgs.length ? [{type: "text", text},
@@ -863,7 +866,7 @@ async function failure(r) {
 async function uploadMedia(signal) {
   for (const m of messages) {
     for (const im of m.role === "user" ? m.images || [] : []) {
-      if (!im.file) continue;   // (a link is not uploaded)
+      if (!im.file) continue;   // (a link is not uploaded; nor is a restored chat's upload, its file not kept)
       if (im.upload) {
         const r = await fetch(`v1/media/${im.upload.id}`, {headers: headers(), signal});
         if (r.ok) continue;

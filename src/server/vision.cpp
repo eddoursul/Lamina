@@ -805,25 +805,39 @@ void Vision::refresh_url(const std::string& url, const HttpReply& reply) {
         }
 }
 
+bool Vision::held_picture(const std::string& key, Medium& m) {
+    const std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = cache_.begin(); it != cache_.end(); ++it)
+        if (it->key == key || it->sent == key) {
+            Picture hit = std::move(*it);   // most recently used last
+            cache_.erase(it);
+            cache_.push_back(std::move(hit));
+            m.cached = cache_.back().enc;
+            const std::string file = m.cached->first;
+            hold({file});
+            m.pin = std::shared_ptr<void>(static_cast<void*>(this), [this, file](void*) { release({file}); });
+            return true;
+        }
+    return false;
+}
+
+Medium Vision::earlier_upload(const std::string& ref) {
+    Medium m;
+    m.source = ref;
+    const auto id = after_prefix(ref, kMediaScheme);
+    if (!id || held_picture(std::string(*id), m) || media_bytes(std::string(*id))) return m;
+    throw MediaNotHeld("this server no longer has its upload (it was restarted, or later uploads took its room)");
+}
+
 Medium Vision::fetch_picture(const std::string& url, bool earlier) {
     // downloaded before and its rows still cached: those rows held for the request, the server asked whether it
     // changed (a chat app names the URL every turn)
     Medium m;
     auto [known, validators, fresh] = url_file(url);
-    if (!known.empty()) {
-        const std::lock_guard<std::mutex> lk(mu_);
-        for (const Picture& p : cache_)
-            if (p.key == known || p.sent == known) {
-                m.cached = p.enc;
-                const std::string file = p.enc.first;
-                hold({file});
-                m.pin = std::shared_ptr<void>(static_cast<void*>(this), [this, file](void*) { release({file}); });
-                break;
-            }
-    }
+    if (!known.empty()) held_picture(known, m);
     // an earlier turn's, taken as unchanged; or its server said it may be used so long without asking
     if (m.cached && (earlier || fresh)) return m;
-    if (earlier) throw MediaNotHeld("an earlier turn's picture this server no longer holds");
+    if (earlier) throw MediaNotHeld("this server no longer holds it, and an earlier turn's URLs are not fetched again");
     if (!m.cached) validators.clear();
     HttpHeaders headers = {{"User-Agent", kUserAgent}};
     headers.insert(headers.end(), validators.begin(), validators.end());
@@ -926,7 +940,8 @@ std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, bool is_
             job->file->key = known;
             if (cached_video(*job, key_of(known))) return job;
         }
-        if (earlier) throw MediaNotHeld("an earlier turn's video this server no longer holds");
+        if (earlier)
+            throw MediaNotHeld("this server no longer holds it, and an earlier turn's URLs are not fetched again");
         if (!rows) validators.clear();
         VideoDownload d = download_video(source, validators, video_max_, dir, download_dir_);
         if (d.reply.status == 304 && !validators.empty()) {
@@ -940,9 +955,20 @@ std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, bool is_
         job->file = d.file;
         remember_url(source, d.file->key, d.reply);
     } else {
+        // an upload's key is its id, its bytes' hash: the same as those bytes sent in a data: URL.  Its rows are found
+        // by it before its file is looked for, and an earlier turn's this server no longer has is left out
+        std::optional<std::string_view> id;
+        if (!is_bytes) id = after_prefix(source, kMediaScheme);
+        if (id) {
+            job->file = std::make_shared<VideoFile>();   // (no file: the rows are the cache's)
+            job->file->key = std::string(*id);
+            if (cached_video(*job, key_of(job->file->key))) return job;
+            if (earlier && !media_bytes(job->file->key))
+                throw MediaNotHeld("this server no longer has its upload (it was restarted, or later uploads took its "
+                                   "room)");
+        }
         job->file = open_video(is_bytes ? source : resolve_media(source), is_bytes, dir);
-        // an upload's key is its id, its bytes' hash: the same as those bytes sent in a data: URL
-        if (const auto id = after_prefix(source, kMediaScheme); id && !is_bytes) job->file->key = std::string(*id);
+        if (id) job->file->key = std::string(*id);
     }
     job->key = key_of(job->file->key);
     if (cached_video(*job, job->key)) return job;

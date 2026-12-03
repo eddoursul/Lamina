@@ -118,7 +118,9 @@ bool Service::load_idle() {
 
 void Service::hold_earlier_pictures(json& messages, std::map<std::string, Medium>& fetched) {
     // an earlier turn's picture by URL is never fetched again (the model answered it; the history holds that): its
-    // rows where this server holds them, held for the request, else its URL as text in its place
+    // rows where this server holds them, held for the request, else its URL as text in its place; an upload's
+    // reference the same, where this server has neither its rows nor the upload (a chat app's saved chat names it
+    // after a restart)
     if (vision == nullptr) return;
     const size_t last = last_turn_start(messages);
     for (size_t i = 0; i < last; ++i) {
@@ -126,13 +128,13 @@ void Service::hold_earlier_pictures(json& messages, std::map<std::string, Medium
         for (auto& item : messages[i]["content"]) {
             if (!item.is_object() || jstr(item, "type") != "image") continue;
             const std::string src = jstr(item, "source");
-            if (!is_url(src)) continue;
+            const bool upload = starts_with(src, kMediaScheme);
+            if (!is_url(src) && !upload) continue;
             try {
-                fetched["earlier " + src] = vision->fetch_picture(src, true);
-            } catch (const MediaNotHeld&) {
-                log_line("a picture of an earlier turn was left out of the prompt: this server no longer holds it, "
-                         "and an earlier turn's media are not fetched again");
-                item = {{"type", "text"}, {"text", src}};   // (its URL: what it was and where it came from)
+                fetched["earlier " + src] = upload ? vision->earlier_upload(src) : vision->fetch_picture(src, true);
+            } catch (const MediaNotHeld& e) {
+                log_line(std::string("a picture of an earlier turn was left out of the prompt: ") + e.what());
+                item = {{"type", "text"}, {"text", src}};   // (its URL or reference: what it was)
             }
         }
     }
@@ -219,9 +221,8 @@ std::vector<std::shared_ptr<VideoJob>> Service::plan_videos(json& messages, Canc
                     out.push_back(vision->plan_video(src, false, range[0], range[1], i < last));
                     continue;
                 } catch (const MediaNotHeld& e) {
-                    log_line("a video of an earlier turn was left out of the prompt: this server no longer holds it, "
-                             "and an earlier turn's media are not fetched again");
-                    item = {{"type", "text"}, {"text", src}};   // (its URL: what it was and where it came from)
+                    log_line(std::string("a video of an earlier turn was left out of the prompt: ") + e.what());
+                    item = {{"type", "text"}, {"text", src}};   // (its URL or reference: what it was)
                     continue;
                 } catch (const std::invalid_argument& e) {
                     why = e.what();

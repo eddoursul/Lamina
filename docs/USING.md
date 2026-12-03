@@ -203,7 +203,9 @@ A client can send a picture or video once: `POST /v1/media` with its bytes as th
 so every turn carries the reference, not the bytes (the web app does this). The server keeps uploads in the image
 encoder's folder while it runs, up to 4 GiB, the least recently used leaving first; `GET /v1/media/<id>` answers 404
 (`"code": "media_not_found"`) for one it no longer has, which is then uploaded again. A request naming such an upload
-gets a 400 that says so. On Windows a file path can be a network share's (`\\host\share\x.png` or `file://host/share/x.png`),
+in its last turn gets a 400 that says so; in an earlier turn (the web app's saved chats keep their references, not the
+files) the server uses the picture's encoded rows while it holds them, and where it holds neither those nor the upload,
+the reference takes its place as text, as an earlier turn's URL does ([Videos](#videos)). On Windows a file path can be a network share's (`\\host\share\x.png` or `file://host/share/x.png`),
 read with the account the server runs under; elsewhere, mount the share and name the file by its path there.
 
 By default the encoder runs on the engine's main GPU in VRAM it borrows from the engine for each new picture, so the
