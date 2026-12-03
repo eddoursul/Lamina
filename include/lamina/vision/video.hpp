@@ -19,6 +19,12 @@
 // video, at least two frames. Its frames are planned as a whole video of that many frames is, at their own indices
 // (Qwen's np.linspace from its first to its last frame, as qwen-vl-utils' readers index a part; Hy4's segments over
 // it, from its first), so its times are the video's.
+//
+// An animation (a GIF, an APNG, an animated WebP) shows each frame for its own time, often holding one for seconds,
+// where a video's frames are evenly spaced: planned by their positions at its average rate, a held frame would get one
+// sample and the times after it would be wrong.  So an animation is planned as a stream at kAnimationRate frames a
+// second over its whole length (animation_stream), and each frame the plan takes is the animation's frame on screen at
+// that time (animation_frames).
 #pragma once
 
 #include "lamina/vision/projector.hpp"
@@ -59,6 +65,18 @@ struct VideoPlan {
 /// range of fewer than two frames.
 bool plan_video(const ProjectorParams& p, const VideoStream& s, int max_tokens, VideoPlan& plan, std::string& err,
                 const VideoRange& range = {});
+
+/// An animation's stream's rate: a GIF's delays are hundredths of a second.
+inline constexpr double kAnimationRate = 100;
+
+/// The stream an animation is planned as: kAnimationRate frames a second over `duration` seconds (at least one frame),
+/// width x height.
+VideoStream animation_stream(double duration, int width, int height);
+
+/// `plan` (of animation_stream's stream) made the animation's, whose frames start at `starts` (seconds, ascending
+/// from 0): each frame the one on screen at the middle of the stream's frame (an index can repeat: a held frame's),
+/// read from the animation's start (`first` 0).
+void animation_frames(const std::vector<double>& starts, VideoPlan& plan);
 
 /// A group's time as the processors write it before the group: "<1.5 seconds>" (Python's f"<{t:.1f} seconds>")
 std::string video_time_text(double seconds);

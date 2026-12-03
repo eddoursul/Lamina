@@ -12,6 +12,9 @@
 
 #include "lamina/program/gpu_cards.hpp"
 #include "lamina/vision/image.hpp"
+#if LAMINA_VISION
+#include "lamina/vision/webp.hpp"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -322,7 +325,42 @@ std::shared_ptr<VideoFile> open_video(const std::string& source, bool is_bytes, 
     return f;
 }
 
+#if LAMINA_VISION
+namespace {
+/// a WebP file's bytes whole (std::invalid_argument when it cannot be read); "" when it is no WebP file
+std::string webp_bytes(const std::string& path) {
+    std::ifstream f(u8_path(path), std::ios::binary);
+    char head[12] = {};
+    if (!f.read(head, sizeof head) || !vision::is_webp((const uint8_t*) head, sizeof head)) return "";
+    f.seekg(0);
+    std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (!f.good() && !f.eof()) throw std::invalid_argument("the video file " + path + " could not be read");
+    return bytes;
+}
+}   // namespace
+#endif
+
 VideoInfo probe_video(const FfmpegTools& t, const std::string& path) {
+#if LAMINA_VISION
+    if (const std::string bytes = webp_bytes(path); !bytes.empty()) {
+        vision::WebpFrames webp;
+        std::string err;
+        if (!webp.open((const uint8_t*) bytes.data(), bytes.size(), err))
+            throw std::invalid_argument("the video could not be read: " + err);
+        VideoInfo v;
+        v.webp = true;
+        v.stored_w = v.shown_w = webp.width();
+        v.stored_h = v.shown_h = webp.height();
+        v.frames = webp.frames();
+        for (const int ms : webp.durations()) {
+            v.starts.push_back(v.duration);
+            v.duration += ms / 1000.0;
+        }
+        v.fps = v.duration > 0 ? (double) v.frames / v.duration : 1;
+        if (v.frames < 2) v.starts.clear();   // (a still picture: one frame, as a video's)
+        return v;
+    }
+#endif
     if (const std::string no = version_refusal(t.ffprobe, "ffprobe"); !no.empty())
         throw std::invalid_argument("the video could not be read: " + no);
     const auto probe = [&](const std::vector<std::string>& more) {
@@ -336,7 +374,7 @@ VideoInfo probe_video(const FfmpegTools& t, const std::string& path) {
     };
     const json j = probe({"-show_entries",
                           "stream=width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,nb_frames,duration,"
-                          "start_time,pix_fmt:stream_side_data=rotation:format=duration"});
+                          "start_time,pix_fmt:stream_side_data=rotation:format=duration,format_name"});
     const json& streams = jget(j, "streams");
     if (!streams.is_array() || streams.empty() || !streams[0].is_object())
         throw std::invalid_argument("the file has no video stream ffprobe reads");
@@ -369,6 +407,30 @@ VideoInfo probe_video(const FfmpegTools& t, const std::string& path) {
         if (std::sscanf(sar.c_str(), "%d:%d", &num, &den) == 2 && num > 0 && den > 0) {
             const double r = (double) num / den;
             if (r >= 0.1 && r <= 10.0) v.shown_w = std::max(1, (int) std::lround(v.stored_w * r));
+        }
+    }
+    // an animation's frames' times: each packet's (a frame each), from the first one's
+    if (const std::string format = jstr(jget(j, "format"), "format_name");
+        (format == "gif" || format == "apng") && v.frames > 1) {
+        const json packets = probe({"-show_entries", "packet=pts_time,duration_time"});
+        const json& ps = jget(packets, "packets");
+        double at = 0, t0 = 0;
+        for (size_t i = 0; ps.is_array() && i < ps.size(); ++i) {
+            const json& pts = jget(ps[i], "pts_time");
+            const double d = std::max(0.0, number(jget(ps[i], "duration_time")));
+            if (pts.is_string() && pts.get<std::string>() != "N/A") {   // (else the durations' sum)
+                if (i == 0) t0 = number(pts);
+                at = std::max(at, number(pts) - t0);
+            }
+            v.starts.push_back(at);
+            at += d;
+        }
+        v.duration = at;
+        if (v.starts.size() < 2 || !(v.duration > 0)) {
+            v.starts.clear();
+            v.duration = 0;
+        } else {
+            v.frames = (int64_t) v.starts.size();
         }
     }
     int rotation = 0;
@@ -473,6 +535,23 @@ size_t read_video_frames(const FfmpegTools& t, const std::string& path, const Vi
                          const std::vector<int64_t>& frames,
                          const std::function<void(size_t, std::vector<uint8_t>&&)>& on_frame, Cancel* cancel) {
     if (frames.empty()) return 0;
+#if LAMINA_VISION
+    if (info.webp) {   // libwebp's, each frame drawn in turn up to the plan's last
+        const std::string bytes = webp_bytes(path);
+        vision::WebpFrames webp;
+        std::string err;
+        if (bytes.empty() || !webp.open((const uint8_t*) bytes.data(), bytes.size(), err))
+            throw std::invalid_argument("the video could not be read: " + (err.empty() ? path : err));
+        size_t k = 0;
+        vision::Rgb rgb;
+        for (int64_t i = 0; k < frames.size() && webp.next(rgb, err); ++i) {
+            if (cancel != nullptr && cancel->is_set()) throw ClientGone();
+            if (i == frames[k] - first) on_frame(k++, std::move(rgb.px));
+        }
+        if (k == 0) throw std::invalid_argument("the video could not be read: " + err);
+        return k;
+    }
+#endif
     if (const std::string no = version_refusal(t.ffmpeg, "ffmpeg"); !no.empty())
         throw std::invalid_argument("the video could not be read: " + no);
     // the planned frames alone leave the filter graph (its select filter, n counting the decoded frames from `first`),

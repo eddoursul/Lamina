@@ -160,6 +160,24 @@ bool plan_video(const ProjectorParams& p, const VideoStream& s, int max_tokens, 
                                             : plan_hy4(p, s, first, last, plan, err);
 }
 
+VideoStream animation_stream(double duration, int width, int height) {
+    VideoStream s;
+    s.frames = std::max<int64_t>(1, std::llround(std::max(0.0, duration) * kAnimationRate));
+    s.fps = kAnimationRate;
+    s.width = width;
+    s.height = height;
+    return s;
+}
+
+void animation_frames(const std::vector<double>& starts, VideoPlan& plan) {
+    for (int64_t& f : plan.frames) {
+        const double t = ((double) f + 0.5) / kAnimationRate;
+        const auto at = std::upper_bound(starts.begin(), starts.end(), t);
+        f = at == starts.begin() ? 0 : (int64_t) (at - starts.begin()) - 1;
+    }
+    plan.first = 0;
+}
+
 std::string video_time_text(double seconds) {
     char buf[64];
     std::snprintf(buf, sizeof buf, "<%.1f seconds>", seconds);

@@ -100,10 +100,18 @@ struct VideoInfo {
     int stored_w = 0, stored_h = 0;   ///< a decoded frame's size, rotated
     int shown_w = 0, shown_h = 0;     ///< its displayed size (the pixel aspect ratio applied)
     bool alpha = false;               ///< its pixel format has alpha (read as RGBA, put on white)
+    /// An animation's (a GIF's, an APNG's, an animated WebP's, of more than one frame) frames' starts in seconds,
+    /// ascending from 0, and its whole length: it is planned by time (vision::animation_stream), not by its frames'
+    /// positions at their average rate as a video is.  Empty for a video.
+    std::vector<double> starts;
+    double duration = 0;
+    bool webp = false;   ///< a WebP file: libwebp reads it (vision::WebpFrames), not ffmpeg
 };
 /// whether ffmpeg's pixel format `pix_fmt` ("rgba", "bgra", "pal8", "yuva420p", "gbrap", "ya8", ...) has alpha
 bool pixel_format_alpha(const std::string& pix_fmt);
-/// std::invalid_argument when ffprobe cannot read it as a video, or is older than 5.1
+/// std::invalid_argument when ffprobe cannot read it as a video, or is older than 5.1.  A WebP file is libwebp's: its
+/// canvas and its frames' times as browsers show them (WebpFrames); a GIF's or APNG's frames' times are ffprobe's
+/// packets' (ffmpeg's GIF reader shows a delay under 0.02 s as 0.1 s, as browsers do).
 VideoInfo probe_video(const FfmpegTools& t, const std::string& path);
 
 /// The frames `frames` (ascending, distinct indices, none before `first`) decoded, each to `on_frame(k, rgb)` in

@@ -260,7 +260,11 @@ Modified`) is not downloaded again (`no-cache` and `no-store` ask every time); a
 nor freshness sends it every time.
 
 A video is sampled and sized as its model's own processor does it: 2 frames a second, each group of frames after its
-time in the prompt (`<12.5 seconds>`), so the model can tell when something happens.
+time in the prompt (`<12.5 seconds>`), so the model can tell when something happens. An animated GIF, PNG or WebP sent
+as a video is sampled by time too: each of its frames shows for its own time (one often held for seconds), so the
+frames it takes are the ones on screen at those times and its times are the animation's, where its frames' positions
+at their average rate would give a held frame one sample and the later times wrong. A WebP animation is read by
+libwebp (ffmpeg reads none), each frame as browsers show it; a picture part with an animation gets its first frame.
 
 - **Qwen:** up to 768 frames, a pair of frames a group, a frame at most 768 tokens. The whole video is held to about
   12,300 tokens, plus ~10 a group for its time and tags.

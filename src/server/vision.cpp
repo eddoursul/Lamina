@@ -1214,11 +1214,16 @@ std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, bool is_
     job->key = key_of(job->file->key);
     if (cached_video(*job, job->key)) return job;
     job->info = probe_video(ff_, job->file->path);
-    const vision::VideoStream s{job->info.frames, job->info.fps, job->info.shown_w, job->info.shown_h};
+    // an animation by time (its frames' own times), a video by its frames' positions at its average rate
+    const bool animation = !job->info.starts.empty();
+    const vision::VideoStream s =
+        animation ? vision::animation_stream(job->info.duration, job->info.shown_w, job->info.shown_h)
+                  : vision::VideoStream{job->info.frames, job->info.fps, job->info.shown_w, job->info.shown_h};
     vision::VideoPlan plan;
     std::string err;
     if (!vision::plan_video(proj, s, max_tokens, plan, err, range))
         throw std::invalid_argument("the video could not be read (" + err + ")");
+    if (animation) vision::animation_frames(job->info.starts, plan);
     job->first = plan.first;
     job->frames = plan.frames;
     job->width = plan.width;

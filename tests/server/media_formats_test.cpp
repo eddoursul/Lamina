@@ -1,14 +1,17 @@
 // The pictures and videos the server reads as their model's processors read them: a picture's transparent parts on
 // white (lamina/vision/image.hpp's decode_memory and on_white, as transformers, vLLM and qwen-vl-utils composite them),
 // WebP pictures through libwebp (webp.hpp: a still one, an animation's first frame, its frames one by one as browsers
-// show them), and which of ffmpeg's pixel formats have alpha (video.hpp, pixel_format_alpha).  The pictures are
+// show them), an animation as a video planned by its frames' times (lamina/vision/video.hpp, animation_stream and
+// animation_frames), and which of ffmpeg's pixel formats have alpha (video.hpp, pixel_format_alpha).  The pictures are
 // Pillow's, made for this test.  No program is run.  (CPU only.)
 #include "check.hpp"
 #include "video.hpp"
 
 #include "lamina/vision/image.hpp"
+#include "lamina/vision/video.hpp"
 #include "lamina/vision/webp.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -138,6 +141,32 @@ int main() {
         lamina::vision::WebpFrames still;
         CHECK(still.open(k_still_webp, sizeof k_still_webp, err) && still.durations() == std::vector<int>({0}));
         CHECK(!still.open(k_alpha_png, sizeof k_alpha_png, err));
+    }
+    {   // an animation as Qwen's processor takes it: red held 4 s, then 20 frames of 0.1 s.  By time, 12 frames at 2 a
+        // second, 8 of them the held one, the pairs' times the animation's; by its frames' positions at their average
+        // rate it would get 11 (4 at least), the held frame one of them, the second at 0.56 s where it shows at 4.1 s
+        std::vector<double> starts = {0};
+        for (int k = 0; k < 20; ++k) starts.push_back(4.0 + 0.1 * k);
+        const lamina::vision::VideoStream st = lamina::vision::animation_stream(6.0, 320, 240);
+        CHECK(st.frames == 600 && st.fps == 100 && st.width == 320 && st.height == 240);
+        lamina::vision::ProjectorParams proj;
+        proj.kind = lamina::vision::ProjectorKind::qwen3vl;
+        proj.patch_size = 16;
+        lamina::vision::VideoPlan plan;
+        std::string err;
+        CHECK(lamina::vision::plan_video(proj, st, 0, plan, err));
+        lamina::vision::animation_frames(starts, plan);
+        CHECK(plan.first == 0 && plan.frames == std::vector<int64_t>({0, 0, 0, 0, 0, 0, 0, 0, 4, 10, 15, 20}));
+        const std::vector<double> times = {0.27, 1.36, 2.45, 3.54, 4.63, 5.72};
+        bool same = plan.times.size() == times.size();
+        for (size_t i = 0; same && i < times.size(); ++i) same = std::abs(plan.times[i] - times[i]) < 1e-9;
+        CHECK(same);
+        // a part of it (from 4 s): its own frames from the animation's start
+        lamina::vision::VideoPlan part;
+        CHECK(lamina::vision::plan_video(proj, st, 0, part, err, {4.0, -1}));
+        lamina::vision::animation_frames(starts, part);
+        CHECK(part.first == 0 && part.frames.size() == 4 && part.frames.front() == 1 && part.frames.back() == 20);
+        CHECK(lamina::vision::animation_stream(0, 8, 8).frames == 1);
     }
     // ffmpeg's pixel formats with alpha: GIF's frames (bgra), APNG's (rgba), palettes, planes with alpha
     for (const char* f : {"rgba", "bgra", "argb", "abgr", "pal8", "yuva420p", "yuva444p10le", "gbrap", "gbrap16le",
