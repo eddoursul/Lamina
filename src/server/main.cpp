@@ -881,7 +881,7 @@ ServerOptions server_options(json& cfg, const CommandLine& cl) {
         log_err(std::string(e.what()) + ": set a key, or leave it out");
         throw Exit{2};
     }
-    so.loopback = so.host == "127.0.0.1" || so.host == "localhost" || so.host == "::1";
+    so.loopback = loopback_host(so.host);
     if (!so.loopback && !truthy(so.api_key)) {
         log_err("a non-loopback bind requires an inference API key");
         throw Exit{2};
@@ -1230,9 +1230,6 @@ int serve(Service& svc, const json& cfg, const ServerOptions& so, const CommandL
             say("       from other devices: http://" + ip + ":" + std::to_string(bound) + "/   (API: http://" + ip +
                 ":" + std::to_string(bound) + "/v1)");
         if (ips.empty()) say("       from other devices: http://<this PC's IP address>:" + std::to_string(bound) + "/");
-        if (!truthy(svc.opt.api_key))
-            say("       WARNING: no API key - anyone on your network can use this model. Add \"api_key\": \"...\" to the config "
-                "(clients send it as their API key; the web page asks for it)");
 #ifdef _WIN32
         say("       nothing arrives? Windows Firewall blocks it until allowed: accept its prompt for lamina, or run in an "
             "admin PowerShell:\n         New-NetFirewallRule -DisplayName \"Lamina " +

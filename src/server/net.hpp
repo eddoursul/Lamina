@@ -20,6 +20,9 @@ std::vector<std::string> lan_addresses();
 /// "" when it is malformed
 std::string host_name(std::string_view value);
 bool is_ip(const std::string& name);
+/// whether a host to listen on is this computer's own: "localhost", 127.0.0.0/8 or ::1 (in brackets too, or an IPv4
+/// one mapped into IPv6); anything else (0.0.0.0, ::, a network's address, a name) reaches beyond it
+bool loopback_host(const std::string& host);
 /// `name` is one of `names`, or below an entry that starts with a dot (".example.com")
 bool name_in(const std::string& name, const std::set<std::string>& names);
 /// the config's allowed_hosts (a name or a list) plus $LAMINA_ALLOWED_HOSTS; std::invalid_argument for a wrong entry

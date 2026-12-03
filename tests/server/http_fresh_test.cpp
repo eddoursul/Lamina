@@ -1,9 +1,11 @@
 // HTTP dates and a stored reply's freshness (src/server/http_client.hpp: http_date, http_fresh_seconds): the three
 // date forms, RFC 9111's max-age, Expires less Date, Age, no-cache and no-store, invalid and missing values; which
 // addresses are public (ip_is_public), and a request for public addresses alone refused for a local host before it
-// connects (CPU; no request leaves this computer).
+// connects (CPU; no request leaves this computer); which hosts to listen on are this computer's alone (net.hpp,
+// loopback_host).
 #include "check.hpp"
 #include "http_client.hpp"
+#include "net.hpp"
 
 #include <cstdio>
 
@@ -101,6 +103,13 @@ int main() {
         bad = true;
     }
     CHECK(bad);
+
+    for (const char* own : {"127.0.0.1", "127.0.0.2", "127.255.255.254", "localhost", "LocalHost", "::1", "[::1]",
+                            "0:0:0:0:0:0:0:1", "::ffff:127.0.0.1"})
+        CHECK(lamina::loopback_host(own));
+    for (const char* beyond : {"0.0.0.0", "::", "[::]", "192.168.1.20", "10.0.0.1", "128.0.0.1", "::2", "fe80::1",
+                               "::ffff:10.0.0.1", "my-pc", "my-pc.local", "localhost.example.com", ""})
+        CHECK(!lamina::loopback_host(beyond));
     if (fails) return 1;
     std::printf("http_fresh_test: ok\n");
     return 0;

@@ -129,6 +129,18 @@ bool is_ip(const std::string& name) {
     return inet_pton(AF_INET, name.c_str(), &a4) == 1 || inet_pton(AF_INET6, name.c_str(), &a6) == 1;
 }
 
+bool loopback_host(const std::string& host) {
+    std::string h = lower(host);
+    if (h.size() >= 2 && h.front() == '[' && h.back() == ']') h = h.substr(1, h.size() - 2);
+    if (h == "localhost") return true;
+    unsigned char b[16];
+    if (inet_pton(AF_INET, h.c_str(), b) == 1) return b[0] == 127;
+    if (inet_pton(AF_INET6, h.c_str(), b) != 1) return false;
+    static const unsigned char one[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    static const unsigned char mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    return std::memcmp(b, one, 16) == 0 || (std::memcmp(b, mapped, 12) == 0 && b[12] == 127);
+}
+
 bool name_in(const std::string& name, const std::set<std::string>& names) {
     if (names.count(name)) return true;
     for (const auto& n : names)
@@ -174,7 +186,7 @@ std::set<std::string> host_names_for(const std::string& bind_host, const std::ve
     std::set<std::string> names(kLoopbackNames.begin(), kLoopbackNames.end());
     const std::string bind = host_name(bind_host);
     if (!bind.empty() && bind != "0.0.0.0" && bind != "::") names.insert(bind);
-    if (std::find(kLoopbackNames.begin(), kLoopbackNames.end(), bind) == kLoopbackNames.end()) {
+    if (!loopback_host(bind)) {
         const std::string pc = lower(gethost());
         if (!pc.empty()) {
             names.insert(pc);

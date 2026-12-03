@@ -101,7 +101,7 @@ writes.
 
 | Option | Key | Default | What it does |
 | --- | --- | --- | --- |
-| `--host HOST` | `host` | `127.0.0.1`: this PC only | `0.0.0.0` opens the server to the network: set an API key ([USING.md](USING.md#from-other-devices)). |
+| `--host HOST` | `host` | `127.0.0.1`: this PC only | `0.0.0.0` (any address but `localhost`, `127.x.x.x` or `::1`) opens the server to the network, and requires an API key: the start stops without one ([USING.md](USING.md#from-other-devices)). |
 | `--port N` | `port` | 8095; with `-m` the preset's, 8081-8087 | The port (0: one the system picks). |
 | `--api-key KEY` | `api_key` | `$LAMINA_API_KEY` | The key the API asks for (`Authorization: Bearer KEY` or `x-api-key`); several comma-separated. |
 | `--cors-origins O1,O2` | `cors_origins` | none | Web pages' origins allowed to call `/v1/*` (`*`: any). |

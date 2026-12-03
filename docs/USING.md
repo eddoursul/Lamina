@@ -259,7 +259,8 @@ The web app attaches videos of up to 250 MB and uploads each once ([Pictures](#p
 ## Local files and private addresses
 
 A request can name a picture or video by a file of the server's computer: its path or a `file://` URL. Listening on
-this computer alone (`127.0.0.1`, the default), the server reads any file its account can read. Listening beyond it
+this computer alone (`127.0.0.1`, the default, or `localhost`, `127.x.x.x`, `::1`), the server reads any file its
+account can read. Listening beyond it
 (`--host 0.0.0.0` or a network address), it reads none, so that a client on the network cannot have it read the
 computer's files, and says so as it starts; clients send the bytes then (a `data:` URL or an upload, `POST
 /v1/media`). `--media-path DIR` (the config's `media_path`) lets requests name the files in one folder and the folders
@@ -347,9 +348,10 @@ minutes. llama-swap passes the client's `Host` through: without an API key, add 
 
 ## From other devices
 
-The server listens on this PC only (`127.0.0.1`). `"host": "0.0.0.0"` in the config (or `--host`) opens it to the
-network, with an API key: `"api_key": "a-long-secret"` (or the `LAMINA_API_KEY` variable; several keys
-comma-separated or as a list), which clients then send as their API key. The server window prints this PC's addresses;
+The server listens on this PC only (`127.0.0.1`). `"host": "0.0.0.0"` in the config (or `--host`; any address but
+`localhost`, `127.x.x.x` or `::1`) opens it to the network, and then requires an API key, without which it does not
+start: `"api_key": "a-long-secret"` (or the `LAMINA_API_KEY` variable; several keys comma-separated or as a list),
+which clients then send as their API key. The server window prints this PC's addresses;
 on Windows the firewall blocks them until lamina is allowed on private networks. Through a tunnel or a proxy, set
 the key first, and add the address the page is reached at to `"trusted_origins"` for the web app's settings and MCP
 tools. A request without the right key is refused before its body is read. The server has no deadline for a request's

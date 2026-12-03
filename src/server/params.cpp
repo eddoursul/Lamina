@@ -142,7 +142,8 @@ const std::vector<Param> kParams = {
 
     {"", "", "", K::Str, "", "The network and access"},
     {"--host", "", "host", K::Str, "HOST",
-     "the address: 127.0.0.1 this PC only (the default), 0.0.0.0 other devices too (set an API key)"},
+     "the address: 127.0.0.1 this PC only (the default; localhost, 127.x.x.x and ::1 too), 0.0.0.0 other devices too "
+     "(an API key required: the start stops without one)"},
     {"--port", "", "port", K::Int, "N", "the port (default 8095, with -m the preset's; 0: one the system picks)"},
     {"--api-key", "", "api_key", K::Str, "KEY",
      "require this key on the API (Authorization: Bearer ... or x-api-key; also $LAMINA_API_KEY); several separated "
