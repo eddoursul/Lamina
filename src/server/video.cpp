@@ -5,6 +5,7 @@
 #include "engine.hpp"
 #include "http_client.hpp"
 #include "json.hpp"
+#include "log.hpp"
 #include "process.hpp"
 #include "sha256.hpp"
 #include "vision.hpp"
@@ -12,11 +13,15 @@
 #include "lamina/program/gpu_cards.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <mutex>
+#include <set>
+#include <sstream>
 #include <thread>
 
 namespace lamina {
@@ -84,14 +89,87 @@ std::string run_output(const std::vector<std::string>& args, const char* what) {
     return out;
 }
 
+/// "" when `exe` (`name`: ffmpeg or ffprobe) is 5.1 or newer by its -version report (or the report names no
+/// version: its own run tells), else why not.  Asked before the program's first run; a pass is kept by its path for
+/// the process's life, a refusal asked again at its next run (an update needs no restart).
+std::string version_refusal(const std::string& exe, const char* name) {
+    static std::mutex mu;
+    static std::set<std::string> passed;
+    const std::lock_guard<std::mutex> lk(mu);
+    if (passed.count(exe) != 0) return "";
+    const bool probe = std::string(name) == "ffprobe";
+    const std::string fix = std::string("install ffmpeg 5.1 or newer") + (probe ? " (ffprobe comes with it)" : "") +
+                            ", or name one in the config's vision \"" + name + "\" (--vision-" + name + ")";
+    SpawnOptions o;
+    o.args = {exe, "-version"};
+    o.in = SpawnOptions::null;
+    o.out = SpawnOptions::pipe;
+    o.err = SpawnOptions::pipe;
+    o.no_window = true;
+    std::unique_ptr<Process> p;
+    try {
+        p = std::make_unique<Process>(o);
+    } catch (const std::exception& e) {
+        return std::string(name) + " (" + exe + ") could not start (" + e.what() + "): " + fix;
+    }
+    std::string report, line;
+    int got = 0;
+    while ((got = p->read_line(line, 30)) == 1) report += line + "\n";
+    if (got == 0) {
+        p->kill();
+        return std::string(name) + " (" + exe + ") did not answer -version in 30 s: " + fix;
+    }
+    const std::optional<int> code = p->wait(30);
+    if (!code || *code != 0) {
+        const std::string tail = p->stderr_tail();
+        return std::string(name) + " (" + exe + ") -version failed" + (tail.empty() ? "" : " (" + tail + ")") + ": " +
+               fix;
+    }
+    const FfmpegVersion v = ffmpeg_version(report);
+    if (v.verdict == FfmpegVersion::older)
+        return std::string(name) + " " + v.word + " (" + exe + ") is older than 5.1, which videos need: " + fix;
+    passed.insert(exe);
+    std::fprintf(stderr, LAMINA_VISION_LOG "videos: %s %s (%s)\n", name,
+                 v.verdict == FfmpegVersion::recent ? v.word.c_str() : "of a version it does not name", exe.c_str());
+    return "";
+}
+
 }   // namespace
+
+FfmpegVersion ffmpeg_version(const std::string& report) {
+    FfmpegVersion v;
+    std::istringstream in(report);
+    std::string line;
+    int lib_major = -1, lib_minor = -1;
+    for (bool first = true; std::getline(in, line); first = false) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (first) {   // "ffmpeg version <word> Copyright ..."
+            if (const size_t at = line.find(" version "); at != std::string::npos) {
+                const size_t from = at + 9;
+                v.word = line.substr(from, line.find(' ', from) - from);
+            }
+        } else if (line.rfind("libavutil", 0) == 0 &&
+                   std::sscanf(line.c_str() + 9, " %d. %d", &lib_major, &lib_minor) != 2) {
+            lib_major = -1;
+        }
+    }
+    const char* w = v.word.c_str();
+    if (*w == 'n') ++w;   // (a tag's: "n7.1")
+    int major = 0, minor = 0;
+    if (std::isdigit((unsigned char) *w) && std::sscanf(w, "%d.%d", &major, &minor) == 2)
+        v.verdict = major > 5 || (major == 5 && minor >= 1) ? FfmpegVersion::recent : FfmpegVersion::older;
+    else if (lib_major >= 0)
+        v.verdict =
+            lib_major > 57 || (lib_major == 57 && lib_minor >= 28) ? FfmpegVersion::recent : FfmpegVersion::older;
+    return v;
+}
 
 FfmpegTools find_ffmpeg(const std::string& ffmpeg, const std::string& ffprobe) {
     FfmpegTools t;
     std::error_code ec;
     for (const auto& [key, path] : {std::pair<const char*, const std::string&>{"ffmpeg", ffmpeg}, {"ffprobe", ffprobe}})
         if (!path.empty() && !fs::is_regular_file(u8_path(path), ec)) {
-            t.why = std::string("the config's vision \"") + key + "\" is not a file: " + path;
+            t.why = std::string("the config's vision \"") + key + "\" (--vision-" + key + ") is not a file: " + path;
             return t;
         }
     t.ffmpeg = !ffmpeg.empty() ? ffmpeg : which("ffmpeg");
@@ -105,10 +183,10 @@ FfmpegTools find_ffmpeg(const std::string& ffmpeg, const std::string& ffprobe) {
         t.ffprobe = which("ffprobe");
     }
     if (t.ffmpeg.empty())
-        t.why = "videos are read through ffmpeg and ffprobe (5.1 or newer), and there is no ffmpeg on this computer's "
-                "PATH: install ffmpeg, or name it in the config's vision \"ffmpeg\" (--vision-ffmpeg)";
+        t.why = "ffmpeg and ffprobe (5.1 or newer) read videos, and there is no ffmpeg on this computer's PATH: "
+                "install ffmpeg, or name it in the config's vision \"ffmpeg\" (--vision-ffmpeg)";
     else if (t.ffprobe.empty())
-        t.why = std::string("videos are read through ffmpeg and ffprobe (5.1 or newer), and there is no ffprobe ") +
+        t.why = std::string("ffmpeg and ffprobe (5.1 or newer) read videos, and there is no ffprobe ") +
                 (ffmpeg.empty() ? "on this computer's PATH" : "beside the config's vision \"ffmpeg\" or on the PATH") +
                 ": install it, or name it in the config's vision \"ffprobe\" (--vision-ffprobe)";
     return t;
@@ -218,6 +296,8 @@ std::shared_ptr<VideoFile> open_video(const std::string& source, bool is_bytes, 
 }
 
 VideoInfo probe_video(const FfmpegTools& t, const std::string& path) {
+    if (const std::string no = version_refusal(t.ffprobe, "ffprobe"); !no.empty())
+        throw std::invalid_argument("the video could not be read: " + no);
     const auto probe = [&](const std::vector<std::string>& more) {
         std::vector<std::string> args = {t.ffprobe, "-v", "error", "-select_streams", "v:0"};
         args.insert(args.end(), more.begin(), more.end());
@@ -278,6 +358,8 @@ size_t read_video_frames(const FfmpegTools& t, const std::string& path, const Vi
                          const std::vector<int64_t>& frames,
                          const std::function<void(size_t, std::vector<uint8_t>&&)>& on_frame, Cancel* cancel) {
     if (frames.empty()) return 0;
+    if (const std::string no = version_refusal(t.ffmpeg, "ffmpeg"); !no.empty())
+        throw std::invalid_argument("the video could not be read: " + no);
     // the planned frames alone leave the filter graph (its select filter, n counting the decoded frames from `first`),
     // at the probed size, one each, as they come (no frame rate's duplicates); ffmpeg stops after the last
     // the sum in groups of 64 terms: ffmpeg 8's expression parser refuses a chain of 100 or more (a whole film's plan

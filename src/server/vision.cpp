@@ -12,6 +12,7 @@
 #if LAMINA_VISION
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/platform/memory.hpp"
+#include "lamina/platform/notice.hpp"
 #include "lamina/platform/spill.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "lamina/vision/encoder.hpp"
@@ -384,6 +385,10 @@ namespace {
 double seconds_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
+/// a projector whose encoder takes videos (Qwen's and Hy4-flash's; ffmpeg's programs read them)
+bool takes_video(const vision::ProjectorParams& proj) {
+    return proj.kind != vision::ProjectorKind::inkling2v && proj.patch_size > 0;
+}
 }   // namespace
 #else
 struct Vision::Loaded {};
@@ -487,6 +492,7 @@ void Vision::start() {
         } catch (const std::exception&) {}
     }
     const FfmpegTools ff = find_ffmpeg(jstr(cfg, "ffmpeg"), jstr(cfg, "ffprobe"));
+    if (!ff.ok() && takes_video(plan->proj)) platform::notice("videos are off: " + ff.why);
     const bool lend = p.gpu && truthy(jget(cfg, "lend"));
     auto loaded = std::make_unique<Loaded>();
     if (p.gpu) {
@@ -1044,8 +1050,7 @@ std::string Vision::video_refusal() {
 #if LAMINA_VISION
     const std::lock_guard<std::mutex> lk(mu_);
     if (plan_ == nullptr) return "the vision encoder is unloaded";
-    if (plan_->proj.kind == vision::ProjectorKind::inkling2v || plan_->proj.patch_size <= 0)
-        return "this model's projector takes no video";
+    if (!takes_video(plan_->proj)) return "this model's projector takes no video";
     return ff_.why;
 #else
     return vision_not_built();

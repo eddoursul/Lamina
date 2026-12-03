@@ -237,7 +237,9 @@ Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, Qwen3.8-27B and Hy4-flash read videos throu
 (`{"data": ...}` or `{"url": ...}`), a Responses API `input_video` part (its `video_url`) or a `video` block shaped as
 an Anthropic `image` block, each a data: URL, an http(s) URL (up to 1 GiB) or a file path (a network share's too, as
 a picture's). ffmpeg and ffprobe, 5.1 or newer, read the file (any format they read): on the PATH, or
-`--vision-ffmpeg` and `--vision-ffprobe` name them (ffprobe beside a named ffmpeg by default).
+`--vision-ffmpeg` and `--vision-ffprobe` name them (ffprobe beside a named ffmpeg by default). Without them the
+server says so as the model loads (`videos are off: ...`, with what to install or name) and takes pictures alone; each
+one's version is read before its first use, and one older than 5.1 is refused with the same advice.
 
 A video's http(s) URL is downloaded up to `--vision-video-max` (1 GiB by default), held in RAM until it is whole (then
 written for ffmpeg to read, as a `data:` video is); with `--vision-temp-dir` it is streamed into a file of that

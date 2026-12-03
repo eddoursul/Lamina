@@ -8,7 +8,7 @@
 // hands over only the frames a plan names (its select filter: the others are decoded and dropped, never converted), as
 // RGB bytes at the stored size, rotated as ffmpeg rotates by default.  The programs: the vision section's "ffmpeg" and
 // "ffprobe" (their paths; ffprobe beside a named ffmpeg where it names none), else those on the PATH; ffmpeg 5.1 or
-// newer (-fps_mode).
+// newer (its -fps_mode, ffprobe's stream_side_data), each one's -version read before its first run.
 #pragma once
 
 #include "http_client.hpp"
@@ -35,6 +35,16 @@ struct FfmpegTools {
 };
 /// `ffmpeg`, `ffprobe`: the vision section's ("": ffprobe beside a named ffmpeg, else the PATH's)
 FfmpegTools find_ffmpeg(const std::string& ffmpeg, const std::string& ffprobe);
+
+/// ffmpeg's or ffprobe's -version report read: its version's word ("7.1.1", "n7.1", "4.4.2-0ubuntu0.22.04.1",
+/// "N-118000-g1a2b3c4d5e", "2024-12-16-git-d2096679d5-full_build-www.gyan.dev") and whether it is 5.1 or newer: a
+/// release by its number, another build (git's) by its libavutil, 57.28 being 5.1's; unknown when it names neither
+struct FfmpegVersion {
+    enum Verdict { unknown, older, recent };
+    std::string word;
+    Verdict verdict = unknown;
+};
+FfmpegVersion ffmpeg_version(const std::string& report);
 
 /// the file ffmpeg reads: a local file, or a temporary copy of a URL's bytes (removed with this)
 struct VideoFile {
@@ -72,7 +82,7 @@ struct VideoInfo {
     int stored_w = 0, stored_h = 0;   ///< a decoded frame's size, rotated
     int shown_w = 0, shown_h = 0;     ///< its displayed size (the pixel aspect ratio applied)
 };
-/// std::invalid_argument when ffprobe cannot read it as a video
+/// std::invalid_argument when ffprobe cannot read it as a video, or is older than 5.1
 VideoInfo probe_video(const FfmpegTools& t, const std::string& path);
 
 /// The frames `frames` (ascending, distinct indices, none before `first`) decoded, each to `on_frame(k, rgb)` in
@@ -80,7 +90,7 @@ VideoInfo probe_video(const FfmpegTools& t, const std::string& path);
 /// ends before the count its container gave (at least one). A `first` over 0 is sought to, by its time at the average
 /// rate after the stream's start_time (half a frame early: the frame at or after it, as ffmpeg's accurate seek
 /// decodes from the keyframe before; ffmpeg's -ss is the stream's time, not offset by its start).
-/// std::invalid_argument when ffmpeg fails; ClientGone when `cancel` is set.
+/// std::invalid_argument when ffmpeg fails or is older than 5.1; ClientGone when `cancel` is set.
 size_t read_video_frames(const FfmpegTools& t, const std::string& path, const VideoInfo& info, int64_t first,
                          const std::vector<int64_t>& frames,
                          const std::function<void(size_t, std::vector<uint8_t>&&)>& on_frame, Cancel* cancel);
