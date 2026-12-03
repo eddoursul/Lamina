@@ -9,6 +9,7 @@
 //
 // Every row the synthetic table holds encodes its own index, so a wrong offset, a straddle mishandled or a
 // dedup slot mixed up shows as a mismatch rather than as plausible data.
+#include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/kernels/ngram.hpp"
 #include "lamina/ngram/ple_reader.hpp"
 #include "lamina/platform/direct_file.hpp"
@@ -18,6 +19,8 @@
 #endif
 #if defined(__linux__)
 #include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/vfs.h>
 #include <unistd.h>
 #endif
@@ -422,6 +425,90 @@ void scattered_tables_are_named(const std::string& dir) {
                     ntfs3 ? "ntfs3" : "not ntfs3");
 }
 
+/// A mapped table's rows asked for ahead (`ahead`, the verify windows'; `issue`): their pages are in the page cache
+/// before anything reads them, each asked for on a page of the system's size (madvise refuses an address off one, as a
+/// 4 KiB rounding is on 16 and 64 KiB arm64 kernels). Linux, where the page cache can let the file go (not tmpfs).
+void mapped_rows_asked_ahead(const std::string& dir) {
+#if defined(__linux__)
+    const Format& f = kFormats[0];
+    // a token's rows 4,096 apart (360 KiB in IQ4_NL), none on the header's page (the table's mapping holds it)
+    constexpr uint32_t kRows = 1u << 17, kApart = 4096;
+    const std::string path = write_format_table(dir, f, kRows);
+    if (path.empty()) {
+        CHECK(false, "cannot write the mapped table");
+        return;
+    }
+    uint64_t data = 0;
+    try {
+        const lamina::GgufFile g(path);
+        data = g.data_start() + g.find("per_layer_token_embd.weight")->offset;
+    } catch (const std::exception& e) {
+        CHECK(false, "the mapped table's header: %s", e.what());
+        return;
+    }
+    const auto token = [&](int id) {
+        std::vector<uint32_t> r;
+        for (int h = 0; h < k::PLE_N_HEADS; ++h)
+            r.push_back((uint32_t) ((id * k::PLE_N_HEADS + h) * kApart + kApart / 2));
+        return r;
+    };
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    struct stat st{};
+    void* m =
+        fd >= 0 && fstat(fd, &st) == 0 ? mmap(nullptr, (size_t) st.st_size, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+    if (m == MAP_FAILED) {
+        CHECK(false, "cannot map %s", path.c_str());
+        if (fd >= 0) close(fd);
+        return;
+    }
+    const uint64_t page = (uint64_t) sysconf(_SC_PAGESIZE);
+    const auto cached = [&](const std::vector<uint32_t>& rows) {   // the rows' pages in the page cache: how many
+        int n = 0;
+        for (const uint32_t row : rows) {
+            unsigned char v = 0;   // mincore of a file of the caller's own: the page cache's, faulted in or not
+            const uint64_t at = (data + (uint64_t) row * f.row_bytes) / page * page;
+            n += mincore((char*) m + at, 1, &v) == 0 && (v & 1) != 0;
+        }
+        return n;
+    };
+    const auto wait_cached = [&](const std::vector<uint32_t>& rows) {
+        for (int i = 0; i < 2000 && cached(rows) < (int) rows.size(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return cached(rows);
+    };
+    k::PleTable t;
+    k::PleIoOptions io;
+    io.mode = k::PleIo::Mmap;
+    std::string err;
+    CHECK(t.open(path, err, io), "mapped open: %s", err.c_str());
+    (void) fsync(fd);   // written back, so that the page cache can let it go
+    (void) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    const int before = cached(token(0)) + cached(token(1));
+    if (before > 0) {
+        std::printf("mapped rows asked ahead: not checked, %s keeps %d of 32 pages in the page cache\n", dir.c_str(),
+                    before);
+    } else if (t.is_open()) {
+        const int n = k::PLE_N_HEADS;
+        t.ahead(0, token(0).data());
+        CHECK(wait_cached(token(0)) == n, "ahead: %d of %d mapped rows' pages in the page cache after 2 s",
+              cached(token(0)), n);
+        CHECK(t.issue(token(1).data()), "mapped issue");
+        CHECK(wait_cached(token(1)) == n, "issue: %d of %d mapped rows' pages in the page cache after 2 s",
+              cached(token(1)), n);
+        std::vector<float> out((size_t) n * k::PLE_HEAD_DIM);
+        CHECK(t.collect(out.data(), err) && t.ahead_collect(0, out.data(), err), "the mapped rows: %s", err.c_str());
+        if (g_fail == 0)
+            std::printf("mapped rows asked ahead (ahead, issue; pages of %llu bytes): OK\n", (unsigned long long) page);
+    }
+    t.close();
+    munmap(m, (size_t) st.st_size);
+    close(fd);
+    std::filesystem::remove(path);
+#else
+    (void) dir;
+#endif
+}
+
 /// DirectFile's own contract, on a file of 37 pages and 1,000 bytes whose 8-byte words hold their own offsets: more
 /// reads than the depth (the rest wait their turn), each completed once with its bytes, the last page short at the end
 /// of the file and a read past it empty, a tag of wake()'s refused, wake() ending a wait with nothing in flight, a
@@ -524,6 +611,7 @@ void all_formats_round_trip(const std::string& dir) {
         format_round_trip(dir, f, 2000);
     }
     scattered_tables_are_named(dir);
+    mapped_rows_asked_ahead(dir);
     if (g_fail == 0) {
         std::printf("ple formats");
         for (const Format& f : kFormats) std::printf(" %s", f.name);

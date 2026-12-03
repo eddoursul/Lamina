@@ -157,7 +157,8 @@ public:
     bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
 
     /// Tokens read ahead, each in a slot of its own beside issue/collect: `ahead` starts reading a token's 16 rows
-    /// (a slot still holding other rows waits for them first; outside Direct mode the rows are only recorded),
+    /// (a slot still holding other rows waits for them first; in Mmap mode it only prefetches, in Ram mode only
+    /// records them),
     /// `ahead_holds` tells whether a slot holds exactly these rows, `ahead_collect` waits and gives the 2560 floats.
     static constexpr int kAheadSlots = 8;
     void ahead(int slot, const uint32_t* rows16);
@@ -210,7 +211,9 @@ private:
 // `gather` issues its sixteen row reads as sixteen SEPARATE page faults into a 26.8 GB mapping, which measured
 // **2.10-2.61 ms per token** and is second only to the layer loop among the token's avoidable terms. The table
 // is 90 B per row, so the sixteen rows are 1,440 B - 0.5 MB/s, which is latency and not bandwidth, and it is
-// because the sixteen pages are taken one at a time. `PrefetchVirtualMemory` issues them in one call.
+// because the sixteen pages are taken one at a time. `PrefetchVirtualMemory` issues them in one call (Linux:
+// `madvise(MADV_WILLNEED)` a row, on the system's page size), wherever the mapped rows are read: `issue` and
+// `gather`, `ahead` (the verify windows'), `gather_batch` (a window ahead).
 
 // ---- NOTE ON `madvise(MADV_RANDOM)` ------------------------------------------------------------------
 // A token gathers 16 rows scattered over 28.8 GB, so read-ahead on a mapping is pure waste and would evict

@@ -19,12 +19,13 @@
 #include <vector>
 
 #if defined(_WIN32)
-// `PrefetchVirtualMemory` (memoryapi.h, Windows 8+) is the whole point of the change in `gather` below.
+// `PrefetchVirtualMemory` (memoryapi.h, Windows 8+): a mapped table's rows asked for ahead (`will_need` below).
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace lamina::kernels {
@@ -150,7 +151,39 @@ struct PleTable::Impl {
     bool from_ram() const { return mode == PleIo::Ram && ram_ready.load(std::memory_order_acquire); }
     bool direct() const { return (mode == PleIo::Direct || mode == PleIo::Ram) && !from_ram(); }
     void load();
+    void will_need(const uint32_t* rows, size_t n) const;
 };
+
+// A mapped table's rows asked for ahead of their reads, all at once: their pages come from the drive together where
+// the reads would fault them in one at a time (16 a token: `gather`'s note below). A hint: a page it does not bring is
+// faulted in by the read, so it cannot change a row. Nothing where the rows do not come through the mapping.
+void PleTable::Impl::will_need(const uint32_t* rows, size_t n) const {
+    if (data == nullptr || from_ram()) return;
+#if defined(_WIN32)
+    constexpr size_t kBatch = 4096;   // ranges a call (gather_batch's window)
+    WIN32_MEMORY_RANGE_ENTRY ranges[kBatch];
+    for (size_t a = 0; a < n; a += kBatch) {
+        ULONG_PTR k = 0;
+        for (size_t i = a; i < std::min(n, a + kBatch); ++i) {
+            if (rows[i] >= n_rows) continue;   // read as zeros by `read_row`: no address to fetch
+            ranges[k].VirtualAddress = (PVOID) (data + (size_t) rows[i] * row_bytes);
+            ranges[k].NumberOfBytes = row_bytes;
+            ++k;
+        }
+        if (k > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), k, ranges, 0);
+    }
+#else
+    // madvise takes an address at the start of one of the system's pages: 4 KiB on x86-64, 16 or 64 KiB on some arm64
+    // kernels, which refuse an address rounded to 4 KiB (EINVAL), so the row's first page by the system's size
+    static const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+    for (size_t i = 0; i < n; ++i) {
+        if (rows[i] >= n_rows) continue;
+        const uintptr_t r0 = (uintptr_t) (data + (size_t) rows[i] * row_bytes);
+        const uintptr_t p0 = r0 & ~(page - 1);
+        (void) madvise((void*) p0, (size_t) (r0 + row_bytes - p0), MADV_WILLNEED);
+    }
+#endif
+}
 
 // The whole table in 8 MiB unbuffered reads, four in flight.  Pageable: locking it resident first (VirtualLock of
 // 28.8 GB) faults in its pages under the process's working-set lock and stalled the startup's other threads ~8 s.
@@ -380,19 +413,7 @@ bool PleTable::issue(const uint32_t* rows16) {
         impl_->pending = true;
         return true;
     }
-#if defined(_WIN32)
-    if (impl_->data != nullptr) {
-        WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
-        ULONG_PTR n = 0;
-        for (int h = 0; h < PLE_N_HEADS; ++h) {
-            if (rows16[h] >= impl_->n_rows) continue;
-            ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows16[h] * impl_->row_bytes);
-            ranges[n].NumberOfBytes = impl_->row_bytes;
-            ++n;
-        }
-        if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
-    }
-#endif
+    impl_->will_need(rows16, PLE_N_HEADS);
     impl_->pending = true;
     return true;
 }
@@ -438,31 +459,9 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     // token), with only layer 0 to hide a prompt's first chunk behind: the next window's pages are asked for in one
     // go while this window is read (upstream 62497bff; a hint, an unfetched page is faulted by the read).
     constexpr size_t kWin = 4096;   // rows a window
-    const bool mapped = impl_->data != nullptr && !impl_->from_ram();
-    auto hint = [&](size_t a, size_t b) {
-        if (!mapped) return;
-#if defined(_WIN32)
-        WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
-        ULONG_PTR k = 0;
-        for (size_t i = a; i < b; ++i) {
-            if (rows[i] >= impl_->n_rows) continue;
-            ranges[k].VirtualAddress = (PVOID) (impl_->data + (size_t) rows[i] * impl_->row_bytes);
-            ranges[k].NumberOfBytes = impl_->row_bytes;
-            ++k;
-        }
-        if (k > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), k, ranges, 0);
-#else
-        for (size_t i = a; i < b; ++i) {
-            if (rows[i] >= impl_->n_rows) continue;
-            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows[i] * impl_->row_bytes);
-            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
-            (void) madvise((void*) p0, (size_t) (r0 + impl_->row_bytes - p0), MADV_WILLNEED);
-        }
-#endif
-    };
-    hint(0, std::min(n, kWin));
+    impl_->will_need(rows, std::min(n, kWin));
     for (size_t w = 0; w < n; w += kWin) {
-        if (w + kWin < n) hint(w + kWin, std::min(n, w + 2 * kWin));
+        if (w + kWin < n) impl_->will_need(rows + w + kWin, std::min(n, w + 2 * kWin) - (w + kWin));
         const size_t e = std::min(n, w + kWin);
         for (size_t i = w; i < e; ++i) read_row(rows[i], out + i * PLE_HEAD_DIM);
     }
@@ -479,6 +478,7 @@ void PleTable::ahead(int slot, const uint32_t* rows16) {
     std::memcpy(a.rows, rows16, sizeof a.rows);
     a.via_reader = impl_->direct() && impl_->reader.is_open();
     if (a.via_reader) a.ticket = impl_->reader.issue(a.rows, PLE_N_HEADS, a.raw);
+    else impl_->will_need(a.rows, PLE_N_HEADS);   // a mapped table's rows, read by ahead_collect
     a.pending = true;
 }
 
@@ -549,23 +549,10 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // shard is 26.8 GB against 63 GB of RAM that the 31.6 GB expert arena is also competing for, so they are
     // not in the OS cache.  Sixteen serial NVMe reads at ~150 us is 2.4 ms, which is the measurement.
     //
-    // `PrefetchVirtualMemory` issues all sixteen in ONE call and lets them complete in parallel.  It is a hint
-    // and cannot change the answer - a range it does not fetch is simply faulted in by the read that follows -
-    // so the only risk is that it does nothing.
-#if defined(_WIN32)
-    if (impl_->data != nullptr) {
-        WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
-        ULONG_PTR n = 0;
-        for (int h = 0; h < PLE_N_HEADS; ++h) {
-            // Out-of-range rows are handled by `read_row` as zeros and have no address to prefetch.
-            if (rows16[h] >= impl_->n_rows) continue;
-            ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows16[h] * impl_->row_bytes);
-            ranges[n].NumberOfBytes = impl_->row_bytes;
-            ++n;
-        }
-        if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
-    }
-#endif
+    // `PrefetchVirtualMemory` issues all sixteen in ONE call and lets them complete in parallel (under Linux
+    // madvise(MADV_WILLNEED) a row).  It is a hint and cannot change the answer - a range it does not fetch is
+    // simply faulted in by the read that follows - so the only risk is that it does nothing.
+    impl_->will_need(rows16, PLE_N_HEADS);
     // HEAD-SLOWEST, which is what `ggml_get_rows` does and what the source's own comment says: head h's 160
     // values occupy [h*160, (h+1)*160).  A head-fastest layout would put element (d, h) at d*16 + h and needs
     // a real transpose - a reshape of the same flat buffer compares equal and would make the check vacuous.
