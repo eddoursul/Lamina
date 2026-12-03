@@ -70,6 +70,17 @@ int main() {
     CHECK(is(report("some wrapper script"), unknown, ""));
     CHECK(is("", unknown, ""));
     CHECK(is(report("ffmpeg version 6.1", "garbled"), recent, "6.1"));
+    // older than 8.1 (libavutil 60.26), which assembles a HEIF's grid: a release by its number, a git build by its
+    // libavutil, a report that names neither taken
+    const auto before_8_1 = [](const std::string& r) { return ffmpeg_version(r).older_than(8, 1, 60, 26); };
+    CHECK(before_8_1(report("ffmpeg version 7.1.1-1+b1 Copyright (c) 2000-2025", "59. 39.100")));
+    CHECK(before_8_1(report("ffmpeg version n8.0 Copyright (c) 2000-2025", "60.  8.100")));
+    CHECK(!before_8_1(report("ffmpeg version 8.1.2 Copyright (c) 2000-2026", "60. 26.102")));
+    CHECK(!before_8_1(report("ffmpeg version 10.0 Copyright (c) 2000-2028")));
+    CHECK(before_8_1(report("ffmpeg version N-118000-g1a2b3c4d5e", "60. 25.100")));
+    CHECK(!before_8_1(report("ffmpeg version N-120000-g1a2b3c4d5e", "60. 26.100")));
+    CHECK(!before_8_1(report("ffmpeg version N-100000-gabcdef")));
+    CHECK(ffmpeg_version(report("ffmpeg version 7.1.1", "59. 39.100")).major == 7);
     if (fails) std::fprintf(stderr, "ffmpeg_version_test: %d failed\n", fails);
     else std::fprintf(stderr, "ffmpeg_version_test: ok\n");
     return fails ? 1 : 0;

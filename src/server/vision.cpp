@@ -97,6 +97,25 @@ bool passes(const std::string& d) {
            (vision_built() && vision::is_webp((const uint8_t*) d.data(), d.size()));   // (libwebp's, in the encoder)
 }
 
+/// a TIFF's first directory's compression (its tag 259: 1 none, 5 LZW, 6 and 7 JPEG, ...; 0 for no TIFF, a BigTIFF or
+/// none named)
+int tiff_compression(const std::string& d) {
+    const bool le = starts_with(d, std::string_view("II\x2a\0", 4)),
+               be = starts_with(d, std::string_view("MM\0\x2a", 4));
+    if (!le && !be) return 0;
+    const auto u = [&](size_t at, int n) -> uint32_t {   // n bytes at `at`, in the file's order
+        uint32_t v = 0;
+        for (int i = 0; i < n; ++i) v |= (uint32_t) (unsigned char) d[at + (size_t) (le ? i : n - 1 - i)] << (8 * i);
+        return v;
+    };
+    if (d.size() < 8) return 0;
+    const size_t ifd = u(4, 4);
+    if (ifd + 2 > d.size()) return 0;
+    for (size_t i = 0, count = u(ifd, 2); i < count && ifd + 2 + 12 * (i + 1) <= d.size(); ++i)
+        if (const size_t e = ifd + 2 + 12 * i; u(e, 2) == 259) return (int) u(e + 8, 2);   // (a SHORT, first)
+    return 0;
+}
+
 /// a JPEG's EXIF Orientation (1 when it has none): stb_image ignores the tag (#1229)
 int exif_orientation(const std::string& d) {
     auto u16 = [&](size_t at, bool le) -> uint32_t {
@@ -213,6 +232,36 @@ std::string bmp(const Pixels& p) {
         }
     }
     return out;
+}
+
+/// the formats stb_image, libwebp and Windows' codecs do not read (TIFF, AVIF, HEIF, ...) through ffmpeg (`ff`), the
+/// bytes in a temporary file of `dir`: the first frame on white; nullopt with `why` (the others' reason, then ffmpeg's)
+std::optional<Pixels> ffmpeg_picture(const FfmpegTools& ff, const std::string& dir, const std::string& data,
+                                     std::string& why) {
+    if (const int c = tiff_compression(data); c == 6 || c == 7) {
+        why =
+            "a TIFF compressed as JPEG, which ffmpeg (8.1 too) decodes into wrong colours: send it as a PNG or a JPEG";
+        return std::nullopt;
+    }
+    if (!ff.ok()) {
+        why += "; other formats (TIFF, AVIF, HEIF, ...) are read through ffmpeg: " + ff.why;
+        return std::nullopt;
+    }
+    struct Temp {
+        fs::path p;
+        ~Temp() {
+            std::error_code ec;
+            fs::remove(p, ec);
+        }
+    } temp{u8_path(dir) / ("picture-" + random_hex(12) + ".bin")};
+    try {
+        write_file(temp.p, data);
+        const FfmpegPicture pic = read_picture(ff, u8_str(temp.p), kImagePixelsMax);
+        return on_white(pic.rgba.data(), pic.w, pic.h);
+    } catch (const std::exception& e) {
+        why = e.what();
+        return std::nullopt;
+    }
 }
 
 #ifdef _WIN32
@@ -1049,10 +1098,19 @@ std::string Vision::normalize(const std::string& data) {
 #ifdef _WIN32
         p = wic_decode(data, why);
 #endif
+        if (!p) p = ffmpeg_picture(picture_ffmpeg(), temp_files(), data, why);
         if (!p) throw std::invalid_argument("the image could not be read (" + why + ")");
     }
     if (jpeg) *p = upright(*p, orientation);   // the camera's orientation tag, applied (#1229)
     return bmp(*p);
+}
+
+FfmpegTools Vision::picture_ffmpeg() {
+    {
+        const std::lock_guard<std::mutex> lk(mu_);
+        if (!ff_.ffmpeg.empty() || !ff_.why.empty()) return ff_;
+    }
+    return find_ffmpeg(jstr(cfg_, "ffmpeg"), jstr(cfg_, "ffprobe"));   // (the encoder not started yet)
 }
 
 std::string Vision::video_refusal() {

@@ -45,8 +45,24 @@ struct FfmpegVersion {
     enum Verdict { unknown, older, recent };
     std::string word;
     Verdict verdict = unknown;
+    int major = -1, minor = -1;           ///< a release's number (-1: the word names none)
+    int lib_major = -1, lib_minor = -1;   ///< its libavutil's (-1: none)
+    /// whether it is known to be older than release major.minor, whose libavutil is lib_major.lib_minor (a release by
+    /// its number, another build by its libavutil; neither known: false)
+    bool older_than(int major, int minor, int lib_major, int lib_minor) const;
 };
 FfmpegVersion ffmpeg_version(const std::string& report);
+
+/// A picture's first frame decoded by ffmpeg (the formats neither stb_image, libwebp nor Windows' codecs read: TIFF,
+/// AVIF, HEIF, ...) as RGBA, w x h; a HEIF's or AVIF's grid of tiles assembled (ffprobe 7.0 reports the grid; ffmpeg
+/// assembles it from 8.1 on, an older one is refused for such a picture: it would give one tile).  Its size is
+/// ffprobe's first, refused over `max_pixels` before ffmpeg decodes it.  std::invalid_argument with the reason when
+/// ffmpeg or ffprobe does not read it.
+struct FfmpegPicture {
+    int w = 0, h = 0;
+    std::vector<uint8_t> rgba;
+};
+FfmpegPicture read_picture(const FfmpegTools& t, const std::string& path, uint64_t max_pixels);
 
 /// the file ffmpeg reads: a local file, or a temporary copy of a URL's bytes (removed with this)
 struct VideoFile {

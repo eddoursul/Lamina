@@ -143,11 +143,15 @@ public:
     /// fetch_picture's), else the reference, for encode() to read the upload; MediaNotHeld where this server has
     /// neither (a restart, an eviction): the model answered it, the history holds that
     Medium earlier_upload(const std::string& ref);
-    /// the formats the encoder's decoder reads pass through; any other is converted, a JPEG stored turned (its EXIF
-    /// Orientation) is turned upright (std::invalid_argument when it cannot be read, or has over kImagePixelsMax)
-    static std::string normalize(const std::string& data);
+    /// the formats the encoder's decoder reads pass through (PNG, BMP, GIF, WebP, a JPEG stored upright); any other is
+    /// converted (stb_image's others, then Windows' codecs, then ffmpeg's: TIFF, AVIF, HEIF, ...), a JPEG stored turned
+    /// (its EXIF Orientation) is turned upright (std::invalid_argument when it cannot be read, or has over
+    /// kImagePixelsMax)
+    std::string normalize(const std::string& data);
     /// "" where the encoder takes videos (Qwen's and Hy4-flash's projectors, with ffmpeg), else why not
     std::string video_refusal();
+    /// ffmpeg and ffprobe for the pictures ffmpeg converts: the encoder's, or the config's before it starts
+    FfmpegTools picture_ffmpeg();
     /// A video planned, outside the turn: its file opened (a URL's bytes downloaded), its stream probed, its frames,
     /// their size and its groups settled as its model's processor settles them, or its rows found in the cache. Its
     /// part from `start` to `end` seconds alone where either is 0 or more (vision::VideoRange).

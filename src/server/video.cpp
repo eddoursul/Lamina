@@ -20,8 +20,8 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <mutex>
-#include <set>
 #include <sstream>
 #include <thread>
 
@@ -66,7 +66,7 @@ double number(const json& v) {
 }
 
 /// a program's standard output whole (its lines joined by \n), or std::invalid_argument with its error output
-std::string run_output(const std::vector<std::string>& args, const char* what) {
+std::string run_output(const std::vector<std::string>& args, const char* what, const char* file = "the video") {
     SpawnOptions o;
     o.args = args;
     o.in = SpawnOptions::null;
@@ -84,20 +84,25 @@ std::string run_output(const std::vector<std::string>& args, const char* what) {
     const std::optional<int> code = p->wait();
     if (!code || *code != 0) {
         const std::string tail = p->stderr_tail();
-        throw std::invalid_argument(std::string(what) + " could not read the video" +
+        throw std::invalid_argument(std::string(what) + " could not read " + file +
                                     (tail.empty() ? std::string() : ": " + tail));
     }
     return out;
 }
 
-/// "" when `exe` (`name`: ffmpeg or ffprobe) is 5.1 or newer by its -version report (or the report names no
-/// version: its own run tells), else why not.  Asked before the program's first run; a pass is kept by its path for
-/// the process's life, a refusal asked again at its next run (an update needs no restart).
-std::string version_refusal(const std::string& exe, const char* name) {
+/// `exe`'s (`name`: ffmpeg or ffprobe) version by its -version report, and "" when it is 5.1 or newer (or the report
+/// names no version: its own run tells), else why not.  Asked before the program's first run; a pass is kept by its
+/// path for the process's life, a refusal asked again at its next run (an update needs no restart).
+struct VersionCheck {
+    std::string refusal;
+    FfmpegVersion version;
+};
+VersionCheck check_version(const std::string& exe, const char* name) {
     static std::mutex mu;
-    static std::set<std::string> passed;
+    static std::map<std::string, FfmpegVersion> passed;
     const std::lock_guard<std::mutex> lk(mu);
-    if (passed.count(exe) != 0) return "";
+    if (const auto it = passed.find(exe); it != passed.end()) return {"", it->second};
+    const auto refused = [](std::string why) { return VersionCheck{std::move(why), {}}; };
     const bool probe = std::string(name) == "ffprobe";
     const std::string fix = std::string("install ffmpeg 5.1 or newer") + (probe ? " (ffprobe comes with it)" : "") +
                             ", or name one in the config's vision \"" + name + "\" (--vision-" + name + ")";
@@ -111,31 +116,39 @@ std::string version_refusal(const std::string& exe, const char* name) {
     try {
         p = std::make_unique<Process>(o);
     } catch (const std::exception& e) {
-        return std::string(name) + " (" + exe + ") could not start (" + e.what() + "): " + fix;
+        return refused(std::string(name) + " (" + exe + ") could not start (" + e.what() + "): " + fix);
     }
     std::string report, line;
     int got = 0;
     while ((got = p->read_line(line, 30)) == 1) report += line + "\n";
     if (got == 0) {
         p->kill();
-        return std::string(name) + " (" + exe + ") did not answer -version in 30 s: " + fix;
+        return refused(std::string(name) + " (" + exe + ") did not answer -version in 30 s: " + fix);
     }
     const std::optional<int> code = p->wait(30);
     if (!code || *code != 0) {
         const std::string tail = p->stderr_tail();
-        return std::string(name) + " (" + exe + ") -version failed" + (tail.empty() ? "" : " (" + tail + ")") + ": " +
-               fix;
+        return refused(std::string(name) + " (" + exe + ") -version failed" + (tail.empty() ? "" : " (" + tail + ")") +
+                       ": " + fix);
     }
     const FfmpegVersion v = ffmpeg_version(report);
     if (v.verdict == FfmpegVersion::older)
-        return std::string(name) + " " + v.word + " (" + exe + ") is older than 5.1, which videos need: " + fix;
-    passed.insert(exe);
+        return {std::string(name) + " " + v.word + " (" + exe + ") is older than 5.1, which videos need: " + fix, v};
+    passed.emplace(exe, v);
     std::fprintf(stderr, LAMINA_VISION_LOG "videos: %s %s (%s)\n", name,
                  v.verdict == FfmpegVersion::recent ? v.word.c_str() : "of a version it does not name", exe.c_str());
-    return "";
+    return {"", v};
 }
 
+std::string version_refusal(const std::string& exe, const char* name) { return check_version(exe, name).refusal; }
+
 }   // namespace
+
+bool FfmpegVersion::older_than(int rel_major, int rel_minor, int avutil_major, int avutil_minor) const {
+    if (major >= 0) return major < rel_major || (major == rel_major && minor < rel_minor);
+    if (lib_major >= 0) return lib_major < avutil_major || (lib_major == avutil_major && lib_minor < avutil_minor);
+    return false;
+}
 
 bool pixel_format_alpha(const std::string& f) {
     // libavutil's formats with AV_PIX_FMT_FLAG_ALPHA, by their names' alpha component (pal8's palette has one too)
@@ -165,11 +178,16 @@ FfmpegVersion ffmpeg_version(const std::string& report) {
     const char* w = v.word.c_str();
     if (*w == 'n') ++w;   // (a tag's: "n7.1")
     int major = 0, minor = 0;
-    if (std::isdigit((unsigned char) *w) && std::sscanf(w, "%d.%d", &major, &minor) == 2)
-        v.verdict = major > 5 || (major == 5 && minor >= 1) ? FfmpegVersion::recent : FfmpegVersion::older;
-    else if (lib_major >= 0)
-        v.verdict =
-            lib_major > 57 || (lib_major == 57 && lib_minor >= 28) ? FfmpegVersion::recent : FfmpegVersion::older;
+    if (std::isdigit((unsigned char) *w) && std::sscanf(w, "%d.%d", &major, &minor) == 2) {
+        v.major = major;
+        v.minor = minor;
+    }
+    if (lib_major >= 0) {
+        v.lib_major = lib_major;
+        v.lib_minor = lib_minor;
+    }
+    if (v.major >= 0 || v.lib_major >= 0)
+        v.verdict = v.older_than(5, 1, 57, 28) ? FfmpegVersion::older : FfmpegVersion::recent;
     return v;
 }
 
@@ -362,6 +380,93 @@ VideoInfo probe_video(const FfmpegTools& t, const std::string& path) {
         std::swap(v.shown_w, v.shown_h);
     }
     return v;
+}
+
+FfmpegPicture read_picture(const FfmpegTools& t, const std::string& path, uint64_t max_pixels) {
+    // ffprobe: each stream's size and a grid's (a HEIF's or AVIF's tiles: ffprobe 7.0 reports stream groups; an
+    // older one, asked again without them, reads no HEIF and no grid)
+    const auto probe = [&](const char* entries) {
+        json j;
+        if (!py_loads(run_output({t.ffprobe, "-v", "error", "-show_entries", entries, "-of", "json", path}, "ffprobe",
+                                 "the picture"),
+                      j) ||
+            !j.is_object())
+            throw std::invalid_argument("ffprobe's report on the picture could not be read");
+        return j;
+    };
+    json j;
+    try {
+        j = probe("stream=width,height:stream_group=type:stream_group_component=width,height");
+    } catch (const std::invalid_argument&) {
+        j = probe("stream=width,height");
+    }
+    uint64_t pixels = 0;
+    const auto size = [&](const json& o) {
+        pixels = std::max(pixels, (uint64_t) std::max<int64_t>(0, integer(jget(o, "width"))) *
+                                      (uint64_t) std::max<int64_t>(0, integer(jget(o, "height"))));
+    };
+    if (const json& ss = jget(j, "streams"); ss.is_array())
+        for (const json& st : ss) size(st);
+    bool grid = false;
+    if (const json& gs = jget(j, "stream_groups"); gs.is_array())
+        for (const json& g : gs) {
+            grid = grid || jstr(g, "type") == "Tile Grid";
+            if (const json& cs = jget(g, "components"); cs.is_array())
+                for (const json& c : cs) size(c);
+        }
+    if (pixels == 0) throw std::invalid_argument("ffprobe finds no picture in it");
+    if (pixels > max_pixels)
+        throw std::invalid_argument("it has " + std::to_string(pixels) + " pixels, over the limit of " +
+                                    std::to_string(max_pixels));
+    if (grid) {   // ffmpeg 7.0 to 8.0 read a grid's tiles as streams of their own and decode one of them
+        const VersionCheck c = check_version(t.ffmpeg, "ffmpeg");
+        if (c.version.older_than(8, 1, 60, 26) || c.version.verdict == FfmpegVersion::older)
+            throw std::invalid_argument("it is a grid of tiles (as a phone's HEIF photos are), which ffmpeg assembles "
+                                        "from 8.1 on: ffmpeg " +
+                                        c.version.word + " (" + t.ffmpeg +
+                                        ") would give one tile. Install ffmpeg 8.1 or newer, or name one in the "
+                                        "config's vision \"ffmpeg\" (--vision-ffmpeg)");
+    }
+    // its first frame as PAM (a header that gives the size, then RGBA): a grid's assembled, a rotated one turned
+    SpawnOptions o;
+    o.args = {t.ffmpeg, "-nostdin",   "-v",   "error", "-i",       path,   "-frames:v", "1",
+              "-f",     "image2pipe", "-c:v", "pam",   "-pix_fmt", "rgba", "pipe:1"};
+    o.in = SpawnOptions::null;
+    o.out = SpawnOptions::pipe;
+    o.raw_out = true;
+    o.err = SpawnOptions::pipe;
+    o.no_window = true;
+    std::unique_ptr<Process> p;
+    try {
+        p = std::make_unique<Process>(o);
+    } catch (const std::exception& e) {
+        throw std::invalid_argument(std::string("ffmpeg could not start (") + e.what() + ")");
+    }
+    std::string header;
+    char c = 0;
+    while (header.size() < 512 && header.find("ENDHDR\n") == std::string::npos && p->read_raw(&c, 1) == 1) header += c;
+    FfmpegPicture pic;
+    int depth = 0, maxval = 0;
+    std::istringstream in(header);
+    for (std::string key; in >> key;) {
+        if (key == "WIDTH") in >> pic.w;
+        else if (key == "HEIGHT") in >> pic.h;
+        else if (key == "DEPTH") in >> depth;
+        else if (key == "MAXVAL") in >> maxval;
+    }
+    const bool shaped = header.rfind("P7\n", 0) == 0 && header.find("ENDHDR\n") != std::string::npos && pic.w > 0 &&
+                        pic.h > 0 && depth == 4 && maxval == 255 && (uint64_t) pic.w * (uint64_t) pic.h <= max_pixels;
+    if (shaped) {
+        pic.rgba.resize((size_t) pic.w * (size_t) pic.h * 4);
+        if (p->read_raw(pic.rgba.data(), pic.rgba.size()) != pic.rgba.size()) pic.rgba.clear();
+    }
+    if (!shaped || pic.rgba.empty()) p->kill();
+    const std::optional<int> code = p->wait(30);
+    if (!shaped || pic.rgba.empty() || !code || *code != 0) {
+        const std::string tail = p->stderr_tail();
+        throw std::invalid_argument("ffmpeg could not decode it" + (tail.empty() ? std::string() : ": " + tail));
+    }
+    return pic;
 }
 
 size_t read_video_frames(const FfmpegTools& t, const std::string& path, const VideoInfo& info, int64_t first,
