@@ -231,9 +231,14 @@ size_t read_video_frames(const FfmpegTools& t, const std::string& path, const Vi
     if (frames.empty()) return 0;
     // the planned frames alone leave the filter graph (its select filter, n counting the decoded frames from `first`),
     // at the probed size, one each, as they come (no frame rate's duplicates); ffmpeg stops after the last
+    // the sum in groups of 64 terms: ffmpeg 8's expression parser refuses a chain of 100 or more (a whole film's plan
+    // has up to 2,048 frames: 32 groups)
     std::string select = "select=";
-    for (size_t k = 0; k < frames.size(); ++k)
-        select += (k ? "+not(n-" : "not(n-") + std::to_string(frames[k] - first) + ")";
+    for (size_t k = 0; k < frames.size(); ++k) {
+        if (k % 64 == 0) select += k ? "+(" : "(";
+        select += (k % 64 ? "+not(n-" : "not(n-") + std::to_string(frames[k] - first) + ")";
+        if (k % 64 == 63 || k + 1 == frames.size()) select += ")";
+    }
     const std::string scale = "scale=" + std::to_string(info.stored_w) + ":" + std::to_string(info.stored_h);
     const unsigned threads = std::max(1u, std::thread::hardware_concurrency() / 2);   // half the CPU for the rest
     SpawnOptions o;
