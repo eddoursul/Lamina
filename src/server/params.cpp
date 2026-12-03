@@ -152,6 +152,11 @@ const std::vector<Param> kParams = {
     {"--allowed-hosts", "", "allowed_hosts", K::List, "H1,H2",
      "other host names it answers to (*: any; also $LAMINA_ALLOWED_HOSTS)"},
     {"--offline", "", "offline", K::Bool, "", "no image URLs fetched, no MCP servers or before_load commands"},
+    {"--media-path", "", "media_path", K::Path, "DIR",
+     "the folder whose files alone requests may name as pictures and videos (a path or a file:// URL; a relative "
+     "path from it; /: any file); without it any file, or none where the server listens beyond this computer"},
+    {"--media-allow-private-urls", "", "media_allow_private_urls", K::Bool, "",
+     "picture and video URLs may name this computer's or a private network's addresses (refused by default)"},
     {"--api-monitor", "", "api_monitor", K::Bool, "",
      "the request monitor at /api-monitor (the last 100 requests in "
      "memory)"},
@@ -337,8 +342,10 @@ json parse_value(const Param& p, const std::string& flag, const std::string& v) 
             return v;
         }
         case K::Path:
-            return is_url(v) ? v : u8_str(std::filesystem::absolute(u8_path(v)).lexically_normal());   // (-m URL: check
-                                                                                                       // reads it)
+            // (-m URL: check reads it; a lone "/" or "\\" kept: --media-path's any file, which absolute() would make
+            // the current drive's root on Windows)
+            if (is_url(v) || v == "/" || v == "\\") return v;
+            return u8_str(std::filesystem::absolute(u8_path(v)).lexically_normal());
         case K::Str:
         case K::Off: break;
     }

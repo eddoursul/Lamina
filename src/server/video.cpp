@@ -115,7 +115,7 @@ FfmpegTools find_ffmpeg(const std::string& ffmpeg, const std::string& ffprobe) {
 }
 
 VideoDownload download_video(const std::string& url, const HttpHeaders& validators, uint64_t max_bytes,
-                             const std::string& dir, const std::string& stream_dir) {
+                             const std::string& dir, const std::string& stream_dir, bool public_only) {
     HttpHeaders headers = {{"User-Agent", kUserAgent}};
     headers.insert(headers.end(), validators.begin(), validators.end());
     VideoDownload d;
@@ -144,7 +144,10 @@ VideoDownload download_video(const std::string& url, const HttpHeaders& validato
         };
     }
     try {
-        d.reply = http_request("GET", url, headers, "", kVideoFetchTimeoutS, (size_t) max_bytes, sink);
+        d.reply =
+            http_request("GET", url, headers, "", kVideoFetchTimeoutS, (size_t) max_bytes, sink, true, public_only);
+    } catch (const HttpNotPublic& e) {
+        throw std::invalid_argument(std::string("the video URL is not fetched: ") + e.what() + kPrivateUrlsHint);
     } catch (const HttpError& e) {
         if (std::string(e.what()).find("larger than") != std::string::npos)
             throw std::invalid_argument("the video URL's file is over " + program::size_text(max_bytes) +

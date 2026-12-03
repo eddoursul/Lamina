@@ -108,6 +108,8 @@ writes.
 | `--trusted-origins O1,O2` | `trusted_origins` | | Origins trusted as the server's own pages: the web app's settings and MCP tools through a proxy or a tunnel. |
 | `--allowed-hosts H1,H2` | `allowed_hosts` | `$LAMINA_ALLOWED_HOSTS` | More `Host` names answered without an API key (`*`: any). |
 | `--offline` | `offline` | off | No image URLs fetched, no MCP servers started, no `before_load` command run. |
+| `--media-path DIR` | `media_path` | none: any file on `127.0.0.1`, no file listening beyond it | The folder whose files alone requests may name as pictures and videos (a path or a `file://` URL; a relative path from it); `/`: any file, on Windows too ([USING.md](USING.md#local-files-and-private-addresses)). |
+| `--media-allow-private-urls` | `media_allow_private_urls` | off | Picture and video URLs may name this computer's or a private network's addresses; without it only public ones are fetched ([USING.md](USING.md#local-files-and-private-addresses)). |
 | `--api-monitor` | `api_monitor` | off | The request monitor at `/api-monitor`: the last 100 prompts and answers, in memory. |
 | `--mcp-servers JSON` | `mcp_servers` | | MCP servers for the web app's chat, in Claude Desktop's form (`{"name": {"command": ...}}`). |
 | `--mcp-config FILE` | `mcp_config` | | MCP servers from a file in that form (`{"mcpServers": {...}}`). |

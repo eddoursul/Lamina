@@ -26,6 +26,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -390,6 +391,12 @@ struct Vision::Plan {};
 #endif
 
 Vision::Vision(const json& cfg, bool lazy) : cfg_(cfg) {
+    media_path_ = jstr(cfg, "media_path");
+    local_files_ = jget(cfg, "media_local_files") != false;
+    private_urls_ = truthy(jget(cfg, "media_allow_private_urls"));
+    if (std::error_code ec;
+        !media_path_.empty() && !media_path_any(media_path_) && !fs::is_directory(u8_path(media_path_), ec))
+        throw std::runtime_error("the \"media_path\" (--media-path) is not a folder: " + media_path_);
     if (const json& v = jget(cfg, "video_max"); !v.is_null()) {
         uint64_t bytes = 0;
         std::string err = "a size with its unit, as 4G or 700M";
@@ -738,6 +745,44 @@ std::string media_file_path(const std::string& source, const char* what) {
     return path;
 }
 
+bool media_path_any(const std::string& media_path) { return media_path == "/" || media_path == "\\"; }
+
+namespace {
+
+/// whether `file` lies in the folder `dir` (both absolute, lexically normal), by their paths' elements; without case
+/// on Windows
+bool path_inside(fs::path file, fs::path dir) {
+    if (!dir.has_filename() && dir.has_relative_path()) dir = dir.parent_path();   // ("/srv/media/": its folder)
+#ifdef _WIN32
+    const auto fold = [](const fs::path& p) {
+        std::wstring w = p.native();
+        for (wchar_t& c : w) c = (wchar_t) std::towlower(c);
+        return fs::path(w);
+    };
+    file = fold(file);
+    dir = fold(dir);
+#endif
+    const fs::path rel = file.lexically_relative(dir);
+    return !rel.empty() && rel != "." && *rel.begin() != "..";
+}
+
+}   // namespace
+
+std::string media_path_file(const std::string& source, const std::string& media_path, const char* what) {
+    const std::string path = media_file_path(source, what);
+    if (path.empty())
+        throw std::invalid_argument(std::string(what) + " must be a data: URL, an http(s) URL, an upload or a file");
+    if (media_path.empty() || media_path_any(media_path)) return path;
+    const fs::path dir = u8_path(media_path).lexically_normal();
+    fs::path p = u8_path(path);
+    if (p.is_relative()) p = dir / p;   // from the folder
+    p = p.lexically_normal();
+    if (!path_inside(p, dir))
+        throw std::invalid_argument(path + " is outside the folder this server reads local files from (" + media_path +
+                                    ": --media-path, the config's \"media_path\")");
+    return u8_str(p);
+}
+
 namespace {
 
 /// a reply's header as one value: its fields joined by commas, as HTTP reads a repeated one
@@ -845,7 +890,9 @@ Medium Vision::fetch_picture(const std::string& url, bool earlier) {
     // says so
     HttpReply r;
     try {
-        r = http_request("GET", url, headers, "", kImageFetchTimeoutS, kImageBytesMax);
+        r = http_request("GET", url, headers, "", kImageFetchTimeoutS, kImageBytesMax, nullptr, true, !private_urls_);
+    } catch (const HttpNotPublic& e) {
+        throw std::invalid_argument(std::string("the image URL is not fetched: ") + e.what() + kPrivateUrlsHint);
     } catch (const HttpError& e) {
         if (std::string(e.what()).find("larger than") != std::string::npos)
             throw std::invalid_argument("the image URL's file is over " + std::to_string(kImageBytesMax >> 20) +
@@ -943,13 +990,14 @@ std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, bool is_
         if (earlier)
             throw MediaNotHeld("this server no longer holds it, and an earlier turn's URLs are not fetched again");
         if (!rows) validators.clear();
-        VideoDownload d = download_video(source, validators, video_max_, dir, download_dir_);
+        VideoDownload d = download_video(source, validators, video_max_, dir, download_dir_, !private_urls_);
         if (d.reply.status == 304 && !validators.empty()) {
             refresh_url(source, d.reply);
             job->file = std::make_shared<VideoFile>();   // (no file: the rows are the cache's)
             job->file->key = known;
             if (cached_video(*job, key_of(known))) return job;
-            d = download_video(source, {}, video_max_, dir, download_dir_);   // (its rows left the cache meanwhile)
+            d = download_video(source, {}, video_max_, dir, download_dir_,
+                               !private_urls_);   // (its rows left the cache meanwhile)
         }
         if (d.file == nullptr) throw std::invalid_argument("the video URL could not be read: no file came");
         job->file = d.file;
@@ -967,7 +1015,7 @@ std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, bool is_
                 throw MediaNotHeld("this server no longer has its upload (it was restarted, or later uploads took its "
                                    "room)");
         }
-        job->file = open_video(is_bytes ? source : resolve_media(source), is_bytes, dir);
+        job->file = open_video(is_bytes ? source : readable(source, "a video"), is_bytes, dir);
         if (id) job->file->key = std::string(*id);
     }
     job->key = key_of(job->file->key);
@@ -1290,6 +1338,17 @@ std::string Vision::resolve_media(const std::string& source) {
                                 "again (POST /v1/media)");
 }
 
+std::string Vision::readable(const std::string& source, const char* what) {
+    if (starts_with(source, "data:")) return source;
+    if (starts_with(source, kMediaScheme)) return resolve_media(source);
+    if (!local_files_)
+        throw std::invalid_argument(std::string("this server listens beyond this computer, and reads no local file a "
+                                                "request names without --media-path (the config's \"media_path\") "
+                                                "naming the folder it may read them from (/: any): send ") +
+                                    what + " as a data: URL, an http(s) URL or an upload (POST /v1/media)");
+    return media_path_file(source, media_path_, what);
+}
+
 void Vision::hold(const std::vector<std::string>& files) {
     const std::lock_guard<std::mutex> lk(use_mu_);
     for (const std::string& f : files) ++in_use_[f];
@@ -1330,7 +1389,7 @@ std::pair<std::string, int64_t> Vision::encode(const std::string& source, bool i
         if (const Picture* hit = find(std::string(*id))) return hit->enc;
     }
     std::string loaded;
-    const std::string& raw = is_bytes ? source : (loaded = load(resolve_media(source)));
+    const std::string& raw = is_bytes ? source : (loaded = load(readable(source, "an image")));
     const std::string sent = sha256_hex(raw).substr(0, 32);
     {
         const std::lock_guard<std::mutex> lk(mu_);

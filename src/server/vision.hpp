@@ -9,7 +9,10 @@
 // picture or video a client uploads (POST /v1/media) is kept in the same folder and named by "lamina-media:<id>"
 // after that, so a chat app's conversation carries a reference every turn, not the bytes; its rows are found by the
 // id (its bytes' hash) without the upload being read, and an earlier turn's upload this server no longer has leaves
-// its reference in its place, as text.  A picture's or video's
+// its reference in its place, as text.  A local file a request names (a path or a file:// URL) is read where the
+// server's "media_path" (--media-path) holds it; without one any file, unless the server listens beyond this
+// computer (then none).  A URL is fetched only from a public address unless "media_allow_private_urls"
+// (--media-allow-private-urls) is set.  A picture's or video's
 // http(s) URL is remembered with its bytes' hash and its server's validators: named again while its rows are cached,
 // it is reused without a request while its server's Cache-Control max-age or Expires says it is fresh, then asked for
 // with the validators, and an unchanged one (304) is not downloaded again.  A build without the
@@ -95,9 +98,12 @@ struct EncodedMedium {
 class Vision {
 public:
     /// the config's "vision" section (mmproj, gpu, cuda_device, threads, max_tokens, min_tokens, q8, lend, ffmpeg,
-    /// ffprobe, video_max, download_dir; its paths absolute); loaded now unless `lazy`.  std::runtime_error when the
-    /// build has no encoder, the projector is not one it reads, its GPU is not there, "video_max" is not a size or is
-    /// over half the RAM without a "download_dir", or that folder cannot be used.
+    /// ffprobe, video_max, download_dir; its paths absolute), with the server's own "media_path" (absolute, or "/")
+    /// and "media_allow_private_urls" beside them, and "media_local_files" false where a request's local files are
+    /// refused (a server listening beyond this computer without a "media_path"); loaded now unless `lazy`.
+    /// std::runtime_error when the build has no encoder, the projector is not one it reads, its GPU is not there,
+    /// "video_max" is not a size or is over half the RAM without a "download_dir", that folder cannot be used, or
+    /// "media_path" is not a folder.
     explicit Vision(const json& cfg, bool lazy = false);
     /// "lend": on a GPU the encoder holds nothing between pictures.  For a request's new pictures it is loaded into
     /// VRAM `lend` gets from the engine (Engine::lend: its expert cache's last slots on that card, which a prompt's
@@ -168,9 +174,19 @@ public:
     /// files of the caches (encode_all's) a request's list names: none of them leaves a cache until release()
     void hold(const std::vector<std::string>& files);
     void release(const std::vector<std::string>& files);
+    /// the folder whose files alone requests may name ("" or "/": any file): the server's "media_path"
+    const std::string& media_path() const { return media_path_; }
+    /// whether requests may name local files at all (not: listening beyond this computer without a "media_path")
+    bool local_files() const { return local_files_; }
     std::string dir;   ///< the pictures' files: a path without a space (#480: the GENI line splits at spaces)
 
 private:
+    std::string media_path_;      ///< "media_path"
+    bool local_files_ = true;     ///< "media_local_files"
+    bool private_urls_ = false;   ///< "media_allow_private_urls": URLs may name private or local addresses
+    /// `source` as load() and open_video() read it: a data: URL as it is, an upload's reference as its file, a path
+    /// or a file:// URL where media_path holds it (media_path_file; `what`: "an image", "a video")
+    std::string readable(const std::string& source, const char* what);
     lamina::platform::SpillDir own_dir_;   ///< `dir`: this process's folder (work_dir)
     struct Loaded;                         ///< an encoder: its GPU kept from the engine's resets, or the loan it is in
     struct Plan;                           ///< what the section asks for, settled at the start
@@ -269,6 +285,13 @@ bool share_path(const std::string& path);
 /// \\host\share\x); a network share's is read on Windows, as \\host\share\x. std::invalid_argument for a device's path,
 /// or a share's off Windows (`what`: "an image", "a video", for the message)
 std::string media_file_path(const std::string& source, const char* what);
+/// whether `media_path` (the server's "media_path", --media-path) names "/" (or "\"): any file, on every system
+bool media_path_any(const std::string& media_path);
+/// The file a request's path or file:// URL names (media_file_path), where the server's `media_path` lets it be read:
+/// none ("", the default) or "/" takes any file as it is; a folder takes the files in it alone (a relative path from
+/// it; compared by the paths' text, ".." resolved, a symbolic link in the folder followed; without case on Windows).
+/// std::invalid_argument saying why not.
+std::string media_path_file(const std::string& source, const std::string& media_path, const char* what);
 /// where one request's list of its pictures' and videos' files goes: the encoder's own directory
 std::string media_list_path(const std::string& vision_dir);
 /// `parts` (the encoder's files, in prompt order) as the list the engine reads in place of one file of rows

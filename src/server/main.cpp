@@ -958,6 +958,18 @@ Started start_engine(json& cfg, const json& file_cfg, const ServerOptions& so, c
             if (const std::string f = jstr(vcfg, key); !f.empty()) vcfg[key] = config_path(cfg, f);
         // "lend": where the engine can lend VRAM on the encoder's card; else the encoder keeps its own (the
         // CPU's borrows none: said where its card was settled)
+        // the server's own "media_path" and "media_allow_private_urls": the encoder reads the files and fetches the
+        // URLs requests name. Listening beyond this computer, it reads none of its files without a "media_path".
+        if (const std::string mp = jstr(cfg, "media_path"); !mp.empty()) {
+            vcfg["media_path"] = media_path_any(mp) ? mp : config_path(cfg, mp);
+        } else if (!so.loopback) {
+            vcfg["media_local_files"] = false;
+            log_line(
+                "listening beyond this computer (" + so.host +
+                "): a request's local files (paths, file:// URLs) are refused as pictures and videos; "
+                "--media-path DIR (the config's \"media_path\") lets requests name the files in a folder (/: any)");
+        }
+        vcfg["media_allow_private_urls"] = truthy(jget(cfg, "media_allow_private_urls"));
         if (truthy(jget(vcfg, "lend")) && !truthy(jget(vcfg, "gpu"))) vcfg["lend"] = false;
         if (truthy(jget(vcfg, "lend")) && !lend_no.empty()) {
             log_line("the vision section's \"lend\" is left out (" + lend_no +

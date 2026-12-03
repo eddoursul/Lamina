@@ -4,17 +4,25 @@
 #include "json.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <winsock2.h>   // (before windows.h, which would take the old winsock.h)
 #include <windows.h>
 #include <winhttp.h>
+#include <ws2tcpip.h>
 #else
+#include <arpa/inet.h>
 #include <httplib.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #endif
 
 namespace lamina {
@@ -23,6 +31,105 @@ std::string HttpReply::header(std::string_view name) const {
     for (const auto& [k, v] : headers)
         if (k == name) return v;
     return "";
+}
+
+namespace {
+
+bool ipv4_is_public(const unsigned char* b) {
+    return !(b[0] == 0 || b[0] == 10 || b[0] == 127 || b[0] >= 224   // this network, private, loopback, multicast ...
+             || (b[0] == 100 && (b[1] & 0xc0) == 64)                 // 100.64.0.0/10 carrier-grade NAT
+             || (b[0] == 169 && b[1] == 254)                         // link-local, cloud metadata
+             || (b[0] == 172 && (b[1] & 0xf0) == 16)                 // 172.16.0.0/12
+             || (b[0] == 192 && b[1] == 168)                         // 192.168.0.0/16
+             || (b[0] == 192 && b[1] == 0 && b[2] == 0)              // 192.0.0.0/24
+             || (b[0] == 198 && (b[1] & 0xfe) == 18));               // 198.18.0.0/15
+}
+
+/// a URL's parts: its scheme (lower case), its authority (user, host, port), its host (an IPv6 one without its
+/// brackets) and the rest from its path on ("/" where it has none); none where it has no "://"
+struct UrlParts {
+    std::string scheme, authority, host, path;
+};
+std::optional<UrlParts> split_url(const std::string& url) {
+    const size_t se = url.find("://");
+    if (se == std::string::npos) return std::nullopt;
+    UrlParts u;
+    u.scheme = lower(url.substr(0, se));
+    const size_t a = se + 3, end = url.find_first_of("/?#", a);
+    u.authority = url.substr(a, end == std::string::npos ? std::string::npos : end - a);
+    u.path = end == std::string::npos ? "/" : url.substr(end);
+    const size_t at = u.authority.rfind('@');
+    const std::string hp = at == std::string::npos ? u.authority : u.authority.substr(at + 1);
+    if (!hp.empty() && hp[0] == '[') {
+        const size_t rb = hp.find(']');
+        u.host = hp.substr(1, rb == std::string::npos ? std::string::npos : rb - 1);
+    } else {
+        u.host = hp.substr(0, hp.find(':'));
+    }
+    return u;
+}
+
+/// a redirect's Location against the URL it came from: absolute (a scheme), from the scheme on ("//host/x"), from the
+/// host on ("/x"), or from the URL's folder
+std::string resolve_location(const std::string& base, const std::string& loc) {
+    size_t k = 0;
+    while (k < loc.size() && (std::isalnum((unsigned char) loc[k]) || std::strchr("+.-", loc[k]) != nullptr)) ++k;
+    if (k > 0 && k < loc.size() && loc[k] == ':' && std::isalpha((unsigned char) loc[0])) return loc;
+    const std::optional<UrlParts> b = split_url(base);
+    if (!b) return loc;
+    if (starts_with(loc, "//")) return b->scheme + ":" + loc;
+    if (starts_with(loc, "/")) return b->scheme + "://" + b->authority + loc;
+    std::string folder = b->path.substr(0, b->path.find_first_of("?#"));
+    folder = folder.substr(0, folder.rfind('/') + 1);
+    return b->scheme + "://" + b->authority + folder + loc;
+}
+
+/// the address `host` resolves to, every one it resolves to checked public: HttpNotPublic for one that is not,
+/// HttpError for a name that does not resolve
+std::string public_address(const std::string& host) {
+#ifdef _WIN32
+    static const bool wsa = [] {   // (counted: the server's own socket use has started it too)
+        WSADATA d;
+        return WSAStartup(MAKEWORD(2, 2), &d) == 0;
+    }();
+    (void) wsa;
+#endif
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* found = nullptr;
+    if (host.empty() || getaddrinfo(host.c_str(), nullptr, &hints, &found) != 0 || found == nullptr)
+        throw HttpError("the server's name could not be resolved: " + host);
+    std::vector<std::string> addrs;
+    for (const addrinfo* a = found; a != nullptr; a = a->ai_next) {
+        char text[INET6_ADDRSTRLEN] = {};
+        const void* raw = a->ai_family == AF_INET    ? (const void*) &((const sockaddr_in*) a->ai_addr)->sin_addr
+                          : a->ai_family == AF_INET6 ? (const void*) &((const sockaddr_in6*) a->ai_addr)->sin6_addr
+                                                     : nullptr;
+        if (raw != nullptr && inet_ntop(a->ai_family, raw, text, sizeof text) != nullptr) addrs.emplace_back(text);
+    }
+    freeaddrinfo(found);
+    if (addrs.empty()) throw HttpError("the server's name could not be resolved: " + host);
+    for (const std::string& a : addrs)
+        if (!ip_is_public(a))
+            throw HttpNotPublic(host + " is a private or local address" + (a == host ? "" : " (" + a + ")"));
+    return addrs[0];
+}
+
+}   // namespace
+
+bool ip_is_public(const std::string& addr) {
+    unsigned char b[16];
+    if (inet_pton(AF_INET, addr.c_str(), b) == 1) return ipv4_is_public(b);
+    if (inet_pton(AF_INET6, addr.c_str(), b) != 1) return false;   // (a scoped "fe80::1%eth0" among them)
+    static const unsigned char v4_mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    static const unsigned char nat64[12] = {0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0};
+    static const unsigned char zero[12] = {};
+    if (std::memcmp(b, v4_mapped, 12) == 0 || std::memcmp(b, nat64, 12) == 0) return ipv4_is_public(b + 12);
+    return std::memcmp(b, zero, 12) != 0                 // ::/96: unspecified, loopback, IPv4-compatible
+           && (b[0] & 0xfe) != 0xfc                      // fc00::/7 unique local
+           && !(b[0] == 0xfe && (b[1] & 0x80) == 0x80)   // fe80::/10 link-local, fec0::/10 site-local
+           && b[0] != 0xff;                              // multicast
 }
 
 #ifdef _WIN32
@@ -53,9 +160,13 @@ struct Handle {
 
 }   // namespace
 
-HttpReply http_request(const std::string& method, const std::string& url, const HttpHeaders& headers,
-                       const std::string& body, double timeout_s, size_t max_bytes,
-                       const std::function<bool(std::string_view)>& on_data, bool follow) {
+/// one request (http_request), its redirects followed by WinHTTP where `follow`; `stop_at_redirect`: a redirect's
+/// reply is returned without its body read; `pin`: no use here (WinHTTP resolves the name itself)
+static HttpReply request_once(const std::string& method, const std::string& url, const HttpHeaders& headers,
+                              const std::string& body, double timeout_s, size_t max_bytes,
+                              const std::function<bool(std::string_view)>& on_data, bool follow, const std::string& pin,
+                              bool stop_at_redirect) {
+    (void) pin;
     const std::wstring wurl = widen(url);
     URL_COMPONENTS uc{};
     uc.dwStructSize = sizeof uc;
@@ -114,6 +225,8 @@ HttpReply http_request(const std::string& method, const std::string& url, const 
             }
         }
     }
+    if (stop_at_redirect && reply.status >= 300 && reply.status < 400 && !reply.header("location").empty())
+        return reply;
     size_t total = 0;
     std::string buf;
     for (;;) {
@@ -139,9 +252,12 @@ HttpReply http_request(const std::string& method, const std::string& url, const 
 
 #else
 
-HttpReply http_request(const std::string& method, const std::string& url, const HttpHeaders& headers,
-                       const std::string& body, double timeout_s, size_t max_bytes,
-                       const std::function<bool(std::string_view)>& on_data, bool follow) {
+/// one request (http_request), its redirects followed by httplib where `follow`; `stop_at_redirect`: a redirect's
+/// reply is returned without its body read; `pin`: the address the URL's host is reached at (none: it is resolved)
+static HttpReply request_once(const std::string& method, const std::string& url, const HttpHeaders& headers,
+                              const std::string& body, double timeout_s, size_t max_bytes,
+                              const std::function<bool(std::string_view)>& on_data, bool follow, const std::string& pin,
+                              bool stop_at_redirect) {
     const size_t scheme_end = url.find("://");
     if (scheme_end == std::string::npos) throw HttpError("not an http(s) URL: " + url);
     const size_t path_at = url.find('/', scheme_end + 3);
@@ -154,11 +270,13 @@ HttpReply http_request(const std::string& method, const std::string& url, const 
     cli.set_read_timeout(sec, usec);
     cli.set_write_timeout(sec, usec);
     cli.set_follow_location(follow);
+    if (const std::optional<UrlParts> u = split_url(url); u && !pin.empty() && pin != u->host)
+        cli.set_hostname_addr_map({{u->host, pin}});
     httplib::Headers h;
     for (const auto& [k, v] : headers) h.emplace(k, v);
     HttpReply reply;
     size_t total = 0;
-    bool too_big = false, stopped = false;
+    bool too_big = false, stopped = false, redirected = false;
     httplib::Request req;
     req.method = method;
     req.path = path;
@@ -169,7 +287,8 @@ HttpReply http_request(const std::string& method, const std::string& url, const 
         reply.reason = r.reason;
         reply.headers.clear();   // (a redirect's reply, where one came before it, is not this one's)
         for (const auto& [k, v] : r.headers) reply.headers.emplace_back(lower(k), v);
-        return true;
+        redirected = stop_at_redirect && r.status >= 300 && r.status < 400 && r.has_header("Location");
+        return !redirected;   // (a redirect's body is not read)
     };
     req.content_receiver = [&](const char* data, size_t n, uint64_t, uint64_t) {
         total += n;
@@ -188,12 +307,35 @@ HttpReply http_request(const std::string& method, const std::string& url, const 
     if (too_big) throw HttpError("the reply is larger than " + std::to_string(max_bytes) + " bytes");
     // (following redirects, httplib takes a 304 for one and fails it for its missing Location: its status and headers
     // are the reply, a conditional request's "not modified")
-    if (!res && !stopped && reply.status != 304)
+    if (!res && !stopped && !redirected && reply.status != 304)
         throw HttpError("the request failed: " + httplib::to_string(res.error()));
     return reply;
 }
 
 #endif
+
+HttpReply http_request(const std::string& method, const std::string& url, const HttpHeaders& headers,
+                       const std::string& body, double timeout_s, size_t max_bytes,
+                       const std::function<bool(std::string_view)>& on_data, bool follow, bool public_only) {
+    if (!public_only) return request_once(method, url, headers, body, timeout_s, max_bytes, on_data, follow, "", false);
+    // each hop's host checked before anything is sent to it, the connection pinned to the address checked
+    constexpr int kMaxRedirects = 10;
+    std::string at = url, verb = method, sent = body;
+    for (int hop = 0;; ++hop) {
+        const std::optional<UrlParts> u = split_url(at);
+        if (!u || (u->scheme != "http" && u->scheme != "https")) throw HttpError("not an http(s) URL: " + at);
+        const std::string addr = public_address(u->host);
+        HttpReply r = request_once(verb, at, headers, sent, timeout_s, max_bytes, on_data, false, addr, follow);
+        const std::string loc = r.header("location");
+        if (!follow || r.status < 300 || r.status >= 400 || r.status == 304 || loc.empty()) return r;
+        if (hop == kMaxRedirects) throw HttpError("too many redirects (over " + std::to_string(kMaxRedirects) + ")");
+        if (r.status == 303 || ((r.status == 301 || r.status == 302) && verb == "POST")) {
+            verb = "GET";   // (as browsers do)
+            sent.clear();
+        }
+        at = resolve_location(at, loc);
+    }
+}
 
 namespace {
 

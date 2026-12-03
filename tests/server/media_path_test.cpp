@@ -1,6 +1,7 @@
 // A picture's or video's file as a request names it (src/server/vision.hpp, media_file_path): paths and file:// URLs,
 // network shares (read on Windows as \\host\share\x, refused elsewhere), Windows' device paths refused in every
-// spelling. No file is opened.  (CPU only.)
+// spelling; and where the server's media_path lets it be read (media_path_file): any file without one or with "/", a
+// folder's files alone with a folder, ".." out of it refused.  No file is opened.  (CPU only.)
 #include "check.hpp"
 #include "vision.hpp"
 
@@ -10,6 +11,7 @@
 
 using lamina::device_path;
 using lamina::media_file_path;
+using lamina::media_path_file;
 using lamina::share_path;
 
 namespace {
@@ -18,6 +20,15 @@ namespace {
 std::string path_of(const std::string& source) {
     try {
         return media_file_path(source, "a video");
+    } catch (const std::invalid_argument& e) {
+        return std::string("refused: ") + e.what();
+    }
+}
+
+/// the file media_path_file lets be read under `media_path`, or "refused: <its message>"
+std::string under(const std::string& media_path, const std::string& source) {
+    try {
+        return media_path_file(source, media_path, "an image");
     } catch (const std::invalid_argument& e) {
         return std::string("refused: ") + e.what();
     }
@@ -67,6 +78,42 @@ int main() {
         CHECK(refused(device, "names a device"));
     CHECK(!share_path("\\\\") && !share_path("C:\\x") && !share_path("/x") && share_path("//pc/Films"));
     CHECK(device_path("\\??\\UNC\\pc\\x") && !device_path("\\\\pc\\x") && !device_path("C:/x"));
+
+    // the server's media_path: none (the default) and "/" (and "\\") take any file, on every system
+    for (const char* any : {"", "/", "\\"}) {
+        CHECK(under(any, "clips/a.png") == "clips/a.png");   // (relative: from the server's folder, as before)
+#ifdef _WIN32
+        CHECK(under(any, "E:/Films/x.png") == "E:/Films/x.png");
+        CHECK(under(any, "file:///D:/x.png") == "D:/x.png");
+        CHECK(under(any, "\\\\pc\\Films\\x.png") == "\\\\pc\\Films\\x.png");
+#else
+        CHECK(under(any, "/etc/x.png") == "/etc/x.png");
+        CHECK(under(any, "file:///home/u/a%20b.png") == "/home/u/a b.png");
+#endif
+    }
+    // a folder: its files and its subfolders' alone, a relative path from it, ".." resolved before the check
+#ifdef _WIN32
+    const std::string dir = "D:\\Media", sep = "\\";
+    CHECK(under(dir, "d:/media/Pics/x.png") == "d:\\media\\Pics\\x.png");   // (no case on Windows)
+    CHECK(under(dir, "file:///D:/Media/x.png") == "D:\\Media\\x.png");
+    CHECK(under(dir, "E:/Media/x.png").rfind("refused: ", 0) == 0);
+    CHECK(under(dir, "\\\\pc\\Media\\x.png").rfind("refused: ", 0) == 0);
+#else
+    const std::string dir = "/srv/media", sep = "/";
+    CHECK(under(dir, "file:///srv/media/a%20b.png") == "/srv/media/a b.png");
+    CHECK(under(dir, "/srv/Media/x.png").rfind("refused: ", 0) == 0);   // (case counts here)
+#endif
+    CHECK(under(dir, dir + sep + "x.png") == dir + sep + "x.png");
+    CHECK(under(dir + sep, dir + sep + "sub" + sep + "x.png") == dir + sep + "sub" + sep + "x.png");
+    CHECK(under(dir, "sub" + sep + "x.png") == dir + sep + "sub" + sep + "x.png");
+    CHECK(under(dir, dir + sep + "sub" + sep + ".." + sep + "x.png") == dir + sep + "x.png");
+    CHECK(under(dir, dir + sep + ".." + sep + "etc" + sep + "x.png").find("is outside the folder") !=
+          std::string::npos);
+    CHECK(under(dir, ".." + sep + "x.png").find("is outside the folder") != std::string::npos);
+    CHECK(under(dir, dir + "2" + sep + "x.png").find("is outside the folder") != std::string::npos);   // a sibling
+    CHECK(under(dir, dir).find("is outside the folder") != std::string::npos);   // (the folder itself is no file)
+    CHECK(under(dir, "\\\\.\\pipe\\x").find("names a device") != std::string::npos);
+    CHECK(under(dir, "").rfind("refused: ", 0) == 0);
 
     if (fails) std::fprintf(stderr, "%d failed\n", fails);
     else std::fprintf(stderr, "media_path_test: ok\n");

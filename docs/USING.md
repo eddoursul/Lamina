@@ -190,7 +190,8 @@ but the embedding, the router and the routed experts; activated LoRA (aLoRA) ada
 ## Pictures
 
 With an image projector beside the model (or a config's `vision` section), OpenAI `image_url` parts and Anthropic
-`image` blocks (base64 data, http(s) URLs or file paths) go through the server's image encoder and reach the model as up
+`image` blocks (base64 data, http(s) URLs or file paths: [Local files and private
+addresses](#local-files-and-private-addresses)) go through the server's image encoder and reach the model as up
 to 1,024 tokens each in the presets (a 640x480 photo is ~300; Inkling 2 Mini's are not resized: a token a 40 x 40 px
 patch, up to 4,096). JPEG, PNG, BMP and GIF are read as they are; under Windows WebP, TIFF, AVIF and others are
 converted to PNG first (Windows' decoders), elsewhere refused. A picture is encoded once, also when a chat app sends it
@@ -205,7 +206,8 @@ encoder's folder while it runs, up to 4 GiB, the least recently used leaving fir
 (`"code": "media_not_found"`) for one it no longer has, which is then uploaded again. A request naming such an upload
 in its last turn gets a 400 that says so; in an earlier turn (the web app's saved chats keep their references, not the
 files) the server uses the picture's encoded rows while it holds them, and where it holds neither those nor the upload,
-the reference takes its place as text, as an earlier turn's URL does ([Videos](#videos)). On Windows a file path can be a network share's (`\\host\share\x.png` or `file://host/share/x.png`),
+the reference takes its place as text, as an earlier turn's URL does ([Videos](#videos)). On Windows a file path can
+be a network share's (`\\host\share\x.png` or `file://host/share/x.png`; with `--media-path`, the share's folder),
 read with the account the server runs under; elsewhere, mount the share and name the file by its path there.
 
 By default the encoder runs on the engine's main GPU in VRAM it borrows from the engine for each new picture, so the
@@ -253,6 +255,24 @@ A 3:42 film at 720p comes to ~13,300 prompt tokens with the Qwen models and ~57,
 once and kept (up to 32 videos or 4 GiB of encoded rows), also when a chat app sends it again every turn, and the next
 turn of the conversation reads only what follows it, and so does another question about it in a new conversation.
 The web app attaches videos of up to 250 MB and uploads each once ([Pictures](#pictures)): a turn carries a reference.
+
+## Local files and private addresses
+
+A request can name a picture or video by a file of the server's computer: its path or a `file://` URL. Listening on
+this computer alone (`127.0.0.1`, the default), the server reads any file its account can read. Listening beyond it
+(`--host 0.0.0.0` or a network address), it reads none, so that a client on the network cannot have it read the
+computer's files, and says so as it starts; clients send the bytes then (a `data:` URL or an upload, `POST
+/v1/media`). `--media-path DIR` (the config's `media_path`) lets requests name the files in one folder and the folders
+inside it, either way: a relative path from it (`..` resolved first; a symbolic link inside it is followed);
+`--media-path /` any file, on Windows too (every drive and network share). The model list (`GET /v1/models`) gives the
+folder as the model's `meta.media_path` (`""` where no file is read; absent where any is), so a client on the same
+computer can tell whether to send a path or upload the file (pi-watch-video does).
+
+An http(s) URL of a picture or video is fetched only from a public address: a host that resolves to this computer, a
+private network (10/8, 172.16/12, 192.168/16, fc00::/7), link-local addresses (169.254/16, where cloud servers answer
+with their metadata) or carrier-grade NAT is refused before anything is sent to it, and so is a redirect to one.
+`--media-allow-private-urls` (`media_allow_private_urls`) lifts this, for pictures on the local network (a NAS, a
+camera). The connection goes to the address that was checked (on Windows, WinHTTP resolves the name again itself).
 
 ## Image generation
 
@@ -341,6 +361,9 @@ put a reverse proxy in front of it.
   name when it listens beyond it), against DNS rebinding; `"allowed_hosts"` (or `LAMINA_ALLOWED_HOSTS`) adds others.
 - **Web pages without a key**: a browser's `POST` to `/v1/*` from a page other than the server's own, localhost, an
   allowed host or a trusted origin gets 403; clients that send no `Origin` (curl, the SDKs) are not affected.
+- **Local files and addresses**: listening beyond this PC, the server reads no file a request names as a picture or
+  video unless `--media-path` names a folder for them (`/`: any). Picture and video URLs reach public addresses alone
+  unless `--media-allow-private-urls` ([Local files and private addresses](#local-files-and-private-addresses)).
 
 ## The config
 

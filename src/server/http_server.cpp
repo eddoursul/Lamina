@@ -245,6 +245,10 @@ void get_models(Exchange& x) {
                                          : svc.vision->video_refusal().empty() ? json::array({"text", "image", "video"})
                                                                                : json::array({"text", "image"})},
                     {"output_modalities", json::array({"text"})}}}};
+    // the folder whose files alone a request may name (absent, or "/": any file; "": none), so that a client on this
+    // computer sends a file's path where the server reads it, and uploads it where not (pi-watch-video)
+    if (svc.vision != nullptr && (!svc.vision->media_path().empty() || !svc.vision->local_files()))
+        model["meta"]["media_path"] = svc.vision->local_files() ? svc.vision->media_path() : "";
     if (!loaded && (svc.idle_unload_s || svc.engine->unloaded())) {
         model["status"] = {{"value", "unloaded"}};   // like llama-server's router: listed, loads on use
         loaded = true;

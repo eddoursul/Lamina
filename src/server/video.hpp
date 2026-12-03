@@ -22,6 +22,10 @@
 namespace lamina {
 
 inline constexpr int kVideoFetchTimeoutS = 600;   ///< a video URL's download: its connection and each read
+/// what a picture's or video's URL refused for its host's address adds (HttpNotPublic's text before it)
+inline constexpr const char* kPrivateUrlsHint =
+    "; this server fetches pictures and videos from such addresses only with --media-allow-private-urls (the "
+    "config's \"media_allow_private_urls\")";
 
 /// ffmpeg and ffprobe, or why there are none
 struct FfmpegTools {
@@ -53,9 +57,10 @@ struct VideoDownload {
 /// An http(s) URL's video, its GET carrying `validators` (a conditional request's If-None-Match and If-Modified-Since),
 /// at most `max_bytes`: held in RAM until it is whole, then a temporary file of `dir` as a data: URL's bytes are
 /// (`stream_dir` empty), or streamed into a temporary file of `stream_dir` and hashed as it arrives.  Its key: the
-/// bytes' hash, either way.  std::invalid_argument when it cannot be read or is larger.
+/// bytes' hash, either way.  `public_only`: its host (and each redirect's) a public address (http_request).
+/// std::invalid_argument when it cannot be read, is larger, or its host is refused.
 VideoDownload download_video(const std::string& url, const HttpHeaders& validators, uint64_t max_bytes,
-                             const std::string& dir, const std::string& stream_dir);
+                             const std::string& dir, const std::string& stream_dir, bool public_only = true);
 
 /// what ffprobe reports of the first video stream
 struct VideoInfo {
