@@ -1,6 +1,8 @@
 // tests/ngram/ple_reader_test.cpp - the direct SSD row reader against ground truth.
 //
-//   ple_reader_test --selftest [--dir D]        synthetic table file; CPU and disk only, no model, no GPU
+//   ple_reader_test --selftest [--dir D]        synthetic table file; CPU and disk only, no model, no GPU; DirectFile's
+//                                               contract first; under Linux all of it through io_uring (where the
+//                                               kernel gives it), then again through the threads
 //   ple_reader_test --gguf TABLE [--rows N]     the real table (the GGUF that holds it): Direct vs Mmap for N
 //                                               random rows (+ the 16 rows of every token in --tokens FILE),
 //                                               with read latencies
@@ -377,6 +379,100 @@ void ahead_slots_hold_their_rows(const std::string& dir, const Format& f) {
     std::filesystem::remove(path);
 }
 
+/// DirectFile's own contract, on a file of 37 pages and 1,000 bytes whose 8-byte words hold their own offsets: more
+/// reads than the depth (the rest wait their turn), each completed once with its bytes, the last page short at the end
+/// of the file and a read past it empty, a tag of wake()'s refused, wake() ending a wait with nothing in flight, a
+/// timed wait ending empty after its time, and close() with reads out.
+void direct_file_contract(const std::string& dir) {
+    namespace pf = lamina::platform;
+    constexpr uint32_t P = pf::DirectFile::alignment();
+    constexpr uint64_t kSize = 37ull * P + 1000;
+    constexpr int kReads = 38, kDepth = 4;
+    const std::string path = dir + "/direct_file_selftest.bin";
+    {
+        std::ofstream out(path, std::ios::binary);
+        for (uint64_t at = 0; at < kSize; at += 8) out.write((const char*) &at, 8);
+        if (!out) {
+            CHECK(false, "DirectFile: cannot write %s", path.c_str());
+            return;
+        }
+    }
+    uint8_t* buf = (uint8_t*) pf::DirectFile::alloc_aligned((size_t) (kReads + 1) * P);
+    {
+        pf::DirectFile f;
+        std::string err;
+        if (!f.open(path, err, kDepth)) {
+            CHECK(false, "DirectFile: open: %s", err.c_str());
+            pf::DirectFile::free_aligned(buf);
+            return;
+        }
+        const std::string way = f.way();
+        CHECK(f.size() == kSize, "DirectFile (%s): size %llu, not %llu", way.c_str(), (unsigned long long) f.size(),
+              (unsigned long long) kSize);
+        for (int i = 0; i <= kReads; ++i)   // the last one past the end of the file
+            CHECK(f.submit((uint64_t) i * P, buf + (size_t) i * P, P, (uint64_t) i, err),
+                  "DirectFile (%s): read %d: %s", way.c_str(), i, err.c_str());
+        std::vector<int> seen(kReads + 1, 0);
+        for (int got = 0; got <= kReads && !g_fail;) {
+            pf::Completion c[8];
+            const int n = f.wait(c, 8, 5000);
+            CHECK(n > 0, "DirectFile (%s): a wait of 5 s ended empty, %d of %d reads in", way.c_str(), got, kReads + 1);
+            for (int k = 0; k < n && !g_fail; ++k) {
+                if (c[k].tag == pf::DirectFile::WAKE_TAG) continue;
+                const uint64_t t = c[k].tag;
+                const uint32_t want = t < (uint64_t) kReads - 1 ? P : t == (uint64_t) kReads - 1 ? 1000 : 0;
+                CHECK(t <= (uint64_t) kReads && c[k].ok && c[k].bytes == want,
+                      "DirectFile (%s): read %llu: ok %d, %u bytes, want %u", way.c_str(), (unsigned long long) t,
+                      (int) c[k].ok, c[k].bytes, want);
+                if (g_fail) break;
+                ++seen[t];
+                ++got;
+                for (uint32_t w = 0; w < c[k].bytes; w += 8) {
+                    uint64_t v = 0;
+                    std::memcpy(&v, buf + t * P + w, 8);
+                    if (v != t * P + w) {
+                        CHECK(false, "DirectFile (%s): read %llu holds %llu at %u", way.c_str(), (unsigned long long) t,
+                              (unsigned long long) v, w);
+                        break;
+                    }
+                }
+            }
+            if (n == 0) break;
+        }
+        for (int i = 0; i <= kReads && !g_fail; ++i)
+            CHECK(seen[i] == 1, "DirectFile (%s): read %d completed %d times", way.c_str(), i, seen[i]);
+        err.clear();
+        CHECK(!f.submit(0, buf, P, pf::DirectFile::WAKE_TAG, err) && !err.empty(),
+              "DirectFile (%s): a read with wake()'s tag was queued", way.c_str());
+        // wake() ends a wait with nothing in flight
+        std::thread waker([&f] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            f.wake();
+        });
+        pf::Completion c[4];
+        int n = f.wait(c, 4, -1);
+        waker.join();
+        CHECK(n == 1 && c[0].tag == pf::DirectFile::WAKE_TAG,
+              "DirectFile (%s): the wait ended with %d completions, "
+              "not the wake",
+              way.c_str(), n);
+        // a timed wait with nothing in flight ends empty after its time
+        const double t0 = now_us();
+        n = f.wait(c, 4, 100);
+        const double ms = (now_us() - t0) / 1000.0;
+        CHECK(n == 0 && ms >= 90 && ms < 2000, "DirectFile (%s): a wait of 100 ms ended after %.0f ms with %d",
+              way.c_str(), ms, n);
+        // close() with reads out: it returns once they are done (their buffer is freed after it)
+        for (int i = 0; i < 16; ++i)
+            CHECK(f.submit((uint64_t) i * P, buf + (size_t) i * P, P, (uint64_t) i, err), "%s", err.c_str());
+        f.close();
+        CHECK(!f.is_open() && std::string(f.way()).empty(), "DirectFile (%s): open after close", way.c_str());
+        if (g_fail == 0) std::printf("DirectFile through %s (depth %d): OK\n", way.c_str(), kDepth);
+    }
+    pf::DirectFile::free_aligned(buf);
+    std::filesystem::remove(path);
+}
+
 void all_formats_round_trip(const std::string& dir) {
     rows_match_ggml();
     bad_tables_are_refused(dir);
@@ -682,10 +778,21 @@ int main(int argc, char** argv) {
         }
     }
     if (self) {
-        all_formats_round_trip(dir);   // every format, every I/O mode, vs ple_dequant_row
-        if (g_fail != 0) return 1;
-        for (const Format& f : kFormats)
-            if (const int r = selftest(dir, f.row_bytes); r != 0) return r;
+#if defined(__linux__)
+        const char* ways[] = {"1", "0"};   // LAMINA_IO_URING: io_uring where the kernel gives it, then the threads
+#else
+        const char* ways[] = {""};
+#endif
+        for ([[maybe_unused]] const char* uring : ways) {
+#if defined(__linux__)
+            setenv("LAMINA_IO_URING", uring, 1);
+#endif
+            direct_file_contract(dir);
+            all_formats_round_trip(dir);   // every format, every I/O mode, vs ple_dequant_row
+            if (g_fail != 0) return 1;
+            for (const Format& f : kFormats)
+                if (const int r = selftest(dir, f.row_bytes); r != 0) return r;
+        }
         return 0;
     }
     if (!gguf.empty()) return real(gguf, rows, tokens, inflight, direct_first, direct_only, sync_submit);

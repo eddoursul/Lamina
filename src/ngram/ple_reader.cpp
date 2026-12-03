@@ -358,7 +358,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
         err = "PleReader: row_bytes must be 1..4096";
         return false;
     }
-    if (!impl_->file.open(path, err)) return false;
+    if (!impl_->file.open(path, err, max_inflight)) return false;
     impl_->row_bytes = row_bytes;
     if (table_offset + n_rows * (uint64_t) row_bytes > impl_->file.size()) {
         err = "PleReader: the table extends past the end of " + path;

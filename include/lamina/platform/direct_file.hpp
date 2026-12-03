@@ -2,8 +2,10 @@
 //
 // The n-gram table (26.8 GiB) stays on the SSD and must never occupy RAM, including the OS file cache. A memory
 // map cannot promise that; an unbuffered read can. On Windows this is FILE_FLAG_NO_BUFFERING | OVERLAPPED with
-// an I/O completion port; on Linux, O_DIRECT preads.  Both issue the reads from a small thread pool (submit only
-// queues), so many reads are in flight: LAMINA_IO_THREADS sets its size (default 4 on Windows, 16 on Linux).
+// an I/O completion port, the reads issued from a small thread pool (submit only queues; LAMINA_IO_THREADS sets its
+// size, default 4).  On Linux, O_DIRECT reads through io_uring (Linux 5.11 and later), the kernel holding each as it
+// is submitted; where io_uring is missing, refused (a notice says why) or turned off (LAMINA_IO_URING=0), threads of
+// blocking preads, one a read in flight (LAMINA_IO_THREADS, else as many as `open`'s depth, at most 64).
 //
 // Contract of every read: offset, length and buffer address are multiples of `alignment()` (4096 here).
 // Reads past end of file return the bytes that exist; `Completion::bytes` says how many.
@@ -27,14 +29,18 @@ public:
     DirectFile(const DirectFile&) = delete;
     DirectFile& operator=(const DirectFile&) = delete;
 
-    bool open(const std::string& path, std::string& err);
+    /// `depth`: the reads the caller keeps in flight at most; under Linux the reads past it wait in the order
+    /// submitted until completions make room.
+    bool open(const std::string& path, std::string& err, uint32_t depth = 64);
     void close();
     bool is_open() const;
     uint64_t size() const;
+    /// How the reads go: "io_uring" or "threads" (Linux), "overlapped" (Windows); "" while closed.
+    const char* way() const;
     static constexpr uint32_t alignment() { return 4096; }
 
-    /// Queue one read. Returns false (and sets `err`) if the request could not be queued; a queued request
-    /// always produces exactly one completion.
+    /// Queue one read; `tag` is any value but WAKE_TAG. Returns false (and sets `err`) if the request could not be
+    /// queued; a queued request always produces exactly one completion.
     bool submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err);
 
     /// Wait for up to `max` completions; returns how many were written to `out`. `timeout_ms` < 0 waits

@@ -159,15 +159,15 @@ void PleTable::Impl::load() {
     const auto t0 = std::chrono::steady_clock::now();
     const uint64_t a0 = table_offset & ~(uint64_t) (DirectFile::alignment() - 1);
     const uint64_t need = table_offset + n_rows * (uint64_t) row_bytes - a0;
+    constexpr uint32_t kChunk = 8u << 20;
+    constexpr int kDepth = 4;
     DirectFile f;
     std::string err;
-    if (!f.open(path, err)) {
+    if (!f.open(path, err, kDepth)) {
         ram_note = "PLE table in RAM: " + err;
         std::fprintf(stderr, "lamina: %s\n", ram_note.c_str());
         return;
     }
-    constexpr uint32_t kChunk = 8u << 20;
-    constexpr int kDepth = 4;
     uint64_t next = 0, got = 0;
     int inflight = 0;
     bool ok = true;

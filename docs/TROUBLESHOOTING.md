@@ -179,6 +179,13 @@ model file (Qwen3.8-Flash-Next's PLE table, Hy4-flash's Engram table) or the dis
 without unbuffered reads (tmpfs before Linux 6.6, eCryptfs, some FUSE mounts): the engine reads it through the page
 cache, which keeps a copy of what it reads in RAM. A model on a disk's own file system (ext4, XFS, Btrfs) avoids it.
 
+**Linux: "io_uring refused (...): the tables' reads from the drive go through N threads ...".** Qwen3.8-Flash-Next's
+PLE table and Hy4-flash's Engram table stay on the drive and are read a row at a time, a prompt chunk's rows at once.
+Through io_uring the kernel holds every read the engine has out (256); the system refused it for the reason the line
+gives (a container's default seccomp profile, Docker's among them; `kernel.io_uring_disabled`; a kernel before 5.11),
+so threads read them, one read a thread (64). The engine runs as it did; those models' prompts read their rows
+more slowly (here a 16K-token prompt of Hy4-flash's took 5% longer). The line ends with what lets io_uring through.
+
 **Linux: "madvise(MADV_DONTFORK) refused for the experts' RAM: ...".** The kernel refused to keep the pinned experts out
 of the programs the server starts (nvidia-smi, an MCP server, image generation): each such program takes a copy of
 them while it starts, as much RAM again.
