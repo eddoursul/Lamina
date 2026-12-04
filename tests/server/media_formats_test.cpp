@@ -127,16 +127,16 @@ int main() {
         std::string err;
         CHECK(f.open(k_anim_webp, sizeof k_anim_webp, err) && f.width() == 4 && f.height() == 2 && f.frames() == 3);
         CHECK(f.durations() == std::vector<int>({100, 100, 300}));
-        const auto px = [](const lamina::vision::Rgb& r) {
+        const auto rgb = [](const lamina::vision::Rgb& r) {
             V v;
             for (size_t i = 0; i + 2 < r.px.size(); i += 3) v.push_back({r.px[i], r.px[i + 1], r.px[i + 2]});
             return v;
         };
         lamina::vision::Rgb a, b, c, d;
-        CHECK(f.next(a, err) && px(a) == red);
+        CHECK(f.next(a, err) && rgb(a) == red);
         const std::vector<int> R = {255, 0, 0}, G = {0, 255, 0};
-        CHECK(f.next(b, err) && px(b) == V({R, R, G, G, R, R, G, G}));
-        CHECK(f.next(c, err) && px(c) == V(8, {0, 0, 255}));
+        CHECK(f.next(b, err) && rgb(b) == V({R, R, G, G, R, R, G, G}));
+        CHECK(f.next(c, err) && rgb(c) == V(8, {0, 0, 255}));
         CHECK(!f.next(d, err));
         lamina::vision::WebpFrames still;
         CHECK(still.open(k_still_webp, sizeof k_still_webp, err) && still.durations() == std::vector<int>({0}));
