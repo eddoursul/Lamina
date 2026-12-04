@@ -1112,6 +1112,18 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     add_executable(params_test tests/server/params_test.cpp)
     target_link_libraries(params_test PRIVATE lamina_server_core)
     add_test(NAME params_test COMMAND params_test)
+    # the admission gates: a line's order, its waits, cancels and deadlines, the short-first tier (CPU only)
+    add_executable(fifo_gate_test tests/server/fifo_gate_test.cpp)
+    target_link_libraries(fifo_gate_test PRIVATE lamina_server_core)
+    add_test(NAME fifo_gate_test COMMAND fifo_gate_test)
+    # the batch path's wait for the control lines while the engine starts again: kept, beating, asleep (CPU only)
+    add_executable(queue_restart_test tests/server/queue_restart_test.cpp)
+    target_link_libraries(queue_restart_test PRIVATE lamina_server_core)
+    add_test(NAME queue_restart_test COMMAND queue_restart_test)
+    # the batch path's line for a free slot against a scripted engine: the front claims, the rest sleep (CPU only)
+    add_executable(queue_slot_test tests/server/queue_slot_test.cpp)
+    target_link_libraries(queue_slot_test PRIVATE lamina_server_core)
+    add_test(NAME queue_slot_test COMMAND queue_slot_test)
     # lamina bench against a scripted server of its own: the suite, the report, the redaction, the comparison (CPU only)
     add_executable(bench_test tests/server/bench_test.cpp)
     target_link_libraries(bench_test PRIVATE lamina_server_core)
@@ -1188,7 +1200,7 @@ if(LAMINA_BUILD_TESTS)
              control_vector_test hy4_file_check_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test
              arena_read_test tokens_file_test vision_records_test deterministic_adapt_help platform_memory_test
              platform_spill_test pretokenize_parity tokenizer_test sha256_base64_test
-             ple_reader_selftest model_config_test params_test bench_test remote_model_test media_path_test media_cache_test ffmpeg_version_test media_formats_test http_fresh_test
+             ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test ffmpeg_version_test media_formats_test http_fresh_test
              engine_peer_test prometheus_test
              cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test)
     if(TEST ${_t})

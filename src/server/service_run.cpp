@@ -20,7 +20,7 @@ constexpr double kKeepaliveS = kBeatS;   // a held-back tool argument leaves the
 constexpr int64_t kAnswerRoomMinCap = 1024, kAnswerReserveMin = 512;
 constexpr int64_t kAnswerRoomSayMax = 32768;   // a thinking limit for the answer's room is said for caps up to this
 constexpr size_t kHistoryKeep = 500;           // /v1/history's finished requests, the newest
-constexpr int kTurnPollMs = 250;               // a request waiting for the turn looks at its cancel this often
+constexpr double kTurnPollS = 0.25;            // a request waiting for the turn looks at its cancel this often
 constexpr int kJobSlotsPollMs = 250;           // an exclusive job's wait for the batch slots' requests
 constexpr int64_t kLoopCheckEvery = 512;
 constexpr double kLoopCoverage = 0.25;
@@ -39,15 +39,16 @@ int64_t answer_reserve(int64_t max_new) { return std::min(std::max(kAnswerReserv
 
 }   // namespace
 
-std::unique_lock<std::timed_mutex> Service::turn(Cancel* cancel) {
-    std::unique_lock<std::timed_mutex> held(fifo_, std::defer_lock);
-    if (cancel == nullptr) {
-        held.lock();
-        return held;
-    }
-    while (!held.try_lock_for(std::chrono::milliseconds(kTurnPollMs)))
-        if (cancel->is_set()) throw ClientGone();
-    return held;
+Hold Service::turn(Cancel* cancel) {
+    // a request's picture encoded before its generation waits from when the request came, as its generation does
+    const auto [seq, at] = cancel != nullptr ? cancel->turn_place(turn_tickets, mono_s(), false)
+                                             : std::pair<uint64_t, double>(turn_tickets.fetch_add(1), mono_s());
+    Ticket place{engine_turn_, std::nullopt, 0, true, seq, at};
+    if (cancel == nullptr) return engine_turn_.acquire(place).first;
+    auto [held, why] =
+        engine_turn_.acquire(place, FifoGate::Hooks{.tick_s = kTurnPollS, .tick = [&] { return !cancel->is_set(); }});
+    if (why != Abort::kNone) throw ClientGone();
+    return std::move(held);
 }
 
 bool Service::slots_busy() {
@@ -104,8 +105,8 @@ void Service::exclusive_job(Cancel* cancel, const std::string& phase, const std:
 }
 
 bool Service::load_idle() {
-    auto held = try_turn();
-    if (!held.owns_lock()) return false;
+    const Hold held = try_turn();
+    if (!held) return false;
     {
         std::lock_guard<std::mutex> lk(status_mu);
         if (status.cur.busy || status.queued) return false;
@@ -635,7 +636,7 @@ private:
     const std::string request_id;
     std::optional<double> deadline;
     bool queued_counted = true;
-    std::unique_lock<std::timed_mutex> turn;
+    Hold turn;   // the engine's single turn (solo): given back once the request's records are written (run())
     double last_print = 0;
     std::vector<int32_t> prompt;
     int64_t thought = 0;   // the reasoning tokens so far (the budget's count)
@@ -675,7 +676,7 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
       force(std::move(force_)), sink(sink_), parser(make_output_parser(svc.tok.form.blocks() != nullptr, p.thinking,
                                                                        tools_, true, svc.opt.tool_call_recovery)),
       detok(svc.tok), tr(trace), waiting(mono_s()), par(svc.engine->batch() > 0), st(par ? own_st : svc.status.cur),
-      rt(par ? own_rate : svc.rate), request_id(random_hex(12)), turn(svc.fifo_, std::defer_lock) {
+      rt(par ? own_rate : svc.rate), request_id(random_hex(12)) {
     // the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
     // apps; the request's own fields win over all of them (a scored one, /v1/choose, reads the model's own logits)
     json defaults = model_card_sampling(s.opt.model_arch, thinking);
@@ -782,42 +783,34 @@ void Service::Generation::outer_finally() {
 }
 
 bool Service::Generation::wait_turn() {
-    try {
-        if (!par) {
-            // #1619: a request waiting for the single turn sends a keep-alive every kQueueBeatS; a client that left
-            // while queued gives its place up
-            while (!turn.owns_lock()) {
-                if (cancel.is_set()) throw QueueCancelled();
-                const double left = deadline ? *deadline - mono_s() : kQueueBeatS;
-                if (left <= 0) throw QueueWaitExpired();
-                if (turn.try_lock_for(std::chrono::duration<double>(std::min(kQueueBeatS, left)))) {
-                    if (cancel.is_set()) throw QueueCancelled();
-                    if (deadline && mono_s() >= *deadline) throw QueueWaitExpired();
-                } else if (!sink(SinkKind::kPing, nullptr, nullptr)) {
-                    leaving = true;
-                    outer_finally();
-                    return false;
-                }
-            }
-        }
-    } catch (const QueueCancelled&) {
-        if (turn.owns_lock()) turn.unlock();
-        outer_finally();
-        sink(SinkKind::kDone,
-             json{{"finish", "cancel"},
-                  {"completion_tokens", 0},
-                  {"reused", 0},
-                  {"timings", nullptr},
-                  {"reasoning_tokens", 0},
-                  {"reasoning_recoveries", 0}},
-             nullptr);
+    if (par) return true;
+    // the single turn, in the order the requests came (the route's stamp: its first round; a later round of a tool
+    // loop at the line's back). #1619: a keep-alive every kQueueBeatS meanwhile; a client that left while queued
+    // gives its place up
+    const auto [seq, at] = cancel.turn_place(s.turn_tickets, mono_s(), true);
+    Ticket place{s.engine_turn_, deadline, 0, true, seq, at};
+    auto [held, why] =
+        s.engine_turn_.acquire(place, FifoGate::Hooks{.tick_s = kQueueBeatS,
+                                                      .beat_s = kQueueBeatS,
+                                                      .tick = [&] { return !cancel.is_set(); },
+                                                      .beat = [&] { return sink(SinkKind::kPing, nullptr, nullptr); }});
+    turn = std::move(held);
+    if (why == Abort::kNone) return true;
+    outer_finally();
+    if (why == Abort::kExpired) throw QueueWaitExpired();
+    if (!cancel.is_set()) {   // the keep-alive found the client gone
+        leaving = true;
         return false;
-    } catch (const QueueWaitExpired&) {
-        if (turn.owns_lock()) turn.unlock();
-        outer_finally();
-        throw;
     }
-    return true;
+    sink(SinkKind::kDone,
+         json{{"finish", "cancel"},
+              {"completion_tokens", 0},
+              {"reused", 0},
+              {"timings", nullptr},
+              {"reasoning_tokens", 0},
+              {"reasoning_recoveries", 0}},
+         nullptr);
+    return false;
 }
 
 void Service::Generation::bookkeeping() {
@@ -910,7 +903,7 @@ void Service::Generation::start() {
     if (!par) {
         s.ensure_loaded();
     } else if (!(s.loaded() && !(s.vision != nullptr && !s.vision->alive()))) {
-        std::lock_guard<std::timed_mutex> load_turn(s.fifo_);
+        const Hold load_turn = s.turn();
         s.ensure_loaded();
     }
     {
@@ -1336,12 +1329,14 @@ void Service::Generation::run() {
     } catch (...) {
         if (finish == "length") finish = "error";
         bookkeeping();
-        if (turn.owns_lock()) turn.unlock();
+        turn.release();
         outer_finally();
         throw;
     }
+    // the turn given back where the engine is done with the request: after its records (solo, `st` is the shared
+    // status the next request rewrites), before the reply's end goes to the client (a slow reader holds no one up)
     bookkeeping();
-    if (turn.owns_lock()) turn.unlock();
+    turn.release();
     outer_finally();
     if (leaving) return;   // nothing more is sent to a client that left
     reply_end();

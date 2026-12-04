@@ -10,6 +10,7 @@
 #pragma once
 
 #include "config.hpp"
+#include "fifo.hpp"
 #include "json.hpp"
 #include "process.hpp"
 #include "sync.hpp"
@@ -19,7 +20,6 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
-#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -77,10 +77,6 @@ struct DoneFigures {
     json expert_tiers = nullptr;          ///< TIERS' fields (null: no TIERS line)
 };
 
-/// a client left while its request waited for the engine
-struct QueueCancelled : std::runtime_error {
-    QueueCancelled() : std::runtime_error("the client disconnected while waiting for the engine") {}
-};
 /// a request waited longer than the queue's deadline for its first turn
 struct QueueWaitExpired : std::runtime_error {
     QueueWaitExpired() : std::runtime_error("the inference queue wait deadline expired; retry later") {}
@@ -185,7 +181,7 @@ public:
     virtual uint64_t done_count() const { return dones.load(); }
     /// --batch: each slot - kSlotIdle (the tokens it holds), kSlotReading or kSlotDecoding (null without batch slots)
     virtual json slots_view() { return nullptr; }
-    /// --batch: requests waiting for the control lines, and those that gave them back to wait for a slot
+    /// --batch: the requests waiting for the control lines, and those waiting for a free slot (the two lines' lengths)
     virtual std::pair<int, int> admission() { return {0, 0}; }
     /// the Monitor's Conversation cache card: the running engine's last CACHE line and `active` (null: the cache is
     /// off, or no engine runs)
@@ -278,6 +274,29 @@ public:
     std::pair<int, int> admission() override;
     json cache_view() override;
 
+protected:
+    // ---- --batch: a request's waits for the control lines and a slot, in their lines' order (engine_batch.cpp; the
+    // tests drive them without an engine's requests)
+    /// a batch slot claimed: its number, and the engine run it is of (a restart's slots are new ones)
+    struct SlotClaim {
+        int slot;
+        int run;
+    };
+    /// the control lines (one prompt read or admission at a time) into `ctl`, with heartbeats; false: the client left
+    /// (or `beat` said so). `re_admission`: a request that had them before (admit_tier ranks it behind the first asks).
+    /// An engine restarting as the lines come keeps them, and the request its place, until it is up; EngineDied when
+    /// nobody starts it, QueueWaitExpired at the request's queue deadline
+    bool take_control(Cancel& cancel, size_t plen, Hold& ctl, bool re_admission, const std::function<bool()>& beat);
+    /// a free batch slot for `prompt`: the slot line's front claims the one pick_slot chooses. `ctl` is given back
+    /// while it waits (the requests in slots read and admit through it); `re_entry`: a request that had a slot before;
+    /// none: the client left; QueueWaitExpired at the request's queue deadline
+    std::optional<SlotClaim> wait_for_slot(Cancel& cancel, Hold& ctl, const std::vector<int32_t>& prompt, bool re_entry,
+                                           const std::function<bool()>& beat);
+    void free_slot(int b);
+    DoneFigures& figures();   ///< where parse_done writes: `last`, or this thread's with batch slots
+    void apply_bdone(const std::vector<std::string>& f);
+    double queue_beat_s_ = kBeatS;   ///< a waiting request's heartbeat
+
 private:
     void start();
     void send(const std::string& line);
@@ -298,7 +317,6 @@ private:
     void cache_line(const std::string& line);
     void parse_done(const std::string& line);
     EngineSilent silent(const std::string& what);
-    DoneFigures& figures();   ///< where parse_done writes: `last`, or this thread's with batch slots
     void count_done();
 
     // ---- --batch (engine_batch.cpp): several requests at once in the engine's batch slots
@@ -308,13 +326,13 @@ private:
                           const std::function<bool()>& on_beat);
     void start_batch();   ///< after READY: the slots' state and the line pump
     void pump();
-    bool take_control(Cancel& cancel, size_t plen, bool is_new, const std::function<void()>& beat);
+    /// LAMINA_ADMIT_SHORT_FIRST's order of the two lines (none: the arrival order alone)
+    static FifoGate::Tier admit_tier();
     void control(Cancel& cancel, const std::function<void(int32_t)>& on_token, const std::function<bool()>& stop_when,
                  const std::function<void()>& on_quiet, const std::function<void()>& beat);
     static constexpr double kDrainWaitS = 300.0;     ///< drain_control's wait for its line
     static constexpr double kBdoneAfterEosS = 2.0;   ///< a slot's BDONE right behind its stop token
     std::string drain_control(std::string_view until, int born, double timeout_s = kDrainWaitS);
-    void apply_bdone(const std::vector<std::string>& f);
     std::string bdone_after_eos(int slot, double wait_s = kBdoneAfterEosS);
     void release_slot_when_done(int slot, std::optional<std::vector<int32_t>> stream);
     void park_slot(int slot);
@@ -323,11 +341,6 @@ private:
     bool may_go_solo(int64_t left, int times, const std::string& embeddings);
     std::string done_finish() const;
 
-    struct WaitEntry {
-        size_t len;
-        double since;
-        bool ordered;
-    };
     int gen_ = 0;
     std::vector<int> slot_order_;
     std::vector<std::shared_ptr<LineChannel>> slot_q_;
@@ -338,12 +351,12 @@ private:
     std::shared_ptr<std::vector<std::vector<int32_t>>> slot_held_;
     std::vector<double> slot_used_;
     std::vector<json> slot_live_;   ///< /metrics: the request in each slot (null: none)
-    // the admission state is the server's, kept across restarts (#1012: waiters hold it)
+    // the lock of the slots' state above and of the admission's two lines, which are the server's, kept across
+    // restarts (#1012: waiters keep their places)
     std::mutex slot_mu_;
     std::condition_variable slot_cv_;
-    int waiting_ = 0, admitting_ = 0;
-    std::list<WaitEntry*> wait_lens_;
-    std::timed_mutex ctl_;   ///< one admission or solo request on the control lines at a time
+    FifoGate ctl_{slot_mu_, slot_cv_, admit_tier()};     ///< the control lines: one prompt read or admission at a time
+    FifoGate slots_{slot_mu_, slot_cv_, admit_tier()};   ///< the requests waiting for a free slot
     std::shared_ptr<LineChannel> ctl_lines_;
     std::shared_ptr<LineChannel> loan_lines_;    ///< the engine's answers to LEND / UNLEND (LENT, UNLENT, ERR no loan)
     std::atomic<bool> loan_unanswered_{false};   ///< a LEND or UNLEND got no answer in time: it may still come

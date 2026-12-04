@@ -1,5 +1,6 @@
 // tests/server/prometheus_test.cpp - GET /metrics' Prometheus text (src/server/prometheus.cpp) from a record as
-// Service::metrics() writes it: the batch slots counted in each state the engine adapter gives them (CPU only).
+// Service::metrics() writes it: the batch slots counted in each state the engine adapter gives them, and the requests
+// waiting for the turn, the control lines and a slot together (CPU only).
 #include "check.hpp"
 #include "prometheus.hpp"
 
@@ -21,6 +22,14 @@ std::string sample(const std::string& text, const std::string& name, const std::
     return "";
 }
 
+/// the sample of vLLM's `name` (no label but the model's), or ""
+std::string vllm_sample(const std::string& text, const std::string& name) {
+    const size_t at = text.find("\n" + name + "{");
+    if (at == std::string::npos) return "";
+    const std::string line = text.substr(at + 1, text.find('\n', at + 1) - at - 1);
+    return line.substr(line.rfind(' ') + 1);
+}
+
 }   // namespace
 
 int main() {
@@ -28,6 +37,9 @@ int main() {
     const json m = {{"model", "m"},
                     {"live",
                      {{"state", "generating"},
+                      {"queued", 1},
+                      {"waiting", 2},
+                      {"admitting", 3},
                       {"slots",
                        {{{"slot", 0}, {"state", "idle"}},
                         {{"slot", 1}, {"state", "reading"}},
@@ -38,6 +50,7 @@ int main() {
     CHECK(sample(text, "live_slots", "reading") == "1");
     CHECK(sample(text, "live_slots", "decoding") == "2");
     CHECK(sample(text, "live_state", "generating") == "1");
+    CHECK(vllm_sample(text, "vllm:num_requests_waiting") == "6");   // before the engine, its lines, a slot's line
 
     std::printf(fails ? "prometheus_test: %d failed\n" : "prometheus_test: all passed\n", fails);
     return fails ? 1 : 0;

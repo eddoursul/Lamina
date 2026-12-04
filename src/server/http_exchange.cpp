@@ -163,7 +163,7 @@ Failure current_failure() {
 
 // ============================================================================================ one request
 Exchange::Exchange(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res)
-    : svc(svc), server(server), req(req), res(res) {
+    : svc(svc), server(server), req(req), res(res), ticket(svc.turn_tickets.fetch_add(1)), queued_at(mono()) {
     path = req.path;
     while (!path.empty() && path.back() == '/') path.pop_back();
 }
@@ -308,6 +308,8 @@ bool Exchange::control_body() {
 
 Cancel& Exchange::watch_client() {
     cancel = std::make_shared<Cancel>();
+    cancel->ticket = ticket;   // the request waits for the engine from when it came, not from when its prompt was read
+    cancel->queued_at = queued_at;
     {
         std::lock_guard<std::mutex> lk(svc.status_mu);
         svc.active_cancels.insert(cancel.get());

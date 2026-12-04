@@ -109,6 +109,8 @@ public:
     const httplib::Request& req;
     httplib::Response& res;
     std::string path;
+    uint64_t ticket;                  // its place in the engine turn's line, drawn as the route accepts it
+    double queued_at;                 // (mono())
     std::shared_ptr<json> record;     // #332: this request's monitor record, when the monitor is on
     std::shared_ptr<Cancel> cancel;   // (before watch: its thread reads it until watch is gone)
     std::shared_ptr<Watch> watch;     // #430 #431: cancels the request when its client hangs up

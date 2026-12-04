@@ -4,9 +4,9 @@
 // Alone (no slot busy, nobody waiting) a request takes the solo path (GEN, with MTP drafts: the fastest stream); when
 // another arrives meanwhile it is STOPped and continues in a slot (BGEN with its prompt and what it generated: the
 // engine reuses that prefix). Otherwise BGEN admits it into a free slot, whose own BT lines follow until BDONE. The
-// control lines (prompt reading, admission) are one request's at a time. A consumer
-// that stops early leaves the engine in step: a solo request is STOPped and read to its DONE, an admission to its BADM,
-// a slot is BSTOPped and freed at its BDONE.
+// control lines (prompt reading, admission) are one request's at a time, and a free slot one request's: each is a line
+// in the order the requests came (fifo.hpp). A consumer that stops early leaves the engine in step: a solo request is
+// STOPped and read to its DONE, an admission to its BADM, a slot is BSTOPped and freed at its BDONE.
 #include "engine.hpp"
 
 #include "lamina/program/serve_protocol.hpp"
@@ -14,6 +14,7 @@
 #include "vision.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -34,6 +35,7 @@ constexpr int kBgenRefusalsMax = 6;   // #1994: tries of other slots after the e
 constexpr double kSlotParkS = 2.0;
 constexpr double kOrphanSlotS = 3.0;                          // #1603: a busy flag nobody owns this long is a leak
 constexpr double kReleaseWaitS = 600.0, kReleasePopS = 5.0;   // a released slot's BDONE, read in the background
+constexpr double kSlotWaitS = 1.0;   // a request waiting for a slot looks again this often (its cancel, orphans)
 
 const std::optional<double> kEngineStallS = timeout_env("LAMINA_ENGINE_STALL_S", 90.0);
 const std::optional<double> kAdmitMaxWaitS = timeout_env("LAMINA_ADMIT_MAX_WAIT_S", 30.0);
@@ -98,6 +100,8 @@ DoneFigures LaminaEngine::last_figures() const { return batch_ ? tl_last : last;
 uint64_t LaminaEngine::done_count() const { return batch_ ? tl_dones : dones.load(); }
 
 void LaminaEngine::start_batch() {
+    // under slot_mu_: a request waiting for a slot claims from the new run's state, never half of it
+    std::lock_guard<std::mutex> lk(slot_mu_);
     slot_order_.clear();
     for (int b = 0; b < batch_; ++b) slot_order_.push_back(b);
     slot_q_.clear();
@@ -116,6 +120,7 @@ void LaminaEngine::start_batch() {
     ctl_lines_ = std::make_shared<LineChannel>();
     loan_lines_ = std::make_shared<LineChannel>();
     pump_ = std::thread([this] { pump(); });
+    slot_cv_.notify_all();   // the slots are free: the slot line's front claims one
 }
 
 void LaminaEngine::pump() {
@@ -178,88 +183,48 @@ json LaminaEngine::slots_view() {
 
 std::pair<int, int> LaminaEngine::admission() {
     std::lock_guard<std::mutex> lk(slot_mu_);
-    return {waiting_, admitting_};
+    return {(int) ctl_.depth(), (int) slots_.depth()};
 }
 
-bool LaminaEngine::take_control(Cancel& cancel, size_t plen, bool is_new, const std::function<void()>& beat) {
-    // the control lines (one prompt read at a time), with heartbeats; false when cancelled. `is_new`:
-    // LAMINA_ADMIT_SHORT_FIRST orders only these
+FifoGate::Tier LaminaEngine::admit_tier() {
+    // LAMINA_ADMIT_SHORT_FIRST=N: prompts of N tokens or fewer go first, a longer one with them once it has waited
+    // LAMINA_ADMIT_MAX_WAIT_S, so the knob starves none it puts back; a re-admission waits behind every first ask
+    // until that age, then at its own place (it passes nobody who waited when it joined). Unset: the arrival order
     const int64_t short_first = admit_short_first();
-    WaitEntry entry{plen, mono(), is_new};
-    {
-        std::lock_guard<std::mutex> lk(slot_mu_);
-        ++waiting_;
-        wait_lens_.push_back(&entry);
-    }
-    auto admit_next = [&]() -> const WaitEntry* {   // the caller holds slot_mu_
-        const double now = mono();
-        const WaitEntry* best = nullptr;
-        auto key = [&](const WaitEntry* e) {
-            const bool shortish =
-                (int64_t) e->len <= short_first || (kAdmitMaxWaitS && now - e->since >= *kAdmitMaxWaitS);
-            return std::make_pair(shortish ? 0 : 1, e->since);
-        };
-        for (const WaitEntry* e : wait_lens_)
-            if (e->ordered && (best == nullptr || key(e) < key(best))) best = e;
-        return best;
+    if (short_first <= 0) return nullptr;
+    return [short_first](const Ticket& t) {
+        const bool aged = kAdmitMaxWaitS && mono() - t.since() >= *kAdmitMaxWaitS;
+        if (!t.ranked()) return aged ? 0 : FifoGate::kUnrankedTier;
+        return t.meta() <= short_first || aged ? 0 : 1;
     };
-    struct Leave {
-        LaminaEngine& e;
-        WaitEntry* entry;
-        ~Leave() {
-            std::lock_guard<std::mutex> lk(e.slot_mu_);
-            e.waiting_ = std::max(0, e.waiting_ - 1);
-            e.wait_lens_.remove(entry);
+}
+
+bool LaminaEngine::take_control(Cancel& cancel, size_t plen, Hold& ctl, bool re_admission,
+                                const std::function<bool()>& beat) {
+    // still waiting: the client is there (false: it left), and the engine runs or starts again (#1012: else this
+    // request, not sent, ends now)
+    auto waiting = [&] {
+        if (!alive() && !starting()) throw EngineDied("the engine stopped while this request waited; it was not sent");
+        return !cancel.is_set();
+    };
+    Ticket place{ctl_, cancel.queue_deadline, (int64_t) plen, !re_admission};
+    auto [lines, why] = ctl_.acquire(place, {.tick_s = kPollS, .beat_s = queue_beat_s_, .tick = waiting, .beat = beat});
+    if (why == Abort::kExpired) throw QueueWaitExpired();
+    if (why == Abort::kGone) return false;
+    // the engine (re)starting as the lines came: they are kept, and so this request's place, until it is up
+    for (double beat_at = mono(); !alive();) {
+        if (cancel.queue_deadline && mono() >= *cancel.queue_deadline) throw QueueWaitExpired();
+        {
+            std::unique_lock<std::mutex> lk(slot_mu_);
+            slot_cv_.wait_for(lk, std::chrono::duration<double>(kPollS));
         }
-    };
-    double beat_at = mono();
-    {
-        Leave leave{*this, &entry};
-        for (;;) {
-            const std::optional<double> deadline = cancel.queue_deadline;
-            if (deadline && mono() >= *deadline) throw QueueWaitExpired();
-            if (!alive() && !starting())
-                // #1012: the engine is gone and nobody starts it again: this request was not sent, so it ends now
-                throw EngineDied("the engine stopped while this request waited; it was not sent");
-            bool turn;
-            {
-                std::lock_guard<std::mutex> lk(slot_mu_);
-                turn = !(is_new && short_first > 0) || admit_next() == &entry;
-            }
-            const double left = deadline ? *deadline - mono() : kPollS;
-            if (turn && left > 0 && ctl_.try_lock_for(std::chrono::duration<double>(std::min(kPollS, left)))) {
-                bool first = true;
-                if (is_new && short_first > 0) {
-                    std::lock_guard<std::mutex> lk(slot_mu_);   // a shorter one came while this one waited
-                    first = admit_next() == &entry;
-                }
-                if (!first) {
-                    ctl_.unlock();
-                    slot_cv_.notify_all();
-                    continue;
-                }
-                if (alive()) {
-                    if (deadline && mono() >= *deadline) {
-                        ctl_.unlock();
-                        throw QueueWaitExpired();
-                    }
-                    break;
-                }
-                ctl_.unlock();   // it died (or is being restarted) while this one got the lines
-                turn = false;
-            }
-            if (!turn) {
-                std::unique_lock<std::mutex> lk(slot_mu_);
-                slot_cv_.wait_for(lk, std::chrono::duration<double>(std::min(kPollS, std::max(0.0, left))));
-            }
-            if (cancel.is_set()) return false;
-            if (mono() - beat_at >= kBeatS) {   // a heartbeat, as the engine's own wait's
-                beat_at = mono();
-                beat();
-            }
+        if (!waiting()) return false;
+        if (mono() - beat_at >= queue_beat_s_) {
+            beat_at = mono();
+            if (!beat()) return false;
         }
     }
-    slot_cv_.notify_all();
+    ctl = std::move(lines);
     return true;
 }
 
@@ -351,12 +316,15 @@ std::string LaminaEngine::drain_control(std::string_view until, int born, double
 }
 
 void LaminaEngine::apply_bdone(const std::vector<std::string>& f) {
-    // BDONE <slot> <produced> <finish> <ms> into this request's figures
+    // BDONE <slot> <produced> <finish> <ms> into this request's figures; a count past int64 leaves its figure unset
+    // (no throw: the cleanup that reads it frees the slot after)
     if (f.size() <= proto::kBdoneMs) return;
     DoneFigures& l = figures();
     l.finish = f[proto::kBdoneFinish];
     l.decode_ms = std::atof(f[proto::kBdoneMs].c_str());
-    if (digits(f[proto::kBdoneProduced])) l.generated = std::stoll(f[proto::kBdoneProduced]);
+    const std::string& n = f[proto::kBdoneProduced];
+    int64_t produced = 0;
+    if (digits(n) && std::from_chars(n.data(), n.data() + n.size(), produced).ec == std::errc()) l.generated = produced;
 }
 
 std::string LaminaEngine::bdone_after_eos(int slot, double wait_s) {
@@ -500,6 +468,68 @@ std::optional<int> LaminaEngine::pick_slot(const std::vector<int32_t>& prompt) {
     return *std::min_element(free.begin(), free.end(), [&](int a, int b) { return key(a) < key(b); });
 }
 
+std::optional<LaminaEngine::SlotClaim> LaminaEngine::wait_for_slot(Cancel& cancel, Hold& ctl,
+                                                                   const std::vector<int32_t>& prompt, bool re_entry,
+                                                                   const std::function<bool()>& beat) {
+    // a slot frees itself at its BDONE, which needs no control lines. Only the line's front claims: everyone else
+    // sleeps, a slot free or not, so a later arrival never takes one ahead of an earlier waiter
+    Ticket place{slots_, std::nullopt, (int64_t) prompt.size(), !re_entry};   // (its deadline: the request's, below)
+    bool said = false;
+    double beat_at = mono();
+    for (;;) {
+        if (cancel.queue_deadline && mono() >= *cancel.queue_deadline) throw QueueWaitExpired();
+        {
+            std::lock_guard<std::mutex> lk(slot_mu_);
+            if (slots_.front(place))
+                if (const std::optional<int> b = pick_slot(prompt)) {
+                    (*slot_busy_)[(size_t) *b] = true;
+                    slot_claims_.insert(*b);
+                    return SlotClaim{*b, gen_};
+                }
+        }
+        ctl.release();   // (outside slot_mu_, which the release takes)
+        {
+            std::unique_lock<std::mutex> lk(slot_mu_);
+            if (!pick_slot(prompt)) {
+                if (kEngineStallS && !said && slots_.front(place) && slots_.front_wait_s(mono()) >= *kEngineStallS) {
+                    // #1603, said once by the line's front; LAMINA_ADMIT_SHORT_FIRST can put a younger place in front
+                    // of a longer wait, which it names too
+                    said = true;
+                    std::string busy, claims, ending;
+                    for (int b = 0; b < batch_; ++b)
+                        if ((*slot_busy_)[(size_t) b]) busy += (busy.empty() ? "" : ", ") + std::to_string(b);
+                    for (const int b : slot_claims_) claims += (claims.empty() ? "" : ", ") + std::to_string(b);
+                    for (const int b : *slot_releasing_) ending += (ending.empty() ? "" : ", ") + std::to_string(b);
+                    const double now = mono(), front_s = slots_.front_wait_s(now), oldest_s = slots_.oldest_wait_s(now);
+                    char buf[96];
+                    if (oldest_s >= front_s + 1)
+                        std::snprintf(buf, sizeof buf, "%.0f s (the line's longest wait %.0f s)", front_s, oldest_s);
+                    else std::snprintf(buf, sizeof buf, "%.0f s", front_s);
+                    log_line(std::string("parallel: a request has waited ") + buf + " for a free slot (busy: [" + busy +
+                             "], in use: [" + claims + "], ending: [" + ending + "]) (issue #1603)");
+                }
+                reap_orphan_slots();
+            }
+            const double left = cancel.queue_deadline ? *cancel.queue_deadline - mono() : kSlotWaitS;
+            slot_cv_.wait_for(lk, std::chrono::duration<double>(std::clamp(left, 0.0, kSlotWaitS)));
+        }
+        if (cancel.is_set()) return std::nullopt;
+        if (mono() - beat_at >= queue_beat_s_) {
+            beat_at = mono();
+            if (!beat()) return std::nullopt;
+        }
+    }
+}
+
+void LaminaEngine::free_slot(int b) {
+    {
+        std::lock_guard<std::mutex> lk(slot_mu_);
+        (*slot_busy_)[(size_t) b] = false;
+        slot_claims_.erase(b);
+    }
+    slot_cv_.notify_all();
+}
+
 bool LaminaEngine::may_go_solo(int64_t left, int times, const std::string& embeddings) {
     // a request decoding in a slot that is alone now goes back to the solo path with its MTP drafts (the engine
     // continues it from the slot's sessions: INFO slot_cache=1); LAMINA_PARALLEL_SOLO=0 keeps it in the slot
@@ -508,7 +538,7 @@ bool LaminaEngine::may_go_solo(int64_t left, int times, const std::string& embed
         !truthy(jget(info(), "slot_cache")) || (off != nullptr && std::string(off) == "0"))
         return false;
     std::lock_guard<std::mutex> lk(slot_mu_);
-    return std::count(slot_busy_->begin(), slot_busy_->end(), true) == 1 && waiting_ == 0;
+    return std::count(slot_busy_->begin(), slot_busy_->end(), true) == 1 && ctl_.depth() + slots_.depth() == 0;
 }
 
 /// One request through the batch slots: its state, and its steps - the solo leg while it is alone (GEN), a free slot
@@ -545,20 +575,20 @@ private:
     std::optional<int64_t> reused0;   // the first read's reused tokens (a continued
                                       // leg's count includes this request's own output)
     Carry carry;                      // #1869: the legs that ended in a hand-back to the solo path
-    bool holding = true;
+    Hold ctl;                         // the control lines, while this request has them
     std::optional<int> slot;
+    int slot_run = 0;           // the engine run the slot is of (a restart's slots are new ones)
+    bool slot_rejoin = false;   // it waited for a slot before: it comes back
     std::optional<size_t> gen0;
     Phase phase = Phase::kNone;
-    bool stop_sent = false, admit_wait = false, admit_said = false, cont = false;
+    bool stop_sent = false, cont = false;
     int solo_again = 0, refused = 0;
-    double admit_since = 0;
     json* live = nullptr;   // the slot's record (slot_live_) while this request has one
 
     void beat();
     void emit(int32_t t);
     void mark_sent();
     void check_deadline();
-    void free_slot(int b);
     void cleanup();
     void body();
     bool solo_leg();     // false: the request has ended
@@ -585,17 +615,12 @@ void LaminaEngine::BatchRequest::check_deadline() {
     if (cancel.queue_deadline && mono() >= *cancel.queue_deadline) throw QueueWaitExpired();
 }
 
-void LaminaEngine::BatchRequest::free_slot(int b) {
-    {
-        std::lock_guard<std::mutex> lk(eng.slot_mu_);
-        (*eng.slot_busy_)[(size_t) b] = false;
-        eng.slot_claims_.erase(b);
-    }
-    eng.slot_cv_.notify_all();
-}
-
 void LaminaEngine::BatchRequest::cleanup() {
     // a consumer that left early (or an error): the engine and this server stay in step
+    {
+        std::lock_guard<std::mutex> lk(eng.slot_mu_);
+        if (slot && slot_run != eng.gen_) slot.reset();   // #1012: its slot ended with the engine run it was of
+    }
     try {
         if ((phase == Phase::kSolo || phase == Phase::kAdmit) && (eng.gen_ != born || !eng.alive()))
             phase = Phase::kNone;   // #1012: gone
@@ -622,14 +647,7 @@ void LaminaEngine::BatchRequest::cleanup() {
     }
     if (reused0) tl_last.reused = reused0;
     if (carry.any) add_carry(carry, tl_last);
-    if (holding) {
-        eng.ctl_.unlock();
-        holding = false;
-    }
-    if (admit_wait) {
-        std::lock_guard<std::mutex> lk(eng.slot_mu_);
-        eng.admitting_ = std::max(0, eng.admitting_ - 1);
-    }
+    ctl.release();
     if (slot) {
         std::optional<std::vector<int32_t>> stream;
         if (gen0 && out.size() > *gen0) {
@@ -649,7 +667,7 @@ void LaminaEngine::BatchRequest::cleanup() {
                                                         ? std::vector<int32_t>(stream->begin(), stream->end() - 1)
                                                         : std::vector<int32_t>{};
             }
-            free_slot(*slot);
+            eng.free_slot(*slot);
         } else if (phase == Phase::kSlot) {
             {
                 std::lock_guard<std::mutex> lk(eng.slot_mu_);
@@ -658,23 +676,22 @@ void LaminaEngine::BatchRequest::cleanup() {
             }
             eng.release_slot_when_done(*slot, stream);
         } else {
-            free_slot(*slot);
+            eng.free_slot(*slot);
         }
     }
 }
 
 void LaminaEngine::BatchRequest::body() {
     for (;;) {   // a request in a slot that is left alone goes back to the solo path
-        if (!holding) {
-            if (!eng.take_control(cancel, prompt.size(), false, [this] { beat(); })) return;
-            holding = true;
+        if (!ctl) {
+            if (!eng.take_control(cancel, prompt.size(), ctl, true, on_beat)) return;
             born = eng.gen_;
         }
         bool alone;
         {
             std::lock_guard<std::mutex> lk(eng.slot_mu_);
             alone = std::none_of(eng.slot_busy_->begin(), eng.slot_busy_->end(), [](bool b) { return b; }) &&
-                    eng.waiting_ == 0;
+                    eng.ctl_.depth() + eng.slots_.depth() == 0;
         }
         if (alone && left > 1 && !solo_leg()) return;
         live = nullptr;
@@ -682,8 +699,7 @@ void LaminaEngine::BatchRequest::body() {
             if (!slot && !claim_slot()) return;
             if (admit()) break;
         }
-        eng.ctl_.unlock();
-        holding = false;
+        ctl.release();
         if (!cont) return;
         if (!decode()) return;
     }
@@ -702,7 +718,7 @@ bool LaminaEngine::BatchRequest::solo_leg() {
     eng.ctl_erred_ = false;
     auto others = [&] {
         std::lock_guard<std::mutex> lk(eng.slot_mu_);
-        return eng.waiting_ > 0;
+        return eng.ctl_.depth() + eng.slots_.depth() > 0;
     };
     eng.control(cancel, [this](int32_t t) { emit(t); }, others, nullptr, [this] { beat(); });
     phase = Phase::kNone;   // its DONE is read
@@ -720,63 +736,23 @@ bool LaminaEngine::BatchRequest::solo_leg() {
 }
 
 bool LaminaEngine::BatchRequest::claim_slot() {
-    // a free slot (they free themselves at BDONE, which needs no control lines): the one that holds this prompt's
-    // start, else the one used longest ago. With none free the control lines are given back while waiting, for the
-    // others' prompt reads and admissions
+    // a free slot in the slot line's order: the one that holds this prompt's start, else the one used longest ago. The
+    // control lines are given back while it waits, for the others' prompt reads and admissions, and taken again for
+    // the BGEN
     for (;;) {
-        check_deadline();
-        {
-            std::lock_guard<std::mutex> lk(eng.slot_mu_);
-            slot = eng.pick_slot(prompt);
-            if (slot) {
-                (*eng.slot_busy_)[(size_t) *slot] = true;
-                eng.slot_claims_.insert(*slot);
-                if (admit_wait) {
-                    admit_wait = false;
-                    eng.admitting_ = std::max(0, eng.admitting_ - 1);
-                }
-                break;
-            }
-            if (!admit_wait) {   // #1603: counted while it waits for a slot (it holds no control lines)
-                admit_wait = true;
-                admit_since = mono();
-                ++eng.admitting_;
-            }
-        }
-        if (holding) {
-            eng.ctl_.unlock();
-            holding = false;
-        }
-        {
-            std::unique_lock<std::mutex> lk(eng.slot_mu_);
-            if (!eng.pick_slot(prompt)) {
-                if (kEngineStallS && mono() - admit_since >= *kEngineStallS && !admit_said) {
-                    admit_said = true;
-                    std::string busy, claims, ending;
-                    for (int b = 0; b < eng.batch_; ++b)
-                        if ((*eng.slot_busy_)[(size_t) b]) busy += (busy.empty() ? "" : ", ") + std::to_string(b);
-                    for (const int b : eng.slot_claims_) claims += (claims.empty() ? "" : ", ") + std::to_string(b);
-                    for (const int b : *eng.slot_releasing_) ending += (ending.empty() ? "" : ", ") + std::to_string(b);
-                    char buf[64];
-                    std::snprintf(buf, sizeof buf, "%.0f", mono() - admit_since);
-                    log_line(std::string("parallel: a request has waited ") + buf + " s for a free slot (busy: [" +
-                             busy + "], in use: [" + claims + "], ending: [" + ending + "]) (issue #1603)");
-                }
-                eng.reap_orphan_slots();
-            }
-            if (!eng.pick_slot(prompt)) {
-                const double remaining = cancel.queue_deadline ? *cancel.queue_deadline - mono() : 1.0;
-                eng.slot_cv_.wait_for(lk, std::chrono::duration<double>(std::min(1.0, std::max(0.0, remaining))));
-            }
-        }
-        if (cancel.is_set()) return false;
-        if (!holding) {
-            if (!eng.take_control(cancel, prompt.size(), false, [this] { beat(); })) return false;
-            holding = true;
+        const std::optional<SlotClaim> claim = eng.wait_for_slot(cancel, ctl, prompt, slot_rejoin, on_beat);
+        slot_rejoin = true;
+        if (!claim) return false;
+        slot = claim->slot;
+        slot_run = claim->run;
+        if (!ctl) {
+            if (!eng.take_control(cancel, prompt.size(), ctl, true, on_beat)) return false;
             born = eng.gen_;
         }
+        std::lock_guard<std::mutex> lk(eng.slot_mu_);
+        if (slot_run == eng.gen_) return true;
+        slot.reset();   // the engine restarted meanwhile: the slot ended with its run (#1012)
     }
-    return true;
 }
 
 bool LaminaEngine::BatchRequest::admit() {
@@ -922,7 +898,7 @@ bool LaminaEngine::BatchRequest::decode() {
                     eng.slot_used_[(size_t) *slot] = wall();
                 }
                 live = nullptr;
-                free_slot(*slot);
+                eng.free_slot(*slot);
                 slot.reset();
                 gen0.reset();
                 if (!reused0) reused0 = tl_last.reused;
@@ -938,11 +914,7 @@ bool LaminaEngine::BatchRequest::decode() {
 }
 
 void LaminaEngine::BatchRequest::run() {
-    try {
-        if (!eng.take_control(cancel, prompt.size(), true, [this] { beat(); })) return;
-    } catch (const ConsumerLeft&) {
-        return;
-    }
+    if (!eng.take_control(cancel, prompt.size(), ctl, false, on_beat)) return;
     born = eng.gen_;
     try {
         body();
