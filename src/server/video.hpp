@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -108,6 +109,9 @@ struct VideoInfo {
     int stored_w = 0, stored_h = 0;   ///< a decoded frame's size, rotated
     int shown_w = 0, shown_h = 0;     ///< its displayed size (the pixel aspect ratio applied)
     bool alpha = false;               ///< its pixel format has alpha (read as RGBA, put on white)
+    /// a TS or PS file's: its first frame's timestamp as the file gives it (its start_time), by which its frames are
+    /// cut after a seek (ffmpeg's seek there lands on the first keyframe after its time: those demuxers know none)
+    std::optional<double> clock;
     /// An animation's (a GIF's, an APNG's, an animated WebP's, of more than one frame) frames' starts in seconds,
     /// ascending from 0, and its whole length: it is planned by time (vision::animation_stream), not by its frames'
     /// positions at their average rate as a video is.  Empty for a video.
@@ -127,7 +131,8 @@ VideoInfo probe_video(const FfmpegTools& t, const std::string& path);
 /// ends before the count its container gave (at least one). A `first` over 0 is sought to, by its time at the average
 /// rate after the stream's start (half a frame early: the frame at or after it, as ffmpeg's accurate seek decodes from
 /// the keyframe before; ffmpeg's -ss counts from the file's start_time, the earliest stream's, so the stream's own
-/// offset from it is added: VideoInfo::start).
+/// offset from it is added: VideoInfo::start). A TS or PS file (VideoInfo::clock) is sought 20 s earlier and its
+/// frames before `first` cut by their timestamps.
 /// std::invalid_argument when ffmpeg fails or is older than 5.1; ClientGone when `cancel` is set.
 size_t read_video_frames(const FfmpegTools& t, const std::string& path, const VideoInfo& info, int64_t first,
                          const std::vector<int64_t>& frames,

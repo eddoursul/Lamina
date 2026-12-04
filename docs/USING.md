@@ -280,7 +280,10 @@ libwebp (ffmpeg reads none), each frame as browsers show it; a picture part with
 A part of a video: `"video_start"` and `"video_end"` beside the part's `"type"`, in seconds (Qwen's own
 `qwen-vl-utils` keys; either one alone runs from the start or to the end). The part is planned as a whole video of its
 frames is, so a short part of a long video gets the budget to itself (each frame larger), and its times stay the
-video's (`<3005.0 seconds>`). ffmpeg seeks to it rather than decoding from the start.
+video's (`<3005.0 seconds>`). ffmpeg seeks to it rather than decoding from the start; a TS or MPEG-PS file (`.ts`,
+`.m2ts`, `.mpg`, `.vob`), whose seek lands on the first keyframe after its time, is sought 20 s earlier and its
+frames before the part dropped by their timestamps, so its part is the right one where its keyframes come at most
+20 s apart.
 
 A 3:42 film at 720p comes to ~13,300 prompt tokens with the Qwen models and ~57,000 with Hy4-flash. Its frames are read in
 1.6 s and encoded in 2-8 s on the development PC, and the prompt is read at the model's usual rate. A video is encoded

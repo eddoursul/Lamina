@@ -389,9 +389,13 @@ VideoInfo probe_video(const FfmpegTools& t, const std::string& path) {
     if (!(duration > 0)) duration = number(jget(jget(j, "format"), "duration"));
     // its first frame from the file's start, which ffmpeg's -ss counts from (the earliest stream's start_time: a TS
     // file's is its clock's, 1.4 s or hours in); none where ffprobe gives the stream's as "N/A"
-    const json& first = jget(s, "start_time");
-    if (first.is_number() || (first.is_string() && first.get<std::string>() != "N/A"))
-        v.start = number(first) - number(jget(jget(j, "format"), "start_time"));
+    const json& clock = jget(s, "start_time");
+    const bool timed = clock.is_number() || (clock.is_string() && clock.get<std::string>() != "N/A");
+    if (timed) v.start = number(clock) - number(jget(jget(j, "format"), "start_time"));
+    // a TS or PS file: ffmpeg's seek in it lands on the first keyframe after its time (those demuxers know no
+    // keyframes), so read_video_frames cuts its frames by their own timestamps
+    const std::string format = jstr(jget(j, "format"), "format_name");
+    if (timed && (format == "mpegts" || format == "mpeg")) v.clock = number(clock);
     v.fps = rational(jget(s, "avg_frame_rate"));
     if (!(v.fps > 0)) v.fps = rational(jget(s, "r_frame_rate"));
     v.frames = integer(jget(s, "nb_frames"));
@@ -416,8 +420,7 @@ VideoInfo probe_video(const FfmpegTools& t, const std::string& path) {
         }
     }
     // an animation's frames' times: each packet's (a frame each), from the first one's
-    if (const std::string format = jstr(jget(j, "format"), "format_name");
-        (format == "gif" || format == "apng") && v.frames > 1) {
+    if ((format == "gif" || format == "apng") && v.frames > 1) {
         const json packets = probe({"-show_entries", "packet=pts_time,duration_time"});
         const json& ps = jget(packets, "packets");
         double at = 0, t0 = 0;
@@ -537,6 +540,13 @@ FfmpegPicture read_picture(const FfmpegTools& t, const std::string& path, uint64
     return pic;
 }
 
+namespace {
+/// how far before a part a TS or PS file is sought (VideoInfo::clock): its seek lands on the first keyframe after
+/// that, which is before the part where keyframes come at most this far apart (x264's and NVENC's default interval,
+/// 250 frames, is 10.4 s at 24 fps, 16.7 s at 15)
+constexpr double kSeekBackS = 20;
+}   // namespace
+
 size_t read_video_frames(const FfmpegTools& t, const std::string& path, const VideoInfo& info, int64_t first,
                          const std::vector<int64_t>& frames,
                          const std::function<void(size_t, std::vector<uint8_t>&&)>& on_frame, Cancel* cancel) {
@@ -574,12 +584,26 @@ size_t read_video_frames(const FfmpegTools& t, const std::string& path, const Vi
     const unsigned threads = std::max(1u, std::thread::hardware_concurrency() / 2);   // half the CPU for the rest
     SpawnOptions o;
     o.args = {t.ffmpeg, "-nostdin", "-v", "error", "-threads", std::to_string(threads)};
+    std::string cut;
     if (first > 0) {   // (the seek's time is from the file's start: the stream's first frame at info.start)
-        char at[32];
-        std::snprintf(at, sizeof at, "%.6f", info.start + ((double) first - 0.5) / info.fps);
-        o.args.insert(o.args.end(), {"-ss", at});
+        const double at = info.start + ((double) first - 0.5) / info.fps;
+        char buf[32];
+        if (!info.clock) {
+            std::snprintf(buf, sizeof buf, "%.6f", at);
+            o.args.insert(o.args.end(), {"-ss", buf});
+        } else {
+            // a TS or PS file, whose seek lands on the first keyframe after its time: sought kSeekBackS earlier, its
+            // timestamps kept as the file gives them (-copyts), the frames before `first` cut by them (trim)
+            o.args.push_back("-copyts");
+            if (at > kSeekBackS) {
+                std::snprintf(buf, sizeof buf, "%.6f", at - kSeekBackS);
+                o.args.insert(o.args.end(), {"-ss", buf});
+            }
+            std::snprintf(buf, sizeof buf, "%.6f", *info.clock + ((double) first - 0.5) / info.fps);
+            cut = std::string("trim=start=") + buf + ",";
+        }
     }
-    o.args.insert(o.args.end(), {"-i", path, "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", select + "," + scale,
+    o.args.insert(o.args.end(), {"-i", path, "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", cut + select + "," + scale,
                                  "-fps_mode", "passthrough", "-frames:v", std::to_string(frames.size()), "-f",
                                  "rawvideo", "-pix_fmt", info.alpha ? "rgba" : "rgb24", "pipe:1"});
     o.in = SpawnOptions::null;
