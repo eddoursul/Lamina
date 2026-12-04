@@ -103,8 +103,9 @@ const std::vector<OptionHelp>& engine_options() {
 
         {"", "", 0, "The context"},
         {"--max-context", "N|auto", C | S,
-         "the context in tokens. Flash-Next: under --serve 262,144, the trained context, or with --kv-grow the "
-         "longest the main GPU holds where that one does not fit (set: refused there), else 4096; Qwen3.6 and "
+         "the context in tokens. Flash-Next: under --serve the model's trained context (262,144; Qwen4-35B-A3B: "
+         "1,048,576 with --kv-grow, else 262,144), or with --kv-grow the longest the main GPU holds where that one "
+         "does not fit (set: refused there), else 4096; Qwen3.6 and "
          "Qwen3.8-27B: 32,768 (--ctx), auto the trained context or the longest the GPUs hold (a model with experts no "
          "split holds: 32,768 on the CPU's mode); Hy4-flash: 8,192; Inkling 2: what the free VRAM holds, up to "
          "1,048,576 (set, a sequence ends where the VRAM does)"},

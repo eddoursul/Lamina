@@ -330,12 +330,6 @@ int FlashEngine::read_model() {
         std::fprintf(stderr, "lamina: --max-context must be below 2^31\n");
         return 2;
     }
-    if (const int64_t cells = lamina::kernels::qsa_select_max_cells(lamina::kernels::qsa_real_shapes());
-        o.max_context > cells) {
-        std::fprintf(stderr, "lamina: --max-context %lld is past the QSA selection's %lld cells on this GPU\n",
-                     (long long) o.max_context, (long long) cells);
-        return 2;
-    }
     if (o.max_new <= 0 || o.max_context <= 0 || o.max_new > o.max_context ||
         o.tokens.size() > (size_t) (o.max_context - o.max_new)) {
         std::fprintf(stderr, "lamina: positive --max-new and --max-context must fit the prompt and generation\n");
@@ -370,6 +364,19 @@ int FlashEngine::read_model() {
         if (!e.empty()) {
             std::fprintf(stderr, "lamina: %s\n", e.c_str());
             return 1;
+        }
+    }
+    // --serve without a --max-context serves the model's trained context (Qwen4-35B-A3B's 1,048,576; Flash-Next's
+    // 262,144, as the option's default) as far as the QSA selection takes cells; KvGrow fits it to the main GPU, and
+    // make_session keeps the default where the K/V cannot grow
+    {
+        const int64_t cells = lamina::kernels::qsa_select_max_cells(lamina::kernels::qsa_shapes(g));
+        if (o.max_context_fit && trained_ctx > rv.max_context)
+            rv.max_context = std::max(rv.max_context, std::min(trained_ctx, cells));
+        if (rv.max_context > cells) {
+            std::fprintf(stderr, "lamina: --max-context %lld is past the QSA selection's %lld cells on this GPU\n",
+                         (long long) rv.max_context, (long long) cells);
+            return 2;
         }
     }
     // The pack, computed from --native's GGUF here (core::PackImage: the index and the expert table, dense.bin's bytes
@@ -521,7 +528,7 @@ int FlashEngine::read_model() {
     // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
     // --prompt-split's later stages run rope kernels on their GPUs: a copy of the table on each (PromptPath::setup)
     if (o.vision) {
-        const int64_t cells = o.max_context + 64;
+        const int64_t cells = rv.max_context + 64;
         mrope_host.resize((size_t) cells * 3);
         for (int64_t c = 0; c < cells; ++c)
             mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
@@ -530,9 +537,9 @@ int FlashEngine::read_model() {
             return 1;
         }
     }
-    if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
+    if (rv.max_context < (int64_t) o.tokens.size() + o.max_new) {
         std::fprintf(stderr, "lamina: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
-                     (long long) o.max_context, o.tokens.size(), (long long) o.max_new);
+                     (long long) rv.max_context, o.tokens.size(), (long long) o.max_new);
         return 2;
     }
     return 0;
@@ -555,6 +562,8 @@ int FlashEngine::make_session() {
                                  "cache with GPU hits (not --disable-hit) and CUDA virtual memory\n");
         if (const char* iv = std::getenv("LAMINA_KV_GROW_INIT"); iv != nullptr && std::atoll(iv) > 0)
             kv_elastic_init = std::atoll(iv);
+        // a K/V that cannot grow is allocated whole now: the option's default context, not a longer trained one
+        if (!kv_elastic) rv.max_context = std::min(rv.max_context, o.max_context);
     }
 
     // ---- the rope scaling, validated as a whole: session_init builds the rope table from it and the captured graphs
@@ -609,7 +618,7 @@ int FlashEngine::make_session() {
             std::fprintf(stderr,
                          "lamina: rope scaling %s, factor %.6g (freq_scale %.6g, mscale %.6f), "
                          "--max-context %lld against a trained context of %.0f\n",
-                         tn, rope_cfg.factor, rope_cfg.freq_scale(), rope_cfg.mscale(), (long long) o.max_context,
+                         tn, rope_cfg.factor, rope_cfg.freq_scale(), rope_cfg.mscale(), (long long) rv.max_context,
                          rope_cfg.orig_ctx);
         } else if (o.rope_scale > 1.0 || o.rope_freq_scale > 0 || o.yarn_ext_factor > 0) {
             std::fprintf(stderr, "lamina: note: --rope-scaling none, so the scaling knobs have no effect\n");
@@ -627,7 +636,7 @@ int FlashEngine::make_session() {
         pc.rope = rope_cfg;
         apply_process_config(pc);
     }
-    if (!sbuf.alloc(lamina::core::session_bytes(g, o.max_context))) {
+    if (!sbuf.alloc(lamina::core::session_bytes(g, rv.max_context))) {
         std::fprintf(stderr, "lamina: session state allocation failed\n");
         return 1;
     }
@@ -639,7 +648,7 @@ int FlashEngine::make_session() {
         return 1;
     }
     main_cs = (void*) main_stream.get();
-    if (lamina::core::session_init(g, o.max_context, g.n_expert_used, sbuf.get(), ss) == 0) {
+    if (lamina::core::session_init(g, rv.max_context, g.n_expert_used, sbuf.get(), ss) == 0) {
         std::fprintf(stderr, "lamina: session_init failed\n");
         return 1;
     }
@@ -1770,7 +1779,7 @@ int FlashEngine::make_tiers() {
             const uint64_t G = lamina::core::vmm_granularity();
             const int64_t room =
                 (int64_t) (xcache.slot_offset(worst.first) / G) - (int64_t) ((xcache.slot_offset(floor) + G - 1) / G);
-            return lamina::core::qsa_kv_elastic_need(std::min<int64_t>(o.max_context, 131072) + 64) <= room;
+            return lamina::core::qsa_kv_elastic_need(std::min<int64_t>(rv.max_context, 131072) + 64) <= room;
         };
         if (lent && o.max_context_fit && lamina::core::qsa_kv_elastic() && xcache.vmm_range() != nullptr) {
             while (chunk > 4096 && !kv_holds(chunk)) chunk /= 2;
@@ -1813,7 +1822,7 @@ int FlashEngine::make_tiers() {
         if (lamina::core::qsa_kv_elastic() && xcache.vmm_range() != nullptr && stay1 > 0) {
             if (borrow) stay1 = std::min(stay1, below_loan(xcache, 0, worst_loan(off)));
             const uint64_t G = lamina::core::vmm_granularity();
-            const uint64_t kv = (uint64_t) lamina::core::qsa_kv_elastic_need(o.max_context + 64) * G + G;
+            const uint64_t kv = (uint64_t) lamina::core::qsa_kv_elastic_need(rv.max_context + 64) * G + G;
             const uint64_t top = xcache.slot_offset(stay1);
             while (stay1 > (int64_t) pin1.size() && top - xcache.slot_offset(stay1) < kv) --stay1;
         }
