@@ -109,6 +109,30 @@ int main() {
         CHECK(!mc.url("https://example.com/other.mp4"));
         const fs::path rec = dir / (id_of(url) + ".url");
         CHECK(fs::exists(rec) && read(rec).find("secret") == std::string::npos);
+        // a later download's record in its place; while another reader holds it open (a server sharing the folder),
+        // Windows refuses the rename over it: the record it holds stays, no half-written file is left, and a file
+        // found while held is still found
+        MediaCache::UrlRecord r2 = r;
+        r2.etag = "\"e2\"";
+        mc.put_url(url, r2);
+        CHECK(mc.url(url) && mc.url(url)->etag == r2.etag);
+        {
+            std::ifstream held(rec, std::ios::binary);
+            std::ifstream held_media(lamina::u8_path(pd), std::ios::binary);
+            MediaCache::UrlRecord r3 = r;
+            r3.etag = "\"e3\"";
+            mc.put_url(url, r3);
+            const auto now = mc.url(url);
+#ifdef _WIN32
+            CHECK(now && now->etag == r2.etag);
+#else
+            CHECK(now && now->etag == r3.etag);
+#endif
+            CHECK(mc.find(id_of(d)) == pd && mc.put(id_of(d), d, err) == pd);
+        }
+        int parts = 0;
+        for (const auto& f : fs::directory_iterator(dir)) parts += f.path().extension() == ".part";
+        CHECK(parts == 0);
 
         // a half-written file: an ended server's (an hour old) removed, one being written kept
         const std::string stale = lamina::u8_str(dir / (id_of(a) + ".0123456789ab.part"));
