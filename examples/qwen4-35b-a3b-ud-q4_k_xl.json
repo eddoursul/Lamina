@@ -5,6 +5,7 @@
     "auto"
   ],
   "args": {
+    "expert-profile": "builtin",
     "kv": "int8"
   },
   "cwd": "..",
