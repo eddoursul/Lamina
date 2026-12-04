@@ -8,9 +8,12 @@
 //      gives its bytes (the GPU that keeps it reads them so).
 #include "gguf_fixture.hpp"
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/expert_source.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
+#include "lamina/platform/memory.hpp"
+#include "lamina/platform/slice_read.hpp"
 
 #include <cuda_runtime.h>
 
@@ -92,24 +95,59 @@ int main() {
 
     // the CUDA runtime calls the arena's open makes, each alone first (on a runner without a driver they fail)
     {
+        static const auto name = [](cudaError_t e) {
+            const char* s = cudaGetErrorName(e);
+            return s != nullptr ? s : "(no name)";
+        };
         std::printf("  .. cudaGetDeviceCount\n");
         int n = -1;
         cudaError_t rc = cudaGetDeviceCount(&n);
-        std::printf("     %s, %d\n", cudaGetErrorName(rc), n);
+        std::printf("     %d %s, %d\n", (int) rc, name(rc), n);
         std::printf("  .. cudaGetDevice\n");
         int dev = -1;
         rc = cudaGetDevice(&dev);
-        std::printf("     %s, %d\n", cudaGetErrorName(rc), dev);
+        std::printf("     %d %s, %d\n", (int) rc, name(rc), dev);
         (void) cudaGetLastError();
         std::printf("  .. cudaSetDevice and cudaHostAlloc on a thread of their own\n");
         std::thread([] {
             (void) cudaSetDevice(0);
             void* p = nullptr;
             const cudaError_t a = cudaHostAlloc(&p, 4096, cudaHostAllocPortable | cudaHostAllocMapped);
-            std::printf("     %s\n", cudaGetErrorName(a));
+            std::printf("     %d %s\n", (int) a, name(a));
             if (a == cudaSuccess) (void) cudaFreeHost(p);
             (void) cudaGetLastError();
         }).join();
+    }
+    // then the open's other steps alone: the tensors found, pageable memory locked, the slices read on two threads
+    {
+        std::printf("  .. the gate tensor found (GgufModel)\n");
+        uint64_t at = 0;
+        {
+            const lamina::GgufModel model(std::vector<std::string>{file});
+            size_t s = 0;
+            const lamina::TensorInfo* t = model.find("blk.0.ffn_gate_exps.weight", &s);
+            if (t != nullptr) at = model.shard(s).data_start() + t->offset;
+            std::printf("     %s\n", t != nullptr ? "found" : "missing");
+        }
+        std::printf("  .. pageable memory locked (reserve_pageable, lock_resident)\n");
+        const uint64_t bytes = lay.total + 4096;
+        void* mem = lamina::platform::reserve_pageable(bytes);
+        if (mem != nullptr) {
+            const lamina::platform::LockResult lr = lamina::platform::lock_resident(mem, bytes);
+            std::printf("     %llu B locked\n", (unsigned long long) lr.locked_bytes);
+            std::printf("  .. the gate slices read on two threads (read_slices)\n");
+            lamina::platform::SliceRun run;
+            run.path = file;
+            run.offset = at;
+            run.bytes = f.up_off;
+            run.stride = f.bytes;
+            run.count = kExperts;
+            std::string rerr;
+            const bool ok = lamina::platform::read_slices(
+                {run}, 2, false, lamina::platform::kCachedPiece, [&](int) { return (uint8_t*) mem; }, rerr);
+            std::printf("     %s\n", ok ? "read" : rerr.c_str());
+            lamina::platform::release_pageable(mem, bytes);
+        }
     }
     std::vector<uint8_t> got((size_t) f.bytes);
     {   // 1. every expert in the arena
