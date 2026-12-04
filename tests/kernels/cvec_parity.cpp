@@ -6,7 +6,10 @@
 //   2. Its norm is gr_norm_rs's of the rows it wrote, bitwise (the fused pass against the two kernels).
 //   3. add, project and both, with and without the write, against FP64: the rows and the norm's row scales.
 //
+// At every compiled shape's width (core::kCompiledShapes: 2560, 2048).
+//
 //     cvec_parity --selftest
+#include "lamina/core/geometry.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/cvec.hpp"
 #include "lamina/kernels/f16_bits.hpp"
@@ -26,8 +29,9 @@
 
 namespace {
 
-constexpr int N = 2560, HC = 4, LR = 320, D = N * HC;
+constexpr int HC = 4;
 constexpr float EPS = 1e-6f;
+int N = 0, LR = 0, D = 0;   // the compiled shape under test's n_embd, hc_lr, hc x n_embd
 int fails = 0;
 
 void expect(bool ok, const std::string& what) {
@@ -114,15 +118,15 @@ double row_error(const std::vector<float>& got, const std::vector<double>& want)
     return worst;
 }
 
-}   // namespace
-
-int main(int argc, char** argv) {
-    if (argc < 2 || std::strcmp(argv[1], "--selftest") != 0) {
-        std::fprintf(stderr, "usage: cvec_parity --selftest\n");
-        return 2;
-    }
+// every check at compiled shape `shape`
+void run(int shape) {
+    const lamina::core::ModelGeometry& g = lamina::core::kCompiledShapes[shape];
+    N = (int) g.n_embd;
+    LR = (int) g.hc_lr;
+    D = HC * N;
+    std::printf("n_embd %d\n", N);
     using lamina::kernels::CvecRows;
-    std::mt19937 rng(20261113);
+    std::mt19937 rng(20261113 + shape);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     // the vectors: zero; add; project (u = sqrt(s) v, s 1.78, v unit); both
     // (and the projection at s 1: u = v)
@@ -184,14 +188,14 @@ int main(int argc, char** argv) {
         };
 
         // ---- 1. zero vectors: the writes it stands in for
-        lamina::prefill::gr_write_norm_rs(R1, bo, inj, HC, wn, EPS, rs1, xn1, T, nullptr, part);
+        lamina::prefill::gr_write_norm_rs(R1, bo, inj, HC, wn, EPS, rs1, xn1, T, nullptr, part, shape);
         lamina::kernels::cvec_apply(rows(R2, true, true, true, rs2, xn2), d_zero, nullptr);
         expect(same(down(R1, c.R.size()), down(R2, c.R.size())) &&
                    same(down(rs1, (size_t) T * HC), down(rs2, (size_t) T * HC)) &&
                    same(down(xn1, (size_t) T * D), down(xn2, (size_t) T * D)),
                "zero vector, write + FP16 sums + norm = gr_write_norm_rs (R, rs, xn16)");
         reset();
-        lamina::prefill::gr_write(R1, bo, inj, HC, T, nullptr, part);
+        lamina::prefill::gr_write(R1, bo, inj, HC, T, nullptr, part, shape);
         lamina::kernels::cvec_apply(rows(R2, true, true, false, nullptr, nullptr), d_zero, nullptr);
         expect(same(down(R1, c.R.size()), down(R2, c.R.size())), "zero vector, write + FP16 sums = gr_write");
         reset();
@@ -227,7 +231,7 @@ int main(int argc, char** argv) {
                 a.inject_out = io + t * HC;
                 a.mixed = mixed + (size_t) t * N;
             }
-            lamina::kernels::fused_gr_read_multi(fa, T, scratch, nullptr);
+            lamina::kernels::fused_gr_read_multi(fa, T, scratch, nullptr, shape);
             lamina::kernels::cvec_apply(rows(R2, true, false, false, nullptr, nullptr), d_zero, nullptr);
             expect(same(down(R1, c.R.size()), down(R2, c.R.size())),
                    "zero vector, write = the verify read's folded write (fused_gr_read_multi)");
@@ -241,7 +245,7 @@ int main(int argc, char** argv) {
         const float* d_both = up(both);
         lamina::kernels::cvec_apply(rows(R1, true, true, true, rs1, xn1), d_both, nullptr);
         lamina::kernels::cvec_apply(rows(R2, true, true, false, nullptr, nullptr), d_both, nullptr);
-        lamina::prefill::gr_norm_rs(R2, wn, EPS, rs2, xn2, T, nullptr);
+        lamina::prefill::gr_norm_rs(R2, wn, EPS, rs2, xn2, T, nullptr, shape);
         expect(same(down(R1, c.R.size()), down(R2, c.R.size())) &&
                    same(down(rs1, (size_t) T * HC), down(rs2, (size_t) T * HC)) &&
                    same(down(xn1, (size_t) T * D), down(xn2, (size_t) T * D)),
@@ -295,6 +299,17 @@ int main(int argc, char** argv) {
         cudaFree((void*) d_both);
         for (void* p : {(void*) bo, (void*) inj, (void*) wn, (void*) part, (void*) R1, (void*) R2}) cudaFree(p);
     }
+    for (void* p : {(void*) d_zero, (void*) rs1, (void*) rs2, (void*) xn1, (void*) xn2}) cudaFree(p);
+}
+
+}   // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2 || std::strcmp(argv[1], "--selftest") != 0) {
+        std::fprintf(stderr, "usage: cvec_parity --selftest\n");
+        return 2;
+    }
+    for (int shape = 0; shape < lamina::core::kShapeCount; ++shape) run(shape);
     std::printf("cvec_parity: %s\n", fails == 0 ? "OK" : "FAILED");
     return fails == 0 ? 0 : 1;
 }

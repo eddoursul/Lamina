@@ -33,7 +33,7 @@ struct CvecRows {
     uint16_t* xn16 = nullptr;
 };
 
-/// The kernel's geometry: n_embd 2560 (the hyper-connection kernels' own).
+/// The kernel's geometry: a compiled shape's n_embd, 2560 or 2048 (the hyper-connection kernels' own).
 bool cvec_supported(int64_t n_embd);
 
 /// A layer's vectors `cv` ([a, u], 2 x n_embd floats on this device) on `rows`.  Throws std::runtime_error when the
