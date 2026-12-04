@@ -11,6 +11,8 @@ namespace {
 // Qwen's form: a call's start (its tag, then the function's), a thinking block's end before the answer
 const std::string kQwenCallOpen = std::string(kCallStart) + "\n" + std::string(kFuncStart);
 const std::string kQwenThinkClose = std::string(kThinkEnd) + "\n\n";
+// Qwen's effort levels, lowest first (effort_kwargs')
+const char* const kQwenEfforts[] = {"low", "medium", "high", "xhigh"};
 }   // namespace
 
 std::optional<Hy4Tags> Hy4Tags::from_template(std::string_view src) {
@@ -231,6 +233,11 @@ ChatForm ChatForm::of_template(std::string_view source) {
     ChatForm f;
     f.hy4_ = Hy4Tags::from_template(source);
     if (!f.hy4_) f.blocks_ = BlockTags::from_template(source);
+    if (f.qwen()) {
+        for (const char* level : kQwenEfforts)
+            if (!probe_generation_prompt(source, {{"reasoning_effort", level}})) f.refused_.emplace_back(level);
+        if (f.refused_.size() == std::size(kQwenEfforts)) f.refused_.clear();   // it renders none: as it is
+    }
     return f;
 }
 
@@ -250,7 +257,23 @@ std::string ChatForm::qwen_text(std::string_view text) const {
 
 json ChatForm::kwargs(const json& kwargs) const {
     if (hy4_) return hy4_kwargs(kwargs);
-    return blocks_ ? block_kwargs(kwargs) : kwargs;
+    if (blocks_) return block_kwargs(kwargs);
+    const json& e = jget(kwargs, "reasoning_effort");
+    auto refused = [&](std::string_view level) {
+        return std::find(refused_.begin(), refused_.end(), level) != refused_.end();
+    };
+    if (!e.is_string() || !refused(e.get_ref<const std::string&>())) return kwargs;
+    const size_t n = std::size(kQwenEfforts);
+    size_t at = 0;
+    while (at < n && e.get_ref<const std::string&>() != kQwenEfforts[at]) ++at;
+    std::optional<size_t> take;
+    for (size_t k = at + 1; k < n && !take; ++k)
+        if (!refused(kQwenEfforts[k])) take = k;
+    for (size_t k = at; k-- > 0 && !take;)
+        if (!refused(kQwenEfforts[k])) take = k;
+    json out = kwargs;
+    if (take) out["reasoning_effort"] = kQwenEfforts[*take];
+    return out;
 }
 
 ChatForm::MediaTags ChatForm::media_tags() const {

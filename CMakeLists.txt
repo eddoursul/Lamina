@@ -1043,6 +1043,10 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
   add_executable(block_form_test tests/server/block_form_test.cpp)
   target_link_libraries(block_form_test PRIVATE lamina_text)
   add_test(NAME block_form_test COMMAND block_form_test)
+  # Qwen's chat form under Qwen4's and Qwen3.5's templates: a request's effort as each takes it (CPU only)
+  add_executable(qwen_form_test tests/server/qwen_form_test.cpp)
+  target_link_libraries(qwen_form_test PRIVATE lamina_text)
+  add_test(NAME qwen_form_test COMMAND qwen_form_test)
   # the output parser fed in pieces against the reply whole, both chat forms (CPU only)
   add_executable(output_parser_test tests/server/output_parser_test.cpp)
   target_link_libraries(output_parser_test PRIVATE lamina_text)
@@ -1062,7 +1066,7 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
   add_executable(pretokenize_parity tests/server/pretokenize_parity.cpp)
   target_link_libraries(pretokenize_parity PRIVATE lamina_text llama_unicode_ref)
   add_test(NAME pretokenize_parity COMMAND pretokenize_parity)
-  # the tokenizer on a synthetic vocabulary: inkling2's pieces that are tokens (CPU only)
+  # the tokenizer on a synthetic vocabulary: inkling2's and qwen4's pieces that are tokens (CPU only)
   add_executable(tokenizer_test tests/server/tokenizer_test.cpp)
   target_link_libraries(tokenizer_test PRIVATE lamina_text lamina_artifact)
   add_test(NAME tokenizer_test COMMAND tokenizer_test)
@@ -1183,7 +1187,7 @@ endif()
 # The tests that need no GPU (nor a CUDA driver): `ctest -L cpu`, what CI runs (.github/workflows/build.yml)
 if(LAMINA_BUILD_TESTS)
   foreach(_t suffix_drafter_test gpu_cards_test bf16_bits_test prompt_plan_test tool_args_test block_form_test
- output_parser_test jsonschema_suite pool_stress pool_placement expert_multi_test iq_avx2_parity q8k_quant_parity draft_pass_test
+ qwen_form_test output_parser_test jsonschema_suite pool_stress pool_placement expert_multi_test iq_avx2_parity q8k_quant_parity draft_pass_test
              adaptive_policy_test transfer_policy_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test conversation_cache_test disk_tier_test
              control_vector_test hy4_file_check_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test
              arena_read_test tokens_file_test vision_records_test deterministic_adapt_help platform_memory_test

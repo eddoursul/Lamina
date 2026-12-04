@@ -1382,9 +1382,9 @@ bool Service::short_opening(const json& messages) const {
     return (int64_t) tok.encode(text, false).size() <= opt.short_opening_tokens;
 }
 
-std::string Service::render_prompt(const json& messages, const json& tools, const json& kwargs) {
-    if (!tok.form.qwen())
-        return tpl->render(messages, tools, true, tok.form.kwargs(kwargs));   // its own effort levels, no workarounds
+std::string Service::render_prompt(const json& messages, const json& tools, const json& request_kwargs) {
+    const json kwargs = tok.form.kwargs(request_kwargs);                       // the template's own effort levels
+    if (!tok.form.qwen()) return tpl->render(messages, tools, true, kwargs);   // no workarounds
     // #458: with effort_end, a request with a non-default effort is rendered as a default one up to the answer (the
     // same prompt start, so the conversation cache keeps it) and its effort follows in a short system turn
     const json& effort = jget(kwargs, "reasoning_effort");
@@ -1395,7 +1395,7 @@ std::string Service::render_prompt(const json& messages, const json& tools, cons
         // the top effort's sentence on a message with no task: the model goes looking for one and invents instructions
         json medium = kwargs;
         medium["reasoning_effort"] = "medium";
-        return tpl->render(messages, tools, true, medium);
+        return tpl->render(messages, tools, true, tok.form.kwargs(medium));
     }
     if (!opt.effort_end || top) return tpl->render(messages, tools, true, kwargs);
     json base = json::object();

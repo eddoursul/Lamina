@@ -93,7 +93,32 @@ std::string refusal_of(const std::string& what) {
     if (at == std::string::npos || (at != 0 && what.compare(at - 2, 2, ": ") != 0)) return "";
     return what.substr(at + kMark.size());
 }
+
+/// a parsed template run on these variables
+std::string run_template(const jinja::program& prog, const std::string& source, const json& messages, const json& tools,
+                         bool add_generation_prompt, const json& kwargs) {
+    jinja::context ctx(source);
+    ctx.set_val("messages", to_jinja(messages));
+    ctx.set_val("tools", to_jinja(tools));
+    ctx.set_val("add_generation_prompt", jinja::mk_val<jinja::value_bool>(add_generation_prompt));
+    if (kwargs.is_object())
+        for (auto it = kwargs.begin(); it != kwargs.end(); ++it) ctx.set_val(it.key(), to_jinja(it.value()));
+    jinja::runtime rt(ctx);
+    const jinja::value results = rt.execute(prog);
+    return jinja::runtime::gather_string_parts(results)->as_string().str();
+}
 }   // namespace
+
+std::optional<std::string> probe_generation_prompt(std::string_view source, const json& kwargs) {
+    try {
+        const std::string src(source);
+        jinja::lexer lexer;
+        const jinja::program prog = jinja::parse_from_tokens(lexer.tokenize(src));
+        return run_template(prog, src, json::array({{{"role", "user"}, {"content", "x"}}}), nullptr, true, kwargs);
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
 
 std::string ChatTemplate::render(const json& messages, const json& tools, bool add_generation_prompt,
                                  const json& kwargs) const {
@@ -109,16 +134,8 @@ std::string ChatTemplate::render(const json& messages, const json& tools, bool a
                           !truthy(jget(m, "tool_calls"));
         if (!drop) msgs.push_back(m);
     }
-    jinja::context ctx(source_);
-    ctx.set_val("messages", to_jinja(msgs));
-    ctx.set_val("tools", to_jinja(tools));
-    ctx.set_val("add_generation_prompt", jinja::mk_val<jinja::value_bool>(add_generation_prompt));
-    if (kwargs.is_object())
-        for (auto it = kwargs.begin(); it != kwargs.end(); ++it) ctx.set_val(it.key(), to_jinja(it.value()));
     try {
-        jinja::runtime rt(ctx);
-        const jinja::value results = rt.execute(*prog_);
-        return jinja::runtime::gather_string_parts(results)->as_string().str();
+        return run_template(*prog_, source_, msgs, tools, add_generation_prompt, kwargs);
     } catch (const std::exception& e) {
         // the template refused the request (raise_exception, e.g. "No messages provided."): a 400 with its message;
         // any other error is the template's own (the server's 500)
@@ -339,10 +356,11 @@ std::vector<MediaRef> media_of(const json& messages) {
 }
 
 json effort_kwargs(const json& value) {
-    // the template knows low, medium and xhigh (its default; "high" means xhigh), and enable_thinking=false for none
+    // Qwen's levels low, medium, high and xhigh (Flash-Next's template reads high as xhigh, its default; Qwen4's high
+    // is its default and xhigh above it), enable_thinking=false for none; a template's own: ChatForm::kwargs
     static const std::map<std::string, std::string> effort = {
         {"none", ""},       {"off", ""},      {"minimal", ""},      {"disabled", ""},
-        {"false", ""},      {"low", "low"},   {"medium", "medium"}, {"high", "xhigh"},
+        {"false", ""},      {"low", "low"},   {"medium", "medium"}, {"high", "high"},
         {"xhigh", "xhigh"}, {"max", "xhigh"}, {"maximum", "xhigh"}};
     if (value.is_null() || (value.is_string() && value.get_ref<const std::string&>().empty())) return json::object();
     if (value.is_boolean() && !value.get<bool>()) return {{"enable_thinking", false}};
@@ -377,7 +395,7 @@ json budget_effort(const json& tokens) {
         return json::object();
     }
     constexpr int64_t kLowBelow = 2048, kMediumBelow = 8192;   // a budget's tokens: the effort it reads as
-    return {{"reasoning_effort", n < kLowBelow ? "low" : n < kMediumBelow ? "medium" : "xhigh"}};
+    return {{"reasoning_effort", n < kLowBelow ? "low" : n < kMediumBelow ? "medium" : "high"}};
 }
 
 // ---- literal tags

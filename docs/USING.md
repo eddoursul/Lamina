@@ -100,13 +100,15 @@ request:
 
 | API | |
 | --- | --- |
-| OpenAI | `"reasoning_effort": "none" \| "low" \| "medium" \| "high"` (also `"reasoning": {"effort": ...}`, or `"chat_template_kwargs": {"enable_thinking": false}`) |
+| OpenAI | `"reasoning_effort": "none" \| "off" \| "low" \| "medium" \| "high" \| "xhigh"` (also `"reasoning": {"effort": ...}`, or `"chat_template_kwargs": {"enable_thinking": false}`) |
 | Anthropic | `"output_config": {"effort": "low" \| "medium" \| "high"}`, `"thinking": {"type": "disabled"}`, or `"thinking": {"type": "enabled", "budget_tokens": N}` (under 2K = low, under 8K = medium, more = high) |
 
-Without a setting the model uses its own default, high. The levels are instructions the model was trained with, not
-a token limit; `"reasoning_budget_tokens": N` in a request caps the thinking, the server then ending it with a short
-wrap-up. By default the thinking also leaves the answer room within `max_tokens`. The server-wide defaults and switches
-(`--reasoning-effort`, `--reasoning-budget-tokens`, `--answer-room`, `--effort-position`, `--anthropic-thinking`):
+Without a setting the model uses its own default, high. A level the model's template lacks is the nearest one above it
+that it has (Qwen4-35B-A3B's levels are low, high and xhigh: medium is its high; Qwen3.8-Flash-Next reads high and xhigh
+alike). The levels are instructions the model was trained with, not a token limit; `"reasoning_budget_tokens": N` in a
+request caps the thinking, the server then ending it with a short wrap-up. By default the thinking also leaves the
+answer room within `max_tokens`. The server-wide defaults and switches (`--reasoning-effort`,
+`--reasoning-budget-tokens`, `--answer-room`, `--effort-position`, `--anthropic-thinking`):
 [PARAMETERS.md](PARAMETERS.md#request-defaults).
 
 ## Sampling

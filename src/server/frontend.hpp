@@ -56,6 +56,10 @@ private:
     json caps_;
 };
 
+/// the generation prompt a template writes after one user message under these kwargs, or nullopt where it refuses
+/// them (raise_exception) or does not render: ChatForm::of_template's probes
+std::optional<std::string> probe_generation_prompt(std::string_view source, const json& kwargs);
+
 // ---- requests
 extern const std::vector<std::string_view> kTextParts;    ///< "text", "input_text" (and a part without a type)
 extern const std::vector<std::string_view> kImageParts;   ///< "image_url", "input_image", "image"
