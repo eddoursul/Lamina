@@ -389,13 +389,16 @@ std::string file_name(const std::string& path) {
 
 }   // namespace
 
-bool PackImage::build(const std::string& gguf_first_shard, PackImage& out, std::string& err) {
+bool PackImage::build(const std::vector<std::string>& shards, PackImage& out, std::string& err) {
+    if (shards.empty()) {
+        err = "the pack: no model file";
+        return false;
+    }
     PackImage img;
-    img.source_ = file_name(gguf_first_shard);
+    img.source_ = file_name(shards.front());
     try {
-        // ---- the shards: every one (a missing one is an error), the split keys checked, each tensor sized and inside
-        // its file
-        img.shards_ = lamina::gguf_split_paths(gguf_first_shard);
+        // ---- the shards: the split keys checked, each tensor sized and inside its file
+        img.shards_ = shards;
         const lamina::GgufModel model(img.shards_);
         // the trunk's layers: an in-file MTP block after them is the draft layer's (core/mtp.hpp), not the pack's
         const int64_t trunk = trunk_layers(model.meta());

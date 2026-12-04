@@ -163,15 +163,17 @@ std::string role_refusal(const GgufRole& r) {
                                : "");
 }
 
-ModelFacts read_model(const std::string& path) {
+ModelFacts read_model(const std::string& path, bool table_apart) {
     ModelFacts m;
     std::optional<inkling2::Geometry> ink;   // (Inkling 2's, read from the first shard)
-    for (const std::string& s : gguf_split_paths(path))
+    for (const std::string& s : gguf_split_paths(path, table_apart))
         m.shards.push_back(absolute_path(s));   // a missing shard throws
     m.path = m.shards.front();
     for (const std::string& s : m.shards) {
         const GgufFile f(s);
         if (s == m.path) {
+            if (const MetaValue* n = f.get("split.count"); n != nullptr && n->is_int() && n->u > 1)
+                m.split_count = n->u;
             m.arch = meta_str(f, "general.architecture");
             m.name = meta_str(f, "general.name");
             m.quantized_by = meta_str(f, "general.quantized_by");
@@ -302,7 +304,7 @@ std::vector<std::string> projectors_beside(const ModelFacts& m) {
 ModelConfig config_from_model(const ModelOptions& o, const std::vector<GpuInfo>& gpus) {
     ModelConfig mc;
     try {
-        mc.model = read_model(o.model);
+        mc.model = read_model(o.model, o.table_apart);
     } catch (const std::exception& e) {
         throw ConfigError(o.model + ": " + e.what());
     }
@@ -1045,7 +1047,7 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
     const std::string path = model_file(c);
     ModelFacts m;
     try {
-        m = read_model(path);
+        m = read_model(path, !core::file_check_options(engine_args(c)).ple_gguf.empty());
     } catch (const std::exception& e) {
         out.refused = e.what();
         out.stops.push_back(path + ": " + e.what());
@@ -1053,8 +1055,12 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
     if (m.path.empty()) return out;
     say("Model: " + m.path);
     say("  " + (m.name.empty() ? std::string("(no name)") : m.name) + ", architecture " + m.arch +
-        (m.quantized_by.empty() ? "" : ", quantized by " + m.quantized_by) + ": " + std::to_string(m.shards.size()) +
-        (m.shards.size() == 1 ? " file, " : " shards, ") + gb((double) m.bytes));
+        (m.quantized_by.empty() ? "" : ", quantized by " + m.quantized_by) + ": " +
+        (m.split_count > m.shards.size()
+             ? std::to_string(m.shards.size()) + " of " + std::to_string(m.split_count) +
+                   " shards (the PLE table's from --ple-gguf), "
+             : std::to_string(m.shards.size()) + (m.shards.size() == 1 ? " file, " : " shards, ")) +
+        gb((double) m.bytes));
     if (m.unsupported.empty()) {
         // what the engine's load refuses of the file, read from its headers as it reads them: the options the start
         // would give it, the drafter found beside the model among them

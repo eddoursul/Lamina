@@ -135,7 +135,9 @@ The engine also runs Flash-Next's other GGUF files, most of unsloth's quants and
 [Agention's Gyro-L](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF) among them. Of unsloth's Dynamic
 3.1 quants it refuses UD-IQ1_S (a layer with its gate and up in two formats) and BF16, saying so at load. A quant's
 n-gram table can be one of unsloth's engram tables (BF16, Q8_0, Q5_1 or IQ4_NL): `--ple-gguf <the table's file>`, on
-the command line or in a config's `args`, or the file renamed over the quant's table shard as unsloth's README says.
+the command line or in a config's `args` (the quant's own table shard then need not be downloaded, as with llama.cpp's
+`--ple`), or the file renamed over the quant's table shard as unsloth's README says. Of unsloth's Qwen4-35B-A3B quants
+it reads all but BF16 (its experts in BF16).
 
 **The draft layer.** `download-draft-layer.bat FOLDER` (`./download-draft-layer.sh FOLDER` on Linux; a release's archive
 has its platform's script beside the programs) downloads `Lamina-Qwen3.8-Flash-Next-MTP.gguf` from

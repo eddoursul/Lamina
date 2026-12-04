@@ -401,6 +401,38 @@ void split_names(const fs::path& dir) {
     const std::vector<std::string> paths = lamina::gguf_split_paths(u2.string());
     check(paths.size() == 2 && paths[0] == u1.string() && paths[1] == u2.string(),
           ".GGUF names are a split's shards (" + std::to_string(paths.size()) + " found)");
+    // without its per-layer embedding table's shard (--ple-gguf names the table's file, llama.cpp's --ple): taken with
+    // table_apart where the missing shard held that table alone, else refused
+    auto opens = [](const std::vector<std::string>& p) {
+        try {
+            const lamina::GgufModel m(p);
+            return std::string();
+        } catch (const std::exception& ex) {
+            return std::string(ex.what());
+        }
+    };
+    const fs::path t1 = small_file(dir, "apart-00001-of-00003.gguf", fixture::split_keys(0, 3, 3));
+    fixture::write(dir / "apart-00002-of-00003.gguf", fixture::split_keys(1, 3, 3), {{"u.weight", {32}, 0, 3}});
+    std::string e3;
+    try {
+        (void) lamina::gguf_split_paths(t1.string());
+    } catch (const std::exception& ex) {
+        e3 = ex.what();
+    }
+    check(has(e3, "missing model shard"), "a missing shard is still refused by default: " + e3);
+    const std::vector<std::string> apart = lamina::gguf_split_paths(t1.string(), true);
+    check(apart.size() == 2 && opens(apart).empty(),
+          "the table's shard left out, the two others taken: " + std::to_string(apart.size()) + " " + opens(apart));
+    // the missing shard held another tensor: the table in a shard present
+    const fs::path o1 = small_file(dir, "other-00001-of-00003.gguf", fixture::split_keys(0, 3, 3));
+    fixture::write(dir / "other-00003-of-00003.gguf", fixture::split_keys(2, 3, 3),
+                   {{"per_layer_token_embd.weight", {32}, 0, 3}});
+    const std::string e4 = opens(lamina::gguf_split_paths(o1.string(), true));
+    check(has(e4, "hold more than its per-layer embedding table"), "another missing shard is refused: " + e4);
+    // the missing shard held more than one tensor
+    const fs::path m1 = small_file(dir, "more-00001-of-00002.gguf", fixture::split_keys(0, 2, 3));
+    const std::string e5 = opens(lamina::gguf_split_paths(m1.string(), true));
+    check(has(e5, "hold more than its per-layer embedding table"), "a missing shard of two tensors is refused: " + e5);
 }
 
 void merged_weights(const fs::path& dir) {

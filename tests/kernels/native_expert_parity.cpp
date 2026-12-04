@@ -560,7 +560,7 @@ int main(int argc, char** argv) {
         lamina::core::PackImage pack;
         {
             std::string err;
-            if (!lamina::core::PackImage::build(argv[1], pack, err)) {
+            if (!lamina::core::PackImage::build(lamina::gguf_split_paths(argv[1]), pack, err)) {
                 std::printf("%s\n", err.c_str());
                 return 1;
             }

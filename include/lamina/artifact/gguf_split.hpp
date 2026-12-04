@@ -20,8 +20,10 @@ namespace lamina {
 // them.  Given ANY shard's path, the shards in split order (the metadata shard, 00001, first); a file without that
 // suffix is a model of one shard.  Only the five digits of the shard number are rewritten, so the directory, the
 // stem and the extension's case are the caller's own spelling (a symlinked Hugging Face snapshot keeps its split
-// names).  Throws when a shard is missing.
-inline std::vector<std::string> gguf_split_paths(const std::string& any) {
+// names).  Throws when a shard is missing; with `table_apart` (--ple-gguf names the per-layer embedding table's file,
+// as llama.cpp's --ple) a missing later shard is left out instead, and GgufModel takes the shards present only where
+// what is missing is that table alone.
+inline std::vector<std::string> gguf_split_paths(const std::string& any, bool table_apart = false) {
     static const char tag[] = "-of-";
     const size_t at = any.rfind(tag);
     // "...-NNNNN-of-MMMMM.gguf": five digits before the tag, five after it, then the extension in any case
@@ -42,9 +44,11 @@ inline std::vector<std::string> gguf_split_paths(const std::string& any) {
         std::snprintf(num, sizeof num, "%05d", i);
         std::string p = any;
         p.replace(at - 5, 5, num);
-        if (!std::ifstream(p, std::ios::binary))
+        if (!std::ifstream(p, std::ios::binary)) {
+            if (table_apart && i > 1) continue;
             throw std::runtime_error("missing model shard " + p + " (shard " + std::to_string(i) + " of " +
                                      std::to_string(n) + "; is the download complete?)");
+        }
         out.push_back(std::move(p));
     }
     return out;

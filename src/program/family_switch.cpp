@@ -122,7 +122,7 @@ Qwen35Line qwen35_line(int argc, char** argv) {
         q.bad = "--gpu: auto stands for every other GPU: name the cards after the first, or give auto alone after it";
     if (model.empty()) return q;
     try {
-        const lamina::GgufFile meta(lamina::gguf_split_paths(model).front());
+        const lamina::GgufFile meta(lamina::gguf_split_paths(model, true).front());
         q.family = lamina::model_family(meta);
         q.arch = lamina::architecture(meta);
     } catch (const std::exception&) {}

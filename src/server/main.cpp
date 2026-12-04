@@ -360,6 +360,17 @@ struct RunConfig {
 /// a run config: the preset's (from_preset), the file's settings over it, the command line's over both; its args in
 /// one form; the command line's engine options in place of the preset's or the config's, read as the engine reads them;
 /// the vision section settled. ConfigError
+/// Whether the run names a PLE table's file (--ple-gguf: the command line's, the config file's or the settings' args)
+bool names_ple_table(const RunSources& s) {
+    for (const EngineOption& o : *s.engine)
+        if (!o.empty() && o[0] == "--ple-gguf") return true;
+    for (const json* j : {s.file, s.settings})
+        if (j != nullptr)
+            for (const std::string& a : config_args(*j))
+                if (a == "--ple-gguf") return true;
+    return false;
+}
+
 RunConfig build_run_config(const RunSources& s, std::vector<GpuInfo>& gpus) {
     RunConfig rc;
     json& cfg = rc.cfg;
@@ -370,6 +381,7 @@ RunConfig build_run_config(const RunSources& s, std::vector<GpuInfo>& gpus) {
         mo.mmproj = s.mmproj;
         mo.written = s.written;
         mo.allowed_gpus = s.allowed_gpus;
+        mo.table_apart = names_ple_table(s);
         ModelConfig mc = config_from_model(mo, gpus);
         cfg = std::move(mc.cfg);
         rc.preset_base = cfg;
@@ -400,7 +412,7 @@ int write_config_file(const std::string& path, const json& cfg, const RunConfig&
     json out;
     std::string arch = rc.model_arch;   // (a config's own args: its model file's)
     try {
-        if (arch.empty()) arch = read_model(model_file(cfg)).arch;
+        if (arch.empty()) arch = read_model(model_file(cfg), true).arch;
         out = modern_config(cfg, arch == "qwen4exp");
     } catch (const std::exception& e) {
         log_err(e.what());
@@ -1393,7 +1405,7 @@ int run(int argc, char** argv) {
         std::string arch = rc.model_arch;
         if (!mock && v.is_object() && truthy(jget(v, "lend"))) {
             try {
-                if (arch.empty()) arch = read_model(model_file(cfg)).arch;
+                if (arch.empty()) arch = read_model(model_file(cfg), true).arch;
             } catch (const std::exception&) {   // (the start says what is wrong with the file)
             }
         }

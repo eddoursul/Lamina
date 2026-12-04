@@ -148,7 +148,7 @@ std::string flash_file_problem(const std::vector<std::string>& shards, const Fil
     // the pack: every tensor of a form or kernels, the routers and experts, the rotation (PackImage::build)
     PackImage pack;
     std::string err;
-    if (!PackImage::build(shards.front(), pack, err)) return err;
+    if (!PackImage::build(shards, pack, err)) return err;
     // the experts' layout as the run reads it for the CPU pool and the GPUs (then each layer's kernels)
     C::ExpertLayout lay;
     if (!C::expert_layout_parse_text(pack.native_experts_text(), g.n_layers, g.n_expert, pack.hadamard(), lay, err))
@@ -683,7 +683,7 @@ std::string ple_table_problem(const std::string& path) {
 
 std::string model_file_problem(const std::string& path, const FileCheckOptions& o) {
     try {
-        const std::vector<std::string> shards = gguf_split_paths(path);
+        const std::vector<std::string> shards = gguf_split_paths(path, !o.ple_gguf.empty());
         ModelFamily family = ModelFamily::Unknown;
         {
             const GgufFile first(shards.front());

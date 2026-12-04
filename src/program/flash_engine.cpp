@@ -313,7 +313,8 @@ int FlashEngine::read_model() {
     }
     {
         try {
-            native_shards = lamina::gguf_split_paths(o.native_preset);
+            // (a PLE table's file named: the model's own table shard may be missing, llama.cpp's --ple)
+            native_shards = lamina::gguf_split_paths(o.native_preset, !rv.ple_gguf.empty());
         } catch (const std::exception& e) {
             std::fprintf(stderr, "lamina: --native: %s\n", e.what());
             return 2;
@@ -383,7 +384,7 @@ int FlashEngine::read_model() {
     // made as the loader reads them; nothing on disk).
     {
         const Clock::time_point t0 = Clock::now();
-        if (!lamina::core::PackImage::build(o.native_preset, pack_image, err)) {
+        if (!lamina::core::PackImage::build(native_shards, pack_image, err)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }

@@ -321,7 +321,7 @@ std::filesystem::path find_dfly(const std::filesystem::path& model_dir) {
 /// Qwen4-35B-A3B's), which the engine drafts with where no --drafter names a layer
 bool own_mtp_block(const std::string& path, const std::string& arch) {
     try {
-        const GgufFile f(gguf_split_paths(path).front());
+        const GgufFile f(gguf_split_paths(path, true).front());
         const MetaValue* n = f.get(arch + ".nextn_predict_layers");
         return n != nullptr && n->is_int() && n->u > 0;
     } catch (const std::exception&) {

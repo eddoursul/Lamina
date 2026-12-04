@@ -31,6 +31,7 @@ std::string role_refusal(const GgufRole& r);
 struct ModelFacts {
     std::string path;                  ///< the first shard, absolute
     std::vector<std::string> shards;   ///< every shard, the first first
+    uint64_t split_count = 1;          ///< the shards the split names (more than `shards`: its PLE table's left out)
     std::string arch, name, quantized_by;
     int64_t n_embd = 0;          ///< <arch>.embedding_length: a projector made for it has that projection_dim
     int64_t mtp_layers = 0;      ///< <arch>.nextn_predict_layers: the MTP blocks the file holds (0: none)
@@ -48,7 +49,8 @@ struct ModelFacts {
     std::string unsupported;   ///< why the engine refuses the file ("" when it reads it)
 };
 /// `path`'s model (any of its shards names it); std::runtime_error when it is not a readable GGUF or a shard is missing
-ModelFacts read_model(const std::string& path);
+/// (with `table_apart`, one that held its PLE table alone, which --ple-gguf names, is left out: gguf_split_paths)
+ModelFacts read_model(const std::string& path, bool table_apart = false);
 
 /// The preset a model's config is built from (examples/<name>.json, built in), by the header's family (family_key) and
 /// quantizer: ISTA-DASLab's Qwen3.8-Flash-Next files take iq3_s, the family's others ud-q4_k_xl, Qwen4-35B-A3B's
@@ -85,6 +87,7 @@ struct ModelOptions {
     std::string written;             ///< the config file that describes the run (write-config's, else --config's):
                                      ///< the log and the learned profile go beside it, else beside the program
     std::vector<int> allowed_gpus;   ///< --gpu: the cards the engine sees
+    bool table_apart = false;        ///< --ple-gguf named: the model's PLE table shard may be missing (read_model)
 };
 /// A config built from a model, and what the server's window says about it
 struct ModelConfig {

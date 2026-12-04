@@ -720,7 +720,9 @@ struct MetaNumbers {
 //
 // Refused at construction: a later shard whose split keys disagree with shard 1's (another model's shard, or a
 // shard renamed into the family), a split model whose tensor directories do not add up to split.tensors.count,
-// and a tensor name present in two shards (GGUF has no index to say which one is meant).
+// and a tensor name present in two shards (GGUF has no index to say which one is meant).  Shards left out
+// (gguf_split_paths' table_apart) are taken where they held the per-layer embedding table alone: one tensor short of
+// split.tensors.count, per_layer_token_embd.weight in none of the shards present.
 class GgufModel {
 public:
     explicit GgufModel(const std::vector<std::string>& paths) {
@@ -772,36 +774,46 @@ private:
     void validate_split() const {
         const size_t n = shards_.size();
         const MetaValue* count0 = split_key(*shards_[0], "split.count");
-        if (n == 1) {
-            if (count0 && count0->u > 1) {
-                const MetaValue* no = split_key(*shards_[0], "split.no");
-                throw std::runtime_error("GGUF: " + shards_[0]->path() + " is " +
-                                         (no ? "shard " + std::to_string(no->u + 1) : std::string("a shard")) + " of " +
-                                         std::to_string(count0->u) + ", but it was opened as a whole model");
-            }
-            return;
-        }
+        const MetaValue* no0 = split_key(*shards_[0], "split.no");
+        const uint64_t declared = count0 ? count0->u : 1;
+        if (n == 1 && declared <= 1) return;
+        if (!no0 || no0->u != 0)
+            throw std::runtime_error("GGUF: " + shards_[0]->path() + " is " +
+                                     (no0 ? "shard " + std::to_string(no0->u + 1) : std::string("a shard")) + " of " +
+                                     std::to_string(declared) + ", but it was opened as a whole model");
         if (!shards_[0]->get("general.architecture"))
             throw std::runtime_error("GGUF: " + shards_[0]->path() +
                                      " has no general.architecture; the first shard "
                                      "of a split model carries the metadata");
         const MetaValue* total = split_key(*shards_[0], "split.tensors.count");
-        uint64_t tensors = 0;
+        uint64_t tensors = 0, last = 0;
+        bool table = false;
         for (size_t i = 0; i < n; ++i) {
             const GgufFile& g = *shards_[i];
             const MetaValue* count = split_key(g, "split.count");
             const MetaValue* no = split_key(g, "split.no");
             const MetaValue* tc = split_key(g, "split.tensors.count");
-            if (!count || !no || count->u != n || no->u != i || (total && (!tc || tc->u != total->u)))
+            // in split order; a shard left out where n is below split.count
+            if (!count || !no || count->u != declared || no->u >= declared || (i > 0 && no->u <= last) ||
+                (n == declared && no->u != i) || (total && (!tc || tc->u != total->u)))
                 throw std::runtime_error("GGUF: " + g.path() + " does not declare itself shard " +
-                                         std::to_string(i + 1) + " of " + std::to_string(n) +
+                                         std::to_string(i + 1) + " of " + std::to_string(declared) +
                                          " of this model (split.count / split.no / "
                                          "split.tensors.count)");
+            last = no->u;
             tensors += g.stored_tensors();
+            for (const auto& t : g.tensors()) table = table || t.name == "per_layer_token_embd.weight";
         }
-        if (total && tensors != total->u)
+        if (n < declared) {
+            if (!total || total->u != tensors + 1 || table)
+                throw std::runtime_error("GGUF: " + std::to_string(declared - n) + " of the model's " +
+                                         std::to_string(declared) +
+                                         " shards are missing, and they hold more than its per-layer embedding table "
+                                         "(the one a model may be short of, its --ple-gguf named)");
+        } else if (total && tensors != total->u) {
             throw std::runtime_error("GGUF: the " + std::to_string(n) + " shards hold " + std::to_string(tensors) +
                                      " tensors, but split.tensors.count is " + std::to_string(total->u));
+        }
     }
 
     std::vector<std::unique_ptr<GgufFile>> shards_;

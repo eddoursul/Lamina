@@ -37,7 +37,7 @@ std::string pack_error(const std::filesystem::path& dir, uint32_t type) {
     fixture::write(p, {}, ts);
     lamina::core::PackImage img;
     std::string err;
-    if (lamina::core::PackImage::build(p.string(), img, err)) return {};
+    if (lamina::core::PackImage::build({p.string()}, img, err)) return {};
     return err.empty() ? "(refused without a reason)" : err;
 }
 

@@ -496,7 +496,7 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
     std::unique_ptr<GgufModel> m;   // mapped while its tensors go to VRAM
     ModelGeometry mg;
     try {
-        m = std::make_unique<GgufModel>(gguf_split_paths(path));
+        m = std::make_unique<GgufModel>(gguf_split_paths(path, true));   // (its PLE table's shard not needed)
     } catch (const std::exception& e) {
         err = "mtp: " + path + ": " + e.what();
         return false;

@@ -52,10 +52,10 @@ public:
         }
     };
 
-    /// The pack of the model whose first shard is `gguf_first_shard` (the other shards are found by name; the index
-    /// and expert headers name this file).  False with `err` for a model the engine cannot run: a tensor it has no
-    /// form or kernels for, NVFP4 or Hadamard-folded experts, a truncated file.
-    static bool build(const std::string& gguf_first_shard, PackImage& out, std::string& err);
+    /// The pack of the model of `shards` (lamina::gguf_split_paths', the metadata shard first; the index and expert
+    /// headers name it).  False with `err` for a model the engine cannot run: a tensor it has no form or kernels for,
+    /// NVFP4 or Hadamard-folded experts, a truncated file.
+    static bool build(const std::vector<std::string>& shards, PackImage& out, std::string& err);
 
     const std::string& index_text() const override { return index_; }
     const std::string& native_experts_text() const { return experts_; }
