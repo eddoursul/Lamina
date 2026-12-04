@@ -16,9 +16,12 @@ namespace {
 
 using Clock = Drive::Clock;
 
-// The first tier's piece ends this long before the next ring: the router (20-30 us), the doorbell, and the copy's
-// start ~20 us after the call under WDDM (50 and 30 us were slower; pieces between windows too, slower again).
-constexpr double kLinkReserveUs = 80;
+// The first tier's piece ends this long before the next ring: the router (20-30 us), the doorbell, the copy's start
+// (~20 us after the call under WDDM, 4-9 under Linux) and room for the window's own transfers, which the refills
+// would hold up.  An agent's session replayed under Windows: 200 us against 80 generated 4.0% (UD-Q4_K_XL) and 2.2%
+// (IQ3_S) sooner a token, at 3.8% and 5.0% fewer joules; 160 us 3.2% (UD); under Linux fixed text 2.8% / 2.1% at
+// 200 us; 20-60 us were slower, pieces between windows too.
+constexpr double kLinkReserveUs = 200;
 
 /// The first tier's copy rate in bytes per ms (a first guess until measured).
 double tier1_rate(const Drive* t) {
