@@ -130,7 +130,26 @@ bool to_f32(uint32_t type, const uint8_t* src, size_t n, float* out) {
     }
 }
 
+/// Whether to_f32 reads `type`
+bool reads(uint32_t type) {
+    if (type == GgmlType::F32 || type == GgmlType::F16 || type == GgmlType::BF16) return true;
+#if defined(LAMINA_NATIVE_EXPERTS)
+    return type < (uint32_t) GGML_TYPE_COUNT && ggml_get_type_traits((ggml_type) type)->to_float != nullptr;
+#else
+    return false;
+#endif
+}
+
 }   // namespace
+
+std::string mtp_experts_problem(uint32_t gu, uint32_t d, int64_t n_embd, int64_t n_ff) {
+    if (lamina::kernels::native_expert_supported((int) gu, (int) d, n_embd, n_ff)) return {};
+    if (reads(gu) && reads(d) && n_embd % 32 == 0 && n_ff % 32 == 0 &&
+        lamina::kernels::native_expert_supported(GgmlType::Q8_0, GgmlType::Q8_0, n_embd, n_ff))
+        return {};
+    return std::string("the MTP block's experts' formats, ") + lamina::ggml_type_name(gu) + " / " +
+           lamina::ggml_type_name(d) + ", have no GPU expert kernels and are not read here";
+}
 
 MtpDrafter::~MtpDrafter() {
     if (cs_) cudaStreamSynchronize(cs_);
@@ -613,6 +632,7 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
     if (!put_dense(in, dense_bytes, err)) return false;
     own.clear();
     // ---- the routed experts, one blob each: their GGUF blocks [gate | up | down] for the native expert kernels
+    bool q8_experts = false;
     {
         const uint64_t E = (uint64_t) g.n_expert, N = (uint64_t) g.n_embd, F = (uint64_t) g.n_ff;
         size_t sg = 0, su = 0, sd = 0;
@@ -628,33 +648,51 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
                   std::to_string(F) + ", " + std::to_string(N) + ", " + std::to_string(E) + "]";
             return false;
         }
-        if (!lamina::kernels::native_expert_supported((int) tg->type, (int) td->type, g.n_embd, g.n_ff)) {
-            err = std::string("mtp: the MTP block's experts' formats, ") + tg->type_name() + " / " + td->type_name() +
-                  ", have no GPU expert kernels";
+        if (const std::string e = mtp_experts_problem(tg->type, td->type, g.n_embd, g.n_ff); !e.empty()) {
+            err = "mtp: " + e;
             return false;
         }
-        nat_ = lamina::kernels::native_expert_layout((int) tg->type, (int) td->type, g.n_embd, g.n_ff);
+        // as stored where the kernels read them, else rounded to Q8_0 (a BF16 block's)
+        q8_experts = !lamina::kernels::native_expert_supported((int) tg->type, (int) td->type, g.n_embd, g.n_ff);
+        const int gt = q8_experts ? (int) GgmlType::Q8_0 : (int) tg->type,
+                  dt = q8_experts ? (int) GgmlType::Q8_0 : (int) td->type;
+        nat_ = lamina::kernels::native_expert_layout(gt, dt, g.n_embd, g.n_ff);
         nat_.shape_rows = true;
         blob_ = nat_.bytes;
-        const uint64_t g_e = tensor_payload_bytes(*tg) / E, d_e = tensor_payload_bytes(*td) / E;
-        if (nat_.up_off != g_e || nat_.down_off != 2 * g_e || blob_ != 2 * g_e + d_e) {
+        const uint64_t g_e = tensor_payload_bytes(*tg) / E, d_e = tensor_payload_bytes(*td) / E;   // the file's
+        const uint64_t g_b = q8_experts ? F * (N / 32) * kQ8_0Bytes : g_e,
+                       d_b = q8_experts ? N * (F / 32) * kQ8_0Bytes : d_e;   // the blob's
+        if (nat_.up_off != g_b || nat_.down_off != 2 * g_b || blob_ != 2 * g_b + d_b) {
             err = "mtp: the MTP block's experts' blocks do not make the expert layout's blobs";
             return false;
         }
         const uint8_t *gs = m->shard(sg).tensor_data(*tg), *us = m->shard(su).tensor_data(*tu),
                       *ds = m->shard(sd).tensor_data(*td);
+        std::vector<float> x;
+        // an expert's matrix of `rows` rows of `cols` values at `src` (of `type`) as Q8_0 rows at `dst`
+        const auto q8 = [&](uint32_t type, const uint8_t* src, uint64_t rows, uint64_t cols, uint8_t* dst) {
+            x.resize((size_t) (rows * cols));
+            to_f32(type, src, x.size(), x.data());
+            lamina::kernels::cpu::quantize_q8_0_rows(x.data(), (int64_t) rows, (int64_t) cols, dst, 8);
+        };
         const bool ok = put_experts(
             E,
             [&](uint64_t e, uint8_t* blob) {
-                std::memcpy(blob, gs + e * g_e, g_e);
-                std::memcpy(blob + g_e, us + e * g_e, g_e);
-                std::memcpy(blob + 2 * g_e, ds + e * d_e, d_e);
+                if (q8_experts) {
+                    q8(tg->type, gs + e * g_e, F, N, blob);
+                    q8(tu->type, us + e * g_e, F, N, blob + g_b);
+                    q8(td->type, ds + e * d_e, N, F, blob + 2 * g_b);
+                } else {
+                    std::memcpy(blob, gs + e * g_e, g_e);
+                    std::memcpy(blob + g_e, us + e * g_e, g_e);
+                    std::memcpy(blob + 2 * g_e, ds + e * d_e, d_e);
+                }
             },
             err);
         if (!ok) return false;
     }
-    std::fprintf(stderr, "lamina mtp: the MTP block %s of %s, its projections as Q8_0, the whole head\n",
-                 (b + "*").c_str(), path.c_str());
+    std::fprintf(stderr, "lamina mtp: the MTP block %s of %s, its projections%s as Q8_0, the whole head\n",
+                 (b + "*").c_str(), path.c_str(), q8_experts ? " and experts" : "");
     return true;
 }
 

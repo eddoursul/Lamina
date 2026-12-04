@@ -9,6 +9,7 @@
 #include "lamina/core/family_layout.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/lora_limits.hpp"
+#include "lamina/core/mtp.hpp"
 #include "lamina/core/native_dense.hpp"
 #include "lamina/core/pack_image.hpp"
 #include "lamina/hy4/geometry.hpp"
@@ -261,7 +262,7 @@ std::string flash_file_problem(const std::vector<std::string>& shards, const Fil
                 return "native head: truncated output.weight payload";
         }
         // the model's own MTP block, its drafter where no file is named (MtpDrafter::load_nextn): what it reads
-        if (o.mtp && g.n_mtp_layers > 0)
+        if (o.mtp && g.n_mtp_layers > 0) {
             for (const char* n : {"nextn.eh_proj.weight",
                                   "nextn.enorm.weight",
                                   "nextn.hnorm.weight",
@@ -292,6 +293,11 @@ std::string flash_file_problem(const std::vector<std::string>& shards, const Fil
                                   "ffn_down_exps.weight"})
                 if (m.find(blk(g.n_layers, n)) == nullptr)
                     return "the model's MTP block: " + blk(g.n_layers, n) + " is missing (--no-mtp leaves it out)";
+            const TensorInfo* tg = m.find(blk(g.n_layers, "ffn_gate_exps.weight"));
+            const TensorInfo* td = m.find(blk(g.n_layers, "ffn_down_exps.weight"));
+            if (std::string e = mtp_experts_problem(tg->type, td->type, g.n_embd, g.n_ff); !e.empty())
+                return e + " (--no-mtp leaves it out)";
+        }
     } catch (const std::exception& e) {
         return e.what();
     }

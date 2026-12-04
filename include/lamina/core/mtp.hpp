@@ -56,6 +56,11 @@ struct MtpPromptKv {
     int64_t first_cell = 0;                                    ///< cells before it the window never reaches again
 };
 
+/// Why the drafter cannot take a model's MTP block's routed experts of gate/up type `gu` and down type `d` at the
+/// widths n_embd x n_ff (MtpDrafter::load_nextn), or "": a format the GPU expert kernels read, taken as stored, else
+/// one this build reads, rounded to Q8_0 as the block's projections are (a BF16 block's)
+std::string mtp_experts_problem(uint32_t gu, uint32_t d, int64_t n_embd, int64_t n_ff);
+
 class MtpDrafter {
 public:
     MtpDrafter() = default;
