@@ -105,20 +105,28 @@ int main() {
         while (!done.load() && !ended()) *(volatile uint32_t*) flag = 0xffffffffu;
     });
 
-    // 1. one write of the flag, then the wait for the graph
-    start();
-    *(volatile uint32_t*) flag = 0xffffffffu;
-    const Clock::time_point t1 = Clock::now();
-    bool released = false;
-    while (!released && ms_since(t1) < 2000.0) {
-        released = ended();
-        if (!released) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    // 1. one write of the flag, then the wait for the graph.  The case needs the host's write before the tier's store:
+    // a host held up past the store's 200 ms (a busy PC: one run in ~30 during a build) leaves nothing to show, so
+    // such a run is made again, up to five times
+    bool released = false, late = true;
+    for (int attempt = 0; attempt < 5 && late; ++attempt) {
+        start();
+        late = *(volatile uint32_t*) flag != 0;   // the tier's store came first
+        *(volatile uint32_t*) flag = 0xffffffffu;
+        const Clock::time_point t1 = Clock::now();
+        released = false;
+        while (!released && ms_since(t1) < 2000.0) {
+            released = ended();
+            if (!released) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!late && !released && *(volatile uint32_t*) flag != 1) late = true;   // (the store never landed)
+        while (!ended()) *(volatile uint32_t*) flag = 0xffffffffu;                // (let it go)
+        cudaStreamSynchronize(window);
+        cudaStreamSynchronize(tier);
+        if (late) std::printf("  (the host's write came after the tier's store: made again)\n");
     }
-    check(!released && *(volatile uint32_t*) flag == 1,
+    check(!late && !released,
           "one write of the flag: the share's late store (its ring, 1) leaves the graph waiting at layer l+1 (2 s)");
-    while (!ended()) *(volatile uint32_t*) flag = 0xffffffffu;   // (let it go)
-    cudaStreamSynchronize(window);
-    cudaStreamSynchronize(tier);
 
     // 2. release_flags
     start();
