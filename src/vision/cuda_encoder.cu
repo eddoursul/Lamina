@@ -639,6 +639,7 @@ private:
             m.type = kF32;
             m.d = dmalloc(bytes);
             to_device(m.d, raw.data(), bytes);
+            any_f32_ = true;
         } else {
             throw std::runtime_error("the tensor " + name + " has a type this encoder does not read (ggml type " +
                                      std::to_string(info->type) + ")");
@@ -872,6 +873,7 @@ private:
         void* const v16 = work((size_t) n_max * H * kHeadPad * 2);
         void* const cs = work((size_t) n_max * kRopeFreqs * 2 * 4);
         void* const xq = any_mmq_ ? work(mmq::q8_bytes(chunk, wide)) : nullptr;
+        void* const c32_in = any_f32_ ? work((size_t) chunk * wide * 4) : nullptr;
         void* const w16 = q8_elems_ > 0 ? work((size_t) q8_elems_ * 2) : nullptr;
         const int64_t ref_b =
             std::max<int64_t>(1, std::min<int64_t>(n_max, ((int64_t) 1 << 26) / std::max<int64_t>(1, n_max)));
@@ -893,6 +895,7 @@ private:
         v16_ = (__half*) v16;
         cs_ = (float*) cs;
         xq_ = xq;
+        c32_in_ = (float*) c32_in;
         w16_ = (__half*) w16;
         ref_b_ = ref_b;
         ref_s_ = (float*) ref_s;
@@ -1225,8 +1228,10 @@ private:
         } else if (w.type == kQ8_0) {
             mmq::quantize(c32_, nullptr, xq_, kQ8_0, w.n_in, w.n_in, T, st_);
             mctx_->run_dense(w.d, kQ8_0, w.n_out, w.n_in, xq_, T, c32_, ld, st_);
-        } else {
-            throw std::runtime_error("an FP32 matrix where the encoder's buffers take FP16 or Q8_0");
+        } else {   // an FP32 matrix (Qwen4's F32 projector): the input copied aside, the product as the file has it
+            ck(cudaMemcpyAsync(c32_in_, c32_, (size_t) T * (size_t) w.n_in * 4, cudaMemcpyDeviceToDevice, st_),
+               "an FP32 product's input");
+            mul(w, c32_in_, T, c32_, ld);
         }
     }
 
@@ -1247,6 +1252,7 @@ private:
     size_t work_bytes_ = 0;
     bool ref_attn_ = false, q8_fp16_ = false;
     bool any_mmq_ = false;   // a Q8_0 matrix goes through MMQ
+    bool any_f32_ = false;   // an FP32 matrix (an F32 file's): an in-place product's input needs a copy of its own
     int64_t q8_elems_ = 0;   // the largest Q8_0 matrix multiplied as FP16 values: its values (0: none)
     // the weights
     Mat patch_, patch2_, mm0_, mm1_;   // (patch2_: Qwen's two kernels side by side, a video's pair)
@@ -1270,6 +1276,7 @@ private:
     float* c32_ = nullptr;               // [chunk][wide] a product's output
     lamina::kernels::GemmScratch gsc_;   // the products' scratch (a K split's partial sums)
     __half* x16_ = nullptr;              // [chunk][wide] a product's input
+    float* c32_in_ = nullptr;            // [chunk][wide] an FP32 matrix's in-place product's input (any_f32_)
     __half* q16_ = nullptr;
     __half* k16_ = nullptr;
     __half* v16_ = nullptr;
