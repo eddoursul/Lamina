@@ -271,14 +271,16 @@ void test_roles(const fs::path& dir) {
         CHECK(lamina::core::control_vector_problem(f, (int64_t) w).empty() &&
               !lamina::core::control_vector_problem(f, 64).empty());
     }
-    // Engram tables: Qwen3.8-Flash-Next's PLE (rows of 160 values), another model's (DeepSeek V4.1's, of 256)
+    // Engram tables: Qwen3.8-Flash-Next's PLE (rows of 160 values; Qwen4-35B-A3B's 128), another model's
+    // (DeepSeek V4.1's, of 256)
     r = role("ple.gguf", {}, {{"per_layer_token_embd.weight", {160, 6}, BF16, 1}});
     CHECK(r.kind == "engram" && r.problem.empty() && r.what == "an Engram table of BF16 rows of 160 values" &&
           r.use.find("--ple-gguf") != std::string::npos);
     r = role("engram.gguf", split_keys(5, 6, 1), {{"per_layer_token_embd.weight", {256, 4}, IQ4_NL, 1}});
     CHECK(r.kind == "engram" &&
           r.what == "an Engram table of IQ4_NL rows of 256 values, shard 6 of 6 of a split model" &&
-          r.problem == "per_layer_token_embd.weight has rows of 256 values, and the PLE's are rows of 160 values");
+          r.problem == "per_layer_token_embd.weight has rows of 256 values, and the PLE's are rows of a multiple of 32 "
+                       "values, at most 160");
     // the rest: an importance matrix, a later shard, a GGUF of no architecture
     CHECK(role("imatrix.gguf", {str("general.type", "imatrix")}, {{"x.in_sum2", {32}, F32, 1}}).kind == "imatrix");
     r = role("m-00002-of-00002.gguf", split_keys(1, 2, 1), {{"x.weight", {32}, F32, 1}});
