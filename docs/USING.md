@@ -1,11 +1,11 @@
 # Using Lamina
 
-The server, `lamina`, runs the engine in its own process and serves the OpenAI, Anthropic and Responses APIs and
-a web app. It starts with a model file, `lamina serve -m MODEL.gguf`, or a config, `lamina serve --config FILE`
+The server, `lamina`, runs the engine in its own process and serves the OpenAI, Anthropic and Responses APIs and a web
+app. It starts with a model file, `lamina serve -m MODEL.gguf`, or a config, `lamina serve --config FILE`
 ([SETUP.md](SETUP.md#a-model-file)), and listens on this PC only, on the config's port (the presets': 8081 for
-ISTA-DASLab's Flash-Next files, 8082 for the family's others, 8083 for Qwen3.6-35B-A3B, 8084 for Qwen3.8-27B, 8086 for
-Hy4-flash, 8087 for Inkling 2 Mini). Ctrl+C in its window stops it; the engine saves what it learned about the experts
-first. Every option, the server's and the engine's: [PARAMETERS.md](PARAMETERS.md).
+ISTA-DASLab's Flash-Next files, 8082 for the family's others, 8083 for Qwen3.6-35B-A3B, 8084 for Qwen3.8-27B, 8085 for
+Qwen4-35B-A3B, 8086 for Hy4-flash, 8087 for Inkling 2 Mini). Ctrl+C in its window stops it; the engine saves what it
+learned about the experts first. Every option, the server's and the engine's: [PARAMETERS.md](PARAMETERS.md).
 
 ## The web app
 

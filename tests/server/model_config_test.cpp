@@ -5,6 +5,7 @@
 // over an earlier one, an earlier config's GPU flags as cards, and the Settings view's
 // reserve on the main card.  The projectors are small GGUF headers written here.  (CPU only.)
 #include "config.hpp"
+#include "family.hpp"
 #include "log.hpp"
 #include "model_config.hpp"
 #include "process.hpp"
@@ -153,6 +154,8 @@ int main() {
     CHECK(lamina::preset_name("qwen4exp", "Unsloth") == "ud-q4_k_xl");
     CHECK(lamina::preset_name("qwen4exp", "Agention") == "ud-q4_k_xl");
     CHECK(lamina::preset_name("qwen4exp", "") == "ud-q4_k_xl");
+    CHECK(lamina::preset_name("qwen4", "Unsloth") == "qwen4-35b-a3b-ud-q4_k_xl");
+    CHECK(lamina::preset_name("qwen4", "ISTA DASLab") == "qwen4-35b-a3b-ud-q4_k_xl");
     CHECK(lamina::preset_name("qwen35moe", "Unsloth") == "qwen36-ud-q4_k_xl");
     CHECK(lamina::preset_name("qwen35", "") == "qwen38-27b-ud-q6_k_m");
     CHECK(lamina::preset_name("hy_v4_flash", "") == "hy4-flash-q4_k_m");
@@ -185,8 +188,13 @@ int main() {
         CHECK(ea.value("--max-context") == "--weird");   // the next word, as the engine's parser takes it
         CHECK(!ea.has("--drafter") && !ea.has("a.gguf"));
     }
+    // qwen4exp's two models by their width: Flash-Next's 2560, Qwen4-35B-A3B's 2048 (another width: Flash-Next's)
+    CHECK(lamina::family_key("qwen4exp", 2048) == "qwen4");
+    CHECK(lamina::family_key("qwen4exp", 2560) == "qwen4exp" && lamina::family_key("qwen4exp", 0) == "qwen4exp");
+    CHECK(lamina::family_key("qwen35moe", 2048) == "qwen35moe" && lamina::family_key("llama", 2048) == "llama");
     // each family's served name and model card sampling (family.cpp)
     CHECK(lamina::default_model_name(json::object(), "qwen4exp") == "qwen3.8-flash-next");
+    CHECK(lamina::default_model_name(json::object(), "qwen4") == "qwen4-35b-a3b");
     CHECK(lamina::default_model_name(json::object(), "qwen35moe") == "qwen3.6-35b-a3b");
     CHECK(lamina::default_model_name(json::object(), "qwen35") == "qwen3.8-27b");
     CHECK(lamina::default_model_name(json::object(), "hy_v4_flash") == "hy4-flash");
@@ -198,6 +206,10 @@ int main() {
                       inkling_card = R"({"temperature":1.0,"top_p":1.0,"top_k":64})";
     CHECK(lamina::model_card_sampling("qwen4exp", true).dump() == flash_think);
     CHECK(lamina::model_card_sampling("qwen4exp", false).dump() == qwen_plain);
+    CHECK(lamina::model_card_sampling("qwen4", true).dump() == flash_think);   // the file's general.sampling
+    CHECK(lamina::model_card_sampling("qwen4", false).dump() == flash_think);
+    CHECK(lamina::family_facts("qwen4").drafts == lamina::DraftSource::kMtpBlock &&
+          lamina::family_facts("qwen4").expert_tiers && lamina::family_facts("qwen4exp").expert_tiers);
     CHECK(lamina::model_card_sampling("qwen35", true).dump() == flash_think);
     CHECK(lamina::model_card_sampling("qwen35", false).dump() == qwen_plain);
     CHECK(lamina::model_card_sampling("qwen35moe", true).dump() ==
@@ -208,8 +220,8 @@ int main() {
     CHECK(lamina::model_card_sampling("hy_v4_flash", true).dump() == "{}");
     CHECK(lamina::model_card_sampling("llama", false).dump() == "{}");
     CHECK(lamina::preset_name("llama", "Unsloth").empty());
-    for (const char* name : {"iq3_s", "ud-q4_k_xl", "qwen36-ud-q4_k_xl", "qwen38-27b-ud-q6_k_m", "hy4-flash-q4_k_m",
-                             "inkling2-mini-ud-iq4_xs"}) {
+    for (const char* name : {"iq3_s", "ud-q4_k_xl", "qwen4-35b-a3b-ud-q4_k_xl", "qwen36-ud-q4_k_xl",
+                             "qwen38-27b-ud-q6_k_m", "hy4-flash-q4_k_m", "inkling2-mini-ud-iq4_xs"}) {
         const json p = lamina::preset(name);                                         // built in from examples/
         CHECK(!lamina::model_file(p).empty() && lamina::gpu_cards(p).has_value());   // "model", the "gpu" cards
         const std::vector<std::string> a = lamina::engine_args(p);

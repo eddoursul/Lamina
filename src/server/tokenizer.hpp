@@ -64,6 +64,7 @@ public:
     std::string pre;                              ///< tokenizer.ggml.pre
     std::map<std::string, int64_t> special_ids;   ///< tokenizer.ggml.<name>_token_id
     std::string architecture;                     ///< general.architecture
+    int64_t embedding_length = 0;                 ///< <architecture>.embedding_length (0: none): family_key's
     ChatForm form;                                ///< the chat form the template's tags make (dialect.hpp)
 
 private:

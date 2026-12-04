@@ -1013,7 +1013,8 @@ void configure_service(Service& svc, const json& cfg, const ServerOptions& so, c
     if (!so.max_queue.is_null()) svc.opt.max_queue = so.max_queue.get<int64_t>();
     if (!so.queue_timeout.is_null()) svc.opt.queue_timeout_s = so.queue_timeout.get<double>();
     if (!mock) {   // the model card's sampling when nothing else is said
-        svc.opt.model_arch = jstr(cfg, "arch").empty() ? tok.architecture : jstr(cfg, "arch");
+        svc.opt.model_arch =
+            jstr(cfg, "arch").empty() ? family_key(tok.architecture, tok.embedding_length) : jstr(cfg, "arch");
         json requested = jget(cfg, "parallel");
         if (requested.is_null())   // the engine's --batch (or --slots, its other name)
             if (const auto n = EngineArgs(config_args(cfg)).value_of({"--batch", "--slots"})) {
@@ -1487,7 +1488,8 @@ int run(int argc, char** argv) {
     }
     auto tpl = std::make_shared<ChatTemplate>(tok->chat_template, tok->form);
     const bool fit = jget(cfg, "fit_max_tokens") != false;
-    Service svc(st.engine, *tok, tpl, default_model_name(cfg, tok->architecture), st.vision, st.sampling_defaults, fit);
+    Service svc(st.engine, *tok, tpl, default_model_name(cfg, family_key(tok->architecture, tok->embedding_length)),
+                st.vision, st.sampling_defaults, fit);
     try {
         configure_service(svc, cfg, so, *tok, mock, st);
     } catch (const ConfigError& e) {

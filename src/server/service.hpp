@@ -129,7 +129,7 @@ struct ServiceOptions {
     bool env_to_user = false;              ///< ConvertOptions' env_to_user
     std::string reasoning_loop_recovery;   ///< "", "stop" or "recover"
     int64_t repeat_stop_tokens = 256;
-    std::string model_arch;   ///< the family ("qwen4exp", "qwen35moe", "qwen35"): the model card's sampling
+    std::string model_arch;   ///< the family (family_key: "qwen4exp", "qwen4", "qwen35moe" ...): the card's sampling
     std::string shared_path, config_path, config_effort;
     std::vector<std::string> cors_origins, trusted_origins, allowed_hosts;
     json api_key = "";              ///< a key ("k1,k2": several) or a list of keys; "" none

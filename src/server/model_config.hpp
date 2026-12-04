@@ -50,11 +50,11 @@ struct ModelFacts {
 /// `path`'s model (any of its shards names it); std::runtime_error when it is not a readable GGUF or a shard is missing
 ModelFacts read_model(const std::string& path);
 
-/// The preset a model's config is built from (examples/<name>.json, built in), by the header's architecture and
-/// quantizer: ISTA-DASLab's Qwen3.8-Flash-Next files take iq3_s, the family's others ud-q4_k_xl, Qwen3.6-35B-A3B's
-/// qwen36-ud-q4_k_xl, Qwen3.8-27B's qwen38-27b-ud-q6_k_m, Hy4-flash's hy4-flash-q4_k_m, Inkling 2's
-/// inkling2-mini-ud-iq4_xs; "" for another architecture.
-std::string preset_name(const std::string& arch, const std::string& quantized_by);
+/// The preset a model's config is built from (examples/<name>.json, built in), by the header's family (family_key) and
+/// quantizer: ISTA-DASLab's Qwen3.8-Flash-Next files take iq3_s, the family's others ud-q4_k_xl, Qwen4-35B-A3B's
+/// qwen4-35b-a3b-ud-q4_k_xl, Qwen3.6-35B-A3B's qwen36-ud-q4_k_xl, Qwen3.8-27B's qwen38-27b-ud-q6_k_m, Hy4-flash's
+/// hy4-flash-q4_k_m, Inkling 2's inkling2-mini-ud-iq4_xs; "" for another architecture.
+std::string preset_name(const std::string& family, const std::string& quantized_by);
 /// that preset's config; std::runtime_error when the build holds no such file
 json preset(const std::string& name);
 

@@ -1,9 +1,30 @@
 // src/server/family.cpp - each model family's facts (family.hpp).
 #include "family.hpp"
 
+#include "lamina/core/geometry.hpp"
 #include "lamina/kernels/sampler.hpp"
 
 namespace lamina {
+
+std::string family_key(const std::string& arch, int64_t n_embd) {
+    const bool qwen4 =
+        model_family_from_arch(arch) == ModelFamily::Qwen4Exp && core::shape_of_width(n_embd) == core::kShapeQwen4A3B;
+    return qwen4 ? kQwen4Family : arch;
+}
+
+const FamilyFacts& family_facts(const std::string& key) {
+    // Qwen4-35B-A3B: Flash-Next's engine path, the file's MTP block drafting; its sampling the file's
+    // general.sampling (its only set: the model card's thinking mode)
+    static const json qwen4_card = {{"temperature", 1.0}, {"top_p", 0.95}, {"top_k", 20}};
+    static const FamilyFacts qwen4{.served_name = "qwen4-35b-a3b",
+                                   .preset = "qwen4-35b-a3b-ud-q4_k_xl",
+                                   .sampling_thinking = qwen4_card,
+                                   .sampling_plain = qwen4_card,
+                                   .lends_main_only = "",
+                                   .drafts = DraftSource::kMtpBlock,
+                                   .expert_tiers = true};
+    return key == kQwen4Family ? qwen4 : family_facts(model_family_from_arch(key));
+}
 
 const FamilyFacts& family_facts(ModelFamily family) {
     // the model cards' sets: Qwen3.8-Flash-Next's and Qwen3.8-27B's; Qwen3.6-35B-A3B's general-task sets; Inkling 2

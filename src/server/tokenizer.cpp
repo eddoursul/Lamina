@@ -114,6 +114,10 @@ std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const std::string& path) {
     t->split_ = *split;
     t->set_chat_template(str("tokenizer.chat_template"));
     t->architecture = str("general.architecture");
+    if (const int64_t ke = key((t->architecture + ".embedding_length").c_str()); ke >= 0) {
+        if (gguf_get_kv_type(g, ke) == GGUF_TYPE_UINT32) t->embedding_length = gguf_get_val_u32(g, ke);
+        else if (gguf_get_kv_type(g, ke) == GGUF_TYPE_UINT64) t->embedding_length = (int64_t) gguf_get_val_u64(g, ke);
+    }
     for (int64_t i = 0, n = gguf_get_n_kv(g); i < n; ++i) {
         const std::string k = gguf_get_key(g, i);
         if (k.rfind("tokenizer.ggml.", 0) != 0 || k.size() < 9 || k.compare(k.size() - 9, 9, "_token_id") != 0)

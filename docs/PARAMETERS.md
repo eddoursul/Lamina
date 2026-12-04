@@ -64,7 +64,7 @@ writes.
 | `--model-name NAME` | `model_name` | with `-m`: the file's name | The model's name in `/v1/models`. Any name is served. |
 | `--aliases A,B` (`--alias`) | `aliases` | | More names the model is listed under. |
 | `--lora-models JSON` | `lora_models` | | Model names that run with the engine's LoRA adapters at given scales: `{"NAME": [{"id": 0, "scale": 1}]}` ([USING.md](USING.md#lora-adapters)). |
-| `--arch ARCH` | `arch` | the file's | The architecture whose model card gives the sampling a request leaves out. |
+| `--arch ARCH` | `arch` | the file's | The architecture whose model card gives the sampling a request leaves out (`qwen4`: Qwen4-35B-A3B's, a `qwen4exp` file Flash-Next's path runs). |
 | `--chat-template-file FILE` | `chat_template_file` | the model file's | A chat template in its place ([the README](../README.md#a-fixed-chat-template)). |
 
 ### Vision
@@ -238,6 +238,7 @@ What `-m` sets for each model file beside the defaults below (the examples' conf
 | --- | --- |
 | Flash-Next, ISTA-DASLab's IQ3_S (`iq3_s`) | `--drafter` (the draft layer beside the model), `--kv k8v4` |
 | Flash-Next, the others (`ud-q4_k_xl`) | `--drafter`, `--kv int8`, `--head-split 0` |
+| Qwen4-35B-A3B (`qwen4-35b-a3b-ud-q4_k_xl`) | `--kv int8` (the file's MTP block drafts) |
 | Qwen3.6 (`qwen36-ud-q4_k_xl`) | `--max-context 65536`, `--drafts-per-step 2` |
 | Qwen3.8-27B (`qwen38-27b-ud-q6_k_m`) | `--max-context auto`, `--kv q8_0`, `--drafts-per-step 7`, `--spec-min-p 0.3`, `--draft-vocab 65536` |
 | Hy4-flash (`hy4-flash-q4_k_m`) | `--max-context 524288`, `--kv q8_0`, `--drafts-per-step 4`, `--spec-min-p 0.3` |

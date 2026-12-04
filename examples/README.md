@@ -7,6 +7,8 @@ which takes the model file, the GPU, the draft layer, the projector and the file
 
 - `iq3_s.json`: Qwen3.8-Flash-Next, ISTA-DASLab's GSQ-RCO IQ3_S (~53 GB of RAM taken).
 - `ud-q4_k_xl.json`: Qwen3.8-Flash-Next, unsloth's UD-Q4_K_XL (~81 GB of RAM taken).
+- `qwen4-35b-a3b-ud-q4_k_xl.json`: Qwen4-35B-A3B, unsloth's UD-Q4_K_XL, on Flash-Next's engine path, drafting with
+  the file's MTP block; pictures through the repository's `mmproj-F32.gguf`.
 - `qwen36-ud-q4_k_xl.json`: Qwen3.6-35B-A3B, unsloth's UD-Q4_K_XL, on the engine's qwen35 path: its layers split over
   the fewest GPUs that hold every expert, else on the main GPU with the CPU computing the experts it lacks.
 - `qwen38-27b-ud-q6_k_m.json`: Qwen3.8-27B, unsloth's UD-Q6_K_M, on the same path, its layers split over the fewest
