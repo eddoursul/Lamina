@@ -14,6 +14,7 @@
 #include "lamina/artifact/model_family.hpp"
 
 #include <cstdint>
+#include <type_traits>
 
 namespace lamina::core {
 
@@ -70,8 +71,67 @@ struct ModelGeometry {
 /// Flash-Next's trained context (context_length): --serve's --max-context by default, RoPE scaling's orig_ctx
 inline constexpr int64_t kTrainedContext = 262144;
 
-/// The shape the kernels are compiled for.  A kernel that fixes a dimension at compile time asserts it here.
+/// The shape the kernels are compiled for first (Flash-Next's).  A kernel that fixes a dimension at compile time
+/// asserts it against the shape it is instantiated for (kCompiledShapes).
 inline constexpr ModelGeometry kCompiledGeometry{};
+
+/// Qwen4-35B-A3B: Flash-Next's layers at a smaller width (40 layers, 256 experts, a token's 8, a hidden width of 2048,
+/// the PLE table's rows of 128 values), its MTP block inside the file (blk.40)
+inline constexpr ModelGeometry qwen4_a3b_geometry() {
+    ModelGeometry g;
+    g.n_embd = 2048;
+    g.n_layers = 40;
+    g.ssm_v_heads = 32;
+    g.ssm_conv_channels = 8192;   // 2*128*16 + 128*32
+    g.ssm_value_dim = 4096;       // 128 * 32
+    g.n_head = 16;
+    g.hc_lr = 256;
+    g.n_expert = 256;
+    g.n_expert_used = 8;
+    g.n_ff = 512;
+    g.n_ff_shexp = 512;
+    g.n_mtp_layers = 1;
+    return g;
+}
+
+/// The shapes the kernels are compiled for, by index: a kernel that fixes a dimension at compile time is a template
+/// of the index (with_shape below picks the instance), and a model file's geometry is one of them or is refused
+/// (compiled_shape).  The layer count, the routed experts' count and the vocabulary are run-time sizes.
+inline constexpr ModelGeometry kCompiledShapes[] = {kCompiledGeometry, qwen4_a3b_geometry()};
+inline constexpr int kShapeCount = (int) (sizeof kCompiledShapes / sizeof kCompiledShapes[0]);
+inline constexpr int kShapeFlashNext = 0, kShapeQwen4A3B = 1;
+
+/// The compiled shape whose kernel dimensions `g` has (the widths, the heads, the experts a token takes; not the layer
+/// count, the routed experts' count or the vocabulary), or -1
+inline constexpr int compiled_shape(const ModelGeometry& g) {
+    for (int s = 0; s < kShapeCount; ++s) {
+        const ModelGeometry& c = kCompiledShapes[s];
+        if (g.n_embd == c.n_embd && g.qsa_interval == c.qsa_interval && g.ssm_state_size == c.ssm_state_size &&
+            g.ssm_k_heads == c.ssm_k_heads && g.ssm_v_heads == c.ssm_v_heads && g.ssm_d_conv == c.ssm_d_conv &&
+            g.ssm_conv_channels == c.ssm_conv_channels && g.ssm_value_dim == c.ssm_value_dim && g.n_head == c.n_head &&
+            g.n_head_kv == c.n_head_kv && g.head_dim == c.head_dim && g.n_rot == c.n_rot &&
+            g.idx_q_heads == c.idx_q_heads && g.idx_key_dim == c.idx_key_dim && g.idx_block == c.idx_block &&
+            g.idx_top_k == c.idx_top_k && g.hc == c.hc && g.hc_lr == c.hc_lr && g.n_expert_used == c.n_expert_used &&
+            g.n_ff == c.n_ff && g.n_ff_shexp == c.n_ff_shexp)
+            return s;
+    }
+    return -1;
+}
+
+/// The compiled shape by its hidden width alone (the kernels' wrappers that are handed a width): -1 for none
+inline constexpr int shape_of_width(int64_t n_embd) {
+    for (int s = 0; s < kShapeCount; ++s)
+        if (kCompiledShapes[s].n_embd == n_embd) return s;
+    return -1;
+}
+
+/// f(std::integral_constant<int, S>{}) for shape S: a run-time index to a template's instance
+template <class F> inline void with_shape(int shape, F&& f) {
+    switch (shape) {
+        case kShapeQwen4A3B: f(std::integral_constant<int, kShapeQwen4A3B>{}); break;
+        default: f(std::integral_constant<int, kShapeFlashNext>{}); break;
+    }
+}
 
 /// True for the full-attention layers.  The GGUF metadata gives this twice over - `full_attention_interval
 /// = 4` and an explicit `attention.compress_ratios` array - and `read_geometry` checks that the two agree.

@@ -927,18 +927,18 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     return {};
 }
 
-/// Returns "" when the compiled kernels can run `g`, else the first metadata key whose value they are not
-/// compiled for.  Only the expert count is free (the router and the expert paths take it at run time); the experts
-/// per token are pinned, the engine routing the compiled top-10; the vocabulary is free because the head and the
-/// embedding take their tensors' shapes.
+/// Returns "" when the compiled kernels can run `g` (its dimensions one of core::kCompiledShapes'), else the first
+/// metadata key whose value they are not compiled for, against the shape of the file's width (Flash-Next's where
+/// none has it).  The layer count, the expert count and the vocabulary are free: the engine takes them at run time
+/// (the head and the embedding their tensors' shapes); the experts per token are the shape's.
 inline std::string geometry_unsupported(const core::ModelGeometry& g) {
-    const core::ModelGeometry& c = core::kCompiledGeometry;
+    const int near = core::shape_of_width(g.n_embd);
+    const core::ModelGeometry& c = core::kCompiledShapes[near >= 0 ? near : core::kShapeFlashNext];
     struct Pin {
         const char* key;
         int64_t core::ModelGeometry::* field;
     };
     const Pin pins[] = {
-        {"block_count", &core::ModelGeometry::n_layers},
         {"embedding_length", &core::ModelGeometry::n_embd},
         {"full_attention_interval", &core::ModelGeometry::qsa_interval},
         {"ssm.state_size", &core::ModelGeometry::ssm_state_size},
