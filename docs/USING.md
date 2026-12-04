@@ -303,7 +303,8 @@ folder as the model's `meta.media_path` (`""` where no file is read; absent wher
 `POST /v1/media/check` tells a client whether a request would read a video, before it sends one, as the request's last
 turn would read it: the body `{"url": ..., "video_start": ..., "video_end": ...}` (the part's keys where it names one)
 answers `{"object": "media", "url": ..., "bytes": ...}`, the size of the file the server reads (its probe and plan
-done, as a request's are), else a 400 saying why. Its `"code": "media_unreadable"` means the server does not read the
+done, as a request's are; the probe kept for the request, which then does not read a Matroska film again to count its
+frames), else a 400 saying why. Its `"code": "media_unreadable"` means the server does not read the
 file the URL names (none there, a path it may not read, an upload it no longer has), so the client can try another
 way: a network share's path, or an upload. Any other 400 (the part, a file that holds no video it reads) holds for
 every way. A client on another computer of the same network, or one in WSL or a container, finds this way whether the

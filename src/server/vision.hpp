@@ -32,6 +32,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -58,6 +59,10 @@ inline constexpr uintmax_t kMediaBytesMax = (uintmax_t) 4 << 30;
 inline constexpr uint64_t kVideoMaxDefault = (uint64_t) 1 << 30;
 /// the picture and video URLs remembered (their bytes' hashes and validators) at most
 inline constexpr size_t kUrlFilesMax = 256;
+/// the videos' probes kept at most (each by its file's key), so that a video checked before its request
+/// (POST /v1/media/check) and planned again by it is probed once: a Matroska file's frames are its packets counted, the
+/// whole file read
+inline constexpr size_t kProbesMax = 64;
 
 /// an earlier turn's picture or video by URL whose rows this server no longer holds (a restart, an eviction), or by an
 /// upload's reference that it no longer has: it is not fetched again (the model answered it; the history holds that),
@@ -152,8 +157,9 @@ public:
     std::string video_refusal();
     /// ffmpeg and ffprobe for the pictures ffmpeg converts: the encoder's, or the config's before it starts
     FfmpegTools picture_ffmpeg();
-    /// A video planned, outside the turn: its file opened (a URL's bytes downloaded), its stream probed, its frames,
-    /// their size and its groups settled as its model's processor settles them, or its rows found in the cache. Its
+    /// A video planned, outside the turn: its file opened (a URL's bytes downloaded), its stream probed (or its probe
+    /// kept: probed()), its frames, their size and its groups settled as its model's processor settles them, or its
+    /// rows found in the cache. Its
     /// part from `start` to `end` seconds alone where either is 0 or more (vision::VideoRange).
     /// std::invalid_argument when it cannot be read.
     /// An http(s) URL in an `earlier` turn is never asked for: its cached rows, else MediaNotHeld; an upload's rows
@@ -205,6 +211,8 @@ private:
     std::shared_ptr<void> pinned(const std::string& file);
     /// (mu_ taken) `job` as the cache's entry for `key`, where it has one
     bool cached_video(VideoJob& job, const std::string& key);
+    /// the video `file`'s probe (probe_video), kept by its key (kProbesMax)
+    VideoInfo probed(const VideoFile& file);
     /// (mu_ taken) the cached rows of the picture `key` (the hash of the bytes it came as, or of those the encoder
     /// read) in `m`, held until the request is done with them and made the most recently used; false for none
     bool held_picture(const std::string& key, Medium& m);
@@ -282,6 +290,7 @@ private:
         uintmax_t bytes = 0;
     };
     std::vector<std::pair<std::string, VideoEntry>> video_cache_;   ///< key -> its rows, oldest first
+    std::deque<std::pair<std::string, VideoInfo>> probes_;          ///< (mu_) a file's key -> its probe, oldest first
     std::mutex use_mu_;                     ///< in_use_ (beside mu_: a request's end waits for no encoding)
     std::map<std::string, int> in_use_;     ///< hold()'s files: the requests that name each
     bool in_use(const std::string& file);   ///< (a cache's eviction)

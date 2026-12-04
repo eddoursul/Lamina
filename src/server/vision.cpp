@@ -1214,7 +1214,7 @@ std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, bool is_
     }
     job->key = key_of(job->file->key);
     if (cached_video(*job, job->key)) return job;
-    job->info = probe_video(ff_, job->file->path);
+    job->info = probed(*job->file);
     // an animation by time (its frames' own times), a video by its frames' positions at its average rate
     const bool animation = !job->info.starts.empty();
     const vision::VideoStream s =
@@ -1240,6 +1240,19 @@ std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, bool is_
     (void) end;
     throw std::invalid_argument(std::string("the video could not be read: ") + vision_not_built());
 #endif
+}
+
+VideoInfo Vision::probed(const VideoFile& file) {
+    {
+        const std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& [k, info] : probes_)
+            if (k == file.key) return info;
+    }
+    VideoInfo info = probe_video(ff_, file.path);   // (unlocked: a film's packets take seconds to count)
+    const std::lock_guard<std::mutex> lk(mu_);
+    probes_.emplace_back(file.key, info);
+    if (probes_.size() > kProbesMax) probes_.pop_front();
+    return info;
 }
 
 bool Vision::cached_video(VideoJob& job, const std::string& key) {
