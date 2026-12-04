@@ -639,7 +639,6 @@ private:
             m.type = kF32;
             m.d = dmalloc(bytes);
             to_device(m.d, raw.data(), bytes);
-            any_f32_ = true;
         } else {
             throw std::runtime_error("the tensor " + name + " has a type this encoder does not read (ggml type " +
                                      std::to_string(info->type) + ")");
@@ -771,6 +770,7 @@ private:
             l.up = mat(b + "ffn_up.weight", n_ff_, E);
             l.up_b = vec(b + "ffn_up.bias", n_ff_);
             l.down = mat(b + "ffn_down.weight", E, n_ff_);
+            any_f32_ = any_f32_ || l.down.type == kF32;
             l.down_b = vec(b + "ffn_down.bias", E);
             if (ink) {
                 l.ls1 = vec(b + "ls1.weight", E);
@@ -1252,7 +1252,8 @@ private:
     size_t work_bytes_ = 0;
     bool ref_attn_ = false, q8_fp16_ = false;
     bool any_mmq_ = false;   // a Q8_0 matrix goes through MMQ
-    bool any_f32_ = false;   // an FP32 matrix (an F32 file's): an in-place product's input needs a copy of its own
+    bool any_f32_ = false;   // an FP32 down matrix (an F32 file's): its in-place product's input needs a copy of its
+                             // own
     int64_t q8_elems_ = 0;   // the largest Q8_0 matrix multiplied as FP16 values: its values (0: none)
     // the weights
     Mat patch_, patch2_, mm0_, mm1_;   // (patch2_: Qwen's two kernels side by side, a video's pair)
