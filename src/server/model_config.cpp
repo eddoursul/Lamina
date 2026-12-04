@@ -454,7 +454,6 @@ ModelConfig config_from_model(const ModelOptions& o, const std::vector<GpuInfo>&
             cfg[k] = *it;
         }
     }
-    if (cfg.contains("log")) mc.notes.push_back("[lamina] the engine's log: " + str_of(cfg["log"]));
     return mc;
 }
 

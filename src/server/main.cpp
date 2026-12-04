@@ -1396,6 +1396,9 @@ int run(int argc, char** argv) {
     json& cfg = rc.cfg;
     if (from_preset && !cl.check) {
         for (const std::string& n : rc.notes) say(n);
+        // the log as the settings left it (--log, a config file's), not the preset's
+        if (const std::string log = config_path(cfg, jstr(cfg, "log")); !log.empty())
+            say("[lamina] the engine's log: " + log);
         say_main_gpu(cfg, gpus);
     }
     // the pictures' card, and with "lend" whether this model's engine can lend (the model's architecture)

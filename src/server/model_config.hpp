@@ -96,7 +96,7 @@ struct ModelConfig {
     std::string preset;
     std::vector<std::string> preset_keys;   ///< the preset's keys: a config written over an earlier one renews them
     std::vector<std::string> notes;         ///< "[lamina] ..." lines: the model and its
-                                            ///< preset, the GPU, the pictures, the log
+                                            ///< preset, the GPU, the pictures
 };
 /// The config for `opts.model`: its preset's, the model's own paths in place of the preset's (--native, the
 /// projector, the log, the learned profile), the main GPU pick_main_gpu() chooses, and none of the preset's files the
