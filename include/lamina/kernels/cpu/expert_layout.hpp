@@ -92,7 +92,8 @@ void act_quant_any(const float* x, int n, ActQ& a);
 
 /// Reads the native_experts.txt text of the pack computed from the model's GGUF (core::PackImage) into `out`: the
 /// model's layout (its run's, and core::model_file_problem's check of a file), its layers folded as `hadamard` says
-/// (the pack's: kept while `out` is used).  Versions up to kExpertLayoutVersion are read; a newer one is refused.
+/// (the pack's: kept while `out` is used).  The header's expert count and widths win over `n_expert` and Flash-Next's
+/// widths.  Versions up to kExpertLayoutVersion are read; a newer one is refused.
 bool expert_layout_parse_text(const std::string& native_experts, int64_t n_layers, int64_t n_expert,
                               const HadamardSpec& hadamard, ExpertLayout& out, std::string& err);
 /// The newest native_experts.txt this engine reads: v3, each layer's expert formats, offset and blob size.

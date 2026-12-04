@@ -402,6 +402,7 @@ bool native_layout_parse(std::istream& in, int64_t n_layers, int64_t n_expert, c
     L.offset.assign((size_t) n_layers, ~0ull);
     L.bytes.assign((size_t) n_layers, 0);
     L.max_blob = 0;
+    int64_t n_embd = H, n_ff = FF;
     std::string line;
     while (std::getline(in, line)) {
         if (line.empty() || line[0] == '#') {
@@ -418,10 +419,14 @@ bool native_layout_parse(std::istream& in, int64_t n_layers, int64_t n_expert, c
                     }
                 }
                 // v3 packs record their expert count in the header; a pruned model (GSQ-RCO Coder) ships
-                // fewer experts than the canonical geometry the caller passes, which is a compile-time
-                // default, so the header wins.
+                // fewer experts than the geometry the caller passes, so the header wins.  So do the experts'
+                // widths, where it gives them (Flash-Next's where not).
                 const size_t at = line.find("(n_expert ");
                 if (at != std::string::npos) L.n_expert = std::atoll(line.c_str() + at + 10);
+                if (const size_t w = line.find(", n_embd "); w != std::string::npos)
+                    n_embd = std::atoll(line.c_str() + w + 9);
+                if (const size_t w = line.find(", n_ff "); w != std::string::npos)
+                    n_ff = std::atoll(line.c_str() + w + 7);
             }
             continue;
         }
@@ -433,7 +438,11 @@ bool native_layout_parse(std::istream& in, int64_t n_layers, int64_t n_expert, c
             return false;
         }
         NativeFmt f;
-        if (!native_fmt((int) gt, (int) dt, H, FF, f, err)) return false;
+        if (n_embd <= 0 || n_ff <= 0) {
+            err = "native_experts.txt: a header without the experts' widths";
+            return false;
+        }
+        if (!native_fmt((int) gt, (int) dt, n_embd, n_ff, f, err)) return false;
         if (h.any()) {
             f.had_block = h.block;
             f.had_gu = h.gu(l);

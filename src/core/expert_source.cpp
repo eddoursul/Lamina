@@ -248,11 +248,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         return xk != nullptr ? xk + (size_t) t * (size_t) d.plan->xk_stride
                              : d.nact_multi.data() + (size_t) t * kNativeActBytes;
     };
+    const int64_t W = lay.fmt[(size_t) d.layers].n_embd;         // a row's width: the experts' input and output
     if (q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a Q2_0 pack: the Q2_0 kernels' activations
-        for (int64_t t = 0; t < n_tok; ++t) act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+        for (int64_t t = 0; t < n_tok; ++t) act_quant_any(x_f + (size_t) t * W, (int) W, d.act_multi[(size_t) t]);
     else if (xk == nullptr)
         for (int64_t t = 0; t < n_tok; ++t)
-            native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H,
+            native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * W,
                              d.nact_multi.data() + (size_t) t * kNativeActBytes);
     const auto c2 = std::chrono::steady_clock::now();
     int njobs = 0;
@@ -260,7 +261,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         for (int64_t j = 0; j < k; ++j) {
             const int64_t i = t * k + j;
             const int64_t e = ids[i];
-            float* row = out + (size_t) i * H;
+            float* row = out + (size_t) i * W;
             if (e < 0 || e >= d.n_expert) {
                 d.failed = true;
                 d.fail = "a routed expert id is out of range";
@@ -274,7 +275,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     ++d.tier_entries;
                     ++d.tiers[kind[i] - 2].entries;
                 } else if (!skip_gpu_rows) {
-                    std::memset(row, 0, (size_t) H * sizeof(float));
+                    std::memset(row, 0, (size_t) W * sizeof(float));
                 }
                 continue;
             }
@@ -324,7 +325,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const auto& nf = s.d->src->layout().fmt[(size_t) s.d->layers];
         const bool xk = nf.gpu_gu_act() == GgmlType::Q8_K;
         const uint8_t* xa = xk ? S.xk : S.x1;
-        const int64_t xs = xk ? S.xk_stride : (int64_t) (lamina::kernels::cpu::H / 32) * kQ8_1Bytes;
+        const int64_t xs = xk ? S.xk_stride : (int64_t) (nf.n_embd / 32) * kQ8_1Bytes;
         for (int t = 0; t < s.d->n_tiers && s.ok; ++t) {   // (the last tier first measured within 1.4% either way)
             if (s.n_groups[t] <= 0) continue;
             s.ok = xa != nullptr &&
