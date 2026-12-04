@@ -12,13 +12,15 @@
 //          est[d] = mean_c R'[c,d] * rs[c] * est_norm[c,d] * est_gates[c,d]   when `est_norm` is given: the mixed of
 //                   another read of R' (its norm weights) with the gates `est_gates`
 //
-// The down projection is split by input slices: 80 blocks each take a quarter of the 324 rows over a twentieth of
-// the input, so each block reads 1/20 of every token's R' instead of all of it, and the stream's rs multiplies the
-// slice sums (a slice lies in one stream).  The last block of each quarter adds the partials in a fixed order.
-// FP32 activations and BF16 weights, or the down and up projections in 8 bits (`q_down`, `q_up`: int8 codes with an f16
-// scale a 32 values, as GGUF's Q8_0; the injection's rows stay BF16); every token's outputs are the same whatever its
-// place in the window and the window's size.  Geometry is the artifact's: n_embd 2560, hc 4, hc_lr 320.  `inj_prev`
-// and `inject_out` must be different buffers (every block reads the former while one block writes the latter).
+// The down projection is split by input slices: Flash-Next's 80 blocks each take a quarter of the 324 rows over a
+// twentieth of the input (Qwen4-35B-A3B's 64 a quarter of 260 over a sixteenth), so each block reads a slice of every
+// token's R' instead of all of it, and the stream's rs multiplies the slice sums (a slice lies in one stream).  The
+// last block of each quarter adds the partials in a fixed order.  FP32 activations and BF16 weights, or the down and up
+// projections in 8 bits (`q_down`, `q_up`: int8 codes with an f16 scale a 32 values, as GGUF's Q8_0; the injection's
+// rows stay BF16); every token's outputs are the same whatever its place in the window and the window's size.
+// Geometry: a compiled shape's (core/geometry.hpp), n_embd 2560, hc 4, hc_lr 320 (Flash-Next) or 2048, 4, 256
+// (Qwen4-35B-A3B).  `inj_prev` and `inject_out` must be different buffers (every block reads the former while one
+// block writes the latter).
 #pragma once
 
 #include "lamina/core/geometry.hpp"
@@ -60,14 +62,16 @@ struct FusedGrArgs {
 static_assert(sizeof(FusedGrArgs) == 20 * sizeof(void*) + sizeof(bool) + 7 + sizeof(float) + sizeof(uint32_t),
               "FusedGrArgs: a field the compiler pads after (make its padding a field)");
 
+/// Whether a compiled shape has these widths
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
 
-/// The read of `n_tok` tokens (1-8): `a[t]` is token t's arguments (its own R, pending write, lo, rs, inject,
-/// mixed, est; the weight pointers, gate_ema, est_norm, est_gates and eps must be the same for every t).
-/// `scratch` is `fused_gr_scratch_bytes()`, zeroed once when allocated (the kernels leave it zeroed); reads that share
-/// it must run in stream order.
+/// The read of `n_tok` tokens (1-8) of compiled shape `shape` (core::kCompiledShapes): `a[t]` is token t's arguments
+/// (its own R, pending write, lo, rs, inject, mixed, est; the weight pointers, gate_ema, est_norm, est_gates and eps
+/// must be the same for every t).  `scratch` is `fused_gr_scratch_bytes()` (every shape's), zeroed once when allocated
+/// (the kernels leave it zeroed); reads that share it must run in stream order.
 constexpr int kFusedGrMaxT = kMmvqMaxCols;
 size_t fused_gr_scratch_bytes();
-void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream);
+void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
+                         int shape = lamina::core::kShapeFlashNext);
 
 }   // namespace lamina::kernels

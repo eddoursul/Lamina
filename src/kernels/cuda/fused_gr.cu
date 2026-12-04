@@ -10,34 +10,47 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 namespace lamina::kernels {
 namespace {
 
-constexpr int N = 2560;       // n_embd
-constexpr int HC = 4;         // streams
-constexpr int D = N * HC;     // 10240
-constexpr int LR = 320;       // hc_lr
-constexpr int NR = LR + HC;   // the down projection's rows: w_down's 320, then w_inject's 4
-static_assert(N == lamina::core::kCompiledGeometry.n_embd && HC == lamina::core::kCompiledGeometry.hc &&
-                  LR == lamina::core::kCompiledGeometry.hc_lr,
-              "fused_gr is compiled for core/geometry.hpp");
-
-// down: the NR rows in DG groups of DRB = DW warps x DR rows, the input in DS slices of DCS columns (a slice lies in
-// one stream); a block per (slice, group), up to DT tokens a launch
-constexpr int DG = 4, DS = 20, DW = 9, DR = 9, DT = 4;
-constexpr int DTH = DW * 32, DRB = DW * DR, DCS = D / DS, DSPC = DS / HC, DSTEPS = DCS / 256, DNF = DCS / 4;
-static_assert(DRB * DG == NR && DCS % 256 == 0 && DS % HC == 0 && DNF <= DTH, "down geometry");
-
-// up: UPM_COLS columns of every stream a block, UPM_ROWS rows a warp
+constexpr int DT = 4;   // tokens a down launch
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
-constexpr int UPM_COLS = 16;
-constexpr int UPM_BLOCKS = N / UPM_COLS;          // 160
-constexpr int UPM_ROWS = HC * UPM_COLS / WARPS;   // 8
+constexpr int UPM_COLS = 16;   // up: columns of every stream a block
 
-// the scratch (floats): DG counters, the slices' sums of squares [DG][DS][DT], the partial dots [DS][DT][NR]
-constexpr int SC_CTR = 0, SC_SSP = 64, SC_PART = SC_SSP + DG * DS * DT, SC_FLOATS = SC_PART + DS * DT * NR;
+// down: the NR rows in DG groups of DRB = DW warps x DR rows, the input in DS slices of DCS columns (a slice lies in
+// one stream); a block per (slice, group), up to DT tokens a launch.  In 8 bits a group's code rows go to DQW warps of
+// DQR rows and its injection row to warp DQW.  The tiling of each compiled shape:
+template <int SH> struct DownTile;
+template <> struct DownTile<lamina::core::kShapeFlashNext> {   // 324 rows: 4 groups of 9 warps x 9, 20 slices of 512
+    static constexpr int DG = 4, DS = 20, DW = 9, DR = 9, DQW = 8;
+};
+template <> struct DownTile<lamina::core::kShapeQwen4A3B> {   // 260 rows: 4 groups of 5 warps x 13, 16 slices of 512
+    static constexpr int DG = 4, DS = 16, DW = 5, DR = 13, DQW = 4;
+};
+
+// The kernels' numbers for compiled shape SH (core/geometry.hpp)
+template <int SH> struct Gr {
+    static constexpr int N = (int) lamina::core::kCompiledShapes[SH].n_embd;   // n_embd
+    static constexpr int HC = (int) lamina::core::kCompiledShapes[SH].hc;      // streams
+    static constexpr int D = N * HC;
+    static constexpr int LR = (int) lamina::core::kCompiledShapes[SH].hc_lr;   // hc_lr
+    static constexpr int NR = LR + HC;   // the down projection's rows: w_down's hc_lr, then w_inject's hc
+    static constexpr int DG = DownTile<SH>::DG, DS = DownTile<SH>::DS, DW = DownTile<SH>::DW, DR = DownTile<SH>::DR;
+    static constexpr int DTH = DW * 32, DRB = DW * DR, DCS = D / DS, DSPC = DS / HC, DSTEPS = DCS / 256, DNF = DCS / 4;
+    static_assert(DRB * DG == NR && DCS % 256 == 0 && DS % HC == 0 && DNF <= DTH, "down geometry");
+    static constexpr int DQW = DownTile<SH>::DQW, DQR = LR / DG / DQW;   // the code rows' warps a group, rows a warp
+    static_assert(DQW * DQR * DG == LR && DQW + 1 == DW && DG == HC, "8-bit down geometry: a group's injection row");
+    // up: UPM_COLS columns of every stream a block, UPM_ROWS rows a warp; a row of w_up is hc_lr / 8 lanes' 8 values,
+    // read in one or two steps
+    static constexpr int UPM_BLOCKS = N / UPM_COLS, UPM_ROWS = HC * UPM_COLS / WARPS;
+    static_assert(N % UPM_COLS == 0 && LR % 32 == 0 && LR / 8 >= 32 && LR / 8 <= 64, "up geometry");
+    // the scratch (floats): DG counters, the slices' sums of squares [DG][DS][DT], the partial dots [DS][DT][NR]
+    static constexpr int SC_CTR = 0, SC_SSP = 64, SC_PART = SC_SSP + DG * DS * DT, SC_FLOATS = SC_PART + DS * DT * NR;
+    static_assert(DG <= SC_SSP, "the counters");
+};
 
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
@@ -99,7 +112,12 @@ __device__ __forceinline__ void reduce_chunks(const float (&v)[VT], int lane, F&
 // counter) adds each row's partials in slice order, per stream times the stream's 1/rms, and writes lo = silu(y / hc)
 // or the injection; group 0's also writes rs.  Every token's arithmetic is the same whatever its place in the window
 // and the window's size.
-template <int TT> __global__ void __launch_bounds__(DTH) gr_down_split_kernel(GrMulti m, float* __restrict__ scratch) {
+template <int SH, int TT>
+__global__ void __launch_bounds__(Gr<SH>::DTH) gr_down_split_kernel(GrMulti m, float* __restrict__ scratch) {
+    using G = Gr<SH>;
+    constexpr int N = G::N, HC = G::HC, D = G::D, LR = G::LR, NR = G::NR, DS = G::DS, DW = G::DW, DR = G::DR;
+    constexpr int DTH = G::DTH, DRB = G::DRB, DCS = G::DCS, DSPC = G::DSPC, DSTEPS = G::DSTEPS, DNF = G::DNF;
+    constexpr int SC_CTR = G::SC_CTR, SC_SSP = G::SC_SSP, SC_PART = G::SC_PART;
     static_assert(TT >= 1 && TT <= DT, "tokens a launch");
     __shared__ __align__(16) float4 xs[TT][DNF];
     __shared__ float ssw[TT][DW];
@@ -222,13 +240,15 @@ template <int TT> __global__ void __launch_bounds__(DTH) gr_down_split_kernel(Gr
     if (t == 0) ctr[g] = 0u;
 }
 
-// The down projection in 8 bits: the BF16 kernel's slices, staging, sums of squares and reduction; a group's 80 rows of
-// q_down go to warps 0-7, ten each, a lane 8 codes a step with their 32-column block's scale, and its injection row
-// (BF16) to warp 8.
-constexpr int DQW = 8, DQR = LR / DG / DQW;   // the code rows' warps a group and rows a warp
-static_assert(DQW * DQR * DG == LR && DQW + 1 == DW, "8-bit down geometry");
-template <int TT>
-__global__ void __launch_bounds__(DTH) gr_down_q8_split_kernel(GrMulti m, float* __restrict__ scratch) {
+// The down projection in 8 bits: the BF16 kernel's slices, staging, sums of squares and reduction; a group's rows of
+// q_down go to warps 0 .. DQW - 1 (Flash-Next's 80 to warps 0-7, ten each), a lane 8 codes a step with their 32-column
+// block's scale, and its injection row (BF16) to warp DQW.
+template <int SH, int TT>
+__global__ void __launch_bounds__(Gr<SH>::DTH) gr_down_q8_split_kernel(GrMulti m, float* __restrict__ scratch) {
+    using G = Gr<SH>;
+    constexpr int N = G::N, HC = G::HC, D = G::D, LR = G::LR, NR = G::NR, DS = G::DS, DW = G::DW, DTH = G::DTH;
+    constexpr int DCS = G::DCS, DSPC = G::DSPC, DSTEPS = G::DSTEPS, DNF = G::DNF, DQW = G::DQW, DQR = G::DQR;
+    constexpr int SC_CTR = G::SC_CTR, SC_SSP = G::SC_SSP, SC_PART = G::SC_PART;
     static_assert(TT >= 1 && TT <= DT, "tokens a launch");
     __shared__ __align__(16) float4 xs[TT][DNF];
     __shared__ float ssw[TT][DW];
@@ -377,8 +397,10 @@ __global__ void __launch_bounds__(DTH) gr_down_q8_split_kernel(GrMulti m, float*
 // summed by one xor tree (xor_scatter) and every (row, token) epilogue on the lane holding its sum, its inputs fetched
 // while the dots run: R <- R' for this block's columns (when apply), mixed[d] = mean_c xn[c,d] * sigmoid(u[c,d]), the
 // gates' running average (when gate_ema) and the other read's estimate (when est_norm).  The lo vectors are staged
-// split into chunk halves.
-template <int TT> __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
+// split into chunk halves.  The shape's numbers are template arguments: as local constants they moved two of
+// Flash-Next's registers on sm_86 (another PTX order of two moves).
+template <int SH, int TT, int N = Gr<SH>::N, int HC = Gr<SH>::HC, int LR = Gr<SH>::LR, int UPM_ROWS = Gr<SH>::UPM_ROWS>
+__global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
     constexpr int RW = TT <= 4 ? 4 : 2;
     constexpr int NV = pow2_at_least(TT * RW);   // sums a lane reduces, zero-padded
     constexpr int LPV = 32 / NV;                 // lanes that end up holding each sum
@@ -475,9 +497,10 @@ template <int TT> __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(
     }
 }
 
-// The up projection in 8 bits: the BF16 kernel with each row's 320 codes read 8 a lane (lanes 0-7 twice), each 8 with
-// their 32-column block's scale.
-template <int TT> __global__ void __launch_bounds__(THREADS) gr_up_q8_multi_kernel(GrMulti m) {
+// The up projection in 8 bits: the BF16 kernel with each row's hc_lr codes read 8 a lane (Flash-Next's 320: lanes 0-7
+// twice), each 8 with their 32-column block's scale.
+template <int SH, int TT, int N = Gr<SH>::N, int HC = Gr<SH>::HC, int LR = Gr<SH>::LR, int UPM_ROWS = Gr<SH>::UPM_ROWS>
+__global__ void __launch_bounds__(THREADS) gr_up_q8_multi_kernel(GrMulti m) {
     constexpr int RW = TT <= 4 ? 4 : 2;
     constexpr int NV = pow2_at_least(TT * RW);
     constexpr int LPV = 32 / NV;
@@ -580,12 +603,63 @@ template <int TT> __global__ void __launch_bounds__(THREADS) gr_up_q8_multi_kern
     }
 }
 
+// the largest scratch of the compiled shapes: one size whichever shape a read takes
+template <int... SH> constexpr int most_scratch(std::integer_sequence<int, SH...>) {
+    return std::max({Gr<SH>::SC_FLOATS...});
+}
+
+// the reads of shape SH: DT tokens a down launch (each token's arithmetic the same whatever the launch), then one up
+// launch of all n_tok
+template <int SH> void read_multi(const FusedGrArgs* a, int n_tok, const GrMulti& m, float* scratch, cudaStream_t st) {
+    using G = Gr<SH>;
+    const dim3 down_grid(G::DS, G::DG);
+    for (int t0 = 0; t0 < n_tok; t0 += DT) {
+        GrMulti md;
+        std::memset(&md, 0, sizeof md);
+        md.T = std::min(DT, n_tok - t0);
+        for (int k = 0; k < md.T; ++k) md.a[k] = a[t0 + k];
+        if (a[0].q_down != nullptr) {
+            switch (md.T) {
+                // clang-format off
+#define LAMINA_DOWN(T) case T: gr_down_q8_split_kernel<SH, T><<<down_grid, G::DTH, 0, st>>>(md, scratch); break;
+                LAMINA_DOWN(1) LAMINA_DOWN(2) LAMINA_DOWN(3) LAMINA_DOWN(4)
+#undef LAMINA_DOWN
+            }
+            // clang-format on
+            continue;
+        }
+        switch (md.T) {
+            // clang-format off
+#define LAMINA_DOWN(T) case T: gr_down_split_kernel<SH, T><<<down_grid, G::DTH, 0, st>>>(md, scratch); break;
+            LAMINA_DOWN(1) LAMINA_DOWN(2) LAMINA_DOWN(3) LAMINA_DOWN(4)
+#undef LAMINA_DOWN
+        }
+        // clang-format on
+    }
+    if (a[0].q_up != nullptr) switch (n_tok) {
+        // clang-format off
+#define LAMINA_UP(T) case T: gr_up_q8_multi_kernel<SH, T><<<G::UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+            LAMINA_UP(1) LAMINA_UP(2) LAMINA_UP(3) LAMINA_UP(4) LAMINA_UP(5) LAMINA_UP(6) LAMINA_UP(7) LAMINA_UP(8)
+#undef LAMINA_UP
+        }
+    // clang-format on
+    else switch (n_tok) {
+        // clang-format off
+#define LAMINA_UP(T) case T: gr_up_multi_kernel<SH, T><<<G::UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+        LAMINA_UP(1) LAMINA_UP(2) LAMINA_UP(3) LAMINA_UP(4) LAMINA_UP(5) LAMINA_UP(6) LAMINA_UP(7) LAMINA_UP(8)
+#undef LAMINA_UP
+    }
+    // clang-format on
+}
+
 }   // namespace
 
-size_t fused_gr_scratch_bytes() { return (size_t) SC_FLOATS * sizeof(float); }
+size_t fused_gr_scratch_bytes() {
+    return (size_t) most_scratch(std::make_integer_sequence<int, lamina::core::kShapeCount>{}) * sizeof(float);
+}
 
-void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream) {
-    if (n_tok < 1 || n_tok > kFusedGrMaxT || scratch == nullptr) {
+void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream, int shape) {
+    if (n_tok < 1 || n_tok > kFusedGrMaxT || scratch == nullptr || shape < 0 || shape >= lamina::core::kShapeCount) {
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments\n");
         std::exit(1);
     }
@@ -608,45 +682,7 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* 
         }
     }
     m.T = n_tok;
-    cudaStream_t st = (cudaStream_t) stream;
-    const dim3 down_grid(DS, DG);
-    for (int t0 = 0; t0 < n_tok; t0 += DT) {   // DT tokens a down launch; each token's arithmetic is the same
-        GrMulti md;
-        std::memset(&md, 0, sizeof md);
-        md.T = std::min(DT, n_tok - t0);
-        for (int k = 0; k < md.T; ++k) md.a[k] = a[t0 + k];
-        if (a[0].q_down != nullptr) {
-            switch (md.T) {
-                // clang-format off
-#define LAMINA_DOWN(T) case T: gr_down_q8_split_kernel<T><<<down_grid, DTH, 0, st>>>(md, scratch); break;
-                LAMINA_DOWN(1) LAMINA_DOWN(2) LAMINA_DOWN(3) LAMINA_DOWN(4)
-#undef LAMINA_DOWN
-            }
-            // clang-format on
-            continue;
-        }
-        switch (md.T) {
-            // clang-format off
-#define LAMINA_DOWN(T) case T: gr_down_split_kernel<T><<<down_grid, DTH, 0, st>>>(md, scratch); break;
-            LAMINA_DOWN(1) LAMINA_DOWN(2) LAMINA_DOWN(3) LAMINA_DOWN(4)
-#undef LAMINA_DOWN
-        }
-        // clang-format on
-    }
-    if (a[0].q_up != nullptr) switch (n_tok) {
-        // clang-format off
-#define LAMINA_UP(T) case T: gr_up_q8_multi_kernel<T><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-            LAMINA_UP(1) LAMINA_UP(2) LAMINA_UP(3) LAMINA_UP(4) LAMINA_UP(5) LAMINA_UP(6) LAMINA_UP(7) LAMINA_UP(8)
-#undef LAMINA_UP
-        }
-    // clang-format on
-    else switch (n_tok) {
-        // clang-format off
-#define LAMINA_UP(T) case T: gr_up_multi_kernel<T><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-        LAMINA_UP(1) LAMINA_UP(2) LAMINA_UP(3) LAMINA_UP(4) LAMINA_UP(5) LAMINA_UP(6) LAMINA_UP(7) LAMINA_UP(8)
-#undef LAMINA_UP
-    }
-    // clang-format on
+    lamina::core::with_shape(shape, [&](auto sh) { read_multi<sh>(a, n_tok, m, scratch, (cudaStream_t) stream); });
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "fused_gr_read_multi: %s\n", cudaGetErrorString(e));
@@ -654,6 +690,9 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* 
     }
 }
 
-bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr) { return n_embd == N && hc == HC && hc_lr == LR; }
+bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr) {
+    const int sh = lamina::core::shape_of_width(n_embd);
+    return sh >= 0 && hc == lamina::core::kCompiledShapes[sh].hc && hc_lr == lamina::core::kCompiledShapes[sh].hc_lr;
+}
 
 }   // namespace lamina::kernels
