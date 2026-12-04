@@ -24,6 +24,8 @@
 // [2560, n] with ne0 = 2560 fast, which IS the row-major orientation.
 #pragma once
 
+#include "lamina/core/geometry.hpp"
+
 #include <cstdint>
 
 namespace lamina::kernels {
@@ -60,8 +62,9 @@ struct PleWeights {
 
 /// Advance the row-fastest normalized history by one token: hist[r,c] = old_hist[r+1,c], then append
 /// normalized[c] at row NG_HIST-1. One thread owns each channel, making the in-place shift well-defined.
-/// hist and normalized must be nonnull, disjoint device regions of NG_HIST*NG_HC_DIM and NG_HC_DIM floats.
-/// Async on stream, allocation-free and capture-safe. Throws on null or overlapping regions.
-void ple_history_advance(float* hist, const float* normalized, void* stream);
+/// hist and normalized must be nonnull, disjoint device regions of NG_HIST*hc_dim and hc_dim floats, hc_dim being
+/// compiled shape `shape`'s hc x n_embd (core::kCompiledShapes; Flash-Next's NG_HC_DIM by default).
+/// Async on stream, allocation-free and capture-safe. Throws on null or overlapping regions or another shape.
+void ple_history_advance(float* hist, const float* normalized, void* stream, int shape = lamina::core::kShapeFlashNext);
 
 }   // namespace lamina::kernels

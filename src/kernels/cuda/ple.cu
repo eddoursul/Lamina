@@ -12,6 +12,7 @@
 //
 // The opt-in native BF16 path replaces only ple_value with the pinned CUDA single-token BF16/F32 MMVF.
 // A separate opt-in native postops path follows the pinned CUDA arithmetic after both projections.
+#include "lamina/core/geometry.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
 #include "lamina/kernels/f16_bits.hpp"
@@ -41,9 +42,12 @@ bool overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
     return aa < bb ? bb - aa < a_bytes : aa - bb < b_bytes;
 }
 
+// a template of the compiled shape (core/geometry.hpp): its hc x n_embd channels
+template <int SH>
 __global__ void history_advance_kernel(float* __restrict__ history, const float* __restrict__ normalized) {
+    constexpr int CH = NG_HC * (int) lamina::core::kCompiledShapes[SH].n_embd;
     const int channel = blockIdx.x * blockDim.x + threadIdx.x;
-    if (channel >= NG_HC_DIM) return;
+    if (channel >= CH) return;
     float* column = history + (size_t) channel * NG_HIST;
     for (int row = 0; row + 1 < NG_HIST; ++row) column[row] = column[row + 1];
     column[NG_HIST - 1] = normalized[channel];
@@ -58,13 +62,18 @@ void ck(cudaError_t e, const char* what) {
 
 }   // namespace
 
-void ple_history_advance(float* hist, const float* normalized, void* stream) {
+void ple_history_advance(float* hist, const float* normalized, void* stream, int shape) {
     if (hist == nullptr || normalized == nullptr)
         throw std::invalid_argument("ple_history_advance: null history or normalized input");
-    if (overlap(hist, (size_t) NG_HIST * NG_HC_DIM * sizeof(float), normalized, (size_t) NG_HC_DIM * sizeof(float)))
+    if (shape < 0 || shape >= lamina::core::kShapeCount)
+        throw std::invalid_argument("ple_history_advance: no compiled shape " + std::to_string(shape));
+    const int channels = NG_HC * (int) lamina::core::kCompiledShapes[shape].n_embd;
+    if (overlap(hist, (size_t) NG_HIST * channels * sizeof(float), normalized, (size_t) channels * sizeof(float)))
         throw std::invalid_argument("ple_history_advance: history and normalized input overlap");
-    history_advance_kernel<<<(NG_HC_DIM + THREADS - 1) / THREADS, THREADS, 0, (cudaStream_t) stream>>>(hist,
-                                                                                                       normalized);
+    lamina::core::with_shape(shape, [&](auto sh) {
+        history_advance_kernel<sh>
+            <<<(channels + THREADS - 1) / THREADS, THREADS, 0, (cudaStream_t) stream>>>(hist, normalized);
+    });
     ck(cudaGetLastError(), "history advance launch");
 }
 

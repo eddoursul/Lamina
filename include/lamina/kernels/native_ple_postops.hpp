@@ -1,10 +1,12 @@
 #pragma once
+#include "lamina/core/geometry.hpp"
 #include "lamina/kernels/ple.hpp"
 
 namespace lamina::kernels {
 
-// Fixed qwen4exp single-token geometry: embd=2560, streams=4, history=9,
-// convolution kernel=4/dilation=3. All buffers are caller-owned and capture-safe.
+// Fixed qwen4exp single-token geometry of a compiled shape (`shape`: core::kCompiledShapes, Flash-Next's by
+// default): embd=2560 (Qwen4-35B-A3B's 2048), streams=4, history=9, convolution kernel=4/dilation=3; the sizes below
+// are Flash-Next's (hc_dim = 4 x embd). All buffers are caller-owned and capture-safe.
 struct NativePlePostopsBuffers {
     float* key;          // 10240, normalized projected key
     float* query;        // 10240, temporary normalized hidden; may equal normalized
@@ -23,7 +25,8 @@ struct NativePlePostopsBuffers {
 // spans, with only the two exact aliases documented above allowed. No allocation
 // or synchronization; retain every buffer through any captured graph execution.
 void native_ple_postops(const float* projected_key, const float* hidden, const float* value, const float* history,
-                        const PleWeights& weights, const NativePlePostopsBuffers& buffers, void* stream);
+                        const PleWeights& weights, const NativePlePostopsBuffers& buffers, void* stream,
+                        int shape = lamina::core::kShapeFlashNext);
 
 // n_tok consecutive tokens (the prompt path, a verify window's group), row-major with the token slow: projected_key,
 // hidden, key, query, gated, normalized and result [n_tok, 10240], value [n_tok, 2560], gate [n_tok, 4]. Bitwise
@@ -40,6 +43,6 @@ struct NativePleTokensBuffers {
 };
 void native_ple_postops_tokens(const float* projected_key, const float* hidden, const float* value, float* history,
                                const PleWeights& weights, const NativePleTokensBuffers& buffers, int n_tok,
-                               void* stream, float* snaps = nullptr);
+                               void* stream, float* snaps = nullptr, int shape = lamina::core::kShapeFlashNext);
 
 }   // namespace lamina::kernels
