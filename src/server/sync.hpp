@@ -5,11 +5,13 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace lamina {
 
@@ -43,6 +45,22 @@ public:
     /// Service::run and cleared once the request is sent
     std::optional<double> queue_deadline;
     std::function<void()> queue_started;   ///< the request is sent: its row reads "reading"
+    /// the engine turn's line: the request's number and its start (mono()) as its route accepted it (0: none), and
+    /// whether a generation round has taken them
+    uint64_t ticket = 0;
+    double queued_at = 0;
+    bool ticket_spent = false;
+
+    /// the request's place in the engine turn's line: the route's stamp until a generation round takes it (`round`),
+    /// then a new number from `next` at `now_s`, at the line's back - a tool loop's next round gave the turn back
+    /// and waits behind the requests that came meanwhile; a request without a stamp draws one too (a 0 sorts first)
+    std::pair<uint64_t, double> turn_place(std::atomic<uint64_t>& next, double now_s, bool round) {
+        if (ticket != 0 && !ticket_spent) {
+            ticket_spent = round;
+            return {ticket, queued_at};
+        }
+        return {next.fetch_add(1), now_s};
+    }
 
 private:
     std::atomic<bool> flag_{false};

@@ -1,14 +1,15 @@
 // src/server/service.hpp - the server's core between the HTTP routes and the engine (upstream's Service,
 // serve/server.py).
 //
-// One request at a time takes the engine's turn (the FIFO); with the engine's batch slots ("parallel") several run
-// at once. run() turns a prompt into events: the parsed output (reasoning, content, tool calls), heartbeats while
-// the engine is quiet, and a last "done" with the request's figures. It keeps the server's record of what runs and
-// ran (GET /metrics, /v1/status, Prometheus), the guards (one token repeated, a thinking budget and the answer's room,
-// a reasoning loop, non-finite logits) and the prompt reuse across turns (PromptEncoder).
+// One request at a time takes the engine's turn, in the order the requests came (fifo.hpp); with the engine's batch
+// slots ("parallel") several run at once. run() turns a prompt into events: the parsed output (reasoning, content, tool
+// calls), heartbeats while the engine is quiet, and a last "done" with the request's figures. It keeps the server's
+// record of what runs and ran (GET /metrics, /v1/status, Prometheus), the guards (one token repeated, a thinking budget
+// and the answer's room, a reasoning loop, non-finite logits) and the prompt reuse across turns (PromptEncoder).
 #pragma once
 
 #include "engine.hpp"
+#include "fifo.hpp"
 #include "frontend.hpp"
 #include "json.hpp"
 #include "tokenizer.hpp"
@@ -181,6 +182,9 @@ public:
     std::unique_ptr<PromptEncoder> prompts;
     std::mutex status_mu;
     std::condition_variable admission_changed;
+    /// the engine turn's line numbers its places from here: a request's when its route accepts it (Cancel::ticket),
+    /// any other wait's as it starts
+    std::atomic<uint64_t> turn_tickets{1};
     LiveStatus status;
     std::deque<std::pair<double, int64_t>> rate;   ///< (time, generated) for the live tok/s window
     std::deque<json> history;                      ///< the last finished requests, newest last
@@ -281,13 +285,12 @@ public:
     void run(const Prepared& p, const json& tools, json sampling, Cancel& cancel, std::optional<std::string> force,
              const Sink& sink);
     std::string say_died(const std::exception& e);
-    /// the engine's single turn (an image encode or job takes it as a request does); a client that leaves while
-    /// waiting for it gives its place up (#1999: ClientGone)
-    std::unique_lock<std::timed_mutex> turn(Cancel* cancel = nullptr);
-    /// the turn if it is free now (owns_lock() false: a request has it)
-    std::unique_lock<std::timed_mutex> try_turn() {
-        return std::unique_lock<std::timed_mutex>(fifo_, std::try_to_lock);
-    }
+    /// the engine's single turn (an image encode or job takes it as a request does), in the line's order: a request's
+    /// place is its route's (Cancel::turn_place); a client that leaves while waiting for it gives its place up
+    /// (#1999: ClientGone)
+    Hold turn(Cancel* cancel = nullptr);
+    /// the turn if nobody has it and nobody waits for it (empty: a request runs or waits)
+    Hold try_turn() { return engine_turn_.try_take(); }
     /// a request is running in the engine's batch slots
     bool slots_busy();
     /// a job that has the GPU to itself (an image job): counted as waiting until it has the turn and the batch
@@ -320,7 +323,9 @@ private:
     double rate_of(const RequestLive& s, const std::deque<std::pair<double, int64_t>>& rt);
     LiveStatus live_view_locked() const;   ///< live_view() under status_mu
 
-    std::timed_mutex fifo_;
+    std::mutex turn_mu_;
+    std::condition_variable turn_cv_;
+    FifoGate engine_turn_{turn_mu_, turn_cv_};   ///< the engine's single turn
     std::map<const RequestLive*, std::pair<RequestLive*, std::deque<std::pair<double, int64_t>>*>> live_reqs_;
     std::thread idle_thread_;
     std::atomic<bool> stopping_{false};

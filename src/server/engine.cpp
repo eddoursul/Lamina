@@ -199,16 +199,17 @@ void LaminaEngine::start() {
     if (!adapters.empty()) info["adapters"] = std::move(adapters);
     if (info.contains("engine"))
         info["version"] = info["engine"].is_string() ? info["engine"] : json(py_dumps(info["engine"]));
-    batch_ =
+    const int slots =
         info.contains("batch_slots") && info["batch_slots"].is_number_integer() ? info["batch_slots"].get<int>() : 0;
     set_info(std::move(info));
     const EngineArgs ea(args_);
     for (const char* f : {"--batch", "--slots"})
-        if (const auto n = ea.value(f); n && std::atoi(n->c_str()) != batch_)
+        if (const auto n = ea.value(f); n && std::atoi(n->c_str()) != slots)
             log_line("parallel requests: " + *n + " asked, the engine runs " +
-                     (batch_ ? std::to_string(batch_) : std::string("one at a time")) + " (its log says why)");
-    ended_ = false;
-    if (batch_) start_batch();
+                     (slots ? std::to_string(slots) : std::string("one at a time")) + " (its log says why)");
+    start_batch(slots);   // the slots and their count, before a request or /metrics can see either
+    ended_ = false;       // alive from here
+    if (batch_) start_pump();
 }
 
 bool LaminaEngine::alive() { return !ended_.load() && thread_.joinable() && !unloaded_; }

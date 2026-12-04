@@ -143,6 +143,10 @@ sizes and limits: [PARAMETERS.md](PARAMETERS.md#the-prompt-cache).
   piece) arrive as they are made; a long prompt sends keep-alives so that agents do not time out, and
   `"return_progress": true` sends llama.cpp's `prompt_progress` (total, cache, processed, time_ms) per prompt chunk
   instead. Closing the connection stops the model, so the next request starts at once.
+- **Waiting**: requests that wait for the engine (for its one turn, or with batch slots for a prompt read and a free
+  slot) go in the order they came, none passed by a later one; a streamed request hears keep-alives meanwhile, and one
+  whose client leaves gives its place up. `--max-queue` and `--queue-timeout` bound the wait
+  ([PARAMETERS.md](PARAMETERS.md#loading-and-stopping)).
 - **Tool calls** are taken out of the text when the request declares tools; without them the answer is the model's
   text as written (`--tool-call-recovery` reads a few other forms too).
 - **Context**: a request longer than the context is refused (400), never cut. One whose `max_tokens` would run past the

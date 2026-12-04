@@ -917,7 +917,7 @@ void Service::load() {
     }
     bool counted = true;
     try {
-        std::lock_guard<std::timed_mutex> turn(fifo_);
+        const Hold held = turn();   // (in the requests' line)
         {
             std::lock_guard<std::mutex> lk(status_mu);
             --status.queued;
@@ -935,8 +935,8 @@ void Service::load() {
 
 UnloadResult Service::unload(std::optional<double> idle_for) {
     // stop the engine between requests
-    std::unique_lock<std::timed_mutex> turn(fifo_, std::try_to_lock);
-    if (!turn.owns_lock()) return UnloadResult::kBusy;
+    const Hold held = try_turn();   // (busy while a request waits for the turn, too)
+    if (!held) return UnloadResult::kBusy;
     if (!engine->alive()) return UnloadResult::kNotLoaded;
     {
         std::lock_guard<std::mutex> lk(status_mu);

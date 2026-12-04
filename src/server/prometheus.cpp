@@ -180,11 +180,12 @@ std::string render(const json& m, const json& lat) {
         is_str(state, live_state_name(LiveState::kReading)) || is_str(state, live_state_name(LiveState::kGenerating));
     const json ctx = num(jget(eng, "max_context"), 0);
     const json used = busy ? add(num(jget(live, "prompt_tokens")), num(jget(live, "generated"))) : json(0);
-    // "parallel": live.running / live.waiting count the requests together (waiting: for a slot or the control lines)
+    // "parallel": live.running counts the requests together; live.waiting and live.admitting are the lines for the
+    // control lines and for a free slot
     metric("vllm:num_requests_running", "gauge", "Requests reading their prompt or generating.",
            num(jget(live, "running"), (int) busy));
     metric("vllm:num_requests_waiting", "gauge", "Requests waiting for their turn.",
-           add(num(jget(live, "queued")), num(jget(live, "waiting"))));
+           add(add(num(jget(live, "queued")), num(jget(live, "waiting"))), num(jget(live, "admitting"))));
     const double share = truthy(ctx) ? used.get<double>() / ctx.get<double>() : 0.0;
     metric("vllm:kv_cache_usage_perc", "gauge", "The running request's share of the context (1 = full).",
            truthy(ctx) ? json(py_round(share < 1.0 ? share : 1.0, 4)) : json(0));

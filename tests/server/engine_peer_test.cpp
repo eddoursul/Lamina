@@ -15,12 +15,14 @@
 //   7. close(): STOP and QUIT, the engine thread returned;
 //   8. the verify graph's hangs (cuda_fault.hpp's messages): the engine ended;
 //   9. an engine that ends itself: the note quotes its log's last line of its own, not the image encoder's;
-//  10. batch slots (INFO batch_slots), the test writing the engine's lines as each step comes: a request alone on the
+//  10. batch slots (INFO batch_slots), the test writing the engine's lines as each step comes: a start that shows its
+//      slots once they exist (their count, their view and the engine up all after them); a request alone on the
 //      solo path (GEN); two at once - the first STOPped when the second waits and continued in a slot (BGEN with what
 //      it generated), the second admitted into the other, each slot's tokens and BDONE its own request's, the solo
 //      leg's figures carried into the request's, what each slot holds after; a consumer that leaves in its slot
-//      (BSTOP, the slot free and holding its stream at its BDONE) beside a slot ending non-finite; a BGEN the engine
-//      refuses (the slot parked, another tried); a request left alone in its slot back on the solo path.
+//      (BSTOP, the slot free and holding its stream at its BDONE) beside a slot ending non-finite; numbers past their
+//      types in a slot's lines (its number, a released slot's token), malformed lines that end nothing; a BGEN the
+//      engine refuses (the slot parked, another tried); a request left alone in its slot back on the solo path.
 #include "check.hpp"
 #include "engine.hpp"
 #include "lamina/core/cuda_fault.hpp"
@@ -434,6 +436,22 @@ int main() {
     }
 
     // 10. batch slots
+    {   //    a start shows its slots once they exist: its note of the count asked, said on the starting thread while it
+        //    starts, finds no slot count yet, no slots and the engine not up
+        lamina::LaminaEngine slots({"--max-context", "4096", "--batch", "3"}, "", true, batch_peer);
+        bool noted = false, early = false;
+        {
+            const lamina::SayRedirect note([&](std::string_view text, bool) {
+                if (text.find("3 asked, the engine runs 2") == std::string_view::npos) return;
+                noted = true;
+                early = slots.batch() != 0 || !slots.slots_view().is_null() || slots.alive();
+            });
+            slots.load();
+        }
+        CHECK(noted && !early);
+        CHECK(slots.batch() == 2 && slots.alive() && slots.slots_view().size() == 2);
+        slots.close();
+    }
     {   //    a request alone: the solo path (GEN), as without slots
         g_heard.clear();
         lamina::LaminaEngine slots({"--max-context", "4096"}, "", false, batch_peer);
@@ -489,6 +507,30 @@ int main() {
         r1.th.join();
         CHECK(r1.error.find("EngineNonFinite") != std::string::npos);
         CHECK(slot_of(slots, 0) == std::make_pair(std::string(lamina::kSlotIdle), (int64_t) 0));   // its state dropped
+        slots.close();
+    }
+    {   //    numbers past their types in the engine's lines, read on threads of their own: a slot's number (the pump),
+        //    a released slot's token (its BDONE's wait) - malformed lines, the server on and the slot free
+        g_heard.clear();
+        lamina::LaminaEngine slots({"--max-context", "4096"}, "", false, batch_peer);
+        say("BT 99999999999999999999 7\n");   // no slot's: to the control lines, as any line not a slot's
+        Run r1, r2, r3;
+        r2.leave_at = 2;
+        two_at_once(slots, r1, r2, 8);
+        say("BT 1 21\n");
+        r2.th.join();
+        CHECK(wait_heard("BSTOP 1") == "BSTOP 1");
+        say("BT 1 99999999999999999999\nBDONE 1 3 cancel 2.0\n");   // its stream unknown: the slot holds nothing
+        r3.start(slots, {6}, 1);                                    // slot 1 free again: a request in it
+        CHECK(wait_heard("BGEN 1 1 ") == "BGEN 1 1 6");
+        say("T 30\n");
+        P::print_done({1, 1, 0.5, 0.25, "length", 0, 0, 0, 0, 0, 1});
+        say("BADM 1 0\n");
+        r3.th.join();
+        CHECK(r3.error.empty() && r3.tokens == std::vector<int32_t>({30}));
+        say("BDONE 0 1 stop 1.0\n");
+        r1.th.join();
+        CHECK(r1.error.empty() && slots.alive());
         slots.close();
     }
     {   //    the engine refuses R2's BGEN for slot 1 (#1994): that slot parked, slot 2 taken
