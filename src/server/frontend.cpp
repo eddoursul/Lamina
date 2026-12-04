@@ -88,9 +88,30 @@ ChatTemplate::ChatTemplate(std::string source, ChatForm form) : source_(std::mov
                            .find("lamina_caps_late") != std::string::npos;
     } catch (const std::exception&) {   // refused
     }
+    if (form_.qwen())
+        for (const char* level : {"", "low", "medium", "high", "xhigh"}) {
+            std::string text;
+            try {
+                text = render(json::array({{{"role", "user"}, {"content", "lamina_caps_user"}}}), nullptr, false,
+                              *level ? json{{"reasoning_effort", level}} : json::object());
+            } catch (const std::exception&) {   // a level it refuses
+                continue;
+            }
+            const std::string open = std::string(kImStart) + "system\n";
+            const size_t at = text.find(open), end = text.find(kImEnd, at);
+            if (at != std::string::npos && end != std::string::npos &&
+                text.compare(at + open.size(), 27, "Reasoning effort is set to ") == 0)
+                effort_sentences_[level] = text.substr(at + open.size(), end - at - open.size());
+        }
 }
 
 ChatTemplate::~ChatTemplate() = default;
+
+const std::string& ChatTemplate::effort_sentence(const std::string& level) const {
+    static const std::string none;
+    const auto it = effort_sentences_.find(level);
+    return it == effort_sentences_.end() ? none : it->second;
+}
 
 namespace {
 /// the message of the template's raise_exception() in a runtime error's text, or "" for any other error: the runtime

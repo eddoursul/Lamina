@@ -3,8 +3,8 @@
 // (xhigh, high its default, low, off; medium refused), Qwen3.5's line breaks around the tags and levels (low, medium,
 // xhigh its default, high read as xhigh): the flavor found, a request's effort as the template takes it, rendered, the
 // server's close of thinking in the flavor, replies of the compact flavor through the output parser, whole and a
-// character at a time, and a system message after the first, kept in place where the compact flavor's template takes
-// it. (CPU only.)
+// character at a time, a system message after the first, kept in place where the compact flavor's template takes
+// it, and each template's own effort sentences. (CPU only.)
 #include "check.hpp"
 #include "dialect.hpp"
 #include "frontend.hpp"
@@ -213,6 +213,17 @@ int main() {
           "system user assistant system user ");
     CHECK(roles(lamina::openai_to_messages(late_req, {true, false, false}).messages) ==
           "system user assistant user user ");
+
+    // the effort sentences each template opens its system turn with (effort_position end's, the loop recovery's)
+    const lamina::ChatTemplate t4(kQwen4, q4), t35(kQwen35, q35);
+    CHECK(t4.effort_sentence("") == "Reasoning effort is set to high." &&
+          t4.effort_sentence("high") == "Reasoning effort is set to high." &&
+          t4.effort_sentence("xhigh") == "Reasoning effort is set to xhigh." &&
+          t4.effort_sentence("low") == "Reasoning effort is set to low." && t4.effort_sentence("medium").empty());
+    CHECK(t35.effort_sentence("") == "Reasoning effort is set to xhigh." &&
+          t35.effort_sentence("high") == "Reasoning effort is set to xhigh." &&
+          t35.effort_sentence("medium") == "Reasoning effort is set to medium.");
+    CHECK(lamina::ChatTemplate(kRefuses, lamina::ChatForm::of_template(kRefuses)).effort_sentence("low").empty());
 
     if (fails == 0) std::printf("qwen_form_test: OK\n");
     return fails == 0 ? 0 : 1;

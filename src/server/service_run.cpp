@@ -1024,7 +1024,7 @@ bool Service::Generation::on_token(int32_t t) {
                 return false;
             }
             if (emb.empty()) {   // "recover": not for a request with pictures
-                recover_prompt = focused_recovery_prompt(s.tok, ids, raw_ids);
+                recover_prompt = focused_recovery_prompt(s.tok, ids, raw_ids, s.tpl.get());
                 if (recover_prompt) return false;
             }
         }

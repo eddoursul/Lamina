@@ -366,7 +366,8 @@ json model_card_sampling(const std::string& arch, bool thinking);
 std::string default_model_name(const json& cfg, const std::string& arch);
 double reasoning_repeat_coverage(const std::string& text);
 std::optional<std::vector<int32_t>> focused_recovery_prompt(const Tokenizer& tok, const std::vector<int32_t>& ids,
-                                                            const std::vector<int32_t>& generated);
+                                                            const std::vector<int32_t>& generated,
+                                                            const ChatTemplate* tpl = nullptr);
 std::optional<std::string> held_departure(const Tokenizer& tok, const Held& held, const std::vector<int32_t>& ids,
                                           int64_t reused);
 int64_t prompt_tokens_seen(int64_t prompt_tokens, const DoneFigures& last);

@@ -291,24 +291,31 @@ double reasoning_repeat_coverage(const std::string& text) {
 }
 
 std::optional<std::vector<int32_t>> focused_recovery_prompt(const Tokenizer& tok, const std::vector<int32_t>& ids,
-                                                            const std::vector<int32_t>& generated) {
-    // the prompt with the xhigh effort sentence of the first system message replaced by the low one, then every
-    // token generated so far: a splice of ids, so the prompt is never decoded and encoded again
+                                                            const std::vector<int32_t>& generated,
+                                                            const ChatTemplate* tpl) {
+    // the prompt with the top effort's sentence of the first system message (the template's own at xhigh, high or its
+    // default: Qwen4's "Reasoning effort is set to high."; else Flash-Next's xhigh one) replaced by the low one, then
+    // every token generated so far: a splice of ids, so the prompt is never decoded and encoded again
     const std::vector<int32_t> end = tok.encode(kImEnd, true);
     if (end.size() != 1) return std::nullopt;
     const auto at = std::find(ids.begin(), ids.end(), end[0]);
     if (at == ids.end()) return std::nullopt;
     const std::vector<int32_t> head(ids.begin(), at);
     if (!starts_with(tok.decode(head), "<|im_start|>system\n")) return std::nullopt;
-    const std::vector<int32_t> old = tok.encode(kEffortText.at("xhigh")), neu = tok.encode(kEffortText.at("low"));
-    for (size_t i = 0; i + old.size() <= head.size(); ++i)
-        if (std::equal(old.begin(), old.end(), head.begin() + (ptrdiff_t) i)) {
-            std::vector<int32_t> out(ids.begin(), ids.begin() + (ptrdiff_t) i);
-            out.insert(out.end(), neu.begin(), neu.end());
-            out.insert(out.end(), ids.begin() + (ptrdiff_t) (i + old.size()), ids.end());
-            out.insert(out.end(), generated.begin(), generated.end());
-            return out;
-        }
+    auto own = [&](const char* level) { return tpl != nullptr ? tpl->effort_sentence(level) : std::string(); };
+    const std::string low = own("low");
+    const std::vector<int32_t> neu = tok.encode(low.empty() ? kEffortText.at("low") : low);
+    for (const std::string& top : {own("xhigh"), own("high"), own(""), kEffortText.at("xhigh")}) {
+        const std::vector<int32_t> old = tok.encode(top);
+        for (size_t i = 0; !top.empty() && i + old.size() <= head.size(); ++i)
+            if (std::equal(old.begin(), old.end(), head.begin() + (ptrdiff_t) i)) {
+                std::vector<int32_t> out(ids.begin(), ids.begin() + (ptrdiff_t) i);
+                out.insert(out.end(), neu.begin(), neu.end());
+                out.insert(out.end(), ids.begin() + (ptrdiff_t) (i + old.size()), ids.end());
+                out.insert(out.end(), generated.begin(), generated.end());
+                return out;
+            }
+    }
     return std::nullopt;
 }
 
@@ -1405,10 +1412,14 @@ std::string Service::render_prompt(const json& messages, const json& tools, cons
     const std::string full = tpl->render(messages, tools, true, kwargs);
     const std::string mine = tpl->render(messages, tools, false, kwargs);
     if (!starts_with(full, mine)) return full;   // a template this cannot take apart: rendered as asked
+    // the effort's sentence: the template's own (Qwen4's "Reasoning effort is set to low."), else Flash-Next's
+    const std::string& own = tpl->effort_sentence(e);
     const auto text = kEffortText.find(e);
     const std::string tail = off ? ""
                                  : "<|im_start|>system\n" +
-                                       (text != kEffortText.end() ? text->second : kEffortText.at("medium")) +
+                                       (!own.empty()                ? own
+                                        : text != kEffortText.end() ? text->second
+                                                                    : kEffortText.at("medium")) +
                                        "<|im_end|>\n";
     return history_text + tail + full.substr(mine.size());
 }

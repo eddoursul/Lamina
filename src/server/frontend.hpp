@@ -10,6 +10,7 @@
 #include "dialect.hpp"
 #include "json.hpp"
 
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -50,6 +51,10 @@ public:
     /// a system message after the first renders (in place, as llama.cpp hands it on): Qwen4's, Hy4-flash's, Inkling
     /// 2's and the froggeric template take one; Qwen3.8-Flash-Next's refuses it, Qwen3.6's leaves it out
     bool takes_late_system() const { return late_system_; }
+    /// the effort sentence a Qwen-form template opens its system turn with at this reasoning_effort ("": at the
+    /// template's default), as its render of one user message has it ("Reasoning effort is set to ..."); "" where it
+    /// writes none (Flash-Next's at medium) or refuses the level (Qwen4's medium)
+    const std::string& effort_sentence(const std::string& level) const;
 
 private:
     json detect_caps() const;
@@ -58,6 +63,7 @@ private:
     std::unique_ptr<jinja::program> prog_;
     json caps_;
     bool late_system_ = false;
+    std::map<std::string, std::string> effort_sentences_;   ///< by level, "" the default's
 };
 
 /// the generation prompt a template writes after one user message under these kwargs, or nullopt where it refuses
