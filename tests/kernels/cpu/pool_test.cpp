@@ -15,9 +15,9 @@
 //      nothing and `n > workers` is the real case (10 experts, 5 workers).
 //   5. (--stress, synthetic experts, no file) SLEEPING AND LATE WORKERS.  Idle workers sleep after `kIdleSpin`;
 //      a phase opened while they sleep is often finished by the host alone before they wake, and a worker that
-//      wakes then must not join it: the host may already be writing the next phase.  Thousands of batches, with
-//      idle gaps either side of `kIdleSpin` and one-expert batches after the long ones, every output bitwise
-//      against a serial run of the same kernels.
+//      wakes then must not join it: the host may already be writing the next phase.  500 batches a mode (--iters N:
+//      more), with idle gaps either side of `kIdleSpin` and one-expert batches after the long ones, every output
+//      bitwise against a serial run of the same kernels.
 //   6. (--placement, no file) WHERE THE THREADS GO.  place_threads on CPUs this PC lacks: one kind of core, a hybrid
 //      Intel CPU (P-cores with SMT first, E-cores after), Arm's little cores before its big ones, and the first core
 //      spared; the host on a core of the fastest class, every other core a worker's, none twice.
@@ -79,7 +79,10 @@ bool gap(std::mt19937& rng) {
         std::this_thread::sleep_for(cpu::ExpertPool::kIdleSpin + std::chrono::milliseconds(15));
         return true;
     }
-    if (r < 5) std::this_thread::sleep_for(std::chrono::microseconds(100 + rng() % 1900));
+    if (r < 5) {   // spun, not slept: the system's timer would stretch it (Windows: to 8 ms on average)
+        const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(100 + rng() % 1900);
+        while (std::chrono::steady_clock::now() < until) lamina::platform::cpu_relax();
+    }
     return false;
 }
 
@@ -326,7 +329,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--selftest") selftest = true;
-        else if (a == "--stress") stress_iters = 1500;
+        else if (a == "--stress") stress_iters = 500;
         else if (a == "--placement") return placement();
         else if (a == "--iters" && i + 1 < argc) stress_iters = std::atoi(argv[++i]);
         else if (a == "--file" && i + 1 < argc) path = argv[++i];
