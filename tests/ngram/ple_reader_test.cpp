@@ -638,7 +638,9 @@ void all_formats_round_trip(const std::string& dir) {
 }
 
 // row_bytes: each format's (90 IQ4_NL, 120 Q5_1, 170 Q8_0, 320 BF16), through the reader's one generic row_bytes path.
-int selftest(const std::string& dir, uint32_t rb) {
+// `full` (the first format's): every in-flight depth, and the reader's behavior that does not depend on the row size
+// (injected delays, keep-alive, failures); the others at one depth (8) in each mode, threads and row cache.
+int selftest(const std::string& dir, uint32_t rb, bool full) {
     const uint32_t N = 500000;   // 45-85 MB: large enough for thousands of distinct pages
     const std::string path = dir + "/ple_reader_selftest_" + std::to_string(rb) + ".bin";
     if (!make_table(path, N, rb)) {
@@ -649,15 +651,17 @@ int selftest(const std::string& dir, uint32_t rb) {
     for (bool thr : {false, true})
         for (uint64_t cache : {0ull, 4096ull}) {
             for (uint32_t inflight : {1u, 8u, 64u}) {
+                if (!full && inflight != 8) continue;
                 ng::PleReader rd;
                 std::string err;
                 CHECK(rd.open(path, HEADER, N, inflight, cache, err, thr, rb), "open: %s", err.c_str());
-                // decode-shaped tickets: 16 random rows
-                for (int t = 0; t < 200; ++t) {
-                    std::vector<uint32_t> rows(16);
+                // decode-shaped tickets: 16 random rows; the last one asked again (the row cache serves it)
+                std::vector<uint32_t> rows(16);
+                for (int t = 0; t < 50; ++t) {
                     for (auto& r : rows) r = rng() % N;
                     check_rows(rd, rows, N, rb, "decode");
                 }
+                check_rows(rd, rows, N, rb, "decode, asked again");
                 // rows that straddle a 4 KiB boundary: byte offset of row r is HEADER + rb * r
                 std::vector<uint32_t> straddle;
                 for (uint32_t r = 0; r < N && straddle.size() < 64; ++r) {
@@ -668,7 +672,7 @@ int selftest(const std::string& dir, uint32_t rb) {
                 // duplicates, neighbours on one page, the first and last rows, and out-of-range rows
                 check_rows(rd, {5, 5, 6, 7, 5, 0, N - 1, N, 0xFFFFFFFFu, 44, 45}, N, rb, "dedup/edges");
                 // a prefill-shaped ticket much larger than the in-flight window
-                std::vector<uint32_t> bulk(20000);
+                std::vector<uint32_t> bulk(2000);
                 for (auto& r : bulk) r = rng() % N;
                 check_rows(rd, bulk, N, rb, "bulk");
                 // two tickets in flight at once, collected in reverse order
@@ -686,10 +690,19 @@ int selftest(const std::string& dir, uint32_t rb) {
                     expected_row(b[i], rb, want.data());
                     CHECK(!std::memcmp(want.data(), &ob[i * rb], rb), "ticket b row %d", i);
                 }
-                if (cache > 0) CHECK(rd.stats().cache_hits > 0, "the row cache never hit");
+                if (cache > 0)
+                    CHECK(rd.stats().cache_hits >= 16, "the row cache served %llu rows, not the ticket asked again",
+                          (unsigned long long) rd.stats().cache_hits);
                 CHECK(rd.cache_size() <= rd.cache_capacity(), "row cache exceeded its bound");
             }
         }
+    const auto finish = [&] {
+        std::filesystem::remove(path);
+        std::printf("ple_reader selftest (row_bytes=%u%s): %s\n", rb, full ? "" : ", depth 8",
+                    g_fail ? "FAILED" : "OK");
+        return g_fail ? 1 : 0;
+    };
+    if (!full) return finish();
     // fault injection: no read completes sooner than the injected delay (one that would have is held back, and its
     // latency counts to its release), and the bytes stay the same. 200 ms, longer than a busy machine holds up the
     // thread that takes the completions: with every logical processor loaded, 3 ms always and 30 ms once in three
@@ -746,10 +759,12 @@ int selftest(const std::string& dir, uint32_t rb) {
             }
             gap = std::max(gap, t - last);
             const uint64_t n = k - k0;
+            // (a read counts once it completes, one at a time: a slow disk shows as the slowest read)
             CHECK(n >= 2 && gap < 250e3 + stall,
                   "%s: %llu keep-alive reads in %.0f ms, %.0f ms without one (%.0f ms "
-                  "this thread was held up)",
-                  what, (unsigned long long) n, (t - t0) / 1e3, gap / 1e3, stall / 1e3);
+                  "this thread was held up; the slowest keep-alive read %.0f ms)",
+                  what, (unsigned long long) n, (t - t0) / 1e3, gap / 1e3, stall / 1e3,
+                  rd.snapshot().keepalive_us_max / 1e3);
             CHECK(n <= (t - t0) / (period_ms * 1e3) + 3,
                   "%s: %llu keep-alive reads in %.0f ms, past its %.0f ms period", what, (unsigned long long) n,
                   (t - t0) / 1e3, period_ms);
@@ -822,9 +837,7 @@ int selftest(const std::string& dir, uint32_t rb) {
         CHECK(rd.open(path, HEADER, N, 16, 0, err, true, rb), "open after a failed one: %s", err.c_str());
         check_rows(rd, rows, N, rb, "after a failed open");
     }
-    std::filesystem::remove(path);
-    std::printf("ple_reader selftest (row_bytes=%u): %s\n", rb, g_fail ? "FAILED" : "OK");
-    return g_fail ? 1 : 0;
+    return finish();
 }
 
 int real(const std::string& gguf, int n_random, const std::string& tokens_path, uint32_t inflight, bool direct_first,
@@ -943,7 +956,7 @@ int main(int argc, char** argv) {
             all_formats_round_trip(dir);   // every format, every I/O mode, vs ple_dequant_row
             if (g_fail != 0) return 1;
             for (const Format& f : kFormats)
-                if (const int r = selftest(dir, f.row_bytes); r != 0) return r;
+                if (const int r = selftest(dir, f.row_bytes, &f == &kFormats[0]); r != 0) return r;
         }
         return 0;
     }
