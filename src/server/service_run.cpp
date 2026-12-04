@@ -45,8 +45,9 @@ Hold Service::turn(Cancel* cancel) {
                                              : std::pair<uint64_t, double>(turn_tickets.fetch_add(1), mono_s());
     Ticket place{engine_turn_, std::nullopt, 0, true, seq, at};
     if (cancel == nullptr) return engine_turn_.acquire(place).first;
-    auto [held, why] =
-        engine_turn_.acquire(place, FifoGate::Hooks{.tick_s = kTurnPollS, .tick = [&] { return !cancel->is_set(); }});
+    // (.beat named: GCC 11 warns of a member left out past the last one named)
+    auto [held, why] = engine_turn_.acquire(
+        place, FifoGate::Hooks{.tick_s = kTurnPollS, .tick = [&] { return !cancel->is_set(); }, .beat = nullptr});
     if (why != Abort::kNone) throw ClientGone();
     return std::move(held);
 }
