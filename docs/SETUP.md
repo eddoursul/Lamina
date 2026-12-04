@@ -247,11 +247,11 @@ AlmaLinux), Amazon Linux 2023, openSUSE Leap 15.6 and newer systems have them (t
 Other GPUs (an A100's 8.0, a GH200's 9.0) and a native build for the PC's CPU need a build from the source
 ([above](#building)). The arm64 builds are made and their CPU tests run on each release, not yet run with a GPU.
 
-The releases come from the `release` branch, which holds the latest released state: a push of it runs
-`.github/workflows/release.yml`, which builds with `.github/workflows/build.yml` and publishes the release
-`v<version>`, the version the programs report, its tag made on that commit. `build.yml` also builds every push to `main`
-and every pull request, and runs the tests that need no GPU. Its steps are `.github/ci.py`'s, which runs on a PC the
-same way (`toolkit`, `build`, `test`, `package`).
+The releases come from `v*` tags on the `release` branch, which holds the latest released state: a pushed tag runs
+`.github/workflows/release.yml`, which builds with `.github/workflows/build.yml` and publishes the release, the tag
+being the version the programs report. `build.yml` also builds every push to `main` and every pull request, and runs
+the tests that need no GPU. Its steps are `.github/ci.py`'s, which runs on a PC the same way (`toolkit`, `build`,
+`test`, `package`).
 
 ## The config
 
