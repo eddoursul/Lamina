@@ -9,16 +9,19 @@
 // McpHub owns every configured server: it starts them in the background, offers their tools to the model as
 // function tools named <server>__<tool> (two servers may both have a `search`) and routes a call back to the server
 // that has it. A server that does not start is left out with one log line; the chat works without it. One that
-// stops later (a crash) is started again on its next call. A result reaches the model as text: the MCP content
-// blocks joined, capped at max_result_chars with a note saying so (a directory tree or a web page can be megabytes).
-// A failed call - the tool's own error, a crash, a timeout - is a result that starts with "error:", so the model can
-// react instead of the chat breaking.
+// stops later (a crash) is started again on its next call. A result reaches the model as its text blocks joined,
+// capped at max_result_chars with a note saying so (a directory tree or a web page can be megabytes), and its
+// pictures and videos where the server reads them (McpMedia): an image block, an embedded resource or a resource
+// link of an image/* or video/* type, a link's media fragment (#t=start,end) as the part of the video. A failed
+// call - the tool's own error, a crash, a timeout - is a result that starts with "error:", so the model can react
+// instead of the chat breaking.
 #pragma once
 
 #include "json.hpp"
 #include "sync.hpp"
 
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -51,6 +54,12 @@ struct McpConfigError : std::invalid_argument {
 inline constexpr const char* kMcpProtocol = "2025-06-18";
 /// the "mcp" block's defaults: timeout_s, max_result_chars, max_rounds, start_timeout_s
 json mcp_defaults();
+
+/// A tool's picture or video as the server reads it: {"kind": "image" | "video", "mimeType", and "data" (its bytes,
+/// base64) or "url" (a file:// or http(s) URL, without its fragment), a video link's "video_start" and "video_end"
+/// (seconds, from its media fragment)} -> the content part the model reads (OpenAI's image_url or video_url shape), or
+/// a string saying why the server reads none (the block is then named in the text)
+using McpMedia = std::function<json(const json& medium)>;
 
 /// how a server is reached
 class McpTransport {
@@ -179,9 +188,11 @@ public:
     /// itself (those win)
     json template_tools(const std::set<std::string>& exclude = {});
     json openai_tools();
-    /// one tool -> {server, tool, ok, text (what the model reads, capped), chars (its full length), truncated, ms}.
-    /// Errors become text starting with "error:"; only McpCancelled is thrown.
-    json call(const std::string& name, const json& arguments, Cancel* cancel = nullptr);
+    /// one tool -> {server, tool, ok, text (what the model reads as text, capped), chars (its full length),
+    /// truncated, ms}, and "content" (the content parts the model reads: the text and the pictures and videos `media`
+    /// gives) where the result has a picture or video the server reads. Errors become text starting with "error:"
+    /// (their pictures and videos named in it); only McpCancelled is thrown.
+    json call(const std::string& name, const json& arguments, Cancel* cancel = nullptr, const McpMedia& media = {});
     /// GET /mcp: every server, its state and its tools (for the web app)
     json status();
     void close();
@@ -195,8 +206,16 @@ private:
     bool closed_ = false;
 };
 
-/// an MCP tool result as the text the model reads: the text blocks as they are, other blocks named
-std::string result_text(const json& result);
+/// an MCP tool result as content parts (OpenAI's chat shapes): its text blocks, and its other blocks named, as text
+/// parts (consecutive ones joined by a newline); its pictures and videos as `media` gives them, or named in the text
+/// where it gives none (no `media`: each named)
+json result_parts(const json& result, const McpMedia& media = {});
+/// content parts with their text capped at `cap` characters (0 or less: none): the text part that reaches it is cut
+/// there and says so, the later text parts are left out, the pictures and videos stay; `full`: the text's characters
+/// before
+json cap_parts(json parts, long long cap, size_t* full = nullptr);
+/// the text of content parts: their text parts joined by a newline
+std::string parts_text(const json& parts);
 /// {"name": {...}} with the entries checked; "disabled": true leaves one out. `where` names the block in messages
 json servers_from(const json& block, const std::string& where);
 /// the run config's optional "mcp" block: timeout_s, max_result_chars, max_rounds, start_timeout_s

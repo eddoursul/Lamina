@@ -1,9 +1,11 @@
 // src/server/api.cpp - a request's events in the APIs' shapes (api.hpp).
 #include "api.hpp"
 
+#include "base64.hpp"
 #include "log.hpp"
 #include "mcp.hpp"
 #include "structured.hpp"
+#include "vision.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -21,6 +23,30 @@ constexpr int64_t kPpDoneTail = 64;
 bool is_json_text(const std::string& text) {
     json v;
     return py_loads(text, v);
+}
+
+/// A tool's picture or video (McpMedia) as this server reads it: its bytes kept as an upload and named by the
+/// reference, as the web app's attachments are (the history the client sends back carries the reference, not the
+/// bytes), a link as it is; where this server reads none of its kind, why not
+json tool_medium(Service& svc, const json& m) {
+    const bool video = jstr(m, "kind") == "video";
+    if (svc.vision == nullptr) return "this server reads no pictures or videos";
+    if (video) {
+        if (std::string no = svc.vision->video_refusal(); !no.empty()) return no;
+        if (svc.tok.form.media_tags().video_pad.empty()) return "this model's chat template has no place for a video";
+    }
+    std::string url = jstr(m, "url");
+    if (url.empty()) {
+        try {
+            url = std::string(kMediaScheme) + svc.vision->put_media(b64decode(jstr(m, "data")));
+        } catch (const std::exception& e) {
+            return std::string("its bytes were not kept: ") + e.what();
+        }
+    }
+    if (!video) return {{"type", "image_url"}, {"image_url", {{"url", url}}}};
+    json part = {{"type", "video_url"}, {"video_url", {{"url", url}}}};
+    copy_video_range(m, part);
+    return part;
 }
 
 }   // namespace
@@ -405,7 +431,8 @@ void run_with_mcp(Service& svc, const std::shared_ptr<McpHub>& hub, json message
             break;
         }
         ++rounds;
-        std::vector<std::string> results;
+        std::vector<json> results;   // each tool message's content
+        const McpMedia media = [&svc](const json& m) { return tool_medium(svc, m); };
         for (const auto& c : calls) {
             const auto routes = hub->routes();
             const auto it = routes.find(c->name);
@@ -432,12 +459,12 @@ void run_with_mcp(Service& svc, const std::shared_ptr<McpHub>& hub, json message
                 std::string error;
             };
             auto box = std::make_shared<Box>();
-            std::thread([box, hub, name = c->name, args = c->arguments, cancel_owner] {
+            std::thread([box, hub, name = c->name, args = c->arguments, cancel_owner, media] {
                 json r;
                 bool cancelled = false;
                 std::string error;
                 try {
-                    r = hub->call(name, args, cancel_owner.get());
+                    r = hub->call(name, args, cancel_owner.get(), media);
                 } catch (const McpCancelled&) {
                     cancelled = true;
                 } catch (const std::exception& e) {
@@ -470,11 +497,20 @@ void run_with_mcp(Service& svc, const std::shared_ptr<McpHub>& hub, json message
             std::snprintf(buf, sizeof buf, "%.1f", r["ms"].get<double>() / 1000);
             std::string chars = std::to_string(r["chars"].get<int64_t>());
             for (int i = (int) chars.size() - 3; i > 0; i -= 3) chars.insert((size_t) i, ",");
-            log_line("tool " + c->name + ": " + (truthy(r["ok"]) ? "ok" : "error") + ", " + chars + " characters in " +
+            int pictures = 0, videos = 0;
+            for (const auto& part : r.contains("content") ? r["content"] : json::array()) {
+                pictures += jstr(part, "type") == "image_url";
+                videos += jstr(part, "type") == "video_url";
+            }
+            log_line("tool " + c->name + ": " + (truthy(r["ok"]) ? "ok" : "error") + ", " + chars + " characters" +
+                     (pictures ? ", " + std::to_string(pictures) + (pictures > 1 ? " pictures" : " picture") : "") +
+                     (videos ? ", " + std::to_string(videos) + (videos > 1 ? " videos" : " video") : "") + " in " +
                      buf + " s" + (truthy(r["truncated"]) ? " (truncated for the model)" : ""));
-            results.push_back(r["text"].get<std::string>());
+            // the parts as a client's history brings them back (the web app sends the event's "content")
+            results.push_back(r.contains("content") ? parts_of(r["content"]) : r["text"]);
             json ev = {{"event", "result"}, {"id", c->id}};
-            for (const char* k : {"ok", "text", "chars", "truncated", "ms"}) ev[k] = r[k];
+            for (const char* k : {"ok", "text", "chars", "truncated", "ms", "content"})
+                if (r.contains(k)) ev[k] = r[k];
             if (!sink(SinkKind::kMcp, ev, nullptr)) return;
         }
         if (cancel.is_set() || results.size() < calls.size()) {

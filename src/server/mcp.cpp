@@ -8,6 +8,7 @@
 #include "process.hpp"
 #include "sync.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -804,44 +805,187 @@ void McpServer::close() {
 }
 
 // ------------------------------------------------------------------------------------------------ the hub
-std::string result_text(const json& result) {
-    std::vector<std::string> parts;
+namespace {
+
+/// a media fragment's npt time in seconds (W3C Media Fragments: 10, 10.5, 1:02, 1:02:03.5); none for another form
+std::optional<double> npt_seconds(std::string_view s) {
+    const std::vector<std::string> fields = split(s, ":");
+    if (fields.size() > 3) return std::nullopt;
+    double total = 0;
+    for (size_t k = 0; k < fields.size(); ++k) {
+        const std::string& f = fields[k];
+        const size_t dot = f.find('.');
+        if (dot == 0 || f.empty() || (dot != std::string::npos && k + 1 < fields.size()))
+            return std::nullopt;   // a fraction on the seconds alone
+        double v = 0, scale = 1;
+        for (size_t i = 0; i < f.size(); ++i) {
+            if (i == dot) continue;
+            if (!std::isdigit((unsigned char) f[i])) return std::nullopt;
+            if (dot != std::string::npos && i > dot) v += (f[i] - '0') * (scale /= 10);
+            else v = v * 10 + (f[i] - '0');
+        }
+        if (k > 0 && v >= 60) return std::nullopt;   // minutes and seconds below 60
+        total = total * 60 + v;
+    }
+    return total;
+}
+
+/// a link's URI without its fragment, and the part of a video its fragment's time dimension names (#t=10,20,
+/// t=npt:1:30, t=,20; the last t= read, one it does not read ignored)
+struct MediaLink {
+    std::string url;
+    std::optional<double> start, end;
+};
+MediaLink media_link(const std::string& uri) {
+    const size_t hash = uri.find('#');
+    MediaLink out{uri.substr(0, hash), std::nullopt, std::nullopt};
+    if (hash == std::string::npos) return out;
+    for (const std::string& dim : split(unquote_to_bytes(std::string_view(uri).substr(hash + 1)), "&")) {
+        if (!starts_with(dim, "t=")) continue;
+        std::string_view v = std::string_view(dim).substr(2);
+        if (starts_with(v, "npt:")) v.remove_prefix(4);
+        const size_t comma = v.find(',');
+        const std::string_view a = v.substr(0, comma), b = comma == std::string::npos ? "" : v.substr(comma + 1);
+        const std::optional<double> s = a.empty() ? std::optional<double>(0) : npt_seconds(a);
+        const std::optional<double> e = b.empty() ? std::nullopt : npt_seconds(b);
+        out.start = out.end = std::nullopt;
+        if (!s || (!b.empty() && !e) || (comma != std::string::npos && b.empty()) || (a.empty() && b.empty()) ||
+            (e && *e <= *s))
+            continue;   // a form it does not read: the whole video
+        if (*s > 0) out.start = s;
+        out.end = e;
+    }
+    return out;
+}
+
+/// "image" or "video" for a MIME type of one, else ""
+std::string media_kind(const json& mime) {
+    const std::string m = mime.is_string() ? lower(mime.get<std::string>()) : "";
+    return starts_with(m, "image/") ? "image" : starts_with(m, "video/") ? "video" : "";
+}
+
+/// a URI the server reads a picture or video from: a file's, or an http(s) one
+bool media_uri(const std::string& uri) {
+    const std::string u = lower(uri);
+    return starts_with(u, "file:") || starts_with(u, "http://") || starts_with(u, "https://");
+}
+
+}   // namespace
+
+json result_parts(const json& result, const McpMedia& media) {
+    json parts = json::array();
+    auto add_text = [&](const std::string& t) {   // consecutive text: one part, a line apart
+        if (!parts.empty() && jstr(parts.back(), "type") == "text")
+            parts.back()["text"] = parts.back()["text"].get<std::string>() + "\n" + t;
+        else parts.push_back({{"type", "text"}, {"text", t}});
+    };
+    // a picture or video as `media` gives it; false where it gives none (`why`: what it said)
+    auto add_medium = [&](const json& medium, std::string& why) {
+        if (!media) return false;
+        json part = media(medium);
+        if (part.is_string()) why = part.get<std::string>();
+        if (!part.is_object()) return false;
+        parts.push_back(std::move(part));
+        return true;
+    };
+    auto because = [](const std::string& why) { return why.empty() ? std::string() : ": " + why; };
     const json& content = jget(result, "content");
     if (content.is_array()) {
         for (const auto& block : content) {
             if (!block.is_object()) continue;
             const json& type = jget(block, "type");
             const std::string k = type.is_string() ? type.get<std::string>() : "";   // another type matches nothing
+            std::string why;
             if (k == "text") {
-                parts.push_back(block.contains("text") ? py_str(block["text"]) : "");
+                add_text(block.contains("text") ? py_str(block["text"]) : "");
             } else if (k == "resource") {
                 const json& res = jget(block, "resource");   // not an object: read as {}
-                if (res.is_object() && res.contains("text")) parts.push_back(py_str(res["text"]));
-                else
-                    parts.push_back("[resource " + (res.contains("uri") ? py_str(res["uri"]) : "") + " (" +
-                                    (res.contains("mimeType") ? py_str(res["mimeType"]) : "binary") + "), not shown]");
+                if (res.is_object() && res.contains("text")) {
+                    add_text(py_str(res["text"]));
+                    continue;
+                }
+                const std::string kind = media_kind(jget(res, "mimeType"));
+                if (!kind.empty() && jget(res, "blob").is_string() &&
+                    add_medium({{"kind", kind}, {"mimeType", res["mimeType"]}, {"data", res["blob"]}}, why))
+                    continue;
+                add_text("[resource " + (res.contains("uri") ? py_str(res["uri"]) : "") + " (" +
+                         (res.contains("mimeType") ? py_str(res["mimeType"]) : "binary") + "), not shown" +
+                         because(why) + "]");
             } else if (k == "resource_link") {
+                const std::string kind = media_kind(jget(block, "mimeType"));
+                const json& uri = jget(block, "uri");
+                if (!kind.empty() && uri.is_string() && media_uri(uri.get<std::string>())) {
+                    const MediaLink link = media_link(uri.get<std::string>());
+                    json medium = {{"kind", kind}, {"mimeType", block["mimeType"]}, {"url", link.url}};
+                    if (kind == "video" && link.start) medium["video_start"] = *link.start;
+                    if (kind == "video" && link.end) medium["video_end"] = *link.end;
+                    if (add_medium(medium, why)) continue;
+                }
                 const json& n = jget(block, "name");
-                parts.push_back(replace_all("[resource link: " + (truthy(n) ? py_str(n) : "") + " " +
-                                                (block.contains("uri") ? py_str(block["uri"]) : "") + "]",
-                                            "  ", " "));
+                add_text(replace_all("[resource link: " + (truthy(n) ? py_str(n) : "") + " " +
+                                         (block.contains("uri") ? py_str(block["uri"]) : "") +
+                                         (why.empty() ? "" : ", not shown: " + why) + "]",
+                                     "  ", " "));
             } else if (k == "image" || k == "audio") {
                 const json& data = jget(block, "data");
+                if (k == "image" && data.is_string() &&
+                    add_medium({{"kind", "image"}, {"mimeType", jget(block, "mimeType")}, {"data", data}}, why))
+                    continue;
                 size_t len = 0;   // len(data or "")
                 if (data.is_string()) len = utf8_len(data.get_ref<const std::string&>());
                 else if (data.is_array() || data.is_object()) len = data.size();
-                parts.push_back("[" + k + " (" + (block.contains("mimeType") ? py_str(block["mimeType"]) : "?") + ", " +
-                                commas(len * 3 / 4) + " bytes): not shown to the model]");
+                add_text("[" + k + " (" + (block.contains("mimeType") ? py_str(block["mimeType"]) : "?") + ", " +
+                         commas(len * 3 / 4) + " bytes): not shown to the model" + because(why) + "]");
             } else {
-                parts.push_back(py_dumps(block, false));
+                add_text(py_dumps(block, false));
             }
         }
     }
     if (parts.empty() && result.is_object() && result.contains("structuredContent") &&
         !result["structuredContent"].is_null())
-        parts.push_back(py_dumps(result["structuredContent"], false));
+        add_text(py_dumps(result["structuredContent"], false));
+    return parts;
+}
+
+json cap_parts(json parts, long long cap, size_t* full) {
+    size_t chars = 0;
+    for (const auto& p : parts)
+        if (jstr(p, "type") == "text") chars += utf8_len(p["text"].get_ref<const std::string&>());
+    if (full != nullptr) *full = chars;
+    if (cap <= 0 || chars <= (unsigned long long) cap) return parts;
+    json kept = json::array();
+    size_t left = (size_t) cap;
+    bool cut = false;
+    for (auto& p : parts) {
+        if (jstr(p, "type") != "text") {
+            kept.push_back(std::move(p));
+            continue;
+        }
+        if (cut) continue;
+        const std::string& text = p["text"].get_ref<const std::string&>();
+        const size_t n = utf8_len(text);
+        if (n < left) {
+            left -= n;
+            kept.push_back(std::move(p));
+            continue;
+        }
+        kept.push_back(
+            {{"type", "text"},
+             {"text", head_chars(text, left) + "\n\n[... truncated: the tool returned " + commas(chars) +
+                          " characters; only the first " + commas((unsigned long long) cap) + " are shown]"}});
+        cut = true;
+    }
+    return kept;
+}
+
+std::string parts_text(const json& parts) {
     std::string out;
-    for (size_t i = 0; i < parts.size(); ++i) out += (i ? "\n" : "") + parts[i];
+    bool first = true;
+    for (const auto& p : parts)
+        if (jstr(p, "type") == "text") {
+            out += (first ? "" : "\n") + jstr(p, "text");
+            first = false;
+        }
     return out;
 }
 
@@ -947,7 +1091,7 @@ json McpHub::openai_tools() {
     return out;
 }
 
-json McpHub::call(const std::string& name, const json& arguments, Cancel* cancel) {
+json McpHub::call(const std::string& name, const json& arguments, Cancel* cancel, const McpMedia& media) {
     const double t0 = mono();
     std::pair<McpServer*, std::string> route{nullptr, name};
     bool cached = false;
@@ -964,34 +1108,40 @@ json McpHub::call(const std::string& name, const json& arguments, Cancel* cancel
     }
     McpServer* server = route.first;
     json out = {{"server", server != nullptr ? json(server->name) : json(nullptr)}, {"tool", route.second}};
-    std::string text;
+    json parts;
     bool ok = false;
+    auto error = [&parts](const std::string& text) {
+        parts = json::array({{{"type", "text"}, {"text", "error: " + text}}});
+    };
     if (server == nullptr) {
-        text = "error: there is no tool named " + py_repr_str(name);
+        error("there is no tool named " + py_repr_str(name));
     } else {
         try {
             const json res = server->call(route.second, arguments.is_object() ? arguments : json::object(),
                                           num(jget(settings, "timeout_s")), cancel);
-            text = result_text(res);
             ok = !truthy(jget(res, "isError"));
-            if (!ok) text = "error: " + (text.empty() ? std::string("the tool reported an error") : text);
+            if (ok) {
+                parts = result_parts(res, media);
+            } else {   // an error is text: its pictures and videos named
+                const std::string text = parts_text(result_parts(res));
+                error(text.empty() ? std::string("the tool reported an error") : text);
+            }
         } catch (const McpCancelled&) {
             throw;
         } catch (const McpError& e) {
-            text = std::string("error: ") + e.what();
+            error(e.what());
         }
     }
     const long long cap = to_int(jget(settings, "max_result_chars"));
-    const size_t full = utf8_len(text);
-    const bool truncated = cap > 0 && full > (unsigned long long) cap;
-    if (truncated)
-        text = head_chars(text, (size_t) cap) + "\n\n[... truncated: the tool returned " + commas(full) +
-               " characters; only the first " + commas((unsigned long long) cap) + " are shown]";
+    size_t full = 0;
+    parts = cap_parts(std::move(parts), cap, &full);
     out["ok"] = ok;
-    out["text"] = text;
+    out["text"] = parts_text(parts);
     out["chars"] = full;
-    out["truncated"] = truncated;
+    out["truncated"] = cap > 0 && full > (unsigned long long) cap;
     out["ms"] = (long long) ((mono() - t0) * 1000);
+    if (std::any_of(parts.begin(), parts.end(), [](const json& p) { return jstr(p, "type") != "text"; }))
+        out["content"] = parts;
     return out;
 }
 

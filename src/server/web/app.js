@@ -701,10 +701,26 @@ function msgEl(m, i) {
 // the result as the model read it.  Its body is built only while open: a result can be 20,000 characters.
 const TOOL_STATE = {writing: ["st-badge--reading", "Writing"], running: ["st-badge--generating", "Running"], done: ["", "Done"],
                     error: ["st-badge--error", "Error"], skipped: ["st-badge--queued", "Not run"]};
+// a tool result's picture or video (its content part, as the model read it) as a chip: its file's name, or its kind
+// (an upload's), and a video's part
+function mediaChip(p) {
+  const video = p.type === "video_url", url = ((video ? p.video_url : p.image_url) || {}).url || "";
+  let name = "";
+  try { name = url.startsWith("lamina-media:") ? "" : decodeURIComponent(url.split(/[?#]/)[0].split("/").pop() || ""); } catch (e) {}
+  const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+  const part = video && (p.video_start != null || p.video_end != null)
+    ? ` ${clock(p.video_start || 0)}–${p.video_end != null ? clock(p.video_end) : "end"}` : "";
+  return `<span class="chip">${icon("image", "st-icon st-icon--sm")}${esc((name || (video ? "video" : "picture")) + part)}</span>`;
+}
+function toolMedia(t) { return (t.content || []).filter((p) => p.type !== "text"); }
 function toolHtml(t, k) {
   const [cls, label] = TOOL_STATE[t.state] || ["", t.state];
   const args = t.arguments == null ? "" : JSON.stringify(t.arguments, null, 2);
-  const preview = t.result != null ? t.result : args.replace(/\s+/g, " ");
+  const media = toolMedia(t);
+  const videos = media.filter((p) => p.type === "video_url").length, pictures = media.length - videos;
+  const shown = [pictures && `${pictures} picture${pictures > 1 ? "s" : ""}`, videos && `${videos} video${videos > 1 ? "s" : ""}`]
+    .filter(Boolean).join(", ");
+  const preview = t.result != null ? t.result || shown : args.replace(/\s+/g, " ");
   let body = "";
   if (t.open) {
     body = `<div class="tool-call__label">Arguments</div><pre class="tool-call__pre">${esc(args || "(being written)")}</pre>`;
@@ -712,6 +728,7 @@ function toolHtml(t, k) {
       body += `<div class="tool-call__label">${t.ok ? "Result" : "Error"}${t.chars ? ` · ${fmt(t.chars)} characters` : ""}` +
               `${t.truncated ? ", cut for the model" : ""}</div><pre class="tool-call__pre">${esc(t.result)}</pre>`;
     }
+    if (media.length) body += `<div class="tool-call__label">Shown to the model</div><div class="tool-call__media">${media.map(mediaChip).join("")}</div>`;
   }
   return `<details class="st-collapse tool-call" data-tool="${k}" data-state="${esc(t.state)}"${t.open ? " open" : ""}>` +
     `<summary>${icon("tool", "st-icon st-icon--sm")}<span class="tool-call__name" title="${esc(t.name || "")}">${esc(t.tool || t.name || "tool")}</span>` +
@@ -741,7 +758,7 @@ function onTool(m, x) {
   if (x.event === "call") {
     Object.assign(t, {name: x.name, server: x.server, tool: x.tool, arguments: x.arguments, round: x.round, state: "running"});
   } else if (x.event === "result") {
-    Object.assign(t, {result: x.text, ok: x.ok, chars: x.chars, truncated: x.truncated, ms: x.ms,
+    Object.assign(t, {result: x.text, content: x.content, ok: x.ok, chars: x.chars, truncated: x.truncated, ms: x.ms,
                       state: x.skipped ? "skipped" : x.ok ? "done" : "error"});
   }
 }
@@ -824,7 +841,8 @@ function apiMessages() {
   return out;
 }
 // An answer that used MCP tools goes back as the model wrote it: per round the text before the calls, the calls and
-// their results (as the model read them), then the rest - so the next question can build on what the tools found.
+// their results (as the model read them: a result's pictures and videos by the server's references), then the rest -
+// so the next question can build on what the tools found.
 function assistantMessages(m) {
   const ran = (m.tools || []).filter((t) => t.round != null && t.result != null && t.state !== "skipped");
   // #1392: a turn with no answer text (only reasoning, a stop before the first content token, or an error) still goes
@@ -842,7 +860,7 @@ function assistantMessages(m) {
     const at = Math.min(Math.max(pos, calls[0].at || 0), m.text.length);
     out.push({role: "assistant", content: m.text.slice(pos, at).trim(),
               tool_calls: calls.map((t) => ({id: t.id, type: "function", function: {name: t.name, arguments: JSON.stringify(t.arguments || {})}}))});
-    for (const t of calls) out.push({role: "tool", tool_call_id: t.id, content: t.result});
+    for (const t of calls) out.push({role: "tool", tool_call_id: t.id, content: t.content || t.result});
     pos = at;
   }
   const rest = m.text.slice(pos).trim();

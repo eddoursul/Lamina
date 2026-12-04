@@ -1147,6 +1147,11 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     add_executable(media_cache_test tests/server/media_cache_test.cpp)
     target_link_libraries(media_cache_test PRIVATE lamina_server_core)
     add_test(NAME media_cache_test COMMAND media_cache_test)
+    # an MCP tool result as the model's content parts: text, pictures and videos, a link's media fragment, the cap
+    # (CPU only)
+    add_executable(mcp_result_test tests/server/mcp_result_test.cpp)
+    target_link_libraries(mcp_result_test PRIVATE lamina_server_core)
+    add_test(NAME mcp_result_test COMMAND mcp_result_test)
     # ffmpeg's and ffprobe's -version reports: 5.1 or newer, a release by its number, a git build by its libavutil
     add_executable(ffmpeg_version_test tests/server/ffmpeg_version_test.cpp)
     target_link_libraries(ffmpeg_version_test PRIVATE lamina_server_core)
@@ -1208,7 +1213,7 @@ if(LAMINA_BUILD_TESTS)
              control_vector_test hy4_file_check_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test
              arena_read_test tokens_file_test vision_records_test deterministic_adapt_help platform_memory_test
              platform_spill_test pretokenize_parity tokenizer_test sha256_base64_test
-             ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test ffmpeg_version_test media_formats_test http_fresh_test
+             ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test media_formats_test http_fresh_test
              engine_peer_test prometheus_test
              cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test prefill_budget_test)
     if(TEST ${_t})

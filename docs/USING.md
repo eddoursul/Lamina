@@ -372,6 +372,22 @@ app's chat their tools: the server starts them (or connects to them over Streama
 runs the calls the model makes. Only requests that ask for them get them (`"lamina_mcp": true`, which the web app
 sends); other clients see the plain API. `--offline` starts none.
 
+A tool's result reaches the model as its text (up to the `mcp` block's `max_result_chars`, 20,000 by default) and, on
+a server that reads pictures and videos, as the pictures and videos in it:
+
+- an `image` block, or an embedded `resource` whose `mimeType` is `image/*` or `video/*`: its bytes are kept as an
+  upload ([Pictures](#pictures)), named by their `lamina-media:` reference;
+- a `resource_link` whose `mimeType` is `image/*` or `video/*` and whose `uri` is a `file://` or http(s) URL: the file
+  or URL as a request names one ([Local files and private addresses](#local-files-and-private-addresses)). A video
+  link's media fragment names its part, as browsers read one: `file:///D:/films/a.mkv#t=70,90` (seconds, or `1:10`;
+  `#t=70` from there to the end, `#t=,90` from the start), read as `video_start` and `video_end`.
+
+A tool that returns a video this way lets the model watch a file it chose, a part of it at a time. Each result event
+carries its `content`: the parts the model read, in OpenAI's shapes (`image_url`, `video_url`), which the web app
+sends back in its history in place of the text. A picture or video the server does not read (no image encoder, a
+projector without video, a file outside `--media-path`) is named in the text in its place, and so is every picture of
+an error result.
+
 ## Sharing the GPU
 
 On a PC that also games or runs another model server, `--idle-unload-s` unloads the model after a time without
