@@ -174,6 +174,8 @@ case("tokenize-pieces", "POST", "/tokenize", {"content": "日本 \U0001d518 <|im
 case("detokenize", "POST", "/detokenize", {"tokens": [248045, 846, 198, 12675, 39579]})
 case("detokenize-bad", "POST", "/detokenize", {"tokens": [1, -1]})
 case("apply-template", "POST", "/apply-template", chat(tools=TOOLS, chat_template_kwargs={"enable_thinking": False}))
+case("media-check-no-vision", "POST", "/v1/media/check", {"url": "file:///videos/talk.mp4", "video_start": 60})
+case("media-check-no-url", "POST", "/v1/media/check", {"video_start": 60})
 
 IDS = re.compile(r"\b(chatcmpl|msg|call|resp|rs|fc|msg_item|toolu)[-_][0-9A-Za-z]{6,}")
 REQUEST_ID = re.compile(r"^[0-9a-f]{12}$")   # a request's random id ("id")

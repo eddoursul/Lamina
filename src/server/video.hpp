@@ -64,10 +64,18 @@ struct FfmpegPicture {
 };
 FfmpegPicture read_picture(const FfmpegTools& t, const std::string& path, uint64_t max_pixels);
 
+/// a picture's or video's file that this server does not read: none at that path (or none it can open), a path it may
+/// not read (local files refused, outside --media-path, a network share's off Windows, a device's), an upload it no
+/// longer has; what() says which
+struct MediaUnreadable : std::invalid_argument {
+    using std::invalid_argument::invalid_argument;
+};
+
 /// the file ffmpeg reads: a local file, or a temporary copy of a URL's bytes (removed with this)
 struct VideoFile {
     std::string path;
-    std::string key;   ///< 32 hex digits: the bytes' SHA-256, or a local file's path, size and time
+    std::string key;       ///< 32 hex digits: the bytes' SHA-256, or a local file's path, size and time
+    uintmax_t bytes = 0;   ///< its size (0: not known, its rows the cache's alone)
     bool temporary = false;
     std::shared_ptr<void> pin;   ///< an upload's or the cache folder's file: held from pruning while this lasts
     VideoFile() = default;
@@ -76,7 +84,7 @@ struct VideoFile {
     ~VideoFile();
 };
 /// `source` (a data: URL, a local file or a file:// URL; `is_bytes`: the video's bytes themselves) as such a file;
-/// std::invalid_argument when it cannot be read
+/// std::invalid_argument when it cannot be read (MediaUnreadable: no file there)
 std::shared_ptr<VideoFile> open_video(const std::string& source, bool is_bytes, const std::string& dir);
 
 /// a video URL's download: its server's reply (status and headers; a 304's has no file) and the file

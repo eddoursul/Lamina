@@ -246,7 +246,8 @@ void get_models(Exchange& x) {
                                                                                : json::array({"text", "image"})},
                     {"output_modalities", json::array({"text"})}}}};
     // the folder whose files alone a request may name (absent, or "/": any file; "": none), so that a client on this
-    // computer sends a file's path where the server reads it, and uploads it where not (pi-watch-video)
+    // computer sends a file's path where the server reads it, and uploads it where not (POST /v1/media/check answers
+    // it for a file)
     if (svc.vision != nullptr && (!svc.vision->media_path().empty() || !svc.vision->local_files()))
         model["meta"]["media_path"] = svc.vision->local_files() ? svc.vision->media_path() : "";
     if (!loaded && (svc.idle_unload_s || svc.engine->unloaded())) {
@@ -820,6 +821,38 @@ void post_media(Exchange& x, const std::string& bytes) {
     }
 }
 
+/// POST /v1/media/check: whether a request would read a video, as it reads its last turn's: the body {"url",
+/// "video_start"?, "video_end"?}, the video's URL and part as a request names them, answers {"object": "media", "url",
+/// "bytes"} (the size of the file the server reads, where it reads one), else a 400 saying why, "code":
+/// "media_unreadable" where the server does not read the file the URL names (none there, a path it may not read, an
+/// upload it no longer has): a client then tries another way (a share's path, an upload), where any other refusal
+/// (the part, the file's video) holds for every way
+void post_media_check(Exchange& x, const std::string& body) {
+    json req;
+    if (!py_loads(body.empty() ? "{}" : body, req) || !req.is_object() || !jget(req, "url").is_string()) {
+        x.reply(400, error_json("the body must be a JSON object with the video's \"url\" (and its part's "
+                                "\"video_start\" and \"video_end\", seconds, where it names one)",
+                                "invalid_request_error"));
+        return;
+    }
+    json item = {{"type", "video"}, {"source", req["url"]}};
+    copy_video_range(req, item);
+    try {
+        x.no_local_images(json::array({{{"role", "user"}, {"content", json::array({item})}}}));
+        const std::shared_ptr<VideoJob> job = x.svc.plan_video_part(item, false);
+        json out = {{"object", "media"}, {"url", req["url"]}};
+        if (job->file != nullptr && job->file->bytes > 0) out["bytes"] = job->file->bytes;
+        x.reply(200, out);
+    } catch (const MediaUnreadable& e) {
+        x.reply(400, error_json(e.what(), "invalid_request_error", "media_unreadable"));
+    } catch (const std::invalid_argument& e) {
+        x.reply(400, error_json(e.what(), "invalid_request_error"));
+    } catch (const std::exception& e) {
+        log_line(std::string("a video could not be checked: ") + e.what());
+        x.reply(500, error_json(std::string("the video could not be checked: ") + e.what(), "server_error"));
+    }
+}
+
 }   // namespace
 
 void do_post(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res) {
@@ -832,6 +865,11 @@ void do_post(Service& svc, HttpServer& server, const httplib::Request& req, http
     if (starts_with(path, "/v1/") && x.foreign_page(path != "/v1/media")) return;
     if (path == "/v1/media") {
         post_media(x, req.body);
+        x.finish();
+        return;
+    }
+    if (path == "/v1/media/check") {
+        post_media_check(x, req.body);
         x.finish();
         return;
     }

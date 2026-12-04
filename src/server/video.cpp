@@ -296,6 +296,7 @@ std::shared_ptr<VideoFile> open_video(const std::string& source, bool is_bytes, 
         f->temporary = true;   // (removed with f, also when the write fails)
         write_video(p, bytes);
         f->key = sha256_hex(bytes).substr(0, 32);
+        f->bytes = bytes.size();
     };
     if (is_bytes) {
         keep_bytes(source);
@@ -314,11 +315,12 @@ std::shared_ptr<VideoFile> open_video(const std::string& source, bool is_bytes, 
         std::error_code ec;
         const fs::path p = u8_path(path);
         if (path.empty()) throw std::invalid_argument("a video must be a data: URL, an http(s) URL or a file's path");
-        if (!fs::is_regular_file(p, ec))
-            throw std::invalid_argument("the video file " + path + " is not there or cannot be read");
+        if (!fs::is_regular_file(p, ec) || !std::ifstream(p, std::ios::binary))   // (a share's file it may not read)
+            throw MediaUnreadable("the video file " + path + " is not there or cannot be read");
         const uintmax_t size = fs::file_size(p, ec);
         const long long time = (long long) fs::last_write_time(p, ec).time_since_epoch().count();
         f->path = path;
+        f->bytes = size;
         f->key = sha256_hex(u8_str(fs::absolute(p, ec)) + "\n" + std::to_string(size) + "\n" + std::to_string(time))
                      .substr(0, 32);
     }

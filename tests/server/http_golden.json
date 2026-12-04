@@ -566,6 +566,14 @@
   "apply-template": [
    "200 | Connection: close | Content-Type: application/json",
    "{\"prompt\": \"<|im_start|>system\\n# Tools\\n\\nYou have access to the following functions:\\n\\n<tools>\\n{\\\"name\\\": \\\"get_weather\\\", \\\"description\\\": \\\"Weather of a city\\\", \\\"parameters\\\": {\\\"type\\\": \\\"object\\\", \\\"properties\\\": {\\\"city\\\": {\\\"type\\\": \\\"string\\\"}}, \\\"required\\\": [\\\"city\\\"]}}\\n{\\\"name\\\": \\\"get_time\\\", \\\"description\\\": \\\"Time in a zone\\\", \\\"parameters\\\": {\\\"type\\\": \\\"object\\\", \\\"properties\\\": {\\\"zone\\\": {\\\"type\\\": \\\"string\\\"}}}}\\n</tools>\\n\\nIf you choose to call a function ONLY reply in the following format with NO suffix:\\n\\n<tool_call>\\n<function=example_function_name>\\n<parameter=example_parameter_1>\\nvalue_1\\n</parameter>\\n<parameter=example_parameter_2>\\nThis is the value for the second parameter\\nthat can span\\nmultiple lines\\n</parameter>\\n</function>\\n</tool_call>\\n\\n<IMPORTANT>\\nReminder:\\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\\n- Required parameters MUST be specified\\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\\n</IMPORTANT>\\n\\nYou are helpful.<|im_end|>\\n<|im_start|>user\\nHi<|im_end|>\\n<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n\"}"
+  ],
+  "media-check-no-vision": [
+   "400 | Connection: close | Content-Type: application/json",
+   "{\"error\": {\"type\": \"invalid_request_error\", \"message\": \"this server was started without the vision encoder (an image projector beside the model, or the config's vision section), so it cannot read videos\"}}"
+  ],
+  "media-check-no-url": [
+   "400 | Connection: close | Content-Type: application/json",
+   "{\"error\": {\"type\": \"invalid_request_error\", \"message\": \"the body must be a JSON object with the video's \\\"url\\\" (and its part's \\\"video_start\\\" and \\\"video_end\\\", seconds, where it names one)\"}}"
   ]
  },
  "s0": {

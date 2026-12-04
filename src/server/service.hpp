@@ -283,6 +283,10 @@ public:
     json resolve_prefix(const json& spec, const json& messages, const json& tools, const json& kwargs,
                         const std::vector<int32_t>& ids, bool has_images);
     json choose(const json& req, Cancel& cancel);
+    /// a request's video ({"type": "video", "source", "video_start"?, "video_end"?}, as parts_of gives it) planned as a
+    /// request plans it, in an `earlier` turn or its last (POST /v1/media/check: the last); std::invalid_argument with
+    /// why it is not read (MediaUnreadable: the file its source names is not one this server reads; MediaNotHeld)
+    std::shared_ptr<VideoJob> plan_video_part(const json& item, bool earlier);
     /// the request's events (its pictures taken from p.media)
     void run(const Prepared& p, const json& tools, json sampling, Cancel& cancel, std::optional<std::string> force,
              const Sink& sink);

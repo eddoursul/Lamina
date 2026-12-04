@@ -1199,7 +1199,8 @@ std::shared_ptr<VideoJob> Vision::plan_video(const std::string& source, bool is_
             job->file = std::make_shared<VideoFile>();   // (no file: the rows are the cache's)
             job->file->key = std::string(*id);
             // (the upload, where it is kept, made the most recently used: its rows found count as a use)
-            const bool kept = media_bytes(job->file->key).has_value();
+            const std::optional<uintmax_t> kept = media_bytes(job->file->key);
+            job->file->bytes = kept.value_or(0);
             if (cached_video(*job, key_of(job->file->key))) return job;
             if (earlier && !kept)
                 throw MediaNotHeld("this server no longer has its upload (it was restarted, or later uploads took its "
@@ -1555,13 +1556,18 @@ std::string Vision::resolve_media(const std::string& source) {
 
 std::string Vision::readable(const std::string& source, const char* what) {
     if (starts_with(source, "data:")) return source;
-    if (starts_with(source, kMediaScheme)) return resolve_media(source);
-    if (!local_files_)
-        throw std::invalid_argument(std::string("this server listens beyond this computer, and reads no local file a "
-                                                "request names without --media-path (the config's \"media_path\") "
-                                                "naming the folder it may read them from (/: any): send ") +
-                                    what + " as a data: URL, an http(s) URL or an upload (POST /v1/media)");
-    return media_path_file(source, media_path_, what);
+    try {
+        if (starts_with(source, kMediaScheme)) return resolve_media(source);
+        if (!local_files_)
+            throw std::invalid_argument(std::string("this server listens beyond this computer, and reads no local file "
+                                                    "a request names without --media-path (the config's "
+                                                    "\"media_path\") naming the folder it may read them from (/: "
+                                                    "any): send ") +
+                                        what + " as a data: URL, an http(s) URL or an upload (POST /v1/media)");
+        return media_path_file(source, media_path_, what);
+    } catch (const std::invalid_argument& e) {
+        throw MediaUnreadable(e.what());
+    }
 }
 
 void Vision::hold(const std::vector<std::string>& files) {

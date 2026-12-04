@@ -32,6 +32,7 @@ its config file ([below](#the-config)).
 | The MCP servers, their state and tools | `GET /mcp` |
 | The prompt a chat request is read as; a text's token ids and back (llama-server's fields) | `POST /apply-template`, `POST /tokenize`, `POST /detokenize` |
 | A picture or video uploaded once, named by a reference after that ([below](#pictures)) | `POST /v1/media`, `GET /v1/media/<id>` |
+| Whether a request would read a video: its URL (a file's path, an upload) and part ([below](#local-files-and-private-addresses)) | `POST /v1/media/check` |
 | Image generation, when set up ([below](#image-generation)) | `POST /v1/images/generations` |
 | Unload the model now, or load it ahead of a request | `POST /unload`, `POST /load` |
 | The LoRA adapters and their scales (llama-server's; [below](#lora-adapters)) | `GET /lora-adapters`, `POST /lora-adapters` |
@@ -297,8 +298,16 @@ computer's files, and says so as it starts; clients send the bytes then (a `data
 /v1/media`). `--media-path DIR` (the config's `media_path`) lets requests name the files in one folder and the folders
 inside it, either way: a relative path from it (`..` resolved first; a symbolic link inside it is followed);
 `--media-path /` any file, on Windows too (every drive and network share). The model list (`GET /v1/models`) gives the
-folder as the model's `meta.media_path` (`""` where no file is read; absent where any is), so a client on the same
-computer can tell whether to send a path or upload the file (pi-watch-video does).
+folder as the model's `meta.media_path` (`""` where no file is read; absent where any is).
+
+`POST /v1/media/check` tells a client whether a request would read a video, before it sends one, as the request's last
+turn would read it: the body `{"url": ..., "video_start": ..., "video_end": ...}` (the part's keys where it names one)
+answers `{"object": "media", "url": ..., "bytes": ...}`, the size of the file the server reads (its probe and plan
+done, as a request's are), else a 400 saying why. Its `"code": "media_unreadable"` means the server does not read the
+file the URL names (none there, a path it may not read, an upload it no longer has), so the client can try another
+way: a network share's path, or an upload. Any other 400 (the part, a file that holds no video it reads) holds for
+every way. A client on another computer of the same network, or one in WSL or a container, finds this way whether the
+server sees the same file at the path it names (its size against the client's own).
 
 An http(s) URL of a picture or video is fetched only from a public address: a host that resolves to this computer, a
 private network (10/8, 172.16/12, 192.168/16, fc00::/7), link-local addresses (169.254/16, where cloud servers answer
