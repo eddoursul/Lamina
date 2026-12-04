@@ -30,9 +30,14 @@
 #include <string>
 #include <vector>
 
+namespace lamina {
+class GgufFile;
+}
+
 namespace lamina::kernels {
 
-// ---- geometry, every value confirmed against the artifact (docs/gguf-metadata.txt) ----
+// ---- geometry: Flash-Next's, the widest shape's (the bounds of the buffers below); the hash's n-gram and heads are
+// both models' (docs/gguf-metadata.txt).  A model's own row width is its table's (PleTable::head_dim: n_embd / 16) ----
 inline constexpr int NG_N_EMBD = 2560;                                   // n_embd
 inline constexpr int PLE_HEAD_DIM = 160;                                 // qwen4exp.embedding_length_per_layer_input
 inline constexpr int NGRAM_SIZE = 3;                                     // qwen4exp.ple.ngram_size
@@ -48,9 +53,9 @@ static_assert(NG_N_EMBD == lamina::core::kCompiledGeometry.n_embd && NG_HC == la
                   NG_RMS_EPS == (float) lamina::core::kCompiledGeometry.rms_eps,
               "the n-gram path is compiled for core/geometry.hpp");
 
-// The table: [160, 320001536].  ne0 = 160 is the FAST axis, so one row is 160 contiguous elements: 5 blocks of 32
-// (IQ4_NL 18 bytes a block, Q5_1 24, Q8_0 34) or 160 BF16 values.  The head-slowest flatten then makes 16 rows
-// exactly n_embd = 2560.
+// The table: [160, 320001536] (Qwen4-35B-A3B's [128, 160003584]).  ne0 = 160 is the FAST axis, so one row is 160
+// contiguous elements: 5 blocks of 32 (IQ4_NL 18 bytes a block, Q5_1 24, Q8_0 34) or 160 BF16 values.  The
+// head-slowest flatten then makes 16 rows exactly n_embd = 2560.
 inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;
 inline constexpr int PLE_ROW_BYTES_IQ4_NL = (PLE_HEAD_DIM / 32) * 18;         // 90
 inline constexpr int PLE_ROW_BYTES_Q5_1 = (PLE_HEAD_DIM / 32) * 24;           // 120
@@ -58,14 +63,20 @@ inline constexpr int PLE_ROW_BYTES_Q8_0 = (PLE_HEAD_DIM / 32) * kQ8_0Bytes;   //
 inline constexpr int PLE_ROW_BYTES_BF16 = PLE_HEAD_DIM * 2;                   // 320
 inline constexpr int PLE_ROW_BYTES_MAX = PLE_ROW_BYTES_BF16;
 
-/// The bytes of one row of a table of GGML type `type`: IQ4_NL, Q5_1, Q8_0 or BF16; 0 for another.
-inline constexpr int ple_row_bytes(int type) {
-    return type == GgmlType::IQ4_NL ? PLE_ROW_BYTES_IQ4_NL
-           : type == GgmlType::Q5_1 ? PLE_ROW_BYTES_Q5_1
-           : type == GgmlType::Q8_0 ? PLE_ROW_BYTES_Q8_0
-           : type == GgmlType::BF16 ? PLE_ROW_BYTES_BF16
+/// The bytes of one row of `head_dim` values (a multiple of 32) of a table of GGML type `type`: IQ4_NL, Q5_1, Q8_0 or
+/// BF16; 0 for another.
+inline constexpr int ple_row_bytes(int type, int head_dim = PLE_HEAD_DIM) {
+    return type == GgmlType::IQ4_NL ? (head_dim / 32) * 18
+           : type == GgmlType::Q5_1 ? (head_dim / 32) * 24
+           : type == GgmlType::Q8_0 ? (head_dim / 32) * kQ8_0Bytes
+           : type == GgmlType::BF16 ? head_dim * 2
                                     : 0;
 }
+static_assert(ple_row_bytes(GgmlType::IQ4_NL) == PLE_ROW_BYTES_IQ4_NL &&
+                  ple_row_bytes(GgmlType::Q5_1) == PLE_ROW_BYTES_Q5_1 &&
+                  ple_row_bytes(GgmlType::Q8_0) == PLE_ROW_BYTES_Q8_0 &&
+                  ple_row_bytes(GgmlType::BF16) == PLE_ROW_BYTES_BF16,
+              "a row's bytes by its width");
 
 /// The artifact's own hash constants, transcribed from `docs/gguf-dump-shard1.txt`:
 ///
@@ -84,6 +95,11 @@ struct PleConsts {
     int64_t eos;   ///< qwen4exp.ple.eos_token_id: the context before the prompt and past an end of text reads it
 };
 PleConsts ple_artifact_consts();
+/// The hash constants of the model whose metadata shard is `meta`, its qwen4exp.ple.* keys (layer_multipliers,
+/// head_vocab_sizes, head_offsets, eos_token_id; Qwen4-35B-A3B's heads are ~10M rows each, Flash-Next's ~20M): "" or
+/// what is missing or does not fit the hash (ngram_size 3, heads_per_ngram 8).  A Flash-Next file without them (its
+/// width's) keeps ple_artifact_consts'; another's must carry them.
+std::string ple_consts_read(const lamina::GgufFile& meta, PleConsts& c);
 
 /// `mixed_n = (ctx[0]*m[0]) ^ (ctx[1]*m[1]) ^ ... ^ (ctx[n-1]*m[n-1])` in uint64.
 ///
@@ -100,8 +116,8 @@ uint64_t ngram_mixed(const int64_t* ctx, const uint64_t* mult, int n);
 /// heads (0..7) and the trigram heads (8..15) agree about the recent history.
 void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const PleConsts& c, uint32_t* out);
 
-/// One row of a table of GGML type `type` (one `ple_row_bytes` takes) -> 160 floats, the values ggml's `to_float`
-/// gives (`lamina/artifact/dequant.hpp`'s blocks).
+/// One row of `head_dim` values of a table of GGML type `type` (one `ple_row_bytes` takes) -> floats, the values ggml's
+/// `to_float` gives (`lamina/artifact/dequant.hpp`'s blocks).
 ///
 /// THE NIBBLE ORDER IS SPLIT-HALF, NOT INTERLEAVED, and that is the trap of the 4- and 5-bit blocks.
 /// `dequantize_row_iq4_nl` is
@@ -109,7 +125,7 @@ void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const 
 ///     y[j + QK4_NL/2] = d * kvalues[qs[j] >> 4];
 /// so byte j carries elements j and j+16 - NOT 2j and 2j+1, which is the natural reading and which produces
 /// a perfectly plausible embedding of the wrong 160 values.
-void ple_dequant_row(int type, const uint8_t* row, float* out160);
+void ple_dequant_row(int type, const uint8_t* row, float* out, int head_dim = PLE_HEAD_DIM);
 
 /// How the table's rows are read. `Direct` is the default: unbuffered 4 KiB reads from the SSD,
 /// so the table never occupies RAM or the OS file cache. `Mmap` is the earlier memory-mapped path, kept as the
@@ -147,11 +163,12 @@ public:
     /// Open with an explicit I/O mode. The two-argument `open` below is the default (Direct).
     bool open(const std::string& gguf_path, std::string& err, const PleIoOptions& io);
 
-    /// The read in two halves: `issue` as soon as the token id is known, `collect` just before layer 1
-    /// needs the rows. `gather` is `issue` followed by `collect`. In Mmap mode `issue` only prefetches.
+    /// The read in two halves: `issue` as soon as the token id is known, `collect` just before the PLE layer
+    /// needs the rows. `gather` is `issue` followed by `collect`. In Mmap mode `issue` only prefetches.  A token's rows
+    /// are 16 x head_dim() floats (n_embd).
     bool issue(const uint32_t* rows16);
     bool collect(float* out2560, std::string& err);
-    /// The rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (2560 floats per token),
+    /// The rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (16 x head_dim() floats per token),
     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not
     /// while a single-token `issue` is pending.  The mapped mode gathers row by row.
     bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
@@ -185,13 +202,15 @@ public:
     void close();
     bool is_open() const;
     uint64_t rows() const;
+    /// A row's values: the table's ne0 (160 for Flash-Next, 128 for Qwen4-35B-A3B)
+    int head_dim() const;
 
-    /// 16 row indices -> 2560 floats.  The gathered rows are flattened HEAD-SLOWEST: row h's 160 values
-    /// occupy `out[h*160, (h+1)*160)`, which is what `ggml_get_rows` does and what makes the result a plain
+    /// 16 row indices -> 16 x head_dim() floats.  The gathered rows are flattened HEAD-SLOWEST: row h's values
+    /// occupy `out[h*head_dim, (h+1)*head_dim)`, which is what `ggml_get_rows` does and what makes the result a plain
     /// n_embd-wide vector for the block that consumes it.
     void gather(const uint32_t* rows16, float* out2560) const;
 
-    /// One row -> 160 floats, for diagnostics and for the parity test's oracle comparison.
+    /// One row -> head_dim() floats, for diagnostics and for the parity test's oracle comparison.
     void read_row(uint32_t row, float* out160) const;
 
     /// Bytes actually touched since `open`, for measuring how often the rows are not ready.

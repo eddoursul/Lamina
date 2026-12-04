@@ -57,7 +57,8 @@ std::string inkling2_file_problem(const GgufModel& m, const FileCheckOptions& o 
 std::string lora_file_problem(const GgufFile& adapter, const GgufModel* model = nullptr);
 
 /// Why Qwen3.8-Flash-Next's path refuses the file at `path` as its PLE table (--ple-gguf, or the model's shard that
-/// holds it): its per_layer_token_embd.weight of 160-value rows in IQ4_NL, Q5_1, Q8_0 or BF16 filling its span
+/// holds it): its per_layer_token_embd.weight of rows of a multiple of 32 values up to 160 (Flash-Next's 160,
+/// Qwen4-35B-A3B's 128) in IQ4_NL, Q5_1, Q8_0 or BF16 filling its span
 /// (PleTable::open, nothing of the table read); "" where it takes it
 std::string ple_table_problem(const std::string& path);
 
