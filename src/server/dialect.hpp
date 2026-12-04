@@ -81,16 +81,22 @@ json block_kwargs(const json& kwargs);
 /// The chat form a template's tags make: Qwen's (the server's own form, its tags as text), Hy4-flash's (Hy4Tags,
 /// translated to Qwen's and back) or a block form (BlockTags, BlockParser's). Whatever the server writes into a prompt
 /// or reads from a reply in the model's form goes through it. Read once with the template (Tokenizer); a Qwen form's
-/// effort levels by renders of it.
+/// flavor and effort levels by renders of it.
 class ChatForm {
 public:
-    /// a template's form: Hy4-flash's tags, else a block form's, else Qwen's (the levels its template refuses)
+    /// a template's form: Hy4-flash's tags, else a block form's, else Qwen's (its flavor, the levels its template
+    /// refuses)
     static ChatForm of_template(std::string_view source);
     const Hy4Tags* hy4() const { return hy4_ ? &*hy4_ : nullptr; }
     const BlockTags* blocks() const { return blocks_ ? &*blocks_ : nullptr; }
     bool qwen() const { return !hy4_ && !blocks_; }
+    /// Qwen's form in its compact flavor (Qwen4's): "<think>" + the reasoning + "</think>" + the answer, no line breaks
+    /// around the tags (Qwen3.5's: "<think>\n" ... "\n</think>\n\n"); its template's generation prompt with thinking
+    /// off ends "<think></think>", as llama.cpp's qwen3-coder parser probes it
+    bool compact_think() const { return compact_; }
     /// the server's own Qwen-form text (the close of thinking, a forced call's opening) in this form, for a prompt;
-    /// `in_block`: the reply has a block open (a block form's), which that text ends first
+    /// `in_block`: the reply has a block open (a block form's), which that text ends first; the compact flavor's close
+    /// of thinking is "</think>" alone
     std::string to_model(std::string_view text, bool in_block) const;
     /// that text as the output parser reads a reply's (a block form's tags as its control characters)
     std::string to_parser(std::string_view text) const;
@@ -129,6 +135,7 @@ public:
 private:
     std::optional<Hy4Tags> hy4_;
     std::optional<BlockTags> blocks_;
+    bool compact_ = false;
     std::vector<std::string> refused_;   ///< Qwen's effort levels the template refuses (Qwen4's: medium)
 };
 

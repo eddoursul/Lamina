@@ -1147,14 +1147,14 @@ OutputParser::OutputParser(bool thinking, const json& tools, bool stream_tools, 
 }
 
 std::unique_ptr<OutputParser> make_output_parser(bool blocks, bool thinking, const json& tools, bool stream_tools,
-                                                 bool recover) {
+                                                 bool recover, bool compact) {
     if (blocks) return std::make_unique<BlockParser>(thinking, tools, stream_tools, recover);
-    return std::make_unique<QwenParser>(thinking, tools, stream_tools, recover);
+    return std::make_unique<QwenParser>(thinking, tools, stream_tools, recover, compact);
 }
 
 // ---- Qwen's form
-QwenParser::QwenParser(bool thinking, const json& tools, bool stream_tools, bool recover)
-    : OutputParser(thinking, tools, stream_tools, recover) {
+QwenParser::QwenParser(bool thinking, const json& tools, bool stream_tools, bool recover, bool compact)
+    : OutputParser(thinking, tools, stream_tools, recover), compact_(compact) {
     reset_scan();
 }
 
@@ -1247,11 +1247,13 @@ bool QwenParser::in_code() const {
 }
 
 std::optional<bool> QwenParser::quoted_think_end(size_t i) const {
-    // #537: a </think> right after a quote or backtick and followed by anything but a line break is quoted
+    // #537: a </think> right after a quote or backtick and followed by anything but a line break is quoted; in the
+    // compact flavor, whose answer follows the tag at once, one followed by that quote again
     const char before = i ? buf_[i - 1] : (line_.empty() ? '\0' : line_.back());
     if (before != '"' && before != '\'' && before != '`') return false;
     const size_t a = i + kThinkEnd.size();
     if (a >= buf_.size()) return std::nullopt;
+    if (compact_) return buf_[a] == before;
     return buf_[a] != '\r' && buf_[a] != '\n';
 }
 

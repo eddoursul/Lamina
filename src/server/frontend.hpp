@@ -203,14 +203,15 @@ protected:
     bool stream_tools_ = false, recover_ = false;
 };
 
-/// the output parser of a reply in a block form (`blocks`) or in Qwen's
+/// the output parser of a reply in a block form (`blocks`) or in Qwen's (`compact`: its compact flavor, ChatForm's)
 std::unique_ptr<OutputParser> make_output_parser(bool blocks, bool thinking, const json& tools, bool stream_tools,
-                                                 bool recover);
+                                                 bool recover, bool compact = false);
 
-/// A reply in Qwen's form: the tags above, as text.
+/// A reply in Qwen's form: the tags above, as text; `compact`: the answer right after </think> (Qwen4's)
 class QwenParser final : public OutputParser {
 public:
-    QwenParser(bool thinking = true, const json& tools = nullptr, bool stream_tools = false, bool recover = false);
+    QwenParser(bool thinking = true, const json& tools = nullptr, bool stream_tools = false, bool recover = false,
+               bool compact = false);
     std::vector<Event> feed(std::string_view delta) override;
     std::vector<Event> finish(std::string_view reason) override;
     std::string_view buf() const override { return buf_; }
@@ -232,6 +233,7 @@ private:
     std::vector<Event> finish_call(std::string body);
 
     std::string buf_;
+    bool compact_ = false;
     bool lead_ = false;
     bool bare_ = false, batch_ = false;
     struct Pending {

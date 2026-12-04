@@ -249,11 +249,13 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
     for (const auto& v : videos) vtext.push_back(tok.form.video_text(v->groups(), v->times));
     const std::vector<int32_t> encoded_ids = encode_prompt(messages, tools, kwargs, true, &vtext);
     std::vector<int32_t> ids = encoded_ids;
-    // the prompt's end says, where a template decides for itself (a <|think_off|> or <|think_low|> in a message)
+    // the prompt's end says, where a template decides for itself (a <|think_off|> or <|think_low|> in a message): a
+    // thinking closed there ("</think>\n\n"; the compact flavor's "<think></think>") is none, one opened thinks
     const std::string prompt_end = ids.size() >= 2 ? tok.decode(std::vector<int32_t>(ids.end() - 2, ids.end())) : "";
+    const std::string_view end = rstrip(prompt_end);
     bool thinking_off =
-        prompt_end == "</think>\n\n" || (prompt_end != "<think>\n" && jget(kwargs, "enable_thinking").is_boolean() &&
-                                         !kwargs["enable_thinking"].get<bool>());
+        ends_with(end, kThinkEnd) || (!ends_with(end, kThinkStart) && jget(kwargs, "enable_thinking").is_boolean() &&
+                                      !kwargs["enable_thinking"].get<bool>());
     if (!ids.empty())
         if (const std::optional<bool> thinks = tok.form.thinks_after(tok.token_bytes(ids.back())))
             thinking_off = !*thinks;
@@ -675,8 +677,9 @@ private:
 Service::Generation::Generation(Service& svc, const Prepared& p, const json& tools_, json sampling_, Cancel& cancel_,
                                 std::optional<std::string> force_, const Sink& sink_)
     : s(svc), ids(p.ids), thinking(p.thinking), max_new(p.max_new), sampling(std::move(sampling_)), cancel(cancel_),
-      force(std::move(force_)), sink(sink_), parser(make_output_parser(svc.tok.form.blocks() != nullptr, p.thinking,
-                                                                       tools_, true, svc.opt.tool_call_recovery)),
+      force(std::move(force_)), sink(sink_),
+      parser(make_output_parser(svc.tok.form.blocks() != nullptr, p.thinking, tools_, true, svc.opt.tool_call_recovery,
+                                svc.tok.form.compact_think())),
       detok(svc.tok), tr(trace), waiting(mono_s()), par(svc.engine->batch() > 0), st(par ? own_st : svc.status.cur),
       rt(par ? own_rate : svc.rate), request_id(random_hex(12)), turn(svc.fifo_, std::defer_lock) {
     // the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
@@ -1248,9 +1251,11 @@ Service::Generation::Next Service::Generation::after_wrap() {
         }
         text = std::string(kReasoningWrapUp) + force.value_or("");
     } else {
+        // the answer's start after </think>: a blank line (none in the compact flavor)
+        const size_t blank = s.tok.form.compact_think() ? 0 : 2;
         size_t nl = 0;
         for (auto it = tail.rbegin(); it != tail.rend() && *it == '\n'; ++it) ++nl;
-        text = std::string(2 - std::min<size_t>(2, nl), '\n') + force.value_or("");
+        text = std::string(blank - std::min(blank, nl), '\n') + force.value_or("");
     }
     force.reset();
     const std::vector<int32_t> extra = s.tok.encode(to_model(text), true);

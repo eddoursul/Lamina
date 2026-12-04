@@ -234,6 +234,8 @@ ChatForm ChatForm::of_template(std::string_view source) {
     f.hy4_ = Hy4Tags::from_template(source);
     if (!f.hy4_) f.blocks_ = BlockTags::from_template(source);
     if (f.qwen()) {
+        const std::optional<std::string> off = probe_generation_prompt(source, {{"enable_thinking", false}});
+        f.compact_ = off && ends_with(*off, std::string(kThinkStart) + std::string(kThinkEnd));
         for (const char* level : kQwenEfforts)
             if (!probe_generation_prompt(source, {{"reasoning_effort", level}})) f.refused_.emplace_back(level);
         if (f.refused_.size() == std::size(kQwenEfforts)) f.refused_.clear();   // it renders none: as it is
@@ -243,7 +245,13 @@ ChatForm ChatForm::of_template(std::string_view source) {
 
 std::string ChatForm::to_model(std::string_view text, bool in_block) const {
     if (blocks_) return qwen_to_blocks(text, *blocks_, in_block);
-    return hy4_ ? qwen_to_hy4(text, *hy4_) : std::string(text);
+    if (hy4_) return qwen_to_hy4(text, *hy4_);
+    std::string out(text);
+    if (!compact_) return out;
+    const std::string close = "\n" + kQwenThinkClose;   // the close of thinking: "\n</think>\n\n"
+    for (size_t at = out.find(close); at != std::string::npos; at = out.find(close, at + kThinkEnd.size()))
+        out.replace(at, close.size(), kThinkEnd);
+    return out;
 }
 
 std::string ChatForm::to_parser(std::string_view text) const {

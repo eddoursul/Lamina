@@ -1,9 +1,9 @@
-// The output parser fed in pieces, in both chat forms: each reply below (Qwen's form: the replies of the port's
-// parser checks, of the HTTP tests' scripts and edge cases; Inkling 2's block form) under each setting (thinking,
-// tools, streamed calls, recovery, how the turn ended) gives, split in two at every character boundary, a character
-// at a time and in random pieces, what it gives whole: the same events once a kind's text and a call's streamed
-// arguments are joined, the same calls read from the reasoning, the same error. A streamed call's pieces come after
-// its start, under its id, and join into JSON of the call's arguments. (CPU only.)
+// The output parser fed in pieces, in both chat forms: each reply below (Qwen's form: the replies of the port's parser
+// checks, of the HTTP tests' scripts and edge cases, and Qwen4's compact flavor's; Inkling 2's block form) under each
+// setting (thinking, tools, streamed calls, recovery, how the turn ended) gives, split in two at every character
+// boundary, a character at a time and in random pieces, what it gives whole: the same events once a kind's text and a
+// call's streamed arguments are joined, the same calls read from the reasoning, the same error. A streamed call's
+// pieces come after its start, under its id, and join into JSON of the call's arguments. (CPU only.)
 // --dump: every feed's events as they came (a call's by its number), for comparing two builds' parsers event for
 // event (their outputs the same bytes).
 #include "check.hpp"
@@ -132,6 +132,20 @@ const char* const kQwen[] = {
     "</parameter>\n</function>\n</tool_call>",
 };
 
+// Qwen's compact flavor (Qwen4's): the answer right after </think>
+const char* const kCompact[] = {
+    "I'm\nthinking</think>Hello, world!\nWhat's up?",
+    "The command is `ls`</think>Run `ls`.",
+    "He said \"hi\"</think>Hi!",
+    "The tag `</think>` ends it, and '</think>' too.</think>Done.",
+    "Need Paris.</think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n"
+    "</tool_call><tool_call>\n<function=get_time>\n<parameter=zone>\nUTC\n</parameter>\n</function>\n</tool_call>",
+    "Need Paris.</think>Checking.<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
+    "</function>\n</tool_call>",
+    "First.\n<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call></think>",
+    "Ends held `</think>",
+};
+
 // the block form, its tags as text (blocks_control makes them the parser's control characters)
 const char* const kBlocks[] = {
     "<|message_model|><|content_thinking|>Let me write it.<|end_message|><|message_model|><|content_text|>"
@@ -164,7 +178,7 @@ const char* const kBlocks[] = {
 };
 
 struct Setting {
-    bool blocks, thinking, tools, stream, recover;
+    bool blocks, compact, thinking, tools, stream, recover;
     const char* reason;
 };
 
@@ -221,8 +235,8 @@ void dump(const std::string& label, const std::vector<Event>& evs, const lamina:
 /// the reply fed in these pieces, and its stream's own checks (a call's pieces after its start, joining into JSON
 /// of its arguments)
 Reply run(const Setting& s, const std::vector<std::string_view>& pieces, const std::string& label) {
-    const std::unique_ptr<lamina::OutputParser> p =
-        lamina::make_output_parser(s.blocks, s.thinking, s.tools ? kTools : json(nullptr), s.stream, s.recover);
+    const std::unique_ptr<lamina::OutputParser> p = lamina::make_output_parser(
+        s.blocks, s.thinking, s.tools ? kTools : json(nullptr), s.stream, s.recover, s.compact);
     std::vector<Event> evs;
     Reply r;
     try {
@@ -282,21 +296,27 @@ std::vector<size_t> boundaries(std::string_view text) {
 
 int main(int argc, char** argv) {
     g_dump = argc > 1 && std::string_view(argv[1]) == "--dump";
-    std::vector<std::pair<std::string, bool>> replies;   // (text, block form)
-    for (const char* t : kQwen) replies.emplace_back(t, false);
-    for (const char* t : kBlocks) replies.emplace_back(lamina::blocks_control(t, lamina::BlockTags{}), true);
+    enum class Form { kQwen, kCompact, kBlocks };
+    std::vector<std::pair<std::string, Form>> replies;
+    for (const char* t : kQwen) replies.emplace_back(t, Form::kQwen);
+    for (const char* t : kCompact) replies.emplace_back(t, Form::kCompact);
+    for (const char* t : kBlocks) replies.emplace_back(lamina::blocks_control(t, lamina::BlockTags{}), Form::kBlocks);
     std::mt19937 rng(7);
     long feeds = 0;
     int differ = 0;
     for (size_t ri = 0; ri < replies.size(); ++ri) {
-        const auto& [text, blocks] = replies[ri];
+        const auto& [text, form] = replies[ri];
+        const bool blocks = form == Form::kBlocks;
         const std::string_view all(text);
         const std::vector<size_t> cuts = boundaries(all);
         for (int bits = 0; bits < 32; ++bits) {
-            const Setting s{blocks,          (bits & 1) != 0, (bits & 2) != 0,
-                            (bits & 4) != 0, (bits & 8) != 0, bits & 16 ? "length" : "stop"};
-            const std::string name =
-                (blocks ? "block reply " : "reply ") + std::to_string(ri) + ", setting " + std::to_string(bits);
+            const Setting s{
+                blocks,          form == Form::kCompact,       (bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0,
+                (bits & 8) != 0, bits & 16 ? "length" : "stop"};
+            const std::string name = (blocks                   ? "block reply "
+                                      : form == Form::kCompact ? "compact reply "
+                                                               : "reply ") +
+                                     std::to_string(ri) + ", setting " + std::to_string(bits);
             const Reply whole = run(s, {all}, name + ", whole");
             auto check = [&](const std::vector<std::string_view>& pieces, const std::string& how) {
                 ++feeds;
