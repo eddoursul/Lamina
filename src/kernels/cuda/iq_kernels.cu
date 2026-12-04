@@ -249,7 +249,7 @@ __device__ __forceinline__ void rows_sub(const uint8_t* const (&w)[R], const blo
             const int k = k0 + t;
             if (NS % G != 0 && k >= NS) continue;
             // k0 a multiple of the block's calls: the thread's lane alone picks the slice, its block a constant away
-            // (not for IQ3_S: see native_gus80_kernel)
+            // (not for IQ3_S: see native_gus_sub_kernel)
             constexpr bool aligned = G % F::ipb == 0 && 32 % F::ipb == 0 && TY != GgmlType::IQ3_S;
             const int kbx = aligned ? k0 / F::ipb + t / F::ipb : k / F::ipb;
             const int iqs = F::step * ((aligned ? t : k) % F::ipb);
@@ -282,30 +282,31 @@ __device__ __forceinline__ void rows_sub(const uint8_t* const (&w)[R], const blo
         }
 }
 
-// The gate and up rows of h's column `col` for the NE entries from `tok` on, SwiGLU into sh[c][col]
-template <int TG, int NE>
-__device__ __forceinline__ void gus80_pass(const uint8_t* wg, const uint8_t* wu, const block_q8_1* __restrict__ xq,
-                                           const int32_t* __restrict__ tok, int t, const void* lut, float (*sh)[32],
-                                           int col, float lim) {
+// The gate and up rows of h's column `col` for the NE entries from `tok` on, SwiGLU into sh[c][col]; a row's NS
+// calls a q8_1 block each (n_embd / 32 of them)
+template <int TG, int NS, int NE>
+__device__ __forceinline__ void gus_sub_pass(const uint8_t* wg, const uint8_t* wu, const block_q8_1* __restrict__ xq,
+                                             const int32_t* __restrict__ tok, int t, const void* lut, float (*sh)[32],
+                                             int col, float lim) {
     const uint8_t* const w[2] = {wg, wu};
     const block_q8_1* x[NE];
 #pragma unroll
-    for (int c = 0; c < NE; ++c) x[c] = xq + (size_t) tok[c] * 80;
+    for (int c = 0; c < NE; ++c) x[c] = xq + (size_t) tok[c] * NS;
     float v[2][NE];
-    rows_sub<TG, 16, 80, 2, NE>(w, x, t, lut, v);
+    rows_sub<TG, 16, NS, 2, NE>(w, x, t, lut, v);
     if (t == 0)
 #pragma unroll
         for (int c = 0; c < NE; ++c) sh[c][col] = swiglu_l(v[0][c], v[1][c], lim);
 }
 
-// native_gus_kernel for gate/up rows of 80 calls (n_embd 2560): a half-warp takes a column of h (its gate and up rows),
-// two entries a pass at two blocks an SM (64 registers; four entries took 128, one block an SM, 2-17% slower at 1-2
-// tokens), the codebook copied to shared memory (its scattered lookups 5-15% faster there).
-template <int TG>
+// native_gus_kernel for gate/up rows of NS calls (n_embd 2560: 80, 2048: 64): a half-warp takes a column of h (its gate
+// and up rows), two entries a pass at two blocks an SM (64 registers at 80 calls; four entries took 128, one block an
+// SM, 2-17% slower at 1-2 tokens), the codebook copied to shared memory (its scattered lookups 5-15% faster there).
+template <int TG, int NS>
 __global__ void __launch_bounds__(GUS_WARPS * 32, 2)
-native_gus80_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
-                    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
-                    const block_q8_1* __restrict__ xq, NativeExpertLayout L, block_q8_1* __restrict__ hq) {
+native_gus_sub_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                      const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
+                      const block_q8_1* __restrict__ xq, NativeExpertLayout L, block_q8_1* __restrict__ hq) {
     using S = Split<TG>;
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
@@ -329,8 +330,9 @@ native_gus80_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_
     for (int b0 = e0; b0 < e1; b0 += GUS_BATCH) {
         const int b1 = min(e1, b0 + GUS_BATCH);
         for (int e = b0; e < b1; e += 2) {
-            if (b1 - e == 1) gus80_pass<TG, 1>(wg, wu, xq, ent_tok + e, t, lut, sh + (e - b0), col, L.swiglu_limit);
-            else gus80_pass<TG, 2>(wg, wu, xq, ent_tok + e, t, lut, sh + (e - b0), col, L.swiglu_limit);
+            if (b1 - e == 1)
+                gus_sub_pass<TG, NS, 1>(wg, wu, xq, ent_tok + e, t, lut, sh + (e - b0), col, L.swiglu_limit);
+            else gus_sub_pass<TG, NS, 2>(wg, wu, xq, ent_tok + e, t, lut, sh + (e - b0), col, L.swiglu_limit);
         }
         __syncthreads();
         for (int e = b0 + warp; e < b1; e += GUS_WARPS)   // as native_gus_kernel
@@ -355,8 +357,8 @@ __device__ __forceinline__ void down_pass(const uint8_t* wr, const block_q8_1* _
         for (int c = 0; c < NE; ++c) out[(size_t) ent_dst[e + c] * n_embd + r] = v[0][c];
 }
 
-// native_down_kernel for down rows of NS calls (n_ff 640): G lanes a row, DOWN_WARPS * 32 / G rows a block, up to four
-// entries a pass (two or one: 1-11% slower)
+// native_down_kernel for down rows of NS calls (n_ff 640, 512): G lanes a row, DOWN_WARPS * 32 / G rows a block, up to
+// four entries a pass (two or one: 1-11% slower)
 template <int TD, int G, int NS>
 __global__ void __launch_bounds__(DOWN_WARPS * 32)
 native_down_sub_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
@@ -367,7 +369,7 @@ native_down_sub_kernel(const unsigned long long* __restrict__ grp_ptr, const int
     if (g >= *n_groups) return;
     __shared__ __align__(16) uint32_t s_grid[S::grid_bytes > 0 ? S::grid_bytes / 4 : 1];
     const void* lut = nullptr;
-    if constexpr (S::grid_bytes > 0) {   // the codebook in shared memory, as native_gus80_kernel
+    if constexpr (S::grid_bytes > 0) {   // the codebook in shared memory, as native_gus_sub_kernel
         for (int i = threadIdx.x; i < S::grid_bytes / 4; i += blockDim.x) s_grid[i] = ((const uint32_t*) S::grid())[i];
         lut = s_grid;
         __syncthreads();
@@ -606,20 +608,30 @@ __global__ void __launch_bounds__(kHadRows * 32) hadamard_rows_kernel(const T* x
     for (int j = 0; j < 4; ++j) had_st<T>(y + r0 + j * 32 + lane, v[j]);
 }
 
-// The decoded-once kernels' formats: gate/up rows of 80 calls at n_embd 2560; down rows (n_ff 640) of IQ4_NL (40 calls,
-// 8 lanes a row; 4 or 16: 3-6% slower) and Q2_0 (20 calls, 4 lanes; 8 or 16: up to 14% slower at 8 tokens)
+// The decoded-once kernels' widths: Flash-Next's (n_embd 2560, n_ff 640) for every layout, Qwen4-35B-A3B's (2048, 512)
+// where the layout asks for them (NativeExpertLayout::shape_rows)
+constexpr lamina::core::ModelGeometry kSubWide = lamina::core::kCompiledShapes[lamina::core::kShapeFlashNext];
+constexpr lamina::core::ModelGeometry kSubNarrow = lamina::core::kCompiledShapes[lamina::core::kShapeQwen4A3B];
+static_assert(kSubWide.n_embd == 80 * 32 && kSubWide.n_ff == 640 && kSubNarrow.n_embd == 64 * 32 &&
+                  kSubNarrow.n_ff == 512,
+              "the decoded-once kernels' instances");
+// The decoded-once kernels' formats: gate/up rows of 80 calls at n_embd 2560 (64 at 2048); down rows (n_ff 640) of
+// IQ4_NL (40 calls, 8 lanes a row; 4 or 16: 3-6% slower) and Q2_0 (20 calls, 4 lanes; 8 or 16: up to 14% slower at 8
+// tokens), at n_ff 512 32 and 16 calls on as many lanes
 // clang-format off
-#define LAMINA_GU80_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(42)
+#define LAMINA_GU_SUB_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(42)
 // clang-format on
-bool gu80(const NativeExpertLayout& L) {
-    if (L.act != 0 || L.scale_off != 0) return false;
+/// a layout's gate/up rows' calls for native_gus_sub_kernel (80 or 64), or 0: the generic kernel
+int gu_sub_ns(const NativeExpertLayout& L) {
+    if (L.act != 0 || L.scale_off != 0) return 0;
     switch (L.gu_type) {
         // clang-format off
-#define LAMINA_GU80(T) case T:
-        LAMINA_GU80_FMTS(LAMINA_GU80)
-#undef LAMINA_GU80
-            return L.n_embd == lamina::core::kCompiledGeometry.n_embd;
-        default: return false;
+#define LAMINA_GU_SUB(T) case T:
+        LAMINA_GU_SUB_FMTS(LAMINA_GU_SUB)
+#undef LAMINA_GU_SUB
+            return L.n_embd == kSubWide.n_embd || (L.shape_rows && L.n_embd == kSubNarrow.n_embd) ? (int) (L.n_embd / 32)
+                                                                                                   : 0;
+        default: return 0;
     }
     // clang-format on
 }
@@ -629,10 +641,11 @@ bool il_fits(const NativeExpertLayout& L) {
 }
 constexpr int DOWN_G_IQ4_NL = 8, DOWN_G_Q2_0 = 4;
 int down_sub_g(const NativeExpertLayout& L) {
-    const int G = L.n_ff != lamina::core::kCompiledGeometry.n_ff || L.scale_off != 0 ? 0
-                  : L.d_type == GgmlType::IQ4_NL                                     ? DOWN_G_IQ4_NL
-                  : L.d_type == GgmlType::Q2_0                                       ? DOWN_G_Q2_0
-                                                                                     : 0;
+    const bool ff = L.n_ff == kSubWide.n_ff || (L.shape_rows && L.n_ff == kSubNarrow.n_ff);
+    const int G = !ff || L.scale_off != 0        ? 0
+                  : L.d_type == GgmlType::IQ4_NL ? DOWN_G_IQ4_NL
+                  : L.d_type == GgmlType::Q2_0   ? DOWN_G_Q2_0
+                                                 : 0;
     return G > 0 && L.n_embd % (DOWN_WARPS * 32 / G) == 0 ? G : 0;
 }
 
@@ -1514,10 +1527,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         return;
     }
     if (L.had_block > 0) {   // Hadamard-folded: the trellis formats, at the geometry their kernels take
-        if (L.had_block != cpu::kHadamardBlock || L.n_embd != lamina::core::kCompiledGeometry.n_embd ||
-            L.n_ff != lamina::core::kCompiledGeometry.n_ff) {
-            std::fprintf(stderr, "native_expert_grouped: a rotation of %d over %lld x %lld\n", L.had_block,
-                         (long long) L.n_embd, (long long) L.n_ff);
+        if (L.had_block != cpu::kHadamardBlock || L.n_embd != kSubWide.n_embd || L.n_ff != kSubWide.n_ff) {
+            std::fprintf(
+                stderr,
+                "native_expert_grouped: a rotation of %d over %lld x %lld (the folded kernels take Flash-Next's "
+                "%d over %lld x %lld alone)\n",
+                L.had_block, (long long) L.n_embd, (long long) L.n_ff, cpu::kHadamardBlock, (long long) kSubWide.n_embd,
+                (long long) kSubWide.n_ff);
             std::exit(1);
         }
         auto* hf = (float*) ((uint8_t*) scratch + native_expert_scratch_bytes(cap_entries, L.n_ff));
@@ -1553,12 +1569,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 break;
             default: std::fprintf(stderr, "native_expert_grouped: Q8_K gate/up type %d\n", L.gu_type); std::exit(1);
         }
-    } else if (gu80(L)) {
+    } else if (const int ns = gu_sub_ns(L); ns > 0) {
         switch (L.gu_type) {
             // clang-format off
-#define LAMINA_GU80(T) case T: native_gus80_kernel<T><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            LAMINA_GU80_FMTS(LAMINA_GU80)
-#undef LAMINA_GU80
+#define LAMINA_GU_SUB(T) case T: if (ns == 80) native_gus_sub_kernel<T, 80><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); \
+                                 else native_gus_sub_kernel<T, 64><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            LAMINA_GU_SUB_FMTS(LAMINA_GU_SUB)
+#undef LAMINA_GU_SUB
         }
         // clang-format on
     } else switch (L.gu_type) {
@@ -1585,11 +1602,18 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             <<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, scratch, L, out);
     } else if (const int G = down_sub_g(L); G > 0) {
         const dim3 gs((unsigned) (L.n_embd / (DOWN_WARPS * 32 / G)), (unsigned) cap_groups);
-        if (L.d_type == GgmlType::IQ4_NL)
+        const bool wide = L.n_ff == kSubWide.n_ff;
+        if (L.d_type == GgmlType::IQ4_NL && wide)
             native_down_sub_kernel<20, DOWN_G_IQ4_NL, 40>
                 <<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-        else
+        else if (L.d_type == GgmlType::IQ4_NL)
+            native_down_sub_kernel<20, DOWN_G_IQ4_NL, 32>
+                <<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else if (wide)
             native_down_sub_kernel<42, DOWN_G_Q2_0, 20>
+                <<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else
+            native_down_sub_kernel<42, DOWN_G_Q2_0, 16>
                 <<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     } else {
         switch (L.d_type) {
