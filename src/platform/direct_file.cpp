@@ -32,8 +32,9 @@
 #include <sys/ioctl.h>
 #include <sys/vfs.h>
 #endif
-#if defined(__linux__) && __has_include(<linux/io_uring.h>)
+#if defined(__linux__) && __has_include(<linux/io_uring.h>) && __has_include(<linux/time_types.h>)
 #include <linux/io_uring.h>
+#include <linux/time_types.h>   // __kernel_timespec: newer kernels' io_uring.h includes it, 5.15's (Ubuntu 22.04) not
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #if defined(IORING_FEAT_EXT_ARG) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
