@@ -1467,9 +1467,7 @@ bool Prefill::ChunkRun::draft_pass() {
         rms_rows(b.emb, dk.norm_emb, P, N, N, EPS, m.cs);
         to_f16(b.emb, b.mixed_h, P * N, m.cs);
         m.gemm.f16(b.mixed_h, We, b.bo, P, N, N);
-        if (core::mtp_hnorm_streams())   // each stream over its own gamma's values
-            for (int64_t c = 0; c < HC; ++c) rms_rows(R + c * N, dk.norm_hidden + c * N, P, N, D, EPS, m.cs);
-        else rms_rows(R, dk.norm_hidden, P, D, D, EPS, m.cs);
+        rms_rows(R, dk.norm_hidden, P, D, D, EPS, m.cs);
         to_f16(R, b.xn16, P * D, m.cs);
         m.gemm.f16(b.xn16, Wh, b.gated, P * HC, N, N);
         lamina::kernels::add_streams_broadcast(b.gated, b.bo, b.gated, N, (int) HC, (int) P, m.cs);

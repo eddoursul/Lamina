@@ -13,7 +13,7 @@
 // Qwen4-35B-A3B's MTP block comes in its model file (llama.cpp's nextn tensors: eh_proj = [fc_embedding | fc_hidden],
 // enorm, hnorm, hc_head_* the final mixer, the rest a trunk layer's tensors), read into the same forms (load_nextn).
 // Its hidden norm is over all hc x n_embd values as above (SGLang's qwen4_exp_mtp, vLLM's), where llama.cpp's graph
-// takes it per stream (LAMINA_MTP_HNORM=streams: mtp_hnorm_streams).
+// takes it per stream.
 //
 // Runtime choices, each a trade of exactness for simplicity that only affects DRAFT quality, never the output
 // (the verify window decides every emitted token):
@@ -55,11 +55,6 @@ struct MtpPromptKv {
     QsaState* kv = nullptr;                                    ///< the layer's K/V cells
     int64_t first_cell = 0;                                    ///< cells before it the window never reaches again
 };
-
-/// LAMINA_MTP_HNORM=streams: the draft layer's hidden input normed over each hyper-connection stream (llama.cpp's
-/// graph) instead of over all hc x n_embd values (SGLang's and vLLM's: the default), the drafts' acceptance measured
-/// both ways; the draft layer and the prompt's K/V pass read it
-bool mtp_hnorm_streams();
 
 class MtpDrafter {
 public:
