@@ -176,20 +176,34 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
                                     "streams");
     cudaStream_t cs = (cudaStream_t) stream;
     bf16_gemv_fp32_mmvf_multi(x, gate_inp_bf16, g, n_embd, 1, n_tok, gate_stream);
+    // a BF16 projection reads the FP32 rows (MMVF; gate and up in one launch), a quantized one their q8_1 copy:
     // native_mmvq_il's kernels where they are the faster (1 token, or 2+ with the interleaved copy)
+    const bool bf_gate = nw.gate_type == GgmlType::BF16, bf_up = nw.up_type == GgmlType::BF16;
     const bool il = n_tok == 1 || nw.q8_1_il;
-    if (n_tok >= 2 && nw.q8_1_il) native_quantize_q8_1_il(x, nw.q8_1, nw.q8_1_il, (int) n_embd, n_tok, stream);
-    else native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
+    if (!bf_gate || !bf_up) {
+        if (n_tok >= 2 && nw.q8_1_il) native_quantize_q8_1_il(x, nw.q8_1, nw.q8_1_il, (int) n_embd, n_tok, stream);
+        else native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
+    }
     auto proj = [&](int type, const void* w, float* y) {
-        if (il) native_mmvq_il(type, w, nw.q8_1, nw.q8_1_il, y, (int) n_embd, (int) n_ff, n_tok, stream);
+        if (type == GgmlType::BF16) bf16_gemv_fp32_mmvf_multi(x, (const uint16_t*) w, y, n_embd, n_ff, n_tok, stream);
+        else if (il) native_mmvq_il(type, w, nw.q8_1, nw.q8_1_il, y, (int) n_embd, (int) n_ff, n_tok, stream);
         else native_mmvq(type, w, nw.q8_1, y, (int) n_embd, (int) n_ff, n_tok, stream);
     };
-    proj(nw.gate_type, nw.gate_data, gate);
-    proj(nw.up_type, nw.up_data, up);
+    if (bf_gate && bf_up) {
+        bf16_gemv_fp32_mmvf_multi(x, (const uint16_t*) nw.gate_data, gate, n_embd, n_ff, n_tok, stream,
+                                  (const uint16_t*) nw.up_data, up, n_ff);
+    } else {
+        proj(nw.gate_type, nw.gate_data, gate);
+        proj(nw.up_type, nw.up_data, up);
+    }
     const int n = (int) (n_ff * n_tok);
     native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
-    native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
-    native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    if (nw.down_type == GgmlType::BF16) {
+        bf16_gemv_fp32_mmvf_multi(gate, (const uint16_t*) nw.down_data, out, n_ff, n_embd, n_tok, stream);
+    } else {
+        native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
+        native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
 }

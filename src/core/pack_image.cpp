@@ -226,8 +226,8 @@ int form_of(const std::string& name) {
     return -1;
 }
 
-/// The types NativeHead and NativeDense read (native_mmvq_supported): the dense projections' and the PLE key's the
-/// engine serves from the GGUF (the prefill dequantizes each of them, dequant_f16)
+/// The types NativeHead and NativeDense read (native_mmvq_supported; NativeDense a BF16 projection too): the dense
+/// projections' and the PLE key's the engine serves from the GGUF (the prefill dequantizes each of them, dequant_f16)
 bool mmvq_type(uint32_t type) { return lamina::kernels::native_mmvq_supported((int) type); }
 
 /// native_problem: why the engine cannot serve the quantized tensor `name` of a model of `n_layers` trunk layers from
@@ -237,8 +237,11 @@ std::string native_problem(const std::string& name, uint32_t type, int64_t n_lay
     if (name == "token_embd.weight") {
         if (lamina::kernels::iq_supported((int) type)) return {};
         served = true;
-    } else if (name == "output.weight" || native_dense_name(name, true, n_layers)) {
+    } else if (name == "output.weight") {
         if (mmvq_type(type)) return {};
+        served = true;
+    } else if (native_dense_name(name, true, n_layers)) {
+        if (native_dense_served(name, type, true, n_layers)) return {};
         served = true;
     }
     return served ? name + " is " + type_str(type) + ", a type the engine has no kernels for"
@@ -557,9 +560,11 @@ bool PackImage::build(const std::string& gguf_first_shard, PackImage& out, std::
                     return false;
                 }
                 const int form = form_of(t.name);
+                // a BF16 projection too: NativeDense serves it from the GGUF
                 const bool native =
-                    !is_float(t.type) && (form < 0 || (ends_with(t.name, ".ple_key.weight") &&
-                                                       starts_with(t.name, "blk.") && mmvq_type(t.type)));
+                    (!is_float(t.type) && (form < 0 || (ends_with(t.name, ".ple_key.weight") &&
+                                                        starts_with(t.name, "blk.") && mmvq_type(t.type)))) ||
+                    (form < 0 && native_dense_served(t.name, t.type, false, trunk));
                 if (native) {
                     std::string why = native_problem(t.name, t.type, trunk);
                     if (!why.empty()) problems.push_back(std::move(why));

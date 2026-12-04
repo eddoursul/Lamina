@@ -57,10 +57,10 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
 /// cores (FP16 products, FP32 sums and state; gdn_step_norm_multi's values within FP16's rounding).
 void gdn_scan(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T, void* stream,
               int shape = lamina::core::kShapeFlashNext);
-/// y16[t] = rmsnorm(o) * gamma * sigmoid(z) per head in FP16 (the out projection's input), o from y; `y32`: its FP32
-/// value too, in place over o (the parity test's).
+/// y16[t] = rmsnorm(o) * gamma * sigmoid(z) per head in FP16, BF16 with `bf16` (the out projection's input), o from
+/// y; `y32`: its FP32 value too, in place over o (the parity test's, in FP16).
 void gdn_out_norm(float* y, const float* z, const float* gamma, float eps, uint16_t* y16, int64_t T, void* stream,
-                  bool y32 = false, int shape = lamina::core::kShapeFlashNext);
+                  bool y32 = false, int shape = lamina::core::kShapeFlashNext, bool bf16 = false);
 
 // ---- MoE
 /// softmax over the n_expert, top k (ties to the lower id), weights renormalised over the k (the native router):
@@ -69,9 +69,10 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, void* s
 /// h16[n, r] = fp16(silu(gu[n, 2r]) * gu[n, 2r + 1])   (the interleaved expert gate/up, width n_ff 640 [512])
 void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream,
                         int shape = lamina::core::kShapeFlashNext);
-/// h16[n, r] = fp16(silu(g[n, r]) * u[n, r])   (the shared expert, gate and up separate, width 640 [512])
+/// h16[n, r] = fp16(silu(g[n, r]) * u[n, r]), bf16 with `bf16`   (the shared expert, gate and up separate, width
+/// 640 [512])
 void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream,
-                 int shape = lamina::core::kShapeFlashNext);
+                 int shape = lamina::core::kShapeFlashNext, bool bf16 = false);
 /// Gather rows: dst16[i, :] = x16[src[i], :] (n rows of `width` BF16).
 void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int64_t n, int64_t width, void* stream);
 /// The same from FP16 rows into FP32 ones (MMQ's quantizer reads floats).
@@ -98,9 +99,10 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
           const lamina::kernels::RopeScaling& scaling, void* stream);
 /// q_full [T, 24 [16], 512] (q | gate per head) -> q [T, 24 [16], 256]
 void split_q(const float* q_full, float* q, int64_t T, void* stream, int shape = lamina::core::kShapeFlashNext);
-/// attn[t, h, d] *= sigmoid(q_full[t, h, 256 + d]) -> out16 (fp16 bits: the o-projection is quantized)
+/// attn[t, h, d] *= sigmoid(q_full[t, h, 256 + d]) -> out16 (fp16 bits for a quantized o-projection, bf16 with
+/// `bf16` for a BF16 one)
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream,
-               int shape = lamina::core::kShapeFlashNext);
+               int shape = lamina::core::kShapeFlashNext, bool bf16 = false);
 
 /// K and V of T consecutive cells (positions pos0..pos0+T-1; K normed and rotated) into the paged pools: FP16
 /// (`k_pool`/`v_pool`) or INT8 codes + FP16 scale per 64 (`k_q`...), the decode append's arithmetic.

@@ -89,6 +89,9 @@ bool native_of(const WeightRef* w, const std::string& name, std::string& err) {
     return true;
 }
 
+// whether a served projection reads its input as q8_1 rows (quant; MMVQ); a BF16 one reads the FP32 rows (MMVF)
+bool reads_q8(const WeightRef* w) { return w->native_type != GgmlType::BF16; }
+
 }   // namespace
 
 // --window-profile: GPU timestamps between the stages of every layer of the windows of one token group, a table for
@@ -560,7 +563,7 @@ private:
                  const float* est_norm, const float* est_gates);
     void quant(const float* x, int64_t n_in, int n);
     void mm(int type, const void* w, float* y, int64_t n_in, int64_t n_out, int n, cudaStream_t ps);
-    void proj(const WeightRef* w, float* y, int64_t n_in, int64_t n_out, int n, cudaStream_t ps);
+    void proj(const WeightRef* w, const float* x, float* y, int64_t n_in, int64_t n_out, int n, cudaStream_t ps);
     bool ple_block(int grp, bool pending);
     bool gdn(int64_t l, int grp, const LayerView& v, float* xm);
     bool qsa(int64_t l, int grp, const LayerView& v, float* xm);
@@ -819,9 +822,11 @@ void Verifier::WindowRecorder::mm(int type, const void* w, float* y, int64_t n_i
     native_mmvq_il(type, w, ver.xq_, ver.xil_, y, (int) n_in, (int) n_out, n, ps);
 }
 
-void Verifier::WindowRecorder::proj(const WeightRef* w, float* y, int64_t n_in, int64_t n_out, int n,
-                                    cudaStream_t ps) {   // after quant
-    mm(w->native_type, w->native_data, y, n_in, n_out, n, ps);
+// `x`'s rows: a BF16 matrix reads them as they are, a quantized one their q8_1 copy (quant before)
+void Verifier::WindowRecorder::proj(const WeightRef* w, const float* x, float* y, int64_t n_in, int64_t n_out, int n,
+                                    cudaStream_t ps) {
+    if (!reads_q8(w)) bf16_gemv_fp32_mmvf_multi(x, (const uint16_t*) w->native_data, y, n_in, n_out, n, ps);
+    else mm(w->native_type, w->native_data, y, n_in, n_out, n, ps);
 }
 
 // layer 1's PLE block over a group's tokens, the previous layer's write first when it is pending
@@ -885,10 +890,10 @@ bool Verifier::WindowRecorder::gdn(int64_t l, int grp, const LayerView& v, float
                  (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV, n,
                  ver.side_);
     if (!mark(ver.side_, ver.bjoin_)) return false;
-    quant(xm, N, n);
+    if (reads_q8(wqkv) || reads_q8(wg)) quant(xm, N, n);
     if (!fork(ver.shs_, ver.pfork_)) return false;
-    proj(wqkv, qkv + (size_t) tb * C, N, C, n, cs);
-    proj(wg, ver.z_ + (size_t) tb * ZV, N, ZV, n, ver.shs_);
+    proj(wqkv, xm, qkv + (size_t) tb * C, N, C, n, cs);
+    proj(wg, xm, ver.z_ + (size_t) tb * ZV, N, ZV, n, ver.shs_);
     if (!mark(ver.shs_, ver.pjoin_)) return false;
     // a one-token window keeps its token: it advances the conv history and the state itself (commit)
     gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb, T == 1);
@@ -896,8 +901,8 @@ bool Verifier::WindowRecorder::gdn(int64_t l, int grp, const LayerView& v, float
     // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
     gdn_step_norm_multi(state, hb, (int) C, gate, beta, ver.z_, (const float*) wnm->data, EPS, ver.y_, (int) HK,
                         (int) HV, te, T == 1 ? ver.one_ : nullptr, cs, tb);
-    quant(ver.y_ + (size_t) tb * ZV, ZV, n);
-    proj(wout, ver.bo_ + tb * N, ZV, N, n, cs);
+    if (reads_q8(wout)) quant(ver.y_ + (size_t) tb * ZV, ZV, n);
+    proj(wout, ver.y_ + (size_t) tb * ZV, ver.bo_ + tb * N, ZV, N, n, cs);
     return true;
 }
 
@@ -942,18 +947,18 @@ bool Verifier::WindowRecorder::qsa(int64_t l, int grp, const LayerView& v, float
     qsa_block_topk(ver.scores_ + (size_t) tb * ver.max_blocks_, ver.step_ + tb * kStepCount, n, ver.max_blocks_,
                    ver.cap_, s, ver.sel_ + (size_t) tb * ver.cap_, ver.side_);
     if (!mark(ver.side_, ver.bjoin_)) return false;
-    quant(xm, N, n);
+    if (reads_q8(wk) || reads_q8(wv) || reads_q8(wq)) quant(xm, N, n);
     if (cudaEventRecord(ver.pfork_, cs) != cudaSuccess || cudaStreamWaitEvent(ver.kst_, ver.pfork_, 0) != cudaSuccess ||
         cudaStreamWaitEvent(ver.shs_, ver.pfork_, 0) != cudaSuccess ||
         cudaStreamWaitEvent(ver.shs_, ver.iproj_, 0) != cudaSuccess) {
         err = "verify: a branch could not fork";
         return false;
     }
-    proj(wk, ver.kcur_ + tb * NKV * HD, N, NKV * HD, n, ver.kst_);
+    proj(wk, xm, ver.kcur_ + tb * NKV * HD, N, NKV * HD, n, ver.kst_);
     norm_rope(ver.kcur_ + tb * NKV * HD, (int) HD, ver.kcur_ + tb * NKV * HD, wkn, (int) NKV, (int) HD, ver.kst_);
     if (!mark(ver.kst_, ver.kjoin_)) return false;
-    proj(wv, ver.vcur_ + tb * NKV * HD, N, NKV * HD, n, cs);
-    proj(wq, ver.qfull_ + tb * NH * 2 * HD, N, NH * 2 * HD, n, ver.shs_);
+    proj(wv, xm, ver.vcur_ + tb * NKV * HD, N, NKV * HD, n, cs);
+    proj(wq, xm, ver.qfull_ + tb * NH * 2 * HD, N, NH * 2 * HD, n, ver.shs_);
     // the query halves of every token's heads (rows of 2 * HD: query, then gate)
     norm_rope(ver.qfull_ + tb * NH * 2 * HD, (int) (2 * HD), ver.qcur_ + tb * NH * HD, wqn, (int) NH, (int) HD,
               ver.shs_);
@@ -966,8 +971,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, int grp, const LayerView& v, float
                           ver.step_ + tb * kStepCount, ver.cap_, s,
                           ver.attn_scratch_ + (size_t) tb * ver.attn_scratch_floats_, ver.attn32_ + tb * NH * HD, n, cs,
                           ver.qfull_ + tb * NH * 2 * HD);
-    quant(ver.attn32_ + tb * NH * HD, NH * HD, n);
-    proj(wo, ver.bo_ + tb * N, NH * HD, N, n, cs);
+    if (reads_q8(wo)) quant(ver.attn32_ + tb * NH * HD, NH * HD, n);
+    proj(wo, ver.attn32_ + tb * NH * HD, ver.bo_ + tb * N, NH * HD, N, n, cs);
     return true;
 }
 

@@ -176,6 +176,9 @@ std::string flash_file_problem(const std::vector<std::string>& shards, const Fil
                ", the metadata's widths " + std::to_string(g.n_embd) + " x " + std::to_string(g.n_ff);
     // the dense matrices NativeDense serves, which the verify window must find served
     const auto served_name = [&](const std::string& n) { return native_dense_name(n, true, g.n_layers); };
+    const auto served = [&](const TensorInfo& t) {
+        return native_dense_served(t.name, t.type, true, g.n_layers) && t.shape.size() == 2;
+    };
     try {
         const GgufModel m(shards);
         // the token embedding (NativeEmbed::load: its rows dequantized on the GPU)
@@ -190,8 +193,9 @@ std::string flash_file_problem(const std::vector<std::string>& shards, const Fil
         bool any = false;
         for (size_t s = 0; s < m.size(); ++s)
             for (const TensorInfo& t : m.shard(s).tensors()) {
-                if (!served_name(t.name) || !K::native_mmvq_supported((int) t.type)) continue;
-                if (t.shape.size() != 2 || t.shape[0] > INT_MAX || t.shape[1] > INT_MAX)
+                if (!native_dense_served(t.name, t.type, true, g.n_layers)) continue;
+                if (t.shape.size() != 2 || t.shape[0] > INT_MAX || t.shape[1] > INT_MAX ||
+                    (t.type == GgmlType::BF16 && t.shape[0] % 2 != 0))
                     return "native dense: incompatible matrix " + t.name;
                 any = true;
             }
@@ -235,10 +239,9 @@ std::string flash_file_problem(const std::vector<std::string>& shards, const Fil
                 const std::string name = blk(l, n);
                 const TensorInfo* t = m.find(name);
                 if (t == nullptr) return name + " is missing";
-                if (served_name(name) && (!K::native_mmvq_supported((int) t->type) || t->shape.size() != 2))
+                if (served_name(name) && !served(*t))
                     return "verify: " + name + " is not served natively (" + t->type_name() +
-                           ", which the native MMVQ "
-                           "does not take)";
+                           ", a type the engine has no kernels for)";
             }
         }
         for (const char* n : {"output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight"})

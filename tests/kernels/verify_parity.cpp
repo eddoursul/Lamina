@@ -7,6 +7,7 @@
 // another order, is checked against the decode kernel within a tolerance.  The kernels that are templates of a
 // compiled shape (core::kCompiledShapes) and the routers of every routing are checked again at the other shapes.
 #include "lamina/core/geometry.hpp"
+#include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
 #include "lamina/kernels/elementwise.hpp"
@@ -15,6 +16,7 @@
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/kv_q4.hpp"
 #include "lamina/kernels/kv_q8.hpp"
+#include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_moe.hpp"
 #include "lamina/kernels/native_ple_postops.hpp"
 #include "lamina/kernels/native_qsa.hpp"
@@ -1825,6 +1827,137 @@ int test_prefill_gdn(std::mt19937& rng, cudaStream_t s, int shape = lamina::core
     return bad;
 }
 
+// ---- the shared expert of a window with BF16 projections (UD-Q8_K_XL's): each token of n_tok 2-8 bitwise its
+// one-token window, all three BF16 and beside Q8_0 ones (the q8_1 rows only for the quantized ones)
+int test_shared_bf16(std::mt19937& rng, cudaStream_t s, int shape = lamina::core::kShapeFlashNext) {
+    const lamina::core::ModelGeometry& g = lamina::core::kCompiledShapes[shape];
+    const int64_t N = g.n_embd, F = g.n_ff_shexp;
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+    auto bf16_matrix = [&](int64_t n) {
+        std::vector<uint16_t> w((size_t) n);
+        for (auto& v : w) v = lamina::kernels::bf16_from_f32(0.05f * u(rng));
+        uint16_t* d = dev<uint16_t>(w.size());
+        up(d, w);
+        return (const void*) d;
+    };
+    auto q8_0_matrix = [&](int64_t n_in, int64_t n_out) {   // blocks of an f16 scale and 32 codes
+        std::vector<uint8_t> w((size_t) (n_in / 32 * n_out * 34));
+        for (size_t b = 0; b < w.size(); b += 34) {
+            const uint16_t d = lamina::kernels::f16_from_f32(0.002f * (1.0f + u(rng) * 0.5f));
+            std::memcpy(&w[b], &d, 2);
+            for (int i = 0; i < 32; ++i) w[b + 2 + i] = (uint8_t) (int8_t) (rng() % 255 - 127);
+        }
+        uint8_t* d = dev<uint8_t>(w.size());
+        up(d, w);
+        return (const void*) d;
+    };
+    lamina::kernels::shared_expert_set_native_bf16(true);
+    const int BF = 30, Q8 = 8;   // GgmlType::BF16, Q8_0
+    struct Case {
+        int gu, d;
+    };
+    int bad = 0;
+    for (const Case c : {Case{BF, BF}, Case{BF, Q8}, Case{Q8, BF}}) {
+        lamina::kernels::NativeSharedWeights nw;
+        nw.gate_type = nw.up_type = c.gu;
+        nw.down_type = c.d;
+        nw.gate_data = c.gu == BF ? bf16_matrix(N * F) : q8_0_matrix(N, F);
+        nw.up_data = c.gu == BF ? bf16_matrix(N * F) : q8_0_matrix(N, F);
+        nw.down_data = c.d == BF ? bf16_matrix(F * N) : q8_0_matrix(F, N);
+        nw.q8_1 = dev<uint8_t>(lamina::kernels::native_q8_1_bytes((int) N, 8));
+        nw.q8_1_il = dev<uint8_t>(lamina::kernels::native_q8_1_il_bytes((int) N, 8));
+        const void* gi = bf16_matrix(N);
+        for (int n_tok = 2; n_tok <= 8; ++n_tok) {
+            std::vector<float> x((size_t) (n_tok * N));
+            for (auto& v : x) v = u(rng);
+            float *d_x = dev<float>(x.size()), *d_gate = dev<float>((size_t) (n_tok * F)),
+                  *d_up = dev<float>((size_t) (n_tok * F)), *d_g[2] = {dev<float>(8), dev<float>(8)},
+                  *d_out[2] = {dev<float>(x.size()), dev<float>(x.size())};
+            up(d_x, x);
+            lamina::kernels::shared_expert_multi(n_tok, d_x, nw, (const uint16_t*) gi, d_gate, d_up, d_g[0], d_out[0],
+                                                 N, F, s, s);
+            for (int t = 0; t < n_tok; ++t)
+                lamina::kernels::shared_expert_multi(1, d_x + t * N, nw, (const uint16_t*) gi, d_gate, d_up, d_g[1] + t,
+                                                     d_out[1] + t * N, N, F, s, s);
+            check(cudaStreamSynchronize(s), "shared bf16");
+            const int b = bitwise_diff(down(d_out[0], x.size()), down(d_out[1], x.size()), "shared expert rows") +
+                          bitwise_diff(down(d_g[0], (size_t) n_tok), down(d_g[1], (size_t) n_tok), "shared gate");
+            if (b) std::fprintf(stderr, "shared bf16: types %d / %d, n_tok %d: %d differ\n", c.gu, c.d, n_tok, b);
+            bad += b;
+            for (float* q : {d_x, d_gate, d_up, d_g[0], d_g[1], d_out[0], d_out[1]}) cudaFree(q);
+        }
+        for (const void* q :
+             {nw.gate_data, nw.up_data, nw.down_data, gi, (const void*) nw.q8_1, (const void*) nw.q8_1_il})
+            cudaFree((void*) q);
+    }
+    std::printf("shared_bf16 (n_embd %lld): %s\n", (long long) N,
+                bad ? "MISMATCH" : "bitwise a token's own window (BF16 / BF16, BF16 / Q8_0, Q8_0 / BF16; 2-8 rows)");
+    return bad;
+}
+
+// ---- the prompt path's inputs of a BF16 projection: gdn_out_norm's BF16 rows the FP32 value's rounding, bitwise;
+// swiglu_pair's and gate_attn's BF16 rows within BF16's rounding of their FP16 ones
+int test_prefill_bf16_out(std::mt19937& rng, cudaStream_t s, int shape = lamina::core::kShapeFlashNext) {
+    const lamina::core::ModelGeometry& g = lamina::core::kCompiledShapes[shape];
+    const int64_t T = 37, HV = g.ssm_v_heads, ZV = HV * 128, F = g.n_ff_shexp, NH = g.n_head, HD = 256;
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    auto rnd = [&](size_t n, float scale) {
+        std::vector<float> v(n);
+        for (auto& x : v) x = scale * nd(rng);
+        float* d = dev<float>(n);
+        up(d, v);
+        return d;
+    };
+    int bad = 0;
+    // gdn_out_norm
+    {
+        float *d_y = rnd((size_t) (T * ZV), 1.0f), *d_z = rnd((size_t) (T * ZV), 1.0f), *d_gamma = rnd(128, 0.5f);
+        uint16_t *d_h = dev<uint16_t>((size_t) (T * ZV)), *d_b = dev<uint16_t>((size_t) (T * ZV));
+        lamina::prefill::gdn_out_norm(d_y, d_z, d_gamma, 1e-6f, d_b, T, s, false, shape, true);
+        lamina::prefill::gdn_out_norm(d_y, d_z, d_gamma, 1e-6f, d_h, T, s, true, shape);   // FP32 in place
+        check(cudaStreamSynchronize(s), "gdn_out_norm bf16");
+        const std::vector<float> y = down(d_y, (size_t) (T * ZV));
+        const std::vector<uint16_t> b = down(d_b, y.size());
+        int n = 0;
+        for (size_t i = 0; i < y.size(); ++i) n += b[i] != lamina::kernels::bf16_from_f32(y[i]);
+        if (n) std::fprintf(stderr, "  gdn_out_norm: %d BF16 values not the FP32 value's rounding\n", n);
+        bad += n;
+        for (void* q : {(void*) d_y, (void*) d_z, (void*) d_gamma, (void*) d_h, (void*) d_b}) cudaFree(q);
+    }
+    // swiglu_pair, gate_attn: |bf16 - fp16| within BF16's and FP16's half steps
+    auto near = [&](const uint16_t* d_bf, const uint16_t* d_h, size_t n, const char* what) {
+        const std::vector<uint16_t> b = down(d_bf, n), h = down(d_h, n);
+        int k = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const float vb = lamina::kernels::f32_from_bf16(b[i]), vh = lamina::kernels::f32_from_f16(h[i]);
+            if (!(std::fabs(vb - vh) <= std::fabs(vh) * (1.0f / 256 + 1.0f / 2048) + 1e-6f)) ++k;
+        }
+        if (k) std::fprintf(stderr, "  %s: %d BF16 values off their FP16 ones\n", what, k);
+        return k;
+    };
+    {
+        float *d_g = rnd((size_t) (T * F), 2.0f), *d_u = rnd((size_t) (T * F), 2.0f);
+        uint16_t *d_h = dev<uint16_t>((size_t) (T * F)), *d_b = dev<uint16_t>((size_t) (T * F));
+        lamina::prefill::swiglu_pair(d_g, d_u, d_h, T, s, shape);
+        lamina::prefill::swiglu_pair(d_g, d_u, d_b, T, s, shape, true);
+        check(cudaStreamSynchronize(s), "swiglu_pair bf16");
+        bad += near(d_b, d_h, (size_t) (T * F), "swiglu_pair");
+        for (void* q : {(void*) d_g, (void*) d_u, (void*) d_h, (void*) d_b}) cudaFree(q);
+    }
+    {
+        float *d_a = rnd((size_t) (T * NH * HD), 2.0f), *d_q = rnd((size_t) (T * NH * 2 * HD), 2.0f);
+        uint16_t *d_h = dev<uint16_t>((size_t) (T * NH * HD)), *d_b = dev<uint16_t>((size_t) (T * NH * HD));
+        lamina::prefill::gate_attn(d_a, d_q, d_h, T, s, shape);
+        lamina::prefill::gate_attn(d_a, d_q, d_b, T, s, shape, true);
+        check(cudaStreamSynchronize(s), "gate_attn bf16");
+        bad += near(d_b, d_h, (size_t) (T * NH * HD), "gate_attn");
+        for (void* q : {(void*) d_a, (void*) d_q, (void*) d_h, (void*) d_b}) cudaFree(q);
+    }
+    std::printf("prefill_bf16_out (%lld value heads): %s\n", (long long) HV,
+                bad ? "MISMATCH" : "gdn_out_norm bitwise its FP32 rounded, swiglu_pair and gate_attn within rounding");
+    return bad;
+}
+
 // argmax_rows against sample_tokens' greedy pick and row_top_prob_split against row_top_prob, bitwise: rows of both
 // vocabularies with ties at the maximum (the lowest index wins), NaN, -inf, a row with no value above -inf, and
 // launches repeated on one scratch (each must leave its counters at zero)
@@ -1951,6 +2084,12 @@ int main(int argc, char** argv) {
         bad += test_decode_attn(rng2, s, shape);
         bad += test_kv_roundtrip(rng2, s, shape);
         bad += test_prefill_gdn(rng2, s, shape);
+    }
+    // the BF16 projections (a stream of its own: the tests above keep their inputs)
+    std::mt19937 rng3(20261205);
+    for (int shape = 0; shape < lamina::core::kShapeCount; ++shape) {
+        bad += test_shared_bf16(rng3, s, shape);
+        bad += test_prefill_bf16_out(rng3, s, shape);
     }
     cudaStreamDestroy(s);
     std::printf("verify_parity: %s\n", bad ? "FAIL" : "PASS");

@@ -561,6 +561,8 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     gm.bf16(X, data, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy);
     return true;
 }
+// whether a served projection reads its input in BF16 (a BF16 matrix), else in FP16 (native_proj)
+bool bf16_in(const core::WeightRef* w) { return w->native_type == GgmlType::BF16; }
 
 // A chunk's PLE rows (one batched SSD request) on a thread: the first chunk's while its layer 0 runs, each next
 // chunk's while the one before runs; waited for before the PLE block at layer 1
@@ -1072,8 +1074,8 @@ bool Prefill::ChunkRun::gdn_mixer(int64_t l, const core::LayerView& v, int64_t t
     mark(kPsGdn);
     float* state = ss.gdn_state + (size_t) gdn_index * gdn_floats;
     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-    if (!native_proj(wqkv, mixed_h, b.qkv, P, v.name("attn_qkv.weight"))) return false;
-    if (!native_proj(wg, mixed_h, b.z, P, v.name("attn_gate.weight"))) return false;
+    if (!native_proj(wqkv, bf16_in(wqkv) ? b.mixed_bf : mixed_h, b.qkv, P, v.name("attn_qkv.weight"))) return false;
+    if (!native_proj(wg, bf16_in(wg) ? b.mixed_bf : mixed_h, b.z, P, v.name("attn_gate.weight"))) return false;
     if (!bf16_proj(m.gemm, wa, b.mixed_bf, b.ab, P, v.name("ssm_alpha.weight"), err, 2 * HV)) return false;
     if (!bf16_proj(m.gemm, wb, b.mixed_bf, b.ab + HV, P, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
     gdn_gates(b.ab, (const float*) wdt->data, (const float*) wsa->data, b.gate, b.beta, P, m.cs, shape);
@@ -1085,7 +1087,7 @@ bool Prefill::ChunkRun::gdn_mixer(int64_t l, const core::LayerView& v, int64_t t
         gdn_scan(state, b.hbuf + a * C, b.gate + a * HV, b.beta + a * HV, b.y + a * ZV, z - a, m.cs, shape);
     });
     mark(kPsGdnNorm);
-    gdn_out_norm(b.y, b.z, (const float*) wnm->data, EPS, b.y_h, P, m.cs, false, shape);
+    gdn_out_norm(b.y, b.z, (const float*) wnm->data, EPS, b.y_h, P, m.cs, false, shape, bf16_in(wo));
     mark(kPsGdnOut);
     return native_proj(wo, b.y_h, b.bo, P, v.name("ssm_out.weight"));
 }
@@ -1103,9 +1105,9 @@ bool Prefill::ChunkRun::qsa_mixer(int64_t l, const core::LayerView& v, int64_t t
     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
     const int32_t* steps = b.steps + t0 * SC;
     mark(kPsQsaProj);
-    if (!native_proj(wk, mixed_h, b.Kc, P, v.name("attn_k.weight"))) return false;
-    if (!native_proj(wv, mixed_h, b.Vc, P, v.name("attn_v.weight"))) return false;
-    if (!native_proj(wq, mixed_h, b.Qf, P, v.name("attn_q.weight"))) return false;
+    if (!native_proj(wk, bf16_in(wk) ? b.mixed_bf : mixed_h, b.Kc, P, v.name("attn_k.weight"))) return false;
+    if (!native_proj(wv, bf16_in(wv) ? b.mixed_bf : mixed_h, b.Vc, P, v.name("attn_v.weight"))) return false;
+    if (!native_proj(wq, bf16_in(wq) ? b.mixed_bf : mixed_h, b.Qf, P, v.name("attn_q.weight"))) return false;
     if (!bf16_proj(m.gemm, wik, b.mixed_bf, b.idx_raw, P, v.name("indexer.k_proj.weight"), err)) return false;
     if (!bf16_proj(m.gemm, wiq, b.mixed_bf, b.q_idx, P, v.name("indexer.q_proj.weight"), err)) return false;
     rms_rows(b.Kc, (const float*) wkn->data, P * NKV, HD, HD, EPS, m.cs);
@@ -1144,7 +1146,7 @@ bool Prefill::ChunkRun::qsa_mixer(int64_t l, const core::LayerView& v, int64_t t
     mark(kPsQsaAttn);
     lamina::kernels::qsa_prefill_attn(b.q, pools, b.sel_ids, steps, m.cap, s, b.attn, P, m.cs);
     mark(kPsQsaOut);
-    gate_attn(b.attn, b.Qf, b.attn_h, P, m.cs, shape);
+    gate_attn(b.attn, b.Qf, b.attn_h, P, m.cs, shape, bf16_in(wo));
     return native_proj(wo, b.attn_h, b.bo, P, v.name("attn_output.weight"));
 }
 
@@ -1155,9 +1157,10 @@ bool Prefill::ChunkRun::router(const core::LayerView& v, int64_t t0) {
     mark(kPsRouter);
     if (!bf16_proj(m.gemm, wr, b.mixed_bf, b.logits, P, v.name("ffn_gate_inp.weight"), err)) return false;
     route(b.logits, b.ids + t0 * K, b.w + t0 * K, P, m.cs, (int) NE, (int) K);
-    if (!native_proj(wsg, mixed_h, b.sgate, P, v.name("ffn_gate_shexp.weight"))) return false;
-    if (!native_proj(wsu, mixed_h, b.sup, P, v.name("ffn_up_shexp.weight"))) return false;
-    swiglu_pair(b.sgate, b.sup, b.sh_h, P, m.cs, shape);
+    if (!native_proj(wsg, bf16_in(wsg) ? b.mixed_bf : mixed_h, b.sgate, P, v.name("ffn_gate_shexp.weight")))
+        return false;
+    if (!native_proj(wsu, bf16_in(wsu) ? b.mixed_bf : mixed_h, b.sup, P, v.name("ffn_up_shexp.weight"))) return false;
+    swiglu_pair(b.sgate, b.sup, b.sh_h, P, m.cs, shape, bf16_in(wsd));
     if (!native_proj(wsd, b.sh_h, b.bo_moe + t0 * N, P, v.name("ffn_down_shexp.weight"))) return false;
     m.gemm.bf16(b.mixed_bf, (const uint16_t*) wgi->data, b.sg, P, 1, N);
     moe_shared_gate(b.bo_moe + t0 * N, b.sg, P, m.cs, shape);
@@ -1497,8 +1500,13 @@ const uint16_t* Prefill::ChunkRun::w16(int type, const void* blocks, int64_t row
     return p;
 }
 
+// X: the input in FP16, in BF16 for a BF16 matrix (bf16_in), whose product is BF16's as llama.cpp's
 bool Prefill::ChunkRun::native_proj(const core::WeightRef* w, const uint16_t* X, float* Y, int64_t P,
                                     const std::string& name) {
+    if (w->native_data && bf16_in(w)) {
+        m.gemm.bf16(X, (const uint16_t*) w->native_data, Y, P, w->ne1, w->ne0);
+        return true;
+    }
     // a matrix of 2048+ rows: its GGUF blocks on the int8 tensor cores (MMQ, the input rounded to q8_1), faster than
     // the FP16 product on its dequantized copy; smaller ones lose
     if (m.mmq && w->native_data && w->ne1 >= 2048 && w->ne0 <= in_max() && mmq::supported(w->native_type)) {

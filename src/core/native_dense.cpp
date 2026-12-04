@@ -49,6 +49,17 @@ bool native_dense_name(const std::string& name, bool include_ple_key, int64_t n_
     return false;
 }
 
+bool native_dense_served(const std::string& name, uint32_t type, bool include_ple_key, int64_t n_layers) {
+    if (!native_dense_name(name, include_ple_key, n_layers)) return false;
+    if (type == GgmlType::BF16) return !name.ends_with(".ple_key.weight");
+    return lamina::kernels::native_mmvq_supported((int) type);
+}
+
+uint64_t native_dense_bytes(uint32_t type, int64_t n_in, int64_t n_out) {
+    if (type == GgmlType::BF16) return (uint64_t) n_in * (uint64_t) n_out * 2;
+    return lamina::kernels::native_mmvq_weight_bytes((int) type, (int) n_in, (int) n_out);
+}
+
 bool hc_q8_type(uint32_t type) {
     return type == GgmlType::Q8_0 || type == GgmlType::BF16 || type == GgmlType::F16 || type == GgmlType::F32;
 }
@@ -134,8 +145,8 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
         const int64_t n_layers = trunk_layers(model.meta());
         for (size_t s = 0; s < model.size(); ++s)
             for (const auto& tensor : model.shard(s).tensors())
-                if (native_dense_name(tensor.name, include_ple_key, n_layers) &&
-                    lamina::kernels::native_mmvq_supported(tensor.type) && tensor.shape.size() == 2)
+                if (native_dense_served(tensor.name, tensor.type, include_ple_key, n_layers) &&
+                    tensor.shape.size() == 2)
                     out.insert(tensor.name);
         return true;
     } catch (const std::exception& error) {
@@ -191,14 +202,15 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     err = "native dense: override already attached";
                     return false;
                 }
-                if (!lamina::kernels::native_mmvq_supported(tensor.type)) continue;
+                if (!native_dense_served(tensor.name, tensor.type, include_ple_key, n_layers)) continue;
+                // (a BF16 matrix's rows are read in pairs: MMVF's)
                 if (!ref.quantized() || tensor.shape.size() != 2 || ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 ||
                     ref.ne1 > INT_MAX || tensor.shape[0] != (uint64_t) ref.ne0 ||
-                    tensor.shape[1] != (uint64_t) ref.ne1) {
+                    tensor.shape[1] != (uint64_t) ref.ne1 || (tensor.type == GgmlType::BF16 && ref.ne0 % 2 != 0)) {
                     err = "native dense: incompatible matrix " + tensor.name;
                     return false;
                 }
-                const auto bytes = lamina::kernels::native_mmvq_weight_bytes(tensor.type, (int) ref.ne0, (int) ref.ne1);
+                const auto bytes = native_dense_bytes(tensor.type, ref.ne0, ref.ne1);
                 // a zeroed tail: the prompt path's MMQ reads past the last row of a matrix whose rows are not whole
                 // 256-value steps (the shared expert's down projection, 640), and NaN times a zero input is NaN
                 constexpr uint64_t kTail = 4096;

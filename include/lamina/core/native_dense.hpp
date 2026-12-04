@@ -22,6 +22,11 @@ int64_t trunk_layers(const lamina::GgufFile& meta);
 /// (blk.N.attn_qkv / attn_gate / ssm_out / attn_q / attn_k / attn_v / attn_output / ffn_{gate,up,down}_shexp), and
 /// with `include_ple_key` its PLE block's key (blk.N.ple_key.weight)
 bool native_dense_name(const std::string& name, bool include_ple_key, int64_t n_layers);
+/// Whether NativeDense serves the tensor `name` of `type` (a native_dense_name): a type the native MMVQ reads, or BF16
+/// for a projection (llama.cpp's MMVF in a window, the BF16 product in a prompt; a BF16 PLE key is the pack's form)
+bool native_dense_served(const std::string& name, uint32_t type, bool include_ple_key, int64_t n_layers);
+/// The bytes of a served matrix of `type`, n_out rows of n_in values
+uint64_t native_dense_bytes(uint32_t type, int64_t n_in, int64_t n_out);
 /// The hyper-connection matrices HcQ8 keeps in 8 bits: hc_attn_down / hc_attn_up / hc_ffn_down / hc_ffn_up of each
 /// trunk layer, output_hc_down and output_hc_up, of a type it takes (hc_q8_type)
 bool hc_q8_name(const std::string& name, int64_t n_layers);
@@ -41,7 +46,7 @@ private:
 };
 
 // Experimental GDN/QSA/shared-expert projection overrides. Upload unchanged native GGUF
-// blocks once, then attach them to the matching canonical WeightRef. Unsupported
+// blocks (or BF16 rows) once, then attach them to the matching canonical WeightRef. Unsupported
 // types retain their canonical paths. Owns one Q8_1 scratch vector shared by all
 // these projections, so use one ordered session stream and keep this object
 // alive until all graphs that reference it have been destroyed and synchronized.

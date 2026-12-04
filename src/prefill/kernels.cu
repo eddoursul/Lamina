@@ -357,9 +357,9 @@ __global__ void gdn_conv_hist_kernel(float* __restrict__ hist, const float* __re
         hist[c * 3 + r] = j >= 0 ? qkv[j * C + c] : old[r + T];
     }
 }
-// y16 = rmsnorm(o) * gamma * sigmoid(z) per (token, head) in FP16 (the out projection's input), from o in y; with
-// Y32 its FP32 value too, in place over o
-template <int SH, bool Y32>
+// y16 = rmsnorm(o) * gamma * sigmoid(z) per (token, head) in FP16, BF16 with BF (the out projection's input), from o
+// in y; with Y32 its FP32 value too, in place over o
+template <int SH, bool Y32, bool BF>
 __global__ void __launch_bounds__(S) gdn_norm_kernel(float* __restrict__ y, const float* __restrict__ z,
                                                      const float* __restrict__ gamma, float eps,
                                                      uint16_t* __restrict__ y16) {
@@ -370,7 +370,7 @@ __global__ void __launch_bounds__(S) gdn_norm_kernel(float* __restrict__ y, cons
     const float v = lamina::kernels::gdn_gated_norm<false>(oc, lamina::kernels::block128_sum(oc * oc, wsum), eps,
                                                            gamma[threadIdx.x], z[i]);
     if constexpr (Y32) y[i] = v;
-    y16[i] = hf(v);
+    y16[i] = BF ? bf(v) : hf(v);
 }
 
 // ---------------------------------------------------------------- MoE
@@ -462,14 +462,15 @@ __global__ void swiglu_il_kernel(const float* __restrict__ gu, uint16_t* __restr
     const float g = gu[r * 2 * FF + 2 * k], u = gu[r * 2 * FF + 2 * k + 1];
     h16[i] = hf_sat(g / (1.0f + __expf(-g)) * u);
 }
-template <int SH>
+template <int SH, bool BF>
 __global__ void swiglu_pair_kernel(const float* __restrict__ g, const float* __restrict__ u, uint16_t* __restrict__ h16,
                                    int64_t n) {
     constexpr int FF = Dims<SH>::FF_SH;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * FF) return;
     const float a = g[i];
-    h16[i] = hf_sat(a / (1.0f + __expf(-a)) * u[i]);
+    const float h = a / (1.0f + __expf(-a)) * u[i];
+    h16[i] = BF ? bf(h) : hf_sat(h);
 }
 __global__ void gather_rows16_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ src,
                                      uint16_t* __restrict__ dst, int64_t n, int64_t width) {
@@ -543,14 +544,15 @@ template <int SH> __global__ void split_q_kernel(const float* __restrict__ qf, f
     const int64_t t = i / (NH * HD), h = (i / HD) % NH, d = i % HD;
     q[i] = qf[t * NH * 2 * HD + h * 2 * HD + d];
 }
-template <int SH>
+template <int SH, bool BF>
 __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __restrict__ qf, uint16_t* __restrict__ o16,
                                  int64_t T) {
     constexpr int NH = Dims<SH>::NH;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * NH * HD) return;
     const int64_t t = i / (NH * HD), h = (i / HD) % NH, d = i % HD;
-    o16[i] = hf(a[i] * (1.0f / (1.0f + expf(-qf[t * NH * 2 * HD + h * 2 * HD + HD + d]))));
+    const float o = a[i] * (1.0f / (1.0f + expf(-qf[t * NH * 2 * HD + h * 2 * HD + HD + d])));
+    o16[i] = BF ? bf(o) : hf(o);
 }
 
 // one block per (token, kv head, kKvGroup-value group[, side]); kKvGroup threads, its two warps' maximum the group's
@@ -1132,18 +1134,19 @@ void gdn_scan(float* state, const float* h, const float* gate, const float* beta
     check("gdn_scan");
 }
 void gdn_out_norm(float* y, const float* z, const float* gamma, float eps, uint16_t* y16, int64_t T, void* stream,
-                  bool y32, int shape) {
+                  bool y32, int shape, bool bf16) {
     on_shape(shape, "gdn_out_norm", [&](auto sh) {
         constexpr int SH = sh, HV = Dims<SH>::HV;
         for (int64_t t0 = 0; t0 < T; t0 += lamina::kernels::kMaxGridYZ) {
             const int64_t n = std::min<int64_t>(lamina::kernels::kMaxGridYZ, T - t0);
             const dim3 grid(HV, (unsigned) n);
-            if (y32)
-                gdn_norm_kernel<SH, true><<<grid, S, 0, (cudaStream_t) stream>>>(y + t0 * HV * S, z + t0 * HV * S,
-                                                                                 gamma, eps, y16 + t0 * HV * S);
-            else
-                gdn_norm_kernel<SH, false><<<grid, S, 0, (cudaStream_t) stream>>>(y + t0 * HV * S, z + t0 * HV * S,
-                                                                                  gamma, eps, y16 + t0 * HV * S);
+            float* yt = y + t0 * HV * S;
+            const float* zt = z + t0 * HV * S;
+            uint16_t* ot = y16 + t0 * HV * S;
+            if (y32) gdn_norm_kernel<SH, true, false><<<grid, S, 0, (cudaStream_t) stream>>>(yt, zt, gamma, eps, ot);
+            else if (bf16)
+                gdn_norm_kernel<SH, false, true><<<grid, S, 0, (cudaStream_t) stream>>>(yt, zt, gamma, eps, ot);
+            else gdn_norm_kernel<SH, false, false><<<grid, S, 0, (cudaStream_t) stream>>>(yt, zt, gamma, eps, ot);
         }
     });
     check("gdn_out_norm");
@@ -1165,10 +1168,12 @@ void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream,
     });
     check("swiglu_interleaved");
 }
-void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream, int shape) {
+void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream, int shape, bool bf16) {
     on_shape(shape, "swiglu_pair", [&](auto sh) {
         constexpr int SH = sh;
-        swiglu_pair_kernel<SH><<<blocks_for(n * Dims<SH>::FF_SH), 256, 0, (cudaStream_t) stream>>>(g, u, h16, n);
+        const unsigned blocks = blocks_for(n * Dims<SH>::FF_SH);
+        if (bf16) swiglu_pair_kernel<SH, true><<<blocks, 256, 0, (cudaStream_t) stream>>>(g, u, h16, n);
+        else swiglu_pair_kernel<SH, false><<<blocks, 256, 0, (cudaStream_t) stream>>>(g, u, h16, n);
     });
     check("swiglu_pair");
 }
@@ -1270,11 +1275,12 @@ void split_q(const float* q_full, float* q, int64_t T, void* stream, int shape) 
     });
     check("split_q");
 }
-void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int shape) {
+void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int shape, bool bf16) {
     on_shape(shape, "gate_attn", [&](auto sh) {
         constexpr int SH = sh;
-        gate_attn_kernel<SH>
-            <<<blocks_for(T * Dims<SH>::NH * HD), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T);
+        const unsigned blocks = blocks_for(T * Dims<SH>::NH * HD);
+        if (bf16) gate_attn_kernel<SH, true><<<blocks, 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T);
+        else gate_attn_kernel<SH, false><<<blocks, 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T);
     });
     check("gate_attn");
 }
