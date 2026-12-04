@@ -12,11 +12,14 @@
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
 
+#include <cuda_runtime.h>
+
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 namespace C = lamina::kernels::cpu;
@@ -87,6 +90,27 @@ int main() {
         fixture::write(path, {}, ts);
     }
 
+    // the CUDA runtime calls the arena's open makes, each alone first (on a runner without a driver they fail)
+    {
+        std::printf("  .. cudaGetDeviceCount\n");
+        int n = -1;
+        cudaError_t rc = cudaGetDeviceCount(&n);
+        std::printf("     %s, %d\n", cudaGetErrorName(rc), n);
+        std::printf("  .. cudaGetDevice\n");
+        int dev = -1;
+        rc = cudaGetDevice(&dev);
+        std::printf("     %s, %d\n", cudaGetErrorName(rc), dev);
+        (void) cudaGetLastError();
+        std::printf("  .. cudaSetDevice and cudaHostAlloc on a thread of their own\n");
+        std::thread([] {
+            (void) cudaSetDevice(0);
+            void* p = nullptr;
+            const cudaError_t a = cudaHostAlloc(&p, 4096, cudaHostAllocPortable | cudaHostAllocMapped);
+            std::printf("     %s\n", cudaGetErrorName(a));
+            if (a == cudaSuccess) (void) cudaFreeHost(p);
+            (void) cudaGetLastError();
+        }).join();
+    }
     std::vector<uint8_t> got((size_t) f.bytes);
     {   // 1. every expert in the arena
         lamina::core::ArenaExpertSource src;
