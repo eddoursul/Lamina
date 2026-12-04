@@ -51,6 +51,11 @@ uint64_t gpu_default_reserve(int device);
 /// (tests): every device answers yes, for those choices alone (its free memory stays device_mem_info's).
 bool gpu_shares_memory(int device);
 
+/// Whether work for `device` goes through Windows' WDDM scheduler: under Windows unless the card runs the TCC driver,
+/// and under WSL2 (the Windows host's driver, reached through /dev/dxg).  There work is handed to the GPU as the host
+/// calls the driver, in submission order whatever its stream: what is queued behind a long queue waits for all of it.
+bool gpu_wddm(int device);
+
 /// The ordinal `spec` names: an ordinal ("2"), a UUID or a prefix of it that only one card has ("GPU-f26e9ba6"), a PCI
 /// bus id ("10:00.0", "0000:10:00.0", nvidia-smi's "00000000:10:00.0"), or a name or a part of one that only one card
 /// has ("RTX 3090", case-insensitive; a whole name wins over a part of another; a number no ordinal is, as a word of

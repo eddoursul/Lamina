@@ -4,6 +4,7 @@
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/geometry.hpp"
+#include "lamina/core/gpu_select.hpp"
 #include "lamina/core/layer.hpp"
 #include "lamina/core/layout.hpp"
 #include "lamina/core/native_head.hpp"
@@ -763,9 +764,11 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
         t.p.set_transfer(stages[i].transfer);
         if (stages[i].offload == nullptr) {
             t.p.set_incremental(true);
-            // its GPU's queue of this stage's work short: another stage's shares queued after it wait for all of it
-            // (1, 2 and 4 sections measured alike)
-            t.p.set_pacing(2);
+            // its GPU's queue of this stage's work kept short, in the prompt path's sections: under WDDM another
+            // stage's shares queued after a long queue wait for all of it (1, 2 and 4 sections measured alike); off
+            // WDDM they start at once, and 8 sections (about a sub-chunk's) read 131K-token prompts 0.9-1.5% faster
+            // than 2, 16-32K ones alike, where none at all read 16K ones 1.0-3.7% slower
+            t.p.set_pacing(core::gpu_wddm(t.dev) ? 2 : 8);
         }
         if (t.last)
             t.p.on_progress = [this, tp = &t](double done) {

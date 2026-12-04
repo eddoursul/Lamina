@@ -199,6 +199,20 @@ bool gpu_shares_memory(int device) {
     return emulate || (cudaDeviceGetAttribute(&v, cudaDevAttrIntegrated, device) == cudaSuccess && v != 0);
 }
 
+bool gpu_wddm(int device) {
+#if defined(_WIN32)
+    int tcc = 0;
+    return !(cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, device) == cudaSuccess && tcc != 0);
+#else
+    (void) device;
+    static const bool dxg = [] {
+        std::error_code ec;
+        return std::filesystem::exists("/dev/dxg", ec);
+    }();
+    return dxg;
+#endif
+}
+
 uint64_t gpu_default_reserve(int device) {
     bool known = false;
     const bool in_use = gpu_in_desktop_use(info_of(device).bus_id, known);
