@@ -251,7 +251,9 @@ public:
     std::string effort_default() const;
     json with_shared(const json& req, const std::string& api) const;
     /// how a request's messages are written for the template, as the settings are now
-    ConvertOptions convert_options() const { return {anthropic_think_unasked.load(), opt.env_to_user}; }
+    ConvertOptions convert_options() const {
+        return {anthropic_think_unasked.load(), opt.env_to_user, tok.form.compact_think() && tpl->takes_late_system()};
+    }
     /// the live status with the newest running request's own view (batch slots: each request has one)
     LiveStatus live_view();
     double tok_s();

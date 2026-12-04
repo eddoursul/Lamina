@@ -2,8 +2,9 @@
 // compact flavor ("<think>" + reasoning + "</think>" + answer; with thinking off "<think></think>") and effort levels
 // (xhigh, high its default, low, off; medium refused), Qwen3.5's line breaks around the tags and levels (low, medium,
 // xhigh its default, high read as xhigh): the flavor found, a request's effort as the template takes it, rendered, the
-// server's close of thinking in the flavor, and replies of the compact flavor through the output parser, whole and a
-// character at a time. (CPU only.)
+// server's close of thinking in the flavor, replies of the compact flavor through the output parser, whole and a
+// character at a time, and a system message after the first, kept in place where the compact flavor's template takes
+// it. (CPU only.)
 #include "check.hpp"
 #include "dialect.hpp"
 #include "frontend.hpp"
@@ -188,6 +189,30 @@ int main() {
     CHECK(parses("Need both.</think>" + kParis + kRome, true, true, {"Need both.", "", {paris, rome}}));
     CHECK(parses("Need Paris.</think>Checking." + kParis, true, true, {"Need Paris.", "Checking.", {paris}}));
     CHECK(parses(kParis, true, false, {"", "", {paris}}));
+
+    // a system message after the first: Qwen4's template renders it, Flash-Next's refuses it, Qwen3.6's leaves it out
+    const char* const kRefuses = R"({%- for m in messages -%}
+{%- if m.role == 'system' and not loop.first -%}{{- raise_exception('System message must be at the beginning.') -}}
+{%- endif -%}{{- m.role + ': ' + m.content + '\n' -}}{%- endfor -%})";
+    const char* const kLeavesOut = R"({%- for m in messages -%}
+{%- if m.role != 'system' or loop.first -%}{{- m.role + ': ' + m.content + '\n' -}}{%- endif -%}{%- endfor -%})";
+    CHECK(lamina::ChatTemplate(kQwen4, q4).takes_late_system());
+    CHECK(!lamina::ChatTemplate(kRefuses, lamina::ChatForm::of_template(kRefuses)).takes_late_system());
+    CHECK(!lamina::ChatTemplate(kLeavesOut, lamina::ChatForm::of_template(kLeavesOut)).takes_late_system());
+    const json late_req = {{"messages", json::array({{{"role", "system"}, {"content", "S"}},
+                                                     {{"role", "user"}, {"content", "U"}},
+                                                     {{"role", "assistant"}, {"content", "A"}},
+                                                     {{"role", "developer"}, {"content", "D"}},
+                                                     {{"role", "user"}, {"content", "U2"}}})}};
+    auto roles = [](const json& messages) {
+        std::string out;
+        for (const json& m : messages) out += m.value("role", "") + " ";
+        return out;
+    };
+    CHECK(roles(lamina::openai_to_messages(late_req, {true, false, true}).messages) ==
+          "system user assistant system user ");
+    CHECK(roles(lamina::openai_to_messages(late_req, {true, false, false}).messages) ==
+          "system user assistant user user ");
 
     if (fails == 0) std::printf("qwen_form_test: OK\n");
     return fails == 0 ? 0 : 1;

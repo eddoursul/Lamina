@@ -79,6 +79,15 @@ ChatTemplate::ChatTemplate(std::string source, ChatForm form) : source_(std::mov
     const auto tokens = lexer.tokenize(source_);
     prog_ = std::make_unique<jinja::program>(jinja::parse_from_tokens(tokens));
     caps_ = detect_caps();
+    try {   // a system message after an answer: its text in the render
+        const json user = {{"role", "user"}, {"content", "lamina_caps_user"}};
+        late_system_ = render(json::array({user,
+                                           {{"role", "assistant"}, {"content", "lamina_caps_answer"}},
+                                           {{"role", "system"}, {"content", "lamina_caps_late"}},
+                                           user}))
+                           .find("lamina_caps_late") != std::string::npos;
+    } catch (const std::exception&) {   // refused
+    }
 }
 
 ChatTemplate::~ChatTemplate() = default;
@@ -790,7 +799,7 @@ Converted openai_to_messages(const json& req, const ConvertOptions& opt) {
                 merge(r.kwargs, effort_kwargs(it.value()));
             }
         }
-    r.messages = late_system_to_user(r.messages);
+    if (!opt.late_system) r.messages = late_system_to_user(r.messages);
     if (opt.env_to_user) r.messages = env_to_user(std::move(r.messages));
     return r;
 }
@@ -903,7 +912,7 @@ Converted anthropic_to_messages(json& req, const ConvertOptions& opt) {
         // the config's "anthropic_thinking": "on_request": a request that asks for no thinking gets none
         r.kwargs["enable_thinking"] = false;
     }
-    r.messages = late_system_to_user(r.messages);
+    if (!opt.late_system) r.messages = late_system_to_user(r.messages);
     if (opt.env_to_user) r.messages = env_to_user(std::move(r.messages));
     return r;
 }

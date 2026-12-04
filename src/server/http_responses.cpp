@@ -98,7 +98,7 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
     std::shared_ptr<const Validator> validator;
     try {
         responses::check_request(req);
-        json messages = responses::input_messages(req);
+        json messages = responses::input_messages(req, svc.convert_options().late_system);
         responses::RequestTools rt = responses::request_tools(req);
         tools = rt.tools;
         const json kw = responses::template_kwargs(req, {{"reasoning_effort", svc.effort_default()}});
