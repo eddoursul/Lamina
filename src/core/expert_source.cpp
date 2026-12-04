@@ -678,7 +678,8 @@ bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, st
         auto publish = [&](int64_t n) { placed_gate.made((size_t) n); };
         int dev0 = 0;
         (void) cudaGetDevice(&dev0);
-        placer = std::thread([&, dev0] {
+        // (publish by value: the thread calls it after this block ends, where a reference would dangle)
+        placer = std::thread([&, dev0, publish] {
             (void) cudaSetDevice(dev0);
             place_layers(publish);
         });
