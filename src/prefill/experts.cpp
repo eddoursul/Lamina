@@ -21,10 +21,23 @@ namespace {
 // read): the main GPU's for the prompt path's thread, a later stage's own on its thread (prefill/split.hpp)
 using lamina::core::OnDevice;
 
-constexpr int64_t N = 2560, FF2 = 1280, FF = 640, K = 10;
-static_assert(N == lamina::core::kCompiledGeometry.n_embd && FF == lamina::core::kCompiledGeometry.n_ff &&
-                  FF2 == 2 * FF && K == lamina::core::kCompiledGeometry.n_expert_used,
-              "the prompt path's experts are compiled for core/geometry.hpp");
+/// A token's routed experts at most, of any compiled shape (core::kCompiledShapes): the capacity of a chunk's (token,
+/// expert) rows; the routing's own count is the run's
+constexpr int64_t max_experts_used() {
+    int64_t k = 0;
+    for (const core::ModelGeometry& s : core::kCompiledShapes) k = std::max(k, s.n_expert_used);
+    return k;
+}
+constexpr int64_t K = max_experts_used();
+/// The experts' widths, the layout's (every layer's are the model's, core::PackImage): their input and output N, their
+/// hidden FF, gate and up's FF2
+struct Widths {
+    int64_t N, FF, FF2;
+};
+Widths widths(const lamina::kernels::cpu::ExpertLayout& lay) {
+    const int64_t ff = lay.fmt.empty() ? lamina::kernels::cpu::FF : lay.fmt[0].n_ff;
+    return {lay.fmt.empty() ? lamina::kernels::cpu::H : lay.fmt[0].n_embd, ff, 2 * ff};
+}
 // Batches of consecutive ids, at most G experts and ROWS rows (an expert with more rows is a batch of its own, in
 // pieces of ROWS).  Per-expert launches made the host, not the GPU, the limit (~10 calls for each of ~500 experts a
 // layer); with ROWS 4096 the second GPU's share of a 16K chunk still took ~9-13 ms of launches a layer, which the main
@@ -155,6 +168,7 @@ struct ExpertRunner::Impl {
     // the same sequence counted (bytes_needed) or carved
     static void carve(Alloc& a, const lamina::kernels::cpu::ExpertLayout& lay, int64_t T, int64_t n_expert, bool remote,
                       bool streams, Impl* m, void** ws, bool& ok) {
+        const auto [N, FF, FF2] = widths(lay);
         const size_t t = (size_t) T;
         uint16_t* input = remote ? a.take<uint16_t>(t * N, ok) : nullptr;
         float* sum = remote ? a.take<float>(t * N, ok) : nullptr;
@@ -288,6 +302,7 @@ bool ExpertRunner::init(int device, int main_device, void* stream, core::ExpertS
     m.gemm.init(m.s);
     if (mmq_any(*m.lay)) m.mmq_ctx = std::make_unique<mmq::Context>();
     // the input and the sums: pinned and portable, both GPUs copy them
+    const int64_t N = widths(*m.lay).N;
     if (m.remote &&
         (cudaHostAlloc((void**) &m.h_input, (size_t) max_chunk * N * 2, cudaHostAllocPortable) != cudaSuccess ||
          cudaHostAlloc((void**) &m.h_sum, (size_t) max_chunk * N * 2, cudaHostAllocPortable) != cudaSuccess)) {
@@ -532,6 +547,7 @@ cudaEvent_t ExpertRunner::piece_done(int64_t k) const { return impl_->piece_ev[(
 
 void ExpertRunner::stage_input(int64_t t0, int64_t rows, cudaEvent_t ready) {
     Impl& m = *impl_;
+    const int64_t N = widths(*m.lay).N;
     OnDevice on(m.dev, m.remote, m.main);
     if (m.peer_in != nullptr) {   // (the copy goes to the card whose context has the other's memory)
         // on its stream, once the rows are written there and the last layer's sums have left this piece of `input`
@@ -573,6 +589,7 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
     }
     const auto& lay = *m.lay;
     const auto& f = lay.fmt.empty() ? lamina::kernels::cpu::NativeFmt{} : lay.fmt[(size_t) layer];
+    const auto [N, FF, FF2] = widths(lay);
     const size_t bb = (size_t) lay.blob_bytes(layer);
     const size_t stride = (bb + 255) & ~(size_t) 255;   // staging: a run of arena blobs lands as one copy when equal
     const bool use_mmq = m.mmq_ctx != nullptr && mmq_layer(f);

@@ -34,20 +34,29 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr float EPS = 1e-6f;
-constexpr int64_t N = 2560, HC = 4, D = N * HC, LR = 320, K = 10, NE = 512;
-constexpr int64_t C = 10240, ZV = 6144, HV = 48;
-// the attention's query and K/V heads and its head width, the shared expert's width
-constexpr int64_t NH = 24, NKV = 2, HD = 256, FF_SH = 640;
-using lamina::core::kCompiledGeometry;
-static_assert(EPS == (float) kCompiledGeometry.rms_eps && N == kCompiledGeometry.n_embd && HC == kCompiledGeometry.hc &&
-                  LR == kCompiledGeometry.hc_lr && K == kCompiledGeometry.n_expert_used &&
-                  NE == kCompiledGeometry.n_expert && C == kCompiledGeometry.ssm_conv_channels &&
-                  ZV == kCompiledGeometry.ssm_value_dim && HV == kCompiledGeometry.ssm_v_heads &&
-                  NH == kCompiledGeometry.n_head && NKV == kCompiledGeometry.n_head_kv &&
-                  HD == kCompiledGeometry.head_dim && FF_SH == kCompiledGeometry.n_ff_shexp,
-              "the prompt path is compiled for core/geometry.hpp");
+static_assert(EPS == (float) lamina::core::kCompiledGeometry.rms_eps, "the model's RMS norm epsilon");
+
+// The model's widths (core::ModelGeometry) by the names the prompt path's arithmetic uses: the residual stream N, its
+// hc streams D = HC x N, the hyper-connections' rank LR, a token's K experts of NE, the GDN mixer's conv channels C,
+// value width ZV and value heads HV, the attention's query and K/V heads NH and NKV of HD, the indexer's IQ heads of
+// ID, the shared expert's width FF_SH; `shape` the compiled shape the kernels take (core::kCompiledShapes).
+struct Dims {
+    int64_t N, HC, D, LR, K, NE, C, ZV, HV, NH, NKV, HD, IQ, ID, FF_SH;
+    int shape;
+    explicit Dims(const core::ModelGeometry& g)
+        : N(g.n_embd), HC(g.hc), D(g.hc * g.n_embd), LR(g.hc_lr), K(g.n_expert_used), NE(g.n_expert),
+          C(g.ssm_conv_channels), ZV(g.ssm_value_dim), HV(g.ssm_v_heads), NH(g.n_head), NKV(g.n_head_kv),
+          HD(g.head_dim), IQ(g.idx_q_heads), ID(g.idx_key_dim), FF_SH(g.n_ff_shexp), shape(core::compiled_shape(g)) {}
+    /// A layer's quantized projections, dequantized to FP16 once for all its sub-chunks: the PLE key, or the mixer's
+    /// (GDN: qkv, gate, out; QSA: q, k, v, out) and the shared expert's
+    int64_t w16_max() const {
+        return std::max(D * N, std::max(C + ZV + ZV, NH * 2 * HD + 2 * NKV * HD + NH * HD) * N + 3 * FF_SH * N);
+    }
+    /// The widest input a dense projection takes (MMQ's q8_1 rows): the GDN output's, the attention's, the residual's
+    int64_t in_max() const { return std::max(N, std::max(ZV, NH * HD)); }
+};
+
 constexpr int64_t SUB = ExpertRunner::kInputPieceTokens;   // everything but the routed experts
-constexpr int64_t kIdxRow = 128;                           // an indexer key's floats (idx_raw's rows)
 constexpr int kMarkSlots = 2;        // set_marks: device buffers a layer's part leaves through, in turn
 constexpr int64_t SEL_BATCH = 256;   // queries per block-score launch
 constexpr int64_t SC = lamina::kernels::kStepCount;   // a position's QSA step record (int32 words)
@@ -55,10 +64,6 @@ constexpr int64_t SC = lamina::kernels::kStepCount;   // a position's QSA step r
 // product + gr_mix_r pair wherever the product keeps K whole (gr_upmix_parity: every count up to a sub-chunk's on an
 // RTX 3090 and an RTX 5070 Ti), and from here the faster of the two on both
 constexpr int64_t UPMIX_MIN = 512;
-// A layer's quantized projections, dequantized to FP16 once for all its sub-chunks: the PLE key, or the mixer's
-// (GDN: qkv, gate, out; QSA: q, k, v, out) and the shared expert's
-constexpr int64_t W16 =
-    std::max(D * N, std::max(C + ZV + ZV, NH * 2 * HD + 2 * NKV * HD + NH * HD) * N + 3 * FF_SH * N);
 constexpr size_t GEMM_WS = 32u << 20;   // the products' scratch: the partial sums of a K split
 
 // Bump allocation from a region; without one it only counts (bytes_needed).
@@ -111,11 +116,12 @@ bool g_hc_q8 = false;   // set_hc_q8
 // Chunks of T tokens: the chunk-long buffers, the sub-chunk ones, then the union of the steps a layer takes one after
 // the other on the stream.  (Staging copies run ahead on a copy stream only while the routed experts run, after the
 // host has waited for the stream, and the stream waits for them before the next step.)
-Bufs layout(Alloc& a, const lamina::kernels::cpu::ExpertLayout& xl, int64_t T, int64_t cap, int64_t max_blocks,
-            bool offload, int helpers) {
+Bufs layout(Alloc& a, const Dims& d, const lamina::kernels::cpu::ExpertLayout& xl, int64_t T, int64_t cap,
+            int64_t max_blocks, bool offload, int helpers) {
+    const int64_t N = d.N, HC = d.HC, D = d.D, LR = d.LR, K = d.K, NE = d.NE, C = d.C, ZV = d.ZV, HV = d.HV;
     const size_t t = (size_t) T, p = (size_t) std::min(T, SUB);
     Bufs b;
-    b.w16 = a.take<uint16_t>((size_t) W16);
+    b.w16 = a.take<uint16_t>((size_t) d.w16_max());
     if (g_hc_q8) b.hc16 = a.take<uint16_t>((size_t) (4 * LR * D));
     b.gemm_ws = a.take<uint8_t>(GEMM_WS);
     b.R = a.take<float>(t * D);
@@ -133,7 +139,7 @@ Bufs layout(Alloc& a, const lamina::kernels::cpu::ExpertLayout& xl, int64_t T, i
     b.bo = a.take<float>(p * N);
     b.inj_a = a.take<float>(p * HC);
     b.rs = a.take<float>(p * HC);
-    b.xq = a.take<uint8_t>(mmq::q8_bytes((int64_t) p, ZV));   // the widest input: 6144
+    b.xq = a.take<uint8_t>(mmq::q8_bytes((int64_t) p, d.in_max()));   // the widest input
     const uint64_t u0 = a.used;
     uint64_t u1 = u0;
     auto next = [&] {
@@ -162,21 +168,21 @@ Bufs layout(Alloc& a, const lamina::kernels::cpu::ExpertLayout& xl, int64_t T, i
     b.y = a.take<float>(p * ZV);
     b.y_h = a.take<uint16_t>(p * ZV);
     next();   // QSA
-    b.Kc = a.take<float>(p * 512);
-    b.Vc = a.take<float>(p * 512);
-    b.Qf = a.take<float>(p * 12288);
-    b.q = a.take<float>(p * ZV);
-    b.idx_raw = a.take<float>(p * kIdxRow);
-    b.q_idx = a.take<float>(p * 512);
-    b.attn = a.take<float>(p * ZV);
-    b.attn_h = a.take<uint16_t>(p * ZV);
+    b.Kc = a.take<float>(p * (size_t) (d.NKV * d.HD));
+    b.Vc = a.take<float>(p * (size_t) (d.NKV * d.HD));
+    b.Qf = a.take<float>(p * (size_t) (d.NH * 2 * d.HD));
+    b.q = a.take<float>(p * (size_t) (d.NH * d.HD));
+    b.idx_raw = a.take<float>(p * (size_t) d.ID);
+    b.q_idx = a.take<float>(p * (size_t) (d.IQ * d.ID));
+    b.attn = a.take<float>(p * (size_t) (d.NH * d.HD));
+    b.attn_h = a.take<uint16_t>(p * (size_t) (d.NH * d.HD));
     b.sel_ids = a.take<int32_t>(p * (size_t) cap);
     b.sel_scores = a.take<float>((size_t) SEL_BATCH * (size_t) max_blocks);
     next();   // the router and the shared expert
     b.logits = a.take<float>(p * NE);
-    b.sgate = a.take<float>(p * 640);
-    b.sup = a.take<float>(p * 640);
-    b.sh_h = a.take<uint16_t>(p * 640);
+    b.sgate = a.take<float>(p * (size_t) d.FF_SH);
+    b.sup = a.take<float>(p * (size_t) d.FF_SH);
+    b.sh_h = a.take<uint16_t>(p * (size_t) d.FF_SH);
     b.sg = a.take<float>(p);
     next();   // the routed experts
     b.local_bytes = ExpertRunner::bytes_needed(xl, T, NE, false, !offload);
@@ -186,18 +192,20 @@ Bufs layout(Alloc& a, const lamina::kernels::cpu::ExpertLayout& xl, int64_t T, i
     return b;
 }
 
-// K and V of T cells from pos0 ([T, 2, 256] each) into a state's pools, in its format (the decode append's arithmetic)
+// K and V of T cells from pos0 ([T, n_head_kv, head_dim] each) into a state's pools, in its format (the decode append's
+// arithmetic)
 void append_kv(const core::QsaState& st, const float* Kr, const float* Vr, int64_t T, int64_t pos0,
                const lamina::kernels::QsaShapes& s, cudaStream_t cs) {
     using lamina::kernels::kv_append_q4_rows;
+    const int64_t row = s.n_head_kv * s.head_dim;   // a cell's K (or V) floats
     switch (st.kv) {
         case core::KvFormat::Q4:
-            kv_append_q4_rows(st.k_q4, st.k_q4s, st.v_q4, st.v_q4s, st.page_table, pos0, T, Kr, Vr, 512, s, cs);
+            kv_append_q4_rows(st.k_q4, st.k_q4s, st.v_q4, st.v_q4s, st.page_table, pos0, T, Kr, Vr, row, s, cs);
             break;
         case core::KvFormat::K8V4:
             kv_append(Kr, Vr, T, pos0, st.page_table, s.page_size, nullptr, nullptr, st.k_q, nullptr, st.k_scale,
                       nullptr, cs, 1);
-            kv_append_q4_rows(nullptr, nullptr, st.v_q4, st.v_q4s, st.page_table, pos0, T, Kr, Vr, 512, s, cs);
+            kv_append_q4_rows(nullptr, nullptr, st.v_q4, st.v_q4s, st.page_table, pos0, T, Kr, Vr, row, s, cs);
             break;
         default:
             kv_append(Kr, Vr, T, pos0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
@@ -333,10 +341,12 @@ bool Prefill::init(const core::WeightTable& wt, const core::NativeEmbed& embed, 
     m.offload = offload;
     m.max_chunk = max_chunk;
     m.cs = (cudaStream_t) stream;
-    if (g.n_embd != N || g.hc != HC || g.hc_lr != LR || g.n_expert != NE || ss.k != K) {
-        err = "prefill: geometry differs from the artifact's";
+    const Dims d(g);
+    if (d.shape < 0 || ss.k != d.K) {
+        err = "prefill: a geometry the kernels are not compiled for";
         return false;
     }
+    const int64_t K = d.K, NE = d.NE, N = d.N;
     m.s = lamina::kernels::qsa_shapes(g);
     m.cap = lamina::kernels::qsa_selection_width(lamina::kernels::kTopkMaxCells, m.s);
     m.max_blocks = ss.qsa_states[0].max_cells / m.s.idx_block + 2;
@@ -371,7 +381,8 @@ bool Prefill::init(const core::WeightTable& wt, const core::NativeEmbed& embed, 
     m.cnt.resize(NE);
     m.off.resize(NE + 1);
     m.entry_of.resize(T * K);
-    for (int i = 0; i < 2 && m.first <= 1; ++i) {   // (a second stage never runs the PLE block: set_layers first)
+    for (int i = 0; i < 2 && m.first <= g.ple_layer; ++i) {   // (a later stage never runs the PLE block: set_layers
+                                                              // first)
         m.ple_rows[i].resize(T * lamina::kernels::PLE_N_HEADS);
         if (cudaHostAlloc((void**) &m.ple_host[i], T * N * 4, cudaHostAllocDefault) != cudaSuccess) {
             err = "prefill: pinned PLE row buffers";
@@ -478,7 +489,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const lamina::kerne
                                const core::SessionState& ss, int64_t chunk, bool offload, int helpers) {
     const lamina::kernels::QsaShapes s = lamina::kernels::qsa_shapes(g);
     Alloc a;
-    layout(a, xl, chunk, lamina::kernels::qsa_selection_width(lamina::kernels::kTopkMaxCells, s),
+    layout(a, Dims(g), xl, chunk, lamina::kernels::qsa_selection_width(lamina::kernels::kTopkMaxCells, s),
            ss.qsa_states[0].max_cells / s.idx_block + 2, offload, std::min(helpers, kMaxHelpers));
     return a.used;
 }
@@ -486,7 +497,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const lamina::kerne
 uint64_t Prefill::bytes_for(int64_t chunk) const {
     const Impl& m = *impl_;
     Alloc a;
-    layout(a, m.src->layout(), chunk, m.cap, m.max_blocks, m.offload != nullptr,
+    layout(a, Dims(*m.g), m.src->layout(), chunk, m.cap, m.max_blocks, m.offload != nullptr,
            (int) m.helpers.size());   // as bind carves them
     return a.used + (m.offload == nullptr ? m.local.prefetch_area(chunk, nullptr) : 0);
 }
@@ -516,7 +527,8 @@ bool Prefill::bind(void* region, uint64_t bytes, int64_t chunk, std::string& err
     Alloc a;
     a.base = (uint8_t*) region;
     a.cap = bytes;
-    m.b = layout(a, m.src->layout(), chunk, m.cap, m.max_blocks, m.offload != nullptr, (int) m.helpers.size());
+    m.b = layout(a, Dims(*m.g), m.src->layout(), chunk, m.cap, m.max_blocks, m.offload != nullptr,
+                 (int) m.helpers.size());
     if (!a.ok) {
         err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
         return false;
@@ -572,7 +584,7 @@ struct PleRead {
 // Its members are the call's state, the chunk's and the layer's; its methods are a chunk's steps, which run(),
 // chunk() and layer() call in order.  Under WDDM the host's calls reach a GPU in the order they are made, whatever the
 // stream (pace()): a call moved from one step to another changes what the GPUs overlap.
-class Prefill::ChunkRun {
+class Prefill::ChunkRun : Dims {
 public:
     ChunkRun(Prefill& owner, const int64_t* ids, int64_t count, int64_t start, std::string& error);
     ~ChunkRun();
@@ -643,7 +655,7 @@ private:
     PleRead ple_read;
     int32_t pa[2];   // the rows' tokens before the next chunk to read
     int ple_cur = 0;
-    const bool ple_on;   // the PLE block runs here, at layer 1
+    const bool ple_on;   // the PLE block runs here, at its layer (g.ple_layer)
     // the chunk: tokens [c0, c0 + T) at positions from p0
     int64_t c0 = 0, T = 0, p0 = 0;
     // a first stage that hands its residual on: the events its last chunk's rows had gone out at (out_gone), which
@@ -675,14 +687,16 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
 }
 
 Prefill::ChunkRun::ChunkRun(Prefill& owner, const int64_t* ids, int64_t count, int64_t start, std::string& error)
-    : pf(owner), m(*owner.impl_), b(m.b), g(*m.g), ss(*m.ss), s(m.s), tokens(ids), n(count), pos0(start), err(error),
-      t_start(Clock::now()), gdn_floats((uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                        (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1)),
+    : Dims(*owner.impl_->g), pf(owner), m(*owner.impl_), b(m.b), g(*m.g), ss(*m.ss), s(m.s), tokens(ids), n(count),
+      pos0(start), err(error), t_start(Clock::now()),
+      gdn_floats((uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1)),
       prev{ss.ple_prev[0], ss.ple_prev[1]}, L0(m.first), L1(m.last < 0 ? g.n_layers : m.last),
       drafter(L1 == g.n_layers ? owner.draft : nullptr), dk(drafter == nullptr ? core::MtpPromptKv{}
                                                             : owner.draft_kv   ? *owner.draft_kv
                                                                                : drafter->prompt_kv()),
-      streamer(m.offload ? m.offload : &m.local), pa{prev[0], prev[1]}, ple_on(ss.ple.ready() && L0 <= 1 && 1 < L1) {
+      streamer(m.offload ? m.offload : &m.local), pa{prev[0], prev[1]},
+      ple_on(ss.ple.ready() && L0 <= g.ple_layer && g.ple_layer < L1) {
     m.local.set_pace(m.pacing > 0 ? std::function<bool()>([this] {
         pace();
         return paced_ok;
@@ -855,7 +869,7 @@ bool Prefill::ChunkRun::layer(int64_t l) {
     const bool calibrate = !m.transfer_window.calibrated && T >= full && l >= L0 + 2;
     if (calibrate) cudaEventRecord(m.transfer_start, m.cs);
     mark(kPsPle);
-    if (l == 1 && ple_on && !ple_block()) return false;
+    if (l == g.ple_layer && ple_on && !ple_block()) return false;
     if (!(wr = need(v, "ffn_gate_inp.weight", err)) || !(wgi = need(v, "ffn_gate_inp_shexp.weight", err)) ||
         !(wsg = need(v, "ffn_gate_shexp.weight", err)) || !(wsu = need(v, "ffn_up_shexp.weight", err)) ||
         !(wsd = need(v, "ffn_down_shexp.weight", err)))
@@ -877,7 +891,7 @@ bool Prefill::ChunkRun::layer(int64_t l) {
             }
         }
     // ================ per sub-chunk: the mixer half, then the FFN half up to the routing ================
-    mark_what = l == 1 && !ple_on ? core::kCkptAll : core::kCkptState;
+    mark_what = l == g.ple_layer && !ple_on ? core::kCkptAll : core::kCkptState;
     for (int64_t t0 = 0; t0 < T; t0 += SUB)
         if (!sub_chunk(l, v, qsa, t0)) return false;
     pending = false;
@@ -934,7 +948,7 @@ int Prefill::ChunkRun::helper_of(int64_t l, int32_t e) const {
     return -1;
 }
 
-// ---- the PLE block at layer 1: the key and value projections, then the decode path's per-token arithmetic (the conv
+// ---- the PLE block at its layer: the key and value projections, then the decode path's per-token arithmetic (the conv
 // reads the previous tokens' normalized rows)
 bool Prefill::ChunkRun::ple_block() {
     // the chunk's rows, then the next chunk's read on the thread (the other buffer)
@@ -962,7 +976,7 @@ bool Prefill::ChunkRun::ple_block() {
         }
         m.gemm.bf16(b.mixed_bf, pw.value_bf16, b.bo, P, N, N);
         try {   // (set_marks: in pieces, the history copied out at each mark)
-            by_marks(p0 + t0, P, 1, core::kCkptPle, [&](int64_t a, int64_t z) {
+            by_marks(p0 + t0, P, g.ple_layer, core::kCkptPle, [&](int64_t a, int64_t z) {
                 float* const R = b.R + (t0 + a) * D;
                 lamina::kernels::native_ple_postops_tokens(
                     b.ple_kp + a * D, R, b.bo + a * N, ss.ple.hist, pw,
@@ -1092,14 +1106,14 @@ bool Prefill::ChunkRun::qsa_mixer(int64_t l, const core::LayerView& v, int64_t t
     if (!native_proj(wq, mixed_h, b.Qf, P, v.name("attn_q.weight"))) return false;
     if (!bf16_proj(m.gemm, wik, b.mixed_bf, b.idx_raw, P, v.name("indexer.k_proj.weight"), err)) return false;
     if (!bf16_proj(m.gemm, wiq, b.mixed_bf, b.q_idx, P, v.name("indexer.q_proj.weight"), err)) return false;
-    rms_rows(b.Kc, (const float*) wkn->data, P * 2, 256, 256, EPS, m.cs);
-    rope(b.Kc, P, 2, 256, 512, pp, lamina::kernels::rope_scaling(), m.cs);
+    rms_rows(b.Kc, (const float*) wkn->data, P * NKV, HD, HD, EPS, m.cs);
+    rope(b.Kc, P, NKV, HD, NKV * HD, pp, lamina::kernels::rope_scaling(), m.cs);
     append_kv(st, b.Kc, b.Vc, P, pp, s, m.cs);
     split_q(b.Qf, b.q, P, m.cs);
-    rms_rows(b.q, (const float*) wqn->data, P * 24, 256, 256, EPS, m.cs);
-    rope(b.q, P, 24, 256, 6144, pp, lamina::kernels::rope_scaling(), m.cs);
-    rms_rows(b.q_idx, (const float*) wiqn->data, P * 4, 128, 128, EPS, m.cs);
-    rope(b.q_idx, P, 4, 128, 512, pp, lamina::kernels::rope_scaling(), m.cs);
+    rms_rows(b.q, (const float*) wqn->data, P * NH, HD, HD, EPS, m.cs);
+    rope(b.q, P, NH, HD, NH * HD, pp, lamina::kernels::rope_scaling(), m.cs);
+    rms_rows(b.q_idx, (const float*) wiqn->data, P * IQ, ID, ID, EPS, m.cs);
+    rope(b.q_idx, P, IQ, ID, IQ * ID, pp, lamina::kernels::rope_scaling(), m.cs);
     // the indexer appends of the sub-chunk; then scores + selection for many queries at once: a query reads completed
     // blocks (final once completed) and `dead` for its own tail block
     const lamina::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
@@ -1107,7 +1121,7 @@ bool Prefill::ChunkRun::qsa_mixer(int64_t l, const core::LayerView& v, int64_t t
     try {   // (set_marks: in pieces, the layer's state copied out at each mark)
         by_marks(pp, P, l, mark_what, [&](int64_t a, int64_t z) {
             lamina::kernels::native_qsa_indexer_append_multi(
-                b.idx_raw + a * kIdxRow, steps + a * SC + lamina::kernels::kStepPos, (int) SC, (int) (z - a), 0,
+                b.idx_raw + a * ID, steps + a * SC + lamina::kernels::kStepPos, (int) SC, (int) (z - a), 0,
                 (const float*) wikn->data, EPS, ib, s, st.max_cells, lamina::kernels::rope_scaling(), m.cs);
         });
     } catch (const std::exception& e) {
@@ -1119,7 +1133,7 @@ bool Prefill::ChunkRun::qsa_mixer(int64_t l, const core::LayerView& v, int64_t t
         const int64_t nb = std::min(SEL_BATCH, P - q0);
         // the batch's last query has completed the most blocks
         const int64_t grid_blocks = m.steps_host[(size_t) (t0 + q0 + nb - 1) * SC + lamina::kernels::kStepNBid] + 1;
-        lamina::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, b.q_idx + q0 * 512, steps + q0 * SC, nb,
+        lamina::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, b.q_idx + q0 * IQ * ID, steps + q0 * SC, nb,
                                           m.max_blocks, s, b.sel_scores, m.cs, grid_blocks);
         lamina::kernels::qsa_block_topk(b.sel_scores, steps + q0 * SC, nb, m.max_blocks, m.cap, s,
                                         b.sel_ids + q0 * m.cap, m.cs);
@@ -1436,7 +1450,7 @@ bool Prefill::ChunkRun::draft_pass() {
     mark(kPsDraft);
     new_layer();
     const uint16_t *We = w16(GgmlType::Q8_0, dk.fc_emb, N, N), *Wh = w16(GgmlType::Q8_0, dk.fc_hidden, N, N),
-                   *Wk = w16(GgmlType::Q8_0, dk.k_proj, 512, N), *Wv = w16(GgmlType::Q8_0, dk.v_proj, 512, N);
+                   *Wk = w16(GgmlType::Q8_0, dk.k_proj, NKV * HD, N), *Wv = w16(GgmlType::Q8_0, dk.v_proj, NKV * HD, N);
     if (!We || !Wh || !Wk || !Wv) {
         err = "prefill: the draft layer's projections do not fit the dequantization buffer";
         return false;
@@ -1460,10 +1474,10 @@ bool Prefill::ChunkRun::draft_pass() {
         gr_silu(b.lo, b.lo16, P, m.cs);
         m.gemm.bf16(b.lo16, dk.hc_up, b.gated, P, D, LR);
         gr_mix(b.xn, b.gated, nullptr, nullptr, P, m.cs, b.mixed_h);
-        m.gemm.f16(b.mixed_h, Wk, b.Kc, P, 512, N);
-        m.gemm.f16(b.mixed_h, Wv, b.Vc, P, 512, N);
-        rms_rows(b.Kc, dk.k_norm, P * 2, 256, 256, EPS, m.cs);
-        rope(b.Kc, P, 2, 256, 512, pp, lamina::kernels::rope_scaling(), m.cs);
+        m.gemm.f16(b.mixed_h, Wk, b.Kc, P, NKV * HD, N);
+        m.gemm.f16(b.mixed_h, Wv, b.Vc, P, NKV * HD, N);
+        rms_rows(b.Kc, dk.k_norm, P * NKV, HD, HD, EPS, m.cs);
+        rope(b.Kc, P, NKV, HD, NKV * HD, pp, lamina::kernels::rope_scaling(), m.cs);
         append_kv(st, b.Kc, b.Vc, P, pp, s, m.cs);
     }
     return true;
@@ -1473,7 +1487,7 @@ bool Prefill::ChunkRun::draft_pass() {
 const uint16_t* Prefill::ChunkRun::w16(int type, const void* blocks, int64_t rows, int64_t cols) {
     for (const auto& [k, p] : m.w16_have)
         if (k == blocks) return p;
-    if (m.w16_used + rows * cols > W16) return nullptr;
+    if (m.w16_used + rows * cols > w16_max()) return nullptr;
     uint16_t* p = b.w16 + m.w16_used;
     lamina::kernels::dequant_f16(type, blocks, 0, rows, cols, p, m.cs);
     m.w16_used += (rows * cols + 127) / 128 * 128;
@@ -1485,7 +1499,7 @@ bool Prefill::ChunkRun::native_proj(const core::WeightRef* w, const uint16_t* X,
                                     const std::string& name) {
     // a matrix of 2048+ rows: its GGUF blocks on the int8 tensor cores (MMQ, the input rounded to q8_1), faster than
     // the FP16 product on its dequantized copy; smaller ones lose
-    if (m.mmq && w->native_data && w->ne1 >= 2048 && w->ne0 <= ZV && mmq::supported(w->native_type)) {
+    if (m.mmq && w->native_data && w->ne1 >= 2048 && w->ne0 <= in_max() && mmq::supported(w->native_type)) {
         mmq::quantize_f16(X, nullptr, b.xq, w->native_type, w->ne0, w->ne0, P, m.cs);
         m.mmq->run_dense(w->native_data, w->native_type, w->ne1, w->ne0, b.xq, P, Y, w->ne1, m.cs);
         return true;
