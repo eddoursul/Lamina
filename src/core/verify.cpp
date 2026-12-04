@@ -243,9 +243,9 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
         err = "verify: needs the profile-filled VRAM expert tier (--expert-profile and --expert-cache)";
         return false;
     }
-    if (!lamina::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || ss.k != 10 || g.ssm_state_size != 128 ||
-        g.ssm_d_conv != 4) {
-        err = "verify: geometry differs from the artifact's";
+    if (!lamina::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || ss.k != g.n_expert_used ||
+        compiled_shape(g) < 0) {
+        err = "verify: a geometry the kernels are not compiled for";
         return false;
     }
     if (ss.ple.ready() && ss.ple.w.key_bf16 == nullptr && ss.ple.w.key_native_data == nullptr) {
@@ -274,7 +274,7 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const uint64_t IQ = (uint64_t) g.idx_q_heads, ID = (uint64_t) g.idx_key_dim;
     const uint64_t nG = (uint64_t) g.n_gdn_layers(), nQ = (uint64_t) g.n_qsa_layers();
-    const uint64_t HS = (uint64_t) lamina::kernels::NG_HIST * lamina::kernels::NG_HC_DIM;
+    const uint64_t HS = (uint64_t) lamina::kernels::NG_HIST * HC * N;   // a token's PLE history snapshot
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
 
@@ -418,7 +418,7 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
         if (shead_ != nullptr) head_full_ = b.take<float>(T * (uint64_t) n_vocab_);
         one_ = b.take<int32_t>(4);
         hist_snap_ = b.take<float>(T * HS);
-        const uint64_t PD = (uint64_t) lamina::kernels::NG_HC_DIM;
+        const uint64_t PD = HC * N;
         ple_key_ = b.take<float>(T * PD);
         ple_val_ = b.take<float>(T * N);
         ple_nkey_ = b.take<float>(T * PD);
@@ -600,7 +600,7 @@ Verifier::WindowRecorder::WindowRecorder(Verifier& owner, int window, cudaStream
       MT(owner.max_t_), s(qsa_shapes(g)), hc_shape{g.n_embd, g.hc, g.hc_lr},
       gdn_floats((uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                  (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1)),
-      HS((int64_t) NG_HIST * NG_HC_DIM), TS((s.idx_block - 1) * ID), ple_on(ss.ple.ready()),
+      HS((int64_t) NG_HIST * g.hc_dim()), TS((s.idx_block - 1) * ID), ple_on(ss.ple.ready()),
       G((owner.split_ && T >= 2) ? 2 : 1), tb_{0, (T + 1) / 2}, te_{G == 2 ? (T + 1) / 2 : T, T},
       ple_beside(ple_on && ss.ple.w.key_bf16 != nullptr), beside(G == 1), gdn_idx((size_t) g.n_layers, -1),
       qsa_idx((size_t) g.n_layers, -1) {
@@ -664,7 +664,7 @@ bool Verifier::WindowRecorder::ple_branch() {
         wait_flag_ge(ver.io_.pleflag.d, 1, ver.ples_);   // the host reads the rows while layer 0 runs
         copy_from_mapped(ver.ple_, ver.io_.ple.d, (int64_t) T * N, ver.ples_);
         try {
-            bf16_gemv_fp32_mmvf_multi(ver.ple_, ss.ple.w.key_bf16, ver.ple_key_, N, NG_HC_DIM, T, ver.ples_);
+            bf16_gemv_fp32_mmvf_multi(ver.ple_, ss.ple.w.key_bf16, ver.ple_key_, N, HC * N, T, ver.ples_);
             bf16_gemv_fp32_mmvf_multi(ver.ple_, ss.ple.w.value_bf16, ver.ple_val_, N, N, T, ver.ples_);
         } catch (const std::exception& e) {
             err = std::string("verify PLE: ") + e.what();
@@ -747,7 +747,7 @@ bool Verifier::WindowRecorder::pre(int64_t l, int grp) {
     }
     // the previous layer's FFN write, folded into this layer's first read (a control vector after it applied it)
     bool pending = l > 0 && cvec(l - 1) == nullptr;
-    if (l == 1 && ple_on) {
+    if (l == g.ple_layer && ple_on) {
         if (!ple_block(grp, pending)) return false;
         pending = false;
     }
@@ -838,16 +838,17 @@ bool Verifier::WindowRecorder::ple_block(int grp, bool pending) {
     // tokens in order, which leaves the history after each of them for the commit
     const PleWeights& pw = ss.ple.w;
     const float* emb = ver.ple_ + tb * N;
-    float* key = ver.ple_key_ + (size_t) tb * NG_HC_DIM;
-    float* norm = ver.ple_norm_ + (size_t) tb * NG_HC_DIM;
+    const int64_t D = HC * N;   // the PLE block's rows: the hyper-connection streams'
+    float* key = ver.ple_key_ + (size_t) (tb * D);
+    float* norm = ver.ple_norm_ + (size_t) (tb * D);
     try {
         if (!ple_beside) {
             quant(emb, N, n);
-            mm(pw.key_native_type, pw.key_native_data, key, N, NG_HC_DIM, n, cs);
+            mm(pw.key_native_type, pw.key_native_data, key, N, D, n, cs);
             bf16_gemv_fp32_mmvf_multi(emb, pw.value_bf16, ver.ple_val_ + tb * N, N, N, n, cs);
         }
-        const NativePleTokensBuffers pb{ver.ple_nkey_ + (size_t) tb * NG_HC_DIM,  norm, ver.ple_gate_ + tb * HC,
-                                        ver.ple_gated_ + (size_t) tb * NG_HC_DIM, norm, Rt(tb)};
+        const NativePleTokensBuffers pb{ver.ple_nkey_ + (size_t) (tb * D),  norm, ver.ple_gate_ + tb * HC,
+                                        ver.ple_gated_ + (size_t) (tb * D), norm, Rt(tb)};
         native_ple_postops_tokens(key, Rt(tb), ver.ple_val_ + tb * N, ss.ple.hist, pw, pb, n, cs,
                                   ver.hist_snap_ + (size_t) tb * HS);
     } catch (const std::exception& e) {
@@ -1367,7 +1368,7 @@ bool Verifier::capture_commit(std::string& err) {
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
-    const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+    const int64_t HS = (int64_t) NG_HIST * g.hc_dim();
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin commit capture failed";
         return false;
