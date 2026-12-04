@@ -34,7 +34,7 @@ Support for other quants may be added upon request.
 
 ## Install
 
-Extract both archives of a [release](https://github.com/eddoursul/Lamina/releases) for your platform into one folder.
+Extract the archive of a [release](https://github.com/eddoursul/Lamina/releases) for your platform into a folder.
 
 ### MTP
 
