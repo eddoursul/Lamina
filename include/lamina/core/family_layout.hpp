@@ -107,13 +107,14 @@ inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, i
     return true;
 }
 
-/// The first geometry field that differs from the shapes this engine's kernels are built for (ModelGeometry's
-/// defaults, Flash-Next's), as "<what> is <got>, this engine's kernels are built for <want>"; empty when none.
-/// n_expert is a run-time size (the Coder ships 256 experts) and n_vocab the embedding's business; top-k is not
-/// compared here because the qwen4exp guard pins it to the compiled top-10 (geometry_unsupported, which
-/// geometry_from_gguf runs first).
+/// The first geometry field that differs from the shapes this engine's kernels are built for (kCompiledShapes: the
+/// one of the model's width, else Flash-Next's), as "<what> is <got>, this engine's kernels are built for <want>";
+/// empty when none.  The layer count and n_expert are run-time sizes (the Coder ships 256 experts) and n_vocab the
+/// embedding's business; top-k is not compared here because the qwen4exp guard pins it to the shape's
+/// (geometry_unsupported, which geometry_from_gguf runs first).
 inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
-    const ModelGeometry c;
+    const int width_shape = shape_of_width(g.n_embd);
+    const ModelGeometry& c = kCompiledShapes[width_shape >= 0 ? width_shape : kShapeFlashNext];
     if (g.family != c.family)
         return std::string("the model is ") + lamina::model_family_title(g.family) +
                ", this engine's kernels are built "
@@ -125,7 +126,6 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
     };
     const F fields[] = {
         {"embedding_length", g.n_embd, c.n_embd},
-        {"the layer count", g.n_layers, c.n_layers},
         {"full_attention_interval", g.qsa_interval, c.qsa_interval},
         {"ssm.state_size", g.ssm_state_size, c.ssm_state_size},
         {"ssm.group_count", g.ssm_k_heads, c.ssm_k_heads},

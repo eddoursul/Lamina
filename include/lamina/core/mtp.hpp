@@ -10,6 +10,11 @@
 //   R = h + e  ->  attention hyper-connection  ->  QSA attention (own K/V)  ->  MLP hyper-connection  ->
 //   MoE (512 experts, top-10, shared expert)  ->  R += y * 2 sigmoid(inject / hc)  ->  final mixer  ->  head
 //
+// Qwen4-35B-A3B's MTP block comes in its model file (llama.cpp's nextn tensors: eh_proj = [fc_embedding | fc_hidden],
+// enorm, hnorm, hc_head_* the final mixer, the rest a trunk layer's tensors), read into the same forms (load_nextn).
+// Its hidden norm is over all hc x n_embd values as above (SGLang's qwen4_exp_mtp, vLLM's), where llama.cpp's graph
+// takes it per stream (LAMINA_MTP_HNORM=streams: mtp_hnorm_streams).
+//
 // Runtime choices, each a trade of exactness for simplicity that only affects DRAFT quality, never the output
 // (the verify window decides every emitted token):
 //   * the large projections run as Q8_0 through the multi-column MMVQ (`tools/mtp_rt.py` quantizes them);
@@ -51,6 +56,11 @@ struct MtpPromptKv {
     int64_t first_cell = 0;                                    ///< cells before it the window never reaches again
 };
 
+/// LAMINA_MTP_HNORM=streams: the draft layer's hidden input normed over each hyper-connection stream (llama.cpp's
+/// graph) instead of over all hc x n_embd values (SGLang's and vLLM's: the default), the drafts' acceptance measured
+/// both ways; the draft layer and the prompt's K/V pass read it
+bool mtp_hnorm_streams();
+
 class MtpDrafter {
 public:
     MtpDrafter() = default;
@@ -59,8 +69,8 @@ public:
     MtpDrafter& operator=(const MtpDrafter&) = delete;
 
     /// Loads the layer (`path`: its file, the GGUF tools/mtp_rt.py writes, artifact/draft_layer.hpp; or a folder of its
-    /// earlier layout) and allocates the layer's K/V and buffers for up to `max_t` rows.  Call before the VRAM expert
-    /// tier is sized: this takes ~0.9 GB.
+    /// earlier layout; or a qwen4exp GGUF with an MTP block of the model's geometry, load_nextn) and allocates the
+    /// layer's K/V and buffers for up to `max_t` rows.  Call before the VRAM expert tier is sized: this takes ~0.9 GB.
     bool load(const std::string& path, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
               int64_t window = 32768);
     /// The prompt's length: the prompt's K/V skip the cells the attention window can never reach again.
@@ -115,9 +125,25 @@ public:
 private:
     /// load's readers, which leave the same dense buffer, expert blobs and draft vocabulary: the layer's file, or a
     /// folder of the earlier layout (dense.txt with dense.bin, experts.bin, experts.txt when the experts are GGUF
-    /// blocks, draft_vocab.bin), as earlier setups downloaded it and the layer's training writes it
+    /// blocks, draft_vocab.bin), as earlier setups downloaded it and the layer's training writes it, or a model's own
+    /// MTP block (load_nextn)
     bool load_file(const std::string& path, const ModelGeometry& g, uint64_t& dense_bytes, std::string& err);
     bool load_folder(const std::string& dir, const ModelGeometry& g, uint64_t& dense_bytes, std::string& err);
+    /// The MTP block of a qwen4exp GGUF (nextn_predict_layers: the block after the trunk's layers, llama.cpp's
+    /// layout), the model's own file or one holding the block alone (llama.cpp's mtp-*.gguf), in the draft layer's
+    /// forms and names: no draft vocabulary (the whole head)
+    bool load_nextn(const std::string& path, const ModelGeometry& g, uint64_t& dense_bytes, std::string& err);
+    /// A dense tensor on its way to VRAM: the name and kind the layer reads it by, its shape, its bytes
+    struct DenseIn {
+        std::string name, kind;
+        int64_t rows = 0, cols = 0;
+        const uint8_t* data = nullptr;
+        uint64_t bytes = 0;
+    };
+    /// The dense tensors into one VRAM buffer, in their order, each at a 256-byte offset (zeros between)
+    bool put_dense(const std::vector<DenseIn>& in, uint64_t& dense_bytes, std::string& err);
+    /// The routed experts into one VRAM buffer, blob_ bytes each: `fill(e, blob)` writes expert e's
+    bool put_experts(uint64_t n_expert, const std::function<void(uint64_t, uint8_t*)>& fill, std::string& err);
     bool record_forward(int T, int step_row0, cudaStream_t cs, std::string& err);
     /// The layer's front for T rows at step rows [row0, +T): the embedding, the fc projections, the attention
     /// hyper-connection read (R_, inj_, mixed_) and the K/V appended.

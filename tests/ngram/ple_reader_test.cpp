@@ -95,7 +95,8 @@ bool check_rows(ng::PleReader& rd, const std::vector<uint32_t>& rows, uint32_t n
 }
 
 /// EVERY FORMAT OF THE TABLE, END TO END: IQ4_NL and Q8_0 (the model files), Q5_1 and BF16 (unsloth's engram tables),
-/// the types `PleTable::open` takes. A minimal PLE-only GGUF holds `rows` rows of that format's row size, each filled
+/// the types `PleTable::open` takes, in rows of 160 values (Flash-Next's) and of 128 (Qwen4-35B-A3B's). A minimal
+/// PLE-only GGUF holds `rows` rows of that format's row size, each filled
 /// with bytes that encode the row, and every I/O mode must return exactly what `ple_dequant_row` makes of those bytes -
 /// so the row width, the offset and the type have to be right for every format, not only for IQ4_NL.
 struct Format {
@@ -155,8 +156,15 @@ bool open_table(k::PleTable& t, const std::string& path, const k::PleIoOptions& 
     return true;
 }
 
-// `claimed_rows` is the row count the header states; `rows` rows are actually written (equal unless a test lies)
-std::string write_format_table(const std::string& dir, const Format& f, uint32_t rows, uint64_t claimed_rows = 0) {
+/// A row's bytes of `f` at `width` values (Flash-Next's 160: the format's own; Qwen4-35B-A3B's 128: ple_row_bytes')
+uint32_t row_bytes_at(const Format& f, int width) {
+    return width == k::PLE_HEAD_DIM ? f.row_bytes : (uint32_t) k::ple_row_bytes((int) f.gguf_type, width);
+}
+
+// `claimed_rows` is the row count the header states; `rows` rows are actually written (equal unless a test lies);
+// `width` a row's values
+std::string write_format_table(const std::string& dir, const Format& f, uint32_t rows, uint64_t claimed_rows = 0,
+                               int width = k::PLE_HEAD_DIM) {
     const std::string path = dir + "/ple_format_selftest.gguf";
     std::ofstream out(path, std::ios::binary);
     if (!out) {
@@ -172,21 +180,25 @@ std::string write_format_table(const std::string& dir, const Format& f, uint32_t
     std::string head = "GGUF" + le(3u, 4) + le(1ull, 8) + le(1ull, 8);
     head += str("general.architecture") + le(8u, 4) + str("lamina-ple");
     head += str("per_layer_token_embd.weight") + le(2u, 4);
-    head += le((uint64_t) k::PLE_HEAD_DIM, 8) + le(claimed_rows != 0 ? claimed_rows : (uint64_t) rows, 8);
+    head += le((uint64_t) width, 8) + le(claimed_rows != 0 ? claimed_rows : (uint64_t) rows, 8);
     head += le(f.gguf_type, 4) + le(0ull, 8);
     while (head.size() % 32) head += '\0';
     out.write(head.data(), (std::streamsize) head.size());
-    std::vector<uint8_t> r(f.row_bytes);
+    const uint32_t rb = row_bytes_at(f, width);
+    std::vector<uint8_t> r(rb);
     for (uint32_t i = 0; i < rows; ++i) {
-        expected_row(i, f.row_bytes, r.data());
-        out.write((const char*) r.data(), (std::streamsize) f.row_bytes);
+        expected_row(i, rb, r.data());
+        out.write((const char*) r.data(), (std::streamsize) rb);
     }
     out.close();
     return out ? path : std::string();
 }
 
-void format_round_trip(const std::string& dir, const Format& f, uint32_t rows) {
-    const std::string path = write_format_table(dir, f, rows);
+/// `width`: a row's values, Flash-Next's 160 or Qwen4-35B-A3B's 128 (the table's own: PleTable::head_dim)
+void format_round_trip(const std::string& dir, const Format& f, uint32_t rows, int width = k::PLE_HEAD_DIM) {
+    const std::string path = write_format_table(dir, f, rows, 0, width);
+    const uint32_t rb = row_bytes_at(f, width);
+    const size_t row_floats = (size_t) width * sizeof(float);
     if (path.empty()) {
         CHECK(false, "%s: no table was written", f.name);
         return;
@@ -206,28 +218,29 @@ void format_round_trip(const std::string& dir, const Format& f, uint32_t rows) {
         io.cache_rows = 0;
         CHECK(open_table(t, path, io, err), "%s: open in %s mode: %s", f.name, name, err.c_str());
         if (g_fail) break;
-        CHECK(t.rows() == rows, "%s: rows %llu, not %u", f.name, (unsigned long long) t.rows(), rows);
-        std::vector<uint8_t> raw(f.row_bytes);
+        CHECK(t.rows() == rows && t.head_dim() == width, "%s: rows %llu of %d values, not %u of %d", f.name,
+              (unsigned long long) t.rows(), t.head_dim(), rows, width);
+        std::vector<uint8_t> raw(rb);
         float got[k::PLE_HEAD_DIM], ref[k::PLE_HEAD_DIM];
         for (uint32_t r : want) {
             t.read_row(r, got);
-            expected_row(r, f.row_bytes, raw.data());
-            k::ple_dequant_row((int) f.gguf_type, raw.data(), ref);
-            if (std::memcmp(got, ref, sizeof got) != 0) {
+            expected_row(r, rb, raw.data());
+            k::ple_dequant_row((int) f.gguf_type, raw.data(), ref, width);
+            if (std::memcmp(got, ref, row_floats) != 0) {
                 CHECK(false, "%s: %s: row %u differs from the format's own dequantizer", f.name, name, r);
                 break;
             }
         }
-        // the 16-row path a token takes, one batch
+        // the 16-row path a token takes, one batch: head h's values at h x width
         float tok[16 * k::PLE_HEAD_DIM];
         uint32_t rows16[16];
         for (int h = 0; h < 16; ++h) rows16[h] = want[(size_t) h + 2];
         t.gather(rows16, tok);
         for (int h = 0; h < 16; ++h) {
-            expected_row(rows16[h], f.row_bytes, raw.data());
-            k::ple_dequant_row((int) f.gguf_type, raw.data(), ref);
-            CHECK(std::memcmp(tok + (size_t) h * k::PLE_HEAD_DIM, ref, sizeof ref) == 0,
-                  "%s: %s: gather head %d differs", f.name, name, h);
+            expected_row(rows16[h], rb, raw.data());
+            k::ple_dequant_row((int) f.gguf_type, raw.data(), ref, width);
+            CHECK(std::memcmp(tok + (size_t) h * width, ref, row_floats) == 0, "%s: %s: gather head %d differs", f.name,
+                  name, h);
         }
         // a prompt chunk: gather_batch over more rows than one prefetch window (4096), one of them past the table's end
         {
@@ -235,18 +248,18 @@ void format_round_trip(const std::string& dir, const Format& f, uint32_t rows) {
             std::vector<uint32_t> br(nr);
             for (size_t i = 0; i < nr; ++i) br[i] = want[i % want.size()];
             br[5000] = rows + 7;   // out of range: zeros, as read_row gives
-            std::vector<float> bo(nr * k::PLE_HEAD_DIM);
+            std::vector<float> bo(nr * (size_t) width);
             std::string e2;
             CHECK(t.gather_batch(br.data(), nt, bo.data(), e2), "%s: %s: gather_batch: %s", f.name, name, e2.c_str());
             size_t bad = 0;
             for (size_t i = 0; i < nr && !g_fail; ++i) {
                 if (br[i] >= rows) {
-                    for (int d = 0; d < k::PLE_HEAD_DIM; ++d) bad += bo[i * k::PLE_HEAD_DIM + d] != 0.0f;
+                    for (int d = 0; d < width; ++d) bad += bo[i * (size_t) width + (size_t) d] != 0.0f;
                     continue;
                 }
-                expected_row(br[i], f.row_bytes, raw.data());
-                k::ple_dequant_row((int) f.gguf_type, raw.data(), ref);
-                bad += std::memcmp(bo.data() + i * k::PLE_HEAD_DIM, ref, sizeof ref) != 0;
+                expected_row(br[i], rb, raw.data());
+                k::ple_dequant_row((int) f.gguf_type, raw.data(), ref, width);
+                bad += std::memcmp(bo.data() + i * (size_t) width, ref, row_floats) != 0;
             }
             CHECK(bad == 0, "%s: %s: gather_batch differs in %zu rows", f.name, name, bad);
         }
@@ -609,13 +622,14 @@ void all_formats_round_trip(const std::string& dir) {
     for (const Format& f : kFormats) {
         ahead_slots_hold_their_rows(dir, f);
         format_round_trip(dir, f, 2000);
+        format_round_trip(dir, f, 2000, 128);   // Qwen4-35B-A3B's rows
     }
     scattered_tables_are_named(dir);
     mapped_rows_asked_ahead(dir);
     if (g_fail == 0) {
         std::printf("ple formats");
         for (const Format& f : kFormats) std::printf(" %s", f.name);
-        std::printf(" (direct, mmap, ram) vs ple_dequant_row, ");
+        std::printf(" (direct, mmap, ram; rows of 160 and 128 values) vs ple_dequant_row, ");
 #if defined(LAMINA_NATIVE_EXPERTS)
         std::printf("ple_dequant_row vs ggml's to_float, ");
 #endif

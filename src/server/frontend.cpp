@@ -79,9 +79,39 @@ ChatTemplate::ChatTemplate(std::string source, ChatForm form) : source_(std::mov
     const auto tokens = lexer.tokenize(source_);
     prog_ = std::make_unique<jinja::program>(jinja::parse_from_tokens(tokens));
     caps_ = detect_caps();
+    try {   // a system message after an answer: its text in the render
+        const json user = {{"role", "user"}, {"content", "lamina_caps_user"}};
+        late_system_ = render(json::array({user,
+                                           {{"role", "assistant"}, {"content", "lamina_caps_answer"}},
+                                           {{"role", "system"}, {"content", "lamina_caps_late"}},
+                                           user}))
+                           .find("lamina_caps_late") != std::string::npos;
+    } catch (const std::exception&) {   // refused
+    }
+    if (form_.qwen())
+        for (const char* level : {"", "low", "medium", "high", "xhigh"}) {
+            std::string text;
+            try {
+                text = render(json::array({{{"role", "user"}, {"content", "lamina_caps_user"}}}), nullptr, false,
+                              *level ? json{{"reasoning_effort", level}} : json::object());
+            } catch (const std::exception&) {   // a level it refuses
+                continue;
+            }
+            const std::string open = std::string(kImStart) + "system\n";
+            const size_t at = text.find(open), end = text.find(kImEnd, at);
+            if (at != std::string::npos && end != std::string::npos &&
+                text.compare(at + open.size(), 27, "Reasoning effort is set to ") == 0)
+                effort_sentences_[level] = text.substr(at + open.size(), end - at - open.size());
+        }
 }
 
 ChatTemplate::~ChatTemplate() = default;
+
+const std::string& ChatTemplate::effort_sentence(const std::string& level) const {
+    static const std::string none;
+    const auto it = effort_sentences_.find(level);
+    return it == effort_sentences_.end() ? none : it->second;
+}
 
 namespace {
 /// the message of the template's raise_exception() in a runtime error's text, or "" for any other error: the runtime
@@ -93,7 +123,32 @@ std::string refusal_of(const std::string& what) {
     if (at == std::string::npos || (at != 0 && what.compare(at - 2, 2, ": ") != 0)) return "";
     return what.substr(at + kMark.size());
 }
+
+/// a parsed template run on these variables
+std::string run_template(const jinja::program& prog, const std::string& source, const json& messages, const json& tools,
+                         bool add_generation_prompt, const json& kwargs) {
+    jinja::context ctx(source);
+    ctx.set_val("messages", to_jinja(messages));
+    ctx.set_val("tools", to_jinja(tools));
+    ctx.set_val("add_generation_prompt", jinja::mk_val<jinja::value_bool>(add_generation_prompt));
+    if (kwargs.is_object())
+        for (auto it = kwargs.begin(); it != kwargs.end(); ++it) ctx.set_val(it.key(), to_jinja(it.value()));
+    jinja::runtime rt(ctx);
+    const jinja::value results = rt.execute(prog);
+    return jinja::runtime::gather_string_parts(results)->as_string().str();
+}
 }   // namespace
+
+std::optional<std::string> probe_generation_prompt(std::string_view source, const json& kwargs) {
+    try {
+        const std::string src(source);
+        jinja::lexer lexer;
+        const jinja::program prog = jinja::parse_from_tokens(lexer.tokenize(src));
+        return run_template(prog, src, json::array({{{"role", "user"}, {"content", "x"}}}), nullptr, true, kwargs);
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
 
 std::string ChatTemplate::render(const json& messages, const json& tools, bool add_generation_prompt,
                                  const json& kwargs) const {
@@ -109,16 +164,8 @@ std::string ChatTemplate::render(const json& messages, const json& tools, bool a
                           !truthy(jget(m, "tool_calls"));
         if (!drop) msgs.push_back(m);
     }
-    jinja::context ctx(source_);
-    ctx.set_val("messages", to_jinja(msgs));
-    ctx.set_val("tools", to_jinja(tools));
-    ctx.set_val("add_generation_prompt", jinja::mk_val<jinja::value_bool>(add_generation_prompt));
-    if (kwargs.is_object())
-        for (auto it = kwargs.begin(); it != kwargs.end(); ++it) ctx.set_val(it.key(), to_jinja(it.value()));
     try {
-        jinja::runtime rt(ctx);
-        const jinja::value results = rt.execute(*prog_);
-        return jinja::runtime::gather_string_parts(results)->as_string().str();
+        return run_template(*prog_, source_, msgs, tools, add_generation_prompt, kwargs);
     } catch (const std::exception& e) {
         // the template refused the request (raise_exception, e.g. "No messages provided."): a 400 with its message;
         // any other error is the template's own (the server's 500)
@@ -339,10 +386,11 @@ std::vector<MediaRef> media_of(const json& messages) {
 }
 
 json effort_kwargs(const json& value) {
-    // the template knows low, medium and xhigh (its default; "high" means xhigh), and enable_thinking=false for none
+    // Qwen's levels low, medium, high and xhigh (Flash-Next's template reads high as xhigh, its default; Qwen4's high
+    // is its default and xhigh above it), enable_thinking=false for none; a template's own: ChatForm::kwargs
     static const std::map<std::string, std::string> effort = {
         {"none", ""},       {"off", ""},      {"minimal", ""},      {"disabled", ""},
-        {"false", ""},      {"low", "low"},   {"medium", "medium"}, {"high", "xhigh"},
+        {"false", ""},      {"low", "low"},   {"medium", "medium"}, {"high", "high"},
         {"xhigh", "xhigh"}, {"max", "xhigh"}, {"maximum", "xhigh"}};
     if (value.is_null() || (value.is_string() && value.get_ref<const std::string&>().empty())) return json::object();
     if (value.is_boolean() && !value.get<bool>()) return {{"enable_thinking", false}};
@@ -377,7 +425,7 @@ json budget_effort(const json& tokens) {
         return json::object();
     }
     constexpr int64_t kLowBelow = 2048, kMediumBelow = 8192;   // a budget's tokens: the effort it reads as
-    return {{"reasoning_effort", n < kLowBelow ? "low" : n < kMediumBelow ? "medium" : "xhigh"}};
+    return {{"reasoning_effort", n < kLowBelow ? "low" : n < kMediumBelow ? "medium" : "high"}};
 }
 
 // ---- literal tags
@@ -772,7 +820,7 @@ Converted openai_to_messages(const json& req, const ConvertOptions& opt) {
                 merge(r.kwargs, effort_kwargs(it.value()));
             }
         }
-    r.messages = late_system_to_user(r.messages);
+    if (!opt.late_system) r.messages = late_system_to_user(r.messages);
     if (opt.env_to_user) r.messages = env_to_user(std::move(r.messages));
     return r;
 }
@@ -885,7 +933,7 @@ Converted anthropic_to_messages(json& req, const ConvertOptions& opt) {
         // the config's "anthropic_thinking": "on_request": a request that asks for no thinking gets none
         r.kwargs["enable_thinking"] = false;
     }
-    r.messages = late_system_to_user(r.messages);
+    if (!opt.late_system) r.messages = late_system_to_user(r.messages);
     if (opt.env_to_user) r.messages = env_to_user(std::move(r.messages));
     return r;
 }
@@ -1129,14 +1177,14 @@ OutputParser::OutputParser(bool thinking, const json& tools, bool stream_tools, 
 }
 
 std::unique_ptr<OutputParser> make_output_parser(bool blocks, bool thinking, const json& tools, bool stream_tools,
-                                                 bool recover) {
+                                                 bool recover, bool compact) {
     if (blocks) return std::make_unique<BlockParser>(thinking, tools, stream_tools, recover);
-    return std::make_unique<QwenParser>(thinking, tools, stream_tools, recover);
+    return std::make_unique<QwenParser>(thinking, tools, stream_tools, recover, compact);
 }
 
 // ---- Qwen's form
-QwenParser::QwenParser(bool thinking, const json& tools, bool stream_tools, bool recover)
-    : OutputParser(thinking, tools, stream_tools, recover) {
+QwenParser::QwenParser(bool thinking, const json& tools, bool stream_tools, bool recover, bool compact)
+    : OutputParser(thinking, tools, stream_tools, recover), compact_(compact) {
     reset_scan();
 }
 
@@ -1229,11 +1277,13 @@ bool QwenParser::in_code() const {
 }
 
 std::optional<bool> QwenParser::quoted_think_end(size_t i) const {
-    // #537: a </think> right after a quote or backtick and followed by anything but a line break is quoted
+    // #537: a </think> right after a quote or backtick and followed by anything but a line break is quoted; in the
+    // compact flavor, whose answer follows the tag at once, one followed by that quote again
     const char before = i ? buf_[i - 1] : (line_.empty() ? '\0' : line_.back());
     if (before != '"' && before != '\'' && before != '`') return false;
     const size_t a = i + kThinkEnd.size();
     if (a >= buf_.size()) return std::nullopt;
+    if (compact_) return buf_[a] == before;
     return buf_[a] != '\r' && buf_[a] != '\n';
 }
 

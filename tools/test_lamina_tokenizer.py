@@ -209,6 +209,24 @@ class PieceCache(unittest.TestCase):
         self.assertLessEqual(len(t._piece_ids), 5)
 
 
+class IgnoreMerges(unittest.TestCase):
+    """The byte tokens, "ab" (the one merge) and "abc" (no merge makes it): under qwen4 and inkling2 a piece that is
+    a token is that token (llama.cpp's ignore_merges), under qwen35 the merges' tokens (tests/server/tokenizer_test)."""
+
+    def test_a_piece_that_is_a_token(self):
+        tokens = [ST.BYTE_TO_UNICODE[b] for b in range(256)] + ["ab", "abc"]
+        ab, abc, c, nl = 256, 257, tokens.index("c"), tokens.index(ST.BYTE_TO_UNICODE[10])
+        for pre in ("qwen4", "inkling2", "qwen35"):
+            t = ST.Tokenizer(tokens, ["a b"], pre=pre)
+            whole = pre != "qwen35"
+            self.assertEqual(t.ignore_merges, whole)
+            self.assertEqual(t.encode("ab"), [ab])
+            for _ in range(2):   # the piece cache cold and warm
+                self.assertEqual(t.encode("abc"), [abc] if whole else [ab, c])
+            self.assertEqual(t.encode("abcd"), [ab, c, tokens.index("d")])
+            self.assertEqual(t.encode("abc\nabc"), [abc, nl, abc] if whole else [ab, c, nl, ab, c])
+
+
 class ByteCache(unittest.TestCase):
     def test_decode_before_encode_cold_and_warm(self):
         t = toy()

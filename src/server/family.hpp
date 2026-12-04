@@ -1,6 +1,7 @@
 // src/server/family.hpp - what the server knows of each model family, in one table: the name it serves under, the
 // preset -m builds from, the model card's sampling, where its engine lends VRAM to the image encoder, where its drafts
-// come from.
+// come from. A family is a file's architecture, but for qwen4exp's two models: Qwen3.8-Flash-Next and Qwen4-35B-A3B
+// ("qwen4", told apart by their width) run the same engine path under facts of their own.
 #pragma once
 
 #include "json.hpp"
@@ -14,7 +15,7 @@ namespace lamina {
 enum class DraftSource {
     kNone,         ///< none the server knows of (a family it does not know)
     kDraftLayer,   ///< Qwen3.8-Flash-Next: its draft layer's file, beside the model (resolve_draft_layer)
-    kMtpBlock,     ///< Qwen3.6, Qwen3.8-27B: the file's MTP block
+    kMtpBlock,     ///< Qwen3.6, Qwen3.8-27B, Qwen4-35B-A3B: the file's MTP block
     kDSpark,       ///< Inkling 2: a DSpark drafter beside the model, asked for by default (resolve_drafter)
     kDFly2,        ///< Hy4-flash: DFly2 beside the model, else the file's MTP block, where drafts are asked for
 };
@@ -30,8 +31,15 @@ struct FamilyFacts {
     bool expert_tiers;   ///< its cards after the first hold the experts used most (lamina check's words)
 };
 
+/// Qwen4-35B-A3B's key in the table (family_key)
+inline constexpr const char* kQwen4Family = "qwen4";
+/// a model file's key in the table: its general.architecture, kQwen4Family for a qwen4exp file of Qwen4-35B-A3B's
+/// width (`n_embd`, <arch>.embedding_length)
+std::string family_key(const std::string& arch, int64_t n_embd);
+
 /// a family's facts; a family the server does not know has Qwen3.8-Flash-Next's name and no preset, sampling or drafts
 const FamilyFacts& family_facts(ModelFamily family);
-inline const FamilyFacts& family_facts(const std::string& arch) { return family_facts(model_family_from_arch(arch)); }
+/// a key's facts (family_key's, or an architecture: qwen4exp's are Qwen3.8-Flash-Next's)
+const FamilyFacts& family_facts(const std::string& key);
 
 }   // namespace lamina

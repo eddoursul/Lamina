@@ -370,6 +370,7 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
                     return 2;
                 }
             } else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
+            else if (a == "--no-mtp") o.no_mtp = true;
             else if (a == "--main-gpu") {
                 o.main_gpu_name = next("--main-gpu");
                 last_main = i;

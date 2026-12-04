@@ -133,7 +133,7 @@ bool read_hadamard(const lamina::GgufFile& meta, int64_t n_layers, lamina::kerne
     }
     h.roles.assign((size_t) n_layers, 0);
     for (const lamina::MetaValue& n : names->items) {
-        if (past_trunk(n.s)) continue;   // an in-file MTP block's experts, which are not read
+        if (past_trunk(n.s, n_layers)) continue;   // an in-file MTP block's experts, which the trunk does not read
         static const struct {
             const char* suffix;
             uint8_t bit;
@@ -230,14 +230,14 @@ int form_of(const std::string& name) {
 /// engine serves from the GGUF (the prefill dequantizes each of them, dequant_f16)
 bool mmvq_type(uint32_t type) { return lamina::kernels::native_mmvq_supported((int) type); }
 
-/// native_problem: why the engine cannot serve the quantized tensor `name` from the GGUF, or "".  The embedding's
-/// types are NativeEmbed's (iq_supported, as model_check's).
-std::string native_problem(const std::string& name, uint32_t type) {
+/// native_problem: why the engine cannot serve the quantized tensor `name` of a model of `n_layers` trunk layers from
+/// the GGUF, or "".  The embedding's types are NativeEmbed's (iq_supported, as model_check's).
+std::string native_problem(const std::string& name, uint32_t type, int64_t n_layers) {
     bool served = false;
     if (name == "token_embd.weight") {
         if (lamina::kernels::iq_supported((int) type)) return {};
         served = true;
-    } else if (name == "output.weight" || native_dense_name(name, true)) {
+    } else if (name == "output.weight" || native_dense_name(name, true, n_layers)) {
         if (mmvq_type(type)) return {};
         served = true;
     }
@@ -394,11 +394,13 @@ bool PackImage::build(const std::string& gguf_first_shard, PackImage& out, std::
         // its file
         img.shards_ = lamina::gguf_split_paths(gguf_first_shard);
         const lamina::GgufModel model(img.shards_);
+        // the trunk's layers: an in-file MTP block after them is the draft layer's (core/mtp.hpp), not the pack's
+        const int64_t trunk = trunk_layers(model.meta());
         for (size_t s = 0; s < model.size(); ++s) {
             const GgufFile& g = model.shard(s);
             const uint64_t payload = g.file_size() - g.data_start();
             for (const TensorInfo& t : g.tensors()) {
-                if (past_trunk(t.name)) continue;   // an in-file MTP block, which this path does not read
+                if (past_trunk(t.name, trunk)) continue;
                 uint64_t size = 0;
                 if (!expected_bytes(t, size) || t.offset > payload || size > payload - t.offset) {
                     err = file_name(g.path()) + ": unsupported or truncated tensor " + t.name;
@@ -412,7 +414,7 @@ bool PackImage::build(const std::string& gguf_first_shard, PackImage& out, std::
         bool experts = false;
         for (size_t s = 0; s < model.size(); ++s)
             for (const TensorInfo& t : model.shard(s).tensors()) {
-                if (!is_expert(t.name) || past_trunk(t.name)) continue;
+                if (!is_expert(t.name) || past_trunk(t.name, trunk)) continue;
                 const size_t dot = t.name.find('.', 4);
                 const std::string num = t.name.substr(4, dot - 4);
                 if (num.empty() || num.size() > 6 || num.find_first_not_of("0123456789") != std::string::npos) {
@@ -444,6 +446,7 @@ bool PackImage::build(const std::string& gguf_first_shard, PackImage& out, std::
         static const char* const roles[3] = {"gate", "up", "down"};
         std::string lines;
         uint64_t total = 0;
+        uint64_t n_embd = 0, n_ff = 0;   // an expert's input and hidden widths: gate and up [n_embd, n_ff], down's
         for (int64_t l = 0; l < n_layers; ++l) {
             const TensorInfo* ts[3] = {};
             std::string missing;
@@ -470,6 +473,16 @@ bool PackImage::build(const std::string& gguf_first_shard, PackImage& out, std::
                 err = "layer " + std::to_string(l) + ": gate and up differ in type";
                 return false;
             }
+            if (l == 0) {
+                n_embd = ts[0]->shape[0];
+                n_ff = ts[0]->shape[1];
+            }
+            if (ts[0]->shape[0] != n_embd || ts[1]->shape[0] != n_embd || ts[2]->shape[1] != n_embd ||
+                ts[0]->shape[1] != n_ff || ts[1]->shape[1] != n_ff || ts[2]->shape[0] != n_ff) {
+                err = "layer " + std::to_string(l) + ": its experts are not [" + std::to_string(n_embd) + ", " +
+                      std::to_string(n_ff) + "] gate and up and a down projection back, as layer 0's";
+                return false;
+            }
             if (ts[0]->type == GgmlType::NVFP4 || ts[2]->type == GgmlType::NVFP4) {
                 // (the GGUF keeps these experts' scales beside their blobs, which the pack's layout has no room for)
                 err = "layer " + std::to_string(l) + ": NVFP4 experts, whose scales this path's pack does not take";
@@ -488,7 +501,8 @@ bool PackImage::build(const std::string& gguf_first_shard, PackImage& out, std::
             total += blob * (uint64_t) n_expert;
         }
         img.experts_ = "# lamina native experts v3: layer gu_type d_type offset blob_bytes (n_expert " +
-                       std::to_string(n_expert) + ", total " + std::to_string(total) +
+                       std::to_string(n_expert) + ", n_embd " + std::to_string(n_embd) + ", n_ff " +
+                       std::to_string(n_ff) + ", total " + std::to_string(total) +
                        "; the engine takes the "
                        "experts from " +
                        img.source_ + " by tensor name)\n" + lines;
@@ -506,6 +520,14 @@ bool PackImage::build(const std::string& gguf_first_shard, PackImage& out, std::
                       "; this engine rotates the trellis formats, and only them";
                 return false;
             }
+        }
+        // (the trellis kernels and their rotation are Flash-Next's widths')
+        if (img.hadamard_.any() &&
+            (n_embd != (uint64_t) lamina::kernels::cpu::H || n_ff != (uint64_t) lamina::kernels::cpu::FF)) {
+            err = "prism.hadamard: this engine rotates experts of Flash-Next's widths (" +
+                  std::to_string(lamina::kernels::cpu::H) + ", " + std::to_string(lamina::kernels::cpu::FF) +
+                  ") alone, and these are " + std::to_string(n_embd) + " and " + std::to_string(n_ff);
+            return false;
         }
         if (img.hadamard_.any() && (img.hadamard_.signs.count((int) lamina::kernels::cpu::H) == 0 ||
                                     img.hadamard_.signs.count((int) lamina::kernels::cpu::FF) == 0)) {
@@ -527,7 +549,7 @@ bool PackImage::build(const std::string& gguf_first_shard, PackImage& out, std::
         std::vector<std::string> problems;
         for (size_t s = 0; s < model.size(); ++s)
             for (const TensorInfo& t : model.shard(s).tensors()) {
-                if (is_expert(t.name) || t.name == "per_layer_token_embd.weight" || past_trunk(t.name))
+                if (is_expert(t.name) || t.name == "per_layer_token_embd.weight" || past_trunk(t.name, trunk))
                     continue;   // the PLE table, an in-file MTP block
                 if (t.shape.size() > 2) {
                     err = "tensor " + t.name + " has " + std::to_string(t.shape.size()) +
@@ -536,9 +558,10 @@ bool PackImage::build(const std::string& gguf_first_shard, PackImage& out, std::
                 }
                 const int form = form_of(t.name);
                 const bool native =
-                    !is_float(t.type) && (form < 0 || (t.name == "blk.1.ple_key.weight" && mmvq_type(t.type)));
+                    !is_float(t.type) && (form < 0 || (ends_with(t.name, ".ple_key.weight") &&
+                                                       starts_with(t.name, "blk.") && mmvq_type(t.type)));
                 if (native) {
-                    std::string why = native_problem(t.name, t.type);
+                    std::string why = native_problem(t.name, t.type, trunk);
                     if (!why.empty()) problems.push_back(std::move(why));
                 } else if (!is_float(t.type) && !dequantizable(t.type)) {
                     problems.push_back(t.name + " is " + type_str(t.type) +

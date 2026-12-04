@@ -6,6 +6,7 @@
 #include "lamina/kernels/gdn_norm.cuh"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/mrope.hpp"
+#include "lamina/kernels/native_router.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/kernels/warp.cuh"
 #include "lamina/prefill/kernels.hpp"
@@ -35,19 +36,27 @@ using lamina::kernels::mma16816;
 using lamina::kernels::mma16816_bf16;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
-constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
-constexpr int S = 128, HK = 16, HV = 48, C = 10240;
-constexpr int NH = 24, NKV = 2, HD = 256;   // the attention's query and K/V heads, a head's width
-constexpr int NE = 512, TOPK = 10;          // the routed experts, those a token takes
-static_assert(N == lamina::core::kCompiledGeometry.n_embd && HC == lamina::core::kCompiledGeometry.hc &&
-                  LR == lamina::core::kCompiledGeometry.hc_lr && S == lamina::core::kCompiledGeometry.ssm_state_size &&
-                  HK == lamina::core::kCompiledGeometry.ssm_k_heads &&
-                  HV == lamina::core::kCompiledGeometry.ssm_v_heads &&
-                  C == lamina::core::kCompiledGeometry.ssm_conv_channels &&
-                  NH == lamina::core::kCompiledGeometry.n_head && NKV == lamina::core::kCompiledGeometry.n_head_kv &&
-                  HD == lamina::core::kCompiledGeometry.head_dim && NE == lamina::core::kCompiledGeometry.n_expert &&
-                  TOPK == lamina::core::kCompiledGeometry.n_expert_used,
-              "the prompt path's kernels are compiled for core/geometry.hpp");
+// the widths every compiled shape shares (core/geometry.hpp): streams, the GDN state, its key heads, the K/V heads, a
+// head's width
+constexpr int HC = 4, S = 128, HK = 16, NKV = 2, HD = 256;
+constexpr bool shared_widths() {
+    for (const lamina::core::ModelGeometry& g : lamina::core::kCompiledShapes)
+        if (g.hc != HC || g.ssm_state_size != S || g.ssm_k_heads != HK || g.n_head_kv != NKV || g.head_dim != HD)
+            return false;
+    return true;
+}
+static_assert(shared_widths(), "the prompt path's kernels are compiled for core/geometry.hpp");
+// and those of compiled shape SH: the kernels that fix one are templates of SH
+template <int SH> struct Dims {
+    static constexpr int N = (int) lamina::core::kCompiledShapes[SH].n_embd, D = N * HC;
+    static constexpr int LR = (int) lamina::core::kCompiledShapes[SH].hc_lr;
+    static constexpr int HV = (int) lamina::core::kCompiledShapes[SH].ssm_v_heads;        // GDN value heads
+    static constexpr int C = (int) lamina::core::kCompiledShapes[SH].ssm_conv_channels;   // the conv's channels
+    static constexpr int NH = (int) lamina::core::kCompiledShapes[SH].n_head;             // query heads
+    static constexpr int FF = (int) lamina::core::kCompiledShapes[SH].n_ff;               // a routed expert's width
+    static constexpr int FF_SH = (int) lamina::core::kCompiledShapes[SH].n_ff_shexp;      // the shared expert's
+    static_assert(C == 2 * HK * S + HV * S && HV % HK == 0 && C % 256 == 0, "the GDN's heads and channels");
+};
 namespace ce = lamina::kernels::cpu;   // the experts' blob (cpu/expert.hpp)
 
 __device__ __forceinline__ uint16_t bf(float f) { return lamina::kernels::bf16_from_f32(f); }
@@ -68,11 +77,22 @@ void check(const char* what) {
     }
 }
 unsigned blocks_for(int64_t n, int t = 256) { return (unsigned) ((n + t - 1) / t); }
+// f(the shape as a std::integral_constant, which converts to the index at compile time: `kernel<sh>`) for a compiled
+// shape's index, else the prompt path stops: a kernel of another shape's widths would read past its rows
+template <class F> void on_shape(int shape, const char* what, F&& f) {
+    if (shape < 0 || shape >= lamina::core::kShapeCount) {
+        std::fprintf(stderr, "prefill %s: no compiled shape %d\n", what, shape);
+        std::exit(1);
+    }
+    lamina::core::with_shape(shape, f);
+}
 
 // ---------------------------------------------------------------- hyper-connection
 constexpr int kGrNormThreads = 256;   // the GR norms' block: their reduction order, rs's bits
+template <int SH>
 __global__ void gr_norm_kernel(const float* __restrict__ R, const float* __restrict__ w, float eps,
                                float* __restrict__ xn, uint16_t* __restrict__ xn16) {
+    constexpr int N = Dims<SH>::N;
     __shared__ float sh[32];
     const int64_t row = blockIdx.x;   // t * 4 + c
     const int c = (int) (row % HC);
@@ -88,8 +108,10 @@ __global__ void gr_norm_kernel(const float* __restrict__ R, const float* __restr
 }
 // gr_norm_kernel's row scale and BF16 image; gr_mix_r_kernel recomputes r * rs * w in the same order, so the FP32
 // copy of the normalized rows is neither written nor read
+template <int SH>
 __global__ void gr_norm_rs_kernel(const float* __restrict__ R, const float* __restrict__ w, float eps,
                                   float* __restrict__ rs_out, uint16_t* __restrict__ xn16) {
+    constexpr int N = Dims<SH>::N;
     __shared__ float sh[32];
     const int64_t row = blockIdx.x;   // t * 4 + c
     const int c = (int) (row % HC);
@@ -100,9 +122,11 @@ __global__ void gr_norm_rs_kernel(const float* __restrict__ R, const float* __re
     if (threadIdx.x == 0) rs_out[row] = rs;
     for (int d = threadIdx.x; d < N; d += blockDim.x) xn16[row * N + d] = bf(r[d] * rs * w[c * N + d]);
 }
+template <int SH>
 __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
                                 const float* __restrict__ g, float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
                                 int64_t T, uint16_t* __restrict__ mixed_h) {
+    constexpr int N = Dims<SH>::N, D = Dims<SH>::D;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
     const int64_t t = i / N, d = i % N;
@@ -118,21 +142,23 @@ __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __rest
     if (mixed16) mixed16[i] = bf(s);
     if (mixed_h) mixed_h[i] = hf(s);
 }
-// The read's up projection (lo16 . w_up^T, BF16 in, FP32 sums over K = 320) with gr_mix_r_kernel as its epilogue
-// (upstream's gr_upmix_cuda_kernel, cffe31d4): `gated` (T x 10240 FP32) is neither written nor read back.  A block: 128
-// tokens x 32 columns x the 4 streams, K in slices of 32 (cp.async, double-buffered); 8 warps of 32 tokens x 16 columns
-// x 4 streams on mma.m16n8k16 (ldmatrix), K summed in order as the product's kernel does where it keeps K whole
-// (gr_upmix_parity checks those T); a lane then mixes its (token, column) pairs of all 4 streams in registers in
+// The read's up projection (lo16 . w_up^T, BF16 in, FP32 sums over K = hc_lr) with gr_mix_r_kernel as its epilogue
+// (upstream's gr_upmix_cuda_kernel, cffe31d4): `gated` (T x hc x n_embd FP32) is neither written nor read back.  A
+// block: 128 tokens x 32 columns x the 4 streams, K in slices of 32 (cp.async, double-buffered); 8 warps of 32 tokens x
+// 16 columns x 4 streams on mma.m16n8k16 (ldmatrix), K summed in order as the product's kernel does where it keeps K
+// whole (gr_upmix_parity checks those T); a lane then mixes its (token, column) pairs of all 4 streams in registers in
 // gr_mix_r_kernel's order.  PF: the epilogue's R rows are asked into L2 at the start, where the L2 holds those of the
 // blocks in flight (the 5070 Ti's 48 MB: 1.71x the pair at 2048 tokens against 1.41x without; on the 3090's 6 MB it
 // costs 8%).  The last tile's missing rows are zeros (a cp.async of 0 bytes): read from one row, they ran 2-3x slower.
 constexpr int UM_BM = 128, UM_BD = 32, UM_KC = 32, UM_LD = UM_KC + 8;   // tokens, columns a stream, k a slice, a row
 constexpr int kUpmixThreads = 256;   // gr_upmix_kernel's block: 8 warps, 4 by 2 over its tile
-template <bool PF>
+template <int SH, bool PF>
 __global__ void __launch_bounds__(kUpmixThreads, 2)
 gr_upmix_kernel(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ wu, const float* __restrict__ R,
                 const float* __restrict__ rs, const float* __restrict__ w, float* __restrict__ mixed,
                 uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h, int64_t T) {
+    constexpr int N = Dims<SH>::N, D = Dims<SH>::D, LR = Dims<SH>::LR;
+    static_assert(N % UM_BD == 0 && LR % UM_KC == 0, "whole column tiles and K slices");
     __shared__ __align__(16) uint16_t sA[2][UM_BM][UM_LD];
     __shared__ __align__(16) uint16_t sB[2][HC * UM_BD][UM_LD];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 1, wn = warp & 1;
@@ -231,11 +257,13 @@ gr_upmix_kernel(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ 
 // gr_write_kernel for one row (t, c), then gr_norm_rs_kernel's reduction over it with the next read's norm weights:
 // the same thread-to-element mapping (kGrNormThreads threads and stride) and block_sum, so rs and the BF16 image are
 // the same bits, and R is not read back
-constexpr int GRW_PER = N / kGrNormThreads;
+template <int SH>
 __global__ void __launch_bounds__(kGrNormThreads)
 gr_write_norm_rs_kernel(float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj,
                         int64_t inj_ld, const float* __restrict__ w, float eps, float* __restrict__ rs_out,
                         uint16_t* __restrict__ xn16, const uint16_t* __restrict__ partial) {
+    constexpr int N = Dims<SH>::N, GRW_PER = N / kGrNormThreads;
+    static_assert(N % kGrNormThreads == 0, "a row in whole strides");
     __shared__ float sh[32];
     const int64_t row = blockIdx.x;   // t * 4 + c
     const int64_t t = row / HC;
@@ -267,8 +295,10 @@ __global__ void gr_silu_kernel(const float* __restrict__ lo, uint16_t* __restric
     const float x = lo[i] / (float) HC;
     lo16[i] = bf(x / (1.0f + __expf(-x)));
 }
+template <int SH>
 __global__ void gr_mix_kernel(const float* __restrict__ xn, const float* __restrict__ g, float* __restrict__ mixed,
                               uint16_t* __restrict__ mixed16, int64_t T, uint16_t* __restrict__ mixed_h) {
+    constexpr int N = Dims<SH>::N, D = Dims<SH>::D;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
     const int64_t t = i / N, d = i % N;
@@ -283,15 +313,18 @@ __global__ void gr_mix_kernel(const float* __restrict__ xn, const float* __restr
     if (mixed16) mixed16[i] = bf(s);
     if (mixed_h) mixed_h[i] = hf(s);
 }
+template <int SH>
 __global__ void gr_write_kernel(float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj,
                                 int64_t inj_ld, int64_t T, const uint16_t* __restrict__ partial) {
+    constexpr int N = Dims<SH>::N, D = Dims<SH>::D;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * D) return;
     const int64_t t = i / D, c = (i % D) / N, d = i % N;
     const float b = partial ? bo[t * N + d] + __half2float(__ushort_as_half(partial[t * N + d])) : bo[t * N + d];
     R[i] = fmaf(b, 2.0f * sigm(inj[t * inj_ld + c] / (float) HC), R[i]);
 }
-__global__ void gr_broadcast_kernel(const float* __restrict__ e, float* __restrict__ R, int64_t T) {
+template <int SH> __global__ void gr_broadcast_kernel(const float* __restrict__ e, float* __restrict__ R, int64_t T) {
+    constexpr int N = Dims<SH>::N, D = Dims<SH>::D;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * D) return;
     const int64_t t = i / D, d = i % N;
@@ -299,9 +332,11 @@ __global__ void gr_broadcast_kernel(const float* __restrict__ e, float* __restri
 }
 
 // ---------------------------------------------------------------- GDN
+template <int SH>
 __global__ void gdn_gates_kernel(const float* __restrict__ ab, const float* __restrict__ dt,
                                  const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta,
                                  int64_t T) {
+    constexpr int HV = Dims<SH>::HV;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * HV) return;
     const int64_t t = i / HV, h = i % HV;
@@ -310,7 +345,9 @@ __global__ void gdn_gates_kernel(const float* __restrict__ ab, const float* __re
     beta[i] = sigm(ab[t * 2 * HV + HV + h]);
 }
 // The conv history after a chunk: its last three inputs, older ones moved up when the chunk is shorter.
+template <int SH>
 __global__ void gdn_conv_hist_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int64_t T) {
+    constexpr int C = Dims<SH>::C;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const float old[3] = {hist[c * 3], hist[c * 3 + 1], hist[c * 3 + 2]};
@@ -322,10 +359,11 @@ __global__ void gdn_conv_hist_kernel(float* __restrict__ hist, const float* __re
 }
 // y16 = rmsnorm(o) * gamma * sigmoid(z) per (token, head) in FP16 (the out projection's input), from o in y; with
 // Y32 its FP32 value too, in place over o
-template <bool Y32>
+template <int SH, bool Y32>
 __global__ void __launch_bounds__(S) gdn_norm_kernel(float* __restrict__ y, const float* __restrict__ z,
                                                      const float* __restrict__ gamma, float eps,
                                                      uint16_t* __restrict__ y16) {
+    constexpr int HV = Dims<SH>::HV;
     __shared__ float wsum[S / 32];
     const size_t i = ((size_t) blockIdx.y * HV + blockIdx.x) * S + threadIdx.x;
     const float oc = y[i];
@@ -336,6 +374,8 @@ __global__ void __launch_bounds__(S) gdn_norm_kernel(float* __restrict__ y, cons
 }
 
 // ---------------------------------------------------------------- MoE
+// a template of the routing (NE experts, TOPK a token: lamina::kernels::with_routing)
+template <int NE, int TOPK>
 __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ wout,
                              int64_t T) {
     const int64_t t = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -413,17 +453,21 @@ __global__ void blob_dequant_kernel(const uint8_t* __restrict__ blob, uint16_t* 
         }
     }
 }
+template <int SH>
 __global__ void swiglu_il_kernel(const float* __restrict__ gu, uint16_t* __restrict__ h16, int64_t n) {
+    constexpr int FF = Dims<SH>::FF;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n * ce::FF) return;
-    const int64_t r = i / ce::FF, k = i % ce::FF;
-    const float g = gu[r * 2 * ce::FF + 2 * k], u = gu[r * 2 * ce::FF + 2 * k + 1];
+    if (i >= n * FF) return;
+    const int64_t r = i / FF, k = i % FF;
+    const float g = gu[r * 2 * FF + 2 * k], u = gu[r * 2 * FF + 2 * k + 1];
     h16[i] = hf_sat(g / (1.0f + __expf(-g)) * u);
 }
+template <int SH>
 __global__ void swiglu_pair_kernel(const float* __restrict__ g, const float* __restrict__ u, uint16_t* __restrict__ h16,
                                    int64_t n) {
+    constexpr int FF = Dims<SH>::FF_SH;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n * ce::FF) return;
+    if (i >= n * FF) return;
     const float a = g[i];
     h16[i] = hf_sat(a / (1.0f + __expf(-a)) * u[i]);
 }
@@ -448,13 +492,17 @@ __global__ void gather_rows16_f32_kernel(const uint16_t* __restrict__ x, const i
     o[0] = make_float4(a.x, a.y, b.x, b.y);
     o[1] = make_float4(c.x, c.y, d.x, d.y);
 }
+template <int SH>
 __global__ void moe_shared_gate_kernel(float* __restrict__ x, const float* __restrict__ sg, int64_t T) {
+    constexpr int N = Dims<SH>::N;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
     x[i] = x[i] * sigm(sg[i / N]);
 }
+template <int SH>
 __global__ void moe_scatter_add_kernel(float* __restrict__ sum, const float* __restrict__ rows,
                                        const float* __restrict__ w, const int32_t* __restrict__ src, int64_t n) {
+    constexpr int N = Dims<SH>::N;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * N) return;
     const int64_t r = i / N, d = i % N;
@@ -488,14 +536,17 @@ __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, i
     p[pair] = a * c - b * s;
     p[pair + 32] = a * s + b * c;
 }
-__global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
+template <int SH> __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
+    constexpr int NH = Dims<SH>::NH;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * NH * HD) return;
     const int64_t t = i / (NH * HD), h = (i / HD) % NH, d = i % HD;
     q[i] = qf[t * NH * 2 * HD + h * 2 * HD + d];
 }
+template <int SH>
 __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __restrict__ qf, uint16_t* __restrict__ o16,
                                  int64_t T) {
+    constexpr int NH = Dims<SH>::NH;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * NH * HD) return;
     const int64_t t = i / (NH * HD), h = (i / HD) % NH, d = i % HD;
@@ -559,43 +610,47 @@ __global__ void to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict
 //   B_t = beta_t (v_t - exp(gamma_t) S0^T k_t),   D = T B (the delta rule's corrections),
 //   o_t = exp(gamma_t) S0^T q_t + sum_{i <= t} exp(gamma_t - gamma_i) (q_t.k_i) D_i,
 //   S = exp(gamma_L) S0 + sum_t exp(gamma_L - gamma_t) k_t D_t^T.
-// gdn_chunk_kernel: a block per key head and GCW value columns, chunk after chunk.  Six walk warps, a value head and 16
-// columns each: the state slice S^T [16 x 128] in FP32 registers as mma accumulators, every product an m16n8k16 FP16
-// mma with FP32 sums (an accumulator tile pair is the next mma's A operand), K and Q through ldmatrix.  Two prep warps
-// a chunk ahead: K K^T, Q K^T (from hi + lo FP16 halves: the FP32 dots' precision), T, P and the scales, K and Q in
-// FP16.  Two loader warps two chunks ahead (cp.async).  One barrier a chunk: the walk warps only compute.
-constexpr int VPK = HV / HK;                                  // value heads a key head
-constexpr int GCL = 16;                                       // tokens a chunk
-constexpr int GCW = 32;                                       // value columns a block
-constexpr int GKP = S + 8;                                    // padded FP32 K / Q rows: a half-warp's
-                                                              // 64-bit loads on distinct banks
-constexpr int GKH = S + 8;                                    // padded FP16 K / Q rows: ldmatrix's 8
-                                                              // rows on distinct 16-byte bank groups
-constexpr int GTP = GCL + 8;                                  // padded FP16 T / P rows
-constexpr int GVP = GCW + 4;                                  // padded V rows
-constexpr int GWALK = 32 * 2 * VPK, GPREP = 64, GLOAD = 64;   // the block's threads: walk, prep, loaders
-struct alignas(16) GdnIn {                                    // the loaders' K, Q, gates and
-                                                              // betas: chunk c in buffer c % 2
+// gdn_chunk_kernel: a block per key head and GCW value columns, chunk after chunk.  Two walk warps a value head of the
+// key head's VPK (Flash-Next's six, Qwen4-35B-A3B's four), 16 columns each: the state slice S^T [16 x 128] in FP32
+// registers as mma accumulators, every product an m16n8k16 FP16 mma with FP32 sums (an accumulator tile pair is the
+// next mma's A operand), K and Q through ldmatrix.  Two prep warps a chunk ahead: K K^T, Q K^T (from hi + lo FP16
+// halves: the FP32 dots' precision), T, P and the scales, K and Q in FP16.  Two loader warps two chunks ahead
+// (cp.async).  One barrier a chunk: the walk warps only compute.  The buffers are templates of VPK.
+constexpr int GCL = 16;                 // tokens a chunk
+constexpr int GCW = 32;                 // value columns a block
+constexpr int GKP = S + 8;              // padded FP32 K / Q rows: a half-warp's 64-bit loads on distinct banks
+constexpr int GKH = S + 8;              // padded FP16 K / Q rows: ldmatrix's 8 rows on distinct 16-byte bank groups
+constexpr int GTP = GCL + 8;            // padded FP16 T / P rows
+constexpr int GVP = GCW + 4;            // padded V rows
+constexpr int GPREP = 64, GLOAD = 64;   // the block's threads beside the walk's: prep, loaders
+template <int VPK> struct alignas(16) GdnIn {   // the loaders' K, Q, gates and betas: chunk c in buffer c % 2
     float k[GCL][GKP], q[GCL][GKP];
     float gate[VPK][GCL], beta[VPK][GCL];
 };
-struct alignas(16) GdnV {   // V: c % 2, a chunk ahead
+template <int VPK> struct alignas(16) GdnV {   // V: c % 2, a chunk ahead
     float v[VPK][GCL][GVP];
 };
 struct alignas(16) GdnTps {   // a value head's chunk
     __half t[GCL][GTP], p[GCL][GTP];
     float s[64];   // exp(gamma_t), exp(gamma_L - gamma_t), beta_t, exp(gamma_L)
 };
-struct alignas(16) GdnOut {   // the prep's: c % 3
+template <int VPK> struct alignas(16) GdnOut {   // the prep's: c % 3
     __half k[GCL][GKH], q[GCL][GKH];
     GdnTps tp[VPK];
 };
-struct alignas(16) GdnScratch {   // the prep's working set
+template <int VPK> struct alignas(16) GdnScratch {   // the prep's working set
     float kk[GCL][GCL + 1], qk[GCL][GCL + 1];
     float a[VPK][GCL][GCL + 1];
     float gm[VPK][GCL];
 };
-constexpr int GDN_SMEM = 2 * sizeof(GdnIn) + 2 * sizeof(GdnV) + 3 * sizeof(GdnOut) + sizeof(GdnScratch);
+// compiled shape SH's: VPK value heads a key head, the walk's threads, the block's, its shared memory
+template <int SH> struct Gdn {
+    static constexpr int HV = Dims<SH>::HV, C = Dims<SH>::C, VPK = HV / HK;
+    static constexpr int GWALK = 32 * 2 * VPK, THREADS = GWALK + GPREP + GLOAD;
+    static constexpr int SMEM =
+        2 * sizeof(GdnIn<VPK>) + 2 * sizeof(GdnV<VPK>) + 3 * sizeof(GdnOut<VPK>) + sizeof(GdnScratch<VPK>);
+    static_assert(VPK <= 4 && (VPK * GCL * (GCW / 4)) % GLOAD == 0, "the prep's 64 threads, the loaders' V rows");
+};
 __device__ __forceinline__ void gsplit(float x, float y, uint32_t& hi, uint32_t& lo) {   // x ~ hi + lo / 2^11
     const __half2 h = __floats2half2_rn(x, y);
     const float2 f = __half22float2(h);
@@ -624,7 +679,8 @@ __device__ __forceinline__ float gex2(float x) {   // 2^x, subnormal results flu
 
 // prep warp 0: K K^T from FP16 K, which it keeps for the walk; prep warp 1: Q K^T as hi(Q) hi(K) with FP32 sums plus
 // (hi(Q) lo(K) + lo(Q) hi(K)) / 2^11 with FP16 sums (twice the rate), keeping hi(Q)
-template <bool QK> __device__ __forceinline__ void gdn_dots(const GdnIn& in, GdnOut& out, GdnScratch& x, int lane) {
+template <int VPK, bool QK>
+__device__ __forceinline__ void gdn_dots(const GdnIn<VPK>& in, GdnOut<VPK>& out, GdnScratch<VPK>& x, int lane) {
     const int g = lane >> 2, q = lane & 3;
     const float (*m)[GKP] = QK ? in.q : in.k;
     __half(*m16)[GKH] = QK ? out.q : out.k;
@@ -678,8 +734,9 @@ template <bool QK> __device__ __forceinline__ void gdn_dots(const GdnIn& in, Gdn
 }
 
 // a chunk's T, P, scales and FP16 K, Q from its staged inputs, by the prep threads (pt: 0 .. 63)
-__device__ __forceinline__ void gdn_prep(const GdnIn& in, GdnOut& out, GdnScratch& x, int pt) {
-    const int lane = pt & 31, jj = pt >> 4, tt = pt & 15;   // 48 threads: value head jj, its token or column tt
+template <int VPK>
+__device__ __forceinline__ void gdn_prep(const GdnIn<VPK>& in, GdnOut<VPK>& out, GdnScratch<VPK>& x, int pt) {
+    const int lane = pt & 31, jj = pt >> 4, tt = pt & 15;   // 16 VPK threads: value head jj, its token or column tt
     {                                                       // gamma: the gates' running sum (0 past the prompt's end)
         float gv = jj < VPK ? in.gate[jj][tt] : 0.0f;
 #pragma unroll
@@ -689,8 +746,8 @@ __device__ __forceinline__ void gdn_prep(const GdnIn& in, GdnOut& out, GdnScratc
         }
         if (jj < VPK) x.gm[jj][tt] = gv;
     }
-    if (pt >> 5) gdn_dots<true>(in, out, x, lane);
-    else gdn_dots<false>(in, out, x, lane);
+    if (pt >> 5) gdn_dots<VPK, true>(in, out, x, lane);
+    else gdn_dots<VPK, false>(in, out, x, lane);
     asm volatile("bar.sync 1, 64;\n" ::: "memory");
     if (jj < VPK) {   // row tt: A (FP32), P (FP16 pairs), the scales; branch-free, the row's dots loaded first
         constexpr float LOG2E = 1.4426950408889634f;
@@ -734,15 +791,21 @@ __device__ __forceinline__ void gdn_prep(const GdnIn& in, GdnOut& out, GdnScratc
     }
 }
 
-__global__ void __launch_bounds__(GWALK + GPREP + GLOAD, 1)
+template <int SH>
+__global__ void __launch_bounds__(Gdn<SH>::THREADS, 1)
 gdn_chunk_kernel(float* __restrict__ state, const float* __restrict__ h, const float* __restrict__ gate,
                  const float* __restrict__ beta, float* __restrict__ out, int T) {
+    constexpr int HV = Gdn<SH>::HV, C = Gdn<SH>::C, VPK = Gdn<SH>::VPK, GWALK = Gdn<SH>::GWALK;
+    using GdnInV = GdnIn<VPK>;
+    using GdnVV = GdnV<VPK>;
+    using GdnOutV = GdnOut<VPK>;
+    using GdnScratchV = GdnScratch<VPK>;
     extern __shared__ __align__(16) unsigned char gdn_smem[];
-    GdnIn* in = reinterpret_cast<GdnIn*>(gdn_smem);
-    GdnV* vb = reinterpret_cast<GdnV*>(gdn_smem + 2 * sizeof(GdnIn));
-    GdnOut* ob = reinterpret_cast<GdnOut*>(gdn_smem + 2 * sizeof(GdnIn) + 2 * sizeof(GdnV));
-    GdnScratch& px =
-        *reinterpret_cast<GdnScratch*>(gdn_smem + 2 * sizeof(GdnIn) + 2 * sizeof(GdnV) + 3 * sizeof(GdnOut));
+    GdnInV* in = reinterpret_cast<GdnInV*>(gdn_smem);
+    GdnVV* vb = reinterpret_cast<GdnVV*>(gdn_smem + 2 * sizeof(GdnInV));
+    GdnOutV* ob = reinterpret_cast<GdnOutV*>(gdn_smem + 2 * sizeof(GdnInV) + 2 * sizeof(GdnVV));
+    GdnScratchV& px =
+        *reinterpret_cast<GdnScratchV*>(gdn_smem + 2 * sizeof(GdnInV) + 2 * sizeof(GdnVV) + 3 * sizeof(GdnOutV));
     const int kh = blockIdx.x, cs = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int nch = (T + GCL - 1) / GCL;
     // a chunk's barrier: its prepared operands, V and the next chunk's inputs are in, the buffers of the chunks before
@@ -751,7 +814,7 @@ gdn_chunk_kernel(float* __restrict__ state, const float* __restrict__ h, const f
         const int lt = tid - GWALK - GPREP;
         auto copy = [&](int ckq, int cv) {   // a cp.async group every call, nothing past the last chunk
             if (ckq < nch) {
-                GdnIn& b = in[ckq & 1];
+                GdnInV& b = in[ckq & 1];
                 const int t0 = ckq * GCL, n = min(GCL, T - t0);
                 const float* hc = h + (size_t) t0 * C;
 #pragma unroll
@@ -770,7 +833,7 @@ gdn_chunk_kernel(float* __restrict__ state, const float* __restrict__ h, const f
                 }
             }
             if (cv >= 0 && cv < nch) {
-                GdnV& v = vb[cv & 1];
+                GdnVV& v = vb[cv & 1];
                 const int t0 = cv * GCL, n = min(GCL, T - t0);
                 const float* hc = h + (size_t) t0 * C;
 #pragma unroll
@@ -821,8 +884,8 @@ gdn_chunk_kernel(float* __restrict__ state, const float* __restrict__ h, const f
     const float rs = rsqrtf((float) S);
     for (int ch = 0; ch < nch; ++ch) {
         __syncthreads();
-        const GdnOut& b = ob[ch % 3];
-        const GdnV& vv = vb[ch & 1];
+        const GdnOutV& b = ob[ch % 3];
+        const GdnVV& vv = vb[ch & 1];
         const int t0 = ch * GCL, n = min(GCL, T - t0);
         const float* scj = b.tp[j].s;
         // W^T = S^T K^T and S^T Q^T [16 columns x GCL tokens]
@@ -931,22 +994,32 @@ void q8_to_bf16(const int8_t* q, const uint16_t* scales, int64_t n, uint16_t* y,
     check("q8_to_bf16");
 }
 
-void gr_norm(const float* R, const float* w_norm, float eps, float* xn, uint16_t* xn16, int64_t T, void* stream) {
-    gr_norm_kernel<<<(unsigned) (T * HC), kGrNormThreads, 0, (cudaStream_t) stream>>>(R, w_norm, eps, xn, xn16);
+void gr_norm(const float* R, const float* w_norm, float eps, float* xn, uint16_t* xn16, int64_t T, void* stream,
+             int shape) {
+    on_shape(shape, "gr_norm", [&](auto sh) {
+        gr_norm_kernel<sh><<<(unsigned) (T * HC), kGrNormThreads, 0, (cudaStream_t) stream>>>(R, w_norm, eps, xn, xn16);
+    });
     check("gr_norm");
 }
-void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream) {
-    gr_norm_rs_kernel<<<(unsigned) (T * HC), kGrNormThreads, 0, (cudaStream_t) stream>>>(R, w_norm, eps, rs, xn16);
+void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
+                int shape) {
+    on_shape(shape, "gr_norm_rs", [&](auto sh) {
+        gr_norm_rs_kernel<sh>
+            <<<(unsigned) (T * HC), kGrNormThreads, 0, (cudaStream_t) stream>>>(R, w_norm, eps, rs, xn16);
+    });
     check("gr_norm_rs");
 }
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
-              int64_t T, void* stream, uint16_t* mixed_h) {
-    gr_mix_r_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(R, rs, w_norm, gated, mixed, mixed16, T,
-                                                                          mixed_h);
+              int64_t T, void* stream, uint16_t* mixed_h, int shape) {
+    on_shape(shape, "gr_mix_r", [&](auto sh) {
+        constexpr int SH = sh;
+        gr_mix_r_kernel<SH><<<blocks_for(T * Dims<SH>::N), 256, 0, (cudaStream_t) stream>>>(R, rs, w_norm, gated, mixed,
+                                                                                            mixed16, T, mixed_h);
+    });
     check("gr_mix_r");
 }
 void gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
-              float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h) {
+              float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, int shape) {
     if (T <= 0) return;
     // per device: whether half its L2 holds the R tiles of two blocks an SM (0: not asked yet, 1: yes, 2: no)
     static std::atomic<int> pf_of[lamina::kernels::kMaxDevices];
@@ -959,92 +1032,144 @@ void gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
         pf.store((int64_t) sms * 2 * UM_BM * HC * UM_BD * 4 <= (int64_t) l2 / 2 ? 1 : 2);
     }
-    const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
-    const cudaStream_t s = (cudaStream_t) stream;
-    if (pf.load() == 1)
-        gr_upmix_kernel<true><<<grid, kUpmixThreads, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
-    else gr_upmix_kernel<false><<<grid, kUpmixThreads, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+    on_shape(shape, "gr_upmix", [&](auto sh) {
+        constexpr int SH = sh;
+        const dim3 grid(Dims<SH>::N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
+        const cudaStream_t s = (cudaStream_t) stream;
+        if (pf.load() == 1)
+            gr_upmix_kernel<SH, true>
+                <<<grid, kUpmixThreads, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        else
+            gr_upmix_kernel<SH, false>
+                <<<grid, kUpmixThreads, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+    });
     check("gr_upmix");
 }
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm, float eps,
-                      float* rs, uint16_t* xn16, int64_t T, void* stream, const uint16_t* partial) {
-    gr_write_norm_rs_kernel<<<(unsigned) (T * HC), kGrNormThreads, 0, (cudaStream_t) stream>>>(
-        R, bo, inj, inj_ld, w_norm, eps, rs, xn16, partial);
+                      float* rs, uint16_t* xn16, int64_t T, void* stream, const uint16_t* partial, int shape) {
+    on_shape(shape, "gr_write_norm_rs", [&](auto sh) {
+        gr_write_norm_rs_kernel<sh><<<(unsigned) (T * HC), kGrNormThreads, 0, (cudaStream_t) stream>>>(
+            R, bo, inj, inj_ld, w_norm, eps, rs, xn16, partial);
+    });
     check("gr_write_norm_rs");
 }
-void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream) {
-    gr_silu_kernel<<<blocks_for(T * LR), 256, 0, (cudaStream_t) stream>>>(lo, lo16, T * LR);
+void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, int shape) {
+    on_shape(shape, "gr_silu", [&](auto sh) {
+        constexpr int LR = Dims<sh>::LR;
+        gr_silu_kernel<<<blocks_for(T * LR), 256, 0, (cudaStream_t) stream>>>(lo, lo16, T * LR);
+    });
     check("gr_silu");
 }
 void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
-            uint16_t* mixed_h) {
-    gr_mix_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(xn, gated, mixed, mixed16, T, mixed_h);
+            uint16_t* mixed_h, int shape) {
+    on_shape(shape, "gr_mix", [&](auto sh) {
+        constexpr int SH = sh;
+        gr_mix_kernel<SH>
+            <<<blocks_for(T * Dims<SH>::N), 256, 0, (cudaStream_t) stream>>>(xn, gated, mixed, mixed16, T, mixed_h);
+    });
     check("gr_mix");
 }
 void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream,
-              const uint16_t* partial) {
-    gr_write_kernel<<<blocks_for(T * D), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, inj_ld, T, partial);
+              const uint16_t* partial, int shape) {
+    on_shape(shape, "gr_write", [&](auto sh) {
+        constexpr int SH = sh;
+        gr_write_kernel<SH>
+            <<<blocks_for(T * Dims<SH>::D), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, inj_ld, T, partial);
+    });
     check("gr_write");
 }
-void gr_broadcast(const float* e, float* R, int64_t T, void* stream) {
-    gr_broadcast_kernel<<<blocks_for(T * D), 256, 0, (cudaStream_t) stream>>>(e, R, T);
+void gr_broadcast(const float* e, float* R, int64_t T, void* stream, int shape) {
+    on_shape(shape, "gr_broadcast", [&](auto sh) {
+        constexpr int SH = sh;
+        gr_broadcast_kernel<SH><<<blocks_for(T * Dims<SH>::D), 256, 0, (cudaStream_t) stream>>>(e, R, T);
+    });
     check("gr_broadcast");
 }
-void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T,
-               void* stream) {
-    gdn_gates_kernel<<<blocks_for(T * HV), 256, 0, (cudaStream_t) stream>>>(ab, dt, ssm_a, gate, beta, T);
+void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream,
+               int shape) {
+    on_shape(shape, "gdn_gates", [&](auto sh) {
+        constexpr int SH = sh;
+        gdn_gates_kernel<SH>
+            <<<blocks_for(T * Dims<SH>::HV), 256, 0, (cudaStream_t) stream>>>(ab, dt, ssm_a, gate, beta, T);
+    });
     check("gdn_gates");
 }
-void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream) {
-    for (int64_t t0 = 0; t0 < T; t0 += lamina::kernels::kMaxGridYZ)
-        lamina::kernels::gdn_conv_l2_multi(history, qkv, conv_w, h, C, 2 * HK, eps,
-                                           (int) std::min<int64_t>(lamina::kernels::kMaxGridYZ, T - t0), stream,
-                                           (int) t0);
-    gdn_conv_hist_kernel<<<C / 256, 256, 0, (cudaStream_t) stream>>>(history, qkv, T);
+void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream,
+              int shape) {
+    on_shape(shape, "gdn_conv", [&](auto sh) {
+        constexpr int SH = sh, C = Dims<SH>::C;
+        for (int64_t t0 = 0; t0 < T; t0 += lamina::kernels::kMaxGridYZ)
+            lamina::kernels::gdn_conv_l2_multi(history, qkv, conv_w, h, C, 2 * HK, eps,
+                                               (int) std::min<int64_t>(lamina::kernels::kMaxGridYZ, T - t0), stream,
+                                               (int) t0);
+        gdn_conv_hist_kernel<SH><<<C / 256, 256, 0, (cudaStream_t) stream>>>(history, qkv, T);
+    });
     check("gdn_conv");
 }
-void gdn_scan(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T, void* stream) {
-    if (T <= 0) return;
-    static std::atomic<bool> smem_set[lamina::kernels::kMaxDevices] = {};   // 97 KB, opted in on each device (a split
-                                                                            // prompt path runs on two)
+// the chunkwise recurrence of shape SH, its shared memory (97 KB at Flash-Next's) opted in on each device (a split
+// prompt path runs on two)
+template <int SH>
+void gdn_scan_of(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
+                 void* stream) {
+    static std::atomic<bool> smem_set[lamina::kernels::kMaxDevices] = {};
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= lamina::kernels::kMaxDevices ||
-        (!smem_set[dev].load() && cudaFuncSetAttribute(gdn_chunk_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                       GDN_SMEM) != cudaSuccess)) {
+        (!smem_set[dev].load() &&
+         cudaFuncSetAttribute(gdn_chunk_kernel<SH>, cudaFuncAttributeMaxDynamicSharedMemorySize, Gdn<SH>::SMEM) !=
+             cudaSuccess)) {
         std::fprintf(stderr, "gdn_scan: the kernel's shared memory\n");
         std::exit(1);
     }
     smem_set[dev].store(true);
-    gdn_chunk_kernel<<<dim3(HK, S / GCW), GWALK + GPREP + GLOAD, GDN_SMEM, (cudaStream_t) stream>>>(state, h, gate,
-                                                                                                    beta, y, (int) T);
+    gdn_chunk_kernel<SH><<<dim3(HK, S / GCW), Gdn<SH>::THREADS, Gdn<SH>::SMEM, (cudaStream_t) stream>>>(
+        state, h, gate, beta, y, (int) T);
+}
+void gdn_scan(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T, void* stream,
+              int shape) {
+    if (T <= 0) return;
+    on_shape(shape, "gdn_scan", [&](auto sh) { gdn_scan_of<sh>(state, h, gate, beta, y, T, stream); });
     check("gdn_scan");
 }
 void gdn_out_norm(float* y, const float* z, const float* gamma, float eps, uint16_t* y16, int64_t T, void* stream,
-                  bool y32) {
-    for (int64_t t0 = 0; t0 < T; t0 += lamina::kernels::kMaxGridYZ) {
-        const int64_t n = std::min<int64_t>(lamina::kernels::kMaxGridYZ, T - t0);
-        const dim3 grid(HV, (unsigned) n);
-        if (y32)
-            gdn_norm_kernel<true><<<grid, S, 0, (cudaStream_t) stream>>>(y + t0 * HV * S, z + t0 * HV * S, gamma, eps,
-                                                                         y16 + t0 * HV * S);
-        else
-            gdn_norm_kernel<false><<<grid, S, 0, (cudaStream_t) stream>>>(y + t0 * HV * S, z + t0 * HV * S, gamma, eps,
-                                                                          y16 + t0 * HV * S);
-    }
+                  bool y32, int shape) {
+    on_shape(shape, "gdn_out_norm", [&](auto sh) {
+        constexpr int SH = sh, HV = Dims<SH>::HV;
+        for (int64_t t0 = 0; t0 < T; t0 += lamina::kernels::kMaxGridYZ) {
+            const int64_t n = std::min<int64_t>(lamina::kernels::kMaxGridYZ, T - t0);
+            const dim3 grid(HV, (unsigned) n);
+            if (y32)
+                gdn_norm_kernel<SH, true><<<grid, S, 0, (cudaStream_t) stream>>>(y + t0 * HV * S, z + t0 * HV * S,
+                                                                                 gamma, eps, y16 + t0 * HV * S);
+            else
+                gdn_norm_kernel<SH, false><<<grid, S, 0, (cudaStream_t) stream>>>(y + t0 * HV * S, z + t0 * HV * S,
+                                                                                  gamma, eps, y16 + t0 * HV * S);
+        }
+    });
     check("gdn_out_norm");
 }
-void route(const float* logits, int32_t* ids, float* weights, int64_t T, void* stream) {
-    route_kernel<<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
+void route(const float* logits, int32_t* ids, float* weights, int64_t T, void* stream, int n_expert, int k) {
+    if (!lamina::kernels::with_routing(n_expert, k, [&](auto ne, auto tk) {
+            route_kernel<ne, tk><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
+        })) {
+        std::fprintf(stderr, "prefill route: no kernel of %d experts, %d a token\n", n_expert, k);
+        std::exit(1);
+    }
     check("route");
 }
-void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream) {
+void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream, int shape) {
     if (n <= 0) return;
-    swiglu_il_kernel<<<blocks_for(n * ce::FF), 256, 0, (cudaStream_t) stream>>>(gu, h16, n);
+    on_shape(shape, "swiglu_interleaved", [&](auto sh) {
+        constexpr int SH = sh;
+        swiglu_il_kernel<SH><<<blocks_for(n * Dims<SH>::FF), 256, 0, (cudaStream_t) stream>>>(gu, h16, n);
+    });
     check("swiglu_interleaved");
 }
-void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream) {
-    swiglu_pair_kernel<<<blocks_for(n * ce::FF), 256, 0, (cudaStream_t) stream>>>(g, u, h16, n);
+void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream, int shape) {
+    on_shape(shape, "swiglu_pair", [&](auto sh) {
+        constexpr int SH = sh;
+        swiglu_pair_kernel<SH><<<blocks_for(n * Dims<SH>::FF_SH), 256, 0, (cudaStream_t) stream>>>(g, u, h16, n);
+    });
     check("swiglu_pair");
 }
 void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int64_t n, int64_t width, void* stream) {
@@ -1073,13 +1198,18 @@ void add_f16(float* x, const uint16_t* y, int64_t n, void* stream) {
     add_f16_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(x, y, n);
     check("add_f16");
 }
-void moe_shared_gate(float* x, const float* sg, int64_t T, void* stream) {
-    moe_shared_gate_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(x, sg, T);
+void moe_shared_gate(float* x, const float* sg, int64_t T, void* stream, int shape) {
+    on_shape(shape, "moe_shared_gate", [&](auto sh) {
+        constexpr int SH = sh;
+        moe_shared_gate_kernel<SH><<<blocks_for(T * Dims<SH>::N), 256, 0, (cudaStream_t) stream>>>(x, sg, T);
+    });
     check("moe_shared_gate");
 }
+template <int SH>
 __global__ void moe_gather_add_kernel(float* __restrict__ sum, const float* __restrict__ rows, int64_t r0,
                                       const float* __restrict__ w, const int32_t* __restrict__ tok,
                                       const int32_t* __restrict__ start, const int32_t* __restrict__ list) {
+    constexpr int N = Dims<SH>::N;
     const int64_t d = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= N) return;
     const int b = blockIdx.y;
@@ -1092,15 +1222,24 @@ __global__ void moe_gather_add_kernel(float* __restrict__ sum, const float* __re
     *o = s;
 }
 void moe_gather_add(float* sum, const float* rows, int64_t r0, const float* w, const int32_t* tok, const int32_t* start,
-                    const int32_t* list, int64_t n_tok, void* stream) {
+                    const int32_t* list, int64_t n_tok, void* stream, int shape) {
     if (n_tok <= 0) return;
-    moe_gather_add_kernel<<<dim3((unsigned) ((N + 255) / 256), (unsigned) n_tok), 256, 0, (cudaStream_t) stream>>>(
-        sum, rows, r0, w, tok, start, list);
+    on_shape(shape, "moe_gather_add", [&](auto sh) {
+        constexpr int SH = sh;
+        moe_gather_add_kernel<SH>
+            <<<dim3((unsigned) ((Dims<SH>::N + 255) / 256), (unsigned) n_tok), 256, 0, (cudaStream_t) stream>>>(
+                sum, rows, r0, w, tok, start, list);
+    });
     check("moe_gather_add");
 }
-void moe_scatter_add(float* sum, const float* rows, const float* w, const int32_t* src, int64_t n, void* stream) {
+void moe_scatter_add(float* sum, const float* rows, const float* w, const int32_t* src, int64_t n, void* stream,
+                     int shape) {
     if (n <= 0) return;
-    moe_scatter_add_kernel<<<blocks_for(n * N), 256, 0, (cudaStream_t) stream>>>(sum, rows, w, src, n);
+    on_shape(shape, "moe_scatter_add", [&](auto sh) {
+        constexpr int SH = sh;
+        moe_scatter_add_kernel<SH>
+            <<<blocks_for(n * Dims<SH>::N), 256, 0, (cudaStream_t) stream>>>(sum, rows, w, src, n);
+    });
     check("moe_scatter_add");
 }
 void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, float eps, void* stream) {
@@ -1124,12 +1263,19 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
     else rope_kernel<ROPE_PLAIN><<<grid, 32, 0, st>>>(x, heads, dim, ld, pos0, theta_scale, mrope_table(), k, rt);
     check("rope");
 }
-void split_q(const float* q_full, float* q, int64_t T, void* stream) {
-    split_q_kernel<<<blocks_for(T * NH * HD), 256, 0, (cudaStream_t) stream>>>(q_full, q, T);
+void split_q(const float* q_full, float* q, int64_t T, void* stream, int shape) {
+    on_shape(shape, "split_q", [&](auto sh) {
+        constexpr int SH = sh;
+        split_q_kernel<SH><<<blocks_for(T * Dims<SH>::NH * HD), 256, 0, (cudaStream_t) stream>>>(q_full, q, T);
+    });
     check("split_q");
 }
-void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream) {
-    gate_attn_kernel<<<blocks_for(T * NH * HD), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T);
+void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int shape) {
+    on_shape(shape, "gate_attn", [&](auto sh) {
+        constexpr int SH = sh;
+        gate_attn_kernel<SH>
+            <<<blocks_for(T * Dims<SH>::NH * HD), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T);
+    });
     check("gate_attn");
 }
 

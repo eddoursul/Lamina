@@ -73,7 +73,7 @@ const std::vector<Param> kParams = {
      "model names that run with the engine's LoRA adapters, {\"NAME\": [{\"id\": 0, \"scale\": 1}], ...}: a request "
      "naming one (and no \"lora\" of its own) takes those scales, the other adapters at 0"},
     {"--arch", "", "arch", K::Str, "ARCH",
-     "the architecture whose model card gives the sampling a request leaves out "
+     "the architecture (qwen4: Qwen4-35B-A3B's) whose model card gives the sampling a request leaves out "
      "(default: the file's)"},
     {"--chat-template-file", "", "chat_template_file", K::Path, "FILE", "a chat template in place of the model file's"},
 

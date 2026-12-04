@@ -24,6 +24,8 @@
 // can keep one captured graph per layer with the maximum grid and a device-side count.
 #pragma once
 
+#include "lamina/core/geometry.hpp"
+
 #include <cstdint>
 
 namespace lamina::kernels {
@@ -41,9 +43,12 @@ void moe_hit_add(float* parts, const float* hit_out, const int32_t* dst, const i
 /// host blob the kernel reads over PCIe); its entries are [grp_start[g], grp_start[g+1]) with ent_tok (the token
 /// whose activation row of x_q8_0/x_scales it reads) and ent_dst (its row of `out`).  Each row of a blob is read
 /// once for all of its entries.  Counts are read from device memory; every entry is bitwise the per-entry kernel.
+/// Flash-Next's canonical Q2_0 pack alone (n_embd 2560, n_ff 640): `shape` (core::kCompiledShapes) another stops the
+/// process.
 void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                     const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
-                    const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream);
+                    const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream,
+                    int shape = lamina::core::kShapeFlashNext);
 /// The groups for `moe_grouped_s2` when every expert id is resident at base + id * blob (the MTP
 /// layer's 512 experts): counts[0] groups, counts[1] entries; entry dst = routing index, tok = index / k_per_tok.
 void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t* base, int64_t blob,

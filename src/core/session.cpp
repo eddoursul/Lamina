@@ -37,8 +37,8 @@ uint64_t gdn_state_floats(const ModelGeometry& g) {
 
 /// `NG_HIST` rows of `hc_dim` floats: the PLE conv's history, which is the ONLY PLE state that lives in the
 /// session arena.  The table and the weights are model-level and the caller owns them.
-static uint64_t ple_hist_bytes() {
-    return (uint64_t) lamina::kernels::NG_HIST * lamina::kernels::NG_HC_DIM * sizeof(float);
+static uint64_t ple_hist_bytes(const ModelGeometry& g) {
+    return (uint64_t) lamina::kernels::NG_HIST * (uint64_t) g.hc_dim() * sizeof(float);
 }
 
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells) {
@@ -49,7 +49,7 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells) {
         n += qsa_state_bytes(g, max_cells, true) +
              (uint64_t) (g.n_qsa_layers() - 1) * qsa_state_bytes(g, max_cells, false);
     n += align_up((uint64_t) g.hc * g.n_embd * 4, SESSION_STATE_ALIGN);   // R
-    n += ple_hist_bytes();                                                // the PLE's NG_HIST normalized history rows
+    n += ple_hist_bytes(g);                                               // the PLE's NG_HIST normalized history rows
     return align_up(n, SESSION_STATE_ALIGN) + 4096;
 }
 
@@ -85,7 +85,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.R = (float*) take((uint64_t) g.hc * g.n_embd * 4);
     // THE PLE HISTORY: NG_HIST rows of hc_dim floats, row-fastest.  Sequence state, carved here and zeroed by
     // `session_zero`; it survives every token, which is the whole point of a conv history.
-    s.ple_hist = (float*) take(ple_hist_bytes());
+    s.ple_hist = (float*) take(ple_hist_bytes(g));
     return used;
 }
 
@@ -115,7 +115,7 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     // so a stale one is a real contribution and not a zero.  The token window resets to `NG_HIST`-many nulls
     // for the same reason: `ngram_rows` treats a missing predecessor as the EOS cut, which is what a sequence
     // boundary IS.
-    cudaMemsetAsync(s.ple_hist, 0, (size_t) ple_hist_bytes(), cs);
+    cudaMemsetAsync(s.ple_hist, 0, (size_t) ple_hist_bytes(g), cs);
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;
@@ -145,8 +145,9 @@ std::vector<CkptPart> ckpt_parts(const SessionState& s, const ModelGeometry& g, 
         }
         at += gdn;
     }
-    if (ple && first <= 1 && lo <= 1 && 1 < hi) parts.push_back({s.ple_hist, ple_hist_bytes(), at, 1});
-    at += ple_hist_bytes();
+    const int64_t pl = g.ple_layer;
+    if (ple && first <= pl && lo <= pl && pl < hi) parts.push_back({s.ple_hist, ple_hist_bytes(g), at, pl});
+    at += ple_hist_bytes(g);
     for (int64_t l = 0, i = 0; l < g.n_layers; ++l) {
         if (!is_qsa_layer(g, l)) continue;
         const QsaState* st = state && l >= first && l >= lo && l < hi ? &s.qsa_states[i] : nullptr;
@@ -171,7 +172,7 @@ constexpr uint64_t kCkptHostInts = 3;   // ple_prev[0], ple_prev[1], ple_token
 uint64_t ckpt_ints_at(const ModelGeometry& g) {
     const uint64_t row = (uint64_t) g.idx_key_dim * sizeof(float);
     const lamina::kernels::QsaShapes sh = lamina::kernels::qsa_real_shapes();
-    return (uint64_t) g.n_gdn_layers() * gdn_state_floats(g) * sizeof(float) + ple_hist_bytes() +
+    return (uint64_t) g.n_gdn_layers() * gdn_state_floats(g) * sizeof(float) + ple_hist_bytes(g) +
            (uint64_t) g.n_qsa_layers() * ((uint64_t) (sh.idx_block + 1) * row + sizeof(int32_t));
 }
 
@@ -207,7 +208,7 @@ uint64_t up256(uint64_t n) { return (n + 255) & ~255ull; }
 uint64_t session_ckpt_layer_bytes(const ModelGeometry& g) {
     const uint64_t row = (uint64_t) g.idx_key_dim * sizeof(float);
     const uint64_t idx_block = (uint64_t) lamina::kernels::qsa_real_shapes().idx_block;
-    return up256((uint64_t) gdn_state_floats(g) * sizeof(float)) + up256(ple_hist_bytes()) +
+    return up256((uint64_t) gdn_state_floats(g) * sizeof(float)) + up256(ple_hist_bytes(g)) +
            up256((idx_block - 1) * row) + 2 * up256(row) + up256(sizeof(int32_t));
 }
 

@@ -33,9 +33,22 @@
 
 namespace lamina::kernels {
 namespace {
-constexpr int N = NG_N_EMBD, H = NG_HC, D = NG_HC_DIM, HISTORY = NG_HIST;
+constexpr int H = NG_HC, HISTORY = NG_HIST;   // the streams and the conv's history, every compiled shape's
+constexpr bool streams_everywhere() {
+    for (const lamina::core::ModelGeometry& g : lamina::core::kCompiledShapes)
+        if (g.hc != H) return false;
+    return true;
+}
+static_assert(streams_everywhere(), "the PLE block's streams are core/geometry.hpp's");
+// a row (n_embd) and a stack (hc x n_embd) of compiled shape SH: the kernels are templates of SH
+template <int SH> struct Ple {
+    static constexpr int N = (int) lamina::core::kCompiledShapes[SH].n_embd, D = H * N;
+    static_assert(D % 256 == 0, "whole blocks of 256");
+};
 constexpr int kGateThreads = 512;   // gate_kernel's block: SUM_ROWS's for these rows
-__global__ void gate_kernel(const float* key, const float* query, float* gate, float scale) {
+template <int SH> __global__ void gate_kernel(const float* key, const float* query, float* gate, float scale) {
+    constexpr int N = Ple<SH>::N;
+    static_assert(N <= 8 * kGateThreads, "a row in the eight partial lanes");
     // SUM_ROWS selects 512 threads for four rows on the target GPU. Preserve
     // its eight partial lanes and materialized MUL rounding (never a dot FMA).
     float sums[8] = {};
@@ -62,12 +75,15 @@ __global__ void gate_kernel(const float* key, const float* query, float* gate, f
         gate[blockIdx.x] = 1.0f / (1.0f + expf(-__fmul_rn(sign, mag)));
     }
 }
-__global__ void broadcast_kernel(const float* value, const float* gate, float* gated) {
+template <int SH> __global__ void broadcast_kernel(const float* value, const float* gate, float* gated) {
+    constexpr int N = Ple<SH>::N, D = Ple<SH>::D;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < D) gated[i] = __fmul_rn(value[i % N], gate[i / N]);
 }
+template <int SH>
 __global__ void conv_residual_kernel(const float* history, const float* normalized, const uint16_t* weights,
                                      const float* hidden, const float* gated, float* conv, float* result) {
+    constexpr int D = Ple<SH>::D;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= D) return;
     float sum = 0;
@@ -85,12 +101,16 @@ __global__ void conv_residual_kernel(const float* history, const float* normaliz
 }
 // n_tok tokens: token t's taps read the normalized rows of tokens t-9, t-6 and t-3 (history rows t, t+3 and t+6
 // before the chunk while those tokens precede it) and its own.
+template <int SH>
 __global__ void broadcast_tokens_kernel(const float* value, const float* gate, float* gated, int n_tok) {
+    constexpr int N = Ple<SH>::N, D = Ple<SH>::D;
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < size_t(n_tok) * D) gated[i] = __fmul_rn(value[i / D * N + i % N], gate[i / N]);
 }
+template <int SH>
 __global__ void conv_residual_tokens_kernel(const float* history, const float* normalized, const uint16_t* weights,
                                             const float* hidden, const float* gated, float* result, int n_tok) {
+    constexpr int D = Ple<SH>::D;
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size_t(n_tok) * D) return;
     const int t = int(i / D), c = int(i % D);
@@ -108,7 +128,9 @@ __global__ void conv_residual_tokens_kernel(const float* history, const float* n
 }
 // The history after the chunk: its last nine normalized rows, older rows moved up when the chunk is shorter; with
 // `snaps`, the history after each of its tokens too.
+template <int SH>
 __global__ void history_tokens_kernel(float* history, const float* normalized, int n_tok, float* snaps) {
+    constexpr int D = Ple<SH>::D;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= D) return;
     float old[HISTORY];
@@ -147,11 +169,18 @@ void launch_check() {
     if (error != cudaSuccess)
         throw std::runtime_error(std::string("native PLE postops launch: ") + cudaGetErrorString(error));
 }
+// compiled shape `shape`'s n_embd, or std::invalid_argument
+size_t width_of(int shape) {
+    if (shape < 0 || shape >= lamina::core::kShapeCount)
+        throw std::invalid_argument("native PLE postops: no compiled shape " + std::to_string(shape));
+    return (size_t) lamina::core::kCompiledShapes[shape].n_embd;
+}
 }   // namespace
 
 void native_ple_postops(const float* projected_key, const float* hidden, const float* value, const float* history,
-                        const PleWeights& w, const NativePlePostopsBuffers& b, void* stream) {
+                        const PleWeights& w, const NativePlePostopsBuffers& b, void* stream, int shape) {
     if (!stream) throw std::invalid_argument("native PLE postops require an explicit stream");
+    const size_t N = width_of(shape), D = H * N;
     const Span inputs[] = {{projected_key, D * 4, 4},     {hidden, D * 4, 4},          {value, N * 4, 4},
                            {history, HISTORY * D * 4, 4}, {w.norm_key, D * 4, 4},      {w.norm_query, D * 4, 4},
                            {w.norm_conv, D * 4, 4},       {w.conv1d_f16, 4 * D * 2, 2}};
@@ -167,22 +196,26 @@ void native_ple_postops(const float* projected_key, const float* hidden, const f
             if (!(i == 1 && j == 4 && b.query == b.normalized) && overlaps(outputs[i], outputs[j]))
                 throw std::invalid_argument("native PLE postops writable spans overlap");
     }
-    native_gr_rms_norm_weighted(projected_key, w.norm_key, b.key, N, H, NG_RMS_EPS, stream);
-    native_gr_rms_norm_weighted(hidden, w.norm_query, b.query, N, H, NG_RMS_EPS, stream);
     auto st = static_cast<cudaStream_t>(stream);
-    gate_kernel<<<H, kGateThreads, 0, st>>>(b.key, b.query, b.gate, 1.0f / std::sqrt(float(N)));
-    broadcast_kernel<<<D / 256, 256, 0, st>>>(value, b.gate, b.gated);
-    launch_check();
-    native_gr_rms_norm_weighted(b.gated, w.norm_conv, b.normalized, N, H, NG_RMS_EPS, stream);
-    conv_residual_kernel<<<D / 256, 256, 0, st>>>(history, b.normalized, w.conv1d_f16, hidden, b.gated, b.conv,
-                                                  b.result);
+    lamina::core::with_shape(shape, [&](auto sh) {
+        constexpr int SH = sh;
+        native_gr_rms_norm_weighted(projected_key, w.norm_key, b.key, Ple<SH>::N, H, NG_RMS_EPS, stream);
+        native_gr_rms_norm_weighted(hidden, w.norm_query, b.query, Ple<SH>::N, H, NG_RMS_EPS, stream);
+        gate_kernel<SH><<<H, kGateThreads, 0, st>>>(b.key, b.query, b.gate, 1.0f / std::sqrt(float(Ple<SH>::N)));
+        broadcast_kernel<SH><<<Ple<SH>::D / 256, 256, 0, st>>>(value, b.gate, b.gated);
+        launch_check();
+        native_gr_rms_norm_weighted(b.gated, w.norm_conv, b.normalized, Ple<SH>::N, H, NG_RMS_EPS, stream);
+        conv_residual_kernel<SH>
+            <<<Ple<SH>::D / 256, 256, 0, st>>>(history, b.normalized, w.conv1d_f16, hidden, b.gated, b.conv, b.result);
+    });
     launch_check();
 }
 
 void native_ple_postops_tokens(const float* projected_key, const float* hidden, const float* value, float* history,
                                const PleWeights& w, const NativePleTokensBuffers& b, int n_tok, void* stream,
-                               float* snaps) {
+                               float* snaps, int shape) {
     if (!stream || n_tok < 1) throw std::invalid_argument("native PLE postops: tokens need a stream and n_tok >= 1");
+    const size_t N = width_of(shape), D = H * N;
     const size_t rows = size_t(n_tok) * D * 4;
     const Span inputs[] = {
         {projected_key, rows, 4},      {hidden, rows, 4},           {value, size_t(n_tok) * N * 4, 4},
@@ -211,15 +244,18 @@ void native_ple_postops_tokens(const float* projected_key, const float* hidden, 
     const int R = H * n_tok;
     const unsigned blocks = unsigned((size_t(n_tok) * D + 255) / 256);
     auto st = static_cast<cudaStream_t>(stream);
-    native_gr_rms_norm_weighted_repeat(projected_key, w.norm_key, b.key, N, R, H, NG_RMS_EPS, stream);
-    native_gr_rms_norm_weighted_repeat(hidden, w.norm_query, b.query, N, R, H, NG_RMS_EPS, stream);
-    gate_kernel<<<R, kGateThreads, 0, st>>>(b.key, b.query, b.gate, 1.0f / std::sqrt(float(N)));
-    broadcast_tokens_kernel<<<blocks, 256, 0, st>>>(value, b.gate, b.gated, n_tok);
-    launch_check();
-    native_gr_rms_norm_weighted_repeat(b.gated, w.norm_conv, b.normalized, N, R, H, NG_RMS_EPS, stream);
-    conv_residual_tokens_kernel<<<blocks, 256, 0, st>>>(history, b.normalized, w.conv1d_f16, hidden, b.gated, b.result,
-                                                        n_tok);
-    history_tokens_kernel<<<D / 256, 256, 0, st>>>(history, b.normalized, n_tok, snaps);
+    lamina::core::with_shape(shape, [&](auto sh) {
+        constexpr int SH = sh;
+        native_gr_rms_norm_weighted_repeat(projected_key, w.norm_key, b.key, Ple<SH>::N, R, H, NG_RMS_EPS, stream);
+        native_gr_rms_norm_weighted_repeat(hidden, w.norm_query, b.query, Ple<SH>::N, R, H, NG_RMS_EPS, stream);
+        gate_kernel<SH><<<R, kGateThreads, 0, st>>>(b.key, b.query, b.gate, 1.0f / std::sqrt(float(Ple<SH>::N)));
+        broadcast_tokens_kernel<SH><<<blocks, 256, 0, st>>>(value, b.gate, b.gated, n_tok);
+        launch_check();
+        native_gr_rms_norm_weighted_repeat(b.gated, w.norm_conv, b.normalized, Ple<SH>::N, R, H, NG_RMS_EPS, stream);
+        conv_residual_tokens_kernel<SH>
+            <<<blocks, 256, 0, st>>>(history, b.normalized, w.conv1d_f16, hidden, b.gated, b.result, n_tok);
+        history_tokens_kernel<SH><<<Ple<SH>::D / 256, 256, 0, st>>>(history, b.normalized, n_tok, snaps);
+    });
     launch_check();
 }
 }   // namespace lamina::kernels

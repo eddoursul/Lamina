@@ -13,16 +13,18 @@
 namespace lamina::kernels {
 namespace {
 
-constexpr int N = 2560, THREADS = 256, PER = N / THREADS;
-static_assert(N == lamina::core::kCompiledGeometry.n_embd, "cvec is compiled for core/geometry.hpp");
+constexpr int THREADS = 256;
 
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
 // the prompt path's block_sum (prefill/kernels.cu): its norm's rs is bitwise gr_write_norm_rs's on the same rows
 __device__ __forceinline__ float block_sum(float v, float* sh) { return block_sum_wide(v, sh); }
 
-// one block per (token, stream) row, its values in registers between the write, the dot, the update and the norm
-__global__ void __launch_bounds__(THREADS) cvec_kernel(CvecRows r, const float* __restrict__ cv) {
+// one block per (token, stream) row, its values in registers between the write, the dot, the update and the norm; a
+// template of the compiled shape (core/geometry.hpp), whose n_embd is a row
+template <int SH> __global__ void __launch_bounds__(THREADS) cvec_kernel(CvecRows r, const float* __restrict__ cv) {
+    constexpr int N = (int) lamina::core::kCompiledShapes[SH].n_embd, PER = N / THREADS;
+    static_assert(N % THREADS == 0, "a row in whole strides");
     __shared__ float sh[32];
     const int64_t row = blockIdx.x;   // t * hc + c
     const int64_t t = row / r.hc;
@@ -67,7 +69,7 @@ __global__ void __launch_bounds__(THREADS) cvec_kernel(CvecRows r, const float* 
 
 }   // namespace
 
-bool cvec_supported(int64_t n_embd) { return n_embd == N; }
+bool cvec_supported(int64_t n_embd) { return lamina::core::shape_of_width(n_embd) >= 0; }
 
 void cvec_apply(const CvecRows& rows, const float* cv, void* stream) {
     if (rows.T < 1) return;
@@ -75,7 +77,9 @@ void cvec_apply(const CvecRows& rows, const float* cv, void* stream) {
         (rows.bo != nullptr && rows.inj == nullptr) ||
         (rows.w_norm != nullptr && (rows.rs == nullptr || rows.xn16 == nullptr)))
         throw std::runtime_error("cvec_apply: unsupported geometry or missing buffers");
-    cvec_kernel<<<(unsigned) (rows.T * rows.hc), THREADS, 0, (cudaStream_t) stream>>>(rows, cv);
+    lamina::core::with_shape(lamina::core::shape_of_width(rows.n_embd), [&](auto sh) {
+        cvec_kernel<sh><<<(unsigned) (rows.T * rows.hc), THREADS, 0, (cudaStream_t) stream>>>(rows, cv);
+    });
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("cvec_apply: ") + cudaGetErrorString(e));
 }

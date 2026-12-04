@@ -10,6 +10,7 @@
 #include "dialect.hpp"
 #include "json.hpp"
 
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -47,6 +48,13 @@ public:
     const std::string& source() const { return source_; }
     /// llama.cpp's capability names: rendering hints checked once against this template
     const json& caps() const { return caps_; }
+    /// a system message after the first renders (in place, as llama.cpp hands it on): Qwen4's, Hy4-flash's, Inkling
+    /// 2's and the froggeric template take one; Qwen3.8-Flash-Next's refuses it, Qwen3.6's leaves it out
+    bool takes_late_system() const { return late_system_; }
+    /// the effort sentence a Qwen-form template opens its system turn with at this reasoning_effort ("": at the
+    /// template's default), as its render of one user message has it ("Reasoning effort is set to ..."); "" where it
+    /// writes none (Flash-Next's at medium) or refuses the level (Qwen4's medium)
+    const std::string& effort_sentence(const std::string& level) const;
 
 private:
     json detect_caps() const;
@@ -54,7 +62,13 @@ private:
     ChatForm form_;   ///< the probes read Hy4-flash's renders translated, a block form's calls as their JSON
     std::unique_ptr<jinja::program> prog_;
     json caps_;
+    bool late_system_ = false;
+    std::map<std::string, std::string> effort_sentences_;   ///< by level, "" the default's
 };
+
+/// the generation prompt a template writes after one user message under these kwargs, or nullopt where it refuses
+/// them (raise_exception) or does not render: ChatForm::of_template's probes
+std::optional<std::string> probe_generation_prompt(std::string_view source, const json& kwargs);
 
 // ---- requests
 extern const std::vector<std::string_view> kTextParts;    ///< "text", "input_text" (and a part without a type)
@@ -109,14 +123,17 @@ struct ConvertOptions {
     bool think_unasked = true;
     /// the config's "env_to_user": opencode's <env> block moved from the system message to the first user message
     bool env_to_user = false;
+    /// a system message after the first stays one, in place (the compact flavor's template takes it: Qwen4's); else
+    /// it becomes a user message (late_system_to_user)
+    bool late_system = false;
 };
 struct Converted {
     json messages = json::array();
     json tools = nullptr;
     json kwargs = json::object();
 };
-/// the template takes a system message only at the start: later ones (Claude Code's hook context, a late
-/// "developer" message) become user messages in place
+/// the template takes a system message only at the start (Qwen3.8-Flash-Next's): later ones (Claude Code's hook
+/// context, a late "developer" message) become user messages in place
 json late_system_to_user(json messages);
 Converted openai_to_messages(const json& req, const ConvertOptions& opt);
 std::string pin_billing_stamp(std::string system);
@@ -199,14 +216,15 @@ protected:
     bool stream_tools_ = false, recover_ = false;
 };
 
-/// the output parser of a reply in a block form (`blocks`) or in Qwen's
+/// the output parser of a reply in a block form (`blocks`) or in Qwen's (`compact`: its compact flavor, ChatForm's)
 std::unique_ptr<OutputParser> make_output_parser(bool blocks, bool thinking, const json& tools, bool stream_tools,
-                                                 bool recover);
+                                                 bool recover, bool compact = false);
 
-/// A reply in Qwen's form: the tags above, as text.
+/// A reply in Qwen's form: the tags above, as text; `compact`: the answer right after </think> (Qwen4's)
 class QwenParser final : public OutputParser {
 public:
-    QwenParser(bool thinking = true, const json& tools = nullptr, bool stream_tools = false, bool recover = false);
+    QwenParser(bool thinking = true, const json& tools = nullptr, bool stream_tools = false, bool recover = false,
+               bool compact = false);
     std::vector<Event> feed(std::string_view delta) override;
     std::vector<Event> finish(std::string_view reason) override;
     std::string_view buf() const override { return buf_; }
@@ -228,6 +246,7 @@ private:
     std::vector<Event> finish_call(std::string body);
 
     std::string buf_;
+    bool compact_ = false;
     bool lead_ = false;
     bool bare_ = false, batch_ = false;
     struct Pending {

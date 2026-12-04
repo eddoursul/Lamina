@@ -19,6 +19,10 @@
 //      rounding from reduction order, and graph replay must preserve the precision chosen at capture.
 //   6. `gr_write`'s `2*sigmoid`, which centres the gate on 1 so a ZERO injection is a plain residual add.
 //      Asserted as a property, not as a value, because that is what the source comment claims.
+//
+//     gr_parity [--selftest]   the checks
+//     gr_parity --bench        the verify windows' fused read (fused_gr_read_multi) timed at each compiled shape
+#include "lamina/core/geometry.hpp"
 #include "lamina/kernels/fused_gr.hpp"
 #include "lamina/kernels/gr.hpp"
 #include "parity.hpp"
@@ -32,6 +36,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -281,9 +286,11 @@ int scalar_activation_contract() {
 }
 
 int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const uint16_t* d_up, const uint16_t* d_inject,
-                           float eps) {
+                           float eps, int shape) {
     using namespace lamina::kernels;
-    constexpr int N = 2560, HC = 4, LR = 320, D = N * HC, T = kFusedGrMaxT;
+    const lamina::core::ModelGeometry& g = lamina::core::kCompiledShapes[shape];
+    const int N = (int) g.n_embd, HC = (int) g.hc, LR = (int) g.hc_lr, D = N * HC;
+    constexpr int T = kFusedGrMaxT;
     std::mt19937 rng(0x6f8a);
     std::normal_distribution<float> normal(0.0f, 0.3f);
     std::vector<float> r((size_t) T * D), bo((size_t) T * N), inj((size_t) T * HC);
@@ -302,6 +309,9 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
     check(cudaMalloc(&d_inj_out, (size_t) T * HC * sizeof(float)), "multi injection");
     check(cudaMalloc(&d_mixed, (size_t) T * N * sizeof(float)), "multi mixed");
     check(cudaMalloc(&d_xn, (size_t) T * D * sizeof(float)), "multi xn");
+    // the reads' scratch (fused_gr_scratch_bytes, which fits in it): zero before the first read, as its contract asks
+    // and a new allocation does not promise
+    check(cudaMemset(d_xn, 0, (size_t) T * D * sizeof(float)), "multi scratch");
     check(cudaMemcpy(d_r, r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice), "multi copy R");
     check(cudaMemcpy(d_bo, bo.data(), bo.size() * sizeof(float), cudaMemcpyHostToDevice), "multi copy bo");
     check(cudaMemcpy(d_inj, inj.data(), inj.size() * sizeof(float), cudaMemcpyHostToDevice), "multi copy inj");
@@ -379,10 +389,10 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
     // stream, which the non-blocking `stream` does not wait for
     check(cudaDeviceSynchronize(), "multi setup");
     // Max T: the kernel's largest dynamic shared-memory request, 8 * 1280 * sizeof(float) = 40 KiB.
-    fused_gr_read_multi(args.data(), T, d_xn, stream);
+    fused_gr_read_multi(args.data(), T, d_xn, stream, shape);
     check(cudaStreamSynchronize(stream), "multi max-T sync");
     const Snapshot multi = snapshot();
-    for (int t = 0; t < T; ++t) fused_gr_read_multi(&args[t], 1, d_xn, stream);
+    for (int t = 0; t < T; ++t) fused_gr_read_multi(&args[t], 1, d_xn, stream, shape);
     check(cudaStreamSynchronize(stream), "single reference sync");
     const Snapshot single = snapshot();
     int bad = 0;
@@ -394,7 +404,7 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t graph_exec = nullptr;
     check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "multi graph begin");
-    fused_gr_read_multi(args.data(), T, d_xn, stream);
+    fused_gr_read_multi(args.data(), T, d_xn, stream, shape);
     check(cudaStreamEndCapture(stream, &graph), "multi graph end");
     check(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0), "multi graph instantiate");
     check(cudaGraphLaunch(graph_exec, stream), "multi graph initial replay");
@@ -421,14 +431,15 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
         std::printf("  fused GR graph replay ignored changed inputs\n");
         ++bad;
     }
-    for (int t = 0; t < T; ++t) fused_gr_read_multi(&args[t], 1, d_xn, stream);
+    for (int t = 0; t < T; ++t) fused_gr_read_multi(&args[t], 1, d_xn, stream, shape);
     check(cudaStreamSynchronize(stream), "changed single reference sync");
     if (!same(replay, snapshot())) {
         std::printf("  fused GR changed graph replay differs from single-token calls\n");
         ++bad;
     }
 
-    std::printf("  fused GR multi max-T=8 LDS launch and changing graph replay %s\n", bad == 0 ? "pass" : "FAIL");
+    std::printf("  fused GR multi max-T=8 LDS launch and changing graph replay (n_embd %d) %s\n", N,
+                bad == 0 ? "pass" : "FAIL");
     check(cudaGraphExecDestroy(graph_exec), "multi graph exec destroy");
     check(cudaGraphDestroy(graph), "multi graph destroy");
     check(cudaStreamDestroy(stream), "multi stream destroy");
@@ -444,16 +455,134 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
     return bad;
 }
 
+// --bench: the fused read's microseconds a call at compiled shape `shape`, 1, 2, 4 and 8 tokens with the previous
+// half's write folded in, BF16 and 8-bit weights, in a CUDA graph of 50 calls each after an L2 flush (a 128 MiB memset,
+// its own time subtracted): the weights come from VRAM, as between the engine's layers
+void bench_fused(int shape) {
+    using namespace lamina::kernels;
+    const lamina::core::ModelGeometry& g = lamina::core::kCompiledShapes[shape];
+    const int N = (int) g.n_embd, HC = (int) g.hc, LR = (int) g.hc_lr, D = N * HC, T = kFusedGrMaxT, reps = 50;
+    const size_t flush_bytes = (size_t) 128 << 20;
+    std::mt19937 rng(7);
+    std::normal_distribution<float> nd(0.0f, 0.3f);
+    auto upload = [](const auto& h) {
+        using V = typename std::decay_t<decltype(h)>::value_type;
+        V* d = nullptr;
+        check(cudaMalloc(&d, h.size() * sizeof(V)), "bench alloc");
+        check(cudaMemcpy(d, h.data(), h.size() * sizeof(V), cudaMemcpyHostToDevice), "bench upload");
+        return d;
+    };
+    std::vector<float> r((size_t) T * D), bo((size_t) T * N), inj((size_t) T * HC), wn((size_t) D);
+    for (auto* v : {&r, &bo, &inj, &wn})
+        for (auto& x : *v) x = nd(rng);
+    std::vector<uint16_t> wd((size_t) LR * D), wu((size_t) D * LR), wi((size_t) HC * D), sd(wd.size() / 32),
+        su(wu.size() / 32);
+    for (auto* v : {&wd, &wu, &wi})
+        for (auto& x : *v) x = bf16_bits(0.02f * nd(rng));
+    for (auto* v : {&sd, &su})
+        for (auto& x : *v) x = (uint16_t) 0x1c00;   // f16 2^-8
+    std::vector<int8_t> qd(wd.size()), qu(wu.size());
+    for (auto* v : {&qd, &qu})
+        for (auto& x : *v) x = (int8_t) (int) (rng() % 255 - 127);
+    float *d_r = upload(r), *d_bo = upload(bo), *d_inj = upload(inj), *d_wn = upload(wn);
+    uint16_t *d_wd = upload(wd), *d_wu = upload(wu), *d_wi = upload(wi), *d_sd = upload(sd), *d_su = upload(su);
+    int8_t *d_qd = upload(qd), *d_qu = upload(qu);
+    float *d_lo = nullptr, *d_rs = nullptr, *d_io = nullptr, *d_mixed = nullptr, *d_scratch = nullptr;
+    check(cudaMalloc(&d_lo, (size_t) T * LR * 4), "bench lo");
+    check(cudaMalloc(&d_rs, (size_t) T * HC * 4), "bench rs");
+    check(cudaMalloc(&d_io, (size_t) T * HC * 4), "bench inject");
+    check(cudaMalloc(&d_mixed, (size_t) T * N * 4), "bench mixed");
+    check(cudaMalloc(&d_scratch, fused_gr_scratch_bytes()), "bench scratch");
+    check(cudaMemset(d_scratch, 0, fused_gr_scratch_bytes()), "bench scratch");
+    void* d_flush = nullptr;
+    check(cudaMalloc(&d_flush, flush_bytes), "bench flush");
+    cudaStream_t st = nullptr;
+    check(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "bench stream");
+    check(cudaDeviceSynchronize(), "bench setup");
+    // microseconds a graph of `reps` flushes, each followed by a read of n tokens when n > 0
+    auto time_graph = [&](const FusedGrArgs* a, int n) {
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        check(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "bench capture");
+        for (int i = 0; i < reps; ++i) {
+            check(cudaMemsetAsync(d_flush, i & 0xff, flush_bytes, st), "bench flush");
+            if (n > 0) fused_gr_read_multi(a, n, d_scratch, st, shape);
+        }
+        check(cudaStreamEndCapture(st, &graph), "bench capture");
+        check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "bench instantiate");
+        cudaEvent_t e0, e1;
+        check(cudaEventCreate(&e0), "bench event");
+        check(cudaEventCreate(&e1), "bench event");
+        float best = 1e30f;
+        for (int k = 0; k < 5; ++k) {   // the fastest of five, the first a warm-up among them
+            check(cudaEventRecord(e0, st), "bench record");
+            check(cudaGraphLaunch(exec, st), "bench launch");
+            check(cudaEventRecord(e1, st), "bench record");
+            check(cudaEventSynchronize(e1), "bench sync");
+            float ms = 0.0f;
+            check(cudaEventElapsedTime(&ms, e0, e1), "bench time");
+            best = std::min(best, ms);
+        }
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(graph);
+        return 1000.0 * best / reps;
+    };
+    const double flush_us = time_graph(nullptr, 0);
+    for (const bool q8 : {false, true}) {
+        std::printf("  n_embd %d, %s:", N, q8 ? "8-bit" : "BF16 ");
+        for (const int n : {1, 2, 4, 8}) {
+            std::vector<FusedGrArgs> args((size_t) n);
+            for (int t = 0; t < n; ++t) {
+                FusedGrArgs& a = args[(size_t) t];
+                a.R = d_r + (size_t) t * D;
+                a.R_out = d_r + (size_t) t * D;
+                a.apply = true;
+                a.bo_prev = d_bo + (size_t) t * N;
+                a.inj_prev = d_inj + (size_t) t * HC;
+                a.w_norm = d_wn;
+                a.w_down = d_wd;
+                a.w_up = d_wu;
+                a.w_inject = d_wi;
+                if (q8) {
+                    a.q_down = d_qd;
+                    a.s_down = d_sd;
+                    a.q_up = d_qu;
+                    a.s_up = d_su;
+                }
+                a.lo = d_lo + (size_t) t * LR;
+                a.rs = d_rs + (size_t) t * HC;
+                a.inject_out = d_io + (size_t) t * HC;
+                a.mixed = d_mixed + (size_t) t * N;
+            }
+            std::printf("  %d tok %6.2f us", n, time_graph(args.data(), n) - flush_us);
+        }
+        std::printf("\n");
+    }
+    check(cudaStreamDestroy(st), "bench stream");
+    for (void* q : {(void*) d_r, (void*) d_bo, (void*) d_inj, (void*) d_wn, (void*) d_wd, (void*) d_wu, (void*) d_wi,
+                    (void*) d_sd, (void*) d_su, (void*) d_qd, (void*) d_qu, (void*) d_lo, (void*) d_rs, (void*) d_io,
+                    (void*) d_mixed, (void*) d_scratch, d_flush})
+        cudaFree(q);
+}
+
 }   // namespace
 
 int main(int argc, char** argv) {
-    bool selftest = false;
+    bool selftest = false, bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") selftest = true;
+        else if (std::string(argv[i]) == "--bench") bench = true;
         else {
-            std::fprintf(stderr, "usage: gr_parity [--selftest]\n");
+            std::fprintf(stderr, "usage: gr_parity [--selftest | --bench]\n");
             return 2;
         }
+    }
+    if (bench) {
+        std::printf("the fused read, a call after an L2 flush (in a CUDA graph):\n");
+        for (int shape = 0; shape < lamina::core::kShapeCount; ++shape) bench_fused(shape);
+        return 0;
     }
     lamina::kernels::gr_set_native_mmvf(false);   // the canonical GR first (the native one: mode 2)
 
@@ -723,11 +852,13 @@ int main(int argc, char** argv) {
                 streams_ok ? "yes" : "*** NO ***", worst_stream);
     if (!streams_ok) ++bad;
 
-    // ---- THE REAL DIMENSIONS. Exercise all activation/projection variants at n_embd=2560, hc=4, hc_lr=320.
-    // Workspace sizing and every full weight row must agree with the model geometry.
-    {
-        const long long rn = 2560, rhc = 4, rlr = 320, rdim = rhc * rn;
-        std::mt19937 rrng(99);
+    // ---- THE REAL DIMENSIONS. Exercise all activation/projection variants at every compiled shape's
+    // (core::kCompiledShapes): n_embd=2560, hc=4, hc_lr=320 and 2048, 4, 256.  Workspace sizing and every full weight
+    // row must agree with the model geometry.
+    for (int shape = 0; shape < lamina::core::kShapeCount; ++shape) {
+        const lamina::core::ModelGeometry& sg = lamina::core::kCompiledShapes[shape];
+        const long long rn = sg.n_embd, rhc = sg.hc, rlr = sg.hc_lr, rdim = rhc * rn;
+        std::mt19937 rrng(99u + (unsigned) shape);
         std::normal_distribution<float> rg(0.0f, 1.0f);
         auto rbf16 = [&](size_t n, float sigma) {
             std::vector<float> v(n);
@@ -782,11 +913,11 @@ int main(int argc, char** argv) {
             reference(rR, rnorm, rdown, rup, rinj, eps, rn, rhc, rlr, precision, wm, wi);
             const double rm = rel_diff(wm, gm), ri = rel_diff(wi, gi);
             const bool ok = rm <= 1e-4 && ri <= 1e-4;
-            std::printf("\n  real dims 2560/4/320 %s %s (mixed %.3e, inject %.3e)\n", activation_mode_name(mode),
-                        ok ? "pass" : "*** FAIL ***", rm, ri);
+            std::printf("\n  real dims %lld/%lld/%lld %s %s (mixed %.3e, inject %.3e)\n", rn, rhc, rlr,
+                        activation_mode_name(mode), ok ? "pass" : "*** FAIL ***", rm, ri);
             if (!ok) ++bad;
         }
-        bad += fused_multi_lds_parity(dN, dD, dU, dJ, eps);
+        bad += fused_multi_lds_parity(dN, dD, dU, dJ, eps, shape);
         select_activation_mode(0);
         cudaFree(rws_raw);
         cudaFree(dR);

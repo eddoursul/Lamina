@@ -1,11 +1,13 @@
 // tests/prefill/gr_upmix_parity.cu - the hyper-connection read's fused up projection + mix (gr_upmix) against the pair
-// it replaces (Gemm::bf16, with the prompt path's scratch, writing `gated`, then gr_mix_r), on synthetic inputs of the
-// model's shapes (N = 2560, 4 streams, K = 320).  Where the product sums K in one pass, as the fused kernel does, the
+// it replaces (Gemm::bf16, with the prompt path's scratch, writing `gated`, then gr_mix_r), on synthetic inputs of each
+// compiled shape (core::kCompiledShapes: N = 2560, 4 streams, K = 320; N = 2048, K = 256).  Where the product sums K in
+// one pass, as the fused kernel does, the
 // outputs are the same bits; where it splits K, FP32 rounding.  Every token count of a sub-chunk (1-2048) on the
 // current GPU: which are bitwise, and the least count from which all are (the prompt path's kUpmixMinTokens must not be
 // below it); at a few counts also max |diff| / max |value| and both paths against an FP64 reference on sampled tokens.
 //   gr_upmix_parity            the checks
 //   gr_upmix_parity --bench    and the timings of the pair and the fused kernel at T = 256 / 2048
+#include "lamina/core/geometry.hpp"
 #include "lamina/prefill/gemm.hpp"
 #include "lamina/prefill/kernels.hpp"
 
@@ -22,8 +24,9 @@
 
 namespace {
 
-constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
-constexpr int64_t TMAX = 2048;   // the prompt path's sub-chunk
+constexpr int HC = 4;
+int SH = 0, N = 0, D = 0, LR = 0;   // the compiled shape under test, its n_embd, hc x n_embd and hc_lr
+constexpr int64_t TMAX = 2048;      // the prompt path's sub-chunk
 
 uint16_t to_bf16(float f) {
     uint32_t u;
@@ -124,8 +127,8 @@ Result check(lamina::prefill::Gemm& gm, cudaStream_t st, float* gated, const Inp
              int64_t T, bool detail) {
     Result res;
     gm.bf16(in.d_lo16, in.d_wu, gated, T, D, LR);
-    lamina::prefill::gr_mix_r(in.d_R, in.d_rs, in.d_w, gated, ref.mixed, ref.bf, T, st, ref.h);
-    lamina::prefill::gr_upmix(in.d_lo16, in.d_wu, in.d_R, in.d_rs, in.d_w, got.mixed, got.bf, T, st, got.h);
+    lamina::prefill::gr_mix_r(in.d_R, in.d_rs, in.d_w, gated, ref.mixed, ref.bf, T, st, ref.h, SH);
+    lamina::prefill::gr_upmix(in.d_lo16, in.d_wu, in.d_R, in.d_rs, in.d_w, got.mixed, got.bf, T, st, got.h, SH);
     if (!ck(cudaStreamSynchronize(st), "run")) {
         res.bad = true;
         return res;
@@ -190,7 +193,7 @@ void bench(lamina::prefill::Gemm& gm, cudaStream_t st, float* gated, const Input
         for (int k = 0; k < 2; ++k) {
             if ((k == 0) == fused_first) {
                 cudaEventRecord(e0, st);
-                lamina::prefill::gr_upmix(in.d_lo16, in.d_wu, in.d_R, in.d_rs, in.d_w, nullptr, o.bf, T, st, o.h);
+                lamina::prefill::gr_upmix(in.d_lo16, in.d_wu, in.d_R, in.d_rs, in.d_w, nullptr, o.bf, T, st, o.h, SH);
                 cudaEventRecord(e1, st);
                 cudaEventSynchronize(e1);
                 float ms;
@@ -200,7 +203,7 @@ void bench(lamina::prefill::Gemm& gm, cudaStream_t st, float* gated, const Input
                 cudaEventRecord(e0, st);
                 gm.bf16(in.d_lo16, in.d_wu, gated, T, D, LR);
                 cudaEventRecord(em, st);
-                lamina::prefill::gr_mix_r(in.d_R, in.d_rs, in.d_w, gated, nullptr, o.bf, T, st, o.h);
+                lamina::prefill::gr_mix_r(in.d_R, in.d_rs, in.d_w, gated, nullptr, o.bf, T, st, o.h, SH);
                 cudaEventRecord(e1, st);
                 cudaEventSynchronize(e1);
                 float ms, msg;
@@ -250,36 +253,45 @@ int main(int argc, char** argv) {
     constexpr size_t GEMM_WS = 32u << 20;   // the prompt path's scratch for the products (prefill.cpp)
     void* ws = dalloc<uint8_t>(GEMM_WS);
     gm.set_buffers(nullptr, 0, ws, GEMM_WS);
-    float* gated = dalloc<float>((size_t) TMAX * D);
-    const Inputs in(101);
-    Outputs ref, got;
     int fails = 0;
-    if (do_bench) {
-        std::printf("--bench: the read's up projection + mix, the 16-bit outputs (medians of 40 alternating runs)\n");
-        for (const int64_t T : {64, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048}) bench(gm, st, gated, in, got, T);
-        cudaFree(gated);
-        cudaFree(ws);
-        return 0;
-    }
-    int64_t from = -1;            // the least T from which every T up to TMAX is bitwise
-    std::vector<int64_t> other;   // the T that are not
-    for (int64_t T = 1; T <= TMAX; ++T) {
-        const bool detail = T == 1 || T == 32 || T == 33 || T == 128 || T == 600 || T == TMAX;
-        const Result r = check(gm, st, gated, in, ref, got, T, detail);
-        fails += r.bad;
-        if (r.bitwise) {
-            if (from < 0) from = T;
-        } else {
-            from = -1;
-            other.push_back(T);
+    for (SH = 0; SH < lamina::core::kShapeCount; ++SH) {
+        N = (int) lamina::core::kCompiledShapes[SH].n_embd;
+        D = HC * N;
+        LR = (int) lamina::core::kCompiledShapes[SH].hc_lr;
+        std::printf("N = %d, K = %d\n", N, LR);
+        float* gated = dalloc<float>((size_t) TMAX * D);
+        const Inputs in(101);
+        Outputs ref, got;
+        if (do_bench) {
+            std::printf(
+                "--bench: the read's up projection + mix, the 16-bit outputs (medians of 40 alternating runs)\n");
+            for (const int64_t T : {64, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048})
+                bench(gm, st, gated, in, got, T);
+            cudaFree(gated);
+            continue;
         }
+        int64_t from = -1;            // the least T from which every T up to TMAX is bitwise
+        std::vector<int64_t> other;   // the T that are not
+        for (int64_t T = 1; T <= TMAX; ++T) {
+            const bool detail = T == 1 || T == 32 || T == 33 || T == 128 || T == 600 || T == TMAX;
+            const Result r = check(gm, st, gated, in, ref, got, T, detail);
+            fails += r.bad;
+            if (r.bitwise) {
+                if (from < 0) from = T;
+            } else {
+                from = -1;
+                other.push_back(T);
+            }
+        }
+        std::printf("bitwise at every T from %lld to %lld; not bitwise at %zu counts", (long long) from,
+                    (long long) TMAX, other.size());
+        for (size_t i = 0; i < other.size() && i < 40; ++i)
+            std::printf("%s%lld", i ? ", " : ": ", (long long) other[i]);
+        std::printf("%s\n", other.size() > 40 ? ", ..." : "");
+        cudaFree(gated);
     }
-    std::printf("bitwise at every T from %lld to %lld; not bitwise at %zu counts", (long long) from, (long long) TMAX,
-                other.size());
-    for (size_t i = 0; i < other.size() && i < 40; ++i) std::printf("%s%lld", i ? ", " : ": ", (long long) other[i]);
-    std::printf("%s\n", other.size() > 40 ? ", ..." : "");
-    cudaFree(gated);
     cudaFree(ws);
+    if (do_bench) return 0;
     std::printf("gr_upmix_parity: %d failures\n", fails);
     return fails ? 1 : 0;
 }

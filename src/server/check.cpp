@@ -3,16 +3,16 @@
 //
 //   lamina-check tokenize GGUF CASES   {"text", "parse_special", "plain": [[a, b], ...] (bytes)} -> {"ids"}
 //   lamina-check decode GGUF CASES     {"ids"} -> {"text"}
-//   lamina-check convert CASES         {"api": "openai"|"anthropic", "req", "think_unasked", "env_to_user"} ->
-//                                      {"messages", "tools", "kwargs", "req"} or {"error"}
+//   lamina-check convert CASES         {"api": "openai"|"anthropic", "req", "think_unasked", "env_to_user",
+//                                      "late_system"} -> {"messages", "tools", "kwargs", "req"} or {"error"}
 //   lamina-check render GGUF CASES     {"messages", "tools", "kwargs", "add_generation_prompt"} -> {"prompt"} or
 //                                      {"error"}
 //   lamina-check mark GGUF CASES       {"messages", "tools", "kwargs"} -> the server's prompt path: {"prompt"
 //                                      (unmarked), "spans", "ids"}
-//   lamina-check parse CASES           {"thinking", "tools", "stream_tools", "recover", "blocks", "deltas", "reason"}
-//                                      -> {"events" (a call's events with its "call": calls numbered as they
-//                                      appear), "rescued", "refused"}; "blocks": the deltas in the block form's
-//                                      control characters
+//   lamina-check parse CASES           {"thinking", "tools", "stream_tools", "recover", "blocks", "compact", "deltas",
+//                                      "reason"} -> {"events" (a call's events with its "call": calls numbered as
+//                                      they appear), "rescued", "refused"}; "blocks": the deltas in the block form's
+//                                      control characters; "compact": Qwen's compact flavor (Qwen4's)
 //   lamina-check caps GGUF             the template's capabilities
 //
 // The Python-compatible layer the response formats are checked with (errors as {"error": the Python exception's
@@ -280,14 +280,15 @@ int main(int argc, char** argv) {
             if (mode == "convert") {
                 json req = c["req"];
                 const ConvertOptions o{!jget(c, "think_unasked").is_boolean() || c["think_unasked"].get<bool>(),
-                                       truthy(jget(c, "env_to_user"))};
+                                       truthy(jget(c, "env_to_user")), truthy(jget(c, "late_system"))};
                 const Converted r =
                     jstr(c, "api") == "anthropic" ? anthropic_to_messages(req, o) : openai_to_messages(req, o);
                 return {{"messages", r.messages}, {"tools", r.tools}, {"kwargs", r.kwargs}, {"req", req}};
             }
             const std::unique_ptr<OutputParser> p = make_output_parser(
                 truthy(jget(c, "blocks")), !jget(c, "thinking").is_boolean() || c["thinking"].get<bool>(),
-                jget(c, "tools"), truthy(jget(c, "stream_tools")), truthy(jget(c, "recover")));
+                jget(c, "tools"), truthy(jget(c, "stream_tools")), truthy(jget(c, "recover")),
+                truthy(jget(c, "compact")));
             std::vector<Event> evs;
             for (const auto& d : c["deltas"])
                 for (auto& e : p->feed(d.get<std::string>())) evs.push_back(std::move(e));

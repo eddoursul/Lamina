@@ -1,6 +1,6 @@
 // tests/server/tokenizer_test.cpp - the tokenizer on a synthetic vocabulary (CPU only, no model): the 256 byte tokens
-// (ids the bytes), "ab" (the one merge, a b) and "abc" (no merge makes it). Under inkling2 a piece that is a token is
-// that token, as llama.cpp's ignore_merges has it; under qwen35 the merges' tokens.
+// (ids the bytes), "ab" (the one merge, a b) and "abc" (no merge makes it). Under inkling2 and qwen4 a piece that is a
+// token is that token, as llama.cpp's ignore_merges has it; under qwen35 the merges' tokens.
 #include "tokenizer.hpp"
 
 #include "../core/gguf_fixture.hpp"
@@ -38,7 +38,7 @@ int main() {
     tokens.push_back("ab");
     tokens.push_back("abc");
     const std::filesystem::path dir = std::filesystem::temp_directory_path();
-    for (const char* name : {"inkling2", "qwen35"}) {
+    for (const char* name : {"inkling2", "qwen4", "qwen35"}) {
         const std::string pre = name;
         const std::filesystem::path path = dir / ("lamina_tokenizer_test_" + pre + ".gguf");
         fixture::write(path,
@@ -48,7 +48,7 @@ int main() {
                        {});
         const auto tok = lamina::Tokenizer::from_gguf(path.string());
         std::filesystem::remove(path);
-        const bool whole = pre == "inkling2";
+        const bool whole = pre != "qwen35";
         expect(pre + " \"ab\"", tok->encode("ab"), {ab});
         expect(pre + " \"abc\"", tok->encode("abc"), whole ? std::vector<int32_t>{abc} : std::vector<int32_t>{ab, c});
         expect(pre + " \"abc\" again", tok->encode("abc"),

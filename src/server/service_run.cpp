@@ -250,11 +250,13 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
     for (const auto& v : videos) vtext.push_back(tok.form.video_text(v->groups(), v->times));
     const std::vector<int32_t> encoded_ids = encode_prompt(messages, tools, kwargs, true, &vtext);
     std::vector<int32_t> ids = encoded_ids;
-    // the prompt's end says, where a template decides for itself (a <|think_off|> or <|think_low|> in a message)
+    // the prompt's end says, where a template decides for itself (a <|think_off|> or <|think_low|> in a message): a
+    // thinking closed there ("</think>\n\n"; the compact flavor's "<think></think>") is none, one opened thinks
     const std::string prompt_end = ids.size() >= 2 ? tok.decode(std::vector<int32_t>(ids.end() - 2, ids.end())) : "";
+    const std::string_view end = rstrip(prompt_end);
     bool thinking_off =
-        prompt_end == "</think>\n\n" || (prompt_end != "<think>\n" && jget(kwargs, "enable_thinking").is_boolean() &&
-                                         !kwargs["enable_thinking"].get<bool>());
+        ends_with(end, kThinkEnd) || (!ends_with(end, kThinkStart) && jget(kwargs, "enable_thinking").is_boolean() &&
+                                      !kwargs["enable_thinking"].get<bool>());
     if (!ids.empty())
         if (const std::optional<bool> thinks = tok.form.thinks_after(tok.token_bytes(ids.back())))
             thinking_off = !*thinks;
@@ -434,11 +436,14 @@ json Service::resolve_prefix(const json& spec, const json& messages, const json&
         const std::string effort = jstr(kwargs, "reasoning_effort");
         const bool off = jget(kwargs, "enable_thinking").is_boolean() && !kwargs["enable_thinking"].get<bool>();
         json kw = json::object();
-        const bool strip_effort = opt.effort_end && (off || !(effort.empty() || effort == "xhigh" || effort == "high"));
+        // the kwargs as render_prompt gives them: effort_end's (Qwen's form) without a non-default effort, the form's
+        // own effort levels
+        const bool strip_effort =
+            tok.form.qwen() && opt.effort_end && (off || !(effort.empty() || effort == "xhigh" || effort == "high"));
         for (auto it = kwargs.begin(); it != kwargs.end(); ++it)
             if (!strip_effort || (it.key() != "reasoning_effort" && it.key() != "enable_thinking"))
                 kw[it.key()] = it.value();
-        std::string text = tpl->render(m.messages, m.tools, false, kw);
+        std::string text = tpl->render(m.messages, m.tools, false, tok.form.kwargs(kw));
         const size_t cut = text.find(kPrefixEnd);
         if (cut != std::string::npos) text = text.substr(0, cut);
         if (m.changed) {
@@ -673,8 +678,9 @@ private:
 Service::Generation::Generation(Service& svc, const Prepared& p, const json& tools_, json sampling_, Cancel& cancel_,
                                 std::optional<std::string> force_, const Sink& sink_)
     : s(svc), ids(p.ids), thinking(p.thinking), max_new(p.max_new), sampling(std::move(sampling_)), cancel(cancel_),
-      force(std::move(force_)), sink(sink_), parser(make_output_parser(svc.tok.form.blocks() != nullptr, p.thinking,
-                                                                       tools_, true, svc.opt.tool_call_recovery)),
+      force(std::move(force_)), sink(sink_),
+      parser(make_output_parser(svc.tok.form.blocks() != nullptr, p.thinking, tools_, true, svc.opt.tool_call_recovery,
+                                svc.tok.form.compact_think())),
       detok(svc.tok), tr(trace), waiting(mono_s()), par(svc.engine->batch() > 0), st(par ? own_st : svc.status.cur),
       rt(par ? own_rate : svc.rate), request_id(random_hex(12)) {
     // the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
@@ -1011,7 +1017,7 @@ bool Service::Generation::on_token(int32_t t) {
                 return false;
             }
             if (emb.empty()) {   // "recover": not for a request with pictures
-                recover_prompt = focused_recovery_prompt(s.tok, ids, raw_ids);
+                recover_prompt = focused_recovery_prompt(s.tok, ids, raw_ids, s.tpl.get());
                 if (recover_prompt) return false;
             }
         }
@@ -1238,9 +1244,11 @@ Service::Generation::Next Service::Generation::after_wrap() {
         }
         text = std::string(kReasoningWrapUp) + force.value_or("");
     } else {
+        // the answer's start after </think>: a blank line (none in the compact flavor)
+        const size_t blank = s.tok.form.compact_think() ? 0 : 2;
         size_t nl = 0;
         for (auto it = tail.rbegin(); it != tail.rend() && *it == '\n'; ++it) ++nl;
-        text = std::string(2 - std::min<size_t>(2, nl), '\n') + force.value_or("");
+        text = std::string(blank - std::min(blank, nl), '\n') + force.value_or("");
     }
     force.reset();
     const std::vector<int32_t> extra = s.tok.encode(to_model(text), true);

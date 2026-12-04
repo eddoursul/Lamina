@@ -1,15 +1,18 @@
 // tests/kernels/expert_grouped_parity.cu - `native_expert_grouped` (the verify window's and the second GPU's grouped
 // experts) against the kernels it replaced and the i-quant dot products as they were, kept here verbatim: bitwise
 // over every GPU gate/up and down format, on synthetic experts (random weights quantized by ggml) and plans of 1-8
-// tokens.  And the NVFP4 kernels that read interleaved activations (Inkling 2 Mini's shape) against the plain ones,
-// bitwise, on random codes.
+// tokens, at every compiled shape (core::kCompiledShapes: Flash-Next's 2560 x 640, 10 experts a token; Qwen4-35B-A3B's
+// 2048 x 512, 8, its layouts asking for the decoded-once kernels at its widths: NativeExpertLayout::shape_rows).  And
+// the NVFP4 kernels that read interleaved activations (Inkling 2 Mini's shape) against the plain ones, bitwise, on
+// random codes.
 //
 //     expert_grouped_parity [--bench]
 //
 // --bench times both inside CUDA graphs (a kernel launched outside one pays WDDM's ~30-40 us), each call after an L2
 // flush, on the model files' format pairs, with routings shaped like the verify windows' (tokens share about a quarter
-// of their experts).
+// of their experts); at a shape whose layouts ask for the decoded-once kernels, the generic kernels' time too.
 #include "iq_dot.cuh"
+#include "lamina/core/geometry.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 
 #include "ggml.h"
@@ -26,7 +29,15 @@
 
 namespace {
 
-constexpr int64_t H = 2560, FF = 640, K = 10, MAXT = 8, SLOTS = 48, DISTINCT = 4;
+constexpr int64_t MAXT = 8, SLOTS = 48, DISTINCT = 4;
+constexpr int64_t kMaxH = 2560, kMaxFF = 640, kMaxK = 10;   // the widest compiled shape's: the buffers' sizes
+int64_t H = 0, FF = 0, K = 0;   // the compiled shape under test: n_embd, n_ff, experts a token
+void use_shape(int shape) {
+    const lamina::core::ModelGeometry& g = lamina::core::kCompiledShapes[shape];
+    H = g.n_embd;
+    FF = g.n_ff;
+    K = g.n_expert_used;
+}
 
 }   // namespace
 
@@ -608,87 +619,101 @@ int main(int argc, char** argv) {
     }
     cudaStream_t s;
     check(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
-    const int64_t cap = MAXT * K;
+    const int64_t cap = MAXT * kMaxK;
     Dev d;
     check(cudaMalloc(&d.ptr, (size_t) cap * 8), "dev");
     check(cudaMalloc(&d.start, (size_t) (cap + 1) * 4), "dev");
     check(cudaMalloc(&d.n, 4), "dev");
     check(cudaMalloc(&d.dst, (size_t) cap * 4), "dev");
     check(cudaMalloc(&d.tok, (size_t) cap * 4), "dev");
-    check(cudaMalloc(&d.xq, (size_t) MAXT * (H / 32) * sizeof(block_q8_1)), "dev");
-    check(cudaMalloc(&d.scratch_ref, lamina::kernels::ref::scratch_bytes(cap, FF)), "dev");
-    check(cudaMalloc(&d.scratch_new, lamina::kernels::native_expert_scratch_bytes(cap, FF, true)), "dev");
-    check(cudaMalloc(&d.out_ref, (size_t) cap * H * 4), "dev");
-    check(cudaMalloc(&d.out_new, (size_t) cap * H * 4), "dev");
+    check(cudaMalloc(&d.xq, (size_t) MAXT * (kMaxH / 32) * sizeof(block_q8_1)), "dev");
+    check(cudaMalloc(&d.scratch_ref, lamina::kernels::ref::scratch_bytes(cap, kMaxFF)), "dev");
+    check(cudaMalloc(&d.scratch_new, lamina::kernels::native_expert_scratch_bytes(cap, kMaxFF, true)), "dev");
+    check(cudaMalloc(&d.out_ref, (size_t) cap * kMaxH * 4), "dev");
+    check(cudaMalloc(&d.out_new, (size_t) cap * kMaxH * 4), "dev");
     if (bench) {
         check(cudaMalloc(&g_flush, (size_t) FLUSH_BYTES), "flush");
         check(cudaMemset(g_flush, 0, (size_t) FLUSH_BYTES), "flush");
     }
-    {   // the tokens' activations
-        std::mt19937 rng(7);
-        std::normal_distribution<float> nd(0.f, 1.f);
-        std::vector<float> x((size_t) (MAXT * H));
-        for (auto& v : x) v = nd(rng);
-        float* dx = nullptr;
-        check(cudaMalloc(&dx, x.size() * 4), "dev");
-        check(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
-        lamina::kernels::quantize_q8_1_rows(dx, MAXT, H, d.xq, s);
-        check(cudaStreamSynchronize(s), "x");
-        cudaFree(dx);
-    }
-    // parity: every gate/up format with a down format in turn (down rows are n_ff = 640 long: 32- and 64-blocks);
-    // bench: the model files' pairs (IQ2_XXS .. IQ4_XS with IQ4_NL / Q2_0: the IQ3_S file; Q2_0: the draft layer;
-    // Q4_K, Q5_K with Q5_1, Q8_0: UD-Q4_K_XL; the TQP pairs: Gyro-L, Hadamard-folded with identity signs)
-    const int gus[] = {6, 7, 8, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 42}, downs[] = {6, 7, 8, 20, 42};
-    std::vector<std::pair<int, int>> pairs;
-    if (bench) pairs = {{16, 42}, {17, 20}, {18, 20}, {21, 42}, {22, 20}, {23, 20}, {42, 42}, {12, 7}, {13, 8}};
-    else
-        for (size_t i = 0; i < sizeof gus / sizeof gus[0]; ++i)
-            pairs.emplace_back(gus[i], downs[i % (sizeof downs / sizeof downs[0])]);
-    for (int t : {147, 148, 149}) pairs.emplace_back(t, t);
     int bad = 0;
     std::mt19937 rng(11);
-    for (const auto& [gu, dn] : pairs) {
-        lamina::kernels::NativeExpertLayout L = lamina::kernels::native_expert_layout(gu, dn, H, FF);
-        if (gu >= 147) L.had_block = 128;
-        const size_t stride = (L.bytes + 255) & ~(size_t) 255;
-        uint8_t* arena = make_arena(L, stride, gu * 100 + dn);
-        const auto type_name = [](int t) {
-            return t == 147 ? "TQP5" : t == 148 ? "TQP6" : t == 149 ? "TQP7" : ggml_type_name((ggml_type) t);
-        };
-        const char* names = type_name(gu);
-        if (!bench) {
-            int cases = 0, diff = 0;
-            for (int n_tok : {1, 2, 3, 4, 8})
-                for (int rep = 0; rep < 4; ++rep) {
-                    const Plan p = make_plan(rng, n_tok, rep == 0 ? 1.0 : 0.8, arena, stride);
-                    upload(p, d);
-                    check(cudaMemset(d.out_ref, 0xff, (size_t) cap * H * 4), "memset");
-                    check(cudaMemset(d.out_new, 0xff, (size_t) cap * H * 4), "memset");
-                    run(true, L, d, n_tok * K, s);
-                    run(false, L, d, n_tok * K, s);
-                    check(cudaStreamSynchronize(s), "run");
-                    std::vector<uint32_t> a((size_t) cap * H), b((size_t) cap * H);
-                    check(cudaMemcpy(a.data(), d.out_ref, a.size() * 4, cudaMemcpyDeviceToHost), "down");
-                    check(cudaMemcpy(b.data(), d.out_new, b.size() * 4, cudaMemcpyDeviceToHost), "down");
-                    diff += a != b;
-                    ++cases;
-                }
-            std::printf("%-8s/%-7s %d plans: %s\n", names, type_name(dn), cases, diff ? "MISMATCH" : "bitwise equal");
-            bad += diff;
-        } else {
-            std::printf("%-8s/%-7s", names, type_name(dn));
-            for (int n_tok : {1, 2, 4, 8}) {
-                const Plan p = make_plan(rng, n_tok, 0.92, arena, stride);
-                upload(p, d);
-                const double tr = time_graph(true, L, d, n_tok * K, s), tn = time_graph(false, L, d, n_tok * K, s);
-                std::printf("  T%d %2zu experts %6.1f -> %5.1f us (%4.0f GB/s)", n_tok, p.ptr.size(), tr, tn,
-                            (double) (p.ptr.size() * L.bytes) / tn * 1e-3);
-            }
-            std::printf("\n");
+    for (int shape = 0; shape < lamina::core::kShapeCount; ++shape) {
+        use_shape(shape);
+        std::printf("== n_embd %lld, n_ff %lld, %lld experts a token\n", (long long) H, (long long) FF, (long long) K);
+        {   // the tokens' activations
+            std::mt19937 xr(7 + shape);
+            std::normal_distribution<float> nd(0.f, 1.f);
+            std::vector<float> x((size_t) (MAXT * H));
+            for (auto& v : x) v = nd(xr);
+            float* dx = nullptr;
+            check(cudaMalloc(&dx, x.size() * 4), "dev");
+            check(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
+            lamina::kernels::quantize_q8_1_rows(dx, MAXT, H, d.xq, s);
+            check(cudaStreamSynchronize(s), "x");
+            cudaFree(dx);
         }
-        cudaFree(arena);
+        // parity: every gate/up format with a down format in turn (down rows are n_ff = 640 or 512 long: 32- and
+        // 64-blocks); bench: the model files' pairs (IQ2_XXS .. IQ4_XS with IQ4_NL / Q2_0: the IQ3_S file; Q2_0: the
+        // draft layer; Q4_K, Q5_K with Q5_1, Q8_0: UD-Q4_K_XL; the TQP pairs, Flash-Next's alone: Gyro-L,
+        // Hadamard-folded with identity signs)
+        const int gus[] = {6, 7, 8, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 42}, downs[] = {6, 7, 8, 20, 42};
+        std::vector<std::pair<int, int>> pairs;
+        if (bench) pairs = {{16, 42}, {17, 20}, {18, 20}, {21, 42}, {22, 20}, {23, 20}, {42, 42}, {12, 7}, {13, 8}};
+        else
+            for (size_t i = 0; i < sizeof gus / sizeof gus[0]; ++i)
+                pairs.emplace_back(gus[i], downs[i % (sizeof downs / sizeof downs[0])]);
+        if (shape == lamina::core::kShapeFlashNext)
+            for (int t : {147, 148, 149}) pairs.emplace_back(t, t);
+        for (const auto& [gu, dn] : pairs) {
+            lamina::kernels::NativeExpertLayout L = lamina::kernels::native_expert_layout(gu, dn, H, FF);
+            L.shape_rows = shape != lamina::core::kShapeFlashNext;   // as the Flash-Next path's layouts of the shape
+            if (gu >= 147) L.had_block = 128;
+            const size_t stride = (L.bytes + 255) & ~(size_t) 255;
+            uint8_t* arena = make_arena(L, stride, gu * 100 + dn);
+            const auto type_name = [](int t) {
+                return t == 147 ? "TQP5" : t == 148 ? "TQP6" : t == 149 ? "TQP7" : ggml_type_name((ggml_type) t);
+            };
+            const char* names = type_name(gu);
+            if (!bench) {
+                int cases = 0, diff = 0;
+                for (int n_tok : {1, 2, 3, 4, 8})
+                    for (int rep = 0; rep < 4; ++rep) {
+                        const Plan p = make_plan(rng, n_tok, rep == 0 ? 1.0 : 0.8, arena, stride);
+                        upload(p, d);
+                        check(cudaMemset(d.out_ref, 0xff, (size_t) cap * H * 4), "memset");
+                        check(cudaMemset(d.out_new, 0xff, (size_t) cap * H * 4), "memset");
+                        run(true, L, d, n_tok * K, s);
+                        run(false, L, d, n_tok * K, s);
+                        check(cudaStreamSynchronize(s), "run");
+                        std::vector<uint32_t> a((size_t) cap * H), b((size_t) cap * H);
+                        check(cudaMemcpy(a.data(), d.out_ref, a.size() * 4, cudaMemcpyDeviceToHost), "down");
+                        check(cudaMemcpy(b.data(), d.out_new, b.size() * 4, cudaMemcpyDeviceToHost), "down");
+                        diff += a != b;
+                        ++cases;
+                    }
+                std::printf("%-8s/%-7s %d plans: %s\n", names, type_name(dn), cases,
+                            diff ? "MISMATCH" : "bitwise equal");
+                bad += diff;
+            } else {
+                std::printf("%-8s/%-7s", names, type_name(dn));
+                for (int n_tok : {1, 2, 4, 8}) {
+                    const Plan p = make_plan(rng, n_tok, 0.92, arena, stride);
+                    upload(p, d);
+                    const double tr = time_graph(true, L, d, n_tok * K, s), tn = time_graph(false, L, d, n_tok * K, s);
+                    std::printf("  T%d %2zu experts %6.1f -> %5.1f us (%4.0f GB/s)", n_tok, p.ptr.size(), tr, tn,
+                                (double) (p.ptr.size() * L.bytes) / tn * 1e-3);
+                    if (L.shape_rows) {   // and without the shape's decoded-once kernels: the generic ones
+                        lamina::kernels::NativeExpertLayout Lg = L;
+                        Lg.shape_rows = false;
+                        std::printf(" (generic %5.1f)", time_graph(false, Lg, d, n_tok * K, s));
+                    }
+                }
+                std::printf("\n");
+            }
+            cudaFree(arena);
+        }
     }
+    use_shape(lamina::core::kShapeFlashNext);   // the NVFP4 case's plans: 10 experts a token
     if (!bench) bad += nvfp4_il_parity(s);
     if (!bench) std::printf("expert_grouped_parity: %s\n", bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;

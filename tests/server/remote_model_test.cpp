@@ -156,10 +156,12 @@ void test_drafters(const fs::path& dir) {
     };
     const std::vector<Kv> q = {str("general.architecture", "qwen4exp"), u32("qwen4exp.block_count", 49),
                                u32("qwen4exp.nextn_predict_layers", 1)};
-    // an MTP head (unsloth's mtp-*.gguf): layer 48 of 49 alone, with or without the embedding and the head
+    // an MTP head (unsloth's mtp-*.gguf): layer 48 of 49 alone, with or without the embedding and the head; a qwen4exp
+    // model's is the draft layer the Flash-Next path reads (MtpDrafter::load_nextn)
     lamina::GgufDrafter d =
         file("head.gguf", q, {{"blk.48.attn_q.weight", {32, 2}, 0, 1}, {"token_embd.weight", {32, 4}, 0, 2}});
-    CHECK(d.what.find("MTP head") != std::string::npos && !d.read);
+    CHECK(d.what.find("MTP head") != std::string::npos && d.read);
+    CHECK(lamina::drafter_kind((dir / "head.gguf").string()) == lamina::DrafterKind::DraftLayer);
     // a model with its MTP block: its trunk too
     d = file("model.gguf", q, {{"blk.0.attn_q.weight", {32, 2}, 0, 1}, {"blk.48.attn_q.weight", {32, 2}, 0, 2}});
     CHECK(d.what.empty());
@@ -269,14 +271,16 @@ void test_roles(const fs::path& dir) {
         CHECK(lamina::core::control_vector_problem(f, (int64_t) w).empty() &&
               !lamina::core::control_vector_problem(f, 64).empty());
     }
-    // Engram tables: Qwen3.8-Flash-Next's PLE (rows of 160 values), another model's (DeepSeek V4.1's, of 256)
+    // Engram tables: Qwen3.8-Flash-Next's PLE (rows of 160 values; Qwen4-35B-A3B's 128), another model's
+    // (DeepSeek V4.1's, of 256)
     r = role("ple.gguf", {}, {{"per_layer_token_embd.weight", {160, 6}, BF16, 1}});
     CHECK(r.kind == "engram" && r.problem.empty() && r.what == "an Engram table of BF16 rows of 160 values" &&
           r.use.find("--ple-gguf") != std::string::npos);
     r = role("engram.gguf", split_keys(5, 6, 1), {{"per_layer_token_embd.weight", {256, 4}, IQ4_NL, 1}});
     CHECK(r.kind == "engram" &&
           r.what == "an Engram table of IQ4_NL rows of 256 values, shard 6 of 6 of a split model" &&
-          r.problem == "per_layer_token_embd.weight has rows of 256 values, and the PLE's are rows of 160 values");
+          r.problem == "per_layer_token_embd.weight has rows of 256 values, and the PLE's are rows of a multiple of 32 "
+                       "values, at most 160");
     // the rest: an importance matrix, a later shard, a GGUF of no architecture
     CHECK(role("imatrix.gguf", {str("general.type", "imatrix")}, {{"x.in_sum2", {32}, F32, 1}}).kind == "imatrix");
     r = role("m-00002-of-00002.gguf", split_keys(1, 2, 1), {{"x.weight", {32}, F32, 1}});

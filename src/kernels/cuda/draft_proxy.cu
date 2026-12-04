@@ -20,18 +20,20 @@
 namespace lamina::kernels {
 namespace {
 
-constexpr int K = 2560;   // a row's weights
-static_assert(K == lamina::core::kCompiledGeometry.n_embd, "draft_proxy is compiled for core/geometry.hpp");
-constexpr int G = K / 32;        // its 32-weight groups (one q8_1 block each)
-constexpr int W4 = G / 2;        // its uint4 of codes, two groups each
 constexpr int SCORE_WARPS = 4;   // a tile's warps, a quarter of the row each
-constexpr int W4_WARP = W4 / SCORE_WARPS;
 constexpr int PER = 4;           // candidates a tile of 32 rows keeps
 constexpr float WINDOW = 8.0f;   // rescored: a copy score within this of the best one
-constexpr int RS_BLOCKS = 64, RS_T = 256, RS_W = RS_T / kWarpSize;    // the rescoring: a warp a row, a fixed 64-block
-                                                                      // grid
-static_assert(W4 % SCORE_WARPS == 0 && RS_BLOCKS == 2 * kWarpSize);   // the last block folds 2 * kWarpSize = RS_BLOCKS
-                                                                      // shares
+constexpr int RS_BLOCKS = 64, RS_T = 256, RS_W = RS_T / kWarpSize;   // the rescoring: a warp a row, a fixed 64-block
+                                                                     // grid
+static_assert(RS_BLOCKS == 2 * kWarpSize);   // the last block folds 2 * kWarpSize = RS_BLOCKS shares
+// A row of compiled shape SH (core/geometry.hpp): the kernels are templates of it
+template <int SH> struct Row {
+    static constexpr int K = (int) lamina::core::kCompiledShapes[SH].n_embd;   // a row's weights
+    static constexpr int G = K / 32;   // its 32-weight groups (a q8_1 block each)
+    static constexpr int W4 = G / 2;   // its uint4 of codes, two groups each
+    static constexpr int W4_WARP = W4 / SCORE_WARPS;
+    static_assert(K % 256 == 0 && W4 % SCORE_WARPS == 0, "whole Q6_K blocks, the row in four warps' quarters");
+};
 
 struct Q6KBlock {
     uint8_t ql[128];
@@ -56,8 +58,9 @@ __device__ __forceinline__ float key_float(unsigned k) {
     return __uint_as_float((k & 0x80000000u) ? (k & 0x7fffffffu) : ~k);
 }
 
-__host__ __device__ constexpr size_t row_bytes_of(int type) {
-    return type == GgmlType::Q6_K ? (size_t) (K / 256) * sizeof(Q6KBlock) : (size_t) G * sizeof(Q80Block);
+template <int SH> __host__ __device__ constexpr size_t row_bytes_of(int type) {
+    return type == GgmlType::Q6_K ? (size_t) (Row<SH>::K / 256) * sizeof(Q6KBlock)
+                                  : (size_t) Row<SH>::G * sizeof(Q80Block);
 }
 
 // ---- the copy: codes [tile][w4][lane] uint4 (two groups: 2 x 64 bits of 2-bit codes), then scales [tile][w4][lane]
@@ -86,16 +89,17 @@ __device__ void group_q80(const uint8_t* row, int g, float* w) {
 
 // One thread per (row, group): the group's weights at four levels (-1.5, -0.5, 0.5, 1.5) x a half scale, the scale
 // (of six) that leaves the least squared error
-template <int TYPE>
+template <int SH, int TYPE>
 __global__ void pack_kernel(const uint8_t* __restrict__ rows, int64_t n, uint4* __restrict__ wq,
                             uint16_t* __restrict__ sc) {
+    constexpr int G = Row<SH>::G, W4 = Row<SH>::W4;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * G) return;
     const int64_t row = i / G;
     const int g = (int) (i % G);
     float w[32], amax = 1e-9f;
-    if (TYPE == GgmlType::Q6_K) group_q6k(rows + (size_t) row * row_bytes_of(GgmlType::Q6_K), g, w);
-    else group_q80(rows + (size_t) row * row_bytes_of(GgmlType::Q8_0), g, w);
+    if (TYPE == GgmlType::Q6_K) group_q6k(rows + (size_t) row * row_bytes_of<SH>(GgmlType::Q6_K), g, w);
+    else group_q80(rows + (size_t) row * row_bytes_of<SH>(GgmlType::Q8_0), g, w);
     for (int l = 0; l < 32; ++l) amax = fmaxf(amax, fabsf(w[l]));
     float best_s = amax / 1.5f, best_e = INFINITY;
     for (int t = 0; t < 6; ++t) {
@@ -135,10 +139,13 @@ __global__ void pack_kernel(const uint8_t* __restrict__ rows, int64_t n, uint4* 
 // One tile of 32 rows a block, four warps splitting the row, lane = row: the approximate scores; the tile's best PER
 // (score, row), its softmax partial (max, sum of exp(score - max)) and its max into `gmax`; with `scores`, every row's
 // score.
+template <int SH>
 __global__ void __launch_bounds__(SCORE_WARPS* kWarpSize)
 score_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc, const BlockQ8_1* __restrict__ x, int n_rows,
              float2* __restrict__ cand, float2* __restrict__ part, unsigned* __restrict__ gmax,
              float* __restrict__ scores) {
+    constexpr int G = Row<SH>::G, W4 = Row<SH>::W4, W4_WARP = Row<SH>::W4_WARP;
+    static_assert(G <= SCORE_WARPS * kWarpSize, "a thread a group's sums");
     __shared__ __align__(16) int xi[G * 8];
     __shared__ float xs[G], xdd[G];
     __shared__ float red[SCORE_WARPS][kWarpSize];
@@ -242,7 +249,7 @@ __device__ __forceinline__ float q6_dot(const Q6KBlock* __restrict__ b, const in
     return __half2float(b->d) * sumf;
 }
 
-__device__ float q6k_row(const Q6KBlock* __restrict__ w, const int2* __restrict__ x, int lane) {
+template <int K> __device__ float q6k_row(const Q6KBlock* __restrict__ w, const int2* __restrict__ x, int lane) {
     float p[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
     for (int kbx = 0; kbx < K / 256; ++kbx) p[kbx % 4] += q6_dot(w + kbx, x, kbx * 8, lane);
@@ -266,7 +273,7 @@ __device__ __forceinline__ float q80_dot(const Q80Block* __restrict__ w, const B
     return d0 * d1 * float(sumi);
 }
 
-__device__ float q80_row(const Q80Block* __restrict__ w, const BlockQ8_1* __restrict__ x, int lane) {
+template <int G> __device__ float q80_row(const Q80Block* __restrict__ w, const BlockQ8_1* __restrict__ x, int lane) {
     const int kqs = 2 * (lane % 4);
     float p[4];
 #pragma unroll
@@ -286,12 +293,13 @@ __device__ float q80_row(const Q80Block* __restrict__ w, const BlockQ8_1* __rest
 // for the copy's), and keeps its best exact row (the lowest on a tie); the last block to finish combines the blocks in
 // order: the pick, and its probability 1 / (sum * exp(m - best)).  Fixed shares and orders, so the result does not
 // depend on timing.  It leaves `gmax` and `ticket` zero for the next launch.
-template <int TYPE>
+template <int SH, int TYPE>
 __global__ void __launch_bounds__(RS_T)
 rescore_kernel(const uint8_t* __restrict__ rows, const BlockQ8_1* __restrict__ x, int n_tiles,
                const int32_t* __restrict__ map, const float2* __restrict__ cand, const float2* __restrict__ part,
                float4* __restrict__ blk, unsigned* __restrict__ gmax, unsigned* __restrict__ ticket,
                int32_t* __restrict__ out_id, float* __restrict__ out_prob) {
+    constexpr int K = Row<SH>::K, G = Row<SH>::G;
     __shared__ __align__(16) int2 xe[G * 8];
     __shared__ float wsum[RS_W], wbv[RS_W];
     __shared__ int wbi[RS_W];
@@ -322,8 +330,8 @@ rescore_kernel(const uint8_t* __restrict__ rows, const BlockQ8_1* __restrict__ x
         const int row = __float_as_int(c.y);
         float y;
         if (TYPE == GgmlType::Q6_K)
-            y = q6k_row(reinterpret_cast<const Q6KBlock*>(rows) + (size_t) row * (K / 256), xe, lane);
-        else y = q80_row(reinterpret_cast<const Q80Block*>(rows) + (size_t) row * G, x, lane);
+            y = q6k_row<K>(reinterpret_cast<const Q6KBlock*>(rows) + (size_t) row * (K / 256), xe, lane);
+        else y = q80_row<G>(reinterpret_cast<const Q80Block*>(rows) + (size_t) row * G, x, lane);
         if (lane == 0) {
             sum += __expf(y - m) - __expf(c.x - m);
             if (y > bv || (y == bv && row < bi)) {
@@ -386,54 +394,76 @@ void check(const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
+// a compiled shape's index, or std::invalid_argument naming `what`
+int shape_or_throw(int shape, const char* what) {
+    if (shape < 0 || shape >= lamina::core::kShapeCount)
+        throw std::invalid_argument(std::string(what) + ": no compiled shape " + std::to_string(shape));
+    return shape;
+}
+// a row's uint4 of codes in compiled shape `shape`
+int w4_of(int shape) {
+    int w4 = 0;
+    lamina::core::with_shape(shape, [&](auto sh) { w4 = Row<sh>::W4; });
+    return w4;
+}
+
 }   // namespace
 
 bool draft_proxy_supported(int ggml_type, int n_in) noexcept {
-    return n_in == K && (ggml_type == GgmlType::Q6_K || ggml_type == GgmlType::Q8_0);
+    return lamina::core::shape_of_width(n_in) >= 0 && (ggml_type == GgmlType::Q6_K || ggml_type == GgmlType::Q8_0);
 }
 
-size_t draft_proxy_bytes(int64_t n_rows) { return (size_t) tiles_of(n_rows) * W4 * 32 * (16 + 4); }
+size_t draft_proxy_bytes(int64_t n_rows, int shape) {
+    return (size_t) tiles_of(n_rows) * w4_of(shape_or_throw(shape, "draft_proxy_bytes")) * 32 * (16 + 4);
+}
 
 size_t draft_proxy_scratch_bytes(int64_t n_rows) {
     return ((size_t) tiles_of(n_rows) * (PER + 1) * sizeof(float2) + 15) / 16 * 16 + RS_BLOCKS * sizeof(float4) +
            2 * sizeof(unsigned);
 }
 
-void draft_proxy_pack(int ggml_type, const void* rows, int64_t n_rows, void* proxy, void* stream) {
-    if (!draft_proxy_supported(ggml_type, K) || n_rows <= 0)
+void draft_proxy_pack(int ggml_type, const void* rows, int64_t n_rows, void* proxy, void* stream, int shape) {
+    if ((ggml_type != GgmlType::Q6_K && ggml_type != GgmlType::Q8_0) || n_rows <= 0)
         throw std::invalid_argument("draft_proxy_pack: unsupported");
     const int64_t tiles = tiles_of(n_rows);
-    cudaMemsetAsync(proxy, 0, draft_proxy_bytes(n_rows), (cudaStream_t) stream);
-    uint4* wq = (uint4*) proxy;
-    uint16_t* sc = (uint16_t*) ((char*) proxy + (size_t) tiles * W4 * 32 * 16);
-    const unsigned blocks = (unsigned) ((n_rows * G + 127) / 128);
-    if (ggml_type == GgmlType::Q6_K)
-        pack_kernel<14><<<blocks, 128, 0, (cudaStream_t) stream>>>((const uint8_t*) rows, n_rows, wq, sc);
-    else pack_kernel<8><<<blocks, 128, 0, (cudaStream_t) stream>>>((const uint8_t*) rows, n_rows, wq, sc);
+    cudaMemsetAsync(proxy, 0, draft_proxy_bytes(n_rows, shape), (cudaStream_t) stream);
+    lamina::core::with_shape(shape, [&](auto sh) {
+        constexpr int SH = sh;
+        uint4* wq = (uint4*) proxy;
+        uint16_t* sc = (uint16_t*) ((char*) proxy + (size_t) tiles * Row<SH>::W4 * 32 * 16);
+        const unsigned blocks = (unsigned) ((n_rows * Row<SH>::G + 127) / 128);
+        if (ggml_type == GgmlType::Q6_K)
+            pack_kernel<SH, 14><<<blocks, 128, 0, (cudaStream_t) stream>>>((const uint8_t*) rows, n_rows, wq, sc);
+        else pack_kernel<SH, 8><<<blocks, 128, 0, (cudaStream_t) stream>>>((const uint8_t*) rows, n_rows, wq, sc);
+    });
     check("draft_proxy_pack");
 }
 
 void draft_proxy_top1(int ggml_type, const void* proxy, const void* rows, const void* x_q8_1, int64_t n_rows,
-                      const int32_t* map, int32_t* out_id, float* out_prob, void* scratch, void* stream) {
+                      const int32_t* map, int32_t* out_id, float* out_prob, void* scratch, void* stream, int shape) {
     const int64_t tiles = tiles_of(n_rows);
     if (n_rows <= 0 || n_rows > INT32_MAX)   // the kernels' row ids are ints
         throw std::invalid_argument("draft_proxy_top1: n_rows out of range");
+    shape_or_throw(shape, "draft_proxy_top1");
     const uint4* wq = (const uint4*) proxy;
-    const uint32_t* sc = (const uint32_t*) ((const char*) proxy + (size_t) tiles * W4 * 32 * 16);
+    const uint32_t* sc = (const uint32_t*) ((const char*) proxy + (size_t) tiles * w4_of(shape) * 32 * 16);
     float2* cand = (float2*) scratch;
     float2* part = cand + (size_t) tiles * PER;
     float4* blk = (float4*) ((char*) scratch + ((size_t) tiles * (PER + 1) * sizeof(float2) + 15) / 16 * 16);
     unsigned* gmax = (unsigned*) (blk + RS_BLOCKS);
     const auto s = (cudaStream_t) stream;
     const auto* x = (const BlockQ8_1*) x_q8_1;
-    score_kernel<<<(unsigned) tiles, SCORE_WARPS * kWarpSize, 0, s>>>(wq, sc, x, (int) n_rows, cand, part, gmax,
-                                                                      nullptr);
-    if (ggml_type == GgmlType::Q6_K)
-        rescore_kernel<14><<<RS_BLOCKS, RS_T, 0, s>>>((const uint8_t*) rows, x, (int) tiles, map, cand, part, blk, gmax,
-                                                      gmax + 1, out_id, out_prob);
-    else
-        rescore_kernel<8><<<RS_BLOCKS, RS_T, 0, s>>>((const uint8_t*) rows, x, (int) tiles, map, cand, part, blk, gmax,
-                                                     gmax + 1, out_id, out_prob);
+    lamina::core::with_shape(shape, [&](auto sh) {
+        constexpr int SH = sh;
+        score_kernel<SH>
+            <<<(unsigned) tiles, SCORE_WARPS * kWarpSize, 0, s>>>(wq, sc, x, (int) n_rows, cand, part, gmax, nullptr);
+        if (ggml_type == GgmlType::Q6_K)
+            rescore_kernel<SH, 14><<<RS_BLOCKS, RS_T, 0, s>>>((const uint8_t*) rows, x, (int) tiles, map, cand, part,
+                                                              blk, gmax, gmax + 1, out_id, out_prob);
+        else
+            rescore_kernel<SH, 8><<<RS_BLOCKS, RS_T, 0, s>>>((const uint8_t*) rows, x, (int) tiles, map, cand, part,
+                                                             blk, gmax, gmax + 1, out_id, out_prob);
+    });
     check("draft_proxy_top1");
 }
 

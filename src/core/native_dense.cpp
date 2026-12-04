@@ -25,13 +25,21 @@
 #include <thread>
 
 namespace lamina::core {
-bool past_trunk(const std::string& name) {
-    return name.rfind("blk.", 0) == 0 && std::strtoll(name.c_str() + 4, nullptr, 10) >= kCompiledGeometry.n_layers;
+bool past_trunk(const std::string& name, int64_t n_layers) {
+    return name.rfind("blk.", 0) == 0 && std::strtoll(name.c_str() + 4, nullptr, 10) >= n_layers;
 }
 
-bool native_dense_name(const std::string& name, bool include_ple_key) {
-    if (name.rfind("blk.", 0) != 0 || past_trunk(name)) return false;
-    if (include_ple_key && name == "blk.1.ple_key.weight") return true;
+int64_t trunk_layers(const lamina::GgufFile& meta) {
+    const lamina::MetaValue* arch = meta.get("general.architecture");
+    const lamina::MetaValue* n = arch != nullptr ? meta.get(arch->s + ".block_count") : nullptr;
+    if (n == nullptr || !n->is_int()) return std::numeric_limits<int64_t>::max();
+    const lamina::MetaValue* mtp = meta.get(arch->s + ".nextn_predict_layers");
+    return (int64_t) n->u - (mtp != nullptr && mtp->is_int() ? (int64_t) mtp->u : 0);
+}
+
+bool native_dense_name(const std::string& name, bool include_ple_key, int64_t n_layers) {
+    if (name.rfind("blk.", 0) != 0 || past_trunk(name, n_layers)) return false;
+    if (include_ple_key && name.ends_with(".ple_key.weight")) return true;
     static const char* suffixes[] = {".attn_qkv.weight",      ".attn_gate.weight",      ".ssm_out.weight",
                                      ".attn_q.weight",        ".attn_k.weight",         ".attn_v.weight",
                                      ".attn_output.weight",   ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight",
@@ -41,9 +49,13 @@ bool native_dense_name(const std::string& name, bool include_ple_key) {
     return false;
 }
 
-bool hc_q8_name(const std::string& name) {
+bool hc_q8_type(uint32_t type) {
+    return type == GgmlType::Q8_0 || type == GgmlType::BF16 || type == GgmlType::F16 || type == GgmlType::F32;
+}
+
+bool hc_q8_name(const std::string& name, int64_t n_layers) {
     if (name.rfind("blk.", 0) != 0) return name == "output_hc_down.weight" || name == "output_hc_up.weight";
-    if (past_trunk(name)) return false;
+    if (past_trunk(name, n_layers)) return false;
     return name.ends_with(".hc_attn_down.weight") || name.ends_with(".hc_attn_up.weight") ||
            name.ends_with(".hc_ffn_down.weight") || name.ends_with(".hc_ffn_up.weight");
 }
@@ -118,13 +130,13 @@ struct Pending {
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key, std::set<std::string>& out,
                                std::string& err) {
     try {
-        for (const auto& path : shards) {
-            lamina::GgufFile gguf(path);
-            for (const auto& tensor : gguf.tensors())
-                if (native_dense_name(tensor.name, include_ple_key) &&
+        const lamina::GgufModel model(shards);
+        const int64_t n_layers = trunk_layers(model.meta());
+        for (size_t s = 0; s < model.size(); ++s)
+            for (const auto& tensor : model.shard(s).tensors())
+                if (native_dense_name(tensor.name, include_ple_key, n_layers) &&
                     lamina::kernels::native_mmvq_supported(tensor.type) && tensor.shape.size() == 2)
                     out.insert(tensor.name);
-        }
         return true;
     } catch (const std::exception& error) {
         err = std::string("native dense: ") + error.what();
@@ -153,18 +165,18 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         int max_in = 0;
         uint64_t total = 0;
         ShardDirectory dir;
-        for (const auto& path : shards) {
-            lamina::GgufFile gguf(path);
-            const auto* number = gguf.get("split.no");
-            if (gguf.get("general.architecture") && (!number || number->u == 0)) {   // (the first shard's guard)
-                err = lamina::check_architecture(gguf);
-                if (!err.empty()) return false;
-            }
+        // the shards together: a later shard's merged weights are listed by their halves (lamina::split_merged)
+        const lamina::GgufModel model(shards);
+        err = lamina::check_architecture(model.meta());   // (the metadata shard's guard)
+        if (!err.empty()) return false;
+        const int64_t n_layers = trunk_layers(model.meta());
+        for (size_t s = 0; s < model.size(); ++s) {
+            const lamina::GgufFile& gguf = model.shard(s);
             err = dir.check(gguf);
             if (!err.empty()) return false;
             std::vector<Upload> jobs;
             for (const auto& tensor : gguf.tensors()) {
-                if (!native_dense_name(tensor.name, include_ple_key)) continue;
+                if (!native_dense_name(tensor.name, include_ple_key, n_layers)) continue;
                 if (!seen.insert(tensor.name).second) {
                     err = "native dense: duplicate tensor " + tensor.name;
                     return false;
@@ -235,11 +247,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
 
 bool HcQ8::names(const std::vector<std::string>& shards, std::set<std::string>& out, std::string& err) {
     try {
-        for (const auto& path : shards) {
-            lamina::GgufFile gguf(path);
-            for (const auto& t : gguf.tensors())
-                if (hc_q8_name(t.name)) out.insert(t.name);
-        }
+        const lamina::GgufModel model(shards);
+        const int64_t n_layers = trunk_layers(model.meta());
+        for (size_t s = 0; s < model.size(); ++s)
+            for (const auto& t : model.shard(s).tensors())
+                if (hc_q8_name(t.name, n_layers) && hc_q8_type(t.type)) out.insert(t.name);
         return true;
     } catch (const std::exception& error) {
         err = std::string("hc q8: ") + error.what();
@@ -266,11 +278,13 @@ bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std:
             void* dq = nullptr;
             void* ds = nullptr;
         };
-        for (const auto& path : shards) {
-            lamina::GgufFile gguf(path);
+        const lamina::GgufModel model(shards);
+        const int64_t n_layers = trunk_layers(model.meta());
+        for (size_t s = 0; s < model.size(); ++s) {
+            const lamina::GgufFile& gguf = model.shard(s);
             std::vector<Job> jobs;
             for (const auto& t : gguf.tensors()) {
-                if (!hc_q8_name(t.name)) continue;
+                if (!hc_q8_name(t.name, n_layers) || !hc_q8_type(t.type)) continue;
                 auto found = table.table_.find(t.name);
                 if (found == table.table_.end()) {
                     err = "hc q8: tensor absent from the canonical table: " + t.name;
@@ -279,8 +293,8 @@ bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std:
                 WeightRef& ref = found->second;
                 const std::string tn = t.type_name();
                 if (t.shape.size() != 2 || t.shape[0] != (uint64_t) ref.ne0 || t.shape[1] != (uint64_t) ref.ne1 ||
-                    ref.ne0 % 32 != 0 || (tn != "Q8_0" && tn != "BF16" && tn != "F16" && tn != "F32")) {
-                    err = "hc q8: " + t.name + " has another shape or type (" + tn + ")";
+                    ref.ne0 % 32 != 0) {
+                    err = "hc q8: " + t.name + " has another shape (" + tn + ")";
                     return false;
                 }
                 Job j{&t, &ref, tn == "Q8_0", tn == "F32" ? 0 : tn == "F16" ? 1 : 2};

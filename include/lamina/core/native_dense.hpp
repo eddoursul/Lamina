@@ -12,16 +12,21 @@ class GgufFile;
 namespace lamina::core {
 class WeightTable;
 
-/// Whether `name` is a tensor of a layer past the trunk the kernels are compiled for (blk.48 and on): an in-file MTP
-/// block's, which Flash-Next's path does not read (its draft layer is a file of its own)
-bool past_trunk(const std::string& name);
+/// Whether `name` is a tensor of a layer past the model's trunk of `n_layers` layers (blk.N, N >= n_layers): an in-file
+/// MTP block's, which the trunk's path does not read (the draft layer does: core/mtp.hpp)
+bool past_trunk(const std::string& name, int64_t n_layers);
+/// The trunk's layers of the model whose metadata shard is `meta`: block_count less nextn_predict_layers (as
+/// lamina::read_geometry counts them); every layer where it names no block count
+int64_t trunk_layers(const lamina::GgufFile& meta);
 /// The dense matrices NativeDense serves in their GGUF form: a trunk layer's projections and its shared expert
 /// (blk.N.attn_qkv / attn_gate / ssm_out / attn_q / attn_k / attn_v / attn_output / ffn_{gate,up,down}_shexp), and
-/// with `include_ple_key` blk.1.ple_key.weight
-bool native_dense_name(const std::string& name, bool include_ple_key);
+/// with `include_ple_key` its PLE block's key (blk.N.ple_key.weight)
+bool native_dense_name(const std::string& name, bool include_ple_key, int64_t n_layers);
 /// The hyper-connection matrices HcQ8 keeps in 8 bits: hc_attn_down / hc_attn_up / hc_ffn_down / hc_ffn_up of each
-/// trunk layer, output_hc_down and output_hc_up
-bool hc_q8_name(const std::string& name);
+/// trunk layer, output_hc_down and output_hc_up, of a type it takes (hc_q8_type)
+bool hc_q8_name(const std::string& name, int64_t n_layers);
+/// The types HcQ8 takes: Q8_0 (as stored), BF16, F16 and F32 (rounded); a matrix of another type keeps its BF16 copy
+bool hc_q8_type(uint32_t type);
 /// NativeDense::load's checks of the shards' directories, a shard at a time in their order: the split metadata of a
 /// later shard against the first's (its architecture checked by the caller), each tensor's block geometry, extent and
 /// span inside the payload, no two spans overlapping.  "" or what fails ("native dense: ...").

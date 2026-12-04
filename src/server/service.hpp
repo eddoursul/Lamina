@@ -130,7 +130,7 @@ struct ServiceOptions {
     bool env_to_user = false;              ///< ConvertOptions' env_to_user
     std::string reasoning_loop_recovery;   ///< "", "stop" or "recover"
     int64_t repeat_stop_tokens = 256;
-    std::string model_arch;   ///< the family ("qwen4exp", "qwen35moe", "qwen35"): the model card's sampling
+    std::string model_arch;   ///< the family (family_key: "qwen4exp", "qwen4", "qwen35moe" ...): the card's sampling
     std::string shared_path, config_path, config_effort;
     std::vector<std::string> cors_origins, trusted_origins, allowed_hosts;
     json api_key = "";              ///< a key ("k1,k2": several) or a list of keys; "" none
@@ -255,7 +255,9 @@ public:
     std::string effort_default() const;
     json with_shared(const json& req, const std::string& api) const;
     /// how a request's messages are written for the template, as the settings are now
-    ConvertOptions convert_options() const { return {anthropic_think_unasked.load(), opt.env_to_user}; }
+    ConvertOptions convert_options() const {
+        return {anthropic_think_unasked.load(), opt.env_to_user, tok.form.compact_think() && tpl->takes_late_system()};
+    }
     /// the live status with the newest running request's own view (batch slots: each request has one)
     LiveStatus live_view();
     double tok_s();
@@ -369,7 +371,8 @@ json model_card_sampling(const std::string& arch, bool thinking);
 std::string default_model_name(const json& cfg, const std::string& arch);
 double reasoning_repeat_coverage(const std::string& text);
 std::optional<std::vector<int32_t>> focused_recovery_prompt(const Tokenizer& tok, const std::vector<int32_t>& ids,
-                                                            const std::vector<int32_t>& generated);
+                                                            const std::vector<int32_t>& generated,
+                                                            const ChatTemplate* tpl = nullptr);
 std::optional<std::string> held_departure(const Tokenizer& tok, const Held& held, const std::vector<int32_t>& ids,
                                           int64_t reused);
 int64_t prompt_tokens_seen(int64_t prompt_tokens, const DoneFigures& last);

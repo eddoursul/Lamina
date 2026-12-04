@@ -21,14 +21,22 @@ namespace lamina::kernels {
 namespace {
 
 constexpr int HD = 256;   // head_dim
-constexpr int G = 12;     // query heads per KV head (24 / 2)
-static_assert(HD == lamina::core::kCompiledGeometry.head_dim &&
-                  G == lamina::core::kCompiledGeometry.n_head / lamina::core::kCompiledGeometry.n_head_kv,
-              "qsa_decode_attn is compiled for core/geometry.hpp");
+constexpr bool head_dim_everywhere() {
+    for (const lamina::core::ModelGeometry& g : lamina::core::kCompiledShapes)
+        if (g.head_dim != HD) return false;
+    return true;
+}
+static_assert(head_dim_everywhere(), "qsa_decode_attn is compiled for core/geometry.hpp's head_dim");
+// the kernels are templates of G, the query heads a KV head: compiled shape SH's (Flash-Next 24 / 2, Qwen4-35B-A3B
+// 16 / 2)
+template <int SH>
+constexpr int kHeadsPerKv =
+    (int) (lamina::core::kCompiledShapes[SH].n_head / lamina::core::kCompiledShapes[SH].n_head_kv);
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int PT = 64;          // cells per tile
 constexpr int SPLIT_MAX = 20;   // a decode query's splits at most
+static_assert(4 * PT == HD, "the FP16 kernel's quarters' partial scores hold a head's HD odd sums at the end");
 
 // The decode's partial results, per query `stride` floats: [split][head][HD] sums of p * v (p relative to the split's
 // maximum), then at `m` and `l` (offsets from `acc`) [split][head] maxima and sums of p.
@@ -45,14 +53,15 @@ __host__ __device__ __forceinline__ int split_cells(int n, int splits) {
 
 // ---- FP16 pools: a block per (KV head, query) walks all of the query's cells in tiles, online softmax; SPLIT: a
 // block per (KV head, query, split) its split's cells, writing partials.  Scores: thread (cell, quarter) dots its
-// cell's 64 dimensions of that quarter with the 12 query heads, the quarters summed through shared memory.  Values:
-// thread (dimension pair, cell parity) accumulates its two dimensions of the 12 heads over every other cell; the
+// cell's 64 dimensions of that quarter with the G query heads, the quarters summed through shared memory.  Values:
+// thread (dimension pair, cell parity) accumulates its two dimensions of the G heads over every other cell; the
 // parities are added at the end.
-template <bool SPLIT>
+template <int G, bool SPLIT>
 __global__ void __launch_bounds__(THREADS)
 attn_f16_kernel(const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
                 const int32_t* __restrict__ steps, int n_kv_heads, int page_size, float scale, float* __restrict__ attn,
                 int cap, Partials part) {
+    static_assert(G % 4 == 0, "a cell's probabilities as whole float4s");
     const int kvh = blockIdx.x;
     const size_t qi = blockIdx.y;
     const size_t head0 = qi * (size_t) (n_kv_heads * G) + (size_t) kvh * G;
@@ -66,8 +75,9 @@ attn_f16_kernel(const float* __restrict__ q, QsaAttnPools p, const int32_t* __re
         ids += c0;
         n_ids = min(c, n_ids - c0);
     }
-    __shared__ __align__(16) float sq[G][HD];         // 12 KB: this KV head's query heads
-    __shared__ __align__(16) float spart[4][G][PT];   // 12 KB: the quarters' partial scores; the parity sums at the end
+    __shared__ __align__(16) float sq[G][HD];         // 1 KB a head: this KV head's query heads
+    __shared__ __align__(16) float spart[4][G][PT];   // 1 KB a head: the quarters' partial scores; the parity sums at
+                                                      // the end
     __shared__ __align__(16) float sp[PT][G];         // probabilities, cell-major
     __shared__ long long srow[PT];
     __shared__ float s_alpha[G], s_m[G], s_l[G];
@@ -133,7 +143,7 @@ attn_f16_kernel(const float* __restrict__ q, QsaAttnPools p, const int32_t* __re
 #pragma unroll
         for (int h = 0; h < G; ++h) spart[quarter][h][cell] = s[h];
         __syncthreads();
-        // online softmax: warp w takes heads w and w + 8, a lane cells lane and lane + 32
+        // online softmax: warp w takes heads w, w + 8, ..., a lane cells lane and lane + 32
         for (int h = warp; h < G; h += WARPS) {
             float a = -FLT_MAX, b = -FLT_MAX;
             if (lane < n_here)
@@ -167,8 +177,15 @@ attn_f16_kernel(const float* __restrict__ q, QsaAttnPools p, const int32_t* __re
             const float2 f = __half22float2(*reinterpret_cast<const __half2*>(p.v_pool + r * HD + d0));
             const float v0 = f.x, v1 = f.y;
             const float4* pc = reinterpret_cast<const float4*>(sp[c]);
-            const float4 pa = pc[0], pb = pc[1], pd = pc[2];
-            const float pr[G] = {pa.x, pa.y, pa.z, pa.w, pb.x, pb.y, pb.z, pb.w, pd.x, pd.y, pd.z, pd.w};
+            float pr[G];
+#pragma unroll
+            for (int j = 0; j < G / 4; ++j) {
+                const float4 pj = pc[j];
+                pr[4 * j] = pj.x;
+                pr[4 * j + 1] = pj.y;
+                pr[4 * j + 2] = pj.z;
+                pr[4 * j + 3] = pj.w;
+            }
 #pragma unroll
             for (int h = 0; h < G; ++h) {
                 acc0[h] = fmaf(pr[h], v0, acc0[h]);
@@ -212,7 +229,7 @@ attn_f16_kernel(const float* __restrict__ q, QsaAttnPools p, const int32_t* __re
 }
 
 // ---- INT8 pools: the codes on the tensor cores (mma m16n8k32, int8).  A block per (KV head, query), or per (KV head,
-// query, split) with SPLIT, its 12 query heads the rows of the 16-row fragments, 64 cells a tile.  q and the
+// query, split) with SPLIT, its G query heads (12 or 8) the rows of the 16-row fragments, 64 cells a tile.  q and the
 // probabilities enter as 24-bit fixed point, three 8-bit limbs each; the integer sums are exact, so the error is the
 // fixed point's: q to 2^-23 of its row's power-of-two bound, a probability times its V scale to 2^-23 of its tile's.
 // Warp-specialized, one block an SM:
@@ -247,7 +264,8 @@ static_assert(KV_Q8_GROUP == 64 && HD == 256, "four 64-dim scale groups a row");
 constexpr int MAGIC = 0x4B400000;   // 1.5 * 2^23 as float bits: an int x (|x| < 2^22) added gives 1.5 * 2^23 + x
 constexpr float MAGIC_F = 12582912.0f;
 
-template <bool KQ4, bool VQ4> struct __align__(16) Smem {
+template <int G, bool KQ4, bool VQ4> struct __align__(16) Smem {
+    static_assert(G <= 16, "the query heads in the rows of one 16-row fragment");
     static constexpr int KB = KQ4 ? HD / 2 : HD, VB = VQ4 ? HD / 2 : HD;   // a cell's code bytes
     using KSc = typename std::conditional<KQ4, uint4, uint2>::type;        // a cell's scales: 8 blocks of 32 or 4 of 64
     using VSc = typename std::conditional<VQ4, uint4, uint2>::type;
@@ -320,13 +338,13 @@ __device__ __forceinline__ void scales_in(uint2* d, const uint16_t* src, bool ok
 }
 }   // namespace pf
 
-template <bool SPLIT, bool KQ4, bool VQ4>
+template <int G, bool SPLIT, bool KQ4, bool VQ4>
 __global__ void __launch_bounds__(pf::NT, 1)
 attn_mma_kernel(const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
                 const int32_t* __restrict__ steps, int n_kv_heads, int page_size, float scale, float* __restrict__ attn,
                 int cap, Partials part) {
     using namespace pf;
-    using SM = Smem<KQ4, VQ4>;
+    using SM = Smem<G, KQ4, VQ4>;
     extern __shared__ __align__(16) uint8_t smem_raw[];
     SM& sm = *reinterpret_cast<SM*>(smem_raw);
     const int kvh = blockIdx.x;
@@ -1009,29 +1027,39 @@ bool kv_complete(const QsaAttnPools& p, Kv kv) {
 }
 
 // the tensor-core kernel of the pools' form, its shared memory above the default limit (set once for each form)
-template <bool SPLIT, bool KQ4, bool VQ4>
+template <int G, bool SPLIT, bool KQ4, bool VQ4>
 void launch_mma(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& pools, const int32_t* ids,
                 const int32_t* steps, const QsaShapes& s, float scale, float* attn, int64_t cap, const Partials& part) {
     static bool set[kMaxDevices] = {};   // per device
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev >= 0 && dev < kMaxDevices && !set[dev]) {
-        cudaFuncSetAttribute(attn_mma_kernel<SPLIT, KQ4, VQ4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             (int) sizeof(pf::Smem<KQ4, VQ4>));
+        cudaFuncSetAttribute(attn_mma_kernel<G, SPLIT, KQ4, VQ4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             (int) sizeof(pf::Smem<G, KQ4, VQ4>));
         set[dev] = true;
     }
-    attn_mma_kernel<SPLIT, KQ4, VQ4><<<grid, pf::NT, sizeof(pf::Smem<KQ4, VQ4>), st>>>(
+    attn_mma_kernel<G, SPLIT, KQ4, VQ4><<<grid, pf::NT, sizeof(pf::Smem<G, KQ4, VQ4>), st>>>(
         q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, attn, (int) cap, part);
 }
-template <bool SPLIT>
+template <int G, bool SPLIT>
 void launch_kv(Kv kv, dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& pools, const int32_t* ids,
                const int32_t* steps, const QsaShapes& s, float scale, float* attn, int64_t cap, const Partials& part) {
-    if (kv == Kv::I8) launch_mma<SPLIT, false, false>(grid, st, q, pools, ids, steps, s, scale, attn, cap, part);
-    else if (kv == Kv::I8Q4) launch_mma<SPLIT, false, true>(grid, st, q, pools, ids, steps, s, scale, attn, cap, part);
-    else if (kv == Kv::Q4) launch_mma<SPLIT, true, true>(grid, st, q, pools, ids, steps, s, scale, attn, cap, part);
+    if (kv == Kv::I8) launch_mma<G, SPLIT, false, false>(grid, st, q, pools, ids, steps, s, scale, attn, cap, part);
+    else if (kv == Kv::I8Q4)
+        launch_mma<G, SPLIT, false, true>(grid, st, q, pools, ids, steps, s, scale, attn, cap, part);
+    else if (kv == Kv::Q4) launch_mma<G, SPLIT, true, true>(grid, st, q, pools, ids, steps, s, scale, attn, cap, part);
     else
-        attn_f16_kernel<SPLIT><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
-                                                         scale, attn, (int) cap, part);
+        attn_f16_kernel<G, SPLIT><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
+                                                            scale, attn, (int) cap, part);
+}
+
+// the compiled shape whose query heads a KV head `s` has (the kernels' G), or -1
+int group_shape(const QsaShapes& s) {
+    for (int sh = 0; sh < lamina::core::kShapeCount; ++sh) {
+        const lamina::core::ModelGeometry& g = lamina::core::kCompiledShapes[sh];
+        if (s.n_head_kv > 0 && s.n_head == g.n_head / g.n_head_kv * s.n_head_kv) return sh;
+    }
+    return -1;
 }
 
 }   // namespace
@@ -1040,20 +1068,23 @@ void qsa_prefill_attn(const float* q, const QsaAttnPools& pools, const int32_t* 
                       const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return;
     const Kv kv = kv_of(pools);
-    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table ||
-        !kv_complete(pools, kv)) {
+    const int sh = group_shape(s);
+    if (s.head_dim != HD || sh < 0 || cap <= 0 || !ids || !steps || !pools.page_table || !kv_complete(pools, kv)) {
         std::fprintf(stderr, "qsa_prefill_attn: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
     const float scale = 1.0f / sqrtf((float) HD);
     cudaStream_t st = (cudaStream_t) stream;
-    for (int64_t q0 = 0; q0 < n_q; q0 += kMaxGridYZ) {
-        const int64_t nb = n_q - q0 < kMaxGridYZ ? n_q - q0 : kMaxGridYZ;
-        const dim3 grid((unsigned) s.n_head_kv, (unsigned) nb);
-        const size_t qo = (size_t) q0 * (size_t) s.n_head * HD;
-        launch_kv<false>(kv, grid, st, q + qo, pools, ids + (size_t) q0 * (size_t) cap,
-                         steps + (size_t) q0 * kStepCount, s, scale, attn + qo, cap, {});
-    }
+    lamina::core::with_shape(sh, [&](auto shape) {
+        constexpr int G = kHeadsPerKv<shape>;
+        for (int64_t q0 = 0; q0 < n_q; q0 += kMaxGridYZ) {
+            const int64_t nb = n_q - q0 < kMaxGridYZ ? n_q - q0 : kMaxGridYZ;
+            const dim3 grid((unsigned) s.n_head_kv, (unsigned) nb);
+            const size_t qo = (size_t) q0 * (size_t) s.n_head * HD;
+            launch_kv<G, false>(kv, grid, st, q + qo, pools, ids + (size_t) q0 * (size_t) cap,
+                                steps + (size_t) q0 * kStepCount, s, scale, attn + qo, cap, {});
+        }
+    });
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "qsa_prefill_attn: %s\n", cudaGetErrorString(e));
@@ -1066,8 +1097,9 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
                            const float* gate) {
     if (n_q <= 0) return;
     const Kv kv = kv_of(pools);
-    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
-        !pools.page_table || n_q > kMaxGridYZ || !kv_complete(pools, kv)) {
+    const int sh = group_shape(s);
+    if (s.head_dim != HD || sh < 0 || cap <= 0 || !scratch || !ids || !steps || !pools.page_table || n_q > kMaxGridYZ ||
+        !kv_complete(pools, kv)) {
         std::fprintf(stderr, "qsa_decode_attn: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
@@ -1076,7 +1108,9 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) n_q, (unsigned) splits);
     cudaStream_t st = (cudaStream_t) stream;
-    launch_kv<true>(kv, grid, st, q, pools, ids, steps, s, scale, nullptr, cap, part);
+    lamina::core::with_shape(sh, [&](auto shape) {
+        launch_kv<kHeadsPerKv<shape>, true>(kv, grid, st, q, pools, ids, steps, s, scale, nullptr, cap, part);
+    });
     const dim3 mgrid((unsigned) s.n_head, (unsigned) n_q);
     if (kv == Kv::I8Q4 || kv == Kv::Q4) attn_merge_kernel<true><<<mgrid, THREADS, 0, st>>>(part, steps, gate, attn);
     else attn_merge_kernel<false><<<mgrid, THREADS, 0, st>>>(part, steps, gate, attn);

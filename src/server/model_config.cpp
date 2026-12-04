@@ -223,10 +223,10 @@ ModelFacts read_model(const std::string& path) {
     return m;
 }
 
-std::string preset_name(const std::string& arch, const std::string& quantized_by) {
+std::string preset_name(const std::string& family, const std::string& quantized_by) {
     // (ISTA-DASLab's Qwen3.8-Flash-Next files take a preset of their own)
-    if (model_family_from_arch(arch) == ModelFamily::Qwen4Exp && quantized_by == "ISTA DASLab") return "iq3_s";
-    return family_facts(arch).preset;
+    if (model_family_from_arch(family) == ModelFamily::Qwen4Exp && quantized_by == "ISTA DASLab") return "iq3_s";
+    return family_facts(family).preset;
 }
 
 json preset(const std::string& name) {
@@ -309,11 +309,12 @@ ModelConfig config_from_model(const ModelOptions& o, const std::vector<GpuInfo>&
     const ModelFacts& m = mc.model;
     if (const GgufRole role = gguf_role(m.path); !role.kind.empty())
         throw ConfigError(m.path + ": " + role_refusal(role));
-    mc.preset = preset_name(m.arch, m.quantized_by);
+    mc.preset = preset_name(family_key(m.arch, m.n_embd), m.quantized_by);
     if (mc.preset.empty())
         throw ConfigError(
             m.path + ": not a model Lamina runs: its architecture is " + (m.arch.empty() ? "not named" : m.arch) +
-            ", and Lamina runs Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, Qwen3.8-27B, Hy4-flash and Inkling 2 Mini");
+            ", and Lamina runs Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B-A3B, Qwen3.8-27B, Hy4-flash "
+            "and Inkling 2 Mini");
     if (!m.unsupported.empty()) throw ConfigError(m.path + ": " + m.unsupported);
     json p;
     try {
@@ -677,7 +678,8 @@ void ModelReport::where() {
 }
 
 void ModelReport::flash() {
-    // Qwen3.8-Flash-Next: its experts pinned in RAM, its draft layer
+    // Qwen3.8-Flash-Next and Qwen4-35B-A3B: their experts pinned in RAM; Flash-Next's draft layer, the other's MTP
+    // block
     const platform::RamFit ram = platform::ram_fit(m.expert_bytes);
     say("  RAM: its experts take " + gib((double) m.expert_bytes) + ", pinned");
     if (ram.too_much()) stops.push_back(ram.say("the model's experts", "a smaller quant of the model takes less"));
@@ -689,6 +691,8 @@ void ModelReport::flash() {
     const std::string layer = drafter_arg(pa);   // (--drafter, or an earlier name of it)
     if (!line.empty()) say("  " + std::string(after_prefix(line, kLogPrefix).value_or(line)));
     else if (!layer.empty()) say("  draft layer: " + layer);
+    else if (m.mtp_layers > 0)
+        say(EngineArgs(pa).has("--no-mtp") ? "  drafts: none (--no-mtp)" : "  drafts: the file's MTP block");
 }
 
 // ---- Inkling 2: the whole file and its buffers on the first card, K and V of the full-attention layer applications

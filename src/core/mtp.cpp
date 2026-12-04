@@ -4,14 +4,18 @@
 #include "lamina/artifact/draft_layer.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
+#include "lamina/artifact/gguf_split.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/draft_pass.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/native_head.hpp"
+#include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
 #include "lamina/kernels/cpu/expert.hpp"
+#include "lamina/kernels/cpu/q8_0_rows.hpp"
 #include "lamina/kernels/draft_proxy.hpp"
 #include "lamina/kernels/elementwise.hpp"
+#include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/fused_gr.hpp"
 #include "lamina/kernels/gr.hpp"
 #include "lamina/kernels/kv_q8.hpp"
@@ -29,6 +33,10 @@
 #include "lamina/kernels/shared_expert.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/platform/units.hpp"
+
+#if defined(LAMINA_NATIVE_EXPERTS)
+#include "ggml.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -85,7 +93,52 @@ void q2_blob(const uint8_t* gu, const uint8_t* dn, uint8_t* blob) {
     }
 }
 
+/// Whether `path` is a model's GGUF (a qwen4exp file: its MTP block is the draft layer, load_nextn), not the draft
+/// layer's own file
+bool model_gguf(const std::string& path) {
+    try {
+        const GgufFile f(path);
+        const MetaValue* a = f.get("general.architecture");
+        return a != nullptr && a->s == "qwen4exp";
+    } catch (const std::exception&) {
+        return false;   // (load_file says what is wrong with it)
+    }
+}
+
+/// `n` values of a `type` tensor's whole blocks at `src` as floats: F32, F16 and BF16 exactly, a quantized type as
+/// ggml reads it (as the pack dequantizes it, core::PackImage); false for a type this build cannot read
+bool to_f32(uint32_t type, const uint8_t* src, size_t n, float* out) {
+    switch (type) {
+        case GgmlType::F32: std::memcpy(out, src, n * 4); return true;
+        case GgmlType::F16:
+        case GgmlType::BF16:
+            for (size_t i = 0; i < n; ++i) {
+                uint16_t h;
+                std::memcpy(&h, src + i * 2, 2);
+                out[i] = type == GgmlType::F16 ? lamina::kernels::f32_from_f16(h) : lamina::kernels::f32_from_bf16(h);
+            }
+            return true;
+        default:
+#if defined(LAMINA_NATIVE_EXPERTS)
+            if (type < (uint32_t) GGML_TYPE_COUNT)
+                if (const ggml_type_traits* tr = ggml_get_type_traits((ggml_type) type); tr->to_float != nullptr) {
+                    tr->to_float(src, out, (int64_t) n);
+                    return true;
+                }
+#endif
+            return false;
+    }
+}
+
 }   // namespace
+
+bool mtp_hnorm_streams() {
+    static const bool on = [] {
+        const char* e = std::getenv("LAMINA_MTP_HNORM");
+        return e != nullptr && std::strcmp(e, "streams") == 0;
+    }();
+    return on;
+}
 
 MtpDrafter::~MtpDrafter() {
     if (cs_) cudaStreamSynchronize(cs_);
@@ -141,6 +194,7 @@ bool MtpDrafter::load(const std::string& path, const ModelGeometry& g, SessionSt
     uint64_t dense_bytes = 0;
     std::error_code ec;
     if (!(std::filesystem::is_directory(path, ec) ? load_folder(path, g, dense_bytes, err)
+          : model_gguf(path)                      ? load_nextn(path, g, dense_bytes, err)
                                                   : load_file(path, g, dense_bytes, err)))
         return false;
     const char* required[] = {"fc_embedding.weight",
@@ -304,13 +358,14 @@ bool MtpDrafter::load_file(const std::string& path, const ModelGeometry& g, uint
     const TensorInfo* gu = f->find("mlp.experts.gate_up_proj");
     const TensorInfo* dn = f->find("mlp.experts.down_proj");
     const TensorInfo* dv = f->find("draft_vocab");
-    // ---- the dense weights in one VRAM buffer, in the file's order, each at a 256-byte offset (zeros between)
+    // ---- the dense weights in one VRAM buffer, in the file's order
     {
         std::vector<const TensorInfo*> dense;
         for (const TensorInfo& t : f->tensors())
             if (&t != gu && &t != dn && &t != dv) dense.push_back(&t);
         std::sort(dense.begin(), dense.end(),
                   [](const TensorInfo* a, const TensorInfo* b) { return a->offset < b->offset; });
+        std::vector<DenseIn> in;
         for (const TensorInfo* t : dense) {
             const char* kind = t->type == GgmlType::F32    ? "f32"
                                : t->type == GgmlType::BF16 ? "bf16"
@@ -323,22 +378,13 @@ bool MtpDrafter::load_file(const std::string& path, const ModelGeometry& g, uint
                       "takes (F32, BF16 or Q8_0, one or two dimensions, inside the file)";
                 return false;
             }
-            dense_bytes = (dense_bytes + 255) / 256 * 256;
-            tensors_.push_back({t->name, kind, t->shape.size() > 1 ? (int64_t) t->shape[1] : 1, (int64_t) t->shape[0],
-                                dense_bytes, b});
-            dense_bytes += b;
+            in.push_back({t->name, kind, t->shape.size() > 1 ? (int64_t) t->shape[1] : 1, (int64_t) t->shape[0],
+                          f->tensor_data(*t), b});
         }
-        if (dense.empty() || cudaMalloc((void**) &dense_, dense_bytes) != cudaSuccess) {
-            err = "mtp: dense weights do not fit";
-            return false;
-        }
-        cudaMemset(dense_, 0, dense_bytes);
-        for (size_t i = 0; i < dense.size(); ++i)
-            cudaMemcpy(dense_ + tensors_[i].off, f->tensor_data(*dense[i]), tensors_[i].bytes, cudaMemcpyHostToDevice);
-        vram_ += dense_bytes;
+        if (!put_dense(in, dense_bytes, err)) return false;
     }
-    // ---- the 512 routed experts, one blob each: Q2_0 in the blob layout of cpu/expert.hpp (q2_blob), other formats
-    //      as their GGUF blocks [gate | up | down] for the native expert kernels
+    // ---- the routed experts, one blob each: Q2_0 in the blob layout of cpu/expert.hpp (q2_blob; Flash-Next's widths
+    //      alone), other formats as their GGUF blocks [gate | up | down] for the native expert kernels
     {
         const uint64_t E = (uint64_t) g.n_expert, N = (uint64_t) g.n_embd, F = (uint64_t) g.n_ff;
         if (gu == nullptr || dn == nullptr || gu->shape != std::vector<uint64_t>{N, 2 * F, E} ||
@@ -349,6 +395,10 @@ bool MtpDrafter::load_file(const std::string& path, const ModelGeometry& g, uint
             return false;
         }
         const bool q2 = gu->type == GgmlType::Q2_0 && dn->type == GgmlType::Q2_0;
+        if (q2 && (N != (uint64_t) lamina::kernels::cpu::H || F != (uint64_t) lamina::kernels::cpu::FF)) {
+            err = "mtp: Q2_0 experts in the blob layout are Flash-Next's widths' alone";
+            return false;
+        }
         if (q2) {
             blob_ = lamina::kernels::cpu::BLOB;
         } else {
@@ -360,6 +410,7 @@ bool MtpDrafter::load_file(const std::string& path, const ModelGeometry& g, uint
             // the fast kernels under either --expert-math: drafts are verified, and both runs of a comparison
             // compute them here
             nat_ = lamina::kernels::native_expert_layout((int) gu->type, (int) dn->type, g.n_embd, g.n_ff);
+            nat_.shape_rows = true;   // the kernels of every compiled shape's widths (Flash-Next's are the same)
             blob_ = nat_.bytes;
         }
         const uint64_t gu_e = bytes_of(*gu) / E, dn_e = bytes_of(*dn) / E;   // an expert's bytes of each
@@ -367,30 +418,21 @@ bool MtpDrafter::load_file(const std::string& path, const ModelGeometry& g, uint
             err = "mtp: the experts' blocks do not make the expert layout's blobs";
             return false;
         }
-        const uint64_t bytes = E * blob_;
-        if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) {
-            err = "mtp: the 512 experts do not fit in VRAM";
-            return false;
-        }
         const uint8_t* gsrc = f->tensor_data(*gu);
         const uint8_t* dsrc = f->tensor_data(*dn);
-        constexpr uint64_t kPer = 32;   // experts a copy
-        std::vector<uint8_t> chunk((size_t) (kPer * blob_));
-        for (uint64_t e0 = 0; e0 < E; e0 += kPer) {
-            const uint64_t n = std::min(kPer, E - e0);
-            for (uint64_t e = 0; e < n; ++e) {
-                uint8_t* blob = chunk.data() + e * blob_;
-                const uint8_t *ge = gsrc + (e0 + e) * gu_e, *de = dsrc + (e0 + e) * dn_e;
+        const bool ok = put_experts(
+            E,
+            [&](uint64_t e, uint8_t* blob) {
+                const uint8_t *ge = gsrc + e * gu_e, *de = dsrc + e * dn_e;
                 if (q2) {
                     q2_blob(ge, de, blob);
                 } else {
                     std::memcpy(blob, ge, gu_e);
                     std::memcpy(blob + gu_e, de, dn_e);
                 }
-            }
-            cudaMemcpy(experts_ + e0 * blob_, chunk.data(), n * blob_, cudaMemcpyHostToDevice);
-        }
-        vram_ += bytes;
+            },
+            err);
+        if (!ok) return false;
     }
     // ---- the draft head's token ids (bind_head gathers their rows of the main head); without them the whole head
     if (dv != nullptr) {
@@ -402,6 +444,225 @@ bool MtpDrafter::load_file(const std::string& path, const ModelGeometry& g, uint
         std::memcpy(dvocab_ids_.data(), f->tensor_data(*dv), dvocab_ids_.size() * sizeof(int32_t));
     }
     f.reset();
+    return true;
+}
+
+bool MtpDrafter::put_dense(const std::vector<DenseIn>& in, uint64_t& dense_bytes, std::string& err) {
+    for (const DenseIn& t : in) {
+        dense_bytes = (dense_bytes + 255) / 256 * 256;
+        tensors_.push_back({t.name, t.kind, t.rows, t.cols, dense_bytes, t.bytes});
+        dense_bytes += t.bytes;
+    }
+    if (in.empty() || cudaMalloc((void**) &dense_, dense_bytes) != cudaSuccess) {
+        err = "mtp: dense weights do not fit";
+        return false;
+    }
+    cudaMemset(dense_, 0, dense_bytes);
+    for (size_t i = 0; i < in.size(); ++i)
+        cudaMemcpy(dense_ + tensors_[i].off, in[i].data, tensors_[i].bytes, cudaMemcpyHostToDevice);
+    vram_ += dense_bytes;
+    return true;
+}
+
+bool MtpDrafter::put_experts(uint64_t n_expert, const std::function<void(uint64_t, uint8_t*)>& fill, std::string& err) {
+    const uint64_t bytes = n_expert * blob_;
+    if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) {
+        err = "mtp: the " + std::to_string(n_expert) + " experts do not fit in VRAM";
+        return false;
+    }
+    constexpr uint64_t kPer = 32;   // experts a copy
+    std::vector<uint8_t> chunk((size_t) (kPer * blob_));
+    for (uint64_t e0 = 0; e0 < n_expert; e0 += kPer) {
+        const uint64_t n = std::min(kPer, n_expert - e0);
+        for (uint64_t e = 0; e < n; ++e) fill(e0 + e, chunk.data() + e * blob_);
+        cudaMemcpy(experts_ + e0 * blob_, chunk.data(), n * blob_, cudaMemcpyHostToDevice);
+    }
+    vram_ += bytes;
+    return true;
+}
+
+bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uint64_t& dense_bytes, std::string& err) {
+    std::unique_ptr<GgufModel> m;   // mapped while its tensors go to VRAM
+    ModelGeometry mg;
+    try {
+        m = std::make_unique<GgufModel>(gguf_split_paths(path));
+    } catch (const std::exception& e) {
+        err = "mtp: " + path + ": " + e.what();
+        return false;
+    }
+    if (const std::string e = read_geometry(m->meta(), mg); !e.empty()) {
+        err = "mtp: " + path + ": " + e;
+        return false;
+    }
+    if (mg.n_mtp_layers < 1) {
+        err = "mtp: " + path + " is a model without an MTP block (nextn_predict_layers): no draft layer";
+        return false;
+    }
+    // the block reads the model's residual and writes its head's rows: another model's is refused
+    if (compiled_shape(mg) != compiled_shape(g) || mg.n_layers != g.n_layers || mg.n_expert != g.n_expert) {
+        err = "mtp: " + path + "'s MTP block is another model's: its geometry is not the model's";
+        return false;
+    }
+    // ---- the block's tensors (blk.N, N the trunk's layer count) in the layer's forms: the projections Q8_0 (a Q8_0
+    //      file's blocks as stored, another type's values rounded as ggml's quantize_row_q8_0_ref rounds them), the
+    //      hyper-connection and router weights BF16 (rounded to nearest even), the norms F32.  eh_proj's input columns
+    //      are [fc_embedding | fc_hidden] (llama.cpp's converter concatenates the two), each half one projection.
+    const std::string b = "blk." + std::to_string(mg.n_layers) + ".";
+    std::vector<std::vector<uint8_t>> own;   // the converted tensors' bytes, while they go to VRAM
+    std::vector<DenseIn> in;
+    std::vector<float> v;
+    // tensor `src` of the block, its values in `v`: null when missing or not readable
+    auto values = [&](const std::string& src) -> const TensorInfo* {
+        size_t s = 0;
+        const TensorInfo* t = m->find(b + src, &s);
+        if (t == nullptr || t->shape.empty() || t->shape.size() > 2 || !m->in_bounds(*t, s)) {
+            err = "mtp: " + path + " has no " + b + src + " of one or two dimensions";
+            return nullptr;
+        }
+        v.resize((size_t) t->elements());
+        if (!to_f32(t->type, m->shard(s).tensor_data(*t), v.size(), v.data())) {
+            err = "mtp: " + b + src + " is " + t->type_name() + ", which this build cannot read";
+            return nullptr;
+        }
+        return t;
+    };
+    // values [rows, cols] (cols of each row from `c0`, of a row of `stride`) in `kind`
+    auto put = [&](const char* name, const char* kind, int64_t rows, int64_t cols, int64_t c0, int64_t stride) {
+        std::vector<uint8_t> bytes;
+        std::vector<float> x((size_t) (rows * cols));
+        for (int64_t r = 0; r < rows; ++r)
+            std::memcpy(x.data() + r * cols, v.data() + r * stride + c0, (size_t) cols * sizeof(float));
+        if (std::string(kind) == "q8_0") {
+            bytes.resize((size_t) (rows * (cols / 32) * (int64_t) kQ8_0Bytes));
+            lamina::kernels::cpu::quantize_q8_0_rows(x.data(), rows, cols, bytes.data());
+        } else if (std::string(kind) == "bf16") {
+            bytes.resize(x.size() * 2);
+            for (size_t i = 0; i < x.size(); ++i) {
+                const uint16_t h = lamina::kernels::bf16_from_f32(x[i]);
+                std::memcpy(bytes.data() + i * 2, &h, 2);
+            }
+        } else {
+            bytes.resize(x.size() * 4);
+            std::memcpy(bytes.data(), x.data(), bytes.size());
+        }
+        own.push_back(std::move(bytes));
+        in.push_back({name, kind, rows, cols, own.back().data(), own.back().size()});
+    };
+    // a projection stored as Q8_0: its rows' blocks as they are (cols of each row from `c0`)
+    auto put_q8 = [&](const char* name, const TensorInfo& t, int64_t c0, int64_t cols) {
+        size_t s = 0;
+        m->find(t.name, &s);
+        const uint8_t* d = m->shard(s).tensor_data(t);
+        const uint64_t row = t.shape[0] / 32 * kQ8_0Bytes, rows = t.shape.size() > 1 ? t.shape[1] : 1;
+        const uint64_t out_row = (uint64_t) (cols / 32) * kQ8_0Bytes;
+        std::vector<uint8_t> bytes((size_t) (rows * out_row));
+        for (uint64_t r = 0; r < rows; ++r)
+            std::memcpy(bytes.data() + r * out_row, d + r * row + (uint64_t) (c0 / 32) * kQ8_0Bytes, (size_t) out_row);
+        own.push_back(std::move(bytes));
+        in.push_back({name, "q8_0", (int64_t) rows, cols, own.back().data(), own.back().size()});
+    };
+    // eh_proj [2 n_embd, n_embd] -> fc_embedding, fc_hidden [n_embd, n_embd]
+    {
+        const TensorInfo* t = values("nextn.eh_proj.weight");
+        if (t == nullptr) return false;
+        const int64_t N = g.n_embd;
+        if (t->shape.size() != 2 || (int64_t) t->shape[0] != 2 * N || (int64_t) t->shape[1] != N) {
+            err =
+                "mtp: " + b + "nextn.eh_proj.weight is not [" + std::to_string(2 * N) + ", " + std::to_string(N) + "]";
+            return false;
+        }
+        if (t->type == GgmlType::Q8_0) {
+            put_q8("fc_embedding.weight", *t, 0, N);
+            put_q8("fc_hidden.weight", *t, N, N);
+        } else {
+            put("fc_embedding.weight", "q8_0", N, N, 0, 2 * N);
+            put("fc_hidden.weight", "q8_0", N, N, N, 2 * N);
+        }
+    }
+    static const struct {
+        const char *name, *kind, *src;
+    } parts[] = {
+        {"pre_fc_norm_embedding.weight", "f32", "nextn.enorm.weight"},
+        {"pre_fc_norm_hidden.weight", "f32", "nextn.hnorm.weight"},
+        {"self_attn.q_proj.weight", "q8_0", "attn_q.weight"},
+        {"self_attn.k_proj.weight", "q8_0", "attn_k.weight"},
+        {"self_attn.v_proj.weight", "q8_0", "attn_v.weight"},
+        {"self_attn.o_proj.weight", "q8_0", "attn_output.weight"},
+        {"self_attn.q_norm.weight", "f32", "attn_q_norm.weight"},
+        {"self_attn.k_norm.weight", "f32", "attn_k_norm.weight"},
+        {"attn_hyper_connection.hc_norm.weight", "f32", "hc_attn_norm.weight"},
+        {"attn_hyper_connection.input_mix_weight_down.weight", "bf16", "hc_attn_down.weight"},
+        {"attn_hyper_connection.input_mix_weight_up.weight", "bf16", "hc_attn_up.weight"},
+        {"attn_hyper_connection.block_inject_weight.weight", "bf16", "hc_attn_inject.weight"},
+        {"mlp_hyper_connection.hc_norm.weight", "f32", "hc_ffn_norm.weight"},
+        {"mlp_hyper_connection.input_mix_weight_down.weight", "bf16", "hc_ffn_down.weight"},
+        {"mlp_hyper_connection.input_mix_weight_up.weight", "bf16", "hc_ffn_up.weight"},
+        {"mlp_hyper_connection.block_inject_weight.weight", "bf16", "hc_ffn_inject.weight"},
+        {"hyper_connection_mixer.hc_norm.weight", "f32", "nextn.hc_head_norm.weight"},
+        {"hyper_connection_mixer.input_mix_weight_down.weight", "bf16", "nextn.hc_head_down.weight"},
+        {"hyper_connection_mixer.input_mix_weight_up.weight", "bf16", "nextn.hc_head_up.weight"},
+        {"mlp.gate.weight", "bf16", "ffn_gate_inp.weight"},
+        {"mlp.shared_expert_gate.weight", "bf16", "ffn_gate_inp_shexp.weight"},
+        {"mlp.shared_expert.gate_proj.weight", "q8_0", "ffn_gate_shexp.weight"},
+        {"mlp.shared_expert.up_proj.weight", "q8_0", "ffn_up_shexp.weight"},
+        {"mlp.shared_expert.down_proj.weight", "q8_0", "ffn_down_shexp.weight"},
+    };
+    for (const auto& x : parts) {
+        const TensorInfo* t = values(x.src);
+        if (t == nullptr) return false;
+        const int64_t cols = (int64_t) t->shape[0], rows = t->shape.size() > 1 ? (int64_t) t->shape[1] : 1;
+        if (std::string(x.kind) == "q8_0" && cols % 32 != 0) {
+            err = "mtp: " + b + x.src + "'s rows are not whole Q8_0 blocks";
+            return false;
+        }
+        if (std::string(x.kind) == "q8_0" && t->type == GgmlType::Q8_0) put_q8(x.name, *t, 0, cols);
+        else put(x.name, x.kind, rows, cols, 0, cols);
+    }
+    if (!put_dense(in, dense_bytes, err)) return false;
+    own.clear();
+    // ---- the routed experts, one blob each: their GGUF blocks [gate | up | down] for the native expert kernels
+    {
+        const uint64_t E = (uint64_t) g.n_expert, N = (uint64_t) g.n_embd, F = (uint64_t) g.n_ff;
+        size_t sg = 0, su = 0, sd = 0;
+        const TensorInfo* tg = m->find(b + "ffn_gate_exps.weight", &sg);
+        const TensorInfo* tu = m->find(b + "ffn_up_exps.weight", &su);
+        const TensorInfo* td = m->find(b + "ffn_down_exps.weight", &sd);
+        if (tg == nullptr || tu == nullptr || td == nullptr || tg->type != tu->type ||
+            tg->shape != std::vector<uint64_t>{N, F, E} || tu->shape != std::vector<uint64_t>{N, F, E} ||
+            td->shape != std::vector<uint64_t>{F, N, E} || !m->in_bounds(*tg, sg) || !m->in_bounds(*tu, su) ||
+            !m->in_bounds(*td, sd)) {
+            err = "mtp: " + path + " has no " + b + "ffn_{gate,up}_exps [" + std::to_string(N) + ", " +
+                  std::to_string(F) + ", " + std::to_string(E) + "] of one type and ffn_down_exps [" +
+                  std::to_string(F) + ", " + std::to_string(N) + ", " + std::to_string(E) + "]";
+            return false;
+        }
+        if (!lamina::kernels::native_expert_supported((int) tg->type, (int) td->type, g.n_embd, g.n_ff)) {
+            err = std::string("mtp: the MTP block's experts' formats, ") + tg->type_name() + " / " + td->type_name() +
+                  ", have no GPU expert kernels";
+            return false;
+        }
+        nat_ = lamina::kernels::native_expert_layout((int) tg->type, (int) td->type, g.n_embd, g.n_ff);
+        nat_.shape_rows = true;
+        blob_ = nat_.bytes;
+        const uint64_t g_e = tensor_payload_bytes(*tg) / E, d_e = tensor_payload_bytes(*td) / E;
+        if (nat_.up_off != g_e || nat_.down_off != 2 * g_e || blob_ != 2 * g_e + d_e) {
+            err = "mtp: the MTP block's experts' blocks do not make the expert layout's blobs";
+            return false;
+        }
+        const uint8_t *gs = m->shard(sg).tensor_data(*tg), *us = m->shard(su).tensor_data(*tu),
+                      *ds = m->shard(sd).tensor_data(*td);
+        const bool ok = put_experts(
+            E,
+            [&](uint64_t e, uint8_t* blob) {
+                std::memcpy(blob, gs + e * g_e, g_e);
+                std::memcpy(blob + g_e, us + e * g_e, g_e);
+                std::memcpy(blob + 2 * g_e, ds + e * d_e, d_e);
+            },
+            err);
+        if (!ok) return false;
+    }
+    std::fprintf(stderr, "lamina mtp: the MTP block %s of %s, its projections as Q8_0, the whole head\n",
+                 (b + "*").c_str(), path.c_str());
     return true;
 }
 
@@ -468,6 +729,7 @@ bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uin
                 return false;
             }
             nat_ = lamina::kernels::native_expert_layout(gu, dn, g.n_embd, g.n_ff);
+            nat_.shape_rows = true;
             blob_ = nat_.bytes;
         }
         const uint64_t bytes = (uint64_t) g.n_expert * blob_;
@@ -482,7 +744,7 @@ bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uin
         }
         f.seekg(0);
         if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) {
-            err = "mtp: the 512 experts do not fit in VRAM";
+            err = "mtp: the experts do not fit in VRAM";
             return false;
         }
         std::vector<uint8_t> chunk(64u << 20);
@@ -568,14 +830,15 @@ bool MtpDrafter::bind_head(const NativeHead* head, std::string& err) {
             const char* px = std::getenv("LAMINA_DRAFT_PROXY");
             const bool copy = px == nullptr || std::atoi(px) != 0;
             if (copy && lamina::kernels::draft_proxy_supported(head->type(), (int) g_->n_embd)) {
-                const size_t pb = lamina::kernels::draft_proxy_bytes(n_dvocab_);
+                const int sh = compiled_shape(*g_);
+                const size_t pb = lamina::kernels::draft_proxy_bytes(n_dvocab_, sh);
                 const size_t sb = lamina::kernels::draft_proxy_scratch_bytes(n_dvocab_);
                 if (cudaMalloc((void**) &proxy_, pb) != cudaSuccess || cudaMalloc(&proxy_scratch_, sb) != cudaSuccess) {
                     err = "mtp: the draft head's 2-bit copy does not fit";
                     return false;
                 }
                 cudaMemset(proxy_scratch_, 0, sb);
-                lamina::kernels::draft_proxy_pack(head->type(), dhead_, n_dvocab_, proxy_, nullptr);
+                lamina::kernels::draft_proxy_pack(head->type(), dhead_, n_dvocab_, proxy_, nullptr, sh);
                 cudaDeviceSynchronize();
                 vram_ += pb + sb;
             } else if (copy) {   // a head type or width the copy does not take
@@ -612,7 +875,11 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
         native_quantize_q8_1(en_, xq_, (int) N, T, cs);
         native_mmvq(GgmlType::Q8_0, q8("fc_embedding.weight"), xq_, e2_, (int) N, (int) N, T, cs);
-        native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
+        if (mtp_hnorm_streams())   // each stream over its own gamma's n_embd values
+            for (int64_t r = 0; r < T * HC; ++r)
+                native_qsa_rms_norm_weighted(Rin_ + r * N, f32("pre_fc_norm_hidden.weight") + (r % HC) * N, hn_ + r * N,
+                                             (int) N, 1, EPS, cs);
+        else native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
         for (int c0 = 0; c0 < T * HC; c0 += 8) {
             const int nc = (int) std::min<int64_t>(8, T * HC - c0);
             native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
@@ -636,7 +903,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
                 fa[t].inject_out = inj_ + t * HC;
                 fa[t].mixed = mixed_ + t * N;
             }
-            fused_gr_read_multi(fa, T, grs_, cs);
+            fused_gr_read_multi(fa, T, grs_, cs, compiled_shape(g));
         }
         // ---- attention: K/V into the layer's own cache
         native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
@@ -721,7 +988,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 fa[t].inject_out = inj2_ + t * HC;
                 fa[t].mixed = mixed_ + t * N;
             }
-            fused_gr_read_multi(fa, T, grs_, cs);
+            fused_gr_read_multi(fa, T, grs_, cs, compiled_shape(g));
         }
         // ---- MoE: the shared expert on a branch beside the router and the 512 resident experts, then the combine
         // and the write
@@ -760,6 +1027,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         ra.n_tok = T;
         ra.n_embd = (int) N;
         ra.n_expert = (int) g.n_expert;
+        ra.k = (int) K;
         verify_router(ra, cs);
         moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) blob_, grp_ptr_, grp_start_, grp_counts_,
                            hit_dst_, hit_slot_, cs);
@@ -769,7 +1037,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         } else {
             quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
             moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K,
-                           hit_xq_, hit_xs_, hit_scratch_, parts_, cs);
+                           hit_xq_, hit_xs_, hit_scratch_, parts_, cs, compiled_shape(g));
         }
         if (cudaStreamWaitEvent(cs, sh_join_, 0) != cudaSuccess) {
             err = "mtp: the shared expert's join";
@@ -794,13 +1062,14 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 fa[t].rs = rs_ + t * HC;
                 fa[t].mixed = sample_ + t * N;
             }
-            fused_gr_read_multi(fa, T, grs_, cs);
+            fused_gr_read_multi(fa, T, grs_, cs, compiled_shape(g));
         }
         native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
         if (proxy_ != nullptr) {   // the draft head's copy finds the row, the rows near it rescored exactly
-            draft_proxy_top1(head_->type(), proxy_, dhead_, xq_, nv, dvocab_, out_ids_, probs_, proxy_scratch_, cs);
+            draft_proxy_top1(head_->type(), proxy_, dhead_, xq_, nv, dvocab_, out_ids_, probs_, proxy_scratch_, cs,
+                             compiled_shape(g));
         } else {
             native_mmvq(head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, T, cs);
             argmax_rows(head_logits_, T, (int) nv, arg_scratch_, out_ids_, cs);

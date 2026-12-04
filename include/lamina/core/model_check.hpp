@@ -25,7 +25,8 @@ struct FileCheckOptions {
     std::string ple_gguf;        ///< --ple-gguf FILE (Qwen3.8-Flash-Next): the PLE table read from it, not the model's
     bool hc_q8 = true;           ///< --hc-q8 (the default) / --no-hc-q8 (Qwen3.8-Flash-Next)
     bool expert_exact = false;   ///< --expert-math exact (Qwen3.8-Flash-Next)
-    bool mtp = true;             ///< the MTP block loaded: not --no-mtp, no drafter file named (Hy4-flash)
+    bool mtp = true;             ///< the MTP block loaded: not --no-mtp, no drafter file named (Hy4-flash, and
+                                 ///< Qwen4-35B-A3B on Qwen3.8-Flash-Next's path)
     bool vision = false;         ///< --vision: the vocabulary's token for a
                                  ///< picture's rows needed (Hy4-flash, Inkling 2)
 };
@@ -56,7 +57,8 @@ std::string inkling2_file_problem(const GgufModel& m, const FileCheckOptions& o 
 std::string lora_file_problem(const GgufFile& adapter, const GgufModel* model = nullptr);
 
 /// Why Qwen3.8-Flash-Next's path refuses the file at `path` as its PLE table (--ple-gguf, or the model's shard that
-/// holds it): its per_layer_token_embd.weight of 160-value rows in IQ4_NL, Q5_1, Q8_0 or BF16 filling its span
+/// holds it): its per_layer_token_embd.weight of rows of a multiple of 32 values up to 160 (Flash-Next's 160,
+/// Qwen4-35B-A3B's 128) in IQ4_NL, Q5_1, Q8_0 or BF16 filling its span
 /// (PleTable::open, nothing of the table read); "" where it takes it
 std::string ple_table_problem(const std::string& path);
 

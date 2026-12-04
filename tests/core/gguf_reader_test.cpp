@@ -15,6 +15,7 @@
 //   * the metadata's numbers: signed values as signed, a float not read as an integer's 0 (MetaNumbers, the end ids,
 //     the split keys, the guard's refusal of a float eos_token_id)
 //   * a split model's shards: a lone later shard named by its number, a split named with .GGUF
+//   * a qwen4exp file's merged weights listed by their halves (split_merged), a later shard's by the first's rows
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -401,6 +402,72 @@ void split_names(const fs::path& dir) {
     check(paths.size() == 2 && paths[0] == u1.string() && paths[1] == u2.string(),
           ".GGUF names are a split's shards (" + std::to_string(paths.size()) + " found)");
 }
+
+void merged_weights(const fs::path& dir) {
+    std::printf("a qwen4exp file's merged weights, listed by their halves\n");
+    using T = lamina::GgmlType;
+    const std::vector<Kv> meta = {fixture::str("general.architecture", "qwen4exp"),
+                                  fixture::u32("qwen4exp.hyper_connection.count", 4),
+                                  fixture::u32("qwen4exp.ssm.inner_size", 64)};
+    const std::vector<Tensor> ts = {{"blk.0.hc_attn_down_inject.weight", {32, 6}, T::Q8_0, 1},   // 2 + 4 rows
+                                    {"blk.0.attn_qkv_gate.weight", {32, 100}, T::F32, 2},        // 36 + 64
+                                    {"blk.0.ssm_beta_alpha.weight", {32, 4}, T::F32, 3},         // 2 + 2
+                                    {"blk.3.attn_q.weight", {32, 8}, T::F32, 4}};
+    const fs::path one = dir / "merged.gguf";
+    fixture::write(one, meta, ts);
+    try {
+        const lamina::GgufFile f(one.string());
+        const lamina::TensorInfo* m = f.find("blk.0.hc_attn_down_inject.weight");
+        const lamina::TensorInfo *down = f.find("blk.0.hc_attn_down.weight"),
+                                 *inj = f.find("blk.0.hc_attn_inject.weight"), *qkv = f.find("blk.0.attn_qkv.weight"),
+                                 *gate = f.find("blk.0.attn_gate.weight"), *beta = f.find("blk.0.ssm_beta.weight"),
+                                 *alpha = f.find("blk.0.ssm_alpha.weight");
+        check(m == nullptr && f.tensors().size() == 7 && f.stored_tensors() == 4,
+              "the three merged weights are listed by their six halves, the directory's count kept");
+        check(down && inj && down->shape == std::vector<uint64_t>{32, 2} &&
+                  inj->shape == std::vector<uint64_t>{32, 4} && inj->offset == down->offset + 2 * 34 &&
+                  down->type == T::Q8_0,
+              "hc_attn_down_inject: the down projection's rows, then hc_attn_inject's 4 (hyper_connection.count)");
+        check(qkv && gate && qkv->shape[1] == 36 && gate->shape[1] == 64 && gate->offset == qkv->offset + 36 * 32 * 4,
+              "attn_qkv_gate: attn_qkv's rows, then attn_gate's 64 (ssm.inner_size)");
+        check(beta && alpha && beta->shape[1] == 2 && alpha->shape[1] == 2 &&
+                  alpha->offset == beta->offset + 2 * 32 * 4,
+              "ssm_beta_alpha: beta's half, then alpha's");
+        const uint8_t* d = inj ? f.tensor_data(*inj) : nullptr;
+        check(d && d[0] == fixture::pattern(1, 68) && d[135] == fixture::pattern(1, 203),
+              "a half's bytes are the merged weight's rows, in place");
+    } catch (const std::exception& e) {
+        check(false, std::string("merged weights: ") + e.what());
+    }
+    // another architecture's tensors of those names stay as they are
+    const fs::path other = dir / "merged-other.gguf";
+    std::vector<Kv> meta2 = meta;
+    meta2[0] = fixture::str("general.architecture", "test");
+    fixture::write(other, meta2, ts);
+    try {
+        const lamina::GgufFile f(other.string());
+        check(f.tensors().size() == 4 && f.find("blk.0.attn_qkv_gate.weight") != nullptr,
+              "another architecture's file: as stored");
+    } catch (const std::exception& e) {
+        check(false, std::string("merged weights, another architecture: ") + e.what());
+    }
+    // a later shard holds no metadata: the model splits it with the first shard's rows, its count still the split's
+    const fs::path s1 = dir / "msplit-00001-of-00002.gguf", s2 = dir / "msplit-00002-of-00002.gguf";
+    std::vector<Kv> k1 = meta;
+    for (const Kv& k : fixture::split_keys(0, 2, 2)) k1.push_back(k);
+    fixture::write(s1, k1, {{"blk.3.attn_q.weight", {32, 8}, T::F32, 4}});
+    fixture::write(s2, fixture::split_keys(1, 2, 2), {{"blk.0.hc_ffn_down_inject.weight", {32, 6}, T::Q8_0, 5}});
+    try {
+        const lamina::GgufFile lone(s2.string());
+        const lamina::GgufModel m(lamina::gguf_split_paths(s1.string()));
+        const lamina::TensorInfo* inj = m.find("blk.0.hc_ffn_inject.weight");
+        check(lone.find("blk.0.hc_ffn_down_inject.weight") != nullptr &&
+                  m.find("blk.0.hc_ffn_down.weight") != nullptr && inj && inj->shape[1] == 4,
+              "a later shard: as stored alone, by its halves in the model");
+    } catch (const std::exception& e) {
+        check(false, std::string("merged weights in a later shard: ") + e.what());
+    }
+}
 }   // namespace
 
 int main() {
@@ -414,6 +481,7 @@ int main() {
     metadata_room(dir.path);
     numbers(dir.path);
     split_names(dir.path);
+    merged_weights(dir.path);
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
 }

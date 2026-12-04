@@ -60,8 +60,8 @@ struct Malformed : ResponsesError {
 json error_body(const std::string& message, const std::string& kind = "invalid_request_error",
                 const json& param = nullptr, const json& code = nullptr);
 
-/// `instructions` + `input` -> the chat template's messages
-json input_messages(const json& req);
+/// `instructions` + `input` -> the chat template's messages; `late_system`: ConvertOptions'
+json input_messages(const json& req, bool late_system = false);
 
 struct RequestTools {
     json tools;                         ///< the template's tools; null when there are none (or tool_choice "none")

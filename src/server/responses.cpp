@@ -444,7 +444,7 @@ json error_body(const std::string& message, const std::string& kind, const json&
 }
 
 // ---------------------------------------------------------------------------------------------- request -> chat
-json input_messages(const json& req) {
+json input_messages(const json& req, bool late_system) {
     json messages = json::array();
     const json& instructions = jget(req, "instructions");
     if (!instructions.is_null() && !is_str(instructions, ""))
@@ -542,7 +542,7 @@ json input_messages(const json& req) {
     }
     order_tool_results(messages);
     // leading system/developer messages (Codex: instructions, then its developer message) become one system message
-    // at the start; later ones become user messages in place, as on the chat path
+    // at the start; later ones become user messages in place, as on the chat path (late_system: stay)
     size_t lead = 0;
     while (lead < messages.size() && is_str(messages[lead]["role"], "system") && messages[lead]["content"].is_string())
         ++lead;
@@ -553,6 +553,7 @@ json input_messages(const json& req) {
         for (size_t k = lead; k < messages.size(); ++k) merged.push_back(std::move(messages[k]));
         messages = std::move(merged);
     }
+    if (late_system) return messages;
     return late_system_to_user(std::move(messages));
 }
 

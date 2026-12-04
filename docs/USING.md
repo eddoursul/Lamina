@@ -1,11 +1,11 @@
 # Using Lamina
 
-The server, `lamina`, runs the engine in its own process and serves the OpenAI, Anthropic and Responses APIs and
-a web app. It starts with a model file, `lamina serve -m MODEL.gguf`, or a config, `lamina serve --config FILE`
+The server, `lamina`, runs the engine in its own process and serves the OpenAI, Anthropic and Responses APIs and a web
+app. It starts with a model file, `lamina serve -m MODEL.gguf`, or a config, `lamina serve --config FILE`
 ([SETUP.md](SETUP.md#a-model-file)), and listens on this PC only, on the config's port (the presets': 8081 for
-ISTA-DASLab's Flash-Next files, 8082 for the family's others, 8083 for Qwen3.6-35B-A3B, 8084 for Qwen3.8-27B, 8086 for
-Hy4-flash, 8087 for Inkling 2 Mini). Ctrl+C in its window stops it; the engine saves what it learned about the experts
-first. Every option, the server's and the engine's: [PARAMETERS.md](PARAMETERS.md).
+ISTA-DASLab's Flash-Next files, 8082 for the family's others, 8083 for Qwen3.6-35B-A3B, 8084 for Qwen3.8-27B, 8085 for
+Qwen4-35B-A3B, 8086 for Hy4-flash, 8087 for Inkling 2 Mini). Ctrl+C in its window stops it; the engine saves what it
+learned about the experts first. Every option, the server's and the engine's: [PARAMETERS.md](PARAMETERS.md).
 
 ## The web app
 
@@ -100,13 +100,15 @@ request:
 
 | API | |
 | --- | --- |
-| OpenAI | `"reasoning_effort": "none" \| "low" \| "medium" \| "high"` (also `"reasoning": {"effort": ...}`, or `"chat_template_kwargs": {"enable_thinking": false}`) |
+| OpenAI | `"reasoning_effort": "none" \| "off" \| "low" \| "medium" \| "high" \| "xhigh"` (also `"reasoning": {"effort": ...}`, or `"chat_template_kwargs": {"enable_thinking": false}`) |
 | Anthropic | `"output_config": {"effort": "low" \| "medium" \| "high"}`, `"thinking": {"type": "disabled"}`, or `"thinking": {"type": "enabled", "budget_tokens": N}` (under 2K = low, under 8K = medium, more = high) |
 
-Without a setting the model uses its own default, high. The levels are instructions the model was trained with, not
-a token limit; `"reasoning_budget_tokens": N` in a request caps the thinking, the server then ending it with a short
-wrap-up. By default the thinking also leaves the answer room within `max_tokens`. The server-wide defaults and switches
-(`--reasoning-effort`, `--reasoning-budget-tokens`, `--answer-room`, `--effort-position`, `--anthropic-thinking`):
+Without a setting the model uses its own default, high. A level the model's template lacks is the nearest one above it
+that it has (Qwen4-35B-A3B's levels are low, high and xhigh: medium is its high; Qwen3.8-Flash-Next reads high and xhigh
+alike). The levels are instructions the model was trained with, not a token limit; `"reasoning_budget_tokens": N` in a
+request caps the thinking, the server then ending it with a short wrap-up. By default the thinking also leaves the
+answer room within `max_tokens`. The server-wide defaults and switches (`--reasoning-effort`,
+`--reasoning-budget-tokens`, `--answer-room`, `--effort-position`, `--anthropic-thinking`):
 [PARAMETERS.md](PARAMETERS.md#request-defaults).
 
 ## Sampling

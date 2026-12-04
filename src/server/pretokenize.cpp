@@ -299,7 +299,7 @@ size_t match_gpt4o(const Text& t, size_t p, size_t e) {
 }   // namespace
 
 std::optional<PreTokenizer> pre_tokenizer(std::string_view pre) {
-    if (pre == "qwen35" || pre == "qwen2" || pre == "qwen3") return PreTokenizer::Qwen35;
+    if (pre == "qwen35" || pre == "qwen2" || pre == "qwen3" || pre == "qwen4") return PreTokenizer::Qwen35;
     if (pre == "hy_v4") return PreTokenizer::HyV4;
     if (pre == "inkling2") return PreTokenizer::Gpt4o;
     return std::nullopt;

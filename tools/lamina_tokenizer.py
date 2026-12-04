@@ -65,6 +65,10 @@ QWEN35_PATTERN = (
     r"|\s+"
 )
 
+# The pre-tokenizers llama.cpp's vocabulary loader sets ignore_merges for (src/llama-vocab.cpp); every pre splits with
+# the pattern above here (inkling2's own split, GPT-4o's, is the C++ port's: src/server/pretokenize.cpp)
+IGNORE_MERGES = ("qwen4", "inkling2")
+
 # The texts of the tokens an answer ends with besides the GGUF's eos and eot ids: Qwen's two, which its engine paths
 # stop on (llama.cpp's end-of-generation list holds both)
 END_TEXTS = ("<|endoftext|>", "<|im_end|>")
@@ -93,6 +97,9 @@ class Tokenizer:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
             self.ranks[(parts[0], parts[1])] = i
         self._re = regex.compile(QWEN35_PATTERN)
+        # llama.cpp's ignore_merges, which it sets for these two: a piece whose byte-mapped text is a token is that
+        # token, the merges not run (they build some such tokens of others: Qwen4's "加拿大" of three)
+        self.ignore_merges = pre in IGNORE_MERGES
 
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
         # 4 = USER_DEFINED.  The two classes behave DIFFERENTLY and llama.cpp's own tokenizer settled which:
@@ -231,8 +238,9 @@ class Tokenizer:
             got = cache.get(piece)
             if got is None:
                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
-                got = []
-                for tok in self._bpe(mapped):
+                whole = self.ids.get(mapped) if self.ignore_merges else None
+                got = [] if whole is None else [whole]
+                for tok in self._bpe(mapped) if whole is None else ():
                     i = self.ids.get(tok)
                     if i is None:
                         raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
