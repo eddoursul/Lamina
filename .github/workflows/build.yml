@@ -1,24 +1,30 @@
-# Lamina for Windows and Linux on x64 and arm64.  The runners have no GPU: the CUDA code compiles, a C++ warning an
-# error, and the tests that need no GPU run.  A v* tag publishes a release with, for each of them, a download of the
-# programs (the CUDA runtime linked in).  The sources' checks are lint.yml's.  The steps are .github/ci.py's, which
-# runs the same way on a PC.
+# Lamina for Windows and Linux on x64 and arm64: each push to main (but a docs-only one), each pull request, by hand,
+# and for release.yml, which publishes a release from the release branch.  The runners have no GPU: the CUDA code
+# compiles, a C++ warning an error, and the tests that need no GPU run; each platform's download of the programs (the
+# CUDA runtime linked in) is the run's artifact.  The sources' checks are lint.yml's.  The steps are .github/ci.py's,
+# which runs the same way on a PC.
 name: Build
 
 on:
   push:
     branches: [main]
-    tags: ['v*']
     paths-ignore: ['**.md', 'docs/**', 'examples/**', 'bench/**', 'LICENSE']
   pull_request:
     paths-ignore: ['**.md', 'docs/**', 'examples/**', 'bench/**', 'LICENSE']
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        description: "The archives' version (release.yml: the release's tag); without it, the commit's"
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/release' }}
 
 jobs:
   build:
@@ -59,32 +65,10 @@ jobs:
       - name: Tests that need no GPU
         run: python .github/ci.py test
       - name: Package
-        run: python .github/ci.py package
+        run: python .github/ci.py package ${{ inputs.version && format('--version {0}', inputs.version) || '' }}
       - uses: actions/upload-artifact@v7
         with:
           name: lamina-${{ matrix.os }}-${{ matrix.cpu }}
           path: dist/
           retention-days: 7
           compression-level: 0
-
-  release:
-    if: github.ref_type == 'tag'
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          path: dist
-          merge-multiple: true
-      - name: Publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-          NOTES: |
-            Each platform has one download, `lamina-<version>-bin-<os>-cuda-<x.y>-<cpu>`: the server, with the CUDA runtime linked in (it needs the NVIDIA driver alone, one for CUDA 13 or newer). Extract it into a folder and run `lamina serve -m MODEL.gguf` ([docs/SETUP.md](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/docs/SETUP.md#a-model-file)). It is built for RTX 30, 40 and 50 GPUs.
-        run: |
-          ls -l dist
-          pre=; [[ "$TAG" == *-* ]] && pre=--prerelease
-          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --notes "$NOTES" $pre

@@ -1,0 +1,74 @@
+# A release from the release branch, which holds the latest released state: a push of it builds the four platforms
+# (build.yml) and publishes the GitHub release v<version> with their downloads, the version the programs report
+# (CMakeLists.txt's project(lamina VERSION ...)), its tag made on the pushed commit.  A version released already, or
+# its tag on another commit, stops the run before the builds.  A v* tag pushed by itself builds nothing.
+name: Release
+
+on:
+  push:
+    branches: [release]
+  workflow_dispatch:   # a push's run lost (GitHub's workflows disabled at the push): on release alone
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    if: github.ref == 'refs/heads/release'   # (a run by hand on another ref builds nothing)
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: CMakeLists.txt
+          sparse-checkout-cone-mode: false
+      - name: The release's tag, not released yet
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^project(lamina VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          if [[ -z "$version" ]]; then echo "::error::CMakeLists.txt names no project(lamina VERSION ...)"; exit 1; fi
+          tag="v$version"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::error::$tag is released already: set the next version in CMakeLists.txt, then move release to that commit"
+            exit 1
+          fi
+          at=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha 2> /dev/null) || at=   # (no such tag)
+          if [[ -n "$at" && "$at" != "$GITHUB_SHA" ]]; then
+            echo "::error::the tag $tag is on $at, not on release's $GITHUB_SHA: delete the tag, or move release to it"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ needs.version.outputs.tag }}
+
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+          NOTES: |
+            Each platform has one download, `lamina-<version>-bin-<os>-cuda-<x.y>-<cpu>`: the server, with the CUDA runtime linked in (it needs the NVIDIA driver alone, one for CUDA 13 or newer). Extract it into a folder and run `lamina serve -m MODEL.gguf` ([docs/SETUP.md](${{ github.server_url }}/${{ github.repository }}/blob/${{ needs.version.outputs.tag }}/docs/SETUP.md#a-model-file)). It is built for RTX 30, 40 and 50 GPUs.
+        run: |
+          ls -l dist
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --generate-notes --notes "$NOTES"
