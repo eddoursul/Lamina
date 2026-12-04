@@ -52,6 +52,12 @@ int64_t admit_short_first() {
 /// the consumer stopped reading (a stop token, a stop string, a client that left): the request ends early
 struct ConsumerLeft {};
 
+/// an engine line's field of digits alone as a T: false for anything else, a number past T's range too (no throw:
+/// these lines are read on threads where one would end the server)
+template <class T> bool whole(const std::string& s, T& v) {
+    return digits(s) && std::from_chars(s.data(), s.data() + s.size(), v).ec == std::errc();
+}
+
 thread_local DoneFigures tl_last;
 thread_local uint64_t tl_dones = 0;
 
@@ -132,8 +138,8 @@ void LaminaEngine::pump() {
     while (out->pop(line, -1) == 1) {
         if (proto::has_fields(line, proto::kBToken) || proto::has_fields(line, proto::kBDone)) {
             const std::vector<std::string> f = split_ws(line);
-            if (f.size() > proto::kBtSlot && digits(f[proto::kBtSlot]) && std::stoul(f[proto::kBtSlot]) < qs.size()) {
-                qs[std::stoul(f[proto::kBtSlot])]->push(line);
+            if (size_t b = 0; f.size() > proto::kBtSlot && whole(f[proto::kBtSlot], b) && b < qs.size()) {
+                qs[b]->push(line);
                 continue;
             }
         }
@@ -322,9 +328,7 @@ void LaminaEngine::apply_bdone(const std::vector<std::string>& f) {
     DoneFigures& l = figures();
     l.finish = f[proto::kBdoneFinish];
     l.decode_ms = std::atof(f[proto::kBdoneMs].c_str());
-    const std::string& n = f[proto::kBdoneProduced];
-    int64_t produced = 0;
-    if (digits(n) && std::from_chars(n.data(), n.data() + n.size(), produced).ec == std::errc()) l.generated = produced;
+    if (int64_t produced = 0; whole(f[proto::kBdoneProduced], produced)) l.generated = produced;
 }
 
 std::string LaminaEngine::bdone_after_eos(int slot, double wait_s) {
@@ -370,9 +374,8 @@ void LaminaEngine::release_slot_when_done(int slot, std::optional<std::vector<in
             }
             if (proto::has_fields(line, proto::kBToken)) {
                 const std::vector<std::string> f = split_ws(line);
-                if (f.size() > proto::kBtToken && digits(f[proto::kBtToken]))
-                    tail.push_back((int32_t) std::stol(f[proto::kBtToken]));
-                else tail.clear();
+                if (int32_t t = 0; f.size() > proto::kBtToken && whole(f[proto::kBtToken], t)) tail.push_back(t);
+                else tail.clear();   // (what the slot holds is not known)
             }
             if (proto::has_fields(line, proto::kBDone)) {
                 const std::vector<std::string> f = split_ws(line);
