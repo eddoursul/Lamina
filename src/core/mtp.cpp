@@ -132,6 +132,14 @@ bool to_f32(uint32_t type, const uint8_t* src, size_t n, float* out) {
 
 }   // namespace
 
+bool mtp_hnorm_streams() {
+    static const bool on = [] {
+        const char* e = std::getenv("LAMINA_MTP_HNORM");
+        return e != nullptr && std::strcmp(e, "streams") == 0;
+    }();
+    return on;
+}
+
 MtpDrafter::~MtpDrafter() {
     if (cs_) cudaStreamSynchronize(cs_);
     for (auto& e : round_exec_)
@@ -867,7 +875,11 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
         native_quantize_q8_1(en_, xq_, (int) N, T, cs);
         native_mmvq(GgmlType::Q8_0, q8("fc_embedding.weight"), xq_, e2_, (int) N, (int) N, T, cs);
-        native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
+        if (mtp_hnorm_streams())   // each stream over its own gamma's n_embd values
+            for (int64_t r = 0; r < T * HC; ++r)
+                native_qsa_rms_norm_weighted(Rin_ + r * N, f32("pre_fc_norm_hidden.weight") + (r % HC) * N, hn_ + r * N,
+                                             (int) N, 1, EPS, cs);
+        else native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
         for (int c0 = 0; c0 < T * HC; c0 += 8) {
             const int nc = (int) std::min<int64_t>(8, T * HC - c0);
             native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
