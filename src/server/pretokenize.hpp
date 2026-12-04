@@ -25,7 +25,7 @@
 namespace lamina {
 
 enum class PreTokenizer {
-    Qwen35,   ///< qwen35 (and qwen2, qwen3): letters with their marks, each digit alone
+    Qwen35,   ///< qwen35 (and qwen2, qwen3, qwen4): letters with their marks, each digit alone
     HyV4,     ///< hy_v4
     Gpt4o,    ///< inkling2
 };
