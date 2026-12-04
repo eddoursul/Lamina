@@ -578,6 +578,7 @@ private:
     std::string& err;
     const int64_t N, HC, K, C, ZV, HV, HK, NH, HD, NKV, IQ, ID, NE, MT;
     const QsaShapes s;
+    const int SH;   // the compiled shape the kernels are instantiated for (core::kCompiledShapes)
     const GrShapes hc_shape;
     const uint64_t gdn_floats;
     const int64_t HS, TS;
@@ -597,7 +598,7 @@ Verifier::WindowRecorder::WindowRecorder(Verifier& owner, int window, cudaStream
     : ver(owner), g(*owner.g_), wt(*owner.wt_), ss(*owner.ss_), T(window), cs(stream), err(error), N(g.n_embd),
       HC(g.hc), K(ss.k), C(g.ssm_conv_channels), ZV(g.ssm_value_dim), HV(g.ssm_v_heads), HK(g.ssm_k_heads),
       NH(g.n_head), HD(g.head_dim), NKV(g.n_head_kv), IQ(g.idx_q_heads), ID(g.idx_key_dim), NE(g.n_expert),
-      MT(owner.max_t_), s(qsa_shapes(g)), hc_shape{g.n_embd, g.hc, g.hc_lr},
+      MT(owner.max_t_), s(qsa_shapes(g)), SH(compiled_shape(g)), hc_shape{g.n_embd, g.hc, g.hc_lr},
       gdn_floats((uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                  (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1)),
       HS((int64_t) NG_HIST * g.hc_dim()), TS((s.idx_block - 1) * ID), ple_on(ss.ple.ready()),
@@ -803,7 +804,7 @@ void Verifier::WindowRecorder::hc_read(int grp, const HcHalf& w, bool apply, flo
         a.est_gates = est_gates;
         a.est = ver.pmixed_ + t * N;
     }
-    fused_gr_read_multi(fa, n, ver.grs_, cs);
+    fused_gr_read_multi(fa, n, ver.grs_, cs, SH);
 }
 
 // the projections of a group's n tokens: 2+ tokens are quantized with the interleaved copy the multi-token
@@ -850,7 +851,7 @@ bool Verifier::WindowRecorder::ple_block(int grp, bool pending) {
         const NativePleTokensBuffers pb{ver.ple_nkey_ + (size_t) (tb * D),  norm, ver.ple_gate_ + tb * HC,
                                         ver.ple_gated_ + (size_t) (tb * D), norm, Rt(tb)};
         native_ple_postops_tokens(key, Rt(tb), ver.ple_val_ + tb * N, ss.ple.hist, pw, pb, n, cs,
-                                  ver.hist_snap_ + (size_t) tb * HS);
+                                  ver.hist_snap_ + (size_t) tb * HS, SH);
     } catch (const std::exception& e) {
         err = std::string("verify PLE: ") + e.what();
         return false;
@@ -985,7 +986,7 @@ bool Verifier::WindowRecorder::router(int64_t l, int grp, const LayerView& v, fl
         return false;
     }
     int32_t* hit_plan = ver.dplan_ + (size_t) grp * (size_t) ver.plan_stride_;
-    // one kernel: logits, top 10, ring, hit plan
+    // one kernel: logits, top k, ring, hit plan
     const WeightRef* wr = need(v, "ffn_gate_inp.weight", err);
     if (!wr) return false;
     VerifyRouterArgs ra;
@@ -1018,6 +1019,7 @@ bool Verifier::WindowRecorder::router(int64_t l, int grp, const LayerView& v, fl
     ra.n_tok = n;
     ra.n_embd = (int) N;
     ra.n_expert = (int) NE;
+    ra.k = (int) K;
     try {
         verify_router(ra, cs);
     } catch (const std::exception& e) {
@@ -1082,6 +1084,7 @@ bool Verifier::WindowRecorder::ring_branches(int64_t l, int grp) {
         pa.n_tok = n;
         pa.n_embd = (int) N;
         pa.n_expert = (int) NE;
+        pa.k = (int) K;
         if (ver.learn_) pa.bias = ver.pbias_ + (size_t) (l + 1) * NE;
         try {
             verify_router(pa, ver.side_);
@@ -1097,7 +1100,7 @@ bool Verifier::WindowRecorder::ring_branches(int64_t l, int grp) {
         }
         try {
             verify_router_bias_update(ver.logits_ + tb * NE, ver.plogits_ + (size_t) (l & 1) * MT * NE, n,
-                                      ver.pbias_ + (size_t) l * NE, ver.side_);
+                                      ver.pbias_ + (size_t) l * NE, ver.side_, (int) NE);
         } catch (const std::exception& e) {
             err = "verify layer " + std::to_string(l) + " prediction bias: " + e.what();
             return false;
@@ -1139,6 +1142,7 @@ bool Verifier::WindowRecorder::post(int64_t l, int grp) {
         NativeExpertLayout L =
             native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.gpu_gu_act(), f.gpu_d_act());
         L.q5k_fma = f.q5k_fma;
+        L.shape_rows = true;   // the kernels of every compiled shape's widths (Flash-Next's are the same)
         if (f.had_d) {
             L.had_block = f.had_block;
             L.d_signs = ver.had_sh_;
@@ -1259,7 +1263,7 @@ bool Verifier::WindowRecorder::head() {
             fa[t].rs = ver.rs_ + t * HC;
             fa[t].mixed = ver.head_mixed_ + t * N;
         }
-        fused_gr_read_multi(fa, T, ver.grs_, cs);
+        fused_gr_read_multi(fa, T, ver.grs_, cs, SH);
     } else {
         err = "verify: the model's head is not loaded";
         return false;

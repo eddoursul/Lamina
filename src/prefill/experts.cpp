@@ -590,6 +590,7 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
     const auto& lay = *m.lay;
     const auto& f = lay.fmt.empty() ? lamina::kernels::cpu::NativeFmt{} : lay.fmt[(size_t) layer];
     const auto [N, FF, FF2] = widths(lay);
+    const int shape = core::shape_of_width(N);   // the kernels' instance of these widths
     const size_t bb = (size_t) lay.blob_bytes(layer);
     const size_t stride = (bb + 255) & ~(size_t) 255;   // staging: a run of arena blobs lands as one copy when equal
     const bool use_mmq = m.mmq_ctx != nullptr && mmq_layer(f);
@@ -836,10 +837,10 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
                 gather_rows16(in, m.rows_src + r0 + p, m.xs, nr, N, m.s);
                 if (f.had_gu) lamina::kernels::hadamard_rows_f16(m.xs, nr, N, sx, m.s);
                 m.gemm.f16(m.xs, m.dq_gu, m.gu, nr, FF2, N);
-                swiglu_interleaved(m.gu, m.hh, nr, m.s);
+                swiglu_interleaved(m.gu, m.hh, nr, m.s, shape);
                 if (f.had_d) lamina::kernels::hadamard_rows_f16(m.hh, nr, FF, sh, m.s);
                 m.gemm.f16(m.hh, m.dq_d, m.d, nr, N, FF);
-                moe_scatter_add(out, m.d, m.w + r0 + p, m.rows_src + r0 + p, nr, m.s);
+                moe_scatter_add(out, m.d, m.w + r0 + p, m.rows_src + r0 + p, nr, m.s, shape);
             }
             continue;
         }
@@ -888,19 +889,19 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
             m.mmq_ctx->run(p, m.s);
             if (d_place) release();
             const int32_t* a = m.adds + adds_at[b];
-            moe_gather_add(out, m.d, r0, m.w, a, a + ntok[b], a + 2 * ntok[b] + 1, ntok[b], m.s);
+            moe_gather_add(out, m.d, r0, m.w, a, a + ntok[b], a + 2 * ntok[b] + 1, ntok[b], m.s, shape);
             continue;
         }
         gather_rows16(in, m.rows_src + r0, m.xs, rows, N, m.s);
         if (f.had_gu) lamina::kernels::hadamard_rows_f16(m.xs, rows, N, sx, m.s);
         m.gemm.f16_grouped(dp + 1 * E + j0, dp + 2 * E + j0, (float* const*) (m.ptrs + 3 * E + j0), rows_of.data() + j0,
                            n, FF2, N);
-        swiglu_interleaved(m.gu, m.hh, rows, m.s);
+        swiglu_interleaved(m.gu, m.hh, rows, m.s, shape);
         if (f.had_d) lamina::kernels::hadamard_rows_f16(m.hh, rows, FF, sh, m.s);
         m.gemm.f16_grouped(dp + 4 * E + j0, dp + 5 * E + j0, (float* const*) (m.ptrs + 6 * E + j0), rows_of.data() + j0,
                            n, N, FF);
         const int32_t* a = m.adds + adds_at[b];
-        moe_gather_add(out, m.d, r0, m.w, a, a + ntok[b], a + 2 * ntok[b] + 1, ntok[b], m.s);
+        moe_gather_add(out, m.d, r0, m.w, a, a + ntok[b], a + 2 * ntok[b] + 1, ntok[b], m.s, shape);
     }
     if (m.remote) {   // the sums as FP16 in the input's place (half the bytes over the first GPU's x4 link), in pieces
         for (int64_t t0 = t_begin, k = t_begin / pc; t0 < t_end; t0 += pc, ++k) {

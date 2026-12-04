@@ -812,7 +812,7 @@ bool Prefill::ChunkRun::residual_in(int64_t t0, int64_t P) {
                 err = "prefill: the image embedding upload failed";
                 return false;
             }
-    gr_broadcast(b.emb, b.R + t0 * D, P, m.cs);
+    gr_broadcast(b.emb, b.R + t0 * D, P, m.cs, shape);
     return true;
 }
 
@@ -848,9 +848,9 @@ bool Prefill::ChunkRun::ffn_write(int64_t t0, int64_t P, const float* norm) {
             return false;
         }
     } else if (norm) {
-        gr_write_norm_rs(R, bo, inj, HC, norm, EPS, b.rs, b.xn16, P, m.cs, part);
+        gr_write_norm_rs(R, bo, inj, HC, norm, EPS, b.rs, b.xn16, P, m.cs, part, shape);
     } else {
-        gr_write(R, bo, inj, HC, P, m.cs, part);
+        gr_write(R, bo, inj, HC, P, m.cs, part, shape);
     }
     return true;
 }
@@ -981,7 +981,7 @@ bool Prefill::ChunkRun::ple_block() {
                 lamina::kernels::native_ple_postops_tokens(
                     b.ple_kp + a * D, R, b.bo + a * N, ss.ple.hist, pw,
                     {b.ple_key + a * D, b.ple_q + a * D, b.inj_a + a * HC, b.ple_gated + a * D, b.ple_q + a * D, R},
-                    (int) (z - a), m.cs);
+                    (int) (z - a), m.cs, nullptr, shape);
             });
         } catch (const std::exception& e) {
             err = std::string("prefill PLE: ") + e.what();
@@ -1008,7 +1008,8 @@ bool Prefill::ChunkRun::sub_chunk(int64_t l, const core::LayerView& v, bool qsa,
         mark(kPsHcFfn);
         const core::WeightRef* wfn = need(v, "hc_ffn_norm.weight", err);
         if (!wfn) return false;
-        gr_write_norm_rs(b.R + t0 * D, b.bo, b.inj_a, HC, (const float*) wfn->data, EPS, b.rs, b.xn16, P, m.cs);
+        gr_write_norm_rs(b.R + t0 * D, b.bo, b.inj_a, HC, (const float*) wfn->data, EPS, b.rs, b.xn16, P, m.cs, nullptr,
+                         shape);
     }
     // ---- the FFN half's input is ready: its trip to the other GPUs starts here, through one host copy, or where
     // each of them has peer access to this GPU by the copies their streams make once it is written (peer_runners)
@@ -1042,17 +1043,18 @@ bool Prefill::ChunkRun::hc_read(const core::LayerView& v, int half, int64_t t0) 
         if (!ffn_write(t0, P, (const float*) wn->data)) return false;
         mark(kPsHcRead);
     } else if (half == 0) {
-        gr_norm_rs(b.R + t0 * D, (const float*) wn->data, EPS, b.rs, b.xn16, P, m.cs);
+        gr_norm_rs(b.R + t0 * D, (const float*) wn->data, EPS, b.rs, b.xn16, P, m.cs, shape);
     }
     if (!bf16_proj(m.gemm, wd, b.xn16, b.lo, P, sd, err, 0, hc16[half][0])) return false;
-    gr_silu(b.lo, b.lo16, P, m.cs);
+    gr_silu(b.lo, b.lo16, P, m.cs, shape);
     if (!bf16_proj(m.gemm, wi, b.xn16, inj, P, si, err)) return false;
     const uint16_t* wu16 = hc16[half][1] ? hc16[half][1] : (const uint16_t*) wu->data;
     if (P >= UPMIX_MIN && wu->kind == core::WeightKind::Bf16InF32 && wu16 != nullptr) {
-        gr_upmix(b.lo16, wu16, b.R + t0 * D, b.rs, (const float*) wn->data, nullptr, b.mixed_bf, P, m.cs, mixed_h);
+        gr_upmix(b.lo16, wu16, b.R + t0 * D, b.rs, (const float*) wn->data, nullptr, b.mixed_bf, P, m.cs, mixed_h,
+                 shape);
     } else {
         if (!bf16_proj(m.gemm, wu, b.lo16, b.gated, P, su, err, 0, hc16[half][1])) return false;
-        gr_mix_r(b.R + t0 * D, b.rs, (const float*) wn->data, b.gated, nullptr, b.mixed_bf, P, m.cs, mixed_h);
+        gr_mix_r(b.R + t0 * D, b.rs, (const float*) wn->data, b.gated, nullptr, b.mixed_bf, P, m.cs, mixed_h, shape);
     }
     return true;
 }
@@ -1074,16 +1076,16 @@ bool Prefill::ChunkRun::gdn_mixer(int64_t l, const core::LayerView& v, int64_t t
     if (!native_proj(wg, mixed_h, b.z, P, v.name("attn_gate.weight"))) return false;
     if (!bf16_proj(m.gemm, wa, b.mixed_bf, b.ab, P, v.name("ssm_alpha.weight"), err, 2 * HV)) return false;
     if (!bf16_proj(m.gemm, wb, b.mixed_bf, b.ab + HV, P, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
-    gdn_gates(b.ab, (const float*) wdt->data, (const float*) wsa->data, b.gate, b.beta, P, m.cs);
+    gdn_gates(b.ab, (const float*) wdt->data, (const float*) wsa->data, b.gate, b.beta, P, m.cs, shape);
     // (set_marks: in pieces, the layer's state copied out at each mark)
     by_marks(pp, P, l, mark_what, [&](int64_t a, int64_t z) {
         mark(kPsGdnConv);
-        gdn_conv(conv, b.qkv + a * C, (const float*) wc->data, b.hbuf + a * C, z - a, EPS, m.cs);
+        gdn_conv(conv, b.qkv + a * C, (const float*) wc->data, b.hbuf + a * C, z - a, EPS, m.cs, shape);
         mark(kPsGdnScan);
-        gdn_scan(state, b.hbuf + a * C, b.gate + a * HV, b.beta + a * HV, b.y + a * ZV, z - a, m.cs);
+        gdn_scan(state, b.hbuf + a * C, b.gate + a * HV, b.beta + a * HV, b.y + a * ZV, z - a, m.cs, shape);
     });
     mark(kPsGdnNorm);
-    gdn_out_norm(b.y, b.z, (const float*) wnm->data, EPS, b.y_h, P, m.cs);
+    gdn_out_norm(b.y, b.z, (const float*) wnm->data, EPS, b.y_h, P, m.cs, false, shape);
     mark(kPsGdnOut);
     return native_proj(wo, b.y_h, b.bo, P, v.name("ssm_out.weight"));
 }
@@ -1109,7 +1111,7 @@ bool Prefill::ChunkRun::qsa_mixer(int64_t l, const core::LayerView& v, int64_t t
     rms_rows(b.Kc, (const float*) wkn->data, P * NKV, HD, HD, EPS, m.cs);
     rope(b.Kc, P, NKV, HD, NKV * HD, pp, lamina::kernels::rope_scaling(), m.cs);
     append_kv(st, b.Kc, b.Vc, P, pp, s, m.cs);
-    split_q(b.Qf, b.q, P, m.cs);
+    split_q(b.Qf, b.q, P, m.cs, shape);
     rms_rows(b.q, (const float*) wqn->data, P * NH, HD, HD, EPS, m.cs);
     rope(b.q, P, NH, HD, NH * HD, pp, lamina::kernels::rope_scaling(), m.cs);
     rms_rows(b.q_idx, (const float*) wiqn->data, P * IQ, ID, ID, EPS, m.cs);
@@ -1142,7 +1144,7 @@ bool Prefill::ChunkRun::qsa_mixer(int64_t l, const core::LayerView& v, int64_t t
     mark(kPsQsaAttn);
     lamina::kernels::qsa_prefill_attn(b.q, pools, b.sel_ids, steps, m.cap, s, b.attn, P, m.cs);
     mark(kPsQsaOut);
-    gate_attn(b.attn, b.Qf, b.attn_h, P, m.cs);
+    gate_attn(b.attn, b.Qf, b.attn_h, P, m.cs, shape);
     return native_proj(wo, b.attn_h, b.bo, P, v.name("attn_output.weight"));
 }
 
@@ -1152,13 +1154,13 @@ bool Prefill::ChunkRun::router(const core::LayerView& v, int64_t t0) {
     const uint16_t* mixed_h = b.mixed_h + t0 * N;
     mark(kPsRouter);
     if (!bf16_proj(m.gemm, wr, b.mixed_bf, b.logits, P, v.name("ffn_gate_inp.weight"), err)) return false;
-    route(b.logits, b.ids + t0 * K, b.w + t0 * K, P, m.cs);
+    route(b.logits, b.ids + t0 * K, b.w + t0 * K, P, m.cs, (int) NE, (int) K);
     if (!native_proj(wsg, mixed_h, b.sgate, P, v.name("ffn_gate_shexp.weight"))) return false;
     if (!native_proj(wsu, mixed_h, b.sup, P, v.name("ffn_up_shexp.weight"))) return false;
-    swiglu_pair(b.sgate, b.sup, b.sh_h, P, m.cs);
+    swiglu_pair(b.sgate, b.sup, b.sh_h, P, m.cs, shape);
     if (!native_proj(wsd, b.sh_h, b.bo_moe + t0 * N, P, v.name("ffn_down_shexp.weight"))) return false;
     m.gemm.bf16(b.mixed_bf, (const uint16_t*) wgi->data, b.sg, P, 1, N);
-    moe_shared_gate(b.bo_moe + t0 * N, b.sg, P, m.cs);
+    moe_shared_gate(b.bo_moe + t0 * N, b.sg, P, m.cs, shape);
     cudaMemcpyAsync(m.ids_host + t0 * K, b.ids + t0 * K, (size_t) P * K * 4, cudaMemcpyDeviceToHost, m.cs);
     cudaMemcpyAsync(m.w_host + t0 * K, b.w + t0 * K, (size_t) P * K * 4, cudaMemcpyDeviceToHost, m.cs);
     return true;
@@ -1469,11 +1471,11 @@ bool Prefill::ChunkRun::draft_pass() {
         to_f16(R, b.xn16, P * D, m.cs);
         m.gemm.f16(b.xn16, Wh, b.gated, P * HC, N, N);
         lamina::kernels::add_streams_broadcast(b.gated, b.bo, b.gated, N, (int) HC, (int) P, m.cs);
-        gr_norm(b.gated, dk.hc_norm, EPS, b.xn, b.xn16, P, m.cs);
+        gr_norm(b.gated, dk.hc_norm, EPS, b.xn, b.xn16, P, m.cs, shape);
         m.gemm.bf16(b.xn16, dk.hc_down, b.lo, P, LR, D);
-        gr_silu(b.lo, b.lo16, P, m.cs);
+        gr_silu(b.lo, b.lo16, P, m.cs, shape);
         m.gemm.bf16(b.lo16, dk.hc_up, b.gated, P, D, LR);
-        gr_mix(b.xn, b.gated, nullptr, nullptr, P, m.cs, b.mixed_h);
+        gr_mix(b.xn, b.gated, nullptr, nullptr, P, m.cs, b.mixed_h, shape);
         m.gemm.f16(b.mixed_h, Wk, b.Kc, P, NKV * HD, N);
         m.gemm.f16(b.mixed_h, Wv, b.Vc, P, NKV * HD, N);
         rms_rows(b.Kc, dk.k_norm, P * NKV, HD, HD, EPS, m.cs);

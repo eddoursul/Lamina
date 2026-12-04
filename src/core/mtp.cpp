@@ -402,6 +402,7 @@ bool MtpDrafter::load_file(const std::string& path, const ModelGeometry& g, uint
             // the fast kernels under either --expert-math: drafts are verified, and both runs of a comparison
             // compute them here
             nat_ = lamina::kernels::native_expert_layout((int) gu->type, (int) dn->type, g.n_embd, g.n_ff);
+            nat_.shape_rows = true;   // the kernels of every compiled shape's widths (Flash-Next's are the same)
             blob_ = nat_.bytes;
         }
         const uint64_t gu_e = bytes_of(*gu) / E, dn_e = bytes_of(*dn) / E;   // an expert's bytes of each
@@ -633,6 +634,7 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
             return false;
         }
         nat_ = lamina::kernels::native_expert_layout((int) tg->type, (int) td->type, g.n_embd, g.n_ff);
+        nat_.shape_rows = true;
         blob_ = nat_.bytes;
         const uint64_t g_e = tensor_payload_bytes(*tg) / E, d_e = tensor_payload_bytes(*td) / E;
         if (nat_.up_off != g_e || nat_.down_off != 2 * g_e || blob_ != 2 * g_e + d_e) {
@@ -719,6 +721,7 @@ bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uin
                 return false;
             }
             nat_ = lamina::kernels::native_expert_layout(gu, dn, g.n_embd, g.n_ff);
+            nat_.shape_rows = true;
             blob_ = nat_.bytes;
         }
         const uint64_t bytes = (uint64_t) g.n_expert * blob_;
@@ -819,14 +822,15 @@ bool MtpDrafter::bind_head(const NativeHead* head, std::string& err) {
             const char* px = std::getenv("LAMINA_DRAFT_PROXY");
             const bool copy = px == nullptr || std::atoi(px) != 0;
             if (copy && lamina::kernels::draft_proxy_supported(head->type(), (int) g_->n_embd)) {
-                const size_t pb = lamina::kernels::draft_proxy_bytes(n_dvocab_);
+                const int sh = compiled_shape(*g_);
+                const size_t pb = lamina::kernels::draft_proxy_bytes(n_dvocab_, sh);
                 const size_t sb = lamina::kernels::draft_proxy_scratch_bytes(n_dvocab_);
                 if (cudaMalloc((void**) &proxy_, pb) != cudaSuccess || cudaMalloc(&proxy_scratch_, sb) != cudaSuccess) {
                     err = "mtp: the draft head's 2-bit copy does not fit";
                     return false;
                 }
                 cudaMemset(proxy_scratch_, 0, sb);
-                lamina::kernels::draft_proxy_pack(head->type(), dhead_, n_dvocab_, proxy_, nullptr);
+                lamina::kernels::draft_proxy_pack(head->type(), dhead_, n_dvocab_, proxy_, nullptr, sh);
                 cudaDeviceSynchronize();
                 vram_ += pb + sb;
             } else if (copy) {   // a head type or width the copy does not take
@@ -887,7 +891,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
                 fa[t].inject_out = inj_ + t * HC;
                 fa[t].mixed = mixed_ + t * N;
             }
-            fused_gr_read_multi(fa, T, grs_, cs);
+            fused_gr_read_multi(fa, T, grs_, cs, compiled_shape(g));
         }
         // ---- attention: K/V into the layer's own cache
         native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
@@ -972,7 +976,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 fa[t].inject_out = inj2_ + t * HC;
                 fa[t].mixed = mixed_ + t * N;
             }
-            fused_gr_read_multi(fa, T, grs_, cs);
+            fused_gr_read_multi(fa, T, grs_, cs, compiled_shape(g));
         }
         // ---- MoE: the shared expert on a branch beside the router and the 512 resident experts, then the combine
         // and the write
@@ -1011,6 +1015,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         ra.n_tok = T;
         ra.n_embd = (int) N;
         ra.n_expert = (int) g.n_expert;
+        ra.k = (int) K;
         verify_router(ra, cs);
         moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) blob_, grp_ptr_, grp_start_, grp_counts_,
                            hit_dst_, hit_slot_, cs);
@@ -1020,7 +1025,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         } else {
             quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
             moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K,
-                           hit_xq_, hit_xs_, hit_scratch_, parts_, cs);
+                           hit_xq_, hit_xs_, hit_scratch_, parts_, cs, compiled_shape(g));
         }
         if (cudaStreamWaitEvent(cs, sh_join_, 0) != cudaSuccess) {
             err = "mtp: the shared expert's join";
@@ -1045,13 +1050,14 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 fa[t].rs = rs_ + t * HC;
                 fa[t].mixed = sample_ + t * N;
             }
-            fused_gr_read_multi(fa, T, grs_, cs);
+            fused_gr_read_multi(fa, T, grs_, cs, compiled_shape(g));
         }
         native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
         if (proxy_ != nullptr) {   // the draft head's copy finds the row, the rows near it rescored exactly
-            draft_proxy_top1(head_->type(), proxy_, dhead_, xq_, nv, dvocab_, out_ids_, probs_, proxy_scratch_, cs);
+            draft_proxy_top1(head_->type(), proxy_, dhead_, xq_, nv, dvocab_, out_ids_, probs_, proxy_scratch_, cs,
+                             compiled_shape(g));
         } else {
             native_mmvq(head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, T, cs);
             argmax_rows(head_logits_, T, (int) nv, arg_scratch_, out_ids_, cs);
