@@ -68,8 +68,9 @@ int main() {
     check(read_tokens_file(gone, text) == "cannot read the tokens file " + gone,
           "a file that is not there: the message");
 
-    text_file(dir / "nul.txt", std::string("1,2") + '\0' + "3");
-    const std::string nul = (dir / "nul.txt").string();
+    // (not nul.txt: Windows 10 and Server 2022 open NUL with any extension as the null device)
+    text_file(dir / "zero-byte.txt", std::string("1,2") + '\0' + "3");
+    const std::string nul = (dir / "zero-byte.txt").string();
     check(read_tokens_file(nul, text) == "cannot read the tokens file " + nul + ": it holds a NUL byte",
           "a file holding a NUL byte, where the list would end unseen: the message");
 
