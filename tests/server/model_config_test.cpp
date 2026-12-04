@@ -716,6 +716,21 @@ int main() {
         json g3 = {{"model", (fl / "m.gguf").string()}, {"args", {"--drafter", gone.string(), "--mtp", rt.string()}}};
         CHECK(lamina::resolve_draft_layer(g3, "qwen4exp").empty() &&
               (args(g3) == std::vector<std::string>{"--mtp", rt.string()}));   // (a folder of the earlier layout)
+        // a model file with an MTP block of its own (Qwen4-35B-A3B's) drafts with it: the layer beside it is not added,
+        // no download is asked for, and a named file that is not there is taken out
+        const fs::path q4 = dir / "qwen4";
+        fs::create_directories(q4, ec);
+        fs::copy_file(layer, q4 / lamina::kDraftLayerFile, ec);
+        fixture::write(q4 / "m.gguf",
+                       {fixture::str("general.architecture", "qwen4exp"), fixture::u32("qwen4exp.block_count", 41),
+                        fixture::u32("qwen4exp.nextn_predict_layers", 1)},
+                       {{"blk.40.nextn.enorm.weight", {32}, 0, 1}});
+        json g4 = {{"model", (q4 / "m.gguf").string()}, {"args", json::array()}};
+        CHECK(lamina::resolve_draft_layer(g4, "qwen4exp").empty() && args(g4).empty());
+        json g5 = {{"model", (q4 / "m.gguf").string()}, {"args", {"--drafter", gone.string()}}};
+        CHECK(lamina::resolve_draft_layer(g5, "qwen4exp").find("is not there: the model file's MTP block drafts") !=
+                  std::string::npos &&
+              args(g5).empty());
 
         // Hy4-flash's DFly2: a shard of model.dfly_layers.* with the checkpoint's config.json beside it, found beside
         // the model, else in a folder inside the model's (not a

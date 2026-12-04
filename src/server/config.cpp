@@ -317,6 +317,18 @@ std::filesystem::path find_dfly(const std::filesystem::path& model_dir) {
     return {};
 }
 
+/// Whether the model file `path` (any of its shards) has an MTP block of its own (`arch`.nextn_predict_layers:
+/// Qwen4-35B-A3B's), which the engine drafts with where no --drafter names a layer
+bool own_mtp_block(const std::string& path, const std::string& arch) {
+    try {
+        const GgufFile f(gguf_split_paths(path).front());
+        const MetaValue* n = f.get(arch + ".nextn_predict_layers");
+        return n != nullptr && n->is_int() && n->u > 0;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
 }   // namespace
 
 std::string resolve_draft_layer(json& cfg, const std::string& arch) {
@@ -326,6 +338,8 @@ std::string resolve_draft_layer(json& cfg, const std::string& arch) {
     json& args = cfg["args"];
     std::error_code ec;
     const fs::path model_dir = fs::absolute(u8_path(model_file(cfg)), ec).parent_path().lexically_normal();
+    // a model file with an MTP block of its own drafts with it (--no-mtp: none): no layer added, none asked for
+    const bool own = own_mtp_block(model_file(cfg), arch);
     // the warning's parts: why, the folder the download goes to, what the config needs then
     std::string why, into = shell_word(u8_str(model_dir)), then = ": the server takes it from beside the model";
     bool named = false;
@@ -333,6 +347,11 @@ std::string resolve_draft_layer(json& cfg, const std::string& arch) {
         const std::string flag = arg_str(args[i]), name = arg_str(args[i + 1]);
         const fs::path at = fs::absolute(u8_path(here_path(cfg, name)), ec).lexically_normal();
         if (fs::is_regular_file(at, ec)) return "";   // the engine reads it (and refuses a file of another kind)
+        if (own) {                                    // (the engine stops at a file it cannot read)
+            args.erase((size_t) i);
+            args.erase((size_t) i);
+            return "[lamina] " + flag + " " + name + " is not there: the model file's MTP block drafts";
+        }
         const bool folder = fs::is_directory(at, ec);
         std::string gone;   // a folder of the earlier layout: what the engine cannot do without
         for (const char* f : {"dense.txt", "dense.bin", "experts.bin"})
@@ -352,6 +371,7 @@ std::string resolve_draft_layer(json& cfg, const std::string& arch) {
         args.erase((size_t) i);   // the engine stops at a file it cannot read
         args.erase((size_t) i);
     }
+    if (!named && own) return "";
     if (!named) {   // none named: the layer's file beside the model, else beside the program
         for (const fs::path& dir : {model_dir, u8_path(self_dir())}) {
             const fs::path at = (dir / kDraftLayerFile).lexically_normal();
