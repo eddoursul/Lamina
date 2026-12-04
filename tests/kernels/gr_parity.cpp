@@ -302,6 +302,9 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
     check(cudaMalloc(&d_inj_out, (size_t) T * HC * sizeof(float)), "multi injection");
     check(cudaMalloc(&d_mixed, (size_t) T * N * sizeof(float)), "multi mixed");
     check(cudaMalloc(&d_xn, (size_t) T * D * sizeof(float)), "multi xn");
+    // the reads' scratch (fused_gr_scratch_bytes, which fits in it): zero before the first read, as its contract asks
+    // and a new allocation does not promise
+    check(cudaMemset(d_xn, 0, (size_t) T * D * sizeof(float)), "multi scratch");
     check(cudaMemcpy(d_r, r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice), "multi copy R");
     check(cudaMemcpy(d_bo, bo.data(), bo.size() * sizeof(float), cudaMemcpyHostToDevice), "multi copy bo");
     check(cudaMemcpy(d_inj, inj.data(), inj.size() * sizeof(float), cudaMemcpyHostToDevice), "multi copy inj");
