@@ -180,10 +180,11 @@ case("media-check-no-url", "POST", "/v1/media/check", {"video_start": 60})
 IDS = re.compile(r"\b(chatcmpl|msg|call|resp|rs|fc|msg_item|toolu)[-_][0-9A-Za-z]{6,}")
 REQUEST_ID = re.compile(r"^[0-9a-f]{12}$")   # a request's random id ("id")
 # Prometheus lines whose values are timings or this PC's live readings
-LIVE_METRIC = re.compile(r"^((?:vllm:\w+_seconds_(?:bucket|sum|count)|lamina:(?:gpu_\w+|cpu|ram_\w+|disk_\w+))(?:\{[^}]*\})?) .*$",
+LIVE_METRIC = re.compile(r"^((?:vllm:\w+_seconds_(?:bucket|sum|count)|lamina:(?:cpu|ram_\w+|disk_\w+))(?:\{[^}]*\})?) .*$",
                          re.MULTILINE)
-# the card a GPU reading is of: the engine's main GPU, this PC's pick where the config names none
-GPU_LABEL = re.compile(r'^(lamina:gpu_\w+\{[^}]*gpu=")\d+(")', re.MULTILINE)
+# the GPU readings' lines (HELP, TYPE, a value a card): only a machine with an NVIDIA GPU has them (the engine's
+# main GPU, the pick where the config names none), CI's runners none
+GPU_METRIC = re.compile(r"^(?:# (?:HELP|TYPE) lamina:gpu_\w+ |lamina:gpu_\w+\{).*\n", re.MULTILINE)
 # the keys whose values are times, and this PC's live readings
 TIME_KEYS = {"created", "created_at", "timings", "started", "uptime_s", "since", "time", "duration_s",
              "first_engine_token_s", "decode_tok_s", "prompt_ms", "decode_ms", "seconds", "elapsed_s", "instance_id",
@@ -229,7 +230,8 @@ def _walk(s, i, cuts, key=None):
 
 def mask(text):
     """A body's text as it is, but for what changes from run to run: in a JSON body (or an event's data) the values
-    of TIME_KEYS and LIVE_KEYS and a request's random id; the response and call ids; Prometheus's live readings."""
+    of TIME_KEYS and LIVE_KEYS and a request's random id; the response and call ids; Prometheus's live readings (the
+    GPU's dropped)."""
     try:
         cuts = []
         if not text.strip() or _WS.match(text, _walk(text, 0, cuts)).end() != len(text):
@@ -238,8 +240,8 @@ def mask(text):
         cuts = []
     for a, b, t in sorted(cuts, reverse=True):
         text = text[:a] + t + text[b:]
+    text = GPU_METRIC.sub("", text)
     text = LIVE_METRIC.sub(lambda m: m.group(1) + " <v>", text)
-    text = GPU_LABEL.sub(lambda m: m.group(1) + "<n>" + m.group(2), text)
     return IDS.sub(lambda m: m.group(1) + "_<id>", text)
 
 
