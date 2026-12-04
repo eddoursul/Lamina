@@ -63,81 +63,58 @@ bool setting_ok(const SettingRule& r, const json& v) {
 const std::vector<Param> kParams = {
     {"", "", "", K::Str, "", "The model"},
     {"--model", "-m", "model", K::Path, "GGUF",
-     "the model's file (a split one by any shard). Without the config's \"args\" the preset for it (examples/*.json, "
-     "picked by the file's header) gives them, with this PC's GPUs and the files beside the model; with them, it takes "
-     "the place of their --native. With lamina check also a URL: a Hugging Face repository's, a folder's or a "
-     "file's in it, or a GGUF file's (its files' headers alone are read; several models: a table)"},
+     "a GGUF model; any shard of a split model works. Without config args, its built-in preset selects the engine "
+     "settings, GPUs and related files. lamina check also accepts a Hugging Face or GGUF URL"},
     {"--model-name", "", "model_name", K::Str, "NAME", "the model's name in the API (with -m: the file's)"},
     {"--aliases", "--alias", "aliases", K::List, "A,B", "other names the model answers to"},
     {"--lora-models", "", "lora_models", K::Value, "JSON",
-     "model names that run with the engine's LoRA adapters, {\"NAME\": [{\"id\": 0, \"scale\": 1}], ...}: a request "
-     "naming one (and no \"lora\" of its own) takes those scales, the other adapters at 0"},
+     "API model names mapped to LoRA adapter ids and scales, for example "
+     "{\"NAME\": [{\"id\": 0, \"scale\": 1}]}"},
     {"--arch", "", "arch", K::Str, "ARCH",
-     "the architecture (qwen4: Qwen4-35B-A3B's) whose model card gives the sampling a request leaves out "
-     "(default: the file's)"},
+     "the architecture whose model card supplies default sampling (default: the file's)"},
     {"--chat-template-file", "", "chat_template_file", K::Path, "FILE", "a chat template in place of the model file's"},
 
     {"", "", "", K::Str, "", "Vision"},
     {"--mmproj", "", "vision.mmproj", K::Path, "FILE",
-     "pictures: the image projector (with -m by default the mmproj*.gguf made for the model beside it)"},
+     "the image projector (with -m: a matching mmproj*.gguf beside the model)"},
     {"--no-mmproj", "", "vision", K::Off, "", "no pictures"},
     {"--vision-gpu", "", "vision.gpu", K::Bool, "",
-     "the image encoder on a GPU, not the CPU (with -m: on, with --vision-lend; --no-vision-gpu: the CPU)"},
+     "run the image encoder on a GPU (with -m: on; --no-vision-gpu: use the CPU)"},
     {"--vision-cuda-device", "", "vision.cuda_device", K::Str, "UUID", "that GPU (nvidia-smi -L lists the UUIDs)"},
     {"--vision-lend", "", "vision.lend", K::Bool, "",
-     "the image encoder on a GPU holds no VRAM between pictures: for a new picture it borrows the engine's on its "
-     "card (Qwen3.8-Flash-Next: a card's expert cache, as a prompt does; Hy4-flash: the main GPU's; Qwen3.6-35B-A3B "
-     "and Qwen3.8-27B: the prompt path's staging buffers, or VRAM the engine leaves free); --no-vision-lend: it "
-     "keeps its VRAM"},
+     "release the encoder's VRAM between pictures and borrow it from the engine when needed (with -m: on)"},
     {"--vision-q8", "", "vision.q8", K::Str, "mmq|fp16",
-     "a Q8_0 projector on a GPU: its blocks multiplied as llama.cpp multiplies them (mmq, the default: the inputs "
-     "rounded to 8 bits), or its values multiplied as FP16 (fp16: nearer the unquantized projector's rows)"},
+     "multiply a Q8_0 projector with quantized inputs (mmq, default) or FP16 inputs"},
     {"--vision-threads", "", "vision.threads", K::Int, "N", "the encoder's CPU threads (with -m: the logical cores)"},
     {"--vision-max-tokens", "", "vision.max_tokens", K::Int, "N", "a picture's tokens at most"},
     {"--vision-min-tokens", "", "vision.min_tokens", K::Int, "N", "a picture's tokens at least"},
     {"--vision-ffmpeg", "", "vision.ffmpeg", K::Path, "FILE",
-     "videos: the ffmpeg program (5.1 or newer) that reads their frames (default: the PATH's)"},
+     "ffmpeg 5.1 or newer for reading video frames (default: from PATH)"},
     {"--vision-ffprobe", "", "vision.ffprobe", K::Path, "FILE",
-     "videos: the ffprobe program that reads their frame count, rate and size (default: the one beside "
-     "--vision-ffmpeg, else the PATH's)"},
+     "ffprobe for reading video metadata (default: beside --vision-ffmpeg, then from PATH)"},
     {"--vision-video-max", "", "vision.video_max", K::Str, "SIZE",
-     "videos: the largest file an http(s) URL may download (default 1G); held in RAM until it is whole, so at most "
-     "half the RAM without --vision-temp-dir"},
+     "largest video downloaded from an http(s) URL (default 1G; held in RAM without --vision-temp-dir)"},
     {"--vision-temp-dir", "", "vision.temp_dir", K::Path, "DIR",
-     "videos: an http(s) URL's file streamed into this folder as it downloads, instead of held in RAM until it is "
-     "whole (the default); the other temporary files of pictures and videos there too (a lamina-temp folder made "
-     "in it; default: the system's temporary folder)"},
+     "stream media downloads to this folder instead of RAM; also use it for temporary media files"},
     {"--vision-cache-dir", "", "vision.cache_dir", K::Path, "DIR",
-     "uploads and the pictures and videos downloaded from URLs kept in this folder by their hash, after a restart "
-     "too: a request naming them again reads them from it (default: none, uploads kept until the server ends)"},
+     "cache uploaded and downloaded media in this folder, including across restarts"},
     {"--vision-cache-dir-max-size", "", "vision.cache_dir_max_size", K::Str, "SIZE",
      "that folder's files at most (default 1G): the least recently used leave first"},
     {"--media-path", "", "media_path", K::Path, "DIR",
-     "the folder whose files alone requests may name as pictures and videos (a path or a file:// URL; a relative "
-     "path from it; /: any file); without it any file, or none where the server listens beyond this computer"},
+     "limit local media requests to this folder (/: any file); required for local files when serving a network"},
     {"--media-allow-private-urls", "", "media_allow_private_urls", K::Bool, "",
      "picture and video URLs may name this computer's or a private network's addresses (refused by default)"},
-    {"--vision-model", "", "vision.model", K::Path, "GGUF",
-     "taken and not read: the image encoder needs no model file "
-     "(earlier versions read its vocabulary)"},
+    {"--vision-model", "", "vision.model", K::Path, "GGUF", "accepted for compatibility; no effect"},
 
     {"", "", "", K::Str, "", "Running the engine"},
     {"--gpu", "", "gpu", K::Many, "CARD[,key=value...]",
-     "a GPU the engine uses, again for each: the first runs the model, the others hold experts as tiers in their order "
-     "(Qwen3.6 and Qwen3.8-27B: the layer split's GPUs; Inkling 2: context cells, layers or the RAM experts' copy). "
-     "CARD: a name only one card has, a UUID's start, a PCI bus id, a number or auto (every other GPU), then its "
-     "settings, which the engine's options below list; numbers alone (0,1): the cards the engine sees, as nvidia-smi "
-     "numbers them"},
+     "a GPU and optional settings; repeat in role order. CARD may be a unique name, UUID prefix, PCI bus id, "
+     "nvidia-smi index, or auto"},
     {"--p2p", "", "p2p", K::Value, "auto|off|RULES",
-     "copies between the GPUs: auto (the default) gives two cards peer access where a check in a process of its own "
-     "finds their copies right and faster with it (one card's context given the other's memory, the other's, or both); "
-     "off: through host memory; RULES name pairs, CARD+CARD=MODE comma-separated (a config's {\"CARD+CARD\": "
-     "\"MODE\"}), the first naming a pair deciding it, * any card; MODE auto, off, both, or a card of the pair: its "
-     "context alone, so it makes every copy between them (lamina check lists the pairs)"},
+     "GPU peer access: auto (default), off, or comma-separated CARD+CARD=MODE rules; lamina check shows the result"},
     {"--parallel", "", "parallel", K::Int, "N", "requests decoding together in the engine's batch slots"},
     {"--expert-profile-save", "", "expert_profile_save", K::Path, "FILE",
-     "Flash-Next and Hy4-flash: what the run learned about the experts, which the next start begins from (with -m: "
-     "beside the program)"},
+     "save learned expert usage for future starts (with -m: beside the program)"},
     {"--expert-profile-save-every", "", "expert_profile_save_every", K::Num, "MIN",
      "minutes between those saves (0: at exit only)"},
     {"--engine-silence-s", "", "engine_silence_s", K::Num, "S",
@@ -146,21 +123,15 @@ const std::vector<Param> kParams = {
      "where a request's non-default reasoning effort goes: end keeps the cached conversation when it changes"},
     {"--log", "--log-file", "log", K::Path, "FILE", "the engine's log (with -m: beside the program)"},
     {"--cwd", "", "cwd", K::Path, "DIR",
-     "the folder the engine runs in, where the config's relative paths start (a relative one from the config file's "
-     "folder; default: that folder)"},
+     "the engine's working folder and base for relative config paths (default: the config's folder)"},
     {"--env", "", "env", K::Pairs, "NAME=VALUE", "a variable of the engine's environment (again for more)"},
-    {"--lib-dirs", "", "lib_dirs", K::List, "D1,D2",
-     "taken and not read: the engine runs in this process, which "
-     "loads the CUDA libraries as it starts (earlier versions started the engine as a program of its own)"},
+    {"--lib-dirs", "", "lib_dirs", K::List, "D1,D2", "accepted for compatibility; no effect"},
 
     {"", "", "", K::Str, "", "The network and access"},
     {"--host", "", "host", K::Str, "HOST",
-     "the address: 127.0.0.1 this PC only (the default; localhost, 127.x.x.x and ::1 too), 0.0.0.0 other devices too "
-     "(an API key required: the start stops without one)"},
+     "address to listen on (default 127.0.0.1); non-loopback addresses require an API key"},
     {"--port", "", "port", K::Int, "N", "the port (default 8095, with -m the preset's; 0: one the system picks)"},
-    {"--api-key", "", "api_key", K::Str, "KEY",
-     "require this key on the API (Authorization: Bearer ... or x-api-key; also $LAMINA_API_KEY); several separated "
-     "by commas"},
+    {"--api-key", "", "api_key", K::Str, "KEY", "require one of these comma-separated API keys (also $LAMINA_API_KEY)"},
     {"--cors-origins", "", "cors_origins", K::List, "O1,O2", "web pages' origins allowed to call /v1/* (*: any)"},
     {"--trusted-origins", "", "trusted_origins", K::List, "O1,O2", "origins trusted as this server's own pages"},
     {"--allowed-hosts", "", "allowed_hosts", K::List, "H1,H2",
@@ -170,10 +141,8 @@ const std::vector<Param> kParams = {
      "the request monitor at /api-monitor (the last 100 requests in "
      "memory)"},
     {"--mcp-servers", "", "mcp_servers", K::Value, "JSON",
-     "MCP servers for the web app's chat, in Claude Desktop's form ({\"name\": {\"command\": ...}})"},
-    {"--mcp-config", "", "mcp_config", K::Path, "FILE",
-     "MCP servers from a file in Claude Desktop's form "
-     "({\"mcpServers\": {...}})"},
+     "MCP servers for web chat, as a Claude Desktop-style JSON object"},
+    {"--mcp-config", "", "mcp_config", K::Path, "FILE", "MCP servers from a Claude Desktop-style config file"},
     {"--mcp-timeout-s", "", "mcp.timeout_s", K::Num, "S", "an MCP tool call's time limit"},
     {"--mcp-start-timeout-s", "", "mcp.start_timeout_s", K::Num, "S", "an MCP server's time to start"},
     {"--mcp-max-result-chars", "", "mcp.max_result_chars", K::Int, "N", "a tool result's characters at most"},
@@ -186,7 +155,7 @@ const std::vector<Param> kParams = {
     {"--min-free-vram-mib", "", "min_free_vram_mib", K::Int, "N",
      "load an unloaded model only when this much VRAM is free, else 503"},
     {"--before-load", "", "before_load", K::Value, "CMD",
-     "a command run before the model loads again (a JSON list: the program and its arguments)"},
+     "run this command before loading the model (use a JSON list for a program and arguments)"},
     {"--before-load-timeout-s", "", "before_load_timeout_s", K::Num, "S", "that command's time limit"},
     {"--before-load-ignore-failure", "", "before_load_ignore_failure", K::Bool, "",
      "load the model even when that command fails"},
@@ -198,12 +167,12 @@ const std::vector<Param> kParams = {
     {"--shutdown-timeout", "", "shutdown_timeout", K::Num, "S",
      "on a stop, running requests may finish for up to S seconds (0..300)"},
     {"--ready-file", "", "ready_file", K::Str, "FILE",
-     "a JSON record of this instance, once it serves (an absolute path, a new file)"},
+     "write this new absolute-path JSON file when the server is ready"},
     {"--open-browser", "--open", "open_browser", K::Bool, "",
      "open the web app in the browser once the model is ready"},
     {"--prevent-sleep", "", "prevent_sleep", K::Bool, "", "Windows: the PC stays awake while a request runs or waits"},
 
-    {"", "", "", K::Str, "", "Requests (the defaults of those that leave a setting out)"},
+    {"", "", "", K::Str, "", "Request defaults"},
     {"--temperature", "--temp", "sampling.temperature", K::Num, "T", "the temperature (0: greedy)"},
     {"--top-p", "", "sampling.top_p", K::Num, "P", "top_p"},
     {"--top-k", "", "sampling.top_k", K::Int, "K", "top_k (0 or -1: off; 64 at most)"},
@@ -219,11 +188,11 @@ const std::vector<Param> kParams = {
     {"--reasoning-budget-tokens", "--reasoning-budget", "reasoning_budget_tokens", K::Int, "N",
      "a request's thinking at most (0 or -1: no cap)"},
     {"--answer-room", "", "answer_room", K::Bool, "",
-     "a thinking is closed when a quarter of max_tokens is left, for the answer (default on)"},
+     "finish reasoning with a quarter of max_tokens left for the answer (default on)"},
     {"--fit-max-tokens", "", "fit_max_tokens", K::Bool, "",
-     "max_tokens shortened to the context left (default on; off: a 400, as llama.cpp answers)"},
+     "shorten max_tokens to the remaining context (default on; off: return 400)"},
     {"--anthropic-thinking", "", "anthropic_thinking", K::Str, "model|on_request",
-     "an Anthropic request that asks for no thinking: thinks as the model does, or not"},
+     "when an Anthropic request omits thinking, follow the model or require the request to enable it"},
     {"--tool-call-recovery", "", "tool_call_recovery", K::Bool, "",
      "also read tool calls written in a few other forms"},
     {"--repeat-stop-tokens", "", "repeat_stop_tokens", K::Int, "N",
@@ -231,16 +200,16 @@ const std::vector<Param> kParams = {
     {"--reasoning-close-retry", "", "reasoning_close_retry", K::Bool, "",
      "a thinking that ended with no answer is closed and the reply goes on once"},
     {"--literal-markers", "", "literal_markers", K::Bool, "",
-     "an end-of-turn token drawn where the text quotes it becomes its text (default on)"},
+     "treat a quoted end-of-turn marker as text instead of ending the reply (default on)"},
     {"--short-opening-tokens", "", "short_opening_tokens", K::Int, "N",
      "a conversation's only message of up to N tokens is read as at the medium effort"},
     {"--reasoning-loop-recovery", "", "reasoning_loop_recovery", K::Value, "stop|recover|false",
-     "a reply whose reasoning repeats whole passages: ended, or restarted"},
+     "stop or restart a reply whose reasoning repeats whole passages"},
     {"--codex-compaction-cache", "", "codex_compaction_cache", K::Bool, "", "Codex's compaction requests from a cache"},
     {"--codex-thread-titles", "", "codex_thread_titles", K::Bool, "",
      "Codex's thread-title requests answered without the engine"},
     {"--env-to-user", "", "env_to_user", K::Bool, "",
-     "opencode's <env> block moved to the first user message, so the system turn stays the same"},
+     "move OpenCode's <env> block to the first user message to keep the system prompt cacheable"},
 
     {"", "", "", K::Str, "", "Image generation (the images section: docs/USING.md, Image generation)"},
     {"--images-exe", "", "images.exe", K::Path, "FILE", "sd-cli"},
@@ -254,9 +223,9 @@ const std::vector<Param> kParams = {
     {"--images-native", "", "images.native", K::Bool, "", "Lamina's DiT runner inside sd-cli (CUDA builds)"},
     {"--images-gpu", "", "images.gpu", K::Value, "N", "the GPU sd-cli runs on"},
     {"--images-gpu-policy", "", "images.gpu_policy", K::Str, "auto|keep|unload",
-     "the text model during an image job: kept loaded, stopped, or by the free VRAM"},
+     "keep or unload the text model during image jobs, or decide from free VRAM"},
     {"--images-reload", "", "images.reload", K::Str, "lazy|eager",
-     "a model stopped for a job loads again with the next request, or at the job's end"},
+     "reload an unloaded text model on the next request or when the image job ends"},
     {"--images-need-mib", "", "images.need_mib", K::Int, "N", "the VRAM a job takes (auto: by its size)"},
     {"--images-out-dir", "", "images.out_dir", K::Path, "DIR", "where the images go (default: a temporary folder)"},
     {"--images-keep-files", "", "images.keep_files", K::Int, "N", "the newest images kept there (default 64)"},
@@ -403,11 +372,10 @@ json* setting_at(json& cfg, std::string_view key) {
 }   // namespace
 
 const std::vector<Command> kCommands = {
-    {"serve", "the OpenAI, Anthropic and Responses APIs and the web app in front of a model"},
-    {"check", "what this PC has and, for a model (its file, a config or a URL), what it needs, how it would run and "
-              "whether it starts; nothing is loaded"},
-    {"bench", "a model measured the way it is used, through the server's own API, and a report to share"},
-    {"write-config", "the run config a command line runs, written to a file"},
+    {"serve", "serve a model through the web app and OpenAI, Anthropic and Responses APIs"},
+    {"check", "show available hardware and whether a local or remote model can run, without loading it"},
+    {"bench", "benchmark a model through Lamina's API and create a shareable report"},
+    {"write-config", "write the effective command-line configuration to a file"},
     {"version", "the program's version (also -v, --version)"},
     {"help", "these commands; help COMMAND: its options (also -h, --help)"},
 };
@@ -585,8 +553,8 @@ std::string other_help(std::string_view what, std::initializer_list<const char*>
     for (const char* form : forms) out += std::string("  ") + form + "\n";
     out += "\nOptions\n" + help_lines(options) + program::help_line("-h, --help", "this text", kWidth, kCol);
     return out + "\n" +
-           program::wrapped("-m, --config and the other options of lamina serve (lamina serve --help lists them, the "
-                            "engine's too) make the config, as a start would run it.",
+           program::wrapped("This command also accepts the model, server and engine options listed by "
+                            "lamina serve --help.",
                             0, kWidth, 0);
 }
 
@@ -620,53 +588,43 @@ std::string command_help(std::string_view command) {
     using program::wrapped;
     if (command == "check")
         return other_help(
-            "lamina check: what this PC has and, for a model, what it needs, how it would run and whether "
-            "it would start (exit code 1: it would not). Nothing is loaded. Without a model, this PC "
-            "alone; with -m URL, a model before it is downloaded: a Hugging Face repository's URL, a "
-            "folder's or a file's in it, or a GGUF file's (its files' headers alone are read; several "
-            "models: a table).",
+            "lamina check reports the available hardware and, for a model, its requirements, placement and whether "
+            "it can start. It reads metadata only and exits with 1 when the model cannot run. -m also accepts a "
+            "Hugging Face repository, folder or file URL, or any GGUF URL.",
             {"lamina check", "lamina check -m MODEL.gguf [options] [engine options]",
              "lamina check --config FILE [options] [engine options]", "lamina check -m URL [options]"},
-            {{"--verbose", "with a URL that holds several files: what each one is and why it cannot "
-                           "start or is not read, under its row"}});
+            {{"--verbose", "explain each file when a URL contains several"}});
     if (command == "bench")
         return other_help(
-            "lamina bench: a model measured the way it is used: loaded, a fixed suite sent through the server's own "
-            "API on a port of its own (short questions, 4K and 16K prompts, a coding agent's session; 3-10 minutes), a "
-            "report to share written into bench-results beside the program. With --url, a Lamina server that runs, "
-            "nothing loaded here; with --compare OLD NEW, two reports side by side, nothing run.",
+            "lamina bench runs a practical API suite: short questions, 4K and 16K prompts, and a coding-agent "
+            "session. It usually takes 3-10 minutes and writes a shareable report. --url benchmarks an existing "
+            "server; --compare compares reports without running a model.",
             {"lamina bench -m MODEL.gguf [options] [engine options]",
              "lamina bench --config FILE [options] [engine options]", "lamina bench --url URL [options]",
              "lamina bench --compare OLD NEW"},
             {{"--url URL", "the suite against a Lamina server that runs (http://127.0.0.1:8081)"},
              {"--runs N", "runs per test (default 3)"},
-             {"--clients N", "also N requests at once (the server's --parallel slots run them together)"},
-             {"--long", "also a prompt of ~32K tokens"},
-             {"--think", "thinking on (the suite turns it off, so the answers are short and comparable)"},
+             {"--clients N", "also test N simultaneous requests"},
+             {"--long", "also test a prompt of about 32K tokens"},
+             {"--think", "enable thinking (off by default for short, comparable answers)"},
              {"--out DIR", "where the report's folder goes (default: bench-results beside the program)"},
-             {"--compare OLD [NEW]", "an earlier report (its folder or results.json) beside this run's; with NEW, "
-                                     "two reports side by side, nothing run"}});
+             {"--compare OLD [NEW]", "compare this run with OLD, or compare OLD with NEW without running tests"}});
     if (command == "write-config")
         return other_help(
-            "lamina write-config: the run config a command line runs (the preset's, the config file's and the command "
-            "line's settings in one) written to FILE, with its cards and the engine's options past their defaults; an "
-            "earlier FILE is kept as FILE.bak, and its keys outside the preset stay. lamina serve --config FILE runs "
-            "it.",
+            "lamina write-config writes the effective preset, config-file and command-line settings to FILE. It "
+            "keeps an existing file as FILE.bak and preserves custom keys. Run the result with lamina serve --config "
+            "FILE.",
             {"lamina write-config FILE -m MODEL.gguf [options] [engine options]",
              "lamina write-config FILE --config OLD.json [options] [engine options]"},
             {});
-    std::string out =
-        "lamina serve: the OpenAI, Anthropic and Responses APIs and the web app in front of the Lamina engine.\n"
-        "\n"
-        "  lamina serve -m MODEL.gguf [options] [engine options]\n"
-        "  lamina serve --config FILE [options] [engine options]\n"
-        "\n";
-    out += wrapped("Each of the server's options is a key of the run config too, named in [brackets] (a dot: a key of "
-                   "that section), and the other way round; the engine's options, after the server's, are the config's "
-                   "\"args\" (\"max-context\": 65536, a switch true or false). A value of the command line takes the "
-                   "place of the config file's, and the file's that of the preset -m builds from (lamina check shows "
-                   "the engine options a start gives the model). A switch takes --no-<name> for off. "
-                   "docs/PARAMETERS.md describes every option.",
+    std::string out = "lamina serve runs a model behind the web app and OpenAI, Anthropic and Responses APIs.\n"
+                      "\n"
+                      "  lamina serve -m MODEL.gguf [options] [engine options]\n"
+                      "  lamina serve --config FILE [options] [engine options]\n"
+                      "\n";
+    out += wrapped("Names in [brackets] are config keys; engine options belong in the config's \"args\" object. "
+                   "Command-line values override the config, which overrides the model preset. Use --no-<name> to "
+                   "disable a switch. See docs/PARAMETERS.md for defaults, examples and trade-offs.",
                    0, kWidth, 0);
     out += "\nThe config\n" +
            help_lines({{"--config FILE", "the run config to start from (lamina write-config writes one)"},
@@ -685,9 +643,9 @@ std::string command_help(std::string_view command) {
         if (!p.arg.empty()) l += " " + std::string(p.arg);
         out += help_line(l, "[" + std::string(p.key) + "] " + std::string(p.help), kWidth, kCol);
     }
-    out += "\n\nENGINE OPTIONS: the config's \"args\"\n" +
-           wrapped("Their defaults are the engine's own; -m's preset sets some of them (lamina check -m MODEL.gguf "
-                   "shows those a start gives the model).",
+    out += "\n\nEngine options (config key: args)\n" +
+           wrapped("The model preset may change these defaults. lamina check -m MODEL.gguf shows the effective "
+                   "settings.",
                    0, kWidth, 0);
     out += program::options_help(program::kListServed, true, kWidth, kCol);
     return out;

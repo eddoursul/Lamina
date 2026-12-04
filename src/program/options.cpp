@@ -15,72 +15,49 @@ const std::vector<OptionHelp>& engine_options() {
     static const std::vector<OptionHelp> table = {
         {"", "", 0, "The model's files"},
         {"--native", "MODEL.gguf", C,
-         "the model's GGUF, its first shard (the others are found by name; --model on the other paths too). Its "
-         "architecture picks the engine's path: Qwen3.8-Flash-Next, Qwen3.6-35B-A3B and Qwen3.8-27B, Hy4-flash or "
-         "Inkling 2 Mini (lamina: -m)"},
+         "the model's GGUF (lamina: -m; --model on the other paths); its architecture selects the engine, and the "
+         "other shards are found by name"},
         {"--ple-gguf", "PATH", S,
          "Flash-Next: the per-layer embedding table from another GGUF, such as one of unsloth's engram tables "
          "(default: the model's shard that holds it)"},
         {"--ple-io", "direct|ram|mmap", S,
-         "Flash-Next: the table's reads. direct (the default): from the drive past the OS file cache, the table never "
-         "in RAM; ram: read into RAM after the start (28.8 GB in IQ4_NL), a new prompt a little sooner and generation "
-         "slower; mmap: through a mapping, for comparisons"},
+         "Flash-Next: read the embedding table directly from disk (default), copy it to RAM, or memory-map it. RAM "
+         "uses the table's full size and may slow generation"},
         {"--no-file-cache", "", S,
-         "the experts (Hy4-flash and Inkling 2: the model file) read past the OS file cache, which then keeps no "
-         "second copy of them in RAM; each start reads them from the drive. --file-cache: through it, the default"},
+         "read expert or model data without keeping a second copy in the OS file cache; starts then reread the disk. "
+         "--file-cache restores the default"},
         {"--load-threads", "N", S, "Inkling 2: the threads that read the model file (default 8)"},
 
         {"", "", 0, "GPUs"},
         {"--gpu", "CARD[,key=value...]", C,
-         "a GPU the engine uses, the option again for each: the first runs the model, the others hold experts as "
-         "tiers, in their order (up to three). CARD: a name only one card has (\"RTX 5070 Ti\"), a UUID or its start "
-         "(GPU-f26e9ba6), a PCI bus id (10:00.0) or a number as nvidia-smi numbers the GPUs; auto after the first: "
-         "every other GPU, the fastest link first. Its settings below. Qwen3.6 and Qwen3.8-27B: the cards are the "
-         "layer split's GPUs in order, their settings unused; Inkling 2: a later card holds context cells, runs "
-         "layers (layers=) or holds the RAM experts' copy (cache=). Example: --gpu GPU-75af3083 --gpu \"RTX 5070 Ti\" "
-         "--gpu GPU-f26e9ba6,clocks=1395-2100/9751"},
+         "a GPU and optional settings; repeat in role order. CARD may be a unique name, UUID prefix, PCI bus id, "
+         "nvidia-smi index, or auto. Later cards hold expert tiers, split layers, or Inkling context cells"},
         {"", "", 0,
-         "A --gpu card's settings: --gpu CARD,key=value,..., a config's card {\"id\": CARD, \"key\": \"value\"}; sizes "
-         "binary (8G, 700M), times with their unit (55us, 1.5ms, 1s)"},
+         "Card settings: --gpu CARD,key=value,... or {\"id\": CARD, \"key\": \"value\"} in a config. Sizes are binary "
+         "(8G, 700M); times include a unit (55us, 1.5ms, 1s)"},
         {"cache=auto|SIZE|N", "", C | S,
-         "its VRAM for experts: auto (the default) all but its reserve, or a size (22G); the first card's also N "
-         "expert slots. Inkling 2: the first card's experts at most; a later card's, a copy of the experts in RAM"},
-        {"reserve=SIZE", "", C | S,
-         "the VRAM it leaves free: the first card 1.5G where the desktop draws on it, else 700M (Qwen3.6 and "
-         "Qwen3.8-27B: every card 1.6G / 768M); a tier 2G "
-         "where the desktop draws on it, else 512M"},
+         "VRAM for experts: all but reserve (auto, default), a size such as 22G, or on the first card a slot count"},
+        {"reserve=SIZE", "", C | S, "VRAM left free for the desktop, drivers and temporary engine buffers"},
         {"vram-only=SIZE|auto", "", C | S,
-         "Flash-Next: the profile's experts it keeps only in its VRAM, out of the RAM, for experts that outgrow the "
-         "RAM (auto: as many as keep them within it); the first card and the first two tiers, not with sleep"},
+         "Flash-Next: keep this much of the expert set only in VRAM when RAM cannot hold another copy"},
         {"prefetch=SIZE", "", C | S,
-         "Flash-Next, a tier: each layer's likeliest experts no GPU holds, copied to it ahead while the RAM is idle "
-         "(default 12M over a link of 20 GB/s or more, else none)"},
+         "Flash-Next tier: VRAM used to prefetch likely experts while the RAM link is idle"},
         {"clocks=MIN-MAX/MEM", "", C | S,
-         "Flash-Next, a tier; Inkling 2, any card: its graphics and memory clocks in MHz, locked through NVML while "
-         "the engine works (1395-2100/9751 for an RTX 3090; a memory clock of 0: the driver's); needs administrator "
-         "rights (root on Linux)"},
+         "graphics and memory clocks in MHz while the engine works; 0 keeps the driver's setting. Requires "
+         "administrator rights (root on Linux)"},
         {"sleep=TIME", "", C | S,
-         "Flash-Next, a tier after the first: it sleeps (its experts to the CPU, its lock released) while the CPU "
-         "pool would need less than TIME a layer without it: the card's awake power saved for some speed"},
+         "Flash-Next tier: sleep when the CPU can replace it within TIME, saving idle power at some cost to speed"},
         {"layers=A-B", "", C | S,
          "Inkling 2, a later card: it runs those layers (6-17) with their weights and their part of the context"},
         {"--p2p", "auto|off|RULES", C,
-         "copies between the GPUs: auto (the default) gives two cards peer access where a check in a process of its "
-         "own finds their copies right and faster with it (one card's context given the other's memory, the other's, "
-         "or both: the driver makes a peer copy with the card that has it, the sender where both do), kept for the "
-         "boot; off: through host memory; RULES name pairs, CARD+CARD=MODE comma-separated, the first that names a "
-         "pair deciding it, * any card; MODE auto, off, both, or a card of the pair (its context alone: it makes every "
-         "copy between them). The paths that take it: the Qwen3.6 and Qwen3.8-27B layer split's hand-offs, Flash-Next's and "
-         "Hy4-flash's GPU tiers' rows (stored into the main GPU's memory), --prompt-split's copies and the split "
-         "head's input, Inkling 2's layer split's crossings and cell cards"},
+         "GPU peer access: auto (default) tests each pair, off routes copies through host memory, and comma-separated "
+         "CARD+CARD=MODE rules override individual pairs. lamina check shows the selected modes"},
 
         {"", "", 0, "The tiers and the CPU"},
         {"--clocks-hold", "TIME", S,
-         "Flash-Next and Inkling 2, --serve: the cards' clock locks (clocks=) stay this long after a request "
-         "(default 5s, Inkling 2 1s); a locked card draws its awake power meanwhile"},
+         "Flash-Next and Inkling 2: keep card clock locks this long after a request (defaults: 5s and 1s)"},
         {"--clocks-lead", "TIME", S,
-         "Flash-Next, --serve: the locks are asked for this long before a batched prompt part ends, by its progress "
-         "(default off: from its last chunk on); a lock is at speed ~0.6 s after it is asked for"},
+         "Flash-Next: request clock locks this long before prompt processing ends (default: at the last chunk)"},
         {"--tier-min", "SIZE", S,
          "Flash-Next: a layer's missed experts from which the tiers take their shares (default 4M; below it the CPU "
          "is quicker than their ~100 us round trip)"},
@@ -88,35 +65,26 @@ const std::vector<OptionHelp>& engine_options() {
          "Flash-Next: the tiers keep the experts the start placed, while the main GPU's go on adapting "
          "(--tier-adapt: every card adapts, the default)"},
         {"--head-split", "F", S,
-         "Flash-Next with a tier: the first tier's share of the output head's rows (default auto: by the two cards' "
-         "memory bandwidth, 0.45 for an RTX 5070 Ti beside an RTX 3090; 0: the whole head on the main GPU)"},
+         "Flash-Next: share of the output head run on the first tier (default auto; 0: all on the main GPU)"},
         {"--pcie-frac", "F", S,
-         "Flash-Next: the share of a layer's experts no GPU holds that the main GPU reads from RAM over its link "
-         "instead of the CPU computing them (default auto: 0.55 on a link of 20 GB/s or more, else 0: over an x4 link "
-         "the CPU is sooner)"},
+         "Flash-Next: share of uncached experts read by the main GPU over PCIe instead of computed on the CPU "
+         "(default auto)"},
         {"--pcie-mode", "kernel|dma|direct", S,
          "Flash-Next: how that share reaches the main GPU: a copy kernel in the window's graph (the default), the "
          "copy engine, or the expert kernels reading the RAM"},
         {"--pool-workers", "N", S,
-         "the CPU expert pool's workers (default 0: a worker a physical core, on Flash-Next but the one that drives "
-         "the GPUs); --cpu-threads on the other paths too"},
+         "CPU expert workers (default 0: one per physical core, minus Flash-Next's GPU-driving core; --cpu-threads "
+         "on the other paths)"},
 
         {"", "", 0, "The context"},
         {"--max-context", "N|auto", C | S,
-         "the context in tokens. Flash-Next: under --serve the model's trained context (262,144; Qwen4-35B-A3B: "
-         "1,048,576 with --kv-grow, else 262,144), or with --kv-grow the longest the main GPU holds where that one "
-         "does not fit (set: refused there), else 4096; Qwen3.6 and "
-         "Qwen3.8-27B: 32,768 (--ctx), auto the trained context or the longest the GPUs hold (a model with experts no "
-         "split holds: 32,768 on the CPU's mode); Hy4-flash: 8,192; Inkling 2: what the free VRAM holds, up to "
-         "1,048,576 (set, a sequence ends where the VRAM does)"},
+         "context length in tokens; auto chooses the model's trained limit or the longest that fits, depending on "
+         "the engine. An explicit value that cannot fit is refused (--ctx on Qwen3.6 and Qwen3.8-27B)"},
         {"--kv", "FORMAT", C | S,
-         "the K/V's format. Flash-Next: fp16 (the default), int8 (half fp16's VRAM), k8v4 (8-bit keys, 4-bit values: "
-         "23% less than int8) or q4_0 (45% less); the others: fp16 (the default) or q8_0 (about half). A smaller "
-         "format leaves VRAM to experts and context, at a cost in precision"},
+         "K/V cache format. Smaller formats use less VRAM and trade some precision: Flash-Next supports fp16, int8, "
+         "k8v4 and q4_0; other engines support fp16 and q8_0"},
         {"--kv-grow", "", C | S,
-         "Flash-Next, Hy4-flash and Inkling 2, --serve: the K/V takes VRAM only for the cells the requests reach, "
-         "the experts holding the rest until a conversation needs it (the default); --no-kv-grow: the whole "
-         "context's at the start"},
+         "allocate K/V cache as the context grows (default); --no-kv-grow allocates the full context at startup"},
         {"--rope-scaling", "none|linear|yarn", S,
          "Flash-Next: rotary positions for a context past the trained 262,144 tokens, as llama.cpp computes them "
          "(default none); fixed for the run, so the output changes at every length"},
@@ -131,29 +99,22 @@ const std::vector<OptionHelp>& engine_options() {
 
         {"", "", 0, "Prompts"},
         {"--prefill", "N|auto", C | S,
-         "a prompt's chunk in tokens: larger chunks read long prompts faster and take more VRAM. Flash-Next: auto "
-         "(the default) 16,384, halved until its buffers fit the caches' lendable slots; Qwen3.6 and Qwen3.8-27B: "
-         "auto, 2,048 with a layer split or experts in RAM, else the largest of 4,096 to 1,024 that fits beside the "
-         "experts (--chunk); "
-         "Hy4-flash: 4,096; Inkling 2: 1,024 (both 0: every prompt through the decode's forwards)"},
+         "prompt chunk size in tokens; larger chunks read long prompts faster but need more VRAM. auto chooses a "
+         "size that fits; 0 uses the generation path (--chunk on Qwen3.6 and Qwen3.8-27B)"},
         {"--feed-max", "N", S,
-         "Flash-Next, --serve: a new prompt part of up to N tokens runs through verify windows instead of the batched "
-         "prompt path, whose call has a fixed cost (default auto: 46 with GPU tiers, on one GPU by its link's rate: "
-         "~26 at PCIe 5.0 x16, ~520 at 4.0 x4)"},
+         "Flash-Next: process prompt additions up to N tokens through verify windows, avoiding the batched path's "
+         "fixed cost (default auto)"},
         {"--prompt-shift", "F", S,
          "Flash-Next with a tier: in prompt chunks of 8K tokens or more the first tier also computes the likeliest "
          "share F (0-1) of each layer's experts the main GPU holds (default 0)"},
         {"--prompt-split", "L[,M]", S,
-         "Flash-Next with a tier: a prompt of more than one chunk runs in two stages, the first tier running each "
-         "chunk's layers L and up while the main GPU runs the next chunk (default 0: off). L,M with two or more "
-         "tiers: three stages, the tier after the first running the layers L to M-1. It pays where the tier reads a "
-         "chunk about as fast as both GPUs together; it takes pinned RAM and lends the tier's cache while it runs"},
+         "Flash-Next: pipeline long prompts across tiers from layer L, or across three stages with L,M (default 0: "
+         "off). Uses pinned RAM and temporarily borrows tier cache VRAM"},
         {"--prompt-split-from", "N", S,
          "Flash-Next with --prompt-split: a prompt part of N tokens or more that fits one chunk is read as two halves "
          "through the stages (default 0: in one chunk)"},
         {"--prompt-tiers", "N", S,
-         "Flash-Next with two or more tiers: the first N tiers compute their experts in prompts (default 1: the later "
-         "tiers' experts stream to the first; 2: the second computes those it holds, at its card's VRAM and power)"},
+         "Flash-Next: number of tiers that compute their own experts during prompts (default 1)"},
         {"--no-prefill-borrow", "", S,
          "Flash-Next: the prompt path's buffers keep VRAM of their own instead of borrowing the expert caches' last "
          "slots while a prompt runs: fewer experts in VRAM, nothing to refill after a prompt"},
@@ -163,34 +124,21 @@ const std::vector<OptionHelp>& engine_options() {
 
         {"", "", 0, "Drafts"},
         {"--drafter", "FILE", C | S,
-         "the model's drafter, a file of its own (--mtp, --dspark and --dfly, its earlier names, the same option on "
-         "every path; another model's drafter is refused, named). Flash-Next: its draft layer, "
-         "Lamina-Qwen3.8-Flash-Next-MTP.gguf (the download-draft-layer script fetches it; lamina finds it "
-         "beside the model or the program), or a folder of its earlier layout, or a file holding a model's MTP block "
-         "alone (llama.cpp's mtp-*.gguf); a model file with an MTP block of its own (Qwen4-35B-A3B) drafts with that "
-         "block where none is named; without one, a token a verify window, or prompt lookup's drafts. Inkling 2: its block drafter, a dspark-*.gguf or the checkpoint's "
-         "mtp.safetensors (lamina takes the smallest dspark-*.gguf beside the model, else in its dspark/ "
-         "folder, else mtp.safetensors beside it): ~1.2 GiB of VRAM with its cells and buffers. Hy4-flash: Tencent's "
-         "DFly2 drafter (the tencent/Hy4-flash checkpoint's last shard, its config.json beside it; lamina takes "
-         "one beside the model, else in a folder inside the model's, where --drafts-per-step asks for drafts) in place "
-         "of the file's MTP block: ~0.8 GiB of the main GPU, the block's 3.6 GiB of RAM saved. Qwen3.6 and Qwen3.8-27B: "
-         "none (they draft with the file's own MTP block; a file named is ignored)"},
+         "a compatible external drafter. Lamina also discovers supported MTP, DSpark and DFly2 files beside the "
+         "model; models with a built-in MTP block use it by default. Earlier names: --mtp, --dspark, --dfly"},
         {"--spec", "T", C | S,
          "Flash-Next: verify windows of up to T tokens, the last one and T-1 drafts (2-8, default 4): every further "
          "token routes its own experts"},
         {"--spec-min-p", "P", S,
-         "drafts while their joint probability under the drafter stays at P or more (default 0.5; Qwen3.6, "
-         "Qwen3.8-27B and Hy4-flash: 0, every draft); Flash-Next and Inkling 2 weigh a sampled request's drafts by "
-         "their chance to pass at their positions' draws"},
+         "stop drafting when the drafts' joint probability falls below P (default 0.5; engines with built-in MTP: 0)"},
         {"--spec-lookup", "N", S,
          "where the text's last N tokens or more occurred before, up to 7 of the tokens that followed there are the "
          "window's drafts (prompt lookup; default 16; 0: off)"},
         {"--mtp-window", "N", S,
          "Flash-Next: the context cells the draft layer attends to (default 32768; 0: every cell)"},
         {"--drafts-per-step", "N", S,
-         "Qwen3.6, Qwen3.8-27B and Hy4-flash: at most N drafts (0-7) of the model file's own MTP block a step "
-         "(default 0: none; Hy4-flash with --drafter: 0-5); Inkling 2: its drafter's drafts a window at most (default "
-         "7; 0: no drafter). An earlier config's --mtp N (a number) is taken as it"},
+         "maximum drafts per step: 0-7 for built-in MTP and Inkling 2, or 0-5 for Hy4-flash with DFly2. Default 0 "
+         "except Inkling 2 (7)"},
         {"--draft-vocab", "N", S,
          "Qwen3.6 and Qwen3.8-27B: the draft head scores the first N token ids only (default: all): quicker drafts "
          "that miss the other tokens"},
@@ -209,17 +157,14 @@ const std::vector<OptionHelp>& engine_options() {
          "the checkpoints' interval inside a long prompt, in whole chunks (default 16384; Hy4-flash: 8192, at each "
          "multiple inside a chunk)"},
         {"--conversation-cache-mib", "MIB", S,
-         "RAM for the conversations another request replaced, their K/V and checkpoints, so that switching back "
-         "continues where it was; the least recently used leaves first (default 16384; Hy4-flash: --park-mib too; 0: "
-         "none in RAM)"},
+         "RAM for parked conversations, including K/V and checkpoints (default 16384; 0: none). Least recently used "
+         "conversations leave first (--park-mib on Hy4-flash)"},
         {"--conversation-cache-slots", "N", S, "such conversations at most (default 0: as many as fit)"},
         {"--conversation-cache-min-tokens", "N", S, "a shorter conversation is not kept (default 1024)"},
         {"--ram-reserve-mib", "MIB", S,
-         "the conversations take no RAM below MIB available to the system, and leave between requests when it runs "
-         "below (default 6144; 0: only their budget limits them)"},
+         "keep at least this much system RAM free by evicting parked conversations (default 6144; 0: no reserve)"},
         {"--conversation-spill-dir", "DIR", S,
-         "the conversations the RAM does not hold, and those it evicts, go to files in a folder of the engine's own "
-         "under DIR, read back when a request continues them (default: none)"},
+         "store parked conversations that do not fit in RAM under this folder (default: disabled)"},
         {"--conversation-spill-mib", "MIB", S,
          "those files' size at most (default: 32 GiB or a quarter of the disk's free space, the less; never its last "
          "4 GiB free; 0: none)"},
@@ -229,9 +174,7 @@ const std::vector<OptionHelp>& engine_options() {
 
         {"", "", 0, "The experts"},
         {"--expert-profile", "P", C | S,
-         "Flash-Next, Hy4-flash and Inkling 2: the ranking of the experts the GPUs are filled from: builtin, "
-         "Flash-Next's and Inkling 2's in the programs (their default under --serve), or a file "
-         "--expert-profile-save wrote"},
+         "Flash-Next, Hy4-flash and Inkling 2: builtin expert ranking or a profile file used to fill the GPUs"},
         {"--adapt-every", "N", S,
          "Flash-Next: every N verify rounds the GPUs swap in the conversation's most routed experts they lack "
          "(default 1); 0 (Hy4-flash too): the start's placement stays, and every run writes the same output"},
@@ -242,17 +185,15 @@ const std::vector<OptionHelp>& engine_options() {
          "Flash-Next: each update settled before the next, so that runs repeat bitwise while the GPUs adapt "
          "(a little slower)"},
         {"--arena-place", "", S,
-         "Flash-Next and Hy4-flash: at the start, the RAM is timed and the experts the CPU reads are kept out of its "
-         "slow regions (as unpaired DIMMs make; ~2-5 s more at the start, nothing gained on RAM without them; "
-         "--no-arena-place: off, the default)"},
+         "Flash-Next and Hy4-flash: measure RAM regions and move CPU experts out of slower ones; adds 2-5 seconds "
+         "to startup and is off by default (--no-arena-place)"},
         {"--arena-pin", "G", S,
          "Hy4-flash: GiB of the experts' RAM pinned (default auto: under Windows half the RAM less 7 GiB, the most "
          "its driver pins; elsewhere all): a pinned expert streams to a GPU over twice as fast, and the start takes "
          "longer"},
         {"--ssd-keepalive", "", S,
-         "Hy4-flash: while its Engram table is read, the drive gets a page read whenever none went out for 100 ms, "
-         "until 30 s after the last, for a drive that stalls the first read after a short idle (some NVMe drives "
-         "under Windows: 50-150 ms); --no-ssd-keepalive: off, the default"},
+         "Hy4-flash: keep the Engram drive active to avoid first-read stalls on affected SSDs (off by default; "
+         "--no-ssd-keepalive)"},
         {"--hc-q8", "", S,
          "Flash-Next: the hyper-connection projections in 8 bits only (the default: 644 MiB of VRAM, read ~30% "
          "faster); --no-hc-q8: BF16 copies, 1.27 GiB"},
@@ -260,9 +201,7 @@ const std::vector<OptionHelp>& engine_options() {
          "Flash-Next: the GPUs' expert arithmetic: fast (the default, llama.cpp's CUDA kernels') or exact (K-quant "
          "files: the CPU's, so the output does not depend on where an expert is computed; slower, for tests)"},
         {"--expert-vram", "G", S,
-         "GiB of VRAM for the experts. Qwen3.6 on one GPU (default: what the card has free; less than they take: "
-         "the CPU computes the rest); Hy4-flash: the main GPU's expert slots (default: its free VRAM less 700 MiB, "
-         "1.5 GiB where the desktop draws on it); Inkling 2: the first card's cache="},
+         "GiB of VRAM for routed experts; experts that do not fit run from RAM or on the CPU, depending on the engine"},
         {"--hybrid-rows", "N", S,
          "Qwen3.6 with experts in RAM: a prompt chunk of more rows streams its experts to the GPU, a smaller batch "
          "runs them from the VRAM slots and the CPU (default 128, at least 8)"},
@@ -274,34 +213,27 @@ const std::vector<OptionHelp>& engine_options() {
         {"--control-vector-scaled", "F:S[,F:S]", S, "the same at scale S"},
         {"--control-vector-layer-range", "A B", S, "the layers it applies after, inclusive (default 1 to the last)"},
         {"--cvec-mode", "add|project", S,
-         "add: h + S d (llama.cpp's, the default); project: h - |S d| (h . v) v with v = d / |d|, a unit direction "
-         "at S 1 removed"},
+         "add the scaled direction (default, llama.cpp-compatible), or project that direction out"},
         {"--cvec-dir", "per-layer|single:L", S,
          "project: each layer's own direction (the default), or layer L's in every layer"},
 
         {"", "", 0, "LoRA adapters (Qwen3.6-35B-A3B and Qwen3.8-27B)"},
-        {"--lora", "F[,F]", S,
-         "adapters in llama.cpp's GGUF format, each at scale 1 (each product with a pair adds s B A x, s the scale "
-         "times alpha over the rank)"},
+        {"--lora", "F[,F]", S, "GGUF LoRA adapters, each loaded at scale 1"},
         {"--lora-scaled", "F:S[,F:S]", S, "the same at scale S (the scale after the last colon)"},
         {"--lora-init-without-apply", "", S,
          "the adapters loaded at scale 0: a request's \"lora\" or POST /lora-adapters sets their scales"},
 
         {"", "", 0, "Layer splits and batch slots"},
         {"--layer-split", "LIST", S,
-         "Qwen3.6 and Qwen3.8-27B: each GPU's layer count, N,N,.. in the cards' order (default: the fewest GPUs that "
-         "hold the model, filled in order); Inkling 2: DEV:A-B, the layers A to B on the card of CUDA number DEV (a "
-         "card's layers= gives it), or 0: no split of its own (where the first card lacks room, experts stay in RAM)"},
-        {"--batch-mtp", "", S,
-         "Qwen3.6 and Qwen3.8-27B with batch slots (lamina's --parallel) and --drafts-per-step: each "
-         "session's step verifies its drafts too"},
+         "Qwen3.6 and Qwen3.8-27B: layer counts per GPU, such as 26,38. Inkling 2: DEV:A-B, or 0 to keep layers on "
+         "the first GPU and overflow experts to RAM"},
+        {"--batch-mtp", "", S, "Qwen3.6 and Qwen3.8-27B: use MTP drafts for every parallel session"},
 
         {"", "", 0, "Hy4-flash"},
         {"--prefill-min", "N", S,
          "a prompt part shorter than N tokens goes through the decode's forwards (default 24)"},
         {"--prefill-pass", "N", S,
-         "a long prompt part's chunks of up to N rows, each in two halves, the main GPU's dense steps "
-         "beside the tiers' experts, its buffers lent by the main GPU's expert slots (default 16384; 0: none)"},
+         "process long-prompt chunks of up to N rows with the main GPU and tiers in parallel (default 16384; 0: off)"},
         {"--prefill-lend", "N", S,
          "an answer that has run N tokens lends the prompt path's buffers on the main GPU to its expert "
          "slots until the next prompt part (default 0: off)"},
@@ -309,16 +241,13 @@ const std::vector<OptionHelp>& engine_options() {
          "a request after a pause of a second or more runs a low-priority kernel on each GPU for N ms, so "
          "that their clocks are up (default 500; 0: off)"},
         {"--tier-doorbell", "", S,
-         "each tier's shares of a forward queued at its start, behind doorbells the host rings (off by "
-         "default: no faster, and the waiting tiers draw more power)"},
+         "queue tier work behind host-signaled doorbells (off by default; intended for measurements)"},
 
         {"", "", 0, "Inkling 2 Mini"},
         {"--layer-split-back", "N", S,
-         "with layers= on a later card: the loop's last N of its 36 applications run on the first card, "
-         "those layers' weights a second time there (default 0): a share of the work moved to the first card"},
+         "move the last N loop applications from a split-layer GPU back to the first GPU (default 0)"},
         {"--cell-spread", "N", S,
-         "with cells on later cards: the cards share the cells evenly from N tokens on, each scoring its "
-         "share at once, for their power (default 0: from when the first card is full)"},
+         "spread context cells evenly across their GPUs from N tokens onward (default 0: when the first GPU fills)"},
         {"--prefill-max", "N", S,
          "the rows a long prompt's chunk grows to while the free VRAM holds its larger buffers (default "
          "4096: 2.3 GiB more; at most --prefill: fixed chunks)"},
@@ -474,8 +403,9 @@ std::string help_line(std::string_view left, std::string_view help, size_t width
 }
 
 std::string options_help(unsigned lists, bool deprecated, size_t width, size_t col) {
-    std::string out = wrapped("An option that names models is theirs alone: Flash-Next (Qwen3.8-Flash-Next), Qwen3.6 "
-                              "(Qwen3.6-35B-A3B), Qwen3.8-27B, Hy4-flash, Inkling 2 (Inkling 2 Mini).",
+    std::string out = wrapped("A model named in a description is the only one that accepts that option. Flash-Next "
+                              "means Qwen3.8-Flash-Next; Qwen3.6 means Qwen3.6-35B-A3B; Inkling 2 means Inkling 2 "
+                              "Mini.",
                               0, width, 0);
     const char* title = nullptr;
     for (const OptionHelp& o : engine_options()) {
@@ -491,10 +421,8 @@ std::string options_help(unsigned lists, bool deprecated, size_t width, size_t c
         out += help_line(std::string(o.flag) + (*o.value ? " " : "") + o.value, o.help, width, col);
     }
     if (!deprecated) return out;
-    out += "\n" + wrapped("Deprecated spellings, still taken: a card's own setting wins over them, a per-tier list's "
-                          "values go to the tiers in order (its last to those past it), and of --gpu, --main-gpu and "
-                          "--second-gpu the later takes the earlier's place (--second-gpu -1 after the cards: no "
-                          "tiers); lamina names the ones a start uses",
+    out += "\n" + wrapped("Deprecated spellings are still accepted and reported with their replacements. New "
+                          "configs should use --gpu card settings instead.",
                           0, width, 0);
     for (const DeprecatedOption& d : deprecated_options())
         out += help_line(std::string(d.flag) + (*d.value ? " " : "") + d.value, d.instead, width, col);
