@@ -374,7 +374,7 @@ VideoInfo probe_video(const FfmpegTools& t, const std::string& path) {
     };
     const json j = probe({"-show_entries",
                           "stream=width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,nb_frames,duration,"
-                          "start_time,pix_fmt:stream_side_data=rotation:format=duration,format_name"});
+                          "start_time,pix_fmt:stream_side_data=rotation:format=duration,format_name,start_time"});
     const json& streams = jget(j, "streams");
     if (!streams.is_array() || streams.empty() || !streams[0].is_object())
         throw std::invalid_argument("the file has no video stream ffprobe reads");
@@ -385,7 +385,11 @@ VideoInfo probe_video(const FfmpegTools& t, const std::string& path) {
     v.stored_h = (int) integer(jget(s, "height"));
     double duration = number(jget(s, "duration"));
     if (!(duration > 0)) duration = number(jget(jget(j, "format"), "duration"));
-    v.start = number(jget(s, "start_time"));   // ("N/A": 0)
+    // its first frame from the file's start, which ffmpeg's -ss counts from (the earliest stream's start_time: a TS
+    // file's is its clock's, 1.4 s or hours in); none where ffprobe gives the stream's as "N/A"
+    const json& first = jget(s, "start_time");
+    if (first.is_number() || (first.is_string() && first.get<std::string>() != "N/A"))
+        v.start = number(first) - number(jget(jget(j, "format"), "start_time"));
     v.fps = rational(jget(s, "avg_frame_rate"));
     if (!(v.fps > 0)) v.fps = rational(jget(s, "r_frame_rate"));
     v.frames = integer(jget(s, "nb_frames"));
@@ -568,7 +572,7 @@ size_t read_video_frames(const FfmpegTools& t, const std::string& path, const Vi
     const unsigned threads = std::max(1u, std::thread::hardware_concurrency() / 2);   // half the CPU for the rest
     SpawnOptions o;
     o.args = {t.ffmpeg, "-nostdin", "-v", "error", "-threads", std::to_string(threads)};
-    if (first > 0) {   // (the seek's time is the stream's own: its first frame at start_time)
+    if (first > 0) {   // (the seek's time is from the file's start: the stream's first frame at info.start)
         char at[32];
         std::snprintf(at, sizeof at, "%.6f", info.start + ((double) first - 0.5) / info.fps);
         o.args.insert(o.args.end(), {"-ss", at});
