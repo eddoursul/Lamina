@@ -239,7 +239,7 @@ int main() {
     };
     const auto flag_help = [](const char* flag) { return lamina::find_param(flag)->help; };
     const auto view_help = [](const char* key) { return lamina::runconfig::editable(key)->help; };
-    CHECK(says(flag_help("--host"), std::string(lamina::kDefaultHost) + " this PC only"));
+    CHECK(says(flag_help("--host"), std::string("default ") + lamina::kDefaultHost));
     CHECK(says(flag_help("--port"), "default " + std::to_string(lamina::kDefaultPort)));
     const std::string silence = "default " + std::to_string((int) lamina::kEngineSilenceDefaultS);
     CHECK(says(flag_help("--engine-silence-s"), silence) && says(view_help("engine_silence_s"), silence));
