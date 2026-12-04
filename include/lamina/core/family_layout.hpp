@@ -113,8 +113,8 @@ inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, i
 /// embedding's business; top-k is not compared here because the qwen4exp guard pins it to the shape's
 /// (geometry_unsupported, which geometry_from_gguf runs first).
 inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
-    const int near = shape_of_width(g.n_embd);
-    const ModelGeometry& c = kCompiledShapes[near >= 0 ? near : kShapeFlashNext];
+    const int width_shape = shape_of_width(g.n_embd);
+    const ModelGeometry& c = kCompiledShapes[width_shape >= 0 ? width_shape : kShapeFlashNext];
     if (g.family != c.family)
         return std::string("the model is ") + lamina::model_family_title(g.family) +
                ", this engine's kernels are built "

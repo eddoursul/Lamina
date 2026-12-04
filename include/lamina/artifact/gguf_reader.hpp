@@ -1026,8 +1026,8 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
 /// none has it).  The layer count, the expert count and the vocabulary are free: the engine takes them at run time
 /// (the head and the embedding their tensors' shapes); the experts per token are the shape's.
 inline std::string geometry_unsupported(const core::ModelGeometry& g) {
-    const int near = core::shape_of_width(g.n_embd);
-    const core::ModelGeometry& c = core::kCompiledShapes[near >= 0 ? near : core::kShapeFlashNext];
+    const int width_shape = core::shape_of_width(g.n_embd);
+    const core::ModelGeometry& c = core::kCompiledShapes[width_shape >= 0 ? width_shape : core::kShapeFlashNext];
     struct Pin {
         const char* key;
         int64_t core::ModelGeometry::* field;
