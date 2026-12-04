@@ -151,13 +151,13 @@ struct PleTable::Impl {
     bool from_ram() const { return mode == PleIo::Ram && ram_ready.load(std::memory_order_acquire); }
     bool direct() const { return (mode == PleIo::Direct || mode == PleIo::Ram) && !from_ram(); }
     void load();
-    void will_need(const uint32_t* rows, size_t n) const;
+    void will_need(const uint32_t* ids, size_t n) const;
 };
 
 // A mapped table's rows asked for ahead of their reads, all at once: their pages come from the drive together where
 // the reads would fault them in one at a time (16 a token: `gather`'s note below). A hint: a page it does not bring is
 // faulted in by the read, so it cannot change a row. Nothing where the rows do not come through the mapping.
-void PleTable::Impl::will_need(const uint32_t* rows, size_t n) const {
+void PleTable::Impl::will_need(const uint32_t* ids, size_t n) const {
     if (data == nullptr || from_ram()) return;
 #if defined(_WIN32)
     constexpr size_t kBatch = 4096;   // ranges a call (gather_batch's window)
@@ -165,8 +165,8 @@ void PleTable::Impl::will_need(const uint32_t* rows, size_t n) const {
     for (size_t a = 0; a < n; a += kBatch) {
         ULONG_PTR k = 0;
         for (size_t i = a; i < std::min(n, a + kBatch); ++i) {
-            if (rows[i] >= n_rows) continue;   // read as zeros by `read_row`: no address to fetch
-            ranges[k].VirtualAddress = (PVOID) (data + (size_t) rows[i] * row_bytes);
+            if (ids[i] >= n_rows) continue;   // read as zeros by `read_row`: no address to fetch
+            ranges[k].VirtualAddress = (PVOID) (data + (size_t) ids[i] * row_bytes);
             ranges[k].NumberOfBytes = row_bytes;
             ++k;
         }
@@ -177,8 +177,8 @@ void PleTable::Impl::will_need(const uint32_t* rows, size_t n) const {
     // kernels, which refuse an address rounded to 4 KiB (EINVAL), so the row's first page by the system's size
     static const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
     for (size_t i = 0; i < n; ++i) {
-        if (rows[i] >= n_rows) continue;
-        const uintptr_t r0 = (uintptr_t) (data + (size_t) rows[i] * row_bytes);
+        if (ids[i] >= n_rows) continue;
+        const uintptr_t r0 = (uintptr_t) (data + (size_t) ids[i] * row_bytes);
         const uintptr_t p0 = r0 & ~(page - 1);
         (void) madvise((void*) p0, (size_t) (r0 + row_bytes - p0), MADV_WILLNEED);
     }
