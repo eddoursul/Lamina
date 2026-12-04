@@ -4,6 +4,7 @@
 #include "inkling2_engine.hpp"
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/peer_link.hpp"
+#include "lamina/inkling2/prefill_budget.hpp"
 
 namespace lamina::inkling2 {
 
@@ -793,22 +794,51 @@ void Engine::make_chunks(int64_t max_ctx) {
                 const OnDevice dv(sat->dev);
                 CK(lamina::core::device_mem_info(&fs, &tot));
             }
+            // The rule the context's sizing applies (size_context), told to a chunk's rows: a split's two cards
+            // cover the same tokens, each only the full visits it runs, and the one with room past its share of
+            // those takes the older cells of every full visit as a cell card - on one card.  A card is charged for
+            // the tokens it carries itself, never for the pair's total, which no pair of unequal cards offers: that
+            // demand left a 24 GB and a 16 GB card's split to the decode's forwards
+            // (lamina/inkling2/prefill_budget.hpp).
+            size_t x_most = 0;   // (the RAM experts give way to a chunk's buffers: their scratch)
+            if (m->in_ram)
+                for (const Layer& L : m->layers)
+                    x_most = std::max(x_most, (size_t) (g.n_expert - L.n_slots) * L.stride + kWeightPad);
+            lamina::inkling2::PrefillBudget budget;
+            budget.per_pos = per_pos;
+            budget.per_sat = per_sat;
+            budget.per_all = (uint64_t) g.n_full_visits() * 2 * cell_bytes;
+            budget.beside = rest + (125ull << 20);   // (the rings, their image, the products' scratch)
+            budget.reserve = reserve;
+            budget.sat_keep = sat_keep;
+            budget.extra_main = (uint64_t) x_most + m->twin_bytes;   // (a twin's weights: VRAM twice)
+            budget.free_main = fr;
+            budget.free_sat = fs;
+            budget.split = sat != nullptr;
+            budget.trained_ctx = (uint64_t) m->trained_ctx;
             auto short_of = [&](int rows) {   // (with the drafter: the rows' mixes of the target's states too)
-                return chunk_bytes_here(rows) + (125ull << 20) + rest + want * per_pos + reserve > fr ||
-                       (sat && chunk_bytes(rows) + (125ull << 20) + rest + want * per_sat + sat_keep > fs);
+                budget.chunk_main = chunk_bytes_here(rows);
+                budget.chunk_sat = chunk_bytes(rows);
+                uint64_t fits = 0, more = 0, held = 0;
+                return budget.short_of(want, fits, more, held);
             };
             const int asked = prefill;
             while (prefill >= 128 && short_of(prefill)) prefill /= 2;
             if (prefill < 128) prefill = 0;
-            if (prefill != asked)
+            if (prefill != asked) {
+                const int at = prefill > 0 ? prefill : 128;
+                budget.chunk_main = chunk_bytes_here(at);
+                budget.chunk_sat = chunk_bytes(at);
+                uint64_t fits = 0, more = 0, held = 0;
+                budget.short_of(want, fits, more, held);
                 std::fprintf(
                     stderr,
-                    "lamina: prompts %s: %s VRAM beside the model holds a context of %lld tokens "
-                    "with no more\n",
+                    "lamina: prompts %s: %s VRAM beside the model holds the cells of %lld tokens, under the %lld asked\n",
                     prefill > 0
                         ? ("in chunks of " + std::to_string(prefill) + " rows, not " + std::to_string(asked)).c_str()
                         : ("through the decode's forwards, " + std::to_string(kMaxT) + " rows at a time").c_str(),
-                    sat ? "the cards'" : "this GPU's", (long long) want);
+                    sat ? "the cards'" : "this GPU's", (long long) held, (long long) want);
+            }
         }
     }
     if (prefill > 0) {

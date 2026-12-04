@@ -268,6 +268,8 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
     auto split_weights = [&] {
         sat_bytes = layer_weights(false);
         twin_bytes = layer_weights(true);
+        m.sat_bytes = sat_bytes;
+        m.twin_bytes = twin_bytes;
         sat_gib = (double) sat_bytes / (double) (1ull << 30);
         twin_gib = (double) twin_bytes / (double) (1ull << 30);
     };
@@ -360,6 +362,7 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
                 } else {
                     m.sat_dev = -1;
                     sat_bytes = twin_bytes = 0;
+                    m.sat_bytes = m.twin_bytes = 0;   // (the Model keeps the loader's decision)
                     asked = with_cards;
                     fit();
                 }

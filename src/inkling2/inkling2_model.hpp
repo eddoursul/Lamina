@@ -160,7 +160,10 @@ struct Model : MessageTokens {   // (the message tokens: inkling2_marks.hpp)
     int sat_dev = -1, sat_lo = 0, sat_hi = -1;
     int64_t sat_back = 0;
     uint64_t sat_reserve = 0;   // (the loader's own split: the VRAM its card leaves free)
-    std::vector<Layer> twin;    // [n_layers]: a looped layer's weights on this card, where it runs some of its visits
+    /// What the split moved off this card, and what --layer-split-back puts back on it a second time: a chunk's rows
+    /// are sized against the VRAM the weights leave, and a twin copy is VRAM the cells do not get
+    uint64_t sat_bytes = 0, twin_bytes = 0;
+    std::vector<Layer> twin;   // [n_layers]: a looped layer's weights on this card, where it runs some of its visits
     bool on_sat(int64_t l) const { return sat_dev >= 0 && l >= sat_lo && l <= sat_hi; }
     /// Visit v runs on the split's card
     bool sat_visit(int64_t v) const {
