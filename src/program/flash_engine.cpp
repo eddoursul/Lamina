@@ -361,8 +361,16 @@ int FlashEngine::read_model() {
         const lamina::GgufFile meta(native_shards[0]);
         if (rv.eos_ids.empty()) rv.eos_ids = meta.end_ids();
         rv.chat = meta.chat_tokens();
-        if (const lamina::MetaValue* v = meta.get("qwen4exp.ple.eos_token_id"); v != nullptr && v->is_num())
-            rv.ple_eos = (int64_t) v->u;
+        // and its geometry: every size below is the file's (flash_file_problem has checked it against the kernels'),
+        // and its PLE hash's constants
+        std::string e = lamina::read_geometry(meta, g);
+        if (e.empty()) e = lamina::kernels::ple_consts_read(meta, ple_consts);
+        if (const lamina::MetaValue* v = meta.get("qwen4exp.context_length"); v != nullptr && v->is_int() && v->u > 0)
+            trained_ctx = (int64_t) v->u;
+        if (!e.empty()) {
+            std::fprintf(stderr, "lamina: %s\n", e.c_str());
+            return 1;
+        }
     }
     // The pack, computed from --native's GGUF here (core::PackImage: the index and the expert table, dense.bin's bytes
     // made as the loader reads them; nothing on disk).
@@ -390,11 +398,10 @@ int FlashEngine::read_model() {
     // Where the experts live.  The pack keeps every quantized tensor in its GGUF form (the dense
     // projections, head and embedding come from the model file), and its experts run in verify windows only (--spec).
     {
-        const lamina::core::ModelGeometry g0;
         if (pack_image.hadamard().any())
             std::fprintf(stderr, "lamina: Hadamard-folded experts, their inputs rotated per %d values\n",
                          pack_image.hadamard().block);
-        if (!lamina::kernels::cpu::expert_layout_parse_text(pack_image.native_experts_text(), g0.n_layers, g0.n_expert,
+        if (!lamina::kernels::cpu::expert_layout_parse_text(pack_image.native_experts_text(), g.n_layers, g.n_expert,
                                                             pack_image.hadamard(), xlay, err)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
@@ -429,8 +436,7 @@ int FlashEngine::read_model() {
             std::fprintf(stderr, "lamina: the engine needs --spec T (T >= 2) and --prefill CHUNK\n");
             return 2;
         }
-        const lamina::core::ModelGeometry g0;
-        if (!native_embed.load(native_shards, g0.n_embd, g0.n_vocab, err)) {
+        if (!native_embed.load(native_shards, g.n_embd, g.n_vocab, err)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
@@ -496,7 +502,7 @@ int FlashEngine::read_model() {
 
     // a control vector: layer weights the verify windows and the prompt path apply (and a prompt split copies)
     if (!o.cvec.files.empty()) {
-        if (!cvec.load(o.cvec, lamina::core::ModelGeometry{}, wt, err)) {
+        if (!cvec.load(o.cvec, g, wt, err)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 2;
         }
@@ -585,7 +591,7 @@ int FlashEngine::make_session() {
         }
         if (o.rope_scale > 0) rope_cfg.factor = o.rope_scale;
         if (o.rope_freq_base > 0) rope_cfg.freq_base = o.rope_freq_base;
-        if (o.yarn_orig_ctx > 0) rope_cfg.orig_ctx = o.yarn_orig_ctx;
+        rope_cfg.orig_ctx = o.yarn_orig_ctx > 0 ? o.yarn_orig_ctx : (double) trained_ctx;
         rope_cfg.freq_scale_in = o.rope_freq_scale;
         rope_cfg.ext_factor = o.yarn_ext_factor >= 0 ? o.yarn_ext_factor : (rope_cfg.type == RST::YaRN ? 1.0 : 0.0);
         rope_cfg.attn_factor = o.yarn_attn_factor;
@@ -633,7 +639,7 @@ int FlashEngine::make_session() {
         return 1;
     }
     main_cs = (void*) main_stream.get();
-    if (lamina::core::session_init(g, o.max_context, K, sbuf.get(), ss) == 0) {
+    if (lamina::core::session_init(g, o.max_context, g.n_expert_used, sbuf.get(), ss) == 0) {
         std::fprintf(stderr, "lamina: session_init failed\n");
         return 1;
     }
@@ -651,9 +657,9 @@ int FlashEngine::make_session() {
 int FlashEngine::open_ple() {
     // ================================ THE PLE ================================
     //
-    // **WITHOUT IT THE ENGINE RUNS A DIFFERENT MODEL**: layer 1 carries six `blk.1.ple_*` tensors, the whole
-    // module was built and parity-tested, and nothing called it.  Everything below is construction - the table
-    // is a mapping of the ORIGINAL second GGUF shard, the six weights are already loaded in the arena, and the
+    // **WITHOUT IT THE ENGINE RUNS A DIFFERENT MODEL**: its layer (ple.layers: 1) carries six `blk.N.ple_*` tensors,
+    // the whole module was built and parity-tested, and nothing called it.  Everything below is construction - the
+    // table is a mapping of the ORIGINAL second GGUF shard, the six weights are already loaded in the arena, and the
     // history is the session's.
     {
         lamina::kernels::PleIoOptions pio;
@@ -664,15 +670,32 @@ int FlashEngine::open_ple() {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
-        const lamina::core::WeightRef* wk = wt.find("blk.1.ple_key.weight");
-        const lamina::core::WeightRef* wv = wt.find("blk.1.ple_value.weight");
-        const lamina::core::WeightRef* wnk = wt.find("blk.1.ple_norm_key.weight");
-        const lamina::core::WeightRef* wnq = wt.find("blk.1.ple_norm_query.weight");
-        const lamina::core::WeightRef* wnc = wt.find("blk.1.ple_norm_conv.weight");
-        const lamina::core::WeightRef* wc = wt.find("blk.1.ple_conv1d.weight");
+        // a token's 16 rows make one n_embd-wide vector, and every head's rows are in the table
+        if ((int64_t) ple_table.head_dim() * lamina::kernels::PLE_N_HEADS != g.n_embd) {
+            std::fprintf(stderr, "lamina: the PLE table's rows are %d values; this model's are %lld (n_embd / %d)\n",
+                         ple_table.head_dim(), (long long) (g.n_embd / lamina::kernels::PLE_N_HEADS),
+                         lamina::kernels::PLE_N_HEADS);
+            return 1;
+        }
+        for (int h = 0; h < lamina::kernels::PLE_N_HEADS; ++h)
+            if (ple_consts.offset[h] + ple_consts.vocab[h] > ple_table.rows()) {
+                std::fprintf(stderr, "lamina: the PLE table's %llu rows end before its head %d's (%llu)\n",
+                             (unsigned long long) ple_table.rows(), h,
+                             (unsigned long long) (ple_consts.offset[h] + ple_consts.vocab[h]));
+                return 1;
+            }
+        const std::string pl = "blk." + std::to_string(g.ple_layer) + ".";
+        const lamina::core::WeightRef* wk = wt.find(pl + "ple_key.weight");
+        const lamina::core::WeightRef* wv = wt.find(pl + "ple_value.weight");
+        const lamina::core::WeightRef* wnk = wt.find(pl + "ple_norm_key.weight");
+        const lamina::core::WeightRef* wnq = wt.find(pl + "ple_norm_query.weight");
+        const lamina::core::WeightRef* wnc = wt.find(pl + "ple_norm_conv.weight");
+        const lamina::core::WeightRef* wc = wt.find(pl + "ple_conv1d.weight");
         if (!wk || !wv || !wnk || !wnq || !wnc || !wc) {
-            std::fprintf(stderr, "lamina: the pack has no blk.1.ple_* tensors, so the PLE cannot be "
-                                 "wired - and running without it is a DIFFERENT MODEL\n");
+            std::fprintf(stderr,
+                         "lamina: the pack has no %sple_* tensors, so the PLE cannot be wired - and running without "
+                         "it is a DIFFERENT MODEL\n",
+                         pl.c_str());
             return 1;
         }
         if (!wk->quantized()) {
@@ -693,8 +716,7 @@ int FlashEngine::open_ple() {
         ss.ple.w.norm_query = (const float*) wnq->data;
         ss.ple.w.norm_conv = (const float*) wnc->data;
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.consts = lamina::kernels::ple_artifact_consts();
-        if (rv.ple_eos >= 0) ss.ple.consts.eos = rv.ple_eos;
+        ss.ple.consts = ple_consts;
         ss.ple.table = &ple_table;
         ss.ple.hist = ss.ple_hist;
         if (!ss.ple.ready()) {
@@ -806,7 +828,13 @@ int FlashEngine::place_experts() {
 
 // the MTP draft layer
 int FlashEngine::load_drafter() {
-    // The MTP draft layer, loaded before the VRAM expert tier is sized from what is left.
+    // The MTP draft layer, loaded before the VRAM expert tier is sized from what is left: the one named, else the model
+    // file's own MTP block (Qwen4-35B-A3B's; not with --no-mtp)
+    const bool flash_next = lamina::core::compiled_shape(g) == lamina::core::kShapeFlashNext;
+    if (rv.mtp.empty() && !o.no_mtp && g.n_mtp_layers > 0 && o.spec >= 2) {
+        rv.mtp = native_shards[0];
+        std::fprintf(stderr, "lamina: the model file's MTP block (blk.%lld) drafts\n", (long long) g.n_layers);
+    }
     if (!rv.mtp.empty()) {
         if (o.spec < 2) {
             std::fprintf(stderr, "lamina: %s is ignored without --spec T (T >= 2)\n", o.mtp_flag.c_str());
@@ -814,9 +842,11 @@ int FlashEngine::load_drafter() {
         }
         // a file that is not there, or another model's drafter: said as that
         if (!rv.mtp.empty())
-            if (const std::string e =
-                    lamina::drafter_mismatch(o.mtp_flag, rv.mtp, lamina::DrafterKind::DraftLayer, "Qwen3.8-Flash-Next",
-                                             (std::string("its draft layer, ") + kDraftLayerFile).c_str());
+            if (const std::string e = lamina::drafter_mismatch(
+                    o.mtp_flag, rv.mtp, lamina::DrafterKind::DraftLayer,
+                    flash_next ? "Qwen3.8-Flash-Next" : "Qwen4-35B-A3B",
+                    flash_next ? (std::string("its draft layer, ") + kDraftLayerFile).c_str()
+                               : "its MTP block, in the model's file or an mtp-*.gguf of its own");
                 !e.empty()) {
                 std::fprintf(stderr, "lamina: %s\n", e.c_str());
                 return 1;
@@ -827,6 +857,9 @@ int FlashEngine::load_drafter() {
             return 1;
         }
         mtp.set_max_drafts(o.spec - 1);
+    } else if (o.serve && !flash_next) {
+        std::fprintf(stderr, "lamina: WARNING: no drafter (--no-mtp): every verify window holds one token, or prompt "
+                             "lookup's drafts (--spec-lookup), and generation is slower\n");
     } else if (o.serve) {
         // the server says the same in its window (resolve_draft_layer: this line goes to the engine's log there)
         std::fprintf(stderr,
@@ -1048,8 +1081,22 @@ int FlashEngine::size_cache() {
     if (!o.expert_profile.empty()) {
         int64_t pslots = 0;
         if (!lamina::core::read_expert_profile(o.expert_profile, g.n_layers, g.n_expert, profile, pslots, err)) {
-            std::fprintf(stderr, "lamina: %s\n", err.c_str());
-            return 1;
+            if (o.expert_profile != lamina::core::kBuiltinExpertProfile ||
+                !lamina::core::builtin_expert_profile(g.n_layers, g.n_expert).empty()) {
+                std::fprintf(stderr, "lamina: %s\n", err.c_str());
+                return 1;
+            }
+            // a shape no built-in profile ranks (Qwen4-35B-A3B's): every expert alike, each id's across the layers in
+            // turn, so every layer keeps a share; the adaptive tier moves the routed ones in, and
+            // --expert-profile-save writes the model's own ranking
+            profile.clear();
+            for (int64_t e = 0; e < g.n_expert; ++e)
+                for (int64_t l = 0; l < g.n_layers; ++l) profile.emplace_back((int32_t) l, (int32_t) e);
+            pslots = (int64_t) profile.size();
+            std::fprintf(stderr,
+                         "lamina: no profile of a %lldx%lld model is built into the programs: every expert ranked "
+                         "alike (--expert-profile-save learns this model's)\n",
+                         (long long) g.n_layers, (long long) g.n_expert);
         }
         // The profile knows how many slots it was built for.  `--expert-cache 0` means "take the profile's";
         // an explicit smaller number is allowed and simply truncates the ranked list, which is the right

@@ -105,8 +105,8 @@ public:
     lamina::core::ControlVector cvec;
     MropeTables mrope;
     std::vector<int32_t> mrope_host;
-    const lamina::core::ModelGeometry g;
-    const int64_t K = 10;
+    lamina::core::ModelGeometry g;                         // the model file's (read_model)
+    int64_t trained_ctx = lamina::core::kTrainedContext;   // its context_length: RoPE scaling's original context
     bool kv_elastic = false;   // (the main GPU's expert cache in a VMM range then: its open, below)
     lamina::core::DeviceBuffer sbuf;
     std::optional<ElasticKvPools> kv_pools;   // the session's and the drafter's
@@ -115,7 +115,8 @@ public:
     lamina::core::Stream main_stream;
     void* main_cs{};
     lamina::kernels::PleTable ple_table;
-    std::vector<std::pair<int32_t, int32_t>> pin1;                     // the main GPU's
+    lamina::kernels::PleConsts ple_consts{};         // the PLE hash's constants, the model file's (read_model)
+    std::vector<std::pair<int32_t, int32_t>> pin1;   // the main GPU's
     std::vector<std::vector<std::pair<int32_t, int32_t>>> tier_pins;   // per tier (o.tier_gpus's order at the pins)
     std::vector<uint8_t> vram_only;   // per (layer, expert): 1 only in the main GPU's VRAM, 2 + t only in tier t's
     int pin_auto = -2;                // the card with vram-only=auto: -1 the main GPU, t a tier, -2 none

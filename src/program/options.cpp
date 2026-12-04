@@ -165,8 +165,9 @@ const std::vector<OptionHelp>& engine_options() {
          "the model's drafter, a file of its own (--mtp, --dspark and --dfly, its earlier names, the same option on "
          "every path; another model's drafter is refused, named). Flash-Next: its draft layer, "
          "Lamina-Qwen3.8-Flash-Next-MTP.gguf (the download-draft-layer script fetches it; lamina finds it "
-         "beside the model or the program), or a folder of its earlier layout; without it, a token a verify window, "
-         "or prompt lookup's drafts. Inkling 2: its block drafter, a dspark-*.gguf or the checkpoint's "
+         "beside the model or the program), or a folder of its earlier layout, or a file holding a model's MTP block "
+         "alone (llama.cpp's mtp-*.gguf); a model file with an MTP block of its own (Qwen4-35B-A3B) drafts with that "
+         "block where none is named; without one, a token a verify window, or prompt lookup's drafts. Inkling 2: its block drafter, a dspark-*.gguf or the checkpoint's "
          "mtp.safetensors (lamina takes the smallest dspark-*.gguf beside the model, else in its dspark/ "
          "folder, else mtp.safetensors beside it): ~1.2 GiB of VRAM with its cells and buffers. Hy4-flash: Tencent's "
          "DFly2 drafter (the tencent/Hy4-flash checkpoint's last shard, its config.json beside it; lamina takes "
@@ -196,7 +197,8 @@ const std::vector<OptionHelp>& engine_options() {
          "Inkling 2: the context cells the drafter's layer without a window keeps, 4.5 KiB each (default 131,072; "
          "32,768 with experts in RAM; no more than a set --max-context)"},
         {"--no-mtp", "", S,
-         "Hy4-flash: the file's MTP block left out (no drafts without --drafter; 3.6 GiB of RAM saved)"},
+         "Hy4-flash: the file's MTP block left out (no drafts without --drafter; 3.6 GiB of RAM saved). Flash-Next: "
+         "a model file's own MTP block (Qwen4-35B-A3B's) drafts nothing (~0.6 GiB of VRAM saved)"},
 
         {"", "", 0, "The prompt cache (--serve)"},
         {"--prompt-cache", "N", S,

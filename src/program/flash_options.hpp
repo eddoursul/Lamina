@@ -97,6 +97,8 @@ struct Options {
     /// --drafter FILE, or an earlier name of it (artifact/drafter.hpp): `mtp_flag` the one the line used.
     std::string mtp, mtp_flag = "--drafter";
     int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
+    /// --no-mtp: a model file's own MTP block (Qwen4-35B-A3B's) drafts nothing where no --drafter names a layer
+    bool no_mtp = false;
     /// the CUDA device (of the visible ones) the engine runs on: --main-gpu names it as find_gpu (gpu_select.hpp) reads
     /// it, an ordinal, a UUID, a PCI bus id or a name; "": core::pick_main_gpu's
     std::string main_gpu_name;
@@ -286,7 +288,6 @@ struct Resolved {
     bool uma = false;               // the main GPU shares the system's memory (core::gpu_shares_memory)
     std::vector<int64_t> eos_ids;   // the tokens an answer ends with: --eos-ids, else the model file's
     lamina::ChatTokens chat;        // the model's chat tokens (the prompt plan's turns, the pictures' pads)
-    int64_t ple_eos = -1;           // the file's qwen4exp.ple.eos_token_id (-1: the artifact's, ple_artifact_consts)
 };
 
 /// The tiers by their GPU: the first tier is the second GPU.
