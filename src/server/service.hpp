@@ -323,7 +323,8 @@ private:
     /// group's tags (Qwen's <|vision_start|> <|vision_end|>; Hy4's picture tags inside its video tags), the pad then
     /// a row a cell as a picture's
     double rate_of(const RequestLive& s, const std::deque<std::pair<double, int64_t>>& rt);
-    LiveStatus live_view_locked() const;   ///< live_view() under status_mu
+    LiveStatus live_view_locked() const;                                          ///< live_view() under status_mu
+    UnloadResult unload_held(std::optional<double> idle_for, bool queued_busy);   ///< unload()'s rest, the turn held
 
     std::mutex turn_mu_;
     std::condition_variable turn_cv_;

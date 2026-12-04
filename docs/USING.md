@@ -364,8 +364,9 @@ sends); other clients see the plain API. `--offline` starts none.
 On a PC that also games or runs another model server, `--idle-unload-s` unloads the model after a time without
 requests, `--lazy-load` starts without it, `--min-free-vram-mib` loads it only when the VRAM is free, and
 `--before-load` runs a command first, such as one that unloads another server's model
-([PARAMETERS.md](PARAMETERS.md#loading-and-stopping)). `POST /unload` unloads it now (`?wait=1` waits for a running
-request first) and `POST /load` loads it, both with `Content-Type: application/json`. Unloading ends the engine and the
+([PARAMETERS.md](PARAMETERS.md#loading-and-stopping)). `POST /unload` unloads it now (`?wait=1`, or `?wait=` seconds:
+it waits its turn behind the requests that came before it, those that come after it wait for it) and `POST /load`
+loads it, both with `Content-Type: application/json`. Unloading ends the engine and the
 image encoder, so their VRAM and RAM go back (the server keeps each GPU's CUDA context: about 200 MiB on the main GPU,
 less on the others); the model files stay in the OS file cache, so loading again is quick while that RAM is not needed
 elsewhere.

@@ -13,6 +13,7 @@ import os
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 
 from test_http import config_file, mock_server, wait_ready
@@ -101,6 +102,51 @@ class QueueOrder(unittest.TestCase):
                   if b.sent - a.sent > 0.05 and b.first_token < a.first_token]
         if passed:
             self.fail(f"{len(passed)} later requests served first: " + "; ".join(passed))
+
+    def test_unload_waits_its_turn(self):
+        # an unload asked to wait (POST /unload?wait=8) while one turn runs and short requests keep coming behind it
+        # unloads once the requests that came before it are done, not at a moment no request waits, which never came
+        script = " ".join(f"w{k}" for k in range(600))
+        port, proc, log = mock_server(self, "--config", config_file(script_delay=0.01), "--script", script)
+        wait_ready(port, proc, "lamina", log)
+        streams, threads = [], []
+
+        def send(name, max_tokens, at):
+            s = Stream(port, name, max_tokens)
+            streams.append(s)
+
+            def fire():
+                time.sleep(at)
+                s.run()
+
+            t = threading.Thread(target=fire)
+            t.start()
+            threads.append(t)
+
+        send("long", 400, 0.0)   # a turn of ~4 s
+        at, i = 1.5, 0   # after the unload's, a request of ~0.1 s every 0.05 s past its wait: one always waiting
+        while at < 12.0:
+            send(f"s{i}", 10, at)
+            at += 0.05
+            i += 1
+        time.sleep(1.0)
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/unload?wait=8", data=b"{}",
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        t0 = time.monotonic()
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                code, body = r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            code, body = e.code, json.loads(e.read() or b"{}")
+        took = time.monotonic() - t0
+        for t in threads:
+            t.join(120)
+        self.assertEqual((code, body.get("status")), (200, "unloaded"),
+                         f"the unload answered {code} {body} after {took:.1f} s")
+        self.assertLess(took, 8.0)
+        self.assertEqual([s.error for s in streams if s.error], [])
+        missing = sorted(s.name for s in streams if s.first_token is None)
+        self.assertEqual(missing, [], "requests that never produced a token: " + ", ".join(missing))
 
 
 if __name__ == "__main__":

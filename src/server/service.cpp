@@ -944,10 +944,16 @@ UnloadResult Service::unload(std::optional<double> idle_for) {
     // stop the engine between requests
     const Hold held = try_turn();   // (busy while a request waits for the turn, too)
     if (!held) return UnloadResult::kBusy;
+    return unload_held(idle_for, true);
+}
+
+// the turn held: the engine stopped unless a request still runs (a batch slot's), is queued (where `queued_busy`), or
+// the idle time asked for has not passed
+UnloadResult Service::unload_held(std::optional<double> idle_for, bool queued_busy) {
     if (!engine->alive()) return UnloadResult::kNotLoaded;
     {
         std::lock_guard<std::mutex> lk(status_mu);
-        if (status.cur.busy || status.queued) return UnloadResult::kBusy;
+        if (status.cur.busy || (queued_busy && status.queued)) return UnloadResult::kBusy;
         if (idle_for && now_s() - last_request_at.value_or(started_at) < *idle_for) return UnloadResult::kBusy;
     }
     engine->unload();
@@ -958,11 +964,17 @@ UnloadResult Service::unload(std::optional<double> idle_for) {
 }
 
 UnloadResult Service::unload_waiting(double wait_s) {
-    // #1997: a running or queued request is waited for (up to wait_s) instead of answering "busy"
-    const double deadline = now_s() + std::max(0.0, wait_s);
-    while (true) {
-        const UnloadResult r = unload();
-        if (r != UnloadResult::kBusy || now_s() >= deadline) return r;
+    // #1997: a running or queued request is waited for (up to wait_s) instead of answering "busy": the unload takes a
+    // place in the engine turn's line behind the requests that came before it, and those that come after it wait for
+    // it.  (A poll of a free turn lost it to every later request under a steady load, try_turn stepping over no one
+    // waiting: busy at the deadline.)
+    const double deadline = mono() + std::max(0.0, wait_s);
+    Ticket place{engine_turn_, deadline, 0, true, turn_tickets.fetch_add(1), mono_s()};
+    const Hold held = engine_turn_.acquire(place).first;
+    if (!held) return UnloadResult::kBusy;
+    while (true) {   // the turn held: a batch slot's request still running is waited for
+        const UnloadResult r = unload_held(std::nullopt, false);
+        if (r != UnloadResult::kBusy || mono() >= deadline) return r;
         std::this_thread::sleep_for(std::chrono::milliseconds(kUnloadPollMs));
     }
 }
