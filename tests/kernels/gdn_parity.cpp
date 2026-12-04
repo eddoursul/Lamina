@@ -17,6 +17,7 @@
 // It also checks the STATE LAYOUT, which is the one place these kernels intentionally differ from the
 // reference: (S, h_v, S) with j fastest instead of (S, S, h_v).  A layout mix-up is silent, so the state is
 // filled with a value that encodes its own coordinates.
+#include "lamina/core/geometry.hpp"
 #include "lamina/kernels/fused_gdn.hpp"
 #include "lamina/kernels/gdn.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
@@ -80,20 +81,12 @@ void ref_conv(std::vector<float>& cs, const std::vector<float>& x, const std::ve
     }
 }
 
-}   // namespace
-
-int main(int argc, char** argv) {
-    bool selftest = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--selftest") selftest = true;
-        else {
-            std::fprintf(stderr, "usage: gdn_parity [--selftest]\n");
-            return 2;
-        }
-    }
-
-    const int S = 128, h_k = 16, h_v = 48;   // the artifact's real geometry
-    std::mt19937 rng(2024);
+// every check at h_v value heads (a compiled shape's: Flash-Next's 48, Qwen4-35B-A3B's 32), the verify window's
+// projections from rows of n_embd: the failures
+int run(int h_v, int n_embd, unsigned seed) {
+    const int S = 128, h_k = 16;   // the artifact's real geometry
+    std::printf("\n== h_v %d, n_embd %d ==\n", h_v, n_embd);
+    std::mt19937 rng(seed);
     std::normal_distribution<float> gauss(0.0f, 1.0f);
     int bad = 0;
 
@@ -407,7 +400,7 @@ int main(int argc, char** argv) {
     // token (verify_kernels.hpp). Every T from 1 to kVerifyMaxT is its own exact-T instantiation, so each is run,
     // and every output and the state are compared with memcmp (not a tolerance).
     {
-        const int n_embd = 2560, qk = S * h_k, C = 2 * qk + S * h_v, vd = S * h_v;
+        const int qk = S * h_k, C = 2 * qk + S * h_v, vd = S * h_v;
         const float eps = 1e-6f;
         auto bf16_of = [](float f) {
             uint32_t u;
@@ -573,6 +566,25 @@ int main(int argc, char** argv) {
         bad += ab_bad + sn_bad;
     }
 
+    return bad;
+}
+
+}   // namespace
+
+int main(int argc, char** argv) {
+    bool selftest = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--selftest") selftest = true;
+        else {
+            std::fprintf(stderr, "usage: gdn_parity [--selftest]\n");
+            return 2;
+        }
+    }
+    int bad = 0;
+    for (int shape = 0; shape < lamina::core::kShapeCount; ++shape) {
+        const lamina::core::ModelGeometry& g = lamina::core::kCompiledShapes[shape];
+        bad += run((int) g.ssm_v_heads, (int) g.n_embd, 2024u + (unsigned) shape);
+    }
     std::printf("\ngdn: %d failures\n", bad);
     if (bad) return 1;
     if (selftest) std::printf("gdn_parity OK\n");
