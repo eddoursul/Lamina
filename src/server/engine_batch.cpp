@@ -105,9 +105,12 @@ void LaminaEngine::count_done() {
 DoneFigures LaminaEngine::last_figures() const { return batch_ ? tl_last : last; }
 uint64_t LaminaEngine::done_count() const { return batch_ ? tl_dones : dones.load(); }
 
-void LaminaEngine::start_batch() {
-    // under slot_mu_: a request waiting for a slot claims from the new run's state, never half of it
+void LaminaEngine::start_batch(int n) {
+    // the count with the slots' state, under slot_mu_: a request waiting for a slot claims from the new run's state,
+    // never half of it, and the slots' view reads the slots of the count it reads
     std::lock_guard<std::mutex> lk(slot_mu_);
+    batch_ = n;
+    if (!n) return;
     slot_order_.clear();
     for (int b = 0; b < batch_; ++b) slot_order_.push_back(b);
     slot_q_.clear();
@@ -125,8 +128,11 @@ void LaminaEngine::start_batch() {
     ctl_erred_ = false;
     ctl_lines_ = std::make_shared<LineChannel>();
     loan_lines_ = std::make_shared<LineChannel>();
+}
+
+void LaminaEngine::start_pump() {
     pump_ = std::thread([this] { pump(); });
-    slot_cv_.notify_all();   // the slots are free: the slot line's front claims one
+    slot_cv_.notify_all();   // the engine is up and its slots free: the slot line's front claims one
 }
 
 void LaminaEngine::pump() {

@@ -324,7 +324,9 @@ private:
     void generate_batched(const std::vector<int32_t>& ids, int64_t max_new, const json& sampling, Cancel& cancel,
                           const std::string& embeddings, const std::function<bool(int32_t)>& on_token,
                           const std::function<bool()>& on_beat);
-    void start_batch();   ///< after READY: the slots' state and the line pump
+    /// after READY: the batch slots' state and their count (0: none), together; then, the engine alive, the line pump
+    void start_batch(int n);
+    void start_pump();
     void pump();
     /// LAMINA_ADMIT_SHORT_FIRST's order of the two lines (none: the arrival order alone)
     static FifoGate::Tier admit_tier();
