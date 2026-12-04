@@ -433,11 +433,14 @@ json Service::resolve_prefix(const json& spec, const json& messages, const json&
         const std::string effort = jstr(kwargs, "reasoning_effort");
         const bool off = jget(kwargs, "enable_thinking").is_boolean() && !kwargs["enable_thinking"].get<bool>();
         json kw = json::object();
-        const bool strip_effort = opt.effort_end && (off || !(effort.empty() || effort == "xhigh" || effort == "high"));
+        // the kwargs as render_prompt gives them: effort_end's (Qwen's form) without a non-default effort, the form's
+        // own effort levels
+        const bool strip_effort =
+            tok.form.qwen() && opt.effort_end && (off || !(effort.empty() || effort == "xhigh" || effort == "high"));
         for (auto it = kwargs.begin(); it != kwargs.end(); ++it)
             if (!strip_effort || (it.key() != "reasoning_effort" && it.key() != "enable_thinking"))
                 kw[it.key()] = it.value();
-        std::string text = tpl->render(m.messages, m.tools, false, kw);
+        std::string text = tpl->render(m.messages, m.tools, false, tok.form.kwargs(kw));
         const size_t cut = text.find(kPrefixEnd);
         if (cut != std::string::npos) text = text.substr(0, cut);
         if (m.changed) {
