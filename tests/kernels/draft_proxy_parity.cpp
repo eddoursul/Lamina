@@ -3,8 +3,10 @@
 // row's logit clearly ahead (the activations lean on its weights), the pick is the exact argmax and the probability
 // within 0.05 of the exact one (the copy's terms for the rows it does not rescore); every launch repeats bitwise. Heads
 // of 40,525 rows (this branch's draft subset), 49,184 (6,148 candidates: 13 for some of the 512 rescoring warps) and
-// 106,299 (upstream's CJK subset), each with the copy's top-1 and the exact head timed.
+// 106,299 (upstream's CJK subset), each with the copy's top-1 and the exact head timed; then the same at every other
+// compiled shape's width (core::kCompiledShapes: Qwen4-35B-A3B's 2048).
 // Usage: draft_proxy_parity --selftest
+#include "lamina/core/geometry.hpp"
 #include "lamina/kernels/draft_proxy.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
@@ -21,7 +23,7 @@
 
 namespace {
 
-constexpr int K = 2560;
+int K = 0;   // a row's weights: the compiled shape under test's n_embd
 
 #define CK(x)                                                                                                          \
     do {                                                                                                               \
@@ -82,7 +84,8 @@ void dequant(int type, const uint8_t* row, float* w) {
     }
 }
 
-int run(int type, int rows) {
+int run(int type, int rows, int shape) {
+    K = (int) lamina::core::kCompiledShapes[shape].n_embd;
     const int ROWS = rows;
     std::mt19937 rng(type * 7919 + ROWS);
     using namespace lamina::kernels;
@@ -104,7 +107,7 @@ int run(int type, int rows) {
     int32_t *ids, *map;
     CK(cudaMalloc(&w, hw.size()));
     CK(cudaMemcpy(w, hw.data(), hw.size(), cudaMemcpyHostToDevice));
-    CK(cudaMalloc(&proxy, draft_proxy_bytes(ROWS)));
+    CK(cudaMalloc(&proxy, draft_proxy_bytes(ROWS, shape)));
     CK(cudaMalloc(&scratch, draft_proxy_scratch_bytes(ROWS)));
     CK(cudaMemset(scratch, 0, draft_proxy_scratch_bytes(ROWS)));
     CK(cudaMalloc(&xq, K / 32 * 36));
@@ -119,7 +122,7 @@ int run(int type, int rows) {
     std::vector<int32_t> hmap(ROWS);
     for (int i = 0; i < ROWS; ++i) hmap[i] = 3 * i + 1;
     CK(cudaMemcpy(map, hmap.data(), hmap.size() * 4, cudaMemcpyHostToDevice));
-    draft_proxy_pack(type, w, ROWS, proxy, st);
+    draft_proxy_pack(type, w, ROWS, proxy, st, shape);
     CK(cudaDeviceSynchronize());
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::vector<float> x(K), wr(K), hl(ROWS);
@@ -145,8 +148,8 @@ int run(int type, int rows) {
         argmax_rows(logits, 1, ROWS, arg, ids, st);
         row_top_prob_split(logits, 1, ROWS, ids, prob, top, st);
         map_ids(ids, map, 1, st);
-        draft_proxy_top1(type, proxy, w, xq, ROWS, map, ids + 1, prob + 1, scratch, st);
-        draft_proxy_top1(type, proxy, w, xq, ROWS, map, ids + 2, prob + 2, scratch, st);
+        draft_proxy_top1(type, proxy, w, xq, ROWS, map, ids + 1, prob + 1, scratch, st, shape);
+        draft_proxy_top1(type, proxy, w, xq, ROWS, map, ids + 2, prob + 2, scratch, st, shape);
         CK(cudaDeviceSynchronize());
         int32_t hid[3];
         float hp[3];
@@ -172,9 +175,9 @@ int run(int type, int rows) {
                         hid[0], hp[0], hid[1], hp[1], hid[2], hp[2]);
         }
     }
-    std::printf("draft_proxy %s: %s (%d rows; 40 vectors; the probability within %.2e of the exact one; %d near-ties "
-                "picked otherwise)\n",
-                type == 14 ? "Q6_K" : "Q8_0", bad ? "FAIL" : "ok", ROWS, pmax, close);
+    std::printf("draft_proxy %s: %s (%d rows of %d; 40 vectors; the probability within %.2e of the exact one; %d "
+                "near-ties picked otherwise)\n",
+                type == 14 ? "Q6_K" : "Q8_0", bad ? "FAIL" : "ok", ROWS, K, pmax, close);
     // ---- timing: the copy's top-1 against the exact head over the same rows (the last vector's activations): what the
     // 2-bit copy buys.  The exact path is native_mmvq + argmax_rows + row_top_prob_split + map_ids, as above.
     {
@@ -182,9 +185,9 @@ int run(int type, int rows) {
         cudaEventCreate(&e0);
         cudaEventCreate(&e1);
         const int iters = 200;
-        for (int i = 0; i < 20; ++i) draft_proxy_top1(type, proxy, w, xq, ROWS, map, ids, prob, scratch, st);
+        for (int i = 0; i < 20; ++i) draft_proxy_top1(type, proxy, w, xq, ROWS, map, ids, prob, scratch, st, shape);
         cudaEventRecord(e0, st);
-        for (int i = 0; i < iters; ++i) draft_proxy_top1(type, proxy, w, xq, ROWS, map, ids, prob, scratch, st);
+        for (int i = 0; i < iters; ++i) draft_proxy_top1(type, proxy, w, xq, ROWS, map, ids, prob, scratch, st, shape);
         cudaEventRecord(e1, st);
         cudaEventSynchronize(e1);
         float copy_ms;
@@ -231,10 +234,11 @@ int main(int argc, char** argv) {
     }
     const int sizes[] = {40525, 49184, 106299};
     int bad = 0;
-    for (const int rows : sizes) {
-        std::printf("\n== %d rows ==\n", rows);
-        bad |= run(14, rows);
-        bad |= run(8, rows);
-    }
+    for (int shape = 0; shape < lamina::core::kShapeCount; ++shape)
+        for (const int rows : sizes) {
+            std::printf("\n== %d rows of %lld ==\n", rows, (long long) lamina::core::kCompiledShapes[shape].n_embd);
+            bad |= run(14, rows, shape);
+            bad |= run(8, rows, shape);
+        }
     return bad ? 1 : 0;
 }
