@@ -156,10 +156,12 @@ void test_drafters(const fs::path& dir) {
     };
     const std::vector<Kv> q = {str("general.architecture", "qwen4exp"), u32("qwen4exp.block_count", 49),
                                u32("qwen4exp.nextn_predict_layers", 1)};
-    // an MTP head (unsloth's mtp-*.gguf): layer 48 of 49 alone, with or without the embedding and the head
+    // an MTP head (unsloth's mtp-*.gguf): layer 48 of 49 alone, with or without the embedding and the head; a qwen4exp
+    // model's is the draft layer the Flash-Next path reads (MtpDrafter::load_nextn)
     lamina::GgufDrafter d =
         file("head.gguf", q, {{"blk.48.attn_q.weight", {32, 2}, 0, 1}, {"token_embd.weight", {32, 4}, 0, 2}});
-    CHECK(d.what.find("MTP head") != std::string::npos && !d.read);
+    CHECK(d.what.find("MTP head") != std::string::npos && d.read);
+    CHECK(lamina::drafter_kind((dir / "head.gguf").string()) == lamina::DrafterKind::DraftLayer);
     // a model with its MTP block: its trunk too
     d = file("model.gguf", q, {{"blk.0.attn_q.weight", {32, 2}, 0, 1}, {"blk.48.attn_q.weight", {32, 2}, 0, 2}});
     CHECK(d.what.empty());

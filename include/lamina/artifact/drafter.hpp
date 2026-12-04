@@ -51,8 +51,8 @@ inline std::string drafter_arg(const std::vector<std::string>& args, size_t* at 
 enum class DrafterKind {
     Missing,      ///< no such file or folder
     Other,        ///< no drafter of the kinds below: another GGUF (a model, a projector), another safetensors file
-    DraftLayer,   ///< Qwen3.8-Flash-Next's draft layer: the GGUF
-                  ///< tools/mtp_rt.py writes, or a folder of its earlier layout
+    DraftLayer,   ///< Qwen3.8-Flash-Next's draft layer: the GGUF tools/mtp_rt.py writes, or a folder of its earlier
+                  ///< layout; or a qwen4exp model's MTP block alone (llama.cpp's mtp-*.gguf: Qwen4-35B-A3B's)
     DSpark,       ///< Inkling 2's block drafter: a dflash GGUF with the Markov
                   ///< head's table, or the checkpoint's mtp.safetensors
     DFly2,        ///< Hy4-flash's DFly2: the tencent/Hy4-flash checkpoint's last shard (model.dfly_layers.*)
@@ -68,8 +68,26 @@ inline std::string safetensors_header(const std::string& path) {
     return head;
 }
 
-/// `path`'s kind, from its contents: a GGUF's architecture (and a dflash file's Markov table), a safetensors header's
-/// tensor names, a folder's files
+/// Whether the GGUF `f` of architecture `arch` holds a model's MTP head alone: its next-token layers
+/// (nextn_predict_layers) and no layer of the trunk before them, in one file (llama.cpp's mtp-*.gguf)
+inline bool gguf_mtp_head(const GgufFile& f, const std::string& arch) {
+    const MetaValue* n = f.get(arch + ".nextn_predict_layers");
+    const MetaValue* layers = f.get(arch + ".block_count");
+    const MetaValue* split = f.get("split.count");
+    if (n == nullptr || layers == nullptr || !n->is_int() || !layers->is_int() || n->u == 0 || n->u >= layers->u ||
+        (split != nullptr && split->u > 1))
+        return false;
+    bool any = false, trunk = false;
+    for (const TensorInfo& t : f.tensors())
+        if (t.name.rfind("blk.", 0) == 0) {
+            any = true;
+            trunk = trunk || std::strtoull(t.name.c_str() + 4, nullptr, 10) < layers->u - n->u;
+        }
+    return any && !trunk;
+}
+
+/// `path`'s kind, from its contents: a GGUF's architecture (and a dflash file's Markov table, a qwen4exp file's MTP
+/// head), a safetensors header's tensor names, a folder's files
 inline DrafterKind drafter_kind(const std::string& path) {
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -86,7 +104,7 @@ inline DrafterKind drafter_kind(const std::string& path) {
         const GgufFile f(path);
         const MetaValue* a = f.get("general.architecture");
         if (a == nullptr) return DrafterKind::Other;
-        if (a->s == kDraftLayerArch) return DrafterKind::DraftLayer;
+        if (a->s == kDraftLayerArch || (a->s == "qwen4exp" && gguf_mtp_head(f, a->s))) return DrafterKind::DraftLayer;
         if (a->s == "dflash" && f.find("markov_w1.weight") != nullptr) return DrafterKind::DSpark;
     } catch (const std::exception&) {}
     return DrafterKind::Other;
@@ -95,7 +113,7 @@ inline DrafterKind drafter_kind(const std::string& path) {
 /// The model a drafter of that kind is for, and what it is
 inline const char* drafter_kind_name(DrafterKind k) {
     switch (k) {
-        case DrafterKind::DraftLayer: return "Qwen3.8-Flash-Next's draft layer";
+        case DrafterKind::DraftLayer: return "Qwen3.8-Flash-Next's (or Qwen4-35B-A3B's) draft layer";
         case DrafterKind::DSpark: return "Inkling 2's block drafter (DSpark)";
         case DrafterKind::DFly2: return "Hy4-flash's drafter (DFly2)";
         case DrafterKind::Missing: return "not there";
@@ -127,7 +145,14 @@ struct GgufDrafter {
 inline GgufDrafter gguf_drafter(const std::string& path) {
     GgufDrafter d;
     if (const DrafterKind k = drafter_kind(path); k == DrafterKind::DraftLayer || k == DrafterKind::DSpark) {
-        d.what = k == DrafterKind::DraftLayer ? "Qwen3.8-Flash-Next's draft layer" : "Inkling 2's DSpark";
+        d.what = k == DrafterKind::DSpark ? "Inkling 2's DSpark" : "Qwen3.8-Flash-Next's draft layer";
+        if (k == DrafterKind::DraftLayer) {   // or a qwen4exp model's MTP head (Qwen4-35B-A3B's)
+            try {
+                const GgufFile f(path);
+                if (const MetaValue* a = f.get("general.architecture"); a != nullptr && a->s == "qwen4exp")
+                    d.what = "MTP head, qwen4exp's next-token layers alone";
+            } catch (const std::exception&) {}
+        }
         d.read = true;
         return d;
     }
@@ -146,19 +171,7 @@ inline GgufDrafter gguf_drafter(const std::string& path) {
             d.what = "MTP, architecture " + arch;
         } else {
             // an MTP head: the next-token layers alone, in a file of its own
-            const MetaValue* n = f.get(arch + ".nextn_predict_layers");
-            const MetaValue* layers = f.get(arch + ".block_count");
-            const MetaValue* split = f.get("split.count");
-            if (n != nullptr && layers != nullptr && n->is_int() && layers->is_int() && n->u > 0 && n->u < layers->u &&
-                (split == nullptr || split->u <= 1)) {
-                bool any = false, trunk = false;
-                for (const TensorInfo& t : f.tensors())
-                    if (t.name.rfind("blk.", 0) == 0) {
-                        any = true;
-                        trunk = trunk || std::strtoull(t.name.c_str() + 4, nullptr, 10) < layers->u - n->u;
-                    }
-                if (any && !trunk) d.what = "MTP head, " + arch + "'s next-token layers alone";
-            }
+            if (gguf_mtp_head(f, arch)) d.what = "MTP head, " + arch + "'s next-token layers alone";
             if (d.what.empty() && model_family_from_arch(arch) == ModelFamily::Unknown) {
                 const std::u8string file =
                     std::filesystem::path(std::u8string(path.begin(), path.end())).filename().u8string();
