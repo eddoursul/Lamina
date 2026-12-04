@@ -45,9 +45,13 @@ std::vector<uint8_t> want(const C::NativeFmt& f, int64_t e) {
 }   // namespace
 
 int main() {
+    // unbuffered, and each step said before it runs: a crash on a CI runner shows the step it reached (a pipe's
+    // buffered output is lost with the process)
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("arena_read_test\n");
     std::string err;
     C::NativeFmt f;
+    std::printf("  .. the experts' layout (native_fmt: ggml-cpu's init and its Q5_K probe)\n");
     if (!C::native_fmt(lamina::GgmlType::Q8_0, lamina::GgmlType::Q8_0, kEmbd, kFf, f, err)) {
         std::printf("FAIL the layout: %s\n", err.c_str());
         return 1;
@@ -69,6 +73,7 @@ int main() {
     const std::filesystem::path path = dir / "experts.gguf";
     const auto u8 = path.u8string();
     const std::string file(u8.begin(), u8.end());
+    std::printf("  .. the model file\n");
     {
         const uint64_t E = (uint64_t) kExperts, N = (uint64_t) kEmbd, F = (uint64_t) kFf;
         std::vector<fixture::Tensor> ts(3);
@@ -87,6 +92,7 @@ int main() {
         lamina::core::ArenaExpertSource src;
         src.set_layout(lay);
         src.set_gguf({file});
+        std::printf("  .. the arena opened (the CUDA runtime's host allocation, else pageable memory; the reads)\n");
         const bool open = src.open(1, kExperts, 2, err);
         check(open, "the arena opens (" + (open ? src.note() : err) + ")");
         for (int64_t e = 0; open && e < kExperts; ++e) {
@@ -105,6 +111,7 @@ int main() {
         src.set_layout(lay);
         src.set_gguf({file});
         src.set_vram_only({0, 1, 0});
+        std::printf("  .. the first arena closed; the second opened\n");
         const bool open = src.open(1, kExperts, 2, err);
         check(open, "the arena opens with expert 1 only in VRAM" + (open ? std::string() : " (" + err + ")"));
         if (open) {
