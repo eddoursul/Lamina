@@ -35,8 +35,11 @@ COMPARED = {"mcp.cpp": ("settings_from", "mcp")}
 # the sampling block's keys: kSamplingRules' (params.cpp), by which sampling_defaults_from_config reads it
 RULE = re.compile(r'\{"([a-z_]+)",\s*(?:true|false),')
 # read, and not settings: the config's engine options, the other spelling of mcp_servers, the sampling keys' other
-# spellings (repeat_penalty, repeat_last_n: merged into the table's), and replicas, which a config is refused for
-NOT_SETTINGS = {"args", "mcpServers", "sampling.repeat_penalty", "sampling.repeat_last_n", "replicas"}
+# spellings (repeat_penalty, repeat_last_n: merged into the table's), replicas, which a config is refused for, and the
+# encoder's keys main.cpp sets in its copy of the vision section from the server's media_path and
+# media_allow_private_urls (media_local_files: false where it listens beyond this computer without a media_path)
+NOT_SETTINGS = {"args", "mcpServers", "sampling.repeat_penalty", "sampling.repeat_last_n", "replicas",
+                "vision.media_path", "vision.media_allow_private_urls", "vision.media_local_files"}
 # options taken and not read: a config or a command line of an earlier version may hold them
 NOT_READ = {"vision.model", "lib_dirs"}
 
