@@ -117,6 +117,24 @@ int main() {
             if (a == cudaSuccess) (void) cudaFreeHost(p);
             (void) cudaGetLastError();
         }).join();
+        // as the open makes them: the host allocation on one thread while another asks for the device
+        std::printf("  .. the same on two threads at once (200 rounds)\n");
+        std::thread alloc([] {
+            for (int i = 0; i < 200; ++i) {
+                (void) cudaSetDevice(0);
+                void* p = nullptr;
+                if (cudaHostAlloc(&p, 4096, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess)
+                    (void) cudaFreeHost(p);
+                (void) cudaGetLastError();
+            }
+        });
+        for (int i = 0; i < 200; ++i) {
+            int d = 0;
+            (void) cudaGetDevice(&d);
+            (void) cudaGetLastError();
+        }
+        alloc.join();
+        std::printf("     done\n");
     }
     // then the open's other steps alone: the tensors found, pageable memory locked, the slices read on two threads
     {
