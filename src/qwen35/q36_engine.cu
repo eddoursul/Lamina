@@ -37,8 +37,13 @@ void Engine::make_attention() {
     for (int r = 1; r <= kVerify; ++r)   // the decode attention's shared memory: past 48 KB from 3 rows
         CK(cudaFuncSetAttribute(kAttnDec[m->kv_q8][r - 1], cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 (int) attn_dec_smem((int) (g.n_head / g.n_head_kv), r)));
-    CK(cudaFuncSetAttribute(kFaPrompt[m->kv_q8][g.n_head / g.n_head_kv - 1],
-                            cudaFuncAttributeMaxDynamicSharedMemorySize, (int) q36a::smem_bytes(m->kv_q8)));
+    const FaPrompt fa = kFaPrompt[m->kv_q8][g.n_head / g.n_head_kv - 1];
+    CK(cudaFuncSetAttribute(fa, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) q36a::smem_bytes(m->kv_q8)));
+    // the prompt attention's blocks at once: its registers and shared memory against the card's SMs
+    int per_sm = 0, sms = 0;
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, fa, q36a::kThreads, q36a::smem_bytes(m->kv_q8)));
+    CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    fa_slots = per_sm * sms;
     att_rows = (int) (g.n_head * std::min<int64_t>((int64_t) T, kGemmT));   // the decode branch's rows
     pacc = dzero<float>((size_t) att_rows * n_chunk * g.head_dim);
     pm = dzero<float>((size_t) att_rows * n_chunk);
@@ -432,10 +437,21 @@ void Engine::mixer_attention(const Layer& L, size_t li, int T, int64_t p0, const
         qg, kx, vx, L.q_norm, L.k_norm, q, gate, rows_mode ? nullptr : kc[li], rows_mode ? nullptr : vc[li], H, HKV, HD,
         m->n_rot, dpos, ctx, m->rope_base, m->eps, d_delta, mtab_now, rs, m->kv_q8);
     if (T > kGemmT) {
-        // a prompt chunk: flash attention on the tensor cores (q36_attn.cuh), the output gated
-        const int G = H / HKV, tt = q36a::kRows / G;
-        kFaPrompt[m->kv_q8][G - 1]<<<dim3((T + tt - 1) / tt, HKV), q36a::kThreads, q36a::smem_bytes(m->kv_q8), st>>>(
-            q, kc[li], vc[li], gate, att, T, H, ctx, (int) p0, 1.0f / sqrtf((float) HD));
+        // a prompt chunk: flash attention on the tensor cores (q36_attn.cuh), the output gated; at depth each block's
+        // cells in the parts that fill the card's waves best, joined after
+        const int G = H / HKV, tt = q36a::kRows / G, bx = (T + tt - 1) / tt;
+        const size_t rows = (size_t) T * H;
+        const int np = q36a::parts_for(bx * HKV, fa_slots, q36a::parts_room(fa_scratch_n, rows), (int) p0, T);
+        q36a::Parts parts;
+        if (np > 1) {   // part 0 in att itself
+            parts.o0 = att;
+            parts.o = fa_scratch;
+            parts.m = parts.o + (size_t) (np - 1) * rows * HD;
+            parts.l = parts.m + (size_t) np * rows;
+        }
+        kFaPrompt[m->kv_q8][G - 1]<<<dim3(bx, HKV, np), q36a::kThreads, q36a::smem_bytes(m->kv_q8), st>>>(
+            q, kc[li], vc[li], gate, att, T, H, ctx, (int) p0, 1.0f / sqrtf((float) HD), parts);
+        if (np > 1) q36a::k_fa_merge<<<T * H, HD, 0, st>>>(parts, np, T * H, gate, att);
     } else {
         // flash-decoding over 256-cell chunks (k_attn_dec); the chunk grid covers every cell a row can see
         // (graph mode: the whole context, past-the-end chunks return at once)

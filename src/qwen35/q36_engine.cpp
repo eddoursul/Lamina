@@ -205,6 +205,9 @@ void Engine::make_activations() {
     eparts = dzero<float>(T * Kp * N);
     moe_out = dzero<float>(T * N);
     sg = dzero<float>(T * FW);
+    // the prompt attention's parts (q36a::Parts) in the larger of the two, which the layer fills after its attention
+    fa_scratch_n = std::max(T * Kp * N, T * (size_t) FW);
+    fa_scratch = T * Kp * N >= T * (size_t) FW ? eparts : sg;
     su = dzero<float>(T * FW);
     shh = dzero<float>(T * FW);
     sy = dzero<float>(T * N);

@@ -149,8 +149,13 @@ struct Engine {
     float *pacc, *pm, *pl, *amv;
     int32_t* ami;
     int n_chunk = 0, att_rows = 0;   // the decode attention's partials: att_rows query rows x n_chunk chunks
-    std::vector<float*> conv, S;     // per layer: the CURRENT session's (select)
-    std::vector<__half*> kc, vc;     // per layer, FP16; the MTP block's K / V at index n_layers
+    // the prompt attention's parts (q36a::parts_for): the blocks the device runs at once, and the scratch of their
+    // outputs, a buffer the layer leaves free while its attention runs (the experts' rows, or the dense FFN's)
+    int fa_slots = 0;
+    float* fa_scratch = nullptr;
+    size_t fa_scratch_n = 0;       // floats
+    std::vector<float*> conv, S;   // per layer: the CURRENT session's (select)
+    std::vector<__half*> kc, vc;   // per layer, FP16; the MTP block's K / V at index n_layers
     // verify windows (T <= kVerify): the GDN inputs of every row per layer, kept for the commit
     static constexpr int kVerify = 8;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;

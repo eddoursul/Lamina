@@ -351,7 +351,8 @@ constexpr AttnDec kAttnDec[2][8] = {
      k_attn_dec<6, false>, k_attn_dec<7, false>, k_attn_dec<8, false>},
     {k_attn_dec<1, true>, k_attn_dec<2, true>, k_attn_dec<3, true>, k_attn_dec<4, true>, k_attn_dec<5, true>,
      k_attn_dec<6, true>, k_attn_dec<7, true>, k_attn_dec<8, true>}};
-using FaPrompt = void (*)(const float*, const __half*, const __half*, const float*, float*, int, int, int, int, float);
+using FaPrompt = void (*)(const float*, const __half*, const __half*, const float*, float*, int, int, int, int, float,
+                          q36a::Parts);
 // [q8_0 K / V][query heads a KV head - 1]
 constexpr FaPrompt kFaPrompt[2][8] = {
     {q36a::k_fa_prompt<1, false>, q36a::k_fa_prompt<2, false>, q36a::k_fa_prompt<3, false>, q36a::k_fa_prompt<4, false>,

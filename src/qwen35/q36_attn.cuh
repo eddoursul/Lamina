@@ -15,6 +15,7 @@
 
 #include <cuda_fp16.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -88,13 +89,43 @@ __device__ __forceinline__ void raw_store(__half* k16, __half* v16, const uint8_
         }
 }
 
+/// A chunk's attention in parts of each block's tiles (grid z, parts_for): part z's outputs before the division (part
+/// 0's in o0, the output's own buffer; the others' in o), its rows' maxima of the scores times scale * log2(e) (m) and
+/// their sums (l), row r = token * H + head; k_fa_merge joins them.  o0 null: one part, the outputs themselves.
+struct Parts {
+    float* o0 = nullptr;   // [T * H][kHD]
+    float* o = nullptr;    // [parts - 1][T * H][kHD]
+    float* m = nullptr;    // [parts][T * H]
+    float* l = nullptr;    // [parts][T * H]
+};
+constexpr int kMaxParts = 4;
+constexpr double kPartCost = 0.02;   // a part's cost against the share of the waves it fills (the merge, Q's loads)
+/// The parts the scratch of `floats` holds for `rows` (T * H) rows: part 0 in the output, each other part's outputs
+/// and every part's maxima and sums in the scratch
+inline int parts_room(size_t floats, size_t rows) { return (int) ((floats + rows * kHD) / (rows * (kHD + 2))); }
+/// The parts the blocks of a chunk take: 1, or where a chunk at depth (p0 >= T: its blocks' cells about equal, the
+/// longest first no longer filling the last wave) leaves the device's last wave of `slots` blocks partly empty, the
+/// count up to `most` that fills its waves best for its cost
+inline int parts_for(int blocks, int slots, int most, int p0, int T) {
+    if (slots <= 0 || blocks <= 0 || p0 < T) return 1;
+    auto score = [&](int s) {   // the waves' share the blocks of s parts fill, less the parts' cost
+        const int64_t b = (int64_t) blocks * s;
+        return (double) b / (double) ((b + slots - 1) / slots * slots) - kPartCost * (s - 1);
+    };
+    int best = 1;
+    for (int s = 2; s <= std::min(most, kMaxParts); ++s)
+        if (score(s) > score(best)) best = s;
+    return best;
+}
+
 /// A prompt chunk's attention: T tokens at positions p0 + t, the cache (FP16, [HKV][ctx][256], or q8_0 rows with Q8)
-/// holding every cell up to p0 + T - 1, queries q and gates [T][H][256] (FP32).  grid (ceil(T / (kRows / G)), HKV),
-/// block kThreads, shared smem_bytes(Q8).
+/// holding every cell up to p0 + T - 1, queries q and gates [T][H][256] (FP32).  grid (ceil(T / (kRows / G)), HKV,
+/// parts), block kThreads, shared smem_bytes(Q8).
 template <int G, bool Q8>
-__global__ void __launch_bounds__(kThreads, 1)
-k_fa_prompt(const float* __restrict__ q, const __half* __restrict__ kc, const __half* __restrict__ vc,
-            const float* __restrict__ gate, float* __restrict__ out, int T, int H, int ctx, int p0, float scale) {
+__global__ void __launch_bounds__(kThreads, 1) k_fa_prompt(const float* __restrict__ q, const __half* __restrict__ kc,
+                                                           const __half* __restrict__ vc,
+                                                           const float* __restrict__ gate, float* __restrict__ out,
+                                                           int T, int H, int ctx, int p0, float scale, Parts parts) {
     constexpr int TT = kRows / G;   // tokens a block
     extern __shared__ __align__(16) unsigned char fa_raw[];
     Smem& sm = *reinterpret_cast<Smem*>(fa_raw);
@@ -125,6 +156,9 @@ k_fa_prompt(const float* __restrict__ q, const __half* __restrict__ kc, const __
     }
     const int n_cells = p0 + min(t0 + TT, T);   // the block's last token sees the cells below this
     const int n_tiles = (n_cells + kBc - 1) / kBc;
+    // this part's tiles [it0, it1) of the block's
+    const int np = (int) gridDim.z, z = (int) blockIdx.z;
+    const int it0 = (int) ((int64_t) n_tiles * z / np), it1 = (int) ((int64_t) n_tiles * (z + 1) / np);
     const int open = p0 + t0;   // every row sees the cells up to this one: a tile below it needs no mask
     const __half* kh = kc + (size_t) kvh * ctx * kHD;
     const __half* vh = vc + (size_t) kvh * ctx * kHD;
@@ -135,26 +169,32 @@ k_fa_prompt(const float* __restrict__ q, const __half* __restrict__ kc, const __
     float o[32][4];   // n-tile n: dims 8 n .. + 7 of rows rA (0, 1) and rB (2, 3)
 #pragma unroll
     for (int n = 0; n < 32; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
-    float d[2][kRawPer];   // q8_0: the scales of this thread's raw pieces
-    if constexpr (Q8) {
-        raw_load(raw, kq, vq, min(kBc, n_cells), d);
-        cp_commit();
-        cp_wait<0>();
-        raw_store(sm.k[0], sm.v[0], raw, d);
-        if (n_tiles > 1) raw_load(raw, kq + (size_t) kBc * kQ8Row, vq + (size_t) kBc * kQ8Row, n_cells - kBc, d);
-        cp_commit();
-    } else {
-        fa64::load_tile<kHD, kHD>(sm.k[0], kh, min(kBc, n_cells));
-        fa64::load_tile<kHD, kHD>(sm.v[0], vh, min(kBc, n_cells));
-        cp_commit();
-        cp_wait<0>();
+    float d[2][kRawPer];        // q8_0: the scales of this thread's raw pieces
+    const int b0 = it0 * kBc;   // the part's first cell
+    if (it0 < it1) {
+        if constexpr (Q8) {
+            raw_load(raw, kq + (size_t) b0 * kQ8Row, vq + (size_t) b0 * kQ8Row, min(kBc, n_cells - b0), d);
+            cp_commit();
+            cp_wait<0>();
+            raw_store(sm.k[0], sm.v[0], raw, d);
+            if (it0 + 1 < it1) {
+                const int nb = b0 + kBc;
+                raw_load(raw, kq + (size_t) nb * kQ8Row, vq + (size_t) nb * kQ8Row, n_cells - nb, d);
+            }
+            cp_commit();
+        } else {
+            fa64::load_tile<kHD, kHD>(sm.k[0], kh + (size_t) b0 * kHD, min(kBc, n_cells - b0));
+            fa64::load_tile<kHD, kHD>(sm.v[0], vh + (size_t) b0 * kHD, min(kBc, n_cells - b0));
+            cp_commit();
+            cp_wait<0>();
+        }
     }
     __syncthreads();
-    for (int it = 0; it < n_tiles; ++it) {
-        const int st = it & 1, base = it * kBc;
+    for (int it = it0; it < it1; ++it) {
+        const int st = (it - it0) & 1, base = it * kBc;
         if constexpr (!Q8) {   // the next tile into the other stage, read last before the barrier that ended the tile
                                // before
-            if (it + 1 < n_tiles) {
+            if (it + 1 < it1) {
                 const int nb = base + kBc, n = min(kBc, n_cells - nb);
                 fa64::load_tile<kHD, kHD>(sm.k[st ^ 1], kh + (size_t) nb * kHD, n);
                 fa64::load_tile<kHD, kHD>(sm.v[st ^ 1], vh + (size_t) nb * kHD, n);
@@ -229,10 +269,10 @@ k_fa_prompt(const float* __restrict__ q, const __half* __restrict__ kc, const __
                 mma16816(o[2 * n2 + 1], pa[kk], b[2], b[3]);
             }
         if constexpr (Q8) {   // the next tile's pieces into the other stage, the one after it into the raw stage
-            if (it + 1 < n_tiles) {
+            if (it + 1 < it1) {
                 cp_wait<0>();
                 raw_store(sm.k[st ^ 1], sm.v[st ^ 1], raw, d);
-                if (it + 2 < n_tiles) {
+                if (it + 2 < it1) {
                     const int nb = base + 2 * kBc;
                     raw_load(raw, kq + (size_t) nb * kQ8Row, vq + (size_t) nb * kQ8Row, n_cells - nb, d);
                 }
@@ -248,6 +288,25 @@ k_fa_prompt(const float* __restrict__ q, const __half* __restrict__ kc, const __
     lA += __shfl_xor_sync(0xffffffffu, lA, 2);
     lB += __shfl_xor_sync(0xffffffffu, lB, 1);
     lB += __shfl_xor_sync(0xffffffffu, lB, 2);
+    if (parts.o0 != nullptr) {                  // a part's: the outputs before the division, the rows' maxima and sums
+        const size_t pz = (size_t) z * T * H;   // the part's rows
+        float* const po = z == 0 ? parts.o0 : parts.o + (pz - (size_t) T * H) * kHD;
+#pragma unroll
+        for (int n = 0; n < 32; ++n) {
+            const int dn = n * 8 + 2 * tig;
+            if (okA) *reinterpret_cast<float2*>(po + qA + dn) = make_float2(o[n][0], o[n][1]);
+            if (okB) *reinterpret_cast<float2*>(po + qB + dn) = make_float2(o[n][2], o[n][3]);
+        }
+        if (tig == 0 && okA) {
+            parts.m[pz + qA / kHD] = mA;
+            parts.l[pz + qA / kHD] = lA;
+        }
+        if (tig == 0 && okB) {
+            parts.m[pz + qB / kHD] = mB;
+            parts.l[pz + qB / kHD] = lB;
+        }
+        return;
+    }
     const float iA = lA > 0.f ? 1.f / lA : 0.f, iB = lB > 0.f ? 1.f / lB : 0.f;
 #pragma unroll
     for (int n = 0; n < 32; ++n) {
@@ -263,6 +322,27 @@ k_fa_prompt(const float* __restrict__ q, const __half* __restrict__ kc, const __
                 make_float2(o[n][2] * iB / (1.0f + expf(-g.x)), o[n][3] * iB / (1.0f + expf(-g.y)));
         }
     }
+}
+
+/// The parts joined: row blockIdx.x's outputs, each part's weighted by 2^(its maximum - the largest), divided by the
+/// weighted sums, times sigmoid(gate), into `out` (part 0's buffer may be it: a thread reads its value first).
+/// `rows`: T * H.  grid (rows), block kHD.
+__global__ void __launch_bounds__(kHD) k_fa_merge(Parts parts, int n_parts, int rows, const float* __restrict__ gate,
+                                                  float* out) {
+    const int r = (int) blockIdx.x, d = (int) threadIdx.x;
+    float mx = -INFINITY;
+    for (int z = 0; z < n_parts; ++z) mx = fmaxf(mx, parts.m[(size_t) z * rows + r]);
+    float l = 0.f, o = 0.f;
+    for (int z = 0; z < n_parts; ++z) {
+        const float mz = parts.m[(size_t) z * rows + r];
+        if (mz == -INFINITY) continue;   // (a part of no cell)
+        const float w = ex2(mz - mx);
+        l += parts.l[(size_t) z * rows + r] * w;
+        const float* oz = z == 0 ? parts.o0 : parts.o + (size_t) (z - 1) * rows * kHD;
+        o += oz[(size_t) r * kHD + d] * w;
+    }
+    const size_t i = (size_t) r * kHD + d;
+    out[i] = (l > 0.f ? o / l : 0.f) / (1.0f + expf(-gate[i]));
 }
 
 }   // namespace q36a
