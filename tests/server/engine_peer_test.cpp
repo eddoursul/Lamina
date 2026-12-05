@@ -253,7 +253,8 @@ int main() {
     CHECK(near(got.smp.temperature, 0.7f) && near(got.smp.top_p, 0.9f) && got.smp.top_k == 20);
     CHECK(near(got.smp.min_p, 0.05f) && near(got.smp.repeat, 1.1f) && near(got.smp.freq, 0.2f));
     CHECK(near(got.smp.present, 0.3f) && got.smp.last_n == 32 && got.smp.seed == 42);
-    CHECK(own == (std::map<std::string, std::string>{{"score", "5:7"}, {"lora", "0.5,1.0"}, {"ckpt", "0"}}));
+    CHECK(got.score == std::vector<int32_t>({5, 7}));
+    CHECK(own == (std::map<std::string, std::string>{{"lora", "0.5,1.0"}, {"ckpt", "0"}}));
     CHECK(tokens == std::vector<int32_t>({10, 11}));
     lamina::DoneFigures fig = eng.last_figures();
     CHECK(fig.generated == 2 && fig.prompt_tokens == 3);
