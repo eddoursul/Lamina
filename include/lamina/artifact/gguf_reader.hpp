@@ -541,6 +541,17 @@ public:
             if (const int64_t id = token_id(text); id >= 0) ids.insert(id);
         return {ids.begin(), ids.end()};
     }
+    /// The vocabulary's control and user-defined tokens (tokenizer.ggml.token_type's: Qwen's turns, thinking and
+    /// tool-call tags), ascending; none where the file has no token types
+    std::vector<int32_t> special_ids() const {
+        constexpr uint64_t kControl = 3, kUserDefined = 4;   // llama.cpp's token types
+        std::vector<uint64_t> types;
+        std::vector<int32_t> ids;
+        if (!numbers("tokenizer.ggml.token_type", &types)) return ids;
+        for (size_t i = 0; i < types.size(); ++i)
+            if (types[i] == kControl || types[i] == kUserDefined) ids.push_back((int32_t) i);
+        return ids;
+    }
     /// Qwen's chat grammar's tokens in this vocabulary, by their text
     ChatTokens chat_tokens() const {
         return {token_id("<|im_start|>"), token_id("<|im_end|>"), token_id("<|image_pad|>"), token_id("<|video_pad|>")};

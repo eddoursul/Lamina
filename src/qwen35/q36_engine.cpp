@@ -1090,6 +1090,7 @@ int Engine::spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::ve
     const int T0 = (int) fix.size() + 1;   // the redo rows and the row of x
     sync_all();
     L.on();
+    L.draft_wide = since_out < kWideSpan;   // (the text's last tokens left the draft head's subset)
     float* seeds = L.mtp_seed();
     if (mtp) {
         // rows of the first MTP call: (hmain row i, fix[i]) at positions pos - fix.size() + i, then (hlast, x) at
@@ -1134,7 +1135,9 @@ int Engine::spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::ve
         CK(cudaMemcpyAsync(L.pos0_m, L.hpin + 1, 4, cudaMemcpyHostToDevice, L.st));
         CK(cudaMemcpyAsync(seeds, L.hmtp + (size_t) last_row * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, L.st));
         last_row = 0;
-        if (L.mtp_graph) L.graph_run(L.gs().gm1, [&] { L.forward_mtp(1, pos() + d, seeds, true, L.use_graph); });
+        if (L.mtp_graph)
+            L.graph_run(L.draft_wide ? L.gs().gm1w : L.gs().gm1,
+                        [&] { L.forward_mtp(1, pos() + d, seeds, true, L.use_graph); });
         else L.forward_mtp(1, pos() + d, seeds, true, false);
         take(d);
     }
@@ -1163,6 +1166,8 @@ int Engine::spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::ve
     if (cancel != nullptr && cancel->load()) a = 0;
     for (int i = 0; i <= a; ++i) picks[i] = L.hpin[2 + i];
     on();
+    note_token(x_tok);   // the rows kept join the text
+    for (int i = 0; i < a; ++i) note_token(drafts[(size_t) i]);
     commit(a + 1);
     if (mtp) {   // (the seed of the block's next call)
         L.on();

@@ -384,6 +384,10 @@ __global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl
 
 /// *p = v (a position for the stream's next kernels, without the pinned staging a later chunk would reuse)
 __global__ void k_set_i32(int32_t* p, int32_t v) { *p = v; }
+/// A draft pick past the head's first n0 rows: a gathered row, its token's id
+__global__ void k_pick_tail(int32_t* pick, int n0, const int32_t* ids) {
+    if (*pick >= n0) *pick = ids[*pick - n0];
+}
 
 /// The prompt's routed entries sorted by expert for MMQ: bounds[x] .. bounds[x + 1] are expert x's rows; sorted row r
 /// holds entry dst[r] (= t * K + k, the row of the per-slot outputs) of token src[r].  The order inside an expert is

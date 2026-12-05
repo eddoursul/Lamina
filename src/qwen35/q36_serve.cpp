@@ -1114,6 +1114,7 @@ struct Serve {
         r.d0 = Clock::now();
         r.looked0 = E.looked;
         if (!r.adm) E.look_start(r.hist);
+        E.note_text(r.hist);         // (the draft head's subset or the whole vocabulary)
         if (!r.rq.score.empty()) {   // score=: the ids' log-probabilities from the logits the prompt left
             std::vector<float> row;
             E.host_logits(row);
@@ -1693,6 +1694,7 @@ void start(Args& o, const Model& m, std::vector<std::unique_ptr<Engine>>& stages
     E.bmtp = o.batch_mtp && E.n_sess > 1 && E.mtp_d > 0;
     if (o.batch_mtp && !E.bmtp)
         std::fprintf(stderr, "lamina: --batch-mtp needs --batch N (2 or more) and --drafts-per-step N: ignored\n");
+    if (E.mtp_d > 0) stages.back()->draft_tail();   // (the head's stage: the special tokens' rows past draft_n)
     if (o.warm) E.warmup();
 }
 
@@ -1777,6 +1779,7 @@ int generate(Engine& E, const Model& m, Args& o) {
         std::vector<int32_t> fix, drafts, text(prompt);   // (text: the prompt, then each token decided)
         int32_t picks[16];
         E.look_start(text);
+        E.note_text(text);
         int nx = follow.empty() ? E.greedy() : follow[0];
         while ((int) gen.size() < o.n_gen) {
             gen.push_back(nx);

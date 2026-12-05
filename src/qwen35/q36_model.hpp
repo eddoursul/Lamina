@@ -120,8 +120,9 @@ struct Model {
     Mat eh_proj;
     const float *mtp_enorm = nullptr, *mtp_hnorm = nullptr, *mtp_shnorm = nullptr;
     int64_t top_k = 8;
-    std::vector<int64_t> end_ids;   // the tokens an answer ends with (GgufFile::end_ids)
-    lamina::ChatTokens chat;        // the chat grammar's tokens: the checkpoints' turns, the pictures' pads
+    std::vector<int64_t> end_ids;       // the tokens an answer ends with (GgufFile::end_ids)
+    lamina::ChatTokens chat;            // the chat grammar's tokens: the checkpoints' turns, the pictures' pads
+    std::vector<int32_t> special_ids;   // the control and user-defined tokens, ascending (the draft head's tail)
     float eps = 1e-6f, rope_base = 1e7f;
     int n_rot = 64;
     std::vector<Layer> layers;

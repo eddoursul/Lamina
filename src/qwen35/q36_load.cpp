@@ -496,6 +496,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     if (const lamina::MetaValue* v = gm.meta().get(p + "rope.dimension_count")) m.n_rot = (int) v->u;
     m.end_ids = gm.meta().end_ids();
     m.chat = gm.meta().chat_tokens();
+    m.special_ids = gm.meta().special_ids();
     // each adapter against the model, from their headers, before anything is placed (lamina check says the same)
     for (const LoraSpec& sp : lora_specs) {
         try {
