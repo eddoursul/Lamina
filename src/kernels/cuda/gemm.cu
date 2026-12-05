@@ -245,7 +245,8 @@ gp::Device describe(int dev) {
     d.mem_khz = attr(cudaDevAttrMemoryClockRate);
     d.bus_bits = attr(cudaDevAttrGlobalMemoryBusWidth);
     cudaDeviceProp p{};
-    if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) std::snprintf(d.name, sizeof d.name, "%s", p.name);
+    if (cudaGetDeviceProperties(&p, dev) == cudaSuccess)
+        std::snprintf(d.name, sizeof d.name, "%.*s", (int) sizeof d.name - 1, p.name);
     else (void) cudaGetLastError();
     probe_rates(d.mma, d.ffma);
     for (int i = 0; i < gp::kTcCount; ++i) d.tc_blocks[i] = kTcRun[i].blocks();
