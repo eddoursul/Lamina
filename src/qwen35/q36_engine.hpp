@@ -768,9 +768,12 @@ struct Engine {
     /// (the server's hand-over of a stopped request to a batch slot) reuses it instead of reading them again.
     /// `look` (non-empty): prompt lookup's drafts, in the MTP chain's place (the block's first call still fills its
     /// cache, without its head); without the MTP block (mtp_d 0) the window of x and those drafts alone.
+    /// `follow` (generate mode's --spec-follow): the text's D + 1 tokens after x, the rows' picks in place of the
+    /// window's, so that the drafts are judged against one text whatever the settings.
     int spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::vector<int32_t>& drafts, int32_t* picks,
                   const std::atomic<bool>* cancel = nullptr, const lamina::kernels::SamplerParams* sp = nullptr,
-                  const std::vector<int32_t>* hist = nullptr, const std::vector<int32_t>* look = nullptr);
+                  const std::vector<int32_t>* hist = nullptr, const std::vector<int32_t>* look = nullptr,
+                  const int32_t* follow = nullptr);
 
     /// The first prompt after load ran at about half speed (pp4096 rep 0: ~1770 tok/s against ~3290): the GPU's code
     /// objects and the decode graph are made on first use.  A throw-away prompt of one

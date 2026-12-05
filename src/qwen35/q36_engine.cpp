@@ -1076,7 +1076,7 @@ bool Engine::kv_from(int src, int64_t cells) {
 
 int Engine::spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::vector<int32_t>& drafts, int32_t* picks,
                       const std::atomic<bool>* cancel, const lamina::kernels::SamplerParams* sp,
-                      const std::vector<int32_t>* hist, const std::vector<int32_t>* look) {
+                      const std::vector<int32_t>* hist, const std::vector<int32_t>* look, const int32_t* follow) {
     const int N = (int) m->g.n_embd;
     Engine& L = *lst;   // the MTP block, the picks and hlast are the last stage's
     lora_rows(nullptr, 0);
@@ -1154,6 +1154,7 @@ int Engine::spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::ve
         L.sampler.pick(*sp, L.logits, T, (int) m->g.n_vocab, pos() + 1, hist->data(), (int64_t) hist->size() - 1,
                        hpin + 16, L.st, L.hpin + 2);
     }
+    if (follow != nullptr) std::copy(follow, follow + T, L.hpin + 2);
     int a = 0;
     while (a < D && L.hpin[2 + a] == drafts[(size_t) a]) ++a;
     if (cancel != nullptr && cancel->load()) a = 0;

@@ -295,8 +295,8 @@ const std::vector<OptionHelp>& engine_options() {
         {"--min-p", "F", 0, "Flash-Next and Inkling 2: min_p (default 0)"},
         {"--seed", "N", 0, "Flash-Next and Inkling 2: the sampler's seed (default 0; Flash-Next: from the clock)"},
         {"--spec-follow", "PATH", 0,
-         "Flash-Next: emit this continuation (token ids) and keep the drafts that match it, so that settings and "
-         "builds compare on one text"},
+         "Flash-Next, Qwen3.6 and Qwen3.8-27B: emit this continuation (token ids) and keep the drafts that match "
+         "it, so that settings and builds compare on one text"},
         {"--force", "IDS", 0,
          "Qwen3.6, Qwen3.8-27B, Hy4-flash and Inkling 2: run along these tokens instead of the model's picks"},
         {"--emb", "FILE", 0,

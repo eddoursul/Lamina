@@ -1324,6 +1324,7 @@ int serve(Engine& E, const CacheOpts& cache) {
 /// The engine's command line (run_engine's parse: lamina-engine's flag names where they mean the same thing)
 struct Args {
     std::string model, tokens, force, dump_full, emb_file, kv = "fp16";
+    std::string follow;   // --spec-follow: generate mode's drafts judged against these ids (a file's text)
     int ctx = kCtxDefault, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0,
         hybrid_rows = 128;
     bool ctx_auto = false;   // --max-context auto: the trained context, or the longest the GPUs hold (plan_stages)
@@ -1387,7 +1388,12 @@ int parse_args(int argc, char** argv, Args& o) {
             }
         } else if (a == "--n") o.n_gen = std::atoi(next().c_str());
         else if (a == "--force") o.force = next();
-        else if (a == "--emb")
+        else if (a == "--spec-follow") {
+            if (const std::string e = lamina::program::read_tokens_file(next(), o.follow); !e.empty()) {
+                std::fprintf(stderr, "lamina: --spec-follow: %s\n", e.c_str());
+                return 2;
+            }
+        } else if (a == "--emb")
             o.emb_file = next();   // --tokens with pictures: a lamina-vision file (the ids carry <|image_pad|> runs)
         else if (a == "--dump-full-logits") o.dump_full = next();
         else if (a == "--bench-pp") o.bench_pp = std::atoi(next().c_str());
@@ -1735,6 +1741,15 @@ int generate(Engine& E, const Model& m, Args& o) {
         std::fprintf(stderr, "lamina: %s\n", e.c_str());
         return 2;
     }
+    // --spec-follow: the text the drafted run emits (the model's picks left aside), the run as long as it at most
+    std::vector<int32_t> follow;
+    if (std::string e; !o.follow.empty() && (!lamina::program::parse_id_list(o.follow.c_str(), follow, e) ||
+                                             follow.empty() || E.mtp_d <= 0 || !forced.empty())) {
+        std::fprintf(stderr, "lamina: --spec-follow takes a list of ids, with --drafts-per-step and no --force%s%s\n",
+                     e.empty() ? "" : ": ", e.c_str());
+        return 2;
+    }
+    if (!follow.empty()) o.n_gen = std::min(o.n_gen, (int) follow.size());
     FILE* ff = o.dump_full.empty() ? nullptr : std::fopen(o.dump_full.c_str(), "wb");
     std::vector<float> lg;
     std::vector<int32_t> gen;
@@ -1762,15 +1777,19 @@ int generate(Engine& E, const Model& m, Args& o) {
         std::vector<int32_t> fix, drafts, text(prompt);   // (text: the prompt, then each token decided)
         int32_t picks[16];
         E.look_start(text);
-        int nx = E.greedy();
+        int nx = follow.empty() ? E.greedy() : follow[0];
         while ((int) gen.size() < o.n_gen) {
             gen.push_back(nx);
             text.push_back(nx);
             if ((int) gen.size() >= o.n_gen) break;
+            // following: the window's rows take the text's tokens after x, as many drafts as it has tokens left
+            const size_t k = gen.size();
+            const int64_t left = follow.empty() ? INT64_MAX : (int64_t) (follow.size() - 1 - k);
             std::vector<int32_t> look = E.look_up(text, text.size() - 1, nx, E.mtp_d);
-            if ((int64_t) look.size() > E.ctx - E.pos() - 1)
-                look.resize((size_t) std::max<int64_t>(0, E.ctx - E.pos() - 1));
-            const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, nullptr, nullptr, nullptr, &look);
+            const int64_t cap = std::min<int64_t>(E.ctx - E.pos() - 1, left);
+            if ((int64_t) look.size() > cap) look.resize((size_t) std::max<int64_t>(0, cap));
+            const int a = E.spec_step(nx, fix, (int) std::min<int64_t>(E.mtp_d, left), drafts, picks, nullptr, nullptr,
+                                      nullptr, &look, follow.empty() ? nullptr : follow.data() + k);
             offered += (long long) drafts.size();
             accepted += a;
             fix.assign(drafts.begin(), drafts.begin() + a);

@@ -455,7 +455,7 @@ generates from token ids. `--serve` and `--vision` are the protocol used by the 
 | `--max-new N` (`--n`) | every model (`--n` on Hy4-flash and Inkling 2) | Tokens to generate (Flash-Next 16, the others 64). |
 | `--stop-eos`, `--eos-ids LIST` | Flash-Next | Stop at an end-of-turn token (`--serve` always does), or at these. |
 | `--temperature F`, `--top-p F`, `--top-k N`, `--min-p F`, `--seed N` | Flash-Next, Inkling 2 | Generate mode's sampling (greedy by default). |
-| `--spec-follow PATH` | Flash-Next | Emit this continuation (token ids) and keep the drafts that match it, so that settings and builds compare on one text. |
+| `--spec-follow PATH` | Flash-Next, Qwen3.6, Qwen3.8-27B | Emit this continuation (token ids) and keep the drafts that match it, so that settings and builds compare on one text. |
 | `--force IDS`, `--dump-full-logits F`, `--emb FILE` | Qwen3.6, Qwen3.8-27B, Hy4-flash, Inkling 2 | Run along these tokens, write every row's logits, take a picture's rows (parity runs against llama.cpp). |
 | `--bench-pp N`, `--bench-tg N` | Qwen3.6, Qwen3.8-27B | A prompt of N tokens read and N tokens generated, timed. |
 | `--no-graph` (`--no-token-graph`) | Qwen3.6, Qwen3.8-27B, Hy4-flash, Inkling 2 | Every kernel launched each step instead of the step's captured graph (slower). |
