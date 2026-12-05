@@ -33,8 +33,8 @@ the issue when there is one. For a large change or a new default, open an issue 
 - **Speed.** Before and after on the same PC and the same fixed text, several runs in both orders, with every changed
   setting named; the runs themselves, not only the best. Long prompts and long conversations come first: a gain on
   short texts alone does not decide a default.
-- **Tests.** The engine builds without warnings (GitHub's builds take `-DLAMINA_WERROR=ON`: a C++ warning is an
-  error); the test suite builds with `build.bat native -DLAMINA_BUILD_TESTS=ON` (`./build.sh native
+- **Tests.** The engine builds without warnings (GitHub's builds take `-DLAMINA_WERROR=ON`: a C++ warning, or one of
+  nvcc's, is an error); the test suite builds with `build.bat native -DLAMINA_BUILD_TESTS=ON` (`./build.sh native
   -DLAMINA_BUILD_TESTS=ON`) and runs with `ctest --test-dir build`. The server's and the tools' tests run from the
   clone's folder: `python -m unittest discover -s tests/server` (with `LAMINA_TEST_GGUF` naming a Flash-Next GGUF, its
   first shard or its metadata alone, `python tools/gguf_header.py <file or URL> <out.gguf>`: the server answers

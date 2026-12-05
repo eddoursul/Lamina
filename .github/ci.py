@@ -10,7 +10,7 @@ and the compilers' warnings as errors, the tests that need no GPU, and the relea
                                                  CUDA_PATH and PATH for the later steps; elsewhere CUDACXX names it)
     python .github/ci.py build                  build-portable/: every program and test, and the image encoder (the
                                                  portable preset: the release's GPUs, for other PCs), a C++ warning
-                                                 an error (LAMINA_WERROR)
+                                                 or nvcc's an error (LAMINA_WERROR)
     python .github/ci.py test                   the tests that need no GPU: ctest -L cpu, the ISA guard on the CPU
                                                  kernels (x64 Linux), the tools' unit tests, the server's on its mock
                                                  engine (tests/server)

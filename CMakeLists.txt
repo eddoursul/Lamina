@@ -195,7 +195,9 @@ if(LAMINA_WERROR)
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<BOOL:${MSVC}>>:/WX>
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:${MSVC}>>>:-Werror>
     # the CUDA sources' host code too (their /W4 above): a warning there printed and passed before
-    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<PLATFORM_ID:Windows>>:-Xcompiler=/WX>)
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<PLATFORM_ID:Windows>>:-Xcompiler=/WX>
+    # and nvcc's own diagnostics (its front end's #NNN-D, the device code's among them)
+    $<$<COMPILE_LANGUAGE:CUDA>:--Werror=all-warnings>)
 endif()
 
 # Files built into a program (cmake/embed_files.cmake, include/lamina/embedded.hpp): `out`, a source of the build tree,
