@@ -763,11 +763,11 @@ void Engine::moe_hybrid_cpu(size_t li, int T) {
 }
 
 int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk,
-                               const std::function<Chunk(int64_t)>* plan) {
+                               const std::function<Chunk(int64_t, int)>* plan) {
     const int N = (int) m->g.n_embd;
-    auto chunk_at = [&](int64_t i) {   // the chunk that starts at token i
-        const int most = (int) std::min<int64_t>(tmax, n - i);
-        Chunk c = plan != nullptr ? (*plan)(i) : Chunk{};
+    auto chunk_at = [&](int64_t i, int cap) {   // the chunk that starts at token i, of cap rows at most
+        const int most = (int) std::min<int64_t>(cap, n - i);
+        Chunk c = plan != nullptr ? (*plan)(i, most) : Chunk{};
         if (c.T <= 0 || c.T > most) c = Chunk{most};
         if (snap == nullptr || c.host == nullptr || c.snap <= 0 || c.snap >= c.T) {
             c.snap = 0;
@@ -801,15 +801,17 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
         return 1;
     }
     static const bool serial = std::getenv("LAMINA_Q36_SERIAL_CHUNKS") != nullptr;   // A/B: the stages in turn
-    const Chunk first = chunk_at(0);
-    if (split && first.T < n && !img_active && !serial) {
+    const bool overlap = split && !img_active && !serial;
+    auto cap_of = [&](int j) { return overlap && j < (int) ramp.size() ? ramp[(size_t) j] : tmax; };   // chunk j's
+    const Chunk first = chunk_at(0, cap_of(0));
+    if (overlap && first.T < n) {
         // several chunks over a layer split, no picture: the stages overlap (pass_chunk); a chunk goes in once the
         // callback of the one before is done, so a cancel leaves every stage at the same chunk
         pictures_off();
         sync_all();
         int64_t i = 0;
-        for (int slot = 0; i < n; slot ^= 1) {
-            const Chunk ck = i == 0 ? first : chunk_at(i);
+        for (int slot = 0, j = 0; i < n; slot ^= 1, ++j) {
+            const Chunk ck = j == 0 ? first : chunk_at(i, cap_of(j));
             const int T = ck.T;
             CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
             for_each([&](Engine& e) { k_set_i32<<<1, 1, 0, e.st>>>(e.pos0, (int32_t) pos()); });
@@ -826,6 +828,7 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
                 k_set_i32<<<1, 1, 0, L.st>>>(L.pos0_m, (int32_t) pos());
                 L.forward_mtp(T, pos(), L.mtp_seed(), false, false);
             }
+            if (timing) CK(cudaEventRecord(L.ev_te, L.st));
             CK(cudaMemcpyAsync(L.hlast, L.hmain + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice,
                                L.st));
             on();
@@ -839,7 +842,7 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
         return i;
     }
     for (int64_t i = 0; i < n;) {
-        const Chunk ck = i == 0 ? first : chunk_at(i);
+        const Chunk ck = i == 0 ? first : chunk_at(i, tmax);
         const int T = ck.T;
         sync_all();
         CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));

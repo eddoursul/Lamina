@@ -216,6 +216,18 @@ struct Engine {
     // other; the stage before's ev_out: filled, this one's ev_free: copied into x (each recorded on its own GPU)
     float* x_in[2] = {nullptr, nullptr};
     cudaEvent_t ev_out[2] = {nullptr, nullptr}, ev_free[2] = {nullptr, nullptr};
+    // A prompt's first chunk runs on the stages before the slowest one alone; where that one comes later, the first
+    // chunks are small and grow, so it starts sooner and never waits: each chunk at most g times the one before (g: the
+    // slowest stage's time over the slowest's before it), in whole tiles, up to tmax, from the smallest chunk that
+    // grows by a tile (kRampFirst at least: a smaller first chunk was no faster).  ramp[i]: chunk i's rows (past its
+    // end, and when empty: tmax) - plan_ramp, from the stages' times of the warm-up's second chunk (ev_tb, ev_te:
+    // recorded while `timing`).
+    static constexpr int kRampTile = 128;   // the prompt GEMMs' widest tile
+    static constexpr int kRampFirst = 2 * kRampTile;
+    std::vector<int> ramp;   // stage 0's
+    cudaEvent_t ev_tb = nullptr, ev_te = nullptr;
+    bool timing = false;                            // stage 0's
+    void plan_ramp(const std::vector<float>& ms);   // from each stage's ms of one chunk, and its line on stderr
     // ---- the conversation cache's checkpoints: the state's image and the marks inside a chunk
     // The conversation cache's checkpoints leave through an image of the recurrent state on this stage's GPU (`snap`,
     // state_bytes_own: each GDN layer's conv history and state, then hlast): written as a chunk passes row snap_row
@@ -640,9 +652,9 @@ struct Engine {
     /// token's logits stay in `logits` (its greedy pick in `pick`), hlast its normed hidden.  With the MTP block the
     /// prompt also runs through it (its K / V for every position: row q reads h_{q-1} and token q).  on_chunk(done)
     /// runs after every chunk; false ends the read there (a cancelled request): the tokens processed are returned.
-    /// `plan` (the conversation cache's): asked once for the chunk that starts at each token, it gives the chunk's rows
-    /// (tmax at most: a chunk ends where a checkpoint is taken from its callback) and the checkpoints inside it
-    /// (Chunk).
+    /// `plan` (the conversation cache's): asked once for the chunk that starts at each token, with the rows it may hold
+    /// (tmax at most, or the split's ramp), it gives the chunk's rows (a chunk ends where a checkpoint is taken from
+    /// its callback) and the checkpoints inside it (Chunk).
     struct Chunk {
         int T = 0;                 // its rows
         int snap = 0;              // > 0: the state after its first `snap` rows is a checkpoint ...
@@ -651,7 +663,8 @@ struct Engine {
         std::vector<Mark> marks;   // and those after it: rows ascending, 2 or more apart, under T; kMaxMarks at most
     };
     template <class F>
-    int64_t process(const int32_t* toks, int64_t n, F on_chunk_, const std::function<Chunk(int64_t)>* plan = nullptr) {
+    int64_t process(const int32_t* toks, int64_t n, F on_chunk_,
+                    const std::function<Chunk(int64_t, int)>* plan = nullptr) {
         return process_tokens(
             toks, n,
             [&](int64_t done) -> bool {   // a callback returning void never cancels
@@ -666,7 +679,7 @@ struct Engine {
     }
     /// process() past its callback's adapter: on_chunk(done) false ends the read
     int64_t process_tokens(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk,
-                           const std::function<Chunk(int64_t)>* plan);
+                           const std::function<Chunk(int64_t, int)>* plan);
 
     // ---- batch rows: one decode window for the next token of several sessions
     struct Row {

@@ -163,6 +163,10 @@ void Engine::init(const Model& model, int ctx_, int tmax_, int n_sessions, bool 
     }
     d_delta = dzero<int32_t>(1);
     if (nxt != nullptr) ev_hand = event_new();
+    if (split) {
+        ev_tb = event_new(cudaEventDefault);
+        ev_te = event_new(cudaEventDefault);
+    }
     for (int i = 0; i < 2 && split; ++i) {
         if (nxt != nullptr) ev_out[i] = event_new();
         if (l0 > 0) {
@@ -544,7 +548,9 @@ void Engine::pass_chunk(int T, int64_t p0, int heads, int slot) {
             CK(cudaMemcpyAsync(e->x, e->x_in[slot], bytes, cudaMemcpyDeviceToDevice, e->st));
             CK(cudaEventRecord(e->ev_free[slot], e->st));
         }
+        if (timing) CK(cudaEventRecord(e->ev_tb, e->st));
         e->forward(T, p0, heads, false, false);
+        if (timing && e->nxt != nullptr) CK(cudaEventRecord(e->ev_te, e->st));   // (the last stage's: with its MTP)
         if (Engine* n = e->nxt) {   // the input the next stage copied two chunks ago is free again
             CK(cudaStreamWaitEvent(e->st, n->ev_free[slot], 0));
             CK(cudaMemcpyPeerAsync(n->x_in[slot], n->dev, e->x, e->dev, bytes, e->st));
@@ -1179,11 +1185,39 @@ int Engine::spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::ve
     return a;
 }
 
+void Engine::plan_ramp(const std::vector<float>& ms) {
+    ramp.clear();
+    const auto slow = std::max_element(ms.begin(), ms.end());
+    const double g = slow == ms.begin() ? 1.0 : *slow / *std::max_element(ms.begin(), slow);
+    const double least = kRampTile / (g - 1);   // a chunk under it grows by less than a tile (g 1: none grows)
+    if (least < tmax)
+        for (int r = std::max(kRampFirst, (int) std::ceil(least / kRampTile) * kRampTile); r < tmax;
+             r = (int) (r * g) / kRampTile * kRampTile)
+            ramp.push_back(r);
+    std::string at, rows;
+    for (const float t : ms) at += (at.empty() ? "" : " / ") + std::to_string((int) std::lround(t));
+    for (const int r : ramp) rows += (rows.empty() ? "" : ", ") + std::to_string(r);
+    std::fprintf(stderr, "lamina: a prompt chunk takes %s ms over the stages: %s\n", at.c_str(),
+                 ramp.empty() ? "chunks of the same size" : ("the first chunks of " + rows + " rows").c_str());
+}
+
 void Engine::warmup() {
     const auto t0 = Clock::now();
     warming = true;
     const int32_t filler = 198;   // a newline: any token works
-    std::vector<int32_t> toks((size_t) tmax, filler);
+    // a split's stages timed on a chunk of tmax rows behind one of kRampFirst that loads their kernels, when the cache
+    // holds both and the steps below: the ramp of a prompt's chunks; the ids spread over the vocabulary, so the
+    // experts' routes spread as a text's do
+    const bool timed = split && (int64_t) kRampFirst + tmax + kGemmT + 2 + kVerify <= ctx;
+    std::vector<int32_t> toks((size_t) tmax + (timed ? kRampFirst : 0), filler);
+    constexpr size_t kSpread = 7919;   // a prime
+    if (timed)
+        for (size_t i = 0; i < toks.size(); ++i) toks[i] = (int32_t) (i * kSpread % (size_t) m->g.n_vocab);
+    const std::function<Chunk(int64_t, int)> lead = [](int64_t i, int most) {
+        Chunk c;
+        c.T = i == 0 ? std::min(most, kRampFirst) : most;
+        return c;
+    };
     // with adapters, the steps twice: without them and with them (their graphs are others; the scales --lora gave,
     // or 1 each where they start at 0)
     const std::vector<float> keep = sess[(size_t) cur].lora;
@@ -1196,7 +1230,18 @@ void Engine::warmup() {
             sess[(size_t) cur].lora = w;
             reset();
         }
-        process(toks.data(), (int64_t) toks.size(), [](int64_t) {});
+        timing = timed && round == 0;
+        process(toks.data(), (int64_t) toks.size(), [](int64_t) {}, timed ? &lead : nullptr);
+        if (timing) {
+            std::vector<float> ms;
+            for_each([&](Engine& e) {
+                float t = 0;
+                CK(cudaEventElapsedTime(&t, e.ev_tb, e.ev_te));
+                ms.push_back(t);
+            });
+            timing = false;
+            plan_ramp(ms);
+        }
         if (tmax > kGemmT + 1) process(toks.data(), kGemmT + 1, [](int64_t) {});   // the smallest GEMM chunk too
         process(&filler, 1, [](int64_t) {});
         if (mtp_d > 0) {
@@ -1212,8 +1257,9 @@ void Engine::warmup() {
     hy_cpu = hy_gpu = hy_swaps = 0;
     hy_cpu_ms = 0;
     reset();
-    std::fprintf(stderr, "lamina: warmed up in %.1f s (one prompt chunk, a decode step%s%s)\n", ms_since(t0) / 1000.0,
-                 mtp_d > 0 ? ", a speculative step" : "", n_ad > 0 ? "; without the LoRA adapters and with them" : "");
+    std::fprintf(stderr, "lamina: warmed up in %.1f s (%s, a decode step%s%s)\n", ms_since(t0) / 1000.0,
+                 timed ? "two prompt chunks" : "one prompt chunk", mtp_d > 0 ? ", a speculative step" : "",
+                 n_ad > 0 ? "; without the LoRA adapters and with them" : "");
 }
 
 int Engine::greedy() {

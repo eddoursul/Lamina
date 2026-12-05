@@ -983,10 +983,10 @@ struct Serve {
                 cache->checkpoint(at, h);
             }
         };
-        const std::function<Engine::Chunk(int64_t)> plan = [&](int64_t i) -> Engine::Chunk {
+        const std::function<Engine::Chunk(int64_t, int)> plan = [&](int64_t i, int most) -> Engine::Chunk {
             const int64_t c0 = (int64_t) r.reuse + i;
             Engine::Chunk c;
-            c.T = (int) std::min<int64_t>(E.tmax, (int64_t) ids.size() - c0);
+            c.T = most;
             // the marks inside it (one at its end is the callback's): the first into the engine's image, the later
             // ones through its ring, into pinned buffers alone
             for (auto mark = std::upper_bound(marks.begin(), marks.end(), c0);
