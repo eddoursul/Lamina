@@ -9,14 +9,14 @@
 #include "sha256.hpp"
 
 #include "lamina/artifact/gguf_reader.hpp"
+#include "lamina/platform/memory.hpp"     // total_ram, parse_size and size_text: the media settings, with the encoder
+#include "lamina/program/gpu_cards.hpp"   // or without
 #include "lamina/vision/image.hpp"
 #include "lamina/vision/webp.hpp"
 #if LAMINA_VISION
 #include "lamina/core/gpu_select.hpp"
-#include "lamina/platform/memory.hpp"
 #include "lamina/platform/notice.hpp"
 #include "lamina/platform/spill.hpp"
-#include "lamina/program/gpu_cards.hpp"
 #include "lamina/vision/encoder.hpp"
 #include "lamina/vision/projector.hpp"
 #include "lamina/vision/video.hpp"
