@@ -44,29 +44,30 @@ template <int TY> LAMINA_ROWS_FN inline float row_dot_ggml_one(const uint8_t* ro
         float result = 0.0f;
         row_dot_iq2xs<1, true>(row, nblocks, act, &result);
         return result;
+    } else {
+        __m256 accum = _mm256_setzero_ps();
+        const int pf = prefetch_distance();
+        for (int i = 0; i < nblocks; ++i) {
+            const uint8_t* blk = row + (size_t) i * Fmt32<TY>::bytes;
+            rows_ahead(blk, pf);
+            __m256i sums[2] = {_mm256_setzero_si256(), _mm256_setzero_si256()};
+            for (int j = 0; j < 4; ++j)
+                for (int half = 0; half < 2; ++half) {
+                    __m256i g, sign, scale;
+                    Fmt32<TY>::decode(blk, j, half, g, sign, scale);
+                    const __m256i act = _mm256_loadu_si256((const __m256i*) (y[i].qs + 64 * j + 32 * half));
+                    const __m256i signed_act = _mm256_sign_epi8(act, sign);
+                    sums[half] = madd_add(sums[half], _mm256_maddubs_epi16(g, signed_act), scale);
+                }
+            const float d = h2f(u16(blk)) * y[i].d;
+            accum = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(_mm256_add_epi32(sums[0], sums[1])), accum);
+        }
+        if constexpr (TY == GgmlType::IQ2_XXS || TY == GgmlType::IQ2_S || TY == GgmlType::IQ2_S + kGather)
+            return 0.125f * ggml_hsum8(accum);
+        else if constexpr (TY == GgmlType::IQ3_XXS || TY == GgmlType::IQ3_XXS + kGather)
+            return 0.25f * ggml_hsum8(accum);
+        else return ggml_hsum8(accum);
     }
-    __m256 accum = _mm256_setzero_ps();
-    const int pf = prefetch_distance();
-    for (int i = 0; i < nblocks; ++i) {
-        const uint8_t* blk = row + (size_t) i * Fmt32<TY>::bytes;
-        rows_ahead(blk, pf);
-        __m256i sums[2] = {_mm256_setzero_si256(), _mm256_setzero_si256()};
-        for (int j = 0; j < 4; ++j)
-            for (int half = 0; half < 2; ++half) {
-                __m256i g, sign, scale;
-                Fmt32<TY>::decode(blk, j, half, g, sign, scale);
-                const __m256i act = _mm256_loadu_si256((const __m256i*) (y[i].qs + 64 * j + 32 * half));
-                const __m256i signed_act = _mm256_sign_epi8(act, sign);
-                sums[half] = madd_add(sums[half], _mm256_maddubs_epi16(g, signed_act), scale);
-            }
-        const float d = h2f(u16(blk)) * y[i].d;
-        accum = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(_mm256_add_epi32(sums[0], sums[1])), accum);
-    }
-    if constexpr (TY == GgmlType::IQ2_XXS || TY == GgmlType::IQ2_XS || TY == GgmlType::IQ2_S ||
-                  TY == GgmlType::IQ2_S + kGather)
-        return 0.125f * ggml_hsum8(accum);
-    else if constexpr (TY == GgmlType::IQ3_XXS || TY == GgmlType::IQ3_XXS + kGather) return 0.25f * ggml_hsum8(accum);
-    else return ggml_hsum8(accum);
 }
 
 template <int TY>
@@ -171,15 +172,15 @@ LAMINA_ROWS_FN inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const 
             const __m256i s23 = _mm256_broadcastsi128_si256(_mm256_extracti128_si256(fsb, 1));   // u16 8-15
             alignas(32) uint16_t gi[16];
             _mm256_store_si256((__m256i*) gi, _mm256_and_si256(q2, m511));
-            for (int h = 0; h < 4; ++h) {   // the four 32-value halves of this group
-                const int H = 4 * jj + h;   // global half index -> scales byte pair
+            for (int h = 0; h < 4; ++h) {    // the four 32-value halves of this group
+                const int gh = 4 * jj + h;   // global half index -> scales byte pair
                 const __m256i g =
                     _mm256_set_epi64x((long long) iq2xs_grid[gi[4 * h + 3]], (long long) iq2xs_grid[gi[4 * h + 2]],
                                       (long long) iq2xs_grid[gi[4 * h + 1]], (long long) iq2xs_grid[gi[4 * h]]);
                 const __m256i sb = _mm256_shuffle_epi8(h < 2 ? s01 : s23, (h & 1) ? shod : shev);
                 const __m256i sgn = _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(sb, bsel), bsel), one8);
                 const __m256i sc =
-                    _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, _mm_loadu_si128((const __m128i*) k_sc_shuffle + H)));
+                    _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, _mm_loadu_si128((const __m128i*) k_sc_shuffle + gh)));
                 const int off = 128 * jj + 32 * h;
                 for (int t = 0; t < NT; ++t) {
                     const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));

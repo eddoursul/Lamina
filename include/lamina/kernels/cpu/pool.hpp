@@ -39,6 +39,7 @@
 
 #include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
+#include "lamina/platform/cpu_arch.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -259,7 +260,6 @@ private:
     bool host_works_ = true;
     enum class ParkWait { Spin, Mwaitx, Umwait };
     ParkWait wait_ = ParkWait::Spin;
-    ExpertJob* jobs_ = nullptr;
     int njobs_ = 0;
     /// The host's own scratch when `host_works_`.  A separate object rather than a share of `scratch_[i]`,
     /// because a worker may own any index and the two must not be able to collide.
@@ -284,7 +284,10 @@ private:
     std::vector<ExpertScratch> scratch_;   // one per worker: no allocation, no false sharing of the hot data
     // run_split state: mode 0 = whole experts, 1 = gate/up row parts, 2 = down row parts
     int mode_ = 0;
+#if LAMINA_X86   // run's and run_split's jobs: the Q2_0 pack's kernels (expert.cpp), x86-64 only
+    ExpertJob* jobs_ = nullptr;
     int parts_a_ = 1, parts_b_ = 1;
+#endif
     struct SplitBuf {
         alignas(64) float ff[FF];
         ActQ a2;

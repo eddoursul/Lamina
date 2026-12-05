@@ -166,9 +166,9 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_G
   message(STATUS "Lamina: GCC ${CMAKE_CXX_COMPILER_VERSION} builds with -fno-ipa-modref (a miscompile of GCC 12-14)")
 endif()
 
-# Warnings live on an INTERFACE target the project's own code links, NOT in add_compile_options: applied
-# globally they would also hit FetchContent'd Catch2, whose -W4 warnings are not this project's to fix and
-# whose /WX failures would be indistinguishable from our own.
+# Warnings live on an INTERFACE target that every target of this file links but the vendored libraries' (the loop at
+# its end), NOT in add_compile_options: applied globally they would also hit the vendored code and ggml's, whose
+# warnings are not this project's to fix.
 #
 # MSVC's flags go to clang-cl too (MSVC is set for both: Windows on Arm compiles with clang-cl), and nvcc's host
 # compiler on Windows is always MSVC's cl.  Every flag is guarded by COMPILE_LANGUAGE:CXX.  Without that guard nvcc
@@ -215,7 +215,6 @@ endfunction()
 # duplicate-symbol or missing-declaration bug into code that is already validated against the real artifact.
 add_library(lamina_artifact INTERFACE)
 target_include_directories(lamina_artifact INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(lamina_artifact INTERFACE lamina_warnings)
 
 add_executable(lamina-gguf src/artifact/gguf_reader.cpp)
 target_link_libraries(lamina-gguf PRIVATE lamina_artifact)
@@ -241,7 +240,7 @@ if(LAMINA_ENABLE_CUDA)
   target_include_directories(lamina_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # CUDA::cudart_static is PUBLIC because host translation units call the runtime: the .cu sources get cudart through
   # the CUDA language rules, a .cpp does not.
-  target_link_libraries(lamina_core PUBLIC lamina_warnings CUDA::cudart_static)
+  target_link_libraries(lamina_core PUBLIC CUDA::cudart_static)
 
   # ---- lamina_kernels ----
   # Naive first, each with a parity test against a reference that was itself validated against ggml.  The
@@ -882,7 +881,7 @@ if(LAMINA_NATIVE_EXPERTS)
     if(LAMINA_BUILD_VISION)
       # libwebp's decoder (BSD-3-Clause; third_party/libwebp/VERSION.txt): WebP pictures, still and animated.  Its own
       # SIMD choice (cpu.h): SSE2 on x86-64 and NEON on arm64 always, SSE4.1 and AVX2 under MSVC by the CPU at run
-      # time; its warnings are not the build's (no lamina_warnings)
+      # time; its warnings are not the build's
       enable_language(C)
       file(GLOB _lamina_webp_c CONFIGURE_DEPENDS third_party/libwebp/src/*/*.c)
       add_library(lamina_webp STATIC ${_lamina_webp_c})
@@ -893,7 +892,7 @@ if(LAMINA_NATIVE_EXPERTS)
       # vendored headers: their warnings are not the build's (stb_image's code compiles in these files)
       target_include_directories(lamina_vision SYSTEM PRIVATE third_party/stb)
       target_link_libraries(lamina_vision PUBLIC lamina_mmq lamina_kernels lamina_kernels_cpu ggml CUDA::cudart_static
-                                                 lamina_warnings PRIVATE lamina_webp)
+                                          PRIVATE lamina_webp)
       # the encoder as a program over picture files (READY, ENC <picture> <rows file>), for comparing its rows
       add_executable(vision_rows tools/vision/vision_rows.cpp)
       target_link_libraries(vision_rows PRIVATE lamina_vision)
@@ -949,8 +948,8 @@ if(LAMINA_NATIVE_EXPERTS)
                 src/qwen35/q36_serve.cpp src/qwen35/q36_load.cpp)
     target_include_directories(lamina_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-    target_link_libraries(lamina_qwen35 PRIVATE lamina_prefill lamina_kernels lamina_kernels_cpu lamina_warnings
-                          lamina_serve_io lamina_spec CUDA::cudart_static)
+    target_link_libraries(lamina_qwen35 PRIVATE lamina_prefill lamina_kernels lamina_kernels_cpu lamina_serve_io
+                          lamina_spec CUDA::cudart_static)
     target_compile_definitions(lamina_qwen35 PRIVATE LAMINA_Q36_CPU_POOL=1)
     add_executable(lamina-q36 src/qwen35/q36_main.cpp)
     target_link_libraries(lamina-q36 PRIVATE lamina_qwen35 CUDA::cudart_static)
@@ -958,12 +957,12 @@ if(LAMINA_NATIVE_EXPERTS)
     target_compile_definitions(lamina_program PRIVATE LAMINA_HAVE_QWEN35=1)
     add_executable(lamina-q36ref src/qwen35/q36ref.cu)
     target_include_directories(lamina-q36ref PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_link_libraries(lamina-q36ref PRIVATE lamina_kernels lamina_warnings CUDA::cudart_static)
+    target_link_libraries(lamina-q36ref PRIVATE lamina_kernels CUDA::cudart_static)
 
     # A safetensors file's header and tensors: the checkpoints' drafters (Hy4-flash's DFly2, Inkling 2's mtp.safetensors)
     add_library(lamina_safetensors STATIC src/core/safetensors.cpp)
     target_include_directories(lamina_safetensors PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_link_libraries(lamina_safetensors PRIVATE nlohmann lamina_warnings)
+    target_link_libraries(lamina_safetensors PRIVATE nlohmann)
 
     # Hy4-flash (GGUF architecture hy_v4_flash): its own engine path, a library `lamina-engine` switches to for such a
     # model as it does for Qwen3.6, and lamina-hy4 wraps on its own.  Fast math as ggml-cuda (llama.cpp's PR, the
@@ -972,8 +971,8 @@ if(LAMINA_NATIVE_EXPERTS)
                 src/hy4/hy4_serve.cpp src/hy4/hy4_load.cpp src/hy4/hy4_dfly_file.cpp)
     target_include_directories(lamina_hy4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-    target_link_libraries(lamina_hy4 PRIVATE lamina_core lamina_kernels lamina_kernels_cpu lamina_warnings lamina_serve_io
-                          lamina_spec lamina_engine lamina_mmq lamina_safetensors nlohmann CUDA::cudart_static)
+    target_link_libraries(lamina_hy4 PRIVATE lamina_core lamina_kernels lamina_kernels_cpu lamina_serve_io lamina_spec
+                          lamina_engine lamina_mmq lamina_safetensors nlohmann CUDA::cudart_static)
     target_compile_options(lamina_hy4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
     add_executable(lamina-hy4 src/hy4/hy4_main.cpp)
     target_link_libraries(lamina-hy4 PRIVATE lamina_hy4 CUDA::cudart_static)
@@ -989,8 +988,7 @@ if(LAMINA_NATIVE_EXPERTS)
     target_include_directories(lamina_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(lamina_inkling2 PRIVATE lamina_core lamina_engine lamina_kernels lamina_kernels_cpu
-                          lamina_warnings lamina_serve_io lamina_cards lamina_mmq lamina_spec lamina_safetensors
-                          CUDA::cudart_static)
+                          lamina_serve_io lamina_cards lamina_mmq lamina_spec lamina_safetensors CUDA::cudart_static)
     target_compile_options(lamina_inkling2 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
     add_executable(lamina-inkling2 src/inkling2/inkling2_main.cpp)
     target_link_libraries(lamina-inkling2 PRIVATE lamina_inkling2 CUDA::cudart_static)
@@ -1056,7 +1054,7 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
                                  src/server/py_json.cpp src/server/py_re.cpp src/server/py_url.cpp
                                  src/server/jsonschema.cpp)
   target_include_directories(lamina_text PUBLIC src/server)
-  target_link_libraries(lamina_text PUBLIC lamina_jinja nlohmann ggml-base lamina_warnings)
+  target_link_libraries(lamina_text PUBLIC lamina_jinja nlohmann ggml-base)
   add_executable(lamina-check src/server/check.cpp)
   target_link_libraries(lamina-check PRIVATE lamina_text)
   # a tool call's parameter values against the tool's schema, whole and streamed (CPU only)
@@ -1123,7 +1121,7 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     target_include_directories(lamina_server_core PUBLIC src/server)
     # stb_image (a vendored header: its warnings are not the build's, LAMINA_WERROR)
     target_include_directories(lamina_server_core SYSTEM PUBLIC third_party/stb)
-    target_link_libraries(lamina_server_core PUBLIC lamina_text cpp-httplib lamina_program lamina_warnings)
+    target_link_libraries(lamina_server_core PUBLIC lamina_text cpp-httplib lamina_program)
     if(TARGET lamina_vision)   # the image encoder, in the server's process (src/server/vision.cpp)
       target_link_libraries(lamina_server_core PUBLIC lamina_vision)
       target_compile_definitions(lamina_server_core PRIVATE LAMINA_VISION=1)
@@ -1256,6 +1254,16 @@ foreach(_t IN LISTS _lamina_targets)
     continue()
   elseif(NOT LAMINA_BUILD_TESTS)
     set_target_properties(${_t} PROPERTIES EXCLUDE_FROM_ALL ON)
+  endif()
+endforeach()
+
+# The warnings (lamina_warnings) on every target here but the vendored code's, built as released: cpp-httplib,
+# llama.cpp's Jinja and unicode tables, libwebp, ggml-cuda's MMQ (with the engine's files that include its headers)
+foreach(_t IN LISTS _lamina_targets)
+  get_target_property(_type ${_t} TYPE)
+  if(_type MATCHES "^(EXECUTABLE|STATIC_LIBRARY|SHARED_LIBRARY|MODULE_LIBRARY|OBJECT_LIBRARY)$" AND
+     NOT _t MATCHES "^(cpp-httplib|lamina_jinja|llama_unicode_ref|lamina_webp|lamina_mmq|lamina_mmq_fp4)$")
+    target_link_libraries(${_t} PRIVATE lamina_warnings)
   endif()
 endforeach()
 

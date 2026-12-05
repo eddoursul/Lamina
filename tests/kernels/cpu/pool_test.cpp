@@ -491,10 +491,10 @@ int main(int argc, char** argv) {
         }
         std::vector<double> sorted = t;
         std::sort(sorted.begin(), sorted.end());
-        const double best = sorted.front(), median = sorted[sorted.size() / 2], worst = sorted.back();
+        const double best = sorted.front(), median = sorted[sorted.size() / 2], slowest = sorted.back();
         const double gbs = (double) NEXP * cpu::BLOB / (best * 1e-3) / 1e9;
         std::printf("\n  %-44s %7.3f ms   (%.1f GB/s)\n", "10 experts, one layer (best of 20)", best, gbs);
-        std::printf("  %-44s %7.3f / %7.3f ms   (spread %.2fx)\n", "median / worst", median, worst,
+        std::printf("  %-44s %7.3f / %7.3f ms   (spread %.2fx)\n", "median / worst", median, slowest,
                     median / (best > 0 ? best : 1));
         std::printf("  %-44s %7.3f ms   -> %.1f tok/s for the full 48 layers\n", "extrapolated to 48 layers", best * 48,
                     1000.0 / (best * 48));

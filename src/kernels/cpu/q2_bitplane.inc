@@ -8,7 +8,7 @@ void bitplane_image(ActQ& a) {
     if (a.nchunks % 4 != 0) { a.bp_pairs = 0; return; }
     const int nblk = a.nchunks / 2;
     const __m128i shuf = _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
-    const __m128i bias = _mm_set1_epi8((char) 0x80);
+    const __m128i bias = _mm_set1_epi8(-128);
     for (int b = 0; b < nblk; ++b) {
         const int8_t* q = a.q + b * 64;
         __m128i s[4];

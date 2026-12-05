@@ -57,8 +57,8 @@ inline __m256i sgn_vec(uint32_t m) {
     const __m128i lo = _mm_shuffle_epi8(bm, _mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1));
     const __m128i hi = _mm_shuffle_epi8(bm, _mm_setr_epi8(2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3));
     const __m256i bits = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
-    const __m256i sel = _mm256_setr_epi8(1, 2, 4, 8, 16, 32, 64, (char) 0x80, 1, 2, 4, 8, 16, 32, 64, (char) 0x80, 1, 2,
-                                         4, 8, 16, 32, 64, (char) 0x80, 1, 2, 4, 8, 16, 32, 64, (char) 0x80);
+    const __m256i sel = _mm256_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32,
+                                         64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
     const __m256i nz = _mm256_cmpeq_epi8(_mm256_and_si256(bits, sel), sel);
     return _mm256_or_si256(nz, _mm256_set1_epi8(1));
 }
@@ -70,8 +70,8 @@ inline __m256i sgn_vec_at(const uint8_t* p) {
     const __m256i bits = _mm256_shuffle_epi8(_mm256_set1_epi32((int) u32(p)),
                                              _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2,
                                                               2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3));
-    const __m256i sel = _mm256_setr_epi8(1, 2, 4, 8, 16, 32, 64, (char) 0x80, 1, 2, 4, 8, 16, 32, 64, (char) 0x80, 1, 2,
-                                         4, 8, 16, 32, 64, (char) 0x80, 1, 2, 4, 8, 16, 32, 64, (char) 0x80);
+    const __m256i sel = _mm256_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32,
+                                         64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
     const __m256i nz = _mm256_cmpeq_epi8(_mm256_and_si256(bits, sel), sel);
     return _mm256_or_si256(nz, _mm256_set1_epi8(1));
 }
@@ -82,7 +82,7 @@ inline __m256i sc16(int a, int b) {
     return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_set1_epi16((short) a)), _mm_set1_epi16((short) b), 1);
 }
 // One scale for the whole 32-value half (IQ2_XXS, IQ3_XXS, IQ3_S).
-inline __m256i sc32(int s) { return _mm256_set1_epi16(s); }
+inline __m256i sc32(int s) { return _mm256_set1_epi16((short) s); }
 
 // The (2s+1) scale vectors as tables (IQ3_S: one 4-bit scale per 32-value half; IQ2_S: one scale byte holding
 // the two 16-value scales of the half) - one load instead of the shift/or/broadcast chain of sc32()/sc16().
@@ -284,16 +284,16 @@ template <> struct Fmt32<GgmlType::IQ4_XS> {   // IQ4_XS: d, scales_h, scales_l[
     static constexpr int bytes = 136;
     static constexpr float K = 1.0f;
     static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
-        const int H = 2 * j + half;   // the eight 32-value sub-blocks, in the order the activation bytes come
+        const int sub = 2 * j + half;   // the eight 32-value sub-blocks, in the order the activation bytes come
         const __m128i values = _mm_loadu_si128((const __m128i*) kvalues_iq4nl);
-        const __m128i bits = _mm_loadu_si128((const __m128i*) (b + 8 + 16 * H));
+        const __m128i bits = _mm_loadu_si128((const __m128i*) (b + 8 + 16 * sub));
         const __m128i m4 = _mm_set1_epi8(0x0f);
         const __m256i q4 =
             _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_shuffle_epi8(values, _mm_and_si128(bits, m4))),
                                     _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(bits, 4), m4)), 1);
         g = _mm256_sign_epi8(q4, q4);                      // |w|, the unsigned operand of maddubs
         sgn = _mm256_sign_epi8(_mm256_set1_epi8(1), q4);   // w's sign, applied to the activation
-        const int ls = ((b[4 + (H >> 1)] >> (4 * (H & 1))) & 0xf) | (((u16(b + 2) >> (2 * H)) & 3) << 4);
+        const int ls = ((b[4 + (sub >> 1)] >> (4 * (sub & 1))) & 0xf) | (((u16(b + 2) >> (2 * sub)) & 3) << 4);
         sc = _mm256_set1_epi16((short) (ls - 32));
     }
 };
