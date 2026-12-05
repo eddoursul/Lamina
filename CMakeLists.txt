@@ -700,8 +700,12 @@ if(LAMINA_NATIVE_EXPERTS)
   endif()
   # ggml's install rules are its libraries' and headers', none of Lamina's
   set(CMAKE_SKIP_INSTALL_RULES ON)
+  set(CMAKE_PROJECT_ggml_INCLUDE_BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/cmake/lamina_ggml_policies.cmake)
   add_subdirectory(${_lamina_ggml} ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
   set(CMAKE_SKIP_INSTALL_RULES OFF)
+  if(MSVC)   # ggml-cpu's `#pragma GCC unroll`, which cl does not know (C4068)
+    target_compile_options(ggml-cpu PRIVATE /wd4068)
+  endif()
   # part of lamina_kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
   # one-pass static linking has no cycle to resolve)
   target_sources(lamina_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/tq_cpu.cpp)
