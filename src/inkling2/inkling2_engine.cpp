@@ -193,8 +193,8 @@ void Engine::make_rows(Rows& R, int cap, bool batch) {
         R.aq[lay] = dzero<uint8_t>(MMQ::q8_bytes((int64_t) T, (int64_t) Q));
     }
     R.tq = dzero<uint8_t>(MMQ::q8_bytes((int64_t) n_ent, (int64_t) N));
-    R.tqs = dzero<float>(n_ent);
-    R.hqs = dzero<float>(n_ent);
+    R.tqs = dzero<float>((size_t) MMQ::scale_rows((int64_t) n_ent));
+    R.hqs = dzero<float>((size_t) MMQ::scale_rows((int64_t) n_ent));
     R.hq = dzero<uint8_t>(MMQ::q8_bytes((int64_t) n_ent, (int64_t) F));
     R.gu = dzero<float>(n_ent * 2 * F);
     R.h = dzero<float>(n_ent * F);

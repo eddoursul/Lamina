@@ -858,6 +858,7 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
             p.n = n;
             p.xq = m.xq;
             p.bounds = m.adds + bounds_at[b];
+            p.bounds_h = h_adds + bounds_at[b];
             p.ids = m.ident;
             p.ids_rows = IDENT_ROWS;
             p.total_rows = rows;

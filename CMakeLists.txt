@@ -633,12 +633,43 @@ target_link_libraries(pool_test PRIVATE lamina_kernels_cpu)
 # ---- the i-quant models' CPU experts (IQ2_XS / IQ3_XXS files) ----
 #
 # The CPU computes a native expert with ggml-cpu's own dot products (`ggml_get_type_traits_cpu`), so an IQ
-# weight means exactly what it means in llama.cpp.  ggml is built static from a llama.cpp checkout: a local one
-# with -DLAMINA_GGML_DIR=..., otherwise third_party/llama.cpp at the pinned commit (cmake/lamina_llama.cmake
-# downloads it when it is not there).
+# weight means exactly what it means in llama.cpp.  ggml is built static: a local tree with -DLAMINA_GGML_DIR=...,
+# otherwise third_party/ggml-src at the pinned commit (cmake/lamina_deps.cmake downloads it when it is not there).
 option(LAMINA_NATIVE_EXPERTS "Native (IQ) expert support through ggml-cpu" ON)
 set(LAMINA_GGML_DIR "" CACHE PATH
-    "llama.cpp checkout to take ggml from (empty: third_party/llama.cpp at the pinned commit, downloaded when missing)")
+    "ggml tree to build: ggml-org/ggml's, or a llama.cpp checkout's (its ggml/) (empty: third_party/ggml-src at the pinned commit, downloaded when missing)")
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/lamina_deps.cmake)
+
+# The libraries vendored as released (third_party/<name>/VERSION.txt): their warnings are not the build's.
+# nlohmann/json and stb_image are headers alone; cpp-httplib is the server's, with llama-server's settings for its
+# limits.  Lamina's outgoing HTTPS: WinHTTP on Windows (no OpenSSL DLLs beside it), OpenSSL 3 through cpp-httplib
+# elsewhere.
+add_library(nlohmann INTERFACE)
+target_include_directories(nlohmann SYSTEM INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann-json)
+add_library(cpp-httplib STATIC EXCLUDE_FROM_ALL third_party/cpp-httplib/httplib.cpp)
+target_include_directories(cpp-httplib SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpp-httplib)
+target_compile_features(cpp-httplib PRIVATE cxx_std_17)
+target_compile_options(cpp-httplib PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/w,-w>)
+target_compile_definitions(cpp-httplib PRIVATE
+  CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH=1048576   # a form's body up to 1 MiB
+  CPPHTTPLIB_LISTEN_BACKLOG=512
+  CPPHTTPLIB_REQUEST_URI_MAX_LENGTH=32768
+  CPPHTTPLIB_TCP_NODELAY=1)
+find_package(Threads REQUIRED)
+target_link_libraries(cpp-httplib PRIVATE Threads::Threads)
+if(WIN32 AND NOT MSVC)
+  target_link_libraries(cpp-httplib PUBLIC ws2_32 crypt32)
+endif()
+if(NOT WIN32)
+  find_package(OpenSSL 3.0)
+  if(OpenSSL_FOUND)
+    target_compile_definitions(cpp-httplib PUBLIC CPPHTTPLIB_OPENSSL_SUPPORT)
+    target_link_libraries(cpp-httplib PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+  else()
+    message(WARNING "OpenSSL 3 not found: the server's outgoing HTTPS (model downloads, remote MCP servers) is off")
+  endif()
+endif()
+
 if(LAMINA_NATIVE_EXPERTS)
   enable_language(C)
   set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
@@ -660,31 +691,16 @@ if(LAMINA_NATIVE_EXPERTS)
   else()
     set(GGML_NATIVE ON CACHE BOOL "" FORCE)
   endif()
-  if(LAMINA_GGML_DIR)
-    set(_lamina_llama_root ${LAMINA_GGML_DIR})
+  if(NOT LAMINA_GGML_DIR)
+    lamina_ggml(_lamina_ggml)
+  elseif(EXISTS "${LAMINA_GGML_DIR}/ggml/include/ggml.h")   # a llama.cpp checkout
+    set(_lamina_ggml ${LAMINA_GGML_DIR}/ggml)
   else()
-    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/lamina_llama.cmake)
-    lamina_llama_cpp(_lamina_llama_root)
+    set(_lamina_ggml ${LAMINA_GGML_DIR})
   endif()
-  # llama.cpp's install rules are its libraries' and headers', none of Lamina's
+  # ggml's install rules are its libraries' and headers', none of Lamina's
   set(CMAKE_SKIP_INSTALL_RULES ON)
-  add_subdirectory(${_lamina_llama_root}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
-  # lamina's parts from the same checkout (its root skips the ggml added above): the vendored cpp-httplib (a
-  # target there with LLAMA_BUILD_COMMON alone), nlohmann/json and stb_image.  Nothing links libllama, llama-common
-  # or vendor-hash, so none of them is built (EXCLUDE_FROM_ALL): the tokenizer is lamina_text's own (the
-  # vocabulary from the GGUF's header through ggml's gguf, src/server/gguf_header.h; the pre-tokenizer
-  # src/server/pretokenize.cpp, which pretokenize_parity checks against llama.cpp's src/unicode.cpp), and the Jinja
-  # chat templates are a copy in src/server/vendor
-  set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)
-  # lamina's outgoing HTTPS: WinHTTP on Windows (no OpenSSL DLLs beside it), OpenSSL through cpp-httplib elsewhere
-  if(WIN32)
-    set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
-  endif()
-  foreach(_o LLAMA_BUILD_TESTS LLAMA_BUILD_TOOLS LLAMA_BUILD_EXAMPLES LLAMA_BUILD_SERVER LLAMA_BUILD_APP
-             LLAMA_ALL_WARNINGS LLAMA_TOOLS_INSTALL LLAMA_TESTS_INSTALL)
-    set(${_o} OFF CACHE BOOL "" FORCE)
-  endforeach()
-  add_subdirectory(${_lamina_llama_root} ${CMAKE_BINARY_DIR}/llama EXCLUDE_FROM_ALL)
+  add_subdirectory(${_lamina_ggml} ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
   set(CMAKE_SKIP_INSTALL_RULES OFF)
   # part of lamina_kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
   # one-pass static linking has no cycle to resolve)
@@ -745,17 +761,16 @@ if(LAMINA_NATIVE_EXPERTS)
     add_test(NAME f16_bits_test COMMAND f16_bits_test)
   endif()
   if(LAMINA_ENABLE_CUDA)
-    # llama.cpp's MMQ kernels (ggml-cuda, MIT) for the prompt path's experts, from the same checkout as ggml: mmq.cuh's
+    # llama.cpp's MMQ kernels (ggml-cuda, MIT) for the prompt path's experts, from the same ggml tree: mmq.cuh's
     # instances for the expert types of ISTA-DASLab's and unsloth's files and the quantizer, with the few host
     # symbols of ggml-cuda.cu they use in src/prefill/ggml_cuda_host.cu
-    set(_lamina_gg ${_lamina_llama_root}/ggml)
+    set(_lamina_gg ${_lamina_ggml})
     set(_lamina_mmq ${_lamina_gg}/src/ggml-cuda)
     # Gyro-L's trellis types: an overlay of the pinned ggml-cuda headers, written at configure time
-    # (cmake/lamina_ggml_tq_overlay.cmake); off with a message on another llama.cpp tree (its prompts then read in FP16)
+    # (cmake/lamina_ggml_tq_overlay.cmake); off with a message on another ggml tree (its prompts then read in FP16)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/lamina_ggml_tq_overlay.cmake)
     set(_lamina_tq_dir ${CMAKE_BINARY_DIR}/ggml-tq-overlay)
-    get_filename_component(_lamina_tq_llama ${_lamina_gg} DIRECTORY)
-    lamina_ggml_tq_overlay(${_lamina_tq_llama} ${_lamina_tq_dir})
+    lamina_ggml_tq_overlay(${_lamina_gg} ${_lamina_tq_dir})
     set(_lamina_quantize_cu ${_lamina_mmq}/quantize.cu)
     if(LAMINA_TQ_OVERLAY_OK)
       set(_lamina_quantize_cu ${_lamina_tq_dir}/quantize.cu)   # it includes mmq.cuh
@@ -796,7 +811,7 @@ if(LAMINA_NATIVE_EXPERTS)
     endif()
     # MMQ with a pointer per expert (src/prefill/moe_mmq_tab.cuh, upstream's copy of mmq.cuh's scheduler): the prompt
     # experts read in place.  The copy mirrors mmq.cuh from mul_mat_q_process_tile through mul_mat_q_case; another
-    # llama.cpp tree (another fingerprint of that text) leaves it out, and the experts are gathered as before.  The
+    # ggml tree (another fingerprint of that text) leaves it out, and the experts are gathered as before.  The
     # gate/up and down types of ISTA-DASLab's IQ3_S and unsloth's files, one TU each.
     file(READ ${_lamina_mmq}/mmq.cuh _lamina_mmq_src)
     string(REPLACE "\r\n" "\n" _lamina_mmq_src "${_lamina_mmq_src}")
@@ -810,7 +825,7 @@ if(LAMINA_NATIVE_EXPERTS)
     endif()
     unset(_lamina_mmq_src)
     unset(_lamina_tab_region)
-    if(_lamina_tab_hash STREQUAL "36e4dc716c504470ec09cc0852d29a6ac5eace257f6e5e72db3805ca4f043eb0")   # 3cf03257
+    if(_lamina_tab_hash STREQUAL "1d00d9d32b336a6dc4b965db2a9f28c9547c6c83b106b63966c01fd1d0c68cfc")   # ggml 4b326040
       set(_lamina_tab_cuh ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/moe_mmq_tab.cuh)
       set(_lamina_tab_types iq2_s iq3_xxs iq3_s iq4_xs q4_k q5_k q2_0 iq4_nl q5_0 q5_1 q8_0)
       if(LAMINA_TQ_OVERLAY_OK)
@@ -857,7 +872,7 @@ if(LAMINA_NATIVE_EXPERTS)
     # ---- lamina_vision: the image encoder (include/lamina/vision), a part of lamina ----
     # A picture's rows from a model's projector file: on a GPU the engine's own kernels (cuda_encoder.cu: tensor-core
     # products, MMQ for a Q8_0 projector, a tensor-core attention kernel), on the CPU a ggml graph on ggml's CPU
-    # backend (ggml_encoder.cpp).  stb_image from the llama.cpp checkout's vendor folder.  LAMINA_BUILD_VISION=OFF
+    # backend (ggml_encoder.cpp); pictures decoded by stb_image (third_party/stb).  LAMINA_BUILD_VISION=OFF
     # leaves it out: such a server reads no pictures, and refuses a config that has a "vision" section.
     option(LAMINA_BUILD_VISION "build the image encoder into lamina" ON)
     if(LAMINA_BUILD_VISION)
@@ -872,7 +887,7 @@ if(LAMINA_NATIVE_EXPERTS)
                                        src/vision/encoder.cpp src/vision/cuda_encoder.cu src/vision/webp.cpp)
       target_include_directories(lamina_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
       # vendored headers: their warnings are not the build's (stb_image's code compiles in these files)
-      target_include_directories(lamina_vision SYSTEM PRIVATE ${_lamina_llama_root}/vendor)
+      target_include_directories(lamina_vision SYSTEM PRIVATE third_party/stb)
       target_link_libraries(lamina_vision PUBLIC lamina_mmq lamina_kernels lamina_kernels_cpu ggml CUDA::cudart_static
                                                  lamina_warnings PRIVATE lamina_webp)
       # the encoder as a program over picture files (READY, ENC <picture> <rows file>), for comparing its rows
@@ -1059,17 +1074,23 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
   # jsonschema_suite.jsonl: tools/jsonschema_suite.py) (CPU only)
   add_test(NAME jsonschema_suite COMMAND lamina-check expect
            ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/jsonschema_suite.jsonl)
-  # the pre-tokenizers and the code point tables against llama.cpp's src/unicode.cpp, this test's alone (CPU only)
-  add_library(llama_unicode_ref STATIC ${_lamina_llama_root}/src/unicode.cpp ${_lamina_llama_root}/src/unicode-data.cpp)
-  target_include_directories(llama_unicode_ref PUBLIC ${_lamina_llama_root})
-  if(MSVC)
-    target_compile_options(llama_unicode_ref PRIVATE /w /utf-8)
-  else()
-    target_compile_options(llama_unicode_ref PRIVATE -w)
+  # the pre-tokenizers and the code point tables against llama.cpp's src/unicode.cpp, this test's alone (CPU only;
+  # downloaded with the tests: cmake/lamina_deps.cmake)
+  if(LAMINA_BUILD_TESTS)
+    lamina_llama_ref(_lamina_llama_ref)
   endif()
-  add_executable(pretokenize_parity tests/server/pretokenize_parity.cpp)
-  target_link_libraries(pretokenize_parity PRIVATE lamina_text llama_unicode_ref)
-  add_test(NAME pretokenize_parity COMMAND pretokenize_parity)
+  if(_lamina_llama_ref)
+    add_library(llama_unicode_ref STATIC ${_lamina_llama_ref}/src/unicode.cpp ${_lamina_llama_ref}/src/unicode-data.cpp)
+    target_include_directories(llama_unicode_ref PUBLIC ${_lamina_llama_ref})
+    if(MSVC)
+      target_compile_options(llama_unicode_ref PRIVATE /w /utf-8)
+    else()
+      target_compile_options(llama_unicode_ref PRIVATE -w)
+    endif()
+    add_executable(pretokenize_parity tests/server/pretokenize_parity.cpp)
+    target_link_libraries(pretokenize_parity PRIVATE lamina_text llama_unicode_ref)
+    add_test(NAME pretokenize_parity COMMAND pretokenize_parity)
+  endif()
   # the tokenizer on a synthetic vocabulary: inkling2's and qwen4's pieces that are tokens (CPU only)
   add_executable(tokenizer_test tests/server/tokenizer_test.cpp)
   target_link_libraries(tokenizer_test PRIVATE lamina_text lamina_artifact)
@@ -1096,9 +1117,8 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
                 src/server/telemetry.cpp src/server/video.cpp src/server/vision.cpp ${CMAKE_CURRENT_BINARY_DIR}/web_assets.cpp
                 ${CMAKE_CURRENT_BINARY_DIR}/presets.cpp ${CMAKE_CURRENT_BINARY_DIR}/bench_files.cpp)
     target_include_directories(lamina_server_core PUBLIC src/server)
-    # vendored headers (stb_image, cpp-httplib): their warnings are not the build's (LAMINA_WERROR)
-    target_include_directories(lamina_server_core SYSTEM PUBLIC ${_lamina_llama_root}/vendor
-                               ${_lamina_llama_root}/vendor/cpp-httplib)
+    # stb_image (a vendored header: its warnings are not the build's, LAMINA_WERROR)
+    target_include_directories(lamina_server_core SYSTEM PUBLIC third_party/stb)
     target_link_libraries(lamina_server_core PUBLIC lamina_text cpp-httplib lamina_program lamina_warnings)
     if(TARGET lamina_vision)   # the image encoder, in the server's process (src/server/vision.cpp)
       target_link_libraries(lamina_server_core PUBLIC lamina_vision)
@@ -1184,10 +1204,11 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
       install(PROGRAMS download-draft-layer.sh DESTINATION . COMPONENT lamina)
     endif()
     install(FILES LICENSE DESTINATION . COMPONENT lamina)
-    install(FILES ${_lamina_llama_root}/LICENSE DESTINATION . RENAME LICENSE-llama.cpp COMPONENT lamina)
-    install(FILES ${_lamina_llama_root}/vendor/cpp-httplib/LICENSE DESTINATION . RENAME LICENSE-cpp-httplib
+    install(FILES ${_lamina_ggml}/LICENSE DESTINATION . RENAME LICENSE-ggml COMPONENT lamina)
+    install(FILES src/server/vendor/LICENSE-llama.cpp DESTINATION . COMPONENT lamina)   # its Jinja
+    install(FILES third_party/cpp-httplib/LICENSE DESTINATION . RENAME LICENSE-cpp-httplib
             COMPONENT lamina)
-    install(FILES ${_lamina_llama_root}/licenses/LICENSE-jsonhpp DESTINATION . COMPONENT lamina)
+    install(FILES third_party/nlohmann-json/LICENSE.MIT DESTINATION . RENAME LICENSE-jsonhpp COMPONENT lamina)
     if(TARGET lamina_webp)
       install(FILES third_party/libwebp/COPYING DESTINATION . RENAME LICENSE-libwebp COMPONENT lamina)
       install(FILES third_party/libwebp/PATENTS DESTINATION . RENAME PATENTS-libwebp COMPONENT lamina)

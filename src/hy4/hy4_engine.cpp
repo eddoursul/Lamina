@@ -1286,7 +1286,7 @@ void Prompt::make_buffers() {
     lalloc(gt, T * kG * (size_t) g.v_head);
     lalloc(hdq, MMQ::q8_bytes((int64_t) (kG * T), hy4k::kLatent));
     lalloc(oq, MMQ::q8_bytes((int64_t) T, (int64_t) (hmax * g.v_head)));
-    hids_rows = MMQ::ids_table_rows((int64_t) (kG * T), (int64_t) T);
+    hids_rows = MMQ::ids_table_rows((int64_t) (kG * T));
     hids = dalloc<int32_t>((size_t) hids_rows);
     CK(cudaMemset(hids, 0, (size_t) hids_rows * 4));
     hb = dalloc<int32_t>(kG + 1);

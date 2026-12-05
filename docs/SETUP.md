@@ -27,9 +27,11 @@ linked in. CMake options after the preset's name go to its configure (`build.bat
 `--fresh` for a new start of the build folder). The presets work with CMake alone too: `cmake --preset native`,
 `cmake --build --preset native` (on Windows in a Visual Studio developer prompt).
 
-- **llama.cpp**: the first configure downloads it at the commit the engine is built against, checks its SHA-256 and
-  unpacks it into `third_party/llama.cpp`, without llama.cpp's web app (`tools/ui`, whose deep paths pass Windows'
-  260-character limit). `-DLAMINA_GGML_DIR=<folder>` names another checkout.
+- **ggml**: the first configure downloads it (github.com/ggml-org/ggml, 5 MB) at the commit the engine is built
+  against, checks its SHA-256 and unpacks it into `third_party/ggml-src`; with the tests on, llama.cpp's files they
+  compare against too (`third_party/llama.cpp-ref`, 6 MB). `-DLAMINA_GGML_DIR=<folder>` names another ggml tree
+  (ggml's own, or a llama.cpp checkout's). The other libraries are in `third_party` (cpp-httplib, nlohmann/json,
+  stb_image, gguf-py, libwebp: each folder's `VERSION.txt`).
 - **The tools**: `build.bat` takes the MSVC the prompt has set up (a developer prompt's, or a portable one's: below),
   else finds Visual Studio 2022 (else 2019 or 2026) itself, and its CMake and Ninja unless the PATH has others; on
   Windows on Arm it compiles C and C++ with LLVM's clang-cl (Visual Studio's "C++ Clang Compiler for Windows" or
@@ -586,5 +588,5 @@ layer's folder `mtp/rt-distilled` still loads.
   ([above](#a-model-file)), which downloads nothing. The image generator `tools/image/install.py` built
   (`build-image-cuda`) and the config's `images` section keep working; it is built again by hand
   ([USING.md](USING.md#image-generation)).
-- **What nothing uses now**: `build-vision/` and `build-vision-cuda/` (setup's encoders). `third_party/llama.cpp` is
-  the build's.
+- **What nothing uses now**: `build-vision/` and `build-vision-cuda/` (setup's encoders). `third_party/llama.cpp`, the
+  download of earlier versions' builds (the next configure removes it).

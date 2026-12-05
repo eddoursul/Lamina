@@ -43,10 +43,9 @@ portable`, or name them (`-DCMAKE_CUDA_ARCHITECTURES=86;120`, quoted for `build.
 older one beside it (g++-14) and name it: `CXX=g++-14 ./build.sh --fresh` (nvcc then takes it too; `CUDAHOSTCXX`
 names nvcc's alone).
 
-**"llama.cpp ...: the download failed".** The build fetches llama.cpp from GitHub at its first configure: check the
-network (an HTTPS proxy is taken from `https_proxy`) and build again. **"... holds a llama.cpp this build did not
-download"**: `third_party/llama.cpp` is a copy of another origin; move it away, or name it with
-`-DLAMINA_GGML_DIR=<folder>`.
+**"ggml ...: the download failed".** The build fetches ggml from GitHub at its first configure: check the network
+(an HTTPS proxy is taken from `https_proxy`) and build again. **"... holds a ggml this build did not download"**:
+`third_party/ggml-src` is a copy of another origin; move it away, or name it with `-DLAMINA_GGML_DIR=<folder>`.
 
 ## Starting
 

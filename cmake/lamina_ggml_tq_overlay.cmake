@@ -1,4 +1,4 @@
-# cmake/lamina_ggml_tq_overlay.cmake - MMQ prompt kernels for Gyro-L's trellis types (TQP5, TQP6, TQP7) on the pinned llama.cpp.
+# cmake/lamina_ggml_tq_overlay.cmake - MMQ prompt kernels for Gyro-L's trellis types (TQP5, TQP6, TQP7) on the pinned ggml.
 #
 # The agentionai llama.cpp fork has these types in its ggml (ggml.h enum, ggml-cuda/tq.cuh, a tile loader, MMQ configs and
 # routing, template instances).  Upstream does not.  This script writes, at configure time, a small OVERLAY of the pinned ggml-cuda
@@ -7,15 +7,15 @@
 # IQ2_XS's), plus tq.cuh / tq-mmq-tiles.cuh from third_party/ggml-tq and three template instances.  Only the lamina_mmq target sees
 # the overlay (it comes first on its include path); every other type's instances are compiled from the untouched pinned files.
 #
-# Every edit is anchored on pinned text; if an anchor is missing (another llama.cpp), the script says so and the trellis MMQ stays
+# Every edit is anchored on pinned text; if an anchor is missing (another ggml), the script says so and the trellis MMQ stays
 # off (LAMINA_TQ_OVERLAY_OK=OFF): the engine then reads trellis prompts through the FP16 path.
 #
-#   lamina_ggml_tq_overlay(<llama.cpp dir> <out dir>)  ->  LAMINA_TQ_OVERLAY_OK (parent scope)
+#   lamina_ggml_tq_overlay(<ggml dir> <out dir>)  ->  LAMINA_TQ_OVERLAY_OK (parent scope)
 
-function(lamina_ggml_tq_overlay LLAMA OUT)
+function(lamina_ggml_tq_overlay GGML OUT)
   set(LAMINA_TQ_OVERLAY_OK OFF PARENT_SCOPE)
-  set(_cu "${LLAMA}/ggml/src/ggml-cuda")
-  set(_inc "${LLAMA}/ggml/include")
+  set(_cu "${GGML}/src/ggml-cuda")
+  set(_inc "${GGML}/include")
   set(_tq "${CMAKE_SOURCE_DIR}/third_party/ggml-tq")
   foreach(_f "${_inc}/ggml.h" "${_cu}/mmq.cuh" "${_cu}/mmq-load-tiles.cuh" "${_cu}/common.cuh")
     if(NOT EXISTS "${_f}")
@@ -85,7 +85,7 @@ function(lamina_ggml_tq_overlay LLAMA OUT)
 
   # ---- ggml.h: the enumerators (values above GGML_TYPE_COUNT: ggml's own tables never see them) --------------------------
   _tq_read(_h "${_inc}/ggml.h")
-  _tq_edit(_h BEFORE "        GGML_TYPE_COUNT   = 43,"
+  _tq_edit(_h BEFORE "        GGML_TYPE_COUNT   = 44,"
     "        GGML_TYPE_TQP5    = 147, // Gyro-L's pair trellis (the agentionai fork's ids; this engine's overlay)
         GGML_TYPE_TQP6    = 148,
         GGML_TYPE_TQP7    = 149,
@@ -99,9 +99,9 @@ function(lamina_ggml_tq_overlay LLAMA OUT)
   _tq_edit(_m AFTER "        case GGML_TYPE_IQ2_XS:  return MMQ_DP4A_TXS_Q8_0_16;\n"
     "        case GGML_TYPE_TQP5:    return MMQ_DP4A_TXS_Q8_0_16;\n        case GGML_TYPE_TQP6:    return MMQ_DP4A_TXS_Q8_0_16;\n        case GGML_TYPE_TQP7:    return MMQ_DP4A_TXS_Q8_0_16;\n")
   _tq_edit(_m BEFORE "            case GGML_TYPE_IQ3_XXS:\n                return ggml_cuda_mmq_util_funcs(\n                    VDR_IQ3_XXS_Q8_1_MMQ,"
-    "            case GGML_TYPE_TQP5:\n            case GGML_TYPE_TQP6:\n            case GGML_TYPE_TQP7:\n                return ggml_cuda_mmq_util_funcs(\n                    VDR_IQ2_XS_Q8_1_MMQ,\n                    ggml_cuda_mmq_load_tiles_tq<type, J, fallback>,\n                    ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_dp4a<type, J, fallback>,\n                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback>);\n")
+    "            case GGML_TYPE_TQP5:\n            case GGML_TYPE_TQP6:\n            case GGML_TYPE_TQP7:\n                return ggml_cuda_mmq_util_funcs(\n                    VDR_IQ2_XS_Q8_1_MMQ,\n                    ggml_cuda_mmq_load_tiles_tq<type, J, fallback>,\n                    ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_dp4a<type, J, fallback>,\n                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);\n")
   _tq_edit(_m BEFORE "        case GGML_TYPE_IQ3_XXS:\n            return ggml_cuda_mmq_util_funcs(\n                -1,\n                ggml_cuda_mmq_load_tiles_iq3_xxs<type, J, fallback>,"
-    "        case GGML_TYPE_TQP5:\n        case GGML_TYPE_TQP6:\n        case GGML_TYPE_TQP7:\n            return ggml_cuda_mmq_util_funcs(\n                -1,\n                ggml_cuda_mmq_load_tiles_tq<type, J, fallback>,\n                ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,\n                ggml_cuda_mmq_write_back_mma<type, J, fallback>);\n")
+    "        case GGML_TYPE_TQP5:\n        case GGML_TYPE_TQP6:\n        case GGML_TYPE_TQP7:\n            return ggml_cuda_mmq_util_funcs(\n                -1,\n                ggml_cuda_mmq_load_tiles_tq<type, J, fallback>,\n                ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback, prec_src1>,\n                ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, false>);\n")
   _tq_edit(_m AFTER "extern DECL_MMQ_CASE(GGML_TYPE_IQ4_XS);\n"
     "extern DECL_MMQ_CASE(GGML_TYPE_TQP5);\nextern DECL_MMQ_CASE(GGML_TYPE_TQP6);\nextern DECL_MMQ_CASE(GGML_TYPE_TQP7);\n")
   _tq_write("${OUT}/mmq.cuh" "${_m}")

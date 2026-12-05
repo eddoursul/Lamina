@@ -443,12 +443,14 @@ void Engine::experts_batch(Rows& R, const Layer& L, int T, int v) {
         p.w = L.slots + off;
         p.n = ns;
         p.bounds = R.bounds;
+        p.bounds_h = dev ? nullptr : R.bounds_h;   // (grouped on the card: the bounds are the card's alone)
         p.max_rows = max_rows;
         mmq->run(p, st);
         if (n_gpu == ns) return;
         p.w = xs + off;
         p.n = n_gpu - ns;
         p.bounds = R.bounds + ns;
+        p.bounds_h = dev ? nullptr : R.bounds_h + ns;
         p.max_rows = max_x;
         mmq->run(p, st);
     };
