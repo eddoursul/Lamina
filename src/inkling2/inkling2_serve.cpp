@@ -602,6 +602,11 @@ struct Serve {
         std::vector<int32_t> hist;   // the penalties' history: the prompt's text (not a picture's cells)
         for (const int32_t t : ids)
             if (t >= 0) hist.push_back(t);
+        if (!r.rq.score.empty()) {   // score=: the ids' log-probabilities from the logits the read left (row 0)
+            std::vector<float> row;
+            E.host_logits(0, row);
+            lamina::program::print_logprobs(r.rq.score, row.data(), (int64_t) row.size());
+        }
         const auto d0 = Clock::now();
         const char* const why = run_windows(
             E, dr, live, hist, max_new,

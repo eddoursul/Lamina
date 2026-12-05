@@ -142,12 +142,13 @@ struct GenRequest {
     long long max_new = 0;
     Sampling smp;
     std::vector<uint64_t> img_keys;   ///< img_keys=<hex>,..: each picture's key from the server, in prompt order
-    std::string emb;                  ///< GENI: the file of the pictures' rows (the image encoder's)
+    std::vector<int32_t> score;   ///< score=<id>:<id>..: an `LP` line of these ids after the prompt (print_logprobs)
+    std::string emb;              ///< GENI: the file of the pictures' rows (the image encoder's)
     std::vector<int32_t> ids;
 };
 /// The line after GEN / GENI (and BGEN's slot) into `r`: "" or the ERR text.  max_new, then the key=value words up to
-/// the first without '=' (the sampler's keys, img_keys, the others to `own`: the path's own keys, else left), GENI's
-/// file, then the ids (parse_id_list's rule)
+/// the first without '=' (the sampler's keys, img_keys, score, the others to `own`: the path's own keys, else left),
+/// GENI's file, then the ids (parse_id_list's rule)
 std::string parse_gen(const char* p, bool geni, GenRequest& r,
                       const std::function<void(const std::string& key, const char* value)>& own = nullptr);
 /// The request's ids inside the vocabulary, and its prompt with max_new inside `room` tokens of context (the room
@@ -164,6 +165,10 @@ std::string gen_inputs(const std::string& tokens, const std::string& force, int6
 std::string read_tokens_file(const std::string& path, std::string& text);
 /// Generate mode's answer: "gen: <id> <id> ..." on the serve output (stdout)
 void print_gen(const std::vector<int32_t>& gen);
+/// score='s answer, before the request's first `T`: "LP <id>:<log-probability> ..." of the ids in `row`, the logits
+/// right after the prompt (each logit less the log-sum-exp of the row's finite ones; -inf for an id outside it or a
+/// non-finite logit), or "LP" alone where the row could not be read (null): the request fails, the engine goes on
+void print_logprobs(const std::vector<int32_t>& ids, const float* row, int64_t n_vocab);
 
 /// Why an answer ends after the token just out, every path's rule: the end-of-text token ("stop"), a stop the client
 /// asked for ("cancel", where the length is reached too), the request's max_new or the context ("length"); null: it

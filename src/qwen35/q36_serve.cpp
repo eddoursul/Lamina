@@ -148,7 +148,9 @@ struct Slot {
 /// steps with the MTP block), or with --batch N BGEN / BGENI <slot> (the request's prompt is read into a session -
 /// the decode windows of the other slots go on between its chunks - then its tokens come as BT lines, one window for
 /// every slot decoding, until BDONE).  BSTOP <slot> ends a slot at its next window; STOP the request on the control
-/// lines.  A slot is the server's name for a request's stream.  Its session is the prompt cache's choice: the one
+/// lines.  A request's score=ID:ID:... (the server's /v1/choose) puts an LP line of those ids' log-probabilities
+/// after the prompt before its first token.  A slot is the server's name for a request's stream.  Its session is the
+/// prompt cache's choice: the one
 /// that holds the request's conversation, else one for a new conversation (Serve::request); without the cache
 /// (--prompt-cache 0) slot b decodes in session b.
 struct Serve {
@@ -1112,6 +1114,11 @@ struct Serve {
         r.d0 = Clock::now();
         r.looked0 = E.looked;
         if (!r.adm) E.look_start(r.hist);
+        if (!r.rq.score.empty()) {   // score=: the ids' log-probabilities from the logits the prompt left
+            std::vector<float> row;
+            E.host_logits(row);
+            lamina::program::print_logprobs(r.rq.score, row.data(), E.m->g.n_vocab);
+        }
         r.nx = r.drawn ? E.sampled(r.sp, r.hist) : E.greedy();
     }
 

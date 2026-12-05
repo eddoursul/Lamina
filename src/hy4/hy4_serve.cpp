@@ -402,6 +402,9 @@ struct Serve {
         E.dump_route(3, 0, 0, nullptr);
         const auto d0 = Clock::now();
         std::vector<int32_t> rows;   // drafted: the tokens the MTP block has not caught up with
+        // score=: the ids' log-probabilities from the logits the read left (or the checkpoint brought back)
+        if (!r.rq.score.empty())
+            lamina::program::print_logprobs(r.rq.score, r.lg.empty() ? nullptr : r.lg.data(), (int64_t) r.lg.size());
         // the next token: the prompt's last row's pick (the read's logits row, or row 0 for a snapshot's), then each
         // window's next
         int32_t nx = E.pick_next(sp, r.fresh > 0 ? r.last : 0, hist);

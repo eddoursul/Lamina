@@ -2,6 +2,7 @@
 #include "lamina/core/hash.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -250,6 +251,15 @@ std::string parse_gen(const char* p, bool geni, GenRequest& r,
                 r.img_keys.push_back((uint64_t) x);
                 q = *qe == ',' ? qe + 1 : qe;
             }
+        } else if (key == "score") {
+            r.score.clear();
+            for (const char* q = v; *q != '\0';) {
+                char* qe = nullptr;
+                const long id = std::strtol(q, &qe, 10);
+                if (qe == q) break;
+                r.score.push_back((int32_t) id);
+                q = *qe == ':' ? qe + 1 : qe;
+            }
         } else if (own) {
             own(key, v);
         }
@@ -314,6 +324,26 @@ std::string read_tokens_file(const std::string& path, std::string& text) {
 void print_gen(const std::vector<int32_t>& gen) {
     std::string line = "gen:";
     for (const int32_t t : gen) line += " " + std::to_string(t);
+    serve_print("%s\n", line.c_str());
+}
+
+void print_logprobs(const std::vector<int32_t>& ids, const float* row, int64_t n_vocab) {
+    std::string line(proto::kLogprobs);
+    if (row != nullptr) {
+        float mx = -INFINITY;
+        for (int64_t i = 0; i < n_vocab; ++i)
+            if (std::isfinite(row[i]) && row[i] > mx) mx = row[i];
+        double sum = 0.0;
+        for (int64_t i = 0; i < n_vocab; ++i)
+            if (std::isfinite(row[i])) sum += std::exp((double) row[i] - mx);
+        const double lse = (double) mx + std::log(sum);
+        char b[48];
+        for (const int32_t id : ids) {
+            const bool ok = id >= 0 && id < n_vocab && std::isfinite(row[id]);
+            std::snprintf(b, sizeof b, " %d:%.6g", (int) id, ok ? (float) ((double) row[id] - lse) : -INFINITY);
+            line += b;
+        }
+    }
     serve_print("%s\n", line.c_str());
 }
 

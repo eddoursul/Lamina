@@ -129,12 +129,9 @@ public:
     /// graph writes them there itself, so reading them waits for no copy engine.
     void set_host_rows(bool on) { host_rows_ = on; }
     const float* final_R_host() const { return io_.rows.h; }
-    /// The head's logits of the last window's first `T` tokens, T * n_vocab floats, copied to host memory `out`.
+    /// The head's logits of the last window's first `T` tokens, T * n_vocab floats, copied to host memory `out` (the
+    /// head's logits before any sampling or penalty; a split head's need `set_logits_wanted`).
     bool copy_logits(int T, float* out, std::string& err) const;
-    /// Log-probabilities (a log-softmax over the whole vocabulary) of `n` candidate token ids after the last window's
-    /// first token: a choice among a few options read off one forward pass, without generating.  The head's logits
-    /// before any sampling or penalty; a split head needs `set_logits_wanted`, as copy_logits.
-    bool candidate_logprobs(const int32_t* cand, int n, float* out, std::string& err) const;
     /// The head's rows [split, n_vocab) on another GPU (`head` then holds rows [0, split)): the window hands the head's
     /// input over, and `run` keeps each token's larger pick.  Set before `init`.
     void set_split_head(SplitHead* sh) { shead_ = sh; }

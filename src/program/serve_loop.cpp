@@ -480,17 +480,7 @@ int ServeLoop::request(const std::string& line) {
     rq.spec_min_p = o.spec_min_p;
     std::string bad =
         lamina::program::parse_gen(line.c_str() + (geni ? 5 : 4), geni, gq, [&](const std::string& key, const char* v) {
-            if (key == "spec_min_p") {
-                rq.spec_min_p = std::clamp((double) std::strtof(v, nullptr), 0.0, 1.0);
-            } else if (key == "score") {
-                for (const char* q = v; *q != '\0';) {
-                    char* qe = nullptr;
-                    const long id = std::strtol(q, &qe, 10);
-                    if (qe == q) break;
-                    rq.score.push_back((int32_t) id);
-                    q = (*qe == ':') ? qe + 1 : qe;
-                }
-            }
+            if (key == "spec_min_p") rq.spec_min_p = std::clamp((double) std::strtof(v, nullptr), 0.0, 1.0);
         });
     // the room: before a cell's position is written (the image path's table holds max_context + 64 of them)
     if (bad.empty()) bad = lamina::program::gen_fits(gq, n_vocab, rv.max_context - 8);
@@ -499,6 +489,7 @@ int ServeLoop::request(const std::string& line) {
         return 0;
     }
     rq.max_new = gq.max_new;
+    rq.score = std::move(gq.score);
     const lamina::program::Sampling& req_smp = gq.smp;   // the sampler's keys
     const std::vector<uint64_t>& req_img_keys = gq.img_keys;
     const std::string& emb_path = gq.emb;
@@ -939,12 +930,10 @@ int ServeLoop::decode(Request& rq) {
         // log-probabilities go out as one `LP id:logprob ...` line before the first `T` (an `LP` alone when
         // the row cannot be read: the request fails, the engine goes on)
         if (dr.first_window && !rq.score.empty()) {
-            std::vector<float> lp(rq.score.size());
-            serve_print("LP");
-            if (ver.candidate_logprobs(rq.score.data(), (int) rq.score.size(), lp.data(), e))
-                for (size_t i = 0; i < rq.score.size(); ++i) serve_print(" %d:%.6g", (int) rq.score[i], lp[i]);
-            else std::fprintf(stderr, "lamina serve: score=: %s\n", e.c_str());
-            serve_print("\n");
+            std::vector<float> row((size_t) n_vocab);
+            const bool read = ver.copy_logits(1, row.data(), e);
+            if (!read) std::fprintf(stderr, "lamina serve: score=: %s\n", e.c_str());
+            lamina::program::print_logprobs(rq.score, read ? row.data() : nullptr, n_vocab);
             ver.set_logits_wanted(false);
         }
         return true;

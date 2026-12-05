@@ -452,7 +452,7 @@ hold the most: its full 262,144 cells with K and V in q8_0 take ~36 GB of VRAM (
 The prompt cache is Flash-Next's, with its options ([PARAMETERS.md](PARAMETERS.md#the-prompt-cache)): checkpoints of the recurrent
 state (64 MiB each for Qwen3.6, 151 MiB for the 27B) and conversations parked in RAM with their K and V; the same
 request again reads nothing. Not on this
-path yet: `/v1/choose` and the GPU tiers. The config's `parallel` (batch slots) runs on one GPU: each of its sessions
+path yet: the GPU tiers. The config's `parallel` (batch slots) runs on one GPU: each of its sessions
 holds a conversation with checkpoints of its own, a request runs in the session that holds its conversation, and
 the conversations the sessions do not hold are parked in RAM (`--prompt-cache 0`: each slot keeps its conversation
 and continues it only when the request extends it).
