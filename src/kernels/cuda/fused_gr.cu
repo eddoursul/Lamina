@@ -46,7 +46,10 @@ template <int SH> struct Gr {
     // up: UPM_COLS columns of every stream a block, UPM_ROWS rows a warp; a row of w_up is hc_lr / 8 lanes' 8 values,
     // read in one or two steps
     static constexpr int UPM_BLOCKS = N / UPM_COLS, UPM_ROWS = HC * UPM_COLS / WARPS;
-    static_assert(N % UPM_COLS == 0 && LR % 32 == 0 && LR / 8 >= 32 && LR / 8 <= 64, "up geometry");
+    // (the warps' rows in whole steps of up to 4 rows: the kernels' RW)
+    static_assert(N % UPM_COLS == 0 && UPM_ROWS * WARPS == HC * UPM_COLS && UPM_ROWS % 4 == 0 && LR % 32 == 0 &&
+                      LR / 8 >= 32 && LR / 8 <= 64,
+                  "up geometry");
     // the scratch (floats): DG counters, the slices' sums of squares [DG][DS][DT], the partial dots [DS][DT][NR]
     static constexpr int SC_CTR = 0, SC_SSP = 64, SC_PART = SC_SSP + DG * DS * DT, SC_FLOATS = SC_PART + DS * DT * NR;
     static_assert(DG <= SC_SSP, "the counters");
