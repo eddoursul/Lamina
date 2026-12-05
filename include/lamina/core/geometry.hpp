@@ -119,6 +119,18 @@ inline constexpr int compiled_shape(const ModelGeometry& g) {
     return -1;
 }
 
+/// The compiled shape whose gated delta net `g`'s is (its key and value heads, their width, the conv's channels), or
+/// -1: a model of another family with that GDN reads its prompts through that shape's chunkwise recurrence
+inline constexpr int gdn_shape(const ModelGeometry& g) {
+    for (int s = 0; s < kShapeCount; ++s) {
+        const ModelGeometry& c = kCompiledShapes[s];
+        if (g.ssm_k_heads == c.ssm_k_heads && g.ssm_v_heads == c.ssm_v_heads && g.ssm_state_size == c.ssm_state_size &&
+            g.ssm_conv_channels == c.ssm_conv_channels)
+            return s;
+    }
+    return -1;
+}
+
 /// The compiled shape by its hidden width alone (the kernels' wrappers that are handed a width): -1 for none
 inline constexpr int shape_of_width(int64_t n_embd) {
     for (int s = 0; s < kShapeCount; ++s)

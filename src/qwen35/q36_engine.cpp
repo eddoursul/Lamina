@@ -146,6 +146,7 @@ void Engine::init(const Model& model, int ctx_, int tmax_, int n_sessions, bool 
     on();
     const auto& g = m->g;
     const size_t T = (size_t) tmax, N = (size_t) g.n_embd;
+    gdn_sh = lamina::core::gdn_shape(g);
     st = stream_new();
     make_activations();
     setup_mmq();

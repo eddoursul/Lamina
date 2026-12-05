@@ -11,6 +11,7 @@
 #include "lamina/kernels/gdn_norm.cuh"
 #include "lamina/kernels/q8_halves.cuh"
 #include "lamina/kernels/warp.cuh"
+#include "lamina/prefill/kernels.hpp"
 
 // ------------------------------------------------------------------------------------------------ the kernels
 // (an anonymous namespace: q36_engine_kernels.cuh's kernels keep their names; what they read declared there)
@@ -365,11 +366,15 @@ void Engine::mixer_gdn(const Layer& L, size_t li, int T, bool verify) {
         const size_t ZV = (size_t) HV * g.ssm_state_size;   // a row of z / gdn_y
         if (sr) k_conv_hist<<<C / 128, 128, 0, st>>>(conv[li], qkv_b, image, C, sr);
         k_conv_seq<<<dim3(C / 128, tiles), 128, 0, st>>>(conv[li], qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, T, !verify);
-        // a prompt chunk: the column-split delta rule, then the norm; a short one, decode, verify windows and
-        // commits: the decode kernel (one launch: a window's rows are a decode step's rows)
+        // a prompt chunk: the delta rule chunkwise on the tensor cores where a compiled shape has this GDN (the prompt
+        // path's recurrence, FP16 products into FP32 sums and state), else column-split; then the norm; a short one,
+        // decode, verify windows and commits: the decode kernel (one launch: a window's rows are a decode step's rows)
         const bool cols = T > kGemmT && !verify;
         auto scan = [&](int a, int b) {   // rows [a, b)
-            if (cols)
+            if (cols && gdn_sh >= 0)
+                lamina::prefill::gdn_scan(S[li], hc_b + (size_t) a * C, al_b + (size_t) a * HV, be_b + (size_t) a * HV,
+                                          gdn_y + (size_t) a * ZV, b - a, st, gdn_sh);
+            else if (cols)
                 k_gdn_seq_cols<<<dim3(HV, kGdnColGroups), dim3(128 / kGdnColGroups, 16), 0, st>>>(
                     S[li], hc_b + (size_t) a * C, C, al_b + (size_t) a * HV, be_b + (size_t) a * HV,
                     gdn_y + (size_t) a * ZV, HK, HV, b - a);

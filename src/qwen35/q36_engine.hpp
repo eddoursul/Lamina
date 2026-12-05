@@ -446,6 +446,9 @@ struct Engine {
     static bool il_pays(int type, int T);
     // ---- decode kernels of this engine (q36_kernels.cuh), each the old kernel's bits (tests/kernels/q36k_parity.cu)
     bool fast_k = std::getenv("LAMINA_Q36_OLD_KERNELS") == nullptr;
+    /// the compiled shape whose GDN the model's is (core::gdn_shape): a prompt chunk's recurrence runs chunkwise on its
+    /// kernel (prefill::gdn_scan); -1, a GDN of no compiled shape: column-split (k_gdn_seq_cols)
+    int gdn_sh = -1;
     // ---- the q8_1 images produced by the norm kernels themselves (fast_k, T <= kGemmT): xq_ready = the layer's input
     // h is already quantized in xq (k_moe_out_small of the layer before), xq_post = the MoE input h is (k_add_rms_q)
     bool xq_ready = false, xq_post = false;
