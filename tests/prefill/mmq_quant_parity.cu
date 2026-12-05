@@ -6,9 +6,8 @@
 // prompt path routes them (10 of 512 experts a token, grouped by expert), with an all-zero token and row counts that
 // are multiples of nothing.  --bench: both forms at a batch of 8192 rows (the engine's), ms and the rows' bytes moved.
 // And the engine's own q8_1 rows (quantize_q8_1_rows, the GPU experts' activations) against ggml's
-// quantize_row_q8_1_cuda, built as llama.cpp builds it (fast math): the same blocks, scales and codes.  Their sums
-// differ by design: the engine's is the sum of the block's values (its warp's butterfly, which the check repeats on
-// the host), ggml's the scale times the sum of the codes.
+// quantize_row_q8_1_cuda, built as llama.cpp builds it (fast math): the same blocks byte for byte, but a sum ggml
+// rounds to inf, which the engine keeps finite.
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/prefill/kernels.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
@@ -19,7 +18,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -283,18 +281,11 @@ void plain_case(int64_t rows, int64_t cols, float scale, std::mt19937& rng, cuda
         const uint8_t* pa = a.data() + k * 36;
         const uint8_t* pg = g.data() + k * 36;
         const bool d = std::memcmp(pa, pg, 2) != 0;
-        // the sum of the block's values in the warp's butterfly order, as a finite half (its sign by hand: under nvcc
-        // MSVC 14.5x's std::copysign is a host-device function calling a host builtin)
-        float v[32];
-        std::memcpy(v, x.data() + k * 32, sizeof v);
-        for (int o = 16; o > 0; o >>= 1) {
-            float w[32];
-            for (int l = 0; l < 32; ++l) w[l] = v[l] + v[l ^ o];
-            std::memcpy(v, w, sizeof v);
-        }
-        const float sum = std::fabs(v[0]) > 65504.0f ? (v[0] < 0.0f ? -65504.0f : 65504.0f) : v[0];
-        const __half hs = __float2half(sum);
-        const bool sm = std::memcmp(pa + 2, &hs, 2) != 0;
+        // the sum ggml's is, where it rounds to inf the largest finite half (q8_1_finite.hpp)
+        uint16_t gs;
+        std::memcpy(&gs, pg + 2, 2);
+        if ((gs & 0x7fffu) == 0x7c00u) gs = (uint16_t) (gs - 1);
+        const bool sm = std::memcmp(pa + 2, &gs, 2) != 0;
         size_t c = 0;
         for (int i = 4; i < 36; ++i) c += pa[i] != pg[i];
         blocks += d || sm || c > 0;
@@ -304,8 +295,8 @@ void plain_case(int64_t rows, int64_t cols, float scale, std::mt19937& rng, cuda
     }
     report(blocks == 0, "q8_1 rows against ggml's, " + std::to_string(rows) + " x " + std::to_string(cols) + " at " +
                             std::to_string(scale) + ": " + std::to_string(blocks) + " of " + std::to_string(qb / 36) +
-                            " blocks part (" + std::to_string(scales) + " scales, " + std::to_string(sums) +
-                            " sums of the values, " + std::to_string(codes) + " codes)");
+                            " blocks part (" + std::to_string(scales) + " scales, " + std::to_string(sums) + " sums, " +
+                            std::to_string(codes) + " codes)");
 }
 
 }   // namespace

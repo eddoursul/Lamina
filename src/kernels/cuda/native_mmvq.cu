@@ -125,11 +125,11 @@ __launch_bounds__(QUANT_THREADS, 1) __global__ void native_quantize_q8_1_kernel(
     if (i >= n_in) return;   // n_in is a multiple of 32: only whole warps return.
     const float xi = x[i];
     const float amax = warp_max(fabsf(xi));
-    const float sum = warp_sum(xi);
     const float d = q8_1_finite(amax / 127.0f);   // #606: q8_1_finite.hpp
     const int8_t q = q8_1_quant(xi, d, amax);
+    const half2 ds = q8_1_warp_ds(d, q);
     y[i / Q8K].qs[i % Q8K] = q;
-    if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
+    if (i % Q8K == 0) y[i / Q8K].ds = ds;
 }
 
 // silu(gate) * up, then native_quantize_q8_1_kernel's rounding of it: one kernel for the Qwen3.6 path's hidden rows.
@@ -142,11 +142,11 @@ __launch_bounds__(QUANT_THREADS, 1) __global__ void native_swiglu_quantize_q8_1_
     const float gi = gate[i];
     const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), up[i]);
     const float amax = warp_max(fabsf(xi));
-    const float sum = warp_sum(xi);
     const float d = q8_1_finite(amax / 127.0f);   // #606, as native_quantize_q8_1_kernel: finite blocks bit for bit
     const int8_t q = q8_1_quant(xi, d, amax);
+    const half2 ds = q8_1_warp_ds(d, q);
     y[i / Q8K].qs[i % Q8K] = q;
-    if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
+    if (i % Q8K == 0) y[i / Q8K].ds = ds;
 }
 
 // Exact pinned vec_dot_q5_K_q8_1_impl_vmmq expression and integer dot order.
@@ -642,8 +642,8 @@ native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w, const BlockQ8_1* __restr
 }
 
 // The four 32-element formats use native two-byte loads and VDR=2. The affine
-// Q4_0/Q5_0 correction consumes the original-input sum stored in Q8_1, exactly
-// as the pinned CUDA dot does; a signed-integer code substitution would differ.
+// Q4_0/Q5_0 correction consumes the sum stored in Q8_1 (d times the codes' sum, an
+// fp16), exactly as the pinned CUDA dot does; a signed-integer code substitution would round otherwise.
 __device__ __forceinline__ float small_q8_dot(const Q40Block* __restrict__ w, const BlockQ8_1* __restrict__ x,
                                               int iqs) {
     int sumi = 0;
@@ -1453,10 +1453,9 @@ native_quantize_q8_1_il_kernel(const float* __restrict__ x, BlockQ8_1* __restric
     if (i >= n_total) return;   // n_in is a multiple of 32: only whole warps return.
     const float xi = x[i];
     const float amax = warp_max(fabsf(xi));
-    const float sum = warp_sum(xi);
     const float d = q8_1_finite(amax / 127.0f);
     const int8_t q = q8_1_quant(xi, d, amax);
-    const half2 ds = q8_1_ds(d, sum);
+    const half2 ds = q8_1_warp_ds(d, q);
     y[i / Q8K].qs[i % Q8K] = q;
     if (i % Q8K == 0) y[i / Q8K].ds = ds;
     const int c = i / n_in, e = i - c * n_in, b = e / Q8K, p = (e % Q8K) / 4, nb = n_in / Q8K;

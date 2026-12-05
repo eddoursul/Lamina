@@ -189,21 +189,19 @@ __device__ __forceinline__ void quantize_rows(const VerifyRouterArgs& a, int b) 
     for (int j = 0; j < kGroup; ++j) {
         if (j >= ns) break;
         const unsigned ax = __float_as_uint(x[j]) & 0x7fffffffu;   // |x|, ordered as an integer
-        // q8_1 (q8_1_warp_block): d = amax / 127, q = round(x / d), both divisions approximate; the warp's sum in
-        // xor-shuffle order
+        // q8_1 (q8_1_warp_block): d = amax / 127, q = round(x / d), both divisions approximate; the sum d times the
+        // codes'
         const unsigned amax = __reduce_max_sync(0xffffffffu, ax);
-        float sum = x[j];
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) sum = add_rn(sum, __shfl_xor_sync(0xffffffffu, sum, o));
         const float d = q8_1_finite(div_approx(__uint_as_float(amax), 127.0f));   // #606: q8_1_finite.hpp
         float q = 0.0f;
         if (amax != 0u) {   // roundf: half away from zero
             const float v = div_approx(x[j], d), r = truncf(v);
             q = fminf(fmaxf(fabsf(v - r) >= 0.5f ? r + copysignf(1.0f, v) : r, -127.0f), 127.0f);
         }
+        const half2 ds = q8_1_warp_ds(d, (int) q);
         uint8_t* q1 = reinterpret_cast<uint8_t*>(s_q1) + (j * 8 + warp) * kQ8_1Bytes;
         q1[4 + lane] = (uint8_t) (int8_t) q;
-        if (lane == 0) *reinterpret_cast<half2*>(q1) = q8_1_ds(d, sum);
+        if (lane == 0) *reinterpret_cast<half2*>(q1) = ds;
         if (a.xk_out == nullptr) continue;
         // Q8_K: the superblock's first value of the largest magnitude, from each warp's
         const int first = __reduce_min_sync(0xffffffffu, ax == amax ? lane : 32);
