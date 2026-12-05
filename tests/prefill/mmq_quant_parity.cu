@@ -283,7 +283,8 @@ void plain_case(int64_t rows, int64_t cols, float scale, std::mt19937& rng, cuda
         const uint8_t* pa = a.data() + k * 36;
         const uint8_t* pg = g.data() + k * 36;
         const bool d = std::memcmp(pa, pg, 2) != 0;
-        // the sum of the block's values in the warp's butterfly order, as a finite half
+        // the sum of the block's values in the warp's butterfly order, as a finite half (its sign by hand: under nvcc
+        // MSVC 14.5x's std::copysign is a host-device function calling a host builtin)
         float v[32];
         std::memcpy(v, x.data() + k * 32, sizeof v);
         for (int o = 16; o > 0; o >>= 1) {
@@ -291,7 +292,7 @@ void plain_case(int64_t rows, int64_t cols, float scale, std::mt19937& rng, cuda
             for (int l = 0; l < 32; ++l) w[l] = v[l] + v[l ^ o];
             std::memcpy(v, w, sizeof v);
         }
-        const float sum = std::fabs(v[0]) > 65504.0f ? std::copysign(65504.0f, v[0]) : v[0];
+        const float sum = std::fabs(v[0]) > 65504.0f ? (v[0] < 0.0f ? -65504.0f : 65504.0f) : v[0];
         const __half hs = __float2half(sum);
         const bool sm = std::memcmp(pa + 2, &hs, 2) != 0;
         size_t c = 0;
