@@ -38,7 +38,7 @@ void Engine::make_attention() {
         CK(cudaFuncSetAttribute(kAttnDec[m->kv_q8][r - 1], cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 (int) attn_dec_smem((int) (g.n_head / g.n_head_kv), r)));
     CK(cudaFuncSetAttribute(kFaPrompt[m->kv_q8][g.n_head / g.n_head_kv - 1],
-                            cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(q36a::FaSmem)));
+                            cudaFuncAttributeMaxDynamicSharedMemorySize, (int) q36a::smem_bytes(m->kv_q8)));
     att_rows = (int) (g.n_head * std::min<int64_t>((int64_t) T, kGemmT));   // the decode branch's rows
     pacc = dzero<float>((size_t) att_rows * n_chunk * g.head_dim);
     pm = dzero<float>((size_t) att_rows * n_chunk);
@@ -434,7 +434,7 @@ void Engine::mixer_attention(const Layer& L, size_t li, int T, int64_t p0, const
     if (T > kGemmT) {
         // a prompt chunk: flash attention on the tensor cores (q36_attn.cuh), the output gated
         const int G = H / HKV, tt = q36a::kRows / G;
-        kFaPrompt[m->kv_q8][G - 1]<<<dim3((T + tt - 1) / tt, HKV), 256, sizeof(q36a::FaSmem), st>>>(
+        kFaPrompt[m->kv_q8][G - 1]<<<dim3((T + tt - 1) / tt, HKV), q36a::kThreads, q36a::smem_bytes(m->kv_q8), st>>>(
             q, kc[li], vc[li], gate, att, T, H, ctx, (int) p0, 1.0f / sqrtf((float) HD));
     } else {
         // flash-decoding over 256-cell chunks (k_attn_dec); the chunk grid covers every cell a row can see

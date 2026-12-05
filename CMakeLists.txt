@@ -511,6 +511,10 @@ if(LAMINA_ENABLE_CUDA)
   # one launch) against the kernels they replace: bitwise (synthetic rows).
   lamina_kernel_test(q36k_parity tests/kernels/q36k_parity.cu)
   set_tests_properties(q36k_parity PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  # The qwen35 path's prompt attention against FP64 (the FP16 cache and q8_0 rows, both models' heads, chunks at the
+  # start and deep); --bench times it.
+  lamina_kernel_test(q36_fa_parity tests/kernels/q36_fa_parity.cu)
+  set_tests_properties(q36_fa_parity PROPERTIES SKIP_RETURN_CODE 77)   # no device
   # The matrix products (halves and BF16 on the tensor cores, floats) against FP64 at shapes that take every form:
   # tiles past the rows and the outputs, K split, ragged and unaligned, the grouped launch; bitwise from run to run.
   lamina_kernel_test(gemm_parity tests/kernels/gemm_parity.cu)
