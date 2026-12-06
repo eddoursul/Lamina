@@ -105,7 +105,7 @@ public:
     /// A running average of the copies' measured rate (bytes per ms), 0 until the first timed ones have landed.
     double copy_rate() const { return rate_; }
     /// Admits the moves whose copies have landed into `host_res`; `wait` sends the queued ones and
-    /// blocks until they have landed.
+    /// blocks until they have landed (until those sent have, when a copy fails: the next update reports it).
     void apply_pending(bool wait);
 
     int64_t swaps = 0, fills = 0;   ///< experts moved into an occupied / an empty slot
@@ -172,10 +172,12 @@ private:
     std::vector<std::vector<size_t>> batch_stage_;   // per ring slot: the blocks its batch reads
     bool stage_blocked_ = false;                     // copy() could not stage: the pump stops early
     size_t staged_now_ = 0;                          // slices staged into the batch being built
+    static constexpr const char* kSyncFailed = "adaptive tier: refill synchronization failed";
     uint64_t bytes_of(const Move& m) const;
     void evict(const Move& m);
     bool copy(const Move& m, uint64_t off, uint64_t n, std::string& err);
     bool send(std::string& err);
+    bool send_rest(std::string& err);
     bool time_begin(bool worth);
     bool end_batch(bool timed, uint64_t bytes, std::string& err);
     void retire();

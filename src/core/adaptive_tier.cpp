@@ -401,29 +401,34 @@ void AdaptiveTier::retire() {
     }
 }
 
+// Sends every queued move.  A guarded pump stops at the flight cap or with the staging ring empty: then the stream is
+// waited for, which retires its batches and frees their blocks.
+bool AdaptiveTier::send_rest(std::string& err) {
+    if (!paced_) stage(UINT64_MAX);
+    uint64_t sent = 0;
+    while (sent_ < queued_.size()) {
+        const size_t before = sent_;
+        if (!(paced_ ? pump(UINT64_MAX, sent, err) : pump_bytes(UINT64_MAX, err))) return false;
+        if (sent_ != before) continue;
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) {   // (nothing would retire: the pumps would spin)
+            err = kSyncFailed;
+            return false;
+        }
+        retire();
+    }
+    return true;
+}
+
 void AdaptiveTier::apply_pending(bool wait) {
     if (deterministic_ && !wait) return;
     if (wait && admitted_ < queued_.size()) {   // send the rest and wait for it
-        std::string err;
-        uint64_t sent = 0;
-        if (!paced_) stage(UINT64_MAX);
-        // a guarded pump stops at the flight cap or with the staging ring empty: then the stream is waited for, which
-        // retires its batches and frees their blocks, until every move is sent (none may land in a slot lent later)
         DeviceScope on(dev_, main_, dev_ >= 0);
-        for (;;) {
-            const size_t before = sent_;
-            if (!(paced_ ? pump(UINT64_MAX, sent, err) : pump_bytes(UINT64_MAX, err))) {
-                failed_ = err;
-                return;
-            }
-            if (sent_ >= queued_.size()) break;
-            if (sent_ == before) {
-                cudaStreamSynchronize(stream_);
-                retire();
-            }
-        }
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
-            failed_ = "adaptive tier: refill synchronization failed";
+        std::string err;
+        const bool sent = send_rest(err);
+        // what went out lands before this returns, a copy failed or not: the callers lend slots next
+        if (cudaStreamSynchronize(stream_) != cudaSuccess && sent) err = kSyncFailed;
+        if (!err.empty()) {
+            failed_ = err;
             return;
         }
     }
