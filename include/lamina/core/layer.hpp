@@ -7,7 +7,6 @@
 #include "lamina/core/vmm.hpp"
 #include "lamina/core/weights.hpp"
 
-#include "lamina/kernels/gr.hpp"
 #include "lamina/kernels/ngram.hpp"
 #include "lamina/kernels/ple.hpp"
 #include "lamina/kernels/qsa_decode_attn.hpp"

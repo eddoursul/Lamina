@@ -956,7 +956,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     const int T = 1;
     const int64_t N = g.n_embd, HC = g.hc, K = ss.k, NH = g.n_head, HD = g.head_dim;
     const QsaShapes s = lamina::kernels::qsa_shapes(g);
-    const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
+    const GrShapes gs{g.n_embd, g.hc};
     const int32_t* step = step_ + step_row * 4;
     const int32_t* pos = pos_ + step_row * NH;
     try {

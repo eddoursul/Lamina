@@ -601,7 +601,7 @@ Verifier::WindowRecorder::WindowRecorder(Verifier& owner, int window, cudaStream
     : ver(owner), g(*owner.g_), wt(*owner.wt_), ss(*owner.ss_), T(window), cs(stream), err(error), N(g.n_embd),
       HC(g.hc), K(ss.k), C(g.ssm_conv_channels), ZV(g.ssm_value_dim), HV(g.ssm_v_heads), HK(g.ssm_k_heads),
       NH(g.n_head), HD(g.head_dim), NKV(g.n_head_kv), IQ(g.idx_q_heads), ID(g.idx_key_dim), NE(g.n_expert),
-      MT(owner.max_t_), s(qsa_shapes(g)), SH(compiled_shape(g)), hc_shape{g.n_embd, g.hc, g.hc_lr},
+      MT(owner.max_t_), s(qsa_shapes(g)), SH(compiled_shape(g)), hc_shape{g.n_embd, g.hc},
       gdn_floats((uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                  (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1)),
       HS((int64_t) NG_HIST * g.hc_dim()), TS((s.idx_block - 1) * ID), ple_on(ss.ple.ready()),

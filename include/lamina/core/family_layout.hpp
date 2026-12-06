@@ -136,8 +136,8 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
         add("ffn_down.weight", {FF, N});
     }
     if (g.has_hyper_connections()) {
-        // gated residual (Flash-Next): `gr_read` transposes, so the
-        // file's orientation is [hc_dim, hc_lr] / [hc_lr, hc_dim]
+        // gated residual (Flash-Next): the read (kernels/fused_gr.hpp) takes
+        // both projections in the file's orientation, [hc_dim, hc_lr] / [hc_lr, hc_dim]
         const int64_t H = g.hc_dim();
         add("hc_attn_down.weight", {H, g.hc_lr});
         add("hc_attn_up.weight", {g.hc_lr, H});
