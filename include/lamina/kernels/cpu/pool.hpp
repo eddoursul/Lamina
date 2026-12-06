@@ -1,15 +1,14 @@
 // include/lamina/kernels/cpu/pool.hpp - the CPU expert pool.
 //
-// A layer runs TEN experts against ONE activation, and the expert kernel is DRAM-bound (42.55 GB/s on 6 cores,
-// tracking core count almost exactly).  So the pool's job is not to be clever - it is
-// to keep every physical core reading expert bytes for the whole layer, and to be cheap enough that ten
-// dispatches per layer cost less than one expert.
+// A layer runs its routed experts' rows on the CPU, and the expert kernels are DRAM-bound, tracking core count
+// almost exactly.  So the pool's job is not to be clever - it is to keep every physical core reading expert bytes
+// for the whole layer, and to be cheap enough that a layer's phases cost less than one expert.
 //
 // WHY A FLAT BATCH AND NOT A RING.  A "lock-free SPMC ring" is what you need when jobs arrive while others
-// are still being computed.  Here they cannot: the host must SUM all ten outputs
+// are still being computed.  Here they cannot: the host must SUM all the experts' outputs
 // before the next layer starts, so a layer is a barrier by construction and the queue never holds more than
 // one batch.  A ring would add a wrap-around to get wrong and buy nothing.  What is kept from the ring is
-// the part that matters: `head`/`done` are single fetch_add counters, one claim per worker, no lock.
+// the part that matters: `head`/`done` are single fetch_add counters, one claim per task, no lock.
 //
 // THE PHASE PROTOCOL, because this is where a pool usually goes wrong.  One atomic word holds the phase's
 // epoch, whether it is open, and how many workers are parked.  The host writes a phase's jobs while the
@@ -51,21 +50,13 @@
 
 namespace lamina::kernels::cpu {
 
-/// One expert evaluation.  `act` is SHARED and read-only across the whole batch - that sharing is the point
-/// of `s2_expert_vnni_q` and it is what saves 480 redundant activation conversions per token.
-struct ExpertJob {
-    const uint8_t* blob = nullptr;   ///< one 1,382,400-byte expert
-    const ActQ* act = nullptr;       ///< the layer's quantized activation, shared
-    float* out = nullptr;            ///< H floats, written by exactly one worker
-    float weight = 1.0f;             ///< the router weight; applied by the HOST, not here
-    int slot = -1;                   ///< the job's index, for diagnostics
-};
-
-/// One expert for the `nt` tokens of a verify window that were routed to it.  Every token's output
-/// is bitwise the single-token job's.
+/// One expert for the `nt` tokens of a verify window that were routed to it.  The activations are shared
+/// read-only across the batch (one per token, quantized once a layer); each token's output is written by the
+/// threads that run its rows, unweighted: the caller applies the router weights where it sums the experts.
 struct ExpertJobMulti {
     const uint8_t* blob = nullptr;
     int nt = 0;
+    /// The Q2_0 kernels' activations, one per token (a Q2_0 gate/up layer: q2_native_kernels).
     const ActQ* act[MAXT] = {};
     float* out[MAXT] = {};
     /// A native pack's activations (the layer's `vec_dot_type`), one per token.
@@ -170,17 +161,17 @@ private:
 class ExpertPool {
 public:
     /// Worker i is pinned to `cores[i]` (none of `cores`: `CorePlacement(false).workers()`); `n_workers <= 0` means
-    /// one on each.  Each owns one `ExpertScratch`, so nothing in the token path allocates.
+    /// one on each.  The per-expert buffers are allocated here, so nothing in the token path allocates.
     ///
     /// **`host_works` PUTS THE HOST THREAD INTO THE DRAIN.**
     ///
     /// The pool keeps a core for the host loop so the doorbell spin cannot steal a worker's cycles - but
-    /// during `run()` the host does not spin, it waits, so that core is idle for the whole drain. Measured on the
-    /// 6-core machine this project targets: the engine's pool drains at **33.7 GB/s** (663.6 MB of expert
-    /// blobs in 19.71 ms/token) where the same kernel on 5 workers should reach 5/6 x 44.14 = 36.8 and the
-    /// machine measures 44.14 GB/s on all six. So the sixth core is being paid for and not used.
+    /// during a phase the host does not spin, it waits, so that core is idle for the whole drain. Measured on the
+    /// 6-core machine this project targets: the engine's pool drained at **33.7 GB/s** where the same kernel on
+    /// 5 workers should reach 5/6 x 44.14 = 36.8 and the machine measures 44.14 GB/s on all six. So the sixth core
+    /// was being paid for and not used.
     ///
-    /// With `host_works`, `run()` claims jobs itself instead of spinning on `done_`, and the pool is six
+    /// With `host_works`, the host claims tasks itself instead of spinning on `done_`, and the pool is six
     /// threads on six cores. `false` is the A/B arm and exists so the change is measurable rather than
     /// asserted - the counter it moves is `pool phases ... drain`, which is host-side and needs no profiler.
     explicit ExpertPool(int n_workers = 0, bool pin = true, bool host_works = true, std::vector<int> cores = {});
@@ -195,20 +186,13 @@ public:
     /// is on" is only true if the engine says which adaptation it took.
     bool host_works() const { return host_works_; }
 
-    /// Publish `n` jobs, then block until every one is done AND the phase is closed.
-    /// `jobs` must outlive the call (it does, and the workers never touch it afterwards).
-    void run(ExpertJob* jobs, int n);
-
-    /// The same outputs as `run`, bitwise, with every expert split by rows across all threads
-    /// (gate/up rows, then the intermediate's quantization, then down rows).  With fewer experts than threads -
-    /// the case once the VRAM tier takes half of them - `run` leaves cores idle and each expert streams at one
-    /// core's bandwidth; this streams every expert at all of them.  At most `kMaxSplit` experts.
-    void run_split(ExpertJob* jobs, int n);
-    static constexpr int kMaxSplit = 16;
-    /// A native pack's layer for multi-token jobs (at most `kMaxSplitMulti`; ggml-cpu arithmetic,
-    /// `nact` activations), the rows of each expert read once for all of its tokens.  `first`, when given, runs
-    /// once on the host: after the workers have started on the first phase, before it joins them (or alone when
-    /// there are no jobs).
+    /// A native pack's layer for multi-token jobs, every expert split by rows across all threads: the gate/up
+    /// rows, then the intermediate's quantization on the host, then the down rows, each phase blocking until
+    /// every task is done AND the phase is closed.  The rows of each expert are read once for all of its tokens;
+    /// with fewer experts than threads every expert still streams at all of them.  More than `kMaxSplitMulti`
+    /// jobs run in batches of it.  `jobs` must outlive the call (the workers never touch it afterwards).
+    /// `first`, when given, runs once on the host: after the workers have started on the first phase, before it
+    /// joins them (or alone when there are no jobs).
     void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, void (*first)(void*) = nullptr,
                                 void* ctx = nullptr);
     static constexpr int kMaxSplitMulti = 96;
@@ -239,19 +223,13 @@ public:
     /// How many times a worker has gone to sleep (each worker counts once per idle stretch).
     uint32_t sleeps() const { return sleeps_.load(std::memory_order_relaxed); }
 
-    /// **WHERE `run()` SPENDS ITS TIME, in milliseconds accumulated over its lifetime**: the drain, and closing
-    /// the phase (the joined workers parking again).  Without the split there is no way to tell a pool that is
-    /// slow at the WORK from one that is slow at the SYNCHRONISATION, and those need opposite fixes.
-    ///
-    /// Only the host thread touches these, in `run()`, so they need no atomics.
-    void phase_ms(double& drain, double& close) const {
-        drain = ms_drain_;
-        close = ms_close_;
-    }
+    /// The native runs' time, in milliseconds accumulated over the pool's lifetime: their phases and the host's
+    /// work between them.  Only the host thread touches it, so it needs no atomic.
+    double drain_ms() const { return ms_drain_; }
 
 private:
-    void worker(int id);
-    void drain(int id, ExpertScratch& scratch);
+    void worker();
+    void drain();
     void run_phase(int mode, int n_tasks, void (*first)(void*) = nullptr, void* ctx = nullptr);
     void open_phase();
     void close_phase();
@@ -261,12 +239,7 @@ private:
     enum class ParkWait { Spin, Mwaitx, Umwait };
     ParkWait wait_ = ParkWait::Spin;
     int njobs_ = 0;
-    /// The host's own scratch when `host_works_`.  A separate object rather than a share of `scratch_[i]`,
-    /// because a worker may own any index and the two must not be able to collide.
-    ExpertScratch host_scratch_;
-    // `run()`'s phases, accumulated.  Host-thread only; see `phase_ms`.
     double ms_drain_ = 0.0;
-    double ms_close_ = 0.0;
     // ---- EACH ATOMIC GETS ITS OWN CACHE LINE, AND THE PARK LOOP WRITES NOTHING SHARED.  (Review finding C3.)
     //
     // Adjacent atomics that workers and the host contend on invalidate each other on every access, and a
@@ -281,19 +254,8 @@ private:
     std::atomic<uint32_t> sleeps_{0};
     alignas(64) std::atomic<bool> stop_{false};
     std::vector<std::thread> threads_;
-    std::vector<ExpertScratch> scratch_;   // one per worker: no allocation, no false sharing of the hot data
-    // run_split state: mode 0 = whole experts, 1 = gate/up row parts, 2 = down row parts
+    // the open phase's tasks: 5 = gate/up row parts, 6 = down row parts, 7 = both (run_fused_native)
     int mode_ = 0;
-#if LAMINA_X86   // run's and run_split's jobs: the Q2_0 pack's kernels (expert.cpp), x86-64 only
-    ExpertJob* jobs_ = nullptr;
-    int parts_a_ = 1, parts_b_ = 1;
-#endif
-    struct SplitBuf {
-        alignas(64) float ff[FF];
-        ActQ a2;
-    };
-    std::vector<SplitBuf> split_;
-    // the native runs' state: mode 5 = gate/up row parts, 6 = down row parts, 7 = both in one phase
     ExpertJobMulti* mjobs_ = nullptr;
     int64_t mrows_ = 0;   // rows of the current multi phase across all its experts (n * n_ff, then n * n_embd)
     int mtasks_ = 1;      // equal row ranges the phase is cut into

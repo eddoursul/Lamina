@@ -630,8 +630,8 @@ int main() {
 endif()
 find_package(Threads REQUIRED)
 target_link_libraries(lamina_kernels_cpu PUBLIC Threads::Threads)
-# The expert pool against serial runs; `--stress` needs no pack (synthetic experts, idle gaps that put the workers
-# to sleep).
+# The expert pool against serial runs, on synthetic native experts (`--stress`: idle gaps that put the workers to
+# sleep).
 add_executable(pool_test tests/kernels/cpu/pool_test.cpp)
 target_link_libraries(pool_test PRIVATE lamina_kernels_cpu)
 
@@ -1004,7 +1004,6 @@ if(LAMINA_NATIVE_EXPERTS)
 endif()
 
 if(LAMINA_BUILD_TESTS)
-  # One expert applied to several tokens, bitwise vs the single-token kernel (synthetic, CPU only).
   # the device dequantizers vs the artifact's CPU dequantizers on the real shards (not a ctest: needs
   # the 38 GB model; run it by hand)
   if(LAMINA_ENABLE_CUDA)
@@ -1012,21 +1011,7 @@ if(LAMINA_BUILD_TESTS)
     target_link_libraries(dequant_bf16_test PRIVATE lamina_kernels lamina_artifact CUDA::cudart_static)
   endif()
 
-  if(LAMINA_CPU_X86)   # the AVX-512 Q2_0 kernel's (expert.cpp)
-    add_executable(expert_multi_test tests/kernels/cpu/expert_multi_test.cpp)
-    target_link_libraries(expert_multi_test PRIVATE lamina_kernels_cpu)
-    add_test(NAME expert_multi_test COMMAND expert_multi_test)
-    set_tests_properties(expert_multi_test PROPERTIES SKIP_RETURN_CODE 77)   # a CPU without the AVX-512 it tests
-
-    add_executable(expert_parity tests/kernels/cpu/expert_parity.cpp)
-    target_link_libraries(expert_parity PRIVATE lamina_kernels_cpu)
-    # With upstream's pack (pack/full/experts.bin) a real expert blob; without it - this fork computes its packs at
-    # load - a synthetic one, which the test says: the kernel against its scalar oracle either way.
-    add_test(NAME expert_parity COMMAND expert_parity --selftest
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  endif()
-
-  add_test(NAME pool_test COMMAND pool_test --selftest WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(NAME pool_test COMMAND pool_test --selftest)
   add_test(NAME pool_stress COMMAND pool_test --stress)
   add_test(NAME pool_placement COMMAND pool_test --placement)
 endif()
@@ -1237,7 +1222,7 @@ endif()
 # The tests that need no GPU (nor a CUDA driver): `ctest -L cpu`, what CI runs (.github/workflows/build.yml)
 if(LAMINA_BUILD_TESTS)
   foreach(_t suffix_drafter_test gpu_cards_test bf16_bits_test prompt_plan_test tool_args_test block_form_test
- qwen_form_test output_parser_test jsonschema_suite pool_stress pool_placement expert_multi_test iq_avx2_parity q8k_quant_parity draft_pass_test
+ qwen_form_test output_parser_test jsonschema_suite pool_test pool_stress pool_placement iq_avx2_parity q8k_quant_parity draft_pass_test
              adaptive_policy_test transfer_policy_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test conversation_cache_test disk_tier_test
              control_vector_test hy4_file_check_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test
              arena_read_test tokens_file_test vision_records_test deterministic_adapt_help platform_memory_test

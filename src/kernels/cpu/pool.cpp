@@ -425,16 +425,14 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, std::vector<int
     n_ = n_workers > 0 ? n_workers : (int) cores.size();
     if (n_ < 1) n_ = 1;
     state_.store(kClosed | (uint64_t) n_, std::memory_order_relaxed);   // epoch 0, closed, everyone parked
-    scratch_.resize((size_t) n_);
-    split_.resize((size_t) kMaxSplit);
     split_multi_.resize((size_t) kMaxSplitMulti);
     fstate_.reset(new FusedState[(size_t) kMaxSplitMulti]);
     threads_.reserve((size_t) n_);
     for (int i = 0; i < n_; ++i) {
         const int core = pin ? (i < (int) cores.size() ? cores[(size_t) i] : -1) : -1;
-        threads_.emplace_back([this, i, core] {
+        threads_.emplace_back([this, core] {
             pin_this_thread(core);
-            worker(i);
+            worker();
         });
     }
 }
@@ -460,7 +458,7 @@ ExpertPool::~ExpertPool() {
     for (auto& t : threads_) t.join();
 }
 
-void ExpertPool::worker(int id) {
+void ExpertPool::worker() {
     uint32_t seen = 0;   // the last epoch this worker joined
     for (;;) {
         // Park: wait for an open phase this worker has not joined.  `cpu_relax` (PAUSE) rather than a bare spin
@@ -505,9 +503,9 @@ void ExpertPool::worker(int id) {
         }
         seen = (uint32_t) (s >> 32);
 
-        // Drain: one claim per iteration, so a slow worker takes fewer experts and a fast one takes more.
-        // Every job is the same size (all experts are 1,382,400 bytes), so there is nothing to schedule.
-        drain(id, scratch_[(size_t) id]);
+        // Drain: one claim per iteration, so a slow worker takes fewer tasks and a fast one takes more.
+        // A phase's tasks are row ranges of about the same size, so there is nothing to schedule.
+        drain();
         state_.fetch_add(1, std::memory_order_release);   // parked again
     }
 }
@@ -529,29 +527,11 @@ void ExpertPool::close_phase() {
         cpu_relax();
 }
 
-void ExpertPool::drain(int id, ExpertScratch& scratch) {
-    (void) id;
-#if !LAMINA_X86
-    (void) scratch;
-#endif
+void ExpertPool::drain() {
     for (;;) {
         const uint32_t i = head_.fetch_add(1, std::memory_order_relaxed);
         if (i >= (uint32_t) njobs_) break;
-#if LAMINA_X86   // the Q2_0 pack's whole experts and rows (run, run_split): expert.cpp's kernels, x86-64 only
-        if (mode_ == 0) {
-            const ExpertJob& j = jobs_[i];
-            s2_expert_vnni_q(j.blob, *j.act, j.out, scratch);
-        } else if (mode_ == 1) {
-            const int e = (int) i / parts_a_, part = (int) i % parts_a_;
-            const int r0 = FF * part / parts_a_, r1 = FF * (part + 1) / parts_a_;
-            s2_expert_gu_rows(jobs_[e].blob, *jobs_[e].act, split_[(size_t) e].ff, r0, r1);
-        } else if (mode_ == 2) {
-            const int e = (int) i / parts_b_, part = (int) i % parts_b_;
-            const int r0 = H * part / parts_b_, r1 = H * (part + 1) / parts_b_;
-            s2_expert_down_rows(jobs_[e].blob, split_[(size_t) e].a2, jobs_[e].out, r0, r1);
-        } else
-#endif
-            if (mode_ == 7) {
+        if (mode_ == 7) {
             // the fused native layer (run_fused_native): every expert's gate/up parts, then every expert's down
             // parts, claimed in that order; a down part waits (spins) for its expert's h, which the thread that
             // finishes the expert's last gate/up part quantizes.  Every gate/up part is claimed before any down
@@ -569,7 +549,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch) {
                 while (fstate_[(size_t) e].ready.load(std::memory_order_acquire) == 0) cpu_relax();
                 native_down_part(e, he * part / fb_, he * (part + 1) / fb_);
             }
-        } else if (mode_ >= 5) {
+        } else {
             // native layers, 5 = gate/up rows, 6 = down rows (the layer's own n_ff / n_embd: Flash-Next's
             // FF / H, or Qwen3.6's smaller expert)
             const int per = mode_ == 5 ? (int) nfmt_->n_ff : (int) nfmt_->n_embd;
@@ -591,36 +571,15 @@ void ExpertPool::run_phase(int mode, int n_tasks, void (*first)(void*), void* ct
     njobs_ = n_tasks;
     head_.store(0, std::memory_order_relaxed);
     done_.store(0, std::memory_order_relaxed);
+    // The host claims through the same `head_` as the workers (pool.hpp: `host_works`), so a thread that arrives
+    // late simply claims nothing; `done_` stays the completion signal, a release from whichever thread ran a task,
+    // since the outputs are read after the phase.
     open_phase();
     if (first != nullptr) first(ctx);
-    if (host_works_) drain(-1, host_scratch_);
+    if (host_works_) drain();
     while (done_.load(std::memory_order_acquire) != (uint32_t) n_tasks) cpu_relax();
+    // Closed, not only done: see pool.hpp's phase protocol.
     close_phase();
-}
-
-void ExpertPool::run_split(ExpertJob* jobs, int n) {
-#if !LAMINA_X86
-    (void) jobs;
-    (void) n;
-    std::abort();   // the Q2_0 pack's kernels (expert.cpp) are x86-64 only: nothing on arm64 makes these jobs
-#else
-    if (n <= 0) return;
-    if (n > kMaxSplit || n_ == 1) {
-        run(jobs, n);
-        return;
-    }
-    const auto t0 = std::chrono::steady_clock::now();
-    jobs_ = jobs;
-    const int threads = n_ + (host_works_ ? 1 : 0);
-    // about three tasks per thread in each phase, so the tail is short
-    parts_a_ = std::max(1, (3 * threads + n - 1) / n);
-    parts_b_ = parts_a_;
-    run_phase(1, n * parts_a_);
-    for (int e = 0; e < n; ++e) act_quant_q8_1(split_[(size_t) e].ff, FF, split_[(size_t) e].a2);
-    run_phase(2, n * parts_b_);
-    mode_ = 0;
-    ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-#endif
 }
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, void (*first)(void*),
@@ -655,7 +614,6 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         ms_multi_down += std::chrono::duration<double, std::milli>(d - c).count();
     }
     multi_bytes += (int64_t) n * (int64_t) f.bytes;
-    mode_ = 0;
     ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
@@ -724,67 +682,7 @@ void ExpertPool::run_fused_native(const NativeFmt& f, ExpertJobMulti* jobs, int 
     run_phase(7, n * fa_ + n * fb_, first, ctx);
     ms_multi_fused += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     multi_bytes += (int64_t) n * (int64_t) f.bytes;
-    mode_ = 0;
     ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-}
-
-void ExpertPool::run(ExpertJob* jobs, int n) {
-#if !LAMINA_X86
-    (void) jobs;
-    (void) n;
-    std::abort();   // the Q2_0 pack's kernel (expert.cpp) is x86-64 only: nothing on arm64 makes these jobs
-#else
-    if (n <= 0) return;
-    if (n_ == 1) {   // no workers: run inline, so a single-core machine still produces a token
-        for (int i = 0; i < n; ++i) s2_expert_vnni_q(jobs[i].blob, *jobs[i].act, jobs[i].out, scratch_[0]);
-        return;
-    }
-    // The previous phase is closed, so no worker can be in the drain loop while the batch is written.
-    //
-    // THE PHASES ARE TIMED SEPARATELY.  They were one number, which cannot distinguish a pool that is slow at
-    // the WORK from one that is slow at the SYNCHRONISATION - and those need opposite fixes.
-    const auto t_b = std::chrono::steady_clock::now();
-    jobs_ = jobs;
-    njobs_ = n;
-    mode_ = 0;
-    head_.store(0, std::memory_order_relaxed);
-    done_.store(0, std::memory_order_relaxed);
-    open_phase();   // seq_cst: jobs_/njobs_ are visible to a worker that joins
-
-    // ---- **THE HOST DRAINS TOO, INSTEAD OF SPINNING ON `done_`.**
-    //
-    // The loop below used to be `while (done_ != n) _mm_pause();`.  The host is pinned to its own core - the
-    // one `CorePlacement` deliberately keeps the workers off - so for the whole drain that core was
-    // idle while five cores did six cores' worth of work.  Measured before the change: 33.7 GB/s against
-    // 5/6 x 44.14 = 36.8 for five workers and 44.14 for six.
-    //
-    // The host claims through the SAME `head_` counter, so this is not a second scheduler and nothing about
-    // the ordering changes: `head_` is a single `fetch_add`, every job is the same size, and a thread that
-    // arrives late simply claims nothing.  `done_` is still the completion signal and the host still waits for
-    // it - what changed is only that the host arrives at that wait having done a share of the work.
-    //
-    // The host's `done_.fetch_add` is a release for the same reason a worker's is: `j.out` is read by the
-    // device after `run()` returns, so the write must be published, not merely performed.
-    if (host_works_) {
-        for (;;) {
-            const uint32_t i = head_.fetch_add(1, std::memory_order_relaxed);
-            if (i >= (uint32_t) n) break;
-            const ExpertJob& j = jobs_[i];
-            s2_expert_vnni_q(j.blob, *j.act, j.out, host_scratch_);
-            done_.fetch_add(1, std::memory_order_release);
-        }
-    }
-
-    while (done_.load(std::memory_order_acquire) != (uint32_t) n) cpu_relax();
-    // And close the phase, so the next `run` starts from a known state.  See the header for why `done` alone
-    // is not enough.
-    const auto t_c = std::chrono::steady_clock::now();
-    close_phase();
-    const auto t_d = std::chrono::steady_clock::now();
-
-    ms_drain_ += std::chrono::duration<double, std::milli>(t_c - t_b).count();
-    ms_close_ += std::chrono::duration<double, std::milli>(t_d - t_c).count();
-#endif
 }
 
 }   // namespace lamina::kernels::cpu

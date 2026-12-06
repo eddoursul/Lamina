@@ -101,8 +101,8 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
 ///     router's weights happen to sum near 1 anyway.
 ///
 /// One thread per output element, k accumulations each; k is 10 at the real geometry.  This is where the CPU
-/// expert pool's outputs are summed: `ExpertPool` carries a `weight` per job and deliberately does NOT apply
-/// it, because the sum has to happen once over all k and not once per worker.
+/// expert pool's outputs are summed: the pool returns each expert's rows unweighted, because the sum has to
+/// happen once over all k and not once per worker.
 void moe_combine(const float* parts, const float* weights, const float* shared, float* y, int64_t n_embd, int64_t k,
                  void* stream);
 

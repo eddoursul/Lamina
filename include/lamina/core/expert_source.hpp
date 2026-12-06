@@ -1,8 +1,8 @@
 // include/lamina/core/expert_source.hpp - the expert pool's adapter to the host loop.
 //
 // `session_loop` publishes, per layer, the NORMED activation `x_f`, the ten routed expert ids and their router
-// weights, and expects `k x n_embd` floats back.  This is the piece that turns those four things into an
-// `ExpertPool::run` call.  Nothing here is clever, and that is the point: the pool, the kernel and the loop are
+// weights, and expects `k x n_embd` floats back.  This is the piece that turns those four things into the pool's
+// native runs.  Nothing here is clever, and that is the point: the pool, the kernel and the loop are
 // each already verified, so this file has exactly one job - get the CONTRACT between them right.
 //
 // THE CONTRACT, and each clause is a way to be wrong:
@@ -13,8 +13,8 @@
 //      conversion is one 2560-element pass against a 0.3 ms/layer budget, and a correct answer is worth more
 //      than the microseconds.
 //   2. **THE POOL DOES NOT APPLY THE ROUTER WEIGHT.**  `moe_combine` (`src/core/layer.cpp:479`) sums
-//      `w[i] * parts[i]` on the device.  `ExpertJob::weight` is a diagnostic field; setting it here would
-//      apply the weight twice, which is invisible in a single layer and compounds over 48.
+//      `w[i] * parts[i]` on the device.  Applying it here as well would apply the weight twice, which is
+//      invisible in a single layer and compounds over 48.
 //   3. **THE KERNEL'S GEOMETRY IS FIXED BY THE ARTIFACT** (`H = 2560`, `FF = 640`, `BLOB = 1,382,400`).  A
 //      different `n_embd` or a different expert width is REFUSED rather than mis-indexed, because the blob's
 //      internal offsets are compile-time constants and reading a 640-wide expert as a 2560-wide one walks off

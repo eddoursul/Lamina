@@ -39,9 +39,9 @@ class Policy(unittest.TestCase):
                                   "lamina_kernels_cpu:expert.cpp.obj", "", False, False, False))
 
     def test_the_probe_must_not_be_wide(self):
-        self.assertIsNotNone(G.judge("?cpu_features@cpu@kernels@lamina@@YA?AUCpuFeatures@123@XZ",
+        self.assertIsNotNone(G.judge("?cpu_avx512_ok@cpu@kernels@lamina@@YA_NXZ",
                                      "lamina_kernels_cpu:expert.cpp.obj", "", False, False, False))
-        self.assertIsNotNone(G.judge("lamina::kernels::cpu::cpu_features()", None, "", False, False, True))
+        self.assertIsNotNone(G.judge("lamina::kernels::cpu::cpu_avx512_ok()", None, "", False, False, True))
         self.assertIsNotNone(G.judge("lamina::kernels::cpu::iq512_supported(int)", None, "", False, False, True))
 
     def test_weak_symbol_is_a_violation_even_in_a_wide_file(self):

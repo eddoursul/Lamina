@@ -442,15 +442,9 @@ void GenerateMode::report() {
         serve_print("%-24s %.3f ms/token over %lld layers (%.0f positions, %lld dispatches)\n", "  the CPU expert pool",
                     pool_positions > 0.0 ? drive.cpu_ms / pool_positions : 0.0, (long long) g.n_layers, pool_positions,
                     (long long) drive.calls);
-        // **AND WHERE INSIDE `run()` IT WENT.**  They were one number, which cannot tell a pool that is slow at
-        // the WORK from one that is slow at the SYNCHRONISATION - opposite fixes: the drain, or the barrier that
-        // closes the phase.
-        if (pool_positions > 0.0) {
-            double dr = 0, cl = 0;
-            pool.phase_ms(dr, cl);
-            const double per = pool_positions;
-            serve_print("%-24s   drain %.3f  close %.3f  ms/token\n", "  pool phases", dr / per, cl / per);
-        }
+        // and the pool's own share of it: its phases and the host's work between them
+        if (pool_positions > 0.0)
+            serve_print("%-24s   drain %.3f  ms/token\n", "  pool phases", pool.drain_ms() / pool_positions);
         serve_print("%-24s %lld blobs read\n", "  expert blobs", (long long) srcp->reads());
         // ---- **THE DISPATCH MEASUREMENT: h, ON THE ENGINE'S OWN ROUTING.**  No offline trace, no corpus
         // question, no k-fold - these are the ids the router actually produced on this run.  Reported as
