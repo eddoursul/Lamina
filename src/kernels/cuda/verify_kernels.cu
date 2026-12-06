@@ -8,12 +8,14 @@
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/kernels/warp.cuh"
+#include "q8_1_il.cuh"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 
 namespace lamina::kernels {
 namespace {
@@ -180,17 +182,21 @@ gdn_step_split_kernel(float* __restrict__ state, const float* __restrict__ hbuf,
 }
 
 // y = o * rsqrt(mean(o^2) + eps) * gamma * sigmoid(z) per head and output token, the squares summed by the same warps
-// (columns 32 w .. 32 w + 31, the same butterfly) in the same order as fused_gdn_step_norm
+// (columns 32 w .. 32 w + 31, the same butterfly) in the same order as fused_gdn_step_norm; with q8.q also y's q8_1
+// blocks, each a warp's columns (output token c's in column c)
 __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
                                                          float eps, float* __restrict__ y, int h_v, int T,
-                                                         const int32_t* __restrict__ n_keep, int t_out_begin) {
+                                                         const int32_t* __restrict__ n_keep, int t_out_begin,
+                                                         Q81Out q8) {
     __shared__ float wsum[S / 32];
     const int head = blockIdx.x, t = t_out_begin + (int) blockIdx.y, col = threadIdx.x;
     if (t >= (n_keep ? *n_keep : T)) return;
     const int value_dim = S * h_v;
     const float oc = y[(size_t) t * value_dim + head * S + col];
-    y[(size_t) t * value_dim + head * S + col] = gdn_gated_norm<false>(oc, block128_sum(oc * oc, wsum), eps, gamma[col],
-                                                                       z[(size_t) t * value_dim + head * S + col]);
+    const float v = gdn_gated_norm<false>(oc, block128_sum(oc * oc, wsum), eps, gamma[col],
+                                          z[(size_t) t * value_dim + head * S + col]);
+    y[(size_t) t * value_dim + head * S + col] = v;
+    if (q8.q != nullptr) q8_1_out_lanes(q8, t - t_out_begin, head * (S / kQ8Values) + col / 32, v, col & 31);
 }
 
 __global__ void broadcast_streams_kernel(const float* __restrict__ x, float* __restrict__ R, int64_t n, int hc) {
@@ -629,7 +635,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
-                         const int32_t* n_keep, void* stream, int t_out_begin) {
+                         const int32_t* n_keep, void* stream, int t_out_begin, void* y_q8_1, void* y_il) {
     if (!state || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 ||
         n_tok > kVerifyMaxT || t_out_begin < 0) {
         std::fprintf(stderr, "gdn_step_norm_multi: invalid arguments\n");
@@ -637,9 +643,17 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     }
     gdn_step_split_kernel<true><<<dim3((unsigned) h_v, S / GS_COLS), dim3(GS_COLS, RG), 0, (cudaStream_t) stream>>>(
         state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
-    if (n_tok > t_out_begin)
+    if (n_tok > t_out_begin) {
+        Q81Out q8;
+        try {
+            q8 = native_q8_1_out(y_q8_1, y_il, S * h_v, n_tok - t_out_begin);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "gdn_step_norm_multi: %s\n", e.what());
+            std::exit(1);
+        }
         gdn_out_norm_kernel<<<dim3((unsigned) h_v, (unsigned) (n_tok - t_out_begin)), S, 0, (cudaStream_t) stream>>>(
-            z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin);
+            z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, q8);
+    }
     check("gdn_step_norm_multi");
 }
 

@@ -1929,6 +1929,20 @@ Q81IlView native_q8_1_il_view(void* x_il, int n_in, int ncols) {
     return {const_cast<int*>(p.bm), const_cast<int*>(p.pm), const_cast<float*>(p.d)};
 }
 
+Q81Out native_q8_1_out(void* x_q8_1, void* x_il, int n_in, int ncols) {
+    Q81Out o;
+    if (x_q8_1 == nullptr) return o;
+    validate_shape(n_in, ncols);
+    validate_pointer(x_q8_1);
+    o.q = x_q8_1;
+    o.nb = n_in / Q8K;
+    if (x_il != nullptr && ncols >= 2) {
+        o.il = native_q8_1_il_view(x_il, n_in, ncols);
+        o.cp = native_q8_1_il_cp(ncols);
+    }
+    return o;
+}
+
 void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in, int ncols, void* stream) {
     validate_shape(n_in, ncols);
     if (ncols < 2) throw std::invalid_argument("native_quantize_q8_1_il requires 2 <= ncols <= 8");

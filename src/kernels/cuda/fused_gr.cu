@@ -15,7 +15,7 @@
 namespace lamina::kernels {
 namespace {
 
-constexpr int DT = 4;   // tokens a down launch
+constexpr int DT = kFusedGrMaxT;   // tokens a down launch: every token of a read
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int UPM_COLS = 16;   // up: columns of every stream a block
@@ -107,6 +107,45 @@ __device__ __forceinline__ void reduce_chunks(const float (&v)[VT], int lane, F&
     }
 }
 
+// A down kernel's dots of tokens [K0, K0 + TN): each step's activation chunks of the group (xs, staged split into chunk
+// halves) against the warp's NRW rows, acc = dot(row, step, x0, x1, acc), then the sums across the warp, emit(row,
+// token, sum).  The tokens go in groups of up to kDownGroup against the same weight registers: more sums at once
+// spill past the 168 registers a thread of a 288-thread block has.  Each sum adds its steps in the same order whatever
+// its group and the launch's tokens.
+constexpr int kDownGroup = 4;
+template <int K0, int TN, int NRW, int DSTEPS, int DNF, typename Dot, typename Emit>
+__device__ __forceinline__ void down_group(const float4 (*xs)[DNF], int lane, Dot& dot, Emit& emit) {
+    float acc[NRW * TN];
+#pragma unroll
+    for (int e = 0; e < NRW * TN; ++e) acc[e] = 0.0f;
+#pragma unroll
+    for (int j = 0; j < DSTEPS; ++j) {
+        float4 x0[TN], x1[TN];
+#pragma unroll
+        for (int k = 0; k < TN; ++k) {
+            x0[k] = xs[K0 + k][j * 32 + lane];
+            x1[k] = xs[K0 + k][DNF / 2 + j * 32 + lane];
+        }
+#pragma unroll
+        for (int i = 0; i < NRW; ++i)
+#pragma unroll
+            for (int k = 0; k < TN; ++k) acc[i * TN + k] = dot(i, j, x0[k], x1[k], acc[i * TN + k]);
+    }
+    auto at = [&](int vi, float sum) { emit(vi / TN, K0 + vi % TN, sum); };
+    reduce_chunks<NRW * TN, 0, NRW * TN>(acc, lane, at);
+}
+// reload() before the second group: the weights loaded again (from the caches), where holding them through the first
+// group's sums spills
+template <int TT, int NRW, int DSTEPS, int DNF, typename Dot, typename Emit, typename Reload>
+__device__ __forceinline__ void down_groups(const float4 (*xs)[DNF], int lane, Dot dot, Emit emit, Reload reload) {
+    static_assert(TT <= 2 * kDownGroup, "two groups at most");
+    down_group<0, (TT < kDownGroup ? TT : kDownGroup), NRW, DSTEPS, DNF>(xs, lane, dot, emit);
+    if constexpr (TT > kDownGroup) {
+        reload();
+        down_group<kDownGroup, TT - kDownGroup, NRW, DSTEPS, DNF>(xs, lane, dot, emit);
+    }
+}
+
 // The down projection and the injection of TT tokens.  Block (s, g): warp w takes rows g DRB + w DR + [0, DR) of
 // [w_down; w_inject] over the slice's DCS columns, a lane 8 columns a step, each activation chunk loaded once for its
 // DR rows.  The slice's R' = R + bo_prev * 2 sigmoid(inj_prev / hc) times w_norm is staged in shared memory split into
@@ -146,16 +185,19 @@ __global__ void __launch_bounds__(Gr<SH>::DTH) gr_down_split_kernel(GrMulti m, f
         }
     }
     uint4 w[DR][DSTEPS];
+    auto load_rows = [&] {
 #pragma unroll
-    for (int i = 0; i < DR; ++i) {
-        const int rb = rb0 + i;
-        const bool ok = rb < LR || has_inj;
-        const uint16_t* base =
-            rb < LR ? m.a[0].w_down + (size_t) rb * D : m.a[0].w_inject + (size_t) (ok ? rb - LR : 0) * D;
-        const uint4* w4 = reinterpret_cast<const uint4*>(base + col0) + lane;
+        for (int i = 0; i < DR; ++i) {
+            const int rb = rb0 + i;
+            const bool ok = rb < LR || has_inj;
+            const uint16_t* base =
+                rb < LR ? m.a[0].w_down + (size_t) rb * D : m.a[0].w_inject + (size_t) (ok ? rb - LR : 0) * D;
+            const uint4* w4 = reinterpret_cast<const uint4*>(base + col0) + lane;
 #pragma unroll
-        for (int j = 0; j < DSTEPS; ++j) w[i][j] = ok ? __ldg(w4 + j * 32) : make_uint4(0, 0, 0, 0);
-    }
+            for (int j = 0; j < DSTEPS; ++j) w[i][j] = ok ? __ldg(w4 + j * 32) : make_uint4(0, 0, 0, 0);
+        }
+    };
+    load_rows();
 #pragma unroll
     for (int k = 0; k < TT; ++k) {
         const FusedGrArgs& a = m.a[k];
@@ -185,27 +227,13 @@ __global__ void __launch_bounds__(Gr<SH>::DTH) gr_down_split_kernel(GrMulti m, f
         for (int q = 0; q < DW; ++q) sq += ssw[t][q];
         ssp[(g * DS + s) * DT + t] = sq;
     }
-    float acc[DR * TT];
-#pragma unroll
-    for (int e = 0; e < DR * TT; ++e) acc[e] = 0.0f;
-#pragma unroll
-    for (int j = 0; j < DSTEPS; ++j) {
-        float4 x0[TT], x1[TT];
-#pragma unroll
-        for (int k = 0; k < TT; ++k) {
-            x0[k] = xs[k][j * 32 + lane];
-            x1[k] = xs[k][DNF / 2 + j * 32 + lane];
-        }
-#pragma unroll
-        for (int i = 0; i < DR; ++i)
-#pragma unroll
-            for (int k = 0; k < TT; ++k) acc[i * TT + k] += dot8h(w[i][j], x0[k], x1[k]);
-    }
-    auto emit = [=](int vi, float sum) {
-        const int i = vi / TT, k = vi - i * TT, rb = rb0 + i;
-        if (rb < LR || has_inj) part[(s * DT + k) * NR + rb] = sum;
-    };
-    reduce_chunks<DR * TT, 0, DR * TT>(acc, lane, emit);
+    down_groups<TT, DR, DSTEPS, DNF>(
+        xs, lane, [&](int i, int j, float4 x0, float4 x1, float a) { return a + dot8h(w[i][j], x0, x1); },
+        [&](int i, int k, float sum) {
+            const int rb = rb0 + i;
+            if (rb < LR || has_inj) part[(s * DT + k) * NR + rb] = sum;
+        },
+        load_rows);
     // the group's last block
     __threadfence();
     __syncthreads();
@@ -278,7 +306,7 @@ __global__ void __launch_bounds__(Gr<SH>::DTH) gr_down_q8_split_kernel(GrMulti m
     uint2 w[DQR][DSTEPS];
     float sc[DQR][DSTEPS];
     uint4 wi[DSTEPS];
-    if (!inj_warp) {
+    auto load_codes = [&] {
 #pragma unroll
         for (int i = 0; i < DQR; ++i) {
             const int8_t* row = m.a[0].q_down + (size_t) (rq0 + i) * D + col0;
@@ -289,6 +317,9 @@ __global__ void __launch_bounds__(Gr<SH>::DTH) gr_down_q8_split_kernel(GrMulti m
                 sc[i][j] = f16f(__ldg(srow + (j * 32 + lane) / 4));
             }
         }
+    };
+    if (!inj_warp) {
+        load_codes();
     } else {
         const uint16_t* row = m.a[0].w_inject + (size_t) (has_inj ? g : 0) * D + col0;
         const uint4* w4 = reinterpret_cast<const uint4*>(row) + lane;
@@ -325,28 +356,10 @@ __global__ void __launch_bounds__(Gr<SH>::DTH) gr_down_q8_split_kernel(GrMulti m
         ssp[(g * DS + s) * DT + t] = sq;
     }
     if (!inj_warp) {
-        float acc[DQR * TT];
-#pragma unroll
-        for (int e = 0; e < DQR * TT; ++e) acc[e] = 0.0f;
-#pragma unroll
-        for (int j = 0; j < DSTEPS; ++j) {
-            float4 x0[TT], x1[TT];
-#pragma unroll
-            for (int k = 0; k < TT; ++k) {
-                x0[k] = xs[k][j * 32 + lane];
-                x1[k] = xs[k][DNF / 2 + j * 32 + lane];
-            }
-#pragma unroll
-            for (int i = 0; i < DQR; ++i)
-#pragma unroll
-                for (int k = 0; k < TT; ++k)
-                    acc[i * TT + k] = fmaf(sc[i][j], dot8q(w[i][j], x0[k], x1[k]), acc[i * TT + k]);
-        }
-        auto emit = [=](int vi, float sum) {
-            const int i = vi / TT, k = vi - i * TT;
-            part[(s * DT + k) * NR + rq0 + i] = sum;
-        };
-        reduce_chunks<DQR * TT, 0, DQR * TT>(acc, lane, emit);
+        down_groups<TT, DQR, DSTEPS, DNF>(
+            xs, lane,
+            [&](int i, int j, float4 x0, float4 x1, float a) { return fmaf(sc[i][j], dot8q(w[i][j], x0, x1), a); },
+            [&](int i, int k, float sum) { part[(s * DT + k) * NR + rq0 + i] = sum; }, load_codes);
     } else if (has_inj) {
         float acc[TT];
 #pragma unroll
@@ -501,10 +514,11 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
 }
 
 // The up projection in 8 bits: the BF16 kernel with each row's hc_lr codes read 8 a lane (Flash-Next's 320: lanes 0-7
-// twice), each 8 with their 32-column block's scale.
+// twice), each 8 with their 32-column block's scale, 4 rows a step at any token count (the BF16 kernel takes 2 from 5
+// tokens: each is the faster so).
 template <int SH, int TT, int N = Gr<SH>::N, int HC = Gr<SH>::HC, int LR = Gr<SH>::LR, int UPM_ROWS = Gr<SH>::UPM_ROWS>
 __global__ void __launch_bounds__(THREADS) gr_up_q8_multi_kernel(GrMulti m) {
-    constexpr int RW = TT <= 4 ? 4 : 2;
+    constexpr int RW = 4;
     constexpr int NV = pow2_at_least(TT * RW);
     constexpr int LPV = 32 / NV;
     __shared__ __align__(16) float4 lo4[TT][2][LR / 8];
@@ -611,35 +625,28 @@ template <int... SH> constexpr int most_scratch(std::integer_sequence<int, SH...
     return std::max({Gr<SH>::SC_FLOATS...});
 }
 
-// the reads of shape SH: DT tokens a down launch (each token's arithmetic the same whatever the launch), then one up
-// launch of all n_tok
-template <int SH> void read_multi(const FusedGrArgs* a, int n_tok, const GrMulti& m, float* scratch, cudaStream_t st) {
+// the reads of shape SH: the down launch, then the up launch, each of all n_tok tokens (each token's arithmetic the
+// same whatever the launch)
+template <int SH> void read_multi(int n_tok, const GrMulti& m, float* scratch, cudaStream_t st) {
     using G = Gr<SH>;
     const dim3 down_grid(G::DS, G::DG);
-    for (int t0 = 0; t0 < n_tok; t0 += DT) {
-        GrMulti md;
-        std::memset(&md, 0, sizeof md);
-        md.T = std::min(DT, n_tok - t0);
-        for (int k = 0; k < md.T; ++k) md.a[k] = a[t0 + k];
-        if (a[0].q_down != nullptr) {
-            switch (md.T) {
-                // clang-format off
-#define LAMINA_DOWN(T) case T: gr_down_q8_split_kernel<SH, T><<<down_grid, G::DTH, 0, st>>>(md, scratch); break;
-                LAMINA_DOWN(1) LAMINA_DOWN(2) LAMINA_DOWN(3) LAMINA_DOWN(4)
-#undef LAMINA_DOWN
-            }
-            // clang-format on
-            continue;
-        }
-        switch (md.T) {
-            // clang-format off
-#define LAMINA_DOWN(T) case T: gr_down_split_kernel<SH, T><<<down_grid, G::DTH, 0, st>>>(md, scratch); break;
+    if (m.a[0].q_down != nullptr) switch (n_tok) {
+        // clang-format off
+#define LAMINA_DOWN(T) case T: gr_down_q8_split_kernel<SH, T><<<down_grid, G::DTH, 0, st>>>(m, scratch); break;
             LAMINA_DOWN(1) LAMINA_DOWN(2) LAMINA_DOWN(3) LAMINA_DOWN(4)
+            LAMINA_DOWN(5) LAMINA_DOWN(6) LAMINA_DOWN(7) LAMINA_DOWN(8)
 #undef LAMINA_DOWN
         }
-        // clang-format on
+    // clang-format on
+    else switch (n_tok) {
+        // clang-format off
+#define LAMINA_DOWN(T) case T: gr_down_split_kernel<SH, T><<<down_grid, G::DTH, 0, st>>>(m, scratch); break;
+        LAMINA_DOWN(1) LAMINA_DOWN(2) LAMINA_DOWN(3) LAMINA_DOWN(4)
+        LAMINA_DOWN(5) LAMINA_DOWN(6) LAMINA_DOWN(7) LAMINA_DOWN(8)
+#undef LAMINA_DOWN
     }
-    if (a[0].q_up != nullptr) switch (n_tok) {
+    // clang-format on
+    if (m.a[0].q_up != nullptr) switch (n_tok) {
         // clang-format off
 #define LAMINA_UP(T) case T: gr_up_q8_multi_kernel<SH, T><<<G::UPM_BLOCKS, THREADS, 0, st>>>(m); break;
             LAMINA_UP(1) LAMINA_UP(2) LAMINA_UP(3) LAMINA_UP(4) LAMINA_UP(5) LAMINA_UP(6) LAMINA_UP(7) LAMINA_UP(8)
@@ -685,7 +692,7 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* 
         }
     }
     m.T = n_tok;
-    lamina::core::with_shape(shape, [&](auto sh) { read_multi<sh>(a, n_tok, m, scratch, (cudaStream_t) stream); });
+    lamina::core::with_shape(shape, [&](auto sh) { read_multi<sh>(n_tok, m, scratch, (cudaStream_t) stream); });
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "fused_gr_read_multi: %s\n", cudaGetErrorString(e));

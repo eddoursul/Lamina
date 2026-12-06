@@ -35,9 +35,12 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 /// The recurrence + output norm for T tokens (h = (T, conv_channels) as q|k|v, gate/beta (T, h_v), z/y
 /// (T, value_dim)).  With `n_keep == nullptr` the state is read and NOT written (verify); otherwise the first
 /// *n_keep tokens are run and the state is written (commit; `y` may be scratch).  Bitwise `fused_gdn_step_norm`.
+/// With `y_q8_1` the output tokens' y rows also as native_quantize_q8_1 writes them (token t_out_begin + c in column
+/// c), with 2+ of them and `y_il` their interleaved copy (native_quantize_q8_1_il's).
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
-                         const int32_t* n_keep, void* stream, int t_out_begin = 0);
+                         const int32_t* n_keep, void* stream, int t_out_begin = 0, void* y_q8_1 = nullptr,
+                         void* y_il = nullptr);
 /// The commit's replay: the state after the first *n_keep of n_tok tokens, no outputs.  Bitwise gdn_step_norm_multi's
 /// state.
 void gdn_step_commit(float* state, const float* h, int conv_channels, const float* gate, const float* beta, int h_k,

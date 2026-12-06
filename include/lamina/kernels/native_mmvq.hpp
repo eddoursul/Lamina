@@ -120,6 +120,18 @@ struct Q81IlView {
     float* d;
 };
 Q81IlView native_q8_1_il_view(void* x_il, int n_in, int ncols);
+// Where a kernel writes its output rows as q8_1 beside their floats (q8_1_il.cuh's writers): column c's block b at
+// q + c nb blocks (native_quantize_q8_1's image, nb = n_in / 32), and with 2+ columns and an x_il the interleaved copy
+// (native_quantize_q8_1_il's, cp = native_q8_1_il_cp(ncols)); q null: no image.
+struct Q81Out {
+    void* q = nullptr;
+    Q81IlView il{};
+    int cp = 0, nb = 0;
+};
+static_assert(sizeof(Q81Out) == 4 * sizeof(void*) + 2 * sizeof(int),
+              "Q81Out: no padding (a kernel argument a captured graph keeps)");
+// The image of ncols columns of n_in values at x_q8_1 (null: none), with x_il (null, or ncols 1: none) its copy
+Q81Out native_q8_1_out(void* x_q8_1, void* x_il, int n_in, int ncols);
 // native_mmvq for 1 column (x_il unused) or 2..8 quantized by native_quantize_q8_1_il: with `tensor_cores`, the
 // tensor-core kernels where their table takes the format, rows and columns (native_mma.hpp: native_mmvq's output to
 // float rounding); else, bitwise native_mmvq's output, kernels in which a warp takes 1, 2 or 4 rows, reading 2+ columns

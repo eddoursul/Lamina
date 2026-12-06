@@ -898,10 +898,11 @@ bool Verifier::WindowRecorder::gdn(int64_t l, int grp, const LayerView& v, float
     // a one-token window keeps its token: it advances the conv history and the state itself (commit)
     gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb, T == 1);
     if (!wait(ver.bjoin_) || !wait(ver.pjoin_)) return false;
-    // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
+    // the recurrence from the untouched state over tokens [0, te); outputs only for this group's, and their q8_1 rows
+    // for a quantized out projection (what quant() writes)
     gdn_step_norm_multi(state, hb, (int) C, gate, beta, ver.z_, (const float*) wnm->data, EPS, ver.y_, (int) HK,
-                        (int) HV, te, T == 1 ? ver.one_ : nullptr, cs, tb);
-    if (reads_q8(wout)) quant(ver.y_ + (size_t) tb * ZV, ZV, n);
+                        (int) HV, te, T == 1 ? ver.one_ : nullptr, cs, tb, reads_q8(wout) ? ver.xq_ : nullptr,
+                        ver.xil_);
     proj(wout, ver.y_ + (size_t) tb * ZV, ver.bo_ + tb * N, ZV, N, n, cs);
     return true;
 }

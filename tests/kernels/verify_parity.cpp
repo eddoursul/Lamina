@@ -73,6 +73,26 @@ float edgy(std::mt19937& rng) {
     return u(rng);
 }
 
+// the bytes in which n bytes at device addresses a and b differ
+size_t bytes_differ(const void* a, const void* b, size_t n) {
+    const std::vector<uint8_t> x = down(static_cast<const uint8_t*>(a), n), y = down(static_cast<const uint8_t*>(b), n);
+    size_t d = 0;
+    for (size_t i = 0; i < n; ++i) d += x[i] != y[i];
+    return d;
+}
+
+// a kernel's q8_1 rows of `cols` columns of n_in floats at x (xq, with 2+ columns its copy xil) against
+// native_quantize_q8_1(_il)'s of x (into rq, ril): the bytes that differ
+size_t q8_1_rows_differ(const float* x, int n_in, int cols, const void* xq, const void* xil, void* rq, void* ril,
+                        cudaStream_t s) {
+    if (cols >= 2) lamina::kernels::native_quantize_q8_1_il(x, rq, ril, n_in, cols, s);
+    else lamina::kernels::native_quantize_q8_1(x, rq, n_in, 1, s);
+    check(cudaStreamSynchronize(s), "q8_1 rows");
+    size_t d = bytes_differ(xq, rq, lamina::kernels::native_q8_1_bytes(n_in, cols));
+    if (cols >= 2) d += bytes_differ(xil, ril, lamina::kernels::native_q8_1_il_bytes(n_in, cols));
+    return d;
+}
+
 int bitwise_diff(const std::vector<float>& a, const std::vector<float>& b, const char* what) {
     int bad = 0;
     for (size_t i = 0; i < a.size(); ++i) {
@@ -1601,6 +1621,57 @@ int test_decode_attn(std::mt19937& rng, cudaStream_t s, int shape = lamina::core
     return bad + gate_bad + ref_bad;
 }
 
+// ---- the GDN output norm's q8_1 rows: gdn_step_norm_multi's y rows of tokens [t_out_begin, n) (verify windows of 1-8
+// tokens, with and without a first group's tokens before them) bitwise native_quantize_q8_1(_il)'s of them
+int test_gdn_q8(std::mt19937& rng, cudaStream_t s, int shape = lamina::core::kShapeFlashNext) {
+    const lamina::core::ModelGeometry& g = lamina::core::kCompiledShapes[shape];
+    const int C = (int) g.ssm_conv_channels, HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, S = 128, ZV = HV * S;
+    const int MT = lamina::kernels::kVerifyMaxT;
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    auto randv = [&](size_t n, float a, float b) {
+        std::vector<float> v(n);
+        for (auto& x : v) x = std::uniform_real_distribution<float>(a, b)(rng);
+        return v;
+    };
+    std::vector<float> h((size_t) MT * C), state((size_t) S * HV * S), z((size_t) MT * ZV);
+    for (auto& x : h) x = nd(rng);
+    for (auto& x : state) x = 0.1f * nd(rng);
+    for (auto& x : z) x = nd(rng);
+    const std::vector<float> gate = randv((size_t) MT * HV, -2.0f, 0.0f), beta = randv((size_t) MT * HV, 0.0f, 1.0f),
+                             gamma = randv((size_t) S, 0.5f, 1.5f);
+    float *d_h = dev<float>(h.size()), *d_state = dev<float>(state.size()), *d_z = dev<float>(z.size());
+    float *d_gate = dev<float>(gate.size()), *d_beta = dev<float>(beta.size()), *d_gamma = dev<float>(gamma.size());
+    float* d_y = dev<float>(z.size());
+    up(d_h, h);
+    up(d_state, state);
+    up(d_z, z);
+    up(d_gate, gate);
+    up(d_beta, beta);
+    up(d_gamma, gamma);
+    const size_t qb = lamina::kernels::native_q8_1_bytes(ZV, MT), ib = lamina::kernels::native_q8_1_il_bytes(ZV, MT);
+    uint8_t *d_xq = dev<uint8_t>(qb), *d_xil = dev<uint8_t>(ib), *d_rq = dev<uint8_t>(qb), *d_ril = dev<uint8_t>(ib);
+    int bad = 0;
+    for (int n = 1; n <= MT; ++n)
+        for (int tb : {0, n / 2}) {
+            if (tb == n / 2 && n < 2) continue;
+            for (uint8_t* p : {d_xq, d_xil, d_rq, d_ril})
+                check(cudaMemset(p, 0, p == d_xq || p == d_rq ? qb : ib), "memset");   // (the copies' padding)
+            lamina::kernels::gdn_step_norm_multi(d_state, d_h, C, d_gate, d_beta, d_z, d_gamma, 1e-6f, d_y, HK, HV, n,
+                                                 nullptr, s, tb, d_xq, d_xil);
+            if (const size_t d = q8_1_rows_differ(d_y + (size_t) tb * ZV, ZV, n - tb, d_xq, d_xil, d_rq, d_ril, s)) {
+                std::fprintf(stderr, "gdn q8_1 rows: %d tokens from %d: %zu bytes differ\n", n, tb, d);
+                ++bad;
+            }
+        }
+    for (void* p : {(void*) d_h, (void*) d_state, (void*) d_z, (void*) d_gate, (void*) d_beta, (void*) d_gamma,
+                    (void*) d_y, (void*) d_xq, (void*) d_xil, (void*) d_rq, (void*) d_ril})
+        cudaFree(p);
+    std::printf("gdn_q8 (%d value heads): %s\n", HV,
+                bad ? "MISMATCH"
+                    : "the output norm's q8_1 rows the quantizer's (1-8 tokens, with and without a first group)");
+    return bad;
+}
+
 // ---- K and V appended in each format, then both attention forms, against FP64 attention over the unquantized values:
 // the formats' own rounding is all that is left (each format's error, and INT8's for scale)
 int test_kv_roundtrip(std::mt19937& rng, cudaStream_t s, int shape = lamina::core::kShapeFlashNext) {
@@ -2068,6 +2139,7 @@ int main(int argc, char** argv) {
     bad += test_decode_attn(rng, s);
     bad += test_kv_roundtrip(rng, s);
     bad += test_prefill_gdn(rng, s);
+    bad += test_gdn_q8(rng, s);
     bad += test_argmax(rng, s);
     // the other routings and compiled shapes: Flash-Next's pruned files (256 experts, 10 a token), Qwen4-35B-A3B's
     std::mt19937 rng2(20261204);
@@ -2084,6 +2156,7 @@ int main(int argc, char** argv) {
         bad += test_decode_attn(rng2, s, shape);
         bad += test_kv_roundtrip(rng2, s, shape);
         bad += test_prefill_gdn(rng2, s, shape);
+        bad += test_gdn_q8(rng2, s, shape);
     }
     // the BF16 projections (a stream of its own: the tests above keep their inputs)
     std::mt19937 rng3(20261205);
