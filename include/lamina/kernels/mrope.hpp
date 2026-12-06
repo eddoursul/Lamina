@@ -34,8 +34,13 @@ struct RopeTab {
     const float* sin = nullptr;
     int max_pos = 0;
 };
+/// The rotary slice a table serves (its rows' pairs are half of it)
+constexpr int kRopeTableRot = 64;
 /// Registers the table the session just built with `scaling` (the latest one of the device wins).
 void rope_table_set(const float* cos_tab, const float* sin_tab, int max_pos, const RopeScaling& scaling);
+/// Unregisters `cos_tab` from every device that holds it: its owner's end, before the table is freed (lamina's process
+/// runs engines again, and a device whose next run registers none would read the freed table).
+void rope_table_unset(const float* cos_tab);
 /// The registered table when LAMINA_ROPE_TABLE=1 and it was built with `scaling`; otherwise none (the default: the
 /// kernels compute the angle exactly as before).
 RopeTab rope_table_for(const RopeScaling& scaling);

@@ -6,7 +6,6 @@
 #include "lamina/kernels/fused_gr.hpp"
 #include "lamina/kernels/kv_q4.hpp"
 #include "lamina/kernels/kv_q8.hpp"
-#include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_moe.hpp"
 #include "lamina/kernels/native_qsa.hpp"
@@ -359,17 +358,12 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once, because the reference computes its
     // frequencies in float64 and reproducing that on device means double-precision `pow`/`cos` that need not
     // agree with the host's libm.  A table shorter than the sequence would have the rotation read past it.
-    if (share_rope == nullptr) {
-        if (!g_kv_elastic) {   // (the elastic tables are built as they are mapped)
-            std::vector<float> hc((size_t) max_cells * (s.n_rot / 2)), hs((size_t) max_cells * (s.n_rot / 2));
-            lamina::kernels::build_rope_table((int) s.n_rot, lamina::kernels::rope_scaling(), (int) max_cells,
-                                              hc.data(), hs.data());
-            cudaMemcpy(st.cos_tab, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice);
-            cudaMemcpy(st.sin_tab, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice);
-        }
-        // the native and prompt-path rope kernels read it with LAMINA_ROPE_TABLE=1 (mrope.hpp)
-        if (s.n_rot == 64)
-            lamina::kernels::rope_table_set(st.cos_tab, st.sin_tab, (int) max_cells, lamina::kernels::rope_scaling());
+    if (share_rope == nullptr && !g_kv_elastic) {   // (the elastic tables are built as they are mapped)
+        std::vector<float> hc((size_t) max_cells * (s.n_rot / 2)), hs((size_t) max_cells * (s.n_rot / 2));
+        lamina::kernels::build_rope_table((int) s.n_rot, lamina::kernels::rope_scaling(), (int) max_cells, hc.data(),
+                                          hs.data());
+        cudaMemcpy(st.cos_tab, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(st.sin_tab, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice);
     }
     // the page table starts as the IDENTITY, which is the simplest legal mapping and what a caller that does
     // not page at all wants.  A real allocator re-points it; only the appends and the readers resolve rows through it.

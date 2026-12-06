@@ -3,6 +3,7 @@
 
 #include "lamina/kernels/cpu/pool.hpp"
 #include "lamina/kernels/fused_gr.hpp"
+#include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/ngram.hpp"
 #include "lamina/kernels/qsa.hpp"
 #include "lamina/kernels/quantize_act.hpp"
@@ -80,6 +81,11 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
         if (qsa_state_init(g, max_cells, qp + (i == 0 ? 0 : first + (uint64_t) (i - 1) * rest), s.qsa_states[i],
                            i == 0 ? nullptr : &s.qsa_states[0]) == 0)
             return 0;
+    // the rope kernels read the first layer's table with LAMINA_ROPE_TABLE=1 (mrope.hpp): this GPU's until
+    // session_free
+    if (g.n_qsa_layers() > 0 && g.n_rot == lamina::kernels::kRopeTableRot)
+        lamina::kernels::rope_table_set(s.qsa_states[0].cos_tab, s.qsa_states[0].sin_tab, (int) max_cells,
+                                        lamina::kernels::rope_scaling());
 
     s.R = (float*) take((uint64_t) g.hc * g.n_embd * 4);
     // THE PLE HISTORY: NG_HIST rows of hc_dim floats, row-fastest.  Sequence state, carved here and zeroed by
@@ -90,6 +96,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 
 void session_free(SessionState& s, const ModelGeometry& g) {
     if (s.qsa_states == nullptr) return;
+    if (g.n_qsa_layers() > 0) lamina::kernels::rope_table_unset(s.qsa_states[0].cos_tab);
     for (int64_t i = 0; i < g.n_qsa_layers(); ++i) qsa_state_free(s.qsa_states[i]);
     delete[] s.qsa_states;
     s.qsa_states = nullptr;

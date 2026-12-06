@@ -1,6 +1,6 @@
 // tests/kernels/rope_parity.cpp - the parity test for NEOX partial RoPE: the cos/sin table and native_rope_apply.
 //
-// FOUR CHECKS, deliberately separated so each can be tight:
+// FIVE CHECKS, deliberately separated so each can be tight:
 //
 //   1. THE TABLE against the float64 reference - `theta ** (-2i/n_rot)`, `pos * inv`, `cos`/`sin`, all in
 //      double.  Compared as float32 after the cast, so a mismatch here is a real arithmetic difference and not a
@@ -12,6 +12,7 @@
 //   3. THE ROTATION WITHOUT IT (a base the table was not built for: the kernel's own angles, pos * powf(...)
 //      through the fast cosf/sinf, the default) against the float64 rotation.
 //   4. THE PAIRING, structurally: under NEOX a dim-0 input moves dim half and not dim 1.
+//   5. THE TABLE'S END: unset (rope_table_unset, its owner's end before it is freed), no device serves it.
 //
 // A single end-to-end comparison would have had to carry one loose tolerance for all of them, and the interesting
 // failure - the NEOX pairing being wrong - is a PERMUTATION that a loose tolerance over all 256 dims would
@@ -229,6 +230,14 @@ int main(int argc, char** argv) {
                     kHalf, (double) o[kHalf], (double) o[1],
                     (neox_moved && !adjacent_moved) ? "NEOX confirmed" : "*** WRONG CONVENTION ***");
         if (!(neox_moved && !adjacent_moved)) ++bad;
+    }
+
+    // ---- 5. the table's end
+    {
+        lamina::kernels::rope_table_unset(d_cos);
+        const bool gone = lamina::kernels::rope_table_for(sc).cos == nullptr;
+        std::printf("  the table unset                   %s\n", gone ? "none served" : "*** STILL SERVED ***");
+        bad += gone ? 0 : 1;
     }
 
     for (void* p : {(void*) d_x, (void*) d_out, (void*) d_cos, (void*) d_sin, (void*) d_pos}) cudaFree(p);

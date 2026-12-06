@@ -100,6 +100,11 @@ bool rope_table_enabled() {
 void rope_table_set(const float* cos_tab, const float* sin_tab, int max_pos, const RopeScaling& scaling) {
     rope_tab[mrope_dev()] = RopeReg{RopeTab{cos_tab, sin_tab, max_pos}, scaling};
 }
+void rope_table_unset(const float* cos_tab) {
+    if (cos_tab == nullptr) return;
+    for (RopeReg& r : rope_tab)
+        if (r.tab.cos == cos_tab) r = RopeReg{};
+}
 RopeTab rope_table_for(const RopeScaling& scaling) {
     if (!rope_table_enabled()) return {};
     const RopeReg& r = rope_tab[mrope_dev()];
