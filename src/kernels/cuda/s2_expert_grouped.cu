@@ -6,7 +6,7 @@
 //
 // Both sums are INT8 x INT8, so both are `__dp4a` - four multiply-accumulates per instruction, exact in
 // integer and with no dequantization inside the loop.  The weight scale `d_w` is fp16 (one per 64 elements)
-// and the activation scale `d_x` one per 32 elements (fp32 with `x_scales`, else the block's fp16), so the float
+// and the activation scale `d_x` fp32 (`x_scales`, one per 32 elements), so the float
 // work is one multiply-add per 32-element chunk rather than one per element.  Lane `L` takes chunks `L, L+32, ...`
 // and the partials are reduced through shuffle, not in the CPU's order: the two agree to float rounding, not to
 // the bit.
@@ -242,7 +242,7 @@ gu_grouped_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t*
         const int k = i / NC, c = i - k * NC;
         const int tok = ent_tok[e0 + k];
         const uint8_t* xb = x_q8_0 + (size_t) tok * (size_t) NC * kQ8_0Bytes + (size_t) c * kQ8_0Bytes;
-        const float dx = x_scales ? x_scales[(size_t) tok * NC + c] : f16_ld(xb);
+        const float dx = x_scales[(size_t) tok * NC + c];
         stage_chunk<GMAX * NC>(xb, dx, xs_w, xs_dh, i);
     }
     __syncthreads();
@@ -304,7 +304,7 @@ down_grouped_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_
     for (int i = t; i < ne * NC; i += blockDim.x) {
         const int k = i / NC, c = i - k * NC;
         const uint8_t* xb = h_q8_0 + (size_t) (e0 + k) * (size_t) NC * kQ8_0Bytes + (size_t) c * kQ8_0Bytes;
-        const float dx = h_scales ? h_scales[(size_t) (e0 + k) * NC + c] : f16_ld(xb);
+        const float dx = h_scales[(size_t) (e0 + k) * NC + c];
         stage_chunk<GMAX * NC>(xb, dx, hs_w, hs_dh, i);
     }
     __syncthreads();
@@ -423,6 +423,10 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
         std::fprintf(stderr, "moe_grouped_s2: the activations and the scratch must be 4-byte aligned\n");
         std::exit(1);
     }
+    if (x_scales == nullptr) {
+        std::fprintf(stderr, "moe_grouped_s2: x_scales is null\n");
+        std::exit(1);
+    }
     if (cap_groups <= 0 || cap_entries <= 0) return;
     cudaStream_t cs = (cudaStream_t) stream;
     const uint64_t gu_bytes = ((uint64_t) cap_entries * (uint64_t) (2 * FF) * 4 + 15) & ~15ull;
@@ -443,27 +447,21 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
         return e == nullptr || e[0] != '0';
     }();
     static_assert(FF % 32 == 0, "the fused SwiGLU + Q8_0 kernel works in whole 32-value blocks");
-    if (x_scales != nullptr && swiglu_q8) {
-        const long long pairs = cap_entries * (long long) FF;
+    const long long pairs = cap_entries * (long long) FF;
+    if (swiglu_q8) {
         const long long n_blocks = pairs >> 5;
         const int warps = THREADS / 32;
         swiglu_quantize_q8_0_scaled_kernel<<<(unsigned) ((n_blocks + warps - 1) / warps), THREADS, 0, cs>>>(
             gate_up, pairs, h_q8_0, h_scales);
         check("moe_grouped_s2/swiglu_q8", stream);
     } else {
-        const long long pairs = cap_entries * (long long) FF;
-        {
-            swiglu_kernel<<<(unsigned) ((pairs + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate_up, pairs);
-            check("moe_grouped_s2/swiglu", stream);
-            if (x_scales != nullptr)
-                quantize_q8_0_scaled(gate_up, h_q8_0, h_scales, cap_entries * (int64_t) FF, stream);
-            else quantize_q8_0(gate_up, h_q8_0, cap_entries * (int64_t) FF, stream);
-        }
+        swiglu_kernel<<<(unsigned) ((pairs + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate_up, pairs);
+        check("moe_grouped_s2/swiglu", stream);
+        quantize_q8_0_scaled(gate_up, h_q8_0, h_scales, pairs, stream);
     }
     {
         const dim3 grid((unsigned) (H / D_ROWS), (unsigned) cap_groups);
-        const float* hs = x_scales != nullptr ? h_scales : nullptr;
-        down_grouped_kernel<<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+        down_grouped_kernel<<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, h_scales, out);
         check("moe_grouped_s2/down", stream);
     }
 }

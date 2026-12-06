@@ -9,15 +9,11 @@
 
 namespace lamina::kernels {
 
-// x (n floats) -> ggml's block_q8_0 layout: 34 bytes per 32 elements, { fp16 d ; int8 qs[32] }.
+// x (n floats) -> ggml's block_q8_0 layout (34 bytes per 32 elements, { fp16 d ; int8 qs[32] }) plus each block's
+// fp32 scale, with the CPU Q2_0 kernels' rounding (cpu/expert.hpp's act_quant: multiply by the reciprocal, round half
+// away from zero): the activations of the Q2_0 blob experts (s2_expert_grouped.hpp), which multiply by the fp32 scale
+// rather than the block's fp16 `d`.  Writes `blocks[n/32 * 34]` and `scales[n/32]`; `scales` must not be null.
 // n must be a multiple of 32.  `stream` may be null, in which case the call synchronises.
-void quantize_q8_0(const float* x, uint8_t* blocks, int64_t n, void* stream);
-
-// The same blocks plus each block's fp32 scale, with the CPU Q2_0 kernels' rounding (cpu/expert.hpp's act_quant:
-// multiply by the reciprocal, round half away from zero): the activations of the Q2_0 blob experts
-// (s2_expert_grouped.hpp), which multiply by the fp32 scale rather than the block's fp16 `d`.  Writes
-// `blocks[n/32 * 34]` and `scales[n/32]`; `scales` must not be null.  `quantize_q8_0` matches ggml's bytes
-// (`quantize_act_parity`).
 void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_t n, void* stream);
 
 // x (n floats) -> ggml's block_q8_K layout: 292 bytes per 256 elements
