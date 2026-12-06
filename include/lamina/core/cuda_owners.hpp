@@ -102,11 +102,10 @@ public:
     ~GraphExec() {
         if (x_ != nullptr) cudaGraphExecDestroy(x_);
     }
-    /// `graph` instantiated (the graph stays the caller's); the error when it is refused (nothing held then).
-    cudaError_t instantiate(cudaGraph_t graph) {
-        const cudaError_t e = cudaGraphInstantiate(&x_, graph, 0);
-        if (e != cudaSuccess) x_ = nullptr;
-        return e;
+    /// `x` held from now on (graph_capture.hpp's end_capture makes one), the one held before destroyed.
+    void reset(cudaGraphExec_t x = nullptr) {
+        if (x_ != nullptr) cudaGraphExecDestroy(x_);
+        x_ = x;
     }
     operator cudaGraphExec_t() const { return x_; }
 

@@ -3,6 +3,7 @@
 
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
+#include "lamina/core/graph_capture.hpp"
 #include "lamina/kernels/mapped_copy.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
@@ -104,6 +105,7 @@ bool SplitHead::capture(int T, bool logits, std::string& err) {
         err = "split head: begin capture";
         return false;
     }
+    bool recorded = true;
     try {
         copy_from_mapped(mixed_, src_ != nullptr ? src_ : h_in_, (int64_t) T * n_in_, s_);
         if (T >= 2) {
@@ -117,22 +119,10 @@ bool SplitHead::capture(int T, bool logits, std::string& err) {
         if (logits) copy_from_mapped(h_logits_, out_, (int64_t) T * rows_, s_);
         mapped_bump(h_done_, s_);
     } catch (const std::exception& x) {
-        cudaGraph_t g = nullptr;
-        cudaStreamEndCapture(s_, &g);
-        if (g) cudaGraphDestroy(g);
         err = std::string("split head: ") + x.what();
-        return false;
+        recorded = false;
     }
-    cudaGraph_t g = nullptr;
-    if (cudaStreamEndCapture(s_, &g) != cudaSuccess || cudaGraphInstantiate(&exec_[T][logits], g, 0) != cudaSuccess) {
-        if (g) cudaGraphDestroy(g);
-        err = "split head: capture failed";
-        return false;
-    }
-    cudaGraphDestroy(g);
-    cudaGraphUpload(exec_[T][logits], s_);
-    cudaStreamSynchronize(s_);
-    return true;
+    return end_capture(s_, recorded, exec_[T][logits], "split head: a window of " + std::to_string(T) + " rows", err);
 }
 
 bool SplitHead::submit(int T, bool logits, std::string& err) {

@@ -8,6 +8,7 @@
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/draft_pass.hpp"
 #include "lamina/core/geometry.hpp"
+#include "lamina/core/graph_capture.hpp"
 #include "lamina/core/native_head.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
@@ -1114,27 +1115,6 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     return true;
 }
 
-namespace {
-bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char* what, std::string& err) {
-    cudaGraph_t graph = nullptr;
-    const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
-    if (!ok) {
-        if (graph) cudaGraphDestroy(graph);
-        return false;
-    }
-    if (ce != cudaSuccess || cudaGraphInstantiate(&exec, graph, 0) != cudaSuccess) {
-        if (graph) cudaGraphDestroy(graph);
-        err = std::string("mtp: ") + what + " capture: " + cudaGetErrorString(ce);
-        return false;
-    }
-    cudaGraphDestroy(graph);
-    // an explicit upload: the first launch's implicit one blocked behind a device-side spin (verify.cpp)
-    cudaGraphUpload(exec, cs);
-    cudaStreamSynchronize(cs);
-    return true;
-}
-}   // namespace
-
 bool MtpDrafter::capture_all(std::string& err) {
     for (int T = 1; T <= max_t_; ++T)
         if (!capture_round(T, err)) return false;
@@ -1174,7 +1154,7 @@ bool MtpDrafter::capture_round(int T, std::string& err) {
         ok = record_rest(ra, cs_, err);
     }
     if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
-    return finish_capture(cs_, ok, round_exec_[T], "round", err);
+    return end_capture(cs_, ok, round_exec_[T], "mtp: a round of " + std::to_string(T) + " rows", err);
 }
 
 // Chain step j (1..max_t-2): one row at the cell staged in step row `max_t + j - 1`, from the previous step's
@@ -1193,7 +1173,7 @@ bool MtpDrafter::capture_step(int j, std::string& err) {
     copy_from_mapped_multi(in, 2, cs_);
     bool ok = record_forward(1, row, cs_, err);
     if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
-    return finish_capture(cs_, ok, step_exec_[j], "step", err);
+    return end_capture(cs_, ok, step_exec_[j], "mtp: chain step " + std::to_string(j), err);
 }
 
 MtpPromptKv MtpDrafter::prompt_kv() {

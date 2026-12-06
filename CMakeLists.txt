@@ -238,7 +238,7 @@ if(LAMINA_ENABLE_CUDA)
                                  src/platform/console_quit.cpp src/platform/slice_read.cpp src/platform/spill.cpp
                                  src/platform/notice.cpp src/platform/spawn.cpp
                                  src/core/disk_tier.cpp src/core/cuda_fault.cpp src/core/gguf_loader.cpp
-                                 src/core/graph_dump.cpp src/core/device_memory.cpp)
+                                 src/core/graph_dump.cpp src/core/graph_capture.cpp src/core/device_memory.cpp)
   target_include_directories(lamina_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # CUDA::cudart_static is PUBLIC because host translation units call the runtime: the .cu sources get cudart through
   # the CUDA language rules, a .cpp does not.
@@ -500,6 +500,9 @@ if(LAMINA_ENABLE_CUDA)
   # copy_from_mapped at every count, a tail of one to three floats too, both ways (the split head's logits)
   lamina_kernel_test(mapped_copy_test tests/kernels/mapped_copy_test.cu)
   set_tests_properties(mapped_copy_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  # a capture's end (graph_capture.hpp): a graph that runs; each failure the step's, no error left for the next launch
+  lamina_kernel_test(graph_capture_test tests/core/graph_capture_test.cpp LIBS lamina_core)
+  set_tests_properties(graph_capture_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
 
   # The QSA block scores and top-k against the kernels they replaced, kept in the test: bitwise (synthetic data).
   lamina_kernel_test(qsa_select_parity tests/kernels/qsa_select_parity.cu)

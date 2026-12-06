@@ -8,7 +8,7 @@
 #include "lamina/core/cuda_fault.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/geometry.hpp"
-#include "lamina/core/graph_dump.hpp"
+#include "lamina/core/graph_capture.hpp"
 #include "lamina/core/native_head.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
 #include "lamina/kernels/cpu/expert.hpp"
@@ -1336,30 +1336,14 @@ bool Verifier::capture(int T, std::string& err) {
         err = "verify: begin capture failed";
         return false;
     }
-    std::string rerr;
+    std::string rerr;   // (need() keeps the first error: a fresh one)
     const bool ok = WindowRecorder(*this, T, cs_, rerr).record();
-    cudaGraph_t graph = nullptr;
-    const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
-    if (!ok) {
-        if (graph) cudaGraphDestroy(graph);
-        err = rerr;
-        return false;
-    }
-    if (ce != cudaSuccess) {
-        err = std::string("verify: end capture: ") + cudaGetErrorString(ce);
-        return false;
-    }
-    dump_graph_if_asked(graph, "verify_" + std::to_string(T));
-    const cudaError_t ie = exec_[T].instantiate(graph);
-    cudaGraphDestroy(graph);
-    if (ie != cudaSuccess) {
-        err = std::string("verify: instantiate: ") + cudaGetErrorString(ie);
-        return false;
-    }
-    const cudaError_t ue = cudaGraphUpload(exec_[T], cs_);
-    const cudaError_t us = cudaStreamSynchronize(cs_);
-    std::fprintf(stderr, "lamina verify: captured the %d-token window (upload %s, sync %s)\n", T,
-                 cudaGetErrorString(ue), cudaGetErrorString(us));
+    if (!ok) err = rerr;
+    const std::string name = "verify_" + std::to_string(T);
+    cudaGraphExec_t x = nullptr;
+    if (!end_capture(cs_, ok, x, "verify: the " + std::to_string(T) + "-token window", err, name)) return false;
+    exec_[T].reset(x);
+    std::fprintf(stderr, "lamina verify: captured the %d-token window\n", T);
     return true;
 }
 
@@ -1418,19 +1402,9 @@ bool Verifier::capture_commit(std::string& err) {
         err = std::string("verify commit: ") + e.what();
         ok = false;
     }
-    cudaGraph_t graph = nullptr;
-    const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
-    if (!ok) {
-        if (graph) cudaGraphDestroy(graph);
-        return false;
-    }
-    if (ce == cudaSuccess) dump_graph_if_asked(graph, "verify_commit");
-    if (ce != cudaSuccess || commit_exec_.instantiate(graph) != cudaSuccess) {
-        if (graph) cudaGraphDestroy(graph);
-        err = std::string("verify: commit capture: ") + cudaGetErrorString(ce);
-        return false;
-    }
-    cudaGraphDestroy(graph);
+    cudaGraphExec_t x = nullptr;
+    if (!end_capture(cs_, ok, x, "verify: the commit", err, "verify_commit")) return false;
+    commit_exec_.reset(x);
     return true;
 }
 
