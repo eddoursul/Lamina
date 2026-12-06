@@ -20,9 +20,6 @@ void quantize_q8_0(const float* x, uint8_t* blocks, int64_t n, void* stream);
 // (`quantize_act_parity`).
 void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_t n, void* stream);
 
-// The inverse, for round-trip checks: each element becomes `q * d16`.
-void dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream);
-
 // x (n floats) -> ggml's block_q8_K layout: 292 bytes per 256 elements
 //   { float d ; int8_t qs[256] ; int16_t bsums[16] }
 // n must be a multiple of 256.  `stream` may be null, in which case the call synchronises.
@@ -42,8 +39,5 @@ void dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream);
 // precisely why the wrong one would survive any amount of end-to-end testing; the parity test constructs
 // exact ties on purpose.
 void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream);
-
-// The inverse: each element becomes `d * qs[j]`, with `d = 1/iscale` stored as f32.
-void dequant_q8_K(const uint8_t* blocks, float* x, int64_t n, void* stream);
 
 }   // namespace lamina::kernels

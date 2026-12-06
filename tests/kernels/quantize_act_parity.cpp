@@ -8,9 +8,8 @@
 // The reference, on the host:
 //
 //     d32 = amax / 127.0f                       (f32)
-//     d16 = fp16(d32)                           (stored, and used to DEQUANTIZE)
+//     d16 = fp16(d32)                           (stored)
 //     q   = clip(rint(x / (double)d32), -128, 127)
-//     round trip = q * d16
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/quantize_act.hpp"
 #include "parity.hpp"
@@ -28,19 +27,16 @@
 
 namespace {
 
-// THE CONVERSIONS COME FROM `f16_bits.hpp`, and this test used to carry its own.  The private `f16_bits_to_f32`
-// below flushed fp16 SUBNORMALS to zero, and the private encoder returned NaN for finite fp16 overflow - both
+// THE CONVERSIONS COME FROM `f16_bits.hpp`, and this test used to carry its own.  Its private decoder flushed
+// fp16 SUBNORMALS to zero, and the private encoder returned NaN for finite fp16 overflow - both
 // invisible with the O(1) fixture this file has.  The shared pair is validated against 395 numpy
 // float16 vectors and all 65,536 reverse patterns, so the test now shares the implementation it is checking
-// instead of guessing at it independently.  Thin aliases keep the body below unchanged.
+// instead of guessing at it independently.  A thin alias keeps the body below unchanged.
 using lamina::kernels::f16_from_f32;
-using lamina::kernels::f32_from_f16;
 inline uint16_t f32_to_f16_bits(float f) { return f16_from_f32(f); }
-inline float f16_bits_to_f32(uint16_t h) { return f32_from_f16(h); }
 
-void reference_q8_0(const float* x, long long n, std::vector<uint8_t>& blocks, std::vector<float>& back) {
+void reference_q8_0(const float* x, long long n, std::vector<uint8_t>& blocks) {
     blocks.assign((size_t) (n / 32) * 34, 0);
-    back.assign((size_t) n, 0.0f);
     for (long long b = 0; b < n / 32; ++b) {
         const float* xb = x + b * 32;
         float amax = 0.0f;
@@ -51,29 +47,24 @@ void reference_q8_0(const float* x, long long n, std::vector<uint8_t>& blocks, s
         const uint16_t dbits = f32_to_f16_bits(d32);
         out[0] = (uint8_t) (dbits & 0xFF);
         out[1] = (uint8_t) (dbits >> 8);
-        const float d16 = f16_bits_to_f32(dbits);
         for (int i = 0; i < 32; ++i) {
             double q = std::rint((double) xb[i] / (double) d32);
             if (q > 127.0) q = 127.0;
             if (q < -128.0) q = -128.0;
             out[2 + i] = (uint8_t) (int8_t) q;
-            back[(size_t) (b * 32 + i)] = (float) (int8_t) out[2 + i] * d16;
         }
     }
 }
 
-int run_case(const char* name, const std::vector<float>& x, bool check_bytes) {
+int run_case(const char* name, const std::vector<float>& x) {
     const long long n = (long long) x.size();
     std::vector<uint8_t> r_blocks, g_blocks((size_t) (n / 32) * 34);
-    std::vector<float> r_back, g_back((size_t) n);
-    reference_q8_0(x.data(), n, r_blocks, r_back);
+    reference_q8_0(x.data(), n, r_blocks);
 
     float* d_x = nullptr;
     uint8_t* d_b = nullptr;
-    float* d_back = nullptr;
     check(cudaMalloc(&d_x, (size_t) n * sizeof(float)), "malloc x");
     check(cudaMalloc(&d_b, g_blocks.size()), "malloc blocks");
-    check(cudaMalloc(&d_back, (size_t) n * sizeof(float)), "malloc back");
     check(cudaMemcpy(d_x, x.data(), (size_t) n * sizeof(float), cudaMemcpyHostToDevice), "copy x");
     // PROBE: does the DEVICE hold what the host thinks it sent?  The scale byte differs with the SAME
     // exponent and a zeroed mantissa, which says the kernel's amax differs from the host's on identical
@@ -87,21 +78,12 @@ int run_case(const char* name, const std::vector<float>& x, bool check_bytes) {
         if (diff) std::printf("    PROBE: device x differs from host x in %lld of %lld elements\n", diff, n);
     }
     lamina::kernels::quantize_q8_0(d_x, d_b, n, nullptr);
-    lamina::kernels::dequant_q8_0(d_b, d_back, n, nullptr);
     check(cudaMemcpy(g_blocks.data(), d_b, g_blocks.size(), cudaMemcpyDeviceToHost), "back blocks");
-    check(cudaMemcpy(g_back.data(), d_back, (size_t) n * sizeof(float), cudaMemcpyDeviceToHost), "back vals");
 
-    long long byte_bad = 0, val_bad = 0;
-    if (check_bytes) {
-        for (size_t i = 0; i < g_blocks.size(); ++i)
-            if (g_blocks[i] != r_blocks[i]) ++byte_bad;
-    }
-    for (long long i = 0; i < n; ++i) {
-        const float a = r_back[(size_t) i], b = g_back[(size_t) i];
-        // the round trip is `q * d16`: both sides use the SAME fp16 d, so this is exact when q agrees
-        if (std::memcmp(&a, &b, sizeof(float)) != 0) ++val_bad;
-    }
-    if (byte_bad && check_bytes) {
+    long long byte_bad = 0;
+    for (size_t i = 0; i < g_blocks.size(); ++i)
+        if (g_blocks[i] != r_blocks[i]) ++byte_bad;
+    if (byte_bad) {
         for (size_t i = 0; i < g_blocks.size(); ++i) {
             if (g_blocks[i] != r_blocks[i]) {
                 const size_t blk = i / 34;
@@ -129,13 +111,10 @@ int run_case(const char* name, const std::vector<float>& x, bool check_bytes) {
             }
         }
     }
-    std::printf("  %-26s blocks %s (%lld bad bytes)   round trip %s (%lld differ)\n", name,
-                !check_bytes ? "not compared" : (byte_bad ? "*** WRONG ***" : "byte-exact"), byte_bad,
-                val_bad ? "*** WRONG ***" : "bit-exact", val_bad);
+    std::printf("  %-26s blocks %s (%lld bad bytes)\n", name, byte_bad ? "*** WRONG ***" : "byte-exact", byte_bad);
     cudaFree(d_x);
     cudaFree(d_b);
-    cudaFree(d_back);
-    return (int) (byte_bad + val_bad);
+    return (int) byte_bad;
 }
 
 // A host transcription of ggml's `quantize_row_q8_K_ref` (ggml-quants.c L2768), including `nearest_int`.
@@ -186,36 +165,27 @@ void reference_q8_K(const float* x, long long n, std::vector<uint8_t>& blocks, s
     }
 }
 
-int run_case_k(const char* name, const std::vector<float>& x, bool check_bytes, float scale_num = -127.0f) {
+int run_case_k(const char* name, const std::vector<float>& x) {
     const long long n = (long long) x.size();
     std::vector<uint8_t> r_blocks, g_blocks((size_t) (n / 256) * 292);
-    std::vector<float> r_back, g_back((size_t) n);
-    reference_q8_K(x.data(), n, r_blocks, r_back, scale_num);
+    std::vector<float> r_back;
+    reference_q8_K(x.data(), n, r_blocks, r_back, -127.0f);
 
     float* d_x = nullptr;
     uint8_t* d_b = nullptr;
-    float* d_back = nullptr;
     check(cudaMalloc(&d_x, (size_t) n * sizeof(float)), "malloc x");
     check(cudaMalloc(&d_b, g_blocks.size()), "malloc blocks");
-    check(cudaMalloc(&d_back, (size_t) n * sizeof(float)), "malloc back");
     check(cudaMemcpy(d_x, x.data(), (size_t) n * sizeof(float), cudaMemcpyHostToDevice), "copy x");
     lamina::kernels::quantize_q8_K(d_x, d_b, n, nullptr);
-    lamina::kernels::dequant_q8_K(d_b, d_back, n, nullptr);
     check(cudaMemcpy(g_blocks.data(), d_b, g_blocks.size(), cudaMemcpyDeviceToHost), "back blocks");
-    check(cudaMemcpy(g_back.data(), d_back, (size_t) n * sizeof(float), cudaMemcpyDeviceToHost), "back vals");
 
-    long long byte_bad = 0, val_bad = 0, first_bad = -1;
-    if (check_bytes)
-        for (size_t i = 0; i < g_blocks.size(); ++i)
-            if (g_blocks[i] != r_blocks[i]) {
-                if (first_bad < 0) first_bad = (long long) i;
-                ++byte_bad;
-            }
-    for (long long i = 0; i < n; ++i)
-        if (std::memcmp(&r_back[(size_t) i], &g_back[(size_t) i], 4) != 0) ++val_bad;
-    std::printf("  %-26s blocks %s (%lld bad bytes)   round trip %s (%lld differ)\n", name,
-                !check_bytes ? "not compared" : (byte_bad ? "*** WRONG ***" : "byte-exact"), byte_bad,
-                val_bad ? "*** WRONG ***" : "bit-exact", val_bad);
+    long long byte_bad = 0, first_bad = -1;
+    for (size_t i = 0; i < g_blocks.size(); ++i)
+        if (g_blocks[i] != r_blocks[i]) {
+            if (first_bad < 0) first_bad = (long long) i;
+            ++byte_bad;
+        }
+    std::printf("  %-26s blocks %s (%lld bad bytes)\n", name, byte_bad ? "*** WRONG ***" : "byte-exact", byte_bad);
     if (first_bad >= 0) {
         // Say WHERE and WHAT, because "1 element in 524288" is the signature of a rounding boundary and not
         // of a wrong formula - and the two need completely different responses.
@@ -244,8 +214,7 @@ int run_case_k(const char* name, const std::vector<float>& x, bool check_bytes, 
     }
     cudaFree(d_x);
     cudaFree(d_b);
-    cudaFree(d_back);
-    return (int) (byte_bad + val_bad);
+    return (int) byte_bad;
 }
 
 }   // namespace
@@ -267,17 +236,17 @@ int main(int argc, char** argv) {
     // ---- ordinary activations
     std::vector<float> a((size_t) N);
     for (auto& v : a) v = gauss(rng);
-    bad += run_case("random normal", a, true);
+    bad += run_case("random normal", a);
 
     // ---- an activation with a very small dynamic range, where d32 is tiny and the fp16 rounding of d is a
     // LARGE relative change - this is where dividing by d16 instead of d32 would show up in the bytes
     std::vector<float> b((size_t) N);
     for (auto& v : b) v = gauss(rng) * 1e-6f;
-    bad += run_case("small magnitude (1e-6)", b, true);
+    bad += run_case("small magnitude (1e-6)", b);
 
     // ---- an all-zero block must produce a zeroed block, not a division by zero
     std::vector<float> c((size_t) N, 0.0f);
-    bad += run_case("all zero", c, true);
+    bad += run_case("all zero", c);
 
     // ---- values that land exactly on .5 boundaries, where rint's half-to-even and a float division's
     // rounding both decide the result
@@ -288,12 +257,12 @@ int main(int argc, char** argv) {
         d[(size_t) i] = ((i % 200) - 100) + 0.5f;
     }
     d[0] = 127.0f;
-    bad += run_case("exact .5 boundaries", d, true);
+    bad += run_case("exact .5 boundaries", d);
 
     // ---- a single extreme value in each block, so d32 is set by it and every other quant is small
     std::vector<float> e((size_t) N, 0.0f);
     for (long long blk = 0; blk < N / 32; ++blk) e[(size_t) (blk * 32)] = 1000.0f + (float) (blk % 7);
-    bad += run_case("one extreme per block", e, true);
+    bad += run_case("one extreme per block", e);
 
     std::printf("\nquantize_q8_0: %d failures over 5 distributions x %lld elements\n", bad, N);
 
@@ -366,14 +335,14 @@ int main(int argc, char** argv) {
 
     std::vector<float> ka((size_t) NK);
     for (auto& v : ka) v = gauss(rng);
-    bad_k += run_case_k("random normal", ka, true);
+    bad_k += run_case_k("random normal", ka);
 
     std::vector<float> kb((size_t) NK);
     for (auto& v : kb) v = gauss(rng) * 1e-7f;   // tiny: the scale is far from fp16-representable
-    bad_k += run_case_k("small magnitude (1e-7)", kb, true);
+    bad_k += run_case_k("small magnitude (1e-7)", kb);
 
     std::vector<float> kc((size_t) NK, 0.0f);
-    bad_k += run_case_k("all zero", kc, true);
+    bad_k += run_case_k("all zero", kc);
 
     // EXACT TIES.  `nearest_int` is round-half-to-EVEN (the 12582912.0f magic number); `roundf` is
     // half-AWAY-FROM-ZERO.  They differ only when `iscale*x` is exactly k+0.5, which never happens on real
@@ -383,7 +352,7 @@ int main(int argc, char** argv) {
     for (long long blk = 0; blk < NK / 256; ++blk)
         for (int j = 0; j < 256; ++j) kd[(size_t) (blk * 256 + j)] = -(float) ((j % 100) + 0.5f);
     for (long long blk = 0; blk < NK / 256; ++blk) kd[(size_t) (blk * 256)] = 127.0f;   // fixes max = 127
-    bad_k += run_case_k("exact .5 ties (half-to-even)", kd, true);
+    bad_k += run_case_k("exact .5 ties (half-to-even)", kd);
     {
         // assert the tie fixture can SEE the difference before trusting the comparison above
         std::vector<uint8_t> rb;

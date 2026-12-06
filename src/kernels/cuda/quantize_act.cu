@@ -107,16 +107,6 @@ __global__ void quantize_q8_0_scaled_kernel(const float* __restrict__ x, uint8_t
     out[2 + i] = (uint8_t) (int8_t) v;
 }
 
-__global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, float* __restrict__ x, long long n_blocks) {
-    const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
-    if (b >= n_blocks) return;
-    const uint8_t* blk = blocks + b * kQ8_0Bytes;
-    const uint16_t dbits = (uint16_t) (blk[0] | (blk[1] << 8));
-    const float d = f32_from_f16(dbits);
-    float* out = x + b * QK8_0;
-    for (int i = 0; i < QK8_0; ++i) out[i] = (float) (int8_t) blk[2 + i] * d;
-}
-
 // ===================== Q8_K =====================
 //
 // `block_q8_K` = { float d ; int8_t qs[256] ; int16_t bsums[16] } = 292 bytes, no padding
@@ -185,17 +175,6 @@ __global__ void quantize_q8_K_kernel(const float* __restrict__ x, uint8_t* __res
     *d = 1.0f / iscale;
 }
 
-__global__ void dequant_q8_K_kernel(const uint8_t* __restrict__ blocks, float* __restrict__ x, long long n_blocks) {
-    const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
-    if (b >= n_blocks) return;
-    const uint8_t* blk = blocks + b * kQ8KBytes;
-    float d;
-    memcpy(&d, blk, 4);
-    const int8_t* qs = (const int8_t*) (blk + 4);
-    float* out = x + b * QK_K;
-    for (int i = 0; i < QK_K; ++i) out[i] = (float) qs[i] * d;
-}
-
 }   // namespace
 
 void quantize_q8_0(const float* x, uint8_t* blocks, int64_t n, void* stream) {
@@ -241,20 +220,6 @@ void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_
     if (stream == nullptr) cudaDeviceSynchronize();
 }
 
-void dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream) {
-    if (n <= 0) return;
-    const long long nb = n / QK8_0;
-    const int threads = 128;
-    const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
-    dequant_q8_0_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(blocks, x, nb);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "dequant_q8_0 launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
-    if (stream == nullptr) cudaDeviceSynchronize();
-}
-
 void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     if (n <= 0) return;
     if (n % QK_K != 0) {
@@ -268,20 +233,6 @@ void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "quantize_q8_K launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
-    if (stream == nullptr) cudaDeviceSynchronize();
-}
-
-void dequant_q8_K(const uint8_t* blocks, float* x, int64_t n, void* stream) {
-    if (n <= 0) return;
-    const long long nb = n / QK_K;
-    const int threads = 64;
-    const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
-    dequant_q8_K_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(blocks, x, nb);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "dequant_q8_K launch: %s\n", cudaGetErrorString(e));
         std::exit(1);
     }
     if (stream == nullptr) cudaDeviceSynchronize();
