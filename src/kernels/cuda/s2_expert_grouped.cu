@@ -24,11 +24,9 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 
 namespace lamina::kernels {
 namespace {
@@ -39,15 +37,10 @@ using cpu::H;
 using cpu::O_D_CODES;
 using cpu::O_D_SCALES;
 using cpu::O_GU_SCALES;
-using cpu::QK;
 using cpu::ROW_D;
 using cpu::ROW_GU;
 using cpu::SC_D;
 using cpu::SC_GU;
-
-__device__ __forceinline__ float f16_at(const uint8_t* p) {
-    return __half2float(__ushort_as_half((uint16_t) (p[0] | (p[1] << 8))));
-}
 
 /// `silu(gate) * up`, in place, over a GATE-MAJOR buffer: `[0, n_pairs)` is every hit's gate and
 /// `[n_pairs, 2*n_pairs)` is every hit's up, so hit `h`'s row `r` meets itself at `h*FF + r`.
@@ -92,7 +85,7 @@ __global__ void swiglu_quantize_q8_0_scaled_kernel(float* __restrict__ gate_up, 
     out[2 + lane] = (uint8_t) (int8_t) v;
 }
 
-// ---- THE SAME INTEGERS FROM FEWER INSTRUCTIONS.  The kernels above stay for activations that are not word-aligned.
+// ---- THE DOT PRODUCT'S INTEGERS FROM FEW INSTRUCTIONS.
 //
 // **INSIDE A CHUNK, WHICH CODE MEETS WHICH ACTIVATION IN A `dp4a` WORD IS FREE.**  `s = sum_e code_e * x_e` and
 // `hx = sum_e x_e` are exact integer sums (|s| <= 32 * 3 * 128), so any grouping of the 32 products into words
@@ -102,12 +95,10 @@ __global__ void swiglu_quantize_q8_0_scaled_kernel(float* __restrict__ gate_up, 
 //
 //     X[4h + f] = { x[16h + f], x[16h + 4 + f], x[16h + 8 + f], x[16h + 12 + f] }
 //
-// a 4x4 byte transpose of each half of the chunk, eight `__byte_perm`.  The kernels above spend seven integer
-// operations per code BYTE and a second `dp4a` chain for `hx` on every row; here a code word costs seven for 16
-// elements and `hx` is summed once per chunk.  `s`, `hx` and the float expression `dw * dx * (float) (s - hx)` are
-// unchanged, so every output is bitwise the kernels' above.
+// a 4x4 byte transpose of each half of the chunk, eight `__byte_perm`: a code word costs seven integer operations
+// for 16 elements, and `hx` is summed once per chunk rather than once per row.
 
-// fp16 at an even address, one 16-bit load (`f16_at` reads it as two bytes); same value.
+// fp16 at an even address, one 16-bit load.
 __device__ __forceinline__ float f16_ld(const uint8_t* p) {
     return __half2float(__ushort_as_half(*(const unsigned short*) p));
 }
@@ -187,14 +178,6 @@ void check(const char* who, void* stream) {
     (void) stream;
 }
 
-// The new kernels read the activations as aligned words (`load_x_chunk`), so they need 4-byte aligned activation
-// rows - the input's and the intermediate's in `scratch`; the per-hit ones also read a blob's codes as uint2, which
-// needs an 8-byte aligned arena and slot size (the grouped kernels above already did).  Anything else keeps the
-// previous kernels rather than issuing a misaligned load.
-bool new_grouped(const void* x_q8_0, const void* scratch) {
-    return ((uintptr_t) x_q8_0 & 3) == 0 && ((uintptr_t) scratch & 3) == 0;
-}
-
 }   // namespace
 
 uint64_t moe_hit_grouped_scratch_bytes(int64_t n_hits, int64_t n_embd, int64_t n_ff) {
@@ -219,146 +202,19 @@ static_assert(GMAX >= kVerifyMaxT, "a verify window's group can exceed GMAX entr
 constexpr int GU_ROWS = 32;   // gate/up rows per block: 4 per warp
 constexpr int D_ROWS = 64;    // down rows per block: 8 per warp
 
-// One activation chunk's contribution: the 32 int8 of the chunk in aligned words against the row's 2-bit codes,
-// four dp4a and one float expression.
-__device__ __forceinline__ float chunk_dot(uint2 cb, const int* xw, float dw, float dx) {
-    const uint8_t* cbytes = (const uint8_t*) &cb;
-    int s = 0, hx = 0;
-    const int ones = 0x01010101;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const unsigned cbyte = cbytes[j];
-        const int cw = (int) ((cbyte & 3u) | (((cbyte >> 2) & 3u) << 8) | (((cbyte >> 4) & 3u) << 16) |
-                              (((cbyte >> 6) & 3u) << 24));
-        s = LAMINA_DP4A(cw, xw[j], s);
-        hx = LAMINA_DP4A(ones, xw[j], hx);
-    }
-    return dw * dx * (float) (s - hx);
-}
-
-// Gate/up: a block = GU_ROWS rows of ONE group.  The group's activations (each entry's token row of x_q8_0 and
-// its fp32 scales) are staged once into shared memory as aligned words; each warp then walks its rows, loading
-// each lane's code chunks once and dotting them with every entry.
-__global__ void __launch_bounds__(256)
-gu_grouped_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
-                  const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
-                  const uint8_t* __restrict__ x_q8_0, const float* __restrict__ x_scales, float* __restrict__ gate_up,
-                  int cap_entries) {
-    __shared__ int xs_q[GMAX][H / 4];   // the entries' int8 activations as words (2560 B each)
-    __shared__ float xs_d[GMAX][H / 32];
-    const int g = blockIdx.y;
-    if (g >= *n_groups) return;
-    const int e0 = grp_start[g], ne = min(grp_start[g + 1] - e0, GMAX);
-    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    for (int i = t; i < ne * (H / 32); i += blockDim.x) {
-        const int k = i / (H / 32), c = i - k * (H / 32);
-        const uint8_t* xb =
-            x_q8_0 + (size_t) ent_tok[e0 + k] * (size_t) (H / 32) * kQ8_0Bytes + (size_t) c * kQ8_0Bytes;
-        xs_d[k][c] = x_scales ? x_scales[(size_t) ent_tok[e0 + k] * (H / 32) + c] : f16_at(xb);
-        const int8_t* q = (const int8_t*) (xb + 2);
-#pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            int v;
-            memcpy(&v, q + 4 * w, 4);
-            xs_q[k][c * 8 + w] = v;
-        }
-    }
-    __syncthreads();
-    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
-    const int row0 = blockIdx.x * GU_ROWS;
-    for (int rr = warp; rr < GU_ROWS; rr += 8) {
-        const int i = row0 + rr;
-        const uint8_t* codes = blob + (size_t) i * ROW_GU;
-        const uint8_t* scales = blob + O_GU_SCALES + (size_t) i * SC_GU * 2;
-        uint2 cb[GU_CHUNKS];
-        float dw[GU_CHUNKS];
-#pragma unroll
-        for (int q = 0; q < GU_CHUNKS; ++q) {
-            const int c = lane + 32 * q;
-            if (c < H / 32) {
-                cb[q] = *(const uint2*) (codes + (size_t) c * 8);
-                dw[q] = f16_at(scales + (size_t) (c >> 1) * 2);
-            }
-        }
-        for (int k = 0; k < ne; ++k) {
-            float acc = 0.0f;
-#pragma unroll
-            for (int q = 0; q < GU_CHUNKS; ++q) {
-                const int c = lane + 32 * q;
-                if (c >= H / 32) break;
-                acc += chunk_dot(cb[q], &xs_q[k][c * 8], dw[q], xs_d[k][c]);
-            }
-            const float sum = warp_sum(acc);
-            if (lane == 0) {
-                const int e = e0 + k, r = i >> 1;
-                const size_t base = (i & 1) ? ((size_t) cap_entries * FF + (size_t) e * FF) : ((size_t) e * FF);
-                gate_up[base + (size_t) r] = sum;
-            }
-        }
-    }
-}
-
-// Down: a block = D_ROWS rows of ONE group; the entries' quantized intermediates staged once.  A down row is 20
-// chunks, so lanes 0..19 each hold one chunk, as in the per-entry kernel.
-__global__ void __launch_bounds__(256)
-down_grouped_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
-                    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
-                    const uint8_t* __restrict__ h_q8_0, const float* __restrict__ h_scales, float* __restrict__ out) {
-    __shared__ int hs_q[GMAX][FF / 4];
-    __shared__ float hs_d[GMAX][FF / 32];
-    const int g = blockIdx.y;
-    if (g >= *n_groups) return;
-    const int e0 = grp_start[g], ne = min(grp_start[g + 1] - e0, GMAX);
-    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    for (int i = t; i < ne * (FF / 32); i += blockDim.x) {
-        const int k = i / (FF / 32), c = i - k * (FF / 32);
-        const uint8_t* xb = h_q8_0 + (size_t) (e0 + k) * (size_t) (FF / 32) * kQ8_0Bytes + (size_t) c * kQ8_0Bytes;
-        hs_d[k][c] = h_scales ? h_scales[(size_t) (e0 + k) * (FF / 32) + c] : f16_at(xb);
-        const int8_t* q = (const int8_t*) (xb + 2);
-#pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            int v;
-            memcpy(&v, q + 4 * w, 4);
-            hs_q[k][c * 8 + w] = v;
-        }
-    }
-    __syncthreads();
-    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
-    const int row0 = blockIdx.x * D_ROWS;
-    for (int rr = warp; rr < D_ROWS; rr += 8) {
-        const int r = row0 + rr;
-        const uint8_t* codes = blob + O_D_CODES + (size_t) r * ROW_D;
-        const uint8_t* scales = blob + O_D_SCALES + (size_t) r * SC_D * 2;
-        const int c = lane;
-        uint2 cb = make_uint2(0, 0);
-        float dw = 0.0f;
-        if (c < FF / 32) {
-            cb = *(const uint2*) (codes + (size_t) c * 8);
-            dw = f16_at(scales + (size_t) (c >> 1) * 2);
-        }
-        for (int k = 0; k < ne; ++k) {
-            float acc = 0.0f;
-            if (c < FF / 32) acc += chunk_dot(cb, &hs_q[k][c * 8], dw, hs_d[k][c]);
-            const float sum = warp_sum(acc);
-            if (lane == 0) out[(size_t) ent_dst[e0 + k] * H + r] = sum;
-        }
-    }
-}
-
-// ---- The grouped kernels with the staged activations laid out for the reads.
+// ---- The kernels: a block = rows of ONE group, the group's activations staged once into shared memory.
 //
-// **THE LAYOUT ABOVE IS AN 8-WAY BANK CONFLICT.**  `xs_q[k][c * 8 + j]` puts lane `L`'s word `j` at `8L + j`, so
-// lanes `L, L + 4, L + 8, ...` share a bank on every one of the chunk's eight reads; and `chunk_dot` recomputes
-// `hx`, which depends on the entry alone, for every row.  Here the staging writes, once per (entry, chunk):
+// **THE STAGED ACTIVATIONS ARE WORD-MAJOR.**  Chunk-major (`[k][c * 8 + j]`) would put lane `L`'s word `j` at
+// `8L + j`, so lanes `L, L + 4, L + 8, ...` would share a bank on every one of the chunk's eight reads.  The staging
+// writes, once per (entry, chunk):
 //
 //     xs_w[j][k * NC + c]   word j of the regrouped chunk (`load_x_chunk`), so lanes read consecutive words
-//     xs_dh[k * NC + c]     (dx, hx) - one 64-bit read per chunk instead of a float and eight `dp4a`
+//     xs_dh[k * NC + c]     (dx, hx) - one 64-bit read per chunk; `hx` depends on the entry alone
 //
 // Word-major, the staging writes are consecutive as well (the flat index `i` IS `k * NC + c`), so neither side
 // conflicts and no padding is needed.  Each warp takes its rows TWO at a time (adjacent rows: gate `r` and up `r`,
 // or down rows `r, r + 1`), so every shared read serves both; the codes of both are expanded once per row, not
-// once per entry.  Per (row, entry) the lane's chunks, their order, the float expression and the shuffle
-// reduction are the kernels' above, so every output is bitwise theirs.
+// once per entry.
 
 // Stages chunk `i = k * NC + c` of a group: its regrouped words at `xs_w[j * STRIDE + i]` and (dx, hx) at `xs_dh[i]`.
 template <int STRIDE>
@@ -371,10 +227,10 @@ __device__ __forceinline__ void stage_chunk(const uint8_t* __restrict__ xb, floa
 }
 
 __global__ void __launch_bounds__(256)
-gu_grouped_t_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
-                    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
-                    const uint8_t* __restrict__ x_q8_0, const float* __restrict__ x_scales, float* __restrict__ gate_up,
-                    int cap_entries) {
+gu_grouped_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                  const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
+                  const uint8_t* __restrict__ x_q8_0, const float* __restrict__ x_scales, float* __restrict__ gate_up,
+                  int cap_entries) {
     constexpr int NC = H / 32;
     __shared__ int xs_w[8 * GMAX * NC];   // 20 KB: word j of entry k's chunk c at [j][k * NC + c]
     __shared__ int2 xs_dh[GMAX * NC];     // 5 KB: (dx as bits, hx)
@@ -435,9 +291,9 @@ gu_grouped_t_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_
 }
 
 __global__ void __launch_bounds__(256)
-down_grouped_t_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
-                      const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
-                      const uint8_t* __restrict__ h_q8_0, const float* __restrict__ h_scales, float* __restrict__ out) {
+down_grouped_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
+                    const uint8_t* __restrict__ h_q8_0, const float* __restrict__ h_scales, float* __restrict__ out) {
     constexpr int NC = FF / 32;
     __shared__ int hs_w[8 * GMAX * NC];
     __shared__ int2 hs_dh[GMAX * NC];
@@ -458,7 +314,7 @@ down_grouped_t_kernel(const unsigned long long* __restrict__ grp_ptr, const int3
         const int r = row0 + 2 * pp;
         const uint8_t* codes = blob + O_D_CODES + (size_t) r * ROW_D;
         const uint8_t* scales = blob + O_D_SCALES + (size_t) r * SC_D * 2;
-        const int c = lane;   // lanes 0..19 hold one chunk each, as above
+        const int c = lane;   // a down row is 20 chunks: lanes 0..19 hold one each
         int m0[8], m1[8];
         float dw0 = 0.0f, dw1 = 0.0f;
         if (c < NC) {
@@ -562,6 +418,11 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
                      FF, shape);
         std::exit(1);
     }
+    // the kernels read the activations as aligned words (load_x_chunk): the input's rows and the intermediate's
+    if ((((uintptr_t) x_q8_0 | (uintptr_t) scratch) & 3) != 0) {
+        std::fprintf(stderr, "moe_grouped_s2: the activations and the scratch must be 4-byte aligned\n");
+        std::exit(1);
+    }
     if (cap_groups <= 0 || cap_entries <= 0) return;
     cudaStream_t cs = (cudaStream_t) stream;
     const uint64_t gu_bytes = ((uint64_t) cap_entries * (uint64_t) (2 * FF) * 4 + 15) & ~15ull;
@@ -569,15 +430,10 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
     float* gate_up = (float*) scratch;
     uint8_t* h_q8_0 = (uint8_t*) scratch + gu_bytes;
     float* h_scales = (float*) ((uint8_t*) scratch + gu_bytes + q8_bytes);
-    const bool fast = new_grouped(x_q8_0, scratch);
     {
         const dim3 grid((unsigned) (2 * FF / GU_ROWS), (unsigned) cap_groups);
-        if (fast)
-            gu_grouped_t_kernel<<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up,
-                                                      (int) cap_entries);
-        else
-            gu_grouped_kernel<<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up,
-                                                    (int) cap_entries);
+        gu_grouped_kernel<<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up,
+                                                (int) cap_entries);
         check("moe_grouped_s2/gu", stream);
     }
     // #783 PR-k (stuchapin909): SwiGLU and the scaled Q8_0 quantize of its result in one kernel (gate_up still gets the
@@ -587,7 +443,7 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
         return e == nullptr || e[0] != '0';
     }();
     static_assert(FF % 32 == 0, "the fused SwiGLU + Q8_0 kernel works in whole 32-value blocks");
-    if (fast && x_scales != nullptr && swiglu_q8) {
+    if (x_scales != nullptr && swiglu_q8) {
         const long long pairs = cap_entries * (long long) FF;
         const long long n_blocks = pairs >> 5;
         const int warps = THREADS / 32;
@@ -607,8 +463,7 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
     {
         const dim3 grid((unsigned) (H / D_ROWS), (unsigned) cap_groups);
         const float* hs = x_scales != nullptr ? h_scales : nullptr;
-        if (fast) down_grouped_t_kernel<<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
-        else down_grouped_kernel<<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+        down_grouped_kernel<<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
         check("moe_grouped_s2/down", stream);
     }
 }
