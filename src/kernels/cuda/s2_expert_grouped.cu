@@ -55,7 +55,7 @@ __global__ void swiglu_kernel(float* __restrict__ gate_up, long long n_pairs) {
     gate_up[i] = (g / (1.0f + __expf(-g))) * u;
 }
 
-__global__ void swiglu_quantize_q8_0_scaled_kernel(float* __restrict__ gate_up, long long n_pairs,
+__global__ void swiglu_quantize_q8_0_scaled_kernel(const float* __restrict__ gate_up, long long n_pairs,
                                                    uint8_t* __restrict__ blocks, float* __restrict__ scales) {
     const long long n_blocks = n_pairs >> 5;
     const long long b = ((long long) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -65,7 +65,6 @@ __global__ void swiglu_quantize_q8_0_scaled_kernel(float* __restrict__ gate_up, 
     const float g = gate_up[idx];
     const float u = gate_up[n_pairs + idx];
     const float xv = (g / (1.0f + __expf(-g))) * u;
-    gate_up[idx] = xv;
     uint8_t* out = blocks + b * kQ8_0Bytes;
 
     float amax = fabsf(xv);
@@ -180,14 +179,13 @@ void check(const char* who, void* stream) {
 
 }   // namespace
 
-uint64_t moe_hit_grouped_scratch_bytes(int64_t n_hits, int64_t n_embd, int64_t n_ff) {
+uint64_t moe_hit_grouped_scratch_bytes(int64_t n_hits, int64_t n_ff) {
     if (n_hits <= 0) return 0;
     const uint64_t gu = (uint64_t) n_hits * (uint64_t) (2 * n_ff) * 4;
     const uint64_t q8 = (uint64_t) n_hits * (uint64_t) (n_ff / 32) * kQ8_0Bytes;
     // the fp32 scales for the INTERMEDIATE's own quantization, one per 32-element chunk per hit.
     const uint64_t hs = (uint64_t) n_hits * (uint64_t) (n_ff / 32) * 4;
-    const uint64_t xh = (uint64_t) (n_embd / 32) * 4;
-    return ((gu + 15) & ~15ull) + ((q8 + 15) & ~15ull) + 2 * ((hs + 15) & ~15ull) + ((xh + 15) & ~15ull);
+    return ((gu + 15) & ~15ull) + ((q8 + 15) & ~15ull) + ((hs + 15) & ~15ull);
 }
 
 namespace {
@@ -440,8 +438,8 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
                                                 (int) cap_entries);
         check("moe_grouped_s2/gu", stream);
     }
-    // #783 PR-k (stuchapin909): SwiGLU and the scaled Q8_0 quantize of its result in one kernel (gate_up still gets the
-    // activation written back, so the parity checks read the same buffer); LAMINA_S2_SWIGLU_Q8=0 keeps the two launches
+    // #783 PR-k (stuchapin909): SwiGLU and the scaled Q8_0 quantize of its result in one kernel; LAMINA_S2_SWIGLU_Q8=0
+    // keeps the two launches
     static const bool swiglu_q8 = [] {
         const char* e = std::getenv("LAMINA_S2_SWIGLU_Q8");
         return e == nullptr || e[0] != '0';

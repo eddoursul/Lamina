@@ -294,7 +294,7 @@ bool MtpDrafter::load(const std::string& path, const ModelGeometry& g, SessionSt
         rseq_ = b.take<uint32_t>(4);
         rcount_ = b.take<unsigned>(4);
         hit_scratch_ = b.take<uint8_t>(
-            std::max<uint64_t>(lamina::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
+            std::max<uint64_t>(lamina::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_ff),
                                lamina::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)));
         sh_scratch_ = (float*) b.take<uint8_t>(lamina::kernels::shared_expert_scratch_bytes(g.n_ff));
         out_ids_ = b.take<int32_t>(T + 4);

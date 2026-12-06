@@ -14,10 +14,11 @@ namespace lamina::kernels {
 
 /// Bytes of caller-owned scratch `moe_grouped_s2` needs for `n_hits` experts.
 ///
-/// Two regions: the gate/up activations (`n_hits x 2 x FF` floats) and the quantized intermediate
-/// (`n_hits x (FF/32) x 34` bytes).  Carved from the caller's arena rather than allocated - the token path
-/// allocates nothing, and a `cudaMalloc` is illegal during stream capture; this is called from both.
-uint64_t moe_hit_grouped_scratch_bytes(int64_t n_hits, int64_t n_embd, int64_t n_ff);
+/// Three regions: the gate/up activations (`n_hits x 2 x FF` floats), the quantized intermediate
+/// (`n_hits x (FF/32) x 34` bytes) and its fp32 scales (`n_hits x (FF/32)`).  Carved from the caller's arena rather
+/// than allocated - the token path allocates nothing, and a `cudaMalloc` is illegal during stream capture; this is
+/// called from both.
+uint64_t moe_hit_grouped_scratch_bytes(int64_t n_hits, int64_t n_ff);
 
 /// Routed experts GROUPED.  Group g's blob is at device address grp_ptr[g] (a VRAM slot, or a mapped
 /// host blob the kernel reads over PCIe); its entries are [grp_start[g], grp_start[g+1]) with ent_tok (the token
