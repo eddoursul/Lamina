@@ -100,13 +100,22 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
         err = "read_expert_profile: the header claims more ranked pairs than slots";
         return false;
     }
-    ranked.assign(n_ranked, {0, 0});
-    std::vector<uint16_t> raw((size_t) n_ranked * 2);
-    const size_t list = raw.size() * sizeof(uint16_t);
+    // nothing is sized from the header before the model and the file bound it: a slot holds one of the model's
+    // experts, and the pairs are in the file
+    if ((int64_t) want > n_layers * n_expert) {
+        char buf[256];
+        std::snprintf(buf, sizeof buf, "read_expert_profile: %s claims %u slots, more than the model's %lld experts",
+                      path.c_str(), want, (long long) (n_layers * n_expert));
+        err = buf;
+        return false;
+    }
+    const size_t list = (size_t) n_ranked * 2 * sizeof(uint16_t);
     if (bytes.size() < sizeof magic + sizeof hdr + list) {
         err = "read_expert_profile: the ranked list is truncated";
         return false;
     }
+    ranked.assign(n_ranked, {0, 0});
+    std::vector<uint16_t> raw((size_t) n_ranked * 2);
     if (list > 0) std::memcpy(raw.data(), bytes.data() + sizeof magic + sizeof hdr, list);
     for (uint32_t i = 0; i < n_ranked; ++i) {
         const int32_t l = (int32_t) raw[(size_t) i * 2], e = (int32_t) raw[(size_t) i * 2 + 1];
