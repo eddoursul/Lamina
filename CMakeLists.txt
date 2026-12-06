@@ -767,26 +767,29 @@ if(LAMINA_ENABLE_CUDA)
   # symbols of ggml-cuda.cu they use in src/prefill/ggml_cuda_host.cu
   set(_lamina_gg ${_lamina_ggml})
   set(_lamina_mmq ${_lamina_gg}/src/ggml-cuda)
-  # Gyro-L's trellis types: an overlay of the pinned ggml-cuda headers, written at configure time
-  # (cmake/lamina_ggml_tq_overlay.cmake); off with a message on another ggml tree (its prompts then read in FP16)
+  # An overlay of the pinned ggml-cuda headers, written at configure time (cmake/lamina_ggml_tq_overlay.cmake): Gyro-L's
+  # trellis types added, the MMQ kernels a CUDA build never launches left out, every MMQ instance compiled from it; off
+  # with a message on another ggml tree (trellis prompts then read in FP16, ggml's instances built from its own files)
   include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/lamina_ggml_tq_overlay.cmake)
   set(_lamina_tq_dir ${CMAKE_BINARY_DIR}/ggml-tq-overlay)
   lamina_ggml_tq_overlay(${_lamina_gg} ${_lamina_tq_dir})
   set(_lamina_quantize_cu ${_lamina_mmq}/quantize.cu)
+  set(_lamina_mmq_inst ${_lamina_mmq}/template-instances)
   if(LAMINA_TQ_OVERLAY_OK)
     set(_lamina_quantize_cu ${_lamina_tq_dir}/quantize.cu)   # it includes mmq.cuh
+    set(_lamina_mmq_inst ${_lamina_tq_dir}/template-instances)
   endif()
   add_library(lamina_mmq STATIC src/prefill/moe_mmq.cu src/prefill/ggml_cuda_host.cu ${_lamina_quantize_cu})
   foreach(_t q2_0 iq1_s iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q3_k q4_k q5_k q6_k q5_0 q5_1 q8_0)
-    target_sources(lamina_mmq PRIVATE ${_lamina_mmq}/template-instances/mmq-instance-${_t}.cu)
+    target_sources(lamina_mmq PRIVATE ${_lamina_mmq_inst}/mmq-instance-${_t}.cu)
   endforeach()
   # NVFP4 and MXFP4 (Inkling 2 Mini's experts): their instances hold the RTX 50's FP4 tensor-core instructions,
   # which assemble for the arch-specific 12Xa alone, so these two files are built for 12Xa where the build names 12X
   # (llama.cpp's ggml-cuda rewrite).  12Xa runs on that compute capability alone: a build that names 12.0 with its PTX
   # (for later GPUs: the portable preset) takes 121a-real too, the DGX Spark's GB10 (CUDA 12.9 on, as llama.cpp's
   # releases); fp4_probe.cu, built the same way, tells the engine where the code does not load.
-  add_library(lamina_mmq_fp4 OBJECT ${_lamina_mmq}/template-instances/mmq-instance-mxfp4.cu
-                                    ${_lamina_mmq}/template-instances/mmq-instance-nvfp4.cu src/prefill/fp4_probe.cu)
+  add_library(lamina_mmq_fp4 OBJECT ${_lamina_mmq_inst}/mmq-instance-mxfp4.cu ${_lamina_mmq_inst}/mmq-instance-nvfp4.cu
+                                    src/prefill/fp4_probe.cu)
   set(_lamina_fp4_archs "")
   set(_lamina_fp4_later FALSE)
   foreach(_a ${CMAKE_CUDA_ARCHITECTURES})
@@ -804,7 +807,7 @@ if(LAMINA_ENABLE_CUDA)
   target_sources(lamina_mmq PRIVATE $<TARGET_OBJECTS:lamina_mmq_fp4>)
   if(LAMINA_TQ_OVERLAY_OK)
     foreach(_t tqp5 tqp6 tqp7)
-      target_sources(lamina_mmq PRIVATE ${_lamina_tq_dir}/template-instances/mmq-instance-${_t}.cu)
+      target_sources(lamina_mmq PRIVATE ${_lamina_mmq_inst}/mmq-instance-${_t}.cu)
     endforeach()
     target_include_directories(lamina_mmq BEFORE PRIVATE ${_lamina_tq_dir} ${_lamina_tq_dir}/include)
     target_compile_definitions(lamina_mmq PRIVATE LAMINA_MMQ_TQP=1)

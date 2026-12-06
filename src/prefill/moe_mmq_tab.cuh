@@ -18,7 +18,8 @@
 //      fastdiv(zt, channel_ratio), and the fastdiv(zt, channel_ratio)*stride_channel_x term leaves offset_x
 //      (stride_channel_x is still passed, unused); the fused path's and the scales' parameters are constants;
 //   2. the launcher raises the shared-memory limit of mul_mat_q_tab<type, J> only, and leaves out the force_tiling
-//      branch (GCN and CDNA alone), so no other kernel is instantiated.
+//      branch (GCN and CDNA alone), so no other kernel is instantiated; AMD's GPUs, not supported yet, would want it
+//      back (ggml's own launcher keeps it in a HIP build: cmake/lamina_ggml_tq_overlay.cmake).
 // The launch geometry (the tile specs, tiles, the stream-k grid and k split, the fixup) is computed from the same
 // mmq_args as upstream's, so every output tile is summed in the same order: the results are bitwise the same as
 // gathering the experts `stride_channel_x` apart (mmq_tab_parity checks it per type and J).
