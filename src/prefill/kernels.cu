@@ -1,7 +1,6 @@
 // src/prefill/kernels.cu - see include/lamina/prefill/kernels.hpp.
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
-#include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/gdn_norm.cuh"
 #include "lamina/kernels/launch.hpp"
@@ -57,7 +56,6 @@ template <int SH> struct Dims {
     static constexpr int FF_SH = (int) lamina::core::kCompiledShapes[SH].n_ff_shexp;      // the shared expert's
     static_assert(C == 2 * HK * S + HV * S && HV % HK == 0 && C % 256 == 0, "the GDN's heads and channels");
 };
-namespace ce = lamina::kernels::cpu;   // the experts' blob (cpu/expert.hpp)
 
 __device__ __forceinline__ uint16_t bf(float f) { return lamina::kernels::bf16_from_f32(f); }
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
@@ -421,37 +419,6 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
     }
     selected_sum = fmaxf(warp_sum(selected_sum), lamina::kernels::kF16MinNormal);
     if (lane < TOPK) wout[t * TOPK + lane] = selected / selected_sum;
-}
-// The CPU experts' blob (kernels/cpu/expert.hpp): gate/up codes [2 FF][ROW_GU B], down codes [H][ROW_D B], gate/up
-// scales [2 FF][SC_GU] f16, down scales [H][SC_D] f16; 2-bit codes, four a byte
-template <bool HALF>
-__global__ void blob_dequant_kernel(const uint8_t* __restrict__ blob, uint16_t* __restrict__ gu16,
-                                    uint16_t* __restrict__ d16) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // one thread per 4 weights (one code byte)
-    const int64_t n_gu = 2LL * ce::FF * ce::ROW_GU, n_d = (int64_t) ce::H * ce::ROW_D;
-    if (i < n_gu) {
-        const int64_t row = i / ce::ROW_GU, byte = i % ce::ROW_GU;
-        const uint8_t c = blob[row * ce::ROW_GU + byte];
-        const uint8_t* sp = blob + ce::O_GU_SCALES + (size_t) (row * ce::SC_GU + (byte * 4) / ce::QK) * 2;
-        const float d = __half2float(__ushort_as_half((uint16_t) (sp[0] | (sp[1] << 8))));
-        uint16_t* o = gu16 + row * ce::H + byte * 4;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const float v = (float) (((c >> (2 * k)) & 3) - 1) * d;
-            o[k] = HALF ? hf(v) : bf(v);
-        }
-    } else if (i < n_gu + n_d) {
-        const int64_t j = i - n_gu, row = j / ce::ROW_D, byte = j % ce::ROW_D;
-        const uint8_t c = blob[ce::O_D_CODES + row * ce::ROW_D + byte];
-        const uint8_t* sp = blob + ce::O_D_SCALES + (size_t) (row * ce::SC_D + (byte * 4) / ce::QK) * 2;
-        const float d = __half2float(__ushort_as_half((uint16_t) (sp[0] | (sp[1] << 8))));
-        uint16_t* o = d16 + row * ce::FF + byte * 4;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const float v = (float) (((c >> (2 * k)) & 3) - 1) * d;
-            o[k] = HALF ? hf(v) : bf(v);
-        }
-    }
 }
 template <int SH>
 __global__ void swiglu_il_kernel(const float* __restrict__ gu, uint16_t* __restrict__ h16, int64_t n) {
