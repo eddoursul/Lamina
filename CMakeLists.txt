@@ -630,12 +630,13 @@ target_link_libraries(lamina_kernels_cpu PUBLIC Threads::Threads)
 add_executable(pool_test tests/kernels/cpu/pool_test.cpp)
 target_link_libraries(pool_test PRIVATE lamina_kernels_cpu)
 
-# ---- the i-quant models' CPU experts (IQ2_XS / IQ3_XXS files) ----
+# ---- ggml ----
 #
 # The CPU computes a native expert with ggml-cpu's own dot products (`ggml_get_type_traits_cpu`), so an IQ
-# weight means exactly what it means in llama.cpp.  ggml is built static: a local tree with -DLAMINA_GGML_DIR=...,
-# otherwise third_party/ggml-src at the pinned commit (cmake/lamina_deps.cmake downloads it when it is not there).
-option(LAMINA_NATIVE_EXPERTS "Native (IQ) expert support through ggml-cpu" ON)
+# weight means exactly what it means in llama.cpp; the prompt path's MMQ, the image encoder's CPU path, the server's
+# text layer and the other model paths build on the same tree.  ggml is built static: a local tree with
+# -DLAMINA_GGML_DIR=..., otherwise third_party/ggml-src at the pinned commit (cmake/lamina_deps.cmake downloads it when
+# it is not there).
 set(LAMINA_GGML_DIR "" CACHE PATH
     "ggml tree to build: ggml-org/ggml's, or a llama.cpp checkout's (its ggml/) (empty: third_party/ggml-src at the pinned commit, downloaded when missing)")
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/lamina_deps.cmake)
@@ -670,332 +671,327 @@ if(NOT WIN32)
   endif()
 endif()
 
-if(LAMINA_NATIVE_EXPERTS)
-  enable_language(C)
-  set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-  set(GGML_STATIC ON CACHE BOOL "" FORCE)
-  set(GGML_CUDA OFF CACHE BOOL "" FORCE)
-  set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
-  set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
-  # ggml's CPU matrix products through its llamafile kernels, as llama.cpp's own top level turns them on (ggml's
-  # CMake alone leaves them off): the image encoder's CPU path computes with them (src/vision/ggml_encoder.cpp)
-  set(GGML_LLAMAFILE ON CACHE BOOL "" FORCE)
-  set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-  set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-  # no compiler launcher of ggml's choosing for every target (it sets one when it finds ccache):
-  # CMAKE_<LANG>_COMPILER_LAUNCHER names one
-  set(GGML_CCACHE OFF CACHE BOOL "" FORCE)
-  if(LAMINA_PORTABLE)
-    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/lamina_ggml_portable.cmake)
-    lamina_ggml_portable()
+enable_language(C)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(GGML_STATIC ON CACHE BOOL "" FORCE)
+set(GGML_CUDA OFF CACHE BOOL "" FORCE)
+set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
+# ggml's CPU matrix products through its llamafile kernels, as llama.cpp's own top level turns them on (ggml's
+# CMake alone leaves them off): the image encoder's CPU path computes with them (src/vision/ggml_encoder.cpp)
+set(GGML_LLAMAFILE ON CACHE BOOL "" FORCE)
+set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+# no compiler launcher of ggml's choosing for every target (it sets one when it finds ccache):
+# CMAKE_<LANG>_COMPILER_LAUNCHER names one
+set(GGML_CCACHE OFF CACHE BOOL "" FORCE)
+if(LAMINA_PORTABLE)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/lamina_ggml_portable.cmake)
+  lamina_ggml_portable()
+else()
+  set(GGML_NATIVE ON CACHE BOOL "" FORCE)
+endif()
+if(NOT LAMINA_GGML_DIR)
+  lamina_ggml(_lamina_ggml)
+elseif(EXISTS "${LAMINA_GGML_DIR}/ggml/include/ggml.h")   # a llama.cpp checkout
+  set(_lamina_ggml ${LAMINA_GGML_DIR}/ggml)
+else()
+  set(_lamina_ggml ${LAMINA_GGML_DIR})
+endif()
+# ggml's install rules are its libraries' and headers', none of Lamina's
+set(CMAKE_SKIP_INSTALL_RULES ON)
+set(CMAKE_PROJECT_ggml_INCLUDE_BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/cmake/lamina_ggml_policies.cmake)
+add_subdirectory(${_lamina_ggml} ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
+set(CMAKE_SKIP_INSTALL_RULES OFF)
+if(MSVC)   # ggml-cpu's `#pragma GCC unroll`, which cl does not know (C4068)
+  target_compile_options(ggml-cpu PRIVATE /wd4068)
+endif()
+# part of lamina_kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
+# one-pass static linking has no cycle to resolve)
+target_sources(lamina_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/tq_cpu.cpp)
+target_include_directories(lamina_kernels_cpu PRIVATE third_party/ggml third_party/ggml-tq)
+if(LAMINA_CPU_X86)
+  target_sources(lamina_kernels_cpu PRIVATE src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/iq_avx2.cpp
+                                           src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/q2_avx1.cpp
+                                           src/kernels/cpu/iq_avx1.cpp src/kernels/cpu/tq_avx2.cpp
+                                           src/kernels/cpu/tq_avx512.cpp)
+  if(MSVC)
+    set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    set_source_files_properties(src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    # older CPUs' kernels (AVX1, called behind cpu_avx1_ok() && !cpu_avx2_ok()): no FMA, no 256-bit integer ops
+    set_source_files_properties(src/kernels/cpu/q2_avx1.cpp src/kernels/cpu/iq_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
   else()
-    set(GGML_NATIVE ON CACHE BOOL "" FORCE)
+    set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS
+                                "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
+    set_source_files_properties(src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    set_source_files_properties(src/kernels/cpu/q2_avx1.cpp src/kernels/cpu/iq_avx1.cpp PROPERTIES COMPILE_OPTIONS
+                                "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
   endif()
-  if(NOT LAMINA_GGML_DIR)
-    lamina_ggml(_lamina_ggml)
-  elseif(EXISTS "${LAMINA_GGML_DIR}/ggml/include/ggml.h")   # a llama.cpp checkout
-    set(_lamina_ggml ${LAMINA_GGML_DIR}/ggml)
+  set_property(SOURCE src/kernels/cpu/iq_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS ${_lamina_avxvnni})
+endif()
+target_link_libraries(lamina_kernels_cpu PUBLIC ggml-cpu ggml-base)
+if(TARGET ple_reader_test)   # the PLE table's rows against ggml's to_float
+  target_link_libraries(ple_reader_test PRIVATE ggml-base)
+endif()
+target_link_libraries(gguf_reader_test PRIVATE ggml-base)   # ggml's type table
+target_compile_definitions(gguf_reader_test PRIVATE LAMINA_GGUF_TEST_GGML=1)
+if(LAMINA_CPU_X86)
+  # the programs' CPU check at their start (src/platform/cpu_floor.cpp): this CPU meets the build's floor, and
+  # LAMINA_FORCE_ISA, which caps the engine's own probes, leaves it alone
+  add_executable(cpu_floor_test tests/core/cpu_floor_test.cpp)
+  target_link_libraries(cpu_floor_test PRIVATE lamina_kernels_cpu)
+  add_test(NAME cpu_floor_test COMMAND cpu_floor_test)
+  # the AVX-2 expert kernels' variants (iq_avx2.cpp, q2_avx2.cpp; with AVX-VNNI where the CPU has it) bit for bit
+  # against each other at 1..8 tokens and against ggml-cpu's dot, on random blocks; --bench: ms per expert on one
+  # thread, the weights streamed from DRAM
+  add_executable(iq_avx2_parity tests/kernels/cpu/iq_avx2_parity.cpp)
+  target_link_libraries(iq_avx2_parity PRIVATE lamina_kernels_cpu)
+  add_test(NAME iq_avx2_parity COMMAND iq_avx2_parity)
+  # the AVX-2 Q8_K activation quantizer against ggml's, byte for byte (--bench: its time)
+  add_executable(q8k_quant_parity tests/kernels/cpu/q8k_quant_parity.cpp)
+  target_link_libraries(q8k_quant_parity PRIVATE lamina_kernels_cpu)
+  add_test(NAME q8k_quant_parity COMMAND q8k_quant_parity)
+  # the weights' Q8_0 quantizer (kernels/cpu/q8_0_rows) against ggml_quantize_chunk, byte for byte
+  add_executable(q8_0_rows_test tests/kernels/cpu/q8_0_rows_test.cpp)
+  target_link_libraries(q8_0_rows_test PRIVATE lamina_kernels_cpu)
+  add_test(NAME q8_0_rows_test COMMAND q8_0_rows_test)
+  # f16_bits.hpp's conversions against the CPU's F16C over every fp16 and every f32 pattern, and dequant.hpp's
+  add_executable(f16_bits_test tests/kernels/f16_bits_test.cpp)
+  target_include_directories(f16_bits_test PRIVATE include)
+  add_test(NAME f16_bits_test COMMAND f16_bits_test)
+endif()
+if(LAMINA_ENABLE_CUDA)
+  # llama.cpp's MMQ kernels (ggml-cuda, MIT) for the prompt path's experts, from the same ggml tree: mmq.cuh's
+  # instances for the expert types of ISTA-DASLab's and unsloth's files and the quantizer, with the few host
+  # symbols of ggml-cuda.cu they use in src/prefill/ggml_cuda_host.cu
+  set(_lamina_gg ${_lamina_ggml})
+  set(_lamina_mmq ${_lamina_gg}/src/ggml-cuda)
+  # Gyro-L's trellis types: an overlay of the pinned ggml-cuda headers, written at configure time
+  # (cmake/lamina_ggml_tq_overlay.cmake); off with a message on another ggml tree (its prompts then read in FP16)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/lamina_ggml_tq_overlay.cmake)
+  set(_lamina_tq_dir ${CMAKE_BINARY_DIR}/ggml-tq-overlay)
+  lamina_ggml_tq_overlay(${_lamina_gg} ${_lamina_tq_dir})
+  set(_lamina_quantize_cu ${_lamina_mmq}/quantize.cu)
+  if(LAMINA_TQ_OVERLAY_OK)
+    set(_lamina_quantize_cu ${_lamina_tq_dir}/quantize.cu)   # it includes mmq.cuh
+  endif()
+  add_library(lamina_mmq STATIC src/prefill/moe_mmq.cu src/prefill/ggml_cuda_host.cu ${_lamina_quantize_cu})
+  foreach(_t q2_0 iq1_s iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q3_k q4_k q5_k q6_k q5_0 q5_1 q8_0)
+    target_sources(lamina_mmq PRIVATE ${_lamina_mmq}/template-instances/mmq-instance-${_t}.cu)
+  endforeach()
+  # NVFP4 and MXFP4 (Inkling 2 Mini's experts): their instances hold the RTX 50's FP4 tensor-core instructions,
+  # which assemble for the arch-specific 12Xa alone, so these two files are built for 12Xa where the build names 12X
+  # (llama.cpp's ggml-cuda rewrite).  12Xa runs on that compute capability alone: a build that names 12.0 with its PTX
+  # (for later GPUs: the portable preset) takes 121a-real too, the DGX Spark's GB10 (CUDA 12.9 on, as llama.cpp's
+  # releases); fp4_probe.cu, built the same way, tells the engine where the code does not load.
+  add_library(lamina_mmq_fp4 OBJECT ${_lamina_mmq}/template-instances/mmq-instance-mxfp4.cu
+                                    ${_lamina_mmq}/template-instances/mmq-instance-nvfp4.cu src/prefill/fp4_probe.cu)
+  set(_lamina_fp4_archs "")
+  set(_lamina_fp4_later FALSE)
+  foreach(_a ${CMAKE_CUDA_ARCHITECTURES})
+    if(_a MATCHES "^120(-virtual)?$")
+      set(_lamina_fp4_later TRUE)
+    endif()
+    string(REGEX REPLACE "^(12[0-9])((-real|-virtual)?)$" "\\1a\\2" _a "${_a}")
+    list(APPEND _lamina_fp4_archs ${_a})
+  endforeach()
+  if(_lamina_fp4_later AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9
+     AND NOT "121a-real" IN_LIST _lamina_fp4_archs AND NOT "121a" IN_LIST _lamina_fp4_archs)
+    list(APPEND _lamina_fp4_archs 121a-real)
+  endif()
+  set_target_properties(lamina_mmq_fp4 PROPERTIES CUDA_ARCHITECTURES "${_lamina_fp4_archs}")
+  target_sources(lamina_mmq PRIVATE $<TARGET_OBJECTS:lamina_mmq_fp4>)
+  if(LAMINA_TQ_OVERLAY_OK)
+    foreach(_t tqp5 tqp6 tqp7)
+      target_sources(lamina_mmq PRIVATE ${_lamina_tq_dir}/template-instances/mmq-instance-${_t}.cu)
+    endforeach()
+    target_include_directories(lamina_mmq BEFORE PRIVATE ${_lamina_tq_dir} ${_lamina_tq_dir}/include)
+    target_compile_definitions(lamina_mmq PRIVATE LAMINA_MMQ_TQP=1)
+    target_include_directories(lamina_mmq_fp4 BEFORE PRIVATE ${_lamina_tq_dir} ${_lamina_tq_dir}/include)
+  endif()
+  # MMQ with a pointer per expert (src/prefill/moe_mmq_tab.cuh, upstream's copy of mmq.cuh's scheduler): the prompt
+  # experts read in place.  The copy mirrors mmq.cuh from mul_mat_q_process_tile through mul_mat_q_case; another
+  # ggml tree (another fingerprint of that text) leaves it out, and the experts are gathered as before.  The
+  # gate/up and down types of ISTA-DASLab's IQ3_S and unsloth's files, one TU each.
+  file(READ ${_lamina_mmq}/mmq.cuh _lamina_mmq_src)
+  string(REPLACE "\r\n" "\n" _lamina_mmq_src "${_lamina_mmq_src}")
+  string(FIND "${_lamina_mmq_src}" "static __device__ __forceinline__ void mul_mat_q_process_tile" _lamina_tab_a)
+  string(FIND "${_lamina_mmq_src}" "#define DECL_MMQ_CASE" _lamina_tab_b)
+  set(_lamina_tab_hash "")
+  if(_lamina_tab_a GREATER -1 AND _lamina_tab_b GREATER _lamina_tab_a)
+    math(EXPR _lamina_tab_len "${_lamina_tab_b} - ${_lamina_tab_a}")
+    string(SUBSTRING "${_lamina_mmq_src}" ${_lamina_tab_a} ${_lamina_tab_len} _lamina_tab_region)
+    string(SHA256 _lamina_tab_hash "${_lamina_tab_region}")
+  endif()
+  unset(_lamina_mmq_src)
+  unset(_lamina_tab_region)
+  if(_lamina_tab_hash STREQUAL "1d00d9d32b336a6dc4b965db2a9f28c9547c6c83b106b63966c01fd1d0c68cfc")   # ggml 4b326040
+    set(_lamina_tab_cuh ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/moe_mmq_tab.cuh)
+    set(_lamina_tab_types iq2_s iq3_xxs iq3_s iq4_xs q4_k q5_k q2_0 iq4_nl q5_0 q5_1 q8_0)
+    if(LAMINA_TQ_OVERLAY_OK)
+      list(APPEND _lamina_tab_types tqp5 tqp6 tqp7)
+    endif()
+    foreach(_t ${_lamina_tab_types})
+      string(TOUPPER ${_t} _lamina_tab_T)
+      configure_file(src/prefill/mmq_tab_instance.cu.in ${CMAKE_BINARY_DIR}/mmq_tab/mmq-tab-${_t}.cu @ONLY)
+      target_sources(lamina_mmq PRIVATE ${CMAKE_BINARY_DIR}/mmq_tab/mmq-tab-${_t}.cu)
+    endforeach()
+    target_compile_definitions(lamina_mmq PRIVATE LAMINA_MMQ_TAB=1)
   else()
-    set(_lamina_ggml ${LAMINA_GGML_DIR})
+    message(STATUS "pointer-table MMQ left out: mmq.cuh's scheduler differs from the mirrored one (${_lamina_tab_hash})")
   endif()
-  # ggml's install rules are its libraries' and headers', none of Lamina's
-  set(CMAKE_SKIP_INSTALL_RULES ON)
-  set(CMAKE_PROJECT_ggml_INCLUDE_BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/cmake/lamina_ggml_policies.cmake)
-  add_subdirectory(${_lamina_ggml} ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
-  set(CMAKE_SKIP_INSTALL_RULES OFF)
-  if(MSVC)   # ggml-cpu's `#pragma GCC unroll`, which cl does not know (C4068)
-    target_compile_options(ggml-cpu PRIVATE /wd4068)
+  target_include_directories(lamina_mmq PRIVATE ${_lamina_gg}/include ${_lamina_gg}/src ${_lamina_mmq}
+                             PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_options(lamina_mmq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
+  target_include_directories(lamina_mmq_fp4 PRIVATE ${_lamina_gg}/include ${_lamina_gg}/src ${_lamina_mmq})
+  target_compile_options(lamina_mmq_fp4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
+  if(MSVC)
+    target_compile_options(lamina_mmq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
+    target_compile_options(lamina_mmq_fp4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
   endif()
-  # part of lamina_kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
-  # one-pass static linking has no cycle to resolve)
-  target_sources(lamina_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/tq_cpu.cpp)
-  target_include_directories(lamina_kernels_cpu PRIVATE third_party/ggml third_party/ggml-tq)
-  if(LAMINA_CPU_X86)
-    target_sources(lamina_kernels_cpu PRIVATE src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/iq_avx2.cpp
-                                             src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/q2_avx1.cpp
-                                             src/kernels/cpu/iq_avx1.cpp src/kernels/cpu/tq_avx2.cpp
-                                             src/kernels/cpu/tq_avx512.cpp)
-    if(MSVC)
-      set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
-      set_source_files_properties(src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-      set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-      # older CPUs' kernels (AVX1, called behind cpu_avx1_ok() && !cpu_avx2_ok()): no FMA, no 256-bit integer ops
-      set_source_files_properties(src/kernels/cpu/q2_avx1.cpp src/kernels/cpu/iq_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
-    else()
-      set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS
-                                  "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
-      set_source_files_properties(src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
-      set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
-      set_source_files_properties(src/kernels/cpu/q2_avx1.cpp src/kernels/cpu/iq_avx1.cpp PROPERTIES COMPILE_OPTIONS
-                                  "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
+  # ggml-cuda's headers name a few of cuBLAS's types and functions (a handle its context could make); the engine
+  # calls none of them and links no cuBLAS.  A CUDA toolkit installed without it (NVIDIA's redistributable
+  # components: the build needs nvcc, the runtime and their headers) gets those declarations from
+  # src/prefill/cublas_names; one that has cublas_v2.h uses its own.
+  set(_lamina_cublas_h OFF)
+  foreach(_d ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    if(EXISTS "${_d}/cublas_v2.h")
+      set(_lamina_cublas_h ON)
     endif()
-    set_property(SOURCE src/kernels/cpu/iq_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS ${_lamina_avxvnni})
+  endforeach()
+  if(NOT _lamina_cublas_h OR LAMINA_CUBLAS_NAMES)
+    message(STATUS "Lamina: cuBLAS's names for ggml-cuda's headers from src/prefill/cublas_names")
+    target_include_directories(lamina_mmq PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/cublas_names)
+    target_include_directories(lamina_mmq_fp4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/cublas_names)
   endif()
-  target_link_libraries(lamina_kernels_cpu PUBLIC ggml-cpu ggml-base)
-  target_compile_definitions(lamina_kernels_cpu PUBLIC LAMINA_NATIVE_EXPERTS=1)
-  if(TARGET ple_reader_test)   # the PLE table's rows against ggml's to_float
-    target_link_libraries(ple_reader_test PRIVATE ggml-base)
-    target_compile_definitions(ple_reader_test PRIVATE LAMINA_NATIVE_EXPERTS=1)
-  endif()
-  target_link_libraries(gguf_reader_test PRIVATE ggml-base)   # ggml's type table
-  target_compile_definitions(gguf_reader_test PRIVATE LAMINA_GGUF_TEST_GGML=1)
-  if(LAMINA_CPU_X86)
-    # the programs' CPU check at their start (src/platform/cpu_floor.cpp): this CPU meets the build's floor, and
-    # LAMINA_FORCE_ISA, which caps the engine's own probes, leaves it alone
-    add_executable(cpu_floor_test tests/core/cpu_floor_test.cpp)
-    target_link_libraries(cpu_floor_test PRIVATE lamina_kernels_cpu)
-    add_test(NAME cpu_floor_test COMMAND cpu_floor_test)
-    # the AVX-2 expert kernels' variants (iq_avx2.cpp, q2_avx2.cpp; with AVX-VNNI where the CPU has it) bit for bit
-    # against each other at 1..8 tokens and against ggml-cpu's dot, on random blocks; --bench: ms per expert on one
-    # thread, the weights streamed from DRAM
-    add_executable(iq_avx2_parity tests/kernels/cpu/iq_avx2_parity.cpp)
-    target_link_libraries(iq_avx2_parity PRIVATE lamina_kernels_cpu)
-    add_test(NAME iq_avx2_parity COMMAND iq_avx2_parity)
-    # the AVX-2 Q8_K activation quantizer against ggml's, byte for byte (--bench: its time)
-    add_executable(q8k_quant_parity tests/kernels/cpu/q8k_quant_parity.cpp)
-    target_link_libraries(q8k_quant_parity PRIVATE lamina_kernels_cpu)
-    add_test(NAME q8k_quant_parity COMMAND q8k_quant_parity)
-    # the weights' Q8_0 quantizer (kernels/cpu/q8_0_rows) against ggml_quantize_chunk, byte for byte
-    add_executable(q8_0_rows_test tests/kernels/cpu/q8_0_rows_test.cpp)
-    target_link_libraries(q8_0_rows_test PRIVATE lamina_kernels_cpu)
-    add_test(NAME q8_0_rows_test COMMAND q8_0_rows_test)
-    # f16_bits.hpp's conversions against the CPU's F16C over every fp16 and every f32 pattern, and dequant.hpp's
-    add_executable(f16_bits_test tests/kernels/f16_bits_test.cpp)
-    target_include_directories(f16_bits_test PRIVATE include)
-    add_test(NAME f16_bits_test COMMAND f16_bits_test)
-  endif()
-  if(LAMINA_ENABLE_CUDA)
-    # llama.cpp's MMQ kernels (ggml-cuda, MIT) for the prompt path's experts, from the same ggml tree: mmq.cuh's
-    # instances for the expert types of ISTA-DASLab's and unsloth's files and the quantizer, with the few host
-    # symbols of ggml-cuda.cu they use in src/prefill/ggml_cuda_host.cu
-    set(_lamina_gg ${_lamina_ggml})
-    set(_lamina_mmq ${_lamina_gg}/src/ggml-cuda)
-    # Gyro-L's trellis types: an overlay of the pinned ggml-cuda headers, written at configure time
-    # (cmake/lamina_ggml_tq_overlay.cmake); off with a message on another ggml tree (its prompts then read in FP16)
-    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/lamina_ggml_tq_overlay.cmake)
-    set(_lamina_tq_dir ${CMAKE_BINARY_DIR}/ggml-tq-overlay)
-    lamina_ggml_tq_overlay(${_lamina_gg} ${_lamina_tq_dir})
-    set(_lamina_quantize_cu ${_lamina_mmq}/quantize.cu)
-    if(LAMINA_TQ_OVERLAY_OK)
-      set(_lamina_quantize_cu ${_lamina_tq_dir}/quantize.cu)   # it includes mmq.cuh
-    endif()
-    add_library(lamina_mmq STATIC src/prefill/moe_mmq.cu src/prefill/ggml_cuda_host.cu ${_lamina_quantize_cu})
-    foreach(_t q2_0 iq1_s iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q3_k q4_k q5_k q6_k q5_0 q5_1 q8_0)
-      target_sources(lamina_mmq PRIVATE ${_lamina_mmq}/template-instances/mmq-instance-${_t}.cu)
-    endforeach()
-    # NVFP4 and MXFP4 (Inkling 2 Mini's experts): their instances hold the RTX 50's FP4 tensor-core instructions,
-    # which assemble for the arch-specific 12Xa alone, so these two files are built for 12Xa where the build names 12X
-    # (llama.cpp's ggml-cuda rewrite).  12Xa runs on that compute capability alone: a build that names 12.0 with its PTX
-    # (for later GPUs: the portable preset) takes 121a-real too, the DGX Spark's GB10 (CUDA 12.9 on, as llama.cpp's
-    # releases); fp4_probe.cu, built the same way, tells the engine where the code does not load.
-    add_library(lamina_mmq_fp4 OBJECT ${_lamina_mmq}/template-instances/mmq-instance-mxfp4.cu
-                                      ${_lamina_mmq}/template-instances/mmq-instance-nvfp4.cu src/prefill/fp4_probe.cu)
-    set(_lamina_fp4_archs "")
-    set(_lamina_fp4_later FALSE)
-    foreach(_a ${CMAKE_CUDA_ARCHITECTURES})
-      if(_a MATCHES "^120(-virtual)?$")
-        set(_lamina_fp4_later TRUE)
-      endif()
-      string(REGEX REPLACE "^(12[0-9])((-real|-virtual)?)$" "\\1a\\2" _a "${_a}")
-      list(APPEND _lamina_fp4_archs ${_a})
-    endforeach()
-    if(_lamina_fp4_later AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9
-       AND NOT "121a-real" IN_LIST _lamina_fp4_archs AND NOT "121a" IN_LIST _lamina_fp4_archs)
-      list(APPEND _lamina_fp4_archs 121a-real)
-    endif()
-    set_target_properties(lamina_mmq_fp4 PROPERTIES CUDA_ARCHITECTURES "${_lamina_fp4_archs}")
-    target_sources(lamina_mmq PRIVATE $<TARGET_OBJECTS:lamina_mmq_fp4>)
-    if(LAMINA_TQ_OVERLAY_OK)
-      foreach(_t tqp5 tqp6 tqp7)
-        target_sources(lamina_mmq PRIVATE ${_lamina_tq_dir}/template-instances/mmq-instance-${_t}.cu)
-      endforeach()
-      target_include_directories(lamina_mmq BEFORE PRIVATE ${_lamina_tq_dir} ${_lamina_tq_dir}/include)
-      target_compile_definitions(lamina_mmq PRIVATE LAMINA_MMQ_TQP=1)
-      target_include_directories(lamina_mmq_fp4 BEFORE PRIVATE ${_lamina_tq_dir} ${_lamina_tq_dir}/include)
-    endif()
-    # MMQ with a pointer per expert (src/prefill/moe_mmq_tab.cuh, upstream's copy of mmq.cuh's scheduler): the prompt
-    # experts read in place.  The copy mirrors mmq.cuh from mul_mat_q_process_tile through mul_mat_q_case; another
-    # ggml tree (another fingerprint of that text) leaves it out, and the experts are gathered as before.  The
-    # gate/up and down types of ISTA-DASLab's IQ3_S and unsloth's files, one TU each.
-    file(READ ${_lamina_mmq}/mmq.cuh _lamina_mmq_src)
-    string(REPLACE "\r\n" "\n" _lamina_mmq_src "${_lamina_mmq_src}")
-    string(FIND "${_lamina_mmq_src}" "static __device__ __forceinline__ void mul_mat_q_process_tile" _lamina_tab_a)
-    string(FIND "${_lamina_mmq_src}" "#define DECL_MMQ_CASE" _lamina_tab_b)
-    set(_lamina_tab_hash "")
-    if(_lamina_tab_a GREATER -1 AND _lamina_tab_b GREATER _lamina_tab_a)
-      math(EXPR _lamina_tab_len "${_lamina_tab_b} - ${_lamina_tab_a}")
-      string(SUBSTRING "${_lamina_mmq_src}" ${_lamina_tab_a} ${_lamina_tab_len} _lamina_tab_region)
-      string(SHA256 _lamina_tab_hash "${_lamina_tab_region}")
-    endif()
-    unset(_lamina_mmq_src)
-    unset(_lamina_tab_region)
-    if(_lamina_tab_hash STREQUAL "1d00d9d32b336a6dc4b965db2a9f28c9547c6c83b106b63966c01fd1d0c68cfc")   # ggml 4b326040
-      set(_lamina_tab_cuh ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/moe_mmq_tab.cuh)
-      set(_lamina_tab_types iq2_s iq3_xxs iq3_s iq4_xs q4_k q5_k q2_0 iq4_nl q5_0 q5_1 q8_0)
-      if(LAMINA_TQ_OVERLAY_OK)
-        list(APPEND _lamina_tab_types tqp5 tqp6 tqp7)
-      endif()
-      foreach(_t ${_lamina_tab_types})
-        string(TOUPPER ${_t} _lamina_tab_T)
-        configure_file(src/prefill/mmq_tab_instance.cu.in ${CMAKE_BINARY_DIR}/mmq_tab/mmq-tab-${_t}.cu @ONLY)
-        target_sources(lamina_mmq PRIVATE ${CMAKE_BINARY_DIR}/mmq_tab/mmq-tab-${_t}.cu)
-      endforeach()
-      target_compile_definitions(lamina_mmq PRIVATE LAMINA_MMQ_TAB=1)
-    else()
-      message(STATUS "pointer-table MMQ left out: mmq.cuh's scheduler differs from the mirrored one (${_lamina_tab_hash})")
-    endif()
-    target_include_directories(lamina_mmq PRIVATE ${_lamina_gg}/include ${_lamina_gg}/src ${_lamina_mmq}
-                               PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_compile_options(lamina_mmq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
-    target_include_directories(lamina_mmq_fp4 PRIVATE ${_lamina_gg}/include ${_lamina_gg}/src ${_lamina_mmq})
-    target_compile_options(lamina_mmq_fp4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
-    if(MSVC)
-      target_compile_options(lamina_mmq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
-      target_compile_options(lamina_mmq_fp4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
-    endif()
-    # ggml-cuda's headers name a few of cuBLAS's types and functions (a handle its context could make); the engine
-    # calls none of them and links no cuBLAS.  A CUDA toolkit installed without it (NVIDIA's redistributable
-    # components: the build needs nvcc, the runtime and their headers) gets those declarations from
-    # src/prefill/cublas_names; one that has cublas_v2.h uses its own.
-    set(_lamina_cublas_h OFF)
-    foreach(_d ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-      if(EXISTS "${_d}/cublas_v2.h")
-        set(_lamina_cublas_h ON)
-      endif()
-    endforeach()
-    if(NOT _lamina_cublas_h OR LAMINA_CUBLAS_NAMES)
-      message(STATUS "Lamina: cuBLAS's names for ggml-cuda's headers from src/prefill/cublas_names")
-      target_include_directories(lamina_mmq PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/cublas_names)
-      target_include_directories(lamina_mmq_fp4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/cublas_names)
-    endif()
-    target_link_libraries(lamina_mmq PUBLIC ggml-base CUDA::cudart_static)
-    target_link_libraries(lamina_mmq_fp4 PRIVATE ggml-base)
-    target_link_libraries(lamina_prefill PUBLIC lamina_mmq)
-    target_link_libraries(lamina_engine PUBLIC lamina_mmq)   # the verify window's projections at 7-8 tokens
+  target_link_libraries(lamina_mmq PUBLIC ggml-base CUDA::cudart_static)
+  target_link_libraries(lamina_mmq_fp4 PRIVATE ggml-base)
+  target_link_libraries(lamina_prefill PUBLIC lamina_mmq)
+  target_link_libraries(lamina_engine PUBLIC lamina_mmq)   # the verify window's projections at 7-8 tokens
 
-    # ---- lamina_vision: the image encoder (include/lamina/vision), a part of lamina ----
-    # A picture's rows from a model's projector file: on a GPU the engine's own kernels (cuda_encoder.cu: tensor-core
-    # products, MMQ for a Q8_0 projector, a tensor-core attention kernel), on the CPU a ggml graph on ggml's CPU
-    # backend (ggml_encoder.cpp); pictures decoded by stb_image (third_party/stb).  LAMINA_BUILD_VISION=OFF
-    # leaves it out: such a server reads no pictures, and refuses a config that has a "vision" section.
-    option(LAMINA_BUILD_VISION "build the image encoder into lamina" ON)
-    if(LAMINA_BUILD_VISION)
-      # libwebp's decoder (BSD-3-Clause; third_party/libwebp/VERSION.txt): WebP pictures, still and animated.  Its own
-      # SIMD choice (cpu.h): SSE2 on x86-64 and NEON on arm64 always, SSE4.1 and AVX2 under MSVC by the CPU at run
-      # time; its warnings are not the build's
-      enable_language(C)
-      file(GLOB _lamina_webp_c CONFIGURE_DEPENDS third_party/libwebp/src/*/*.c)
-      add_library(lamina_webp STATIC ${_lamina_webp_c})
-      target_include_directories(lamina_webp SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libwebp)
-      add_library(lamina_vision STATIC src/vision/image.cpp src/vision/projector.cpp src/vision/video.cpp src/vision/ggml_encoder.cpp
-                                       src/vision/encoder.cpp src/vision/cuda_encoder.cu src/vision/webp.cpp)
-      target_include_directories(lamina_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-      # vendored headers: their warnings are not the build's (stb_image's code compiles in these files)
-      target_include_directories(lamina_vision SYSTEM PRIVATE third_party/stb)
-      target_link_libraries(lamina_vision PUBLIC lamina_mmq lamina_kernels lamina_kernels_cpu ggml CUDA::cudart_static
-                                          PRIVATE lamina_webp)
-      # the encoder as a program over picture files (READY, ENC <picture> <rows file>), for comparing its rows
-      add_executable(vision_rows tools/vision/vision_rows.cpp)
-      target_link_libraries(vision_rows PRIVATE lamina_vision)
-    endif()
-    # the prompt path's routed-expert products by format at the engine's shapes (a bench, not a test)
-    add_executable(mmq_expert_bench tests/prefill/mmq_expert_bench.cpp)
-    target_include_directories(mmq_expert_bench PRIVATE ${_lamina_gg}/include)
-    target_link_libraries(mmq_expert_bench PRIVATE lamina_mmq lamina_kernels CUDA::cudart_static)
-    # the prompt experts' q8_1 inputs in one kernel each, byte for byte the pairs they replace (--bench: both forms)
-    add_executable(mmq_quant_parity tests/prefill/mmq_quant_parity.cu)
-    target_include_directories(mmq_quant_parity PRIVATE ${_lamina_gg}/include)
-    target_link_libraries(mmq_quant_parity PRIVATE lamina_prefill lamina_mmq CUDA::cudart_static)
-    add_test(NAME mmq_quant_parity COMMAND mmq_quant_parity)
-    # the prompt experts' gate/up product read in place (the pointer-table MMQ) byte for byte the gathered one
-    add_executable(mmq_tab_parity tests/prefill/mmq_tab_parity.cu)
-    target_include_directories(mmq_tab_parity PRIVATE ${_lamina_gg}/include)
-    target_link_libraries(mmq_tab_parity PRIVATE lamina_mmq CUDA::cudart_static)
-    add_test(NAME mmq_tab_parity COMMAND mmq_tab_parity)
-    set_tests_properties(mmq_tab_parity PROPERTIES SKIP_RETURN_CODE 77)
-    # an MMQ MoE launch's reads of its row map stay within mmq::ids_table_rows: each map ends at an address that is
-    # not mapped (lamina_engine's VmmRange), where a read past it faults
-    add_executable(mmq_ident_margin tests/prefill/mmq_ident_margin.cu)
-    target_include_directories(mmq_ident_margin PRIVATE ${_lamina_gg}/include)
-    target_link_libraries(mmq_ident_margin PRIVATE lamina_mmq lamina_engine CUDA::cudart_static)
-    add_test(NAME mmq_ident_margin COMMAND mmq_ident_margin)
-    set_tests_properties(mmq_ident_margin PROPERTIES SKIP_RETURN_CODE 77)
-    add_executable(native_expert_parity tests/kernels/native_expert_parity.cpp)
-    target_include_directories(native_expert_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-    target_link_libraries(native_expert_parity PRIVATE lamina_engine lamina_kernels lamina_kernels_cpu lamina_artifact
-                          CUDA::cudart_static)
-    add_test(NAME native_expert_parity_k_quants COMMAND native_expert_parity --synthetic q4_K/q5_1 q5_K/q8_0)
-    add_test(NAME native_expert_parity_q5_0 COMMAND native_expert_parity --synthetic iq4_xs/q5_0 iq3_xxs/q5_0 iq2_s/q5_0)
-    add_test(NAME native_expert_parity_trellis COMMAND native_expert_parity --synthetic tqp5/tqp5 tqp6/tqp6 tqp7/tqp7)
-    add_test(NAME native_expert_parity_fp_rows COMMAND native_expert_parity --synthetic nvfp4/nvfp4 mxfp4/mxfp4 bf16/bf16)
-    # --expert-math exact's expf: the CPU pool's (lamina_kernels_cpu) against the GPU's, over every float
-    add_executable(swiglu_expf_parity tests/kernels/swiglu_expf_parity.cu)
-    target_link_libraries(swiglu_expf_parity PRIVATE lamina_kernels_cpu CUDA::cudart_static)
-    add_test(NAME swiglu_expf_parity COMMAND swiglu_expf_parity)
-    # The grouped native expert kernels against the ones they replaced, kept in the test: bitwise (synthetic experts).
-    add_executable(expert_grouped_parity tests/kernels/expert_grouped_parity.cu)
-    target_include_directories(expert_grouped_parity PRIVATE third_party/ggml third_party/ggml-tq src/kernels/cuda)
-    target_link_libraries(expert_grouped_parity PRIVATE lamina_kernels lamina_kernels_cpu CUDA::cudart_static)
-    add_test(NAME expert_grouped_parity COMMAND expert_grouped_parity)
-    # NVFP4 matrices against halves on the FP16 tensor cores (a prompt chunk's experts), against the host's sums.
-    add_executable(nvfp4_gemm_parity tests/kernels/nvfp4_gemm_parity.cu)
-    target_link_libraries(nvfp4_gemm_parity PRIVATE lamina_kernels CUDA::cudart_static)
-    add_test(NAME nvfp4_gemm_parity COMMAND nvfp4_gemm_parity)
-
-    # Qwen3.6-35B-A3B (GGUF architecture qwen35moe): its own engine path, a library `lamina-engine` switches to for
-    # such a model (the family switch at the top of its main) and lamina-q36 wraps on its own; the experts that do not
-    # fit in VRAM run on the CPU pool.  lamina-q36ref: the reference path tools/qwen35/ checks against llama.cpp.
-    add_library(lamina_qwen35 STATIC src/qwen35/q36_engine.cu src/qwen35/q36_engine.cpp
-                src/qwen35/q36_serve.cpp src/qwen35/q36_load.cpp)
-    target_include_directories(lamina_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-                               PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-    target_link_libraries(lamina_qwen35 PRIVATE lamina_prefill lamina_kernels lamina_kernels_cpu lamina_serve_io
-                          lamina_spec CUDA::cudart_static)
-    target_compile_definitions(lamina_qwen35 PRIVATE LAMINA_Q36_CPU_POOL=1)
-    add_executable(lamina-q36 src/qwen35/q36_main.cpp)
-    target_link_libraries(lamina-q36 PRIVATE lamina_qwen35 CUDA::cudart_static)
-    target_link_libraries(lamina_program PUBLIC lamina_qwen35)
-    target_compile_definitions(lamina_program PRIVATE LAMINA_HAVE_QWEN35=1)
-    add_executable(lamina-q36ref src/qwen35/q36ref.cu)
-    target_include_directories(lamina-q36ref PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_link_libraries(lamina-q36ref PRIVATE lamina_kernels CUDA::cudart_static)
-
-    # A safetensors file's header and tensors: the checkpoints' drafters (Hy4-flash's DFly2, Inkling 2's mtp.safetensors)
-    add_library(lamina_safetensors STATIC src/core/safetensors.cpp)
-    target_include_directories(lamina_safetensors PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_link_libraries(lamina_safetensors PRIVATE nlohmann)
-
-    # Hy4-flash (GGUF architecture hy_v4_flash): its own engine path, a library `lamina-engine` switches to for such a
-    # model as it does for Qwen3.6, and lamina-hy4 wraps on its own.  Fast math as ggml-cuda (llama.cpp's PR, the
-    # reference).
-    add_library(lamina_hy4 STATIC src/hy4/hy4_engine.cu src/hy4/hy4_engine.cpp src/hy4/hy4_slots.cpp
-                src/hy4/hy4_serve.cpp src/hy4/hy4_load.cpp src/hy4/hy4_dfly_file.cpp)
-    target_include_directories(lamina_hy4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-                               PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-    target_link_libraries(lamina_hy4 PRIVATE lamina_core lamina_kernels lamina_kernels_cpu lamina_serve_io lamina_spec
-                          lamina_engine lamina_mmq lamina_safetensors nlohmann CUDA::cudart_static)
-    target_compile_options(lamina_hy4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
-    add_executable(lamina-hy4 src/hy4/hy4_main.cpp)
-    target_link_libraries(lamina-hy4 PRIVATE lamina_hy4 CUDA::cudart_static)
-    target_link_libraries(lamina_program PUBLIC lamina_hy4)
-    target_compile_definitions(lamina_program PRIVATE LAMINA_HAVE_HY4=1)
-
-    # Inkling 2 (GGUF architectures inkling2 and inkling2_loop): its own engine path, a library `lamina-engine` switches
-    # to for such a model, and lamina-inkling2 wraps on its own.  Fast math as ggml-cuda (llama.cpp, the reference).
-    add_library(lamina_inkling2 STATIC src/inkling2/inkling2_engine.cu src/inkling2/inkling2_engine.cpp
-                src/inkling2/inkling2_cards.cpp src/inkling2/inkling2_experts.cpp
-                src/inkling2/inkling2_lots.cpp src/inkling2/inkling2_state.cpp
-                src/inkling2/inkling2_serve.cpp src/inkling2/inkling2_marks.cpp src/inkling2/inkling2_load.cpp)
-    target_include_directories(lamina_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-                               PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-    target_link_libraries(lamina_inkling2 PRIVATE lamina_core lamina_engine lamina_kernels lamina_kernels_cpu
-                          lamina_serve_io lamina_cards lamina_mmq lamina_spec lamina_safetensors CUDA::cudart_static)
-    target_compile_options(lamina_inkling2 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
-    add_executable(lamina-inkling2 src/inkling2/inkling2_main.cpp)
-    target_link_libraries(lamina-inkling2 PRIVATE lamina_inkling2 CUDA::cudart_static)
-    target_link_libraries(lamina_program PUBLIC lamina_inkling2)
-    target_compile_definitions(lamina_program PRIVATE LAMINA_HAVE_INKLING2=1)
+  # ---- lamina_vision: the image encoder (include/lamina/vision), a part of lamina ----
+  # A picture's rows from a model's projector file: on a GPU the engine's own kernels (cuda_encoder.cu: tensor-core
+  # products, MMQ for a Q8_0 projector, a tensor-core attention kernel), on the CPU a ggml graph on ggml's CPU
+  # backend (ggml_encoder.cpp); pictures decoded by stb_image (third_party/stb).  LAMINA_BUILD_VISION=OFF
+  # leaves it out: such a server reads no pictures, and refuses a config that has a "vision" section.
+  option(LAMINA_BUILD_VISION "build the image encoder into lamina" ON)
+  if(LAMINA_BUILD_VISION)
+    # libwebp's decoder (BSD-3-Clause; third_party/libwebp/VERSION.txt): WebP pictures, still and animated.  Its own
+    # SIMD choice (cpu.h): SSE2 on x86-64 and NEON on arm64 always, SSE4.1 and AVX2 under MSVC by the CPU at run
+    # time; its warnings are not the build's
+    enable_language(C)
+    file(GLOB _lamina_webp_c CONFIGURE_DEPENDS third_party/libwebp/src/*/*.c)
+    add_library(lamina_webp STATIC ${_lamina_webp_c})
+    target_include_directories(lamina_webp SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libwebp)
+    add_library(lamina_vision STATIC src/vision/image.cpp src/vision/projector.cpp src/vision/video.cpp src/vision/ggml_encoder.cpp
+                                     src/vision/encoder.cpp src/vision/cuda_encoder.cu src/vision/webp.cpp)
+    target_include_directories(lamina_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    # vendored headers: their warnings are not the build's (stb_image's code compiles in these files)
+    target_include_directories(lamina_vision SYSTEM PRIVATE third_party/stb)
+    target_link_libraries(lamina_vision PUBLIC lamina_mmq lamina_kernels lamina_kernels_cpu ggml CUDA::cudart_static
+                                        PRIVATE lamina_webp)
+    # the encoder as a program over picture files (READY, ENC <picture> <rows file>), for comparing its rows
+    add_executable(vision_rows tools/vision/vision_rows.cpp)
+    target_link_libraries(vision_rows PRIVATE lamina_vision)
   endif()
+  # the prompt path's routed-expert products by format at the engine's shapes (a bench, not a test)
+  add_executable(mmq_expert_bench tests/prefill/mmq_expert_bench.cpp)
+  target_include_directories(mmq_expert_bench PRIVATE ${_lamina_gg}/include)
+  target_link_libraries(mmq_expert_bench PRIVATE lamina_mmq lamina_kernels CUDA::cudart_static)
+  # the prompt experts' q8_1 inputs in one kernel each, byte for byte the pairs they replace (--bench: both forms)
+  add_executable(mmq_quant_parity tests/prefill/mmq_quant_parity.cu)
+  target_include_directories(mmq_quant_parity PRIVATE ${_lamina_gg}/include)
+  target_link_libraries(mmq_quant_parity PRIVATE lamina_prefill lamina_mmq CUDA::cudart_static)
+  add_test(NAME mmq_quant_parity COMMAND mmq_quant_parity)
+  # the prompt experts' gate/up product read in place (the pointer-table MMQ) byte for byte the gathered one
+  add_executable(mmq_tab_parity tests/prefill/mmq_tab_parity.cu)
+  target_include_directories(mmq_tab_parity PRIVATE ${_lamina_gg}/include)
+  target_link_libraries(mmq_tab_parity PRIVATE lamina_mmq CUDA::cudart_static)
+  add_test(NAME mmq_tab_parity COMMAND mmq_tab_parity)
+  set_tests_properties(mmq_tab_parity PROPERTIES SKIP_RETURN_CODE 77)
+  # an MMQ MoE launch's reads of its row map stay within mmq::ids_table_rows: each map ends at an address that is
+  # not mapped (lamina_engine's VmmRange), where a read past it faults
+  add_executable(mmq_ident_margin tests/prefill/mmq_ident_margin.cu)
+  target_include_directories(mmq_ident_margin PRIVATE ${_lamina_gg}/include)
+  target_link_libraries(mmq_ident_margin PRIVATE lamina_mmq lamina_engine CUDA::cudart_static)
+  add_test(NAME mmq_ident_margin COMMAND mmq_ident_margin)
+  set_tests_properties(mmq_ident_margin PROPERTIES SKIP_RETURN_CODE 77)
+  add_executable(native_expert_parity tests/kernels/native_expert_parity.cpp)
+  target_include_directories(native_expert_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  target_link_libraries(native_expert_parity PRIVATE lamina_engine lamina_kernels lamina_kernels_cpu lamina_artifact
+                        CUDA::cudart_static)
+  add_test(NAME native_expert_parity_k_quants COMMAND native_expert_parity --synthetic q4_K/q5_1 q5_K/q8_0)
+  add_test(NAME native_expert_parity_q5_0 COMMAND native_expert_parity --synthetic iq4_xs/q5_0 iq3_xxs/q5_0 iq2_s/q5_0)
+  add_test(NAME native_expert_parity_trellis COMMAND native_expert_parity --synthetic tqp5/tqp5 tqp6/tqp6 tqp7/tqp7)
+  add_test(NAME native_expert_parity_fp_rows COMMAND native_expert_parity --synthetic nvfp4/nvfp4 mxfp4/mxfp4 bf16/bf16)
+  # --expert-math exact's expf: the CPU pool's (lamina_kernels_cpu) against the GPU's, over every float
+  add_executable(swiglu_expf_parity tests/kernels/swiglu_expf_parity.cu)
+  target_link_libraries(swiglu_expf_parity PRIVATE lamina_kernels_cpu CUDA::cudart_static)
+  add_test(NAME swiglu_expf_parity COMMAND swiglu_expf_parity)
+  # The grouped native expert kernels against the ones they replaced, kept in the test: bitwise (synthetic experts).
+  add_executable(expert_grouped_parity tests/kernels/expert_grouped_parity.cu)
+  target_include_directories(expert_grouped_parity PRIVATE third_party/ggml third_party/ggml-tq src/kernels/cuda)
+  target_link_libraries(expert_grouped_parity PRIVATE lamina_kernels lamina_kernels_cpu CUDA::cudart_static)
+  add_test(NAME expert_grouped_parity COMMAND expert_grouped_parity)
+  # NVFP4 matrices against halves on the FP16 tensor cores (a prompt chunk's experts), against the host's sums.
+  add_executable(nvfp4_gemm_parity tests/kernels/nvfp4_gemm_parity.cu)
+  target_link_libraries(nvfp4_gemm_parity PRIVATE lamina_kernels CUDA::cudart_static)
+  add_test(NAME nvfp4_gemm_parity COMMAND nvfp4_gemm_parity)
+
+  # Qwen3.6-35B-A3B (GGUF architecture qwen35moe): its own engine path, a library `lamina-engine` switches to for
+  # such a model (the family switch at the top of its main) and lamina-q36 wraps on its own; the experts that do not
+  # fit in VRAM run on the CPU pool.  lamina-q36ref: the reference path tools/qwen35/ checks against llama.cpp.
+  add_library(lamina_qwen35 STATIC src/qwen35/q36_engine.cu src/qwen35/q36_engine.cpp
+              src/qwen35/q36_serve.cpp src/qwen35/q36_load.cpp)
+  target_include_directories(lamina_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                             PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  target_link_libraries(lamina_qwen35 PRIVATE lamina_prefill lamina_kernels lamina_kernels_cpu lamina_serve_io
+                        lamina_spec CUDA::cudart_static)
+  add_executable(lamina-q36 src/qwen35/q36_main.cpp)
+  target_link_libraries(lamina-q36 PRIVATE lamina_qwen35 CUDA::cudart_static)
+  target_link_libraries(lamina_program PUBLIC lamina_qwen35)
+  target_compile_definitions(lamina_program PRIVATE LAMINA_HAVE_QWEN35=1)
+  add_executable(lamina-q36ref src/qwen35/q36ref.cu)
+  target_include_directories(lamina-q36ref PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(lamina-q36ref PRIVATE lamina_kernels CUDA::cudart_static)
+
+  # A safetensors file's header and tensors: the checkpoints' drafters (Hy4-flash's DFly2, Inkling 2's mtp.safetensors)
+  add_library(lamina_safetensors STATIC src/core/safetensors.cpp)
+  target_include_directories(lamina_safetensors PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(lamina_safetensors PRIVATE nlohmann)
+
+  # Hy4-flash (GGUF architecture hy_v4_flash): its own engine path, a library `lamina-engine` switches to for such a
+  # model as it does for Qwen3.6, and lamina-hy4 wraps on its own.  Fast math as ggml-cuda (llama.cpp's PR, the
+  # reference).
+  add_library(lamina_hy4 STATIC src/hy4/hy4_engine.cu src/hy4/hy4_engine.cpp src/hy4/hy4_slots.cpp
+              src/hy4/hy4_serve.cpp src/hy4/hy4_load.cpp src/hy4/hy4_dfly_file.cpp)
+  target_include_directories(lamina_hy4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                             PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  target_link_libraries(lamina_hy4 PRIVATE lamina_core lamina_kernels lamina_kernels_cpu lamina_serve_io lamina_spec
+                        lamina_engine lamina_mmq lamina_safetensors nlohmann CUDA::cudart_static)
+  target_compile_options(lamina_hy4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+  add_executable(lamina-hy4 src/hy4/hy4_main.cpp)
+  target_link_libraries(lamina-hy4 PRIVATE lamina_hy4 CUDA::cudart_static)
+  target_link_libraries(lamina_program PUBLIC lamina_hy4)
+  target_compile_definitions(lamina_program PRIVATE LAMINA_HAVE_HY4=1)
+
+  # Inkling 2 (GGUF architectures inkling2 and inkling2_loop): its own engine path, a library `lamina-engine` switches
+  # to for such a model, and lamina-inkling2 wraps on its own.  Fast math as ggml-cuda (llama.cpp, the reference).
+  add_library(lamina_inkling2 STATIC src/inkling2/inkling2_engine.cu src/inkling2/inkling2_engine.cpp
+              src/inkling2/inkling2_cards.cpp src/inkling2/inkling2_experts.cpp
+              src/inkling2/inkling2_lots.cpp src/inkling2/inkling2_state.cpp
+              src/inkling2/inkling2_serve.cpp src/inkling2/inkling2_marks.cpp src/inkling2/inkling2_load.cpp)
+  target_include_directories(lamina_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                             PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  target_link_libraries(lamina_inkling2 PRIVATE lamina_core lamina_engine lamina_kernels lamina_kernels_cpu
+                        lamina_serve_io lamina_cards lamina_mmq lamina_spec lamina_safetensors CUDA::cudart_static)
+  target_compile_options(lamina_inkling2 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+  add_executable(lamina-inkling2 src/inkling2/inkling2_main.cpp)
+  target_link_libraries(lamina-inkling2 PRIVATE lamina_inkling2 CUDA::cudart_static)
+  target_link_libraries(lamina_program PUBLIC lamina_inkling2)
+  target_compile_definitions(lamina_program PRIVATE LAMINA_HAVE_INKLING2=1)
 endif()
 
 if(LAMINA_BUILD_TESTS)

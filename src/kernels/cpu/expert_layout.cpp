@@ -333,23 +333,6 @@ void q2_rows_any(const uint8_t*, size_t, int, const ActQ* const*, int, float* co
 void act_quant_any(const float*, int, ActQ&) { std::abort(); }
 #endif
 
-#if !defined(LAMINA_NATIVE_EXPERTS)
-// Without ggml-cpu no native pack loads (expert_layout_parse_text refuses), so these are never reached.
-bool native_fmt(int, int, int64_t, int64_t, NativeFmt&, std::string& err) {
-    err = "built without native experts";
-    return false;
-}
-void native_quant_act(const NativeFmt&, const float*, void*) { std::abort(); }
-void native_quant_h(const NativeFmt&, const float*, void*) { std::abort(); }
-int native_gu_mt_min(int) { return 2; }
-void native_gu_rows(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) {
-    std::abort();
-}
-void native_down_rows(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) {
-    std::abort();
-}
-#endif
-
 namespace {
 /// A native_experts.txt read from `in` into `L`, its layers folded as `h` says.
 bool native_layout_parse(std::istream& in, int64_t n_layers, int64_t n_expert, const HadamardSpec& h, ExpertLayout& L,
@@ -358,11 +341,6 @@ bool native_layout_parse(std::istream& in, int64_t n_layers, int64_t n_expert, c
     L.n_layers = n_layers;
     L.n_expert = n_expert;
     L.hadamard = &h;
-#if !defined(LAMINA_NATIVE_EXPERTS)
-    (void) in;
-    err = "this pack has native (IQ) experts but the engine was built without LAMINA_NATIVE_EXPERTS";
-    return false;
-#else
     L.fmt.resize((size_t) n_layers);
     L.offset.assign((size_t) n_layers, ~0ull);
     L.bytes.assign((size_t) n_layers, 0);
@@ -434,7 +412,6 @@ bool native_layout_parse(std::istream& in, int64_t n_layers, int64_t n_expert, c
     }
     L.total = at;
     return true;
-#endif
 }
 }   // namespace
 

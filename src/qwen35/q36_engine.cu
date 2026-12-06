@@ -724,7 +724,6 @@ void Engine::commit_own(int n_keep) {
 }
 
 void Engine::moe_hybrid_cpu(size_t li, int T) {
-#if defined(LAMINA_Q36_CPU_POOL)
     namespace C = lamina::kernels::cpu;
     const auto& g = m->g;
     const int N = (int) g.n_embd, Kp = (int) m->top_k;
@@ -756,10 +755,6 @@ void Engine::moe_hybrid_cpu(size_t li, int T) {
     hy_cpu_ms += ms_since(t0);
     // (the CPU's rows and the flags read through the mapping: only the rows the CPU computed cross the bus)
     K::merge_cpu_rows<<<n_ent, kThreads, 0, st>>>(eparts, cpu_out_d, h_miss_d, N);
-#else
-    (void) li;
-    (void) T;
-#endif
 }
 
 int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk,

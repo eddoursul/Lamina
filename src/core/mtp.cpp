@@ -34,9 +34,7 @@
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/platform/units.hpp"
 
-#if defined(LAMINA_NATIVE_EXPERTS)
 #include "ggml.h"
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -119,13 +117,11 @@ bool to_f32(uint32_t type, const uint8_t* src, size_t n, float* out) {
             }
             return true;
         default:
-#if defined(LAMINA_NATIVE_EXPERTS)
             if (type < (uint32_t) GGML_TYPE_COUNT)
                 if (const ggml_type_traits* tr = ggml_get_type_traits((ggml_type) type); tr->to_float != nullptr) {
                     tr->to_float(src, out, (int64_t) n);
                     return true;
                 }
-#endif
             return false;
     }
 }
@@ -133,11 +129,7 @@ bool to_f32(uint32_t type, const uint8_t* src, size_t n, float* out) {
 /// Whether to_f32 reads `type`
 bool reads(uint32_t type) {
     if (type == GgmlType::F32 || type == GgmlType::F16 || type == GgmlType::BF16) return true;
-#if defined(LAMINA_NATIVE_EXPERTS)
     return type < (uint32_t) GGML_TYPE_COUNT && ggml_get_type_traits((ggml_type) type)->to_float != nullptr;
-#else
-    return false;
-#endif
 }
 
 }   // namespace

@@ -1360,17 +1360,6 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                      ms_since(t0) / 1000.0);
         return true;
     }
-#if !defined(LAMINA_Q36_CPU_POOL)
-    (void) threads;
-    (void) hybrid_t;
-    (void) serve;
-    (void) loan;
-    (void) loan_room;
-    err = "the routed experts (" + std::to_string(total >> 20) +
-          " MiB) do not fit in VRAM, and this build has no CPU "
-          "expert pool (LAMINA_NATIVE_EXPERTS=OFF)";
-    return false;
-#else
     namespace C = lamina::kernels::cpu;
     m.hybrid = true;
     E.main_hybrid = !mtp_only;
@@ -1524,7 +1513,6 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             pinned ? "pinned" : "pageable", E.hybrid_t, E.pool->workers() + (E.pool->host_works() ? 1 : 0),
             (double) staging / (1 << 30), ms_since(t0) / 1000.0);
     return true;
-#endif
 }
 
 }   // namespace lamina::qwen35

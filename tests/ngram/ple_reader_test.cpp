@@ -14,9 +14,7 @@
 #include "lamina/ngram/ple_reader.hpp"
 #include "lamina/platform/direct_file.hpp"
 
-#if defined(LAMINA_NATIVE_EXPERTS)
 #include "ggml.h"
-#endif
 #if defined(__linux__)
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -113,7 +111,6 @@ constexpr Format kQ5_0 = {"Q5_0", 6, 110};   // a table type other GGUFs have, w
 /// `ple_dequant_row` against ggml's own `to_float` (llama.cpp's reading of the table), every format, bit for bit, on
 /// rows of random bytes with finite values (a NaN's payload is no part of the contract).
 void rows_match_ggml() {
-#if defined(LAMINA_NATIVE_EXPERTS)
     std::mt19937 rng(5);
     for (const Format& f : kFormats) {
         const ggml_to_float_t to_float = ggml_get_type_traits((ggml_type) f.gguf_type)->to_float;
@@ -137,7 +134,6 @@ void rows_match_ggml() {
             }
         }
     }
-#endif
 }
 
 constexpr k::PleIo kModes[] = {k::PleIo::Direct, k::PleIo::Mmap, k::PleIo::Ram};
@@ -630,9 +626,7 @@ void all_formats_round_trip(const std::string& dir) {
         std::printf("ple formats");
         for (const Format& f : kFormats) std::printf(" %s", f.name);
         std::printf(" (direct, mmap, ram; rows of 160 and 128 values) vs ple_dequant_row, ");
-#if defined(LAMINA_NATIVE_EXPERTS)
         std::printf("ple_dequant_row vs ggml's to_float, ");
-#endif
         std::printf("bad tables refused, read-ahead slots: OK\n");
     }
 }

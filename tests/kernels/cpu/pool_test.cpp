@@ -22,14 +22,12 @@
 //   6. (--placement) WHERE THE THREADS GO.  place_threads on CPUs this PC lacks: one kind of core, a hybrid
 //      Intel CPU (P-cores with SMT first, E-cores after), Arm's little cores before its big ones, and the first core
 //      spared; the host on a core of the fastest class, every other core a worker's, none twice.
+#include "ggml.h"
 #include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
 #include "lamina/kernels/cpu/pool.hpp"
 #include "lamina/platform/cpu_arch.hpp"
-#if defined(LAMINA_NATIVE_EXPERTS)
-#include "ggml.h"
-#endif
 
 #include <algorithm>
 #include <chrono>
@@ -46,7 +44,6 @@ namespace cpu = lamina::kernels::cpu;
 
 namespace {
 
-#if defined(LAMINA_NATIVE_EXPERTS)
 double now_ms() {
     using namespace std::chrono;
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
@@ -352,10 +349,8 @@ StressStats stress_native(cpu::ExpertPool& pool, std::mt19937& rng, int iters, c
     }
     return s;
 }
-#endif
 
 int stress(int iters) {
-#if defined(LAMINA_NATIVE_EXPERTS)
     std::mt19937 rng(20260927);
     cpu::ExpertPool pool;
     std::printf("  %-38s %d + the host thread; parked they %s, and sleep after %lld ms without work\n", "workers",
@@ -388,11 +383,6 @@ int stress(int iters) {
     }
     std::printf("\npool stress: %d failures\n", bad);
     return bad ? 1 : 0;
-#else
-    (void) iters;
-    std::printf("  native rows: SKIPPED, built without LAMINA_NATIVE_EXPERTS\n\npool stress: 0 failures, 1 SKIPPED\n");
-    return 0;
-#endif
 }
 
 int placement() {
@@ -461,14 +451,7 @@ int main(int argc, char** argv) {
         }
     }
     if (stress_iters > 0) return stress(stress_iters);
-#if defined(LAMINA_NATIVE_EXPERTS)
     if (selftest() != 0) return 1;
     if (ok_line) std::printf("pool_test OK\n");
     return 0;
-#else
-    (void) ok_line;
-    std::printf(
-        "  built without LAMINA_NATIVE_EXPERTS: pool test SKIPPED, not passed.\n\npool: 0 failures, 1 SKIPPED\n");
-    return 0;
-#endif
 }

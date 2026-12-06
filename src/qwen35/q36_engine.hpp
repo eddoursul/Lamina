@@ -28,6 +28,7 @@
 
 #include "lamina/artifact/dequant.hpp"
 #include "lamina/artifact/drafter.hpp"
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/family_layout.hpp"
@@ -38,6 +39,9 @@
 #include "lamina/core/prompt_marks.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
+#include "lamina/kernels/cpu/miss_jobs.hpp"
+#include "lamina/kernels/cpu/native_expert.hpp"
+#include "lamina/kernels/cpu/pool.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/fused_gdn.hpp"
 #include "lamina/kernels/gemm.hpp"
@@ -46,6 +50,7 @@
 #include "lamina/kernels/native_moe.hpp"
 #include "lamina/kernels/native_router.hpp"
 #include "lamina/platform/memory.hpp"
+#include "lamina/platform/units.hpp"
 #include "lamina/prefill/gemm.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
 #include "lamina/program/head_sampler.hpp"
@@ -53,13 +58,6 @@
 #include "lamina/program/serve_io.hpp"
 #include "lamina/qwen35/engine.hpp"
 #include "lamina/spec/suffix_drafter.hpp"
-#if defined(LAMINA_Q36_CPU_POOL)
-#include "lamina/artifact/ggml_type.hpp"
-#include "lamina/kernels/cpu/miss_jobs.hpp"
-#include "lamina/kernels/cpu/native_expert.hpp"
-#include "lamina/kernels/cpu/pool.hpp"
-#include "lamina/platform/units.hpp"
-#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -351,9 +349,7 @@ struct Engine {
         std::vector<int> slot_of, exp_in_slot;
         std::vector<double> score;   // routing counts, halved at each rebalance
         int32_t* slot_of_d = nullptr;
-#if defined(LAMINA_Q36_CPU_POOL)
         lamina::kernels::cpu::NativeFmt fmt;
-#endif
     };
     std::vector<Hy> hy;
     int hybrid_t = 32;
@@ -361,11 +357,9 @@ struct Engine {
     bool mtp_graph = true;      // the MTP draft step may be a graph (not when its layer is hybrid)
     /// state index li's layer runs hybrid (its experts not all in VRAM)
     bool lhy(size_t li) const;
-#if defined(LAMINA_Q36_CPU_POOL)
     std::unique_ptr<lamina::kernels::cpu::ExpertPool> pool;
     std::unique_ptr<lamina::kernels::cpu::HostPin> host_pin;   // the host loop on the core the pool's workers leave
     lamina::kernels::cpu::MissJobs miss;                       // the CPU pool's jobs a layer
-#endif
     float *h_h = nullptr, *cpu_out = nullptr, *cpu_out_d = nullptr;   // (the CPU's rows, mapped: their device view)
     int32_t *h_ids = nullptr, *h_miss = nullptr, *h_miss_d = nullptr, *h_cnt = nullptr;
     uint8_t* acts = nullptr;   // per token: its quantized activation (kNativeActBytes)

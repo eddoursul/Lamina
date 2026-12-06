@@ -16,9 +16,7 @@
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 
-#if defined(LAMINA_NATIVE_EXPERTS)
 #include "ggml.h"
-#endif
 
 #include <algorithm>
 #include <cfloat>
@@ -250,15 +248,10 @@ std::string native_problem(const std::string& name, uint32_t type, int64_t n_lay
 
 /// Whether this build dequantizes `type` (ggml's own dequantizers, the ones llama.cpp reads the type with).
 bool dequantizable(uint32_t type) {
-#if defined(LAMINA_NATIVE_EXPERTS)
     uint64_t be = 0, bb = 0;
     if (type >= (uint32_t) GGML_TYPE_COUNT || !block_of(type, be, bb)) return false;
     const ggml_type_traits* tr = ggml_get_type_traits((ggml_type) type);
     return tr->to_float != nullptr && (uint64_t) tr->blck_size == be && (uint64_t) tr->type_size == bb;
-#else
-    (void) type;
-    return false;
-#endif
 }
 
 /// `n` values of a `type` tensor's whole blocks at `src` as f32: floats exactly, quantized ones through ggml.
@@ -279,11 +272,7 @@ void decode(uint32_t type, const uint8_t* src, size_t n, float* out) {
                 out[i] = lamina::kernels::f32_from_bf16(h);
             }
             return;
-        default:
-#if defined(LAMINA_NATIVE_EXPERTS)
-            ggml_get_type_traits((ggml_type) type)->to_float(src, out, (int64_t) n);
-#endif
-            return;
+        default: ggml_get_type_traits((ggml_type) type)->to_float(src, out, (int64_t) n); return;
     }
 }
 
