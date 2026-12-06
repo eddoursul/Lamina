@@ -421,6 +421,12 @@ public:
             if (t.name == name) return &t;
         return nullptr;
     }
+    /// Whether `t` (a tensor of this file's) has a known byte count that lies inside the file.
+    bool in_bounds(const TensorInfo& t) const {
+        const uint64_t bytes = tensor_payload_bytes(t);
+        const uint64_t payload = size_ - data_start_;
+        return bytes != 0 && t.offset <= payload && bytes <= payload - t.offset;
+    }
     uint64_t count_type(const char* tn) const {
         uint64_t n = 0;
         for (const auto& t : tensors_)
@@ -767,12 +773,7 @@ public:
         return it->second.second;
     }
     /// Whether `t` (a tensor of shard `s`) has a known byte count that lies inside its file.
-    bool in_bounds(const TensorInfo& t, size_t s) const {
-        const GgufFile& g = *shards_[s];
-        const uint64_t bytes = tensor_payload_bytes(t);
-        const uint64_t payload = g.file_size() - g.data_start();
-        return bytes != 0 && t.offset <= payload && bytes <= payload - t.offset;
-    }
+    bool in_bounds(const TensorInfo& t, size_t s) const { return shards_[s]->in_bounds(t); }
 
 private:
     /// A split key of `g`, nullptr where it has none; one that is not an integer is refused, as llama.cpp's split

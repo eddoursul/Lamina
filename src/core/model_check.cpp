@@ -619,10 +619,14 @@ std::string lora_file_problem(const GgufFile& f, const GgufModel* m) {
             return "the pair of " + name + " lacks its " + (p.a ? "lora_b" : "lora_a");
         if (p.a->shape.size() != 2 || p.b->shape.size() != 2 || p.a->shape[1] != p.b->shape[0] || p.a->shape[1] == 0)
             return name + ": lora_a and lora_b do not pair (an adapter of llama.cpp's old finetune example?)";
-        for (const TensorInfo* t : {p.a, p.b})
+        for (const TensorInfo* t : {p.a, p.b}) {
             if (t->type != GgmlType::F32 && t->type != GgmlType::F16 && t->type != GgmlType::Q8_0 &&
                 t->type != GgmlType::BF16)
                 return t->name + " is " + t->type_name() + ": F32, F16, BF16 or Q8_0 pairs only";
+            // the load reads each pair from the mapped file (q36_load.cpp's load_loras): a truncated one, or a rank
+            // no file holds, is refused here
+            if (!f.in_bounds(*t)) return t->name + " (" + t->type_name() + ") has no known size inside the file";
+        }
     }
     if (pairs.empty()) return "no LoRA pairs";
     if (m == nullptr) return {};

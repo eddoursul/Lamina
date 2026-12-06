@@ -251,6 +251,20 @@ void test_roles(const fs::path& dir) {
               "blk.9.ffn_up.weight: the model has no such tensor");
         CHECK(lamina::core::lora_file_problem(lamina::GgufFile((dir / "lora-flash.gguf").string()), &m) ==
               "an adapter of qwen4exp, the model is qwen35");
+        // a pair the load would read past the file's end (a truncated download), and one of a rank no file holds
+        // (2^63, negative as a signed rank and under every bound then)
+        write(dir / "lora-cut.gguf", lora, up, 16);
+        const std::string cut = "blk.0.ffn_up.weight.lora_b (F16) has no known size inside the file";
+        CHECK(lamina::core::lora_file_problem(lamina::GgufFile((dir / "lora-cut.gguf").string()), &m) == cut);
+        CHECK(lamina::gguf_role((dir / "lora-cut.gguf").string()).problem == cut);
+        fixture::Layout stored;   // 64 bytes each
+        stored.sizes = {64, 64};
+        write(dir / "lora-rank.gguf", lora,
+              {{"blk.0.ffn_up.weight.lora_a", {64, 1ull << 63}, F16, 1},
+               {"blk.0.ffn_up.weight.lora_b", {1ull << 63, 32}, F16, 2}},
+              0, stored);
+        CHECK(lamina::core::lora_file_problem(lamina::GgufFile((dir / "lora-rank.gguf").string()), &m) ==
+              "blk.0.ffn_up.weight.lora_a (F16) has no known size inside the file");
     }
 
     // control vectors (llama.cpp's cvector-generator: direction.<layer> from layer 1, the model's width in F32)
