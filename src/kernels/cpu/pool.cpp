@@ -204,9 +204,9 @@ std::vector<uint64_t> interrupt_times() {
     }
     return t;
 }
-#endif
 
-constexpr double kBusy = 0.05;    // a processor over this share of a second in interrupts and DPCs takes them
+constexpr double kBusy = 0.05;   // a processor over this share of a second in interrupts and DPCs takes them
+#endif
 constexpr double kQuiet = 0.02;   // one below it may take a thread
 
 }   // namespace
