@@ -2,7 +2,6 @@
 #include "lamina/core/session.hpp"
 
 #include "lamina/kernels/cpu/pool.hpp"
-#include "lamina/kernels/elementwise.hpp"
 #include "lamina/kernels/fused_gr.hpp"
 #include "lamina/kernels/ngram.hpp"
 #include "lamina/kernels/qsa.hpp"

@@ -1,7 +1,7 @@
 // src/kernels/cuda/verify_kernels.cu - see include/lamina/kernels/verify_kernels.hpp.
 //
-// The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
-// elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
+// The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu) with
+// the same operation order, so a window's tokens are bitwise each token's alone.
 #include "hit_plan.cuh"
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/gdn_norm.cuh"

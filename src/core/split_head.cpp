@@ -3,7 +3,7 @@
 
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
-#include "lamina/kernels/elementwise.hpp"
+#include "lamina/kernels/mapped_copy.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/platform/cpu_arch.hpp"

@@ -256,7 +256,7 @@ if(LAMINA_ENABLE_CUDA)
                           src/kernels/cuda/gr.cu
                           src/kernels/cuda/gdn.cu
                           src/kernels/cuda/qsa.cu
-                          src/kernels/cuda/elementwise.cu
+                          src/kernels/cuda/mapped_copy.cu
                           src/kernels/cuda/native_mmvq.cu
                           src/kernels/cuda/native_mma.cu
                           src/kernels/cuda/native_bf16.cu
@@ -474,7 +474,6 @@ if(LAMINA_ENABLE_CUDA)
 
   lamina_kernel_test(rope_parity tests/kernels/rope_parity.cpp ARGS --selftest)
   lamina_kernel_test(quantize_act_parity tests/kernels/quantize_act_parity.cpp ARGS --selftest)
-  lamina_kernel_test(elementwise_parity tests/kernels/elementwise_parity.cpp ARGS --selftest)
   lamina_kernel_test(qsa_parity tests/kernels/qsa_parity.cpp ARGS --selftest)
 
   # ---- the PLE n-gram hash, the IQ4_NL table read, and the PLE block ----

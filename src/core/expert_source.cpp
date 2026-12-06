@@ -5,7 +5,6 @@
 #include "lamina/kernels/cpu/expert_layout.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
-#include "lamina/kernels/elementwise.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/quantize_act.hpp"
 #include "lamina/kernels/s2_expert_grouped.hpp"

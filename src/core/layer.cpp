@@ -3,7 +3,6 @@
 #include "lamina/core/native_head.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
-#include "lamina/kernels/elementwise.hpp"
 #include "lamina/kernels/fused_gdn.hpp"
 #include "lamina/kernels/fused_gr.hpp"
 #include "lamina/kernels/gdn.hpp"

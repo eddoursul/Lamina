@@ -6,8 +6,8 @@
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/cpu/hadamard.hpp"
 #include "lamina/kernels/cpu/tq_cpu.hpp"
-#include "lamina/kernels/elementwise.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
+#include "lamina/kernels/mapped_copy.hpp"
 #include "lamina/platform/cpu_arch.hpp"
 
 #include <cstring>
