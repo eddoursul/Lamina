@@ -124,8 +124,11 @@ FileCheckOptions file_check_options(const std::vector<std::string>& args) {
         else if (a == "--vision") o.vision = true;
         else if (a == "--no-vision") o.vision = false;
         else if (a == "--emb") o.vision = !value().empty();
-        else if (std::find(drafter_flags().begin(), drafter_flags().end(), a) != drafter_flags().end())
-            o.mtp = value().empty() && o.mtp;
+        else if (std::find(drafter_flags().begin(), drafter_flags().end(), a) != drafter_flags().end()) {
+            // a drafter file leaves the block out; --mtp N, a number, is a draft count (Hy4-flash's start keeps it)
+            const std::string f = value();
+            if (!f.empty() && is_drafter_flag(a, f)) o.mtp = false;
+        }
     }
     return o;
 }
