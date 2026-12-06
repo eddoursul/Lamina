@@ -123,34 +123,6 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
     return true;
 }
 
-std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, int64_t n_expert,
-                                                              const std::vector<uint8_t>& resident,
-                                                              const std::vector<double>& heat,
-                                                              const std::vector<std::pair<int32_t, int32_t>>& prior) {
-    const size_t n = (size_t) (n_layers * n_expert);
-    std::vector<int64_t> prior_rank(n, INT64_MAX);
-    for (size_t r = 0; r < prior.size(); ++r) {
-        const auto [l, e] = prior[r];
-        if (l >= 0 && l < n_layers && e >= 0 && e < n_expert) {
-            int64_t& pr = prior_rank[(size_t) (l * n_expert + e)];
-            if (pr == INT64_MAX) pr = (int64_t) r;
-        }
-    }
-    std::vector<int64_t> order(n);
-    for (size_t i = 0; i < n; ++i) order[i] = (int64_t) i;
-    auto res = [&](int64_t i) { return (size_t) i < resident.size() && resident[(size_t) i] != 0; };
-    auto ht = [&](int64_t i) { return (size_t) i < heat.size() ? heat[(size_t) i] : 0.0; };
-    std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
-        if (res(a) != res(b)) return res(a);
-        if (ht(a) != ht(b)) return ht(a) > ht(b);
-        if (prior_rank[(size_t) a] != prior_rank[(size_t) b]) return prior_rank[(size_t) a] < prior_rank[(size_t) b];
-        return a < b;
-    });
-    std::vector<std::pair<int32_t, int32_t>> ranked(n);
-    for (size_t r = 0; r < n; ++r) ranked[r] = {(int32_t) (order[r] / n_expert), (int32_t) (order[r] % n_expert)};
-    return ranked;
-}
-
 std::vector<std::pair<int32_t, int32_t>> blend_learned_profile(int64_t n_layers, int64_t n_expert,
                                                                const std::vector<double>& heat,
                                                                const std::vector<std::pair<int32_t, int32_t>>& prior,
