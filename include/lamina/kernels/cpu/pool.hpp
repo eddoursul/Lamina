@@ -56,7 +56,8 @@ namespace lamina::kernels::cpu {
 struct ExpertJobMulti {
     const uint8_t* blob = nullptr;
     int nt = 0;
-    /// The Q2_0 kernels' activations, one per token (a Q2_0 gate/up layer: q2_native_kernels).
+    /// The Q2_0 kernels' activations, one per token, where the caller makes them for a Q2_0 gate/up layer
+    /// (q2_native_kernels; expert_source): its gate/up rows run on those kernels, else on ggml-cpu's dot (`nact`).
     const ActQ* act[MAXT] = {};
     float* out[MAXT] = {};
     /// A native pack's activations (the layer's `vec_dot_type`), one per token.

@@ -619,8 +619,10 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
 
 void ExpertPool::native_gu_part(int e, int r0, int r1) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
-    if (q2_native_kernels(nfmt_->gu_type) && nfmt_->act == 0) {
-        // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
+    if (q2_native_kernels(nfmt_->gu_type) && nfmt_->act == 0 && mjobs_[e].act[0] != nullptr) {
+        // a native Q2_0 pack whose jobs carry the Q2_0 kernels' activations (expert_source's, of the compiled shapes:
+        // n_ff at most FF): gate and up rows on the Q2_0 kernels, then SwiGLU.  Jobs with the native activations
+        // alone (MissJobs': the qwen35 path, Hy4-flash) take ggml-cpu's dot below.
         thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
         float* gp[MAXT];
         float* up[MAXT];

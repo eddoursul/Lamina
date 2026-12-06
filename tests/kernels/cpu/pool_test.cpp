@@ -77,13 +77,9 @@ struct Layer {
 };
 
 /// `n_blobs` experts of ggml's quantizers on random weights (valid blocks), one thread each: the i-quant ones are
-/// slow.  The serial reference takes ggml's gate/up rows, so a gate/up the Q2_0 kernels would run is refused.
+/// slow.
 bool make_layer(ggml_type gu, ggml_type dn, int n_blobs, std::mt19937& rng, Layer& L, std::string& err) {
     if (!cpu::native_fmt((int) gu, (int) dn, cpu::H, cpu::FF, L.f, err)) return false;
-    if (cpu::q2_native_kernels(L.f.gu_type)) {
-        err = "a Q2_0 gate/up: the serial reference takes ggml's gate/up rows";
-        return false;
-    }
     L.blobs.assign((size_t) n_blobs, std::vector<uint8_t>(L.f.bytes));
     std::vector<std::thread> th;
     for (int b = 0; b < n_blobs; ++b)
@@ -106,7 +102,8 @@ bool make_layer(ggml_type gu, ggml_type dn, int n_blobs, std::mt19937& rng, Laye
 /// A job's outputs: `kMaxTokens` rows of H floats each.
 constexpr size_t kJobFloats = (size_t) kMaxTokens * cpu::H;
 
-/// Job `j`: expert `b`'s blob for `nt` distinct tokens in random order, its outputs at `out` set to the sentinel.
+/// Job `j`: expert `b`'s blob for `nt` distinct tokens in random order, its outputs at `out` set to the sentinel.  It
+/// carries the layer's native activations alone, as the qwen35 path's and Hy4-flash's jobs do (MissJobs).
 void set_job(cpu::ExpertJobMulti& j, const Layer& L, int b, int nt, std::mt19937& rng, float* out) {
     j = cpu::ExpertJobMulti{};
     j.blob = L.blobs[(size_t) b].data();
@@ -127,7 +124,8 @@ void clear_outputs(const cpu::ExpertJobMulti* jobs, int n) {
 }
 
 /// Job `j`'s outputs as the pool computes them (pool.cpp: native_gu_part, native_quant_part, native_down_part), on
-/// this thread with every row at once, into `ref` (`kJobFloats`).
+/// this thread with every row at once, into `ref` (`kJobFloats`).  The gate/up rows are ggml-cpu's: the jobs carry
+/// no Q2_0 activations for the Q2_0 kernels.
 void serial_expert(const cpu::NativeFmt& f, const cpu::ExpertJobMulti& j, float* ref) {
     std::vector<float> ff((size_t) j.nt * (size_t) f.n_ff);
     std::vector<uint8_t> hq((size_t) j.nt * cpu::kNativeHBytes);
@@ -182,9 +180,12 @@ const char* run_name(bool fused) { return fused ? "run_fused_native" : "run_spli
 
 // ---- 1-4: one layer, its repeats, its sizes; and its time
 
-/// The selftest's layer: an i-quant gate/up with Q2_0 down rows, a pair of the IQ model files (the pool's Q2_0 down
-/// branch where the CPU runs the Q2_0 kernels, ggml-cpu's dot elsewhere); a token's ten routed experts.
-constexpr ggml_type kSelfGu = GGML_TYPE_IQ3_XXS, kSelfDown = GGML_TYPE_Q2_0;
+/// The selftest's layers, a token's ten routed experts each: an i-quant gate/up with Q2_0 down rows, a pair of the
+/// IQ model files (the pool's Q2_0 down branch where the CPU runs the Q2_0 kernels, ggml-cpu's dot elsewhere); and a
+/// Q2_0 gate/up, which the pool takes to ggml-cpu's dot here: the jobs carry no Q2_0 activations.
+const struct {
+    ggml_type gu, dn;
+} kSelfLayers[] = {{GGML_TYPE_IQ3_XXS, GGML_TYPE_Q2_0}, {GGML_TYPE_Q2_0, GGML_TYPE_Q2_0}};
 constexpr int kLayerExperts = 10;
 constexpr int kRepeats = 200, kTimed = 20;
 /// A median this many times the best: the machine was busy with something else.
@@ -260,24 +261,32 @@ int selftest_layer(cpu::ExpertPool& pool, const Layer& L, std::mt19937& rng, boo
 
 int selftest() {
     std::mt19937 rng(99);
-    Layer L;
-    std::string err;
-    if (!make_layer(kSelfGu, kSelfDown, kLayerExperts, rng, L, err)) {
-        std::printf("  the layer: %s\n\npool: 1 failures\n", err.c_str());
-        return 1;
-    }
     cpu::ExpertPool pool;
     std::printf("  %-44s %d + the host thread\n", "workers", pool.workers());
-    std::printf("  %-44s %s / %s, %d experts, 1-%d tokens each\n", "the layer", ggml_type_name(kSelfGu),
-                ggml_type_name(kSelfDown), kLayerExperts, kMaxTokens);
     int bad = 0;
-    for (const bool fused : {false, true}) bad += selftest_layer(pool, L, rng, fused);
+    std::vector<Layer> layers(std::size(kSelfLayers));
+    for (size_t i = 0; i < layers.size(); ++i) {
+        const auto& sl = kSelfLayers[i];
+        std::string err;
+        std::printf("\n  %s / %s, %d experts, 1-%d tokens each\n", ggml_type_name(sl.gu), ggml_type_name(sl.dn),
+                    kLayerExperts, kMaxTokens);
+        if (!make_layer(sl.gu, sl.dn, kLayerExperts, rng, layers[i], err)) {
+            std::printf("  the layer: %s\n", err.c_str());
+            ++bad;
+            continue;
+        }
+        for (const bool fused : {false, true}) bad += selftest_layer(pool, layers[i], rng, fused);
+    }
 
+    // the first layer's time
+    const Layer& L = layers[0];
+    if (L.blobs.empty()) return bad;
     std::vector<cpu::ExpertJobMulti> jobs((size_t) kLayerExperts);
     std::vector<float> out((size_t) kLayerExperts * kJobFloats);
     for (int e = 0; e < kLayerExperts; ++e)
         set_job(jobs[(size_t) e], L, e, 1 + e % kMaxTokens, rng, out.data() + (size_t) e * kJobFloats);
-    std::printf("\n  one layer, best of %d:\n", kTimed);
+    std::printf("\n  one %s / %s layer, best of %d:\n", ggml_type_name(kSelfLayers[0].gu),
+                ggml_type_name(kSelfLayers[0].dn), kTimed);
     for (const bool fused : {false, true}) time_layer(pool, L, jobs.data(), fused);
     std::printf("\npool: %d failures\n", bad);
     return bad;
