@@ -1,7 +1,7 @@
 // tests/core/model_family_test.cpp - the model families on synthetic GGUFs: no model, no GPU.
 //
-//   * the architecture guard accepts qwen4exp and qwen35moe and refuses anything else (Flash-Next's path refuses
-//     qwen35moe by its geometry: compiled_geometry_mismatch, below);
+//   * the architecture guard accepts qwen4exp and qwen35moe and refuses anything else; the compiled kernels'
+//     guard (geometry_unsupported) refuses Qwen3.6's geometry and takes Flash-Next's;
 //   * geometry_from_gguf reads Qwen3.6-35B-A3B's real metadata values (hidden 2048, 40 + 1 MTP layers, 32 GDN V
 //     heads, conv 8192, no hyper-connections, no indexer) and Flash-Next's as exactly the compiled defaults;
 //   * the layout tables, on tiny files of either family: a complete file passes, a wrong shape, a missing tensor
@@ -179,7 +179,7 @@ int real_model(const std::string& any) {
             (long long) g.ssm_state_size, (long long) g.ssm_conv_channels, (long long) g.ssm_d_conv,
             (long long) g.n_expert, (long long) k, (long long) g.n_ff, (long long) g.n_ff_shexp, (long long) g.hc,
             (long long) g.idx_q_heads, (long long) g.n_vocab);
-        const std::string mm = lamina::core::compiled_geometry_mismatch(g);
+        const std::string mm = lamina::geometry_unsupported(g);
         std::printf("  compiled kernels: %s\n", mm.empty() ? "match" : mm.c_str());
         size_t n = 0;
         const bool ok = lamina::core::check_gguf_layout(m, g, err, &n);
@@ -274,18 +274,18 @@ int main(int argc, char** argv) {
               "Qwen3.6 attention: 16 Q / 2 KV x 256, no indexer, no hyper-connections");
         check(g.n_expert == 256 && k == 8 && g.n_ff == 512 && g.n_ff_shexp == 512 && g.n_vocab == 248320,
               "Qwen3.6 MoE: 256 experts top-8, FF 512, shared 512; vocab 248320");
-        check(!lamina::core::compiled_geometry_mismatch(g).empty(), "Qwen3.6 does not match the compiled kernels");
+        check(!lamina::geometry_unsupported(g).empty(), "Qwen3.6 does not match the compiled kernels");
         lamina::core::ModelGeometry f;
         const bool okf = geometry_of(fn, f, k, err);
         const lamina::core::ModelGeometry c;
-        check(okf && lamina::core::compiled_geometry_mismatch(f).empty() && k == 10 && f.n_expert == c.n_expert &&
+        check(okf && lamina::geometry_unsupported(f).empty() && k == 10 && f.n_expert == c.n_expert &&
                   f.ssm_conv_channels == c.ssm_conv_channels && f.n_vocab == c.n_vocab && f.hc_dim() == c.hc_dim(),
               "Flash-Next's metadata gives exactly the compiled geometry");
         Dims coder = kFlashNext;
         coder.experts = 256;
         const fs::path cp = d.path / "coder.gguf";
         fixture::write(cp, metadata("qwen4exp", coder, 8), {});
-        check(geometry_of(cp, f, k, err) && f.n_expert == 256 && lamina::core::compiled_geometry_mismatch(f).empty(),
+        check(geometry_of(cp, f, k, err) && f.n_expert == 256 && lamina::geometry_unsupported(f).empty(),
               "the Coder's 256 experts are a run-time size, not a kernel mismatch");
         // an MTP block inside a Flash-Next file (block_count 49 counting it, nextn_predict_layers 1): the trunk's 48
         // layers are the compiled geometry, the block apart, and compress_ratios lists all 49
@@ -299,7 +299,7 @@ int main(int argc, char** argv) {
         const fs::path mp = d.path / "fn-mtp.gguf";
         fixture::write(mp, mk, {});
         const bool okm = geometry_of(mp, f, k, err);
-        check(okm && f.n_layers == 48 && f.n_mtp_layers == 1 && lamina::core::compiled_geometry_mismatch(f).empty(),
+        check(okm && f.n_layers == 48 && f.n_mtp_layers == 1 && lamina::geometry_unsupported(f).empty(),
               "Flash-Next with its MTP block inside: 48 trunk layers, the block apart" + (okm ? "" : ": " + err));
         Dims wrong = kQwen36;
         wrong.inner = 4000;

@@ -5,8 +5,7 @@
 // reader, the geometry and the layout tables know both.  Hy4-flash (`hy_v4_flash`) shares no layer with them: its
 // geometry and layout are lamina/hy4/geometry.hpp's; nor does Inkling 2 (`inkling2`, `inkling2_loop`:
 // lamina/inkling2/geometry.hpp).  Each family runs on an engine path of its own, which `lamina-engine` switches to
-// by the file's family (src/program/family_switch.cpp); a build without a family's path runs its file on
-// Flash-Next's, which refuses another family's geometry by name (core::compiled_geometry_mismatch).
+// by the file's family (src/program/family_switch.cpp; every CUDA build holds each path).
 //
 // No dependencies: the GGUF reader (the architecture guard) and the core geometry both include this.
 #pragma once

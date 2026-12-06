@@ -8,9 +8,6 @@
 //     qwen35moe and qwen35 (a dense FFN: no experts) every key is required (check_architecture_qwen35) but
 //     nextn_predict_layers: absent, the file holds no MTP block (in any family an MTP block inside the file, after
 //     the trunk, is counted in n_mtp_layers).
-//   * compiled_geometry_mismatch: the first field where a geometry differs from the shapes this engine's kernels
-//     are built for (the expert count is a run-time size and not compared; top-k is pinned by the qwen4exp guard
-//     before it, geometry_unsupported).
 //   * layer_tensors / global_tensors: the layout tables.  Names are GGUF names (blk.N.<suffix>), shapes are in
 //     GGUF order (dim 0 contiguous), as tools/gguf_reader.py prints them.
 //   * check_gguf_layout: every table entry present with its shape, inside its file, of a type with a known block
@@ -105,52 +102,6 @@ inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, i
     if (g.n_head % g.n_head_kv) return bad("attention.head_count is not a multiple of attention.head_count_kv");
     if (g.n_layers % g.qsa_interval) return bad("the layer count is not a multiple of full_attention_interval");
     return true;
-}
-
-/// The first geometry field that differs from the shapes this engine's kernels are built for (kCompiledShapes: the
-/// one of the model's width, else Flash-Next's), as "<what> is <got>, this engine's kernels are built for <want>";
-/// empty when none.  The layer count and n_expert are run-time sizes (the Coder ships 256 experts) and n_vocab the
-/// embedding's business; top-k is not compared here because the qwen4exp guard pins it to the shape's
-/// (geometry_unsupported, which geometry_from_gguf runs first).
-inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
-    const int width_shape = shape_of_width(g.n_embd);
-    const ModelGeometry& c = kCompiledShapes[width_shape >= 0 ? width_shape : kShapeFlashNext];
-    if (g.family != c.family)
-        return std::string("the model is ") + lamina::model_family_title(g.family) +
-               ", this engine's kernels are built "
-               "for " +
-               lamina::model_family_title(c.family);
-    struct F {
-        const char* what;
-        int64_t got, want;
-    };
-    const F fields[] = {
-        {"embedding_length", g.n_embd, c.n_embd},
-        {"full_attention_interval", g.qsa_interval, c.qsa_interval},
-        {"ssm.state_size", g.ssm_state_size, c.ssm_state_size},
-        {"ssm.group_count", g.ssm_k_heads, c.ssm_k_heads},
-        {"ssm.time_step_rank", g.ssm_v_heads, c.ssm_v_heads},
-        {"ssm.conv_kernel", g.ssm_d_conv, c.ssm_d_conv},
-        {"the GDN conv channels", g.ssm_conv_channels, c.ssm_conv_channels},
-        {"ssm.inner_size", g.ssm_value_dim, c.ssm_value_dim},
-        {"attention.head_count", g.n_head, c.n_head},
-        {"attention.head_count_kv", g.n_head_kv, c.n_head_kv},
-        {"attention.key_length", g.head_dim, c.head_dim},
-        {"attention.indexer.head_count", g.idx_q_heads, c.idx_q_heads},
-        {"attention.indexer.key_length", g.idx_key_dim, c.idx_key_dim},
-        {"hyper_connection.count", g.hc, c.hc},
-        {"hyper_connection.low_rank", g.hc_lr, c.hc_lr},
-        {"expert_feed_forward_length", g.n_ff, c.n_ff},
-        {"expert_shared_feed_forward_length", g.n_ff_shexp, c.n_ff_shexp},
-    };
-    for (const F& f : fields)
-        if (f.got != f.want) {
-            char buf[256];
-            std::snprintf(buf, sizeof buf, "%s is %lld, this engine's kernels are built for %lld", f.what,
-                          (long long) f.got, (long long) f.want);
-            return buf;
-        }
-    return {};
 }
 
 enum class LayerKind { Gdn, Attention, Mtp };
