@@ -387,8 +387,9 @@ yours before keeping them.
 ## Control vectors
 
 A control vector in llama.cpp's format (a GGUF of `direction.<layer>` tensors, `general.architecture`
-`controlvector`) steers Qwen3.8-Flash-Next at every token: after each layer of `--control-vector-layer-range A B`
-(default 1-47, inclusive), on every hyper-connection stream h, as llama.cpp applies it with `build_cvec`:
+`controlvector`) steers Qwen3.8-Flash-Next, or Qwen4-35B-A3B (a vector of its width, 2048 values a layer), at every
+token: after each layer of `--control-vector-layer-range A B` (default 1 to the last, 47 or 39, inclusive), on every
+hyper-connection stream h, as llama.cpp applies it with `build_cvec`:
 
 | `--cvec-mode` | |
 | --- | --- |

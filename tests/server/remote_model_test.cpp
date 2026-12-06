@@ -267,13 +267,19 @@ void test_roles(const fs::path& dir) {
               "blk.0.ffn_up.weight.lora_a (F16) has no known size inside the file");
     }
 
-    // control vectors (llama.cpp's cvector-generator: direction.<layer> from layer 1, the model's width in F32)
+    // control vectors (llama.cpp's cvector-generator: direction.<layer> from layer 1, the model's width in F32), of
+    // the width of a model the engine steers (Qwen3.8-Flash-Next's, Qwen4-35B-A3B's)
     const uint64_t w = (uint64_t) lamina::core::ModelGeometry{}.n_embd;
+    const uint64_t w4 = (uint64_t) lamina::core::kCompiledShapes[lamina::core::kShapeQwen4A3B].n_embd;
     const std::vector<Kv> cv = {str("general.architecture", "controlvector"),
                                 str("controlvector.model_hint", "qwen4exp"), u32("controlvector.layer_count", 2)};
     r = role("cvec.gguf", cv, {{"direction.1", {w}, F32, 1}, {"direction.2", {w}, F32, 2}});
     CHECK(r.kind == "control vector" && r.problem.empty() && r.what == "a control vector for qwen4exp, 2 layers" &&
-          r.use.find("--control-vector") != std::string::npos);
+          r.use == "--control-vector, on Qwen3.8-Flash-Next");
+    r = role("cvec-qwen4.gguf", cv, {{"direction.1", {w4}, F32, 1}, {"direction.2", {w4}, F32, 2}});
+    CHECK(r.kind == "control vector" && r.problem.empty() && r.use == "--control-vector, on Qwen4-35B-A3B");
+    CHECK(role("cvec-mixed.gguf", cv, {{"direction.1", {w4}, F32, 1}, {"direction.2", {w}, F32, 2}})
+              .problem.find("direction.2 must be " + std::to_string(w4) + " F32 values") != std::string::npos);
     r = role("cvec-narrow.gguf", cv, {{"direction.1", {64}, F32, 1}});
     CHECK(r.kind == "control vector" &&
           r.problem.find("must be " + std::to_string(w) + " F32 values") != std::string::npos);

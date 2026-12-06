@@ -67,6 +67,13 @@ std::string control_vector_problem(const lamina::GgufFile& gguf, int64_t n_embd)
     return {};
 }
 
+int control_vector_shape(const lamina::GgufFile& gguf, std::string& why) {
+    const std::vector<lamina::TensorInfo>& ts = gguf.tensors();
+    const int s = ts.empty() || ts.front().n_dims() != 1 ? -1 : shape_of_width((int64_t) ts.front().shape[0]);
+    why = control_vector_problem(gguf, kCompiledShapes[s < 0 ? kShapeFlashNext : s].n_embd);
+    return why.empty() ? s : -1;
+}
+
 bool control_vector_tables(const ControlVectorSpec& spec, int64_t n_layers, int64_t n_embd, ControlVectorTables& out,
                            std::string& err) {
     out = ControlVectorTables{};

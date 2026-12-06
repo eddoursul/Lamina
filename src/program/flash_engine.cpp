@@ -841,7 +841,8 @@ int FlashEngine::place_experts() {
 int FlashEngine::load_drafter() {
     // The MTP draft layer, loaded before the VRAM expert tier is sized from what is left: the one named, else the model
     // file's own MTP block (Qwen4-35B-A3B's; not with --no-mtp)
-    const bool flash_next = lamina::core::compiled_shape(g) == lamina::core::kShapeFlashNext;
+    const int shape = lamina::core::compiled_shape(g);   // (one of them: read_model refuses another)
+    const bool flash_next = shape == lamina::core::kShapeFlashNext;
     if (rv.file_mtp(o) && g.n_mtp_layers > 0) {
         rv.mtp = native_shards[0];
         std::fprintf(stderr, "lamina: the model file's MTP block (blk.%lld) drafts\n", (long long) g.n_layers);
@@ -854,8 +855,7 @@ int FlashEngine::load_drafter() {
         // a file that is not there, or another model's drafter: said as that
         if (!rv.mtp.empty())
             if (const std::string e = lamina::drafter_mismatch(
-                    o.mtp_flag, rv.mtp, lamina::DrafterKind::DraftLayer,
-                    flash_next ? "Qwen3.8-Flash-Next" : "Qwen4-35B-A3B",
+                    o.mtp_flag, rv.mtp, lamina::DrafterKind::DraftLayer, lamina::core::kShapeTitles[shape],
                     flash_next ? (std::string("its draft layer, ") + kDraftLayerFile).c_str()
                                : "its MTP block, in the model's file or an mtp-*.gguf of its own");
                 !e.empty()) {

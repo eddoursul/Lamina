@@ -101,6 +101,9 @@ inline constexpr ModelGeometry qwen4_a3b_geometry() {
 inline constexpr ModelGeometry kCompiledShapes[] = {kCompiledGeometry, qwen4_a3b_geometry()};
 inline constexpr int kShapeCount = (int) (sizeof kCompiledShapes / sizeof kCompiledShapes[0]);
 inline constexpr int kShapeFlashNext = 0, kShapeQwen4A3B = 1;
+/// Each compiled shape's model, for messages
+inline constexpr const char* kShapeTitles[] = {"Qwen3.8-Flash-Next", "Qwen4-35B-A3B"};
+static_assert(sizeof kShapeTitles / sizeof kShapeTitles[0] == kShapeCount, "a title for each compiled shape");
 
 /// The compiled shape whose kernel dimensions `g` has (the widths, the heads, the experts a token takes; not the layer
 /// count, the routed experts' count or the vocabulary), or -1

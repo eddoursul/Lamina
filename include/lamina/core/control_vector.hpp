@@ -32,6 +32,10 @@ namespace lamina::core {
 /// tensors direction.<layer> from layer 1 on, each `n_embd` F32 values inside the file (its values are read as it
 /// loads: control_vector_tables); "" where it takes it
 std::string control_vector_problem(const GgufFile& f, int64_t n_embd);
+/// The compiled shape (kCompiledShapes) whose models take the control vector `f`, without a model to check it for
+/// (lamina check): the shape of its first direction's width, where control_vector_problem at that width finds
+/// nothing; -1 with `why` (at Qwen3.8-Flash-Next's width for a width no shape has)
+int control_vector_shape(const GgufFile& f, std::string& why);
 
 struct ControlVectorSpec {
     struct File {
