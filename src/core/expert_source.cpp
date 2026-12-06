@@ -255,6 +255,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * W,
                              d.nact_multi.data() + (size_t) t * kNativeActBytes);
     const auto c2 = std::chrono::steady_clock::now();
+    // job_of maps an expert to its job while they are built, and is all -1 again before this returns, failed or not:
+    // a failed layer's stale jobs took the next window's entries (another expert's blob, past a job's MAXT tokens)
+    auto release_jobs = [&] {
+        for (int64_t i = 0; i < n_tok * k; ++i) {
+            const int64_t e = ids[i];
+            if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;
+        }
+    };
     int njobs = 0;
     for (int64_t t = 0; t < n_tok; ++t)
         for (int64_t j = 0; j < k; ++j) {
@@ -266,6 +274,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 d.fail = "a routed expert id is out of range";
                 d.fail_layer = d.layers;
                 d.fail_expert = e;
+                release_jobs();
                 return;
             }
             if (kind[i] >= 0) {   // a GPU computes this entry (a VRAM hit, a PCIe read, a GPU tier)
@@ -288,6 +297,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     d.fail_layer = d.layers;
                     d.fail_expert = e;
                     ++d.missing;
+                    release_jobs();
                     return;
                 }
                 jo = (int16_t) njobs++;
@@ -302,6 +312,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             ++jb.nt;
             ++d.multi_entries;
         }
+    release_jobs();
     const auto c3 = std::chrono::steady_clock::now();
     // the tiers' shares go out once the CPU's workers have started on theirs: a launch takes the host tens of
     // microseconds.  They take the q8_1 rows the window's router wrote, and write their rows into `out` themselves.
@@ -362,10 +373,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.ms_actq += ms(c1, c2);
     d.ms_jobs += ms(c2, c3);
     d.ms_run += ms(c3, c4);
-    for (int64_t i = 0; i < n_tok * k; ++i) {
-        const int64_t e = ids[i];
-        if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;
-    }
     d.multi_misses += njobs;
     ++d.layers;
     d.experts += n_tok * k;
