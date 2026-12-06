@@ -254,7 +254,6 @@ if(LAMINA_ENABLE_CUDA)
     src/kernels/cuda/s2_expert_grouped.cu
                           src/kernels/cuda/shared_expert.cu
                           src/kernels/cuda/gr.cu
-                          src/kernels/cuda/gdn.cu
                           src/kernels/cuda/qsa.cu
                           src/kernels/cuda/mapped_copy.cu
                           src/kernels/cuda/native_mmvq.cu

@@ -1,7 +1,7 @@
 // src/kernels/cuda/verify_kernels.cu - see include/lamina/kernels/verify_kernels.hpp.
 //
-// The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu) with
-// the same operation order, so a window's tokens are bitwise each token's alone.
+// A GDN kernel's arithmetic for a token does not depend on the window's length, so a window's tokens are bitwise each
+// token's alone; the recurrence keeps fused_gdn.cu's operation order (bitwise fused_gdn_seq's).
 #include "hit_plan.cuh"
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/gdn_norm.cuh"
@@ -117,7 +117,7 @@ gdn_ab_multi_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa
 }
 
 // The recurrence of a head's 32 state columns a block (blockIdx.y), each column's (column, row group) threads and state
-// rows as in fused_gdn_step_norm, so its arithmetic is unchanged; 4x the blocks of one 512-thread block a head.  OUT:
+// rows as in fused_gdn_seq, so its arithmetic is unchanged; 4x the blocks of one 512-thread block a head.  OUT:
 // the unnormalized output (o times rsqrt(S)) of tokens t_out_begin.. into y, normalized by gdn_out_norm_kernel; else
 // the state only (the commit's replay).
 constexpr int GS_COLS = 32;
@@ -182,7 +182,7 @@ gdn_step_split_kernel(float* __restrict__ state, const float* __restrict__ hbuf,
 }
 
 // y = o * rsqrt(mean(o^2) + eps) * gamma * sigmoid(z) per head and output token, the squares summed by the same warps
-// (columns 32 w .. 32 w + 31, the same butterfly) in the same order as fused_gdn_step_norm; with q8.q also y's q8_1
+// (columns 32 w .. 32 w + 31, the same butterfly) in the same order as fused_gdn_seq; with q8.q also y's q8_1
 // blocks, each a warp's columns (output token c's in column c)
 __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
                                                          float eps, float* __restrict__ y, int h_v, int T,

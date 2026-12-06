@@ -110,34 +110,6 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_kernel(float* __restrict__ hist
     h[c] = y;
 }
 
-constexpr int kAbRows = 8;   // gdn_ab_kernel's rows a block, a warp each
-__global__ void __launch_bounds__(kAbRows * 32)
-gdn_ab_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
-              const float* __restrict__ dt, const float* __restrict__ ssm_a, float* __restrict__ gate,
-              float* __restrict__ beta, int n, int h_v) {
-    const int row = blockIdx.x * kAbRows + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    if (row >= 2 * h_v) return;
-    const bool is_beta = row >= h_v;
-    const int r = is_beta ? row - h_v : row;
-    const uint4* w4 = reinterpret_cast<const uint4*>((is_beta ? wb : wa) + (size_t) r * n);
-    float acc = 0.0f;
-    for (int j = lane; j < n / 8; j += 32) {
-        const uint4 wv = __ldg(w4 + j);
-        const float4 xa = *reinterpret_cast<const float4*>(x + j * 8);
-        const float4 xb = *reinterpret_cast<const float4*>(x + j * 8 + 4);
-        acc = bf16x8_fma(acc, wv, xa, xb);
-    }
-    acc = warp_sum(acc);
-    if (lane != 0) return;
-    if (is_beta) {
-        beta[r] = 1.0f / (1.0f + __expf(-acc));
-    } else {
-        const float v = acc + dt[r];
-        const float sp = v > 20.0f ? v : log1pf(__expf(v));
-        gate[r] = sp * ssm_a[r];
-    }
-}
-
 }   // namespace
 
 void fused_gdn_conv_l2(float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
@@ -151,21 +123,6 @@ void fused_gdn_conv_l2(float* history, const float* qkv, const float* conv_w, fl
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "fused_gdn_conv_l2: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
-}
-
-void fused_gdn_ab(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
-                  float* gate, float* beta, int n_embd, int h_v, void* stream) {
-    if (!x || !w_alpha || !w_beta || !dt || !ssm_a || !gate || !beta || n_embd % 8 != 0 || h_v <= 0) {
-        std::fprintf(stderr, "fused_gdn_ab: invalid arguments\n");
-        std::exit(1);
-    }
-    gdn_ab_kernel<<<(unsigned) ((2 * h_v + (kAbRows - 1)) / kAbRows), kAbRows * 32, 0, (cudaStream_t) stream>>>(
-        x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "fused_gdn_ab: %s\n", cudaGetErrorString(e));
         std::exit(1);
     }
 }
@@ -193,16 +150,6 @@ void fused_gdn_seq(float* state, const float* q, const float* k, const float* v,
         std::fprintf(stderr, "fused_gdn_seq: %s\n", cudaGetErrorString(e));
         std::exit(1);
     }
-}
-
-void fused_gdn_step_norm(float* state, const float* q, const float* k, const float* v, const float* gate,
-                         const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
-                         void* stream) {
-    if (!y) {
-        std::fprintf(stderr, "fused_gdn_step_norm: invalid arguments\n");
-        std::exit(1);
-    }
-    fused_gdn_seq(state, q, k, v, 0, gate, beta, z, gamma, eps, y, h_k, h_v, 1, true, false, stream);
 }
 
 void fused_gdn_step_norm_silu(float* state, const float* q, const float* k, const float* v, const float* gate,
