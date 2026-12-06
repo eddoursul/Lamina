@@ -275,7 +275,7 @@ if(LAMINA_ENABLE_CUDA)
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/qsa_decode_attn.cu
                           src/kernels/cuda/fused_gdn.cu
-                          src/kernels/cuda/dequant_bf16.cu
+                          src/kernels/cuda/dequant_f16.cu
                           src/kernels/cuda/qsa_select.cu
                           src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/draft_proxy.cu
@@ -1000,8 +1000,8 @@ if(LAMINA_BUILD_TESTS)
   # the device dequantizers vs the artifact's CPU dequantizers on the real shards (not a ctest: needs
   # the 38 GB model; run it by hand)
   if(LAMINA_ENABLE_CUDA)
-    add_executable(dequant_bf16_test tests/kernels/dequant_bf16_test.cpp)
-    target_link_libraries(dequant_bf16_test PRIVATE lamina_kernels lamina_artifact CUDA::cudart_static)
+    add_executable(dequant_f16_test tests/kernels/dequant_f16_test.cpp)
+    target_link_libraries(dequant_f16_test PRIVATE lamina_kernels lamina_artifact CUDA::cudart_static)
   endif()
 
   add_test(NAME pool_test COMMAND pool_test --selftest)

@@ -7,7 +7,7 @@
 #include "lamina/core/layout.hpp"
 #include "lamina/core/peer_link.hpp"
 #include "lamina/kernels/cvec.hpp"
-#include "lamina/kernels/dequant_bf16.hpp"
+#include "lamina/kernels/dequant_f16.hpp"
 #include "lamina/kernels/kv_q4.hpp"
 #include "lamina/kernels/native_ple_postops.hpp"
 #include "lamina/kernels/native_qsa_indexer.hpp"

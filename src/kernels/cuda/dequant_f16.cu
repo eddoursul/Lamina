@@ -1,10 +1,9 @@
-// src/kernels/cuda/dequant_bf16.cu - see include/lamina/kernels/dequant_bf16.hpp.
+// src/kernels/cuda/dequant_f16.cu - see include/lamina/kernels/dequant_f16.hpp.
 //
 // Arithmetic transcribed from ggml/src/ggml-quants.c at the pinned llama.cpp (MIT License, Copyright (c) 2023-2026
 // The ggml authors): dequantize_row_q2_0/q4_0/q5_0/q8_0/q3_K/q4_K/q5_K/q6_K/iq4_nl/iq4_xs.
 #include "lamina/artifact/ggml_type.hpp"
-#include "lamina/kernels/bf16_bits.hpp"
-#include "lamina/kernels/dequant_bf16.hpp"
+#include "lamina/kernels/dequant_f16.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/k_scales.hpp"
 #include "lamina/kernels/launch.hpp"
@@ -22,12 +21,10 @@ namespace {
 __device__ __forceinline__ float h2f(const uint8_t* p) {
     return __half2float(__ushort_as_half((uint16_t) (p[0] | (p[1] << 8))));
 }
-__device__ __forceinline__ void put(uint16_t* o, int i, float v) { o[i] = bf16_from_f32(v); }
 struct H16 {
     uint16_t v;
 };
 __device__ __forceinline__ void put(H16* o, int i, float v) { o[i].v = __half_as_ushort(__float2half_rn(v)); }
-__device__ __forceinline__ void put(float* o, int i, float v) { o[i] = v; }
 
 __constant__ int8_t kv_iq4nl[16] = LAMINA_IQ4NL_VALUES;
 
@@ -436,11 +433,6 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
 
 }   // namespace
 
-bool dequant_bf16_supported(int ggml_type) noexcept {
-    int a, b;
-    return geometry(ggml_type, a, b);
-}
-
 namespace {
 // the i-quant formats (llama.cpp's dequantizers, iq_kernels.cu)
 bool iq_only(int t) {
@@ -448,11 +440,6 @@ bool iq_only(int t) {
            t == GgmlType::IQ2_S || t == GgmlType::IQ1_M;
 }
 }   // namespace
-
-void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
-                  void* stream) {
-    launch<uint16_t>(ggml_type, blocks, row0, rows, cols, out, stream);
-}
 
 void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                  void* stream) {
@@ -462,16 +449,6 @@ void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, 
         return;
     }
     launch<H16>(ggml_type, blocks, row0, rows, cols, reinterpret_cast<H16*>(out), stream);
-}
-
-void dequant_f32(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, float* out,
-                 void* stream) {
-    if (iq_only(ggml_type)) {
-        iq_dequant_f32(ggml_type, (const uint8_t*) blocks + (size_t) row0 * iq_row_bytes(ggml_type, cols), rows * cols,
-                       out, stream);
-        return;
-    }
-    launch<float>(ggml_type, blocks, row0, rows, cols, out, stream);
 }
 
 }   // namespace lamina::kernels
