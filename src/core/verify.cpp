@@ -408,8 +408,8 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
             b.take<uint8_t>(lamina::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff, rotated));
         if (rotated) {
             xr_ = b.take<float>(T * N);
-            had_sx_ = lamina::kernels::hadamard_device_signs(had.signs_of((int) N), (int) N);
-            had_sh_ = lamina::kernels::hadamard_device_signs(had.signs_of((int) g.n_ff), (int) g.n_ff);
+            had_sx_ = had.signs_of((int) N) != nullptr ? b.take<float>(N) : nullptr;
+            had_sh_ = had.signs_of((int) g.n_ff) != nullptr ? b.take<float>((uint64_t) g.n_ff) : nullptr;
         }
         head_mixed_ = b.take<float>(T * N);
         head_inj_ = b.take<float>(HC);
@@ -461,6 +461,15 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
             err = "verify: the gates' averages could not be set";
             return false;
         }
+    }
+    {   // the rotated experts' sign vectors (hadamard.hpp) on this GPU: the arena's, given back with the window's
+        const lamina::kernels::cpu::HadamardSpec& had = hits_.layout->rotation();
+        for (const auto& [d, width] : {std::pair<float*, int64_t>{had_sx_, (int64_t) N}, {had_sh_, g.n_ff}})
+            if (d != nullptr && cudaMemcpy(d, had.signs_of((int) width), (size_t) width * sizeof(float),
+                                           cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "verify: the experts' sign vectors could not be set";
+                return false;
+            }
     }
     {
         std::vector<unsigned long long> sp((size_t) hits.slots);

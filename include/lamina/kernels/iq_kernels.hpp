@@ -108,8 +108,6 @@ size_t native_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff, bool rotat
 void hadamard_rows(const float* x, float* y, int64_t rows, int64_t width, const float* signs, void* stream);
 /// The same in place on FP16 rows: FP32 arithmetic, rounded once on the store.
 void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, const float* signs, void* stream);
-/// The current device's copy of a host sign vector (made once; kept for the process).
-const float* hadamard_device_signs(const float* host, int width);
 
 /// Grouped experts in the native format: group g's blob at device address grp_ptr[g]; its entries
 /// [grp_start[g], grp_start[g+1]) read token ent_tok[e]'s activation in `L.gu_act` format and write row ent_dst[e]

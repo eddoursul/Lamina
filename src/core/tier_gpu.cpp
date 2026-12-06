@@ -44,7 +44,7 @@ TierGpu::~TierGpu() {
     if (pre_s_) cudaStreamSynchronize(pre_s_);
     for (auto& gr : graphs_) cudaGraphExecDestroy(gr.exec);
     cache_.close();
-    void* dev[] = {d_xq_, d_plan_, d_scratch_, d_rows_, d_count_, d_pre_};
+    void* dev[] = {d_xq_, d_plan_, d_scratch_, d_rows_, d_count_, d_pre_, d_signs_};
     for (void* p : dev)
         if (p) cudaFree(p);
     void* host[] = {h_x_, h_plan_};
@@ -97,6 +97,12 @@ bool TierGpu::init(int device, int main_device, int64_t n_embd, int64_t n_ff, in
     run("device buffers", cudaMalloc((void**) &d_rows_, ob));
     run("device buffers", cudaMalloc((void**) &d_count_, sizeof(unsigned)));
     run("device buffers", cudaMemset(d_count_, 0, sizeof(unsigned)));
+    // the rotated experts' down sign vector (hadamard.hpp): this GPU's copy, given back with the tier
+    if (const float* signs = lay.rotation().signs_of((int) n_ff); signs != nullptr) {
+        run("the experts' sign vector", cudaMalloc((void**) &d_signs_, (size_t) n_ff * sizeof(float)));
+        run("the experts' sign vector",
+            cudaMemcpy(d_signs_, signs, (size_t) n_ff * sizeof(float), cudaMemcpyHostToDevice));
+    }
     if (e != cudaSuccess) {
         err = std::string("second GPU: ") + step + ": " + cudaGetErrorString(e);
         return false;
@@ -167,9 +173,8 @@ bool TierGpu::graph_for(const lamina::kernels::cpu::NativeFmt& f, int groups, in
     L.q5k_fma = f.q5k_fma;
     L.shape_rows = true;   // the kernels of every compiled shape's widths (Flash-Next's are the same)
     if (lamina::kernels::cpu::tq_supported(d_type)) {   // the trellis formats are Hadamard-folded (core::PackImage)
-        const lamina::kernels::cpu::HadamardSpec& had = lay_->rotation();
-        L.had_block = had.block;
-        L.d_signs = lamina::kernels::hadamard_device_signs(had.signs_of((int) n_ff_), (int) n_ff_);
+        L.had_block = lay_->rotation().block;
+        L.d_signs = d_signs_;
     }
     const PlanLayout P(cap_);
     const auto* pi = (const int32_t*) d_plan_;

@@ -87,6 +87,7 @@ private:
     uint8_t *d_xq_ = nullptr, *d_plan_ = nullptr, *d_scratch_ = nullptr;
     float* d_rows_ = nullptr;       // the rows, then copied out in full transactions
     unsigned* d_count_ = nullptr;   // the rows-out kernel's block counter
+    float* d_signs_ = nullptr;      // the rotated experts' down sign vector, n_ff floats (null: identity or none)
     // part 0: the experts in its cache, launched at once; part 1: the prefetched ones, after their copies.  `prep`: the
     // graph copies the plan and the activations in (the first launch of a layer)
     struct Graph {

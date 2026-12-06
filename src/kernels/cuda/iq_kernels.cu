@@ -23,9 +23,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <map>
-#include <mutex>
-#include <tuple>
 
 // The q8 blocks' sizes (ggml_type.hpp) are ggml-common.h's
 static_assert(sizeof(block_q8_0) == lamina::kQ8_0Bytes && sizeof(block_q8_1) == lamina::kQ8_1Bytes &&
@@ -1465,22 +1462,6 @@ void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, const float* si
     hadamard_rows_kernel<__half><<<blocks, kHadRows * 32, 0, (cudaStream_t) stream>>>(
         (const __half*) x, (__half*) x, signs, 1.0f / std::sqrt((float) cpu::kHadamardBlock), rows, width);
     check("hadamard_rows_f16");
-}
-
-const float* hadamard_device_signs(const float* host, int width) {
-    if (host == nullptr || width <= 0) return nullptr;
-    static std::mutex mu;
-    static std::map<std::tuple<int, const float*, int>, float*> table;   // (device, host vector, width)
-    int dev = 0;
-    cudaGetDevice(&dev);
-    std::lock_guard<std::mutex> lock(mu);
-    float*& d = table[std::make_tuple(dev, host, width)];
-    if (d == nullptr && (cudaMalloc((void**) &d, (size_t) width * sizeof(float)) != cudaSuccess ||
-                         cudaMemcpy(d, host, (size_t) width * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)) {
-        std::fprintf(stderr, "hadamard_device_signs: %s\n", cudaGetErrorString(cudaGetLastError()));
-        std::exit(1);
-    }
-    return d;
 }
 
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,

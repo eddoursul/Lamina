@@ -322,9 +322,9 @@ private:
     bool pcie_share_ = true;
     int groups_[9] = {};
     // the layers the pool takes the router's Q8_K rows (io_.xk), and its q8_1 rows (io_.xq1: pool_takes_q8_1)
-    std::vector<uint8_t> xk_layer_, x1_layer_;            // x1_layer_: the pool takes the q8_1 rows (pool_takes_q8_1)
-    float* xr_ = nullptr;                                 // Hadamard-folded layers: the FFN input rotated (T rows)
-    const float *had_sx_ = nullptr, *had_sh_ = nullptr;   // their sign vectors on this GPU, n_embd and n_ff floats
+    std::vector<uint8_t> xk_layer_, x1_layer_;      // x1_layer_: the pool takes the q8_1 rows (pool_takes_q8_1)
+    float* xr_ = nullptr;                           // Hadamard-folded layers: the FFN input rotated (T rows)
+    float *had_sx_ = nullptr, *had_sh_ = nullptr;   // their sign vectors, n_embd and n_ff floats (null: identity)
     int64_t xk_stride_ = 0;
     int n_tiers_ = 0;                     // the GPU tiers (set_tiers)
     bool tier_peer_[kMaxGpuTiers] = {};   // (set_tier_peer)

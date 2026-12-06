@@ -126,6 +126,8 @@ struct ExpertRunner::Impl {
                                 // starts, the row lists (moe_gather_add), bounds
     uint8_t* xq = nullptr;      // MMQ: a batch's rows as q8_1 (gate/up's input, then down's)
     int32_t* ident = nullptr;   // MMQ: the identity row map
+    // the rotated experts' sign vectors on this GPU, n_embd and n_ff floats (null: identity, none)
+    float *had_sx = nullptr, *had_sh = nullptr;
     std::vector<int32_t> mark, first, count;
     uint8_t* stage[SLOTS] = {};
     void** ptrs = nullptr;   // NPTR arrays of n_expert device pointers
@@ -238,6 +240,8 @@ ExpertRunner::~ExpertRunner() {
     for (uint8_t* p : m.h_up)
         if (p) cudaFreeHost(p);
     if (m.owned) cudaFree(m.owned);
+    for (float* p : {m.had_sx, m.had_sh})
+        if (p) cudaFree(p);
     if (m.copy) cudaStreamDestroy(m.copy);
     if (m.remote && m.s) cudaStreamDestroy(m.s);
 }
@@ -308,6 +312,16 @@ bool ExpertRunner::init(int device, int main_device, void* stream, core::ExpertS
         err = "prompt experts: pinned input and sum buffers";
         return false;
     }
+    // the rotated experts' sign vectors (hadamard.hpp): this GPU's copies, given back with the runner
+    const int64_t FF = widths(*m.lay).FF;
+    for (const auto& [d, width] : {std::pair<float**, int64_t>{&m.had_sx, N}, {&m.had_sh, FF}})
+        if (const float* h = m.lay->rotation().signs_of((int) width);
+            h != nullptr &&
+            (cudaMalloc((void**) d, (size_t) width * sizeof(float)) != cudaSuccess ||
+             cudaMemcpy(*d, h, (size_t) width * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)) {
+            err = "prompt experts: the experts' sign vectors";
+            return false;
+        }
     return true;
 }
 
@@ -793,8 +807,8 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
         const int64_t r0 = off[j0], rows = off[j1] - r0;
         const bool q = use_mmq && rows <= ROWS;   // an expert with more rows is multiplied in pieces, in FP16
         // Hadamard-folded experts (hadamard.hpp): their inputs rotated, in the quantizers of the MMQ path, here in FP16
-        const float* sx = f.had_gu ? lamina::kernels::hadamard_device_signs(f.gu_signs, (int) N) : nullptr;
-        const float* sh = f.had_d ? lamina::kernels::hadamard_device_signs(f.d_signs, (int) FF) : nullptr;
+        const float* sx = f.had_gu ? m.had_sx : nullptr;
+        const float* sh = f.had_d ? m.had_sh : nullptr;
         const bool in_place = q && gu_tab;
         bool d_place = in_place && d_tab;   // down too, where each cache slot has the room (a uniform one may not)
         for (size_t j = j0; d_place && j < j1; ++j)
