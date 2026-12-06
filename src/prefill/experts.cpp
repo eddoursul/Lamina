@@ -35,8 +35,7 @@ struct Widths {
     int64_t N, FF, FF2;
 };
 Widths widths(const lamina::kernels::cpu::ExpertLayout& lay) {
-    const int64_t ff = lay.fmt.empty() ? lamina::kernels::cpu::FF : lay.fmt[0].n_ff;
-    return {lay.fmt.empty() ? lamina::kernels::cpu::H : lay.fmt[0].n_embd, ff, 2 * ff};
+    return {lay.fmt[0].n_embd, lay.fmt[0].n_ff, 2 * lay.fmt[0].n_ff};
 }
 // Batches of consecutive ids, at most G experts and ROWS rows (an expert with more rows is a batch of its own, in
 // pieces of ROWS).  Per-expert launches made the host, not the GPU, the limit (~10 calls for each of ~500 experts a
@@ -588,7 +587,7 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
         m.timed = false;
     }
     const auto& lay = *m.lay;
-    const auto& f = lay.fmt.empty() ? lamina::kernels::cpu::NativeFmt{} : lay.fmt[(size_t) layer];
+    const auto& f = lay.fmt[(size_t) layer];
     const auto [N, FF, FF2] = widths(lay);
     const int shape = core::shape_of_width(N);   // the kernels' instance of these widths
     const size_t bb = (size_t) lay.blob_bytes(layer);

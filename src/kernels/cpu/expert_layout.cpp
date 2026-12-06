@@ -363,11 +363,9 @@ bool native_layout_parse(std::istream& in, int64_t n_layers, int64_t n_expert, c
     err = "this pack has native (IQ) experts but the engine was built without LAMINA_NATIVE_EXPERTS";
     return false;
 #else
-    L.native = true;
     L.fmt.resize((size_t) n_layers);
     L.offset.assign((size_t) n_layers, ~0ull);
     L.bytes.assign((size_t) n_layers, 0);
-    L.max_blob = 0;
     int64_t n_embd = H, n_ff = FF;
     std::string line;
     while (std::getline(in, line)) {

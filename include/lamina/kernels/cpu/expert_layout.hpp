@@ -1,10 +1,9 @@
 // include/lamina/kernels/cpu/expert_layout.hpp - where each routed expert lives in the arena.
 //
-// The canonical layout (the default, before a pack's is read) has one blob size for every layer, `BLOB`, in the
-// Lamina Q2_0 expert form.  The pack computed from a model's GGUF (core::PackImage) keeps each expert's raw GGUF
-// slices, so the blob size and the formats change from layer to layer; its `native_experts.txt` says how.
-// Everything that touches an expert blob - the arena, the VRAM tier, the prompt path, the CPU pool, the GPU window -
-// takes the model's table, which its run reads from the pack (core::ExpertSource::layout() hands it on).
+// The pack computed from a model's GGUF (core::PackImage) keeps each expert's raw GGUF slices, so the blob size and
+// the formats change from layer to layer; its `native_experts.txt` says how (expert_layout_parse_text).  Everything
+// that touches an expert blob - the arena, the VRAM tier, the prompt path, the CPU pool, the GPU window - takes the
+// model's table, which its run reads from the pack (core::ExpertSource::layout() hands it on).
 #pragma once
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -19,18 +18,17 @@
 namespace lamina::kernels::cpu {
 
 struct ExpertLayout {
-    bool native = false;
-    int64_t n_layers = 0, n_expert = NE;
-    std::vector<NativeFmt> fmt;            ///< per layer (native packs)
-    std::vector<uint64_t> offset, bytes;   ///< per layer: where its 512 blobs start, bytes per blob
+    int64_t n_layers = 0, n_expert = 0;
+    std::vector<NativeFmt> fmt;            ///< per layer
+    std::vector<uint64_t> offset, bytes;   ///< per layer: where its n_expert blobs start, bytes per blob
     int version = 0;                       ///< native_experts.txt's header version (0 = none given)
-    uint64_t max_blob = BLOB;
-    uint64_t total = 0;   ///< every layer's blobs
+    uint64_t max_blob = 0;                 ///< the largest layer's blob
+    uint64_t total = 0;                    ///< every layer's blobs
     /// The Hadamard spec the layout was read with (expert_layout_parse_text's, which its caller keeps while the layout
     /// is used): the layers' sign vectors point into it.  Null: none read.
     const HadamardSpec* hadamard = nullptr;
 
-    uint64_t blob_bytes(int64_t layer) const { return native ? bytes[(size_t) layer] : (uint64_t) BLOB; }
+    uint64_t blob_bytes(int64_t layer) const { return bytes[(size_t) layer]; }
     /// The experts' rotation: that spec, or an empty one (none folded)
     const HadamardSpec& rotation() const {
         static const HadamardSpec none;

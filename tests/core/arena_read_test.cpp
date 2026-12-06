@@ -57,7 +57,6 @@ int main() {
         return 1;
     }
     C::ExpertLayout lay;
-    lay.native = true;
     lay.n_layers = 1;
     lay.n_expert = kExperts;
     lay.fmt = {f};

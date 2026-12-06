@@ -172,7 +172,7 @@ std::string flash_file_problem(const std::vector<std::string>& shards, const Fil
                std::to_string(g.n_expert) +
                " (ArenaExpertSource: the expert layout was loaded for a different geometry)";
     // the experts' widths, the layout's against the metadata's (the kernels are the shape's)
-    if (!lay.fmt.empty() && (lay.fmt[0].n_embd != g.n_embd || lay.fmt[0].n_ff != g.n_ff))
+    if (lay.fmt[0].n_embd != g.n_embd || lay.fmt[0].n_ff != g.n_ff)
         return "the experts are " + std::to_string(lay.fmt[0].n_embd) + " x " + std::to_string(lay.fmt[0].n_ff) +
                ", the metadata's widths " + std::to_string(g.n_embd) + " x " + std::to_string(g.n_ff);
     // the dense matrices NativeDense serves, which the verify window must find served
