@@ -347,6 +347,7 @@ int FlashEngine::read_model() {
         fo.ple_gguf = rv.ple_gguf;
         fo.hc_q8 = o.hc_q8;
         fo.expert_exact = o.expert_math == "exact";
+        fo.mtp = rv.file_mtp(o);
         if (const std::string e = lamina::core::flash_file_problem(native_shards, fo); !e.empty()) {
             std::fprintf(stderr, "lamina: %s\n", e.c_str());
             return 1;
@@ -841,7 +842,7 @@ int FlashEngine::load_drafter() {
     // The MTP draft layer, loaded before the VRAM expert tier is sized from what is left: the one named, else the model
     // file's own MTP block (Qwen4-35B-A3B's; not with --no-mtp)
     const bool flash_next = lamina::core::compiled_shape(g) == lamina::core::kShapeFlashNext;
-    if (rv.mtp.empty() && !o.no_mtp && g.n_mtp_layers > 0 && o.spec >= 2) {
+    if (rv.file_mtp(o) && g.n_mtp_layers > 0) {
         rv.mtp = native_shards[0];
         std::fprintf(stderr, "lamina: the model file's MTP block (blk.%lld) drafts\n", (long long) g.n_layers);
     }

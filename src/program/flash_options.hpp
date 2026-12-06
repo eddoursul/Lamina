@@ -288,6 +288,9 @@ struct Resolved {
     bool uma = false;               // the main GPU shares the system's memory (core::gpu_shares_memory)
     std::vector<int64_t> eos_ids;   // the tokens an answer ends with: --eos-ids, else the model file's
     lamina::ChatTokens chat;        // the model's chat tokens (the prompt plan's turns, the pictures' pads)
+    /// Whether the model file's own MTP block drafts, where it has one (Qwen4-35B-A3B's): no drafter named, not
+    /// --no-mtp.  The start's file check asks it, as the drafter's load does.
+    bool file_mtp(const Options& o) const { return mtp.empty() && !o.no_mtp; }
 };
 
 /// The tiers by their GPU: the first tier is the second GPU.
