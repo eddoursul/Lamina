@@ -74,7 +74,9 @@ int pick_main_gpu(const std::vector<GpuInfo>& gpus);
 /// none.
 void gpu_keep(int device, bool keep);
 /// The context a query made on `device`, a GPU the engine then leaves out, goes with all it holds
-/// (cudaDeviceReset), unless the card is kept (gpu_keep): then nothing is done.  `device` is current after it.
+/// (cudaDeviceReset), unless the card is kept (gpu_keep): then nothing is done.  A keep asked while the reset runs
+/// waits for it, so the keeper's context is made after it.  After a reset `device` is current without a context: the
+/// caller makes its own card current before its next CUDA call (which would make one on `device` again).
 void gpu_reset_unused(int device);
 
 /// What another part of this process will borrow of `device` between requests (lamina's image encoder, where

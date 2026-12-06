@@ -334,11 +334,10 @@ void gpu_keep(int device, bool keep) {
 }
 
 void gpu_reset_unused(int device) {
+    // the keeps asked and the reset under one lock: a keep taken meanwhile waits until the context is gone
+    const std::lock_guard<std::mutex> lk(g_keep_mu);
+    if ((size_t) device < g_keep.size() && g_keep[(size_t) device] > 0) return;
     (void) cudaSetDevice(device);
-    {
-        const std::lock_guard<std::mutex> lk(g_keep_mu);
-        if ((size_t) device < g_keep.size() && g_keep[(size_t) device] > 0) return;
-    }
     (void) cudaDeviceReset();
     (void) cudaGetLastError();
 }
