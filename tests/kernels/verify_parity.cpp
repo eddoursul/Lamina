@@ -1410,7 +1410,7 @@ int test_decode_attn(std::mt19937& rng, cudaStream_t s, int shape = lamina::core
     sh.n_head = lamina::core::kCompiledShapes[shape].n_head;
     const int HD = (int) sh.head_dim, NH = (int) sh.n_head, NKV = (int) sh.n_head_kv;
     const int cells = 4096, pages = cells / (int) sh.page_size;
-    const int64_t cap = lamina::kernels::qsa_selection_width(lamina::kernels::kTopkMaxCells, sh);
+    const int64_t cap = lamina::kernels::qsa_max_selection_width(sh);
     const size_t n_codes = (size_t) cells * NKV * HD, n_scales = n_codes / lamina::kernels::KV_Q8_GROUP;
     std::vector<int32_t> table((size_t) pages);
     for (int i = 0; i < pages; ++i) table[(size_t) i] = (i * 3 + 1) % pages;   // a permuted page table
@@ -1678,7 +1678,7 @@ int test_kv_roundtrip(std::mt19937& rng, cudaStream_t s, int shape = lamina::cor
     sh.n_head = lamina::core::kCompiledShapes[shape].n_head;
     const int HD = (int) sh.head_dim, NH = (int) sh.n_head, NKV = (int) sh.n_head_kv, cells = 2048;
     const int pages = cells / (int) sh.page_size, per_tok = NKV * HD;
-    const int64_t cap = lamina::kernels::qsa_selection_width(lamina::kernels::kTopkMaxCells, sh);
+    const int64_t cap = lamina::kernels::qsa_max_selection_width(sh);
     const size_t rows = (size_t) cells * NKV;
     std::vector<int32_t> table((size_t) pages);
     for (int i = 0; i < pages; ++i) table[(size_t) i] = i;

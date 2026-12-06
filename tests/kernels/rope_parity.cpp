@@ -160,8 +160,8 @@ int main(int argc, char** argv) {
             for (int i = 0; i < kHalf; ++i) {
                 const float c = hcos[(size_t) pos[(size_t) r] * kHalf + i];
                 const float s = hsin[(size_t) pos[(size_t) r] * kHalf + i];
-                float oa = 0, ob = 0;
-                lamina::kernels::rope_neox_pair(xr[i], xr[kHalf + i], c, s, oa, ob);
+                const float a = xr[i], b = xr[kHalf + i];   // the NEOX pair (i, i + n_rot/2)
+                const float oa = a * c - b * s, ob = a * s + b * c;
                 orow[i] = oa;
                 orow[kHalf + i] = ob;
             }

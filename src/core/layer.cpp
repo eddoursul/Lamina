@@ -372,7 +372,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             lamina::kernels::rope_table_set(st.cos_tab, st.sin_tab, (int) max_cells, lamina::kernels::rope_scaling());
     }
     // the page table starts as the IDENTITY, which is the simplest legal mapping and what a caller that does
-    // not page at all wants.  A real allocator re-points it; nothing outside `kv_append`/`kv_gather` may care.
+    // not page at all wants.  A real allocator re-points it; only the appends and the readers resolve rows through it.
     std::vector<int32_t> tab((size_t) pages);
     for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) i;
     cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);

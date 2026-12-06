@@ -437,7 +437,7 @@ __device__ __forceinline__ void block_exclusive2(int a, int b, int& ea, int& eb,
     __syncthreads();
 }
 
-// The same selection as the per-cell topk_kernel: the `width` cells of the largest block scores (a block's score
+// The selection: the `width` cells of the largest block scores (a block's score
 // counts for each of its cells), ties to the lowest cell, emitted ascending.  A radix select, 8 bits at a time, over
 // the order keys, with a histogram per warp.  The complete blocks go in rows of TOPK_T: thread t has block
 // row * TOPK_T + t, the first TOPK_ROWS rows in registers (read once, 131K cells), the others from memory in each
@@ -980,7 +980,7 @@ size_t topk_smem_limit() {
 }   // namespace
 
 int64_t qsa_select_max_cells(const QsaShapes& s) {
-    const int64_t ints = (int64_t) (topk_smem_limit() / sizeof(int)) - qsa_selection_width(kTopkMaxCells, s);
+    const int64_t ints = (int64_t) (topk_smem_limit() / sizeof(int)) - qsa_max_selection_width(s);
     return ints > 0 ? ints / 64 * TOPK_T * R : 0;
 }
 
@@ -989,7 +989,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     if (nq <= 0) return;
     const int64_t tab_rows = topk_tab_rows(max_blocks);
     const size_t smem = topk_smem_bytes(tab_rows, cap);
-    if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s) || max_blocks < 2) {
+    if (s.idx_block != R || cap < qsa_max_selection_width(s) || max_blocks < 2) {
         std::fprintf(stderr, "qsa_block_topk: unsupported geometry or cap\n");
         std::exit(1);
     }

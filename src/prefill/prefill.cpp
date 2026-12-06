@@ -348,7 +348,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::NativeEmbed& embed, 
     }
     const int64_t K = d.K, NE = d.NE, N = d.N;
     m.s = lamina::kernels::qsa_shapes(g);
-    m.cap = lamina::kernels::qsa_selection_width(lamina::kernels::kTopkMaxCells, m.s);
+    m.cap = lamina::kernels::qsa_max_selection_width(m.s);
     m.max_blocks = ss.qsa_states[0].max_cells / m.s.idx_block + 2;
     m.ev_in.assign((size_t) ((max_chunk + SUB - 1) / SUB), nullptr);
     m.ev_piece.assign(m.ev_in.size(), nullptr);
@@ -489,7 +489,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const lamina::kerne
                                const core::SessionState& ss, int64_t chunk, bool offload, int helpers) {
     const lamina::kernels::QsaShapes s = lamina::kernels::qsa_shapes(g);
     Alloc a;
-    layout(a, Dims(g), xl, chunk, lamina::kernels::qsa_selection_width(lamina::kernels::kTopkMaxCells, s),
+    layout(a, Dims(g), xl, chunk, lamina::kernels::qsa_max_selection_width(s),
            ss.qsa_states[0].max_cells / s.idx_block + 2, offload, std::min(helpers, kMaxHelpers));
     return a.used;
 }

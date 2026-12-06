@@ -263,7 +263,7 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
     n_vocab_ = wo->ne1;
 
     const lamina::kernels::QsaShapes s = lamina::kernels::qsa_shapes(g);
-    cap_ = lamina::kernels::qsa_selection_width(lamina::kernels::kTopkMaxCells, s);
+    cap_ = lamina::kernels::qsa_max_selection_width(s);
     max_blocks_ = ss.qsa_states[0].max_cells / s.idx_block + 2;
     attn_scratch_floats_ = (int64_t) lamina::kernels::qsa_decode_attn_scratch_floats(cap_, s);
 

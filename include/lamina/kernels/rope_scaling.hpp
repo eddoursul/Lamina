@@ -65,7 +65,7 @@ struct RopeKernelArgs {
 /// against the pre-scaling builder bit for bit.
 struct RopeScaling {
     RopeScalingType type = RopeScalingType::None;
-    double freq_base = 1e7;     ///< `rope.freq_base` (the value pinned by `qsa_freq_base()`)
+    double freq_base = 1e7;     ///< `rope.freq_base` (the artifact's)
     double factor = 1.0;        ///< `--rope-scale`: how far past the trained context the run goes
     double freq_scale_in = 0;   ///< `--rope-freq-scale`: the raw ggml knob; 0 = 1/factor
     double orig_ctx = 262144;   ///< `--yarn-orig-ctx`: the context the model was trained over (core::kTrainedContext)
