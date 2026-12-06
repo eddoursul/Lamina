@@ -74,7 +74,8 @@ class SequenceCache {
 public:
     /// `chain_cap`: checkpoints a conversation keeps (0: the cache is off); `ckpt_bytes`: one checkpoint's buffer;
     /// `park_budget`, `park_slots`, `min_tokens`: the park's (ConversationCache); `sessions`: the engine's sessions,
-    /// each holding one live conversation (one, or as many as requests decode together).
+    /// each holding one live conversation (one, or as many as requests decode together), kMaxSessions at most (begin's
+    /// busy mask; more: std::invalid_argument).
     SequenceCache(int chain_cap, uint64_t ckpt_bytes, uint64_t park_budget, size_t park_slots, int64_t min_tokens,
                   int sessions = 1);
     virtual ~SequenceCache();

@@ -215,10 +215,13 @@ struct Start {
     bool park_rest = false;   ///< kContinue: another conversation's request - the session's own is parked first
 };
 
-/// The start of a prompt of `ids` among the sessions' conversations `lives` (bit s of `busy`: session s decodes, so
-/// it only lends) and the parked ones, of the request's `tag`; `ends` and `free_rewind` (the sessions' conversations
-/// alone) as reusable()'s.  The longest start wins; of equal ones a session that does not decode, then the park,
-/// then a decoding session.
+/// The sessions a busy mask holds (choose_start's, SequenceCache::begin's): a bit each
+constexpr int kMaxSessions = 64;
+
+/// The start of a prompt of `ids` among the sessions' conversations `lives`, kMaxSessions at most (bit s of `busy`:
+/// session s decodes, so it only lends) and the parked ones, of the request's `tag`; `ends` and `free_rewind` (the
+/// sessions' conversations alone) as reusable()'s.  The longest start wins; of equal ones a session that does not
+/// decode, then the park, then a decoding session.
 ///   * A conversation's own next request (superseded: its end, few cells before it, the same request again, its last
 ///     answer in another rendering) continues it where it is: in its session, or back from the park.
 ///   * Any other request is a new conversation, which takes the session whose conversation is the smallest (one that

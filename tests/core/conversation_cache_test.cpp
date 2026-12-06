@@ -19,14 +19,16 @@
 //      taken back or lending) and on several (the session that holds the conversation; a new one in the session
 //      that holds nothing, else the one with the smallest conversation, of equal ones the one used longest ago; a
 //      sibling's start copied from a session, also one that decodes; never a session that decodes; the same request
-//      again beside the first);
+//      again beside the first; the busy mask's last bit, and a cache of more sessions than its bits refused);
 //   7. the disk tier: files take neither RAM nor slots, the RAM's evictions and shed() take conversations in RAM
 //      only, one readmitted in a file keeps its use and is not counted gone, and make_disk_room() evicts the least
 //      recently used files within its limit, never a lender's, nothing for a file that would not fit even so.
 #include "lamina/core/conversation_cache.hpp"
+#include "lamina/core/prompt_cache.hpp"
 
 #include <cstdint>
 #include <cstdio>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -60,6 +62,18 @@ Seq conv(int64_t cells, std::vector<int64_t> pos) {
 }
 
 std::vector<int64_t> prompt(int64_t cells) { return std::vector<int64_t>((size_t) cells, 7); }
+
+/// A cache of `sessions` whose engine holds nothing (its sessions' count alone is checked)
+struct Bare final : lamina::core::SequenceCache {
+    explicit Bare(int sessions) : SequenceCache(1, kCkpt, 0, 0, 0, sessions) {}
+
+protected:
+    bool state_save(int64_t, void*, bool) override { return false; }
+    bool state_load(int64_t, const void*) override { return false; }
+    void state_zero() override {}
+    uint64_t kv_bytes(int64_t) const override { return 0; }
+    bool kv_copy(int64_t, int64_t, uint8_t*, bool) override { return false; }
+};
 
 }   // namespace
 
@@ -374,6 +388,25 @@ int main() {
         // a session's conversation against a parked one with the same start: the session's goes first
         st = choose_start(gap, 0, parked, sibling, {}, 0, false);
         check(st.kind == Start::kBorrowSession && st.from == 0, "of equal starts a session's lends before the park's");
+
+        // the busy mask's last bit: kMaxSessions sessions, the last one holding nothing
+        std::vector<Seq> many((size_t) lamina::core::kMaxSessions);
+        for (int s = 0; s + 1 < lamina::core::kMaxSessions; ++s) many[(size_t) s] = talk(1000 + s, (uint64_t) s + 1);
+        const int last = lamina::core::kMaxSessions - 1;
+        st = choose_start(many, 0, none, stranger, {}, 0, false);
+        check(st.kind == Start::kFresh && st.session == last, "the last of kMaxSessions sessions, empty: taken");
+        st = choose_start(many, 1ull << last, none, stranger, {}, 0, false);
+        check(st.kind == Start::kFresh && st.session == 0, "... and passed over while it decodes");
+        auto refused = [](int sessions) {
+            try {
+                const Bare c(sessions);
+            } catch (const std::invalid_argument&) {
+                return true;
+            }
+            return false;
+        };
+        check(!refused(lamina::core::kMaxSessions) && refused(lamina::core::kMaxSessions + 1),
+              "a cache of as many sessions as its busy mask holds, not one more");
     }
     {                                                                                // 7. the disk tier
         auto filed = [](int64_t cells, std::vector<int64_t> pos, uint64_t bytes) {   // parked in a file of `bytes`

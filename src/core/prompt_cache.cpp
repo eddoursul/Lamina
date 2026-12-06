@@ -15,6 +15,8 @@
 #include <cstring>
 #include <new>
 #include <numeric>
+#include <stdexcept>
+#include <string>
 
 namespace lamina::core {
 
@@ -287,7 +289,11 @@ void SequenceCache::park_on_disk(int64_t keep_upto) {
 SequenceCache::SequenceCache(int chain_cap, uint64_t ckpt_bytes, uint64_t park_budget, size_t park_slots,
                              int64_t min_tokens, int sessions)
     : chain_cap_(chain_cap), ckpt_bytes_(ckpt_bytes), ckpt_alloc_(spill_align_up(ckpt_bytes)),
-      lives_((size_t) std::max(1, sessions)), parked_(park_budget, park_slots, min_tokens, ckpt_bytes) {}
+      lives_((size_t) std::max(1, sessions)), parked_(park_budget, park_slots, min_tokens, ckpt_bytes) {
+    if (sessions > kMaxSessions)
+        throw std::invalid_argument("prompt cache: " + std::to_string(sessions) + " sessions, more than the " +
+                                    std::to_string(kMaxSessions) + " its busy mask holds");
+}
 
 PromptCache::PromptCache(const ModelGeometry& g, SessionState& ss, std::vector<QsaState*> kv, void* stream,
                          int chain_cap, uint64_t park_budget, size_t park_slots, int64_t min_tokens)

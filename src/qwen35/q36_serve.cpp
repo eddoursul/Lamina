@@ -21,6 +21,8 @@ using lamina::program::Sampling;
 /// request replaced, parked in RAM with its K / V cells.  With batch slots every session holds a conversation, each
 /// with checkpoints of its own, and the park takes the ones the sessions do not hold.
 using CacheOpts = lamina::core::CacheOptions;
+// (a session a batch row: each a bit of cache_begin's busy mask)
+static_assert(Engine::kVerify <= lamina::core::kMaxSessions);
 
 /// The engine's state behind the cache's policy: the current session's (Engine::state_copy, kv_copy), which the
 /// policy selects for each request (session_select).
