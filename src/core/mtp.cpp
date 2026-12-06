@@ -132,6 +132,47 @@ bool reads(uint32_t type) {
     return type < (uint32_t) GGML_TYPE_COUNT && ggml_get_type_traits((ggml_type) type)->to_float != nullptr;
 }
 
+/// A dense tensor the layer reads (record_front, record_rest, prompt_kv): its name and kind in the layer's forms, the
+/// model's MTP block's tensor it comes from (load_nextn; null: one of eh_proj's halves) and its shape at a geometry
+struct DenseWant {
+    const char *name, *kind, *nextn;
+    int64_t rows, cols;
+};
+
+/// Every one at `g`, in the order load_nextn puts them in the dense buffer
+std::vector<DenseWant> dense_wants(const ModelGeometry& g) {
+    const int64_t N = g.n_embd, HCN = g.hc_dim(), LR = g.hc_lr, HD = g.head_dim, Q = g.n_head * HD,
+                  KV = g.n_head_kv * HD, F = g.n_ff;
+    return {
+        {"fc_embedding.weight", "q8_0", nullptr, N, N},
+        {"fc_hidden.weight", "q8_0", nullptr, N, N},
+        {"pre_fc_norm_embedding.weight", "f32", "nextn.enorm.weight", 1, N},
+        {"pre_fc_norm_hidden.weight", "f32", "nextn.hnorm.weight", 1, HCN},
+        {"self_attn.q_proj.weight", "q8_0", "attn_q.weight", 2 * Q, N},   // the queries and their gates
+        {"self_attn.k_proj.weight", "q8_0", "attn_k.weight", KV, N},
+        {"self_attn.v_proj.weight", "q8_0", "attn_v.weight", KV, N},
+        {"self_attn.o_proj.weight", "q8_0", "attn_output.weight", N, Q},
+        {"self_attn.q_norm.weight", "f32", "attn_q_norm.weight", 1, HD},
+        {"self_attn.k_norm.weight", "f32", "attn_k_norm.weight", 1, HD},
+        {"attn_hyper_connection.hc_norm.weight", "f32", "hc_attn_norm.weight", 1, HCN},
+        {"attn_hyper_connection.input_mix_weight_down.weight", "bf16", "hc_attn_down.weight", LR, HCN},
+        {"attn_hyper_connection.input_mix_weight_up.weight", "bf16", "hc_attn_up.weight", HCN, LR},
+        {"attn_hyper_connection.block_inject_weight.weight", "bf16", "hc_attn_inject.weight", g.hc, HCN},
+        {"mlp_hyper_connection.hc_norm.weight", "f32", "hc_ffn_norm.weight", 1, HCN},
+        {"mlp_hyper_connection.input_mix_weight_down.weight", "bf16", "hc_ffn_down.weight", LR, HCN},
+        {"mlp_hyper_connection.input_mix_weight_up.weight", "bf16", "hc_ffn_up.weight", HCN, LR},
+        {"mlp_hyper_connection.block_inject_weight.weight", "bf16", "hc_ffn_inject.weight", g.hc, HCN},
+        {"hyper_connection_mixer.hc_norm.weight", "f32", "nextn.hc_head_norm.weight", 1, HCN},
+        {"hyper_connection_mixer.input_mix_weight_down.weight", "bf16", "nextn.hc_head_down.weight", LR, HCN},
+        {"hyper_connection_mixer.input_mix_weight_up.weight", "bf16", "nextn.hc_head_up.weight", HCN, LR},
+        {"mlp.gate.weight", "bf16", "ffn_gate_inp.weight", g.n_expert, N},
+        {"mlp.shared_expert_gate.weight", "bf16", "ffn_gate_inp_shexp.weight", 1, N},
+        {"mlp.shared_expert.gate_proj.weight", "q8_0", "ffn_gate_shexp.weight", F, N},
+        {"mlp.shared_expert.up_proj.weight", "q8_0", "ffn_up_shexp.weight", F, N},
+        {"mlp.shared_expert.down_proj.weight", "q8_0", "ffn_down_shexp.weight", N, F},
+    };
+}
+
 }   // namespace
 
 std::string mtp_experts_problem(uint32_t gu, uint32_t d, int64_t n_embd, int64_t n_ff) {
@@ -141,6 +182,18 @@ std::string mtp_experts_problem(uint32_t gu, uint32_t d, int64_t n_embd, int64_t
         return {};
     return std::string("the MTP block's experts' formats, ") + lamina::ggml_type_name(gu) + " / " +
            lamina::ggml_type_name(d) + ", have no GPU expert kernels and are not read here";
+}
+
+std::string mtp_tensors_problem(const std::vector<MtpTensor>& t, const ModelGeometry& g) {
+    for (const DenseWant& w : dense_wants(g)) {
+        const auto it = std::find_if(t.begin(), t.end(), [&](const MtpTensor& x) { return x.name == w.name; });
+        if (it == t.end()) return std::string(w.name) + " is missing";
+        if (it->kind != w.kind || it->rows != w.rows || it->cols != w.cols)
+            return std::string(w.name) + " is " + it->kind + " " + std::to_string(it->rows) + " x " +
+                   std::to_string(it->cols) + ", the layer reads " + w.kind + " " + std::to_string(w.rows) + " x " +
+                   std::to_string(w.cols);
+    }
+    return {};
 }
 
 MtpDrafter::~MtpDrafter() {
@@ -200,20 +253,12 @@ bool MtpDrafter::load(const std::string& path, const ModelGeometry& g, SessionSt
           : model_gguf(path)                      ? load_nextn(path, g, dense_bytes, err)
                                                   : load_file(path, g, dense_bytes, err)))
         return false;
-    const char* required[] = {"fc_embedding.weight",
-                              "fc_hidden.weight",
-                              "self_attn.q_proj.weight",
-                              "self_attn.k_proj.weight",
-                              "self_attn.v_proj.weight",
-                              "self_attn.o_proj.weight",
-                              "mlp.shared_expert.gate_proj.weight",
-                              "mlp.shared_expert.up_proj.weight",
-                              "mlp.shared_expert.down_proj.weight"};
-    for (const char* n : required)
-        if (!q8(n)) {
-            err = std::string("mtp: ") + n + " is missing (q8_0)";
-            return false;
-        }
+    // every tensor the graphs read, of its kind and shape: a missing norm would reach a kernel as null, a short
+    // projection be read past its end
+    if (const std::string e = mtp_tensors_problem(tensors_, g); !e.empty()) {
+        err = "mtp: " + path + ": " + e;
+        return false;
+    }
 
     // ---- the layer's own K/V (dense attention: no indexer state is read), FP16 or INT8 (qsa_draft_kv_format)
     const lamina::kernels::QsaShapes s = lamina::kernels::qsa_shapes(g);
@@ -581,40 +626,13 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
             put("fc_hidden.weight", "q8_0", N, N, N, 2 * N);
         }
     }
-    static const struct {
-        const char *name, *kind, *src;
-    } parts[] = {
-        {"pre_fc_norm_embedding.weight", "f32", "nextn.enorm.weight"},
-        {"pre_fc_norm_hidden.weight", "f32", "nextn.hnorm.weight"},
-        {"self_attn.q_proj.weight", "q8_0", "attn_q.weight"},
-        {"self_attn.k_proj.weight", "q8_0", "attn_k.weight"},
-        {"self_attn.v_proj.weight", "q8_0", "attn_v.weight"},
-        {"self_attn.o_proj.weight", "q8_0", "attn_output.weight"},
-        {"self_attn.q_norm.weight", "f32", "attn_q_norm.weight"},
-        {"self_attn.k_norm.weight", "f32", "attn_k_norm.weight"},
-        {"attn_hyper_connection.hc_norm.weight", "f32", "hc_attn_norm.weight"},
-        {"attn_hyper_connection.input_mix_weight_down.weight", "bf16", "hc_attn_down.weight"},
-        {"attn_hyper_connection.input_mix_weight_up.weight", "bf16", "hc_attn_up.weight"},
-        {"attn_hyper_connection.block_inject_weight.weight", "bf16", "hc_attn_inject.weight"},
-        {"mlp_hyper_connection.hc_norm.weight", "f32", "hc_ffn_norm.weight"},
-        {"mlp_hyper_connection.input_mix_weight_down.weight", "bf16", "hc_ffn_down.weight"},
-        {"mlp_hyper_connection.input_mix_weight_up.weight", "bf16", "hc_ffn_up.weight"},
-        {"mlp_hyper_connection.block_inject_weight.weight", "bf16", "hc_ffn_inject.weight"},
-        {"hyper_connection_mixer.hc_norm.weight", "f32", "nextn.hc_head_norm.weight"},
-        {"hyper_connection_mixer.input_mix_weight_down.weight", "bf16", "nextn.hc_head_down.weight"},
-        {"hyper_connection_mixer.input_mix_weight_up.weight", "bf16", "nextn.hc_head_up.weight"},
-        {"mlp.gate.weight", "bf16", "ffn_gate_inp.weight"},
-        {"mlp.shared_expert_gate.weight", "bf16", "ffn_gate_inp_shexp.weight"},
-        {"mlp.shared_expert.gate_proj.weight", "q8_0", "ffn_gate_shexp.weight"},
-        {"mlp.shared_expert.up_proj.weight", "q8_0", "ffn_up_shexp.weight"},
-        {"mlp.shared_expert.down_proj.weight", "q8_0", "ffn_down_shexp.weight"},
-    };
-    for (const auto& x : parts) {
-        const TensorInfo* t = values(x.src);
+    for (const DenseWant& x : dense_wants(g)) {
+        if (x.nextn == nullptr) continue;   // eh_proj's halves, above
+        const TensorInfo* t = values(x.nextn);
         if (t == nullptr) return false;
         const int64_t cols = (int64_t) t->shape[0], rows = t->shape.size() > 1 ? (int64_t) t->shape[1] : 1;
         if (std::string(x.kind) == "q8_0" && cols % 32 != 0) {
-            err = "mtp: " + b + x.src + "'s rows are not whole Q8_0 blocks";
+            err = "mtp: " + b + x.nextn + "'s rows are not whole Q8_0 blocks";
             return false;
         }
         if (std::string(x.kind) == "q8_0" && t->type == GgmlType::Q8_0) put_q8(x.name, *t, 0, cols);
@@ -702,7 +720,7 @@ bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uin
         while (std::getline(idx, line)) {
             if (line.empty()) continue;
             std::istringstream is(line);
-            Tensor t;
+            MtpTensor t;
             is >> t.name >> t.kind >> t.rows >> t.cols >> t.off >> t.bytes;
             if (!is) {
                 err = "mtp: malformed dense.txt line: " + line;
@@ -716,7 +734,7 @@ bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uin
             return false;
         }
         // each entry of its kind's size, aligned, inside dense.bin: a broken folder is refused, not read past
-        for (const Tensor& t : tensors_) {
+        for (const MtpTensor& t : tensors_) {
             const uint64_t n = t.rows > 0 && t.cols > 0 ? (uint64_t) t.rows * (uint64_t) t.cols : 0;
             const uint64_t want = t.kind == "f32"                        ? n * 4
                                   : t.kind == "bf16"                     ? n * 2

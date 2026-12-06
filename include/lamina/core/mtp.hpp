@@ -61,6 +61,19 @@ struct MtpPromptKv {
 /// one this build reads, rounded to Q8_0 as the block's projections are (a BF16 block's)
 std::string mtp_experts_problem(uint32_t gu, uint32_t d, int64_t n_embd, int64_t n_ff);
 
+/// A dense tensor of the draft layer in VRAM: the name and kind ("f32", "bf16", "q8_0") the drafter reads it by, its
+/// shape (rows of `cols` values) and its bytes at `off` in the layer's dense buffer (dense.txt's columns)
+struct MtpTensor {
+    std::string name, kind;
+    int64_t rows = 0, cols = 0;
+    uint64_t off = 0, bytes = 0;
+};
+
+/// Why the dense tensors a loader left (`t`: the layer's file's, a folder's dense.txt, a model's MTP block in the
+/// layer's forms) are not the layer the drafter runs at the geometry `g`: the first tensor it reads that is missing,
+/// or of another kind or shape; "" when none is (one it does not read is left alone)
+std::string mtp_tensors_problem(const std::vector<MtpTensor>& t, const ModelGeometry& g);
+
 class MtpDrafter {
 public:
     MtpDrafter() = default;
@@ -180,12 +193,7 @@ private:
     unsigned* rcount_ = nullptr;
     cudaGraphExec_t round_exec_[9] = {};
 
-    struct Tensor {
-        std::string name, kind;
-        int64_t rows = 0, cols = 0;
-        uint64_t off = 0, bytes = 0;
-    };
-    std::vector<Tensor> tensors_;
+    std::vector<MtpTensor> tensors_;
     uint8_t* dense_ = nullptr;
     uint8_t* experts_ = nullptr;
     uint64_t blob_ = 0;                         // bytes per expert
