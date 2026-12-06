@@ -497,6 +497,9 @@ if(LAMINA_ENABLE_CUDA)
   # A failed window's release while a GPU tier's share lands after it: the graph runs to its end (release_flags).
   lamina_kernel_test(flag_release_test tests/kernels/flag_release_test.cu)
   set_tests_properties(flag_release_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  # copy_from_mapped at every count, a tail of one to three floats too, both ways (the split head's logits)
+  lamina_kernel_test(mapped_copy_test tests/kernels/mapped_copy_test.cu)
+  set_tests_properties(mapped_copy_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
 
   # The QSA block scores and top-k against the kernels they replaced, kept in the test: bitwise (synthetic data).
   lamina_kernel_test(qsa_select_parity tests/kernels/qsa_select_parity.cu)

@@ -3,6 +3,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -21,22 +22,29 @@ bool check_launch(const char* what) {
 
 }   // namespace
 
-__global__ void copy_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t n4) {
+// `n4` float4s, then the `tail` floats after them (n % 4), one a thread of the first block
+__global__ void copy_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t n4, int tail) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
         const float4 v = const_cast<const float4*>(src)[i];
         dst[i] = v;
+    }
+    if (blockIdx.x == 0 && (int) threadIdx.x < tail) {
+        const int64_t i = n4 * 4 + threadIdx.x;
+        ((float*) dst)[i] = ((const volatile float*) src)[i];
     }
 }
 
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
-    if ((n & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
-        std::fprintf(stderr, "copy_from_mapped: n must be a multiple of 4 and both pointers 16-byte aligned\n");
+    if (((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
+        std::fprintf(stderr, "copy_from_mapped: both pointers must be 16-byte aligned\n");
         std::exit(1);
     }
+    constexpr int64_t kThreads = 256, kMostBlocks = 64;
     const int64_t n4 = n / 4;
-    const int blocks = (int) ((n4 + 255) / 256 < 64 ? (n4 + 255) / 256 : 64);
-    copy_from_mapped_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src, n4);
+    const int blocks = (int) std::clamp<int64_t>((n4 + kThreads - 1) / kThreads, 1, kMostBlocks);
+    copy_from_mapped_kernel<<<blocks, (unsigned) kThreads, 0, (cudaStream_t) stream>>>(
+        (float4*) dst, (const volatile float4*) src, n4, (int) (n % 4));
     check_launch("copy_from_mapped");
 }
 

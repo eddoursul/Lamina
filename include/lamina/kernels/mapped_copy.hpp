@@ -7,8 +7,9 @@
 
 namespace lamina::kernels {
 
-/// Copies `n` floats from MAPPED pinned host memory (`src` is its device pointer) into device memory: `n` a multiple
-/// of 4, both pointers 16-byte aligned.
+/// Copies `n` floats from MAPPED pinned host memory (`src` is its device pointer) into device memory, or from device
+/// memory into mapped memory: both pointers 16-byte aligned, `n` any count (a float4 a thread, the last n % 4 floats
+/// one a thread).
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream);
 
 /// The doorbell's payload and its ring in ONE kernel.  Copies `x` (n floats), `ids` and `weights`
