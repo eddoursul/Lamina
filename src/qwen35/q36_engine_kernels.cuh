@@ -565,7 +565,7 @@ __global__ void k_to_f16(const float* x, __half* y, int64_t n) {
 
 /// The GDN conv for T tokens in ONE launch (the prompt): one block per 128-channel head, thread = channel, the
 /// 3-entry history carried in registers across the tokens and written back at the end; SiLU, then the L2 norm of the
-/// q/k heads (block < qk_heads) per token - fused_gdn_conv_l2's arithmetic, token after token.  History [channel][3].
+/// q/k heads (block < qk_heads) per token - gdn_conv_l2_multi's arithmetic, token after token.  History [channel][3].
 __global__ void __launch_bounds__(128) k_conv_seq(float* hist, const float* qkv, const float* w, float* h, int C,
                                                   int qk_heads, float eps, int T, bool write,
                                                   float* const* hist_tab = nullptr, const int32_t* slot_rows = nullptr,

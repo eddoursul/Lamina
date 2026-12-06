@@ -16,12 +16,6 @@
 
 namespace lamina::kernels {
 
-/// The 4-tap causal conv + SiLU over all `channels` (history is `[channel][3]`, updated), then the L2 norm of
-/// each of the first `qk_heads` 128-channel heads (q then k), eps as the native `l2_norm` (x / sqrt(sum + eps)).
-/// One block per 128-channel head; replaces conv_silu + two l2_norm launches.
-void fused_gdn_conv_l2(float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
-                       float eps, void* stream);
-
 /// The step and its norm for T tokens in one launch, a block a V head, its state rows in registers across the tokens:
 /// token t's q, k and v at q / k / v + t * stride (h_k, h_k and h_v heads of 128), its gate and beta at t * h_v + head,
 /// its z and y at t * h_v * 128.  y null: the state alone (a commit's replay); write false: the state not written back
@@ -32,10 +26,5 @@ void fused_gdn_seq(float* state, const float* q, const float* k, const float* v,
                    const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int T,
                    bool write, bool silu, void* stream, int groups = 1, float* const* state_tab = nullptr,
                    const int32_t* slot_rows = nullptr, const int32_t* grow0 = nullptr, const int32_t* gcnt = nullptr);
-
-/// One token: fused_gdn_seq at T = 1, the state written, the SiLU output gate (Qwen3.6-35B-A3B's, qwen35moe).
-void fused_gdn_step_norm_silu(float* state, const float* q, const float* k, const float* v, const float* gate,
-                              const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k,
-                              int h_v, void* stream);
 
 }   // namespace lamina::kernels

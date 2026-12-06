@@ -37,6 +37,7 @@
 #include "lamina/kernels/fused_gdn.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_router.hpp"
+#include "lamina/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -631,13 +632,14 @@ void forward(const Model& m, State& s, int tok, float* layers) {
             gemv(m.W(L(l, "ssm_beta.weight")), s.h, s.beta);
             gemv(m.W(L(l, "ssm_alpha.weight")), s.h, s.alpha);
             if (g_lamina && D == 128 && g.ssm_d_conv == 4) {
-                // Lamina's fused GDN (its own state layouts: conv history [channel][3], S [row][head][col])
-                lamina::kernels::fused_gdn_conv_l2(s.conv_state[l], s.qkv, m.F(L(l, "ssm_conv1d.weight")), s.conv_out,
-                                                   C, 2 * HK, m.eps, g_st);
+                // Lamina's GDN kernels (their state layouts: conv history [channel][3], S [row][head][col]):
+                // Flash-Next's one-token conv, which keeps its token, and the recurrence with the SiLU-gated norm
+                lamina::kernels::gdn_conv_l2_multi(s.conv_state[l], s.qkv, m.F(L(l, "ssm_conv1d.weight")), s.conv_out,
+                                                   C, 2 * HK, m.eps, 1, g_st, 0, true);
                 k_gdn_gb<<<1, 64, 0, g_st>>>(s.alpha, m.F(L(l, "ssm_dt.bias")), m.F(L(l, "ssm_a")), s.beta, HV);
-                lamina::kernels::fused_gdn_step_norm_silu(s.S[l], s.conv_out, s.conv_out + HK * D,
-                                                          s.conv_out + 2 * HK * D, s.alpha, s.beta, s.z,
-                                                          m.F(L(l, "ssm_norm.weight")), m.eps, s.gdn_out, HK, HV, g_st);
+                lamina::kernels::fused_gdn_seq(s.S[l], s.conv_out, s.conv_out + HK * D, s.conv_out + 2 * HK * D, 0,
+                                               s.alpha, s.beta, s.z, m.F(L(l, "ssm_norm.weight")), m.eps, s.gdn_out, HK,
+                                               HV, 1, true, true, g_st);
             } else {
                 k_conv<<<(C + B - 1) / B, B>>>(s.qkv, s.conv_state[l], m.F(L(l, "ssm_conv1d.weight")), s.conv_out, C,
                                                (int) g.ssm_d_conv);

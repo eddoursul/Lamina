@@ -354,10 +354,10 @@ void Engine::mixer_gdn(const Layer& L, size_t li, int T, bool verify) {
     } else {
         // one token, a window or a chunk: the same kernels (every token in one launch each), so a decode step
         // and a verify window compute bitwise the same rows and the MTP's greedy text is the plain greedy text.
-        // (Lamina's fused single-token kernels are not used here: fused_gdn_conv_l2's 4-tap sum contracts into
-        // FMAs differently from k_conv_seq's, a 1-ulp difference in h that the Q8_1 activation rounding can
-        // turn into a flipped near-tie later; with them the KL is the same, 1.05x / 0.81x the floor, but MTP
-        // would not be exact.) a prompt chunk: tiles of kConvTile tokens
+        // (Flash-Next's one-token conv is not used here: gdn_conv_l2_multi's 4-tap sum contracts into FMAs
+        // differently from k_conv_seq's, a 1-ulp difference in h that the Q8_1 activation rounding can turn
+        // into a flipped near-tie later; with it the KL is the same, 1.05x / 0.81x the floor, but MTP would
+        // not be exact.) a prompt chunk: tiles of kConvTile tokens
         // side by side (tile mode); else one block per head walks the tokens
         const int tiles = (fast_k && T > kGemmT && !verify) ? (T + kConvTile - 1) / kConvTile : 1;
         // the checkpoints inside the chunk: the state after its first `sr` rows goes into the image
