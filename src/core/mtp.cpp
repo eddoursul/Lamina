@@ -212,10 +212,7 @@ MtpDrafter::~MtpDrafter() {
     if (state_arena_) cudaFree(state_arena_);
     if (arena_) cudaFree(arena_);
     if (head_logits_) cudaFree(head_logits_);
-    if (dhead_) cudaFree(dhead_);
-    if (dvocab_) cudaFree(dvocab_);
-    if (proxy_) cudaFree(proxy_);
-    if (proxy_scratch_) cudaFree(proxy_scratch_);
+    drop_draft_head();
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
@@ -843,51 +840,69 @@ bool MtpDrafter::bind_head(const NativeHead* head, std::string& err) {
         return false;
     }
     // the draft head's token subset, when the layer's file holds one (tools/draft_vocab.py, tools/mtp_rt.py)
-    if (dhead_ == nullptr) {
-        if (!dvocab_ids_.empty()) {
-            n_dvocab_ = (int64_t) dvocab_ids_.size();
-            for (const int32_t id : dvocab_ids_)   // the head's rows they are gathered from
-                if (id < 0 || id >= head->rows()) {
-                    err = "mtp: the draft vocabulary holds the token " + std::to_string(id) + ", outside the head's " +
-                          std::to_string(head->rows()) + " rows";
-                    return false;
-                }
-            const size_t ids_bytes = dvocab_ids_.size() * sizeof(int32_t);
-            const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
-            if (cudaMalloc((void**) &dvocab_, ids_bytes) != cudaSuccess ||
-                cudaMalloc((void**) &dhead_, (size_t) (n_dvocab_ * row_bytes)) != cudaSuccess) {
-                err = "mtp: the draft head does not fit";
-                return false;
-            }
-            cudaMemcpy(dvocab_, dvocab_ids_.data(), ids_bytes, cudaMemcpyHostToDevice);
-            lamina::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_, n_dvocab_, dhead_,
-                                         nullptr);
-            cudaDeviceSynchronize();
-            vram_ += (uint64_t) (n_dvocab_ * row_bytes) + ids_bytes;
-            std::fprintf(stderr, "lamina mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) n_dvocab_,
-                         (double) (n_dvocab_ * row_bytes) / kMiB);
-            // its 2-bit copy finds each draft's row (LAMINA_DRAFT_PROXY=0: the exact head over every row)
-            const char* px = std::getenv("LAMINA_DRAFT_PROXY");
-            const bool copy = px == nullptr || std::atoi(px) != 0;
-            if (copy && lamina::kernels::draft_proxy_supported(head->type(), (int) g_->n_embd)) {
-                const int sh = compiled_shape(*g_);
-                const size_t pb = lamina::kernels::draft_proxy_bytes(n_dvocab_, sh);
-                const size_t sb = lamina::kernels::draft_proxy_scratch_bytes(n_dvocab_);
-                if (cudaMalloc((void**) &proxy_, pb) != cudaSuccess || cudaMalloc(&proxy_scratch_, sb) != cudaSuccess) {
-                    err = "mtp: the draft head's 2-bit copy does not fit";
-                    return false;
-                }
-                cudaMemset(proxy_scratch_, 0, sb);
-                lamina::kernels::draft_proxy_pack(head->type(), dhead_, n_dvocab_, proxy_, nullptr, sh);
-                cudaDeviceSynchronize();
-                vram_ += pb + sb;
-            } else if (copy) {   // a head type or width the copy does not take
-                std::fprintf(stderr, "lamina mtp: draft head over %lld tokens: the exact head (no 2-bit copy for it)\n",
-                             (long long) n_dvocab_);
-            }
+    if (dhead_ != nullptr || dvocab_ids_.empty()) return true;
+    for (const int32_t id : dvocab_ids_)   // the head's rows they are gathered from
+        if (id < 0 || id >= head->rows()) {
+            err = "mtp: the draft vocabulary holds the token " + std::to_string(id) + ", outside the head's " +
+                  std::to_string(head->rows()) + " rows";
+            return false;
         }
+    if (make_draft_head(head, err)) return true;
+    // nothing of it kept: a later call starts again (a draft head without its 2-bit copy's scratch faulted), and the
+    // failed allocation's error is not left for the next launch's check
+    drop_draft_head();
+    (void) cudaGetLastError();
+    return false;
+}
+
+bool MtpDrafter::make_draft_head(const NativeHead* head, std::string& err) {
+    n_dvocab_ = (int64_t) dvocab_ids_.size();
+    const size_t ids_bytes = dvocab_ids_.size() * sizeof(int32_t);
+    const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
+    if (cudaMalloc((void**) &dvocab_, ids_bytes) != cudaSuccess ||
+        cudaMalloc((void**) &dhead_, (size_t) (n_dvocab_ * row_bytes)) != cudaSuccess) {
+        err = "mtp: the draft head does not fit";
+        return false;
     }
+    cudaMemcpy(dvocab_, dvocab_ids_.data(), ids_bytes, cudaMemcpyHostToDevice);
+    lamina::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_, n_dvocab_, dhead_, nullptr);
+    cudaDeviceSynchronize();
+    uint64_t bytes = (uint64_t) (n_dvocab_ * row_bytes) + ids_bytes;
+    // its 2-bit copy finds each draft's row (LAMINA_DRAFT_PROXY=0: the exact head over every row)
+    const char* px = std::getenv("LAMINA_DRAFT_PROXY");
+    const bool copy = px == nullptr || std::atoi(px) != 0;
+    const bool takes = copy && lamina::kernels::draft_proxy_supported(head->type(), (int) g_->n_embd);
+    if (takes) {
+        const int sh = compiled_shape(*g_);
+        const size_t pb = lamina::kernels::draft_proxy_bytes(n_dvocab_, sh);
+        const size_t sb = lamina::kernels::draft_proxy_scratch_bytes(n_dvocab_);
+        if (cudaMalloc((void**) &proxy_, pb) != cudaSuccess || cudaMalloc(&proxy_scratch_, sb) != cudaSuccess) {
+            err = "mtp: the draft head's 2-bit copy does not fit";
+            return false;
+        }
+        cudaMemset(proxy_scratch_, 0, sb);
+        lamina::kernels::draft_proxy_pack(head->type(), dhead_, n_dvocab_, proxy_, nullptr, sh);
+        cudaDeviceSynchronize();
+        bytes += pb + sb;
+    }
+    vram_ += bytes;
+    std::fprintf(stderr, "lamina mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) n_dvocab_,
+                 (double) (n_dvocab_ * row_bytes) / kMiB);
+    if (copy && !takes)   // a head type or width the copy does not take
+        std::fprintf(stderr, "lamina mtp: draft head over %lld tokens: the exact head (no 2-bit copy for it)\n",
+                     (long long) n_dvocab_);
     return true;
+}
+
+void MtpDrafter::drop_draft_head() {
+    void* owned[] = {dhead_, dvocab_, proxy_, proxy_scratch_};
+    for (void* p : owned)
+        if (p) cudaFree(p);
+    dhead_ = nullptr;
+    dvocab_ = nullptr;
+    proxy_ = nullptr;
+    proxy_scratch_ = nullptr;
+    n_dvocab_ = 0;
 }
 
 // The layer for T rows.  full = false stops after the K/V append (the prompt only needs the cache).

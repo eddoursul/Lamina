@@ -121,7 +121,8 @@ public:
                float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr, int* n_kept = nullptr);
 
     /// The draft head's rows gathered from the main head now (before the main GPU keeps only part of it); `bind`
-    /// then takes them as they are.
+    /// then takes them as they are.  All of it or nothing: a call that fails keeps no part (the split head's setup
+    /// goes on without it, and `bind` calls it again).
     bool bind_head(const NativeHead* head, std::string& err);
     bool has_draft_head() const { return dhead_ != nullptr; }
 
@@ -157,6 +158,10 @@ private:
     bool put_dense(const std::vector<DenseIn>& in, uint64_t& dense_bytes, std::string& err);
     /// The routed experts into one VRAM buffer, blob_ bytes each: `fill(e, blob)` writes expert e's
     bool put_experts(uint64_t n_expert, const std::function<void(uint64_t, uint8_t*)>& fill, std::string& err);
+    /// bind_head's work: the draft vocabulary's rows of the head, and their 2-bit copy where the head takes one;
+    /// `drop_draft_head` frees whatever of them is there
+    bool make_draft_head(const NativeHead* head, std::string& err);
+    void drop_draft_head();
     bool record_forward(int T, int step_row0, cudaStream_t cs, std::string& err);
     /// The layer's front for T rows at step rows [row0, +T): the embedding, the fc projections, the attention
     /// hyper-connection read (R_, inj_, mixed_) and the K/V appended.
