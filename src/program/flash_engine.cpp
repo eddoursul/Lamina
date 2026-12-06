@@ -708,7 +708,7 @@ int FlashEngine::open_ple() {
                          pl.c_str());
             return 1;
         }
-        if (!wk->quantized()) {
+        if (wk->kind != lamina::core::WeightKind::Native) {
             // the IQ model files' BF16 key (the pack's extra.bin, raw BF16)
             ss.ple.w.key_bf16 = (const uint16_t*) wk->data;
         } else {

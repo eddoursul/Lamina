@@ -204,8 +204,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 if (!native_dense_served(tensor.name, tensor.type, include_ple_key, n_layers)) continue;
                 // (a BF16 matrix's rows are read in pairs: MMVF's)
-                if (!ref.quantized() || tensor.shape.size() != 2 || ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 ||
-                    ref.ne1 > INT_MAX || tensor.shape[0] != (uint64_t) ref.ne0 ||
+                if (ref.kind != WeightKind::Native || tensor.shape.size() != 2 || ref.ne0 <= 0 || ref.ne0 > INT_MAX ||
+                    ref.ne1 <= 0 || ref.ne1 > INT_MAX || tensor.shape[0] != (uint64_t) ref.ne0 ||
                     tensor.shape[1] != (uint64_t) ref.ne1 || (tensor.type == GgmlType::BF16 && ref.ne0 % 2 != 0)) {
                     err = "native dense: incompatible matrix " + tensor.name;
                     return false;

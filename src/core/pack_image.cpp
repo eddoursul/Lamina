@@ -595,11 +595,11 @@ bool PackImage::build(const std::vector<std::string>& shards, PackImage& out, st
                 std::to_string(t.shape[0]) + " " + std::to_string(t.shape.size() > 1 ? t.shape[1] : 0);
             if (d.native) {
                 ++img.served_;
-                rows += t.name + " 0 0 0 0 " + std::to_string(pool) + " 0 " + shape + " 8 0 32 0 0 0 0 0 0 0\n";
+                rows += t.name + " 0 0 0 " + std::to_string(pool) + " 0 " + shape + "\n";
                 continue;
             }
-            // as stored when that is the form (or there is none), else converted to the form; index kinds 4 BF16,
-            // 5 F16, 2 F32
+            // as stored when that is the form (or there is none), else converted to the form; the row's kind is
+            // the form's WeightKind
             Piece p;
             p.name = t.name;
             p.shard = d.shard;
@@ -613,17 +613,19 @@ bool PackImage::build(const std::vector<std::string>& shards, PackImage& out, st
                      : to == GgmlType::F16  ? Conv::ToF16
                                             : Conv::ToF32;
             p.bytes = p.conv == Conv::Copy ? p.src_bytes : t.elements() * (p.conv == Conv::ToF32 ? 4 : 2);
-            const char kind = to == GgmlType::BF16 ? '4' : to == GgmlType::F16 ? '5' : '2';
+            const WeightKind kind = to == GgmlType::BF16  ? WeightKind::Bf16
+                                    : to == GgmlType::F16 ? WeightKind::F16
+                                                          : WeightKind::F32;
             const std::string bytes = std::to_string(p.bytes);
-            rows += t.name + " 0 " + kind + " " + std::to_string(p.off) + " " + bytes + " " + std::to_string(pool) +
-                    " " + bytes + " " + shape + " 0 0 1 0 0 0 0 0 0 0\n";
+            rows += t.name + " " + std::to_string((int) kind) + " " + std::to_string(p.off) + " " + bytes + " " +
+                    std::to_string(pool) + " " + bytes + " " + shape + "\n";
             const uint64_t padded = (p.bytes + kAlign - 1) / kAlign * kAlign;
             at += padded;
             pool += padded;
             img.pieces_.push_back(std::move(p));
         }
         img.dense_bytes_ = at;
-        img.index_ = "# lamina pack index v3 -- computed by the engine (native experts) from " + img.source_ +
+        img.index_ = "# lamina pack index v4 -- computed by the engine (native experts) from " + img.source_ +
                      "\n# align " + std::to_string(kAlign) + " pool " + std::to_string(pool) + " tensors " +
                      std::to_string(todo.size()) + "\n" + rows;
     } catch (const std::exception& e) {

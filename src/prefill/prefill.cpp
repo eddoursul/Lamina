@@ -554,7 +554,7 @@ const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::s
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ldy = 0, const uint16_t* data = nullptr) {
     if (data == nullptr) data = (const uint16_t*) w->data;
-    if (w->kind != core::WeightKind::Bf16InF32 || !data) {
+    if (w->kind != core::WeightKind::Bf16 || !data) {
         err = "prefill: " + name + " is not a resident BF16 tensor";
         return false;
     }
@@ -876,7 +876,7 @@ bool Prefill::ChunkRun::layer(int64_t l) {
         !(wsg = need(v, "ffn_gate_shexp.weight", err)) || !(wsu = need(v, "ffn_up_shexp.weight", err)) ||
         !(wsd = need(v, "ffn_down_shexp.weight", err)))
         return false;
-    if (wgi->kind != core::WeightKind::Bf16InF32) {
+    if (wgi->kind != core::WeightKind::Bf16) {
         err = "prefill: shared gate is not BF16";
         return false;
     }
@@ -1051,7 +1051,7 @@ bool Prefill::ChunkRun::hc_read(const core::LayerView& v, int half, int64_t t0) 
     gr_silu(b.lo, b.lo16, P, m.cs, shape);
     if (!bf16_proj(m.gemm, wi, b.xn16, inj, P, si, err)) return false;
     const uint16_t* wu16 = hc16[half][1] ? hc16[half][1] : (const uint16_t*) wu->data;
-    if (P >= UPMIX_MIN && wu->kind == core::WeightKind::Bf16InF32 && wu16 != nullptr) {
+    if (P >= UPMIX_MIN && wu->kind == core::WeightKind::Bf16 && wu16 != nullptr) {
         gr_upmix(b.lo16, wu16, b.R + t0 * D, b.rs, (const float*) wn->data, nullptr, b.mixed_bf, P, m.cs, mixed_h,
                  shape);
     } else {

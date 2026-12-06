@@ -1248,7 +1248,7 @@ bool Verifier::WindowRecorder::head() {
         return false;
     }
     if (ver.head_ != nullptr && ver.head_->loaded()) {   // the final mixer, the window's tokens in one read
-        if (hn->kind != WeightKind::F32 || hd->kind != WeightKind::Bf16InF32 || hu->kind != WeightKind::Bf16InF32) {
+        if (hn->kind != WeightKind::F32 || hd->kind != WeightKind::Bf16 || hu->kind != WeightKind::Bf16) {
             err = "verify: the output_hc_* weights have the wrong engine forms";
             return false;
         }
