@@ -1,71 +1,24 @@
 // src/kernels/cpu/q2_avx2.cpp - the Q2_0 expert rows and the activation quantizer for CPUs
 // without AVX-512 (Intel Core 12th-14th gen and Core Ultra, AMD Zen 2/3).
 //
-// Compiled with AVX2 only, so nothing here can fault on those CPUs; the row kernel's AVX-VNNI copy (vpdpbusd, the
-// same sums) is compiled under its own target attribute and called only where cpu_avxvnni_ok().  The arithmetic is
-// the AVX-512 kernels': codes 0..3 against the int8 activation per 32-value chunk, times the weight scale and the
-// chunk scale, minus the weight scale times the chunk's `hx` (the -1 code offset); the quantizer is the scalar rule,
-// bit for bit.
+// Compiled with AVX2 only, so nothing here can fault on those CPUs.  The arithmetic is the AVX-512 kernels': codes
+// 0..3 against the int8 activation per 32-value chunk, times the weight scale and the chunk scale, the -1 code offset
+// taken in the integers; the quantizer is the AVX-512 one's rule, bit for bit.
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/cpu/expert.hpp"
-#include "lamina/kernels/cpu/expert_layout.hpp"
 
 #include <immintrin.h>
 
-#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
-
-// LAMINA_AVXVNNI (CMake: the compiler has the AVX-VNNI intrinsics), as in iq_avx2.cpp
-#if !defined(LAMINA_AVXVNNI)
-#define LAMINA_AVXVNNI 0
-#endif
-#if LAMINA_AVXVNNI && (defined(__GNUC__) || defined(__clang__))
-#define LAMINA_AVXVNNI_FN __attribute__((target("avxvnni")))
-#else
-#define LAMINA_AVXVNNI_FN
-#endif
 
 namespace lamina::kernels::cpu {
 namespace {
 
-inline float h2f(const uint8_t* p) {
-    uint16_t h;
-    std::memcpy(&h, p, 2);
-    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h)));
-}
-
-// 16 bytes of 2-bit codes (value i in byte i/4, bits 2*(i%4)) -> 64 codes in value order, two 32-byte vectors
-inline void unpack64(const uint8_t* codes, __m256i& lo, __m256i& hi) {
-    const __m128i b = _mm_loadu_si128((const __m128i*) codes);
-    const __m128i m3 = _mm_set1_epi8(3);
-    const __m128i c0 = _mm_and_si128(b, m3);
-    const __m128i c1 = _mm_and_si128(_mm_srli_epi16(b, 2), m3);
-    const __m128i c2 = _mm_and_si128(_mm_srli_epi16(b, 4), m3);
-    const __m128i c3 = _mm_and_si128(_mm_srli_epi16(b, 6), m3);
-    const __m128i a0 = _mm_unpacklo_epi8(c0, c1), a1 = _mm_unpacklo_epi8(c2, c3);    // bytes 0..7
-    const __m128i b0 = _mm_unpackhi_epi8(c0, c1), b1 = _mm_unpackhi_epi8(c2, c3);    // bytes 8..15
-    lo = _mm256_set_m128i(_mm_unpackhi_epi16(a0, a1), _mm_unpacklo_epi16(a0, a1));   // values 0..31
-    hi = _mm256_set_m128i(_mm_unpackhi_epi16(b0, b1), _mm_unpacklo_epi16(b0, b1));   // values 32..63
-}
-
-// ---- the row kernel, twice: the AVX2 form and the AVX-VNNI one (q2_avx2_rows.inl)
-namespace plain {
-#define LAMINA_ROWS_VNNI 0
-#define LAMINA_ROWS_FN
-#include "q2_avx2_rows.inl"
-}   // namespace plain
-#if LAMINA_AVXVNNI
-namespace vnni {
-#define LAMINA_ROWS_VNNI 1
-#define LAMINA_ROWS_FN LAMINA_AVXVNNI_FN
-#include "q2_avx2_rows.inl"
-}   // namespace vnni
-#endif
-
-// ============================== the "bit-plane" row dot (opt-in: LAMINA_Q2_BITPLANE=1) ===============================
+// ============================================ the "bit-plane" row dot ============================================
 //
-// The kernel above spends, per 32-value chunk and token, a maddubs, a madd, a convert, a scalar d*scale product
+// A direct kernel spends, per 32-value chunk and token, a maddubs, a madd, a convert, a scalar d*scale product
 // broadcast into an FMA, and a scalar correction FMA; plus a 14-op interleave to unpack 64 codes.  Here:
 //
 //   * NO INTERLEAVE.  Byte i of a block's 16 code bytes holds the codes of values 4i..4i+3, code k at bits 2k.
@@ -80,10 +33,8 @@ namespace vnni {
 //     paired with (ActQ::psum), so sum((c-1)q) is exact and the scalar correction chain is gone.
 //   * ONE FMA per two blocks per token: acc += (d0 x4 | d1 x4) * (float(isum) * pscale).
 //
-// The integer part is exact; only the float summation order differs from the kernel above (last bits).  Every
-// token's operations are the same whatever the group width, so a token's rows are bitwise the same alone or in a
-// verify window.  It changes the last bits of a Q2_0 expert on AVX2-only CPUs, so it is OFF by default
-// (LAMINA_Q2_BITPLANE=1 turns it on; unset: the kernel above, exactly as before).
+// The integer part is exact, the float summation order this kernel's own.  Every token's operations are the same
+// whatever the group width, so a token's rows are bitwise the same alone or in a verify window.
 template <int NT> inline void row_bp_acc(const uint8_t* row, const ActQ* const* a, int npairs, __m256* acc) {
     for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
     const __m256i m3 = _mm256_set1_epi8(3);
@@ -143,41 +94,16 @@ void rows_bp(const uint8_t* w, size_t row_bytes, int npairs, const ActQ* const* 
     }
 }
 
-// (read on first use: an initializer at namespace scope would run before main on every CPU)
-inline bool bitplane() {
-    static const bool on = [] {
-        const char* e = std::getenv("LAMINA_Q2_BITPLANE");
-        return e != nullptr && e[0] == '1';
-    }();
-    return on;
-}
-
 }   // namespace
-
-void q2_0_gguf_rows_multi_avx2_v(bool vnni_rows, const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a,
-                                 int nt, float* const* out, int r0, int r1) {
-#if LAMINA_AVXVNNI
-    if (vnni_rows) {
-        vnni::rows_nt(w, row_bytes, nblocks, a, nt, out, r0, r1);
-        return;
-    }
-#endif
-    (void) vnni_rows;
-    plain::rows_nt(w, row_bytes, nblocks, a, nt, out, r0, r1);
-}
-
-void q2_0_gguf_rows_multi_avx2_legacy(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
-                                      float* const* out, int r0, int r1) {
-    q2_0_gguf_rows_multi_avx2_v(LAMINA_AVXVNNI && cpu_avxvnni_ok(), w, row_bytes, nblocks, a, nt, out, r0, r1);
-}
 
 void q2_0_gguf_rows_multi_avx2(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                                float* const* out, int r0, int r1) {
-    bool bp = bitplane() && nblocks % 2 == 0;
-    for (int t = 0; t < nt && bp; ++t) bp = a[t]->bp_pairs == nblocks / 2;
-    if (!bp) {
-        q2_0_gguf_rows_multi_avx2_legacy(w, row_bytes, nblocks, a, nt, out, r0, r1);
-        return;
+    // q2_native_kernels keeps a width that is not a multiple of 128 off these rows: they pair 64-value blocks
+    bool ok = nblocks % 2 == 0;
+    for (int t = 0; t < nt && ok; ++t) ok = a[t]->bp_pairs == nblocks / 2;
+    if (!ok) {
+        std::fprintf(stderr, "lamina: Q2_0 rows of %d blocks without their bit-plane image\n", nblocks);
+        std::abort();
     }
     const int np = nblocks / 2;
     switch (nt) {
@@ -235,8 +161,7 @@ void act_quant_avx2(const float* x, int n, ActQ& a) {
         a.sum[k] = total;
         a.hx[k] = s * (float) total;
     }
-    if (bitplane()) bitplane_image(a);   // the image costs a pass per token: only when its kernel will read it
-    else a.bp_pairs = 0;
+    bitplane_image(a);
 }
 
 }   // namespace lamina::kernels::cpu

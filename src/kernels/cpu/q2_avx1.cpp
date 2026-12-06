@@ -2,25 +2,23 @@
 // no AVX2 (Sandy Bridge through Ivy Bridge Xeons; issue #623, #1375), the third rung of q2_rows_any /
 // act_quant_any below the AVX-2 one (issue #1699: those dispatchers used to hand AVX2 code to an AVX1 CPU).
 //
-// The arithmetic is q2_avx2.cpp's: codes 0..3 against the int8 activation per 32-value chunk, times the weight
-// scale and the chunk scale, minus the weight scale times the chunk's `hx`.  128-bit integer lanes (maddubs and
-// madd are SSSE3/SSE2), 256-bit float accumulation with mul+add (no FMA), fp16 scales converted in software (no
-// F16C).  The legacy row kernel keeps q2_avx2.cpp's lane pairing and reduction tree exactly, so the only
-// difference from an AVX2 CPU is its FMA becoming mul+add (last bits, unavoidable without FMA); the bit-plane
-// kernel's float summation order is its own (last bits, as documented for the AVX-2 one), and every token's
-// operations are the same whatever the window width (#152).
+// The arithmetic is q2_avx2.cpp's bit-plane rows: codes 0..3 against the int8 activation per 32-value chunk, times
+// the weight scale and the chunk scale, the -1 code offset taken in the integers.  128-bit integer lanes (maddubs and
+// madd are SSSE3/SSE2), float accumulation with mul+add (no FMA), fp16 scales converted in software (no F16C); the
+// float summation order is this kernel's own (last bits), and every token's operations are the same whatever the
+// window width (#152).
 //
 // Compiled with -msse4.2 -mavx -mno-avx2 -mno-fma -mno-f16c (CMakeLists.txt, the iq_avx1.cpp pattern) and called
 // only behind cpu_avx1_ok() && !cpu_avx2_ok(), so no CPU that lacks those features can reach it - and no CPU that
 // has AVX2 changes what it runs.
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/cpu/expert.hpp"
-#include "lamina/kernels/cpu/expert_layout.hpp"
 
 #include <immintrin.h>
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -57,80 +55,7 @@ inline float h2f(uint16_t h) {
     return out;
 }
 
-// 16 bytes of 2-bit codes -> 64 codes in value order, four 16-byte vectors: v0 values 0..15, v1 16..31,
-// v2 32..47, v3 48..63 (q2_avx2.cpp's unpack64 cut to 128-bit lanes; the same interleave).
-inline void unpack64(const uint8_t* codes, __m128i& v0, __m128i& v1, __m128i& v2, __m128i& v3) {
-    const __m128i b = _mm_loadu_si128((const __m128i*) codes);
-    const __m128i m3 = _mm_set1_epi8(3);
-    const __m128i c0 = _mm_and_si128(b, m3);
-    const __m128i c1 = _mm_and_si128(_mm_srli_epi16(b, 2), m3);
-    const __m128i c2 = _mm_and_si128(_mm_srli_epi16(b, 4), m3);
-    const __m128i c3 = _mm_and_si128(_mm_srli_epi16(b, 6), m3);
-    const __m128i a0 = _mm_unpacklo_epi8(c0, c1), a1 = _mm_unpacklo_epi8(c2, c3);   // bytes 0..7
-    const __m128i b0 = _mm_unpackhi_epi8(c0, c1), b1 = _mm_unpackhi_epi8(c2, c3);   // bytes 8..15
-    v0 = _mm_unpacklo_epi16(a0, a1);                                                // values 0..15
-    v1 = _mm_unpackhi_epi16(a0, a1);                                                // values 16..31
-    v2 = _mm_unpacklo_epi16(b0, b1);                                                // values 32..47
-    v3 = _mm_unpackhi_epi16(b0, b1);                                                // values 48..63
-}
-
-// 16 codes against 16 activations, four products per int32 lane (q2_avx2_rows.inl's dot4 at 128-bit;
-// maddubs cannot saturate: a pair is at most 2 * 3 * 128).
-inline __m128i dot4(__m128i codes, __m128i act) {
-    return _mm_madd_epi16(_mm_maddubs_epi16(codes, act), _mm_set1_epi16(1));
-}
-
-// The legacy row kernel.  The accumulator pairing matches q2_avx2.cpp's lane pairing: each 256-bit lane takes
-// the s0 contribution (values 0..31) and the s1 contribution (values 32..63) into the SAME lanes, block by
-// block, and the reduction tree is the same one ((L0+L4)+(L2+L6)) + ((L1+L5)+(L3+L7)) - the only difference
-// from an AVX2 CPU is that kernel's FMA being a mul+add here (last bits).
-template <int NT> inline void row_multi(const uint8_t* row, const ActQ* const* a, int nblocks, float* res) {
-    __m256 acc[NT];
-    float corr[NT];
-    for (int t = 0; t < NT; ++t) {
-        acc[t] = _mm256_setzero_ps();
-        corr[t] = 0.f;
-    }
-    for (int b = 0; b < nblocks; ++b) {
-        const uint8_t* blk = row + (size_t) b * 18;
-        const float d = h2f((uint16_t) (blk[0] | (blk[1] << 8)));
-        __m128i v0, v1, v2, v3;
-        unpack64(blk + 2, v0, v1, v2, v3);
-        for (int t = 0; t < NT; ++t) {
-            const int8_t* q = a[t]->q + b * 64;
-            // s0 = values 0..31: lanes 0..3 of accA's 128-bit halves; s1 = values 32..63 into the SAME lanes
-            const __m128i s0a = dot4(v0, _mm_loadu_si128((const __m128i*) q));          // values 0..15
-            const __m128i s0b = dot4(v1, _mm_loadu_si128((const __m128i*) (q + 16)));   // values 16..31
-            const __m128i s1a = dot4(v2, _mm_loadu_si128((const __m128i*) (q + 32)));   // values 32..47
-            const __m128i s1b = dot4(v3, _mm_loadu_si128((const __m128i*) (q + 48)));   // values 48..63
-            const __m256 s0 =
-                _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_cvtepi32_ps(s0a)), _mm_cvtepi32_ps(s0b), 1);
-            const __m256 s1 =
-                _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_cvtepi32_ps(s1a)), _mm_cvtepi32_ps(s1b), 1);
-            // exactly the AVX-2 kernel's two fmadds: the whole s0 (values 0..31) by scale[2b], the whole s1
-            // (values 32..63) by scale[2b+1], into the same lanes - lane pairing and reduce tree follow suit
-            acc[t] = _mm256_add_ps(acc[t], _mm256_mul_ps(_mm256_set1_ps(d * a[t]->scale[2 * b]), s0));
-            acc[t] = _mm256_add_ps(acc[t], _mm256_mul_ps(_mm256_set1_ps(d * a[t]->scale[2 * b + 1]), s1));
-            corr[t] += d * (a[t]->hx[2 * b] + a[t]->hx[2 * b + 1]);
-        }
-    }
-    for (int t = 0; t < NT; ++t) {
-        const __m128 h = _mm_add_ps(_mm256_castps256_ps128(acc[t]), _mm256_extractf128_ps(acc[t], 1));
-        const __m128 s = _mm_add_ps(h, _mm_movehl_ps(h, h));
-        res[t] = _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s))) - corr[t];
-    }
-}
-
-template <int NT>
-void rows(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, float* const* out, int r0, int r1) {
-    float res[NT];
-    for (int r = r0; r < r1; ++r) {
-        row_multi<NT>(w + (size_t) r * row_bytes, a, nblocks, res);
-        for (int t = 0; t < NT; ++t) out[t][r] = res[t];
-    }
-}
-
-// ---- the bit-plane row kernel (LAMINA_Q2_BITPLANE=1), 128-bit lanes: one 64-value block at a time instead of
+// ---- the bit-plane row kernel, 128-bit lanes: one 64-value block at a time instead of
 // a pair per 256-bit register.  The integer part is exact; the float summation order is this kernel's own (the
 // same statement as for the AVX-2 one), and every row reduces with the same tree alone or in a group (#152).
 template <int NT> inline void row_bp_acc(const uint8_t* row, const ActQ* const* a, int npairs, __m128* acc) {
@@ -184,41 +109,18 @@ void rows_bp(const uint8_t* w, size_t row_bytes, int npairs, const ActQ* const* 
     }
 }
 
-// (read on first use: an initializer at namespace scope would run before main on every CPU)
-inline bool bitplane() {
-    static const bool on = [] {
-        const char* e = std::getenv("LAMINA_Q2_BITPLANE");
-        return e != nullptr && e[0] == '1';
-    }();
-    return on;
-}
-
 #include "q2_bitplane.inc"
 
 }   // namespace
 
-void q2_0_gguf_rows_multi_avx1_legacy(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
-                                      float* const* out, int r0, int r1) {
-    switch (nt) {
-        case 1: rows<1>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        case 2: rows<2>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        case 3: rows<3>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        case 4: rows<4>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        default:
-            for (int t0 = 0; t0 < nt; t0 += 4) {
-                const int k = nt - t0 < 4 ? nt - t0 : 4;
-                q2_0_gguf_rows_multi_avx1_legacy(w, row_bytes, nblocks, a + t0, k, out + t0, r0, r1);
-            }
-    }
-}
-
 void q2_0_gguf_rows_multi_avx1(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                                float* const* out, int r0, int r1) {
-    bool bp = bitplane() && nblocks % 2 == 0;
-    for (int t = 0; t < nt && bp; ++t) bp = a[t]->bp_pairs == nblocks / 2;
-    if (!bp) {
-        q2_0_gguf_rows_multi_avx1_legacy(w, row_bytes, nblocks, a, nt, out, r0, r1);
-        return;
+    // q2_native_kernels keeps a width that is not a multiple of 128 off these rows: they pair 64-value blocks
+    bool ok = nblocks % 2 == 0;
+    for (int t = 0; t < nt && ok; ++t) ok = a[t]->bp_pairs == nblocks / 2;
+    if (!ok) {
+        std::fprintf(stderr, "lamina: Q2_0 rows of %d blocks without their bit-plane image\n", nblocks);
+        std::abort();
     }
     const int np = nblocks / 2;
     switch (nt) {
@@ -270,8 +172,7 @@ void act_quant_avx1(const float* x, int n, ActQ& a) {
         a.sum[k] = total;
         a.hx[k] = s * (float) total;
     }
-    if (bitplane()) bitplane_image(a);
-    else a.bp_pairs = 0;
+    bitplane_image(a);
 }
 
 }   // namespace lamina::kernels::cpu

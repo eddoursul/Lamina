@@ -76,8 +76,9 @@ void iq4nl_rows_v(int, const uint8_t* w, size_t row_bytes, const void* const* hq
     cpu::iq4nl256_down_rows(w, row_bytes, (int) kFF, hq, nt, out, 0, (int) kH);
 }
 void q2_rows_v(int, const uint8_t* w, size_t row_bytes, const cpu::ActQ* const* a, int nt, float* const* out) {
-    cpu::q2_0_gguf_rows_multi_avx2(w, row_bytes, (int) (kFF / 64), a, nt, out, 0, (int) kH);
+    cpu::q2_rows_any(w, row_bytes, (int) (kFF / 64), a, nt, out, 0, (int) kH);
 }
+void q2_act(const float* h, cpu::ActQ& a) { cpu::act_quant_any(h, (int) kFF, a); }
 std::string variant_name(int) { return "dispatch"; }
 #else
 constexpr bool kVariants = true;
@@ -94,10 +95,10 @@ void gate_rows_v(int v, int type, const uint8_t* w, size_t row_bytes, const void
 void iq4nl_rows_v(int v, const uint8_t* w, size_t row_bytes, const void* const* hq, int nt, float* const* out) {
     cpu::iq4nl256_down_rows_v(v, w, row_bytes, (int) kFF, hq, nt, out, 0, (int) kH);
 }
-void q2_rows_v(int v, const uint8_t* w, size_t row_bytes, const cpu::ActQ* const* a, int nt, float* const* out) {
-    cpu::q2_0_gguf_rows_multi_avx2_v((v & cpu::kIq256Vnni) != 0, w, row_bytes, (int) (kFF / 64), a, nt, out, 0,
-                                     (int) kH);
+void q2_rows_v(int, const uint8_t* w, size_t row_bytes, const cpu::ActQ* const* a, int nt, float* const* out) {
+    cpu::q2_0_gguf_rows_multi_avx2(w, row_bytes, (int) (kFF / 64), a, nt, out, 0, (int) kH);
 }
+void q2_act(const float* h, cpu::ActQ& a) { cpu::act_quant_avx2(h, (int) kFF, a); }   // with the rows' image
 std::string variant_name(int v) {
     if (v == 0) return "scalar";
     std::string s;
@@ -162,7 +163,7 @@ struct Acts {
             for (auto& v : h) v = 0.05f * nd(rng);
             cpu::native_quant_act(f, x.data(), gu[(size_t) t].data());
             cpu::native_quant_h(f, h.data(), dn[(size_t) t].data());
-            if (cpu::cpu_avx2_ok()) cpu::act_quant_any(h.data(), (int) kFF, q2[(size_t) t]);
+            if (cpu::cpu_avx2_ok()) q2_act(h.data(), q2[(size_t) t]);
             gup[t] = gu[(size_t) t].data();
             dnp[t] = dn[(size_t) t].data();
             q2p[t] = &q2[(size_t) t];
@@ -349,7 +350,7 @@ int check_down(int d_type) {
         std::printf("  %-8s MISMATCH against the reference\n", type_name(d_type));
         ++failures;
     }
-    for (int v : subsets(down_variants())) {
+    for (int v : subsets(d_type == 20 ? down_variants() : 0)) {   // Q2_0: one kernel
         size_t differ = 0;
         std::vector<float> o(kMaxT * R);
         for (int nt = 1; nt <= kMaxT; ++nt) {
@@ -358,8 +359,10 @@ int check_down(int d_type) {
             run(v, nt, op);
             for (int t = 0; t < nt; ++t) differ += rows_differ(op[t], &one[t * R], R);
         }
+        const std::string name = d_type == 20 ? variant_name(v) : "bit-plane",
+                          one_name = d_type == 20 ? variant_name(0) : name;
         std::printf("  %-8s %-12s 1..8 tokens: %zu down rows differ from the %s one-token rows\n", type_name(d_type),
-                    variant_name(v).c_str(), differ, variant_name(0).c_str());
+                    name.c_str(), differ, one_name.c_str());
         if (differ) ++failures;
     }
     return failures;

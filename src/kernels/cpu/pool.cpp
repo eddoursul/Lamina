@@ -602,7 +602,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const auto b = std::chrono::steady_clock::now();
         for (int e = 0; e < nb; ++e)
             for (int t = 0; t < mjobs_[e].nt; ++t)
-                if (q2_native_kernels(f.d_type))
+                if (q2_native_kernels(f.d_type, f.n_ff))
                     act_quant_any(split_multi_[(size_t) e].ff[t], (int) f.n_ff, split_multi_[(size_t) e].a2[t]);
                 else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
         const auto c = std::chrono::steady_clock::now();
@@ -619,7 +619,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
 
 void ExpertPool::native_gu_part(int e, int r0, int r1) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
-    if (q2_native_kernels(nfmt_->gu_type) && nfmt_->act == 0 && mjobs_[e].act[0] != nullptr) {
+    if (q2_native_kernels(nfmt_->gu_type, nfmt_->n_embd) && nfmt_->act == 0 && mjobs_[e].act[0] != nullptr) {
         // a native Q2_0 pack whose jobs carry the Q2_0 kernels' activations (expert_source's, of the compiled shapes:
         // n_ff at most FF): gate and up rows on the Q2_0 kernels, then SwiGLU.  Jobs with the native activations
         // alone (MissJobs': the qwen35 path, Hy4-flash) take ggml-cpu's dot below.
@@ -645,14 +645,14 @@ void ExpertPool::native_gu_part(int e, int r0, int r1) {
 void ExpertPool::native_quant_part(int e) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     for (int t = 0; t < mjobs_[e].nt; ++t)
-        if (q2_native_kernels(nfmt_->d_type)) act_quant_any(sb.ff[t], (int) nfmt_->n_ff, sb.a2[t]);
+        if (q2_native_kernels(nfmt_->d_type, nfmt_->n_ff)) act_quant_any(sb.ff[t], (int) nfmt_->n_ff, sb.a2[t]);
         else native_quant_h(*nfmt_, sb.ff[t], sb.hq[t]);
 }
 
 void ExpertPool::native_down_part(int e, int r0, int r1) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
-    if (q2_native_kernels(nfmt_->d_type)) {
-        // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
+    if (q2_native_kernels(nfmt_->d_type, nfmt_->n_ff)) {
+        // Q2_0 down (most IQ layers): Lamina's Q2_0 rows (q2_rows_any), ggml-cpu has only a scalar one on x86
         const ActQ* a2[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
         q2_rows_any(mjobs_[e].blob + nfmt_->down_off, nfmt_->d_row, (int) (nfmt_->n_ff / 64), a2, mjobs_[e].nt,

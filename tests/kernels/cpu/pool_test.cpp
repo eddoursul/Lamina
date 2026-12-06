@@ -138,7 +138,7 @@ void serial_expert(const cpu::NativeFmt& f, const cpu::ExpertJobMulti& j, float*
         a2p[t] = &a2[(size_t) t];
     }
     cpu::native_gu_rows(f, j.blob, j.nact, j.nt, ffp, 0, (int) f.n_ff);
-    const bool q2 = cpu::q2_native_kernels(f.d_type);
+    const bool q2 = cpu::q2_native_kernels(f.d_type, f.n_ff);
     for (int t = 0; t < j.nt; ++t)
         if (q2) cpu::act_quant_any(ffp[t], (int) f.n_ff, a2[(size_t) t]);
         else cpu::native_quant_h(f, ffp[t], hq.data() + (size_t) t * cpu::kNativeHBytes);

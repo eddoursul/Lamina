@@ -594,8 +594,8 @@ if(LAMINA_CPU_X86)
                                 PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
     set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   endif()
-  # AVX-VNNI (Alder Lake, Zen 5 and later): the AVX-2 expert kernels' vpdpwssd / vpdpbusd copies (q2_avx2.cpp,
-  # iq_avx2.cpp; *_rows.inl), taken at run time where cpu_avxvnni_ok(); the same integer sums.  GCC and Clang compile
+  # AVX-VNNI (Alder Lake, Zen 5 and later): the AVX-2 i-quant kernels' vpdpwssd / vpdpbusd copies (iq_avx2.cpp;
+  # iq_avx2_rows.inl), taken at run time where cpu_avxvnni_ok(); the same integer sums.  GCC and Clang compile
   # only those functions with target("avxvnni"), MSVC takes the intrinsics under /arch:AVX2.  A compiler without them
   # (GCC < 11, Clang < 12) builds the files without the copies.  (Upstream's, b211ba17.)
   include(CheckCXXSourceCompiles)
@@ -621,7 +621,6 @@ int main() {
   else()
     set(_lamina_avxvnni LAMINA_AVXVNNI=0)
   endif()
-  set_property(SOURCE src/kernels/cpu/q2_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS ${_lamina_avxvnni})
 endif()
 find_package(Threads REQUIRED)
 target_link_libraries(lamina_kernels_cpu PUBLIC Threads::Threads)
@@ -743,8 +742,8 @@ if(LAMINA_CPU_X86)
   add_executable(cpu_floor_test tests/core/cpu_floor_test.cpp)
   target_link_libraries(cpu_floor_test PRIVATE lamina_kernels_cpu)
   add_test(NAME cpu_floor_test COMMAND cpu_floor_test)
-  # the AVX-2 expert kernels' variants (iq_avx2.cpp, q2_avx2.cpp; with AVX-VNNI where the CPU has it) bit for bit
-  # against each other at 1..8 tokens and against ggml-cpu's dot, on random blocks; --bench: ms per expert on one
+  # the AVX-2 expert kernels' variants (iq_avx2.cpp, with AVX-VNNI where the CPU has it; q2_avx2.cpp's rows) bit for
+  # bit against each other at 1..8 tokens and against ggml-cpu's dot, on random blocks; --bench: ms per expert on one
   # thread, the weights streamed from DRAM
   add_executable(iq_avx2_parity tests/kernels/cpu/iq_avx2_parity.cpp)
   target_link_libraries(iq_avx2_parity PRIVATE lamina_kernels_cpu)

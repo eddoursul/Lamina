@@ -55,8 +55,8 @@ struct ActQ {
     int32_t sum[MAXC];
     float hx[MAXC];
     int nchunks;
-    /// The AVX-2 "bit-plane" image of `q` (src/kernels/cpu/q2_avx2.cpp explains it), filled by `act_quant_avx2` and
-    /// `act_quant_avx1` with LAMINA_Q2_BITPLANE=1 and read by their rows.  Per pair p of
+    /// The "bit-plane" image of `q` (src/kernels/cpu/q2_avx2.cpp explains it), filled by `act_quant_avx2` and
+    /// `act_quant_avx1` and read by their rows.  Per pair p of
     /// 64-value blocks: `qp[128p + 32k + 16h + i] = q[128p + 64h + 4i + k]`,
     /// `psum[8p + 4h + m]` = the sum of q[128p + 64h + 16m ..
     /// + 16), `pscale[8p + 2c + e] = scale[4p + c]`.  `bp_pairs` is 0 when the image is absent (n % 128 != 0).
@@ -79,23 +79,17 @@ inline constexpr int MAXT = kMmvqMaxCols;
 /// AVX-512 kernels (src/kernels/cpu/expert.cpp), called only where cpu_avx512_ok().
 void q2_0_gguf_rows_multi(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                           float* const* out, int r0, int r1);
-/// The same two for CPUs without AVX-512 (src/kernels/cpu/q2_avx2.cpp, compiled for AVX2 only).
+/// The same two for CPUs without AVX-512 (src/kernels/cpu/q2_avx2.cpp, compiled for AVX2 only): the bit-plane rows,
+/// which pair 64-value blocks - `nblocks` even, and every activation's image built (act_quant_avx2 of a width that is
+/// a multiple of 128; q2_native_kernels keeps other widths off them).
 void q2_0_gguf_rows_multi_avx2(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                                float* const* out, int r0, int r1);
-/// The pre-bit-plane AVX-2 kernel (the default), kept for A/B and parity.
-void q2_0_gguf_rows_multi_avx2_legacy(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
-                                      float* const* out, int r0, int r1);
-/// The same rows with AVX-VNNI on or off, not as cpu_avxvnni_ok() says (tests and benches; on only where it holds).
-void q2_0_gguf_rows_multi_avx2_v(bool vnni, const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a,
-                                 int nt, float* const* out, int r0, int r1);
 void act_quant_avx2(const float* x, int n, ActQ& a);
 /// The same for CPUs with AVX but no AVX2 (src/kernels/cpu/q2_avx1.cpp, the third rung of q2_rows_any /
 /// act_quant_any, issue #1699): same arithmetic, 128-bit integer lanes, mul+add instead of FMA (last bits),
 /// software fp16 conversion.  Called only behind cpu_avx1_ok() && !cpu_avx2_ok().
 void q2_0_gguf_rows_multi_avx1(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                                float* const* out, int r0, int r1);
-void q2_0_gguf_rows_multi_avx1_legacy(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
-                                      float* const* out, int r0, int r1);
 void act_quant_avx1(const float* x, int n, ActQ& a);
 
 }   // namespace lamina::kernels::cpu

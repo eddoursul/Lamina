@@ -77,10 +77,14 @@ bool cpu_mwaitx_ok();
 /// user-mode instructions, their longest wait the OS's limit): the pool's parked workers wait in them where the CPU
 /// has no MWAITX (pool.hpp).  LAMINA_NO_UMWAIT=1 answers no.
 bool cpu_waitpkg_ok();
-/// Whether a native pack's layer of this ggml type runs on Lamina's own Q2_0 kernels (q2_rows_any's AVX-512, AVX2 and
-/// AVX rungs).  On a CPU without AVX (an older-CPU build: ggml-cpu compiled for its SSE; LAMINA_FORCE_ISA=sse) a Q2_0
-/// layer takes ggml-cpu's own Q2_0 vec_dot like every other native type: slower, but it runs.
-inline bool q2_native_kernels(int type) { return type == GgmlType::Q2_0 && cpu_avx1_ok(); }
+/// Whether a native pack's matrices of this ggml type and input width `n_in` run on Lamina's own Q2_0 kernels
+/// (q2_rows_any's AVX-512, AVX2 and AVX rungs; the AVX2 and AVX rows pair 64-value blocks, so a width that is not a
+/// multiple of 128 takes ggml-cpu's dot there).  On a CPU without AVX (an older-CPU build: ggml-cpu compiled for its
+/// SSE; LAMINA_FORCE_ISA=sse) a Q2_0 layer takes ggml-cpu's own Q2_0 vec_dot like every other native type: slower,
+/// but it runs.
+inline bool q2_native_kernels(int type, int64_t n_in) {
+    return type == GgmlType::Q2_0 && cpu_avx1_ok() && (cpu_avx512_ok() || n_in % 128 == 0);
+}
 /// The CPU's brand string (CPUID 0x80000002..4), for messages; "unknown" when it has none.
 std::string cpu_name();
 /// Q2_0 GGUF rows / activation quantizer on the kernels this CPU has.
