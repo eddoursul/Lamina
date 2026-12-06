@@ -16,19 +16,6 @@ namespace {
 
 constexpr int THREADS = 256;
 
-__global__ void embedding_gather_kernel(const uint8_t* __restrict__ codes, const float* __restrict__ scales,
-                                        const float* __restrict__ offsets, int64_t n, int code_bits, int code_bias,
-                                        int group_elems, float* __restrict__ out) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const int per_byte = 8 / code_bits;
-    const unsigned mask = (1u << code_bits) - 1u;
-    const int code = (codes[i / per_byte] >> ((i % per_byte) * code_bits)) & mask;
-    const int64_t group = i / group_elems;
-    const float product = __fmul_rn((float) (code + code_bias), scales[group]);
-    out[i] = __fadd_rn(product, offsets ? offsets[group] : 0.0f);
-}
-
 /// `ggml_compute_softplus_f32`: `log1p(exp(x))`, with the large-x branch that avoids overflow.
 ///
 /// The branch is not cosmetic. `exp(89)` overflows f32 and `exp(20)` is already 4.85e8 where `log1p` loses
@@ -116,14 +103,6 @@ bool check_launch(const char* what) {
 }
 
 }   // namespace
-
-void embedding_gather(const uint8_t* codes, const float* scales, const float* offsets, int64_t n, int code_bits,
-                      int code_bias, int group_elems, float* out, void* stream) {
-    if (n <= 0) return;
-    embedding_gather_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(codes, scales, offsets, n, code_bits,
-                                                                                code_bias, group_elems, out);
-    check_launch("embedding_gather");
-}
 
 void gdn_gate(const float* alpha, const float* dt, const float* ssm_a, float* gate, int64_t n_tokens, int64_t h_v,
               void* stream) {

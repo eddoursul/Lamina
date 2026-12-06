@@ -23,14 +23,6 @@
 
 namespace lamina::kernels {
 
-/// Decode one canonical embedding row already selected by the caller. Codes are
-/// packed low bits first (2, 4 or 8 bits); scales/offsets are FP32 per group.
-/// The optional offset defaults to +0. Multiplication and addition round separately,
-/// matching the former CPU decoder. Launches asynchronously on the supplied stream.
-/// The caller validates positive, divisible dimensions and row/plane bounds.
-void embedding_gather(const uint8_t* codes, const float* scales, const float* offsets, int64_t n, int code_bits,
-                      int code_bias, int group_elems, float* out, void* stream);
-
 /// `y[t][h] = softplus(alpha[t][h] + dt[h]) * ssm_a[h]`, one thread per (t, h).  In place is not possible:
 /// `alpha` is read and `gate` is written, and they are different buffers by construction.
 ///
