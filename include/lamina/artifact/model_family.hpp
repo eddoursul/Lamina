@@ -36,19 +36,6 @@ inline ModelFamily model_family_from_arch(const std::string& arch) {
     return ModelFamily::Unknown;
 }
 
-/// The family's architecture string, Inkling 2's in unsloth's layout (mainline's says inkling2_loop): a file's own
-/// (its keys' prefix, what a message names it by) is lamina::architecture's.
-inline const char* model_family_arch(ModelFamily f) {
-    switch (f) {
-        case ModelFamily::Qwen4Exp: return "qwen4exp";
-        case ModelFamily::Qwen35Moe: return "qwen35moe";
-        case ModelFamily::Qwen35: return "qwen35";
-        case ModelFamily::HyV4Flash: return "hy_v4_flash";
-        case ModelFamily::Inkling2: return "inkling2";   // unsloth's files; mainline's layout says inkling2_loop
-        default: return "";
-    }
-}
-
 /// The model's name for messages.
 inline const char* model_family_title(ModelFamily f) {
     switch (f) {
