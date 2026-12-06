@@ -382,6 +382,10 @@ if(LAMINA_ENABLE_CUDA)
   # the native pack's token embedding: every type the engine's embedding reads taken (synthetic GGUFs, CPU only)
   add_executable(pack_embed_test tests/core/pack_embed_test.cpp)
   target_link_libraries(pack_embed_test PRIVATE lamina_engine)
+  # the native pack's prism.hadamard: identity and explicit signs taken, explicit sets short of a width refused
+  # (synthetic GGUFs, CPU only)
+  add_executable(pack_hadamard_test tests/core/pack_hadamard_test.cpp)
+  target_link_libraries(pack_hadamard_test PRIVATE lamina_engine)
   # the expert arena's reads of the model's file against its blobs, every expert in it and one only in VRAM (a
   # synthetic GGUF; CPU only: without a GPU the arena stays in pageable memory)
   add_executable(arena_read_test tests/core/arena_read_test.cpp)
@@ -431,6 +435,7 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME tokens_file_test COMMAND tokens_file_test)
     add_test(NAME model_family_test COMMAND model_family_test)
     add_test(NAME pack_embed_test COMMAND pack_embed_test)
+    add_test(NAME pack_hadamard_test COMMAND pack_hadamard_test)
     add_test(NAME arena_read_test COMMAND arena_read_test)
     add_test(NAME kv_elastic_fill_test COMMAND kv_elastic_fill_test)
     set_tests_properties(kv_elastic_fill_test PROPERTIES SKIP_RETURN_CODE 77)
@@ -1225,7 +1230,7 @@ if(LAMINA_BUILD_TESTS)
   foreach(_t suffix_drafter_test gpu_cards_test bf16_bits_test prompt_plan_test tool_args_test block_form_test
  qwen_form_test output_parser_test jsonschema_suite pool_test pool_stress pool_placement iq_avx2_parity q8k_quant_parity draft_pass_test
              adaptive_policy_test transfer_policy_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test conversation_cache_test disk_tier_test
-             control_vector_test hy4_file_check_test mtp_tensors_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test
+             control_vector_test hy4_file_check_test mtp_tensors_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test pack_hadamard_test
              arena_read_test tokens_file_test vision_records_test deterministic_adapt_help platform_memory_test
              platform_spill_test pretokenize_parity tokenizer_test sha256_base64_test
              ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test media_formats_test http_fresh_test

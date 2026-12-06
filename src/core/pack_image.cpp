@@ -89,9 +89,11 @@ bool is_expert(const std::string& name) { return starts_with(name, "blk.") && en
 
 /// prism.hadamard.*, what a Hadamard-folded file says of its experts (hadamard.hpp): into `h` (block 0 without the
 /// metadata), or false with the reason.  What this engine cannot apply
-/// is refused: a folded weight run unrotated computes plausible garbage.
-bool read_hadamard(const lamina::GgufFile& meta, int64_t n_layers, lamina::kernels::cpu::HadamardSpec& h,
-                   std::string& err) {
+/// is refused: a folded weight run unrotated computes plausible garbage.  Identity signs become +1s of the experts'
+/// input widths, `n_embd` (gate and up) and `n_ff` (down): every user of a fold then rotates with a sign vector (the
+/// prompt path's quantizers rotate only where given one).
+bool read_hadamard(const lamina::GgufFile& meta, int64_t n_layers, uint64_t n_embd, uint64_t n_ff,
+                   lamina::kernels::cpu::HadamardSpec& h, std::string& err) {
     using lamina::MetaType;
     const auto text = [&](const char* key) -> std::string {
         const lamina::MetaValue* v = meta.get(key);
@@ -183,6 +185,8 @@ bool read_hadamard(const lamina::GgufFile& meta, int64_t n_layers, lamina::kerne
             err = "prism.hadamard: sign widths and values that do not fit";
             return false;
         }
+    } else {
+        for (const uint64_t width : {n_embd, n_ff}) h.signs[(int) width].assign((size_t) width, 1.0f);
     }
     h.block = block;
     return true;
@@ -501,7 +505,7 @@ bool PackImage::build(const std::vector<std::string>& shards, PackImage& out, st
                        "; the engine takes the "
                        "experts from " +
                        img.source_ + " by tensor name)\n" + lines;
-        if (!read_hadamard(model.meta(), n_layers, img.hadamard_, err)) return false;
+        if (!read_hadamard(model.meta(), n_layers, n_embd, n_ff, img.hadamard_, err)) return false;
         // the kernels: trellis experts rotated, and only they
         for (int64_t l = 0; l < n_layers; ++l) {
             const uint32_t gt = model.find("blk." + std::to_string(l) + ".ffn_gate_exps.weight")->type;
