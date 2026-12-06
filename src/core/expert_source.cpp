@@ -478,11 +478,12 @@ bool locate_experts_gguf(const std::vector<std::string>& shards, const lamina::k
     }
 }
 
-/// What the expert arena's load read, and how fast.
+/// What the expert arena's load read, and how fast; `error` where it failed (read_slices' words).
 struct LoadStats {
     double seconds = 0.0;
     uint64_t bytes = 0;
     uint64_t layers = 0;
+    std::string error;
     double gib_per_second() const { return seconds > 0 ? (double) bytes / (1024.0 * 1024 * 1024) / seconds : 0.0; }
 };
 
@@ -542,7 +543,7 @@ LoadStats load_experts_gguf(const std::vector<std::string>& shards, const std::v
         [&](int g) -> uint8_t* { return ready && !ready(g) ? nullptr : layer_base[(size_t) g]; }, err, &seconds,
         done ? std::function<void(int)>([&](int g) { done(g); }) : std::function<void(int)>());
     if (!ok) {
-        st.seconds = -1.0;
+        st.error = err;
         return st;
     }
     // a layer whose experts are all only in VRAM has no piece to read: done too (its place still holds a page)
@@ -591,7 +592,6 @@ bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, st
             kept[(size_t) l] = at;
         }
     }
-    const uint64_t want = lay.total - vram_only_bytes_;
 
     // the expert tensors found before the allocation, not after: a model that does not match the layout is refused
     // before 34 GB and a minute of loading are spent
@@ -714,11 +714,11 @@ bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, st
         err = "ArenaExpertSource: the arena could not be reserved (" + std::to_string(tail_bytes_) + " B)";
         return false;
     }
-    if (st.bytes != want) {
+    if (!st.error.empty()) {
         for (int64_t l = 0; l < n_layers; ++l)
             if (reg_ok[(size_t) l]) (void) cudaHostUnregister(layer_base_[(size_t) l]);
         close();
-        err = "ArenaExpertSource: the load read " + std::to_string(st.bytes) + " B of " + std::to_string(want);
+        err = "ArenaExpertSource: " + st.error;
         return false;
     }
 #if !defined(_WIN32)
