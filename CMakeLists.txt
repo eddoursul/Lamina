@@ -363,6 +363,9 @@ if(LAMINA_ENABLE_CUDA)
   target_include_directories(transfer_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_include_directories(adaptive_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(adaptive_policy_test PRIVATE lamina_artifact)
+  # the adaptive tier's guard: on for an expert in pageable RAM, not for one only in VRAM (CPU only)
+  add_executable(adaptive_guard_test tests/core/adaptive_guard_test.cpp)
+  target_link_libraries(adaptive_guard_test PRIVATE lamina_engine)
   # #477: the learned expert profile (--expert-profile-save): its order and make_profile.py's file format (CPU only)
   add_executable(expert_profile_save_test tests/core/expert_profile_save_test.cpp)
   target_link_libraries(expert_profile_save_test PRIVATE lamina_engine)
@@ -444,6 +447,7 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME mtp_tensors_test COMMAND mtp_tensors_test)
     add_test(NAME inkling2_marks_test COMMAND inkling2_marks_test)
     add_test(NAME adaptive_policy_test COMMAND adaptive_policy_test)
+    add_test(NAME adaptive_guard_test COMMAND adaptive_guard_test)
     add_test(NAME transfer_policy_test COMMAND transfer_policy_test)
     add_test(NAME peer_pick_test COMMAND peer_pick_test)
     add_test(NAME gemm_plan_test COMMAND gemm_plan_test)
@@ -1229,7 +1233,7 @@ endif()
 if(LAMINA_BUILD_TESTS)
   foreach(_t suffix_drafter_test gpu_cards_test bf16_bits_test prompt_plan_test tool_args_test block_form_test
  qwen_form_test output_parser_test jsonschema_suite pool_test pool_stress pool_placement iq_avx2_parity q8k_quant_parity draft_pass_test
-             adaptive_policy_test transfer_policy_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test conversation_cache_test disk_tier_test
+             adaptive_policy_test adaptive_guard_test transfer_policy_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test conversation_cache_test disk_tier_test
              control_vector_test hy4_file_check_test mtp_tensors_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test pack_hadamard_test
              arena_read_test tokens_file_test vision_records_test deterministic_adapt_help platform_memory_test
              platform_spill_test pretokenize_parity tokenizer_test sha256_base64_test

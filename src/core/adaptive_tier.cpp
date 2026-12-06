@@ -10,6 +10,14 @@
 #include <cstring>
 
 namespace lamina::core {
+
+bool pageable_blobs(const ExpertSource& src, int64_t n_layers, int64_t n_expert) {
+    for (int64_t l = 0; l < n_layers; ++l)
+        for (int64_t e = 0; e < n_expert; ++e)
+            if (src.in_ram(l, e) && !src.pinned(l, e)) return true;
+    return false;
+}
+
 AdaptiveTier::~AdaptiveTier() {
     DeviceScope on(dev_, main_, dev_ >= 0);
     if (stream_) cudaStreamSynchronize(stream_);
@@ -40,7 +48,7 @@ bool AdaptiveTier::init(ExpertCache& cache, ExpertSource& src, std::vector<int32
               cudaEventCreate(&t0_) == cudaSuccess && cudaEventCreate(&t1_) == cudaSuccess;
     for (cudaEvent_t& e : evs_) ok = ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
     batch_stage_.resize(kBatches);
-    for (int64_t l = 0; l < n_layers && !guard_; ++l) guard_ = !src.pinned(l, 0);
+    guard_ = pageable_blobs(src, n_layers, n_expert);
     if (!guard_) {
     } else if (cudaHostAlloc((void**) &stage_arena_, kStageBlocks * kStageBlock, cudaHostAllocDefault) == cudaSuccess) {
         for (size_t i = 0; i < kStageBlocks; ++i) stage_free_.push_back(i);

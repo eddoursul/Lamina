@@ -20,6 +20,10 @@
 
 namespace lamina::core {
 
+/// Whether a blob a tier may copy - an expert in RAM - lies in pageable memory (AdaptiveTier::guarded).  An expert only
+/// in VRAM is none: it never moves (a pinned layer's expert 0 among them, which is no test of its layer).
+bool pageable_blobs(const ExpertSource& src, int64_t n_layers, int64_t n_expert);
+
 class AdaptiveTier {
 public:
     AdaptiveTier() = default;
@@ -35,10 +39,10 @@ public:
     bool init(ExpertCache& cache, ExpertSource& src, std::vector<int32_t>& host_res, int64_t n_layers, int64_t n_expert,
               int max_moves, std::string& err, int device = -1, int main_device = 0, bool deterministic_adapt = false);
     bool on() const { return res_ != nullptr; }
-    /// The source has layers in pageable memory: their copies go through a pinned staging ring, at most kMaxFlying
-    /// batches fly, and the mid-window pump waits for the second GPU's rows (`Verifier::set_rows_in`).  A copy from a
-    /// pageable source makes cudaMemcpyBatchAsync block the host thread that launches the second GPU's graphs, while
-    /// the main GPU spins on that GPU's flag.
+    /// The source has blobs in pageable memory (pageable_blobs): their copies go through a pinned staging ring, at most
+    /// kMaxFlying batches fly, and the mid-window pump waits for the second GPU's rows (`Verifier::set_rows_in`).  A
+    /// copy from a pageable source makes cudaMemcpyBatchAsync block the host thread that launches the second GPU's
+    /// graphs, while the main GPU spins on that GPU's flag.
     bool guarded() const { return guard_; }
     /// An empty slot sized for `layer`'s experts.
     void add_free(int64_t layer, int32_t slot) { free_[(size_t) layer].push_back(slot); }
