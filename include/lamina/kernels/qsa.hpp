@@ -217,7 +217,7 @@ void kv_gather(const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* pa
 ///                                           position here so the rotation can read it ON THE DEVICE
 ///
 /// **Every pointer in this struct is a DEVICE pointer**, and so are every other pointer this header's entry
-/// points take: `rope_neox_apply` indexes its cos/sin table and its position array on the device, so a host
+/// points take: a rotation indexes its cos/sin table and its position array on the device, so a host
 /// scalar passed as `pos` is an illegal access rather than a convenience.  `block_pos` exists for exactly that
 /// reason - the rotation position is derived from the host's `pos`, so it has to be handed to the device
 /// through memory, which is also the only form a CUDA graph can replay.

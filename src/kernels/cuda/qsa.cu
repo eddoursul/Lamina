@@ -238,8 +238,8 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
     if (d < half) {
         float* row = pooled + (size_t) b * idx_dim;
         const size_t toff = (size_t) mrope_pos(mtab, pos_base + b * r, d) * half;
-        // THE SAME `rope_neox_pair` THE STANDALONE ROPE KERNEL USES.  A second transcription of the pairing is
-        // what this project keeps finding written down wrong.
+        // THE ONE `rope_neox_pair` (rope.hpp).  A second transcription of the pairing is what this project keeps
+        // finding written down wrong.
         rope_neox_pair(row[d], row[half + d], cos_tab[toff + d], sin_tab[toff + d], row[d], row[half + d]);
     }
 }

@@ -35,7 +35,7 @@
 //     vectors covering ties in both directions, subnormals and overflow - an oracle sharing no code with it -
 //     plus all 65,536 fp16 patterns in the reverse direction.
 //   * the pooled block keys: 1e-6.  The pooling and the norm are double on both sides and are bit-exact
-//     BEFORE the rotation; the residual is `rope_neox_apply` (f32, reused rather than re-implemented) against
+//     BEFORE the rotation; the residual is `rope_neox_pair`'s (f32, shared rather than re-implemented) against
 //     the reference's float64 rotation, a class of error measured at ~1e-7.
 //   * the indexer scores: 1e-6 against Sum|dot_h| + |bias|, set by the fp32 storage of the pooled keys -
 //     2^-24 per element over a 128-term dot.

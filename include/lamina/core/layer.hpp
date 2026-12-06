@@ -33,7 +33,7 @@ enum class KvFormat : int { F16 = 0, Int8 = 1, Q4 = 2, K8V4 = 3 };
 /// tables, and the per-token step buffer.  None of it is scratch - it survives every token.
 ///
 /// `max_cells` is the sequence capacity the arena was sized for, and it fixes the rope table's length: a table
-/// shorter than the sequence would have `rope_neox_apply` read past it, which is a wrong rotation rather than a
+/// shorter than the sequence would have a rotation read past it, which is a wrong rotation rather than a
 /// fault.
 struct QsaState {
     KvFormat kv = KvFormat::F16;
@@ -70,7 +70,7 @@ struct QsaState {
     /// computes all four from the position, so one H2D per token updates every count every kernel needs.
     int32_t* step = nullptr;
     int32_t* attention_status = nullptr;   ///< per-layer device status, captured D2H to host_step[kStepCount]
-    /// The rope positions, (n_head,) int32, all equal to the current position.  `rope_neox_apply` reads its
+    /// The rope positions, (n_head,) int32, all equal to the current position.  The rotation reads its
     /// positions from the DEVICE, so a host scalar here would be an illegal access (and uncapturable).
     int32_t* pos_dev = nullptr;
 
