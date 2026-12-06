@@ -21,7 +21,6 @@
 #include "lamina/kernels/ngram.hpp"
 #include "lamina/kernels/ple.hpp"
 #include "lamina/kernels/quantize_act.hpp"
-#include "lamina/kernels/s2_gemv_q8.hpp"
 
 #include <cuda_runtime.h>
 

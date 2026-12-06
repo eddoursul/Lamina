@@ -182,8 +182,8 @@ void check(const char* who, void* stream) {
         std::exit(1);
     }
     // Deliberately NOT synchronising for a non-null stream: this is called once per layer from a captured
-    // graph's worth of work, and `finish()`'s null-stream sync in `s_gemv.cu` is the pattern that once made a
-    // whole series of measurements the driver's cost instead of the kernel's.
+    // graph's worth of work, and a sync per launch once made a whole series of measurements the driver's cost
+    // instead of the kernel's.
     (void) stream;
 }
 

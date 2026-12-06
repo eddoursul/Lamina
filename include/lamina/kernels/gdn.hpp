@@ -1,8 +1,8 @@
 // include/lamina/kernels/gdn.hpp - the gated delta-net (GDN) layer's non-projection parts.
 //
 // Transcribed from `build_layer_attn_linear` and `build_delta_net_autoregressive` (gdn_parity checks it
-// against a float64 host reference).  The projections (`wqkv`, `wqkv_gate`, `ssm_out`) are the existing
-// `s_gemv`/`s2_gemv` kernels; what lives here is everything BETWEEN them.
+// against a float64 host reference).  The projections (`wqkv`, `wqkv_gate`, `ssm_out`) are the native GGUF products
+// (core::NativeDense); what lives here is everything BETWEEN them.
 //
 // Geometry of the real artifact (48 layers are GDN, 12 are QSA):
 //

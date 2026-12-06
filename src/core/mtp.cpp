@@ -305,7 +305,6 @@ bool MtpDrafter::load(const std::string& path, const ModelGeometry& g, SessionSt
             std::max<uint64_t>(lamina::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
                                lamina::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)));
         sh_scratch_ = (float*) b.take<uint8_t>(lamina::kernels::shared_expert_scratch_bytes(g.n_ff));
-        x_bf16_ = b.take<uint16_t>(N);
         out_ids_ = b.take<int32_t>(T + 4);
         probs_ = b.take<float>(T + 4);
         arg_scratch_ = b.take<uint8_t>(lamina::kernels::argmax_rows_scratch_bytes((int) T));
@@ -1026,17 +1025,13 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         nsw.down_type = GgmlType::Q8_0;
         nsw.down_data = q8("mlp.shared_expert.down_proj.weight");
         nsw.q8_1 = xq_;   // the routed experts read nat_xq_ / hit_xq_
-        const SForm none{};
         if (cudaEventRecord(sh_fork_, cs) != cudaSuccess || cudaStreamWaitEvent(side_, sh_fork_, 0) != cudaSuccess) {
             err = "mtp: the shared expert's branch";
             return false;
         }
-        for (int t = 0; t < T; ++t) {
-            f32_to_bf16_bulk(mixed_ + t * N, x_bf16_, N, side_);
-            shared_expert(nullptr, nullptr, x_bf16_, none, nullptr, nullptr, nullptr, none, nullptr, nullptr, nullptr,
-                          none, nullptr, nullptr, nullptr, bf16("mlp.shared_expert_gate.weight"), sh_scratch_,
-                          shared_ + t * N, N, g.n_ff, 32, side_, mixed_ + t * N, &nsw);
-        }
+        for (int t = 0; t < T; ++t)
+            shared_expert(mixed_ + t * N, nsw, bf16("mlp.shared_expert_gate.weight"), sh_scratch_, shared_ + t * N, N,
+                          g.n_ff, side_);
         if (cudaEventRecord(sh_join_, side_) != cudaSuccess) {
             err = "mtp: the shared expert's branch";
             return false;

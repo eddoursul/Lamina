@@ -1922,7 +1922,6 @@ int test_shared_bf16(std::mt19937& rng, cudaStream_t s, int shape = lamina::core
         up(d, w);
         return (const void*) d;
     };
-    lamina::kernels::shared_expert_set_native_bf16(true);
     const int BF = 30, Q8 = 8;   // GgmlType::BF16, Q8_0
     struct Case {
         int gu, d;

@@ -3,7 +3,7 @@
 // Transcribed from `build_layer_attn` / `build_attn_qsa` in the source; qsa_parity checks every kernel here
 // against a float64 host reference, with each rival reading asserted observable first.  The
 // projections are NOT here: `attn_q`, `attn_k`, `attn_v`, `attn_output`, `indexer.q_proj` and
-// `indexer.k_proj` are the existing `s_gemv`/`s2_gemv` kernels, exactly as `gdn_step` leaves them.  What lives
+// `indexer.k_proj` are the native GGUF products (core::NativeDense), as the GDN layer's are.  What lives
 // here is everything BETWEEN the projections:
 //
 //     kv_append            the new token's K and V into the paged cache

@@ -248,11 +248,9 @@ if(LAMINA_ENABLE_CUDA)
   # Naive first, each with a parity test against a reference that was itself validated against ggml.  The
   # kernels link `lamina_artifact` for the scalar dequantizers, because using the VALIDATED scalar path as the
   # reference is the whole point - a kernel checked against another copy of itself proves nothing.
-  add_library(lamina_kernels STATIC src/kernels/cuda/s_gemv.cu
-                          src/kernels/cuda/quantize_act.cu
+  add_library(lamina_kernels STATIC src/kernels/cuda/quantize_act.cu
                           src/kernels/cuda/rope.cu
                           src/kernels/cuda/sampler.cu
-                          src/kernels/cuda/s2_gemv_q8.cu
     src/kernels/cuda/s2_expert_grouped.cu
                           src/kernels/cuda/shared_expert.cu
                           src/kernels/cuda/gr.cu
@@ -466,7 +464,6 @@ if(LAMINA_ENABLE_CUDA)
   lamina_kernel_test(gr_parity tests/kernels/gr_parity.cpp ARGS --selftest)
   lamina_kernel_test(draft_proxy_parity tests/kernels/draft_proxy_parity.cpp ARGS --selftest)
   lamina_kernel_test(gdn_parity tests/kernels/gdn_parity.cpp ARGS --selftest)
-  lamina_kernel_test(s2_gemv_q8_parity tests/kernels/s2_gemv_q8_parity.cpp ARGS --selftest)
   lamina_kernel_test(sampler_parity tests/kernels/sampler_parity.cpp ARGS --selftest)
   set_tests_properties(sampler_parity PROPERTIES ENVIRONMENT "LAMINA_OLD_SAMPLER=0;LAMINA_SAMPLER_ONE_BLOCK=0")
   # the same fixtures on the other two sampled paths: the one-block kernel and the 0.1.20 kernel
@@ -477,9 +474,7 @@ if(LAMINA_ENABLE_CUDA)
 
   lamina_kernel_test(rope_parity tests/kernels/rope_parity.cpp ARGS --selftest)
   lamina_kernel_test(quantize_act_parity tests/kernels/quantize_act_parity.cpp ARGS --selftest)
-  lamina_kernel_test(s_gemv_parity tests/kernels/s_gemv_parity.cpp ARGS --selftest)
   lamina_kernel_test(elementwise_parity tests/kernels/elementwise_parity.cpp ARGS --selftest)
-  lamina_kernel_test(s_gemv_q8k_parity tests/kernels/s_gemv_q8k_parity.cpp ARGS --selftest)
   lamina_kernel_test(qsa_parity tests/kernels/qsa_parity.cpp ARGS --selftest)
 
   # ---- the PLE n-gram hash, the IQ4_NL table read, and the PLE block ----

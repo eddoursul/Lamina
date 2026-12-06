@@ -21,8 +21,6 @@
 #include "lamina/kernels/qsa_select.hpp"
 #include "lamina/kernels/quantize_act.hpp"
 #include "lamina/kernels/rope.hpp"
-#include "lamina/kernels/s2_gemv_q8.hpp"
-#include "lamina/kernels/s_gemv.hpp"
 #include "lamina/kernels/shared_expert.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include <cuda_runtime.h>
