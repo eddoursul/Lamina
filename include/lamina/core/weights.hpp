@@ -1,4 +1,4 @@
-﻿// include/lamina/core/weights.hpp - the dense weights, loaded into VRAM.
+// include/lamina/core/weights.hpp - the dense weights, loaded into VRAM.
 //
 // The loader reads a flat index (the index.txt text of `PackContents`: the pack computed from the GGUF at load),
 // copies each tensor the pack's dense.bin holds into one arena at a recorded offset, in the form the pack converted

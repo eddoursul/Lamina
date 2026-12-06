@@ -1,4 +1,4 @@
-﻿# Lamina Engine - top-level build.
+# Lamina Engine - top-level build.
 #
 # The engine (`lamina-engine`), the server (`lamina`, the image encoder in it) and
 # the GPU tools need LAMINA_ENABLE_CUDA and NVIDIA GPUs of compute capability 8.0 or newer; without CUDA only the
