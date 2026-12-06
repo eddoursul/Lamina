@@ -1,6 +1,7 @@
 // src/platform/spill.cpp - see include/lamina/platform/spill.hpp.
 #include "lamina/platform/spill.hpp"
 #include "lamina/platform/notice.hpp"
+#include "lamina/platform/spawn.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -66,7 +67,6 @@ bool held(HANDLE h) { return h != INVALID_HANDLE_VALUE; }
 void give_lock(HANDLE h) {
     if (held(h)) CloseHandle(h);
 }
-unsigned long own_pid() { return (unsigned long) GetCurrentProcessId(); }
 #else
 bool held(int fd) { return fd >= 0; }
 int take_lock(const fs::path& dir) {
@@ -81,7 +81,6 @@ int take_lock(const fs::path& dir) {
 void give_lock(int fd) {
     if (fd >= 0) ::close(fd);
 }
-unsigned long own_pid() { return (unsigned long) ::getpid(); }
 #endif
 
 bool aligned(uint64_t offset, const void* buf, uint64_t bytes) {
@@ -255,7 +254,7 @@ bool SpillDir::open(const std::string& root, std::string& err, int* cleaned) {
     }
     std::random_device rd;
     char name[48];
-    std::snprintf(name, sizeof name, "%lu-%08x%08x", own_pid(), (unsigned) rd(), (unsigned) rd());
+    std::snprintf(name, sizeof name, "%lu-%08x%08x", self_process_id(), (unsigned) rd(), (unsigned) rd());
     const fs::path dir = r / name;
     if (!fs::create_directory(dir, ec) || ec) {
         err = "the folder " + u8_str(dir) + " cannot be made" + (ec ? ": " + ec.message() : std::string());

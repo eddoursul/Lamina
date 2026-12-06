@@ -44,6 +44,9 @@ using Clock = std::chrono::steady_clock;
 constexpr PeerAccess kSettings[4] = {PeerAccess::none, PeerAccess::first, PeerAccess::second, PeerAccess::both};
 // the check's process: a context on each of its cards and their copies (~1-2 s), with room for a slow start
 constexpr double kProbeSeconds = 60.0;
+// its line of a pair it could not check: the failure kept for the boot, or one the next start checks again
+constexpr const char* kFailLine = "fail";
+constexpr const char* kRetryLine = "retry";
 
 std::atomic<bool> g_answered{false};
 
@@ -210,8 +213,9 @@ std::vector<PeerCheck> check_cards(const std::vector<int>& devs) {
     for (size_t i = 0; i < n; ++i)
         for (size_t j = i + 1; j < n; ++j) {
             PeerCheck c;
-            if (!ok(i) || !ok(j)) {
+            if (!ok(i) || !ok(j)) {   // (nothing of the pair tried)
                 c.why = !ok(i) ? lost[i] : lost[j];
+                c.retry = true;
                 checks.push_back(c);
                 continue;
             }
@@ -238,8 +242,10 @@ std::vector<PeerCheck> check_cards(const std::vector<int>& devs) {
                 }
             }
             const cudaError_t off = apply(devs[i], devs[j], PeerAccess::none);
-            c.done = err == cudaSuccess && off == cudaSuccess;
-            if (!c.done) c.why = std::string("CUDA: ") + cudaGetErrorString(err != cudaSuccess ? err : off);
+            const cudaError_t e = err != cudaSuccess ? err : off;
+            c.done = e == cudaSuccess;
+            c.retry = e == cudaErrorMemoryAllocation;
+            if (!c.done) c.why = std::string("CUDA: ") + cudaGetErrorString(e);
             (void) cudaGetLastError();
             checks.push_back(c);
         }
@@ -317,10 +323,12 @@ std::map<BusPair, PeerCheck> read_cache(const std::string& key) {
     return out;
 }
 
-// `checks` into the cache: this boot's other lines kept, older boots' dropped
+// `checks` into the cache: this boot's other lines kept (a pair's too where its check is to run again: retry), older
+// boots' dropped; written to a file of this process's own (another process may write the cache meanwhile), then
+// renamed over it
 void write_cache(const std::string& key, const std::map<BusPair, PeerCheck>& checks) {
     const std::filesystem::path p = cache_file();
-    if (p.empty() || checks.empty()) return;
+    if (p.empty() || std::all_of(checks.begin(), checks.end(), [](const auto& pc) { return pc.second.retry; })) return;
     std::vector<std::string> keep;
     {
         std::ifstream f(p);
@@ -328,18 +336,20 @@ void write_cache(const std::string& key, const std::map<BusPair, PeerCheck>& che
         while (std::getline(f, line)) {
             std::istringstream in(line);
             std::string k, a, b;
-            if (!(in >> k >> a >> b) || k != key || checks.count({a, b})) continue;
+            if (!(in >> k >> a >> b) || k != key) continue;
+            if (const auto it = checks.find({a, b}); it != checks.end() && !it->second.retry) continue;
             keep.push_back(line);
         }
     }
     std::error_code ec;
     std::filesystem::create_directories(p.parent_path(), ec);
-    const std::filesystem::path tmp = p.string() + ".tmp";
+    const std::filesystem::path tmp = p.string() + "." + std::to_string(platform::self_process_id()) + ".tmp";
     {
         std::ofstream f(tmp, std::ios::trunc);
         if (!f) return;
         for (const std::string& l : keep) f << l << "\n";
         for (const auto& [pair, c] : checks) {
+            if (c.retry) continue;
             if (!c.done) {
                 f << key << " " << pair.first << " " << pair.second << " fail " << c.why << "\n";
                 continue;
@@ -395,16 +405,17 @@ std::map<BusPair, PeerCheck> run_checks(const std::vector<std::string>& buses) {
             if (!(f >> i >> j) || i < 0 || j < 0 || (size_t) i >= n || (size_t) j >= n) continue;
             PeerCheck& to = got[{buses[(size_t) i], buses[(size_t) j]}];
             (void) parse_check_line(line.substr(5), i, j, to);   // the line's setting into the pair's check
-        } else if (line.rfind("fail ", 0) == 0) {
-            std::istringstream f(line.substr(5));
+        } else {   // a pair it could not check: "fail I J WHY", "retry I J WHY"
+            std::istringstream f(line);
+            std::string word, rest;
             int i = -1, j = -1;
-            f >> i >> j;
-            std::string rest;
+            if (!(f >> word >> i >> j) || (word != kFailLine && word != kRetryLine)) continue;
             std::getline(f, rest);
             if (i >= 0 && j >= 0 && (size_t) i < n && (size_t) j < n) {
                 PeerCheck& to = got[{buses[(size_t) i], buses[(size_t) j]}];
                 to.done = false;
                 to.why = trim(rest);
+                to.retry = word == kRetryLine;
             }
         }
     }
@@ -514,7 +525,7 @@ std::string mode_of(const std::vector<PeerRule>& rules, int a, int b, const std:
 
 }   // namespace
 
-void PeerLinks::check(const std::vector<int>& devices) {
+void PeerLinks::check(const std::vector<int>& devices, bool again) {
     State& s = state();
     const std::lock_guard<std::mutex> lk(s.mu);
     const std::vector<GpuInfo> gpus = list_gpus();
@@ -534,7 +545,7 @@ void PeerLinks::check(const std::vector<int>& devices) {
             std::string x = bus_of(a), y = bus_of(b);
             if (x.empty() || y.empty()) continue;
             if (y < x) std::swap(x, y);
-            if (s.checks.count({x, y})) continue;
+            if (const auto it = s.checks.find({x, y}); it != s.checks.end() && !(again && it->second.retry)) continue;
             missing.push_back({x, y});
         }
     if (missing.empty()) return;
@@ -564,7 +575,7 @@ void PeerLinks::setup(const std::vector<std::pair<int, int>>& crossings, const s
     for (const auto& [from, to] : crossings) devs.push_back(from), devs.push_back(to);
     std::sort(devs.begin(), devs.end());
     devs.erase(std::unique(devs.begin(), devs.end()), devs.end());
-    check(devs);   // what the early check left (it locks on its own)
+    check(devs, false);   // what the early check left (it locks on its own)
     State& s = state();
     const std::lock_guard<std::mutex> lk(s.mu);
     const std::vector<GpuInfo> gpus = list_gpus();
@@ -758,7 +769,7 @@ int peer_probe_main(int argc, char** argv) {
         for (size_t j = i + 1; j < devs.size(); ++j) {
             const PeerCheck& c = checks[at++];
             if (!c.done) {
-                std::printf("fail %zu %zu %s\n", i, j, c.why.c_str());
+                std::printf("%s %zu %zu %s\n", c.retry ? kRetryLine : kFailLine, i, j, c.why.c_str());
                 continue;
             }
             for (int s = 0; s < 4; ++s) std::printf("peer %s\n", check_line((int) i, (int) j, c, s).c_str());

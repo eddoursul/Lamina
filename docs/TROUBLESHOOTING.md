@@ -79,9 +79,9 @@ and the IOMMU in passthrough (`iommu=pt`). The engine runs the same either way; 
 **"the check of GPU A's and GPU B's peer copies failed (...)".** With `"p2p": "auto"` (or a rule) the start checks
 the pair's copies in a process of its own, and that process failed: a crash of the driver's peer copies (an IOMMU
 translating them), no room on a card for the check's buffers, a driver that offers peer access but cannot make it.
-The copies go through host memory. The check's result is kept until the next boot (`~/.cache/lamina/peer-links.txt`;
-`%LOCALAPPDATA%\lamina\peer-links.txt`): delete the file to check again, `lamina check` rechecks every pair, and
-`"p2p": "off"` skips the check.
+The copies go through host memory. No room on a card is not kept: the next start checks again. Any other failure is
+kept until the next boot (`~/.cache/lamina/peer-links.txt`; `%LOCALAPPDATA%\lamina\peer-links.txt`): delete the file
+to check again, `lamina check` rechecks every pair, and `"p2p": "off"` skips the check.
 
 **"peer copies between GPU A and GPU B came back wrong ... the usual cause (Linux: iommu=pt)".** A setting of the
 pair's peer access copied wrong data in the check: it is not used (another that copied right may be). The IOMMU

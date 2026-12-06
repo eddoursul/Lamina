@@ -33,6 +33,9 @@ bool parse_peer_rules(const std::string& text, std::vector<PeerRule>& rules, std
 struct PeerCheck {
     bool done = false;   ///< the check ran (else `why`)
     std::string why;
+    /// a failure that says nothing of the pair - no room on a card for the check, a card not found: not kept for the
+    /// boot, the next start's check runs again
+    bool retry = false;
     bool offered[4] = {true, false, false, false};
     bool right[4] = {};
     double t[4][2][2] = {};
@@ -90,8 +93,9 @@ public:
     /// The checks of every two of `devices` (CUDA ordinals) that offer peer access, best before the engine fills their
     /// memory: this boot's cache (LAMINA_PEER_CACHE: its file, or 0: none), else a child process for those it lacks
     /// (PROGRAM --peer-probe), else, in a program that answers no --peer-probe, this process.  Pairs whose rule is
-    /// off are left out.  setup checks what it lacks.
-    void check(const std::vector<int>& devices);
+    /// off are left out; a pair whose last check found no room (PeerCheck::retry) is checked again.  setup checks
+    /// what it lacks.
+    void check(const std::vector<int>& devices) { check(devices, true); }
     /// The crossings a path makes (from, to): each pair's setting decided and applied, a line on stderr each; `what`
     /// names them in a notice where the cards have no peer access or their check failed.
     void setup(const std::vector<std::pair<int, int>>& crossings, const std::string& what);
@@ -109,6 +113,9 @@ private:
     PeerLinks() = default;
     struct State;
     State& state() const;
+    /// check's: with `again` the pairs whose check is to run again too (an engine's start; setup's own check takes
+    /// this start's results as they are)
+    void check(const std::vector<int>& devices, bool again);
 };
 
 /// The check's process: `PROGRAM --peer-probe BUS BUS [...]`, which lamina and lamina-engine answer before anything
