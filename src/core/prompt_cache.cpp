@@ -295,7 +295,8 @@ PromptCache::PromptCache(const ModelGeometry& g, SessionState& ss, std::vector<Q
       kv_(std::move(kv)), stream_(stream) {}
 
 SequenceCache::~SequenceCache() {
-    // the conversations' copies, files and chains go while the disk tier is there, before the buffers
+    // the conversations' copies, files and chains go while the disk tier is there, before the buffers; the copies
+    // without the engine's kv_drop (the base's here: see its declaration)
     for (Seq& s : parked_.drain()) release(s, -1);
     for (Seq& c : lives_) {
         release(c, -1);
@@ -611,7 +612,7 @@ void SequenceCache::stash_live(int64_t keep_upto) {
     }
     for (Seq& s : evicted) evict(std::move(s), "");   // to the disk tier where there is one, else gone
     evicted.clear();                                  // their K/V copies go before this one's is allocated
-    Seq s;
+    Seq s;   // (its copy's deleter tells the engine, except from ~SequenceCache: kv_drop's declaration)
     s.kv = std::unique_ptr<uint8_t[], KvFree>((uint8_t*) lamina::platform::spill_alloc(spill_align_up(bytes)),
                                               KvFree{[](void* who, uint8_t* host) {
                                                          static_cast<SequenceCache*>(who)->kv_drop(host);

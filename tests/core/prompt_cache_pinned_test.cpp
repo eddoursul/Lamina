@@ -11,7 +11,9 @@
 //      free list's last is pageable;
 //   4. an engine that cuts its live state a few cells back without a checkpoint (SequenceCache::free_rewind): a
 //      prompt that leaves the live conversation within them continues there through state_rewind, one that leaves
-//      it further back from its checkpoint.
+//      it further back from its checkpoint;
+//   5. the parked copies' kv_drop: clear() tells the engine of each one, the cache's end of none (the engine ends
+//      with it).
 // Needs a CUDA device for the pinned buffers (exit 77 without one).
 #include "lamina/core/prompt_cache.hpp"
 
@@ -43,6 +45,7 @@ public:
     explicit Fake(int chain_cap) : SequenceCache(chain_cap, kBytes, 1ull << 30, 0, 0), state(kBytes), kv(kCells * 8) {}
     std::vector<uint8_t> state, kv;
     int64_t rewound = -1;   // the last state_rewind's position
+    int* drops = nullptr;   // kv_drop's calls, counted where it points (it outlives the cache)
     void fill(uint8_t v) { std::fill(state.begin(), state.end(), v); }
     // a run's checkpoint: the state into a prepared buffer, as the prompt path copies it in
     void filled(void* host) { std::memcpy(host, state.data(), kBytes); }
@@ -68,6 +71,9 @@ protected:
         return true;
     }
     void kv_settle() override {}
+    void kv_drop(const uint8_t*) override {
+        if (drops != nullptr) ++*drops;
+    }
 };
 
 bool pinned(const void* p) {
@@ -248,6 +254,31 @@ int main() {
         check(c.begin(far, none) == 1000 && c.rewound == 1995,
               "one that leaves it 20 cells before its end continues from the checkpoint at 1,000");
         check(all(c.state, 0xD1), "... with the state saved there");
+    }
+    // 5. the parked copies' kv_drop
+    {
+        int drops = 0;
+        {
+            Fake c(2);
+            c.drops = &drops;
+            auto talk = [&](int64_t first) {   // a conversation of 1,000 cells, a checkpoint at its end
+                const std::vector<int64_t> t = tokens(first, 1000);
+                c.begin(t, none);
+                c.set(0, t.data(), 1000);
+                c.checkpoint(1000);
+            };
+            talk(1);
+            talk(100000);
+            talk(200000);
+            check(c.SequenceCache::state().parked == 2 && drops == 0, "two conversations parked");
+            c.clear();
+            check(drops == 2, "clear(): kv_drop for each parked copy");
+            talk(300000);
+            talk(400000);
+            check(c.SequenceCache::state().parked == 1, "one parked again");
+            drops = 0;
+        }
+        check(drops == 0, "the cache's end: no kv_drop (its engine ends with it)");
     }
     std::printf(g_fail ? "FAILED: %d\n" : "all ok\n", g_fail);
     return g_fail ? 1 : 0;

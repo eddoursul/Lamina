@@ -212,7 +212,9 @@ protected:
     /// The first `cells` K/V cells between the device and `host`, a parked copy of `held` >= cells cells.
     virtual bool kv_copy(int64_t cells, int64_t held, uint8_t* host, bool to_host) = 0;
     /// A parked copy's buffer `host` is about to be freed: an engine whose kv_copy kept those cells elsewhere (on the
-    /// device while its memory is free) forgets them.
+    /// device while its memory is free) forgets them.  Not at the cache's end, where the base's destructor reaches this
+    /// no-op: the engine ends with its cache, and its hook (syncs, CUDA calls that throw on a failure) has no place in
+    /// a destructor.  An engine that goes on after its cache calls clear() before.
     virtual void kv_drop(const uint8_t* host) { (void) host; }
     /// The parked conversation whose copy is `host` leaves the park: the kv_copy to the device that follows, whole or
     /// cut at a checkpoint, is its last (kv_drop comes after).  An engine that left the cells where they were hands
