@@ -24,7 +24,6 @@
 #include "lamina/kernels/native_rope.hpp"
 #include "lamina/kernels/native_router.hpp"
 #include "lamina/kernels/qsa_decode_attn.hpp"
-#include "lamina/kernels/s2_expert_grouped.hpp"
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/kernels/shared_expert.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
@@ -108,9 +107,9 @@ int bitwise_diff(const std::vector<float>& a, const std::vector<float>& b, const
     return bad;
 }
 
-// ---- the MoE combine: copy all rows + add the hits + one combine per token  vs  the GPU tiers' rows taken into VRAM
-// (fetch_listed_rows, whole or in each tier's part) and native_moe_gather_combine; from rep 2 on the shared rows gated
-// by shared_expert_gate_rows vs the gather-combine gating them
+// ---- the MoE combine: the GPU's hits added to their rows (on the host), all rows copied, one combine per token  vs
+// the GPU tiers' rows taken into VRAM (fetch_listed_rows, whole or in each tier's part) and native_moe_gather_combine;
+// from rep 2 on the shared rows gated by shared_expert_gate_rows vs the gather-combine gating them
 int test_gather_combine(std::mt19937& rng, cudaStream_t s) {
     const int64_t N = 2560, K = 10;
     int bad = 0;
@@ -158,7 +157,6 @@ int test_gather_combine(std::mt19937& rng, cudaStream_t s) {
                   *d_g = dev<float>(glog.size()), *d_glog = dev<float>(glog.size());
             int32_t *d_dst = dev<int32_t>(std::max<size_t>(1, dst.size()) + 64), *d_count = dev<int32_t>(3),
                     *d_list = dev<int32_t>((size_t) (4 + rows));
-            up(d_hit, hit);
             up(d_w, w);
             up(d_sh, shared);
             up(d_shg, shared);
@@ -185,10 +183,11 @@ int test_gather_combine(std::mt19937& rng, cudaStream_t s) {
                 h_list[3] = (int32_t) raw.size();
             }
 
-            // old: copy all rows, add the hits, combine per token
+            // old: the GPU's hits added to their zeroed rows, all rows copied, combined per token
+            for (int32_t r : dst)
+                for (int64_t i = r * N; i < (r + 1) * N; ++i) host_zeroed[(size_t) i] += hit[(size_t) i];
             std::memcpy(h_map, host_zeroed.data(), host.size() * sizeof(float));
             lamina::kernels::copy_from_mapped(d_parts, m_map, rows * N, s);
-            lamina::kernels::moe_hit_add(d_parts, d_hit, d_dst, d_count, rows, N, s);
             if (gated) lamina::kernels::shared_expert_gate_rows(d_shg, d_g, N, n_tok, s);
             for (int t = 0; t < n_tok; ++t)
                 lamina::kernels::native_moe_combine(d_parts + t * K * N, d_w + t * K, (gated ? d_shg : d_sh) + t * N,

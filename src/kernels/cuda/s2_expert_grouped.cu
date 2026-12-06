@@ -208,18 +208,6 @@ uint64_t moe_hit_grouped_scratch_bytes(int64_t n_hits, int64_t n_embd, int64_t n
 }
 
 namespace {
-
-__global__ void add_hits_kernel(float* __restrict__ parts, const float* __restrict__ hit_out,
-                                const int32_t* __restrict__ dst, const int32_t* __restrict__ count, int n_embd) {
-    const int h = blockIdx.y;
-    if (h >= *count) return;
-    const size_t row = (size_t) dst[h] * (size_t) n_embd;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_embd; i += gridDim.x * blockDim.x)
-        parts[row + i] += hit_out[row + i];
-}
-}   // namespace
-
-namespace {
 // Experts GROUPED - one blob pointer per group (a VRAM slot or a mapped host blob read over PCIe),
 // every entry of the group (a token routed to that expert) computed from ONE read of each row.  Per entry the
 // arithmetic runs chunk by chunk in the same lane order, so an entry's result does not depend on its group.
@@ -623,14 +611,6 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
         else down_grouped_kernel<<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
         check("moe_grouped_s2/down", stream);
     }
-}
-
-void moe_hit_add(float* parts, const float* hit_out, const int32_t* dst, const int32_t* count, int64_t cap,
-                 int64_t n_embd, void* stream) {
-    if (cap <= 0) return;
-    const dim3 grid((unsigned) ((n_embd + 255) / 256 < 8 ? (n_embd + 255) / 256 : 8), (unsigned) cap);
-    add_hits_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(parts, hit_out, dst, count, (int) n_embd);
-    check("moe_hit_add", stream);
 }
 
 }   // namespace lamina::kernels
