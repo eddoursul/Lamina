@@ -35,7 +35,7 @@ class Policy(unittest.TestCase):
                                   False, True))
 
     def test_listed_public_entry_point_is_fine(self):
-        self.assertIsNone(G.judge("?act_quant_q8_1@cpu@kernels@lamina@@YAXPEBMHAEAUActQ@123@@Z",
+        self.assertIsNone(G.judge("?act_quant@cpu@kernels@lamina@@YAXPEBMHAEAUActQ@123@@Z",
                                   "lamina_kernels_cpu:expert.cpp.obj", "", False, False, False))
 
     def test_the_probe_must_not_be_wide(self):

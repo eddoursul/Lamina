@@ -318,7 +318,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             std::vector<float> alt((size_t) NT * H);
             float* altp[NT];
             for (int k = 0; k < NT; ++k) {
-                cpu::act_quant_q8_1(ff[k].data(), (int) FF, a2[k]);
+                cpu::act_quant(ff[k].data(), (int) FF, a2[k]);
                 ap[k] = &a2[k];
                 altp[k] = alt.data() + k * H;
             }

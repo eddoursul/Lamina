@@ -70,7 +70,7 @@ namespace vnni {
 //
 //   * NO INTERLEAVE.  Byte i of a block's 16 code bytes holds the codes of values 4i..4i+3, code k at bits 2k.
 //     `(bytes >> 2k) & 3` is therefore "plane k": the codes of values 4i+k, i = 0..15, in byte order.  The
-//     activation is permuted ONCE per token (act_quant_q8_1_avx2 -> ActQ::qp) into the same plane order, so
+//     activation is permuted ONCE per token (act_quant_avx2 -> ActQ::qp) into the same plane order, so
 //     plane k meets its activations with no shuffle.  Two blocks share one ymm (one per 128-bit lane).
 //   * THE FOUR PLANES ARE SUMMED IN int16, then ONE madd.  |pair| <= 2*3*127 = 762, four planes <= 3048: no
 //     saturation.  After the madd, int32 lanes 0-1 of each 128-bit half are values 0..31 of the block (one
@@ -197,7 +197,7 @@ namespace {
 #include "q2_bitplane.inc"
 }   // namespace
 
-void act_quant_q8_1_avx2(const float* x, int n, ActQ& a) {
+void act_quant_avx2(const float* x, int n, ActQ& a) {
     a.nchunks = n / QKA;
     const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
     const __m256 half = _mm256_set1_ps(0.5f), mhalf = _mm256_set1_ps(-0.5f), zero = _mm256_setzero_ps();

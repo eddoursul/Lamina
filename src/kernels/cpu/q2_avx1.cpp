@@ -234,7 +234,7 @@ void q2_0_gguf_rows_multi_avx1(const uint8_t* w, size_t row_bytes, int nblocks, 
     }
 }
 
-void act_quant_q8_1_avx1(const float* x, int n, ActQ& a) {
+void act_quant_avx1(const float* x, int n, ActQ& a) {
     a.nchunks = n / QKA;
     const __m128 absmask = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
     const __m128 half = _mm_set1_ps(0.5f), mhalf = _mm_set1_ps(-0.5f), zero = _mm_setzero_ps();

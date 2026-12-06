@@ -1,15 +1,11 @@
 // src/kernels/cuda/quantize_act.cu - quantize an activation the way ggml converts src1.
 //
-// WHY THIS EXISTS AT ALL.  `ggml_mul_mat` converts the ACTIVATION (src1) to the weight's `vec_dot_type` before the dot
-// product.  The CPU expert path already honours it (cpu/expert.cpp quantizes to int8 and uses `vpdpbusd`; its parity
-// passes at 1.461e-06).  The first GPU kernels took FP16 activations instead.  **Left that way, the two paths would
-// compute different numbers for different experts of the SAME token** - not a tolerance question, an inconsistency
-// inside one forward pass.
+// `ggml_mul_mat` converts the ACTIVATION (src1) to the weight's `vec_dot_type` before the dot product, and a GPU kernel
+// that reads ggml's blocks takes its activation in that form (quantize_act.hpp): Q8_0 for Q2_0, Q8_K for the K-quants
+// and IQ4_XS (`quantize_q8_K` below).
 //
-// Q2_0 IS THE CASE THAT MATTERS: the routed experts are all Q2_0, `Q2_0 -> Q8_0`, and that is 31.64 GiB of the
-// 38 GiB pack.  Q8_K (for the K-quants and IQ4_XS) is the other half of the table (`quantize_q8_K` below).
-//
-// THE THREE SUBTLETIES, each of which was paid for once already and is transcribed rather than recalled:
+// THE THREE SUBTLETIES of `quantize_q8_0`, each of which was paid for once already and is transcribed rather than
+// recalled:
 //
 //   1. `d32 = amax / 127.0f` is computed in FP32, and the QUANTIZED INTEGERS divide by **d32**, not by the
 //      fp16-rounded value that gets stored.  Conflating the two shifts every quant near a rounding boundary -
@@ -75,26 +71,11 @@ __global__ void quantize_q8_0_kernel(const float* __restrict__ x, uint8_t* __res
     }
 }
 
-/// **THE HIT PATH'S QUANTIZER, AND IT EXISTS TO REPRODUCE `act_quant_q8_1` EXACTLY.**
-///
-/// The engine computes every routed expert twice.  MISSES go through `cpu/expert.cpp:138 act_quant_q8_1`
-/// into the VNNI kernel; HITS went through `quantize_q8_0` above.  **Those are not the same quantization**,
-/// and the difference, measured with both real implementations linked, is:
-///
-///     int8 activations differing : 0 of 2560                       <- this rule's ties are measure-zero
-///     chunks whose SCALE differs : 80 of 80, max rel 4.761e-04     <- 2^-11: fp32 vs the block's fp16
-///
-/// The scale is the difference that matters: `ActQ::scale` is `float` and the CPU kernel multiplies by it
-/// (`expert.cpp:92`), while a GPU row dot reads the `block_q8_0`'s fp16 `d`.  So this variant
-/// writes the SAME 34-byte blocks (the kernel's indexing is unchanged) **and** a parallel fp32 scale array
-/// carrying `d32` unrounded.
-///
-/// It also adopts the CPU's ROUNDING RULE - multiply by the reciprocal, round half AWAY FROM ZERO - rather
-/// than this file's `rint`.  That is deliberate and it is the opposite of the direction the comment above
-/// argues for.  `quantize_q8_0` was tuned to match **ggml's Q8_0 bytes**, which is right for the pack.  This
-/// function's job is different: it must match **this engine's own CPU reference**,
-/// because a hit and a miss for the same expert on the same layer have to produce the same number.  The CPU
-/// path is the reference - it agrees with llama.cpp's logits - so the hit path is brought to it, not the reverse.
+/// The Q2_0 blob experts' quantizer (quantize_act.hpp): the same 34-byte blocks as `quantize_q8_0` (the kernels'
+/// indexing is unchanged) and a parallel fp32 scale array carrying `d32` unrounded, which the kernels multiply by
+/// instead of the block's fp16 `d` (2^-11 apart, relatively).  Its rounding is the CPU Q2_0 kernels' (cpu/expert.hpp's
+/// act_quant: multiply by the reciprocal, round half away from zero), not this file's `rint`: `quantize_q8_0` matches
+/// ggml's Q8_0 bytes, this one the engine's own Q2_0 activations.
 // A warp a block, lane i on value i: the block's |max| is a max over the same values (0 for none above it, as the
 // serial scan from 0 through fmaxf), so every byte is the per-thread loop's.
 __global__ void quantize_q8_0_scaled_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,

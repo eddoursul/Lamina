@@ -12,13 +12,12 @@
 //      layers, which is a finite, plausible, completely wrong token.  There is no cache here at all: the
 //      conversion is one 2560-element pass against a 0.3 ms/layer budget, and a correct answer is worth more
 //      than the microseconds.
-//   2. **THE POOL DOES NOT APPLY THE ROUTER WEIGHT.**  `moe_combine` (`src/core/layer.cpp:479`) sums
+//   2. **THE POOL DOES NOT APPLY THE ROUTER WEIGHT.**  The combine (`native_moe_gather_combine`) sums
 //      `w[i] * parts[i]` on the device.  Applying it here as well would apply the weight twice, which is
 //      invisible in a single layer and compounds over 48.
-//   3. **THE KERNEL'S GEOMETRY IS FIXED BY THE ARTIFACT** (`H = 2560`, `FF = 640`, `BLOB = 1,382,400`).  A
-//      different `n_embd` or a different expert width is REFUSED rather than mis-indexed, because the blob's
-//      internal offsets are compile-time constants and reading a 640-wide expert as a 2560-wide one walks off
-//      the end into the next expert's bytes without faulting.
+//   3. **EACH LAYER'S BLOBS ARE ITS LAYOUT'S** (`ExpertLayout`, read from the pack): formats, widths and blob size,
+//      and a model whose expert tensors do not match them is REFUSED rather than mis-indexed - a blob read with
+//      another layer's sizes walks into the next expert's bytes without faulting.
 #pragma once
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -44,7 +43,7 @@ class ExpertSource {
 public:
     virtual ~ExpertSource() = default;
 
-    /// The 1,382,400-byte blob for `(layer, expert)`, or nullptr if it cannot be produced.
+    /// The blob (layout().blob_bytes(layer) bytes) for `(layer, expert)`, or nullptr if it cannot be produced.
     ///
     /// The pointer only has to stay valid until the next `blob()` call: with `h = 0` every expert is computed
     /// immediately and nothing is retained.  A CACHING source must return pointers into the cache, not into a

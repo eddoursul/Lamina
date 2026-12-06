@@ -1,19 +1,17 @@
 // src/kernels/cuda/s2_expert_grouped.cu - the grouped GPU experts.  Read the header first.
 //
-// THE ARITHMETIC IS `src/kernels/cpu/expert.cpp`'s, over the same bytes, one warp per output row.
+// THE ARITHMETIC IS THE CPU Q2_0 KERNELS' (src/kernels/cpu/expert.cpp), one warp per output row:
 //
 //     sum_j (c_j - 1) * d_w * xhat_j * d_x   ==   d_w * d_x * ( sum_j c_j*xhat_j  -  sum_j xhat_j )
 //
 // Both sums are INT8 x INT8, so both are `__dp4a` - four multiply-accumulates per instruction, exact in
 // integer and with no dequantization inside the loop.  The weight scale `d_w` is fp16 (one per 64 elements)
-// and the activation scale `d_x` is fp16 (one per 32 elements), so the float work is one multiply-add per
-// 32-element chunk rather than one per element.
-//
-// **THE SUMMATION ORDER IS NOT THE CPU's AND CANNOT BE.**  Lane `L` takes chunks `L, L+32, ...` and the
-// partials are reduced through shuffle; the CPU walks every chunk in order with its own accumulator shape.
-// The two agree to float rounding and not to the bit, which is the same contract `s_gemv_parity` carries for
-// the same reason.
+// and the activation scale `d_x` one per 32 elements (fp32 with `x_scales`, else the block's fp16), so the float
+// work is one multiply-add per 32-element chunk rather than one per element.  Lane `L` takes chunks `L, L+32, ...`
+// and the partials are reduced through shuffle, not in the CPU's order: the two agree to float rounding, not to
+// the bit.
 #include "lamina/core/geometry.hpp"
+#include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/dp4a.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/s2_expert_grouped.hpp"
@@ -35,21 +33,17 @@
 namespace lamina::kernels {
 namespace {
 
-// THE BLOB'S OWN GEOMETRY, from `include/lamina/kernels/cpu/expert.hpp`.  Restated as literals because that
-// header is the CPU path's and this file must not silently follow it if the two ever disagree: the sizes below
-// are what the CPU kernel's indexing computes, and the two were compared end to end.
-constexpr int H = 2560;
-constexpr int FF = 640;
-static_assert(H == lamina::core::kCompiledGeometry.n_embd && FF == lamina::core::kCompiledGeometry.n_ff,
-              "s2_expert_grouped is compiled for core/geometry.hpp");
-constexpr int QK = 64;          // Q2_0's group: one fp16 scale per 64 weights
-constexpr int ROW_GU = H / 4;   // 640 B of codes per gate/up row (2 bits per element)
-constexpr int ROW_D = FF / 4;   // 160 B per down row
-constexpr int SC_GU = H / QK;   // 40 fp16 scales per gate/up row
-constexpr int SC_D = FF / QK;   // 10 per down row
-constexpr size_t O_D_CODES = (size_t) 2 * FF * ROW_GU;
-constexpr size_t O_GU_SCALES = O_D_CODES + (size_t) H * ROW_D;
-constexpr size_t O_D_SCALES = O_GU_SCALES + (size_t) 2 * FF * SC_GU * 2;
+// the blob's geometry (cpu/expert.hpp)
+using cpu::FF;
+using cpu::H;
+using cpu::O_D_CODES;
+using cpu::O_D_SCALES;
+using cpu::O_GU_SCALES;
+using cpu::QK;
+using cpu::ROW_D;
+using cpu::ROW_GU;
+using cpu::SC_D;
+using cpu::SC_GU;
 
 __device__ __forceinline__ float f16_at(const uint8_t* p) {
     return __half2float(__ushort_as_half((uint16_t) (p[0] | (p[1] << 8))));
@@ -111,7 +105,7 @@ __global__ void swiglu_quantize_q8_0_scaled_kernel(float* __restrict__ gate_up, 
 // a 4x4 byte transpose of each half of the chunk, eight `__byte_perm`.  The kernels above spend seven integer
 // operations per code BYTE and a second `dp4a` chain for `hx` on every row; here a code word costs seven for 16
 // elements and `hx` is summed once per chunk.  `s`, `hx` and the float expression `dw * dx * (float) (s - hx)` are
-// unchanged, so every output is bitwise the previous kernels' - `s2_expert_grouped_parity` checks exactly that.
+// unchanged, so every output is bitwise the kernels' above.
 
 // fp16 at an even address, one 16-bit load (`f16_at` reads it as two bytes); same value.
 __device__ __forceinline__ float f16_ld(const uint8_t* p) {
