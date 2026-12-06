@@ -1483,6 +1483,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         for (int grp = 0; grp < 2; ++grp)
             for (int i = 0; i < 4; ++i) io_.list2.h[grp * list2_stride_ + i] = 0;
         std::atomic_thread_fence(std::memory_order_seq_cst);
+        platform::device_store_fence();
         uint32_t* flags[5 + 2 * kMaxGpuTiers] = {io_.flag.h, io_.flagA.h, io_.flagB.h, io_.flagB.h + 1, io_.pleflag.h};
         int n = 5;
         for (int grp = 0; grp < 2; ++grp)
@@ -1556,6 +1557,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 return release();
             }
         }
+        platform::device_load_fence();   // (the layer's rows, ids and weights, which the GPU wrote before the count)
         const Clock::time_point b = Clock::now();
         VDBG("layer %lld rang\n", (long long) l);
         cur_layer_ = want - 1;
@@ -1586,6 +1588,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             sink_.counts[2] = 0;
             sink_.start2[0] = 0;
             std::atomic_thread_fence(std::memory_order_seq_cst);
+            platform::device_store_fence();
             *(volatile uint32_t*) io_.flagA.h = want;
             raise_flag(io_.flagB.h + grp, want);
         }
@@ -1594,6 +1597,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (unsent) {
             for (int i = 0; i < 4; ++i) sink_.gpu2_list[i] = 0;
             std::atomic_thread_fence(std::memory_order_seq_cst);
+            platform::device_store_fence();
             for (int t = 0; t < n_tiers_; ++t)
                 if (sink_.tier_ring[t] != want) *(volatile uint32_t*) sink_.tier_flag[t] = want;
         }
@@ -1622,7 +1626,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
             }
             if (*(volatile uint32_t*) io_.pseq.h >= (uint32_t) (l + 1)) {
-                std::atomic_thread_fence(std::memory_order_acquire);
+                platform::device_load_fence();
                 const size_t half = (size_t) ((l + 1) & 1) * (size_t) max_t_ * (size_t) ss.k;
                 predict_(predict_user_, l + 1, io_.pids.h + half, io_.pw.h + half, T, ss.k);
             }

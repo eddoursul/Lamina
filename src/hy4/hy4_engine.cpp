@@ -3,6 +3,7 @@
 // part and the CPU's experts, the drafters' host part; the prompt path's plans and buffers; Engram's hash.
 #include "hy4_engine.hpp"
 #include "lamina/core/device_memory.hpp"
+#include "lamina/platform/cpu_arch.hpp"
 
 namespace lamina::hy4 {
 
@@ -886,6 +887,7 @@ void Engine::cpu_part(Layer& l, int T) {
     for (size_t gi = 1; gi < tier_used.size(); ++gi)
         if (door_seg > 0) {   // every tier's share is queued: its doorbell (its inputs are in)
             std::atomic_thread_fence(std::memory_order_seq_cst);
+            lamina::platform::device_store_fence();
             reinterpret_cast<volatile uint32_t*>(gpus[gi].door)[door_seg] = 1u;
         } else if (tier_used[gi]) {
             tier_launch((int) gi, l, T);

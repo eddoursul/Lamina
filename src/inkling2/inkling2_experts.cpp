@@ -453,6 +453,7 @@ int Engine::bell_wait() {
             throw Fatal{1};
         }
     }
+    lamina::platform::device_load_fence();   // (the routing, which the GPU wrote before the bell)
     return *bell;
 }
 

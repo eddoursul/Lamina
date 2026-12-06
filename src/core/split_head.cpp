@@ -153,6 +153,7 @@ bool SplitHead::wait(uint32_t n, std::string& err) {
             return false;
         }
     }
+    platform::device_load_fence();   // (its results, read after the count)
     return true;
 }
 

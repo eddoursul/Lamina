@@ -8,6 +8,7 @@
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/quantize_act.hpp"
 #include "lamina/kernels/s2_expert_grouped.hpp"
+#include "lamina/platform/cpu_arch.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/notice.hpp"
 #include "lamina/platform/slice_read.hpp"
@@ -204,6 +205,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
         L[0] = at;
         std::atomic_thread_fence(std::memory_order_seq_cst);   // every tier's list before any flag
+        platform::device_store_fence();
         for (int t = 0; t < NT; ++t)
             if (n2g[t] == 0) {
                 *(volatile uint32_t*) S2->tier_flag[t] = S2->ring;
