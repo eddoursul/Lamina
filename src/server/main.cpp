@@ -33,6 +33,7 @@
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/peer_link.hpp"
 #include "lamina/platform/notice.hpp"
+#include "lamina/platform/whole_file.hpp"
 #include "lamina/program/engine.hpp"
 
 #include <atomic>
@@ -1174,9 +1175,9 @@ void settings_view(Service& svc, const json& cfg, const json& preset_base, const
     sp.replace_extension("");
     svc.opt.shared_path = u8_str(sp) + ".shared-settings.json";
     try {
-        std::ifstream f(u8_path(svc.opt.shared_path), std::ios::binary);
+        std::string text;
         json saved;
-        if (f && py_loads(std::string(std::istreambuf_iterator<char>(f), {}), saved)) {
+        if (lamina::platform::read_whole_file(u8_path(svc.opt.shared_path), text) && py_loads(text, saved)) {
             const json shared = svc.set_shared(saved, false);
             if (!shared.empty()) log_line("other apps use the Chat settings: " + items(shared));
         }
@@ -1303,11 +1304,10 @@ int serve(Service& svc, const json& cfg, const ServerOptions& so, const CommandL
     }
     stop_all();
     if (!so.ready_path.empty()) {   // only this instance's own record
-        std::ifstream f(u8_path(so.ready_path), std::ios::binary);
+        std::string text;
         json rec;
-        if (f && py_loads(std::string(std::istreambuf_iterator<char>(f), {}), rec) &&
+        if (lamina::platform::read_whole_file(u8_path(so.ready_path), text) && py_loads(text, rec) &&
             jstr(rec, "instance_id") == svc.instance_id && jget(rec, "pid") == self_pid()) {
-            f.close();
             std::error_code ec;
             std::filesystem::remove(u8_path(so.ready_path), ec);
         }
@@ -1493,12 +1493,12 @@ int run(int argc, char** argv) {
     }
     if (const std::string file = jstr(cfg, "chat_template_file"); !file.empty()) {   // in place of the GGUF's
         const std::filesystem::path path = u8_path(config_path(cfg, file));
-        std::ifstream f(path, std::ios::binary);
-        if (!f) {
+        std::string text;
+        if (!lamina::platform::read_whole_file(path, text)) {
             log_err("config \"chat_template_file\": cannot read " + u8_str(path));
             return 1;
         }
-        tok->set_chat_template(std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()));
+        tok->set_chat_template(text);
         log_line("chat template: " + u8_str(path));
     }
     auto tpl = std::make_shared<ChatTemplate>(tok->chat_template, tok->form);

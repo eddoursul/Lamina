@@ -8,6 +8,7 @@
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/inkling2/geometry.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
+#include "lamina/platform/whole_file.hpp"
 #include "lamina/program/engine.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "lamina/program/options.hpp"
@@ -48,11 +49,7 @@ std::vector<std::string> args_of(const json& cfg) {
 /// an expert profile's (layers, experts per layer) from its header (tools/make_profile.py's format)
 std::optional<std::pair<uint32_t, uint32_t>> profile_shape(const std::string& path) {
     std::string bytes;
-    {
-        std::ifstream f(u8_path(path), std::ios::binary);
-        if (!f) return std::nullopt;
-        bytes.assign(std::istreambuf_iterator<char>(f), {});
-    }
+    if (!lamina::platform::read_whole_file(u8_path(path), bytes)) return std::nullopt;
     const std::streamoff size = (std::streamoff) bytes.size();
     unsigned char head[24];
     if (bytes.size() < sizeof head || std::memcmp(bytes.data(), "STRP", 4) != 0) return std::nullopt;
@@ -91,9 +88,8 @@ std::string config_path(const json& cfg, const std::string& p) {
 }
 
 json read_config(const std::string& path) {
-    std::ifstream f(u8_path(path), std::ios::binary);
-    if (!f) throw ConfigError(path + " cannot be read");
-    std::string text((std::istreambuf_iterator<char>(f)), {});
+    std::string text;
+    if (!lamina::platform::read_whole_file(u8_path(path), text)) throw ConfigError(path + " cannot be read");
     if (starts_with(text, "\xEF\xBB\xBF")) text.erase(0, 3);   // Notepad adds a BOM
     json cfg;
     std::string err;
@@ -289,9 +285,8 @@ std::filesystem::path find_dspark(const std::filesystem::path& model_dir) {
 std::filesystem::path dfly_in(const std::filesystem::path& dir) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    std::ifstream in(dir / "config.json", std::ios::binary);
-    if (!in) return {};
-    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::string text;
+    if (!lamina::platform::read_whole_file(dir / "config.json", text)) return {};
     if (text.find("\"dfly_target_kv_layers\"") == std::string::npos) return {};
     std::vector<fs::path> shards;
     for (const fs::directory_entry& e : fs::directory_iterator(dir, ec))   // (each shard's header alone is read)

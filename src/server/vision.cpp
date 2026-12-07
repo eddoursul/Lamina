@@ -9,8 +9,9 @@
 #include "sha256.hpp"
 
 #include "lamina/artifact/gguf_reader.hpp"
-#include "lamina/platform/memory.hpp"     // total_ram, parse_size and size_text: the media settings, with the encoder
-#include "lamina/program/gpu_cards.hpp"   // or without
+#include "lamina/platform/memory.hpp"   // total_ram, parse_size, size_text: the media settings, encoder or not
+#include "lamina/platform/whole_file.hpp"
+#include "lamina/program/gpu_cards.hpp"
 #include "lamina/vision/image.hpp"
 #include "lamina/vision/webp.hpp"
 #if LAMINA_VISION
@@ -70,12 +71,6 @@ vision::Rgb warmup_picture() {
     grey.w = grey.h = kSide;
     grey.px.assign((size_t) grey.w * grey.h * 3, kGrey);
     return grey;
-}
-
-std::string read_file(const fs::path& p) {
-    std::ifstream f(p, std::ios::binary);
-    if (!f) throw std::runtime_error("cannot open");
-    return std::string(std::istreambuf_iterator<char>(f), {});
 }
 
 bool is_jpeg(const std::string& d) {
@@ -785,11 +780,10 @@ std::string Vision::load(const std::string& source) {
         if (const uintmax_t size = fs::file_size(u8_path(path), ec); !ec && size > kImageBytesMax)
             throw std::invalid_argument("the image file " + path + " is over " + std::to_string(kImageBytesMax >> 20) +
                                         " MiB");
-        try {
-            return read_file(u8_path(path));
-        } catch (const std::exception& e) {
-            throw std::invalid_argument("the image could not be read from " + path + " (" + e.what() + ")");
-        }
+        std::string bytes;
+        if (!lamina::platform::read_whole_file(u8_path(path), bytes))
+            throw std::invalid_argument("the image could not be read from " + path);
+        return bytes;
     }
     throw std::invalid_argument(path.empty() ? "an image must be a data: URL, an http(s) URL or a file's path"
                                              : "the image file " + path + " is not there or cannot be read");
@@ -986,11 +980,9 @@ std::string Vision::kept_picture(const std::string& key) {
     const std::string path = media_cache_ != nullptr ? media_cache_->find(key) : std::string();
     std::error_code ec;
     if (path.empty() || fs::file_size(u8_path(path), ec) > kImageBytesMax || ec) return {};
-    try {
-        return read_file(u8_path(path));
-    } catch (const std::exception&) {
-        return {};   // (pruned meanwhile by another server of the folder)
-    }
+    std::string bytes;
+    if (!lamina::platform::read_whole_file(u8_path(path), bytes)) return {};   // (pruned meanwhile by another server)
+    return bytes;
 }
 
 void Vision::keep_download(const std::string& key, std::string_view bytes) {
