@@ -409,8 +409,8 @@ int FlashEngine::read_model() {
         if (pack_image.hadamard().any())
             std::fprintf(stderr, "lamina: Hadamard-folded experts, their inputs rotated per %d values\n",
                          pack_image.hadamard().block);
-        if (!lamina::kernels::cpu::expert_layout_parse_text(pack_image.native_experts_text(), g.n_layers, g.n_expert,
-                                                            pack_image.hadamard(), xlay, err)) {
+        if (!lamina::kernels::cpu::expert_layout_of(pack_image.experts(), g.n_layers, pack_image.hadamard(), xlay,
+                                                    err)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }

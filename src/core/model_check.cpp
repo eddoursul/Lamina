@@ -147,8 +147,7 @@ std::string flash_file_problem(const std::vector<std::string>& shards, const Fil
     if (!PackImage::build(shards, pack, err)) return err;
     // the experts' layout as the run reads it for the CPU pool and the GPUs (then each layer's kernels)
     C::ExpertLayout lay;
-    if (!C::expert_layout_parse_text(pack.native_experts_text(), g.n_layers, g.n_expert, pack.hadamard(), lay, err))
-        return err;
+    if (!C::expert_layout_of(pack.experts(), g.n_layers, pack.hadamard(), lay, err)) return err;
     const int q5k_mins = C::ggml_q5_K_mins_rounding();
     for (int64_t l = 0; l < lay.n_layers; ++l) {
         const C::NativeFmt& f = lay.fmt[(size_t) l];

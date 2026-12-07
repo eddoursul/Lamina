@@ -459,9 +459,8 @@ bool locate_experts_gguf(const std::vector<std::string>& shards, const lamina::k
                 const lamina::TensorInfo* t = model.find(name, &s);
                 if (t == nullptr || (int) t->type != (r < 2 ? fm.gu_type : fm.d_type) ||
                     lamina::tensor_payload_bytes(*t) != per[r] * (uint64_t) lay.n_expert) {
-                    err = "ArenaExpertSource: " + name +
-                          " is missing from the model or differs from the pack's "
-                          "native_experts.txt";
+                    err =
+                        "ArenaExpertSource: " + name + " is missing from the model or differs from the pack's experts";
                     return false;
                 }
                 out[(size_t) (3 * l + r)] = GgufSpan{s, model.shard(s).data_start() + t->offset};

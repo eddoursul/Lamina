@@ -15,84 +15,16 @@ namespace {
 
 constexpr uint64_t CHUNK = 8ull << 20;   // 8 MiB per staging round
 constexpr uint64_t kDefaultAlign = 256;
-/// An index row: name, kind (WeightKind), dense.bin offset and bytes, arena offset and bytes, ne0, ne1.
-constexpr int kRowFields = 8;
 
-struct IndexRow {
-    std::string name;
-    WeightKind kind = WeightKind::Native;
-    uint64_t src_off = 0, src_bytes = 0, dst_off = 0, dst_bytes = 0;
-    int64_t ne0 = 0, ne1 = 0;
-};
+/// The arena's row alignment: the index's, or the default where it gives none
+uint64_t align_of(const PackIndex& ix) { return ix.align > 0 ? ix.align : kDefaultAlign; }
 
-/// index.txt's lines as `std::fgets` would give them (up to `cap - 1` bytes, through the newline).
-class IndexLines {
-public:
-    explicit IndexLines(const std::string& text) : text_(&text) {}
-    bool next(char* line, int cap) {
-        if (at_ >= text_->size() || cap < 2) return false;
-        size_t n = 0;
-        while (n + 1 < (size_t) cap && at_ < text_->size()) {
-            const char c = (*text_)[at_++];
-            line[n++] = c;
-            if (c == '\n') break;
-        }
-        line[n] = '\0';
-        return true;
-    }
-
-private:
-    const std::string* text_ = nullptr;
-    size_t at_ = 0;
-};
-
-/// The header line "# align A pool P tensors T" into `align` and `pool`; false for another comment.
-bool header(const char* line, int& align, uint64_t& pool) {
-    unsigned long long p = 0;
-    int a = 0, tensors = 0;
-    if (std::sscanf(line, "# align %d pool %llu tensors %d", &a, &p, &tensors) != 3) return false;
-    align = a;
-    pool = p;
-    return true;
-}
-
-/// One row of the index: the fields it parsed, -1 for a kind WeightKind does not have.  The format is space-separated
-/// with no quoting; a name with a space in it would break the parse, which is why a row that does not parse whole is
-/// REFUSED rather than taken as far as it went.
-int parse_row(const char* line, IndexRow& r) {
-    char name[256] = {0};
-    int kind = -1;
-    const int n = std::sscanf(line, "%255s %d %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNd64 " %" SCNd64,
-                              name, &kind, &r.src_off, &r.src_bytes, &r.dst_off, &r.dst_bytes, &r.ne0, &r.ne1);
-    r.name = name;
-    if (n != kRowFields) return n;
-    if (kind < (int) WeightKind::Native || kind > (int) WeightKind::F16) return -1;
-    r.kind = (WeightKind) kind;
-    return n;
-}
-
-bool pool_from(IndexLines& lines, const std::string& where, uint64_t& out, std::string& err,
-               const std::set<std::string>* skip) {
-    char line[1024];
-    out = 0;
-    uint64_t pool = 0, compact = 0;
-    int align = 0;
-    while (lines.next(line, sizeof line)) {
-        if (line[0] == '#') {
-            header(line, align, pool);
-            continue;
-        }
-        IndexRow r;
-        if (skip == nullptr || parse_row(line, r) != kRowFields || skip->count(r.name)) continue;
-        const uint64_t a = align > 0 ? (uint64_t) align : kDefaultAlign;
-        compact += (r.dst_bytes + a - 1) / a * a;
-    }
-    if (pool == 0) {
-        err = "no '# align ... pool ...' header in " + where;
-        return false;
-    }
-    out = skip ? compact : pool;
-    return true;
+/// The index's pool; false, with the reason, for an index that sizes no arena or has no rows
+bool usable(const PackContents& pack, std::string& err) {
+    const PackIndex& ix = pack.index();
+    if (ix.pool > 0 && !ix.rows.empty()) return true;
+    err = pack.where() + "'s index has no pool or no rows";
+    return false;
 }
 
 /// `r`'s bytes from the pack to `dst` in the arena, CHUNK at a time through the pinned buffer `stage`.
@@ -113,43 +45,27 @@ bool upload(const PackContents& pack, const IndexRow& r, uint8_t* dst, void* sta
 
 bool WeightTable::pool_bytes(const PackContents& pack, uint64_t& out, std::string& err,
                              const std::set<std::string>* skip) {
-    IndexLines lines(pack.index_text());
-    return pool_from(lines, pack.where() + "'s index.txt", out, err, skip);
+    if (!usable(pack, err)) return false;
+    const PackIndex& ix = pack.index();
+    out = ix.pool;
+    if (skip == nullptr) return true;
+    const uint64_t a = align_of(ix);
+    out = 0;
+    for (const IndexRow& r : ix.rows)
+        if (skip->count(r.name) == 0) out += (r.dst_bytes + a - 1) / a * a;
+    return true;
 }
 
 bool WeightTable::load(const PackContents& pack, void* arena_base, uint64_t arena_bytes, std::string& err,
                        const std::set<std::string>* skip) {
-    IndexLines lines(pack.index_text());
-
-    uint64_t pool = 0;
-    int align = 0;
-    std::vector<IndexRow> rows;
-    char line[1024];
-    while (lines.next(line, sizeof line)) {
-        if (line[0] == '#') {
-            header(line, align, pool);
-            continue;
-        }
-        IndexRow r;
-        if (const int n = parse_row(line, r); n != kRowFields) {
-            // A malformed index line is a WRONG BYTE OFFSET waiting to happen, and a wrong offset decodes to
-            // a plausible weight.  Refuse loudly instead of loading the rows that happened to parse.
-            err = "index.txt: could not parse a row (" + (n < 0 ? std::string("an unknown kind") : std::to_string(n)) +
-                  " of " + std::to_string(kRowFields) + " fields)";
-            return false;
-        }
-        rows.push_back(r);
-    }
-
-    if (pool == 0 || rows.empty()) {
-        err = "index.txt has no header or no rows";
-        return false;
-    }
+    if (!usable(pack, err)) return false;
+    std::vector<IndexRow> rows = pack.index().rows;
+    uint64_t pool = pack.index().pool;
     // A skip set compacts the arena.  Kept rows are re-placed in index order at the index's
     // alignment; skipped rows keep their metadata and get no bytes.
     std::vector<bool> skipped(rows.size(), false);
     if (skip != nullptr) {
-        const uint64_t a = align > 0 ? (uint64_t) align : kDefaultAlign;
+        const uint64_t a = align_of(pack.index());
         uint64_t at = 0;
         for (size_t i = 0; i < rows.size(); ++i) {
             if (skip->count(rows[i].name)) {

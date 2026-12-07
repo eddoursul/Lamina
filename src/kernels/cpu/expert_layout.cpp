@@ -13,7 +13,6 @@
 #elif LAMINA_X86
 #include <cpuid.h>
 #endif
-#include <sstream>
 
 namespace lamina::kernels::cpu {
 
@@ -333,58 +332,25 @@ void q2_rows_any(const uint8_t*, size_t, int, const ActQ* const*, int, float* co
 void act_quant_any(const float*, int, ActQ&) { std::abort(); }
 #endif
 
-namespace {
-/// A native_experts.txt read from `in` into `L`, its layers folded as `h` says.
-bool native_layout_parse(std::istream& in, int64_t n_layers, int64_t n_expert, const HadamardSpec& h, ExpertLayout& L,
-                         std::string& err) {
+bool expert_layout_of(const ExpertTable& table, int64_t n_layers, const HadamardSpec& h, ExpertLayout& L,
+                      std::string& err) {
+    if ((int64_t) table.layers.size() != n_layers) {
+        err = "the pack's experts span " + std::to_string(table.layers.size()) + " layers, the model " +
+              std::to_string(n_layers);
+        return false;
+    }
     L = ExpertLayout{};
     L.n_layers = n_layers;
-    L.n_expert = n_expert;
+    L.n_expert = table.n_expert;
     L.hadamard = &h;
     L.fmt.resize((size_t) n_layers);
-    L.offset.assign((size_t) n_layers, ~0ull);
+    L.offset.assign((size_t) n_layers, 0);
     L.bytes.assign((size_t) n_layers, 0);
-    int64_t n_embd = H, n_ff = FF;
-    std::string line;
-    while (std::getline(in, line)) {
-        if (line.empty() || line[0] == '#') {
-            if (!line.empty() && line[0] == '#') {
-                // "# lamina native experts vN: ...".  A version this engine does not know may mean columns it
-                // would misread, so it is refused rather than parsed as far as the known columns go.
-                static const char tag[] = "# lamina native experts v";
-                if (line.compare(0, sizeof tag - 1, tag) == 0) {
-                    L.version = std::atoi(line.c_str() + sizeof tag - 1);
-                    if (L.version > kExpertLayoutVersion) {
-                        err = "native_experts.txt is v" + std::to_string(L.version) + "; this engine reads up to v" +
-                              std::to_string(kExpertLayoutVersion);
-                        return false;
-                    }
-                }
-                // v3 packs record their expert count in the header; a pruned model (GSQ-RCO Coder) ships
-                // fewer experts than the geometry the caller passes, so the header wins.  So do the experts'
-                // widths, where it gives them (Flash-Next's where not).
-                const size_t at = line.find("(n_expert ");
-                if (at != std::string::npos) L.n_expert = std::atoll(line.c_str() + at + 10);
-                if (const size_t w = line.find(", n_embd "); w != std::string::npos)
-                    n_embd = std::atoll(line.c_str() + w + 9);
-                if (const size_t w = line.find(", n_ff "); w != std::string::npos)
-                    n_ff = std::atoll(line.c_str() + w + 7);
-            }
-            continue;
-        }
-        std::istringstream ss(line);
-        long long l = -1, gt = -1, dt = -1;
-        unsigned long long off = 0, blob = 0;
-        if (!(ss >> l >> gt >> dt >> off >> blob) || l < 0 || l >= n_layers) {
-            err = "native_experts.txt: a malformed line: " + line;
-            return false;
-        }
+    uint64_t at = 0;
+    for (int64_t l = 0; l < n_layers; ++l) {
+        const ExpertTable::Layer& e = table.layers[(size_t) l];
         NativeFmt f;
-        if (n_embd <= 0 || n_ff <= 0) {
-            err = "native_experts.txt: a header without the experts' widths";
-            return false;
-        }
-        if (!native_fmt((int) gt, (int) dt, n_embd, n_ff, f, err)) return false;
+        if (!native_fmt(e.gu_type, e.d_type, table.n_embd, table.n_ff, f, err)) return false;
         if (h.any()) {
             f.had_block = h.block;
             f.had_gu = h.gu(l);
@@ -392,33 +358,19 @@ bool native_layout_parse(std::istream& in, int64_t n_layers, int64_t n_expert, c
             f.gu_signs = f.had_gu ? h.signs_of((int) f.n_embd) : nullptr;
             f.d_signs = f.had_d ? h.signs_of((int) f.n_ff) : nullptr;
         }
-        if (f.bytes != blob) {
-            err = "native_experts.txt: layer " + std::to_string(l) + " blob is " + std::to_string(blob) +
-                  " B but its formats make " + std::to_string(f.bytes);
+        if (f.bytes != e.blob) {
+            err = "layer " + std::to_string(l) + "'s experts are " + std::to_string(e.blob) +
+                  " B each, but their formats make " + std::to_string(f.bytes);
             return false;
         }
         L.fmt[(size_t) l] = f;
-        L.offset[(size_t) l] = off;
-        L.bytes[(size_t) l] = blob;
-        if (blob > L.max_blob) L.max_blob = blob;
-    }
-    uint64_t at = 0;
-    for (int64_t l = 0; l < n_layers; ++l) {
-        if (L.offset[(size_t) l] != at) {
-            err = "native_experts.txt: layer " + std::to_string(l) + " is missing or not contiguous";
-            return false;
-        }
-        at += L.bytes[(size_t) l] * (uint64_t) L.n_expert;
+        L.offset[(size_t) l] = at;
+        L.bytes[(size_t) l] = e.blob;
+        if (e.blob > L.max_blob) L.max_blob = e.blob;
+        at += e.blob * (uint64_t) L.n_expert;
     }
     L.total = at;
     return true;
-}
-}   // namespace
-
-bool expert_layout_parse_text(const std::string& native_experts, int64_t n_layers, int64_t n_expert,
-                              const HadamardSpec& hadamard, ExpertLayout& out, std::string& err) {
-    std::istringstream in(native_experts);
-    return native_layout_parse(in, n_layers, n_expert, hadamard, out, err);
 }
 
 }   // namespace lamina::kernels::cpu

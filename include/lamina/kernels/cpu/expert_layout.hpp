@@ -1,7 +1,7 @@
 // include/lamina/kernels/cpu/expert_layout.hpp - where each routed expert lives in the arena.
 //
 // The pack computed from a model's GGUF (core::PackImage) keeps each expert's raw GGUF slices, so the blob size and
-// the formats change from layer to layer; its `native_experts.txt` says how (expert_layout_parse_text).  Everything
+// the formats change from layer to layer; its expert table says how (expert_layout_of).  Everything
 // that touches an expert blob - the arena, the VRAM tier, the prompt path, the CPU pool, the GPU window - takes the
 // model's table, which its run reads from the pack (core::ExpertSource::layout() hands it on).
 #pragma once
@@ -21,11 +21,10 @@ struct ExpertLayout {
     int64_t n_layers = 0, n_expert = 0;
     std::vector<NativeFmt> fmt;            ///< per layer
     std::vector<uint64_t> offset, bytes;   ///< per layer: where its n_expert blobs start, bytes per blob
-    int version = 0;                       ///< native_experts.txt's header version (0 = none given)
     uint64_t max_blob = 0;                 ///< the largest layer's blob
     uint64_t total = 0;                    ///< every layer's blobs
-    /// The Hadamard spec the layout was read with (expert_layout_parse_text's, which its caller keeps while the layout
-    /// is used): the layers' sign vectors point into it.  Null: none read.
+    /// The Hadamard spec the layout was made with (expert_layout_of's, which its caller keeps while the layout is
+    /// used): the layers' sign vectors point into it.  Null: none given.
     const HadamardSpec* hadamard = nullptr;
 
     uint64_t blob_bytes(int64_t layer) const { return bytes[(size_t) layer]; }
@@ -92,13 +91,22 @@ void q2_rows_any(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* co
                  int r0, int r1);
 void act_quant_any(const float* x, int n, ActQ& a);
 
-/// Reads the native_experts.txt text of the pack computed from the model's GGUF (core::PackImage) into `out`: the
-/// model's layout (its run's, and core::model_file_problem's check of a file), its layers folded as `hadamard` says
-/// (the pack's: kept while `out` is used).  The header's expert count and widths win over `n_expert` and Flash-Next's
-/// widths.  Versions up to kExpertLayoutVersion are read; a newer one is refused.
-bool expert_layout_parse_text(const std::string& native_experts, int64_t n_layers, int64_t n_expert,
-                              const HadamardSpec& hadamard, ExpertLayout& out, std::string& err);
-/// The newest native_experts.txt this engine reads: v3, each layer's expert formats, offset and blob size.
-inline constexpr int kExpertLayoutVersion = 3;
+/// The model's routed experts as its GGUF holds them (core::PackImage reads them off the tensor directory): their count
+/// and widths, each layer's gate/up and down GGML types and an expert's blob (its three matrices' bytes).
+struct ExpertTable {
+    struct Layer {
+        int gu_type = 0, d_type = 0;
+        uint64_t blob = 0;
+    };
+    int64_t n_expert = 0, n_embd = 0, n_ff = 0;
+    std::vector<Layer> layers;
+};
+
+/// The layout of `table`'s experts in the arena, each layer's blobs after the layer before's, for a model of
+/// `n_layers` (its run's, and core::model_file_problem's check of a file), its layers folded as `hadamard` says (the
+/// pack's: kept while `out` is used); false, with the reason, for formats without kernels, a blob its formats do not
+/// make, another layer count.
+bool expert_layout_of(const ExpertTable& table, int64_t n_layers, const HadamardSpec& hadamard, ExpertLayout& out,
+                      std::string& err);
 
 }   // namespace lamina::kernels::cpu

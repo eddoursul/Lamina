@@ -29,13 +29,13 @@ constexpr uint64_t kAlign = 256;
 constexpr uint64_t kF32Bytes = 64 * 4, kBf16Bytes = 128 * 2;   // a.weight: 64 floats; b.weight: 128 BF16 values
 constexpr uint8_t kPast = 0xA5;                                // the guard bytes after the arena
 
-/// index.txt and dense.bin in memory; a read past dense.bin, or any with `fail`, is refused
+/// The index and dense.bin in memory; a read past dense.bin, or any with `fail`, is refused
 class Pack : public PackContents {
 public:
-    std::string index;
+    PackIndex ix;
     std::vector<uint8_t> dense;
     bool fail = false;
-    const std::string& index_text() const override { return index; }
+    const PackIndex& index() const override { return ix; }
     bool read(uint64_t offset, size_t n, void* dst, std::string& err) const override {
         if (fail || offset + n > dense.size()) {
             err = "the pack's read failed";
@@ -48,13 +48,23 @@ public:
 };
 
 /// A pack of a.weight (F32, 64 x 1) at arena offset 0 and b.weight (BF16, 128 x 1) at 256, dense.bin's bytes a
-/// pattern; `rows` replaces its rows, `head` its header
-Pack make(const std::string& rows = "", const std::string& head = "# align 256 pool 512 tensors 2\n") {
+/// pattern; `row` replaces its rows, `pool` its arena
+Pack make(const IndexRow* row = nullptr, uint64_t pool = 2 * kAlign) {
     Pack p;
     p.dense.resize((size_t) (kF32Bytes + kBf16Bytes));
     for (size_t i = 0; i < p.dense.size(); ++i) p.dense[i] = (uint8_t) (i * 7 + 3);
-    p.index = head + (rows.empty() ? "a.weight 2 0 256 0 256 64 1\nb.weight 1 256 256 256 256 128 1\n" : rows);
+    p.ix.align = kAlign;
+    p.ix.pool = pool;
+    if (row != nullptr) p.ix.rows = {*row};
+    else
+        p.ix.rows = {{"a.weight", WeightKind::F32, 0, kF32Bytes, 0, kF32Bytes, 64, 1},
+                     {"b.weight", WeightKind::Bf16, kF32Bytes, kBf16Bytes, kAlign, kBf16Bytes, 128, 1}};
     return p;
+}
+
+/// a.weight's row: `kind`, its bytes in dense.bin and in the arena, its arena offset
+IndexRow a_row(WeightKind kind, uint64_t src_bytes, uint64_t dst_off) {
+    return {"a.weight", kind, 0, src_bytes, dst_off, kF32Bytes, 64, 1};
 }
 
 /// The arena's bytes after a load: `n` of them, then the guard's
@@ -86,7 +96,7 @@ int main() {
         const Pack p = make();
         uint64_t pool = 0;
         std::string err;
-        check(WeightTable::pool_bytes(p, pool, err) && pool == 2 * kAlign, "the pool's bytes from the header");
+        check(WeightTable::pool_bytes(p, pool, err) && pool == 2 * kAlign, "the pool's bytes from the index");
         reset();
         WeightTable t;
         check(t.load(p, d, pool, err), "loaded" + (err.empty() ? "" : ": " + err));
@@ -129,13 +139,13 @@ int main() {
     };
     Pack failing = make();
     failing.fail = true;
+    const IndexRow native = a_row(WeightKind::Native, 0, 0), short_src = a_row(WeightKind::F32, kF32Bytes / 2, 0),
+                   past = a_row(WeightKind::F32, kF32Bytes, 2 * kAlign);
     const Refusal refused[] = {
-        {"no header", make("", ""), 512},
-        {"a row of seven fields", make("a.weight 2 0 256 0 256 64\n"), 512},
-        {"a row of an unknown kind", make("a.weight 9 0 256 0 256 64 1\n"), 512},
-        {"a tensor only the GGUF form holds", make("a.weight 0 0 0 0 256 64 1\n"), 512},
-        {"dense.bin's bytes and the arena's disagree", make("a.weight 2 0 128 0 256 64 1\n"), 512},
-        {"a row past the pool", make("a.weight 2 0 256 512 256 64 1\n"), 512},
+        {"no pool", make(nullptr, 0), 512},
+        {"a tensor only the GGUF form holds", make(&native), 512},
+        {"dense.bin's bytes and the arena's disagree", make(&short_src), 512},
+        {"a row past the pool", make(&past), 512},
         {"an arena smaller than the pool", make(), 256},
         {"a pack read that fails", failing, 512},
     };
