@@ -67,17 +67,10 @@ constexpr int64_t UPMIX_MIN = 512;
 constexpr size_t GEMM_WS = 32u << 20;   // the products' scratch: the partial sums of a K split
 
 // Bump allocation from a region; without one it only counts (bytes_needed).
-struct Alloc {
-    uint8_t* base = nullptr;
-    uint64_t cap = 0, used = 0;
-    bool ok = true;
-    template <typename T> T* take(size_t n) {
-        const uint64_t bytes = ((uint64_t) n * sizeof(T) + 256 + 255) & ~255ull;
-        T* p = base != nullptr ? (T*) (base + used) : nullptr;
-        used += bytes;
-        if (base != nullptr && used > cap) ok = false;
-        return p;
-    }
+/// The chunk's buffers: core::Bump with 256 bytes after each piece (upstream's first layout's room past a buffer)
+constexpr uint64_t kPiecePad = 256;
+struct Alloc : core::Bump {
+    Alloc() { pad = kPiecePad; }
 };
 
 // The device buffers of one binding.

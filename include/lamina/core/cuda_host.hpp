@@ -61,13 +61,18 @@ inline bool mapped(size_t bytes, void** h, void** d, unsigned flags = cudaHostAl
     return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
 }
 
-/// 256-byte-aligned pieces carved off one buffer; without one (base null) it only adds up their size
+/// 256-byte-aligned pieces carved off one buffer; without one (base null) it only adds up their size.  `cap`: the
+/// buffer's bytes (0: not checked), a piece past it clearing `ok`; `pad`: bytes left after each piece.
 struct Bump {
     uint8_t* base = nullptr;
     uint64_t used = 0;
+    uint64_t cap = 0;
+    uint64_t pad = 0;
+    bool ok = true;
     template <typename T> T* take(uint64_t n) {
         T* p = base ? (T*) (base + used) : nullptr;
-        used += (n * sizeof(T) + 255) & ~255ull;
+        used += (n * sizeof(T) + pad + 255) & ~255ull;
+        if (base != nullptr && cap != 0 && used > cap) ok = false;
         return p;
     }
 };

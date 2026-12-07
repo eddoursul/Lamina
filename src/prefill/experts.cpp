@@ -53,17 +53,7 @@ constexpr int NPTR = 7;                                     // per-expert device
                                                             // xs, gate/up, gu, h, down, d
 
 // Bump allocation from a region; without one it only counts (bytes_needed).
-struct Alloc {
-    uint8_t* base = nullptr;
-    uint64_t cap = 0, used = 0;
-    template <typename T> T* take(size_t n, bool& ok) {
-        const uint64_t bytes = ((uint64_t) n * sizeof(T) + 255) & ~255ull;
-        T* p = base != nullptr ? (T*) (base + used) : nullptr;
-        used += bytes;
-        if (base != nullptr && used > cap) ok = false;
-        return p;
-    }
-};
+using Alloc = core::Bump;   // (its cap set where it carves)
 
 size_t blob_cap(const lamina::kernels::cpu::ExpertLayout& lay) { return ((size_t) lay.max_blob + 255) & ~(size_t) 255; }
 // a blob's bytes in the copy-ahead area: the cache slots' stride, the room after it for the bytes the down product
@@ -166,28 +156,28 @@ struct ExpertRunner::Impl {
 
     // the same sequence counted (bytes_needed) or carved
     static void carve(Alloc& a, const lamina::kernels::cpu::ExpertLayout& lay, int64_t T, int64_t n_expert, bool remote,
-                      bool streams, Impl* m, void** ws, bool& ok) {
+                      bool streams, Impl* m, void** ws) {
         const auto [N, FF, FF2] = widths(lay);
         const size_t t = (size_t) T;
-        uint16_t* input = remote ? a.take<uint16_t>(t * N, ok) : nullptr;
-        float* sum = remote ? a.take<float>(t * N, ok) : nullptr;
-        int32_t* rows_src = a.take<int32_t>(t * K, ok);
-        float* w = a.take<float>(t * K, ok);
-        int32_t* adds = a.take<int32_t>(adds_cap(T, n_expert), ok);
-        uint16_t* xs = a.take<uint16_t>((size_t) ROWS * N, ok);
-        float* gu = a.take<float>((size_t) ROWS * FF2, ok);
-        uint16_t* hh = a.take<uint16_t>((size_t) ROWS * FF, ok);
-        float* d = a.take<float>((size_t) ROWS * N, ok);
-        uint16_t* dq_gu = a.take<uint16_t>((size_t) G * FF2 * N, ok);
-        uint16_t* dq_d = a.take<uint16_t>((size_t) G * N * FF, ok);
+        uint16_t* input = remote ? a.take<uint16_t>(t * N) : nullptr;
+        float* sum = remote ? a.take<float>(t * N) : nullptr;
+        int32_t* rows_src = a.take<int32_t>(t * K);
+        float* w = a.take<float>(t * K);
+        int32_t* adds = a.take<int32_t>(adds_cap(T, n_expert));
+        uint16_t* xs = a.take<uint16_t>((size_t) ROWS * N);
+        float* gu = a.take<float>((size_t) ROWS * FF2);
+        uint16_t* hh = a.take<uint16_t>((size_t) ROWS * FF);
+        float* d = a.take<float>((size_t) ROWS * N);
+        uint16_t* dq_gu = a.take<uint16_t>((size_t) G * FF2 * N);
+        uint16_t* dq_d = a.take<uint16_t>((size_t) G * N * FF);
         uint8_t* stage[SLOTS] = {};   // G blobs and the room after the last for down's over-read (run_layer)
         if (streams)
-            for (auto& p : stage) p = a.take<uint8_t>((size_t) G * blob_cap(lay) + core::ExpertCache::kSlotGuard, ok);
-        void** ptrs = a.take<void*>((size_t) NPTR * (size_t) n_expert, ok);
-        *ws = a.take<uint8_t>(GEMM_WS, ok);
+            for (auto& p : stage) p = a.take<uint8_t>((size_t) G * blob_cap(lay) + core::ExpertCache::kSlotGuard);
+        void** ptrs = a.take<void*>((size_t) NPTR * (size_t) n_expert);
+        *ws = a.take<uint8_t>(GEMM_WS);
         const bool q = mmq_any(lay);
-        uint8_t* xq = q ? a.take<uint8_t>(mmq::q8_bytes(ROWS, N), ok) : nullptr;
-        int32_t* ident = q ? a.take<int32_t>((size_t) IDENT_ROWS, ok) : nullptr;
+        uint8_t* xq = q ? a.take<uint8_t>(mmq::q8_bytes(ROWS, N)) : nullptr;
+        int32_t* ident = q ? a.take<int32_t>((size_t) IDENT_ROWS) : nullptr;
         if (m == nullptr) return;
         m->xq = xq;
         m->ident = ident;
@@ -247,9 +237,8 @@ ExpertRunner::~ExpertRunner() {
 uint64_t ExpertRunner::bytes_needed(const lamina::kernels::cpu::ExpertLayout& lay, int64_t chunk, int64_t n_expert,
                                     bool remote, bool streams) {
     Alloc a;
-    bool ok = true;
     void* ws = nullptr;
-    Impl::carve(a, lay, chunk, n_expert, remote, streams, nullptr, &ws, ok);
+    Impl::carve(a, lay, chunk, n_expert, remote, streams, nullptr, &ws);
     return a.used;
 }
 
@@ -349,10 +338,9 @@ bool ExpertRunner::bind(void* region, uint64_t bytes, int64_t chunk, std::string
     Alloc a;
     a.base = (uint8_t*) region;
     a.cap = bytes;
-    bool ok = true;
     void* ws = nullptr;
-    Impl::carve(a, *m.lay, chunk, m.n_expert, m.remote, m.streams, &m, &ws, ok);
-    if (!ok) {
+    Impl::carve(a, *m.lay, chunk, m.n_expert, m.remote, m.streams, &m, &ws);
+    if (!a.ok) {
         err = "prompt experts: their buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
         return false;
     }
