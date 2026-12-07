@@ -507,16 +507,17 @@ struct PairRule {
 };
 
 // the rule of the first that names the pair (a, b), auto where none does; a rule whose card names no GPU, or whose
-// mode is a card outside the pair, is said and passed over
-PairRule rule_for(const std::vector<PeerRule>& rules, int a, int b, const std::vector<GpuInfo>& gpus) {
+// mode is a card outside the pair, is passed over (and said when `say`: the pair's setup, not the checks before it)
+PairRule rule_for(const std::vector<PeerRule>& rules, int a, int b, const std::vector<GpuInfo>& gpus, bool say) {
     for (const PeerRule& r : rules) {
         const int x = rule_card(r.a, gpus), y = rule_card(r.b, gpus);
         auto is = [](int card, int d) { return card == -2 || card == d; };
         if (!((is(x, a) && is(y, b)) || (is(x, b) && is(y, a)))) continue;
         if (r.mode != PeerMode::card) return {r.mode, -1};
         if (const int m = rule_card(r.card, gpus); m == a || m == b) return {PeerMode::card, m};
-        std::fprintf(stderr, "lamina: --p2p %s+%s=%s: %s is not one of the pair (GPU %d, GPU %d): left out\n",
-                     r.a.c_str(), r.b.c_str(), r.card.c_str(), r.card.c_str(), a, b);
+        if (say)
+            std::fprintf(stderr, "lamina: --p2p %s+%s=%s: %s is not one of the pair (GPU %d, GPU %d): left out\n",
+                         r.a.c_str(), r.b.c_str(), r.card.c_str(), r.card.c_str(), a, b);
     }
     return {};
 }
@@ -533,7 +534,7 @@ void PeerLinks::check(const std::vector<int>& devices, bool again) {
         for (size_t j = i + 1; j < devices.size(); ++j) {
             const int a = devices[i], b = devices[j];
             if (a == b || a < 0 || b < 0) continue;
-            if (rule_for(s.rules, a, b, gpus).mode == PeerMode::off) continue;
+            if (rule_for(s.rules, a, b, gpus, false).mode == PeerMode::off) continue;
             int ab = 0, ba = 0;
             if (cudaDeviceCanAccessPeer(&ab, a, b) != cudaSuccess) ab = 0;
             if (cudaDeviceCanAccessPeer(&ba, b, a) != cudaSuccess) ba = 0;
@@ -592,7 +593,7 @@ void PeerLinks::setup(const std::vector<std::pair<int, int>>& crossings, const s
         State::Pair p = w.first;
         const bool made[2] = {w.second[0], w.second[1]};
         const std::string nf = gpu_name(p.first), ns = gpu_name(p.second);
-        const PairRule rule = rule_for(s.rules, p.first, p.second, gpus);
+        const PairRule rule = rule_for(s.rules, p.first, p.second, gpus, true);
         std::string line;
         int pick = 0;
         if (rule.mode == PeerMode::off) {
