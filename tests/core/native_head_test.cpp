@@ -1,9 +1,11 @@
 // tests/core/native_head_test.cpp - NativeHead (native_head.hpp) over a synthetic Flash-Next GGUF: output.weight's
 // blocks on the device as the file holds them, its rows and their bytes; keep_rows keeping the first rows' bytes and
-// refusing a count it cannot keep; a second load, a head of another shape, a width not of whole 256-value rows and a
-// file cut short refused.  A GPU, well under a second; no device: skipped (77).
+// refusing a count it cannot keep; a second load, a head of another shape, a width not of whole 256-value rows, a
+// file cut short and a head of no rows refused, by load() and by problem() (lamina check's).  A GPU, well under a
+// second; no device: skipped (77).
 #include "gguf_fixture.hpp"
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/native_head.hpp"
 
 #include <cuda_runtime.h>
@@ -11,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -54,9 +57,10 @@ int main() {
     const uint64_t row = n_in / 32 * lamina::kQ8_0Bytes;   // a Q8_0 row's bytes
     const auto meta = fixture::metadata("qwen4exp", fixture::kFlashNext, kVocab);
     const std::vector<fixture::Tensor> head = {{"output.weight", {n_in, kVocab}, GgmlType::Q8_0, kSeed}};
-    const fs::path path = dir / "model.gguf", cut = dir / "cut.gguf";
+    const fs::path path = dir / "model.gguf", cut = dir / "cut.gguf", none = dir / "none.gguf";
     fixture::write(path, meta, head);
     fixture::write(cut, meta, head, row);
+    fixture::write(none, meta, {{"output.weight", {n_in, 0}, GgmlType::Q8_0, kSeed}});
     std::vector<uint8_t> file((size_t) (row * kVocab));
     for (size_t i = 0; i < file.size(); ++i) file[i] = fixture::pattern(kSeed, i);
     {
@@ -85,13 +89,25 @@ int main() {
     };
     const Refusal refused[] = {{"a head of another shape", path, n_in, kVocab + 1},
                                {"a width not of whole 256-value rows", path, n_in + 32, kVocab},
-                               {"a file cut short", cut, n_in, kVocab}};
+                               {"a file cut short", cut, n_in, kVocab},
+                               {"a head of no rows", none, n_in, 0}};
     for (const Refusal& r : refused) {
         lamina::core::NativeHead h;
         std::string err;
-        check(!h.load({r.file.string()}, (int64_t) r.in, (int64_t) r.out, err) && !h.loaded() && !err.empty(),
-              std::string(r.name) + ": " + err);
+        const bool loaded = h.load({r.file.string()}, (int64_t) r.in, (int64_t) r.out, err);
+        check(!loaded && !h.loaded() && !err.empty(), std::string(r.name) + ": " + err);
     }
+    for (const fs::path& f : {cut, none}) {   // lamina check's (the file's reader may refuse it first)
+        std::string e;
+        try {
+            e = lamina::core::NativeHead::problem(lamina::GgufModel::open(f.string()), (int64_t) n_in);
+        } catch (const std::exception& x) {
+            e = std::string("the reader: ") + x.what();
+        }
+        check(!e.empty(), "problem(), " + f.filename().string() + ": " + e);
+    }
+    check(lamina::core::NativeHead::problem(lamina::GgufModel::open(path.string()), (int64_t) n_in).empty(),
+          "problem(), the whole file: none");
     fs::remove_all(dir, ec);
     std::printf(g_fail == 0 ? "all passed\n" : "%d FAILED\n", g_fail);
     return g_fail == 0 ? 0 : 1;

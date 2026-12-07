@@ -201,7 +201,8 @@ inline Written write(const std::filesystem::path& path, const std::vector<Kv>& k
         info.shape = t.shape.empty() ? std::vector<uint64_t>{1} : t.shape;   // no dimensions: a scalar, one value
         info.type = t.type;
         const uint64_t n = layout.sizes.empty() ? lamina::tensor_payload_bytes(info) : layout.sizes[i];
-        if (n == 0) throw std::runtime_error("fixture: " + t.name + " has no whole-block byte count");
+        const bool none = std::find(info.shape.begin(), info.shape.end(), 0) != info.shape.end();   // no values
+        if (n == 0 && !none) throw std::runtime_error("fixture: " + t.name + " has no whole-block byte count");
         const uint64_t off = layout.offsets.empty() ? at : layout.offsets[i];
         puts(t.name);
         put32((uint32_t) t.shape.size());

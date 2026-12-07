@@ -7,6 +7,10 @@
 #include <string>
 #include <vector>
 
+namespace lamina {
+class GgufModel;
+}
+
 namespace lamina::core {
 
 /// The output projection (`output.weight`): its GGUF blocks unchanged, uploaded once at the start, in any type the
@@ -19,6 +23,10 @@ public:
     NativeHead& operator=(const NativeHead&) = delete;
 
     bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err);
+    /// Why load() does not take the model's output.weight for rows of `n_in` values: absent, of a type the native
+    /// MMVQ does not take, not [n_in, rows] with 1 to INT_MAX rows of whole 256-value super-blocks, or its bytes past
+    /// its file's end; empty when it does (lamina check asks it too).
+    static std::string problem(const lamina::GgufModel& model, int64_t n_in);
     uint64_t weight_bytes() const { return bytes_; }
     bool loaded() const { return weights_.get() != nullptr; }
     /// The GGUF blocks, for the verify window's multi-column head.
@@ -47,6 +55,9 @@ public:
     NativeEmbed(const NativeEmbed&) = delete;
     NativeEmbed& operator=(const NativeEmbed&) = delete;
     bool load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, std::string& err);
+    /// Why load() does not take the model's token_embd.weight at n_embd x n_vocab: absent, of another shape, or rows
+    /// the embedding kernel does not read (iq_embed_supported); empty when it does (lamina check asks it too).
+    static std::string problem(const lamina::GgufModel& model, int64_t n_embd, int64_t n_vocab);
     /// Rows for device token ids.
     void gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const;
     uint64_t bytes() const { return bytes_; }

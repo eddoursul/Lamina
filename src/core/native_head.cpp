@@ -11,6 +11,26 @@
 #include <utility>
 
 namespace lamina::core {
+namespace {
+
+constexpr int64_t kHeadRowValues = 256;   // a head row's values a multiple of it: every format's super-block
+
+}   // namespace
+
+std::string NativeHead::problem(const lamina::GgufModel& model, int64_t n_in) {
+    size_t at = 0;
+    const lamina::TensorInfo* t = model.find("output.weight", &at);
+    if (t == nullptr) return "output.weight is missing";
+    if (n_in <= 0 || n_in > INT_MAX || n_in % kHeadRowValues != 0 ||
+        !lamina::kernels::native_mmvq_supported((int) t->type) || t->shape.size() != 2 ||
+        t->shape[0] != (uint64_t) n_in || t->shape[1] == 0 || t->shape[1] > INT_MAX)
+        return "native head: expected a natively supported output.weight with the canonical head dimensions";
+    const lamina::GgufFile& f = model.shard(at);
+    const uint64_t bytes = lamina::kernels::native_mmvq_weight_bytes((int) t->type, (int) n_in, (int) t->shape[1]);
+    const uint64_t payload = f.file_size() - f.data_start();
+    if (t->offset > payload || bytes > payload - t->offset) return "native head: truncated output.weight payload";
+    return {};
+}
 
 bool NativeHead::keep_rows(int64_t rows, std::string& err) {
     if (!loaded() || rows <= 0 || rows >= n_out_) {
@@ -34,28 +54,20 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         err = "native head is already loaded";
         return false;
     }
-    if (n_in <= 0 || n_out <= 0 || n_in > INT_MAX || n_out > INT_MAX || n_in % 256) {
-        err = "native head requires positive int32 dimensions and whole 256-value rows";
-        return false;
-    }
     try {
         const lamina::GgufModel model(shards);
         err = lamina::check_architecture(model.shard(0));
         if (!err.empty()) return false;
+        if (err = problem(model, n_in); !err.empty()) return false;
         size_t at = 0;
         const lamina::TensorInfo* tensor = model.find("output.weight", &at);
         const lamina::GgufFile& gguf = model.shard(at);
-        if (!tensor || !lamina::kernels::native_mmvq_supported((int) tensor->type) || tensor->shape.size() != 2 ||
-            tensor->shape[0] != (uint64_t) n_in || tensor->shape[1] != (uint64_t) n_out) {
-            err = "native head: expected a natively supported output.weight with the canonical head dimensions";
+        if (tensor->shape[1] != (uint64_t) n_out) {
+            err = "native head: output.weight has " + std::to_string(tensor->shape[1]) + " rows, the caller's " +
+                  std::to_string(n_out);
             return false;
         }
         const uint64_t bytes = lamina::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
-        const uint64_t payload = gguf.file_size() - gguf.data_start();
-        if (tensor->offset > payload || bytes > payload - tensor->offset) {
-            err = "native head: truncated output.weight payload";
-            return false;
-        }
         DeviceBuffer weights;
         if (!weights.alloc(bytes) ||
             cudaMemcpy(weights, gguf.tensor_data(*tensor), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -75,18 +87,22 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
 
 // ======================================= THE NATIVE EMBEDDING =======================================
 
+std::string NativeEmbed::problem(const lamina::GgufModel& model, int64_t n_embd, int64_t n_vocab) {
+    const lamina::TensorInfo* t = model.find("token_embd.weight");
+    if (!t || t->shape.size() != 2 || t->shape[0] != (uint64_t) n_embd || t->shape[1] != (uint64_t) n_vocab ||
+        !lamina::kernels::iq_embed_supported((int) t->type, n_embd))
+        return "native embedding: token_embd.weight is absent, of another shape, or of a type without a GPU "
+               "dequantizer";
+    return {};
+}
+
 bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, std::string& err) {
     try {
         const lamina::GgufModel model(shards);
+        if (err = problem(model, n_embd, n_vocab); !err.empty()) return false;
         size_t at = 0;
         const lamina::TensorInfo* t = model.find("token_embd.weight", &at);
         const lamina::GgufFile& gguf = model.shard(at);
-        if (!t || t->shape.size() != 2 || t->shape[0] != (uint64_t) n_embd || t->shape[1] != (uint64_t) n_vocab ||
-            !lamina::kernels::iq_supported((int) t->type) || n_embd % 256) {
-            err = "native embedding: token_embd.weight is absent, of another shape, or of a type without a GPU "
-                  "dequantizer";
-            return false;
-        }
         row_ = lamina::kernels::iq_row_bytes((int) t->type, n_embd);
         bytes_ = (uint64_t) row_ * (uint64_t) n_vocab;
         void* h = nullptr;

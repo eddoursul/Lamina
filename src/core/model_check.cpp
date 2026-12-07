@@ -14,6 +14,7 @@
 #include "lamina/core/lora_limits.hpp"
 #include "lamina/core/mtp.hpp"
 #include "lamina/core/native_dense.hpp"
+#include "lamina/core/native_head.hpp"
 #include "lamina/core/pack_image.hpp"
 #include "lamina/hy4/geometry.hpp"
 #include "lamina/hy4/kernel_limits.hpp"
@@ -178,12 +179,7 @@ std::string flash_file_problem(const std::vector<std::string>& shards, const Fil
     try {
         const GgufModel m(shards);
         // the token embedding (NativeEmbed::load: its rows dequantized on the GPU)
-        {
-            const TensorInfo* t = m.find("token_embd.weight");
-            if (!t || t->shape.size() != 2 || t->shape[0] != (uint64_t) g.n_embd ||
-                t->shape[1] != (uint64_t) g.n_vocab || !K::iq_supported((int) t->type) || g.n_embd % 256)
-                return "native embedding: token_embd.weight is absent, of another shape, or of a type without a GPU dequantizer";
-        }
+        if (std::string e = NativeEmbed::problem(m, g.n_embd, g.n_vocab); !e.empty()) return e;
         // the dense matrices served in their GGUF form (NativeDense::load), every shard's directory checked
         if (std::string e = dense_directory(m); !e.empty()) return e;
         bool any = false;
@@ -234,19 +230,7 @@ std::string flash_file_problem(const std::vector<std::string>& shards, const Fil
         for (const char* n : {"output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight"})
             if (m.find(n) == nullptr) return "verify: an output_hc_* weight is missing";
         // the head (NativeHead::load)
-        {
-            size_t at = 0;
-            const TensorInfo* t = m.find("output.weight", &at);
-            if (t == nullptr) return "output.weight is missing";
-            if (!K::native_mmvq_supported((int) t->type) || t->shape.size() != 2 ||
-                t->shape[0] != (uint64_t) g.n_embd || t->shape[1] > INT_MAX)
-                return "native head: expected a natively supported output.weight with the canonical head dimensions";
-            const GgufFile& f = m.shard(at);
-            const uint64_t bytes = K::native_mmvq_weight_bytes((int) t->type, (int) g.n_embd, (int) t->shape[1]);
-            const uint64_t payload = f.file_size() - f.data_start();
-            if (t->offset > payload || bytes > payload - t->offset)
-                return "native head: truncated output.weight payload";
-        }
+        if (std::string e = NativeHead::problem(m, g.n_embd); !e.empty()) return e;
         // the model's own MTP block, its drafter where no file is named (MtpDrafter::load_nextn): what it reads
         if (o.mtp && g.n_mtp_layers > 0) {
             for (const char* n : {"nextn.eh_proj.weight",
