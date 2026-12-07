@@ -871,15 +871,9 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
     native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
     native_mmvq(GgmlType::Q8_0, q8("self_attn.k_proj.weight"), xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
     native_mmvq(GgmlType::Q8_0, q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
-    for (int t = 0; t < T; ++t) {
+    for (int t = 0; t < T; ++t)
         norm_rope(kcur_ + t * NKV * HD, f32("self_attn.k_norm.weight"), (int) NKV, (int) HD, pos + t * NH, cs);
-        if (st_.kv_int8)
-            kv_append_q8_step(st_.k_q, st_.v_q, st_.k_scale, st_.v_scale, st_.page_table, step + t * 4,
-                              kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs);
-        else
-            kv_append_step(st_.k_pool, st_.v_pool, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
-                           vcur_ + t * NKV * HD, s, cs);
-    }
+    qsa_kv_append_steps(st_, g, step, kStepCount, kcur_, vcur_, T, cs);
     return true;
 }
 
@@ -911,17 +905,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         }
         norm_rope(qc, f32("self_attn.q_norm.weight"), (int) NH, (int) HD, pos + t * NH, cs);
     }
-    QsaAttnPools pools;
-    pools.page_table = st_.page_table;
-    if (st_.kv_int8) {
-        pools.k_q = st_.k_q;
-        pools.v_q = st_.v_q;
-        pools.k_scale = st_.k_scale;
-        pools.v_scale = st_.v_scale;
-    } else {
-        pools.k_pool = st_.k_pool;
-        pools.v_pool = st_.v_pool;
-    }
+    const QsaAttnPools pools = qsa_attn_pools(st_);
     if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
     qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn32_, T, cs, qfull_);
     native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);

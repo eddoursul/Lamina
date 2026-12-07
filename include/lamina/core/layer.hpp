@@ -39,7 +39,6 @@ struct QsaState {
     uint16_t* k_pool = nullptr;   ///< [page][kv_head][page_size][head_dim] fp16 (KvFormat::F16)
     uint16_t* v_pool = nullptr;
     /// INT8 KV. Codes [page][kv_head][page_size][head_dim], one FP16 scale per 64 (K in K8V4 too).
-    bool kv_int8 = false;   ///< KvFormat::Int8: K and V
     int8_t* k_q = nullptr;
     int8_t* v_q = nullptr;
     uint16_t* k_scale = nullptr;

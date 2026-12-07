@@ -208,8 +208,8 @@ void append_kv(const core::QsaState& st, const float* Kr, const float* Vr, int64
             kv_append_q4_rows(nullptr, nullptr, st.v_q4, st.v_q4s, st.page_table, pos0, T, Kr, Vr, row, s, cs);
             break;
         default:
-            kv_append(Kr, Vr, T, pos0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
-                      st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, cs);
+            kv_append(Kr, Vr, T, pos0, st.page_table, s.page_size, st.k_pool, st.v_pool, st.k_q, st.v_q, st.k_scale,
+                      st.v_scale, cs);   // (FP16 or INT8: the other's pointers null)
     }
 }
 

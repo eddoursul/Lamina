@@ -278,7 +278,6 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     const int64_t pages = (max_cells + s.page_size - 1) / s.page_size;
     Cursor c{(uint8_t*) base};
     st.kv = kv;
-    st.kv_int8 = kv == KvFormat::Int8;
     std::vector<uint8_t*> a;
     st.kv_elastic = -1;
     if (g_kv_elastic) {
@@ -484,7 +483,6 @@ uint64_t qsa_state_prompt_init(const ModelGeometry& g, int64_t max_cells, int64_
     Cursor c{(uint8_t*) base};
     st = QsaState{};
     st.kv = kv;
-    st.kv_int8 = kv == KvFormat::Int8;
     std::vector<uint8_t*> a;
     for (const uint64_t b : kv_row_bytes(kv, (uint64_t) s.head_dim)) {
         const uint64_t bytes = (uint64_t) held * s.n_head_kv * s.page_size * b;
