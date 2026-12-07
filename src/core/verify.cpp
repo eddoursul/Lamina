@@ -437,7 +437,7 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
         dplan_ = b.take<int32_t>(2 * (uint64_t) plan_stride_);
         res_ = b.take<int32_t>((uint64_t) res_words_);
         slot_ptr_ = b.take<unsigned long long>((uint64_t) hits.slots);
-        staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * hits_.layout->max_blob);
+        if (stages_pcie()) staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * hits_.layout->max_blob);
         nat_xq_ = b.take<uint8_t>(T * (N / 32) * kQ8_1Bytes);
         const lamina::kernels::cpu::HadamardSpec& had = hits_.layout->rotation();
         const bool rotated = had.any();
@@ -1764,8 +1764,9 @@ void Verifier::set_plan_slot(int grp) {
     sink_.ptr2 = (unsigned long long*) (base + plan_ptr_off_) + cap;
     sink_.start2 = base + plan_ptr_off_ + 4 * cap;
     const int64_t per = token_groups(last_t_).staging_blobs();
-    sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * hits_.layout->max_blob);
-    sink_.staging_cap = per;
+    sink_.staging =
+        staging_ != nullptr ? (unsigned long long) (staging_ + (size_t) (grp * per) * hits_.layout->max_blob) : 0;
+    sink_.staging_cap = per;   // (the PCIe groups' bound in Direct mode too)
     if (n_tiers_ > 0) {
         sink_.gpu2_list = io_.list2.h + (size_t) grp * (size_t) list2_stride_;
         for (int t = 0; t < n_tiers_; ++t) sink_.tier_flag[t] = tier_flag(grp, t);

@@ -156,10 +156,10 @@ public:
     /// How the PCIe share of the misses reaches the GPU: DMA into staging (the copy engine works beside the CPU;
     /// best when the CPU is compute-bound, the i-quants), Direct (the grouped kernel reads the mapped arena), Kernel
     /// (a copy kernel stages it inside the graph: no API calls on the pool's thread; best when the CPU is RAM-bound,
-    /// Q2_0).  Set before the first `run`.
+    /// Q2_0).  Set before `init`, which carves the staging blobs for DMA and Kernel alone.
     void set_pcie_mode(PcieMode mode) { sink_.pcie_mode = mode; }
     /// Whether the pool may give the GPU a PCIe share of the misses (`--pcie-frac` > 0); without one the window
-    /// has no PCIe stage.  Set before the first `run`.
+    /// has no PCIe stage and no staging blobs.  Set before `init`.
     void set_pcie_share(bool on) {
         pcie_share_ = on;
         sink_.pcie = on;
@@ -336,6 +336,8 @@ private:
     void set_plan_slot(int grp);
     bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
     bool pcie_share_ = true;
+    /// The PCIe share lands in the staging blobs (DMA, Kernel); Direct reads the mapped arena
+    bool stages_pcie() const { return pcie_share_ && sink_.pcie_mode != PcieMode::Direct; }
     // the layers the pool takes the router's Q8_K rows (io_.xk), and its q8_1 rows (io_.xq1: pool_takes_q8_1)
     std::vector<uint8_t> xk_layer_, x1_layer_;      // x1_layer_: the pool takes the q8_1 rows (pool_takes_q8_1)
     float* xr_ = nullptr;                           // Hadamard-folded layers: the FFN input rotated (T rows)
@@ -410,7 +412,7 @@ private:
     int32_t* dplan_ = nullptr;                 // the main GPU's hit plans, decided on the device
     int32_t* res_ = nullptr;                   // the residency snapshot, copied as a window starts
     unsigned long long* slot_ptr_ = nullptr;   // each VRAM slot's address
-    uint8_t* staging_ = nullptr;               // VRAM slots for the PCIe share of the misses
+    uint8_t* staging_ = nullptr;               // VRAM slots for the PCIe share of the misses (stages_pcie)
     static constexpr int64_t kStagingBlobs = 16;
     uint8_t* nat_xq_ = nullptr;   // q8_1 activations for a native pack's grouped experts
     DeviceBuffer xk_dev_;         // --expert-math exact: the window's Q8_K rows for the hits (their own allocation)

@@ -2017,6 +2017,11 @@ bool FlashEngine::make_verifier(lamina::core::Verifier& ver, bool use_mtp) {
     vh.blob = thits.blob;
     vh.layout = &xlay;
     ver.set_split_head(split_head.get());
+    using lamina::core::PcieMode;   // (before init: it carves the staging blobs where the share lands in them)
+    ver.set_pcie_mode(rv.pcie_mode == "direct"   ? PcieMode::Direct
+                      : rv.pcie_mode == "kernel" ? PcieMode::Kernel
+                                                 : PcieMode::Dma);
+    ver.set_pcie_share(pcie_share() > 0);
     if (!ver.init(wt, native_embed, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.max_window(), err))
         return false;
     // the split head's input: its GPU's kernel reads the main GPU's rows over its peer access (core::PeerLinks), none
@@ -2033,6 +2038,11 @@ bool FlashEngine::make_verifier(lamina::core::Verifier& ver, bool use_mtp) {
     return !use_mtp || mtp.bind(wt, native_embed, &native_head, ver.final_R_all(), err);
 }
 
+int FlashEngine::pcie_share() const {
+    constexpr int kOne = lamina::core::kPcieShareOne;
+    return std::max(0, std::min(kOne, (int) (rv.pcie_frac * kOne + 0.5)));
+}
+
 // the verifier's options, the tiers' hooks into it (prefetch, the watch, the updates at the tail) and the drive's view
 // of it (the plan sink, the residency snapshot, the PCIe share, the routing counts), set after init by the serve loop
 // and the one-shot run alike
@@ -2042,10 +2052,6 @@ void FlashEngine::hook_verifier(lamina::core::Verifier& ver) {
     if (o.deterministic_adapt && tier.on()) tier.set_after(ver.window_done());
     ver.set_split(o.spec_split);
     ver.set_profile(o.window_profile);
-    using lamina::core::PcieMode;
-    ver.set_pcie_mode(rv.pcie_mode == "direct"   ? PcieMode::Direct
-                      : rv.pcie_mode == "kernel" ? PcieMode::Kernel
-                                                 : PcieMode::Dma);
     bool prefetching = false;
     for (int t = 0; t < n_tiers; ++t)
         prefetching =
@@ -2070,9 +2076,7 @@ void FlashEngine::hook_verifier(lamina::core::Verifier& ver) {
     }
     drive.d.plan = ver.plan_sink();
     drive.d.host_res = ver.residency();   // the snapshot the windows decide their GPU hits by
-    constexpr int kOne = lamina::core::kPcieShareOne;
-    drive.d.pcie_num = std::max(0, std::min(kOne, (int) (rv.pcie_frac * kOne + 0.5)));
-    ver.set_pcie_share(drive.d.pcie_num > 0);
+    drive.d.pcie_num = pcie_share();
     if (rv.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
 }
 

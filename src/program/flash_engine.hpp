@@ -176,6 +176,8 @@ public:
     PromptPath::Inputs prompt_inputs();
     bool make_verifier(lamina::core::Verifier& ver, bool use_mtp);
     void hook_verifier(lamina::core::Verifier& ver);
+    /// --pcie-frac in the drive's unit (core::kPcieShareOne a layer's misses)
+    int pcie_share() const;
 
 private:
     int select_gpus();   ///< the GPUs: the main one, the tiers named (their contexts made beside the loads), the stack
