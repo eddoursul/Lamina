@@ -160,13 +160,13 @@ struct ExpertDispatch {
     /// The residency table (`n_layers x n_expert`, slot or -1): the host's copy of what the device hit path reads
     /// (`Verifier::residency`).  The pool leaves a resident expert's rows to the GPU.
     const int32_t* host_res = nullptr;
-    /// The verify window: one quantized activation per token, the multi-token jobs, and the expert ->
-    /// job map (reset after every layer).
+    /// The verify window: one quantized activation per token, the multi-token jobs, and each expert's last entry
+    /// while a layer's entries are grouped by expert (-1 between layers).
     std::vector<lamina::kernels::cpu::ActQ> act_multi;
     /// A native pack's per-token activations (MAXT x kNativeActBytes).
     std::vector<uint8_t> nact_multi;
     std::vector<lamina::kernels::cpu::ExpertJobMulti> jobs_multi;
-    std::vector<int16_t> job_of;
+    std::vector<int16_t> last_of;
     /// The verify window's PCIe share; `pcie_num` / kPcieShareOne of each layer's distinct missed experts (the last
     /// ones in routing order) are read by the GPU over PCIe.
     GpuPlanSink* plan = nullptr;
