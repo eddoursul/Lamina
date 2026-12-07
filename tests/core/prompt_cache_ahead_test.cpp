@@ -8,7 +8,9 @@
 //   3. the park that evicts it writes nothing more (its cells end off the unit's grid), and it comes back from its
 //      file whole, its checkpoint loading over its cells;
 //   4. one taken back from RAM keeps its file; parked in RAM again with it, the next write ahead adds only its new
-//      cells (from its last unit's start) and checkpoint, and it comes back whole from the file's two parts.
+//      cells (from its last unit's start) and checkpoint, and it comes back whole from the file's two parts;
+//   5. a park that evicts one the tier has no room for (its file larger than the tier's budget) lets it go without
+//      completing its copy (kv_complete: an engine's parked cells still on its device, GBs of them).
 #include "lamina/core/prompt_cache.hpp"
 
 #include <cstdint>
@@ -97,6 +99,20 @@ protected:
     void kv_settle() override {}
 };
 
+/// The same, its cells wider on the disk than in RAM: a conversation of kA cells takes more than kSmallTier there
+class Wide : public Fake {
+public:
+    int completes = 0;   // kv_complete's calls
+
+protected:
+    uint64_t kv_range_bytes(int64_t lo, int64_t held) const override { return (uint64_t) (held - lo) << 16; }
+    bool kv_complete(const uint8_t*) override {
+        ++completes;
+        return true;
+    }
+};
+constexpr uint64_t kSmallTier = uint64_t(128) << 20;   // (the least a tier opens with: its stage's two halves)
+
 std::vector<int64_t> tokens(int64_t first, int64_t n) {
     std::vector<int64_t> t((size_t) n);
     for (int64_t i = 0; i < n; ++i) t[(size_t) i] = first + i;
@@ -160,6 +176,18 @@ int main() {
         f.run(e);   // B parked: C and A leave the RAM
         check(f.state().disk == 2 && f.packs == packs, "   the park that evicts them writes nothing more");
         check(f.run(a3) == kA + 1 && f.bad_loads == 0, "   and A comes back whole from its file's two parts");
+    }
+    {
+        Wide f;
+        std::string msg;
+        check(f.open_disk(dir, kSmallTier, msg), "a tier of 128 MiB opens");
+        f.run(a);
+        f.run(b);
+        f.run(c);
+        f.run(d);   // C parked: A, whose file the tier has no room for, leaves the RAM
+        const SequenceCache::State s = f.state();
+        check(s.parked == 2 && s.disk == 0 && s.evictions == 1 && f.completes == 0,
+              "5. the park that evicts A, too large for the tier, lets it go without completing its copy");
     }
     std::filesystem::remove_all(root, ec);
     std::printf(g_fail == 0 ? "all ok\n" : "%d failed\n", g_fail);

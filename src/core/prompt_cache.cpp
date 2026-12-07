@@ -303,14 +303,16 @@ void SequenceCache::evict(std::vector<Seq>& evicted, const char* why) {
 }
 
 void SequenceCache::evict_one(Seq&& s, const char* why, uint64_t others) {
-    // its copy in RAM to the disk tier (what a file written ahead lacks), the RAM back
+    // its copy in RAM to the disk tier (what a file written ahead lacks), the RAM back; the room asked first: the copy
+    // is completed (an engine's cells still on its device, GBs of them) for a tier that takes it
     if (disk_ != nullptr && s.kv) {
         const auto t0 = Clock::now();
-        kv_settle();
         const uint64_t ahead = s.file ? disk_->bytes(*s.file) : 0;
         const int64_t from = ahead_from(s);
         const uint64_t need = ahead_need(s, from);
-        if (kv_complete(s.kv.get()) && disk_room(need, nullptr, ahead + others) && (s.file || (s.file = new_file())) &&
+        const bool room = disk_room(need, nullptr, ahead + others) && (s.file || (s.file = new_file()));
+        if (room) kv_settle();
+        if (room && kv_complete(s.kv.get()) &&
             (from >= s.kv_cells || disk_put_copy(*s.file, from, s.kv_cells, s.kv.get(), s.kv_cells)) &&
             disk_put_chain(*s.file, s)) {
             s.kv.reset();
