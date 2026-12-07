@@ -991,6 +991,7 @@ int ServeLoop::decode(Request& rq) {
                      "one reads its prompt from the start\n",
                      (long long) rq.poison_at);
         poisoned = true;
+        pcache->set(0, static_cast<const int32_t*>(nullptr), 0);   // (its cells are not continued)
     }
     return 0;
 }
