@@ -1,13 +1,15 @@
 // tests/core/graph_capture_test.cpp - end_capture (graph_capture.hpp): a capture ended into a graph that runs; a failed
 // recording's capture ended and dropped, its reason kept; a capture a refused call invalidated, and a stream that was
-// not capturing, reported as the end's failure; after each failure no error left for the next launch's check, and the
-// stream capturing again.  A GPU, well under a second; no device: skipped (77).
+// not capturing, reported as the end's failure.  capture_graph: a recording that runs, one that fails, and one that
+// throws (a kernel wrapper's refusal), its capture ended all the same.  After each failure no error left for the next
+// launch's check, and the stream capturing again.  A GPU, well under a second; no device: skipped (77).
 #include "lamina/core/graph_capture.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
 #include <cstdio>
+#include <stdexcept>
 #include <string>
 
 namespace {
@@ -87,6 +89,39 @@ int main() {
         const bool r = end_capture(s, true, x, "a memset", err);
         check(!r && x == nullptr && err.rfind("a memset: end capture: ", 0) == 0 && clean(s),
               "a stream not capturing: refused as the end's (" + err + "), no error left");
+    }
+    using lamina::core::capture_graph;
+    {
+        err.clear();
+        cudaGraphExec_t x = nullptr;
+        const bool r =
+            capture_graph(s, x, "a memset", err, [&] { return cudaMemsetAsync(d, kValue, kBytes, s) == cudaSuccess; });
+        const bool ran =
+            r && x != nullptr && cudaGraphLaunch(x, s) == cudaSuccess && cudaStreamSynchronize(s) == cudaSuccess;
+        uint8_t h = 0;
+        check(ran && cudaMemcpy(&h, d, 1, cudaMemcpyDeviceToHost) == cudaSuccess && h == kValue && err.empty(),
+              "capture_graph: its recording's graph runs");
+        if (x != nullptr) cudaGraphExecDestroy(x);
+    }
+    {
+        err.clear();
+        cudaGraphExec_t x = nullptr;
+        const bool r = capture_graph(s, x, "a memset", err, [&] {
+            err = "the recording's reason";
+            return false;
+        });
+        check(!r && x == nullptr && err == "the recording's reason" && clean(s),
+              "capture_graph: a failed recording's reason kept, the capture ended");
+    }
+    {
+        err.clear();
+        cudaGraphExec_t x = nullptr;
+        const bool r = capture_graph(s, x, "a memset", err, [&]() -> bool {
+            cudaMemsetAsync(d, 1, kBytes, s);
+            throw std::invalid_argument("an argument refused");
+        });
+        check(!r && x == nullptr && err == "a memset: an argument refused" && clean(s),
+              "capture_graph: a recording that throws fails with its message (" + err + "), the capture ended");
     }
     err.clear();
     check(runs(s, d, kValue + 1, err) && err.empty(), "the stream captures again after them");

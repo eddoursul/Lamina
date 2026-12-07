@@ -101,12 +101,7 @@ bool SplitHead::init(int device, int main_device, const std::vector<std::string>
 bool SplitHead::capture(int T, bool logits, std::string& err) {
     using namespace lamina::kernels;
     if (exec_[T][logits]) return true;
-    if (cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-        err = "split head: begin capture";
-        return false;
-    }
-    bool recorded = true;
-    try {
+    const auto record = [&] {
         copy_from_mapped(mixed_, src_ != nullptr ? src_ : h_in_, (int64_t) T * n_in_, s_);
         if (T >= 2) {
             native_quantize_q8_1_il(mixed_, xq_, xil_, (int) n_in_, T, s_);
@@ -118,11 +113,9 @@ bool SplitHead::capture(int T, bool logits, std::string& err) {
         argmax_rows(out_, T, (int) rows_, scratch_, h_idx_, s_, h_val_, h_bad_);
         if (logits) copy_from_mapped(h_logits_, out_, (int64_t) T * rows_, s_);
         mapped_bump(h_done_, s_);
-    } catch (const std::exception& x) {
-        err = std::string("split head: ") + x.what();
-        recorded = false;
-    }
-    return end_capture(s_, recorded, exec_[T][logits], "split head: a window of " + std::to_string(T) + " rows", err);
+        return true;
+    };
+    return capture_graph(s_, exec_[T][logits], "split head: a window of " + std::to_string(T) + " rows", err, record);
 }
 
 bool SplitHead::submit(int T, bool logits, std::string& err) {

@@ -47,7 +47,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <exception>
 #include <iterator>
 #include <tuple>
 
@@ -701,13 +700,8 @@ bool Verifier::WindowRecorder::ple_branch() {
         if (!fork(ver.ples_, ver.plefork_)) return false;
         wait_flag_ge(ver.io_.pleflag.d, 1, ver.ples_);   // the host reads the rows while layer 0 runs
         copy_from_mapped(ver.ple_, ver.io_.ple.d, (int64_t) T * N, ver.ples_);
-        try {
-            bf16_gemv_fp32_mmvf_multi(ver.ple_, ss.ple.w.key_bf16, ver.ple_key_, N, HC * N, T, ver.ples_);
-            bf16_gemv_fp32_mmvf_multi(ver.ple_, ss.ple.w.value_bf16, ver.ple_val_, N, N, T, ver.ples_);
-        } catch (const std::exception& e) {
-            err = std::string("verify PLE: ") + e.what();
-            return false;
-        }
+        bf16_gemv_fp32_mmvf_multi(ver.ple_, ss.ple.w.key_bf16, ver.ple_key_, N, HC * N, T, ver.ples_);
+        bf16_gemv_fp32_mmvf_multi(ver.ple_, ss.ple.w.value_bf16, ver.ple_val_, N, N, T, ver.ples_);
         if (!mark(ver.ples_, ver.plejoin_)) return false;
     }
     return true;
@@ -750,14 +744,8 @@ bool Verifier::WindowRecorder::shared(int64_t l, int grp) {
         ws = ver.shs_;
         gs = ver.sgs_;
     }
-    try {
-        shared_expert_multi(n, ver.mixed_ + tb * N, nsw, (const uint16_t*) wgi->data,
-                            ver.sh_gate_ + (size_t) tb * g.n_ff, ver.sh_up_ + (size_t) tb * g.n_ff, ver.sh_g_ + tb,
-                            ver.shared_ + tb * N, N, g.n_ff, ws, gs);
-    } catch (const std::exception& e) {
-        err = std::string("verify shared expert: ") + e.what();
-        return false;
-    }
+    shared_expert_multi(n, ver.mixed_ + tb * N, nsw, (const uint16_t*) wgi->data, ver.sh_gate_ + (size_t) tb * g.n_ff,
+                        ver.sh_up_ + (size_t) tb * g.n_ff, ver.sh_g_ + tb, ver.shared_ + tb * N, N, g.n_ff, ws, gs);
     if (beside) {
         stamp(l, kAtShared, ver.shs_);
         if (cudaEventRecord(ver.shjoin_, ver.shs_) != cudaSuccess ||
@@ -792,12 +780,7 @@ bool Verifier::WindowRecorder::pre(int64_t l, int grp) {
     hc_read(grp, hw[0], pending, ver.inj2_, ver.inj_, nullptr, nullptr, nullptr);
     stamp(l, kAtMixerRead, cs);
     float* xm = ver.mixed_ + tb * N;
-    try {
-        if (!(is_qsa_layer(g, l) ? qsa(l, grp, v, xm) : gdn(l, grp, v, xm))) return false;
-    } catch (const std::exception& e) {
-        err = "verify layer " + std::to_string(l) + ": " + e.what();
-        return false;
-    }
+    if (!(is_qsa_layer(g, l) ? qsa(l, grp, v, xm) : gdn(l, grp, v, xm))) return false;
     stamp(l, kAtMixer, cs);
     // the FFN read, and the next layer's estimated FFN input for the prediction (set_predict)
     const WeightRef* wn1 = predicts(l) ? need(LayerView(wt, l + 1), "hc_ffn_norm.weight", err) : nullptr;
@@ -881,20 +864,15 @@ bool Verifier::WindowRecorder::ple_block(int grp, bool pending) {
     const int64_t D = HC * N;   // the PLE block's rows: the hyper-connection streams'
     float* key = ver.ple_key_ + (size_t) (tb * D);
     float* norm = ver.ple_norm_ + (size_t) (tb * D);
-    try {
-        if (!ple_beside) {
-            quant(emb, N, n);
-            mm(pw.key_native_type, pw.key_native_data, key, N, D, n, cs);
-            bf16_gemv_fp32_mmvf_multi(emb, pw.value_bf16, ver.ple_val_ + tb * N, N, N, n, cs);
-        }
-        const NativePleTokensBuffers pb{ver.ple_nkey_ + (size_t) (tb * D),  norm, ver.ple_gate_ + tb * HC,
-                                        ver.ple_gated_ + (size_t) (tb * D), norm, Rt(tb)};
-        native_ple_postops_tokens(key, Rt(tb), ver.ple_val_ + tb * N, ss.ple.hist, pw, pb, n, cs,
-                                  ver.hist_snap_ + (size_t) tb * HS, SH);
-    } catch (const std::exception& e) {
-        err = std::string("verify PLE: ") + e.what();
-        return false;
+    if (!ple_beside) {
+        quant(emb, N, n);
+        mm(pw.key_native_type, pw.key_native_data, key, N, D, n, cs);
+        bf16_gemv_fp32_mmvf_multi(emb, pw.value_bf16, ver.ple_val_ + tb * N, N, N, n, cs);
     }
+    const NativePleTokensBuffers pb{ver.ple_nkey_ + (size_t) (tb * D),  norm, ver.ple_gate_ + tb * HC,
+                                    ver.ple_gated_ + (size_t) (tb * D), norm, Rt(tb)};
+    native_ple_postops_tokens(key, Rt(tb), ver.ple_val_ + tb * N, ss.ple.hist, pw, pb, n, cs,
+                              ver.hist_snap_ + (size_t) tb * HS, SH);
     return true;
 }
 
@@ -1060,12 +1038,7 @@ bool Verifier::WindowRecorder::router(int64_t l, int grp, const LayerView& v, fl
     ra.n_embd = (int) N;
     ra.n_expert = (int) NE;
     ra.k = (int) K;
-    try {
-        verify_router(ra, cs);
-    } catch (const std::exception& e) {
-        err = "verify layer " + std::to_string(l) + " router: " + e.what();
-        return false;
-    }
+    verify_router(ra, cs);
     stamp(l, kAtRouter, cs);
     return true;
 }
@@ -1126,25 +1099,15 @@ bool Verifier::WindowRecorder::ring_branches(int64_t l, int grp) {
         pa.n_expert = (int) NE;
         pa.k = (int) K;
         if (ver.learn_) pa.bias = ver.pbias_ + (size_t) (l + 1) * NE;
-        try {
-            verify_router(pa, ver.side_);
-        } catch (const std::exception& e) {
-            err = "verify layer " + std::to_string(l) + " prediction: " + e.what();
-            return false;
-        }
+        verify_router(pa, ver.side_);
     }
     if (corrects(l)) {   // after the prediction and the router, from the prediction the previous layer made
         if (cudaStreamWaitEvent(ver.side_, ver.rdone_, 0) != cudaSuccess) {
             err = "verify: the prediction's bias could not wait for the router";
             return false;
         }
-        try {
-            verify_router_bias_update(ver.logits_ + tb * NE, ver.plogits_ + (size_t) (l & 1) * MT * NE, n,
-                                      ver.pbias_ + (size_t) l * NE, ver.side_, (int) NE);
-        } catch (const std::exception& e) {
-            err = "verify layer " + std::to_string(l) + " prediction bias: " + e.what();
-            return false;
-        }
+        verify_router_bias_update(ver.logits_ + tb * NE, ver.plogits_ + (size_t) (l & 1) * MT * NE, n,
+                                  ver.pbias_ + (size_t) l * NE, ver.side_, (int) NE);
     }
     if (branches(l) && cudaEventRecord(ver.join_, ver.side_) != cudaSuccess) {
         err = "verify: the prediction branch could not join";
@@ -1237,15 +1200,10 @@ bool Verifier::WindowRecorder::post(int64_t l, int grp) {
     }
     // only the CPU's rows cross PCIe here; the GPUs' come from `hit_out` (the pool leaves their rows unwritten)
     const int32_t* list2 = ver.n_tiers_ > 0 ? ver.list2_ + grp * ver.list2_stride_ : nullptr;
-    try {
-        native_moe_gather_combine(hit_out, ver.io_.ymiss.d + (size_t) tb * K * N, vram.dst, vram.counts + 1, pcie.dst,
-                                  pcie.counts != nullptr ? pcie.counts + 1 : nullptr,
-                                  list2 != nullptr ? list2 + 4 : nullptr, list2, ver.w_ + tb * K, ver.shared_ + tb * N,
-                                  ver.sh_g_ + tb, ver.bo_ + tb * N, N, K, n, cs);
-    } catch (const std::exception& e) {
-        err = "verify layer " + std::to_string(l) + " combine: " + e.what();
-        return false;
-    }
+    native_moe_gather_combine(hit_out, ver.io_.ymiss.d + (size_t) tb * K * N, vram.dst, vram.counts + 1, pcie.dst,
+                              pcie.counts != nullptr ? pcie.counts + 1 : nullptr,
+                              list2 != nullptr ? list2 + 4 : nullptr, list2, ver.w_ + tb * K, ver.shared_ + tb * N,
+                              ver.sh_g_ + tb, ver.bo_ + tb * N, N, K, n, cs);
     stamp(l, kAtCombine, cs);
     if (branches(l) && cudaStreamWaitEvent(cs, ver.join_, 0) != cudaSuccess) {
         err = "verify: the prediction branch could not join";
@@ -1260,12 +1218,7 @@ bool Verifier::WindowRecorder::post(int64_t l, int grp) {
         r.bo = ver.bo_ + tb * N;
         r.inj = ver.inj2_ + tb * HC;
         r.inj_ld = HC;
-        try {
-            cvec_apply(r, cv, cs);
-        } catch (const std::exception& e) {
-            err = "verify layer " + std::to_string(l) + " control vector: " + e.what();
-            return false;
-        }
+        cvec_apply(r, cv, cs);
     } else if (l == g.n_layers - 1) {
         for (int t = tb; t < te; ++t) gr_write(Rt(t), ver.bo_ + t * N, ver.inj2_ + t * HC, hc_shape, Rt(t), cs);
     }
@@ -1309,24 +1262,19 @@ bool Verifier::WindowRecorder::head() {
         return false;
     }
     if (ver.head_ != nullptr && ver.head_->loaded()) {
-        try {
-            if (ver.shead_ != nullptr) {   // the second GPU's part starts once the host sees the count
-                if (!ver.head_peer_)       // (with peer access it reads this GPU's rows itself)
-                    copy_from_mapped(ver.shead_->input(), ver.head_mixed_, (int64_t) T * N, cs);
-                mapped_bump(ver.shead_->handoff(), cs);
-            }
-            if (T >= 2) {
-                native_quantize_q8_1_il(ver.head_mixed_, ver.xq_, ver.xil_, (int) N, T, cs);
-                native_mmvq_il(ver.head_->type(), ver.head_->weights(), ver.xq_, ver.xil_, ver.head_logits_, (int) N,
-                               (int) ver.head_rows_, T, cs);
-            } else {
-                native_quantize_q8_1(ver.head_mixed_, ver.xq_, (int) N, T, cs);
-                native_mmvq(ver.head_->type(), ver.head_->weights(), ver.xq_, ver.head_logits_, (int) N,
-                            (int) ver.head_rows_, T, cs);
-            }
-        } catch (const std::exception& e) {
-            err = std::string("verify head: ") + e.what();
-            return false;
+        if (ver.shead_ != nullptr) {   // the second GPU's part starts once the host sees the count
+            if (!ver.head_peer_)       // (with peer access it reads this GPU's rows itself)
+                copy_from_mapped(ver.shead_->input(), ver.head_mixed_, (int64_t) T * N, cs);
+            mapped_bump(ver.shead_->handoff(), cs);
+        }
+        if (T >= 2) {
+            native_quantize_q8_1_il(ver.head_mixed_, ver.xq_, ver.xil_, (int) N, T, cs);
+            native_mmvq_il(ver.head_->type(), ver.head_->weights(), ver.xq_, ver.xil_, ver.head_logits_, (int) N,
+                           (int) ver.head_rows_, T, cs);
+        } else {
+            native_quantize_q8_1(ver.head_mixed_, ver.xq_, (int) N, T, cs);
+            native_mmvq(ver.head_->type(), ver.head_->weights(), ver.xq_, ver.head_logits_, (int) N,
+                        (int) ver.head_rows_, T, cs);
         }
     }
     argmax_rows(ver.head_logits_, T, (int) ver.head_rows_, ver.arg_scratch_, ver.io_.out.d, cs, ver.io_.val.d,
@@ -1366,16 +1314,14 @@ bool Verifier::capture(int T, std::string& err) {
             return false;
         }
     }
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-        err = "verify: begin capture failed";
+    std::string rerr;   // (need() keeps the first error: a fresh one)
+    cudaGraphExec_t x = nullptr;
+    if (!capture_graph(
+            cs_, x, "verify: the " + std::to_string(T) + "-token window", rerr,
+            [&] { return WindowRecorder(*this, T, cs_, rerr).record(); }, "verify_" + std::to_string(T))) {
+        err = rerr;
         return false;
     }
-    std::string rerr;   // (need() keeps the first error: a fresh one)
-    const bool ok = WindowRecorder(*this, T, cs_, rerr).record();
-    if (!ok) err = rerr;
-    const std::string name = "verify_" + std::to_string(T);
-    cudaGraphExec_t x = nullptr;
-    if (!end_capture(cs_, ok, x, "verify: the " + std::to_string(T) + "-token window", err, name)) return false;
     exec_[T].reset(x);
     std::fprintf(stderr, "lamina verify: captured the %d-token window\n", T);
     return true;
@@ -1397,15 +1343,11 @@ bool Verifier::capture_commit(std::string& err) {
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * g.hc_dim();
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-        err = "verify: begin commit capture failed";
-        return false;
-    }
-    bool ok = true;
-    try {
+    cudaGraphExec_t x = nullptr;
+    const auto record = [&] {
         copy_i32_from_mapped(commit_, io_.commit.d, 2 + MT, cs_);
         int64_t qsa_index = 0, gdn_index = 0;
-        for (int64_t l = 0; l < g.n_layers && ok; ++l) {
+        for (int64_t l = 0; l < g.n_layers; ++l) {
             const LayerView v(*wt_, l);
             if (!is_qsa_layer(g, l)) {
                 float* state = ss.gdn_state + (size_t) gdn_index * gdn_floats;
@@ -1419,10 +1361,7 @@ bool Verifier::capture_commit(std::string& err) {
             } else {
                 const QsaState& st = ss.qsa_states[qsa_index];
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
-                if (!wikn) {
-                    ok = false;
-                    break;
-                }
+                if (!wikn) return false;
                 copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qsa_index * TS, TS, cs_);
                 const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
                 native_qsa_indexer_append_multi(idx_raw_L_ + (size_t) (qsa_index * MT) * ID, commit_ + 2, 1, (int) MT,
@@ -1431,13 +1370,10 @@ bool Verifier::capture_commit(std::string& err) {
                 ++qsa_index;
             }
         }
-        if (ok && ss.ple.ready()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cs_);
-    } catch (const std::exception& e) {
-        err = std::string("verify commit: ") + e.what();
-        ok = false;
-    }
-    cudaGraphExec_t x = nullptr;
-    if (!end_capture(cs_, ok, x, "verify: the commit", err, "verify_commit")) return false;
+        if (ss.ple.ready()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cs_);
+        return true;
+    };
+    if (!capture_graph(cs_, x, "verify: the commit", err, record, "verify_commit")) return false;
     commit_exec_.reset(x);
     return true;
 }

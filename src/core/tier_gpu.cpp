@@ -12,7 +12,6 @@
 #include "lamina/platform/cpu_arch.hpp"
 
 #include <cstring>
-#include <exception>
 
 namespace lamina::core {
 namespace {
@@ -179,12 +178,7 @@ bool TierGpu::graph_for(const lamina::kernels::cpu::NativeFmt& f, int groups, in
     const PlanLayout P(cap_);
     const auto* pi = (const int32_t*) d_plan_;
     const auto* p64 = (const unsigned long long*) (pi + P.ptr);
-    if (cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-        err = "second GPU: cannot capture";
-        return false;
-    }
-    bool recorded = true;
-    try {
+    const auto record = [&] {
         if (prep) {
             // one kernel copies the plan and the activations in (a copy node costs ~15 us on this link: one each
             // made a share's rows ~10 us later); the grouped kernels read the group count from the plan and skip the
@@ -202,11 +196,9 @@ bool TierGpu::graph_for(const lamina::kernels::cpu::NativeFmt& f, int groups, in
         lamina::kernels::native_expert_rows_out(d_rows_, pi + part, pi + P.starts[part], pi + P.dst, n_embd_, cap_,
                                                 (float* const*) (p64 + 2 * cap_),
                                                 (uint32_t* const*) (p64 + 2 * cap_ + 1 + part), pi + 2, d_count_, s_);
-    } catch (const std::exception& ex) {
-        err = std::string("second GPU: ") + ex.what();
-        recorded = false;
-    }
-    if (!end_capture(s_, recorded, exec, "second GPU: a share's graph", err)) return false;
+        return true;
+    };
+    if (!capture_graph(s_, exec, "second GPU: a share's graph", err, record)) return false;
     graphs_.push_back({gu_type, d_type, gu_act, d_act, groups, part, prep, exec});
     return true;
 }
