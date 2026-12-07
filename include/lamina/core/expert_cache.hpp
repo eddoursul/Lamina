@@ -99,7 +99,8 @@ public:
     /// A cache that silently allocates less than it was asked for would report a hit rate for slots it does
     /// not have, which is the shape of error this project keeps paying for.
     /// `vmm`, for the elastic K/V (--kv-grow): the arena in a VMM range (vmm.hpp) instead of one cudaMalloc, so the K/V
-    /// can take single chunks of it and give them back; one cudaMalloc where VMM is not available.
+    /// can take single chunks of it and give them back; one cudaMalloc where VMM is not available.  The arena is
+    /// zeroed, and resident, when it returns (the device waited for).
     bool open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes, std::string& err,
               bool vmm = false);
     /// Slots of the given sizes, back to back (a native pack's blobs differ per layer, and a

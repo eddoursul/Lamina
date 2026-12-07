@@ -74,7 +74,7 @@ public:
         int device = -1;
         lamina::core::ExpertCache* cache = nullptr;
         lamina::core::Stream stream;
-        lamina::core::ExpertCache::SlotFill first;   // read back once landed
+        lamina::core::ExpertCache::SlotFill first, last;   // read back once landed
         uint64_t bytes = 0;
         std::string who;   // its GPU, for the log
     };
@@ -202,7 +202,7 @@ public:
     bool queue_fill(lamina::core::ExpertCache& cache, int device,
                     const std::vector<lamina::core::ExpertCache::SlotFill>& list, bool pinned, const std::string& who,
                     std::string& e);
-    /// Every fill queued waited for and its first slot read back and compared; false with the reason
+    /// Every fill queued waited for and its first and last slots read back and compared; false with the reason
     bool land_fills(std::string& e);
     /// `cache`'s fill in flight waited for and dropped (the cache about to go)
     void forget_fill(const lamina::core::ExpertCache& cache);

@@ -263,9 +263,11 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         return false;
     }
     // Zeroed so a slot read before it is filled is a DETERMINISTIC wrong answer rather than whatever the
-    // allocator handed back.  A stale block of a previous process's memory would still sum to finite floats.
-    if (cudaMemset(base_, 0, (size_t) want) != cudaSuccess) {
-        err = "ExpertCache: cudaMemset of the slot arena failed";
+    // allocator handed back.  A stale block of a previous process's memory would still sum to finite floats.  And
+    // waited for: the legacy stream's memset is not ordered with the fills that follow on streams of their own (a
+    // GPU tier of a fixed size had its first slot zeroed after the start's copy into it had landed).
+    if (cudaMemset(base_, 0, (size_t) want) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        err = "ExpertCache: zeroing the slot arena failed";
         close();
         return false;
     }

@@ -1146,8 +1146,8 @@ int FlashEngine::size_cache() {
         // With `--expert-cache auto` the reserve must still be free once the slots are WRITTEN: under WDDM an
         // allocation is not resident until it is touched, and the free figure read before it can be ~1 GB too
         // high.  A cache sized from it filled the card to 0 MiB, the driver then paged, and a request that needed a
-        // page back while the verify graph spun on a host flag never finished.  So the slots are zeroed and the
-        // free figure read again; while it is short of the reserve the cache is reopened smaller.
+        // page back while the verify graph spun on a host flag never finished.  So the free figure is read again once
+        // the slots are zeroed (open's); while it is short of the reserve the cache is reopened smaller.
         // The elastic K/V's VMM arena is this cache alone: the GPU tiers open theirs on their own cards (vmm.cpp's
         // chunks belong to the device current at its first call, the main one).
         int zero_reads = 0;
@@ -1161,8 +1161,6 @@ int FlashEngine::size_cache() {
                 return 1;
             }
             if (!auto_cache || attempt >= 6) break;
-            cudaMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());
-            cudaDeviceSynchronize();
             size_t free_b = 0, total_b = 0;
             lamina::core::device_mem_info(&free_b, &total_b);
             const int64_t want = (int64_t) rv.vram_reserve_mib << 20;
@@ -1379,7 +1377,7 @@ int FlashEngine::fill_cache() {
         // **AND ONE SLOT IS READ BACK AND COMPARED.**  A residency table that is right about indices and wrong
         // about bytes produces a plausible token, which is this project's most expensive failure mode; the
         // cache's own `verify_slot` is the check and it costs one 1.38 MB D2H at startup.  Slot 0 here where the
-        // model's file filled it; the arena's first once its copies land (land_fills).
+        // model's file filled it; the arena's first and last once their copies land (land_fills).
         const int32_t slot0 = xcache.slot_of(profile[0].first, profile[0].second);
         if (prefilled > 0 && is_vram_only(profile[0].first, profile[0].second) &&
             !verify_from_model(xcache, slot0, profile[0].first, profile[0].second, err)) {
@@ -1577,10 +1575,9 @@ int FlashEngine::make_tiers() {
                 if (sizes.empty()) err = "no VRAM for experts (" + std::to_string(free_b >> 20) + " MiB free)";
                 ok = !sizes.empty() && gp.cache().open_sized(sizes, g.n_layers, g.n_expert, err);
                 // as on the main GPU, the reserve must still be free once the slots are written (WDDM makes memory
-                // resident when it is first touched): short of it, the cache reopens without its last (empty) slots
+                // resident when it is first touched; open zeroes them): short of it, the cache reopens without its
+                // last (empty) slots
                 for (int attempt = 0; ok && gib <= 0 && attempt < 6; ++attempt) {
-                    cudaMemset(gp.cache().device_slot(0), 0, (size_t) gp.cache().bytes());
-                    cudaDeviceSynchronize();
                     lamina::core::device_mem_info(&free_b, &total_b);
                     if ((uint64_t) free_b + (64ull << 20) >= reserve) break;
                     std::fprintf(stderr,
@@ -1716,7 +1713,7 @@ int FlashEngine::make_tiers() {
                 ts.reset();   // a fresh slot for the next GPU
             }
         }
-        // every GPU's fill landed (the arena's placement below moves what they read) and a slot of each checked
+        // every GPU's fill landed (the arena's placement below moves what they read), its first and last slots checked
         if (!land_fills(err)) {
             std::fprintf(stderr, "lamina: the profile fill: %s\n", err.c_str());
             return 1;
@@ -1980,6 +1977,7 @@ bool FlashEngine::queue_fill(lamina::core::ExpertCache& cache, int device,
     f.device = device;
     f.cache = &cache;
     f.first = list.front();
+    f.last = list.back();
     f.who = who;
     for (const auto& x : list) f.bytes += (uint64_t) x.bytes;
     if (!f.stream.create(cudaStreamNonBlocking)) {
@@ -2011,7 +2009,8 @@ bool FlashEngine::land_fills(std::string& e) {
     const double s = std::chrono::duration<double>(Clock::now() - fills_in_flight.t0).count();
     for (Fill& f : fills_in_flight.v) {
         const lamina::core::OnDevice on(f.device);
-        if (ok && !f.cache->verify_slot(f.first.slot, f.first.blob, e, f.first.bytes)) {
+        if (ok && !(f.cache->verify_slot(f.first.slot, f.first.blob, e, f.first.bytes) &&
+                    f.cache->verify_slot(f.last.slot, f.last.blob, e, f.last.bytes))) {
             e = f.who + ": " + e;
             ok = false;
         }
@@ -2019,7 +2018,7 @@ bool FlashEngine::land_fills(std::string& e) {
     if (ok && !fills_in_flight.v.empty())
         std::fprintf(stderr,
                      "lamina: the profile's experts copied to %zu GPU%s (%.2f GiB) in %.2f s; each one's first "
-                     "slot verified\n",
+                     "and last slots verified\n",
                      fills_in_flight.v.size(), fills_in_flight.v.size() > 1 ? "s" : "", (double) bytes / kGiB, s);
     fills_in_flight.v.clear();
     return ok;
