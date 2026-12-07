@@ -10,6 +10,8 @@
 // too, for sampled requests and --window-logits.
 #pragma once
 
+#include "lamina/kernels/verify_kernels.hpp"
+
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -68,7 +70,7 @@ private:
     int32_t* h_idx_ = nullptr;
     float *h_val_ = nullptr, *h_logits_ = nullptr;
     uint32_t* h_bad_ = nullptr;
-    cudaGraphExec_t exec_[9][2] = {};
+    cudaGraphExec_t exec_[lamina::kernels::kVerifyMaxT + 1][2] = {};   // [window size][with logits]
 };
 
 }   // namespace lamina::core

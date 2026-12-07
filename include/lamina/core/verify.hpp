@@ -36,6 +36,7 @@
 #include "lamina/core/split_head.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/sampler.hpp"
+#include "lamina/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -244,10 +245,10 @@ private:
     int max_t_ = 0;
     int last_t_ = 0;
     int64_t last_pos0_ = 0;
-    int32_t last_tokens_[8] = {};
+    int32_t last_tokens_[lamina::kernels::kVerifyMaxT] = {};
     int64_t n_vocab_ = 0;
     Stream cs_;
-    GraphExec exec_[9];
+    GraphExec exec_[lamina::kernels::kVerifyMaxT + 1];   // a graph per window size
     GraphExec commit_exec_;
     bool commit_pending_ = false;
     bool released_ = false;   // a window was given up (run's release): run and commit refuse from then on
@@ -301,8 +302,8 @@ private:
     float* head_full_ = nullptr;         // T whole logits rows (a split head, when wanted)
     uint32_t hand_n_ = 0, done_n_ = 0;   // the split head's counts so far
     bool host_rows_ = false;
-    int32_t ahead_tok_[8] = {};   // the tokens ple_ahead read for
-    Stream copy_;                 // the copy engine's stream (DMA of missed experts)
+    int32_t ahead_tok_[lamina::kernels::kVerifyMaxT] = {};   // the tokens ple_ahead read for
+    Stream copy_;                                            // the copy engine's stream (DMA of missed experts)
     struct FlagSet {
         uint32_t* flag;
         uint32_t value;
@@ -320,7 +321,7 @@ private:
     void set_plan_slot(int grp);
     bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
     bool pcie_share_ = true;
-    int groups_[9] = {};
+    int groups_[lamina::kernels::kVerifyMaxT + 1] = {};   // a window size's token groups
     // the layers the pool takes the router's Q8_K rows (io_.xk), and its q8_1 rows (io_.xq1: pool_takes_q8_1)
     std::vector<uint8_t> xk_layer_, x1_layer_;      // x1_layer_: the pool takes the q8_1 rows (pool_takes_q8_1)
     float* xr_ = nullptr;                           // Hadamard-folded layers: the FFN input rotated (T rows)

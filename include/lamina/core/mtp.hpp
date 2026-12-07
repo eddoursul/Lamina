@@ -27,10 +27,12 @@
 //     model's own layers there.
 #pragma once
 
+#include "lamina/core/draft_pass.hpp"
 #include "lamina/core/layer.hpp"
 #include "lamina/core/session.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/sampler.hpp"
+#include "lamina/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -172,7 +174,7 @@ private:
     void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs);
     bool capture_round(int T, std::string& err);
     bool capture_step(int j, std::string& err);
-    cudaGraphExec_t step_exec_[9] = {};
+    cudaGraphExec_t step_exec_[lamina::kernels::kVerifyMaxT - 1] = {};   // chain step j, 1..max_t-2
     const float* f32(const char* name) const;
     const uint16_t* bf16(const char* name) const;
     const void* q8(const char* name) const;
@@ -187,8 +189,8 @@ private:
     bool pass_ = false;   // a sampled request: the drafts' chances to pass (set_sampling)
     uint64_t pass_seed_ = 0;
     float pass_temperature_ = 0.0f;
-    float pass_min_p_ = -1.0f, pass_floor_[3] = {};   // min_p's floors on the chance, per chain step (draft)
-    float chances_[9] = {};
+    float pass_min_p_ = -1.0f, pass_floor_[kDraftPassSteps] = {};   // min_p's floors on the chance, per chain step
+    float chances_[lamina::kernels::kVerifyMaxT - 1] = {};          // a draft's each: max_t - 1 at most
     int64_t n_vocab_ = 0;
     uint64_t vram_ = 0;
     cudaStream_t cs_ = nullptr;
@@ -196,7 +198,7 @@ private:
     cudaEvent_t sh_fork_ = nullptr, sh_join_ = nullptr;
     uint32_t* rseq_ = nullptr;   // verify_router's sequence word and counter (device)
     unsigned* rcount_ = nullptr;
-    cudaGraphExec_t round_exec_[9] = {};
+    cudaGraphExec_t round_exec_[lamina::kernels::kVerifyMaxT + 1] = {};   // a round of T rows, 1..max_t
 
     std::vector<MtpTensor> tensors_;
     uint8_t* dense_ = nullptr;

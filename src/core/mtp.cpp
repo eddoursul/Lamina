@@ -1256,7 +1256,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     // to pass: chain step j drafts the token after cell p + a + j's, which its verify row draws with counter
     // p + a + j + 1 (row t of a window at pos0 draws Philox(seed, pos0 + t): Verifier::set_sampling).
     if (pass_ && pass_min_p_ != min_p) {
-        for (int j = 0; j < 3; ++j) pass_floor_[j] = draft_pass_floor(j, min_p, pass_temperature_);
+        for (int j = 0; j < kDraftPassSteps; ++j) pass_floor_[j] = draft_pass_floor(j, min_p, pass_temperature_);
         pass_min_p_ = min_p;
     }
     const auto keeps = [&](int j, float q) {
@@ -1267,7 +1267,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         }
         const float u = lamina::kernels::philox_uniform(pass_seed_, (uint64_t) (p + a + j + 1));
         chances_[j] = draft_pass_chance(j, q, u, pass_temperature_);
-        return chances_[j] >= pass_floor_[std::min(j, 2)];
+        return chances_[j] >= pass_floor_[std::min(j, kDraftPassSteps - 1)];
     };
     drafts[0] = ((volatile int32_t*) h_out_)[0];
     bool kept = keeps(0, ((volatile float*) h_prob_)[0]);
