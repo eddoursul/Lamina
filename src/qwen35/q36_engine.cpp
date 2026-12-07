@@ -1289,6 +1289,24 @@ void Engine::host_logits(std::vector<float>& out) {
     on();
 }
 
+namespace {
+
+/// Every expert of `L` in VRAM: its blobs taken from the model's weight range and zeroed, each expert's three parts
+/// queued in `jobs` straight from the mapping to their places in its blob (expert_blob's layout) for upload_parallel
+void in_vram(Model& m, Layer& L, int64_t ne, std::vector<lamina::core::Upload>& jobs) {
+    L.blobs = m.weights.take(L.stride * (size_t) ne + kWeightPad);
+    CK(cudaMemset(L.blobs, 0, L.stride * (size_t) ne + kWeightPad));
+    for (int64_t e = 0; e < ne; ++e) {
+        uint8_t* b = L.blobs + (size_t) e * L.stride;
+        jobs.push_back({b, L.src_g + (size_t) e * L.src_gsz, L.src_gsz});
+        jobs.push_back({b + L.L.up_off, L.src_u + (size_t) e * L.src_gsz, L.src_gsz});
+        jobs.push_back({b + L.L.down_off, L.src_d + (size_t) e * L.src_dsz, L.src_dsz});
+    }
+    L.n_slots = (int) ne;
+}
+
+}   // namespace
+
 bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid_t, int slots, bool serve,
                    std::string& err) {
     if (!m.moe) return true;   // a dense FFN: no experts to place
@@ -1340,20 +1358,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         }
     }
     if (slots <= 0 && total <= budget2 && total + ((size_t) 256 << 20) <= fr) {
-        // each expert's three parts straight from the mapping to their places in its blob (expert_blob's layout), 8
-        // threads through pinned staging
         std::vector<lamina::core::Upload> jobs;
-        for (Layer* L : all) {
-            L->blobs = m.weights.take(L->stride * (size_t) ne + kWeightPad);
-            CK(cudaMemset(L->blobs, 0, L->stride * (size_t) ne + kWeightPad));
-            for (int64_t e = 0; e < ne; ++e) {
-                uint8_t* b = L->blobs + (size_t) e * L->stride;
-                jobs.push_back({b, L->src_g + (size_t) e * L->src_gsz, L->src_gsz});
-                jobs.push_back({b + L->L.up_off, L->src_u + (size_t) e * L->src_gsz, L->src_gsz});
-                jobs.push_back({b + L->L.down_off, L->src_d + (size_t) e * L->src_dsz, L->src_dsz});
-            }
-            L->n_slots = (int) ne;
-        }
+        for (Layer* L : all) in_vram(m, *L, ne, jobs);
         CK(cudaDeviceSynchronize());   // (the zeroing first: the copies go on streams of their own)
         if (!lamina::core::upload_parallel(jobs, "the routed experts' upload", err)) return false;
         std::fprintf(stderr, "lamina: every routed expert in VRAM (%.2f GiB) in %.1f s\n", (double) total / (1 << 30),
@@ -1436,17 +1442,11 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     }
     size_t off = 0;
     E.hy.resize(all.size());
+    std::vector<lamina::core::Upload> main_jobs;   // (the main layers' experts where they are all in VRAM)
     for (size_t li = 0; li < all.size(); ++li) {
         Layer& L = *all[li];
         if (mtp_only && &L != &m.mtp) {   // a main layer: every expert in VRAM, as in the all-in-VRAM placement
-            L.blobs = m.weights.take(L.stride * (size_t) ne + kWeightPad);
-            CK(cudaMemset(L.blobs, 0, L.stride * (size_t) ne + kWeightPad));
-            std::vector<uint8_t> blob(L.L.bytes, 0);
-            for (int64_t e = 0; e < ne; ++e) {
-                expert_blob(L, e, blob.data());
-                CK(cudaMemcpy(L.blobs + (size_t) e * L.stride, blob.data(), L.L.bytes, cudaMemcpyHostToDevice));
-            }
-            L.n_slots = (int) ne;
+            in_vram(m, L, ne, main_jobs);
             continue;
         }
         L.hblobs = arena + off;
@@ -1475,6 +1475,10 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             return false;
         }
     }
+    if (!main_jobs.empty()) {
+        CK(cudaDeviceSynchronize());   // (the zeroing first: the copies go on streams of their own)
+        if (!lamina::core::upload_parallel(main_jobs, "the main layers' routed experts' upload", err)) return false;
+    }
     const size_t T = (size_t) E.tmax, N = (size_t) g.n_embd, Kp = (size_t) m.top_k;
     CK(hmalloc((void**) &E.h_h, T * N * 4, cudaHostAllocDefault));
     E.cpu_out = lamina::core::hmapped<float>(T * Kp * N, &E.cpu_out_d);
@@ -1501,8 +1505,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     if (mtp_only)
         std::fprintf(stderr,
                      "lamina: every main layer's routed experts in VRAM (%.2f GiB); the MTP block's: %d of "
-                     "%lld in VRAM, the rest on the CPU pool (its drafts only)\n",
-                     (double) total_main / (1 << 30), S, (long long) ne);
+                     "%lld in VRAM, the rest on the CPU pool (its drafts only); %.1f s\n",
+                     (double) total_main / (1 << 30), S, (long long) ne, ms_since(t0) / 1000.0);
     else
         std::fprintf(
             stderr,
