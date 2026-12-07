@@ -132,7 +132,9 @@ public:
     /// Whether `device` runs at its locked clocks: its lock was set kAtSpeedSeconds ago or longer.  True as well for
     /// a device without a lock of its own and when the locks were refused (the driver's clocks, as without them).
     bool at_speed(int device) const;
-    /// A lock is at speed 0.55 s after NVML returns (an RTX 3090, 100 ms samples).
+    /// A lock is at speed 0.55 s after NVML returns (an RTX 3090's power, 100 ms samples).  A measured constant:
+    /// NVML's own clock readings, under Windows at least, move in steps of about a second (that card's read its lock
+    /// 1.0-2.0 s after it was set), too coarse to wait on.
     static constexpr double kAtSpeedSeconds = 0.6;
     /// The locks of the object that held some, released on the calling thread: for an exit that runs no destructor
     /// (std::exit runs it by itself; std::_Exit does not).  After a lock its thread is setting; none is set after it.
