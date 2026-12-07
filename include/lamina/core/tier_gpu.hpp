@@ -7,8 +7,9 @@
 // the rows into the window's own rows in mapped host memory and raises a flag there, which the first GPU waits for;
 // so it keeps its latency on a GPU that also drives a display (a graph spinning there stalls whenever the desktop
 // draws).  The rows cross PCIe in 16-byte stores: written one float at a time they took ~0.2 ms a layer and slowed the
-// CPU pool's RAM reads.  One graph per format pair, group-count bucket and part: the grouped kernels' grids are sized
-// for the bucket.  Native packs only: the kernels are the first GPU's hit path.
+// CPU pool's RAM reads.  One graph per format pair, group-count bucket and part, every one captured at the start
+// (init, init_prefetch: a capture on first use, 0.02-0.7 ms, held up the token's window): the grouped kernels' grids
+// are sized for the bucket.  Native packs only: the kernels are the first GPU's hit path.
 //
 // Prefetch: between a layer's CPU pool and the next layer's ring the RAM is idle (the first GPU's serial part, ~0.28 ms
 // a layer), and this GPU's x16 link copies ~12 MiB in that time: 4 UD-Q4_K_XL or ~7 IQ3_XXS experts.  The next layer's
@@ -52,7 +53,8 @@ public:
     ExpertCache& cache() { return cache_; }
     int device() const { return dev_; }
 
-    /// Room for `slots` prefetched experts (at most 16) of up to `blob_bytes`.  After init().
+    /// Room for `slots` prefetched experts (at most 16) of up to `blob_bytes`, and the graphs that read them.  After
+    /// init().
     bool init_prefetch(int slots, uint64_t blob_bytes, std::string& err);
     int prefetch_slots() const { return pre_max_; }
     /// Starts copying `layer`'s experts ids[0..n) (n <= prefetch_slots(), `bytes` each from the pinned blobs `src`)
@@ -86,8 +88,16 @@ private:
     static constexpr bool is_prefetch(int32_t slot) { return slot < -1; }
     static constexpr int prefetch_index(int32_t slot) { return -2 - slot; }
     const lamina::kernels::cpu::ExpertLayout* lay_ = nullptr;   // init's
-    bool graph_for(const lamina::kernels::cpu::NativeFmt& f, int groups, int part, bool prep, cudaGraphExec_t& exec,
-                   std::string& err);
+    /// Whether two layers' formats take the same graphs (the kernels' types, their activations and Q5_K rounding)
+    static bool same_graphs(const lamina::kernels::cpu::NativeFmt& a, const lamina::kernels::cpu::NativeFmt& b);
+    /// A share's graph of format `f` for `groups` (a bucket), of `part`; `prep`: it copies the plan and the
+    /// activations in (the first launch of a layer)
+    bool record_graph(const lamina::kernels::cpu::NativeFmt& f, int groups, int part, bool prep, GraphExec& exec,
+                      std::string& err);
+    /// The graphs of `kind` for every format pair and bucket
+    bool capture(int kind, std::string& err);
+    /// `layer`'s graph of `kind` for `groups` (1..cap_)
+    cudaGraphExec_t graph(int64_t layer, int groups, int kind) const;
     /// The plan of `share` in mapped memory, `ng` its groups of each part
     void fill_plan(const TierShare& share, float* out, uint32_t* flag, uint32_t ring, int ng[2]);
 
@@ -102,14 +112,14 @@ private:
     DeviceBuffer d_rows_;    // floats: the rows, then copied out in full transactions
     DeviceBuffer d_count_;   // the rows-out kernel's block counter
     DeviceBuffer d_signs_;   // the rotated experts' down sign vector, n_ff floats (null: identity or none)
-    // part 0: the experts in its cache, launched at once; part 1: the prefetched ones, after their copies.  `prep`: the
-    // graph copies the plan and the activations in (the first launch of a layer)
-    struct Graph {
-        int gu, d, gu_act, d_act, groups, part;
-        bool prep;
-        GraphExec exec;
-    };
-    std::vector<Graph> graphs_;
+    // part 0: the experts in its cache, launched at once (with the plan's and the activations' copy in); part 1: the
+    // prefetched ones, after their copies - with that copy where part 0 has no groups, else after part 0
+    enum Kind { kOwn, kPrefetchFirst, kPrefetchAfter, kKinds };
+    std::vector<int> fmt_of_;          // a layer's format pair
+    std::vector<int64_t> fmt_layer_;   // a format pair's first layer
+    std::vector<int> buckets_;         // the group counts the grids are sized for, ascending, the last cap_
+    std::vector<uint8_t> bucket_of_;   // a group count's bucket
+    std::vector<GraphExec> graphs_;    // [format pair][bucket][kind]
     // prefetch slots, their copy stream, and the event of the last copies
     static constexpr int kPrefetchMax = 16;
     DeviceBuffer d_pre_;

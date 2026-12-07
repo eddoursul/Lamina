@@ -32,11 +32,13 @@ int64_t act_row_bytes(int act, int64_t n_embd) {
     return act == GgmlType::Q8_K ? (n_embd / 256) * kQ8KBytes : (n_embd / 32) * kQ8_1Bytes;
 }
 
-// the grouped kernels' grids are sized for the bucket a layer's group count falls in
-int bucket(int groups) {
-    for (int b : {1, 2, 3, 4, 6, 8, 12, 16, 24, 32})
-        if (groups <= b) return b;
-    return groups <= 48 ? 48 : groups;
+// the group counts the grouped kernels' grids are sized for: 1, 2, 3, then each twice the one two before (4, 6, 8,
+// 12, ...), the last `cap` (a layer's share has at most an entry a group)
+std::vector<int> bucket_sizes(int cap) {
+    std::vector<int> b;
+    for (int s = 1; b.empty() || b.back() < cap; s = b.size() < 3 ? (int) b.size() + 1 : 2 * b[b.size() - 2])
+        b.push_back(std::min(s, cap));
+    return b;
 }
 
 }   // namespace
@@ -103,7 +105,24 @@ bool TierGpu::init(int device, int64_t n_embd, int64_t n_ff, int max_t, int64_t 
         err = "second GPU: no unified addressing";
         return false;
     }
-    return true;
+    // the layers' format pairs, the buckets, and the graphs of the experts in its cache
+    fmt_of_.assign(lay.fmt.size(), 0);
+    fmt_layer_.clear();
+    for (size_t l = 0; l < lay.fmt.size(); ++l) {
+        size_t i = 0;
+        while (i < fmt_layer_.size() && !same_graphs(lay.fmt[(size_t) fmt_layer_[i]], lay.fmt[l])) ++i;
+        if (i == fmt_layer_.size()) fmt_layer_.push_back((int64_t) l);
+        fmt_of_[l] = (int) i;
+    }
+    buckets_ = bucket_sizes((int) cap_);
+    bucket_of_.assign((size_t) cap_ + 1, 0);
+    for (int g = 1, b = 0; g <= (int) cap_; ++g) {
+        if (g > buckets_[(size_t) b]) ++b;
+        bucket_of_[(size_t) g] = (uint8_t) b;
+    }
+    graphs_.clear();
+    graphs_.resize(fmt_layer_.size() * buckets_.size() * kKinds);
+    return capture(kOwn, err);
 }
 
 bool TierGpu::init_prefetch(int slots, uint64_t blob_bytes, std::string& err) {
@@ -117,7 +136,7 @@ bool TierGpu::init_prefetch(int slots, uint64_t blob_bytes, std::string& err) {
         return false;
     }
     pre_max_ = slots;
-    return true;
+    return capture(kPrefetchFirst, err) && capture(kPrefetchAfter, err);
 }
 
 bool TierGpu::prefetch(int64_t layer, const int32_t* ids, const uint8_t* const* src, int n, uint64_t bytes,
@@ -148,15 +167,30 @@ bool TierGpu::prefetch(int64_t layer, const int32_t* ids, const uint8_t* const* 
     return true;
 }
 
-bool TierGpu::graph_for(const lamina::kernels::cpu::NativeFmt& f, int groups, int part, bool prep,
-                        cudaGraphExec_t& exec, std::string& err) {
+bool TierGpu::same_graphs(const lamina::kernels::cpu::NativeFmt& a, const lamina::kernels::cpu::NativeFmt& b) {
+    return a.gu_type == b.gu_type && a.d_type == b.d_type && a.gpu_gu_act() == b.gpu_gu_act() &&
+           a.gpu_d_act() == b.gpu_d_act() && a.q5k_fma == b.q5k_fma;
+}
+
+bool TierGpu::capture(int kind, std::string& err) {
+    const OnDevice scope(dev_);
+    for (size_t fi = 0; fi < fmt_layer_.size(); ++fi)
+        for (size_t bi = 0; bi < buckets_.size(); ++bi)
+            if (!record_graph(lay_->fmt[(size_t) fmt_layer_[fi]], buckets_[bi], kind == kOwn ? 0 : 1,
+                              kind != kPrefetchAfter, graphs_[(fi * buckets_.size() + bi) * kKinds + (size_t) kind],
+                              err))
+                return false;
+    return true;
+}
+
+cudaGraphExec_t TierGpu::graph(int64_t layer, int groups, int kind) const {
+    const size_t at = ((size_t) fmt_of_[(size_t) layer] * buckets_.size() + bucket_of_[(size_t) groups]) * kKinds;
+    return graphs_[at + (size_t) kind].get();
+}
+
+bool TierGpu::record_graph(const lamina::kernels::cpu::NativeFmt& f, int groups, int part, bool prep, GraphExec& exec,
+                           std::string& err) {
     const int gu_type = f.gu_type, d_type = f.d_type, gu_act = f.gpu_gu_act(), d_act = f.gpu_d_act();
-    for (const auto& gr : graphs_)
-        if (gr.gu == gu_type && gr.d == d_type && gr.gu_act == gu_act && gr.d_act == d_act && gr.groups == groups &&
-            gr.part == part && gr.prep == prep) {
-            exec = gr.exec;
-            return true;
-        }
     lamina::kernels::NativeExpertLayout L =
         lamina::kernels::native_expert_layout(gu_type, d_type, n_embd_, n_ff_, gu_act, d_act);
     L.q5k_fma = f.q5k_fma;
@@ -187,10 +221,7 @@ bool TierGpu::graph_for(const lamina::kernels::cpu::NativeFmt& f, int groups, in
                                                 d_count_.as<unsigned>(), s_);
         return true;
     };
-    if (!capture_graph(s_, exec, "second GPU: a share's graph", err, record)) return false;
-    graphs_.push_back({gu_type, d_type, gu_act, d_act, groups, part, prep, {}});
-    graphs_.back().exec.reset(exec);
-    return true;
+    return capture_graph(s_, exec, "second GPU: a share's graph", err, record);
 }
 
 // the plan: the experts in its cache first (part 0), then the prefetched ones (part 1), their entries in that order
@@ -225,7 +256,7 @@ void TierGpu::fill_plan(const TierShare& share, float* out, uint32_t* flag, uint
 
 bool TierGpu::submit(int64_t layer, const uint8_t* x, int64_t x_stride, int n_tok, const TierShare& share, float* out,
                      uint32_t* flag, uint32_t ring, std::string& err) {
-    if (share.n_groups <= 0 || share.starts[share.n_groups] > cap_ || n_tok > max_t_) {
+    if (share.n_groups <= 0 || share.n_groups > cap_ || share.starts[share.n_groups] > cap_ || n_tok > max_t_) {
         err = "second GPU: a layer's share is out of range";
         return false;
     }
@@ -242,10 +273,8 @@ bool TierGpu::submit(int64_t layer, const uint8_t* x, int64_t x_stride, int n_to
     for (int t = 0; t < n_tok; ++t)
         std::memcpy(x_.h + (size_t) t * act_bytes, x + (size_t) t * x_stride, (size_t) act_bytes);
     OnDevice scope(dev_);
-    cudaGraphExec_t own = nullptr, pre = nullptr;
-    if ((ng[0] > 0 && !graph_for(f, bucket(ng[0]), 0, true, own, err)) ||
-        (ng[1] > 0 && !graph_for(f, bucket(ng[1]), 1, ng[0] == 0, pre, err)))
-        return false;
+    cudaGraphExec_t own = ng[0] > 0 ? graph(layer, ng[0], kOwn) : nullptr;
+    cudaGraphExec_t pre = ng[1] > 0 ? graph(layer, ng[1], ng[0] == 0 ? kPrefetchFirst : kPrefetchAfter) : nullptr;
     if ((own != nullptr && cudaGraphLaunch(own, s_) != cudaSuccess) ||
         (pre != nullptr &&
          (cudaStreamWaitEvent(s_, pre_ev_, 0) != cudaSuccess || cudaGraphLaunch(pre, s_) != cudaSuccess)) ||
