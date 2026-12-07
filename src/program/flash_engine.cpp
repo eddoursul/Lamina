@@ -1542,7 +1542,7 @@ int FlashEngine::make_tiers() {
             std::vector<std::pair<int32_t, int32_t>> pre;
             std::vector<int32_t> empty;
             if (ok) {
-                cudaSetDevice(dev);
+                const lamina::core::OnDevice on(dev);   // its cache sized, filled and checked there
                 size_t free_b = 0, total_b = 0;
                 lamina::core::device_mem_info(&free_b, &total_b);
                 // the prompt path's buffers there borrow cache slots, else they are reserved here
@@ -1630,7 +1630,7 @@ int FlashEngine::make_tiers() {
                          gp.cache().fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pre[i].first));
                 }
                 ok = ok && fill_from_model(gp.cache(), dev, from_model, err);
-                const lamina::core::OnDevice on(dev);
+                cudaSetDevice(dev);
                 for (size_t k = 0; ok && k < own.size(); ++k)
                     if (gp.cache().slot_of(own[k].first, own[k].second) != (int32_t) k) {
                         ok = false;
