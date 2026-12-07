@@ -34,6 +34,7 @@
 #include "lamina/kernels/shared_expert.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/platform/units.hpp"
+#include "lamina/platform/whole_file.hpp"
 
 #include "ggml.h"
 
@@ -56,15 +57,6 @@ namespace {
 constexpr float EPS = 1e-6f;
 static_assert(EPS == (float) lamina::core::kCompiledGeometry.rms_eps, "the model's RMS norm epsilon");
 using Clock = std::chrono::steady_clock;
-
-bool read_file(const std::string& path, std::vector<uint8_t>& out) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) return false;
-    const std::streamsize n = f.tellg();
-    f.seekg(0);
-    out.resize((size_t) n);
-    return (bool) f.read((char*) out.data(), n);
-}
 
 /// One Q2_0 expert's GGUF blocks -> its blob (cpu/expert.hpp; tools/mtp_rt.py's blob_of).  `gu`: 2*FF rows of H/64
 /// blocks, the gate's rows then the up's; `dn`: H rows of FF/64 blocks; a block is its fp16 scale and 16 bytes of
@@ -727,7 +719,7 @@ bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uin
             tensors_.push_back(t);
         }
         std::vector<uint8_t> blob;
-        if (!read_file(dir + "/dense.bin", blob)) {
+        if (!lamina::platform::read_whole_file(dir + "/dense.bin", blob)) {
             err = "mtp: cannot read " + dir + "/dense.bin";
             return false;
         }
@@ -798,7 +790,7 @@ bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uin
     }
     // ---- the draft head's token ids, when tools/draft_vocab.py wrote them (none: the whole head)
     std::vector<uint8_t> raw;
-    if (read_file(dir + "/draft_vocab.bin", raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
+    if (lamina::platform::read_whole_file(dir + "/draft_vocab.bin", raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
         dvocab_ids_.resize(raw.size() / 4);
         std::memcpy(dvocab_ids_.data(), raw.data(), raw.size());
     }

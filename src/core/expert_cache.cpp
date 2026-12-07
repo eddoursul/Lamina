@@ -3,6 +3,7 @@
 #include "lamina/embedded.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/units.hpp"
+#include "lamina/platform/whole_file.hpp"
 
 #include <cuda_runtime.h>
 
@@ -53,15 +54,9 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
                          "lamina: %s is not there (the profiles moved to data/expert-profiles): the one built "
                          "into the programs is used, as --expert-profile builtin\n",
                          path.c_str());
-    } else {
-        std::FILE* f = std::fopen(path.c_str(), "rb");
-        if (f == nullptr) {
-            err = "read_expert_profile: cannot open " + path;
-            return false;
-        }
-        char buf[65536];
-        for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) bytes.append(buf, n);
-        std::fclose(f);
+    } else if (!lamina::platform::read_whole_file(path, bytes)) {
+        err = "read_expert_profile: cannot read " + path;
+        return false;
     }
     char magic[4] = {0, 0, 0, 0};
     uint32_t hdr[5] = {0, 0, 0, 0, 0};
