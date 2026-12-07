@@ -111,7 +111,7 @@ int64_t DiskTier::step(int64_t lo, int64_t hi, int64_t unit, const Bytes& bytes)
 }
 
 uint64_t DiskTier::size_of(int64_t lo, int64_t hi, int64_t unit, const Bytes& bytes) const {
-    if (lo >= hi) return 0;
+    if (lo >= hi || unit <= 0) return 0;   // (put_cells refuses such a unit)
     const int64_t n = step(lo, hi, unit, bytes);
     uint64_t total = 0;
     for (int64_t c0 = lo; c0 < hi; c0 += n) total += spill_align_up(bytes(c0, std::min(c0 + n, hi)));
@@ -120,6 +120,10 @@ uint64_t DiskTier::size_of(int64_t lo, int64_t hi, int64_t unit, const Bytes& by
 
 bool DiskTier::append(DiskFile& f, int64_t lo, int64_t hi, int64_t unit, const Bytes& bytes,
                       const std::function<bool(int64_t lo, int64_t hi, uint8_t* host)>& fill) {
+    // cells from where the file holds its sequence or before (no gap the file would claim), on the unit's grid
+    if (unit <= 0 || lo < 0 || hi < lo || lo % unit != 0 || lo > f.cells)
+        return failed("cells [" + std::to_string(lo) + ", " + std::to_string(hi) + ") in units of " +
+                      std::to_string(unit) + " cannot follow a file of " + std::to_string(f.cells));
     // the blocks from `lo` on hold cells the sequence has rewritten since: the new ones go in their place
     while (!f.blocks.empty() && f.blocks.back().lo >= lo) {
         f.kv_end = f.blocks.back().off;
@@ -173,6 +177,8 @@ bool DiskTier::put_copy(DiskFile& f, int64_t held, int64_t unit, const Bytes& by
 }
 
 bool DiskTier::get_cells(const DiskFile& f, int64_t cells, const Copy& copy) {
+    if (cells < 0 || cells > f.cells)
+        return failed(std::to_string(cells) + " cells asked of a file of " + std::to_string(f.cells));
     size_t n = 0;
     while (n < f.blocks.size() && f.blocks[n].lo < cells) ++n;
     if (n == 0) return true;

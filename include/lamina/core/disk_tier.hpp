@@ -107,11 +107,13 @@ public:
     /// The bytes put_cells takes in a file for cells [lo, hi): its blocks, each in whole pages.
     uint64_t size_of(int64_t lo, int64_t hi, int64_t unit, const Bytes& bytes) const;
     /// Cells [lo, hi) from the device to the end of `f`, in blocks of whole `unit`s of cells (the last may be short);
-    /// `f.cells` is then hi.  `lo` a multiple of `unit`.
+    /// `f.cells` is then hi.  `lo` a multiple of `unit`, at most `f.cells` (else refused: the file would claim cells
+    /// it never held).
     bool put_cells(DiskFile& f, int64_t lo, int64_t hi, int64_t unit, const Bytes& bytes, const Copy& copy);
     /// A copy in RAM of cells [0, held) to the end of `f`, as put_cells lays them out.
     bool put_copy(DiskFile& f, int64_t held, int64_t unit, const Bytes& bytes, const Pack& pack);
-    /// The first `cells` cells of `f`'s blocks to the device, in order (each block up to where the next one starts).
+    /// The first `cells` cells of `f`'s blocks to the device, in order (each block up to where the next one starts);
+    /// more than `f.cells` refused.
     bool get_cells(const DiskFile& f, int64_t cells, const Copy& copy);
     /// A record of `key` from its pieces (at most slot_bytes() in all), in a slot of `f`'s own; and back.
     bool put_record(DiskFile& f, int64_t key, const std::vector<Piece>& pieces);

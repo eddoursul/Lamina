@@ -9,7 +9,9 @@
 //   5. records in slots: pieces back to back, a slot freed and reused, a record past its slot refused;
 //   6. the folder and its files go with the tier;
 //   7. the budget and the room by the disk's free bytes: unknown ones bound nothing (the budget does), a full disk's
-//      leave no room.
+//      leave no room;
+//   8. ranges a file cannot take are refused: cells after a gap, more cells than it holds, a start off the unit's
+//      grid, a unit of 0.
 #include "lamina/core/disk_tier.hpp"
 
 #include <cstdio>
@@ -144,6 +146,18 @@ int main() {
               "a freed slot taken again");
         const std::string big(5000, 'c');   // (a slot is the record's bytes in whole pages: 4,096)
         check(!tier.put_record(*g, 400, {{big.data(), big.size()}}), "a record past its slot refused");
+        // 8. ranges the file cannot take: a gap after its cells, more cells than it holds, off the unit's grid
+        auto h = tier.make();
+        check(tier.put_cells(*h, 0, 100, 4, bytes, copy_of(dev)) &&
+                  !tier.put_cells(*h, 200, 300, 4, bytes, copy_of(dev)) && h->cells == 100,
+              "cells after a gap refused: the file still holds 100");
+        Device part;
+        check(!tier.get_cells(*h, 101, copy_of(part)) && tier.get_cells(*h, 100, copy_of(part)),
+              "101 cells of a file of 100 refused, 100 read");
+        check(!tier.put_cells(*h, 98, 120, 4, bytes, copy_of(dev)) &&
+                  !tier.put_cells(*h, 0, 10, 0, bytes, copy_of(dev)),
+              "a start off the unit's grid, and a unit of 0, refused");
+        tier.remove(*h);
         tier.remove(*f);
         check(!std::filesystem::exists(std::filesystem::path(
                   std::u8string(reinterpret_cast<const char8_t*>(f->kv_path.data()), f->kv_path.size()))),
