@@ -20,6 +20,7 @@
 #include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/native_rope.hpp"
 #include "lamina/kernels/rope.hpp"
+#include "lamina/platform/env.hpp"
 #include "parity.hpp"
 
 #include <cuda_runtime.h>
@@ -70,11 +71,7 @@ double worst_rel(const std::vector<double>& ref, const std::vector<float>& got, 
 }
 
 void allow_table() {   // read once, at the first launch: set before any
-#if defined(_WIN32)
-    _putenv_s("LAMINA_ROPE_TABLE", "1");
-#else
-    setenv("LAMINA_ROPE_TABLE", "1", 1);
-#endif
+    lamina::platform::set_env("LAMINA_ROPE_TABLE", "1");
 }
 
 }   // namespace

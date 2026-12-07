@@ -24,6 +24,7 @@
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/vmm.hpp"
+#include "lamina/platform/env.hpp"
 #include "lamina/platform/notice.hpp"
 #include "lamina/platform/spawn.hpp"
 #include "lamina/platform/text.hpp"
@@ -729,11 +730,7 @@ void peer_probe_answered(bool yes) { g_answered.store(yes); }
 
 int peer_probe_main(int argc, char** argv) {
     // every kernel of this program loaded only if a launch asks for it: the check launches none
-#if defined(_WIN32)
-    _putenv_s("CUDA_MODULE_LOADING", "LAZY");
-#else
-    setenv("CUDA_MODULE_LOADING", "LAZY", 1);
-#endif
+    platform::set_env("CUDA_MODULE_LOADING", "LAZY");
     std::vector<int> devs;
     for (int i = 2; i < argc; ++i) {
         int d = -1;

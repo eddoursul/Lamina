@@ -13,6 +13,7 @@
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/peer_link.hpp"
 #include "lamina/kernels/rope_scaling.hpp"
+#include "lamina/platform/env.hpp"
 #include "lamina/platform/text.hpp"
 #include "lamina/platform/units.hpp"
 #include "lamina/program/engine.hpp"
@@ -582,13 +583,7 @@ int lamina::program::run(int argc, char** argv) {
 
 int lamina::program::run_paths(int argc, char** argv) {
     // device ordinals in nvidia-smi's order, not CUDA's fastest-first guess (before the first CUDA call)
-    if (std::getenv("CUDA_DEVICE_ORDER") == nullptr) {
-#if defined(_WIN32)
-        _putenv_s("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
-#else
-        setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 0);
-#endif
-    }
+    lamina::platform::set_env("CUDA_DEVICE_ORDER", "PCI_BUS_ID", false);
     std::vector<char*> line;
     if (const int rc = take_p2p(argc, argv, line); rc != 0) return rc;
     if (const int rc = family_switch(argc, argv); rc != kOwnFile) return rc;   // another family's path

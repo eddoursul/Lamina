@@ -18,6 +18,7 @@
 #include "lamina/core/control_vector.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/model_check.hpp"
+#include "lamina/platform/env.hpp"
 #include "model_config.hpp"
 
 #include <algorithm>
@@ -632,14 +633,7 @@ void test_hub(const fs::path& dir) {
     }
 }
 
-void set_env(const char* k, const std::string& v) {
-#ifdef _WIN32
-    _putenv_s(k, v.c_str());
-#else
-    if (v.empty()) unsetenv(k);
-    else setenv(k, v.c_str(), 1);
-#endif
-}
+using lamina::platform::set_env;
 
 /// read_remote_models: what each GGUF of a repository is, and a split model's last shard the repository holds under
 /// another name (one table shard for several quants, as DeepSeek V4.1's Engram): found by its split keys and read

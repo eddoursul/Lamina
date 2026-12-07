@@ -33,6 +33,7 @@
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/peer_link.hpp"
+#include "lamina/platform/env.hpp"
 #include "lamina/platform/notice.hpp"
 #include "lamina/platform/whole_file.hpp"
 #include "lamina/program/engine.hpp"
@@ -1531,13 +1532,7 @@ int main(int argc, char** argv) {
     // the GPUs numbered as nvidia-smi numbers them (the configs' cards, --gpu, the image encoder's), before any CUDA
     // call in this process: the engine runs in it, and an image encoder on a GPU starts CUDA before the engine would
     // set the order (CUDA's own, fastest first, then held for both)
-    if (std::getenv("CUDA_DEVICE_ORDER") == nullptr) {
-#ifdef _WIN32
-        _putenv_s("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
-#else
-        setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 0);
-#endif
-    }
+    lamina::platform::set_env("CUDA_DEVICE_ORDER", "PCI_BUS_ID", false);
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
 #endif

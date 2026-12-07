@@ -8,6 +8,7 @@
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/inkling2/geometry.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
+#include "lamina/platform/env.hpp"
 #include "lamina/platform/whole_file.hpp"
 #include "lamina/program/engine.hpp"
 #include "lamina/program/gpu_cards.hpp"
@@ -30,13 +31,7 @@ namespace {
 
 constexpr int kParallelMax = lamina::kernels::kVerifyMaxT;   // the rows the engine's batch window holds at most
 
-void set_env(const std::string& k, const std::string& v) {
-#ifdef _WIN32
-    _putenv_s(k.c_str(), v.c_str());
-#else
-    setenv(k.c_str(), v.c_str(), 1);
-#endif
-}
+using platform::set_env;
 
 std::string arg_str(const json& a) { return a.is_string() ? a.get<std::string>() : py_dumps(a); }
 

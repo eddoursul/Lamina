@@ -2,16 +2,13 @@
 // (src/platform/cpu_floor.cpp): this CPU meets the build's floor (the development PC and the CI runners have AVX2), and
 // LAMINA_FORCE_ISA, which caps the engine's own probes, leaves the answer alone.  (CPU only.)
 #include "lamina/kernels/cpu/expert_layout.hpp"
+#include "lamina/platform/env.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 
 int main() {
-#if defined(_WIN32)
-    _putenv_s("LAMINA_FORCE_ISA", "sse");
-#else
-    setenv("LAMINA_FORCE_ISA", "sse", 1);
-#endif
+    lamina::platform::set_env("LAMINA_FORCE_ISA", "sse");
     namespace cpu = lamina::kernels::cpu;
     int fails = 0;
 #if defined(__x86_64__) || defined(_M_X64)
