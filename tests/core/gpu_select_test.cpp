@@ -1,8 +1,8 @@
 // tests/core/gpu_select_test.cpp - find_gpu (gpu_select.hpp), how the options name a card: an ordinal, a UUID or a
 // start only one card's has, a PCI bus id in any of its three forms, a whole name or a part only one card's has (a
 // number only as a word of it; white space, a line's end and quotes around it aside), and why none is found where
-// several match or none.  Cards made up; CPU only, no
-// device asked but for the empty list's reason.
+// several match or none; a number past int's range none (card_number), the bus ids' forms (parse_pci_bus).  Cards made
+// up; CPU only, no device asked but for the empty list's reason.
 #include "lamina/core/gpu_select.hpp"
 
 #include <cstdio>
@@ -68,12 +68,30 @@ int main() {
     expect(gpus, "RTX 3090", -1, "several GPUs match RTX 3090");
     expect(gpus, "507", -1, "no visible CUDA device 507 (3 visible) or GPU named so");
     expect(gpus, "7", -1, "no visible CUDA device 7");
+    expect(gpus, "4294967296", -1, "no visible CUDA device 4294967296");   // (atoi wrapped it to 0 on glibc)
+    expect(gpus, "99999999999", -1, "no visible CUDA device 99999999999");
     expect(gpus, "A100", -1, "no visible GPU is A100");
     expect(gpus, "", -1, "no GPU named");
     const std::vector<GpuInfo> pair = {card(0, "NVIDIA RTX A6000", "0000:03:00.0", "GPU-cccccccc"),
                                        card(1, "NVIDIA RTX A6000 Ada Generation", "0000:04:00.0", "GPU-dddddddd")};
     expect(pair, "nvidia rtx a6000", 0);   // a whole name over a part of another's
     expect({}, "0", -1, "no CUDA device is visible");
+    std::printf("a number, a bus id\n");
+    using lamina::core::card_number;
+    using lamina::core::parse_pci_bus;
+    using lamina::core::PciBus;
+    check(card_number("2") == 2 && card_number("0") == 0 && card_number("2147483647") == 2147483647,
+          "numbers up to int's largest");
+    check(!card_number("2147483648") && !card_number("99999999999") && !card_number("-1") && !card_number("+1") &&
+              !card_number(" 1") && !card_number("1a") && !card_number(""),
+          "no number: past int's, signed, padded, not digits alone, empty");
+    check(parse_pci_bus("10:00.0") == PciBus{0, 0x10, 0} && parse_pci_bus("0000:10:00.0") == PciBus{0, 0x10, 0} &&
+              parse_pci_bus("00000000:10:00.0") == PciBus{0, 0x10, 0} && parse_pci_bus("1:0") == PciBus{0, 1, 0} &&
+              parse_pci_bus("A:1F:3.1") == PciBus{0xa, 0x1f, 3},
+          "bus ids: CUDA's, nvidia-smi's, shortened, with a function");
+    check(!parse_pci_bus("RTX 3090") && !parse_pci_bus("GPU-aaaa") && !parse_pci_bus("10:") && !parse_pci_bus(":1") &&
+              !parse_pci_bus("1:2:3:4") && !parse_pci_bus("10:00.x") && !parse_pci_bus("fffffffffffffffff:02:00.0"),
+          "no bus id: a name, a UUID, a field missing or too many, not hexadecimal, past 64 bits");
     std::printf(g_fail == 0 ? "all passed\n" : "%d FAILED\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

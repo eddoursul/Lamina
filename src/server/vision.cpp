@@ -559,13 +559,12 @@ void Vision::start() {
         if (spec.empty()) {
             p.device = gpus.empty() ? -1 : 0;
             why = "no CUDA device is visible";
-        } else if (std::all_of(spec.begin(), spec.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+        } else if (const std::optional<int> k = core::card_number(spec)) {   // nvidia-smi's number: by bus id
             std::vector<const core::GpuInfo*> by_bus;
             for (const core::GpuInfo& g : gpus) by_bus.push_back(&g);
             std::stable_sort(by_bus.begin(), by_bus.end(),
                              [](const core::GpuInfo* a, const core::GpuInfo* b) { return a->bus_id < b->bus_id; });
-            const size_t i = (size_t) std::stoul(spec);
-            p.device = i < by_bus.size() ? by_bus[i]->ordinal : -1;
+            p.device = (size_t) *k < by_bus.size() ? by_bus[(size_t) *k]->ordinal : -1;
             why = "no GPU " + spec + " (CUDA sees " + std::to_string(gpus.size()) + ")";
         } else {
             p.device = core::find_gpu(gpus, spec, why);

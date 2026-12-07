@@ -30,6 +30,7 @@
 #include "vision.hpp"
 
 #include "lamina/artifact/gguf_reader.hpp"
+#include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/peer_link.hpp"
 #include "lamina/platform/notice.hpp"
@@ -293,10 +294,10 @@ void settle_vision_gpu(json& cfg, std::vector<GpuInfo>& gpus, const std::string&
     const bool lend_asked = truthy(jget(v, "lend"));
     if (named) {
         const std::string spec(strip(dev.is_string() ? dev.get<std::string>() : py_dumps(dev)));
-        if (std::all_of(spec.begin(), spec.end(), ::isdigit)) {
+        if (const std::optional<int> k = lamina::core::card_number(spec)) {
             if (gpus.empty()) gpus = nvidia_gpus();
             for (const GpuInfo& g : gpus)
-                if (g.index == std::stoi(spec) && !g.uuid.empty()) cfg["vision"]["cuda_device"] = g.uuid;
+                if (g.index == *k && !g.uuid.empty()) cfg["vision"]["cuda_device"] = g.uuid;
         }
         if (lend_asked) lend_no = no_lending(cfg, arch, gpus);
         return;

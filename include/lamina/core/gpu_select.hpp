@@ -7,7 +7,9 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace lamina::core {
@@ -56,12 +58,34 @@ bool gpu_shares_memory(int device);
 /// calls the driver, in submission order whatever its stream: what is queued behind a long queue waits for all of it.
 bool gpu_wddm(int device);
 
+/// A PCI bus id's domain, bus and device: "[domain:]bus:device[.function]" in hexadecimal, as CUDA ("0000:10:00.0") and
+/// nvidia-smi ("00000000:10:00.0") write it or a user shortens it ("10:00.0"); nullopt for another text.
+struct PciBus {
+    uint64_t domain = 0, bus = 0, device = 0;
+    bool operator==(const PciBus&) const = default;
+};
+std::optional<PciBus> parse_pci_bus(std::string_view id);
+
+/// A card's number as a spec gives it: decimal digits alone, at most int's largest; nullopt for another text (a longer
+/// number too, which no card has).
+std::optional<int> card_number(std::string_view spec);
+
+/// A card as find_cards sees it: its number (CUDA's ordinal, or nvidia-smi's index), name, PCI bus id and UUID.
+struct CardName {
+    int number = -1;
+    std::string name, bus_id, uuid;
+};
+
+/// The cards `spec` (trimmed) names by find_gpu's rules, their places in `cards`; the engine's find_gpu and lamina's
+/// (src/server/config.cpp, nvidia-smi's numbers) word what they find.
+std::vector<size_t> find_cards(const std::vector<CardName>& cards, std::string_view spec);
+
 /// The ordinal `spec` names: an ordinal ("2"), a UUID or a prefix of it that only one card has ("GPU-f26e9ba6"), a PCI
 /// bus id ("10:00.0", "0000:10:00.0", nvidia-smi's "00000000:10:00.0"), or a name or a part of one that only one card
 /// has ("RTX 3090", case-insensitive; a whole name wins over a part of another; a number no ordinal is, as a word of
 /// one: "3090", not "7").  -1
 /// with `why` when none or several match (then each one's ordinal, name and UUID).  lamina's find_gpu
-/// (src/server/config.cpp) reads names the same way.
+/// (src/server/config.cpp) reads names the same way (find_cards).
 int find_gpu(const std::vector<GpuInfo>& gpus, const std::string& spec, std::string& why);
 
 /// The main GPU where none is named, as lamina -m picks one (src/server/config.cpp pick_main_gpu): of the cards of

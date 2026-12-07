@@ -1,9 +1,9 @@
 // src/core/gpu_select.cpp - see include/lamina/core/gpu_select.hpp.
 #include "lamina/core/gpu_select.hpp"
-#include "lamina/platform/text.hpp"
 
 #include "lamina/core/cuda_fault.hpp"
 #include "lamina/platform/notice.hpp"
+#include "lamina/platform/text.hpp"
 
 #include <cuda_runtime.h>
 
@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -29,7 +30,6 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
-#include <regex>
 #include <thread>
 
 namespace lamina::core {
@@ -128,17 +128,15 @@ bool awake(void* h) {
 // lists none of that card's.  `bus_id` as CUDA or nvidia-smi write it ("0000:01:00.0", "00000000:01:00.0").
 int drm_display(const std::string& bus_id) {
     namespace fs = std::filesystem;
-    unsigned dom = 0, bus = 0, dev = 0;
-    if (std::sscanf(bus_id.c_str(), "%x:%x:%x", &dom, &bus, &dev) != 3) return -1;
+    const std::optional<PciBus> want = parse_pci_bus(bus_id);
+    if (!want) return -1;
     std::error_code ec;
     int found = -1;
     for (const fs::directory_entry& card : fs::directory_iterator("/sys/class/drm", ec)) {
         const std::string name = card.path().filename().string();
         if (name.rfind("card", 0) != 0 || name.find('-') != std::string::npos) continue;
-        unsigned d2 = 0, b2 = 0, v2 = 0;
         const std::string pci = fs::canonical(card.path() / "device", ec).filename().string();
-        if (ec || std::sscanf(pci.c_str(), "%x:%x:%x", &d2, &b2, &v2) != 3 || d2 != dom || b2 != bus || v2 != dev)
-            continue;
+        if (ec || parse_pci_bus(pci) != want) continue;
         for (const fs::directory_entry& conn : fs::directory_iterator(card.path(), ec)) {
             const std::string cn = conn.path().filename().string();
             if (cn.rfind(name + "-", 0) != 0) continue;
@@ -250,8 +248,73 @@ int pick_main_gpu(const std::vector<GpuInfo>& gpus) {
     return best;
 }
 
+std::optional<PciBus> parse_pci_bus(std::string_view id) {
+    const auto hex = [](std::string_view t, uint64_t& out) {
+        const auto [end, ec] = std::from_chars(t.data(), t.data() + t.size(), out, 16);
+        return !t.empty() && ec == std::errc() && end == t.data() + t.size();
+    };
+    uint64_t function = 0;
+    if (const size_t dot = id.find('.'); dot != std::string_view::npos) {
+        if (!hex(id.substr(dot + 1), function)) return std::nullopt;
+        id = id.substr(0, dot);
+    }
+    PciBus b;
+    const size_t last = id.rfind(':');
+    if (last == std::string_view::npos || !hex(id.substr(last + 1), b.device)) return std::nullopt;
+    const std::string_view head = id.substr(0, last);
+    const size_t first = head.rfind(':');
+    const bool read = first == std::string_view::npos
+                          ? hex(head, b.bus)
+                          : hex(head.substr(first + 1), b.bus) && hex(head.substr(0, first), b.domain);
+    return read ? std::optional<PciBus>(b) : std::nullopt;
+}
+
+std::optional<int> card_number(std::string_view spec) {
+    int n = 0;
+    const auto [end, ec] = std::from_chars(spec.data(), spec.data() + spec.size(), n, 10);
+    if (spec.empty() || spec[0] < '0' || spec[0] > '9' || ec != std::errc() || end != spec.data() + spec.size())
+        return std::nullopt;
+    return n;
+}
+
+std::vector<size_t> find_cards(const std::vector<CardName>& cards, std::string_view spec) {
+    if (const std::optional<int> k = card_number(spec))   // a number, else a word of a name ("3090")
+        for (size_t i = 0; i < cards.size(); ++i)
+            if (cards[i].number == *k) return {i};
+    const std::string ls = lower(spec);
+    std::vector<size_t> hits;
+    if (ls.rfind("gpu-", 0) == 0) {   // a UUID, or its start
+        for (size_t i = 0; i < cards.size(); ++i)
+            if (!cards[i].uuid.empty() && lower(cards[i].uuid).rfind(ls, 0) == 0) hits.push_back(i);
+        return hits;
+    }
+    if (const std::optional<PciBus> b = parse_pci_bus(spec)) {
+        for (size_t i = 0; i < cards.size(); ++i)
+            if (parse_pci_bus(cards[i].bus_id) == b) hits.push_back(i);
+        return hits;
+    }
+    // a name: a whole one first, then a part of one (digits only as a word of it: "3090", not "7")
+    const bool digits =
+        !spec.empty() && std::all_of(spec.begin(), spec.end(), [](char c) { return c >= '0' && c <= '9'; });
+    auto part = [&](const std::string& name) {
+        for (size_t at = name.find(ls); at != std::string::npos; at = name.find(ls, at + 1)) {
+            const size_t end = at + ls.size();
+            if (!digits || ((at == 0 || !std::isalnum((unsigned char) name[at - 1])) &&
+                            (end == name.size() || !std::isalnum((unsigned char) name[end]))))
+                return true;
+        }
+        return false;
+    };
+    for (size_t i = 0; i < cards.size(); ++i)
+        if (lower(cards[i].name) == ls) hits.push_back(i);
+    if (hits.empty())
+        for (size_t i = 0; i < cards.size(); ++i)
+            if (part(lower(cards[i].name))) hits.push_back(i);
+    return hits;
+}
+
 int find_gpu(const std::vector<GpuInfo>& gpus, const std::string& spec_in, std::string& why) {
-    const std::string spec(platform::trim(spec_in, kSpaceAndQuotes)), ls = lower(spec);
+    const std::string spec(platform::trim(spec_in, kSpaceAndQuotes));
     if (spec.empty()) {
         why = "no GPU named";
         return -1;
@@ -266,52 +329,19 @@ int find_gpu(const std::vector<GpuInfo>& gpus, const std::string& spec_in, std::
             why += ": install an NVIDIA driver for CUDA " + std::to_string(CUDART_VERSION / 1000) + " or newer";
         return -1;
     }
-    std::vector<const GpuInfo*> hits;
-    const bool number =
-        std::all_of(spec.begin(), spec.end(), [](char c) { return std::isdigit((unsigned char) c) != 0; });
-    if (number) {   // an ordinal, else a part of a name ("3090")
-        const int k = std::atoi(spec.c_str());
-        for (const GpuInfo& g : gpus)
-            if (g.ordinal == k) return k;
-    }
-    static const std::regex bus(R"(^(?:([0-9a-fA-F]+):)?([0-9a-fA-F]+):([0-9a-fA-F]+)(?:\.[0-9a-fA-F]+)?$)");
-    std::smatch m;
-    if (ls.rfind("gpu-", 0) == 0) {   // a UUID, or its start
-        for (const GpuInfo& g : gpus)
-            if (!g.uuid.empty() && lower(g.uuid).rfind(ls, 0) == 0) hits.push_back(&g);
-    } else if (std::regex_match(spec, m, bus)) {   // [domain:]bus:device[.function], hexadecimal
-        const unsigned long dom = m[1].matched ? std::strtoul(m[1].str().c_str(), nullptr, 16) : 0;
-        const unsigned long b = std::strtoul(m[2].str().c_str(), nullptr, 16);
-        const unsigned long d = std::strtoul(m[3].str().c_str(), nullptr, 16);
-        for (const GpuInfo& g : gpus) {
-            unsigned gd = 0, gb = 0, gv = 0;
-            if (std::sscanf(g.bus_id.c_str(), "%x:%x:%x", &gd, &gb, &gv) == 3 && gd == dom && gb == b && gv == d)
-                hits.push_back(&g);
-        }
-    } else {   // a name: a whole one first, then a part of one (a number only as a word of it: "3090", not "7")
-        auto part = [&](const std::string& name) {
-            for (size_t at = name.find(ls); at != std::string::npos; at = name.find(ls, at + 1)) {
-                const size_t end = at + ls.size();
-                if (!number || ((at == 0 || !std::isalnum((unsigned char) name[at - 1])) &&
-                                (end == name.size() || !std::isalnum((unsigned char) name[end]))))
-                    return true;
-            }
-            return false;
-        };
-        for (const GpuInfo& g : gpus)
-            if (lower(g.name) == ls) hits.push_back(&g);
-        if (hits.empty())
-            for (const GpuInfo& g : gpus)
-                if (part(lower(g.name))) hits.push_back(&g);
-    }
-    if (hits.size() == 1) return hits[0]->ordinal;
-    if (hits.empty() && number) {
+    std::vector<CardName> cards;
+    for (const GpuInfo& g : gpus) cards.push_back({g.ordinal, g.name, g.bus_id, g.uuid});
+    const std::vector<size_t> hits = find_cards(cards, spec);
+    if (hits.size() == 1) return gpus[hits[0]].ordinal;
+    const bool digits = std::all_of(spec.begin(), spec.end(), [](char c) { return c >= '0' && c <= '9'; });
+    if (hits.empty() && digits) {
         why = "no visible CUDA device " + spec + " (" + std::to_string(gpus.size()) + " visible) or GPU named so";
     } else if (hits.empty()) {
         why = "no visible GPU is " + spec;
     } else {
         why = "several GPUs match " + spec + " (name one by its UUID):";
-        for (const GpuInfo* g : hits) why += " " + std::to_string(g->ordinal) + " " + g->name + " " + g->uuid + ";";
+        for (const size_t i : hits)
+            why += " " + std::to_string(gpus[i].ordinal) + " " + gpus[i].name + " " + gpus[i].uuid + ";";
         why.pop_back();
     }
     return -1;
