@@ -340,17 +340,34 @@ int FlashEngine::read_model() {
         return 2;
     }
 
-    {   // what the file must hold for this path, before anything is allocated or read (lamina check says the
-        // same of it): its pack, its experts' and dense matrices' formats, its tables and the tensors the windows read
+    // what the file must hold for this path, before anything is allocated or read (lamina check says the same of
+    // it): its pack, its experts' and dense matrices' formats, its tables and the tensors the windows read.  The pack
+    // the check builds is the run's (core::PackImage: the index and the expert table, dense.bin's bytes made as the
+    // loader reads them; nothing on disk).
+    {
+        const Clock::time_point t0 = Clock::now();
         lamina::core::FileCheckOptions fo;
         fo.ple_gguf = rv.ple_gguf;
         fo.hc_q8 = o.hc_q8;
         fo.expert_exact = o.expert_math == "exact";
         fo.mtp = rv.file_mtp(o);
-        if (const std::string e = lamina::core::flash_file_problem(native_shards, fo); !e.empty()) {
+        if (const std::string e = lamina::core::flash_file_problem(native_shards, fo, &pack_image); !e.empty()) {
             std::fprintf(stderr, "lamina: %s\n", e.c_str());
             return 1;
         }
+        // the dequantized ones are rounded to the engine's form
+        // (UD-Q4_K_XL's Q8_0 projections; GSQ-RCO files have none)
+        size_t converted = 0, dequantized = 0;
+        for (const lamina::core::PackImage::Piece& p : pack_image.pieces()) {
+            converted += p.conv != lamina::core::PackImage::Conv::Copy;
+            dequantized += p.dequantized();
+        }
+        std::fprintf(stderr,
+                     "lamina: the file checked and %s in %.0f ms: %zu float tensors (dense.bin %.0f MiB; %zu converted "
+                     "to the engine's form, %zu of them dequantized), %zu served from the GGUF\n",
+                     pack_image.where().c_str(), std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                     pack_image.pieces().size(), (double) pack_image.dense_bytes() / kMiB, converted, dequantized,
+                     pack_image.served());
     }
     {   // the model's tokens: an answer's end (unless --eos-ids names others), the chat grammar's, the PLE hash's end
         const lamina::GgufFile meta(native_shards[0]);
@@ -379,28 +396,6 @@ int FlashEngine::read_model() {
                          (long long) rv.max_context, (long long) cells);
             return 2;
         }
-    }
-    // The pack, computed from --native's GGUF here (core::PackImage: the index and the expert table, dense.bin's bytes
-    // made as the loader reads them; nothing on disk).
-    {
-        const Clock::time_point t0 = Clock::now();
-        if (!lamina::core::PackImage::build(native_shards, pack_image, err)) {
-            std::fprintf(stderr, "lamina: %s\n", err.c_str());
-            return 1;
-        }
-        // the dequantized ones are rounded to the engine's form
-        // (UD-Q4_K_XL's Q8_0 projections; GSQ-RCO files have none)
-        size_t converted = 0, dequantized = 0;
-        for (const lamina::core::PackImage::Piece& p : pack_image.pieces()) {
-            converted += p.conv != lamina::core::PackImage::Conv::Copy;
-            dequantized += p.dequantized();
-        }
-        std::fprintf(stderr,
-                     "lamina: %s in %.0f ms: %zu float tensors (dense.bin %.0f MiB; %zu converted to the "
-                     "engine's form, %zu of them dequantized), %zu served from the GGUF\n",
-                     pack_image.where().c_str(), std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
-                     pack_image.pieces().size(), (double) pack_image.dense_bytes() / kMiB, converted, dequantized,
-                     pack_image.served());
     }
     const std::string pack_name = pack_image.where();
     // Where the experts live.  The pack keeps every quantized tensor in its GGUF form (the dense

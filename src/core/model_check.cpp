@@ -131,11 +131,10 @@ std::string dequant_problem(const std::string& name, const TensorInfo& t) {
 }
 
 // the experts as the run reads them: the pack (every tensor of a form or kernels, the routers and experts, the
-// rotation: PackImage::build), the layout for the CPU pool and the GPUs, each layer's kernels, the count and widths the
-// arena and the kernels take
+// rotation: PackImage::build, in `pack`), the layout for the CPU pool and the GPUs, each layer's kernels, the count
+// and widths the arena and the kernels take
 std::string flash_experts_problem(const std::vector<std::string>& shards, const ModelGeometry& g,
-                                  const FileCheckOptions& o) {
-    PackImage pack;
+                                  const FileCheckOptions& o, PackImage& pack) {
     std::string err;
     if (!PackImage::build(shards, pack, err)) return err;
     C::ExpertLayout lay;
@@ -298,7 +297,7 @@ FileCheckOptions file_check_options(const std::vector<std::string>& args) {
     return o;
 }
 
-std::string flash_file_problem(const std::vector<std::string>& shards, const FileCheckOptions& o) {
+std::string flash_file_problem(const std::vector<std::string>& shards, const FileCheckOptions& o, PackImage* out) {
     if (shards.empty()) return "--native MODEL.gguf is required";
     // the PLE table's file (generate.cpp, before the pack)
     if (o.ple_gguf.empty() && K::ple_table_shard(shards).empty())
@@ -313,16 +312,19 @@ std::string flash_file_problem(const std::vector<std::string>& shards, const Fil
     } catch (const std::exception& e) {
         return e.what();
     }
-    if (std::string e = flash_experts_problem(shards, g, o); !e.empty()) return e;
+    PackImage pack;
+    if (std::string e = flash_experts_problem(shards, g, o, pack); !e.empty()) return e;
     try {
         const GgufModel m(shards);
         if (std::string e = flash_dense_problem(m, g, o); !e.empty()) return e;
         if (std::string e = flash_ple_problem(m, g, shards, o); !e.empty()) return e;
         if (std::string e = flash_layers_problem(m, g); !e.empty()) return e;
-        if (o.mtp && g.n_mtp_layers > 0) return flash_mtp_problem(m, g);
+        if (o.mtp && g.n_mtp_layers > 0)
+            if (std::string e = flash_mtp_problem(m, g); !e.empty()) return e;
     } catch (const std::exception& e) {
         return e.what();
     }
+    if (out != nullptr) *out = std::move(pack);
     return {};
 }
 
