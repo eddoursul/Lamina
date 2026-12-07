@@ -248,7 +248,7 @@ private:
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
     float* sh_scratch_ = nullptr;
-    DeviceBuffer head_logits_;   // floats
+    DeviceBuffer head_logits_;   // floats: the exact head's row (none where the 2-bit copy picks)
     int64_t cap_ = 0, attn_scratch_floats_ = 0;
 };
 

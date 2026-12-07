@@ -56,6 +56,8 @@ namespace lamina::core {
 namespace {
 
 constexpr float EPS = 1e-6f;
+/// The rows the layer's rest runs (record_rest: row 0 alone), which its buffers and the head's logits hold
+constexpr int kRestRows = 1;
 static_assert(EPS == (float) lamina::core::kCompiledGeometry.rms_eps, "the model's RMS norm epsilon");
 using Clock = std::chrono::steady_clock;
 
@@ -226,7 +228,8 @@ bool MtpDrafter::load(const std::string& path, const ModelGeometry& g, SessionSt
     attn_scratch_floats_ = (int64_t) lamina::kernels::qsa_decode_attn_scratch_floats(cap_, s);
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
-    const uint64_t R2 = 2 * T;   // step/pos rows: T catch-up rows + up to T-2 chain steps
+    const uint64_t R2 = 2 * T;       // step/pos rows: T catch-up rows + up to T-2 chain steps
+    const uint64_t R1 = kRestRows;   // the rest's rows (the front's T)
     bool ok = io_.tok.alloc(T * 4 + 64) && io_.step.alloc(R2 * 4 * 4 + 64) && io_.pos.alloc(R2 * NH * 4 + 64) &&
               io_.row.alloc(64) && io_.out.alloc(T * 4 + 64) && io_.prob.alloc(T * 4 + 64);
     if (!ok) {
@@ -238,7 +241,7 @@ bool MtpDrafter::load(const std::string& path, const ModelGeometry& g, SessionSt
         step_ = b.take<int32_t>(R2 * 4);
         pos_ = b.take<int32_t>(R2 * NH);
         row_ = b.take<int32_t>(4);
-        ident_ = b.take<int32_t>(T * (uint64_t) cap_);
+        ident_ = b.take<int32_t>(R1 * (uint64_t) cap_);
         Rin_ = b.take<float>(T * HC * N);
         R_ = b.take<float>(T * HC * N);
         emb_ = b.take<float>(T * N);
@@ -248,43 +251,43 @@ bool MtpDrafter::load(const std::string& path, const ModelGeometry& g, SessionSt
         h2_ = b.take<float>(T * HC * N);
         mixed_ = b.take<float>(T * N);
         inj_ = b.take<float>(T * HC);
-        inj2_ = b.take<float>(T * HC);
+        inj2_ = b.take<float>(R1 * HC);
         lo_ = b.take<float>(T * (uint64_t) g.hc_lr);
         rs_ = b.take<float>(T * HC);
-        bo_ = b.take<float>(T * N);
+        bo_ = b.take<float>(R1 * N);
         grs_ = (float*) b.take<uint8_t>(lamina::kernels::fused_gr_scratch_bytes());
         xq_ = b.take<uint8_t>(lamina::kernels::native_q8_1_bytes((int) (NH * HD), 8));
-        qfull_ = b.take<float>(T * NH * 2 * HD);
-        qcur_ = b.take<float>(T * NH * HD);
+        qfull_ = b.take<float>(R1 * NH * 2 * HD);
+        qcur_ = b.take<float>(R1 * NH * HD);
         kcur_ = b.take<float>(T * NKV * HD);
         vcur_ = b.take<float>(T * NKV * HD);
-        attn32_ = b.take<float>(T * NH * HD);
+        attn32_ = b.take<float>(R1 * NH * HD);
         attn_scratch_ = b.take<float>((uint64_t) attn_scratch_floats_);   // the full layer runs one row at a time
-        logits_ = b.take<float>(T * (uint64_t) g.n_expert);
-        w_ = b.take<float>(T * K);
-        ids_ = b.take<int32_t>(T * K);
-        shared_ = b.take<float>(T * N);
-        parts_ = b.take<float>(T * K * N);
-        y_ = b.take<float>(T * N);
-        sample_ = b.take<float>(T * N);
-        hit_slot_ = b.take<int32_t>(T * K);
-        hit_dst_ = b.take<int32_t>(T * K);
-        grp_ptr_ = b.take<unsigned long long>(T * K);
-        grp_start_ = b.take<int32_t>(T * K + 1);
+        logits_ = b.take<float>(R1 * (uint64_t) g.n_expert);
+        w_ = b.take<float>(R1 * K);
+        ids_ = b.take<int32_t>(R1 * K);
+        shared_ = b.take<float>(R1 * N);
+        parts_ = b.take<float>(R1 * K * N);
+        y_ = b.take<float>(R1 * N);
+        sample_ = b.take<float>(R1 * N);
+        hit_slot_ = b.take<int32_t>(R1 * K);
+        hit_dst_ = b.take<int32_t>(R1 * K);
+        grp_ptr_ = b.take<unsigned long long>(R1 * K);
+        grp_start_ = b.take<int32_t>(R1 * K + 1);
         grp_counts_ = b.take<int32_t>(4);
-        hit_xq_ = b.take<uint8_t>(T * (N / 32) * kQ8_0Bytes);
-        hit_xs_ = b.take<float>(T * (N / 32));
-        nat_xq_ = b.take<uint8_t>(T * (N / 32) * kQ8_1Bytes);
+        hit_xq_ = b.take<uint8_t>(R1 * (N / 32) * kQ8_0Bytes);
+        hit_xs_ = b.take<float>(R1 * (N / 32));
+        nat_xq_ = b.take<uint8_t>(R1 * (N / 32) * kQ8_1Bytes);
         rseq_ = b.take<uint32_t>(4);
         rcount_ = b.take<unsigned>(4);
         hit_scratch_ = b.take<uint8_t>(
-            std::max<uint64_t>(lamina::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_ff),
-                               lamina::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)));
+            std::max<uint64_t>(lamina::kernels::moe_hit_grouped_scratch_bytes((int64_t) (R1 * K), g.n_ff),
+                               lamina::kernels::native_expert_scratch_bytes((int64_t) (R1 * K), g.n_ff)));
         sh_scratch_ = (float*) b.take<uint8_t>(lamina::kernels::shared_expert_scratch_bytes(g.n_ff));
-        out_ids_ = b.take<int32_t>(T + 4);
-        probs_ = b.take<float>(T + 4);
-        arg_scratch_ = b.take<uint8_t>(lamina::kernels::argmax_rows_scratch_bytes((int) T));
-        top_scratch_ = b.take<uint8_t>(lamina::kernels::row_top_prob_scratch_bytes((int) T));
+        out_ids_ = b.take<int32_t>(R1 + 4);
+        probs_ = b.take<float>(R1 + 4);
+        arg_scratch_ = b.take<uint8_t>(lamina::kernels::argmax_rows_scratch_bytes((int) R1));
+        top_scratch_ = b.take<uint8_t>(lamina::kernels::row_top_prob_scratch_bytes((int) R1));
     };
     Bump count;
     carve(count);
@@ -298,8 +301,8 @@ bool MtpDrafter::load(const std::string& path, const ModelGeometry& g, SessionSt
     carve(real);
     vram_ += count.used;
     {
-        std::vector<int32_t> id((size_t) (T * (uint64_t) cap_));
-        for (uint64_t t = 0; t < T; ++t)
+        std::vector<int32_t> id((size_t) (R1 * (uint64_t) cap_));
+        for (uint64_t t = 0; t < R1; ++t)
             for (int64_t i = 0; i < cap_; ++i) id[(size_t) (t * (uint64_t) cap_ + (uint64_t) i)] = (int32_t) i;
         cudaMemcpy(ident_, id.data(), id.size() * 4, cudaMemcpyHostToDevice);
     }
@@ -753,7 +756,9 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeEmbed& embed, const Nat
         err = "mtp: the main head holds part of the vocabulary and the draft layer has no draft head of its own";
         return false;
     }
-    if (head_logits_ == nullptr && !head_logits_.alloc((size_t) max_t_ * (size_t) n_vocab_ * sizeof(float))) {
+    // the exact head's logits (the 2-bit copy's pick needs none: record_rest)
+    if (proxy_ == nullptr && head_logits_ == nullptr &&
+        !head_logits_.alloc((size_t) kRestRows * (size_t) n_vocab_ * sizeof(float))) {
         err = "mtp: the draft logits do not fit";
         return false;
     }
@@ -887,7 +892,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     using namespace lamina::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
-    const int T = 1;
+    const int T = kRestRows;
     const int64_t N = g.n_embd, HC = g.hc, K = ss.k, NH = g.n_head, HD = g.head_dim;
     const QsaShapes s = lamina::kernels::qsa_shapes(g);
     const GrShapes gs{g.n_embd, g.hc};
