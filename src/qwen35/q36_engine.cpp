@@ -1344,7 +1344,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         // threads through pinned staging
         std::vector<lamina::core::Upload> jobs;
         for (Layer* L : all) {
-            CK(dmalloc(&L->blobs, L->stride * (size_t) ne + kWeightPad));
+            L->blobs = m.weights.take(L->stride * (size_t) ne + kWeightPad);
             CK(cudaMemset(L->blobs, 0, L->stride * (size_t) ne + kWeightPad));
             for (int64_t e = 0; e < ne; ++e) {
                 uint8_t* b = L->blobs + (size_t) e * L->stride;
@@ -1439,7 +1439,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     for (size_t li = 0; li < all.size(); ++li) {
         Layer& L = *all[li];
         if (mtp_only && &L != &m.mtp) {   // a main layer: every expert in VRAM, as in the all-in-VRAM placement
-            CK(dmalloc(&L.blobs, L.stride * (size_t) ne + kWeightPad));
+            L.blobs = m.weights.take(L.stride * (size_t) ne + kWeightPad);
             CK(cudaMemset(L.blobs, 0, L.stride * (size_t) ne + kWeightPad));
             std::vector<uint8_t> blob(L.L.bytes, 0);
             for (int64_t e = 0; e < ne; ++e) {
@@ -1455,7 +1455,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         for (int64_t e = 0; e < ne; ++e) expert_blob(L, e, L.hblobs + (size_t) e * L.stride);
         L.n_slots = S;
         if (S > 0) {
-            CK(dmalloc(&L.blobs, L.stride * (size_t) S + kWeightPad));
+            L.blobs = m.weights.take(L.stride * (size_t) S + kWeightPad);
             CK(cudaMemset(L.blobs, 0, L.stride * (size_t) S + kWeightPad));
             CK(cudaMemcpy(L.blobs, L.hblobs, L.stride * (size_t) S, cudaMemcpyHostToDevice));
         }

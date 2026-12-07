@@ -238,7 +238,8 @@ if(LAMINA_ENABLE_CUDA)
                                  src/platform/console_quit.cpp src/platform/slice_read.cpp src/platform/spill.cpp
                                  src/platform/notice.cpp src/platform/spawn.cpp
                                  src/core/disk_tier.cpp src/core/cuda_fault.cpp src/core/gguf_loader.cpp
-                                 src/core/graph_dump.cpp src/core/graph_capture.cpp src/core/device_memory.cpp)
+                                 src/core/graph_dump.cpp src/core/graph_capture.cpp src/core/device_memory.cpp
+                                 src/core/vmm.cpp src/core/weight_arena.cpp)
   target_include_directories(lamina_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # CUDA::cudart_static is PUBLIC because host translation units call the runtime: the .cu sources get cudart through
   # the CUDA language rules, a .cpp does not.
@@ -311,7 +312,7 @@ if(LAMINA_ENABLE_CUDA)
   add_library(lamina_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp
     src/core/prompt_cache.cpp src/core/adaptive_tier.cpp src/core/tier_gpu.cpp src/core/arena_place.cpp
-    src/core/split_head.cpp src/core/vmm.cpp src/core/gpu_select.cpp src/core/peer_link.cpp
+    src/core/split_head.cpp src/core/gpu_select.cpp src/core/peer_link.cpp
     src/core/peer_rules.cpp src/core/gpu_usable.cu src/core/pack_image.cpp
     src/core/control_vector.cpp src/core/model_check.cpp src/core/ggml_floats.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/embedded_profile.cpp)

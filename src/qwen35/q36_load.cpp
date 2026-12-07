@@ -28,7 +28,6 @@ namespace lamina::qwen35 {
 
 using lamina::GgmlType;
 using lamina::kMiB;
-using lamina::core::dmalloc;
 using lamina::core::Fatal;
 using lamina::core::ms_since;
 using Clock = std::chrono::steady_clock;
@@ -369,19 +368,12 @@ bool lora_target(Model& m, const std::string& name, const LoraMat**& slot, int& 
     return false;   // the routed experts, the router, the shared expert's gate, a tensor the model lacks
 }
 
-/// floats to the current GPU: in F32, or rounded to F16
-void* lora_upload(const std::vector<float>& v, bool f32) {
-    void* d = nullptr;
-    if (f32) {
-        CK(dmalloc(&d, v.size() * 4));
-        CK(cudaMemcpy(d, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
-        return d;
-    }
+/// floats to the current GPU, in `arena`: in F32, or rounded to F16
+void* lora_upload(lamina::core::WeightArena& arena, const std::vector<float>& v, bool f32) {
+    if (f32) return arena.copy(v.data(), v.size() * 4);
     std::vector<__half> h(v.size());
     for (size_t i = 0; i < v.size(); ++i) h[i] = __float2half_rn(v[i]);
-    CK(dmalloc(&d, h.size() * 2));
-    CK(cudaMemcpy(d, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
-    return d;
+    return arena.copy(h.data(), h.size() * 2);
 }
 
 /// --lora's files onto the loaded model: each pair checked against its product (llama.cpp's checks) and placed on the
@@ -427,8 +419,8 @@ bool load_loras(Model& m, const std::vector<LoraSpec>& specs, std::string& err) 
                 sg.rank_true = (float) rank;
                 sg.f32 = lora_f32(p);
                 CK(cudaSetDevice(dev));
-                sg.a = lora_upload(pa, sg.f32);
-                sg.b = lora_upload(pb, sg.f32);
+                sg.a = lora_upload(m.weights, pa, sg.f32);
+                sg.b = lora_upload(m.weights, pb, sg.f32);
                 ad.bytes += (pa.size() + pb.size()) * (sg.f32 ? 4 : 2);
                 LoraMat*& lm = made[slot];
                 if (lm == nullptr) {
@@ -494,7 +486,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     if (!lora_scan(lora_specs, m.g.n_layers, lora_cost, err)) return false;
     if (!plan_stages(m, gm, devs, split, ctx, ctx_auto, chunk, lora_cost, err)) return false;
     uint64_t bytes = 0;
-    const lamina::core::GgufLoader GL(gm);
+    const lamina::core::GgufLoader GL(gm, m.weights);
     std::map<int, std::vector<lamina::core::Upload>> uploads;   // each GPU's matrices, sent at the load's end
     auto find = [&](const std::string& name, size_t& s) { return GL.find(name, &s); };
     auto f32 = [&](const std::string& name) -> const float* {
@@ -555,7 +547,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
         y.sh_up = mat(L(l, "ffn_up_shexp.weight"));
         y.sh_down = mat(L(l, "ffn_down_shexp.weight"));
         y.sh_gate_inp = f32(L(l, "ffn_gate_inp_shexp.weight"));
-        CK(dmalloc(&y.router_ext, (size_t) (g.n_expert + 1) * g.n_embd * 4));
+        y.router_ext = reinterpret_cast<float*>(m.weights.take((size_t) (g.n_expert + 1) * g.n_embd * 4));
         CK(cudaMemcpy(y.router_ext, y.router, (size_t) g.n_expert * g.n_embd * 4, cudaMemcpyDeviceToDevice));
         CK(cudaMemcpy(y.router_ext + (size_t) g.n_expert * g.n_embd, y.sh_gate_inp, (size_t) g.n_embd * 4,
                       cudaMemcpyDeviceToDevice));
@@ -594,15 +586,14 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
         m.embd_rows = (int64_t) t->shape[1];   // (rows iq_embed_rows reads: qwen35_file_problem)
         m.embd_row = row_bytes(m.embd_type, (int64_t) t->shape[0]);
         const uint64_t nb = lamina::tensor_payload_bytes(*t);
-        uint8_t* d = nullptr;
-        CK(dmalloc(&d, nb));
+        uint8_t* d = m.weights.take(nb);
         uploads[m.stage_dev.front()].push_back({d, gm.shard(s).tensor_data(*t), nb});
         m.embd = m.embd_mtp = d;
         bytes += nb;
         if (m.has_mtp && m.stage_dev.size() > 1) {   // the MTP block embeds its tokens on
                                                      // the last stage's GPU: a copy there
             CK(cudaSetDevice(m.stage_dev.back()));
-            CK(dmalloc(&d, nb));
+            d = m.weights.take(nb);
             uploads[m.stage_dev.back()].push_back({d, gm.shard(s).tensor_data(*t), nb});
             m.embd_mtp = d;
             bytes += nb;

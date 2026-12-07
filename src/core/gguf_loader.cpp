@@ -42,12 +42,6 @@ bool tensor_floats(const lamina::TensorInfo& t, const uint8_t* src, std::vector<
     return true;
 }
 
-const float* floats_on_device(const std::vector<float>& h) {
-    float* d = dalloc<float>(h.size());
-    LAMINA_CK(cudaMemcpy(d, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
-    return d;
-}
-
 // (upstream PR #2673's form: one synchronous cudaMemcpy a matrix took the mapping's faults one at a time, UD-Q4_K_XL's
 // 2,975 MiB of dense matrices in ~1.5-2 s with the file cached)
 bool upload_parallel(const std::vector<Upload>& jobs, std::string& err) {
@@ -165,11 +159,7 @@ uint8_t* GgufLoader::device_bytes(const std::string& name, const lamina::TensorI
     const lamina::TensorInfo* t = nullptr;
     const uint8_t* src = host(name, &t);
     if (ti) *ti = t;
-    const uint64_t n = lamina::tensor_payload_bytes(*t);
-    uint8_t* d = dalloc<uint8_t>(n + kWeightPad);
-    LAMINA_CK(cudaMemcpy(d, src, n, cudaMemcpyHostToDevice));
-    LAMINA_CK(cudaMemset(d + n, 0, kWeightPad));
-    return d;
+    return arena.copy(src, lamina::tensor_payload_bytes(*t), kWeightPad);
 }
 
 uint8_t* GgufLoader::device_room(const std::string& name, std::vector<Upload>& jobs,
@@ -178,7 +168,7 @@ uint8_t* GgufLoader::device_room(const std::string& name, std::vector<Upload>& j
     const uint8_t* src = host(name, &t);
     if (ti) *ti = t;
     const uint64_t n = lamina::tensor_payload_bytes(*t);
-    uint8_t* d = dalloc<uint8_t>(n + kWeightPad);
+    uint8_t* d = arena.take(n + kWeightPad);
     LAMINA_CK(cudaMemset(d + n, 0, kWeightPad));   // (the tail apart from the copy: upload_parallel waits for it)
     jobs.push_back({d, src, n});
     return d;

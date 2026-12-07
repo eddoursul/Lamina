@@ -106,6 +106,9 @@ struct Layer {
 };
 
 struct Model {
+    /// its weights on each GPU (the dense ones, the experts' blocks, the adapters' pairs) in one range: the first
+    /// member, the last to go
+    lamina::core::WeightArena weights;
     lamina::core::ModelGeometry g;
     bool moe = true;                           // qwen35moe: the routed and shared experts; qwen35: a dense FFN
     std::shared_ptr<lamina::GgufModel> file;   // mapped until the experts are placed (after the engine's buffers)

@@ -1,7 +1,8 @@
 // tests/core/gguf_loader_test.cpp - gguf_loader.hpp over a synthetic GGUF: a tensor found by name (a missing one ends
 // the run: Fatal), its bytes from the mapping and from the read-ahead alike, its values as floats (F32 as stored, BF16
 // and F16 widened, Q8_0 scaled; another type refused), an expert's stride in whole blocks of both its types; with a GPU
-// its bytes on the device with kWeightPad zero bytes after them, and upload_parallel's copies.  CPU only without a GPU
+// its bytes on the device with kWeightPad zero bytes after them, and upload_parallel's copies, the weights one after
+// another in the arena's range (WeightArena, where the device has virtual memory management).  CPU only without a GPU
 // (that part skipped); well under a second.
 #include "gguf_fixture.hpp"
 #include "lamina/artifact/ggml_type.hpp"
@@ -111,7 +112,8 @@ int main() {
     fixture::write(path, {fixture::str("general.architecture", "test")}, ts);
     {
         const lamina::GgufModel model({path.string()});
-        GgufLoader ld(model);
+        WeightArena weights;
+        GgufLoader ld(model, weights);
 
         // by name
         const lamina::TensorInfo* t = ld.find("q8.weight");
@@ -191,6 +193,18 @@ int main() {
             for (size_t i = (size_t) nb; i < b2.size(); ++i) tail2 = tail2 && b2[i] == 0;
             check(c2 && std::memcmp(b2.data(), p2.data(), (size_t) nb) == 0 && tail2,
                   "device_room and upload_parallel: the bytes, then kWeightPad zero bytes");
+            // the arena: each weight 256 bytes aligned, past the one before it and its tail
+            const uint64_t past = (n + kWeightPad + 255) / 256 * 256;
+            if (vmm_available())
+                check(room == d + past, "the arena: the second weight 256-aligned past the first one's tail");
+            else std::printf("  (no virtual memory management: a cudaMalloc a weight)\n");
+            const std::vector<float> fh = ld.floats("f32.weight");
+            const float* fd = ld.f32("f32.weight");
+            std::vector<float> fb(fh.size(), -1.0f);
+            check(((uintptr_t) fd & 255) == 0 &&
+                      cudaMemcpy(fb.data(), fd, fb.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      std::memcmp(fb.data(), fh.data(), fh.size() * 4) == 0,
+                  "f32: the values in the arena, 256 bytes aligned");
             g_owned = nullptr;
         }
     }

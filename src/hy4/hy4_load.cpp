@@ -46,7 +46,6 @@ using Clock = std::chrono::steady_clock;
 
 #define CK(x) LAMINA_CK(x)
 using lamina::kWeightPad;   // zero bytes after each dense weight
-using lamina::core::dalloc;
 using lamina::core::Fatal;
 using lamina::core::heap_new;
 using lamina::core::hmalloc;
@@ -73,9 +72,9 @@ bool read_hy4p(const std::string& path, int64_t n_layers, int64_t n_dense, int64
 
 namespace {
 
-/// Rows of floats as a Q8_0 matrix on the device (ggml's quantizer's bytes, the rows over 8 threads; kWeightPad zero
-/// bytes after it)
-Mat q8_mat(const float* w, int64_t rows, int64_t cols) {
+/// Rows of floats as a Q8_0 matrix on the device, in `arena` (ggml's quantizer's bytes, the rows over 8 threads;
+/// kWeightPad zero bytes after it)
+Mat q8_mat(lamina::core::WeightArena& arena, const float* w, int64_t rows, int64_t cols) {
     Mat m;
     m.type = GgmlType::Q8_0;
     m.n_in = (int) cols;
@@ -83,13 +82,9 @@ Mat q8_mat(const float* w, int64_t rows, int64_t cols) {
     const size_t bytes = (size_t) rows * (size_t) (cols / 32) * kQ8_0Bytes;
     std::vector<uint8_t> q(bytes);
     lamina::kernels::cpu::quantize_q8_0_rows(w, rows, cols, q.data(), 8);
-    uint8_t* d = dalloc<uint8_t>(bytes + kWeightPad);
-    CK(cudaMemcpy(d, q.data(), bytes, cudaMemcpyHostToDevice));
-    CK(cudaMemset(d + bytes, 0, kWeightPad));
-    m.d = d;
+    m.d = arena.copy(q.data(), bytes, kWeightPad);
     return m;
 }
-using lamina::core::floats_on_device;
 
 struct Loader : lamina::core::GgufLoader {   // (the shared loader; this path's matrices made Q8_0)
     using GgufLoader::GgufLoader;
@@ -116,7 +111,7 @@ struct Loader : lamina::core::GgufLoader {   // (the shared loader; this path's 
         std::vector<float> f(n);
         if (t->type == GgmlType::F32) std::memcpy(f.data(), src, n * 4);
         else ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t*>(src), f.data(), (int64_t) n);
-        return q8_mat(f.data(), (int64_t) rows, m.n_in);
+        return q8_mat(arena, f.data(), (int64_t) rows, m.n_in);
     }
 };
 
@@ -172,7 +167,7 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
     m.turn_middle = (int32_t) gm.meta().find_string("tokenizer.ggml.tokens", "<\xEF\xBD\x9Chy_middle");
     m.turn_end = (int32_t) gm.meta().find_string("tokenizer.ggml.tokens", "<\xEF\xBD\x9Chy_end");
     const auto& g = m.g;
-    Loader L(gm);
+    Loader L(gm, m.weights);
     {   // the dense tensors: all but the routed experts, the Engram table and the MTP block when it is not loaded
         const std::string mtp = "blk." + std::to_string(g.n_layers) + ".";
         const bool keep_mtp = want_mtp && g.n_mtp > 0;
@@ -526,11 +521,11 @@ bool load_dfly(const std::string& path, Model& m, std::string& err) {
     };
     auto vec = [&](const std::string& name) -> const float* {
         read(name, 1);
-        return floats_on_device(v);
+        return m.weights.floats(v);
     };
     auto mat = [&](const std::string& name) -> Mat {
         read(name, 2);
-        return q8_mat(v.data(), sh[0], sh[1]);
+        return q8_mat(m.weights, v.data(), sh[0], sh[1]);
     };
     try {
         d.layers.resize(d.target.size());
@@ -576,8 +571,8 @@ bool load_dfly(const std::string& path, Model& m, std::string& err) {
                         kb[(size_t) ((h * lat + j) * nope + k)] = blk[(size_t) (k * lat + j)];
                 std::memcpy(vb.data() + (size_t) (h * vh * lat), blk + (size_t) (nope * lat), (size_t) (vh * lat) * 4);
             }
-            y.k_b = q8_mat(kb.data(), H * lat, nope);
-            y.v_b = q8_mat(vb.data(), H * vh, lat);
+            y.k_b = q8_mat(m.weights, kb.data(), H * lat, nope);
+            y.v_b = q8_mat(m.weights, vb.data(), H * vh, lat);
         }
         d.eh_proj = mat("mtp_fusion.eh_proj.weight");
         d.enorm = vec("mtp_fusion.enorm.weight");
