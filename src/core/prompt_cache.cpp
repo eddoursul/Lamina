@@ -864,7 +864,8 @@ void SequenceCache::clear() {
 size_t SequenceCache::shed() {
     if (!ram_spare || (parked_.size() == 0 && free_.empty())) return 0;
     const int64_t spare = ram_spare();
-    if (spare >= 0 || spare == ConversationCache::kNoRamLimit) return 0;
+    static_assert(ConversationCache::kNoRamLimit >= 0, "the RAM unread passes as above the reserve");
+    if (spare >= 0) return 0;
     std::vector<Seq> evicted;
     const size_t n = parked_.shed(spare, evicted);
     char why[96];
