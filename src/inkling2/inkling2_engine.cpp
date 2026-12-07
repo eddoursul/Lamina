@@ -735,15 +735,25 @@ void Engine::make_ram_experts() {
         uint8_t* const at = dalloc<uint8_t>(bytes + kWeightPad);
         size_t off = 0;
         xc->blob.assign(nl, std::vector<unsigned long long>(ne, 0));
+        // every copy queued at once (one submission where the arena is pinned in one block), then waited for
+        std::vector<void*> to;
+        std::vector<const void*> from;
+        std::vector<size_t> sizes;
         for (size_t l = 0; l < nl; ++l) {
             const Layer& L = m->layers[l];
             for (size_t x = 0; x < L.blob_h.size(); ++x) {
                 if (L.blob_h[x] == nullptr) continue;
-                CK(cudaMemcpy(at + off, L.blob_h[x], L.stride, cudaMemcpyHostToDevice));
+                to.push_back(at + off);
+                from.push_back(L.blob_h[x]);
+                sizes.push_back(L.stride);
                 xc->blob[l][x] = (unsigned long long) (uintptr_t) (at + off);
                 off += L.stride;
             }
         }
+        if (!lamina::core::copy_runs(to.data(), from.data(), sizes.data(), to.size(), m->arena_pages == nullptr,
+                                     xc->st))
+            CK(cudaGetLastError());
+        CK(cudaStreamSynchronize(xc->st));
         CK(cudaMemset(at + bytes, 0, kWeightPad));
         xc->ptr_h = hzero<unsigned long long>(n_ent);
         xc->ptr_d = dzero<unsigned long long>(n_ent);

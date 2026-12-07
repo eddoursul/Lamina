@@ -7,6 +7,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
+#include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/ggml_floats.hpp"
@@ -683,16 +684,27 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
             }
             y.slots = y.slot_vm->base();
             y.blob_h.assign((size_t) E, nullptr);
-            for (int64_t k = 0; k < E; ++k) {
-                const uint8_t* const blob = stage + (size_t) y.order[(size_t) k] * y.stride;
-                if (k < y.n_slots) {
-                    CK(cudaMemcpy(y.slots + (size_t) k * y.stride, blob, y.stride, cudaMemcpyHostToDevice));
-                } else {
-                    std::memcpy(arena_at, blob, y.stride);
-                    y.blob_h[(size_t) y.order[(size_t) k]] = arena_at;
-                    arena_at += y.stride;
-                }
+            // the slots' copies queued as one submission from the stage while the others' blobs go to RAM; the stage
+            // takes the next layer's experts once they landed
+            std::vector<void*> to;
+            std::vector<const void*> from;
+            for (int64_t k = 0; k < y.n_slots; ++k) {
+                to.push_back(y.slots + (size_t) k * y.stride);
+                from.push_back(stage + (size_t) y.order[(size_t) k] * y.stride);
             }
+            const std::vector<size_t> sizes(to.size(), y.stride);
+            lamina::core::Stream cs;
+            if (!to.empty() &&
+                (!cs.create(cudaStreamNonBlocking) ||
+                 !lamina::core::copy_runs(to.data(), from.data(), sizes.data(), to.size(), stage_pinned, cs.get())))
+                CK(cudaGetLastError());
+            for (int64_t k = y.n_slots; k < E; ++k) {
+                const int32_t e = y.order[(size_t) k];
+                std::memcpy(arena_at, stage + (size_t) e * y.stride, y.stride);
+                y.blob_h[(size_t) e] = arena_at;
+                arena_at += y.stride;
+            }
+            if (!to.empty()) CK(cudaStreamSynchronize(cs.get()));
             if (nc > 0)
                 CK(cudaMemset(y.slots + (size_t) y.n_slots * y.stride, 0,
                               (size_t) nc * lamina::core::vmm_granularity() - (size_t) y.n_slots * y.stride));
