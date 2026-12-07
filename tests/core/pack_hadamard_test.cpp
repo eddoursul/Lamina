@@ -1,7 +1,8 @@
 // tests/core/pack_hadamard_test.cpp - the pack's reading of prism.hadamard, the trellis experts' rotation (PackImage::
 // build): identity signs (read as +1s of the experts' input widths, a vector for every user of the fold) and explicit
-// ones of those widths build, an explicit set that lacks a width or holds none is refused.  A one-layer model of two
-// TQP5 experts at Flash-Next's widths, its three expert tensors folded (synthetic GGUFs, CPU only).
+// ones of those widths build, an explicit set that lacks a width or holds none is refused, and so is a block size other
+// than 128 (one past int's range too).  A one-layer model of two TQP5 experts at Flash-Next's widths, its three expert
+// tensors folded (synthetic GGUFs, CPU only).
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -35,12 +36,21 @@ fixture::Kv i32s(const std::string& key, const std::vector<int32_t>& v) {
     return fixture::raw(key, 9, b);
 }
 
+/// A uint64 metadata value (the fixture writes 32-bit integers alone)
+fixture::Kv u64(const std::string& key, uint64_t v) {
+    constexpr uint32_t kU64 = 10;   // a GGUF value type: uint64
+    std::vector<uint8_t> b(8);
+    std::memcpy(b.data(), &v, 8);
+    return fixture::raw(key, kU64, b);
+}
+
 /// prism.hadamard's keys: `mode` its sign mode, `widths` the widths of its sign vectors (explicit), each +1 and -1 in
-/// turn
-std::vector<fixture::Kv> rotation(const std::string& mode, const std::vector<uint64_t>& widths) {
+/// turn; its block size `block`
+std::vector<fixture::Kv> rotation(const std::string& mode, const std::vector<uint64_t>& widths,
+                                  uint64_t block = K::kHadamardBlock) {
     std::vector<fixture::Kv> kv{
         fixture::u32("prism.hadamard.version", 1),
-        fixture::u32("prism.hadamard.block_size", K::kHadamardBlock),
+        u64("prism.hadamard.block_size", block),
         fixture::str("prism.hadamard.transform", "normalized-sylvester-walsh-hadamard"),
         fixture::str("prism.hadamard.axis", "input-last-dimension"),
         fixture::str("prism.hadamard.sign_mode", mode),
@@ -126,6 +136,10 @@ int main() {
     expect("explicit signs without n_ff's", pack_error(p, rotation("explicit", {K::H}), signs), "sign vectors");
     expect("explicit signs, none given", pack_error(p, rotation("explicit", {}), signs), "sign vectors");
     expect("an unknown sign mode", pack_error(p, rotation("random", {}), signs), "an unknown sign mode");
+    // a block size past int's range (its cast was undefined), and one of 64
+    expect("a block of 2^40", pack_error(p, rotation("identity", {}, uint64_t(1) << 40), signs),
+           "a block of 1.09951e+12");
+    expect("a block of 64", pack_error(p, rotation("identity", {}, 64), signs), "a block of 64 values");
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     std::printf(bad == 0 ? "pack_hadamard_test: ok\n" : "pack_hadamard_test: %d failed\n", bad);

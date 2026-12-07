@@ -105,10 +105,16 @@ bool read_hadamard(const lamina::GgufFile& meta, int64_t n_layers, uint64_t n_em
         err = "prism.hadamard: an unknown version";
         return false;
     }
+    // the block size compared as read (a cast to int of a value past int's range is undefined): the kernels' registers
+    // and warps are cut for one
     const lamina::MetaValue* blk = meta.get("prism.hadamard.block_size");
-    const int block = blk != nullptr ? (int) blk->num() : 0;
-    if (block != kernels::cpu::kHadamardBlock) {   // the kernels' registers and warps are cut for it
-        err = "prism.hadamard: a block of " + std::to_string(block) + " values; this engine rotates 128";
+    const double read_block = blk != nullptr ? blk->num() : 0.0;
+    const int block = kernels::cpu::kHadamardBlock;
+    if (read_block != block) {
+        char got[32];
+        std::snprintf(got, sizeof got, "%g", read_block);
+        err =
+            std::string("prism.hadamard: a block of ") + got + " values; this engine rotates " + std::to_string(block);
         return false;
     }
     if (text("prism.hadamard.transform") != "normalized-sylvester-walsh-hadamard" ||
@@ -141,7 +147,8 @@ bool read_hadamard(const lamina::GgufFile& meta, int64_t n_layers, uint64_t n_em
         uint8_t bit = 0;
         for (const auto& r : roles)
             if (ends_with(n.s, r.suffix)) bit = r.bit;
-        const int64_t l = starts_with(n.s, "blk.") ? std::atoll(n.s.c_str() + 4) : -1;
+        const int64_t l =
+            starts_with(n.s, "blk.") ? std::strtoll(n.s.c_str() + 4, nullptr, 10) : -1;   // (past_trunk's)
         if (bit == 0 || l < 0 || l >= n_layers || (h.roles[(size_t) l] & bit) != 0) {
             err = "prism.hadamard folds " + n.s + "; this engine rotates the routed experts' inputs only, once each";
             return false;
