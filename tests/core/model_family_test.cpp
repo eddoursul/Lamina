@@ -3,7 +3,8 @@
 //   * the architecture guard accepts qwen4exp and qwen35moe and refuses anything else; the compiled kernels'
 //     guard (geometry_unsupported) refuses Qwen3.6's geometry and takes Flash-Next's;
 //   * geometry_from_gguf reads Qwen3.6-35B-A3B's real metadata values (hidden 2048, 40 + 1 MTP layers, 32 GDN V
-//     heads, conv 8192, no hyper-connections, no indexer) and Flash-Next's as exactly the compiled defaults;
+//     heads, conv 8192, no hyper-connections, no indexer) and Flash-Next's as exactly the compiled defaults, and
+//     refuses a key past kGeometryKeyMax by its name (before the products of it overflow);
 //   * the layout tables, on tiny files of either family: a complete file passes, a wrong shape, a missing tensor
 //     and (qwen35moe) a tensor the table does not name are refused, naming the tensor; a qwen35moe file without
 //     nextn_predict_layers (converted without its MTP block) is its trunk alone.
@@ -251,6 +252,29 @@ int main(int argc, char** argv) {
         const std::string er = ratios("ratios-f32.gguf", 6);
         check(er.find("compress_ratios must list one integer") != std::string::npos,
               "compress_ratios as f32 is refused, not read as zeros: " + er);
+        // a key past kGeometryKeyMax, refused before the products formed of it (2 * state * groups past int64, a
+        // block count of 2^63 less the MTP layer)
+        auto huge = [&](const char* key, uint64_t value) {
+            std::vector<Kv> kv = metadata("qwen35moe", kQwen36, 8);
+            for (Kv& k : kv)
+                if (k.key == std::string("qwen35moe.") + key) {
+                    std::vector<uint8_t> b(8);
+                    std::memcpy(b.data(), &value, 8);
+                    k = fixture::raw(k.key, 10, b);   // (a uint64)
+                }
+            const fs::path path = d.path / "huge.gguf";
+            fixture::write(path, kv, {});
+            lamina::core::ModelGeometry g;
+            int64_t k = 0;
+            std::string err;
+            return lamina::core::geometry_from_gguf(lamina::GgufFile(path.string()), g, k, err) ? std::string() : err;
+        };
+        std::string eh = huge("ssm.state_size", uint64_t(1) << 62);
+        check(eh.find("qwen35moe.ssm.state_size is out of range") != std::string::npos,
+              "an ssm.state_size of 2^62 is refused, naming the key: " + eh);
+        eh = huge("block_count", uint64_t(1) << 63);
+        check(eh.find("qwen35moe.block_count is out of range") != std::string::npos,
+              "a block_count of 2^63 is refused, naming the key: " + eh);
     }
     {
         // the geometry of the real models, from their metadata values

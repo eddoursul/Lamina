@@ -28,6 +28,10 @@
 
 namespace lamina::core {
 
+/// The most a geometry key may say (no model comes near): the products of three keys the geometry and its layout
+/// tables form stay within int64.
+inline constexpr int64_t kGeometryKeyMax = int64_t(1) << 24;
+
 /// Fills `g` (and `top_k`, the experts per token) from the metadata shard `meta`.  False with `err` when the
 /// architecture guard refuses the file or a key has an impossible value.
 inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, int64_t& top_k, std::string& err) {
@@ -37,10 +41,20 @@ inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, i
     const std::string p = lamina::architecture(meta) + ".";
     g = ModelGeometry{};
     g.family = family;
-    // a key the file carries replaces the default; `required` keys were checked present by the guard
+    char buf[256];
+    auto bad = [&](const char* what) {
+        std::snprintf(buf, sizeof buf, "%s: %s", meta.path().c_str(), what);
+        err = buf;
+        return false;
+    };
+    // a key the file carries replaces the default; `required` keys were checked present by the guard; one past
+    // kGeometryKeyMax (a negative one too) is refused before any product is formed of it
+    std::string past;
     auto num = [&](const char* key, int64_t& dst) {
-        if (const lamina::MetaValue* v = meta.get(p + key))
-            if (v->is_int()) dst = (int64_t) v->u;
+        if (const lamina::MetaValue* v = meta.get(p + key); v != nullptr && v->is_int()) {
+            if (v->u <= (uint64_t) kGeometryKeyMax) dst = (int64_t) v->u;
+            else if (past.empty()) past = p + key;
+        }
     };
     int64_t block_count = g.n_layers, key_length = g.head_dim, value_length = -1;
     num("block_count", block_count);
@@ -80,17 +94,12 @@ inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, i
         num("attention.indexer.head_count", g.idx_q_heads);
         num("attention.indexer.key_length", g.idx_key_dim);
     }
+    if (!past.empty()) return bad((past + " is out of range").c_str());
     g.n_layers = block_count - g.n_mtp_layers;
     g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
     if (const lamina::MetaValue* v = meta.get("tokenizer.ggml.tokens"))
         if (v->type == lamina::MetaType::ARRAY && v->count > 0) g.n_vocab = (int64_t) v->count;
 
-    char buf[256];
-    auto bad = [&](const char* what) {
-        std::snprintf(buf, sizeof buf, "%s: %s", meta.path().c_str(), what);
-        err = buf;
-        return false;
-    };
     if (g.n_layers <= 0 || g.n_embd <= 0 || g.n_head <= 0 || g.n_head_kv <= 0 || g.head_dim <= 0 ||
         (!dense && (g.n_expert <= 0 || top_k <= 0 || top_k > g.n_expert)) || g.n_ff <= 0 || g.ssm_state_size <= 0 ||
         g.ssm_k_heads <= 0 || g.ssm_v_heads <= 0 || g.ssm_d_conv <= 0 || g.qsa_interval < 2)
