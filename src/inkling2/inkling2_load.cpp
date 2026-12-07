@@ -119,13 +119,8 @@ struct Loader : lamina::core::GgufLoader {   // (the shared loader; this path's 
         uint64_t rows = 1;
         for (size_t i = 1; i < t->shape.size(); ++i) rows *= t->shape[i];
         m.n_out = (int) rows;
-        const bool takes = m.type == GgmlType::BF16
-                               ? m.n_in % 2 == 0
-                               : (K::native_mmvq_supported(m.type) || K::iq_supported(m.type)) &&
-                                     K::iq_row_bytes(m.type, m.n_in) * rows == lamina::tensor_payload_bytes(*t);
-        if (!takes) {
-            std::fprintf(stderr, "lamina: %s is %s with rows of %d values, which this path's kernels do not read\n",
-                         name.c_str(), t->type_name(), m.n_in);
+        if (const std::string e = lamina::inkling2::matrix_problem(name, *t); !e.empty()) {
+            std::fprintf(stderr, "lamina: %s\n", e.c_str());
             throw Fatal{1};
         }
         m.d = device_bytes(name);

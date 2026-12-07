@@ -510,18 +510,7 @@ std::string inkling2_file_problem(const GgufModel& m, const FileCheckOptions& o)
             bad = name + " is " + t->type_name() + ", which has no dequantizer here";
     };
     auto mat = [&](const std::string& name) {
-        const TensorInfo* t = find(name);
-        if (t == nullptr) return;
-        const int type = (int) t->type, n_in = (int) t->shape[0];
-        uint64_t rows = 1;
-        for (size_t i = 1; i < t->shape.size(); ++i) rows *= t->shape[i];
-        const bool takes = type == GgmlType::BF16 ? n_in % 2 == 0
-                                                  : (K::native_mmvq_supported(type) || K::iq_supported(type)) &&
-                                                        K::iq_row_bytes(type, n_in) * rows == tensor_payload_bytes(*t);
-        if (!takes)
-            bad = name + " is " + t->type_name() + " with rows of " + std::to_string(n_in) +
-                  " values, which this path's "
-                  "kernels do not read";
+        if (const TensorInfo* t = find(name)) bad = inkling2::matrix_problem(name, *t);
     };
     if (const TensorInfo* t = find("token_embd.weight"); t && !floats_readable(t->type))
         return std::string("token_embd.weight is ") + t->type_name() + ", which has no dequantizer here";
@@ -547,7 +536,9 @@ std::string inkling2_file_problem(const GgufModel& m, const FileCheckOptions& o)
         }
         if (l > 0) floats(p + "attn_res_query.weight");
         for (const char* n : {"ffn_res_query.weight", "ffn_norm.weight", "ffn_gate_inp.weight"}) floats(p + n);
-        if (m.find(p + "exp_probs_b.bias") != nullptr) floats(p + "exp_probs_b.bias");
+        // the optional ones where the file has them: the routing's bias, the experts' scales (load(): floats)
+        for (const char* n : {"exp_probs_b.bias", "ffn_gate_up_exps.scale", "ffn_down_exps.scale"})
+            if (m.find(p + n) != nullptr) floats(p + n);
         if (g.looped(l))
             for (int c = 0; c < inkling2::kCtrlCount; ++c) {
                 floats(inkling2::msg_query_at(g, l, c).first);
