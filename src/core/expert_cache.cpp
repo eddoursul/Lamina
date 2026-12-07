@@ -113,8 +113,8 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
     std::vector<uint16_t> raw((size_t) n_ranked * 2);
     if (list > 0) std::memcpy(raw.data(), bytes.data() + sizeof magic + sizeof hdr, list);
     for (uint32_t i = 0; i < n_ranked; ++i) {
-        const int32_t l = (int32_t) raw[(size_t) i * 2], e = (int32_t) raw[(size_t) i * 2 + 1];
-        if (l < 0 || l >= n_layers || e < 0 || e >= n_expert) {
+        const int32_t l = raw[(size_t) i * 2], e = raw[(size_t) i * 2 + 1];   // (16 bits each: never negative)
+        if (l >= n_layers || e >= n_expert) {
             char buf[256];
             std::snprintf(buf, sizeof buf, "read_expert_profile: pair %u is (layer %d, expert %d), out of range", i, l,
                           e);
