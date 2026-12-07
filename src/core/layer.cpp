@@ -71,6 +71,35 @@ std::vector<uint64_t> kv_row_bytes(KvFormat kv, uint64_t hd) {
     }
 }
 
+/// The state's K/V arrays of format `kv` at `a`, in kv_row_bytes' order; the other formats' pointers null.
+void bind_kv_arrays(QsaState& st, KvFormat kv, const std::vector<uint8_t*>& a) {
+    st.k_pool = st.v_pool = nullptr;
+    st.k_q = st.v_q = nullptr;
+    st.k_scale = st.v_scale = st.k_q4s = st.v_q4s = nullptr;
+    st.k_q4 = st.v_q4 = nullptr;
+    switch (kv) {
+        case KvFormat::Int8:
+            st.k_q = (int8_t*) a[0];
+            st.v_q = (int8_t*) a[1];
+            st.k_scale = (uint16_t*) a[2];
+            st.v_scale = (uint16_t*) a[3];
+            break;
+        case KvFormat::Q4:
+            st.k_q4 = a[0];
+            st.v_q4 = a[1];
+            st.k_q4s = (uint16_t*) a[2];
+            st.v_q4s = (uint16_t*) a[3];
+            break;
+        case KvFormat::K8V4:
+            st.k_q = (int8_t*) a[0];
+            st.k_scale = (uint16_t*) a[1];
+            st.v_q4 = a[2];
+            st.v_q4s = (uint16_t*) a[3];
+            break;
+        default: st.k_pool = (uint16_t*) a[0]; st.v_pool = (uint16_t*) a[1];
+    }
+}
+
 // ---- the elastic K/V (--kv-grow; after Niko1221/Strata 0.1.40): one VMM range per state, each pool array at a chunk
 // boundary in it, mapped in whole pages from the first cell on (the page table is the identity).  A state's range holds
 // its K/V arrays and the indexer's pooled keys; one more range holds the rotary tables, filled as they are mapped.
@@ -280,27 +309,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     }
     st.idx_pooled = (float*) a.back();
     a.pop_back();
-    switch (kv) {
-        case KvFormat::Int8:
-            st.k_q = (int8_t*) a[0];
-            st.v_q = (int8_t*) a[1];
-            st.k_scale = (uint16_t*) a[2];
-            st.v_scale = (uint16_t*) a[3];
-            break;
-        case KvFormat::Q4:
-            st.k_q4 = a[0];
-            st.v_q4 = a[1];
-            st.k_q4s = (uint16_t*) a[2];
-            st.v_q4s = (uint16_t*) a[3];
-            break;
-        case KvFormat::K8V4:
-            st.k_q = (int8_t*) a[0];
-            st.k_scale = (uint16_t*) a[1];
-            st.v_q4 = a[2];
-            st.v_q4s = (uint16_t*) a[3];
-            break;
-        default: st.k_pool = (uint16_t*) a[0]; st.v_pool = (uint16_t*) a[1];
-    }
+    bind_kv_arrays(st, kv, a);
     st.page_table = c.take<int32_t>((uint64_t) pages);
     st.n_pages = pages;
     st.max_cells = max_cells;
@@ -482,27 +491,7 @@ uint64_t qsa_state_prompt_init(const ModelGeometry& g, int64_t max_cells, int64_
         a.push_back(c.take_bytes(bytes));
         cudaMemsetAsync(a.back(), 0, (size_t) bytes, cs);
     }
-    switch (kv) {
-        case KvFormat::Int8:
-            st.k_q = (int8_t*) a[0];
-            st.v_q = (int8_t*) a[1];
-            st.k_scale = (uint16_t*) a[2];
-            st.v_scale = (uint16_t*) a[3];
-            break;
-        case KvFormat::Q4:
-            st.k_q4 = a[0];
-            st.v_q4 = a[1];
-            st.k_q4s = (uint16_t*) a[2];
-            st.v_q4s = (uint16_t*) a[3];
-            break;
-        case KvFormat::K8V4:
-            st.k_q = (int8_t*) a[0];
-            st.k_scale = (uint16_t*) a[1];
-            st.v_q4 = a[2];
-            st.v_q4s = (uint16_t*) a[3];
-            break;
-        default: st.k_pool = (uint16_t*) a[0]; st.v_pool = (uint16_t*) a[1];
-    }
+    bind_kv_arrays(st, kv, a);
     st.page_table = c.take<int32_t>((uint64_t) pages);
     st.n_pages = held;
     st.max_cells = max_cells;
