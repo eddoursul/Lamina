@@ -2045,7 +2045,7 @@ void FlashEngine::hook_verifier(lamina::core::Verifier& ver) {
     using lamina::core::PcieMode;
     ver.set_pcie_mode(rv.pcie_mode == "direct"   ? PcieMode::Direct
                       : rv.pcie_mode == "kernel" ? PcieMode::Kernel
-                                                 : PcieMode::Dma);   // dma, auto
+                                                 : PcieMode::Dma);
     bool prefetching = false;
     for (int t = 0; t < n_tiers; ++t)
         prefetching =

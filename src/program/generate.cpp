@@ -460,6 +460,10 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
         std::fprintf(stderr, "lamina: --expert-math must be fast or exact\n");
         return 2;
     }
+    if (!o.pcie_mode.empty() && o.pcie_mode != "kernel" && o.pcie_mode != "dma" && o.pcie_mode != "direct") {
+        std::fprintf(stderr, "lamina: --pcie-mode must be kernel, dma or direct\n");
+        return 2;
+    }
     // the profile serve mode fills the VRAM tiers from when none is named: Qwen3.8-Flash-Next's, built in
     if (o.serve && o.expert_profile.empty()) o.expert_profile = lamina::core::kBuiltinExpertProfile;
     return 0;

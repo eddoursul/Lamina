@@ -196,8 +196,8 @@ struct Options {
     /// the probe measured it - 0.55 at 20 GB/s or more (IQ3_S on an RTX 5070 Ti alone at x16: a round 30.3 ms
     /// against 31.8 at 0 and 32.6 at 0.8), else 0 (over an RTX 3090's x4 the CPU computes them sooner)
     double pcie_frac = -1.0;
-    std::string pcie_mode;   ///< "" (not given: kernel; direct on a GPU that shares the system's memory) | auto (dma) |
-                             ///< dma | kernel | direct
+    std::string pcie_mode;   ///< "" (not given: kernel; direct on a GPU that shares the system's memory) | dma |
+                             ///< kernel | direct
     /// Every `adapt_every` rounds, swap up to `adapt_swaps` of the most-routed missing experts into
     /// the VRAM tier in place of the least-routed resident ones (decayed counts).  0 = static residency.
     int adapt_every = 1;
