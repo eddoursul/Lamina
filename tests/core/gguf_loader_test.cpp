@@ -1,0 +1,199 @@
+// tests/core/gguf_loader_test.cpp - gguf_loader.hpp over a synthetic GGUF: a tensor found by name (a missing one ends
+// the run: Fatal), its bytes from the mapping and from the read-ahead alike, its values as floats (F32 as stored, BF16
+// and F16 widened, Q8_0 scaled; another type refused), an expert's stride in whole blocks of both its types; with a GPU
+// its bytes on the device with kWeightPad zero bytes after them, and upload_parallel's copies.  CPU only without a GPU
+// (that part skipped); well under a second.
+#include "gguf_fixture.hpp"
+#include "lamina/artifact/ggml_type.hpp"
+#include "lamina/core/gguf_loader.hpp"
+#include "lamina/core/run_owned.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace {
+
+namespace fs = std::filesystem;
+using lamina::GgmlType;
+
+int g_fail = 0;
+
+void check(bool ok, const std::string& what) {
+    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+    if (!ok) ++g_fail;
+}
+
+constexpr uint64_t kValues = 64;   // each float tensor's values: two Q8_0 blocks
+constexpr uint64_t kQ4K = 256;     // a Q4_K tensor's: one block
+
+/// IEEE half to float, written out here (the loader's f16_bits is what is checked)
+float half_ref(uint16_t h) {
+    const int sign = h >> 15, exp = (h >> 10) & 0x1f, man = h & 0x3ff;
+    float v;
+    if (exp == 0) v = std::ldexp((float) man, -24);
+    else if (exp == 31) v = man ? NAN : INFINITY;
+    else v = std::ldexp((float) (man | 0x400), exp - 25);
+    return sign ? -v : v;
+}
+float bf16_ref(uint16_t b) {
+    const uint32_t u = (uint32_t) b << 16;
+    float v;
+    std::memcpy(&v, &u, 4);
+    return v;
+}
+/// Equal as floats, NaN to NaN (a pattern's bytes make some)
+bool same(float a, float b) { return (std::isnan(a) && std::isnan(b)) || a == b; }
+
+/// The fixture's payload of `seed`, `n` bytes
+std::vector<uint8_t> payload(uint8_t seed, uint64_t n) {
+    std::vector<uint8_t> b((size_t) n);
+    for (uint64_t i = 0; i < n; ++i) b[(size_t) i] = fixture::pattern(seed, i);
+    return b;
+}
+
+/// What `floats` should give for a payload of `type`
+std::vector<float> expected(uint32_t type, const std::vector<uint8_t>& p) {
+    std::vector<float> v((size_t) kValues);
+    for (uint64_t i = 0; i < kValues; ++i) {
+        const uint16_t h = (uint16_t) (p[(size_t) (2 * i)] | (p[(size_t) (2 * i + 1)] << 8));
+        if (type == GgmlType::F32) std::memcpy(&v[(size_t) i], p.data() + 4 * i, 4);
+        else if (type == GgmlType::F16) v[(size_t) i] = half_ref(h);
+        else if (type == GgmlType::BF16) v[(size_t) i] = bf16_ref(h);
+    }
+    if (type == GgmlType::Q8_0)
+        for (uint64_t b = 0; b < kValues / 32; ++b) {
+            const uint8_t* blk = p.data() + b * lamina::kQ8_0Bytes;
+            const float d = half_ref((uint16_t) (blk[0] | (blk[1] << 8)));
+            for (int i = 0; i < 32; ++i) v[(size_t) (b * 32 + i)] = d * (float) (int8_t) blk[2 + i];
+        }
+    return v;
+}
+
+struct Named {
+    const char* name;
+    uint32_t type;
+    uint8_t seed;
+    uint64_t values;
+};
+constexpr Named kTensors[] = {{"f32.weight", GgmlType::F32, 1, kValues},
+                              {"f16.weight", GgmlType::F16, 2, kValues},
+                              {"bf16.weight", GgmlType::BF16, 3, kValues},
+                              {"q8.weight", GgmlType::Q8_0, 4, kValues},
+                              {"q4k.weight", GgmlType::Q4_K, 5, kQ4K}};
+
+uint64_t bytes_of(const Named& t) {
+    lamina::TensorInfo info;
+    info.shape = {t.values};
+    info.type = t.type;
+    return lamina::tensor_payload_bytes(info);
+}
+
+}   // namespace
+
+int main() {
+    using namespace lamina::core;
+    std::printf("gguf_loader_test\n");
+    std::error_code ec;
+    const fs::path dir = fs::temp_directory_path(ec) / "lamina-gguf-loader-test";
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    const fs::path path = dir / "model.gguf";
+    std::vector<fixture::Tensor> ts;
+    for (const Named& t : kTensors) ts.push_back({t.name, {t.values}, t.type, t.seed});
+    fixture::write(path, {fixture::str("general.architecture", "test")}, ts);
+    {
+        const lamina::GgufModel model({path.string()});
+        GgufLoader ld(model);
+
+        // by name
+        const lamina::TensorInfo* t = ld.find("q8.weight");
+        check(t != nullptr && t->type == GgmlType::Q8_0 && t->elements() == kValues, "a tensor found by name");
+        check(ld.has("f16.weight") && !ld.has("none.weight"), "has: one there, one not");
+        bool fatal = false;
+        try {
+            (void) ld.find("none.weight");
+        } catch (const Fatal& f) {
+            fatal = f.code == 1;
+        }
+        check(fatal, "a missing tensor ends the run (Fatal 1)");
+
+        // bytes and floats, from the mapping, then from the read-ahead, then the mapping's again
+        const auto bytes_and_floats = [&](const char* from) {
+            for (const Named& n : kTensors) {
+                const std::vector<uint8_t> p = payload(n.seed, bytes_of(n));
+                const uint8_t* h = ld.host(n.name);
+                check(h != nullptr && std::memcmp(h, p.data(), p.size()) == 0,
+                      std::string(n.name) + ": its bytes, " + from);
+            }
+            for (const Named& n : kTensors) {
+                if (n.type == GgmlType::Q4_K) continue;
+                const std::vector<float> got = ld.floats(n.name), want = expected(n.type, payload(n.seed, bytes_of(n)));
+                bool ok = got.size() == want.size();
+                for (size_t i = 0; ok && i < got.size(); ++i) ok = same(got[i], want[i]);
+                check(ok, std::string(n.name) + ": its values as floats, " + from);
+            }
+        };
+        bytes_and_floats("from the mapping");
+        std::string err;
+        const bool ahead = ld.read_ahead([](const std::string& name) { return name != "f32.weight"; }, 2, false, err);
+        check(ahead, "read ahead" + (err.empty() ? std::string() : ": " + err));
+        const uint8_t* mapped = model.shard(0).tensor_data(*model.find("f16.weight"));
+        check(ld.host("f16.weight") != mapped &&
+                  ld.host("f32.weight") == model.shard(0).tensor_data(*model.find("f32.weight")),
+              "a read-ahead tensor's bytes are its copy's, another's the mapping's");
+        bytes_and_floats("from the read-ahead");
+        ld.drop_ahead();
+        check(ld.host("f16.weight") == mapped, "dropped: the mapping's again");
+
+        // floats of another type refused
+        std::vector<float> h;
+        check(!tensor_floats(*model.find("q4k.weight"), ld.host("q4k.weight"), h), "Q4_K: no floats");
+
+        // an expert's stride: whole blocks of both types (Q4_K 144 bytes, Q8_0 34) and the alignment
+        check(expert_stride(GgmlType::Q4_K, GgmlType::Q8_0, 1000, 256) == 39168 &&
+                  expert_stride(GgmlType::Q4_K, GgmlType::Q4_K, 1440, 16) == 1440 &&
+                  expert_stride(GgmlType::Q4_K, GgmlType::Q4_K, 1441, 16) == 1584,
+              "an expert's stride in whole blocks of both its types");
+
+        int devices = 0;
+        if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
+            (void) cudaGetLastError();
+            std::printf("  (no CUDA device: the device part skipped)\n");
+        } else {
+            Owned owned;   // (the helpers' allocations, freed at its end)
+            g_owned = &owned;
+            const lamina::TensorInfo* ti = nullptr;
+            const uint8_t* d = ld.device_bytes("q8.weight", &ti);
+            const uint64_t n = lamina::tensor_payload_bytes(*ti);
+            std::vector<uint8_t> back((size_t) (n + kWeightPad), 0xff);
+            const bool copied = cudaMemcpy(back.data(), d, back.size(), cudaMemcpyDeviceToHost) == cudaSuccess;
+            const std::vector<uint8_t> p = payload(4, n);
+            bool tail = true;
+            for (size_t i = (size_t) n; i < back.size(); ++i) tail = tail && back[i] == 0;
+            check(copied && std::memcmp(back.data(), p.data(), (size_t) n) == 0 && tail,
+                  "device_bytes: the bytes, then kWeightPad zero bytes");
+            std::vector<Upload> jobs;
+            uint8_t* room = ld.device_room("bf16.weight", jobs);
+            check(jobs.size() == 1 && upload_parallel(jobs, err), "upload_parallel" + (err.empty() ? "" : ": " + err));
+            const uint64_t nb = bytes_of(kTensors[2]);
+            std::vector<uint8_t> b2((size_t) (nb + kWeightPad), 0xff);
+            const bool c2 = cudaMemcpy(b2.data(), room, b2.size(), cudaMemcpyDeviceToHost) == cudaSuccess;
+            const std::vector<uint8_t> p2 = payload(3, nb);
+            bool tail2 = true;
+            for (size_t i = (size_t) nb; i < b2.size(); ++i) tail2 = tail2 && b2[i] == 0;
+            check(c2 && std::memcmp(b2.data(), p2.data(), (size_t) nb) == 0 && tail2,
+                  "device_room and upload_parallel: the bytes, then kWeightPad zero bytes");
+            g_owned = nullptr;
+        }
+    }
+    fs::remove_all(dir, ec);
+    std::printf(g_fail == 0 ? "all passed\n" : "%d FAILED\n", g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

@@ -49,51 +49,14 @@ using fixture::Kv;
 using fixture::Tensor;
 const uint32_t F32 = 0;
 
-struct Dims {
-    uint64_t block_count, embd, heads, heads_kv, key_len, experts, used, ff, ff_sh, conv, state, groups, v_heads, inner,
-        interval, nextn, hc, hc_lr, idx_heads, idx_key;
-};
-// Qwen3.6-35B-A3B (unsloth/Qwen3.6-35B-A3B-MTP-GGUF, every quant) and Qwen3.8-Flash-Next, as their files say
-const Dims kQwen36 = {41, 2048, 16, 2, 256, 256, 8, 512, 512, 4, 128, 16, 32, 4096, 4, 1, 0, 0, 0, 0};
-const Dims kFlashNext = {48, 2560, 24, 2, 256, 512, 10, 640, 640, 4, 128, 16, 48, 6144, 4, 0, 4, 320, 4, 128};
+using fixture::Dims;
+using fixture::kFlashNext;
+using fixture::kNoKey;
+using fixture::kQwen36;
+using fixture::metadata;
 // tiny models of each family for the layout checks (every tensor F32, a few KB)
 const Dims kTiny36 = {5, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 1, 0, 0, 0, 0};
 const Dims kTinyFlash = {8, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 0, 2, 8, 2, 8};
-// a `nextn` the metadata does not carry (qwen35moe: no nextn_predict_layers key)
-const uint64_t kNoKey = ~0ull;
-
-std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab) {
-    const std::string p = std::string(arch) + ".";
-    std::vector<Kv> kv = {fixture::str("general.architecture", arch),
-                          fixture::u32(p + "block_count", d.block_count),
-                          fixture::u32(p + "embedding_length", d.embd),
-                          fixture::u32(p + "attention.head_count", d.heads),
-                          fixture::u32(p + "attention.head_count_kv", d.heads_kv),
-                          fixture::u32(p + "attention.key_length", d.key_len),
-                          fixture::u32(p + "attention.value_length", d.key_len),
-                          fixture::u32(p + "expert_count", d.experts),
-                          fixture::u32(p + "expert_used_count", d.used),
-                          fixture::u32(p + "expert_feed_forward_length", d.ff),
-                          fixture::u32(p + "expert_shared_feed_forward_length", d.ff_sh),
-                          fixture::u32(p + "ssm.conv_kernel", d.conv),
-                          fixture::u32(p + "ssm.state_size", d.state),
-                          fixture::u32(p + "ssm.group_count", d.groups),
-                          fixture::u32(p + "ssm.time_step_rank", d.v_heads),
-                          fixture::u32(p + "ssm.inner_size", d.inner),
-                          fixture::u32(p + "full_attention_interval", d.interval)};
-    if (std::string(arch) == "qwen35moe") {
-        if (d.nextn != kNoKey) kv.push_back(fixture::u32(p + "nextn_predict_layers", d.nextn));
-    } else {
-        kv.push_back(fixture::u32(p + "hyper_connection.count", d.hc));
-        kv.push_back(fixture::u32(p + "hyper_connection.low_rank", d.hc_lr));
-        kv.push_back(fixture::u32(p + "attention.indexer.head_count", d.idx_heads));
-        kv.push_back(fixture::u32(p + "attention.indexer.key_length", d.idx_key));
-    }
-    std::vector<std::string> tokens;
-    for (uint64_t i = 0; i < vocab; ++i) tokens.push_back("t" + std::to_string(i));
-    kv.push_back(fixture::str_array("tokenizer.ggml.tokens", tokens));
-    return kv;
-}
 
 /// The tensors the layout table of `g` names, as F32 fixtures.
 std::vector<Tensor> tensors_of(const lamina::core::ModelGeometry& g) {
