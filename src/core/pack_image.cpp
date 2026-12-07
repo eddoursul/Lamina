@@ -43,16 +43,6 @@ bool block_of(uint32_t type, uint64_t& elems, uint64_t& bytes) {
     return true;
 }
 
-/// A tensor's bytes: false for a type the pack cannot size or an element count that is not whole blocks.
-bool expected_bytes(const TensorInfo& t, uint64_t& out) {
-    uint64_t be = 0, bb = 0;
-    if (!block_of(t.type, be, bb)) return false;
-    const uint64_t n = t.elements();
-    if (n % be) return false;
-    out = n / be * bb;
-    return true;
-}
-
 /// The GGML type names (tools/gguf_reader.py's GGML_TYPES), for the messages.
 std::string type_str(uint32_t t) {
     static const char* const names[] = {
@@ -375,11 +365,9 @@ bool PackImage::build(const std::vector<std::string>& shards, PackImage& out, st
         const int64_t trunk = trunk_layers(model.meta());
         for (size_t s = 0; s < model.size(); ++s) {
             const GgufFile& g = model.shard(s);
-            const uint64_t payload = g.file_size() - g.data_start();
             for (const TensorInfo& t : g.tensors()) {
                 if (past_trunk(t.name, trunk)) continue;
-                uint64_t size = 0;
-                if (!expected_bytes(t, size) || t.offset > payload || size > payload - t.offset) {
+                if (!g.in_bounds(t)) {
                     err = file_name(g.path()) + ": unsupported or truncated tensor " + t.name;
                     return false;
                 }
@@ -437,9 +425,8 @@ bool PackImage::build(const std::vector<std::string>& shards, PackImage& out, st
             }
             uint64_t per[3] = {};
             for (int r = 0; r < 3; ++r) {
-                uint64_t bytes = 0;
-                if (!expected_bytes(*ts[r], bytes) || ts[r]->shape.size() != 3 ||
-                    (int64_t) ts[r]->shape[2] != n_expert) {
+                const uint64_t bytes = tensor_payload_bytes(*ts[r]);
+                if (bytes == 0 || ts[r]->shape.size() != 3 || (int64_t) ts[r]->shape[2] != n_expert) {
                     err = "layer " + std::to_string(l) + ": an expert tensor is not [*, *, " +
                           std::to_string(n_expert) + "] of whole blocks";
                     return false;
@@ -575,7 +562,7 @@ bool PackImage::build(const std::vector<std::string>& shards, PackImage& out, st
             p.name = t.name;
             p.shard = d.shard;
             p.type = t.type;
-            expected_bytes(t, p.src_bytes);
+            p.src_bytes = tensor_payload_bytes(t);
             p.src_off = model.shard(d.shard).data_start() + t.offset;
             p.off = at;
             const uint32_t to = d.form < 0 ? t.type : (uint32_t) d.form;

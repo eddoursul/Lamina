@@ -333,10 +333,8 @@ bool MtpDrafter::load_file(const std::string& path, const ModelGeometry& g, uint
               ", lamina.mtp.version " + std::to_string(kDraftLayerVersion) + ": tools/mtp_rt.py writes one)";
         return false;
     }
-    const uint64_t payload = f->file_size() - f->data_start();
     auto bytes_of = [&](const TensorInfo& t) -> uint64_t {   // 0: not a whole tensor of a known type inside the file
-        const uint64_t b = tensor_payload_bytes(t);
-        return b != 0 && t.offset <= payload && b <= payload - t.offset ? b : 0;
+        return f->in_bounds(t) ? tensor_payload_bytes(t) : 0;
     };
     const TensorInfo* gu = f->find("mlp.experts.gate_up_proj");
     const TensorInfo* dn = f->find("mlp.experts.down_proj");

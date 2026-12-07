@@ -457,10 +457,8 @@ bool locate_experts_gguf(const std::vector<std::string>& shards, const lamina::k
                 const std::string name = "blk." + std::to_string(l) + ".ffn_" + roles[r] + "_exps.weight";
                 size_t s = 0;
                 const lamina::TensorInfo* t = model.find(name, &s);
-                int be = 0, bb = 0;
                 if (t == nullptr || (int) t->type != (r < 2 ? fm.gu_type : fm.d_type) ||
-                    !lamina::block_geometry(t->type, be, bb) ||
-                    t->elements() / (uint64_t) be * (uint64_t) bb != per[r] * (uint64_t) lay.n_expert) {
+                    lamina::tensor_payload_bytes(*t) != per[r] * (uint64_t) lay.n_expert) {
                     err = "ArenaExpertSource: " + name +
                           " is missing from the model or differs from the pack's "
                           "native_experts.txt";

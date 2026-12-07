@@ -96,20 +96,9 @@ std::string ShardDirectory::check(const lamina::GgufFile& gguf) {
     // opened the file)
     const uint64_t payload = gguf.file_size() - gguf.data_start();
     for (const auto& tensor : gguf.tensors()) {
-        int block_elements = 0, block_bytes = 0;
-        uint64_t elements = 1;
-        if (tensor.shape.empty() || !lamina::block_geometry(tensor.type, block_elements, block_bytes) ||
-            tensor.shape[0] % (uint64_t) block_elements != 0)
-            return "native dense: invalid block geometry " + tensor.name;
-        for (uint64_t dimension : tensor.shape) {
-            if (!dimension || elements > (std::numeric_limits<uint64_t>::max)() / dimension)
-                return "native dense: invalid tensor extent " + tensor.name;
-            elements *= dimension;
-        }
-        const uint64_t blocks = elements / (uint64_t) block_elements;
-        if (blocks > (std::numeric_limits<uint64_t>::max)() / (uint64_t) block_bytes)
-            return "native dense: tensor byte count overflow " + tensor.name;
-        const uint64_t bytes = blocks * (uint64_t) block_bytes;
+        const uint64_t bytes = lamina::tensor_payload_bytes(tensor);
+        if (bytes == 0)   // a type without a block geometry, a row no block divides, no values or an overflow
+            return "native dense: invalid block geometry or extent " + tensor.name;
         if (tensor.offset > payload || bytes > payload - tensor.offset)
             return "native dense: truncated payload " + tensor.name;
     }
