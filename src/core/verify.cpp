@@ -48,6 +48,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <iterator>
 #include <tuple>
 
 namespace lamina::core {
@@ -95,15 +96,37 @@ bool native_of(const WeightRef* w, const std::string& name, std::string& err) {
 // whether a served projection reads its input as q8_1 rows (quant; MMVQ); a BF16 one reads the FP32 rows (MMVF)
 bool reads_q8(const WeightRef* w) { return w->native_type != GgmlType::BF16; }
 
+// --window-profile's stamps of a layer on the window's stream, each where the stage it names ends (kAtStart's: the gap
+// since the layer before's last stamp); then the ends of the branches beside, from the ring on: the shared expert's,
+// and each GPU tier's rows'
+enum LayerStamp : int {
+    kAtStart,
+    kAtMixerRead,   // the mixer's HC read
+    kAtMixer,
+    kAtFfnRead,   // the FFN's HC read
+    kAtRouter,    // the router, the ring and the hits
+    kAtExpertInputs,
+    kAtVramExperts,
+    kAtPcieWait,   // the wait for the PCIe share's plan
+    kAtPcieExperts,
+    kAtCpuWait,    // the wait for the CPU's rows
+    kAtTierWait,   // the wait for the GPU tiers' rows
+    kAtCombine,    // the rows gathered and combined
+    kAtHcWrite,    // the last HC write
+    kAtShared,     // the shared expert's branch
+    kAtTier,       // + t: GPU tier t's rows
+};
+constexpr int kLayerStamps = kAtShared;   // a layer's on the window's stream
+constexpr int kStamps = kAtTier + kMaxGpuTiers;
+// ... and the window's own (its row n_layers): its inputs and embeddings, the layers, the head, then one more stamp
+enum WindowStamp : int { kAtInputs, kAtEmbedded, kAtLayers, kAtHead, kAtStampCost };
+
 }   // namespace
 
 // --window-profile: GPU timestamps between the stages of every layer of the windows of one token group, a table for
 // each window size, rows [layer, then one for the window][stage], summed over the windows by mixer kind.
 class Verifier::WindowProfile {
 public:
-    // a layer's main-stream stages, then the ends of its shared expert's branch and of each GPU tier's rows' branch
-    static constexpr int kLayerStamps = 13, kStamps = kLayerStamps + 1 + kMaxGpuTiers;
-
     /// Every window size's stamps on the current device; false when they do not fit.
     bool alloc(int64_t n_layers) {
         n_layers_ = n_layers;
@@ -140,49 +163,51 @@ void Verifier::WindowProfile::add(int T, const ModelGeometry& g, int n_tiers) {
     for (int64_t l = 0; l < NL; ++l) {
         const unsigned long long* st = h_stamps_.data() + (size_t) l * kStamps;
         const int kind = is_qsa_layer(g, l) ? 1 : 0;
-        const unsigned long long before = l == 0 ? w[1] : (st - kStamps)[kLayerStamps - 1];
-        ns_[(size_t) kind * kStamps] += (double) (st[0] - before);
+        const unsigned long long before = l == 0 ? w[kAtEmbedded] : (st - kStamps)[kAtHcWrite];
+        ns_[(size_t) kind * kStamps + kAtStart] += (double) (st[kAtStart] - before);
         for (int i = 1; i < kLayerStamps; ++i) ns_[(size_t) kind * kStamps + i] += (double) (st[i] - st[i - 1]);
         // the shared expert's branch and the GPU tiers' rows', from the doorbell (they fork there) to their ends; a
         // branch that ended before the doorbell (a Q8_0 shared expert beside a rotation and a router) counts as none
-        const auto after_ring = [&](unsigned long long end) { return end > st[4] ? (double) (end - st[4]) : 0.0; };
-        ns_[(size_t) kind * kStamps + kLayerStamps] += after_ring(st[kLayerStamps]);
-        for (int t = 0; t < n_tiers; ++t)
-            ns_[(size_t) kind * kStamps + kLayerStamps + 1 + t] += after_ring(st[kLayerStamps + 1 + t]);
+        const auto after_ring = [&](unsigned long long end) {
+            return end > st[kAtRouter] ? (double) (end - st[kAtRouter]) : 0.0;
+        };
+        ns_[(size_t) kind * kStamps + kAtShared] += after_ring(st[kAtShared]);
+        for (int t = 0; t < n_tiers; ++t) ns_[(size_t) kind * kStamps + kAtTier + t] += after_ring(st[kAtTier + t]);
         {   // the wait for the CPU's rows, by bucket
-            const double us = (double) (st[9] - st[8]) / 1e3;
+            const double us = (double) (st[kAtCpuWait] - st[kAtPcieExperts]) / 1e3;
             int b = 0;
             while (b < kWaitBuckets - 1 && us >= kWaitEdges[b]) ++b;
             ++wait_hist_[kind][b];
         }
         ++layers_[kind];
     }
-    window_ns_[0] += (double) (w[1] - w[0]);
-    window_ns_[1] += (double) (w[3] - w[2]);
-    window_ns_[2] += (double) (w[3] - w[0]);
-    window_ns_[3] += (double) (w[4] - w[3]);
+    window_ns_[0] += (double) (w[kAtEmbedded] - w[kAtInputs]);
+    window_ns_[1] += (double) (w[kAtHead] - w[kAtLayers]);
+    window_ns_[2] += (double) (w[kAtHead] - w[kAtInputs]);
+    window_ns_[3] += (double) (w[kAtStampCost] - w[kAtHead]);
     ++windows_;
 }
 
 void Verifier::WindowProfile::print(int n_tiers) const {
     if (windows_ == 0) return;
-    static const char* const names[kStamps] = {"stamp gap",
-                                               "HC read, mixer",
-                                               "mixer",
-                                               "HC read, FFN",
-                                               "router, ring, hits",
-                                               "expert inputs",
-                                               "VRAM experts",
-                                               "wait for PCIe plan",
-                                               "PCIe experts",
-                                               "wait for CPU",
-                                               "wait for GPU tiers",
-                                               "rows + combine",
-                                               "last HC write",
-                                               "shared expert, beside",
-                                               "2nd GPU rows, beside",
-                                               "3rd GPU rows, beside",
-                                               "4th GPU rows, beside"};
+    static const char* const names[] = {"stamp gap",
+                                        "HC read, mixer",
+                                        "mixer",
+                                        "HC read, FFN",
+                                        "router, ring, hits",
+                                        "expert inputs",
+                                        "VRAM experts",
+                                        "wait for PCIe plan",
+                                        "PCIe experts",
+                                        "wait for CPU",
+                                        "wait for GPU tiers",
+                                        "rows + combine",
+                                        "last HC write",
+                                        "shared expert, beside",
+                                        "2nd GPU rows, beside",
+                                        "3rd GPU rows, beside",
+                                        "4th GPU rows, beside"};
+    static_assert(std::size(names) == kStamps, "a name a stamp");
     const double nw = (double) windows_;
     std::printf("%-24s GPU time over %lld windows, ms per window: inputs %.3f, head %.3f, whole window %.3f; "
                 "one stamp %.2f us (each stage below includes one; the branches \"beside\" run from the ring beside "
@@ -190,7 +215,7 @@ void Verifier::WindowProfile::print(int n_tiers) const {
                 "window profile", (long long) windows_, window_ns_[0] / nw / 1e6, window_ns_[1] / nw / 1e6,
                 window_ns_[2] / nw / 1e6, window_ns_[3] / nw / 1e3);
     std::printf("  %-22s %12s %12s %14s\n", "stage", "GDN us/layer", "QSA us/layer", "ms per window");
-    for (int i = 0; i < kLayerStamps + 1 + n_tiers; ++i) {
+    for (int i = 0; i < kAtTier + n_tiers; ++i) {
         const double a = ns_[(size_t) i], b = ns_[(size_t) kStamps + i];
         std::printf("  %-22s %12.1f %12.1f %14.3f\n", names[i], layers_[0] ? a / (double) layers_[0] / 1e3 : 0.0,
                     layers_[1] ? b / (double) layers_[1] / 1e3 : 0.0, (a + b) / nw / 1e6);
@@ -738,7 +763,7 @@ bool Verifier::WindowRecorder::shared(int64_t l, int grp) {
         return false;
     }
     if (beside) {
-        stamp(l, WindowProfile::kLayerStamps, ver.shs_);
+        stamp(l, kAtShared, ver.shs_);
         if (cudaEventRecord(ver.shjoin_, ver.shs_) != cudaSuccess ||
             cudaEventRecord(ver.sgjoin_, ver.sgs_) != cudaSuccess) {
             err = "verify: the shared expert's branch could not join";
@@ -751,7 +776,7 @@ bool Verifier::WindowRecorder::shared(int64_t l, int grp) {
 // ---------------------------------------------------------------- pre(l, group): up to the ring
 bool Verifier::WindowRecorder::pre(int64_t l, int grp) {
     const int tb = tb_[grp];
-    stamp(l, 0, cs);
+    stamp(l, kAtStart, cs);
     const LayerView v(wt, l);
     const char* pfx[2] = {"hc_attn_", "hc_ffn_"};
     HcHalf hw[2];   // the mixer's read, the FFN's
@@ -769,7 +794,7 @@ bool Verifier::WindowRecorder::pre(int64_t l, int grp) {
         pending = false;
     }
     hc_read(grp, hw[0], pending, ver.inj2_, ver.inj_, nullptr, nullptr, nullptr);
-    stamp(l, 1, cs);
+    stamp(l, kAtMixerRead, cs);
     float* xm = ver.mixed_ + tb * N;
     try {
         if (!(is_qsa_layer(g, l) ? qsa(l, grp, v, xm) : gdn(l, grp, v, xm))) return false;
@@ -777,16 +802,16 @@ bool Verifier::WindowRecorder::pre(int64_t l, int grp) {
         err = "verify layer " + std::to_string(l) + ": " + e.what();
         return false;
     }
-    stamp(l, 2, cs);
+    stamp(l, kAtMixer, cs);
     // the FFN read, and the next layer's estimated FFN input for the prediction (set_predict)
     const WeightRef* wn1 = predicts(l) ? need(LayerView(wt, l + 1), "hc_ffn_norm.weight", err) : nullptr;
     if (predicts(l) && !wn1) return false;
     hc_read(grp, hw[1], true, ver.inj_, ver.inj2_, corrects(l) ? ver.gate_ema_ + (size_t) l * HC * N : nullptr,
             wn1 != nullptr ? (const float*) wn1->data : nullptr,
             wn1 != nullptr ? ver.gate_ema_ + (size_t) (l + 1) * HC * N : nullptr);
-    stamp(l, 3, cs);
+    stamp(l, kAtFfnRead, cs);
     if (!router(l, grp, v, xm) || !ring_branches(l, grp)) return false;
-    stamp(l, 5, cs);
+    stamp(l, kAtExpertInputs, cs);
     return beside || shared(l, grp);
 }
 
@@ -1045,7 +1070,7 @@ bool Verifier::WindowRecorder::router(int64_t l, int grp, const LayerView& v, fl
         err = "verify layer " + std::to_string(l) + " router: " + e.what();
         return false;
     }
-    stamp(l, 4, cs);
+    stamp(l, kAtRouter, cs);
     return true;
 }
 
@@ -1070,7 +1095,7 @@ bool Verifier::WindowRecorder::ring_branches(int64_t l, int grp) {
                           ver.tier_peer_[t] ? nullptr : ver.io_.ymiss.d + (size_t) tb * K * N,
                           ver.hit_out_ + (size_t) tb * K * N, ver.list2_ + grp * ver.list2_stride_, (int) (n * K), N,
                           ver.g2s_[t], t);
-        stamp(l, WindowProfile::kLayerStamps + 1 + t, ver.g2s_[t]);
+        stamp(l, kAtTier + t, ver.g2s_[t]);
         if (!mark(ver.g2s_[t], ver.g2join_[grp][t])) return false;
     }
     if (!fork(ver.cps_, ver.cpfork_)) return false;
@@ -1184,11 +1209,11 @@ bool Verifier::WindowRecorder::post(int64_t l, int grp) {
     // has landed them in staging
     const Plan vram = plan_at(ver.dplan_ + (size_t) grp * (size_t) ver.plan_stride_);
     grouped(vram, vram.ptr, vram.start, vram.counts);
-    stamp(l, 6, cs);
+    stamp(l, kAtVramExperts, cs);
     Plan pcie;
     if (ver.pcie_share_) {
         wait_flag_ge(ver.io_.flagA.d, ring, cs);   // the pool published this group's PCIe share
-        stamp(l, 7, cs);
+        stamp(l, kAtPcieWait, cs);
         int32_t* pl = ver.plan_ + (size_t) grp * (size_t) ver.plan_stride_;
         copy_i32_from_mapped(pl, ver.io_.plan.d + (size_t) grp * (size_t) ver.plan_i32_, ver.plan_i32_, cs);
         pcie = plan_at(pl);
@@ -1201,14 +1226,14 @@ bool Verifier::WindowRecorder::post(int64_t l, int grp) {
         }
         grouped(pcie, pcie.ptr2, pcie.start2, pcie.counts + 2);
     } else {
-        stamp(l, 7, cs);
+        stamp(l, kAtPcieWait, cs);
     }
-    stamp(l, 8, cs);
+    stamp(l, kAtPcieExperts, cs);
     if (!wait(ver.cpjoin_[grp])) return false;   // the CPU's share is in the mapped rows
-    stamp(l, 9, cs);
+    stamp(l, kAtCpuWait, cs);
     for (int t = 0; t < ver.n_tiers_; ++t)   // the GPU tiers', in `hit_out`
         if (!wait(ver.g2join_[grp][t])) return false;
-    stamp(l, 10, cs);
+    stamp(l, kAtTierWait, cs);
     if (beside && (cudaStreamWaitEvent(cs, ver.shjoin_, 0) != cudaSuccess ||
                    cudaStreamWaitEvent(cs, ver.sgjoin_, 0) != cudaSuccess)) {
         err = "verify: the shared expert's branch could not join";
@@ -1225,7 +1250,7 @@ bool Verifier::WindowRecorder::post(int64_t l, int grp) {
         err = "verify layer " + std::to_string(l) + " combine: " + e.what();
         return false;
     }
-    stamp(l, 11, cs);
+    stamp(l, kAtCombine, cs);
     if (branches(l) && cudaStreamWaitEvent(cs, ver.join_, 0) != cudaSuccess) {
         err = "verify: the prediction branch could not join";
         return false;
@@ -1248,7 +1273,7 @@ bool Verifier::WindowRecorder::post(int64_t l, int grp) {
     } else if (l == g.n_layers - 1) {
         for (int t = tb; t < te; ++t) gr_write(Rt(t), ver.bo_ + t * N, ver.inj2_ + t * HC, hc_shape, Rt(t), cs);
     }
-    stamp(l, 12, cs);
+    stamp(l, kAtHcWrite, cs);
     return true;
 }
 
@@ -1315,10 +1340,10 @@ bool Verifier::WindowRecorder::head() {
 
 bool Verifier::WindowRecorder::record() {
     ver.groups_[T] = G;
-    stamp(g.n_layers, 0, cs);
+    stamp(g.n_layers, kAtInputs, cs);
     if (!inputs() || !ple_branch()) return false;
     embeddings();
-    stamp(g.n_layers, 1, cs);
+    stamp(g.n_layers, kAtEmbedded, cs);
     for (int grp = 0; grp < G; ++grp)
         if (!pre(0, grp)) return false;
     for (int64_t l = 0; l < g.n_layers; ++l)
@@ -1326,12 +1351,12 @@ bool Verifier::WindowRecorder::record() {
             if (!post(l, grp)) return false;
             if (l + 1 < g.n_layers && !pre(l + 1, grp)) return false;
         }
-    stamp(g.n_layers, 2, cs);
+    stamp(g.n_layers, kAtLayers, cs);
     if (!head()) return false;
     if (ver.host_rows_)
         copy_from_mapped(ver.io_.rows.d, ver.R_, (int64_t) T * HC * N, cs);   // a plain copy kernel, here to host
-    stamp(g.n_layers, 3, cs);
-    stamp(g.n_layers, 4, cs);   // right after the last: one stamp's own cost
+    stamp(g.n_layers, kAtHead, cs);
+    stamp(g.n_layers, kAtStampCost, cs);   // right after the last: one stamp's own cost
     return true;
 }
 
