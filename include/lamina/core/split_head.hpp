@@ -11,6 +11,7 @@
 #pragma once
 
 #include "lamina/core/cuda_owners.hpp"
+#include "lamina/core/native_head.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -28,9 +29,10 @@ public:
     SplitHead(const SplitHead&) = delete;
     SplitHead& operator=(const SplitHead&) = delete;
 
-    /// Rows [split, n_vocab) of `output.weight` in the model's shards on `device`, for windows of up to `max_t` tokens.
-    /// The device current before a call is current again after it.
-    bool init(int device, const std::vector<std::string>& shards, int64_t n_in, int64_t n_vocab, int64_t split,
+    /// Rows [split, n_vocab) of `head` (on `head_device`, every row of the vocabulary there yet: before its keep_rows)
+    /// copied to `device`, for windows of up to `max_t` tokens.  The device current before a call is current again
+    /// after it.
+    bool init(int device, const NativeHead& head, int head_device, int64_t n_in, int64_t n_vocab, int64_t split,
               int max_t, std::string& err);
     bool on() const { return dev_ >= 0; }
     int64_t split() const { return split_; }

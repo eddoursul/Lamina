@@ -1038,10 +1038,10 @@ int FlashEngine::make_host() {
             const int64_t split = (int64_t) ((1.0 - share) * (double) n_vocab) / 256 * 256;
             auto sh = std::make_unique<lamina::core::SplitHead>();
             std::string e2;
-            const bool ok = (rv.mtp.empty() || mtp.bind_head(&native_head, e2)) &&
-                            (rv.mtp.empty() || mtp.has_draft_head()) &&
-                            sh->init(rv.second_gpu, head_shards, g.n_embd, n_vocab, split, o.max_window(), e2) &&
-                            native_head.keep_rows(split, e2);
+            const bool ok =
+                (rv.mtp.empty() || mtp.bind_head(&native_head, e2)) && (rv.mtp.empty() || mtp.has_draft_head()) &&
+                sh->init(rv.second_gpu, native_head, rv.main_gpu, g.n_embd, n_vocab, split, o.max_window(), e2) &&
+                native_head.keep_rows(split, e2);
             if (ok) {
                 std::fprintf(stderr,
                              "lamina: the head's rows %lld-%lld on the second GPU (%.0f MiB), the "

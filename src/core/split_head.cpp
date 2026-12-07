@@ -1,7 +1,6 @@
 // src/core/split_head.cpp - see include/lamina/core/split_head.hpp.
 #include "lamina/core/split_head.hpp"
 
-#include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/graph_capture.hpp"
 #include "lamina/kernels/mapped_copy.hpp"
@@ -10,7 +9,6 @@
 #include "lamina/platform/cpu_arch.hpp"
 
 #include <chrono>
-#include <exception>
 
 namespace lamina::core {
 namespace {}   // namespace
@@ -21,9 +19,9 @@ SplitHead::~SplitHead() {
     if (s_ != nullptr) cudaStreamSynchronize(s_);   // its last part done before the owners give back what they hold
 }
 
-bool SplitHead::init(int device, const std::vector<std::string>& shards, int64_t n_in, int64_t n_vocab, int64_t split,
+bool SplitHead::init(int device, const NativeHead& head, int head_device, int64_t n_in, int64_t n_vocab, int64_t split,
                      int max_t, std::string& err) {
-    if (split <= 0 || split >= n_vocab || max_t < 1 || max_t > lamina::kernels::kVerifyMaxT) {
+    if (split <= 0 || split >= n_vocab || max_t < 1 || max_t > lamina::kernels::kVerifyMaxT || head.rows() != n_vocab) {
         err = "split head: bad arguments";
         return false;
     }
@@ -32,53 +30,43 @@ bool SplitHead::init(int device, const std::vector<std::string>& shards, int64_t
     n_in_ = n_in;
     split_ = split;
     rows_ = n_vocab - split;
+    type_ = head.type();
+    const uint64_t row = head.row_bytes();
+    bytes_ = row * (uint64_t) rows_;
     OnDevice scope(dev_);
-    try {
-        const lamina::GgufModel model(shards);
-        size_t at = 0;
-        const lamina::TensorInfo* t = model.find("output.weight", &at);
-        if (!t || !lamina::kernels::native_mmvq_supported((int) t->type)) {
-            err = "split head: output.weight is missing or not a native format";
-            return false;
+    const unsigned pm = cudaHostAllocPortable | cudaHostAllocMapped;
+    const size_t T = (size_t) max_t;
+    cudaError_t e = cudaSuccess;
+    const char* step = nullptr;
+    auto run = [&](const char* what, cudaError_t r) {
+        if (e == cudaSuccess && r != cudaSuccess) {
+            e = r;
+            step = what;
         }
-        type_ = (int) t->type;
-        const uint64_t row = lamina::kernels::native_mmvq_weight_bytes(type_, (int) n_in, 1);
-        bytes_ = row * (uint64_t) rows_;
-        const unsigned pm = cudaHostAllocPortable | cudaHostAllocMapped;
-        const size_t T = (size_t) max_t;
-        cudaError_t e = cudaSuccess;
-        const char* step = nullptr;
-        auto run = [&](const char* what, cudaError_t r) {
-            if (e == cudaSuccess && r != cudaSuccess) {
-                e = r;
-                step = what;
-            }
-        };
-        run("context", cudaFree(nullptr));
-        // (an owner whose step fails leaves that step's error as the thread's last)
-        auto made = [&](const char* what, bool ok) { run(what, ok ? cudaSuccess : cudaGetLastError()); };
-        made("stream", s_.create(cudaStreamNonBlocking));
-        made("its rows", w_.alloc(bytes_));
-        run("its rows",
-            cudaMemcpy(w_, model.shard(at).tensor_data(*t) + (uint64_t) split * row, bytes_, cudaMemcpyHostToDevice));
-        made("buffers", mixed_.alloc(T * (size_t) n_in * 4) && out_.alloc(T * (size_t) rows_ * 4) &&
-                            xq_.alloc(lamina::kernels::native_q8_1_bytes((int) n_in, max_t)) &&
-                            xil_.alloc(lamina::kernels::native_q8_1_il_bytes((int) n_in, max_t)) &&
-                            scratch_.alloc(lamina::kernels::argmax_rows_scratch_bytes(max_t)));
-        run("buffers", cudaMemset(scratch_, 0, lamina::kernels::argmax_rows_scratch_bytes(max_t)));
-        made("mapped", h_in_.alloc(T * (size_t) n_in * 4, pm) && h_hand_.alloc(64, pm) && h_done_.alloc(64, pm) &&
-                           h_idx_.alloc(T * 4 + 64, pm) && h_val_.alloc(T * 4 + 64, pm) &&
-                           h_bad_.alloc(T * 4 + 64, pm) && h_logits_.alloc(T * (size_t) rows_ * 4, pm));
-        if (e != cudaSuccess) {
-            err = std::string("split head: ") + step + ": " + cudaGetErrorString(e);
-            return false;
-        }
-        *h_hand_.as<uint32_t>() = 0;
-        *h_done_.as<uint32_t>() = 0;
-    } catch (const std::exception& x) {
-        err = std::string("split head: ") + x.what();
+    };
+    run("context", cudaFree(nullptr));
+    // (an owner whose step fails leaves that step's error as the thread's last)
+    auto made = [&](const char* what, bool ok) { run(what, ok ? cudaSuccess : cudaGetLastError()); };
+    made("stream", s_.create(cudaStreamNonBlocking));
+    made("its rows", w_.alloc(bytes_));
+    // from the main GPU's copy: through host memory where the cards have no peer access, a copy out and one in
+    run("its rows",
+        cudaMemcpyPeer(w_, dev_, (const uint8_t*) head.weights() + (uint64_t) split * row, head_device, bytes_));
+    run("its rows", cudaDeviceSynchronize());
+    made("buffers", mixed_.alloc(T * (size_t) n_in * 4) && out_.alloc(T * (size_t) rows_ * 4) &&
+                        xq_.alloc(lamina::kernels::native_q8_1_bytes((int) n_in, max_t)) &&
+                        xil_.alloc(lamina::kernels::native_q8_1_il_bytes((int) n_in, max_t)) &&
+                        scratch_.alloc(lamina::kernels::argmax_rows_scratch_bytes(max_t)));
+    run("buffers", cudaMemset(scratch_, 0, lamina::kernels::argmax_rows_scratch_bytes(max_t)));
+    made("mapped", h_in_.alloc(T * (size_t) n_in * 4, pm) && h_hand_.alloc(64, pm) && h_done_.alloc(64, pm) &&
+                       h_idx_.alloc(T * 4 + 64, pm) && h_val_.alloc(T * 4 + 64, pm) && h_bad_.alloc(T * 4 + 64, pm) &&
+                       h_logits_.alloc(T * (size_t) rows_ * 4, pm));
+    if (e != cudaSuccess) {
+        err = std::string("split head: ") + step + ": " + cudaGetErrorString(e);
         return false;
     }
+    *h_hand_.as<uint32_t>() = 0;
+    *h_done_.as<uint32_t>() = 0;
     return true;
 }
 
