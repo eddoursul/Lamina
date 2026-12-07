@@ -1,5 +1,7 @@
 #pragma once
 
+#include "lamina/core/cuda_owners.hpp"
+
 #include <cstdint>
 #include <set>
 #include <string>
@@ -51,7 +53,6 @@ private:
 class NativeDense {
 public:
     NativeDense() = default;
-    ~NativeDense();
     NativeDense(const NativeDense&) = delete;
     NativeDense& operator=(const NativeDense&) = delete;
     bool load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
@@ -64,7 +65,7 @@ public:
     size_t tensor_count() const { return weights_.size(); }
 
 private:
-    std::vector<void*> weights_;
+    std::vector<DeviceBuffer> weights_;
     uint64_t bytes_ = 0;
 };
 /// --hc-q8: the hyper-connection projections' down and up matrices (hc_attn_*, hc_ffn_*, output_hc_*) only in 8 bits:
@@ -75,7 +76,6 @@ private:
 class HcQ8 {
 public:
     HcQ8() = default;
-    ~HcQ8();
     HcQ8(const HcQ8&) = delete;
     HcQ8& operator=(const HcQ8&) = delete;
     bool load(const std::vector<std::string>& shards, WeightTable& table, std::string& err);
@@ -85,7 +85,7 @@ public:
     size_t matrices() const { return allocs_.size() / 2; }
     size_t stored_q8_0() const { return q8_0_; }   ///< of them taken as the GGUF stores them
 private:
-    std::vector<void*> allocs_;
+    std::vector<DeviceBuffer> allocs_;
     uint64_t bytes_ = 0;
     size_t q8_0_ = 0;
 };

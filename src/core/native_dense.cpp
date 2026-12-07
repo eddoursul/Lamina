@@ -106,17 +106,11 @@ std::string ShardDirectory::check(const lamina::GgufFile& gguf) {
 }
 
 namespace {
-struct DeviceFree {
-    void operator()(void* p) const {
-        if (p) cudaFree(p);
-    }
-};
-using DevicePtr = std::unique_ptr<void, DeviceFree>;
 struct Pending {
     WeightRef* ref;
     int type;
     uint64_t bytes;
-    DevicePtr data;
+    DeviceBuffer data;
 };
 }   // namespace
 
@@ -135,10 +129,6 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
         err = std::string("native dense: ") + error.what();
         return false;
     }
-}
-
-NativeDense::~NativeDense() {
-    for (void* p : weights_) cudaFree(p);
 }
 
 bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
@@ -193,10 +183,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 const auto bytes = native_dense_bytes(tensor.type, ref.ne0, ref.ne1);
                 // a zeroed tail: the prompt path's MMQ reads past the last row of a matrix whose rows are not whole
                 // 256-value steps (the shared expert's down projection, 640), and NaN times a zero input is NaN
-                void* allocation = nullptr;
-                auto status = cudaMalloc(&allocation, bytes + kWeightPad);
-                DevicePtr data(allocation);
-                if (status == cudaSuccess) status = cudaMemset((uint8_t*) data.get() + bytes, 0, kWeightPad);
+                DeviceBuffer data;
+                cudaError_t status = data.alloc(bytes + kWeightPad) ? cudaSuccess : cudaGetLastError();
+                if (status == cudaSuccess) status = cudaMemset(data.as<uint8_t>() + bytes, 0, kWeightPad);
                 if (status != cudaSuccess) {
                     err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status);
                     return false;
@@ -216,7 +205,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         for (auto& item : pending) {
             item.ref->native_data = item.data.get();
             item.ref->native_type = item.type;
-            weights_.push_back(item.data.release());
+            weights_.push_back(std::move(item.data));
         }
         bytes_ = total;
         return true;
@@ -238,10 +227,6 @@ bool HcQ8::names(const std::vector<std::string>& shards, std::set<std::string>& 
         err = std::string("hc q8: ") + error.what();
         return false;
     }
-}
-
-HcQ8::~HcQ8() {
-    for (void* p : allocs_) cudaFree(p);
 }
 
 bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err) {
@@ -280,13 +265,15 @@ bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std:
                 }
                 Job j{&t, &ref, tn == "Q8_0", tn == "F32" ? 0 : tn == "F16" ? 1 : 2};
                 const size_t n = (size_t) (ref.ne0 * ref.ne1);
-                if (cudaMalloc(&j.dq, n) != cudaSuccess || cudaMalloc(&j.ds, n / 32 * 2) != cudaSuccess) {
-                    if (j.dq) cudaFree(j.dq);
+                DeviceBuffer dq, ds;
+                if (!dq.alloc(n) || !ds.alloc(n / 32 * 2)) {
                     err = "hc q8: no VRAM for " + t.name;
                     return false;
                 }
-                allocs_.push_back(j.dq);
-                allocs_.push_back(j.ds);
+                j.dq = dq.get();
+                j.ds = ds.get();
+                allocs_.push_back(std::move(dq));
+                allocs_.push_back(std::move(ds));
                 jobs.push_back(j);
             }
             // a matrix at a time to each of up to 8 threads (one thread rounded IQ3_S's 194 BF16 matrices in 2 s)

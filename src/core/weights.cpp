@@ -1,6 +1,8 @@
 // src/core/weights.cpp - the dense-weight loader.  See the header.
 #include "lamina/core/weights.hpp"
 
+#include "lamina/core/cuda_owners.hpp"
+
 #include <cuda_runtime.h>
 #include <cinttypes>
 
@@ -93,18 +95,6 @@ bool pool_from(IndexLines& lines, const std::string& where, uint64_t& out, std::
     return true;
 }
 
-/// The pinned staging buffer the rows cross the bus through: pinned because a 5 GB pageable upload spends its time
-/// in the driver copying through a bounce buffer, and bounded by CHUNK rather than by the largest tensor.
-struct Staging {
-    void* p = nullptr;
-    Staging() = default;
-    Staging(const Staging&) = delete;   // (one owner of the buffer)
-    Staging& operator=(const Staging&) = delete;
-    ~Staging() {
-        if (p) cudaFreeHost(p);
-    }
-};
-
 /// `r`'s bytes from the pack to `dst` in the arena, CHUNK at a time through the pinned buffer `stage`.
 bool upload(const PackContents& pack, const IndexRow& r, uint8_t* dst, void* stage, std::string& err) {
     for (uint64_t done = 0; done < r.src_bytes;) {
@@ -181,8 +171,10 @@ bool WeightTable::load(const PackContents& pack, void* arena_base, uint64_t aren
             return false;
         }
 
-    Staging stage;
-    if (cudaHostAlloc(&stage.p, CHUNK, cudaHostAllocDefault) != cudaSuccess) {
+    // the pinned staging buffer the rows cross the bus through: pinned because a 5 GB pageable upload spends its time
+    // in the driver copying through a bounce buffer, and bounded by CHUNK rather than by the largest tensor
+    HostAlloc stage;
+    if (!stage.alloc(CHUNK, cudaHostAllocDefault)) {
         err = "cudaHostAlloc for the staging buffer failed";
         return false;
     }
@@ -208,7 +200,7 @@ bool WeightTable::load(const PackContents& pack, void* arena_base, uint64_t aren
                   " B in the arena";
             return false;
         }
-        if (!upload(pack, r, dst_base + r.dst_off, stage.p, err)) return false;
+        if (!upload(pack, r, dst_base + r.dst_off, stage, err)) return false;
         wr.data = dst_base + r.dst_off;
         table_[r.name] = wr;
     }
