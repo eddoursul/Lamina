@@ -22,6 +22,7 @@ namespace {
 
 namespace fs = std::filesystem;
 using lamina::GgmlType;
+using lamina::kWeightPad;
 
 int g_fail = 0;
 
