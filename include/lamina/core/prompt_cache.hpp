@@ -152,8 +152,8 @@ public:
     /// state the run has copied in (null: copied now).  `end`: a prompt's end, with the engine's output there
     /// (whole_prompt); a conversation keeps its last one.
     void checkpoint(int64_t pos, void* filled = nullptr, bool end = false);
-    /// Forgets every checkpoint, every parked conversation and the sessions' conversations, but for the tokens of
-    /// those in `busy` (bit s: session s decodes, its state still holding them).
+    /// Forgets every checkpoint, every parked conversation and the sessions' conversations, but for the cells and
+    /// pictures of those in `busy` (bit s: session s decodes, its state still holding them).
     void clear(uint64_t busy = 0);
     /// Session `s`'s state took non-finite logits: its conversation is not continued, nor is anything else the cache
     /// holds (it may be bad too), which the next begin() forgets (clear() with that begin()'s busy sessions).

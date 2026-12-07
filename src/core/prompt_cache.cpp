@@ -881,10 +881,12 @@ void SequenceCache::checkpoint(int64_t pos, void* filled, bool end) {
 void SequenceCache::clear(uint64_t busy) {
     drop_prepared();
     for (size_t s = 0; s < lives_.size(); ++s) {
-        std::vector<int64_t> held;   // (a session that decodes goes on: its tokens stay known)
-        if (((busy >> s) & 1) != 0) held.swap(lives_[s].tokens);
-        drop((int) s);
-        lives_[s].tokens.swap(held);
+        if (((busy >> s) & 1) == 0) {
+            drop((int) s);
+            continue;
+        }
+        release(lives_[s], -1);   // (a session that decodes goes on: its cells and their pictures stay known)
+        drop_file_of(lives_[s]);
     }
     for (Seq& s : parked_.drain()) release(s, -1);
 }
