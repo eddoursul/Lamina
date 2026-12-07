@@ -1,5 +1,6 @@
 #include "lamina/core/native_head.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
+#include "lamina/core/gguf_loader.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 
@@ -69,11 +70,12 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         }
         const uint64_t bytes = lamina::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
         DeviceBuffer weights;
-        if (!weights.alloc(bytes) ||
-            cudaMemcpy(weights, gguf.tensor_data(*tensor), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (!weights.alloc(bytes)) {
             err = std::string("native head upload: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
+        if (!upload_parallel({{weights.get(), gguf.tensor_data(*tensor), bytes}}, "native head upload", err))
+            return false;
         weights_ = std::move(weights);
         bytes_ = bytes;
         n_out_ = (int) n_out;
