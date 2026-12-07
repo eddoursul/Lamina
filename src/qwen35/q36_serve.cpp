@@ -1754,7 +1754,6 @@ int generate(Engine& E, const Model& m, Args& o) {
         return 2;
     }
     if (!follow.empty()) o.n_gen = std::min(o.n_gen, (int) follow.size());
-    FILE* ff = o.dump_full.empty() ? nullptr : std::fopen(o.dump_full.c_str(), "wb");
     std::vector<float> lg;
     std::vector<int32_t> gen;
     if (!o.emb_file.empty()) {
@@ -1771,6 +1770,17 @@ int generate(Engine& E, const Model& m, Args& o) {
         E.set_images(ir.rows, ir.cell_row, ir.mrope, (int64_t) prompt.size(), ir.delta);
         std::fprintf(stderr, "lamina: %zu picture(s), %zu rows, text after them at cell + %d\n", ir.imgs.size(),
                      ir.rows.size() / (size_t) m.g.n_embd, (int) ir.delta);
+    }
+    struct FileClose {
+        void operator()(std::FILE* f) const { std::fclose(f); }
+    };
+    std::unique_ptr<std::FILE, FileClose> ff;   // --dump-full-logits' file, closed at every return
+    if (!o.dump_full.empty()) {
+        ff.reset(std::fopen(o.dump_full.c_str(), "wb"));
+        if (!ff) {
+            std::fprintf(stderr, "lamina: --dump-full-logits: cannot write %s\n", o.dump_full.c_str());
+            return 2;
+        }
     }
     const auto t0 = Clock::now();
     E.process(prompt.data(), (int64_t) prompt.size(), [](int64_t) {});
@@ -1818,13 +1828,13 @@ int generate(Engine& E, const Model& m, Args& o) {
         gen.push_back(a);
         if (ff) {
             E.host_logits(lg);
-            std::fwrite(lg.data(), 4, lg.size(), ff);
+            std::fwrite(lg.data(), 4, lg.size(), ff.get());
         }
         if (i + 1 == o.n_gen) break;
         const int32_t nx = i < (int) forced.size() ? forced[(size_t) i] : a;
         E.process(&nx, 1, [](int64_t) {});
     }
-    if (ff) std::fclose(ff);
+    ff.reset();
     lamina::program::print_gen(gen);
     std::fprintf(stderr, "lamina: prompt %zu tokens in %.1f ms (%.1f tok/s), %zu generated in %.1f ms (%.1f tok/s)\n",
                  prompt.size(), pp_ms, prompt.size() / (pp_ms / 1000.0), gen.size(), ms_since(t1),
