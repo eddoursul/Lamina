@@ -119,7 +119,6 @@ int main() {
         held = cells_hold(st, g, kMax, cells);
         check(held, "every cell a new sequence's (" + std::to_string(cells) + " cells)");
         qsa_kv_elastic_release();
-        qsa_state_free(st);
         cudaFree(base);
         for (const VmmChunk h : g_stale) vmm_chunk_free(h);
         g_stale.clear();

@@ -240,10 +240,6 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     n += 16;
     // cos + sin tables (the elastic ones are in their own range)
     if (with_rope && !g_kv_elastic) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;
-    // the per-token counts (counts and aligned attention status)
-    n += lamina::kernels::qsa_step_bytes() + 16;
-    // pos_dev
-    n += (uint64_t) s.n_head * 4;
     return align_up16(n) + 256;
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st, const QsaState* share_rope,
@@ -344,17 +340,6 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.cos_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
         st.sin_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
     }
-    st.step = c.take<int32_t>((uint64_t) lamina::kernels::kStepCount);
-    st.attention_status = c.take<int32_t>(1);
-    st.pos_dev = c.take<int32_t>((uint64_t) s.n_head);
-    // the pinned staging the uploads copy FROM - see the note on `host_step` in the header
-    if (cudaHostAlloc((void**) &st.host_step, lamina::kernels::qsa_step_bytes() + sizeof(int32_t),
-                      cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-        cudaHostAlloc((void**) &st.host_pos, (size_t) s.n_head * 4, cudaHostAllocMapped | cudaHostAllocPortable) !=
-            cudaSuccess) {
-        return 0;   // the caller sees a zero byte count; a half-built state is worse than none
-    }
-    st.host_step[lamina::kernels::kStepCount] = 0;
     // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once, because the reference computes its
     // frequencies in float64 and reproducing that on device means double-precision `pow`/`cos` that need not
     // agree with the host's libm.  A table shorter than the sequence would have the rotation read past it.
@@ -371,11 +356,6 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) i;
     cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
     return c.used;
-}
-void qsa_state_free(QsaState& st) {
-    if (st.host_step != nullptr) cudaFreeHost(st.host_step);
-    if (st.host_pos != nullptr) cudaFreeHost(st.host_pos);
-    st.host_step = st.host_pos = nullptr;
 }
 std::vector<KvArray> qsa_kv_arrays(const QsaState& st, const ModelGeometry& g) {
     const uint64_t hd = (uint64_t) g.head_dim;

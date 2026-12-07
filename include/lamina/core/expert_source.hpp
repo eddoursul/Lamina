@@ -63,13 +63,6 @@ public:
         return false;
     }
 
-    /// Called once before the first expert of a layer.  A source that reads from disk wants to start the read
-    /// here so it overlaps the quantisation, and a prefetching one wants the ids.
-    virtual void begin_layer(int64_t layer, const int32_t* ids, int64_t k) {
-        (void) layer;
-        (void) ids;
-        (void) k;
-    }
     /// The DEVICE address of a pinned, mapped blob (the GPU can read it over PCIe), or null.
     virtual const uint8_t* device_alias(int64_t layer, int64_t expert) const {
         (void) layer;
@@ -148,10 +141,8 @@ struct ExpertDispatch {
     ExpertSource* src = nullptr;
     int64_t n_expert = lamina::kernels::cpu::NE;
 
-    /// Counters, for the driver to report rather than for control flow.
-    int64_t layers = 0;
-    int64_t experts = 0;
-    int64_t missing = 0;
+    /// The layer being dispatched (the window's ring sets it before each call).
+    int64_t layer = 0;
 
     /// The verify windows' routed experts a GPU held and those none held (the stats line).
     int64_t cache_hits = 0;
@@ -266,7 +257,6 @@ public:
     void close();
 
     bool mapped() const { return !layer_base_.empty(); }
-    int64_t blobs() const { return blobs_; }
     const uint8_t* blob(int64_t layer, int64_t expert) override;
     int64_t reads() const override { return reads_.load(std::memory_order_relaxed); }
     bool pinned(int64_t layer, int64_t expert) const override;
@@ -317,7 +307,6 @@ private:
     uint8_t* anon_lock_ = nullptr;
     uint64_t anon_lock_bytes_ = 0;
     int64_t pinned_layers_ = 0;   ///< layers [0, pinned_layers_) are page-locked and mapped
-    int64_t blobs_ = 0;
     int64_t n_expert_ = 0;
     std::atomic<int64_t> reads_{0};   ///< (a counter only; two threads can read blobs at once)
     std::string note_;

@@ -189,10 +189,8 @@ bool WeightTable::load(const PackContents& pack, void* arena_base, uint64_t aren
         wr.bytes = r.dst_bytes;
         wr.ne0 = r.ne0;
         wr.ne1 = r.ne1;
-        wr.elements = r.ne0 * (r.ne1 > 0 ? r.ne1 : 1);
         wr.kind = r.kind;
-        if (skipped[i]) {
-            wr.resident = false;
+        if (skipped[i]) {   // another form serves it: its metadata, `data` null
             table_[r.name] = wr;
             continue;
         }

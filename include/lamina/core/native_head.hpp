@@ -7,10 +7,9 @@
 
 namespace lamina::core {
 
-/// Opt-in native output projection. Uploads unchanged GGUF blocks once at startup and owns its
-/// activation scratch. The normal canonical head remains available for numerical A/B comparisons.
-/// Any type the native MMVQ takes (Q5_K in the Q2_0 / IQ3_XXS files, IQ4_XS in IQ2_XS, Q8_0 in
-/// UD-Q4_K_XL).  `load` takes the model's shards (lamina::gguf_split_paths).
+/// The output projection (`output.weight`): its GGUF blocks unchanged, uploaded once at the start, in any type the
+/// native MMVQ takes (IQ3_S's Q6_K, UD-Q4_K_XL's Q8_0).  The verify window's head and the draft layer's run it.
+/// `load` takes the model's shards (lamina::gguf_split_paths).
 class NativeHead {
 public:
     NativeHead() = default;
@@ -19,7 +18,6 @@ public:
     NativeHead& operator=(const NativeHead&) = delete;
 
     bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err);
-    bool run(const float* mixed, float* logits, void* stream, std::string& err) const;
     uint64_t weight_bytes() const { return bytes_; }
     bool loaded() const { return weights_ != nullptr; }
     /// The GGUF blocks, for the verify window's multi-column head.
@@ -30,16 +28,13 @@ public:
     /// The rows held: all of the vocabulary, or the first ones after keep_rows.
     int64_t rows() const { return n_out_; }
     /// Keeps rows [0, rows) (the rest of the head runs on another GPU: split_head.hpp) and frees the others' VRAM.
-    /// `run` then refuses: it would give part of a token's logits.
     bool keep_rows(int64_t rows, std::string& err);
 
 private:
     void* weights_ = nullptr;
-    void* scratch_ = nullptr;
     uint64_t bytes_ = 0;
-    int n_in_ = 0, n_out_ = 0;
+    int n_out_ = 0;
     int type_ = -1;
-    bool part_ = false;
 };
 
 /// `token_embd.weight` in its GGUF form (the IQ model files), in mapped pinned host memory: a row

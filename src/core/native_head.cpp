@@ -12,7 +12,6 @@
 namespace lamina::core {
 
 NativeHead::~NativeHead() {
-    if (scratch_) cudaFree(scratch_);
     if (weights_) cudaFree(weights_);
 }
 
@@ -33,7 +32,6 @@ bool NativeHead::keep_rows(int64_t rows, std::string& err) {
     weights_ = w;
     bytes_ = bytes;
     n_out_ = (int) rows;
-    part_ = true;
     return true;
 }
 
@@ -65,21 +63,16 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             return false;
         }
         void* weights = nullptr;
-        void* scratch = nullptr;
         cudaError_t status = cudaMalloc(&weights, bytes);
-        if (status == cudaSuccess) status = cudaMalloc(&scratch, lamina::kernels::native_q8_1_bytes((int) n_in, 1));
         if (status == cudaSuccess)
             status = cudaMemcpy(weights, gguf.tensor_data(*tensor), bytes, cudaMemcpyHostToDevice);
         if (status != cudaSuccess) {
-            if (scratch) cudaFree(scratch);
             if (weights) cudaFree(weights);
             err = std::string("native head upload: ") + cudaGetErrorString(status);
             return false;
         }
         weights_ = weights;
-        scratch_ = scratch;
         bytes_ = bytes;
-        n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
         return true;
@@ -87,34 +80,6 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         err = std::string("native head: ") + error.what();
         return false;
     }
-}
-
-bool NativeHead::run(const float* mixed, float* logits, void* stream, std::string& err) const {
-    if (part_) {
-        err = "native head: it holds part of the vocabulary (the rest is on the second GPU)";
-        return false;
-    }
-    if (!loaded() || !mixed || !logits || !stream) {
-        err = "native head requires loaded weights, device buffers and an explicit stream";
-        return false;
-    }
-    try {
-        if (type_ == 13) {
-            lamina::kernels::native_q5_k_f32(weights_, mixed, scratch_, logits, n_in_, n_out_, 1, stream);
-        } else {
-            lamina::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);
-            lamina::kernels::native_mmvq(type_, weights_, scratch_, logits, n_in_, n_out_, 1, stream);
-        }
-    } catch (const std::exception& error) {
-        err = std::string("native head launch: ") + error.what();
-        return false;
-    }
-    const cudaError_t status = cudaPeekAtLastError();
-    if (status != cudaSuccess) {
-        err = std::string("native head launch: ") + cudaGetErrorString(status);
-        return false;
-    }
-    return true;
 }
 
 // ======================================= THE NATIVE EMBEDDING =======================================

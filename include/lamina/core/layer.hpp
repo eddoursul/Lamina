@@ -28,8 +28,8 @@ class NativeEmbed;
 /// and V of rotated rows (q4_0) or INT8 K with 4-bit V (k8v4; kv_q4.hpp).
 enum class KvFormat : int { F16 = 0, Int8 = 1, Q4 = 2, K8V4 = 3 };
 
-/// THE PERSISTENT STATE OF ONE QSA LAYER FOR ONE SEQUENCE: the KV cache, the indexer's pooled keys, the rope
-/// tables, and the per-token step buffer.  None of it is scratch - it survives every token.
+/// THE PERSISTENT STATE OF ONE QSA LAYER FOR ONE SEQUENCE: the KV cache, the indexer's pooled keys and the rope
+/// tables.  None of it is scratch - it survives every token.
 ///
 /// `max_cells` is the sequence capacity the arena was sized for, and it fixes the rope table's length: a table
 /// shorter than the sequence would have a rotation read past it, which is a wrong rotation rather than a
@@ -64,26 +64,6 @@ struct QsaState {
 
     float* cos_tab = nullptr;   ///< (max_cells, n_rot/2), built on the HOST in float64; elastic: mapped as the K/V
     float* sin_tab = nullptr;
-
-    /// THE PER-TOKEN COUNTS, IN DEVICE MEMORY - the whole reason this layer can be a graph.  `qsa_step_fill`
-    /// computes all four from the position, so one H2D per token updates every count every kernel needs.
-    int32_t* step = nullptr;
-    int32_t* attention_status = nullptr;   ///< per-layer device status, captured D2H to host_step[kStepCount]
-    /// The rope positions, (n_head,) int32, all equal to the current position.  The rotation reads its
-    /// positions from the DEVICE, so a host scalar here would be an illegal access (and uncapturable).
-    int32_t* pos_dev = nullptr;
-
-    /// PINNED HOST STAGING AT FIXED ADDRESSES, and they are not an optimisation.  The uploads in `qsa_layer`
-    /// copy FROM these, so a CUDA graph captures the SOURCE POINTER - and the first version of the layer filled
-    /// a stack array and a local `std::vector` instead.  Those addresses are dead by the time the graph is
-    /// replayed, which is this project's own recorded pitfall ("graph inputs live at fixed addresses") walked
-    /// straight into: the replay would read whatever the stack held, and the step counts would be wrong in a way
-    /// that looks like a working token.
-    ///
-    /// Pinned as well as fixed, because a pageable source would make `cudaMemcpyAsync` a synchronous staged
-    /// copy and give back the overlap the doorbell protocol exists for.
-    int32_t* host_step = nullptr;   ///< (kStepCount + 1,) pinned; final element is attention status
-    int32_t* host_pos = nullptr;    ///< (n_head,) pinned
 };
 
 /// The format of the model's QSA layers (`--kv`): set before sizing and initializing the session.
@@ -99,16 +79,13 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
                          KvFormat kv = qsa_kv_format());
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope = nullptr, KvFormat kv = qsa_kv_format());
-/// Frees what qsa_state_init took outside `base`: the pinned step and position staging (an elastic state's range goes
-/// with qsa_kv_elastic_release).
-void qsa_state_free(QsaState& st);
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because the attention reads whatever the selection names.
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
 /// A state for the batched prompt path on another GPU (prefill/split.hpp), carved from `base`: the K/V pools
 /// for cells [first_page * page_size, max_cells) (the page table maps logical page p >= first_page to p - first_page,
 /// the pages before it to the first), with `indexer` the indexer's tail, spare key, pooled keys (for all max_cells)
-/// and block position.  Never elastic, no rotary tables, no per-token staging; the pools and the indexer zeroed on
+/// and block position.  Never elastic, no rotary tables; the pools and the indexer zeroed on
 /// `stream`.
 uint64_t qsa_state_prompt_bytes(const ModelGeometry& g, int64_t max_cells, int64_t first_page, bool indexer,
                                 KvFormat kv);

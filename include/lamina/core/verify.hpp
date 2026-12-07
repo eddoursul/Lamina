@@ -216,7 +216,7 @@ public:
     bool capture_all(std::string& err);
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0, ms_predict = 0;
-    int64_t windows = 0, predict_late = 0;
+    int64_t predict_late = 0;
     /// Per GPU tier: the layers whose rows came after the CPU's, and the host time from the CPU's rows to theirs.
     int64_t late2[kMaxGpuTiers] = {};
     double ms_late2[kMaxGpuTiers] = {};
@@ -383,7 +383,7 @@ private:
     float* tail_snap_ = nullptr;   // per QSA layer
     int32_t* sel_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *hit_out_ = nullptr;
-    int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;
+    int32_t* ids_ = nullptr;
     unsigned* ring_count_ = nullptr;   // verify_router's block counters: the layer's, the prediction's
     float* plogits_ = nullptr;         // the predictions' logits, by layer parity
     float* pw_ = nullptr;              // the next layer's router (prediction)
@@ -400,7 +400,7 @@ private:
     uint8_t* nat_xq_ = nullptr;   // q8_1 activations for a native pack's grouped experts
     DeviceBuffer xk_dev_;         // --expert-math exact: the window's Q8_K rows for the hits (their own allocation)
     void* hit_scratch_ = nullptr;
-    float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
+    float *head_mixed_ = nullptr, *head_logits_ = nullptr;
     uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' partials and counters
     int32_t* one_ = nullptr;           ///< device {1}: the n_keep of a one-token window, which commits itself
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;

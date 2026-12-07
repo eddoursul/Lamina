@@ -29,7 +29,7 @@
 //
 // **PROCESS CONSTANTS, SET ONCE BEFORE CAPTURE.**  A CUDA graph bakes kernel ARGUMENTS at capture
 // time, so the scaling must be fixed before `session_init` captures the layers - which is exactly
-// the constraint the per-token values already respect by living in device memory (`st.pos_dev`).
+// the constraint the per-token positions already respect by living in device memory (the window's staging).
 // `rope_scaling_set()` is called once from the engine's startup, after CLI and GGUF defaults meet,
 // before any graph exists.  There is deliberately no way to change it mid-process: the K already in
 // the cache is stored POST-RoPE, so a mid-run change would mix two scalings in one cache.

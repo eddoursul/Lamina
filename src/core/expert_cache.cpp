@@ -276,7 +276,6 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     n_expert_ = n_expert;
     blob_ = blob_bytes;
     next_free_ = 0;
-    fills_ = 0;
     return true;
 }
 
@@ -316,7 +315,6 @@ void ExpertCache::close() {
     n_expert_ = 0;
     blob_ = 0;
     next_free_ = 0;
-    fills_ = 0;
 }
 
 int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
@@ -343,26 +341,6 @@ const uint8_t* ExpertCache::device_slot(int32_t slot) const {
     if (slot < 0 || slot >= slots_) return nullptr;
     if (!off_.empty()) return base_ + off_[(size_t) slot];
     return base_ + (size_t) slot * (size_t) blob_;
-}
-
-bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream, std::string& err, int64_t bytes) {
-    const size_t n = (size_t) (bytes > 0 && bytes <= blob_ ? bytes : blob_);
-    uint8_t* dst = device_slot(slot);
-    if (dst == nullptr) {
-        err = "ExpertCache::fill_slot: slot " + std::to_string(slot) + " is outside 0.." + std::to_string(slots_ - 1);
-        return false;
-    }
-    if (host_blob == nullptr) {
-        err = "ExpertCache::fill_slot: the host blob is null";
-        return false;
-    }
-    const cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, (cudaStream_t) stream);
-    if (e != cudaSuccess) {
-        err = std::string("ExpertCache::fill_slot: ") + cudaGetErrorString(e);
-        return false;
-    }
-    ++fills_;
-    return true;
 }
 
 bool copy_blobs(void* const* dst, const void* const* src, const size_t* bytes, size_t n, void* stream) {
@@ -399,33 +377,6 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
         err = std::string("ExpertCache::fill_slot_blocking: ") + cudaGetErrorString(e);
         return false;
     }
-    ++fills_;
-    return true;
-}
-
-bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
-    const size_t n = (size_t) (bytes > 0 && bytes <= blob_ ? bytes : blob_);
-    uint8_t* dst = device_slot(slot);
-    if (dst == nullptr || host_blob == nullptr) {
-        err = dst == nullptr ? "ExpertCache::fill_slot_queued: slot outside the arena"
-                             : "ExpertCache::fill_slot_queued: the host blob is null";
-        return false;
-    }
-    const cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, (cudaStream_t) 0);
-    if (e != cudaSuccess) {
-        err = std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(e);
-        return false;
-    }
-    ++fills_;
-    return true;
-}
-
-bool ExpertCache::sync_queued(std::string& err) {
-    const cudaError_t e = cudaStreamSynchronize((cudaStream_t) 0);
-    if (e != cudaSuccess) {
-        err = std::string("ExpertCache::sync_queued: ") + cudaGetErrorString(e);
-        return false;
-    }
     return true;
 }
 
@@ -437,8 +388,7 @@ bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::strin
         return false;
     }
     // `cudaMemcpy` and not `cudaMemcpyAsync`: this is a startup check, and a check that can be read before it
-    // has happened is not a check.  It also synchronises the fills queued before it, which is what makes the
-    // comparison meaningful.
+    // has happened is not a check.
     std::vector<uint8_t> got((size_t) nb);
     const cudaError_t e = cudaMemcpy(got.data(), src, (size_t) nb, cudaMemcpyDeviceToHost);
     if (e != cudaSuccess) {

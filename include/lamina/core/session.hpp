@@ -21,8 +21,7 @@ struct SessionState {
     QsaState* qsa_states = nullptr;   ///< one per QSA layer
     void* qsa_state_arena = nullptr;
 
-    float* R = nullptr;   ///< the residual streams, (hc, n_embd)
-    int64_t k = 10;       ///< experts per token
+    int64_t k = 10;   ///< experts per token
 
     // ================================ THE PLE, AND IT IS SEQUENCE STATE ================================
     //
@@ -53,12 +52,11 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells);
 /// Carves `base` (DEVICE memory) into `s`, its rope table the current GPU's for the rope kernels (mrope.hpp's
 /// rope_table_set).  Returns the bytes used.
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s);
-/// Frees what session_init took outside `base`: the QSA states and their pinned staging, and its rope table's
+/// Frees what session_init took outside `base`: the QSA states and its rope table's
 /// registration (`base` stays the caller's, freed after it).
 void session_free(SessionState& s, const ModelGeometry& g);
-/// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
-/// from the reference's own `zeros()`.
-void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);
+/// Zeroes every layer's state, so a fresh sequence starts from the reference's own `zeros()`.
+void session_zero(SessionState& s, const ModelGeometry& g, void* stream);
 
 // ================================ prompt-cache checkpoints ================================
 //

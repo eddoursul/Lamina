@@ -52,7 +52,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (n_tok < 1 || n_tok > MAXT) {
         d.failed = true;
         d.fail = "a verify window has more tokens than the multi-token expert kernel takes";
-        d.fail_layer = d.layers;
+        d.fail_layer = d.layer;
         return;
     }
     if ((int64_t) d.act_multi.size() < n_tok) d.act_multi.resize((size_t) MAXT);
@@ -63,22 +63,20 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     static const bool ptrace = std::getenv("LAMINA_POOL_TRACE") != nullptr;
     auto pt = [&](const char* what, long long a = -1) {
         if (ptrace) {
-            std::fprintf(stderr, "pool trace: layer %lld %s %lld\n", (long long) d.layers, what, a);
+            std::fprintf(stderr, "pool trace: layer %lld %s %lld\n", (long long) d.layer, what, a);
             std::fflush(stderr);
         }
     };
     const auto c0 = std::chrono::steady_clock::now();
     pt("begin");
-    d.src->begin_layer(d.layers, ids, n_tok * k);
-    pt("begun");
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert)
-                d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
+                d.usage[(size_t) d.layer * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
     if (!d.routed.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert)
-                ++d.routed[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]];
+                ++d.routed[(size_t) d.layer * (size_t) d.n_expert + (size_t) ids[i]];
     // ---- who computes each routed entry.  Distinct experts in routing order: the ones the main GPU's
     // VRAM tier holds are its own (the window decides them itself, from the same residency), a GPU tier's when the
     // tiers take this layer, the last pcie_num/256 of the rest the PCIe share (published FIRST, so the GPU reads them
@@ -87,10 +85,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (n > 128) {
         d.failed = true;
         d.fail = "a verify window routes more than 128 entries";
-        d.fail_layer = d.layers;
+        d.fail_layer = d.layer;
         return;
     }
-    const int32_t* res = d.host_res != nullptr ? d.host_res + (size_t) d.layers * (size_t) d.n_expert : nullptr;
+    const int32_t* res = d.host_res != nullptr ? d.host_res + (size_t) d.layer * (size_t) d.n_expert : nullptr;
     auto in_vram = [&](int32_t e) { return res != nullptr && res[e] >= 0; };   // e in range
     int32_t kind[128];                                                         // per entry: -1 CPU, 0 VRAM,
                                                                                // 1 PCIe, 2 + t GPU tier t
@@ -100,9 +98,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     int32_t g2_slot[kMaxGpuTiers][128], g2_start[kMaxGpuTiers][129], g2_ent[kMaxGpuTiers][128];
     // the first tier that holds `e` or has prefetched it, and its slot there (-2 - p for prefetch slot p); -1: none
     auto tier_of = [&](int32_t e, int32_t& slot) -> int {
-        const size_t at = (size_t) d.layers * (size_t) d.n_expert + (size_t) e;
+        const size_t at = (size_t) d.layer * (size_t) d.n_expert + (size_t) e;
         for (int t = 0; t < NT; ++t) {
-            if (d.tiers[t].asleep && d.src->in_ram(d.layers, e)) {   // a sleeping tier's experts are the others'
+            if (d.tiers[t].asleep && d.src->in_ram(d.layer, e)) {   // a sleeping tier's experts are the others'
                 if (d.tiers[t].res[at] >= 0) ++d.tiers[t].slept;
                 continue;
             }
@@ -110,7 +108,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 slot = d.tiers[t].res[at];
                 return t;
             }
-            const int p = d.tiers[t].gpu->prefetched(d.layers, e);
+            const int p = d.tiers[t].gpu->prefetched(d.layer, e);
             if (p >= 0) {
                 slot = -2 - p;
                 return t;
@@ -143,11 +141,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         for (int q = 0; q < nd; ++q) {
             const int32_t e = ids[distinct[q]];
             if (e < 0 || e >= d.n_expert || in_vram(e)) continue;
-            miss_bytes += lay.blob_bytes(d.layers);
+            miss_bytes += lay.blob_bytes(d.layer);
             tier_q[q] = (int8_t) tier_of(e, slot_q[q]);
             if (tier_q[q] >= 0) {
-                tier_bytes += lay.blob_bytes(d.layers);
-                only_there = only_there || !d.src->in_ram(d.layers, e);
+                tier_bytes += lay.blob_bytes(d.layer);
+                only_there = only_there || !d.src->in_ram(d.layer, e);
             }
         }
         d.tier_used = tier_bytes > 0 && (only_there || miss_bytes >= d.tier_min_bytes);
@@ -160,7 +158,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const int32_t e = ids[distinct[q]];
         if (e >= 0 && e < d.n_expert && !in_vram(e) && !on_tier_now(q)) ++nmiss;
     }
-    const bool pcie_ok = P != nullptr && d.pcie_num > 0 && d.src->layer_mapped(d.layers);
+    const bool pcie_ok = P != nullptr && d.pcie_num > 0 && d.src->layer_mapped(d.layer);
     const int m = pcie_ok ? (nmiss * d.pcie_num) >> 8 : 0;
     int miss_rank = 0, fetches = 0;
     const uint8_t* dma_src[64];
@@ -181,8 +179,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     if (first_of[i] == i0) g2_ent[t][n2e[t]++] = (int32_t) i;
             } else {
                 if (pcie_ok && miss_rank >= nmiss - m && fetches < P->staging_cap && fetches < 64) {
-                    const uint8_t* src = d.src->blob(d.layers, e);
-                    if (src != nullptr && d.src->pinned(d.layers, e)) {
+                    const uint8_t* src = d.src->blob(d.layer, e);
+                    if (src != nullptr && d.src->pinned(d.layer, e)) {
                         kd = 1;
                         dma_src[fetches] = src;
                         pcie_i0[fetches] = i0;
@@ -214,11 +212,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
     }
     if (P != nullptr) {   // the PCIe groups: staging slot q, their entries in routing order
-        const uint64_t bb = lay.blob_bytes(d.layers);
+        const uint64_t bb = lay.blob_bytes(d.layer);
         int entries = 0;
         for (int q = 0; q < fetches; ++q) {
             const int64_t i0 = pcie_i0[q];
-            P->ptr2[q] = P->pcie_mode != 0 ? (unsigned long long) d.src->device_alias(d.layers, ids[i0])
+            P->ptr2[q] = P->pcie_mode != 0 ? (unsigned long long) d.src->device_alias(d.layer, ids[i0])
                                            : P->staging + (unsigned long long) q * (unsigned long long) bb;
             P->start2[q] = entries;
             for (int64_t i = i0; i < n; ++i)
@@ -250,12 +248,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         return xk != nullptr ? xk + (size_t) t * (size_t) d.plan->xk_stride
                              : d.nact_multi.data() + (size_t) t * kNativeActBytes;
     };
-    const int64_t W = lay.fmt[(size_t) d.layers].n_embd;            // a row's width: the experts' input and output
-    if (q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type, W))   // a Q2_0 pack: the Q2_0 kernels' activations
+    const int64_t W = lay.fmt[(size_t) d.layer].n_embd;            // a row's width: the experts' input and output
+    if (q2_native_kernels(lay.fmt[(size_t) d.layer].gu_type, W))   // a Q2_0 pack: the Q2_0 kernels' activations
         for (int64_t t = 0; t < n_tok; ++t) act_quant_any(x_f + (size_t) t * W, (int) W, d.act_multi[(size_t) t]);
     else if (xk == nullptr)
         for (int64_t t = 0; t < n_tok; ++t)
-            native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * W,
+            native_quant_act(lay.fmt[(size_t) d.layer], x_f + (size_t) t * W,
                              d.nact_multi.data() + (size_t) t * kNativeActBytes);
     const auto c2 = std::chrono::steady_clock::now();
     // job_of maps an expert to its job while they are built, and is all -1 again before this returns, failed or not:
@@ -275,7 +273,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (e < 0 || e >= d.n_expert) {
                 d.failed = true;
                 d.fail = "a routed expert id is out of range";
-                d.fail_layer = d.layers;
+                d.fail_layer = d.layer;
                 d.fail_expert = e;
                 release_jobs();
                 return;
@@ -293,13 +291,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             ++d.cache_refused;
             int16_t& jo = d.job_of[(size_t) e];
             if (jo < 0) {
-                const uint8_t* b = d.src->blob(d.layers, e);
+                const uint8_t* b = d.src->blob(d.layer, e);
                 if (b == nullptr) {
                     d.failed = true;
                     d.fail = "the expert source could not produce a blob";
-                    d.fail_layer = d.layers;
+                    d.fail_layer = d.layer;
                     d.fail_expert = e;
-                    ++d.missing;
                     release_jobs();
                     return;
                 }
@@ -335,14 +332,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         GpuPlanSink& S = *s.d->plan;
         // the layer's gate/up activations as the tiers' kernels take them: Q8_K rows under --expert-math exact on a
         // K-quant layer, else q8_1
-        const auto& nf = s.d->src->layout().fmt[(size_t) s.d->layers];
+        const auto& nf = s.d->src->layout().fmt[(size_t) s.d->layer];
         const bool xk = nf.gpu_gu_act() == GgmlType::Q8_K;
         const uint8_t* xa = xk ? S.xk : S.x1;
         const int64_t xs = xk ? S.xk_stride : (int64_t) (nf.n_embd / 32) * kQ8_1Bytes;
         for (int t = 0; t < s.d->n_tiers && s.ok; ++t) {   // (the last tier first measured within 1.4% either way)
             if (s.n_groups[t] <= 0) continue;
             s.ok = xa != nullptr &&
-                   s.d->tiers[t].gpu->submit(s.d->layers, xa, xs, s.n_tok, s.k, s.slots[t], s.starts[t], s.entries[t],
+                   s.d->tiers[t].gpu->submit(s.d->layer, xa, xs, s.n_tok, s.k, s.slots[t], s.starts[t], s.entries[t],
                                              s.n_groups[t], S.tier_out[t] != nullptr ? S.tier_out[t] : s.out,
                                              S.tier_flag[t], S.ring, s.d->tier_err);
             if (s.ok) S.tier_ring[t] = S.ring;
@@ -361,12 +358,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const char* v = std::getenv("LAMINA_POOL_FUSED");
         return v == nullptr || std::atoi(v) != 0;
     }();
-    if (pool_fused) d.pool->run_fused_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs, submit2, &s2);
-    else d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs, submit2, &s2);
+    if (pool_fused) d.pool->run_fused_native(lay.fmt[(size_t) d.layer], d.jobs_multi.data(), njobs, submit2, &s2);
+    else d.pool->run_split_multi_native(lay.fmt[(size_t) d.layer], d.jobs_multi.data(), njobs, submit2, &s2);
     if (!s2.ok) {
         d.failed = true;
         d.fail = d.tier_err.c_str();
-        d.fail_layer = d.layers;
+        d.fail_layer = d.layer;
         return;
     }
     const auto c4 = std::chrono::steady_clock::now();
@@ -377,8 +374,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.ms_jobs += ms(c2, c3);
     d.ms_run += ms(c3, c4);
     d.multi_misses += njobs;
-    ++d.layers;
-    d.experts += n_tok * k;
 }
 
 void expert_prefetch_multi(ExpertDispatch& d, int64_t layer, const int32_t* ids, const float* w, int64_t n_tok,
@@ -822,7 +817,6 @@ bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, st
         }
     }
 #endif
-    blobs_ = n_layers * n_expert;
     n_expert_ = n_expert;
     reads_ = 0;
     gib_per_s_ = st.gib_per_second();
@@ -856,7 +850,6 @@ void ArenaExpertSource::close() {
     }
     layer_base_.clear();
     layer_dev_.clear();
-    blobs_ = 0;
     n_expert_ = 0;
     idx_.clear();
     blk_.clear();

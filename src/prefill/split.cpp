@@ -855,7 +855,6 @@ bool PromptSplit::begin(const std::vector<Region>& regions, int64_t chunk, int64
             r.native_data = x.bytes[1] ? t.w_base + x.off[1] : nullptr;
             r.hc_codes = x.bytes[2] ? (const int8_t*) (t.w_base + x.off[2]) : nullptr;
             r.hc_scales = x.bytes[3] ? (const uint16_t*) (t.w_base + x.off[3]) : nullptr;
-            r.native_q8_1 = nullptr;
             t.wt2.put(x.name, r);
         }
         if (t.last && m.mtp != nullptr) {

@@ -48,8 +48,7 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells) {
     if (g.n_qsa_layers() > 0)
         n += qsa_state_bytes(g, max_cells, true) +
              (uint64_t) (g.n_qsa_layers() - 1) * qsa_state_bytes(g, max_cells, false);
-    n += align_up((uint64_t) g.hc * g.n_embd * 4, SESSION_STATE_ALIGN);   // R
-    n += ple_hist_bytes(g);                                               // the PLE's NG_HIST normalized history rows
+    n += ple_hist_bytes(g);   // the PLE's NG_HIST normalized history rows
     return align_up(n, SESSION_STATE_ALIGN) + 4096;
 }
 
@@ -75,8 +74,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()];
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
-    // a layer whose pinned RAM could not be had (KV streaming's host copy) is half-built: going on would have the
-    // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
+    // a layer whose elastic range could not be had is half-built: the session fails here
     for (int64_t i = 0; i < g.n_qsa_layers(); ++i)
         if (qsa_state_init(g, max_cells, qp + (i == 0 ? 0 : first + (uint64_t) (i - 1) * rest), s.qsa_states[i],
                            i == 0 ? nullptr : &s.qsa_states[0]) == 0)
@@ -87,7 +85,6 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
         lamina::kernels::rope_table_set(s.qsa_states[0].cos_tab, s.qsa_states[0].sin_tab, (int) max_cells,
                                         lamina::kernels::rope_scaling());
 
-    s.R = (float*) take((uint64_t) g.hc * g.n_embd * 4);
     // THE PLE HISTORY: NG_HIST rows of hc_dim floats, row-fastest.  Sequence state, carved here and zeroed by
     // `session_zero`; it survives every token, which is the whole point of a conv history.
     s.ple_hist = (float*) take(ple_hist_bytes(g));
@@ -97,21 +94,12 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 void session_free(SessionState& s, const ModelGeometry& g) {
     if (s.qsa_states == nullptr) return;
     if (g.n_qsa_layers() > 0) lamina::kernels::rope_table_unset(s.qsa_states[0].cos_tab);
-    for (int64_t i = 0; i < g.n_qsa_layers(); ++i) qsa_state_free(s.qsa_states[i]);
     delete[] s.qsa_states;
     s.qsa_states = nullptr;
 }
 
-void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
+void session_zero(SessionState& s, const ModelGeometry& g, void* stream) {
     cudaStream_t cs = (cudaStream_t) stream;
-    // the residual: `hc` copies of the one vector a caller hands in.  A real sequence's first token is the
-    // embedding broadcast to every stream, which is the reference's own initial condition.
-    if (R_init != nullptr) {
-        for (int64_t c = 0; c < g.hc; ++c)
-            cudaMemcpyAsync(s.R + (size_t) c * g.n_embd, R_init, (size_t) g.n_embd * 4, cudaMemcpyDeviceToDevice, cs);
-    } else {
-        cudaMemsetAsync(s.R, 0, (size_t) g.hc * g.n_embd * 4, cs);
-    }
     // every GDN layer's recurrence and conv history
     cudaMemsetAsync(s.gdn_state, 0, (size_t) g.n_gdn_layers() * gdn_state_floats(g) * 4, cs);
     // and every QSA layer's cache and indexer

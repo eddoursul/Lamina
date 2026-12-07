@@ -73,7 +73,6 @@ public:
     /// Its GPU sleeps (--second-gpu-sleep-us): an update queues no move while it does, and the tiers before it count
     /// its experts in full, the CPU's as they are for that time.  Between updates.
     void set_asleep(bool on) { asleep_ = on; }
-    bool asleep() const { return asleep_; }
 
     /// Ranks and queues this call's moves, then decays `usage` (n_layers x n_expert) unless `decay` is false (a tier
     /// ranked before another on the same counts).  The queued moves whose residents are still in place give way to
@@ -171,7 +170,6 @@ private:
     std::vector<size_t> stage_free_, stage_used_;
     std::vector<std::vector<size_t>> batch_stage_;   // per ring slot: the blocks its batch reads
     bool stage_blocked_ = false;                     // copy() could not stage: the pump stops early
-    size_t staged_now_ = 0;                          // slices staged into the batch being built
     static constexpr const char* kSyncFailed = "adaptive tier: refill synchronization failed";
     uint64_t bytes_of(const Move& m) const;
     void evict(const Move& m);

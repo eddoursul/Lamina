@@ -671,13 +671,6 @@ void PeerLinks::setup(const std::vector<std::pair<int, int>>& crossings, const s
     (void) cudaSetDevice(cur);
 }
 
-PeerAccess PeerLinks::access(int a, int b) const {
-    State& s = state();
-    const std::lock_guard<std::mutex> lk(s.mu);
-    const auto it = s.pairs.find({std::min(a, b), std::max(a, b)});
-    return it == s.pairs.end() ? PeerAccess::none : it->second.access;
-}
-
 int PeerLinks::maker(int from, int to) const {
     State& s = state();
     const std::lock_guard<std::mutex> lk(s.mu);

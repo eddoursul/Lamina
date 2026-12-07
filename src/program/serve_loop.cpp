@@ -187,7 +187,7 @@ int ServeLoop::start() {
             return 1;
         }
         prefill.clear_routed();
-        lamina::core::session_zero(ss, g, nullptr, main_cs);
+        lamina::core::session_zero(ss, g, main_cs);
         cudaStreamSynchronize((cudaStream_t) main_cs);
         std::fprintf(stderr, "lamina serve: warmed up in %.0f ms (a prompt part of %lld tokens)\n",
                      std::chrono::duration<double, std::milli>(Clock::now() - w0).count(), (long long) wn);

@@ -25,10 +25,8 @@ struct Drive {
     double cpu_ms = 0;
     int64_t calls = 0;
     int64_t records = 0;   // --dump-routing's
-    /// THE ROUTING TRACE (--dump-routing).  `drive_pool` is called once per layer from the main loop - the workers live
-    /// inside `expert_pool_dispatch` - so a single FILE* here needs no locking.  `d.layers` is the CURRENT layer on
-    /// entry (the adapter increments it as it walks the blob), which is why the layer index comes from there rather
-    /// than from a counter of our own.
+    /// THE ROUTING TRACE (--dump-routing).  `drive_pool_multi` is called once a layer and token group from the window's
+    /// ring - the workers live inside `expert_pool_dispatch_multi` - so a single FILE* here needs no locking.
     std::FILE* routing = nullptr;
     /// The first GPU's adaptive tier: its copies cross that GPU's link, and while they ran they slowed the window's
     /// own transfers there (the router's rows and doorbell to the host, the CPU's rows to the combine) by 20-60 us a

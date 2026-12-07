@@ -117,12 +117,8 @@ public:
     const uint64_t* slot_offsets() const { return off_.empty() ? nullptr : off_.data(); }
     void close();
 
-    bool valid() const { return base_ != nullptr; }
     /// The slots `open` allocated.
     int64_t slots() const { return slots_; }
-    /// Slots actually claimed.  Not the same as `slots()` - the cache does not evict, so a run that routes
-    /// fewer distinct experts than there are slots leaves the rest empty.
-    int64_t resident() const { return next_free_; }
     /// The bytes of every slot.
     int64_t bytes() const { return slot_end(slots_); }
     double gib() const { return (double) bytes() / kGiB; }
@@ -130,46 +126,26 @@ public:
     /// `(layer, expert)` -> slot index, or `kNotResident`.  Bounds-checked: a bad layer or expert returns
     /// `kNotResident` rather than reading whatever is adjacent in the table.
     int32_t slot_of(int64_t layer, int64_t expert) const;
-    /// Claims the next free slot for `(layer, expert)`.  Returns the slot, or `kNotResident` when the cache is
-    /// full - **it never evicts**: a resident gives way only through `replace`, which the adaptive tier
-    /// (`adaptive_tier.hpp`) calls on its decayed routing counts.
+    /// Claims the next free slot for `(layer, expert)`: the start's placement.  Returns the slot, or `kNotResident`
+    /// when the cache is full - it never evicts.  The adaptive tier (`adaptive_tier.hpp`) moves experts later in a
+    /// residency table of its own, writing their slots through `device_slot`.
     int32_t admit(int64_t layer, int64_t expert);
-
-    /// Publish a same-layer replacement after its slot copy has completed.
-    void replace(int64_t layer, int32_t old_expert, int32_t new_expert) {
-        auto& old = residency_[(size_t) layer * n_expert_ + old_expert];
-        residency_[(size_t) layer * n_expert_ + new_expert] = old;
-        old = kNotResident;
-    }
 
     /// The device address of one slot.
     uint8_t* device_slot(int32_t slot);
     const uint8_t* device_slot(int32_t slot) const;
 
-    /// Copies `(layer, expert)`'s blob from `host_blob` into `slot` on `stream`.  Asynchronous: the caller
-    /// orders it.  Returns false if the indices are out of range rather than reading past the arena.
-    /// `bytes`: the blob's own size when it is smaller than the slot (a native pack); 0 = the slot.
-    bool fill_slot(int32_t slot, const uint8_t* host_blob, void* stream, std::string& err, int64_t bytes = 0);
-
-    /// **THE SAME COPY, BUT BLOCKING, AND THE PROFILE FILL NEEDS IT.**  `fill_slot` is asynchronous because on
-    /// the token path the fill and the kernel that reads it are ordered by one stream and waiting would be a
-    /// synchronisation per layer.  At STARTUP there is no such ordering to lean on: the source is pageable host
-    /// memory, `verify_slot` reads the slot back on the LEGACY stream, and a legacy-stream copy is not ordered
-    /// against a `cudaStreamNonBlocking` one.  The first version used the async form and `verify_slot` refused
-    /// the whole run with "slot 0 differs from the arena at byte 0" - which is the check doing its job.
+    /// Copies `(layer, expert)`'s blob from `host_blob` into `slot`, blocking: the profile fill at the start, whose
+    /// source is pageable host memory and which `verify_slot` reads back on the legacy stream (a copy on a
+    /// `cudaStreamNonBlocking` stream would not be ordered against it).  Returns false if the slot is out of range
+    /// rather than writing past the arena.  `bytes`: the blob's own size when it is smaller than the slot (a native
+    /// pack); 0 = the slot.
     bool fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
-    /// perf-review D-4: `fill_slot_blocking`'s copy on the same (legacy) stream, but queued: many slots are refilled
-    /// with one `sync_queued` at the end instead of a wait per slot. Same ordering against earlier work, same bytes.
-    bool fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
-    bool sync_queued(std::string& err);
 
     /// Reads `slot` back to the host and compares it to `host_blob`, byte for byte.  **THE ONLY THING THAT SAYS
     /// THE CACHE HOLDS THE EXPERT IT CLAIMS TO.**  A slot table that is right about indices and wrong about
     /// bytes produces a plausible token, which is exactly the failure this project has paid for most often.
     bool verify_slot(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
-
-    /// Slots filled so far, for the startup report.
-    int64_t fills() const { return fills_; }
 
     /// The arena's range (null: one cudaMalloc).
     VmmRange* vmm_range() { return vmm_.get(); }
@@ -186,7 +162,6 @@ private:
     int64_t n_expert_ = 0;
     int64_t blob_ = 0;
     int64_t next_free_ = 0;
-    int64_t fills_ = 0;
     std::vector<uint64_t> off_;   ///< slot offsets (slots + 1 entries) when sized
 };
 

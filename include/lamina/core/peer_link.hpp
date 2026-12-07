@@ -99,8 +99,6 @@ public:
     /// The crossings a path makes (from, to): each pair's setting decided and applied, a line on stderr each; `what`
     /// names them in a notice where the cards have no peer access or their check failed.
     void setup(const std::vector<std::pair<int, int>>& crossings, const std::string& what);
-    /// the pair's setting (first: the card of the lower bus id's context); none for a pair setup has not set
-    PeerAccess access(int a, int b) const;
     /// the card whose context makes a copy from `from` to `to`; -1 where the driver stages it
     int maker(int from, int to) const;
     /// whether kernels on `x` may read and write `y`'s memory (x's context was given it)

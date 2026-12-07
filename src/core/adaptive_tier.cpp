@@ -94,7 +94,6 @@ bool AdaptiveTier::copy(const Move& m, uint64_t off, uint64_t n, std::string& er
         uint8_t* s = stage_arena_ + blk * kStageBlock;
         std::memcpy(s, b + off, (size_t) n);   // the slice goes whole into the block's start
         stage_used_.push_back(blk);
-        ++staged_now_;
         src = s;
     }
     cp_dst_.push_back(cache_->device_slot(m.slot) + off);
@@ -142,7 +141,6 @@ bool AdaptiveTier::end_batch(bool timed, uint64_t bytes, std::string& err) {
     batch_sent_[i] = sent_;
     batch_stage_[i] = std::move(stage_used_);   // the batch owns its staging blocks until it retires
     stage_used_.clear();
-    staged_now_ = 0;
     if (cudaEventRecord(evs_[i], stream_) != cudaSuccess) {
         err = "adaptive tier: a refill copy failed";
         return false;

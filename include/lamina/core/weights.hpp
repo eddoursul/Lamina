@@ -42,21 +42,15 @@ struct WeightRef {
     uint64_t bytes = 0;
     int64_t ne0 = 0;   ///< the index's shape, ne0 the CONTIGUOUS axis
     int64_t ne1 = 0;
-    int64_t elements = 0;
     WeightKind kind = WeightKind::Native;
 
-    // Optional native GGUF projection, owned by NativeDense. All references in
-    // one table share its scratch and must execute on one ordered session stream.
+    /// The projection in its GGUF blocks (NativeDense's), or null; `native_type` their ggml type
     const void* native_data = nullptr;
-    void* native_q8_1 = nullptr;
     int native_type = -1;
     /// A hyper-connection projection in 8 bits (HcQ8): int8 codes [ne1][ne0] and an f16 scale a 32 values, for the
     /// verify window's read; every other path keeps the pack's BF16 `data`.
     const int8_t* hc_codes = nullptr;
     const uint16_t* hc_scales = nullptr;
-    /// False when the loader SKIPPED this tensor's bytes because another form serves it (native GGUF projections,
-    /// the native head).  The metadata above stays valid; `data` is null.
-    bool resident = true;
 };
 
 class WeightTable {
@@ -72,8 +66,8 @@ public:
     ///
     /// `arena_bytes` MUST be at least `pool_bytes`; the loader checks rather than trusting the caller,
     /// because the failure mode otherwise is a device write past the end of the arena.
-    /// With `skip`, the named tensors are not read: their rows keep their metadata with `data == nullptr` and
-    /// `resident == false`, and the other tensors are packed into the compacted arena `pool_bytes` sized.  A
+    /// With `skip`, the named tensors are not read: their rows keep their metadata with `data == nullptr`, and the
+    /// other tensors are packed into the compacted arena `pool_bytes` sized.  A
     /// WeightKind::Native row must be skipped.
     bool load(const PackContents& pack, void* arena_base, uint64_t arena_bytes, std::string& err,
               const std::set<std::string>* skip = nullptr);

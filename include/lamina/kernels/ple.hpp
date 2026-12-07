@@ -43,12 +43,9 @@ struct PleWeights {
     const float* norm_conv = nullptr;       // hc_dim
     const uint16_t* conv1d_f16 = nullptr;   // PLE_CONV_KERNEL * hc_dim, flat index k + 4*c
 
-    /// The key projection's GGUF blocks [2560,10240] (an MMVQ format), with caller-owned native_q8_1_bytes(2560)
-    /// device scratch disjoint from the PLE workspace, inputs, weights and exported outputs.  Use an explicit ordered
-    /// stream and retain both buffers through graph execution.
+    /// The key projection's GGUF blocks [n_embd, hc_dim] (an MMVQ format), retained through graph execution.
     const void* key_native_data = nullptr;
     int key_native_type = -1;
-    void* key_native_q8_1 = nullptr;
     /// The IQ model files keep `ple_key` in BF16 ([n_embd, hc_dim], `w[o*n_embd+i]`); when set it replaces the
     /// GGUF blocks above.
     const uint16_t* key_bf16 = nullptr;

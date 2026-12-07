@@ -203,7 +203,7 @@ void drive_tail(void* user) {
 void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_tok, int64_t k,
                       float* out, int64_t layer) {
     Drive* t = (Drive*) user;
-    t->d.layers = layer;
+    t->d.layer = layer;
     const Clock::time_point a = Clock::now();
     const size_t at = (size_t) (t->win_t * t->n_layers + std::min(layer, t->n_layers - 1));
     if (t->rows_at != Clock::time_point{}) {   // the last CPU rows to this ring

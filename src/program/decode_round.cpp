@@ -32,8 +32,6 @@ void DecodeRound::begin(int64_t p0, int32_t x0, int64_t max_out, const DecodeRul
 bool DecodeRound::is_eos(int64_t id) const { return std::find(eos_ids_.begin(), eos_ids_.end(), id) != eos_ids_.end(); }
 
 DecodeRound::Fail DecodeRound::run_window(int T, int64_t pos, bool prompt, std::string& err) {
-    drive_.d.layers = 0;
-    drive_.d.experts = 0;
     drive_.d.failed = false;
     if (!prompt) drive_.pos = pos;
     drive_window(&drive_, T, prompt);

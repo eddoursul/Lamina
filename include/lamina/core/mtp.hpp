@@ -164,7 +164,6 @@ private:
     /// `drop_draft_head` frees whatever of them is there
     bool make_draft_head(const NativeHead* head, std::string& err);
     void drop_draft_head();
-    bool record_forward(int T, int step_row0, cudaStream_t cs, std::string& err);
     /// The layer's front for T rows at step rows [row0, +T): the embedding, the fc projections, the attention
     /// hyper-connection read (R_, inj_, mixed_) and the K/V appended.
     bool record_front(int T, int row0, cudaStream_t cs, std::string& err);
@@ -181,7 +180,6 @@ private:
 
     const ModelGeometry* g_ = nullptr;
     SessionState* ss_ = nullptr;
-    const WeightTable* wt_ = nullptr;
     const NativeEmbed* embed_ = nullptr;
     const NativeHead* head_ = nullptr;
     const float* window_R_ = nullptr;
@@ -237,7 +235,7 @@ private:
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *attn32_ = nullptr;
     float* attn_scratch_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *y_ = nullptr, *sample_ = nullptr;
-    int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr, *out_ids_ = nullptr;
+    int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *out_ids_ = nullptr;
     uint8_t *hit_xq_ = nullptr, *nat_xq_ = nullptr;
     unsigned long long* grp_ptr_ = nullptr;
     int32_t *grp_start_ = nullptr, *grp_counts_ = nullptr;
@@ -245,7 +243,6 @@ private:
     void* hit_scratch_ = nullptr;
     float* sh_scratch_ = nullptr;
     float* head_logits_ = nullptr;
-    float* dummy_inj_ = nullptr;
     int64_t cap_ = 0, attn_scratch_floats_ = 0;
 };
 

@@ -45,11 +45,9 @@ private:
     std::string first_arch_;
 };
 
-// Experimental GDN/QSA/shared-expert projection overrides. Upload unchanged native GGUF
-// blocks (or BF16 rows) once, then attach them to the matching canonical WeightRef. Unsupported
-// types retain their canonical paths. Owns one Q8_1 scratch vector shared by all
-// these projections, so use one ordered session stream and keep this object
-// alive until all graphs that reference it have been destroyed and synchronized.
+// The GDN, QSA and shared-expert projections in their GGUF blocks (or BF16 rows), uploaded once and attached to the
+// matching WeightRef (native_data): the form the verify window and the prompt path read them in.  Unsupported types
+// keep the pack's.  Keep this object alive until every graph that reads them has been destroyed.
 class NativeDense {
 public:
     NativeDense() = default;
@@ -67,7 +65,6 @@ public:
 
 private:
     std::vector<void*> weights_;
-    void* scratch_ = nullptr;
     uint64_t bytes_ = 0;
 };
 /// --hc-q8: the hyper-connection projections' down and up matrices (hc_attn_*, hc_ffn_*, output_hc_*) only in 8 bits:

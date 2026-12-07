@@ -125,11 +125,6 @@ enum QsaStep : int {
     kStepCount = 4,
 };
 
-/// `step` is (kStepCount,) int32 DEVICE memory, allocated by the caller (it is per-sequence state, not scratch).
-///
-/// Returns the bytes one step buffer needs, so a caller sizing an arena does not transcribe `kStepCount`.
-inline uint64_t qsa_step_bytes() { return sizeof(int32_t) * (uint64_t) kStepCount; }
-
 /// Fills a HOST array of `kStepCount` int32 from `pos`, so a caller can upload it in one copy.  Keeping the
 /// arithmetic here rather than at the call site is the point of the buffer: `n_kv` and `width` are derived,
 /// and a caller computing them by hand is a caller who can compute them differently.

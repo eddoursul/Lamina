@@ -156,13 +156,12 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
 }
 
 NativeDense::~NativeDense() {
-    if (scratch_) cudaFree(scratch_);
     for (void* p : weights_) cudaFree(p);
 }
 
 bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
                        bool include_ple_key) {
-    if (scratch_ || !weights_.empty()) {
+    if (!weights_.empty()) {
         err = "native dense: already loaded";
         return false;
     }
@@ -173,7 +172,6 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
     try {
         std::vector<Pending> pending;
         std::set<std::string> seen;
-        int max_in = 0;
         uint64_t total = 0;
         ShardDirectory dir;
         // the shards together: a later shard's merged weights are listed by their halves (lamina::split_merged)
@@ -223,7 +221,6 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     return false;
                 }
                 jobs.push_back(Upload{data.get(), (const uint8_t*) gguf.tensor_data(tensor), bytes});
-                max_in = std::max(max_in, (int) ref.ne0);
                 total += bytes;
                 pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data)});
             }
@@ -233,22 +230,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             err = "native dense: no supported GDN/QSA matrices in supplied shards";
             return false;
         }
-        void* allocation = nullptr;
-        const auto status = cudaMalloc(&allocation, lamina::kernels::native_q8_1_bytes(max_in));
-        DevicePtr scratch(allocation);
-        if (status != cudaSuccess) {
-            err = std::string("native dense scratch: ") + cudaGetErrorString(status);
-            return false;
-        }
         // All checks and allocations finish before publishing any reference.
         weights_.reserve(pending.size());
         for (auto& item : pending) {
             item.ref->native_data = item.data.get();
             item.ref->native_type = item.type;
-            item.ref->native_q8_1 = scratch.get();
             weights_.push_back(item.data.release());
         }
-        scratch_ = scratch.release();
         bytes_ = total;
         return true;
     } catch (const std::exception& error) {

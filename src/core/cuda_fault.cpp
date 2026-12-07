@@ -20,12 +20,8 @@ decltype(&cuDevicePrimaryCtxGetState) primary_state() {
     static const auto fn = []() -> decltype(&cuDevicePrimaryCtxGetState) {
         cudaDriverEntryPointQueryResult q{};
         void* p = nullptr;
-#if CUDART_VERSION >= 12050
         const cudaError_t e =
             cudaGetDriverEntryPointByVersion("cuDevicePrimaryCtxGetState", &p, 12000, cudaEnableDefault, &q);
-#else   // the versioned query arrived in CUDA 12.5
-        const cudaError_t e = cudaGetDriverEntryPoint("cuDevicePrimaryCtxGetState", &p, cudaEnableDefault, &q);
-#endif
         if (e != cudaSuccess || q != cudaDriverEntryPointSuccess || p == nullptr) {
             (void) cudaGetLastError();
             return nullptr;

@@ -174,7 +174,6 @@ bool ControlVector::load(const ControlVectorSpec& spec, const ModelGeometry& g, 
         r.bytes = (uint64_t) (2 * g.n_embd) * sizeof(float);
         r.ne0 = g.n_embd;
         r.ne1 = 2;
-        r.elements = 2 * g.n_embd;
         r.kind = WeightKind::F32;
         table.put("blk." + std::to_string((long long) t_.layers[i]) + ".cvec", r);
     }

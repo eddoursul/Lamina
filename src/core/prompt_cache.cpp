@@ -406,7 +406,7 @@ bool PromptCache::state_save(int64_t pos, void* host, bool filled) {
 bool PromptCache::state_load(int64_t pos, const void* host) { return session_ckpt_load(ss_, g_, pos, host, stream_); }
 
 void PromptCache::state_zero() {
-    session_zero(ss_, g_, nullptr, stream_);
+    session_zero(ss_, g_, stream_);
     cudaStreamSynchronize((cudaStream_t) stream_);
 }
 

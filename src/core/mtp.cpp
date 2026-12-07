@@ -208,7 +208,6 @@ MtpDrafter::~MtpDrafter() {
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
-    qsa_state_free(st_);
 }
 
 const float* MtpDrafter::f32(const char* name) const {
@@ -319,7 +318,6 @@ bool MtpDrafter::load(const std::string& path, const ModelGeometry& g, SessionSt
         sample_ = b.take<float>(T * N);
         hit_slot_ = b.take<int32_t>(T * K);
         hit_dst_ = b.take<int32_t>(T * K);
-        hit_count_ = b.take<int32_t>(4);
         grp_ptr_ = b.take<unsigned long long>(T * K);
         grp_start_ = b.take<int32_t>(T * K + 1);
         grp_counts_ = b.take<int32_t>(4);
@@ -336,7 +334,6 @@ bool MtpDrafter::load(const std::string& path, const ModelGeometry& g, SessionSt
         probs_ = b.take<float>(T + 4);
         arg_scratch_ = b.take<uint8_t>(lamina::kernels::argmax_rows_scratch_bytes((int) T));
         top_scratch_ = b.take<uint8_t>(lamina::kernels::row_top_prob_scratch_bytes((int) T));
-        dummy_inj_ = b.take<float>(HC);
     };
     Bump count;
     carve(count);
@@ -799,7 +796,6 @@ bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uin
 
 bool MtpDrafter::bind(const WeightTable& wt, const NativeEmbed& embed, const NativeHead* head, const float* window_R,
                       std::string& err) {
-    wt_ = &wt;
     embed_ = &embed;
     head_ = head;
     window_R_ = window_R;
@@ -895,18 +891,6 @@ void MtpDrafter::drop_draft_head() {
     proxy_ = nullptr;
     proxy_scratch_ = nullptr;
     n_dvocab_ = 0;
-}
-
-// The layer for T rows.  full = false stops after the K/V append (the prompt only needs the cache).
-bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::string& err) {
-    // step_row0 >= 0: the full layer on step rows [step_row0, +T); step_row0 < 0: K/V only on rows [-1 - step_row0, +T)
-    const bool full = step_row0 >= 0;
-    if (full && T != 1) {
-        err = "mtp: the full layer runs one row at a time (its attention scratch is sized for one)";
-        return false;
-    }
-    if (!record_front(T, full ? step_row0 : -1 - step_row0, cs, err)) return false;
-    return !full || record_rest(step_row0, cs, err);
 }
 
 bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err) {
@@ -1178,7 +1162,7 @@ bool MtpDrafter::capture_step(int j, std::string& err) {
     const MappedCopy in[2] = {{step_ + row * 4, m_step_ + row * 4, 4},
                               {pos_ + row * g_->n_head, m_pos_ + row * g_->n_head, g_->n_head}};
     copy_from_mapped_multi(in, 2, cs_);
-    bool ok = record_forward(1, row, cs_, err);
+    bool ok = record_front(1, row, cs_, err) && record_rest(row, cs_, err);
     if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
     return end_capture(cs_, ok, step_exec_[j], "mtp: chain step " + std::to_string(j), err);
 }

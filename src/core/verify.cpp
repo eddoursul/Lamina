@@ -420,9 +420,6 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
         pbias_ = b.take<float>((uint64_t) (g.n_layers * g.n_expert));
         shared_ = b.take<float>(T * N);
         hit_out_ = b.take<float>(T * K * N);
-        hit_slot_ = b.take<int32_t>(T * K);
-        hit_dst_ = b.take<int32_t>(T * K);
-        hit_count_ = b.take<int32_t>(4);
         list2_ = b.take<int32_t>(2 * (uint64_t) list2_stride_);
         ring_count_ = b.take<unsigned>(2);
         plan_ = b.take<int32_t>(2 * (uint64_t) plan_stride_);
@@ -441,7 +438,6 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
             had_sh_ = had.signs_of((int) g.n_ff) != nullptr ? b.take<float>((uint64_t) g.n_ff) : nullptr;
         }
         head_mixed_ = b.take<float>(T * N);
-        head_inj_ = b.take<float>(HC);
         sh_gate_ = b.take<float>(T * (uint64_t) g.n_ff);
         sh_up_ = b.take<float>(T * (uint64_t) g.n_ff);
         sh_g_ = b.take<float>(T + 4);
@@ -1732,7 +1728,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) io_.out.h)[t];
     if (prof_ != nullptr && G == 1) prof_->add(T, g, n_tiers_);
     VDBG("window done\n");
-    ++windows;
     return true;
 }
 

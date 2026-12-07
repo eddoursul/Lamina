@@ -657,7 +657,7 @@ int FlashEngine::make_session() {
     }
     // a run starts from a zeroed state (#167): a native pack's prompt goes through the batched path and verify
     // windows, which zero nothing, and the cudaMalloc'd state holds whatever the allocator last held
-    lamina::core::session_zero(ss, g, nullptr, main_cs);
+    lamina::core::session_zero(ss, g, main_cs);
     if (cudaStreamSynchronize(main_stream.get()) != cudaSuccess) {
         std::fprintf(stderr, "lamina: zeroing the session state failed\n");
         return 1;
@@ -715,13 +715,12 @@ int FlashEngine::open_ple() {
             ss.ple.w.key_bf16 = (const uint16_t*) wk->data;
         } else {
             // Q2_0 in the Q2_0 file, Q8_0 in UD-Q4_K_XL
-            if (!wk->native_data || !lamina::kernels::native_mmvq_supported(wk->native_type) || !wk->native_q8_1) {
+            if (!wk->native_data || !lamina::kernels::native_mmvq_supported(wk->native_type)) {
                 std::fprintf(stderr, "lamina: native PLE key is absent or incompatible\n");
                 return 1;
             }
             ss.ple.w.key_native_data = wk->native_data;
             ss.ple.w.key_native_type = wk->native_type;
-            ss.ple.w.key_native_q8_1 = wk->native_q8_1;
         }
         ss.ple.w.value_bf16 = (const uint16_t*) wv->data;
         ss.ple.w.norm_key = (const float*) wnk->data;
