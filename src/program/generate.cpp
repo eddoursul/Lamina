@@ -13,6 +13,7 @@
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/peer_link.hpp"
 #include "lamina/kernels/rope_scaling.hpp"
+#include "lamina/platform/text.hpp"
 #include "lamina/platform/units.hpp"
 #include "lamina/program/engine.hpp"
 #include "lamina/program/gpu_cards.hpp"
@@ -274,21 +275,16 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
                     last_tiers = i;
                     o.tier_names.clear();
                     std::stringstream names(next(a.c_str()));
-                    for (std::string s; std::getline(names, s, ',');) {
-                        s.erase(0, s.find_first_not_of(" \t"));
-                        s.erase(s.find_last_not_of(" \t") + 1);
-                        if (!s.empty() && s[0] != '-') o.tier_names.push_back(s);
-                    }
+                    for (std::string s; std::getline(names, s, ',');)
+                        if (const std::string_view t = lamina::platform::trim(s); !t.empty() && t[0] != '-')
+                            o.tier_names.emplace_back(t);
                     continue;
                 }
                 if (a == "--second-gpu-clocks") {
                     o.second_gpu_clocks.clear();
                     std::stringstream specs(next(a.c_str()));
-                    for (std::string s; std::getline(specs, s, ',');) {
-                        s.erase(0, s.find_first_not_of(" \t"));
-                        s.erase(s.find_last_not_of(" \t") + 1);
-                        o.second_gpu_clocks.push_back(s);
-                    }
+                    for (std::string s; std::getline(specs, s, ',');)
+                        o.second_gpu_clocks.emplace_back(lamina::platform::trim(s));
                     continue;
                 }
                 std::vector<double>* list = a == "--second-gpu-gib"           ? &o.second_gpu_gib

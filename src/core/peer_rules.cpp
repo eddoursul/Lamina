@@ -5,27 +5,19 @@
 #include <sstream>
 
 #include "lamina/core/peer_link.hpp"
+#include "lamina/platform/text.hpp"
 
 namespace lamina::core {
 namespace {
 
-std::string trim(const std::string& s) {
-    size_t a = 0, b = s.size();
-    while (a < b && std::isspace((unsigned char) s[a])) ++a;
-    while (b > a && std::isspace((unsigned char) s[b - 1])) --b;
-    return s.substr(a, b - a);
-}
-
-std::string lower(std::string s) {
-    for (char& c : s) c = (char) std::tolower((unsigned char) c);
-    return s;
-}
+using platform::lower;
+using platform::trim;
 
 }   // namespace
 
 bool parse_peer_rules(const std::string& text, std::vector<PeerRule>& rules, std::string& err) {
     rules.clear();
-    const std::string t = trim(text);
+    const std::string t(trim(text));
     if (t.empty() || lower(t) == "auto") return true;
     if (lower(t) == "off") {
         rules.push_back({"*", "*", "off"});
@@ -33,20 +25,23 @@ bool parse_peer_rules(const std::string& text, std::vector<PeerRule>& rules, std
     }
     for (size_t at = 0; at <= t.size();) {
         const size_t comma = std::min(t.find(',', at), t.size());
-        const std::string r = trim(t.substr(at, comma - at));
+        const std::string r(trim(std::string_view(t).substr(at, comma - at)));
+        auto part = [&](size_t from, size_t n = std::string::npos) {   // a trimmed piece of the rule
+            return std::string(trim(std::string_view(r).substr(from, n)));
+        };
         at = comma + 1;
         if (r.empty()) continue;
         const size_t eq = r.rfind('=');
         const size_t plus = r.find('+');
         if (eq == std::string::npos || plus == std::string::npos || plus > eq) {
-            if (eq != std::string::npos && trim(r.substr(0, eq)) == "*") {   // "*=MODE": every pair
-                rules.push_back({"*", "*", trim(r.substr(eq + 1))});
+            if (eq != std::string::npos && part(0, eq) == "*") {   // "*=MODE": every pair
+                rules.push_back({"*", "*", part(eq + 1)});
             } else {
                 err = "\"" + r + "\": a rule is CARD+CARD=MODE (* any card; MODE auto, off, both or one of the pair)";
                 return false;
             }
         } else {
-            rules.push_back({trim(r.substr(0, plus)), trim(r.substr(plus + 1, eq - plus - 1)), trim(r.substr(eq + 1))});
+            rules.push_back({part(0, plus), part(plus + 1, eq - plus - 1), part(eq + 1)});
         }
         PeerRule& got = rules.back();
         if (got.a.empty() || got.b.empty() || got.mode.empty()) {

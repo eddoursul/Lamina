@@ -1,5 +1,6 @@
 // src/core/gpu_select.cpp - see include/lamina/core/gpu_select.hpp.
 #include "lamina/core/gpu_select.hpp"
+#include "lamina/platform/text.hpp"
 
 #include "lamina/core/cuda_fault.hpp"
 #include "lamina/platform/notice.hpp"
@@ -34,15 +35,10 @@
 namespace lamina::core {
 namespace {
 
-std::string lower(std::string s) {
-    for (char& c : s) c = (char) std::tolower((unsigned char) c);
-    return s;
-}
+using platform::lower;
 
-std::string trimmed(const std::string& s) {
-    const size_t a = s.find_first_not_of(" \t\"'"), b = s.find_last_not_of(" \t\"'");
-    return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
-}
+/// What a GPU's name is trimmed of: white space, a line's end, a config's quotes
+constexpr std::string_view kSpaceAndQuotes = " \t\n\v\f\r\"'";
 
 GpuInfo info_of(int ordinal) {
     GpuInfo g;
@@ -255,7 +251,7 @@ int pick_main_gpu(const std::vector<GpuInfo>& gpus) {
 }
 
 int find_gpu(const std::vector<GpuInfo>& gpus, const std::string& spec_in, std::string& why) {
-    const std::string spec = trimmed(spec_in), ls = lower(spec);
+    const std::string spec(platform::trim(spec_in, kSpaceAndQuotes)), ls = lower(spec);
     if (spec.empty()) {
         why = "no GPU named";
         return -1;

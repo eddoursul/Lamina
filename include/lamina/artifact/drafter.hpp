@@ -6,6 +6,7 @@
 
 #include "lamina/artifact/draft_layer.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
+#include "lamina/platform/text.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -175,8 +176,7 @@ inline GgufDrafter gguf_drafter(const std::string& path) {
             if (d.what.empty() && model_family_from_arch(arch) == ModelFamily::Unknown) {
                 const std::u8string file =
                     std::filesystem::path(std::u8string(path.begin(), path.end())).filename().u8string();
-                std::string name(file.begin(), file.end());
-                for (char& c : name) c = (char) std::tolower((unsigned char) c);
+                const std::string name = platform::lower(std::string(file.begin(), file.end()));
                 for (const char* side : {"mtp-", "eagle3-", "dflash-", "dspark-"})
                     if (name.find(side) != std::string::npos)
                         d.what = "named as llama.cpp names a drafter, architecture " + arch;

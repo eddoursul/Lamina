@@ -26,6 +26,7 @@
 #include "lamina/core/vmm.hpp"
 #include "lamina/platform/notice.hpp"
 #include "lamina/platform/spawn.hpp"
+#include "lamina/platform/text.hpp"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -56,17 +57,8 @@ bool gives(PeerAccess s, int side) {
     return s == PeerAccess::both || s == (side == 0 ? PeerAccess::first : PeerAccess::second);
 }
 
-std::string trim(const std::string& s) {
-    size_t a = 0, b = s.size();
-    while (a < b && std::isspace((unsigned char) s[a])) ++a;
-    while (b > a && std::isspace((unsigned char) s[b - 1])) --b;
-    return s.substr(a, b - a);
-}
-
-std::string lower(std::string s) {
-    for (char& c : s) c = (char) std::tolower((unsigned char) c);
-    return s;
-}
+using platform::lower;
+using platform::trim;
 
 // "0000:02:00.0" from the spellings CUDA and nvidia-smi give a bus id ("00000000:02:00.0", "02:00.0")
 std::string bus_key(const std::string& id) {
@@ -272,7 +264,7 @@ std::string boot_key() {
     std::ifstream f("/proc/sys/kernel/random/boot_id");
     std::string key;
     std::getline(f, key);
-    key = trim(key);
+    key = std::string(trim(key));
     if (key.empty()) key = "boot";
 #endif
     int drv = 0;
@@ -311,7 +303,7 @@ std::map<BusPair, PeerCheck> read_cache(const std::string& key) {
         if (!(in >> k >> a >> b) || k != key) continue;
         std::string rest;
         std::getline(in, rest);
-        rest = trim(rest);
+        rest = std::string(trim(rest));
         PeerCheck& c = out[{a, b}];
         if (rest.rfind("fail", 0) == 0) {
             c.done = false;
@@ -396,7 +388,7 @@ std::map<BusPair, PeerCheck> run_checks(const std::vector<std::string>& buses) {
     bool done = false;
     std::map<BusPair, PeerCheck> got;
     while (std::getline(in, line)) {
-        line = trim(line);
+        line = std::string(trim(line));
         if (line == "done") done = true;
         if (line.rfind("peer ", 0) == 0) {
             int i = -1, j = -1;

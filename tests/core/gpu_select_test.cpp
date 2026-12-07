@@ -1,6 +1,7 @@
 // tests/core/gpu_select_test.cpp - find_gpu (gpu_select.hpp), how the options name a card: an ordinal, a UUID or a
 // start only one card's has, a PCI bus id in any of its three forms, a whole name or a part only one card's has (a
-// number only as a word of it), and why none is found where several match or none.  Cards made up; CPU only, no
+// number only as a word of it; white space, a line's end and quotes around it aside), and why none is found where
+// several match or none.  Cards made up; CPU only, no
 // device asked but for the empty list's reason.
 #include "lamina/core/gpu_select.hpp"
 
@@ -61,6 +62,8 @@ int main() {
     std::printf("a name, whole or a part\n");
     expect(gpus, "NVIDIA GeForce RTX 5070 Ti", 2);
     expect(gpus, "rtx 5070 ti", 2);
+    expect(gpus, "rtx 5070 ti\r", 2);   // a line read with its end (a CRLF file)
+    expect(gpus, "'5070'", 2);
     expect(gpus, "5070", 2);
     expect(gpus, "RTX 3090", -1, "several GPUs match RTX 3090");
     expect(gpus, "507", -1, "no visible CUDA device 507 (3 visible) or GPU named so");
