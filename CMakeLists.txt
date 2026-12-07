@@ -509,6 +509,9 @@ if(LAMINA_ENABLE_CUDA)
   # copy_from_mapped at every count, a tail of one to three floats too, both ways (the split head's logits)
   lamina_kernel_test(mapped_copy_test tests/kernels/mapped_copy_test.cu)
   set_tests_properties(mapped_copy_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  # the kernels' errors thrown to their callers (a refused argument, a launch's check), the device working after them
+  lamina_kernel_test(kernel_errors_test tests/kernels/kernel_errors_test.cu LIBS lamina_prefill)
+  set_tests_properties(kernel_errors_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
   # a capture's end (graph_capture.hpp): a graph that runs; each failure the step's, no error left for the next launch
   lamina_kernel_test(graph_capture_test tests/core/graph_capture_test.cpp LIBS lamina_core)
   set_tests_properties(graph_capture_test PROPERTIES SKIP_RETURN_CODE 77)   # no device

@@ -2,6 +2,7 @@
 #include "lamina/prefill/gemm.hpp"
 #include "lamina/kernels/dequant_f16.hpp"
 #include "lamina/kernels/gemm.hpp"
+#include "lamina/kernels/launch.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -55,8 +56,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         // Too large for the scratch at once: in row slices.
         const int64_t rows = scratch_elems_ / K;
         if (rows <= 0) {
-            std::fprintf(stderr, "prefill gemm: scratch too small for K=%lld\n", (long long) K);
-            std::exit(1);
+            lamina::kernels::refuse("prefill gemm: scratch too small for K=%lld", (long long) K);
         }
         if (ldy <= 0) ldy = N;
         for (int64_t r0 = 0; r0 < N; r0 += rows) {

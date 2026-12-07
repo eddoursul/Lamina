@@ -70,8 +70,7 @@ __device__ __forceinline__ float block_sum(float v, float* sh) { return lamina::
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "prefill %s: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
+        lamina::kernels::cuda_failed("prefill %s: %s", what, cudaGetErrorString(e));
     }
 }
 unsigned blocks_for(int64_t n, int t = 256) { return (unsigned) ((n + t - 1) / t); }
@@ -79,8 +78,7 @@ unsigned blocks_for(int64_t n, int t = 256) { return (unsigned) ((n + t - 1) / t
 // shape's index, else the prompt path stops: a kernel of another shape's widths would read past its rows
 template <class F> void on_shape(int shape, const char* what, F&& f) {
     if (shape < 0 || shape >= lamina::core::kShapeCount) {
-        std::fprintf(stderr, "prefill %s: no compiled shape %d\n", what, shape);
-        std::exit(1);
+        lamina::kernels::refuse("prefill %s: no compiled shape %d", what, shape);
     }
     lamina::core::with_shape(shape, f);
 }
@@ -1083,14 +1081,17 @@ void gdn_scan_of(float* state, const float* h, const float* gate, const float* b
     static std::atomic<bool> smem_set[lamina::kernels::kMaxDevices] = {};
     int dev = 0;
     cudaGetDevice(&dev);
-    if (dev < 0 || dev >= lamina::kernels::kMaxDevices ||
-        (!smem_set[dev].load() &&
-         cudaFuncSetAttribute(gdn_chunk_kernel<SH>, cudaFuncAttributeMaxDynamicSharedMemorySize, Gdn<SH>::SMEM) !=
-             cudaSuccess)) {
-        std::fprintf(stderr, "gdn_scan: the kernel's shared memory\n");
-        std::exit(1);
+    if (dev < 0 || dev >= lamina::kernels::kMaxDevices)
+        lamina::kernels::refuse("gdn_scan: device %d (at most %d)", dev, lamina::kernels::kMaxDevices);
+    if (!smem_set[dev].load()) {
+        const cudaError_t e =
+            cudaFuncSetAttribute(gdn_chunk_kernel<SH>, cudaFuncAttributeMaxDynamicSharedMemorySize, Gdn<SH>::SMEM);
+        if (e != cudaSuccess) {
+            (void) cudaGetLastError();   // (reported here, not by the next launch's check)
+            lamina::kernels::cuda_failed("gdn_scan: the kernel's shared memory: %s", cudaGetErrorString(e));
+        }
+        smem_set[dev].store(true);
     }
-    smem_set[dev].store(true);
     gdn_chunk_kernel<SH><<<dim3(HK, S / GCW), Gdn<SH>::THREADS, Gdn<SH>::SMEM, (cudaStream_t) stream>>>(
         state, h, gate, beta, y, (int) T);
 }
@@ -1122,8 +1123,7 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, void* s
     if (!lamina::kernels::with_routing(n_expert, k, [&](auto ne, auto tk) {
             route_kernel<ne, tk><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
         })) {
-        std::fprintf(stderr, "prefill route: no kernel of %d experts, %d a token\n", n_expert, k);
-        std::exit(1);
+        lamina::kernels::refuse("prefill route: no kernel of %d experts, %d a token", n_expert, k);
     }
     check("route");
 }

@@ -1,5 +1,6 @@
 // src/kernels/cuda/gr.cu - the gated residual / hyper-connection write, `gr_write` (include/lamina/kernels/gr.hpp).
 #include "lamina/kernels/gr.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_gr_postops.hpp"
 
 #include <cuda_runtime.h>
@@ -16,8 +17,7 @@ void gr_write(const float* R, const float* block_out, const float* inject, const
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();
         if (e != cudaSuccess) {
-            std::fprintf(stderr, "gr_write: %s\n", cudaGetErrorString(e));
-            std::exit(1);
+            cuda_failed("gr_write: %s", cudaGetErrorString(e));
         }
     }
 }

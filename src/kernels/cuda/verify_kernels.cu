@@ -28,8 +28,7 @@ constexpr int RPG = S / RG;
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
+        cuda_failed("%s: %s", what, cudaGetErrorString(e));
     }
 }
 
@@ -315,8 +314,7 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
                  void* stream) {
     if (cap <= 0) return;
     if (blob_bytes % 16 != 0) {
-        std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n");
-        std::exit(1);
+        refuse("fetch_blobs: blob size must be a multiple of 16");
     }
     fetch_blobs_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16));
     check("fetch_blobs");
@@ -346,8 +344,7 @@ void add_streams_broadcast(const float* h, const float* e, float* R, int64_t n_e
 void verify_hit_plan(const int32_t* ids, int n, int k, const int32_t* res, int n_expert,
                      const unsigned long long* slot_ptr, int32_t* plan, int64_t cap, int64_t ptr_off, void* stream) {
     if (n < 1 || n > kHitPlanMax || n > cap || k < 1 || (ptr_off & 1) != 0) {
-        std::fprintf(stderr, "verify_hit_plan: invalid arguments\n");
-        std::exit(1);
+        refuse("verify_hit_plan: invalid arguments");
     }
     hit_plan_kernel<<<1, kHitPlanMax, 0, (cudaStream_t) stream>>>(ids, n, k, res, n_expert, slot_ptr, plan, (int) cap,
                                                                   (int) ptr_off);
@@ -388,8 +385,7 @@ void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int6
         gather_rows_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>((const uint32_t*) src, row_bytes / 4, ids, n,
                                                                       (uint32_t*) dst);
     else {
-        std::fprintf(stderr, "gather_rows: row size must be a multiple of 4\n");
-        std::exit(1);
+        refuse("gather_rows: row size must be a multiple of 4");
     }
     check("gather_rows");
 }
@@ -608,8 +604,7 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
                        int qk_heads, float eps, int n_tok, void* stream, int t_begin, bool commit) {
     if (!history || !qkv || !conv_w || !h || channels % S != 0 || n_tok < 1 || n_tok > kMaxGridYZ ||
         (commit && (n_tok != 1 || t_begin != 0))) {
-        std::fprintf(stderr, "gdn_conv_l2_multi: invalid arguments\n");
-        std::exit(1);
+        refuse("gdn_conv_l2_multi: invalid arguments");
     }
     gdn_conv_l2_multi_kernel<<<dim3((unsigned) (channels / S), (unsigned) n_tok), S, 0, (cudaStream_t) stream>>>(
         const_cast<float*>(history), qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit);
@@ -625,8 +620,7 @@ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
     if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT) {
-        std::fprintf(stderr, "gdn_ab_multi: invalid arguments\n");
-        std::exit(1);
+        refuse("gdn_ab_multi: invalid arguments");
     }
     gdn_ab_multi_kernel<<<(unsigned) ((2 * h_v + (kAbRows - 1)) / kAbRows), kAbRows * 32, 0, (cudaStream_t) stream>>>(
         x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
@@ -638,8 +632,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                          const int32_t* n_keep, void* stream, int t_out_begin, void* y_q8_1, void* y_il) {
     if (!state || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 ||
         n_tok > kVerifyMaxT || t_out_begin < 0) {
-        std::fprintf(stderr, "gdn_step_norm_multi: invalid arguments\n");
-        std::exit(1);
+        refuse("gdn_step_norm_multi: invalid arguments");
     }
     gdn_step_split_kernel<true><<<dim3((unsigned) h_v, S / GS_COLS), dim3(GS_COLS, RG), 0, (cudaStream_t) stream>>>(
         state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
@@ -648,8 +641,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         try {
             q8 = native_q8_1_out(y_q8_1, y_il, S * h_v, n_tok - t_out_begin);
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "gdn_step_norm_multi: %s\n", e.what());
-            std::exit(1);
+            refuse("gdn_step_norm_multi: %s", e.what());
         }
         gdn_out_norm_kernel<<<dim3((unsigned) h_v, (unsigned) (n_tok - t_out_begin)), S, 0, (cudaStream_t) stream>>>(
             z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, q8);
@@ -660,8 +652,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
 void gdn_step_commit(float* state, const float* h, int conv_channels, const float* gate, const float* beta, int h_k,
                      int h_v, int n_tok, const int32_t* n_keep, void* stream) {
     if (!state || !h || !gate || !beta || !n_keep || h_k <= 0 || h_v % h_k || n_tok < 1 || n_tok > kVerifyMaxT) {
-        std::fprintf(stderr, "gdn_step_commit: invalid arguments\n");
-        std::exit(1);
+        refuse("gdn_step_commit: invalid arguments");
     }
     gdn_step_split_kernel<false><<<dim3((unsigned) h_v, S / GS_COLS), dim3(GS_COLS, RG), 0, (cudaStream_t) stream>>>(
         state, h, conv_channels, gate, beta, nullptr, h_k, h_v, n_tok, n_keep, 0);

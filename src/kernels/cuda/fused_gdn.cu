@@ -2,6 +2,7 @@
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/fused_gdn.hpp"
 #include "lamina/kernels/gdn_norm.cuh"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/warp.cuh"
 
 #include <cuda_runtime.h>
@@ -103,8 +104,7 @@ void fused_gdn_seq(float* state, const float* q, const float* k, const float* v,
                    const int32_t* grow0, const int32_t* gcnt) {
     if ((!state && !state_tab) || !q || !k || !v || !gate || !beta || (y && (!z || !gamma)) || h_k <= 0 || h_v <= 0 ||
         h_v % h_k || T < 0 || groups < 1) {
-        std::fprintf(stderr, "fused_gdn_seq: invalid arguments\n");
-        std::exit(1);
+        refuse("fused_gdn_seq: invalid arguments");
     }
     const dim3 grid((unsigned) h_v, (unsigned) groups);
     if (silu)
@@ -117,8 +117,7 @@ void fused_gdn_seq(float* state, const float* q, const float* k, const float* v,
                                                                                state_tab, slot_rows, grow0, gcnt);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "fused_gdn_seq: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        cuda_failed("fused_gdn_seq: %s", cudaGetErrorString(e));
     }
 }
 

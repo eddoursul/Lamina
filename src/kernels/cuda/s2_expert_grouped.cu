@@ -14,6 +14,7 @@
 #include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/dp4a.hpp"
 #include "lamina/kernels/f16_bits.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/s2_expert_grouped.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -168,8 +169,7 @@ constexpr int THREADS = 256;
 void check(const char* who, void* stream) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "%s launch: %s\n", who, cudaGetErrorString(e));
-        std::exit(1);
+        cuda_failed("%s launch: %s", who, cudaGetErrorString(e));
     }
     // Deliberately NOT synchronising for a non-null stream: this is called once per layer from a captured
     // graph's worth of work, and a sync per launch once made a whole series of measurements the driver's cost
@@ -400,8 +400,7 @@ void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t*
                         unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst,
                         int32_t* ent_tok, void* stream) {
     if (n < 1 || n > kResidentEntries) {
-        std::fprintf(stderr, "moe_group_resident: n must be 1..128\n");
-        std::exit(1);
+        refuse("moe_group_resident: n must be 1..128");
     }
     group_resident_kernel<<<1, kResidentEntries, 0, (cudaStream_t) stream>>>(
         ids, n, k_per_tok, base, (long long) blob, grp_ptr, grp_start, counts, ent_dst, ent_tok);
@@ -412,18 +411,14 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
                     const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
                     const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream, int shape) {
     if (shape != lamina::core::kShapeFlashNext) {
-        std::fprintf(stderr, "moe_grouped_s2: Flash-Next's Q2_0 experts (%d x %d) alone, not compiled shape %d's\n", H,
-                     FF, shape);
-        std::exit(1);
+        refuse("moe_grouped_s2: Flash-Next's Q2_0 experts (%d x %d) alone, not compiled shape %d's", H, FF, shape);
     }
     // the kernels read the activations as aligned words (load_x_chunk): the input's rows and the intermediate's
     if ((((uintptr_t) x_q8_0 | (uintptr_t) scratch) & 3) != 0) {
-        std::fprintf(stderr, "moe_grouped_s2: the activations and the scratch must be 4-byte aligned\n");
-        std::exit(1);
+        refuse("moe_grouped_s2: the activations and the scratch must be 4-byte aligned");
     }
     if (x_scales == nullptr) {
-        std::fprintf(stderr, "moe_grouped_s2: x_scales is null\n");
-        std::exit(1);
+        refuse("moe_grouped_s2: x_scales is null");
     }
     if (cap_groups <= 0 || cap_entries <= 0) return;
     cudaStream_t cs = (cudaStream_t) stream;

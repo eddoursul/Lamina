@@ -908,8 +908,7 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t grid_blocks) {
     if (nq <= 0) return;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > kMaxGridYZ || grid_blocks < 1) {
-        std::fprintf(stderr, "qsa_block_scores: unsupported indexer geometry\n");
-        std::exit(1);
+        refuse("qsa_block_scores: unsupported indexer geometry");
     }
     const int64_t covered = grid_blocks < max_blocks ? grid_blocks : max_blocks;
     if (nq >= kBatchMinQueries) {
@@ -947,8 +946,7 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "qsa_block_scores: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        cuda_failed("qsa_block_scores: %s", cudaGetErrorString(e));
     }
 }
 
@@ -990,8 +988,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     const int64_t tab_rows = topk_tab_rows(max_blocks);
     const size_t smem = topk_smem_bytes(tab_rows, cap);
     if (s.idx_block != R || cap < qsa_max_selection_width(s) || max_blocks < 2) {
-        std::fprintf(stderr, "qsa_block_topk: unsupported geometry or cap\n");
-        std::exit(1);
+        refuse("qsa_block_topk: unsupported geometry or cap");
     }
     if (nq <= MT_MAXQ) {
         // the chunks a query: from the capacity, at most what stays resident with the other queries' (the barriers)
@@ -1016,8 +1013,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
             scores, steps, max_blocks, cap, ids);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {
-            std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e));
-            std::exit(1);
+            cuda_failed("qsa_block_topk: %s", cudaGetErrorString(e));
         }
         return;
     }
@@ -1033,9 +1029,8 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
             if (smem > topk_smem_limit() ||
                 cudaFuncSetAttribute(block_topk_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) !=
                     cudaSuccess) {
-                std::fprintf(stderr, "qsa_block_topk: %lld blocks are past this GPU's selection capacity\n",
-                             (long long) max_blocks);
-                std::exit(1);
+                (void) cudaGetLastError();   // (a refused attribute's error is this refusal, not the next launch's)
+                refuse("qsa_block_topk: %lld blocks are past this GPU's selection capacity", (long long) max_blocks);
             }
             set[dev] = smem;
         }
@@ -1044,8 +1039,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
                                                                               (int) tab_rows, ids);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        cuda_failed("qsa_block_topk: %s", cudaGetErrorString(e));
     }
 }
 

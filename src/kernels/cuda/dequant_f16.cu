@@ -364,9 +364,7 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
             int64_t ld = 0) {
     int be = 0, bb = 0;
     if (!geometry(type, be, bb) || cols % be != 0 || rows <= 0) {
-        std::fprintf(stderr, "dequant: unsupported type %d or shape %lld x %lld\n", type, (long long) rows,
-                     (long long) cols);
-        std::exit(1);
+        refuse("dequant: unsupported type %d or shape %lld x %lld", type, (long long) rows, (long long) cols);
     }
     const int64_t row_bytes = cols / be * bb, gpr = cols / 32, total = rows * gpr;
     if (ld <= 0) ld = cols;
@@ -379,8 +377,7 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
             <<<(unsigned) ((4 * total + 255) / 256), 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {
-            std::fprintf(stderr, "dequant launch: %s\n", cudaGetErrorString(e));
-            std::exit(1);
+            cuda_failed("dequant launch: %s", cudaGetErrorString(e));
         }
         return;
     }
@@ -401,8 +398,7 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
 #undef LAMINA_DQW
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {
-            std::fprintf(stderr, "dequant launch: %s\n", cudaGetErrorString(e));
-            std::exit(1);
+            cuda_failed("dequant launch: %s", cudaGetErrorString(e));
         }
         return;
     }
@@ -426,8 +422,7 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
 #undef LAMINA_DQ
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "dequant launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        cuda_failed("dequant launch: %s", cudaGetErrorString(e));
     }
 }
 

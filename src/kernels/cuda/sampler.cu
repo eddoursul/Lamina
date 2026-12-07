@@ -931,8 +931,7 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
     cfg.gridDim = dim3(kAmCtas, (unsigned) n_tokens, 1);
     const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_cluster_kernel, logits, n_vocab, out);
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "sample_tokens cluster launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        cuda_failed("sample_tokens cluster launch: %s", cudaGetErrorString(e));
     }
     return true;
 }
@@ -942,9 +941,8 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     SamplerParams p = p_in;
     if (n_tokens <= 0 || n_vocab <= 0) return;
     if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) {
-        std::fprintf(stderr, "sample_tokens: penalty_last_n %d needs a history (got %p, len %d)\n", p.penalty_last_n,
-                     (const void*) history, history_len);
-        std::exit(1);
+        refuse("sample_tokens: penalty_last_n %d needs a history (got %p, len %d)", p.penalty_last_n,
+               (const void*) history, history_len);
     }
     const unsigned shmem = (history != nullptr && history_len > 0 && p.penalty_last_n > 0)
                                ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned)   // the penalty bitmap
@@ -993,8 +991,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "sample_tokens launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        cuda_failed("sample_tokens launch: %s", cudaGetErrorString(e));
     }
     if (stream == nullptr) cudaDeviceSynchronize();
 }
@@ -1021,8 +1018,7 @@ void rows_nonfinite(const float* logits, int n_rows, int n, int32_t* flags, void
     rows_nonfinite_kernel<<<dim3(kFlagParts, (unsigned) n_rows), 256, 0, (cudaStream_t) stream>>>(logits, n, flags);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "rows_nonfinite launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        cuda_failed("rows_nonfinite launch: %s", cudaGetErrorString(e));
     }
 }
 

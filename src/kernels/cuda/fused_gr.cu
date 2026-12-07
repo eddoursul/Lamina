@@ -1,6 +1,7 @@
 // src/kernels/cuda/fused_gr.cu - see include/lamina/kernels/fused_gr.hpp.
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/fused_gr.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/warp.cuh"
 #include "xor_scatter.cuh"
 
@@ -670,8 +671,7 @@ size_t fused_gr_scratch_bytes() {
 
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream, int shape) {
     if (n_tok < 1 || n_tok > kFusedGrMaxT || scratch == nullptr || shape < 0 || shape >= lamina::core::kShapeCount) {
-        std::fprintf(stderr, "fused_gr_read_multi: invalid arguments\n");
-        std::exit(1);
+        refuse("fused_gr_read_multi: invalid arguments");
     }
     // zeroed first: the slots past n_tok reach the kernels too, and no argument byte of a captured graph is left
     // indeterminate (a graph's arguments are then the same run to run)
@@ -687,16 +687,14 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* 
             x.s_down != a[0].s_down || x.q_up != a[0].q_up || x.s_up != a[0].s_up || (x.q_down && !x.s_down) ||
             (x.q_up && !x.s_up) || x.w_norm != a[0].w_norm || x.gate_ema != a[0].gate_ema || x.eps != a[0].eps ||
             x.est_norm != a[0].est_norm || x.est_gates != a[0].est_gates || (x.est_norm && (!x.est_gates || !x.est))) {
-            std::fprintf(stderr, "fused_gr_read_multi: invalid arguments for token %d\n", t);
-            std::exit(1);
+            refuse("fused_gr_read_multi: invalid arguments for token %d", t);
         }
     }
     m.T = n_tok;
     lamina::core::with_shape(shape, [&](auto sh) { read_multi<sh>(n_tok, m, scratch, (cudaStream_t) stream); });
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "fused_gr_read_multi: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        cuda_failed("fused_gr_read_multi: %s", cudaGetErrorString(e));
     }
 }
 

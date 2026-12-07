@@ -5,6 +5,7 @@
 // and IQ4_XS (`quantize_q8_K` below).
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/f16_bits.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/quantize_act.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -137,12 +138,10 @@ __global__ void quantize_q8_K_kernel(const float* __restrict__ x, uint8_t* __res
 void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_t n, void* stream) {
     if (n <= 0) return;
     if (n % QK8_0 != 0) {
-        std::fprintf(stderr, "quantize_q8_0_scaled: n %lld is not a multiple of %d\n", (long long) n, QK8_0);
-        std::exit(1);
+        refuse("quantize_q8_0_scaled: n %lld is not a multiple of %d", (long long) n, QK8_0);
     }
     if (scales == nullptr) {
-        std::fprintf(stderr, "quantize_q8_0_scaled: scales is null\n");
-        std::exit(1);
+        refuse("quantize_q8_0_scaled: scales is null");
     }
     const long long nb = n / QK8_0;
     const int threads = 128;
@@ -150,8 +149,7 @@ void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_
     quantize_q8_0_scaled_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, scales, nb);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "quantize_q8_0_scaled launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        cuda_failed("quantize_q8_0_scaled launch: %s", cudaGetErrorString(e));
     }
     if (stream == nullptr) cudaDeviceSynchronize();
 }
@@ -159,8 +157,7 @@ void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_
 void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     if (n <= 0) return;
     if (n % QK_K != 0) {
-        std::fprintf(stderr, "quantize_q8_K: n %lld is not a multiple of %d\n", (long long) n, QK_K);
-        std::exit(1);
+        refuse("quantize_q8_K: n %lld is not a multiple of %d", (long long) n, QK_K);
     }
     const long long nb = n / QK_K;
     const int threads = 64;   // one block per thread, and a block is 256 elements
@@ -168,8 +165,7 @@ void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     quantize_q8_K_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, nb);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "quantize_q8_K launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        cuda_failed("quantize_q8_K launch: %s", cudaGetErrorString(e));
     }
     if (stream == nullptr) cudaDeviceSynchronize();
 }

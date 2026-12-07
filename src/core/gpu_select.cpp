@@ -622,7 +622,7 @@ void GpuClocks::start() {
     }
     st_->thread = std::thread([this] { run(); });
     set_cuda_fault_release(&GpuClocks::release_now);   // a CUDA fault releases them before it is handed on
-    static const int at_exit = std::atexit([] { GpuClocks::release_now(); });   // std::exit from a failed launch
+    static const int at_exit = std::atexit([] { GpuClocks::release_now(); });   // an exit that skips destructors
     (void) at_exit;
 }
 

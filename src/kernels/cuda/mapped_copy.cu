@@ -1,4 +1,5 @@
 // src/kernels/cuda/mapped_copy.cu - see include/lamina/kernels/mapped_copy.hpp.
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/mapped_copy.hpp"
 
 #include <cuda_runtime.h>
@@ -14,8 +15,7 @@ namespace {
 bool check_launch(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "%s launch: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
+        cuda_failed("%s launch: %s", what, cudaGetErrorString(e));
     }
     return true;
 }
@@ -37,8 +37,7 @@ __global__ void copy_from_mapped_kernel(float4* __restrict__ dst, const volatile
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
     if (((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
-        std::fprintf(stderr, "copy_from_mapped: both pointers must be 16-byte aligned\n");
-        std::exit(1);
+        refuse("copy_from_mapped: both pointers must be 16-byte aligned");
     }
     constexpr int64_t kThreads = 256, kMostBlocks = 64;
     const int64_t n4 = n / 4;
@@ -67,8 +66,7 @@ __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32
 void doorbell_publish(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k, float* x_out,
                       int32_t* ids_out, float* weights_out, uint32_t* d_seq, void* stream) {
     if (k > 1024) {
-        std::fprintf(stderr, "doorbell_publish: k too large\n");
-        std::exit(1);
+        refuse("doorbell_publish: k too large");
     }
     doorbell_publish_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, ids, weights, (int) n, (int) k, x_out, ids_out,
                                                                    weights_out, d_seq);
@@ -98,8 +96,7 @@ __global__ void copy_from_mapped_multi_kernel(MappedCopies a) {
 void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
     if (n <= 0) return;
     if (n > 8) {
-        std::fprintf(stderr, "copy_from_mapped_multi: at most 8 copies\n");
-        std::exit(1);
+        refuse("copy_from_mapped_multi: at most 8 copies");
     }
     MappedCopies a;
     int64_t most = 0;

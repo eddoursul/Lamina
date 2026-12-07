@@ -16,6 +16,7 @@
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
 #include "lamina/kernels/f16_bits.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_ple_postops.hpp"
 #include "lamina/kernels/ngram.hpp"
@@ -54,8 +55,7 @@ __global__ void history_advance_kernel(float* __restrict__ history, const float*
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "ple_block: %s: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
+        cuda_failed("ple_block: %s: %s", what, cudaGetErrorString(e));
     }
 }
 

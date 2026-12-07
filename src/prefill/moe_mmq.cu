@@ -3,6 +3,7 @@
 // ggml-cuda.cu it references.
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/cpu/hadamard.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
 
 #include "common.cuh"
@@ -21,8 +22,7 @@ namespace {
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "prefill mmq: %s: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
+        lamina::kernels::cuda_failed("prefill mmq: %s: %s", what, cudaGetErrorString(e));
     }
 }
 
@@ -386,7 +386,7 @@ void run_type(ggml_backend_cuda_context& ctx, ggml_type t, const mmq_args& a, gg
         case GGML_TYPE_TQP6: run_case<GGML_TYPE_TQP6>(ctx, a, prec, s); break;
         case GGML_TYPE_TQP7: run_case<GGML_TYPE_TQP7>(ctx, a, prec, s); break;
 #endif
-        default: std::fprintf(stderr, "prefill mmq: type %d is not covered\n", (int) t); std::exit(1);
+        default: lamina::kernels::refuse("prefill mmq: type %d is not covered", (int) t);
     }
 }
 }   // namespace
@@ -437,8 +437,7 @@ void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols,
     if (rows <= 0) return;
     if (native_fp4(t)) {   // llama.cpp's choice on the FP4 tensor cores: FP4 activations, a scale a row
         if (t == GGML_TYPE_NVFP4 && scale == nullptr) {
-            std::fprintf(stderr, "prefill mmq: NVFP4 rows on the FP4 tensor cores need quantize's row scales\n");
-            std::exit(1);
+            lamina::kernels::refuse("prefill mmq: NVFP4 rows on the FP4 tensor cores need quantize's row scales");
         }
         const bool aligned = (uintptr_t) x % 32 == 0 && (ld * 4) % 32 == 0;
         quantize_mmq_fp4_cuda(x, GGML_TYPE_F32, ids, xq, scale, (ggml_type) t, aligned, cols, ld, rows * ld, rows * ld,
@@ -454,8 +453,7 @@ void quantize_f16(const uint16_t* x, const int32_t* ids, void* xq, int t, int64_
                   void* stream, const float* signs) {
     if (rows <= 0) return;
     if (native_fp4(t)) {
-        std::fprintf(stderr, "prefill mmq: quantize_f16 writes q8_1, which type %d does not read on this card\n", t);
-        std::exit(1);
+        lamina::kernels::refuse("prefill mmq: quantize_f16 writes q8_1, which type %d does not read on this card", t);
     }
     const int64_t ne0 = pad512(cols);
     constexpr int B = CUDA_QUANTIZE_BLOCK_SIZE_MMQ;
@@ -471,7 +469,7 @@ void quantize_f16(const uint16_t* x, const int32_t* ids, void* xq, int t, int64_
         case MMQ_Q8_1_DS_LAYOUT_D4: LAMINA_QF16(MMQ_Q8_1_DS_LAYOUT_D4); break;
         case MMQ_Q8_1_DS_LAYOUT_DS4: LAMINA_QF16(MMQ_Q8_1_DS_LAYOUT_DS4); break;
         case MMQ_Q8_1_DS_LAYOUT_D2S6: LAMINA_QF16(MMQ_Q8_1_DS_LAYOUT_D2S6); break;
-        default: std::fprintf(stderr, "prefill mmq: no q8_1 layout for type %d\n", t); std::exit(1);
+        default: lamina::kernels::refuse("prefill mmq: no q8_1 layout for type %d", t);
     }
 #undef LAMINA_QF16
     ck(cudaGetLastError(), "quantize_f16");
@@ -557,8 +555,7 @@ __global__ void zero_after_kernel(const __grid_constant__ ZeroArgs za, int words
 void zero_after(uint8_t* const* at, int n, size_t bytes, void* stream) {
     if (n <= 0 || bytes == 0) return;
     if (n > kGatherGroupMax || bytes > 4096) {
-        std::fprintf(stderr, "prefill mmq: zero_after takes up to %d places of up to 4096 bytes\n", kGatherGroupMax);
-        std::exit(1);
+        lamina::kernels::refuse("prefill mmq: zero_after takes up to %d places of up to 4096 bytes", kGatherGroupMax);
     }
     ZeroArgs za{};
     for (int q = 0; q < n; ++q) za.at[q] = (uint32_t*) at[q];
@@ -570,17 +567,16 @@ void zero_after(uint8_t* const* at, int n, size_t bytes, void* stream) {
 void Context::run(const Product& p, void* stream) {
     if (p.n <= 0 || p.max_rows <= 0) return;
     if (p.ids_rows < ids_table_rows(p.total_rows)) {
-        std::fprintf(stderr, "prefill mmq: a row map of %lld entries, where its launch takes %lld (%lld rows)\n",
-                     (long long) p.ids_rows, (long long) ids_table_rows(p.total_rows), (long long) p.total_rows);
-        std::exit(1);
+        lamina::kernels::refuse("prefill mmq: a row map of %lld entries, where its launch takes %lld (%lld rows)",
+                                (long long) p.ids_rows, (long long) ids_table_rows(p.total_rows),
+                                (long long) p.total_rows);
     }
     const ggml_type t = (ggml_type) p.type;
     const ggml_prec prec = prec_of(p.type);
     const int J = j_best(t, p.opt_rows > 0 ? std::min(p.opt_rows, p.max_rows) : p.max_rows,
                          ggml_cuda_mmq_needs_fallback(p.w_rows), prec);
     if (J <= 0) {
-        std::fprintf(stderr, "prefill mmq: no tile for %s on this card\n", type_str(t));
-        std::exit(1);
+        lamina::kernels::refuse("prefill mmq: no tile for %s on this card", type_str(t));
     }
     auto& ctx = *(ggml_backend_cuda_context*) ctx_;
     const cudaStream_t s = (cudaStream_t) stream;
@@ -636,9 +632,8 @@ void Context::run(const Product& p, void* stream) {
             return;
         }
 #endif
-        std::fprintf(stderr, "prefill mmq: no pointer-table MMQ for %s [%lld, %lld] (%d experts)\n", type_str(t),
-                     (long long) p.w_rows, (long long) p.w_cols, p.n);
-        std::exit(1);
+        lamina::kernels::refuse("prefill mmq: no pointer-table MMQ for %s [%lld, %lld] (%d experts)", type_str(t),
+                                (long long) p.w_rows, (long long) p.w_cols, p.n);
     }
     run_type(ctx, t, a, prec, s);
     ck(cudaGetLastError(), "mul_mat_q");
@@ -649,13 +644,11 @@ void Context::run_dense(const void* w, int type, int64_t rows, int64_t cols, con
     if (T <= 0) return;
     const ggml_type t = (ggml_type) type;
     if (native_fp4(type)) {
-        std::fprintf(stderr, "prefill mmq: a dense product of a type the FP4 tensor cores take is not built\n");
-        std::exit(1);
+        lamina::kernels::refuse("prefill mmq: a dense product of a type the FP4 tensor cores take is not built");
     }
     const int J = j_best(t, T, ggml_cuda_mmq_needs_fallback(rows), GGML_PREC_Q8);
     if (J <= 0) {
-        std::fprintf(stderr, "prefill mmq: no tile for %s on this card\n", type_str(t));
-        std::exit(1);
+        lamina::kernels::refuse("prefill mmq: no tile for %s on this card", type_str(t));
     }
     const int64_t bpr = cols / ggml_blck_size(t);
     const int64_t s12 = T * pad512(cols) * (int64_t) sizeof(block_q8_1) / (QK8_1 * (int64_t) sizeof(int));
@@ -738,10 +731,9 @@ void swiglu_quantize(const float* gu, void* xq, int t, int64_t rows, int64_t n_f
                      const float* signs) {
     if (rows <= 0) return;
     if (n_ff % 4 != 0 || native_fp4(t)) {
-        std::fprintf(stderr,
-                     "prefill mmq: swiglu_quantize needs a multiple of 4 values a row (%lld) and q8_1's type (%d)\n",
-                     (long long) n_ff, t);
-        std::exit(1);
+        lamina::kernels::refuse(
+            "prefill mmq: swiglu_quantize needs a multiple of 4 values a row (%lld) and q8_1's type (%d)",
+            (long long) n_ff, t);
     }
     const int64_t ne0 = pad512(n_ff);
     constexpr int B = CUDA_QUANTIZE_BLOCK_SIZE_MMQ;
@@ -758,7 +750,7 @@ void swiglu_quantize(const float* gu, void* xq, int t, int64_t rows, int64_t n_f
         case MMQ_Q8_1_DS_LAYOUT_D4: LAMINA_SWQ(MMQ_Q8_1_DS_LAYOUT_D4); break;
         case MMQ_Q8_1_DS_LAYOUT_DS4: LAMINA_SWQ(MMQ_Q8_1_DS_LAYOUT_DS4); break;
         case MMQ_Q8_1_DS_LAYOUT_D2S6: LAMINA_SWQ(MMQ_Q8_1_DS_LAYOUT_D2S6); break;
-        default: std::fprintf(stderr, "prefill mmq: no q8_1 layout for type %d\n", t); std::exit(1);
+        default: lamina::kernels::refuse("prefill mmq: no q8_1 layout for type %d", t);
     }
 #undef LAMINA_SWQ
     ck(cudaGetLastError(), "swiglu_quantize");
