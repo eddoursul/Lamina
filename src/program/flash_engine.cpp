@@ -414,26 +414,9 @@ int FlashEngine::read_model() {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
-        // the run's expert math, each layer's: the GPU's kernels and the CPU pool's SwiGLU read it there
+        // the run's expert math, each layer's: the GPU's kernels and the CPU pool's SwiGLU read it there (each
+        // layer's formats have the kernels it asks for: flash_file_problem)
         for (lamina::kernels::cpu::NativeFmt& f : xlay.fmt) f.exact = o.expert_math == "exact";
-    }
-    for (int64_t l = 0; l < xlay.n_layers; ++l) {
-        const auto& f = xlay.fmt[(size_t) l];
-        if (!lamina::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)) {
-            std::fprintf(stderr, "lamina: layer %lld's experts (GGML types %d / %d) have no GPU kernels\n",
-                         (long long) l, f.gu_type, f.d_type);
-            return 1;
-        }
-        // exact's kernels cover the K-quant files' formats: refuse others here rather than at the first hit
-        if (f.exact && (!lamina::kernels::native_expert_exact_supported(f.gu_type, f.d_type, f.gu_act, f.d_act) ||
-                        ((f.gu_type == GgmlType::Q5_K || f.d_type == GgmlType::Q5_K) && q5k_mins < 0))) {
-            std::fprintf(stderr,
-                         "lamina: --expert-math exact has no bit-exact GPU kernels for layer "
-                         "%lld's experts (GGML types %d / %d, activations %d / %d; Q5_K needs this build's "
-                         "ggml rounding known); use --expert-math fast\n",
-                         (long long) l, f.gu_type, f.d_type, f.gu_act, f.d_act);
-            return 2;
-        }
     }
 #if LAMINA_X86
     if (!lamina::kernels::cpu::cpu_avx512_ok())

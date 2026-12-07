@@ -163,9 +163,9 @@ std::string flash_file_problem(const std::vector<std::string>& shards, const Fil
         if (o.expert_exact && (!K::native_expert_exact_supported(f.gu_type, f.d_type, f.gu_act, f.d_act) ||
                                ((f.gu_type == GgmlType::Q5_K || f.d_type == GgmlType::Q5_K) && q5k_mins < 0)))
             return "--expert-math exact has no bit-exact GPU kernels for layer " + std::to_string(l) +
-                   "'s experts (GGML "
-                   "types " +
-                   std::to_string(f.gu_type) + " / " + std::to_string(f.d_type) + "); use --expert-math fast";
+                   "'s experts (GGML types " + std::to_string(f.gu_type) + " / " + std::to_string(f.d_type) +
+                   ", activations " + std::to_string(f.gu_act) + " / " + std::to_string(f.d_act) +
+                   "; Q5_K needs this build's ggml rounding known); use --expert-math fast";
     }
     // the arena takes the metadata's expert count (ArenaExpertSource::open)
     if (lay.n_expert != g.n_expert)
