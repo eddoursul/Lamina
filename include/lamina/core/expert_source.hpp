@@ -29,6 +29,10 @@
 #include <string>
 #include <vector>
 
+namespace lamina::platform {
+class MadeGate;
+}
+
 namespace lamina::core {
 
 class TierGpu;
@@ -296,6 +300,19 @@ public:
     double load_gib_per_second() const { return gib_per_s_; }
 
 private:
+    // open()'s steps, its state between them (expert_source.cpp)
+    struct OpenState;
+    bool index_kept(OpenState& st, std::string& err);
+    void map_anonymous(OpenState& st);
+    void place_blocks(OpenState& st, lamina::platform::MadeGate& gate);
+    void place_tail(OpenState& st, int64_t first);
+    void load_layers(OpenState& st, int threads);
+    bool settle(OpenState& st, std::string& err);
+    void settle_anonymous(OpenState& st);
+    bool verify_loaded(const OpenState& st, std::string& err);
+    void compose_note(const OpenState& st);
+    bool open_files(const OpenState& st, std::string& err);
+
     const lamina::kernels::cpu::ExpertLayout* lay_ = nullptr;   ///< set_layout's
     std::vector<uint8_t*> layer_base_;        ///< each layer's experts: a pinned block, or a part of `tail_`
     std::vector<const uint8_t*> layer_dev_;   ///< the device alias of each pinned layer (null for the others)

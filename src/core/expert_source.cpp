@@ -564,9 +564,35 @@ LoadStats load_experts_gguf(const std::vector<std::string>& shards, const std::v
     st.seconds = seconds;
     return st;
 }
+
+// each layer's place: its experts in RAM, then room for a whole slot-sized copy (the largest blob) from its last
+// expert; a page at least (a layer whose experts are all in VRAM still registers one)
+std::vector<uint64_t> layer_rooms(const lamina::kernels::cpu::ExpertLayout& lay, const std::vector<int64_t>& kept) {
+    constexpr uint64_t kMinRoom = 4096;
+    std::vector<uint64_t> room;
+    for (int64_t l = 0; l < lay.n_layers; ++l) {
+        const uint64_t bytes = lay.blob_bytes(l) * (uint64_t) kept[(size_t) l];
+        room.push_back(std::max<uint64_t>(bytes + (lay.max_blob - lay.blob_bytes(l)), kMinRoom));
+    }
+    return room;
+}
 }   // namespace
 
 ArenaExpertSource::~ArenaExpertSource() { close(); }
+
+// open()'s state between its steps
+struct ArenaExpertSource::OpenState {
+    int64_t n_layers = 0, n_expert = 0;
+    std::vector<int64_t> kept;     // each layer's experts in RAM
+    std::vector<GgufSpan> spans;   // each layer's gate, up and down tensors in the model's files
+    std::vector<uint64_t> room;    // each layer's place: its blobs, then room for a slot-sized copy from its last
+    bool anon = false;             // one anonymous range, each layer page-locked once read (Linux)
+    uint64_t pinned_total = 0;
+    std::string tail_note;                     // the pageable layers' lock, for the note
+    std::atomic<bool> reserve_failed{false};   // (the placer's, read by the reads)
+    std::vector<char> reg_ok;                  // the anonymous range's layers page-locked
+    LoadStats stats;
+};
 
 bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, std::string& err) {
     close();
@@ -579,235 +605,264 @@ bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, st
         err = "ArenaExpertSource: no expert layout (set_layout)";
         return false;
     }
-    const lamina::kernels::cpu::ExpertLayout& lay = *lay_;
-    if (lay.n_layers != n_layers || lay.n_expert != n_expert) {
+    if (lay_->n_layers != n_layers || lay_->n_expert != n_expert) {
         err = "ArenaExpertSource: the expert layout was loaded for a different geometry";
         return false;
     }
-    // --vram-pin-gib: the experts only in VRAM are left out, each layer's others packed in expert order
-    std::vector<int64_t> kept((size_t) n_layers, n_expert);
-    if (!vram_only_.empty()) {
-        if (vram_only_.size() != (size_t) (n_layers * n_expert)) {
-            err = "ArenaExpertSource: the VRAM-only mask was built for a different geometry";
-            return false;
-        }
-        idx_.assign(vram_only_.size(), -1);
-        for (int64_t l = 0; l < n_layers; ++l) {
-            int32_t at = 0;
-            for (int64_t e = 0; e < n_expert; ++e) {
-                const size_t i = (size_t) (l * n_expert + e);
-                if (vram_only_[i] == 0) idx_[i] = at++;
-                else vram_only_bytes_ += lay.blob_bytes(l);
-            }
-            kept[(size_t) l] = at;
-        }
-    }
-
+    OpenState st;
+    st.n_layers = n_layers;
+    st.n_expert = n_expert;
     // the expert tensors found before the allocation, not after: a model that does not match the layout is refused
     // before 34 GB and a minute of loading are spent
-    std::vector<GgufSpan> spans;
-    if (!locate_experts_gguf(gguf_, lay, spans, err)) return false;
+    if (!index_kept(st, err) || !locate_experts_gguf(gguf_, *lay_, st.spans, err)) return false;
+    st.room = layer_rooms(*lay_, st.kept);
+    map_anonymous(st);
+    load_layers(st, threads);
+    if (!settle(st, err) || !verify_loaded(st, err)) return false;
+    compose_note(st);
+    if (!open_files(st, err)) return false;
+    n_expert_ = n_expert;
+    reads_ = 0;
+    gib_per_s_ = st.stats.gib_per_second();
+    return true;
+}
 
-    // one pinned block per layer, each followed by room for a whole slot-sized copy (the largest blob) from its last
-    // expert; the layers past the pinning budget in one pageable range, locked resident
-    const uint64_t maxb = lay.max_blob;
-    std::vector<uint64_t> room;
-    for (int64_t l = 0; l < n_layers; ++l) {
-        const uint64_t bytes = lay.blob_bytes(l) * (uint64_t) kept[(size_t) l];
-        // (never empty: a layer whose experts are all in VRAM still registers a page)
-        room.push_back(std::max<uint64_t>(bytes + (maxb - lay.blob_bytes(l)), 4096));
+// --vram-pin-gib: the experts only in VRAM are left out, each layer's others packed in expert order
+bool ArenaExpertSource::index_kept(OpenState& st, std::string& err) {
+    st.kept.assign((size_t) st.n_layers, st.n_expert);
+    if (vram_only_.empty()) return true;
+    if (vram_only_.size() != (size_t) (st.n_layers * st.n_expert)) {
+        err = "ArenaExpertSource: the VRAM-only mask was built for a different geometry";
+        return false;
     }
-    uint64_t pinned_total = 0;
-    std::string tail_note;
-    bool anon = false;
+    idx_.assign(vram_only_.size(), -1);
+    for (int64_t l = 0; l < st.n_layers; ++l) {
+        int32_t at = 0;
+        for (int64_t e = 0; e < st.n_expert; ++e) {
+            const size_t i = (size_t) (l * st.n_expert + e);
+            if (vram_only_[i] == 0) idx_[i] = at++;
+            else vram_only_bytes_ += lay_->blob_bytes(l);
+        }
+        st.kept[(size_t) l] = at;
+    }
+    return true;
+}
+
+// Linux: the layers in one anonymous range, each on pages of its own (registered alone), page-locked once read;
+// LAMINA_PIN_AFTER_COPY=0 keeps the cudaHostAlloc blocks (the A/B arm)
+void ArenaExpertSource::map_anonymous(OpenState& st) {
 #if !defined(_WIN32)
-    // LAMINA_PIN_AFTER_COPY=0 keeps the cudaHostAlloc blocks (the A/B arm)
     static const bool pin_after = [] {
         const char* v = std::getenv("LAMINA_PIN_AFTER_COPY");
         return v == nullptr || std::atoi(v) != 0;
     }();
-    if (pin_after) {
-        constexpr uint64_t kAlign = 2ull << 20;   // every layer on pages of its own: each one registers alone
-        std::vector<uint64_t> at;
-        uint64_t total = 0;
-        for (int64_t l = 0; l < n_layers; ++l) {
-            at.push_back(total);
-            total += (room[(size_t) l] + kAlign - 1) / kAlign * kAlign;
-        }
-        void* m = mmap(nullptr, (size_t) total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (m != MAP_FAILED) {
-            // its layers are pinned as they load: kept out of the children the server starts later (fork() would
-            // copy every pinned page into each of them: nvidia-smi once loaded took another 56 GiB on Flash-Next)
-            if (!lamina::platform::keep_from_children(m, total))
-                lamina::platform::notice("madvise(MADV_DONTFORK) refused for the experts' RAM: a program started after "
-                                         "the load (nvidia-smi, an MCP server) takes a copy of it");
-            anon_ = m;
-            anon_bytes_ = total;
-            anon = true;
-            for (int64_t l = 0; l < n_layers; ++l) layer_base_.push_back((uint8_t*) m + at[(size_t) l]);
-        }
+    if (!pin_after) return;
+    constexpr uint64_t kAlign = 2ull << 20;
+    std::vector<uint64_t> at;
+    uint64_t total = 0;
+    for (int64_t l = 0; l < st.n_layers; ++l) {
+        at.push_back(total);
+        total += (st.room[(size_t) l] + kAlign - 1) / kAlign * kAlign;
     }
+    void* m = mmap(nullptr, (size_t) total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return;
+    // its layers are pinned as they load: kept out of the children the server starts later (fork() would copy every
+    // pinned page into each of them: nvidia-smi once loaded took another 56 GiB on Flash-Next)
+    if (!lamina::platform::keep_from_children(m, total))
+        lamina::platform::notice("madvise(MADV_DONTFORK) refused for the experts' RAM: a program started after the "
+                                 "load (nvidia-smi, an MCP server) takes a copy of it");
+    anon_ = m;
+    anon_bytes_ = total;
+    st.anon = true;
+    for (int64_t l = 0; l < st.n_layers; ++l) layer_base_.push_back((uint8_t*) m + at[(size_t) l]);
+#else
+    (void) st;
 #endif
-    // a pinned block per layer, in order; the layers past the first refusal in one pageable range (false: none)
-    std::atomic<bool> reserve_failed{false};   // (the placer's, read by the reads)
-    auto place_layers = [&](const std::function<void(int64_t)>& placed) {
-        for (int64_t l = 0; l < n_layers; ++l) {
-            void* p = nullptr;
-            if (cudaHostAlloc(&p, (size_t) room[(size_t) l], cudaHostAllocPortable | cudaHostAllocMapped) !=
-                cudaSuccess) {
-                (void) cudaGetLastError();
-                for (int64_t m = l; m < n_layers; ++m) tail_bytes_ += room[(size_t) m];
-                tail_ = lamina::platform::reserve_pageable(tail_bytes_);
-                if (tail_ == nullptr) {
-                    reserve_failed = true;
-                    placed(n_layers);
-                    return;
-                }
-                const lamina::platform::LockResult lr = lamina::platform::lock_resident(tail_, tail_bytes_);
-                lamina::platform::say_not_locked(lr, tail_bytes_, "the experts past those the driver pinned");
-                tail_note = lr.note;
-                tail_locked_ = lr.locked_bytes;
-                uint8_t* at = (uint8_t*) tail_;
-                for (int64_t m = l; m < n_layers; ++m) {
-                    layer_base_[(size_t) m] = at;
-                    at += room[(size_t) m];
-                }
-                placed(n_layers);
-                return;
-            }
-            blocks_.push_back((uint8_t*) p);
-            layer_base_[(size_t) l] = (uint8_t*) p;
-            void* d = nullptr;
-            layer_dev_[(size_t) l] = cudaHostGetDevicePointer(&d, p, 0) == cudaSuccess ? (const uint8_t*) d : nullptr;
+}
+
+// a pinned block per layer, in order, each published to `gate` once made; at the first refusal the rest in one
+// pageable range (place_tail)
+void ArenaExpertSource::place_blocks(OpenState& st, lamina::platform::MadeGate& gate) {
+    for (int64_t l = 0; l < st.n_layers; ++l) {
+        void* p = nullptr;
+        if (cudaHostAlloc(&p, (size_t) st.room[(size_t) l], cudaHostAllocPortable | cudaHostAllocMapped) !=
+            cudaSuccess) {
             (void) cudaGetLastError();
-            pinned_total += room[(size_t) l];
-            placed(l + 1);
+            place_tail(st, l);
+            gate.made((size_t) st.n_layers);
+            return;
         }
-    };
-    // A layer is read as soon as its block exists: the blocks are allocated on a thread of their own (all of them
-    // first, 48 cudaHostAlloc blocks of 1-1.5 GiB, delayed the reads by 3.5 s on IQ3_S, 6 on UD-Q4_K_XL)
+        blocks_.push_back((uint8_t*) p);
+        layer_base_[(size_t) l] = (uint8_t*) p;
+        void* d = nullptr;
+        layer_dev_[(size_t) l] = cudaHostGetDevicePointer(&d, p, 0) == cudaSuccess ? (const uint8_t*) d : nullptr;
+        (void) cudaGetLastError();
+        st.pinned_total += st.room[(size_t) l];
+        gate.made((size_t) (l + 1));
+    }
+}
+
+// the layers from `first` on in one pageable range, locked resident; st.reserve_failed where it cannot be had
+void ArenaExpertSource::place_tail(OpenState& st, int64_t first) {
+    tail_bytes_ = 0;
+    for (int64_t l = first; l < st.n_layers; ++l) tail_bytes_ += st.room[(size_t) l];
+    tail_ = lamina::platform::reserve_pageable(tail_bytes_);
+    if (tail_ == nullptr) {
+        st.reserve_failed = true;
+        return;
+    }
+    const lamina::platform::LockResult lr = lamina::platform::lock_resident(tail_, tail_bytes_);
+    lamina::platform::say_not_locked(lr, tail_bytes_, "the experts past those the driver pinned");
+    st.tail_note = lr.note;
+    tail_locked_ = lr.locked_bytes;
+    uint8_t* at = (uint8_t*) tail_;
+    for (int64_t l = first; l < st.n_layers; ++l) {
+        layer_base_[(size_t) l] = at;
+        at += st.room[(size_t) l];
+    }
+}
+
+// The layers read from the model's files into their places.  Blocks: a layer read as soon as its block exists, the
+// blocks made on a thread of their own (all of them first, 48 cudaHostAlloc blocks of 1-1.5 GiB, delayed the reads by
+// 3.5 s on IQ3_S, 6 on UD-Q4_K_XL).  The anonymous range: each layer page-locked by the thread that read it, once in
+// place (the registrations overlap the other layers' reads, and the pages are not left to the swap meanwhile).  An
+// exception of a read or of the placer is the load's error once every thread has ended (the placer's first: the reads
+// stopped for it).
+void ArenaExpertSource::load_layers(OpenState& st, int threads) {
     lamina::platform::MadeGate placed_gate;
     lamina::platform::JoiningThread placer;
-    if (!anon) {
-        layer_base_.assign((size_t) n_layers, nullptr);
-        layer_dev_.assign((size_t) n_layers, nullptr);
-        auto publish = [&](int64_t n) { placed_gate.made((size_t) n); };
+    if (!st.anon) {
+        layer_base_.assign((size_t) st.n_layers, nullptr);
+        layer_dev_.assign((size_t) st.n_layers, nullptr);
         int dev0 = 0;
         (void) cudaGetDevice(&dev0);
-        // (publish by value: the thread calls it after this block ends, where a reference would dangle)
-        placer.start([&, dev0, publish] {
+        placer.start([this, &st, &placed_gate, dev0] {
             try {
                 (void) cudaSetDevice(dev0);
-                place_layers(publish);
+                place_blocks(st, placed_gate);
             } catch (...) {
                 placed_gate.stop();   // the reads waiting for a block end (the load fails); join() throws it
                 throw;
             }
         });
     }
-    auto layer_ready = [&](int64_t l) { return placed_gate.wait((size_t) l) && !reserve_failed; };
+    auto layer_ready = [&](int64_t l) { return placed_gate.wait((size_t) l) && !st.reserve_failed; };
     if (const char* v = std::getenv("LAMINA_LOAD_THREADS"); v != nullptr && std::atoi(v) > 0) threads = std::atoi(v);
-    // the anonymous arena: each layer page-locked by the thread that read it, as soon as it is in place (the
-    // registrations overlap the other layers' reads, and the pages are not left to the swap meanwhile)
-    std::vector<char> reg_ok((size_t) n_layers, 0);
+    st.reg_ok.assign((size_t) st.n_layers, 0);
     int dev = 0;
     (void) cudaGetDevice(&dev);
     auto on_layer = [&](int64_t l) {
-        if (!anon) return;
+        if (!st.anon) return;
         (void) cudaSetDevice(dev);
-        if (cudaHostRegister(layer_base_[(size_t) l], (size_t) room[(size_t) l],
+        if (cudaHostRegister(layer_base_[(size_t) l], (size_t) st.room[(size_t) l],
                              cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess)
-            reg_ok[(size_t) l] = 1;
+            st.reg_ok[(size_t) l] = 1;
         else (void) cudaGetLastError();
     };
-    // an exception of a read or of the placer: the load's error once every thread has ended (the placer's first: the
-    // reads stopped for it)
-    LoadStats st;
     try {
-        st = load_experts_gguf(gguf_, spans, layer_base_, lay, threads, on_layer, idx_, vram_only_bytes_,
-                               anon ? nullptr : std::function<bool(int64_t)>(layer_ready), uncached_);
+        st.stats = load_experts_gguf(gguf_, st.spans, layer_base_, *lay_, threads, on_layer, idx_, vram_only_bytes_,
+                                     st.anon ? nullptr : std::function<bool(int64_t)>(layer_ready), uncached_);
     } catch (const std::exception& e) {
-        st.error = e.what();
+        st.stats.error = e.what();
     }
     try {
         placer.join();
     } catch (const std::exception& e) {
-        st.error = e.what();
+        st.stats.error = e.what();
     }
-    if (!anon) pinned_layers_ = (int64_t) blocks_.size();
-    if (reserve_failed) {
+    if (!st.anon) pinned_layers_ = (int64_t) blocks_.size();
+}
+
+// the load's end: a reserve refused or a read failed closes the arena (the layers page-locked so far unregistered
+// first: close() knows only the kept ones); the anonymous range keeps what it registered
+bool ArenaExpertSource::settle(OpenState& st, std::string& err) {
+    if (st.reserve_failed) {
+        const uint64_t bytes = tail_bytes_;
         close();
-        err = "ArenaExpertSource: the arena could not be reserved (" + std::to_string(tail_bytes_) + " B)";
+        err = "ArenaExpertSource: the arena could not be reserved (" + std::to_string(bytes) + " B)";
         return false;
     }
-    if (!st.error.empty()) {
-        for (int64_t l = 0; l < n_layers; ++l)
-            if (reg_ok[(size_t) l]) (void) cudaHostUnregister(layer_base_[(size_t) l]);
+    if (!st.stats.error.empty()) {
+        for (int64_t l = 0; l < st.n_layers; ++l)
+            if (st.reg_ok[(size_t) l]) (void) cudaHostUnregister(layer_base_[(size_t) l]);
         close();
-        err = "ArenaExpertSource: " + st.error;
+        err = "ArenaExpertSource: " + st.stats.error;
         return false;
     }
+    if (st.anon) settle_anonymous(st);
+    return true;
+}
+
+// the anonymous range's registered layers up to the first refused one; from there on, locked resident instead
+void ArenaExpertSource::settle_anonymous(OpenState& st) {
 #if !defined(_WIN32)
-    if (anon) {   // the registered layers up to the first refused one; from there on, locked resident instead
-        int64_t l = 0;
-        while (l < n_layers && reg_ok[(size_t) l]) ++l;
-        for (int64_t m = l + 1; m < n_layers; ++m)
-            if (reg_ok[(size_t) m]) (void) cudaHostUnregister(layer_base_[(size_t) m]);
-        for (int64_t k = 0; k < l; ++k) {
-            uint8_t* p = layer_base_[(size_t) k];
-            registered_.push_back({p, room[(size_t) k]});
-            void* d = nullptr;
-            layer_dev_.push_back(cudaHostGetDevicePointer(&d, p, 0) == cudaSuccess ? (const uint8_t*) d : nullptr);
-            (void) cudaGetLastError();
-            pinned_total += room[(size_t) k];
-        }
-        pinned_layers_ = l;
-        for (int64_t m = l; m < n_layers; ++m) layer_dev_.push_back(nullptr);
-        if (l < n_layers) {
-            anon_lock_ = layer_base_[(size_t) l];
-            anon_lock_bytes_ = (uint64_t) ((uint8_t*) anon_ + anon_bytes_ - anon_lock_);
-            const lamina::platform::LockResult lr = lamina::platform::lock_resident(anon_lock_, anon_lock_bytes_);
-            lamina::platform::say_not_locked(lr, anon_lock_bytes_, "the experts past those the driver pinned");
-            tail_note = lr.note;
-        }
+    const int64_t n_layers = st.n_layers;
+    int64_t l = 0;
+    while (l < n_layers && st.reg_ok[(size_t) l]) ++l;
+    for (int64_t m = l + 1; m < n_layers; ++m)
+        if (st.reg_ok[(size_t) m]) (void) cudaHostUnregister(layer_base_[(size_t) m]);
+    for (int64_t k = 0; k < l; ++k) {
+        uint8_t* p = layer_base_[(size_t) k];
+        registered_.push_back({p, st.room[(size_t) k]});
+        void* d = nullptr;
+        layer_dev_.push_back(cudaHostGetDevicePointer(&d, p, 0) == cudaSuccess ? (const uint8_t*) d : nullptr);
+        (void) cudaGetLastError();
+        st.pinned_total += st.room[(size_t) k];
     }
+    pinned_layers_ = l;
+    for (int64_t m = l; m < n_layers; ++m) layer_dev_.push_back(nullptr);
+    if (l < n_layers) {
+        anon_lock_ = layer_base_[(size_t) l];
+        anon_lock_bytes_ = (uint64_t) ((uint8_t*) anon_ + anon_bytes_ - anon_lock_);
+        const lamina::platform::LockResult lr = lamina::platform::lock_resident(anon_lock_, anon_lock_bytes_);
+        lamina::platform::say_not_locked(lr, anon_lock_bytes_, "the experts past those the driver pinned");
+        st.tail_note = lr.note;
+    }
+#else
+    (void) st;
 #endif
-    // LAMINA_LOAD_VERIFY=1: every blob read again through std::ifstream (not the load's own reads) and compared
-    // with the arena's bytes - a test, a minute or two
-    if (const char* v = std::getenv("LAMINA_LOAD_VERIFY"); v != nullptr && std::atoi(v) != 0) {
-        std::vector<uint8_t> want_b;
-        int64_t checked = 0;
-        for (int64_t l = 0; l < n_layers; ++l) {
-            const uint64_t b = lay.blob_bytes(l);
-            for (int64_t e = 0; e < n_expert; ++e) {
-                const int64_t at_e = idx_.empty() ? e : idx_[(size_t) (l * n_expert + e)];
-                if (at_e < 0) continue;   // only in VRAM: the fill compares its slot with the file
-                want_b.assign((size_t) b, 0);
-                const auto& fm = lay.fmt[(size_t) l];
-                const uint64_t per[3] = {fm.up_off, fm.up_off, b - fm.down_off};
-                const uint64_t at[3] = {0, fm.up_off, fm.down_off};
-                for (int r = 0; r < 3; ++r) {
-                    const GgufSpan& sp = spans[(size_t) (3 * l + r)];
-                    std::ifstream f(gguf_[sp.shard], std::ios::binary);
-                    f.seekg((std::streamoff) (sp.offset + (uint64_t) e * per[r]));
-                    f.read((char*) want_b.data() + at[r], (std::streamsize) per[r]);
-                }
-                if (std::memcmp(want_b.data(), layer_base_[(size_t) l] + (uint64_t) at_e * b, (size_t) b) != 0) {
-                    close();
-                    err = "ArenaExpertSource: LAMINA_LOAD_VERIFY: layer " + std::to_string(l) + " expert " +
-                          std::to_string(e) + " differs from the file";
-                    return false;
-                }
-                ++checked;
+}
+
+// LAMINA_LOAD_VERIFY=1: every blob read again through std::ifstream (not the load's own reads) and compared with the
+// arena's bytes - a test, a minute or two
+bool ArenaExpertSource::verify_loaded(const OpenState& st, std::string& err) {
+    if (const char* v = std::getenv("LAMINA_LOAD_VERIFY"); v == nullptr || std::atoi(v) == 0) return true;
+    const lamina::kernels::cpu::ExpertLayout& lay = *lay_;
+    std::vector<uint8_t> want_b;
+    int64_t checked = 0;
+    for (int64_t l = 0; l < st.n_layers; ++l) {
+        const uint64_t b = lay.blob_bytes(l);
+        for (int64_t e = 0; e < st.n_expert; ++e) {
+            const int64_t at_e = idx_.empty() ? e : idx_[(size_t) (l * st.n_expert + e)];
+            if (at_e < 0) continue;   // only in VRAM: the fill compares its slot with the file
+            want_b.assign((size_t) b, 0);
+            const auto& fm = lay.fmt[(size_t) l];
+            const uint64_t per[3] = {fm.up_off, fm.up_off, b - fm.down_off};
+            const uint64_t at[3] = {0, fm.up_off, fm.down_off};
+            for (int r = 0; r < 3; ++r) {
+                const GgufSpan& sp = st.spans[(size_t) (3 * l + r)];
+                std::ifstream f(gguf_[sp.shard], std::ios::binary);
+                f.seekg((std::streamoff) (sp.offset + (uint64_t) e * per[r]));
+                f.read((char*) want_b.data() + at[r], (std::streamsize) per[r]);
             }
+            if (std::memcmp(want_b.data(), layer_base_[(size_t) l] + (uint64_t) at_e * b, (size_t) b) != 0) {
+                close();
+                err = "ArenaExpertSource: LAMINA_LOAD_VERIFY: layer " + std::to_string(l) + " expert " +
+                      std::to_string(e) + " differs from the file";
+                return false;
+            }
+            ++checked;
         }
-        std::fprintf(stderr, "ArenaExpertSource: LAMINA_LOAD_VERIFY: %lld blobs equal to the file\n",
-                     (long long) checked);
     }
-    note_ = std::to_string(pinned_layers_) + " of " + std::to_string(n_layers) + " layers pinned (" +
-            std::to_string(pinned_total >> 30) +
-            (anon ? " GiB, page-locked as each layer loaded)" : " GiB, a cudaHostAlloc block each)");
-    if (tail_ != nullptr || anon_lock_ != nullptr) note_ += "; the others pageable: " + tail_note;
+    std::fprintf(stderr, "ArenaExpertSource: LAMINA_LOAD_VERIFY: %lld blobs equal to the file\n", (long long) checked);
+    return true;
+}
+
+void ArenaExpertSource::compose_note(const OpenState& st) {
+    note_ = std::to_string(pinned_layers_) + " of " + std::to_string(st.n_layers) + " layers pinned (" +
+            std::to_string(st.pinned_total >> 30) +
+            (st.anon ? " GiB, page-locked as each layer loaded)" : " GiB, a cudaHostAlloc block each)");
+    if (tail_ != nullptr || anon_lock_ != nullptr) note_ += "; the others pageable: " + st.tail_note;
     if (uncached_) note_ += "; read past the file cache";
     if (vram_only_bytes_ > 0) {
         char buf[160];
@@ -817,9 +872,13 @@ bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, st
                       (double) vram_only_bytes_ / kGiB);
         note_ += buf;
     }
-    for (const GgufSpan& sp : spans) spans_.emplace_back(sp.shard, sp.offset);
+}
+
+// the experts' places in the model's files: read_file_blob's (an expert only in VRAM, and any other one
+// LAMINA_LOAD_VERIFY compares after a move), its files kept open under Linux
+bool ArenaExpertSource::open_files(const OpenState& st, std::string& err) {
+    for (const GgufSpan& sp : st.spans) spans_.emplace_back(sp.shard, sp.offset);
 #if !defined(_WIN32)
-    // read_file_blob's: an expert only in VRAM, and any other one LAMINA_LOAD_VERIFY compares after a move
     for (const auto& path_s : gguf_) {
         fds_.push_back(::open(path_s.c_str(), O_RDONLY | O_CLOEXEC));
         if (fds_.back() < 0) {
@@ -828,10 +887,9 @@ bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, st
             return false;
         }
     }
+#else
+    (void) err;
 #endif
-    n_expert_ = n_expert;
-    reads_ = 0;
-    gib_per_s_ = st.gib_per_second();
     return true;
 }
 
@@ -857,9 +915,9 @@ void ArenaExpertSource::close() {
         lamina::platform::unlock_resident(tail_, tail_locked_);
         lamina::platform::release_pageable(tail_, tail_bytes_);
         tail_ = nullptr;
-        tail_bytes_ = 0;
-        tail_locked_ = 0;
     }
+    tail_bytes_ = 0;
+    tail_locked_ = 0;
     layer_base_.clear();
     layer_dev_.clear();
     n_expert_ = 0;
