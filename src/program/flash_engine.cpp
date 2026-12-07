@@ -2042,10 +2042,10 @@ void FlashEngine::hook_verifier(lamina::core::Verifier& ver) {
     if (o.deterministic_adapt && tier.on()) tier.set_after(ver.window_done());
     ver.set_split(o.spec_split);
     ver.set_profile(o.window_profile);
-    ver.set_pcie_mode(rv.pcie_mode == "dma"      ? 0
-                      : rv.pcie_mode == "direct" ? 1
-                      : rv.pcie_mode == "kernel" ? 2
-                                                 : 0);   // auto: DMA
+    using lamina::core::PcieMode;
+    ver.set_pcie_mode(rv.pcie_mode == "direct"   ? PcieMode::Direct
+                      : rv.pcie_mode == "kernel" ? PcieMode::Kernel
+                                                 : PcieMode::Dma);   // dma, auto
     bool prefetching = false;
     for (int t = 0; t < n_tiers; ++t)
         prefetching =
@@ -2070,7 +2070,8 @@ void FlashEngine::hook_verifier(lamina::core::Verifier& ver) {
     }
     drive.d.plan = ver.plan_sink();
     drive.d.host_res = ver.residency();   // the snapshot the windows decide their GPU hits by
-    drive.d.pcie_num = std::max(0, std::min(256, (int) (rv.pcie_frac * 256.0 + 0.5)));
+    constexpr int kOne = lamina::core::kPcieShareOne;
+    drive.d.pcie_num = std::max(0, std::min(kOne, (int) (rv.pcie_frac * kOne + 0.5)));
     ver.set_pcie_share(drive.d.pcie_num > 0);
     if (rv.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
 }

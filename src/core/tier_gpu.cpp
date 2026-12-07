@@ -203,10 +203,10 @@ void TierGpu::fill_plan(const TierShare& share, float* out, uint32_t* flag, uint
         int32_t* st = pi + P.starts[part];
         for (int g = 0; g < share.n_groups; ++g) {
             const int32_t slot = share.slots[g];
-            const bool pre = slot <= -2;
+            const bool pre = is_prefetch(slot);
             if (pre != (part == 1)) continue;
             p64[(size_t) part * (size_t) cap_ + (size_t) ng[part]] =
-                pre ? (unsigned long long) (d_pre_.as<uint8_t>() + (size_t) (-2 - slot) * pre_cap_)
+                pre ? (unsigned long long) (d_pre_.as<uint8_t>() + (size_t) prefetch_index(slot) * pre_cap_)
                     : (unsigned long long) cache_.device_slot(slot);
             st[ng[part]++] = e;
             for (int j = share.starts[g]; j < share.starts[g + 1]; ++j, ++e) {

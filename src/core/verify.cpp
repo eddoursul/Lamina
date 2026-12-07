@@ -1142,7 +1142,7 @@ bool Verifier::WindowRecorder::post(int64_t l, int grp) {
         copy_i32_from_mapped(pl, ver.io_.plan.d + (size_t) grp * (size_t) ver.plan_i32_, ver.plan_i32_, cs);
         pcie = plan_at(pl);
         wait_flag_ge(ver.io_.flagB.d + grp, ring, cs);   // it is in staging (DMA) or mapped
-        if (ver.sink_.pcie_mode == 2) {                  // stage it with a copy kernel, then point at staging
+        if (ver.sink_.pcie_mode == PcieMode::Kernel) {   // stage it with a copy kernel, then point at staging
             const int64_t per = tg.staging_blobs();
             uint8_t* stage = ver.staging_ + (size_t) (grp * per) * lay.max_blob;
             fetch_blobs(pcie.ptr2, pcie.counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);

@@ -28,7 +28,7 @@
 
 namespace lamina::core {
 
-/// A layer's share of a tier: group g is the expert in slot `slots[g]` (of its cache, or prefetch slot p as -2 - p),
+/// A layer's share of a tier: group g is the expert in slot `slots[g]` (of its cache, or a prefetch slot's code),
 /// its entries `entries[starts[g] .. starts[g + 1])`, each a routed entry of the window (token * k + j)
 struct TierShare {
     const int32_t* slots = nullptr;
@@ -59,11 +59,13 @@ public:
     /// into the prefetch slots, once the last submitted layer is done with them.
     bool prefetch(int64_t layer, const int32_t* ids, const uint8_t* const* src, int n, uint64_t bytes,
                   std::string& err);
-    /// The prefetch slot holding (`layer`, `expert`), or -1; submit() takes prefetch slot p as slot -2 - p.
-    int prefetched(int64_t layer, int32_t expert) const {
+    /// A share's slot for prefetch slot p: below -1, the cache's slots counting from 0 and none being -1
+    static constexpr int32_t prefetch_code(int p) { return -2 - p; }
+    /// The prefetch slot holding (`layer`, `expert`) as its code, or -1
+    int32_t prefetched_slot(int64_t layer, int32_t expert) const {
         if (layer != pre_layer_) return -1;
         for (int p = 0; p < pre_n_; ++p)
-            if (pre_ids_[p] == expert) return p;
+            if (pre_ids_[p] == expert) return prefetch_code(p);
         return -1;
     }
 
@@ -81,6 +83,8 @@ public:
     int64_t prefetch_copied = 0, prefetch_used = 0;   ///< experts copied ahead / of those, computed here
 
 private:
+    static constexpr bool is_prefetch(int32_t slot) { return slot < -1; }
+    static constexpr int prefetch_index(int32_t slot) { return -2 - slot; }
     const lamina::kernels::cpu::ExpertLayout* lay_ = nullptr;   // init's
     bool graph_for(const lamina::kernels::cpu::NativeFmt& f, int groups, int part, bool prep, cudaGraphExec_t& exec,
                    std::string& err);

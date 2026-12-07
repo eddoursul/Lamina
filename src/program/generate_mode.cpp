@@ -402,9 +402,9 @@ int GenerateMode::decode() {
         serve_print("  (top-N experts' share of %.0f routed entries)\n", total);
     }
     if (rounds > 0 && drive.d.pcie_num > 0)
-        serve_print("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",
+        serve_print("%-24s %.2f distinct experts per layer read over PCIe (share %d/%d of the misses)\n",
                     "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),
-                    drive.d.pcie_num);
+                    drive.d.pcie_num, lamina::core::kPcieShareOne);
     (void) pool_ms0;
     if (use_mtp && rounds > 0)
         serve_print("%-24s %.3f ms/round drafting (%lld rounds), %.0f MiB of VRAM\n", "mtp",

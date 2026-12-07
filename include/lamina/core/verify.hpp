@@ -153,11 +153,11 @@ public:
     /// Split the window into two token groups and pipeline the CPU experts of one with the GPU work
     /// of the other (off by default: --spec-split).  Set before the first `run`.
     void set_split(bool on) { split_ = on; }
-    /// How the PCIe share of the misses reaches the GPU: 0 = DMA into staging (the copy engine works
-    /// beside the CPU; best when the CPU is compute-bound, the i-quants), 1 = the grouped kernel reads the mapped
-    /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
-    /// the CPU is RAM-bound, Q2_0).  Set before the first `run`.
-    void set_pcie_mode(int mode) { sink_.pcie_mode = mode; }
+    /// How the PCIe share of the misses reaches the GPU: DMA into staging (the copy engine works beside the CPU;
+    /// best when the CPU is compute-bound, the i-quants), Direct (the grouped kernel reads the mapped arena), Kernel
+    /// (a copy kernel stages it inside the graph: no API calls on the pool's thread; best when the CPU is RAM-bound,
+    /// Q2_0).  Set before the first `run`.
+    void set_pcie_mode(PcieMode mode) { sink_.pcie_mode = mode; }
     /// Whether the pool may give the GPU a PCIe share of the misses (`--pcie-frac` > 0); without one the window
     /// has no PCIe stage.  Set before the first `run`.
     void set_pcie_share(bool on) {

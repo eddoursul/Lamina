@@ -81,6 +81,14 @@ public:
     }
 };
 
+/// How a PCIe group reaches the main GPU (--pcie-mode): the copy engine stages it (DMA: `GpuPlanSink::fetch`), the
+/// grouped kernel reads the mapped arena directly, or a copy kernel stages it inside the window's graph.
+enum class PcieMode : int { Dma, Direct, Kernel };
+
+/// `ExpertDispatch::pcie_num`'s unit: 1 / (1 << kPcieShareBits) of a layer's distinct missed experts
+constexpr int kPcieShareBits = 8;
+constexpr int kPcieShareOne = 1 << kPcieShareBits;
+
 /// The PCIe share of a verify window's layer - missed experts the main GPU reads over PCIe - written by
 /// the pool (mapped host memory) right after the ring and published before the CPU starts its own share.  (The
 /// experts in its VRAM tier the window decides itself, from the residency the pool reads too.)  Groups of entries
@@ -101,10 +109,8 @@ struct GpuPlanSink {
     /// Starts the DMA copies of `n` host blobs (pinned) into staging slots 0..n-1 and signals the GPU when they land.
     void (*fetch)(void* ctx, const uint8_t* const* src, int n, size_t bytes) = nullptr;
     void* ctx = nullptr;
-    /// How a PCIe group reaches the GPU.  0 = the copy engine stages it (DMA, `fetch`); 1 = the grouped
-    /// kernel reads the mapped arena directly; 2 = a copy kernel stages it inside the graph.  For 1 and 2 `ptr2`
-    /// holds the arena's device alias.
-    int pcie_mode = 0;
+    /// How a PCIe group reaches the GPU: but by DMA (`fetch`), `ptr2` holds the arena's device alias.
+    PcieMode pcie_mode = PcieMode::Dma;
     /// The GPU reads only the rows it did not compute, so the pool leaves the GPU's rows of `out` unwritten.
     bool host_rows_only = false;
     /// The GPU tiers' shares of this token group (mapped; null without a tier): their entries, tier by tier,
@@ -156,7 +162,7 @@ struct ExpertDispatch {
     std::vector<uint8_t> nact_multi;
     std::vector<lamina::kernels::cpu::ExpertJobMulti> jobs_multi;
     std::vector<int16_t> job_of;
-    /// The verify window's PCIe share; `pcie_num`/256 of each layer's distinct missed experts (the last
+    /// The verify window's PCIe share; `pcie_num` / kPcieShareOne of each layer's distinct missed experts (the last
     /// ones in routing order) are read by the GPU over PCIe.
     GpuPlanSink* plan = nullptr;
     int pcie_num = 0;

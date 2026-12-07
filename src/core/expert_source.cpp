@@ -45,6 +45,22 @@ namespace lamina::core {
 
 // ================================ THE ADAPTER ================================
 
+namespace {
+// who computes a routed entry of a window's layer: the CPU, the main GPU (its VRAM tier's, or read over PCIe), or GPU
+// tier t (kByTier + t)
+constexpr int32_t kByCpu = -1, kByVram = 0, kByPcie = 1, kByTier = 2;
+// the routed entries (tokens x k) of a window's layer the dispatch's tables hold, and the PCIe groups it publishes
+// (the staging slots bind first: Verifier's 16)
+constexpr int kMaxWindowEntries = 128, kMaxPcieGroups = 64;
+constexpr bool window_entries_fit() {
+    for (const ModelGeometry& c : kCompiledShapes)
+        if (lamina::kernels::cpu::MAXT * c.n_expert_used > kMaxWindowEntries) return false;
+    return true;
+}
+static_assert(window_entries_fit(), "a compiled shape's window routes more entries than the dispatch holds");
+static_assert(kMaxWindowEntries == 128, "the dispatch's refusal names it");
+}   // namespace
+
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out) {
     using namespace lamina::kernels::cpu;
@@ -79,10 +95,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 ++d.routed[(size_t) d.layer * (size_t) d.n_expert + (size_t) ids[i]];
     // ---- who computes each routed entry.  Distinct experts in routing order: the ones the main GPU's
     // VRAM tier holds are its own (the window decides them itself, from the same residency), a GPU tier's when the
-    // tiers take this layer, the last pcie_num/256 of the rest the PCIe share (published FIRST, so the GPU reads them
-    // while the CPU works), the others the CPU's.
+    // tiers take this layer, the last pcie_num / kPcieShareOne of the rest the PCIe share (published FIRST, so the GPU
+    // reads them while the CPU works), the others the CPU's.
     const int64_t n = n_tok * k;
-    if (n > 128) {
+    if (n > kMaxWindowEntries) {
         d.failed = true;
         d.fail = "a verify window routes more than 128 entries";
         d.fail_layer = d.layer;
@@ -90,13 +106,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }
     const int32_t* res = d.host_res != nullptr ? d.host_res + (size_t) d.layer * (size_t) d.n_expert : nullptr;
     auto in_vram = [&](int32_t e) { return res != nullptr && res[e] >= 0; };   // e in range
-    int32_t kind[128];                                                         // per entry: -1 CPU, 0 VRAM,
-                                                                               // 1 PCIe, 2 + t GPU tier t
+    int32_t kind[kMaxWindowEntries];   // per entry: kByCpu, kByVram, kByPcie, kByTier + t
     // tier t's share: group g = the expert in its slot g2_slot[t][g], entries g2_ent[t][g2_start[t][g] ..)
     const int NT = d.n_tiers;
     int n2g[kMaxGpuTiers] = {}, n2e[kMaxGpuTiers] = {};
-    int32_t g2_slot[kMaxGpuTiers][128], g2_start[kMaxGpuTiers][129], g2_ent[kMaxGpuTiers][128];
-    // the first tier that holds `e` or has prefetched it, and its slot there (-2 - p for prefetch slot p); -1: none
+    int32_t g2_slot[kMaxGpuTiers][kMaxWindowEntries], g2_start[kMaxGpuTiers][kMaxWindowEntries + 1],
+        g2_ent[kMaxGpuTiers][kMaxWindowEntries];
+    // the first tier that holds `e` or has prefetched it, and its slot there (a prefetch slot's code:
+    // TierGpu::prefetch_code); -1: none
     auto tier_of = [&](int32_t e, int32_t& slot) -> int {
         const size_t at = (size_t) d.layer * (size_t) d.n_expert + (size_t) e;
         for (int t = 0; t < NT; ++t) {
@@ -108,15 +125,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 slot = d.tiers[t].res[at];
                 return t;
             }
-            const int p = d.tiers[t].gpu->prefetched(d.layer, e);
-            if (p >= 0) {
-                slot = -2 - p;
+            if (const int32_t code = d.tiers[t].gpu->prefetched_slot(d.layer, e); code != -1) {
+                slot = code;
                 return t;
             }
         }
         return -1;
     };
-    int64_t distinct[128], first_of[128];
+    int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
     int nd = 0;
     for (int64_t i = 0; i < n; ++i) {
         first_of[i] = i;
@@ -132,8 +148,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // only add their latency.  Their rows reach the main GPU through the sink.
     GpuPlanSink* const S2 = NT > 0 && d.plan != nullptr && d.plan->tier_flag[0] != nullptr ? d.plan : nullptr;
     d.tier_used = false;
-    int8_t tier_q[128];    // per distinct expert: its tier, or -1
-    int32_t slot_q[128];   // and its slot there
+    int8_t tier_q[kMaxWindowEntries];    // per distinct expert: its tier, or -1
+    int32_t slot_q[kMaxWindowEntries];   // and its slot there
     for (int q = 0; q < nd; ++q) tier_q[q] = -1;
     if (S2 != nullptr) {
         uint64_t miss_bytes = 0, tier_bytes = 0;
@@ -159,29 +175,29 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (e >= 0 && e < d.n_expert && !in_vram(e) && !on_tier_now(q)) ++nmiss;
     }
     const bool pcie_ok = P != nullptr && d.pcie_num > 0 && d.src->layer_mapped(d.layer);
-    const int m = pcie_ok ? (nmiss * d.pcie_num) >> 8 : 0;
+    const int m = pcie_ok ? (nmiss * d.pcie_num) >> kPcieShareBits : 0;
     int miss_rank = 0, fetches = 0;
-    const uint8_t* dma_src[64];
-    int64_t pcie_i0[64];
+    const uint8_t* dma_src[kMaxPcieGroups];
+    int64_t pcie_i0[kMaxPcieGroups];
     for (int q = 0; q < nd; ++q) {
         const int64_t i0 = distinct[q];
         const int32_t e = ids[i0];
-        int kd = -1;
+        int32_t kd = kByCpu;
         if (e >= 0 && e < d.n_expert) {
             if (in_vram(e)) {
-                kd = 0;
+                kd = kByVram;
             } else if (on_tier_now(q)) {
                 const int t = tier_q[q];
-                kd = 2 + t;
+                kd = kByTier + t;
                 g2_slot[t][n2g[t]] = slot_q[q];
                 g2_start[t][n2g[t]++] = n2e[t];
                 for (int64_t i = i0; i < n; ++i)
                     if (first_of[i] == i0) g2_ent[t][n2e[t]++] = (int32_t) i;
             } else {
-                if (pcie_ok && miss_rank >= nmiss - m && fetches < P->staging_cap && fetches < 64) {
+                if (pcie_ok && miss_rank >= nmiss - m && fetches < P->staging_cap && fetches < kMaxPcieGroups) {
                     const uint8_t* src = d.src->blob(d.layer, e);
                     if (src != nullptr && d.src->pinned(d.layer, e)) {
-                        kd = 1;
+                        kd = kByPcie;
                         dma_src[fetches] = src;
                         pcie_i0[fetches] = i0;
                         ++fetches;
@@ -216,8 +232,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         int entries = 0;
         for (int q = 0; q < fetches; ++q) {
             const int64_t i0 = pcie_i0[q];
-            P->ptr2[q] = P->pcie_mode != 0 ? (unsigned long long) d.src->device_alias(d.layer, ids[i0])
-                                           : P->staging + (unsigned long long) q * (unsigned long long) bb;
+            P->ptr2[q] = P->pcie_mode != PcieMode::Dma ? (unsigned long long) d.src->device_alias(d.layer, ids[i0])
+                                                       : P->staging + (unsigned long long) q * (unsigned long long) bb;
             P->start2[q] = entries;
             for (int64_t i = i0; i < n; ++i)
                 if (first_of[i] == i0) {
@@ -236,9 +252,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (P->publish) P->publish(P->ctx);
         pt("fetch", fetches);
         if (P->fetch)
-            P->fetch(P->ctx, dma_src, P->pcie_mode != 0 ? 0 : fetches, (size_t) bb);   // the copy engine,
-                                                                                       // beside the CPU's
-                                                                                       // work
+            P->fetch(P->ctx, dma_src, P->pcie_mode != PcieMode::Dma ? 0 : fetches, (size_t) bb);   // the copy engine,
+                                                                                                   // beside the CPU's
+                                                                                                   // work
     }
     const bool skip_gpu_rows = d.plan != nullptr && d.plan->host_rows_only;
     const auto c1 = std::chrono::steady_clock::now();
@@ -278,11 +294,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 release_jobs();
                 return;
             }
-            if (kind[i] >= 0) {   // a GPU computes this entry (a VRAM hit, a PCIe read, a GPU tier)
-                if (kind[i] == 0) ++d.cache_hits;
-                if (kind[i] >= 2) {   // its row is that tier's to write
+            if (kind[i] != kByCpu) {   // a GPU computes this entry (a VRAM hit, a PCIe read, a GPU tier)
+                if (kind[i] == kByVram) ++d.cache_hits;
+                if (kind[i] >= kByTier) {   // its row is that tier's to write
                     ++d.tier_entries;
-                    ++d.tiers[kind[i] - 2].entries;
+                    ++d.tiers[kind[i] - kByTier].entries;
                 } else if (!skip_gpu_rows) {
                     std::memset(row, 0, (size_t) W * sizeof(float));
                 }
@@ -320,9 +336,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         ExpertDispatch* d;
         int n_tok;
         const int* n_groups;
-        const int32_t (*slots)[128];
-        const int32_t (*starts)[129];
-        const int32_t (*entries)[128];
+        const int32_t (*slots)[kMaxWindowEntries];
+        const int32_t (*starts)[kMaxWindowEntries + 1];
+        const int32_t (*entries)[kMaxWindowEntries];
         float* out;
         bool ok;
     } s2{&d, (int) n_tok, n2g, g2_slot, g2_start, g2_ent, out, true};
@@ -385,10 +401,10 @@ void expert_prefetch_multi(ExpertDispatch& d, int64_t layer, const int32_t* ids,
             room += (int) std::min((uint64_t) d.tiers[t].gpu->prefetch_slots(), d.tiers[t].prefetch_bytes / bb);
     if (room <= 0) return;
     // the predicted experts no GPU holds, ranked by their summed routing weight over the window's tokens
-    int32_t cand[128];
-    float score[128];
+    int32_t cand[kMaxWindowEntries];
+    float score[kMaxWindowEntries];
     int nc = 0;
-    for (int64_t i = 0; i < n_tok * k && i < 128; ++i) {
+    for (int64_t i = 0; i < n_tok * k && i < kMaxWindowEntries; ++i) {
         const int32_t e = ids[i];
         if (e < 0 || e >= d.n_expert) continue;
         const size_t at = (size_t) layer * (size_t) d.n_expert + (size_t) e;
@@ -411,7 +427,7 @@ void expert_prefetch_multi(ExpertDispatch& d, int64_t layer, const int32_t* ids,
                               d.tiers[t].prefetch_bytes / bb);
         total += m[t];
     }
-    const uint8_t* src[128];
+    const uint8_t* src[kMaxWindowEntries];
     for (int q = 0; q < total; ++q) {
         int best = q;
         for (int c = q + 1; c < nc; ++c)
