@@ -390,8 +390,7 @@ struct Mat {
     bool fp16 = false;   ///< a Q8_0 matrix whose products are FP16 ones: its values through a scratch a product
 };
 
-constexpr int kChunk = 1024;        // rows a product at most: its input and output buffers are this many rows
-constexpr size_t kMmqTail = 4096;   // bytes after a Q8_0 matrix
+constexpr int kChunk = 1024;   // rows a product at most: its input and output buffers are this many rows
 
 class CudaEncoder final : public Encoder {
 public:
@@ -615,9 +614,9 @@ private:
             // the blocks as they are; a matrix MMQ has no tile for here is multiplied as FP16 values too
             m.type = kQ8_0;
             m.fp16 = q8_fp16_ || !mmq::fits(kQ8_0, n_out);
-            m.d = dmalloc(bytes + kMmqTail);
+            m.d = dmalloc(bytes + kWeightPad);
             to_device(m.d, raw.data(), bytes);
-            if (!measuring_) ck(cudaMemsetAsync((uint8_t*) m.d + bytes, 0, kMmqTail, st_), "a weight's tail");
+            if (!measuring_) ck(cudaMemsetAsync((uint8_t*) m.d + bytes, 0, kWeightPad, st_), "a weight's tail");
             if (m.fp16) q8_elems_ = std::max(q8_elems_, n);
             else any_mmq_ = true;
         } else if (info->type == kF32 && proj_.kind != ProjectorKind::qwen3vl) {

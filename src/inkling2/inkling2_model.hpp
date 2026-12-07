@@ -64,7 +64,7 @@ constexpr int kMaxMarks = 4, kMarkRings = 2;
 uint64_t mark_bytes(const Geometry& g, bool q8);
 
 // ------------------------------------------------------------------------------------------------ the model
-using lamina::core::kWeightPad;   // zero bytes after each weight: a kernel may read past a short last row
+using lamina::kWeightPad;   // zero bytes after each weight: a kernel may read past a short last row
 static_assert(ik::kGroupTile == K::kNvfp4GemmEntries, "a chunk's grouping on the card writes nvfp4_gemm's tiles");
 static_assert(C::MAXT >= kMaxT, "the CPU's jobs hold a decode forward's rows");
 

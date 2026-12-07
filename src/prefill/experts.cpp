@@ -51,8 +51,6 @@ constexpr size_t GEMM_WS = 8u << 20;                        // the FP16 products
                                                             // in pieces: its last, short piece)
 constexpr int NPTR = 7;                                     // per-expert device pointers: blob,
                                                             // xs, gate/up, gu, h, down, d
-constexpr size_t MMQ_TAIL = 4096;                           // zeroed after a batch's gathered
-                                                            // experts: MMQ reads past the last one
 
 // Bump allocation from a region; without one it only counts (bytes_needed).
 struct Alloc {
@@ -826,8 +824,8 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
                     mmq::gather_native(bl, bl + f.up_off, half, bl + f.down_off, db,
                                        (uint8_t*) m.dq_gu + (j - j0) * gub, (uint8_t*) m.dq_d + (j - j0) * db, m.s);
                 }
-            if (!in_place) cudaMemsetAsync((uint8_t*) m.dq_gu + (size_t) n * gub, 0, MMQ_TAIL, m.s);
-            if (!d_place) cudaMemsetAsync((uint8_t*) m.dq_d + (size_t) n * db, 0, MMQ_TAIL, m.s);
+            if (!in_place) cudaMemsetAsync((uint8_t*) m.dq_gu + (size_t) n * gub, 0, kWeightPad, m.s);
+            if (!d_place) cudaMemsetAsync((uint8_t*) m.dq_d + (size_t) n * db, 0, kWeightPad, m.s);
         } else
             lamina::kernels::iq_dequant_experts_f16(f.gu_type, f.d_type, (const uint8_t* const*) (m.ptrs + 0 * E + j0),
                                                     n, f.up_off, f.down_off, f.n_ff, f.n_embd, m.dq_gu, m.dq_d, m.s);

@@ -45,11 +45,11 @@ using lamina::core::ms_since;
 using Clock = std::chrono::steady_clock;
 
 #define CK(x) LAMINA_CK(x)
+using lamina::kWeightPad;   // zero bytes after each dense weight
 using lamina::core::dalloc;
 using lamina::core::Fatal;
 using lamina::core::heap_new;
 using lamina::core::hmalloc;
-using lamina::core::kWeightPad;   // zero bytes after each dense weight
 using lamina::core::soft;
 
 bool read_hy4p(const std::string& path, int64_t n_layers, int64_t n_dense, int64_t n_expert,

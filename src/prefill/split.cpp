@@ -7,6 +7,7 @@
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/layer.hpp"
 #include "lamina/core/layout.hpp"
+#include "lamina/core/native_dense.hpp"
 #include "lamina/core/native_head.hpp"
 #include "lamina/core/peer_link.hpp"
 
@@ -29,7 +30,6 @@ constexpr int64_t SUB = 2048;   // the prompt path's sub-chunk (prefill.cpp): th
 uint64_t up(uint64_t n) { return (n + 255) & ~255ull; }
 /// NativeDense's zeroed tail after each native matrix: the prompt path's MMQ reads past the last row of one whose rows
 /// are not whole 256-value steps (the shared expert's down projection, 640)
-constexpr uint64_t kNativeTail = 4096;
 
 /// A copy of `bytes` from `src` to `dst`, each a device pointer on its own GPU.
 struct Run {
@@ -647,15 +647,8 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
             x.name = name;
             x.ref = ref;
             x.bytes[0] = ref.data != nullptr ? ref.bytes : 0;
-            if (ref.native_data != nullptr) {
-                int be = 0, bb = 0;
-                if (!lamina::block_geometry((uint32_t) ref.native_type, be, bb) || be <= 0 ||
-                    (ref.ne0 * ref.ne1) % be != 0) {
-                    err = "--prompt-split: " + name + " has a native type without a block geometry";
-                    return false;
-                }
-                x.bytes[1] = (uint64_t) (ref.ne0 * ref.ne1 / be) * (uint64_t) bb + kNativeTail;   // its tail copied too
-            }
+            if (ref.native_data != nullptr)   // NativeDense's allocation, its zeroed tail too
+                x.bytes[1] = core::native_dense_bytes((uint32_t) ref.native_type, ref.ne0, ref.ne1) + kWeightPad;
             if (ref.hc_codes != nullptr) x.bytes[2] = (uint64_t) (ref.ne0 * ref.ne1);
             if (ref.hc_scales != nullptr) x.bytes[3] = (uint64_t) (ref.ne0 * ref.ne1 / 32) * 2;
             for (int k = 0; k < 4; ++k) {

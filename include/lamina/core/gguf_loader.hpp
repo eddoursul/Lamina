@@ -18,8 +18,6 @@
 namespace lamina::core {
 
 /// Zero bytes after each weight on the device: a kernel's k loop may read past a short last row (zero activations)
-constexpr size_t kWeightPad = 4096;
-
 /// A matrix on the device in its GGUF blocks: n_out rows of n_in values of ggml type `type`
 struct Mat {
     const uint8_t* d = nullptr;

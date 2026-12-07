@@ -204,11 +204,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 const auto bytes = native_dense_bytes(tensor.type, ref.ne0, ref.ne1);
                 // a zeroed tail: the prompt path's MMQ reads past the last row of a matrix whose rows are not whole
                 // 256-value steps (the shared expert's down projection, 640), and NaN times a zero input is NaN
-                constexpr uint64_t kTail = 4096;
                 void* allocation = nullptr;
-                auto status = cudaMalloc(&allocation, bytes + kTail);
+                auto status = cudaMalloc(&allocation, bytes + kWeightPad);
                 DevicePtr data(allocation);
-                if (status == cudaSuccess) status = cudaMemset((uint8_t*) data.get() + bytes, 0, kTail);
+                if (status == cudaSuccess) status = cudaMemset((uint8_t*) data.get() + bytes, 0, kWeightPad);
                 if (status != cudaSuccess) {
                     err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status);
                     return false;

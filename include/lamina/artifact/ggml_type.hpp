@@ -2,6 +2,7 @@
 // sizes, IQ4_NL's codebook: dependency-free, for the loaders and the kernels alike.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 /// IQ4_NL's codebook (ggml-common.h's kvalues_iq4nl: non-linear, so exact) as a brace initializer, for the
@@ -17,6 +18,12 @@ inline constexpr int kQ8_0Bytes = 34;    // block_q8_0
 inline constexpr int kQ8_1Bytes = 36;    // block_q8_1
 inline constexpr int kQ8KValues = 256;   // QK_K
 inline constexpr int kQ8KBytes = 292;    // block_q8_K
+
+// Zeroed bytes after a weight matrix on the GPU: the prompt path's MMQ steps along a row 256 values at a time (512
+// for FP4 on an RTX 50) and reads past the last row of a matrix whose rows are no whole steps, against zero
+// activations, so what it reads there must be finite in the row's format (it reads ~255 B at most; ggml pads 512
+// values)
+inline constexpr std::size_t kWeightPad = 4096;
 
 // ggml.h's enum ggml_type (model_check.cpp static_asserts the ids it shares with the build's ggml): Q2_0 (42) is
 // PrismML's ternary 2-bit encoding, F8_E4M3 (43) one byte a value with no scale, mainline's since after the build's

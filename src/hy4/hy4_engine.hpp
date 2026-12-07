@@ -103,7 +103,7 @@ using lamina::core::stream_new;
 constexpr int kTail = 16;                      // the indexer's per-cell value / gate rows kept (four groups of 4)
 constexpr int kScoreBlocks = 128;              // the indexer scores' grid (a grid-stride loop over the groups)
 constexpr float kEngramEps = 1.1920929e-07f;   // the reference's unset RMSNorm eps: FLT_EPSILON
-using lamina::core::kWeightPad;                // zero bytes after each dense weight
+using lamina::kWeightPad;                      // zero bytes after each dense weight
 
 /// The 16 table rows of each Engram module for the token at `pos` of `seq` (llama.cpp's engram_hash): ids [modules]
 /// [16], `valid` 0 for a token outside the map (an image position), else 1.

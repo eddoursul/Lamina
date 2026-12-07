@@ -1300,7 +1300,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     if (m.has_mtp && E.lst == &E) all.push_back(&m.mtp);
     size_t total = 0, per_slot = 0, max_layer = 0;
     for (Layer* L : all) {
-        total += L->stride * (size_t) ne + kMmqTail;
+        total += L->stride * (size_t) ne + kWeightPad;
         per_slot += L->stride;
         max_layer = std::max(max_layer, L->stride * (size_t) ne);
     }
@@ -1321,7 +1321,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     // drafts only).  When that needs it: the reserve at 256 MiB instead of 768, the desktop's share kept (said in the
     // log; --expert-vram sets the budget instead).  LAMINA_Q36_NO_MTP_CPU=1: the plain hybrid mode for every layer.
     size_t total_main = 0;
-    for (size_t l = E.l0; l < E.l1; ++l) total_main += m.layers[l].stride * (size_t) ne + kMmqTail;
+    for (size_t l = E.l0; l < E.l1; ++l) total_main += m.layers[l].stride * (size_t) ne + kWeightPad;
     bool mtp_only = false;
     if (slots <= 0 && vram_gib < 0 && m.has_mtp && total > budget2 && std::getenv("LAMINA_Q36_NO_MTP_CPU") == nullptr) {
         const size_t small_reserve = reserve > kVramReserve ? ((size_t) 256 << 20) + (reserve - kVramReserve)
@@ -1344,8 +1344,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         // threads through pinned staging
         std::vector<lamina::core::Upload> jobs;
         for (Layer* L : all) {
-            CK(dmalloc(&L->blobs, L->stride * (size_t) ne + kMmqTail));
-            CK(cudaMemset(L->blobs, 0, L->stride * (size_t) ne + kMmqTail));
+            CK(dmalloc(&L->blobs, L->stride * (size_t) ne + kWeightPad));
+            CK(cudaMemset(L->blobs, 0, L->stride * (size_t) ne + kWeightPad));
             for (int64_t e = 0; e < ne; ++e) {
                 uint8_t* b = L->blobs + (size_t) e * L->stride;
                 jobs.push_back({b, L->src_g + (size_t) e * L->src_gsz, L->src_gsz});
@@ -1370,7 +1370,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     if (!E.use_mmq) E.hybrid_t = E.tmax;   // no streamed prompt path: every batch on slots + the pool
     // the streamed prompt path's two staging buffers, a layer's experts each, in one block: idle between prompts, so
     // the block is what the image encoder borrows, as large as its loan where two layers are less
-    const size_t stage_one = (max_layer + kMmqTail + 255) & ~(size_t) 255;
+    const size_t stage_one = (max_layer + kWeightPad + 255) & ~(size_t) 255;
     size_t staging = E.use_mmq && E.main_hybrid ? 2 * stage_one : 0;
     if (loan > 0 && E.main_hybrid) {
         if (staging > 0) staging = std::max(staging, (loan + 255) & ~(size_t) 255);
@@ -1391,8 +1391,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         const size_t Tn = (size_t) E.tmax, Nn = (size_t) g.n_embd, Kn = (size_t) m.top_k;
         size_t need = staging + Tn * Kn * Nn * 4 + Tn * Kn * 4;
         for (Layer* L : all) {
-            if (mtp_only && L != &m.mtp) need += L->stride * (size_t) ne + kMmqTail;
-            else need += (S > 0 ? (size_t) S * L->stride + kMmqTail : 0);
+            if (mtp_only && L != &m.mtp) need += L->stride * (size_t) ne + kWeightPad;
+            else need += (S > 0 ? (size_t) S * L->stride + kWeightPad : 0);
         }
         if (need > fr) {
             err = "not enough VRAM left for the hybrid experts' buffers and slots (" + std::to_string((need >> 20)) +
@@ -1407,7 +1407,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     // checked against the RAM
     size_t host = 0;
     for (Layer* L : all)
-        if (!mtp_only || L == &m.mtp) host += L->stride * (size_t) ne + kMmqTail;
+        if (!mtp_only || L == &m.mtp) host += L->stride * (size_t) ne + kWeightPad;
     {
         const lamina::platform::RamFit ram = lamina::platform::ram_fit(host);
         const std::string what = mtp_only ? "the MTP block's routed experts" : "the routed experts (in RAM, every one)";
@@ -1439,8 +1439,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     for (size_t li = 0; li < all.size(); ++li) {
         Layer& L = *all[li];
         if (mtp_only && &L != &m.mtp) {   // a main layer: every expert in VRAM, as in the all-in-VRAM placement
-            CK(dmalloc(&L.blobs, L.stride * (size_t) ne + kMmqTail));
-            CK(cudaMemset(L.blobs, 0, L.stride * (size_t) ne + kMmqTail));
+            CK(dmalloc(&L.blobs, L.stride * (size_t) ne + kWeightPad));
+            CK(cudaMemset(L.blobs, 0, L.stride * (size_t) ne + kWeightPad));
             std::vector<uint8_t> blob(L.L.bytes, 0);
             for (int64_t e = 0; e < ne; ++e) {
                 expert_blob(L, e, blob.data());
@@ -1450,13 +1450,13 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             continue;
         }
         L.hblobs = arena + off;
-        off += L.stride * (size_t) ne + kMmqTail;
-        std::memset(L.hblobs, 0, L.stride * (size_t) ne + kMmqTail);
+        off += L.stride * (size_t) ne + kWeightPad;
+        std::memset(L.hblobs, 0, L.stride * (size_t) ne + kWeightPad);
         for (int64_t e = 0; e < ne; ++e) expert_blob(L, e, L.hblobs + (size_t) e * L.stride);
         L.n_slots = S;
         if (S > 0) {
-            CK(dmalloc(&L.blobs, L.stride * (size_t) S + kMmqTail));
-            CK(cudaMemset(L.blobs, 0, L.stride * (size_t) S + kMmqTail));
+            CK(dmalloc(&L.blobs, L.stride * (size_t) S + kWeightPad));
+            CK(cudaMemset(L.blobs, 0, L.stride * (size_t) S + kWeightPad));
             CK(cudaMemcpy(L.blobs, L.hblobs, L.stride * (size_t) S, cudaMemcpyHostToDevice));
         }
         Engine::Hy& H = E.hy[li];

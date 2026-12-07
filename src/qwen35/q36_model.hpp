@@ -96,7 +96,7 @@ struct Layer {
     Mat ffn_gate, ffn_up, ffn_down;       // the dense FFN of a qwen35 layer (no router, no experts)
     K::NativeExpertLayout L;
     uint8_t* blobs = nullptr;   // n_expert blobs, `stride` bytes apart (L.bytes rounded up to whole blocks of every
-    size_t stride = 0;          // part's type, so MMQ can step over them by blocks), then kMmqTail zero bytes
+    size_t stride = 0;          // part's type, so MMQ can step over them by blocks), then kWeightPad zero bytes
                                 // (hybrid mode: n_slots slots, see place_experts)
     // the GGUF's expert tensors in the mapped file, until place_experts has built the blobs from them
     const uint8_t *src_g = nullptr, *src_u = nullptr, *src_d = nullptr;
@@ -146,8 +146,6 @@ struct Model {
         return stage_dev.back();   // the MTP block (index n_layers)
     }
 };
-
-constexpr size_t kMmqTail = 4096;   // zeroed bytes after the last expert (MMQ reads a little past a matrix)
 
 /// --lora / --lora-scaled: a file and its scale at the start
 struct LoraSpec {
