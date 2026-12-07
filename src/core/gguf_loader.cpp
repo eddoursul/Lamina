@@ -6,6 +6,7 @@
 #include "lamina/core/run_owned.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/f16_bits.hpp"
+#include "lamina/platform/memory.hpp"
 #include "lamina/platform/slice_read.hpp"
 #include "lamina/platform/workers.hpp"
 
@@ -120,8 +121,11 @@ bool GgufLoader::read_ahead(const std::function<bool(const std::string&)>& want,
             at.emplace_back(&t, total);
             total += (n + 63) / 64 * 64;
         }
+    // read ahead where the RAM holds it (an allocation that succeeds proves nothing: Linux overcommits, and Windows
+    // backs it with a page file that grows), else from the mapping, whose pages the OS can drop again
+    if (uint64_t avail = 0; lamina::platform::available_ram(avail) && total > avail) return true;
     pre_buf_.reset(new (std::nothrow) uint8_t[std::max<uint64_t>(total, 64)]);
-    if (!pre_buf_) return true;   // the mapping's, then
+    if (!pre_buf_) return true;
     uint8_t* b = pre_buf_.get();
     const uint64_t piece = uncached ? lamina::platform::kUncachedPiece : lamina::platform::kCachedPiece;
     if (!lamina::platform::read_slices(runs, threads, uncached, piece, [b](int) { return b; }, e)) return false;
