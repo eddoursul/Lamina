@@ -165,9 +165,13 @@ inline cudaGraphExec_t graph_new(cudaGraph_t graph) {
 inline cudaGraphExec_t graph_end(cudaStream_t s) {
     cudaGraph_t graph = nullptr;
     LAMINA_CK(cudaStreamEndCapture(s, &graph));
-    const cudaGraphExec_t x = graph_new(graph);
-    LAMINA_CK(cudaGraphDestroy(graph));
-    return x;
+    struct Drop {   // the captured graph destroyed once instantiated, or past a refused instantiation's Fatal
+        cudaGraph_t g;
+        ~Drop() {
+            if (!cuda_faulted()) (void) cudaGraphDestroy(g);
+        }
+    } drop{graph};
+    return graph_new(graph);
 }
 /// A graph the pointers it was captured on no longer hold for, freed now (or once a launch of it is through)
 inline void graph_drop(cudaGraphExec_t g) {
