@@ -7,6 +7,7 @@
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/platform/slice_read.hpp"
+#include "lamina/platform/workers.hpp"
 
 #include <cuda_runtime.h>
 
@@ -15,7 +16,6 @@
 #include <cstdio>
 #include <cstring>
 #include <new>
-#include <thread>
 #include <utility>
 
 namespace lamina::core {
@@ -97,11 +97,7 @@ bool upload_parallel(const std::vector<Upload>& jobs, std::string& err) {
         if (stage) cudaFreeHost(stage);
         if (s) cudaStreamDestroy(s);
     };
-    const size_t threads = std::min<size_t>(8, pieces.size());
-    std::vector<std::thread> pool;
-    for (size_t k = 1; k < threads; ++k) pool.emplace_back(worker);
-    worker();
-    for (auto& th : pool) th.join();
+    lamina::platform::run_workers(std::min<size_t>(8, pieces.size()), worker);
     // the tails' memsets, on the legacy stream beside the workers' non-blocking ones, landed too
     if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) fail(e);
     if (bad) {

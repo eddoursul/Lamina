@@ -13,6 +13,7 @@
 #include "lamina/platform/notice.hpp"
 #include "lamina/platform/slice_read.hpp"
 #include "lamina/platform/units.hpp"
+#include "lamina/platform/workers.hpp"
 
 #include <cuda_runtime.h>
 
@@ -22,9 +23,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <functional>
-#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -641,7 +642,7 @@ bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, st
     }
 #endif
     // a pinned block per layer, in order; the layers past the first refusal in one pageable range (false: none)
-    bool reserve_failed = false;
+    std::atomic<bool> reserve_failed{false};   // (the placer's, read by the reads)
     auto place_layers = [&](const std::function<void(int64_t)>& placed) {
         for (int64_t l = 0; l < n_layers; ++l) {
             void* p = nullptr;
@@ -679,7 +680,7 @@ bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, st
     // A layer is read as soon as its block exists: the blocks are allocated on a thread of their own (all of them
     // first, 48 cudaHostAlloc blocks of 1-1.5 GiB, delayed the reads by 3.5 s on IQ3_S, 6 on UD-Q4_K_XL)
     lamina::platform::MadeGate placed_gate;
-    std::thread placer;
+    lamina::platform::JoiningThread placer;
     if (!anon) {
         layer_base_.assign((size_t) n_layers, nullptr);
         layer_dev_.assign((size_t) n_layers, nullptr);
@@ -687,9 +688,14 @@ bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, st
         int dev0 = 0;
         (void) cudaGetDevice(&dev0);
         // (publish by value: the thread calls it after this block ends, where a reference would dangle)
-        placer = std::thread([&, dev0, publish] {
-            (void) cudaSetDevice(dev0);
-            place_layers(publish);
+        placer.start([&, dev0, publish] {
+            try {
+                (void) cudaSetDevice(dev0);
+                place_layers(publish);
+            } catch (...) {
+                placed_gate.stop();   // the reads waiting for a block end (the load fails); join() throws it
+                throw;
+            }
         });
     }
     auto layer_ready = [&](int64_t l) { return placed_gate.wait((size_t) l) && !reserve_failed; };
@@ -707,9 +713,20 @@ bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, st
             reg_ok[(size_t) l] = 1;
         else (void) cudaGetLastError();
     };
-    const LoadStats st = load_experts_gguf(gguf_, spans, layer_base_, lay, threads, on_layer, idx_, vram_only_bytes_,
-                                           anon ? nullptr : std::function<bool(int64_t)>(layer_ready), uncached_);
-    if (placer.joinable()) placer.join();
+    // an exception of a read or of the placer: the load's error once every thread has ended (the placer's first: the
+    // reads stopped for it)
+    LoadStats st;
+    try {
+        st = load_experts_gguf(gguf_, spans, layer_base_, lay, threads, on_layer, idx_, vram_only_bytes_,
+                               anon ? nullptr : std::function<bool(int64_t)>(layer_ready), uncached_);
+    } catch (const std::exception& e) {
+        st.error = e.what();
+    }
+    try {
+        placer.join();
+    } catch (const std::exception& e) {
+        st.error = e.what();
+    }
     if (!anon) pinned_layers_ = (int64_t) blocks_.size();
     if (reserve_failed) {
         close();

@@ -9,6 +9,7 @@
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/platform/cpu_arch.hpp"
+#include "lamina/platform/workers.hpp"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -22,7 +23,6 @@
 #include <memory>
 #include <mutex>
 #include <set>
-#include <thread>
 
 namespace lamina::core {
 bool past_trunk(const std::string& name, int64_t n_layers) {
@@ -371,11 +371,7 @@ bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std:
                     }
                 }
             };
-            const size_t threads = std::min<size_t>(8, jobs.size());
-            std::vector<std::thread> pool;
-            for (size_t k = 1; k < threads; ++k) pool.emplace_back(worker);
-            if (threads > 0) worker();
-            for (auto& th : pool) th.join();
+            if (!jobs.empty()) lamina::platform::run_workers(std::min<size_t>(8, jobs.size()), worker);
             if (bad) {
                 if (err.empty()) err = "hc q8: no device on a loader thread";
                 return false;

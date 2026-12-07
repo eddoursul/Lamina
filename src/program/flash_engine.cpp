@@ -50,6 +50,7 @@
 #include "lamina/platform/cpu_arch.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/units.hpp"
+#include "lamina/platform/workers.hpp"
 #include "lamina/prefill/experts.hpp"
 #include "lamina/prefill/prefill.hpp"
 #include "lamina/prefill/split.hpp"
@@ -1953,9 +1954,7 @@ bool FlashEngine::fill_from_model(lamina::core::ExpertCache& cache, int device,
             if (!bad.exchange(true)) e = we;
         }
     };
-    std::vector<std::thread> ts;
-    for (int t = 0; t < 8; ++t) ts.emplace_back(worker);
-    for (auto& t : ts) t.join();
+    lamina::platform::run_workers(8, worker);
     return !bad;
 }
 

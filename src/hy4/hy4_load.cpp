@@ -16,6 +16,7 @@
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/slice_read.hpp"
 #include "lamina/platform/units.hpp"
+#include "lamina/platform/workers.hpp"
 #include "lamina/program/serve_io.hpp"
 
 #include "ggml.h"
@@ -32,7 +33,6 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace lamina::hy4 {
@@ -431,9 +431,19 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
         alloc_s = ms_since(ta) / 1000.0;
         blocks.stop();
     };
-    std::thread alloc;
-    if (serial) make_blocks();
-    else alloc = std::thread(make_blocks);
+    lamina::platform::JoiningThread alloc;
+    if (serial) {
+        make_blocks();
+    } else {
+        alloc.start([&] {
+            try {
+                make_blocks();
+            } catch (...) {
+                blocks.stop();   // the read's waits for a block end; join() throws it
+                throw;
+            }
+        });
+    }
     auto base = [&](int i) -> uint8_t* { return blocks.wait((size_t) i) ? bases[(size_t) i] : nullptr; };
     std::vector<lamina::platform::SliceRun> runs;
     uint64_t read_bytes = 0;
@@ -452,7 +462,7 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
         runs, std::max(1, threads), !file_cache,
         file_cache ? lamina::platform::kCachedPiece : lamina::platform::kUncachedPiece, base, err, &read_s);
     for (size_t i = 0; i < src.size(); ++i) base((int) i);   // every block made (or the allocation's end)
-    if (alloc.joinable()) alloc.join();
+    alloc.join();
     if (!read_ok) return false;
     for (size_t i = 0; i < src.size(); ++i)
         if (bases[i] == nullptr) {
@@ -475,11 +485,7 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
             bf16_rows_q8_0(s.d + e * s.dsz, dst + s.y->fmt.down_off, g.n_latent, g.n_ff_exp);
         }
     };
-    if (jobs > 0) {
-        std::vector<std::thread> th;
-        for (int i = 0; i < std::max(1, threads); ++i) th.emplace_back(convert);
-        for (auto& t : th) t.join();
-    }
+    if (jobs > 0) lamina::platform::run_workers((size_t) std::max(1, threads), convert);
     std::fprintf(stderr,
                  "lamina: Hy4-flash: %lld layers%s, dense weights on the GPU in %.1f s, the routed experts "
                  "(%.1f GiB, %.1f of it pinned%s) in host memory in %.1f s (read %s the file cache at %.1f GiB/s; "

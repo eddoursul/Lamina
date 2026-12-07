@@ -2,6 +2,7 @@
 // few at a time (the routed experts at 1.2-1.5 GiB/s from this PC's SSD); large reads go at the drive's rate (4.3-4.4
 // GiB/s), and past the cache they leave the file's pages out of RAM the arena needs.
 #include "lamina/platform/slice_read.hpp"
+#include "lamina/platform/workers.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -11,7 +12,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <thread>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -43,6 +43,27 @@ std::wstring widen(const std::string& s) {
     return w;
 }
 #endif
+
+/// A reading thread's open files (and on Windows its read buffer), closed when it ends, on an exception too.
+struct ReaderFiles {
+#if defined(_WIN32)
+    std::map<std::string, HANDLE> handles;
+    std::map<std::string, FILE*> files;
+    uint8_t* buf = nullptr;
+    ~ReaderFiles() {
+        for (auto& [p, h] : handles)
+            if (h != nullptr) CloseHandle(h);
+        for (auto& [p, f] : files)
+            if (f != nullptr) std::fclose(f);
+        if (buf != nullptr) VirtualFree(buf, 0, MEM_RELEASE);
+    }
+#else
+    std::map<std::string, int> fds;
+    ~ReaderFiles() {
+        for (auto& [p, fd] : fds) ::close(fd);
+    }
+#endif
+};
 
 }   // namespace
 
@@ -82,17 +103,19 @@ bool read_slices(const std::vector<SliceRun>& runs, int threads, bool uncached, 
         if (!bad.exchange(true)) err = e;
     };
     auto worker = [&] {
+        ReaderFiles own;
 #if defined(_WIN32)
-        std::map<std::string, HANDLE> handles;
-        std::map<std::string, FILE*> files;
+        std::map<std::string, HANDLE>& handles = own.handles;
+        std::map<std::string, FILE*>& files = own.files;
         const size_t buf_bytes = (size_t) ((largest + 2 * kSector + kSector - 1) / kSector * kSector);
-        uint8_t* buf = (uint8_t*) VirtualAlloc(nullptr, buf_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        own.buf = (uint8_t*) VirtualAlloc(nullptr, buf_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        uint8_t* const buf = own.buf;
         if (buf == nullptr) {
             fail("no memory for the read buffer");
             return;
         }
 #else
-        std::map<std::string, int> fds;
+        std::map<std::string, int>& fds = own.fds;
         std::vector<struct iovec> iov;
 #endif
         for (size_t p; !bad && (p = next.fetch_add(1)) < pieces.size();) {
@@ -198,20 +221,8 @@ bool read_slices(const std::vector<SliceRun>& runs, int threads, bool uncached, 
 #endif
             if (done && left[piece_slot[p]].fetch_sub(1, std::memory_order_acq_rel) == 1) done(s.group);
         }
-#if defined(_WIN32)
-        for (auto& [p, h] : handles)
-            if (h != nullptr) CloseHandle(h);
-        for (auto& [p, f] : files)
-            if (f != nullptr) std::fclose(f);
-        VirtualFree(buf, 0, MEM_RELEASE);
-#else
-        for (auto& [p, fd] : fds) ::close(fd);
-#endif
     };
-    std::vector<std::thread> th;
-    for (int i = 1; i < std::max(1, threads); ++i) th.emplace_back(worker);
-    worker();
-    for (auto& t : th) t.join();
+    run_workers((size_t) std::max(1, threads), worker);
     if (seconds) *seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return !bad;
 }
