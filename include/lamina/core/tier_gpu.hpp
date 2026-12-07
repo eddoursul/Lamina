@@ -28,6 +28,15 @@
 
 namespace lamina::core {
 
+/// A layer's share of a tier: group g is the expert in slot `slots[g]` (of its cache, or prefetch slot p as -2 - p),
+/// its entries `entries[starts[g] .. starts[g + 1])`, each a routed entry of the window (token * k + j)
+struct TierShare {
+    const int32_t* slots = nullptr;
+    const int32_t* starts = nullptr;
+    const int32_t* entries = nullptr;
+    int n_groups = 0;
+};
+
 class TierGpu {
 public:
     TierGpu() = default;
@@ -61,9 +70,8 @@ public:
     /// One layer's share: `x` holds the window's native gate/up activation rows and `x_stride` is the source row
     /// stride.  Native K layers use Q8_K rows; legacy layers use q8_1 rows.  Entry i's row goes to row i of `out`
     /// (n_embd floats, mapped host memory), and then `*flag` is set to `ring`.
-    bool submit(int64_t layer, const uint8_t* x, int64_t x_stride, int n_tok, int64_t k, const int32_t* slots,
-                const int32_t* starts, const int32_t* entries, int n_groups, float* out, uint32_t* flag, uint32_t ring,
-                std::string& err);
+    bool submit(int64_t layer, const uint8_t* x, int64_t x_stride, int n_tok, const TierShare& share, float* out,
+                uint32_t* flag, uint32_t ring, std::string& err);
     /// False, with the reason, when its work so far failed; does not wait.
     bool healthy(std::string& err) const;
     /// Recorded after the last submitted share: the last work that may read its cache and prefetch slots.
@@ -76,9 +84,11 @@ private:
     const lamina::kernels::cpu::ExpertLayout* lay_ = nullptr;   // init's
     bool graph_for(const lamina::kernels::cpu::NativeFmt& f, int groups, int part, bool prep, cudaGraphExec_t& exec,
                    std::string& err);
+    /// The plan of `share` in mapped memory, `ng` its groups of each part
+    void fill_plan(const TierShare& share, float* out, uint32_t* flag, uint32_t ring, int ng[2]);
 
     int dev_ = -1, max_t_ = 0;
-    int64_t n_embd_ = 0, n_ff_ = 0, cap_ = 0;
+    int64_t n_embd_ = 0, n_ff_ = 0, k_ = 0, cap_ = 0;   // k_: the routed experts a token
     ExpertCache cache_;
     Stream s_;
     Event ev_;

@@ -27,6 +27,11 @@ struct PlanLayout {
           bytes(((size_t) ptr * 4 + (size_t) (2 * cap + 3) * 8 + 15) & ~(size_t) 15) {}
 };
 
+// a token's gate/up activation row: Q8_K's or q8_1's
+int64_t act_row_bytes(int act, int64_t n_embd) {
+    return act == GgmlType::Q8_K ? (n_embd / 256) * kQ8KBytes : (n_embd / 32) * kQ8_1Bytes;
+}
+
 // the grouped kernels' grids are sized for the bucket a layer's group count falls in
 int bucket(int groups) {
     for (int b : {1, 2, 3, 4, 6, 8, 12, 16, 24, 32})
@@ -52,12 +57,14 @@ bool TierGpu::init(int device, int64_t n_embd, int64_t n_ff, int max_t, int64_t 
     max_t_ = max_t;
     n_embd_ = n_embd;
     n_ff_ = n_ff;
+    k_ = k;
     cap_ = (int64_t) max_t * k;
     OnDevice scope(dev_);
     // whole float4s: copy_from_mapped's unit (Q8_K's 730 words a token are not, for an odd max_t)
-    const size_t xb =
-        ((size_t) max_t * std::max((size_t) (n_embd / 32) * kQ8_1Bytes, (size_t) (n_embd / 256) * kQ8KBytes) + 15) &
-        ~(size_t) 15;
+    const size_t xb = ((size_t) max_t * (size_t) std::max(act_row_bytes(GgmlType::Q8_1, n_embd),
+                                                          act_row_bytes(GgmlType::Q8_K, n_embd)) +
+                       15) &
+                      ~(size_t) 15;
     const size_t ob = (size_t) cap_ * (size_t) n_embd * sizeof(float);
     const size_t pb = PlanLayout(cap_).bytes;
     const unsigned pm = cudaHostAllocPortable | cudaHostAllocMapped;
@@ -161,21 +168,18 @@ bool TierGpu::graph_for(const lamina::kernels::cpu::NativeFmt& f, int groups, in
     const PlanLayout P(cap_);
     const auto* pi = d_plan_.as<const int32_t>();
     const auto* p64 = (const unsigned long long*) (pi + P.ptr);
+    const int64_t act_bytes = act_row_bytes(L.gu_act, n_embd_);
     const auto record = [&] {
         if (prep) {
             // one kernel copies the plan and the activations in (a copy node costs ~15 us on this link: one each
             // made a share's rows ~10 us later); the grouped kernels read the group count from the plan and skip the
             // groups past it
-            const int64_t act_bytes =
-                L.gu_act == GgmlType::Q8_K ? (n_embd_ / 256) * kQ8KBytes : (n_embd_ / 32) * kQ8_1Bytes;
             const lamina::kernels::MappedCopy in[2] = {{d_plan_, plan_.d, (int64_t) P.bytes / 4},
                                                        {d_xq_, x_.d, (max_t_ * act_bytes / 4 + 3) & ~3ll}};
             lamina::kernels::copy_from_mapped_multi(in, 2, s_);
         }
-        const int64_t xq_stride =
-            L.gu_act == GgmlType::Q8_K ? (n_embd_ / 256) * kQ8KBytes : (n_embd_ / 32) * kQ8_1Bytes;
         lamina::kernels::native_expert_grouped(L, p64 + part * cap_, pi + P.starts[part], pi + part, pi + P.dst,
-                                               pi + P.tok, groups, cap_, d_xq_.as<uint8_t>(), xq_stride,
+                                               pi + P.tok, groups, cap_, d_xq_.as<uint8_t>(), act_bytes,
                                                d_scratch_.get(), d_rows_.as<float>(), s_);
         lamina::kernels::native_expert_rows_out(d_rows_.as<float>(), pi + part, pi + P.starts[part], pi + P.dst,
                                                 n_embd_, cap_, (float* const*) (p64 + 2 * cap_),
@@ -189,37 +193,25 @@ bool TierGpu::graph_for(const lamina::kernels::cpu::NativeFmt& f, int groups, in
     return true;
 }
 
-bool TierGpu::submit(int64_t layer, const uint8_t* x, int64_t x_stride, int n_tok, int64_t k, const int32_t* slots,
-                     const int32_t* starts, const int32_t* entries, int n_groups, float* out, uint32_t* flag,
-                     uint32_t ring, std::string& err) {
-    const int n = starts[n_groups];
-    if (n_groups <= 0 || n > cap_ || n_tok > max_t_) {
-        err = "second GPU: a layer's share is out of range";
-        return false;
-    }
-    cudaError_t q;
-    while ((q = cudaEventQuery(ev_)) == cudaErrorNotReady) platform::cpu_relax();
-    if (q != cudaSuccess) {
-        err = std::string("second GPU: ") + cudaGetErrorString(q);
-        return false;
-    }
-    // the plan: the experts in its cache first (part 0), then the prefetched ones (part 1), their entries in that order
+// the plan: the experts in its cache first (part 0), then the prefetched ones (part 1), their entries in that order
+void TierGpu::fill_plan(const TierShare& share, float* out, uint32_t* flag, uint32_t ring, int ng[2]) {
     const PlanLayout P(cap_);
     auto* pi = (int32_t*) plan_.h;
     auto* p64 = (unsigned long long*) (pi + P.ptr);
-    int ng[2] = {0, 0}, e = 0;
+    int e = 0;
     for (int part = 0; part < 2; ++part) {
         int32_t* st = pi + P.starts[part];
-        for (int g = 0; g < n_groups; ++g) {
-            const bool pre = slots[g] <= -2;
+        for (int g = 0; g < share.n_groups; ++g) {
+            const int32_t slot = share.slots[g];
+            const bool pre = slot <= -2;
             if (pre != (part == 1)) continue;
             p64[(size_t) part * (size_t) cap_ + (size_t) ng[part]] =
-                pre ? (unsigned long long) (d_pre_.as<uint8_t>() + (size_t) (-2 - slots[g]) * pre_cap_)
-                    : (unsigned long long) cache_.device_slot(slots[g]);
+                pre ? (unsigned long long) (d_pre_.as<uint8_t>() + (size_t) (-2 - slot) * pre_cap_)
+                    : (unsigned long long) cache_.device_slot(slot);
             st[ng[part]++] = e;
-            for (int j = starts[g]; j < starts[g + 1]; ++j, ++e) {
-                pi[P.dst + e] = entries[j];
-                pi[P.tok + e] = (int32_t) (entries[j] / k);
+            for (int j = share.starts[g]; j < share.starts[g + 1]; ++j, ++e) {
+                pi[P.dst + e] = share.entries[j];
+                pi[P.tok + e] = (int32_t) (share.entries[j] / k_);
             }
         }
         st[ng[part]] = e;
@@ -229,9 +221,24 @@ bool TierGpu::submit(int64_t layer, const uint8_t* x, int64_t x_stride, int n_to
     p64[2 * cap_] = (unsigned long long) out;
     p64[2 * cap_ + 1] = ng[1] == 0 ? (unsigned long long) flag : 0;   // the last launch raises it
     p64[2 * cap_ + 2] = ng[1] > 0 ? (unsigned long long) flag : 0;
+}
+
+bool TierGpu::submit(int64_t layer, const uint8_t* x, int64_t x_stride, int n_tok, const TierShare& share, float* out,
+                     uint32_t* flag, uint32_t ring, std::string& err) {
+    if (share.n_groups <= 0 || share.starts[share.n_groups] > cap_ || n_tok > max_t_) {
+        err = "second GPU: a layer's share is out of range";
+        return false;
+    }
+    cudaError_t q;
+    while ((q = cudaEventQuery(ev_)) == cudaErrorNotReady) platform::cpu_relax();
+    if (q != cudaSuccess) {
+        err = std::string("second GPU: ") + cudaGetErrorString(q);
+        return false;
+    }
+    int ng[2] = {0, 0};
+    fill_plan(share, out, flag, ring, ng);
     const auto& f = lay_->fmt[(size_t) layer];
-    const int64_t act_bytes =
-        f.gpu_gu_act() == GgmlType::Q8_K ? (n_embd_ / 256) * kQ8KBytes : (n_embd_ / 32) * kQ8_1Bytes;
+    const int64_t act_bytes = act_row_bytes(f.gpu_gu_act(), n_embd_);
     for (int t = 0; t < n_tok; ++t)
         std::memcpy(x_.h + (size_t) t * act_bytes, x + (size_t) t * x_stride, (size_t) act_bytes);
     OnDevice scope(dev_);
@@ -247,8 +254,8 @@ bool TierGpu::submit(int64_t layer, const uint8_t* x, int64_t x_stride, int n_to
         return false;
     }
     ++layers;
-    experts += n_groups;
-    entries_done += n;
+    experts += share.n_groups;
+    entries_done += share.starts[share.n_groups];
     prefetch_used += ng[1];
     return true;
 }

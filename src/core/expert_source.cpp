@@ -319,14 +319,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     struct Submit2 {
         ExpertDispatch* d;
         int n_tok;
-        int64_t k;
         const int* n_groups;
         const int32_t (*slots)[128];
         const int32_t (*starts)[129];
         const int32_t (*entries)[128];
         float* out;
         bool ok;
-    } s2{&d, (int) n_tok, k, n2g, g2_slot, g2_start, g2_ent, out, true};
+    } s2{&d, (int) n_tok, n2g, g2_slot, g2_start, g2_ent, out, true};
     void (*submit2)(void*) = [](void* p) {
         Submit2& s = *(Submit2*) p;
         GpuPlanSink& S = *s.d->plan;
@@ -338,10 +337,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const int64_t xs = xk ? S.xk_stride : (int64_t) (nf.n_embd / 32) * kQ8_1Bytes;
         for (int t = 0; t < s.d->n_tiers && s.ok; ++t) {   // (the last tier first measured within 1.4% either way)
             if (s.n_groups[t] <= 0) continue;
-            s.ok = xa != nullptr &&
-                   s.d->tiers[t].gpu->submit(s.d->layer, xa, xs, s.n_tok, s.k, s.slots[t], s.starts[t], s.entries[t],
-                                             s.n_groups[t], S.tier_out[t] != nullptr ? S.tier_out[t] : s.out,
-                                             S.tier_flag[t], S.ring, s.d->tier_err);
+            const TierShare share{s.slots[t], s.starts[t], s.entries[t], s.n_groups[t]};
+            s.ok = xa != nullptr && s.d->tiers[t].gpu->submit(s.d->layer, xa, xs, s.n_tok, share,
+                                                              S.tier_out[t] != nullptr ? S.tier_out[t] : s.out,
+                                                              S.tier_flag[t], S.ring, s.d->tier_err);
             if (s.ok) S.tier_ring[t] = S.ring;
         }
     };
