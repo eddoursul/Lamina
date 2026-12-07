@@ -278,8 +278,13 @@ public:
         return idx_.empty() || idx_[(size_t) (layer * n_expert_ + expert)] >= 0;
     }
     /// One expert's blob read from the model into `dst` (blob_bytes(layer) bytes; any expert, thread-safe): a read a
-    /// role from the shards open since open().
+    /// role from the model's shards, a handle each reading thread holds until release_files.
     bool read_file_blob(int64_t layer, int64_t expert, uint8_t* dst, std::string& err) const;
+    /// read_file_blob's handles closed once the start's reads are done (a later read opens them again): under Windows
+    /// a cached handle held on a shard slowed the PLE table's unbuffered reads in it, IQ3_S's verify windows by 2.6 ms.
+    void release_files() {
+        for (lamina::platform::FileAt& f : files_) f.release();
+    }
     /// The bytes the arena left out (set_vram_only).
     uint64_t vram_only_bytes() const { return vram_only_bytes_; }
     /// --arena-place (off by default: for RAM whose regions read at different rates, as unpaired DIMMs make):
@@ -359,7 +364,7 @@ private:
                                                       const std::vector<uint8_t>& on_gpu) const;
     uint64_t vram_only_bytes_ = 0;
     std::vector<std::pair<size_t, uint64_t>> spans_;   ///< per (layer, role): its shard and the tensor's offset
-    std::vector<lamina::platform::FileAt> files_;      ///< the shards, open for read_file_blob
+    std::vector<lamina::platform::FileAt> files_;      ///< the shards, read by read_file_blob
 };
 
 }   // namespace lamina::core

@@ -196,6 +196,7 @@ int FlashEngine::start() {
     if (const int rc = make_drive(); rc != 0) return rc;
     if (const int rc = upload_residency(); rc != 0) return rc;
     if (const int rc = make_tiers(); rc != 0) return rc;
+    arena_src.release_files();   // (the start's reads of the model's files done)
     return 0;
 }
 

@@ -42,9 +42,10 @@ bool read_slices(const std::vector<SliceRun>& runs, int threads, bool uncached, 
 
 /// A file read at given offsets by several threads at once, past the OS file cache (`uncached`: unbuffered reads, on
 /// Windows through an aligned buffer of the calling thread's own; on Linux the pages dropped from the cache once read)
-/// or through it.  Under Windows a reading thread takes a synchronous handle no other thread reads through (one is
-/// opened where none is free): a handle's reads are serialized, and an overlapped one's cached reads leave the cache
-/// manager's fast path where the pages wait on the standby list.  Moves, does not copy; closed while nothing reads.
+/// or through it.  A read takes a handle no other read holds (one is opened where none is free: under Windows a
+/// synchronous handle's reads are serialized, and an overlapped one's cached reads leave the cache manager's fast path
+/// where the pages wait on the standby list); none is held before the first read or after release().  Moves, does not
+/// copy; released and closed while nothing reads.
 class FileAt {
 public:
     FileAt() = default;
@@ -54,18 +55,21 @@ public:
     FileAt(FileAt&& o) noexcept;
     FileAt& operator=(FileAt&& o) noexcept;
 
-    /// `path` (UTF-8) opened to read; false with the reason.
+    /// `path` (UTF-8) to read; false with the reason where it cannot be opened.
     bool open(const std::string& path, bool uncached, std::string& err);
+    /// The handles no read holds closed (a later read opens one again): under Windows a cached handle held on a file
+    /// slowed another reader's unbuffered reads of it (the PLE table's, 2.6 ms a verify window).
+    void release();
     void close();
     /// `n` bytes at `offset` into `dst`; false with the reason where a read fails or the file ends before them.
     bool read(uint64_t offset, void* dst, uint64_t n, std::string& err) const;
 
 private:
-#if defined(_WIN32)
     mutable std::mutex mu_;
-    mutable std::vector<void*> free_;   // the handles no thread reads through now
+#if defined(_WIN32)
+    mutable std::vector<void*> free_;   // the handles no read holds now
 #else
-    int fd_ = -1;
+    mutable std::vector<int> free_;
 #endif
     bool uncached_ = false;
     std::string path_;

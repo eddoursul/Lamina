@@ -239,11 +239,7 @@ FileAt::FileAt(FileAt&& o) noexcept { *this = std::move(o); }
 FileAt& FileAt::operator=(FileAt&& o) noexcept {
     if (this != &o) {
         close();
-#if defined(_WIN32)
         free_ = std::exchange(o.free_, {});
-#else
-        fd_ = std::exchange(o.fd_, -1);
-#endif
         uncached_ = o.uncached_;
         path_ = std::move(o.path_);
     }
@@ -299,13 +295,14 @@ bool FileAt::open(const std::string& path, bool uncached, std::string& err) {
         err = "cannot open " + path + " (error " + std::to_string(GetLastError()) + ")";
         return false;
     }
-    free_.push_back(h);
+    CloseHandle(h);   // (none held until a read)
     uncached_ = uncached;
     path_ = path;
     return true;
 }
 
-void FileAt::close() {
+void FileAt::release() {
+    const std::lock_guard<std::mutex> lk(mu_);
     for (void* h : free_) CloseHandle((HANDLE) h);
     free_.clear();
 }
@@ -357,33 +354,57 @@ bool FileAt::read(uint64_t offset, void* dst, uint64_t n, std::string& err) cons
 #else
 bool FileAt::open(const std::string& path, bool uncached, std::string& err) {
     close();
-    fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd_ < 0) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
         err = "cannot open " + path + " (" + std::strerror(errno) + ")";
         return false;
     }
+    ::close(fd);   // (none held until a read)
     uncached_ = uncached;
     path_ = path;
     return true;
 }
 
-void FileAt::close() {
-    if (fd_ >= 0) ::close(fd_);
-    fd_ = -1;
+void FileAt::release() {
+    const std::lock_guard<std::mutex> lk(mu_);
+    for (const int fd : free_) ::close(fd);
+    free_.clear();
 }
 
 bool FileAt::read(uint64_t offset, void* dst, uint64_t n, std::string& err) const {
+    int fd = -1;   // a descriptor of this read's alone
+    {
+        const std::lock_guard<std::mutex> lk(mu_);
+        if (!free_.empty()) {
+            fd = free_.back();
+            free_.pop_back();
+        }
+    }
+    if (fd < 0) fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        err = "cannot open " + path_ + " (" + std::strerror(errno) + ")";
+        return false;
+    }
     uint64_t done = 0;
     while (done < n) {
-        const ssize_t got = ::pread(fd_, (uint8_t*) dst + done, (size_t) (n - done), (off_t) (offset + done));
+        const ssize_t got = ::pread(fd, (uint8_t*) dst + done, (size_t) (n - done), (off_t) (offset + done));
         if (got <= 0) break;
         done += (uint64_t) got;
     }
-    if (uncached_) (void) posix_fadvise(fd_, (off_t) offset, (off_t) done, POSIX_FADV_DONTNEED);
+    if (uncached_) (void) posix_fadvise(fd, (off_t) offset, (off_t) done, POSIX_FADV_DONTNEED);
+    {
+        const std::lock_guard<std::mutex> lk(mu_);
+        free_.push_back(fd);
+    }
     if (done == n) return true;
     err = "a read of " + path_ + " failed";
     return false;
 }
 #endif
+
+void FileAt::close() {
+    release();
+    path_.clear();
+}
 
 }   // namespace lamina::platform

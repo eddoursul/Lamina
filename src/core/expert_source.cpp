@@ -875,7 +875,7 @@ void ArenaExpertSource::compose_note(const OpenState& st) {
 }
 
 // the experts' places in the model's files: read_file_blob's (an expert only in VRAM, and any other one
-// LAMINA_LOAD_VERIFY compares after a move), its files kept open, read past the cache as the load is
+// LAMINA_LOAD_VERIFY compares after a move), its files read past the cache as the load is
 bool ArenaExpertSource::open_files(const OpenState& st, std::string& err) {
     for (const GgufSpan& sp : st.spans) spans_.emplace_back(sp.shard, sp.offset);
     for (const auto& path_s : gguf_)
