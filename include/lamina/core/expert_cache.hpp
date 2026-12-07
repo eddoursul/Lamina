@@ -130,16 +130,24 @@ public:
     /// residency table of its own, writing their slots through `device_slot`.
     int32_t admit(int64_t layer, int64_t expert);
 
+    /// One slot's fill from the host: `bytes` of `blob` (its own size where it is smaller than the slot, a native
+    /// pack's; 0: the slot's).
+    struct SlotFill {
+        int32_t slot = -1;
+        const uint8_t* blob = nullptr;
+        int64_t bytes = 0;
+    };
+
     /// The device address of one slot.
     uint8_t* device_slot(int32_t slot);
     const uint8_t* device_slot(int32_t slot) const;
 
-    /// Copies `(layer, expert)`'s blob from `host_blob` into `slot`, blocking: the profile fill at the start, whose
-    /// source is pageable host memory and which `verify_slot` reads back on the legacy stream (a copy on a
-    /// `cudaStreamNonBlocking` stream would not be ordered against it).  Returns false if the slot is out of range
-    /// rather than writing past the arena.  `bytes`: the blob's own size when it is smaller than the slot (a native
-    /// pack); 0 = the slot.
-    bool fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
+    /// The fills queued on `stream` as one submission where every blob is `pinned` (copy_runs), else a copy each;
+    /// nothing waits for them: a kernel or verify_slot reads the slots once the stream has passed them (verify_slot's
+    /// legacy stream is not ordered against a `cudaStreamNonBlocking` one).  False before any copy where a slot is
+    /// outside the arena or a blob is null, rather than writing past it; false with the runtime's error where a copy
+    /// is refused (those before it queued).
+    bool fill_slots(const std::vector<SlotFill>& fills, bool pinned, void* stream, std::string& err);
 
     /// Reads `slot` back to the host and compares it to `host_blob`, byte for byte.  **THE ONLY THING THAT SAYS
     /// THE CACHE HOLDS THE EXPERT IT CLAIMS TO.**  A slot table that is right about indices and wrong about

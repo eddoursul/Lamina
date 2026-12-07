@@ -1342,21 +1342,25 @@ int FlashEngine::fill_cache() {
     if (!profile.empty() && srcp != nullptr) {
         const int64_t want = std::min<int64_t>((int64_t) profile.size(), xcache.slots());
         std::vector<std::array<int32_t, 3>> from_model;   // (slot, layer, expert): only in VRAM, read from the model
+        std::vector<lamina::core::ExpertCache::SlotFill> fills;   // the others, from the arena
+        bool pinned = true;
         for (int64_t i = 0; i < want; ++i) {
-            const int32_t slot = xcache.admit(profile[(size_t) i].first, profile[(size_t) i].second);
+            const auto [l, e] = profile[(size_t) i];
+            const int32_t slot = xcache.admit(l, e);
             if (slot == lamina::core::kNotResident) break;
-            if (is_vram_only(profile[(size_t) i].first, profile[(size_t) i].second)) {
-                from_model.push_back({slot, profile[(size_t) i].first, profile[(size_t) i].second});
-                ++prefilled;
+            ++prefilled;
+            if (is_vram_only(l, e)) {
+                from_model.push_back({slot, l, e});
                 continue;
             }
-            const uint8_t* b = srcp->blob(profile[(size_t) i].first, profile[(size_t) i].second);
-            if (b == nullptr ||
-                !xcache.fill_slot_blocking(slot, b, err, (int64_t) xlay.blob_bytes(profile[(size_t) i].first))) {
-                std::fprintf(stderr, "lamina: the profile fill failed at pair %lld: %s\n", (long long) i, err.c_str());
+            const uint8_t* b = srcp->blob(l, e);
+            if (b == nullptr) {
+                std::fprintf(stderr, "lamina: the profile fill failed at pair %lld: the arena has no blob of it\n",
+                             (long long) i);
                 return 1;
             }
-            ++prefilled;
+            fills.push_back({slot, b, (int64_t) xlay.blob_bytes(l)});
+            pinned = pinned && srcp->pinned(l, e);
         }
         if (!fill_from_model(xcache, rv.main_gpu, from_model, err)) {
             std::fprintf(stderr, "lamina: the VRAM-only experts: %s\n", err.c_str());
@@ -1374,12 +1378,11 @@ int FlashEngine::fill_cache() {
             }
         // **AND ONE SLOT IS READ BACK AND COMPARED.**  A residency table that is right about indices and wrong
         // about bytes produces a plausible token, which is this project's most expensive failure mode; the
-        // cache's own `verify_slot` is the check and it costs one 1.38 MB D2H at startup.
+        // cache's own `verify_slot` is the check and it costs one 1.38 MB D2H at startup.  Slot 0 here where the
+        // model's file filled it; the arena's first once its copies land (land_fills).
         const int32_t slot0 = xcache.slot_of(profile[0].first, profile[0].second);
-        if (prefilled > 0 && !(is_vram_only(profile[0].first, profile[0].second)
-                                   ? verify_from_model(xcache, slot0, profile[0].first, profile[0].second, err)
-                                   : xcache.verify_slot(slot0, srcp->blob(profile[0].first, profile[0].second), err,
-                                                        (int64_t) xlay.blob_bytes(profile[0].first)))) {
+        if (prefilled > 0 && is_vram_only(profile[0].first, profile[0].second) &&
+            !verify_from_model(xcache, slot0, profile[0].first, profile[0].second, err)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
@@ -1389,9 +1392,12 @@ int FlashEngine::fill_cache() {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
+        // the arena's experts: queued with the tiers' (make_tiers), once the residency table is up (a copy queued
+        // after them waits on the card's copy engine)
+        main_fill = std::move(fills);
+        main_fill_pinned = pinned;
         mem_mark("the profile fill");
-        std::fprintf(stderr, "lamina: pre-filled %lld of %lld slots from the profile; slot 0 verified\n",
-                     (long long) prefilled, (long long) want);
+        std::fprintf(stderr, "lamina: the profile fills %lld of %lld slots\n", (long long) prefilled, (long long) want);
     }
     return 0;
 }
@@ -1488,6 +1494,12 @@ int FlashEngine::make_tiers() {
         std::fprintf(stderr, "lamina: the GPU tiers need --expert-profile and --spec\n");
         return 2;
     }
+    // the main GPU's fill in flight while the tiers are made and filled (land_fills, below)
+    if (!queue_fill(xcache, rv.main_gpu, main_fill, main_fill_pinned, "the main GPU", err)) {
+        std::fprintf(stderr, "lamina: the profile fill: %s\n", err.c_str());
+        return 1;
+    }
+    main_fill = {};
     {
         const auto& lay = xlay;
         uint64_t min_blob = lay.max_blob;   // prefetch slots for the most of the smallest experts a budget holds
@@ -1596,16 +1608,23 @@ int FlashEngine::make_tiers() {
                     ok = !sizes.empty() && gp.cache().open_sized(sizes, g.n_layers, g.n_expert, err);
                 }
                 std::vector<std::array<int32_t, 3>> from_model;   // (slot, layer, expert): only in this GPU's VRAM
+                std::vector<lamina::core::ExpertCache::SlotFill> fills;   // the others, from the arena
+                bool pinned = true;
                 for (size_t i = 0; ok && i < pre.size(); ++i) {
-                    const int32_t slot = gp.cache().admit(pre[i].first, pre[i].second);
+                    const auto [l, e] = pre[i];
+                    const int32_t slot = gp.cache().admit(l, e);
                     if (slot != lamina::core::kNotResident && vram_only.size() > 0 &&
-                        vram_only[(size_t) (pre[i].first * g.n_expert + pre[i].second)] == own_code) {
-                        from_model.push_back({slot, pre[i].first, pre[i].second});
+                        vram_only[(size_t) (l * g.n_expert + e)] == own_code) {
+                        from_model.push_back({slot, l, e});
                         continue;
                     }
-                    const uint8_t* b = srcp->blob(pre[i].first, pre[i].second);
-                    ok = slot != lamina::core::kNotResident && b != nullptr &&
-                         gp.cache().fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pre[i].first));
+                    const uint8_t* b = srcp->blob(l, e);
+                    ok = slot != lamina::core::kNotResident && b != nullptr;
+                    if (!ok)
+                        err = slot == lamina::core::kNotResident ? "its cache holds fewer slots than its experts"
+                                                                 : "the arena has no blob of one of its experts";
+                    fills.push_back({slot, b, (int64_t) lay.blob_bytes(l)});
+                    pinned = pinned && srcp->pinned(l, e);
                 }
                 ok = ok && fill_from_model(gp.cache(), dev, from_model, err);
                 cudaSetDevice(dev);
@@ -1619,6 +1638,8 @@ int FlashEngine::make_tiers() {
                     ok = verify_from_model(gp.cache(), 0, own[0].first, own[0].second, err) &&
                          verify_from_model(gp.cache(), (int32_t) own.size() - 1, own.back().first, own.back().second,
                                            err);
+                // the arena's experts: their copies land beside the other GPUs' (land_fills, below)
+                ok = ok && queue_fill(gp.cache(), dev, fills, pinned, std::string("the ") + kTierName[t] + " GPU", err);
             }
             if (ok) {
                 ts.res.assign((size_t) (g.n_layers * g.n_expert), lamina::core::kNotResident);
@@ -1691,8 +1712,14 @@ int FlashEngine::make_tiers() {
                     std::fprintf(stderr, "lamina: the %s GPU's vram-only experts have no other home\n", kTierName[t]);
                     return 1;
                 }
+                forget_fill(gp.cache());
                 ts.reset();   // a fresh slot for the next GPU
             }
+        }
+        // every GPU's fill landed (the arena's placement below moves what they read) and a slot of each checked
+        if (!land_fills(err)) {
+            std::fprintf(stderr, "lamina: the profile fill: %s\n", err.c_str());
+            return 1;
         }
         drive.d.tier_min_bytes = (uint64_t) (o.second_gpu_min_mb * kMiB);
         drive.clocks = &clocks;
@@ -1938,6 +1965,74 @@ bool FlashEngine::verify_from_model(lamina::core::ExpertCache& cache, int32_t sl
     std::vector<uint8_t> want(xlay.max_blob);
     const int64_t bytes = (int64_t) xlay.blob_bytes(layer);
     return arena_src.read_file_blob(layer, expert, want.data(), e) && cache.verify_slot(slot, want.data(), e, bytes);
+}
+
+// The start's profile fills: a cache's copies from the arena as one submission on a stream of its GPU, every GPU's
+// in flight at once (an RTX 3090's x4 link takes 2.4-3.4 s for its cache), landed before the arena's placement moves
+// what they read.
+
+bool FlashEngine::queue_fill(lamina::core::ExpertCache& cache, int device,
+                             const std::vector<lamina::core::ExpertCache::SlotFill>& list, bool pinned,
+                             const std::string& who, std::string& e) {
+    if (list.empty()) return true;
+    const lamina::core::OnDevice on(device);
+    Fill f;
+    f.device = device;
+    f.cache = &cache;
+    f.first = list.front();
+    f.who = who;
+    for (const auto& x : list) f.bytes += (uint64_t) x.bytes;
+    if (!f.stream.create(cudaStreamNonBlocking)) {
+        e = who + ": no stream for its fill";
+        return false;
+    }
+    if (fills_in_flight.v.empty()) fills_in_flight.t0 = Clock::now();
+    if (!cache.fill_slots(list, pinned, f.stream, e)) {
+        (void) cudaStreamSynchronize(f.stream);   // those queued before the refusal
+        e = who + ": " + e;
+        return false;
+    }
+    fills_in_flight.v.push_back(std::move(f));
+    return true;
+}
+
+bool FlashEngine::land_fills(std::string& e) {
+    bool ok = true;
+    uint64_t bytes = 0;
+    for (Fill& f : fills_in_flight.v) {
+        const lamina::core::OnDevice on(f.device);
+        const cudaError_t r = cudaStreamSynchronize(f.stream);
+        bytes += f.bytes;
+        if (ok && r != cudaSuccess) {
+            e = f.who + ": " + cudaGetErrorString(r);
+            ok = false;
+        }
+    }
+    const double s = std::chrono::duration<double>(Clock::now() - fills_in_flight.t0).count();
+    for (Fill& f : fills_in_flight.v) {
+        const lamina::core::OnDevice on(f.device);
+        if (ok && !f.cache->verify_slot(f.first.slot, f.first.blob, e, f.first.bytes)) {
+            e = f.who + ": " + e;
+            ok = false;
+        }
+    }
+    if (ok && !fills_in_flight.v.empty())
+        std::fprintf(stderr,
+                     "lamina: the profile's experts copied to %zu GPU%s (%.2f GiB) in %.2f s; each one's first "
+                     "slot verified\n",
+                     fills_in_flight.v.size(), fills_in_flight.v.size() > 1 ? "s" : "", (double) bytes / kGiB, s);
+    fills_in_flight.v.clear();
+    return ok;
+}
+
+void FlashEngine::forget_fill(const lamina::core::ExpertCache& cache) {
+    for (auto it = fills_in_flight.v.begin(); it != fills_in_flight.v.end(); ++it)
+        if (it->cache == &cache) {
+            const lamina::core::OnDevice on(it->device);
+            (void) cudaStreamSynchronize(it->stream);
+            fills_in_flight.v.erase(it);
+            return;
+        }
 }
 
 // --ple-io ram: the table goes into RAM once the SSD has delivered the experts and the draft layer (with pinned

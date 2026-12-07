@@ -361,23 +361,25 @@ bool copy_runs(void* const* dst, const void* const* src, const size_t* bytes, si
     return true;
 }
 
-bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
-    const size_t n = (size_t) (bytes > 0 && bytes <= blob_ ? bytes : blob_);
-    uint8_t* dst = device_slot(slot);
-    if (dst == nullptr) {
-        err = "ExpertCache::fill_slot_blocking: slot outside the arena";
-        return false;
+bool ExpertCache::fill_slots(const std::vector<SlotFill>& fills, bool pinned, void* stream, std::string& err) {
+    std::vector<void*> dst(fills.size());
+    std::vector<const void*> src(fills.size());
+    std::vector<size_t> n(fills.size());
+    for (size_t i = 0; i < fills.size(); ++i) {
+        const SlotFill& f = fills[i];
+        dst[i] = device_slot(f.slot);
+        if (dst[i] == nullptr || f.blob == nullptr) {
+            err = dst[i] == nullptr ? "ExpertCache::fill_slots: slot " + std::to_string(f.slot) + " is outside 0.." +
+                                          std::to_string(slots_ - 1)
+                                    : std::string("ExpertCache::fill_slots: a host blob is null");
+            return false;
+        }
+        src[i] = f.blob;
+        n[i] = (size_t) (f.bytes > 0 && f.bytes <= blob_ ? f.bytes : blob_);
     }
-    if (host_blob == nullptr) {
-        err = "ExpertCache::fill_slot_blocking: the host blob is null";
-        return false;
-    }
-    const cudaError_t e = cudaMemcpy(dst, host_blob, n, cudaMemcpyHostToDevice);
-    if (e != cudaSuccess) {
-        err = std::string("ExpertCache::fill_slot_blocking: ") + cudaGetErrorString(e);
-        return false;
-    }
-    return true;
+    if (copy_runs(dst.data(), src.data(), n.data(), fills.size(), pinned, stream)) return true;
+    err = std::string("ExpertCache::fill_slots: ") + cudaGetErrorString(cudaGetLastError());
+    return false;
 }
 
 bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {

@@ -69,6 +69,31 @@ public:
     struct FileClose {
         void operator()(std::FILE* f) const { std::fclose(f); }
     };
+    /// A cache's profile fill at the start (queue_fill): its copies from the arena on a stream of its GPU
+    struct Fill {
+        int device = -1;
+        lamina::core::ExpertCache* cache = nullptr;
+        lamina::core::Stream stream;
+        lamina::core::ExpertCache::SlotFill first;   // read back once landed
+        uint64_t bytes = 0;
+        std::string who;   // its GPU, for the log
+    };
+    /// The fills in flight: landed once every GPU's is queued (land_fills), else waited for at the engine's end, before
+    /// the caches they fill and the arena they read go
+    struct Fills {
+        std::vector<Fill> v;
+        Clock::time_point t0{};   // the first one queued
+        Fills() = default;
+        Fills(const Fills&) = delete;
+        Fills& operator=(const Fills&) = delete;
+        ~Fills() { wait(); }
+        void wait() {
+            for (Fill& f : v) {
+                const lamina::core::OnDevice on(f.device);
+                (void) cudaStreamSynchronize(f.stream);
+            }
+        }
+    };
     /// A GPU tier: its cache, its residency and its adaptive tier
     struct TierSlot {
         lamina::core::TierGpu gpu;
@@ -134,6 +159,8 @@ public:
     lamina::core::ExpertCache xcache;
     std::vector<std::pair<int32_t, int32_t>> profile;
     int64_t prefilled = 0;
+    std::vector<lamina::core::ExpertCache::SlotFill> main_fill;   // the arena's experts of the profile fill, queued
+    bool main_fill_pinned = true;                                 // with the tiers' (make_tiers)
     Drive drive;
     std::unique_ptr<std::FILE, FileClose> routing;
     std::vector<int64_t> produced;
@@ -161,6 +188,7 @@ public:
     int64_t stay2 = 0;   // the slots below which the GPUs' experts stay there
     std::vector<int32_t> profile_rank;
     std::string adapt_err;
+    Fills fills_in_flight;   // the profile's (last: waited for before any cache or the arena goes)
 
     bool ram_fits(uint64_t arena_bytes);
     bool load_experts();
@@ -169,6 +197,15 @@ public:
                          std::string& e);
     bool verify_from_model(lamina::core::ExpertCache& cache, int32_t slot, int64_t layer, int64_t expert,
                            std::string& e);
+    /// `list` of `cache` (on `device`) queued on a stream of their own (fills_in_flight); false with the reason,
+    /// nothing of them then in flight
+    bool queue_fill(lamina::core::ExpertCache& cache, int device,
+                    const std::vector<lamina::core::ExpertCache::SlotFill>& list, bool pinned, const std::string& who,
+                    std::string& e);
+    /// Every fill queued waited for and its first slot read back and compared; false with the reason
+    bool land_fills(std::string& e);
+    /// `cache`'s fill in flight waited for and dropped (the cache about to go)
+    void forget_fill(const lamina::core::ExpertCache& cache);
     void start_ple_ram();
     uint64_t worst_loan(bool off);
     uint64_t worst_loan(bool off, int64_t chunk);
