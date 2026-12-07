@@ -221,7 +221,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             p.job.dev = data.as<uint8_t>() + p.at;
             jobs.push_back(p.job);
         }
-        if (!upload_parallel(jobs, err)) return false;
+        if (!upload_parallel(jobs, "native dense upload", err)) return false;
         // All checks and the upload finish before publishing any reference.
         for (const Pending& p : pending) {
             p.ref->native_data = data.as<uint8_t>() + p.at;

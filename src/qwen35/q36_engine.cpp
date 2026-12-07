@@ -1355,7 +1355,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             L->n_slots = (int) ne;
         }
         CK(cudaDeviceSynchronize());   // (the zeroing first: the copies go on streams of their own)
-        if (!lamina::core::upload_parallel(jobs, err)) return false;
+        if (!lamina::core::upload_parallel(jobs, "the routed experts' upload", err)) return false;
         std::fprintf(stderr, "lamina: every routed expert in VRAM (%.2f GiB) in %.1f s\n", (double) total / (1 << 30),
                      ms_since(t0) / 1000.0);
         return true;

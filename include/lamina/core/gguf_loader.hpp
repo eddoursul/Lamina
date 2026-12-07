@@ -2,7 +2,7 @@
 // Inkling 2 paths): a tensor found by name (a missing one ends the run), the ones a path wants read ahead in large
 // pieces, a tensor's bytes on the device with a zeroed tail, its values as floats on the host or the device (the
 // path's WeightArena); and the parallel upload of many tensors' bytes through pinned staging (Flash-Next's dense
-// matrices, the qwen35 path's).
+// matrices, the qwen35 path's), or of pieces its caller writes there (a draft layer's experts).
 #pragma once
 
 #include "lamina/artifact/gguf_reader.hpp"
@@ -52,10 +52,19 @@ struct Upload {
     const uint8_t* src;
     uint64_t bytes;
 };
-/// The jobs' bytes into the current device's memory from up to 8 threads in 8 MiB pieces through pinned staging: a
-/// thread copies a piece from the source (taking a mapping's page faults) into one half of its staging buffer and
-/// sends it on its own stream while it fills the other half.  False with why in `err`.
-bool upload_parallel(const std::vector<Upload>& jobs, std::string& err);
+/// The threads of an upload through pinned staging (upload_parallel, upload_filled)
+inline constexpr size_t kUploadThreads = 8;
+/// The jobs' bytes into the current device's memory from up to kUploadThreads threads in 8 MiB pieces through pinned
+/// staging (pageable where the driver pins no more): a thread copies a piece from the source (taking a mapping's page
+/// faults) into one half of its staging buffer and sends it on its own stream while it fills the other half.  False
+/// with why in `err`, `what` naming the upload.
+bool upload_parallel(const std::vector<Upload>& jobs, const char* what, std::string& err);
+/// Piece i of upload_filled written into `stage`; false with why in `why`.  Called from several threads at once.
+using UploadFill = std::function<bool(size_t i, uint8_t* stage, std::string& why)>;
+/// `n` pieces of `bytes` bytes at `dev`, `dev` + bytes, ... on the current device, upload_parallel's way, each one
+/// written into the staging by `fill` (a conversion on those threads: an expert's blob from a model's tensors).  False
+/// with why in `err`: a fill's own, else `what` and the CUDA error.
+bool upload_filled(void* dev, size_t n, uint64_t bytes, const UploadFill& fill, const char* what, std::string& err);
 
 /// A model's tensors by name, for a path's load: those it places on a device in `arena` (the path's model's)
 class GgufLoader {

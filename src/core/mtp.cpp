@@ -9,6 +9,7 @@
 #include "lamina/core/draft_pass.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/ggml_floats.hpp"
+#include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/graph_capture.hpp"
 #include "lamina/core/native_head.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
@@ -34,8 +35,10 @@
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/kernels/shared_expert.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
+#include "lamina/platform/slice_read.hpp"
 #include "lamina/platform/units.hpp"
 #include "lamina/platform/whole_file.hpp"
+#include "lamina/platform/workers.hpp"
 
 #include "ggml.h"
 
@@ -138,6 +141,40 @@ std::vector<DenseWant> dense_wants(const ModelGeometry& g) {
         {"mlp.shared_expert.up_proj.weight", "q8_0", "ffn_up_shexp.weight", F, N},
         {"mlp.shared_expert.down_proj.weight", "q8_0", "ffn_down_shexp.weight", N, F},
     };
+}
+
+/// The rows of `t` (its payload at `src`), columns [c0, c0 + cols) of each, in `kind`'s form into `out`: "q8_0" (ggml's
+/// quantize_row_q8_0_ref rounding), "bf16" (to nearest even) or "f32"; a row at a time on kUploadThreads threads. False
+/// for a type read_floats does not read.
+bool convert_rows(const TensorInfo& t, const uint8_t* src, const std::string& kind, int64_t c0, int64_t cols,
+                  std::vector<uint8_t>& out) {
+    if (!floats_readable(t.type)) return false;
+    const int64_t width = (int64_t) t.shape[0], rows = t.shape.size() > 1 ? (int64_t) t.shape[1] : 1;
+    const uint64_t in_row = tensor_payload_bytes(t) / (uint64_t) rows;
+    const uint64_t out_row = kind == "q8_0"   ? (uint64_t) (cols / 32) * kQ8_0Bytes
+                             : kind == "bf16" ? (uint64_t) cols * 2
+                                              : (uint64_t) cols * sizeof(float);
+    out.resize((size_t) (out_row * (uint64_t) rows));
+    std::atomic<int64_t> next{0};
+    lamina::platform::run_workers(std::min<size_t>(kUploadThreads, (size_t) rows), [&] {
+        std::vector<float> x((size_t) width);
+        for (int64_t r = next++; r < rows; r = next++) {
+            read_floats(t.type, src + (uint64_t) r * in_row, x.size(), x.data());
+            const float* v = x.data() + c0;
+            uint8_t* o = out.data() + (uint64_t) r * out_row;
+            if (kind == "q8_0") {
+                lamina::kernels::cpu::quantize_q8_0_rows(v, 1, cols, o);
+            } else if (kind == "bf16") {
+                for (int64_t i = 0; i < cols; ++i) {
+                    const uint16_t h = lamina::kernels::bf16_from_f32(v[i]);
+                    std::memcpy(o + i * 2, &h, 2);
+                }
+            } else {
+                std::memcpy(o, v, (size_t) cols * sizeof(float));
+            }
+        }
+    });
+    return true;
 }
 
 }   // namespace
@@ -389,7 +426,7 @@ bool MtpDrafter::load_file(const std::string& path, const ModelGeometry& g, uint
         const uint8_t* dsrc = f->tensor_data(*dn);
         const bool ok = put_experts(
             E,
-            [&](uint64_t e, uint8_t* blob) {
+            [&](size_t e, uint8_t* blob, std::string&) {
                 const uint8_t *ge = gsrc + e * gu_e, *de = dsrc + e * dn_e;
                 if (q2) {
                     q2_blob(ge, de, blob);
@@ -425,9 +462,15 @@ bool MtpDrafter::put_dense(const std::vector<DenseIn>& in, uint64_t& dense_bytes
         err = "mtp: dense weights do not fit";
         return false;
     }
-    cudaMemset(dense_, 0, dense_bytes);
+    std::vector<Upload> jobs;
     for (size_t i = 0; i < in.size(); ++i)
-        cudaMemcpy(dense_.as<uint8_t>() + tensors_[i].off, in[i].data, tensors_[i].bytes, cudaMemcpyHostToDevice);
+        jobs.push_back({dense_.as<uint8_t>() + tensors_[i].off, in[i].data, in[i].bytes});
+    // the zeros between them first: the upload's streams are not ordered with the legacy one
+    if (cudaMemset(dense_, 0, dense_bytes) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        err = std::string("mtp: the dense weights' zeroing: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (!upload_parallel(jobs, "mtp: the dense weights' upload", err)) return false;
     vram_ += dense_bytes;
     return true;
 }
@@ -454,24 +497,16 @@ bool MtpDrafter::set_experts(int gu, int dn, const ModelGeometry& g, std::string
     return true;
 }
 
-bool MtpDrafter::put_experts(uint64_t n_expert, const std::function<bool(uint64_t, uint8_t*)>& fill, std::string& err) {
+bool MtpDrafter::put_experts(uint64_t n_expert, const std::function<bool(size_t, uint8_t*, std::string&)>& fill,
+                             std::string& err) {
     const uint64_t bytes = n_expert * blob_;
     if (!experts_.alloc(bytes)) {
         err = "mtp: the " + std::to_string(n_expert) + " experts do not fit in VRAM";
         return false;
     }
-    constexpr uint64_t kPer = 32;   // experts a copy
-    std::vector<uint8_t> chunk((size_t) (kPer * blob_));
-    for (uint64_t e0 = 0; e0 < n_expert; e0 += kPer) {
-        const uint64_t n = std::min(kPer, n_expert - e0);
-        for (uint64_t e = 0; e < n; ++e)
-            if (!fill(e0 + e, chunk.data() + e * blob_)) return false;
-        if (cudaMemcpy(experts_.as<uint8_t>() + e0 * blob_, chunk.data(), n * blob_, cudaMemcpyHostToDevice) !=
-            cudaSuccess) {
-            err = std::string("mtp: the experts' upload: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
-        }
-    }
+    // each blob written into pinned staging by the upload's threads, which send one while they write the next
+    if (!upload_filled(experts_.as<uint8_t>(), (size_t) n_expert, blob_, fill, "mtp: the experts' upload", err))
+        return false;
     vram_ += bytes;
     return true;
 }
@@ -505,49 +540,32 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
     const std::string b = "blk." + std::to_string(mg.n_layers) + ".";
     std::vector<std::vector<uint8_t>> own;   // the converted tensors' bytes, while they go to VRAM
     std::vector<DenseIn> in;
-    std::vector<float> v;
-    // tensor `src` of the block, its values in `v`: null when missing or not readable
-    auto values = [&](const std::string& src) -> const TensorInfo* {
+    // tensor `src` of the block and its bytes: null when missing
+    auto tensor = [&](const std::string& src, const uint8_t*& data) -> const TensorInfo* {
         size_t s = 0;
         const TensorInfo* t = m->find(b + src, &s);
         if (t == nullptr || t->shape.empty() || t->shape.size() > 2 || !m->in_bounds(*t, s)) {
             err = "mtp: " + path + " has no " + b + src + " of one or two dimensions";
             return nullptr;
         }
-        v.resize((size_t) t->elements());
-        if (!read_floats(t->type, m->shard(s).tensor_data(*t), v.size(), v.data())) {
-            err = "mtp: " + b + src + " is " + t->type_name() + ", which this build cannot read";
-            return nullptr;
-        }
+        data = m->shard(s).tensor_data(*t);
         return t;
     };
-    // values [rows, cols] (cols of each row from `c0`, of a row of `stride`) in `kind`
-    auto put = [&](const char* name, const char* kind, int64_t rows, int64_t cols, int64_t c0, int64_t stride) {
+    // `t`'s rows (cols of each from `c0`) converted to `kind` (its values read only here: one kept as stored is not)
+    auto put = [&](const char* name, const char* kind, const TensorInfo& t, const uint8_t* data, int64_t c0,
+                   int64_t cols) {
         std::vector<uint8_t> bytes;
-        std::vector<float> x((size_t) (rows * cols));
-        for (int64_t r = 0; r < rows; ++r)
-            std::memcpy(x.data() + r * cols, v.data() + r * stride + c0, (size_t) cols * sizeof(float));
-        if (std::string(kind) == "q8_0") {
-            bytes.resize((size_t) (rows * (cols / 32) * (int64_t) kQ8_0Bytes));
-            lamina::kernels::cpu::quantize_q8_0_rows(x.data(), rows, cols, bytes.data());
-        } else if (std::string(kind) == "bf16") {
-            bytes.resize(x.size() * 2);
-            for (size_t i = 0; i < x.size(); ++i) {
-                const uint16_t h = lamina::kernels::bf16_from_f32(x[i]);
-                std::memcpy(bytes.data() + i * 2, &h, 2);
-            }
-        } else {
-            bytes.resize(x.size() * 4);
-            std::memcpy(bytes.data(), x.data(), bytes.size());
+        if (!convert_rows(t, data, kind, c0, cols, bytes)) {
+            err = "mtp: " + t.name + " is " + t.type_name() + ", which this build cannot read";
+            return false;
         }
         own.push_back(std::move(bytes));
-        in.push_back({name, kind, rows, cols, own.back().data(), own.back().size()});
+        in.push_back(
+            {name, kind, t.shape.size() > 1 ? (int64_t) t.shape[1] : 1, cols, own.back().data(), own.back().size()});
+        return true;
     };
     // a projection stored as Q8_0: its rows' blocks as they are (cols of each row from `c0`)
-    auto put_q8 = [&](const char* name, const TensorInfo& t, int64_t c0, int64_t cols) {
-        size_t s = 0;
-        m->find(t.name, &s);
-        const uint8_t* d = m->shard(s).tensor_data(t);
+    auto put_q8 = [&](const char* name, const TensorInfo& t, const uint8_t* d, int64_t c0, int64_t cols) {
         const uint64_t row = t.shape[0] / 32 * kQ8_0Bytes, rows = t.shape.size() > 1 ? t.shape[1] : 1;
         const uint64_t out_row = (uint64_t) (cols / 32) * kQ8_0Bytes;
         std::vector<uint8_t> bytes((size_t) (rows * out_row));
@@ -555,10 +573,12 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
             std::memcpy(bytes.data() + r * out_row, d + r * row + (uint64_t) (c0 / 32) * kQ8_0Bytes, (size_t) out_row);
         own.push_back(std::move(bytes));
         in.push_back({name, "q8_0", (int64_t) rows, cols, own.back().data(), own.back().size()});
+        return true;
     };
     // eh_proj [2 n_embd, n_embd] -> fc_embedding, fc_hidden [n_embd, n_embd]
     {
-        const TensorInfo* t = values("nextn.eh_proj.weight");
+        const uint8_t* d = nullptr;
+        const TensorInfo* t = tensor("nextn.eh_proj.weight", d);
         if (t == nullptr) return false;
         const int64_t N = g.n_embd;
         if (t->shape.size() != 2 || (int64_t) t->shape[0] != 2 * N || (int64_t) t->shape[1] != N) {
@@ -566,25 +586,24 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
                 "mtp: " + b + "nextn.eh_proj.weight is not [" + std::to_string(2 * N) + ", " + std::to_string(N) + "]";
             return false;
         }
-        if (t->type == GgmlType::Q8_0) {
-            put_q8("fc_embedding.weight", *t, 0, N);
-            put_q8("fc_hidden.weight", *t, N, N);
-        } else {
-            put("fc_embedding.weight", "q8_0", N, N, 0, 2 * N);
-            put("fc_hidden.weight", "q8_0", N, N, N, 2 * N);
-        }
+        const bool q8 = t->type == GgmlType::Q8_0;
+        if (!(q8 ? put_q8("fc_embedding.weight", *t, d, 0, N) : put("fc_embedding.weight", "q8_0", *t, d, 0, N)) ||
+            !(q8 ? put_q8("fc_hidden.weight", *t, d, N, N) : put("fc_hidden.weight", "q8_0", *t, d, N, N)))
+            return false;
     }
     for (const DenseWant& x : dense_wants(g)) {
         if (x.nextn == nullptr) continue;   // eh_proj's halves, above
-        const TensorInfo* t = values(x.nextn);
+        const uint8_t* d = nullptr;
+        const TensorInfo* t = tensor(x.nextn, d);
         if (t == nullptr) return false;
-        const int64_t cols = (int64_t) t->shape[0], rows = t->shape.size() > 1 ? (int64_t) t->shape[1] : 1;
+        const int64_t cols = (int64_t) t->shape[0];
         if (std::string(x.kind) == "q8_0" && cols % 32 != 0) {
             err = "mtp: " + b + x.nextn + "'s rows are not whole Q8_0 blocks";
             return false;
         }
-        if (std::string(x.kind) == "q8_0" && t->type == GgmlType::Q8_0) put_q8(x.name, *t, 0, cols);
-        else put(x.name, x.kind, rows, cols, 0, cols);
+        if (!(std::string(x.kind) == "q8_0" && t->type == GgmlType::Q8_0 ? put_q8(x.name, *t, d, 0, cols)
+                                                                         : put(x.name, x.kind, *t, d, 0, cols)))
+            return false;
     }
     if (!put_dense(in, dense_bytes, err)) return false;
     own.clear();
@@ -623,20 +642,21 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
         }
         const uint8_t *gs = m->shard(sg).tensor_data(*tg), *us = m->shard(su).tensor_data(*tu),
                       *ds = m->shard(sd).tensor_data(*td);
-        std::vector<float> x;
-        // an expert's matrix of `rows` rows of `cols` values at `src` (of `type`) as Q8_0 rows at `dst`
-        const auto q8 = [&](uint32_t type, const uint8_t* src, uint64_t rows, uint64_t cols, uint8_t* dst) {
+        // an expert's matrix of `rows` rows of `cols` values at `src` (of `type`) as Q8_0 rows at `dst`, through `x`
+        const auto q8 = [](std::vector<float>& x, uint32_t type, const uint8_t* src, uint64_t rows, uint64_t cols,
+                           uint8_t* dst) {
             x.resize((size_t) (rows * cols));
             read_floats(type, src, x.size(), x.data());
-            lamina::kernels::cpu::quantize_q8_0_rows(x.data(), (int64_t) rows, (int64_t) cols, dst, 8);
+            lamina::kernels::cpu::quantize_q8_0_rows(x.data(), (int64_t) rows, (int64_t) cols, dst);
         };
         const bool ok = put_experts(
             E,
-            [&](uint64_t e, uint8_t* blob) {
+            [&](size_t e, uint8_t* blob, std::string&) {   // (on the upload's threads: an expert each)
                 if (q8_experts) {
-                    q8(tg->type, gs + e * g_e, F, N, blob);
-                    q8(tu->type, us + e * g_e, F, N, blob + g_b);
-                    q8(td->type, ds + e * d_e, N, F, blob + 2 * g_b);
+                    std::vector<float> x;
+                    q8(x, tg->type, gs + e * g_e, F, N, blob);
+                    q8(x, tu->type, us + e * g_e, F, N, blob + g_b);
+                    q8(x, td->type, ds + e * d_e, N, F, blob + 2 * g_b);
                 } else {
                     std::memcpy(blob, gs + e * g_e, g_e);
                     std::memcpy(blob + g_e, us + e * g_e, g_e);
@@ -708,20 +728,24 @@ bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uin
         if (std::ifstream fmt(dir + "/experts.txt"); fmt) fmt >> gu >> dn;
         if (!set_experts(gu, dn, g, err)) return false;
         const uint64_t bytes = (uint64_t) g.n_expert * blob_;
-        std::ifstream f(dir + "/experts.bin", std::ios::binary | std::ios::ate);
-        if (!f) {
-            err = "mtp: cannot open " + dir + "/experts.bin";
+        const std::string path = dir + "/experts.bin";
+        std::error_code ec;
+        const uint64_t have = (uint64_t) std::filesystem::file_size(path, ec);
+        lamina::platform::FileAt f;
+        std::string why;
+        if (ec || !f.open(path, false, why)) {
+            err = "mtp: cannot open " + path;
             return false;
         }
-        if ((uint64_t) f.tellg() != bytes) {
+        if (have != bytes) {
             err = "mtp: experts.bin does not match its format";
             return false;
         }
-        f.seekg(0);
         const bool read = put_experts((uint64_t) g.n_expert,
-                                      [&](uint64_t, uint8_t* blob) {   // the next expert's blob
-                                          if (f.read((char*) blob, (std::streamsize) blob_)) return true;
-                                          err = "mtp: experts.bin could not be read";
+                                      [&](size_t e, uint8_t* blob, std::string& w) {   // an expert's blob at its place
+                                                                                       // (several read at once)
+                                          if (f.read((uint64_t) e * blob_, blob, blob_, w)) return true;
+                                          w = "mtp: experts.bin could not be read: " + w;
                                           return false;
                                       },
                                       err);

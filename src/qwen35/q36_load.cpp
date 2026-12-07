@@ -601,7 +601,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     }
     for (const auto& [dev, jobs] : uploads) {   // the matrices' bytes: 8 threads a GPU, through pinned staging
         CK(cudaSetDevice(dev));
-        if (!lamina::core::upload_parallel(jobs, err)) return false;
+        if (!lamina::core::upload_parallel(jobs, "the dense weights' upload", err)) return false;
     }
     CK(cudaSetDevice(m.stage_dev.front()));
     std::fprintf(stderr,
