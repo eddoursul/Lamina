@@ -116,6 +116,11 @@ public:
         pos_ += (size_t) n;
         return s;
     }
+    /// Past `n` bytes
+    void skip(uint64_t n) {
+        need((size_t) n);
+        pos_ += (size_t) n;
+    }
     size_t pos() const { return pos_; }
 
 private:
@@ -143,6 +148,25 @@ inline bool meta_type_is_int(MetaType t) {
 inline bool meta_type_is_signed(MetaType t) {
     return t == MetaType::I8 || t == MetaType::I16 || t == MetaType::I32 || t == MetaType::I64;
 }
+/// A value's bytes in the file where its type has a size of its own (0: STRING, ARRAY, a type unknown)
+inline size_t meta_type_bytes(MetaType t) {
+    switch (t) {
+        case MetaType::U8:
+        case MetaType::I8:
+        case MetaType::BOOL: return 1;
+        case MetaType::U16:
+        case MetaType::I16: return 2;
+        case MetaType::U32:
+        case MetaType::I32:
+        case MetaType::F32: return 4;
+        case MetaType::U64:
+        case MetaType::I64:
+        case MetaType::F64: return 8;
+        default: return 0;
+    }
+}
+/// An array's length past which the file is taken for corrupt
+inline constexpr uint64_t kMetaArrayMax = uint64_t{1} << 24;
 
 // An array's values are kept in MetaValue::items where it has kMetaArrayKept or fewer (prism.hadamard's 3,200 signs,
 // a layer list) and the header's room for kept values, kMetaKeptTotal, lasts; a longer one (the vocabulary) keeps
@@ -168,6 +192,29 @@ struct MetaValue {
         return meta_type_is_signed(type) ? (double) (int64_t) u : (double) u;
     }
 };
+
+/// Past `count` values of type `t` at the cursor, `depth` theirs (read_value's), none of them made: an array not kept
+/// (a vocabulary's hundreds of thousands of strings), refused where read_value would refuse it
+inline void skip_values(Cursor& c, MetaType t, uint64_t count, int depth) {
+    if (count == 0) return;
+    if (depth > 2) throw std::runtime_error("GGUF: array nesting too deep");
+    if (const size_t w = meta_type_bytes(t); w > 0) {
+        c.skip(count * w);
+        return;
+    }
+    for (uint64_t i = 0; i < count; ++i) {
+        if (t == MetaType::STRING) {
+            c.skip(c.read<uint64_t>());
+        } else if (t == MetaType::ARRAY) {
+            const MetaType elem = (MetaType) c.read<uint32_t>();
+            const uint64_t n = c.read<uint64_t>();
+            if (n > kMetaArrayMax) throw std::runtime_error("GGUF: implausible array length");
+            skip_values(c, elem, n, depth + 1);
+        } else {
+            throw std::runtime_error("GGUF: unknown metadata value type");
+        }
+    }
+}
 
 /// A value of type `t` at the cursor; `room`: the values the header's arrays may still keep (kMetaKeptTotal)
 inline MetaValue read_value(Cursor& c, MetaType t, uint64_t& room, int depth = 0) {
@@ -195,17 +242,15 @@ inline MetaValue read_value(Cursor& c, MetaType t, uint64_t& room, int depth = 0
         case MetaType::ARRAY: {
             v.elem = (MetaType) c.read<uint32_t>();
             v.count = c.read<uint64_t>();
-            if (v.count > (1u << 24)) throw std::runtime_error("GGUF: implausible array length");
+            if (v.count > kMetaArrayMax) throw std::runtime_error("GGUF: implausible array length");
             v.data = c.pos();
-            const bool keep = v.count <= kMetaArrayKept && v.count <= room;
-            if (keep) {
-                room -= v.count;
-                v.items.reserve((size_t) v.count);
+            if (v.count > kMetaArrayKept || v.count > room) {   // its values read from the mapping when asked
+                skip_values(c, v.elem, v.count, depth + 1);
+                break;
             }
-            for (uint64_t i = 0; i < v.count; ++i) {
-                MetaValue e = read_value(c, v.elem, room, depth + 1);
-                if (keep) v.items.push_back(std::move(e));
-            }
+            room -= v.count;
+            v.items.reserve((size_t) v.count);
+            for (uint64_t i = 0; i < v.count; ++i) v.items.push_back(read_value(c, v.elem, room, depth + 1));
             break;
         }
         default: throw std::runtime_error("GGUF: unknown metadata value type");

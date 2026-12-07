@@ -11,7 +11,8 @@
 //   * type 43: F8_E4M3, or MXFP8 where unsloth's Inkling fork wrote that as 43, told apart by the bytes as the fork
 //     tells them apart
 //   * what a header's values take: an array of more than 8,192 keeps none (read from the file), the header's arrays
-//     keep 2^18 values at most however many and however nested, and 65,536 keys at most
+//     keep 2^18 values at most however many and however nested, and 65,536 keys at most; an array not kept is walked
+//     past (the key after it read, a header cut inside it and values nested too deep refused as in one kept)
 //   * the metadata's numbers: signed values as signed, a float not read as an integer's 0 (MetaNumbers, the end ids,
 //     the split keys, the guard's refusal of a float eos_token_id)
 //   * a split model's shards: a lone later shard named by its number, a split named with .GGUF
@@ -304,6 +305,39 @@ void metadata_room(const fs::path& dir) {
         check(f.get("short")->items.size() == 8192, "an array of 8,192 keeps them");
     } catch (const std::exception& e) {
         check(false, std::string("arrays: ") + e.what());
+    }
+    // an array of strings not kept (a vocabulary) is walked past: the key after it reads, its strings are found in the
+    // file, and a header cut inside it is refused
+    {
+        std::vector<std::string> words;
+        for (int i = 0; i < 9000; ++i) words.push_back("w" + std::to_string(i));
+        const fs::path p =
+            small_file(dir, "words.gguf", {fixture::strs("tokenizer.ggml.tokens", words), fixture::u32("after", 42)});
+        try {
+            const lamina::GgufFile f(p.string());
+            check(f.get("tokenizer.ggml.tokens")->items.empty() && f.get("after") != nullptr &&
+                      f.get("after")->u == 42 && f.token_id("w8999") == 8999,
+                  "an array of 9,000 strings keeps none: the key after it reads, its last string is found in the file");
+        } catch (const std::exception& e) {
+            check(false, std::string("strings: ") + e.what());
+        }
+        const std::vector<uint8_t> b = bytes_of(p);
+        write_bytes(dir / "words-cut.gguf", std::vector<uint8_t>(b.begin(), b.begin() + (std::ptrdiff_t) b.size() / 2));
+        const std::string e = open_error(dir / "words-cut.gguf");
+        check(has(e, "end of file"), "a header cut inside an array of strings not kept is refused: " + e);
+    }
+    // values nested three arrays deep are refused in an array kept and in one not
+    for (const uint64_t n : {uint64_t{1}, uint64_t{8193}}) {
+        std::vector<uint8_t> deep = array_bytes(ARRAY, n, 0);   // n arrays, the first holding an array of one U8
+        const uint64_t one = 1;
+        for (const uint32_t elem : {ARRAY, U8}) {
+            deep.insert(deep.end(), (const uint8_t*) &elem, (const uint8_t*) &elem + 4);
+            deep.insert(deep.end(), (const uint8_t*) &one, (const uint8_t*) &one + 8);
+        }
+        deep.push_back(7);
+        const std::string e = open_error(small_file(dir, "deep.gguf", {fixture::raw("deep", ARRAY, deep)}));
+        check(has(e, "nesting too deep"),
+              "values nested three arrays deep in an array of " + std::to_string(n) + " are refused: " + e);
     }
     // 1,000 arrays of 8,192 one-byte values (8 MB of header): ~100 bytes a value kept
     try {
