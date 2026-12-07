@@ -451,6 +451,7 @@ struct GpuClocks::State {
     std::condition_variable cv;
     std::thread thread;
     std::atomic<bool> want{false}, off{false};   // generation nears or runs; a lock was refused
+    std::atomic<bool> released{false};           // release_now() came (set under g_nvml_mu): nothing is set after
     bool quit = false;
     uint64_t wishes = 0;                           // counts the calls that change what the locks should be
     std::chrono::steady_clock::time_point due{};   // a release's time
@@ -460,19 +461,24 @@ struct GpuClocks::State {
 };
 
 namespace {
-std::atomic<GpuClocks*> g_clocks{nullptr};   // the one that has held locks (an engine at a time), for release_now
-}
+// The one that has held locks (an engine at a time), for release_now.  g_nvml_mu guards it and orders the locking
+// thread's calls to NVML with release_now's: a release waits for a lock in flight, and no lock is set after it.
+std::mutex g_nvml_mu;
+GpuClocks* g_clocks = nullptr;
+}   // namespace
 
 void GpuClocks::release_now() {
-    GpuClocks* c = g_clocks.load();
-    if (c != nullptr) c->set(false);
+    const std::lock_guard<std::mutex> lk(g_nvml_mu);
+    if (g_clocks == nullptr) return;
+    g_clocks->st_->released = true;
+    g_clocks->set(false);
 }
 
 GpuClocks::~GpuClocks() {
     if (st_ == nullptr) return;
     {
-        GpuClocks* self = this;
-        g_clocks.compare_exchange_strong(self, nullptr);
+        const std::lock_guard<std::mutex> lk(g_nvml_mu);
+        if (g_clocks == this) g_clocks = nullptr;
     }
     {
         const std::lock_guard<std::mutex> lk(st_->mu);
@@ -559,12 +565,19 @@ bool GpuClocks::set(bool lock) {
     return all;
 }
 
+// One GPU's lock set or released by the locking thread, after a release_now() in flight; false, nothing asked of NVML,
+// once release_now() has come.
+bool GpuClocks::set_from_thread(const Gpu& g, bool lock) {
+    const std::lock_guard<std::mutex> lk(g_nvml_mu);
+    return !st_->released && set_one(g, lock);
+}
+
 void GpuClocks::run() {
     using clock = std::chrono::steady_clock;
     State& s = *st_;
     std::unique_lock<std::mutex> lk(s.mu);
     const size_t n = gpus_.size();
-    while (!s.quit && !s.off.load()) {
+    while (!s.quit && !s.off.load() && !s.released.load()) {
         // the locks as they should stand: each GPU's whose tier is awake, while generation nears or runs and until
         // a release that is still to come; one call to the driver, then the wishes are read again
         const bool held = s.want.load() || clock::now() < s.due;
@@ -574,7 +587,7 @@ void GpuClocks::run() {
         if (todo < n) {
             const bool lock = !s.locked[todo];
             lk.unlock();
-            const bool ok = set_one(gpus_[todo], lock);
+            const bool ok = set_from_thread(gpus_[todo], lock);
             lk.lock();
             if (lock && !ok) break;   // refused (`off`): none stays locked alone
             s.locked[todo] = lock ? 1 : 0;
@@ -591,7 +604,7 @@ void GpuClocks::run() {
     for (size_t i = 0; i < n; ++i) {
         if (!s.locked[i]) continue;
         lk.unlock();
-        set_one(gpus_[i], false);
+        set_from_thread(gpus_[i], false);   // (released already where release_now came)
         lk.lock();
         s.locked[i] = 0;
     }
@@ -603,8 +616,11 @@ void GpuClocks::start() {
     st_->asleep.assign(gpus_.size(), 0);
     st_->locked.assign(gpus_.size(), 0);
     st_->since.assign(gpus_.size(), std::chrono::steady_clock::time_point{});
+    {   // (before its thread: a release_now from here on reaches it)
+        const std::lock_guard<std::mutex> lk(g_nvml_mu);
+        g_clocks = this;
+    }
     st_->thread = std::thread([this] { run(); });
-    g_clocks.store(this);
     set_cuda_fault_release(&GpuClocks::release_now);   // a CUDA fault releases them before it is handed on
     static const int at_exit = std::atexit([] { GpuClocks::release_now(); });   // std::exit from a failed launch
     (void) at_exit;

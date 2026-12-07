@@ -135,7 +135,7 @@ public:
     /// A lock is at speed 0.55 s after NVML returns (an RTX 3090, 100 ms samples).
     static constexpr double kAtSpeedSeconds = 0.6;
     /// The locks of the object that held some, released on the calling thread: for an exit that runs no destructor
-    /// (std::exit runs it by itself; std::_Exit does not).
+    /// (std::exit runs it by itself; std::_Exit does not).  After a lock its thread is setting; none is set after it.
     static void release_now();
 
 private:
@@ -149,6 +149,7 @@ private:
     void start();
     bool set(bool lock);
     bool set_one(const Gpu& g, bool lock);
+    bool set_from_thread(const Gpu& g, bool lock);
     static bool nvml_lock(const Gpu& g, bool lock, std::string* why);
     std::vector<Gpu> gpus_;
     State* st_ = nullptr;
