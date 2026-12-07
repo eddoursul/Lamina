@@ -1,11 +1,14 @@
 // include/lamina/core/verify.hpp - the speculative VERIFY window.
 //
-// T tokens at consecutive positions p0 .. p0+T-1 - the last accepted token and T-1 drafts - go through all 48
-// layers in ONE captured graph, and the head's argmax is produced for every one of them.  Token t's argmax is
-// what plain greedy decode would produce after token t, BIT FOR BIT: every kernel here is either the single-token
-// kernel applied per token, or a multi-token kernel whose per-token arithmetic is the single-token kernel's
-// (multi-column MMVQ in exact mode, the T-token GDN kernels, the per-token hit activation, the multi-token CPU
-// expert rows).  So a draft is accepted exactly when greedy decode would have produced it.
+// T tokens at consecutive positions p0 .. p0+T-1 - the last accepted token and T-1 drafts - go through all the
+// layers in ONE captured graph, and the head's argmax is produced for every one of them; a draft is accepted when
+// the row before it picks it.  A row is what plain decode computes after its token, to the bit where the kernels are
+// the single-token ones applied per token or multi-token ones whose per-token arithmetic is theirs (the dp4a MMVQ's
+// columns, the T-token GDN kernels, the per-token hit activation), and to float rounding where a window's size
+// changes the arithmetic: the projections the int8 tensor cores take in larger windows (native_mma.hpp), the
+// attention's split of a query's cells (fewer blocks the more queries), and where an expert runs (the CPU pool's
+// kernels for an expert two tokens share, the GPU tiers' share).  So greedy text with drafts may part from the text
+// without them at a near tie.
 //
 // What the window costs is the dense weights read ONCE for T tokens and the union of the T tokens' missed
 // experts on the CPU (measured on decode traces: 1.75x one token's misses for T=2, 2.4x for 3, 3.05x for 4).

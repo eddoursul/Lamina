@@ -1,20 +1,19 @@
 // include/lamina/core/expert_source.hpp - the expert pool's adapter to the host loop.
 //
-// `session_loop` publishes, per layer, the NORMED activation `x_f`, the ten routed expert ids and their router
-// weights, and expects `k x n_embd` floats back.  This is the piece that turns those four things into the pool's
-// native runs.  Nothing here is clever, and that is the point: the pool, the kernel and the loop are
-// each already verified, so this file has exactly one job - get the CONTRACT between them right.
+// The verify window's ring hands the pool, per layer and token group, the NORMED activation rows `x_f`, each token's k
+// routed expert ids and their router weights, and takes `n_tok * k` rows of n_embd back.  This is the piece that turns
+// those into the pool's native runs.  Nothing here is clever, and that is the point: the pool, the kernel and the
+// window are each verified, so this file has exactly one job - get the CONTRACT between them right.
 //
 // THE CONTRACT, and each clause is a way to be wrong:
 //
 //   1. **`x_f` IS THE SAME PINNED BUFFER EVERY LAYER.**  Its ADDRESS never changes, so the `ActQ` cannot be
-//      cached by pointer - a cache keyed on `x_f` would quantize layer 0 and reuse it for all 47 remaining
-//      layers, which is a finite, plausible, completely wrong token.  There is no cache here at all: the
-//      conversion is one 2560-element pass against a 0.3 ms/layer budget, and a correct answer is worth more
-//      than the microseconds.
+//      cached by pointer - a cache keyed on `x_f` would quantize layer 0 and reuse it for every later layer, which
+//      is a finite, plausible, completely wrong token.  There is no cache here at all: the conversion is one pass
+//      over a row, and a correct answer is worth more than the microseconds.
 //   2. **THE POOL DOES NOT APPLY THE ROUTER WEIGHT.**  The combine (`native_moe_gather_combine`) sums
 //      `w[i] * parts[i]` on the device.  Applying it here as well would apply the weight twice, which is
-//      invisible in a single layer and compounds over 48.
+//      invisible in a single layer and compounds over the layers.
 //   3. **EACH LAYER'S BLOBS ARE ITS LAYOUT'S** (`ExpertLayout`, read from the pack): formats, widths and blob size,
 //      and a model whose expert tensors do not match them is REFUSED rather than mis-indexed - a blob read with
 //      another layer's sizes walks into the next expert's bytes without faulting.
@@ -193,14 +192,14 @@ struct ExpertDispatch {
     bool tier_used = false;        ///< this layer's decision
     uint64_t tier_min_bytes = 0;   ///< a layer's miss bytes from which the tiers take their shares
     std::string tier_err;          ///< `fail` points here when a tier's GPU failed
-    /// Set when `dispatch` could not produce an answer.  The loop itself has no error channel, so this is
-    /// where a source failure surfaces: the driver checks it after `session_loop` returns rather than the
-    /// engine computing from a half-filled `parts`.
+    /// Set when the dispatch could not produce an answer.  The window's ring has no error channel, so this is
+    /// where a source failure surfaces: the driver checks it after the window rather than the engine computing
+    /// from a half-filled `out`.
     ///
     /// **`failed` LATCHES AND `fail` IS ONLY THE MESSAGE.**  Clearing the message must not re-arm the adapter:
-    /// a session that failed at layer 5 has already fed `moe_combine` whatever `parts` held, so every layer
-    /// after it is built on a hole - and resuming into a plausible-looking token is the exact outcome this
-    /// whole mechanism exists to prevent.  `failed` is what the short-circuit reads.
+    /// a window that failed at layer 5 has already fed the combine whatever `out` held, so every layer after it
+    /// is built on a hole - and resuming into a plausible-looking token is the exact outcome this whole
+    /// mechanism exists to prevent.  `failed` is what the short-circuit reads.
     bool failed = false;
     const char* fail = nullptr;
     int64_t fail_layer = -1;

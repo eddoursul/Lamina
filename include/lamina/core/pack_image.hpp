@@ -9,8 +9,8 @@
 //
 // native_experts.txt is v3 without GGUF offsets (the engine finds each expert tensor by name, so a layer split across
 // shards needs no shard column); a float tensor stored in another form than the engine reads is converted, rounding
-// to nearest-even (an ordinary quant's Q8_0 projections have no other form the engine reads; GSQ-RCO files need
-// none), and an F32 PLE conv narrowed to F16 here (index kind 5: the values the loader's kind-3 narrowing would make).
+// to nearest-even (an F32 PLE conv to F16; an ordinary quant's Q8_0 projections have no other form the engine reads;
+// GSQ-RCO files need none).
 //
 // CPU only, and building reads the shards' headers only; the float tensors are read when `read` asks for them.
 #pragma once
