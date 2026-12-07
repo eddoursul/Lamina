@@ -654,14 +654,10 @@ std::string lora_file_problem(const GgufFile& f, const GgufModel* m) {
             why = "this path takes no pair for the router or the shared expert's gate";
         else why = "the model has no such tensor";
         if (!why.empty()) return name + ": " + why;
-        const int64_t rank = (int64_t) p.a->shape[1], padded = (rank + kLoraGroup - 1) / kLoraGroup * kLoraGroup;
-        if ((int64_t) p.a->shape[0] != n_in || (int64_t) p.b->shape[1] != n_out)
-            return name + " is " + std::to_string(n_in) + " x " + std::to_string(n_out) + " in the model, its pair " +
-                   std::to_string(p.a->shape[0]) + " x " + std::to_string(p.b->shape[1]) +
-                   " (an adapter of another model?)";
-        if (n_in % kLoraInputMultiple != 0 || padded > kLoraMaxRank)
-            return name + ": rank " + std::to_string(rank) + " over " + std::to_string(n_in) + " inputs (ranks up to " +
-                   std::to_string(kLoraMaxRank) + ", inputs a multiple of " + std::to_string(kLoraInputMultiple) + ")";
+        if (std::string e = lora_pair_problem(name, n_in, n_out, (int64_t) p.a->shape[0], (int64_t) p.b->shape[1],
+                                              (int64_t) p.a->shape[1]);
+            !e.empty())
+            return e;
     }
     return {};
 }

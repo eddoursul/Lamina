@@ -290,7 +290,7 @@ void lora_read(const lamina::GgufFile& f, LoraAdapter& ad, std::vector<LoraPair>
     for (auto& [name, p] : by) pairs.push_back(p);
 }
 
-int lora_rank_pad(int r) { return (r + q36lora::kGroup - 1) / q36lora::kGroup * q36lora::kGroup; }
+int lora_rank_pad(int r) { return (int) lamina::core::lora_padded_rank(r); }
 /// a pair kept in F32 (a part in F32 or BF16) or F16 (both in F16 or Q8_0)
 bool lora_f32(const LoraPair& p) {
     return p.a->type == GgmlType::F32 || p.a->type == GgmlType::BF16 || p.b->type == GgmlType::F32 ||
@@ -326,16 +326,12 @@ bool lora_scan(const std::vector<LoraSpec>& specs, int64_t n_layers, std::vector
 }
 
 /// The product a pair adds to, by its tensor's name: the Mat's pairs slot (or the F32 alpha / beta product's), its GPU
-/// and widths; false with the reason for a name this path has no product for (llama.cpp's "does not exist in base
-/// model") or does not take an adapter's pair at (the embedding, the router, the routed experts).
-bool lora_target(Model& m, const std::string& name, const LoraMat**& slot, int& dev, int& n_in, int& n_out,
-                 std::string& why) {
+/// and widths; false for a name this path has no product for or takes no pair at (lora_file_problem, which the load
+/// runs first, says which).
+bool lora_target(Model& m, const std::string& name, const LoraMat**& slot, int& dev, int& n_in, int& n_out) {
     const auto& g = m.g;
     auto take = [&](Mat& w, int d) {
-        if (w.d == nullptr) {
-            why = "the model has no such tensor";
-            return false;
-        }
+        if (w.d == nullptr) return false;
         slot = &w.lora;
         dev = d;
         n_in = w.n_in;
@@ -343,16 +339,9 @@ bool lora_target(Model& m, const std::string& name, const LoraMat**& slot, int& 
         return true;
     };
     if (name == "output.weight") return take(m.head, m.stage_dev.back());
-    if (name == "token_embd.weight") {
-        why = "this path takes no pair for the embedding";
-        return false;
-    }
     const int64_t l = lora_block(name);
     const size_t dot = name.find('.', 4);
-    if (l < 0 || l > g.n_layers || (l == g.n_layers && !m.has_mtp) || dot == std::string::npos) {
-        why = "the model has no such tensor";
-        return false;
-    }
+    if (l < 0 || l > g.n_layers || (l == g.n_layers && !m.has_mtp) || dot == std::string::npos) return false;
     Layer& L = l == g.n_layers ? m.mtp : m.layers[(size_t) l];
     const int d = m.dev_of(l);
     const std::string s = name.substr(dot + 1);
@@ -377,11 +366,7 @@ bool lora_target(Model& m, const std::string& name, const LoraMat**& slot, int& 
         n_out = (int) g.ssm_v_heads;
         return true;
     }
-    if (s.find("_exps.") != std::string::npos) why = "this path takes no pair for the routed experts";
-    else if (s.rfind("ffn_gate_inp", 0) == 0)
-        why = "this path takes no pair for the router or the shared expert's gate";
-    else why = "the model has no such tensor";
-    return false;
+    return false;   // the routed experts, the router, the shared expert's gate, a tensor the model lacks
 }
 
 /// floats to the current GPU: in F32, or rounded to F16
@@ -415,21 +400,16 @@ bool load_loras(Model& m, const std::vector<LoraSpec>& specs, std::string& err) 
             for (const LoraPair& p : pairs) {
                 const LoraMat** slot = nullptr;
                 int dev = 0, n_in = 0, n_out = 0;
-                std::string why;
-                if (!lora_target(m, p.name, slot, dev, n_in, n_out, why)) {
-                    err = ad.path + ": " + p.name + ": " + why;
+                if (!lora_target(m, p.name, slot, dev, n_in, n_out)) {
+                    err = ad.path + ": " + p.name + ": the model has no product that takes it";
                     return false;
                 }
                 const int rank = (int) p.a->shape[1], rp = lora_rank_pad(rank);
-                if ((int64_t) p.a->shape[0] != n_in || (int64_t) p.b->shape[1] != n_out) {
-                    err = ad.path + ": " + p.name + " is " + std::to_string(n_in) + " x " + std::to_string(n_out) +
-                          " in the model, its pair " + std::to_string(p.a->shape[0]) + " x " +
-                          std::to_string(p.b->shape[1]) + " (an adapter of another model?)";
-                    return false;
-                }
-                if (n_in % 8 != 0 || rp > q36lora::kMaxR) {
-                    err = ad.path + ": " + p.name + ": rank " + std::to_string(rank) + " over " + std::to_string(n_in) +
-                          " inputs (ranks up to " + std::to_string(q36lora::kMaxR) + ", inputs a multiple of 8)";
+                // (lora_file_problem held the file to it before the load; held again over what is read now)
+                if (std::string e = lamina::core::lora_pair_problem(p.name, n_in, n_out, (int64_t) p.a->shape[0],
+                                                                    (int64_t) p.b->shape[1], rank);
+                    !e.empty()) {
+                    err = ad.path + ": " + e;
                     return false;
                 }
                 if (!tensor_floats(*p.a, f.tensor_data(*p.a), fa) || !tensor_floats(*p.b, f.tensor_data(*p.b), fb)) {
