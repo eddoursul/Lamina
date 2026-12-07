@@ -629,7 +629,7 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
     m.mtp = mtp;
     m.main = main_device;
     m.max_chunk = max_chunk;
-    m.shapes = core::qsa_shapes(g);
+    m.shapes = lamina::kernels::qsa_shapes(g);
     const int64_t D = g.hc * g.n_embd;
     for (size_t i = 0; i < stages.size(); ++i) {
         m.st.push_back(std::make_unique<Impl::St>());

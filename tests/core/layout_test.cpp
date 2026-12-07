@@ -1,9 +1,9 @@
 // tests/core/layout_test.cpp - layout.hpp: a layer's tensors found by their blk.<layer>. names (a missing one null);
 // a Flash-Next layer's bound by name (a GDN layer's and a QSA layer's, each member its own tensor, the first missing
-// one named, a member's name for messages, the control vector optional); and the QSA kernels' shapes from a model's
-// geometry, core's and the kernels' alike for every compiled shape (each takes some fields from the geometry and the
-// rest from the real artifact's; they agree while the compiled shapes pin those).  CPU only, a few milliseconds.
+// one named, a member's name for messages, the control vector optional); and the QSA kernels' shapes (qsa.hpp's
+// qsa_shapes) every field from each compiled shape's geometry.  CPU only, a few milliseconds.
 #include "lamina/core/layout.hpp"
+#include "lamina/kernels/qsa.hpp"
 
 #include <cstdio>
 #include <set>
@@ -16,12 +16,6 @@ int g_fail = 0;
 void check(bool ok, const std::string& what) {
     std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
     if (!ok) ++g_fail;
-}
-
-bool same(const lamina::kernels::QsaShapes& a, const lamina::kernels::QsaShapes& b) {
-    return a.n_head == b.n_head && a.n_head_kv == b.n_head_kv && a.head_dim == b.head_dim && a.n_rot == b.n_rot &&
-           a.idx_n_head == b.idx_n_head && a.idx_dim == b.idx_dim && a.idx_block == b.idx_block &&
-           a.idx_top_k == b.idx_top_k && a.page_size == b.page_size;
 }
 
 }   // namespace
@@ -90,12 +84,11 @@ int main() {
 
     for (int s = 0; s < kShapeCount; ++s) {
         const ModelGeometry& g = kCompiledShapes[s];
-        const lamina::kernels::QsaShapes core = qsa_shapes(g), kern = lamina::kernels::qsa_shapes(g);
-        check(same(core, kern), std::string(kShapeTitles[s]) + ": core's and the kernels' QSA shapes agree");
-        check(core.n_head == g.n_head && core.n_head_kv == g.n_head_kv && core.head_dim == g.head_dim &&
-                  core.n_rot == g.n_rot && core.idx_n_head == g.idx_q_heads && core.idx_dim == g.idx_key_dim &&
-                  core.idx_block == g.idx_block && core.idx_top_k == g.idx_top_k,
-              std::string(kShapeTitles[s]) + ": every field from its geometry");
+        const lamina::kernels::QsaShapes q = lamina::kernels::qsa_shapes(g);
+        check(q.n_head == g.n_head && q.n_head_kv == g.n_head_kv && q.head_dim == g.head_dim && q.n_rot == g.n_rot &&
+                  q.idx_n_head == g.idx_q_heads && q.idx_dim == g.idx_key_dim && q.idx_block == g.idx_block &&
+                  q.idx_top_k == g.idx_top_k && q.page_size == lamina::kernels::qsa_real_shapes().page_size,
+              std::string(kShapeTitles[s]) + ": the QSA shapes every field from its geometry, the page the kernels'");
     }
     std::printf(g_fail == 0 ? "all passed\n" : "%d FAILED\n", g_fail);
     return g_fail == 0 ? 0 : 1;

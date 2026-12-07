@@ -1,30 +1,13 @@
-// include/lamina/core/layout.hpp - the pack's tensors resolved by name per layer (a Flash-Next layer's bound once), and
-// the QSA kernels' shapes from the model's geometry.
+// include/lamina/core/layout.hpp - the pack's tensors resolved by name per layer, a Flash-Next layer's bound once.
 #pragma once
 
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/weights.hpp"
-#include "lamina/kernels/qsa.hpp"
 
 #include <cstdint>
 #include <string>
 
 namespace lamina::core {
-
-/// The shapes the QSA kernels want, every one from the model's geometry; only the KV page size is the
-/// kernels' own choice (`qsa_real_shapes`).
-inline lamina::kernels::QsaShapes qsa_shapes(const ModelGeometry& g) {
-    lamina::kernels::QsaShapes s = lamina::kernels::qsa_real_shapes();
-    s.n_head = g.n_head;
-    s.n_head_kv = g.n_head_kv;
-    s.head_dim = g.head_dim;
-    s.n_rot = g.n_rot;
-    s.idx_n_head = g.idx_q_heads;
-    s.idx_dim = g.idx_key_dim;
-    s.idx_block = g.idx_block;
-    s.idx_top_k = g.idx_top_k;
-    return s;
-}
 
 /// One layer's tensors, resolved by NAME.  `get("attn_qkv.weight")` looks up `blk.<layer>.attn_qkv.weight`
 /// and returns null if the pack does not have it - a null is information, because a GDN layer has no

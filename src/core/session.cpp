@@ -124,8 +124,7 @@ namespace {
 /// them on the host.
 std::vector<CkptPart> ckpt_parts(const SessionState& s, const ModelGeometry& g, int64_t pos, int64_t first = 0,
                                  int64_t lo = 0, int64_t hi = INT64_MAX, int what = kCkptAll) {
-    lamina::kernels::QsaShapes sh = lamina::kernels::qsa_real_shapes();
-    sh.idx_dim = g.idx_key_dim;
+    const lamina::kernels::QsaShapes sh = lamina::kernels::qsa_shapes(g);
     const uint64_t row = (uint64_t) sh.idx_dim * sizeof(float);
     const uint64_t gdn = (uint64_t) gdn_state_floats(g) * sizeof(float);
     const bool state = (what & kCkptState) != 0, ple = (what & kCkptPle) != 0;
@@ -165,7 +164,7 @@ constexpr uint64_t kCkptHostInts = 3;   // ple_prev[0], ple_prev[1], ple_token
 /// Where the token window starts in the host buffer.
 uint64_t ckpt_ints_at(const ModelGeometry& g) {
     const uint64_t row = (uint64_t) g.idx_key_dim * sizeof(float);
-    const lamina::kernels::QsaShapes sh = lamina::kernels::qsa_real_shapes();
+    const lamina::kernels::QsaShapes sh = lamina::kernels::qsa_shapes(g);
     return (uint64_t) g.n_gdn_layers() * gdn_state_floats(g) * sizeof(float) + ple_hist_bytes(g) +
            (uint64_t) g.n_qsa_layers() * ((uint64_t) (sh.idx_block + 1) * row + sizeof(int32_t));
 }
@@ -201,7 +200,7 @@ uint64_t up256(uint64_t n) { return (n + 255) & ~255ull; }
 
 uint64_t session_ckpt_layer_bytes(const ModelGeometry& g) {
     const uint64_t row = (uint64_t) g.idx_key_dim * sizeof(float);
-    const uint64_t idx_block = (uint64_t) lamina::kernels::qsa_real_shapes().idx_block;
+    const uint64_t idx_block = (uint64_t) lamina::kernels::qsa_shapes(g).idx_block;
     return up256((uint64_t) gdn_state_floats(g) * sizeof(float)) + up256(ple_hist_bytes(g)) +
            up256((idx_block - 1) * row) + 2 * up256(row) + up256(sizeof(int32_t));
 }

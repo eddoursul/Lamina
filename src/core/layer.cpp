@@ -38,6 +38,7 @@ KvFormat qsa_kv_format() { return g_kv_format; }
 KvFormat qsa_draft_kv_format() { return g_kv_format == KvFormat::F16 ? KvFormat::F16 : KvFormat::Int8; }
 // ================================ the QSA layers' state ================================
 namespace {
+using lamina::kernels::qsa_shapes;
 using lamina::kernels::QsaIndexerBuffers;
 using lamina::kernels::QsaShapes;
 uint64_t align_up16(uint64_t n) { return (n + 15) & ~15ull; }

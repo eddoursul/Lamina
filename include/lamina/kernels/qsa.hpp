@@ -75,14 +75,18 @@ inline QsaShapes qsa_real_shapes() {
     return s;
 }
 
-/// A model's QSA geometry: the real artifact's, with the file's heads and widths.
+/// A model's QSA geometry, every field from its geometry; only the KV page size is the kernels' own choice
+/// (qsa_real_shapes').
 inline QsaShapes qsa_shapes(const core::ModelGeometry& g) {
     QsaShapes s = qsa_real_shapes();
     s.n_head = g.n_head;
     s.n_head_kv = g.n_head_kv;
     s.head_dim = g.head_dim;
+    s.n_rot = g.n_rot;
     s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
+    s.idx_block = g.idx_block;
+    s.idx_top_k = g.idx_top_k;
     return s;
 }
 

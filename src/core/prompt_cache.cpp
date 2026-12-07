@@ -429,7 +429,7 @@ void PromptCache::kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t h
 }
 
 int64_t PromptCache::kv_unit() const {
-    const lamina::kernels::QsaShapes sh = lamina::kernels::qsa_real_shapes();   // a page, an indexer block
+    const lamina::kernels::QsaShapes sh = lamina::kernels::qsa_shapes(g_);   // a page, an indexer block
     return std::lcm(sh.page_size, sh.idx_block);
 }
 
@@ -545,7 +545,7 @@ void SequenceCache::drop_prepared() {
 std::vector<PromptCache::Part> PromptCache::kv_parts(int64_t lo, int64_t hi) const {
     // [page][kv_head][page_size][head_dim] with an identity page table: a run of pages is one range of each pool.
     // The indexer's pooled rows are one per idx_block cells, and two more past a range's last (as for its end).
-    const lamina::kernels::QsaShapes sh = lamina::kernels::qsa_real_shapes();
+    const lamina::kernels::QsaShapes sh = lamina::kernels::qsa_shapes(g_);
     const uint64_t row = (uint64_t) g_.idx_key_dim * sizeof(float);
     const uint64_t page = (uint64_t) g_.n_head_kv * (uint64_t) sh.page_size;   // rows a page
     std::vector<Part> parts;
