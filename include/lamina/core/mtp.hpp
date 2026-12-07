@@ -159,8 +159,13 @@ private:
     };
     /// The dense tensors into one VRAM buffer, in their order, each at a 256-byte offset (zeros between)
     bool put_dense(const std::vector<DenseIn>& in, uint64_t& dense_bytes, std::string& err);
-    /// The routed experts into one VRAM buffer, blob_ bytes each: `fill(e, blob)` writes expert e's
-    bool put_experts(uint64_t n_expert, const std::function<void(uint64_t, uint8_t*)>& fill, std::string& err);
+    /// The routed experts' layout for gate/up of ggml type `gu` and down of `dn`: two Q2_0 the blob layout of
+    /// cpu/expert.hpp (Flash-Next's widths alone), another pair the GPU kernels' native one; false where neither takes
+    /// them.  Sets blob_ and nat_.
+    bool set_experts(int gu, int dn, const ModelGeometry& g, std::string& err);
+    /// The routed experts into one VRAM buffer, blob_ bytes each: `fill(e, blob)` writes expert e's, false where it
+    /// cannot (its reason in `err`)
+    bool put_experts(uint64_t n_expert, const std::function<bool(uint64_t, uint8_t*)>& fill, std::string& err);
     /// bind_head's work: the draft vocabulary's rows of the head, and their 2-bit copy where the head takes one;
     /// `drop_draft_head` frees whatever of them is there
     bool make_draft_head(const NativeHead* head, std::string& err);

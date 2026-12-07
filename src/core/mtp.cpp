@@ -376,24 +376,7 @@ bool MtpDrafter::load_file(const std::string& path, const ModelGeometry& g, uint
             return false;
         }
         const bool q2 = gu->type == GgmlType::Q2_0 && dn->type == GgmlType::Q2_0;
-        if (q2 && (N != (uint64_t) lamina::kernels::cpu::H || F != (uint64_t) lamina::kernels::cpu::FF)) {
-            err = "mtp: Q2_0 experts in the blob layout are Flash-Next's widths' alone";
-            return false;
-        }
-        if (q2) {
-            blob_ = lamina::kernels::cpu::BLOB;
-        } else {
-            if (!lamina::kernels::native_expert_supported((int) gu->type, (int) dn->type, g.n_embd, g.n_ff)) {
-                err = std::string("mtp: the experts' formats, ") + gu->type_name() + " / " + dn->type_name() +
-                      ", have no GPU expert kernels";
-                return false;
-            }
-            // the fast kernels under either --expert-math: drafts are verified, and both runs of a comparison
-            // compute them here
-            nat_ = lamina::kernels::native_expert_layout((int) gu->type, (int) dn->type, g.n_embd, g.n_ff);
-            nat_.shape_rows = true;   // the kernels of every compiled shape's widths (Flash-Next's are the same)
-            blob_ = nat_.bytes;
-        }
+        if (!set_experts((int) gu->type, (int) dn->type, g, err)) return false;
         const uint64_t gu_e = bytes_of(*gu) / E, dn_e = bytes_of(*dn) / E;   // an expert's bytes of each
         if (blob_ != gu_e + dn_e) {
             err = "mtp: the experts' blocks do not make the expert layout's blobs";
@@ -411,6 +394,7 @@ bool MtpDrafter::load_file(const std::string& path, const ModelGeometry& g, uint
                     std::memcpy(blob, ge, gu_e);
                     std::memcpy(blob + gu_e, de, dn_e);
                 }
+                return true;
             },
             err);
         if (!ok) return false;
@@ -445,7 +429,29 @@ bool MtpDrafter::put_dense(const std::vector<DenseIn>& in, uint64_t& dense_bytes
     return true;
 }
 
-bool MtpDrafter::put_experts(uint64_t n_expert, const std::function<void(uint64_t, uint8_t*)>& fill, std::string& err) {
+bool MtpDrafter::set_experts(int gu, int dn, const ModelGeometry& g, std::string& err) {
+    if (gu == GgmlType::Q2_0 && dn == GgmlType::Q2_0) {
+        if (g.n_embd != lamina::kernels::cpu::H || g.n_ff != lamina::kernels::cpu::FF) {
+            err = "mtp: Q2_0 experts in the blob layout are Flash-Next's widths' alone";
+            return false;
+        }
+        nat_ = lamina::kernels::NativeExpertLayout{};
+        blob_ = lamina::kernels::cpu::BLOB;
+        return true;
+    }
+    if (!lamina::kernels::native_expert_supported(gu, dn, g.n_embd, g.n_ff)) {
+        err = std::string("mtp: the experts' formats, ") + lamina::ggml_type_name((uint32_t) gu) + " / " +
+              lamina::ggml_type_name((uint32_t) dn) + ", have no GPU expert kernels";
+        return false;
+    }
+    // the fast kernels under either --expert-math: drafts are verified, and both runs of a comparison compute them here
+    nat_ = lamina::kernels::native_expert_layout(gu, dn, g.n_embd, g.n_ff);
+    nat_.shape_rows = true;   // the kernels of every compiled shape's widths (Flash-Next's are the same)
+    blob_ = nat_.bytes;
+    return true;
+}
+
+bool MtpDrafter::put_experts(uint64_t n_expert, const std::function<bool(uint64_t, uint8_t*)>& fill, std::string& err) {
     const uint64_t bytes = n_expert * blob_;
     if (!experts_.alloc(bytes)) {
         err = "mtp: the " + std::to_string(n_expert) + " experts do not fit in VRAM";
@@ -455,8 +461,13 @@ bool MtpDrafter::put_experts(uint64_t n_expert, const std::function<void(uint64_
     std::vector<uint8_t> chunk((size_t) (kPer * blob_));
     for (uint64_t e0 = 0; e0 < n_expert; e0 += kPer) {
         const uint64_t n = std::min(kPer, n_expert - e0);
-        for (uint64_t e = 0; e < n; ++e) fill(e0 + e, chunk.data() + e * blob_);
-        cudaMemcpy(experts_.as<uint8_t>() + e0 * blob_, chunk.data(), n * blob_, cudaMemcpyHostToDevice);
+        for (uint64_t e = 0; e < n; ++e)
+            if (!fill(e0 + e, chunk.data() + e * blob_)) return false;
+        if (cudaMemcpy(experts_.as<uint8_t>() + e0 * blob_, chunk.data(), n * blob_, cudaMemcpyHostToDevice) !=
+            cudaSuccess) {
+            err = std::string("mtp: the experts' upload: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
     }
     vram_ += bytes;
     return true;
@@ -599,9 +610,7 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
         q8_experts = !lamina::kernels::native_expert_supported((int) tg->type, (int) td->type, g.n_embd, g.n_ff);
         const int gt = q8_experts ? (int) GgmlType::Q8_0 : (int) tg->type,
                   dt = q8_experts ? (int) GgmlType::Q8_0 : (int) td->type;
-        nat_ = lamina::kernels::native_expert_layout(gt, dt, g.n_embd, g.n_ff);
-        nat_.shape_rows = true;
-        blob_ = nat_.bytes;
+        if (!set_experts(gt, dt, g, err)) return false;
         const uint64_t g_e = tensor_payload_bytes(*tg) / E, d_e = tensor_payload_bytes(*td) / E;   // the file's
         const uint64_t g_b = q8_experts ? F * (N / 32) * kQ8_0Bytes : g_e,
                        d_b = q8_experts ? N * (F / 32) * kQ8_0Bytes : d_e;   // the blob's
@@ -630,6 +639,7 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
                     std::memcpy(blob + g_e, us + e * g_e, g_e);
                     std::memcpy(blob + 2 * g_e, ds + e * d_e, d_e);
                 }
+                return true;
             },
             err);
         if (!ok) return false;
@@ -691,18 +701,9 @@ bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uin
     // ---- the 512 routed experts, one blob each: raw GGUF blocks [gate | up | down] in the formats experts.txt names
     //      (the ggml type ids of gate/up and down), or without it the Q2_0 blob layout of cpu/expert.hpp
     {
-        blob_ = lamina::kernels::cpu::BLOB;
-        if (std::ifstream fmt(dir + "/experts.txt"); fmt) {
-            int gu = -1, dn = -1;
-            fmt >> gu >> dn;
-            if (!lamina::kernels::native_expert_supported(gu, dn, g.n_embd, g.n_ff)) {
-                err = "mtp: experts.txt names formats the GPU expert kernels lack";
-                return false;
-            }
-            nat_ = lamina::kernels::native_expert_layout(gu, dn, g.n_embd, g.n_ff);
-            nat_.shape_rows = true;
-            blob_ = nat_.bytes;
-        }
+        int gu = GgmlType::Q2_0, dn = GgmlType::Q2_0;
+        if (std::ifstream fmt(dir + "/experts.txt"); fmt) fmt >> gu >> dn;
+        if (!set_experts(gu, dn, g, err)) return false;
         const uint64_t bytes = (uint64_t) g.n_expert * blob_;
         std::ifstream f(dir + "/experts.bin", std::ios::binary | std::ios::ate);
         if (!f) {
@@ -714,21 +715,14 @@ bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uin
             return false;
         }
         f.seekg(0);
-        if (!experts_.alloc(bytes)) {
-            err = "mtp: the experts do not fit in VRAM";
-            return false;
-        }
-        std::vector<uint8_t> chunk(64u << 20);
-        for (uint64_t off = 0; off < bytes;) {
-            const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
-            if (!f.read((char*) chunk.data(), (std::streamsize) n)) {
-                err = "mtp: experts.bin is truncated";
-                return false;
-            }
-            cudaMemcpy(experts_.as<uint8_t>() + off, chunk.data(), n, cudaMemcpyHostToDevice);
-            off += n;
-        }
-        vram_ += bytes;
+        const bool read = put_experts((uint64_t) g.n_expert,
+                                      [&](uint64_t, uint8_t* blob) {   // the next expert's blob
+                                          if (f.read((char*) blob, (std::streamsize) blob_)) return true;
+                                          err = "mtp: experts.bin could not be read";
+                                          return false;
+                                      },
+                                      err);
+        if (!read) return false;
     }
     // ---- the draft head's token ids, when tools/draft_vocab.py wrote them (none: the whole head)
     std::vector<uint8_t> raw;
