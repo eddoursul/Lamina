@@ -30,7 +30,6 @@
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
-#include "lamina/core/prompt_cache.hpp"
 #include "lamina/core/prompt_marks.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/safetensors.hpp"

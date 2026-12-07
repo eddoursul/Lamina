@@ -3,9 +3,9 @@
 #pragma once
 
 #include "lamina/artifact/chat_tokens.hpp"
+#include "lamina/core/cache_options.hpp"
 #include "lamina/core/control_vector.hpp"
 #include "lamina/core/expert_source.hpp"
-#include "lamina/core/prompt_cache.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/prefill/transfer_policy.hpp"
 #include "lamina/program/gpu_cards.hpp"

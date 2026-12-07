@@ -3,6 +3,7 @@
 // lamina::qwen35::run and check_args (lamina/qwen35/engine.hpp).
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/peer_link.hpp"
+#include "lamina/core/prompt_cache.hpp"
 #include "q36_engine.hpp"
 
 using lamina::program::serve_print;   // the --serve protocol's replies (serve_io.hpp)

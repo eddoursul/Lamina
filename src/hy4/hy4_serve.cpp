@@ -4,6 +4,7 @@
 #include "hy4_engine.hpp"
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/peer_link.hpp"
+#include "lamina/core/prompt_cache.hpp"
 
 using lamina::program::serve_print;
 
