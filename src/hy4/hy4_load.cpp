@@ -12,6 +12,7 @@
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/safetensors.hpp"
+#include "lamina/hy4/kernel_limits.hpp"
 #include "lamina/kernels/cpu/q8_0_rows.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/slice_read.hpp"
@@ -107,11 +108,8 @@ struct Loader : lamina::core::GgufLoader {   // (the shared loader; this path's 
             m.d = device_bytes(name);
             return m;
         }
-        if ((t->type != GgmlType::BF16 && t->type != GgmlType::F32) || m.n_in % 32 != 0) {
-            std::fprintf(stderr,
-                         "lamina: %s is %s; this path reads its dense matrices as Q8_0 (or BF16 / F32 made "
-                         "Q8_0)\n",
-                         name.c_str(), t->type_name());
+        if (const std::string e = lamina::hy4::dense_matrix_problem(name, *t); !e.empty()) {
+            std::fprintf(stderr, "lamina: %s\n", e.c_str());
             throw Fatal{1};
         }
         const size_t n = (size_t) rows * (size_t) m.n_in;
@@ -315,9 +313,10 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
         s.go = file_at(p + "ffn_gate_exps.weight", s.gp);
         s.uo = file_at(p + "ffn_up_exps.weight", s.up);
         s.dof = file_at(p + "ffn_down_exps.weight", s.dp);
-        s.bf16 = tg->type == GgmlType::BF16 && td->type == GgmlType::BF16;   // quantized here, to Q8_0 (gate and up of
-                                                                             // one type: hy4_file_problem)
-        const int gt = s.bf16 ? 8 : (int) tg->type, dt = s.bf16 ? 8 : (int) td->type;
+        // the experts' formats: a BF16 file's quantized here, to Q8_0 (gate and up of one type: hy4_file_problem)
+        const lamina::hy4::ExpertTypes et = lamina::hy4::expert_types(tg->type, td->type);
+        s.bf16 = et.bf16;
+        const int gt = et.gate_up, dt = et.down;
         if (!C::native_fmt(gt, dt, g.n_latent, g.n_ff_exp, y.fmt, err)) {
             err = p + "routed experts: " + err;
             return false;

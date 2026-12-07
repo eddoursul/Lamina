@@ -506,12 +506,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
         Mat w;
         w.type = (int) t->type;
         w.n_in = (int) t->shape[0];
-        w.n_out = (int) t->shape[1];
-        if (!K::native_mmvq_supported(w.type)) {
-            std::fprintf(stderr, "lamina: %s is %s, which the native MMVQ does not take\n", name.c_str(),
-                         t->type_name());
-            throw Fatal{1};
-        }
+        w.n_out = (int) t->shape[1];   // (a type the native MMVQ takes: qwen35_file_problem, which load() runs first)
         int dev = 0;
         CK(cudaGetDevice(&dev));
         w.d = GL.device_room(name, uploads[dev]);   // (with the zeroed tail: the prompt chunks run MMQ over them)
@@ -596,12 +591,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
         size_t s = 0;
         const lamina::TensorInfo* t = find("token_embd.weight", s);
         m.embd_type = (int) t->type;
-        m.embd_rows = (int64_t) t->shape[1];
-        if (!K::iq_supported(m.embd_type) || t->shape[0] % 256 != 0) {   // iq_embed_rows' types (it ends the process)
-            std::fprintf(stderr, "lamina: token_embd.weight is %s, which the GPU embedding does not take\n",
-                         t->type_name());
-            throw Fatal{1};
-        }
+        m.embd_rows = (int64_t) t->shape[1];   // (rows iq_embed_rows reads: qwen35_file_problem)
         m.embd_row = row_bytes(m.embd_type, (int64_t) t->shape[0]);
         const uint64_t nb = lamina::tensor_payload_bytes(*t);
         uint8_t* d = nullptr;

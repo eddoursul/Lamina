@@ -377,11 +377,7 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
             bad = name + " is " + t->type_name() + ", expected F32, BF16, F16 or Q8_0";
     };
     auto mat = [&](const std::string& name) {
-        if (const TensorInfo* t = find(name);
-            t && t->type != GgmlType::Q8_0 &&
-            ((t->type != GgmlType::BF16 && t->type != GgmlType::F32) || t->shape[0] % 32 != 0))
-            bad = name + " is " + t->type_name() +
-                  "; this path reads its dense matrices as Q8_0 (or BF16 / F32 made Q8_0)";
+        if (const TensorInfo* t = find(name)) bad = hy4::dense_matrix_problem(name, *t);
     };
     if (const TensorInfo* t = find("per_layer_token_embd.weight"); t && t->type != GgmlType::F8_E4M3)
         return "per_layer_token_embd.weight is " + std::string(t->type_name()) + ", expected F8_E4M3";
@@ -445,14 +441,13 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
                          *td = find(p + "ffn_down_exps.weight");
         if (!bad.empty()) break;
         if (tg->type != tu->type) return p + "ffn_gate_exps and ffn_up_exps differ in type";
-        const bool bf16 = tg->type == GgmlType::BF16 && td->type == GgmlType::BF16;   // made Q8_0 as they are read
-        const int gt = bf16 ? 8 : (int) tg->type, dt = bf16 ? 8 : (int) td->type;
+        const hy4::ExpertTypes et = hy4::expert_types(tg->type, td->type);
         C::NativeFmt fmt;
         std::string err;
-        if (!C::native_fmt(gt, dt, g.n_latent, g.n_ff_exp, fmt, err)) return p + "routed experts: " + err;
+        if (!C::native_fmt(et.gate_up, et.down, g.n_latent, g.n_ff_exp, fmt, err)) return p + "routed experts: " + err;
         const size_t gsz = (size_t) (tensor_payload_bytes(*tg) / (uint64_t) g.n_expert);
         const size_t dsz = (size_t) (tensor_payload_bytes(*td) / (uint64_t) g.n_expert);
-        if (!bf16 && (gsz != fmt.up_off || 2 * gsz + dsz != fmt.bytes))
+        if (!et.bf16 && (gsz != fmt.up_off || 2 * gsz + dsz != fmt.bytes))
             return p + "routed experts: unexpected blob layout";
     }
     if (!bad.empty()) return bad;
