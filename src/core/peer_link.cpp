@@ -47,9 +47,13 @@ using Clock = std::chrono::steady_clock;
 constexpr PeerAccess kSettings[4] = {PeerAccess::none, PeerAccess::first, PeerAccess::second, PeerAccess::both};
 // the check's process: a context on each of its cards and their copies (~1-2 s), with room for a slow start
 constexpr double kProbeSeconds = 60.0;
-// its line of a pair it could not check: the failure kept for the boot, or one the next start checks again
+// the check process's lines: a setting's ("peer I J ...": check_line's), a pair it could not check (the failure kept
+// for the boot, or one the next start checks again: "fail I J WHY", "retry I J WHY"), its end; the cache keeps a
+// pair's failure as "fail WHY"
+constexpr const char* kPeerLine = "peer ";
 constexpr const char* kFailLine = "fail";
 constexpr const char* kRetryLine = "retry";
+constexpr const char* kDoneLine = "done";
 
 std::atomic<bool> g_answered{false};
 
@@ -306,9 +310,9 @@ std::map<BusPair, PeerCheck> read_cache(const std::string& key) {
         std::getline(in, rest);
         rest = std::string(trim(rest));
         PeerCheck& c = out[{a, b}];
-        if (rest.rfind("fail", 0) == 0) {
+        if (rest.rfind(kFailLine, 0) == 0) {
             c.done = false;
-            c.why = trim(rest.substr(4));
+            c.why = trim(rest.substr(std::strlen(kFailLine)));
             continue;
         }
         int i = 0, j = 0;
@@ -345,7 +349,7 @@ void write_cache(const std::string& key, const std::map<BusPair, PeerCheck>& che
         for (const auto& [pair, c] : checks) {
             if (c.retry) continue;
             if (!c.done) {
-                f << key << " " << pair.first << " " << pair.second << " fail " << c.why << "\n";
+                f << key << " " << pair.first << " " << pair.second << " " << kFailLine << " " << c.why << "\n";
                 continue;
             }
             for (int s = 0; s < 4; ++s)
@@ -390,14 +394,15 @@ std::map<BusPair, PeerCheck> run_checks(const std::vector<std::string>& buses) {
     std::map<BusPair, PeerCheck> got;
     while (std::getline(in, line)) {
         line = std::string(trim(line));
-        if (line == "done") done = true;
-        if (line.rfind("peer ", 0) == 0) {
+        if (line == kDoneLine) done = true;
+        if (line.rfind(kPeerLine, 0) == 0) {
+            const std::string check = line.substr(std::strlen(kPeerLine));
             int i = -1, j = -1;
-            std::istringstream f(line.substr(5));
+            std::istringstream f(check);
             if (!(f >> i >> j) || i < 0 || j < 0 || (size_t) i >= n || (size_t) j >= n) continue;
             PeerCheck& to = got[{buses[(size_t) i], buses[(size_t) j]}];
-            (void) parse_check_line(line.substr(5), i, j, to);   // the line's setting into the pair's check
-        } else {   // a pair it could not check: "fail I J WHY", "retry I J WHY"
+            (void) parse_check_line(check, i, j, to);   // the line's setting into the pair's check
+        } else {                                        // a pair it could not check: "fail I J WHY", "retry I J WHY"
             std::istringstream f(line);
             std::string word, rest;
             int i = -1, j = -1;
@@ -495,24 +500,25 @@ bool PeerLinks::configure(const std::string& text, std::string& err) {
 
 namespace {
 
-// the mode of the first rule that names the pair (a, b), "auto" where none does; a rule whose card names no GPU, or
-// whose mode is a card outside the pair, is said and passed over
-std::string mode_of(const std::vector<PeerRule>& rules, int a, int b, const std::vector<GpuInfo>& gpus, int& maker) {
-    maker = -1;
+// A pair's rule: its mode, and in a card's mode the GPU that makes the copies
+struct PairRule {
+    PeerMode mode = PeerMode::automatic;
+    int maker = -1;
+};
+
+// the rule of the first that names the pair (a, b), auto where none does; a rule whose card names no GPU, or whose
+// mode is a card outside the pair, is said and passed over
+PairRule rule_for(const std::vector<PeerRule>& rules, int a, int b, const std::vector<GpuInfo>& gpus) {
     for (const PeerRule& r : rules) {
         const int x = rule_card(r.a, gpus), y = rule_card(r.b, gpus);
         auto is = [](int card, int d) { return card == -2 || card == d; };
         if (!((is(x, a) && is(y, b)) || (is(x, b) && is(y, a)))) continue;
-        if (r.mode == "auto" || r.mode == "off" || r.mode == "both") return r.mode;
-        const int m = rule_card(r.mode, gpus);
-        if (m == a || m == b) {
-            maker = m;
-            return "one";
-        }
+        if (r.mode != PeerMode::card) return {r.mode, -1};
+        if (const int m = rule_card(r.card, gpus); m == a || m == b) return {PeerMode::card, m};
         std::fprintf(stderr, "lamina: --p2p %s+%s=%s: %s is not one of the pair (GPU %d, GPU %d): left out\n",
-                     r.a.c_str(), r.b.c_str(), r.mode.c_str(), r.mode.c_str(), a, b);
+                     r.a.c_str(), r.b.c_str(), r.card.c_str(), r.card.c_str(), a, b);
     }
-    return "auto";
+    return {};
 }
 
 }   // namespace
@@ -527,8 +533,7 @@ void PeerLinks::check(const std::vector<int>& devices, bool again) {
         for (size_t j = i + 1; j < devices.size(); ++j) {
             const int a = devices[i], b = devices[j];
             if (a == b || a < 0 || b < 0) continue;
-            int maker = -1;
-            if (mode_of(s.rules, a, b, gpus, maker) == "off") continue;
+            if (rule_for(s.rules, a, b, gpus).mode == PeerMode::off) continue;
             int ab = 0, ba = 0;
             if (cudaDeviceCanAccessPeer(&ab, a, b) != cudaSuccess) ab = 0;
             if (cudaDeviceCanAccessPeer(&ba, b, a) != cudaSuccess) ba = 0;
@@ -587,11 +592,10 @@ void PeerLinks::setup(const std::vector<std::pair<int, int>>& crossings, const s
         State::Pair p = w.first;
         const bool made[2] = {w.second[0], w.second[1]};
         const std::string nf = gpu_name(p.first), ns = gpu_name(p.second);
-        int maker = -1;
-        const std::string mode = mode_of(s.rules, p.first, p.second, gpus, maker);
+        const PairRule rule = rule_for(s.rules, p.first, p.second, gpus);
         std::string line;
         int pick = 0;
-        if (mode == "off") {
+        if (rule.mode == PeerMode::off) {
             line = "through host memory (--p2p off)";
         } else {
             int ab = 0, ba = 0;
@@ -619,7 +623,7 @@ void PeerLinks::setup(const std::vector<std::pair<int, int>>& crossings, const s
                     usable[k] = c.offered[k] && c.right[k];
                     wrong = wrong || (k > 0 && c.offered[k] && !c.right[k]);
                 }
-                if (mode == "auto") {
+                if (rule.mode == PeerMode::automatic) {
                     int tried = 0;
                     pick = peer_pick(c.t, usable, made, &tried);
                     const int shown = pick != 0 ? pick : tried;
@@ -628,7 +632,7 @@ void PeerLinks::setup(const std::vector<std::pair<int, int>>& crossings, const s
                             : shown != 0 ? "peer copies no faster (" + times_text(c, shown, made, nf, ns) + ")"
                                          : std::string("no setting of peer access came back right"));
                 } else {
-                    pick = mode == "both" ? 3 : maker == p.first ? 1 : 2;
+                    pick = rule.mode == PeerMode::both ? 3 : rule.maker == p.first ? 1 : 2;
                     if (!usable[pick]) {
                         line = "through host memory (--p2p asks for " + setting_text(pick, nf, ns) + ": " +
                                (!c.offered[pick] ? "the cards do not offer it" : "its copies came back wrong") + ")";
@@ -751,9 +755,9 @@ int peer_probe_main(int argc, char** argv) {
                 std::printf("%s %zu %zu %s\n", c.retry ? kRetryLine : kFailLine, i, j, c.why.c_str());
                 continue;
             }
-            for (int s = 0; s < 4; ++s) std::printf("peer %s\n", check_line((int) i, (int) j, c, s).c_str());
+            for (int s = 0; s < 4; ++s) std::printf("%s%s\n", kPeerLine, check_line((int) i, (int) j, c, s).c_str());
         }
-    std::printf("done\n");
+    std::printf("%s\n", kDoneLine);
     std::fflush(stdout);
     return 0;
 }

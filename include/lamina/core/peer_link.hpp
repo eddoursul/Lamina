@@ -17,10 +17,16 @@ namespace lamina::core {
 /// 3090 on a chipset's lanes beside an RTX 3090 and an RTX 5070 Ti on the CPU's).
 enum class PeerAccess { none, first, second, both };
 
-/// One of --p2p's rules: the cards `a` and `b` (as find_gpu reads a card, or "*": any) and the mode - "auto", "off",
-/// "both", or a card of the pair: its context alone is given the other's memory, so it makes every copy between them.
+/// A --p2p rule's mode: auto (the check of the pair's copies decides), off, both cards' contexts given the other's
+/// memory, or a card of the pair alone (`PeerRule::card`), which then makes every copy between them.
+enum class PeerMode { automatic, off, both, card };
+
+/// One of --p2p's rules: the cards `a` and `b` (as find_gpu reads a card, or "*": any) and the mode, a card's as
+/// written.
 struct PeerRule {
-    std::string a, b, mode;
+    std::string a, b;
+    PeerMode mode = PeerMode::automatic;
+    std::string card;
 };
 
 /// --p2p's text: "auto" (no rule), "off" (every pair off), or rules "A+B=MODE" comma-separated, the first that names a

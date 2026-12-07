@@ -12,6 +12,7 @@ using lamina::core::parse_check_line;
 using lamina::core::parse_peer_rules;
 using lamina::core::peer_pick;
 using lamina::core::PeerCheck;
+using lamina::core::PeerMode;
 using lamina::core::PeerRule;
 
 namespace {
@@ -84,15 +85,19 @@ int main() {
     std::vector<PeerRule> r;
     std::string err;
     check(parse_peer_rules("auto", r, err) && r.empty(), "auto: no rule");
-    check(parse_peer_rules(" Off ", r, err) && r.size() == 1 && r[0].a == "*" && r[0].b == "*" && r[0].mode == "off",
+    check(parse_peer_rules(" Off ", r, err) && r.size() == 1 && r[0].a == "*" && r[0].b == "*" &&
+              r[0].mode == PeerMode::off,
           "off: every pair off");
     check(parse_peer_rules("GPU-f26e9ba6+*=GPU-f26e9ba6, *=auto", r, err) && r.size() == 2 &&
-              r[0].a == "GPU-f26e9ba6" && r[0].b == "*" && r[0].mode == "GPU-f26e9ba6" && r[1].a == "*" &&
-              r[1].b == "*" && r[1].mode == "auto",
+              r[0].a == "GPU-f26e9ba6" && r[0].b == "*" && r[0].mode == PeerMode::card && r[0].card == "GPU-f26e9ba6" &&
+              r[1].a == "*" && r[1].b == "*" && r[1].mode == PeerMode::automatic && r[1].card.empty(),
           "rules in their order, a card as the mode, * for every pair");
     check(parse_peer_rules("RTX 5070 Ti+GPU-bcfe84b3=BOTH", r, err) && r.size() == 1 && r[0].a == "RTX 5070 Ti" &&
-              r[0].b == "GPU-bcfe84b3" && r[0].mode == "both",
+              r[0].b == "GPU-bcfe84b3" && r[0].mode == PeerMode::both,
           "a name with spaces; the mode's case");
+    check(parse_peer_rules("*+*=Rtx 3090", r, err) && r.size() == 1 && r[0].mode == PeerMode::card &&
+              r[0].card == "Rtx 3090",
+          "a card's mode kept as written");
     check(!parse_peer_rules("nonsense", r, err) && !err.empty(), "a rule without its parts refused");
     check(!parse_peer_rules("GPU-a+GPU-b=", r, err), "a rule without its mode refused");
     // a check's line read back

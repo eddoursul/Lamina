@@ -13,14 +13,27 @@ namespace {
 using platform::lower;
 using platform::trim;
 
+// the modes' words: --p2p's whole text, a rule's mode (a card's is any other word)
+constexpr const char *kAuto = "auto", *kOff = "off", *kBoth = "both";
+
+/// The rule of cards `a` and `b` in `mode`: a word above whatever its case, else a card as written
+PeerRule rule_of(const std::string& a, const std::string& b, const std::string& mode) {
+    const std::string m = lower(mode);
+    const PeerMode pm = m == kAuto   ? PeerMode::automatic
+                        : m == kOff  ? PeerMode::off
+                        : m == kBoth ? PeerMode::both
+                                     : PeerMode::card;
+    return {a, b, pm, pm == PeerMode::card ? mode : std::string()};
+}
+
 }   // namespace
 
 bool parse_peer_rules(const std::string& text, std::vector<PeerRule>& rules, std::string& err) {
     rules.clear();
     const std::string t(trim(text));
-    if (t.empty() || lower(t) == "auto") return true;
-    if (lower(t) == "off") {
-        rules.push_back({"*", "*", "off"});
+    if (t.empty() || lower(t) == kAuto) return true;
+    if (lower(t) == kOff) {
+        rules.push_back(rule_of("*", "*", kOff));
         return true;
     }
     for (size_t at = 0; at <= t.size();) {
@@ -33,23 +46,22 @@ bool parse_peer_rules(const std::string& text, std::vector<PeerRule>& rules, std
         if (r.empty()) continue;
         const size_t eq = r.rfind('=');
         const size_t plus = r.find('+');
+        std::string a = "*", b = "*";
         if (eq == std::string::npos || plus == std::string::npos || plus > eq) {
-            if (eq != std::string::npos && part(0, eq) == "*") {   // "*=MODE": every pair
-                rules.push_back({"*", "*", part(eq + 1)});
-            } else {
+            if (eq == std::string::npos || part(0, eq) != "*") {   // (else "*=MODE": every pair)
                 err = "\"" + r + "\": a rule is CARD+CARD=MODE (* any card; MODE auto, off, both or one of the pair)";
                 return false;
             }
         } else {
-            rules.push_back({part(0, plus), part(plus + 1, eq - plus - 1), part(eq + 1)});
+            a = part(0, plus);
+            b = part(plus + 1, eq - plus - 1);
         }
-        PeerRule& got = rules.back();
-        if (got.a.empty() || got.b.empty() || got.mode.empty()) {
+        const std::string mode = part(eq + 1);
+        if (a.empty() || b.empty() || mode.empty()) {
             err = "\"" + r + "\": a card or the mode is missing";
             return false;
         }
-        const std::string m = lower(got.mode);
-        if (m == "auto" || m == "off" || m == "both") got.mode = m;
+        rules.push_back(rule_of(a, b, mode));
     }
     return true;
 }
