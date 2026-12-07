@@ -640,7 +640,9 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
 }
 
 bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uint64_t& dense_bytes, std::string& err) {
-    // ---- the index and the dense weights, dense.bin as it is (its offsets are the VRAM buffer's)
+    // ---- the index and the dense weights: dense.bin's tensors, each to a 256-byte offset of the VRAM buffer
+    // (put_dense;
+    //      the hyper-connection reads load 16-byte vectors, and dense.txt's offsets need not be their multiples)
     {
         std::ifstream idx(dir + "/dense.txt");
         if (!idx) {
@@ -650,6 +652,7 @@ bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uin
                   "experts.bin, draft_vocab.bin)";
             return false;
         }
+        std::vector<MtpTensor> listed;   // (its offsets dense.bin's)
         std::string line;
         while (std::getline(idx, line)) {
             if (line.empty()) continue;
@@ -660,35 +663,30 @@ bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uin
                 err = "mtp: malformed dense.txt line: " + line;
                 return false;
             }
-            tensors_.push_back(t);
+            listed.push_back(t);
         }
         std::vector<uint8_t> blob;
         if (!lamina::platform::read_whole_file(dir + "/dense.bin", blob)) {
             err = "mtp: cannot read " + dir + "/dense.bin";
             return false;
         }
-        // each entry of its kind's size, aligned, inside dense.bin: a broken folder is refused, not read past
-        for (const MtpTensor& t : tensors_) {
+        // each entry of its kind's size inside dense.bin: a broken folder is refused, not read past
+        std::vector<DenseIn> in;
+        for (const MtpTensor& t : listed) {
             const uint64_t n = t.rows > 0 && t.cols > 0 ? (uint64_t) t.rows * (uint64_t) t.cols : 0;
             const uint64_t want = t.kind == "f32"                        ? n * 4
                                   : t.kind == "bf16"                     ? n * 2
                                   : t.kind == "q8_0" && t.cols % 32 == 0 ? n / 32 * kQ8_0Bytes
                                                                          : 0;
-            if (want == 0 || t.bytes != want || t.off % 4 != 0 || t.off > blob.size() ||
-                t.bytes > blob.size() - t.off) {
+            if (want == 0 || t.bytes != want || t.off > blob.size() || t.bytes > blob.size() - t.off) {
                 err = "mtp: dense.txt's " + t.name + " (" + t.kind + " " + std::to_string(t.rows) + " x " +
                       std::to_string(t.cols) + ", " + std::to_string(t.bytes) + " bytes at " + std::to_string(t.off) +
                       ") is not a tensor of dense.bin's " + std::to_string(blob.size()) + " bytes";
                 return false;
             }
+            in.push_back({t.name, t.kind, t.rows, t.cols, blob.data() + t.off, t.bytes});
         }
-        if (!dense_.alloc(blob.size())) {
-            err = "mtp: dense weights do not fit";
-            return false;
-        }
-        cudaMemcpy(dense_, blob.data(), blob.size(), cudaMemcpyHostToDevice);
-        dense_bytes = blob.size();
-        vram_ += blob.size();
+        if (!put_dense(in, dense_bytes, err)) return false;
     }
     // ---- the 512 routed experts, one blob each: raw GGUF blocks [gate | up | down] in the formats experts.txt names
     //      (the ggml type ids of gate/up and down), or without it the Q2_0 blob layout of cpu/expert.hpp
