@@ -1,5 +1,7 @@
 #include "lamina/core/cuda_fault.hpp"
 
+#include "lamina/core/cuda_host.hpp"
+
 #include <cuda.h>
 #include <cuda_runtime.h>
 
@@ -34,8 +36,9 @@ decltype(&cuDevicePrimaryCtxGetState) primary_state() {
 }   // namespace
 
 std::string cuda_fault_probe() {
-    int cur = -1, n = 0;
-    if (cudaGetDevice(&cur) != cudaSuccess) cur = -1;
+    const OnDevice keep(-1, true, -1);   // (none restored where the current one cannot be read)
+    const int cur = keep.prev;
+    int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess) n = 0;
     const auto state = primary_state();
     std::string found;
@@ -53,7 +56,6 @@ std::string cuda_fault_probe() {
         if (e != cudaSuccess && e != cudaErrorMemoryAllocation)
             found = "GPU " + std::to_string(d) + ": " + cudaGetErrorString(e);
     }
-    if (cur >= 0) (void) cudaSetDevice(cur);
     return found;
 }
 

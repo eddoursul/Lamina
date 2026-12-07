@@ -38,7 +38,7 @@ int bucket(int groups) {
 
 TierGpu::~TierGpu() {
     if (dev_ < 0) return;
-    DeviceScope scope(dev_, main_);
+    OnDevice scope(dev_);
     if (s_) cudaStreamSynchronize(s_);
     if (pre_s_) cudaStreamSynchronize(pre_s_);
     for (auto& gr : graphs_) cudaGraphExecDestroy(gr.exec);
@@ -55,16 +55,15 @@ TierGpu::~TierGpu() {
     if (pre_s_) cudaStreamDestroy(pre_s_);
 }
 
-bool TierGpu::init(int device, int main_device, int64_t n_embd, int64_t n_ff, int max_t, int64_t k,
+bool TierGpu::init(int device, int64_t n_embd, int64_t n_ff, int max_t, int64_t k,
                    const lamina::kernels::cpu::ExpertLayout& lay, std::string& err) {
     lay_ = &lay;
     dev_ = device;
-    main_ = main_device;
     max_t_ = max_t;
     n_embd_ = n_embd;
     n_ff_ = n_ff;
     cap_ = (int64_t) max_t * k;
-    DeviceScope scope(dev_, main_);
+    OnDevice scope(dev_);
     // whole float4s: copy_from_mapped's unit (Q8_K's 730 words a token are not, for an odd max_t)
     const size_t xb =
         ((size_t) max_t * std::max((size_t) (n_embd / 32) * kQ8_1Bytes, (size_t) (n_embd / 256) * kQ8KBytes) + 15) &
@@ -118,7 +117,7 @@ bool TierGpu::init(int device, int main_device, int64_t n_embd, int64_t n_ff, in
 bool TierGpu::init_prefetch(int slots, uint64_t blob_bytes, std::string& err) {
     slots = std::min(slots, kPrefetchMax);
     if (slots <= 0) return true;
-    DeviceScope scope(dev_, main_);
+    OnDevice scope(dev_);
     pre_cap_ = (blob_bytes + 255) / 256 * 256;
     if (cudaStreamCreateWithFlags(&pre_s_, cudaStreamNonBlocking) != cudaSuccess ||
         cudaEventCreateWithFlags(&pre_ev_, cudaEventDisableTiming) != cudaSuccess ||
@@ -137,7 +136,7 @@ bool TierGpu::prefetch(int64_t layer, const int32_t* ids, const uint8_t* const* 
         err = "second GPU: a prefetch does not fit its slots";
         return false;
     }
-    DeviceScope scope(dev_, main_);
+    OnDevice scope(dev_);
     void* dst[kPrefetchMax];
     size_t size[kPrefetchMax];
     for (int i = 0; i < n; ++i) {
@@ -248,7 +247,7 @@ bool TierGpu::submit(int64_t layer, const uint8_t* x, int64_t x_stride, int n_to
         f.gpu_gu_act() == GgmlType::Q8_K ? (n_embd_ / 256) * kQ8KBytes : (n_embd_ / 32) * kQ8_1Bytes;
     for (int t = 0; t < n_tok; ++t)
         std::memcpy(h_x_ + (size_t) t * act_bytes, x + (size_t) t * x_stride, (size_t) act_bytes);
-    DeviceScope scope(dev_, main_);
+    OnDevice scope(dev_);
     cudaGraphExec_t own = nullptr, pre = nullptr;
     if ((ng[0] > 0 && !graph_for(f, bucket(ng[0]), 0, true, own, err)) ||
         (ng[1] > 0 && !graph_for(f, bucket(ng[1]), 1, ng[0] == 0, pre, err)))

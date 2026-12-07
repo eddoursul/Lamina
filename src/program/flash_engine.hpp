@@ -200,7 +200,7 @@ private:
 /// LAMINA_TRACE's VRAM marks (the start's and the modes')
 void mem_mark(const char* where);
 /// Says once a GPU's CUDA stack limit was grown by a kernel's frame (the modes ask after each request)
-void check_stack_limit(int dev, int main_dev);
+void check_stack_limit(int dev);
 /// --prefill-profile: a stage's GPU ms per section since `before` (null: since the start)
 void print_sections(const char* stage, const lamina::prefill::PrefillStats& now,
                     const lamina::prefill::PrefillStats* before);

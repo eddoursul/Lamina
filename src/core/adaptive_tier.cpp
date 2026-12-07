@@ -19,7 +19,7 @@ bool pageable_blobs(const ExpertSource& src, int64_t n_layers, int64_t n_expert)
 }
 
 AdaptiveTier::~AdaptiveTier() {
-    DeviceScope on(dev_, main_, dev_ >= 0);
+    OnDevice on(dev_, dev_ >= 0);
     if (stream_) cudaStreamSynchronize(stream_);
     for (cudaEvent_t e : evs_)
         if (e) cudaEventDestroy(e);
@@ -31,8 +31,7 @@ AdaptiveTier::~AdaptiveTier() {
 }
 
 bool AdaptiveTier::init(ExpertCache& cache, ExpertSource& src, std::vector<int32_t>& host_res, int64_t n_layers,
-                        int64_t n_expert, int max_moves, std::string& err, int device, int main_device,
-                        bool deterministic_adapt) {
+                        int64_t n_expert, int max_moves, std::string& err, int device, bool deterministic_adapt) {
     cache_ = &cache;
     src_ = &src;
     res_ = &host_res;
@@ -40,10 +39,9 @@ bool AdaptiveTier::init(ExpertCache& cache, ExpertSource& src, std::vector<int32
     n_expert_ = n_expert;
     max_moves_ = max_moves;
     dev_ = device;
-    main_ = main_device;
     deterministic_ = deterministic_adapt;
     free_.assign((size_t) n_layers, {});
-    DeviceScope on(dev_, main_, dev_ >= 0);
+    OnDevice on(dev_, dev_ >= 0);
     bool ok = cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) == cudaSuccess &&
               cudaEventCreate(&t0_) == cudaSuccess && cudaEventCreate(&t1_) == cudaSuccess;
     for (cudaEvent_t& e : evs_) ok = ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
@@ -164,7 +162,7 @@ bool AdaptiveTier::pump_bytes(uint64_t bytes, std::string& err) {
         if (flying_ >= (int) kMaxFlying) return true;
     }
     if (sent_ >= staged_ || bytes < (64u << 10)) return true;
-    DeviceScope on(dev_, main_, dev_ >= 0);
+    OnDevice on(dev_, dev_ >= 0);
     if (after_ != nullptr && cudaStreamWaitEvent(stream_, after_, 0) != cudaSuccess) {   // set_after
         err = "adaptive tier: a refill copy failed";
         return false;
@@ -205,7 +203,7 @@ bool AdaptiveTier::pump(uint64_t budget, uint64_t& sent, std::string& err) {
         sent += b;
     }
     if (n == 0) return true;
-    DeviceScope on(dev_, main_, dev_ >= 0);
+    OnDevice on(dev_, dev_ >= 0);
     // timed from when the work that may read its slots is done
     if (after_ != nullptr && cudaStreamWaitEvent(stream_, after_, 0) != cudaSuccess) {
         err = "adaptive tier: a refill copy failed";
@@ -420,7 +418,7 @@ bool AdaptiveTier::send_rest(std::string& err) {
 void AdaptiveTier::apply_pending(bool wait) {
     if (deterministic_ && !wait) return;
     if (wait && admitted_ < queued_.size()) {   // send the rest and wait for it
-        DeviceScope on(dev_, main_, dev_ >= 0);
+        OnDevice on(dev_, dev_ >= 0);
         std::string err;
         const bool sent = send_rest(err);
         // what went out lands before this returns, a copy failed or not: the callers lend slots next

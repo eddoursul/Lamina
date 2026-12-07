@@ -11,22 +11,8 @@
 
 namespace lamina::core {
 
-/// `dev` current for one scope (when `set`: a tier's GPU, a remote runner's), `main_dev` again afterwards
-struct DeviceScope {
-    int main;
-    bool set;
-    DeviceScope(int dev, int main_dev, bool set_dev = true) : main(main_dev), set(set_dev) {
-        if (set) cudaSetDevice(dev);
-    }
-    ~DeviceScope() {
-        if (set) cudaSetDevice(main);
-    }
-    DeviceScope(const DeviceScope&) = delete;
-    DeviceScope& operator=(const DeviceScope&) = delete;
-};
-
-/// `dev` current for one scope (-1: the current one stays) and the one current before it again afterwards; with `on`
-/// false nothing at all (`fallback`: the one restored where the current one cannot be read)
+/// `dev` current for one scope (-1: the current one stays) and the one current before it again afterwards, so scopes
+/// nest; with `on` false nothing at all (`fallback`: the one restored where the current one cannot be read)
 struct OnDevice {
     int prev = -1;
     explicit OnDevice(int dev, bool on = true, int fallback = 0) {

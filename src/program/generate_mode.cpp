@@ -457,8 +457,8 @@ void GenerateMode::report() {
         }
     }
 
-    check_stack_limit(rv.main_gpu, rv.main_gpu);
-    for (const int d : rv.tier_gpus) check_stack_limit(d, rv.main_gpu);
+    check_stack_limit(rv.main_gpu);
+    for (const int d : rv.tier_gpus) check_stack_limit(d);
 }
 
 }   // namespace lamina::program

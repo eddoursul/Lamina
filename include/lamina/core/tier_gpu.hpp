@@ -35,9 +35,9 @@ public:
     TierGpu& operator=(const TierGpu&) = delete;
 
     /// Buffers for windows of up to `max_t` tokens with `k` routed experts each, on `device`; the caller then opens
-    /// and fills `cache()` with that device current.  `main_device` is made current again after every call.
+    /// and fills `cache()` with that device current.  The device current before a call is current again after it.
     /// `lay`: the model's experts' layout (the run's, which outlives the tier).
-    bool init(int device, int main_device, int64_t n_embd, int64_t n_ff, int max_t, int64_t k,
+    bool init(int device, int64_t n_embd, int64_t n_ff, int max_t, int64_t k,
               const lamina::kernels::cpu::ExpertLayout& lay, std::string& err);
     ExpertCache& cache() { return cache_; }
     int device() const { return dev_; }
@@ -76,7 +76,7 @@ private:
     bool graph_for(const lamina::kernels::cpu::NativeFmt& f, int groups, int part, bool prep, cudaGraphExec_t& exec,
                    std::string& err);
 
-    int dev_ = -1, main_ = 0, max_t_ = 0;
+    int dev_ = -1, max_t_ = 0;
     int64_t n_embd_ = 0, n_ff_ = 0, cap_ = 0;
     ExpertCache cache_;
     cudaStream_t s_ = nullptr;

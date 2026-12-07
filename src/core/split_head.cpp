@@ -17,7 +17,7 @@ namespace {}   // namespace
 
 SplitHead::~SplitHead() {
     if (dev_ < 0) return;
-    DeviceScope scope(dev_, main_);
+    OnDevice scope(dev_);
     if (s_) cudaStreamSynchronize(s_);
     for (auto& e : exec_)
         for (auto& x : e)
@@ -31,19 +31,18 @@ SplitHead::~SplitHead() {
     if (s_) cudaStreamDestroy(s_);
 }
 
-bool SplitHead::init(int device, int main_device, const std::vector<std::string>& shards, int64_t n_in, int64_t n_vocab,
-                     int64_t split, int max_t, std::string& err) {
+bool SplitHead::init(int device, const std::vector<std::string>& shards, int64_t n_in, int64_t n_vocab, int64_t split,
+                     int max_t, std::string& err) {
     if (split <= 0 || split >= n_vocab || max_t < 1 || max_t > lamina::kernels::kVerifyMaxT) {
         err = "split head: bad arguments";
         return false;
     }
     dev_ = device;
-    main_ = main_device;
     max_t_ = max_t;
     n_in_ = n_in;
     split_ = split;
     rows_ = n_vocab - split;
-    DeviceScope scope(dev_, main_);
+    OnDevice scope(dev_);
     try {
         const lamina::GgufModel model(shards);
         size_t at = 0;
@@ -123,7 +122,7 @@ bool SplitHead::submit(int T, bool logits, std::string& err) {
         err = "split head: window size out of range";
         return false;
     }
-    DeviceScope scope(dev_, main_);
+    OnDevice scope(dev_);
     if (!capture(T, logits, err)) return false;
     if (cudaGraphLaunch(exec_[T][logits], s_) != cudaSuccess) {
         err = std::string("split head: launch: ") + cudaGetErrorString(cudaGetLastError());
@@ -141,7 +140,7 @@ bool SplitHead::wait(uint32_t n, std::string& err) {
     while (*(volatile uint32_t*) h_done_ < n) {
         platform::cpu_relax();
         if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(kPartTimeoutS)) {
-            DeviceScope scope(dev_, main_);
+            OnDevice scope(dev_);
             err = std::string("split head: its part never finished (") + cudaGetErrorString(cudaStreamQuery(s_)) + ")";
             return false;
         }

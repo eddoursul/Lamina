@@ -21,6 +21,7 @@
 #include <set>
 #include <sstream>
 
+#include "lamina/core/cuda_host.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/vmm.hpp"
 #include "lamina/platform/notice.hpp"
@@ -374,8 +375,7 @@ std::map<BusPair, PeerCheck> run_checks(const std::vector<std::string>& buses) {
     };
     const std::string self = g_answered.load() ? platform::self_program() : std::string();
     if (self.empty()) {   // in this process, the current device kept
-        int cur = 0;
-        (void) cudaGetDevice(&cur);
+        const OnDevice keep(-1);
         std::vector<int> devs;
         for (const std::string& b : buses) {
             int d = -1;
@@ -385,7 +385,6 @@ std::map<BusPair, PeerCheck> run_checks(const std::vector<std::string>& buses) {
         (void) cudaGetLastError();
         const std::vector<PeerCheck> c = check_cards(devs);
         each_pair([&](size_t i, size_t j, size_t at) { out[{buses[i], buses[j]}] = c[at]; });
-        (void) cudaSetDevice(cur);
         return out;
     }
     std::vector<std::string> args{"--peer-probe"};
@@ -579,8 +578,7 @@ void PeerLinks::setup(const std::vector<std::pair<int, int>>& crossings, const s
     State& s = state();
     const std::lock_guard<std::mutex> lk(s.mu);
     const std::vector<GpuInfo> gpus = list_gpus();
-    int cur = 0;
-    (void) cudaGetDevice(&cur);
+    const OnDevice keep(-1);
     // each pair once, with the directions made (first > second, second > first)
     std::map<std::pair<int, int>, std::pair<State::Pair, std::array<bool, 2>>> wanted;
     for (const auto& [from, to] : crossings) {
@@ -668,7 +666,6 @@ void PeerLinks::setup(const std::vector<std::pair<int, int>>& crossings, const s
         s.pairs[key] = p;
         std::fprintf(stderr, "lamina: %s and %s: %s\n", nf.c_str(), ns.c_str(), line.c_str());
     }
-    (void) cudaSetDevice(cur);
 }
 
 int PeerLinks::maker(int from, int to) const {

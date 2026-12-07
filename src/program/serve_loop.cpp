@@ -1054,8 +1054,8 @@ void ServeLoop::answer(Request& rq) {
                                         decode_ms, rq.finish, "");
     if (pcache->enabled()) std::fprintf(stderr, "lamina serve: prompt cache: %s\n", pcache->summary().c_str());
     pcache->spare();   // (the next run's checkpoint buffers, pinned, after the answer)
-    check_stack_limit(rv.main_gpu, rv.main_gpu);
-    for (const int d : rv.tier_gpus) check_stack_limit(d, rv.main_gpu);
+    check_stack_limit(rv.main_gpu);
+    for (const int d : rv.tier_gpus) check_stack_limit(d);
     if (replace) replan();
     profile_dirty = true;
 }

@@ -33,11 +33,12 @@ public:
 
     /// `host_res` is the residency table (n_layers x n_expert, slot or kNotResident) the dispatch reads (the verify
     /// windows take a snapshot of it; a device copy of it is its owner's to refresh); up to `max_moves` experts move
-    /// per call.  `device`: the cache's GPU (its stream and copies), `main_device` current again afterwards.
+    /// per call.  `device`: the cache's GPU (its stream and copies); the device current before a call is current again
+    /// after it.
     /// `deterministic_adapt` settles the prior epoch, submits the next one as a full batch, and orders equal gains
     /// by tuple; false preserves the asynchronous gain-only policy.
     bool init(ExpertCache& cache, ExpertSource& src, std::vector<int32_t>& host_res, int64_t n_layers, int64_t n_expert,
-              int max_moves, std::string& err, int device = -1, int main_device = 0, bool deterministic_adapt = false);
+              int max_moves, std::string& err, int device = -1, bool deterministic_adapt = false);
     bool on() const { return res_ != nullptr; }
     /// The source has blobs in pageable memory (pageable_blobs): their copies go through a pinned staging ring, at most
     /// kMaxFlying batches fly, and the mid-window pump waits for the second GPU's rows (`Verifier::set_rows_in`).  A
@@ -121,7 +122,7 @@ private:
     std::vector<int32_t>* res_ = nullptr;
     int64_t n_layers_ = 0, n_expert_ = 0;
     int max_moves_ = 0;
-    int dev_ = -1, main_ = 0;
+    int dev_ = -1;
     bool paced_ = false;
     cudaEvent_t after_ = nullptr;
     std::vector<const AdaptiveTier*> uppers_, lowers_;

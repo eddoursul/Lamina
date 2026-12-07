@@ -583,8 +583,7 @@ PromptSplit::PromptSplit() : impl_(new Impl) { impl_->self = this; }
 PromptSplit::~PromptSplit() {
     Impl& m = *impl_;
     if (m.st.empty()) return;
-    int cur = 0;
-    cudaGetDevice(&cur);
+    const core::OnDevice keep(-1);
     // in the layers' order: a stage's thread ends before the stage it hands chunks to, whose pointer its prompt path
     // holds until then
     for (auto& sp : m.st) {
@@ -597,7 +596,6 @@ PromptSplit::~PromptSplit() {
         if (t.th.joinable()) t.th.join();
     }
     m.st.clear();
-    cudaSetDevice(cur);
 }
 
 bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::ModelGeometry& g,
@@ -822,66 +820,64 @@ bool PromptSplit::begin(const std::vector<Region>& regions, int64_t chunk, int64
         err = "prompt split: a region for each stage";
         return false;
     }
-    int cur = 0;
-    cudaGetDevice(&cur);
     if (m.mtp != nullptr) m.first_cell = m.mtp->prompt_kv().first_cell;
-    for (size_t i = 0; i < m.st.size(); ++i) {
-        Impl::St& t = *m.st[i];
-        // the copies after the stage's buffers, whose copies ahead take what is left: bytes_for sized that for the
-        // residency before the loan, which made more of its experts stream
-        const uint64_t fixed = t.bytes_for(chunk, cells) - up(t.p.bytes_for(chunk));
-        if (regions[i].base == nullptr || regions[i].bytes < fixed + (64ull << 20)) {
-            cudaSetDevice(cur);
-            err = "prompt split: a stage's region is too small";
-            return false;
-        }
-        cudaSetDevice(t.dev);
-        uint8_t* p = (uint8_t*) regions[i].base;
-        const uint64_t pb = (regions[i].bytes - fixed) & ~255ull;
-        if (!t.p.bind(p, pb, chunk, err)) {
-            cudaSetDevice(cur);
-            return false;
-        }
-        p += pb;
-        t.w_base = p;
-        p += up(t.wbytes);
-        // the weights' rows on its GPU
-        for (const Tensor& x : t.tensors) {
-            core::WeightRef r = x.ref;
-            r.data = x.bytes[0] ? t.w_base + x.off[0] : nullptr;
-            r.native_data = x.bytes[1] ? t.w_base + x.off[1] : nullptr;
-            r.hc_codes = x.bytes[2] ? (const int8_t*) (t.w_base + x.off[2]) : nullptr;
-            r.hc_scales = x.bytes[3] ? (const uint16_t*) (t.w_base + x.off[3]) : nullptr;
-            t.wt2.put(x.name, r);
-        }
-        if (t.last && m.mtp != nullptr) {
-            const uint8_t* w = t.w_base;
-            t.dkv2.norm_emb = (const float*) (w + t.dkv_off[0]);
-            t.dkv2.norm_hidden = (const float*) (w + t.dkv_off[1]);
-            t.dkv2.fc_emb = w + t.dkv_off[2];
-            t.dkv2.fc_hidden = w + t.dkv_off[3];
-            t.dkv2.hc_norm = (const float*) (w + t.dkv_off[4]);
-            t.dkv2.hc_down = (const uint16_t*) (w + t.dkv_off[5]);
-            t.dkv2.hc_up = (const uint16_t*) (w + t.dkv_off[6]);
-            t.dkv2.k_proj = w + t.dkv_off[7];
-            t.dkv2.v_proj = w + t.dkv_off[8];
-            t.dkv2.k_norm = (const float*) (w + t.dkv_off[9]);
-        }
-        // its session state's copies, zeroed (the prefix's cells and the state at pos0 come in on its thread)
-        for (core::QsaState& q : t.qsa2) {
-            const uint64_t n = core::qsa_state_prompt_init(*m.geo, cells, 0, true, core::qsa_kv_format(), p, q, t.cp2);
-            if (n == 0) {
-                cudaSetDevice(cur);
-                err = "prompt split: the K/V copies";
+    {
+        const core::OnDevice keep(-1);   // (each stage's buffers bound with its GPU current)
+        for (size_t i = 0; i < m.st.size(); ++i) {
+            Impl::St& t = *m.st[i];
+            // the copies after the stage's buffers, whose copies ahead take what is left: bytes_for sized that for the
+            // residency before the loan, which made more of its experts stream
+            const uint64_t fixed = t.bytes_for(chunk, cells) - up(t.p.bytes_for(chunk));
+            if (regions[i].base == nullptr || regions[i].bytes < fixed + (64ull << 20)) {
+                err = "prompt split: a stage's region is too small";
                 return false;
             }
-            p += up(n);
+            cudaSetDevice(t.dev);
+            uint8_t* p = (uint8_t*) regions[i].base;
+            const uint64_t pb = (regions[i].bytes - fixed) & ~255ull;
+            if (!t.p.bind(p, pb, chunk, err)) {
+                return false;
+            }
+            p += pb;
+            t.w_base = p;
+            p += up(t.wbytes);
+            // the weights' rows on its GPU
+            for (const Tensor& x : t.tensors) {
+                core::WeightRef r = x.ref;
+                r.data = x.bytes[0] ? t.w_base + x.off[0] : nullptr;
+                r.native_data = x.bytes[1] ? t.w_base + x.off[1] : nullptr;
+                r.hc_codes = x.bytes[2] ? (const int8_t*) (t.w_base + x.off[2]) : nullptr;
+                r.hc_scales = x.bytes[3] ? (const uint16_t*) (t.w_base + x.off[3]) : nullptr;
+                t.wt2.put(x.name, r);
+            }
+            if (t.last && m.mtp != nullptr) {
+                const uint8_t* w = t.w_base;
+                t.dkv2.norm_emb = (const float*) (w + t.dkv_off[0]);
+                t.dkv2.norm_hidden = (const float*) (w + t.dkv_off[1]);
+                t.dkv2.fc_emb = w + t.dkv_off[2];
+                t.dkv2.fc_hidden = w + t.dkv_off[3];
+                t.dkv2.hc_norm = (const float*) (w + t.dkv_off[4]);
+                t.dkv2.hc_down = (const uint16_t*) (w + t.dkv_off[5]);
+                t.dkv2.hc_up = (const uint16_t*) (w + t.dkv_off[6]);
+                t.dkv2.k_proj = w + t.dkv_off[7];
+                t.dkv2.v_proj = w + t.dkv_off[8];
+                t.dkv2.k_norm = (const float*) (w + t.dkv_off[9]);
+            }
+            // its session state's copies, zeroed (the prefix's cells and the state at pos0 come in on its thread)
+            for (core::QsaState& q : t.qsa2) {
+                const uint64_t n =
+                    core::qsa_state_prompt_init(*m.geo, cells, 0, true, core::qsa_kv_format(), p, q, t.cp2);
+                if (n == 0) {
+                    err = "prompt split: the K/V copies";
+                    return false;
+                }
+                p += up(n);
+            }
+            t.ss2.gdn_state = (float*) p;
+            p += up((uint64_t) t.gdn_count * core::gdn_state_floats(*m.geo) * 4);
+            t.draft_base = p;
         }
-        t.ss2.gdn_state = (float*) p;
-        p += up((uint64_t) t.gdn_count * core::gdn_state_floats(*m.geo) * 4);
-        t.draft_base = p;
     }
-    cudaSetDevice(cur);
     m.pos0 = pos0;
     m.ckpts_on = checkpoints;
     m.marks.clear();
@@ -907,14 +903,12 @@ bool PromptSplit::set_marks(std::vector<std::pair<int64_t, void*>> marks) {
     Impl& m = *impl_;
     m.marks.clear();
     if (marks.empty()) return true;
-    int cur = 0;
-    cudaGetDevice(&cur);
+    const core::OnDevice keep(-1);
     bool ok = true;
     for (auto& sp : m.st) {   // (each stage's buffers on its GPU, before it runs a chunk with them)
         cudaSetDevice(sp->dev);
         ok = ok && sp->p.reserve_marks();
     }
-    cudaSetDevice(cur);
     if (ok) m.marks = std::move(marks);
     return ok;
 }
@@ -962,8 +956,7 @@ bool PromptSplit::finish(std::string& err) {
     }
     m.on = false;
     m.p1->set_layers(0, -1, nullptr);
-    int cur = 0;
-    cudaGetDevice(&cur);
+    const core::OnDevice keep(-1);
     for (auto& sp : m.st) {
         Impl::St& t = *sp;
         // the GDN states and the indexers' fixed-size state go back (the cells went after each chunk)
@@ -985,7 +978,6 @@ bool PromptSplit::finish(std::string& err) {
         m.p1->add_routed(t.p.routed());
         t.p.clear_routed();
     }
-    cudaSetDevice(cur);
     ms_finish += core::ms_since(t0);
     return ok;
 }

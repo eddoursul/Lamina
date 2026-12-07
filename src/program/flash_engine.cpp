@@ -14,6 +14,7 @@
 #include "lamina/core/adaptive_tier.hpp"
 #include "lamina/core/control_vector.hpp"
 #include "lamina/core/cuda_fault.hpp"
+#include "lamina/core/cuda_host.hpp"
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/expert_source.hpp"
@@ -132,19 +133,17 @@ constexpr size_t kStackBytes = 104;
 // slots kept), its experts read where they lie past it
 constexpr int64_t kUmaCacheSlots = 128;
 size_t g_stack_set[64] = {};   // the limit each GPU took (the driver rounds it up to 16 bytes)
-bool set_stack_limit(int dev, int main_dev) {
-    cudaSetDevice(dev);
-    const bool ok = cudaDeviceSetLimit(cudaLimitStackSize, kStackBytes) == cudaSuccess &&
-                    (dev < 0 || dev >= 64 || cudaDeviceGetLimit(&g_stack_set[dev], cudaLimitStackSize) == cudaSuccess);
-    cudaSetDevice(main_dev);
-    return ok;
+bool set_stack_limit(int dev) {
+    const lamina::core::OnDevice on(dev);
+    return cudaDeviceSetLimit(cudaLimitStackSize, kStackBytes) == cudaSuccess &&
+           (dev < 0 || dev >= 64 || cudaDeviceGetLimit(&g_stack_set[dev], cudaLimitStackSize) == cudaSuccess);
 }
 // Says once a GPU's limit was grown by a kernel's frame: raise kStackBytes past that kernel's (cuobjdump -res-usage).
 }   // namespace
 
-void check_stack_limit(int dev, int main_dev) {
+void check_stack_limit(int dev) {
     static bool warned[64] = {};
-    cudaSetDevice(dev);
+    const lamina::core::OnDevice on(dev);
     size_t now = 0;
     if (dev >= 0 && dev < 64 && cudaDeviceGetLimit(&now, cudaLimitStackSize) == cudaSuccess && now > g_stack_set[dev] &&
         !warned[dev]) {
@@ -154,7 +153,6 @@ void check_stack_limit(int dev, int main_dev) {
                      "bytes a thread (the driver resizes it at that kernel's first launch)\n",
                      dev, g_stack_set[dev], now);
     }
-    cudaSetDevice(main_dev);
 }
 
 /// LAMINA_TRACE=1: the VRAM left at a step of the startup (finds what fills the card after the cache is sized).
@@ -292,7 +290,7 @@ int FlashEngine::select_gpus() {
     rv.uma = lamina::core::gpu_shares_memory(rv.main_gpu);
     if (rv.pcie_mode.empty()) rv.pcie_mode = rv.uma ? "direct" : "kernel";
     if (rv.uma) rv.prefill_borrow = false;
-    if (!set_stack_limit(rv.main_gpu, rv.main_gpu)) {   // the second GPU's before its tier sizes itself
+    if (!set_stack_limit(rv.main_gpu)) {   // the second GPU's before its tier sizes itself
         std::fprintf(stderr, "lamina: cannot set the CUDA stack limit\n");
         return 2;
     }
@@ -1061,10 +1059,10 @@ int FlashEngine::make_host() {
             const int64_t split = (int64_t) ((1.0 - share) * (double) n_vocab) / 256 * 256;
             auto sh = std::make_unique<lamina::core::SplitHead>();
             std::string e2;
-            const bool ok =
-                (rv.mtp.empty() || mtp.bind_head(&native_head, e2)) && (rv.mtp.empty() || mtp.has_draft_head()) &&
-                sh->init(rv.second_gpu, rv.main_gpu, head_shards, g.n_embd, n_vocab, split, o.max_window(), e2) &&
-                native_head.keep_rows(split, e2);
+            const bool ok = (rv.mtp.empty() || mtp.bind_head(&native_head, e2)) &&
+                            (rv.mtp.empty() || mtp.has_draft_head()) &&
+                            sh->init(rv.second_gpu, head_shards, g.n_embd, n_vocab, split, o.max_window(), e2) &&
+                            native_head.keep_rows(split, e2);
             if (ok) {
                 std::fprintf(stderr,
                              "lamina: the head's rows %lld-%lld on the second GPU (%.0f MiB), the "
@@ -1491,7 +1489,7 @@ int FlashEngine::upload_residency() {
     // moves every --adapt-every rounds on the adapt thread, admitted once their copies have landed
     adaptive = !host_res.empty() && rv.adapt_every > 0 && o.adapt_swaps > 0;
     if (adaptive && !tier.init(xcache, *srcp, host_res, g.n_layers, g.n_expert, o.adapt_swaps, err, rv.main_gpu,
-                               rv.main_gpu, o.deterministic_adapt)) {
+                               o.deterministic_adapt)) {
         std::fprintf(stderr, "lamina: %s\n", err.c_str());
         return 1;
     }
@@ -1516,7 +1514,6 @@ int FlashEngine::make_tiers() {
         const auto& lay = xlay;
         uint64_t min_blob = lay.max_blob;   // prefetch slots for the most of the smallest experts a budget holds
         for (int64_t l = 0; l < g.n_layers; ++l) min_blob = std::min<uint64_t>(min_blob, lay.blob_bytes(l));
-        const int main_dev = rv.main_gpu;
         for (size_t ti = 0; ti < rv.tier_gpus.size(); ++ti) {
             const int dev = rv.tier_gpus[ti];
             const int t = n_tiers;       // its place among the tiers that work
@@ -1535,11 +1532,11 @@ int FlashEngine::make_tiers() {
             const uint8_t own_code = (uint8_t) (2 + ti);
             // its context made here (or by the head's rows): one made at startup took the RAM the pinned arena gets,
             // and the CPU pool read IQ3_S's experts 5-10% slower
-            if (!set_stack_limit(dev, main_dev)) {
+            if (!set_stack_limit(dev)) {
                 std::fprintf(stderr, "lamina: cannot set GPU %d's CUDA stack limit\n", dev);
                 return 2;
             }
-            bool ok = gp.init(dev, main_dev, g.n_embd, g.n_ff, o.max_window(), ss.k, xlay, err) &&
+            bool ok = gp.init(dev, g.n_embd, g.n_ff, o.max_window(), ss.k, xlay, err) &&
                       gp.init_prefetch((int) std::min<uint64_t>(pf_bytes / min_blob, 64), lay.max_blob, err);
             std::vector<int64_t> sizes;
             std::vector<std::pair<int32_t, int32_t>> pre;
@@ -1633,7 +1630,7 @@ int FlashEngine::make_tiers() {
                          gp.cache().fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pre[i].first));
                 }
                 ok = ok && fill_from_model(gp.cache(), dev, from_model, err);
-                cudaSetDevice(dev);
+                const lamina::core::OnDevice on(dev);
                 for (size_t k = 0; ok && k < own.size(); ++k)
                     if (gp.cache().slot_of(own[k].first, own[k].second) != (int32_t) k) {
                         ok = false;
@@ -1644,7 +1641,6 @@ int FlashEngine::make_tiers() {
                     ok = verify_from_model(gp.cache(), 0, own[0].first, own[0].second, err) &&
                          verify_from_model(gp.cache(), (int32_t) own.size() - 1, own.back().first, own.back().second,
                                            err);
-                cudaSetDevice(main_dev);
             }
             if (ok) {
                 ts.res.assign((size_t) (g.n_layers * g.n_expert), lamina::core::kNotResident);
@@ -1653,7 +1649,7 @@ int FlashEngine::make_tiers() {
                         ts.res[(size_t) (l * g.n_expert + e)] = gp.cache().slot_of(l, e);
             }
             if (ok && adaptive) {
-                ok = ts.adapt.init(gp.cache(), *srcp, ts.res, g.n_layers, g.n_expert, o.adapt_swaps, err, dev, main_dev,
+                ok = ts.adapt.init(gp.cache(), *srcp, ts.res, g.n_layers, g.n_expert, o.adapt_swaps, err, dev,
                                    o.deterministic_adapt);
                 if (ok) {
                     ts.adapt.set_frozen((int64_t) own.size());

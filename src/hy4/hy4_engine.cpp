@@ -908,7 +908,7 @@ void Engine::cpu_part(Layer& l, int T) {
     bool tiers = false;
     for (size_t gi = 1; gi < tier_used.size(); ++gi)
         if (tier_used[gi] || door_seg > 0) {   // a rung share reads the routing's host copies: done before the next
-            lamina::core::DeviceScope ds(gpus[gi].dev, main_dev);
+            lamina::core::OnDevice ds(gpus[gi].dev);
             CK(cudaEventSynchronize(door_seg > 0 ? gpus[gi].door_ev[(size_t) door_seg] : gpus[gi].ev));
             tiers = tiers || tier_used[gi];
         }
@@ -1182,7 +1182,7 @@ void Prompt::base_take() {
 void Prompt::mark(int k) {
     if (!trace) return;
     for (const MoeDev& d : devs) {
-        lamina::core::DeviceScope ds(d.dev, main_dev, d.gi > 0);
+        lamina::core::OnDevice ds(d.dev, d.gi > 0);
         CK(cudaDeviceSynchronize());
     }
     ph[k] += ms_since(ph_t);
@@ -1382,7 +1382,7 @@ void Prompt::make_devs(const std::vector<int>& tier_devs) {
     all.insert(all.end(), tier_devs.begin(), tier_devs.end());
     const size_t plan_n = PR * K * 6 + 16384;
     for (size_t i = 0; i < all.size(); ++i) {
-        lamina::core::DeviceScope ds(all[i], main_dev, i > 0);
+        lamina::core::OnDevice ds(all[i], i > 0);
         MoeDev d;
         d.gi = (int) i;
         d.dev = all[i];
@@ -1431,11 +1431,11 @@ double Prompt::place_streamer() {
             }
     }
     {
-        lamina::core::DeviceScope ds(devs[(size_t) streamer].dev, main_dev, streamer > 0);
+        lamina::core::OnDevice ds(devs[(size_t) streamer].dev, streamer > 0);
         for (uint8_t*& s : devs[(size_t) streamer].stage) s = dalloc<uint8_t>((size_t) kStage * stage_bytes + 4096);
     }
     for (const MoeDev& d : devs) {
-        lamina::core::DeviceScope ds(d.dev, main_dev, d.gi > 0);
+        lamina::core::OnDevice ds(d.dev, d.gi > 0);
         CK(cudaDeviceSynchronize());
     }
     return best;

@@ -1,5 +1,7 @@
 #include "lamina/core/vmm.hpp"
 
+#include "lamina/core/cuda_host.hpp"
+
 #include <cuda.h>
 #include <cuda_runtime.h>
 
@@ -117,12 +119,11 @@ void vmm_peer(int owner, int reader, bool on) {
     }
     if (it != g.readers.end()) return;
     g.readers.emplace_back(owner, reader);
-    int cur = 0;
-    if (cudaGetDevice(&cur) != cudaSuccess) cur = -1;
-    (void) cudaSetDevice(owner);
-    for (VmmRange* r : g.ranges)
-        if (r->dev_ == owner) r->grant_mapped(reader);
-    if (cur >= 0) (void) cudaSetDevice(cur);
+    {
+        const OnDevice at(owner, true, -1);   // (none restored where the current one cannot be read)
+        for (VmmRange* r : g.ranges)
+            if (r->dev_ == owner) r->grant_mapped(reader);
+    }
     (void) cudaGetLastError();
 }
 uint64_t vmm_granularity() { return api().ok ? api().gran : 0; }

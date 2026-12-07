@@ -451,7 +451,7 @@ int32_t Engine::pick_draft(const float* lg_d, double& joint) {
 }
 
 void Engine::upload_table(Layer& l, int gi) {
-    lamina::core::DeviceScope ds(gpus[(size_t) gi].dev, main_dev, gi > 0);
+    lamina::core::OnDevice ds(gpus[(size_t) gi].dev, gi > 0);
     SlotSet& s = l.held[(size_t) gi];
     for (size_t at = 0; at < s.slot_of.size(); at += 512) {   // by a kernel: the copy engine has the slots' copies
         hy4k::SlotTable t;
@@ -465,7 +465,7 @@ void Engine::upload_table(Layer& l, int gi) {
 void Engine::door_launch(int n_seg, int T) {
     for (size_t gi = 1; gi < gpus.size(); ++gi) {
         Gpu& gp = gpus[gi];
-        lamina::core::DeviceScope ds(gp.dev, main_dev);
+        lamina::core::OnDevice ds(gp.dev);
         if (!gp.door) gp.door = hmapped<uint32_t>(128, &gp.door_d);
         CK(cudaStreamSynchronize(gp.st));   // the last forward's shares done: their doorbells down
         for (int s = 0; s < n_seg; ++s) reinterpret_cast<volatile uint32_t*>(gp.door)[s] = 0u;
@@ -493,7 +493,7 @@ void Engine::warm_streams() {
     if (warm_ms <= 0) return;
     warm_st.assign(gpus.size(), nullptr);
     for (size_t gi = 0; gi < gpus.size(); ++gi) {
-        lamina::core::DeviceScope ds(gpus[gi].dev, main_dev, gi > 0);
+        lamina::core::OnDevice ds(gpus[gi].dev, gi > 0);
         int lo = 0, hi = 0;
         CK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
         warm_st[gi] = stream_new(cudaStreamNonBlocking, lo);
@@ -505,7 +505,7 @@ void Engine::warm_up() {
     if (warm_ms <= 0 || warm_st.size() < gpus.size()) return;
     if (served && ms_since(last_end) < 1000.0) return;   // back to back: at speed already
     for (size_t gi = 0; gi < gpus.size(); ++gi) {
-        lamina::core::DeviceScope ds(gpus[gi].dev, main_dev, gi > 0);
+        lamina::core::OnDevice ds(gpus[gi].dev, gi > 0);
         hy4k::k_keep<<<1, 32, 0, warm_st[gi]>>>((unsigned long long) warm_ms * 1000000ull);
     }
     ++warmed;
@@ -950,7 +950,7 @@ void Prompt::enqueue(MoeDev& d, Layer& l, int T, int hf, int r0) {
     const auto& g = m->g;
     const int Ld = (int) g.n_latent;
     DevPlan& dp = ps[hf].plans[(size_t) d.gi];
-    lamina::core::DeviceScope ds(d.dev, main_dev, d.gi > 0);
+    lamina::core::OnDevice ds(d.dev, d.gi > 0);
     int32_t* plan_h = hf ? d.plan_h2 : d.plan_h;
     float* acc = d.gi > 0 ? d.acc : d.acc + (size_t) r0 * Ld;   // a tier's from its row 0 (a half at a time)
     std::memcpy(plan_h, dp.P.data(), dp.P.size() * 4);
