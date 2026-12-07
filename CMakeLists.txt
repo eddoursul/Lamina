@@ -986,6 +986,11 @@ if(LAMINA_ENABLE_CUDA)
   add_library(lamina_safetensors STATIC src/core/safetensors.cpp)
   target_include_directories(lamina_safetensors PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(lamina_safetensors PRIVATE nlohmann)
+  if(LAMINA_BUILD_TESTS)   # its header's checks (CPU only)
+    add_executable(safetensors_test tests/core/safetensors_test.cpp)
+    target_link_libraries(safetensors_test PRIVATE lamina_safetensors)
+    add_test(NAME safetensors_test COMMAND safetensors_test)
+  endif()
 
   # Hy4-flash (GGUF architecture hy_v4_flash): its own engine path, a library `lamina-engine` switches to for such a
   # model as it does for Qwen3.6, and lamina-hy4 wraps on its own.  Fast math as ggml-cuda (llama.cpp's PR, the
@@ -1242,7 +1247,8 @@ if(LAMINA_BUILD_TESTS)
              adaptive_policy_test adaptive_guard_test transfer_policy_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test conversation_cache_test disk_tier_test
              control_vector_test hy4_file_check_test mtp_tensors_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test pack_hadamard_test
              arena_read_test tokens_file_test vision_records_test deterministic_adapt_help platform_memory_test
-             platform_spill_test platform_workers_test pretokenize_parity tokenizer_test sha256_base64_test
+             platform_spill_test platform_workers_test safetensors_test pretokenize_parity tokenizer_test
+             sha256_base64_test
              ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test media_formats_test http_fresh_test
              engine_peer_test prometheus_test
              cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test prefill_budget_test)
