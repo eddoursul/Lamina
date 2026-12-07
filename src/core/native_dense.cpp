@@ -92,12 +92,8 @@ std::string ShardDirectory::check(const lamina::GgufFile& gguf) {
                (architecture && architecture->s != first_arch_)) {
         return "native dense: additional shard must match the architecture-validated first shard's split metadata";
     }
-    std::vector<uint64_t> offsets;
-    for (const auto& tensor : gguf.tensors()) offsets.push_back(tensor.offset);
-    std::sort(offsets.begin(), offsets.end());
-    if (std::adjacent_find(offsets.begin(), offsets.end()) != offsets.end())
-        return "native dense: tensor payload offsets overlap";
-    // every directory span, the tensors not uploaded too: an ignored tensor must not overlap the matrix after it
+    // every directory span inside the file, the tensors not uploaded too (the reader refused spans that overlap when it
+    // opened the file)
     const uint64_t payload = gguf.file_size() - gguf.data_start();
     for (const auto& tensor : gguf.tensors()) {
         int block_elements = 0, block_bytes = 0;
@@ -116,9 +112,6 @@ std::string ShardDirectory::check(const lamina::GgufFile& gguf) {
         const uint64_t bytes = blocks * (uint64_t) block_bytes;
         if (tensor.offset > payload || bytes > payload - tensor.offset)
             return "native dense: truncated payload " + tensor.name;
-        const auto next = std::upper_bound(offsets.begin(), offsets.end(), tensor.offset);
-        if (next != offsets.end() && bytes > *next - tensor.offset)
-            return "native dense: overlapping payload " + tensor.name;
     }
     return {};
 }
