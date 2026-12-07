@@ -201,6 +201,11 @@ int GenerateMode::decode() {
     mem_mark("the verifier and the drafter's binding");
     ver.set_host_rows(!o.window_hashes.empty());
     eng.hook_verifier(ver);
+    // every window's graph and the draft layer's, captured before the decode's clock runs
+    if (!ver.capture_all(err) || (use_mtp && !mtp.capture_all(err))) {
+        std::fprintf(stderr, "lamina: %s\n", err.c_str());
+        return 1;
+    }
     const int64_t pcie0 = drive.d.pcie_experts;
     if (rv.prefill_chunk > 0 && n_prompt > 1) add_prompt_usage(drive.d.usage, prefill.routed(), g.n_expert);
     const int W = o.max_window();

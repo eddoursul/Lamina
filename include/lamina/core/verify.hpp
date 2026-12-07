@@ -91,9 +91,9 @@ public:
 
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows follow `ss.ple_prev` and the tokens: read while layer 0 runs (the graph waits for them before
-    /// layer 1), unless `ple_ahead` already started them.  Captures the T-token graph on first use.  A window that
-    /// fails once launched is released (its graph's waits pass until it ends), and the sequence state is lost: from
-    /// then on `run` and `commit` refuse.
+    /// layer 1), unless `ple_ahead` already started them.  The graphs are `capture_all`'s.  A window that fails once
+    /// launched is released (its graph's waits pass until it ends), and the sequence state is lost: from then on
+    /// `run` and `commit` refuse.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     /// Starts reading the PLE rows of the next window's token t (0, 1, ... in order, after `commit`): `run` takes
     /// them if its token t, and the ones before it, are these.  For the drafts, while the draft layer runs.
@@ -214,8 +214,8 @@ public:
         watch_user_ = user;
     }
 
-    /// Every window size's graph and the commit's, captured and uploaded now, not at their first window: the
-    /// instantiates and the kernels they load take VRAM, which a start then counts.  After the hooks above are set.
+    /// Every window size's graph and the commit's, captured and uploaded: after the hooks above are set, before the
+    /// first `run` (the instantiates and the kernels they load take VRAM, which a start then counts).
     bool capture_all(std::string& err);
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0, ms_predict = 0;
@@ -228,6 +228,17 @@ private:
     bool capture(int T, std::string& err);
     bool capture_commit(std::string& err);
     class WindowRecorder;   // one window size's graph, as captured (verify.cpp)
+    class WindowRun;        // one window's host side, launched and served (verify.cpp)
+    /// A window's token groups: one, or two in a split window (set_split), [0, (T + 1) / 2) and the rest, each with
+    /// its share of the staging blobs
+    struct TokenGroups {
+        int n = 1;
+        int begin[2] = {}, end[2] = {};
+        int64_t staging_blobs() const { return n == 2 ? kStagingBlobs / 2 : kStagingBlobs; }
+    };
+    TokenGroups token_groups(int T) const;
+    /// Whether layer `l` of a window of `n_groups` token groups predicts the next layer's experts (set_predict)
+    bool predicts(int64_t l, int n_groups) const;
 
     lamina::kernels::SamplerParams sampling_ = [] {
         lamina::kernels::SamplerParams s;
@@ -325,7 +336,6 @@ private:
     void set_plan_slot(int grp);
     bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
     bool pcie_share_ = true;
-    int groups_[lamina::kernels::kVerifyMaxT + 1] = {};   // a window size's token groups
     // the layers the pool takes the router's Q8_K rows (io_.xk), and its q8_1 rows (io_.xq1: pool_takes_q8_1)
     std::vector<uint8_t> xk_layer_, x1_layer_;      // x1_layer_: the pool takes the q8_1 rows (pool_takes_q8_1)
     float* xr_ = nullptr;                           // Hadamard-folded layers: the FFN input rotated (T rows)

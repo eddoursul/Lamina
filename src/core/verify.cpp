@@ -540,7 +540,7 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
 
 // ================================ THE WINDOW, AS CAPTURED ================================
 //
-// The split window: with `groups_ == 2` the window's tokens are cut into two groups A = [0, T/2 up) and
+// The split window: with two token groups (token_groups) the window's tokens are cut into A = [0, T/2 up) and
 // B = the rest, and the stream is ordered
 //
 //     pre(0,A) pre(0,B) | post(0,A) pre(1,A) | post(0,B) pre(1,B) | post(1,A) pre(2,A) | ...
@@ -574,7 +574,7 @@ private:
     // its gates their running average over the windows), and on a side branch forked after the read the next layer's
     // router runs on it with that layer's logit bias.  When learning, the FFN read of a layer the previous one
     // predicts keeps its gates' average, and the layer corrects its bias by its own logits on that branch.
-    bool predicts(int64_t l) const { return ver.predict_ != nullptr && G == 1 && l + 1 < g.n_layers; }
+    bool predicts(int64_t l) const { return ver.predicts(l, G); }
     bool corrects(int64_t l) const { return ver.learn_ && l > 0 && predicts(l - 1); }
     bool branches(int64_t l) const { return predicts(l) || corrects(l); }
 
@@ -612,8 +612,8 @@ private:
     const uint64_t gdn_floats;
     const int64_t HS, TS;
     const bool ple_on;
-    const int G;                // token groups: 2 in a split window
-    const int tb_[2], te_[2];   // each group's tokens [tb, te)
+    const TokenGroups tg;   // the window's token groups (G of them: 2 in a split window)
+    const int G;
     // the PLE block's key and value projections read only the window's PLE rows: on a branch from the window's start,
     // beside layer 0 (from jesdga95/basalt 2ad5813), for every token at once (each row's bits as in its own call);
     // layer 1 joins it
@@ -631,9 +631,8 @@ Verifier::WindowRecorder::WindowRecorder(Verifier& owner, int window, cudaStream
       gdn_floats((uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                  (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1)),
       HS((int64_t) NG_HIST * g.hc_dim()), TS((s.idx_block - 1) * ID), ple_on(ss.ple.ready()),
-      G((owner.split_ && T >= 2) ? 2 : 1), tb_{0, (T + 1) / 2}, te_{G == 2 ? (T + 1) / 2 : T, T},
-      ple_beside(ple_on && ss.ple.w.key_bf16 != nullptr), beside(G == 1), gdn_idx((size_t) g.n_layers, -1),
-      qsa_idx((size_t) g.n_layers, -1) {
+      tg(owner.token_groups(window)), G(tg.n), ple_beside(ple_on && ss.ple.w.key_bf16 != nullptr), beside(G == 1),
+      gdn_idx((size_t) g.n_layers, -1), qsa_idx((size_t) g.n_layers, -1) {
     int64_t qi = 0, gi = 0;
     for (int64_t l = 0; l < g.n_layers; ++l) {
         if (is_qsa_layer(g, l)) qsa_idx[(size_t) l] = qi++;
@@ -710,7 +709,7 @@ void Verifier::WindowRecorder::embeddings() {
 // beside the router and the routed experts (joined before the combine); in a split window inline.  It ends with
 // its down projection: the combine applies its scalar gate, whose logits come from a branch of their own.
 bool Verifier::WindowRecorder::shared(int64_t l, int grp) {
-    const int tb = tb_[grp], te = te_[grp], n = te - tb;
+    const int tb = tg.begin[grp], te = tg.end[grp], n = te - tb;
     const FlashLayer& L = ver.layers_[(size_t) l];
     const WeightRef *wgi = L.sh_router, *wsg = L.sh_gate, *wsu = L.sh_up, *wsd = L.sh_down;
     if (!native_of(wsg, L.name(L.sh_gate), err) || !native_of(wsu, L.name(L.sh_up), err) ||
@@ -750,7 +749,7 @@ bool Verifier::WindowRecorder::shared(int64_t l, int grp) {
 
 // ---------------------------------------------------------------- pre(l, group): up to the ring
 bool Verifier::WindowRecorder::pre(int64_t l, int grp) {
-    const int tb = tb_[grp];
+    const int tb = tg.begin[grp];
     stamp(l, kAtStart, cs);
     const FlashLayer& L = ver.layers_[(size_t) l];
     // the previous layer's FFN write, folded into this layer's first read (a control vector after it applied it)
@@ -778,7 +777,7 @@ bool Verifier::WindowRecorder::pre(int64_t l, int grp) {
 // a token group's HC read of one half, the previous half's write folded in when `apply`
 void Verifier::WindowRecorder::hc_read(int grp, const HcWeights& w, bool apply, float* inj_prev, float* inj_out,
                                        float* gate_ema, const float* est_norm, const float* est_gates) {
-    const int tb = tb_[grp], te = te_[grp], n = te - tb;
+    const int tb = tg.begin[grp], te = tg.end[grp], n = te - tb;
     FusedGrArgs fa[kFusedGrMaxT];
     for (int t = tb; t < te; ++t) {
         FusedGrArgs& a = fa[t - tb];
@@ -829,7 +828,7 @@ void Verifier::WindowRecorder::proj(const WeightRef* w, const float* x, float* y
 
 // layer 1's PLE block over a group's tokens, the previous layer's write first when it is pending
 bool Verifier::WindowRecorder::ple_block(int grp, bool pending) {
-    const int tb = tb_[grp], te = te_[grp], n = te - tb;
+    const int tb = tg.begin[grp], te = tg.end[grp], n = te - tb;
     if (grp == 0 && ple_beside) {
         if (!wait(ver.plejoin_)) return false;
     } else if (grp == 0) {   // the host reads the rows while layer 0 runs
@@ -858,7 +857,7 @@ bool Verifier::WindowRecorder::ple_block(int grp, bool pending) {
 }
 
 bool Verifier::WindowRecorder::gdn(const FlashLayer& L, int grp, float* xm) {
-    const int tb = tb_[grp], te = te_[grp], n = te - tb;
+    const int tb = tg.begin[grp], te = tg.end[grp], n = te - tb;
     const WeightRef *wqkv = L.qkv, *wg = L.gate, *wout = L.ssm_out, *wa = L.alpha, *wb = L.beta, *wc = L.conv,
                     *wnm = L.ssm_norm, *wdt = L.dt, *wsa = L.ssm_a;
     if (!native_of(wqkv, L.name(L.qkv), err) || !native_of(wg, L.name(L.gate), err) ||
@@ -897,7 +896,7 @@ bool Verifier::WindowRecorder::gdn(const FlashLayer& L, int grp, float* xm) {
 }
 
 bool Verifier::WindowRecorder::qsa(const FlashLayer& L, int grp, float* xm) {
-    const int tb = tb_[grp], n = te_[grp] - tb;
+    const int tb = tg.begin[grp], n = tg.end[grp] - tb;
     const int64_t qi = qsa_idx[(size_t) L.layer];
     const QsaState& st = ss.qsa_states[qi];
     const WeightRef *wik = L.idx_k, *wq = L.q, *wk = L.k, *wv = L.v, *wo = L.attn_out, *wiq = L.idx_q, *wqn = L.q_norm,
@@ -966,7 +965,7 @@ bool Verifier::WindowRecorder::qsa(const FlashLayer& L, int grp, float* xm) {
 // then dispatched first, and run beside its routing, the ring and the hit plan
 bool Verifier::WindowRecorder::router(const FlashLayer& L, int grp, float* xm) {
     const int64_t l = L.layer;
-    const int tb = tb_[grp], n = te_[grp] - tb;
+    const int tb = tg.begin[grp], n = tg.end[grp] - tb;
     if (beside && cudaEventRecord(ver.efork_, cs) != cudaSuccess) {
         err = "verify: the FFN read's branches could not fork";
         return false;
@@ -1020,7 +1019,7 @@ bool Verifier::WindowRecorder::router(const FlashLayer& L, int grp, float* xm) {
 // wait for the CPU's rows, each on a branch beside the routed experts; then the branches forked after the FFN
 // read: the shared expert, and the next layer's prediction
 bool Verifier::WindowRecorder::ring_branches(int64_t l, int grp) {
-    const int tb = tb_[grp], n = te_[grp] - tb;
+    const int tb = tg.begin[grp], n = tg.end[grp] - tb;
     if (ver.n_tiers_ > 0 && cudaEventRecord(ver.g2fork_, cs) != cudaSuccess) {
         err = "verify: a branch could not fork";
         return false;
@@ -1090,7 +1089,7 @@ bool Verifier::WindowRecorder::ring_branches(int64_t l, int grp) {
 
 // ---------------------------------------------------------------- post(l, group): experts, combine
 bool Verifier::WindowRecorder::post(int64_t l, int grp) {
-    const int tb = tb_[grp], te = te_[grp], n = te - tb;
+    const int tb = tg.begin[grp], te = tg.end[grp], n = te - tb;
     const uint32_t ring = (uint32_t) (l * G + grp + 1);
     const int64_t cap = (int64_t) n * K, capx = (int64_t) ver.max_t_ * K;
     struct Plan {   // a plan block's fields (`init`)
@@ -1150,7 +1149,7 @@ bool Verifier::WindowRecorder::post(int64_t l, int grp) {
         pcie = plan_at(pl);
         wait_flag_ge(ver.io_.flagB.d + grp, ring, cs);   // it is in staging (DMA) or mapped
         if (ver.sink_.pcie_mode == 2) {                  // stage it with a copy kernel, then point at staging
-            const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+            const int64_t per = tg.staging_blobs();
             uint8_t* stage = ver.staging_ + (size_t) (grp * per) * lay.max_blob;
             fetch_blobs(pcie.ptr2, pcie.counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
             rebase_ptrs((unsigned long long*) pcie.ptr2, pcie.counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
@@ -1255,7 +1254,6 @@ bool Verifier::WindowRecorder::head() {
 }
 
 bool Verifier::WindowRecorder::record() {
-    ver.groups_[T] = G;
     stamp(g.n_layers, kAtInputs, cs);
     if (!inputs() || !ple_branch()) return false;
     embeddings();
@@ -1340,33 +1338,162 @@ bool Verifier::capture_commit(std::string& err) {
     return capture_graph(cs_, commit_exec_, "verify: the commit", err, record, "verify_commit");
 }
 
-bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
-                   std::string& err) {
-    if (released_) {
-        err = kReleased;
+// ================================ A WINDOW, RUN ================================
+//
+// The host's side of one window: its inputs staged and its graph launched; then ring by ring (a layer's token group,
+// its router done) the pool served, the PCIe and GPU tier shares published or left empty and the flags raised that the
+// graph waits for, the next layer's prediction handed on; the last layer's GPU tier rows waited for; the head
+// finished.  A failure once launched releases the window (release()).
+class Verifier::WindowRun {
+public:
+    WindowRun(Verifier& owner, int window, int64_t first, std::string& error);
+    /// The window of `tokens`, `out[t]` the pick after token t; false, with `err` set, when it failed.
+    bool run(const int32_t* tokens, PoolMultiFn pool, void* user, int32_t* out);
+
+private:
+    /// Per GPU tier, a pool whose rows came after the CPU's: the host time until they were in (ms_late2, late2).
+    class Lateness {
+    public:
+        Lateness(int n_tiers, double* ms) : n_(n_tiers), ms_(ms) {}
+        /// Tier t's rows of ring `want` are behind the CPU's: timed from now (its timing of a split window's other
+        /// token group ends here)
+        void start(int t, const volatile uint32_t* flag, uint32_t want) {
+            settle(t, true);
+            flag_[t] = flag;
+            want_[t] = want;
+            at_[t] = Clock::now();
+        }
+        /// The tiers whose rows are in end their timing; `now`: every one does
+        void settle(bool now) {
+            for (int t = 0; t < n_; ++t) settle(t, now);
+        }
+        bool any() const {
+            for (int t = 0; t < n_; ++t)
+                if (flag_[t] != nullptr) return true;
+            return false;
+        }
+
+    private:
+        void settle(int t, bool now) {
+            if (flag_[t] != nullptr && (now || *flag_[t] >= want_[t])) {
+                ms_[t] += ms_since(at_[t]);
+                flag_[t] = nullptr;
+            }
+        }
+        const int n_;
+        double* const ms_;
+        const volatile uint32_t* flag_[kMaxGpuTiers] = {};
+        uint32_t want_[kMaxGpuTiers] = {};
+        Clock::time_point at_[kMaxGpuTiers] = {};
+    };
+    enum class Spun { Ready, Failed, TimedOut };
+    /// Spins until `ready()`, the late tiers' times settled meanwhile: Failed once `poll()`, asked every
+    /// kLayerQueryUs, gives up (`err` set), TimedOut once `limit` has passed.
+    template <class Ready, class Poll> Spun spin_until(Ready ready, Clock::duration limit, Poll poll);
+    static bool no_poll() { return true; }
+
+    void stage(const int32_t* tokens);
+    bool collect_ple();
+    bool wait_ring(uint32_t want, int64_t l);
+    void serve_ring(int64_t l, int grp, uint32_t want, PoolMultiFn pool, void* user);
+    void take_prediction(int64_t l);
+    bool drain();
+    bool finish_head(int32_t* out);
+    bool release();
+    bool tiers_in(uint32_t want) const;   // every GPU tier's rows of ring `want`
+
+    Verifier& v;
+    const ModelGeometry& g;
+    SessionState& ss;
+    const int T;
+    const int64_t pos0;
+    std::string& err;
+    const TokenGroups tg;
+    const int64_t rings;   // a layer's token group each
+    // the flags this thread raises for the graph's waits: the CPU's rows, the PCIe share's, its staging's two token
+    // groups, the PLE rows, each GPU tier's per group (set to 0 for the window; to their top by release())
+    static constexpr int kHostFlags = 5 + 2 * kMaxGpuTiers;
+    uint32_t* flags[kHostFlags] = {};
+    Lateness late;
+};
+
+Verifier::WindowRun::WindowRun(Verifier& owner, int window, int64_t first, std::string& error)
+    : v(owner), g(*owner.g_), ss(*owner.ss_), T(window), pos0(first), err(error), tg(owner.token_groups(window)),
+      rings(g.n_layers * tg.n), late(owner.n_tiers_, owner.ms_late2) {
+    int n = 0;
+    for (uint32_t* f : {v.io_.flag.h, v.io_.flagA.h, v.io_.flagB.h, v.io_.flagB.h + 1, v.io_.pleflag.h}) flags[n++] = f;
+    for (int grp = 0; grp < 2; ++grp)
+        for (int t = 0; t < kMaxGpuTiers; ++t) flags[n++] = v.tier_flag(grp, t);
+}
+
+template <class Ready, class Poll>
+Verifier::WindowRun::Spun Verifier::WindowRun::spin_until(Ready ready, Clock::duration limit, Poll poll) {
+    const Clock::time_point t0 = Clock::now();
+    Clock::time_point asked = t0;
+    for (uint32_t spins = 0; !ready();) {
+        late.settle(false);
+        platform::cpu_relax();
+        if ((++spins & 1023u) != 0) continue;
+        const Clock::time_point now = Clock::now();
+        if (now - asked > std::chrono::microseconds(kLayerQueryUs)) {
+            asked = now;
+            if (!poll()) return Spun::Failed;
+        }
+        if (now - t0 > limit) return Spun::TimedOut;
+    }
+    return Spun::Ready;
+}
+
+bool Verifier::WindowRun::run(const int32_t* tokens, PoolMultiFn pool, void* user, int32_t* out) {
+    VDBG("staging\n");
+    stage(tokens);
+    VDBG("staged; launching\n");
+    const cudaError_t le = cudaGraphLaunch(v.exec_[T], v.cs_);
+    if (le != cudaSuccess || cudaEventRecord(v.done_, v.cs_) != cudaSuccess) {
+        err = std::string("verify: launch: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
-    if (T < 1 || T > max_t_) {
-        err = "verify: window size out of range";
-        return false;
+    (void) cudaStreamQuery(v.cs_);
+    VDBG("launched\n");
+    if (!collect_ple()) return release();
+    for (int64_t k = 0; k < rings; ++k) {
+        const int64_t l = k / tg.n;
+        const int grp = (int) (k % tg.n);
+        const uint32_t want = (uint32_t) (k + 1);
+        const Clock::time_point a = Clock::now();
+        if (!wait_ring(want, l)) return release();
+        const Clock::time_point b = Clock::now();
+        VDBG("layer %lld rang\n", (long long) l);
+        serve_ring(l, grp, want, pool, user);
+        v.ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
+        v.ms_pool += ms_since(b);
+        for (int t = 0; t < v.n_tiers_; ++t)
+            if (*(volatile uint32_t*) v.sink_.tier_flag[t] < want) {
+                late.start(t, v.sink_.tier_flag[t], want);
+                ++v.late2[t];
+            }
+        if (v.tail_ != nullptr && k + 1 == rings) v.tail_(v.tail_user_);
+        if (v.predicts(l, tg.n)) take_prediction(l);
+        // a guarded tier's pump never runs while a GPU tier is behind: its enqueue can block on a GPU that is spinning
+        // on the tier's flag, and this thread is what launches that tier's next graph (deadlock)
+        if (v.rows_in_ != nullptr && k + 1 < rings && (!v.rows_after_tiers_ || tiers_in(want)))
+            v.rows_in_(v.rows_user_, l);
     }
-    const ModelGeometry& g = *g_;
-    SessionState& ss = *ss_;
-    if (pos0 + T > ss.qsa_states[0].max_cells) {
-        err = "verify: the window runs past the context";
-        return false;
-    }
-    if (!capture(T, err) || !capture_commit(err)) return false;
-    VDBG("captured; staging\n");
+    if (!drain()) return release();
+    return finish_head(out);
+}
+
+// the window's inputs in mapped staging: its tokens, their steps and positions, the PLE rows' reads, the residency it
+// decides the main GPU's hits by; the host's flags lowered
+void Verifier::WindowRun::stage(const int32_t* tokens) {
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = lamina::kernels::qsa_shapes(g);
     for (int t = 0; t < T; ++t) {
-        io_.tok.h[t] = tokens[t];
-        qsa_step_fill(io_.step.h + t * kStepCount, pos0 + t, s);
-        for (int64_t h = 0; h < g.n_head; ++h) io_.pos.h[t * g.n_head + h] = (int32_t) (pos0 + t);
+        v.io_.tok.h[t] = tokens[t];
+        qsa_step_fill(v.io_.step.h + t * kStepCount, pos0 + t, s);
+        for (int64_t h = 0; h < g.n_head; ++h) v.io_.pos.h[t * g.n_head + h] = (int32_t) (pos0 + t);
     }
-    const bool ple_on = ss.ple.ready();
-    if (ple_on) {   // the reads start here unless ple_ahead started them
+    if (ss.ple.ready()) {   // the reads start here unless ple_ahead started them
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
         for (int t = 0; t < T; ++t) {
             uint32_t rows[PLE_N_HEADS];
@@ -1377,256 +1504,232 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
     }
     // the residency this window decides the main GPU's hits by, and the pool reads (`residency`)
-    std::memcpy(io_.res.h, hits_.res, (size_t) (g.n_layers * g.n_expert) * sizeof(int32_t));
-    // the flags this thread raises for the graph's waits: the CPU's rows, the PCIe share's, its staging's two token
-    // groups, the PLE rows, each GPU tier's per group (set to 0 for the window; to their top by release())
-    uint32_t* host_flags[5 + 2 * kMaxGpuTiers] = {io_.flag.h, io_.flagA.h, io_.flagB.h, io_.flagB.h + 1, io_.pleflag.h};
-    int n_host_flags = 5;
-    for (int grp = 0; grp < 2; ++grp)
-        for (int t = 0; t < kMaxGpuTiers; ++t) host_flags[n_host_flags++] = tier_flag(grp, t);
-    for (int i = 0; i < n_host_flags; ++i) *(volatile uint32_t*) host_flags[i] = 0;
-    *(volatile uint32_t*) io_.seq.h = 0;   // (the graph's)
-    *(volatile uint32_t*) io_.pseq.h = 0;
-    for (uint32_t& r : sink_.tier_ring) r = 0;
+    std::memcpy(v.io_.res.h, v.hits_.res, (size_t) (g.n_layers * g.n_expert) * sizeof(int32_t));
+    for (uint32_t* f : flags) *(volatile uint32_t*) f = 0;
+    *(volatile uint32_t*) v.io_.seq.h = 0;   // (the graph's)
+    *(volatile uint32_t*) v.io_.pseq.h = 0;
+    for (uint32_t& r : v.sink_.tier_ring) r = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    last_t_ = T;
-    last_pos0_ = pos0;
-    for (int t = 0; t < T; ++t) last_tokens_[t] = tokens[t];
-    ms_host += ms_since(t0);
-    VDBG("staged; launching\n");
-    const cudaError_t le = cudaGraphLaunch(exec_[T], cs_);
-    if (le != cudaSuccess || cudaEventRecord(done_, cs_) != cudaSuccess) {
-        err = std::string("verify: launch: ") + cudaGetErrorString(cudaGetLastError());
-        return false;
+    v.last_t_ = T;
+    v.last_pos0_ = pos0;
+    for (int t = 0; t < T; ++t) v.last_tokens_[t] = tokens[t];
+    v.ms_host += ms_since(t0);
+}
+
+// the PLE rows, before layer 1: the graph waits for their flag, raised even when a read failed
+bool Verifier::WindowRun::collect_ple() {
+    if (!ss.ple.ready()) return true;
+    const Clock::time_point tp = Clock::now();
+    bool ok = true;
+    for (int t = 0; t < T && ok; ++t) ok = ss.ple.table->ahead_collect(t, v.io_.ple.h + (size_t) t * g.n_embd, err);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    platform::device_store_fence();
+    *(volatile uint32_t*) v.io_.pleflag.h = 1;
+    v.ms_host += ms_since(tp);
+    return ok;
+}
+
+// the graph's count of rings reaching `want` (layer l's), a fault of the window's stream or of a tier ending the wait
+// with its reason
+bool Verifier::WindowRun::wait_ring(uint32_t want, int64_t l) {
+    const volatile uint32_t* const seq = v.io_.seq.h;
+    const Spun s = spin_until(
+        [&] { return *seq >= want; }, std::chrono::seconds(kLayerTimeoutS),
+        [&] {
+            const cudaError_t q = cudaStreamQuery(v.cs_);
+            if (q != cudaErrorNotReady && *seq < want) {
+                err = kVerifyNeverRang + std::to_string(l) + " (" +
+                      (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
+                return false;
+            }
+            return v.watch_ == nullptr || v.watch_(v.watch_user_, err);
+        });
+    if (s == Spun::TimedOut) err = kVerifyTimedOut + std::to_string(l);
+    if (s != Spun::Ready) return false;
+    platform::device_load_fence();   // (the layer's rows, ids and weights, which the GPU wrote before the count)
+    return true;
+}
+
+// ring `want`, layer l's token group grp: the pool's rows, an empty PCIe or GPU tier share where none went out, the
+// CPU's flag raised
+void Verifier::WindowRun::serve_ring(int64_t l, int grp, uint32_t want, PoolMultiFn pool, void* user) {
+    GpuPlanSink& sink = v.sink_;
+    v.cur_layer_ = want - 1;
+    v.cur_group_ = grp;
+    v.set_plan_slot(grp);
+    const int tb = tg.begin[grp], n = tg.end[grp] - tg.begin[grp];
+    for (int t = 0; t < v.n_tiers_; ++t)   // a tier with peer access: its rows into the group's own on the GPU
+        sink.tier_out[t] = v.tier_peer_[t] ? v.hit_out_ + (size_t) tb * (size_t) ss.k * (size_t) g.n_embd : nullptr;
+    sink.x1 = v.io_.xq1.h + (size_t) tb * (size_t) (g.n_embd / 32) * kQ8_1Bytes;
+    // the rows the pool takes and their stride, chosen together
+    sink.xk = nullptr;
+    sink.xk_stride = v.xk_stride_;
+    if (v.xk_layer_[(size_t) l]) {
+        sink.xk = v.io_.xk.h + (size_t) tb * (size_t) v.xk_stride_;
+    } else if (v.x1_layer_[(size_t) l]) {
+        sink.xk = sink.x1;
+        sink.xk_stride = (g.n_embd / 32) * kQ8_1Bytes;
     }
-    (void) cudaStreamQuery(cs_);
-    VDBG("launched\n");
-    // on a failure every wait of the graph passes, so it runs to its end before the next window resets the flags: the
-    // flags held at their top until it has ended (a GPU tier's share still under way stores its ring over its flag)
-    auto release = [&] {
-        for (int grp = 0; grp < 2; ++grp)
-            for (int i = 0; i < 4; ++i) io_.list2.h[grp * list2_stride_ + i] = 0;
+    if (pool != nullptr)
+        pool(user, v.io_.x.h + (size_t) tb * g.n_embd, v.io_.ids.h + (size_t) tb * ss.k, v.io_.w.h + (size_t) tb * ss.k,
+             n, ss.k, v.io_.ymiss.h + (size_t) tb * ss.k * g.n_embd, l);
+    VDBG("layer %lld served\n", (long long) l);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    platform::device_store_fence();
+    if (v.pcie_share_ && *(volatile uint32_t*) v.io_.flagA.h != want) {   // no PCIe share published: an empty one
+        sink.counts[0] = 0;
+        sink.counts[1] = 0;
+        sink.counts[2] = 0;
+        sink.start2[0] = 0;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         platform::device_store_fence();
-        release_flags(host_flags, n_host_flags, cs_);
-        released_ = true;
-        return false;
-    };
-    if (ple_on) {   // before layer 1: the graph waits for the flag, raised even when a read failed
-        const Clock::time_point tp = Clock::now();
-        bool ok = true;
-        for (int t = 0; t < T && ok; ++t) ok = ss.ple.table->ahead_collect(t, io_.ple.h + (size_t) t * g.n_embd, err);
+        *(volatile uint32_t*) v.io_.flagA.h = want;
+        raise_flag(v.io_.flagB.h + grp, want);
+    }
+    bool unsent = false;   // a tier's share did not go out (the pool failed): empty ones, each flag raised
+    for (int t = 0; t < v.n_tiers_; ++t) unsent = unsent || sink.tier_ring[t] != want;
+    if (unsent) {
+        for (int i = 0; i < 4; ++i) sink.gpu2_list[i] = 0;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         platform::device_store_fence();
-        *(volatile uint32_t*) io_.pleflag.h = 1;
-        ms_host += ms_since(tp);
-        if (!ok) return release();
+        for (int t = 0; t < v.n_tiers_; ++t)
+            if (sink.tier_ring[t] != want) *(volatile uint32_t*) sink.tier_flag[t] = want;
     }
-    volatile uint32_t* const seq = io_.seq.h;
-    volatile uint32_t* const flag = io_.flag.h;
-    const int G = groups_[T] > 0 ? groups_[T] : 1;
-    const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
-    // per GPU tier, a pool whose tier rows came after the CPU's: the host time until they were in
-    const volatile uint32_t* late_flag[kMaxGpuTiers] = {};
-    uint32_t late_want[kMaxGpuTiers] = {};
-    Clock::time_point late_at[kMaxGpuTiers] = {};
-    auto settle_tier = [&](int t, bool now) {
-        if (late_flag[t] != nullptr && (now || *late_flag[t] >= late_want[t])) {
-            ms_late2[t] += ms_since(late_at[t]);
-            late_flag[t] = nullptr;
-        }
-    };
-    auto settle = [&](bool now) {
-        for (int t = 0; t < n_tiers_; ++t) settle_tier(t, now);
-    };
-    auto any_late = [&] {
-        for (int t = 0; t < n_tiers_; ++t)
-            if (late_flag[t] != nullptr) return true;
-        return false;
-    };
-    // whether every GPU tier's rows of ring `want` are in
-    auto tiers_in = [&](uint32_t want) {
-        for (int t = 0; t < n_tiers_; ++t)
-            if (*(volatile uint32_t*) sink_.tier_flag[t] < want) return false;
-        return true;
-    };
-    for (int64_t k = 0; k < g.n_layers * G; ++k) {
-        const int64_t l = k / G;
-        const int grp = (int) (k % G);
-        const uint32_t want = (uint32_t) (k + 1);
-        const Clock::time_point a = Clock::now();
-        auto last_flush = a;
-        uint32_t spins = 0;
-        while (*seq < want) {
-            settle(false);
-            platform::cpu_relax();
-            if ((++spins & 1023u) != 0) continue;
-            const auto now = Clock::now();
-            if (now - last_flush > std::chrono::microseconds(kLayerQueryUs)) {
-                last_flush = now;
-                const cudaError_t q = cudaStreamQuery(cs_);
-                if (q != cudaErrorNotReady && *seq < want) {
-                    err = kVerifyNeverRang + std::to_string(l) + " (" +
-                          (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
-                    return release();
-                }
-                if (watch_ != nullptr && !watch_(watch_user_, err)) return release();
-            }
-            if (now - a > std::chrono::seconds(kLayerTimeoutS)) {
-                err = kVerifyTimedOut + std::to_string(l);
-                return release();
-            }
-        }
-        platform::device_load_fence();   // (the layer's rows, ids and weights, which the GPU wrote before the count)
-        const Clock::time_point b = Clock::now();
-        VDBG("layer %lld rang\n", (long long) l);
-        cur_layer_ = want - 1;
-        cur_group_ = grp;
-        set_plan_slot(grp);
-        const int tb = gtb[grp], n = gte[grp] - gtb[grp];
-        for (int t = 0; t < n_tiers_; ++t)   // a tier with peer access: its rows into the group's own on the GPU
-            sink_.tier_out[t] = tier_peer_[t] ? hit_out_ + (size_t) tb * (size_t) ss.k * (size_t) g.n_embd : nullptr;
-        sink_.x1 = io_.xq1.h + (size_t) tb * (size_t) (g.n_embd / 32) * kQ8_1Bytes;
-        // the rows the pool takes and their stride, chosen together
-        sink_.xk = nullptr;
-        sink_.xk_stride = xk_stride_;
-        if (xk_layer_[(size_t) l]) {
-            sink_.xk = io_.xk.h + (size_t) tb * (size_t) xk_stride_;
-        } else if (x1_layer_[(size_t) l]) {
-            sink_.xk = sink_.x1;
-            sink_.xk_stride = (g.n_embd / 32) * kQ8_1Bytes;
-        }
-        if (pool != nullptr)
-            pool(user, io_.x.h + (size_t) tb * g.n_embd, io_.ids.h + (size_t) tb * ss.k, io_.w.h + (size_t) tb * ss.k,
-                 n, ss.k, io_.ymiss.h + (size_t) tb * ss.k * g.n_embd, l);
-        VDBG("layer %lld served\n", (long long) l);
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        platform::device_store_fence();
-        if (pcie_share_ && *(volatile uint32_t*) io_.flagA.h != want) {   // no PCIe share published: an empty one
-            sink_.counts[0] = 0;
-            sink_.counts[1] = 0;
-            sink_.counts[2] = 0;
-            sink_.start2[0] = 0;
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            platform::device_store_fence();
-            *(volatile uint32_t*) io_.flagA.h = want;
-            raise_flag(io_.flagB.h + grp, want);
-        }
-        bool unsent = false;   // a tier's share did not go out (the pool failed): empty ones, each flag raised
-        for (int t = 0; t < n_tiers_; ++t) unsent = unsent || sink_.tier_ring[t] != want;
-        if (unsent) {
-            for (int i = 0; i < 4; ++i) sink_.gpu2_list[i] = 0;
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            platform::device_store_fence();
-            for (int t = 0; t < n_tiers_; ++t)
-                if (sink_.tier_ring[t] != want) *(volatile uint32_t*) sink_.tier_flag[t] = want;
-        }
-        *flag = want;
-        ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
-        ms_pool += ms_since(b);
-        for (int t = 0; t < n_tiers_; ++t)
-            if (*(volatile uint32_t*) sink_.tier_flag[t] < want) {
-                settle_tier(t, true);   // a split window's other token group
-                late_flag[t] = sink_.tier_flag[t];
-                late_want[t] = want;
-                late_at[t] = Clock::now();
-                ++late2[t];
-            }
-        if (tail_ != nullptr && k + 1 == g.n_layers * G) tail_(tail_user_);
-        // the next layer's prediction, published during this layer's pool, else microseconds later (its branch is
-        // joined before the next layer): waited for, so the experts the GPU tiers take never depend on timing
-        if (predict_ != nullptr && G == 1 && l + 1 < g.n_layers) {
-            const Clock::time_point c = Clock::now();
-            if (*(volatile uint32_t*) io_.pseq.h < (uint32_t) (l + 1)) {
-                ++predict_late;
-                while (*(volatile uint32_t*) io_.pseq.h < (uint32_t) (l + 1) &&
-                       Clock::now() - c < std::chrono::milliseconds(kPredictWaitMs)) {
-                    settle(false);
-                    platform::cpu_relax();
-                }
-            }
-            if (*(volatile uint32_t*) io_.pseq.h >= (uint32_t) (l + 1)) {
-                platform::device_load_fence();
-                const size_t half = (size_t) ((l + 1) & 1) * (size_t) max_t_ * (size_t) ss.k;
-                predict_(predict_user_, l + 1, io_.pids.h + half, io_.pw.h + half, T, ss.k);
-            }
-            ms_predict += ms_since(c);
-        }
-        // a guarded tier's pump never runs while a GPU tier is behind: its enqueue can block on a GPU that is spinning
-        // on the tier's flag, and this thread is what launches that tier's next graph (deadlock)
-        if (rows_in_ != nullptr && k + 1 < g.n_layers * G && (!rows_after_tiers_ || tiers_in(want)))
-            rows_in_(rows_user_, l);
+    *(volatile uint32_t*) v.io_.flag.h = want;
+}
+
+// the next layer's prediction, published during layer l's pool, else microseconds later (its branch is joined before
+// the next layer): waited for, so the experts the GPU tiers take never depend on timing
+void Verifier::WindowRun::take_prediction(int64_t l) {
+    const Clock::time_point c = Clock::now();
+    const volatile uint32_t* const pseq = v.io_.pseq.h;
+    const auto in = [&] { return *pseq >= (uint32_t) (l + 1); };
+    if (!in()) {
+        ++v.predict_late;
+        spin_until(in, std::chrono::milliseconds(kPredictWaitMs), no_poll);
     }
-    // the last layer's GPU tier rows: no later doorbell bounds the graph's wait for them, and a spin kernel left
-    // running when the engine ends can leave the GPU lost until a power cycle (upstream #267); a fault of the window's
-    // stream or of a tier ends the wait with its reason, as a layer's does
-    for (Clock::time_point w0 = Clock::now(), asked = w0; !tiers_in((uint32_t) (g.n_layers * G));) {
-        settle(false);
-        platform::cpu_relax();
-        const Clock::time_point now = Clock::now();
-        if (now - asked < std::chrono::microseconds(kLayerQueryUs)) continue;
-        asked = now;
-        if (const cudaError_t q = cudaStreamQuery(cs_); q != cudaSuccess && q != cudaErrorNotReady) {
-            err = std::string("verify: the last layer's GPU tier rows: ") + cudaGetErrorString(q);
+    if (in()) {
+        platform::device_load_fence();
+        const size_t half = (size_t) ((l + 1) & 1) * (size_t) v.max_t_ * (size_t) ss.k;
+        v.predict_(v.predict_user_, l + 1, v.io_.pids.h + half, v.io_.pw.h + half, T, ss.k);
+    }
+    v.ms_predict += ms_since(c);
+}
+
+// the last layer's GPU tier rows: no later doorbell bounds the graph's wait for them, and a spin kernel left running
+// when the engine ends can leave the GPU lost until a power cycle (upstream #267); a fault of the window's stream or
+// of a tier ends the wait with its reason, as a layer's does.  Then the last layer's late tiers, timed
+bool Verifier::WindowRun::drain() {
+    const Spun s =
+        spin_until([&] { return tiers_in((uint32_t) rings); }, std::chrono::milliseconds(kTailWaitMs),
+                   [&] {
+                       if (const cudaError_t q = cudaStreamQuery(v.cs_); q != cudaSuccess && q != cudaErrorNotReady) {
+                           err = std::string("verify: the last layer's GPU tier rows: ") + cudaGetErrorString(q);
+                           return false;
+                       }
+                       return v.watch_ == nullptr || v.watch_(v.watch_user_, err);
+                   });
+    if (s == Spun::TimedOut) err = "verify: a GPU tier's rows of the last layer never came";
+    if (s != Spun::Ready) return false;
+    spin_until([&] { return !late.any(); }, std::chrono::milliseconds(kLateTimeMs), no_poll);
+    late.settle(true);
+    return true;
+}
+
+// the head: the second GPU's part of a split head (its input handed over after the last layer), each token's pick,
+// a sampled or penalized request's draw again after the graph (see set_sampling)
+bool Verifier::WindowRun::finish_head(int32_t* out) {
+    const bool sampled =
+        v.head_sampling_ && ((!v.sampling_.greedy && v.sampling_.temperature > 0.0f) || v.hist_d_ != nullptr);
+    const bool whole = v.shead_ != nullptr && (v.logits_wanted_ || sampled);
+    if (v.shead_ != nullptr) {
+        ++v.hand_n_;
+        const volatile uint32_t* const hand = (volatile uint32_t*) v.shead_->handoff();
+        if (spin_until([&] { return *hand >= v.hand_n_; }, std::chrono::milliseconds(kTailWaitMs), no_poll) !=
+            Spun::Ready) {
+            err =
+                std::string("verify: the head's input never came (") + cudaGetErrorString(cudaStreamQuery(v.cs_)) + ")";
             return release();
         }
-        if (watch_ != nullptr && !watch_(watch_user_, err)) return release();
-        if (now - w0 > std::chrono::milliseconds(kTailWaitMs)) {
-            err = "verify: a GPU tier's rows of the last layer never came";
-            return release();
-        }
+        if (!v.shead_->submit(T, whole, err)) return false;
+        ++v.done_n_;
     }
-    for (const Clock::time_point w0 = Clock::now();
-         any_late() && Clock::now() - w0 < std::chrono::milliseconds(kLateTimeMs);) {   // the last layer's
-        settle(false);
-        platform::cpu_relax();
-    }
-    settle(true);
-    const bool sampled = head_sampling_ && ((!sampling_.greedy && sampling_.temperature > 0.0f) || hist_d_ != nullptr);
-    const bool whole = shead_ != nullptr && (logits_wanted_ || sampled);
-    if (shead_ != nullptr) {   // the head's input is handed over after the last layer: the second GPU's part then
-        ++hand_n_;
-        const Clock::time_point h0 = Clock::now();
-        while (*(volatile uint32_t*) shead_->handoff() < hand_n_) {
-            platform::cpu_relax();
-            if (Clock::now() - h0 > std::chrono::milliseconds(kTailWaitMs)) {
-                err = std::string("verify: the head's input never came (") + cudaGetErrorString(cudaStreamQuery(cs_)) +
-                      ")";
-                return release();
-            }
-        }
-        if (!shead_->submit(T, whole, err)) return false;
-        ++done_n_;
-    }
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    const cudaError_t se = cudaStreamSynchronize(v.cs_);
     if (se != cudaSuccess) {
         err = std::string("verify: ") + cudaGetErrorString(se);
         return false;
     }
-    cudaStreamSynchronize(copy_);   // no host function of this window may raise flag B in the next one
-    if (shead_ != nullptr) {        // each token's larger logit; on equality this GPU's, the lower index
-        if (!shead_->wait(done_n_, err)) return false;
+    cudaStreamSynchronize(v.copy_);   // no host function of this window may raise flag B in the next one
+    if (v.shead_ != nullptr) {        // each token's larger logit; on equality this GPU's, the lower index
+        if (!v.shead_->wait(v.done_n_, err)) return false;
         for (int t = 0; t < T; ++t) {
-            const float v1 = ((volatile float*) io_.val.h)[t], v2 = ((volatile const float*) shead_->val())[t];
-            if (v2 > v1) ((volatile int32_t*) io_.out.h)[t] = (int32_t) (shead_->split() + shead_->idx()[t]);
+            const float v1 = ((volatile float*) v.io_.val.h)[t], v2 = ((volatile const float*) v.shead_->val())[t];
+            if (v2 > v1) ((volatile int32_t*) v.io_.out.h)[t] = (int32_t) (v.shead_->split() + v.shead_->idx()[t]);
         }
-        if (whole) join_rows(head_full_, n_vocab_, head_logits_, head_rows_, shead_->logits(), T, cs_);
+        if (whole) join_rows(v.head_full_, v.n_vocab_, v.head_logits_, v.head_rows_, v.shead_->logits(), T, v.cs_);
     }
-    // a sampled or penalized request: the head's sampling again, after the graph (see set_sampling)
     if (sampled) {
-        SamplerParams sp = sampling_;
+        SamplerParams sp = v.sampling_;
         sp.counter = (uint64_t) pos0;
-        sample_tokens(shead_ != nullptr ? head_full_ : head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp,
-                      io_.out.d, cs_);
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        sample_tokens(v.shead_ != nullptr ? v.head_full_ : v.head_logits_, T, (int) v.n_vocab_, v.hist_d_, v.hist_len_,
+                      sp, v.io_.out.d, v.cs_);
+        if (cudaStreamSynchronize(v.cs_) != cudaSuccess) {
             err = "verify: the head sampling failed";
             return false;
         }
     }
-    for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) io_.out.h)[t];
-    if (prof_ != nullptr && G == 1) prof_->add(T, g, n_tiers_);
+    for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) v.io_.out.h)[t];
+    if (v.prof_ != nullptr && tg.n == 1) v.prof_->add(T, g, v.n_tiers_);
     VDBG("window done\n");
     return true;
+}
+
+// on a failure every wait of the graph passes, so it runs to its end before the next window resets the flags: the
+// flags held at their top until it has ended (a GPU tier's share still under way stores its ring over its flag)
+bool Verifier::WindowRun::release() {
+    for (int grp = 0; grp < 2; ++grp)
+        for (int i = 0; i < 4; ++i) v.io_.list2.h[grp * v.list2_stride_ + i] = 0;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    platform::device_store_fence();
+    release_flags(flags, kHostFlags, v.cs_);
+    v.released_ = true;
+    return false;
+}
+
+bool Verifier::WindowRun::tiers_in(uint32_t want) const {
+    for (int t = 0; t < v.n_tiers_; ++t)
+        if (*(volatile uint32_t*) v.sink_.tier_flag[t] < want) return false;
+    return true;
+}
+
+Verifier::TokenGroups Verifier::token_groups(int T) const {
+    const int n = split_ && T >= 2 ? 2 : 1;
+    return {n, {0, (T + 1) / 2}, {n == 2 ? (T + 1) / 2 : T, T}};
+}
+
+bool Verifier::predicts(int64_t l, int n_groups) const {
+    return predict_ != nullptr && n_groups == 1 && l + 1 < g_->n_layers;
+}
+
+bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
+                   std::string& err) {
+    if (released_) {
+        err = kReleased;
+        return false;
+    }
+    if (T < 1 || T > max_t_) {
+        err = "verify: window size out of range";
+        return false;
+    }
+    if (pos0 + T > ss_->qsa_states[0].max_cells) {
+        err = "verify: the window runs past the context";
+        return false;
+    }
+    if (exec_[T] == nullptr || commit_exec_ == nullptr) {
+        err = "verify: the windows' graphs are not captured (capture_all)";
+        return false;
+    }
+    return WindowRun(*this, T, pos0, err).run(tokens, pool, user, out);
 }
 
 bool Verifier::copy_logits(int T, float* out, std::string& err) const {
@@ -1666,8 +1769,7 @@ void Verifier::set_plan_slot(int grp) {
     sink_.tok = sink_.dst + cap;
     sink_.ptr2 = (unsigned long long*) (base + plan_ptr_off_) + cap;
     sink_.start2 = base + plan_ptr_off_ + 4 * cap;
-    const int G = groups_[last_t_] > 0 ? groups_[last_t_] : 1;
-    const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+    const int64_t per = token_groups(last_t_).staging_blobs();
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * hits_.layout->max_blob);
     sink_.staging_cap = per;
     if (n_tiers_ > 0) {
