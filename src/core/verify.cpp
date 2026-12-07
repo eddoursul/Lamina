@@ -59,8 +59,11 @@ constexpr float EPS = 1e-6f;
 static_assert(EPS == (float) lamina::core::kCompiledGeometry.rms_eps, "the model's RMS norm epsilon");
 using Clock = std::chrono::steady_clock;
 enum : int {                // (prvalues: a duration's constructor binds them, as it did the literals)
-    kLayerQueryUs = 2000,   // a waiting layer asks its stream for a fault this often
+    kLayerQueryUs = 2000,   // a wait asks the window's stream and the GPU tiers for a fault this often
     kLayerTimeoutS = 20,    // a layer not rung by then: kVerifyTimedOut
+    kTailWaitMs = 5000,     // the last layer's GPU tier rows, and the head's input from the second GPU
+    kPredictWaitMs = 50,    // the next layer's prediction, else the GPU tiers prefetch nothing for it
+    kLateTimeMs = 50,       // the last layer's late GPU tier rows, timed (ms_late2) this long at most
 };
 // run() and commit() after a released window: its sequence state is lost, and what came in after the release (a late
 // tier share's flag, a DMA's host function, the head's handoff count) would mislead the next window
@@ -1455,14 +1458,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     // the residency this window decides the main GPU's hits by, and the pool reads (`residency`)
     std::memcpy(io_.res.h, hits_.res, (size_t) (g.n_layers * g.n_expert) * sizeof(int32_t));
-    *(volatile uint32_t*) io_.seq.h = 0;
-    *(volatile uint32_t*) io_.flag.h = 0;
-    *(volatile uint32_t*) io_.flagA.h = 0;
-    for (int grp = 0; grp < 2; ++grp) *(volatile uint32_t*) (io_.flagB.h + grp) = 0;
-    *(volatile uint32_t*) io_.pseq.h = 0;
-    *(volatile uint32_t*) io_.pleflag.h = 0;
+    // the flags this thread raises for the graph's waits: the CPU's rows, the PCIe share's, its staging's two token
+    // groups, the PLE rows, each GPU tier's per group (set to 0 for the window; to their top by release())
+    uint32_t* host_flags[5 + 2 * kMaxGpuTiers] = {io_.flag.h, io_.flagA.h, io_.flagB.h, io_.flagB.h + 1, io_.pleflag.h};
+    int n_host_flags = 5;
     for (int grp = 0; grp < 2; ++grp)
-        for (int t = 0; t < kMaxGpuTiers; ++t) *(volatile uint32_t*) tier_flag(grp, t) = 0;
+        for (int t = 0; t < kMaxGpuTiers; ++t) host_flags[n_host_flags++] = tier_flag(grp, t);
+    for (int i = 0; i < n_host_flags; ++i) *(volatile uint32_t*) host_flags[i] = 0;
+    *(volatile uint32_t*) io_.seq.h = 0;   // (the graph's)
+    *(volatile uint32_t*) io_.pseq.h = 0;
     for (uint32_t& r : sink_.tier_ring) r = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     last_t_ = T;
@@ -1484,11 +1488,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             for (int i = 0; i < 4; ++i) io_.list2.h[grp * list2_stride_ + i] = 0;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         platform::device_store_fence();
-        uint32_t* flags[5 + 2 * kMaxGpuTiers] = {io_.flag.h, io_.flagA.h, io_.flagB.h, io_.flagB.h + 1, io_.pleflag.h};
-        int n = 5;
-        for (int grp = 0; grp < 2; ++grp)
-            for (int t = 0; t < kMaxGpuTiers; ++t) flags[n++] = tier_flag(grp, t);
-        release_flags(flags, n, cs_);
+        release_flags(host_flags, n_host_flags, cs_);
         released_ = true;
         return false;
     };
@@ -1620,7 +1620,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             if (*(volatile uint32_t*) io_.pseq.h < (uint32_t) (l + 1)) {
                 ++predict_late;
                 while (*(volatile uint32_t*) io_.pseq.h < (uint32_t) (l + 1) &&
-                       Clock::now() - c < std::chrono::milliseconds(50)) {
+                       Clock::now() - c < std::chrono::milliseconds(kPredictWaitMs)) {
                     settle(false);
                     platform::cpu_relax();
                 }
@@ -1638,16 +1638,26 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             rows_in_(rows_user_, l);
     }
     // the last layer's GPU tier rows: no later doorbell bounds the graph's wait for them, and a spin kernel left
-    // running when the engine ends can leave the GPU lost until a power cycle (upstream #267)
-    for (const Clock::time_point w0 = Clock::now(); !tiers_in((uint32_t) (g.n_layers * G));) {
+    // running when the engine ends can leave the GPU lost until a power cycle (upstream #267); a fault of the window's
+    // stream or of a tier ends the wait with its reason, as a layer's does
+    for (Clock::time_point w0 = Clock::now(), asked = w0; !tiers_in((uint32_t) (g.n_layers * G));) {
         settle(false);
         platform::cpu_relax();
-        if (ms_since(w0) > 5000.0) {
+        const Clock::time_point now = Clock::now();
+        if (now - asked < std::chrono::microseconds(kLayerQueryUs)) continue;
+        asked = now;
+        if (const cudaError_t q = cudaStreamQuery(cs_); q != cudaSuccess && q != cudaErrorNotReady) {
+            err = std::string("verify: the last layer's GPU tier rows: ") + cudaGetErrorString(q);
+            return release();
+        }
+        if (watch_ != nullptr && !watch_(watch_user_, err)) return release();
+        if (now - w0 > std::chrono::milliseconds(kTailWaitMs)) {
             err = "verify: a GPU tier's rows of the last layer never came";
             return release();
         }
     }
-    for (const Clock::time_point w0 = Clock::now(); any_late() && ms_since(w0) < 50.0;) {   // the last layer's
+    for (const Clock::time_point w0 = Clock::now();
+         any_late() && Clock::now() - w0 < std::chrono::milliseconds(kLateTimeMs);) {   // the last layer's
         settle(false);
         platform::cpu_relax();
     }
@@ -1659,7 +1669,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const Clock::time_point h0 = Clock::now();
         while (*(volatile uint32_t*) shead_->handoff() < hand_n_) {
             platform::cpu_relax();
-            if (ms_since(h0) > 5000.0) {
+            if (Clock::now() - h0 > std::chrono::milliseconds(kTailWaitMs)) {
                 err = std::string("verify: the head's input never came (") + cudaGetErrorString(cudaStreamQuery(cs_)) +
                       ")";
                 return release();
