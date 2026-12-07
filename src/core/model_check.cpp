@@ -93,6 +93,178 @@ std::string dense_directory(const GgufModel& m) {
     return {};
 }
 
+/// A check's first problem: once one is kept, every lookup after it passes (each family's rules in its own order)
+class FirstProblem {
+public:
+    explicit FirstProblem(const GgufModel& m) : m_(m) {}
+    /// `name`'s tensor; null when a problem came before, or it is missing ("missing NAME" then the problem)
+    const TensorInfo* find(const std::string& name) {
+        const TensorInfo* t = m_.find(name);
+        if (t == nullptr && bad_.empty()) bad_ = "missing " + name;
+        return bad_.empty() ? t : nullptr;
+    }
+    /// `name`'s tensor read by a reader whose `why(name, tensor)` says what it does not take ("": all)
+    template <class Why> void need(const std::string& name, Why why) {
+        if (const TensorInfo* t = find(name)) bad_ = why(name, *t);
+    }
+    bool ok() const { return bad_.empty(); }
+    const std::string& problem() const { return bad_; }
+
+private:
+    const GgufModel& m_;
+    std::string bad_;
+};
+
+/// GgufLoader::f32's types
+std::string floats_problem(const std::string& name, const TensorInfo& t) {
+    return tensor_floats_reads(t) ? std::string() : name + " is " + t.type_name() + ", expected F32, BF16, F16 or Q8_0";
+}
+/// the native MMVQ's types
+std::string mmvq_problem(const std::string& name, const TensorInfo& t) {
+    return K::native_mmvq_supported((int) t.type)
+               ? std::string()
+               : name + " is " + t.type_name() + ", which the native MMVQ does not take";
+}
+/// a type the engine dequantizes
+std::string dequant_problem(const std::string& name, const TensorInfo& t) {
+    return floats_readable(t.type) ? std::string() : name + " is " + t.type_name() + ", which has no dequantizer here";
+}
+
+// the experts as the run reads them: the pack (every tensor of a form or kernels, the routers and experts, the
+// rotation: PackImage::build), the layout for the CPU pool and the GPUs, each layer's kernels, the count and widths the
+// arena and the kernels take
+std::string flash_experts_problem(const std::vector<std::string>& shards, const ModelGeometry& g,
+                                  const FileCheckOptions& o) {
+    PackImage pack;
+    std::string err;
+    if (!PackImage::build(shards, pack, err)) return err;
+    C::ExpertLayout lay;
+    if (!C::expert_layout_of(pack.experts(), g.n_layers, pack.hadamard(), lay, err)) return err;
+    const int q5k_mins = C::ggml_q5_K_mins_rounding();
+    for (int64_t l = 0; l < lay.n_layers; ++l) {
+        const C::NativeFmt& f = lay.fmt[(size_t) l];
+        if (!K::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff))
+            return "layer " + std::to_string(l) + "'s experts (GGML types " + std::to_string(f.gu_type) + " / " +
+                   std::to_string(f.d_type) + ") have no GPU kernels";
+        if (o.expert_exact && (!K::native_expert_exact_supported(f.gu_type, f.d_type, f.gu_act, f.d_act) ||
+                               ((f.gu_type == GgmlType::Q5_K || f.d_type == GgmlType::Q5_K) && q5k_mins < 0)))
+            return "--expert-math exact has no bit-exact GPU kernels for layer " + std::to_string(l) +
+                   "'s experts (GGML types " + std::to_string(f.gu_type) + " / " + std::to_string(f.d_type) +
+                   ", activations " + std::to_string(f.gu_act) + " / " + std::to_string(f.d_act) +
+                   "; Q5_K needs this build's ggml rounding known); use --expert-math fast";
+    }
+    // the arena takes the metadata's expert count (ArenaExpertSource::open)
+    if (lay.n_expert != g.n_expert)
+        return "the model's routers take " + std::to_string(lay.n_expert) + " experts a layer, its expert_count is " +
+               std::to_string(g.n_expert) +
+               " (ArenaExpertSource: the expert layout was loaded for a different geometry)";
+    // the experts' widths, the layout's against the metadata's (the kernels are the shape's)
+    if (lay.fmt[0].n_embd != g.n_embd || lay.fmt[0].n_ff != g.n_ff)
+        return "the experts are " + std::to_string(lay.fmt[0].n_embd) + " x " + std::to_string(lay.fmt[0].n_ff) +
+               ", the metadata's widths " + std::to_string(g.n_embd) + " x " + std::to_string(g.n_ff);
+    return {};
+}
+
+// the token embedding (NativeEmbed::load: its rows dequantized on the GPU), the dense matrices served in their GGUF
+// form (NativeDense::load), every shard's directory checked, the hyper-connection matrices in 8 bits (HcQ8::load)
+std::string flash_dense_problem(const GgufModel& m, const ModelGeometry& g, const FileCheckOptions& o) {
+    if (std::string e = NativeEmbed::problem(m, g.n_embd, g.n_vocab); !e.empty()) return e;
+    if (std::string e = dense_directory(m); !e.empty()) return e;
+    bool any = false;
+    for (size_t s = 0; s < m.size(); ++s)
+        for (const TensorInfo& t : m.shard(s).tensors()) {
+            if (!native_dense_served(t.name, t.type, true, g.n_layers)) continue;
+            if (t.shape.size() != 2 || t.shape[0] > INT_MAX || t.shape[1] > INT_MAX ||
+                (t.type == GgmlType::BF16 && t.shape[0] % 2 != 0))
+                return "native dense: incompatible matrix " + t.name;
+            any = true;
+        }
+    if (!any) return "native dense: no supported GDN/QSA matrices in supplied shards";
+    if (o.hc_q8)
+        for (size_t s = 0; s < m.size(); ++s)
+            for (const TensorInfo& t : m.shard(s).tensors()) {
+                if (!hc_q8_name(t.name, g.n_layers) || !hc_q8_type(t.type)) continue;
+                if (t.shape.size() != 2 || t.shape[0] % 32 != 0)
+                    return "hc q8: " + t.name + " has another shape (" + t.type_name() + ")";
+            }
+    return {};
+}
+
+// the PLE table (PleTable::open: its shape, its row format, its span in the file) and the PLE's weights
+std::string flash_ple_problem(const GgufModel& m, const ModelGeometry& g, const std::vector<std::string>& shards,
+                              const FileCheckOptions& o) {
+    if (std::string e = ple_table_problem(o.ple_gguf.empty() ? K::ple_table_shard(shards) : o.ple_gguf); !e.empty())
+        return e;
+    for (const char* n : {"ple_key.weight", "ple_value.weight", "ple_norm_key.weight", "ple_norm_query.weight",
+                          "ple_norm_conv.weight", "ple_conv1d.weight"})
+        if (m.find(blk(g.ple_layer, n)) == nullptr)
+            return "the pack has no " + blk(g.ple_layer, "ple_*") +
+                   " tensors, so the PLE cannot be wired - and running without it is a DIFFERENT MODEL";
+    return {};
+}
+
+// what the verify window and the prompt path read of each layer (layout.hpp's FlashLayer, which both bind): every
+// tensor there, the projections served natively (an MMVQ type); then the final mixer's and the head (NativeHead::load)
+std::string flash_layers_problem(const GgufModel& m, const ModelGeometry& g) {
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        std::string bad;
+        const FlashLayer names;
+        for_each_flash_tensor(names, is_qsa_layer(g, l), [&](const char* n, const WeightRef* const&) {
+            const std::string name = blk(l, n);
+            const TensorInfo* t = m.find(name);
+            if (!bad.empty()) return;
+            if (t == nullptr) bad = name + " is missing";
+            else if (native_dense_name(name, true, g.n_layers) &&
+                     !(native_dense_served(t->name, t->type, true, g.n_layers) && t->shape.size() == 2))
+                bad = "verify: " + name + " is not served natively (" + t->type_name() +
+                      ", a type the engine has no kernels for)";
+        });
+        if (!bad.empty()) return bad;
+    }
+    for (const char* n : {"output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight"})
+        if (m.find(n) == nullptr) return "verify: an output_hc_* weight is missing";
+    return NativeHead::problem(m, g.n_embd);
+}
+
+// the model's own MTP block, its drafter where no file is named (MtpDrafter::load_nextn): what it reads
+std::string flash_mtp_problem(const GgufModel& m, const ModelGeometry& g) {
+    for (const char* n : {"nextn.eh_proj.weight",
+                          "nextn.enorm.weight",
+                          "nextn.hnorm.weight",
+                          "nextn.hc_head_norm.weight",
+                          "nextn.hc_head_down.weight",
+                          "nextn.hc_head_up.weight",
+                          "attn_q.weight",
+                          "attn_k.weight",
+                          "attn_v.weight",
+                          "attn_output.weight",
+                          "attn_q_norm.weight",
+                          "attn_k_norm.weight",
+                          "hc_attn_norm.weight",
+                          "hc_attn_down.weight",
+                          "hc_attn_up.weight",
+                          "hc_attn_inject.weight",
+                          "hc_ffn_norm.weight",
+                          "hc_ffn_down.weight",
+                          "hc_ffn_up.weight",
+                          "hc_ffn_inject.weight",
+                          "ffn_gate_inp.weight",
+                          "ffn_gate_inp_shexp.weight",
+                          "ffn_gate_shexp.weight",
+                          "ffn_up_shexp.weight",
+                          "ffn_down_shexp.weight",
+                          "ffn_gate_exps.weight",
+                          "ffn_up_exps.weight",
+                          "ffn_down_exps.weight"})
+        if (m.find(blk(g.n_layers, n)) == nullptr)
+            return "the model's MTP block: " + blk(g.n_layers, n) + " is missing (--no-mtp leaves it out)";
+    const TensorInfo* tg = m.find(blk(g.n_layers, "ffn_gate_exps.weight"));
+    const TensorInfo* td = m.find(blk(g.n_layers, "ffn_down_exps.weight"));
+    if (std::string e = mtp_experts_problem(tg->type, td->type, g.n_embd, g.n_ff); !e.empty())
+        return e + " (--no-mtp leaves it out)";
+    return {};
+}
+
 }   // namespace
 
 FileCheckOptions file_check_options(const std::vector<std::string>& args) {
@@ -141,132 +313,13 @@ std::string flash_file_problem(const std::vector<std::string>& shards, const Fil
     } catch (const std::exception& e) {
         return e.what();
     }
-    // the pack: every tensor of a form or kernels, the routers and experts, the rotation (PackImage::build)
-    PackImage pack;
-    std::string err;
-    if (!PackImage::build(shards, pack, err)) return err;
-    // the experts' layout as the run reads it for the CPU pool and the GPUs (then each layer's kernels)
-    C::ExpertLayout lay;
-    if (!C::expert_layout_of(pack.experts(), g.n_layers, pack.hadamard(), lay, err)) return err;
-    const int q5k_mins = C::ggml_q5_K_mins_rounding();
-    for (int64_t l = 0; l < lay.n_layers; ++l) {
-        const C::NativeFmt& f = lay.fmt[(size_t) l];
-        if (!K::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff))
-            return "layer " + std::to_string(l) + "'s experts (GGML types " + std::to_string(f.gu_type) + " / " +
-                   std::to_string(f.d_type) + ") have no GPU kernels";
-        if (o.expert_exact && (!K::native_expert_exact_supported(f.gu_type, f.d_type, f.gu_act, f.d_act) ||
-                               ((f.gu_type == GgmlType::Q5_K || f.d_type == GgmlType::Q5_K) && q5k_mins < 0)))
-            return "--expert-math exact has no bit-exact GPU kernels for layer " + std::to_string(l) +
-                   "'s experts (GGML types " + std::to_string(f.gu_type) + " / " + std::to_string(f.d_type) +
-                   ", activations " + std::to_string(f.gu_act) + " / " + std::to_string(f.d_act) +
-                   "; Q5_K needs this build's ggml rounding known); use --expert-math fast";
-    }
-    // the arena takes the metadata's expert count (ArenaExpertSource::open)
-    if (lay.n_expert != g.n_expert)
-        return "the model's routers take " + std::to_string(lay.n_expert) + " experts a layer, its expert_count is " +
-               std::to_string(g.n_expert) +
-               " (ArenaExpertSource: the expert layout was loaded for a different geometry)";
-    // the experts' widths, the layout's against the metadata's (the kernels are the shape's)
-    if (lay.fmt[0].n_embd != g.n_embd || lay.fmt[0].n_ff != g.n_ff)
-        return "the experts are " + std::to_string(lay.fmt[0].n_embd) + " x " + std::to_string(lay.fmt[0].n_ff) +
-               ", the metadata's widths " + std::to_string(g.n_embd) + " x " + std::to_string(g.n_ff);
-    // the dense matrices NativeDense serves, which the verify window must find served
-    const auto served_name = [&](const std::string& n) { return native_dense_name(n, true, g.n_layers); };
-    const auto served = [&](const TensorInfo& t) {
-        return native_dense_served(t.name, t.type, true, g.n_layers) && t.shape.size() == 2;
-    };
+    if (std::string e = flash_experts_problem(shards, g, o); !e.empty()) return e;
     try {
         const GgufModel m(shards);
-        // the token embedding (NativeEmbed::load: its rows dequantized on the GPU)
-        if (std::string e = NativeEmbed::problem(m, g.n_embd, g.n_vocab); !e.empty()) return e;
-        // the dense matrices served in their GGUF form (NativeDense::load), every shard's directory checked
-        if (std::string e = dense_directory(m); !e.empty()) return e;
-        bool any = false;
-        for (size_t s = 0; s < m.size(); ++s)
-            for (const TensorInfo& t : m.shard(s).tensors()) {
-                if (!native_dense_served(t.name, t.type, true, g.n_layers)) continue;
-                if (t.shape.size() != 2 || t.shape[0] > INT_MAX || t.shape[1] > INT_MAX ||
-                    (t.type == GgmlType::BF16 && t.shape[0] % 2 != 0))
-                    return "native dense: incompatible matrix " + t.name;
-                any = true;
-            }
-        if (!any) return "native dense: no supported GDN/QSA matrices in supplied shards";
-        // the hyper-connection matrices in 8 bits (HcQ8::load)
-        if (o.hc_q8)
-            for (size_t s = 0; s < m.size(); ++s)
-                for (const TensorInfo& t : m.shard(s).tensors()) {
-                    if (!hc_q8_name(t.name, g.n_layers) || !hc_q8_type(t.type)) continue;
-                    if (t.shape.size() != 2 || t.shape[0] % 32 != 0)
-                        return "hc q8: " + t.name + " has another shape (" + t.type_name() + ")";
-                }
-        // the PLE table (PleTable::open: its shape, its row format, its span in the file) and the PLE's weights
-        {
-            if (std::string e = ple_table_problem(o.ple_gguf.empty() ? K::ple_table_shard(shards) : o.ple_gguf);
-                !e.empty())
-                return e;
-            for (const char* n : {"ple_key.weight", "ple_value.weight", "ple_norm_key.weight", "ple_norm_query.weight",
-                                  "ple_norm_conv.weight", "ple_conv1d.weight"})
-                if (m.find(blk(g.ple_layer, n)) == nullptr)
-                    return "the pack has no " + blk(g.ple_layer, "ple_*") +
-                           " tensors, so the PLE cannot be wired - and running without it is a DIFFERENT MODEL";
-        }
-        // what the verify window and the prompt path read of each layer (layout.hpp's FlashLayer, which both bind):
-        // every tensor there, the projections served natively (an MMVQ type)
-        for (int64_t l = 0; l < g.n_layers; ++l) {
-            std::string bad;
-            const FlashLayer names;
-            for_each_flash_tensor(names, is_qsa_layer(g, l), [&](const char* n, const WeightRef* const&) {
-                const std::string name = blk(l, n);
-                const TensorInfo* t = m.find(name);
-                if (!bad.empty()) return;
-                if (t == nullptr) bad = name + " is missing";
-                else if (served_name(name) && !served(*t))
-                    bad = "verify: " + name + " is not served natively (" + t->type_name() +
-                          ", a type the engine has no kernels for)";
-            });
-            if (!bad.empty()) return bad;
-        }
-        for (const char* n : {"output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight"})
-            if (m.find(n) == nullptr) return "verify: an output_hc_* weight is missing";
-        // the head (NativeHead::load)
-        if (std::string e = NativeHead::problem(m, g.n_embd); !e.empty()) return e;
-        // the model's own MTP block, its drafter where no file is named (MtpDrafter::load_nextn): what it reads
-        if (o.mtp && g.n_mtp_layers > 0) {
-            for (const char* n : {"nextn.eh_proj.weight",
-                                  "nextn.enorm.weight",
-                                  "nextn.hnorm.weight",
-                                  "nextn.hc_head_norm.weight",
-                                  "nextn.hc_head_down.weight",
-                                  "nextn.hc_head_up.weight",
-                                  "attn_q.weight",
-                                  "attn_k.weight",
-                                  "attn_v.weight",
-                                  "attn_output.weight",
-                                  "attn_q_norm.weight",
-                                  "attn_k_norm.weight",
-                                  "hc_attn_norm.weight",
-                                  "hc_attn_down.weight",
-                                  "hc_attn_up.weight",
-                                  "hc_attn_inject.weight",
-                                  "hc_ffn_norm.weight",
-                                  "hc_ffn_down.weight",
-                                  "hc_ffn_up.weight",
-                                  "hc_ffn_inject.weight",
-                                  "ffn_gate_inp.weight",
-                                  "ffn_gate_inp_shexp.weight",
-                                  "ffn_gate_shexp.weight",
-                                  "ffn_up_shexp.weight",
-                                  "ffn_down_shexp.weight",
-                                  "ffn_gate_exps.weight",
-                                  "ffn_up_exps.weight",
-                                  "ffn_down_exps.weight"})
-                if (m.find(blk(g.n_layers, n)) == nullptr)
-                    return "the model's MTP block: " + blk(g.n_layers, n) + " is missing (--no-mtp leaves it out)";
-            const TensorInfo* tg = m.find(blk(g.n_layers, "ffn_gate_exps.weight"));
-            const TensorInfo* td = m.find(blk(g.n_layers, "ffn_down_exps.weight"));
-            if (std::string e = mtp_experts_problem(tg->type, td->type, g.n_embd, g.n_ff); !e.empty())
-                return e + " (--no-mtp leaves it out)";
-        }
+        if (std::string e = flash_dense_problem(m, g, o); !e.empty()) return e;
+        if (std::string e = flash_ple_problem(m, g, shards, o); !e.empty()) return e;
+        if (std::string e = flash_layers_problem(m, g); !e.empty()) return e;
+        if (o.mtp && g.n_mtp_layers > 0) return flash_mtp_problem(m, g);
     } catch (const std::exception& e) {
         return e.what();
     }
@@ -289,22 +342,11 @@ std::string qwen35_file_problem(const GgufModel& m, ModelGeometry* g_out, int64_
         return "a geometry this driver's kernels do not take (head 256, state 128, conv 4, <= 512 experts, top-k <= 15, "
                "<= 8 query heads a KV head)";
     // each tensor's type as load() reads it (q36_load.cpp): f32 (upload_f32), mat (the native MMVQ), the experts
-    std::string bad;
-    auto f32 = [&](const std::string& name) {
-        const TensorInfo* t = m.find(name);
-        if (!bad.empty()) return;
-        if (t == nullptr) bad = "missing " + name;
-        else if (!tensor_floats_reads(*t)) bad = name + " is " + t->type_name() + ", expected F32, BF16, F16 or Q8_0";
-    };
-    auto mat = [&](const std::string& name) {
-        const TensorInfo* t = m.find(name);
-        if (!bad.empty()) return;
-        if (t == nullptr) bad = "missing " + name;
-        else if (!K::native_mmvq_supported((int) t->type))
-            bad = name + " is " + t->type_name() + ", which the native MMVQ does not take";
-    };
+    FirstProblem fp(m);
+    auto f32 = [&](const std::string& name) { fp.need(name, floats_problem); };
+    auto mat = [&](const std::string& name) { fp.need(name, mmvq_problem); };
     const bool has_mtp = g.n_mtp_layers > 0;
-    for (int64_t l = 0; l < g.n_layers + (has_mtp ? 1 : 0) && bad.empty(); ++l) {
+    for (int64_t l = 0; l < g.n_layers + (has_mtp ? 1 : 0) && fp.ok(); ++l) {
         const bool attn = l == g.n_layers || is_qsa_layer(g, l);
         f32(blk(l, "attn_norm.weight"));
         f32(blk(l, "post_attention_norm.weight"));
@@ -328,7 +370,7 @@ std::string qwen35_file_problem(const GgufModel& m, ModelGeometry* g_out, int64_
         f32(blk(l, "ffn_gate_inp.weight"));
         for (const char* n : {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"}) mat(blk(l, n));
         f32(blk(l, "ffn_gate_inp_shexp.weight"));
-        if (!bad.empty()) break;
+        if (!fp.ok()) break;
         const TensorInfo* tg = m.find(blk(l, "ffn_gate_exps.weight"));
         const TensorInfo* tu = m.find(blk(l, "ffn_up_exps.weight"));
         const TensorInfo* td = m.find(blk(l, "ffn_down_exps.weight"));
@@ -341,14 +383,14 @@ std::string qwen35_file_problem(const GgufModel& m, ModelGeometry* g_out, int64_
             return blk(l, "experts are ") + tg->type_name() + "/" + td->type_name() +
                    ", which the native expert kernels do not take";
     }
-    if (has_mtp && bad.empty()) {
+    if (has_mtp && fp.ok()) {
         mat(blk(g.n_layers, "nextn.eh_proj.weight"));
         for (const char* n : {"nextn.enorm.weight", "nextn.hnorm.weight", "nextn.shared_head_norm.weight"})
             f32(blk(g.n_layers, n));
     }
     f32("output_norm.weight");
     mat("output.weight");
-    if (!bad.empty()) return bad;
+    if (!fp.ok()) return fp.problem();
     const TensorInfo* t = m.find("token_embd.weight");
     if (t == nullptr) return "missing token_embd.weight";
     if (!K::iq_embed_supported((int) t->type, (int64_t) t->shape[0]))
@@ -365,19 +407,10 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
     if (std::string e = hy4::check_layout(m, g); !e.empty()) return e;
     if (std::string e = hy4::kernel_limits(g); !e.empty()) return e;
     // each tensor's type as load() reads it (hy4_load.cpp): the Loader's f32 and mat, and the named ones
-    std::string bad;
-    auto find = [&](const std::string& name) {
-        const TensorInfo* t = m.find(name);
-        if (t == nullptr && bad.empty()) bad = "missing " + name;
-        return bad.empty() ? t : nullptr;
-    };
-    auto f32 = [&](const std::string& name) {
-        if (const TensorInfo* t = find(name); t && !tensor_floats_reads(*t))   // (GgufLoader::f32 reads them)
-            bad = name + " is " + t->type_name() + ", expected F32, BF16, F16 or Q8_0";
-    };
-    auto mat = [&](const std::string& name) {
-        if (const TensorInfo* t = find(name)) bad = hy4::dense_matrix_problem(name, *t);
-    };
+    FirstProblem fp(m);
+    auto find = [&](const std::string& name) { return fp.find(name); };
+    auto f32 = [&](const std::string& name) { fp.need(name, floats_problem); };   // (GgufLoader::f32 reads them)
+    auto mat = [&](const std::string& name) { fp.need(name, hy4::dense_matrix_problem); };
     if (const TensorInfo* t = find("per_layer_token_embd.weight"); t && t->type != GgmlType::F8_E4M3)
         return "per_layer_token_embd.weight is " + std::string(t->type_name()) + ", expected F8_E4M3";
     if (const TensorInfo* t = find("token_embd.weight"); t && !K::iq_embed_supported((int) t->type, g.n_embd))
@@ -388,9 +421,9 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
         f32(n);
     if (const TensorInfo* t = find("output.weight"); t && t->type != GgmlType::BF16)
         return std::string("output.weight is ") + t->type_name() + ", expected BF16";
-    if (!bad.empty()) return bad;
+    if (!fp.ok()) return fp.problem();
     const bool has_mtp = o.mtp && g.n_mtp > 0;
-    for (int64_t l = 0; l < g.n_layers + (has_mtp ? 1 : 0) && bad.empty(); ++l) {
+    for (int64_t l = 0; l < g.n_layers + (has_mtp ? 1 : 0) && fp.ok(); ++l) {
         const bool mtp = l >= g.n_layers;
         const std::string p = "blk." + std::to_string(l) + ".";
         const bool swa = g.swa[(size_t) l] != 0, has_idx = g.has_indexer(l), dense = !mtp && l < g.n_dense;
@@ -434,11 +467,11 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
         for (const char* n : {"ffn_routed_down.weight", "ffn_routed_up.weight", "ffn_gate_shexp.weight",
                               "ffn_up_shexp.weight", "ffn_down_shexp.weight"})
             mat(p + n);
-        if (!bad.empty()) break;
+        if (!fp.ok()) break;
         // the routed experts (load()'s blobs): gate and up of one type, the CPU and GPU kernels' format, their layout
         const TensorInfo *tg = find(p + "ffn_gate_exps.weight"), *tu = find(p + "ffn_up_exps.weight"),
                          *td = find(p + "ffn_down_exps.weight");
-        if (!bad.empty()) break;
+        if (!fp.ok()) break;
         if (tg->type != tu->type) return p + "ffn_gate_exps and ffn_up_exps differ in type";
         const hy4::ExpertTypes et = hy4::expert_types(tg->type, td->type);
         C::NativeFmt fmt;
@@ -449,7 +482,7 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
         if (!et.bf16 && (gsz != fmt.up_off || 2 * gsz + dsz != fmt.bytes))
             return p + "routed experts: unexpected blob layout";
     }
-    if (!bad.empty()) return bad;
+    if (!fp.ok()) return fp.problem();
     // pictures: the vocabulary's token for a picture's rows (run_engine)
     if (o.vision && m.meta().find_string("tokenizer.ggml.tokens", lamina::hy4::kImagePadToken) < 0)
         return "the model's vocabulary has no image pad token, so --vision has no cells to fill";
@@ -478,26 +511,16 @@ std::string inkling2_file_problem(const GgufModel& m, const FileCheckOptions& o)
             return p + ": the experts' tensors are not " + std::to_string(E) + " blobs of the layout's rows";
     }
     // each dense tensor as load() reads it (inkling2_load.cpp): floats (F32, or a type ggml dequantizes), mat
-    std::string bad;
-    auto find = [&](const std::string& name) {
-        const TensorInfo* t = m.find(name);
-        if (t == nullptr && bad.empty()) bad = "missing " + name;
-        return bad.empty() ? t : nullptr;
-    };
-    auto floats = [&](const std::string& name) {
-        if (const TensorInfo* t = find(name); t && !floats_readable(t->type))
-            bad = name + " is " + t->type_name() + ", which has no dequantizer here";
-    };
-    auto mat = [&](const std::string& name) {
-        if (const TensorInfo* t = find(name)) bad = inkling2::matrix_problem(name, *t);
-    };
-    if (const TensorInfo* t = find("token_embd.weight"); t && !floats_readable(t->type))
-        return std::string("token_embd.weight is ") + t->type_name() + ", which has no dequantizer here";
+    FirstProblem fp(m);
+    auto floats = [&](const std::string& name) { fp.need(name, dequant_problem); };
+    auto mat = [&](const std::string& name) { fp.need(name, inkling2::matrix_problem); };
+    if (const TensorInfo* t = fp.find("token_embd.weight"); t && !floats_readable(t->type))
+        return dequant_problem("token_embd.weight", *t);
     floats("token_embd_norm.weight");
     floats("output_norm.weight");
     floats("output_res_query.weight");
     mat("output.weight");
-    for (int64_t l = 0; l < g.n_layers && bad.empty(); ++l) {
+    for (int64_t l = 0; l < g.n_layers && fp.ok(); ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
         for (const char* n : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_rel.weight", "attn_gate.weight",
                               "attn_output.weight"})
@@ -524,7 +547,7 @@ std::string inkling2_file_problem(const GgufModel& m, const FileCheckOptions& o)
                 for (const char* part : {"down", "gain", "forget"}) floats(inkling2::ctrl_name(g, l, c, part));
             }
     }
-    if (!bad.empty()) return bad;
+    if (!fp.ok()) return fp.problem();
     // pictures: the token the chat template names for a picture's rows (run_engine)
     if (o.vision && inkling2::image_pad_token(m.meta()) < 0)
         return "the model's chat template names no token for a picture's rows, so --vision has no cells to fill";
