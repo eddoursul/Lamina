@@ -9,6 +9,7 @@
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/expert_cache.hpp"
+#include "lamina/core/ggml_floats.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/run_owned.hpp"
@@ -130,22 +131,15 @@ struct Loader : lamina::core::GgufLoader {   // (the shared loader; this path's 
         m.d = device_bytes(name);
         return m;
     }
-    /// a tensor's values as floats, whatever its format (ggml's dequantizers)
+    /// a tensor's values as floats, whatever its format (core/ggml_floats.hpp: ggml's dequantizers)
     std::vector<float> floats(const std::string& name) {
         const lamina::TensorInfo* t = nullptr;
         const uint8_t* src = host(name, &t);
-        const size_t n = (size_t) t->elements();
-        std::vector<float> h(n);
-        if (t->type == GgmlType::F32) {
-            std::memcpy(h.data(), src, n * 4);
-            return h;
-        }
-        const ggml_type_traits* tr = t->type < GGML_TYPE_COUNT ? ggml_get_type_traits((ggml_type) t->type) : nullptr;
-        if (tr == nullptr || tr->to_float == nullptr) {
+        std::vector<float> h((size_t) t->elements());
+        if (!lamina::core::read_floats(t->type, src, h.size(), h.data())) {
             std::fprintf(stderr, "lamina: %s is %s, which has no dequantizer here\n", name.c_str(), t->type_name());
             throw Fatal{1};
         }
-        tr->to_float(src, h.data(), (int64_t) n);
         return h;
     }
     const float* f32(const std::string& name) { return floats_on_device(floats(name)); }

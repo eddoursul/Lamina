@@ -3,6 +3,7 @@
 // the drafter's host part, the forwards' host part; env_on.
 #include "inkling2_engine.hpp"
 #include "lamina/core/device_memory.hpp"
+#include "lamina/core/ggml_floats.hpp"
 #include "lamina/core/peer_link.hpp"
 #include "lamina/inkling2/prefill_budget.hpp"
 
@@ -1501,11 +1502,8 @@ void Engine::head_all(Rows& R, int T, int n) {
 void Engine::embed_row(int32_t tok, float* row) {
     const Geometry& g = m->g;
     const size_t N = (size_t) g.n_embd;
-    const ggml_type_traits* tr =
-        m->embd_type != GgmlType::F32 ? ggml_get_type_traits((ggml_type) m->embd_type) : nullptr;
-    const uint8_t* src = m->embd.get() + (size_t) tok * m->embd_row;
-    if (tr) tr->to_float(src, row, (int64_t) N);
-    else std::memcpy(row, src, N * 4);
+    // (a type the file check took: floats_readable)
+    lamina::core::read_floats((uint32_t) m->embd_type, m->embd.get() + (size_t) tok * m->embd_row, N, row);
     double ss = 0;
     for (size_t i = 0; i < N; ++i) ss += (double) row[i] * (double) row[i];
     const float inv = 1.0f / std::sqrt((float) (ss / (double) N) + g.eps);

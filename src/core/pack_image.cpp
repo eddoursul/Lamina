@@ -9,6 +9,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/artifact/gguf_split.hpp"
+#include "lamina/core/ggml_floats.hpp"
 #include "lamina/core/native_dense.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/cpu/hadamard.hpp"
@@ -257,36 +258,6 @@ std::string native_problem(const std::string& name, uint32_t type, int64_t n_lay
                   : name + " is " + type_str(type) + ": the engine reads it neither from the GGUF nor in a float form";
 }
 
-/// Whether this build dequantizes `type` (ggml's own dequantizers, the ones llama.cpp reads the type with).
-bool dequantizable(uint32_t type) {
-    uint64_t be = 0, bb = 0;
-    if (type >= (uint32_t) GGML_TYPE_COUNT || !block_of(type, be, bb)) return false;
-    const ggml_type_traits* tr = ggml_get_type_traits((ggml_type) type);
-    return tr->to_float != nullptr && (uint64_t) tr->blck_size == be && (uint64_t) tr->type_size == bb;
-}
-
-/// `n` values of a `type` tensor's whole blocks at `src` as f32: floats exactly, quantized ones through ggml.
-void decode(uint32_t type, const uint8_t* src, size_t n, float* out) {
-    switch (type) {
-        case GgmlType::F32: std::memcpy(out, src, n * 4); return;
-        case GgmlType::F16:
-            for (size_t i = 0; i < n; ++i) {
-                uint16_t h;
-                std::memcpy(&h, src + i * 2, 2);
-                out[i] = lamina::kernels::f32_from_f16(h);
-            }
-            return;
-        case GgmlType::BF16:
-            for (size_t i = 0; i < n; ++i) {
-                uint16_t h;
-                std::memcpy(&h, src + i * 2, 2);
-                out[i] = lamina::kernels::f32_from_bf16(h);
-            }
-            return;
-        default: ggml_get_type_traits((ggml_type) type)->to_float(src, out, (int64_t) n); return;
-    }
-}
-
 /// `n` values in the piece's engine form at `out` (BF16 and F16 round to nearest-even, as gguf-py's quantize(BF16)
 /// and numpy's astype(float16) do), or false with the refusal.
 bool encode(const PackImage::Piece& p, const float* v, size_t n, uint8_t* out, std::string& err) {
@@ -366,7 +337,7 @@ bool piece_bytes(const PackImage::Piece& p, const std::vector<std::string>& shar
         src.resize((size_t) ((b1 - b0) * bb));
         vals.resize((size_t) ((b1 - b0) * be));
         if (!read_shard(shards, files, p.shard, p.src_off + b0 * bb, src.data(), src.size(), err)) return false;
-        decode(p.type, src.data(), vals.size(), vals.data());
+        read_floats(p.type, src.data(), vals.size(), vals.data());   // (a type build() took: floats_readable)
         const float* v = vals.data() + (c0 - b0 * be);
         // the bytes of elements [c0, c1) that the range asks for: all of them but at its two ends
         const uint64_t lo = std::max<uint64_t>(c0 * dsz, rel), hi = std::min<uint64_t>(c1 * dsz, rel + n);
@@ -571,7 +542,7 @@ bool PackImage::build(const std::vector<std::string>& shards, PackImage& out, st
                 if (native) {
                     std::string why = native_problem(t.name, t.type, trunk);
                     if (!why.empty()) problems.push_back(std::move(why));
-                } else if (!is_float(t.type) && !dequantizable(t.type)) {
+                } else if (!floats_readable(t.type)) {
                     problems.push_back(t.name + " is " + type_str(t.type) +
                                        ", which this engine cannot dequantize to "
                                        "the " +

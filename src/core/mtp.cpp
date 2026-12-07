@@ -8,6 +8,7 @@
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/draft_pass.hpp"
 #include "lamina/core/geometry.hpp"
+#include "lamina/core/ggml_floats.hpp"
 #include "lamina/core/graph_capture.hpp"
 #include "lamina/core/native_head.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
@@ -96,35 +97,6 @@ bool model_gguf(const std::string& path) {
     }
 }
 
-/// `n` values of a `type` tensor's whole blocks at `src` as floats: F32, F16 and BF16 exactly, a quantized type as
-/// ggml reads it (as the pack dequantizes it, core::PackImage); false for a type this build cannot read
-bool to_f32(uint32_t type, const uint8_t* src, size_t n, float* out) {
-    switch (type) {
-        case GgmlType::F32: std::memcpy(out, src, n * 4); return true;
-        case GgmlType::F16:
-        case GgmlType::BF16:
-            for (size_t i = 0; i < n; ++i) {
-                uint16_t h;
-                std::memcpy(&h, src + i * 2, 2);
-                out[i] = type == GgmlType::F16 ? lamina::kernels::f32_from_f16(h) : lamina::kernels::f32_from_bf16(h);
-            }
-            return true;
-        default:
-            if (type < (uint32_t) GGML_TYPE_COUNT)
-                if (const ggml_type_traits* tr = ggml_get_type_traits((ggml_type) type); tr->to_float != nullptr) {
-                    tr->to_float(src, out, (int64_t) n);
-                    return true;
-                }
-            return false;
-    }
-}
-
-/// Whether to_f32 reads `type`
-bool reads(uint32_t type) {
-    if (type == GgmlType::F32 || type == GgmlType::F16 || type == GgmlType::BF16) return true;
-    return type < (uint32_t) GGML_TYPE_COUNT && ggml_get_type_traits((ggml_type) type)->to_float != nullptr;
-}
-
 /// A dense tensor the layer reads (record_front, record_rest, prompt_kv): its name and kind in the layer's forms, the
 /// model's MTP block's tensor it comes from (load_nextn; null: one of eh_proj's halves) and its shape at a geometry
 struct DenseWant {
@@ -170,7 +142,7 @@ std::vector<DenseWant> dense_wants(const ModelGeometry& g) {
 
 std::string mtp_experts_problem(uint32_t gu, uint32_t d, int64_t n_embd, int64_t n_ff) {
     if (lamina::kernels::native_expert_supported((int) gu, (int) d, n_embd, n_ff)) return {};
-    if (reads(gu) && reads(d) && n_embd % 32 == 0 && n_ff % 32 == 0 &&
+    if (floats_readable(gu) && floats_readable(d) && n_embd % 32 == 0 && n_ff % 32 == 0 &&
         lamina::kernels::native_expert_supported(GgmlType::Q8_0, GgmlType::Q8_0, n_embd, n_ff))
         return {};
     return std::string("the MTP block's experts' formats, ") + lamina::ggml_type_name(gu) + " / " +
@@ -531,7 +503,7 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
             return nullptr;
         }
         v.resize((size_t) t->elements());
-        if (!to_f32(t->type, m->shard(s).tensor_data(*t), v.size(), v.data())) {
+        if (!read_floats(t->type, m->shard(s).tensor_data(*t), v.size(), v.data())) {
             err = "mtp: " + b + src + " is " + t->type_name() + ", which this build cannot read";
             return nullptr;
         }
@@ -645,7 +617,7 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
         // an expert's matrix of `rows` rows of `cols` values at `src` (of `type`) as Q8_0 rows at `dst`
         const auto q8 = [&](uint32_t type, const uint8_t* src, uint64_t rows, uint64_t cols, uint8_t* dst) {
             x.resize((size_t) (rows * cols));
-            to_f32(type, src, x.size(), x.data());
+            read_floats(type, src, x.size(), x.data());
             lamina::kernels::cpu::quantize_q8_0_rows(x.data(), (int64_t) rows, (int64_t) cols, dst, 8);
         };
         const bool ok = put_experts(

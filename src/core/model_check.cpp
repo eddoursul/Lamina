@@ -8,6 +8,7 @@
 #include "lamina/artifact/model_family.hpp"
 #include "lamina/core/family_layout.hpp"
 #include "lamina/core/geometry.hpp"
+#include "lamina/core/ggml_floats.hpp"
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/layout.hpp"
 #include "lamina/core/lora_limits.hpp"
@@ -82,13 +83,6 @@ namespace K = lamina::kernels;
 namespace C = lamina::kernels::cpu;
 
 std::string blk(int64_t l, const char* suffix) { return "blk." + std::to_string(l) + "." + suffix; }
-
-/// ggml has a dequantizer for the type (Inkling 2's floats and embedding: ggml's to_float)
-bool ggml_reads(uint32_t t) {
-    if (t == GgmlType::F32) return true;
-    const ggml_type_traits* tr = t < GGML_TYPE_COUNT ? ggml_get_type_traits((ggml_type) t) : nullptr;
-    return tr != nullptr && tr->to_float != nullptr;
-}
 
 /// NativeDense::load's directory checks of every shard (native_dense.hpp's ShardDirectory)
 std::string dense_directory(const GgufModel& m) {
@@ -512,7 +506,7 @@ std::string inkling2_file_problem(const GgufModel& m, const FileCheckOptions& o)
         return bad.empty() ? t : nullptr;
     };
     auto floats = [&](const std::string& name) {
-        if (const TensorInfo* t = find(name); t && !ggml_reads(t->type))
+        if (const TensorInfo* t = find(name); t && !floats_readable(t->type))
             bad = name + " is " + t->type_name() + ", which has no dequantizer here";
     };
     auto mat = [&](const std::string& name) {
@@ -529,7 +523,7 @@ std::string inkling2_file_problem(const GgufModel& m, const FileCheckOptions& o)
                   " values, which this path's "
                   "kernels do not read";
     };
-    if (const TensorInfo* t = find("token_embd.weight"); t && !ggml_reads(t->type))
+    if (const TensorInfo* t = find("token_embd.weight"); t && !floats_readable(t->type))
         return std::string("token_embd.weight is ") + t->type_name() + ", which has no dequantizer here";
     floats("token_embd_norm.weight");
     floats("output_norm.weight");
