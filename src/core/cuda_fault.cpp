@@ -20,15 +20,8 @@ std::atomic<void (*)(const std::string&)> g_hook{nullptr};
 /// cuDevicePrimaryCtxGetState through the runtime's entry points (no driver library linked), or null
 decltype(&cuDevicePrimaryCtxGetState) primary_state() {
     static const auto fn = []() -> decltype(&cuDevicePrimaryCtxGetState) {
-        cudaDriverEntryPointQueryResult q{};
-        void* p = nullptr;
-        const cudaError_t e =
-            cudaGetDriverEntryPointByVersion("cuDevicePrimaryCtxGetState", &p, 12000, cudaEnableDefault, &q);
-        if (e != cudaSuccess || q != cudaDriverEntryPointSuccess || p == nullptr) {
-            (void) cudaGetLastError();
-            return nullptr;
-        }
-        return (decltype(&cuDevicePrimaryCtxGetState)) p;
+        decltype(&cuDevicePrimaryCtxGetState) f = nullptr;
+        return driver_entry("cuDevicePrimaryCtxGetState", f) ? f : nullptr;
     }();
     return fn;
 }

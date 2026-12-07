@@ -1,5 +1,6 @@
 // include/lamina/core/cuda_host.hpp - host-side helpers the engine's parts share: a GPU current for one scope, a CUDA
-// call that may fail, mapped host memory, a bump allocator over one buffer, milliseconds on the steady clock.
+// call that may fail, a driver API function without the driver library, mapped host memory, a bump allocator over one
+// buffer, milliseconds on the steady clock.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -34,6 +35,23 @@ inline bool soft(cudaError_t e) {
     if (e == cudaSuccess) return true;
     (void) cudaGetLastError();
     return false;
+}
+
+/// The driver ABI the driver's functions are asked for (CUDA 12.0's): the runtime finds them in the driver it runs on
+inline constexpr int kDriverEntryVersion = 12000;
+
+/// The driver API function `name` into `f` (a pointer of its type) through the runtime's entry points, no driver
+/// library linked; false, the error cleared, where the driver has none.
+template <class F> bool driver_entry(const char* name, F& f) {
+    cudaDriverEntryPointQueryResult q{};
+    void* p = nullptr;
+    const cudaError_t e = cudaGetDriverEntryPointByVersion(name, &p, kDriverEntryVersion, cudaEnableDefault, &q);
+    if (e != cudaSuccess || q != cudaDriverEntryPointSuccess || p == nullptr) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    f = reinterpret_cast<F>(p);
+    return true;
 }
 
 /// zeroed host memory the GPU maps: the host pointer in *h, the device's in *d
