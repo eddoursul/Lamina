@@ -175,6 +175,11 @@ bool WeightTable::load(const PackContents& pack, void* arena_base, uint64_t aren
         err = "arena is " + std::to_string(arena_bytes) + " B but the index needs " + std::to_string(pool);
         return false;
     }
+    for (size_t i = 0; i < rows.size(); ++i)   // (each row inside the pool: the arena holds no more)
+        if (!skipped[i] && (rows[i].dst_off > pool || rows[i].dst_bytes > pool - rows[i].dst_off)) {
+            err = rows[i].name + ": its bytes end past the index's pool of " + std::to_string(pool) + " B";
+            return false;
+        }
 
     Staging stage;
     if (cudaHostAlloc(&stage.p, CHUNK, cudaHostAllocDefault) != cudaSuccess) {
