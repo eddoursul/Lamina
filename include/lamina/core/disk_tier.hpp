@@ -1,4 +1,4 @@
-// include/lamina/core/disk_tier.hpp - the prompt caches' disk tier (SequenceCache's, Hy4-flash's park): parked
+// include/lamina/core/disk_tier.hpp - the prompt caches' disk tier (SequenceCache's park, every path's): parked
 // conversations in files of a folder of this process's own, within a budget, read and written past the file cache
 // through a pinned stage of two halves.
 //
