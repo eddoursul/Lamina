@@ -833,7 +833,6 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
     using namespace lamina::kernels;
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
-    const QsaShapes s = lamina::kernels::qsa_shapes(g);
     const int32_t* step = step_ + row0 * 4;
     const int32_t* pos = pos_ + row0 * NH;
     // ---- the two input branches
