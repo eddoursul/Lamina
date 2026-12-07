@@ -198,11 +198,11 @@ struct PromptSplit::Impl::St final : public SplitOut {
     /// `runs` through the staging buffer, a buffer's worth at a time: from the main GPU's memory to this stage's
     /// (`in`) or back.  Each side's copies go out once the buffer is theirs, waited for on the host: a copy queued
     /// behind a wait holds up every copy queued after it on its GPU's copy engine (another stage's too).  The last
-    /// batch's copies to the reading side are left running (`last_read`).  The caller may have either device current.
+    /// batch's copies to the reading side are left running (`last_read`).  The caller may have either device current,
+    /// and has it again on every return (the stage's thread sets its device once).
     cudaEvent_t last_read = nullptr;
     bool stage_copy(const std::vector<Run>& runs, bool in, std::string& e) {
-        int cur = 0;
-        cudaGetDevice(&cur);
+        const core::OnDevice keep(-1);
         if (peer) {
             // one copy each, on the stream of the card that makes it (its context has the other's memory: a copy on
             // the other card's stream the driver would stage through host memory), behind the writer's work so far;
@@ -235,7 +235,6 @@ struct PromptSplit::Impl::St final : public SplitOut {
                 cudaEventRecord(rev, rs);
             }
             last_read = rev;
-            cudaSetDevice(cur);
             const cudaError_t x = cudaGetLastError();
             if (x != cudaSuccess) {
                 e = std::string("prompt split: peer copies: ") + cudaGetErrorString(x);
@@ -293,9 +292,7 @@ struct PromptSplit::Impl::St final : public SplitOut {
                 r.dst += n;
                 r.bytes -= n;
             }
-        const bool ok = flush();
-        cudaSetDevice(cur);
-        return ok;
+        return flush();
     }
 
     /// The runs of cells [c0, c1) of every QSA layer here (and the pooled keys of their blocks), from this stage's
