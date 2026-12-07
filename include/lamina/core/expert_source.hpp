@@ -23,6 +23,7 @@
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/cpu/pool.hpp"
+#include "lamina/platform/slice_read.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -259,9 +260,9 @@ public:
     /// one from the model for the GPU that keeps it.
     void set_vram_only(std::vector<uint8_t> mask) { vram_only_ = std::move(mask); }
     /// Before open(), --no-file-cache: the experts read from the GGUF past the OS file cache (Windows: unbuffered
-    /// reads; Linux: the pages read dropped from the page cache), which then keeps no second copy of them.  Where
-    /// the RAM holds the arena and the cached file together, the cache settles on pages the later starts' arenas
-    /// would have had (on this PC the faster ones).  Each start reads the experts from the drive.
+    /// reads; Linux: the pages read dropped from the page cache), read_file_blob's too, which then keeps no second
+    /// copy of them.  Where the RAM holds the arena and the cached file together, the cache settles on pages the
+    /// later starts' arenas would have had (on this PC the faster ones).  Each start reads the experts from the drive.
     void set_uncached(bool on) { uncached_ = on; }
     void close();
 
@@ -276,7 +277,8 @@ public:
     bool in_ram(int64_t layer, int64_t expert) const override {
         return idx_.empty() || idx_[(size_t) (layer * n_expert_ + expert)] >= 0;
     }
-    /// One expert's blob read from the model into `dst` (blob_bytes(layer) bytes; any expert, thread-safe).
+    /// One expert's blob read from the model into `dst` (blob_bytes(layer) bytes; any expert, thread-safe): a read a
+    /// role from the shards open since open().
     bool read_file_blob(int64_t layer, int64_t expert, uint8_t* dst, std::string& err) const;
     /// The bytes the arena left out (set_vram_only).
     uint64_t vram_only_bytes() const { return vram_only_bytes_; }
@@ -357,7 +359,7 @@ private:
                                                       const std::vector<uint8_t>& on_gpu) const;
     uint64_t vram_only_bytes_ = 0;
     std::vector<std::pair<size_t, uint64_t>> spans_;   ///< per (layer, role): its shard and the tensor's offset
-    std::vector<int> fds_;                             ///< the shards, open for read_file_blob
+    std::vector<lamina::platform::FileAt> files_;      ///< the shards, open for read_file_blob
 };
 
 }   // namespace lamina::core

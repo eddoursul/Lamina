@@ -875,21 +875,15 @@ void ArenaExpertSource::compose_note(const OpenState& st) {
 }
 
 // the experts' places in the model's files: read_file_blob's (an expert only in VRAM, and any other one
-// LAMINA_LOAD_VERIFY compares after a move), its files kept open under Linux
+// LAMINA_LOAD_VERIFY compares after a move), its files kept open, read past the cache as the load is
 bool ArenaExpertSource::open_files(const OpenState& st, std::string& err) {
     for (const GgufSpan& sp : st.spans) spans_.emplace_back(sp.shard, sp.offset);
-#if !defined(_WIN32)
-    for (const auto& path_s : gguf_) {
-        fds_.push_back(::open(path_s.c_str(), O_RDONLY | O_CLOEXEC));
-        if (fds_.back() < 0) {
+    for (const auto& path_s : gguf_)
+        if (!files_.emplace_back().open(path_s, uncached_, err)) {
             close();
-            err = "ArenaExpertSource: cannot open " + path_s;
+            err = "ArenaExpertSource: " + err;
             return false;
         }
-    }
-#else
-    (void) err;
-#endif
     return true;
 }
 
@@ -930,11 +924,7 @@ void ArenaExpertSource::close() {
     pending_at_ = 0;
     vram_only_bytes_ = 0;
     spans_.clear();
-#if !defined(_WIN32)
-    for (const int fd : fds_)
-        if (fd >= 0) ::close(fd);
-#endif
-    fds_.clear();
+    files_.clear();
 }
 
 bool ArenaExpertSource::pinned(int64_t layer, int64_t expert) const {
@@ -974,28 +964,14 @@ bool ArenaExpertSource::read_file_blob(int64_t layer, int64_t expert, uint8_t* d
     for (int r = 0; r < 3; ++r) {
         const auto& [shard, offset] = spans_[(size_t) (3 * layer + r)];
         const uint64_t from = offset + (uint64_t) expert * per[r];
-#if !defined(_WIN32)
-        if (shard >= fds_.size()) {
+        if (shard >= files_.size()) {
             err = "ArenaExpertSource: the model's files are not open";
             return false;
         }
-        for (uint64_t got = 0; got < per[r];) {
-            const ssize_t n = ::pread(fds_[shard], dst + at[r] + got, (size_t) (per[r] - got), (off_t) (from + got));
-            if (n <= 0) {
-                err = "ArenaExpertSource: reading an expert from " + gguf_[shard] + " failed";
-                return false;
-            }
-            got += (uint64_t) n;
-        }
-#else
-        std::ifstream f(gguf_[shard], std::ios::binary);
-        f.seekg((std::streamoff) from);
-        f.read((char*) dst + at[r], (std::streamsize) per[r]);
-        if ((uint64_t) f.gcount() != per[r]) {
-            err = "ArenaExpertSource: reading an expert from " + gguf_[shard] + " failed";
+        if (!files_[shard].read(from, dst + at[r], per[r], err)) {
+            err = "ArenaExpertSource: reading an expert: " + err;
             return false;
         }
-#endif
     }
     return true;
 }

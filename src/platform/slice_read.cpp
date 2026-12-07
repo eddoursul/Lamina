@@ -6,12 +6,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <utility>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -229,5 +231,159 @@ bool read_slices(const std::vector<SliceRun>& runs, int threads, bool uncached, 
     if (seconds) *seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return !bad;
 }
+
+// ---- FileAt
+
+FileAt::FileAt(FileAt&& o) noexcept { *this = std::move(o); }
+
+FileAt& FileAt::operator=(FileAt&& o) noexcept {
+    if (this != &o) {
+        close();
+#if defined(_WIN32)
+        free_ = std::exchange(o.free_, {});
+#else
+        fd_ = std::exchange(o.fd_, -1);
+#endif
+        uncached_ = o.uncached_;
+        path_ = std::move(o.path_);
+    }
+    return *this;
+}
+
+#if defined(_WIN32)
+namespace {
+
+constexpr uint64_t kFileAtPiece = (uint64_t) 8 << 20;   // an unbuffered read's most, through the thread's buffer
+
+// the calling thread's sector-aligned buffer for unbuffered reads, grown as asked, freed with the thread
+uint8_t* thread_buffer(size_t bytes) {
+    struct Buffer {
+        uint8_t* p = nullptr;
+        size_t n = 0;
+        ~Buffer() {
+            if (p != nullptr) VirtualFree(p, 0, MEM_RELEASE);
+        }
+    };
+    thread_local Buffer b;
+    if (b.n < bytes) {
+        if (b.p != nullptr) VirtualFree(b.p, 0, MEM_RELEASE);
+        b.p = (uint8_t*) VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        b.n = b.p != nullptr ? bytes : 0;
+    }
+    return b.p;
+}
+
+// `path` opened to read synchronously (unbuffered where `uncached`)
+HANDLE open_read(const std::string& path, bool uncached) {
+    return CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                       uncached ? FILE_FLAG_NO_BUFFERING : 0, nullptr);
+}
+
+// `n` bytes at `at` into `buf` through the synchronous handle `h`: the bytes read (fewer at the file's end), or -1
+// where the read failed
+int64_t read_at(HANDLE h, uint64_t at, uint8_t* buf, DWORD n) {
+    OVERLAPPED ov{};   // (the offset alone: the call returns once the bytes are read)
+    ov.Offset = (DWORD) at;
+    ov.OffsetHigh = (DWORD) (at >> 32);
+    DWORD got = 0;
+    if (!ReadFile(h, buf, n, &got, &ov)) return GetLastError() == ERROR_HANDLE_EOF ? 0 : -1;
+    return (int64_t) got;
+}
+
+}   // namespace
+
+bool FileAt::open(const std::string& path, bool uncached, std::string& err) {
+    close();
+    HANDLE h = open_read(path, uncached);
+    if (h == INVALID_HANDLE_VALUE) {
+        err = "cannot open " + path + " (error " + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    free_.push_back(h);
+    uncached_ = uncached;
+    path_ = path;
+    return true;
+}
+
+void FileAt::close() {
+    for (void* h : free_) CloseHandle((HANDLE) h);
+    free_.clear();
+}
+
+bool FileAt::read(uint64_t offset, void* dst, uint64_t n, std::string& err) const {
+    HANDLE h = INVALID_HANDLE_VALUE;   // a handle of this thread's alone while it reads
+    {
+        const std::lock_guard<std::mutex> lk(mu_);
+        if (!free_.empty()) {
+            h = (HANDLE) free_.back();
+            free_.pop_back();
+        }
+    }
+    if (h == INVALID_HANDLE_VALUE) h = open_read(path_, uncached_);
+    if (h == INVALID_HANDLE_VALUE) {
+        err = "cannot open " + path_ + " (error " + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    uint8_t* out = (uint8_t*) dst;
+    uint64_t done = 0;
+    while (done < n) {
+        const uint64_t at = offset + done;
+        if (!uncached_) {   // straight into its place
+            const DWORD len = (DWORD) std::min<uint64_t>(n - done, (uint64_t) 1 << 30);
+            const int64_t got = read_at(h, at, out + done, len);
+            if (got <= 0) break;
+            done += (uint64_t) got;
+            continue;
+        }
+        // unbuffered: whole sectors into the thread's buffer, the asked part copied out
+        const uint64_t at0 = at / kSector * kSector, head = at - at0;
+        const uint64_t want = std::min(n - done, kFileAtPiece - head);
+        const uint64_t len = (head + want + kSector - 1) / kSector * kSector;
+        uint8_t* buf = thread_buffer((size_t) len);
+        const int64_t got = buf != nullptr ? read_at(h, at0, buf, (DWORD) len) : -1;
+        if (got <= (int64_t) head) break;
+        const uint64_t take = std::min(want, (uint64_t) got - head);
+        std::memcpy(out + done, buf + head, (size_t) take);
+        done += take;
+    }
+    {
+        const std::lock_guard<std::mutex> lk(mu_);
+        free_.push_back(h);
+    }
+    if (done == n) return true;
+    err = "a read of " + path_ + " failed";
+    return false;
+}
+#else
+bool FileAt::open(const std::string& path, bool uncached, std::string& err) {
+    close();
+    fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd_ < 0) {
+        err = "cannot open " + path + " (" + std::strerror(errno) + ")";
+        return false;
+    }
+    uncached_ = uncached;
+    path_ = path;
+    return true;
+}
+
+void FileAt::close() {
+    if (fd_ >= 0) ::close(fd_);
+    fd_ = -1;
+}
+
+bool FileAt::read(uint64_t offset, void* dst, uint64_t n, std::string& err) const {
+    uint64_t done = 0;
+    while (done < n) {
+        const ssize_t got = ::pread(fd_, (uint8_t*) dst + done, (size_t) (n - done), (off_t) (offset + done));
+        if (got <= 0) break;
+        done += (uint64_t) got;
+    }
+    if (uncached_) (void) posix_fadvise(fd_, (off_t) offset, (off_t) done, POSIX_FADV_DONTNEED);
+    if (done == n) return true;
+    err = "a read of " + path_ + " failed";
+    return false;
+}
+#endif
 
 }   // namespace lamina::platform

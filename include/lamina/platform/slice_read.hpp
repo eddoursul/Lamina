@@ -40,6 +40,37 @@ bool read_slices(const std::vector<SliceRun>& runs, int threads, bool uncached, 
                  const std::function<uint8_t*(int)>& base, std::string& err, double* seconds = nullptr,
                  const std::function<void(int)>& done = nullptr);
 
+/// A file read at given offsets by several threads at once, past the OS file cache (`uncached`: unbuffered reads, on
+/// Windows through an aligned buffer of the calling thread's own; on Linux the pages dropped from the cache once read)
+/// or through it.  Under Windows a reading thread takes a synchronous handle no other thread reads through (one is
+/// opened where none is free): a handle's reads are serialized, and an overlapped one's cached reads leave the cache
+/// manager's fast path where the pages wait on the standby list.  Moves, does not copy; closed while nothing reads.
+class FileAt {
+public:
+    FileAt() = default;
+    ~FileAt() { close(); }
+    FileAt(const FileAt&) = delete;
+    FileAt& operator=(const FileAt&) = delete;
+    FileAt(FileAt&& o) noexcept;
+    FileAt& operator=(FileAt&& o) noexcept;
+
+    /// `path` (UTF-8) opened to read; false with the reason.
+    bool open(const std::string& path, bool uncached, std::string& err);
+    void close();
+    /// `n` bytes at `offset` into `dst`; false with the reason where a read fails or the file ends before them.
+    bool read(uint64_t offset, void* dst, uint64_t n, std::string& err) const;
+
+private:
+#if defined(_WIN32)
+    mutable std::mutex mu_;
+    mutable std::vector<void*> free_;   // the handles no thread reads through now
+#else
+    int fd_ = -1;
+#endif
+    bool uncached_ = false;
+    std::string path_;
+};
+
 /// The groups' places made in order on a thread of their own while the reads go on: the maker says how many it has
 /// made (made) and that it stopped (stop: no more will come); base(group) waits for its group's (wait).  What `made`
 /// published before is seen by the thread that `wait` lets through.
