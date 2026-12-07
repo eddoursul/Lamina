@@ -120,8 +120,11 @@ struct GpuProbe {
     bool display = true;
     bool display_known = false;
 };
-/// The devices' probes: their links woken together (copies until each link is at its full PCIe generation, 0.4-0.5 s
-/// here), then each one's copies timed alone; `main_device` current after.
+/// The devices' probes: their links woken together (copies until each link is at its full PCIe generation, up to 0.6
+/// s here), then each one's copies timed alone (0.22 s for three cards); a rate measured on a link NVML saw at its full
+/// generation kept for the boot (boot_cache.hpp: gpu-links.txt, by bus id and UUID; LAMINA_LINK_CACHE names another
+/// file, 0 none), and a later start's card read from there instead.  The desktop's use read each time.  `main_device`
+/// current after.
 std::vector<GpuProbe> probe_gpus(const std::vector<int>& devices, int main_device);
 
 /// GPUs' clocks locked while the engine generates (--second-gpu-clocks): under a tier's short shares the driver lowers

@@ -312,7 +312,7 @@ if(LAMINA_ENABLE_CUDA)
   add_library(lamina_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp
     src/core/prompt_cache.cpp src/core/adaptive_tier.cpp src/core/tier_gpu.cpp src/core/arena_place.cpp
-    src/core/split_head.cpp src/core/gpu_select.cpp src/core/peer_link.cpp
+    src/core/split_head.cpp src/core/gpu_select.cpp src/core/peer_link.cpp src/core/boot_cache.cpp
     src/core/peer_rules.cpp src/core/gpu_usable.cu src/core/pack_image.cpp
     src/core/control_vector.cpp src/core/model_check.cpp src/core/ggml_floats.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/embedded_profile.cpp)
@@ -422,6 +422,9 @@ if(LAMINA_ENABLE_CUDA)
   # how the options name a GPU: ordinals, UUIDs, bus ids, names whole or in part, and why none is found (CPU only)
   add_executable(gpu_select_test tests/core/gpu_select_test.cpp)
   target_link_libraries(gpu_select_test PRIVATE lamina_engine)
+  # a boot's cache file: this boot's lines read, kept or replaced, other boots' dropped, the file named or none (CPU only)
+  add_executable(boot_cache_test tests/core/boot_cache_test.cpp)
+  target_link_libraries(boot_cache_test PRIVATE lamina_engine)
   # the sequence state: every compiled shape's carve inside its bytes, a checkpoint loaded and saved alike (a GPU)
   add_executable(session_test tests/core/session_test.cpp)
   target_link_libraries(session_test PRIVATE lamina_engine)
@@ -472,6 +475,7 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME gguf_loader_test COMMAND gguf_loader_test)
     add_test(NAME weights_test COMMAND weights_test)
     add_test(NAME gpu_select_test COMMAND gpu_select_test)
+    add_test(NAME boot_cache_test COMMAND boot_cache_test)
     add_test(NAME session_test COMMAND session_test)
     set_tests_properties(session_test PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME native_dense_test COMMAND native_dense_test)
@@ -1295,7 +1299,7 @@ if(LAMINA_BUILD_TESTS)
   foreach(_t suffix_drafter_test gpu_cards_test bf16_bits_test prompt_plan_test tool_args_test block_form_test
  qwen_form_test output_parser_test jsonschema_suite pool_test pool_stress pool_placement iq_avx2_parity q8k_quant_parity draft_pass_test
              adaptive_policy_test adaptive_guard_test transfer_policy_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test prompt_cache_poison_test prompt_cache_ahead_test conversation_cache_test disk_tier_test
-             layout_test gguf_loader_test gpu_select_test native_dense_test
+             layout_test gguf_loader_test gpu_select_test boot_cache_test native_dense_test
              control_vector_test hy4_file_check_test inkling2_file_check_test mtp_tensors_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test pack_hadamard_test
              arena_read_test tokens_file_test vision_records_test deterministic_adapt_help platform_memory_test
              platform_spill_test platform_workers_test safetensors_test pretokenize_parity tokenizer_test

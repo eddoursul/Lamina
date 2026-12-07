@@ -1,6 +1,7 @@
 // src/core/gpu_select.cpp - see include/lamina/core/gpu_select.hpp.
 #include "lamina/core/gpu_select.hpp"
 
+#include "lamina/core/boot_cache.hpp"
 #include "lamina/core/cuda_fault.hpp"
 #include "lamina/platform/notice.hpp"
 #include "lamina/platform/text.hpp"
@@ -24,12 +25,16 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
+#include <set>
+#include <sstream>
 #include <thread>
 
 namespace lamina::core {
@@ -384,7 +389,17 @@ uint64_t gpu_loan_asked(int device) {
     return device >= 0 && (size_t) device < g_loan.size() ? g_loan[(size_t) device] : 0;
 }
 
-std::vector<GpuProbe> probe_gpus(const std::vector<int>& devices, int main_device) {
+namespace {
+
+// this boot's link rates (boot_cache.hpp): a line a card, "BUS UUID MB/S" (an integer: no locale's decimal point)
+constexpr const char* kLinkCache = "gpu-links.txt";
+constexpr const char* kLinkCacheEnv = "LAMINA_LINK_CACHE";
+
+std::string link_id(const GpuInfo& g) { return lower(g.bus_id) + " " + lower(g.uuid); }
+
+// The links of `devices` measured: their pinned host-to-device rates (GB/s, 0 where a card's copies could not be
+// made), and in `sure` whether NVML saw each link at its full generation before its copies were timed.
+std::vector<double> measure_links(const std::vector<int>& devices, std::vector<char>& sure) {
     struct Dev {
         void* buf = nullptr;
         cudaStream_t s = nullptr;
@@ -396,7 +411,7 @@ std::vector<GpuProbe> probe_gpus(const std::vector<int>& devices, int main_devic
     };
     const size_t n = devices.size();
     constexpr size_t kBytes = 64ull << 20;
-    std::vector<GpuProbe> out(n);
+    std::vector<double> out(n, 0.0);
     std::vector<Dev> d(n);
     const Nvml& nvml = Nvml::get();
     void* host = nullptr;
@@ -405,7 +420,6 @@ std::vector<GpuProbe> probe_gpus(const std::vector<int>& devices, int main_devic
     for (size_t i = 0; i < n; ++i) {
         Dev& x = d[i];
         x.nvml = nvml.handle(info_of(devices[i]).bus_id);
-        out[i].display = desktop(x.nvml, info_of(devices[i]).bus_id, out[i].display_known) || !out[i].display_known;
         x.ok = pinned && cudaSetDevice(devices[i]) == cudaSuccess && cudaMalloc(&x.buf, kBytes) == cudaSuccess &&
                cudaStreamCreateWithFlags(&x.s, cudaStreamNonBlocking) == cudaSuccess &&
                cudaEventCreate(&x.a) == cudaSuccess && cudaEventCreate(&x.b) == cudaSuccess &&
@@ -442,6 +456,7 @@ std::vector<GpuProbe> probe_gpus(const std::vector<int>& devices, int main_devic
     // then each link alone: the best of five copies, and of five more while those were still faster.  A link can
     // report its full generation before it copies at it: about one start in fifty the 5070 Ti's first five read 7.3
     // GB/s here (54 in the others), which left its prefetch off and, with "auto", would put it behind a 3090.
+    sure.assign(n, 0);
     for (size_t i = 0; i < n; ++i) {
         Dev& x = d[i];
         for (int fives = 0; x.ok && fives < 40; ++fives) {
@@ -456,10 +471,11 @@ std::vector<GpuProbe> probe_gpus(const std::vector<int>& devices, int main_devic
                     ms > 0)
                     best = std::max(best, (double) kBytes / (double) ms / 1e6);
             }
-            const bool faster = best > 1.05 * out[i].h2d_gbps;
-            out[i].h2d_gbps = std::max(out[i].h2d_gbps, best);
+            const bool faster = best > 1.05 * out[i];
+            out[i] = std::max(out[i], best);
             if (!faster) break;
         }
+        sure[i] = x.ok && x.up;
         cudaSetDevice(devices[i]);
         for (cudaEvent_t e : {x.a, x.b, x.done[0], x.done[1]})
             if (e) cudaEventDestroy(e);
@@ -468,6 +484,55 @@ std::vector<GpuProbe> probe_gpus(const std::vector<int>& devices, int main_devic
     }
     if (pinned) cudaFreeHost(host);
     (void) cudaGetLastError();
+    return out;
+}
+
+}   // namespace
+
+std::vector<GpuProbe> probe_gpus(const std::vector<int>& devices, int main_device) {
+    const size_t n = devices.size();
+    std::vector<GpuProbe> out(n);
+    const std::filesystem::path file = boot_cache_file(kLinkCache, kLinkCacheEnv);
+    const std::string key = boot_key();
+    std::map<std::string, double> kept;   // this boot's rates, by link_id
+    for (const std::string& line : boot_cache_read(file, key)) {
+        std::istringstream in(line);
+        std::string bus, uuid;
+        long long mbps = 0;
+        if (in >> bus >> uuid >> mbps && mbps > 0) kept[bus + " " + uuid] = (double) mbps / 1000.0;
+    }
+    std::vector<int> fresh;   // the devices this boot has no rate of, and their places in `out`
+    std::vector<size_t> at;
+    std::vector<std::string> ids(n);
+    for (size_t i = 0; i < n; ++i) {
+        const GpuInfo g = info_of(devices[i]);
+        out[i].display = desktop(Nvml::get().handle(g.bus_id), g.bus_id, out[i].display_known) || !out[i].display_known;
+        ids[i] = link_id(g);
+        if (const auto it = kept.find(ids[i]); it != kept.end()) {
+            out[i].h2d_gbps = it->second;
+            continue;
+        }
+        fresh.push_back(devices[i]);
+        at.push_back(i);
+    }
+    if (!fresh.empty()) {
+        std::vector<char> sure;
+        const std::vector<double> rate = measure_links(fresh, sure);
+        std::vector<std::string> lines;
+        std::set<std::string> now;
+        for (size_t k = 0; k < fresh.size(); ++k) {
+            out[at[k]].h2d_gbps = rate[k];
+            if (rate[k] <= 0 || !sure[k]) continue;   // a link not seen at its full generation is measured again
+            lines.push_back(ids[at[k]] + " " + std::to_string(std::llround(rate[k] * 1000.0)));
+            now.insert(ids[at[k]]);
+        }
+        auto keep = [&](const std::string& line) {
+            std::istringstream in(line);
+            std::string bus, uuid;
+            return in >> bus >> uuid && now.count(bus + " " + uuid) == 0;
+        };
+        if (!lines.empty()) boot_cache_write(file, key, keep, lines);
+    }
     cudaSetDevice(main_device);
     return out;
 }

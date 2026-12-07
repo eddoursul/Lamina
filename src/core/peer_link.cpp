@@ -11,16 +11,14 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <ctime>
 #include <filesystem>
-#include <fstream>
 #include <map>
 #include <mutex>
 #include <set>
 #include <sstream>
 
+#include "lamina/core/boot_cache.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/vmm.hpp"
@@ -28,16 +26,6 @@
 #include "lamina/platform/notice.hpp"
 #include "lamina/platform/spawn.hpp"
 #include "lamina/platform/text.hpp"
-
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
 
 namespace lamina::core {
 namespace {
@@ -258,54 +246,19 @@ std::vector<PeerCheck> check_cards(const std::vector<int>& devs) {
     return checks;
 }
 
-// ---- this boot's checks: a key that changes with the boot and the driver, a file in the user's cache folder
+// ---- this boot's checks (boot_cache.hpp): a pair's lines "A B SETTING..." (check_line's) or "A B fail WHY"
 
-std::string boot_key() {
-#if defined(_WIN32)
-    // the boot's time from the time since it, to 100 s
-    const long long boot = (long long) std::time(nullptr) - (long long) (GetTickCount64() / 1000);
-    std::string key = "boot" + std::to_string(boot / 100);
-#else
-    std::ifstream f("/proc/sys/kernel/random/boot_id");
-    std::string key;
-    std::getline(f, key);
-    key = std::string(trim(key));
-    if (key.empty()) key = "boot";
-#endif
-    int drv = 0;
-    if (cudaDriverGetVersion(&drv) != cudaSuccess) (void) cudaGetLastError();
-    return key + "/" + std::to_string(drv);
-}
-
-std::filesystem::path cache_file() {
-    if (const char* v = std::getenv("LAMINA_PEER_CACHE"); v != nullptr && *v)
-        return std::strcmp(v, "0") == 0 ? std::filesystem::path() : std::filesystem::path(v);
-#if defined(_WIN32)
-    const char* base = std::getenv("LOCALAPPDATA");
-    if (base == nullptr || !*base) return {};
-    return std::filesystem::path(base) / "lamina" / "peer-links.txt";
-#else
-    if (const char* x = std::getenv("XDG_CACHE_HOME"); x != nullptr && *x)
-        return std::filesystem::path(x) / "lamina" / "peer-links.txt";
-    const char* home = std::getenv("HOME");
-    if (home == nullptr || !*home) return {};
-    return std::filesystem::path(home) / ".cache" / "lamina" / "peer-links.txt";
-#endif
-}
+std::filesystem::path cache_file() { return boot_cache_file("peer-links.txt", "LAMINA_PEER_CACHE"); }
 
 using BusPair = std::pair<std::string, std::string>;   // (first, second): the lower bus id first
 
 // the cache's checks of this boot
 std::map<BusPair, PeerCheck> read_cache(const std::string& key) {
     std::map<BusPair, PeerCheck> out;
-    const std::filesystem::path p = cache_file();
-    if (p.empty()) return out;
-    std::ifstream f(p);
-    std::string line;
-    while (std::getline(f, line)) {
+    for (const std::string& line : boot_cache_read(cache_file(), key)) {
         std::istringstream in(line);
-        std::string k, a, b;
-        if (!(in >> k >> a >> b) || k != key) continue;
+        std::string a, b;
+        if (!(in >> a >> b)) continue;
         std::string rest;
         std::getline(in, rest);
         rest = std::string(trim(rest));
@@ -321,43 +274,27 @@ std::map<BusPair, PeerCheck> read_cache(const std::string& key) {
     return out;
 }
 
-// `checks` into the cache: this boot's other lines kept (a pair's too where its check is to run again: retry), older
-// boots' dropped; written to a file of this process's own (another process may write the cache meanwhile), then
-// renamed over it
+// `checks` into the cache: this boot's other lines kept (a pair's too where its check is to run again: retry)
 void write_cache(const std::string& key, const std::map<BusPair, PeerCheck>& checks) {
-    const std::filesystem::path p = cache_file();
-    if (p.empty() || std::all_of(checks.begin(), checks.end(), [](const auto& pc) { return pc.second.retry; })) return;
-    std::vector<std::string> keep;
-    {
-        std::ifstream f(p);
-        std::string line;
-        while (std::getline(f, line)) {
-            std::istringstream in(line);
-            std::string k, a, b;
-            if (!(in >> k >> a >> b) || k != key) continue;
-            if (const auto it = checks.find({a, b}); it != checks.end() && !it->second.retry) continue;
-            keep.push_back(line);
+    if (std::all_of(checks.begin(), checks.end(), [](const auto& pc) { return pc.second.retry; })) return;
+    std::vector<std::string> lines;
+    for (const auto& [pair, c] : checks) {
+        if (c.retry) continue;
+        const std::string ab = pair.first + " " + pair.second + " ";
+        if (!c.done) {
+            lines.push_back(ab + kFailLine + " " + c.why);
+            continue;
         }
+        for (int s = 0; s < 4; ++s) lines.push_back(ab + check_line(0, 1, c, s));
     }
-    std::error_code ec;
-    std::filesystem::create_directories(p.parent_path(), ec);
-    const std::filesystem::path tmp = p.string() + "." + std::to_string(platform::self_process_id()) + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::trunc);
-        if (!f) return;
-        for (const std::string& l : keep) f << l << "\n";
-        for (const auto& [pair, c] : checks) {
-            if (c.retry) continue;
-            if (!c.done) {
-                f << key << " " << pair.first << " " << pair.second << " " << kFailLine << " " << c.why << "\n";
-                continue;
-            }
-            for (int s = 0; s < 4; ++s)
-                f << key << " " << pair.first << " " << pair.second << " " << check_line(0, 1, c, s) << "\n";
-        }
-    }
-    std::filesystem::rename(tmp, p, ec);
-    if (ec) std::filesystem::remove(tmp, ec);
+    auto keep = [&](const std::string& line) {
+        std::istringstream in(line);
+        std::string a, b;
+        if (!(in >> a >> b)) return false;
+        const auto it = checks.find({a, b});
+        return it == checks.end() || it->second.retry;
+    };
+    boot_cache_write(cache_file(), key, keep, lines);
 }
 
 // The checks of the cards at `buses` (sorted, distinct): a child process (this program's --peer-probe) where the
