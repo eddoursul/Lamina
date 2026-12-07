@@ -49,7 +49,9 @@ private:
 
 // The GDN, QSA and shared-expert projections in their GGUF blocks (or BF16 rows), uploaded once and attached to the
 // matching WeightRef (native_data): the form the verify window and the prompt path read them in.  Unsupported types
-// keep the pack's.  Keep this object alive until every graph that reads them has been destroyed.
+// keep the pack's.  One allocation holds them all, each matrix followed by kWeightPad zero bytes (a cudaMalloc each
+// rounded every matrix up to the allocator's pages).  Keep this object alive until every graph that reads them has
+// been destroyed.
 class NativeDense {
 public:
     NativeDense() = default;
@@ -62,17 +64,19 @@ public:
     static bool served_names(const std::vector<std::string>& shards, bool include_ple_key, std::set<std::string>& out,
                              std::string& err);
     uint64_t weight_bytes() const { return bytes_; }
-    size_t tensor_count() const { return weights_.size(); }
+    size_t tensor_count() const { return count_; }
 
 private:
-    std::vector<DeviceBuffer> weights_;
+    DeviceBuffer data_;
+    size_t count_ = 0;
     uint64_t bytes_ = 0;
 };
 /// --hc-q8: the hyper-connection projections' down and up matrices (hc_attn_*, hc_ffn_*, output_hc_*) only in 8 bits:
 /// int8 codes and an f16 scale a 32 values, the GGUF's own Q8_0 values where it stores them so (UD-Q4_K_XL), else its
 /// values rounded as ggml's quantize_row_q8_0_ref rounds them (IQ3_S's BF16).  Attached to the canonical WeightRef
 /// (hc_codes, hc_scales), whose BF16 copy the arena skips (`names`): the verify window reads them in 8 bits (fused_gr's
-/// q_down / q_up), the prompt path dequantizes them to BF16 once a layer (Q8_0 ones bitwise the pack's copy).
+/// q_down / q_up), the prompt path dequantizes them to BF16 once a layer (Q8_0 ones bitwise the pack's copy).  The
+/// codes and scales of them all in one allocation.
 class HcQ8 {
 public:
     HcQ8() = default;
@@ -82,10 +86,11 @@ public:
     /// The canonical names of these matrices in the shards (from the headers only), for the arena to skip.
     static bool names(const std::vector<std::string>& shards, std::set<std::string>& out, std::string& err);
     uint64_t bytes() const { return bytes_; }
-    size_t matrices() const { return allocs_.size() / 2; }
+    size_t matrices() const { return count_; }
     size_t stored_q8_0() const { return q8_0_; }   ///< of them taken as the GGUF stores them
 private:
-    std::vector<DeviceBuffer> allocs_;
+    DeviceBuffer data_;
+    size_t count_ = 0;
     uint64_t bytes_ = 0;
     size_t q8_0_ = 0;
 };
