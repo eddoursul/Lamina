@@ -314,6 +314,8 @@ bool ServeLoop::next_line(std::string& out) {
     if (replace_left > 0)
         std::fprintf(stderr, "lamina serve: --arena-place: %zu of %zu swaps made before the request\n",
                      replace_planned - replace_left, replace_planned);
+    // the parked conversations the next park would evict, written to the disk tier ahead
+    while (!in->ready() && pcache->write_ahead()) {}
     // the learned profile, while no request waits, once its interval has passed since the last save
     const bool periodic = !prompt_heat.empty() && o.expert_profile_save_min > 0;
     const auto every =

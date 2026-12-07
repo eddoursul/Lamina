@@ -5,7 +5,8 @@
 //   2. a prefix of them back (a lent start, a cut): those cells, none after;
 //   3. the file cut where the sequence is rewritten and appended from there: the blocks past the cut give their place
 //      to the new one, the file holds the new cells, the old ones before the cut stay;
-//   4. a copy in RAM (the park's layout) written as the same blocks, read back as the cells;
+//   4. a copy in RAM (the park's layout) written as the same blocks, in two pieces (a part written ahead, then
+//      the rest), read back as the cells;
 //   5. records in slots: pieces back to back, a slot freed and reused, a record past its slot refused;
 //   6. the folder and its files go with the tier;
 //   7. the budget and the room by the disk's free bytes: unknown ones bound nothing (the budget does), a full disk's
@@ -123,15 +124,18 @@ int main() {
         std::vector<uint8_t> ram((size_t) bytes_of(0, 25000));
         (void) copy_of(dev)(0, 25000, 25000, ram.data(), true);
         auto g = tier.make();
-        check(tier.put_copy(*g, 25000, 4, bytes,
-                            [&](int64_t lo, int64_t hi, uint8_t* out) {
-                                for (int k = 0; k < 2; ++k) {
-                                    const uint8_t* src = ram.data() + (k == 0 ? 0 : 25000 * kRow[0]) + lo * kRow[k];
-                                    std::memcpy(out, src, (size_t) ((hi - lo) * kRow[k]));
-                                    out += (hi - lo) * kRow[k];
-                                }
-                            }),
-              "a copy in RAM written in blocks");
+        const DiskTier::Pack pack = [&](int64_t lo, int64_t hi, uint8_t* out) {
+            for (int k = 0; k < 2; ++k) {
+                const uint8_t* src = ram.data() + (k == 0 ? 0 : 25000 * kRow[0]) + lo * kRow[k];
+                std::memcpy(out, src, (size_t) ((hi - lo) * kRow[k]));
+                out += (hi - lo) * kRow[k];
+            }
+        };
+        check(tier.block_cells(0, 25000, 4, bytes) == 25000 && tier.block_cells(24000, 25000, 4, bytes) == 1000,
+              "a block holds the cells a stage half takes, the range's at most");
+        check(tier.put_copy(*g, 0, 10000, 4, bytes, pack) && g->cells == 10000 &&
+                  tier.put_copy(*g, 10000, 25000, 4, bytes, pack) && g->cells == 25000 && g->blocks.size() == 2,
+              "a copy in RAM written in two pieces (ahead, then the rest)");
         Device fromram;
         check(tier.get_cells(*g, 25000, copy_of(fromram)) && fromram.same(dev, 0, 25000), "and read back as the cells");
         // 5. records

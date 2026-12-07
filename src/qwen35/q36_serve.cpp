@@ -1266,7 +1266,8 @@ struct Serve {
         in = &input;
         for (;;) {
             std::string line;
-            if (!(n_active == 0 ? in->next(line) : in->poll(line))) {   // (slots decoding: a window, not a wait)
+            const auto ahead = [this] { return cache && cache->write_ahead(); };   // (between requests)
+            if (!(n_active == 0 ? in->next(line, ahead) : in->poll(line))) {   // (slots decoding: a window, not a wait)
                 if (n_active == 0) return 0;
                 window();
                 continue;

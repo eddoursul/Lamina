@@ -488,7 +488,7 @@ struct Serve {
         in = &input;
         for (;;) {
             std::string line;
-            if (!in->next(line)) return 0;
+            if (!in->next(line, [this] { return cache && cache->write_ahead(); })) return 0;
             if (line.empty()) continue;
             if (proto::has_fields(line, proto::kGen) || proto::has_fields(line, proto::kGenI)) {
                 request(line);

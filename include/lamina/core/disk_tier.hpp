@@ -11,6 +11,7 @@
 
 #include "lamina/platform/spill.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -134,8 +135,13 @@ public:
     /// `f.cells` is then hi.  `lo` a multiple of `unit`, at most `f.cells` (else refused: the file would claim cells
     /// it never held).
     bool put_cells(DiskFile& f, int64_t lo, int64_t hi, int64_t unit, const Bytes& bytes, const Copy& copy);
-    /// A copy in RAM of cells [0, held) to the end of `f`, as put_cells lays them out.
-    bool put_copy(DiskFile& f, int64_t held, int64_t unit, const Bytes& bytes, const Pack& pack);
+    /// Cells [lo, hi) of a copy in RAM to the end of `f`, as put_cells lays them out (`pack` reads them from the copy).
+    bool put_copy(DiskFile& f, int64_t lo, int64_t hi, int64_t unit, const Bytes& bytes, const Pack& pack);
+    /// The cells of a block from `lo` on: whole units whose layout fits a stage half (put_cells' and put_copy's
+    /// blocks; fewer where [lo, hi) holds fewer).
+    int64_t block_cells(int64_t lo, int64_t hi, int64_t unit, const Bytes& bytes) const {
+        return std::min(hi - lo, step(lo, hi, unit, bytes));
+    }
     /// The first `cells` cells of `f`'s blocks to the device, in order (each block up to where the next one starts);
     /// more than `f.cells` refused.
     bool get_cells(const DiskFile& f, int64_t cells, const Copy& copy);
@@ -144,7 +150,7 @@ public:
     bool get_record(const DiskFile& f, int64_t key, const std::vector<Into>& pieces);
 
 private:
-    /// Cells per block: whole units whose layout fits a stage half.
+    /// Cells per block: whole units whose layout fits a stage half (one block where [lo, hi) fits whole).
     int64_t step(int64_t lo, int64_t hi, int64_t unit, const Bytes& bytes) const;
     bool append(DiskFile& f, int64_t lo, int64_t hi, int64_t unit, const Bytes& bytes,
                 const std::function<bool(int64_t lo, int64_t hi, uint8_t* host)>& fill);

@@ -22,10 +22,10 @@
 //     conversation the RAM cannot hold is written from the device to a file through a small pinned stage, never
 //     whole in RAM, and one that leaves the RAM goes from its copy; read back the same way where a request takes or
 //     borrows it.  Matched as any parked one (its tokens and checkpoint positions stay in RAM); its I/O runs in
-//     begin() and between requests only.  A
-//     conversation taken back keeps its file while it is live: the cells before where the sequence is rewritten
-//     stay the file's, its checkpoints there are read when a request needs one, and its next park writes only the
-//     cells and checkpoints the file lacks.
+//     begin() and between requests only.  A conversation taken back keeps its file while it is live: the cells before
+//     where the sequence is rewritten stay the file's, its checkpoints there are read when a request needs one, and
+//     its next park writes only the cells and checkpoints the file lacks.  Between requests the conversations the next
+//     park would evict from RAM are written there ahead (write_ahead), so the request that parks finds them written.
 //
 // Each conversation owns its checkpoints, at most `chain_cap` of them, which thin out geometrically back from its
 // newest (chain_victim); a parked conversation leaves only whole (ConversationCache, conversation_cache.hpp).  One
@@ -162,6 +162,15 @@ public:
     /// the deficit is covered, and the idle checkpoint buffers (pinned ones too) go back to the system.  Returns how
     /// many conversations left.
     size_t shed();
+    /// Between requests, while none waits (a serve loop calls it until it returns false or a request comes): a step
+    /// of writing to the disk tier the conversations parked in RAM that a session's conversation, parked now, would
+    /// evict (the least recently used first): a block of a stage half of its cells, or a checkpoint.  Their eviction
+    /// then gives their RAM back without writing (a request's begin() wrote 1.3 GiB there in 355 ms).  Such a file
+    /// takes room no other needs (it goes first where the tier needs room: its conversation stays in RAM); a
+    /// conversation taken back from RAM keeps it, and once parked in RAM again only what it then lacks is written.
+    /// false: nothing to write (no disk tier, none such), or no room for what the next one's file lacks without
+    /// another going.
+    bool write_ahead();
 
     /// The cache's state: the live conversation, the park's contents, its budgets and its evictions (the CACHE line,
     /// which the Monitor shows).
@@ -280,6 +289,12 @@ private:
     /// Parks a copy of the live sequence: its K/V cells, its checkpoints after `keep_upto` (the ones before stay with
     /// the live sequence, which continues from there) and one at its end.
     void stash_live(int64_t keep_upto);
+    /// The RAM a park of the session conversation `c` takes (stash_live's): its K/V copy and its chain after
+    /// `keep_upto` with one at its end, capped.
+    uint64_t park_bytes(const Seq& c, int64_t keep_upto) const;
+    /// write_ahead's next conversation: of those a session's conversation parked now would evict, the first whose file
+    /// lacks a cell or a checkpoint; null: none.
+    Seq* ahead_next();
     /// The parked copy `s`'s chain: the live sequence's checkpoints after `keep_upto` moved into it, and one saved at
     /// its end `L` where it has none (`has_end`).  Then, once it is kept, its record: the tokens, the tag and the
     /// pictures that start before L.
@@ -319,9 +334,21 @@ private:
     const Seq& live() const { return lives_[(size_t) cur_]; }
 
     // ---- the disk tier (lamina/core/disk_tier.hpp: its folder, its stage, the files)
-    /// A conversation the park evicts from RAM (`why`, for the log): to the disk tier where it has room for it,
-    /// readmitted there, else gone.
-    void evict(Seq&& s, const char* why);
+    /// The conversations the park evicts from RAM (`why`, for the log), in turn: to the disk tier where it has room
+    /// for one (what a file written ahead lacks), readmitted there, else gone; the files written ahead of the ones
+    /// after it count as the tier's meanwhile.
+    void evict(std::vector<Seq>& evicted, const char* why);
+    void evict_one(Seq&& s, const char* why, uint64_t others);
+    /// Whether `s`'s file, written from its copy in RAM, lacks a cell or a checkpoint (none: all); the cell it
+    /// continues from (its cells' end, on the unit's grid where some are still to come: the last unit's again), and
+    /// the bytes the file grows by with the rest.
+    bool lacks(const Seq& s) const;
+    int64_t ahead_from(const Seq& s) const;
+    uint64_t ahead_need(const Seq& s, int64_t from) const;
+    /// The bytes of the files written ahead of the conversations parked in RAM; and those files gone, the most recently
+    /// used conversation's first, while `over(freed)` holds (`freed`: their bytes so far, which it returns).
+    uint64_t ahead_files() const;
+    uint64_t drop_ahead(const std::function<bool(uint64_t freed)>& over);
     /// The live sequence, which the RAM does not hold, parked on the disk tier as stash_live parks it in RAM.
     void park_on_disk(int64_t keep_upto);
     /// The parked copy `s`'s file written: a new one where it has none, the live sequence's cells [from, L), the
@@ -332,10 +359,11 @@ private:
     /// `s`'s checkpoints' buffers back (their records on the disk, or gone).
     void unbuffer(Seq& s);
     /// Room on the disk tier for `bytes` more: within its budget and the disk's free space above its floor beside
-    /// the files there, the cells of the files the sessions keep leaving first (but `keep`'s, which a park appends
-    /// to), then the least recently used parked files.  fit_lives: the sessions' files within what the parked ones
-    /// leave.
-    bool disk_room(uint64_t bytes, const Seq* keep = nullptr);
+    /// the files there (and `outside`'s, a file of neither the park nor the sessions: an evicted conversation's,
+    /// written ahead), the files written ahead leaving first, then the cells of the files the sessions keep (but
+    /// `keep`'s, which a park appends to), then the least recently used parked files.  fit_lives: the sessions' files
+    /// within what the parked ones leave.
+    bool disk_room(uint64_t bytes, const Seq* keep = nullptr, uint64_t outside = 0);
     void fit_lives();
     std::unique_ptr<DiskFile, FileFree> new_file();
     void drop_file(DiskFile* f);
@@ -343,8 +371,8 @@ private:
     DiskTier::Bytes range_bytes() const;
     /// Cells [lo, hi) of the live sequence to the end of `f`, in blocks of kv_range's layout.
     bool disk_put_kv(DiskFile& f, int64_t lo, int64_t hi);
-    /// A parked copy in RAM (kv_copy's layout of `held` cells) to `f`, in the same blocks.
-    bool disk_put_copy(DiskFile& f, const uint8_t* copy, int64_t held);
+    /// Cells [lo, hi) of a parked copy in RAM (kv_copy's layout of `held` cells) to `f`, in the same blocks.
+    bool disk_put_copy(DiskFile& f, int64_t lo, int64_t hi, const uint8_t* copy, int64_t held);
     /// The first `cells` cells of `f`'s blocks to the device.
     bool disk_get_kv(const DiskFile& f, int64_t cells);
     bool disk_put_ckpt(DiskFile& f, int64_t pos, const void* host);

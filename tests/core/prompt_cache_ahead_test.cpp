@@ -1,0 +1,167 @@
+// tests/core/prompt_cache_ahead_test.cpp - the prompt cache's files written ahead (SequenceCache::write_ahead,
+// prompt_cache.hpp) on an engine stand-in whose "device" holds the cells on the host and whose state at a position
+// records that position and its cells' checksum, a disk tier in a folder of the system's temporary one (CPU only):
+//
+//   1. no park would evict a conversation: nothing to write;
+//   2. one that would: its file written a step at a time, its cells (a block) and then its checkpoint, it staying
+//      parked in RAM;
+//   3. the park that evicts it writes nothing more (its cells end off the unit's grid), and it comes back from its
+//      file whole, its checkpoint loading over its cells;
+//   4. one taken back from RAM keeps its file; parked in RAM again with it, the next write ahead adds only its new
+//      cells (from its last unit's start) and checkpoint, and it comes back whole from the file's two parts.
+#include "lamina/core/prompt_cache.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <system_error>
+#include <vector>
+
+using lamina::core::ImgKey;
+using lamina::core::SequenceCache;
+
+namespace {
+
+int g_fail = 0;
+
+void check(bool ok, const char* what) {
+    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
+    if (!ok) ++g_fail;
+}
+
+constexpr int kChain = 2;
+constexpr uint64_t kCkptBytes = 4096;
+constexpr int64_t kRow = 16;    // a cell's bytes
+constexpr int64_t kUnit = 64;   // a range's start a multiple of it (a conversation's end need not be)
+constexpr int64_t kMaxCells = 8192;
+constexpr int64_t kA = 3000, kB = 2000, kC = 1500, kD = 1000;   // the conversations' cells
+// the park holds A and B with a checkpoint each, not C beside them
+constexpr uint64_t kPark = (uint64_t) (kA + kB) * kRow + 2 * kCkptBytes + 1000;
+
+uint64_t checksum(const uint8_t* p, int64_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (int64_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
+class Fake : public SequenceCache {
+public:
+    Fake() : SequenceCache(kChain, kCkptBytes, kPark, 0, 100) {}
+    std::vector<uint8_t> dev = std::vector<uint8_t>((size_t) (kMaxCells * kRow));
+    mutable int packs = 0;   // kv_pack's calls (the copies in RAM written to the tier) and their cells
+    mutable int64_t packed = 0;
+    int bad_loads = 0;
+
+    /// A prompt run: the cache's start, the cells from there written as the run writes them, its end checkpointed.
+    int64_t run(const std::vector<int64_t>& ids) {
+        const int64_t from = begin(ids, {});
+        for (int64_t i = from; i < (int64_t) ids.size(); ++i)
+            for (int64_t b = 0; b < kRow; ++b) dev[(size_t) (i * kRow + b)] = (uint8_t) (ids[(size_t) i] * 31 + i + b);
+        set(from, ids.data() + from, (int64_t) ids.size() - from);
+        checkpoint((int64_t) ids.size());
+        return from;
+    }
+
+protected:
+    bool state_save(int64_t pos, void* host, bool) override {
+        const uint64_t rec[2] = {(uint64_t) pos, checksum(dev.data(), pos * kRow)};
+        std::memcpy(host, rec, sizeof rec);
+        return true;
+    }
+    bool state_load(int64_t pos, const void* host) override {
+        uint64_t rec[2];
+        std::memcpy(rec, host, sizeof rec);
+        if (rec[0] != (uint64_t) pos || rec[1] != checksum(dev.data(), pos * kRow)) ++bad_loads;
+        return true;
+    }
+    void state_zero() override {}
+    uint64_t kv_bytes(int64_t cells) const override { return (uint64_t) (cells * kRow); }
+    bool kv_copy(int64_t cells, int64_t held, uint8_t* host, bool to_host) override {
+        return kv_range(0, cells, held, host, to_host);
+    }
+    bool disk_ready() const override { return true; }
+    bool kv_range(int64_t lo, int64_t hi, int64_t, uint8_t* host, bool to_host) override {
+        uint8_t* d = dev.data() + lo * kRow;
+        if (to_host) std::memcpy(host, d, (size_t) ((hi - lo) * kRow));
+        else std::memcpy(d, host, (size_t) ((hi - lo) * kRow));
+        return true;
+    }
+    void kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t, uint8_t* out) const override {
+        ++packs;
+        packed += hi - lo;
+        std::memcpy(out, copy + lo * kRow, (size_t) ((hi - lo) * kRow));
+    }
+    int64_t kv_unit() const override { return kUnit; }
+    void kv_settle() override {}
+};
+
+std::vector<int64_t> tokens(int64_t first, int64_t n) {
+    std::vector<int64_t> t((size_t) n);
+    for (int64_t i = 0; i < n; ++i) t[(size_t) i] = first + i;
+    return t;
+}
+
+/// write_ahead's steps until it has nothing to write
+int steps(Fake& c) {
+    int n = 0;
+    while (c.write_ahead() && n < 100) ++n;
+    return n;
+}
+
+}   // namespace
+
+int main() {
+    std::printf("prompt_cache_ahead_test\n");
+    std::error_code ec;
+    const std::filesystem::path root = std::filesystem::temp_directory_path(ec) / "lamina-ahead-test";
+    const std::u8string u = root.u8string();
+    const std::string dir(u.begin(), u.end());
+    const std::vector<int64_t> a = tokens(1, kA), b = tokens(10000, kB), c = tokens(20000, kC), d = tokens(30000, kD);
+    std::vector<int64_t> a2 = a, b2 = b;
+    a2.push_back(7);
+    b2.push_back(8);
+    std::vector<int64_t> a3 = a2;
+    a3.push_back(9);
+    const std::vector<int64_t> e = tokens(40000, kD);
+    {
+        Fake f;
+        std::string msg;
+        check(f.open_disk(dir, uint64_t(1) << 30, msg), "the disk tier opens");
+        f.run(a);
+        f.run(b);   // A parked
+        check(steps(f) == 0, "1. B's park evicts nothing: nothing to write");
+        f.run(c);   // B parked beside A
+        const int n = steps(f);
+        const SequenceCache::State s = f.state();
+        check(n == 2 && s.parked == 2 && s.disk == 0 && s.disk_bytes > 0,
+              "2. C's park would evict A: its cells and its checkpoint written in two steps, A still in RAM");
+        const int packs = f.packs;
+        f.run(d);   // C parked: A leaves the RAM
+        check(f.state().disk == 1 && f.packs == packs, "3. the park that evicts A writes nothing more");
+        check(f.run(a2) == kA && f.bad_loads == 0, "   and A comes back from its file whole");
+    }
+    {
+        Fake f;
+        std::string msg;
+        check(f.open_disk(dir, uint64_t(1) << 30, msg), "a second cache's tier opens");
+        f.run(a);
+        f.run(b);
+        f.run(c);
+        check(steps(f) == 2, "A's file written ahead");
+        check(f.run(a2) == kA && f.bad_loads == 0 && f.state().disk_bytes > 0,
+              "4. A taken back from RAM: whole, its file kept");
+        const int64_t packed = f.packed;
+        f.run(b2);   // A parked in RAM again, with its file; C and A the next park's victims
+        check(steps(f) == 4 && f.packed - packed == kC + (kA + 1 - kA / kUnit * kUnit),
+              "   parked again: the next write ahead adds C's file and only A's new cells and checkpoint");
+        const int packs = f.packs;
+        f.run(e);   // B parked: C and A leave the RAM
+        check(f.state().disk == 2 && f.packs == packs, "   the park that evicts them writes nothing more");
+        check(f.run(a3) == kA + 1 && f.bad_loads == 0, "   and A comes back whole from its file's two parts");
+    }
+    std::filesystem::remove_all(root, ec);
+    std::printf(g_fail == 0 ? "all ok\n" : "%d failed\n", g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

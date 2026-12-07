@@ -81,9 +81,12 @@ struct Seq {
     uint64_t kv_bytes = 0;
     /// Parked on the disk tier: its cells and checkpoints in `file`, `disk_bytes` of it (no K/V copy, and its
     /// checkpoints hold no buffers).  A conversation taken back from it keeps the file while it is live, the image of
-    /// its first cells and of the checkpoints that hold no buffer (SequenceCache).
+    /// its first cells and of the checkpoints that hold no buffer (SequenceCache).  One parked in RAM may have a file
+    /// too, written ahead of its eviction (SequenceCache::write_ahead): its first cells and checkpoints, `disk_bytes`
+    /// still 0; taken back, it keeps it (`ahead`), and its next park in RAM takes it along.
     std::unique_ptr<DiskFile, FileFree> file;
     uint64_t disk_bytes = 0;
+    bool ahead = false;   ///< a session's conversation: its file is one written ahead (it parks in RAM as one without)
     bool on_disk() const { return disk_bytes > 0; }
     uint64_t stamp = 0;   ///< the park's clock at its last use (a session's conversation: at its last request)
     /// What its state depends on besides its tokens and images (SequenceCache::begin): requests of another tag do
@@ -326,19 +329,26 @@ public:
     /// caller's to free, or to write to the disk tier and readmit).  false, with nothing evicted: it would not fit
     /// even so (the budget, the RAM, or only lenders left).  Files on the disk tier take neither RAM nor slots.
     bool make_room(uint64_t incoming, std::vector<Seq>& evicted, int64_t spare = kNoRamLimit) {
+        std::vector<size_t> v;   // chosen first: an eviction is only committed once the incoming one fits
+        if (!victims(incoming, spare, v)) return false;
+        take_out(v, evicted);
+        return true;
+    }
+    /// make_room's choice alone: the places of the conversations in RAM it would evict, the least recently used
+    /// first, in `out`; false (`out` partial) where it would not fit even so.
+    bool victims(uint64_t incoming, int64_t spare, std::vector<size_t>& out) const {
+        out.clear();
         const uint64_t limit = std::min(budget_, ram_limit(spare));
         if (incoming > limit) return false;
-        std::vector<size_t> victims;   // chosen first: an eviction is only committed once the incoming one fits
         uint64_t held = bytes();
         size_t left = entries_.size() - disk_size();
         while ((slots_ > 0 && left >= slots_) || held + incoming > limit) {
-            const size_t pick = oldest(victims, false);
+            const size_t pick = oldest(out, false);
             if (pick == entries_.size()) return false;
-            victims.push_back(pick);
+            out.push_back(pick);
             held -= bytes(entries_[pick]);
             --left;
         }
-        take_out(victims, evicted);
         return true;
     }
 

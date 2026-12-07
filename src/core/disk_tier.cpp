@@ -167,8 +167,8 @@ bool DiskTier::put_cells(DiskFile& f, int64_t lo, int64_t hi, int64_t unit, cons
                   [&](int64_t c0, int64_t c1, uint8_t* host) { return copy(c0, c1, c1, host, true); });
 }
 
-bool DiskTier::put_copy(DiskFile& f, int64_t held, int64_t unit, const Bytes& bytes, const Pack& pack) {
-    return append(f, 0, held, unit, bytes, [&](int64_t c0, int64_t c1, uint8_t* host) {
+bool DiskTier::put_copy(DiskFile& f, int64_t lo, int64_t hi, int64_t unit, const Bytes& bytes, const Pack& pack) {
+    return append(f, lo, hi, unit, bytes, [&](int64_t c0, int64_t c1, uint8_t* host) {
         pack(c0, c1, host);
         return true;
     });

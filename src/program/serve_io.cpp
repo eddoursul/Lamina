@@ -90,6 +90,11 @@ bool ServeInput::next(std::string& line) {
     return true;
 }
 
+bool ServeInput::next(std::string& line, const std::function<bool()>& idle) {
+    while (!ready() && idle()) {}
+    return next(line);
+}
+
 bool ServeInput::poll(std::string& line) {
     std::lock_guard<std::mutex> lk(q_->mu);
     if (q_->lines.empty()) return false;
