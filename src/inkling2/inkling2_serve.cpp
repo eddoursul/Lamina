@@ -210,10 +210,7 @@ using CacheOpts = lamina::core::CacheOptions;   // (its tail_role unused: no tur
 /// The engine's state behind the cache's policy
 struct Cache final : lamina::core::SequenceCache {
     Engine& E;
-    Cache(Engine& e, const CacheOpts& o)
-        : SequenceCache(o.chain, e.state_bytes(), (uint64_t) std::max<int64_t>(0, o.park_mib) << 20,
-                        (size_t) std::max<int64_t>(0, o.park_slots), o.min_tokens),
-          E(e) {}
+    Cache(Engine& e, const CacheOpts& o) : SequenceCache(o, e.state_bytes()), E(e) {}
     ~Cache() override { E.snap_wait(); }   // (no copy still on its way to a buffer the cache frees)
 
 protected:
@@ -289,19 +286,9 @@ struct Serve {
         // (a conversation that comes back finds its memory in Engine::kv_copy: its own lot's, or the live lot's as it
         // is written - mapped here it would be the lot's the live sequence is in before the return)
         cache->ensure_kv = [this](int64_t cells) { return cells <= E.ctx; };
-        uint64_t ram_now = 0;
-        const bool ram_known = cache->reserve_ram(copt.ram_reserve_mib, &ram_now);
-        std::fprintf(stderr,
-                     "lamina serve: prompt cache on: up to %d checkpoints of %.1f MiB per conversation, %lld MiB "
-                     "for the conversations requests replace (%.1f KiB a token)%s%s\n",
-                     copt.chain, (double) cache->ckpt_bytes() / kMiB, (long long) copt.park_mib,
-                     (double) E.kv_bytes(1) / 1024.0,
-                     copt.park_slots > 0 ? (", at most " + std::to_string(copt.park_slots) + " of them").c_str() : "",
-                     ram_known ? (", above a RAM reserve of " + std::to_string(copt.ram_reserve_mib) + " MiB (" +
-                                  std::to_string(ram_now >> 20) + " MiB available now)")
-                                     .c_str()
-                               : "");
-        cache->open_disk(copt.spill_dir, copt.spill_mib);   // the disk tier below the park
+        char per_token[64];
+        std::snprintf(per_token, sizeof per_token, " (%.1f KiB a token)", (double) E.kv_bytes(1) / 1024.0);
+        cache->open(copt, "", per_token);
     }
 
     // The server's image encoder runs in this process and, where the server has it borrow (its "vision" section's

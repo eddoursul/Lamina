@@ -63,6 +63,8 @@ public:
     /// busy mask; more: std::invalid_argument).
     SequenceCache(int chain_cap, uint64_t ckpt_bytes, uint64_t park_budget, size_t park_slots, int64_t min_tokens,
                   int sessions = 1);
+    /// The same with the options' chain, park and shortest conversation kept.
+    SequenceCache(const CacheOptions& o, uint64_t ckpt_bytes, int sessions = 1);
     virtual ~SequenceCache();
     SequenceCache(const SequenceCache&) = delete;
     SequenceCache& operator=(const SequenceCache&) = delete;
@@ -76,6 +78,10 @@ public:
     /// --conversation-spill-dir and --conversation-spill-mib (-1: the default budget, 0: none): open_disk where the
     /// cache is on and a folder is named, and its line in the log.
     void open_disk(const std::string& dir, int64_t mib);
+    /// The cache opened as the options ask, once its owner has set it up: the RAM reserve (reserve_ram), the line
+    /// saying what it keeps (a path's own words after "per conversation" and after "the conversations requests
+    /// replace": `per_conversation`, `per_park`), the disk tier (open_disk).
+    void open(const CacheOptions& o, const std::string& per_conversation = {}, const std::string& per_park = {});
     /// The elastic K/V (--kv-grow): called before any copy of `cells` K/V cells to or from the device (a parked
     /// conversation's restore, the live one's park), so the pools can grow to hold them first.  false: no room.
     std::function<bool(int64_t cells)> ensure_kv;
@@ -350,8 +356,8 @@ class PromptCache : public SequenceCache {
 public:
     /// `kv`: every state whose cells a parked conversation keeps (the QSA layers and the draft layer).  The rest:
     /// SequenceCache's.
-    PromptCache(const ModelGeometry& g, SessionState& ss, std::vector<QsaState*> kv, void* stream, int chain_cap,
-                uint64_t park_budget, size_t park_slots, int64_t min_tokens);
+    PromptCache(const ModelGeometry& g, SessionState& ss, std::vector<QsaState*> kv, void* stream,
+                const CacheOptions& o);
 
     /// While a split prompt path runs (prefill/split.hpp): a checkpoint saves the layers below `split_from`
     /// itself and hands its buffer to `split_save`, whose stage writes the rest once that chunk is through it (the

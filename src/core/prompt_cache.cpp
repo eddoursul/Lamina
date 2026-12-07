@@ -48,6 +48,22 @@ bool SequenceCache::open_disk(const std::string& root, uint64_t budget, std::str
     return true;
 }
 
+void SequenceCache::open(const CacheOptions& o, const std::string& per_conversation, const std::string& per_park) {
+    uint64_t ram_now = 0;   // (the experts the paths pin cannot be swapped: the park is what gives way)
+    const bool ram_known = reserve_ram(o.ram_reserve_mib, &ram_now);
+    if (enabled())
+        std::fprintf(stderr,
+                     "lamina serve: prompt cache on: up to %d checkpoints of %.1f MiB per conversation%s, %lld MiB for "
+                     "the conversations requests replace%s%s%s\n",
+                     o.chain, mib(ckpt_bytes()), per_conversation.c_str(), (long long) o.park_mib, per_park.c_str(),
+                     o.park_slots > 0 ? (", at most " + std::to_string(o.park_slots) + " of them").c_str() : "",
+                     ram_known ? (", above a RAM reserve of " + std::to_string(o.ram_reserve_mib) + " MiB (" +
+                                  std::to_string(ram_now >> 20) + " MiB available now)")
+                                     .c_str()
+                               : "");
+    open_disk(o.spill_dir, o.spill_mib);   // the disk tier below the park
+}
+
 void SequenceCache::open_disk(const std::string& dir, int64_t mib) {
     if (!enabled() || dir.empty() || mib == 0) return;
     std::string m;
@@ -295,10 +311,13 @@ SequenceCache::SequenceCache(int chain_cap, uint64_t ckpt_bytes, uint64_t park_b
                                     std::to_string(kMaxSessions) + " its busy mask holds");
 }
 
+SequenceCache::SequenceCache(const CacheOptions& o, uint64_t ckpt_bytes, int sessions)
+    : SequenceCache(o.chain, ckpt_bytes, (uint64_t) std::max<int64_t>(0, o.park_mib) << 20,
+                    (size_t) std::max<int64_t>(0, o.park_slots), o.min_tokens, sessions) {}
+
 PromptCache::PromptCache(const ModelGeometry& g, SessionState& ss, std::vector<QsaState*> kv, void* stream,
-                         int chain_cap, uint64_t park_budget, size_t park_slots, int64_t min_tokens)
-    : SequenceCache(chain_cap, session_ckpt_bytes(g), park_budget, park_slots, min_tokens), g_(g), ss_(ss),
-      kv_(std::move(kv)), stream_(stream) {}
+                         const CacheOptions& o)
+    : SequenceCache(o, session_ckpt_bytes(g)), g_(g), ss_(ss), kv_(std::move(kv)), stream_(stream) {}
 
 SequenceCache::~SequenceCache() {
     // the conversations' copies, files and chains go while the disk tier is there, before the buffers; the copies

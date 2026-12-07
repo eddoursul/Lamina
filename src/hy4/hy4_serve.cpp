@@ -21,10 +21,7 @@ namespace lamina::hy4 {
 /// tier with its sparse layers' cells and pooled keys.
 struct Cache final : lamina::core::SequenceCache {
     Engine& E;
-    Cache(Engine& e, const lamina::core::CacheOptions& o)
-        : SequenceCache(o.chain, e.ckpt_bytes(), (uint64_t) std::max<int64_t>(0, o.park_mib) << 20,
-                        (size_t) std::max<int64_t>(0, o.park_slots), o.min_tokens),
-          E(e) {}
+    Cache(Engine& e, const lamina::core::CacheOptions& o) : SequenceCache(o, e.ckpt_bytes()), E(e) {}
 
 protected:
     bool state_save(int64_t pos, void* host, bool filled) override {
@@ -75,19 +72,10 @@ struct Serve {
             E.ensure(cells);
             return cells <= E.ctx;
         };
-        uint64_t ram_now = 0;
-        const bool ram_known = cache->reserve_ram(copt.ram_reserve_mib, &ram_now);
-        std::fprintf(stderr,
-                     "lamina serve: prompt cache on: up to %d checkpoints of %.1f MiB per conversation, one at each "
-                     "%lld cells of a read, %lld MiB for the conversations requests replace (%.1f KiB a token)%s%s\n",
-                     copt.chain, (double) cache->ckpt_bytes() / kMiB, (long long) copt.every, (long long) copt.park_mib,
-                     (double) E.cells_bytes(0, E.m->g.idx_pool) / E.m->g.idx_pool / 1024.0,
-                     copt.park_slots > 0 ? (", at most " + std::to_string(copt.park_slots) + " of them").c_str() : "",
-                     ram_known ? (", above a RAM reserve of " + std::to_string(copt.ram_reserve_mib) + " MiB (" +
-                                  std::to_string(ram_now >> 20) + " MiB available now)")
-                                     .c_str()
-                               : "");
-        cache->open_disk(copt.spill_dir, copt.spill_mib);   // the disk tier below the park
+        char per_token[64];
+        std::snprintf(per_token, sizeof per_token, " (%.1f KiB a token)",
+                      (double) E.cells_bytes(0, E.m->g.idx_pool) / E.m->g.idx_pool / 1024.0);
+        cache->open(copt, ", one at each " + std::to_string(copt.every) + " cells of a read", per_token);
     }
     int drafts = 0;                     // the drafts a window (E.drafts_on)
     std::vector<int32_t> prev_prompt;   // the request before's prompt: where the next one leaves it

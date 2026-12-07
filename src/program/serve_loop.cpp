@@ -145,26 +145,12 @@ int ServeLoop::start() {
     std::vector<lamina::core::QsaState*> kv_states;
     for (int64_t i = 0; i < g.n_qsa_layers(); ++i) kv_states.push_back(&ss.qsa_states[i]);
     if (use_mtp) kv_states.push_back(&mtp.kv_state());
-    pcache.emplace(g, ss, kv_states, main_cs, o.cache.chain, (uint64_t) o.cache.park_mib << 20,
-                   (size_t) o.cache.park_slots, o.cache.min_tokens);
+    pcache.emplace(g, ss, kv_states, main_cs, o.cache);
     // the elastic K/V: a parked conversation's restore (or the live one's park) copies all its cells
     if (kvg.on) pcache->ensure_kv = [&](int64_t cells) { return kvg.ensure(cells + 256); };
     // --ram-reserve-mib: the expert arena is pinned, so the parked conversations are what the RAM gives way to.
     // A 16 GiB park beside a 101 GiB arena on a 125 GiB PC swapped the rest of the system to a halt for hours.
-    uint64_t ram_now = 0;
-    const bool ram_known = pcache->reserve_ram(o.cache.ram_reserve_mib, &ram_now);
-    if (pcache->enabled())
-        std::fprintf(stderr,
-                     "lamina serve: prompt cache on: up to %d checkpoints of %.1f MiB per conversation, "
-                     "%lld MiB for the conversations requests replace%s%s\n",
-                     o.cache.chain, (double) pcache->ckpt_bytes() / kMiB, (long long) o.cache.park_mib,
-                     o.cache.park_slots > 0 ? (", at most " + std::to_string(o.cache.park_slots) + " of them").c_str()
-                                            : "",
-                     ram_known ? (", above a RAM reserve of " + std::to_string(o.cache.ram_reserve_mib) + " MiB (" +
-                                  std::to_string(ram_now >> 20) + " MiB available now)")
-                                     .c_str()
-                               : "");
-    pcache->open_disk(o.cache.spill_dir, o.cache.spill_mib);   // the disk tier below the park
+    pcache->open(o.cache);
     in.emplace(true);
     const char* replace_env = std::getenv("LAMINA_ARENA_REPLACE");   // =0: the A/B arm without it
     replace = o.arena_place && srcp == &arena_src && !profile_rank.empty() &&

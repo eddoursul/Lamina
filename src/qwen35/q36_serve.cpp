@@ -30,10 +30,7 @@ static_assert(Engine::kVerify <= lamina::core::kMaxSessions);
 /// policy selects for each request (session_select).
 struct Cache final : lamina::core::SequenceCache {
     Engine& E;
-    Cache(Engine& e, const CacheOpts& o)
-        : SequenceCache(o.chain, e.state_bytes(), (uint64_t) std::max<int64_t>(0, o.park_mib) << 20,
-                        (size_t) std::max<int64_t>(0, o.park_slots), o.min_tokens, e.n_sess),
-          E(e) {}
+    Cache(Engine& e, const CacheOpts& o) : SequenceCache(o, e.state_bytes(), e.n_sess), E(e) {}
     ~Cache() override {   // (no copy still on its way to a buffer the cache frees)
         for (Engine* e = &E; e != nullptr; e = e->nxt) {
             if (e->split) (void) cudaSetDevice(e->dev);
@@ -213,20 +210,7 @@ struct Serve {
         for (int i = 0; i < 2 && E.snap != nullptr; ++i)
             CK(hmalloc(&E.snap_via[i], (size_t) E.state_bytes(), cudaHostAllocDefault));
         cache->whole_prompt = E.snap != nullptr && !ckpt_cut;   // (a prompt's end is a checkpoint with its output)
-        uint64_t ram_now = 0;   // (the experts a hybrid placement pins cannot be swapped: the park is what gives way)
-        const bool ram_known = cache->reserve_ram(copt.ram_reserve_mib, &ram_now);
-        std::fprintf(stderr,
-                     "lamina serve: prompt cache on: up to %d checkpoints of %.1f MiB per conversation%s, %lld MiB "
-                     "for the conversations requests replace%s%s\n",
-                     copt.chain, (double) cache->ckpt_bytes() / kMiB,
-                     E.n_sess > 1 ? (", one in each of the " + std::to_string(E.n_sess) + " sessions").c_str() : "",
-                     (long long) copt.park_mib,
-                     copt.park_slots > 0 ? (", at most " + std::to_string(copt.park_slots) + " of them").c_str() : "",
-                     ram_known ? (", above a RAM reserve of " + std::to_string(copt.ram_reserve_mib) + " MiB (" +
-                                  std::to_string(ram_now >> 20) + " MiB available now)")
-                                     .c_str()
-                               : "");
-        cache->open_disk(copt.spill_dir, copt.spill_mib);   // the disk tier below the park
+        cache->open(copt, E.n_sess > 1 ? ", one in each of the " + std::to_string(E.n_sess) + " sessions" : "");
     }
 
     /// The CACHE line (the server's Conversation cache card): at READY, then after each request before its DONE.
