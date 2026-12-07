@@ -2,7 +2,7 @@
 // on synthetic GGUFs, no model and no GPU: a small file at the widths the path's kernels are built for passes; one of
 // those widths changed (its tensors laid out to match, so the layout check passes) is refused, naming the limit.  A
 // file whose MTP block holds a matrix the path does not read is refused where the start loads that block, under the
-// options a server's config gives (file_check_options).
+// options a server's config gives (file_check_options); a float vector in F16, which the load reads, is taken.
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -221,6 +221,11 @@ int main() {
                   "an F16 matrix in the MTP block," + (args.empty() ? std::string(" no options") : args) + ": " +
                       (o.loads ? "refused" : "taken") + " (" + (e.empty() ? "accepted" : e) + ")");
         }
+    }
+    // a float vector in F16: the load reads it (GgufLoader::f32, tensor_floats), so the check takes it
+    for (const char* f16 : {"output_norm.weight", "blk.0.attn_norm.weight"}) {
+        const std::string e = problem(dir.path, base, {}, f16);
+        check(e.empty(), std::string("an F16 float vector (") + f16 + ") taken" + (e.empty() ? "" : " (" + e + ")"));
     }
     std::printf(g_fail ? "FAILED: %d\n" : "all ok\n", g_fail);
     return g_fail ? 1 : 0;

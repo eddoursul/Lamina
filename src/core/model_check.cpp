@@ -8,6 +8,7 @@
 #include "lamina/artifact/model_family.hpp"
 #include "lamina/core/family_layout.hpp"
 #include "lamina/core/geometry.hpp"
+#include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/layout.hpp"
 #include "lamina/core/lora_limits.hpp"
 #include "lamina/core/mtp.hpp"
@@ -81,10 +82,6 @@ namespace K = lamina::kernels;
 namespace C = lamina::kernels::cpu;
 
 std::string blk(int64_t l, const char* suffix) { return "blk." + std::to_string(l) + "." + suffix; }
-
-bool is_float(uint32_t t) {
-    return t == GgmlType::F32 || t == GgmlType::F16 || t == GgmlType::BF16;
-}   // F32, F16, BF16
 
 /// ggml has a dequantizer for the type (Inkling 2's floats and embedding: ggml's to_float)
 bool ggml_reads(uint32_t t) {
@@ -320,8 +317,7 @@ std::string qwen35_file_problem(const GgufModel& m, ModelGeometry* g_out, int64_
         const TensorInfo* t = m.find(name);
         if (!bad.empty()) return;
         if (t == nullptr) bad = "missing " + name;
-        else if (!is_float(t->type) && !(t->type == GgmlType::Q8_0 && t->elements() % 32 == 0))
-            bad = name + " is " + t->type_name() + ", expected F32, BF16, F16 or Q8_0";
+        else if (!tensor_floats_reads(*t)) bad = name + " is " + t->type_name() + ", expected F32, BF16, F16 or Q8_0";
     };
     auto mat = [&](const std::string& name) {
         const TensorInfo* t = m.find(name);
@@ -399,8 +395,8 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
         return bad.empty() ? t : nullptr;
     };
     auto f32 = [&](const std::string& name) {
-        if (const TensorInfo* t = find(name); t && t->type != GgmlType::F32 && t->type != GgmlType::BF16)
-            bad = name + " is " + t->type_name() + ", expected F32 or BF16";
+        if (const TensorInfo* t = find(name); t && !tensor_floats_reads(*t))   // (GgufLoader::f32 reads them)
+            bad = name + " is " + t->type_name() + ", expected F32, BF16, F16 or Q8_0";
     };
     auto mat = [&](const std::string& name) {
         if (const TensorInfo* t = find(name);
@@ -615,8 +611,7 @@ std::string lora_file_problem(const GgufFile& f, const GgufModel* m) {
         if (p.a->shape.size() != 2 || p.b->shape.size() != 2 || p.a->shape[1] != p.b->shape[0] || p.a->shape[1] == 0)
             return name + ": lora_a and lora_b do not pair (an adapter of llama.cpp's old finetune example?)";
         for (const TensorInfo* t : {p.a, p.b}) {
-            if (t->type != GgmlType::F32 && t->type != GgmlType::F16 && t->type != GgmlType::Q8_0 &&
-                t->type != GgmlType::BF16)
+            if (!tensor_floats_reads(*t))   // (the load reads them through tensor_floats)
                 return t->name + " is " + t->type_name() + ": F32, F16, BF16 or Q8_0 pairs only";
             // the load reads each pair from the mapped file (q36_load.cpp's load_loras): a truncated one, or a rank
             // no file holds, is refused here

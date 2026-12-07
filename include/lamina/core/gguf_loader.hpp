@@ -40,6 +40,10 @@ inline size_t expert_stride(int gu_type, int d_type, size_t bytes, size_t align)
 }
 
 /// A tensor's values as floats (F32 as it is, BF16 / F16 widened, Q8_0 scaled); false for another type
+/// Whether tensor_floats reads `t`: F32, BF16, F16, or Q8_0 of whole blocks (the rule the file checks hold a path's
+/// float vectors to).
+bool tensor_floats_reads(const lamina::TensorInfo& t);
+/// `t`'s values as floats from its bytes `src`; false for a type tensor_floats_reads refuses.
 bool tensor_floats(const lamina::TensorInfo& t, const uint8_t* src, std::vector<float>& h);
 /// `h` on the current device, in the run's memory (run_owned.hpp's dalloc)
 const float* floats_on_device(const std::vector<float>& h);
