@@ -41,6 +41,23 @@ struct DiskFile {
             if (k == key) return &s;
         return nullptr;
     }
+    /// Where the next block goes once the blocks from cell `lo` on go (they hold cells the sequence rewrote).
+    uint64_t end_at(int64_t lo) const {
+        uint64_t end = kv_end;
+        for (size_t b = blocks.size(); b-- > 0 && blocks[b].lo >= lo;) end = blocks[b].off;
+        return end;
+    }
+    /// The records whose key `held` keeps stay; the others go, their slots free for the next ones in slot order.
+    template <class Held> void retain(Held held) {
+        for (size_t i = 0; i < slots.size();) {
+            if (held(slots[i].first)) {
+                ++i;
+                continue;
+            }
+            free_slots.push_back(slots[i].second);
+            slots.erase(slots.begin() + (std::ptrdiff_t) i);
+        }
+    }
     /// The record `key` goes: its slot is free for the next one.
     void forget(int64_t key) {
         for (size_t i = 0; i < slots.size(); ++i)
@@ -106,6 +123,13 @@ public:
 
     /// The bytes put_cells takes in a file for cells [lo, hi): its blocks, each in whole pages.
     uint64_t size_of(int64_t lo, int64_t hi, int64_t unit, const Bytes& bytes) const;
+    /// The bytes `f` grows by with a block of `block` bytes from cell `lo` on and `records` new records (its free
+    /// slots taken first).
+    uint64_t growth(const DiskFile& f, int64_t lo, uint64_t block, size_t records) const {
+        const uint64_t end = f.end_at(lo), slots = f.free_slots.size();
+        return (end + block > f.kv_size ? end + block - f.kv_size : 0) +
+               (records > slots ? records - slots : 0) * slot_;
+    }
     /// Cells [lo, hi) from the device to the end of `f`, in blocks of whole `unit`s of cells (the last may be short);
     /// `f.cells` is then hi.  `lo` a multiple of `unit`, at most `f.cells` (else refused: the file would claim cells
     /// it never held).

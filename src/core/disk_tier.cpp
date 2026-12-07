@@ -125,10 +125,8 @@ bool DiskTier::append(DiskFile& f, int64_t lo, int64_t hi, int64_t unit, const B
         return failed("cells [" + std::to_string(lo) + ", " + std::to_string(hi) + ") in units of " +
                       std::to_string(unit) + " cannot follow a file of " + std::to_string(f.cells));
     // the blocks from `lo` on hold cells the sequence has rewritten since: the new ones go in their place
-    while (!f.blocks.empty() && f.blocks.back().lo >= lo) {
-        f.kv_end = f.blocks.back().off;
-        f.blocks.pop_back();
-    }
+    f.kv_end = f.end_at(lo);
+    while (!f.blocks.empty() && f.blocks.back().lo >= lo) f.blocks.pop_back();
     f.cells = std::min(f.cells, lo);
     if (lo >= hi) {
         f.cells = std::max(f.cells, hi);

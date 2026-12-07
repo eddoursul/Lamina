@@ -293,6 +293,24 @@ private:
     /// begin()'s choice of the start; begin() keeps it in `begun_`.
     int64_t begin_from(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag, uint64_t busy,
                        int* session);
+    /// Its starts, by kind (conversation_cache.hpp's Start): each returns the cells the session continues from, the
+    /// request's pictures and tag the session's
+    int64_t start_fresh(const Start& st, const std::vector<ImgKey>& imgs, uint64_t tag);
+    int64_t start_continue(const Start& st, int64_t n_ids, const std::vector<ImgKey>& imgs, uint64_t tag);
+    int64_t start_borrow_session(const Start& st, const std::vector<ImgKey>& imgs, uint64_t tag);
+    int64_t start_borrow_parked(const Start& st, const std::vector<ImgKey>& imgs, uint64_t tag);
+    int64_t start_take(const Start& st, const std::vector<ImgKey>& imgs, uint64_t tag);
+    /// The live conversation of `L` cells at `best` for a prompt of `n_ids`: the whole prompt's end restores its end's
+    /// checkpoint (the engine's output with it, also where the state stands there); a start free_rewind cells or
+    /// fewer before the live end has the engine cut its state back; another before the end restores its checkpoint;
+    /// the end itself is where the state stands.  False where it fails.
+    bool resume(Seq& c, int64_t L, int64_t best, int64_t n_ids);
+    /// The session's conversation starts over, empty, with `tag` (its pictures the caller's); 0.
+    int64_t restart(uint64_t tag);
+    /// The session's own conversation gives way to another one: parked whole where the park takes it, then empty.
+    void vacate();
+    /// The session holds `lender`'s first `cells` cells, the request's pictures and tag; `cells`.
+    int64_t started(const Seq& lender, int64_t cells, const std::vector<ImgKey>& imgs, uint64_t tag);
     int64_t begun_ = -1;      // where the request continues the live conversation (-1: before any begin())
     bool poisoned_ = false;   // poison(): the next begin() forgets what the cache holds
     /// Session `s` is the one the request runs in: selected in the engine, and used now.
@@ -306,6 +324,13 @@ private:
     void evict(Seq&& s, const char* why);
     /// The live sequence, which the RAM does not hold, parked on the disk tier as stash_live parks it in RAM.
     void park_on_disk(int64_t keep_upto);
+    /// The parked copy `s`'s file written: a new one where it has none, the live sequence's cells [from, L), the
+    /// checkpoints without a slot (`wrote` counting them).
+    bool write_file(Seq& s, int64_t from, int64_t L, size_t* wrote);
+    /// `s`'s checkpoints without a slot in `f` written there, each from its buffer (`wrote`, if given, counting them).
+    bool disk_put_chain(DiskFile& f, const Seq& s, size_t* wrote = nullptr);
+    /// `s`'s checkpoints' buffers back (their records on the disk, or gone).
+    void unbuffer(Seq& s);
     /// Room on the disk tier for `bytes` more: within its budget and the disk's free space above its floor beside
     /// the files there, the cells of the files the sessions keep leaving first (but `keep`'s, which a park appends
     /// to), then the least recently used parked files.  fit_lives: the sessions' files within what the parked ones
