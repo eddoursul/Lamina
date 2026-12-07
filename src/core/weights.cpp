@@ -97,6 +97,9 @@ bool pool_from(IndexLines& lines, const std::string& where, uint64_t& out, std::
 /// in the driver copying through a bounce buffer, and bounded by CHUNK rather than by the largest tensor.
 struct Staging {
     void* p = nullptr;
+    Staging() = default;
+    Staging(const Staging&) = delete;   // (one owner of the buffer)
+    Staging& operator=(const Staging&) = delete;
     ~Staging() {
         if (p) cudaFreeHost(p);
     }

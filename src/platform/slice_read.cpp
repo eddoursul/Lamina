@@ -46,6 +46,9 @@ std::wstring widen(const std::string& s) {
 
 /// A reading thread's open files (and on Windows its read buffer), closed when it ends, on an exception too.
 struct ReaderFiles {
+    ReaderFiles() = default;
+    ReaderFiles(const ReaderFiles&) = delete;   // (one owner of the handles)
+    ReaderFiles& operator=(const ReaderFiles&) = delete;
 #if defined(_WIN32)
     std::map<std::string, HANDLE> handles;
     std::map<std::string, FILE*> files;
