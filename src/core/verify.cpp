@@ -69,6 +69,18 @@ enum : int {                // (prvalues: a duration's constructor binds them, a
 // tier share's flag, a DMA's host function, the head's handoff count) would mislead the next window
 constexpr const char* kReleased = "verify: a window failed before, and the sequence state is lost";
 const bool g_dbg = std::getenv("LAMINA_VERIFY_DEBUG") != nullptr;
+/// The counts of a comma-separated list ("3,9"), as far as they parse
+std::vector<uint64_t> counts_of(const char* list) {
+    std::vector<uint64_t> out;
+    for (const char* c = list; *c != '\0';) {
+        char* e = nullptr;
+        const unsigned long long n = std::strtoull(c, &e, 10);
+        if (e == c) break;
+        out.push_back(n);
+        c = *e == ',' ? e + 1 : e;
+    }
+    return out;
+}
 #define VDBG(...)                                                                                                      \
     do {                                                                                                               \
         if (g_dbg) {                                                                                                   \
@@ -244,14 +256,7 @@ int Verifier::nonfinite(int T) {
 bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const ModelGeometry& g, SessionState& ss,
                     const VerifyHits& hits, const NativeHead* head, int max_t, std::string& err) {
     if (const char* v = std::getenv("LAMINA_NAN_GUARD")) nan_guard_ = !(v[0] == '0' && v[1] == '\0');
-    if (const char* v = std::getenv("LAMINA_NAN_INJECT"))
-        for (const char* c = v; *c != '\0';) {
-            char* e = nullptr;
-            const unsigned long long n = std::strtoull(c, &e, 10);
-            if (e == c) break;
-            nan_inject_.push_back(n);
-            c = *e == ',' ? e + 1 : e;
-        }
+    if (const char* v = std::getenv("LAMINA_NAN_INJECT")) nan_inject_ = counts_of(v);
     wt_ = &wt;
     g_ = &g;
     ss_ = &ss;
@@ -324,16 +329,31 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
         }
     }
     xk_stride_ = ((int64_t) (N / 256) * kQ8KBytes + 15) & ~15ll;
-    bool ok = io_.tok.alloc(T * 4) && io_.step.alloc(T * lamina::kernels::kStepCount * 4) &&
-              io_.pos.alloc(T * NH * 4) && io_.commit.alloc((2 + T) * 4 + 16) && io_.ple.alloc(T * N * 4) &&
-              io_.out.alloc(T * 4 + 16) && io_.val.alloc(T * 4 + 16) && io_.bad.alloc(T * 4 + 16) &&
-              io_.x.alloc(T * N * 4) && io_.ids.alloc(T * K * 4) && io_.w.alloc(T * K * 4) && io_.seq.alloc(64) &&
-              io_.flag.alloc(64) && io_.flagA.alloc(64) && io_.flagB.alloc(64) &&
-              io_.ymiss.alloc(T * K * N * 4, portable) && io_.flag2.alloc(2 * kMaxGpuTiers * 64, portable) &&
-              io_.list2.alloc((size_t) (2 * list2_stride_) * 4) && io_.xk.alloc(T * (uint64_t) xk_stride_) &&
-              io_.xq1.alloc(T * (N / 32) * kQ8_1Bytes) && io_.pids.alloc(2 * T * K * 4) &&
-              io_.pw.alloc(2 * T * K * 4) && io_.pseq.alloc(64) && io_.pleflag.alloc(64) &&
-              io_.rows.alloc(T * HC * N * 4);
+    bool ok = true;
+    const auto map = [&ok](auto& m, uint64_t bytes, unsigned flags = cudaHostAllocMapped) {
+        ok = ok && m.alloc(bytes, flags);
+    };
+    map(io_.tok, T * 4);
+    map(io_.step, T * lamina::kernels::kStepCount * 4);
+    map(io_.pos, T * NH * 4);
+    map(io_.commit, (2 + T) * 4 + 16);
+    map(io_.ple, T * N * 4);
+    map(io_.out, T * 4 + 16);
+    map(io_.val, T * 4 + 16);
+    map(io_.bad, T * 4 + 16);
+    map(io_.x, T * N * 4);
+    map(io_.ids, T * K * 4);
+    map(io_.w, T * K * 4);
+    for (Mapped<uint32_t>* f : {&io_.seq, &io_.flag, &io_.flagA, &io_.flagB, &io_.pseq, &io_.pleflag})
+        map(*f, kFlagWords * 4);
+    map(io_.ymiss, T * K * N * 4, portable);
+    map(io_.flag2, 2 * kMaxGpuTiers * kFlagWords * 4, portable);
+    map(io_.list2, (size_t) (2 * list2_stride_) * 4);
+    map(io_.xk, T * (uint64_t) xk_stride_);
+    map(io_.xq1, T * (N / 32) * kQ8_1Bytes);
+    map(io_.pids, 2 * T * K * 4);
+    map(io_.pw, 2 * T * K * 4);
+    map(io_.rows, T * HC * N * 4);
     if (!ok) {
         err = "verify: mapped staging allocation failed";
         return false;
@@ -351,11 +371,6 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
             err = "verify: mapped plan allocation failed";
             return false;
         }
-        sink_.counts = io_.plan.h;
-        sink_.dst = io_.plan.h + 4 + cap + 1;
-        sink_.tok = sink_.dst + cap;
-        sink_.ptr2 = (unsigned long long*) (io_.plan.h + plan_ptr_off_) + cap;
-        sink_.start2 = io_.plan.h + plan_ptr_off_ + 4 * cap;
         sink_.cap = cap;
         sink_.publish = &Verifier::publish_plan;
         sink_.host_rows_only = true;   // the gather-combine (post) reads the GPUs' from VRAM
@@ -466,73 +481,52 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
         err = "verify: the exact hits' Q8_K rows";
         return false;
     }
-    {
-        const int32_t one = 1;
-        if (cudaMemcpy(one_, &one, sizeof one, cudaMemcpyHostToDevice) != cudaSuccess) {
-            err = "verify: the arena could not be set";
-            return false;
-        }
-    }
-    sink_.staging = (unsigned long long) staging_;
-    sink_.staging_cap = kStagingBlobs;
-    (void) TS;
-    {   // the gates' running averages start at a gate's middle
-        const std::vector<float> half((size_t) (g.n_layers * g.hc * g.n_embd), 0.5f);
-        if (cudaMemcpy(gate_ema_, half.data(), half.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
-            err = "verify: the gates' averages could not be set";
-            return false;
-        }
-    }
-    {   // the rotated experts' sign vectors (hadamard.hpp) on this GPU: the arena's, given back with the window's
-        const lamina::kernels::cpu::HadamardSpec& had = hits_.layout->rotation();
-        for (const auto& [d, width] : {std::pair<float*, int64_t>{had_sx_, (int64_t) N}, {had_sh_, g.n_ff}})
-            if (d != nullptr && cudaMemcpy(d, had.signs_of((int) width), (size_t) width * sizeof(float),
-                                           cudaMemcpyHostToDevice) != cudaSuccess) {
-                err = "verify: the experts' sign vectors could not be set";
-                return false;
-            }
-    }
-    {
-        std::vector<unsigned long long> sp((size_t) hits.slots);
-        for (int64_t i = 0; i < hits.slots; ++i)
-            sp[(size_t) i] = (unsigned long long) (hits.cache_base + (hits.slot_off != nullptr
-                                                                          ? hits.slot_off[i]
-                                                                          : (uint64_t) i * (uint64_t) hits.blob));
-        if (cudaMemcpy(slot_ptr_, sp.data(), sp.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice) !=
-            cudaSuccess) {
-            err = "verify: the slot table could not be uploaded";
-            return false;
-        }
-    }
-    if (!copy_.create(cudaStreamNonBlocking)) {
-        err = "verify: copy stream create failed";
+    set_plan_slot(0);   // the first token group's plan block and staging (each ring sets its group's)
+    const auto upload = [&err](void* dst, const void* src, size_t bytes, const char* what) {
+        if (cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess) return true;
+        err = std::string("verify: ") + what + " could not be set";
         return false;
-    }
-    if (!cs_.create(cudaStreamNonBlocking) || !side_.create(cudaStreamNonBlocking) ||
-        !shs_.create(cudaStreamNonBlocking) || !ples_.create(cudaStreamNonBlocking) ||
-        !plefork_.create(cudaEventDisableTiming) || !plejoin_.create(cudaEventDisableTiming) ||
-
-        !cps_.create(cudaStreamNonBlocking) || !kst_.create(cudaStreamNonBlocking) ||
-        !kjoin_.create(cudaEventDisableTiming) || !iproj_.create(cudaEventDisableTiming) ||
-        !sgs_.create(cudaStreamNonBlocking) || !sgjoin_.create(cudaEventDisableTiming) ||
-        !cpfork_.create(cudaEventDisableTiming) || !cpjoin_[0].create(cudaEventDisableTiming) ||
-        !cpjoin_[1].create(cudaEventDisableTiming) || !efork_.create(cudaEventDisableTiming) ||
-        !rdone_.create(cudaEventDisableTiming) || !g2fork_.create(cudaEventDisableTiming) ||
-
-        !join_.create(cudaEventDisableTiming) || !bfork_.create(cudaEventDisableTiming) ||
-        !bjoin_.create(cudaEventDisableTiming) || !pfork_.create(cudaEventDisableTiming) ||
-        !pjoin_.create(cudaEventDisableTiming) || !shfork_.create(cudaEventDisableTiming) ||
-        !shjoin_.create(cudaEventDisableTiming) || !res_ready_.create(cudaEventDisableTiming) ||
-        !done_.create(cudaEventDisableTiming)) {
+    };
+    const int32_t one = 1;
+    // the gates' running averages start at a gate's middle
+    const std::vector<float> half((size_t) (g.n_layers * g.hc * g.n_embd), 0.5f);
+    std::vector<unsigned long long> slots((size_t) hits.slots);
+    for (int64_t i = 0; i < hits.slots; ++i)
+        slots[(size_t) i] =
+            (unsigned long long) (hits.cache_base +
+                                  (hits.slot_off != nullptr ? hits.slot_off[i] : (uint64_t) i * (uint64_t) hits.blob));
+    if (!upload(one_, &one, sizeof one, "the arena") ||
+        !upload(gate_ema_, half.data(), half.size() * sizeof(float), "the gates' averages") ||
+        !upload(slot_ptr_, slots.data(), slots.size() * sizeof(unsigned long long), "the slot table"))
+        return false;
+    // the rotated experts' sign vectors (hadamard.hpp) on this GPU: the arena's, given back with the window's
+    const lamina::kernels::cpu::HadamardSpec& had = hits_.layout->rotation();
+    for (const auto& [d, width] : {std::pair<float*, int64_t>{had_sx_, (int64_t) N}, {had_sh_, g.n_ff}})
+        if (d != nullptr &&
+            !upload(d, had.signs_of((int) width), (size_t) width * sizeof(float), "the experts' sign vectors"))
+            return false;
+    // the window's streams, then its events
+    const auto make_stream = [&err](Stream& st) {
+        if (st.create(cudaStreamNonBlocking)) return true;
         err = "verify: stream create failed";
         return false;
-    }
-    for (int t = 0; t < kMaxGpuTiers; ++t)
-        if (!g2s_[t].create(cudaStreamNonBlocking) || !g2join_[0][t].create(cudaEventDisableTiming) ||
-            !g2join_[1][t].create(cudaEventDisableTiming)) {
-            err = "verify: stream create failed";
-            return false;
-        }
+    };
+    const auto make_event = [&err](Event& ev) {
+        if (ev.create(cudaEventDisableTiming)) return true;
+        err = "verify: event create failed";
+        return false;
+    };
+    for (Stream* st : {&copy_, &cs_, &side_, &shs_, &ples_, &cps_, &kst_, &sgs_})
+        if (!make_stream(*st)) return false;
+    for (Stream& st : g2s_)
+        if (!make_stream(st)) return false;
+    for (Event* ev :
+         {&plefork_, &plejoin_, &kjoin_, &iproj_, &sgjoin_, &cpfork_, &cpjoin_[0], &cpjoin_[1], &efork_,     &rdone_,
+          &g2fork_,  &join_,    &bfork_, &bjoin_, &pfork_,  &pjoin_,  &shfork_,    &shjoin_,    &res_ready_, &done_})
+        if (!make_event(*ev)) return false;
+    for (auto& per_group : g2join_)
+        for (Event& ev : per_group)
+            if (!make_event(ev)) return false;
     std::fprintf(stderr, "lamina verify: window up to %d tokens, %.1f MiB of device buffers\n", max_t,
                  (double) count.used / kMiB);
     return true;
@@ -1029,7 +1023,7 @@ bool Verifier::WindowRecorder::ring_branches(int64_t l, int grp) {
             err = "verify: a branch could not fork";
             return false;
         }
-        wait_flag_ge(ver.io_.flag2.d + (size_t) (grp * kMaxGpuTiers + t) * 16, (uint32_t) (l * G + grp + 1),
+        wait_flag_ge(ver.io_.flag2.d + (size_t) (grp * kMaxGpuTiers + t) * kFlagWords, (uint32_t) (l * G + grp + 1),
                      ver.g2s_[t]);
         // its rows (a tier with peer access stored them into hit_out before its flag: the list's words alone)
         fetch_listed_rows(ver.io_.list2.d + grp * ver.list2_stride_,

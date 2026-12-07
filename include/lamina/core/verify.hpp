@@ -341,10 +341,11 @@ private:
     float* xr_ = nullptr;                           // Hadamard-folded layers: the FFN input rotated (T rows)
     float *had_sx_ = nullptr, *had_sh_ = nullptr;   // their sign vectors, n_embd and n_ff floats (null: identity)
     int64_t xk_stride_ = 0;
-    int n_tiers_ = 0;                     // the GPU tiers (set_tiers)
-    bool tier_peer_[kMaxGpuTiers] = {};   // (set_tier_peer)
-    bool head_peer_ = false;              // (set_head_peer)
-    uint32_t* tier_flag(int grp, int t) const { return io_.flag2.h + (size_t) (grp * kMaxGpuTiers + t) * 16; }
+    int n_tiers_ = 0;                       // the GPU tiers (set_tiers)
+    bool tier_peer_[kMaxGpuTiers] = {};     // (set_tier_peer)
+    bool head_peer_ = false;                // (set_head_peer)
+    static constexpr int kFlagWords = 16;   // a flag's own 64-byte line, in words
+    uint32_t* tier_flag(int grp, int t) const { return io_.flag2.h + (size_t) (grp * kMaxGpuTiers + t) * kFlagWords; }
     int32_t* list2_ = nullptr;
     int64_t list2_stride_ = 0;
     WatchFn watch_ = nullptr;
