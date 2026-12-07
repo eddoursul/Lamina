@@ -241,7 +241,8 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
     embed_ = &embed;
     head_ = head;
     max_t_ = max_t;
-    if (max_t < 2 || max_t > lamina::kernels::kVerifyMaxT || max_t > lamina::kernels::cpu::MAXT) {
+    static_assert(lamina::kernels::kVerifyMaxT <= lamina::kernels::cpu::MAXT, "the CPU's experts take a whole window");
+    if (max_t < 2 || max_t > lamina::kernels::kVerifyMaxT) {
         err = "verify: the window must hold 2.." + std::to_string(lamina::kernels::kVerifyMaxT) + " tokens";
         return false;
     }
