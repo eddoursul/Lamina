@@ -368,7 +368,7 @@ std::string qwen35_file_problem(const GgufModel& m, ModelGeometry* g_out, int64_
     if (!bad.empty()) return bad;
     const TensorInfo* t = m.find("token_embd.weight");
     if (t == nullptr) return "missing token_embd.weight";
-    if (!K::iq_supported((int) t->type) || t->shape[0] % 256 != 0)
+    if (!K::iq_embed_supported((int) t->type, (int64_t) t->shape[0]))
         return std::string("token_embd.weight is ") + t->type_name() + ", which the GPU embedding does not take";
     if (g_out) *g_out = g;
     if (top_k_out) *top_k_out = top_k;
@@ -401,8 +401,9 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
     };
     if (const TensorInfo* t = find("per_layer_token_embd.weight"); t && t->type != GgmlType::F8_E4M3)
         return "per_layer_token_embd.weight is " + std::string(t->type_name()) + ", expected F8_E4M3";
-    if (const TensorInfo* t = find("token_embd.weight"); t && !K::iq_supported((int) t->type))
-        return std::string("token_embd.weight is ") + t->type_name() + ", which iq_embed_rows does not read";
+    if (const TensorInfo* t = find("token_embd.weight"); t && !K::iq_embed_supported((int) t->type, g.n_embd))
+        return std::string("token_embd.weight is ") + t->type_name() + " with rows of " + std::to_string(g.n_embd) +
+               " values, which iq_embed_rows does not read";
     for (const char* n :
          {"output_norm.weight", "output_hc_fn.weight", "output_hc_base.weight", "output_hc_scale.weight"})
         f32(n);

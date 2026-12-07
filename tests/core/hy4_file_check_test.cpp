@@ -1,8 +1,9 @@
 // tests/core/hy4_file_check_test.cpp - Hy4-flash's file check (hy4_file_problem: the engine's load and lamina check)
 // on synthetic GGUFs, no model and no GPU: a small file at the widths the path's kernels are built for passes; one of
-// those widths changed (its tensors laid out to match, so the layout check passes) is refused, naming the limit.  A
-// file whose MTP block holds a matrix the path does not read is refused where the start loads that block, under the
-// options a server's config gives (file_check_options); a float vector in F16, which the load reads, is taken.
+// those widths changed (its tensors laid out to match, so the layout check passes) is refused, naming the limit (the
+// embedding's rows too).  A file whose MTP block holds a matrix the path does not read is refused where the start
+// loads that block, under the options a server's config gives (file_check_options); a float vector in F16, which the
+// load reads, is taken.
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -41,7 +42,7 @@ struct TempDir {
 /// A one-layer model (a sparse layer with an indexer and an Engram module, routed experts), with `mtp` its MTP block
 /// after it (blk.1): the kernels' widths, everything else small.
 struct Dims {
-    uint64_t embd = 32, q_lora = 32, kv_lora = 512, k_head = 256, v_head = 32, n_rot = 64, heads = 32;
+    uint64_t embd = 256, q_lora = 32, kv_lora = 512, k_head = 256, v_head = 32, n_rot = 64, heads = 32;
     uint64_t idx_heads = 16, idx_dim = 128, hc = 4, experts = 4, top_k = 2, eng_dim = 16, vocab = 8, mtp = 0;
 };
 
@@ -188,6 +189,7 @@ int main() {
          },
          "experts"},
         {"Engram rows of 288 values", [](Dims& d) { d.eng_dim = 288; }, "Engram"},
+        {"rows of 32 values (the embedding kernel's are whole 256)", [](Dims& d) { d.embd = 32; }, "token_embd"},
     };
     for (const Case& c : cases) {
         Dims d = base;

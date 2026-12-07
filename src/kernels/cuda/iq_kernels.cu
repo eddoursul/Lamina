@@ -1341,11 +1341,11 @@ __global__ void embed_rows_kernel(int ty, const uint8_t* __restrict__ table, siz
 void iq_embed_rows(int t, const void* table, size_t row_bytes, int64_t n_rows, const int32_t* tokens, int64_t n_tok,
                    int64_t n_embd, float* out, void* stream) {
     if (n_tok <= 0) return;
-    if (n_embd % 256 != 0 || !is_iq(t)) {
+    if (!iq_embed_supported(t, n_embd)) {
         refuse("iq_embed_rows: bad arguments");
     }
-    embed_rows_kernel<<<dim3((unsigned) (n_embd / 256), (unsigned) n_tok), 32, 0, (cudaStream_t) stream>>>(
-        t, (const uint8_t*) table, row_bytes, n_rows, tokens, n_embd, out);
+    embed_rows_kernel<<<dim3((unsigned) (n_embd / kIqEmbedRowValues), (unsigned) n_tok), 32, 0,
+                        (cudaStream_t) stream>>>(t, (const uint8_t*) table, row_bytes, n_rows, tokens, n_embd, out);
     check("iq_embed_rows");
 }
 
