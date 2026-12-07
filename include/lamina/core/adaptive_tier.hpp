@@ -7,6 +7,7 @@
 // use it, for the first GPU's cache and for a second GPU's.
 #pragma once
 
+#include "lamina/core/adaptive_policy.hpp"
 #include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/expert_source.hpp"
@@ -98,6 +99,9 @@ public:
     /// Unpaced: the copies still wait for `ev` (the work that may read their slots), as paced ones do.
     void set_after(cudaEvent_t ev) { after_ = ev; }
     bool pump(uint64_t budget, uint64_t& sent, std::string& err);
+    /// Every queued move sent now, as far as one pump goes (a guarded one stops at its flight cap): unpaced, staged
+    /// first.
+    bool pump_all(std::string& err);
 
     /// Moves into slots outside its free lists (the prompt path's lent slots, given back): (layer, expert, slot)
     /// each, sent at once in batches of about `batch` bytes; each is admitted by apply_pending once its batch lands.
@@ -131,10 +135,12 @@ private:
     bool asleep_ = false;
     bool deterministic_ = false;
     int64_t frozen_ = 0;
-    std::vector<uint8_t> blocked_;             // per (layer, expert): not a candidate, rebuilt each call
-    std::vector<uint8_t> upper_has_;           // per (layer, expert), rebuilt each call
-    std::vector<uint8_t> lower_has_;           // per (layer, expert), rebuilt each call
-    std::vector<std::vector<int32_t>> free_;   // per layer
+    std::vector<uint8_t> blocked_;                         // per (layer, expert): not a candidate, rebuilt each call
+    std::vector<uint8_t> upper_has_;                       // per (layer, expert), rebuilt each call
+    std::vector<uint8_t> lower_has_;                       // per (layer, expert), rebuilt each call
+    std::vector<std::vector<int32_t>> free_;               // per layer
+    std::vector<std::pair<float, int32_t>> cand_, vict_;   // a layer's candidates and residents by use (rank_layer)
+    std::vector<AdaptiveMoveOrder> moves_;                 // this update's moves, ranked
     // The queued moves in order and their (residency index, slot) once landed: [0, admitted_) admitted, up to sent_
     // sent (and off_ bytes of the next), up to staged_ with their residents evicted.
     std::vector<Move> queued_;
@@ -173,6 +179,16 @@ private:
     std::vector<std::vector<size_t>> batch_stage_;   // per ring slot: the blocks its batch reads
     bool stage_blocked_ = false;                     // copy() could not stage: the pump stops early
     static constexpr const char* kSyncFailed = "adaptive tier: refill synchronization failed";
+    static constexpr const char* kCopyFailed = "adaptive tier: a refill copy failed";
+    // adapt's steps
+    bool latched(std::string& err) const;   // a copy failure an update latched, into `err`
+    void drop_unstaged();
+    void forget_admitted();
+    void mark_others();
+    void rank(const std::vector<float>& usage);
+    void rank_layer(int64_t l, const std::vector<float>& usage);
+    void queue();
+    bool submit_now(std::string& err);
     uint64_t bytes_of(const Move& m) const;
     void evict(const Move& m);
     bool copy(const Move& m, uint64_t off, uint64_t n, std::string& err);

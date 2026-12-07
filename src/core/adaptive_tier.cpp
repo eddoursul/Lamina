@@ -10,6 +10,30 @@
 #include <cstring>
 
 namespace lamina::core {
+namespace {
+
+// the ranking: a candidate is routed kMinUse times at least (decayed counts); one a tier behind holds counts
+// kLowerShare of its uses (moving it only shifts work between GPUs); a resident the tiers before it hold goes first
+// (kUpperFirst); a swap's candidate is used kMargin more than its victim
+constexpr float kMinUse = 2.0f, kLowerShare = 0.5f, kUpperFirst = -1.0f, kMargin = 1.5f;
+
+// candidates the most used first, victims the least used first; ties by expert where the moves must be deterministic
+struct ByUse {
+    bool most_first, deterministic;
+    bool operator()(const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) const {
+        const float x = most_first ? a.first : b.first, y = most_first ? b.first : a.first;
+        if (x > y) return true;
+        if (y > x) return false;
+        return deterministic && a.second < b.second;
+    }
+};
+
+// `mask` marks the experts `res` holds too
+void or_resident(std::vector<uint8_t>& mask, const std::vector<int32_t>& res) {
+    for (size_t i = 0; i < mask.size(); ++i) mask[i] |= res[i] >= 0 ? 1 : 0;
+}
+
+}   // namespace
 
 bool pageable_blobs(const ExpertSource& src, int64_t n_layers, int64_t n_expert) {
     for (int64_t l = 0; l < n_layers; ++l)
@@ -71,7 +95,7 @@ void AdaptiveTier::evict(const Move& m) {
 bool AdaptiveTier::copy(const Move& m, uint64_t off, uint64_t n, std::string& err) {
     const uint8_t* b = src_->blob(m.layer, m.in);
     if (b == nullptr) {
-        err = "adaptive tier: a refill copy failed";
+        err = kCopyFailed;
         return false;
     }
     const void* src = b + off;
@@ -99,7 +123,7 @@ bool AdaptiveTier::send(std::string& err) {
     cp_dst_.clear();
     cp_src_.clear();
     cp_bytes_.clear();
-    if (!ok) err = "adaptive tier: a refill copy failed";
+    if (!ok) err = kCopyFailed;
     return ok;
 }
 
@@ -121,7 +145,7 @@ bool AdaptiveTier::time_begin(bool worth) {
 bool AdaptiveTier::end_batch(bool timed, uint64_t bytes, std::string& err) {
     if (timed) {
         if (cudaEventRecord(t1_, stream_) != cudaSuccess) {
-            err = "adaptive tier: a refill copy failed";
+            err = kCopyFailed;
             return false;
         }
         timed_ = bytes;
@@ -133,7 +157,7 @@ bool AdaptiveTier::end_batch(bool timed, uint64_t bytes, std::string& err) {
     batch_stage_[i] = std::move(stage_used_);   // the batch owns its staging blocks until it retires
     stage_used_.clear();
     if (cudaEventRecord(evs_[i], stream_) != cudaSuccess) {
-        err = "adaptive tier: a refill copy failed";
+        err = kCopyFailed;
         return false;
     }
     return true;
@@ -157,7 +181,7 @@ bool AdaptiveTier::pump_bytes(uint64_t bytes, std::string& err) {
     if (sent_ >= staged_ || bytes < (64u << 10)) return true;
     OnDevice on(dev_, dev_ >= 0);
     if (after_ != nullptr && cudaStreamWaitEvent(stream_, after_, 0) != cudaSuccess) {   // set_after
-        err = "adaptive tier: a refill copy failed";
+        err = kCopyFailed;
         return false;
     }
     const bool timed = time_begin(bytes >= (256u << 10));
@@ -199,7 +223,7 @@ bool AdaptiveTier::pump(uint64_t budget, uint64_t& sent, std::string& err) {
     OnDevice on(dev_, dev_ >= 0);
     // timed from when the work that may read its slots is done
     if (after_ != nullptr && cudaStreamWaitEvent(stream_, after_, 0) != cudaSuccess) {
-        err = "adaptive tier: a refill copy failed";
+        err = kCopyFailed;
         return false;
     }
     const bool timed = time_begin(n >= 4);   // a batch of a few copies: its start and end dominate
@@ -245,17 +269,28 @@ bool AdaptiveTier::refill(const std::vector<std::array<int32_t, 3>>& moves, uint
 
 bool AdaptiveTier::adapt(std::vector<float>& usage, std::string& err, bool decay) {
     const auto t0 = std::chrono::steady_clock::now();
-    if (!failed_.empty()) {
-        err = failed_;
-        return false;
-    }
+    if (latched(err)) return false;
     apply_pending(deterministic_);
-    if (!failed_.empty()) {
-        err = failed_;
-        return false;
-    }
-    if (wait_ && admitted_ < queued_.size()) return true;
-    // the moves whose residents are still in place give way to this call's (ranked again if still worth it)
+    if (latched(err)) return false;
+    if (wait_ && admitted_ < queued_.size()) return true;   // the last update's moves still under way
+    drop_unstaged();
+    forget_admitted();
+    if (!asleep_) rank(usage);   // no new move while its GPU sleeps (the unstaged ones went above)
+    if (decay)                   // the counts decay as ever
+        for (float& v : usage) v *= decay_;
+    if (!asleep_ && deterministic_ && !submit_now(err)) return false;
+    ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+bool AdaptiveTier::latched(std::string& err) const {
+    if (failed_.empty()) return false;
+    err = failed_;
+    return true;
+}
+
+// the queued moves whose residents are still in place give way to this call's (ranked again if still worth it)
+void AdaptiveTier::drop_unstaged() {
     for (size_t i = staged_; i < queued_.size(); ++i) {
         const Move& m = queued_[i];
         if (m.out >= 0) {
@@ -268,82 +303,86 @@ bool AdaptiveTier::adapt(std::vector<float>& usage, std::string& err, bool decay
     dropped += (int64_t) (queued_.size() - staged_);
     queued_.resize(staged_);
     pending_.resize(staged_);
+}
+
+// the admitted moves out of the queue, the ring's and the queue's indices rebased
+void AdaptiveTier::forget_admitted() {
     queued_.erase(queued_.begin(), queued_.begin() + (ptrdiff_t) admitted_);
     pending_.erase(pending_.begin(), pending_.begin() + (ptrdiff_t) admitted_);
     for (int b = 0; b < flying_; ++b) batch_sent_[(first_ + b) % kBatches] -= admitted_;
-    landed_ -= admitted_;   // apply_pending above admitted every landed move, so landed_ == admitted_ here
+    landed_ -= admitted_;   // apply_pending admitted every landed move before this, so landed_ == admitted_ here
     sent_ -= admitted_;
     staged_ -= admitted_;
     admitted_ = 0;
-    blocked_.assign((size_t) (n_layers_ * n_expert_), 0);   // the experts still under way
+}
+
+// what the ranking leaves alone: the experts still under way here, those the tiers before it hold or stage, and those
+// the tiers behind it hold, awake
+void AdaptiveTier::mark_others() {
+    blocked_.assign((size_t) (n_layers_ * n_expert_), 0);
     for (const auto& pr : pending_) blocked_[(size_t) pr.first] = 1;
     if (!uppers_.empty()) {
         upper_has_.assign((size_t) (n_layers_ * n_expert_), 0);
         for (const AdaptiveTier* up : uppers_) {
-            for (size_t i = 0; i < upper_has_.size(); ++i) upper_has_[i] |= (*up->res_)[i] >= 0 ? 1 : 0;
+            or_resident(upper_has_, *up->res_);
             for (size_t i = 0; i < up->staged_; ++i) upper_has_[(size_t) up->pending_[i].first] = 1;
         }
     }
     if (!lowers_.empty()) {
         lower_has_.assign((size_t) (n_layers_ * n_expert_), 0);
-        for (const AdaptiveTier* lo : lowers_) {
-            if (lo->asleep_) continue;   // (its experts are the CPU's while it sleeps)
-            for (size_t i = 0; i < lower_has_.size(); ++i) lower_has_[i] |= (*lo->res_)[i] >= 0 ? 1 : 0;
+        for (const AdaptiveTier* lo : lowers_)
+            if (!lo->asleep_) or_resident(lower_has_, *lo->res_);   // (its experts are the CPU's while it sleeps)
+    }
+}
+
+// this call's moves, the best first and at most max_moves_ of them, queued
+void AdaptiveTier::rank(const std::vector<float>& usage) {
+    mark_others();
+    moves_.clear();
+    for (int64_t l = 0; l < n_layers_; ++l) rank_layer(l, usage);
+    std::sort(moves_.begin(), moves_.end(), [this](const AdaptiveMoveOrder& a, const AdaptiveMoveOrder& b) {
+        return adaptive_move_less(a, b, deterministic_);
+    });
+    if ((int) moves_.size() > max_moves_) moves_.resize((size_t) max_moves_);
+    queue();
+}
+
+// layer l's moves: its candidates the most used first into its free slots, the rest in place of the least used
+// residents while clearly more used
+void AdaptiveTier::rank_layer(int64_t l, const std::vector<float>& usage) {
+    cand_.clear();
+    vict_.clear();
+    const float* u = usage.data() + l * n_expert_;
+    const int32_t* r = res_->data() + l * n_expert_;
+    const uint8_t* bl = blocked_.data() + l * n_expert_;
+    const uint8_t* up = !uppers_.empty() ? upper_has_.data() + l * n_expert_ : nullptr;
+    const uint8_t* lo = !lowers_.empty() ? lower_has_.data() + l * n_expert_ : nullptr;
+    for (int32_t e = 0; e < (int32_t) n_expert_; ++e) {
+        const float ue = lo != nullptr && lo[e] ? kLowerShare * u[e] : u[e];
+        if (r[e] < 0) {
+            if (ue >= kMinUse && !bl[e] && (up == nullptr || !up[e]) && src_->in_ram(l, e)) cand_.emplace_back(ue, e);
+        } else if (r[e] >= frozen_) {
+            vict_.emplace_back(up != nullptr && up[e] ? kUpperFirst : u[e], e);
         }
     }
-    if (asleep_) {   // no new move while its GPU sleeps (the unstaged ones went above); the counts decay as ever
-        if (decay)
-            for (float& v : usage) v *= decay_;
-        ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        return true;
+    if (cand_.empty()) return;
+    std::sort(cand_.begin(), cand_.end(), ByUse{true, deterministic_});
+    const std::vector<int32_t>& fr = free_[(size_t) l];
+    size_t c = 0;
+    for (; c < cand_.size() && c < fr.size(); ++c)   // an empty slot: out < 0
+        moves_.push_back({cand_[c].first, (int32_t) l, cand_[c].second, -1, fr[fr.size() - 1 - c]});
+    const size_t nv = std::min(cand_.size() - c, vict_.size());
+    std::partial_sort(vict_.begin(), vict_.begin() + (ptrdiff_t) nv, vict_.end(), ByUse{false, deterministic_});
+    for (size_t i = 0; i < nv; ++i, ++c) {
+        if (cand_[c].first < vict_[i].first + kMargin) break;   // not clearly more used
+        moves_.push_back(
+            {cand_[c].first - vict_[i].first, (int32_t) l, cand_[c].second, vict_[i].second, r[vict_[i].second]});
     }
-    using Ranked = AdaptiveMoveOrder;   // out < 0: an empty slot
-    std::vector<Ranked> moves;
-    std::vector<std::pair<float, int32_t>> cand, vict;
-    std::vector<int32_t>& res = *res_;
-    for (int64_t l = 0; l < n_layers_; ++l) {
-        cand.clear();
-        vict.clear();
-        const float* u = usage.data() + l * n_expert_;
-        const int32_t* r = res.data() + l * n_expert_;
-        const uint8_t* bl = blocked_.data() + l * n_expert_;
-        const uint8_t* up = !uppers_.empty() ? upper_has_.data() + l * n_expert_ : nullptr;
-        const uint8_t* lo = !lowers_.empty() ? lower_has_.data() + l * n_expert_ : nullptr;
-        for (int32_t e = 0; e < (int32_t) n_expert_; ++e) {
-            const float ue = lo != nullptr && lo[e] ? 0.5f * u[e] : u[e];
-            if (r[e] < 0) {
-                if (ue >= 2.0f && !bl[e] && (up == nullptr || !up[e]) && src_->in_ram(l, e)) cand.emplace_back(ue, e);
-            } else if (r[e] >= frozen_) {
-                vict.emplace_back(up != nullptr && up[e] ? -1.0f : u[e], e);   // the upper tier's copy goes first
-            }
-        }
-        if (cand.empty()) continue;
-        std::sort(cand.begin(), cand.end(), [this](auto& a, auto& b) {
-            if (a.first > b.first) return true;
-            if (b.first > a.first) return false;
-            return deterministic_ && a.second < b.second;
-        });
-        const std::vector<int32_t>& fr = free_[(size_t) l];
-        size_t c = 0;
-        for (; c < cand.size() && c < fr.size(); ++c)
-            moves.push_back({cand[c].first, (int32_t) l, cand[c].second, -1, fr[fr.size() - 1 - c]});
-        const size_t nv = std::min(cand.size() - c, vict.size());
-        std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nv, vict.end(), [this](auto& a, auto& b) {
-            if (a.first < b.first) return true;
-            if (b.first < a.first) return false;
-            return deterministic_ && a.second < b.second;
-        });
-        for (size_t i = 0; i < nv; ++i, ++c) {
-            if (cand[c].first < vict[i].first + 1.5f) break;
-            moves.push_back(
-                {cand[c].first - vict[i].first, (int32_t) l, cand[c].second, vict[i].second, r[vict[i].second]});
-        }
-    }
-    std::sort(moves.begin(), moves.end(),
-              [this](const Ranked& a, const Ranked& b) { return adaptive_move_less(a, b, deterministic_); });
-    if ((int) moves.size() > max_moves_) moves.resize((size_t) max_moves_);
-    // a move counts once queued; its resident leaves when it is staged (or sent, paced), its expert comes once landed
-    for (const Ranked& m : moves) {
+}
+
+// a move counts once queued; its resident leaves when it is staged (or sent, paced), its expert comes once landed
+void AdaptiveTier::queue() {
+    for (const AdaptiveMoveOrder& m : moves_) {
         if (m.out >= 0) {
             ++swaps;
         } else {
@@ -354,26 +393,22 @@ bool AdaptiveTier::adapt(std::vector<float>& usage, std::string& err, bool decay
         queued_.push_back({m.layer, m.in, m.out, m.slot});
         pending_.emplace_back((int32_t) (m.layer * n_expert_ + m.in), m.slot);
     }
-    if (decay)
-        for (float& v : usage) v *= decay_;
-    if (deterministic_) {
-        std::string submit_err;
-        bool submitted = false;
-        if (!paced_) {
-            stage(UINT64_MAX);
-            submitted = pump_bytes(UINT64_MAX, submit_err);
-        } else {
-            uint64_t sent = 0;
-            submitted = pump(UINT64_MAX, sent, submit_err);
-        }
-        if (!submitted) {
-            failed_ = submit_err;
-            err = failed_;
-            return false;
-        }
+}
+
+// deterministic: the whole queue sent now, a failure latched for the next call
+bool AdaptiveTier::submit_now(std::string& err) {
+    if (pump_all(err)) return true;
+    failed_ = err;
+    return false;
+}
+
+bool AdaptiveTier::pump_all(std::string& err) {
+    if (paced_) {
+        uint64_t sent = 0;
+        return pump(UINT64_MAX, sent, err);
     }
-    ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    return true;
+    stage(UINT64_MAX);
+    return pump_bytes(UINT64_MAX, err);
 }
 
 // Retires the batches whose events have landed: advances the ring and raises `landed_` to the highest moves-sent index
@@ -393,11 +428,9 @@ void AdaptiveTier::retire() {
 // Sends every queued move.  A guarded pump stops at the flight cap or with the staging ring empty: then the stream is
 // waited for, which retires its batches and frees their blocks.
 bool AdaptiveTier::send_rest(std::string& err) {
-    if (!paced_) stage(UINT64_MAX);
-    uint64_t sent = 0;
     while (sent_ < queued_.size()) {
         const size_t before = sent_;
-        if (!(paced_ ? pump(UINT64_MAX, sent, err) : pump_bytes(UINT64_MAX, err))) return false;
+        if (!pump_all(err)) return false;
         if (sent_ != before) continue;
         if (cudaStreamSynchronize(stream_) != cudaSuccess) {   // (nothing would retire: the pumps would spin)
             err = kSyncFailed;

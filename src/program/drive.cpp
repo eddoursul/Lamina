@@ -132,8 +132,7 @@ void drive_window(Drive* t, int T, bool prompt) {
     if (t->tier1 == nullptr) return;
     t->tier1->apply_pending(false);
     if (t->burst) {   // all of them, at once
-        t->tier1->stage(UINT64_MAX);
-        if (!t->tier1->pump_bytes(UINT64_MAX, t->tier_err)) {
+        if (!t->tier1->pump_all(t->tier_err)) {
             t->d.failed = true;
             t->d.fail = t->tier_err.c_str();
         }
