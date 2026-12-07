@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -53,7 +54,8 @@ using StagedPiece = std::function<bool(size_t i, uint8_t* stage, void*& dev, uin
 // `count` pieces from up to kUploadThreads threads, each with a stream and two halves of `stage_bytes` of pinned
 // staging: a thread writes a piece into one half and sends it while it writes the next into the other.  Where the
 // driver pins no more (an expert arena pinned as far as it allows: UD-Q4_K_XL's here) a thread's staging is pageable,
-// each copy then waiting for itself.  `what` names the upload in a CUDA error; a piece's own error is its why.
+// each copy then waiting for itself; LAMINA_UPLOAD_PAGEABLE=1 (tests): every thread's.  `what` names the upload in a
+// CUDA error; a piece's own error is its why.
 bool upload_staged(size_t count, uint64_t stage_bytes, const StagedPiece& piece, const char* what, std::string& err) {
     if (count == 0) return true;
     int device = 0;
@@ -61,6 +63,8 @@ bool upload_staged(size_t count, uint64_t stage_bytes, const StagedPiece& piece,
         err = std::string(what) + ": no device";
         return false;
     }
+    const char* force = std::getenv("LAMINA_UPLOAD_PAGEABLE");
+    const bool pinned_ok = force == nullptr || std::atoi(force) == 0;
     std::atomic<size_t> next{0};
     std::atomic<bool> bad{false};
     std::atomic<int> first_err{(int) cudaSuccess};   // a worker's error (the runtime's last error is per thread)
@@ -79,7 +83,8 @@ bool upload_staged(size_t count, uint64_t stage_bytes, const StagedPiece& piece,
         bool live[2] = {false, false};
         cudaError_t e = cudaSetDevice(device);
         if (e == cudaSuccess) e = cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
-        if (e == cudaSuccess && cudaHostAlloc((void**) &stage, 2 * stage_bytes, cudaHostAllocDefault) != cudaSuccess) {
+        if (e == cudaSuccess &&
+            (!pinned_ok || cudaHostAlloc((void**) &stage, 2 * stage_bytes, cudaHostAllocDefault) != cudaSuccess)) {
             (void) cudaGetLastError();
             pageable.reset(new (std::nothrow) uint8_t[(size_t) (2 * stage_bytes)]);
             stage = pageable.get();

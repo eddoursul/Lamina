@@ -2,12 +2,14 @@
 // the run: Fatal), its bytes from the mapping and from the read-ahead alike, its values as floats (F32 as stored, BF16
 // and F16 widened, Q8_0 scaled; another type refused), an expert's stride in whole blocks of both its types; with a GPU
 // its bytes on the device with kWeightPad zero bytes after them, and upload_parallel's copies, the weights one after
-// another in the arena's range (WeightArena, where the device has virtual memory management).  CPU only without a GPU
-// (that part skipped); well under a second.
+// another in the arena's range (WeightArena, where the device has virtual memory management); upload_parallel's and
+// upload_filled's copies through pinned staging and through pageable staging (LAMINA_UPLOAD_PAGEABLE: as where the
+// driver pins no more), and a fill's refusal.  CPU only without a GPU (that part skipped); well under a second.
 #include "gguf_fixture.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/run_owned.hpp"
+#include "lamina/platform/env.hpp"
 
 #include <cuda_runtime.h>
 
@@ -58,6 +60,45 @@ std::vector<uint8_t> payload(uint8_t seed, uint64_t n) {
     std::vector<uint8_t> b((size_t) n);
     for (uint64_t i = 0; i < n; ++i) b[(size_t) i] = fixture::pattern(seed, i);
     return b;
+}
+
+/// Byte j of piece i in the uploads' checks
+uint8_t piece_byte(size_t i, uint64_t j) { return (uint8_t) ((i * 31 + j * 7) & 0xff); }
+
+/// On the current device: upload_parallel's copy of more than two of its pieces (the last one short), upload_filled's
+/// pieces (several on each of its threads) read back the same, and a fill's refusal stopping it with its reason
+void check_uploads(const std::string& how) {
+    using lamina::core::upload_filled;
+    using lamina::core::upload_parallel;
+    std::string err;
+    const uint64_t big = (17ull << 20) + 3;
+    std::vector<uint8_t> src((size_t) big), back((size_t) big, 0);
+    for (uint64_t j = 0; j < big; ++j) src[(size_t) j] = piece_byte(7, j);
+    void* d = nullptr;
+    bool ok = cudaMalloc(&d, (size_t) big) == cudaSuccess && upload_parallel({{d, src.data(), big}}, "a copy", err) &&
+              cudaMemcpy(back.data(), d, back.size(), cudaMemcpyDeviceToHost) == cudaSuccess && back == src;
+    check(ok, how + ": upload_parallel's bytes" + (err.empty() ? "" : " (" + err + ")"));
+    constexpr size_t kPieces = 37;
+    constexpr uint64_t kBytes = 70001;
+    std::vector<uint8_t> want((size_t) (kPieces * kBytes)), got(want.size(), 0);
+    for (size_t i = 0; i < kPieces; ++i)
+        for (uint64_t j = 0; j < kBytes; ++j) want[(size_t) (i * kBytes + j)] = piece_byte(i, j);
+    const auto fill = [](size_t i, uint8_t* stage, std::string&) {
+        for (uint64_t j = 0; j < kBytes; ++j) stage[j] = piece_byte(i, j);
+        return true;
+    };
+    ok = d != nullptr && upload_filled(d, kPieces, kBytes, fill, "the pieces", err) &&
+         cudaMemcpy(got.data(), d, got.size(), cudaMemcpyDeviceToHost) == cudaSuccess && got == want;
+    check(ok, how + ": upload_filled's pieces" + (err.empty() ? "" : " (" + err + ")"));
+    err.clear();
+    const auto refuse = [](size_t i, uint8_t*, std::string& why) {
+        if (i != 5) return true;
+        why = "piece 5 refused";
+        return false;
+    };
+    check(d != nullptr && !upload_filled(d, kPieces, kBytes, refuse, "the pieces", err) && err == "piece 5 refused",
+          how + ": a fill's refusal stops upload_filled with its reason");
+    cudaFree(d);
 }
 
 /// What `floats` should give for a payload of `type`
@@ -184,7 +225,8 @@ int main() {
                   "device_bytes: the bytes, then kWeightPad zero bytes");
             std::vector<Upload> jobs;
             uint8_t* room = ld.device_room("bf16.weight", jobs);
-            check(jobs.size() == 1 && upload_parallel(jobs, err), "upload_parallel" + (err.empty() ? "" : ": " + err));
+            check(jobs.size() == 1 && upload_parallel(jobs, "the weight's upload", err),
+                  "upload_parallel" + (err.empty() ? "" : ": " + err));
             const uint64_t nb = bytes_of(kTensors[2]);
             std::vector<uint8_t> b2((size_t) (nb + kWeightPad), 0xff);
             const bool c2 = cudaMemcpy(b2.data(), room, b2.size(), cudaMemcpyDeviceToHost) == cudaSuccess;
@@ -205,6 +247,10 @@ int main() {
                       cudaMemcpy(fb.data(), fd, fb.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
                       std::memcmp(fb.data(), fh.data(), fh.size() * 4) == 0,
                   "f32: the values in the arena, 256 bytes aligned");
+            check_uploads("pinned staging");
+            lamina::platform::set_env("LAMINA_UPLOAD_PAGEABLE", "1");
+            check_uploads("pageable staging (as where the driver pins no more)");
+            lamina::platform::set_env("LAMINA_UPLOAD_PAGEABLE", "");
             g_owned = nullptr;
         }
     }
