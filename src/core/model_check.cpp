@@ -8,6 +8,7 @@
 #include "lamina/artifact/model_family.hpp"
 #include "lamina/core/family_layout.hpp"
 #include "lamina/core/geometry.hpp"
+#include "lamina/core/layout.hpp"
 #include "lamina/core/lora_limits.hpp"
 #include "lamina/core/mtp.hpp"
 #include "lamina/core/native_dense.hpp"
@@ -223,30 +224,21 @@ std::string flash_file_problem(const std::vector<std::string>& shards, const Fil
                     return "the pack has no " + blk(g.ple_layer, "ple_*") +
                            " tensors, so the PLE cannot be wired - and running without it is a DIFFERENT MODEL";
         }
-        // what the verify window and the prompt path read of each layer (Verifier::WindowRecorder,
-        // Prefill::ChunkRun): every tensor there, the projections served natively (an MMVQ type)
+        // what the verify window and the prompt path read of each layer (layout.hpp's FlashLayer, which both bind):
+        // every tensor there, the projections served natively (an MMVQ type)
         for (int64_t l = 0; l < g.n_layers; ++l) {
-            std::vector<const char*> need = {
-                "hc_attn_norm.weight",  "hc_attn_down.weight",       "hc_attn_up.weight",     "hc_attn_inject.weight",
-                "hc_ffn_norm.weight",   "hc_ffn_down.weight",        "hc_ffn_up.weight",      "hc_ffn_inject.weight",
-                "ffn_gate_inp.weight",  "ffn_gate_inp_shexp.weight", "ffn_gate_shexp.weight", "ffn_up_shexp.weight",
-                "ffn_down_shexp.weight"};
-            if (is_qsa_layer(g, l))
-                need.insert(need.end(), {"indexer.k_proj.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight",
-                                         "attn_output.weight", "indexer.q_proj.weight", "attn_q_norm.weight",
-                                         "attn_k_norm.weight", "indexer.q_norm.weight", "indexer.k_norm.weight"});
-            else
-                need.insert(need.end(),
-                            {"attn_qkv.weight", "attn_gate.weight", "ssm_out.weight", "ssm_alpha.weight",
-                             "ssm_beta.weight", "ssm_conv1d.weight", "ssm_norm.weight", "ssm_dt.bias", "ssm_a"});
-            for (const char* n : need) {
+            std::string bad;
+            const FlashLayer names;
+            for_each_flash_tensor(names, is_qsa_layer(g, l), [&](const char* n, const WeightRef* const&) {
                 const std::string name = blk(l, n);
                 const TensorInfo* t = m.find(name);
-                if (t == nullptr) return name + " is missing";
-                if (served_name(name) && !served(*t))
-                    return "verify: " + name + " is not served natively (" + t->type_name() +
-                           ", a type the engine has no kernels for)";
-            }
+                if (!bad.empty()) return;
+                if (t == nullptr) bad = name + " is missing";
+                else if (served_name(name) && !served(*t))
+                    bad = "verify: " + name + " is not served natively (" + t->type_name() +
+                          ", a type the engine has no kernels for)";
+            });
+            if (!bad.empty()) return bad;
         }
         for (const char* n : {"output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight"})
             if (m.find(n) == nullptr) return "verify: an output_hc_* weight is missing";

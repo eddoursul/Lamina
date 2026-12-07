@@ -545,11 +545,6 @@ bool Prefill::bind(void* region, uint64_t bytes, int64_t chunk, std::string& err
 
 namespace {
 
-const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::string& err) {
-    const core::WeightRef* r = v.get(suffix);
-    if (!r) err = v.name(suffix) + " is missing";
-    return r;
-}
 // `data`: the weights in BF16 when the table holds none (null: its own)
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ldy = 0, const uint16_t* data = nullptr) {
@@ -608,11 +603,11 @@ private:
     bool copy_ahead(int64_t l);
     int helper_of(int64_t l, int32_t e) const;
     bool ple_block();
-    bool sub_chunk(int64_t l, const core::LayerView& v, bool qsa, int64_t t0);
-    bool hc_read(const core::LayerView& v, int half, int64_t t0);
-    bool gdn_mixer(int64_t l, const core::LayerView& v, int64_t t0);
-    bool qsa_mixer(int64_t l, const core::LayerView& v, int64_t t0);
-    bool router(const core::LayerView& v, int64_t t0);
+    bool sub_chunk(int64_t t0);
+    bool hc_read(int half, int64_t t0);
+    bool gdn_mixer(int64_t t0);
+    bool qsa_mixer(int64_t t0);
+    bool router(int64_t t0);
     void peer_runners();
     bool routing_wait();
     void stage_inputs();
@@ -668,10 +663,10 @@ private:
     bool pending = false;
     const float* pending_cv = nullptr;
     int64_t qsa_index = 0, gdn_index = 0;   // from L0: the session state holds the layers from L0 on
-    // the layer's, for its sub-chunks: the router's and the shared expert's weights, the hyper-connection matrices
-    // kept only in 8 bits, in BF16 for it ([half][down, up]; null: the table's own), a mark's part of it at its mixer
-    // (layer 1's PLE history with it where no PLE block ran)
-    const core::WeightRef *wr = nullptr, *wgi = nullptr, *wsg = nullptr, *wsu = nullptr, *wsd = nullptr;
+    // the layer's, for its sub-chunks: its tensors, the hyper-connection matrices kept only in 8 bits, in BF16 for
+    // it ([half][down, up]; null: the table's own), a mark's part of it at its mixer (layer 1's PLE history with it
+    // where no PLE block ran)
+    core::FlashLayer L;
     const uint16_t* hc16[2][2] = {};
     int mark_what = 0;
     // its routed experts: the sub-chunks whose FFN input has gone on to the other GPUs (k_in of n_sub) and a copy's
@@ -862,7 +857,6 @@ bool Prefill::ChunkRun::ffn_write(int64_t t0, int64_t P, const float* norm) {
 bool Prefill::ChunkRun::layer(int64_t l) {
     if (pf.on_progress)
         pf.on_progress(((double) c0 + (double) T * (double) (l - L0) / (double) (L1 - L0)) / (double) n);
-    const core::LayerView v(*m.wt, l);
     const bool qsa = core::is_qsa_layer(g, l);
     new_layer();
     if (!copy_ahead(l)) return false;
@@ -872,11 +866,8 @@ bool Prefill::ChunkRun::layer(int64_t l) {
     if (calibrate) cudaEventRecord(m.transfer_start, m.cs);
     mark(kPsPle);
     if (l == g.ple_layer && ple_on && !ple_block()) return false;
-    if (!(wr = need(v, "ffn_gate_inp.weight", err)) || !(wgi = need(v, "ffn_gate_inp_shexp.weight", err)) ||
-        !(wsg = need(v, "ffn_gate_shexp.weight", err)) || !(wsu = need(v, "ffn_up_shexp.weight", err)) ||
-        !(wsd = need(v, "ffn_down_shexp.weight", err)))
-        return false;
-    if (wgi->kind != core::WeightKind::Bf16) {
+    if (!core::bind_flash_layer(*m.wt, g, l, L, err)) return false;
+    if (L.sh_router->kind != core::WeightKind::Bf16) {
         err = "prefill: shared gate is not BF16";
         return false;
     }
@@ -884,9 +875,8 @@ bool Prefill::ChunkRun::layer(int64_t l) {
     for (int h = 0; h < 2; ++h)
         for (int k = 0; k < 2; ++k) {
             hc16[h][k] = nullptr;
-            const core::WeightRef* w =
-                v.get((std::string(h == 0 ? "hc_attn_" : "hc_ffn_") + (k == 0 ? "down.weight" : "up.weight")).c_str());
-            if (w != nullptr && w->data == nullptr && w->hc_codes != nullptr) {
+            const core::WeightRef* w = k == 0 ? L.hc[h].down : L.hc[h].up;
+            if (w->data == nullptr && w->hc_codes != nullptr) {
                 uint16_t* dst = b.hc16 + (size_t) (2 * h + k) * LR * D;
                 q8_to_bf16(w->hc_codes, w->hc_scales, w->ne0 * w->ne1, dst, m.cs);
                 hc16[h][k] = dst;
@@ -895,7 +885,7 @@ bool Prefill::ChunkRun::layer(int64_t l) {
     // ================ per sub-chunk: the mixer half, then the FFN half up to the routing ================
     mark_what = l == g.ple_layer && !ple_on ? core::kCkptAll : core::kCkptState;
     for (int64_t t0 = 0; t0 < T; t0 += SUB)
-        if (!sub_chunk(l, v, qsa, t0)) return false;
+        if (!sub_chunk(t0)) return false;
     pending = false;
     if (!qsa) ++gdn_index;
     else ++qsa_index;
@@ -912,8 +902,7 @@ bool Prefill::ChunkRun::layer(int64_t l) {
     moe_out();
     checkpoint(l);
     pending = true;
-    const core::WeightRef* cv = v.get("cvec");
-    pending_cv = cv != nullptr ? (const float*) cv->data : nullptr;
+    pending_cv = L.cvec != nullptr ? (const float*) L.cvec->data : nullptr;
     return true;
 }
 
@@ -996,22 +985,20 @@ bool Prefill::ChunkRun::ple_block() {
 }
 
 // ---- a sub-chunk of layer l, rows [t0, t0 + P): its mixer half, then its FFN half up to the routing
-bool Prefill::ChunkRun::sub_chunk(int64_t l, const core::LayerView& v, bool qsa, int64_t t0) {
+bool Prefill::ChunkRun::sub_chunk(int64_t t0) {
     const int64_t P = std::min(SUB, T - t0);
     uint16_t* mixed_h = b.mixed_h + t0 * N;
-    if (l == L0 && !residual_in(t0, P)) return false;
+    if (L.layer == L0 && !residual_in(t0, P)) return false;
     for (int half = 0; half < 2; ++half) {
         mark(half == 0 ? kPsHcRead : kPsHcFfn);
-        if (!hc_read(v, half, t0)) return false;
+        if (!hc_read(half, t0)) return false;
         if (half == 1) break;
 
-        if (!(qsa ? qsa_mixer(l, v, t0) : gdn_mixer(l, v, t0))) return false;
+        if (!(L.qsa ? qsa_mixer(t0) : gdn_mixer(t0))) return false;
         // ---- the hyper-connection write of the mixer half, with the FFN half's norm
         mark(kPsHcFfn);
-        const core::WeightRef* wfn = need(v, "hc_ffn_norm.weight", err);
-        if (!wfn) return false;
-        gr_write_norm_rs(b.R + t0 * D, b.bo, b.inj_a, HC, (const float*) wfn->data, EPS, b.rs, b.xn16, P, m.cs, nullptr,
-                         shape);
+        gr_write_norm_rs(b.R + t0 * D, b.bo, b.inj_a, HC, (const float*) L.hc[1].norm->data, EPS, b.rs, b.xn16, P, m.cs,
+                         nullptr, shape);
     }
     // ---- the FFN half's input is ready: its trip to the other GPUs starts here, through one host copy, or where
     // each of them has peer access to this GPU by the copies their streams make once it is written (peer_runners)
@@ -1026,19 +1013,15 @@ bool Prefill::ChunkRun::sub_chunk(int64_t l, const core::LayerView& v, bool qsa,
             cudaEventRecord(m.ev_in[(size_t) (t0 / SUB)], m.cs);
         }
     }
-    return router(v, t0);
+    return router(t0);
 }
 
 // ---- the hyper-connection read of a half (the FFN half's norm came with the mixer's write)
-bool Prefill::ChunkRun::hc_read(const core::LayerView& v, int half, int64_t t0) {
+bool Prefill::ChunkRun::hc_read(int half, int64_t t0) {
     const int64_t P = std::min(SUB, T - t0);
     uint16_t* mixed_h = b.mixed_h + t0 * N;
-    const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
-    const std::string sn = std::string(pre) + "norm.weight", sd = std::string(pre) + "down.weight",
-                      su = std::string(pre) + "up.weight", si = std::string(pre) + "inject.weight";
-    const core::WeightRef *wn = need(v, sn.c_str(), err), *wd = need(v, sd.c_str(), err),
-                          *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
-    if (!wn || !wd || !wu || !wi) return false;
+    const core::HcWeights& w = L.hc[half];
+    const core::WeightRef *wn = w.norm, *wd = w.down, *wu = w.up, *wi = w.inject;
     float* inj = half == 0 ? b.inj_a : b.inj_f + t0 * HC;
     if (half == 0 && pending) {
         mark(kPsCombine);
@@ -1047,37 +1030,33 @@ bool Prefill::ChunkRun::hc_read(const core::LayerView& v, int half, int64_t t0) 
     } else if (half == 0) {
         gr_norm_rs(b.R + t0 * D, (const float*) wn->data, EPS, b.rs, b.xn16, P, m.cs, shape);
     }
-    if (!bf16_proj(m.gemm, wd, b.xn16, b.lo, P, sd, err, 0, hc16[half][0])) return false;
+    if (!bf16_proj(m.gemm, wd, b.xn16, b.lo, P, L.name(w.down), err, 0, hc16[half][0])) return false;
     gr_silu(b.lo, b.lo16, P, m.cs, shape);
-    if (!bf16_proj(m.gemm, wi, b.xn16, inj, P, si, err)) return false;
+    if (!bf16_proj(m.gemm, wi, b.xn16, inj, P, L.name(w.inject), err)) return false;
     const uint16_t* wu16 = hc16[half][1] ? hc16[half][1] : (const uint16_t*) wu->data;
     if (P >= UPMIX_MIN && wu->kind == core::WeightKind::Bf16 && wu16 != nullptr) {
         gr_upmix(b.lo16, wu16, b.R + t0 * D, b.rs, (const float*) wn->data, nullptr, b.mixed_bf, P, m.cs, mixed_h,
                  shape);
     } else {
-        if (!bf16_proj(m.gemm, wu, b.lo16, b.gated, P, su, err, 0, hc16[half][1])) return false;
+        if (!bf16_proj(m.gemm, wu, b.lo16, b.gated, P, L.name(w.up), err, 0, hc16[half][1])) return false;
         gr_mix_r(b.R + t0 * D, b.rs, (const float*) wn->data, b.gated, nullptr, b.mixed_bf, P, m.cs, mixed_h, shape);
     }
     return true;
 }
 
 // ======================= GDN =======================
-bool Prefill::ChunkRun::gdn_mixer(int64_t l, const core::LayerView& v, int64_t t0) {
-    const int64_t P = std::min(SUB, T - t0), pp = p0 + t0;
+bool Prefill::ChunkRun::gdn_mixer(int64_t t0) {
+    const int64_t P = std::min(SUB, T - t0), pp = p0 + t0, l = L.layer;
     const uint16_t* mixed_h = b.mixed_h + t0 * N;
-    const core::WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
-                          *wo = need(v, "ssm_out.weight", err), *wa = need(v, "ssm_alpha.weight", err),
-                          *wb = need(v, "ssm_beta.weight", err), *wc = need(v, "ssm_conv1d.weight", err),
-                          *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
-                          *wsa = need(v, "ssm_a", err);
-    if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
+    const core::WeightRef *wqkv = L.qkv, *wg = L.gate, *wo = L.ssm_out, *wa = L.alpha, *wb = L.beta, *wc = L.conv,
+                          *wnm = L.ssm_norm, *wdt = L.dt, *wsa = L.ssm_a;
     mark(kPsGdn);
     float* state = ss.gdn_state + (size_t) gdn_index * gdn_floats;
     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-    if (!native_proj(wqkv, bf16_in(wqkv) ? b.mixed_bf : mixed_h, b.qkv, P, v.name("attn_qkv.weight"))) return false;
-    if (!native_proj(wg, bf16_in(wg) ? b.mixed_bf : mixed_h, b.z, P, v.name("attn_gate.weight"))) return false;
-    if (!bf16_proj(m.gemm, wa, b.mixed_bf, b.ab, P, v.name("ssm_alpha.weight"), err, 2 * HV)) return false;
-    if (!bf16_proj(m.gemm, wb, b.mixed_bf, b.ab + HV, P, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
+    if (!native_proj(wqkv, bf16_in(wqkv) ? b.mixed_bf : mixed_h, b.qkv, P, L.name(L.qkv))) return false;
+    if (!native_proj(wg, bf16_in(wg) ? b.mixed_bf : mixed_h, b.z, P, L.name(L.gate))) return false;
+    if (!bf16_proj(m.gemm, wa, b.mixed_bf, b.ab, P, L.name(L.alpha), err, 2 * HV)) return false;
+    if (!bf16_proj(m.gemm, wb, b.mixed_bf, b.ab + HV, P, L.name(L.beta), err, 2 * HV)) return false;
     gdn_gates(b.ab, (const float*) wdt->data, (const float*) wsa->data, b.gate, b.beta, P, m.cs, shape);
     // (set_marks: in pieces, the layer's state copied out at each mark)
     by_marks(pp, P, l, mark_what, [&](int64_t a, int64_t z) {
@@ -1089,27 +1068,23 @@ bool Prefill::ChunkRun::gdn_mixer(int64_t l, const core::LayerView& v, int64_t t
     mark(kPsGdnNorm);
     gdn_out_norm(b.y, b.z, (const float*) wnm->data, EPS, b.y_h, P, m.cs, false, shape, bf16_in(wo));
     mark(kPsGdnOut);
-    return native_proj(wo, b.y_h, b.bo, P, v.name("ssm_out.weight"));
+    return native_proj(wo, b.y_h, b.bo, P, L.name(L.ssm_out));
 }
 
 // ======================= QSA =======================
-bool Prefill::ChunkRun::qsa_mixer(int64_t l, const core::LayerView& v, int64_t t0) {
-    const int64_t P = std::min(SUB, T - t0), pp = p0 + t0;
+bool Prefill::ChunkRun::qsa_mixer(int64_t t0) {
+    const int64_t P = std::min(SUB, T - t0), pp = p0 + t0, l = L.layer;
     const uint16_t* mixed_h = b.mixed_h + t0 * N;
     const core::QsaState& st = ss.qsa_states[qsa_index];
-    const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
-                          *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
-                          *wik = need(v, "indexer.k_proj.weight", err), *wiq = need(v, "indexer.q_proj.weight", err),
-                          *wqn = need(v, "attn_q_norm.weight", err), *wkn = need(v, "attn_k_norm.weight", err),
-                          *wiqn = need(v, "indexer.q_norm.weight", err), *wikn = need(v, "indexer.k_norm.weight", err);
-    if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+    const core::WeightRef *wq = L.q, *wk = L.k, *wv = L.v, *wo = L.attn_out, *wik = L.idx_k, *wiq = L.idx_q,
+                          *wqn = L.q_norm, *wkn = L.k_norm, *wiqn = L.idx_q_norm, *wikn = L.idx_k_norm;
     const int32_t* steps = b.steps + t0 * SC;
     mark(kPsQsaProj);
-    if (!native_proj(wk, bf16_in(wk) ? b.mixed_bf : mixed_h, b.Kc, P, v.name("attn_k.weight"))) return false;
-    if (!native_proj(wv, bf16_in(wv) ? b.mixed_bf : mixed_h, b.Vc, P, v.name("attn_v.weight"))) return false;
-    if (!native_proj(wq, bf16_in(wq) ? b.mixed_bf : mixed_h, b.Qf, P, v.name("attn_q.weight"))) return false;
-    if (!bf16_proj(m.gemm, wik, b.mixed_bf, b.idx_raw, P, v.name("indexer.k_proj.weight"), err)) return false;
-    if (!bf16_proj(m.gemm, wiq, b.mixed_bf, b.q_idx, P, v.name("indexer.q_proj.weight"), err)) return false;
+    if (!native_proj(wk, bf16_in(wk) ? b.mixed_bf : mixed_h, b.Kc, P, L.name(L.k))) return false;
+    if (!native_proj(wv, bf16_in(wv) ? b.mixed_bf : mixed_h, b.Vc, P, L.name(L.v))) return false;
+    if (!native_proj(wq, bf16_in(wq) ? b.mixed_bf : mixed_h, b.Qf, P, L.name(L.q))) return false;
+    if (!bf16_proj(m.gemm, wik, b.mixed_bf, b.idx_raw, P, L.name(L.idx_k), err)) return false;
+    if (!bf16_proj(m.gemm, wiq, b.mixed_bf, b.q_idx, P, L.name(L.idx_q), err)) return false;
     rms_rows(b.Kc, (const float*) wkn->data, P * NKV, HD, HD, EPS, m.cs);
     rope(b.Kc, P, NKV, HD, NKV * HD, pp, lamina::kernels::rope_scaling(), m.cs);
     append_kv(st, b.Kc, b.Vc, P, pp, s, m.cs);
@@ -1147,22 +1122,21 @@ bool Prefill::ChunkRun::qsa_mixer(int64_t l, const core::LayerView& v, int64_t t
     lamina::kernels::qsa_prefill_attn(b.q, pools, b.sel_ids, steps, m.cap, s, b.attn, P, m.cs);
     mark(kPsQsaOut);
     gate_attn(b.attn, b.Qf, b.attn_h, P, m.cs, shape, bf16_in(wo));
-    return native_proj(wo, b.attn_h, b.bo, P, v.name("attn_output.weight"));
+    return native_proj(wo, b.attn_h, b.bo, P, L.name(L.attn_out));
 }
 
 // ---- the router, and the shared expert (its gated output starts the MoE sum); the routing to host memory
-bool Prefill::ChunkRun::router(const core::LayerView& v, int64_t t0) {
+bool Prefill::ChunkRun::router(int64_t t0) {
     const int64_t P = std::min(SUB, T - t0);
     const uint16_t* mixed_h = b.mixed_h + t0 * N;
     mark(kPsRouter);
-    if (!bf16_proj(m.gemm, wr, b.mixed_bf, b.logits, P, v.name("ffn_gate_inp.weight"), err)) return false;
+    if (!bf16_proj(m.gemm, L.router, b.mixed_bf, b.logits, P, L.name(L.router), err)) return false;
     route(b.logits, b.ids + t0 * K, b.w + t0 * K, P, m.cs, (int) NE, (int) K);
-    if (!native_proj(wsg, bf16_in(wsg) ? b.mixed_bf : mixed_h, b.sgate, P, v.name("ffn_gate_shexp.weight")))
-        return false;
-    if (!native_proj(wsu, bf16_in(wsu) ? b.mixed_bf : mixed_h, b.sup, P, v.name("ffn_up_shexp.weight"))) return false;
-    swiglu_pair(b.sgate, b.sup, b.sh_h, P, m.cs, shape, bf16_in(wsd));
-    if (!native_proj(wsd, b.sh_h, b.bo_moe + t0 * N, P, v.name("ffn_down_shexp.weight"))) return false;
-    m.gemm.bf16(b.mixed_bf, (const uint16_t*) wgi->data, b.sg, P, 1, N);
+    if (!native_proj(L.sh_gate, bf16_in(L.sh_gate) ? b.mixed_bf : mixed_h, b.sgate, P, L.name(L.sh_gate))) return false;
+    if (!native_proj(L.sh_up, bf16_in(L.sh_up) ? b.mixed_bf : mixed_h, b.sup, P, L.name(L.sh_up))) return false;
+    swiglu_pair(b.sgate, b.sup, b.sh_h, P, m.cs, shape, bf16_in(L.sh_down));
+    if (!native_proj(L.sh_down, b.sh_h, b.bo_moe + t0 * N, P, L.name(L.sh_down))) return false;
+    m.gemm.bf16(b.mixed_bf, (const uint16_t*) L.sh_router->data, b.sg, P, 1, N);
     moe_shared_gate(b.bo_moe + t0 * N, b.sg, P, m.cs, shape);
     cudaMemcpyAsync(m.ids_host + t0 * K, b.ids + t0 * K, (size_t) P * K * 4, cudaMemcpyDeviceToHost, m.cs);
     cudaMemcpyAsync(m.w_host + t0 * K, b.w + t0 * K, (size_t) P * K * 4, cudaMemcpyDeviceToHost, m.cs);

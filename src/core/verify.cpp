@@ -77,12 +77,6 @@ const bool g_dbg = std::getenv("LAMINA_VERIFY_DEBUG") != nullptr;
         }                                                                                                              \
     } while (0)
 
-const WeightRef* need(const LayerView& v, const char* suffix, std::string& err) {
-    const WeightRef* r = v.get(suffix);
-    if (r == nullptr && err.empty()) err = v.name(suffix) + " is missing";
-    return r;
-}
-
 bool native_of(const WeightRef* w, const std::string& name, std::string& err) {
     if (w == nullptr) return false;
     if (w->native_data == nullptr) {
@@ -270,6 +264,9 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
         err = "verify: the window must hold 2.." + std::to_string(lamina::kernels::kVerifyMaxT) + " tokens";
         return false;
     }
+    layers_.assign((size_t) g.n_layers, {});
+    for (int64_t l = 0; l < g.n_layers; ++l)
+        if (!bind_flash_layer(wt, g, l, layers_[(size_t) l], err)) return false;
     if (hits.res == nullptr || hits.cache_base == nullptr || hits.blob <= 0 || hits.slots <= 0) {
         err = "verify: needs the profile-filled VRAM expert tier (--expert-profile and --expert-cache)";
         return false;
@@ -589,25 +586,21 @@ private:
     bool pre(int64_t l, int grp);   // a layer of a token group up to the ring
     // pre's: the HC read of a half (the weights of the mixer's, or of the FFN's), the group's projections, layer 1's
     // PLE block, the mixer, the router (its doorbell and the VRAM tier's hits), the branches beside the experts
-    struct HcHalf {
-        const WeightRef *norm = nullptr, *down = nullptr, *up = nullptr, *inject = nullptr;
-    };
-    void hc_read(int grp, const HcHalf& w, bool apply, float* inj_prev, float* inj_out, float* gate_ema,
+    void hc_read(int grp, const HcWeights& w, bool apply, float* inj_prev, float* inj_out, float* gate_ema,
                  const float* est_norm, const float* est_gates);
     void quant(const float* x, int64_t n_in, int n);
     void mm(int type, const void* w, float* y, int64_t n_in, int64_t n_out, int n, cudaStream_t ps);
     void proj(const WeightRef* w, const float* x, float* y, int64_t n_in, int64_t n_out, int n, cudaStream_t ps);
     bool ple_block(int grp, bool pending);
-    bool gdn(int64_t l, int grp, const LayerView& v, float* xm);
-    bool qsa(int64_t l, int grp, const LayerView& v, float* xm);
-    bool router(int64_t l, int grp, const LayerView& v, float* xm);
+    bool gdn(const FlashLayer& L, int grp, float* xm);
+    bool qsa(const FlashLayer& L, int grp, float* xm);
+    bool router(const FlashLayer& L, int grp, float* xm);
     bool ring_branches(int64_t l, int grp);
     bool post(int64_t l, int grp);   // its experts and the combine
     bool head();
 
     Verifier& ver;
     const ModelGeometry& g;
-    const WeightTable& wt;
     SessionState& ss;
     const int T;
     const cudaStream_t cs;
@@ -631,10 +624,10 @@ private:
 };
 
 Verifier::WindowRecorder::WindowRecorder(Verifier& owner, int window, cudaStream_t stream, std::string& error)
-    : ver(owner), g(*owner.g_), wt(*owner.wt_), ss(*owner.ss_), T(window), cs(stream), err(error), N(g.n_embd),
-      HC(g.hc), K(ss.k), C(g.ssm_conv_channels), ZV(g.ssm_value_dim), HV(g.ssm_v_heads), HK(g.ssm_k_heads),
-      NH(g.n_head), HD(g.head_dim), NKV(g.n_head_kv), IQ(g.idx_q_heads), ID(g.idx_key_dim), NE(g.n_expert),
-      MT(owner.max_t_), s(qsa_shapes(g)), SH(compiled_shape(g)), hc_shape{g.n_embd, g.hc},
+    : ver(owner), g(*owner.g_), ss(*owner.ss_), T(window), cs(stream), err(error), N(g.n_embd), HC(g.hc), K(ss.k),
+      C(g.ssm_conv_channels), ZV(g.ssm_value_dim), HV(g.ssm_v_heads), HK(g.ssm_k_heads), NH(g.n_head), HD(g.head_dim),
+      NKV(g.n_head_kv), IQ(g.idx_q_heads), ID(g.idx_key_dim), NE(g.n_expert), MT(owner.max_t_), s(qsa_shapes(g)),
+      SH(compiled_shape(g)), hc_shape{g.n_embd, g.hc},
       gdn_floats((uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                  (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1)),
       HS((int64_t) NG_HIST * g.hc_dim()), TS((s.idx_block - 1) * ID), ple_on(ss.ple.ready()),
@@ -649,7 +642,7 @@ Verifier::WindowRecorder::WindowRecorder(Verifier& owner, int window, cudaStream
 }
 
 const float* Verifier::WindowRecorder::cvec(int64_t l) const {
-    const WeightRef* w = LayerView(wt, l).get("cvec");
+    const WeightRef* w = ver.layers_[(size_t) l].cvec;
     return w != nullptr ? (const float*) w->data : nullptr;
 }
 
@@ -718,12 +711,10 @@ void Verifier::WindowRecorder::embeddings() {
 // its down projection: the combine applies its scalar gate, whose logits come from a branch of their own.
 bool Verifier::WindowRecorder::shared(int64_t l, int grp) {
     const int tb = tb_[grp], te = te_[grp], n = te - tb;
-    const LayerView v(wt, l);
-    const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
-                    *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
-    if (!wgi || !wsg || !wsu || !wsd) return false;
-    if (!native_of(wsg, v.name("ffn_gate_shexp.weight"), err) || !native_of(wsu, v.name("ffn_up_shexp.weight"), err) ||
-        !native_of(wsd, v.name("ffn_down_shexp.weight"), err))
+    const FlashLayer& L = ver.layers_[(size_t) l];
+    const WeightRef *wgi = L.sh_router, *wsg = L.sh_gate, *wsu = L.sh_up, *wsd = L.sh_down;
+    if (!native_of(wsg, L.name(L.sh_gate), err) || !native_of(wsu, L.name(L.sh_up), err) ||
+        !native_of(wsd, L.name(L.sh_down), err))
         return false;
     NativeSharedWeights nsw;
     nsw.gate_type = wsg->native_type;
@@ -761,41 +752,31 @@ bool Verifier::WindowRecorder::shared(int64_t l, int grp) {
 bool Verifier::WindowRecorder::pre(int64_t l, int grp) {
     const int tb = tb_[grp];
     stamp(l, kAtStart, cs);
-    const LayerView v(wt, l);
-    const char* pfx[2] = {"hc_attn_", "hc_ffn_"};
-    HcHalf hw[2];   // the mixer's read, the FFN's
-    for (int h = 0; h < 2; ++h) {
-        hw[h].norm = need(v, (std::string(pfx[h]) + "norm.weight").c_str(), err);
-        hw[h].down = need(v, (std::string(pfx[h]) + "down.weight").c_str(), err);
-        hw[h].up = need(v, (std::string(pfx[h]) + "up.weight").c_str(), err);
-        hw[h].inject = need(v, (std::string(pfx[h]) + "inject.weight").c_str(), err);
-        if (!hw[h].norm || !hw[h].down || !hw[h].up || !hw[h].inject) return false;
-    }
+    const FlashLayer& L = ver.layers_[(size_t) l];
     // the previous layer's FFN write, folded into this layer's first read (a control vector after it applied it)
     bool pending = l > 0 && cvec(l - 1) == nullptr;
     if (l == g.ple_layer && ple_on) {
         if (!ple_block(grp, pending)) return false;
         pending = false;
     }
-    hc_read(grp, hw[0], pending, ver.inj2_, ver.inj_, nullptr, nullptr, nullptr);
+    hc_read(grp, L.hc[0], pending, ver.inj2_, ver.inj_, nullptr, nullptr, nullptr);
     stamp(l, kAtMixerRead, cs);
     float* xm = ver.mixed_ + tb * N;
-    if (!(is_qsa_layer(g, l) ? qsa(l, grp, v, xm) : gdn(l, grp, v, xm))) return false;
+    if (!(L.qsa ? qsa(L, grp, xm) : gdn(L, grp, xm))) return false;
     stamp(l, kAtMixer, cs);
     // the FFN read, and the next layer's estimated FFN input for the prediction (set_predict)
-    const WeightRef* wn1 = predicts(l) ? need(LayerView(wt, l + 1), "hc_ffn_norm.weight", err) : nullptr;
-    if (predicts(l) && !wn1) return false;
-    hc_read(grp, hw[1], true, ver.inj_, ver.inj2_, corrects(l) ? ver.gate_ema_ + (size_t) l * HC * N : nullptr,
+    const WeightRef* wn1 = predicts(l) ? ver.layers_[(size_t) l + 1].hc[1].norm : nullptr;
+    hc_read(grp, L.hc[1], true, ver.inj_, ver.inj2_, corrects(l) ? ver.gate_ema_ + (size_t) l * HC * N : nullptr,
             wn1 != nullptr ? (const float*) wn1->data : nullptr,
             wn1 != nullptr ? ver.gate_ema_ + (size_t) (l + 1) * HC * N : nullptr);
     stamp(l, kAtFfnRead, cs);
-    if (!router(l, grp, v, xm) || !ring_branches(l, grp)) return false;
+    if (!router(L, grp, xm) || !ring_branches(l, grp)) return false;
     stamp(l, kAtExpertInputs, cs);
     return beside || shared(l, grp);
 }
 
 // a token group's HC read of one half, the previous half's write folded in when `apply`
-void Verifier::WindowRecorder::hc_read(int grp, const HcHalf& w, bool apply, float* inj_prev, float* inj_out,
+void Verifier::WindowRecorder::hc_read(int grp, const HcWeights& w, bool apply, float* inj_prev, float* inj_out,
                                        float* gate_ema, const float* est_norm, const float* est_gates) {
     const int tb = tb_[grp], te = te_[grp], n = te - tb;
     FusedGrArgs fa[kFusedGrMaxT];
@@ -876,18 +857,14 @@ bool Verifier::WindowRecorder::ple_block(int grp, bool pending) {
     return true;
 }
 
-bool Verifier::WindowRecorder::gdn(int64_t l, int grp, const LayerView& v, float* xm) {
+bool Verifier::WindowRecorder::gdn(const FlashLayer& L, int grp, float* xm) {
     const int tb = tb_[grp], te = te_[grp], n = te - tb;
-    const WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
-                    *wout = need(v, "ssm_out.weight", err), *wa = need(v, "ssm_alpha.weight", err),
-                    *wb = need(v, "ssm_beta.weight", err), *wc = need(v, "ssm_conv1d.weight", err),
-                    *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
-                    *wsa = need(v, "ssm_a", err);
-    if (!wqkv || !wg || !wout || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
-    if (!native_of(wqkv, v.name("attn_qkv.weight"), err) || !native_of(wg, v.name("attn_gate.weight"), err) ||
-        !native_of(wout, v.name("ssm_out.weight"), err))
+    const WeightRef *wqkv = L.qkv, *wg = L.gate, *wout = L.ssm_out, *wa = L.alpha, *wb = L.beta, *wc = L.conv,
+                    *wnm = L.ssm_norm, *wdt = L.dt, *wsa = L.ssm_a;
+    if (!native_of(wqkv, L.name(L.qkv), err) || !native_of(wg, L.name(L.gate), err) ||
+        !native_of(wout, L.name(L.ssm_out), err))
         return false;
-    const int64_t gi = gdn_idx[(size_t) l];
+    const int64_t gi = gdn_idx[(size_t) L.layer];
     float* state = ss.gdn_state + (size_t) gi * gdn_floats;
     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
     float* qkv = ver.qkv_L_ + (size_t) gi * MT * C;
@@ -919,18 +896,14 @@ bool Verifier::WindowRecorder::gdn(int64_t l, int grp, const LayerView& v, float
     return true;
 }
 
-bool Verifier::WindowRecorder::qsa(int64_t l, int grp, const LayerView& v, float* xm) {
+bool Verifier::WindowRecorder::qsa(const FlashLayer& L, int grp, float* xm) {
     const int tb = tb_[grp], n = te_[grp] - tb;
-    const int64_t qi = qsa_idx[(size_t) l];
+    const int64_t qi = qsa_idx[(size_t) L.layer];
     const QsaState& st = ss.qsa_states[qi];
-    const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
-                    *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
-                    *wo = need(v, "attn_output.weight", err), *wiq = need(v, "indexer.q_proj.weight", err),
-                    *wqn = need(v, "attn_q_norm.weight", err), *wkn = need(v, "attn_k_norm.weight", err),
-                    *wiqn = need(v, "indexer.q_norm.weight", err), *wikn = need(v, "indexer.k_norm.weight", err);
-    if (!wik || !wq || !wk || !wv || !wo || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
-    if (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
-        !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err))
+    const WeightRef *wik = L.idx_k, *wq = L.q, *wk = L.k, *wv = L.v, *wo = L.attn_out, *wiq = L.idx_q, *wqn = L.q_norm,
+                    *wkn = L.k_norm, *wiqn = L.idx_q_norm, *wikn = L.idx_k_norm;
+    if (!native_of(wq, L.name(L.q), err) || !native_of(wk, L.name(L.k), err) || !native_of(wv, L.name(L.v), err) ||
+        !native_of(wo, L.name(L.attn_out), err))
         return false;
     // the rms norm and rope of the group's heads in one launch: rows of `cols` read at in + r * stride,
     // token t's positions at pos_ + t * NH
@@ -991,7 +964,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, int grp, const LayerView& v, float
 
 // the branches that need only the FFN read fork here; they are recorded after the router, whose blocks are
 // then dispatched first, and run beside its routing, the ring and the hit plan
-bool Verifier::WindowRecorder::router(int64_t l, int grp, const LayerView& v, float* xm) {
+bool Verifier::WindowRecorder::router(const FlashLayer& L, int grp, float* xm) {
+    const int64_t l = L.layer;
     const int tb = tb_[grp], n = te_[grp] - tb;
     if (beside && cudaEventRecord(ver.efork_, cs) != cudaSuccess) {
         err = "verify: the FFN read's branches could not fork";
@@ -1005,8 +979,7 @@ bool Verifier::WindowRecorder::router(int64_t l, int grp, const LayerView& v, fl
     }
     int32_t* hit_plan = ver.dplan_ + (size_t) grp * (size_t) ver.plan_stride_;
     // one kernel: logits, top k, ring, hit plan
-    const WeightRef* wr = need(v, "ffn_gate_inp.weight", err);
-    if (!wr) return false;
+    const WeightRef* wr = L.router;
     VerifyRouterArgs ra;
     ra.x = xm;
     ra.w = (const uint16_t*) wr->data;
@@ -1080,8 +1053,7 @@ bool Verifier::WindowRecorder::ring_branches(int64_t l, int grp) {
         return false;
     }
     if (predicts(l)) {
-        const WeightRef* wr1 = need(LayerView(wt, l + 1), "ffn_gate_inp.weight", err);
-        if (!wr1) return false;
+        const WeightRef* wr1 = ver.layers_[(size_t) l + 1].router;
         const size_t half = (size_t) ((l + 1) & 1) * (size_t) (MT * K);
         VerifyRouterArgs pa;
         pa.x = ver.pmixed_;
@@ -1228,8 +1200,8 @@ bool Verifier::WindowRecorder::post(int64_t l, int grp) {
 
 // ---- the head, T columns, and the argmax of each
 bool Verifier::WindowRecorder::head() {
-    const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
-                    *hu = wt.find("output_hc_up.weight");
+    const WeightRef *hn = ver.wt_->find("output_hc_norm.weight"), *hd = ver.wt_->find("output_hc_down.weight"),
+                    *hu = ver.wt_->find("output_hc_up.weight");
     if (!hn || !hd || !hu) {
         err = "verify: an output_hc_* weight is missing";
         return false;
@@ -1314,14 +1286,11 @@ bool Verifier::capture(int T, std::string& err) {
             return false;
         }
     }
-    std::string rerr;   // (need() keeps the first error: a fresh one)
     cudaGraphExec_t x = nullptr;
     if (!capture_graph(
-            cs_, x, "verify: the " + std::to_string(T) + "-token window", rerr,
-            [&] { return WindowRecorder(*this, T, cs_, rerr).record(); }, "verify_" + std::to_string(T))) {
-        err = rerr;
+            cs_, x, "verify: the " + std::to_string(T) + "-token window", err,
+            [&] { return WindowRecorder(*this, T, cs_, err).record(); }, "verify_" + std::to_string(T)))
         return false;
-    }
     exec_[T].reset(x);
     std::fprintf(stderr, "lamina verify: captured the %d-token window\n", T);
     return true;
@@ -1348,7 +1317,6 @@ bool Verifier::capture_commit(std::string& err) {
         copy_i32_from_mapped(commit_, io_.commit.d, 2 + MT, cs_);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < g.n_layers; ++l) {
-            const LayerView v(*wt_, l);
             if (!is_qsa_layer(g, l)) {
                 float* state = ss.gdn_state + (size_t) gdn_index * gdn_floats;
                 float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
@@ -1360,8 +1328,7 @@ bool Verifier::capture_commit(std::string& err) {
                 ++gdn_index;
             } else {
                 const QsaState& st = ss.qsa_states[qsa_index];
-                const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
-                if (!wikn) return false;
+                const WeightRef* wikn = layers_[(size_t) l].idx_k_norm;
                 copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qsa_index * TS, TS, cs_);
                 const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
                 native_qsa_indexer_append_multi(idx_raw_L_ + (size_t) (qsa_index * MT) * ID, commit_ + 2, 1, (int) MT,

@@ -240,6 +240,7 @@ private:
     bool head_sampling_ = true;
 
     const WeightTable* wt_ = nullptr;
+    std::vector<FlashLayer> layers_;   // each layer's tensors, bound at init
     const ModelGeometry* g_ = nullptr;
     SessionState* ss_ = nullptr;
     VerifyHits hits_;
