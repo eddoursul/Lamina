@@ -443,6 +443,7 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     }
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
+    cudaMemsetAsync(st.idx_block_pos, 0, sizeof(int32_t), cs);
 }
 
 uint64_t qsa_kv_cell_bytes(const ModelGeometry& g, KvFormat kv) {
