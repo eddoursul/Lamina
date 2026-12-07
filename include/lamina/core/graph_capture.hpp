@@ -3,10 +3,13 @@
 // synchronized), a step's failure reported as that step's and cleared.
 #pragma once
 
+#include "lamina/core/cuda_owners.hpp"
+
 #include <cuda_runtime.h>
 
 #include <exception>
 #include <string>
+#include <utility>
 
 namespace lamina::core {
 
@@ -40,6 +43,16 @@ bool capture_graph(cudaStream_t s, cudaGraphExec_t& exec, const std::string& wha
         err = what + ": " + e.what();
     }
     return end_capture(s, recorded, exec, what, err, dump);
+}
+
+/// The same into an owner, which holds the graph from then on (and keeps the one it held where the capture fails).
+template <class Record>
+bool capture_graph(cudaStream_t s, GraphExec& exec, const std::string& what, std::string& err, Record&& record,
+                   const std::string& dump = {}) {
+    cudaGraphExec_t x = nullptr;
+    if (!capture_graph(s, x, what, err, std::forward<Record>(record), dump)) return false;
+    exec.reset(x);
+    return true;
 }
 
 }   // namespace lamina::core

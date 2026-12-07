@@ -38,21 +38,11 @@ int bucket(int groups) {
 
 TierGpu::~TierGpu() {
     if (dev_ < 0) return;
-    OnDevice scope(dev_);
-    if (s_) cudaStreamSynchronize(s_);
-    if (pre_s_) cudaStreamSynchronize(pre_s_);
-    for (auto& gr : graphs_) cudaGraphExecDestroy(gr.exec);
+    const OnDevice scope(dev_);
+    // its last shares and copies done before the owners give back what they hold
+    if (s_ != nullptr) cudaStreamSynchronize(s_);
+    if (pre_s_ != nullptr) cudaStreamSynchronize(pre_s_);
     cache_.close();
-    void* dev[] = {d_xq_, d_plan_, d_scratch_, d_rows_, d_count_, d_pre_, d_signs_};
-    for (void* p : dev)
-        if (p) cudaFree(p);
-    void* host[] = {h_x_, h_plan_};
-    for (void* p : host)
-        if (p) cudaFreeHost(p);
-    if (ev_) cudaEventDestroy(ev_);
-    if (pre_ev_) cudaEventDestroy(pre_ev_);
-    if (s_) cudaStreamDestroy(s_);
-    if (pre_s_) cudaStreamDestroy(pre_s_);
 }
 
 bool TierGpu::init(int device, int64_t n_embd, int64_t n_ff, int max_t, int64_t k,
@@ -82,22 +72,19 @@ bool TierGpu::init(int device, int64_t n_embd, int64_t n_ff, int max_t, int64_t 
     };
     run("context", cudaFree(nullptr));
     run("unified addressing", cudaDeviceGetAttribute(&unified, cudaDevAttrUnifiedAddressing, dev_));
-    run("stream", cudaStreamCreateWithFlags(&s_, cudaStreamNonBlocking));
-    run("event", cudaEventCreateWithFlags(&ev_, cudaEventDisableTiming));
-    run("pinned staging", cudaHostAlloc((void**) &h_x_, xb, pm));
-    run("pinned staging", cudaHostAlloc((void**) &h_plan_, pb, pm));
-    run("mapped staging", cudaHostGetDevicePointer((void**) &m_x_, h_x_, 0));
-    run("mapped staging", cudaHostGetDevicePointer((void**) &m_plan_, h_plan_, 0));
-    run("device buffers", cudaMalloc((void**) &d_xq_, xb));
-    run("device buffers", cudaMalloc((void**) &d_plan_, pb));
-    run("device buffers", cudaMalloc((void**) &d_scratch_,
-                                     lamina::kernels::native_expert_scratch_bytes(cap_, n_ff, lay_->rotation().any())));
-    run("device buffers", cudaMalloc((void**) &d_rows_, ob));
-    run("device buffers", cudaMalloc((void**) &d_count_, sizeof(unsigned)));
+    // (an owner whose step fails leaves that step's error as the thread's last)
+    auto made = [&](const char* what, bool ok) { run(what, ok ? cudaSuccess : cudaGetLastError()); };
+    made("stream", s_.create(cudaStreamNonBlocking));
+    made("event", ev_.create(cudaEventDisableTiming));
+    made("mapped staging", x_.alloc(xb, pm) && plan_.alloc(pb, pm));
+    made("device buffers",
+         d_xq_.alloc(xb) && d_plan_.alloc(pb) &&
+             d_scratch_.alloc(lamina::kernels::native_expert_scratch_bytes(cap_, n_ff, lay_->rotation().any())) &&
+             d_rows_.alloc(ob) && d_count_.alloc(sizeof(unsigned)));
     run("device buffers", cudaMemset(d_count_, 0, sizeof(unsigned)));
     // the rotated experts' down sign vector (hadamard.hpp): this GPU's copy, given back with the tier
     if (const float* signs = lay.rotation().signs_of((int) n_ff); signs != nullptr) {
-        run("the experts' sign vector", cudaMalloc((void**) &d_signs_, (size_t) n_ff * sizeof(float)));
+        made("the experts' sign vector", d_signs_.alloc((size_t) n_ff * sizeof(float)));
         run("the experts' sign vector",
             cudaMemcpy(d_signs_, signs, (size_t) n_ff * sizeof(float), cudaMemcpyHostToDevice));
     }
@@ -109,8 +96,6 @@ bool TierGpu::init(int device, int64_t n_embd, int64_t n_ff, int max_t, int64_t 
         err = "second GPU: no unified addressing";
         return false;
     }
-    std::memset(h_x_, 0, xb);
-    std::memset(h_plan_, 0, pb);
     return true;
 }
 
@@ -119,9 +104,8 @@ bool TierGpu::init_prefetch(int slots, uint64_t blob_bytes, std::string& err) {
     if (slots <= 0) return true;
     OnDevice scope(dev_);
     pre_cap_ = (blob_bytes + 255) / 256 * 256;
-    if (cudaStreamCreateWithFlags(&pre_s_, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaEventCreateWithFlags(&pre_ev_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaMalloc((void**) &d_pre_, (size_t) slots * pre_cap_) != cudaSuccess) {
+    if (!pre_s_.create(cudaStreamNonBlocking) || !pre_ev_.create(cudaEventDisableTiming) ||
+        !d_pre_.alloc((size_t) slots * pre_cap_)) {
         err = std::string("second GPU: prefetch slots: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
@@ -140,7 +124,7 @@ bool TierGpu::prefetch(int64_t layer, const int32_t* ids, const uint8_t* const* 
     void* dst[kPrefetchMax];
     size_t size[kPrefetchMax];
     for (int i = 0; i < n; ++i) {
-        dst[i] = d_pre_ + (size_t) i * pre_cap_;
+        dst[i] = d_pre_.as<uint8_t>() + (size_t) i * pre_cap_;
         size[i] = (size_t) bytes;
     }
     if (cudaStreamWaitEvent(pre_s_, ev_, 0) != cudaSuccess ||   // the last submitted layer may read the slots
@@ -172,10 +156,10 @@ bool TierGpu::graph_for(const lamina::kernels::cpu::NativeFmt& f, int groups, in
     L.shape_rows = true;   // the kernels of every compiled shape's widths (Flash-Next's are the same)
     if (lamina::kernels::cpu::tq_supported(d_type)) {   // the trellis formats are Hadamard-folded (core::PackImage)
         L.had_block = lay_->rotation().block;
-        L.d_signs = d_signs_;
+        L.d_signs = d_signs_.as<float>();
     }
     const PlanLayout P(cap_);
-    const auto* pi = (const int32_t*) d_plan_;
+    const auto* pi = d_plan_.as<const int32_t>();
     const auto* p64 = (const unsigned long long*) (pi + P.ptr);
     const auto record = [&] {
         if (prep) {
@@ -184,21 +168,24 @@ bool TierGpu::graph_for(const lamina::kernels::cpu::NativeFmt& f, int groups, in
             // groups past it
             const int64_t act_bytes =
                 L.gu_act == GgmlType::Q8_K ? (n_embd_ / 256) * kQ8KBytes : (n_embd_ / 32) * kQ8_1Bytes;
-            const lamina::kernels::MappedCopy in[2] = {{d_plan_, m_plan_, (int64_t) P.bytes / 4},
-                                                       {d_xq_, m_x_, (max_t_ * act_bytes / 4 + 3) & ~3ll}};
+            const lamina::kernels::MappedCopy in[2] = {{d_plan_, plan_.d, (int64_t) P.bytes / 4},
+                                                       {d_xq_, x_.d, (max_t_ * act_bytes / 4 + 3) & ~3ll}};
             lamina::kernels::copy_from_mapped_multi(in, 2, s_);
         }
         const int64_t xq_stride =
             L.gu_act == GgmlType::Q8_K ? (n_embd_ / 256) * kQ8KBytes : (n_embd_ / 32) * kQ8_1Bytes;
         lamina::kernels::native_expert_grouped(L, p64 + part * cap_, pi + P.starts[part], pi + part, pi + P.dst,
-                                               pi + P.tok, groups, cap_, d_xq_, xq_stride, d_scratch_, d_rows_, s_);
-        lamina::kernels::native_expert_rows_out(d_rows_, pi + part, pi + P.starts[part], pi + P.dst, n_embd_, cap_,
-                                                (float* const*) (p64 + 2 * cap_),
-                                                (uint32_t* const*) (p64 + 2 * cap_ + 1 + part), pi + 2, d_count_, s_);
+                                               pi + P.tok, groups, cap_, d_xq_.as<uint8_t>(), xq_stride,
+                                               d_scratch_.get(), d_rows_.as<float>(), s_);
+        lamina::kernels::native_expert_rows_out(d_rows_.as<float>(), pi + part, pi + P.starts[part], pi + P.dst,
+                                                n_embd_, cap_, (float* const*) (p64 + 2 * cap_),
+                                                (uint32_t* const*) (p64 + 2 * cap_ + 1 + part), pi + 2,
+                                                d_count_.as<unsigned>(), s_);
         return true;
     };
     if (!capture_graph(s_, exec, "second GPU: a share's graph", err, record)) return false;
-    graphs_.push_back({gu_type, d_type, gu_act, d_act, groups, part, prep, exec});
+    graphs_.push_back({gu_type, d_type, gu_act, d_act, groups, part, prep, {}});
+    graphs_.back().exec.reset(exec);
     return true;
 }
 
@@ -218,7 +205,7 @@ bool TierGpu::submit(int64_t layer, const uint8_t* x, int64_t x_stride, int n_to
     }
     // the plan: the experts in its cache first (part 0), then the prefetched ones (part 1), their entries in that order
     const PlanLayout P(cap_);
-    auto* pi = (int32_t*) h_plan_;
+    auto* pi = (int32_t*) plan_.h;
     auto* p64 = (unsigned long long*) (pi + P.ptr);
     int ng[2] = {0, 0}, e = 0;
     for (int part = 0; part < 2; ++part) {
@@ -227,7 +214,7 @@ bool TierGpu::submit(int64_t layer, const uint8_t* x, int64_t x_stride, int n_to
             const bool pre = slots[g] <= -2;
             if (pre != (part == 1)) continue;
             p64[(size_t) part * (size_t) cap_ + (size_t) ng[part]] =
-                pre ? (unsigned long long) (d_pre_ + (size_t) (-2 - slots[g]) * pre_cap_)
+                pre ? (unsigned long long) (d_pre_.as<uint8_t>() + (size_t) (-2 - slots[g]) * pre_cap_)
                     : (unsigned long long) cache_.device_slot(slots[g]);
             st[ng[part]++] = e;
             for (int j = starts[g]; j < starts[g + 1]; ++j, ++e) {
@@ -246,7 +233,7 @@ bool TierGpu::submit(int64_t layer, const uint8_t* x, int64_t x_stride, int n_to
     const int64_t act_bytes =
         f.gpu_gu_act() == GgmlType::Q8_K ? (n_embd_ / 256) * kQ8KBytes : (n_embd_ / 32) * kQ8_1Bytes;
     for (int t = 0; t < n_tok; ++t)
-        std::memcpy(h_x_ + (size_t) t * act_bytes, x + (size_t) t * x_stride, (size_t) act_bytes);
+        std::memcpy(x_.h + (size_t) t * act_bytes, x + (size_t) t * x_stride, (size_t) act_bytes);
     OnDevice scope(dev_);
     cudaGraphExec_t own = nullptr, pre = nullptr;
     if ((ng[0] > 0 && !graph_for(f, bucket(ng[0]), 0, true, own, err)) ||

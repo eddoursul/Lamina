@@ -17,18 +17,8 @@ namespace {}   // namespace
 
 SplitHead::~SplitHead() {
     if (dev_ < 0) return;
-    OnDevice scope(dev_);
-    if (s_) cudaStreamSynchronize(s_);
-    for (auto& e : exec_)
-        for (auto& x : e)
-            if (x) cudaGraphExecDestroy(x);
-    void* dev[] = {w_, mixed_, out_, xq_, xil_, scratch_};
-    for (void* p : dev)
-        if (p) cudaFree(p);
-    void* host[] = {h_in_, h_hand_, h_done_, h_idx_, h_val_, h_logits_, h_bad_};
-    for (void* p : host)
-        if (p) cudaFreeHost(p);
-    if (s_) cudaStreamDestroy(s_);
+    const OnDevice scope(dev_);
+    if (s_ != nullptr) cudaStreamSynchronize(s_);   // its last part done before the owners give back what they hold
 }
 
 bool SplitHead::init(int device, const std::vector<std::string>& shards, int64_t n_in, int64_t n_vocab, int64_t split,
@@ -65,29 +55,26 @@ bool SplitHead::init(int device, const std::vector<std::string>& shards, int64_t
             }
         };
         run("context", cudaFree(nullptr));
-        run("stream", cudaStreamCreateWithFlags(&s_, cudaStreamNonBlocking));
-        run("its rows", cudaMalloc(&w_, bytes_));
+        // (an owner whose step fails leaves that step's error as the thread's last)
+        auto made = [&](const char* what, bool ok) { run(what, ok ? cudaSuccess : cudaGetLastError()); };
+        made("stream", s_.create(cudaStreamNonBlocking));
+        made("its rows", w_.alloc(bytes_));
         run("its rows",
             cudaMemcpy(w_, model.shard(at).tensor_data(*t) + (uint64_t) split * row, bytes_, cudaMemcpyHostToDevice));
-        run("buffers", cudaMalloc((void**) &mixed_, T * (size_t) n_in * 4));
-        run("buffers", cudaMalloc((void**) &out_, T * (size_t) rows_ * 4));
-        run("buffers", cudaMalloc((void**) &xq_, lamina::kernels::native_q8_1_bytes((int) n_in, max_t)));
-        run("buffers", cudaMalloc((void**) &xil_, lamina::kernels::native_q8_1_il_bytes((int) n_in, max_t)));
-        run("buffers", cudaMalloc((void**) &scratch_, lamina::kernels::argmax_rows_scratch_bytes(max_t)));
+        made("buffers", mixed_.alloc(T * (size_t) n_in * 4) && out_.alloc(T * (size_t) rows_ * 4) &&
+                            xq_.alloc(lamina::kernels::native_q8_1_bytes((int) n_in, max_t)) &&
+                            xil_.alloc(lamina::kernels::native_q8_1_il_bytes((int) n_in, max_t)) &&
+                            scratch_.alloc(lamina::kernels::argmax_rows_scratch_bytes(max_t)));
         run("buffers", cudaMemset(scratch_, 0, lamina::kernels::argmax_rows_scratch_bytes(max_t)));
-        run("mapped", cudaHostAlloc((void**) &h_in_, T * (size_t) n_in * 4, pm));
-        run("mapped", cudaHostAlloc((void**) &h_hand_, 64, pm));
-        run("mapped", cudaHostAlloc((void**) &h_done_, 64, pm));
-        run("mapped", cudaHostAlloc((void**) &h_idx_, T * 4 + 64, pm));
-        run("mapped", cudaHostAlloc((void**) &h_val_, T * 4 + 64, pm));
-        run("mapped", cudaHostAlloc((void**) &h_bad_, T * 4 + 64, pm));
-        run("mapped", cudaHostAlloc((void**) &h_logits_, T * (size_t) rows_ * 4, pm));
+        made("mapped", h_in_.alloc(T * (size_t) n_in * 4, pm) && h_hand_.alloc(64, pm) && h_done_.alloc(64, pm) &&
+                           h_idx_.alloc(T * 4 + 64, pm) && h_val_.alloc(T * 4 + 64, pm) &&
+                           h_bad_.alloc(T * 4 + 64, pm) && h_logits_.alloc(T * (size_t) rows_ * 4, pm));
         if (e != cudaSuccess) {
             err = std::string("split head: ") + step + ": " + cudaGetErrorString(e);
             return false;
         }
-        *h_hand_ = 0;
-        *h_done_ = 0;
+        *h_hand_.as<uint32_t>() = 0;
+        *h_done_.as<uint32_t>() = 0;
     } catch (const std::exception& x) {
         err = std::string("split head: ") + x.what();
         return false;
@@ -99,19 +86,22 @@ bool SplitHead::init(int device, const std::vector<std::string>& shards, int64_t
 // per-token argmax (and logit) to mapped memory, the count raised.
 bool SplitHead::capture(int T, bool logits, std::string& err) {
     using namespace lamina::kernels;
-    if (exec_[T][logits]) return true;
+    if (exec_[T][logits] != nullptr) return true;
     const auto record = [&] {
-        copy_from_mapped(mixed_, src_ != nullptr ? src_ : h_in_, (int64_t) T * n_in_, s_);
+        float *mixed = mixed_.as<float>(), *out = out_.as<float>();
+        uint8_t *xq = xq_.as<uint8_t>(), *xil = xil_.as<uint8_t>();
+        copy_from_mapped(mixed, src_ != nullptr ? src_ : h_in_.as<const float>(), (int64_t) T * n_in_, s_);
         if (T >= 2) {
-            native_quantize_q8_1_il(mixed_, xq_, xil_, (int) n_in_, T, s_);
-            native_mmvq_il(type_, w_, xq_, xil_, out_, (int) n_in_, (int) rows_, T, s_);
+            native_quantize_q8_1_il(mixed, xq, xil, (int) n_in_, T, s_);
+            native_mmvq_il(type_, w_, xq, xil, out, (int) n_in_, (int) rows_, T, s_);
         } else {
-            native_quantize_q8_1(mixed_, xq_, (int) n_in_, T, s_);
-            native_mmvq(type_, w_, xq_, out_, (int) n_in_, (int) rows_, T, s_);
+            native_quantize_q8_1(mixed, xq, (int) n_in_, T, s_);
+            native_mmvq(type_, w_, xq, out, (int) n_in_, (int) rows_, T, s_);
         }
-        argmax_rows(out_, T, (int) rows_, scratch_, h_idx_, s_, h_val_, h_bad_);
-        if (logits) copy_from_mapped(h_logits_, out_, (int64_t) T * rows_, s_);
-        mapped_bump(h_done_, s_);
+        argmax_rows(out, T, (int) rows_, scratch_.as<uint8_t>(), h_idx_.as<int32_t>(), s_, h_val_.as<float>(),
+                    h_bad_.as<uint32_t>());
+        if (logits) copy_from_mapped(h_logits_.as<float>(), out, (int64_t) T * rows_, s_);
+        mapped_bump(h_done_.as<uint32_t>(), s_);
         return true;
     };
     return capture_graph(s_, exec_[T][logits], "split head: a window of " + std::to_string(T) + " rows", err, record);
@@ -137,7 +127,7 @@ enum : int { kPartTimeoutS = 5 };
 
 bool SplitHead::wait(uint32_t n, std::string& err) {
     const auto t0 = std::chrono::steady_clock::now();
-    while (*(volatile uint32_t*) h_done_ < n) {
+    while (*h_done_.as<volatile uint32_t>() < n) {
         platform::cpu_relax();
         if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(kPartTimeoutS)) {
             OnDevice scope(dev_);

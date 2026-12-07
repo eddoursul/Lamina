@@ -7,6 +7,7 @@
 // use it, for the first GPU's cache and for a second GPU's.
 #pragma once
 
+#include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/expert_source.hpp"
 
@@ -144,17 +145,17 @@ private:
     size_t landed_ = 0;
     float decay_ = 0.7f;
     uint64_t off_ = 0;
-    cudaEvent_t t0_ = nullptr, t1_ = nullptr;   // around the last timed copies, whose `timed_` bytes have not landed
+    Event t0_, t1_;   // around the last timed copies, whose `timed_` bytes have not landed
     uint64_t timed_ = 0;
     double rate_ = 0;
     std::string failed_;   // a copy apply_pending could not submit
-    cudaStream_t stream_ = nullptr;
+    Stream stream_;
     // the batches in flight, oldest first: a ring of events, each with the moves sent when it was recorded
     static constexpr int kBatches = 64;
     // bounds outstanding copy batches so the enqueue can never
     // block the host thread that launches the second GPU's graphs
     static constexpr size_t kMaxFlying = 2;
-    cudaEvent_t evs_[kBatches] = {};
+    Event evs_[kBatches];
     size_t batch_sent_[kBatches] = {};
     int first_ = 0, flying_ = 0;
     // a call's copies, sent as one batch (copy_blobs)
@@ -165,7 +166,7 @@ private:
     // sources are always pinned.  A block is held by the batch whose copy reads it and returns to the free list when
     // that batch retires.
     bool guard_ = false;
-    uint8_t* stage_arena_ = nullptr;
+    HostAlloc stage_arena_;
     static constexpr size_t kStageBlock = 8u << 20;
     static constexpr size_t kStageBlocks = 8;
     std::vector<size_t> stage_free_, stage_used_;

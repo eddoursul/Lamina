@@ -8,12 +8,9 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <utility>
 
 namespace lamina::core {
-
-NativeHead::~NativeHead() {
-    if (weights_) cudaFree(weights_);
-}
 
 bool NativeHead::keep_rows(int64_t rows, std::string& err) {
     if (!loaded() || rows <= 0 || rows >= n_out_) {
@@ -21,15 +18,12 @@ bool NativeHead::keep_rows(int64_t rows, std::string& err) {
         return false;
     }
     const uint64_t bytes = (uint64_t) rows * row_bytes();
-    void* w = nullptr;
-    if (cudaMalloc(&w, bytes) != cudaSuccess ||
-        cudaMemcpy(w, weights_, bytes, cudaMemcpyDeviceToDevice) != cudaSuccess) {
-        if (w) cudaFree(w);
+    DeviceBuffer w;
+    if (!w.alloc(bytes) || cudaMemcpy(w, weights_, bytes, cudaMemcpyDeviceToDevice) != cudaSuccess) {
         err = "native head: keep_rows: " + std::string(cudaGetErrorString(cudaGetLastError()));
         return false;
     }
-    cudaFree(weights_);
-    weights_ = w;
+    weights_ = std::move(w);
     bytes_ = bytes;
     n_out_ = (int) rows;
     return true;
@@ -62,16 +56,13 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             err = "native head: truncated output.weight payload";
             return false;
         }
-        void* weights = nullptr;
-        cudaError_t status = cudaMalloc(&weights, bytes);
-        if (status == cudaSuccess)
-            status = cudaMemcpy(weights, gguf.tensor_data(*tensor), bytes, cudaMemcpyHostToDevice);
-        if (status != cudaSuccess) {
-            if (weights) cudaFree(weights);
-            err = std::string("native head upload: ") + cudaGetErrorString(status);
+        DeviceBuffer weights;
+        if (!weights.alloc(bytes) ||
+            cudaMemcpy(weights, gguf.tensor_data(*tensor), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = std::string("native head upload: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
-        weights_ = weights;
+        weights_ = std::move(weights);
         bytes_ = bytes;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
@@ -83,11 +74,6 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
 }
 
 // ======================================= THE NATIVE EMBEDDING =======================================
-
-NativeEmbed::~NativeEmbed() {
-    if (host_) cudaFreeHost(host_);
-    else if (dev_) cudaFree(const_cast<void*>(dev_));   // the VRAM fallback below
-}
 
 bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, std::string& err) {
     try {
@@ -103,27 +89,27 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
         }
         row_ = lamina::kernels::iq_row_bytes((int) t->type, n_embd);
         bytes_ = (uint64_t) row_ * (uint64_t) n_vocab;
-        if (cudaHostAlloc(&host_, bytes_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+        void* h = nullptr;
+        if (cudaHostAlloc(&h, bytes_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
             // Under WSL2 the driver's pinned/mapped host budget (~1 GiB) can be spent by the GPU contexts
             // themselves (three cards). The table is only gathered from, so keep it in the current device's VRAM
             // instead: it costs its size there and reads faster than over PCIe.
             cudaGetLastError();
-            host_ = nullptr;
-            void* d = nullptr;
-            if (cudaMalloc(&d, bytes_) != cudaSuccess ||
-                cudaMemcpy(d, gguf.tensor_data(*t), bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
-                if (d) cudaFree(d);
+            if (!vram_.alloc(bytes_) ||
+                cudaMemcpy(vram_, gguf.tensor_data(*t), bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
+                vram_.reset();
                 cudaGetLastError();
                 err = "native embedding: cannot pin " + std::to_string(bytes_ >> 20) + " MiB, nor place it in VRAM";
                 return false;
             }
             std::fprintf(stderr, "lamina: native embedding: cannot pin %llu MiB, kept in VRAM instead\n",
                          (unsigned long long) (bytes_ >> 20));
-            dev_ = d;
+            dev_ = vram_.get();
         } else {
-            std::memcpy(host_, gguf.tensor_data(*t), bytes_);
+            host_.reset(h);
+            std::memcpy(h, gguf.tensor_data(*t), bytes_);
             void* d = nullptr;
-            if (cudaHostGetDevicePointer(&d, host_, 0) != cudaSuccess) {
+            if (cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
                 err = "native embedding: no device alias for the mapped table";
                 return false;
             }

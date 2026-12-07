@@ -19,15 +19,8 @@ bool pageable_blobs(const ExpertSource& src, int64_t n_layers, int64_t n_expert)
 }
 
 AdaptiveTier::~AdaptiveTier() {
-    OnDevice on(dev_, dev_ >= 0);
-    if (stream_) cudaStreamSynchronize(stream_);
-    for (cudaEvent_t e : evs_)
-        if (e) cudaEventDestroy(e);
-    cudaEvent_t evs[] = {t0_, t1_};
-    for (cudaEvent_t e : evs)
-        if (e) cudaEventDestroy(e);
-    if (stream_) cudaStreamDestroy(stream_);
-    if (stage_arena_ != nullptr) cudaFreeHost(stage_arena_);
+    const OnDevice on(dev_, dev_ >= 0);
+    if (stream_ != nullptr) cudaStreamSynchronize(stream_);   // the copies in flight landed before their owners free
 }
 
 bool AdaptiveTier::init(ExpertCache& cache, ExpertSource& src, std::vector<int32_t>& host_res, int64_t n_layers,
@@ -42,17 +35,17 @@ bool AdaptiveTier::init(ExpertCache& cache, ExpertSource& src, std::vector<int32
     deterministic_ = deterministic_adapt;
     free_.assign((size_t) n_layers, {});
     OnDevice on(dev_, dev_ >= 0);
-    bool ok = cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) == cudaSuccess &&
-              cudaEventCreate(&t0_) == cudaSuccess && cudaEventCreate(&t1_) == cudaSuccess;
-    for (cudaEvent_t& e : evs_) ok = ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
+    bool ok = stream_.create(cudaStreamNonBlocking) && t0_.create(cudaEventDefault) && t1_.create(cudaEventDefault);
+    for (Event& e : evs_) ok = ok && e.create(cudaEventDisableTiming);
     batch_stage_.resize(kBatches);
     guard_ = pageable_blobs(src, n_layers, n_expert);
     if (!guard_) {
-    } else if (cudaHostAlloc((void**) &stage_arena_, kStageBlocks * kStageBlock, cudaHostAllocDefault) == cudaSuccess) {
+    } else if (void* arena = nullptr;
+               cudaHostAlloc(&arena, kStageBlocks * kStageBlock, cudaHostAllocDefault) == cudaSuccess) {
+        stage_arena_.reset(arena);
         for (size_t i = 0; i < kStageBlocks; ++i) stage_free_.push_back(i);
     } else {
         cudaGetLastError();   // fall back to copying pageable sources directly, as before
-        stage_arena_ = nullptr;
         std::fprintf(stderr, "lamina: adaptive tier staging arena unavailable, copying pageable sources directly\n");
         std::fflush(stderr);
     }
@@ -89,7 +82,7 @@ bool AdaptiveTier::copy(const Move& m, uint64_t off, uint64_t n, std::string& er
         }
         const size_t blk = stage_free_.back();
         stage_free_.pop_back();
-        uint8_t* s = stage_arena_ + blk * kStageBlock;
+        uint8_t* s = (uint8_t*) stage_arena_.get() + blk * kStageBlock;
         std::memcpy(s, b + off, (size_t) n);   // the slice goes whole into the block's start
         stage_used_.push_back(blk);
         src = s;

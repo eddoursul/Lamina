@@ -27,6 +27,7 @@
 //     model's own layers there.
 #pragma once
 
+#include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/draft_pass.hpp"
 #include "lamina/core/layer.hpp"
 #include "lamina/core/session.hpp"
@@ -173,7 +174,7 @@ private:
     void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs);
     bool capture_round(int T, std::string& err);
     bool capture_step(int j, std::string& err);
-    cudaGraphExec_t step_exec_[lamina::kernels::kVerifyMaxT - 1] = {};   // chain step j, 1..max_t-2
+    GraphExec step_exec_[lamina::kernels::kVerifyMaxT - 1];   // chain step j, 1..max_t-2
     const float* f32(const char* name) const;
     const uint16_t* bf16(const char* name) const;
     const void* q8(const char* name) const;
@@ -191,35 +192,35 @@ private:
     float chances_[lamina::kernels::kVerifyMaxT - 1] = {};          // a draft's each: max_t - 1 at most
     int64_t n_vocab_ = 0;
     uint64_t vram_ = 0;
-    cudaStream_t cs_ = nullptr;
-    cudaStream_t side_ = nullptr;   // the shared expert's branch of the draft graphs
-    cudaEvent_t sh_fork_ = nullptr, sh_join_ = nullptr;
+    Stream cs_;
+    Stream side_;   // the shared expert's branch of the draft graphs
+    Event sh_fork_, sh_join_;
     uint32_t* rseq_ = nullptr;   // verify_router's sequence word and counter (device)
     unsigned* rcount_ = nullptr;
-    cudaGraphExec_t round_exec_[lamina::kernels::kVerifyMaxT + 1] = {};   // a round of T rows, 1..max_t
+    GraphExec round_exec_[lamina::kernels::kVerifyMaxT + 1];   // a round of T rows, 1..max_t
 
     std::vector<MtpTensor> tensors_;
-    uint8_t* dense_ = nullptr;
-    uint8_t* experts_ = nullptr;
+    DeviceBuffer dense_;                        // bytes
+    DeviceBuffer experts_;                      // bytes
     uint64_t blob_ = 0;                         // bytes per expert
     lamina::kernels::NativeExpertLayout nat_;   // gu_type >= 0: GGUF blocks; else the Q2_0 blobs
-    void* state_arena_ = nullptr;
+    DeviceBuffer state_arena_;
     QsaState st_;
-    void* arena_ = nullptr;
+    DeviceBuffer arena_;
 
     // mapped staging: tokens, step records (2*max_t rows), positions per head (2*max_t rows), the selected row,
-    // the drafts out
-    int32_t *h_tok_ = nullptr, *m_tok_ = nullptr, *h_step_ = nullptr, *m_step_ = nullptr;
-    int32_t *h_pos_ = nullptr, *m_pos_ = nullptr, *h_row_ = nullptr, *m_row_ = nullptr;
-    int32_t *h_out_ = nullptr, *m_out_ = nullptr;
-    float *h_prob_ = nullptr, *m_prob_ = nullptr;   // each draft's probability under the draft layer
+    // the drafts out and each one's probability under the draft layer
+    struct Io {
+        Mapped<int32_t> tok, step, pos, row, out;
+        Mapped<float> prob;
+    } io_;
     // the draft head: the main head's rows for a token subset (the file's draft_vocab), or the whole head
     std::vector<int32_t> dvocab_ids_;   ///< the subset as the file holds it, read at load
-    uint8_t* dhead_ = nullptr;
-    int32_t* dvocab_ = nullptr;
+    DeviceBuffer dhead_;                // bytes
+    DeviceBuffer dvocab_;               // int32_t
     int64_t n_dvocab_ = 0;
-    uint8_t* proxy_ = nullptr;   ///< the draft head's 2-bit copy (draft_proxy.hpp); null: the exact head over every row
-    void* proxy_scratch_ = nullptr;
+    DeviceBuffer proxy_;   ///< the draft head's 2-bit copy (draft_proxy.hpp); null: the exact head over every row
+    DeviceBuffer proxy_scratch_;
     int64_t window_ = 0;   // attention over the last window_ cells (0 = every cell)
     int64_t prompt_len_ = 0;
     float* probs_ = nullptr;
@@ -242,7 +243,7 @@ private:
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
     float* sh_scratch_ = nullptr;
-    float* head_logits_ = nullptr;
+    DeviceBuffer head_logits_;   // floats
     int64_t cap_ = 0, attn_scratch_floats_ = 0;
 };
 

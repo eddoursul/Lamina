@@ -16,6 +16,7 @@
 // there: its own experts start at once, the prefetched ones once their copies have landed.
 #pragma once
 
+#include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 
@@ -79,32 +80,31 @@ private:
     int dev_ = -1, max_t_ = 0;
     int64_t n_embd_ = 0, n_ff_ = 0, cap_ = 0;
     ExpertCache cache_;
-    cudaStream_t s_ = nullptr;
-    cudaEvent_t ev_ = nullptr;
+    Stream s_;
+    Event ev_;
     // pinned staging (portable, mapped): the activations (q8_1 rows) and the plan
-    uint8_t *h_x_ = nullptr, *m_x_ = nullptr;
-    uint8_t *h_plan_ = nullptr, *m_plan_ = nullptr;
-    uint8_t *d_xq_ = nullptr, *d_plan_ = nullptr, *d_scratch_ = nullptr;
-    float* d_rows_ = nullptr;       // the rows, then copied out in full transactions
-    unsigned* d_count_ = nullptr;   // the rows-out kernel's block counter
-    float* d_signs_ = nullptr;      // the rotated experts' down sign vector, n_ff floats (null: identity or none)
+    Mapped<uint8_t> x_, plan_;
+    DeviceBuffer d_xq_, d_plan_, d_scratch_;
+    DeviceBuffer d_rows_;    // floats: the rows, then copied out in full transactions
+    DeviceBuffer d_count_;   // the rows-out kernel's block counter
+    DeviceBuffer d_signs_;   // the rotated experts' down sign vector, n_ff floats (null: identity or none)
     // part 0: the experts in its cache, launched at once; part 1: the prefetched ones, after their copies.  `prep`: the
     // graph copies the plan and the activations in (the first launch of a layer)
     struct Graph {
         int gu, d, gu_act, d_act, groups, part;
         bool prep;
-        cudaGraphExec_t exec;
+        GraphExec exec;
     };
     std::vector<Graph> graphs_;
     // prefetch slots, their copy stream, and the event of the last copies
     static constexpr int kPrefetchMax = 16;
-    uint8_t* d_pre_ = nullptr;
+    DeviceBuffer d_pre_;
     uint64_t pre_cap_ = 0;
     int pre_max_ = 0, pre_n_ = 0;
     int64_t pre_layer_ = -1;
     int32_t pre_ids_[kPrefetchMax] = {};
-    cudaStream_t pre_s_ = nullptr;
-    cudaEvent_t pre_ev_ = nullptr;
+    Stream pre_s_;
+    Event pre_ev_;
 };
 
 }   // namespace lamina::core

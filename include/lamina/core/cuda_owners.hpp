@@ -70,6 +70,22 @@ public:
     template <class T> T* as() const { return static_cast<T*>(get()); }
 };
 
+/// Host memory from cudaHostAlloc (page-locked; mapped where its flags ask), freed at the owner's end.
+class HostAlloc : public CudaOwned<void*, cudaFreeHost> {
+public:
+    /// `bytes` with cudaHostAlloc's `flags`, the memory held before freed first; false when refused (nothing held
+    /// then).
+    bool alloc(size_t bytes, unsigned flags) {
+        reset();
+        void* p = nullptr;
+        if (cudaHostAlloc(&p, bytes, flags) != cudaSuccess) return false;
+        reset(p);
+        return true;
+    }
+    /// The memory as `T*`.
+    template <class T> T* as() const { return static_cast<T*>(get()); }
+};
+
 /// Zeroed host memory the GPU maps (cuda_host.hpp's `mapped`): `h` the host's pointer, `d` the device's; freed at the
 /// owner's end.
 template <class T> struct Mapped {
@@ -101,7 +117,7 @@ template <class T> struct Mapped {
     }
 
 private:
-    CudaOwned<void*, cudaFreeHost> host_;
+    HostAlloc host_;
 };
 
 /// A stream, destroyed at the owner's end.

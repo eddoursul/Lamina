@@ -1286,12 +1286,10 @@ bool Verifier::capture(int T, std::string& err) {
             return false;
         }
     }
-    cudaGraphExec_t x = nullptr;
     if (!capture_graph(
-            cs_, x, "verify: the " + std::to_string(T) + "-token window", err,
+            cs_, exec_[T], "verify: the " + std::to_string(T) + "-token window", err,
             [&] { return WindowRecorder(*this, T, cs_, err).record(); }, "verify_" + std::to_string(T)))
         return false;
-    exec_[T].reset(x);
     std::fprintf(stderr, "lamina verify: captured the %d-token window\n", T);
     return true;
 }
@@ -1312,7 +1310,6 @@ bool Verifier::capture_commit(std::string& err) {
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * g.hc_dim();
-    cudaGraphExec_t x = nullptr;
     const auto record = [&] {
         copy_i32_from_mapped(commit_, io_.commit.d, 2 + MT, cs_);
         int64_t qsa_index = 0, gdn_index = 0;
@@ -1340,9 +1337,7 @@ bool Verifier::capture_commit(std::string& err) {
         if (ss.ple.ready()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cs_);
         return true;
     };
-    if (!capture_graph(cs_, x, "verify: the commit", err, record, "verify_commit")) return false;
-    commit_exec_.reset(x);
-    return true;
+    return capture_graph(cs_, commit_exec_, "verify: the commit", err, record, "verify_commit");
 }
 
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,

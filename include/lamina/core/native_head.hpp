@@ -1,5 +1,7 @@
 #pragma once
 
+#include "lamina/core/cuda_owners.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -13,15 +15,14 @@ namespace lamina::core {
 class NativeHead {
 public:
     NativeHead() = default;
-    ~NativeHead();
     NativeHead(const NativeHead&) = delete;
     NativeHead& operator=(const NativeHead&) = delete;
 
     bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err);
     uint64_t weight_bytes() const { return bytes_; }
-    bool loaded() const { return weights_ != nullptr; }
+    bool loaded() const { return weights_.get() != nullptr; }
     /// The GGUF blocks, for the verify window's multi-column head.
-    const void* weights() const { return weights_; }
+    const void* weights() const { return weights_.get(); }
     int type() const { return type_; }
     /// Bytes of one vocabulary row.
     size_t row_bytes() const { return n_out_ > 0 ? (size_t) (bytes_ / (uint64_t) n_out_) : 0; }
@@ -31,7 +32,7 @@ public:
     bool keep_rows(int64_t rows, std::string& err);
 
 private:
-    void* weights_ = nullptr;
+    DeviceBuffer weights_;
     uint64_t bytes_ = 0;
     int n_out_ = 0;
     int type_ = -1;
@@ -43,7 +44,6 @@ private:
 class NativeEmbed {
 public:
     NativeEmbed() = default;
-    ~NativeEmbed();
     NativeEmbed(const NativeEmbed&) = delete;
     NativeEmbed& operator=(const NativeEmbed&) = delete;
     bool load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, std::string& err);
@@ -53,11 +53,12 @@ public:
     int type() const { return type_; }
     /// in mapped, portable host memory, which every GPU reads (false: the main GPU's VRAM, where the pinned
     /// allocation failed)
-    bool mapped() const { return host_ != nullptr; }
+    bool mapped() const { return host_.get() != nullptr; }
 
 private:
-    void* host_ = nullptr;
-    const void* dev_ = nullptr;
+    HostAlloc host_;              // the table in mapped, portable host memory
+    DeviceBuffer vram_;           // or in the VRAM, where it could not be pinned
+    const void* dev_ = nullptr;   // the table as the kernels read it: host_'s device alias or vram_
     uint64_t bytes_ = 0;
     size_t row_ = 0;
     int64_t n_embd_ = 0, n_vocab_ = 0;
