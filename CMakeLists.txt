@@ -547,6 +547,8 @@ if(LAMINA_ENABLE_CUDA)
   # a capture's end (graph_capture.hpp): a graph that runs; each failure the step's, no error left for the next launch
   lamina_kernel_test(graph_capture_test tests/core/graph_capture_test.cpp LIBS lamina_core)
   set_tests_properties(graph_capture_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  lamina_kernel_test(cuda_owners_test tests/core/cuda_owners_test.cpp LIBS lamina_core)
+  set_tests_properties(cuda_owners_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
 
   # The QSA block scores and top-k against the kernels they replaced, kept in the test: bitwise (synthetic data).
   lamina_kernel_test(qsa_select_parity tests/kernels/qsa_select_parity.cu)

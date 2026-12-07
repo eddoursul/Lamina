@@ -1,7 +1,9 @@
 // include/lamina/core/cuda_owners.hpp - CUDA's objects, each given back when its owner ends, on every return: a device
 // allocation, host memory the GPU maps, a stream, an event, an instantiated graph.  The engine may run in the server's
-// process (lamina), which starts it again after an unload: what a part takes goes with it.  The handles' owners convert
-// to their handles, so a CUDA call takes the owner as it took the handle.
+// process (lamina), which starts it again after an unload: what a part takes goes with it.  An owner gives its object
+// back with the GPU current that was when it took it (a second GPU's, freed from the main GPU's thread), and before it
+// takes another; it moves, it does not copy.  The handles' owners convert to their handles, so a CUDA call takes the
+// owner as it took the handle.
 #pragma once
 
 #include "lamina/core/cuda_host.hpp"
@@ -9,28 +11,63 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <utility>
 
 namespace lamina::core {
 
-/// A device allocation, freed at the owner's end.
-class DeviceBuffer {
+/// The current device, or -1 where it cannot be read
+inline int current_device() {
+    int dev = -1;
+    return cudaGetDevice(&dev) == cudaSuccess ? dev : -1;
+}
+
+/// A CUDA object `Release` gives back at the owner's end, on the device that was current when it was taken.
+template <class Handle, cudaError_t (*Release)(Handle)> class CudaOwned {
 public:
-    DeviceBuffer() = default;
-    DeviceBuffer(const DeviceBuffer&) = delete;
-    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-    ~DeviceBuffer() {
-        if (p_ != nullptr) cudaFree(p_);
+    CudaOwned() = default;
+    CudaOwned(const CudaOwned&) = delete;
+    CudaOwned& operator=(const CudaOwned&) = delete;
+    CudaOwned(CudaOwned&& o) noexcept : h_(std::exchange(o.h_, Handle{})), dev_(o.dev_) {}
+    CudaOwned& operator=(CudaOwned&& o) noexcept {
+        if (this != &o) {
+            reset();
+            h_ = std::exchange(o.h_, Handle{});
+            dev_ = o.dev_;
+        }
+        return *this;
     }
-    /// `bytes` on the current device; false when they cannot be had (nothing held then).
-    bool alloc(size_t bytes) {
-        if (cudaMalloc(&p_, bytes) == cudaSuccess) return true;
-        p_ = nullptr;
-        return false;
+    ~CudaOwned() { reset(); }
+    /// `h` held from now on (taken on the current device), the one held before given back.
+    void reset(Handle h = Handle{}) {
+        if (h_ != Handle{}) {
+            const OnDevice on(dev_, dev_ >= 0, -1);
+            Release(h_);
+        }
+        h_ = h;
+        dev_ = h != Handle{} ? current_device() : -1;
     }
-    void* get() const { return p_; }
+    Handle get() const { return h_; }
+    operator Handle() const { return h_; }
 
 private:
-    void* p_ = nullptr;
+    Handle h_{};
+    int dev_ = -1;
+};
+
+/// A device allocation, freed at the owner's end.
+class DeviceBuffer : public CudaOwned<void*, cudaFree> {
+public:
+    /// `bytes` on the current device, the allocation held before freed first; false when they cannot be had (nothing
+    /// held then).
+    bool alloc(size_t bytes) {
+        reset();
+        void* p = nullptr;
+        if (cudaMalloc(&p, bytes) != cudaSuccess) return false;
+        reset(p);
+        return true;
+    }
+    /// The allocation as `T*`.
+    template <class T> T* as() const { return static_cast<T*>(get()); }
 };
 
 /// Zeroed host memory the GPU maps (cuda_host.hpp's `mapped`): `h` the host's pointer, `d` the device's; freed at the
@@ -41,76 +78,59 @@ template <class T> struct Mapped {
     Mapped() = default;
     Mapped(const Mapped&) = delete;
     Mapped& operator=(const Mapped&) = delete;
-    ~Mapped() {
-        if (h != nullptr) cudaFreeHost(h);
+    Mapped(Mapped&& o) noexcept : h(o.h), d(o.d), host_(std::move(o.host_)) { o.h = o.d = nullptr; }
+    Mapped& operator=(Mapped&& o) noexcept {
+        if (this != &o) {
+            host_ = std::move(o.host_);
+            h = std::exchange(o.h, nullptr);
+            d = std::exchange(o.d, nullptr);
+        }
+        return *this;
     }
-    /// `bytes` with cudaHostAlloc's `flags`; false when refused.
+    /// `bytes` with cudaHostAlloc's `flags`, the memory held before freed first; false when refused (what was taken
+    /// is freed with the owner).
     bool alloc(size_t bytes, unsigned flags = cudaHostAllocMapped) {
-        return mapped(bytes, (void**) &h, (void**) &d, flags);
+        host_.reset();
+        h = d = nullptr;
+        void *hp = nullptr, *dp = nullptr;
+        const bool ok = mapped(bytes, &hp, &dp, flags);
+        host_.reset(hp);
+        h = (T*) hp;
+        d = ok ? (T*) dp : nullptr;
+        return ok;
     }
+
+private:
+    CudaOwned<void*, cudaFreeHost> host_;
 };
 
 /// A stream, destroyed at the owner's end.
-class Stream {
+class Stream : public CudaOwned<cudaStream_t, cudaStreamDestroy> {
 public:
-    Stream() = default;
-    Stream(const Stream&) = delete;
-    Stream& operator=(const Stream&) = delete;
-    ~Stream() {
-        if (s_ != nullptr) cudaStreamDestroy(s_);
-    }
-    /// One with `flags` on the current device; false when it cannot be made.
+    /// One with `flags` on the current device, the one held before destroyed first; false when it cannot be made.
     bool create(unsigned flags) {
-        if (cudaStreamCreateWithFlags(&s_, flags) == cudaSuccess) return true;
-        s_ = nullptr;
-        return false;
+        reset();
+        cudaStream_t s = nullptr;
+        if (cudaStreamCreateWithFlags(&s, flags) != cudaSuccess) return false;
+        reset(s);
+        return true;
     }
-    cudaStream_t get() const { return s_; }
-    operator cudaStream_t() const { return s_; }
-
-private:
-    cudaStream_t s_ = nullptr;
 };
 
 /// An event, destroyed at the owner's end.
-class Event {
+class Event : public CudaOwned<cudaEvent_t, cudaEventDestroy> {
 public:
-    Event() = default;
-    Event(const Event&) = delete;
-    Event& operator=(const Event&) = delete;
-    ~Event() {
-        if (e_ != nullptr) cudaEventDestroy(e_);
-    }
-    /// One with `flags` on the current device; false when it cannot be made.
+    /// One with `flags` on the current device, the one held before destroyed first; false when it cannot be made.
     bool create(unsigned flags) {
-        if (cudaEventCreateWithFlags(&e_, flags) == cudaSuccess) return true;
-        e_ = nullptr;
-        return false;
+        reset();
+        cudaEvent_t e = nullptr;
+        if (cudaEventCreateWithFlags(&e, flags) != cudaSuccess) return false;
+        reset(e);
+        return true;
     }
-    operator cudaEvent_t() const { return e_; }
-
-private:
-    cudaEvent_t e_ = nullptr;
 };
 
-/// An instantiated graph, destroyed at the owner's end.
-class GraphExec {
-public:
-    GraphExec() = default;
-    GraphExec(const GraphExec&) = delete;
-    GraphExec& operator=(const GraphExec&) = delete;
-    ~GraphExec() {
-        if (x_ != nullptr) cudaGraphExecDestroy(x_);
-    }
-    /// `x` held from now on (graph_capture.hpp's end_capture makes one), the one held before destroyed.
-    void reset(cudaGraphExec_t x = nullptr) {
-        if (x_ != nullptr) cudaGraphExecDestroy(x_);
-        x_ = x;
-    }
-    operator cudaGraphExec_t() const { return x_; }
-
-private:
-    cudaGraphExec_t x_ = nullptr;
-};
+/// An instantiated graph (graph_capture.hpp's capture_graph makes one), destroyed at the owner's end.
+using GraphExec = CudaOwned<cudaGraphExec_t, cudaGraphExecDestroy>;
 
 }   // namespace lamina::core
