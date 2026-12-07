@@ -215,7 +215,6 @@ private:
     std::vector<float> img_rows;
     std::vector<const float*> row_ptr;
     std::vector<lamina::core::ImgKey> req_imgs;
-    bool poisoned = false;   // the last request ended on non-finite logits: the next one reads its prompt anew
     TierCounters req_tiers{};
     /// The server's image encoder, which runs in this process, holds no VRAM of its own between pictures where the
     /// server has it borrow (its "vision" section's "lend"): for a new picture it asks for a GPU's last cache

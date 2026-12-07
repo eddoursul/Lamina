@@ -172,7 +172,6 @@ struct Serve {
     std::vector<int32_t> prev_prompt;              // the last request's prompt: where the next one leaves it
     std::vector<lamina::core::ImgKey> prev_keys;   // and its pictures (cache_keys)
     std::vector<std::vector<float>> scale_sets;    // the adapters' scales requests came with: a conversation's tag
-    bool poisoned = false;                         // non-finite logits: whatever the cache holds may be bad
     // LAMINA_Q36_CKPT_CUT=1 (A/B): every checkpoint at a chunk's end, as where the cache has no buffer to give - a
     // turn's read is then two chunks - and none of a prompt's end: the same request again reads its last tokens
     const bool ckpt_cut =
@@ -232,10 +231,9 @@ struct Serve {
         if (bad) {
             ss.live.clear();
             ss.imgs.clear();
-            poisoned = poisoned || cache != nullptr;
         }
         if (!cache) return;
-        if (bad) cache->drop(s);
+        if (bad) cache->poison(s);
         else cache->touch(s);
     }
 
@@ -250,13 +248,6 @@ struct Serve {
         E.snap_wait();   // (the last request's checkpoints are in their buffers before the cache moves or frees any)
         uint64_t busy = 0;
         for (int i = 0; i < E.n_sess; ++i) busy |= (uint64_t) (E.sess[(size_t) i].active ? 1 : 0) << i;
-        if (poisoned) {
-            cache->clear();
-            for (int i = 0; i < E.n_sess; ++i)   // (the sessions that decode go on: their tokens stay known)
-                if (E.sess[(size_t) i].active)
-                    for (const int32_t t : E.sess[(size_t) i].live) cache->append(i, t);
-            poisoned = false;
-        }
         size_t tag = 0;
         while (tag < scale_sets.size() && scale_sets[tag] != lora) ++tag;
         if (tag == scale_sets.size()) scale_sets.push_back(lora);
@@ -1119,10 +1110,7 @@ struct Serve {
         if (r.nx < 0) {   // no finite logit: the slot is not taken, and its state is not continued
             ss.live.clear();
             ss.imgs.clear();
-            if (cache) {   // (nor is anything the cache holds: forgotten at the next request)
-                cache->drop(r.s);
-                poisoned = true;
-            }
+            if (cache) cache->poison(r.s);   // (nor is anything else the cache holds: forgotten at the next request)
             std::fprintf(stderr, "lamina batch: slot %d: non-finite logits after the prompt: the request ends\n",
                          r.slot);
             lamina::program::print_done({0, ids.size(), r.prompt_ms, ms_since(r.d0), proto::kFinishNonfinite, 0, 0,
@@ -1230,8 +1218,7 @@ struct Serve {
                                                                      // continued
             ss.live.clear();
             ss.imgs.clear();
-            poisoned = true;   // (nor is anything the cache holds: forgotten at the next request)
-            if (cache) cache->set(0, static_cast<const int32_t*>(nullptr), 0);
+            if (cache) cache->poison(r.s);   // (nor is anything else the cache holds: forgotten at the next request)
             std::fprintf(stderr,
                          "lamina serve: non-finite logits: the request ends, and the next one reads its prompt from "
                          "the start\n");

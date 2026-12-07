@@ -697,6 +697,10 @@ bool SequenceCache::restore(Seq& seq, int64_t pos, bool prefix, bool parked, boo
 
 int64_t SequenceCache::begin(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag,
                              uint64_t busy, int* session) {
+    if (poisoned_) {
+        poisoned_ = false;
+        clear(busy);
+    }
     begun_ = begin_from(ids, imgs, tag, busy, session);
     return begun_;
 }
@@ -874,10 +878,20 @@ void SequenceCache::checkpoint(int64_t pos, void* filled, bool end) {
     enforce_cap(live_);
 }
 
-void SequenceCache::clear() {
+void SequenceCache::clear(uint64_t busy) {
     drop_prepared();
-    for (size_t s = 0; s < lives_.size(); ++s) drop((int) s);
+    for (size_t s = 0; s < lives_.size(); ++s) {
+        std::vector<int64_t> held;   // (a session that decodes goes on: its tokens stay known)
+        if (((busy >> s) & 1) != 0) held.swap(lives_[s].tokens);
+        drop((int) s);
+        lives_[s].tokens.swap(held);
+    }
     for (Seq& s : parked_.drain()) release(s, -1);
+}
+
+void SequenceCache::poison(int s) {
+    drop(s);
+    poisoned_ = true;
 }
 
 size_t SequenceCache::shed() {

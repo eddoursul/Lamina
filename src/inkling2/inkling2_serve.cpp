@@ -269,7 +269,6 @@ struct Serve {
     std::unique_ptr<Cache> cache;       // null: off
     std::vector<int32_t> live;          // the tokens the state holds
     std::vector<int32_t> prev_prompt;   // the last request's prompt: where the next one leaves it
-    bool poisoned = false;              // non-finite logits: whatever the cache holds may be bad
 
     Drafts& dr;
 
@@ -429,11 +428,7 @@ struct Serve {
             const auto tb = Clock::now();
             E.snap_wait();   // (the last request's checkpoints are in their
                              // buffers before the cache moves or frees any)
-            if (poisoned) {
-                cache->clear();
-                poisoned = false;
-            }
-            ++E.req_n;   // (a parked conversation's age: what it gives way to)
+            ++E.req_n;       // (a parked conversation's age: what it gives way to)
             const int64_t held = cache->begin(std::vector<int64_t>(ids.begin(), ids.end()), {});
             r.reuse = (size_t) std::max<int64_t>(0, held);
             if (r.reuse == ids.size() && !E.logits_held) {   // (a whole prompt without its logits: read again)
@@ -616,8 +611,7 @@ struct Serve {
         if (std::strcmp(r.finish, proto::kFinishNonfinite) == 0) {   // the state holds the non-finite rows: not
                                                                      // continued
             live.clear();
-            poisoned = cache != nullptr;   // (nor is anything the cache holds: forgotten at the next request)
-            if (cache) cache->set(0, static_cast<const int32_t*>(nullptr), 0);
+            if (cache) cache->poison(0);   // (nor is anything else the cache holds: forgotten at the next request)
             std::fprintf(stderr,
                          "lamina serve: non-finite logits: the request ends, and the next one reads its prompt from "
                          "the start\n");

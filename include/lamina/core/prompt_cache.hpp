@@ -152,9 +152,12 @@ public:
     /// state the run has copied in (null: copied now).  `end`: a prompt's end, with the engine's output there
     /// (whole_prompt); a conversation keeps its last one.
     void checkpoint(int64_t pos, void* filled = nullptr, bool end = false);
-    /// Forgets the live sequence, every checkpoint and every parked conversation (after non-finite logits: whatever
-    /// the state holds may be poisoned).
-    void clear();
+    /// Forgets every checkpoint, every parked conversation and the sessions' conversations, but for the tokens of
+    /// those in `busy` (bit s: session s decodes, its state still holding them).
+    void clear(uint64_t busy = 0);
+    /// Session `s`'s state took non-finite logits: its conversation is not continued, nor is anything else the cache
+    /// holds (it may be bad too), which the next begin() forgets (clear() with that begin()'s busy sessions).
+    void poison(int s);
     /// Between requests: below the RAM reserve (ram_spare), the least recently used parked conversations leave until
     /// the deficit is covered, and the idle checkpoint buffers (pinned ones too) go back to the system.  Returns how
     /// many conversations left.
@@ -290,7 +293,8 @@ private:
     /// begin()'s choice of the start; begin() keeps it in `begun_`.
     int64_t begin_from(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag, uint64_t busy,
                        int* session);
-    int64_t begun_ = -1;   // where the request continues the live conversation (-1: before any begin())
+    int64_t begun_ = -1;      // where the request continues the live conversation (-1: before any begin())
+    bool poisoned_ = false;   // poison(): the next begin() forgets what the cache holds
     /// Session `s` is the one the request runs in: selected in the engine, and used now.
     void use(int s);
     Seq& live() { return lives_[(size_t) cur_]; }

@@ -545,10 +545,6 @@ int ServeLoop::request(const std::string& line) {
     // ---- the prompt cache: continue from the longest prefix it holds (or start from an empty sequence).
     // GENI requests are cacheable too, but only after the parser has supplied embedding/grid identities.
     rq.track = pcache->enabled();
-    if (poisoned) {
-        pcache->clear();
-        poisoned = false;
-    }
     rq.reuse = pcache->begin(rq.ids, req_imgs);
     tr("request", rq.n, rq.reuse);
     if (!ddump.dir.empty()) {
@@ -990,8 +986,7 @@ int ServeLoop::decode(Request& rq) {
                      "lamina serve: non-finite logits at position %lld: the request ends, and the next "
                      "one reads its prompt from the start\n",
                      (long long) rq.poison_at);
-        poisoned = true;
-        pcache->set(0, static_cast<const int32_t*>(nullptr), 0);   // (its cells are not continued)
+        pcache->poison(0);
     }
     return 0;
 }

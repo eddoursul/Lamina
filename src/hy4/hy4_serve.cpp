@@ -81,7 +81,6 @@ struct Serve {
     std::vector<int32_t> prev_prompt;   // the request before's prompt: where the next one leaves it
     lamina::core::CacheOptions copt;
     std::unique_ptr<Cache> cache;   // null: off
-    bool poisoned = false;          // non-finite logits: whatever the cache holds may be bad
     /// The CACHE line (the server's conversation cache card): at READY, then after each request before its DONE.
     void print_cache() {
         if (cache) serve_print("%s\n", cache->cache_line(1).c_str());
@@ -225,10 +224,6 @@ struct Serve {
         // tier), the engine's state set there; without it the held sequence where the prompt extends it
         const std::vector<int32_t> was = E.seq;   // (the suffix drafter's history follows the tokens kept)
         if (cache) {
-            if (poisoned) {
-                cache->clear();
-                poisoned = false;
-            }
             std::vector<lamina::core::ImgKey> keys;   // each picture's first cell, its key and its cells
             for (const auto& pc : r.ir.pictures) keys.push_back({pc.cell, lamina::core::picture_key(pc.key, pc.n)});
             const int64_t held = cache->begin(std::vector<int64_t>(ids.begin(), ids.end()), keys);
@@ -439,8 +434,7 @@ struct Serve {
         if (std::strcmp(r.finish, proto::kFinishNonfinite) == 0) {   // the state holds the non-finite rows: not
                                                                      // continued
             E.state_reset();
-            poisoned = cache != nullptr;   // (nor is anything the cache holds: forgotten at the next request)
-            if (cache) cache->set(0, static_cast<const int32_t*>(nullptr), 0);
+            if (cache) cache->poison(0);   // (nor is anything else the cache holds: forgotten at the next request)
             std::fprintf(stderr,
                          "lamina serve: non-finite logits: the request ends, and the next one reads its prompt from "
                          "the start\n");
