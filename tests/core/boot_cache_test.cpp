@@ -1,6 +1,7 @@
 // tests/core/boot_cache_test.cpp - boot_cache.hpp: a boot's lines read back without their key, this boot's lines kept
-// or replaced as the caller says, other boots' dropped at a write, the file an environment variable names (or none: 0).
-// CPU only: a file in the temporary folder.
+// or replaced as the caller says, other boots' dropped at a write, a write that fails leaving the file as it was
+// (POSIX: a file size limit), the file an environment variable names (or none: 0). CPU only: a file in the temporary
+// folder.
 #include "lamina/core/boot_cache.hpp"
 
 #include <cstdio>
@@ -11,6 +12,12 @@
 #include <vector>
 
 #include "lamina/platform/env.hpp"
+
+#if !defined(_WIN32)
+#include <sys/resource.h>
+
+#include <csignal>
+#endif
 
 namespace {
 
@@ -66,6 +73,19 @@ int main() {
         f << "  " << key << "   c 6  \n" << key << "\n";
     }
     check(joined(boot_cache_read(file, key)) == "b 4|a 5|c 6|", "a key's line read as its words after it");
+#if !defined(_WIN32)
+    {   // a write the disk does not take (a file size limit fails it as a full disk does): the file as it was
+        rlimit was{};
+        getrlimit(RLIMIT_FSIZE, &was);
+        std::signal(SIGXFSZ, SIG_IGN);   // (a write past the limit fails instead)
+        rlimit lim = was;
+        lim.rlim_cur = (rlim_t) fs::file_size(file) + 64;
+        setrlimit(RLIMIT_FSIZE, &lim);
+        boot_cache_write(file, key, all, std::vector<std::string>(64, "d 7"));
+        setrlimit(RLIMIT_FSIZE, &was);
+        check(joined(boot_cache_read(file, key)) == "b 4|a 5|c 6|", "a write the disk does not take: the file kept");
+    }
+#endif
     check(fs::directory_iterator(file.parent_path()) != fs::directory_iterator() &&
               std::distance(fs::directory_iterator(file.parent_path()), fs::directory_iterator()) == 1,
           "no file of a process's own left behind");

@@ -94,6 +94,11 @@ void boot_cache_write(const std::filesystem::path& file, const std::string& key,
         if (!f) return;
         for (const std::string& l : kept) f << key << " " << l << "\n";
         for (const std::string& l : lines) f << key << " " << l << "\n";
+        f.close();
+        if (!f) {   // (a full disk: the file stays as it was, not cut, its last line read as a number)
+            std::filesystem::remove(tmp, ec);
+            return;
+        }
     }
     std::filesystem::rename(tmp, file, ec);
     if (ec) std::filesystem::remove(tmp, ec);
