@@ -11,6 +11,7 @@
 #include "lamina/core/ggml_floats.hpp"
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/graph_capture.hpp"
+#include "lamina/core/native_dense.hpp"
 #include "lamina/core/native_head.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
@@ -207,6 +208,16 @@ std::string mtp_experts_problem(uint32_t gu, uint32_t d, int64_t n_embd, int64_t
         return {};
     return std::string("the MTP block's experts' formats, ") + lamina::ggml_type_name(gu) + " / " +
            lamina::ggml_type_name(d) + ", have no GPU expert kernels and are not read here";
+}
+
+std::string mtp_fold_problem(const lamina::GgufFile& meta, int64_t n_layers) {
+    const MetaValue* names = meta.get("prism.hadamard.weight_names");
+    if (meta.get("prism.hadamard.version") == nullptr || names == nullptr || names->type != MetaType::ARRAY) return {};
+    for (const MetaValue& n : names->items)
+        if (past_trunk(n.s, n_layers))
+            return "the MTP block's " + n.s +
+                   " is Hadamard-folded (prism.hadamard), which the draft layer does not rotate";
+    return {};
 }
 
 std::string mtp_tensors_problem(const std::vector<MtpTensor>& t, const ModelGeometry& g) {
@@ -584,6 +595,10 @@ std::unique_ptr<GgufModel> open_nextn(const std::string& path, const ModelGeomet
     }
     if (compiled_shape(mg) != compiled_shape(g) || mg.n_layers != g.n_layers || mg.n_expert != g.n_expert) {
         err = "mtp: " + path + "'s MTP block is another model's: its geometry is not the model's";
+        return nullptr;
+    }
+    if (const std::string e = mtp_fold_problem(m->meta(), g.n_layers); !e.empty()) {
+        err = "mtp: " + path + ": " + e + " (--no-mtp runs without a drafter)";
         return nullptr;
     }
     return m;

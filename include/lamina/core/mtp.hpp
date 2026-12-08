@@ -44,6 +44,7 @@
 #include <vector>
 
 namespace lamina {
+class GgufFile;
 class GgufModel;
 struct TensorInfo;
 }   // namespace lamina
@@ -93,6 +94,10 @@ inline constexpr int kMtpPromptKvWeights = [] {
 /// widths n_embd x n_ff (MtpDrafter::load_nextn), or "": a format the GPU expert kernels read, taken as stored, else
 /// one this build reads, rounded to Q8_0 as the block's projections are (a BF16 block's)
 std::string mtp_experts_problem(uint32_t gu, uint32_t d, int64_t n_embd, int64_t n_ff);
+/// Why the drafter cannot take the MTP block (the layers past the trunk's `n_layers`) of a file whose Hadamard fold
+/// (prism.hadamard.weight_names) lists a weight of it, or "": it would read that weight as a plain one, every draft
+/// wrong (the trunk's fold skips the block: PackImage)
+std::string mtp_fold_problem(const lamina::GgufFile& meta, int64_t n_layers);
 
 /// A dense tensor of the draft layer in VRAM: the name and kind ("f32", "bf16", "q8_0") the drafter reads it by, its
 /// shape (rows of `cols` values) and its bytes at `off` in the layer's dense buffer (dense.txt's columns)

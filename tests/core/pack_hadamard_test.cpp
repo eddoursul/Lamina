@@ -1,11 +1,14 @@
 // tests/core/pack_hadamard_test.cpp - the pack's reading of prism.hadamard, the trellis experts' rotation (PackImage::
 // build): identity signs (read as +1s of the experts' input widths, a vector for every user of the fold) and explicit
 // ones of those widths build, an explicit set that lacks a width or holds none is refused, and so are widths whose sum
-// wraps past 2^64 and a block size other than 128 (one past int's range too).  A one-layer model of two TQP5 experts at
+// wraps past 2^64 and a block size other than 128 (one past int's range too); a fold that lists an MTP block's weights
+// (a layer past the trunk) is the drafter's refusal (mtp_fold_problem).  A one-layer model of two TQP5 experts at
 // Flash-Next's widths, its three expert tensors folded (synthetic GGUFs, CPU only).
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/artifact/gguf_reader.hpp"
+#include "lamina/core/mtp.hpp"
 #include "lamina/core/pack_image.hpp"
 #include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/cpu/hadamard.hpp"
@@ -157,6 +160,20 @@ int main() {
     expect("a block of 2^40", pack_error(p, rotation("identity", {}, uint64_t(1) << 40), signs),
            "a block of 1.09951e+12");
     expect("a block of 64", pack_error(p, rotation("identity", {}, 64), signs), "a block of 64 values");
+    // the drafter of a one-layer trunk's MTP block (blk.1): refused where the fold lists its weights, not otherwise
+    auto fold_problem = [&](const std::vector<fixture::Kv>& kv) {
+        fixture::write(p, kv, {});
+        return lamina::core::mtp_fold_problem(lamina::GgufFile(p.string()), 1);
+    };
+    std::vector<fixture::Kv> block = rotation("identity", {});
+    for (fixture::Kv& k : block)
+        if (k.key == "prism.hadamard.weight_names")
+            k = fixture::strs(k.key, {"blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight",
+                                      "blk.1.ffn_gate_exps.weight", "blk.1.ffn_up_exps.weight"});
+    expect("a fold of the MTP block's experts", fold_problem(block), "blk.1.ffn_gate_exps.weight is Hadamard-folded");
+    expect("a fold of the trunk's alone", fold_problem(rotation("identity", {})), nullptr);
+    block.erase(block.begin());   // (prism.hadamard.version: no fold)
+    expect("names without a fold", fold_problem(block), nullptr);
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     std::printf(bad == 0 ? "pack_hadamard_test: ok\n" : "pack_hadamard_test: %d failed\n", bad);

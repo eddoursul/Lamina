@@ -220,6 +220,7 @@ std::string flash_layers_problem(const GgufModel& m, const ModelGeometry& g) {
 
 // the model's own MTP block, its drafter where no file is named (MtpDrafter::load_nextn): what it reads
 std::string flash_mtp_problem(const GgufModel& m, const ModelGeometry& g) {
+    if (std::string e = mtp_fold_problem(m.meta(), g.n_layers); !e.empty()) return e + " (--no-mtp leaves it out)";
     for (const char* n : {"nextn.eh_proj.weight",
                           "nextn.enorm.weight",
                           "nextn.hnorm.weight",
