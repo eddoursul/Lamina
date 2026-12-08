@@ -60,21 +60,7 @@ Engine::~Engine() {
     }
     (void) cudaSetDevice(main_dev);
     spare.release_all();
-    for (Card& c : cards) {   // a card's memory is freed with the card current
-        if (cudaSetDevice(c.dev) != cudaSuccess) continue;
-        (void) cudaStreamSynchronize(c.st);
-        c.k_vm.clear();
-        c.v_vm.clear();
-        for (Card::Park& q : c.park) {
-            q.k_vm.clear();
-            q.v_vm.clear();
-        }
-        for (void* d : c.dev_mem) cudaFree(d);
-        for (void* h : c.host_mem) cudaFreeHost(h);
-        cudaEventDestroy(c.ev);
-        if (c.ev2 != nullptr) cudaEventDestroy(c.ev2);
-        cudaStreamDestroy(c.st);
-    }
+    for (Card& c : cards) card_free(c);
     if (!cards.empty()) (void) cudaSetDevice(main_dev);
     (void) cudaGetLastError();
 }

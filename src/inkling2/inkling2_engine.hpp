@@ -1037,6 +1037,12 @@ struct Engine : CardState {
     /// `budget` (a split's own card, at = SIZE_MAX): the VRAM it has past its share of the cells, already above what
     /// it leaves free; no clocks of a cell card's
     void cards_add(int dev, size_t at, uint64_t per_pos, int64_t& on_cards, uint64_t budget = 0);
+    /// cards_add's card `c` made, its device current: its room for cells, stream, event, clocks, address ranges and
+    /// buffers; false where it has no room for cells (left out)
+    bool card_make(Card& c, size_t at, uint64_t per_pos, uint64_t budget);
+    /// A card's memory, address ranges, stream and events freed, the card current (left so): one kept or one
+    /// card_make did not finish
+    void card_free(Card& c);
     /// A card that scores nothing: its sums say so (s = 0)
     void card_empty(Card& c);
 
