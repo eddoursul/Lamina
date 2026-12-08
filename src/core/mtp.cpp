@@ -60,6 +60,24 @@ namespace {
 constexpr float EPS = lamina::core::kRmsEps;
 /// The rows the layer's rest runs (record_rest: row 0 alone), which its buffers and the head's logits hold
 constexpr int kRestRows = 1;
+
+/// The dense tensors' forms in VRAM (DenseTensor::kind, dense.txt's words): F32, BF16 (rounded to nearest even) and
+/// Q8_0 (blocks of 32)
+constexpr const char *kF32 = "f32", *kBf16 = "bf16", *kQ8_0 = "q8_0";
+
+/// The bytes of `rows` rows of `cols` values in form `kind`: 0 for another word, or Q8_0 rows not of whole blocks
+uint64_t dense_form_bytes(const std::string& kind, int64_t rows, int64_t cols) {
+    const uint64_t n = rows > 0 && cols > 0 ? (uint64_t) rows * (uint64_t) cols : 0;
+    return kind == kF32                      ? n * sizeof(float)
+           : kind == kBf16                   ? n * sizeof(uint16_t)
+           : kind == kQ8_0 && cols % 32 == 0 ? n / 32 * kQ8_0Bytes
+                                             : 0;
+}
+
+/// The form a file's tensor of `type` is kept in as it is stored; null for another type
+const char* dense_kind_of(uint32_t type) {
+    return type == GgmlType::F32 ? kF32 : type == GgmlType::BF16 ? kBf16 : type == GgmlType::Q8_0 ? kQ8_0 : nullptr;
+}
 using Clock = std::chrono::steady_clock;
 
 /// One Q2_0 expert's GGUF blocks -> its blob (cpu/expert.hpp; tools/mtp_rt.py's blob_of).  `gu`: 2*FF rows of H/64
@@ -112,32 +130,32 @@ std::vector<DenseWant> dense_wants(const ModelGeometry& g) {
     const int64_t N = g.n_embd, HCN = g.hc_dim(), LR = g.hc_lr, HD = g.head_dim, Q = g.n_head * HD,
                   KV = g.n_head_kv * HD, FS = g.n_ff_shexp;
     return {
-        {"fc_embedding.weight", "q8_0", nullptr, N, N},
-        {"fc_hidden.weight", "q8_0", nullptr, N, N},
-        {"pre_fc_norm_embedding.weight", "f32", "nextn.enorm.weight", 1, N},
-        {"pre_fc_norm_hidden.weight", "f32", "nextn.hnorm.weight", 1, HCN},
-        {"self_attn.q_proj.weight", "q8_0", "attn_q.weight", 2 * Q, N},   // the queries and their gates
-        {"self_attn.k_proj.weight", "q8_0", "attn_k.weight", KV, N},
-        {"self_attn.v_proj.weight", "q8_0", "attn_v.weight", KV, N},
-        {"self_attn.o_proj.weight", "q8_0", "attn_output.weight", N, Q},
-        {"self_attn.q_norm.weight", "f32", "attn_q_norm.weight", 1, HD},
-        {"self_attn.k_norm.weight", "f32", "attn_k_norm.weight", 1, HD},
-        {"attn_hyper_connection.hc_norm.weight", "f32", "hc_attn_norm.weight", 1, HCN},
-        {"attn_hyper_connection.input_mix_weight_down.weight", "bf16", "hc_attn_down.weight", LR, HCN},
-        {"attn_hyper_connection.input_mix_weight_up.weight", "bf16", "hc_attn_up.weight", HCN, LR},
-        {"attn_hyper_connection.block_inject_weight.weight", "bf16", "hc_attn_inject.weight", g.hc, HCN},
-        {"mlp_hyper_connection.hc_norm.weight", "f32", "hc_ffn_norm.weight", 1, HCN},
-        {"mlp_hyper_connection.input_mix_weight_down.weight", "bf16", "hc_ffn_down.weight", LR, HCN},
-        {"mlp_hyper_connection.input_mix_weight_up.weight", "bf16", "hc_ffn_up.weight", HCN, LR},
-        {"mlp_hyper_connection.block_inject_weight.weight", "bf16", "hc_ffn_inject.weight", g.hc, HCN},
-        {"hyper_connection_mixer.hc_norm.weight", "f32", "nextn.hc_head_norm.weight", 1, HCN},
-        {"hyper_connection_mixer.input_mix_weight_down.weight", "bf16", "nextn.hc_head_down.weight", LR, HCN},
-        {"hyper_connection_mixer.input_mix_weight_up.weight", "bf16", "nextn.hc_head_up.weight", HCN, LR},
-        {"mlp.gate.weight", "bf16", "ffn_gate_inp.weight", g.n_expert, N},
-        {"mlp.shared_expert_gate.weight", "bf16", "ffn_gate_inp_shexp.weight", 1, N},
-        {"mlp.shared_expert.gate_proj.weight", "q8_0", "ffn_gate_shexp.weight", FS, N},
-        {"mlp.shared_expert.up_proj.weight", "q8_0", "ffn_up_shexp.weight", FS, N},
-        {"mlp.shared_expert.down_proj.weight", "q8_0", "ffn_down_shexp.weight", N, FS},
+        {"fc_embedding.weight", kQ8_0, nullptr, N, N},
+        {"fc_hidden.weight", kQ8_0, nullptr, N, N},
+        {"pre_fc_norm_embedding.weight", kF32, "nextn.enorm.weight", 1, N},
+        {"pre_fc_norm_hidden.weight", kF32, "nextn.hnorm.weight", 1, HCN},
+        {"self_attn.q_proj.weight", kQ8_0, "attn_q.weight", 2 * Q, N},   // the queries and their gates
+        {"self_attn.k_proj.weight", kQ8_0, "attn_k.weight", KV, N},
+        {"self_attn.v_proj.weight", kQ8_0, "attn_v.weight", KV, N},
+        {"self_attn.o_proj.weight", kQ8_0, "attn_output.weight", N, Q},
+        {"self_attn.q_norm.weight", kF32, "attn_q_norm.weight", 1, HD},
+        {"self_attn.k_norm.weight", kF32, "attn_k_norm.weight", 1, HD},
+        {"attn_hyper_connection.hc_norm.weight", kF32, "hc_attn_norm.weight", 1, HCN},
+        {"attn_hyper_connection.input_mix_weight_down.weight", kBf16, "hc_attn_down.weight", LR, HCN},
+        {"attn_hyper_connection.input_mix_weight_up.weight", kBf16, "hc_attn_up.weight", HCN, LR},
+        {"attn_hyper_connection.block_inject_weight.weight", kBf16, "hc_attn_inject.weight", g.hc, HCN},
+        {"mlp_hyper_connection.hc_norm.weight", kF32, "hc_ffn_norm.weight", 1, HCN},
+        {"mlp_hyper_connection.input_mix_weight_down.weight", kBf16, "hc_ffn_down.weight", LR, HCN},
+        {"mlp_hyper_connection.input_mix_weight_up.weight", kBf16, "hc_ffn_up.weight", HCN, LR},
+        {"mlp_hyper_connection.block_inject_weight.weight", kBf16, "hc_ffn_inject.weight", g.hc, HCN},
+        {"hyper_connection_mixer.hc_norm.weight", kF32, "nextn.hc_head_norm.weight", 1, HCN},
+        {"hyper_connection_mixer.input_mix_weight_down.weight", kBf16, "nextn.hc_head_down.weight", LR, HCN},
+        {"hyper_connection_mixer.input_mix_weight_up.weight", kBf16, "nextn.hc_head_up.weight", HCN, LR},
+        {"mlp.gate.weight", kBf16, "ffn_gate_inp.weight", g.n_expert, N},
+        {"mlp.shared_expert_gate.weight", kBf16, "ffn_gate_inp_shexp.weight", 1, N},
+        {"mlp.shared_expert.gate_proj.weight", kQ8_0, "ffn_gate_shexp.weight", FS, N},
+        {"mlp.shared_expert.up_proj.weight", kQ8_0, "ffn_up_shexp.weight", FS, N},
+        {"mlp.shared_expert.down_proj.weight", kQ8_0, "ffn_down_shexp.weight", N, FS},
     };
 }
 
@@ -149,11 +167,10 @@ bool convert_rows(const TensorInfo& t, const uint8_t* src, const std::string& ki
     if (!floats_readable(t.type)) return false;
     const int64_t width = (int64_t) t.shape[0], rows = t.shape.size() > 1 ? (int64_t) t.shape[1] : 1;
     const uint64_t in_row = tensor_payload_bytes(t) / (uint64_t) rows;
-    const uint64_t out_row = kind == "q8_0"   ? (uint64_t) (cols / 32) * kQ8_0Bytes
-                             : kind == "bf16" ? (uint64_t) cols * 2
-                                              : (uint64_t) cols * sizeof(float);
+    const uint64_t out_row = dense_form_bytes(kind, 1, cols);
+    if (out_row == 0) return false;
     out.resize((size_t) (out_row * (uint64_t) rows));
-    const bool as_stored = kind == "q8_0" && t.type == GgmlType::Q8_0;   // its blocks as they are
+    const bool as_stored = kind == kQ8_0 && t.type == GgmlType::Q8_0;   // its blocks as they are
     std::atomic<int64_t> next{0};
     lamina::platform::run_workers(std::min<size_t>(kUploadThreads, (size_t) rows), [&] {
         std::vector<float> x(as_stored ? 0 : (size_t) width);
@@ -166,9 +183,9 @@ bool convert_rows(const TensorInfo& t, const uint8_t* src, const std::string& ki
             read_floats(t.type, src + (uint64_t) r * in_row, x.size(), x.data());
             const float* v = x.data() + c0;
             uint8_t* o = out.data() + (uint64_t) r * out_row;
-            if (kind == "q8_0") {
+            if (kind == kQ8_0) {
                 lamina::kernels::cpu::quantize_q8_0_rows(v, 1, cols, o);
-            } else if (kind == "bf16") {
+            } else if (kind == kBf16) {
                 for (int64_t i = 0; i < cols; ++i) {
                     const uint16_t h = lamina::kernels::bf16_from_f32(v[i]);
                     std::memcpy(o + i * 2, &h, 2);
@@ -210,17 +227,17 @@ MtpDrafter::~MtpDrafter() {
 
 const float* MtpDrafter::f32(const char* name) const {
     for (const auto& t : tensors_)
-        if (t.name == name && t.kind == "f32") return (const float*) (dense_.as<uint8_t>() + t.off);
+        if (t.name == name && t.kind == kF32) return (const float*) (dense_.as<uint8_t>() + t.off);
     return nullptr;
 }
 const uint16_t* MtpDrafter::bf16(const char* name) const {
     for (const auto& t : tensors_)
-        if (t.name == name && t.kind == "bf16") return (const uint16_t*) (dense_.as<uint8_t>() + t.off);
+        if (t.name == name && t.kind == kBf16) return (const uint16_t*) (dense_.as<uint8_t>() + t.off);
     return nullptr;
 }
 const void* MtpDrafter::q8(const char* name) const {
     for (const auto& t : tensors_)
-        if (t.name == name && t.kind == "q8_0") return dense_.as<uint8_t>() + t.off;
+        if (t.name == name && t.kind == kQ8_0) return dense_.as<uint8_t>() + t.off;
     return nullptr;
 }
 
@@ -392,10 +409,7 @@ bool MtpDrafter::load_file(const std::string& path, const ModelGeometry& g, uint
                   [](const TensorInfo* a, const TensorInfo* b) { return a->offset < b->offset; });
         std::vector<DenseIn> in;
         for (const TensorInfo* t : dense) {
-            const char* kind = t->type == GgmlType::F32    ? "f32"
-                               : t->type == GgmlType::BF16 ? "bf16"
-                               : t->type == GgmlType::Q8_0 ? "q8_0"
-                                                           : nullptr;
+            const char* kind = dense_kind_of(t->type);
             const uint64_t b = bytes_of(*t);
             if (kind == nullptr || t->shape.size() > 2 || b == 0) {
                 err = "mtp: " + path + ": " + t->name + " (" + t->type_name() +
@@ -581,7 +595,7 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
                 "mtp: " + b + "nextn.eh_proj.weight is not [" + std::to_string(2 * N) + ", " + std::to_string(N) + "]";
             return false;
         }
-        if (!put("fc_embedding.weight", "q8_0", *t, d, 0, N) || !put("fc_hidden.weight", "q8_0", *t, d, N, N))
+        if (!put("fc_embedding.weight", kQ8_0, *t, d, 0, N) || !put("fc_hidden.weight", kQ8_0, *t, d, N, N))
             return false;
     }
     for (const DenseWant& x : dense_wants(g)) {
@@ -590,7 +604,7 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
         const TensorInfo* t = tensor(x.nextn, d);
         if (t == nullptr) return false;
         const int64_t cols = (int64_t) t->shape[0];
-        if (std::string(x.kind) == "q8_0" && cols % 32 != 0) {
+        if (x.kind == std::string(kQ8_0) && cols % 32 != 0) {
             err = "mtp: " + b + x.nextn + "'s rows are not whole Q8_0 blocks";
             return false;
         }
@@ -697,11 +711,7 @@ bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uin
         // each entry of its kind's size inside dense.bin: a broken folder is refused, not read past
         std::vector<DenseIn> in;
         for (const MtpTensor& t : listed) {
-            const uint64_t n = t.rows > 0 && t.cols > 0 ? (uint64_t) t.rows * (uint64_t) t.cols : 0;
-            const uint64_t want = t.kind == "f32"                        ? n * 4
-                                  : t.kind == "bf16"                     ? n * 2
-                                  : t.kind == "q8_0" && t.cols % 32 == 0 ? n / 32 * kQ8_0Bytes
-                                                                         : 0;
+            const uint64_t want = dense_form_bytes(t.kind, t.rows, t.cols);
             if (want == 0 || t.bytes != want || t.off > blob.size() || t.bytes > blob.size() - t.off) {
                 err = "mtp: dense.txt's " + t.name + " (" + t.kind + " " + std::to_string(t.rows) + " x " +
                       std::to_string(t.cols) + ", " + std::to_string(t.bytes) + " bytes at " + std::to_string(t.off) +
