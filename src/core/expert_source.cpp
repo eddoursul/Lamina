@@ -418,6 +418,10 @@ namespace {
 using lamina::kernels::cpu::expert_slice;
 using lamina::kernels::cpu::ExpertSlice;
 
+/// The arena's pieces past the OS file cache: its slices from files in large extents read 1-2% faster in 8 MiB pieces
+/// than in kUncachedPiece's 32 (UD-Q4_K_XL's experts at 4.4-4.5 GiB/s)
+constexpr uint64_t kArenaUncachedPiece = (uint64_t) 8 << 20;
+
 // The arena straight from the model's GGUF shards.  Each layer's gate, up and down tensors hold the
 // 512 experts one after another; they are read in chunks and each expert's slice lands at its place in the blob
 // [gate rows | up rows | down rows] (expert_layout.hpp).
@@ -520,10 +524,9 @@ LoadStats load_experts_gguf(const ExpertReads& in, const std::function<void(int6
     }
     std::string err;
     double seconds = 0.0;
-    // the reader's pieces through the OS file cache (IQ3_S's experts at 9.4-9.6 GiB/s on this PC, 9.3-9.5 at 4 MiB, 8.5
-    // at 8, 7.5 at 32; at 1 MiB 9.5-9.6, but UD-Q4_K_XL's slices of up to 1.3 MB would be read in two parts), 8 MiB
-    // past it (4.4-4.5 GiB/s from this PC's drive, 8 to 64 MiB within 2%)
-    const uint64_t piece = in.uncached ? (uint64_t) 8 << 20 : lamina::platform::kCachedPiece;
+    // the reader's pieces through the OS file cache: IQ3_S's experts at 9.4-9.6 GiB/s on this PC, 9.3-9.5 at 4 MiB, 8.5
+    // at 8, 7.5 at 32; at 1 MiB 9.5-9.6, but UD-Q4_K_XL's slices of up to 1.3 MB would be read in two parts
+    const uint64_t piece = in.uncached ? kArenaUncachedPiece : lamina::platform::kCachedPiece;
     const bool ok = lamina::platform::read_slices(
         runs, std::max(1, in.threads), in.uncached, piece,
         [&](int g) -> uint8_t* { return ready && !ready(g) ? nullptr : in.layer_base[(size_t) g]; }, err, &seconds,
