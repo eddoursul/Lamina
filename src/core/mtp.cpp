@@ -258,11 +258,12 @@ bool MtpDrafter::load(const std::string& path, const ModelGeometry& g, SessionSt
         err = "mtp: streams";
         return false;
     }
-    char fmts[48] = "Q2_0 blobs";
-    if (nat_.gu_type >= 0) std::snprintf(fmts, sizeof fmts, "ggml types %d/%d", nat_.gu_type, nat_.d_type);
+    const std::string fmts = nat_.gu_type >= 0 ? std::string(lamina::ggml_type_name((uint32_t) nat_.gu_type)) + "/" +
+                                                     lamina::ggml_type_name((uint32_t) nat_.d_type)
+                                               : "Q2_0 blobs";
     std::fprintf(stderr,
                  "lamina mtp: draft layer loaded, %.0f MiB of VRAM (experts %.0f as %s, dense %.0f), in %.2f s\n",
-                 (double) vram_ / kMiB, (double) g.n_expert * blob_ / kMiB, fmts, (double) dense_bytes / kMiB,
+                 (double) vram_ / kMiB, (double) g.n_expert * blob_ / kMiB, fmts.c_str(), (double) dense_bytes / kMiB,
                  std::chrono::duration<double>(Clock::now() - t_load).count());
     return true;
 }
