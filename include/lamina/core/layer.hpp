@@ -9,6 +9,7 @@
 
 #include "lamina/kernels/ngram.hpp"
 #include "lamina/kernels/ple.hpp"
+#include "lamina/kernels/qsa.hpp"
 #include "lamina/kernels/qsa_decode_attn.hpp"
 
 #include <cstdint>
@@ -95,6 +96,8 @@ uint64_t qsa_state_prompt_init(const ModelGeometry& g, int64_t max_cells, int64_
                                void* base, QsaState& st, void* stream);
 /// The attention kernels' view of the state's K/V pools (qsa_decode_attn.hpp).
 lamina::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
+/// The indexer kernels' view of the state's indexer buffers (qsa.hpp).
+lamina::kernels::QsaIndexerBuffers qsa_indexer_buffers(const QsaState& st);
 /// Appends n_tok cells in the state's format (graph-capturable): token t's step record at step + t * step_stride,
 /// its K and V rows at kcur/vcur + t * n_head_kv * head_dim (4-bit sides rotated and quantized here).
 void qsa_kv_append_steps(const QsaState& st, const ModelGeometry& g, const int32_t* step, int step_stride,

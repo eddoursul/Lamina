@@ -1088,7 +1088,7 @@ bool Prefill::ChunkRun::qsa_mixer(int64_t t0) {
     rope(b.q_idx, P, IQ, ID, IQ * ID, pp, lamina::kernels::rope_scaling(), m.cs);
     // the indexer appends of the sub-chunk; then scores + selection for many queries at once: a query reads completed
     // blocks (final once completed) and `dead` for its own tail block
-    const lamina::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+    const lamina::kernels::QsaIndexerBuffers ib = core::qsa_indexer_buffers(st);
     mark(kPsQsaIndexer);
     try {   // (set_marks: in pieces, the layer's state copied out at each mark)
         by_marks(pp, P, l, mark_what, [&](int64_t a, int64_t z) {

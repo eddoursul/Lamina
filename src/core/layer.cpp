@@ -30,6 +30,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <type_traits>
 #include <vector>
 namespace lamina::core {
 namespace {
@@ -42,44 +43,47 @@ KvFormat qsa_draft_kv_format() { return g_kv_format == KvFormat::F16 ? KvFormat:
 namespace {
 using lamina::kernels::qsa_shapes;
 using lamina::kernels::QsaShapes;
-// a format's K/V arrays in the arena's order, as bytes per cell and KV head
-std::vector<uint64_t> kv_row_bytes(KvFormat kv, uint64_t hd) {
+/// Visits the K/V arrays of the state's format in the arena's order: f(the state's pointer to the array, its bytes per
+/// cell and KV head).  The one list of each format's arrays (a state holds its format's alone, the others null).
+template <class State, class F> void for_kv_arrays(State& st, uint64_t hd, F&& f) {
     const uint64_t s8 = hd / lamina::kernels::KV_Q8_GROUP * 2, s4 = hd / lamina::kernels::KV_Q4_GROUP * 2;
-    switch (kv) {
-        case KvFormat::Int8: return {hd, hd, s8, s8};
-        case KvFormat::Q4: return {hd / 2, hd / 2, s4, s4};
-        case KvFormat::K8V4: return {hd, s8, hd / 2, s4};
-        default: return {hd * 2, hd * 2};
+    switch (st.kv) {
+        case KvFormat::Int8:
+            f(st.k_q, hd);
+            f(st.v_q, hd);
+            f(st.k_scale, s8);
+            f(st.v_scale, s8);
+            break;
+        case KvFormat::Q4:
+            f(st.k_q4, hd / 2);
+            f(st.v_q4, hd / 2);
+            f(st.k_q4s, s4);
+            f(st.v_q4s, s4);
+            break;
+        case KvFormat::K8V4:
+            f(st.k_q, hd);
+            f(st.k_scale, s8);
+            f(st.v_q4, hd / 2);
+            f(st.v_q4s, s4);
+            break;
+        default: f(st.k_pool, hd * 2); f(st.v_pool, hd * 2);
     }
 }
 
-/// The state's K/V arrays of format `kv` at `a`, in kv_row_bytes' order; the other formats' pointers null.
-void bind_kv_arrays(QsaState& st, KvFormat kv, const std::vector<uint8_t*>& a) {
-    st.k_pool = st.v_pool = nullptr;
-    st.k_q = st.v_q = nullptr;
-    st.k_scale = st.v_scale = st.k_q4s = st.v_q4s = nullptr;
-    st.k_q4 = st.v_q4 = nullptr;
-    switch (kv) {
-        case KvFormat::Int8:
-            st.k_q = (int8_t*) a[0];
-            st.v_q = (int8_t*) a[1];
-            st.k_scale = (uint16_t*) a[2];
-            st.v_scale = (uint16_t*) a[3];
-            break;
-        case KvFormat::Q4:
-            st.k_q4 = a[0];
-            st.v_q4 = a[1];
-            st.k_q4s = (uint16_t*) a[2];
-            st.v_q4s = (uint16_t*) a[3];
-            break;
-        case KvFormat::K8V4:
-            st.k_q = (int8_t*) a[0];
-            st.k_scale = (uint16_t*) a[1];
-            st.v_q4 = a[2];
-            st.v_q4s = (uint16_t*) a[3];
-            break;
-        default: st.k_pool = (uint16_t*) a[0]; st.v_pool = (uint16_t*) a[1];
-    }
+/// Format `kv`'s K/V arrays' bytes per cell and KV head, in the arena's order
+std::vector<uint64_t> kv_row_bytes(KvFormat kv, uint64_t hd) {
+    QsaState st;
+    st.kv = kv;
+    std::vector<uint64_t> rows;
+    for_kv_arrays(st, hd, [&](auto&, uint64_t row) { rows.push_back(row); });
+    return rows;
+}
+
+/// The state's K/V arrays at `a`, in kv_row_bytes' order
+void bind_kv_arrays(QsaState& st, const std::vector<uint8_t*>& a) {
+    size_t i = 0;
+    for_kv_arrays(st, 0,
+                  [&](auto& p, uint64_t) { p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(a[i++]); });
 }
 
 // ---- the elastic K/V (--kv-grow; after Niko1221/Strata 0.1.40): one VMM range per state, each pool array at a chunk
@@ -194,7 +198,7 @@ void carve_kv(Bump& b, const QsaShapes& s, int64_t pages, QsaState& st) {
     std::vector<uint8_t*> a;
     for (const uint64_t row : kv_row_bytes(st.kv, (uint64_t) s.head_dim))
         a.push_back(b.take<uint8_t>((uint64_t) pages * s.n_head_kv * s.page_size * row));
-    bind_kv_arrays(st, st.kv, a);
+    bind_kv_arrays(st, a);
 }
 /// The indexer's key tail, spare key and block position, and with `pooled` its pooled keys
 void carve_indexer(Bump& b, const QsaShapes& s, int64_t max_cells, bool pooled, QsaState& st) {
@@ -250,7 +254,7 @@ bool elastic_kv(const QsaShapes& s, int64_t pages, QsaState& st) {
     for (const uint64_t o : pool->off) a.push_back(pool->range.base() + o);
     st.idx_pooled = (float*) a.back();
     a.pop_back();
-    bind_kv_arrays(st, st.kv, a);
+    bind_kv_arrays(st, a);
     st.kv_elastic = (int32_t) g_pools.size();
     g_pools.push_back(std::move(pool));
     return true;
@@ -397,49 +401,19 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     return upload_page_table(st.page_table, pages, 0) ? b.used : 0;
 }
 std::vector<KvArray> qsa_kv_arrays(const QsaState& st, const ModelGeometry& g) {
-    const uint64_t hd = (uint64_t) g.head_dim;
-    const uint64_t s8 = hd / lamina::kernels::KV_Q8_GROUP * 2, s4 = hd / lamina::kernels::KV_Q4_GROUP * 2;
     std::vector<KvArray> a;
-    auto add = [&](void* p, uint64_t row) {
-        if (p != nullptr) a.push_back({p, row});
-    };
-    add(st.k_pool, hd * 2);
-    add(st.v_pool, hd * 2);
-    add(st.k_q, hd);
-    add(st.v_q, hd);
-    add(st.k_scale, s8);
-    add(st.v_scale, s8);
-    add(st.k_q4, hd / 2);
-    add(st.v_q4, hd / 2);
-    add(st.k_q4s, s4);
-    add(st.v_q4s, s4);
+    for_kv_arrays(st, (uint64_t) g.head_dim, [&](const auto& p, uint64_t row) {
+        if (p != nullptr) a.push_back({(void*) p, row});
+    });
     return a;
 }
 lamina::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
-    lamina::kernels::QsaAttnPools p;
-    p.page_table = st.page_table;
-    switch (st.kv) {
-        case KvFormat::Int8:
-            p.k_q = st.k_q;
-            p.v_q = st.v_q;
-            p.k_scale = st.k_scale;
-            p.v_scale = st.v_scale;
-            break;
-        case KvFormat::Q4:
-            p.k_q4 = st.k_q4;
-            p.v_q4 = st.v_q4;
-            p.k_q4s = st.k_q4s;
-            p.v_q4s = st.v_q4s;
-            break;
-        case KvFormat::K8V4:
-            p.k_q = st.k_q;
-            p.k_scale = st.k_scale;
-            p.v_q4 = st.v_q4;
-            p.v_q4s = st.v_q4s;
-            break;
-        default: p.k_pool = st.k_pool; p.v_pool = st.v_pool;
-    }
-    return p;
+    // (a state holds its format's arrays alone, the others null)
+    return {st.k_pool, st.v_pool, st.k_q,   st.v_q,   st.k_scale,   st.v_scale,
+            st.k_q4,   st.v_q4,   st.k_q4s, st.v_q4s, st.page_table};
+}
+lamina::kernels::QsaIndexerBuffers qsa_indexer_buffers(const QsaState& st) {
+    return {st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
 }
 void qsa_kv_append_steps(const QsaState& st, const ModelGeometry& g, const int32_t* step, int step_stride,
                          const float* kcur, const float* vcur, int n_tok, void* stream) {

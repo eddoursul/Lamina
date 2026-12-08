@@ -919,7 +919,7 @@ bool Verifier::WindowRecorder::qsa(const FlashLayer& L, int grp, float* xm) {
     bf16_gemv_fp32_mmvf_multi(xm, (const uint16_t*) wik->data, idx_raw + tb * ID, N, ID, n, ver.side_,
                               (const uint16_t*) wiq->data, ver.qidx_ + tb * IQ * ID, IQ * ID);
     if (!mark(ver.side_, ver.iproj_)) return false;
-    const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+    const QsaIndexerBuffers ib = qsa_indexer_buffers(st);
     native_qsa_indexer_append_multi(idx_raw + tb * ID, ver.step_ + tb * kStepCount + kStepPos, (int) kStepCount, n, 0,
                                     (const float*) wikn->data, EPS, ib, s, st.max_cells, rope_scaling(), ver.side_,
                                     grp == 0 ? ver.tail_snap_ + (size_t) qi * TS : nullptr);
@@ -1323,7 +1323,7 @@ bool Verifier::capture_commit(std::string& err) {
                 const QsaState& st = ss.qsa_states[qsa_index];
                 const WeightRef* wikn = layers_[(size_t) l].idx_k_norm;
                 copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qsa_index * TS, TS, cs_);
-                const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                const QsaIndexerBuffers ib = qsa_indexer_buffers(st);
                 native_qsa_indexer_append_multi(idx_raw_L_ + (size_t) (qsa_index * MT) * ID, commit_ + 2, 1, (int) MT,
                                                 0, (const float*) wikn->data, EPS, ib, s, st.max_cells, rope_scaling(),
                                                 cs_);
