@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstring>
 #include <utility>
+#include <vector>
 
 namespace lamina::core {
 
@@ -150,6 +151,13 @@ public:
         const cudaError_t e = cudaStreamCreateWithFlags(&s, flags);
         return made(e, s);
     }
+    /// The same at `priority` (cudaStreamCreateWithPriority's: lower numbers go first).
+    bool create(unsigned flags, int priority) {
+        reset();
+        cudaStream_t s = nullptr;
+        const cudaError_t e = cudaStreamCreateWithPriority(&s, flags, priority);
+        return made(e, s);
+    }
 };
 
 /// An event, destroyed at the owner's end.
@@ -163,6 +171,15 @@ public:
         return made(r, e);
     }
 };
+
+/// `n` events with `flags` on the current device in `v`, those it held destroyed first; false when one cannot be made
+/// (its refusal kept; those made before it stay held).
+inline bool create_events(std::vector<Event>& v, size_t n, unsigned flags) {
+    v = std::vector<Event>(n);
+    for (Event& e : v)
+        if (!e.create(flags)) return false;
+    return true;
+}
 
 /// An instantiated graph (graph_capture.hpp's capture_graph makes one), destroyed at the owner's end.
 using GraphExec = CudaOwned<cudaGraphExec_t, cudaGraphExecDestroy>;

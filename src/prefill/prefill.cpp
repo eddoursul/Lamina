@@ -2,7 +2,7 @@
 #include "lamina/prefill/prefill.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
-#include "lamina/core/cuda_host.hpp"
+#include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/layout.hpp"
 #include "lamina/core/peer_link.hpp"
@@ -225,22 +225,20 @@ struct Prefill::Impl {
     int64_t cap = 0, max_blocks = 0;
     cudaStream_t cs = nullptr;
     // the second GPU's share, a sub-chunk at a time: the input goes out on `xfer`, the sums come back on `xsum`
-    cudaStream_t xfer = nullptr, xsum = nullptr;
-    cudaEvent_t ev_mixed = nullptr, ev_routed = nullptr;   // ev_routed: a layer's routing is in host memory
-    std::vector<cudaEvent_t> ev_in, ev_piece;              // a sub-chunk's input is in host
-                                                           // memory, its sums on this GPU
-    std::vector<int32_t> order;                            // per layer its experts, the likeliest first (set_order)
-    std::vector<uint32_t> routed;                          // per layer and expert: the routed
-                                                           // entries since clear_routed
+    core::Stream xfer, xsum;
+    core::Event ev_mixed, ev_routed;            // ev_routed: a layer's routing is in host memory
+    std::vector<core::Event> ev_in, ev_piece;   // a sub-chunk's input is in host memory, its sums on this GPU
+    std::vector<int32_t> order;                 // per layer its experts, the likeliest first (set_order)
+    std::vector<uint32_t> routed;               // per layer and expert: the routed entries since clear_routed
     Gemm gemm;
     std::unique_ptr<mmq::Context> mmq;   // the dense projections of 2048+ rows (null: no MMQ in this build)
-    void* owned = nullptr;               // the buffers' own allocation (no region)
+    core::DeviceBuffer owned;            // the buffers' own allocation (no region)
     uint64_t owned_bytes = 0;
     Bufs b;
     std::vector<std::pair<const void*, const uint16_t*>> w16_have;   // this layer's dequantized weights
     int64_t w16_used = 0;
-    int32_t* ids_host = nullptr;   // pinned [max_chunk, K]
-    float* w_host = nullptr;
+    core::HostAlloc ids_host;   // pinned [max_chunk, K]: int32_t
+    core::HostAlloc w_host;     // floats
     std::vector<int32_t> steps_host, cnt, off, entry_of;
     std::vector<int32_t> tok_host;   // a chunk's token ids, pageable (its copy is staged at once)
     // a layer's routed rows by runner (run_layer's passes): this GPU's in one; the second GPU's and each helper's in
@@ -251,72 +249,51 @@ struct Prefill::Impl {
     std::vector<uint8_t> shifted;   // per expert of the layer: held here, computed by the second GPU (set_shift)
     std::vector<uint8_t> both;      // per expert of the layer: the second GPU's second pass reads it
     std::vector<int32_t> kept;      // the experts both of its passes read, in the first one's order
-    // a chunk's PLE rows, read on a thread while the chunk before runs: two pinned buffers, their row indices
-    float* ple_host[2] = {};
+    // a chunk's PLE rows, read on a thread while the chunk before runs: two pinned buffers (floats), their row indices
+    core::HostAlloc ple_host[2];
     std::vector<uint32_t> ple_rows[2];
     // set_layers: the layers run here; the first stage's residual out (a sub-chunk written, then landed in host
     // memory: the next chunk's embedding of that sub-chunk waits for it), the second stage's in
     int64_t first = 0, last = -1;
     SplitOut* out = nullptr;
-    std::vector<cudaEvent_t> ev_written, ev_out;
+    std::vector<core::Event> ev_written, ev_out;
     bool out_live = false;
     int run_end = -1;   // set_run_end: what out_end is told of a chunk (-1: whether it ends this run() call)
-    std::vector<cudaEvent_t> in_ev;
+    std::vector<cudaEvent_t> in_ev;   // set_in_events (the stage's)
     bool incremental_local = false;   // set_incremental
     TransferWindow transfer_window;
-    cudaEvent_t transfer_start = nullptr, transfer_end = nullptr;
+    core::Event transfer_start, transfer_end;
     // set_pacing: the sections of work queued on its GPU ahead of it (0: as fast as the host goes), an event a section
     int pacing = 0;
-    std::vector<cudaEvent_t> pace_ev;
+    std::vector<core::Event> pace_ev;
     uint64_t pace_at = 0;
     // set_checkpoint: the position and buffer the next run fills, its copies' stream, the event they wait for, and
     // whether one failed
     int64_t ck_pos = -1;
     void* ck_host = nullptr;
-    cudaStream_t ck_s = nullptr;
-    cudaEvent_t ck_ev = nullptr;
+    core::Stream ck_s;
+    core::Event ck_ev;
     bool ck_failed = false;
     // set_marks: the checkpoints inside the next run (positions ascending)
     std::vector<std::pair<int64_t, void*>> marks;
-    cudaEvent_t mk_ev = nullptr;            // a part is in its device buffer (the copy out waits for it)
-    cudaEvent_t mk_free[kMarkSlots] = {};   // each device buffer's last copy out has landed
+    core::Event mk_ev;                 // a part is in its device buffer (the copy out waits for it)
+    core::Event mk_free[kMarkSlots];   // each device buffer's last copy out has landed
     bool mk_used[kMarkSlots] = {};
     int mk_next = 0;
     // reserve_marks: the device buffers, kMarkSlots of mk_slot bytes, from the VRAM the engine leaves free (the
     // prompt's loans and the expert cache stay as they are)
-    uint8_t* mk_ring = nullptr;
+    core::DeviceBuffer mk_ring;
     uint64_t mk_slot = 0;
     bool mk_failed = false;
 };
 
 Prefill::Prefill() : impl_(new Impl) {}
+// its streams' work done (the one it was given too: its buffers' readers) before its owners give back what they read
 Prefill::~Prefill() {
     if (!impl_) return;
-    Impl& m = *impl_;
-    if (m.cs) cudaStreamSynchronize(m.cs);
-    if (m.xfer) cudaStreamSynchronize(m.xfer);
-    if (m.xsum) cudaStreamSynchronize(m.xsum);
-    if (m.ck_s) cudaStreamSynchronize(m.ck_s);
-    if (m.transfer_start) cudaEventDestroy(m.transfer_start);
-    if (m.transfer_end) cudaEventDestroy(m.transfer_end);
-    if (m.ev_mixed) cudaEventDestroy(m.ev_mixed);
-    if (m.ev_routed) cudaEventDestroy(m.ev_routed);
-    if (m.ck_ev) cudaEventDestroy(m.ck_ev);
-    if (m.mk_ev) cudaEventDestroy(m.mk_ev);
-    if (m.mk_ring) cudaFree(m.mk_ring);
-    for (cudaEvent_t e : m.mk_free)
-        if (e) cudaEventDestroy(e);
-    if (m.ck_s) cudaStreamDestroy(m.ck_s);
-    for (auto* v : {&m.ev_in, &m.ev_piece, &m.ev_written, &m.ev_out, &m.pace_ev})
-        for (cudaEvent_t e : *v)
-            if (e) cudaEventDestroy(e);
-    if (m.xfer) cudaStreamDestroy(m.xfer);
-    if (m.xsum) cudaStreamDestroy(m.xsum);
-    for (float* h : m.ple_host)
-        if (h) cudaFreeHost(h);
-    if (m.ids_host) cudaFreeHost(m.ids_host);
-    if (m.w_host) cudaFreeHost(m.w_host);
-    if (m.owned) cudaFree(m.owned);
+    const Impl& m = *impl_;
+    for (cudaStream_t s : {m.cs, m.xfer.get(), m.xsum.get(), m.ck_s.get()})
+        if (s != nullptr) cudaStreamSynchronize(s);
 }
 
 bool Prefill::init(const core::WeightTable& wt, const core::NativeEmbed& embed, const core::ModelGeometry& g,
@@ -342,28 +319,17 @@ bool Prefill::init(const core::WeightTable& wt, const core::NativeEmbed& embed, 
     m.s = lamina::kernels::qsa_shapes(g);
     m.cap = lamina::kernels::qsa_max_selection_width(m.s);
     m.max_blocks = ss.qsa_states[0].max_cells / m.s.idx_block + 2;
-    m.ev_in.assign((size_t) ((max_chunk + SUB - 1) / SUB), nullptr);
-    m.ev_piece.assign(m.ev_in.size(), nullptr);
-    m.ev_written.assign(m.ev_in.size(), nullptr);
-    m.ev_out.assign(m.ev_in.size(), nullptr);
-    m.pace_ev.assign(m.pacing > 0 ? (size_t) m.pacing + 2 : 0, nullptr);
-    bool pieces = true;
-    for (auto* v : {&m.ev_in, &m.ev_piece, &m.ev_written, &m.ev_out, &m.pace_ev})
-        for (cudaEvent_t& e : *v)
-            pieces = pieces && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
-    if (!pieces || cudaEventCreate(&m.transfer_start) != cudaSuccess ||
-        cudaEventCreate(&m.transfer_end) != cudaSuccess ||
-        cudaStreamCreateWithFlags(&m.xfer, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaStreamCreateWithFlags(&m.xsum, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaStreamCreateWithFlags(&m.ck_s, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaEventCreateWithFlags(&m.ck_ev, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&m.mk_ev, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&m.mk_free[0], cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&m.mk_free[1], cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&m.ev_mixed, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&m.ev_routed, cudaEventDisableTiming) != cudaSuccess ||
-        cudaHostAlloc((void**) &m.ids_host, (size_t) max_chunk * K * 4, cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc((void**) &m.w_host, (size_t) max_chunk * K * 4, cudaHostAllocDefault) != cudaSuccess) {
+    const size_t subs = (size_t) ((max_chunk + SUB - 1) / SUB);
+    bool ok = true;
+    for (auto* v : {&m.ev_in, &m.ev_piece, &m.ev_written, &m.ev_out})
+        ok = ok && core::create_events(*v, subs, cudaEventDisableTiming);
+    ok = ok && core::create_events(m.pace_ev, m.pacing > 0 ? (size_t) m.pacing + 2 : 0, cudaEventDisableTiming);
+    for (core::Event* e : {&m.ck_ev, &m.mk_ev, &m.ev_mixed, &m.ev_routed}) ok = ok && e->create(cudaEventDisableTiming);
+    for (core::Event& e : m.mk_free) ok = ok && e.create(cudaEventDisableTiming);
+    if (!ok || !m.transfer_start.create(cudaEventDefault) || !m.transfer_end.create(cudaEventDefault) ||
+        !m.xfer.create(cudaStreamNonBlocking) || !m.xsum.create(cudaStreamNonBlocking) ||
+        !m.ck_s.create(cudaStreamNonBlocking) || !m.ids_host.alloc((size_t) max_chunk * K * 4, cudaHostAllocDefault) ||
+        !m.w_host.alloc((size_t) max_chunk * K * 4, cudaHostAllocDefault)) {
         err = "prefill: streams, events and pinned routing buffers";
         return false;
     }
@@ -376,7 +342,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::NativeEmbed& embed, 
     for (int i = 0; i < 2 && m.first <= g.ple_layer; ++i) {   // (a later stage never runs the PLE block: set_layers
                                                               // first)
         m.ple_rows[i].resize(T * lamina::kernels::PLE_N_HEADS);
-        if (cudaHostAlloc((void**) &m.ple_host[i], T * N * 4, cudaHostAllocDefault) != cudaSuccess) {
+        if (!m.ple_host[i].alloc(T * N * 4, cudaHostAllocDefault)) {
             err = "prefill: pinned PLE row buffers";
             return false;
         }
@@ -425,9 +391,7 @@ bool Prefill::reserve_marks() {
     if (m.mk_ring != nullptr) return true;
     if (m.mk_failed) return false;
     m.mk_slot = core::session_ckpt_layer_bytes(*m.g);
-    if (cudaMalloc(&m.mk_ring, (size_t) (kMarkSlots * m.mk_slot)) != cudaSuccess) {
-        (void) cudaGetLastError();
-        m.mk_ring = nullptr;
+    if (!m.mk_ring.alloc((size_t) (kMarkSlots * m.mk_slot))) {
         m.mk_failed = true;
         std::fprintf(stderr, "lamina: no VRAM for checkpoints inside a prompt's run (%llu MiB): none are taken\n",
                      (unsigned long long) (kMarkSlots * m.mk_slot) >> 20);
@@ -463,10 +427,10 @@ void Prefill::set_incremental(bool on) {
     impl_->local.set_incremental(on);
 }
 float* Prefill::residual() const { return impl_->b.R; }
-void Prefill::set_in_events(const cudaEvent_t* ev, int64_t n) { impl_->in_ev.assign(ev, ev + n); }
+void Prefill::set_in_events(const core::Event* ev, int64_t n) { impl_->in_ev.assign(ev, ev + n); }
 void Prefill::set_run_end(bool run_end) { impl_->run_end = run_end ? 1 : 0; }
 const core::NativeEmbed& Prefill::embed() const { return *impl_->embed; }
-bool Prefill::out_gone(const cudaEvent_t*& gone, std::string& err) {
+bool Prefill::out_gone(const core::Event*& gone, std::string& err) {
     Impl& m = *impl_;
     gone = nullptr;
     if (!m.out_live || m.out == nullptr) return true;
@@ -501,8 +465,7 @@ bool Prefill::bind(void* region, uint64_t bytes, int64_t chunk, std::string& err
             // (with room for every helper: set_helpers may come after the first bind)
             const uint64_t need =
                 bytes_needed(*m.g, m.src->layout(), *m.ss, m.max_chunk, m.offload != nullptr, kMaxHelpers);
-            if (cudaMalloc(&m.owned, need) != cudaSuccess) {
-                m.owned = nullptr;
+            if (!m.owned.alloc(need)) {
                 err = "prefill: " + std::to_string(need >> 20) + " MiB of device buffers";
                 return false;
             }
@@ -630,7 +593,7 @@ private:
     std::string& err;
     const Clock::time_point t_start;
     int32_t prev[2];                               // the two tokens before the next chunk (ss.ple_prev's)
-    std::vector<std::pair<int, cudaEvent_t>> ev;   // --prefill-profile: the chunk's events (mark())
+    std::vector<std::pair<int, core::Event>> ev;   // --prefill-profile: the chunk's events (mark())
     bool paced_ok = true;                          // pace(): false once a wait failed (`err` says why)
     // set_layers: [L0, L1) here; the draft layer's K/V with the last layer
     const int64_t L0, L1;
@@ -648,7 +611,7 @@ private:
     int64_t c0 = 0, T = 0, p0 = 0;
     // a first stage that hands its residual on: the events its last chunk's rows had gone out at (out_gone), which
     // this chunk's rows wait for before they take their place (null: none)
-    const cudaEvent_t* gone = nullptr;
+    const core::Event* gone = nullptr;
     // a layer's FFN write, deferred to the sub-chunk that reads its rows next (ffn_write), with that layer's control
     // vector (core/control_vector.hpp) after the write
     bool pending = false;
@@ -693,12 +656,8 @@ Prefill::ChunkRun::ChunkRun(Prefill& owner, const int64_t* ids, int64_t count, i
     if (m.mk_ring == nullptr) marks.clear();   // (set_marks took none)
 }
 
-// The local runner's pacing hook cleared; the profile's events of a chunk the run failed in, which its end did not
-// destroy, destroyed (the engine may run in the server's process, which runs another engine after a failed request)
-Prefill::ChunkRun::~ChunkRun() {
-    m.local.set_pace(nullptr);
-    for (const auto& e : ev) cudaEventDestroy(e.second);
-}
+// The local runner's pacing hook cleared
+Prefill::ChunkRun::~ChunkRun() { m.local.set_pace(nullptr); }
 
 bool Prefill::ChunkRun::run() {
     if (drafter != nullptr && (!dk.norm_emb || !dk.norm_hidden || !dk.fc_emb || !dk.fc_hidden || !dk.hc_norm ||
@@ -1126,8 +1085,9 @@ bool Prefill::ChunkRun::router(int64_t t0) {
     if (!native_proj(L.sh_down, b.sh_h, b.bo_moe + t0 * N, P, L.name(L.sh_down))) return false;
     m.gemm.bf16(b.mixed_bf, (const uint16_t*) L.sh_router->data, b.sg, P, 1, N);
     moe_shared_gate(b.bo_moe + t0 * N, b.sg, P, m.cs, shape);
-    cudaMemcpyAsync(m.ids_host + t0 * K, b.ids + t0 * K, (size_t) P * K * 4, cudaMemcpyDeviceToHost, m.cs);
-    cudaMemcpyAsync(m.w_host + t0 * K, b.w + t0 * K, (size_t) P * K * 4, cudaMemcpyDeviceToHost, m.cs);
+    cudaMemcpyAsync(m.ids_host.as<int32_t>() + t0 * K, b.ids + t0 * K, (size_t) P * K * 4, cudaMemcpyDeviceToHost,
+                    m.cs);
+    cudaMemcpyAsync(m.w_host.as<float>() + t0 * K, b.w + t0 * K, (size_t) P * K * 4, cudaMemcpyDeviceToHost, m.cs);
     return true;
 }
 
@@ -1216,8 +1176,9 @@ bool Prefill::ChunkRun::group(int64_t l) {
     // group the (token, k) entries by expert: this GPU takes the experts its cache holds (all of them without a second
     // GPU), the second GPU the others
     std::fill(m.cnt.begin(), m.cnt.end(), 0);
+    const int32_t* const ids = m.ids_host.as<int32_t>();
     for (int64_t i = 0; i < T * K; ++i) {
-        const int32_t e = m.ids_host[i];
+        const int32_t e = ids[i];
         if (e < 0 || e >= NE) {
             err = "prefill: routed id out of range";
             return false;
@@ -1228,7 +1189,7 @@ bool Prefill::ChunkRun::group(int64_t l) {
     m.off[0] = 0;
     for (int64_t e = 0; e < NE; ++e) m.off[(size_t) e + 1] = m.off[(size_t) e] + m.cnt[(size_t) e];
     std::vector<int32_t> fill(m.off.begin(), m.off.end() - 1);
-    for (int64_t i = 0; i < T * K; ++i) m.entry_of[(size_t) fill[(size_t) m.ids_host[i]]++] = (int32_t) i;
+    for (int64_t i = 0; i < T * K; ++i) m.entry_of[(size_t) fill[(size_t) ids[i]]++] = (int32_t) i;
     return true;
 }
 
@@ -1269,7 +1230,7 @@ void Prefill::ChunkRun::split_passes(int64_t l) {
                 const int32_t i = m.entry_of[(size_t) p], t = i / (int32_t) K;
                 if (!here && (t >= th) != (h == 1)) continue;
                 to.src.push_back(t);
-                to.w.push_back(m.w_host[i]);
+                to.w.push_back(m.w_host.as<float>()[i]);
             }
             if (to.src.size() == n0) continue;
             to.experts.push_back(e);
@@ -1395,7 +1356,6 @@ bool Prefill::ChunkRun::chunk_end() {
             cudaEventElapsedTime(&ms, ev[i].second, ev[i + 1].second);
             pf.stats_.ms_section[ev[i].first] += ms;
         }
-        for (auto& e : ev) cudaEventDestroy(e.second);
         ev.clear();
     }
     pf.stats_.tokens += T;
@@ -1422,8 +1382,9 @@ bool Prefill::ChunkRun::draft_pass() {
         err = "prefill: the draft layer's projections do not fit the dequantization buffer";
         return false;
     }
-    for (int64_t t = from; t < T; ++t) m.ids_host[t - from] = (int32_t) toks[t + 1];
-    cudaMemcpyAsync(b.ids, m.ids_host, (size_t) (T - from) * 4, cudaMemcpyHostToDevice, m.cs);
+    int32_t* const ids = m.ids_host.as<int32_t>();
+    for (int64_t t = from; t < T; ++t) ids[t - from] = (int32_t) toks[t + 1];
+    cudaMemcpyAsync(b.ids, ids, (size_t) (T - from) * 4, cudaMemcpyHostToDevice, m.cs);
     const core::QsaState& st = *dk.kv;
     for (int64_t t0 = from; t0 < T; t0 += SUB) {
         const int64_t P = std::min(SUB, T - t0), pp = p0 + t0;
@@ -1525,10 +1486,8 @@ void Prefill::ChunkRun::pace() {
 void Prefill::ChunkRun::mark(int section) {
     pace();
     if (!pf.profile) return;
-    cudaEvent_t e;
-    cudaEventCreate(&e);
-    cudaEventRecord(e, m.cs);
-    ev.push_back({section, e});
+    core::Event& e = ev.emplace_back(section, core::Event{}).second;
+    if (e.create(cudaEventDefault)) cudaEventRecord(e, m.cs);
 }
 
 // set_marks: a mark's part of layer l (`what`: its state, or the PLE's history) is copied on this path's stream into
@@ -1538,7 +1497,7 @@ void Prefill::ChunkRun::mark(int section) {
 void Prefill::ChunkRun::mark_copy(int64_t pos, void* host, int64_t l, int what) {
     const int slot = m.mk_next++ % kMarkSlots;
     if (m.mk_used[slot]) cudaStreamWaitEvent(m.cs, m.mk_free[slot], 0);
-    uint8_t* const stage = m.mk_ring + (size_t) slot * m.mk_slot;
+    uint8_t* const stage = m.mk_ring.as<uint8_t>() + (size_t) slot * m.mk_slot;
     const std::vector<core::CkptPart> parts = core::session_ckpt_parts(ss, g, pos, l, l + 1, L0, what);
     uint64_t at = 0;
     for (const core::CkptPart& p : parts) {
@@ -1584,7 +1543,7 @@ void Prefill::ChunkRun::ple_start(int64_t c, int buf) {
         pa[1] = tok;
     }
     ple_read.ok = true;
-    ple_read.th = std::thread([this, rows, Tc, out = m.ple_host[buf]] {
+    ple_read.th = std::thread([this, rows, Tc, out = m.ple_host[buf].as<float>()] {
         ple_read.ok = ss.ple.table->gather_batch(rows, (size_t) Tc, out, ple_read.err);
     });
 }

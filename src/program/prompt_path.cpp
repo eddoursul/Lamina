@@ -111,8 +111,7 @@ bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, s
         } else {
             std::fprintf(stderr, "lamina: --prompt-tiers: the %s GPU's share of prompts is off: %s\n", kTierName[1],
                          he.c_str());
-            pbuf.helper.~ExpertRunner();
-            new (&pbuf.helper) lamina::prefill::ExpertRunner();
+            pbuf.helper = lamina::prefill::ExpertRunner();
             cudaSetDevice(rv.main_gpu);
         }
     }
