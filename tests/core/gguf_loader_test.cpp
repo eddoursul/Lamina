@@ -4,9 +4,9 @@
 // whole blocks of both its types; with a GPU its bytes on the device with kWeightPad zero bytes after them, and
 // upload_parallel's copies, the weights one after another in the arena's range (WeightArena, where the device has
 // virtual memory management); upload_parallel's and upload_filled's copies through pinned staging and through pageable
-// staging (LAMINA_UPLOAD_PAGEABLE: as where the driver pins no more), and a fill's refusal; the default stream's zeros
-// written first (cudaMemset, dzero) landing before an upload's bytes or a non-blocking stream's copy.  CPU only without
-// a GPU (that part skipped); under a second.
+// staging (LAMINA_UPLOAD_PAGEABLE: as where the driver pins no more), a fill's refusal and a fill that throws; the
+// default stream's zeros written first (cudaMemset, dzero) landing before an upload's bytes or a non-blocking stream's
+// copy.  CPU only without a GPU (that part skipped); under a second.
 #include "gguf_fixture.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/gguf_loader.hpp"
@@ -15,11 +15,14 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <filesystem>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -100,6 +103,26 @@ void check_uploads(const std::string& how) {
     };
     check(d != nullptr && !upload_filled(d, kPieces, kBytes, refuse, "the pieces", err) && err == "piece 5 refused",
           how + ": a fill's refusal stops upload_filled with its reason");
+    // a fill that throws (a conversion's bad_alloc) on one piece of many small ones: refused with what it threw, the
+    // other threads stopped soon after, nothing thrown out of the upload
+    constexpr size_t kMany = 4096;
+    constexpr uint64_t kSmall = 4096;
+    std::atomic<size_t> filled{0};
+    const auto throws = [&](size_t i, uint8_t*, std::string&) {
+        if (i == 5) throw std::bad_alloc();
+        ++filled;
+        return true;
+    };
+    err.clear();
+    bool threw = false, uploaded = true;
+    try {
+        uploaded = d != nullptr && upload_filled(d, kMany, kSmall, throws, "the pieces", err);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    check(!threw && !uploaded && err.find("the pieces") != std::string::npos && filled < kMany / 2,
+          how + ": a fill that throws stops upload_filled (" + std::to_string(filled) + " of " + std::to_string(kMany) +
+              " filled" + (threw ? ", thrown out" : ", " + err) + ")");
     cudaFree(d);
 }
 

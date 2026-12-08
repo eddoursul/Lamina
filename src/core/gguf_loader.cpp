@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -48,7 +49,8 @@ using StagedPiece = std::function<bool(size_t i, uint8_t* stage, void*& dev, uin
 // driver pins no more (an expert arena pinned as far as it allows: UD-Q4_K_XL's here) a thread's staging is pageable,
 // each copy then waiting for itself; LAMINA_UPLOAD_PAGEABLE=1 (tests): every thread's.  The streams wait for the
 // caller's work on the default stream (the zeros around its pieces: device_room's tails, a cleared allocation), which
-// the threads' own ends then cover.  `what` names the upload in a CUDA error; a piece's own error is its why.
+// the threads' own ends then cover.  `what` names the upload in a CUDA error; a piece's own error is its why, what it
+// throws (a conversion's bad_alloc) one too.
 bool upload_staged(size_t count, uint64_t stage_bytes, const StagedPiece& piece, const char* what, std::string& err) {
     if (count == 0) return true;
     int device = 0;
@@ -73,24 +75,40 @@ bool upload_staged(size_t count, uint64_t stage_bytes, const StagedPiece& piece,
         first_err.compare_exchange_strong(none, (int) e);
         bad = true;
     };
+    // piece i into `stage`: false with the first refusal kept (what it threw too)
+    auto fill = [&](size_t i, uint8_t* stage, void*& dev, uint64_t& n) {
+        std::string why;
+        bool filled = false;
+        try {
+            filled = piece(i, stage, dev, n, why);
+        } catch (const std::exception& x) {
+            why = std::string(what) + ": " + x.what();
+        }
+        if (filled) return true;
+        const std::lock_guard<std::mutex> lk(why_mu);
+        if (why_first.empty()) why_first = why.empty() ? std::string(what) + ": a piece failed" : why;
+        bad = true;
+        return false;
+    };
     auto worker = [&] {
-        cudaStream_t s = nullptr;
-        uint8_t* stage = nullptr;
+        Stream s;
+        HostAlloc pinned;
         std::unique_ptr<uint8_t[]> pageable;
-        cudaEvent_t done[2] = {nullptr, nullptr};
+        uint8_t* stage = nullptr;
+        Event done[2];
         bool live[2] = {false, false};
         cudaError_t e = cudaSetDevice(device);
-        if (e == cudaSuccess) e = cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
+        if (e == cudaSuccess && !s.create(cudaStreamNonBlocking)) e = s.refusal();
         if (e == cudaSuccess) e = cudaStreamWaitEvent(s, entry, 0);
-        if (e == cudaSuccess &&
-            (!pinned_ok || cudaHostAlloc((void**) &stage, 2 * stage_bytes, cudaHostAllocDefault) != cudaSuccess)) {
-            (void) cudaGetLastError();
+        if (e == cudaSuccess && pinned_ok && pinned.alloc(2 * stage_bytes, cudaHostAllocDefault)) {
+            stage = pinned.as<uint8_t>();
+        } else if (e == cudaSuccess) {
             pageable.reset(new (std::nothrow) uint8_t[(size_t) (2 * stage_bytes)]);
             stage = pageable.get();
             if (stage == nullptr) e = cudaErrorMemoryAllocation;
         }
-        if (e == cudaSuccess) e = cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming);
-        if (e == cudaSuccess) e = cudaEventCreateWithFlags(&done[1], cudaEventDisableTiming);
+        for (Event& ev : done)
+            if (e == cudaSuccess && !ev.create(cudaEventDisableTiming)) e = ev.refusal();
         if (e != cudaSuccess) fail(e);
         for (int h = 0; !bad; h ^= 1) {
             const size_t i = next.fetch_add(1);
@@ -101,13 +119,7 @@ bool upload_staged(size_t count, uint64_t stage_bytes, const StagedPiece& piece,
             }
             void* dev = nullptr;
             uint64_t n = 0;
-            std::string why;
-            if (!piece(i, stage + h * stage_bytes, dev, n, why)) {
-                const std::lock_guard<std::mutex> lk(why_mu);
-                if (why_first.empty()) why_first = why.empty() ? std::string(what) + ": a piece failed" : why;
-                bad = true;
-                break;
-            }
+            if (!fill(i, stage + h * stage_bytes, dev, n)) break;
             e = cudaMemcpyAsync(dev, stage + h * stage_bytes, (size_t) n, cudaMemcpyHostToDevice, s);
             if (e == cudaSuccess) e = cudaEventRecord(done[h], s);
             if (e != cudaSuccess) {
@@ -117,10 +129,6 @@ bool upload_staged(size_t count, uint64_t stage_bytes, const StagedPiece& piece,
             live[h] = true;
         }
         if (s != nullptr && (e = cudaStreamSynchronize(s)) != cudaSuccess) fail(e);
-        for (cudaEvent_t ev : done)
-            if (ev) cudaEventDestroy(ev);
-        if (stage != nullptr && !pageable) cudaFreeHost(stage);
-        if (s) cudaStreamDestroy(s);
     };
     lamina::platform::run_workers(std::min<size_t>(kUploadThreads, count), worker);
     if (!bad) return true;
