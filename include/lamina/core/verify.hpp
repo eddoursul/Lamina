@@ -358,8 +358,8 @@ private:
     int cur_group_ = 0;   // cur_layer_'s token group (io_.flagB's index)
     static void publish_plan(void* ctx);
     void set_plan_slot(int grp);
-    bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
-    bool pcie_share_ = true;
+    bool split_ = false;        // opt-in (--spec-split): exact but slower, see the overlap study
+    bool pcie_share_ = false;   // (set_pcie_share; off as the sink's, as --pcie-frac 0)
     /// The PCIe share lands in the staging blobs (DMA, Kernel); Direct reads the mapped arena
     bool stages_pcie() const { return pcie_share_ && sink_.pcie_mode != PcieMode::Direct; }
     // the layers the pool takes the router's Q8_K rows (io_.xk), and its q8_1 rows (io_.xq1: pool_takes_q8_1)
