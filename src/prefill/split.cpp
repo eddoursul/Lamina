@@ -21,6 +21,7 @@
 #include <exception>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 
 namespace lamina::prefill {
 namespace {
@@ -116,7 +117,8 @@ struct PromptSplit::Impl::St final : public SplitOut {
     // the dense weights of its layers and, the last stage, the draft layer's prompt-K/V weights: the main GPU's rows,
     // the copies' layout, and this GPU's table of its copies
     std::vector<Tensor> tensors;
-    uint64_t dkv_off[10] = {}, dkv_bytes[10] = {};   // MtpPromptKv's weights, in its field order
+    uint64_t dkv_off[core::kMtpPromptKvWeights] = {},
+             dkv_bytes[core::kMtpPromptKvWeights] = {};   // MtpPromptKv's weights, in each_weight's order
     uint64_t wbytes = 0;
     struct WSrc {
         const void* dev;
@@ -646,14 +648,13 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
             }
             t.tensors.push_back(std::move(x));
         }
-        const void* dkv_src[10] = {};
+        const void* dkv_src[core::kMtpPromptKvWeights] = {};
         if (drafts) {
             const core::MtpPromptKv k = mtp->prompt_kv();
-            const void* f[10] = {k.norm_emb, k.norm_hidden, k.fc_emb, k.fc_hidden, k.hc_norm,
-                                 k.hc_down,  k.hc_up,       k.k_proj, k.v_proj,    k.k_norm};
-            for (int q = 0; q < 10; ++q) {
-                dkv_src[q] = f[q];
-                t.dkv_bytes[q] = f[q] != nullptr ? mtp->tensor_bytes(f[q]) : 0;
+            int n = 0;
+            core::MtpPromptKv::each_weight(k, [&](const void* w) { dkv_src[n++] = w; });
+            for (int q = 0; q < core::kMtpPromptKvWeights; ++q) {
+                t.dkv_bytes[q] = dkv_src[q] != nullptr ? mtp->tensor_bytes(dkv_src[q]) : 0;
                 if (t.dkv_bytes[q] == 0) {
                     err = "--prompt-split: a draft layer weight has no size";
                     return false;
@@ -668,7 +669,8 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
             for (int k = 0; k < 4; ++k)
                 if (x.bytes[k] > 0) t.wsrc.push_back({d[k], x.off[k], x.bytes[k]});
         }
-        for (int q = 0; q < 10 && drafts; ++q) t.wsrc.push_back({dkv_src[q], t.dkv_off[q], t.dkv_bytes[q]});
+        for (int q = 0; q < core::kMtpPromptKvWeights && drafts; ++q)
+            t.wsrc.push_back({dkv_src[q], t.dkv_off[q], t.dkv_bytes[q]});
         // ---- the layers' state indices
         for (int64_t l = 0, qi = 0, gi = 0; l < g.n_layers; ++l) {
             if (core::is_qsa_layer(g, l)) {
@@ -827,17 +829,9 @@ bool PromptSplit::begin(const std::vector<Region>& regions, int64_t chunk, int64
                 t.wt2.put(x.name, r);
             }
             if (t.last && m.mtp != nullptr) {
-                const uint8_t* w = t.w_base;
-                t.dkv2.norm_emb = (const float*) (w + t.dkv_off[0]);
-                t.dkv2.norm_hidden = (const float*) (w + t.dkv_off[1]);
-                t.dkv2.fc_emb = w + t.dkv_off[2];
-                t.dkv2.fc_hidden = w + t.dkv_off[3];
-                t.dkv2.hc_norm = (const float*) (w + t.dkv_off[4]);
-                t.dkv2.hc_down = (const uint16_t*) (w + t.dkv_off[5]);
-                t.dkv2.hc_up = (const uint16_t*) (w + t.dkv_off[6]);
-                t.dkv2.k_proj = w + t.dkv_off[7];
-                t.dkv2.v_proj = w + t.dkv_off[8];
-                t.dkv2.k_norm = (const float*) (w + t.dkv_off[9]);
+                int n = 0;
+                core::MtpPromptKv::each_weight(
+                    t.dkv2, [&](auto& w) { w = (std::remove_reference_t<decltype(w)>) (t.w_base + t.dkv_off[n++]); });
             }
             // its session state's copies, zeroed (the prefix's cells and the state at pos0 come in on its thread)
             for (core::QsaState& q : t.qsa2) {

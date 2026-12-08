@@ -660,8 +660,9 @@ Prefill::ChunkRun::ChunkRun(Prefill& owner, const int64_t* ids, int64_t count, i
 Prefill::ChunkRun::~ChunkRun() { m.local.set_pace(nullptr); }
 
 bool Prefill::ChunkRun::run() {
-    if (drafter != nullptr && (!dk.norm_emb || !dk.norm_hidden || !dk.fc_emb || !dk.fc_hidden || !dk.hc_norm ||
-                               !dk.hc_down || !dk.hc_up || !dk.k_proj || !dk.v_proj || !dk.k_norm || !dk.kv)) {
+    bool dk_whole = dk.kv != nullptr;
+    core::MtpPromptKv::each_weight(dk, [&](const void* w) { dk_whole = dk_whole && w != nullptr; });
+    if (drafter != nullptr && !dk_whole) {
         err = "prefill: a draft layer weight is missing";
         return false;
     }

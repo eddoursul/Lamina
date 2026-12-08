@@ -58,7 +58,30 @@ struct MtpPromptKv {
     const float* k_norm = nullptr;                             ///< [head_dim]
     QsaState* kv = nullptr;                                    ///< the layer's K/V cells
     int64_t first_cell = 0;                                    ///< cells before it the window never reaches again
+
+    /// Each weight above, a reference to its pointer, given to `f` in one order: the list the prompt split's copies
+    /// of them and the prompt path's check go by (a weight added above is added here)
+    template <class Kv, class F> static constexpr void each_weight(Kv& kv, F&& f) {
+        f(kv.norm_emb);
+        f(kv.norm_hidden);
+        f(kv.fc_emb);
+        f(kv.fc_hidden);
+        f(kv.hc_norm);
+        f(kv.hc_down);
+        f(kv.hc_up);
+        f(kv.k_proj);
+        f(kv.v_proj);
+        f(kv.k_norm);
+    }
 };
+
+/// MtpPromptKv's weights: each_weight's count
+inline constexpr int kMtpPromptKvWeights = [] {
+    MtpPromptKv kv;
+    int n = 0;
+    MtpPromptKv::each_weight(kv, [&n](auto&) { ++n; });
+    return n;
+}();
 
 /// Why the drafter cannot take a model's MTP block's routed experts of gate/up type `gu` and down type `d` at the
 /// widths n_embd x n_ff (MtpDrafter::load_nextn), or "": a format the GPU expert kernels read, taken as stored, else
