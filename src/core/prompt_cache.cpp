@@ -526,7 +526,7 @@ bool PromptCache::state_save(int64_t pos, void* host, bool filled) {
     if (filled) {   // the run copied the device state in; the token window: the tokens before `pos`
         const std::vector<int64_t>& t = live_tokens();
         const auto tok = [&](int64_t i) { return i >= 0 && i < (int64_t) t.size() ? (int32_t) t[(size_t) i] : -1; };
-        session_ckpt_put_window(g_, host, tok(pos - 2), tok(pos - 1), ss_.ple_token);
+        session_ckpt_put_window(g_, host, tok(pos - 2), tok(pos - 1));
     } else {
         cudaDeviceSynchronize();
         if (!(split ? session_ckpt_save_layers(ss_, g_, pos, host, stream_, 0, split_from, 0)

@@ -32,10 +32,9 @@ struct SessionState {
     // was missing on the state side.
     //
     // `ple_prev` is the last two tokens OLDEST FIRST with `-1` where there is none, which is exactly
-    // `ngram_rows`' `prev` argument; `ple_token` is the token being decoded.  **They are advanced by the
-    // DRIVER, once per token**, because the hash is a function of the sequence and not of a layer.
+    // `ngram_rows`' `prev` argument.  **They are advanced by the DRIVER, once per token**, because the hash is a
+    // function of the sequence and not of a layer.
     int32_t ple_prev[2] = {-1, -1};
-    int32_t ple_token = -1;
     /// `NG_HIST` rows of `hc_dim` NORMALIZED history, **ROW-FASTEST**: `ple_hist[row + NG_HIST*channel]`.
     /// That is `ggml_reshape_3d(state, d_conv-1, conv_channels, n_seqs)`, not a layout choice - the transposed
     /// reading fails ggml's own assert.
@@ -103,9 +102,9 @@ std::vector<CkptPart> session_ckpt_parts(const SessionState& s, const ModelGeome
 /// The most bytes one layer's regions take, each rounded up to 256 (its GDN or QSA state, with the PLE history).
 uint64_t session_ckpt_layer_bytes(const ModelGeometry& g);
 /// The PLE token window into a checkpoint's buffer (the part the host holds): the session's, or the two tokens
-/// before the checkpoint's position (oldest first, -1 for none) and the one being decoded.
+/// before the checkpoint's position (oldest first, -1 for none).
 void session_ckpt_put_window(const SessionState& s, const ModelGeometry& g, void* host);
-void session_ckpt_put_window(const ModelGeometry& g, void* host, int32_t prev0, int32_t prev1, int32_t token);
+void session_ckpt_put_window(const ModelGeometry& g, void* host, int32_t prev0, int32_t prev1);
 /// The inverse: the session continues at `pos`.  The K/V cells [0, pos) must still hold the same prefix.
 bool session_ckpt_load(SessionState& s, const ModelGeometry& g, int64_t pos, const void* host, void* stream);
 /// After a failed copy of a checkpoint or of K/V cells: waits for the copies queued before it and clears the

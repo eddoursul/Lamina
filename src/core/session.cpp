@@ -114,7 +114,6 @@ void session_zero(SessionState& s, const ModelGeometry& g, void* stream) {
     cudaMemsetAsync(s.ple_hist, 0, (size_t) ple_hist_bytes(g), cs);
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
-    s.ple_token = -1;
 }
 
 namespace {
@@ -161,7 +160,7 @@ std::vector<CkptPart> ckpt_parts(const SessionState& s, const ModelGeometry& g, 
     return parts;
 }
 
-constexpr uint64_t kCkptHostInts = 3;   // ple_prev[0], ple_prev[1], ple_token
+constexpr uint64_t kCkptHostInts = 2;   // ple_prev[0], ple_prev[1]
 
 /// Where the token window starts in the host buffer.
 uint64_t ckpt_ints_at(const ModelGeometry& g) {
@@ -213,11 +212,11 @@ std::vector<CkptPart> session_ckpt_parts(const SessionState& s, const ModelGeome
 }
 
 void session_ckpt_put_window(const SessionState& s, const ModelGeometry& g, void* host) {
-    session_ckpt_put_window(g, host, s.ple_prev[0], s.ple_prev[1], s.ple_token);
+    session_ckpt_put_window(g, host, s.ple_prev[0], s.ple_prev[1]);
 }
 
-void session_ckpt_put_window(const ModelGeometry& g, void* host, int32_t prev0, int32_t prev1, int32_t token) {
-    const int32_t ints[kCkptHostInts] = {prev0, prev1, token};
+void session_ckpt_put_window(const ModelGeometry& g, void* host, int32_t prev0, int32_t prev1) {
+    const int32_t ints[kCkptHostInts] = {prev0, prev1};
     std::memcpy((uint8_t*) host + ckpt_ints_at(g), ints, sizeof ints);
 }
 
@@ -232,7 +231,6 @@ bool session_ckpt_load(SessionState& s, const ModelGeometry& g, int64_t pos, con
     std::memcpy(ints, h, sizeof ints);
     s.ple_prev[0] = ints[0];
     s.ple_prev[1] = ints[1];
-    s.ple_token = ints[2];
     return cudaStreamSynchronize(cs) == cudaSuccess || session_copy_failed(stream);
 }
 

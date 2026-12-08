@@ -87,10 +87,10 @@ int main() {
         check(loaded && saved && back == pattern,
               "a checkpoint loaded and saved: the same " + std::to_string(cb) + " B");
         session_zero(s, g, cs);
-        session_ckpt_put_window(g, pattern.data(), -1, -1, -1);
+        session_ckpt_put_window(g, pattern.data(), -1, -1);
         std::vector<uint8_t> zeroed((size_t) cb, 0xff);
         const bool saved0 = session_ckpt_save(s, g, kPos, zeroed.data(), cs);
-        const std::vector<uint8_t> window(pattern.end() - 3 * sizeof(int32_t), pattern.end());
+        const std::vector<uint8_t> window(pattern.end() - 2 * sizeof(int32_t), pattern.end());   // (its two tokens)
         size_t first = 0;   // the first byte that is not zero
         while (first + window.size() < zeroed.size() && zeroed[first] == 0) ++first;
         check(saved0 && first + window.size() == zeroed.size() &&
