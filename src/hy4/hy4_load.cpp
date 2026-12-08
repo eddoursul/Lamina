@@ -77,6 +77,8 @@ using lamina::core::q8_0_mat;
 
 struct Loader : lamina::core::GgufLoader {   // (the shared loader; this path's matrices made Q8_0)
     using GgufLoader::GgufLoader;
+    /// the matrices' bytes still to send to their places (upload_parallel's, before the read-ahead goes)
+    std::vector<lamina::core::Upload> jobs;
     /// a matrix [n_in, n_out...] as Q8_0 rows on the device: Q8_0 as it is, BF16 or F32 quantized here (ggml's Q8_0;
     /// the MTP block's matrices are BF16)
     Mat mat(const std::string& name) {
@@ -89,7 +91,7 @@ struct Loader : lamina::core::GgufLoader {   // (the shared loader; this path's 
         for (size_t i = 1; i < t->shape.size(); ++i) rows *= t->shape[i];
         m.n_out = (int) rows;
         if (t->type == GgmlType::Q8_0) {
-            m.d = device_bytes(name);
+            m.d = device_room(name, jobs);
             return m;
         }
         if (const std::string e = lamina::hy4::dense_matrix_problem(name, *t); !e.empty()) {
@@ -169,14 +171,14 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
         m.table_off = gm.shard(s).data_start() + t->offset;
     }
     const lamina::TensorInfo* te = nullptr;
-    m.embd = L.device_bytes("token_embd.weight", &te);
+    m.embd = L.device_room("token_embd.weight", L.jobs, &te);
     m.embd_type = (int) te->type;
     m.embd_row = (size_t) (lamina::tensor_payload_bytes(*te) / te->shape[1]);
     m.out_norm = L.f32("output_norm.weight");
     m.ohc_fn = L.f32("output_hc_fn.weight");
     m.ohc_base = L.f32("output_hc_base.weight");
     m.ohc_scale = L.f32("output_hc_scale.weight");
-    m.head = reinterpret_cast<const uint16_t*>(L.device_bytes("output.weight"));
+    m.head = reinterpret_cast<const uint16_t*>(L.device_room("output.weight", L.jobs));
     m.layers.resize((size_t) g.n_layers);
     m.has_mtp = want_mtp && g.n_mtp > 0;
     for (int64_t l = 0; l < g.n_layers + (m.has_mtp ? 1 : 0); ++l) {
@@ -250,6 +252,7 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
             y.s_down = L.mat(p + "ffn_down_shexp.weight");
         }
     }
+    if (!lamina::core::upload_parallel(L.jobs, "Hy4-flash's dense weights", err)) return false;
     CK(cudaDeviceSynchronize());
     L.drop_ahead();
     const double dense_s = ms_since(t0) / 1000.0;
