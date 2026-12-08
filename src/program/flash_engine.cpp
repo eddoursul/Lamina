@@ -18,6 +18,7 @@
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/expert_source.hpp"
+#include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/layer.hpp"
 #include "lamina/core/layout.hpp"
@@ -51,7 +52,6 @@
 #include "lamina/platform/cpu_arch.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/units.hpp"
-#include "lamina/platform/workers.hpp"
 #include "lamina/prefill/experts.hpp"
 #include "lamina/prefill/prefill.hpp"
 #include "lamina/prefill/split.hpp"
@@ -69,7 +69,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -79,13 +78,11 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
-#include <mutex>
 #include <new>
 #include <optional>
 #include <set>
 #include <sstream>
 #include <string>
-#include <thread>
 #include <vector>
 
 using lamina::program::serve_print;
@@ -1914,8 +1911,9 @@ bool FlashEngine::load_experts() {
     return true;
 }
 
-// The experts only in VRAM go from the model's files straight into their slots: (slot, layer, expert) each,
-// read by a few threads at once, each through a pinned block of its own.
+// The experts only in VRAM go from the model's files straight into their slots: (slot, layer, expert) each, read by
+// upload_pieces' threads, each through a stage of its own (pageable where the driver refuses a pinned one: the arena
+// can take its pinned limit).
 
 bool FlashEngine::is_vram_only(int64_t layer, int64_t expert) {
     return !vram_only.empty() && vram_only[(size_t) layer * (size_t) g.n_expert + (size_t) expert] != 0;
@@ -1924,33 +1922,19 @@ bool FlashEngine::is_vram_only(int64_t layer, int64_t expert) {
 bool FlashEngine::fill_from_model(lamina::core::ExpertCache& cache, int device,
                                   const std::vector<std::array<int32_t, 3>>& list, std::string& e) {
     if (list.empty()) return true;
-    const auto& lay = xlay;
-    std::atomic<size_t> next{0};
-    std::atomic<bool> bad{false};
-    std::mutex mu;
-    auto worker = [&]() {   // (the caller's thread runs one: its GPU current again after it)
-        std::string we;
-        const lamina::core::OnDevice on(device);
-        lamina::core::HostAlloc block;
-        if (!on.ok || !block.alloc(lay.max_blob, cudaHostAllocDefault)) {
-            (void) cudaGetLastError();
-            we = "no pinned block to read the VRAM-only experts through";
-        }
-        uint8_t* const buf = block.as<uint8_t>();
-        for (size_t k; we.empty() && !bad && (k = next++) < list.size();) {
-            const auto [slot, l, ex] = list[k];
-            if (!arena_src.read_file_blob(l, ex, buf, we)) break;
-            if (cudaMemcpy(cache.device_slot(slot), buf, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice) !=
-                cudaSuccess)
-                we = std::string("copying a VRAM-only expert: ") + cudaGetErrorString(cudaGetLastError());
-        }
-        if (!we.empty()) {
-            std::lock_guard<std::mutex> lk(mu);
-            if (!bad.exchange(true)) e = we;
-        }
+    const lamina::core::OnDevice on(device);
+    if (!on.ok) {
+        e = lamina::core::device_refused(device);
+        return false;
+    }
+    const lamina::core::UploadPiece piece = [&](size_t i, uint8_t* stage, void*& dev, uint64_t& bytes,
+                                                std::string& why) {
+        const auto [slot, l, ex] = list[i];
+        dev = cache.device_slot(slot);
+        bytes = xlay.blob_bytes(l);
+        return arena_src.read_file_blob(l, ex, stage, why);
     };
-    lamina::platform::run_workers(8, worker);
-    return !bad;
+    return lamina::core::upload_pieces(list.size(), xlay.max_blob, piece, "copying a VRAM-only expert", e);
 }
 
 // a slot holding an expert only in VRAM read back and compared with the model's bytes
