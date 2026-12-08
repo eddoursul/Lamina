@@ -45,6 +45,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -129,9 +130,12 @@ public:
     const int32_t* residency() const { return io_.res.h; }
 
     const float* final_R_all() const { return R_; }
-    /// With `set_host_rows(true)` (before the first `run`), the same rows in host memory once `run` returns: the
-    /// graph writes them there itself, so reading them waits for no copy engine.
-    void set_host_rows(bool on) { host_rows_ = on; }
+    /// With `set_host_rows(true)` (before capture_all), the same rows in host memory once `run` returns: the graph
+    /// writes them there itself, so reading them waits for no copy engine.
+    void set_host_rows(bool on) {
+        before_capture("set_host_rows");
+        host_rows_ = on;
+    }
     const float* final_R_host() const { return io_.rows.h; }
     /// The head's logits of the last window's first `T` tokens, T * n_vocab floats, copied to host memory `out` (the
     /// head's logits before any sampling or penalty; a split head's need `set_logits_wanted`).
@@ -141,7 +145,10 @@ public:
     void set_split_head(SplitHead* sh) { shead_ = sh; }
     /// The split head's GPU reads the head's input from this GPU's rows (head_mixed(): SplitHead::set_source): the
     /// window copies none to mapped memory.  After init, before the windows' graphs are made.
-    void set_head_peer(bool on) { head_peer_ = on; }
+    void set_head_peer(bool on) {
+        before_capture("set_head_peer");
+        head_peer_ = on;
+    }
     const float* head_mixed() const { return head_mixed_; }
     /// Whole logits rows after every window from the next one on (copy_logits, --window-logits, score=): with a split
     /// head the second GPU's part then copies its rows back.
@@ -151,8 +158,11 @@ public:
     /// (`ExpertDispatch::plan`) before the first `run`.
     GpuPlanSink* plan_sink() { return &sink_; }
     /// Split the window into two token groups and pipeline the CPU experts of one with the GPU work
-    /// of the other (off by default: --spec-split).  Set before the first `run`.
-    void set_split(bool on) { split_ = on; }
+    /// of the other (off by default: --spec-split).  Set before capture_all.
+    void set_split(bool on) {
+        before_capture("set_split");
+        split_ = on;
+    }
     /// How the PCIe share of the misses reaches the GPU: DMA into staging (the copy engine works beside the CPU;
     /// best when the CPU is compute-bound, the i-quants), Direct (the grouped kernel reads the mapped arena), Kernel
     /// (a copy kernel stages it inside the graph: no API calls on the pool's thread; best when the CPU is RAM-bound,
@@ -165,16 +175,20 @@ public:
         sink_.pcie = on;
     }
     /// Diagnostics: GPU timestamps between the stages of every layer (`--window-profile`; each costs a kernel
-    /// launch, ~2 us).  Set before the first `run`; `print_profile` writes the per-stage table to stdout.
-    void set_profile(bool on) { profile_ = on; }
+    /// launch, ~2 us).  Set before capture_all; `print_profile` writes the per-stage table to stdout.
+    void set_profile(bool on) {
+        before_capture("set_profile");
+        profile_ = on;
+    }
     void print_profile() const;
     /// Each layer's router also runs on an estimate of its FFN input from the previous layer's state, on a side branch
     /// of the graph: the layer's FFN read of that state, its gates their running average over the windows, and the
     /// router's logits corrected by a running average of their error.  Once the CPU's rows of a layer are in, `fn`
     /// gets the next layer's prediction (the RAM is idle until the next ring), waited for when it comes later
     /// (`predict_late`).  Without `learn` the averages stay at their start (gates of one half, no correction), so the
-    /// prediction depends on the window alone.  Windows of one token group.  Set before the first `run`.
+    /// prediction depends on the window alone.  Windows of one token group.  Set before capture_all.
     void set_predict(PredictFn fn, void* user, bool learn) {
+        before_capture("set_predict");
         predict_ = fn;
         predict_user_ = user;
         learn_ = learn;
@@ -199,12 +213,16 @@ public:
     cudaEvent_t window_done() const { return done_; }
     /// The pool gives `n` GPU tiers (at most kMaxGpuTiers) a share of each layer (`GpuPlanSink::tier_flag`): each
     /// writes its rows into the pool's rows and raises its flag for the token group, and a branch of the window per
-    /// tier, forked at the ring, takes them into VRAM while the CPU works.  Set before the first `run`.
-    void set_tiers(int n) { n_tiers_ = n; }
+    /// tier, forked at the ring, takes them into VRAM while the CPU works.  Set before capture_all.
+    void set_tiers(int n) {
+        before_capture("set_tiers");
+        n_tiers_ = n;
+    }
     /// GPU tier `t` stores its rows into the main GPU's rows of the window over its peer access (its context reaches
     /// the main GPU's memory: core::PeerLinks): the window takes none of its rows from host memory.  Before the
     /// windows' graphs are made.
     void set_tier_peer(int t, bool rows) {
+        before_capture("set_tier_peer");
         if (t >= 0 && t < kMaxGpuTiers) tier_peer_[t] = rows;
     }
     /// `fn` is asked every ~2 ms while the host waits for a ring: on failure the window's waits are released and `run`
@@ -215,7 +233,9 @@ public:
     }
 
     /// Every window size's graph and the commit's, captured and uploaded: after the hooks above are set, before the
-    /// first `run` (the instantiates and the kernels they load take VRAM, which a start then counts).
+    /// first `run` (the instantiates and the kernels they load take VRAM, which a start then counts).  The graphs bake
+    /// in what set_host_rows, set_head_peer, set_split, set_profile, set_predict, set_tiers and set_tier_peer set:
+    /// those refuse once they are captured (std::logic_error).
     bool capture_all(std::string& err);
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0, ms_predict = 0;
@@ -225,6 +245,10 @@ public:
     double ms_late2[kMaxGpuTiers] = {};
 
 private:
+    /// A setter whose value the graphs bake in refuses once one is captured: its host side would no longer match
+    void before_capture(const char* setter) const {
+        if (exec_[1] != nullptr) throw std::logic_error(std::string("verify: ") + setter + " after capture_all");
+    }
     bool capture(int T, std::string& err);
     bool capture_commit(std::string& err);
     class WindowRecorder;   // one window size's graph, as captured (verify.cpp)
