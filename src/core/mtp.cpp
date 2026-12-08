@@ -740,8 +740,8 @@ bool MtpDrafter::nextn_experts(const NextnFile& f, const ModelGeometry& g, bool&
 
 bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uint64_t& dense_bytes, std::string& err) {
     // ---- the index and the dense weights: dense.bin's tensors, each to a 256-byte offset of the VRAM buffer
-    // (put_dense;
-    //      the hyper-connection reads load 16-byte vectors, and dense.txt's offsets need not be their multiples)
+    //      (put_dense; the hyper-connection reads load 16-byte vectors, and dense.txt's offsets need not be their
+    //      multiples)
     {
         std::ifstream idx(dir + "/dense.txt");
         if (!idx) {
