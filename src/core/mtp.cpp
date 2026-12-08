@@ -243,127 +243,16 @@ const void* MtpDrafter::q8(const char* name) const {
 
 bool MtpDrafter::load(const std::string& path, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
                       int64_t window) {
-    g_ = &g;
-    ss_ = &ss;
-    max_t_ = max_t;
     if (max_t < 1 || max_t > lamina::kernels::kVerifyMaxT) {
         err = "mtp: max_t out of range";
         return false;
     }
+    g_ = &g;
+    ss_ = &ss;
+    max_t_ = max_t;
     const Clock::time_point t_load = Clock::now();
     uint64_t dense_bytes = 0;
-    std::error_code ec;
-    if (!(std::filesystem::is_directory(path, ec) ? load_folder(path, g, dense_bytes, err)
-          : model_gguf(path)                      ? load_nextn(path, g, dense_bytes, err)
-                                                  : load_file(path, g, dense_bytes, err)))
-        return false;
-    // every tensor the graphs read, of its kind and shape: a missing norm would reach a kernel as null, a short
-    // projection be read past its end
-    if (const std::string e = mtp_tensors_problem(tensors_, g); !e.empty()) {
-        err = "mtp: " + path + ": " + e;
-        return false;
-    }
-
-    // ---- the layer's own K/V (dense attention: no indexer state is read), FP16 or INT8 (qsa_draft_kv_format)
-    const lamina::kernels::QsaShapes s = lamina::kernels::qsa_shapes(g);
-    const int64_t max_cells = ss.qsa_states[0].max_cells;
-    const uint64_t sb = qsa_state_bytes(g, max_cells, false, qsa_draft_kv_format());
-    if (!state_arena_.alloc(sb)) {
-        err = "mtp: the K/V state does not fit";
-        return false;
-    }
-    if (qsa_state_init(g, max_cells, state_arena_.get(), st_, &ss.qsa_states[0], qsa_draft_kv_format()) == 0) {
-        err = "mtp: state init failed";
-        return false;
-    }
-    qsa_state_zero(st_, g, nullptr);
-    cudaDeviceSynchronize();
-    vram_ += sb;
-
-    // ---- buffers
-    window_ = (window > 0 && window < max_cells) ? window : 0;
-    cap_ = (((window_ > 0 ? window_ : max_cells) + 63) / 64) * 64;
-    attn_scratch_floats_ = (int64_t) lamina::kernels::qsa_decode_attn_scratch_floats(cap_, s);
-    const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
-    const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
-    const uint64_t R2 = (uint64_t) step_rows();
-    const uint64_t R1 = kRestRows;   // the rest's rows (the front's T)
-    bool ok = io_.tok.alloc(T * 4 + 64) && io_.step.alloc(R2 * 4 * 4 + 64) && io_.pos.alloc(R2 * NH * 4 + 64) &&
-              io_.row.alloc(64) && io_.out.alloc(T * 4 + 64) && io_.prob.alloc(T * 4 + 64);
-    if (!ok) {
-        err = "mtp: mapped staging failed";
-        return false;
-    }
-    auto carve = [&](Bump& b) {
-        tok_ = b.take<int32_t>(T);
-        step_ = b.take<int32_t>(R2 * 4);
-        pos_ = b.take<int32_t>(R2 * NH);
-        row_ = b.take<int32_t>(4);
-        ident_ = b.take<int32_t>(R1 * (uint64_t) cap_);
-        Rin_ = b.take<float>(T * HC * N);
-        R_ = b.take<float>(T * HC * N);
-        emb_ = b.take<float>(T * N);
-        en_ = b.take<float>(T * N);
-        e2_ = b.take<float>(T * N);
-        hn_ = b.take<float>(T * HC * N);
-        h2_ = b.take<float>(T * HC * N);
-        mixed_ = b.take<float>(T * N);
-        inj_ = b.take<float>(T * HC);
-        inj2_ = b.take<float>(R1 * HC);
-        lo_ = b.take<float>(T * (uint64_t) g.hc_lr);
-        rs_ = b.take<float>(T * HC);
-        bo_ = b.take<float>(R1 * N);
-        grs_ = (float*) b.take<uint8_t>(lamina::kernels::fused_gr_scratch_bytes());
-        xq_ = b.take<uint8_t>(lamina::kernels::native_q8_1_bytes((int) (NH * HD), 8));
-        qfull_ = b.take<float>(R1 * NH * 2 * HD);
-        qcur_ = b.take<float>(R1 * NH * HD);
-        kcur_ = b.take<float>(T * NKV * HD);
-        vcur_ = b.take<float>(T * NKV * HD);
-        attn32_ = b.take<float>(R1 * NH * HD);
-        attn_scratch_ = b.take<float>((uint64_t) attn_scratch_floats_);   // the full layer runs one row at a time
-        logits_ = b.take<float>(R1 * (uint64_t) g.n_expert);
-        w_ = b.take<float>(R1 * K);
-        ids_ = b.take<int32_t>(R1 * K);
-        shared_ = b.take<float>(R1 * N);
-        parts_ = b.take<float>(R1 * K * N);
-        y_ = b.take<float>(R1 * N);
-        sample_ = b.take<float>(R1 * N);
-        hit_slot_ = b.take<int32_t>(R1 * K);
-        hit_dst_ = b.take<int32_t>(R1 * K);
-        grp_ptr_ = b.take<unsigned long long>(R1 * K);
-        grp_start_ = b.take<int32_t>(R1 * K + 1);
-        grp_counts_ = b.take<int32_t>(4);
-        hit_xq_ = b.take<uint8_t>(R1 * (N / 32) * kQ8_0Bytes);
-        hit_xs_ = b.take<float>(R1 * (N / 32));
-        nat_xq_ = b.take<uint8_t>(R1 * (N / 32) * kQ8_1Bytes);
-        rseq_ = b.take<uint32_t>(4);
-        rcount_ = b.take<unsigned>(4);
-        hit_scratch_ = b.take<uint8_t>(
-            std::max<uint64_t>(lamina::kernels::moe_hit_grouped_scratch_bytes((int64_t) (R1 * K), g.n_ff),
-                               lamina::kernels::native_expert_scratch_bytes((int64_t) (R1 * K), g.n_ff)));
-        sh_scratch_ = (float*) b.take<uint8_t>(lamina::kernels::shared_expert_scratch_bytes(g.n_ff_shexp));
-        out_ids_ = b.take<int32_t>(R1 + 4);
-        probs_ = b.take<float>(R1 + 4);
-        arg_scratch_ = b.take<uint8_t>(lamina::kernels::argmax_rows_scratch_bytes((int) R1));
-        top_scratch_ = b.take<uint8_t>(lamina::kernels::row_top_prob_scratch_bytes((int) R1));
-    };
-    Bump count;
-    carve(count);
-    if (!arena_.alloc(count.used)) {
-        err = "mtp: buffers do not fit";
-        return false;
-    }
-    cudaMemset(arena_, 0, count.used);
-    Bump real;
-    real.base = arena_.as<uint8_t>();
-    carve(real);
-    vram_ += count.used;
-    {
-        std::vector<int32_t> id((size_t) (R1 * (uint64_t) cap_));
-        for (uint64_t t = 0; t < R1; ++t)
-            for (int64_t i = 0; i < cap_; ++i) id[(size_t) (t * (uint64_t) cap_ + (uint64_t) i)] = (int32_t) i;
-        cudaMemcpy(ident_, id.data(), id.size() * 4, cudaMemcpyHostToDevice);
-    }
+    if (!load_weights(path, dense_bytes, err) || !make_state(err) || !make_buffers(window, err)) return false;
     if (!cs_.create(cudaStreamNonBlocking) || !side_.create(cudaStreamNonBlocking) ||
         !sh_fork_.create(cudaEventDisableTiming) || !sh_join_.create(cudaEventDisableTiming)) {
         err = "mtp: streams";
@@ -376,6 +265,141 @@ bool MtpDrafter::load(const std::string& path, const ModelGeometry& g, SessionSt
                  (double) vram_ / kMiB, (double) g.n_expert * blob_ / kMiB, fmts, (double) dense_bytes / kMiB,
                  std::chrono::duration<double>(Clock::now() - t_load).count());
     return true;
+}
+
+// The layer's weights from the folder or file at `path` (load_folder, load_nextn, load_file), then every tensor the
+// graphs read checked of its kind and shape: a missing norm would reach a kernel as null, a short projection be read
+// past its end
+bool MtpDrafter::load_weights(const std::string& path, uint64_t& dense_bytes, std::string& err) {
+    const ModelGeometry& g = *g_;
+    std::error_code ec;
+    if (!(std::filesystem::is_directory(path, ec) ? load_folder(path, g, dense_bytes, err)
+          : model_gguf(path)                      ? load_nextn(path, g, dense_bytes, err)
+                                                  : load_file(path, g, dense_bytes, err)))
+        return false;
+    if (const std::string e = mtp_tensors_problem(tensors_, g); !e.empty()) {
+        err = "mtp: " + path + ": " + e;
+        return false;
+    }
+    return true;
+}
+
+// The layer's own K/V (dense attention: no indexer state is read), FP16 or INT8 (qsa_draft_kv_format), zeroed
+bool MtpDrafter::make_state(std::string& err) {
+    const ModelGeometry& g = *g_;
+    const int64_t max_cells = ss_->qsa_states[0].max_cells;
+    const uint64_t sb = qsa_state_bytes(g, max_cells, false, qsa_draft_kv_format());
+    if (!state_arena_.alloc(sb)) {
+        err = "mtp: the K/V state does not fit";
+        return false;
+    }
+    if (qsa_state_init(g, max_cells, state_arena_.get(), st_, &ss_->qsa_states[0], qsa_draft_kv_format()) == 0) {
+        err = "mtp: state init failed";
+        return false;
+    }
+    qsa_state_zero(st_, g, nullptr);
+    if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
+        err = std::string("mtp: the K/V state's zeros: ") + cudaGetErrorString(e);
+        return false;
+    }
+    vram_ += sb;
+    return true;
+}
+
+// The graphs' buffers: the mapped staging, the arena carve() lays them out in (zeroed) and the attention's identity
+// rows; an attention `window` short of the context its cells' reach
+bool MtpDrafter::make_buffers(int64_t window, std::string& err) {
+    const int64_t max_cells = ss_->qsa_states[0].max_cells;
+    window_ = (window > 0 && window < max_cells) ? window : 0;
+    cap_ = (((window_ > 0 ? window_ : max_cells) + 63) / 64) * 64;
+    attn_scratch_floats_ =
+        (int64_t) lamina::kernels::qsa_decode_attn_scratch_floats(cap_, lamina::kernels::qsa_shapes(*g_));
+    const uint64_t T = (uint64_t) max_t_, R2 = (uint64_t) step_rows(), NH = (uint64_t) g_->n_head;
+    if (!io_.tok.alloc(T * 4 + 64) || !io_.step.alloc(R2 * 4 * 4 + 64) || !io_.pos.alloc(R2 * NH * 4 + 64) ||
+        !io_.row.alloc(64) || !io_.out.alloc(T * 4 + 64) || !io_.prob.alloc(T * 4 + 64)) {
+        err = "mtp: mapped staging failed";
+        return false;
+    }
+    Bump count;
+    carve(count);
+    if (!arena_.alloc(count.used)) {
+        err = "mtp: buffers do not fit";
+        return false;
+    }
+    Bump real;
+    real.base = arena_.as<uint8_t>();
+    carve(real);
+    vram_ += count.used;
+    std::vector<int32_t> id((size_t) (kRestRows * cap_));
+    for (int t = 0; t < kRestRows; ++t)
+        for (int64_t i = 0; i < cap_; ++i) id[(size_t) (t * cap_ + i)] = (int32_t) i;
+    cudaError_t e = cudaMemset(arena_, 0, count.used);
+    if (e == cudaSuccess) e = cudaMemcpy(ident_, id.data(), id.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) {
+        err = std::string("mtp: the buffers' setup: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
+
+// The graphs' buffers carved off `b` (adding up their size where its base is null): a round's rows (max_t), the step
+// rows, the rest's (kRestRows)
+void MtpDrafter::carve(Bump& b) {
+    const ModelGeometry& g = *g_;
+    const uint64_t T = (uint64_t) max_t_, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss_->k;
+    const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
+    const uint64_t R2 = (uint64_t) step_rows(), R1 = kRestRows;
+    tok_ = b.take<int32_t>(T);
+    step_ = b.take<int32_t>(R2 * 4);
+    pos_ = b.take<int32_t>(R2 * NH);
+    row_ = b.take<int32_t>(4);
+    ident_ = b.take<int32_t>(R1 * (uint64_t) cap_);
+    Rin_ = b.take<float>(T * HC * N);
+    R_ = b.take<float>(T * HC * N);
+    emb_ = b.take<float>(T * N);
+    en_ = b.take<float>(T * N);
+    e2_ = b.take<float>(T * N);
+    hn_ = b.take<float>(T * HC * N);
+    h2_ = b.take<float>(T * HC * N);
+    mixed_ = b.take<float>(T * N);
+    inj_ = b.take<float>(T * HC);
+    inj2_ = b.take<float>(R1 * HC);
+    lo_ = b.take<float>(T * (uint64_t) g.hc_lr);
+    rs_ = b.take<float>(T * HC);
+    bo_ = b.take<float>(R1 * N);
+    grs_ = (float*) b.take<uint8_t>(lamina::kernels::fused_gr_scratch_bytes());
+    xq_ = b.take<uint8_t>(lamina::kernels::native_q8_1_bytes((int) (NH * HD), 8));
+    qfull_ = b.take<float>(R1 * NH * 2 * HD);
+    qcur_ = b.take<float>(R1 * NH * HD);
+    kcur_ = b.take<float>(T * NKV * HD);
+    vcur_ = b.take<float>(T * NKV * HD);
+    attn32_ = b.take<float>(R1 * NH * HD);
+    attn_scratch_ = b.take<float>((uint64_t) attn_scratch_floats_);   // the full layer runs one row at a time
+    logits_ = b.take<float>(R1 * (uint64_t) g.n_expert);
+    w_ = b.take<float>(R1 * K);
+    ids_ = b.take<int32_t>(R1 * K);
+    shared_ = b.take<float>(R1 * N);
+    parts_ = b.take<float>(R1 * K * N);
+    y_ = b.take<float>(R1 * N);
+    sample_ = b.take<float>(R1 * N);
+    hit_slot_ = b.take<int32_t>(R1 * K);
+    hit_dst_ = b.take<int32_t>(R1 * K);
+    grp_ptr_ = b.take<unsigned long long>(R1 * K);
+    grp_start_ = b.take<int32_t>(R1 * K + 1);
+    grp_counts_ = b.take<int32_t>(4);
+    hit_xq_ = b.take<uint8_t>(R1 * (N / 32) * kQ8_0Bytes);
+    hit_xs_ = b.take<float>(R1 * (N / 32));
+    nat_xq_ = b.take<uint8_t>(R1 * (N / 32) * kQ8_1Bytes);
+    rseq_ = b.take<uint32_t>(4);
+    rcount_ = b.take<unsigned>(4);
+    hit_scratch_ =
+        b.take<uint8_t>(std::max<uint64_t>(lamina::kernels::moe_hit_grouped_scratch_bytes((int64_t) (R1 * K), g.n_ff),
+                                           lamina::kernels::native_expert_scratch_bytes((int64_t) (R1 * K), g.n_ff)));
+    sh_scratch_ = (float*) b.take<uint8_t>(lamina::kernels::shared_expert_scratch_bytes(g.n_ff_shexp));
+    out_ids_ = b.take<int32_t>(R1 + 4);
+    probs_ = b.take<float>(R1 + 4);
+    arg_scratch_ = b.take<uint8_t>(lamina::kernels::argmax_rows_scratch_bytes((int) R1));
+    top_scratch_ = b.take<uint8_t>(lamina::kernels::row_top_prob_scratch_bytes((int) R1));
 }
 
 bool MtpDrafter::load_file(const std::string& path, const ModelGeometry& g, uint64_t& dense_bytes, std::string& err) {

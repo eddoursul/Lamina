@@ -51,6 +51,7 @@ struct TensorInfo;
 namespace lamina::core {
 
 class NativeHead;
+struct Bump;
 
 /// What the batched prompt path needs for the draft layer's K/V over a prompt (lamina/prefill/prefill.hpp): the two
 /// input norms and projections, the attention hyper-connection read, the K and V projections and the K norm.
@@ -197,6 +198,12 @@ private:
     /// Q8_0 rows, a type the kernels do not read)
     bool nextn_dense(const NextnFile& f, const ModelGeometry& g, uint64_t& dense_bytes, std::string& err);
     bool nextn_experts(const NextnFile& f, const ModelGeometry& g, bool& q8, std::string& err);
+    /// load's steps: the weights (load_folder, load_nextn or load_file, then mtp_tensors_problem), the layer's own
+    /// K/V, the graphs' buffers (carve: their layout in one arena)
+    bool load_weights(const std::string& path, uint64_t& dense_bytes, std::string& err);
+    bool make_state(std::string& err);
+    bool make_buffers(int64_t window, std::string& err);
+    void carve(Bump& b);
     /// A dense tensor on its way to VRAM: the name and kind the layer reads it by, its shape, its bytes
     struct DenseIn {
         std::string name, kind;
