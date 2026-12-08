@@ -46,6 +46,7 @@ struct Ckpt {
     /// The state at a prompt's end with the engine's output there: a prompt that ends at `pos` continues from it with
     /// nothing to read (an engine that keeps that output: SequenceCache::whole_prompt).
     bool end = false;
+    bool pinned = false;   ///< `host` is a pinned buffer
 };
 
 /// A parked copy's buffer and its release: `drop` frees it where set (SequenceCache's, which tells an engine that

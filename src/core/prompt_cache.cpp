@@ -256,12 +256,13 @@ bool SequenceCache::disk_get_ckpt(const DiskFile& f, int64_t pos, void* host) {
 bool SequenceCache::load_ckpt(Seq& s, int64_t pos) {
     Ckpt* c = s.find(pos);
     if (c == nullptr || c->host != nullptr) return c != nullptr;
-    void* h = s.file ? take_buffer() : nullptr;
-    if (h == nullptr || !disk_get_ckpt(*s.file, pos, h)) {
+    const Buffer h = s.file ? take_buffer() : Buffer{};
+    if (h.p == nullptr || !disk_get_ckpt(*s.file, pos, h.p)) {
         give_back(h);
         return false;
     }
-    c->host = h;
+    c->host = h.p;
+    c->pinned = h.pinned;
     return true;
 }
 
@@ -407,7 +408,7 @@ bool SequenceCache::disk_put_chain(DiskFile& f, const Seq& s, size_t* wrote) {
 
 void SequenceCache::unbuffer(Seq& s) {
     for (Ckpt& c : s.ckpts) {
-        give_back(c.host);
+        give_back({c.host, c.pinned});
         c.host = nullptr;
     }
 }
@@ -440,25 +441,23 @@ SequenceCache::~SequenceCache() {
         drop_file_of(c);
     }
     disk_.reset();
-    for (const auto& [p, pinned] : owned_) {
-        if (pinned) cudaFreeHost(p);
-        else lamina::platform::spill_free(p);
-    }
+    for (const Buffer& b : prepared_) give_back(b);   // (no kv_settle: the engine ends with its cache)
+    free_idle();
 }
 
-void* SequenceCache::take_buffer() {
-    if (!free_.empty()) {
-        void* h = free_.back();
-        free_.pop_back();
-        return h;
+SequenceCache::Buffer SequenceCache::take_buffer() {
+    for (const bool pinned : {true, false}) {
+        std::vector<void*>& idle = pinned ? idle_pinned_ : idle_pageable_;
+        if (idle.empty()) continue;
+        void* const h = idle.back();
+        idle.pop_back();
+        return {h, pinned};
     }
     // Pinned for the live chain and its end; past that pageable: slower copies, same result.  Pinned memory is the
     // expert arena's too, and near the driver's limit even a pageable copy can fail.  Whole pages either way: the
     // disk tier writes a buffer whole.
-    if (void* const h = pin_buffer()) return h;
-    void* const h = lamina::platform::spill_alloc(ckpt_alloc_);
-    if (h != nullptr) owned_.emplace_back(h, false);
-    return h;
+    if (void* const h = pin_buffer()) return {h, true};
+    return {lamina::platform::spill_alloc(ckpt_alloc_), false};
 }
 
 void* SequenceCache::pin_buffer() {
@@ -469,26 +468,27 @@ void* SequenceCache::pin_buffer() {
         return nullptr;
     }
     ++pinned_;
-    owned_.emplace_back(h, true);
     return h;
 }
 
-void SequenceCache::give_back(void* h) {
-    if (h != nullptr) free_.push_back(h);
+void SequenceCache::give_back(Buffer b) {
+    if (b.p != nullptr) (b.pinned ? idle_pinned_ : idle_pageable_).push_back(b.p);
+}
+
+void SequenceCache::free_idle() {
+    for (void* h : idle_pinned_) cudaFreeHost(h);
+    pinned_ -= (int) idle_pinned_.size();
+    for (void* h : idle_pageable_) lamina::platform::spill_free(h);
+    idle_pinned_.clear();
+    idle_pageable_.clear();
 }
 
 void SequenceCache::trim() {
     // idle, a buffer is outside the park's budget: no more are kept than a live chain can take at once (its chain
     // and its end, the pinned ones), the pageable rest goes back to the system
-    for (size_t i = 0; free_.size() > (size_t) chain_cap_ + 1 && i < free_.size();) {
-        const auto o = std::find_if(owned_.begin(), owned_.end(), [&](const auto& b) { return b.first == free_[i]; });
-        if (o == owned_.end() || o->second) {
-            ++i;
-            continue;
-        }
-        lamina::platform::spill_free(o->first);
-        owned_.erase(o);
-        free_.erase(free_.begin() + (ptrdiff_t) i);
+    while (idle_pinned_.size() + idle_pageable_.size() > (size_t) chain_cap_ + 1 && !idle_pageable_.empty()) {
+        lamina::platform::spill_free(idle_pageable_.back());
+        idle_pageable_.pop_back();
     }
 }
 
@@ -500,7 +500,7 @@ void SequenceCache::release(Seq& seq, int64_t keep_upto) {
 }
 
 void SequenceCache::drop_ckpt(Seq& seq, size_t i) {
-    give_back(seq.ckpts[i].host);
+    give_back({seq.ckpts[i].host, seq.ckpts[i].pinned});
     forget_slot(seq, seq.ckpts[i].pos);
     seq.ckpts.erase(seq.ckpts.begin() + (ptrdiff_t) i);
 }
@@ -514,12 +514,12 @@ void SequenceCache::enforce_cap(Seq& seq) {
     }
 }
 
-void* SequenceCache::save(int64_t pos, void* filled) {
-    void* h = filled != nullptr ? filled : take_buffer();
-    if (h == nullptr) return nullptr;
-    if (!state_save(pos, h, filled != nullptr)) {
+SequenceCache::Buffer SequenceCache::save(int64_t pos, Buffer filled) {
+    const Buffer h = filled.p != nullptr ? filled : take_buffer();
+    if (h.p == nullptr) return {};
+    if (!state_save(pos, h.p, filled.p != nullptr)) {
         give_back(h);
-        return nullptr;
+        return {};
     }
     return h;
 }
@@ -570,48 +570,35 @@ int64_t PromptCache::kv_unit() const {
     return std::lcm(sh.page_size, sh.idx_block);
 }
 
-bool SequenceCache::pinned_buffer(const void* b) const {
-    const auto o = std::find_if(owned_.begin(), owned_.end(), [&](const auto& x) { return x.first == b; });
-    return o != owned_.end() && o->second;
-}
-
-void SequenceCache::pinned_first() {   // (take_buffer takes the list's last)
-    const auto f = std::find_if(free_.begin(), free_.end(), [&](const void* b) { return pinned_buffer(b); });
-    if (f != free_.end()) std::iter_swap(f, free_.end() - 1);
-}
-
 void* SequenceCache::prepare(bool* pageable, bool end) {
     drop_prepared();
     if (!enabled()) return nullptr;
     if (end) drop_end();
-    pinned_first();   // an idle pinned buffer goes first
-    void* h = take_buffer();
-    if (h == nullptr) return nullptr;
-    const bool pin = pinned_buffer(h);
-    if (!pin && pageable == nullptr) {   // pageable: a copy into it waits for the run (checkpoint copies then)
+    const Buffer h = take_buffer();
+    if (h.p == nullptr) return nullptr;
+    if (!h.pinned && pageable == nullptr) {   // pageable: a copy into it waits for the run (checkpoint copies then)
         give_back(h);
         return nullptr;
     }
-    if (pageable != nullptr) *pageable = !pin;
+    if (pageable != nullptr) *pageable = !h.pinned;
     prepared_.push_back(h);
-    return h;
+    return h.p;
 }
 
 void* SequenceCache::prepare_more() {
     if (!enabled()) return nullptr;
-    pinned_first();
-    void* h = take_buffer();
-    if (h == nullptr) return nullptr;
-    if (!pinned_buffer(h)) {   // a pageable one: no copy into it runs beside the run
-        void* const p = pinned_from_held(h);
+    Buffer h = take_buffer();
+    if (h.p == nullptr) return nullptr;
+    if (!h.pinned) {   // a pageable one: no copy into it runs beside the run
+        void* const p = pinned_from_held(h.p);
         if (p == nullptr) {
             give_back(h);
             return nullptr;
         }
-        h = p;
+        h = {p, true};
     }
     prepared_.push_back(h);
-    return h;
+    return h.p;
 }
 
 void* SequenceCache::pinned_from_held(void* pageable) {
@@ -619,41 +606,39 @@ void* SequenceCache::pinned_from_held(void* pageable) {
     uint64_t oldest = UINT64_MAX;
     for (Seq& s : parked_.entries())
         for (Ckpt& c : s.ckpts)
-            if (s.stamp < oldest && c.host != nullptr && pinned_buffer(c.host)) {
+            if (s.stamp < oldest && c.host != nullptr && c.pinned) {
                 from = &c;
                 oldest = s.stamp;
                 break;
             }
     for (Ckpt& c : live().ckpts)
-        if (from == nullptr && c.pos <= begun_ && c.host != nullptr && pinned_buffer(c.host)) from = &c;
+        if (from == nullptr && c.pos <= begun_ && c.host != nullptr && c.pinned) from = &c;
     if (from == nullptr) return nullptr;
     std::memcpy(pageable, from->host, (size_t) ckpt_bytes_);
     void* const pinned = from->host;
     from->host = pageable;
+    from->pinned = false;
     return pinned;
 }
 
 void SequenceCache::spare() {
     if (!enabled()) return;
-    int idle = 0;
-    for (void* b : free_) idle += pinned_buffer(b) ? 1 : 0;
-    for (; idle < kSpares; ++idle) {
+    while (idle_pinned_.size() < (size_t) kSpares) {
         // (a buffer more in RAM either way: a pinned one, or the pageable one a held checkpoint moves to)
         if (ram_spare && ram_spare() < (int64_t) ckpt_alloc_) return;
         void* h = pin_buffer();
         if (h == nullptr) {
-            const auto pg = std::find_if(free_.begin(), free_.end(), [&](const void* b) { return !pinned_buffer(b); });
-            void* const pageable = pg != free_.end() ? *pg : lamina::platform::spill_alloc(ckpt_alloc_);
+            const bool idle = !idle_pageable_.empty();
+            void* const pageable = idle ? idle_pageable_.back() : lamina::platform::spill_alloc(ckpt_alloc_);
             if (pageable == nullptr) return;
-            if (pg != free_.end()) free_.erase(pg);
-            else owned_.emplace_back(pageable, false);
+            if (idle) idle_pageable_.pop_back();
             h = pinned_from_held(pageable);
             if (h == nullptr) {
-                free_.push_back(pageable);
+                idle_pageable_.push_back(pageable);
                 return;
             }
         }
-        free_.push_back(h);
+        idle_pinned_.push_back(h);
     }
 }
 
@@ -673,7 +658,7 @@ void SequenceCache::drop_end() {
 void SequenceCache::drop_prepared() {
     if (prepared_.empty()) return;
     kv_settle();   // (an engine that lost a checkpoint may still be copying into its buffer)
-    for (void* h : prepared_) give_back(h);
+    for (const Buffer& b : prepared_) give_back(b);
     prepared_.clear();
 }
 
@@ -789,7 +774,7 @@ void SequenceCache::take_chain(Seq& s, int64_t keep_upto, int64_t L, bool has_en
         }
     }
     if (!has_end)
-        if (void* h = save(L)) s.ckpts.push_back({L, h});   // the session is still at L
+        if (const Buffer h = save(L); h.p != nullptr) s.ckpts.push_back({L, h.p, false, h.pinned});   // (at L still)
 }
 
 void SequenceCache::take_record(Seq& s, int64_t L) const {
@@ -813,8 +798,8 @@ bool SequenceCache::restore(Seq& seq, int64_t pos, bool prefix, bool parked, boo
     if (ck->host != nullptr) return state_load(pos, ck->host);
     // a checkpoint in the conversation's file: read into a buffer it keeps, or one that goes back after the load
     if (keep) return load_ckpt(seq, pos) && state_load(pos, ck->host);
-    void* h = seq.file ? take_buffer() : nullptr;
-    const bool ok = h != nullptr && disk_get_ckpt(*seq.file, pos, h) && state_load(pos, h);
+    const Buffer h = seq.file ? take_buffer() : Buffer{};
+    const bool ok = h.p != nullptr && disk_get_ckpt(*seq.file, pos, h.p) && state_load(pos, h.p);
     give_back(h);
     return ok;
 }
@@ -1006,18 +991,21 @@ void SequenceCache::use(int s) {
 void SequenceCache::set(int64_t pos, const int32_t* tokens, int64_t n) { set_ids(pos, tokens, n); }
 
 void SequenceCache::checkpoint(int64_t pos, void* filled, bool end) {
-    const auto it = std::find(prepared_.begin(), prepared_.end(), filled);
-    if (filled != nullptr && it != prepared_.end()) prepared_.erase(it);   // this call takes it, or gives it back
-    else filled = nullptr;
+    Buffer f;   // this call takes it, or gives it back
+    const auto it = std::find_if(prepared_.begin(), prepared_.end(), [&](const Buffer& b) { return b.p == filled; });
+    if (filled != nullptr && it != prepared_.end()) {
+        f = *it;
+        prepared_.erase(it);
+    }
     Seq& live_ = live();
     if (!enabled() || pos <= 0 || pos != (int64_t) live_.tokens.size() || live_.find(pos) != nullptr) {
-        if (filled != nullptr) give_back(filled);
+        give_back(f);
         return;
     }
     if (end) drop_end();   // a conversation keeps its last prompt's end: the one before goes
-    void* h = save(pos, filled);
-    if (h == nullptr) return;
-    live_.ckpts.push_back({pos, h, end});   // the newest: positions stay ascending
+    const Buffer h = save(pos, f);
+    if (h.p == nullptr) return;
+    live_.ckpts.push_back({pos, h.p, end, h.pinned});   // the newest: positions stay ascending
     enforce_cap(live_);
 }
 
@@ -1040,7 +1028,7 @@ void SequenceCache::poison(int s) {
 }
 
 size_t SequenceCache::shed() {
-    if (!ram_spare || (parked_.size() == 0 && free_.empty())) return 0;
+    if (!ram_spare || (parked_.size() == 0 && idle_pinned_.empty() && idle_pageable_.empty())) return 0;
     const int64_t spare = ram_spare();
     static_assert(ConversationCache::kNoRamLimit >= 0, "the RAM unread passes as above the reserve");
     if (spare >= 0) return 0;
@@ -1050,20 +1038,9 @@ size_t SequenceCache::shed() {
     std::snprintf(why, sizeof why, ": the system's available RAM is %.0f MiB below the reserve",
                   (double) -spare / kMiB);
     evict(evicted, why);
-    // The evicted chains' buffers went to the free list, which keeps the pinned ones for the next chains: below the
+    // The evicted chains' buffers went to the idle lists, which keep the pinned ones for the next chains: below the
     // reserve no idle buffer is kept, so the RAM the evictions counted goes back to the system.
-    for (void* h : free_) {
-        const auto o = std::find_if(owned_.begin(), owned_.end(), [&](const auto& b) { return b.first == h; });
-        if (o == owned_.end()) continue;
-        if (o->second) {
-            cudaFreeHost(h);
-            --pinned_;
-        } else {
-            lamina::platform::spill_free(h);
-        }
-        owned_.erase(o);
-    }
-    free_.clear();
+    free_idle();
     return n;
 }
 
@@ -1140,7 +1117,7 @@ std::string SequenceCache::summary() const {
                   "live %lld cells%s, %zu checkpoints (%.0f MiB in RAM); %zu parked conversations (%.0f MiB, %zu "
                   "evicted)%s; %zu idle checkpoint buffers",
                   (long long) s.live_cells, in, s.checkpoints, (double) in_ram * (double) ckpt_bytes_ / kMiB, s.parked,
-                  mib(s.parked_bytes), s.evictions, disk, free_.size());
+                  mib(s.parked_bytes), s.evictions, disk, idle_pinned_.size() + idle_pageable_.size());
     return buf;
 }
 

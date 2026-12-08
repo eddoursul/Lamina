@@ -29,8 +29,8 @@
 //
 // Each conversation owns its checkpoints, at most `chain_cap` of them, which thin out geometrically back from its
 // newest (chain_victim); a parked conversation leaves only whole (ConversationCache, conversation_cache.hpp).  One
-// allocator serves every chain, a free list between uses: the first chain_cap + 1 buffers pinned where the driver
-// allows (the live chain and its end), the rest pageable.
+// allocator serves every chain, an idle list of each kind between uses: the first chain_cap + 1 buffers pinned where
+// the driver allows (the live chain and its end), the rest pageable; a checkpoint knows its buffer's kind.
 //
 // SequenceCache is that policy over an engine's own state, which it reaches through five hooks (the fixed-size state
 // to and from a buffer, an empty sequence, the K/V cells to and from a parked copy), where the engine has several
@@ -270,8 +270,13 @@ private:
     /// A checkpoint buffer (the header's allocator) and its return to the free list.  An idle buffer past what a
     /// live chain takes goes back to the system at the next begin() (trim) and not when it is given back: an engine
     /// that fills its buffers behind the run (prepare()'s `pageable`) may still owe one its contents until then.
-    void* take_buffer();
-    void give_back(void* h);
+    /// A buffer and its kind.
+    struct Buffer {
+        void* p = nullptr;
+        bool pinned = false;
+    };
+    Buffer take_buffer();   // an idle pinned one first, then an idle pageable one, else a new one
+    void give_back(Buffer b);
     /// A pinned buffer while the cache may pin more (the first chain_cap + 1), owned; null past them or where the
     /// driver refuses one (the refusal's error read back, no other).
     void* pin_buffer();
@@ -288,7 +293,7 @@ private:
     void enforce_cap(Seq& seq);
     /// The state at `pos` (== the live length) in a buffer of its own (`filled`: prepare()'s, the device state in it
     /// already); nullptr: none.
-    void* save(int64_t pos, void* filled = nullptr);
+    Buffer save(int64_t pos, Buffer filled = {});
     /// Parks a copy of the live sequence: its K/V cells, its checkpoints after `keep_upto` (the ones before stay with
     /// the live sequence, which continues from there) and one at its end.
     void stash_live(int64_t keep_upto);
@@ -404,15 +409,13 @@ private:
     std::vector<Seq> lives_;   // each session's conversation
     int cur_ = 0;              // the session of the last begin()
     ConversationCache parked_;
-    std::vector<void*> free_;
-    std::vector<std::pair<void*, bool>> owned_;   // every buffer, and whether it is pinned
-    int pinned_ = 0;
-    std::vector<void*> prepared_;   // prepare()'s and prepare_more()'s, until checkpoint() takes them
+    std::vector<void*> idle_pinned_, idle_pageable_;
+    int pinned_ = 0;                 // pinned buffers made
+    std::vector<Buffer> prepared_;   // prepare()'s and prepare_more()'s, until checkpoint() takes them
     void drop_prepared();
-    bool pinned_buffer(const void* b) const;
-    void pinned_first();   // an idle pinned buffer where take_buffer takes the next
-    void drop_end();       // the live conversation's checkpoint of a prompt's end, if it has one (keep_ends:
-                           // it stays, a checkpoint as the others)
+    void free_idle();   // the idle buffers back to the system
+    void drop_end();    // the live conversation's checkpoint of a prompt's end, if it has one (keep_ends: it stays, a
+                        // checkpoint as the others)
 };
 
 /// Qwen3.8-Flash-Next's: the session state and the cells of `kv`.

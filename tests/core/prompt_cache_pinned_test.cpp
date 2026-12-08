@@ -7,9 +7,9 @@
 //   2. a long conversation whose chain holds them: its checkpoints from before the request give theirs up, the ones
 //      the request took itself (a split prompt's stages may still be writing them) do not, and the states stay;
 //   3. between requests (SequenceCache::spare): two pinned buffers ready for the next run, pinned anew while the cache
-//      may pin more, then given up by a parked conversation's checkpoints, and prepare() takes a pinned one where the
-//      free list's last is pageable; a buffer past the pinned ones and spare() leave another call's CUDA error as it
-//      was (no allocation of theirs failed);
+//      may pin more, then given up by a parked conversation's checkpoints, and prepare() takes a pinned one where a
+//      pageable one is idle too; a buffer past the pinned ones and spare() leave another call's CUDA error as it was
+//      (no allocation of theirs failed);
 //   4. an engine that cuts its live state a few cells back without a checkpoint (SequenceCache::free_rewind): a
 //      prompt that leaves the live conversation within them continues there through state_rewind, one that leaves
 //      it further back from its checkpoint;
@@ -229,8 +229,7 @@ int main() {
         void* e = c.prepare();
         void* m = c.prepare_more();
         check(pinned(e) && pinned(m) && e != m,
-              "the run's buffers: the two A's checkpoints gave up between the requests (the free list's last is "
-              "pageable)");
+              "the run's buffers: the two A's checkpoints gave up between the requests (a pageable one idle too)");
         check(all(c.state, 0xB1), "... B's state from its checkpoint");
         std::vector<int64_t> a2 = tokens(1, 1000);
         const std::vector<int64_t> more = tokens(500000, 300);
