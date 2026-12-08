@@ -1,17 +1,19 @@
 // tests/core/peer_pick_test.cpp - the choice of peer access (lamina::core::peer_pick) on times measured between an
 // RTX 3090 and an RTX 5070 Ti on a CPU's lanes and an RTX 3090 behind a chipset (32 KiB and 40 MiB copies, each
-// setting of peer access against the driver's staging through host memory); --p2p's rules (parse_peer_rules) and a
-// check's lines (check_line, parse_check_line).  CPU only.
+// setting of peer access against the driver's staging through host memory); a pair's decision by its rule's mode
+// (decide_peer); --p2p's rules (parse_peer_rules) and a check's lines (check_line, parse_check_line).  CPU only.
 #include "lamina/core/peer_link.hpp"
 
 #include <cstdio>
 #include <string>
 #include <vector>
 
+using lamina::core::decide_peer;
 using lamina::core::parse_check_line;
 using lamina::core::parse_peer_rules;
 using lamina::core::peer_pick;
 using lamina::core::PeerCheck;
+using lamina::core::PeerDecision;
 using lamina::core::PeerMode;
 using lamina::core::PeerRule;
 
@@ -81,6 +83,35 @@ int main() {
     const Times slack(
         {{{10.0, 6.0}, {10.0, 6.0}}, {{10.1, 8.0}, {10.1, 8.0}}, {{10.5, 9.0}, {10.0, 6.0}}, {{7.0, 5.0}, {7.0, 5.0}}});
     check(peer_pick(slack.t, kAll, kBothWays) == 1, "1% slower at one size, faster at the other: taken");
+    // a pair's decision by its rule's mode, on the chipset pair's check with both copies of setting 1 wrong
+    using Why = PeerDecision::Why;
+    PeerCheck pc;
+    pc.done = true;
+    for (int s = 0; s < 4; ++s) {
+        pc.offered[s] = true;
+        pc.right[s] = s != 1;
+        for (int k = 0; k < 2; ++k)
+            for (int z = 0; z < 2; ++z) pc.t[s][k][z] = chipset.t[s][k][z];
+    }
+    auto decided = [&](PeerMode m, int card, bool offered, const PeerCheck* c, Why why, int pick, int shown) {
+        const PeerDecision d = decide_peer(m, card, offered, c, kBothWays);
+        return d.why == why && d.pick == pick && d.shown == shown;
+    };
+    check(decided(PeerMode::off, 0, true, &pc, Why::off, 0, 0), "off: through host memory, the check unread");
+    check(decided(PeerMode::automatic, 0, false, &pc, Why::no_access, 0, 0), "no offer: through host memory");
+    check(decided(PeerMode::automatic, 0, true, nullptr, Why::unchecked, 0, 0), "no check: through host memory");
+    PeerCheck failed_check;
+    failed_check.why = "no room";
+    check(decided(PeerMode::both, 0, true, &failed_check, Why::unchecked, 0, 0), "a failed check: host memory");
+    check(decided(PeerMode::automatic, 0, true, &pc, Why::automatic, 2, 2), "auto: the check's fastest");
+    check(decide_peer(PeerMode::automatic, 0, true, &pc, kBothWays).wrong, "a setting's wrong copies said");
+    check(decided(PeerMode::both, 0, true, &pc, Why::rule, 3, 3), "both, slower or not: the rule's");
+    check(decided(PeerMode::card, 2, true, &pc, Why::rule, 2, 2), "a card's mode: the second card's");
+    check(decided(PeerMode::card, 1, true, &pc, Why::refused, 0, 1), "a card's mode copying wrong: refused");
+    pc.offered[1] = false;
+    check(decided(PeerMode::card, 1, true, &pc, Why::refused, 0, 1) &&
+              !decide_peer(PeerMode::card, 1, true, &pc, kBothWays).wrong,
+          "a card's mode the cards do not offer: refused");
     // --p2p's rules
     std::vector<PeerRule> r;
     std::string err;

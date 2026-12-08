@@ -80,6 +80,19 @@ inline int peer_pick(const double t[4][2][2], const bool usable[4], const bool m
     return pick;
 }
 
+/// A pair's setting as setup decides it, from its rule's `mode` (in a card's mode `card`: 1 the pair's first card, 2
+/// its second), whether CUDA offers the cards peer access either way, and their check (null where none ran) for the
+/// directions `made`.  Without the offer or a check, or where the rule asks for a setting the cards cannot use, the
+/// copies go through host memory (pick 0).
+struct PeerDecision {
+    enum class Why { off, no_access, unchecked, automatic, rule, refused };
+    Why why = Why::off;
+    int pick = 0;         ///< the setting applied (PeerAccess's order; 0: the driver's staging)
+    int shown = 0;        ///< the setting a line times: the pick, else auto's fastest usable, or the one refused
+    bool wrong = false;   ///< a setting the cards offer copied wrong (an IOMMU translating their copies)
+};
+PeerDecision decide_peer(PeerMode mode, int card, bool offered, const PeerCheck* check, const bool made[2]);
+
 /// A check's line as the probe prints it and the cache keeps it: "I J SETTING OFFERED RIGHT T00 T01 T10 T11" (the
 /// cards' places, the setting's fields; times in seconds, t[direction][size]); parse_check_line adds a line's setting
 /// to `c` (false for a line it cannot read)

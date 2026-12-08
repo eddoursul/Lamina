@@ -1,5 +1,5 @@
-// src/core/peer_rules.cpp - --p2p's rules and a check's lines (peer_link.hpp): plain C++, no CUDA (peer_pick_test
-// builds it alone).
+// src/core/peer_rules.cpp - --p2p's rules, a pair's decision and a check's lines (peer_link.hpp): plain C++, no CUDA
+// (peer_pick_test builds it alone).
 #include <cctype>
 #include <cstdio>
 #include <sstream>
@@ -64,6 +64,28 @@ bool parse_peer_rules(const std::string& text, std::vector<PeerRule>& rules, std
         rules.push_back(rule_of(a, b, mode));
     }
     return true;
+}
+
+PeerDecision decide_peer(PeerMode mode, int card, bool offered, const PeerCheck* check, const bool made[2]) {
+    using Why = PeerDecision::Why;
+    PeerDecision d;
+    if (mode == PeerMode::off) return d;
+    d.why = !offered ? Why::no_access : check == nullptr || !check->done ? Why::unchecked : Why::automatic;
+    if (d.why != Why::automatic) return d;
+    bool usable[4];
+    for (int k = 0; k < 4; ++k) {
+        usable[k] = check->offered[k] && check->right[k];
+        d.wrong = d.wrong || (k > 0 && check->offered[k] && !check->right[k]);
+    }
+    if (mode == PeerMode::automatic) {
+        d.pick = peer_pick(check->t, usable, made, &d.shown);
+        d.shown = d.pick != 0 ? d.pick : d.shown;
+        return d;
+    }
+    d.shown = mode == PeerMode::both ? 3 : card;
+    d.why = usable[d.shown] ? Why::rule : Why::refused;
+    d.pick = usable[d.shown] ? d.shown : 0;
+    return d;
 }
 
 std::string check_line(int i, int j, const PeerCheck& c, int s) {

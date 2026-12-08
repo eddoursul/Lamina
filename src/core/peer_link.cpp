@@ -5,7 +5,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -412,6 +411,82 @@ std::string setting_text(int s, const std::string& first, const std::string& sec
     }
 }
 
+// setup's line of a pair after the cards' names `nf` and `ns` for decision `d`, its notices given; `what` names the
+// crossings
+std::string setup_line(const PeerDecision& d, const PeerCheck* c, const bool made[2], const std::string& nf,
+                       const std::string& ns, const std::string& what) {
+    using Why = PeerDecision::Why;
+    const std::string host = ": " + what + " go through host memory";
+    std::string line;
+    switch (d.why) {
+        case Why::off: line = "through host memory (--p2p off)"; break;
+        case Why::no_access:
+            line = "through host memory (the cards have no peer access)";
+            platform::notice(nf + " and " + ns + " have no peer access (CUDA's cudaDeviceCanAccessPeer)" + host +
+                             ", a copy out and a copy in (NVLink gives cards peer access, and drivers that offer it "
+                             "over PCIe: under Linux, for GeForce cards, a P2P-enabled open kernel module with the "
+                             "IOMMU in passthrough)");
+            break;
+        case Why::unchecked: {
+            const std::string why = c == nullptr ? std::string("not run") : c->why;
+            line = "through host memory (the check of their copies failed: " + why + ")";
+            platform::notice("the check of " + nf + "'s and " + ns + "'s peer copies failed (" + why + ")" + host +
+                             "; \"p2p\": \"off\" skips the check");
+            break;
+        }
+        case Why::automatic:
+            line = setting_text(d.pick, nf, ns) + "; auto: " +
+                   (d.pick != 0    ? times_text(*c, d.pick, made, nf, ns)
+                    : d.shown != 0 ? "peer copies no faster (" + times_text(*c, d.shown, made, nf, ns) + ")"
+                                   : std::string("no setting of peer access came back right"));
+            break;
+        case Why::rule: line = setting_text(d.pick, nf, ns) + "; --p2p: " + times_text(*c, d.pick, made, nf, ns); break;
+        case Why::refused: {
+            const std::string asked = setting_text(d.shown, nf, ns);
+            const std::string why = c->offered[d.shown] ? "its copies came back wrong" : "the cards do not offer it";
+            line = "through host memory (--p2p asks for " + asked + ": " + why + ")";
+            platform::notice("--p2p asks " + nf + " and " + ns + " for " + asked + ", but " + why + host);
+            break;
+        }
+    }
+    if (d.wrong)
+        platform::notice("peer copies between " + nf + " and " + ns +
+                         " came back wrong in a setting of their access (" +
+                         (d.pick != 0 ? "another kept" : "none kept") +
+                         "): an IOMMU translating the cards' copies is the usual cause (Linux: iommu=pt)");
+    return line;
+}
+
+// whether CUDA offers peer access between `a` and `b` either way
+bool cuda_offers(int a, int b) {
+    int ab = 0, ba = 0;
+    if (cudaDeviceCanAccessPeer(&ab, a, b) != cudaSuccess) ab = 0;
+    if (cudaDeviceCanAccessPeer(&ba, b, a) != cudaSuccess) ba = 0;
+    (void) cudaGetLastError();
+    return ab || ba;
+}
+
+// A pair setup is asked for: its cards (first the lower bus id) and the directions made (first > second, second >
+// first)
+struct Wanted {
+    int first = -1, second = -1;
+    bool made[2] = {false, false};
+};
+
+// each pair of `crossings` once, by (lower ordinal, higher)
+std::map<std::pair<int, int>, Wanted> wanted_pairs(const std::vector<std::pair<int, int>>& crossings) {
+    std::map<std::pair<int, int>, Wanted> out;
+    for (const auto& [from, to] : crossings) {
+        if (from == to || from < 0 || to < 0) continue;
+        const bool from_first = bus_of(from) <= bus_of(to);
+        Wanted& w = out[{std::min(from, to), std::max(from, to)}];
+        w.first = from_first ? from : to;
+        w.second = from_first ? to : from;
+        w.made[from_first ? 0 : 1] = true;
+    }
+    return out;
+}
+
 // a rule's card: "*" any, else the ordinal find_gpu reads it as (-1: none it names)
 int rule_card(const std::string& spec, const std::vector<GpuInfo>& gpus) {
     if (spec == "*") return -2;
@@ -490,11 +565,7 @@ void PeerLinks::check(const std::vector<int>& devices, bool again) {
             const int a = devices[i], b = devices[j];
             if (a == b || a < 0 || b < 0) continue;
             if (rule_for(s.rules, a, b, gpus, false).mode == PeerMode::off) continue;
-            int ab = 0, ba = 0;
-            if (cudaDeviceCanAccessPeer(&ab, a, b) != cudaSuccess) ab = 0;
-            if (cudaDeviceCanAccessPeer(&ba, b, a) != cudaSuccess) ba = 0;
-            (void) cudaGetLastError();
-            if (!ab && !ba) continue;   // nothing to check: setup says so
+            if (!cuda_offers(a, b)) continue;   // nothing to check: setup says so
             std::string x = bus_of(a), y = bus_of(b);
             if (x.empty() || y.empty()) continue;
             if (y < x) std::swap(x, y);
@@ -529,81 +600,18 @@ void PeerLinks::setup(const std::vector<std::pair<int, int>>& crossings, const s
     const std::lock_guard<std::mutex> lk(s.mu);
     const std::vector<GpuInfo> gpus = list_gpus();
     const OnDevice keep(-1);
-    // each pair once, with the directions made (first > second, second > first)
-    std::map<std::pair<int, int>, std::pair<State::Pair, std::array<bool, 2>>> wanted;
-    for (const auto& [from, to] : crossings) {
-        if (from == to || from < 0 || to < 0) continue;
-        const std::string bf = bus_of(from), bt = bus_of(to);
-        const bool from_first = bf <= bt;
-        auto& w = wanted[{std::min(from, to), std::max(from, to)}];
-        w.first.first = from_first ? from : to;
-        w.first.second = from_first ? to : from;
-        w.second[from_first ? 0 : 1] = true;
-    }
-    for (auto& [key, w] : wanted) {
-        State::Pair p = w.first;
-        const bool made[2] = {w.second[0], w.second[1]};
+    for (const auto& [key, w] : wanted_pairs(crossings)) {
+        State::Pair p;
+        p.first = w.first;
+        p.second = w.second;
         const std::string nf = gpu_name(p.first), ns = gpu_name(p.second);
         const PairRule rule = rule_for(s.rules, p.first, p.second, gpus, true);
-        std::string line;
-        int pick = 0;
-        if (rule.mode == PeerMode::off) {
-            line = "through host memory (--p2p off)";
-        } else {
-            int ab = 0, ba = 0;
-            if (cudaDeviceCanAccessPeer(&ab, p.first, p.second) != cudaSuccess) ab = 0;
-            if (cudaDeviceCanAccessPeer(&ba, p.second, p.first) != cudaSuccess) ba = 0;
-            (void) cudaGetLastError();
-            std::string x = bus_of(p.first), y = bus_of(p.second);
-            const auto it = s.checks.find({x, y});
-            if (!ab && !ba) {
-                line = "through host memory (the cards have no peer access)";
-                platform::notice(nf + " and " + ns + " have no peer access (CUDA's cudaDeviceCanAccessPeer): " + what +
-                                 " go through host memory, a copy out and a copy in (NVLink gives cards peer access, "
-                                 "and drivers that offer it over PCIe: under Linux, for GeForce cards, a P2P-enabled "
-                                 "open kernel module with the IOMMU in passthrough)");
-            } else if (it == s.checks.end() || !it->second.done) {
-                const std::string why = it == s.checks.end() ? std::string("not run") : it->second.why;
-                line = "through host memory (the check of their copies failed: " + why + ")";
-                platform::notice("the check of " + nf + "'s and " + ns + "'s peer copies failed (" + why +
-                                 "): " + what + " go through host memory; \"p2p\": \"off\" skips the check");
-            } else {
-                const PeerCheck& c = it->second;
-                bool usable[4];
-                bool wrong = false;
-                for (int k = 0; k < 4; ++k) {
-                    usable[k] = c.offered[k] && c.right[k];
-                    wrong = wrong || (k > 0 && c.offered[k] && !c.right[k]);
-                }
-                if (rule.mode == PeerMode::automatic) {
-                    int tried = 0;
-                    pick = peer_pick(c.t, usable, made, &tried);
-                    const int shown = pick != 0 ? pick : tried;
-                    line = setting_text(pick, nf, ns) + "; auto: " +
-                           (pick != 0    ? times_text(c, pick, made, nf, ns)
-                            : shown != 0 ? "peer copies no faster (" + times_text(c, shown, made, nf, ns) + ")"
-                                         : std::string("no setting of peer access came back right"));
-                } else {
-                    pick = rule.mode == PeerMode::both ? 3 : rule.maker == p.first ? 1 : 2;
-                    if (!usable[pick]) {
-                        line = "through host memory (--p2p asks for " + setting_text(pick, nf, ns) + ": " +
-                               (!c.offered[pick] ? "the cards do not offer it" : "its copies came back wrong") + ")";
-                        platform::notice("--p2p asks " + nf + " and " + ns + " for " + setting_text(pick, nf, ns) +
-                                         ", but " +
-                                         (!c.offered[pick] ? std::string("the cards do not offer it")
-                                                           : std::string("its copies came back wrong")) +
-                                         ": " + what + " go through host memory");
-                        pick = 0;
-                    } else {
-                        line = setting_text(pick, nf, ns) + "; --p2p: " + times_text(c, pick, made, nf, ns);
-                    }
-                }
-                if (wrong)
-                    platform::notice("peer copies between " + nf + " and " + ns + " came back wrong in a setting of " +
-                                     "their access (" + std::string(pick ? "another kept" : "none kept") +
-                                     "): an IOMMU translating the cards' copies is the usual cause (Linux: iommu=pt)");
-            }
-        }
+        const auto it = s.checks.find({bus_of(p.first), bus_of(p.second)});
+        const PeerCheck* c = it == s.checks.end() ? nullptr : &it->second;
+        const PeerDecision d = decide_peer(rule.mode, rule.maker == p.first ? 1 : 2,
+                                           rule.mode != PeerMode::off && cuda_offers(p.first, p.second), c, w.made);
+        std::string line = setup_line(d, c, w.made, nf, ns, what);
+        int pick = d.pick;
         const cudaError_t e = apply(p.first, p.second, kSettings[pick]);
         if (e != cudaSuccess) {
             line = std::string("through host memory (its peer access failed: ") + cudaGetErrorString(e) + ")";
@@ -660,26 +668,20 @@ std::vector<std::string> PeerLinks::describe(const std::vector<std::string>& bus
             const std::string& nf = cards[i].second;
             const std::string& ns = cards[j].second;
             std::string line = nf + " and " + ns + ": ";
-            if (!c.done) {
+            // (a check that did not run knows nothing of the offer: its failure is the line)
+            const PeerDecision d =
+                decide_peer(PeerMode::automatic, 0, !c.done || c.offered[1] || c.offered[2], &c, made);
+            if (d.why == PeerDecision::Why::unchecked) {
                 out.push_back(line + "not checked (" + c.why + ")");
                 continue;
             }
-            if (!c.offered[1] && !c.offered[2]) {
+            if (d.why == PeerDecision::Why::no_access) {
                 out.push_back(line + "no peer access (CUDA's cudaDeviceCanAccessPeer)");
                 continue;
             }
-            bool usable[4];
-            std::string wrong;
-            for (int k = 0; k < 4; ++k) {
-                usable[k] = c.offered[k] && c.right[k];
-                if (k > 0 && c.offered[k] && !c.right[k]) wrong += (wrong.empty() ? "" : ", ") + std::to_string(k);
-            }
-            int tried = 0;
-            const int pick = peer_pick(c.t, usable, made, &tried);
-            const int shown = pick != 0 ? pick : tried;
-            line += "auto keeps " + setting_text(pick, nf, ns);
-            if (shown != 0) line += " - " + times_text(c, shown, made, nf, ns);
-            if (!wrong.empty()) line += " (copies came back wrong in a setting: the IOMMU?)";
+            line += "auto keeps " + setting_text(d.pick, nf, ns);
+            if (d.shown != 0) line += " - " + times_text(c, d.shown, made, nf, ns);
+            if (d.wrong) line += " (copies came back wrong in a setting: the IOMMU?)";
             out.push_back(line);
         }
     return out;
