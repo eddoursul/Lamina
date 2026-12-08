@@ -108,7 +108,8 @@ struct PromptSplit::Impl {
 /// prompt path, or the stage before on its own thread) hands it each chunk's residual through SplitOut.
 struct PromptSplit::Impl::St final : public SplitOut {
     Impl* im = nullptr;
-    bool last = false;   // the model's last layers: the draft layer's prompt K/V are its work
+    St* before = nullptr;   // the stage that hands it its chunks (null: the main GPU's prompt path)
+    bool last = false;      // the model's last layers: the draft layer's prompt K/V are its work
     int dev = -1;
     int64_t at = 0, end = 0;                       // its layers
     int64_t run_p0 = 0, run_T = 0;                 // the chunk its prompt path runs (PromptSplit::on_progress)
@@ -161,6 +162,9 @@ struct PromptSplit::Impl::St final : public SplitOut {
     int64_t pushed = 0, taken = 0;   // chunks handed on, and those whose residual the stage has read
     int64_t ran_pos = -1;            // ran(): the main thread's checkpoint decisions up to there are made
     std::vector<std::pair<int64_t, void*>> ckpts;
+    // the marks of the chunk its prompt path runs, which the stage after it takes with that chunk (out_end, on this
+    // stage's thread): by then the main thread may have set the next run's
+    std::vector<std::pair<int64_t, void*>> chunk_marks;
 
     const core::QsaState& main_qsa(size_t i) const { return im->ss->qsa_states[qsa_main[i]]; }
 
@@ -421,6 +425,7 @@ struct PromptSplit::Impl::St final : public SplitOut {
         std::vector<std::pair<int64_t, void*>> inside, at_end;
         for (const auto& k : j.marks) (k.first < j.p0 + j.T ? inside : at_end).push_back(k);
         p.set_marks(inside);   // (set_marks reserved its buffers)
+        chunk_marks = j.marks;
         if (!p.run(j.tokens, j.T, j.p0, e)) {
             p.checkpoint_wait();
             return false;
@@ -542,7 +547,9 @@ struct PromptSplit::Impl::St final : public SplitOut {
         j.landed.assign(landed, landed + (T + SUB - 1) / SUB);
         j.src = src;
         j.src_dev = src_dev;
-        for (const auto& k : im->marks)
+        // the chunk's marks: the main thread hands on the main GPU's chunks while their run's are set, a stage before
+        // its own chunk (chunk_marks)
+        for (const auto& k : before != nullptr ? before->chunk_marks : im->marks)
             if (k.first > pos0 && k.first <= pos0 + T) j.marks.push_back(k);
         {
             std::lock_guard<std::mutex> lk(mu);
@@ -622,6 +629,7 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
         m.st.push_back(std::make_unique<Impl::St>());
         Impl::St& t = *m.st.back();
         t.im = &m;
+        t.before = i > 0 ? m.st[i - 1].get() : nullptr;
         t.last = i + 1 == stages.size();
         t.dev = stages[i].device;
         t.at = stages[i].first;
