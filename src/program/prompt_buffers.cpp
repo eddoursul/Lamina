@@ -73,7 +73,6 @@ bool give_back_loans(const std::vector<SlotLoan*>& loans, lamina::core::ExpertSo
         const lamina::core::OnDevice on(l->device);
         cudaDeviceSynchronize();   // the borrower's last use of the slots
         std::vector<lamina::core::ExpertCache::SlotFill> fills;
-        bool pinned = true;
         for (const auto& [i, slot] : l->lent) {
             const int64_t layer = i / n_expert, e = i % n_expert;
             const uint8_t* b = src.blob(layer, e);
@@ -82,8 +81,7 @@ bool give_back_loans(const std::vector<SlotLoan*>& loans, lamina::core::ExpertSo
                 ok = false;
                 break;
             }
-            fills.push_back({slot, b, (int64_t) lay.blob_bytes(layer)});
-            pinned = pinned && src.pinned(layer, e);
+            fills.push_back({slot, b, (int64_t) lay.blob_bytes(layer), src.pinned(layer, e)});
         }
         Back& back = backs.emplace_back();
         back.loan = l;
@@ -91,7 +89,7 @@ bool give_back_loans(const std::vector<SlotLoan*>& loans, lamina::core::ExpertSo
             err = "no stream for a loan's copies back";
             ok = false;
         }
-        ok = ok && l->cache->fill_slots(fills, pinned, back.stream, err);
+        ok = ok && l->cache->fill_slots(fills, back.stream, err);
     }
     for (Back& b : backs) {   // every loan's copies landed, a failed one's too
         const cudaError_t e = b.stream != nullptr ? cudaStreamSynchronize(b.stream) : cudaSuccess;

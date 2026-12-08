@@ -160,7 +160,7 @@ public:
     std::vector<std::pair<int32_t, int32_t>> profile;
     int64_t prefilled = 0;
     std::vector<lamina::core::ExpertCache::SlotFill> main_fill;   // the arena's experts of the profile fill, queued
-    bool main_fill_pinned = true;                                 // with the tiers' (make_tiers)
+                                                                  // with the tiers' (make_tiers)
     Drive drive;
     std::unique_ptr<std::FILE, FileClose> routing;
     std::vector<int64_t> produced;
@@ -200,7 +200,7 @@ public:
     /// `list` of `cache` (on `device`) queued on a stream of their own (fills_in_flight); false with the reason,
     /// nothing of them then in flight
     bool queue_fill(lamina::core::ExpertCache& cache, int device,
-                    const std::vector<lamina::core::ExpertCache::SlotFill>& list, bool pinned, const std::string& who,
+                    const std::vector<lamina::core::ExpertCache::SlotFill>& list, const std::string& who,
                     std::string& e);
     /// Every fill queued waited for and its first and last slots read back and compared; false with the reason
     bool land_fills(std::string& e);

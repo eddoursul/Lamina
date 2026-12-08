@@ -137,18 +137,19 @@ public:
         int32_t slot = -1;
         const uint8_t* blob = nullptr;
         int64_t bytes = 0;
+        bool pinned = false;   ///< the blob in pinned host memory: sent with the other pinned ones as one submission
     };
 
     /// The device address of one slot.
     uint8_t* device_slot(int32_t slot);
     const uint8_t* device_slot(int32_t slot) const;
 
-    /// The fills queued on `stream` as one submission where every blob is `pinned` (copy_runs), else a copy each;
+    /// The fills queued on `stream`, those of pinned blobs as one submission and the others a copy each (copy_runs);
     /// nothing waits for them: a kernel or verify_slot reads the slots once the stream has passed them (verify_slot's
     /// legacy stream is not ordered against a `cudaStreamNonBlocking` one).  False before any copy where a slot is
     /// outside the arena, a blob is null or larger than its slot (slot_room), rather than writing past it; false with
     /// the runtime's error where a copy is refused (those before it queued).
-    bool fill_slots(const std::vector<SlotFill>& fills, bool pinned, void* stream, std::string& err);
+    bool fill_slots(const std::vector<SlotFill>& fills, void* stream, std::string& err);
 
     /// Reads `bytes` of `slot` (0: its room) back to the host and compares them to `host_blob`, byte for byte.
     /// **THE ONLY THING THAT SAYS THE CACHE HOLDS THE EXPERT IT CLAIMS TO.**  A slot table that is right about

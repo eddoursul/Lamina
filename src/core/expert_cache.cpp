@@ -380,17 +380,17 @@ bool copy_runs(void* const* dst, const void* const* src, const size_t* bytes, si
     return true;
 }
 
-bool ExpertCache::fill_slots(const std::vector<SlotFill>& fills, bool pinned, void* stream, std::string& err) {
-    std::vector<void*> dst(fills.size());
-    std::vector<const void*> src(fills.size());
-    std::vector<size_t> n(fills.size());
-    for (size_t i = 0; i < fills.size(); ++i) {
-        const SlotFill& f = fills[i];
-        dst[i] = device_slot(f.slot);
-        if (dst[i] == nullptr || f.blob == nullptr) {
-            err = dst[i] == nullptr ? "ExpertCache::fill_slots: slot " + std::to_string(f.slot) + " is outside 0.." +
-                                          std::to_string(slots_ - 1)
-                                    : std::string("ExpertCache::fill_slots: a host blob is null");
+bool ExpertCache::fill_slots(const std::vector<SlotFill>& fills, void* stream, std::string& err) {
+    // [1] the pinned blobs' copies, [0] the others'
+    std::vector<void*> dst[2];
+    std::vector<const void*> src[2];
+    std::vector<size_t> n[2];
+    for (const SlotFill& f : fills) {
+        uint8_t* const d = device_slot(f.slot);
+        if (d == nullptr || f.blob == nullptr) {
+            err = d == nullptr ? "ExpertCache::fill_slots: slot " + std::to_string(f.slot) + " is outside 0.." +
+                                     std::to_string(slots_ - 1)
+                               : std::string("ExpertCache::fill_slots: a host blob is null");
             return false;
         }
         const int64_t room = slot_room(f.slot);
@@ -399,12 +399,17 @@ bool ExpertCache::fill_slots(const std::vector<SlotFill>& fills, bool pinned, vo
                   std::to_string(f.slot) + ", which holds " + std::to_string(room);
             return false;
         }
-        src[i] = f.blob;
-        n[i] = (size_t) (f.bytes > 0 ? f.bytes : room);
+        const int k = f.pinned ? 1 : 0;
+        dst[k].push_back(d);
+        src[k].push_back(f.blob);
+        n[k].push_back((size_t) (f.bytes > 0 ? f.bytes : room));
     }
-    if (copy_runs(dst.data(), src.data(), n.data(), fills.size(), pinned, stream)) return true;
-    err = std::string("ExpertCache::fill_slots: ") + cudaGetErrorString(cudaGetLastError());
-    return false;
+    for (int k = 1; k >= 0; --k)
+        if (!dst[k].empty() && !copy_runs(dst[k].data(), src[k].data(), n[k].data(), dst[k].size(), k == 1, stream)) {
+            err = std::string("ExpertCache::fill_slots: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    return true;
 }
 
 bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {

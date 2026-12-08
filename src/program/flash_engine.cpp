@@ -1346,7 +1346,6 @@ int FlashEngine::fill_cache() {
         const int64_t want = std::min<int64_t>((int64_t) profile.size(), xcache.slots());
         std::vector<std::array<int32_t, 3>> from_model;   // (slot, layer, expert): only in VRAM, read from the model
         std::vector<lamina::core::ExpertCache::SlotFill> fills;   // the others, from the arena
-        bool pinned = true;
         for (int64_t i = 0; i < want; ++i) {
             const auto [l, e] = profile[(size_t) i];
             const int32_t slot = xcache.admit(l, e);
@@ -1362,8 +1361,7 @@ int FlashEngine::fill_cache() {
                              (long long) i);
                 return 1;
             }
-            fills.push_back({slot, b, (int64_t) xlay.blob_bytes(l)});
-            pinned = pinned && srcp->pinned(l, e);
+            fills.push_back({slot, b, (int64_t) xlay.blob_bytes(l), srcp->pinned(l, e)});
         }
         if (!fill_from_model(xcache, rv.main_gpu, from_model, err)) {
             std::fprintf(stderr, "lamina: the VRAM-only experts: %s\n", err.c_str());
@@ -1397,7 +1395,6 @@ int FlashEngine::fill_cache() {
         // the arena's experts: queued with the tiers' (make_tiers), once the residency table is up (a copy queued
         // after them waits on the card's copy engine)
         main_fill = std::move(fills);
-        main_fill_pinned = pinned;
         mem_mark("the profile fill");
         std::fprintf(stderr, "lamina: the profile fills %lld of %lld slots\n", (long long) prefilled, (long long) want);
     }
@@ -1497,7 +1494,7 @@ int FlashEngine::make_tiers() {
         return 2;
     }
     // the main GPU's fill in flight while the tiers are made and filled (land_fills, below)
-    if (!queue_fill(xcache, rv.main_gpu, main_fill, main_fill_pinned, "the main GPU", err)) {
+    if (!queue_fill(xcache, rv.main_gpu, main_fill, "the main GPU", err)) {
         std::fprintf(stderr, "lamina: the profile fill: %s\n", err.c_str());
         return 1;
     }
@@ -1610,7 +1607,6 @@ int FlashEngine::make_tiers() {
                 }
                 std::vector<std::array<int32_t, 3>> from_model;   // (slot, layer, expert): only in this GPU's VRAM
                 std::vector<lamina::core::ExpertCache::SlotFill> fills;   // the others, from the arena
-                bool pinned = true;
                 for (size_t i = 0; ok && i < pre.size(); ++i) {
                     const auto [l, e] = pre[i];
                     const int32_t slot = gp.cache().admit(l, e);
@@ -1624,8 +1620,7 @@ int FlashEngine::make_tiers() {
                     if (!ok)
                         err = slot == lamina::core::kNotResident ? "its cache holds fewer slots than its experts"
                                                                  : "the arena has no blob of one of its experts";
-                    fills.push_back({slot, b, (int64_t) lay.blob_bytes(l)});
-                    pinned = pinned && srcp->pinned(l, e);
+                    fills.push_back({slot, b, (int64_t) lay.blob_bytes(l), srcp->pinned(l, e)});
                 }
                 ok = ok && fill_from_model(gp.cache(), dev, from_model, err);
                 for (size_t k = 0; ok && k < own.size(); ++k)
@@ -1639,7 +1634,7 @@ int FlashEngine::make_tiers() {
                          verify_from_model(gp.cache(), (int32_t) own.size() - 1, own.back().first, own.back().second,
                                            err);
                 // the arena's experts: their copies land beside the other GPUs' (land_fills, below)
-                ok = ok && queue_fill(gp.cache(), dev, fills, pinned, std::string("the ") + kTierName[t] + " GPU", err);
+                ok = ok && queue_fill(gp.cache(), dev, fills, std::string("the ") + kTierName[t] + " GPU", err);
             }
             if (ok) {
                 ts.res.assign((size_t) (g.n_layers * g.n_expert), lamina::core::kNotResident);
@@ -1972,8 +1967,8 @@ bool FlashEngine::verify_from_model(lamina::core::ExpertCache& cache, int32_t sl
 // what they read.
 
 bool FlashEngine::queue_fill(lamina::core::ExpertCache& cache, int device,
-                             const std::vector<lamina::core::ExpertCache::SlotFill>& list, bool pinned,
-                             const std::string& who, std::string& e) {
+                             const std::vector<lamina::core::ExpertCache::SlotFill>& list, const std::string& who,
+                             std::string& e) {
     if (list.empty()) return true;
     const lamina::core::OnDevice on(device);
     if (!on.ok) {
@@ -1992,7 +1987,7 @@ bool FlashEngine::queue_fill(lamina::core::ExpertCache& cache, int device,
         return false;
     }
     if (fills_in_flight.v.empty()) fills_in_flight.t0 = Clock::now();
-    if (!cache.fill_slots(list, pinned, f.stream, e)) {
+    if (!cache.fill_slots(list, f.stream, e)) {
         (void) cudaStreamSynchronize(f.stream);   // those queued before the refusal
         e = who + ": " + e;
         return false;
