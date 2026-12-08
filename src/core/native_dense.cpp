@@ -113,14 +113,6 @@ struct Pending {
     FileUpload job;   // its bytes in their shard (`dev` set once allocated)
 };
 
-/// Each shard of `model` to read at offsets (through the file cache); false with why in `err`
-bool shard_files(const lamina::GgufModel& model, std::vector<lamina::platform::FileAt>& files, std::string& err) {
-    files = std::vector<lamina::platform::FileAt>(model.size());
-    for (size_t s = 0; s < model.size(); ++s)
-        if (!files[s].open(model.shard(s).path(), false, err)) return false;
-    return true;
-}
-
 /// The names of the tensors of the model of `shards` that `take(tensor, the trunk's layer count)` takes, into `out`;
 /// false with the error, `what` naming the caller
 template <class Take>
@@ -168,7 +160,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         if (!err.empty()) return false;
         const int64_t n_layers = trunk_layers(model.meta());
         std::vector<lamina::platform::FileAt> files;
-        if (!shard_files(model, files, err)) return false;
+        if (!shard_readers(model, files, err)) return false;
         for (size_t s = 0; s < model.size(); ++s) {
             const lamina::GgufFile& gguf = model.shard(s);
             for (const auto& tensor : gguf.tensors()) {
@@ -276,7 +268,7 @@ bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std:
         // the matrices read from their shards (a read's pages come from the file cache in large pieces; the mapping's
         // come a fault at a time)
         std::vector<lamina::platform::FileAt> files;
-        if (!shard_files(model, files, err)) return false;
+        if (!shard_readers(model, files, err)) return false;
         DeviceBuffer data;
         if (!alloc_all(data, room, false, "hc q8", jobs.size(), err)) return false;
         auto* base = data.as<uint8_t>();

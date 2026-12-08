@@ -426,18 +426,20 @@ bool MtpDrafter::load_file(const std::string& path, const ModelGeometry& g, uint
             err = "mtp: the experts' blocks do not make the expert layout's blobs";
             return false;
         }
-        const uint8_t* gsrc = f->tensor_data(*gu);
-        const uint8_t* dsrc = f->tensor_data(*dn);
+        // read from the file (the mapping's pages come a fault at a time): as stored into the blob, or Q2_0 rows
+        // through a thread's buffer
+        lamina::platform::FileAt file;
+        if (!file.open(path, false, err)) return false;
+        const uint64_t g_at = f->data_start() + gu->offset, d_at = f->data_start() + dn->offset;
         const bool ok = put_experts(
             E,
-            [&](size_t e, uint8_t* blob, std::string&) {
-                const uint8_t *ge = gsrc + e * gu_e, *de = dsrc + e * dn_e;
-                if (q2) {
-                    q2_blob(ge, de, blob);
-                } else {
-                    std::memcpy(blob, ge, gu_e);
-                    std::memcpy(blob + gu_e, de, dn_e);
-                }
+            [&](size_t e, uint8_t* blob, std::string& why) {
+                thread_local std::vector<uint8_t> src;
+                if (q2) src.resize((size_t) blob_);
+                uint8_t* at = q2 ? src.data() : blob;
+                if (!file.read(g_at + e * gu_e, at, gu_e, why) || !file.read(d_at + e * dn_e, at + gu_e, dn_e, why))
+                    return false;
+                if (q2) q2_blob(at, at + gu_e, blob);
                 return true;
             },
             err);
@@ -629,22 +631,27 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
             err = "mtp: the MTP block's experts' blocks do not make the expert layout's blobs";
             return false;
         }
-        const uint8_t *gs = m->shard(sg).tensor_data(*tg), *us = m->shard(su).tensor_data(*tu),
-                      *ds = m->shard(sd).tensor_data(*td);
+        // read from the shards (the mapping's pages come a fault at a time): as stored into the blob, or through a
+        // thread's buffer as Q8_0 rows
+        std::vector<lamina::platform::FileAt> files;
+        if (!shard_readers(*m, files, err)) return false;
+        const uint64_t g_at = m->shard(sg).data_start() + tg->offset, u_at = m->shard(su).data_start() + tu->offset,
+                       d_at = m->shard(sd).data_start() + td->offset;
         const bool ok = put_experts(
             E,
             [&](size_t e, uint8_t* blob, std::string& why) {   // (on the upload's threads: an expert each)
-                if (q8_experts) {
-                    if (!q8_0_rows(tg->type, gs + e * g_e, (int64_t) F, (int64_t) N, blob) ||
-                        !q8_0_rows(tu->type, us + e * g_e, (int64_t) F, (int64_t) N, blob + g_b) ||
-                        !q8_0_rows(td->type, ds + e * d_e, (int64_t) N, (int64_t) F, blob + 2 * g_b)) {
-                        why = "mtp: the MTP block's experts cannot be made Q8_0 rows";
-                        return false;
-                    }
-                } else {
-                    std::memcpy(blob, gs + e * g_e, g_e);
-                    std::memcpy(blob + g_e, us + e * g_e, g_e);
-                    std::memcpy(blob + 2 * g_e, ds + e * d_e, d_e);
+                thread_local std::vector<uint8_t> src;
+                if (q8_experts) src.resize((size_t) (2 * g_e + d_e));
+                uint8_t* at = q8_experts ? src.data() : blob;
+                if (!files[sg].read(g_at + e * g_e, at, g_e, why) ||
+                    !files[su].read(u_at + e * g_e, at + g_e, g_e, why) ||
+                    !files[sd].read(d_at + e * d_e, at + 2 * g_e, d_e, why))
+                    return false;
+                if (q8_experts && (!q8_0_rows(tg->type, at, (int64_t) F, (int64_t) N, blob) ||
+                                   !q8_0_rows(tu->type, at + g_e, (int64_t) F, (int64_t) N, blob + g_b) ||
+                                   !q8_0_rows(td->type, at + 2 * g_e, (int64_t) N, (int64_t) F, blob + 2 * g_b))) {
+                    why = "mtp: the MTP block's experts cannot be made Q8_0 rows";
+                    return false;
                 }
                 return true;
             },

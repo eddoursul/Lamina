@@ -79,6 +79,8 @@ struct FileUpload {
 /// upload_parallel's way, each piece read from its file straight into a thread's staging: a mapping's pages come a
 /// fault at a time, which took the upload twice as long or more from the file cache here.
 bool upload_files(const std::vector<FileUpload>& jobs, const char* what, std::string& err);
+/// Each shard of `model` to read at offsets (FileAt, through the file cache) as `files`; false with why in `err`
+bool shard_readers(const lamina::GgufModel& model, std::vector<lamina::platform::FileAt>& files, std::string& err);
 /// Piece i of upload_filled written into `stage`; false with why in `why`.  Called from several threads at once.
 using UploadFill = std::function<bool(size_t i, uint8_t* stage, std::string& why)>;
 /// `n` pieces of `bytes` bytes at `dev`, `dev` + bytes, ... on the current device, upload_parallel's way, each one

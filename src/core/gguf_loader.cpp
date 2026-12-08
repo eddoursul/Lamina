@@ -169,6 +169,13 @@ bool upload_files(const std::vector<FileUpload>& jobs, const char* what, std::st
     return upload_jobs(jobs, read, what, err);
 }
 
+bool shard_readers(const lamina::GgufModel& model, std::vector<lamina::platform::FileAt>& files, std::string& err) {
+    files = std::vector<lamina::platform::FileAt>(model.size());
+    for (size_t s = 0; s < model.size(); ++s)
+        if (!files[s].open(model.shard(s).path(), false, err)) return false;
+    return true;
+}
+
 bool upload_filled(void* dev, size_t n, uint64_t bytes, const UploadFill& fill, const char* what, std::string& err) {
     return upload_pieces(
         n, bytes,
