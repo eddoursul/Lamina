@@ -199,7 +199,8 @@ struct PromptSplit::Impl::St final : public SplitOut {
         const core::OnDevice keep(-1);
         if (peer) {
             // one copy each, on the stream of the card that makes it (its context has the other's memory: a copy on
-            // the other card's stream the driver would stage through host memory), behind the writer's work so far;
+            // the other card's stream the driver would stage through host memory), behind the writer's work so far
+            // and the reader's (its own writes to the runs' destinations: `begin` zeroes a stage's copies on cp2);
             // the reader's stream after them, and the writer's next writes to the runs' sources after their reads
             const int wdev = in ? im->main : dev, rdev = in ? dev : im->main;
             cudaStream_t ws = in ? back : cp2, rs = in ? cp2 : back;
@@ -210,8 +211,11 @@ struct PromptSplit::Impl::St final : public SplitOut {
             cudaStream_t ms = here ? cpx : (in ? ws : rs);
             cudaSetDevice(wdev);
             cudaEventRecord(wev, ws);   // the writer's work so far
+            cudaSetDevice(rdev);
+            cudaEventRecord(rev, rs);   // the reader's
             cudaSetDevice(maker);
             if (ms != ws) cudaStreamWaitEvent(ms, wev, 0);
+            if (ms != rs) cudaStreamWaitEvent(ms, rev, 0);
             for (const Run& r : runs)
                 if (r.bytes > 0) cudaMemcpyPeerAsync(r.dst, rdev, r.src, wdev, (size_t) r.bytes, ms);
             // the maker's side's event after the copies, on their stream (its other streams go on: the residual's
