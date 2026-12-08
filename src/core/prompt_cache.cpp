@@ -84,7 +84,7 @@ void SequenceCache::drop_file(DiskFile* f) {
     delete f;
 }
 
-bool SequenceCache::disk_room(uint64_t bytes, const Seq* keep, uint64_t outside) {
+bool SequenceCache::disk_room(uint64_t bytes, const Seq* keep, uint64_t outside, uint64_t before) {
     uint64_t phys = disk_->room(), kept = live_files() + outside;
     auto short_of = [&] {
         return parked_.disk_bytes() + ahead_files() + kept + bytes > disk_->budget() || bytes > phys;
@@ -109,7 +109,7 @@ bool SequenceCache::disk_room(uint64_t bytes, const Seq* keep, uint64_t outside)
     const uint64_t room = phys == UINT64_MAX ? UINT64_MAX : parked_.disk_bytes() + phys;
     const uint64_t limit = std::min(disk_->budget() > kept ? disk_->budget() - kept : 0, room);
     std::vector<Seq> gone;
-    if (!parked_.make_disk_room(bytes, limit, gone)) return false;
+    if (!parked_.make_disk_room(bytes, limit, gone, before)) return false;
     for (Seq& s : gone) {
         std::fprintf(stderr, "lamina serve: prompt cache: a parked conversation of %zu cells evicted from the disk\n",
                      s.tokens.size());
@@ -332,6 +332,9 @@ uint64_t SequenceCache::live_files() const {
 }
 
 void SequenceCache::evict(std::vector<Seq>& evicted, const char* why) {
+    // (a tier that holds some of them keeps the most recently used, the others let go unwritten: written first, an
+    // older one's room would evict a newer one just written)
+    std::sort(evicted.begin(), evicted.end(), [](const Seq& a, const Seq& b) { return a.stamp > b.stamp; });
     uint64_t rest = 0;   // the files written ahead of those still to go
     for (const Seq& s : evicted) rest += s.file ? disk_->bytes(*s.file) : 0;
     for (Seq& s : evicted) {
@@ -352,7 +355,7 @@ void SequenceCache::evict_one(Seq&& s, const char* why, uint64_t others) {
         const uint64_t ahead = s.file ? disk_->bytes(*s.file) : 0;
         const int64_t from = file_from(s.file.get(), s.kv_cells);
         const uint64_t need = ahead_need(s, from);
-        const bool room = disk_room(need, nullptr, ahead + others) && (s.file || (s.file = new_file()));
+        const bool room = disk_room(need, nullptr, ahead + others, s.stamp) && (s.file || (s.file = new_file()));
         if (room) kv_settle();
         if (room && kv_complete(s.kv.get()) &&
             (from >= s.kv_cells || disk_put_copy(*s.file, from, s.kv_cells, s.kv.get(), s.kv_cells)) &&

@@ -19,7 +19,9 @@
 //   8. copies an engine keeps on its device (kv_in_ram: Inkling 2's lots): none written ahead or completed for it
 //      (a conversation in turns would come back through RAM); the park that evicts one completes it for the tier,
 //      and it comes back whole; where the RAM above the reserve would not take its cells, or below the reserve
-//      (shed), it is let go uncompleted.
+//      (shed), it is let go uncompleted;
+//   9. a park that evicts two conversations to a tier that holds one: the more recently used one stays there, the
+//      other is let go without being written (its file would only have taken the other's room).
 #include "lamina/core/prompt_cache.hpp"
 
 #include <algorithm>
@@ -49,6 +51,7 @@ constexpr int64_t kRow = 16;    // a cell's bytes
 constexpr int64_t kUnit = 64;   // a range's start a multiple of it (a conversation's end need not be)
 constexpr int64_t kMaxCells = 8192;
 constexpr int64_t kA = 3000, kB = 2000, kC = 1500, kD = 1000;   // the conversations' cells
+constexpr int64_t kE = 1100, kF = 4500;   // (9: two of kE leave the park for one of kF, Wide's tier holds one)
 // the park holds A and B with a checkpoint each, not C beside them
 constexpr uint64_t kPark = (uint64_t) (kA + kB) * kRow + 2 * kCkptBytes + 1000;
 
@@ -296,6 +299,22 @@ int main() {
               "   A, whose cells the RAM above the reserve would not take, is let go uncompleted");
         f.ram_spare = [] { return int64_t(-1); };
         check(f.shed() == 1 && f.completes == 0 && f.state().disk == 0, "   and below the reserve shed() lets B go so");
+    }
+    {
+        Wide f;
+        std::string msg;
+        check(f.open_disk(dir, kSmallTier, msg), "a tier that holds one of two conversations opens");
+        const std::vector<int64_t> x = tokens(50000, kE), y = tokens(60000, kE), z = tokens(70000, kF);
+        std::vector<int64_t> y2 = y;
+        y2.push_back(7);
+        f.run(x);
+        f.run(y);   // X parked
+        f.run(z);   // Y parked beside it
+        f.run(d);   // Z parked: X and Y leave the RAM
+        const SequenceCache::State s = f.state();
+        check(s.disk == 1 && s.evictions == 1 && f.completes == 1 && f.packed == kE,
+              "9. a park that evicts two to a tier that holds one: one written, the other let go");
+        check(f.run(y2) == kE && f.bad_loads == 0, "   the more recently used one, which comes back whole");
     }
     std::filesystem::remove_all(root, ec);
     std::printf(g_fail == 0 ? "all ok\n" : "%d failed\n", g_fail);

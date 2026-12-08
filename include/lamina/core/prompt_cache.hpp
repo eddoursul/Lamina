@@ -356,9 +356,9 @@ private:
     const Seq& live() const { return lives_[(size_t) cur_]; }
 
     // ---- the disk tier (lamina/core/disk_tier.hpp: its folder, its stage, the files)
-    /// The conversations the park evicts from RAM (`why`, for the log), in turn: to the disk tier where it has room
-    /// for one (what a file written ahead lacks), readmitted there, else gone; the files written ahead of the ones
-    /// after it count as the tier's meanwhile.
+    /// The conversations the park evicts from RAM (`why`, for the log), the most recently used first: to the disk
+    /// tier where it has room for one (what a file written ahead lacks) without a more recently used one's going,
+    /// readmitted there, else gone; the files written ahead of the ones after it count as the tier's meanwhile.
     void evict(std::vector<Seq>& evicted, const char* why);
     void evict_one(Seq&& s, const char* why, uint64_t others);
     /// Whether `s`'s file, written from its copy in RAM, lacks a cell or a checkpoint (none: all).
@@ -395,9 +395,9 @@ private:
     /// Room on the disk tier for `bytes` more: within its budget and the disk's free space above its floor beside
     /// the files there (and `outside`'s, a file of neither the park nor the sessions: an evicted conversation's,
     /// written ahead), the files written ahead leaving first, then the cells of the files the sessions keep (but
-    /// `keep`'s, which a park appends to), then the least recently used parked files.  fit_lives: the sessions' files
-    /// within what the parked ones leave.
-    bool disk_room(uint64_t bytes, const Seq* keep = nullptr, uint64_t outside = 0);
+    /// `keep`'s, which a park appends to), then the least recently used parked files (of those used before `before`
+    /// alone: ConversationCache::make_disk_room).  fit_lives: the sessions' files within what the parked ones leave.
+    bool disk_room(uint64_t bytes, const Seq* keep = nullptr, uint64_t outside = 0, uint64_t before = UINT64_MAX);
     void fit_lives();
     std::unique_ptr<DiskFile, FileFree> new_file();
     void drop_file(DiskFile* f);

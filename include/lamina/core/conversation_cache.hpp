@@ -378,16 +378,17 @@ public:
     }
 
     /// Room on the disk tier for a file of `incoming` bytes beside the files there, all of them within `limit`:
-    /// the least recently used file of a conversation that lends nothing leaves until it fits.  The evicted
+    /// the least recently used file of a conversation that lends nothing leaves until it fits, of those used before
+    /// `before` alone (a stamp: a conversation the RAM gives up takes no more recently used one's room).  The evicted
     /// conversations move to `evicted` (the caller frees them and their files).  false, with nothing evicted: it
     /// would not fit even so.
-    bool make_disk_room(uint64_t incoming, uint64_t limit, std::vector<Seq>& evicted) {
+    bool make_disk_room(uint64_t incoming, uint64_t limit, std::vector<Seq>& evicted, uint64_t before = UINT64_MAX) {
         if (incoming > limit) return false;
         std::vector<size_t> victims;
         uint64_t held = disk_bytes();
         while (held + incoming > limit) {
             const size_t pick = oldest(victims, true);
-            if (pick == entries_.size()) return false;
+            if (pick == entries_.size() || entries_[pick].stamp >= before) return false;
             victims.push_back(pick);
             held -= entries_[pick].disk_bytes;
         }
