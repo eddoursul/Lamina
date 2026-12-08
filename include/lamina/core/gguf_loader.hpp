@@ -79,7 +79,7 @@ public:
     /// Every tensor `want` takes, read in large pieces into host memory (read_slices on `threads` threads, past the
     /// OS file cache with `uncached`): a copy out of the mapping faults its pages in a few at a time.  Without the
     /// host memory for them (more than the RAM the system has available, or refused), the mapping's (true); false when
-    /// a read fails.
+    /// a read fails.  A read-ahead before is dropped first.
     bool read_ahead(const std::function<bool(const std::string&)>& want, int threads, bool uncached, std::string& e);
     /// The read-ahead freed (the mapping's from here)
     void drop_ahead();

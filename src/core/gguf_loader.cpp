@@ -172,6 +172,7 @@ bool upload_filled(void* dev, size_t n, uint64_t bytes, const UploadFill& fill, 
 
 bool GgufLoader::read_ahead(const std::function<bool(const std::string&)>& want, int threads, bool uncached,
                             std::string& e) {
+    drop_ahead();   // (a read-ahead before: its buffer goes, and its tensors are the mapping's unless read again)
     std::vector<lamina::platform::SliceRun> runs;
     std::vector<std::pair<const lamina::TensorInfo*, uint64_t>> at;
     uint64_t total = 0;

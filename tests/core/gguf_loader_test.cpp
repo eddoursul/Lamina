@@ -1,12 +1,12 @@
 // tests/core/gguf_loader_test.cpp - gguf_loader.hpp over a synthetic GGUF: a tensor found by name (a missing one ends
-// the run: Fatal), its bytes from the mapping and from the read-ahead alike, its values as floats (F32 as stored, BF16
-// and F16 widened, Q8_0 scaled; another type refused), an expert's stride in whole blocks of both its types; with a GPU
-// its bytes on the device with kWeightPad zero bytes after them, and upload_parallel's copies, the weights one after
-// another in the arena's range (WeightArena, where the device has virtual memory management); upload_parallel's and
-// upload_filled's copies through pinned staging and through pageable staging (LAMINA_UPLOAD_PAGEABLE: as where the
-// driver pins no more), and a fill's refusal; the default stream's zeros written first (cudaMemset, dzero) landing
-// before an upload's bytes or a non-blocking stream's copy.  CPU only without a GPU (that part skipped); under a
-// second.
+// the run: Fatal), its bytes from the mapping and from the read-ahead alike (a second one dropping the first's), its
+// values as floats (F32 as stored, BF16 and F16 widened, Q8_0 scaled; another type refused), an expert's stride in
+// whole blocks of both its types; with a GPU its bytes on the device with kWeightPad zero bytes after them, and
+// upload_parallel's copies, the weights one after another in the arena's range (WeightArena, where the device has
+// virtual memory management); upload_parallel's and upload_filled's copies through pinned staging and through pageable
+// staging (LAMINA_UPLOAD_PAGEABLE: as where the driver pins no more), and a fill's refusal; the default stream's zeros
+// written first (cudaMemset, dzero) landing before an upload's bytes or a non-blocking stream's copy.  CPU only without
+// a GPU (that part skipped); under a second.
 #include "gguf_fixture.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/gguf_loader.hpp"
@@ -240,6 +240,11 @@ int main() {
                   ld.host("f32.weight") == model.shard(0).tensor_data(*model.find("f32.weight")),
               "a read-ahead tensor's bytes are its copy's, another's the mapping's");
         bytes_and_floats("from the read-ahead");
+        // read ahead again, f16 left out: its bytes the mapping's, not the first read-ahead's (freed by the second)
+        const bool again = ld.read_ahead([](const std::string& name) { return name == "q8.weight"; }, 2, false, err);
+        check(again && ld.host("f16.weight") == mapped &&
+                  ld.host("q8.weight") != model.shard(0).tensor_data(*model.find("q8.weight")),
+              "read ahead again: the tensors it leaves out the mapping's, its own its copy's");
         ld.drop_ahead();
         check(ld.host("f16.weight") == mapped, "dropped: the mapping's again");
 
