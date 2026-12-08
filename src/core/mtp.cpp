@@ -726,7 +726,10 @@ bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uin
     //      (the ggml type ids of gate/up and down), or without it the Q2_0 blob layout of cpu/expert.hpp
     {
         int gu = GgmlType::Q2_0, dn = GgmlType::Q2_0;
-        if (std::ifstream fmt(dir + "/experts.txt"); fmt) fmt >> gu >> dn;
+        if (std::ifstream fmt(dir + "/experts.txt"); fmt && !(fmt >> gu >> dn)) {
+            err = "mtp: " + dir + "/experts.txt does not hold the experts' two ggml type ids";
+            return false;
+        }
         if (!set_experts(gu, dn, g, err)) return false;
         const uint64_t bytes = (uint64_t) g.n_expert * blob_;
         const std::string path = dir + "/experts.bin";
@@ -754,10 +757,13 @@ bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uin
     }
     // ---- the draft head's token ids, when tools/draft_vocab.py wrote them (none: the whole head)
     std::vector<uint8_t> raw;
-    if (lamina::platform::read_whole_file(dir + "/draft_vocab.bin", raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
-        dvocab_ids_.resize(raw.size() / 4);
-        std::memcpy(dvocab_ids_.data(), raw.data(), raw.size());
+    if (!lamina::platform::read_whole_file(dir + "/draft_vocab.bin", raw)) return true;
+    if (raw.empty() || raw.size() % sizeof(int32_t) != 0) {
+        err = "mtp: " + dir + "/draft_vocab.bin is not whole 32-bit token ids";
+        return false;
     }
+    dvocab_ids_.resize(raw.size() / sizeof(int32_t));
+    std::memcpy(dvocab_ids_.data(), raw.data(), raw.size());
     return true;
 }
 
