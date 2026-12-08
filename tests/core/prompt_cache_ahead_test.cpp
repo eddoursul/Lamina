@@ -1,6 +1,7 @@
-// tests/core/prompt_cache_ahead_test.cpp - the prompt cache's files written ahead (SequenceCache::write_ahead,
-// prompt_cache.hpp) on an engine stand-in whose "device" holds the cells on the host and whose state at a position
-// records that position and its cells' checksum, a disk tier in a folder of the system's temporary one (CPU only):
+// tests/core/prompt_cache_ahead_test.cpp - the prompt cache's files on the disk tier, written ahead
+// (SequenceCache::write_ahead, prompt_cache.hpp) or at a park or an eviction, on an engine stand-in whose "device"
+// holds the cells on the host and whose state at a position records that position and its cells' checksum, a disk tier
+// in a folder of the system's temporary one (CPU only):
 //
 //   1. no park would evict a conversation: nothing to write;
 //   2. one that would: its file written a step at a time, its cells (a block) and then its checkpoint, it staying
@@ -21,7 +22,9 @@
 //      and it comes back whole; where the RAM above the reserve would not take its cells, or below the reserve
 //      (shed), it is let go uncompleted;
 //   9. a park that evicts two conversations to a tier that holds one: the more recently used one stays there, the
-//      other is let go without being written (its file would only have taken the other's room).
+//      other is let go without being written (its file would only have taken the other's room);
+//  10. (Windows) a park whose copy the RAM does not give (a job's commit limit) goes to the disk tier, and the
+//      conversation comes back from its file whole.
 #include "lamina/core/prompt_cache.hpp"
 
 #include <algorithm>
@@ -32,6 +35,18 @@
 #include <string>
 #include <system_error>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+// (windows.h first)
+#include <psapi.h>
+#endif
 
 using lamina::core::ImgKey;
 using lamina::core::SequenceCache;
@@ -134,6 +149,31 @@ protected:
     }
 };
 constexpr uint64_t kSmallTier = uint64_t(128) << 20;   // (the least a tier opens with: its stage's two halves)
+
+/// The same, its copies in RAM of a MiB a cell (their first bytes the cells, as the stand-in's), on the disk as narrow
+/// as on its device: a conversation of kD cells asks the RAM for a GiB
+class Big : public Fake {
+public:
+    Big() : Fake(1, uint64_t(64) << 30) {}
+
+protected:
+    uint64_t kv_bytes(int64_t cells) const override { return (uint64_t) cells << 20; }
+    uint64_t kv_range_bytes(int64_t lo, int64_t held) const override { return (uint64_t) ((held - lo) * kRow); }
+};
+
+#if defined(_WIN32)
+/// The process's committed memory held to what it commits now and `more` (a job of its own; 0: no limit again)
+bool limit_commit(uint64_t more) {
+    static const HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    static bool in = job != nullptr && AssignProcessToJobObject(job, GetCurrentProcess());
+    PROCESS_MEMORY_COUNTERS_EX m{};
+    if (!in || !GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*) &m, sizeof m)) return false;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+    li.BasicLimitInformation.LimitFlags = more > 0 ? JOB_OBJECT_LIMIT_PROCESS_MEMORY : 0;
+    li.ProcessMemoryLimit = (SIZE_T) (m.PrivateUsage + more);
+    return SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li) != 0;
+}
+#endif
 
 /// The same, a parked copy's cells left on the "device" (Inkling 2's lots): its buffer counts as holding none of them
 /// until kv_complete brings them in (the stand-in writes them at once, so that a return reads them)
@@ -316,6 +356,22 @@ int main() {
               "9. a park that evicts two to a tier that holds one: one written, the other let go");
         check(f.run(y2) == kE && f.bad_loads == 0, "   the more recently used one, which comes back whole");
     }
+#if defined(_WIN32)
+    {
+        Big f;
+        std::string msg;
+        check(f.open_disk(dir, uint64_t(1) << 30, msg), "a tier beside a park of a MiB a cell opens");
+        std::vector<int64_t> d2 = d;
+        d2.push_back(7);
+        f.run(d);
+        const bool limited = limit_commit(uint64_t(256) << 20);
+        f.run(e);   // D parked: its copy's GiB not given
+        limit_commit(0);
+        const SequenceCache::State s = f.state();
+        check(limited && s.parked == 1 && s.disk == 1, "10. a park whose copy the RAM does not give: on the disk tier");
+        check(f.run(d2) == kD && f.bad_loads == 0, "    and it comes back from its file whole");
+    }
+#endif
     std::filesystem::remove_all(root, ec);
     std::printf(g_fail == 0 ? "all ok\n" : "%d failed\n", g_fail);
     return g_fail == 0 ? 0 : 1;

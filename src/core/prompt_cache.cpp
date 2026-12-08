@@ -778,7 +778,14 @@ void SequenceCache::stash_live(int64_t keep_upto) {
                                                          lamina::platform::spill_free(host);
                                                      },
                                                      this});
-    if (!s.kv || !kv_copy(L, L, s.kv.get(), true)) return;
+    if (!s.kv) {   // (the system's commit limit: what the reserve counts as available need not all be given)
+        std::fprintf(stderr,
+                     "lamina serve: prompt cache: a conversation of %lld cells: no RAM for its copy (%.0f MiB)%s\n",
+                     (long long) L, mib(bytes), disk ? ", to the disk tier" : ", not parked");
+        if (disk) park_on_disk(keep_upto);
+        return;
+    }
+    if (!kv_copy(L, L, s.kv.get(), true)) return;
     take_chain(s, keep_upto, L, has_end);
     if (s.ckpts.empty()) return;
     if (live_.file) {   // one written ahead goes along: the cells it holds, the slots of the chain's checkpoints
