@@ -223,8 +223,7 @@ int ServeLoop::start() {
                          : "");
     }
     constexpr size_t kHistSlots = (size_t) lamina::program::kPenaltyWindow * (size_t) lamina::kernels::kVerifyMaxT;
-    hist_stage.assign(kHistSlots, -1);
-    if (!hist_buf.alloc(kHistSlots * sizeof(int32_t))) {
+    if (!hist_buf.alloc(kHistSlots * sizeof(int32_t)) || !hist_rows.alloc(kHistSlots * sizeof(int32_t))) {
         std::fprintf(stderr, "lamina serve: the penalty-history allocation failed\n");
         return 1;
     }
@@ -541,7 +540,7 @@ int ServeLoop::request(const std::string& line) {
     ver.set_sampling(req_sp);
     mtp.set_sampling(req_sp);            // a sampled request's drafts are kept by their chance to pass
     rq.hist_n = req_sp.penalty_last_n;   // (kPenaltyWindow at most)
-    ver.set_history(rq.hist_n > 0 ? d_hist : nullptr, rq.hist_n);
+    ver.set_history(hist_rows.d, d_hist, rq.hist_n);
     req_tiers = tier_counters();
     rq.r0 = Clock::now();
     // ---- the prompt cache: continue from the longest prefix it holds (or start from an empty sequence).
@@ -899,13 +898,9 @@ int ServeLoop::decode(Request& rq) {
             e = "the K/V cannot grow: no VRAM is left";
             return false;
         }
-        if (rq.hist_n > 0) {
-            // row t counts what plain decode would have: the state's tokens, then window[0..t]
+        if (rq.hist_n > 0)   // row t counts what plain decode would have: the state's tokens, then window[0..t]
             lamina::kernels::penalty_rows(consumed.data(), (int64_t) consumed.size(), dr.window.data(), T, rq.hist_n,
-                                          hist_stage.data());
-            cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) rq.hist_n * sizeof(int32_t),
-                       cudaMemcpyHostToDevice);
-        }
+                                          hist_rows.h);
         tr("window", dr.p, T);
         return true;
     };

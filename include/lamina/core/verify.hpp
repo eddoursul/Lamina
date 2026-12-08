@@ -105,10 +105,12 @@ public:
     /// requests freely: row t of a window at pos0 draws Philox(seed, pos0 + t), tied to the position it samples, not
     /// to how the text was cut into windows.  A rejected row's draw is discarded.
     void set_sampling(const lamina::kernels::SamplerParams& sp) { sampling_ = sp; }
-    /// The penalty histories for `penalty_last_n`: one row per window row, T rows of `history_len` int32 slots
-    /// (`lamina::kernels::penalty_rows`), device memory staged before every window; null: no penalties.
-    void set_history(const int32_t* history, int history_len) {
-        hist_d_ = history;
+    /// The penalty histories for `penalty_last_n` (0: none): one row per window row, T rows of `history_len` ids
+    /// (`lamina::kernels::penalty_rows`), which the caller writes into `rows` (mapped memory, its device view) before
+    /// every window; a window that samples copies them on its stream into `device` (as many ids) first.
+    void set_history(const int32_t* rows, int32_t* device, int history_len) {
+        hist_rows_ = history_len > 0 ? rows : nullptr;
+        hist_d_ = history_len > 0 ? device : nullptr;
         hist_len_ = history_len;
     }
     /// Off: `run` skips the head sampling and `out` is the greedy pick (windows whose picks are discarded: a prompt
@@ -294,7 +296,8 @@ private:
         s.temperature = 0.0f;
         return s;
     }();
-    const int32_t* hist_d_ = nullptr;
+    const int32_t* hist_rows_ = nullptr;
+    int32_t* hist_d_ = nullptr;
     int hist_len_ = 0;
     bool head_sampling_ = true;
 

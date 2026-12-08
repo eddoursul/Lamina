@@ -195,7 +195,7 @@ private:
     Clock::time_point lead_t0{};
     /// the penalty-history buffer: one row per window row (`penalty_rows`), allocated once for the widest window
     lamina::core::DeviceBuffer hist_buf;
-    std::vector<int32_t> hist_stage;
+    lamina::core::Mapped<int32_t> hist_rows;   // the windows' penalty rows, written here (Verifier::set_history)
     int32_t* d_hist = nullptr;
     int64_t rounds = 0;
     const int W = o.max_window();   // the widest window: the draft layer's, or prompt lookup's

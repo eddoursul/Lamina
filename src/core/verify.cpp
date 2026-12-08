@@ -1588,6 +1588,7 @@ bool Verifier::WindowRun::finish_head(int32_t* out) {
     if (sampled) {
         SamplerParams sp = v.sampling_;
         sp.counter = (uint64_t) pos0;
+        if (v.hist_d_ != nullptr) copy_i32_from_mapped(v.hist_d_, v.hist_rows_, (int64_t) T * v.hist_len_, v.cs_);
         sample_tokens(v.shead_ != nullptr ? v.head_full_ : v.head_logits_, T, (int) v.n_vocab_, v.hist_d_, v.hist_len_,
                       sp, v.io_.out.d, v.cs_);
         if (cudaStreamSynchronize(v.cs_) != cudaSuccess) {
