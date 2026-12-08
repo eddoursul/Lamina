@@ -803,7 +803,8 @@ void SequenceCache::take_chain(Seq& s, int64_t keep_upto, int64_t L, bool has_en
         }
     }
     if (!has_end)
-        if (const Buffer h = save(L); h.p != nullptr) s.ckpts.push_back({L, h.p, false, h.pinned});   // (at L still)
+        if (const Buffer h = save(L, {}); h.p != nullptr)
+            s.ckpts.push_back({L, h.p, false, h.pinned});   // (at L still)
 }
 
 void SequenceCache::take_record(Seq& s, int64_t L) const {

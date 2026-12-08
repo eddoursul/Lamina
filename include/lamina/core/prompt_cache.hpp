@@ -271,10 +271,10 @@ protected:
     }
 
 private:
-    /// A checkpoint buffer (the header's allocator) and its return to the free list.  An idle buffer past what a
-    /// live chain takes goes back to the system at the next begin() (trim) and not when it is given back: an engine
-    /// that fills its buffers behind the run (prepare()'s `pageable`) may still owe one its contents until then.
-    /// A buffer and its kind.
+    /// A checkpoint buffer and its kind (the header's allocator), given back to its kind's idle list.  An idle buffer
+    /// past what a live chain takes goes back to the system at the next begin() (trim) and not when it is given back:
+    /// an engine that fills its buffers behind the run (prepare()'s `pageable`) may still owe one its contents until
+    /// then.
     struct Buffer {
         void* p = nullptr;
         bool pinned = false;
@@ -295,9 +295,10 @@ private:
     void drop_ckpt(Seq& seq, size_t i);
     /// Thins `seq`'s chain to the cap (chain_victim).
     void enforce_cap(Seq& seq);
-    /// The state at `pos` (== the live length) in a buffer of its own (`filled`: prepare()'s, the device state in it
-    /// already); nullptr: none.
-    Buffer save(int64_t pos, Buffer filled = {});
+    /// The state at `pos` (== the live length) in a buffer of its own (`filled`, where not empty: prepare()'s, the
+    /// device state in it already); an empty one: none.  (No default argument: a nested class's member initializers
+    /// are not usable before the class holding it is complete; GCC and Clang refuse it.)
+    Buffer save(int64_t pos, Buffer filled);
     /// Parks a copy of the live sequence: its K/V cells, its checkpoints after `keep_upto` (the ones before stay with
     /// the live sequence, which continues from there) and one at its end.
     void stash_live(int64_t keep_upto);
