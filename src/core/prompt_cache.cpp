@@ -153,9 +153,9 @@ bool SequenceCache::lacks(const Seq& s) const {
     return std::any_of(s.ckpts.begin(), s.ckpts.end(), [&](const Ckpt& c) { return s.file->slot(c.pos) == nullptr; });
 }
 
-int64_t SequenceCache::ahead_from(const Seq& s) const {
-    const int64_t cells = s.file ? s.file->cells : 0, unit = kv_unit();
-    return cells >= s.kv_cells ? s.kv_cells : cells / unit * unit;
+int64_t SequenceCache::file_from(const DiskFile* f, int64_t cells) const {
+    const int64_t have = f != nullptr ? f->cells : 0, unit = kv_unit();
+    return have >= cells ? cells : have / unit * unit;
 }
 
 uint64_t SequenceCache::ahead_need(const Seq& s, int64_t from) const {
@@ -191,16 +191,44 @@ Seq* SequenceCache::ahead_next() {
     return nullptr;
 }
 
+bool SequenceCache::ahead_fits(uint64_t need) const {
+    return parked_.disk_bytes() + ahead_files() + live_files() + need <= disk_->budget() && need <= disk_->room();
+}
+
+bool SequenceCache::parks_on_disk(const Seq& c) const {
+    std::vector<size_t> v;
+    return (c.file && !c.ahead) || !parked_.wants((int64_t) c.tokens.size()) ||
+           !parked_.victims(park_bytes(c, 0), ram_spare ? ram_spare() : ConversationCache::kNoRamLimit, v);
+}
+
+bool SequenceCache::live_ahead(int at) {
+    Seq& c = lives_[(size_t) at];
+    const int64_t L = (int64_t) c.tokens.size(), from = file_from(c.file.get(), L);
+    if (L < parked_.min_tokens() || from >= L || !ahead_fits(file_growth(c.file.get(), {}, from, L)) ||
+        (ensure_kv && !ensure_kv(L)))
+        return false;
+    if (!c.file) {
+        if (!(c.file = new_file())) return false;
+        c.ahead = true;   // (it parks in RAM where that takes it then, its file along)
+    }
+    session_select(at);
+    kv_settle();
+    const bool ok = disk_put_kv(*c.file, from, from + disk_->block_cells(from, L, kv_unit(), range_bytes()));
+    session_select(cur_);
+    if (!ok) std::fprintf(stderr, "lamina serve: prompt cache: a conversation's cells not written ahead\n");
+    return ok;
+}
+
 bool SequenceCache::write_ahead() {
     if (disk_ == nullptr) return false;
     Seq* const s = ahead_next();
-    if (s == nullptr) return false;
+    if (s == nullptr) {   // the next park's own conversation, where it goes to the disk tier
+        const int at = new_session(lives_, 0);
+        return at >= 0 && parked_.size() > 0 && parks_on_disk(lives_[(size_t) at]) && live_ahead(at);
+    }
     // what its file lacks, where the tier has room for all of it with nothing going
-    const int64_t from = ahead_from(*s);
-    const uint64_t need = ahead_need(*s, from);
-    if (parked_.disk_bytes() + ahead_files() + live_files() + need > disk_->budget() || need > disk_->room() ||
-        !(s->file || (s->file = new_file())))
-        return false;
+    const int64_t from = file_from(s->file.get(), s->kv_cells);
+    if (!ahead_fits(ahead_need(*s, from)) || !(s->file || (s->file = new_file()))) return false;
     kv_settle();
     bool ok = kv_complete(s->kv.get());
     DiskFile& f = *s->file;
@@ -317,7 +345,7 @@ void SequenceCache::evict_one(Seq&& s, const char* why, uint64_t others) {
     if (disk_ != nullptr && s.kv) {
         const auto t0 = Clock::now();
         const uint64_t ahead = s.file ? disk_->bytes(*s.file) : 0;
-        const int64_t from = ahead_from(s);
+        const int64_t from = file_from(s.file.get(), s.kv_cells);
         const uint64_t need = ahead_need(s, from);
         const bool room = disk_room(need, nullptr, ahead + others) && (s.file || (s.file = new_file()));
         if (room) kv_settle();
@@ -356,9 +384,9 @@ void SequenceCache::park_on_disk(int64_t keep_upto) {
     const bool has_end = live_.find(L) != nullptr;
     Seq s;
     take_chain(s, keep_upto, L, has_end);
-    // What a file the sequence came back with lacks: its cells from where it no longer holds them (the blocks past
-    // there go), the checkpoints without a slot; without one, all of it.
-    const int64_t unit = kv_unit(), from = std::min<int64_t>(live_.file ? live_.file->cells : 0, L) / unit * unit;
+    // What a file the sequence came back with or wrote ahead lacks: its cells from where it no longer holds them
+    // (the blocks past there go), the checkpoints without a slot; without one, all of it.
+    const int64_t from = file_from(live_.file.get(), L);
     uint64_t block = 0;
     const uint64_t need = file_growth(live_.file.get(), s.ckpts, from, L, &block);
     // the room made while its file counts as the session's; then the file moves to the parked copy, the slots of the
@@ -395,7 +423,7 @@ void SequenceCache::park_on_disk(int64_t keep_upto) {
 bool SequenceCache::write_file(Seq& s, int64_t from, int64_t L, size_t* wrote) {
     kv_settle();
     if (!s.file && !(s.file = new_file())) return false;
-    return disk_put_kv(*s.file, from, L) && disk_put_chain(*s.file, s, wrote);
+    return (from >= L || disk_put_kv(*s.file, from, L)) && disk_put_chain(*s.file, s, wrote);
 }
 
 bool SequenceCache::disk_put_chain(DiskFile& f, const Seq& s, size_t* wrote) {

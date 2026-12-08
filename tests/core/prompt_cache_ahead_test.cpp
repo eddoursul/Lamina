@@ -12,7 +12,10 @@
 //   5. a park that evicts one the tier has no room for (its file larger than the tier's budget) lets it go without
 //      completing its copy (kv_complete: an engine's parked cells still on its device, GBs of them);
 //   6. two sessions (batch slots): the next park is the conversation of the session a new conversation takes, the
-//      smaller one, which evicts nothing - nothing to write, though the larger one's park would evict.
+//      smaller one, which evicts nothing - nothing to write, though the larger one's park would evict;
+//   7. no RAM for the park (every conversation parks on the disk tier): nothing written ahead before the park holds
+//      a conversation; then the live one's cells in a step, its checkpoints left to its park; continued, its cells
+//      from its last unit on; its park writes no cell, and it comes back from its file whole.
 #include "lamina/core/prompt_cache.hpp"
 
 #include <cstdint>
@@ -52,12 +55,14 @@ uint64_t checksum(const uint8_t* p, int64_t n) {
 
 class Fake : public SequenceCache {
 public:
-    explicit Fake(int sessions = 1) : SequenceCache(kChain, kCkptBytes, kPark, 0, 100, sessions) {}
+    explicit Fake(int sessions = 1, uint64_t park = kPark)
+        : SequenceCache(kChain, kCkptBytes, park, 0, 100, sessions) {}
     std::vector<uint8_t> dev = std::vector<uint8_t>((size_t) (kMaxCells * kRow));
     std::vector<uint8_t> other = dev;   // the other session's device (two sessions)
     int selected = 0;
     mutable int packs = 0;   // kv_pack's calls (the copies in RAM written to the tier) and their cells
     mutable int64_t packed = 0;
+    int64_t ranged = 0;   // the cells kv_range copied from the device (the live sequence's, to the tier)
     int bad_loads = 0;
 
     /// A prompt run: the cache's start, the cells from there written as the run writes them, its end checkpointed.
@@ -90,6 +95,7 @@ protected:
     bool disk_ready() const override { return true; }
     bool kv_range(int64_t lo, int64_t hi, int64_t, uint8_t* host, bool to_host) override {
         uint8_t* d = dev.data() + lo * kRow;
+        if (to_host) ranged += hi - lo;
         if (to_host) std::memcpy(host, d, (size_t) ((hi - lo) * kRow));
         else std::memcpy(d, host, (size_t) ((hi - lo) * kRow));
         return true;
@@ -146,8 +152,9 @@ int main() {
     std::vector<int64_t> a2 = a, b2 = b;
     a2.push_back(7);
     b2.push_back(8);
-    std::vector<int64_t> a3 = a2;
+    std::vector<int64_t> a3 = a2, b3 = b2;
     a3.push_back(9);
+    b3.push_back(9);
     const std::vector<int64_t> e = tokens(40000, kD);
     {
         Fake f;
@@ -208,6 +215,24 @@ int main() {
         check(steps(f) == 0, "6. two sessions: the next park is C's (the smaller session's), evicting nothing");
         f.run(e);   // session 1: C parked
         check(f.state().parked == 3 && f.state().evictions == 0, "   and C's park evicts nothing");
+    }
+    {
+        Fake f(1, 0);   // (no RAM for the park)
+        std::string msg;
+        check(f.open_disk(dir, uint64_t(1) << 30, msg), "a tier without the RAM's park opens");
+        f.run(a);
+        check(steps(f) == 0, "7. no RAM for the park: nothing written ahead before the park holds a conversation");
+        f.run(b);   // A parked on the disk, B live
+        int64_t r = f.ranged;
+        check(steps(f) == 1 && f.ranged - r == kB,
+              "   with A parked: B's cells written in a step, its checkpoints left to its park");
+        r = f.ranged;
+        f.run(b2);   // B goes on
+        check(steps(f) == 1 && f.ranged - r == kB + 1 - kB / kUnit * kUnit, "   B continued: from its last unit on");
+        r = f.ranged;
+        check(f.run(a2) == kA && f.ranged == r && f.bad_loads == 0,
+              "   B's park writes no cell; A back from its file whole");
+        check(f.run(b3) == kB + 1 && f.bad_loads == 0, "   and B comes back from its file whole");
     }
     std::filesystem::remove_all(root, ec);
     std::printf(g_fail == 0 ? "all ok\n" : "%d failed\n", g_fail);

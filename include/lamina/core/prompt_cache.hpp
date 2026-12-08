@@ -169,8 +169,12 @@ public:
     /// then gives their RAM back without writing (a request's begin() wrote 1.3 GiB there in 355 ms).  Such a file
     /// takes room no other needs (it goes first where the tier needs room: its conversation stays in RAM); a
     /// conversation taken back from RAM keeps it, and once parked in RAM again only what it then lacks is written.
-    /// false: nothing to write (no disk tier, none such), or no room for what the next one's file lacks without
-    /// another going.
+    /// Where the RAM will not take the next park's own conversation (it parks on the disk tier, all of it written
+    /// inside the next request's begin()), its cells instead, a block a step, once the park holds a conversation (a
+    /// client that alternates: one that never does would write them for nothing); the park then writes the cells
+    /// after them and its chain's checkpoints, which thin out as it goes on (written ahead, most would be written for
+    /// nothing).  false: nothing to write (no disk tier, none such), or no room for what the next one's file lacks
+    /// without another going.
     bool write_ahead();
 
     /// The cache's state: the live conversation, the park's contents, its budgets and its evictions (the CACHE line,
@@ -347,12 +351,20 @@ private:
     /// after it count as the tier's meanwhile.
     void evict(std::vector<Seq>& evicted, const char* why);
     void evict_one(Seq&& s, const char* why, uint64_t others);
-    /// Whether `s`'s file, written from its copy in RAM, lacks a cell or a checkpoint (none: all); the cell it
-    /// continues from (its cells' end, on the unit's grid where some are still to come: the last unit's again), and
-    /// the bytes the file grows by with the rest.
+    /// Whether `s`'s file, written from its copy in RAM, lacks a cell or a checkpoint (none: all).
     bool lacks(const Seq& s) const;
-    int64_t ahead_from(const Seq& s) const;
+    /// Where a file (null: none yet) continues for a sequence of `cells` cells: `cells` where it holds them all, else
+    /// the start of the unit its cells end in (that unit written again: the sequence grew since).
+    int64_t file_from(const DiskFile* f, int64_t cells) const;
+    /// The bytes `s`'s file grows by with its cells from `from` and the checkpoints it has no slot for.
     uint64_t ahead_need(const Seq& s, int64_t from) const;
+    /// Whether the tier has room for `need` bytes more written ahead, with nothing going.
+    bool ahead_fits(uint64_t need) const;
+    /// Whether the session conversation `c`, parked now, goes to the disk tier (stash_live's choice): one back from
+    /// it with its file, or one the RAM will not take.
+    bool parks_on_disk(const Seq& c) const;
+    /// write_ahead's step for the conversation of session `at`, the next park's own, which parks on the disk tier.
+    bool live_ahead(int at);
     /// The bytes a file (null: none yet) grows by with the cells [from, cells) and the checkpoints of `ckpts` it has
     /// no slot for; `block`, where given: those cells' blocks' bytes.
     uint64_t file_growth(const DiskFile* had, const std::vector<Ckpt>& ckpts, int64_t from, int64_t cells,
