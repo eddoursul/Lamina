@@ -112,15 +112,28 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
     ranked.assign(n_ranked, {0, 0});
     std::vector<uint16_t> raw((size_t) n_ranked * 2);
     if (list > 0) std::memcpy(raw.data(), bytes.data() + sizeof magic + sizeof hdr, list);
+    // each pair ranked once: a start sizes a slot for each ranked pair and admits them in rank order, so a repeat
+    // (whose slot is the first one's) would move every later expert into the slot sized for the pair before it
+    std::vector<int32_t> rank_of((size_t) (n_layers * n_expert), -1);
     for (uint32_t i = 0; i < n_ranked; ++i) {
         const int32_t l = raw[(size_t) i * 2], e = raw[(size_t) i * 2 + 1];   // (16 bits each: never negative)
+        char buf[256];
         if (l >= n_layers || e >= n_expert) {
-            char buf[256];
             std::snprintf(buf, sizeof buf, "read_expert_profile: pair %u is (layer %d, expert %d), out of range", i, l,
                           e);
             err = buf;
             return false;
         }
+        int32_t& first = rank_of[(size_t) l * (size_t) n_expert + (size_t) e];
+        if (first >= 0) {
+            std::snprintf(buf, sizeof buf,
+                          "read_expert_profile: pair %u is (layer %d, expert %d), which pair %d ranked: a profile "
+                          "ranks each expert once",
+                          i, l, e, first);
+            err = buf;
+            return false;
+        }
+        first = (int32_t) i;
         ranked[(size_t) i] = {l, e};
     }
     slots = (int64_t) want;
@@ -177,6 +190,10 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
         const auto [l, e] = ranked[r];
         if (l < 0 || l >= n_layers || e < 0 || e >= n_expert) {
             err = "write_expert_profile: a ranked pair is out of range";
+            return false;
+        }
+        if (table[(size_t) (l * n_expert + e)] >= 0) {   // (the reader refuses it)
+            err = "write_expert_profile: a pair is ranked twice";
             return false;
         }
         table[(size_t) (l * n_expert + e)] = (int32_t) r;
@@ -376,8 +393,14 @@ bool ExpertCache::fill_slots(const std::vector<SlotFill>& fills, bool pinned, vo
                                     : std::string("ExpertCache::fill_slots: a host blob is null");
             return false;
         }
+        const int64_t room = slot_room(f.slot);
+        if (f.bytes > room) {
+            err = "ExpertCache::fill_slots: a blob of " + std::to_string(f.bytes) + " bytes for slot " +
+                  std::to_string(f.slot) + ", which holds " + std::to_string(room);
+            return false;
+        }
         src[i] = f.blob;
-        n[i] = (size_t) (f.bytes > 0 && f.bytes <= blob_ ? f.bytes : blob_);
+        n[i] = (size_t) (f.bytes > 0 ? f.bytes : room);
     }
     if (copy_runs(dst.data(), src.data(), n.data(), fills.size(), pinned, stream)) return true;
     err = std::string("ExpertCache::fill_slots: ") + cudaGetErrorString(cudaGetLastError());
@@ -385,10 +408,15 @@ bool ExpertCache::fill_slots(const std::vector<SlotFill>& fills, bool pinned, vo
 }
 
 bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
-    const int64_t nb = bytes > 0 && bytes <= blob_ ? bytes : blob_;
     const uint8_t* src = device_slot(slot);
     if (src == nullptr) {
         err = "ExpertCache::verify_slot: slot outside the arena";
+        return false;
+    }
+    const int64_t room = slot_room(slot), nb = bytes > 0 ? bytes : room;
+    if (nb > room) {
+        err = "ExpertCache::verify_slot: " + std::to_string(nb) + " bytes asked of slot " + std::to_string(slot) +
+              ", which holds " + std::to_string(room);
         return false;
     }
     // `cudaMemcpy` and not `cudaMemcpyAsync`: this is a startup check, and a check that can be read before it
@@ -405,7 +433,7 @@ bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::strin
         char buf[256];
         std::snprintf(buf, sizeof buf,
                       "ExpertCache::verify_slot: slot %d differs from the arena at byte %llu (of %lld)", (int) slot,
-                      (unsigned long long) first, (long long) blob_);
+                      (unsigned long long) first, (long long) nb);
         err = buf;
         return false;
     }

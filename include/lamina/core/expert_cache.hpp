@@ -146,14 +146,19 @@ public:
     /// The fills queued on `stream` as one submission where every blob is `pinned` (copy_runs), else a copy each;
     /// nothing waits for them: a kernel or verify_slot reads the slots once the stream has passed them (verify_slot's
     /// legacy stream is not ordered against a `cudaStreamNonBlocking` one).  False before any copy where a slot is
-    /// outside the arena or a blob is null, rather than writing past it; false with the runtime's error where a copy
-    /// is refused (those before it queued).
+    /// outside the arena, a blob is null or larger than its slot (slot_room), rather than writing past it; false with
+    /// the runtime's error where a copy is refused (those before it queued).
     bool fill_slots(const std::vector<SlotFill>& fills, bool pinned, void* stream, std::string& err);
 
-    /// Reads `slot` back to the host and compares it to `host_blob`, byte for byte.  **THE ONLY THING THAT SAYS
-    /// THE CACHE HOLDS THE EXPERT IT CLAIMS TO.**  A slot table that is right about indices and wrong about
-    /// bytes produces a plausible token, which is exactly the failure this project has paid for most often.
+    /// Reads `bytes` of `slot` (0: its room) back to the host and compares them to `host_blob`, byte for byte.
+    /// **THE ONLY THING THAT SAYS THE CACHE HOLDS THE EXPERT IT CLAIMS TO.**  A slot table that is right about
+    /// indices and wrong about bytes produces a plausible token, which is exactly the failure this project has paid
+    /// for most often.  False where `bytes` passes the slot's room.
     bool verify_slot(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
+    /// The bytes slot `slot` (a valid one) holds: a sized slot's stride less its guard, a uniform slot's blob
+    int64_t slot_room(int32_t slot) const {
+        return off_.empty() ? blob_ : (int64_t) (off_[(size_t) slot + 1] - off_[(size_t) slot]) - kSlotGuard;
+    }
 
     /// The arena's range (null: one cudaMalloc).
     VmmRange* vmm_range() { return vmm_.get(); }
