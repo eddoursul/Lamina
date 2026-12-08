@@ -856,6 +856,18 @@ void MtpDrafter::drop_draft_head() {
     n_dvocab_ = 0;
 }
 
+lamina::kernels::FusedGrArgs MtpDrafter::hc_args(const std::string& name, bool inject) const {
+    lamina::kernels::FusedGrArgs a;
+    a.R = a.R_out = R_;
+    a.w_norm = f32((name + ".hc_norm.weight").c_str());
+    a.w_down = bf16((name + ".input_mix_weight_down.weight").c_str());
+    a.w_up = bf16((name + ".input_mix_weight_up.weight").c_str());
+    if (inject) a.w_inject = bf16((name + ".block_inject_weight.weight").c_str());
+    a.lo = lo_;
+    a.rs = rs_;
+    return a;
+}
+
 bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err) {
     using namespace lamina::kernels;
     const ModelGeometry& g = *g_;
@@ -876,22 +888,10 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
     add_streams_broadcast(h2_, e2_, R_, N, (int) HC, T, cs);
     // ---- the attention hyper-connection
     {
-        FusedGrArgs fa[kFusedGrMaxT];
-        for (int t = 0; t < T; ++t) {
-            fa[t].R = R_ + (size_t) t * HC * N;
-            fa[t].R_out = R_ + (size_t) t * HC * N;
-            fa[t].apply = false;
-            fa[t].w_norm = f32("attn_hyper_connection.hc_norm.weight");
-            fa[t].w_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");
-            fa[t].w_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
-            fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
-            fa[t].eps = EPS;
-            fa[t].lo = lo_ + t * g.hc_lr;
-            fa[t].rs = rs_ + t * HC;
-            fa[t].inject_out = inj_ + t * HC;
-            fa[t].mixed = mixed_ + t * N;
-        }
-        fused_gr_read_multi(fa, T, grs_, cs, compiled_shape(g));
+        FusedGrArgs a = hc_args("attn_hyper_connection", true);
+        a.inject_out = inj_;
+        a.mixed = mixed_;
+        fused_gr_read_tokens(a, T, grs_, cs, compiled_shape(g));
     }
     // ---- attention: K/V into the layer's own cache
     native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
@@ -927,24 +927,13 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     native_mmvq(GgmlType::Q8_0, q8("self_attn.o_proj.weight"), xq_, bo_, (int) (NH * HD), (int) N, T, cs);
     // ---- the MLP hyper-connection (the attention write folded in)
     {
-        FusedGrArgs fa[kFusedGrMaxT];
-        for (int t = 0; t < T; ++t) {
-            fa[t].R = R_ + (size_t) t * HC * N;
-            fa[t].R_out = R_ + (size_t) t * HC * N;
-            fa[t].apply = true;
-            fa[t].bo_prev = bo_ + t * N;
-            fa[t].inj_prev = inj_ + t * HC;
-            fa[t].w_norm = f32("mlp_hyper_connection.hc_norm.weight");
-            fa[t].w_down = bf16("mlp_hyper_connection.input_mix_weight_down.weight");
-            fa[t].w_up = bf16("mlp_hyper_connection.input_mix_weight_up.weight");
-            fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");
-            fa[t].eps = EPS;
-            fa[t].lo = lo_ + t * g.hc_lr;
-            fa[t].rs = rs_ + t * HC;
-            fa[t].inject_out = inj2_ + t * HC;
-            fa[t].mixed = mixed_ + t * N;
-        }
-        fused_gr_read_multi(fa, T, grs_, cs, compiled_shape(g));
+        FusedGrArgs a = hc_args("mlp_hyper_connection", true);
+        a.apply = true;
+        a.bo_prev = bo_;
+        a.inj_prev = inj_;
+        a.inject_out = inj2_;
+        a.mixed = mixed_;
+        fused_gr_read_tokens(a, T, grs_, cs, compiled_shape(g));
     }
     // ---- MoE: the shared expert on a branch beside the router and the 512 resident experts, then the combine
     // and the write
@@ -1001,20 +990,9 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     }
     // ---- the final mixer and the main model's head
     {
-        FusedGrArgs fa[kFusedGrMaxT];
-        for (int t = 0; t < T; ++t) {
-            fa[t].R = R_ + (size_t) t * HC * N;
-            fa[t].R_out = R_ + (size_t) t * HC * N;
-            fa[t].apply = false;
-            fa[t].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
-            fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
-            fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
-            fa[t].eps = EPS;
-            fa[t].lo = lo_ + t * g.hc_lr;
-            fa[t].rs = rs_ + t * HC;
-            fa[t].mixed = sample_ + t * N;
-        }
-        fused_gr_read_multi(fa, T, grs_, cs, compiled_shape(g));
+        FusedGrArgs a = hc_args("hyper_connection_mixer", false);
+        a.mixed = sample_;
+        fused_gr_read_tokens(a, T, grs_, cs, compiled_shape(g));
     }
     native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
     const bool sub = dhead_ != nullptr;

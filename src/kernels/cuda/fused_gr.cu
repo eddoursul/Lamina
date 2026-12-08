@@ -698,6 +698,29 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* 
     }
 }
 
+void fused_gr_read_tokens(const FusedGrArgs& first, int n_tok, float* scratch, void* stream, int shape) {
+    if (n_tok < 1 || n_tok > kFusedGrMaxT || shape < 0 || shape >= lamina::core::kShapeCount) {
+        refuse("fused_gr_read_tokens: invalid arguments");
+    }
+    const lamina::core::ModelGeometry& g = lamina::core::kCompiledShapes[shape];
+    const int64_t N = g.n_embd, HC = g.hc;
+    FusedGrArgs a[kFusedGrMaxT];
+    for (int t = 0; t < n_tok; ++t) {
+        const auto at = [t](auto* p, int64_t per) { return p != nullptr ? p + (size_t) t * per : p; };
+        a[t] = first;
+        a[t].R = at(first.R, HC * N);
+        a[t].R_out = at(first.R_out, HC * N);
+        a[t].bo_prev = at(first.bo_prev, N);
+        a[t].inj_prev = at(first.inj_prev, HC);
+        a[t].lo = at(first.lo, g.hc_lr);
+        a[t].rs = at(first.rs, HC);
+        a[t].inject_out = at(first.inject_out, HC);
+        a[t].mixed = at(first.mixed, N);
+        a[t].est = at(first.est, N);
+    }
+    fused_gr_read_multi(a, n_tok, scratch, stream, shape);
+}
+
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr) {
     const int sh = lamina::core::shape_of_width(n_embd);
     return sh >= 0 && hc == lamina::core::kCompiledShapes[sh].hc && hc_lr == lamina::core::kCompiledShapes[sh].hc_lr;

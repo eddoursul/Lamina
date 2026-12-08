@@ -73,5 +73,10 @@ constexpr int kFusedGrMaxT = kMmvqMaxCols;
 size_t fused_gr_scratch_bytes();
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
                          int shape = lamina::core::kShapeFlashNext);
+/// fused_gr_read_multi of n_tok tokens laid out one after another: `first` holds token 0's pointers and every token's
+/// weights and settings, token t's being first's t tokens on at the shape's widths (R and R_out a stack of hc x n_embd
+/// floats a token, bo_prev, mixed and est n_embd, inj_prev, rs and inject_out hc, lo hc_lr; a null one stays null).
+void fused_gr_read_tokens(const FusedGrArgs& first, int n_tok, float* scratch, void* stream,
+                          int shape = lamina::core::kShapeFlashNext);
 
 }   // namespace lamina::kernels

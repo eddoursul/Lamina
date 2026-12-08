@@ -761,37 +761,41 @@ bool Verifier::WindowRecorder::pre(int64_t l, int grp) {
     return beside || shared(l, grp);
 }
 
+namespace {
+// a hyper-connection read's weights: its norm, its down and up mixes (and their 8-bit forms, where kept), its injection
+// (null: none, the final mixer)
+FusedGrArgs hc_weights(const HcWeights& w) {
+    FusedGrArgs a;
+    a.w_norm = (const float*) w.norm->data;
+    a.w_down = (const uint16_t*) w.down->data;
+    a.w_up = (const uint16_t*) w.up->data;
+    a.w_inject = w.inject != nullptr ? (const uint16_t*) w.inject->data : nullptr;
+    a.q_down = w.down->hc_codes;
+    a.s_down = w.down->hc_scales;
+    a.q_up = w.up->hc_codes;
+    a.s_up = w.up->hc_scales;
+    return a;
+}
+}   // namespace
+
 // a token group's HC read of one half, the previous half's write folded in when `apply`
 void Verifier::WindowRecorder::hc_read(int grp, const HcWeights& w, bool apply, float* inj_prev, float* inj_out,
                                        float* gate_ema, const float* est_norm, const float* est_gates) {
-    const int tb = tg.begin[grp], te = tg.end[grp], n = te - tb;
-    FusedGrArgs fa[kFusedGrMaxT];
-    for (int t = tb; t < te; ++t) {
-        FusedGrArgs& a = fa[t - tb];
-        a.R = Rt(t);
-        a.R_out = Rt(t);
-        a.apply = apply;
-        a.bo_prev = ver.bo_ + t * N;
-        a.inj_prev = inj_prev + t * HC;
-        a.w_norm = (const float*) w.norm->data;
-        a.w_down = (const uint16_t*) w.down->data;
-        a.w_up = (const uint16_t*) w.up->data;
-        a.w_inject = (const uint16_t*) w.inject->data;
-        a.q_down = w.down->hc_codes;
-        a.s_down = w.down->hc_scales;
-        a.q_up = w.up->hc_codes;
-        a.s_up = w.up->hc_scales;
-        a.eps = EPS;
-        a.lo = ver.lo_ + t * g.hc_lr;
-        a.rs = ver.rs_ + t * HC;
-        a.inject_out = inj_out + t * HC;
-        a.mixed = ver.mixed_ + t * N;
-        a.gate_ema = gate_ema;
-        a.est_norm = est_norm;
-        a.est_gates = est_gates;
-        a.est = ver.pmixed_ + t * N;
-    }
-    fused_gr_read_multi(fa, n, ver.grs_, cs, SH);
+    const int tb = tg.begin[grp], n = tg.end[grp] - tb;
+    FusedGrArgs a = hc_weights(w);
+    a.R = a.R_out = Rt(tb);
+    a.apply = apply;
+    a.bo_prev = ver.bo_ + tb * N;
+    a.inj_prev = inj_prev + tb * HC;
+    a.lo = ver.lo_ + tb * g.hc_lr;
+    a.rs = ver.rs_ + tb * HC;
+    a.inject_out = inj_out + tb * HC;
+    a.mixed = ver.mixed_ + tb * N;
+    a.gate_ema = gate_ema;
+    a.est_norm = est_norm;
+    a.est_gates = est_gates;
+    a.est = ver.pmixed_ + tb * N;
+    fused_gr_read_tokens(a, n, ver.grs_, cs, SH);
 }
 
 // the projections of a group's n tokens: 2+ tokens are quantized with the interleaved copy the multi-token
@@ -1195,24 +1199,12 @@ bool Verifier::WindowRecorder::head() {
             err = "verify: the output_hc_* weights have the wrong engine forms";
             return false;
         }
-        FusedGrArgs fa[kFusedGrMaxT];
-        for (int t = 0; t < T; ++t) {
-            fa[t].R = Rt(t);
-            fa[t].R_out = Rt(t);
-            fa[t].apply = false;
-            fa[t].w_norm = (const float*) hn->data;
-            fa[t].w_down = (const uint16_t*) hd->data;
-            fa[t].w_up = (const uint16_t*) hu->data;
-            fa[t].eps = EPS;
-            fa[t].q_down = hd->hc_codes;
-            fa[t].s_down = hd->hc_scales;
-            fa[t].q_up = hu->hc_codes;
-            fa[t].s_up = hu->hc_scales;
-            fa[t].lo = ver.lo_ + t * g.hc_lr;
-            fa[t].rs = ver.rs_ + t * HC;
-            fa[t].mixed = ver.head_mixed_ + t * N;
-        }
-        fused_gr_read_multi(fa, T, ver.grs_, cs, SH);
+        FusedGrArgs a = hc_weights(HcWeights{hn, hd, hu, nullptr});
+        a.R = a.R_out = Rt(0);
+        a.lo = ver.lo_;
+        a.rs = ver.rs_;
+        a.mixed = ver.head_mixed_;
+        fused_gr_read_tokens(a, T, ver.grs_, cs, SH);
     } else {
         err = "verify: the model's head is not loaded";
         return false;

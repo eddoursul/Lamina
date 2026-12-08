@@ -31,6 +31,7 @@
 #include "lamina/core/draft_pass.hpp"
 #include "lamina/core/layer.hpp"
 #include "lamina/core/session.hpp"
+#include "lamina/kernels/fused_gr.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
@@ -181,6 +182,9 @@ private:
     bool capture_step(int j, std::string& err);
     GraphExec step_exec_[lamina::kernels::kVerifyMaxT - 1];   // chain step j, 1..max_t-2
     const float* f32(const char* name) const;
+    /// The draft layer's hyper-connection read `name` (attn_hyper_connection, mlp_hyper_connection,
+    /// hyper_connection_mixer): its weights, with `inject` its injection's, on R_'s rows (lo_, rs_ its workspaces)
+    lamina::kernels::FusedGrArgs hc_args(const std::string& name, bool inject) const;
     const uint16_t* bf16(const char* name) const;
     const void* q8(const char* name) const;
 
