@@ -1,10 +1,7 @@
 // src/core/weights.cpp - the dense-weight loader.  See the header.
 #include "lamina/core/weights.hpp"
 
-#include "lamina/core/cuda_owners.hpp"
-
-#include <cuda_runtime.h>
-#include <cinttypes>
+#include "lamina/core/gguf_loader.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -13,7 +10,7 @@
 namespace lamina::core {
 namespace {
 
-constexpr uint64_t CHUNK = 8ull << 20;   // 8 MiB per staging round
+constexpr uint64_t CHUNK = 8ull << 20;   // a piece of a row's upload
 constexpr uint64_t kDefaultAlign = 256;
 
 /// The arena's row alignment: the index's, or the default where it gives none
@@ -27,19 +24,12 @@ bool usable(const PackContents& pack, std::string& err) {
     return false;
 }
 
-/// `r`'s bytes from the pack to `dst` in the arena, CHUNK at a time through the pinned buffer `stage`.
-bool upload(const PackContents& pack, const IndexRow& r, uint8_t* dst, void* stage, std::string& err) {
-    for (uint64_t done = 0; done < r.src_bytes;) {
-        const uint64_t n = std::min(CHUNK, r.src_bytes - done);
-        if (!pack.read(r.src_off + done, (size_t) n, stage, err)) return false;
-        if (cudaMemcpy(dst + done, stage, n, cudaMemcpyHostToDevice) != cudaSuccess) {
-            err = "cudaMemcpy failed for " + r.name;
-            return false;
-        }
-        done += n;
-    }
-    return true;
-}
+/// A piece of a row's upload: `bytes` of dense.bin at `src` to `dst` in the arena
+struct RowPiece {
+    uint64_t src;
+    uint8_t* dst;
+    uint64_t bytes;
+};
 
 }   // namespace
 
@@ -87,13 +77,9 @@ bool WeightTable::load(const PackContents& pack, void* arena_base, uint64_t aren
             return false;
         }
 
-    // the pinned staging buffer the rows cross the bus through: pinned because a pageable upload spends its time in
-    // the driver copying through a bounce buffer, and bounded by CHUNK rather than by the largest tensor
-    HostAlloc stage;
-    if (!stage.alloc(CHUNK, cudaHostAllocDefault)) {
-        err = "cudaHostAlloc for the staging buffer failed";
-        return false;
-    }
+    // the rows in pieces of CHUNK at most, each read from the pack into a thread's pinned staging (a pageable upload
+    // spends its time in the driver copying through a bounce buffer)
+    std::vector<RowPiece> pieces;
     uint8_t* dst_base = (uint8_t*) arena_base;
     table_.clear();
     for (size_t i = 0; i < rows.size(); ++i) {
@@ -116,15 +102,18 @@ bool WeightTable::load(const PackContents& pack, void* arena_base, uint64_t aren
                   " B in the arena";
             return false;
         }
-        if (!upload(pack, r, dst_base + r.dst_off, stage, err)) return false;
+        for (uint64_t done = 0; done < r.src_bytes; done += CHUNK)
+            pieces.push_back({r.src_off + done, dst_base + r.dst_off + done, std::min(CHUNK, r.src_bytes - done)});
         wr.data = dst_base + r.dst_off;
         table_[r.name] = wr;
     }
-    if (cudaDeviceSynchronize() != cudaSuccess) {
-        err = "cudaDeviceSynchronize after the load failed";
-        return false;
-    }
-    return true;
+    const auto piece = [&](size_t i, uint8_t* stage, void*& dev, uint64_t& bytes, std::string& why) {
+        const RowPiece& p = pieces[i];
+        dev = p.dst;
+        bytes = p.bytes;
+        return pack.read(p.src, (size_t) p.bytes, stage, why);
+    };
+    return upload_pieces(pieces.size(), CHUNK, piece, "the pack's upload", err);
 }
 
 const WeightRef* WeightTable::find(const std::string& name) const {

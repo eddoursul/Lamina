@@ -51,13 +51,19 @@ struct Upload {
     const uint8_t* src;
     uint64_t bytes;
 };
-/// The threads of an upload through pinned staging (upload_parallel, upload_filled)
+/// The threads of an upload through pinned staging (upload_pieces, upload_parallel, upload_filled)
 inline constexpr size_t kUploadThreads = 8;
-/// The jobs' bytes into the current device's memory from up to kUploadThreads threads in 8 MiB pieces through pinned
-/// staging (pageable where the driver pins no more): a thread copies a piece from the source (taking a mapping's page
-/// faults) into one half of its staging buffer and sends it on its own stream while it fills the other half.  The
-/// copies go after the caller's work on the default stream (a zeroing of their places); all have landed when it
-/// returns.  False with why in `err`, `what` naming the upload.
+/// Piece i of upload_pieces: written into `stage` (`stage_bytes` at most), its bytes and their place on the current
+/// device set; false with why in `why`.  Called from several threads at once.
+using UploadPiece = std::function<bool(size_t i, uint8_t* stage, void*& dev, uint64_t& bytes, std::string& why)>;
+/// `count` pieces into the current device's memory from up to kUploadThreads threads, each with a stream and two
+/// halves of `stage_bytes` of pinned staging (pageable where the driver pins no more): a thread writes a piece into one
+/// half (`piece`: a copy, a read, a conversion) and sends it while it writes the next into the other.  The copies go
+/// after the caller's work on the default stream (a zeroing of their places); all have landed when it returns.  False
+/// with why in `err`: a piece's own (what it throws too), else `what` and the CUDA error.
+bool upload_pieces(size_t count, uint64_t stage_bytes, const UploadPiece& piece, const char* what, std::string& err);
+/// The jobs' bytes into the current device's memory in 8 MiB pieces, upload_pieces' way: a thread copies a piece from
+/// the source (taking a mapping's page faults) into its staging.  False with why in `err`, `what` naming the upload.
 bool upload_parallel(const std::vector<Upload>& jobs, const char* what, std::string& err);
 /// Piece i of upload_filled written into `stage`; false with why in `why`.  Called from several threads at once.
 using UploadFill = std::function<bool(size_t i, uint8_t* stage, std::string& why)>;

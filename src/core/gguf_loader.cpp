@@ -38,20 +38,11 @@ bool tensor_floats(const lamina::TensorInfo& t, const uint8_t* src, std::vector<
     return true;
 }
 
-namespace {
-
-/// Piece i of a staged upload: written into `stage` (at most the stage's bytes), its bytes and their place on the
-/// device set; false with why in `why`
-using StagedPiece = std::function<bool(size_t i, uint8_t* stage, void*& dev, uint64_t& bytes, std::string& why)>;
-
-// `count` pieces from up to kUploadThreads threads, each with a stream and two halves of `stage_bytes` of pinned
-// staging: a thread writes a piece into one half and sends it while it writes the next into the other.  Where the
-// driver pins no more (an expert arena pinned as far as it allows: UD-Q4_K_XL's here) a thread's staging is pageable,
-// each copy then waiting for itself; LAMINA_UPLOAD_PAGEABLE=1 (tests): every thread's.  The streams wait for the
-// caller's work on the default stream (the zeros around its pieces: device_room's tails, a cleared allocation), which
-// the threads' own ends then cover.  `what` names the upload in a CUDA error; a piece's own error is its why, what it
-// throws (a conversion's bad_alloc) one too.
-bool upload_staged(size_t count, uint64_t stage_bytes, const StagedPiece& piece, const char* what, std::string& err) {
+// Where the driver pins no more (an expert arena pinned as far as it allows: UD-Q4_K_XL's here) a thread's staging is
+// pageable, each copy then waiting for itself; LAMINA_UPLOAD_PAGEABLE=1 (tests): every thread's.  The streams wait for
+// the caller's work on the default stream (the zeros around its pieces: device_room's tails, a cleared allocation),
+// which the threads' own ends then cover.
+bool upload_pieces(size_t count, uint64_t stage_bytes, const UploadPiece& piece, const char* what, std::string& err) {
     if (count == 0) return true;
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess) {
@@ -137,8 +128,6 @@ bool upload_staged(size_t count, uint64_t stage_bytes, const StagedPiece& piece,
     return false;
 }
 
-}   // namespace
-
 // (upstream PR #2673's form: one synchronous cudaMemcpy a matrix took the mapping's faults one at a time, UD-Q4_K_XL's
 // 2,975 MiB of dense matrices in ~1.5-2 s with the file cached)
 bool upload_parallel(const std::vector<Upload>& jobs, const char* what, std::string& err) {
@@ -146,7 +135,7 @@ bool upload_parallel(const std::vector<Upload>& jobs, const char* what, std::str
     std::vector<std::pair<size_t, uint64_t>> pieces;   // (job, offset)
     for (size_t j = 0; j < jobs.size(); ++j)
         for (uint64_t o = 0; o < jobs[j].bytes; o += PIECE) pieces.emplace_back(j, o);
-    return upload_staged(
+    return upload_pieces(
         pieces.size(), PIECE,
         [&](size_t i, uint8_t* stage, void*& dev, uint64_t& n, std::string&) {
             const auto [j, o] = pieces[i];
@@ -159,7 +148,7 @@ bool upload_parallel(const std::vector<Upload>& jobs, const char* what, std::str
 }
 
 bool upload_filled(void* dev, size_t n, uint64_t bytes, const UploadFill& fill, const char* what, std::string& err) {
-    return upload_staged(
+    return upload_pieces(
         n, bytes,
         [&](size_t i, uint8_t* stage, void*& at, uint64_t& b, std::string& why) {
             at = (uint8_t*) dev + i * bytes;
