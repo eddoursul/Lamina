@@ -553,14 +553,22 @@ std::string inkling2_file_problem(const GgufModel& m, const FileCheckOptions& o)
     return {};
 }
 
-std::string lora_file_problem(const GgufFile& f, const GgufModel* m) {
-    const auto str = [&](const char* k) { return meta_string(f, k); };
-    // the adapter's own (q36_load.cpp's lora_read)
-    if (str("general.type") != "adapter")
-        return "general.type is '" + str("general.type") + "', not 'adapter' (a LoRA adapter's GGUF)";
-    if (str("adapter.type") != "lora") return "adapter.type is '" + str("adapter.type") + "', not 'lora'";
-    const std::string arch = str("general.architecture");
-    ModelGeometry g;
+namespace {
+
+/// An adapter's pair of rank-r matrices for one of the model's
+struct AdapterPair {
+    const TensorInfo *a = nullptr, *b = nullptr;
+};
+/// The pairs by the name of the matrix they adapt
+using AdapterPairs = std::map<std::string, AdapterPair>;
+
+/// The adapter's own keys (q36_load.cpp's lora_read) and its architecture: the model's (`g` its geometry), without a
+/// model one of the families that take adapters.  "" or the refusal.
+std::string lora_header_problem(const GgufFile& f, const GgufModel* m, ModelGeometry& g) {
+    const std::string type = meta_string(f, "general.type"), kind = meta_string(f, "adapter.type"),
+                      arch = meta_string(f, "general.architecture");
+    if (type != "adapter") return "general.type is '" + type + "', not 'adapter' (a LoRA adapter's GGUF)";
+    if (kind != "lora") return "adapter.type is '" + kind + "', not 'lora'";
     if (m != nullptr) {
         std::string err;
         if (!geometry_from_gguf(m->meta(), g, err)) return "the model: " + err;
@@ -573,18 +581,20 @@ std::string lora_file_problem(const GgufFile& f, const GgufModel* m) {
     }
     if (f.get("adapter.alora.invocation_tokens") != nullptr)
         return "an activated LoRA (aLoRA), which this path does not run";
-    struct Pair {
-        const TensorInfo *a = nullptr, *b = nullptr;
-    };
-    std::map<std::string, Pair> pairs;
+    return {};
+}
+
+/// The adapter's tensors as `pairs` (its norms' vectors aside), each pair whole, its two matrices of one rank, of a
+/// type the load reads and inside the file.  "" or the refusal.
+std::string lora_pairs_problem(const GgufFile& f, AdapterPairs& pairs) {
+    constexpr std::string_view kA = ".lora_a", kB = ".lora_b";
     for (const TensorInfo& t : f.tensors()) {
         const std::string& n = t.name;
-        auto ends = [&](const char* s) {
-            const size_t k = std::char_traits<char>::length(s);
-            return n.size() > k && n.compare(n.size() - k, k, s) == 0;
+        auto ends = [&](std::string_view s) {
+            return n.size() > s.size() && n.compare(n.size() - s.size(), s.size(), s) == 0;
         };
-        if (ends(".lora_a") || ends(".lora_b"))
-            (ends(".lora_a") ? pairs[n.substr(0, n.size() - 7)].a : pairs[n.substr(0, n.size() - 7)].b) = &t;
+        if (ends(kA)) pairs[n.substr(0, n.size() - kA.size())].a = &t;
+        else if (ends(kB)) pairs[n.substr(0, n.size() - kB.size())].b = &t;
         else if (!ends("_norm.weight")) return "the tensor " + n + " has an unexpected suffix";
     }
     for (const auto& [name, p] : pairs) {
@@ -600,47 +610,57 @@ std::string lora_file_problem(const GgufFile& f, const GgufModel* m) {
             if (!f.in_bounds(*t)) return t->name + " (" + t->type_name() + ") has no known size inside the file";
         }
     }
-    if (pairs.empty()) return "no LoRA pairs";
-    if (m == nullptr) return {};
-    // each pair's product in the model (lora_target, load_loras): a matrix the path computes, of the pair's widths
-    for (const auto& [name, p] : pairs) {
-        int64_t n_in = 0, n_out = 0;
-        std::string why;
-        std::string_view rest;
-        const int64_t l = lamina::block_layer(name, &rest);
-        const std::string s(rest);
-        static const std::set<std::string> mats = {
-            "attn_qkv.weight",       "attn_gate.weight",    "ssm_out.weight",       "attn_q.weight", "attn_k.weight",
-            "attn_v.weight",         "attn_output.weight",  "ffn_gate.weight",      "ffn_up.weight", "ffn_down.weight",
-            "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"};
-        const TensorInfo* t = m->find(name);
-        auto take = [&] {
-            if (t == nullptr || t->shape.size() < 2) {
-                why = "the model has no such tensor";
-                return;
-            }
-            n_in = (int64_t) t->shape[0];
-            n_out = (int64_t) t->shape[1];
-        };
-        if (name == "output.weight") take();
-        else if (name == "token_embd.weight") why = "this path takes no pair for the embedding";
-        else if (l < 0 || l > g.n_layers || (l == g.n_layers && g.n_mtp_layers == 0))
+    return pairs.empty() ? "no LoRA pairs" : std::string();
+}
+
+/// The pair of `name` against the model `m` of geometry `g`: a matrix the path computes (lora_target, load_loras), of
+/// the pair's widths.  "" or the refusal.
+std::string lora_target_problem(const std::string& name, const AdapterPair& p, const GgufModel& m,
+                                const ModelGeometry& g) {
+    static const std::set<std::string> mats = {
+        "attn_qkv.weight",       "attn_gate.weight",    "ssm_out.weight",       "attn_q.weight", "attn_k.weight",
+        "attn_v.weight",         "attn_output.weight",  "ffn_gate.weight",      "ffn_up.weight", "ffn_down.weight",
+        "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"};
+    int64_t n_in = 0, n_out = 0;
+    std::string why;
+    std::string_view rest;
+    const int64_t l = lamina::block_layer(name, &rest);
+    const std::string s(rest);
+    const TensorInfo* t = m.find(name);
+    auto take = [&] {
+        if (t == nullptr || t->shape.size() < 2) {
             why = "the model has no such tensor";
-        else if (mats.count(s) != 0 || (s == "nextn.eh_proj.weight" && l == g.n_layers)) take();
-        else if ((s == "ssm_alpha.weight" || s == "ssm_beta.weight") && t != nullptr && l < g.n_layers &&
-                 !is_qsa_layer(g, l)) {
-            n_in = g.n_embd;
-            n_out = g.ssm_v_heads;
-        } else if (s.find("_exps.") != std::string::npos) why = "this path takes no pair for the routed experts";
-        else if (s.rfind("ffn_gate_inp", 0) == 0)
-            why = "this path takes no pair for the router or the shared expert's gate";
-        else why = "the model has no such tensor";
-        if (!why.empty()) return name + ": " + why;
-        if (std::string e = lora_pair_problem(name, n_in, n_out, (int64_t) p.a->shape[0], (int64_t) p.b->shape[1],
-                                              (int64_t) p.a->shape[1]);
-            !e.empty())
-            return e;
-    }
+            return;
+        }
+        n_in = (int64_t) t->shape[0];
+        n_out = (int64_t) t->shape[1];
+    };
+    if (name == "output.weight") take();
+    else if (name == "token_embd.weight") why = "this path takes no pair for the embedding";
+    else if (l < 0 || l > g.n_layers || (l == g.n_layers && g.n_mtp_layers == 0)) why = "the model has no such tensor";
+    else if (mats.count(s) != 0 || (s == "nextn.eh_proj.weight" && l == g.n_layers)) take();
+    else if ((s == "ssm_alpha.weight" || s == "ssm_beta.weight") && t != nullptr && l < g.n_layers &&
+             !is_qsa_layer(g, l)) {
+        n_in = g.n_embd;
+        n_out = g.ssm_v_heads;
+    } else if (s.find("_exps.") != std::string::npos) why = "this path takes no pair for the routed experts";
+    else if (s.rfind("ffn_gate_inp", 0) == 0)
+        why = "this path takes no pair for the router or the shared expert's gate";
+    else why = "the model has no such tensor";
+    if (!why.empty()) return name + ": " + why;
+    return lora_pair_problem(name, n_in, n_out, (int64_t) p.a->shape[0], (int64_t) p.b->shape[1],
+                             (int64_t) p.a->shape[1]);
+}
+
+}   // namespace
+
+std::string lora_file_problem(const GgufFile& f, const GgufModel* m) {
+    ModelGeometry g;
+    AdapterPairs pairs;
+    if (std::string e = lora_header_problem(f, m, g); !e.empty()) return e;
+    if (std::string e = lora_pairs_problem(f, pairs); !e.empty() || m == nullptr) return e;
+    for (const auto& [name, p] : pairs)
+        if (std::string e = lora_target_problem(name, p, *m, g); !e.empty()) return e;
     return {};
 }
 
