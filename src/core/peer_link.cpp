@@ -432,6 +432,7 @@ bool PeerLinks::configure(const std::string& text, std::string& err) {
     State& s = state();
     const std::lock_guard<std::mutex> lk(s.mu);
     s.rules = std::move(rules);
+    s.pairs.clear();   // (the checks stay: the boot's)
     return true;
 }
 

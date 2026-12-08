@@ -86,15 +86,16 @@ inline int peer_pick(const double t[4][2][2], const bool usable[4], const bool m
 std::string check_line(int i, int j, const PeerCheck& c, int setting);
 bool parse_check_line(const std::string& line, int& i, int& j, PeerCheck& c);
 
-/// The process's peer access.  CUDA's is a context's, so every path's copies between two cards go the same way: the
-/// program reads --p2p (configure) before the engine starts; a path checks its cards early (check) and names the
-/// crossings it makes (setup), each pair's setting decided once - a rule's, else auto's from the pair's check - and
-/// applied; the paths then ask which card makes a pair's copies (maker) and whose kernels reach the other's memory
-/// (reaches).
+/// The process's peer access.  CUDA's is a context's, so every path's copies between two cards go the same way: each
+/// engine start gives its line's --p2p to configure (auto where the line has none); a path checks its cards early
+/// (check) and names the crossings it makes (setup), each pair's setting decided once - a rule's, else auto's from the
+/// pair's check - and applied; the paths then ask which card makes a pair's copies (maker) and whose kernels reach the
+/// other's memory (reaches).
 class PeerLinks {
 public:
     static PeerLinks& get();
-    /// --p2p's rules (parse_peer_rules); false with `err`
+    /// --p2p's rules (parse_peer_rules) for the engine starting now, the pairs an earlier one set up forgotten (the
+    /// checks kept: the boot's); false with `err`
     bool configure(const std::string& text, std::string& err);
     /// The checks of every two of `devices` (CUDA ordinals) that offer peer access, best before the engine fills their
     /// memory: this boot's cache (LAMINA_PEER_CACHE: its file, or 0: none), else a child process for those it lacks

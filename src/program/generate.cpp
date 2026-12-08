@@ -469,10 +469,12 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
     return 0;
 }
 
-/// --p2p taken out of the line (into `line`, argc and argv pointing at it), its rules given to core::PeerLinks: the
-/// GPUs' peer access, one setting per pair for every path.  0, else 2 with the reason said.
-int take_p2p(int& argc, char**& argv, std::vector<char*>& line) {
+/// --p2p taken out of the line (into `line`, argc and argv pointing at it) and read; with `start`, its rules (the last
+/// --p2p's, "auto" where the line has none) given to core::PeerLinks: the GPUs' peer access, one setting per pair for
+/// every path of this start, whatever an earlier line of the process set.  0, else 2 with the reason said.
+int take_p2p(int& argc, char**& argv, std::vector<char*>& line, bool start) {
     line.assign(argv, argv + argc);
+    std::string text = "auto";
     for (size_t i = 1; i < line.size();) {
         const std::string a = line[i];
         if (a == "--p2p") {
@@ -480,8 +482,9 @@ int take_p2p(int& argc, char**& argv, std::vector<char*>& line) {
                 std::fprintf(stderr, "lamina: --p2p needs a value: auto, off or rules (CARD+CARD=MODE, ...)\n");
                 return 2;
             }
-            std::string err;
-            if (!lamina::core::PeerLinks::get().configure(line[i + 1], err)) {
+            text = line[i + 1];
+            std::vector<lamina::core::PeerRule> rules;
+            if (std::string err; !lamina::core::parse_peer_rules(text, rules, err)) {
                 std::fprintf(stderr, "lamina: --p2p %s\n", err.c_str());
                 return 2;
             }
@@ -489,6 +492,10 @@ int take_p2p(int& argc, char**& argv, std::vector<char*>& line) {
             continue;
         }
         ++i;
+    }
+    if (std::string err; start && !lamina::core::PeerLinks::get().configure(text, err)) {
+        std::fprintf(stderr, "lamina: --p2p %s\n", err.c_str());
+        return 2;
     }
     argc = (int) line.size();
     line.push_back(nullptr);
@@ -500,7 +507,7 @@ int take_p2p(int& argc, char**& argv, std::vector<char*>& line) {
 
 int lamina::program::check_args(int argc, char** argv) {
     std::vector<char*> line;
-    if (const int rc = take_p2p(argc, argv, line); rc != 0) return rc;
+    if (const int rc = take_p2p(argc, argv, line, false); rc != 0) return rc;
     if (const int rc = family_check(argc, argv); rc != kOwnFile) return rc;
     Options o;
     bool help = false;
@@ -589,7 +596,7 @@ int lamina::program::run_paths(int argc, char** argv) {
     // device ordinals in nvidia-smi's order, not CUDA's fastest-first guess (before the first CUDA call)
     lamina::platform::set_env("CUDA_DEVICE_ORDER", "PCI_BUS_ID", false);
     std::vector<char*> line;
-    if (const int rc = take_p2p(argc, argv, line); rc != 0) return rc;
+    if (const int rc = take_p2p(argc, argv, line, true); rc != 0) return rc;
     if (const int rc = family_switch(argc, argv); rc != kOwnFile) return rc;   // another family's path
     Options o;
     bool help = false;
