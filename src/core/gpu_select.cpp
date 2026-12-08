@@ -227,21 +227,27 @@ std::vector<GpuInfo> list_gpus(bool all) {
     return out;
 }
 
-int pick_main_gpu(const std::vector<GpuInfo>& gpus) {
+int pick_main_card(const std::vector<MainCard>& cards) {
+    constexpr int kMinCc = 80;   // compute capability 8.0
     int best = -1;
-    bool best_display = false;
-    for (const GpuInfo& g : gpus) {
-        if (g.cc < 80) continue;
-        const bool display = gpu_in_desktop_use(g.bus_id);
+    for (size_t i = 0; i < cards.size(); ++i) {
+        const MainCard& g = cards[i];
+        if (!g.allowed || (g.cc != 0 && g.cc < kMinCc)) continue;
         if (best >= 0) {
-            const GpuInfo& b = gpus[(size_t) best];
-            if (display != best_display ? display : g.memory != b.memory ? g.memory < b.memory : g.ordinal > b.ordinal)
+            const MainCard& b = cards[(size_t) best];
+            if (g.display != b.display ? g.display : g.memory != b.memory ? g.memory < b.memory : g.number > b.number)
                 continue;
         }
-        best = g.ordinal;
-        best_display = display;
+        best = (int) i;
     }
     return best;
+}
+
+int pick_main_gpu(const std::vector<GpuInfo>& gpus) {
+    std::vector<MainCard> cards;
+    for (const GpuInfo& g : gpus) cards.push_back({g.ordinal, g.cc, gpu_in_desktop_use(g.bus_id), (int64_t) g.memory});
+    const int i = pick_main_card(cards);
+    return i < 0 ? -1 : gpus[(size_t) i].ordinal;
 }
 
 std::optional<PciBus> parse_pci_bus(std::string_view id) {

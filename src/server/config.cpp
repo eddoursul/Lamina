@@ -694,23 +694,11 @@ std::vector<GpuInfo> nvidia_gpus() {
 }
 
 int pick_main_gpu(const std::vector<GpuInfo>& gpus, const std::vector<int>& allowed) {
-    int best = -1;
-    for (size_t i = 0; i < gpus.size(); ++i) {
-        const GpuInfo& g = gpus[i];
-        // 0: nvidia-smi does not say, and the engine's own check decides
-        if ((g.cc != 0 && g.cc < 80) ||
-            (!allowed.empty() && std::find(allowed.begin(), allowed.end(), g.index) == allowed.end()))
-            continue;
-        if (best >= 0) {
-            const GpuInfo& b = gpus[(size_t) best];
-            if (g.display != b.display         ? g.display
-                : g.memory_mib != b.memory_mib ? g.memory_mib < b.memory_mib
-                                               : g.index > b.index)
-                continue;
-        }
-        best = (int) i;
-    }
-    return best;
+    std::vector<core::MainCard> cards;   // (a compute capability nvidia-smi does not say: the engine's check decides)
+    for (const GpuInfo& g : gpus)
+        cards.push_back({g.index, g.cc, g.display, g.memory_mib,
+                         allowed.empty() || std::find(allowed.begin(), allowed.end(), g.index) != allowed.end()});
+    return core::pick_main_card(cards);
 }
 
 int find_gpu(const std::string& spec_in, const std::vector<GpuInfo>& gpus, std::string* why) {

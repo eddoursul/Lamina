@@ -88,9 +88,23 @@ std::vector<size_t> find_cards(const std::vector<CardName>& cards, std::string_v
 /// (src/server/config.cpp) reads names the same way (find_cards).
 int find_gpu(const std::vector<GpuInfo>& gpus, const std::string& spec, std::string& why);
 
-/// The main GPU where none is named, as lamina -m picks one (src/server/config.cpp pick_main_gpu): of the cards of
-/// compute capability 8.0 or newer, those not in the desktop's use (gpu_in_desktop_use) first, then the most VRAM,
-/// then the lower ordinal; -1 where none is.  No CUDA context is made.
+/// A card as pick_main_card sees it: its number, compute capability (x 10; 0 where its list does not say, kept),
+/// whether the desktop uses it, its memory (in one unit for every card), and whether the caller lets it run the model.
+struct MainCard {
+    int number = -1;
+    int cc = 0;
+    bool display = false;
+    int64_t memory = 0;
+    bool allowed = true;
+};
+
+/// The main GPU's rule, the engine's (pick_main_gpu) and lamina's (src/server/config.cpp, nvidia-smi's list): of the
+/// allowed cards of compute capability 8.0 or newer, those the desktop does not use first, then the most memory, then
+/// the lower number; its place in `cards`, -1 where none is.
+int pick_main_card(const std::vector<MainCard>& cards);
+
+/// The main GPU where none is named, by pick_main_card's rule (the desktop's use: gpu_in_desktop_use); its ordinal, -1
+/// where none is.  No CUDA context is made.
 int pick_main_gpu(const std::vector<GpuInfo>& gpus);
 
 /// A GPU another part of this process keeps memory on (lamina's image encoder runs in the server's process,
