@@ -478,8 +478,13 @@ bool MtpDrafter::put_dense(const std::vector<DenseIn>& in, uint64_t& dense_bytes
         tensors_.push_back({t.name, t.kind, t.rows, t.cols, dense_bytes, t.bytes});
         dense_bytes += t.bytes;
     }
-    if (in.empty() || !dense_.alloc(dense_bytes)) {
-        err = "mtp: dense weights do not fit";
+    if (in.empty()) {
+        err = "mtp: the layer has no dense weights";
+        return false;
+    }
+    if (!dense_.alloc(dense_bytes)) {
+        err = "mtp: the dense weights' " + std::to_string(dense_bytes >> 20) + " MiB do not fit in VRAM (" +
+              cudaGetErrorString(dense_.refusal()) + ")";
         return false;
     }
     std::vector<Upload> jobs;
@@ -564,8 +569,14 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
     auto tensor = [&](const std::string& src, const uint8_t*& data) -> const TensorInfo* {
         size_t s = 0;
         const TensorInfo* t = m->find(b + src, &s);
-        if (t == nullptr || t->shape.empty() || t->shape.size() > 2 || !m->in_bounds(*t, s)) {
-            err = "mtp: " + path + " has no " + b + src + " of one or two dimensions";
+        const std::string why =
+            t == nullptr ? "has no " + b + src
+            : t->shape.empty() || t->shape.size() > 2
+                ? "has " + b + src + " of " + std::to_string(t->shape.size()) + " dimensions, not one or two"
+            : !m->in_bounds(*t, s) ? "has " + b + src + " past its end"
+                                   : std::string();
+        if (!why.empty()) {
+            err = "mtp: " + path + " " + why;
             return nullptr;
         }
         data = m->shard(s).tensor_data(*t);
