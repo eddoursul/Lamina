@@ -81,18 +81,6 @@ public:
     using Bytes = std::function<uint64_t(int64_t lo, int64_t held)>;
     /// Cells [lo, hi) of a copy in RAM into `out`, laid out as Copy lays out [lo, hi).
     using Pack = std::function<void(int64_t lo, int64_t hi, uint8_t* out)>;
-    /// A record's pieces, back to back in its slot.  `fits`: the buffer has room for n rounded up to whole pages, so
-    /// a page-aligned one alone is read or written as it is; else through the stage.
-    struct Piece {
-        const void* p;
-        uint64_t n;
-        bool fits = false;
-    };
-    struct Into {
-        void* p;
-        uint64_t n;
-        bool fits = false;
-    };
     static constexpr uint64_t kFloor = uint64_t(4) << 30;   ///< the disk's free bytes the tier never takes
 
     DiskTier() = default;
@@ -145,9 +133,11 @@ public:
     /// The first `cells` cells of `f`'s blocks to the device, in order (each block up to where the next one starts);
     /// more than `f.cells` refused.
     bool get_cells(const DiskFile& f, int64_t cells, const Copy& copy);
-    /// A record of `key` from its pieces (at most slot_bytes() in all), in a slot of `f`'s own; and back.
-    bool put_record(DiskFile& f, int64_t key, const std::vector<Piece>& pieces);
-    bool get_record(const DiskFile& f, int64_t key, const std::vector<Into>& pieces);
+    /// A record of `key`, the `n` bytes at `p` (slot_bytes() at most), in a slot of `f`'s own; and back.  `fits`: the
+    /// buffer has room for n rounded up to whole pages, so a page-aligned one is written or read as it is; else
+    /// through the stage.
+    bool put_record(DiskFile& f, int64_t key, const void* p, uint64_t n, bool fits = false);
+    bool get_record(const DiskFile& f, int64_t key, void* p, uint64_t n, bool fits = false);
 
 private:
     /// Cells per block: whole units whose layout fits a stage half (one block where [lo, hi) fits whole).

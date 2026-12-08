@@ -239,11 +239,11 @@ bool SequenceCache::disk_get_kv(const DiskFile& f, int64_t cells) {
 }
 
 bool SequenceCache::disk_put_ckpt(DiskFile& f, int64_t pos, const void* host) {
-    return disk_->put_record(f, pos, {{host, ckpt_bytes_, true}});   // (the cache's buffers: whole pages)
+    return disk_->put_record(f, pos, host, ckpt_bytes_, true);   // (the cache's buffers: whole pages)
 }
 
 bool SequenceCache::disk_get_ckpt(const DiskFile& f, int64_t pos, void* host) {
-    return disk_->get_record(f, pos, {{host, ckpt_bytes_, true}});
+    return disk_->get_record(f, pos, host, ckpt_bytes_, true);
 }
 
 bool SequenceCache::load_ckpt(Seq& s, int64_t pos) {

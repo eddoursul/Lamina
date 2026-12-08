@@ -7,13 +7,14 @@
 //      to the new one, the file holds the new cells, the old ones before the cut stay;
 //   4. a copy in RAM (the park's layout) written as the same blocks, in two pieces (a part written ahead, then
 //      the rest), read back as the cells;
-//   5. records in slots: pieces back to back, a slot freed and reused, a record past its slot refused;
+//   5. records in slots: through the stage and as they are, a slot freed and reused, a record past its slot refused;
 //   6. the folder and its files go with the tier;
 //   7. the budget and the room by the disk's free bytes: unknown ones bound nothing (the budget does), a full disk's
 //      leave no room;
 //   8. ranges a file cannot take are refused: cells after a gap, more cells than it holds, a start off the unit's
 //      grid, a unit of 0.
 #include "lamina/core/disk_tier.hpp"
+#include "lamina/platform/spill.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -139,17 +140,25 @@ int main() {
         Device fromram;
         check(tier.get_cells(*g, 25000, copy_of(fromram)) && fromram.same(dev, 0, 25000), "and read back as the cells");
         // 5. records
-        const std::string s1(700, 'a'), s2(300, 'b');
-        check(tier.put_record(*g, 100, {{s1.data(), s1.size()}, {s2.data(), s2.size()}}), "a record of two pieces");
-        std::string r1(700, 0), r2(300, 0);
-        check(tier.get_record(*g, 100, {{r1.data(), r1.size()}, {r2.data(), r2.size()}}) && r1 == s1 && r2 == s2,
-              "read back piece for piece");
-        check(tier.put_record(*g, 200, {{s2.data(), s2.size()}}) && g->n_slots == 2, "a second slot");
+        std::string s1(1000, 'a');
+        std::memset(s1.data() + 700, 'b', 300);
+        check(tier.put_record(*g, 100, s1.data(), s1.size()), "a record through the stage");
+        std::string r1(1000, 0);
+        check(tier.get_record(*g, 100, r1.data(), r1.size()) && r1 == s1, "read back through the stage");
+        const size_t page = 4096;   // (a slot is the record's bytes in whole pages)
+        uint8_t* const whole = static_cast<uint8_t*>(lamina::platform::spill_alloc(page));
+        uint8_t* const into = static_cast<uint8_t*>(lamina::platform::spill_alloc(page));
+        std::memcpy(whole, s1.data(), s1.size());
+        check(tier.put_record(*g, 200, whole, s1.size(), true) && g->n_slots == 2 &&
+                  tier.get_record(*g, 200, into, s1.size(), true) && std::memcmp(into, s1.data(), s1.size()) == 0,
+              "a second slot: a buffer of whole pages written and read as it is");
+        lamina::platform::spill_free(whole);
+        lamina::platform::spill_free(into);
         g->forget(100);
-        check(tier.put_record(*g, 300, {{s1.data(), s1.size()}}) && g->n_slots == 2 && *g->slot(300) == 0,
+        check(tier.put_record(*g, 300, s1.data(), 300) && g->n_slots == 2 && *g->slot(300) == 0,
               "a freed slot taken again");
-        const std::string big(5000, 'c');   // (a slot is the record's bytes in whole pages: 4,096)
-        check(!tier.put_record(*g, 400, {{big.data(), big.size()}}), "a record past its slot refused");
+        const std::string big(5000, 'c');
+        check(!tier.put_record(*g, 400, big.data(), big.size()), "a record past its slot refused");
         // 8. ranges the file cannot take: a gap after its cells, more cells than it holds, off the unit's grid
         auto h = tier.make();
         check(tier.put_cells(*h, 0, 100, 4, bytes, copy_of(dev)) &&
