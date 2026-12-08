@@ -75,7 +75,9 @@ LAMINA_GGML_ID(MXFP4)
 LAMINA_GGML_ID(NVFP4)
 LAMINA_GGML_ID(Q1_0)
 LAMINA_GGML_ID(Q2_0)
+LAMINA_GGML_ID(F8_E4M3)
 #undef LAMINA_GGML_ID
+static_assert(GGML_TYPE_COUNT == lamina::GgmlType::F8_E4M3 + 1, "a GgmlType id for each of ggml's types");
 
 namespace lamina::core {
 namespace {

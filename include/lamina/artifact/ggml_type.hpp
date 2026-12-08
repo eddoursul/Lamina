@@ -25,12 +25,11 @@ inline constexpr int kQ8KBytes = 292;    // block_q8_K
 // values)
 inline constexpr std::size_t kWeightPad = 4096;
 
-// ggml.h's enum ggml_type (model_check.cpp static_asserts the ids it shares with the build's ggml): Q2_0 (42) is
-// PrismML's ternary 2-bit encoding, F8_E4M3 (43) one byte a value with no scale, mainline's since after the build's
-// ggml; and the forks' ids this engine names: 143-149 Agention's APR trellis types (the engine's kernels take
-// TQP5-TQP7, Gyro-L's), MXFP8 (63) unsloth's Inkling fork's, which wrote it as 43 before mainline took 43 (GgufFile
-// tells the two apart by their bytes).  Unscoped in a struct: the names are scoped, the values compare and switch as
-// the int literals they name.
+// ggml.h's enum ggml_type (model_check.cpp static_asserts them against the build's ggml): Q2_0 (42) is PrismML's
+// ternary 2-bit encoding, F8_E4M3 (43) one byte a value with no scale; and the forks' ids this engine names: 143-149
+// Agention's APR trellis types (the engine's kernels take TQP5-TQP7, Gyro-L's), MXFP8 (63) unsloth's Inkling fork's,
+// which wrote it as 43 before mainline took 43 (GgufFile tells the two apart by their bytes).  Unscoped in a struct:
+// the names are scoped, the values compare and switch as the int literals they name.
 struct GgmlType {
     enum : int {
         F32 = 0,
