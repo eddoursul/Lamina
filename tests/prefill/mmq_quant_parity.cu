@@ -1,7 +1,8 @@
 // mmq_quant_parity - the prompt experts' q8_1 inputs, each in one kernel, byte for byte the pair it replaces:
 //   mmq::quantize_f16 with row ids (the routed rows from the FP16 input) against gather_rows16_f32 + mmq::quantize,
 //   mmq::swiglu_quantize (H) against mmq::swiglu + mmq::quantize (gate/up rows split and interleaved),
-//   and both with a Hadamard rotation in them (`signs`) against hadamard_rows between the pair,
+//   and both with a Hadamard rotation in them (`signs`; H's from either gate/up layout) against hadamard_rows between
+//   the pair,
 // for every q8_1 layout MMQ reads (D4: Q8_0 IQ4_NL Q2_0 IQ3_S, DS4: Q5_1 Q4_K, D2S6: Q2_K), on rows routed as the
 // prompt path routes them (10 of 512 experts a token, grouped by expert), with an all-zero token and row counts that
 // are multiples of nothing.  --bench: both forms at a batch of 8192 rows (the engine's), ms and the rows' bytes moved.
@@ -184,26 +185,27 @@ void rotated_case(int64_t T, std::mt19937& rng, cudaStream_t s) {
                        std::to_string(qb) + " bytes differ");
 
     std::normal_distribution<float> gate(0.0f, 4.0f), up(0.0f, 2.0f);
-    std::vector<float> gu((size_t) (rows * 2 * FF));
-    for (int64_t r = 0; r < rows; ++r)
-        for (int64_t k = 0; k < FF; ++k) {
-            gu[(size_t) (r * 2 * FF + k)] = gate(rng);
-            gu[(size_t) (r * 2 * FF + FF + k)] = up(rng);
-        }
-    Dev gd(gu.size() * 4), h((size_t) rows * FF * 4);
-    ck(cudaMemcpy(gd.p, gu.data(), gu.size() * 4, cudaMemcpyHostToDevice), "gu");
     const size_t qh = mmq::q8_bytes(rows, FF);
-    Dev ha(qh), hf(qh);
-    ck(cudaMemset(ha.p, 0xA5, qh), "fill");
-    ck(cudaMemset(hf.p, 0xA5, qh), "fill");
-    mmq::swiglu(gd.as<float>(), h.as<float>(), rows, FF, false, s);
-    lamina::kernels::hadamard_rows(h.as<float>(), h.as<float>(), rows, FF, sh.as<float>(), s);
-    mmq::quantize(h.as<float>(), nullptr, ha.p, (int) GGML_TYPE_IQ3_S, FF, FF, rows, s);
-    mmq::swiglu_quantize(gd.as<float>(), hf.p, (int) GGML_TYPE_IQ3_S, rows, FF, false, s, sh.as<float>());
-    ck(cudaStreamSynchronize(s), "sync");
-    d = diff_bytes(ha, hf, qh);
-    report(d == 0, "H rotated, " + std::to_string(rows) + " rows: " + std::to_string(d) + " of " + std::to_string(qh) +
-                       " bytes differ");
+    Dev gd((size_t) (rows * 2 * FF) * 4), h((size_t) rows * FF * 4), ha(qh), hf(qh);
+    for (bool il : {false, true}) {   // gate/up rows split and interleaved
+        std::vector<float> gu((size_t) (rows * 2 * FF));
+        for (int64_t r = 0; r < rows; ++r)
+            for (int64_t k = 0; k < FF; ++k) {
+                gu[(size_t) (il ? r * 2 * FF + 2 * k : r * 2 * FF + k)] = gate(rng);
+                gu[(size_t) (il ? r * 2 * FF + 2 * k + 1 : r * 2 * FF + FF + k)] = up(rng);
+            }
+        ck(cudaMemcpy(gd.p, gu.data(), gu.size() * 4, cudaMemcpyHostToDevice), "gu");
+        ck(cudaMemset(ha.p, 0xA5, qh), "fill");
+        ck(cudaMemset(hf.p, 0xA5, qh), "fill");
+        mmq::swiglu(gd.as<float>(), h.as<float>(), rows, FF, il, s);
+        lamina::kernels::hadamard_rows(h.as<float>(), h.as<float>(), rows, FF, sh.as<float>(), s);
+        mmq::quantize(h.as<float>(), nullptr, ha.p, (int) GGML_TYPE_IQ3_S, FF, FF, rows, s);
+        mmq::swiglu_quantize(gd.as<float>(), hf.p, (int) GGML_TYPE_IQ3_S, rows, FF, il, s, sh.as<float>());
+        ck(cudaStreamSynchronize(s), "sync");
+        d = diff_bytes(ha, hf, qh);
+        report(d == 0, std::string("H rotated, ") + (il ? "interleaved" : "split") + ", " + std::to_string(rows) +
+                           " rows: " + std::to_string(d) + " of " + std::to_string(qh) + " bytes differ");
+    }
 }
 
 // both forms at the engine's batch of 8192 rows: each call's median over 50 after a warm-up, in ms

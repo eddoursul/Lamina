@@ -734,12 +734,12 @@ void swiglu_quantize(const float* gu, void* xq, int t, int64_t rows, int64_t n_f
     const dim3 grid((unsigned) rows, (unsigned) ((ne0 + 4 * B - 1) / (4 * B)));
     const cudaStream_t s = (cudaStream_t) stream;
     const float scale = 1.0f / sqrtf((float) lamina::kernels::cpu::kHadamardBlock);
+#define LAMINA_SWQ_AS(L, IL, ROT)                                                                                      \
+    swiglu_quantize_mmq_q8_1<L, IL, ROT><<<grid, B, 0, s>>>(gu, xq, n_ff, ne0, (int) rows, signs, scale)
 #define LAMINA_SWQ(L)                                                                                                  \
-    (signs != nullptr                                                                                                  \
-         ? swiglu_quantize_mmq_q8_1<L, false, true><<<grid, B, 0, s>>>(gu, xq, n_ff, ne0, (int) rows, signs, scale)    \
-     : interleaved                                                                                                     \
-         ? swiglu_quantize_mmq_q8_1<L, true, false><<<grid, B, 0, s>>>(gu, xq, n_ff, ne0, (int) rows, nullptr, 1.0f)   \
-         : swiglu_quantize_mmq_q8_1<L, false, false><<<grid, B, 0, s>>>(gu, xq, n_ff, ne0, (int) rows, nullptr, 1.0f))
+    (signs != nullptr ? (interleaved ? LAMINA_SWQ_AS(L, true, true) : LAMINA_SWQ_AS(L, false, true))                   \
+     : interleaved    ? LAMINA_SWQ_AS(L, true, false)                                                                  \
+                      : LAMINA_SWQ_AS(L, false, false))
     switch (mmq_get_q8_1_ds_layout((ggml_type) t)) {
         case MMQ_Q8_1_DS_LAYOUT_D4: LAMINA_SWQ(MMQ_Q8_1_DS_LAYOUT_D4); break;
         case MMQ_Q8_1_DS_LAYOUT_DS4: LAMINA_SWQ(MMQ_Q8_1_DS_LAYOUT_DS4); break;
@@ -747,6 +747,7 @@ void swiglu_quantize(const float* gu, void* xq, int t, int64_t rows, int64_t n_f
         default: lamina::kernels::refuse("prefill mmq: no q8_1 layout for type %d", t);
     }
 #undef LAMINA_SWQ
+#undef LAMINA_SWQ_AS
     ck(cudaGetLastError(), "swiglu_quantize");
 }
 
