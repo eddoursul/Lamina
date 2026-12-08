@@ -786,9 +786,9 @@ struct Engine : CardState {
     const uint8_t* taking = nullptr;      // the buffer of the conversation that leaves
                                           // the park with the next kv_copy (kv_take)
     // The conversation the live sequence left in its lot at the last park, until the sequence has cells again (a
-    // copy in, a reset).  The cache may go on with the live one from a checkpoint all the same (another conversation
-    // that keeps its start drops a sixteenth of it): the sequence, in a free lot now, then takes the cells before
-    // it from that lot (live_cells).
+    // copy in from RAM or the disk tier, a reset).  The cache may go on with the live one from a checkpoint all the
+    // same (another conversation that keeps its start drops a sixteenth of it): the sequence, in a free lot now, then
+    // takes the cells before it from that lot (live_cells).
     const uint8_t* left_in_lot = nullptr;
     // A parked conversation's last checkpoint image (the rings and the convolutions' states; what `snap` holds when
     // it is parked) kept on the cards beside its lot - each card its own visits' part - for its return: a state the

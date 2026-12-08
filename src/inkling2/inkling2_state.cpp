@@ -304,6 +304,7 @@ bool Engine::kv_range(int64_t from, int64_t to, int64_t held, uint8_t* host, boo
         const int64_t a = std::max(from, lo);
         return a >= to || host_xfer(xfers(a, to, true));
     }
+    left_in_lot = nullptr;   // (the sequence's cells come from a copy now, as kv_copy's)
     if (cards.empty()) return ensure(to) && host_xfer(xfers(from, to, false));
     if (from == 0) cards_clear();
     bool ok = true;
