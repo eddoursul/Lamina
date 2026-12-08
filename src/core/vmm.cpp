@@ -1,11 +1,14 @@
 #include "lamina/core/vmm.hpp"
 
+#include "lamina/core/cuda_fault.hpp"
 #include "lamina/core/cuda_host.hpp"
 
 #include <cuda.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstdlib>
 #include <mutex>
 #include <utility>
@@ -24,27 +27,30 @@ struct Api {
     decltype(&cuMemMap) map = nullptr;
     decltype(&cuMemUnmap) unmap = nullptr;
     decltype(&cuMemSetAccess) access = nullptr;
+    decltype(&cuDeviceGetAttribute) attr = nullptr;
 };
+
+/// Whether card `dev` supports virtual memory management
+bool supports(const Api& a, int dev) {
+    int vmm = 0;
+    return a.attr(&vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, (CUdevice) dev) == CUDA_SUCCESS && vmm;
+}
 
 // never destroyed: the K/V pools and the cache release their chunks from static destructors at exit
 const Api& api() {
     static Api& a = *new Api;
     static std::once_flag once;
     std::call_once(once, [] {
-        decltype(&cuDeviceGetAttribute) attr = nullptr;
         decltype(&cuMemGetAllocationGranularity) granularity = nullptr;
         if (cudaGetDevice(&a.dev) != cudaSuccess) return;
-        if (!driver_entry("cuDeviceGetAttribute", attr) ||
+        if (!driver_entry("cuDeviceGetAttribute", a.attr) ||
             !driver_entry("cuMemGetAllocationGranularity", granularity) ||
             !driver_entry("cuMemAddressReserve", a.reserve) || !driver_entry("cuMemAddressFree", a.free_va) ||
             !driver_entry("cuMemCreate", a.create) || !driver_entry("cuMemRelease", a.release) ||
             !driver_entry("cuMemMap", a.map) || !driver_entry("cuMemUnmap", a.unmap) ||
             !driver_entry("cuMemSetAccess", a.access))
             return;
-        int vmm = 0;
-        if (attr(&vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, (CUdevice) a.dev) != CUDA_SUCCESS ||
-            !vmm)
-            return;
+        if (!supports(a, a.dev)) return;
         CUmemAllocationProp prop{};
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
         prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
@@ -96,7 +102,21 @@ int current_device(const Api& a) {
 
 }   // namespace
 
-bool vmm_available() { return api().ok; }
+bool vmm_available() {
+    constexpr int kCards = 64;   // the cards whose answer is kept (a later one's is asked each time)
+    enum : int { kUnasked, kNo, kYes };
+    static std::array<std::atomic<int>, kCards> asked{};
+    const Api& a = api();
+    if (!a.ok) return false;
+    const int dev = current_device(a);
+    if (dev < 0 || dev >= kCards) return supports(a, dev);
+    int k = asked[(size_t) dev].load(std::memory_order_relaxed);
+    if (k == kUnasked) {
+        k = supports(a, dev) ? kYes : kNo;
+        asked[(size_t) dev].store(k, std::memory_order_relaxed);
+    }
+    return k == kYes;
+}
 
 void vmm_peer(int owner, int reader, bool on) {
     if (!api().ok || owner == reader || owner < 0 || reader < 0 || !peer_vmm()) return;
@@ -118,26 +138,26 @@ void vmm_peer(int owner, int reader, bool on) {
 }
 uint64_t vmm_granularity() { return api().ok ? api().gran : 0; }
 
-VmmChunk vmm_chunk_new() {
+VmmChunk vmm_chunk_new(int device) {
     const Api& a = api();
     if (!a.ok) return 0;
     CUmemAllocationProp prop{};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    prop.location.id = current_device(a);
+    prop.location.id = device >= 0 ? device : current_device(a);
     CUmemGenericAllocationHandle h = 0;
     if (a.create(&h, (size_t) a.gran, &prop, 0) != CUDA_SUCCESS) return 0;
     return (VmmChunk) h;
 }
 
 void vmm_chunk_free(VmmChunk h) {
-    if (h != 0 && api().ok) api().release((CUmemGenericAllocationHandle) h);
+    if (h != 0 && api().ok && !cuda_faulted()) api().release((CUmemGenericAllocationHandle) h);
 }
 
 bool VmmRange::reserve(uint64_t bytes) {
     release();
     const Api& a = api();
-    if (!a.ok || bytes == 0) return false;
+    if (!vmm_available() || bytes == 0) return false;
     const uint64_t n = (bytes + a.gran - 1) / a.gran;
     CUdeviceptr p = 0;
     if (a.reserve(&p, (size_t) (n * a.gran), 0, 0, 0) != CUDA_SUCCESS) return false;
@@ -158,8 +178,10 @@ void VmmRange::release() {
         g.ranges.erase(std::remove(g.ranges.begin(), g.ranges.end(), this), g.ranges.end());
     }
     const Api& a = api();
-    for (int64_t i = 0; i < chunks(); ++i) vmm_chunk_free(unmap(i));
-    a.free_va((CUdeviceptr) base_, (size_t) ((uint64_t) h_.size() * a.gran));
+    if (!cuda_faulted()) {   // (a lost context gets no call: the process's end frees it all)
+        for (int64_t i = 0; i < chunks(); ++i) vmm_chunk_free(unmap(i));
+        a.free_va((CUdeviceptr) base_, (size_t) ((uint64_t) h_.size() * a.gran));
+    }
     base_ = 0;
     h_.clear();
 }
@@ -182,7 +204,7 @@ bool VmmRange::map_one(int64_t i, VmmChunk h) {
 bool VmmRange::set_access(int64_t lo, int64_t hi) {
     if (hi <= lo) return true;
     const Api& a = api();
-    std::vector<CUmemAccessDesc> d{rw(current_device(a))};   // its card's, then its readers' (vmm_peer)
+    std::vector<CUmemAccessDesc> d{rw(dev_)};   // its card's, then its readers' (vmm_peer)
     {
         Registry& g = registry();
         const std::lock_guard<std::mutex> lk(g.mu);

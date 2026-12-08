@@ -576,6 +576,9 @@ if(LAMINA_ENABLE_CUDA)
   # a profile's sized slots: a fill and a read back bounded by their own slot, not by the largest
   lamina_kernel_test(expert_cache_test tests/core/expert_cache_test.cpp LIBS lamina_engine)
   set_tests_properties(expert_cache_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  # a virtual memory range on its own card whichever card is current at its map
+  lamina_kernel_test(vmm_test tests/core/vmm_test.cpp LIBS lamina_core)
+  set_tests_properties(vmm_test PROPERTIES SKIP_RETURN_CODE 77)   # fewer than two GPUs
 
   # The QSA block scores and top-k against the kernels they replaced, kept in the test: bitwise (synthetic data).
   lamina_kernel_test(qsa_select_parity tests/kernels/qsa_select_parity.cu)
