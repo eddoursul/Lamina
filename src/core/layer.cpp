@@ -1,5 +1,6 @@
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "lamina/core/layer.hpp"
+#include "lamina/core/cuda_host.hpp"
 #include "lamina/core/native_head.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
@@ -40,27 +41,7 @@ KvFormat qsa_draft_kv_format() { return g_kv_format == KvFormat::F16 ? KvFormat:
 // ================================ the QSA layers' state ================================
 namespace {
 using lamina::kernels::qsa_shapes;
-using lamina::kernels::QsaIndexerBuffers;
 using lamina::kernels::QsaShapes;
-uint64_t align_up16(uint64_t n) { return (n + 15) & ~15ull; }
-/// One cursor over an arena, so every region is 16-byte aligned without a list of hand-added offsets.
-struct Cursor {
-    uint8_t* p;
-    uint64_t used = 0;
-    template <typename T> T* take(uint64_t count) {
-        T* r = (T*) (p + used);
-        used = align_up16(used + count * sizeof(T));
-        return r;
-    }
-    uint8_t* take_bytes(uint64_t n) {
-        uint8_t* r = p + used;
-        used = align_up16(used + n);
-        return r;
-    }
-};
-}   // namespace
-// namespace
-namespace {
 // a format's K/V arrays in the arena's order, as bytes per cell and KV head
 std::vector<uint64_t> kv_row_bytes(KvFormat kv, uint64_t hd) {
     const uint64_t s8 = hd / lamina::kernels::KV_Q8_GROUP * 2, s4 = hd / lamina::kernels::KV_Q4_GROUP * 2;
@@ -201,6 +182,131 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<VmmChunk()>& t
         }
     return mapped_all;
 }
+
+int64_t kv_pages(int64_t cells, const QsaShapes& s) { return (cells + s.page_size - 1) / s.page_size; }
+/// The indexer's pooled keys: a row per block of cells, and the spare's past the last
+uint64_t pooled_floats(int64_t max_cells, const QsaShapes& s) {
+    return (uint64_t) (max_cells / s.idx_block + 2) * (uint64_t) s.idx_dim;
+}
+
+/// The state's K/V arrays for `pages` pages, in kv_row_bytes' order
+void carve_kv(Bump& b, const QsaShapes& s, int64_t pages, QsaState& st) {
+    std::vector<uint8_t*> a;
+    for (const uint64_t row : kv_row_bytes(st.kv, (uint64_t) s.head_dim))
+        a.push_back(b.take<uint8_t>((uint64_t) pages * s.n_head_kv * s.page_size * row));
+    bind_kv_arrays(st, st.kv, a);
+}
+/// The indexer's key tail, spare key and block position, and with `pooled` its pooled keys
+void carve_indexer(Bump& b, const QsaShapes& s, int64_t max_cells, bool pooled, QsaState& st) {
+    st.idx_tail = b.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
+    st.idx_dead = b.take<float>((uint64_t) s.idx_dim);
+    if (pooled) st.idx_pooled = b.take<float>(pooled_floats(max_cells, s));
+    st.idx_block_pos = b.take<int32_t>(1);
+}
+/// A state's regions in its arena (a counting Bump: their bytes alone): the K/V arrays and the indexer's pooled keys
+/// unless the K/V is elastic (in a range of its own), the page table, the indexer's other buffers, and with `rope` the
+/// rotary tables
+void carve_state(Bump& b, const QsaShapes& s, int64_t max_cells, bool rope, QsaState& st) {
+    const int64_t pages = kv_pages(max_cells, s);
+    if (!g_kv_elastic) carve_kv(b, s, pages, st);
+    st.page_table = b.take<int32_t>((uint64_t) pages);
+    carve_indexer(b, s, max_cells, !g_kv_elastic, st);
+    if (rope) {
+        st.cos_tab = b.take<float>((uint64_t) max_cells * (s.n_rot / 2));
+        st.sin_tab = b.take<float>((uint64_t) max_cells * (s.n_rot / 2));
+    }
+}
+/// A prompt state's regions (qsa_state_prompt_init): the K/V arrays for the pages from `first_page` on, the page table
+/// for all of them, with `indexer` the indexer's buffers
+void carve_prompt_state(Bump& b, const QsaShapes& s, int64_t max_cells, int64_t first_page, bool indexer,
+                        QsaState& st) {
+    const int64_t pages = kv_pages(max_cells, s);
+    st.n_pages = std::max<int64_t>(pages - first_page, 1);
+    st.max_cells = max_cells;
+    carve_kv(b, s, st.n_pages, st);
+    st.page_table = b.take<int32_t>((uint64_t) pages);
+    if (indexer) carve_indexer(b, s, max_cells, true, st);
+}
+
+/// The elastic K/V of a state: its arrays, then the indexer's pooled keys (a row per idx_block cells, and the spare's
+/// past the last), each at a chunk boundary of the state's own range, the first cells mapped
+bool elastic_kv(const QsaShapes& s, int64_t pages, QsaState& st) {
+    if (s.page_size % s.idx_block != 0) {
+        std::fprintf(stderr, "lamina: the elastic K/V needs whole indexer blocks in a page\n");
+        return false;
+    }
+    auto pool = std::make_unique<ElasticPool>();
+    pool->n_pages = pages;
+    pool->page_size = s.page_size;
+    for (const uint64_t row : kv_row_bytes(st.kv, (uint64_t) s.head_dim))
+        pool->add((uint64_t) s.n_head_kv * s.page_size * row);
+    const uint64_t key = (uint64_t) s.idx_dim * 4;
+    pool->add((uint64_t) (s.page_size / s.idx_block) * key, 2 * key);
+    if (!pool->range.reserve(pool->bytes()) || !pool_grow(*pool, g_kv_elastic_init, [] { return (VmmChunk) 0; })) {
+        std::fprintf(stderr, "lamina: the elastic K/V could not reserve or map its pools\n");
+        return false;
+    }
+    std::vector<uint8_t*> a;
+    for (const uint64_t o : pool->off) a.push_back(pool->range.base() + o);
+    st.idx_pooled = (float*) a.back();
+    a.pop_back();
+    bind_kv_arrays(st, st.kv, a);
+    st.kv_elastic = (int32_t) g_pools.size();
+    g_pools.push_back(std::move(pool));
+    return true;
+}
+
+/// The elastic rotary tables, cos and sin, in a range of their own: a chunk's positions built on the host as it is
+/// mapped (pool_grow fills cos's chunk, then sin's of the same positions, which are built once)
+bool elastic_rope(const QsaShapes& s, int64_t pages, QsaState& st) {
+    auto pool = std::make_unique<ElasticPool>();
+    pool->n_pages = pages;
+    pool->page_size = s.page_size;
+    const uint64_t row = (uint64_t) (s.n_rot / 2) * 4;
+    pool->add((uint64_t) s.page_size * row);
+    pool->add((uint64_t) s.page_size * row);
+    pool->fill = [n_rot = (int) s.n_rot, sc = lamina::kernels::rope_scaling(), row, hc = std::vector<float>(),
+                  hs = std::vector<float>(), at = ~0ull](size_t a, uint64_t lo, uint64_t hi, uint8_t* dst) mutable {
+        if (lo != at) {
+            hc.resize((size_t) ((hi - lo) / 4));
+            hs.resize(hc.size());
+            lamina::kernels::build_rope_table(n_rot, sc, (int) (hi / row), hc.data(), hs.data(), (int) (lo / row));
+            at = lo;
+        }
+        return cudaMemcpy(dst, (a == 0 ? hc : hs).data(), (size_t) (hi - lo), cudaMemcpyHostToDevice) == cudaSuccess;
+    };
+    if (!pool->range.reserve(pool->bytes()) || !pool_grow(*pool, g_kv_elastic_init, [] { return (VmmChunk) 0; })) {
+        std::fprintf(stderr, "lamina: the elastic rotary tables could not reserve or map their range\n");
+        return false;
+    }
+    st.cos_tab = (float*) (pool->range.base() + pool->off[0]);
+    st.sin_tab = (float*) (pool->range.base() + pool->off[1]);
+    g_pools.push_back(std::move(pool));
+    return true;
+}
+
+/// The rotary tables carved in the arena, BUILT ON THE HOST IN FLOAT64 and uploaded once: the reference computes its
+/// frequencies in float64, and reproducing that on the device means double-precision pow/cos that need not agree with
+/// the host's libm.  A table shorter than the sequence would have the rotation read past it.
+bool upload_rope(const QsaShapes& s, int64_t max_cells, const QsaState& st) {
+    std::vector<float> hc((size_t) max_cells * (s.n_rot / 2)), hs(hc.size());
+    lamina::kernels::build_rope_table((int) s.n_rot, lamina::kernels::rope_scaling(), (int) max_cells, hc.data(),
+                                      hs.data());
+    if (cudaMemcpy(st.cos_tab, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+        cudaMemcpy(st.sin_tab, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess)
+        return true;
+    std::fprintf(stderr, "lamina: the rotary tables could not be uploaded\n");
+    return false;
+}
+
+/// The page table of `pages` logical pages: page p at physical page p - first, the pages before `first` at the first
+bool upload_page_table(int32_t* table, int64_t pages, int64_t first) {
+    std::vector<int32_t> tab((size_t) pages);
+    for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) std::max<int64_t>(i - first, 0);
+    if (cudaMemcpy(table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess) return true;
+    std::fprintf(stderr, "lamina: the K/V page table could not be uploaded\n");
+    return false;
+}
 }   // namespace
 
 void qsa_set_kv_elastic(bool enabled, int64_t init_cells) {
@@ -261,126 +367,34 @@ void qsa_kv_elastic_release() { g_pools.clear(); }
 void qsa_kv_elastic_fail_fill(int64_t n) { g_fail_fill = n; }
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, KvFormat kv) {
     const QsaShapes s = qsa_shapes(g);
-    const int64_t pages = (max_cells + s.page_size - 1) / s.page_size;
-    uint64_t n = 0;
-    if (!g_kv_elastic)   // the K/V pools (the elastic ones are in their own VMM range)
-        for (const uint64_t b : kv_row_bytes(kv, (uint64_t) s.head_dim))
-            n += align_up16((uint64_t) pages * s.n_head_kv * s.page_size * b);
-    // page_table
-    n += (uint64_t) pages * 4;
-    // tail
-    n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;
-    // dead
-    n += (uint64_t) s.idx_dim * 4;
-    // pooled (the elastic keys are in the K/V's range)
-    if (!g_kv_elastic) n += (uint64_t) ((max_cells / s.idx_block) + 2) * s.idx_dim * 4;
-    // block_pos
-    n += 16;
-    // cos + sin tables (the elastic ones are in their own range)
-    if (with_rope && !g_kv_elastic && rope_tables(s)) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;
-    return align_up16(n) + 256;
+    QsaState st;
+    st.kv = kv;
+    Bump count;
+    carve_state(count, s, max_cells, with_rope && !g_kv_elastic && rope_tables(s), st);
+    return count.used;
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st, const QsaState* share_rope,
                         KvFormat kv) {
     const QsaShapes s = qsa_shapes(g);
-    const int64_t pages = (max_cells + s.page_size - 1) / s.page_size;
-    Cursor c{(uint8_t*) base};
+    const int64_t pages = kv_pages(max_cells, s);
+    const bool own_rope = share_rope == nullptr && rope_tables(s);
+    st = QsaState{};
     st.kv = kv;
-    std::vector<uint8_t*> a;
-    st.kv_elastic = -1;
-    if (g_kv_elastic) {
-        // the elastic K/V: each array at a chunk boundary of the state's own range, the first cells mapped
-        // (then the indexer's pooled keys: a row per idx_block cells, and the spare's past the last)
-        if (s.page_size % s.idx_block != 0) {
-            std::fprintf(stderr, "lamina: the elastic K/V needs whole indexer blocks in a page\n");
-            return 0;
-        }
-        auto pool = std::make_unique<ElasticPool>();
-        pool->n_pages = pages;
-        pool->page_size = s.page_size;
-        for (const uint64_t b : kv_row_bytes(kv, (uint64_t) s.head_dim))
-            pool->add((uint64_t) s.n_head_kv * s.page_size * b);
-        const uint64_t row = (uint64_t) s.idx_dim * 4;
-        pool->add((uint64_t) (s.page_size / s.idx_block) * row, 2 * row);
-        if (!pool->range.reserve(pool->bytes()) || !pool_grow(*pool, g_kv_elastic_init, [] { return (VmmChunk) 0; })) {
-            std::fprintf(stderr, "lamina: the elastic K/V could not reserve or map its pools\n");
-            return 0;
-        }
-        for (const uint64_t o : pool->off) a.push_back(pool->range.base() + o);
-        st.kv_elastic = (int32_t) g_pools.size();
-        g_pools.push_back(std::move(pool));
-    } else {
-        for (const uint64_t b : kv_row_bytes(kv, (uint64_t) s.head_dim))
-            a.push_back(c.take_bytes((uint64_t) pages * s.n_head_kv * s.page_size * b));
-        a.push_back((uint8_t*) c.take<float>((uint64_t) ((max_cells / s.idx_block) + 2) * s.idx_dim));
-    }
-    st.idx_pooled = (float*) a.back();
-    a.pop_back();
-    bind_kv_arrays(st, kv, a);
-    st.page_table = c.take<int32_t>((uint64_t) pages);
     st.n_pages = pages;
     st.max_cells = max_cells;
-    st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
-    st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
-    st.idx_block_pos = c.take<int32_t>(1);
+    Bump b;
+    b.base = (uint8_t*) base;
+    carve_state(b, s, max_cells, own_rope && !g_kv_elastic, st);
+    if (g_kv_elastic && !elastic_kv(s, pages, st)) return 0;
     if (share_rope != nullptr) {
         st.cos_tab = share_rope->cos_tab;
         st.sin_tab = share_rope->sin_tab;
-    } else if (!rope_tables(s)) {
-        st.cos_tab = st.sin_tab = nullptr;
-    } else if (g_kv_elastic) {
-        // the elastic rotary tables, cos and sin: a chunk's positions built on the host as it is mapped
-        auto pool = std::make_unique<ElasticPool>();
-        pool->n_pages = pages;
-        pool->page_size = s.page_size;
-        const uint64_t row = (uint64_t) (s.n_rot / 2) * 4;
-        pool->add((uint64_t) s.page_size * row);
-        pool->add((uint64_t) s.page_size * row);
-        // a range's positions built once: pool_grow fills cos's chunk, then sin's of the same range
-        pool->fill = [n_rot = (int) s.n_rot, sc = lamina::kernels::rope_scaling(), row, hc = std::vector<float>(),
-                      hs = std::vector<float>(), at = ~0ull](size_t a, uint64_t lo, uint64_t hi, uint8_t* dst) mutable {
-            if (lo != at) {
-                hc.resize((size_t) ((hi - lo) / 4));
-                hs.resize(hc.size());
-                lamina::kernels::build_rope_table(n_rot, sc, (int) (hi / row), hc.data(), hs.data(), (int) (lo / row));
-                at = lo;
-            }
-            return cudaMemcpy(dst, (a == 0 ? hc : hs).data(), (size_t) (hi - lo), cudaMemcpyHostToDevice) ==
-                   cudaSuccess;
-        };
-        if (!pool->range.reserve(pool->bytes()) || !pool_grow(*pool, g_kv_elastic_init, [] { return (VmmChunk) 0; })) {
-            std::fprintf(stderr, "lamina: the elastic rotary tables could not reserve or map their range\n");
-            return 0;
-        }
-        st.cos_tab = (float*) (pool->range.base() + pool->off[0]);
-        st.sin_tab = (float*) (pool->range.base() + pool->off[1]);
-        g_pools.push_back(std::move(pool));
-    } else {
-        st.cos_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
-        st.sin_tab = c.take<float>((uint64_t) max_cells * (s.n_rot / 2));
-    }
-    // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once, because the reference computes its
-    // frequencies in float64 and reproducing that on device means double-precision `pow`/`cos` that need not
-    // agree with the host's libm.  A table shorter than the sequence would have the rotation read past it.
-    if (share_rope == nullptr && !g_kv_elastic && st.cos_tab != nullptr) {   // (the elastic ones: as they are mapped)
-        std::vector<float> hc((size_t) max_cells * (s.n_rot / 2)), hs((size_t) max_cells * (s.n_rot / 2));
-        lamina::kernels::build_rope_table((int) s.n_rot, lamina::kernels::rope_scaling(), (int) max_cells, hc.data(),
-                                          hs.data());
-        if (cudaMemcpy(st.cos_tab, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpy(st.sin_tab, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
-            std::fprintf(stderr, "lamina: the rotary tables could not be uploaded\n");
-            return 0;
-        }
+    } else if (own_rope && !(g_kv_elastic ? elastic_rope(s, pages, st) : upload_rope(s, max_cells, st))) {
+        return 0;
     }
     // the page table starts as the IDENTITY, which is the simplest legal mapping and what a caller that does
     // not page at all wants.  A real allocator re-points it; only the appends and the readers resolve rows through it.
-    std::vector<int32_t> tab((size_t) pages);
-    for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) i;
-    if (cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
-        std::fprintf(stderr, "lamina: the K/V page table could not be uploaded\n");
-        return 0;
-    }
-    return c.used;
+    return upload_page_table(st.page_table, pages, 0) ? b.used : 0;
 }
 std::vector<KvArray> qsa_kv_arrays(const QsaState& st, const ModelGeometry& g) {
     const uint64_t hd = (uint64_t) g.head_dim;
@@ -464,8 +478,9 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     } else {
         const size_t rows = (size_t) st.n_pages * s.n_head_kv * s.page_size;
         for (const KvArray& a : qsa_kv_arrays(st, g)) cudaMemsetAsync(a.data, 0, rows * a.row_bytes, cs);
-        cudaMemsetAsync(st.idx_pooled, 0, (size_t) ((st.max_cells / s.idx_block) + 2) * s.idx_dim * 4, cs);
+        if (st.idx_pooled != nullptr) cudaMemsetAsync(st.idx_pooled, 0, pooled_floats(st.max_cells, s) * 4, cs);
     }
+    if (st.idx_tail == nullptr) return;   // (a prompt state without the indexer)
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_block_pos, 0, sizeof(int32_t), cs);
@@ -479,50 +494,23 @@ uint64_t qsa_kv_cell_bytes(const ModelGeometry& g, KvFormat kv) {
 
 uint64_t qsa_state_prompt_bytes(const ModelGeometry& g, int64_t max_cells, int64_t first_page, bool indexer,
                                 KvFormat kv) {
-    const QsaShapes s = qsa_shapes(g);
-    const int64_t pages = (max_cells + s.page_size - 1) / s.page_size, held = std::max<int64_t>(pages - first_page, 1);
-    uint64_t n = 0;
-    for (const uint64_t b : kv_row_bytes(kv, (uint64_t) s.head_dim))
-        n += align_up16((uint64_t) held * s.n_head_kv * s.page_size * b);
-    n += align_up16((uint64_t) pages * 4);
-    if (indexer)
-        n += align_up16((uint64_t) (s.idx_block - 1) * s.idx_dim * 4) + align_up16((uint64_t) s.idx_dim * 4) +
-             align_up16((uint64_t) ((max_cells / s.idx_block) + 2) * s.idx_dim * 4) + 16;
-    return n;
+    QsaState st;
+    st.kv = kv;
+    Bump count;
+    carve_prompt_state(count, qsa_shapes(g), max_cells, first_page, indexer, st);
+    return count.used;
 }
 
 uint64_t qsa_state_prompt_init(const ModelGeometry& g, int64_t max_cells, int64_t first_page, bool indexer, KvFormat kv,
                                void* base, QsaState& st, void* stream) {
     const QsaShapes s = qsa_shapes(g);
-    const int64_t pages = (max_cells + s.page_size - 1) / s.page_size, held = std::max<int64_t>(pages - first_page, 1);
-    cudaStream_t cs = (cudaStream_t) stream;
-    Cursor c{(uint8_t*) base};
     st = QsaState{};
     st.kv = kv;
-    std::vector<uint8_t*> a;
-    for (const uint64_t b : kv_row_bytes(kv, (uint64_t) s.head_dim)) {
-        const uint64_t bytes = (uint64_t) held * s.n_head_kv * s.page_size * b;
-        a.push_back(c.take_bytes(bytes));
-        cudaMemsetAsync(a.back(), 0, (size_t) bytes, cs);
-    }
-    bind_kv_arrays(st, kv, a);
-    st.page_table = c.take<int32_t>((uint64_t) pages);
-    st.n_pages = held;
-    st.max_cells = max_cells;
-    if (indexer) {
-        st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
-        st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
-        st.idx_pooled = c.take<float>((uint64_t) ((max_cells / s.idx_block) + 2) * s.idx_dim);
-        st.idx_block_pos = c.take<int32_t>(1);
-        cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
-        cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
-        cudaMemsetAsync(st.idx_pooled, 0, (size_t) ((max_cells / s.idx_block) + 2) * s.idx_dim * 4, cs);
-        cudaMemsetAsync(st.idx_block_pos, 0, 4, cs);
-    }
-    std::vector<int32_t> tab((size_t) pages);
-    for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) std::max<int64_t>(i - first_page, 0);
-    if (cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) return 0;
-    return c.used;
+    Bump b;
+    b.base = (uint8_t*) base;
+    carve_prompt_state(b, s, max_cells, first_page, indexer, st);
+    qsa_state_zero(st, g, stream);
+    return upload_page_table(st.page_table, kv_pages(max_cells, s), first_page) ? b.used : 0;
 }
 
 // ================================ THE TWO ENDS OF A TOKEN ================================

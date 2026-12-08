@@ -1,6 +1,7 @@
 // src/core/session.cpp - the sequence state: its layout, its zeroing and the prompt cache's checkpoints of it.
 #include "lamina/core/session.hpp"
 
+#include "lamina/core/cuda_host.hpp"
 #include "lamina/kernels/cpu/pool.hpp"
 #include "lamina/kernels/fused_gr.hpp"
 #include "lamina/kernels/mrope.hpp"
@@ -19,14 +20,6 @@
 #include <vector>
 
 namespace lamina::core {
-namespace {
-
-constexpr uint64_t SESSION_STATE_ALIGN = 256;
-
-uint64_t align_up(uint64_t n, uint64_t a) { return (n + a - 1) / a * a; }
-
-}   // namespace
-
 /// `gdn_buffers_bytes` carves a GDN layer's state for ONE layer and `GdnBuffers::state`/`conv_state` point INTO that
 /// carve, so a session with 36 GDN layers has to give each one its own - they cannot share, because the recurrence
 /// is the whole point.
@@ -41,36 +34,39 @@ static uint64_t ple_hist_bytes(const ModelGeometry& g) {
     return (uint64_t) lamina::kernels::NG_HIST * (uint64_t) g.hc_dim() * sizeof(float);
 }
 
+namespace {
+/// The session's regions in its arena (a counting Bump: their bytes alone): every GDN layer's state, the QSA layers'
+/// states (`first`'s bytes with the RoPE table of LAMINA_ROPE_TABLE=1, 64 MiB at 262K, `rest` each other's, which
+/// borrow it), and the PLE's history
+void carve_session(Bump& b, const ModelGeometry& g, int64_t max_cells, SessionState& s, uint64_t& first,
+                   uint64_t& rest) {
+    s.gdn_state = b.take<float>((uint64_t) g.n_gdn_layers() * gdn_state_floats(g));
+    first = qsa_state_bytes(g, max_cells, true);
+    rest = qsa_state_bytes(g, max_cells, false);
+    s.qsa_state_arena = b.take<uint8_t>(g.n_qsa_layers() > 0 ? first + (uint64_t) (g.n_qsa_layers() - 1) * rest : 0);
+    s.ple_hist = (float*) b.take<uint8_t>(ple_hist_bytes(g));
+}
+}   // namespace
+
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells) {
-    uint64_t n = 0;
-    n += (uint64_t) g.n_gdn_layers() * gdn_state_floats(g) * 4;
-    // One QSA state carries the RoPE table (LAMINA_ROPE_TABLE=1); the others borrow it (64 MiB per layer at 262K).
-    if (g.n_qsa_layers() > 0)
-        n += qsa_state_bytes(g, max_cells, true) +
-             (uint64_t) (g.n_qsa_layers() - 1) * qsa_state_bytes(g, max_cells, false);
-    n += ple_hist_bytes(g);   // the PLE's NG_HIST normalized history rows
-    return align_up(n, SESSION_STATE_ALIGN) + 4096;
+    SessionState s;
+    Bump count;
+    uint64_t first = 0, rest = 0;
+    carve_session(count, g, max_cells, s, first, rest);
+    return count.used;
 }
 
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s) {
-    uint8_t* p = (uint8_t*) base;
-    uint64_t used = 0;
-    auto take = [&](uint64_t bytes) {
-        uint8_t* r = p + used;
-        used = align_up(used + bytes, SESSION_STATE_ALIGN);
-        return r;
-    };
-
     s.max_cells = max_cells;
     s.k = k;
-
-    s.gdn_state = (float*) take((uint64_t) g.n_gdn_layers() * gdn_state_floats(g) * 4);
+    Bump b;
+    b.base = (uint8_t*) base;
+    uint64_t first = 0, rest = 0;
+    carve_session(b, g, max_cells, s, first, rest);
 
     // the 12 QSA states are separate allocations carved from one arena, because `QsaState` is a struct of
     // pointers and `qsa_state_init` writes them - a contiguous array would need the arena to be laid out the
     // same way, which is a coupling with nothing to gain.
-    const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
-    s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (g.n_qsa_layers() - 1) * rest : 0);
     s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()];
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
@@ -84,11 +80,9 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     if (g.n_qsa_layers() > 0 && s.qsa_states[0].cos_tab != nullptr)
         lamina::kernels::rope_table_set(s.qsa_states[0].cos_tab, s.qsa_states[0].sin_tab, (int) max_cells,
                                         lamina::kernels::rope_scaling());
-
-    // THE PLE HISTORY: NG_HIST rows of hc_dim floats, row-fastest.  Sequence state, carved here and zeroed by
-    // `session_zero`; it survives every token, which is the whole point of a conv history.
-    s.ple_hist = (float*) take(ple_hist_bytes(g));
-    return used;
+    // (the PLE history, row-fastest, is sequence state zeroed by `session_zero`: it survives every token, which is the
+    // whole point of a conv history)
+    return b.used;
 }
 
 void session_free(SessionState& s, const ModelGeometry& g) {
