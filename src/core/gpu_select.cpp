@@ -122,6 +122,14 @@ struct Nvml {
     }
 };
 
+// NVML's handle of the card at `bus_id` where it reads the card's link generation, else null (WSL2, a GPU on no PCIe
+// link: the wake then waits as without NVML, its fixed time)
+void* link_handle(const std::string& bus_id) {
+    void* h = Nvml::get().handle(bus_id);
+    unsigned g = 0;
+    return h != nullptr && Nvml::get().gen(h, &g) == 0 && Nvml::get().max_gen(h, &g) == 0 ? h : nullptr;
+}
+
 // a link at its full generation: one the copies woke (idle, PCIe 1.0 or 2.0)
 bool awake(void* h) {
     unsigned now = 0, most = 0;
@@ -414,13 +422,12 @@ std::vector<double> measure_links(const std::vector<int>& devices, std::vector<c
     constexpr size_t kBytes = 64ull << 20;
     std::vector<double> out(n, 0.0);
     std::vector<Dev> d(n);
-    const Nvml& nvml = Nvml::get();
     void* host = nullptr;
     const bool pinned = cudaHostAlloc(&host, kBytes, cudaHostAllocPortable) == cudaSuccess;
-    bool all_known = true;   // every GPU's P-state readable
+    bool all_known = true;   // every GPU's link generation readable
     for (size_t i = 0; i < n; ++i) {
         Dev& x = d[i];
-        x.nvml = nvml.handle(info_of(devices[i]).bus_id);
+        x.nvml = link_handle(info_of(devices[i]).bus_id);
         x.ok = pinned && cudaSetDevice(devices[i]) == cudaSuccess && cudaMalloc(&x.buf, kBytes) == cudaSuccess &&
                cudaStreamCreateWithFlags(&x.s, cudaStreamNonBlocking) == cudaSuccess &&
                cudaEventCreate(&x.a) == cudaSuccess && cudaEventCreate(&x.b) == cudaSuccess &&
