@@ -272,7 +272,8 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
     layers_.assign((size_t) g.n_layers, {});
     for (int64_t l = 0; l < g.n_layers; ++l)
         if (!bind_flash_layer(wt, g, l, layers_[(size_t) l], err)) return false;
-    if (hits.res == nullptr || hits.cache_base == nullptr || hits.blob <= 0 || hits.slots <= 0) {
+    if (hits.res == nullptr || hits.cache_base == nullptr || hits.blob <= 0 || hits.slots <= 0 ||
+        hits.layout == nullptr) {
         err = "verify: needs the profile-filled VRAM expert tier (--expert-profile and --expert-cache)";
         return false;
     }
@@ -471,7 +472,10 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
         err = "verify: the device arena (" + std::to_string(count.used >> 20) + " MiB) does not fit";
         return false;
     }
-    cudaMemset(arena_.get(), 0, count.used);
+    if (cudaMemset(arena_.get(), 0, count.used) != cudaSuccess) {   // (grs_ and the counters start from zero)
+        err = "verify: the device arena could not be cleared";
+        return false;
+    }
     Bump real;
     real.base = (uint8_t*) arena_.get();
     carve(real);
