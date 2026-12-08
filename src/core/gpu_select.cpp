@@ -4,6 +4,7 @@
 #include "lamina/core/boot_cache.hpp"
 #include "lamina/core/cuda_fault.hpp"
 #include "lamina/core/cuda_host.hpp"
+#include "lamina/core/cuda_owners.hpp"
 #include "lamina/platform/notice.hpp"
 #include "lamina/platform/text.hpp"
 
@@ -406,92 +407,117 @@ constexpr const char* kLinkCacheEnv = "LAMINA_LINK_CACHE";
 
 std::string link_id(const GpuInfo& g) { return lower(g.bus_id) + " " + lower(g.uuid); }
 
-// The links of `devices` measured: their pinned host-to-device rates (GB/s, 0 where a card's copies could not be
-// made), and in `sure` whether NVML saw each link at its full generation before its copies were timed.
-std::vector<double> measure_links(const std::vector<int>& devices, std::vector<char>& sure) {
-    struct Dev {
-        void* buf = nullptr;
-        cudaStream_t s = nullptr;
-        cudaEvent_t a = nullptr, b = nullptr;   // timing
-        cudaEvent_t done[2] = {};               // the copies in flight, in turn
-        long queued = 0;
-        void* nvml = nullptr;
-        bool ok = false, up = false;
-    };
-    const size_t n = devices.size();
-    constexpr size_t kBytes = 64ull << 20;
-    std::vector<double> out(n, 0.0);
-    std::vector<Dev> d(n);
-    void* host = nullptr;
-    const bool pinned = cudaHostAlloc(&host, kBytes, cudaHostAllocPortable) == cudaSuccess;
-    bool all_known = true;   // every GPU's link generation readable
-    for (size_t i = 0; i < n; ++i) {
-        Dev& x = d[i];
-        x.nvml = link_handle(info_of(devices[i]).bus_id);
-        x.ok = pinned && cudaSetDevice(devices[i]) == cudaSuccess && cudaMalloc(&x.buf, kBytes) == cudaSuccess &&
-               cudaStreamCreateWithFlags(&x.s, cudaStreamNonBlocking) == cudaSuccess &&
-               cudaEventCreate(&x.a) == cudaSuccess && cudaEventCreate(&x.b) == cudaSuccess &&
-               cudaEventCreateWithFlags(&x.done[0], cudaEventDisableTiming) == cudaSuccess &&
-               cudaEventCreateWithFlags(&x.done[1], cudaEventDisableTiming) == cudaSuccess;
-        all_known = all_known && (!x.ok || x.nvml != nullptr);
+// measure_links' copies of 64 MiB: the wake until every link is at its full generation, 1 s at most (0.6 s where one's
+// cannot be read), polled every 2 ms; then each link's best of 5 copies, 5 more while 5% faster, 40 rounds at most
+constexpr size_t kLinkBytes = 64ull << 20;
+constexpr double kWakeMs = 1000.0, kWakeBlindMs = 600.0;
+constexpr int kWakePollMs = 2, kLinkReps = 5, kLinkRounds = 40;
+constexpr double kLinkFaster = 1.05;
+
+// A card whose link is measured: its buffer, stream and events, made on it
+struct LinkCard {
+    int dev = -1;
+    DeviceBuffer buf;
+    Stream s;
+    Event a, b;      // timing
+    Event done[2];   // the copies in flight, in turn
+    long queued = 0;
+    void* nvml = nullptr;   // NVML's handle where it reads the link's generation
+    bool ok = false, up = false;
+};
+
+// card `dev`'s objects made on it (ok: all of them)
+void make_link_card(int dev, LinkCard& x) {
+    x.dev = dev;
+    x.nvml = link_handle(info_of(dev).bus_id);
+    x.ok = cudaSetDevice(dev) == cudaSuccess && x.buf.alloc(kLinkBytes) && x.s.create(cudaStreamNonBlocking) &&
+           x.a.create(cudaEventDefault) && x.b.create(cudaEventDefault) && x.done[0].create(cudaEventDisableTiming) &&
+           x.done[1].create(cudaEventDisableTiming);
+}
+
+// two copies from `host` in flight on x's link, a new one as soon as one is done: false where one cannot be queued
+bool keep_two_copies(LinkCard& x, const void* host) {
+    if (cudaSetDevice(x.dev) != cudaSuccess) return false;
+    while (x.queued < 2 || cudaEventQuery(x.done[x.queued % 2]) == cudaSuccess) {
+        if (cudaMemcpyAsync(x.buf, host, kLinkBytes, cudaMemcpyHostToDevice, x.s) != cudaSuccess ||
+            cudaEventRecord(x.done[x.queued % 2], x.s) != cudaSuccess)
+            return false;
+        ++x.queued;
     }
-    // The links woken, all at once: an idle one runs at PCIe 1.0 or 2.0 rates until 0.2-0.5 s of copies raise its
-    // P-state (P8, or a display's P5), and its link with it.  Two copies in flight on each, a new one as soon as one is
-    // done: with the link idle between pairs of copies, for no more than the 2 ms between the polls, the 5070 Ti stayed
-    // in P5.  Until each link is at its full generation, at most 1 s; without NVML 0.6 s.  (Waiting for a P-state of P2
-    // or faster ran into the 1 s limit on cold starts, the 5070 Ti's link at PCIe 5.0 by then.)
+    return true;
+}
+
+// The links woken, all at once: an idle one runs at PCIe 1.0 or 2.0 rates until 0.2-0.5 s of copies raise its
+// P-state (P8, or a display's P5), and its link with it.  Two copies in flight on each: with the link idle between
+// pairs of copies, for no more than the 2 ms between the polls, the 5070 Ti stayed in P5.  Until each link is at its
+// full generation (`all_known`: every card's readable), else for the fixed time.  (Waiting for a P-state of P2 or
+// faster ran into the 1 s limit on cold starts, the 5070 Ti's link at PCIe 5.0 by then.)  A card whose copies fail is
+// left out (ok false).
+void wake_links(std::vector<LinkCard>& cards, const void* host, bool all_known) {
     const auto t0 = std::chrono::steady_clock::now();
     for (;;) {
         bool up = true;
-        for (size_t i = 0; i < n; ++i) {
-            Dev& x = d[i];
+        for (LinkCard& x : cards) {
             if (!x.ok) continue;
-            cudaSetDevice(devices[i]);
-            while (x.queued < 2 || cudaEventQuery(x.done[x.queued % 2]) == cudaSuccess) {
-                cudaMemcpyAsync(x.buf, host, kBytes, cudaMemcpyHostToDevice, x.s);
-                cudaEventRecord(x.done[x.queued % 2], x.s);
-                ++x.queued;
-            }
+            x.ok = keep_two_copies(x, host);
             x.up = x.up || awake(x.nvml);
             up = up && x.up;
         }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        if ((all_known && up) || ms >= (all_known ? 1000.0 : 600.0)) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if ((all_known && up) || ms >= (all_known ? kWakeMs : kWakeBlindMs)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(kWakePollMs));
     }
-    for (Dev& x : d)
-        if (x.ok) cudaStreamSynchronize(x.s);
-    // then each link alone: the best of five copies, and of five more while those were still faster.  A link can
-    // report its full generation before it copies at it: about one start in fifty the 5070 Ti's first five read 7.3
-    // GB/s here (54 in the others), which left its prefetch off and, with "auto", would put it behind a 3090.
+    for (LinkCard& x : cards)
+        if (x.ok) x.ok = cudaSetDevice(x.dev) == cudaSuccess && cudaStreamSynchronize(x.s) == cudaSuccess;
+}
+
+// one timed copy from `host` into x: GB/s, 0 where it failed
+double one_copy(LinkCard& x, const void* host) {
+    float ms = 0;
+    const bool done = cudaSetDevice(x.dev) == cudaSuccess && cudaEventRecord(x.a, x.s) == cudaSuccess &&
+                      cudaMemcpyAsync(x.buf, host, kLinkBytes, cudaMemcpyHostToDevice, x.s) == cudaSuccess &&
+                      cudaEventRecord(x.b, x.s) == cudaSuccess && cudaEventSynchronize(x.b) == cudaSuccess &&
+                      cudaEventElapsedTime(&ms, x.a, x.b) == cudaSuccess;
+    return done && ms > 0 ? (double) kLinkBytes / (double) ms / 1e6 : 0.0;
+}
+
+// x's link alone, GB/s: the best of five copies, and of five more while those were still faster.  A link can report its
+// full generation before it copies at it: about one start in fifty the 5070 Ti's first five read 7.3 GB/s here (54 in
+// the others), which left its prefetch off and, with "auto", would put it behind a 3090.
+double time_link(LinkCard& x, const void* host) {
+    double rate = 0;
+    for (int round = 0; x.ok && round < kLinkRounds; ++round) {
+        double best = 0;
+        for (int r = 0; r < kLinkReps; ++r) best = std::max(best, one_copy(x, host));
+        const bool faster = best > kLinkFaster * rate;
+        rate = std::max(rate, best);
+        if (!faster) break;
+    }
+    return rate;
+}
+
+// The links of `devices` measured: their pinned host-to-device rates (GB/s, 0 where a card's copies could not be
+// made), and in `sure` whether NVML saw each link at its full generation before its copies were timed.
+std::vector<double> measure_links(const std::vector<int>& devices, std::vector<char>& sure) {
+    const size_t n = devices.size();
+    std::vector<double> out(n, 0.0);
     sure.assign(n, 0);
-    for (size_t i = 0; i < n; ++i) {
-        Dev& x = d[i];
-        for (int fives = 0; x.ok && fives < 40; ++fives) {
-            double best = 0;
-            for (int r = 0; r < 5; ++r) {
-                float ms = 0;
-                cudaSetDevice(devices[i]);
-                cudaEventRecord(x.a, x.s);
-                cudaMemcpyAsync(x.buf, host, kBytes, cudaMemcpyHostToDevice, x.s);
-                cudaEventRecord(x.b, x.s);
-                if (cudaEventSynchronize(x.b) == cudaSuccess && cudaEventElapsedTime(&ms, x.a, x.b) == cudaSuccess &&
-                    ms > 0)
-                    best = std::max(best, (double) kBytes / (double) ms / 1e6);
-            }
-            const bool faster = best > 1.05 * out[i];
-            out[i] = std::max(out[i], best);
-            if (!faster) break;
+    {
+        HostAlloc host;
+        std::vector<LinkCard> cards(n);
+        const bool pinned = host.alloc(kLinkBytes, cudaHostAllocPortable);
+        bool all_known = true;   // every GPU's link generation readable
+        for (size_t i = 0; i < n && pinned; ++i) {
+            make_link_card(devices[i], cards[i]);
+            all_known = all_known && (!cards[i].ok || cards[i].nvml != nullptr);
         }
-        sure[i] = x.ok && x.up;
-        cudaSetDevice(devices[i]);
-        for (cudaEvent_t e : {x.a, x.b, x.done[0], x.done[1]})
-            if (e) cudaEventDestroy(e);
-        if (x.s) cudaStreamDestroy(x.s);
-        if (x.buf) cudaFree(x.buf);
+        wake_links(cards, host, all_known);
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = time_link(cards[i], host);
+            sure[i] = cards[i].ok && cards[i].up;
+        }
     }
-    if (pinned) cudaFreeHost(host);
-    (void) cudaGetLastError();
+    (void) cudaGetLastError();   // (the cards' objects given back)
     return out;
 }
 
