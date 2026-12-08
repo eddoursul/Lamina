@@ -117,8 +117,7 @@ int ServeLoop::start() {
         home.quiesce = [&] {
             drive.join_adapt();
             cudaDeviceSynchronize();
-            tier.apply_pending(true);
-            for (TierSlot& ts : tiers) ts.adapt.apply_pending(true);
+            land_moves();
             cudaDeviceSynchronize();
         };
         if (!kvg.init(home, top, (int64_t) pin1.size(), rv.max_context, rv.vram_reserve_mib, o.max_context_fit))
@@ -164,8 +163,7 @@ int ServeLoop::start() {
         const Clock::time_point w0 = Clock::now();
         const int64_t wn = std::min<int64_t>(2048, rv.prefill_chunk);
         const std::vector<int64_t> wtok((size_t) wn, 198);   // newlines: any token does
-        tier.apply_pending(true);
-        for (TierSlot& ts : tiers) ts.adapt.apply_pending(true);
+        land_moves();
         pbuf.use_helper(true);
         if ((kvg.on && !kvg.ensure(wn + 256)) || !pbuf.take(wn, err) || !prefill.run(wtok.data(), wn, 0, err) ||
             !pbuf.give_back(*srcp, err)) {
@@ -334,6 +332,11 @@ void ServeLoop::pp_line(int64_t done) {
                 ms > 0 ? 1000.0 * (double) (done - pp_from) / ms : 0.0);
 }
 
+void ServeLoop::land_moves() {
+    tier.apply_pending(true);
+    for (TierSlot& ts : tiers) ts.adapt.apply_pending(true);
+}
+
 void ServeLoop::tr(const char* what, long long a, long long b) {
     if (!trace) return;
     std::fprintf(stderr, "lamina trace: %s %lld %lld (%.1f ms)\n", what, a, b,
@@ -403,8 +406,7 @@ bool ServeLoop::loan_line(const std::string& line) {
             if (l.cache == nullptr) {
                 why = "the engine has no expert cache on GPU " + std::to_string(dev);
             } else {
-                tier.apply_pending(true);   // no copy may still land in a lent slot
-                for (TierSlot& ts : tiers) ts.adapt.apply_pending(true);
+                land_moves();
                 if (!l.plan((bytes + 255) & ~255ull)) {
                     why = "GPU " + std::to_string(dev) + "'s expert cache cannot spare " + std::to_string(bytes >> 20) +
                           " MiB";
@@ -581,8 +583,7 @@ int ServeLoop::request(const std::string& line) {
 int ServeLoop::prompt_part(Request& rq) {
     if (rq.batched_end > rq.reuse) {
         tr("prompt tiers", rq.batched_end - rq.reuse);
-        tier.apply_pending(true);   // no copy may still land in a lent slot
-        for (TierSlot& ts : tiers) ts.adapt.apply_pending(true);
+        land_moves();
         tr("prompt tiers landed");
         // --prompt-split: a prompt of more than one chunk, when the stages' caches can lend the split's bytes.
         // The checkpoints every --prompt-cache-every cells fall at the chunks' ends.

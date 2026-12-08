@@ -112,6 +112,8 @@ private:
     bool next_line(std::string& out);   ///< the next request's line, the arena's swaps and the profile's save first
     void pp_line(int64_t done);
     void tr(const char* what, long long a = -1, long long b = -1);
+    /// Every tier's queued moves sent, landed and admitted: no copy may still land in a slot the prompt path borrows
+    void land_moves();
     void lead_tick(double all);   ///< `all`: the share of the part read
     TierCounters tier_counters();
     bool enc_unlend(std::string& why);
