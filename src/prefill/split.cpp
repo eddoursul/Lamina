@@ -597,20 +597,23 @@ PromptSplit::~PromptSplit() {
     m.st.clear();
 }
 
+std::string PromptSplit::stages_problem(const std::vector<Stage>& stages, const core::ModelGeometry& g) {
+    if (stages.empty() || stages.size() > 2) return "--prompt-split: one or two stages after the main GPU's";
+    const int64_t lo = g.ple_layer + 1;   // (the main GPU's prompt path runs the PLE block)
+    for (size_t i = 0; i < stages.size(); ++i)
+        if (stages[i].first < lo || stages[i].first >= g.n_layers || (i > 0 && stages[i].first <= stages[i - 1].first))
+            return "--prompt-split: each stage's first layer must be " + std::to_string(lo) + ".." +
+                   std::to_string(g.n_layers - 1) + " (past the PLE block's layer " + std::to_string(g.ple_layer) +
+                   "), above the stage before it";
+    return "";
+}
+
 bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::ModelGeometry& g,
                        core::SessionState& ss, core::MtpDrafter* mtp, const std::vector<Stage>& stages, int main_device,
                        core::ExpertSource* src, int64_t max_chunk, std::string& err) {
     Impl& m = *impl_;
-    if (stages.empty() || stages.size() > 2) {
-        err = "--prompt-split: one or two stages after the main GPU's";
-        return false;
-    }
-    for (size_t i = 0; i < stages.size(); ++i)
-        if (stages[i].first < 2 || stages[i].first >= g.n_layers || (i > 0 && stages[i].first <= stages[i - 1].first)) {
-            err = "--prompt-split: each stage's first layer must be 2.." + std::to_string(g.n_layers - 1) +
-                  ", above the stage before it";
-            return false;
-        }
+    err = stages_problem(stages, g);
+    if (!err.empty()) return false;
     // the last stage gathers the draft layer's token rows on its own GPU: from VRAM it could not
     if (mtp != nullptr && !first.embed().mapped()) {
         err = "--prompt-split: the draft layer's prompt K/V need the token embedding in mapped host memory";
