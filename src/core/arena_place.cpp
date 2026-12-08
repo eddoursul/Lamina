@@ -14,6 +14,7 @@
 
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/cpu/pool.hpp"
+#include "lamina/platform/cpu_arch.hpp"
 #include "lamina/platform/units.hpp"
 
 #include <algorithm>
@@ -52,7 +53,10 @@ public:
                 uint64_t seen = 0;
                 for (;;) {
                     const uint64_t g = go_.load(std::memory_order_acquire);
-                    if (g == seen) continue;
+                    if (g == seen) {
+                        lamina::platform::cpu_relax();
+                        continue;
+                    }
                     seen = g;
                     if (quit_.load()) return;
                     (*task_)(t);
@@ -72,7 +76,7 @@ public:
         done_.store(0, std::memory_order_relaxed);
         go_.fetch_add(1, std::memory_order_acq_rel);
         task(0);
-        while (done_.load(std::memory_order_acquire) < n_ - 1) {}
+        while (done_.load(std::memory_order_acquire) < n_ - 1) lamina::platform::cpu_relax();
     }
 
 private:
