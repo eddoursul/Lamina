@@ -4,6 +4,7 @@
 // and the server include it.
 #pragma once
 
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/draft_layer.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/platform/text.hpp"
@@ -80,9 +81,9 @@ inline bool gguf_mtp_head(const GgufFile& f, const std::string& arch) {
         return false;
     bool any = false, trunk = false;
     for (const TensorInfo& t : f.tensors())
-        if (t.name.rfind("blk.", 0) == 0) {
+        if (const int64_t l = block_layer(t.name); l >= 0) {
             any = true;
-            trunk = trunk || std::strtoull(t.name.c_str() + 4, nullptr, 10) < layers->u - n->u;
+            trunk = trunk || (uint64_t) l < layers->u - n->u;
         }
     return any && !trunk;
 }

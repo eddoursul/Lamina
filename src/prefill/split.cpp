@@ -1,6 +1,7 @@
 // src/prefill/split.cpp - see include/lamina/prefill/split.hpp.
 #include "lamina/prefill/split.hpp"
 
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/geometry.hpp"
@@ -629,9 +630,8 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
         const bool drafts = t.last && mtp != nullptr;
         // ---- the tensors of its layers, and (the last stage) the draft layer's prompt-K/V weights
         for (const auto& [name, ref] : wt.all()) {
-            if (name.rfind("blk.", 0) != 0) continue;
-            const int64_t l = std::atoll(name.c_str() + 4);
-            if (l < t.at || l >= t.end) continue;
+            const int64_t l = lamina::block_layer(name);
+            if (l < 0 || l < t.at || l >= t.end) continue;
             Tensor x;
             x.name = name;
             x.ref = ref;

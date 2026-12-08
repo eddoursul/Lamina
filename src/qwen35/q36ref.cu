@@ -30,6 +30,7 @@
 //   [pos][layer][2048]); --dump-logits writes each greedy step's top-2 (id, logit) pairs for the near-tie report;
 //   --force feeds the given continuation instead of the greedy ids and --dump-full-logits writes every step's
 //   logits (f32, [step][vocab]) for the teacher-forced KL check (tools/qwen35/kl.py).
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/family_layout.hpp"
@@ -492,7 +493,7 @@ bool load(const std::string& path, Model& m, std::string& err) {
             const uint64_t nb = lamina::tensor_payload_bytes(ti);
             const uint8_t* src = f.tensor_data(ti);
             // the MTP block (blk.40) is not run by this path: not loaded
-            if (ti.name.rfind("blk." + std::to_string(m.g.n_layers) + ".", 0) == 0) continue;
+            if (lamina::block_layer(ti.name) == m.g.n_layers) continue;
             const bool conv = ti.name.size() > 17 && ti.name.compare(ti.name.size() - 17, 17, "ssm_conv1d.weight") == 0;
             if (ti.n_dims() == 1 || conv) {
                 // the small vectors (and the conv taps): f32 on the device

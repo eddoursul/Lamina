@@ -2,6 +2,7 @@
 #include "model_config.hpp"
 
 #include "family.hpp"
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/drafter.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cache_options.hpp"
@@ -187,8 +188,8 @@ ModelFacts read_model(const std::string& path, bool table_apart) {
         m.bytes += f.file_size();
         for (const TensorInfo& t : f.tensors()) {
             if (expert_tensor(t.name)) m.expert_bytes += tensor_payload_bytes(t);
-            if (t.name.rfind("blk.", 0) == 0) {
-                const size_t l = (size_t) std::strtoull(t.name.c_str() + 4, nullptr, 10);
+            if (const int64_t found = block_layer(t.name); found >= 0) {
+                const size_t l = (size_t) found;
                 if (l < 4096) {
                     if (m.layer_bytes.size() <= l) m.layer_bytes.resize(l + 1);
                     m.layer_bytes[l] += tensor_payload_bytes(t);

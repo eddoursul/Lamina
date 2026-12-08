@@ -3,6 +3,7 @@
 // products' GPUs.
 #include "q36_model.hpp"
 
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/dequant.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/cuda_host.hpp"
@@ -130,9 +131,8 @@ bool plan_stages(Model& m, const lamina::GgufModel& gm, const std::vector<int>& 
     for (size_t si = 0; si < gm.size(); ++si)
         for (const lamina::TensorInfo& t : gm.shard(si).tensors()) {
             const uint64_t b = lamina::tensor_payload_bytes(t);
-            if (t.name.rfind("blk.", 0) == 0) {
-                const size_t l = (size_t) std::strtoull(t.name.c_str() + 4, nullptr, 10);
-                if (l <= nl) cost[l] += b;
+            if (const int64_t l = lamina::block_layer(t.name); l >= 0) {
+                if ((size_t) l <= nl) cost[(size_t) l] += b;
             } else if (t.name == "token_embd.weight") {
                 embd += b;
             } else {
@@ -299,9 +299,7 @@ uint64_t lora_pair_bytes(const LoraPair& p) {
     return (p.a->shape[0] + p.b->shape[1]) * (uint64_t) lora_rank_pad((int) p.a->shape[1]) * (lora_f32(p) ? 4 : 2);
 }
 /// blk.N's N (the MTP block's too), else -1
-int64_t lora_block(const std::string& name) {
-    return name.rfind("blk.", 0) == 0 ? std::strtoll(name.c_str() + 4, nullptr, 10) : -1;
-}
+int64_t lora_block(const std::string& name) { return lamina::block_layer(name); }
 
 /// The adapters' bytes on the GPUs per block (the MTP block at n_layers), the head's at n_layers + 1: the split's plan.
 bool lora_scan(const std::vector<LoraSpec>& specs, int64_t n_layers, std::vector<uint64_t>& cost, std::string& err) {
