@@ -599,7 +599,10 @@ void Engine::relax() {
     const uint64_t G = lamina::core::vmm_granularity();
     const int64_t target = std::min<int64_t>(ctx, (pos() + 2 * kKvStep + kKvStep - 1) / kKvStep * kKvStep);
     if (kv_mapped <= target || gpus[0].S >= s_max) return;
-    CK(cudaDeviceSynchronize());
+    {
+        const WarmPause wp(*this);
+        CK(cudaDeviceSynchronize());
+    }
     for (Layer& l : cl) {
         if (!l.kv_vm) continue;
         const int64_t kc = (int64_t) (((uint64_t) target * l.kv_row() + G - 1) / G);

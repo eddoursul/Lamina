@@ -45,6 +45,10 @@ protected:
         return E.cells_range(lo, hi, held, host, to_host);
     }
     uint64_t kv_range_bytes(int64_t lo, int64_t held) const override { return E.cells_bytes(lo, held); }
+    void kv_settle() override {   // (the device's sync, the warm-up paused: it would wait for the warm-up's rest)
+        const Engine::WarmPause wp(E);
+        SequenceCache::kv_settle();
+    }
     void kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const override {
         E.cells_pack(lo, hi, copy, held, out);
     }
@@ -93,7 +97,10 @@ struct Serve {
     std::unique_ptr<lamina::core::VmmRange> enc_vm;
     void enc_back() {
         if (!enc_vm) return;
-        CK(cudaDeviceSynchronize());   // the encoder's last kernels
+        {
+            const Engine::WarmPause wp(E);
+            CK(cudaDeviceSynchronize());   // the encoder's last kernels
+        }
         E.spare.unmap_from(*enc_vm, 0, enc_vm->chunks());
         enc_vm.reset();
         E.slots_back();

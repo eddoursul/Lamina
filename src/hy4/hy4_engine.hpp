@@ -64,6 +64,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -759,15 +760,31 @@ struct Engine {
     int lend_slots = 0;
     bool base_lent = false;
     void maybe_lend(int64_t produced);
-    // --warm-ms: a request after a pause keeps every GPU running that long from its start (warm_up), on a stream a GPU
+    // --warm-ms: a request after a pause keeps every GPU running that long from its start (warm_up), a kernel on a
+    // stream a GPU.  A device sync would wait for the kernel's rest: it runs under a WarmPause, which stops the
+    // kernels (their mapped flag) and starts them again for the warm-up's rest
     int warm_ms = 500;
     std::vector<cudaStream_t> warm_st;
+    std::vector<int*> warm_flag_d;   // the flag as each GPU reads it
+    int* warm_flag = nullptr;        // mapped host memory: nonzero stops the kernels
+    int warm_paused = 0;             // the WarmPauses alive
+    Clock::time_point warm_until{};
     Clock::time_point last_end{};
     bool served = false;
-    int64_t warmed = 0;
-    /// The warm-up's streams (the lowest priority, a GPU), made at the start: a request does not pay for them
+    /// The warm-up's streams (the lowest priority, a GPU) and its flag, made at the start: a request does not pay for
+    /// them
     void warm_streams();
     void warm_up();
+    /// The warm-up's kernels launched for its rest (none once it has passed)
+    void warm_launch();
+    /// The warm-up stopped while one lives, started again for its rest after the last
+    struct WarmPause {
+        Engine& e;
+        explicit WarmPause(Engine& en);
+        ~WarmPause();
+        WarmPause(const WarmPause&) = delete;
+        WarmPause& operator=(const WarmPause&) = delete;
+    };
     /// row r's logits on the host
     void host_logits(int r, std::vector<float>& out);
 };
