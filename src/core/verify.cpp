@@ -450,8 +450,8 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
             had_sh_ = had.signs_of((int) g.n_ff) != nullptr ? b.take<float>((uint64_t) g.n_ff) : nullptr;
         }
         head_mixed_ = b.take<float>(T * N);
-        sh_gate_ = b.take<float>(T * (uint64_t) g.n_ff);
-        sh_up_ = b.take<float>(T * (uint64_t) g.n_ff);
+        sh_gate_ = b.take<float>(T * (uint64_t) g.n_ff_shexp);   // the shared expert's width
+        sh_up_ = b.take<float>(T * (uint64_t) g.n_ff_shexp);
         sh_g_ = b.take<float>(T + 4);
         head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
         arg_scratch_ = b.take<uint8_t>(lamina::kernels::argmax_rows_scratch_bytes((int) T));
@@ -732,8 +732,9 @@ bool Verifier::WindowRecorder::shared(int64_t l, int grp) {
         ws = ver.shs_;
         gs = ver.sgs_;
     }
-    shared_expert_multi(n, ver.mixed_ + tb * N, nsw, (const uint16_t*) wgi->data, ver.sh_gate_ + (size_t) tb * g.n_ff,
-                        ver.sh_up_ + (size_t) tb * g.n_ff, ver.sh_g_ + tb, ver.shared_ + tb * N, N, g.n_ff, ws, gs);
+    const int64_t FS = g.n_ff_shexp;
+    shared_expert_multi(n, ver.mixed_ + tb * N, nsw, (const uint16_t*) wgi->data, ver.sh_gate_ + (size_t) tb * FS,
+                        ver.sh_up_ + (size_t) tb * FS, ver.sh_g_ + tb, ver.shared_ + tb * N, N, FS, ws, gs);
     if (beside) {
         stamp(l, kAtShared, ver.shs_);
         if (cudaEventRecord(ver.shjoin_, ver.shs_) != cudaSuccess ||

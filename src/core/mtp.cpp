@@ -111,7 +111,7 @@ struct DenseWant {
 /// Every one at `g`, in the order load_nextn puts them in the dense buffer
 std::vector<DenseWant> dense_wants(const ModelGeometry& g) {
     const int64_t N = g.n_embd, HCN = g.hc_dim(), LR = g.hc_lr, HD = g.head_dim, Q = g.n_head * HD,
-                  KV = g.n_head_kv * HD, F = g.n_ff;
+                  KV = g.n_head_kv * HD, FS = g.n_ff_shexp;
     return {
         {"fc_embedding.weight", "q8_0", nullptr, N, N},
         {"fc_hidden.weight", "q8_0", nullptr, N, N},
@@ -136,9 +136,9 @@ std::vector<DenseWant> dense_wants(const ModelGeometry& g) {
         {"hyper_connection_mixer.input_mix_weight_up.weight", "bf16", "nextn.hc_head_up.weight", HCN, LR},
         {"mlp.gate.weight", "bf16", "ffn_gate_inp.weight", g.n_expert, N},
         {"mlp.shared_expert_gate.weight", "bf16", "ffn_gate_inp_shexp.weight", 1, N},
-        {"mlp.shared_expert.gate_proj.weight", "q8_0", "ffn_gate_shexp.weight", F, N},
-        {"mlp.shared_expert.up_proj.weight", "q8_0", "ffn_up_shexp.weight", F, N},
-        {"mlp.shared_expert.down_proj.weight", "q8_0", "ffn_down_shexp.weight", N, F},
+        {"mlp.shared_expert.gate_proj.weight", "q8_0", "ffn_gate_shexp.weight", FS, N},
+        {"mlp.shared_expert.up_proj.weight", "q8_0", "ffn_up_shexp.weight", FS, N},
+        {"mlp.shared_expert.down_proj.weight", "q8_0", "ffn_down_shexp.weight", N, FS},
     };
 }
 
@@ -319,7 +319,7 @@ bool MtpDrafter::load(const std::string& path, const ModelGeometry& g, SessionSt
         hit_scratch_ = b.take<uint8_t>(
             std::max<uint64_t>(lamina::kernels::moe_hit_grouped_scratch_bytes((int64_t) (R1 * K), g.n_ff),
                                lamina::kernels::native_expert_scratch_bytes((int64_t) (R1 * K), g.n_ff)));
-        sh_scratch_ = (float*) b.take<uint8_t>(lamina::kernels::shared_expert_scratch_bytes(g.n_ff));
+        sh_scratch_ = (float*) b.take<uint8_t>(lamina::kernels::shared_expert_scratch_bytes(g.n_ff_shexp));
         out_ids_ = b.take<int32_t>(R1 + 4);
         probs_ = b.take<float>(R1 + 4);
         arg_scratch_ = b.take<uint8_t>(lamina::kernels::argmax_rows_scratch_bytes((int) R1));
@@ -963,7 +963,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     }
     for (int t = 0; t < T; ++t)
         shared_expert(mixed_ + t * N, nsw, bf16("mlp.shared_expert_gate.weight"), sh_scratch_, shared_ + t * N, N,
-                      g.n_ff, side_);
+                      g.n_ff_shexp, side_);
     if (cudaEventRecord(sh_join_, side_) != cudaSuccess) {
         err = "mtp: the shared expert's branch";
         return false;
