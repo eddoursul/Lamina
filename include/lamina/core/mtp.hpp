@@ -157,6 +157,9 @@ public:
     /// pass under its own number is at least the chance a draft of probability `min_p` has under an average number.
     /// The drafts kept (the next window's), -1 with `err`.
     int draft(const Round& r, int32_t* drafts, float* probs, std::string& err);
+    /// A prompt window's catch-up alone: the layer's front over its T cells from `p` (their K/V) from the window's
+    /// final residuals and `tokens` as a round reads them, and no draft (the prompt's own tokens come next)
+    bool catch_up(const int32_t* tokens, int64_t p, int T, std::string& err);
 
     /// The draft head's rows gathered from the main head now (before the main GPU keeps only part of it); `bind`
     /// then takes them as they are.  All of it or nothing: a call that fails keeps no part (the split head's setup
@@ -168,7 +171,8 @@ public:
     /// next window's PLE rows start there.
     std::function<void(int j, int32_t token, bool kept)> on_draft;
 
-    /// Every round's and chain step's graph, captured now, not at their first draft (Verifier::capture_all).
+    /// Every round's, catch-up's and chain step's graph, captured now, not at their first use
+    /// (Verifier::capture_all).
     bool capture_all(std::string& err);
 
     double ms_draft = 0;
@@ -232,6 +236,9 @@ private:
     /// the head, the draft and its probability.  Needs row 0's R_, inj_ and mixed_ (its q8_1 rows in xq_).
     bool record_rest(int step_row, cudaStream_t cs, std::string& err);
     bool capture_round(int T, std::string& err);
+    bool capture_front(int T, std::string& err);
+    /// Step row `row` set to cell `cell` in the mapped staging the graphs copy in
+    void stage_cell(int row, int64_t cell);
     bool capture_step(int j, std::string& err);
     /// The step rows the host stages cells in (step_ and pos_, step_rows() of them): [0, T) a round's catch-up
     /// cells, chain_row(j) chain step j's (1..max_t-2), rest_row() the round's rest (row a's cell)
@@ -265,6 +272,7 @@ private:
     uint32_t* rseq_ = nullptr;   // verify_router's sequence word and counter (device)
     unsigned* rcount_ = nullptr;
     GraphExec round_exec_[lamina::kernels::kVerifyMaxT + 1];   // a round of T rows, 1..max_t
+    GraphExec front_exec_[lamina::kernels::kVerifyMaxT + 1];   // a catch-up of T rows, 1..max_t
 
     std::vector<MtpTensor> tensors_;
     DeviceBuffer dense_;                        // bytes

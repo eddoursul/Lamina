@@ -795,7 +795,7 @@ int ServeLoop::prompt_part(Request& rq) {
 int ServeLoop::feed_prompt(Request& rq) {
     DecodeRound& dr = rq.dr;
     // prompt tokens through verify windows as wide as the verifier's: each window is committed whole, and the
-    // draft layer catches up on the same cells (its drafts are not used, so its chain stops at the first)
+    // draft layer catches up on the same cells (its front alone: no draft, the prompt's own tokens come next)
     auto feed = [&](int64_t from, int64_t to) -> bool {
         for (int64_t j = from; j < to;) {
             const int T = (int) std::min<int64_t>(W, to - j);
@@ -810,10 +810,7 @@ int ServeLoop::feed_prompt(Request& rq) {
             }
             if (!ver.commit(T, err, false)) return false;   // beside the draft
             for (int i = 0; i < T; ++i) dr.outv[(size_t) i] = (int32_t) rq.ids[(size_t) (j + i + 1)];
-            if ((use_mtp && mtp.draft({dr.outv.data(), j, T - 1, 1, (float) o.spec_min_p}, dr.drafts.data(),
-                                      rq.dprob.data(), err) < 0) ||
-                !ver.wait_commit(err))
-                return false;
+            if ((use_mtp && !mtp.catch_up(dr.outv.data(), j, T, err)) || !ver.wait_commit(err)) return false;
             if (rq.track) pcache->set(j, rq.ids.data() + j, T);
             j += T;
         }

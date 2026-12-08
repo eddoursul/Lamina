@@ -1080,7 +1080,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
 
 bool MtpDrafter::capture_all(std::string& err) {
     for (int T = 1; T <= max_t_; ++T)
-        if (!capture_round(T, err)) return false;
+        if (!capture_round(T, err) || !capture_front(T, err)) return false;
     for (int j = 1; j <= max_t_ - 2; ++j)
         if (!capture_step(j, err)) return false;
     return true;
@@ -1114,6 +1114,22 @@ bool MtpDrafter::capture_round(int T, std::string& err) {
         return true;
     };
     return capture_graph(cs_, round_exec_[T], "mtp: a round of " + std::to_string(T) + " rows", err, record);
+}
+
+// A catch-up of T rows: the round's inputs for its T cells and the layer's front over them (their K/V), no more
+bool MtpDrafter::capture_front(int T, std::string& err) {
+    if (front_exec_[T]) return true;
+    using namespace lamina::kernels;
+    const int64_t HCN = g_->hc * g_->n_embd, NH = g_->n_head;
+    const auto record = [&] {
+        const MappedCopy in[4] = {{tok_, io_.tok.d, T},
+                                  {step_, io_.step.d, (int64_t) T * kStepCount},
+                                  {pos_, io_.pos.d, T * NH},
+                                  {Rin_, window_R_, T * HCN}};
+        copy_from_mapped_multi(in, 4, cs_);
+        return record_front(T, 0, cs_, err);
+    };
+    return capture_graph(cs_, front_exec_[T], "mtp: a catch-up of " + std::to_string(T) + " rows", err, record);
 }
 
 // Chain step j (1..max_t-2): one row at the cell staged in step row chain_row(j), from the previous step's
@@ -1172,6 +1188,34 @@ void MtpDrafter::set_sampling(const lamina::kernels::SamplerParams& sp) {
     pass_min_p_ = -1.0f;   // the floors follow the temperature
 }
 
+void MtpDrafter::stage_cell(int row, int64_t cell) {
+    using lamina::kernels::kStepCount;
+    io_.step.h[row * kStepCount + 0] = (int32_t) cell;
+    io_.step.h[row * kStepCount + 1] = (int32_t) (cell + 1);
+    io_.step.h[row * kStepCount + 2] = (int32_t) ((cell + 1) / 4);
+    io_.step.h[row * kStepCount + 3] = (int32_t) (cell + 1);
+    const int64_t NH = g_->n_head;
+    for (int64_t h = 0; h < NH; ++h) io_.pos.h[row * NH + h] = (int32_t) cell;
+}
+
+bool MtpDrafter::catch_up(const int32_t* tokens, int64_t p, int T, std::string& err) {
+    if (T < 1 || T > max_t_) {
+        err = "mtp: a catch-up's rows are out of range";
+        return false;
+    }
+    if (!capture_front(T, err)) return false;
+    for (int t = 0; t < T; ++t) {
+        io_.tok.h[t] = tokens[t];
+        stage_cell(t, p + t);
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (cudaGraphLaunch(front_exec_[T], cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = std::string("mtp catch-up: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
+}
+
 int MtpDrafter::draft(const Round& r, int32_t* drafts, float* probs, std::string& err) {
     const int64_t p = r.p;
     const int a = r.a;
@@ -1184,19 +1228,11 @@ int MtpDrafter::draft(const Round& r, int32_t* drafts, float* probs, std::string
     const int T = a + 1;
     if (!capture_round(T, err)) return -1;
     const Clock::time_point t0 = Clock::now();
-    const int64_t NH = g_->n_head;
-    auto put = [&](int row, int64_t cell) {
-        io_.step.h[row * 4 + 0] = (int32_t) cell;
-        io_.step.h[row * 4 + 1] = (int32_t) (cell + 1);
-        io_.step.h[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
-        io_.step.h[row * 4 + 3] = (int32_t) (cell + 1);
-        for (int64_t h = 0; h < NH; ++h) io_.pos.h[row * NH + h] = (int32_t) cell;
-    };
     for (int t = 0; t < T; ++t) {
         io_.tok.h[t] = r.tokens[t];
-        put(t, p + t);
+        stage_cell(t, p + t);
     }
-    put(rest_row(), p + a);
+    stage_cell(rest_row(), p + a);
     io_.row.h[0] = a;
     io_.row.h[1] = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -1232,7 +1268,7 @@ int MtpDrafter::draft(const Round& r, int32_t* drafts, float* probs, std::string
                                               st_.max_cells - (p + a));
     for (int j = 1; j < chain && kept; ++j) {
         if (!capture_step(j, err)) return -1;
-        put(chain_row(j), p + a + j);
+        stage_cell(chain_row(j), p + a + j);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (cudaGraphLaunch(step_exec_[j], cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
