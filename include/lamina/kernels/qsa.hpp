@@ -1,5 +1,5 @@
 // include/lamina/kernels/qsa.hpp - the QSA (full-attention) layer's geometry, its per-token step record, the
-// indexer's buffers and the FP16 K/V append.
+// indexer's buffers, the FP16 K/V append and the K/V page table.
 //
 // The projections are NOT here: `attn_q`, `attn_k`, `attn_v`, `attn_output`, `indexer.q_proj` and `indexer.k_proj` are
 // the native GGUF products (core::NativeDense), as the GDN layer's are.  The kernels BETWEEN them, after
@@ -156,5 +156,8 @@ void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tabl
 void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
                      int step_stride, const float* kcur, const float* vcur, int n_tok, const QsaShapes& s,
                      void* stream);
+/// The page table of `pages` logical pages, written on `stream` (null: the legacy stream, waited for): page p at
+/// physical page p - first, the pages before `first` at the first (0: the identity).
+void kv_page_table(int32_t* page_table, int64_t pages, int64_t first, void* stream);
 
 }   // namespace lamina::kernels

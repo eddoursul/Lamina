@@ -12,6 +12,7 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdio>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -293,13 +294,17 @@ bool upload_rope(const QsaShapes& s, int64_t max_cells, const QsaState& st) {
     return false;
 }
 
-/// The page table of `pages` logical pages: page p at physical page p - first, the pages before `first` at the first
-bool upload_page_table(int32_t* table, int64_t pages, int64_t first) {
-    std::vector<int32_t> tab((size_t) pages);
-    for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) std::max<int64_t>(i - first, 0);
-    if (cudaMemcpy(table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess) return true;
-    std::fprintf(stderr, "lamina: the K/V page table could not be uploaded\n");
-    return false;
+/// The page table of `pages` logical pages (page p at physical page p - first, the pages before `first` at the first),
+/// written on `stream`, which the kernels reading it follow (a synchronous copy from pageable memory may return before
+/// it lands, and a kernel on a non-blocking stream does not wait for it)
+bool write_page_table(int32_t* table, int64_t pages, int64_t first, void* stream) {
+    try {
+        lamina::kernels::kv_page_table(table, pages, first, stream);
+        return true;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "lamina: the K/V page table could not be written: %s\n", e.what());
+        return false;
+    }
 }
 }   // namespace
 
@@ -385,7 +390,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     }
     // the page table starts as the IDENTITY, which is the simplest legal mapping and what a caller that does
     // not page at all wants.  A real allocator re-points it; only the appends and the readers resolve rows through it.
-    return upload_page_table(st.page_table, pages, 0) ? b.used : 0;
+    return write_page_table(st.page_table, pages, 0, nullptr) ? b.used : 0;
 }
 std::vector<KvArray> qsa_kv_arrays(const QsaState& st, const ModelGeometry& g) {
     std::vector<KvArray> a;
@@ -492,7 +497,7 @@ uint64_t qsa_state_prompt_init(const ModelGeometry& g, int64_t max_cells, int64_
     b.base = (uint8_t*) base;
     carve_prompt_state(b, s, max_cells, first_page, indexer, st);
     qsa_state_zero(st, g, stream);
-    return upload_page_table(st.page_table, kv_pages(max_cells, s), first_page) ? b.used : 0;
+    return write_page_table(st.page_table, kv_pages(max_cells, s), first_page, stream) ? b.used : 0;
 }
 
 // ================================ THE TWO ENDS OF A TOKEN ================================

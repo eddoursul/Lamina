@@ -88,8 +88,8 @@ void qsa_state_zero_cells(const QsaState& st, const ModelGeometry& g, int64_t lo
 /// A state for the batched prompt path on another GPU (prefill/split.hpp), carved from `base`: the K/V pools
 /// for cells [first_page * page_size, max_cells) (the page table maps logical page p >= first_page to p - first_page,
 /// the pages before it to the first), with `indexer` the indexer's tail, spare key, pooled keys (for all max_cells)
-/// and block position.  Never elastic, no rotary tables; the pools and the indexer zeroed on
-/// `stream`.
+/// and block position.  Never elastic, no rotary tables; the pools and the indexer zeroed, and the page table written,
+/// on `stream`.
 uint64_t qsa_state_prompt_bytes(const ModelGeometry& g, int64_t max_cells, int64_t first_page, bool indexer,
                                 KvFormat kv);
 uint64_t qsa_state_prompt_init(const ModelGeometry& g, int64_t max_cells, int64_t first_page, bool indexer, KvFormat kv,
