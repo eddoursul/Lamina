@@ -94,13 +94,16 @@ bool TierGpu::init(int device, int64_t n_embd, int64_t n_ff, int max_t, int64_t 
          d_xq_.alloc(xb) && d_plan_.alloc(pb) &&
              d_scratch_.alloc(lamina::kernels::native_expert_scratch_bytes(cap_, n_ff, lay_->rotation().any())) &&
              d_rows_.alloc(ob) && d_count_.alloc(sizeof(unsigned)));
-    run("device buffers", cudaMemset(d_count_, 0, sizeof(unsigned)));
+    // (the counter's zeroing and the signs' copy on the tier's stream, which its kernels read on: the legacy stream's
+    // are not ordered with it, and a pageable copy there waits for every queued legacy-stream work first)
+    run("device buffers", cudaMemsetAsync(d_count_, 0, sizeof(unsigned), s_));
     // the rotated experts' down sign vector (hadamard.hpp): this GPU's copy, given back with the tier
     if (const float* signs = lay.rotation().signs_of((int) n_ff); signs != nullptr) {
         made("the experts' sign vector", d_signs_.alloc((size_t) n_ff * sizeof(float)));
         run("the experts' sign vector",
-            cudaMemcpy(d_signs_, signs, (size_t) n_ff * sizeof(float), cudaMemcpyHostToDevice));
+            cudaMemcpyAsync(d_signs_, signs, (size_t) n_ff * sizeof(float), cudaMemcpyHostToDevice, s_));
     }
+    run("device buffers", cudaStreamSynchronize(s_));
     if (e != cudaSuccess) {
         err = std::string("second GPU: ") + step + ": " + cudaGetErrorString(e);
         return false;
