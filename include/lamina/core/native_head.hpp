@@ -46,6 +46,14 @@ private:
     int type_ = -1;
 };
 
+/// The head's rows of format `type` at `weights` (`rows` of them) over T input rows `x` of n_in floats, each row's pick
+/// (`idx`, its logit in `val`, a NaN or an infinity flagged in `nonfinite`; either may be null) and its logits in
+/// `logits` (T x rows): `x` quantized to q8_1 into `xq` (and its interleaved copy `xil` for 2+ rows), the multi-column
+/// MMVQ, argmax_rows with its `scratch`.  The one head of a GPU and a split head's part alike, so every logit is the
+/// same bits on either.  Graph-capturable.
+void head_argmax(int type, const void* weights, int64_t rows, const float* x, int64_t n_in, int T, void* xq, void* xil,
+                 float* logits, void* scratch, int32_t* idx, float* val, uint32_t* nonfinite, void* stream);
+
 /// `token_embd.weight` in its GGUF form (the IQ model files), in mapped pinned host memory: a row
 /// is read over PCIe per token, so the table costs no VRAM.  The run's: the verify windows, the prompt path and the MTP
 /// drafter are given it (embed_rows).

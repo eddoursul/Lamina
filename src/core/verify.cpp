@@ -1226,24 +1226,14 @@ bool Verifier::WindowRecorder::head() {
         err = "verify: the model's head is not loaded";
         return false;
     }
-    if (ver.head_ != nullptr && ver.head_->loaded()) {
-        if (ver.shead_ != nullptr) {   // the second GPU's part starts once the host sees the count
-            if (!ver.head_peer_)       // (with peer access it reads this GPU's rows itself)
-                copy_from_mapped(ver.shead_->input(), ver.head_mixed_, (int64_t) T * N, cs);
-            mapped_bump(ver.shead_->handoff(), cs);
-        }
-        if (T >= 2) {
-            native_quantize_q8_1_il(ver.head_mixed_, ver.xq_, ver.xil_, (int) N, T, cs);
-            native_mmvq_il(ver.head_->type(), ver.head_->weights(), ver.xq_, ver.xil_, ver.head_logits_, (int) N,
-                           (int) ver.head_rows_, T, cs);
-        } else {
-            native_quantize_q8_1(ver.head_mixed_, ver.xq_, (int) N, T, cs);
-            native_mmvq(ver.head_->type(), ver.head_->weights(), ver.xq_, ver.head_logits_, (int) N,
-                        (int) ver.head_rows_, T, cs);
-        }
+    if (ver.shead_ != nullptr) {   // the second GPU's part starts once the host sees the count
+        if (!ver.head_peer_)       // (with peer access it reads this GPU's rows itself)
+            copy_from_mapped(ver.shead_->input(), ver.head_mixed_, (int64_t) T * N, cs);
+        mapped_bump(ver.shead_->handoff(), cs);
     }
-    argmax_rows(ver.head_logits_, T, (int) ver.head_rows_, ver.arg_scratch_, ver.io_.out.d, cs, ver.io_.val.d,
-                ver.nan_guard_ ? ver.io_.bad.d : nullptr);
+    head_argmax(ver.head_->type(), ver.head_->weights(), ver.head_rows_, ver.head_mixed_, N, T, ver.xq_, ver.xil_,
+                ver.head_logits_, ver.arg_scratch_, ver.io_.out.d, ver.io_.val.d,
+                ver.nan_guard_ ? ver.io_.bad.d : nullptr, cs);
     return true;
 }
 

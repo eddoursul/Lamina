@@ -79,15 +79,8 @@ bool SplitHead::capture(int T, bool logits, std::string& err) {
         float *mixed = mixed_.as<float>(), *out = out_.as<float>();
         uint8_t *xq = xq_.as<uint8_t>(), *xil = xil_.as<uint8_t>();
         copy_from_mapped(mixed, src_ != nullptr ? src_ : h_in_.as<const float>(), (int64_t) T * n_in_, s_);
-        if (T >= 2) {
-            native_quantize_q8_1_il(mixed, xq, xil, (int) n_in_, T, s_);
-            native_mmvq_il(type_, w_, xq, xil, out, (int) n_in_, (int) rows_, T, s_);
-        } else {
-            native_quantize_q8_1(mixed, xq, (int) n_in_, T, s_);
-            native_mmvq(type_, w_, xq, out, (int) n_in_, (int) rows_, T, s_);
-        }
-        argmax_rows(out, T, (int) rows_, scratch_.as<uint8_t>(), h_idx_.as<int32_t>(), s_, h_val_.as<float>(),
-                    h_bad_.as<uint32_t>());
+        head_argmax(type_, w_, rows_, mixed, n_in_, T, xq, xil, out, scratch_.as<uint8_t>(), h_idx_.as<int32_t>(),
+                    h_val_.as<float>(), h_bad_.as<uint32_t>(), s_);
         if (logits) copy_from_mapped(h_logits_.as<float>(), out, (int64_t) T * rows_, s_);
         mapped_bump(h_done_.as<uint32_t>(), s_);
         return true;
