@@ -1,32 +1,17 @@
-// src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
+// src/core/layer.cpp - what the verify windows, the drafter and the prompt path share per layer (layer.hpp): the QSA
+// layers' K/V state and its formats, the elastic K/V pools, the embedding rows.
 #include "lamina/core/layer.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/native_head.hpp"
-#include "lamina/kernels/bf16_bits.hpp"
-#include "lamina/kernels/bf16_gemv.hpp"
-#include "lamina/kernels/fused_gr.hpp"
 #include "lamina/kernels/kv_q4.hpp"
 #include "lamina/kernels/kv_q8.hpp"
 #include "lamina/kernels/mrope.hpp"
-#include "lamina/kernels/native_mmvq.hpp"
-#include "lamina/kernels/native_moe.hpp"
-#include "lamina/kernels/native_qsa.hpp"
-#include "lamina/kernels/native_qsa_indexer.hpp"
-#include "lamina/kernels/native_rope.hpp"
-#include "lamina/kernels/native_router.hpp"
 #include "lamina/kernels/qsa.hpp"
 #include "lamina/kernels/qsa_decode_attn.hpp"
-#include "lamina/kernels/qsa_select.hpp"
-#include "lamina/kernels/quantize_act.hpp"
 #include "lamina/kernels/rope.hpp"
-#include "lamina/kernels/shared_expert.hpp"
-#include "lamina/kernels/verify_kernels.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
-#include <cmath>
 #include <cstdio>
-#include <cstring>
-#include <exception>
 #include <functional>
 #include <limits>
 #include <memory>

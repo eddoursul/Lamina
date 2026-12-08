@@ -1,6 +1,5 @@
-// include/lamina/core/layer.hpp - what the verify windows, the drafter and the prompt path share per layer: the
-// router, the QSA layers' K/V state and its formats (with the elastic K/V pools), the embedding rows, and the PLE's
-// run.
+// include/lamina/core/layer.hpp - what the verify windows, the drafter and the prompt path share per layer: the QSA
+// layers' K/V state and its formats (with the elastic K/V pools), the embedding rows, and the PLE's run.
 #pragma once
 
 #include "lamina/core/layout.hpp"
@@ -20,8 +19,6 @@
 namespace lamina::core {
 
 class NativeEmbed;
-
-// ================================ the MoE block ================================
 
 // ================================ the QSA mixer ================================
 

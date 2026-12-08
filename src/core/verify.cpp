@@ -282,10 +282,6 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
         err = "verify: a geometry the kernels are not compiled for";
         return false;
     }
-    if (ss.ple.ready() && ss.ple.w.key_bf16 == nullptr && ss.ple.w.key_native_data == nullptr) {
-        err = "verify: the PLE block needs a BF16 or native key";
-        return false;
-    }
     const WeightRef* wo = wt.find("output.weight");
     if (wo == nullptr) {
         err = "verify: output.weight is missing";
