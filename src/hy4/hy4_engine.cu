@@ -399,12 +399,8 @@ std::vector<int32_t> Engine::dfly_draft(int32_t bonus, int64_t anchor, int n) {
     const bool dump = dfly_dump_path != nullptr;
     if (use_graphs && dfly_graph_on && !dump && trace < 3) {   // the block pass's graph for W rows
         auto it = dfly_graphs.find(W);
-        if (it == dfly_graphs.end()) {
-            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-            dfly_block(W, false);
-            cudaGraphExec_t ex = graph_end(st);
-            it = dfly_graphs.emplace(W, ex).first;
-        }
+        if (it == dfly_graphs.end())
+            it = dfly_graphs.emplace(W, graph_capture(st, [&] { dfly_block(W, false); })).first;
         CK(cudaGraphLaunch(it->second, st));
     } else {
         dfly_block(W, dump);
@@ -477,12 +473,13 @@ void Engine::door_launch(int n_seg, int T) {
                 e = event_new();
                 gp.door_ev.push_back(e);
             }
-            CK(cudaStreamBeginCapture(gp.st, cudaStreamCaptureModeThreadLocal));
-            for (int s = 1; s < n_seg; ++s) {
-                hy4k::k_wait_flag<<<1, 1, 0, gp.st>>>(gp.door_d + s, 10000000000ull);
-                tier_enqueue(gp, (int) gi, m->layers[(size_t) moe_layers[(size_t) s - 1]], T, gp.door_ev[(size_t) s]);
-            }
-            cudaGraphExec_t ex = graph_end(gp.st);
+            const cudaGraphExec_t ex = graph_capture(gp.st, [&] {
+                for (int s = 1; s < n_seg; ++s) {
+                    hy4k::k_wait_flag<<<1, 1, 0, gp.st>>>(gp.door_d + s, 10000000000ull);
+                    tier_enqueue(gp, (int) gi, m->layers[(size_t) moe_layers[(size_t) s - 1]], T,
+                                 gp.door_ev[(size_t) s]);
+                }
+            });
             it = gp.door_graphs.emplace(T, ex).first;
         }
         CK(cudaGraphLaunch(it->second, gp.st));

@@ -93,7 +93,7 @@ using lamina::core::dalloc;
 using lamina::core::dmalloc;
 using lamina::core::event_new;
 using lamina::core::Fatal;
-using lamina::core::graph_end;
+using lamina::core::graph_capture;
 using lamina::core::halloc;
 using lamina::core::heap_new;
 using lamina::core::hmapped;

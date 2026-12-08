@@ -113,12 +113,14 @@ using lamina::core::ms_since;
 using Clock = std::chrono::steady_clock;
 
 #define CK(x) LAMINA_CK(x)
+using lamina::core::capture_abandon;
 using lamina::core::dalloc;
 using lamina::core::dfree;
 using lamina::core::dzero;
 using lamina::core::event_new;
 using lamina::core::Fatal;
 using lamina::core::g_owned;
+using lamina::core::graph_capture;
 using lamina::core::graph_drop;
 using lamina::core::graph_end;
 using lamina::core::hfree;

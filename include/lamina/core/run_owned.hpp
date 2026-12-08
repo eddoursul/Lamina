@@ -173,6 +173,33 @@ inline cudaGraphExec_t graph_end(cudaStream_t s) {
     } drop{graph};
     return graph_new(graph);
 }
+/// The capture `s` holds open, if any, ended and its graph destroyed, the thread's error cleared: what a recording that
+/// throws leaves behind.  A thread capturing is refused the calls that free (cudaFree, cudaFreeHost) and sync, and the
+/// run's objects make them as they unwind (Inkling 2's engine its cards' memory), before the run's end destroys the
+/// stream.  (A lost context gets no call.)
+inline void capture_abandon(cudaStream_t s) {
+    if (cuda_faulted()) return;
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) {
+        cudaGraph_t g = nullptr;
+        if (cudaStreamEndCapture(s, &g) == cudaSuccess && g != nullptr) (void) cudaGraphDestroy(g);
+    }
+    (void) cudaGetLastError();
+}
+/// `record()`'s work on `s` captured (in `mode`) and instantiated (graph_end); an exception out of it ends the capture
+/// first (capture_abandon) and goes on
+template <class Record>
+cudaGraphExec_t graph_capture(cudaStream_t s, Record&& record,
+                              cudaStreamCaptureMode mode = cudaStreamCaptureModeThreadLocal) {
+    LAMINA_CK(cudaStreamBeginCapture(s, mode));
+    try {
+        record();
+    } catch (...) {
+        capture_abandon(s);
+        throw;
+    }
+    return graph_end(s);
+}
 /// A graph the pointers it was captured on no longer hold for, freed now (or once a launch of it is through)
 inline void graph_drop(cudaGraphExec_t g) {
     if (g == nullptr) return;

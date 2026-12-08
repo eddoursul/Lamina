@@ -604,12 +604,8 @@ void Engine::tier_launch(int gi, Layer& l, int T) {
     }
     const int key = l.il * 16 + T;
     auto it = gp.graphs.find(key);
-    if (it == gp.graphs.end()) {
-        CK(cudaStreamBeginCapture(gp.st, cudaStreamCaptureModeThreadLocal));
-        tier_enqueue(gp, gi, l, T);
-        cudaGraphExec_t ex = graph_end(gp.st);
-        it = gp.graphs.emplace(key, ex).first;
-    }
+    if (it == gp.graphs.end())
+        it = gp.graphs.emplace(key, graph_capture(gp.st, [&] { tier_enqueue(gp, gi, l, T); })).first;
     CK(cudaGraphLaunch(it->second, gp.st));
 }
 

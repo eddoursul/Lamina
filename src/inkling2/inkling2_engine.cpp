@@ -1619,11 +1619,7 @@ std::vector<int32_t> Engine::spark_draft(int32_t x, int n, float min_p) {
         if (!use_graphs) {
             launches();
         } else {
-            if (exec == nullptr) {
-                CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
-                launches();
-                exec = graph_end(st);
-            }
+            if (exec == nullptr) exec = graph_capture(st, launches, cudaStreamCaptureModeGlobal);
             CK(cudaGraphLaunch(exec, st));
         }
         CK(cudaStreamSynchronize(st));
@@ -2020,9 +2016,17 @@ bool Engine::forward(const int32_t* tok, int T, int n_head, bool window) {
         if (segs.empty()) {
             cur_segs = &segs;
             capturing = true;
-            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
-            launches(D, T, n_head, p0, !waits);
-            seg_cut(Seg{});   // (the last)
+            try {
+                CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+                launches(D, T, n_head, p0, !waits);
+                seg_cut(Seg{});   // (the last)
+            } catch (...) {       // a recording that throws: the segment it records ended, the ones made dropped
+                capture_abandon(st);
+                capturing = false;
+                for (const Seg& sg : segs) graph_drop(sg.exec);
+                segs.clear();
+                throw;
+            }
             capturing = false;
         } else {
             for (Seg& sg : segs) {
@@ -2065,11 +2069,8 @@ bool Engine::forward(const int32_t* tok, int T, int n_head, bool window) {
         if (n_head > 0) lg_rows = &D;
     } else {
         cudaGraphExec_t& exec = graphs[key];
-        if (exec == nullptr) {
-            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
-            launches(D, T, n_head, p0, !waits);
-            exec = graph_end(st);
-        }
+        if (exec == nullptr)
+            exec = graph_capture(st, [&] { launches(D, T, n_head, p0, !waits); }, cudaStreamCaptureModeGlobal);
         CK(cudaGraphLaunch(exec, st));
         if (n_head > 0) lg_rows = &D;
     }

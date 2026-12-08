@@ -98,7 +98,7 @@ using lamina::core::dmalloc;
 using lamina::core::dzero;
 using lamina::core::event_new;
 using lamina::core::Fatal;
-using lamina::core::graph_new;
+using lamina::core::graph_capture;
 using lamina::core::heap_new;
 using lamina::core::hmalloc;
 using lamina::core::soft;
@@ -613,14 +613,7 @@ struct Engine {
             body();
             return;
         }
-        if (!gx) {
-            cudaGraph_t graph = nullptr;
-            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-            body();
-            CK(cudaStreamEndCapture(st, &graph));
-            gx = graph_new(graph);
-            CK(cudaGraphDestroy(graph));
-        }
+        if (!gx) gx = graph_capture(st, body);
         CK(cudaGraphLaunch(gx, st));
     }
 

@@ -852,12 +852,7 @@ void Engine::run_segment(int s, int T) {
     }
     const int key = s * 16 + T;
     auto it = graphs.find(key);
-    if (it == graphs.end()) {
-        CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-        enqueue_segment(s, T);
-        cudaGraphExec_t ex = graph_end(st);
-        it = graphs.emplace(key, ex).first;
-    }
+    if (it == graphs.end()) it = graphs.emplace(key, graph_capture(st, [&] { enqueue_segment(s, T); })).first;
     CK(cudaGraphLaunch(it->second, st));
 }
 
