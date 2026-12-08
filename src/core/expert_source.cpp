@@ -424,6 +424,9 @@ void expert_prefetch_multi(ExpertDispatch& d, int64_t layer, const int32_t* ids,
 // =================================== THE RESIDENT ARENA ====================================
 
 namespace {
+using lamina::kernels::cpu::expert_slice;
+using lamina::kernels::cpu::ExpertSlice;
+
 // The arena straight from the model's GGUF shards.  Each layer's gate, up and down tensors hold the
 // 512 experts one after another; they are read in chunks and each expert's slice lands at its place in the blob
 // [gate rows | up rows | down rows] (expert_layout.hpp).
@@ -442,13 +445,12 @@ bool locate_experts_gguf(const std::vector<std::string>& shards, const lamina::k
         const lamina::GgufModel model(shards);
         for (int64_t l = 0; l < lay.n_layers; ++l) {
             const auto& fm = lay.fmt[(size_t) l];
-            const uint64_t per[3] = {fm.up_off, fm.up_off, lay.bytes[(size_t) l] - fm.down_off};
             for (int r = 0; r < 3; ++r) {
                 const std::string name = "blk." + std::to_string(l) + ".ffn_" + roles[r] + "_exps.weight";
                 size_t s = 0;
                 const lamina::TensorInfo* t = model.find(name, &s);
                 if (t == nullptr || (int) t->type != (r < 2 ? fm.gu_type : fm.d_type) ||
-                    lamina::tensor_payload_bytes(*t) != per[r] * (uint64_t) lay.n_expert) {
+                    lamina::tensor_payload_bytes(*t) != expert_slice(fm, r).bytes * (uint64_t) lay.n_expert) {
                     err =
                         "ArenaExpertSource: " + name + " is missing from the model or differs from the pack's experts";
                     return false;
@@ -500,11 +502,10 @@ LoadStats load_experts_gguf(const ExpertReads& in, const std::function<void(int6
     for (int64_t l = 0; l < lay.n_layers; ++l) {
         const auto& fm = lay.fmt[(size_t) l];
         const uint64_t blob = lay.bytes[(size_t) l];
-        const uint64_t per[3] = {fm.up_off, fm.up_off, blob - fm.down_off};
-        const uint64_t at[3] = {0, fm.up_off, fm.down_off};
         const int32_t* ix = in.idx.empty() ? nullptr : in.idx.data() + (size_t) l * (size_t) lay.n_expert;
         for (int r = 0; r < 3; ++r) {
             const GgufSpan& sp = in.spans[(size_t) (3 * l + r)];
+            const ExpertSlice sl = expert_slice(fm, r);
             for (int64_t e0 = 0; e0 < lay.n_expert;) {
                 if (ix != nullptr && ix[e0] < 0) {   // only in VRAM
                     ++e0;
@@ -514,9 +515,9 @@ LoadStats load_experts_gguf(const ExpertReads& in, const std::function<void(int6
                 while (e1 < lay.n_expert && (ix == nullptr || ix[e1] == ix[e1 - 1] + 1)) ++e1;
                 lamina::platform::SliceRun s;
                 s.path = in.shards[sp.shard];
-                s.offset = sp.offset + (uint64_t) e0 * per[r];
-                s.bytes = per[r];
-                s.dst_off = (uint64_t) (ix != nullptr ? ix[e0] : e0) * blob + at[r];
+                s.offset = sp.offset + (uint64_t) e0 * sl.bytes;
+                s.bytes = sl.bytes;
+                s.dst_off = (uint64_t) (ix != nullptr ? ix[e0] : e0) * blob + sl.at;
                 s.stride = blob;
                 s.count = e1 - e0;
                 s.group = (int) l;
@@ -828,14 +829,12 @@ bool ArenaExpertSource::verify_loaded(const OpenState& st, std::string& err) {
             const int64_t at_e = idx_.empty() ? e : idx_[(size_t) (l * st.n_expert + e)];
             if (at_e < 0) continue;   // only in VRAM: the fill compares its slot with the file
             want_b.assign((size_t) b, 0);
-            const auto& fm = lay.fmt[(size_t) l];
-            const uint64_t per[3] = {fm.up_off, fm.up_off, b - fm.down_off};
-            const uint64_t at[3] = {0, fm.up_off, fm.down_off};
             for (int r = 0; r < 3; ++r) {
                 const GgufSpan& sp = st.spans[(size_t) (3 * l + r)];
+                const ExpertSlice sl = expert_slice(lay.fmt[(size_t) l], r);
                 std::ifstream f(gguf_[sp.shard], std::ios::binary);
-                f.seekg((std::streamoff) (sp.offset + (uint64_t) e * per[r]));
-                f.read((char*) want_b.data() + at[r], (std::streamsize) per[r]);
+                f.seekg((std::streamoff) (sp.offset + (uint64_t) e * sl.bytes));
+                f.read((char*) want_b.data() + sl.at, (std::streamsize) sl.bytes);
             }
             if (std::memcmp(want_b.data(), layer_base_[(size_t) l] + (uint64_t) at_e * b, (size_t) b) != 0) {
                 close();
@@ -948,19 +947,17 @@ bool ArenaExpertSource::read_file_blob(int64_t layer, int64_t expert, uint8_t* d
         err = "ArenaExpertSource: no model to read an expert from";
         return false;
     }
-    const auto& fm = lay.fmt[(size_t) layer];
     const uint64_t b = lay.blob_bytes(layer);
-    const uint64_t per[3] = {fm.up_off, fm.up_off, b - fm.down_off};
-    const uint64_t at[3] = {0, fm.up_off, fm.down_off};
     std::memset(dst, 0, (size_t) b);   // as the arena's blobs: any bytes between the roles are zero
     for (int r = 0; r < 3; ++r) {
         const auto& [shard, offset] = spans_[(size_t) (3 * layer + r)];
-        const uint64_t from = offset + (uint64_t) expert * per[r];
+        const ExpertSlice sl = expert_slice(lay.fmt[(size_t) layer], r);
+        const uint64_t from = offset + (uint64_t) expert * sl.bytes;
         if (shard >= files_.size()) {
             err = "ArenaExpertSource: the model's files are not open";
             return false;
         }
-        if (!files_[shard].read(from, dst + at[r], per[r], err)) {
+        if (!files_[shard].read(from, dst + sl.at, sl.bytes, err)) {
             err = "ArenaExpertSource: reading an expert: " + err;
             return false;
         }

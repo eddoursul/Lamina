@@ -63,6 +63,17 @@ struct NativeFmt {
     int gpu_d_act() const { return exact ? d_act : 9; }
 };
 
+/// An expert's rows of one of its matrices in its blob (role 0 gate, 1 up, 2 down, in that order): where they start
+/// and their bytes, the expert's share of the model's tensor
+struct ExpertSlice {
+    size_t at = 0, bytes = 0;
+};
+inline ExpertSlice expert_slice(const NativeFmt& f, int role) {
+    if (role == 0) return {0, f.up_off};
+    if (role == 1) return {f.up_off, f.down_off - f.up_off};
+    return {f.down_off, f.bytes - f.down_off};
+}
+
 /// Fills `f` for a layer; false (with a reason) when ggml-cpu has no dot product for a type.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err);
 
