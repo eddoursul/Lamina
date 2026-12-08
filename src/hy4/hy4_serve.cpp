@@ -355,7 +355,7 @@ struct Serve {
             if (cache) cache->shed();
             print_cache();
             lamina::program::print_done(
-                {0, ids.size(), r.prompt_ms, 0.0, proto::kFinishCancel, 0, 0, r.reuse, 0, 0, (long long) done});
+                {0, ids.size(), r.prompt_ms, 0.0, proto::kFinishCancel, 0, 0, r.reuse, 0, 0, (long long) done, 0});
             if (cache) cache->spare();
             return false;
         }
@@ -466,7 +466,7 @@ struct Serve {
         }
         print_cache();
         lamina::program::print_done({r.produced, ids.size(), r.prompt_ms, r.decode_ms, r.finish, r.kept, r.offered,
-                                     r.reuse, hits, lookups, (long long) r.fresh});
+                                     r.reuse, hits, lookups, (long long) r.fresh, 0});
         E.settle(false);
         const long long landed = (long long) (E.moves_landed - r.landed0);
         E.relax();

@@ -80,7 +80,8 @@ private:
         const char* finish = proto::kFinishLength;
         Clock::time_point d0{};   // the decode's start
         int64_t draft_offered = 0, draft_accepted = 0;
-        int64_t hits0 = 0, look0 = 0;   // the expert-cache hits of the decode, of all routed rows: the counts before
+        // the routed entries of the decode a GPU's VRAM held, all of them, and those read over PCIe: the counts before
+        int64_t hits0 = 0, look0 = 0, pcie0 = 0;
     };
     /// The expert tiers' counters over a request, as a TIERS line before its DONE (whose positional fields are
     /// upstream's protocol): the moves of every GPU's adaptive tier, the GPU tiers' work and prefetch (the first

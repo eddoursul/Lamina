@@ -1064,7 +1064,7 @@ struct Serve {
             }
             print_cache();
             lamina::program::print_done(
-                {0, ids.size(), r.prompt_ms, 0.0, proto::kFinishCancel, 0, 0, r.reuse, 0, 0, (long long) got});
+                {0, ids.size(), r.prompt_ms, 0.0, proto::kFinishCancel, 0, 0, r.reuse, 0, 0, (long long) got, 0});
             if (r.adm) serve_print("BADM %d 0\n", r.slot);
             cache_idle();
             return false;
@@ -1114,7 +1114,7 @@ struct Serve {
             std::fprintf(stderr, "lamina batch: slot %d: non-finite logits after the prompt: the request ends\n",
                          r.slot);
             lamina::program::print_done({0, ids.size(), r.prompt_ms, ms_since(r.d0), proto::kFinishNonfinite, 0, 0,
-                                         r.reuse, 0, 0, (long long) r.fresh});
+                                         r.reuse, 0, 0, (long long) r.fresh, 0});
             serve_print("BADM %d 0\n", r.slot);
             return;
         }
@@ -1126,7 +1126,7 @@ struct Serve {
         const bool cont = fin == nullptr;
         print_cache();
         lamina::program::print_done({r.produced, ids.size(), r.prompt_ms, ms_since(r.d0),
-                                     cont ? proto::kFinishLength : fin, 0, 0, r.reuse, 0, 0, (long long) r.fresh});
+                                     cont ? proto::kFinishLength : fin, 0, 0, r.reuse, 0, 0, (long long) r.fresh, 0});
         if (cont) {
             Slot& sl = slots[(size_t) r.slot];
             sl = Slot{};
@@ -1238,7 +1238,7 @@ struct Serve {
         }
         print_cache();
         lamina::program::print_done({r.produced, ids.size(), r.prompt_ms, r.decode_ms, r.finish, r.accepted, r.offered,
-                                     r.reuse, 0, 0, (long long) r.fresh});
+                                     r.reuse, 0, 0, (long long) r.fresh, 0});
         lamina::program::print_request_line(ids.size(), r.reuse, r.prompt_ms, r.produced, r.decode_ms, r.finish,
                                             "; session " + std::to_string(r.s) + ", drafts accepted " +
                                                 std::to_string(r.accepted) + " of " + std::to_string(r.offered) + ", " +

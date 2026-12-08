@@ -152,9 +152,15 @@ struct ExpertDispatch {
     /// The layer being dispatched (the window's ring sets it before each call).
     int64_t layer = 0;
 
-    /// The verify windows' routed experts a GPU held and those none held (the stats line).
+    /// The verify windows' routed (token, expert) entries the main GPU's VRAM held, and those it read over PCIe (its
+    /// share of the misses, below); the tiers' and the CPU's are tier_entries and multi_entries: every routed entry
+    /// is one of the four (vram_entries, routed_entries).
     int64_t cache_hits = 0;
-    int64_t cache_refused = 0;
+    int64_t pcie_entries = 0;
+    /// The routed entries a GPU's VRAM held (the main GPU's cache, the tiers'): the hits a request's DONE counts
+    int64_t vram_entries() const { return cache_hits + tier_entries; }
+    /// Every routed entry: the VRAM's, the PCIe share's and the CPU's (a request's lookups)
+    int64_t routed_entries() const { return vram_entries() + pcie_entries + multi_entries; }
     /// The residency table (`n_layers x n_expert`, slot or -1): the host's copy of what the device hit path reads
     /// (`Verifier::residency`).  The pool leaves a resident expert's rows to the GPU.
     const int32_t* host_res = nullptr;

@@ -267,6 +267,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                               // rows
             for (int64_t i = i0; i >= 0; i = next_of[i]) {
                 if (kd == kByVram) ++d.cache_hits;
+                if (kd == kByPcie) ++d.pcie_entries;
                 if (kd >= kByTier) {
                     ++d.tier_entries;
                     ++d.tiers[kd - kByTier].entries;
@@ -291,7 +292,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             jb.nact[jb.nt] = nact(t);
             jb.out[jb.nt] = out + (size_t) i * W;
             ++jb.nt;
-            ++d.cache_refused;
             ++d.multi_entries;
         }
     }

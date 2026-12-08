@@ -353,8 +353,9 @@ void print_logprobs(const std::vector<int32_t>& ids, const float* row, int64_t n
 }
 
 void print_done(const DoneLine& d) {
-    serve_print("DONE %lld %zu %.1f %.1f %s %lld %lld %zu %lld %lld 0 0 0.0 %lld 0\n", d.produced, d.prompt,
-                d.prompt_ms, d.decode_ms, d.finish, d.accepted, d.offered, d.reused, d.hits, d.lookups, d.read);
+    serve_print("DONE %lld %zu %.1f %.1f %s %lld %lld %zu %lld %lld 0 0 0.0 %lld %lld\n", d.produced, d.prompt,
+                d.prompt_ms, d.decode_ms, d.finish, d.accepted, d.offered, d.reused, d.hits, d.lookups, d.read,
+                d.offloaded);
 }
 
 void print_request_line(size_t prompt, size_t reused, double prompt_ms, long long generated, double gen_ms,

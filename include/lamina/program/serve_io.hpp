@@ -181,7 +181,8 @@ inline const char* finish_of(bool eos, bool stopped, bool at_length) {
 
 /// A request's DONE line, the server's fields in their order (parse_done): the tokens generated, the prompt's tokens,
 /// its and the answer's milliseconds, the finish word, the drafts accepted and offered, the prompt's tokens reused, the
-/// expert caches' hits and lookups, three of upstream's (0), the prompt's tokens read, one more (0).
+/// expert caches' hits and lookups (every routed entry), three of upstream's (0), the prompt's tokens read, the
+/// lookups the GPU read over PCIe.
 struct DoneLine {
     long long produced = 0;
     size_t prompt = 0;
@@ -189,7 +190,7 @@ struct DoneLine {
     const char* finish = proto::kFinishLength;
     long long accepted = 0, offered = 0;
     size_t reused = 0;
-    long long hits = 0, lookups = 0, read = 0;
+    long long hits = 0, lookups = 0, read = 0, offloaded = 0;
 };
 void print_done(const DoneLine& d);
 /// A request's line on stderr, the one the tools that follow a server's log read: "lamina serve: N prompt tokens (R

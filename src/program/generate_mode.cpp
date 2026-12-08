@@ -452,13 +452,12 @@ void GenerateMode::report() {
             serve_print("%-24s   drain %.3f  ms/token\n", "  pool phases", pool.drain_ms() / pool_positions);
         serve_print("%-24s %lld blobs read\n", "  expert blobs", (long long) srcp->reads());
         // ---- **THE DISPATCH MEASUREMENT: h, ON THE ENGINE'S OWN ROUTING.**  No offline trace, no corpus
-        // question, no k-fold - these are the ids the router actually produced on this run.  Reported as
-        // hits/lookups so it can be read directly as the h the cache would deliver, and alongside `refused`
-        // so a full cache is visible rather than silently capping the rate.
+        // question, no k-fold - these are the ids the router actually produced on this run: the routed entries a
+        // GPU's VRAM held (the main GPU's cache, the tiers'), of all of them (a DONE's hits and lookups).
         if (rv.expert_cache > 0) {
-            const int64_t look = drive.d.cache_hits + drive.d.cache_refused;
-            serve_print("%-24s %lld of %lld = %.4f\n", "  expert-cache hits", (long long) drive.d.cache_hits,
-                        (long long) look, look > 0 ? (double) drive.d.cache_hits / (double) look : 0.0);
+            const int64_t hits = drive.d.vram_entries(), look = drive.d.routed_entries();
+            serve_print("%-24s %lld of %lld = %.4f\n", "  expert-cache hits", (long long) hits, (long long) look,
+                        look > 0 ? (double) hits / (double) look : 0.0);
         }
     }
 

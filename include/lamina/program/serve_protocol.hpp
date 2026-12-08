@@ -44,7 +44,8 @@ inline constexpr std::string_view kFault = "FAULT";        // FAULT <text>: a CU
 
 /// DONE's fields by position (print_done): the tokens generated, the prompt's tokens, its and the answer's
 /// milliseconds, the finish word, the drafts accepted and offered, the prompt's tokens reused, the expert caches' hits
-/// and lookups, three of upstream's (0), the prompt's tokens read, one more (0); key=value words after them
+/// and lookups (every routed entry), three of upstream's (0), the prompt's tokens read, the lookups the GPU read over
+/// PCIe; key=value words after them
 enum DoneField : size_t {
     kDoneGenerated = 1,
     kDonePrompt,

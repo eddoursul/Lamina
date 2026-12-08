@@ -563,7 +563,7 @@ struct Serve {
             print_cache();
             lamina::program::print_done({0, ids.size(), r.prompt_ms, 0.0,
                                          fed == -1 ? proto::kFinishCancel : proto::kFinishLength, 0, 0, r.reuse, 0, 0,
-                                         (long long) r.done});
+                                         (long long) r.done, 0});
             if (cache) cache->spare();
             E.relax();
             return false;
@@ -630,7 +630,7 @@ struct Serve {
         }
         print_cache();
         lamina::program::print_done({r.produced, ids.size(), r.prompt_ms, r.decode_ms, r.finish, dr.kept, dr.offered,
-                                     r.reuse, 0, 0, (long long) r.fresh});
+                                     r.reuse, 0, 0, (long long) r.fresh, 0});
         lamina::program::print_request_line(ids.size(), r.reuse, r.prompt_ms, r.produced, r.decode_ms, r.finish,
                                             dr.summary() + E.ram_summary() + "; MiB of VRAM free: " + E.vram_free());
         if (cache) {

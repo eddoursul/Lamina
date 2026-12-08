@@ -868,9 +868,11 @@ int ServeLoop::decode(Request& rq) {
     // feed window was full, or none ran)
     rq.finish = rq.poison_at >= 0 ? proto::kFinishNonfinite : proto::kFinishLength;
     rq.d0 = Clock::now();
-    // the expert-cache hits of the decode: rows either GPU computes from its VRAM cache, of all routed rows
-    rq.hits0 = drive.d.cache_hits + drive.d.tier_entries;
-    rq.look0 = rq.hits0 + drive.d.cache_refused;
+    // the expert-cache hits of the decode: rows a GPU computes from its VRAM cache, of all routed rows, and those
+    // the main GPU read over PCIe
+    rq.hits0 = drive.d.vram_entries();
+    rq.look0 = drive.d.routed_entries();
+    rq.pcie0 = drive.d.pcie_entries;
     std::vector<int32_t> consumed;   // what the state has read, for the penalties
     if (rq.hist_n > 0)
         for (int64_t i = 0; i < rq.merge_from; ++i) consumed.push_back((int32_t) rq.ids[(size_t) i]);
@@ -988,7 +990,7 @@ int ServeLoop::decode(Request& rq) {
 
 void ServeLoop::answer(Request& rq) {
     const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - rq.d0).count();
-    const int64_t hits1 = drive.d.cache_hits + drive.d.tier_entries, look1 = hits1 + drive.d.cache_refused;
+    const int64_t hits1 = drive.d.vram_entries(), look1 = drive.d.routed_entries(), pcie1 = drive.d.pcie_entries;
     const TierCounters t1 = tier_counters(), &t0 = req_tiers;
     std::string per_tier;
     for (int t = 0; t < std::max(n_tiers, 1); ++t) {   // the first tier's fields even without one
@@ -1025,7 +1027,7 @@ void ServeLoop::answer(Request& rq) {
     lamina::program::print_done({(long long) rq.dr.produced, (size_t) rq.n, rq.prompt_ms, decode_ms, rq.finish,
                                  (long long) rq.draft_accepted, (long long) rq.draft_offered, (size_t) rq.reuse,
                                  (long long) (hits1 - rq.hits0), (long long) (look1 - rq.look0),
-                                 (long long) (rq.n - rq.reuse)});
+                                 (long long) (rq.n - rq.reuse), (long long) (pcie1 - rq.pcie0)});
     clocks.release_after(o.clocks_hold);
     lamina::program::print_request_line((size_t) rq.n, (size_t) rq.reuse, rq.prompt_ms, (long long) rq.dr.produced,
                                         decode_ms, rq.finish, "");
