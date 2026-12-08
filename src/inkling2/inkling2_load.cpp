@@ -16,7 +16,6 @@
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/safetensors.hpp"
 #include "lamina/inkling2/kernel_limits.hpp"
-#include "lamina/kernels/cpu/q8_0_rows.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/notice.hpp"
@@ -812,17 +811,7 @@ struct SparkFile {
             throw Fatal{1};
         }
         const std::vector<float> w = floats(name);
-        Mat m;
-        m.type = GGML_TYPE_Q8_0;
-        m.n_in = (int) sh[0];
-        m.n_out = (int) sh[1];
-        const size_t n = ggml_row_size(GGML_TYPE_Q8_0, m.n_in) * (size_t) m.n_out;
-        std::vector<uint8_t> q(n);
-        // (the rows over a few threads: ~260M values for the three layers)
-        lamina::kernels::cpu::quantize_q8_0_rows(w.data(), m.n_out, m.n_in, q.data(),
-                                                 (int) std::max<int64_t>(1, std::min<int64_t>(8, m.n_out / 256)));
-        m.d = arena->copy(q.data(), n, kWeightPad);
-        return m;
+        return lamina::core::q8_0_mat(*arena, w.data(), sh[1], sh[0]);   // (~260M values for the three layers)
     }
     /// a bfloat16 tensor's bytes on the device; nullptr where it is of another type
     uint16_t* bf16(const std::string& name) {

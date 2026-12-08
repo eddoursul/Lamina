@@ -640,21 +640,16 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
         }
         const uint8_t *gs = m->shard(sg).tensor_data(*tg), *us = m->shard(su).tensor_data(*tu),
                       *ds = m->shard(sd).tensor_data(*td);
-        // an expert's matrix of `rows` rows of `cols` values at `src` (of `type`) as Q8_0 rows at `dst`, through `x`
-        const auto q8 = [](std::vector<float>& x, uint32_t type, const uint8_t* src, uint64_t rows, uint64_t cols,
-                           uint8_t* dst) {
-            x.resize((size_t) (rows * cols));
-            read_floats(type, src, x.size(), x.data());
-            lamina::kernels::cpu::quantize_q8_0_rows(x.data(), (int64_t) rows, (int64_t) cols, dst);
-        };
         const bool ok = put_experts(
             E,
-            [&](size_t e, uint8_t* blob, std::string&) {   // (on the upload's threads: an expert each)
+            [&](size_t e, uint8_t* blob, std::string& why) {   // (on the upload's threads: an expert each)
                 if (q8_experts) {
-                    std::vector<float> x;
-                    q8(x, tg->type, gs + e * g_e, F, N, blob);
-                    q8(x, tu->type, us + e * g_e, F, N, blob + g_b);
-                    q8(x, td->type, ds + e * d_e, N, F, blob + 2 * g_b);
+                    if (!q8_0_rows(tg->type, gs + e * g_e, (int64_t) F, (int64_t) N, blob) ||
+                        !q8_0_rows(tu->type, us + e * g_e, (int64_t) F, (int64_t) N, blob + g_b) ||
+                        !q8_0_rows(td->type, ds + e * d_e, (int64_t) N, (int64_t) F, blob + 2 * g_b)) {
+                        why = "mtp: the MTP block's experts cannot be made Q8_0 rows";
+                        return false;
+                    }
                 } else {
                     std::memcpy(blob, gs + e * g_e, g_e);
                     std::memcpy(blob + g_e, us + e * g_e, g_e);

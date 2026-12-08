@@ -9,12 +9,12 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
+#include "lamina/core/ggml_floats.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/safetensors.hpp"
 #include "lamina/hy4/kernel_limits.hpp"
-#include "lamina/kernels/cpu/q8_0_rows.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/slice_read.hpp"
 #include "lamina/platform/units.hpp"
@@ -73,19 +73,7 @@ bool read_hy4p(const std::string& path, int64_t n_layers, int64_t n_dense, int64
 
 namespace {
 
-/// Rows of floats as a Q8_0 matrix on the device, in `arena` (ggml's quantizer's bytes, the rows over 8 threads;
-/// kWeightPad zero bytes after it)
-Mat q8_mat(lamina::core::WeightArena& arena, const float* w, int64_t rows, int64_t cols) {
-    Mat m;
-    m.type = GgmlType::Q8_0;
-    m.n_in = (int) cols;
-    m.n_out = (int) rows;
-    const size_t bytes = (size_t) rows * (size_t) (cols / 32) * kQ8_0Bytes;
-    std::vector<uint8_t> q(bytes);
-    lamina::kernels::cpu::quantize_q8_0_rows(w, rows, cols, q.data(), 8);
-    m.d = arena.copy(q.data(), bytes, kWeightPad);
-    return m;
-}
+using lamina::core::q8_0_mat;
 
 struct Loader : lamina::core::GgufLoader {   // (the shared loader; this path's matrices made Q8_0)
     using GgufLoader::GgufLoader;
@@ -111,16 +99,9 @@ struct Loader : lamina::core::GgufLoader {   // (the shared loader; this path's 
         const size_t n = (size_t) rows * (size_t) m.n_in;
         std::vector<float> f(n);
         lamina::widen_floats(t->type, src, n, f.data());   // (F32 or BF16: dense_matrix_problem's)
-        return q8_mat(arena, f.data(), (int64_t) rows, m.n_in);
+        return q8_0_mat(arena, f.data(), (int64_t) rows, m.n_in);
     }
 };
-
-/// A BF16 matrix's rows into Q8_0 rows (ggml's quantizer's bytes)
-void bf16_rows_q8_0(const uint8_t* bf16, uint8_t* dst, int64_t rows, int64_t cols) {
-    std::vector<float> x((size_t) (rows * cols));
-    lamina::widen_floats(GgmlType::BF16, bf16, x.size(), x.data());
-    lamina::kernels::cpu::quantize_q8_0_rows(x.data(), rows, cols, dst);
-}
 
 /// The start profile's order of each MoE layer's experts (the learned one first, as load_profile takes them): the most
 /// used first; empty when there is none of this model's shape
@@ -474,9 +455,9 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
             const Src& s = src[bf[j / (size_t) g.n_expert]];
             const size_t e = j % (size_t) g.n_expert;
             uint8_t* dst = s.y->blob[e];
-            bf16_rows_q8_0(s.g + e * s.gsz, dst, g.n_ff_exp, g.n_latent);
-            bf16_rows_q8_0(s.u + e * s.gsz, dst + s.y->fmt.up_off, g.n_ff_exp, g.n_latent);
-            bf16_rows_q8_0(s.d + e * s.dsz, dst + s.y->fmt.down_off, g.n_latent, g.n_ff_exp);
+            lamina::core::q8_0_rows(GgmlType::BF16, s.g + e * s.gsz, g.n_ff_exp, g.n_latent, dst);
+            lamina::core::q8_0_rows(GgmlType::BF16, s.u + e * s.gsz, g.n_ff_exp, g.n_latent, dst + s.y->fmt.up_off);
+            lamina::core::q8_0_rows(GgmlType::BF16, s.d + e * s.dsz, g.n_latent, g.n_ff_exp, dst + s.y->fmt.down_off);
         }
     };
     if (jobs > 0) lamina::platform::run_workers((size_t) std::max(1, threads), convert);
@@ -525,7 +506,7 @@ bool load_dfly(const std::string& path, Model& m, std::string& err) {
     };
     auto mat = [&](const std::string& name) -> Mat {
         read(name, 2);
-        return q8_mat(m.weights, v.data(), sh[0], sh[1]);
+        return q8_0_mat(m.weights, v.data(), sh[0], sh[1]);
     };
     try {
         d.layers.resize(d.target.size());
@@ -571,8 +552,8 @@ bool load_dfly(const std::string& path, Model& m, std::string& err) {
                         kb[(size_t) ((h * lat + j) * nope + k)] = blk[(size_t) (k * lat + j)];
                 std::memcpy(vb.data() + (size_t) (h * vh * lat), blk + (size_t) (nope * lat), (size_t) (vh * lat) * 4);
             }
-            y.k_b = q8_mat(m.weights, kb.data(), H * lat, nope);
-            y.v_b = q8_mat(m.weights, vb.data(), H * vh, lat);
+            y.k_b = q8_0_mat(m.weights, kb.data(), H * lat, nope);
+            y.v_b = q8_0_mat(m.weights, vb.data(), H * vh, lat);
         }
         d.eh_proj = mat("mtp_fusion.eh_proj.weight");
         d.enorm = vec("mtp_fusion.enorm.weight");
