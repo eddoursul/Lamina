@@ -43,8 +43,17 @@ int main() {
     std::error_code ec;
     fs::remove_all(file.parent_path(), ec);
 
-    const std::string key = boot_key();
-    check(key.find('/') != std::string::npos, "the boot's key names a boot and a driver: " + key);
+    const std::string own = boot_key();
+#if defined(_WIN32)
+    const bool has_boot = true;
+#else
+    std::string boot_id;
+    std::getline(std::ifstream("/proc/sys/kernel/random/boot_id"), boot_id);
+    const bool has_boot = !boot_id.empty();
+#endif
+    check(has_boot ? own.find('/') != std::string::npos : own.empty(),
+          "the boot's key names a boot and a driver, none without a boot id: " + own);
+    const std::string key = own.empty() ? std::string("test/1") : own;   // (the lines' cases below)
 
     lamina::platform::set_env("LAMINA_BOOT_CACHE_TEST", file.string());
     check(boot_cache_file("x.txt", "LAMINA_BOOT_CACHE_TEST") == file, "the variable names the file");
@@ -67,6 +76,9 @@ int main() {
     // a line the caller replaces left out, the others kept before the new ones
     boot_cache_write(file, key, [](const std::string& l) { return l.rfind("a ", 0) != 0; }, {"a 5"});
     check(joined(boot_cache_read(file, key)) == "b 4|a 5", "this boot's lines kept or replaced");
+    boot_cache_write(file, "", all, {"e 8"});
+    check(boot_cache_read(file, "").empty() && joined(boot_cache_read(file, key)) == "b 4|a 5",
+          "no key (a boot without an id): nothing read or written");
     // a line of another form: white space around the key and its words, a key alone
     {
         std::ofstream f(file, std::ios::app);

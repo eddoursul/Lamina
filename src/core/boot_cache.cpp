@@ -47,8 +47,8 @@ std::string boot_key() {
     std::string key;
     std::getline(f, key);
     key = std::string(platform::trim(key));
-    if (key.empty()) key = "boot";
 #endif
+    if (key.empty()) return key;   // (no boot of its own: nothing kept, as a cache kept past the boot would be)
     int drv = 0;
     if (cudaDriverGetVersion(&drv) != cudaSuccess) (void) cudaGetLastError();
     return key + "/" + std::to_string(drv);
@@ -72,7 +72,7 @@ std::filesystem::path boot_cache_file(const char* name, const char* env) {
 
 std::vector<std::string> boot_cache_read(const std::filesystem::path& file, const std::string& key) {
     std::vector<std::string> out;
-    if (file.empty()) return out;
+    if (file.empty() || key.empty()) return out;
     std::ifstream f(file);
     std::string line, k, rest;
     while (std::getline(f, line))
@@ -82,7 +82,7 @@ std::vector<std::string> boot_cache_read(const std::filesystem::path& file, cons
 
 void boot_cache_write(const std::filesystem::path& file, const std::string& key,
                       const std::function<bool(const std::string&)>& keep, const std::vector<std::string>& lines) {
-    if (file.empty()) return;
+    if (file.empty() || key.empty()) return;
     std::vector<std::string> kept;
     for (const std::string& rest : boot_cache_read(file, key))
         if (keep(rest)) kept.push_back(rest);
