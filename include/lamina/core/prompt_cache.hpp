@@ -272,6 +272,9 @@ private:
     /// that fills its buffers behind the run (prepare()'s `pageable`) may still owe one its contents until then.
     void* take_buffer();
     void give_back(void* h);
+    /// A pinned buffer while the cache may pin more (the first chain_cap + 1), owned; null past them or where the
+    /// driver refuses one (the refusal's error read back, no other).
+    void* pin_buffer();
     /// prepare_more()'s pinned buffer where none is idle: a held checkpoint's, whose bytes move to `pageable` (a
     /// parked conversation's, the least recently used first, else one the live conversation held before this
     /// request: its own later ones may still be being written, a split prompt's stages'); null: none is pinned.

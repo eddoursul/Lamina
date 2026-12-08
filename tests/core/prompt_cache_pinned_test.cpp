@@ -8,7 +8,8 @@
 //      the request took itself (a split prompt's stages may still be writing them) do not, and the states stay;
 //   3. between requests (SequenceCache::spare): two pinned buffers ready for the next run, pinned anew while the cache
 //      may pin more, then given up by a parked conversation's checkpoints, and prepare() takes a pinned one where the
-//      free list's last is pageable;
+//      free list's last is pageable; a buffer past the pinned ones and spare() leave another call's CUDA error as it
+//      was (no allocation of theirs failed);
 //   4. an engine that cuts its live state a few cells back without a checkpoint (SequenceCache::free_rewind): a
 //      prompt that leaves the live conversation within them continues there through state_rewind, one that leaves
 //      it further back from its checkpoint;
@@ -208,8 +209,11 @@ int main() {
         c.checkpoint(400, h3);
         c.fill(0xB2);
         c.set(400, b.data() + 400, 400);
-        c.checkpoint(800);   // (copied now, into a pageable buffer: no more may be pinned)
+        (void) cudaSetDevice(-1);   // another call's error, pending
+        c.checkpoint(800);          // (copied now, into a pageable buffer: no more may be pinned)
         c.spare();
+        check(cudaGetLastError() == cudaErrorInvalidDevice,
+              "a pageable buffer and spare() past the pinned ones leave another call's error pending");
         std::vector<int64_t> b2 = tokens(100000, 400);
         const std::vector<int64_t> tail = tokens(800000, 300);
         b2.insert(b2.end(), tail.begin(), tail.end());

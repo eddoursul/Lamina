@@ -452,15 +452,21 @@ void* SequenceCache::take_buffer() {
     // Pinned for the live chain and its end; past that pageable: slower copies, same result.  Pinned memory is the
     // expert arena's too, and near the driver's limit even a pageable copy can fail.  Whole pages either way: the
     // disk tier writes a buffer whole.
+    if (void* const h = pin_buffer()) return h;
+    void* const h = lamina::platform::spill_alloc(ckpt_alloc_);
+    if (h != nullptr) owned_.emplace_back(h, false);
+    return h;
+}
+
+void* SequenceCache::pin_buffer() {
+    if (pinned_ > chain_cap_) return nullptr;
     void* h = nullptr;
-    const bool pinned = pinned_ <= chain_cap_ && cudaMallocHost(&h, (size_t) ckpt_alloc_) == cudaSuccess;
-    if (pinned) {
-        ++pinned_;
-    } else {
+    if (cudaMallocHost(&h, (size_t) ckpt_alloc_) != cudaSuccess) {
         (void) cudaGetLastError();
-        h = lamina::platform::spill_alloc(ckpt_alloc_);
+        return nullptr;
     }
-    if (h != nullptr) owned_.emplace_back(h, pinned);
+    ++pinned_;
+    owned_.emplace_back(h, true);
     return h;
 }
 
@@ -631,12 +637,8 @@ void SequenceCache::spare() {
     for (; idle < kSpares; ++idle) {
         // (a buffer more in RAM either way: a pinned one, or the pageable one a held checkpoint moves to)
         if (ram_spare && ram_spare() < (int64_t) ckpt_alloc_) return;
-        void* h = nullptr;
-        if (pinned_ <= chain_cap_ && cudaMallocHost(&h, (size_t) ckpt_alloc_) == cudaSuccess) {
-            ++pinned_;
-            owned_.emplace_back(h, true);
-        } else {
-            (void) cudaGetLastError();
+        void* h = pin_buffer();
+        if (h == nullptr) {
             const auto pg = std::find_if(free_.begin(), free_.end(), [&](const void* b) { return !pinned_buffer(b); });
             void* const pageable = pg != free_.end() ? *pg : lamina::platform::spill_alloc(ckpt_alloc_);
             if (pageable == nullptr) return;
