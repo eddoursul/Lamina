@@ -43,6 +43,11 @@
 #include <string>
 #include <vector>
 
+namespace lamina {
+class GgufModel;
+struct TensorInfo;
+}   // namespace lamina
+
 namespace lamina::core {
 
 class NativeHead;
@@ -179,6 +184,19 @@ private:
     /// layout), the model's own file or one holding the block alone (llama.cpp's mtp-*.gguf), in the draft layer's
     /// forms and names: no draft vocabulary (the whole head)
     bool load_nextn(const std::string& path, const ModelGeometry& g, uint64_t& dense_bytes, std::string& err);
+    /// A model file's MTP block, for load_nextn's steps: the file, its path (for the messages) and the block's prefix
+    /// ("blk.N.", N the trunk's layer count)
+    struct NextnFile {
+        const GgufModel& m;
+        const std::string& path;
+        std::string prefix;
+        /// The block's tensor `name`, of one or two dimensions inside the file, `data` its bytes; null with `err`
+        const TensorInfo* tensor(const std::string& name, const uint8_t*& data, std::string& err) const;
+    };
+    /// load_nextn's steps: the block's dense tensors in the layer's forms (put_dense), its routed experts (`q8`: made
+    /// Q8_0 rows, a type the kernels do not read)
+    bool nextn_dense(const NextnFile& f, const ModelGeometry& g, uint64_t& dense_bytes, std::string& err);
+    bool nextn_experts(const NextnFile& f, const ModelGeometry& g, bool& q8, std::string& err);
     /// A dense tensor on its way to VRAM: the name and kind the layer reads it by, its shape, its bytes
     struct DenseIn {
         std::string name, kind;

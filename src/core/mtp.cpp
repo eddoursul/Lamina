@@ -536,52 +536,91 @@ bool MtpDrafter::put_experts(uint64_t n_expert, const std::function<bool(size_t,
     return true;
 }
 
-bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uint64_t& dense_bytes, std::string& err) {
-    std::unique_ptr<GgufModel> m;   // mapped while its tensors go to VRAM
-    ModelGeometry mg;
+namespace {
+/// The model at `path`, mapped (its PLE table's shard not needed), where it holds an MTP block of the model `g`
+/// describes: the block reads the model's residual and writes its head's rows, so another model's is refused; null
+/// with `err` saying why
+std::unique_ptr<GgufModel> open_nextn(const std::string& path, const ModelGeometry& g, std::string& err) {
+    std::unique_ptr<GgufModel> m;
     try {
-        m = std::make_unique<GgufModel>(gguf_split_paths(path, true));   // (its PLE table's shard not needed)
+        m = std::make_unique<GgufModel>(gguf_split_paths(path, true));
     } catch (const std::exception& e) {
         err = "mtp: " + path + ": " + e.what();
-        return false;
+        return nullptr;
     }
+    ModelGeometry mg;
     if (const std::string e = read_geometry(m->meta(), mg); !e.empty()) {
         err = "mtp: " + path + ": " + e;
-        return false;
+        return nullptr;
     }
     if (mg.n_mtp_layers < 1) {
         err = "mtp: " + path + " is a model without an MTP block (nextn_predict_layers): no draft layer";
-        return false;
+        return nullptr;
     }
-    // the block reads the model's residual and writes its head's rows: another model's is refused
     if (compiled_shape(mg) != compiled_shape(g) || mg.n_layers != g.n_layers || mg.n_expert != g.n_expert) {
         err = "mtp: " + path + "'s MTP block is another model's: its geometry is not the model's";
-        return false;
+        return nullptr;
     }
-    // ---- the block's tensors (blk.N, N the trunk's layer count) in the layer's forms: the projections Q8_0 (a Q8_0
-    //      file's blocks as stored, another type's values rounded as ggml's quantize_row_q8_0_ref rounds them), the
-    //      hyper-connection and router weights BF16 (rounded to nearest even), the norms F32.  eh_proj's input columns
-    //      are [fc_embedding | fc_hidden] (llama.cpp's converter concatenates the two), each half one projection.
-    const std::string b = "blk." + std::to_string(mg.n_layers) + ".";
+    return m;
+}
+
+/// An MTP block's routed experts (`b`: "blk.N."): gate, up and down, and their shards
+struct NextnExperts {
+    const TensorInfo* t[3] = {};
+    size_t shard[3] = {};
+};
+
+/// The block's experts, [n_embd, n_ff, n_expert] gate and up of one type and [n_ff, n_embd, n_expert] down, inside
+/// their files; nulls where one is missing or not so
+NextnExperts find_experts(const GgufModel& m, const std::string& b, const ModelGeometry& g) {
+    static const char* const kNames[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+    const uint64_t E = (uint64_t) g.n_expert, N = (uint64_t) g.n_embd, F = (uint64_t) g.n_ff;
+    const std::vector<uint64_t> shapes[3] = {{N, F, E}, {N, F, E}, {F, N, E}};
+    NextnExperts x;
+    for (int i = 0; i < 3; ++i) {
+        const TensorInfo* t = m.find(b + kNames[i], &x.shard[i]);
+        if (t == nullptr || t->shape != shapes[i] || !m.in_bounds(*t, x.shard[i])) return {};
+        x.t[i] = t;
+    }
+    return x.t[0]->type == x.t[1]->type ? x : NextnExperts{};
+}
+}   // namespace
+
+bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uint64_t& dense_bytes, std::string& err) {
+    const std::unique_ptr<GgufModel> m = open_nextn(path, g, err);   // mapped while its tensors go to VRAM
+    if (m == nullptr) return false;
+    const NextnFile f{*m, path, "blk." + std::to_string(g.n_layers) + "."};
+    bool q8_experts = false;
+    if (!nextn_dense(f, g, dense_bytes, err) || !nextn_experts(f, g, q8_experts, err)) return false;
+    std::fprintf(stderr, "lamina mtp: the MTP block %s* of %s, its projections%s as Q8_0, the whole head\n",
+                 f.prefix.c_str(), path.c_str(), q8_experts ? " and experts" : "");
+    return true;
+}
+
+const TensorInfo* MtpDrafter::NextnFile::tensor(const std::string& name, const uint8_t*& data, std::string& err) const {
+    size_t s = 0;
+    const TensorInfo* t = m.find(prefix + name, &s);
+    const std::string why =
+        t == nullptr ? "has no " + prefix + name
+        : t->shape.empty() || t->shape.size() > 2
+            ? "has " + prefix + name + " of " + std::to_string(t->shape.size()) + " dimensions, not one or two"
+        : !m.in_bounds(*t, s) ? "has " + prefix + name + " past its end"
+                              : std::string();
+    if (!why.empty()) {
+        err = "mtp: " + path + " " + why;
+        return nullptr;
+    }
+    data = m.shard(s).tensor_data(*t);
+    return t;
+}
+
+// The block's dense tensors in the layer's forms: the projections Q8_0 (a Q8_0 file's blocks as stored, another type's
+// values rounded as ggml's quantize_row_q8_0_ref rounds them), the hyper-connection and router weights BF16 (rounded to
+// nearest even), the norms F32.  eh_proj's input columns are [fc_embedding | fc_hidden] (llama.cpp's converter
+// concatenates the two), each half one projection.
+bool MtpDrafter::nextn_dense(const NextnFile& f, const ModelGeometry& g, uint64_t& dense_bytes, std::string& err) {
     std::vector<std::vector<uint8_t>> own;   // the converted tensors' bytes, while they go to VRAM
     std::vector<DenseIn> in;
-    // tensor `src` of the block and its bytes: null when missing
-    auto tensor = [&](const std::string& src, const uint8_t*& data) -> const TensorInfo* {
-        size_t s = 0;
-        const TensorInfo* t = m->find(b + src, &s);
-        const std::string why =
-            t == nullptr ? "has no " + b + src
-            : t->shape.empty() || t->shape.size() > 2
-                ? "has " + b + src + " of " + std::to_string(t->shape.size()) + " dimensions, not one or two"
-            : !m->in_bounds(*t, s) ? "has " + b + src + " past its end"
-                                   : std::string();
-        if (!why.empty()) {
-            err = "mtp: " + path + " " + why;
-            return nullptr;
-        }
-        data = m->shard(s).tensor_data(*t);
-        return t;
-    };
     // `t`'s rows (cols of each from `c0`) in `kind`'s form (convert_rows)
     auto put = [&](const char* name, const char* kind, const TensorInfo& t, const uint8_t* data, int64_t c0,
                    int64_t cols) {
@@ -596,96 +635,82 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
         return true;
     };
     // eh_proj [2 n_embd, n_embd] -> fc_embedding, fc_hidden [n_embd, n_embd]
-    {
-        const uint8_t* d = nullptr;
-        const TensorInfo* t = tensor("nextn.eh_proj.weight", d);
-        if (t == nullptr) return false;
-        const int64_t N = g.n_embd;
-        if (t->shape.size() != 2 || (int64_t) t->shape[0] != 2 * N || (int64_t) t->shape[1] != N) {
-            err =
-                "mtp: " + b + "nextn.eh_proj.weight is not [" + std::to_string(2 * N) + ", " + std::to_string(N) + "]";
-            return false;
-        }
-        if (!put("fc_embedding.weight", kQ8_0, *t, d, 0, N) || !put("fc_hidden.weight", kQ8_0, *t, d, N, N))
-            return false;
+    const uint8_t* d = nullptr;
+    const TensorInfo* t = f.tensor("nextn.eh_proj.weight", d, err);
+    if (t == nullptr) return false;
+    const int64_t N = g.n_embd;
+    if (t->shape.size() != 2 || (int64_t) t->shape[0] != 2 * N || (int64_t) t->shape[1] != N) {
+        err = "mtp: " + f.prefix + "nextn.eh_proj.weight is not [" + std::to_string(2 * N) + ", " + std::to_string(N) +
+              "]";
+        return false;
     }
+    if (!put("fc_embedding.weight", kQ8_0, *t, d, 0, N) || !put("fc_hidden.weight", kQ8_0, *t, d, N, N)) return false;
     for (const DenseWant& x : dense_wants(g)) {
         if (x.nextn == nullptr) continue;   // eh_proj's halves, above
-        const uint8_t* d = nullptr;
-        const TensorInfo* t = tensor(x.nextn, d);
-        if (t == nullptr) return false;
+        if ((t = f.tensor(x.nextn, d, err)) == nullptr) return false;
         const int64_t cols = (int64_t) t->shape[0];
         if (x.kind == std::string(kQ8_0) && cols % 32 != 0) {
-            err = "mtp: " + b + x.nextn + "'s rows are not whole Q8_0 blocks";
+            err = "mtp: " + f.prefix + x.nextn + "'s rows are not whole Q8_0 blocks";
             return false;
         }
         if (!put(x.name, x.kind, *t, d, 0, cols)) return false;
     }
-    if (!put_dense(in, dense_bytes, err)) return false;
-    own.clear();
-    // ---- the routed experts, one blob each: their GGUF blocks [gate | up | down] for the native expert kernels
-    bool q8_experts = false;
-    {
-        const uint64_t E = (uint64_t) g.n_expert, N = (uint64_t) g.n_embd, F = (uint64_t) g.n_ff;
-        size_t sg = 0, su = 0, sd = 0;
-        const TensorInfo* tg = m->find(b + "ffn_gate_exps.weight", &sg);
-        const TensorInfo* tu = m->find(b + "ffn_up_exps.weight", &su);
-        const TensorInfo* td = m->find(b + "ffn_down_exps.weight", &sd);
-        if (tg == nullptr || tu == nullptr || td == nullptr || tg->type != tu->type ||
-            tg->shape != std::vector<uint64_t>{N, F, E} || tu->shape != std::vector<uint64_t>{N, F, E} ||
-            td->shape != std::vector<uint64_t>{F, N, E} || !m->in_bounds(*tg, sg) || !m->in_bounds(*tu, su) ||
-            !m->in_bounds(*td, sd)) {
-            err = "mtp: " + path + " has no " + b + "ffn_{gate,up}_exps [" + std::to_string(N) + ", " +
-                  std::to_string(F) + ", " + std::to_string(E) + "] of one type and ffn_down_exps [" +
-                  std::to_string(F) + ", " + std::to_string(N) + ", " + std::to_string(E) + "]";
-            return false;
-        }
-        if (const std::string e = mtp_experts_problem(tg->type, td->type, g.n_embd, g.n_ff); !e.empty()) {
-            err = "mtp: " + e;
-            return false;
-        }
-        // as stored where the kernels read them, else rounded to Q8_0 (a BF16 block's)
-        q8_experts = !lamina::kernels::native_expert_supported((int) tg->type, (int) td->type, g.n_embd, g.n_ff);
-        const int gt = q8_experts ? (int) GgmlType::Q8_0 : (int) tg->type,
-                  dt = q8_experts ? (int) GgmlType::Q8_0 : (int) td->type;
-        if (!set_experts(gt, dt, g, err)) return false;
-        const uint64_t g_e = tensor_payload_bytes(*tg) / E, d_e = tensor_payload_bytes(*td) / E;   // the file's
-        const uint64_t g_b = q8_experts ? F * (N / 32) * kQ8_0Bytes : g_e,
-                       d_b = q8_experts ? N * (F / 32) * kQ8_0Bytes : d_e;   // the blob's
-        if (nat_.up_off != g_b || nat_.down_off != 2 * g_b || blob_ != 2 * g_b + d_b) {
-            err = "mtp: the MTP block's experts' blocks do not make the expert layout's blobs";
-            return false;
-        }
-        // read from the shards (the mapping's pages come a fault at a time): as stored into the blob, or through a
-        // thread's buffer as Q8_0 rows
-        std::vector<lamina::platform::FileAt> files;
-        if (!shard_readers(*m, files, err)) return false;
-        const uint64_t g_at = m->shard(sg).data_start() + tg->offset, u_at = m->shard(su).data_start() + tu->offset,
-                       d_at = m->shard(sd).data_start() + td->offset;
-        const bool ok = put_experts(
-            E,
-            [&](size_t e, uint8_t* blob, std::string& why) {   // (on the upload's threads: an expert each)
-                thread_local std::vector<uint8_t> src;
-                if (q8_experts) src.resize((size_t) (2 * g_e + d_e));
-                uint8_t* at = q8_experts ? src.data() : blob;
-                if (!files[sg].read(g_at + e * g_e, at, g_e, why) ||
-                    !files[su].read(u_at + e * g_e, at + g_e, g_e, why) ||
-                    !files[sd].read(d_at + e * d_e, at + 2 * g_e, d_e, why))
-                    return false;
-                if (q8_experts && (!q8_0_rows(tg->type, at, (int64_t) F, (int64_t) N, blob) ||
-                                   !q8_0_rows(tu->type, at + g_e, (int64_t) F, (int64_t) N, blob + g_b) ||
-                                   !q8_0_rows(td->type, at + 2 * g_e, (int64_t) N, (int64_t) F, blob + 2 * g_b))) {
-                    why = "mtp: the MTP block's experts cannot be made Q8_0 rows";
-                    return false;
-                }
-                return true;
-            },
-            err);
-        if (!ok) return false;
+    return put_dense(in, dense_bytes, err);
+}
+
+// The block's routed experts, one blob each: their GGUF blocks [gate | up | down] for the native expert kernels, as
+// stored where those read them, else rounded to Q8_0 rows (`q8`: a BF16 block's)
+bool MtpDrafter::nextn_experts(const NextnFile& f, const ModelGeometry& g, bool& q8, std::string& err) {
+    const GgufModel& m = f.m;
+    const std::string& b = f.prefix;
+    const uint64_t E = (uint64_t) g.n_expert, N = (uint64_t) g.n_embd, F = (uint64_t) g.n_ff;
+    const NextnExperts x = find_experts(m, b, g);
+    const TensorInfo *tg = x.t[0], *tu = x.t[1], *td = x.t[2];
+    const size_t sg = x.shard[0], su = x.shard[1], sd = x.shard[2];
+    if (tg == nullptr) {
+        err = "mtp: " + f.path + " has no " + b + "ffn_{gate,up}_exps [" + std::to_string(N) + ", " +
+              std::to_string(F) + ", " + std::to_string(E) + "] of one type and ffn_down_exps [" + std::to_string(F) +
+              ", " + std::to_string(N) + ", " + std::to_string(E) + "]";
+        return false;
     }
-    std::fprintf(stderr, "lamina mtp: the MTP block %s of %s, its projections%s as Q8_0, the whole head\n",
-                 (b + "*").c_str(), path.c_str(), q8_experts ? " and experts" : "");
-    return true;
+    if (const std::string e = mtp_experts_problem(tg->type, td->type, g.n_embd, g.n_ff); !e.empty()) {
+        err = "mtp: " + e;
+        return false;
+    }
+    q8 = !lamina::kernels::native_expert_supported((int) tg->type, (int) td->type, g.n_embd, g.n_ff);
+    if (!set_experts(q8 ? (int) GgmlType::Q8_0 : (int) tg->type, q8 ? (int) GgmlType::Q8_0 : (int) td->type, g, err))
+        return false;
+    const uint64_t g_e = tensor_payload_bytes(*tg) / E, d_e = tensor_payload_bytes(*td) / E;   // the file's
+    // the blob's
+    const uint64_t g_b = q8 ? F * (N / 32) * kQ8_0Bytes : g_e, d_b = q8 ? N * (F / 32) * kQ8_0Bytes : d_e;
+    if (nat_.up_off != g_b || nat_.down_off != 2 * g_b || blob_ != 2 * g_b + d_b) {
+        err = "mtp: the MTP block's experts' blocks do not make the expert layout's blobs";
+        return false;
+    }
+    // read from the shards (the mapping's pages come a fault at a time): as stored into the blob, or through a
+    // thread's buffer as Q8_0 rows
+    std::vector<lamina::platform::FileAt> files;
+    if (!shard_readers(m, files, err)) return false;
+    const uint64_t g_at = m.shard(sg).data_start() + tg->offset, u_at = m.shard(su).data_start() + tu->offset,
+                   d_at = m.shard(sd).data_start() + td->offset;
+    return put_experts(
+        E,
+        [&](size_t e, uint8_t* blob, std::string& why) {   // (on the upload's threads: an expert each)
+            thread_local std::vector<uint8_t> src;
+            if (q8) src.resize((size_t) (2 * g_e + d_e));
+            uint8_t* at = q8 ? src.data() : blob;
+            if (!files[sg].read(g_at + e * g_e, at, g_e, why) || !files[su].read(u_at + e * g_e, at + g_e, g_e, why) ||
+                !files[sd].read(d_at + e * d_e, at + 2 * g_e, d_e, why))
+                return false;
+            if (q8 && (!q8_0_rows(tg->type, at, (int64_t) F, (int64_t) N, blob) ||
+                       !q8_0_rows(tu->type, at + g_e, (int64_t) F, (int64_t) N, blob + g_b) ||
+                       !q8_0_rows(td->type, at + 2 * g_e, (int64_t) N, (int64_t) F, blob + 2 * g_b))) {
+                why = "mtp: the MTP block's experts cannot be made Q8_0 rows";
+                return false;
+            }
+            return true;
+        },
+        err);
 }
 
 bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uint64_t& dense_bytes, std::string& err) {
