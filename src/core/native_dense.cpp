@@ -9,6 +9,7 @@
 #include "lamina/kernels/cpu/q8_0_rows.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/platform/cpu_arch.hpp"
+#include "lamina/platform/slice_read.hpp"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -227,6 +228,7 @@ bool HcQ8::names(const std::vector<std::string>& shards, std::set<std::string>& 
 bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err) {
     try {
         struct Job {
+            size_t shard;
             const lamina::GgufFile* gguf;
             const lamina::TensorInfo* t;
             WeightRef* ref;
@@ -255,18 +257,23 @@ bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std:
                 const uint64_t n = (uint64_t) (ref.ne0 * ref.ne1);
                 const uint64_t q_at = room;
                 room += room_of(n);
-                jobs.push_back(Job{&gguf, &t, &ref, t.type, q_at, room});
+                jobs.push_back(Job{s, &gguf, &t, &ref, t.type, q_at, room});
                 room += room_of(n / 32 * 2);
                 span = std::max(span, room - q_at);
             }
         }
         if (jobs.empty()) return true;
+        // the matrices read from their shards (a read's pages come from the file cache in large pieces; the mapping's
+        // come a fault at a time)
+        std::vector<lamina::platform::FileAt> files(model.size());
+        for (size_t s = 0; s < model.size(); ++s)
+            if (!files[s].open(model.shard(s).path(), false, err)) return false;
         DeviceBuffer data;
         if (!alloc_all(data, room, false, "hc q8", jobs.size(), err)) return false;
         auto* base = data.as<uint8_t>();
         // a matrix a piece on upload_pieces' threads (one rounded IQ3_S's 194 BF16 matrices in 2 s): its codes, then
         // its scales at their places' distance, written into the staging and sent as one copy
-        const auto piece = [&](size_t k, uint8_t* stage, void*& dev, uint64_t& bytes, std::string&) {
+        const auto piece = [&](size_t k, uint8_t* stage, void*& dev, uint64_t& bytes, std::string& why) {
             const Job& j = jobs[k];
             const int64_t cols = j.ref->ne0, rows = j.ref->ne1;
             const uint64_t n = (uint64_t) (rows * cols), gap = j.s_at - j.q_at;
@@ -274,7 +281,10 @@ bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std:
             uint16_t* s = (uint16_t*) (stage + gap);
             std::memset(stage + n, 0, (size_t) (gap - n));
             std::vector<float> row((size_t) cols);
-            const uint8_t* src = j.gguf->tensor_data(*j.t);
+            thread_local std::vector<uint8_t> in;   // the matrix as stored
+            in.resize((size_t) lamina::tensor_payload_bytes(*j.t));
+            if (!files[j.shard].read(j.gguf->data_start() + j.t->offset, in.data(), in.size(), why)) return false;
+            const uint8_t* src = in.data();
             const size_t value_bytes = j.type == GgmlType::F32 ? sizeof(float) : sizeof(uint16_t);
             for (int64_t r = 0; r < rows; ++r) {
                 int8_t* qr = q + r * cols;
