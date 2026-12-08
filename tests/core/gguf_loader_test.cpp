@@ -4,7 +4,9 @@
 // its bytes on the device with kWeightPad zero bytes after them, and upload_parallel's copies, the weights one after
 // another in the arena's range (WeightArena, where the device has virtual memory management); upload_parallel's and
 // upload_filled's copies through pinned staging and through pageable staging (LAMINA_UPLOAD_PAGEABLE: as where the
-// driver pins no more), and a fill's refusal.  CPU only without a GPU (that part skipped); well under a second.
+// driver pins no more), and a fill's refusal; the default stream's zeros written first (cudaMemset, dzero) landing
+// before an upload's bytes or a non-blocking stream's copy.  CPU only without a GPU (that part skipped); under a
+// second.
 #include "gguf_fixture.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/gguf_loader.hpp"
