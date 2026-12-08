@@ -41,13 +41,6 @@ constexpr double kProbeSeconds = 60.0;
 constexpr double kWakeSeconds = 0.4;
 constexpr int kSmallReps = 20, kLargeReps = 3, kMaxRounds = 8;
 constexpr double kFaster = 1.05;
-// the check process's lines: a setting's ("peer I J ...": check_line's), a pair it could not check (the failure kept
-// for the boot, or one the next start checks again: "fail I J WHY", "retry I J WHY"), its end; the cache keeps a
-// pair's failure as "fail WHY"
-constexpr const char* kPeerLine = "peer ";
-constexpr const char* kFailLine = "fail";
-constexpr const char* kRetryLine = "retry";
-constexpr const char* kDoneLine = "done";
 
 std::atomic<bool> g_answered{false};
 
@@ -279,9 +272,9 @@ std::map<BusPair, PeerCheck> read_cache(const std::string& key) {
         std::getline(in, rest);
         rest = std::string(trim(rest));
         PeerCheck& c = out[{a, b}];
-        if (rest.rfind(kFailLine, 0) == 0) {
+        if (rest.rfind(kPeerFail, 0) == 0) {
             c.done = false;
-            c.why = trim(rest.substr(std::strlen(kFailLine)));
+            c.why = trim(rest.substr(std::strlen(kPeerFail)));
             continue;
         }
         int i = 0, j = 0;
@@ -298,7 +291,7 @@ void write_cache(const std::string& key, const std::map<BusPair, PeerCheck>& che
         if (c.retry) continue;
         const std::string ab = pair.first + " " + pair.second + " ";
         if (!c.done) {
-            lines.push_back(ab + kFailLine + " " + c.why);
+            lines.push_back(ab + kPeerFail + " " + c.why);
             continue;
         }
         for (int s = 0; s < 4; ++s) lines.push_back(ab + check_line(0, 1, c, s));
@@ -339,57 +332,39 @@ std::vector<int> devices_at(const std::vector<std::string>& buses) {
     return devs;
 }
 
-// The checks of `pairs` (each the lower bus id first), those alone: a child process (this program's --peer-probe)
-// where the program answers it, else this process
-std::map<BusPair, PeerCheck> run_checks(const std::vector<BusPair>& pairs) {
+// The checks of `pairs` (each the lower bus id first) in this process, the current device kept
+std::map<BusPair, PeerCheck> check_here(const std::vector<BusPair>& pairs) {
+    const OnDevice keep(-1);
+    std::vector<Places> at;
+    const std::vector<PeerCheck> c = check_cards(devices_at(cards_of(pairs, at)), at);
     std::map<BusPair, PeerCheck> out;
-    const std::string self = g_answered.load() ? platform::self_program() : std::string();
-    if (self.empty()) {   // in this process, the current device kept
-        const OnDevice keep(-1);
-        std::vector<Places> at;
-        const std::vector<PeerCheck> c = check_cards(devices_at(cards_of(pairs, at)), at);
-        for (size_t k = 0; k < pairs.size(); ++k) out[pairs[k]] = c[k];
-        return out;
-    }
-    // the probe's line: each pair's bus ids, the lines naming a pair by their places on it (2k, 2k + 1)
+    for (size_t k = 0; k < pairs.size(); ++k) out[pairs[k]] = c[k];
+    return out;
+}
+
+// The same by the check process `self` (this program's --peer-probe): a pair it did not answer for, where it failed
+// or ended early, carries that failure
+std::map<BusPair, PeerCheck> check_by(const std::string& self, const std::vector<BusPair>& pairs) {
+    // the process's line: each pair's bus ids, its lines naming a pair by their places on it (2k, 2k + 1)
     std::vector<std::string> buses;
     for (const BusPair& p : pairs) buses.push_back(p.first), buses.push_back(p.second);
-    const size_t n = buses.size();
     std::vector<std::string> args{"--peer-probe"};
     args.insert(args.end(), buses.begin(), buses.end());
     std::string text, why;
     const int rc = platform::run_capture(self, args, kProbeSeconds, text, why);
-    std::istringstream in(text);
-    std::string line;
-    bool done = false;
     std::map<BusPair, PeerCheck> got;
-    while (std::getline(in, line)) {
-        line = std::string(trim(line));
-        if (line == kDoneLine) done = true;
-        if (line.rfind(kPeerLine, 0) == 0) {
-            const std::string check = line.substr(std::strlen(kPeerLine));
-            int i = -1, j = -1;
-            std::istringstream f(check);
-            if (!(f >> i >> j) || i < 0 || j < 0 || (size_t) i >= n || (size_t) j >= n) continue;
-            PeerCheck& to = got[{buses[(size_t) i], buses[(size_t) j]}];
-            (void) parse_check_line(check, i, j, to);   // the line's setting into the pair's check
-        } else {                                        // a pair it could not check: "fail I J WHY", "retry I J WHY"
-            std::istringstream f(line);
-            std::string word, rest;
-            int i = -1, j = -1;
-            if (!(f >> word >> i >> j) || (word != kFailLine && word != kRetryLine)) continue;
-            std::getline(f, rest);
-            if (i >= 0 && j >= 0 && (size_t) i < n && (size_t) j < n) {
-                PeerCheck& to = got[{buses[(size_t) i], buses[(size_t) j]}];
-                to.done = false;
-                to.why = trim(rest);
-                to.retry = word == kRetryLine;
-            }
-        }
-    }
+    auto pair = [&](int i, int j) -> PeerCheck* {
+        const bool known = i >= 0 && j >= 0 && (size_t) i < buses.size() && (size_t) j < buses.size();
+        return known ? &got[{buses[(size_t) i], buses[(size_t) j]}] : nullptr;
+    };
+    std::istringstream in(text);
+    bool done = false;
+    for (std::string line; std::getline(in, line);)
+        if (!read_probe_line(line, pair)) done = done || trim(line) == kProbeDone;
     const std::string failed =
         rc != 0 || !done ? (!why.empty() ? why : "its process ended (" + std::to_string(rc) + ") before its end")
                          : std::string();
+    std::map<BusPair, PeerCheck> out;
     for (const BusPair& p : pairs) {
         PeerCheck c = got.count(p) ? got[p] : PeerCheck{};
         if (!failed.empty() && c.why.empty()) {
@@ -399,6 +374,12 @@ std::map<BusPair, PeerCheck> run_checks(const std::vector<BusPair>& pairs) {
         out[p] = c;
     }
     return out;
+}
+
+// The checks of `pairs`, those alone: by a child process where the program answers --peer-probe, else here
+std::map<BusPair, PeerCheck> run_checks(const std::vector<BusPair>& pairs) {
+    const std::string self = g_answered.load() ? platform::self_program() : std::string();
+    return self.empty() ? check_here(pairs) : check_by(self, pairs);
 }
 
 // " (first > second 64 KiB 14.0 us against 19.3, 32 MiB 7.10 GB/s against 5.51; ...)": setting `s` against the
@@ -727,16 +708,10 @@ int peer_probe_main(int argc, char** argv) {
     for (int i = 2; i + 1 < argc; i += 2) pairs.push_back({bus_key(argv[i]), bus_key(argv[i + 1])});
     std::vector<Places> at;
     const std::vector<PeerCheck> checks = check_cards(devices_at(cards_of(pairs, at)), at);
-    for (size_t k = 0; k < pairs.size(); ++k) {
-        const PeerCheck& c = checks[k];
-        const size_t i = 2 * k, j = 2 * k + 1;   // (the pair's places on the line)
-        if (!c.done) {
-            std::printf("%s %zu %zu %s\n", c.retry ? kRetryLine : kFailLine, i, j, c.why.c_str());
-            continue;
-        }
-        for (int s = 0; s < 4; ++s) std::printf("%s%s\n", kPeerLine, check_line((int) i, (int) j, c, s).c_str());
-    }
-    std::printf("%s\n", kDoneLine);
+    for (size_t k = 0; k < pairs.size(); ++k)   // (a pair's places on the line: 2k, 2k + 1)
+        for (const std::string& line : probe_lines((int) (2 * k), (int) (2 * k + 1), checks[k]))
+            std::printf("%s\n", line.c_str());
+    std::printf("%s\n", kProbeDone);
     std::fflush(stdout);
     return 0;
 }

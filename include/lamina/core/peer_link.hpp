@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -98,6 +99,18 @@ PeerDecision decide_peer(PeerMode mode, int card, bool offered, const PeerCheck*
 /// to `c` (false for a line it cannot read)
 std::string check_line(int i, int j, const PeerCheck& c, int setting);
 bool parse_check_line(const std::string& line, int& i, int& j, PeerCheck& c);
+
+/// A failed check's word, in the check process's lines and the boot's cache of checks
+inline constexpr const char* kPeerFail = "fail";
+/// The check process's last line
+inline constexpr const char* kProbeDone = "done";
+/// The check process's lines for the check `c` of the pair at places (i, j) on its command line: a setting's each
+/// ("peer " and check_line's), or its failure ("fail I J WHY", kept for the boot; "retry I J WHY", the next start's
+/// check runs again)
+std::vector<std::string> probe_lines(int i, int j, const PeerCheck& c);
+/// A check process's line read into the check `pair(i, j)` gives for the cards at places (i, j) on its command line
+/// (null: none such): false for a line of no pair
+bool read_probe_line(const std::string& line, const std::function<PeerCheck*(int, int)>& pair);
 
 /// The process's peer access.  CUDA's is a context's, so every path's copies between two cards go the same way: each
 /// engine start gives its line's --p2p to configure (auto where the line has none); a path checks its cards early

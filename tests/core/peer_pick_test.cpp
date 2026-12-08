@@ -141,6 +141,26 @@ int main() {
               d.offered[2] && d.right[2] && !d.offered[1] && d.t[2][0][0] == 1.25e-5 && d.t[2][1][1] == 0.0047,
           "a check's line read back");
     check(!parse_check_line("0 1 7 1 1 0 0 0 0", i, j, d), "a setting past both refused");
+    // the check process's lines read back into the pairs at their places
+    PeerCheck lost, again, got[3];
+    lost.why = "CUDA: out of memory";
+    again.why = "not found by its bus id";
+    again.retry = true;
+    c.done = true;
+    auto pair = [&](int a, int b) { return a >= 0 && a + 1 == b && b < 6 && a % 2 == 0 ? &got[a / 2] : nullptr; };
+    std::vector<std::string> lines = lamina::core::probe_lines(0, 1, c);
+    for (const PeerCheck* x : {&lost, &again})
+        for (const std::string& l : lamina::core::probe_lines(x == &lost ? 2 : 4, x == &lost ? 3 : 5, *x))
+            lines.push_back(l);
+    bool all_read = lines.size() == 6;
+    for (const std::string& l : lines) all_read = all_read && lamina::core::read_probe_line(l, pair);
+    check(all_read && got[0].done && got[0].offered[2] && got[0].right[2] && got[0].t[2][1][1] == 0.0047 &&
+              !got[1].done && got[1].why == lost.why && !got[1].retry && !got[2].done && got[2].why == again.why &&
+              got[2].retry,
+          "the check process's lines read back");
+    check(!lamina::core::read_probe_line(lamina::core::kProbeDone, pair) &&
+              !lamina::core::read_probe_line(lamina::core::probe_lines(6, 7, c)[0], pair),
+          "its last line and a pair past its line are no pair's");
     std::printf(failed ? "%d FAILED\n" : "all passed\n", failed);
     return failed ? 1 : 0;
 }

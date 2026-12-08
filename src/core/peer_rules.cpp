@@ -15,6 +15,8 @@ using platform::trim;
 
 // the modes' words: --p2p's whole text, a rule's mode (a card's is any other word)
 constexpr const char *kAuto = "auto", *kOff = "off", *kBoth = "both";
+// the check process's words: a setting's line, a pair to check again at the next start
+constexpr const char *kPeerWord = "peer", *kRetryWord = "retry";
 
 /// The rule of cards `a` and `b` in `mode`: a word above whatever its case, else a card as written
 PeerRule rule_of(const std::string& a, const std::string& b, const std::string& mode) {
@@ -93,6 +95,31 @@ std::string check_line(int i, int j, const PeerCheck& c, int s) {
     std::snprintf(b, sizeof b, "%d %d %d %d %d %.9g %.9g %.9g %.9g", i, j, s, c.offered[s] ? 1 : 0, c.right[s] ? 1 : 0,
                   c.t[s][0][0], c.t[s][0][1], c.t[s][1][0], c.t[s][1][1]);
     return b;
+}
+
+std::vector<std::string> probe_lines(int i, int j, const PeerCheck& c) {
+    const std::string places = " " + std::to_string(i) + " " + std::to_string(j);
+    if (!c.done) return {(c.retry ? kRetryWord : kPeerFail) + places + " " + c.why};
+    std::vector<std::string> out;
+    for (int s = 0; s < 4; ++s) out.push_back(std::string(kPeerWord) + " " + check_line(i, j, c, s));
+    return out;
+}
+
+bool read_probe_line(const std::string& text, const std::function<PeerCheck*(int, int)>& pair) {
+    const std::string line(trim(text));
+    std::istringstream in(line);
+    std::string word;
+    int i = -1, j = -1;
+    if (!(in >> word >> i >> j) || (word != kPeerWord && word != kPeerFail && word != kRetryWord)) return false;
+    PeerCheck* c = pair(i, j);
+    if (c == nullptr) return false;
+    if (word == kPeerWord) return parse_check_line(line.substr(word.size()), i, j, *c);   // the line's setting
+    std::string rest;
+    std::getline(in, rest);
+    c->done = false;
+    c->why = trim(rest);
+    c->retry = word == kRetryWord;
+    return true;
 }
 
 bool parse_check_line(const std::string& line, int& i, int& j, PeerCheck& c) {
