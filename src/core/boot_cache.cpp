@@ -5,7 +5,6 @@
 
 #include <cstdlib>
 #include <cstring>
-#include <ctime>
 #include <fstream>
 #include <sstream>
 
@@ -35,13 +34,33 @@ bool split_key(const std::string& line, std::string& key, std::string& rest) {
     return true;
 }
 
+#if defined(_WIN32)
+// The boot's time as the kernel keeps it (NtQuerySystemInformation's SystemTimeOfDayInformation, whose first field it
+// is), in seconds since 1601; 0 where it cannot be read.  Kept, so every read gives the same: the time less the ticks
+// since the boot, read at once, gave two a second apart.
+long long kernel_boot_seconds() {
+    using Query = LONG(WINAPI*)(ULONG, void*, ULONG, ULONG*);
+    constexpr ULONG kTimeOfDay = 3;                   // SystemTimeOfDayInformation
+    constexpr size_t kTimeOfDayBytes = 48;            // (winternl.h's SYSTEM_TIMEOFDAY_INFORMATION)
+    constexpr long long kTicksPerSecond = 10000000;   // (100 ns units)
+    static const auto query = reinterpret_cast<Query>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation")));
+    unsigned char info[kTimeOfDayBytes] = {};
+    ULONG got = 0;
+    long long boot = 0;
+    if (query == nullptr || query(kTimeOfDay, info, (ULONG) sizeof info, &got) < 0 || got < sizeof boot) return 0;
+    std::memcpy(&boot, info, sizeof boot);
+    return boot / kTicksPerSecond;
+}
+#endif
+
 }   // namespace
 
 std::string boot_key() {
 #if defined(_WIN32)
-    // the boot's time from the time since it, to 100 s
-    const long long boot = (long long) std::time(nullptr) - (long long) (GetTickCount64() / 1000);
-    std::string key = "boot" + std::to_string(boot / 100);
+    // the boot's time to 100 s (a clock set moves it)
+    const long long boot = kernel_boot_seconds();
+    std::string key = boot > 0 ? "boot" + std::to_string(boot / 100) : std::string();
 #else
     std::ifstream f("/proc/sys/kernel/random/boot_id");
     std::string key;
