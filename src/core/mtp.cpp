@@ -463,8 +463,8 @@ bool MtpDrafter::put_dense(const std::vector<DenseIn>& in, uint64_t& dense_bytes
     std::vector<Upload> jobs;
     for (size_t i = 0; i < in.size(); ++i)
         jobs.push_back({dense_.as<uint8_t>() + tensors_[i].off, in[i].data, in[i].bytes});
-    // the zeros between them first: the upload's streams are not ordered with the legacy one
-    if (cudaMemset(dense_, 0, dense_bytes) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+    // the zeros between them (the upload's copies wait for them)
+    if (cudaMemset(dense_, 0, dense_bytes) != cudaSuccess) {
         err = std::string("mtp: the dense weights' zeroing: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }

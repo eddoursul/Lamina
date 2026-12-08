@@ -56,8 +56,9 @@ struct Upload {
 inline constexpr size_t kUploadThreads = 8;
 /// The jobs' bytes into the current device's memory from up to kUploadThreads threads in 8 MiB pieces through pinned
 /// staging (pageable where the driver pins no more): a thread copies a piece from the source (taking a mapping's page
-/// faults) into one half of its staging buffer and sends it on its own stream while it fills the other half.  False
-/// with why in `err`, `what` naming the upload.
+/// faults) into one half of its staging buffer and sends it on its own stream while it fills the other half.  The
+/// copies go after the caller's work on the default stream (a zeroing of their places); all have landed when it
+/// returns.  False with why in `err`, `what` naming the upload.
 bool upload_parallel(const std::vector<Upload>& jobs, const char* what, std::string& err);
 /// Piece i of upload_filled written into `stage`; false with why in `why`.  Called from several threads at once.
 using UploadFill = std::function<bool(size_t i, uint8_t* stage, std::string& why)>;

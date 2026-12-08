@@ -3,6 +3,7 @@
 
 #include "lamina/artifact/dequant.hpp"
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/f16_bits.hpp"
@@ -54,13 +55,19 @@ using StagedPiece = std::function<bool(size_t i, uint8_t* stage, void*& dev, uin
 // `count` pieces from up to kUploadThreads threads, each with a stream and two halves of `stage_bytes` of pinned
 // staging: a thread writes a piece into one half and sends it while it writes the next into the other.  Where the
 // driver pins no more (an expert arena pinned as far as it allows: UD-Q4_K_XL's here) a thread's staging is pageable,
-// each copy then waiting for itself; LAMINA_UPLOAD_PAGEABLE=1 (tests): every thread's.  `what` names the upload in a
-// CUDA error; a piece's own error is its why.
+// each copy then waiting for itself; LAMINA_UPLOAD_PAGEABLE=1 (tests): every thread's.  The streams wait for the
+// caller's work on the default stream (the zeros around its pieces: device_room's tails, a cleared allocation), which
+// the threads' own ends then cover.  `what` names the upload in a CUDA error; a piece's own error is its why.
 bool upload_staged(size_t count, uint64_t stage_bytes, const StagedPiece& piece, const char* what, std::string& err) {
     if (count == 0) return true;
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess) {
         err = std::string(what) + ": no device";
+        return false;
+    }
+    Event entry;   // the caller's default-stream work so far
+    if (!entry.create(cudaEventDisableTiming) || cudaEventRecord(entry, nullptr) != cudaSuccess) {
+        err = std::string(what) + ": " + cudaGetErrorString(entry != nullptr ? cudaGetLastError() : entry.refusal());
         return false;
     }
     const char* force = std::getenv("LAMINA_UPLOAD_PAGEABLE");
@@ -83,6 +90,7 @@ bool upload_staged(size_t count, uint64_t stage_bytes, const StagedPiece& piece,
         bool live[2] = {false, false};
         cudaError_t e = cudaSetDevice(device);
         if (e == cudaSuccess) e = cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
+        if (e == cudaSuccess) e = cudaStreamWaitEvent(s, entry, 0);
         if (e == cudaSuccess &&
             (!pinned_ok || cudaHostAlloc((void**) &stage, 2 * stage_bytes, cudaHostAllocDefault) != cudaSuccess)) {
             (void) cudaGetLastError();
@@ -124,8 +132,6 @@ bool upload_staged(size_t count, uint64_t stage_bytes, const StagedPiece& piece,
         if (s) cudaStreamDestroy(s);
     };
     lamina::platform::run_workers(std::min<size_t>(kUploadThreads, count), worker);
-    // the tails' memsets, on the legacy stream beside the workers' non-blocking ones, landed too
-    if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) fail(e);
     if (!bad) return true;
     err =
         !why_first.empty() ? why_first : std::string(what) + ": " + cudaGetErrorString((cudaError_t) first_err.load());
@@ -225,7 +231,7 @@ uint8_t* GgufLoader::device_room(const std::string& name, std::vector<Upload>& j
     if (ti) *ti = t;
     const uint64_t n = lamina::tensor_payload_bytes(*t);
     uint8_t* d = arena.take(n + kWeightPad);
-    LAMINA_CK(cudaMemset(d + n, 0, kWeightPad));   // (the tail apart from the copy: upload_parallel waits for it)
+    LAMINA_CK(cudaMemset(d + n, 0, kWeightPad));   // (on the default stream: upload_parallel's copies wait for it)
     jobs.push_back({d, src, n});
     return d;
 }

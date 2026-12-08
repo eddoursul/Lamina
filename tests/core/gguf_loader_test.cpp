@@ -101,6 +101,51 @@ void check_uploads(const std::string& how) {
     cudaFree(d);
 }
 
+/// On the current device: a buffer zeroed on the legacy stream (cudaMemset, dzero: a few times over, the last of the
+/// zeroes its own), then a few MiB at its end written at once on other streams (upload_parallel's, a non-blocking
+/// one's): what is read back is what was written, not the zeros, in each of a few rounds
+void check_order() {
+    using lamina::core::upload_parallel;
+    constexpr uint64_t kBig = 256ull << 20, kEnd = 4ull << 20;
+    constexpr int kZeroings = 4, kRounds = 4;
+    std::vector<uint8_t> src((size_t) kEnd), back((size_t) kEnd);
+    for (uint64_t j = 0; j < kEnd; ++j) src[(size_t) j] = (uint8_t) (piece_byte(3, j) | 1);   // (never zero)
+    std::string err;
+    void* d = nullptr;
+    bool ok = cudaMalloc(&d, (size_t) kBig) == cudaSuccess;
+    int same = 0;
+    for (int r = 0; ok && r < kRounds; ++r) {
+        for (int z = 0; ok && z < kZeroings; ++z) ok = cudaMemset(d, 0, (size_t) kBig) == cudaSuccess;
+        uint8_t* end = (uint8_t*) d + kBig - kEnd;
+        ok = ok && upload_parallel({{end, src.data(), kEnd}}, "the end", err) &&
+             cudaMemcpy(back.data(), end, back.size(), cudaMemcpyDeviceToHost) == cudaSuccess;
+        same += ok && back == src ? 1 : 0;
+    }
+    check(ok && same == kRounds, "upload_parallel after zeros on the legacy stream: its bytes in " +
+                                     std::to_string(same) + " of " + std::to_string(kRounds) + " rounds" +
+                                     (err.empty() ? "" : " (" + err + ")"));
+    cudaFree(d);
+    cudaStream_t s = nullptr;
+    ok = cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess;
+    same = 0;
+    for (int r = 0; ok && r < kRounds; ++r) {
+        uint8_t* z = nullptr;
+        for (int k = 0; k < kZeroings; ++k) {   // (the earlier ones given back: only the last one's zeros are read)
+            if (z != nullptr) lamina::core::dfree(z);
+            z = lamina::core::dzero<uint8_t>((size_t) kBig);
+        }
+        uint8_t* end = z + kBig - kEnd;
+        ok = cudaMemcpyAsync(end, src.data(), (size_t) kEnd, cudaMemcpyHostToDevice, s) == cudaSuccess &&
+             cudaStreamSynchronize(s) == cudaSuccess &&
+             cudaMemcpy(back.data(), end, back.size(), cudaMemcpyDeviceToHost) == cudaSuccess;
+        same += ok && back == src ? 1 : 0;
+        lamina::core::dfree(z);
+    }
+    check(ok && same == kRounds, "a non-blocking stream's copy into dzero's buffer: its bytes in " +
+                                     std::to_string(same) + " of " + std::to_string(kRounds) + " rounds");
+    if (s != nullptr) cudaStreamDestroy(s);
+}
+
 /// What `floats` should give for a payload of `type`
 std::vector<float> expected(uint32_t type, const std::vector<uint8_t>& p) {
     std::vector<float> v((size_t) kValues);
@@ -247,6 +292,7 @@ int main() {
                       cudaMemcpy(fb.data(), fd, fb.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
                       std::memcmp(fb.data(), fh.data(), fh.size() * 4) == 0,
                   "f32: the values in the arena, 256 bytes aligned");
+            check_order();
             check_uploads("pinned staging");
             lamina::platform::set_env("LAMINA_UPLOAD_PAGEABLE", "1");
             check_uploads("pageable staging (as where the driver pins no more)");

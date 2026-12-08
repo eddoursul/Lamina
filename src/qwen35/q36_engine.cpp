@@ -1360,7 +1360,6 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     if (slots <= 0 && total <= budget2 && total + ((size_t) 256 << 20) <= fr) {
         std::vector<lamina::core::Upload> jobs;
         for (Layer* L : all) in_vram(m, *L, ne, jobs);
-        CK(cudaDeviceSynchronize());   // (the zeroing first: the copies go on streams of their own)
         if (!lamina::core::upload_parallel(jobs, "the routed experts' upload", err)) return false;
         std::fprintf(stderr, "lamina: every routed expert in VRAM (%.2f GiB) in %.1f s\n", (double) total / (1 << 30),
                      ms_since(t0) / 1000.0);
@@ -1476,7 +1475,6 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         }
     }
     if (!main_jobs.empty()) {
-        CK(cudaDeviceSynchronize());   // (the zeroing first: the copies go on streams of their own)
         if (!lamina::core::upload_parallel(main_jobs, "the main layers' routed experts' upload", err)) return false;
     }
     const size_t T = (size_t) E.tmax, N = (size_t) g.n_embd, Kp = (size_t) m.top_k;

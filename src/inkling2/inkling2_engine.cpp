@@ -208,7 +208,6 @@ void Engine::make_rows(Rows& R, int cap, bool batch) {
     R.ids_rows = MMQ::ids_table_rows((int64_t) n_ent);
     R.ent_dst = dzero<int32_t>((size_t) R.ids_rows);
     R.ident = dzero<int32_t>((size_t) R.ids_rows);
-    CK(cudaDeviceSynchronize());   // (the zeroing is not the stream's: it would land on the map)
     MMQ::iota(R.ident, R.ids_rows, st);
     R.ent_row = dzero<int32_t>(n_ent);
     R.ent_exp = dzero<int32_t>(n_ent);
@@ -280,8 +279,7 @@ void Engine::chunk_alloc(int rows) {
         chunk_parts(P, ck_dev);
         if (P2.cap > 0) chunk_parts(P2, ck_dev);
     }
-    CK(cudaDeviceSynchronize());   // (the buffers' zeroing has run: the stream does not wait for it)
-    if (sat) {                     // the split's card: the same rows there, and the pinned rows between the two
+    if (sat) {   // the split's card: the same rows there, and the pinned rows between the two
         use_card(true);
         // (kept when the chunk shrinks: their pages are most of a resize's time; the way back is the stages')
         auto regrow = [&](float*& q, int& have, int want) {

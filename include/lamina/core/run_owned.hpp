@@ -115,7 +115,8 @@ inline cudaError_t hfree(void* p) {
 
 // What the run cannot go on without (LAMINA_CK ends it where it is refused): `n` T's, 256 bytes at least, of device
 // memory, and of pinned host memory every GPU may copy from (portable); zeroed where the name says so (pages given back
-// and taken again are not).
+// and taken again are not), dzero's zeros landed when it returns (cudaMemset's default stream, which the engine's
+// non-blocking streams do not wait for).
 template <class T> T* dalloc(size_t n) {
     void* p = nullptr;
     LAMINA_CK(cudaMalloc(&p, std::max<size_t>(n * sizeof(T), 256)));
@@ -125,6 +126,7 @@ template <class T> T* dalloc(size_t n) {
 template <class T> T* dzero(size_t n) {
     T* p = dalloc<T>(n);
     LAMINA_CK(cudaMemset(p, 0, std::max<size_t>(n * sizeof(T), 256)));
+    LAMINA_CK(cudaStreamSynchronize(nullptr));
     return p;
 }
 template <class T> T* halloc(size_t n) {
