@@ -148,7 +148,9 @@ bool read_hadamard(const lamina::GgufFile& meta, int64_t n_layers, uint64_t n_em
         uint64_t at = 0;
         for (const lamina::MetaValue& w : sw->items) {
             const uint64_t width = w.u;
-            if (width == 0 || width % (uint64_t) block != 0 || at + width > sv->count ||
+            // (what is left of the values bounds it, so no sum wraps and a width taken is an int: the values are an
+            // array the reader kept, of kMetaArrayKept at most)
+            if (width == 0 || width % (uint64_t) block != 0 || width > sv->count - at ||
                 h.signs.count((int) width) != 0) {
                 err = "prism.hadamard: sign widths and values that do not fit";
                 return false;
