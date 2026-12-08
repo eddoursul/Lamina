@@ -20,6 +20,7 @@
 
 #include "lamina/core/boot_cache.hpp"
 #include "lamina/core/cuda_host.hpp"
+#include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/vmm.hpp"
 #include "lamina/platform/env.hpp"
@@ -35,6 +36,11 @@ using Clock = std::chrono::steady_clock;
 constexpr PeerAccess kSettings[4] = {PeerAccess::none, PeerAccess::first, PeerAccess::second, PeerAccess::both};
 // the check's process: a context on each of its cards and their copies (~1-2 s), with room for a slow start
 constexpr double kProbeSeconds = 60.0;
+// the check's copies: the links' wake before them (probe_gpus'), a small copy's best of 20 and a large one's of 3, in
+// rounds of 3 while a round is 5% faster, 8 at most
+constexpr double kWakeSeconds = 0.4;
+constexpr int kSmallReps = 20, kLargeReps = 3, kMaxRounds = 8;
+constexpr double kFaster = 1.05;
 // the check process's lines: a setting's ("peer I J ...": check_line's), a pair it could not check (the failure kept
 // for the boot, or one the next start checks again: "fail I J WHY", "retry I J WHY"), its end; the cache keeps a
 // pair's failure as "fail WHY"
@@ -102,17 +108,16 @@ cudaError_t apply(int first, int second, PeerAccess s) {
 // ---- the check: a card's buffers, a copy's time, a copy checked
 
 struct Side {
-    int dev = -1;
-    void* src = nullptr;
-    void* dst = nullptr;
-    cudaStream_t st = nullptr;
+    int dev = -1;   // -1: none made
+    DeviceBuffer src, dst;
+    Stream st;
 };
 
 // seconds from the call to the copy's end, the best of `reps` (one before them not counted); with `rounds`, rounds of
 // `reps` while a round beats the best by 5%, as a link can report its full rate before it copies at it
 double best_time(const Side& from, const Side& to, size_t bytes, int reps, bool rounds, cudaError_t& err) {
     double best = 1e30;
-    for (int round = 0; round < (rounds ? 8 : 1) && err == cudaSuccess; ++round) {
+    for (int round = 0; round < (rounds ? kMaxRounds : 1) && err == cudaSuccess; ++round) {
         double r_best = 1e30;
         for (int r = round == 0 ? -1 : 0; r < reps && err == cudaSuccess; ++r) {
             const auto t0 = Clock::now();
@@ -121,7 +126,7 @@ double best_time(const Side& from, const Side& to, size_t bytes, int reps, bool 
             if (err == cudaSuccess) err = cudaStreamSynchronize(from.st);
             if (r >= 0) r_best = std::min(r_best, std::chrono::duration<double>(Clock::now() - t0).count());
         }
-        const bool faster = r_best < best / 1.05;
+        const bool faster = r_best < best / kFaster;
         best = std::min(best, r_best);
         if (!faster) break;
     }
@@ -151,99 +156,109 @@ bool copy_right(const Side& from, const Side& to, std::vector<uint32_t>& out, st
     return err == cudaSuccess && std::memcmp(out.data(), back.data(), kPeerLarge) == 0;
 }
 
+// whether CUDA offers `x`'s context `y`'s memory
+bool can_access(int x, int y) {
+    int yes = 0;
+    if (cudaDeviceCanAccessPeer(&yes, x, y) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return yes != 0;
+}
+
+// card `dev`'s side of the check, made on it: "" or why it has none (what was made of it given back)
+std::string make_side(int dev, Side& s) {
+    if (dev < 0) return "not found by its bus id";
+    cudaError_t e = cudaSetDevice(dev);
+    if (e == cudaSuccess && !s.src.alloc(kPeerLarge)) e = s.src.refusal();
+    if (e == cudaSuccess && !s.dst.alloc(kPeerLarge)) e = s.dst.refusal();
+    if (e == cudaSuccess && !s.st.create(cudaStreamNonBlocking)) e = s.st.refusal();
+    if (e == cudaSuccess) {
+        s.dev = dev;
+        return {};
+    }
+    s = Side{};
+    (void) cudaGetLastError();
+    return std::string("CUDA: ") + cudaGetErrorString(e);
+}
+
 // Two cards by their places in a list of cards
 using Places = std::pair<size_t, size_t>;
 
-// The pairs `pairs` of `devs` (-1: a card the process cannot find) checked, in their order: each setting the cards
-// offer applied in turn, its copies checked both ways and timed.
-std::vector<PeerCheck> check_cards(const std::vector<int>& devs, const std::vector<Places>& pairs) {
-    const size_t n = devs.size();
-    std::vector<Side> side(n);
-    std::vector<std::string> lost(n);
-    for (size_t i = 0; i < n; ++i) {
-        if (devs[i] < 0) {
-            lost[i] = "not found by its bus id";
-            continue;
-        }
-        Side& s = side[i];
-        cudaError_t e = cudaSetDevice(devs[i]);
-        if (e == cudaSuccess) e = cudaMalloc(&s.src, kPeerLarge);
-        if (e == cudaSuccess) e = cudaMalloc(&s.dst, kPeerLarge);
-        if (e == cudaSuccess) e = cudaStreamCreateWithFlags(&s.st, cudaStreamNonBlocking);
-        if (e == cudaSuccess) s.dev = devs[i];
-        else lost[i] = std::string("CUDA: ") + cudaGetErrorString(e);
-        (void) cudaGetLastError();
-        if (e != cudaSuccess) {   // what was made of it
-            if (s.st) (void) cudaStreamDestroy(s.st);
-            if (s.src) (void) cudaFree(s.src);
-            if (s.dst) (void) cudaFree(s.dst);
-            s = Side{};
-            (void) cudaGetLastError();
-        }
-    }
-    auto ok = [&](size_t i) { return side[i].dev >= 0; };
-    // the links woken: an idle card's link runs at PCIe 1.0 or 2.0 rates until a fraction of a second of copies
-    // raises its P-state (probe_gpus)
+// the links of `pairs` woken: an idle card's link runs at PCIe 1.0 or 2.0 rates until a fraction of a second of
+// copies raises its P-state (probe_gpus)
+void wake_links(const std::vector<Side>& side, const std::vector<Places>& pairs) {
     cudaError_t wake = cudaSuccess;
     const auto w0 = Clock::now();
-    while (wake == cudaSuccess && std::chrono::duration<double>(Clock::now() - w0).count() < 0.4) {
+    while (wake == cudaSuccess && std::chrono::duration<double>(Clock::now() - w0).count() < kWakeSeconds) {
         bool any = false;
         for (const auto& [i, j] : pairs)
-            if (wake == cudaSuccess && ok(i) && ok(j)) {
+            if (wake == cudaSuccess && side[i].dev >= 0 && side[j].dev >= 0) {
                 any = true;
                 (void) best_time(side[i], side[j], kPeerLarge, 0, false, wake);
             }
         if (!any) break;
     }
     (void) cudaGetLastError();
-    std::vector<uint32_t> out(kPeerLarge / 4), back(kPeerLarge / 4);
+}
+
+// setting `s` applied to cards `a` and `b`, its copies checked both ways and timed into `c` (`out` and `back`: the
+// large copy's words)
+void check_setting(const Side& a, const Side& b, int s, PeerCheck& c, std::vector<uint32_t>& out,
+                   std::vector<uint32_t>& back, cudaError_t& err) {
+    err = apply(a.dev, b.dev, kSettings[s]);
+    const uint32_t salt = 0x9E3779B9u * (uint32_t) (s + 1);
+    const bool there = err == cudaSuccess && copy_right(a, b, out, back, salt, err);
+    const bool back_too = err == cudaSuccess && copy_right(b, a, out, back, ~salt, err);
+    c.right[s] = there && back_too;
+    for (int k = 0; k < 2 && err == cudaSuccess; ++k) {
+        const Side& from = k == 0 ? a : b;
+        const Side& to = k == 0 ? b : a;
+        c.t[s][k][0] = best_time(from, to, kPeerSmall, kSmallReps, false, err);
+        c.t[s][k][1] = best_time(from, to, kPeerLarge, kLargeReps, true, err);
+    }
+}
+
+// the check of cards `a` and `b`: each setting they offer applied in turn and checked, then none
+PeerCheck check_pair(const Side& a, const Side& b, std::vector<uint32_t>& out, std::vector<uint32_t>& back) {
+    PeerCheck c;
+    c.offered[1] = can_access(a.dev, b.dev);
+    c.offered[2] = can_access(b.dev, a.dev);
+    c.offered[3] = c.offered[1] && c.offered[2];
+    cudaError_t err = cudaSuccess;
+    for (int s = 0; s < 4 && err == cudaSuccess; ++s)
+        if (c.offered[s]) check_setting(a, b, s, c, out, back, err);
+    const cudaError_t off = apply(a.dev, b.dev, PeerAccess::none);
+    const cudaError_t e = err != cudaSuccess ? err : off;
+    c.done = e == cudaSuccess;
+    c.retry = e == cudaErrorMemoryAllocation;
+    if (!c.done) c.why = std::string("CUDA: ") + cudaGetErrorString(e);
+    (void) cudaGetLastError();
+    return c;
+}
+
+// The pairs `pairs` of `devs` (-1: a card the process cannot find) checked, in their order (check_pair); a pair with
+// a card that has no side is not tried, its check run again at the next start
+std::vector<PeerCheck> check_cards(const std::vector<int>& devs, const std::vector<Places>& pairs) {
     std::vector<PeerCheck> checks;
-    for (const auto& [i, j] : pairs) {
-        PeerCheck c;
-        if (!ok(i) || !ok(j)) {   // (nothing of the pair tried)
-            c.why = !ok(i) ? lost[i] : lost[j];
+    {
+        std::vector<Side> side(devs.size());
+        std::vector<std::string> lost(devs.size());
+        for (size_t i = 0; i < devs.size(); ++i) lost[i] = make_side(devs[i], side[i]);
+        wake_links(side, pairs);
+        std::vector<uint32_t> out(kPeerLarge / 4), back(kPeerLarge / 4);
+        for (const auto& [i, j] : pairs) {
+            if (side[i].dev >= 0 && side[j].dev >= 0) {
+                checks.push_back(check_pair(side[i], side[j], out, back));
+                continue;
+            }
+            PeerCheck c;
+            c.why = side[i].dev < 0 ? lost[i] : lost[j];
             c.retry = true;
             checks.push_back(c);
-            continue;
         }
-        int ab = 0, ba = 0;
-        if (cudaDeviceCanAccessPeer(&ab, devs[i], devs[j]) != cudaSuccess) ab = 0;
-        if (cudaDeviceCanAccessPeer(&ba, devs[j], devs[i]) != cudaSuccess) ba = 0;
-        (void) cudaGetLastError();
-        c.offered[1] = ab != 0;
-        c.offered[2] = ba != 0;
-        c.offered[3] = ab != 0 && ba != 0;
-        cudaError_t err = cudaSuccess;
-        for (int s = 0; s < 4 && err == cudaSuccess; ++s) {
-            if (!c.offered[s]) continue;
-            err = apply(devs[i], devs[j], kSettings[s]);
-            const uint32_t salt = 0x9E3779B9u * (uint32_t) (s + 1);
-            const bool there = err == cudaSuccess && copy_right(side[i], side[j], out, back, salt, err);
-            const bool back_too = err == cudaSuccess && copy_right(side[j], side[i], out, back, ~salt, err);
-            c.right[s] = there && back_too;
-            for (int k = 0; k < 2 && err == cudaSuccess; ++k) {
-                const Side& from = k == 0 ? side[i] : side[j];
-                const Side& to = k == 0 ? side[j] : side[i];
-                c.t[s][k][0] = best_time(from, to, kPeerSmall, 20, false, err);
-                c.t[s][k][1] = best_time(from, to, kPeerLarge, 3, true, err);
-            }
-        }
-        const cudaError_t off = apply(devs[i], devs[j], PeerAccess::none);
-        const cudaError_t e = err != cudaSuccess ? err : off;
-        c.done = e == cudaSuccess;
-        c.retry = e == cudaErrorMemoryAllocation;
-        if (!c.done) c.why = std::string("CUDA: ") + cudaGetErrorString(e);
-        (void) cudaGetLastError();
-        checks.push_back(c);
     }
-    for (Side& s : side) {
-        if (s.dev < 0) continue;
-        (void) cudaSetDevice(s.dev);
-        if (s.st) (void) cudaStreamDestroy(s.st);
-        if (s.src) (void) cudaFree(s.src);
-        if (s.dst) (void) cudaFree(s.dst);
-    }
-    (void) cudaGetLastError();
+    (void) cudaGetLastError();   // (the sides given back)
     return checks;
 }
 
@@ -460,13 +475,7 @@ std::string setup_line(const PeerDecision& d, const PeerCheck* c, const bool mad
 }
 
 // whether CUDA offers peer access between `a` and `b` either way
-bool cuda_offers(int a, int b) {
-    int ab = 0, ba = 0;
-    if (cudaDeviceCanAccessPeer(&ab, a, b) != cudaSuccess) ab = 0;
-    if (cudaDeviceCanAccessPeer(&ba, b, a) != cudaSuccess) ba = 0;
-    (void) cudaGetLastError();
-    return ab || ba;
-}
+bool cuda_offers(int a, int b) { return can_access(a, b) || can_access(b, a); }
 
 // A pair setup is asked for: its cards (first the lower bus id) and the directions made (first > second, second >
 // first)
