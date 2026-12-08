@@ -3,11 +3,10 @@
 //
 // Header-only and GPU-free: the engine, the tools and the unit tests (tests/core/model_family_test.cpp) share it.
 //
-//   * geometry_from_gguf: fills core::ModelGeometry from "<arch>.*" keys.  For qwen4exp the keys a file does not
-//     carry keep Flash-Next's values (the struct defaults, which every published qwen4exp file matches); for
-//     qwen35moe and qwen35 (a dense FFN: no experts) every key is required (check_architecture_qwen35) but
-//     nextn_predict_layers: absent, the file holds no MTP block (in any family an MTP block inside the file, after
-//     the trunk, is counted in n_mtp_layers).
+//   * geometry_from_gguf: fills core::ModelGeometry from "<arch>.*" keys: a qwen4exp file's through read_geometry
+//     (the Flash-Next path's reader); for qwen35moe and qwen35 (a dense FFN: no experts) every key is required
+//     (check_architecture_qwen35) but nextn_predict_layers: absent, the file holds no MTP block (in any family an MTP
+//     block inside the file, after the trunk, is counted in n_mtp_layers).
 //   * layer_tensors / global_tensors: the layout tables.  Names are GGUF names (blk.N.<suffix>), shapes are in
 //     GGUF order (dim 0 contiguous), as tools/gguf_reader.py prints them.
 //   * check_gguf_layout: every table entry present with its shape, inside its file, of a type with a known block
@@ -39,6 +38,11 @@ inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, i
     err = lamina::check_architecture(meta);
     if (!err.empty()) return false;
     const lamina::ModelFamily family = lamina::model_family(meta);
+    if (family == lamina::ModelFamily::Qwen4Exp) {   // (the guard read it so already)
+        err = lamina::read_geometry(meta, g);
+        top_k = g.n_expert_used;
+        return err.empty();
+    }
     const std::string p = lamina::architecture(meta) + ".";
     g = ModelGeometry{};
     g.family = family;
@@ -84,15 +88,8 @@ inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, i
         num("feed_forward_length", g.n_ff);
     }
     num("nextn_predict_layers", g.n_mtp_layers);   // an MTP block inside the file, after the trunk
-    if (family == lamina::ModelFamily::Qwen35Moe || dense) {
-        g.hc = g.hc_lr = 0;                  // a plain pre-norm residual
-        g.idx_q_heads = g.idx_key_dim = 0;   // dense attention, no sparse indexer
-    } else {
-        num("hyper_connection.count", g.hc);
-        num("hyper_connection.low_rank", g.hc_lr);
-        num("attention.indexer.head_count", g.idx_q_heads);
-        num("attention.indexer.key_length", g.idx_key_dim);
-    }
+    g.hc = g.hc_lr = 0;                            // a plain pre-norm residual
+    g.idx_q_heads = g.idx_key_dim = 0;             // dense attention, no sparse indexer
     if (!past.empty()) return bad((past + " is out of range").c_str());
     g.n_layers = block_count - g.n_mtp_layers;
     g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
