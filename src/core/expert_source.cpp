@@ -5,7 +5,6 @@
 #include "lamina/kernels/cpu/expert_layout.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
-#include "lamina/core/cuda_owners.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/quantize_act.hpp"
 #include "lamina/kernels/s2_expert_grouped.hpp"
@@ -562,30 +561,6 @@ std::vector<uint64_t> layer_rooms(const lamina::kernels::cpu::ExpertLayout& lay,
     }
     return room;
 }
-
-// Whether the current device still runs work, asked as pinned blocks are made.  Under WDDM they share the process's
-// budget of each GPU's shared memory, which VRAM allocated before them lowers; past it the driver still makes a block,
-// but the next submission fails (out of memory), and so does every CUDA call after it while the block is held.  A
-// probe it cannot set up answers yes.
-class RunsProbe {
-public:
-    RunsProbe() {
-        on_ = s_.create(cudaStreamNonBlocking) && word_.alloc(sizeof(uint32_t));
-        (void) cudaGetLastError();
-    }
-    bool runs() {
-        if (!on_) return true;
-        const bool ok = cudaMemsetAsync(word_.get(), 0, sizeof(uint32_t), s_) == cudaSuccess &&
-                        cudaStreamSynchronize(s_) == cudaSuccess;
-        (void) cudaGetLastError();
-        return ok;
-    }
-
-private:
-    lamina::core::Stream s_;
-    lamina::core::DeviceBuffer word_;
-    bool on_ = false;
-};
 }   // namespace
 
 ArenaExpertSource::~ArenaExpertSource() { close(); }
@@ -691,16 +666,12 @@ void ArenaExpertSource::map_anonymous(OpenState& st) {
 }
 
 // a pinned block per layer, in order, each published to `gate` once made; at the first refusal the rest in one
-// pageable range (place_tail), and so from a block after which the device runs no work (given back: the process keeps
-// its GPUs)
+// pageable range (place_tail)
 void ArenaExpertSource::place_blocks(OpenState& st, lamina::platform::MadeGate& gate) {
-    RunsProbe probe;
     for (int64_t l = 0; l < st.n_layers; ++l) {
         void* p = nullptr;
-        const bool made =
-            cudaHostAlloc(&p, (size_t) st.room[(size_t) l], cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess;
-        if (!made || !probe.runs()) {
-            if (made) (void) cudaFreeHost(p);
+        if (cudaHostAlloc(&p, (size_t) st.room[(size_t) l], cudaHostAllocPortable | cudaHostAllocMapped) !=
+            cudaSuccess) {
             (void) cudaGetLastError();
             place_tail(st, l);
             gate.made((size_t) st.n_layers);
