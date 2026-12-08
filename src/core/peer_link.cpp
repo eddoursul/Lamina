@@ -510,6 +510,12 @@ struct PeerLinks::State {
     };
     std::map<std::pair<int, int>, Pair> pairs;   // by (lower ordinal, higher)
     bool cards_said = false;                     // the rules' cards no GPU is: said at this start's first setup
+    // the pair of `x` and `y` as setup left it (access none where it set up none)
+    Pair pair(int x, int y) {
+        const std::lock_guard<std::mutex> lk(mu);
+        const auto it = pairs.find({std::min(x, y), std::max(x, y)});
+        return it == pairs.end() ? Pair{} : it->second;
+    }
 };
 
 PeerLinks& PeerLinks::get() {
@@ -644,24 +650,18 @@ void PeerLinks::setup(const std::vector<std::pair<int, int>>& crossings, const s
 }
 
 int PeerLinks::maker(int from, int to) const {
-    State& s = state();
-    const std::lock_guard<std::mutex> lk(s.mu);
-    const auto it = s.pairs.find({std::min(from, to), std::max(from, to)});
-    if (it == s.pairs.end()) return -1;
-    switch (it->second.access) {
+    const State::Pair p = state().pair(from, to);
+    switch (p.access) {
         case PeerAccess::both: return from;
-        case PeerAccess::first: return it->second.first;
-        case PeerAccess::second: return it->second.second;
+        case PeerAccess::first: return p.first;
+        case PeerAccess::second: return p.second;
         default: return -1;
     }
 }
 
 bool PeerLinks::reaches(int x, int y) const {
-    State& s = state();
-    const std::lock_guard<std::mutex> lk(s.mu);
-    const auto it = s.pairs.find({std::min(x, y), std::max(x, y)});
-    if (it == s.pairs.end()) return false;
-    return gives(it->second.access, x == it->second.first ? 0 : 1);
+    const State::Pair p = state().pair(x, y);
+    return gives(p.access, x == p.first ? 0 : 1);
 }
 
 std::vector<std::string> PeerLinks::describe(const std::vector<std::string>& bus_ids,
