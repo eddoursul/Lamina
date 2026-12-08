@@ -161,10 +161,6 @@ bool control_vector_tables(const ControlVectorSpec& spec, int64_t n_layers, int6
     return true;
 }
 
-ControlVector::~ControlVector() {
-    if (dev_ != nullptr) cudaFree(dev_);
-}
-
 bool ControlVector::load(const ControlVectorSpec& spec, const ModelGeometry& g, WeightTable& table, std::string& err) {
     if (!lamina::kernels::cvec_supported(g.n_embd)) {
         err = "control vector: no kernel for n_embd " + std::to_string((long long) g.n_embd);
@@ -172,14 +168,13 @@ bool ControlVector::load(const ControlVectorSpec& spec, const ModelGeometry& g, 
     }
     if (!control_vector_tables(spec, g.n_layers, g.n_embd, t_, err)) return false;
     const size_t bytes = t_.rows.size() * sizeof(float);
-    if (cudaMalloc(&dev_, bytes) != cudaSuccess ||
-        cudaMemcpy(dev_, t_.rows.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+    if (!dev_.alloc(bytes) || cudaMemcpy(dev_, t_.rows.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
         err = "control vector: cannot place its " + std::to_string(bytes) + " bytes on the GPU";
         return false;
     }
     for (size_t i = 0; i < t_.layers.size(); ++i) {
         WeightRef r;
-        r.data = (const float*) dev_ + i * (size_t) (2 * g.n_embd);
+        r.data = dev_.as<const float>() + i * (size_t) (2 * g.n_embd);
         r.bytes = (uint64_t) (2 * g.n_embd) * sizeof(float);
         r.ne0 = g.n_embd;
         r.ne1 = 2;

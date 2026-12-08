@@ -15,6 +15,7 @@
 // unit direction at scale 1 removes its component from every stream; at 1.78 it inverts 78% of it.
 #pragma once
 
+#include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/weights.hpp"
 
@@ -66,15 +67,11 @@ bool control_vector_tables(const ControlVectorSpec& spec, int64_t n_layers, int6
 /// The tables on the current device, put into `table` as `blk.<l>.cvec`.
 class ControlVector {
 public:
-    ControlVector() = default;
-    ~ControlVector();
-    ControlVector(const ControlVector&) = delete;
-    ControlVector& operator=(const ControlVector&) = delete;
     bool load(const ControlVectorSpec& spec, const ModelGeometry& g, WeightTable& table, std::string& err);
     const ControlVectorTables& tables() const { return t_; }
 
 private:
-    void* dev_ = nullptr;
+    DeviceBuffer dev_;
     ControlVectorTables t_;
 };
 
