@@ -97,18 +97,15 @@ void AdaptiveTier::evict(const Move& m) {
     if (m.out >= 0) (*res_)[(size_t) (m.layer * n_expert_ + m.out)] = kNotResident;   // a miss from now on
 }
 
-bool AdaptiveTier::copy(const Move& m, uint64_t off, uint64_t n, std::string& err) {
+AdaptiveTier::Copied AdaptiveTier::copy(const Move& m, uint64_t off, uint64_t n, std::string& err) {
     const uint8_t* b = src_->blob(m.layer, m.in);
     if (b == nullptr) {
         err = kCopyFailed;
-        return false;
+        return Copied::failed;
     }
     const void* src = b + off;
     if (stage_arena_ != nullptr && n <= kStageBlock && !src_->pinned(m.layer, m.in)) {
-        if (stage_free_.empty()) {   // cannot stage now: the pump stops, blocks return as batches retire
-            stage_blocked_ = true;
-            return true;
-        }
+        if (stage_free_.empty()) return Copied::blocked;
         const size_t blk = stage_free_.back();
         stage_free_.pop_back();
         uint8_t* s = (uint8_t*) stage_arena_.get() + blk * kStageBlock;
@@ -120,7 +117,7 @@ bool AdaptiveTier::copy(const Move& m, uint64_t off, uint64_t n, std::string& er
     cp_src_.push_back(src);
     cp_bytes_.push_back((size_t) n);
     sent_bytes += n;
-    return true;
+    return Copied::queued;
 }
 
 bool AdaptiveTier::send(std::string& err) {
@@ -178,28 +175,40 @@ void AdaptiveTier::stage(uint64_t bytes) {
     }
 }
 
-bool AdaptiveTier::pump_bytes(uint64_t bytes, std::string& err) {
-    if (guard_) {   // never block the host thread that launches the second GPU's graphs
-        retire();
-        if (flying_ >= (int) kMaxFlying) return true;
-    }
-    if (sent_ >= staged_ || bytes < (64u << 10)) return true;
-    OnDevice on(dev_, dev_ >= 0);
-    if (after_ != nullptr && cudaStreamWaitEvent(stream_, after_, 0) != cudaSuccess) {   // set_after
+// A pump's start: false where it is to send nothing now - a guarded tier at its flight cap, as it never blocks the host
+// thread that launches the second GPU's graphs (the windows' pumps go on)
+bool AdaptiveTier::room_to_send() {
+    if (!guard_) return true;
+    retire();
+    return flying_ < (int) kMaxFlying;
+}
+
+// A batch's start on the stream, its GPU current: after the work that may read its slots (set_after), timed when
+// `worth` (time_begin); false with `err`
+bool AdaptiveTier::begin_batch(bool worth, bool& timed, std::string& err) {
+    if (after_ != nullptr && cudaStreamWaitEvent(stream_, after_, 0) != cudaSuccess) {
         err = kCopyFailed;
         return false;
     }
-    const bool timed = time_begin(bytes >= (256u << 10));
+    timed = time_begin(worth);
+    return true;
+}
+
+bool AdaptiveTier::pump_bytes(uint64_t bytes, std::string& err) {
+    if (!room_to_send() || sent_ >= staged_ || bytes < (64u << 10)) return true;
+    OnDevice on(dev_, dev_ >= 0);
+    bool timed = false;
+    if (!begin_batch(bytes >= (256u << 10), timed, err)) return false;
     uint64_t done = 0;
     while (sent_ < staged_ && done < bytes) {
-        stage_blocked_ = false;
         const Move& m = queued_[sent_];
         const uint64_t blob = bytes_of(m);
         uint64_t n = std::min(bytes - done, blob - off_);
         if (off_ + n < blob) n &= ~(uint64_t) 4095;   // whole pages, but the blob's end
         if (n == 0) break;
-        if (!copy(m, off_, n, err)) return false;
-        if (stage_blocked_) break;   // nothing staged for this slice: break BEFORE advancing done/off_/sent_
+        const Copied c = copy(m, off_, n, err);
+        if (c == Copied::failed) return false;
+        if (c == Copied::blocked) break;   // nothing staged for this slice: it goes in a later batch
         done += n;
         off_ += n;
         if (off_ == blob) {
@@ -208,38 +217,30 @@ bool AdaptiveTier::pump_bytes(uint64_t bytes, std::string& err) {
         }
     }
     if (done == 0) return true;
-    if (!send(err)) return false;
-    return end_batch(timed, done, err);
+    return send(err) && end_batch(timed, done, err);
 }
 
 bool AdaptiveTier::pump(uint64_t budget, uint64_t& sent, std::string& err) {
     sent = 0;
-    if (guard_) {   // never block the host thread that launches the second GPU's graphs
-        retire();
-        if (flying_ >= (int) kMaxFlying) return true;
-    }
+    if (!room_to_send()) return true;
     size_t n = 0;
-    for (; sent_ + n < queued_.size(); ++n) {
+    for (uint64_t want = 0; sent_ + n < queued_.size(); ++n) {
         const uint64_t b = bytes_of(queued_[sent_ + n]);
-        if (sent + b > budget) break;
-        sent += b;
+        if (want + b > budget) break;
+        want += b;
     }
     if (n == 0) return true;
     OnDevice on(dev_, dev_ >= 0);
-    // timed from when the work that may read its slots is done
-    if (after_ != nullptr && cudaStreamWaitEvent(stream_, after_, 0) != cudaSuccess) {
-        err = kCopyFailed;
-        return false;
-    }
-    const bool timed = time_begin(n >= 4);   // a batch of a few copies: its start and end dominate
+    bool timed = false;   // (a batch of a few copies: its start and end dominate)
+    if (!begin_batch(n >= 4, timed, err)) return false;
     // the copies are only submitted by send() below, so evicting after queueing one keeps the resident out of the
-    // table before its slot is written; a blocked copy breaks BEFORE evict/sent_, leaving the move queued
+    // table before its slot is written; a blocked copy leaves its move queued, its resident in place
     uint64_t sub = 0;
     for (size_t i = 0; i < n; ++i) {
-        stage_blocked_ = false;
         const uint64_t mb = bytes_of(queued_[sent_]);
-        if (!copy(queued_[sent_], 0, mb, err)) return false;
-        if (stage_blocked_) break;
+        const Copied c = copy(queued_[sent_], 0, mb, err);
+        if (c == Copied::failed) return false;
+        if (c == Copied::blocked) break;
         evict(queued_[sent_]);
         ++sent_;
         sub += mb;

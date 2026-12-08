@@ -177,7 +177,6 @@ private:
     static constexpr size_t kStageBlocks = 8;
     std::vector<size_t> stage_free_, stage_used_;
     std::vector<std::vector<size_t>> batch_stage_;   // per ring slot: the blocks its batch reads
-    bool stage_blocked_ = false;                     // copy() could not stage: the pump stops early
     static constexpr const char* kSyncFailed = "adaptive tier: refill synchronization failed";
     static constexpr const char* kCopyFailed = "adaptive tier: a refill copy failed";
     // adapt's steps
@@ -191,7 +190,12 @@ private:
     bool submit_now(std::string& err);
     uint64_t bytes_of(const Move& m) const;
     void evict(const Move& m);
-    bool copy(const Move& m, uint64_t off, uint64_t n, std::string& err);
+    // what copy() did with a slice: queued; blocked, no staging block free (the pump stops; blocks come back as
+    // batches retire); failed (err)
+    enum class Copied { queued, blocked, failed };
+    Copied copy(const Move& m, uint64_t off, uint64_t n, std::string& err);
+    bool room_to_send();
+    bool begin_batch(bool worth, bool& timed, std::string& err);
     bool send(std::string& err);
     bool send_rest(std::string& err);
     bool time_begin(bool worth);
