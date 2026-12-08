@@ -451,9 +451,10 @@ bool expert_layer(const lamina::GgufModel& model, int64_t l, int64_t n_expert, i
         err = at + "NVFP4 experts, whose scales this path's pack does not take";
         return false;
     }
-    // a format past ggml's own only where the engine has kernels: its trellis types
+    // past Q2_0, the last of ggml's types the expert kernels may take (F8_E4M3, MXFP8 and the forks' ids after it),
+    // only where the engine has kernels: its trellis types
     for (int r = 0; r < 3; ++r)
-        if (ts[r]->type > 42 && !lamina::kernels::cpu::tq_supported((int) ts[r]->type)) {
+        if (ts[r]->type > GgmlType::Q2_0 && !lamina::kernels::cpu::tq_supported((int) ts[r]->type)) {
             err = at + "experts in " + type_str(ts[r]->type) + ", a type this engine has no kernels for";
             return false;
         }

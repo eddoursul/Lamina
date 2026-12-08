@@ -261,8 +261,7 @@ bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std:
             const lamina::GgufFile* gguf;
             const lamina::TensorInfo* t;
             WeightRef* ref;
-            bool q8_0;             // the GGUF's own Q8_0 blocks, split into codes and scales
-            int kind;              // else the rows' type: 0 F32, 1 F16, 2 BF16
+            uint32_t type;         // Q8_0 (its blocks split into codes and scales) or F32, F16, BF16 rows
             uint64_t q_at, s_at;   // its codes' and its scales' places in the allocation
         };
         const lamina::GgufModel model(shards);
@@ -279,16 +278,15 @@ bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std:
                     return false;
                 }
                 WeightRef& ref = found->second;
-                const std::string tn = t.type_name();
                 if (t.shape.size() != 2 || t.shape[0] != (uint64_t) ref.ne0 || t.shape[1] != (uint64_t) ref.ne1 ||
                     ref.ne0 % 32 != 0) {
-                    err = "hc q8: " + t.name + " has another shape (" + tn + ")";
+                    err = "hc q8: " + t.name + " has another shape (" + t.type_name() + ")";
                     return false;
                 }
                 const uint64_t n = (uint64_t) (ref.ne0 * ref.ne1);
                 const uint64_t q_at = room;
                 room += room_of(n);
-                jobs.push_back(Job{&gguf, &t, &ref, tn == "Q8_0", tn == "F32" ? 0 : tn == "F16" ? 1 : 2, q_at, room});
+                jobs.push_back(Job{&gguf, &t, &ref, t.type, q_at, room});
                 room += room_of(n / 32 * 2);
             }
         }
@@ -296,7 +294,7 @@ bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std:
         DeviceBuffer data;
         if (!alloc_all(data, room, false, "hc q8", jobs.size(), err)) return false;
         auto* base = data.as<uint8_t>();
-        // a matrix at a time to each of up to 8 threads (one thread rounded IQ3_S's 194 BF16 matrices in 2 s)
+        // a matrix at a time to each of up to kUploadThreads threads (one rounded IQ3_S's 194 BF16 matrices in 2 s)
         std::atomic<size_t> next{0};
         std::atomic<bool> bad{false};
         std::mutex err_mu;
@@ -315,7 +313,7 @@ bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std:
                 for (int64_t r = 0; r < rows; ++r) {
                     int8_t* qr = q.data() + r * cols;
                     uint16_t* sr = s.data() + r * (cols / 32);
-                    if (j.q8_0) {   // as stored: {f16 d, 32 codes} a block
+                    if (j.type == GgmlType::Q8_0) {   // as stored: {f16 d, 32 codes} a block
                         const uint8_t* bl = src + (size_t) (r * (cols / 32)) * kQ8_0Bytes;
                         for (int64_t b = 0; b < cols / 32; ++b) {
                             std::memcpy(sr + b, bl + b * kQ8_0Bytes, 2);
@@ -325,12 +323,12 @@ bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std:
                     }
                     for (int64_t c = 0; c < cols; ++c) {
                         const size_t i = (size_t) (r * cols + c);
-                        if (j.kind == 0) {
+                        if (j.type == GgmlType::F32) {
                             std::memcpy(&row[(size_t) c], src + i * 4, 4);
                         } else {
                             uint16_t h;
                             std::memcpy(&h, src + i * 2, 2);
-                            if (j.kind == 1) {
+                            if (j.type == GgmlType::F16) {
                                 row[(size_t) c] = lamina::kernels::f32_from_f16(h);
                             } else {
                                 row[(size_t) c] = lamina::kernels::f32_from_bf16(h);
@@ -347,14 +345,14 @@ bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std:
                 }
             }
         };
-        lamina::platform::run_workers(std::min<size_t>(8, jobs.size()), worker);
+        lamina::platform::run_workers(std::min<size_t>(kUploadThreads, jobs.size()), worker);
         if (bad) {
             if (err.empty()) err = "hc q8: no device on a loader thread";
             return false;
         }
         for (const Job& j : jobs) {
             bytes_ += (uint64_t) (j.ref->ne0 * j.ref->ne1) / 32 * kQ8_0Bytes;   // the codes and an f16 scale a 32
-            if (j.q8_0) ++q8_0_;
+            if (j.type == GgmlType::Q8_0) ++q8_0_;
             j.ref->hc_codes = (const int8_t*) (base + j.q_at);
             j.ref->hc_scales = (const uint16_t*) (base + j.s_at);
         }

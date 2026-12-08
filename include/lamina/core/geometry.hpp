@@ -143,8 +143,10 @@ inline constexpr int shape_of_width(int64_t n_embd) {
     return -1;
 }
 
-/// f(std::integral_constant<int, S>{}) for shape S: a run-time index to a template's instance
+/// f(std::integral_constant<int, S>{}) for shape S: a run-time index to a template's instance.  `shape` is one of
+/// kCompiledShapes' (its callers refused a geometry compiled_shape or shape_of_width gives -1 for).
 template <class F> inline void with_shape(int shape, F&& f) {
+    static_assert(kShapeCount == 2, "with_shape: a case for each compiled shape");
     switch (shape) {
         case kShapeQwen4A3B: f(std::integral_constant<int, kShapeQwen4A3B>{}); break;
         default: f(std::integral_constant<int, kShapeFlashNext>{}); break;
