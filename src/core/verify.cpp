@@ -402,7 +402,6 @@ bool Verifier::map_staging(std::string& err) {
     std::memcpy(io_.res.h, hits_.res, (size_t) (NL * d.NE) * sizeof(int32_t));
     sink_.cap = d.MT * d.K;
     sink_.publish = &Verifier::publish_plan;
-    sink_.host_rows_only = true;   // the gather-combine (post) reads the GPUs' from VRAM
     sink_.fetch = &Verifier::fetch_dma;
     sink_.ctx = this;
     return true;

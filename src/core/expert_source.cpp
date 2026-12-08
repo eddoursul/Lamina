@@ -65,12 +65,24 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                 float* out) {
     using namespace lamina::kernels::cpu;
     if (d.failed) return;
-    if (n_tok < 1 || n_tok > MAXT) {
+    const int64_t n = n_tok * k;   // the routed entries
+    const char* refusal = n_tok < 1 || n_tok > MAXT ? "a verify window has more tokens than the multi-token expert "
+                                                      "kernel takes"
+                          : n > kMaxWindowEntries   ? "a verify window routes more than 128 entries"
+                          : d.plan == nullptr       ? "the expert dispatch has no plan"
+                                                    : nullptr;
+    for (int64_t i = 0; refusal == nullptr && i < n; ++i)   // (every step below takes the ids in range)
+        if (ids[i] < 0 || ids[i] >= d.n_expert) {
+            refusal = "a routed expert id is out of range";
+            d.fail_expert = ids[i];
+        }
+    if (refusal != nullptr) {
         d.failed = true;
-        d.fail = "a verify window has more tokens than the multi-token expert kernel takes";
+        d.fail = refusal;
         d.fail_layer = d.layer;
         return;
     }
+    GpuPlanSink& plan = *d.plan;
     if ((int64_t) d.act_multi.size() < n_tok) d.act_multi.resize((size_t) MAXT);
     const ExpertLayout& lay = d.src->layout();
     if (d.nact_multi.size() < (size_t) MAXT * kNativeActBytes) d.nact_multi.resize((size_t) MAXT * kNativeActBytes);
@@ -86,26 +98,15 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     const auto c0 = std::chrono::steady_clock::now();
     pt("begin");
     if (!d.usage.empty())
-        for (int64_t i = 0; i < n_tok * k; ++i)
-            if (ids[i] >= 0 && ids[i] < d.n_expert)
-                d.usage[(size_t) d.layer * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
+        for (int64_t i = 0; i < n; ++i) d.usage[(size_t) d.layer * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
     if (!d.routed.empty())
-        for (int64_t i = 0; i < n_tok * k; ++i)
-            if (ids[i] >= 0 && ids[i] < d.n_expert)
-                ++d.routed[(size_t) d.layer * (size_t) d.n_expert + (size_t) ids[i]];
+        for (int64_t i = 0; i < n; ++i) ++d.routed[(size_t) d.layer * (size_t) d.n_expert + (size_t) ids[i]];
     // ---- who computes each routed entry.  Distinct experts in routing order: the ones the main GPU's
     // VRAM tier holds are its own (the window decides them itself, from the same residency), a GPU tier's when the
     // tiers take this layer, the last pcie_num / kPcieShareOne of the rest the PCIe share (published FIRST, so the GPU
     // reads them while the CPU works), the others the CPU's.
-    const int64_t n = n_tok * k;
-    if (n > kMaxWindowEntries) {
-        d.failed = true;
-        d.fail = "a verify window routes more than 128 entries";
-        d.fail_layer = d.layer;
-        return;
-    }
     const int32_t* res = d.host_res != nullptr ? d.host_res + (size_t) d.layer * (size_t) d.n_expert : nullptr;
-    auto in_vram = [&](int32_t e) { return res != nullptr && res[e] >= 0; };   // e in range
+    auto in_vram = [&](int32_t e) { return res != nullptr && res[e] >= 0; };
     int32_t kind[kMaxWindowEntries];   // per distinct expert: kByCpu, kByVram, kByPcie, kByTier + t
     // tier t's share: group g = the expert in its slot g2_slot[t][g], entries g2_ent[t][g2_start[t][g] ..)
     const int NT = d.n_tiers;
@@ -133,26 +134,23 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         return -1;
     };
     // the distinct experts in routing order, each one's entries chained: distinct[q] its first entry, next_of[i] the
-    // entry after i of the same expert (-1 after its last); an id out of range is an entry of its own (the jobs
-    // refuse it)
+    // entry after i of the same expert (-1 after its last)
     int64_t distinct[kMaxWindowEntries];
     int16_t next_of[kMaxWindowEntries];
     int nd = 0;
     for (int64_t i = 0; i < n; ++i) {
         next_of[i] = -1;
-        const int32_t e = ids[i];
-        int16_t* last = e >= 0 && e < d.n_expert ? &d.last_of[(size_t) e] : nullptr;   // its entry so far
-        if (last == nullptr || *last < 0) distinct[nd++] = i;
-        else next_of[*last] = (int16_t) i;
-        if (last != nullptr) *last = (int16_t) i;
+        int16_t& last = d.last_of[(size_t) ids[i]];   // its entry so far
+        if (last < 0) distinct[nd++] = i;
+        else next_of[last] = (int16_t) i;
+        last = (int16_t) i;
     }
-    for (int q = 0; q < nd; ++q)   // (all -1 again for the next layer)
-        if (const int32_t e = ids[distinct[q]]; e >= 0 && e < d.n_expert) d.last_of[(size_t) e] = -1;
+    for (int q = 0; q < nd; ++q) d.last_of[(size_t) ids[distinct[q]]] = -1;   // (all -1 again for the next layer)
     // The tiers take this layer's shares only when the layer's misses are big enough that the CPU would need longer
     // for all of them than their round trip (~100 us: ~4 MB of experts at the pool's ~45 GB/s); otherwise they would
     // only add their latency.  Their rows reach the main GPU through the sink.
-    GpuPlanSink* const S2 = NT > 0 && d.plan != nullptr && d.plan->tier_flag[0] != nullptr ? d.plan : nullptr;
-    d.tier_used = false;
+    GpuPlanSink* const S2 = NT > 0 && plan.tier_flag[0] != nullptr ? &plan : nullptr;
+    bool tier_used = false;
     int8_t tier_q[kMaxWindowEntries];    // per distinct expert: its tier, or -1
     int32_t slot_q[kMaxWindowEntries];   // and its slot there
     for (int q = 0; q < nd; ++q) tier_q[q] = -1;
@@ -161,7 +159,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         bool only_there = false;   // an expert only in a tier's VRAM (--second-gpu-pin-gib): no other device has it
         for (int q = 0; q < nd; ++q) {
             const int32_t e = ids[distinct[q]];
-            if (e < 0 || e >= d.n_expert || in_vram(e)) continue;
+            if (in_vram(e)) continue;
             miss_bytes += lay.blob_bytes(d.layer);
             tier_q[q] = (int8_t) tier_of(e, slot_q[q]);
             if (tier_q[q] >= 0) {
@@ -169,16 +167,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 only_there = only_there || !d.src->in_ram(d.layer, e);
             }
         }
-        d.tier_used = tier_bytes > 0 && (only_there || miss_bytes >= d.tier_min_bytes);
-        if (tier_bytes > 0 && !d.tier_used) ++d.tier_skipped;
+        tier_used = tier_bytes > 0 && (only_there || miss_bytes >= d.tier_min_bytes);
+        if (tier_bytes > 0 && !tier_used) ++d.tier_skipped;
     }
-    auto on_tier_now = [&](int q) { return d.tier_used && tier_q[q] >= 0; };
-    GpuPlanSink* P = d.plan != nullptr && d.plan->pcie && n <= d.plan->cap ? d.plan : nullptr;
+    auto on_tier_now = [&](int q) { return tier_used && tier_q[q] >= 0; };
+    GpuPlanSink* P = plan.pcie && n <= plan.cap ? &plan : nullptr;
     int nmiss = 0;
-    for (int q = 0; q < nd; ++q) {
-        const int32_t e = ids[distinct[q]];
-        if (e >= 0 && e < d.n_expert && !in_vram(e) && !on_tier_now(q)) ++nmiss;
-    }
+    for (int q = 0; q < nd; ++q)
+        if (!in_vram(ids[distinct[q]]) && !on_tier_now(q)) ++nmiss;
     const bool pcie_ok = P != nullptr && d.pcie_num > 0 && d.src->layer_mapped(d.layer);
     const int m = pcie_ok ? (nmiss * d.pcie_num) >> kPcieShareBits : 0;
     int miss_rank = 0, fetches = 0;
@@ -188,27 +184,25 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const int64_t i0 = distinct[q];
         const int32_t e = ids[i0];
         int32_t kd = kByCpu;
-        if (e >= 0 && e < d.n_expert) {
-            if (in_vram(e)) {
-                kd = kByVram;
-            } else if (on_tier_now(q)) {
-                const int t = tier_q[q];
-                kd = kByTier + t;
-                g2_slot[t][n2g[t]] = slot_q[q];
-                g2_start[t][n2g[t]++] = n2e[t];
-                for (int64_t i = i0; i >= 0; i = next_of[i]) g2_ent[t][n2e[t]++] = (int32_t) i;
-            } else {
-                if (pcie_ok && miss_rank >= nmiss - m && fetches < P->staging_cap && fetches < kMaxPcieGroups) {
-                    const uint8_t* src = d.src->blob(d.layer, e);
-                    if (src != nullptr && d.src->pinned(d.layer, e)) {
-                        kd = kByPcie;
-                        dma_src[fetches] = src;
-                        pcie_i0[fetches] = i0;
-                        ++fetches;
-                    }
+        if (in_vram(e)) {
+            kd = kByVram;
+        } else if (on_tier_now(q)) {
+            const int t = tier_q[q];
+            kd = kByTier + t;
+            g2_slot[t][n2g[t]] = slot_q[q];
+            g2_start[t][n2g[t]++] = n2e[t];
+            for (int64_t i = i0; i >= 0; i = next_of[i]) g2_ent[t][n2e[t]++] = (int32_t) i;
+        } else {
+            if (pcie_ok && miss_rank >= nmiss - m && fetches < P->staging_cap && fetches < kMaxPcieGroups) {
+                const uint8_t* src = d.src->blob(d.layer, e);
+                if (src != nullptr && d.src->pinned(d.layer, e)) {
+                    kd = kByPcie;
+                    dma_src[fetches] = src;
+                    pcie_i0[fetches] = i0;
+                    ++fetches;
                 }
-                ++miss_rank;
             }
+            ++miss_rank;
         }
         kind[q] = kd;
     }
@@ -258,12 +252,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                                                                                    // beside the CPU's
                                                                                                    // work
     }
-    const bool skip_gpu_rows = d.plan != nullptr && d.plan->host_rows_only;
     const auto c1 = std::chrono::steady_clock::now();
     // the gate/up activations: the window's router wrote them as Q8_K rows when the layer takes those
-    const uint8_t* xk = d.plan != nullptr ? d.plan->xk : nullptr;
+    const uint8_t* xk = plan.xk;
     auto nact = [&](int64_t t) -> const void* {
-        return xk != nullptr ? xk + (size_t) t * (size_t) d.plan->xk_stride
+        return xk != nullptr ? xk + (size_t) t * (size_t) plan.xk_stride
                              : d.nact_multi.data() + (size_t) t * kNativeActBytes;
     };
     const int64_t W = lay.fmt[(size_t) d.layer].n_embd;            // a row's width: the experts' input and output
@@ -274,27 +267,18 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             native_quant_act(lay.fmt[(size_t) d.layer], x_f + (size_t) t * W,
                              d.nact_multi.data() + (size_t) t * kNativeActBytes);
     const auto c2 = std::chrono::steady_clock::now();
-    for (int64_t i = 0; i < n; ++i)
-        if (ids[i] < 0 || ids[i] >= d.n_expert) {
-            d.failed = true;
-            d.fail = "a routed expert id is out of range";
-            d.fail_layer = d.layer;
-            d.fail_expert = ids[i];
-            return;
-        }
     // a job an expert the CPU computes, in routing order, its entries the tokens routed to it
     int njobs = 0;
     for (int q = 0; q < nd; ++q) {
         const int64_t i0 = distinct[q];
         const int32_t kd = kind[q];
-        if (kd != kByCpu) {   // a GPU computes these entries (a VRAM hit, a PCIe read, a GPU tier)
+        if (kd != kByCpu) {   // a GPU computes these entries (a VRAM hit, a PCIe read, a GPU tier): it writes their
+                              // rows
             for (int64_t i = i0; i >= 0; i = next_of[i]) {
                 if (kd == kByVram) ++d.cache_hits;
-                if (kd >= kByTier) {   // its rows are that tier's to write
+                if (kd >= kByTier) {
                     ++d.tier_entries;
                     ++d.tiers[kd - kByTier].entries;
-                } else if (!skip_gpu_rows) {
-                    std::memset(out + (size_t) i * W, 0, (size_t) W * sizeof(float));
                 }
             }
             continue;

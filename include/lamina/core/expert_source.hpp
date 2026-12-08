@@ -118,8 +118,6 @@ struct GpuPlanSink {
     void* ctx = nullptr;
     /// How a PCIe group reaches the GPU: but by DMA (`fetch`), `ptr2` holds the arena's device alias.
     PcieMode pcie_mode = PcieMode::Dma;
-    /// The GPU reads only the rows it did not compute, so the pool leaves the GPU's rows of `out` unwritten.
-    bool host_rows_only = false;
     /// The GPU tiers' shares of this token group (mapped; null without a tier): their entries, tier by tier,
     /// [n, each tier's end (kTierListHeader words so far), entries], and per tier the flag its graph raises to `ring`
     /// once its rows are in `out`, which the main GPU waits for.  The pool raises a tier's flag itself when that tier
@@ -169,8 +167,9 @@ struct ExpertDispatch {
     std::vector<uint8_t> nact_multi;
     std::vector<lamina::kernels::cpu::ExpertJobMulti> jobs_multi;
     std::vector<int16_t> last_of;
-    /// The verify window's PCIe share; `pcie_num` / kPcieShareOne of each layer's distinct missed experts (the last
-    /// ones in routing order) are read by the GPU over PCIe.
+    /// The verify window's plan (required: a window without one is refused), its PCIe share: `pcie_num` /
+    /// kPcieShareOne of each layer's distinct missed experts (the last ones in routing order) read by the GPU over
+    /// PCIe.
     GpuPlanSink* plan = nullptr;
     int pcie_num = 0;
     int64_t pcie_experts = 0;                                   ///< distinct experts the GPU read
@@ -202,7 +201,6 @@ struct ExpertDispatch {
     int n_tiers = 0;
     int64_t tier_entries = 0;      ///< routed entries the tiers served, all of them
     int64_t tier_skipped = 0;      ///< layers the CPU took the tiers' shares of (it was quicker)
-    bool tier_used = false;        ///< this layer's decision
     uint64_t tier_min_bytes = 0;   ///< a layer's miss bytes from which the tiers take their shares
     std::string tier_err;          ///< `fail` points here when a tier's GPU failed
     /// Set when the dispatch could not produce an answer.  The window's ring has no error channel, so this is
@@ -221,7 +219,7 @@ struct ExpertDispatch {
 
 /// The pool for a verify window of `n_tok` tokens.  `x_f` is (n_tok, n_embd), `ids` (n_tok, k) and
 /// `out` (n_tok * k, n_embd).  Each distinct missed expert is computed once for all the tokens routed to it;
-/// resident experts' rows are the main GPU's (zeroed, or left unwritten with `GpuPlanSink::host_rows_only`), and each
+/// resident experts' rows are the main GPU's (left unwritten: it reads its own from VRAM), and each
 /// GPU tier writes its share's rows itself, after this returns (`GpuPlanSink::tier_flag`).
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out);
