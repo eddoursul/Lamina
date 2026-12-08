@@ -1844,7 +1844,7 @@ int FlashEngine::make_tiers() {
         if (!ok) return 1;
     }
     // the GPU tiers rank after the main GPU's on the same counts, each after the ones before it; the last decays them
-    auto adapt = [&]() -> bool {
+    auto adapt = [&](std::string& adapt_err) -> bool {
         const bool tiers_adapt = tier2.on() && !o.no_second_gpu_adapt;
         if (!tier.adapt(drive.d.usage, adapt_err, !tiers_adapt)) return false;
         if (!tiers_adapt) return true;

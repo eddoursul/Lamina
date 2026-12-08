@@ -953,7 +953,7 @@ int ServeLoop::decode(Request& rq) {
         if (s == DecodeRound::Step::Go) continue;
         if (s == DecodeRound::Step::Failed) {
             using Fail = DecodeRound::Fail;
-            if (dr.fail == Fail::Adapt) report("an adaptive refill failed");
+            if (dr.fail == Fail::Adapt) report("an adaptive refill failed: " + drive.adapt_err);
             else if ((dr.fail == Fail::Run || dr.fail == Fail::Pool) && drive.d.failed && drive.d.fail)
                 report(drive.d.fail);
             else report(err);

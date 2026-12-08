@@ -187,7 +187,6 @@ public:
     int64_t stay1 = 0;
     int64_t stay2 = 0;   // the slots below which the GPUs' experts stay there
     std::vector<int32_t> profile_rank;
-    std::string adapt_err;
     Fills fills_in_flight;   // the profile's (last: waited for before any cache or the arena goes)
 
     bool ram_fits(uint64_t arena_bytes);
