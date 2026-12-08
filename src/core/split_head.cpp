@@ -60,7 +60,9 @@ bool SplitHead::init(int device, const NativeHead& head, int head_device, int64_
                         xq_.alloc(lamina::kernels::native_q8_1_bytes((int) n_in, max_t)) &&
                         xil_.alloc(lamina::kernels::native_q8_1_il_bytes((int) n_in, max_t)) &&
                         scratch_.alloc(lamina::kernels::argmax_rows_scratch_bytes(max_t)));
-    run("buffers", cudaMemset(scratch_, 0, lamina::kernels::argmax_rows_scratch_bytes(max_t)));
+    // (on the head's stream, which its kernels read the scratch on: the legacy stream's zeroing is not ordered with it)
+    run("buffers", cudaMemsetAsync(scratch_, 0, lamina::kernels::argmax_rows_scratch_bytes(max_t), s_));
+    run("buffers", cudaStreamSynchronize(s_));
     made("mapped", h_in_.alloc(T * (size_t) n_in * 4, pm) && h_hand_.alloc(64, pm) && h_done_.alloc(64, pm) &&
                        h_idx_.alloc(T * 4 + 64, pm) && h_val_.alloc(T * 4 + 64, pm) && h_bad_.alloc(T * 4 + 64, pm) &&
                        h_logits_.alloc(T * (size_t) rows_ * 4, pm));
