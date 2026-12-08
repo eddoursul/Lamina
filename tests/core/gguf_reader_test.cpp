@@ -3,6 +3,7 @@
 //
 //   * the type table: every id ggml knows named and sized as ggml_type_name, ggml_blck_size and ggml_type_size say
 //     (with LAMINA_GGUF_TEST_GGML: the build's ggml), the forks' ids too; the ids ggml removed named and unsized
+//   * a layer's tensor names (block_name.hpp): built, and taken apart as blk., digits and a dot alone
 //   * the errors name the file: a bad magic, a truncated header, an empty file, a missing one, a split model's bad
 //     shard; a header read without a file (gguf_header_length) names none
 //   * the header's refusals as llama.cpp's gguf: a key twice
@@ -19,6 +20,7 @@
 //   * a qwen4exp file's merged weights listed by their halves (split_merged), a later shard's by the first's rows
 #include "gguf_fixture.hpp"
 
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 
 #include <algorithm>
@@ -150,6 +152,19 @@ void type_table() {
                                                " types named and sized as ggml does" +
                                                (differ.empty() ? "" : ", not:" + differ));
 #endif
+}
+
+void block_names() {
+    std::printf("a layer's tensor names\n");
+    std::string_view rest;
+    check(lamina::block_name(12, "attn_q.weight") == "blk.12.attn_q.weight" &&
+              lamina::block_layer("blk.12.attn_q.weight", &rest) == 12 && rest == "attn_q.weight",
+          "blk.12.attn_q.weight built and taken apart");
+    bool refused = true;
+    for (const char* name : {"blk.5x.attn_q.weight", "blk.-1.attn_q.weight", "blk..attn_q.weight", "blk.5",
+                             "blk.99999999999999999999.attn_q.weight", "output.weight", "xblk.5.attn_q.weight"})
+        refused = refused && lamina::block_layer(name) == -1;
+    check(refused, "no layer in blk.5x., blk.-1., blk.., blk.5 alone, a number past int64, output.weight, xblk.5.");
 }
 
 void errors_name_the_file(const fs::path& dir) {
@@ -555,6 +570,7 @@ void merged_weights(const fs::path& dir) {
 int main() {
     TempDir dir;
     type_table();
+    block_names();
     errors_name_the_file(dir.path);
     header_refusals(dir.path);
     scalar_tensor(dir.path);
