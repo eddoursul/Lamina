@@ -348,6 +348,10 @@ private:
     bool lacks(const Seq& s) const;
     int64_t ahead_from(const Seq& s) const;
     uint64_t ahead_need(const Seq& s, int64_t from) const;
+    /// The bytes a file (null: none yet) grows by with the cells [from, cells) and the checkpoints of `ckpts` it has
+    /// no slot for; `block`, where given: those cells' blocks' bytes.
+    uint64_t file_growth(const DiskFile* had, const std::vector<Ckpt>& ckpts, int64_t from, int64_t cells,
+                         uint64_t* block = nullptr) const;
     /// The bytes of the files written ahead of the conversations parked in RAM; and those files gone, the most recently
     /// used conversation's first, while `over(freed)` holds (`freed`: their bytes so far, which it returns).
     uint64_t ahead_files() const;

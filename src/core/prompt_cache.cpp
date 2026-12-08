@@ -159,11 +159,18 @@ int64_t SequenceCache::ahead_from(const Seq& s) const {
 }
 
 uint64_t SequenceCache::ahead_need(const Seq& s, int64_t from) const {
+    return file_growth(s.file.get(), s.ckpts, from, s.kv_cells);
+}
+
+uint64_t SequenceCache::file_growth(const DiskFile* had, const std::vector<Ckpt>& ckpts, int64_t from, int64_t cells,
+                                    uint64_t* block) const {
     const DiskFile none;
-    const DiskFile& had = s.file ? *s.file : none;
+    const DiskFile& f = had != nullptr ? *had : none;
     size_t fresh = 0;
-    for (const Ckpt& c : s.ckpts) fresh += had.slot(c.pos) == nullptr;
-    return disk_->growth(had, from, disk_->size_of(from, s.kv_cells, kv_unit(), range_bytes()), fresh);
+    for (const Ckpt& c : ckpts) fresh += f.slot(c.pos) == nullptr;
+    const uint64_t bytes = disk_->size_of(from, cells, kv_unit(), range_bytes());   // (its blocks, whole pages each)
+    if (block != nullptr) *block = bytes;
+    return disk_->growth(f, from, bytes, fresh);
 }
 
 Seq* SequenceCache::ahead_next() {
@@ -349,13 +356,9 @@ void SequenceCache::park_on_disk(int64_t keep_upto) {
     take_chain(s, keep_upto, L, has_end);
     // What a file the sequence came back with lacks: its cells from where it no longer holds them (the blocks past
     // there go), the checkpoints without a slot; without one, all of it.
-    const DiskFile none;
-    const DiskFile& had = live_.file ? *live_.file : none;
-    const int64_t unit = kv_unit(), from = std::min<int64_t>(had.cells, L) / unit * unit;
-    const uint64_t block = disk_->size_of(from, L, unit, range_bytes());   // (its blocks, whole pages each)
-    size_t fresh = 0;
-    for (const Ckpt& c : s.ckpts) fresh += had.slot(c.pos) == nullptr;
-    const uint64_t need = disk_->growth(had, from, block, fresh);
+    const int64_t unit = kv_unit(), from = std::min<int64_t>(live_.file ? live_.file->cells : 0, L) / unit * unit;
+    uint64_t block = 0;
+    const uint64_t need = file_growth(live_.file.get(), s.ckpts, from, L, &block);
     // the room made while its file counts as the session's; then the file moves to the parked copy, the slots of the
     // checkpoints the live sequence keeps going with it, and the cap's checkpoints free theirs
     const bool room = disk_room(need, &live_);
