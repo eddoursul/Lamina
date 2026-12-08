@@ -1163,8 +1163,18 @@ MtpPromptKv MtpDrafter::prompt_kv() {
     k.v_proj = q8("self_attn.v_proj.weight");
     k.k_norm = f32("self_attn.k_norm.weight");
     k.kv = &st_;
-    k.first_cell = (window_ > 0 && prompt_len_ > 0) ? prompt_len_ - window_ - 64 : 0;
+    k.first_cell = first_cell();
     return k;
+}
+
+int64_t MtpDrafter::first_cell() const { return (window_ > 0 && prompt_len_ > 0) ? prompt_len_ - window_ - 64 : 0; }
+
+void MtpDrafter::set_prompt(int64_t reused, int64_t n) {
+    prompt_len_ = n;
+    const int64_t first = first_cell();
+    if (first <= reused) return;
+    qsa_state_zero_cells(st_, *g_, reused, first, cs_);
+    cudaStreamSynchronize(cs_);   // (ahead of the prompt path's and the prompt cache's streams)
 }
 
 uint64_t MtpDrafter::tensor_bytes(const void* p) const {

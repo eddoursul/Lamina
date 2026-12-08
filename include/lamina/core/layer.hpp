@@ -82,6 +82,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because the attention reads whatever the selection names.
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
+/// Zeroes the cells [lo, hi) of the state's K/V pools (not the indexer's pooled keys; cells an elastic state has
+/// mapped), as a fresh sequence's.
+void qsa_state_zero_cells(const QsaState& st, const ModelGeometry& g, int64_t lo, int64_t hi, void* stream);
 /// A state for the batched prompt path on another GPU (prefill/split.hpp), carved from `base`: the K/V pools
 /// for cells [first_page * page_size, max_cells) (the page table maps logical page p >= first_page to p - first_page,
 /// the pages before it to the first), with `indexer` the indexer's tail, spare key, pooled keys (for all max_cells)

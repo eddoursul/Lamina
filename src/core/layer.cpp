@@ -443,6 +443,31 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     cudaMemsetAsync(st.idx_block_pos, 0, sizeof(int32_t), cs);
 }
 
+void qsa_state_zero_cells(const QsaState& st, const ModelGeometry& g, int64_t lo, int64_t hi, void* stream) {
+    // [page][kv_head][page_size] rows with an identity page table: the whole pages one range of each array, a page the
+    // range cuts a run of rows for each KV head
+    const QsaShapes s = qsa_shapes(g);
+    cudaStream_t cs = (cudaStream_t) stream;
+    const int64_t ps = s.page_size, p0 = (lo + ps - 1) / ps, p1 = hi / ps;
+    for (const KvArray& a : qsa_kv_arrays(st, g)) {
+        uint8_t* const base = (uint8_t*) a.data;
+        const uint64_t page = (uint64_t) (s.n_head_kv * ps) * a.row_bytes;
+        const auto cut = [&](int64_t c0, int64_t c1) {   // cells of one page
+            if (c1 > c0)
+                cudaMemset2DAsync(base + (uint64_t) (c0 / ps) * page + (uint64_t) (c0 % ps) * a.row_bytes,
+                                  (size_t) ((uint64_t) ps * a.row_bytes), 0,
+                                  (size_t) ((uint64_t) (c1 - c0) * a.row_bytes), (size_t) s.n_head_kv, cs);
+        };
+        if (p0 > p1) {   // inside one page
+            cut(lo, hi);
+            continue;
+        }
+        cut(lo, p0 * ps);
+        if (p1 > p0) cudaMemsetAsync(base + (uint64_t) p0 * page, 0, (size_t) ((uint64_t) (p1 - p0) * page), cs);
+        cut(p1 * ps, hi);
+    }
+}
+
 uint64_t qsa_kv_cell_bytes(const ModelGeometry& g, KvFormat kv) {
     uint64_t n = 0;
     for (const uint64_t b : kv_row_bytes(kv, (uint64_t) g.head_dim)) n += b;

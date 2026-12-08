@@ -564,7 +564,7 @@ int ServeLoop::request(const std::string& line) {
                 ddump.put_meta((int32_t) (p0 + t), (int32_t) rq.ids[(size_t) (p0 + t)], -1, nullptr, 0);
         };
     }
-    mtp.set_prompt_len(rq.n);
+    if (use_mtp) mtp.set_prompt(rq.reuse, rq.n);
     // ---- the rest of the prompt, [reuse, n - 1): its batched part, the checkpoints on the way
     // (prompt_plan.hpp)
     rq.plan = plan_prompt(

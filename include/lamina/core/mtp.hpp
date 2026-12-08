@@ -63,7 +63,7 @@ struct MtpPromptKv {
     const void *k_proj = nullptr, *v_proj = nullptr;           ///< Q8_0 [n_head_kv * head_dim, n_embd]
     const float* k_norm = nullptr;                             ///< [head_dim]
     QsaState* kv = nullptr;                                    ///< the layer's K/V cells
-    int64_t first_cell = 0;                                    ///< cells before it the window never reaches again
+    int64_t first_cell = 0;                                    ///< cells before it zeroed, not computed (set_prompt)
 
     /// Each weight above, a reference to its pointer, given to `f` in one order: the list the prompt split's copies
     /// of them and the prompt path's check go by (a weight added above is added here)
@@ -119,8 +119,11 @@ public:
     /// layer's K/V and buffers for up to `max_t` rows.  Call before the VRAM expert tier is sized: this takes ~0.9 GB.
     bool load(const std::string& path, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
               int64_t window = 32768);
-    /// The prompt's length: the prompt's K/V skip the cells the attention window can never reach again.
-    void set_prompt_len(int64_t n) { prompt_len_ = n; }
+    /// The prompt: cells [reused, n).  Its K/V skip the cells the request's attention window never reaches (prompt_kv's
+    /// first_cell); the loaded layer's cells there are zeroed instead: a prompt cache keeps them with a conversation's,
+    /// and a later request continued inside the prompt reads them (zeros pass the drafts the cells would, what another
+    /// conversation left there fewer).
+    void set_prompt(int64_t reused, int64_t n);
     /// The request's sampling.  A sampled one (a temperature above 0, no penalties) keeps its drafts by their chance
     /// to pass under the number each position is drawn with (core/draft_pass.hpp, `draft`'s `min_p`); the draft
     /// stays the layer's likeliest token.  LAMINA_DRAFT_PASS=0: by their probability, as a greedy request's.
@@ -298,6 +301,7 @@ private:
     DeviceBuffer proxy_scratch_;
     int64_t window_ = 0;   // attention over the last window_ cells (0 = every cell)
     int64_t prompt_len_ = 0;
+    int64_t first_cell() const;   ///< the prompt's first cell the request's window reaches (with a margin), or 0
     float* probs_ = nullptr;
     uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' and row_top_prob_split's partials and counters
     uint8_t* top_scratch_ = nullptr;

@@ -839,11 +839,11 @@ int FlashEngine::load_drafter() {
                 std::fprintf(stderr, "lamina: %s\n", e.c_str());
                 return 1;
             }
-        if (!rv.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
         if (!rv.mtp.empty() && !mtp.load(rv.mtp, g, ss, o.max_window(), err, o.mtp_window)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
+        if (!rv.mtp.empty()) mtp.set_prompt(0, (int64_t) o.tokens.size());
     } else if (o.serve && !flash_next) {
         std::fprintf(stderr, "lamina: WARNING: no drafter (--no-mtp): every verify window holds one token, or prompt "
                              "lookup's drafts (--spec-lookup), and generation is slower\n");
