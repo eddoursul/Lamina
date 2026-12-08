@@ -26,7 +26,7 @@ bool end_capture(cudaStream_t s, bool recorded, cudaGraphExec_t& exec, const std
 /// its reason in `err`) and the capture ended (end_capture).  An exception the recording throws (a kernel wrapper's
 /// refused argument or CUDA error) is its failure, `err` "<what>: <its message>", and the capture is ended all the
 /// same: a stream left capturing refuses its owner's next sync, and the error that leaves behind is the next launch
-/// check's.
+/// check's.  Another (run_owned's Fatal, the run's end) goes on once the capture is ended.
 template <class Record>
 bool capture_graph(cudaStream_t s, cudaGraphExec_t& exec, const std::string& what, std::string& err, Record&& record,
                    const std::string& dump = {}) {
@@ -41,6 +41,10 @@ bool capture_graph(cudaStream_t s, cudaGraphExec_t& exec, const std::string& wha
         recorded = record();
     } catch (const std::exception& e) {
         err = what + ": " + e.what();
+    } catch (...) {
+        std::string ended;
+        end_capture(s, false, exec, what, ended, dump);
+        throw;
     }
     return end_capture(s, recorded, exec, what, err, dump);
 }

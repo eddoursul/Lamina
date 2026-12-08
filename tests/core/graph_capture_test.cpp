@@ -1,9 +1,11 @@
 // tests/core/graph_capture_test.cpp - end_capture (graph_capture.hpp): a capture ended into a graph that runs; a failed
 // recording's capture ended and dropped, its reason kept; a capture a refused call invalidated, and a stream that was
-// not capturing, reported as the end's failure.  capture_graph: a recording that runs, one that fails, and one that
-// throws (a kernel wrapper's refusal), its capture ended all the same.  After each failure no error left for the next
-// launch's check, and the stream capturing again.  A GPU, well under a second; no device: skipped (77).
+// not capturing, reported as the end's failure.  capture_graph: a recording that runs, one that fails, one that
+// throws (a kernel wrapper's refusal), its capture ended all the same, and one that throws run_owned's Fatal, which
+// goes on once the capture is ended.  After each failure no error left for the next launch's check, and the stream
+// capturing again.  A GPU, well under a second; no device: skipped (77).
 #include "lamina/core/graph_capture.hpp"
+#include "lamina/core/run_owned.hpp"
 
 #include <cuda_runtime.h>
 
@@ -122,6 +124,22 @@ int main() {
         });
         check(!r && x == nullptr && err == "a memset: an argument refused" && clean(s),
               "capture_graph: a recording that throws fails with its message (" + err + "), the capture ended");
+    }
+    {
+        err.clear();
+        cudaGraphExec_t x = nullptr;
+        constexpr int kCode = 3;
+        int code = 0;
+        try {
+            capture_graph(s, x, "a memset", err, [&]() -> bool {
+                cudaMemsetAsync(d, 1, kBytes, s);
+                throw lamina::core::Fatal{kCode};
+            });
+        } catch (const lamina::core::Fatal& end) {
+            code = end.code;
+        }
+        check(code == kCode && x == nullptr && clean(s),
+              "capture_graph: run_owned's Fatal goes on to the run's end, the capture ended first");
     }
     err.clear();
     check(runs(s, d, kValue + 1, err) && err.empty(), "the stream captures again after them");
