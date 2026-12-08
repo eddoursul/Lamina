@@ -158,8 +158,8 @@ private:
     Stream stream_;
     // the batches in flight, oldest first: a ring of events, each with the moves sent when it was recorded
     static constexpr int kBatches = 64;
-    // bounds outstanding copy batches so the enqueue can never
-    // block the host thread that launches the second GPU's graphs
+    // a guarded tier's batches in flight at most: an enqueue never blocks the host thread that launches the second
+    // GPU's graphs
     static constexpr size_t kMaxFlying = 2;
     Event evs_[kBatches];
     size_t batch_sent_[kBatches] = {};

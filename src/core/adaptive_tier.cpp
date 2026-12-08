@@ -18,6 +18,13 @@ namespace {
 // (kUpperFirst); a swap's candidate is used kMargin more than its victim
 constexpr float kMinUse = 2.0f, kLowerShare = 0.5f, kUpperFirst = -1.0f, kMargin = 1.5f;
 
+// the copies: the measured rate a running average keeping 0.8 of its last value; a byte budget's pump sends 64 KiB at
+// least, whole pages but a blob's end; a batch is timed from 256 KiB (by bytes) or 4 copies (paced), below which its
+// start and end dominate
+constexpr double kRateKeep = 0.8;
+constexpr uint64_t kMinPumpBytes = 64u << 10, kTimedBytes = 256u << 10, kPage = 4096;
+constexpr size_t kTimedCopies = 4;
+
 // candidates the most used first, victims the least used first; ties by expert where the moves must be deterministic
 struct ByUse {
     bool most_first, deterministic;
@@ -141,7 +148,7 @@ bool AdaptiveTier::time_begin(bool worth) {
     if (timed_ > 0 && cudaEventQuery(t1_) == cudaSuccess && cudaEventElapsedTime(&took, t0_, t1_) == cudaSuccess &&
         took > 0) {
         const double r = (double) timed_ / (double) took;
-        rate_ = rate_ > 0 ? 0.8 * rate_ + 0.2 * r : r;
+        rate_ = rate_ > 0 ? kRateKeep * rate_ + (1.0 - kRateKeep) * r : r;
         timed_ = 0;
     }
     return worth && timed_ == 0 && cudaEventRecord(t0_, stream_) == cudaSuccess;
@@ -157,7 +164,7 @@ bool AdaptiveTier::end_batch(bool timed, uint64_t bytes, std::string& err) {
         }
         timed_ = bytes;
     }
-    // the pump-side kMaxFlying cap makes this ring-full overwrite path unreachable
+    // (a guarded tier's kMaxFlying cap keeps the ring from filling)
     if (flying_ < kBatches) ++flying_;
     const int i = (first_ + flying_ - 1) % kBatches;
     batch_sent_[i] = sent_;
@@ -200,16 +207,16 @@ bool AdaptiveTier::begin_batch(bool worth, bool& timed, std::string& err) {
 }
 
 bool AdaptiveTier::pump_bytes(uint64_t bytes, std::string& err) {
-    if (!room_to_send() || sent_ >= staged_ || bytes < (64u << 10)) return true;
+    if (!room_to_send() || sent_ >= staged_ || bytes < kMinPumpBytes) return true;
     OnDevice on(dev_, dev_ >= 0);
     bool timed = false;
-    if (!begin_batch(bytes >= (256u << 10), timed, err)) return false;
+    if (!begin_batch(bytes >= kTimedBytes, timed, err)) return false;
     uint64_t done = 0;
     while (sent_ < staged_ && done < bytes) {
         const Move& m = queued_[sent_];
         const uint64_t blob = bytes_of(m);
         uint64_t n = std::min(bytes - done, blob - off_);
-        if (off_ + n < blob) n &= ~(uint64_t) 4095;   // whole pages, but the blob's end
+        if (off_ + n < blob) n &= ~(kPage - 1);   // whole pages, but the blob's end
         if (n == 0) break;
         const Copied c = copy(m, off_, n, err);
         if (c == Copied::failed) return false;
@@ -236,8 +243,8 @@ bool AdaptiveTier::pump(uint64_t budget, uint64_t& sent, std::string& err) {
     }
     if (n == 0) return true;
     OnDevice on(dev_, dev_ >= 0);
-    bool timed = false;   // (a batch of a few copies: its start and end dominate)
-    if (!begin_batch(n >= 4, timed, err)) return false;
+    bool timed = false;
+    if (!begin_batch(n >= kTimedCopies, timed, err)) return false;
     // the copies are only submitted by send() below, so evicting after queueing one keeps the resident out of the
     // table before its slot is written; a blocked copy leaves its move queued, its resident in place
     uint64_t sub = 0;
@@ -422,12 +429,10 @@ bool AdaptiveTier::pump_all(std::string& err) {
     return pump_bytes(UINT64_MAX, err);
 }
 
-// Retires the batches whose events have landed: advances the ring and raises `landed_` to the highest moves-sent index
-// among them.  **IT DOES NOT RETURN IT**: the pumps retire batches too (for their staging blocks and the kMaxFlying
-// cap), and when they discarded the index a batch landing just before a pump was never admitted.  Its 96 evicted
-// residents stayed empty and, with an update waiting for the previous one's (burst), the tier never ranked again: a
-// session past that point decoded on a frozen cache (edit 69 tok/s at 35%
-// hits instead of 136 at 79%, Ryzen 9 5950X + RTX 3090, 12 pool workers).
+// Retires the batches whose events have landed: advances the ring, frees their staging blocks and raises `landed_` to
+// the highest moves-sent index among them.  The pumps retire batches too (for their staging blocks and the kMaxFlying
+// cap), so the index is kept in `landed_` for apply_pending whoever retired the batch: a landed move never admitted
+// would leave its evicted resident's slot empty, and an update waiting for the last one's moves would never rank again.
 void AdaptiveTier::retire() {
     for (; flying_ > 0 && cudaEventQuery(evs_[first_]) == cudaSuccess; first_ = (first_ + 1) % kBatches, --flying_) {
         for (const size_t blk : batch_stage_[first_]) stage_free_.push_back(blk);   // its copies have read the blocks
