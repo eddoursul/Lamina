@@ -1499,7 +1499,7 @@ void Engine::cross(Rows& R, int T, int v) {
         seg_cut(sg);
     }
     carry(there);
-    if (capturing) CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+    if (capturing) capture_begin(st);
     (void) carry_list(to, v, a.buf);
     a.pack = cross_peer && pull ? from_pack : to_pack;
     if (!cross_peer) CK(cudaMemcpyAsync(a.pack, sat->pin, bytes, cudaMemcpyHostToDevice, st));

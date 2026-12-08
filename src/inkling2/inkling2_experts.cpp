@@ -433,7 +433,7 @@ void Engine::moe_cut(int v, int T) {
         seg_cut(sg);
     }
     moe_host(v, T);
-    if (capturing) CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+    if (capturing) capture_begin(st);
 }
 
 int Engine::bell_wait() {

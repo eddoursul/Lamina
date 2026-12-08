@@ -186,12 +186,14 @@ inline void capture_abandon(cudaStream_t s) {
     }
     (void) cudaGetLastError();
 }
-/// `record()`'s work on `s` captured (in `mode`) and instantiated (graph_end); an exception out of it ends the capture
-/// first (capture_abandon) and goes on
-template <class Record>
-cudaGraphExec_t graph_capture(cudaStream_t s, Record&& record,
-                              cudaStreamCaptureMode mode = cudaStreamCaptureModeThreadLocal) {
-    LAMINA_CK(cudaStreamBeginCapture(s, mode));
+/// A capture on `s` begun, thread-local: the calls a capture refuses (cudaMalloc, cudaFree, syncs) are refused to this
+/// thread alone.  (The global mode refuses them to every thread of the process: another thread's cudaMalloc fails, and
+/// the capture is invalidated with it.)
+inline void capture_begin(cudaStream_t s) { LAMINA_CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal)); }
+/// `record()`'s work on `s` captured (capture_begin) and instantiated (graph_end); an exception out of it ends the
+/// capture first (capture_abandon) and goes on
+template <class Record> cudaGraphExec_t graph_capture(cudaStream_t s, Record&& record) {
+    capture_begin(s);
     try {
         record();
     } catch (...) {

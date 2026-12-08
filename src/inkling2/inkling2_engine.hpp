@@ -114,6 +114,7 @@ using Clock = std::chrono::steady_clock;
 
 #define CK(x) LAMINA_CK(x)
 using lamina::core::capture_abandon;
+using lamina::core::capture_begin;
 using lamina::core::dalloc;
 using lamina::core::dfree;
 using lamina::core::dzero;

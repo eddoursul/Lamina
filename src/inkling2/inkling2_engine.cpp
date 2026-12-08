@@ -1619,7 +1619,7 @@ std::vector<int32_t> Engine::spark_draft(int32_t x, int n, float min_p) {
         if (!use_graphs) {
             launches();
         } else {
-            if (exec == nullptr) exec = graph_capture(st, launches, cudaStreamCaptureModeGlobal);
+            if (exec == nullptr) exec = graph_capture(st, launches);
             CK(cudaGraphLaunch(exec, st));
         }
         CK(cudaStreamSynchronize(st));
@@ -2017,7 +2017,7 @@ bool Engine::forward(const int32_t* tok, int T, int n_head, bool window) {
             cur_segs = &segs;
             capturing = true;
             try {
-                CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+                capture_begin(st);
                 launches(D, T, n_head, p0, !waits);
                 seg_cut(Seg{});   // (the last)
             } catch (...) {       // a recording that throws: the segment it records ended, the ones made dropped
@@ -2069,8 +2069,7 @@ bool Engine::forward(const int32_t* tok, int T, int n_head, bool window) {
         if (n_head > 0) lg_rows = &D;
     } else {
         cudaGraphExec_t& exec = graphs[key];
-        if (exec == nullptr)
-            exec = graph_capture(st, [&] { launches(D, T, n_head, p0, !waits); }, cudaStreamCaptureModeGlobal);
+        if (exec == nullptr) exec = graph_capture(st, [&] { launches(D, T, n_head, p0, !waits); });
         CK(cudaGraphLaunch(exec, st));
         if (n_head > 0) lg_rows = &D;
     }

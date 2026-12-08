@@ -303,7 +303,7 @@ void Engine::seg_end(int fi, int T) {
 
 void Engine::seg_begin() {
     cards_wait();
-    if (capturing) CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+    if (capturing) capture_begin(st);
 }
 
 }   // namespace lamina::inkling2
