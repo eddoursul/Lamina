@@ -4,14 +4,16 @@
 // whole blocks of both its types; with a GPU its bytes on the device with kWeightPad zero bytes after them, and
 // upload_parallel's copies, the weights one after another in the arena's range (WeightArena, where the device has
 // virtual memory management); upload_parallel's and upload_filled's copies through pinned staging and through pageable
-// staging (LAMINA_UPLOAD_PAGEABLE: as where the driver pins no more), a fill's refusal and a fill that throws; the
-// default stream's zeros written first (cudaMemset, dzero) landing before an upload's bytes or a non-blocking stream's
-// copy.  CPU only without a GPU (that part skipped); under a second.
+// staging (LAMINA_UPLOAD_PAGEABLE: as where the driver pins no more), a fill's refusal and a fill that throws,
+// upload_files' pieces of a file and its refusal past the file's end; the default stream's zeros written first
+// (cudaMemset, dzero) landing before an upload's bytes or a non-blocking stream's copy.  CPU only without a GPU (that
+// part skipped); under a second.
 #include "gguf_fixture.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/platform/env.hpp"
+#include "lamina/platform/slice_read.hpp"
 
 #include <cuda_runtime.h>
 
@@ -123,6 +125,34 @@ void check_uploads(const std::string& how) {
     check(!threw && !uploaded && err.find("the pieces") != std::string::npos && filled < kMany / 2,
           how + ": a fill that throws stops upload_filled (" + std::to_string(filled) + " of " + std::to_string(kMany) +
               " filled" + (threw ? ", thrown out" : ", " + err) + ")");
+    cudaFree(d);
+}
+
+/// upload_files on the current device: a file's bytes from an offset in pieces (17 MiB and 3 bytes) back as written,
+/// and a job past the file's end refused with the reader's reason
+void check_file_uploads(const fs::path& dir, const std::string& how) {
+    using lamina::core::FileUpload;
+    using lamina::core::upload_files;
+    constexpr uint64_t kAt = 5, kBig = (17ull << 20) + 3;
+    std::vector<uint8_t> bytes((size_t) (kAt + kBig)), back((size_t) kBig, 0);
+    for (uint64_t j = 0; j < bytes.size(); ++j) bytes[(size_t) j] = piece_byte(9, j);
+    const fs::path path = dir / "pieces.bin";
+    if (std::FILE* f = std::fopen(path.string().c_str(), "wb")) {
+        std::fwrite(bytes.data(), 1, bytes.size(), f);
+        std::fclose(f);
+    }
+    std::string err;
+    lamina::platform::FileAt file;
+    void* d = nullptr;
+    bool ok = file.open(path.string(), false, err) && cudaMalloc(&d, (size_t) kBig) == cudaSuccess &&
+              upload_files({{d, &file, kAt, kBig}}, "the file's pieces", err) &&
+              cudaMemcpy(back.data(), d, back.size(), cudaMemcpyDeviceToHost) == cudaSuccess &&
+              std::memcmp(back.data(), bytes.data() + kAt, (size_t) kBig) == 0;
+    check(ok, how + ": upload_files' bytes" + (err.empty() ? "" : " (" + err + ")"));
+    err.clear();
+    const bool refused = d != nullptr && !upload_files({{d, &file, kAt + 1, kBig}}, "the file's pieces", err);
+    check(refused && !err.empty(), how + ": upload_files refuses a job past the file's end (" + err + ")");
+    file.close();
     cudaFree(d);
 }
 
@@ -324,8 +354,10 @@ int main() {
                   "f32: the values in the arena, 256 bytes aligned");
             check_order();
             check_uploads("pinned staging");
+            check_file_uploads(dir, "pinned staging");
             lamina::platform::set_env("LAMINA_UPLOAD_PAGEABLE", "1");
             check_uploads("pageable staging (as where the driver pins no more)");
+            check_file_uploads(dir, "pageable staging");
             lamina::platform::set_env("LAMINA_UPLOAD_PAGEABLE", "");
             g_owned = nullptr;
         }

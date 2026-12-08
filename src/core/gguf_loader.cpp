@@ -128,23 +128,45 @@ bool upload_pieces(size_t count, uint64_t stage_bytes, const UploadPiece& piece,
     return false;
 }
 
+namespace {
+
+constexpr uint64_t kUploadPiece = 8ull << 20;   // upload_parallel's and upload_files' pieces
+
+/// The jobs' bytes through upload_pieces in pieces of kUploadPiece at most, `fill(job, offset, stage, n, why)`
+/// writing each into the staging
+template <class Job, class Fill>
+bool upload_jobs(const std::vector<Job>& jobs, const Fill& fill, const char* what, std::string& err) {
+    std::vector<std::pair<size_t, uint64_t>> pieces;   // (job, offset)
+    for (size_t j = 0; j < jobs.size(); ++j)
+        for (uint64_t o = 0; o < jobs[j].bytes; o += kUploadPiece) pieces.emplace_back(j, o);
+    return upload_pieces(
+        pieces.size(), kUploadPiece,
+        [&](size_t i, uint8_t* stage, void*& dev, uint64_t& n, std::string& why) {
+            const auto [j, o] = pieces[i];
+            n = std::min(kUploadPiece, jobs[j].bytes - o);
+            dev = (uint8_t*) jobs[j].dev + o;
+            return fill(jobs[j], o, stage, n, why);
+        },
+        what, err);
+}
+
+}   // namespace
+
 // (upstream PR #2673's form: one synchronous cudaMemcpy a matrix took the mapping's faults one at a time, UD-Q4_K_XL's
 // 2,975 MiB of dense matrices in ~1.5-2 s with the file cached)
 bool upload_parallel(const std::vector<Upload>& jobs, const char* what, std::string& err) {
-    constexpr uint64_t PIECE = 8ull << 20;
-    std::vector<std::pair<size_t, uint64_t>> pieces;   // (job, offset)
-    for (size_t j = 0; j < jobs.size(); ++j)
-        for (uint64_t o = 0; o < jobs[j].bytes; o += PIECE) pieces.emplace_back(j, o);
-    return upload_pieces(
-        pieces.size(), PIECE,
-        [&](size_t i, uint8_t* stage, void*& dev, uint64_t& n, std::string&) {
-            const auto [j, o] = pieces[i];
-            n = std::min(PIECE, jobs[j].bytes - o);
-            dev = (uint8_t*) jobs[j].dev + o;
-            std::memcpy(stage, jobs[j].src + o, (size_t) n);
-            return true;
-        },
-        what, err);
+    const auto copy = [](const Upload& u, uint64_t o, uint8_t* stage, uint64_t n, std::string&) {
+        std::memcpy(stage, u.src + o, (size_t) n);
+        return true;
+    };
+    return upload_jobs(jobs, copy, what, err);
+}
+
+bool upload_files(const std::vector<FileUpload>& jobs, const char* what, std::string& err) {
+    const auto read = [](const FileUpload& u, uint64_t o, uint8_t* stage, uint64_t n, std::string& why) {
+        return u.file->read(u.offset + o, stage, n, why);
+    };
+    return upload_jobs(jobs, read, what, err);
 }
 
 bool upload_filled(void* dev, size_t n, uint64_t bytes, const UploadFill& fill, const char* what, std::string& err) {

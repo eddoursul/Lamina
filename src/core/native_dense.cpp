@@ -94,7 +94,7 @@ uint64_t room_of(uint64_t bytes, uint64_t tail = 0) {
 }
 
 /// An owner's allocation of `bytes` on the current device (`zero`: cleared on the default stream, which
-/// upload_parallel's copies wait for); false with what failed in `err`.
+/// upload_files' copies wait for); false with what failed in `err`.
 bool alloc_all(DeviceBuffer& data, uint64_t bytes, bool zero, const char* who, size_t n, std::string& err) {
     cudaError_t status = data.alloc(bytes) ? cudaSuccess : data.refusal();
     if (status == cudaSuccess && zero) status = cudaMemset(data.get(), 0, bytes);
@@ -109,9 +109,17 @@ bool alloc_all(DeviceBuffer& data, uint64_t bytes, bool zero, const char* who, s
 struct Pending {
     WeightRef* ref;
     int type;
-    uint64_t at;   // its place in the allocation
-    Upload job;    // its bytes (`dev` set once allocated)
+    uint64_t at;      // its place in the allocation
+    FileUpload job;   // its bytes in their shard (`dev` set once allocated)
 };
+
+/// Each shard of `model` to read at offsets (through the file cache); false with why in `err`
+bool shard_files(const lamina::GgufModel& model, std::vector<lamina::platform::FileAt>& files, std::string& err) {
+    files = std::vector<lamina::platform::FileAt>(model.size());
+    for (size_t s = 0; s < model.size(); ++s)
+        if (!files[s].open(model.shard(s).path(), false, err)) return false;
+    return true;
+}
 
 /// The names of the tensors of the model of `shards` that `take(tensor, the trunk's layer count)` takes, into `out`;
 /// false with the error, `what` naming the caller
@@ -159,6 +167,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         if (err.empty()) err = dense_spans_problem(model);
         if (!err.empty()) return false;
         const int64_t n_layers = trunk_layers(model.meta());
+        std::vector<lamina::platform::FileAt> files;
+        if (!shard_files(model, files, err)) return false;
         for (size_t s = 0; s < model.size(); ++s) {
             const lamina::GgufFile& gguf = model.shard(s);
             for (const auto& tensor : gguf.tensors()) {
@@ -182,8 +192,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     return false;
                 }
                 const auto bytes = native_dense_bytes(tensor.type, ref.ne0, ref.ne1);
-                pending.push_back(Pending{&ref, (int) tensor.type, room,
-                                          Upload{nullptr, (const uint8_t*) gguf.tensor_data(tensor), bytes}});
+                pending.push_back(Pending{
+                    &ref, (int) tensor.type, room, {nullptr, &files[s], gguf.data_start() + tensor.offset, bytes}});
                 total += bytes;
                 // a zeroed tail: the prompt path's MMQ reads past the last row of a matrix whose rows are not whole
                 // 256-value steps (the shared expert's down projection, 640), and NaN times a zero input is NaN
@@ -196,13 +206,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         }
         DeviceBuffer data;
         if (!alloc_all(data, room, true, "native dense", pending.size(), err)) return false;
-        std::vector<Upload> jobs;
+        std::vector<FileUpload> jobs;
         jobs.reserve(pending.size());
         for (Pending& p : pending) {
             p.job.dev = data.as<uint8_t>() + p.at;
             jobs.push_back(p.job);
         }
-        if (!upload_parallel(jobs, "native dense upload", err)) return false;
+        if (!upload_files(jobs, "native dense upload", err)) return false;
         // All checks and the upload finish before publishing any reference.
         for (const Pending& p : pending) {
             p.ref->native_data = data.as<uint8_t>() + p.at;
@@ -265,9 +275,8 @@ bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std:
         if (jobs.empty()) return true;
         // the matrices read from their shards (a read's pages come from the file cache in large pieces; the mapping's
         // come a fault at a time)
-        std::vector<lamina::platform::FileAt> files(model.size());
-        for (size_t s = 0; s < model.size(); ++s)
-            if (!files[s].open(model.shard(s).path(), false, err)) return false;
+        std::vector<lamina::platform::FileAt> files;
+        if (!shard_files(model, files, err)) return false;
         DeviceBuffer data;
         if (!alloc_all(data, room, false, "hc q8", jobs.size(), err)) return false;
         auto* base = data.as<uint8_t>();

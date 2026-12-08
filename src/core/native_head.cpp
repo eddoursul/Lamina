@@ -90,7 +90,10 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             err = std::string("native head upload: ") + cudaGetErrorString(weights.refusal());
             return false;
         }
-        if (!upload_parallel({{weights.get(), gguf.tensor_data(*tensor), bytes}}, "native head upload", err))
+        lamina::platform::FileAt file;
+        if (!file.open(gguf.path(), false, err) ||
+            !upload_files({{weights.get(), &file, gguf.data_start() + tensor->offset, bytes}}, "native head upload",
+                          err))
             return false;
         weights_ = std::move(weights);
         bytes_ = bytes;

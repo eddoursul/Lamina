@@ -17,6 +17,10 @@
 #include <string>
 #include <vector>
 
+namespace lamina::platform {
+class FileAt;
+}
+
 namespace lamina::core {
 
 /// A matrix on the device in its GGUF blocks: n_out rows of n_in values of ggml type `type`
@@ -65,6 +69,16 @@ bool upload_pieces(size_t count, uint64_t stage_bytes, const UploadPiece& piece,
 /// The jobs' bytes into the current device's memory in 8 MiB pieces, upload_pieces' way: a thread copies a piece from
 /// the source (taking a mapping's page faults) into its staging.  False with why in `err`, `what` naming the upload.
 bool upload_parallel(const std::vector<Upload>& jobs, const char* what, std::string& err);
+/// A file's bytes to send: `bytes` at `offset` of `file` to `dev`
+struct FileUpload {
+    void* dev;
+    const lamina::platform::FileAt* file;
+    uint64_t offset;
+    uint64_t bytes;
+};
+/// upload_parallel's way, each piece read from its file straight into a thread's staging: a mapping's pages come a
+/// fault at a time, which took the upload twice as long or more from the file cache here.
+bool upload_files(const std::vector<FileUpload>& jobs, const char* what, std::string& err);
 /// Piece i of upload_filled written into `stage`; false with why in `why`.  Called from several threads at once.
 using UploadFill = std::function<bool(size_t i, uint8_t* stage, std::string& why)>;
 /// `n` pieces of `bytes` bytes at `dev`, `dev` + bytes, ... on the current device, upload_parallel's way, each one
