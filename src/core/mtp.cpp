@@ -286,7 +286,7 @@ bool MtpDrafter::load(const std::string& path, const ModelGeometry& g, SessionSt
     attn_scratch_floats_ = (int64_t) lamina::kernels::qsa_decode_attn_scratch_floats(cap_, s);
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
-    const uint64_t R2 = 2 * T;       // step/pos rows: T catch-up rows + up to T-2 chain steps
+    const uint64_t R2 = (uint64_t) step_rows();
     const uint64_t R1 = kRestRows;   // the rest's rows (the front's T)
     bool ok = io_.tok.alloc(T * 4 + 64) && io_.step.alloc(R2 * 4 * 4 + 64) && io_.pos.alloc(R2 * NH * 4 + 64) &&
               io_.row.alloc(64) && io_.out.alloc(T * 4 + 64) && io_.prob.alloc(T * 4 + 64);
@@ -1041,9 +1041,9 @@ bool MtpDrafter::capture_round(int T, std::string& err) {
     using namespace lamina::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
     // the catch-up: the layer's front for the window's T cells (their K/V), then its rest for row a only, on row
-    // a's intermediates copied to row 0, at the cell the host staged in step row 2*max_t - 1; the draft chain is
+    // a's intermediates copied to row 0, at the cell the host staged in step row rest_row(); the draft chain is
     // one graph per step (`capture_step`) so the host can stop it when a draft is unlikely
-    const int ra = 2 * max_t_ - 1;
+    const int ra = rest_row();
     const int64_t N = g_->n_embd, NH = g_->n_head;
     const auto record = [&] {
         const MappedCopy in[7] = {{tok_, io_.tok.d, T},
@@ -1066,13 +1066,13 @@ bool MtpDrafter::capture_round(int T, std::string& err) {
     return capture_graph(cs_, round_exec_[T], "mtp: a round of " + std::to_string(T) + " rows", err, record);
 }
 
-// Chain step j (1..max_t-2): one row at the cell staged in step row `max_t + j - 1`, from the previous step's
+// Chain step j (1..max_t-2): one row at the cell staged in step row chain_row(j), from the previous step's
 // residual and token (left in Rin_[0] / tok_[0] by mtp_select); draft j and its probability to the mapped outputs.
 bool MtpDrafter::capture_step(int j, std::string& err) {
     if (step_exec_[j]) return true;
     using namespace lamina::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
-    const int row = max_t_ + j - 1;
+    const int row = chain_row(j);
     const auto record = [&] {
         const MappedCopy in[2] = {{step_ + row * 4, io_.step.d + row * 4, 4},
                                   {pos_ + row * g_->n_head, io_.pos.d + row * g_->n_head, g_->n_head}};
@@ -1146,7 +1146,7 @@ int MtpDrafter::draft(const Round& r, int32_t* drafts, float* probs, std::string
         io_.tok.h[t] = r.tokens[t];
         put(t, p + t);
     }
-    put(2 * max_t_ - 1, p + a);
+    put(rest_row(), p + a);
     io_.row.h[0] = a;
     io_.row.h[1] = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -1182,7 +1182,7 @@ int MtpDrafter::draft(const Round& r, int32_t* drafts, float* probs, std::string
                                               st_.max_cells - (p + a));
     for (int j = 1; j < chain && kept; ++j) {
         if (!capture_step(j, err)) return -1;
-        put(max_t_ + j - 1, p + a + j);
+        put(chain_row(j), p + a + j);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (cudaGraphLaunch(step_exec_[j], cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());

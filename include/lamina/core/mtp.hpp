@@ -185,6 +185,11 @@ private:
     bool record_rest(int step_row, cudaStream_t cs, std::string& err);
     bool capture_round(int T, std::string& err);
     bool capture_step(int j, std::string& err);
+    /// The step rows the host stages cells in (step_ and pos_, step_rows() of them): [0, T) a round's catch-up
+    /// cells, chain_row(j) chain step j's (1..max_t-2), rest_row() the round's rest (row a's cell)
+    int step_rows() const { return 2 * max_t_; }
+    int chain_row(int j) const { return max_t_ + j - 1; }
+    int rest_row() const { return step_rows() - 1; }
     GraphExec step_exec_[lamina::kernels::kVerifyMaxT - 1];   // chain step j, 1..max_t-2
     const float* f32(const char* name) const;
     /// The draft layer's hyper-connection read `name` (attn_hyper_connection, mlp_hyper_connection,
