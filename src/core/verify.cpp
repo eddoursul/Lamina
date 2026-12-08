@@ -88,13 +88,16 @@ std::vector<uint64_t> counts_of(const char* list) {
         }                                                                                                              \
     } while (0)
 
-bool native_of(const WeightRef* w, const std::string& name, std::string& err) {
-    if (w == nullptr) return false;
-    if (w->native_data == nullptr) {
-        err = "verify: " + name + " is not served natively (run with --native)";
+// whether the window's kernels can read a layer's projections: each served natively
+bool served(const FlashLayer& L, std::string& err) {
+    const auto native = [&](const WeightRef* const& w) {
+        if (w->native_data != nullptr) return true;
+        err = "verify: " + L.name(w) + " is not served natively";
         return false;
-    }
-    return true;
+    };
+    const bool mixer = L.qsa ? native(L.q) && native(L.k) && native(L.v) && native(L.attn_out)
+                             : native(L.qkv) && native(L.gate) && native(L.ssm_out);
+    return mixer && native(L.sh_gate) && native(L.sh_up) && native(L.sh_down);
 }
 
 // whether a served projection reads its input as q8_1 rows (quant; MMVQ); a BF16 one reads the FP32 rows (MMVF)
@@ -252,6 +255,12 @@ int Verifier::nonfinite(int T) {
     return -1;
 }
 
+Verifier::WindowDims::WindowDims(const ModelGeometry& g, int max_t)
+    : N(g.n_embd), HC(g.hc), K(g.n_expert_used), NE(g.n_expert), C(g.ssm_conv_channels), ZV(g.ssm_value_dim),
+      HV(g.ssm_v_heads), HK(g.ssm_k_heads), NH(g.n_head), HD(g.head_dim), NKV(g.n_head_kv), IQ(g.idx_q_heads),
+      ID(g.idx_key_dim), MT(max_t), HS((int64_t) NG_HIST * g.hc_dim()), s(qsa_shapes(g)), TS((s.idx_block - 1) * ID),
+      SH(compiled_shape(g)) {}
+
 bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const ModelGeometry& g, SessionState& ss,
                     const VerifyHits& hits, const NativeHead* head, int max_t, std::string& err) {
     if (const char* v = std::getenv("LAMINA_NAN_GUARD")) nan_guard_ = !(v[0] == '0' && v[1] == '\0');
@@ -263,244 +272,144 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
     embed_ = &embed;
     head_ = head;
     max_t_ = max_t;
+    if (!check(err) || !bind_layers(err) || !bind_head(err)) return false;
+    d_ = WindowDims(g, max_t);
+    cap_ = lamina::kernels::qsa_max_selection_width(d_.s);
+    max_blocks_ = ss.qsa_states[0].max_cells / d_.s.idx_block + 2;
+    attn_scratch_floats_ = (int64_t) lamina::kernels::qsa_decode_attn_scratch_floats(cap_, d_.s);
+    return map_staging(err) && make_streams(err) && make_arena(err) && upload_tables(err);
+}
+
+// what the window needs: a size the kernels take, the profile-filled VRAM tier, a geometry the kernels are compiled for
+bool Verifier::check(std::string& err) const {
+    const ModelGeometry& g = *g_;
     static_assert(lamina::kernels::kVerifyMaxT <= lamina::kernels::cpu::MAXT, "the CPU's experts take a whole window");
-    if (max_t < 2 || max_t > lamina::kernels::kVerifyMaxT) {
+    if (max_t_ < 2 || max_t_ > lamina::kernels::kVerifyMaxT) {
         err = "verify: the window must hold 2.." + std::to_string(lamina::kernels::kVerifyMaxT) + " tokens";
         return false;
     }
-    layers_.assign((size_t) g.n_layers, {});
-    for (int64_t l = 0; l < g.n_layers; ++l)
-        if (!bind_flash_layer(wt, g, l, layers_[(size_t) l], err)) return false;
-    if (hits.res == nullptr || hits.cache_base == nullptr || hits.blob <= 0 || hits.slots <= 0 ||
-        hits.layout == nullptr) {
+    if (hits_.res == nullptr || hits_.cache_base == nullptr || hits_.blob <= 0 || hits_.slots <= 0 ||
+        hits_.layout == nullptr) {
         err = "verify: needs the profile-filled VRAM expert tier (--expert-profile and --expert-cache)";
         return false;
     }
-    if (!lamina::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || ss.k != g.n_expert_used ||
+    if (!lamina::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || ss_->k != g.n_expert_used ||
         compiled_shape(g) < 0) {
         err = "verify: a geometry the kernels are not compiled for";
         return false;
     }
-    const WeightRef* wo = wt.find("output.weight");
-    if (wo == nullptr) {
-        err = "verify: output.weight is missing";
-        return false;
-    }
-    n_vocab_ = wo->ne1;
+    return true;
+}
 
-    const lamina::kernels::QsaShapes s = lamina::kernels::qsa_shapes(g);
-    cap_ = lamina::kernels::qsa_max_selection_width(s);
-    max_blocks_ = ss.qsa_states[0].max_cells / s.idx_block + 2;
-    attn_scratch_floats_ = (int64_t) lamina::kernels::qsa_decode_attn_scratch_floats(cap_, s);
-
-    const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
-    head_rows_ = (head != nullptr && head->loaded()) ? head->rows() : n_vocab_;
-    if (head_rows_ != n_vocab_ && (shead_ == nullptr || shead_->split() != head_rows_)) {
-        err = "verify: the head holds part of the vocabulary without its other part";
-        return false;
-    }
-    const uint64_t C = (uint64_t) g.ssm_conv_channels, ZV = (uint64_t) g.ssm_value_dim, HV = (uint64_t) g.ssm_v_heads;
-    const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
-    const uint64_t IQ = (uint64_t) g.idx_q_heads, ID = (uint64_t) g.idx_key_dim;
-    const uint64_t nG = (uint64_t) g.n_gdn_layers(), nQ = (uint64_t) g.n_qsa_layers();
-    const uint64_t HS = (uint64_t) lamina::kernels::NG_HIST * HC * N;   // a token's PLE history snapshot
-    const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
-    const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
-
-    // ---- mapped staging (portable where the GPU tiers write: their rows and flags)
-    const unsigned portable = cudaHostAllocMapped | cudaHostAllocPortable;
-    list2_stride_ = (kTierListHeader + (int64_t) (T * K) + 3) & ~3ll;
-    const auto& lay = *hits.layout;
-    xk_layer_.assign((size_t) g.n_layers, 0);
-    x1_layer_.assign((size_t) g.n_layers, 0);
-    for (int64_t l = 0; l < g.n_layers; ++l) {
-        xk_layer_[(size_t) l] = pool_takes_q8k(lay.fmt[(size_t) l]);
-        x1_layer_[(size_t) l] = pool_takes_q8_1(lay.fmt[(size_t) l]);
+// each layer's tensors, bound once, in the forms the window reads: its projections served, and the rows the pool takes
+// of its experts' input
+bool Verifier::bind_layers(std::string& err) {
+    const ModelGeometry& g = *g_;
+    const auto n = (size_t) g.n_layers;
+    layers_.assign(n, {});
+    xk_layer_.assign(n, 0);
+    x1_layer_.assign(n, 0);
+    for (size_t l = 0; l < n; ++l) {
+        if (!bind_flash_layer(*wt_, g, (int64_t) l, layers_[l], err) || !served(layers_[l], err)) return false;
+        xk_layer_[l] = pool_takes_q8k(hits_.layout->fmt[l]);
+        x1_layer_[l] = pool_takes_q8_1(hits_.layout->fmt[l]);
         // the window rotates a Hadamard-folded layer's input into its q8_1 rows alone (the pack folds the trellis
         // formats, which take those): a layer whose experts took Q8_K rows of it would get unrotated ones
-        if (xk_layer_[(size_t) l] && x1_layer_[(size_t) l]) {
+        if (xk_layer_[l] && x1_layer_[l]) {
             err = "verify: layer " + std::to_string(l) +
                   "'s experts take Q8_K rows of a Hadamard-rotated input, which the window does not write";
             return false;
         }
     }
-    xk_stride_ = ((int64_t) (N / 256) * kQ8KBytes + 15) & ~15ll;
+    return true;
+}
+
+// the head every window ends with: its rows here (the vocabulary, or a split head's first part) and its final mixer's
+// weights in the forms the hyper-connection read takes
+bool Verifier::bind_head(std::string& err) {
+    const WeightRef* wo = wt_->find("output.weight");
+    if (wo == nullptr) {
+        err = "verify: output.weight is missing";
+        return false;
+    }
+    n_vocab_ = wo->ne1;
+    if (head_ == nullptr || !head_->loaded()) {
+        err = "verify: the model's head is not loaded";
+        return false;
+    }
+    head_rows_ = head_->rows();
+    if (head_rows_ != n_vocab_ && (shead_ == nullptr || shead_->split() != head_rows_)) {
+        err = "verify: the head holds part of the vocabulary without its other part";
+        return false;
+    }
+    head_hc_ = HcWeights{wt_->find("output_hc_norm.weight"), wt_->find("output_hc_down.weight"),
+                         wt_->find("output_hc_up.weight"), nullptr};
+    if (head_hc_.norm == nullptr || head_hc_.down == nullptr || head_hc_.up == nullptr) {
+        err = "verify: an output_hc_* weight is missing";
+        return false;
+    }
+    if (head_hc_.norm->kind != WeightKind::F32 || head_hc_.down->kind != WeightKind::Bf16 ||
+        head_hc_.up->kind != WeightKind::Bf16) {
+        err = "verify: the output_hc_* weights have the wrong engine forms";
+        return false;
+    }
+    return true;
+}
+
+// mapped staging: what the host and the window's graphs exchange (portable where the GPU tiers write: their rows and
+// flags), the PCIe share's plan blocks (PlanLayout, a token group's each) and the residency snapshot (rounded up to
+// whole 16-byte copies); the PCIe share's sink over them
+bool Verifier::map_staging(std::string& err) {
+    const WindowDims& d = d_;
+    const int64_t NL = g_->n_layers;
+    list2_stride_ = (kTierListHeader + d.MT * d.K + 3) & ~3ll;
+    xk_stride_ = ((d.N / 256) * kQ8KBytes + 15) & ~15ll;
+    plan_i32_ = lamina::kernels::PlanLayout{d.MT * d.K}.words();
+    plan_stride_ = plan_i32_ + 16;
+    res_words_ = (NL * d.NE + 3) & ~3ll;
+    const unsigned portable = cudaHostAllocMapped | cudaHostAllocPortable;
     bool ok = true;
-    const auto map = [&ok](auto& m, uint64_t bytes, unsigned flags = cudaHostAllocMapped) {
-        ok = ok && m.alloc(bytes, flags);
+    const auto map = [&ok](auto& m, int64_t bytes, unsigned flags = cudaHostAllocMapped) {
+        ok = ok && m.alloc((size_t) bytes, flags);
     };
-    map(io_.tok, T * 4);
-    map(io_.step, T * lamina::kernels::kStepCount * 4);
-    map(io_.pos, T * NH * 4);
-    map(io_.commit, (2 + T) * 4 + 16);
-    map(io_.ple, T * N * 4);
-    map(io_.out, T * 4 + 16);
-    map(io_.val, T * 4 + 16);
-    map(io_.bad, T * 4 + 16);
-    map(io_.x, T * N * 4);
-    map(io_.ids, T * K * 4);
-    map(io_.w, T * K * 4);
+    map(io_.tok, d.MT * 4);
+    map(io_.step, d.MT * lamina::kernels::kStepCount * 4);
+    map(io_.pos, d.MT * d.NH * 4);
+    map(io_.commit, (2 + d.MT) * 4 + 16);
+    map(io_.ple, d.MT * d.N * 4);
+    map(io_.out, d.MT * 4 + 16);
+    map(io_.val, d.MT * 4 + 16);
+    map(io_.bad, d.MT * 4 + 16);
+    map(io_.x, d.MT * d.N * 4);
+    map(io_.ids, d.MT * d.K * 4);
+    map(io_.w, d.MT * d.K * 4);
     for (Mapped<uint32_t>* f : {&io_.seq, &io_.flag, &io_.flagA, &io_.flagB, &io_.pseq, &io_.pleflag})
         map(*f, kFlagWords * 4);
-    map(io_.ymiss, T * K * N * 4, portable);
+    map(io_.ymiss, d.MT * d.K * d.N * 4, portable);
     map(io_.flag2, 2 * kMaxGpuTiers * kFlagWords * 4, portable);
-    map(io_.list2, (size_t) (2 * list2_stride_) * 4);
-    map(io_.xk, T * (uint64_t) xk_stride_);
-    map(io_.xq1, T * (N / 32) * kQ8_1Bytes);
-    map(io_.pids, 2 * T * K * 4);
-    map(io_.pw, 2 * T * K * 4);
-    map(io_.rows, T * HC * N * 4);
+    map(io_.list2, 2 * list2_stride_ * 4);
+    map(io_.xk, d.MT * xk_stride_);
+    map(io_.xq1, d.MT * (d.N / 32) * kQ8_1Bytes);
+    map(io_.pids, 2 * d.MT * d.K * 4);
+    map(io_.pw, 2 * d.MT * d.K * 4);
+    map(io_.rows, d.MT * d.HC * d.N * 4);
+    map(io_.plan, plan_i32_ * 4 * 2 + 64);
+    map(io_.res, res_words_ * 4);
     if (!ok) {
         err = "verify: mapped staging allocation failed";
         return false;
     }
-    // a plan block a token group (PlanLayout): the main GPU's hits on the device, the pool's PCIe share mapped
-    {
-        const int64_t cap = (int64_t) (T * K);
-        plan_i32_ = lamina::kernels::PlanLayout{cap}.words();
-        plan_stride_ = plan_i32_ + 16;
-        if (!io_.plan.alloc((size_t) plan_i32_ * 4 * 2 + 64)) {
-            err = "verify: mapped plan allocation failed";
-            return false;
-        }
-        sink_.cap = cap;
-        sink_.publish = &Verifier::publish_plan;
-        sink_.host_rows_only = true;   // the gather-combine (post) reads the GPUs' from VRAM
-        sink_.fetch = &Verifier::fetch_dma;
-        sink_.ctx = this;
-    }
-    // the residency snapshot, rounded up to whole 16-byte copies
-    res_words_ = (g.n_layers * g.n_expert + 3) & ~3ll;
-    if (!io_.res.alloc((size_t) res_words_ * 4)) {
-        err = "verify: mapped residency allocation failed";
-        return false;
-    }
-    std::memcpy(io_.res.h, hits.res, (size_t) (g.n_layers * g.n_expert) * sizeof(int32_t));
+    std::memcpy(io_.res.h, hits_.res, (size_t) (NL * d.NE) * sizeof(int32_t));
+    sink_.cap = d.MT * d.K;
+    sink_.publish = &Verifier::publish_plan;
+    sink_.host_rows_only = true;   // the gather-combine (post) reads the GPUs' from VRAM
+    sink_.fetch = &Verifier::fetch_dma;
+    sink_.ctx = this;
+    return true;
+}
 
-    // ---- the device arena: the same sequence counted, then carved
-    auto carve = [&](Bump& b) {
-        tok_ = b.take<int32_t>(T);
-        step_ = b.take<int32_t>(T * lamina::kernels::kStepCount);
-        pos_ = b.take<int32_t>(T * NH);
-        commit_ = b.take<int32_t>(2 + T);
-        ple_ = b.take<float>(T * N);
-        emb_ = b.take<float>(T * N);
-        R_ = b.take<float>(T * HC * N);
-        mixed_ = b.take<float>(T * N);
-        bo_ = b.take<float>(T * N);
-        inj_ = b.take<float>(T * HC);
-        inj2_ = b.take<float>(T * HC);
-        lo_ = b.take<float>(T * (uint64_t) g.hc_lr);
-        rs_ = b.take<float>(T * HC);
-        grs_ = (float*) b.take<uint8_t>(lamina::kernels::fused_gr_scratch_bytes());
-        xq_ = b.take<uint8_t>(lamina::kernels::native_q8_1_bytes(max_in, (int) T));
-        xil_ = b.take<uint8_t>(lamina::kernels::native_q8_1_il_bytes(max_in, (int) T));
-        qkv_L_ = b.take<float>(nG * T * C);
-        h_L_ = b.take<float>(nG * T * C);
-        gate_L_ = b.take<float>(nG * T * HV);
-        beta_L_ = b.take<float>(nG * T * HV);
-        z_ = b.take<float>(T * ZV);
-        y_ = b.take<float>(T * ZV);
-        qfull_ = b.take<float>(T * NH * 2 * HD);
-        qcur_ = b.take<float>(T * NH * HD);
-        kcur_ = b.take<float>(T * NKV * HD);
-        vcur_ = b.take<float>(T * NKV * HD);
-        idx_raw_L_ = b.take<float>(nQ * T * ID);
-        qidx_ = b.take<float>(T * IQ * ID);
-        scores_ = b.take<float>(T * (uint64_t) max_blocks_);
-        sel_ = b.take<int32_t>(T * (uint64_t) cap_);
-        attn32_ = b.take<float>(T * NH * HD);
-        attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
-        tail_snap_ = b.take<float>(nQ * TS);
-        logits_ = b.take<float>(T * (uint64_t) g.n_expert);
-        w_ = b.take<float>(T * K);
-        ids_ = b.take<int32_t>(T * K);
-        plogits_ = b.take<float>(2 * T * (uint64_t) g.n_expert);
-        pw_ = b.take<float>(T * K);
-        pids_ = b.take<int32_t>(T * K);
-        pmixed_ = b.take<float>(T * N);
-        gate_ema_ = b.take<float>((uint64_t) g.n_layers * HC * N);
-        pbias_ = b.take<float>((uint64_t) (g.n_layers * g.n_expert));
-        shared_ = b.take<float>(T * N);
-        hit_out_ = b.take<float>(T * K * N);
-        list2_ = b.take<int32_t>(2 * (uint64_t) list2_stride_);
-        ring_count_ = b.take<unsigned>(2);
-        plan_ = b.take<int32_t>(2 * (uint64_t) plan_stride_);
-        dplan_ = b.take<int32_t>(2 * (uint64_t) plan_stride_);
-        res_ = b.take<int32_t>((uint64_t) res_words_);
-        slot_ptr_ = b.take<unsigned long long>((uint64_t) hits.slots);
-        if (stages_pcie()) staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * hits_.layout->max_blob);
-        nat_xq_ = b.take<uint8_t>(T * (N / 32) * kQ8_1Bytes);
-        const lamina::kernels::cpu::HadamardSpec& had = hits_.layout->rotation();
-        const bool rotated = had.any();
-        hit_scratch_ =
-            b.take<uint8_t>(lamina::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff, rotated));
-        if (rotated) {
-            xr_ = b.take<float>(T * N);
-            had_sx_ = had.signs_of((int) N) != nullptr ? b.take<float>(N) : nullptr;
-            had_sh_ = had.signs_of((int) g.n_ff) != nullptr ? b.take<float>((uint64_t) g.n_ff) : nullptr;
-        }
-        head_mixed_ = b.take<float>(T * N);
-        sh_gate_ = b.take<float>(T * (uint64_t) g.n_ff_shexp);   // the shared expert's width
-        sh_up_ = b.take<float>(T * (uint64_t) g.n_ff_shexp);
-        sh_g_ = b.take<float>(T + 4);
-        head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
-        arg_scratch_ = b.take<uint8_t>(lamina::kernels::argmax_rows_scratch_bytes((int) T));
-        if (shead_ != nullptr) head_full_ = b.take<float>(T * (uint64_t) n_vocab_);
-        one_ = b.take<int32_t>(4);
-        hist_snap_ = b.take<float>(T * HS);
-        const uint64_t PD = HC * N;
-        ple_key_ = b.take<float>(T * PD);
-        ple_val_ = b.take<float>(T * N);
-        ple_nkey_ = b.take<float>(T * PD);
-        ple_norm_ = b.take<float>(T * PD);
-        ple_gated_ = b.take<float>(T * PD);
-        ple_gate_ = b.take<float>(T * HC);
-    };
-    Bump count;
-    carve(count);
-    if (!arena_.alloc(count.used)) {
-        err = "verify: the device arena (" + std::to_string(count.used >> 20) + " MiB) does not fit";
-        return false;
-    }
-    if (cudaMemset(arena_.get(), 0, count.used) != cudaSuccess) {   // (grs_ and the counters start from zero)
-        err = "verify: the device arena could not be cleared";
-        return false;
-    }
-    Bump real;
-    real.base = (uint8_t*) arena_.get();
-    carve(real);
-    const auto& fmts = hits_.layout->fmt;   // --expert-math exact: the hits' Q8_K rows
-    if (std::any_of(fmts.begin(), fmts.end(), [](const auto& f) { return f.exact; }) &&
-        !xk_dev_.alloc((size_t) T * (size_t) (N / 256) * kQ8KBytes)) {
-        err = "verify: the exact hits' Q8_K rows";
-        return false;
-    }
-    set_plan_slot(0);   // the first token group's plan block and staging (each ring sets its group's)
-    const auto upload = [&err](void* dst, const void* src, size_t bytes, const char* what) {
-        if (cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess) return true;
-        err = std::string("verify: ") + what + " could not be set";
-        return false;
-    };
-    const int32_t one = 1;
-    // the gates' running averages start at a gate's middle
-    const std::vector<float> half((size_t) (g.n_layers * g.hc * g.n_embd), 0.5f);
-    std::vector<unsigned long long> slots((size_t) hits.slots);
-    for (int64_t i = 0; i < hits.slots; ++i)
-        slots[(size_t) i] =
-            (unsigned long long) (hits.cache_base +
-                                  (hits.slot_off != nullptr ? hits.slot_off[i] : (uint64_t) i * (uint64_t) hits.blob));
-    if (!upload(one_, &one, sizeof one, "the arena") ||
-        !upload(gate_ema_, half.data(), half.size() * sizeof(float), "the gates' averages") ||
-        !upload(slot_ptr_, slots.data(), slots.size() * sizeof(unsigned long long), "the slot table"))
-        return false;
-    // the rotated experts' sign vectors (hadamard.hpp) on this GPU: the arena's, given back with the window's
-    const lamina::kernels::cpu::HadamardSpec& had = hits_.layout->rotation();
-    for (const auto& [d, width] : {std::pair<float*, int64_t>{had_sx_, (int64_t) N}, {had_sh_, g.n_ff}})
-        if (d != nullptr &&
-            !upload(d, had.signs_of((int) width), (size_t) width * sizeof(float), "the experts' sign vectors"))
-            return false;
-    // the window's streams, then its events
+// the window's streams, then its events
+bool Verifier::make_streams(std::string& err) {
     const auto make_stream = [&err](Stream& st) {
         if (st.create(cudaStreamNonBlocking)) return true;
         err = "verify: stream create failed";
@@ -522,8 +431,145 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
     for (auto& per_group : g2join_)
         for (Event& ev : per_group)
             if (!make_event(ev)) return false;
-    std::fprintf(stderr, "lamina verify: window up to %d tokens, %.1f MiB of device buffers\n", max_t,
+    return true;
+}
+
+// the device arena: carve's sequence counted, allocated and cleared (grs_ and the counters start from zero), then
+// carved; the exact hits' Q8_K rows an allocation of their own; the first token group's plan block and staging (each
+// ring sets its group's)
+bool Verifier::make_arena(std::string& err) {
+    Bump count;
+    carve(count);
+    if (!arena_.alloc(count.used)) {
+        err = "verify: the device arena (" + std::to_string(count.used >> 20) + " MiB) does not fit";
+        return false;
+    }
+    if (cudaMemset(arena_.get(), 0, count.used) != cudaSuccess) {
+        err = "verify: the device arena could not be cleared";
+        return false;
+    }
+    Bump real;
+    real.base = (uint8_t*) arena_.get();
+    carve(real);
+    const auto& fmts = hits_.layout->fmt;   // --expert-math exact: the hits' Q8_K rows
+    if (std::any_of(fmts.begin(), fmts.end(), [](const auto& f) { return f.exact; }) &&
+        !xk_dev_.alloc((size_t) d_.MT * (size_t) (d_.N / 256) * kQ8KBytes)) {
+        err = "verify: the exact hits' Q8_K rows do not fit";
+        return false;
+    }
+    set_plan_slot(0);
+    std::fprintf(stderr, "lamina verify: window up to %d tokens, %.1f MiB of device buffers\n", max_t_,
                  (double) count.used / kMiB);
+    return true;
+}
+
+// the device arena's buffers in their order (make_arena counts them, then carves them), rows of the largest window
+void Verifier::carve(Bump& b) {
+    const WindowDims& d = d_;
+    const ModelGeometry& g = *g_;
+    const auto T = (uint64_t) d.MT, nG = (uint64_t) g.n_gdn_layers(), nQ = (uint64_t) g.n_qsa_layers();
+    const int max_in = (int) std::max({d.N, d.ZV, d.NH * d.HD});
+    tok_ = b.take<int32_t>(T);
+    step_ = b.take<int32_t>(T * lamina::kernels::kStepCount);
+    pos_ = b.take<int32_t>(T * d.NH);
+    commit_ = b.take<int32_t>(2 + T);
+    ple_ = b.take<float>(T * d.N);
+    emb_ = b.take<float>(T * d.N);
+    R_ = b.take<float>(T * d.HC * d.N);
+    mixed_ = b.take<float>(T * d.N);
+    bo_ = b.take<float>(T * d.N);
+    inj_ = b.take<float>(T * d.HC);
+    inj2_ = b.take<float>(T * d.HC);
+    lo_ = b.take<float>(T * g.hc_lr);
+    rs_ = b.take<float>(T * d.HC);
+    grs_ = (float*) b.take<uint8_t>(lamina::kernels::fused_gr_scratch_bytes());
+    xq_ = b.take<uint8_t>(lamina::kernels::native_q8_1_bytes(max_in, (int) T));
+    xil_ = b.take<uint8_t>(lamina::kernels::native_q8_1_il_bytes(max_in, (int) T));
+    qkv_L_ = b.take<float>(nG * T * d.C);
+    h_L_ = b.take<float>(nG * T * d.C);
+    gate_L_ = b.take<float>(nG * T * d.HV);
+    beta_L_ = b.take<float>(nG * T * d.HV);
+    z_ = b.take<float>(T * d.ZV);
+    y_ = b.take<float>(T * d.ZV);
+    qfull_ = b.take<float>(T * d.NH * 2 * d.HD);
+    qcur_ = b.take<float>(T * d.NH * d.HD);
+    kcur_ = b.take<float>(T * d.NKV * d.HD);
+    vcur_ = b.take<float>(T * d.NKV * d.HD);
+    idx_raw_L_ = b.take<float>(nQ * T * d.ID);
+    qidx_ = b.take<float>(T * d.IQ * d.ID);
+    scores_ = b.take<float>(T * (uint64_t) max_blocks_);
+    sel_ = b.take<int32_t>(T * (uint64_t) cap_);
+    attn32_ = b.take<float>(T * d.NH * d.HD);
+    attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
+    tail_snap_ = b.take<float>(nQ * d.TS);
+    logits_ = b.take<float>(T * d.NE);
+    w_ = b.take<float>(T * d.K);
+    ids_ = b.take<int32_t>(T * d.K);
+    plogits_ = b.take<float>(2 * T * d.NE);
+    pw_ = b.take<float>(T * d.K);
+    pids_ = b.take<int32_t>(T * d.K);
+    pmixed_ = b.take<float>(T * d.N);
+    gate_ema_ = b.take<float>((uint64_t) g.n_layers * d.HC * d.N);
+    pbias_ = b.take<float>((uint64_t) g.n_layers * d.NE);
+    shared_ = b.take<float>(T * d.N);
+    hit_out_ = b.take<float>(T * d.K * d.N);
+    list2_ = b.take<int32_t>(2 * (uint64_t) list2_stride_);
+    ring_count_ = b.take<unsigned>(2);
+    plan_ = b.take<int32_t>(2 * (uint64_t) plan_stride_);
+    dplan_ = b.take<int32_t>(2 * (uint64_t) plan_stride_);
+    res_ = b.take<int32_t>((uint64_t) res_words_);
+    slot_ptr_ = b.take<unsigned long long>((uint64_t) hits_.slots);
+    if (stages_pcie()) staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * hits_.layout->max_blob);
+    nat_xq_ = b.take<uint8_t>(T * (d.N / 32) * kQ8_1Bytes);
+    const lamina::kernels::cpu::HadamardSpec& had = hits_.layout->rotation();
+    const bool rotated = had.any();
+    hit_scratch_ = b.take<uint8_t>(lamina::kernels::native_expert_scratch_bytes((int64_t) (T * d.K), g.n_ff, rotated));
+    if (rotated) {
+        xr_ = b.take<float>(T * d.N);
+        had_sx_ = had.signs_of((int) d.N) != nullptr ? b.take<float>((uint64_t) d.N) : nullptr;
+        had_sh_ = had.signs_of((int) g.n_ff) != nullptr ? b.take<float>((uint64_t) g.n_ff) : nullptr;
+    }
+    head_mixed_ = b.take<float>(T * d.N);
+    sh_gate_ = b.take<float>(T * (uint64_t) g.n_ff_shexp);   // the shared expert's width
+    sh_up_ = b.take<float>(T * (uint64_t) g.n_ff_shexp);
+    sh_g_ = b.take<float>(T + 4);
+    head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
+    arg_scratch_ = b.take<uint8_t>(lamina::kernels::argmax_rows_scratch_bytes((int) T));
+    if (shead_ != nullptr) head_full_ = b.take<float>(T * (uint64_t) n_vocab_);
+    one_ = b.take<int32_t>(4);
+    hist_snap_ = b.take<float>(T * d.HS);
+    ple_key_ = b.take<float>(T * d.HC * d.N);
+    ple_val_ = b.take<float>(T * d.N);
+    ple_nkey_ = b.take<float>(T * d.HC * d.N);
+    ple_norm_ = b.take<float>(T * d.HC * d.N);
+    ple_gated_ = b.take<float>(T * d.HC * d.N);
+    ple_gate_ = b.take<float>(T * d.HC);
+}
+
+// what the window starts from: the device {1} a one-token window commits with, the gates' running averages at a gate's
+// middle, each VRAM slot's address, the rotated experts' sign vectors (hadamard.hpp)
+bool Verifier::upload_tables(std::string& err) {
+    const auto upload = [&err](void* dst, const void* src, size_t bytes, const char* what) {
+        if (cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess) return true;
+        err = std::string("verify: ") + what + " could not be set";
+        return false;
+    };
+    const int32_t one = 1;
+    const std::vector<float> half((size_t) (g_->n_layers * d_.HC * d_.N), 0.5f);
+    std::vector<unsigned long long> slots((size_t) hits_.slots);
+    for (int64_t i = 0; i < hits_.slots; ++i)
+        slots[(size_t) i] = (unsigned long long) (hits_.cache_base + (hits_.slot_off != nullptr
+                                                                          ? hits_.slot_off[i]
+                                                                          : (uint64_t) i * (uint64_t) hits_.blob));
+    if (!upload(one_, &one, sizeof one, "the one-token window's count") ||
+        !upload(gate_ema_, half.data(), half.size() * sizeof(float), "the gates' averages") ||
+        !upload(slot_ptr_, slots.data(), slots.size() * sizeof(unsigned long long), "the slot table"))
+        return false;
+    const lamina::kernels::cpu::HadamardSpec& had = hits_.layout->rotation();
+    for (const auto& [dst, width] : {std::pair<float*, int64_t>{had_sx_, d_.N}, {had_sh_, g_->n_ff}})
+        if (dst != nullptr &&
+            !upload(dst, had.signs_of((int) width), (size_t) width * sizeof(float), "the experts' sign vectors"))
+            return false;
     return true;
 }
 
@@ -542,7 +588,7 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
 // are recorded again every layer and each wait takes the latest record, every branch joins the main stream before
 // the capture ends, and nothing inside allocates or synchronizes.  WindowRecorder makes them for one window size
 // (capture): its methods are the window's steps, record() calls them in order.
-class Verifier::WindowRecorder {
+class Verifier::WindowRecorder : WindowDims {   // the window's widths as its own (init's)
 public:
     WindowRecorder(Verifier& owner, int window, cudaStream_t stream, std::string& error);
     /// The window's calls in their order; false, with `err` set, at the first that fails.
@@ -554,11 +600,12 @@ private:
     const float* cvec(int64_t l) const;
     // --window-profile: row l < n_layers holds layer l's stages, row n_layers the window's own stamps
     void stamp(int64_t row, int i, cudaStream_t st) const;
-    // the layer's short branches: `fork` starts stream `to` from the main stream's work so far, `mark` records what
-    // `from` has queued, `wait` makes the main stream wait for a mark
-    bool fork(cudaStream_t to, cudaEvent_t ev);
+    // the window's branches: `mark` records what `from` has queued so far, `wait` makes a stream (the main one unless
+    // named) wait for a mark, `fork` starts `to` from the main stream's work so far
     bool mark(cudaStream_t from, cudaEvent_t ev);
-    bool wait(cudaEvent_t ev);
+    bool wait(cudaStream_t on, cudaEvent_t ev);
+    bool wait(cudaEvent_t ev) { return wait(cs, ev); }
+    bool fork(cudaStream_t to, cudaEvent_t ev) { return mark(cs, ev) && wait(to, ev); }
     // set_predict: this layer's FFN read also estimates the next layer's FFN input (that layer's read of this state,
     // its gates their running average over the windows), and on a side branch forked after the read the next layer's
     // router runs on it with that layer's logit bias.  When learning, the FFN read of a layer the previous one
@@ -586,7 +633,7 @@ private:
     bool router(const FlashLayer& L, int grp, float* xm);
     bool ring_branches(int64_t l, int grp);
     bool post(int64_t l, int grp);   // its experts and the combine
-    bool head();
+    void head();
 
     Verifier& ver;
     const ModelGeometry& g;
@@ -594,11 +641,7 @@ private:
     const int T;
     const cudaStream_t cs;
     std::string& err;
-    const int64_t N, HC, K, C, ZV, HV, HK, NH, HD, NKV, IQ, ID, NE, MT;
-    const QsaShapes s;
-    const int SH;   // the compiled shape the kernels are instantiated for (core::kCompiledShapes)
     const GrShapes hc_shape;
-    const int64_t HS, TS;
     const bool ple_on;
     const TokenGroups tg;   // the window's token groups (G of them: 2 in a split window)
     const int G;
@@ -612,11 +655,8 @@ private:
 };
 
 Verifier::WindowRecorder::WindowRecorder(Verifier& owner, int window, cudaStream_t stream, std::string& error)
-    : ver(owner), g(*owner.g_), ss(*owner.ss_), T(window), cs(stream), err(error), N(g.n_embd), HC(g.hc), K(ss.k),
-      C(g.ssm_conv_channels), ZV(g.ssm_value_dim), HV(g.ssm_v_heads), HK(g.ssm_k_heads), NH(g.n_head), HD(g.head_dim),
-      NKV(g.n_head_kv), IQ(g.idx_q_heads), ID(g.idx_key_dim), NE(g.n_expert), MT(owner.max_t_), s(qsa_shapes(g)),
-      SH(compiled_shape(g)), hc_shape{g.n_embd, g.hc}, HS((int64_t) NG_HIST * g.hc_dim()), TS((s.idx_block - 1) * ID),
-      ple_on(ss.ple.ready()), tg(owner.token_groups(window)), G(tg.n),
+    : WindowDims(owner.d_), ver(owner), g(*owner.g_), ss(*owner.ss_), T(window), cs(stream), err(error),
+      hc_shape{g.n_embd, g.hc}, ple_on(ss.ple.ready()), tg(owner.token_groups(window)), G(tg.n),
       ple_beside(ple_on && ss.ple.w.key_bf16 != nullptr), beside(G == 1), gdn_idx((size_t) g.n_layers, -1),
       qsa_idx((size_t) g.n_layers, -1) {
     int64_t qi = 0, gi = 0;
@@ -635,21 +675,17 @@ void Verifier::WindowRecorder::stamp(int64_t row, int i, cudaStream_t st) const 
     if (ver.prof_ != nullptr && G == 1) gpu_stamp(ver.prof_->at(T, row, i), st);
 }
 
-bool Verifier::WindowRecorder::fork(cudaStream_t to, cudaEvent_t ev) {
-    if (cudaEventRecord(ev, cs) == cudaSuccess && cudaStreamWaitEvent(to, ev, 0) == cudaSuccess) return true;
-    err = "verify: a branch could not fork";
-    return false;
-}
-
 bool Verifier::WindowRecorder::mark(cudaStream_t from, cudaEvent_t ev) {
-    if (cudaEventRecord(ev, from) == cudaSuccess) return true;
-    err = "verify: a branch could not join";
+    const cudaError_t e = cudaEventRecord(ev, from);
+    if (e == cudaSuccess) return true;
+    err = std::string("verify: a branch point could not be recorded: ") + cudaGetErrorString(e);
     return false;
 }
 
-bool Verifier::WindowRecorder::wait(cudaEvent_t ev) {
-    if (cudaStreamWaitEvent(cs, ev, 0) == cudaSuccess) return true;
-    err = "verify: a branch could not join";
+bool Verifier::WindowRecorder::wait(cudaStream_t on, cudaEvent_t ev) {
+    const cudaError_t e = cudaStreamWaitEvent(on, ev, 0);
+    if (e == cudaSuccess) return true;
+    err = std::string("verify: a stream could not wait for a branch point: ") + cudaGetErrorString(e);
     return false;
 }
 
@@ -659,18 +695,10 @@ bool Verifier::WindowRecorder::inputs() {
     copy_i32_from_mapped(ver.tok_, ver.io_.tok.d, T, cs);
     copy_i32_from_mapped(ver.step_, ver.io_.step.d, (int64_t) T * kStepCount, cs);
     copy_i32_from_mapped(ver.pos_, ver.io_.pos.d, (int64_t) T * NH, cs);
-    if (cudaEventRecord(ver.shfork_, cs) != cudaSuccess ||
-        cudaStreamWaitEvent(ver.shs_, ver.shfork_, 0) != cudaSuccess) {
-        err = "verify: the residency copy could not fork";
-        return false;
-    }
+    if (!fork(ver.shs_, ver.shfork_)) return false;
     copy_from_mapped((float*) ver.res_, (const float*) ver.io_.res.d, ver.res_words_, ver.shs_);   // int32 words,
                                                                                                    // copied as they are
-    if (cudaEventRecord(ver.res_ready_, ver.shs_) != cudaSuccess) {
-        err = "verify: the residency copy could not join";
-        return false;
-    }
-    return true;
+    return mark(ver.shs_, ver.res_ready_);
 }
 
 bool Verifier::WindowRecorder::ple_branch() {
@@ -698,9 +726,6 @@ bool Verifier::WindowRecorder::shared(int64_t l, int grp) {
     const int tb = tg.begin[grp], te = tg.end[grp], n = te - tb;
     const FlashLayer& L = ver.layers_[(size_t) l];
     const WeightRef *wgi = L.sh_router, *wsg = L.sh_gate, *wsu = L.sh_up, *wsd = L.sh_down;
-    if (!native_of(wsg, L.name(L.sh_gate), err) || !native_of(wsu, L.name(L.sh_up), err) ||
-        !native_of(wsd, L.name(L.sh_down), err))
-        return false;
     NativeSharedWeights nsw;
     nsw.gate_type = wsg->native_type;
     nsw.gate_data = wsg->native_data;
@@ -712,26 +737,16 @@ bool Verifier::WindowRecorder::shared(int64_t l, int grp) {
     nsw.q8_1_il = ver.xil_;
     cudaStream_t ws = cs, gs = cs;
     if (beside) {
-        if (cudaStreamWaitEvent(ver.shs_, ver.efork_, 0) != cudaSuccess ||
-            cudaStreamWaitEvent(ver.sgs_, ver.efork_, 0) != cudaSuccess) {
-            err = "verify: the shared expert's branch could not fork";
-            return false;
-        }
+        if (!wait(ver.shs_, ver.efork_) || !wait(ver.sgs_, ver.efork_)) return false;
         ws = ver.shs_;
         gs = ver.sgs_;
     }
     const int64_t FS = g.n_ff_shexp;
     shared_expert_multi(n, ver.mixed_ + tb * N, nsw, (const uint16_t*) wgi->data, ver.sh_gate_ + (size_t) tb * FS,
                         ver.sh_up_ + (size_t) tb * FS, ver.sh_g_ + tb, ver.shared_ + tb * N, N, FS, ws, gs);
-    if (beside) {
-        stamp(l, kAtShared, ver.shs_);
-        if (cudaEventRecord(ver.shjoin_, ver.shs_) != cudaSuccess ||
-            cudaEventRecord(ver.sgjoin_, ver.sgs_) != cudaSuccess) {
-            err = "verify: the shared expert's branch could not join";
-            return false;
-        }
-    }
-    return true;
+    if (!beside) return true;
+    stamp(l, kAtShared, ver.shs_);
+    return mark(ver.shs_, ver.shjoin_) && mark(ver.sgs_, ver.sgjoin_);
 }
 
 // ---------------------------------------------------------------- pre(l, group): up to the ring
@@ -850,9 +865,6 @@ bool Verifier::WindowRecorder::gdn(const FlashLayer& L, int grp, float* xm) {
     const int tb = tg.begin[grp], te = tg.end[grp], n = te - tb;
     const WeightRef *wqkv = L.qkv, *wg = L.gate, *wout = L.ssm_out, *wa = L.alpha, *wb = L.beta, *wc = L.conv,
                     *wnm = L.ssm_norm, *wdt = L.dt, *wsa = L.ssm_a;
-    if (!native_of(wqkv, L.name(L.qkv), err) || !native_of(wg, L.name(L.gate), err) ||
-        !native_of(wout, L.name(L.ssm_out), err))
-        return false;
     const int64_t gi = gdn_idx[(size_t) L.layer];
     const auto [state, conv] = gdn_layer_state(ss, g, gi);
     float* qkv = ver.qkv_L_ + (size_t) gi * MT * C;
@@ -890,9 +902,6 @@ bool Verifier::WindowRecorder::qsa(const FlashLayer& L, int grp, float* xm) {
     const QsaState& st = ss.qsa_states[qi];
     const WeightRef *wik = L.idx_k, *wq = L.q, *wk = L.k, *wv = L.v, *wo = L.attn_out, *wiq = L.idx_q, *wqn = L.q_norm,
                     *wkn = L.k_norm, *wiqn = L.idx_q_norm, *wikn = L.idx_k_norm;
-    if (!native_of(wq, L.name(L.q), err) || !native_of(wk, L.name(L.k), err) || !native_of(wv, L.name(L.v), err) ||
-        !native_of(wo, L.name(L.attn_out), err))
-        return false;
     // the rms norm and rope of the group's heads in one launch: rows of `cols` read at in + r * stride,
     // token t's positions at pos_ + t * NH
     auto norm_rope = [&](const float* in, int stride, float* out, const WeightRef* norm, int heads, int cols,
@@ -922,12 +931,7 @@ bool Verifier::WindowRecorder::qsa(const FlashLayer& L, int grp, float* xm) {
                    ver.cap_, s, ver.sel_ + (size_t) tb * ver.cap_, ver.side_);
     if (!mark(ver.side_, ver.bjoin_)) return false;
     if (reads_q8(wk) || reads_q8(wv) || reads_q8(wq)) quant(xm, N, n);
-    if (cudaEventRecord(ver.pfork_, cs) != cudaSuccess || cudaStreamWaitEvent(ver.kst_, ver.pfork_, 0) != cudaSuccess ||
-        cudaStreamWaitEvent(ver.shs_, ver.pfork_, 0) != cudaSuccess ||
-        cudaStreamWaitEvent(ver.shs_, ver.iproj_, 0) != cudaSuccess) {
-        err = "verify: a branch could not fork";
-        return false;
-    }
+    if (!fork(ver.kst_, ver.pfork_) || !wait(ver.shs_, ver.pfork_) || !wait(ver.shs_, ver.iproj_)) return false;
     proj(wk, xm, ver.kcur_ + tb * NKV * HD, N, NKV * HD, n, ver.kst_);
     norm_rope(ver.kcur_ + tb * NKV * HD, (int) HD, ver.kcur_ + tb * NKV * HD, wkn, (int) NKV, (int) HD, ver.kst_);
     if (!mark(ver.kst_, ver.kjoin_)) return false;
@@ -955,16 +959,10 @@ bool Verifier::WindowRecorder::qsa(const FlashLayer& L, int grp, float* xm) {
 bool Verifier::WindowRecorder::router(const FlashLayer& L, int grp, float* xm) {
     const int64_t l = L.layer;
     const int tb = tg.begin[grp], n = tg.end[grp] - tb;
-    if (beside && cudaEventRecord(ver.efork_, cs) != cudaSuccess) {
-        err = "verify: the FFN read's branches could not fork";
-        return false;
-    }
+    if (beside && !mark(cs, ver.efork_)) return false;
     // the router, the doorbell and the main GPU's routed experts - the ones its VRAM tier holds, decided here from
     // the residency snapshot the pool reads too (it leaves their rows to the GPU)
-    if (l == 0 && grp == 0 && cudaStreamWaitEvent(cs, ver.res_ready_, 0) != cudaSuccess) {
-        err = "verify: the residency copy could not join";
-        return false;
-    }
+    if (l == 0 && grp == 0 && !wait(ver.res_ready_)) return false;
     int32_t* hit_plan = ver.dplan_ + (size_t) grp * (size_t) ver.plan_stride_;
     // one kernel: logits, top k, ring, hit plan
     const WeightRef* wr = L.router;
@@ -1008,15 +1006,9 @@ bool Verifier::WindowRecorder::router(const FlashLayer& L, int grp, float* xm) {
 // read: the shared expert, and the next layer's prediction
 bool Verifier::WindowRecorder::ring_branches(int64_t l, int grp) {
     const int tb = tg.begin[grp], n = tg.end[grp] - tb;
-    if (ver.n_tiers_ > 0 && cudaEventRecord(ver.g2fork_, cs) != cudaSuccess) {
-        err = "verify: a branch could not fork";
-        return false;
-    }
+    if (ver.n_tiers_ > 0 && !mark(cs, ver.g2fork_)) return false;
     for (int t = 0; t < ver.n_tiers_; ++t) {
-        if (cudaStreamWaitEvent(ver.g2s_[t], ver.g2fork_, 0) != cudaSuccess) {
-            err = "verify: a branch could not fork";
-            return false;
-        }
+        if (!wait(ver.g2s_[t], ver.g2fork_)) return false;
         wait_flag_ge(ver.io_.flag2.d + (size_t) (grp * kMaxGpuTiers + t) * kFlagWords, (uint32_t) (l * G + grp + 1),
                      ver.g2s_[t]);
         // its rows (a tier with peer access stored them into hit_out before its flag: the list's words alone)
@@ -1030,15 +1022,8 @@ bool Verifier::WindowRecorder::ring_branches(int64_t l, int grp) {
     if (!fork(ver.cps_, ver.cpfork_)) return false;
     wait_flag_ge(ver.io_.flag.d, (uint32_t) (l * G + grp + 1), ver.cps_);   // the CPU's share is in the mapped rows
     if (!mark(ver.cps_, ver.cpjoin_[grp])) return false;
-    if (beside && cudaEventRecord(ver.rdone_, cs) != cudaSuccess) {
-        err = "verify: the router's end could not be marked";
-        return false;
-    }
-    if (beside && !shared(l, grp)) return false;
-    if (branches(l) && cudaStreamWaitEvent(ver.side_, ver.efork_, 0) != cudaSuccess) {
-        err = "verify: the prediction branch could not fork";
-        return false;
-    }
+    if (beside && (!mark(cs, ver.rdone_) || !shared(l, grp))) return false;
+    if (branches(l) && !wait(ver.side_, ver.efork_)) return false;
     if (predicts(l)) {
         const WeightRef* wr1 = ver.layers_[(size_t) l + 1].router;
         const size_t half = (size_t) ((l + 1) & 1) * (size_t) (MT * K);
@@ -1061,18 +1046,11 @@ bool Verifier::WindowRecorder::ring_branches(int64_t l, int grp) {
         verify_router(pa, ver.side_);
     }
     if (corrects(l)) {   // after the prediction and the router, from the prediction the previous layer made
-        if (cudaStreamWaitEvent(ver.side_, ver.rdone_, 0) != cudaSuccess) {
-            err = "verify: the prediction's bias could not wait for the router";
-            return false;
-        }
+        if (!wait(ver.side_, ver.rdone_)) return false;
         verify_router_bias_update(ver.logits_ + tb * NE, ver.plogits_ + (size_t) (l & 1) * MT * NE, n,
                                   ver.pbias_ + (size_t) l * NE, ver.side_, (int) NE);
     }
-    if (branches(l) && cudaEventRecord(ver.join_, ver.side_) != cudaSuccess) {
-        err = "verify: the prediction branch could not join";
-        return false;
-    }
-    return true;
+    return !branches(l) || mark(ver.side_, ver.join_);
 }
 
 // ---------------------------------------------------------------- post(l, group): experts, combine
@@ -1153,11 +1131,7 @@ bool Verifier::WindowRecorder::post(int64_t l, int grp) {
     for (int t = 0; t < ver.n_tiers_; ++t)   // the GPU tiers', in `hit_out`
         if (!wait(ver.g2join_[grp][t])) return false;
     stamp(l, kAtTierWait, cs);
-    if (beside && (cudaStreamWaitEvent(cs, ver.shjoin_, 0) != cudaSuccess ||
-                   cudaStreamWaitEvent(cs, ver.sgjoin_, 0) != cudaSuccess)) {
-        err = "verify: the shared expert's branch could not join";
-        return false;
-    }
+    if (beside && (!wait(ver.shjoin_) || !wait(ver.sgjoin_))) return false;
     // only the CPU's rows cross PCIe here; the GPUs' come from `hit_out` (the pool leaves their rows unwritten)
     const int32_t* list2 = ver.n_tiers_ > 0 ? ver.list2_ + grp * ver.list2_stride_ : nullptr;
     native_moe_gather_combine(hit_out, ver.io_.ymiss.d + (size_t) tb * K * N, vram.dst, vram.counts + 1, pcie.dst,
@@ -1165,10 +1139,7 @@ bool Verifier::WindowRecorder::post(int64_t l, int grp) {
                               list2 != nullptr ? list2 + kTierListHeader : nullptr, list2, ver.w_ + tb * K,
                               ver.shared_ + tb * N, ver.sh_g_ + tb, ver.bo_ + tb * N, N, K, n, cs);
     stamp(l, kAtCombine, cs);
-    if (branches(l) && cudaStreamWaitEvent(cs, ver.join_, 0) != cudaSuccess) {
-        err = "verify: the prediction branch could not join";
-        return false;
-    }
+    if (branches(l) && !wait(ver.join_)) return false;
     if (const float* cv = cvec(l)) {   // the layer's write and its control vector
         CvecRows r;
         r.R = Rt(tb);
@@ -1186,29 +1157,14 @@ bool Verifier::WindowRecorder::post(int64_t l, int grp) {
     return true;
 }
 
-// ---- the head, T columns, and the argmax of each
-bool Verifier::WindowRecorder::head() {
-    const WeightRef *hn = ver.wt_->find("output_hc_norm.weight"), *hd = ver.wt_->find("output_hc_down.weight"),
-                    *hu = ver.wt_->find("output_hc_up.weight");
-    if (!hn || !hd || !hu) {
-        err = "verify: an output_hc_* weight is missing";
-        return false;
-    }
-    if (ver.head_ != nullptr && ver.head_->loaded()) {   // the final mixer, the window's tokens in one read
-        if (hn->kind != WeightKind::F32 || hd->kind != WeightKind::Bf16 || hu->kind != WeightKind::Bf16) {
-            err = "verify: the output_hc_* weights have the wrong engine forms";
-            return false;
-        }
-        FusedGrArgs a = hc_weights(HcWeights{hn, hd, hu, nullptr});
-        a.R = a.R_out = Rt(0);
-        a.lo = ver.lo_;
-        a.rs = ver.rs_;
-        a.mixed = ver.head_mixed_;
-        fused_gr_read_tokens(a, T, ver.grs_, cs, SH);
-    } else {
-        err = "verify: the model's head is not loaded";
-        return false;
-    }
+// ---- the head: the final mixer, the window's tokens in one read, then T columns and the argmax of each
+void Verifier::WindowRecorder::head() {
+    FusedGrArgs a = hc_weights(ver.head_hc_);
+    a.R = a.R_out = Rt(0);
+    a.lo = ver.lo_;
+    a.rs = ver.rs_;
+    a.mixed = ver.head_mixed_;
+    fused_gr_read_tokens(a, T, ver.grs_, cs, SH);
     if (ver.shead_ != nullptr) {   // the second GPU's part starts once the host sees the count
         if (!ver.head_peer_)       // (with peer access it reads this GPU's rows itself)
             copy_from_mapped(ver.shead_->input(), ver.head_mixed_, (int64_t) T * N, cs);
@@ -1217,7 +1173,6 @@ bool Verifier::WindowRecorder::head() {
     head_argmax(ver.head_->type(), ver.head_->weights(), ver.head_rows_, ver.head_mixed_, N, T, ver.xq_, ver.xil_,
                 ver.head_logits_, ver.arg_scratch_, ver.io_.out.d, ver.io_.val.d,
                 ver.nan_guard_ ? ver.io_.bad.d : nullptr, cs);
-    return true;
 }
 
 bool Verifier::WindowRecorder::record() {
@@ -1233,7 +1188,7 @@ bool Verifier::WindowRecorder::record() {
             if (l + 1 < g.n_layers && !pre(l + 1, grp)) return false;
         }
     stamp(g.n_layers, kAtLayers, cs);
-    if (!head()) return false;
+    head();
     if (ver.host_rows_)
         copy_from_mapped(ver.io_.rows.d, ver.R_, (int64_t) T * HC * N, cs);   // a plain copy kernel, here to host
     stamp(g.n_layers, kAtHead, cs);
@@ -1270,34 +1225,31 @@ bool Verifier::capture_commit(std::string& err) {
     if (commit_exec_ != nullptr) return true;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
-    const QsaShapes s = lamina::kernels::qsa_shapes(g);
-    const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ID = g.idx_key_dim, MT = max_t_;
-    const int64_t TS = (s.idx_block - 1) * ID;
-    const int64_t HS = (int64_t) NG_HIST * g.hc_dim();
+    const WindowDims& d = d_;
     const auto record = [&] {
-        copy_i32_from_mapped(commit_, io_.commit.d, 2 + MT, cs_);
+        copy_i32_from_mapped(commit_, io_.commit.d, 2 + d.MT, cs_);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < g.n_layers; ++l) {
             if (!is_qsa_layer(g, l)) {
                 const auto [state, conv] = gdn_layer_state(ss, g, gdn_index);
-                const float* qkv = qkv_L_ + (size_t) gdn_index * MT * C;
-                gdn_conv_commit(conv, qkv, (int) C, commit_, cs_);
-                gdn_step_commit(state, h_L_ + (size_t) gdn_index * MT * C, (int) C,
-                                gate_L_ + (size_t) gdn_index * MT * HV, beta_L_ + (size_t) gdn_index * MT * HV,
-                                (int) g.ssm_k_heads, (int) HV, (int) MT, commit_, cs_);
+                const float* qkv = qkv_L_ + (size_t) gdn_index * d.MT * d.C;
+                gdn_conv_commit(conv, qkv, (int) d.C, commit_, cs_);
+                gdn_step_commit(state, h_L_ + (size_t) gdn_index * d.MT * d.C, (int) d.C,
+                                gate_L_ + (size_t) gdn_index * d.MT * d.HV, beta_L_ + (size_t) gdn_index * d.MT * d.HV,
+                                (int) d.HK, (int) d.HV, (int) d.MT, commit_, cs_);
                 ++gdn_index;
             } else {
                 const QsaState& st = ss.qsa_states[qsa_index];
                 const WeightRef* wikn = layers_[(size_t) l].idx_k_norm;
-                copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qsa_index * TS, TS, cs_);
+                copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qsa_index * d.TS, d.TS, cs_);
                 const QsaIndexerBuffers ib = qsa_indexer_buffers(st);
-                native_qsa_indexer_append_multi(idx_raw_L_ + (size_t) (qsa_index * MT) * ID, commit_ + 2, 1, (int) MT,
-                                                0, (const float*) wikn->data, EPS, ib, s, st.max_cells, rope_scaling(),
-                                                cs_);
+                native_qsa_indexer_append_multi(idx_raw_L_ + (size_t) (qsa_index * d.MT) * d.ID, commit_ + 2, 1,
+                                                (int) d.MT, 0, (const float*) wikn->data, EPS, ib, d.s, st.max_cells,
+                                                rope_scaling(), cs_);
                 ++qsa_index;
             }
         }
-        if (ss.ple.ready()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cs_);
+        if (ss.ple.ready()) copy_indexed(ss.ple.hist, hist_snap_, d.HS, commit_ + 1, d.HS, cs_);
         return true;
     };
     return capture_graph(cs_, commit_exec_, "verify: the commit", err, record, "verify_commit");

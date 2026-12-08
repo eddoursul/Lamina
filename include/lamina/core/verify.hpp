@@ -86,7 +86,7 @@ public:
     Verifier& operator=(const Verifier&) = delete;
 
     /// `max_t` <= kVerifyMaxT.  `embed`: the token embedding (kept while this is used).  `head`: the model's native
-    /// head, which every window's graph ends with (without it no window is captured).
+    /// head, loaded, which every window's graph ends with.
     bool init(const WeightTable& wt, const NativeEmbed& embed, const ModelGeometry& g, SessionState& ss,
               const VerifyHits& hits, const NativeHead* head, int max_t, std::string& err);
 
@@ -253,6 +253,30 @@ private:
     bool capture_commit(std::string& err);
     class WindowRecorder;   // one window size's graph, as captured (verify.cpp)
     class WindowRun;        // one window's host side, launched and served (verify.cpp)
+    /// The window's widths, from the geometry and the largest window: what init sizes the buffers by and the
+    /// recordings index them by
+    struct WindowDims {
+        WindowDims() = default;
+        WindowDims(const ModelGeometry& g, int max_t);
+        int64_t N = 0, HC = 0, K = 0, NE = 0;              // n_embd, hc, a token's experts, the experts
+        int64_t C = 0, ZV = 0, HV = 0, HK = 0;             // GDN: conv channels, value width, value and key heads
+        int64_t NH = 0, HD = 0, NKV = 0, IQ = 0, ID = 0;   // QSA: heads, head width, K/V heads, the indexer's heads
+                                                           // and key width
+        int64_t MT = 0;                                    // the largest window (max_t)
+        int64_t HS = 0;                                    // a token's PLE history snapshot, floats
+        lamina::kernels::QsaShapes s;
+        int64_t TS = 0;   // a QSA layer's indexer tail snapshot, floats
+        int SH = -1;      // the compiled shape the kernels are instantiated for (core::kCompiledShapes)
+    };
+    // init's steps
+    bool check(std::string& err) const;
+    bool bind_layers(std::string& err);
+    bool bind_head(std::string& err);
+    bool map_staging(std::string& err);
+    bool make_streams(std::string& err);
+    bool make_arena(std::string& err);
+    void carve(Bump& b);
+    bool upload_tables(std::string& err);
     /// A window's token groups: one, or two in a split window (set_split), [0, (T + 1) / 2) and the rest, each with
     /// its share of the staging blobs
     struct TokenGroups {
@@ -281,7 +305,9 @@ private:
     VerifyHits hits_;
     const NativeEmbed* embed_ = nullptr;
     const NativeHead* head_ = nullptr;
+    HcWeights head_hc_;   // the head's final mixer (output_hc_*)
     int max_t_ = 0;
+    WindowDims d_;
     int last_t_ = 0;
     int64_t last_pos0_ = 0;
     int32_t last_tokens_[lamina::kernels::kVerifyMaxT] = {};
