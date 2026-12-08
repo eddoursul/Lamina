@@ -130,23 +130,32 @@ struct Pending {
     uint64_t at;   // its place in the allocation
     Upload job;    // its bytes (`dev` set once allocated)
 };
-}   // namespace
 
-bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key, std::set<std::string>& out,
-                               std::string& err) {
+/// The names of the tensors of the model of `shards` that `take(tensor, the trunk's layer count)` takes, into `out`;
+/// false with the error, `what` naming the caller
+template <class Take>
+bool tensor_names(const std::vector<std::string>& shards, const char* what, const Take& take,
+                  std::set<std::string>& out, std::string& err) {
     try {
         const lamina::GgufModel model(shards);
         const int64_t n_layers = trunk_layers(model.meta());
         for (size_t s = 0; s < model.size(); ++s)
-            for (const auto& tensor : model.shard(s).tensors())
-                if (native_dense_served(tensor.name, tensor.type, include_ple_key, n_layers) &&
-                    tensor.shape.size() == 2)
-                    out.insert(tensor.name);
+            for (const auto& t : model.shard(s).tensors())
+                if (take(t, n_layers)) out.insert(t.name);
         return true;
     } catch (const std::exception& error) {
-        err = std::string("native dense: ") + error.what();
+        err = std::string(what) + ": " + error.what();
         return false;
     }
+}
+}   // namespace
+
+bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key, std::set<std::string>& out,
+                               std::string& err) {
+    const auto served = [&](const lamina::TensorInfo& t, int64_t n_layers) {
+        return native_dense_served(t.name, t.type, include_ple_key, n_layers) && t.shape.size() == 2;
+    };
+    return tensor_names(shards, "native dense", served, out, err);
 }
 
 bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
@@ -235,17 +244,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
 }
 
 bool HcQ8::names(const std::vector<std::string>& shards, std::set<std::string>& out, std::string& err) {
-    try {
-        const lamina::GgufModel model(shards);
-        const int64_t n_layers = trunk_layers(model.meta());
-        for (size_t s = 0; s < model.size(); ++s)
-            for (const auto& t : model.shard(s).tensors())
-                if (hc_q8_name(t.name, n_layers) && hc_q8_type(t.type)) out.insert(t.name);
-        return true;
-    } catch (const std::exception& error) {
-        err = std::string("hc q8: ") + error.what();
-        return false;
-    }
+    const auto rounded = [](const lamina::TensorInfo& t, int64_t n_layers) {
+        return hc_q8_name(t.name, n_layers) && hc_q8_type(t.type);
+    };
+    return tensor_names(shards, "hc q8", rounded, out, err);
 }
 
 bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err) {
