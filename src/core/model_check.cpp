@@ -221,7 +221,7 @@ std::string flash_layers_problem(const GgufModel& m, const ModelGeometry& g) {
         if (!bad.empty()) return bad;
     }
     for (const char* n : {"output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight"})
-        if (m.find(n) == nullptr) return "verify: an output_hc_* weight is missing";
+        if (m.find(n) == nullptr) return std::string("verify: ") + n + " is missing";
     return NativeHead::problem(m, g.n_embd);
 }
 
@@ -431,10 +431,10 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
     const bool has_mtp = o.mtp && g.n_mtp > 0;
     for (int64_t l = 0; l < g.n_layers + (has_mtp ? 1 : 0) && fp.ok(); ++l) {
         const bool mtp = l >= g.n_layers;
-        const std::string p = "blk." + std::to_string(l) + ".";
+        const std::string at = "blk." + std::to_string(l), p = at + ".";
         const bool swa = g.swa[(size_t) l] != 0, has_idx = g.has_indexer(l), dense = !mtp && l < g.n_dense;
         const int eng = mtp ? -1 : g.engram_index(l);
-        if (!swa && !has_idx) return p + ": a sparse layer without an indexer, which this path does not run";
+        if (!swa && !has_idx) return at + ": a sparse layer without an indexer, which this path does not run";
         for (const char* n : {"attn_norm.weight", "attn_sinks.weight", "attn_q_a_norm.weight", "attn_kv_a_norm.weight",
                               "post_attention_norm.weight", "ffn_norm.weight", "post_ffw_norm.weight"})
             f32(p + n);
@@ -503,18 +503,18 @@ std::string inkling2_file_problem(const GgufModel& m, const FileCheckOptions& o)
     const int64_t N = g.n_embd, E = g.n_expert;
     // the experts (load(): the kernels' formats at this geometry, E blobs of the layout's rows)
     for (int64_t l = 0; l < g.n_layers; ++l) {
-        const std::string p = "blk." + std::to_string(l) + ".";
+        const std::string at = "blk." + std::to_string(l), p = at + ".";
         const TensorInfo* tg = m.find(p + "ffn_gate_up_exps.weight");
         const TensorInfo* td = m.find(p + "ffn_down_exps.weight");
         if (!tg || !td) return "missing " + p + (tg ? "ffn_down_exps.weight" : "ffn_gate_up_exps.weight");
         if (!K::native_expert_supported((int) tg->type, (int) td->type, N, g.n_ff, true))
-            return p + ": experts of " + tg->type_name() + " gate/up and " + td->type_name() +
+            return at + ": experts of " + tg->type_name() + " gate/up and " + td->type_name() +
                    " down rows, which the "
                    "expert kernels do not read at this geometry";
         const K::NativeExpertLayout gl = K::native_expert_layout((int) tg->type, (int) td->type, N, g.n_ff);
         if (tensor_payload_bytes(*tg) != (uint64_t) E * gl.down_off ||
             tensor_payload_bytes(*td) != (uint64_t) E * (gl.bytes - gl.down_off))
-            return p + ": the experts' tensors are not " + std::to_string(E) + " blobs of the layout's rows";
+            return at + ": the experts' tensors are not " + std::to_string(E) + " blobs of the layout's rows";
     }
     // each dense tensor as load() reads it (inkling2_load.cpp): floats (F32, or a type ggml dequantizes), mat
     FirstProblem fp(m);

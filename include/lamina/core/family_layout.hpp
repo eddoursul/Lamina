@@ -22,7 +22,6 @@
 #include "lamina/core/geometry.hpp"
 
 #include <cstdint>
-#include <cstdio>
 #include <set>
 #include <string>
 #include <vector>
@@ -42,10 +41,8 @@ inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, i
     const std::string p = lamina::architecture(meta) + ".";
     g = ModelGeometry{};
     g.family = family;
-    char buf[256];
     auto bad = [&](const char* what) {
-        std::snprintf(buf, sizeof buf, "%s: %s", meta.path().c_str(), what);
-        err = buf;
+        err = meta.path() + ": " + what;
         return false;
     };
     // a key the file carries replaces the default; `required` keys were checked present by the guard; one past

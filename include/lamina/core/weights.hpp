@@ -72,8 +72,8 @@ struct WeightRef {
 class WeightTable {
 public:
     /// The arena size the index asks for, readable WITHOUT loading anything - so a caller can allocate the arena
-    /// before committing to the load, and a plan that cannot fit is refused at startup rather than halfway through a
-    /// 5 GB upload.
+    /// before committing to the load, and a plan that cannot fit is refused at startup rather than halfway through its
+    /// upload.
     /// With `skip`, the size of the compacted arena that holds every tensor EXCEPT the named ones.
     static bool pool_bytes(const PackContents& pack, uint64_t& out, std::string& err,
                            const std::set<std::string>* skip = nullptr);

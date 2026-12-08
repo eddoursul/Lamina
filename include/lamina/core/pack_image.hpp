@@ -54,7 +54,7 @@ public:
 
     /// The pack of the model of `shards` (lamina::gguf_split_paths', the metadata shard first; the index and expert
     /// headers name it).  False with `err` for a model the engine cannot run: a tensor it has no form or kernels for,
-    /// NVFP4 or Hadamard-folded experts, a truncated file.
+    /// NVFP4 experts, experts folded otherwise than the trellis formats (prism.hadamard), a truncated file.
     static bool build(const std::vector<std::string>& shards, PackImage& out, std::string& err);
 
     const PackIndex& index() const override { return index_; }

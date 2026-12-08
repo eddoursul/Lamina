@@ -87,8 +87,8 @@ bool WeightTable::load(const PackContents& pack, void* arena_base, uint64_t aren
             return false;
         }
 
-    // the pinned staging buffer the rows cross the bus through: pinned because a 5 GB pageable upload spends its time
-    // in the driver copying through a bounce buffer, and bounded by CHUNK rather than by the largest tensor
+    // the pinned staging buffer the rows cross the bus through: pinned because a pageable upload spends its time in
+    // the driver copying through a bounce buffer, and bounded by CHUNK rather than by the largest tensor
     HostAlloc stage;
     if (!stage.alloc(CHUNK, cudaHostAllocDefault)) {
         err = "cudaHostAlloc for the staging buffer failed";

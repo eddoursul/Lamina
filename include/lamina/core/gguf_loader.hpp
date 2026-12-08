@@ -19,7 +19,6 @@
 
 namespace lamina::core {
 
-/// Zero bytes after each weight on the device: a kernel's k loop may read past a short last row (zero activations)
 /// A matrix on the device in its GGUF blocks: n_out rows of n_in values of ggml type `type`
 struct Mat {
     const uint8_t* d = nullptr;
@@ -39,11 +38,11 @@ inline size_t expert_stride(int gu_type, int d_type, size_t bytes, size_t align)
     return (bytes + unit - 1) / unit * unit;
 }
 
-/// A tensor's values as floats (F32 as it is, BF16 / F16 widened, Q8_0 scaled); false for another type
 /// Whether tensor_floats reads `t`: F32, BF16, F16, or Q8_0 of whole blocks (the rule the file checks hold a path's
 /// float vectors to).
 bool tensor_floats_reads(const lamina::TensorInfo& t);
-/// `t`'s values as floats from its bytes `src`; false for a type tensor_floats_reads refuses.
+/// `t`'s values as floats from its bytes `src` (F32 as it is, BF16 / F16 widened, Q8_0 scaled); false for a type
+/// tensor_floats_reads refuses.
 bool tensor_floats(const lamina::TensorInfo& t, const uint8_t* src, std::vector<float>& h);
 
 /// One upload of upload_parallel: `bytes` from `src` (host memory or a mapping) to `dev` on the current device

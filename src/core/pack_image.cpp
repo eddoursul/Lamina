@@ -392,7 +392,8 @@ bool router_experts(const lamina::GgufModel& model, int64_t n_layers, int64_t& n
         const std::string name = "blk." + std::to_string(l) + ".ffn_gate_inp.weight";
         const TensorInfo* r = model.find(name);
         if (r == nullptr || r->shape.size() < 2 || r->shape[1] == 0) {
-            err = "layer " + std::to_string(l) + ": missing " + name + " (the router, [n_embd, n_expert])";
+            err = "layer " + std::to_string(l) + ": " +
+                  (r == nullptr ? "missing " + name : name + " is not [n_embd, n_expert]") + " (the router)";
             return false;
         }
         if (l == 0) n_expert = (int64_t) r->shape[1];
@@ -430,7 +431,7 @@ bool expert_layer(const lamina::GgufModel& model, int64_t l, int64_t n_expert, i
         }
         per[r] = bytes / (uint64_t) n_expert;
     }
-    if (per[0] != per[1] || ts[0]->type != ts[1]->type) {
+    if (ts[0]->type != ts[1]->type) {   // (their widths: below)
         err = at + "gate and up differ in type";
         return false;
     }
