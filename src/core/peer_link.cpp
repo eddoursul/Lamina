@@ -14,7 +14,9 @@
 #include <filesystem>
 #include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
+#include <utility>
 
 #include "lamina/core/boot_cache.hpp"
 #include "lamina/core/cuda_host.hpp"
@@ -507,6 +509,7 @@ struct PeerLinks::State {
         PeerAccess access = PeerAccess::none;
     };
     std::map<std::pair<int, int>, Pair> pairs;   // by (lower ordinal, higher)
+    bool cards_said = false;                     // the rules' cards no GPU is: said at this start's first setup
 };
 
 PeerLinks& PeerLinks::get() {
@@ -526,6 +529,7 @@ bool PeerLinks::configure(const std::string& text, std::string& err) {
     const std::lock_guard<std::mutex> lk(s.mu);
     s.rules = std::move(rules);
     s.pairs.clear();   // (the checks stay: the boot's)
+    s.cards_said = false;
     return true;
 }
 
@@ -537,8 +541,21 @@ struct PairRule {
     int maker = -1;
 };
 
-// the rule of the first that names the pair (a, b), auto where none does; a rule whose card names no GPU, or whose
-// mode is a card outside the pair, is passed over (and said when `say`: the pair's setup, not the checks before it)
+// the cards of `rules` that name no GPU of `gpus` (or several), each said once: its rules are passed over
+void say_unknown_cards(const std::vector<PeerRule>& rules, const std::vector<GpuInfo>& gpus) {
+    std::set<std::string> said;
+    for (const PeerRule& r : rules)
+        for (const std::string* card : {&r.a, &r.b, &r.card}) {
+            std::string why;
+            if (card->empty() || *card == "*" || find_gpu(gpus, *card, why) >= 0 || !said.insert(*card).second)
+                continue;
+            std::fprintf(stderr, "lamina: --p2p: %s: the rules naming it are left out\n", why.c_str());
+        }
+}
+
+// the rule of the first that names the pair (a, b), auto where none does; a rule whose card names no GPU (said by
+// say_unknown_cards), or whose mode is a card outside the pair, is passed over (the latter said when `say`: the
+// pair's setup, not the checks before it)
 PairRule rule_for(const std::vector<PeerRule>& rules, int a, int b, const std::vector<GpuInfo>& gpus, bool say) {
     for (const PeerRule& r : rules) {
         const int x = rule_card(r.a, gpus), y = rule_card(r.b, gpus);
@@ -599,6 +616,7 @@ void PeerLinks::setup(const std::vector<std::pair<int, int>>& crossings, const s
     State& s = state();
     const std::lock_guard<std::mutex> lk(s.mu);
     const std::vector<GpuInfo> gpus = list_gpus();
+    if (!std::exchange(s.cards_said, true)) say_unknown_cards(s.rules, gpus);
     const OnDevice keep(-1);
     for (const auto& [key, w] : wanted_pairs(crossings)) {
         State::Pair p;
