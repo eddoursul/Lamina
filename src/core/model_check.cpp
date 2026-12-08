@@ -86,14 +86,6 @@ namespace {
 namespace K = lamina::kernels;
 namespace C = lamina::kernels::cpu;
 
-/// NativeDense::load's directory checks of every shard (native_dense.hpp's ShardDirectory)
-std::string dense_directory(const GgufModel& m) {
-    ShardDirectory dir;
-    for (size_t s = 0; s < m.size(); ++s)
-        if (std::string e = dir.check(m.shard(s)); !e.empty()) return e;
-    return {};
-}
-
 /// A check's first problem: once one is kept, every lookup after it passes (each family's rules in its own order)
 class FirstProblem {
 public:
@@ -169,7 +161,7 @@ std::string flash_experts_problem(const std::vector<std::string>& shards, const 
 // form (NativeDense::load), every shard's directory checked, the hyper-connection matrices in 8 bits (HcQ8::load)
 std::string flash_dense_problem(const GgufModel& m, const ModelGeometry& g, const FileCheckOptions& o) {
     if (std::string e = NativeEmbed::problem(m, g.n_embd, g.n_vocab); !e.empty()) return e;
-    if (std::string e = dense_directory(m); !e.empty()) return e;
+    if (std::string e = dense_spans_problem(m); !e.empty()) return e;
     bool any = false;
     for (size_t s = 0; s < m.size(); ++s)
         for (const TensorInfo& t : m.shard(s).tensors()) {

@@ -781,7 +781,8 @@ struct MetaNumbers {
 // holds it.
 //
 // Refused at construction: a later shard whose split keys disagree with shard 1's (another model's shard, or a
-// shard renamed into the family), a split model whose tensor directories do not add up to split.tensors.count,
+// shard renamed into the family) or that names another architecture, a split model whose tensor directories do not
+// add up to split.tensors.count,
 // and a tensor name present in two shards (GGUF has no index to say which one is meant).  Shards left out
 // (gguf_split_paths' table_apart) are taken where they held the per-layer embedding table alone: one tensor short of
 // split.tensors.count, per_layer_token_embd.weight in none of the shards present.
@@ -843,6 +844,7 @@ private:
                                      " has no general.architecture; the first shard "
                                      "of a split model carries the metadata");
         const MetaValue* total = split_key(*shards_[0], "split.tensors.count");
+        const std::string arch = shards_[0]->get("general.architecture")->s;
         uint64_t tensors = 0, last = 0;
         bool table = false;
         for (size_t i = 0; i < n; ++i) {
@@ -857,6 +859,10 @@ private:
                                          std::to_string(i + 1) + " of " + std::to_string(declared) +
                                          " of this model (split.count / split.no / "
                                          "split.tensors.count)");
+            // a later shard naming an architecture (a re-split repeats it on every shard) names the first's
+            if (const MetaValue* a = g.get("general.architecture"); a != nullptr && a->s != arch)
+                throw std::runtime_error("GGUF: " + g.path() + " is a shard of a " + a->s + " model, " +
+                                         shards_[0]->path() + " of a " + arch + " model");
             last = no->u;
             tensors += g.stored_tensors();
             for (const auto& t : g.tensors()) table = table || t.name == "per_layer_token_embd.weight";

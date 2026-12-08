@@ -70,36 +70,20 @@ bool hc_q8_name(const std::string& name, int64_t n_layers) {
            name.ends_with(".hc_ffn_down.weight") || name.ends_with(".hc_ffn_up.weight");
 }
 
-std::string ShardDirectory::check(const lamina::GgufFile& gguf) {
-    const auto* count = gguf.get("split.count");
-    const auto* number = gguf.get("split.no");
-    const auto* tensors = gguf.get("split.tensors.count");
-    const auto* architecture = gguf.get("general.architecture");
-    if (number && !numbers_.insert(number->u).second) return "native dense: duplicate split shard number";
-    // A re-split GGUF (Huihui's Q8_0) repeats general.architecture on every shard but keeps the architecture's numeric
-    // keys (block_count ...) on the first one only: the full guard is the first shard's (or a single file's); a later
-    // shard that names an architecture must name the same one
-    if (architecture && (!number || number->u == 0)) {
-        have_architecture_ = true;
-        first_arch_ = architecture->s;
-        if (count && number && tensors && number->u == 0 && count->u > 1) {
-            split_count_ = count->u;
-            split_tensors_ = tensors->u;
+std::string dense_spans_problem(const lamina::GgufModel& model) {
+    const int64_t n_layers = trunk_layers(model.meta());
+    for (size_t s = 0; s < model.size(); ++s) {
+        const lamina::GgufFile& gguf = model.shard(s);
+        // the trunk's tensors not uploaded too: the pack and the expert source read them from the file
+        const uint64_t payload = gguf.file_size() - gguf.data_start();
+        for (const auto& tensor : gguf.tensors()) {
+            if (past_trunk(tensor.name, n_layers)) continue;
+            const uint64_t bytes = lamina::tensor_payload_bytes(tensor);
+            if (bytes == 0)   // a type without a block geometry, a row no block divides, no values or an overflow
+                return "native dense: invalid block geometry or extent " + tensor.name;
+            if (tensor.offset > payload || bytes > payload - tensor.offset)
+                return "native dense: truncated payload " + tensor.name;
         }
-    } else if (!have_architecture_ || !split_count_ || !count || !number || !tensors || count->u != split_count_ ||
-               number->u == 0 || number->u >= split_count_ || tensors->u != split_tensors_ ||
-               (architecture && architecture->s != first_arch_)) {
-        return "native dense: additional shard must match the architecture-validated first shard's split metadata";
-    }
-    // every directory span inside the file, the tensors not uploaded too (the reader refused spans that overlap when it
-    // opened the file)
-    const uint64_t payload = gguf.file_size() - gguf.data_start();
-    for (const auto& tensor : gguf.tensors()) {
-        const uint64_t bytes = lamina::tensor_payload_bytes(tensor);
-        if (bytes == 0)   // a type without a block geometry, a row no block divides, no values or an overflow
-            return "native dense: invalid block geometry or extent " + tensor.name;
-        if (tensor.offset > payload || bytes > payload - tensor.offset)
-            return "native dense: truncated payload " + tensor.name;
     }
     return {};
 }
@@ -170,24 +154,17 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
     }
     try {
         std::vector<Pending> pending;
-        std::set<std::string> seen;
         uint64_t total = 0, room = 0;
-        ShardDirectory dir;
         // the shards together: a later shard's merged weights are listed by their halves (lamina::split_merged)
         const lamina::GgufModel model(shards);
         err = lamina::check_architecture(model.meta());   // (the metadata shard's guard)
+        if (err.empty()) err = dense_spans_problem(model);
         if (!err.empty()) return false;
         const int64_t n_layers = trunk_layers(model.meta());
         for (size_t s = 0; s < model.size(); ++s) {
             const lamina::GgufFile& gguf = model.shard(s);
-            err = dir.check(gguf);
-            if (!err.empty()) return false;
             for (const auto& tensor : gguf.tensors()) {
                 if (!native_dense_name(tensor.name, include_ple_key, n_layers)) continue;
-                if (!seen.insert(tensor.name).second) {
-                    err = "native dense: duplicate tensor " + tensor.name;
-                    return false;
-                }
                 auto found = table.table_.find(tensor.name);
                 if (found == table.table_.end()) {
                     err = "native dense: tensor absent from canonical table: " + tensor.name;

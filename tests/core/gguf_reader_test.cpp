@@ -16,7 +16,8 @@
 //     past (the key after it read, a header cut inside it and values nested too deep refused as in one kept)
 //   * the metadata's numbers: signed values as signed, a float not read as an integer's 0 (MetaNumbers, the end ids,
 //     the split keys, the guard's refusal of a float eos_token_id)
-//   * a split model's shards: a lone later shard named by its number, a split named with .GGUF
+//   * a split model's shards: a lone later shard named by its number, a split named with .GGUF, a later shard of
+//     another architecture refused
 //   * a qwen4exp file's merged weights listed by their halves (split_merged), a later shard's by the first's rows
 #include "gguf_fixture.hpp"
 
@@ -498,6 +499,17 @@ void split_names(const fs::path& dir) {
     const fs::path m1 = small_file(dir, "more-00001-of-00002.gguf", fixture::split_keys(0, 2, 3));
     const std::string e5 = opens(lamina::gguf_split_paths(m1.string(), true));
     check(has(e5, "hold more than its per-layer embedding table"), "a missing shard of two tensors is refused: " + e5);
+    // a later shard naming an architecture (a re-split repeats it on every shard): the first's, or refused
+    const fs::path a1 = small_file(dir, "arch-00001-of-00002.gguf", fixture::split_keys(0, 2, 2));
+    std::vector<Kv> same = fixture::split_keys(1, 2, 2), other = same;
+    same.insert(same.begin(), fixture::str("general.architecture", "test"));
+    other.insert(other.begin(), fixture::str("general.architecture", "llama"));
+    fixture::write(dir / "arch-00002-of-00002.gguf", same, {{"u.weight", {32}, 0, 3}});
+    const std::string e6 = opens(lamina::gguf_split_paths(a1.string()));
+    fixture::write(dir / "arch-00002-of-00002.gguf", other, {{"u.weight", {32}, 0, 3}});
+    const std::string e7 = opens(lamina::gguf_split_paths(a1.string()));
+    check(e6.empty() && has(e7, "is a shard of a llama model"),
+          "a later shard of the first's architecture taken, of another refused: " + e6 + e7);
 }
 
 void merged_weights(const fs::path& dir) {

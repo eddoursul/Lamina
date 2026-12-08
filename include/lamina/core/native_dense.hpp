@@ -9,7 +9,8 @@
 
 namespace lamina {
 class GgufFile;
-}
+class GgufModel;
+}   // namespace lamina
 
 namespace lamina::core {
 class WeightTable;
@@ -34,18 +35,10 @@ uint64_t native_dense_bytes(uint32_t type, int64_t n_in, int64_t n_out);
 bool hc_q8_name(const std::string& name, int64_t n_layers);
 /// The types HcQ8 takes: Q8_0 (as stored), BF16, F16 and F32 (rounded); a matrix of another type keeps its BF16 copy
 bool hc_q8_type(uint32_t type);
-/// NativeDense::load's checks of the shards' directories, a shard at a time in their order: the split metadata of a
-/// later shard against the first's (its architecture checked by the caller), each tensor's block geometry, extent and
-/// span inside the payload, no two spans overlapping.  "" or what fails ("native dense: ...").
-struct ShardDirectory {
-    std::string check(const lamina::GgufFile& gguf);
-
-private:
-    std::set<uint64_t> numbers_;
-    uint64_t split_count_ = 0, split_tensors_ = 0;
-    bool have_architecture_ = false;
-    std::string first_arch_;
-};
+/// NativeDense::load's check of the model's directories: each tensor of the trunk (an in-file MTP block's are the draft
+/// layer's load's to check) of a known size, inside its file.  "" or the first that is not ("native dense: ...").
+/// The model refused overlapping spans, a tensor in two shards and another split's shards when it was opened.
+std::string dense_spans_problem(const lamina::GgufModel& model);
 
 // The GDN, QSA and shared-expert projections in their GGUF blocks (or BF16 rows), uploaded once and attached to the
 // matching WeightRef (native_data): the form the verify window and the prompt path read them in.  Unsupported types
