@@ -111,21 +111,26 @@ struct ElasticPool {
         const uint64_t G = vmm_granularity();
         return off.empty() ? 0 : off.back() + ((uint64_t) n_pages * per_page.back() + extra.back() + G - 1) / G * G;
     }
+    /// Array a's chunks: its first, the first past those `pages` pages take, and the next array's first (the range's
+    /// end for the last)
+    struct Span {
+        int64_t first, need, end;
+    };
+    Span span(size_t a, int64_t pages) const {
+        const uint64_t G = vmm_granularity();
+        const int64_t first = (int64_t) (off[a] / G);
+        return {first, first + (int64_t) (((uint64_t) pages * per_page[a] + extra[a] + G - 1) / G),
+                a + 1 < off.size() ? (int64_t) (off[a + 1] / G) : range.chunks()};
+    }
 };
 std::vector<std::unique_ptr<ElasticPool>> g_pools;
 
-int64_t pool_chunks(const ElasticPool& p, size_t a, int64_t pages) {
-    const uint64_t G = vmm_granularity();
-    return (int64_t) (((uint64_t) pages * p.per_page[a] + p.extra[a] + G - 1) / G);
-}
 /// Array a's bytes mapped from its start.
 uint64_t pool_mapped_bytes(const ElasticPool& p, size_t a) {
-    const uint64_t G = vmm_granularity();
-    const int64_t c0 = (int64_t) (p.off[a] / G);
-    const int64_t end = a + 1 < p.off.size() ? (int64_t) (p.off[a + 1] / G) : p.range.chunks();
-    int64_t c = 0;
-    while (c0 + c < end && p.range.mapped(c0 + c)) ++c;
-    return std::min<uint64_t>((uint64_t) c * G, (uint64_t) p.n_pages * p.per_page[a] + p.extra[a]);
+    const ElasticPool::Span c = p.span(a, p.n_pages);
+    int64_t n = 0;
+    while (c.first + n < c.end && p.range.mapped(c.first + n)) ++n;
+    return std::min<uint64_t>((uint64_t) n * vmm_granularity(), (uint64_t) p.n_pages * p.per_page[a] + p.extra[a]);
 }
 int64_t pool_pages(const ElasticPool& p, int64_t cells) {
     return std::min<int64_t>(p.n_pages, std::max<int64_t>((cells + p.page_size - 1) / p.page_size, 1));
@@ -154,12 +159,12 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<VmmChunk()>& t
     size_t most = 0;
     bool mapped_all = true;
     for (size_t a = 0; a < p.off.size() && mapped_all; ++a) {
-        const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, pages);
-        for (int64_t c = c0; c < c1; ++c)
+        const ElasticPool::Span span = p.span(a, pages);
+        for (int64_t c = span.first; c < span.need; ++c)
             if (!p.range.mapped(c)) fresh[a].push_back(c);
         if (fresh[a].empty()) continue;
         most = std::max(most, fresh[a].size());
-        if (!p.range.map_range(c0, c1, take)) {
+        if (!p.range.map_range(span.first, span.need, take)) {
             std::fprintf(stderr, "lamina: the elastic K/V could not map %zu chunks (the driver has no VRAM left)\n",
                          fresh[a].size());
             mapped_all = false;   // what was mapped stays mapped, and a later growth skips it: cleared below too
@@ -324,13 +329,12 @@ int64_t qsa_kv_elastic_cells() {
     return cells;
 }
 int64_t qsa_kv_elastic_need(int64_t cells) {
-    const uint64_t G = vmm_granularity();
     int64_t n = 0;
     for (const auto& p : g_pools) {
         const int64_t pages = pool_pages(*p, cells);
         for (size_t a = 0; a < p->off.size(); ++a) {
-            const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, pages);
-            for (int64_t c = c0; c < c1; ++c) n += !p->range.mapped(c);
+            const ElasticPool::Span span = p->span(a, pages);
+            for (int64_t c = span.first; c < span.need; ++c) n += !p->range.mapped(c);
         }
     }
     return n;
@@ -341,14 +345,12 @@ bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take) {
     return cudaDeviceSynchronize() == cudaSuccess;
 }
 int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give) {
-    const uint64_t G = vmm_granularity();
     int64_t n = 0;
     for (auto& p : g_pools) {
         const int64_t pages = pool_pages(*p, cells);
         for (size_t a = 0; a < p->off.size(); ++a) {
-            const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, pages);
-            const int64_t end = a + 1 < p->off.size() ? (int64_t) (p->off[a + 1] / G) : p->range.chunks();
-            for (int64_t c = c1; c < end; ++c)
+            const ElasticPool::Span span = p->span(a, pages);
+            for (int64_t c = span.need; c < span.end; ++c)
                 if (const VmmChunk h = p->range.unmap(c)) {
                     give(h);
                     ++n;
