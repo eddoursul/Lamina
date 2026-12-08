@@ -99,6 +99,8 @@ constexpr int kPcieShareOne = 1 << kPcieShareBits;
 /// experts in its VRAM tier the window decides itself, from the residency the pool reads too.)  Groups of entries
 /// that share a blob: `ptr2[q]` is staging slot q (DMA) or the arena's device alias, its entries dst/tok
 /// [start2[q], start2[q + 1]).  counts[1] = entries, counts[2] = groups.
+/// The GPU tiers' list's header (GpuPlanSink::gpu2_list): the entries' count, then each tier's end
+constexpr int kTierListHeader = 1 + kMaxGpuTiers;
 struct GpuPlanSink {
     int32_t* counts = nullptr;
     int32_t* dst = nullptr;               ///< cap: the entry's row of parts (token * k + j)
@@ -119,9 +121,9 @@ struct GpuPlanSink {
     /// The GPU reads only the rows it did not compute, so the pool leaves the GPU's rows of `out` unwritten.
     bool host_rows_only = false;
     /// The GPU tiers' shares of this token group (mapped; null without a tier): their entries, tier by tier,
-    /// [n, end of tier 0's, of tier 1's, of tier 2's, entries], and per tier the flag its graph raises to `ring` once
-    /// its rows are in `out`, which the main GPU waits for.  The pool raises a tier's flag itself when that tier takes
-    /// no share, and sets its `tier_ring` to `ring` once the flag is raised or a share is submitted.
+    /// [n, each tier's end (kTierListHeader words so far), entries], and per tier the flag its graph raises to `ring`
+    /// once its rows are in `out`, which the main GPU waits for.  The pool raises a tier's flag itself when that tier
+    /// takes no share, and sets its `tier_ring` to `ring` once the flag is raised or a share is submitted.
     int32_t* gpu2_list = nullptr;
     uint32_t* tier_flag[kMaxGpuTiers] = {};
     uint32_t ring = 0, tier_ring[kMaxGpuTiers] = {};

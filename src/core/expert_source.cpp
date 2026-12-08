@@ -217,7 +217,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         int32_t* L = S2->gpu2_list;
         int at = 0;
         for (int t = 0; t < NT; ++t) {
-            for (int i = 0; i < n2e[t]; ++i) L[4 + at + i] = g2_ent[t][i];
+            for (int i = 0; i < n2e[t]; ++i) L[kTierListHeader + at + i] = g2_ent[t][i];
             at += n2e[t];
             L[1 + t] = at;
         }

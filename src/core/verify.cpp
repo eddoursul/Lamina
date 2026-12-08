@@ -314,7 +314,7 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
 
     // ---- mapped staging (portable where the GPU tiers write: their rows and flags)
     const unsigned portable = cudaHostAllocMapped | cudaHostAllocPortable;
-    list2_stride_ = (4 + (int64_t) (T * K) + 3) & ~3ll;
+    list2_stride_ = (kTierListHeader + (int64_t) (T * K) + 3) & ~3ll;
     const auto& lay = *hits.layout;
     xk_layer_.assign((size_t) g.n_layers, 0);
     x1_layer_.assign((size_t) g.n_layers, 0);
@@ -1170,8 +1170,8 @@ bool Verifier::WindowRecorder::post(int64_t l, int grp) {
     const int32_t* list2 = ver.n_tiers_ > 0 ? ver.list2_ + grp * ver.list2_stride_ : nullptr;
     native_moe_gather_combine(hit_out, ver.io_.ymiss.d + (size_t) tb * K * N, vram.dst, vram.counts + 1, pcie.dst,
                               pcie.counts != nullptr ? pcie.counts + 1 : nullptr,
-                              list2 != nullptr ? list2 + 4 : nullptr, list2, ver.w_ + tb * K, ver.shared_ + tb * N,
-                              ver.sh_g_ + tb, ver.bo_ + tb * N, N, K, n, cs);
+                              list2 != nullptr ? list2 + kTierListHeader : nullptr, list2, ver.w_ + tb * K,
+                              ver.shared_ + tb * N, ver.sh_g_ + tb, ver.bo_ + tb * N, N, K, n, cs);
     stamp(l, kAtCombine, cs);
     if (branches(l) && cudaStreamWaitEvent(cs, ver.join_, 0) != cudaSuccess) {
         err = "verify: the prediction branch could not join";
@@ -1586,7 +1586,7 @@ void Verifier::WindowRun::serve_ring(int64_t l, int grp, uint32_t want, PoolMult
     bool unsent = false;   // a tier's share did not go out (the pool failed): empty ones, each flag raised
     for (int t = 0; t < v.n_tiers_; ++t) unsent = unsent || sink.tier_ring[t] != want;
     if (unsent) {
-        for (int i = 0; i < 4; ++i) sink.gpu2_list[i] = 0;
+        for (int i = 0; i < kTierListHeader; ++i) sink.gpu2_list[i] = 0;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         platform::device_store_fence();
         for (int t = 0; t < v.n_tiers_; ++t)
@@ -1685,7 +1685,7 @@ bool Verifier::WindowRun::finish_head(int32_t* out) {
 // flags held at their top until it has ended (a GPU tier's share still under way stores its ring over its flag)
 bool Verifier::WindowRun::release() {
     for (int grp = 0; grp < 2; ++grp)
-        for (int i = 0; i < 4; ++i) v.io_.list2.h[grp * v.list2_stride_ + i] = 0;
+        for (int i = 0; i < kTierListHeader; ++i) v.io_.list2.h[grp * v.list2_stride_ + i] = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     platform::device_store_fence();
     release_flags(flags, kHostFlags, v.cs_);
