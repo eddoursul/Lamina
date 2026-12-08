@@ -88,6 +88,14 @@ bool SplitHead::capture(int T, bool logits, std::string& err) {
     return capture_graph(s_, exec_[T][logits], "split head: a window of " + std::to_string(T) + " rows", err, record);
 }
 
+bool SplitHead::capture_all(std::string& err) {
+    OnDevice scope(dev_);
+    for (int T = 1; T <= max_t_; ++T)
+        for (const bool logits : {false, true})
+            if (!capture(T, logits, err)) return false;
+    return true;
+}
+
 bool SplitHead::submit(int T, bool logits, std::string& err) {
     if (T < 1 || T > max_t_) {
         err = "split head: window size out of range";

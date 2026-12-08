@@ -1279,6 +1279,7 @@ bool Verifier::capture(int T, std::string& err) {
 bool Verifier::capture_all(std::string& err) {
     for (int T = 1; T <= max_t_; ++T)
         if (!capture(T, err)) return false;
+    if (shead_ != nullptr && shead_->on() && !shead_->capture_all(err)) return false;   // the split head's parts
     return capture_commit(err);
 }
 

@@ -40,9 +40,12 @@ public:
     /// Mapped: the head's input rows the main GPU writes (max_t x n_in floats) and the count it raises after them.
     float* input() const { return h_in_.as<float>(); }
     /// Where this GPU's part reads the head's input: the main GPU's own rows, over this GPU's peer access
-    /// (core::PeerLinks), in place of input() (which the main GPU then leaves unwritten); null: input().  Before the
-    /// first submit.
+    /// (core::PeerLinks), in place of input() (which the main GPU then leaves unwritten); null: input().  Before
+    /// capture_all.
     void set_source(const float* rows) { src_ = rows; }
+    /// Every window size's part, with and without the logits' copy, captured and uploaded (Verifier::capture_all): the
+    /// instantiates take VRAM, which a start then counts, and no request's window captures one.
+    bool capture_all(std::string& err);
     int device() const { return dev_; }
     uint32_t* handoff() const { return h_hand_.as<uint32_t>(); }
     /// Launches this GPU's part for a window of T tokens (after the handoff count has risen); `logits` copies its
