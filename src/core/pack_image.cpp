@@ -65,24 +65,16 @@ bool ends_with(const std::string& s, const char* p) {
 /// is_expert: the routed experts, which the expert table describes and the engine reads from the GGUF.
 bool is_expert(const std::string& name) { return starts_with(name, "blk.") && ends_with(name, "_exps.weight"); }
 
-/// prism.hadamard.*, what a Hadamard-folded file says of its experts (hadamard.hpp): into `h` (block 0 without the
-/// metadata), or false with the reason.  What this engine cannot apply
-/// is refused: a folded weight run unrotated computes plausible garbage.  Identity signs become +1s of the experts'
-/// input widths, `n_embd` (gate and up) and `n_ff` (down): every user of a fold then rotates with a sign vector (the
-/// prompt path's quantizers rotate only where given one).
-bool read_hadamard(const lamina::GgufFile& meta, int64_t n_layers, uint64_t n_embd, uint64_t n_ff,
-                   lamina::kernels::cpu::HadamardSpec& h, std::string& err) {
-    using lamina::MetaType;
-    const auto text = [&](const char* key) -> std::string {
-        const lamina::MetaValue* v = meta.get(key);
-        return v != nullptr && v->type == MetaType::STRING ? v->s : std::string();
-    };
-    const lamina::MetaValue* ver = meta.get("prism.hadamard.version");
-    if (ver == nullptr) return true;
-    if (ver->num() != 1.0) {
-        err = "prism.hadamard: an unknown version";
-        return false;
-    }
+/// A string key of `meta`, "" where it is absent or of another type
+std::string meta_text(const lamina::GgufFile& meta, const char* key) {
+    const lamina::MetaValue* v = meta.get(key);
+    return v != nullptr && v->type == lamina::MetaType::STRING ? v->s : std::string();
+}
+
+/// prism.hadamard's transform as this engine applies it: version 1, blocks of kHadamardBlock values, the normalized
+/// Sylvester transform along the input dimension, no rotated embedding; its sign mode into `mode`.  "" or the refusal.
+std::string hadamard_transform_problem(const lamina::GgufFile& meta, std::string& mode) {
+    if (meta.get("prism.hadamard.version")->num() != 1.0) return "prism.hadamard: an unknown version";
     // the block size compared as read (a cast to int of a value past int's range is undefined): the kernels' registers
     // and warps are cut for one
     const lamina::MetaValue* blk = meta.get("prism.hadamard.block_size");
@@ -91,90 +83,94 @@ bool read_hadamard(const lamina::GgufFile& meta, int64_t n_layers, uint64_t n_em
     if (read_block != block) {
         char got[32];
         std::snprintf(got, sizeof got, "%g", read_block);
-        err =
-            std::string("prism.hadamard: a block of ") + got + " values; this engine rotates " + std::to_string(block);
-        return false;
+        return std::string("prism.hadamard: a block of ") + got + " values; this engine rotates " +
+               std::to_string(block);
     }
-    if (text("prism.hadamard.transform") != "normalized-sylvester-walsh-hadamard" ||
-        text("prism.hadamard.axis") != "input-last-dimension") {
-        err = "prism.hadamard: an unknown transform or axis";
-        return false;
-    }
-    if (meta.get("prism.hadamard.inverse_weight_names") != nullptr) {
-        err = "prism.hadamard: a rotated token embedding, which this engine does not read";
-        return false;
-    }
-    const std::string mode = text("prism.hadamard.sign_mode");
-    if (mode != "identity" && mode != "explicit") {
-        err = "prism.hadamard: an unknown sign mode";
-        return false;
-    }
+    if (meta_text(meta, "prism.hadamard.transform") != "normalized-sylvester-walsh-hadamard" ||
+        meta_text(meta, "prism.hadamard.axis") != "input-last-dimension")
+        return "prism.hadamard: an unknown transform or axis";
+    if (meta.get("prism.hadamard.inverse_weight_names") != nullptr)
+        return "prism.hadamard: a rotated token embedding, which this engine does not read";
+    mode = meta_text(meta, "prism.hadamard.sign_mode");
+    if (mode != "identity" && mode != "explicit") return "prism.hadamard: an unknown sign mode";
+    return {};
+}
+
+/// The trunk's folded weights (prism.hadamard.weight_names) as `h.roles`: the routed experts' alone, each once, gate
+/// and up together.  "" or the refusal.
+std::string hadamard_roles_problem(const lamina::GgufFile& meta, int64_t n_layers,
+                                   lamina::kernels::cpu::HadamardSpec& h) {
     const lamina::MetaValue* names = meta.get("prism.hadamard.weight_names");
-    if (names == nullptr || names->type != MetaType::ARRAY || names->items.size() != names->count ||
-        names->count == 0) {
-        err = "prism.hadamard: no list of folded weights";
-        return false;
-    }
+    if (names == nullptr || names->type != lamina::MetaType::ARRAY || names->items.size() != names->count ||
+        names->count == 0)
+        return "prism.hadamard: no list of folded weights";
+    static const struct {
+        const char* suffix;
+        uint8_t bit;
+    } roles[] = {{".ffn_gate_exps.weight", 1}, {".ffn_up_exps.weight", 2}, {".ffn_down_exps.weight", 4}};
     h.roles.assign((size_t) n_layers, 0);
     for (const lamina::MetaValue& n : names->items) {
         if (past_trunk(n.s, n_layers)) continue;   // an in-file MTP block's experts, which the trunk does not read
-        static const struct {
-            const char* suffix;
-            uint8_t bit;
-        } roles[] = {{".ffn_gate_exps.weight", 1}, {".ffn_up_exps.weight", 2}, {".ffn_down_exps.weight", 4}};
         uint8_t bit = 0;
         for (const auto& r : roles)
             if (ends_with(n.s, r.suffix)) bit = r.bit;
         const int64_t l = lamina::block_layer(n.s);
-        if (bit == 0 || l < 0 || l >= n_layers || (h.roles[(size_t) l] & bit) != 0) {
-            err = "prism.hadamard folds " + n.s + "; this engine rotates the routed experts' inputs only, once each";
-            return false;
-        }
+        if (bit == 0 || l < 0 || l >= n_layers || (h.roles[(size_t) l] & bit) != 0)
+            return "prism.hadamard folds " + n.s + "; this engine rotates the routed experts' inputs only, once each";
         h.roles[(size_t) l] |= bit;
     }
     for (int64_t l = 0; l < n_layers; ++l)
-        if (((h.roles[(size_t) l] & 1) != 0) != ((h.roles[(size_t) l] & 2) != 0)) {
-            err = "layer " + std::to_string(l) + ": prism.hadamard folds only one of gate and up, which share an input";
-            return false;
+        if (((h.roles[(size_t) l] & 1) != 0) != ((h.roles[(size_t) l] & 2) != 0))
+            return "layer " + std::to_string(l) +
+                   ": prism.hadamard folds only one of gate and up, which share an input";
+    return {};
+}
+
+/// prism.hadamard's explicit sign vectors as `h.signs`: whole blocks a width, each width once, +1 and -1 alone, every
+/// value taken.  "" or the refusal.
+std::string hadamard_signs_problem(const lamina::GgufFile& meta, lamina::kernels::cpu::HadamardSpec& h) {
+    const lamina::MetaValue* sw = meta.get("prism.hadamard.sign_widths");
+    const lamina::MetaValue* sv = meta.get("prism.hadamard.sign_values");
+    if (sw == nullptr || sv == nullptr || sw->type != lamina::MetaType::ARRAY || sv->type != lamina::MetaType::ARRAY ||
+        sv->items.size() != sv->count)
+        return "prism.hadamard: no sign vectors";
+    const std::string unfit = "prism.hadamard: sign widths and values that do not fit";
+    uint64_t at = 0;
+    for (const lamina::MetaValue& w : sw->items) {
+        const uint64_t width = w.u;
+        // (what is left of the values bounds it, so no sum wraps and a width taken is an int: the values are an array
+        // the reader kept, of kMetaArrayKept at most)
+        if (width == 0 || width % (uint64_t) kernels::cpu::kHadamardBlock != 0 || width > sv->count - at ||
+            h.signs.count((int) width) != 0)
+            return unfit;
+        std::vector<float>& v = h.signs[(int) width];
+        v.resize((size_t) width);
+        for (uint64_t i = 0; i < width; ++i) {
+            const int64_t sign = (int64_t) sv->items[(size_t) (at + i)].u;
+            if (sign != 1 && sign != -1) return "prism.hadamard: a sign that is not +1 or -1";
+            v[(size_t) i] = (float) sign;
         }
-    if (mode == "explicit") {
-        const lamina::MetaValue* sw = meta.get("prism.hadamard.sign_widths");
-        const lamina::MetaValue* sv = meta.get("prism.hadamard.sign_values");
-        if (sw == nullptr || sv == nullptr || sw->type != MetaType::ARRAY || sv->type != MetaType::ARRAY ||
-            sv->items.size() != sv->count) {
-            err = "prism.hadamard: no sign vectors";
-            return false;
-        }
-        uint64_t at = 0;
-        for (const lamina::MetaValue& w : sw->items) {
-            const uint64_t width = w.u;
-            // (what is left of the values bounds it, so no sum wraps and a width taken is an int: the values are an
-            // array the reader kept, of kMetaArrayKept at most)
-            if (width == 0 || width % (uint64_t) block != 0 || width > sv->count - at ||
-                h.signs.count((int) width) != 0) {
-                err = "prism.hadamard: sign widths and values that do not fit";
-                return false;
-            }
-            std::vector<float>& v = h.signs[(int) width];
-            v.resize((size_t) width);
-            for (uint64_t i = 0; i < width; ++i) {
-                const int64_t s = (int64_t) sv->items[(size_t) (at + i)].u;
-                if (s != 1 && s != -1) {
-                    err = "prism.hadamard: a sign that is not +1 or -1";
-                    return false;
-                }
-                v[(size_t) i] = (float) s;
-            }
-            at += width;
-        }
-        if (at != sv->count) {
-            err = "prism.hadamard: sign widths and values that do not fit";
-            return false;
-        }
-    } else {
-        for (const uint64_t width : {n_embd, n_ff}) h.signs[(int) width].assign((size_t) width, 1.0f);
+        at += width;
     }
-    h.block = block;
+    return at == sv->count ? std::string() : unfit;
+}
+
+/// prism.hadamard.*, what a Hadamard-folded file says of its experts (hadamard.hpp): into `h` (block 0 without the
+/// metadata), or false with the reason.  What this engine cannot apply is refused: a folded weight run unrotated
+/// computes plausible garbage.  Identity signs become +1s of the experts' input widths, `n_embd` (gate and up) and
+/// `n_ff` (down): every user of a fold then rotates with a sign vector (the prompt path's quantizers rotate only where
+/// given one).
+bool read_hadamard(const lamina::GgufFile& meta, int64_t n_layers, uint64_t n_embd, uint64_t n_ff,
+                   lamina::kernels::cpu::HadamardSpec& h, std::string& err) {
+    if (meta.get("prism.hadamard.version") == nullptr) return true;
+    std::string mode;
+    err = hadamard_transform_problem(meta, mode);
+    if (err.empty()) err = hadamard_roles_problem(meta, n_layers, h);
+    if (err.empty() && mode == "explicit") err = hadamard_signs_problem(meta, h);
+    if (!err.empty()) return false;
+    if (mode != "explicit")
+        for (const uint64_t width : {n_embd, n_ff}) h.signs[(int) width].assign((size_t) width, 1.0f);
+    h.block = kernels::cpu::kHadamardBlock;
     return true;
 }
 
