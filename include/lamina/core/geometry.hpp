@@ -75,6 +75,8 @@ inline constexpr int64_t kTrainedContext = 262144;
 /// The shape the kernels are compiled for first (Flash-Next's).  A kernel that fixes a dimension at compile time
 /// asserts it against the shape it is instantiated for (kCompiledShapes).
 inline constexpr ModelGeometry kCompiledGeometry{};
+/// The RMS norms' epsilon the kernels are compiled for (read_geometry refuses a file of another)
+inline constexpr float kRmsEps = (float) kCompiledGeometry.rms_eps;
 
 /// Qwen4-35B-A3B: Flash-Next's layers at a smaller width (40 layers, 256 experts, a token's 8, a hidden width of 2048,
 /// the PLE table's rows of 128 values), its MTP block inside the file (blk.40)

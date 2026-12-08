@@ -23,9 +23,17 @@ namespace lamina::core {
 /// `gdn_buffers_bytes` carves a GDN layer's state for ONE layer and `GdnBuffers::state`/`conv_state` point INTO that
 /// carve, so a session with 36 GDN layers has to give each one its own - they cannot share, because the recurrence
 /// is the whole point.
+namespace {
+uint64_t gdn_recurrence_floats(const ModelGeometry& g) {
+    return (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+}
+}   // namespace
 uint64_t gdn_state_floats(const ModelGeometry& g) {
-    return (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-           (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    return gdn_recurrence_floats(g) + (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+}
+GdnLayerState gdn_layer_state(const SessionState& s, const ModelGeometry& g, int64_t gdn_index) {
+    float* state = s.gdn_state + (size_t) gdn_index * gdn_state_floats(g);
+    return {state, state + gdn_recurrence_floats(g)};
 }
 
 /// `NG_HIST` rows of `hc_dim` floats: the PLE conv's history, which is the ONLY PLE state that lives in the

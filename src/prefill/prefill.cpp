@@ -33,8 +33,7 @@ namespace lamina::prefill {
 namespace {
 
 using Clock = std::chrono::steady_clock;
-constexpr float EPS = 1e-6f;
-static_assert(EPS == (float) lamina::core::kCompiledGeometry.rms_eps, "the model's RMS norm epsilon");
+constexpr float EPS = lamina::core::kRmsEps;
 
 // The model's widths (core::ModelGeometry) by the names the prompt path's arithmetic uses: the residual stream N, its
 // hc streams D = HC x N, the hyper-connections' rank LR, a token's K experts of NE, the GDN mixer's conv channels C,
@@ -630,7 +629,6 @@ private:
     const int64_t n, pos0;
     std::string& err;
     const Clock::time_point t_start;
-    const uint64_t gdn_floats;                     // a GDN layer's state: the recurrence's, then the convolution's
     int32_t prev[2];                               // the two tokens before the next chunk (ss.ple_prev's)
     std::vector<std::pair<int, cudaEvent_t>> ev;   // --prefill-profile: the chunk's events (mark())
     bool paced_ok = true;                          // pace(): false once a wait failed (`err` says why)
@@ -678,13 +676,11 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
 
 Prefill::ChunkRun::ChunkRun(Prefill& owner, const int64_t* ids, int64_t count, int64_t start, std::string& error)
     : Dims(*owner.impl_->g), pf(owner), m(*owner.impl_), b(m.b), g(*m.g), ss(*m.ss), s(m.s), tokens(ids), n(count),
-      pos0(start), err(error), t_start(Clock::now()),
-      gdn_floats((uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1)),
-      prev{ss.ple_prev[0], ss.ple_prev[1]}, L0(m.first), L1(m.last < 0 ? g.n_layers : m.last),
-      drafter(L1 == g.n_layers ? owner.draft : nullptr), dk(drafter == nullptr ? core::MtpPromptKv{}
-                                                            : owner.draft_kv   ? *owner.draft_kv
-                                                                               : drafter->prompt_kv()),
+      pos0(start), err(error), t_start(Clock::now()), prev{ss.ple_prev[0], ss.ple_prev[1]}, L0(m.first),
+      L1(m.last < 0 ? g.n_layers : m.last), drafter(L1 == g.n_layers ? owner.draft : nullptr),
+      dk(drafter == nullptr ? core::MtpPromptKv{}
+         : owner.draft_kv   ? *owner.draft_kv
+                            : drafter->prompt_kv()),
       streamer(m.offload ? m.offload : &m.local), pa{prev[0], prev[1]},
       ple_on(ss.ple.ready() && L0 <= g.ple_layer && g.ple_layer < L1) {
     m.local.set_pace(m.pacing > 0 ? std::function<bool()>([this] {
@@ -1044,8 +1040,7 @@ bool Prefill::ChunkRun::gdn_mixer(int64_t t0) {
     const core::WeightRef *wqkv = L.qkv, *wg = L.gate, *wo = L.ssm_out, *wa = L.alpha, *wb = L.beta, *wc = L.conv,
                           *wnm = L.ssm_norm, *wdt = L.dt, *wsa = L.ssm_a;
     mark(kPsGdn);
-    float* state = ss.gdn_state + (size_t) gdn_index * gdn_floats;
-    float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    const auto [state, conv] = core::gdn_layer_state(ss, g, gdn_index);
     if (!native_proj(wqkv, bf16_in(wqkv) ? b.mixed_bf : mixed_h, b.qkv, P, L.name(L.qkv))) return false;
     if (!native_proj(wg, bf16_in(wg) ? b.mixed_bf : mixed_h, b.z, P, L.name(L.gate))) return false;
     if (!bf16_proj(m.gemm, wa, b.mixed_bf, b.ab, P, L.name(L.alpha), err, 2 * HV)) return false;

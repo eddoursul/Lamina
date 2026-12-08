@@ -46,6 +46,12 @@ struct SessionState {
 
 /// The floats of one GDN layer's state, its recurrence and conv history (`gdn_state` holds one per GDN layer).
 uint64_t gdn_state_floats(const ModelGeometry& g);
+/// GDN layer `gdn_index`'s state in the session's `gdn_state`: its recurrence, then its conv history
+struct GdnLayerState {
+    float* state;
+    float* conv;
+};
+GdnLayerState gdn_layer_state(const SessionState& s, const ModelGeometry& g, int64_t gdn_index);
 /// Bytes for a whole session at `max_cells` of context: every layer's state at once, so nothing is allocated
 /// while a sequence runs.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells);

@@ -57,10 +57,9 @@
 namespace lamina::core {
 namespace {
 
-constexpr float EPS = 1e-6f;
+constexpr float EPS = lamina::core::kRmsEps;
 /// The rows the layer's rest runs (record_rest: row 0 alone), which its buffers and the head's logits hold
 constexpr int kRestRows = 1;
-static_assert(EPS == (float) lamina::core::kCompiledGeometry.rms_eps, "the model's RMS norm epsilon");
 using Clock = std::chrono::steady_clock;
 
 /// One Q2_0 expert's GGUF blocks -> its blob (cpu/expert.hpp; tools/mtp_rt.py's blob_of).  `gu`: 2*FF rows of H/64

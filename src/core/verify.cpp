@@ -55,8 +55,7 @@ using namespace lamina::kernels;
 
 namespace {
 
-constexpr float EPS = 1e-6f;
-static_assert(EPS == (float) lamina::core::kCompiledGeometry.rms_eps, "the model's RMS norm epsilon");
+constexpr float EPS = lamina::core::kRmsEps;
 using Clock = std::chrono::steady_clock;
 enum : int {                // (prvalues: a duration's constructor binds them, as it did the literals)
     kLayerQueryUs = 2000,   // a wait asks the window's stream and the GPU tiers for a fault this often
@@ -603,7 +602,6 @@ private:
     const QsaShapes s;
     const int SH;   // the compiled shape the kernels are instantiated for (core::kCompiledShapes)
     const GrShapes hc_shape;
-    const uint64_t gdn_floats;
     const int64_t HS, TS;
     const bool ple_on;
     const TokenGroups tg;   // the window's token groups (G of them: 2 in a split window)
@@ -621,12 +619,10 @@ Verifier::WindowRecorder::WindowRecorder(Verifier& owner, int window, cudaStream
     : ver(owner), g(*owner.g_), ss(*owner.ss_), T(window), cs(stream), err(error), N(g.n_embd), HC(g.hc), K(ss.k),
       C(g.ssm_conv_channels), ZV(g.ssm_value_dim), HV(g.ssm_v_heads), HK(g.ssm_k_heads), NH(g.n_head), HD(g.head_dim),
       NKV(g.n_head_kv), IQ(g.idx_q_heads), ID(g.idx_key_dim), NE(g.n_expert), MT(owner.max_t_), s(qsa_shapes(g)),
-      SH(compiled_shape(g)), hc_shape{g.n_embd, g.hc},
-      gdn_floats((uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1)),
-      HS((int64_t) NG_HIST * g.hc_dim()), TS((s.idx_block - 1) * ID), ple_on(ss.ple.ready()),
-      tg(owner.token_groups(window)), G(tg.n), ple_beside(ple_on && ss.ple.w.key_bf16 != nullptr), beside(G == 1),
-      gdn_idx((size_t) g.n_layers, -1), qsa_idx((size_t) g.n_layers, -1) {
+      SH(compiled_shape(g)), hc_shape{g.n_embd, g.hc}, HS((int64_t) NG_HIST * g.hc_dim()), TS((s.idx_block - 1) * ID),
+      ple_on(ss.ple.ready()), tg(owner.token_groups(window)), G(tg.n),
+      ple_beside(ple_on && ss.ple.w.key_bf16 != nullptr), beside(G == 1), gdn_idx((size_t) g.n_layers, -1),
+      qsa_idx((size_t) g.n_layers, -1) {
     int64_t qi = 0, gi = 0;
     for (int64_t l = 0; l < g.n_layers; ++l) {
         if (is_qsa_layer(g, l)) qsa_idx[(size_t) l] = qi++;
@@ -858,8 +854,7 @@ bool Verifier::WindowRecorder::gdn(const FlashLayer& L, int grp, float* xm) {
         !native_of(wout, L.name(L.ssm_out), err))
         return false;
     const int64_t gi = gdn_idx[(size_t) L.layer];
-    float* state = ss.gdn_state + (size_t) gi * gdn_floats;
-    float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    const auto [state, conv] = gdn_layer_state(ss, g, gi);
     float* qkv = ver.qkv_L_ + (size_t) gi * MT * C;
     float* hb = ver.h_L_ + (size_t) gi * MT * C;
     float* gate = ver.gate_L_ + (size_t) gi * MT * HV;
@@ -1289,8 +1284,6 @@ bool Verifier::capture_commit(std::string& err) {
     SessionState& ss = *ss_;
     const QsaShapes s = lamina::kernels::qsa_shapes(g);
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ID = g.idx_key_dim, MT = max_t_;
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * g.hc_dim();
     const auto record = [&] {
@@ -1298,8 +1291,7 @@ bool Verifier::capture_commit(std::string& err) {
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < g.n_layers; ++l) {
             if (!is_qsa_layer(g, l)) {
-                float* state = ss.gdn_state + (size_t) gdn_index * gdn_floats;
-                float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                const auto [state, conv] = gdn_layer_state(ss, g, gdn_index);
                 const float* qkv = qkv_L_ + (size_t) gdn_index * MT * C;
                 gdn_conv_commit(conv, qkv, (int) C, commit_, cs_);
                 gdn_step_commit(state, h_L_ + (size_t) gdn_index * MT * C, (int) C,
