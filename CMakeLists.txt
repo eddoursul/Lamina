@@ -565,6 +565,9 @@ if(LAMINA_ENABLE_CUDA)
   # a capture's end (graph_capture.hpp): a graph that runs; each failure the step's, no error left for the next launch
   lamina_kernel_test(graph_capture_test tests/core/graph_capture_test.cpp LIBS lamina_core)
   set_tests_properties(graph_capture_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  # a graph written out node by node (graph_dump.hpp): kernels given their argument pointers and a packed buffer
+  lamina_kernel_test(graph_dump_test tests/core/graph_dump_test.cu LIBS lamina_core)
+  set_tests_properties(graph_dump_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
   lamina_kernel_test(cuda_owners_test tests/core/cuda_owners_test.cpp LIBS lamina_core)
   set_tests_properties(cuda_owners_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
   # OnDevice on a thread that chose no GPU, and the fault probe there: no context made on GPU 0
