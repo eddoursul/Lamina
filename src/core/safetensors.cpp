@@ -1,11 +1,10 @@
 // src/core/safetensors.cpp - a safetensors file's header and tensors
 #include "lamina/core/safetensors.hpp"
-#include "lamina/kernels/bf16_bits.hpp"
+#include "lamina/artifact/dequant.hpp"
 
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
-#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <string>
@@ -117,12 +116,7 @@ bool SafeTensors::read(const std::string& name, std::vector<float>& out, std::ve
     std::vector<uint8_t> raw;
     if (width == 0 || e->end - e->begin != count * width || !bytes(name, raw)) return false;
     out.resize((size_t) count);
-    if (width == 4) {
-        std::memcpy(out.data(), raw.data(), raw.size());
-    } else {
-        for (size_t i = 0; i < out.size(); ++i)
-            out[i] = lamina::kernels::f32_from_bf16((uint16_t) (raw[2 * i] | (raw[2 * i + 1] << 8)));
-    }
+    lamina::widen_floats(width == 4 ? GgmlType::F32 : GgmlType::BF16, raw.data(), out.size(), out.data());
     shape = e->shape;
     return true;
 }

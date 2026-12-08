@@ -5,8 +5,6 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/run_owned.hpp"
-#include "lamina/kernels/bf16_bits.hpp"
-#include "lamina/kernels/f16_bits.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/slice_read.hpp"
 #include "lamina/platform/workers.hpp"
@@ -33,14 +31,7 @@ bool tensor_floats_reads(const lamina::TensorInfo& t) {
 bool tensor_floats(const lamina::TensorInfo& t, const uint8_t* src, std::vector<float>& h) {
     if (!tensor_floats_reads(t)) return false;
     h.resize((size_t) t.elements());
-    if (t.type == GgmlType::F32) std::memcpy(h.data(), src, h.size() * 4);
-    else if (t.type == GgmlType::BF16)
-        for (size_t i = 0; i < h.size(); ++i)
-            h[i] = lamina::kernels::f32_from_bf16((uint16_t) (src[2 * i] | (src[2 * i + 1] << 8)));
-    else if (t.type == GgmlType::F16)
-        for (size_t i = 0; i < h.size(); ++i)
-            h[i] = lamina::kernels::f32_from_f16((uint16_t) (src[2 * i] | (src[2 * i + 1] << 8)));
-    else   // Q8_0: blocks of an fp16 scale and 32 int8
+    if (!lamina::widen_floats(t.type, src, h.size(), h.data()))   // Q8_0: blocks of an fp16 scale and 32 int8
         for (size_t b = 0; b < h.size() / kQ8Values; ++b)
             lamina::dequantize_q8_0(src + b * kQ8_0Bytes, h.data() + b * kQ8Values);
     return true;

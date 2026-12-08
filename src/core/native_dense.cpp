@@ -1,12 +1,11 @@
 #include "lamina/core/native_dense.hpp"
 
+#include "lamina/artifact/dequant.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/weights.hpp"
-#include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/cpu/q8_0_rows.hpp"
-#include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/platform/cpu_arch.hpp"
 #include "lamina/platform/workers.hpp"
@@ -310,6 +309,7 @@ bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std:
                 s.resize((size_t) (rows * cols / 32));
                 row.resize((size_t) cols);
                 const uint8_t* src = j.gguf->tensor_data(*j.t);
+                const size_t value_bytes = j.type == GgmlType::F32 ? sizeof(float) : sizeof(uint16_t);
                 for (int64_t r = 0; r < rows; ++r) {
                     int8_t* qr = q.data() + r * cols;
                     uint16_t* sr = s.data() + r * (cols / 32);
@@ -321,20 +321,7 @@ bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std:
                         }
                         continue;
                     }
-                    for (int64_t c = 0; c < cols; ++c) {
-                        const size_t i = (size_t) (r * cols + c);
-                        if (j.type == GgmlType::F32) {
-                            std::memcpy(&row[(size_t) c], src + i * 4, 4);
-                        } else {
-                            uint16_t h;
-                            std::memcpy(&h, src + i * 2, 2);
-                            if (j.type == GgmlType::F16) {
-                                row[(size_t) c] = lamina::kernels::f32_from_f16(h);
-                            } else {
-                                row[(size_t) c] = lamina::kernels::f32_from_bf16(h);
-                            }
-                        }
-                    }
+                    lamina::widen_floats(j.type, src + (size_t) (r * cols) * value_bytes, (size_t) cols, row.data());
                     lamina::kernels::cpu::quantize_q8_0_row_split(row.data(), cols, qr, sr);
                 }
                 if (cudaMemcpy(base + j.q_at, q.data(), q.size(), cudaMemcpyHostToDevice) != cudaSuccess ||

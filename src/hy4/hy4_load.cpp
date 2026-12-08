@@ -5,6 +5,7 @@
 #include "hy4_dfly_file.hpp"
 #include "hy4_model.hpp"
 
+#include "lamina/artifact/dequant.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
@@ -109,8 +110,7 @@ struct Loader : lamina::core::GgufLoader {   // (the shared loader; this path's 
         }
         const size_t n = (size_t) rows * (size_t) m.n_in;
         std::vector<float> f(n);
-        if (t->type == GgmlType::F32) std::memcpy(f.data(), src, n * 4);
-        else ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t*>(src), f.data(), (int64_t) n);
+        lamina::widen_floats(t->type, src, n, f.data());   // (F32 or BF16: dense_matrix_problem's)
         return q8_mat(arena, f.data(), (int64_t) rows, m.n_in);
     }
 };
@@ -118,7 +118,7 @@ struct Loader : lamina::core::GgufLoader {   // (the shared loader; this path's 
 /// A BF16 matrix's rows into Q8_0 rows (ggml's quantizer's bytes)
 void bf16_rows_q8_0(const uint8_t* bf16, uint8_t* dst, int64_t rows, int64_t cols) {
     std::vector<float> x((size_t) (rows * cols));
-    ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t*>(bf16), x.data(), rows * cols);
+    lamina::widen_floats(GgmlType::BF16, bf16, x.size(), x.data());
     lamina::kernels::cpu::quantize_q8_0_rows(x.data(), rows, cols, dst);
 }
 
