@@ -167,6 +167,8 @@ public:
     uint64_t slot_offset(int64_t s) const { return off_.empty() ? (uint64_t) s * (uint64_t) blob_ : off_[(size_t) s]; }
 
 private:
+    bool make_arena(uint64_t want, const std::string& what, bool vmm, std::string& err);
+    void set_slots(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes);
     int64_t slot_end(int64_t n) const { return off_.empty() ? n * blob_ : (int64_t) off_[(size_t) n]; }
     uint8_t* base_ = nullptr;
     std::unique_ptr<VmmRange> vmm_;    ///< the arena's range when it is in VMM (open's `vmm`)

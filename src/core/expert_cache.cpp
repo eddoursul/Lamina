@@ -236,9 +236,15 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         err = "ExpertCache: n_layers, n_expert and blob_bytes must all be positive";
         return false;
     }
+    const std::string what = std::to_string(n_slots) + " slots of " + std::to_string(blob_bytes) + " B";
+    if (!make_arena((uint64_t) n_slots * (uint64_t) blob_bytes, what, vmm, err)) return false;
+    set_slots(n_slots, n_layers, n_expert, blob_bytes);
+    return true;
+}
 
-    const uint64_t want = (uint64_t) n_slots * (uint64_t) blob_bytes;
-
+// The slot arena: `want` bytes (`what`: its slots, named in a refusal), in a VMM range with `vmm` where available,
+// zeroed and resident when it returns.
+bool ExpertCache::make_arena(uint64_t want, const std::string& what, bool vmm, std::string& err) {
     // ---- **THE ALLOCATION IS CHECKED AGAINST THE CARD, NOT AGAINST THE REQUEST.**
     //
     // `cudaMalloc` failing is the easy case. The one that matters is a machine where the weights already own
@@ -250,9 +256,9 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         if ((uint64_t) free_b < want) {
             char buf[320];
             std::snprintf(buf, sizeof buf,
-                          "ExpertCache: %lld slots x %lld B = %.2f GiB, but only %.2f GiB of VRAM is free "
-                          "(%.2f GiB of %.2f GiB total). Lower --expert-cache.",
-                          (long long) n_slots, (long long) blob_bytes, (double) want / kGiB, (double) free_b / kGiB,
+                          "ExpertCache: %s take %.2f GiB, but only %.2f GiB of VRAM is free (%.2f of %.2f GiB in "
+                          "use): fewer slots fit",
+                          what.c_str(), (double) want / kGiB, (double) free_b / kGiB,
                           (double) (total_b - free_b) / kGiB, (double) total_b / kGiB);
             err = buf;
             return false;
@@ -288,20 +294,23 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         close();
         return false;
     }
+    return true;
+}
 
+void ExpertCache::set_slots(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes) {
     residency_.assign((size_t) (n_layers * n_expert), kNotResident);
     slots_ = n_slots;
     n_layers_ = n_layers;
     n_expert_ = n_expert;
     blob_ = blob_bytes;
     next_free_ = 0;
-    return true;
 }
 
 bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert,
                              std::string& err, bool vmm) {
-    if (slot_bytes.empty()) {
-        err = "ExpertCache: no slots";
+    close();
+    if (slot_bytes.empty() || n_layers <= 0 || n_expert <= 0) {
+        err = slot_bytes.empty() ? "ExpertCache: no slots" : "ExpertCache: n_layers and n_expert must be positive";
         return false;
     }
     int64_t mx = 0;
@@ -311,10 +320,9 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
         off[i + 1] = off[i] + (uint64_t) slot_stride(slot_bytes[i]);
         mx = slot_bytes[i] > mx ? slot_bytes[i] : mx;
     }
-    // one allocation of the summed size, through the uniform path's checks: n "slots" of 1 byte
-    if (!open((int64_t) off.back(), n_layers, n_expert, 1, err, vmm)) return false;
-    slots_ = (int64_t) slot_bytes.size();
-    blob_ = mx;
+    const std::string what = std::to_string(slot_bytes.size()) + " slots of their layers' sizes";
+    if (!make_arena(off.back(), what, vmm, err)) return false;
+    set_slots((int64_t) slot_bytes.size(), n_layers, n_expert, mx);
     off_ = std::move(off);
     return true;
 }

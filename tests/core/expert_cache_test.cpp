@@ -1,8 +1,8 @@
 // tests/core/expert_cache_test.cpp - ExpertCache's sized slots (a profile's: each slot its pair's blob, open_sized):
 // each slot filled with its own blob and read back; a blob larger than its slot refused before any copy, its
 // neighbour's bytes kept; a fill of the slot's own size (bytes 0) bounded by that slot, not by the largest; a read back
-// past a slot refused; a list of pinned and pageable blobs, each slot its own.  A GPU, well under a second; no device:
-// skipped (77).
+// past a slot refused; a list of pinned and pageable blobs, each slot its own; a cache larger than the card refused,
+// uniform or sized, the refusal naming its own slots.  A GPU, well under a second; no device: skipped (77).
 #include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/expert_cache.hpp"
 
@@ -83,6 +83,15 @@ int main() {
     check(mixed && cache.verify_slot(0, q0.data(), err, kSmall) && cache.verify_slot(1, q1.data(), err, kLarge) &&
               cache.verify_slot(2, q2.data(), err, kSmall),
           "pinned and pageable blobs in one list, each slot its own" + (err.empty() ? "" : ": " + err));
+    // more than any card holds (a TiB): refused before any allocation, each refusal its own slots'
+    constexpr int64_t kHuge = 1 << 20, kMiB = 1 << 20;
+    ExpertCache huge;
+    std::string why;
+    const bool uniform = huge.open(kHuge, 2, 4, kMiB, why);
+    check(!uniform && why.find("1048576 slots of 1048576 B") != std::string::npos, "a uniform cache too large: " + why);
+    const bool sized = huge.open_sized(std::vector<int64_t>((size_t) kHuge, kMiB), 2, 4, why);
+    check(!sized && why.find("1048576 slots of their layers' sizes") != std::string::npos,
+          "a sized cache too large: " + why);
     std::printf(g_fail ? "FAILED: %d\n" : "all ok\n", g_fail);
     return g_fail ? 1 : 0;
 }
