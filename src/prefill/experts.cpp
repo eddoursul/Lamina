@@ -19,6 +19,7 @@ namespace {
 
 // a remote runner's GPU current for one call (`m.remote`), the caller's again afterwards: the main GPU's for the prompt
 // path's thread, a later stage's own on its thread (prefill/split.hpp)
+using lamina::core::device_refused;
 using lamina::core::OnDevice;
 
 /// A token's routed experts at most, of any compiled shape (core::kCompiledShapes): the capacity of a chunk's (token,
@@ -262,6 +263,10 @@ bool ExpertRunner::init(int device, int main_device, void* stream, core::ExpertS
     m.first.resize((size_t) max_chunk);
     m.count.resize((size_t) max_chunk);
     OnDevice on(device, m.remote);
+    if (!on.ok) {
+        err = "prompt experts: " + device_refused(device);
+        return false;
+    }
     bool ok = cudaEventCreate(&m.t0) == cudaSuccess && cudaEventCreate(&m.t1) == cudaSuccess;
     for (int i = 0; ok && i < 2; ++i)
         ok = cudaEventCreateWithFlags(&m.up_done[i], cudaEventDisableTiming) == cudaSuccess &&

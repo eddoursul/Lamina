@@ -59,6 +59,11 @@ bool AdaptiveTier::init(ExpertCache& cache, ExpertSource& src, std::vector<int32
     deterministic_ = deterministic_adapt;
     free_.assign((size_t) n_layers, {});
     OnDevice on(dev_, dev_ >= 0);
+    if (!on.ok) {
+        res_ = nullptr;   // off
+        err = "adaptive tier: " + device_refused(dev_);
+        return false;
+    }
     bool ok = stream_.create(cudaStreamNonBlocking) && t0_.create(cudaEventDefault) && t1_.create(cudaEventDefault);
     for (Event& e : evs_) ok = ok && e.create(cudaEventDisableTiming);
     batch_stage_.resize(kBatches);

@@ -1974,6 +1974,10 @@ bool FlashEngine::queue_fill(lamina::core::ExpertCache& cache, int device,
                              const std::string& who, std::string& e) {
     if (list.empty()) return true;
     const lamina::core::OnDevice on(device);
+    if (!on.ok) {
+        e = who + ": " + lamina::core::device_refused(device);
+        return false;
+    }
     Fill f;
     f.device = device;
     f.cache = &cache;

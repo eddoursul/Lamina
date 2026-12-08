@@ -62,6 +62,10 @@ bool TierGpu::init(int device, int64_t n_embd, int64_t n_ff, int max_t, int64_t 
     k_ = k;
     cap_ = (int64_t) max_t * k;
     OnDevice scope(dev_);
+    if (!scope.ok) {
+        err = "second GPU: " + device_refused(dev_);
+        return false;
+    }
     // whole float4s: copy_from_mapped's unit (Q8_K's 730 words a token are not, for an odd max_t)
     const size_t xb = ((size_t) max_t * (size_t) std::max(act_row_bytes(GgmlType::Q8_1, n_embd),
                                                           act_row_bytes(GgmlType::Q8_K, n_embd)) +
@@ -129,6 +133,10 @@ bool TierGpu::init_prefetch(int slots, uint64_t blob_bytes, std::string& err) {
     slots = std::min(slots, kPrefetchMax);
     if (slots <= 0) return true;
     OnDevice scope(dev_);
+    if (!scope.ok) {
+        err = "second GPU: prefetch slots: " + device_refused(dev_);
+        return false;
+    }
     pre_cap_ = (blob_bytes + 255) / 256 * 256;
     const cudaError_t e = !pre_s_.create(cudaStreamNonBlocking)      ? pre_s_.refusal()
                           : !pre_ev_.create(cudaEventDisableTiming)  ? pre_ev_.refusal()

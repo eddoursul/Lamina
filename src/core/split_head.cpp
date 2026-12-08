@@ -34,6 +34,10 @@ bool SplitHead::init(int device, const NativeHead& head, int head_device, int64_
     const uint64_t row = head.row_bytes();
     bytes_ = row * (uint64_t) rows_;
     OnDevice scope(dev_);
+    if (!scope.ok) {
+        err = "split head: " + device_refused(dev_);
+        return false;
+    }
     const unsigned pm = cudaHostAllocPortable | cudaHostAllocMapped;
     const size_t T = (size_t) max_t;
     cudaError_t e = cudaSuccess;

@@ -2,7 +2,8 @@
 // current though cudaGetDevice answers GPU 0 for it: a scope that names no GPU, and the fault probe a run's failure
 // makes (failed_call_code), leave GPU 0 without a context, where a restore of that answer made one (CUDA 12's
 // cudaSetDevice makes the context it names); with two GPUs, a scope on the second leaves the thread there, the first
-// still without one; and scopes nest on a thread that chose one.  A GPU, well under a second; no device: skipped (77).
+// still without one; scopes nest on a thread that chose one; and a GPU CUDA refuses is told (ok, device_refused), the
+// thread staying where it was.  A GPU, well under a second; no device: skipped (77).
 #include "lamina/core/cuda_fault.hpp"
 #include "lamina/core/cuda_host.hpp"
 
@@ -91,6 +92,22 @@ int main() {
                       " between, " + std::to_string(current()) + " after");
         });
     }
+    fresh([devices] {   // (last: GPU 0 has a context from here on)
+        (void) cudaSetDevice(0);
+        const int bad = devices + 3;
+        bool ok = true;
+        int inside = -1;
+        std::string words;
+        {
+            const OnDevice none(bad);
+            ok = none.ok;
+            inside = current();
+            words = lamina::core::device_refused(bad);
+        }
+        check(!ok && inside == 0 && current() == 0 && cudaGetLastError() == cudaSuccess &&
+                  words.rfind("GPU " + std::to_string(bad) + " could not be made current: ", 0) == 0,
+              "a GPU CUDA refuses: the scope says so (" + words + "), GPU 0 current throughout, no error left");
+    });
     std::printf(g_fail ? "on_device_test: %d failed\n" : "on_device_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace lamina::core {
 
@@ -58,12 +59,15 @@ inline bool context_current() {
 /// nest; with `on` false nothing at all.  A thread with no context current keeps what the scope chose: going back to
 /// the GPU 0 cudaGetDevice answered would make that card's context (CUDA 12's cudaSetDevice makes the one it names), on
 /// a card the run may not use.
+/// `ok` false where CUDA refused `dev` (its error left set): the scope's calls run on the GPU current before, and a
+/// part that makes its objects on `dev` refuses (device_refused).
 struct OnDevice {
     int prev = -1;
+    bool ok = true;
     explicit OnDevice(int dev, bool on = true) {
         if (!on) return;
         if (int cur = -1; context_current() && cudaGetDevice(&cur) == cudaSuccess) prev = cur;
-        if (dev >= 0 && dev != prev) cudaSetDevice(dev);
+        if (dev >= 0 && dev != prev) ok = cudaSetDevice(dev) == cudaSuccess;
     }
     ~OnDevice() {
         if (prev >= 0) cudaSetDevice(prev);
@@ -71,6 +75,11 @@ struct OnDevice {
     OnDevice(const OnDevice&) = delete;
     OnDevice& operator=(const OnDevice&) = delete;
 };
+
+/// A refused OnDevice's words: "GPU <dev> could not be made current: <CUDA's error>", the error taken
+inline std::string device_refused(int dev) {
+    return "GPU " + std::to_string(dev) + " could not be made current: " + cuda_error_text(cudaGetLastError());
+}
 
 /// 256-byte-aligned pieces carved off one buffer; without one (base null) it only adds up their size.  `cap`: the
 /// buffer's bytes (0: not checked), a piece past it clearing `ok`; `pad`: bytes left after each piece.
