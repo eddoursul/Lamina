@@ -319,6 +319,10 @@ std::string flash_file_problem(const std::vector<std::string>& shards, const Fil
         if (std::string e = flash_dense_problem(m, g, o); !e.empty()) return e;
         if (std::string e = flash_ple_problem(m, g, shards, o); !e.empty()) return e;
         if (std::string e = flash_layers_problem(m, g); !e.empty()) return e;
+        // every tensor of the trunk and the head at the geometry's shape (family_layout.hpp's table): the run's buffers
+        // and the verify window's widths are the geometry's, the prompt path's products the weight's (a matrix of more
+        // rows writes past its buffer)
+        if (std::string e; !check_gguf_layout(m, g, e)) return e;
         if (o.mtp && g.n_mtp_layers > 0)
             if (std::string e = flash_mtp_problem(m, g); !e.empty()) return e;
     } catch (const std::exception& e) {

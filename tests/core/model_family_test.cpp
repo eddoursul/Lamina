@@ -302,8 +302,8 @@ int main(int argc, char** argv) {
         const std::string ef = layout_error(d.path, "qwen4exp", kTinyFlash, 16, nullptr);
         check(ef.empty(), "a complete qwen4exp file passes its layout (hyper-connections, indexer)" +
                               (ef.empty() ? std::string() : ": " + ef));
-        // Flash-Next's path reads no MTP block in the file: its tensors (unsloth's carry no shared_head_norm) are
-        // neither wanted nor refused
+        // a qwen4exp MTP block in the file is its drafter's load's to check: its tensors (unsloth's carry no
+        // shared_head_norm) are neither wanted nor refused
         Dims tiny_mtp = kTinyFlash;
         tiny_mtp.block_count += 1;
         const std::string em = layout_error(
@@ -324,6 +324,13 @@ int main(int argc, char** argv) {
         });
         check(e.find("blk.1.ssm_conv1d.weight") != std::string::npos && e.find("wants") != std::string::npos,
               "a wrong shape is refused, naming the tensor and both shapes");
+        // Flash-Next's file check holds its layers to these rows: a projection of more rows than the geometry's
+        e = layout_error(d.path, "qwen4exp", kTinyFlash, 16, [](std::vector<Tensor>& ts) {
+            for (auto& t : ts)
+                if (t.name == "blk.0.attn_qkv.weight") t.shape[1] += 32;
+        });
+        check(e.find("blk.0.attn_qkv.weight") != std::string::npos && e.find("wants") != std::string::npos,
+              "a qwen4exp projection of another shape is refused, naming it: " + e);
         // a vector written [N, 1] (unsloth's Qwen3.6 BF16 holds ffn_gate_inp_shexp so): the table's [N], as llama.cpp
         // takes it; [N, 2] is not
         e = layout_error(d.path, "qwen35moe", kTiny36, 16, [](std::vector<Tensor>& ts) {

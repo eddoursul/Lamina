@@ -12,8 +12,9 @@
 //     GGUF order (dim 0 contiguous), as tools/gguf_reader.py prints them.
 //   * check_gguf_layout: every table entry present with its shape, inside its file, of a type with a known block
 //     size; and, for a family whose table is complete (qwen35moe, qwen35), no blk.* tensor the table does not name.
-//     An MTP block's tensors are wanted where the path reads them (qwen35moe, qwen35): Flash-Next's path reads no
-//     block in the file, its draft layer being a file of its own.
+//     An MTP block's tensors are wanted where the table holds its rows (qwen35moe, qwen35): a qwen4exp block (its
+//     hyper-connection head) is the drafter's load's to check (core/mtp.cpp's load_nextn, flash_mtp_problem).
+//     Flash-Next's file check (model_check.cpp) holds its files to the qwen4exp rows.
 #pragma once
 
 #include "lamina/artifact/gguf_reader.hpp"
@@ -222,7 +223,7 @@ inline bool layout_table_complete(const ModelGeometry& g) {
 inline bool check_gguf_layout(const lamina::GgufModel& m, const ModelGeometry& g, std::string& err,
                               size_t* checked = nullptr) {
     std::vector<TensorWant> want = global_tensors(g);
-    // the MTP block's tensors where the path reads it (the qwen35 families'): Flash-Next's reads none in the file
+    // the MTP block's tensors where the table holds them (the qwen35 families'): a qwen4exp block is its drafter's
     const int64_t layers = g.n_layers + (g.family == lamina::ModelFamily::Qwen4Exp ? 0 : g.n_mtp_layers);
     for (int64_t l = 0; l < layers; ++l)
         for (TensorWant& w : layer_tensors(g, l)) want.push_back({"blk." + std::to_string(l) + "." + w.name, w.shape});
