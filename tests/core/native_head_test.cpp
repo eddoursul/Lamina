@@ -108,6 +108,12 @@ int main() {
     }
     check(lamina::core::NativeHead::problem(lamina::GgufModel::open(path.string()), (int64_t) n_in).empty(),
           "problem(), the whole file: none");
+    // a head left in F16 (llama-quantize's --leave-output-tensor): its type named
+    const fs::path f16 = dir / "f16.gguf";
+    fixture::write(f16, meta, {{"output.weight", {n_in, kVocab}, GgmlType::F16, kSeed}});
+    const std::string f16_why =
+        lamina::core::NativeHead::problem(lamina::GgufModel::open(f16.string()), (int64_t) n_in);
+    check(f16_why.find("F16") != std::string::npos, "problem(), an F16 head: " + f16_why);
     fs::remove_all(dir, ec);
     std::printf(g_fail == 0 ? "all passed\n" : "%d FAILED\n", g_fail);
     return g_fail == 0 ? 0 : 1;

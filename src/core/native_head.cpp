@@ -32,18 +32,29 @@ void head_argmax(int type, const void* weights, int64_t rows, const float* x, in
     argmax_rows(logits, T, (int) rows, scratch, idx, stream, val, nonfinite);
 }
 
+namespace {
+// a tensor's shape as "4096 x 151936"
+std::string shape_text(const lamina::TensorInfo& t) {
+    std::string out;
+    for (const uint64_t d : t.shape) out += (out.empty() ? "" : " x ") + std::to_string(d);
+    return out;
+}
+}   // namespace
+
 std::string NativeHead::problem(const lamina::GgufModel& model, int64_t n_in) {
     size_t at = 0;
     const lamina::TensorInfo* t = model.find("output.weight", &at);
     if (t == nullptr) return "output.weight is missing";
-    if (n_in <= 0 || n_in > INT_MAX || n_in % kHeadRowValues != 0 ||
-        !lamina::kernels::native_mmvq_supported((int) t->type) || t->shape.size() != 2 ||
-        t->shape[0] != (uint64_t) n_in || t->shape[1] == 0 || t->shape[1] > INT_MAX)
-        return "native head: expected a natively supported output.weight with the canonical head dimensions";
-    const lamina::GgufFile& f = model.shard(at);
-    const uint64_t bytes = lamina::kernels::native_mmvq_weight_bytes((int) t->type, (int) n_in, (int) t->shape[1]);
-    const uint64_t payload = f.file_size() - f.data_start();
-    if (t->offset > payload || bytes > payload - t->offset) return "native head: truncated output.weight payload";
+    if (n_in <= 0 || n_in > INT_MAX || n_in % kHeadRowValues != 0)
+        return "native head: the model's width, " + std::to_string(n_in) + ", is not a multiple of " +
+               std::to_string(kHeadRowValues);
+    if (!lamina::kernels::native_mmvq_supported((int) t->type))
+        return std::string("native head: output.weight is ") + t->type_name() +
+               ", a type the GPU head does not read (llama-quantize's --leave-output-tensor leaves it so)";
+    if (t->shape.size() != 2 || t->shape[0] != (uint64_t) n_in || t->shape[1] == 0 || t->shape[1] > INT_MAX)
+        return "native head: output.weight is " + shape_text(*t) + ", not " + std::to_string(n_in) +
+               " x the vocabulary";
+    if (!model.in_bounds(*t, at)) return "native head: output.weight's data runs past the end of its file";
     return {};
 }
 
@@ -110,10 +121,13 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
 
 std::string NativeEmbed::problem(const lamina::GgufModel& model, int64_t n_embd, int64_t n_vocab) {
     const lamina::TensorInfo* t = model.find("token_embd.weight");
-    if (!t || t->shape.size() != 2 || t->shape[0] != (uint64_t) n_embd || t->shape[1] != (uint64_t) n_vocab ||
-        !lamina::kernels::iq_embed_supported((int) t->type, n_embd))
-        return "native embedding: token_embd.weight is absent, of another shape, or of a type without a GPU "
-               "dequantizer";
+    if (t == nullptr) return "native embedding: token_embd.weight is missing";
+    if (t->shape.size() != 2 || t->shape[0] != (uint64_t) n_embd || t->shape[1] != (uint64_t) n_vocab)
+        return "native embedding: token_embd.weight is " + shape_text(*t) + ", not " + std::to_string(n_embd) + " x " +
+               std::to_string(n_vocab);
+    if (!lamina::kernels::iq_embed_supported((int) t->type, n_embd))
+        return std::string("native embedding: token_embd.weight is ") + t->type_name() +
+               ", a type the GPU embedding does not read";
     return {};
 }
 
