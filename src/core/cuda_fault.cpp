@@ -29,7 +29,7 @@ decltype(&cuDevicePrimaryCtxGetState) primary_state() {
 }   // namespace
 
 std::string cuda_fault_probe() {
-    const OnDevice keep(-1, true, -1);   // (none restored where the current one cannot be read)
+    const OnDevice keep(-1);   // (a thread with no context current keeps the last GPU probed: no context made)
     const int cur = keep.prev;
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess) n = 0;

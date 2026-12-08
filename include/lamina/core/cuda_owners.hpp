@@ -40,7 +40,7 @@ public:
     /// `h` held from now on (taken on the current device), the one held before given back.
     void reset(Handle h = Handle{}) {
         if (h_ != Handle{}) {
-            const OnDevice on(dev_, dev_ >= 0, -1);
+            const OnDevice on(dev_, dev_ >= 0);
             Release(h_);
         }
         h_ = h;

@@ -17,8 +17,8 @@
 namespace lamina::prefill {
 namespace {
 
-// a remote runner's GPU current for one call (`m.remote`), the caller's again afterwards (`m.main` where it cannot be
-// read): the main GPU's for the prompt path's thread, a later stage's own on its thread (prefill/split.hpp)
+// a remote runner's GPU current for one call (`m.remote`), the caller's again afterwards: the main GPU's for the prompt
+// path's thread, a later stage's own on its thread (prefill/split.hpp)
 using lamina::core::OnDevice;
 
 /// A token's routed experts at most, of any compiled shape (core::kCompiledShapes): the capacity of a chunk's (token,
@@ -202,7 +202,7 @@ ExpertRunner::ExpertRunner() : impl_(new Impl) {}
 ExpertRunner::~ExpertRunner() {
     Impl& m = *impl_;
     if (m.dev < 0) return;
-    OnDevice on(m.dev, m.remote, m.main);
+    OnDevice on(m.dev, m.remote);
     if (m.s) cudaStreamSynchronize(m.s);
     if (m.copy) cudaStreamSynchronize(m.copy);
     for (cudaStream_t x : {m.px_in, m.px_out})
@@ -261,7 +261,7 @@ bool ExpertRunner::init(int device, int main_device, void* stream, core::ExpertS
     m.mark.assign((size_t) max_chunk, -1);
     m.first.resize((size_t) max_chunk);
     m.count.resize((size_t) max_chunk);
-    OnDevice on(device, m.remote, main_device);
+    OnDevice on(device, m.remote);
     bool ok = cudaEventCreate(&m.t0) == cudaSuccess && cudaEventCreate(&m.t1) == cudaSuccess;
     for (int i = 0; ok && i < 2; ++i)
         ok = cudaEventCreateWithFlags(&m.up_done[i], cudaEventDisableTiming) == cudaSuccess &&
@@ -315,7 +315,7 @@ bool ExpertRunner::init(int device, int main_device, void* stream, core::ExpertS
 bool ExpertRunner::bind(void* region, uint64_t bytes, int64_t chunk, std::string& err, void* area,
                         uint64_t area_bytes) {
     Impl& m = *impl_;
-    OnDevice on(m.dev, m.remote, m.main);
+    OnDevice on(m.dev, m.remote);
     m.pre_layer = -1;
     m.bound_overlap_us = m.overlap_us;
     if (region == nullptr) {   // its own buffers, allocated once for the longest chunk, carved for this one
@@ -445,7 +445,7 @@ int ExpertRunner::prefetch_pending() const {
 bool ExpertRunner::prefetch_next(std::string& err) {
     Impl& m = *impl_;
     if (!prefetch_left()) return true;
-    OnDevice on(m.dev, m.remote, m.main);
+    OnDevice on(m.dev, m.remote);
     const int64_t layer = m.pre_layer;
     const size_t bb = (size_t) m.lay->blob_bytes(layer);
     const size_t stride = (size_t) area_stride(*m.lay, layer);
@@ -514,7 +514,7 @@ void ExpertRunner::set_peer(const uint16_t* input, uint16_t* sums) {
     m.peer_in = m.remote ? input : nullptr;
     m.peer_sum = m.remote ? sums : nullptr;
     if ((m.peer_in == nullptr && m.peer_sum == nullptr) || m.px_in != nullptr) return;
-    OnDevice on(m.dev, m.remote, m.main);
+    OnDevice on(m.dev, m.remote);
     int least = 0, greatest = 0;   // (the runner's own work goes first: s's priority)
     cudaDeviceGetStreamPriorityRange(&least, &greatest);
     const size_t pieces = (size_t) ((m.max_chunk + kInputPieceTokens - 1) / kInputPieceTokens);
@@ -547,7 +547,7 @@ cudaEvent_t ExpertRunner::piece_done(int64_t k) const { return impl_->piece_ev[(
 void ExpertRunner::stage_input(int64_t t0, int64_t rows, cudaEvent_t ready) {
     Impl& m = *impl_;
     const int64_t N = widths(*m.lay).N;
-    OnDevice on(m.dev, m.remote, m.main);
+    OnDevice on(m.dev, m.remote);
     if (m.peer_in != nullptr) {   // (the copy goes to the card whose context has the other's memory)
         // on its stream, once the rows are written there and the last layer's sums have left this piece of `input`
         const size_t k = (size_t) (t0 / kInputPieceTokens);
@@ -576,7 +576,7 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
         err = "prompt experts: a layer's share is out of range";
         return false;
     }
-    OnDevice on(m.dev, m.remote, m.main);
+    OnDevice on(m.dev, m.remote);
     const auto h0 = std::chrono::steady_clock::now();
     if (t_begin == 0) {
         if (m.timed && cudaEventQuery(m.t1) == cudaSuccess) {   // the previous layer (the main GPU waited for it)

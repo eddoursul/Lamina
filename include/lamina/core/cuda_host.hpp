@@ -1,8 +1,9 @@
-// include/lamina/core/cuda_host.hpp - host-side helpers the engine's parts share: a GPU current for one scope, a CUDA
-// call that may fail, an error's text without the driver, a driver API function without the driver library, mapped
-// host memory, a bump allocator over one buffer, milliseconds on the steady clock.
+// include/lamina/core/cuda_host.hpp - host-side helpers the engine's parts share: a CUDA call that may fail, an error's
+// text without the driver, a driver API function without the driver library, whether a thread has a context current,
+// a GPU current for one scope, mapped host memory, a bump allocator over one buffer, milliseconds on the steady clock.
 #pragma once
 
+#include <cuda.h>
 #include <cuda_runtime.h>
 
 #include <chrono>
@@ -11,24 +12,6 @@
 #include <cstring>
 
 namespace lamina::core {
-
-/// `dev` current for one scope (-1: the current one stays) and the one current before it again afterwards, so scopes
-/// nest; with `on` false nothing at all (`fallback`: the one restored where the current one cannot be read)
-struct OnDevice {
-    int prev = -1;
-    explicit OnDevice(int dev, bool on = true, int fallback = 0) {
-        if (!on) return;
-        prev = fallback;
-        int cur = 0;
-        if (cudaGetDevice(&cur) == cudaSuccess) prev = cur;
-        if (dev >= 0 && dev != prev) cudaSetDevice(dev);
-    }
-    ~OnDevice() {
-        if (prev >= 0) cudaSetDevice(prev);
-    }
-    OnDevice(const OnDevice&) = delete;
-    OnDevice& operator=(const OnDevice&) = delete;
-};
 
 /// A CUDA call that may fail without ending the run (a checkpoint's copy): false then, the error cleared
 inline bool soft(cudaError_t e) {
@@ -60,6 +43,35 @@ template <class F> bool driver_entry(const char* name, F& f) {
     f = reinterpret_cast<F>(p);
     return true;
 }
+
+/// Whether the calling thread has a CUDA context current (the driver's cuCtxGetCurrent; a driver without it: taken as
+/// one).  A thread that never chose a GPU has none, though cudaGetDevice answers GPU 0 for it.
+inline bool context_current() {
+    static const decltype(&cuCtxGetCurrent) get = [] {
+        decltype(&cuCtxGetCurrent) f = nullptr;
+        return driver_entry("cuCtxGetCurrent", f) ? f : nullptr;
+    }();
+    CUcontext c = nullptr;
+    return get == nullptr || (get(&c) == CUDA_SUCCESS && c != nullptr);
+}
+
+/// `dev` current for one scope (-1: the current one stays) and the one current before it again afterwards, so scopes
+/// nest; with `on` false nothing at all.  A thread with no context current keeps what the scope chose: going back to
+/// the GPU 0 cudaGetDevice answered would make that card's context (CUDA 12's cudaSetDevice makes the one it names), on
+/// a card the run may not use.
+struct OnDevice {
+    int prev = -1;
+    explicit OnDevice(int dev, bool on = true) {
+        if (!on) return;
+        if (int cur = -1; context_current() && cudaGetDevice(&cur) == cudaSuccess) prev = cur;
+        if (dev >= 0 && dev != prev) cudaSetDevice(dev);
+    }
+    ~OnDevice() {
+        if (prev >= 0) cudaSetDevice(prev);
+    }
+    OnDevice(const OnDevice&) = delete;
+    OnDevice& operator=(const OnDevice&) = delete;
+};
 
 /// zeroed host memory the GPU maps: the host pointer in *h, the device's in *d
 inline bool mapped(size_t bytes, void** h, void** d, unsigned flags = cudaHostAllocMapped) {

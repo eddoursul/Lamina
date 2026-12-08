@@ -567,6 +567,9 @@ if(LAMINA_ENABLE_CUDA)
   set_tests_properties(graph_capture_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
   lamina_kernel_test(cuda_owners_test tests/core/cuda_owners_test.cpp LIBS lamina_core)
   set_tests_properties(cuda_owners_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  # OnDevice on a thread that chose no GPU, and the fault probe there: no context made on GPU 0
+  lamina_kernel_test(on_device_test tests/core/on_device_test.cpp LIBS lamina_core)
+  set_tests_properties(on_device_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
   # a profile's sized slots: a fill and a read back bounded by their own slot, not by the largest
   lamina_kernel_test(expert_cache_test tests/core/expert_cache_test.cpp LIBS lamina_engine)
   set_tests_properties(expert_cache_test PROPERTIES SKIP_RETURN_CODE 77)   # no device

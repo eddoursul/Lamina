@@ -110,7 +110,7 @@ void vmm_peer(int owner, int reader, bool on) {
     if (it != g.readers.end()) return;
     g.readers.emplace_back(owner, reader);
     {
-        const OnDevice at(owner, true, -1);   // (none restored where the current one cannot be read)
+        const OnDevice at(owner);
         for (VmmRange* r : g.ranges)
             if (r->dev_ == owner) r->grant_mapped(reader);
     }
