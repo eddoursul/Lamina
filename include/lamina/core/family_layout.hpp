@@ -32,15 +32,14 @@ namespace lamina::core {
 /// tables form stay within int64.
 inline constexpr int64_t kGeometryKeyMax = int64_t(1) << 24;
 
-/// Fills `g` (and `top_k`, the experts per token) from the metadata shard `meta`.  False with `err` when the
-/// architecture guard refuses the file or a key has an impossible value.
-inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, int64_t& top_k, std::string& err) {
+/// Fills `g` from the metadata shard `meta`.  False with `err` when the architecture guard refuses the file or a key
+/// has an impossible value.
+inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, std::string& err) {
     err = lamina::check_architecture(meta);
     if (!err.empty()) return false;
     const lamina::ModelFamily family = lamina::model_family(meta);
     if (family == lamina::ModelFamily::Qwen4Exp) {   // (the guard read it so already)
         err = lamina::read_geometry(meta, g);
-        top_k = g.n_expert_used;
         return err.empty();
     }
     const std::string p = lamina::architecture(meta) + ".";
@@ -67,9 +66,7 @@ inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, i
     num("attention.key_length", key_length);
     num("attention.value_length", value_length);
     num("expert_count", g.n_expert);
-    top_k = 10;
-    num("expert_used_count", top_k);
-    g.n_expert_used = top_k;
+    num("expert_used_count", g.n_expert_used);
     num("expert_feed_forward_length", g.n_ff);
     num("expert_shared_feed_forward_length", g.n_ff_shexp);
     num("ssm.conv_kernel", g.ssm_d_conv);
@@ -83,7 +80,6 @@ inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, i
     if (dense) {   // a dense FFN of feed_forward_length in every layer, no experts
         g.n_expert = 0;
         g.n_ff_shexp = 0;
-        top_k = 0;
         g.n_expert_used = 0;
         num("feed_forward_length", g.n_ff);
     }
@@ -97,8 +93,8 @@ inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, i
         if (v->type == lamina::MetaType::ARRAY && v->count > 0) g.n_vocab = (int64_t) v->count;
 
     if (g.n_layers <= 0 || g.n_embd <= 0 || g.n_head <= 0 || g.n_head_kv <= 0 || g.head_dim <= 0 ||
-        (!dense && (g.n_expert <= 0 || top_k <= 0 || top_k > g.n_expert)) || g.n_ff <= 0 || g.ssm_state_size <= 0 ||
-        g.ssm_k_heads <= 0 || g.ssm_v_heads <= 0 || g.ssm_d_conv <= 0 || g.qsa_interval < 2)
+        (!dense && (g.n_expert <= 0 || g.n_expert_used <= 0 || g.n_expert_used > g.n_expert)) || g.n_ff <= 0 ||
+        g.ssm_state_size <= 0 || g.ssm_k_heads <= 0 || g.ssm_v_heads <= 0 || g.ssm_d_conv <= 0 || g.qsa_interval < 2)
         return bad("a geometry key is zero or out of range");
     if (value_length >= 0 && value_length != key_length) return bad("attention.key_length != attention.value_length");
     if (g.ssm_value_dim != g.ssm_state_size * g.ssm_v_heads)

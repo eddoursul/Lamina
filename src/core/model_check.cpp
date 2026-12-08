@@ -335,16 +335,15 @@ std::string flash_file_problem(const std::vector<std::string>& shards, const Fil
 
 std::string qwen35_file_problem(const GgufModel& m, ModelGeometry* g_out, int64_t* top_k_out, size_t* checked) {
     ModelGeometry g;
-    int64_t top_k = 0;
     std::string err;
-    if (!geometry_from_gguf(m.meta(), g, top_k, err)) return err;
+    if (!geometry_from_gguf(m.meta(), g, err)) return err;
     if (g.family != ModelFamily::Qwen35Moe && g.family != ModelFamily::Qwen35)
         return "this path runs Qwen3.6-35B-A3B (qwen35moe) and Qwen3.8-27B (qwen35) files";
     const bool moe = g.family == ModelFamily::Qwen35Moe;
     size_t n_checked = 0;
     if (!check_gguf_layout(m, g, err, &n_checked)) return err;
     if (g.head_dim != 256 || g.ssm_state_size != 128 || g.ssm_d_conv != 4 ||
-        (moe && (g.n_expert > 512 || top_k > 15)) || g.n_head_kv < 1 || g.n_head % g.n_head_kv != 0 ||
+        (moe && (g.n_expert > 512 || g.n_expert_used > 15)) || g.n_head_kv < 1 || g.n_head % g.n_head_kv != 0 ||
         g.n_head / g.n_head_kv > 8)
         return "a geometry this driver's kernels do not take (head 256, state 128, conv 4, <= 512 experts, top-k <= 15, "
                "<= 8 query heads a KV head)";
@@ -404,7 +403,7 @@ std::string qwen35_file_problem(const GgufModel& m, ModelGeometry* g_out, int64_
     if (!K::iq_embed_supported((int) t->type, (int64_t) t->shape[0]))
         return std::string("token_embd.weight is ") + t->type_name() + ", which the GPU embedding does not take";
     if (g_out) *g_out = g;
-    if (top_k_out) *top_k_out = top_k;
+    if (top_k_out) *top_k_out = g.n_expert_used;
     if (checked) *checked = n_checked;
     return {};
 }
@@ -574,9 +573,8 @@ std::string lora_file_problem(const GgufFile& f, const GgufModel* m) {
     const std::string arch = str("general.architecture");
     ModelGeometry g;
     if (m != nullptr) {
-        int64_t top_k = 0;
         std::string err;
-        if (!geometry_from_gguf(m->meta(), g, top_k, err)) return "the model: " + err;
+        if (!geometry_from_gguf(m->meta(), g, err)) return "the model: " + err;
         if (arch != architecture(m->meta()))
             return "an adapter of " + arch + ", the model is " + architecture(m->meta());
     } else if (const ModelFamily fam = model_family_from_arch(arch);

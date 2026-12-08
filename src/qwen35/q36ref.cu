@@ -475,7 +475,8 @@ struct Model {
 bool load(const std::string& path, Model& m, std::string& err) {
     const auto t0 = std::chrono::steady_clock::now();
     const lamina::GgufModel gm = lamina::GgufModel::open(path);
-    if (!lamina::core::geometry_from_gguf(gm.meta(), m.g, m.top_k, err)) return false;
+    if (!lamina::core::geometry_from_gguf(gm.meta(), m.g, err)) return false;
+    m.top_k = m.g.n_expert_used;
     if (m.g.family != lamina::ModelFamily::Qwen35Moe) {
         err = "this reference path is for Qwen3.6-35B-A3B (qwen35moe) only";
         return false;

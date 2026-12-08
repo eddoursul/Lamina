@@ -203,9 +203,8 @@ ModelFacts read_model(const std::string& path, bool table_apart) {
         if (const ModelFamily fam = model_family_from_arch(m.arch);
             s == m.path && (fam == ModelFamily::Qwen35 || fam == ModelFamily::Qwen35Moe)) {
             core::ModelGeometry g;
-            int64_t top_k = 0;
             std::string why;
-            if (core::geometry_from_gguf(f, g, top_k, why) && g.qsa_interval > 0) {
+            if (core::geometry_from_gguf(f, g, why) && g.qsa_interval > 0) {
                 int64_t attn = g.n_mtp_layers > 0 ? 1 : 0;
                 for (int64_t l = 0; l < g.n_layers; ++l) attn += core::is_qsa_layer(g, l) ? 1 : 0;
                 m.cell_bytes_fp16 = (uint64_t) (attn * g.n_head_kv * g.head_dim * 2 * 2);
