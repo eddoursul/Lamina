@@ -1,24 +1,10 @@
 // include/lamina/core/expert_cache.hpp - the VRAM-resident expert tier.
 //
-// **WHY THIS EXISTS, IN ONE PARAGRAPH.** The CPU expert pool is the engine's largest single cost: measured,
-// **663.6 MB of expert bytes per token at ~40 GB/s = 16.2 ms**, on a token of ~53 ms, and the pipeline was
-// measured hiding **1.055 ms of 19.035** - the CPU work is 96% exposed because the residual chain is
-// strictly serial. The only way past it is to stop reading those bytes: put some of the 48 x 512 experts in
-// VRAM and let the GPU compute them, so the CPU reads only the misses.
-//
-// **THE DESIGN IS SIZED AGAINST MEASUREMENTS, NOT AGAINST ASSUMPTIONS.**
-//
-//   * `h_expert` at 4,105 slots, **ten-fold leave-one-out: 0.6447 [0.6110, 0.6750]**.
-//     The 0.6573 the README published is in-sample and 0.4720 measured a single-prompt CORPUS, not the metric.
-//   * VRAM, measured on a live run rather than at startup: **6414 MiB free** with the engine at steady state,
-//     against **5413 MiB** for 4,105 slots. It fits, with ~1 GB spare. A figure taken at startup, before the
-//     dense arena exists, would not count.
-//   * `h_layer` held-out is **0.0456** - only 4.6% of (layer, token) pairs have all ten experts resident - so
-//     this cannot be a per-layer grouped kernel and the three-way split is not an optimisation.
-//
-// **WHAT THIS FILE IS.** The SLOT STORAGE and the RESIDENCY TABLE: it allocates the VRAM, fills it from the host
-// arena, and answers `(layer, expert) -> slot or -1`. It computes nothing itself: the GPU computes the experts it
-// holds in the verify window's grouped kernels and the prompt path (the hit/miss split), and the CPU pool the rest.
+// The routed experts a GPU holds, so the CPU pool reads only the others: the SLOT STORAGE and the RESIDENCY TABLE.  It
+// allocates a card's slots, fills them from the host arena, and answers `(layer, expert) -> slot or kNotResident`.  It
+// computes nothing itself: the GPU computes the experts it holds (the verify window's grouped kernels, the prompt
+// path's hit/miss split), the CPU pool the rest.  Which experts it holds: a profile ranked by routing frequency
+// (read_expert_profile), learned anew as a run goes (blend_learned_profile).
 #pragma once
 
 #include <cstddef>
@@ -55,15 +41,9 @@ bool legacy_expert_profile_path(const std::string& path);
 /// `profile.bin` is `STRP`, then `version, n_layers, n_expert, slots, n_ranked`, then `n_ranked` `(layer,
 /// expert)` pairs ranked by descending routing frequency, then a `n_layers x n_expert` frequency table.
 ///
-/// **WHY A PROFILE AND NOT THE COMPULSORY-MISS POLICY THIS ENGINE ALREADY HAD.**  Compulsory-miss fills with
-/// the first `S` DISTINCT experts the run happens to route, which on this workload is whatever the prompt
-/// touched first - it measured `h = 0.4864`.  A profile ranked by frequency over a whole trace is what the
-/// ten-fold `0.6447` above refers to, and the CPU's half of the drain is linear in `h`, so the gap is worth about
-/// 4 ms of drain.  The point of reading it from a file is that a profile built on ONE prompt can be scored on
-/// ANOTHER, which is the only way to know whether it transfers.
-///
-/// The frequency table is not returned: it is the profile's own working, and the engine measures `h` by
-/// running rather than by re-deriving what the file claims.  `path` kBuiltinExpertProfile reads the built-in one
+/// A profile ranked over a whole trace, rather than the first experts a run happens to route: those are whatever its
+/// first prompt touched.  The frequency table is not returned: it is the profile's own working, and the engine measures
+/// `h` by running rather than by re-deriving what the file claims.  `path` kBuiltinExpertProfile reads the built-in one
 /// of this shape.
 bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
                          std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err);

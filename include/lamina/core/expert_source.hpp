@@ -47,11 +47,9 @@ class ExpertSource {
 public:
     virtual ~ExpertSource() = default;
 
-    /// The blob (layout().blob_bytes(layer) bytes) for `(layer, expert)`, or nullptr if it cannot be produced.
-    ///
-    /// The pointer only has to stay valid until the next `blob()` call: with `h = 0` every expert is computed
-    /// immediately and nothing is retained.  A CACHING source must return pointers into the cache, not into a
-    /// reused staging buffer - otherwise the pool would read the next expert's bytes while computing this one.
+    /// The blob (layout().blob_bytes(layer) bytes) for `(layer, expert)`, or nullptr if it cannot be produced.  Callers
+    /// hold many at once (a window's jobs, a cache's fills): it stays valid while the source is open, until the source
+    /// moves its blobs (ArenaExpertSource's placement: before generation and between requests, nothing reading them).
     virtual const uint8_t* blob(int64_t layer, int64_t expert) = 0;
 
     /// The experts' layout: each layer's formats and blob bytes (the model's, as its run read them from the pack).
