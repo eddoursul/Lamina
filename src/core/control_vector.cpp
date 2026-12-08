@@ -8,11 +8,13 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <string_view>
 
 namespace lamina::core {
 
@@ -47,15 +49,24 @@ bool parse_control_vectors(const std::string& list, bool scaled, std::vector<Con
     }
 }
 
+namespace {
+constexpr std::string_view kDirection = "direction.";
+
+// the layer a tensor named "direction.<l>" is for, -1 for another name (or a layer below 1)
+long direction_layer(const std::string& name) {
+    if (name.rfind(kDirection, 0) != 0 || name.size() == kDirection.size() ||
+        !std::isdigit((unsigned char) name[kDirection.size()]))
+        return -1;
+    char* end = nullptr;
+    const long l = std::strtol(name.c_str() + kDirection.size(), &end, 10);
+    return *end == '\0' && l >= 1 ? l : -1;
+}
+}   // namespace
+
 std::string control_vector_problem(const lamina::GgufFile& gguf, int64_t n_embd) {
     int found = 0;
     for (const lamina::TensorInfo& t : gguf.tensors()) {
-        long l = -1;
-        char* end = nullptr;
-        if (t.name.rfind("direction.", 0) == 0 && t.name[10] >= '0' && t.name[10] <= '9')
-            l = std::strtol(t.name.c_str() + 10, &end, 10);
-        if (l < 1 || end == nullptr || *end != '\0')
-            return t.name + " is not a direction.<layer> tensor of a layer from 1 on";
+        if (direction_layer(t.name) < 0) return t.name + " is not a direction.<layer> tensor of a layer from 1 on";
         if (t.type != GgmlType::F32 || t.n_dims() != 1 || t.shape[0] != (uint64_t) n_embd)
             return t.name + " must be " + std::to_string((long long) n_embd) + " F32 values (the model's n_embd)";
         if (!gguf.in_bounds(t)) return t.name + " lies past the end of the file";
@@ -94,7 +105,7 @@ bool control_vector_tables(const ControlVectorSpec& spec, int64_t n_layers, int6
                 return false;
             }
             for (const lamina::TensorInfo& t : gguf.tensors()) {
-                const long l = std::strtol(t.name.c_str() + 10, nullptr, 10);
+                const long l = direction_layer(t.name);   // (the check above held every name to it)
                 const uint64_t bytes = (uint64_t) n_embd * 4;
                 if (l >= n_layers) continue;   // past the model's layers: llama.cpp ignores it too
                 std::vector<float> v((size_t) n_embd);
