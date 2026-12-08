@@ -236,24 +236,11 @@ void Engine::rates() {
     const int N = (int) g.n_embd;
     cpu_job_ms.assign(m->layers.size(), 0.12f);
     cpu_row_ms.assign(m->layers.size(), 0.035f);
-    if (m->arena_bytes >= ((size_t) 64 << 20)) {
-        void* d = nullptr;
-        if (cudaMalloc(&d, (size_t) 64 << 20) == cudaSuccess) {
-            up_ms_mb = 1e9;
-            const auto first = Clock::now();
-            // (the first: the driver's own start; then until three in a row gain nothing - a link at rest takes
-            // its speed up under traffic - for 0.4 s at most)
-            for (int i = 0, flat = 0; i < 64 && flat < 3 && (i < 2 || ms_since(first) < 400.0); ++i) {
-                const auto t0 = Clock::now();
-                CK(cudaMemcpy(d, m->arena, (size_t) 64 << 20, cudaMemcpyHostToDevice));
-                const double v = ms_since(t0) / 64.0;
-                if (i == 0) continue;
-                flat = v < 0.9 * up_ms_mb ? 0 : flat + 1;
-                up_ms_mb = std::min(up_ms_mb, v);
-            }
-            cudaFree(d);
-        }
-        (void) cudaGetLastError();
+    {   // the link's rate as the GPUs' probe saw it (kept for the boot), until the uploads measure their own
+        int dev = 0;
+        CK(cudaGetDevice(&dev));
+        const std::vector<lamina::core::GpuProbe> pr = lamina::core::probe_gpus({dev}, dev);
+        if (!pr.empty() && pr[0].h2d_gbps > 0) up_ms_mb = 1.0 / pr[0].h2d_gbps;   // (GB/s: MB a ms)
     }
     std::vector<float> x((size_t) kMaxT * N), out((size_t) 8 * kMaxT * N);
     std::mt19937 rng(1);
