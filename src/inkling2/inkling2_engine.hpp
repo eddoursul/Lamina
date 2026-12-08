@@ -120,7 +120,6 @@ using lamina::core::dfree;
 using lamina::core::dzero;
 using lamina::core::event_new;
 using lamina::core::Fatal;
-using lamina::core::g_owned;
 using lamina::core::graph_capture;
 using lamina::core::graph_drop;
 using lamina::core::graph_end;
@@ -128,6 +127,9 @@ using lamina::core::hfree;
 using lamina::core::hmalloc;
 using lamina::core::hzero;
 using lamina::core::OnDevice;
+using lamina::core::Owned;
+using lamina::core::owned_count;
+using lamina::core::owned_since;
 using lamina::core::soft;
 using lamina::core::stream_new;
 /// An environment switch set to a number other than 0

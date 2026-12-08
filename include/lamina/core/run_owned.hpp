@@ -69,6 +69,19 @@ template <class V, class T> void own(std::vector<V> Owned::* list, T v) {
     std::lock_guard<std::mutex> lk(g_owned->mu);
     (g_owned->*list).push_back((V) v);
 }
+/// The running run's `list` (Owned::dev, Owned::pinned): its length (0 outside a run), and its entries past the
+/// first `from`, what was recorded since it was that long (the run's other threads record nothing meanwhile)
+inline size_t owned_count(std::vector<void*> Owned::* list) {
+    if (g_owned == nullptr) return 0;
+    std::lock_guard<std::mutex> lk(g_owned->mu);
+    return (g_owned->*list).size();
+}
+inline std::vector<void*> owned_since(std::vector<void*> Owned::* list, size_t from) {
+    if (g_owned == nullptr) return {};
+    std::lock_guard<std::mutex> lk(g_owned->mu);
+    const std::vector<void*>& l = g_owned->*list;
+    return {l.begin() + (std::ptrdiff_t) std::min(from, l.size()), l.end()};
+}
 /// `v` out of it again (the caller frees it now)
 template <class V, class T> void disown(std::vector<V> Owned::* list, T v) {
     if (g_owned == nullptr) return;

@@ -258,23 +258,22 @@ int Engine::tc_segments(int T, long long cells, bool window) {
 }
 
 void Engine::chunk_parts(Rows& R, std::vector<void*>& devs) {
-    const size_t d0 = g_owned ? g_owned->dev.size() : 0;
+    const size_t d0 = owned_count(&Owned::dev);
     const size_t prow = (size_t) chunk_cap * (size_t) m->g.n_head, D_ = (size_t) m->g.head_dim;
     R.rpart = dzero<float>(cards.size() * prow * (D_ + 2));
     R.tpart = dzero<float>(prow * (D_ + 2));
-    if (g_owned) devs.insert(devs.end(), g_owned->dev.begin() + (long) d0, g_owned->dev.end());
+    const std::vector<void*> made = owned_since(&Owned::dev, d0);
+    devs.insert(devs.end(), made.begin(), made.end());
 }
 
 void Engine::chunk_alloc(int rows) {
-    const size_t d0 = g_owned ? g_owned->dev.size() : 0, h0 = g_owned ? g_owned->pinned.size() : 0;
+    const size_t d0 = owned_count(&Owned::dev), h0 = owned_count(&Owned::pinned);
     P = Rows{};
     make_rows(P, rows, true);
     P2 = Rows{};
     if (chunk_sets() > 1 && rows <= kStageRows) make_rows(P2, rows, true);
-    if (g_owned) {
-        ck_dev.assign(g_owned->dev.begin() + (long) d0, g_owned->dev.end());
-        ck_pin.assign(g_owned->pinned.begin() + (long) h0, g_owned->pinned.end());
-    }
+    ck_dev = owned_since(&Owned::dev, d0);
+    ck_pin = owned_since(&Owned::pinned, h0);
     chunk_cap = rows;
     chunk_rows = rows;
     if (!cards.empty()) {
@@ -293,17 +292,15 @@ void Engine::chunk_alloc(int rows) {
         };
         regrow(sat->cpin, sat->carry_rows, rows);
         if (P2.cap > 0) regrow(sat->cpin_back, sat->back_rows, rows);
-        const size_t s0 = g_owned ? g_owned->dev.size() : 0, p0 = g_owned ? g_owned->pinned.size() : 0;
+        const size_t s0 = owned_count(&Owned::dev), p0 = owned_count(&Owned::pinned);
         sat->P = Rows{};
         make_rows(sat->P, rows, true);
         if (!cards.empty()) {
             std::vector<void*> listed_below;
             chunk_parts(sat->P, listed_below);
         }
-        if (g_owned) {
-            sat->ck_dev.assign(g_owned->dev.begin() + (long) s0, g_owned->dev.end());
-            sat->ck_pin.assign(g_owned->pinned.begin() + (long) p0, g_owned->pinned.end());
-        }
+        sat->ck_dev = owned_since(&Owned::dev, s0);
+        sat->ck_pin = owned_since(&Owned::pinned, p0);
         CK(cudaDeviceSynchronize());
         use_card(false);
     }
