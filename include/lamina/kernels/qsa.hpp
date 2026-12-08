@@ -44,8 +44,7 @@
 
 namespace lamina::kernels {
 
-/// Geometry of one QSA layer.  The real artifact: n_head 24, n_head_kv 2, head_dim 256, n_rot 64,
-/// idx_n_head 4, idx_dim 128, idx_block 4, idx_top_k 2048.
+/// Geometry of one QSA layer (the numbers below Flash-Next's: qsa_real_shapes).
 struct QsaShapes {
     int64_t n_head = 0;       ///< query heads (24).  n_head must be a multiple of n_head_kv
     int64_t n_head_kv = 0;    ///< key/value heads (2).  The q -> kv map is `q / (n_head/n_head_kv)`, NOT `q % kv`
@@ -58,27 +57,14 @@ struct QsaShapes {
     int64_t page_size = 0;    ///< KV page granule in CELLS; 1 is a legal unpaged configuration
 };
 
-/// The real artifact's geometry, so no caller transcribes it by hand.
-inline QsaShapes qsa_real_shapes() {
-    QsaShapes s;
-    s.n_head = 24;
-    s.n_head_kv = 2;
-    s.head_dim = 256;
-    s.n_rot = 64;
-    s.idx_n_head = 4;
-    s.idx_dim = 128;
-    s.idx_block = 4;
-    s.idx_top_k = 2048;
-    // one page = one indexer block (4 cells).  The readers resolve a row per cell anyway, so the page size costs them
-    // nothing (measured: identical output and speed).
-    s.page_size = 4;
-    return s;
-}
+/// The KV page granule in cells, the kernels' own choice: one indexer block's.  The readers resolve a row per cell
+/// anyway, so the page size costs them nothing (measured: identical output and speed).
+inline constexpr int64_t kQsaPageSize = 4;
 
-/// A model's QSA geometry, every field from its geometry; only the KV page size is the kernels' own choice
-/// (qsa_real_shapes').
+/// A model's QSA geometry, every field from its geometry but the KV page size (kQsaPageSize).
 inline QsaShapes qsa_shapes(const core::ModelGeometry& g) {
-    QsaShapes s = qsa_real_shapes();
+    QsaShapes s;
+    s.page_size = kQsaPageSize;
     s.n_head = g.n_head;
     s.n_head_kv = g.n_head_kv;
     s.head_dim = g.head_dim;
@@ -89,6 +75,9 @@ inline QsaShapes qsa_shapes(const core::ModelGeometry& g) {
     s.idx_top_k = g.idx_top_k;
     return s;
 }
+
+/// Flash-Next's geometry (kCompiledGeometry's), so no caller transcribes it by hand.
+inline QsaShapes qsa_real_shapes() { return qsa_shapes(core::kCompiledGeometry); }
 
 /// The selection width: `min(n_kv, idx_top_k + idx_block - 1)`.
 ///
