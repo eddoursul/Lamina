@@ -10,7 +10,9 @@
 //   4. one taken back from RAM keeps its file; parked in RAM again with it, the next write ahead adds only its new
 //      cells (from its last unit's start) and checkpoint, and it comes back whole from the file's two parts;
 //   5. a park that evicts one the tier has no room for (its file larger than the tier's budget) lets it go without
-//      completing its copy (kv_complete: an engine's parked cells still on its device, GBs of them).
+//      completing its copy (kv_complete: an engine's parked cells still on its device, GBs of them);
+//   6. two sessions (batch slots): the next park is the conversation of the session a new conversation takes, the
+//      smaller one, which evicts nothing - nothing to write, though the larger one's park would evict.
 #include "lamina/core/prompt_cache.hpp"
 
 #include <cstdint>
@@ -50,8 +52,10 @@ uint64_t checksum(const uint8_t* p, int64_t n) {
 
 class Fake : public SequenceCache {
 public:
-    Fake() : SequenceCache(kChain, kCkptBytes, kPark, 0, 100) {}
+    explicit Fake(int sessions = 1) : SequenceCache(kChain, kCkptBytes, kPark, 0, 100, sessions) {}
     std::vector<uint8_t> dev = std::vector<uint8_t>((size_t) (kMaxCells * kRow));
+    std::vector<uint8_t> other = dev;   // the other session's device (two sessions)
+    int selected = 0;
     mutable int packs = 0;   // kv_pack's calls (the copies in RAM written to the tier) and their cells
     mutable int64_t packed = 0;
     int bad_loads = 0;
@@ -97,6 +101,10 @@ protected:
     }
     int64_t kv_unit() const override { return kUnit; }
     void kv_settle() override {}
+    void session_select(int s) override {
+        if (s != selected) std::swap(dev, other);
+        selected = s;
+    }
 };
 
 /// The same, its cells wider on the disk than in RAM: a conversation of kA cells takes more than kSmallTier there
@@ -188,6 +196,18 @@ int main() {
         const SequenceCache::State s = f.state();
         check(s.parked == 2 && s.disk == 0 && s.evictions == 1 && f.completes == 0,
               "5. the park that evicts A, too large for the tier, lets it go without completing its copy");
+    }
+    {
+        Fake f(2);
+        std::string msg;
+        check(f.open_disk(dir, uint64_t(1) << 30, msg), "a two-session cache's tier opens");
+        f.run(a);   // session 0
+        f.run(d);   // session 1
+        f.run(b);   // session 1 (D the smaller): D parked
+        f.run(c);   // session 1 again: B parked beside D; A's park would evict D, C's nothing
+        check(steps(f) == 0, "6. two sessions: the next park is C's (the smaller session's), evicting nothing");
+        f.run(e);   // session 1: C parked
+        check(f.state().parked == 3 && f.state().evictions == 0, "   and C's park evicts nothing");
     }
     std::filesystem::remove_all(root, ec);
     std::printf(g_fail == 0 ? "all ok\n" : "%d failed\n", g_fail);

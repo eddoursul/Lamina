@@ -174,12 +174,13 @@ uint64_t SequenceCache::file_growth(const DiskFile* had, const std::vector<Ckpt>
 }
 
 Seq* SequenceCache::ahead_next() {
-    // the RAM a session's conversation takes when parked (one with a file from the disk tier parks there), the largest
-    // of them: what it evicts holds what a smaller one's park would
-    uint64_t incoming = 0;
-    for (const Seq& c : lives_)
-        if ((!c.file || c.ahead) && parked_.wants((int64_t) c.tokens.size()))
-            incoming = std::max(incoming, park_bytes(c, 0));
+    // the RAM the next park takes: the conversation's of the session a new conversation takes, every park being that
+    // session's (choose_start), with no session decoding between requests; one with a file from the disk tier parks
+    // there
+    const int at = new_session(lives_, 0);
+    const Seq* const c = at < 0 ? nullptr : &lives_[(size_t) at];
+    const uint64_t incoming =
+        c != nullptr && (!c->file || c->ahead) && parked_.wants((int64_t) c->tokens.size()) ? park_bytes(*c, 0) : 0;
     std::vector<size_t> v;
     if (incoming == 0 || !parked_.victims(incoming, ram_spare ? ram_spare() : ConversationCache::kNoRamLimit, v))
         return nullptr;   // (one the RAM does not take goes to the disk tier, and evicts nothing from RAM)

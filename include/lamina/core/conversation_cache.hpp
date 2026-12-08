@@ -234,20 +234,28 @@ constexpr int kMaxSessions = 64;
 ///     take it, reading it again does - and starts there from what it shares with another: cells copied from that
 ///     one's session or from the park.  Where the session it takes is the lender's own, it continues in place, and
 ///     the lender is parked first when a kParkShare-th of it or more is dropped.
+/// The session a new conversation takes (choose_start's): of those that do not decode (bit s of `busy`), the one whose
+/// conversation is the smallest, of equal ones the one used longest ago; -1: every one decodes.
+inline int new_session(const std::vector<Seq>& lives, uint64_t busy) {
+    int at = -1;
+    for (int s = 0; s < (int) lives.size(); ++s) {
+        if (((busy >> s) & 1) != 0) continue;
+        const Seq& c = lives[(size_t) s];
+        const Seq* const now = at < 0 ? nullptr : &lives[(size_t) at];
+        if (now == nullptr || c.tokens.size() < now->tokens.size() ||
+            (c.tokens.size() == now->tokens.size() && c.stamp < now->stamp))
+            at = s;
+    }
+    return at;
+}
+
 inline Start choose_start(const std::vector<Seq>& lives, uint64_t busy, const std::vector<Seq>& parked,
                           const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag, bool ends,
                           int64_t free_rewind = 0) {
     const int n = (int) lives.size();
     auto decodes = [&](int s) { return ((busy >> s) & 1) != 0; };
     Start st;
-    for (int s = 0; s < n; ++s) {   // a new conversation's session
-        if (decodes(s)) continue;
-        const Seq& c = lives[(size_t) s];
-        const Seq* const now = st.session < 0 ? nullptr : &lives[(size_t) st.session];
-        if (now == nullptr || c.tokens.size() < now->tokens.size() ||
-            (c.tokens.size() == now->tokens.size() && c.stamp < now->stamp))
-            st.session = s;
-    }
+    st.session = new_session(lives, busy);
     if (st.session < 0) return st;
     enum { kNone, kIdle, kParked, kBusy } where = kNone;
     int64_t best = 0;
