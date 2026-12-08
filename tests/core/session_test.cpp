@@ -1,9 +1,11 @@
 // tests/core/session_test.cpp - session.hpp for every compiled shape: session_init carves every layer's state from
 // the bytes session_bytes counts and none past them (the QSA layers after the first sharing its rotary tables), and a
 // checkpoint loaded into the session and saved from it again gives back the same bytes, its token window too, while
-// one saved after session_zero holds zeros.  A GPU, under a second; no device: skipped (77).
+// one saved after session_zero holds zeros.  The rotary tables are built for the rope kernels' table switch alone: the
+// test sets LAMINA_ROPE_TABLE=1.  A GPU, under a second; no device: skipped (77).
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/session.hpp"
+#include "lamina/platform/env.hpp"
 
 #include <cuda_runtime.h>
 
@@ -37,6 +39,7 @@ bool inside(const void* p, const uint8_t* base, uint64_t used) {
 
 int main() {
     std::printf("session_test\n");
+    lamina::platform::set_env("LAMINA_ROPE_TABLE", "1");
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("no CUDA device: skipped\n");
