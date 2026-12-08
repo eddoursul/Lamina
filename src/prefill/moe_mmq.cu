@@ -32,12 +32,6 @@ int64_t pad512(int64_t n) { return (n + 511) / 512 * 512; }
 bool is_tq(int t) { return t >= GgmlType::TQP5 && t <= GgmlType::TQP7; }
 int64_t type_blck(int t) { return is_tq(t) ? 128 : (int64_t) ggml_blck_size((ggml_type) t); }
 size_t type_bytes(int t) { return is_tq(t) ? (size_t) (2 + 8 * (t - 142)) : ggml_type_size((ggml_type) t); }
-const char* type_str(int t) {
-    return t == GgmlType::TQP5   ? "tqp5"
-           : t == GgmlType::TQP6 ? "tqp6"
-           : t == GgmlType::TQP7 ? "tqp7"
-                                 : ggml_type_name((ggml_type) t);
-}
 
 // A warp's 128 values, four a lane, as H_128 (signs * x) (hadamard.hpp): hadamard_rotate's butterflies in its order
 __device__ __forceinline__ float4 rotate128(float4 v, const float* __restrict__ signs, int64_t i0, int64_t ne00,
@@ -416,7 +410,7 @@ bool fits(int t, int64_t w_rows) {
                 std::fprintf(stderr,
                              "lamina: prompt kernels: llama.cpp's MMQ has no tile for %s (%lld rows) on GPU %d "
                              "(cc %d, %zu bytes of shared memory per block): that product takes the non-MMQ path\n",
-                             type_str(t), (long long) w_rows, id, cc, smpbo);
+                             lamina::ggml_type_name((uint32_t) t), (long long) w_rows, id, cc, smpbo);
             }
             return false;
         }
@@ -576,7 +570,7 @@ void Context::run(const Product& p, void* stream) {
     const int J = j_best(t, p.opt_rows > 0 ? std::min(p.opt_rows, p.max_rows) : p.max_rows,
                          ggml_cuda_mmq_needs_fallback(p.w_rows), prec);
     if (J <= 0) {
-        lamina::kernels::refuse("prefill mmq: no tile for %s on this card", type_str(t));
+        lamina::kernels::refuse("prefill mmq: no tile for %s on this card", lamina::ggml_type_name((uint32_t) t));
     }
     auto& ctx = *(ggml_backend_cuda_context*) ctx_;
     const cudaStream_t s = (cudaStream_t) stream;
@@ -632,8 +626,8 @@ void Context::run(const Product& p, void* stream) {
             return;
         }
 #endif
-        lamina::kernels::refuse("prefill mmq: no pointer-table MMQ for %s [%lld, %lld] (%d experts)", type_str(t),
-                                (long long) p.w_rows, (long long) p.w_cols, p.n);
+        lamina::kernels::refuse("prefill mmq: no pointer-table MMQ for %s [%lld, %lld] (%d experts)",
+                                lamina::ggml_type_name((uint32_t) t), (long long) p.w_rows, (long long) p.w_cols, p.n);
     }
     run_type(ctx, t, a, prec, s);
     ck(cudaGetLastError(), "mul_mat_q");
@@ -648,7 +642,7 @@ void Context::run_dense(const void* w, int type, int64_t rows, int64_t cols, con
     }
     const int J = j_best(t, T, ggml_cuda_mmq_needs_fallback(rows), GGML_PREC_Q8);
     if (J <= 0) {
-        lamina::kernels::refuse("prefill mmq: no tile for %s on this card", type_str(t));
+        lamina::kernels::refuse("prefill mmq: no tile for %s on this card", lamina::ggml_type_name((uint32_t) t));
     }
     const int64_t bpr = cols / ggml_blck_size(t);
     const int64_t s12 = T * pad512(cols) * (int64_t) sizeof(block_q8_1) / (QK8_1 * (int64_t) sizeof(int));
