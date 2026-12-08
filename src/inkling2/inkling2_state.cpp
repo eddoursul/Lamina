@@ -330,6 +330,12 @@ void Engine::parked_settle(const uint8_t* host) {
     }
 }
 
+uint64_t Engine::parked_in_ram(const uint8_t* host, uint64_t bytes) const {
+    for (const Parked& r : parked)   // (its cells [ncard, from) and [upto, held) in the buffer)
+        if (r.host == host) return kv_bytes((r.from - r.ncard) + (r.held - r.upto));
+    return bytes;
+}
+
 bool Engine::kv_plain(int64_t cells, int64_t held, uint8_t* host, bool to_host) {
     const size_t mine = (size_t) held * cell_bytes;
     if (cards.empty()) {

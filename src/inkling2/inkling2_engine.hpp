@@ -1426,6 +1426,9 @@ struct Engine : CardState {
     /// The parked copy `host` with all its cells: those its lot and the cell cards still hold to the buffer (the disk
     /// tier writes it next)
     void parked_settle(const uint8_t* host);
+    /// The bytes of the parked copy `host`, `bytes` in all, its buffer holds: all of them, but for a conversation
+    /// still in its lot, the cells that gave way to RAM (its lot and the cell cards hold the others)
+    uint64_t parked_in_ram(const uint8_t* host, uint64_t bytes) const;
     /// The same through the buffer alone: every cell copied
     bool kv_plain(int64_t cells, int64_t held, uint8_t* host, bool to_host);
 

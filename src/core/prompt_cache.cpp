@@ -184,9 +184,11 @@ Seq* SequenceCache::ahead_next() {
     std::vector<size_t> v;
     if (incoming == 0 || !parked_.victims(incoming, ram_spare ? ram_spare() : ConversationCache::kNoRamLimit, v))
         return nullptr;   // (one the RAM does not take goes to the disk tier, and evicts nothing from RAM)
+    // (a copy an engine holds in part on its device is left to its eviction: completed for its file now, it would
+    // come back through RAM where it stays parked until it is taken back, as one in turns does)
     for (size_t i : v) {
         Seq& s = parked_.entries()[i];
-        if (s.kv && lacks(s)) return &s;
+        if (s.kv && lacks(s) && parked_.in_ram(s)) return &s;
     }
     return nullptr;
 }
@@ -341,8 +343,11 @@ void SequenceCache::evict(std::vector<Seq>& evicted, const char* why) {
 
 void SequenceCache::evict_one(Seq&& s, const char* why, uint64_t others) {
     // its copy in RAM to the disk tier (what a file written ahead lacks), the RAM back; the room asked first: the copy
-    // is completed (an engine's cells still on its device, GBs of them) for a tier that takes it
-    if (disk_ != nullptr && s.kv) {
+    // is completed (an engine's cells still on its device, GBs of them) for a tier that takes it, and where the RAM
+    // above the reserve takes the cells it brings in (below it, they would push the system further down)
+    const uint64_t rest = s.kv ? s.kv_bytes - std::min(s.kv_bytes, kv_in_ram(s.kv.get(), s.kv_bytes)) : 0;
+    const bool ram_takes = rest == 0 || !ram_spare || ram_spare() >= (int64_t) rest;
+    if (disk_ != nullptr && s.kv && ram_takes) {
         const auto t0 = Clock::now();
         const uint64_t ahead = s.file ? disk_->bytes(*s.file) : 0;
         const int64_t from = file_from(s.file.get(), s.kv_cells);
@@ -451,6 +456,7 @@ SequenceCache::SequenceCache(int chain_cap, uint64_t ckpt_bytes, uint64_t park_b
     if (sessions > kMaxSessions)
         throw std::invalid_argument("prompt cache: " + std::to_string(sessions) + " sessions, more than the " +
                                     std::to_string(kMaxSessions) + " its busy mask holds");
+    parked_.copy_in_ram = [this](const Seq& s) { return s.kv ? kv_in_ram(s.kv.get(), s.kv_bytes) : s.kv_bytes; };
 }
 
 SequenceCache::SequenceCache(const CacheOptions& o, uint64_t ckpt_bytes, int sessions)

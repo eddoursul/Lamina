@@ -15,9 +15,14 @@
 //      smaller one, which evicts nothing - nothing to write, though the larger one's park would evict;
 //   7. no RAM for the park (every conversation parks on the disk tier): nothing written ahead before the park holds
 //      a conversation; then the live one's cells in a step, its checkpoints left to its park; continued, its cells
-//      from its last unit on; its park writes no cell, and it comes back from its file whole.
+//      from its last unit on; its park writes no cell, and it comes back from its file whole;
+//   8. copies an engine keeps on its device (kv_in_ram: Inkling 2's lots): none written ahead or completed for it
+//      (a conversation in turns would come back through RAM); the park that evicts one completes it for the tier,
+//      and it comes back whole; where the RAM above the reserve would not take its cells, or below the reserve
+//      (shed), it is let go uncompleted.
 #include "lamina/core/prompt_cache.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -127,6 +132,36 @@ protected:
 };
 constexpr uint64_t kSmallTier = uint64_t(128) << 20;   // (the least a tier opens with: its stage's two halves)
 
+/// The same, a parked copy's cells left on the "device" (Inkling 2's lots): its buffer counts as holding none of them
+/// until kv_complete brings them in (the stand-in writes them at once, so that a return reads them)
+class Lots : public Fake {
+public:
+    int completes = 0;   // kv_complete's calls for a copy on the device
+
+protected:
+    bool kv_copy(int64_t cells, int64_t held, uint8_t* host, bool to_host) override {
+        if (to_host) on_device_.push_back(host);
+        return Fake::kv_copy(cells, held, host, to_host);
+    }
+    bool kv_complete(const uint8_t* host) override {
+        completes += forget(host);
+        return true;
+    }
+    void kv_drop(const uint8_t* host) override { forget(host); }
+    uint64_t kv_in_ram(const uint8_t* host, uint64_t bytes) const override {
+        return std::find(on_device_.begin(), on_device_.end(), host) != on_device_.end() ? 0 : bytes;
+    }
+
+private:
+    std::vector<const uint8_t*> on_device_;
+    bool forget(const uint8_t* host) {
+        const auto it = std::find(on_device_.begin(), on_device_.end(), host);
+        if (it == on_device_.end()) return false;
+        on_device_.erase(it);
+        return true;
+    }
+};
+
 std::vector<int64_t> tokens(int64_t first, int64_t n) {
     std::vector<int64_t> t((size_t) n);
     for (int64_t i = 0; i < n; ++i) t[(size_t) i] = first + i;
@@ -233,6 +268,34 @@ int main() {
         check(f.run(a2) == kA && f.ranged == r && f.bad_loads == 0,
               "   B's park writes no cell; A back from its file whole");
         check(f.run(b3) == kB + 1 && f.bad_loads == 0, "   and B comes back from its file whole");
+    }
+    {
+        Lots f;
+        std::string msg;
+        check(f.open_disk(dir, uint64_t(1) << 30, msg), "a tier under an engine that keeps parked cells opens");
+        f.run(a);
+        f.run(b);
+        f.run(c);   // A and B parked, their cells on the device; C's park would evict A
+        check(steps(f) == 0 && f.completes == 0 && f.state().disk_bytes == 0,
+              "8. copies on the device: nothing written ahead, none completed");
+        f.run(d);   // C parked: A leaves the RAM
+        check(f.completes == 1 && f.state().disk == 1, "   the park that evicts A completes it for the tier");
+        check(f.run(a2) == kA && f.bad_loads == 0, "   and A comes back from its file whole");
+    }
+    {
+        Lots f;
+        std::string msg;
+        check(f.open_disk(dir, uint64_t(1) << 30, msg), "and with the RAM reckoned");
+        f.run(a);
+        f.run(b);
+        f.run(c);
+        f.ram_spare = [] { return int64_t(25000); };   // C's park takes A's chain's room, not A's 48,000 bytes of cells
+        f.run(d);
+        const SequenceCache::State s = f.state();
+        check(f.completes == 0 && s.evictions == 1 && s.disk == 0 && s.parked == 2,
+              "   A, whose cells the RAM above the reserve would not take, is let go uncompleted");
+        f.ram_spare = [] { return int64_t(-1); };
+        check(f.shed() == 1 && f.completes == 0 && f.state().disk == 0, "   and below the reserve shed() lets B go so");
     }
     std::filesystem::remove_all(root, ec);
     std::printf(g_fail == 0 ? "all ok\n" : "%d failed\n", g_fail);

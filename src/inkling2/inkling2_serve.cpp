@@ -256,6 +256,7 @@ protected:
         E.parked_settle(host);   // (a parked copy's cells still in its lot or on the cell cards)
         return true;
     }
+    uint64_t kv_in_ram(const uint8_t* host, uint64_t bytes) const override { return E.parked_in_ram(host, bytes); }
 };
 
 /// lamina's engine protocol, one request at a time: GEN <max_new> [key=value ...] <ids> -> RESUME (the tokens the

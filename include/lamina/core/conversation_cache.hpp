@@ -300,7 +300,8 @@ inline Start choose_start(const std::vector<Seq>& lives, uint64_t busy, const st
 /// The parked conversations: in RAM their K/V copies and chains within `budget` bytes, at most `slots` of them (0: no
 /// limit); on the disk tier their files, within the bytes the caller gives (make_disk_room); only conversations of at
 /// least `min_tokens` cells.  `evictions` counts the conversations that are gone: one that leaves the RAM for a file
-/// is readmitted.
+/// is readmitted.  The budget counts a copy's bytes, the RAM the system can spare (make_room's and shed's `spare`) the
+/// part of it in RAM now (copy_in_ram).
 class ConversationCache {
 public:
     ConversationCache(uint64_t budget, size_t slots, int64_t min_tokens, uint64_t ckpt_bytes)
@@ -313,11 +314,25 @@ public:
     size_t evictions() const { return evictions_; }
     uint64_t budget() const { return budget_; }
     size_t slots() const { return slots_; }
-    /// A parked conversation's RAM: its K/V copy and its chain (none on the disk tier).
+    /// A parked conversation's bytes against the budget: its K/V copy and its chain (none on the disk tier).
     uint64_t bytes(const Seq& s) const { return s.on_disk() ? 0 : s.kv_bytes + s.ckpts.size() * ckpt_bytes_; }
     uint64_t bytes() const {
         uint64_t n = 0;
         for (const Seq& s : entries_) n += bytes(s);
+        return n;
+    }
+    /// The bytes of a parked copy its buffer holds now (SequenceCache's: an engine may keep some of its cells
+    /// elsewhere, on its device, until it needs the room); unset: all of them.
+    std::function<uint64_t(const Seq&)> copy_in_ram;
+    /// Whether `s`'s copy is whole in RAM.
+    bool in_ram(const Seq& s) const { return !copy_in_ram || copy_in_ram(s) >= s.kv_bytes; }
+    /// The RAM a parked conversation holds now: its copy's bytes there and its chain (none on the disk tier).
+    uint64_t ram(const Seq& s) const {
+        return s.on_disk() ? 0 : (copy_in_ram ? copy_in_ram(s) : s.kv_bytes) + s.ckpts.size() * ckpt_bytes_;
+    }
+    uint64_t ram() const {
+        uint64_t n = 0;
+        for (const Seq& s : entries_) n += ram(s);
         return n;
     }
     /// The conversations on the disk tier, and their files' bytes.
@@ -333,8 +348,8 @@ public:
     /// Makes room in RAM for a conversation of `incoming` bytes: the least recently used conversation in RAM that
     /// lends nothing leaves whole until it fits and a slot is free.  `spare`: the RAM the park may still take beside
     /// what it holds (the system's available RAM less the reserve; negative when it is below the reserve,
-    /// kNoRamLimit: only the budget counts), so with it the park holds at most its bytes now plus `spare`: an
-    /// eviction gives its bytes back to the system.  The evicted ones move to `evicted` (their buffers are the
+    /// kNoRamLimit: only the budget counts), so with it the park holds at most its RAM now plus `spare`: an eviction
+    /// gives what it holds in RAM back to the system.  The evicted ones move to `evicted` (their buffers are the
     /// caller's to free, or to write to the disk tier and readmit).  false, with nothing evicted: it would not fit
     /// even so (the budget, the RAM, or only lenders left).  Files on the disk tier take neither RAM nor slots.
     bool make_room(uint64_t incoming, std::vector<Seq>& evicted, int64_t spare = kNoRamLimit) {
@@ -347,15 +362,16 @@ public:
     /// first, in `out`; false (`out` partial) where it would not fit even so.
     bool victims(uint64_t incoming, int64_t spare, std::vector<size_t>& out) const {
         out.clear();
-        const uint64_t limit = std::min(budget_, ram_limit(spare));
-        if (incoming > limit) return false;
-        uint64_t held = bytes();
+        const uint64_t ram_cap = ram_limit(spare);
+        if (incoming > budget_ || incoming > ram_cap) return false;
+        uint64_t held = bytes(), in_ram = ram();
         size_t left = entries_.size() - disk_size();
-        while ((slots_ > 0 && left >= slots_) || held + incoming > limit) {
+        while ((slots_ > 0 && left >= slots_) || held + incoming > budget_ || in_ram + incoming > ram_cap) {
             const size_t pick = oldest(out, false);
             if (pick == entries_.size()) return false;
             out.push_back(pick);
             held -= bytes(entries_[pick]);
+            in_ram -= ram(entries_[pick]);
             --left;
         }
         return true;
@@ -380,19 +396,22 @@ public:
     }
 
     /// Gives RAM back when the system runs below the reserve (`spare` < 0, as make_room's): the least recently used
-    /// conversations in RAM that lend nothing leave whole until their bytes cover the deficit or none is left.  The
-    /// evicted ones move to `evicted`; returns how many.
+    /// conversations in RAM that lend nothing leave whole until the RAM they hold covers the deficit or none is left,
+    /// those whose copies are whole in RAM first (all their bytes come back, and the disk tier takes them as they
+    /// are), then the others (an engine holds some of their cells elsewhere).  The evicted ones move to `evicted`;
+    /// returns how many.
     size_t shed(int64_t spare, std::vector<Seq>& evicted) {
         size_t n = 0;
-        while (spare < 0) {
-            const size_t pick = oldest({}, false);
-            if (pick == entries_.size()) break;
-            spare += (int64_t) bytes(entries_[pick]);
-            evicted.push_back(std::move(entries_[pick]));
-            entries_.erase(entries_.begin() + (ptrdiff_t) pick);
-            ++evictions_;
-            ++n;
-        }
+        for (const bool whole : {true, false})
+            while (spare < 0) {
+                const size_t pick = oldest({}, false, whole);
+                if (pick == entries_.size()) break;
+                spare += (int64_t) ram(entries_[pick]);
+                evicted.push_back(std::move(entries_[pick]));
+                entries_.erase(entries_.begin() + (ptrdiff_t) pick);
+                ++evictions_;
+                ++n;
+            }
         return n;
     }
 
@@ -427,19 +446,19 @@ public:
     bool ram_bound(int64_t spare) const { return ram_limit(spare) < budget_; }
 
 private:
-    /// The bytes the park may hold with `spare` RAM to take beside them.
+    /// The RAM the park may hold with `spare` to take beside what it holds now.
     uint64_t ram_limit(int64_t spare) const {
         if (spare == kNoRamLimit) return UINT64_MAX;
-        const int64_t held = (int64_t) bytes();
+        const int64_t held = (int64_t) ram();
         if (spare <= -held) return 0;
         return spare > INT64_MAX - held ? UINT64_MAX : (uint64_t) (held + spare);
     }
-    /// The least recently used conversation in RAM (`disk`: on the disk tier) that lends nothing and is not among
-    /// `skip`; size(): none.
-    size_t oldest(const std::vector<size_t>& skip, bool disk) const {
+    /// The least recently used conversation in RAM (`disk`: on the disk tier; `whole`: of those whose copies are whole
+    /// in RAM) that lends nothing and is not among `skip`; size(): none.
+    size_t oldest(const std::vector<size_t>& skip, bool disk, bool whole = false) const {
         size_t pick = entries_.size();
         for (size_t i = 0; i < entries_.size(); ++i)
-            if (entries_[i].pin < 0 && entries_[i].on_disk() == disk &&
+            if (entries_[i].pin < 0 && entries_[i].on_disk() == disk && (!whole || in_ram(entries_[i])) &&
                 std::find(skip.begin(), skip.end(), i) == skip.end() &&
                 (pick == entries_.size() || entries_[i].stamp < entries_[pick].stamp))
                 pick = i;

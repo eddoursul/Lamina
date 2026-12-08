@@ -22,7 +22,10 @@
 //      again beside the first; the busy mask's last bit, and a cache of more sessions than its bits refused);
 //   7. the disk tier: files take neither RAM nor slots, the RAM's evictions and shed() take conversations in RAM
 //      only, one readmitted in a file keeps its use and is not counted gone, and make_disk_room() evicts the least
-//      recently used files within its limit, never a lender's, nothing for a file that would not fit even so.
+//      recently used files within its limit, never a lender's, nothing for a file that would not fit even so;
+//   8. copies an engine holds in part on its device (copy_in_ram): the budget counts their bytes, the RAM what they
+//      hold there (an eviction for the RAM's sake credited with that alone), and shed() takes the copies whole in
+//      RAM first.
 #include "lamina/core/conversation_cache.hpp"
 #include "lamina/core/prompt_cache.hpp"
 
@@ -459,6 +462,38 @@ int main() {
               "shed() gives the RAM back: files stay");
         check(s.min_tokens() == 0 && ConversationCache(0, 0, 512, kCkpt).min_tokens() == 512,
               "the shortest conversation the park keeps, for the disk tier too");
+    }
+    {   // 8. copies held in part on a device
+        std::vector<Seq> evicted;
+        // the least recently used first: 10,100 bytes, its copy on the device (its chain's 100 in RAM), then 20,100
+        // whole in RAM
+        auto lot = [](uint64_t budget) {
+            ConversationCache c(budget, 0, 0, kCkpt);
+            c.park(conv(1000, {1000}));
+            c.park(conv(2000, {2000}));
+            c.copy_in_ram = [](const Seq& s) { return s.kv_cells == 1000 ? uint64_t(0) : s.kv_bytes; };
+            return c;
+        };
+        const ConversationCache seen = lot(1u << 30);
+        check(seen.bytes() == 30200 && seen.ram() == 20200 && !seen.in_ram(seen.entries()[0]) &&
+                  seen.in_ram(seen.entries()[1]),
+              "8. the budget counts a copy's bytes, the RAM what it holds there");
+        ConversationCache tight = lot(1u << 30);
+        check(tight.make_room(15000, evicted, 6000) && evicted.size() == 2 && tight.size() == 0,
+              "one the spare RAM does not hold: the copy on the device gives its chain's RAM back alone, the next "
+              "goes too");
+        ConversationCache budget = lot(31000);
+        evicted.clear();
+        check(budget.make_room(5000, evicted) && evicted.size() == 1 && evicted[0].kv_cells == 1000,
+              "the budget counts it whole: its eviction makes the room");
+        ConversationCache shed = lot(1u << 30);
+        evicted.clear();
+        check(shed.shed(-5000, evicted) == 1 && evicted[0].kv_cells == 2000 && shed.size() == 1,
+              "shed() takes the copy whole in RAM first, which covers the deficit");
+        ConversationCache both = lot(1u << 30);
+        evicted.clear();
+        check(both.shed(-20150, evicted) == 2 && evicted[0].kv_cells == 2000 && evicted[1].kv_cells == 1000,
+              "then the others, each credited with what it holds in RAM");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

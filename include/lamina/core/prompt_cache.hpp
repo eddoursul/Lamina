@@ -165,7 +165,8 @@ public:
     size_t shed();
     /// Between requests, while none waits (a serve loop calls it until it returns false or a request comes): a step
     /// of writing to the disk tier the conversations parked in RAM that a session's conversation, parked now, would
-    /// evict (the least recently used first): a block of a stage half of its cells, or a checkpoint.  Their eviction
+    /// evict (the least recently used first; their copies whole in RAM, kv_in_ram: one an engine holds in part on its
+    /// device is left to its eviction): a block of a stage half of its cells, or a checkpoint.  Their eviction
     /// then gives their RAM back without writing (a request's begin() wrote 1.3 GiB there in 355 ms).  Such a file
     /// takes room no other needs (it goes first where the tier needs room: its conversation stays in RAM); a
     /// conversation taken back from RAM keeps it, and once parked in RAM again only what it then lacks is written.
@@ -268,6 +269,14 @@ protected:
     virtual bool kv_complete(const uint8_t* host) {
         (void) host;
         return true;
+    }
+    /// The bytes of the parked copy `host`, `bytes` in all, its buffer holds now: an engine that left cells on its
+    /// device (kv_copy) and has not brought them in (kv_complete, or for the room) holds the rest.  The park reckons
+    /// the RAM by it (its budget by `bytes`); a copy not whole in RAM is not written ahead, and its eviction to the
+    /// disk tier, which completes it, waits for the RAM to take the rest.
+    virtual uint64_t kv_in_ram(const uint8_t* host, uint64_t bytes) const {
+        (void) host;
+        return bytes;
     }
 
 private:
