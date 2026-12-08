@@ -668,6 +668,8 @@ void SequenceCache::drop_end() {
 }
 
 void SequenceCache::drop_prepared() {
+    if (prepared_.empty()) return;
+    kv_settle();   // (an engine that lost a checkpoint may still be copying into its buffer)
     for (void* h : prepared_) give_back(h);
     prepared_.clear();
 }

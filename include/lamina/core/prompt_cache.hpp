@@ -131,10 +131,11 @@ public:
     void touch(int s);
     /// A buffer for the checkpoint a prompt run fills as it goes (prefill::Prefill::set_checkpoint), where the cache
     /// has a pinned one to give (else null: checkpoint() copies at the end).  checkpoint() takes it; one it does not
-    /// goes back at the next prepare(), begin() or clear().  With `pageable` (an engine that brings a checkpoint into
-    /// any buffer itself): a pinned one where one is idle or can still be pinned, else a pageable one, and which.
-    /// `end`: for a prompt's end (checkpoint()'s `end`) - the conversation's last one goes first, and its buffer is
-    /// the one to take.
+    /// goes back at the next prepare(), begin() or clear(), once the engine's copies have ended (kv_settle: one whose
+    /// checkpoint it lost inside a run may have some still queued).  With `pageable` (an engine that brings a
+    /// checkpoint into any buffer itself): a pinned one where one is idle or can still be pinned, else a pageable one,
+    /// and which.  `end`: for a prompt's end (checkpoint()'s `end`) - the conversation's last one goes first, and its
+    /// buffer is the one to take.
     void* prepare(bool* pageable = nullptr, bool end = false);
     /// Another pinned buffer beside prepare()'s, for a checkpoint the same run fills inside it (prefill::Prefill::
     /// set_marks; null: none to give).  Where none is idle and no more may be pinned, a held checkpoint gives its

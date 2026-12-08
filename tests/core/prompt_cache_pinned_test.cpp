@@ -14,7 +14,10 @@
 //      prompt that leaves the live conversation within them continues there through state_rewind, one that leaves
 //      it further back from its checkpoint;
 //   5. the parked copies' kv_drop: clear() tells the engine of each one, the cache's end of none (the engine ends
-//      with it).
+//      with it);
+//   6. a buffer whose checkpoint the engine lost inside a run (copies into it may still be queued): the next prepare()
+//      gives it back once the engine's copies have ended (kv_settle), and one with nothing to give back settles
+//      nothing.
 // Needs a CUDA device for the pinned buffers (exit 77 without one).
 #include "lamina/core/prompt_cache.hpp"
 
@@ -45,8 +48,10 @@ class Fake : public SequenceCache {
 public:
     explicit Fake(int chain_cap) : SequenceCache(chain_cap, kBytes, 1ull << 30, 0, 0), state(kBytes), kv(kCells * 8) {}
     std::vector<uint8_t> state, kv;
-    int64_t rewound = -1;   // the last state_rewind's position
-    int* drops = nullptr;   // kv_drop's calls, counted where it points (it outlives the cache)
+    int64_t rewound = -1;     // the last state_rewind's position
+    int* drops = nullptr;     // kv_drop's calls, counted where it points (it outlives the cache)
+    void* queued = nullptr;   // a buffer the stand-in still copies into, until kv_settle
+    int settles = 0;
     void fill(uint8_t v) { std::fill(state.begin(), state.end(), v); }
     // a run's checkpoint: the state into a prepared buffer, as the prompt path copies it in
     void filled(void* host) { std::memcpy(host, state.data(), kBytes); }
@@ -71,7 +76,10 @@ protected:
         else std::memcpy(kv.data(), host, (size_t) cells * 8);
         return true;
     }
-    void kv_settle() override {}
+    void kv_settle() override {
+        queued = nullptr;
+        ++settles;
+    }
     void kv_drop(const uint8_t*) override {
         if (drops != nullptr) ++*drops;
     }
@@ -283,6 +291,25 @@ int main() {
             drops = 0;
         }
         check(drops == 0, "the cache's end: no kv_drop (its engine ends with it)");
+    }
+    // 6. a lost checkpoint's buffer
+    {
+        Fake c(2);
+        const std::vector<int64_t> a = tokens(1, 1200);
+        check(c.begin(a, none) == 0, "the conversation starts empty");
+        const int settled = c.settles;
+        void* e = c.prepare();
+        void* m = c.prepare_more();
+        check(e != nullptr && m != nullptr && c.settles == settled,
+              "a prepare() with nothing to give back settles nothing");
+        c.queued = m;   // the run loses the checkpoint m was for, a part of its copies still queued
+        c.fill(0xF1);
+        c.filled(e);
+        c.set(0, a.data(), 400);
+        c.checkpoint(400, e);
+        c.prepare();
+        check(c.queued == nullptr && c.settles == settled + 1,
+              "the next prepare() gives m back once the engine's copies have ended");
     }
     std::printf(g_fail ? "FAILED: %d\n" : "all ok\n", g_fail);
     return g_fail ? 1 : 0;
