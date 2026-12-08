@@ -132,6 +132,9 @@ constexpr size_t kStackBytes = 104;
 // The expert cache of a main GPU that shares the system's memory: the elastic K/V's and the prompt path's floor (128
 // slots kept), its experts read where they lie past it
 constexpr int64_t kUmaCacheSlots = 128;
+// The threads that read the model file at a start: the token embedding's and the expert arena's (LAMINA_LOAD_THREADS
+// sets the arena's)
+constexpr int kLoadThreads = 6;
 size_t g_stack_set[64] = {};   // the limit each GPU took (the driver rounds it up to 16 bytes)
 bool set_stack_limit(int dev) {
     const lamina::core::OnDevice on(dev);
@@ -423,7 +426,7 @@ int FlashEngine::read_model() {
             std::fprintf(stderr, "lamina: the engine needs --spec T (T >= 2) and --prefill CHUNK\n");
             return 2;
         }
-        if (!native_embed.load(native_shards, g.n_embd, g.n_vocab, err)) {
+        if (!native_embed.load(native_shards, g.n_embd, g.n_vocab, kLoadThreads, o.no_file_cache, err)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
@@ -1904,7 +1907,7 @@ bool FlashEngine::load_experts() {
     }
     if (!ram_fits(arena_bytes)) return false;
     arena_src.set_uncached(o.no_file_cache);
-    if (!arena_src.open(g.n_layers, g.n_expert, /*threads=*/6, err)) {
+    if (!arena_src.open(g.n_layers, g.n_expert, kLoadThreads, err)) {
         std::fprintf(stderr, "lamina: %s\n", err.c_str());
         return false;
     }

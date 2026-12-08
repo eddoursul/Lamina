@@ -4,11 +4,11 @@
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
+#include "lamina/platform/slice_read.hpp"
 
 #include <cuda_runtime.h>
 #include <climits>
 #include <cstdio>
-#include <cstring>
 #include <exception>
 #include <utility>
 
@@ -114,7 +114,8 @@ std::string NativeEmbed::problem(const lamina::GgufModel& model, int64_t n_embd,
     return {};
 }
 
-bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, std::string& err) {
+bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, int threads,
+                       bool uncached, std::string& err) {
     try {
         const lamina::GgufModel model(shards);
         if (err = problem(model, n_embd, n_vocab); !err.empty()) return false;
@@ -141,7 +142,15 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
             dev_ = vram_.get();
         } else {
             host_.reset(h);
-            std::memcpy(h, gguf.tensor_data(*t), bytes_);
+            // read in pieces on several threads (a copy out of the mapping takes its page faults one at a time)
+            const std::vector<lamina::platform::SliceRun> run{
+                {gguf.path(), gguf.data_start() + t->offset, bytes_, 0, bytes_, 1, 0}};
+            const uint64_t piece = uncached ? lamina::platform::kUncachedPiece : lamina::platform::kCachedPiece;
+            uint8_t* table = host_.as<uint8_t>();
+            if (!lamina::platform::read_slices(run, threads, uncached, piece, [table](int) { return table; }, err)) {
+                err = "native embedding: " + err;
+                return false;
+            }
             void* d = nullptr;
             if (cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
                 err = "native embedding: no device alias for the mapped table";

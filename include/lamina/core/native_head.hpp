@@ -62,7 +62,10 @@ public:
     NativeEmbed() = default;
     NativeEmbed(const NativeEmbed&) = delete;
     NativeEmbed& operator=(const NativeEmbed&) = delete;
-    bool load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, std::string& err);
+    /// The model's token_embd.weight into mapped, portable host memory, read from the file by `threads` threads
+    /// (`uncached`: past the OS file cache); false with why in `err`
+    bool load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, int threads, bool uncached,
+              std::string& err);
     /// Why load() does not take the model's token_embd.weight at n_embd x n_vocab: absent, of another shape, or rows
     /// the embedding kernel does not read (iq_embed_supported); empty when it does (lamina check asks it too).
     static std::string problem(const lamina::GgufModel& model, int64_t n_embd, int64_t n_vocab);
