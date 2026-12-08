@@ -6,21 +6,10 @@
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/cuda_owners.hpp"
 #include "lamina/platform/notice.hpp"
+#include "lamina/platform/nvml.hpp"
 #include "lamina/platform/text.hpp"
 
 #include <cuda_runtime.h>
-
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -70,12 +59,11 @@ GpuInfo info_of(int ordinal) {
     return g;
 }
 
-// NVML from the driver (nvml.dll, libnvidia-ml.so.1), loaded at the first use: whether a display is active on a GPU and
+// NVML's entry points (platform/nvml.hpp), at the first use: whether a display is active on a GPU and
 // how many processes hold graphics contexts there, its PCIe link's generation now and at most (the lower of the
 // card's and its root port's), and its clock locks (null where the library has none).  Without NVML every handle is
 // null.
 struct Nvml {
-    using Init = int (*)();
     using ByBus = int (*)(const char*, void**);
     using Get = int (*)(void*, int*);
     using GetU = int (*)(void*, unsigned*);
@@ -92,14 +80,7 @@ struct Nvml {
     ErrorString error = nullptr;
     bool ok = false;
     Nvml() {
-#if defined(_WIN32)
-        HMODULE h = LoadLibraryA("nvml.dll");
-        auto sym = [&](const char* n) { return h ? (void*) GetProcAddress(h, n) : nullptr; };
-#else
-        void* h = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
-        auto sym = [&](const char* n) { return h ? dlsym(h, n) : nullptr; };
-#endif
-        const auto init = (Init) sym("nvmlInit_v2");
+        auto sym = [](const char* n) { return platform::nvml_symbol(n); };
         by_bus = (ByBus) sym("nvmlDeviceGetHandleByPciBusId_v2");
         display = (Get) sym("nvmlDeviceGetDisplayActive");
         gen = (GetU) sym("nvmlDeviceGetCurrPcieLinkGeneration");
@@ -110,8 +91,8 @@ struct Nvml {
         reset_graphics = (Reset) sym("nvmlDeviceResetGpuLockedClocks");
         reset_memory = (Reset) sym("nvmlDeviceResetMemoryLockedClocks");
         error = (ErrorString) sym("nvmlErrorString");
-        ok = init != nullptr && by_bus != nullptr && display != nullptr && gen != nullptr && max_gen != nullptr &&
-             graphics != nullptr && init() == 0;
+        ok = by_bus != nullptr && display != nullptr && gen != nullptr && max_gen != nullptr && graphics != nullptr &&
+             platform::nvml_ready();
     }
     static Nvml& get() {
         static Nvml n;
