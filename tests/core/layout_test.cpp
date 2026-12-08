@@ -1,7 +1,8 @@
-// tests/core/layout_test.cpp - layout.hpp: a layer's tensors found by their blk.<layer>. names (a missing one null);
-// a Flash-Next layer's bound by name (a GDN layer's and a QSA layer's, each member its own tensor, the first missing
-// one named, a member's name for messages, the control vector optional); and the QSA kernels' shapes (qsa.hpp's
-// qsa_shapes) every field from each compiled shape's geometry.  CPU only, a few milliseconds.
+// tests/core/layout_test.cpp - layout.hpp: a Flash-Next layer's tensors bound by their blk.<layer>. names (a GDN
+// layer's and a QSA layer's, each member its own tensor, another layer's not taken, the first missing one named, a
+// member's name for messages, the control vector optional); and the QSA kernels' shapes (qsa.hpp's qsa_shapes) every
+// field from each compiled shape's geometry.  CPU only, a few milliseconds.
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/core/layout.hpp"
 #include "lamina/kernels/qsa.hpp"
 
@@ -24,17 +25,6 @@ int main() {
     using namespace lamina::core;
     std::printf("layout_test\n");
 
-    WeightTable table;
-    WeightRef qkv;
-    qkv.ne0 = 7;
-    table.put("blk.3.attn_qkv.weight", qkv);
-    const LayerView three(table, 3), four(table, 4);
-    check(three.layer() == 3 && three.name("attn_qkv.weight") == "blk.3.attn_qkv.weight", "a layer's name");
-    const WeightRef* got = three.get("attn_qkv.weight");
-    check(got != nullptr && got->ne0 == 7, "its tensor found by name");
-    check(three.get("attn_q.weight") == nullptr, "a tensor its layer lacks: null");
-    check(four.get("attn_qkv.weight") == nullptr, "another layer's: null");
-
     // a Flash-Next layer bound: every member its own tensor (each table row's ne0 tells it apart), the names a layer
     // kind lists the ones bound
     const ModelGeometry& g0 = kCompiledShapes[0];
@@ -47,7 +37,7 @@ int main() {
         for_each_flash_tensor(listed, qsa, [&](const char* suffix, const WeightRef* const&) {
             WeightRef r;
             r.ne0 = ++row;
-            flash.put(LayerView(flash, l).name(suffix), r);
+            flash.put(lamina::block_name(l, suffix), r);
             names.insert(suffix);
         });
         const std::string kind = qsa ? "a QSA layer" : "a GDN layer";
@@ -61,16 +51,19 @@ int main() {
         bool distinct = true;
         for_each_flash_tensor(L, qsa, [&](const char* suffix, const WeightRef* const& slot) {
             distinct = distinct && slot != nullptr && seen.insert(slot->ne0).second &&
-                       slot == flash.find(LayerView(flash, l).name(suffix));
+                       slot == flash.find(lamina::block_name(l, suffix));
         });
         check(distinct, kind + ": each member its own tensor");
+        FlashLayer other;   // (a layer of the same kind: the same names under another number)
+        check(!bind_flash_layer(flash, g0, l + g0.qsa_interval, other, err), kind + ": another layer's not taken");
+        err.clear();
         check(L.cvec == nullptr && (qsa ? L.qkv == nullptr : L.q == nullptr), kind + ": the other kind's members null");
         check(L.name(L.hc[1].inject) == "blk." + std::to_string(l) + ".hc_ffn_inject.weight" &&
                   L.name(L.router) == "blk." + std::to_string(l) + ".ffn_gate_inp.weight",
               kind + ": a member's name");
         WeightRef cv;
-        flash.put(LayerView(flash, l).name("cvec"), cv);
-        check(bind_flash_layer(flash, g0, l, L, err) && L.cvec == flash.find(LayerView(flash, l).name("cvec")),
+        flash.put(lamina::block_name(l, "cvec"), cv);
+        check(bind_flash_layer(flash, g0, l, L, err) && L.cvec == flash.find(lamina::block_name(l, "cvec")),
               kind + ": its control vector bound");
     }
     {

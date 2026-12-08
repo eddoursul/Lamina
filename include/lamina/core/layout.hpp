@@ -1,4 +1,4 @@
-// include/lamina/core/layout.hpp - the pack's tensors resolved by name per layer, a Flash-Next layer's bound once.
+// include/lamina/core/layout.hpp - a Flash-Next layer's tensors, bound by name once.
 #pragma once
 
 #include "lamina/core/geometry.hpp"
@@ -8,24 +8,6 @@
 #include <string>
 
 namespace lamina::core {
-
-/// One layer's tensors, resolved by NAME.  `get("attn_qkv.weight")` looks up `blk.<layer>.attn_qkv.weight`
-/// and returns null if the pack does not have it - a null is information, because a GDN layer has no
-/// `attn_q` and a QSA layer has no `attn_qkv`.
-///
-/// Holds a reference to the table; the table must outlive it.
-class LayerView {
-public:
-    LayerView(const WeightTable& table, int64_t layer) : table_(&table), layer_(layer) {}
-
-    int64_t layer() const { return layer_; }
-    std::string name(const char* suffix) const;
-    const WeightRef* get(const char* suffix) const { return table_->find(name(suffix)); }
-
-private:
-    const WeightTable* table_;
-    int64_t layer_;
-};
 
 /// One half of a Flash-Next layer's hyper-connection read: the mixer's (hc_attn_*) or the FFN's (hc_ffn_*).
 struct HcWeights {

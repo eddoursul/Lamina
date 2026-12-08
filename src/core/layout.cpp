@@ -5,8 +5,6 @@
 
 namespace lamina::core {
 
-std::string LayerView::name(const char* suffix) const { return block_name(layer_, suffix); }
-
 std::string FlashLayer::name(const WeightRef* const& slot) const {
     const char* found = "?";
     for_each_flash_tensor(*this, qsa, [&](const char* suffix, const WeightRef* const& member) {
@@ -19,16 +17,15 @@ bool bind_flash_layer(const WeightTable& wt, const ModelGeometry& g, int64_t l, 
     L = FlashLayer{};
     L.layer = l;
     L.qsa = is_qsa_layer(g, l);
-    const LayerView v(wt, l);
     bool ok = true;
     for_each_flash_tensor(L, L.qsa, [&](const char* suffix, const WeightRef*& slot) {
-        slot = v.get(suffix);
+        slot = wt.find(block_name(l, suffix));
         if (slot == nullptr && ok) {
-            err = v.name(suffix) + " is missing";
+            err = block_name(l, suffix) + " is missing";
             ok = false;
         }
     });
-    L.cvec = v.get("cvec");
+    L.cvec = wt.find(block_name(l, "cvec"));
     return ok;
 }
 
