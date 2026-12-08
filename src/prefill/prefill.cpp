@@ -1503,7 +1503,7 @@ void Prefill::ChunkRun::mark_copy(int64_t pos, void* host, int64_t l, int what) 
     uint64_t at = 0;
     for (const core::CkptPart& p : parts) {
         cudaMemcpyAsync(stage + at, p.dev, (size_t) p.bytes, cudaMemcpyDeviceToDevice, m.cs);
-        at += (p.bytes + 255) & ~255ull;
+        at += core::session_ckpt_stage_room(p.bytes);
     }
     cudaEventRecord(m.mk_ev, m.cs);
     cudaStreamWaitEvent(m.ck_s, m.mk_ev, 0);
@@ -1512,7 +1512,7 @@ void Prefill::ChunkRun::mark_copy(int64_t pos, void* host, int64_t l, int what) 
         if (cudaMemcpyAsync((uint8_t*) host + p.host, stage + at, (size_t) p.bytes, cudaMemcpyDeviceToHost, m.ck_s) !=
             cudaSuccess)
             m.ck_failed = !core::session_copy_failed(m.ck_s);
-        at += (p.bytes + 255) & ~255ull;
+        at += core::session_ckpt_stage_room(p.bytes);
     }
     cudaEventRecord(m.mk_free[slot], m.ck_s);
     m.mk_used[slot] = true;

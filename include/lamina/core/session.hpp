@@ -99,7 +99,10 @@ struct CkptPart {
 /// The regions session_ckpt_queue_layers copies.
 std::vector<CkptPart> session_ckpt_parts(const SessionState& s, const ModelGeometry& g, int64_t pos, int64_t lo,
                                          int64_t hi, int64_t first, int what = kCkptAll);
-/// The most bytes one layer's regions take, each rounded up to 256 (its GDN or QSA state, with the PLE history).
+/// A region's room in a stage of one layer's regions (the prompt path's checkpoints inside a run): its bytes rounded
+/// up to 256.
+constexpr uint64_t session_ckpt_stage_room(uint64_t bytes) { return (bytes + 255) & ~uint64_t(255); }
+/// The most room one layer's regions take in such a stage (its GDN or QSA state, the PLE history on its layer).
 uint64_t session_ckpt_layer_bytes(const ModelGeometry& g);
 /// The PLE token window into a checkpoint's buffer (the part the host holds): the session's, or the two tokens
 /// before the checkpoint's position (oldest first, -1 for none).

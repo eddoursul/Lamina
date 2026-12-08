@@ -9,6 +9,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -97,6 +98,19 @@ int main() {
                   std::equal(window.begin(), window.end(), zeroed.end() - (long) window.size()),
               "after session_zero: zeros, an empty token window" +
                   (first + window.size() < zeroed.size() ? " (byte " + std::to_string(first) + " is not)" : ""));
+        // each layer's regions in the prompt path's stage of one layer (prefill's marks): within its room, the
+        // largest layer's filling it
+        uint64_t most = 0;
+        bool fit = true;
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            uint64_t room = 0;
+            for (const CkptPart& p : session_ckpt_parts(s, g, kPos, l, l + 1, 0))
+                room += session_ckpt_stage_room(p.bytes);
+            fit = fit && room <= session_ckpt_layer_bytes(g);
+            most = std::max(most, room);
+        }
+        check(fit && most == session_ckpt_layer_bytes(g),
+              "a layer's regions fit the stage's room (" + std::to_string(session_ckpt_layer_bytes(g)) + " B)");
         session_free(s, g);
         std::vector<uint8_t> guard((size_t) kGuard);
         cudaMemcpy(guard.data(), base + bytes, kGuard, cudaMemcpyDeviceToHost);
