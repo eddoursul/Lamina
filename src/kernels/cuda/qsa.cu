@@ -39,10 +39,13 @@ void check_sync(const char* what) {
 __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __restrict__ v_pool,
                                  const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                  const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
-                                 int head_dim, int page_size) {
-    const long long pos = (long long) __ldg(step + kStepPos);
+                                 int head_dim, int page_size, int step_stride) {
+    // token blockIdx.y: its step record and its K and V rows
+    const long long pos = (long long) __ldg(step + (long long) blockIdx.y * step_stride + kStepPos);
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= kv_heads * head_dim) return;
+    kcur += (long long) blockIdx.y * kv_heads * head_dim;
+    vcur += (long long) blockIdx.y * kv_heads * head_dim;
     const int h = i / head_dim, d = i - h * head_dim;
     // `[page][kv_head][page_size][head_dim]`: one head's consecutive cells are contiguous inside a page.
     const long long page = (long long) table[pos / page_size];
@@ -55,16 +58,23 @@ inline unsigned grid_for(long long n, int threads) { return (unsigned) ((n + thr
 
 }   // namespace
 
-void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
-                    const float* kcur, const float* vcur, const QsaShapes& s, void* stream) {
+void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
+                     int step_stride, const float* kcur, const float* vcur, int n_tok, const QsaShapes& s,
+                     void* stream) {
     if (s.n_head_kv <= 0 || s.head_dim <= 0 || s.page_size < 1) fail("kv_append: geometry is not set up");
     if (step == nullptr) fail("kv_append: step is null");
-    // The grid is the head x dim count, which is a CONSTANT - the append writes one cell.
+    if (n_tok < 1) return;
+    // The grid is the head x dim count, a CONSTANT, by the tokens: each token writes one cell.
     const long long n = s.n_head_kv * s.head_dim;
-    kv_append_kernel<<<grid_for(n, THREADS), THREADS, 0, (cudaStream_t) stream>>>(
-        k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+    kv_append_kernel<<<dim3(grid_for(n, THREADS), (unsigned) n_tok), THREADS, 0, (cudaStream_t) stream>>>(
+        k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+        step_stride);
     check_launch("kv_append");
     if (stream == nullptr) check_sync("kv_append");
+}
+void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
+                    const float* kcur, const float* vcur, const QsaShapes& s, void* stream) {
+    kv_append_steps(k_pool, v_pool, page_table, step, 0, kcur, vcur, 1, s, stream);
 }
 
 void qsa_step_fill(int32_t* host_step, int64_t pos, const QsaShapes& s) {

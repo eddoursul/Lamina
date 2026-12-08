@@ -833,8 +833,7 @@ bool Verifier::WindowRecorder::ple_block(int grp, bool pending) {
         wait_flag_ge(ver.io_.pleflag.d, 1, cs);
         copy_from_mapped(ver.ple_, ver.io_.ple.d, (int64_t) T * N, cs);
     }
-    if (pending)
-        for (int t = tb; t < te; ++t) gr_write(Rt(t), ver.bo_ + t * N, ver.inj2_ + t * HC, hc_shape, Rt(t), cs);
+    if (pending) gr_write(Rt(tb), ver.bo_ + tb * N, ver.inj2_ + tb * HC, hc_shape, Rt(tb), cs, te - tb);
     // the PLE block: the group's projections with each weight read once, then the rest of the block over its
     // tokens in order, which leaves the history after each of them for the commit
     const PleWeights& pw = ss.ple.w;
@@ -1189,7 +1188,7 @@ bool Verifier::WindowRecorder::post(int64_t l, int grp) {
         r.inj_ld = HC;
         cvec_apply(r, cv, cs);
     } else if (l == g.n_layers - 1) {
-        for (int t = tb; t < te; ++t) gr_write(Rt(t), ver.bo_ + t * N, ver.inj2_ + t * HC, hc_shape, Rt(t), cs);
+        gr_write(Rt(tb), ver.bo_ + tb * N, ver.inj2_ + tb * HC, hc_shape, Rt(tb), cs, te - tb);
     }
     stamp(l, kAtHcWrite, cs);
     return true;

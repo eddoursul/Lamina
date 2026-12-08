@@ -162,5 +162,10 @@ struct QsaIndexerBuffers {
 /// The fp32 -> fp16 conversion is `f16_from_f32` (see f16_bits.hpp) and not `__float2half`.
 void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
                     const float* kcur, const float* vcur, const QsaShapes& s, void* stream);
+/// `kv_append_step` for n_tok cells in one launch: token t's step record at step + t * step_stride, its K and V at
+/// kcur/vcur + t * n_head_kv * head_dim.  Bitwise the per-token appends.
+void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
+                     int step_stride, const float* kcur, const float* vcur, int n_tok, const QsaShapes& s,
+                     void* stream);
 
 }   // namespace lamina::kernels

@@ -25,7 +25,6 @@
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_moe.hpp"
 #include "lamina/kernels/native_qsa.hpp"
-#include "lamina/kernels/native_rope.hpp"
 #include "lamina/kernels/native_router.hpp"
 #include "lamina/kernels/qsa.hpp"
 #include "lamina/kernels/qsa_decode_attn.hpp"
@@ -899,17 +898,11 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
     native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
     native_mmvq(GgmlType::Q8_0, q8("self_attn.k_proj.weight"), xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
     native_mmvq(GgmlType::Q8_0, q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
-    for (int t = 0; t < T; ++t)
-        norm_rope(kcur_ + t * NKV * HD, f32("self_attn.k_norm.weight"), (int) NKV, (int) HD, pos + t * NH, cs);
+    // the keys' norm and rope, the T tokens' heads in one launch (token t's positions at pos + t * NH)
+    native_qsa_norm_rope_tokens(kcur_, (int) HD, f32("self_attn.k_norm.weight"), kcur_, (int) HD, (int) (T * NKV), EPS,
+                                (int) qsa_shapes(g).n_rot, rope_scaling(), pos, (int) NKV, (int) NH, cs);
     qsa_kv_append_steps(st_, g, step, kStepCount, kcur_, vcur_, T, cs);
     return true;
-}
-
-void MtpDrafter::norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs) {
-    using namespace lamina::kernels;
-    const QsaShapes s = lamina::kernels::qsa_shapes(*g_);
-    native_qsa_rms_norm_weighted(data, gamma, data, cols, rows, EPS, cs);
-    native_rope_apply(data, data, rows, cols, (int) s.n_rot, rope_scaling(), p, cs);
 }
 
 bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
@@ -924,15 +917,10 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     const int32_t* pos = pos_ + step_row * NH;
     // ---- dense attention over every cell
     native_mmvq(GgmlType::Q8_0, q8("self_attn.q_proj.weight"), xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
-    for (int t = 0; t < T; ++t) {
-        float* qc = qcur_ + t * NH * HD;
-        if (cudaMemcpy2DAsync(qc, (size_t) HD * 4, qfull_ + t * NH * 2 * HD, (size_t) HD * 2 * 4, (size_t) HD * 4,
-                              (size_t) NH, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
-            err = "mtp: q split failed";
-            return false;
-        }
-        norm_rope(qc, f32("self_attn.q_norm.weight"), (int) NH, (int) HD, pos + t * NH, cs);
-    }
+    // the queries out of the projection's rows (a head's queries, then its gate logits), normed and rotated in one
+    // launch
+    native_qsa_norm_rope_tokens(qfull_, (int) (2 * HD), f32("self_attn.q_norm.weight"), qcur_, (int) HD, (int) (T * NH),
+                                EPS, (int) s.n_rot, rope_scaling(), pos, (int) NH, (int) NH, cs);
     const QsaAttnPools pools = qsa_attn_pools(st_);
     if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
     qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn32_, T, cs, qfull_);

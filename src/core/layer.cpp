@@ -436,11 +436,7 @@ void qsa_kv_append_steps(const QsaState& st, const ModelGeometry& g, const int32
             kv_append_q4_steps(nullptr, nullptr, st.v_q4, st.v_q4s, st.page_table, step, step_stride, kcur, vcur, n_tok,
                                s, stream);
             break;
-        default:
-            for (int t = 0; t < n_tok; ++t)
-                kv_append_step(st.k_pool, st.v_pool, st.page_table, step + (size_t) t * step_stride,
-                               kcur + (size_t) t * g.n_head_kv * g.head_dim,
-                               vcur + (size_t) t * g.n_head_kv * g.head_dim, s, stream);
+        default: kv_append_steps(st.k_pool, st.v_pool, st.page_table, step, step_stride, kcur, vcur, n_tok, s, stream);
     }
 }
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {

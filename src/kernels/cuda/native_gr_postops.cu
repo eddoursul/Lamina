@@ -41,6 +41,11 @@ __global__ void post(const float* residual, const float* __restrict__ block_out,
                      float* output, int n_embd, int hc, float scale) {
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= std::size_t(n_embd) * hc) return;
+    // token blockIdx.y: its stack, its block output and its injection
+    residual += std::size_t(blockIdx.y) * n_embd * hc;
+    output += std::size_t(blockIdx.y) * n_embd * hc;
+    block_out += std::size_t(blockIdx.y) * n_embd;
+    inject += std::size_t(blockIdx.y) * hc;
     const int c = int(i / n_embd), d = int(i % n_embd);
     const float weight = scale_zero_bias(sigmoid(scale_zero_bias(inject[c], scale)), 2.0f);
     // Exact residual/output alias is supported; no other thread reads residual[i].
@@ -63,13 +68,14 @@ void check_launch() {
 }   // namespace
 
 void native_gr_post(const float* residual, const float* block_out, const float* inject, float* output, int n_embd,
-                    int hc, void* stream) {
+                    int hc, void* stream, int n_tok) {
     check_shape(n_embd, hc);
     check_pointer(residual);
     check_pointer(block_out);
     check_pointer(inject);
     check_pointer(output);
-    post<<<blocks(std::size_t(n_embd) * hc), THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
+    if (n_tok < 1) throw std::invalid_argument("native GR postops require one token or more");
+    post<<<dim3(blocks(std::size_t(n_embd) * hc), unsigned(n_tok)), THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
         residual, block_out, inject, output, n_embd, hc, 1.0f / float(hc));
     check_launch();
 }
