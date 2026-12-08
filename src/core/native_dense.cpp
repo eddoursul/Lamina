@@ -9,11 +9,9 @@
 #include "lamina/kernels/cpu/q8_0_rows.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/platform/cpu_arch.hpp"
-#include "lamina/platform/workers.hpp"
 
 #include <cuda_runtime.h>
 #include <algorithm>
-#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -22,7 +20,6 @@
 #include <exception>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <set>
 
 namespace lamina::core {
@@ -229,11 +226,6 @@ bool HcQ8::names(const std::vector<std::string>& shards, std::set<std::string>& 
 
 bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err) {
     try {
-        int device = 0;
-        if (cudaGetDevice(&device) != cudaSuccess) {
-            err = "hc q8: no device";
-            return false;
-        }
         struct Job {
             const lamina::GgufFile* gguf;
             const lamina::TensorInfo* t;
@@ -244,7 +236,7 @@ bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std:
         const lamina::GgufModel model(shards);
         const int64_t n_layers = trunk_layers(model.meta());
         std::vector<Job> jobs;
-        uint64_t room = 0;
+        uint64_t room = 0, span = 0;   // the allocation's bytes, and the largest matrix's span in it
         for (size_t s = 0; s < model.size(); ++s) {
             const lamina::GgufFile& gguf = model.shard(s);
             for (const auto& t : gguf.tensors()) {
@@ -265,56 +257,44 @@ bool HcQ8::load(const std::vector<std::string>& shards, WeightTable& table, std:
                 room += room_of(n);
                 jobs.push_back(Job{&gguf, &t, &ref, t.type, q_at, room});
                 room += room_of(n / 32 * 2);
+                span = std::max(span, room - q_at);
             }
         }
         if (jobs.empty()) return true;
         DeviceBuffer data;
         if (!alloc_all(data, room, false, "hc q8", jobs.size(), err)) return false;
         auto* base = data.as<uint8_t>();
-        // a matrix at a time to each of up to kUploadThreads threads (one rounded IQ3_S's 194 BF16 matrices in 2 s)
-        std::atomic<size_t> next{0};
-        std::atomic<bool> bad{false};
-        std::mutex err_mu;
-        auto worker = [&] {
-            std::vector<int8_t> q;
-            std::vector<uint16_t> s;
-            std::vector<float> row;
-            if (cudaSetDevice(device) != cudaSuccess) bad = true;
-            for (size_t k; !bad && (k = next++) < jobs.size();) {
-                const Job& j = jobs[k];
-                const int64_t cols = j.ref->ne0, rows = j.ref->ne1;
-                q.resize((size_t) (rows * cols));
-                s.resize((size_t) (rows * cols / 32));
-                row.resize((size_t) cols);
-                const uint8_t* src = j.gguf->tensor_data(*j.t);
-                const size_t value_bytes = j.type == GgmlType::F32 ? sizeof(float) : sizeof(uint16_t);
-                for (int64_t r = 0; r < rows; ++r) {
-                    int8_t* qr = q.data() + r * cols;
-                    uint16_t* sr = s.data() + r * (cols / 32);
-                    if (j.type == GgmlType::Q8_0) {   // as stored: {f16 d, 32 codes} a block
-                        const uint8_t* bl = src + (size_t) (r * (cols / 32)) * kQ8_0Bytes;
-                        for (int64_t b = 0; b < cols / 32; ++b) {
-                            std::memcpy(sr + b, bl + b * kQ8_0Bytes, 2);
-                            std::memcpy(qr + b * 32, bl + b * kQ8_0Bytes + 2, 32);
-                        }
-                        continue;
+        // a matrix a piece on upload_pieces' threads (one rounded IQ3_S's 194 BF16 matrices in 2 s): its codes, then
+        // its scales at their places' distance, written into the staging and sent as one copy
+        const auto piece = [&](size_t k, uint8_t* stage, void*& dev, uint64_t& bytes, std::string&) {
+            const Job& j = jobs[k];
+            const int64_t cols = j.ref->ne0, rows = j.ref->ne1;
+            const uint64_t n = (uint64_t) (rows * cols), gap = j.s_at - j.q_at;
+            int8_t* q = (int8_t*) stage;
+            uint16_t* s = (uint16_t*) (stage + gap);
+            std::memset(stage + n, 0, (size_t) (gap - n));
+            std::vector<float> row((size_t) cols);
+            const uint8_t* src = j.gguf->tensor_data(*j.t);
+            const size_t value_bytes = j.type == GgmlType::F32 ? sizeof(float) : sizeof(uint16_t);
+            for (int64_t r = 0; r < rows; ++r) {
+                int8_t* qr = q + r * cols;
+                uint16_t* sr = s + r * (cols / 32);
+                if (j.type == GgmlType::Q8_0) {   // as stored: {f16 d, 32 codes} a block
+                    const uint8_t* bl = src + (size_t) (r * (cols / 32)) * kQ8_0Bytes;
+                    for (int64_t b = 0; b < cols / 32; ++b) {
+                        std::memcpy(sr + b, bl + b * kQ8_0Bytes, 2);
+                        std::memcpy(qr + b * 32, bl + b * kQ8_0Bytes + 2, 32);
                     }
-                    lamina::widen_floats(j.type, src + (size_t) (r * cols) * value_bytes, (size_t) cols, row.data());
-                    lamina::kernels::cpu::quantize_q8_0_row_split(row.data(), cols, qr, sr);
+                    continue;
                 }
-                if (cudaMemcpy(base + j.q_at, q.data(), q.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
-                    cudaMemcpy(base + j.s_at, s.data(), s.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
-                    std::lock_guard<std::mutex> lk(err_mu);
-                    if (!bad) err = "hc q8: upload of " + j.t->name + ": " + cudaGetErrorString(cudaGetLastError());
-                    bad = true;
-                }
+                lamina::widen_floats(j.type, src + (size_t) (r * cols) * value_bytes, (size_t) cols, row.data());
+                lamina::kernels::cpu::quantize_q8_0_row_split(row.data(), cols, qr, sr);
             }
+            dev = base + j.q_at;
+            bytes = gap + n / 32 * 2;
+            return true;
         };
-        lamina::platform::run_workers(std::min<size_t>(kUploadThreads, jobs.size()), worker);
-        if (bad) {
-            if (err.empty()) err = "hc q8: no device on a loader thread";
-            return false;
-        }
+        if (!upload_pieces(jobs.size(), span, piece, "hc q8: the upload", err)) return false;
         for (const Job& j : jobs) {
             bytes_ += (uint64_t) (j.ref->ne0 * j.ref->ne1) / 32 * kQ8_0Bytes;   // the codes and an f16 scale a 32
             if (j.type == GgmlType::Q8_0) ++q8_0_;
