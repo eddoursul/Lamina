@@ -1108,14 +1108,14 @@ bool SequenceCache::reserve_ram(int64_t reserve_mib, uint64_t* avail) {
     return known;
 }
 
-std::string SequenceCache::cache_line(int sessions) const {
+std::string SequenceCache::cache_line() const {
     const State cs = state();
     char b[512];
     std::snprintf(b, sizeof b,
                   "CACHE live=%lld checkpoints=%zu parked=%zu parked_bytes=%llu parked_budget=%llu slots=%zu "
                   "evictions=%zu held=%zu sessions=%d disk=%zu disk_bytes=%llu disk_budget=%llu",
                   (long long) cs.live_cells, cs.checkpoints, cs.parked, (unsigned long long) cs.parked_bytes,
-                  (unsigned long long) cs.parked_budget, cs.slots, cs.evictions, cs.held, sessions, cs.disk,
+                  (unsigned long long) cs.parked_budget, cs.slots, cs.evictions, cs.held, (int) lives_.size(), cs.disk,
                   (unsigned long long) cs.disk_bytes, (unsigned long long) cs.disk_budget);
     return b;
 }

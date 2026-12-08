@@ -348,7 +348,7 @@ struct Serve {
     /// The CACHE line (the server's Conversation cache card): at READY, then after each request before its DONE.
     void print_cache() {
         if (!cache) return;
-        serve_print("%s\n", cache->cache_line(1).c_str());
+        serve_print("%s\n", cache->cache_line().c_str());
     }
 
     /// A GEN or GENI request through its steps (request()): what it asked (the ids, the sampler, the pictures' rows),

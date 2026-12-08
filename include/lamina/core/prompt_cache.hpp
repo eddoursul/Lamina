@@ -177,9 +177,8 @@ public:
     /// ram_spare from the system's available RAM above `reserve_mib` (0 or the RAM unknown: no reserve); whether the
     /// RAM is known, and the RAM available now in *avail
     bool reserve_ram(int64_t reserve_mib, uint64_t* avail = nullptr);
-    /// The CACHE line's text without its newline (the server's conversation cache card): the state, `sessions` the
-    /// engine's
-    std::string cache_line(int sessions) const;
+    /// The CACHE line's text without its newline (the server's conversation cache card): the state and the sessions
+    std::string cache_line() const;
     struct State {
         int64_t live_cells = 0;                         ///< in every session
         size_t checkpoints = 0;                         ///< of the sessions' conversations

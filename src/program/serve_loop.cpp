@@ -278,7 +278,7 @@ void ServeLoop::save_profile(const char* why) {
 
 void ServeLoop::print_cache() {
     if (!pcache->enabled()) return;
-    serve_print("%s\n", pcache->cache_line(1).c_str());
+    serve_print("%s\n", pcache->cache_line().c_str());
 }
 
 void ServeLoop::replan() {

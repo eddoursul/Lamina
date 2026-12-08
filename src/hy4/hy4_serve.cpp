@@ -83,7 +83,7 @@ struct Serve {
     std::unique_ptr<Cache> cache;   // null: off
     /// The CACHE line (the server's conversation cache card): at READY, then after each request before its DONE.
     void print_cache() {
-        if (cache) serve_print("%s\n", cache->cache_line(1).c_str());
+        if (cache) serve_print("%s\n", cache->cache_line().c_str());
     }
 
     // The server's image encoder, which runs in this process, holds no VRAM of its own between pictures where the

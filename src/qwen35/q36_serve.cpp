@@ -215,7 +215,7 @@ struct Serve {
     /// The CACHE line (the server's Conversation cache card): at READY, then after each request before its DONE.
     void print_cache() {
         if (!cache) return;
-        serve_print("%s\n", cache->cache_line(E.n_sess).c_str());
+        serve_print("%s\n", cache->cache_line().c_str());
     }
     /// Session `s` took token `t` (a decode step): its tokens, and the cache's record of them.
     void fed(int s, int32_t t) {
