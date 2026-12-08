@@ -17,6 +17,7 @@
 //     Flash-Next's file check (model_check.cpp) holds its files to the qwen4exp rows.
 #pragma once
 
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/artifact/model_family.hpp"
 #include "lamina/core/geometry.hpp"
@@ -223,7 +224,7 @@ inline bool check_gguf_layout(const lamina::GgufModel& m, const ModelGeometry& g
     // the MTP block's tensors where the table holds them (the qwen35 families'): a qwen4exp block is its drafter's
     const int64_t layers = g.n_layers + (g.family == lamina::ModelFamily::Qwen4Exp ? 0 : g.n_mtp_layers);
     for (int64_t l = 0; l < layers; ++l)
-        for (TensorWant& w : layer_tensors(g, l)) want.push_back({"blk." + std::to_string(l) + "." + w.name, w.shape});
+        for (TensorWant& w : layer_tensors(g, l)) want.push_back({lamina::block_name(l, w.name), w.shape});
     err = lamina::check_tensor_table(m, want, "the " + std::string(lamina::model_family_title(g.family)) + " layout",
                                      layout_table_complete(g), checked);
     return err.empty();

@@ -1,5 +1,6 @@
 #include "lamina/core/native_dense.hpp"
 
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/dequant.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
@@ -25,9 +26,7 @@
 #include <set>
 
 namespace lamina::core {
-bool past_trunk(const std::string& name, int64_t n_layers) {
-    return name.rfind("blk.", 0) == 0 && std::strtoll(name.c_str() + 4, nullptr, 10) >= n_layers;
-}
+bool past_trunk(const std::string& name, int64_t n_layers) { return lamina::block_layer(name) >= n_layers; }
 
 int64_t trunk_layers(const lamina::GgufFile& meta) {
     const lamina::MetaValue* arch = meta.get("general.architecture");

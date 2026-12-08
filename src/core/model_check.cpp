@@ -2,6 +2,7 @@
 // Each rule is a load's own, in its words; the load's place is named beside it.
 #include "lamina/core/model_check.hpp"
 
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/drafter.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
@@ -84,8 +85,6 @@ namespace {
 
 namespace K = lamina::kernels;
 namespace C = lamina::kernels::cpu;
-
-std::string blk(int64_t l, const char* suffix) { return "blk." + std::to_string(l) + "." + suffix; }
 
 /// NativeDense::load's directory checks of every shard (native_dense.hpp's ShardDirectory)
 std::string dense_directory(const GgufModel& m) {
@@ -198,8 +197,8 @@ std::string flash_ple_problem(const GgufModel& m, const ModelGeometry& g, const 
         return e;
     for (const char* n : {"ple_key.weight", "ple_value.weight", "ple_norm_key.weight", "ple_norm_query.weight",
                           "ple_norm_conv.weight", "ple_conv1d.weight"})
-        if (m.find(blk(g.ple_layer, n)) == nullptr)
-            return "the pack has no " + blk(g.ple_layer, "ple_*") +
+        if (m.find(block_name(g.ple_layer, n)) == nullptr)
+            return "the pack has no " + block_name(g.ple_layer, "ple_*") +
                    " tensors, so the PLE cannot be wired - and running without it is a DIFFERENT MODEL";
     return {};
 }
@@ -211,7 +210,7 @@ std::string flash_layers_problem(const GgufModel& m, const ModelGeometry& g) {
         std::string bad;
         const FlashLayer names;
         for_each_flash_tensor(names, is_qsa_layer(g, l), [&](const char* n, const WeightRef* const&) {
-            const std::string name = blk(l, n);
+            const std::string name = block_name(l, n);
             const TensorInfo* t = m.find(name);
             if (!bad.empty()) return;
             if (t == nullptr) bad = name + " is missing";
@@ -257,10 +256,10 @@ std::string flash_mtp_problem(const GgufModel& m, const ModelGeometry& g) {
                           "ffn_gate_exps.weight",
                           "ffn_up_exps.weight",
                           "ffn_down_exps.weight"})
-        if (m.find(blk(g.n_layers, n)) == nullptr)
-            return "the model's MTP block: " + blk(g.n_layers, n) + " is missing (--no-mtp leaves it out)";
-    const TensorInfo* tg = m.find(blk(g.n_layers, "ffn_gate_exps.weight"));
-    const TensorInfo* td = m.find(blk(g.n_layers, "ffn_down_exps.weight"));
+        if (m.find(block_name(g.n_layers, n)) == nullptr)
+            return "the model's MTP block: " + block_name(g.n_layers, n) + " is missing (--no-mtp leaves it out)";
+    const TensorInfo* tg = m.find(block_name(g.n_layers, "ffn_gate_exps.weight"));
+    const TensorInfo* td = m.find(block_name(g.n_layers, "ffn_down_exps.weight"));
     if (std::string e = mtp_experts_problem(tg->type, td->type, g.n_embd, g.n_ff); !e.empty())
         return e + " (--no-mtp leaves it out)";
     return {};
@@ -356,45 +355,46 @@ std::string qwen35_file_problem(const GgufModel& m, ModelGeometry* g_out, int64_
     const bool has_mtp = g.n_mtp_layers > 0;
     for (int64_t l = 0; l < g.n_layers + (has_mtp ? 1 : 0) && fp.ok(); ++l) {
         const bool attn = l == g.n_layers || is_qsa_layer(g, l);
-        f32(blk(l, "attn_norm.weight"));
-        f32(blk(l, "post_attention_norm.weight"));
+        f32(block_name(l, "attn_norm.weight"));
+        f32(block_name(l, "post_attention_norm.weight"));
         if (!attn) {
-            mat(blk(l, "attn_qkv.weight"));
-            mat(blk(l, "attn_gate.weight"));
-            mat(blk(l, "ssm_out.weight"));
+            mat(block_name(l, "attn_qkv.weight"));
+            mat(block_name(l, "attn_gate.weight"));
+            mat(block_name(l, "ssm_out.weight"));
             for (const char* n : {"ssm_alpha.weight", "ssm_beta.weight", "ssm_dt.bias", "ssm_a", "ssm_conv1d.weight",
                                   "ssm_norm.weight"})
-                f32(blk(l, n));
+                f32(block_name(l, n));
         } else {
             for (const char* n : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight"})
-                mat(blk(l, n));
-            f32(blk(l, "attn_q_norm.weight"));
-            f32(blk(l, "attn_k_norm.weight"));
+                mat(block_name(l, n));
+            f32(block_name(l, "attn_q_norm.weight"));
+            f32(block_name(l, "attn_k_norm.weight"));
         }
         if (!moe) {
-            for (const char* n : {"ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"}) mat(blk(l, n));
+            for (const char* n : {"ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"}) mat(block_name(l, n));
             continue;
         }
-        f32(blk(l, "ffn_gate_inp.weight"));
-        for (const char* n : {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"}) mat(blk(l, n));
-        f32(blk(l, "ffn_gate_inp_shexp.weight"));
+        f32(block_name(l, "ffn_gate_inp.weight"));
+        for (const char* n : {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"})
+            mat(block_name(l, n));
+        f32(block_name(l, "ffn_gate_inp_shexp.weight"));
         if (!fp.ok()) break;
-        const TensorInfo* tg = m.find(blk(l, "ffn_gate_exps.weight"));
-        const TensorInfo* tu = m.find(blk(l, "ffn_up_exps.weight"));
-        const TensorInfo* td = m.find(blk(l, "ffn_down_exps.weight"));
+        const TensorInfo* tg = m.find(block_name(l, "ffn_gate_exps.weight"));
+        const TensorInfo* tu = m.find(block_name(l, "ffn_up_exps.weight"));
+        const TensorInfo* td = m.find(block_name(l, "ffn_down_exps.weight"));
         if (!tg || !tu || !td)
-            return "missing " + blk(l, !tg   ? "ffn_gate_exps.weight"
-                                       : !tu ? "ffn_up_exps.weight"
-                                             : "ffn_down_exps.weight");
-        if (tg->type != tu->type) return blk(l, "ffn_gate_exps / ffn_up_exps differ in type");
+            return "missing " + block_name(l, !tg   ? "ffn_gate_exps.weight"
+                                              : !tu ? "ffn_up_exps.weight"
+                                                    : "ffn_down_exps.weight");
+        if (tg->type != tu->type) return block_name(l, "ffn_gate_exps / ffn_up_exps differ in type");
         if (!K::native_expert_supported((int) tg->type, (int) td->type, g.n_embd, g.n_ff))
-            return blk(l, "experts are ") + tg->type_name() + "/" + td->type_name() +
+            return block_name(l, "experts are ") + tg->type_name() + "/" + td->type_name() +
                    ", which the native expert kernels do not take";
     }
     if (has_mtp && fp.ok()) {
-        mat(blk(g.n_layers, "nextn.eh_proj.weight"));
+        mat(block_name(g.n_layers, "nextn.eh_proj.weight"));
         for (const char* n : {"nextn.enorm.weight", "nextn.hnorm.weight", "nextn.shared_head_norm.weight"})
-            f32(blk(g.n_layers, n));
+            f32(block_name(g.n_layers, n));
     }
     f32("output_norm.weight");
     mat("output.weight");
@@ -619,9 +619,9 @@ std::string lora_file_problem(const GgufFile& f, const GgufModel* m) {
     for (const auto& [name, p] : pairs) {
         int64_t n_in = 0, n_out = 0;
         std::string why;
-        const int64_t l = name.rfind("blk.", 0) == 0 ? std::strtoll(name.c_str() + 4, nullptr, 10) : -1;
-        const size_t dot = name.find('.', 4);
-        const std::string s = dot == std::string::npos ? std::string() : name.substr(dot + 1);
+        std::string_view rest;
+        const int64_t l = lamina::block_layer(name, &rest);
+        const std::string s(rest);
         static const std::set<std::string> mats = {
             "attn_qkv.weight",       "attn_gate.weight",    "ssm_out.weight",       "attn_q.weight", "attn_k.weight",
             "attn_v.weight",         "attn_output.weight",  "ffn_gate.weight",      "ffn_up.weight", "ffn_down.weight",
@@ -637,7 +637,7 @@ std::string lora_file_problem(const GgufFile& f, const GgufModel* m) {
         };
         if (name == "output.weight") take();
         else if (name == "token_embd.weight") why = "this path takes no pair for the embedding";
-        else if (l < 0 || l > g.n_layers || (l == g.n_layers && g.n_mtp_layers == 0) || dot == std::string::npos)
+        else if (l < 0 || l > g.n_layers || (l == g.n_layers && g.n_mtp_layers == 0))
             why = "the model has no such tensor";
         else if (mats.count(s) != 0 || (s == "nextn.eh_proj.weight" && l == g.n_layers)) take();
         else if ((s == "ssm_alpha.weight" || s == "ssm_beta.weight") && t != nullptr && l < g.n_layers &&

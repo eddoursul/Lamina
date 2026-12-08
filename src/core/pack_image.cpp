@@ -6,6 +6,7 @@
 #include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/cpu/tq_cpu.hpp"
 
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/artifact/gguf_split.hpp"
@@ -124,8 +125,7 @@ bool read_hadamard(const lamina::GgufFile& meta, int64_t n_layers, uint64_t n_em
         uint8_t bit = 0;
         for (const auto& r : roles)
             if (ends_with(n.s, r.suffix)) bit = r.bit;
-        const int64_t l =
-            starts_with(n.s, "blk.") ? std::strtoll(n.s.c_str() + 4, nullptr, 10) : -1;   // (past_trunk's)
+        const int64_t l = lamina::block_layer(n.s);
         if (bit == 0 || l < 0 || l >= n_layers || (h.roles[(size_t) l] & bit) != 0) {
             err = "prism.hadamard folds " + n.s + "; this engine rotates the routed experts' inputs only, once each";
             return false;
@@ -201,12 +201,8 @@ int form_of(const std::string& name) {
         {"ssm_conv1d.weight", GgmlType::F32},      {"ssm_dt.bias", GgmlType::F32},
         {"ssm_norm.weight", GgmlType::F32},
     };
-    std::string s = name;   // re.sub(r"^blk\.\d+\.", "", name)
-    if (starts_with(name, "blk.")) {
-        size_t i = 4;
-        while (i < name.size() && name[i] >= '0' && name[i] <= '9') ++i;
-        if (i > 4 && i < name.size() && name[i] == '.') s = name.substr(i + 1);
-    }
+    std::string_view rest;   // (the name without its blk.N.)
+    const std::string s = lamina::block_layer(name, &rest) >= 0 ? std::string(rest) : name;
     for (const F& f : forms)
         if (s == f.suffix) return (int) f.type;
     return -1;
@@ -373,7 +369,7 @@ bool expert_layers(const lamina::GgufModel& model, int64_t trunk, int64_t& n_lay
 bool router_experts(const lamina::GgufModel& model, int64_t n_layers, int64_t& n_expert, std::string& err) {
     n_expert = 0;
     for (int64_t l = 0; l < n_layers; ++l) {
-        const std::string name = "blk." + std::to_string(l) + ".ffn_gate_inp.weight";
+        const std::string name = lamina::block_name(l, "ffn_gate_inp.weight");
         const TensorInfo* r = model.find(name);
         if (r == nullptr || r->shape.size() < 2 || r->shape[1] == 0) {
             err = "layer " + std::to_string(l) + ": " +
@@ -399,7 +395,7 @@ bool expert_layer(const lamina::GgufModel& model, int64_t l, int64_t n_expert, i
     const TensorInfo* ts[3] = {};
     std::string missing;
     for (int r = 0; r < 3; ++r) {
-        const std::string name = "blk." + std::to_string(l) + ".ffn_" + roles[r] + "_exps.weight";
+        const std::string name = lamina::block_name(l, std::string("ffn_") + roles[r] + "_exps.weight");
         if ((ts[r] = model.find(name)) == nullptr) missing += (missing.empty() ? "" : ", ") + name;
     }
     if (!missing.empty()) {

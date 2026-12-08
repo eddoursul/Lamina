@@ -1,12 +1,9 @@
 // src/core/layout.cpp - see include/lamina/core/layout.hpp.
 #include "lamina/core/layout.hpp"
 
+#include "lamina/artifact/block_name.hpp"
+
 namespace lamina::core {
-namespace {
-
-std::string block_name(int64_t layer, const char* suffix) { return "blk." + std::to_string(layer) + "." + suffix; }
-
-}   // namespace
 
 std::string LayerView::name(const char* suffix) const { return block_name(layer_, suffix); }
 
