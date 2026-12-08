@@ -6,6 +6,7 @@
 // owner as it took the handle.
 #pragma once
 
+#include "lamina/core/cuda_fault.hpp"
 #include "lamina/core/cuda_host.hpp"
 
 #include <cuda_runtime.h>
@@ -37,9 +38,10 @@ public:
         return *this;
     }
     ~CudaOwned() { reset(); }
-    /// `h` held from now on (taken on the current device), the one held before given back.
+    /// `h` held from now on (taken on the current device), the one held before given back (no call once a fault lost
+    /// the process's contexts: its end frees them).
     void reset(Handle h = Handle{}) {
-        if (h_ != Handle{}) {
+        if (h_ != Handle{} && !cuda_faulted()) {
             const OnDevice on(dev_, dev_ >= 0);
             Release(h_);
         }

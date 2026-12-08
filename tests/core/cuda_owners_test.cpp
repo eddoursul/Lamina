@@ -2,7 +2,9 @@
 // free falls by one allocation, not two, and is back after the owner's end); a move hands the object over and leaves
 // the source empty; a stream, an event, mapped memory and a graph made again over held ones; with two GPUs, an owner
 // of the second GPU's memory ended while the first is current gives it back there, the current device kept and no
-// error left.  A GPU, well under a second; no device: skipped (77).
+// error left; last, once a fault is reported, an owner's end makes no call.  A GPU, well under a second; no device:
+// skipped (77).
+#include "lamina/core/cuda_fault.hpp"
 #include "lamina/core/cuda_owners.hpp"
 
 #include <cuda_runtime.h>
@@ -32,6 +34,12 @@ double free_mib() {
 }
 
 bool near(double a, double b) { return a - b < kSlackMiB && b - a < kSlackMiB; }
+
+int g_released = 0;
+cudaError_t counted_release(void*) {
+    ++g_released;
+    return cudaSuccess;
+}
 
 }   // namespace
 
@@ -116,6 +124,14 @@ int main() {
                   " MiB left there), the first current, no error");
     } else {
         std::printf("  (one GPU: the second GPU's case skipped)\n");
+    }
+    {   // (last: the process counts as faulted from here on)
+        using Counted = CudaOwned<void*, counted_release>;
+        Counted{}.reset(&g_released);   // any handle but the empty one
+        const int before = g_released;
+        report_cuda_fault("cuda_owners_test: a fault reported");
+        Counted{}.reset(&g_released);
+        check(before == 1 && g_released == 1, "after a fault an owner's end makes no call (a lost context)");
     }
     std::printf(g_fail ? "FAILED: %d\n" : "all ok\n", g_fail);
     return g_fail ? 1 : 0;
