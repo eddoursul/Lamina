@@ -264,14 +264,10 @@ struct LoraPair {
 /// An adapter file lora_file_problem has taken, read as llama.cpp reads one: its alpha, task name and prompt prefix,
 /// and its pairs (each .lora_a with its .lora_b; the norms' vectors left out, as llama.cpp leaves them).
 void lora_read(const lamina::GgufFile& f, LoraAdapter& ad, std::vector<LoraPair>& pairs) {
-    auto str = [&](const char* k) -> std::string {
-        const lamina::MetaValue* v = f.get(k);
-        return v != nullptr && v->type == lamina::MetaType::STRING ? v->s : "";
-    };
     if (const lamina::MetaValue* v = f.get("adapter.lora.alpha"); v != nullptr && v->is_num())
         ad.alpha = (float) v->num();
-    ad.task_name = str("adapter.lora.task_name");
-    ad.prompt_prefix = str("adapter.lora.prompt_prefix");
+    ad.task_name = lamina::meta_string(f, "adapter.lora.task_name");
+    ad.prompt_prefix = lamina::meta_string(f, "adapter.lora.prompt_prefix");
     std::map<std::string, LoraPair> by;
     for (const lamina::TensorInfo& t : f.tensors()) {
         const std::string& n = t.name;

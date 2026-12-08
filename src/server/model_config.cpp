@@ -45,10 +45,6 @@ std::string fixed(double v, int digits = 1) {
 std::string gib(double bytes) { return fixed(bytes / kGiB) + " GiB"; }
 std::string gb(double bytes) { return fixed(bytes / 1e9) + " GB"; }
 
-std::string meta_str(const GgufFile& g, const std::string& key) {
-    const MetaValue* v = g.get(key);
-    return v != nullptr && v->type == MetaType::STRING ? v->s : "";
-}
 int64_t meta_int(const GgufFile& g, const std::string& key) {
     const MetaValue* v = g.get(key);
     return v != nullptr && v->is_int() ? (int64_t) v->u : 0;
@@ -89,7 +85,7 @@ GgufRole gguf_role(const std::string& path) {
     GgufRole r;
     try {
         const GgufFile g(path);
-        const std::string arch = meta_str(g, "general.architecture"), type = meta_str(g, "general.type");
+        const std::string arch = meta_string(g, "general.architecture"), type = meta_string(g, "general.type");
         const MetaValue* no = g.get("split.no");
         const MetaValue* count = g.get("split.count");
         if (arch == "clip") {
@@ -103,7 +99,7 @@ GgufRole gguf_role(const std::string& path) {
             if (d.read) r.use = "beside its model (--drafter)";
             else r.problem = "a drafter of another engine";
         } else if (type == "adapter") {
-            const std::string at = meta_str(g, "adapter.type");
+            const std::string at = meta_string(g, "adapter.type");
             r.kind = at == "lora" ? "LoRA" : "adapter";
             const MetaValue* alpha = g.get("adapter.lora.alpha");
             r.what = (at == "lora" ? "a LoRA adapter of " : "an adapter (" + at + ") of ") + arch +
@@ -111,7 +107,7 @@ GgufRole gguf_role(const std::string& path) {
             r.problem = at == "lora" ? core::lora_file_problem(g) : "an adapter of a type Lamina does not read";
             if (r.problem.empty()) r.use = "--lora, on Qwen3.6-35B-A3B and Qwen3.8-27B";
         } else if (arch == "controlvector") {
-            const std::string hint = meta_str(g, "controlvector.model_hint");
+            const std::string hint = meta_string(g, "controlvector.model_hint");
             r.kind = "control vector";
             r.what = "a control vector for " + (hint.empty() ? std::string("a model it does not name") : hint) + ", " +
                      std::to_string(g.tensors().size()) + " layers";
@@ -175,9 +171,9 @@ ModelFacts read_model(const std::string& path, bool table_apart) {
         if (s == m.path) {
             if (const MetaValue* n = f.get("split.count"); n != nullptr && n->is_int() && n->u > 1)
                 m.split_count = n->u;
-            m.arch = meta_str(f, "general.architecture");
-            m.name = meta_str(f, "general.name");
-            m.quantized_by = meta_str(f, "general.quantized_by");
+            m.arch = meta_string(f, "general.architecture");
+            m.name = meta_string(f, "general.name");
+            m.quantized_by = meta_string(f, "general.quantized_by");
             m.n_embd = meta_int(f, m.arch + ".embedding_length");
             m.mtp_layers = meta_int(f, m.arch + ".nextn_predict_layers");
             m.context = meta_int(f, m.arch + ".context_length");
@@ -266,7 +262,7 @@ std::string projector_check(const std::string& path, int64_t* width) {
     try {
         const GgufFile g(path);
         const MetaValue* enc = g.get("clip.has_vision_encoder");
-        if (meta_str(g, "general.architecture") != "clip" || enc == nullptr || enc->u == 0)
+        if (meta_string(g, "general.architecture") != "clip" || enc == nullptr || enc->u == 0)
             return "not an image projector (a GGUF of the architecture clip with a vision encoder)";
         if (width != nullptr) *width = meta_int(g, "clip.vision.projection_dim");
         if (const std::string type = projector_type(path); !projector_type_read(type))

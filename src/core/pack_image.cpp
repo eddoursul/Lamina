@@ -65,12 +65,6 @@ bool ends_with(const std::string& s, const char* p) {
 /// is_expert: the routed experts, which the expert table describes and the engine reads from the GGUF.
 bool is_expert(const std::string& name) { return starts_with(name, "blk.") && ends_with(name, "_exps.weight"); }
 
-/// A string key of `meta`, "" where it is absent or of another type
-std::string meta_text(const lamina::GgufFile& meta, const char* key) {
-    const lamina::MetaValue* v = meta.get(key);
-    return v != nullptr && v->type == lamina::MetaType::STRING ? v->s : std::string();
-}
-
 /// prism.hadamard's transform as this engine applies it: version 1, blocks of kHadamardBlock values, the normalized
 /// Sylvester transform along the input dimension, no rotated embedding; its sign mode into `mode`.  "" or the refusal.
 std::string hadamard_transform_problem(const lamina::GgufFile& meta, std::string& mode) {
@@ -86,12 +80,12 @@ std::string hadamard_transform_problem(const lamina::GgufFile& meta, std::string
         return std::string("prism.hadamard: a block of ") + got + " values; this engine rotates " +
                std::to_string(block);
     }
-    if (meta_text(meta, "prism.hadamard.transform") != "normalized-sylvester-walsh-hadamard" ||
-        meta_text(meta, "prism.hadamard.axis") != "input-last-dimension")
+    if (lamina::meta_string(meta, "prism.hadamard.transform") != "normalized-sylvester-walsh-hadamard" ||
+        lamina::meta_string(meta, "prism.hadamard.axis") != "input-last-dimension")
         return "prism.hadamard: an unknown transform or axis";
     if (meta.get("prism.hadamard.inverse_weight_names") != nullptr)
         return "prism.hadamard: a rotated token embedding, which this engine does not read";
-    mode = meta_text(meta, "prism.hadamard.sign_mode");
+    mode = lamina::meta_string(meta, "prism.hadamard.sign_mode");
     if (mode != "identity" && mode != "explicit") return "prism.hadamard: an unknown sign mode";
     return {};
 }

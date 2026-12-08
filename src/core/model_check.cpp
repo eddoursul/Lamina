@@ -554,10 +554,7 @@ std::string inkling2_file_problem(const GgufModel& m, const FileCheckOptions& o)
 }
 
 std::string lora_file_problem(const GgufFile& f, const GgufModel* m) {
-    auto str = [&](const char* k) -> std::string {
-        const MetaValue* v = f.get(k);
-        return v != nullptr && v->type == MetaType::STRING ? v->s : "";
-    };
+    const auto str = [&](const char* k) { return meta_string(f, k); };
     // the adapter's own (q36_load.cpp's lora_read)
     if (str("general.type") != "adapter")
         return "general.type is '" + str("general.type") + "', not 'adapter' (a LoRA adapter's GGUF)";
