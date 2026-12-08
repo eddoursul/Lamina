@@ -188,6 +188,7 @@ private:
     void rank_layer(int64_t l, const std::vector<float>& usage);
     void queue();
     bool submit_now(std::string& err);
+    void make_staging();
     uint64_t bytes_of(const Move& m) const;
     void evict(const Move& m);
     // what copy() did with a slice: queued; blocked, no staging block free (the pump stops; blocks come back as

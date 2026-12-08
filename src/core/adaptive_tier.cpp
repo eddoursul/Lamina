@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 
 namespace lamina::core {
 namespace {
@@ -68,21 +69,25 @@ bool AdaptiveTier::init(ExpertCache& cache, ExpertSource& src, std::vector<int32
     for (Event& e : evs_) ok = ok && e.create(cudaEventDisableTiming);
     batch_stage_.resize(kBatches);
     guard_ = pageable_blobs(src, n_layers, n_expert);
-    if (!guard_) {
-    } else if (void* arena = nullptr;
-               cudaHostAlloc(&arena, kStageBlocks * kStageBlock, cudaHostAllocDefault) == cudaSuccess) {
-        stage_arena_.reset(arena);
-        for (size_t i = 0; i < kStageBlocks; ++i) stage_free_.push_back(i);
-    } else {
-        cudaGetLastError();   // fall back to copying pageable sources directly, as before
-        std::fprintf(stderr, "lamina: adaptive tier staging arena unavailable, copying pageable sources directly\n");
-        std::fflush(stderr);
-    }
+    if (guard_) make_staging();
     if (!ok) {
         res_ = nullptr;   // off
         err = "adaptive tier: cannot create the refill stream";
     }
     return ok;
+}
+
+// the pinned staging ring of the pageable sources' slices (guard_), its blocks all free; where it cannot be had, those
+// sources are copied as they are
+void AdaptiveTier::make_staging() {
+    stage_free_.clear();
+    if (!stage_arena_.alloc(kStageBlocks * kStageBlock, cudaHostAllocDefault)) {
+        std::fprintf(stderr, "lamina: adaptive tier staging arena unavailable, copying pageable sources directly\n");
+        std::fflush(stderr);
+        return;
+    }
+    stage_free_.resize(kStageBlocks);
+    std::iota(stage_free_.begin(), stage_free_.end(), size_t{0});
 }
 
 int64_t AdaptiveTier::free_slots() const {
