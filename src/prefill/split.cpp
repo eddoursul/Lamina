@@ -162,8 +162,7 @@ struct PromptSplit::Impl::St final : public SplitOut {
     const core::QsaState& main_qsa(size_t i) const { return im->ss->qsa_states[qsa_main[i]]; }
 
     /// After its thread has ended: its streams' work done and its prompt path ended with its GPU current, the main
-    /// GPU's copy stream's work done with that one, before its owners give back what they read; the main GPU is
-    /// current afterwards.
+    /// GPU's copy stream's work done, before its owners give back what they read; the current device stays.
     ~St() override {
         if (th.joinable()) {
             {
@@ -174,11 +173,12 @@ struct PromptSplit::Impl::St final : public SplitOut {
             th.join();
         }
         if (dev < 0) return;
-        cudaSetDevice(dev);
-        for (cudaStream_t x : {s2.get(), cp2.get(), cpx.get()})
-            if (x != nullptr) cudaStreamSynchronize(x);
-        own_p.reset();
-        cudaSetDevice(im->main);
+        {
+            const core::OnDevice scope(dev);
+            for (cudaStream_t x : {s2.get(), cp2.get(), cpx.get()})
+                if (x != nullptr) cudaStreamSynchronize(x);
+            own_p.reset();
+        }
         if (back != nullptr) cudaStreamSynchronize(back);
     }
 
@@ -686,8 +686,16 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
                   " hold no attention layer: a stage needs one";
             return false;
         }
-        // ---- its GPU's side
-        cudaSetDevice(t.dev);
+        // ---- the main GPU's copy stream for its copies, then its GPU's side
+        if (!t.back.create(cudaStreamNonBlocking) || !t.ev_m.create(cudaEventDisableTiming)) {
+            err = "--prompt-split: the main GPU's copy stream";
+            return false;
+        }
+        const core::OnDevice scope(t.dev);
+        if (!scope.ok) {
+            err = "--prompt-split: " + core::device_refused(t.dev);
+            return false;
+        }
         int least = 0, greatest = 0;
         cudaDeviceGetStreamPriorityRange(&least, &greatest);
         bool ok = t.s2.create(cudaStreamNonBlocking, least) && t.cp2.create(cudaStreamNonBlocking) &&
@@ -721,7 +729,6 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
         ok = ok && (t.pull || t.host_R.alloc((size_t) max_chunk * (size_t) D * 4, cudaHostAllocPortable)) &&
              (t.peer || t.stage.alloc((size_t) t.stage_bytes, cudaHostAllocPortable));
         if (!ok) {
-            cudaSetDevice(main_device);
             err = "--prompt-split: a stage's streams, events or pinned buffers";
             return false;
         }
@@ -750,13 +757,7 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
         if (!m.order.empty()) t.p.set_order(m.order);
         if (!t.p.init(t.wt2, first.embed(), g, t.ss2, src, stages[i].cache, stages[i].res, max_chunk, t.s2,
                       stages[i].offload, err)) {
-            cudaSetDevice(main_device);
             err = "--prompt-split: " + err;
-            return false;
-        }
-        cudaSetDevice(main_device);
-        if (!t.back.create(cudaStreamNonBlocking) || !t.ev_m.create(cudaEventDisableTiming)) {
-            err = "--prompt-split: the main GPU's copy stream";
             return false;
         }
     }

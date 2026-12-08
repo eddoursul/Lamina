@@ -4,6 +4,7 @@
 #include "serve_loop.hpp"
 
 #include "lamina/core/cuda_fault.hpp"
+#include "lamina/core/cuda_host.hpp"
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/layer.hpp"
 #include "lamina/core/prompt_marks.hpp"
@@ -210,12 +211,13 @@ int ServeLoop::start() {
         lamina::core::device_mem_info(&free_b, &total_b);
         std::string others;
         for (int t = 0; t < n_tiers; ++t) {
-            size_t free_t = 0;
-            cudaSetDevice(rv.tier_gpus[(size_t) t]);
-            lamina::core::device_mem_info(&free_t, &total_b);
+            size_t free_t = 0, total_t = 0;
+            {
+                const lamina::core::OnDevice on(rv.tier_gpus[(size_t) t]);
+                lamina::core::device_mem_info(&free_t, &total_t);
+            }
             others += ", " + std::to_string(free_t >> 20) + " MiB on the " + kTierName[t] + " GPU";
         }
-        cudaSetDevice(rv.main_gpu);
         std::fprintf(stderr, "lamina serve: %lld MiB of VRAM free with everything loaded%s%s\n",
                      (long long) (free_b >> 20), others.c_str(),
                      free_b < ((size_t) 128 << 20)
@@ -282,13 +284,12 @@ void ServeLoop::print_cache() {
 }
 
 void ServeLoop::replan() {
-    cudaSetDevice(rv.main_gpu);
-    cudaDeviceSynchronize();
-    for (const int d : rv.tier_gpus) {
-        cudaSetDevice(d);
+    const auto sync_on = [](int dev) {
+        const lamina::core::OnDevice on(dev);
         cudaDeviceSynchronize();
-    }
-    cudaSetDevice(rv.main_gpu);
+    };
+    sync_on(rv.main_gpu);
+    for (const int d : rv.tier_gpus) sync_on(d);
     // the CPU's experts the most routed lately first (the tiers' counts), the profile's order between equals
     const size_t n = profile_rank.size();
     std::vector<int32_t> order(n), rank(n);

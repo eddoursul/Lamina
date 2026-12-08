@@ -32,6 +32,7 @@
 #include "backends.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/core/cuda_host.hpp"
 #include "lamina/core/device_memory.hpp"
 #include "lamina/kernels/fa_tile64.cuh"
 #include "lamina/kernels/gemm.hpp"
@@ -397,7 +398,7 @@ public:
     CudaEncoder() = default;
     ~CudaEncoder() override {
         if (dev_ < 0) return;
-        cudaSetDevice(dev_);
+        const lamina::core::OnDevice on(dev_);
         mctx_.reset();
         stage_free();
         for (void* p : work_) cudaFree(p);
@@ -426,7 +427,8 @@ public:
             throw std::runtime_error("no GPU " + std::to_string(p.device) + " (CUDA sees " + std::to_string(n_dev) +
                                      ")");
         dev_ = p.device;
-        ck(cudaSetDevice(dev_), "cudaSetDevice");
+        const lamina::core::OnDevice on(dev_);
+        ck(on.ok ? cudaSuccess : cudaGetLastError(), "cudaSetDevice");
         ck(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking), "the encoder's stream");
         mem("the context and a stream");
         ck(cudaFuncSetAttribute(va::k_vit_attn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(va::Smem)),
@@ -494,7 +496,8 @@ public:
 
     bool encode(const Rgb& picture, Rows& out, std::string& err) override {
         try {
-            ck(cudaSetDevice(dev_), "cudaSetDevice");
+            const lamina::core::OnDevice on(dev_);
+            ck(on.ok ? cudaSuccess : cudaGetLastError(), "cudaSetDevice");
             if (picture.w <= 0 || picture.h <= 0 || picture.px.size() != (size_t) picture.w * (size_t) picture.h * 3)
                 throw std::runtime_error("an empty picture");
             int tw = 0, th = 0;
@@ -510,7 +513,8 @@ public:
 
     bool encode_frames(const Rgb& first, const Rgb* second, Rows& out, std::string& err) override {
         try {
-            ck(cudaSetDevice(dev_), "cudaSetDevice");
+            const lamina::core::OnDevice on(dev_);
+            ck(on.ok ? cudaSuccess : cudaGetLastError(), "cudaSetDevice");
             const std::vector<float> pixels = frame_planes(proj_, first, second);
             std::vector<float> more;
             if (second != nullptr) more = planes(*second, proj_.mean, proj_.std);
@@ -1294,7 +1298,8 @@ private:
 
 uint64_t gpu_free_bytes(int device) {
     size_t fr = 0, total = 0;
-    if (cudaSetDevice(device) != cudaSuccess || lamina::core::device_mem_info(&fr, &total) != cudaSuccess) {
+    const lamina::core::OnDevice on(device);
+    if (!on.ok || lamina::core::device_mem_info(&fr, &total) != cudaSuccess) {
         (void) cudaGetLastError();
         return 0;
     }

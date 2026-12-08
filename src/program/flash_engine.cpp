@@ -1266,8 +1266,10 @@ int FlashEngine::fill_cache() {
         std::vector<uint64_t> tier_room(rv.tier_gpus.size(), 0);
         for (size_t t = 0; t < rv.tier_gpus.size(); ++t) {
             size_t free_b = 0, total_b = 0;
-            cudaSetDevice(rv.tier_gpus[t]);
-            lamina::core::device_mem_info(&free_b, &total_b);
+            {
+                const lamina::core::OnDevice on(rv.tier_gpus[t]);
+                lamina::core::device_mem_info(&free_b, &total_b);
+            }
             const uint64_t reserve = (uint64_t) (rv.tier_set[t].reserve_mib * kMiB);
             tier_room[t] = rv.tier_set[t].gib > 0 ? (uint64_t) (rv.tier_set[t].gib * kGiB)
                                                   : (free_b > reserve ? (uint64_t) free_b - reserve : 0);
@@ -1278,7 +1280,6 @@ int FlashEngine::fill_cache() {
                 used += stride(profile[i].first);
             tier_from[t + 1] = i;
         }
-        cudaSetDevice(rv.main_gpu);
         // with --prompt-split the third GPU takes the layers before the split: the later stages stream theirs
         const int64_t third_below = rv.prompt_split > 0 ? (int64_t) rv.prompt_split : g.n_layers;
         auto below_of = [&](size_t t) { return t == 1 ? third_below : g.n_layers; };
@@ -1365,7 +1366,6 @@ int FlashEngine::fill_cache() {
             std::fprintf(stderr, "lamina: the VRAM-only experts: %s\n", err.c_str());
             return 1;
         }
-        cudaSetDevice(rv.main_gpu);
         // the pinned experts are the cache's lowest slots, in order (the rest of the engine keeps away from them)
         for (size_t k = 0; k < pin1.size(); ++k)
             if (xcache.slot_of(pin1[k].first, pin1[k].second) != (int32_t) k) {
@@ -1625,7 +1625,6 @@ int FlashEngine::make_tiers() {
                     pinned = pinned && srcp->pinned(l, e);
                 }
                 ok = ok && fill_from_model(gp.cache(), dev, from_model, err);
-                cudaSetDevice(dev);
                 for (size_t k = 0; ok && k < own.size(); ++k)
                     if (gp.cache().slot_of(own[k].first, own[k].second) != (int32_t) k) {
                         ok = false;
@@ -1931,14 +1930,15 @@ bool FlashEngine::fill_from_model(lamina::core::ExpertCache& cache, int device,
     std::atomic<size_t> next{0};
     std::atomic<bool> bad{false};
     std::mutex mu;
-    auto worker = [&]() {
+    auto worker = [&]() {   // (the caller's thread runs one: its GPU current again after it)
         std::string we;
-        uint8_t* buf = nullptr;
-        if (cudaSetDevice(device) != cudaSuccess ||
-            cudaHostAlloc((void**) &buf, lay.max_blob, cudaHostAllocDefault) != cudaSuccess) {
+        const lamina::core::OnDevice on(device);
+        lamina::core::HostAlloc block;
+        if (!on.ok || !block.alloc(lay.max_blob, cudaHostAllocDefault)) {
             (void) cudaGetLastError();
             we = "no pinned block to read the VRAM-only experts through";
         }
+        uint8_t* const buf = block.as<uint8_t>();
         for (size_t k; we.empty() && !bad && (k = next++) < list.size();) {
             const auto [slot, l, ex] = list[k];
             if (!arena_src.read_file_blob(l, ex, buf, we)) break;
@@ -1946,7 +1946,6 @@ bool FlashEngine::fill_from_model(lamina::core::ExpertCache& cache, int device,
                 cudaSuccess)
                 we = std::string("copying a VRAM-only expert: ") + cudaGetErrorString(cudaGetLastError());
         }
-        if (buf != nullptr) cudaFreeHost(buf);
         if (!we.empty()) {
             std::lock_guard<std::mutex> lk(mu);
             if (!bad.exchange(true)) e = we;

@@ -70,7 +70,7 @@ bool give_back_loans(const std::vector<SlotLoan*>& loans, lamina::core::ExpertSo
     const auto& lay = src.layout();
     for (SlotLoan* l : loans) {
         if (!ok || l->lent.empty()) continue;
-        cudaSetDevice(l->device);
+        const lamina::core::OnDevice on(l->device);
         cudaDeviceSynchronize();   // the borrower's last use of the slots
         std::vector<lamina::core::ExpertCache::SlotFill> fills;
         bool pinned = true;
@@ -102,7 +102,7 @@ bool give_back_loans(const std::vector<SlotLoan*>& loans, lamina::core::ExpertSo
     }
     for (Back& b : backs) {
         SlotLoan& l = *b.loan;
-        cudaSetDevice(l.main_device);
+        const lamina::core::OnDevice on(l.main_device);
         if (ok)
             for (const auto& [i, slot] : l.lent) (*l.res)[(size_t) i] = slot;
         if (ok && l.d_res != nullptr) res_put(l.d_res, *l.res);
@@ -260,9 +260,10 @@ bool PromptBuffers::give_back_tiers(lamina::core::AdaptiveTier* t1, lamina::core
     if (!give_back_loans(back, src, g->n_expert, err)) return false;
     for (const auto& [l, t] : loans) {
         if (l->lent.empty()) continue;   // (those given back among them)
-        cudaSetDevice(l->device);
-        cudaDeviceSynchronize();   // the prompt path's last use of the slots
-        cudaSetDevice(l->main_device);
+        {
+            const lamina::core::OnDevice on(l->device);
+            cudaDeviceSynchronize();   // the prompt path's last use of the slots
+        }
         const auto moves = refill_plan(*l, routed, taken, g->n_expert, src);
         l->lent.clear();
         // the refill's batches: what the card's link moves in ~8 ms, 64 to 256 MiB (an RTX 3090's x4: 64; an RTX
