@@ -25,7 +25,6 @@ bool SplitHead::init(int device, const NativeHead& head, int head_device, int64_
         err = "split head: bad arguments";
         return false;
     }
-    dev_ = device;
     max_t_ = max_t;
     n_in_ = n_in;
     split_ = split;
@@ -33,9 +32,9 @@ bool SplitHead::init(int device, const NativeHead& head, int head_device, int64_
     type_ = head.type();
     const uint64_t row = head.row_bytes();
     bytes_ = row * (uint64_t) rows_;
-    OnDevice scope(dev_);
+    OnDevice scope(device);
     if (!scope.ok) {
-        err = "split head: " + device_refused(dev_);
+        err = "split head: " + device_refused(device);
         return false;
     }
     const unsigned pm = cudaHostAllocPortable | cudaHostAllocMapped;
@@ -55,7 +54,7 @@ bool SplitHead::init(int device, const NativeHead& head, int head_device, int64_
     made("its rows", w_.alloc(bytes_));
     // from the main GPU's copy: through host memory where the cards have no peer access, a copy out and one in
     run("its rows",
-        cudaMemcpyPeer(w_, dev_, (const uint8_t*) head.weights() + (uint64_t) split * row, head_device, bytes_));
+        cudaMemcpyPeer(w_, device, (const uint8_t*) head.weights() + (uint64_t) split * row, head_device, bytes_));
     run("its rows", cudaDeviceSynchronize());
     made("buffers", mixed_.alloc(T * (size_t) n_in * 4) && out_.alloc(T * (size_t) rows_ * 4) &&
                         xq_.alloc(lamina::kernels::native_q8_1_bytes((int) n_in, max_t)) &&
@@ -71,6 +70,7 @@ bool SplitHead::init(int device, const NativeHead& head, int head_device, int64_
     }
     *h_hand_.as<uint32_t>() = 0;
     *h_done_.as<uint32_t>() = 0;
+    dev_ = device;   // on() from here
     return true;
 }
 
