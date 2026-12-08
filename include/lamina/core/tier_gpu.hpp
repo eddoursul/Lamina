@@ -53,8 +53,10 @@ public:
     ExpertCache& cache() { return cache_; }
     int device() const { return dev_; }
 
-    /// Room for `slots` prefetched experts (at most 16) of up to `blob_bytes`, and the graphs that read them.  After
-    /// init().
+    /// The prefetched experts a tier holds at most
+    static constexpr int kPrefetchMax = 16;
+    /// Room for `slots` prefetched experts (at most kPrefetchMax) of up to `blob_bytes`, and the graphs that read them.
+    /// After init().
     bool init_prefetch(int slots, uint64_t blob_bytes, std::string& err);
     int prefetch_slots() const { return pre_max_; }
     /// Starts copying `layer`'s experts ids[0..n) (n <= prefetch_slots(), `bytes` each from the pinned blobs `src`)
@@ -121,7 +123,6 @@ private:
     std::vector<uint8_t> bucket_of_;   // a group count's bucket
     std::vector<GraphExec> graphs_;    // [format pair][bucket][kind]
     // prefetch slots, their copy stream, and the event of the last copies
-    static constexpr int kPrefetchMax = 16;
     DeviceBuffer d_pre_;
     uint64_t pre_cap_ = 0;
     int pre_max_ = 0, pre_n_ = 0;

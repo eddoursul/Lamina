@@ -1522,8 +1522,14 @@ int FlashEngine::make_tiers() {
                 std::fprintf(stderr, "lamina: cannot set GPU %d's CUDA stack limit\n", dev);
                 return 2;
             }
+            constexpr int kMaxPrefetch = lamina::core::TierGpu::kPrefetchMax;
+            const uint64_t pf_slots = pf_bytes / min_blob;   // the smallest experts the budget holds
+            if (pf_slots > (uint64_t) kMaxPrefetch)
+                std::fprintf(
+                    stderr, "lamina: GPU %d: a prefetch of %.0f MiB holds %llu experts; a tier prefetches %d at most\n",
+                    dev, set.prefetch_mb, (unsigned long long) pf_slots, kMaxPrefetch);
             bool ok = gp.init(dev, g.n_embd, g.n_ff, o.max_window(), ss.k, xlay, err) &&
-                      gp.init_prefetch((int) std::min<uint64_t>(pf_bytes / min_blob, 64), lay.max_blob, err);
+                      gp.init_prefetch((int) std::min<uint64_t>(pf_slots, kMaxPrefetch), lay.max_blob, err);
             std::vector<int64_t> sizes;
             std::vector<std::pair<int32_t, int32_t>> pre;
             std::vector<int32_t> empty;
