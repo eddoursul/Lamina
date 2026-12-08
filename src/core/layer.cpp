@@ -6,6 +6,7 @@
 #include "lamina/kernels/fused_gr.hpp"
 #include "lamina/kernels/kv_q4.hpp"
 #include "lamina/kernels/kv_q8.hpp"
+#include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_moe.hpp"
 #include "lamina/kernels/native_qsa.hpp"
@@ -102,7 +103,8 @@ void bind_kv_arrays(QsaState& st, KvFormat kv, const std::vector<uint8_t*>& a) {
 
 // ---- the elastic K/V (--kv-grow; after Niko1221/Strata 0.1.40): one VMM range per state, each pool array at a chunk
 // boundary in it, mapped in whole pages from the first cell on (the page table is the identity).  A state's range holds
-// its K/V arrays and the indexer's pooled keys; one more range holds the rotary tables, filled as they are mapped.
+// its K/V arrays and the indexer's pooled keys; one more range holds the rotary tables (LAMINA_ROPE_TABLE=1), filled
+// as they are mapped.
 bool g_kv_elastic = false;
 int64_t g_kv_elastic_init = 16384;
 struct ElasticPool {
@@ -153,6 +155,12 @@ int64_t pool_pages_mapped(const ElasticPool& p) {
     return pages;
 }
 int64_t g_fail_fill = 0;   // (qsa_kv_elastic_fail_fill) the clears and fills to go until one fails; 0: none
+
+/// Whether a state of these shapes builds the rotary tables: only for the rope kernels that read them
+/// (LAMINA_ROPE_TABLE=1, the rotary width a table serves: mrope.hpp)
+bool rope_tables(const QsaShapes& s) {
+    return lamina::kernels::rope_table_enabled() && s.n_rot == lamina::kernels::kRopeTableRot;
+}
 
 bool pool_grow(ElasticPool& p, int64_t cells, const std::function<VmmChunk()>& take) {
     const uint64_t G = vmm_granularity();
@@ -269,7 +277,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     // block_pos
     n += 16;
     // cos + sin tables (the elastic ones are in their own range)
-    if (with_rope && !g_kv_elastic) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;
+    if (with_rope && !g_kv_elastic && rope_tables(s)) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;
     return align_up16(n) + 256;
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st, const QsaState* share_rope,
@@ -318,6 +326,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     if (share_rope != nullptr) {
         st.cos_tab = share_rope->cos_tab;
         st.sin_tab = share_rope->sin_tab;
+    } else if (!rope_tables(s)) {
+        st.cos_tab = st.sin_tab = nullptr;
     } else if (g_kv_elastic) {
         // the elastic rotary tables, cos and sin: a chunk's positions built on the host as it is mapped
         auto pool = std::make_unique<ElasticPool>();
@@ -352,7 +362,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once, because the reference computes its
     // frequencies in float64 and reproducing that on device means double-precision `pow`/`cos` that need not
     // agree with the host's libm.  A table shorter than the sequence would have the rotation read past it.
-    if (share_rope == nullptr && !g_kv_elastic) {   // (the elastic tables are built as they are mapped)
+    if (share_rope == nullptr && !g_kv_elastic && st.cos_tab != nullptr) {   // (the elastic ones: as they are mapped)
         std::vector<float> hc((size_t) max_cells * (s.n_rot / 2)), hs((size_t) max_cells * (s.n_rot / 2));
         lamina::kernels::build_rope_table((int) s.n_rot, lamina::kernels::rope_scaling(), (int) max_cells, hc.data(),
                                           hs.data());

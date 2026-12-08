@@ -28,8 +28,8 @@ class NativeEmbed;
 /// and V of rotated rows (q4_0) or INT8 K with 4-bit V (k8v4; kv_q4.hpp).
 enum class KvFormat : int { F16 = 0, Int8 = 1, Q4 = 2, K8V4 = 3 };
 
-/// THE PERSISTENT STATE OF ONE QSA LAYER FOR ONE SEQUENCE: the KV cache, the indexer's pooled keys and the rope
-/// tables.  None of it is scratch - it survives every token.
+/// THE PERSISTENT STATE OF ONE QSA LAYER FOR ONE SEQUENCE: the KV cache, the indexer's pooled keys and, with
+/// LAMINA_ROPE_TABLE=1, the rope tables.  None of it is scratch - it survives every token.
 ///
 /// `max_cells` is the sequence capacity the arena was sized for, and it fixes the rope table's length: a table
 /// shorter than the sequence would have a rotation read past it, which is a wrong rotation rather than a
@@ -61,7 +61,9 @@ struct QsaState {
     float* idx_pooled = nullptr;   ///< (max_cells/idx_block + 2, idx_dim); elastic: in the K/V's range
     int32_t* idx_block_pos = nullptr;
 
-    float* cos_tab = nullptr;   ///< (max_cells, n_rot/2), built on the HOST in float64; elastic: mapped as the K/V
+    /// (max_cells, n_rot/2), built on the HOST in float64 for the rope kernels' table switch (mrope.hpp's
+    /// rope_table_enabled), null without it; elastic: mapped as the K/V
+    float* cos_tab = nullptr;
     float* sin_tab = nullptr;
 };
 
@@ -71,9 +73,10 @@ KvFormat qsa_kv_format();
 /// The MTP draft layer's: INT8 under the 4-bit formats (its K/V is one layer's, its drafts the speed).
 KvFormat qsa_draft_kv_format();
 
-/// The RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every
-/// QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another state's table
-/// instead of building a copy (the session builds it once, in the first QSA layer).  `kv`: the K/V format.
+/// The RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K; built only for LAMINA_ROPE_TABLE=1) is
+/// identical in every QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another
+/// state's table instead of building a copy (the session builds it once, in the first QSA layer).  `kv`: the K/V
+/// format.
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true,
                          KvFormat kv = qsa_kv_format());
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
@@ -108,9 +111,10 @@ uint64_t qsa_kv_cell_bytes(const ModelGeometry& g, KvFormat kv);
 
 /// THE ELASTIC K/V (--kv-grow; vmm.hpp; after Niko1221/Strata 0.1.40).  A state's K/V pools and its indexer's pooled
 /// keys get addresses for every cell of the context but physical memory only for the first `init_cells`, and so do the
-/// rotary tables (a chunk's rows built on the host as it is mapped); `qsa_kv_elastic_grow` maps more as the context
-/// grows (from chunks the expert cache gives up) and `qsa_kv_elastic_shrink` hands them back.  The addresses never
-/// move, so the captured graphs stay valid.  Set before sizing and initializing the session and the drafter.
+/// rotary tables where they are built (a chunk's rows on the host as it is mapped); `qsa_kv_elastic_grow` maps more as
+/// the context grows (from chunks the expert cache gives up) and `qsa_kv_elastic_shrink` hands them back.  The
+/// addresses never move, so the captured graphs stay valid.  Set before sizing and initializing the session and the
+/// drafter.
 void qsa_set_kv_elastic(bool enabled, int64_t init_cells);
 bool qsa_kv_elastic();
 /// Cells every elastic state can hold now (INT64_MAX when none is elastic).

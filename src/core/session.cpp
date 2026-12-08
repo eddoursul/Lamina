@@ -44,7 +44,7 @@ static uint64_t ple_hist_bytes(const ModelGeometry& g) {
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells) {
     uint64_t n = 0;
     n += (uint64_t) g.n_gdn_layers() * gdn_state_floats(g) * 4;
-    // One QSA state carries the RoPE table; the others borrow it (64 MiB per layer at 262K).
+    // One QSA state carries the RoPE table (LAMINA_ROPE_TABLE=1); the others borrow it (64 MiB per layer at 262K).
     if (g.n_qsa_layers() > 0)
         n += qsa_state_bytes(g, max_cells, true) +
              (uint64_t) (g.n_qsa_layers() - 1) * qsa_state_bytes(g, max_cells, false);
@@ -79,9 +79,9 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
         if (qsa_state_init(g, max_cells, qp + (i == 0 ? 0 : first + (uint64_t) (i - 1) * rest), s.qsa_states[i],
                            i == 0 ? nullptr : &s.qsa_states[0]) == 0)
             return 0;
-    // the rope kernels read the first layer's table with LAMINA_ROPE_TABLE=1 (mrope.hpp): this GPU's until
-    // session_free
-    if (g.n_qsa_layers() > 0 && g.n_rot == lamina::kernels::kRopeTableRot)
+    // the rope kernels read the first layer's table, built for LAMINA_ROPE_TABLE=1 alone (mrope.hpp): this GPU's
+    // until session_free
+    if (g.n_qsa_layers() > 0 && s.qsa_states[0].cos_tab != nullptr)
         lamina::kernels::rope_table_set(s.qsa_states[0].cos_tab, s.qsa_states[0].sin_tab, (int) max_cells,
                                         lamina::kernels::rope_scaling());
 

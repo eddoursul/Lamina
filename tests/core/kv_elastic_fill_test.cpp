@@ -8,12 +8,14 @@
 //      zero; a later growth is through, every cell zero again (a new sequence's);
 //   2. a rotary-table fill fails (the last new chunk's): every position the pools then hold has its rotation, the
 //      host's table bit for bit; a later growth is through, every position's too.
+// The rotary tables are built for the rope kernels' table switch alone: the test sets LAMINA_ROPE_TABLE=1.
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/layer.hpp"
 #include "lamina/core/vmm.hpp"
 #include "lamina/kernels/qsa.hpp"
 #include "lamina/kernels/rope.hpp"
 #include "lamina/kernels/rope_scaling.hpp"
+#include "lamina/platform/env.hpp"
 
 #include <cuda_runtime.h>
 
@@ -83,6 +85,7 @@ bool cells_hold(const QsaState& st, const ModelGeometry& g, int64_t max_cells, i
 
 int main() {
     std::printf("kv_elastic_fill_test\n");
+    lamina::platform::set_env("LAMINA_ROPE_TABLE", "1");
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0 || cudaSetDevice(0) != cudaSuccess) {
         std::printf("no CUDA device: skipped\n");

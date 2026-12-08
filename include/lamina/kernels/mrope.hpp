@@ -36,6 +36,9 @@ struct RopeTab {
 };
 /// The rotary slice a table serves (its rows' pairs are half of it)
 constexpr int kRopeTableRot = 64;
+/// LAMINA_ROPE_TABLE=1 (the table's angles differ from the analytic ones in the last bits, so outputs move): a test
+/// switch.  Off, the default, no session builds the table.
+bool rope_table_enabled();
 /// Registers the table the session just built with `scaling` (the latest one of the device wins).
 void rope_table_set(const float* cos_tab, const float* sin_tab, int max_pos, const RopeScaling& scaling);
 /// Unregisters `cos_tab` from every device that holds it: its owner's end, before the table is freed (lamina's process
