@@ -116,7 +116,7 @@ uint64_t room_of(uint64_t bytes, uint64_t tail = 0) {
 /// An owner's allocation of `bytes` on the current device (`zero`: cleared, and the clearing ended before any other
 /// stream writes into it); false with what failed in `err`.
 bool alloc_all(DeviceBuffer& data, uint64_t bytes, bool zero, const char* who, size_t n, std::string& err) {
-    cudaError_t status = data.alloc(bytes) ? cudaSuccess : cudaGetLastError();
+    cudaError_t status = data.alloc(bytes) ? cudaSuccess : data.refusal();
     if (status == cudaSuccess && zero) status = cudaMemset(data.get(), 0, bytes);
     if (status == cudaSuccess && zero) status = cudaDeviceSynchronize();   // (upload_parallel's streams do not wait)
     if (status == cudaSuccess) return true;

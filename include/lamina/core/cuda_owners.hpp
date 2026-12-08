@@ -2,7 +2,8 @@
 // allocation, host memory the GPU maps, a stream, an event, an instantiated graph.  The engine may run in the server's
 // process (lamina), which starts it again after an unload: what a part takes goes with it.  An owner gives its object
 // back with the GPU current that was when it took it (a second GPU's, freed from the main GPU's thread), and before it
-// takes another; it moves, it does not copy.  The handles' owners convert to their handles, so a CUDA call takes the
+// takes another; it moves, it does not copy.  A refused make (alloc, create) keeps its CUDA error and leaves none for
+// the next launch's check.  The handles' owners convert to their handles, so a CUDA call takes the
 // owner as it took the handle.
 #pragma once
 
@@ -12,6 +13,7 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <cstring>
 #include <utility>
 
 namespace lamina::core {
@@ -50,10 +52,26 @@ public:
     }
     Handle get() const { return h_; }
     operator Handle() const { return h_; }
+    /// The CUDA error that refused the last make (alloc, create); cudaSuccess after one that made its object
+    cudaError_t refusal() const { return refused_; }
+
+protected:
+    /// A make's result `e` (the call made before: `h` is what it wrote): its object `h` held, or the refusal kept and
+    /// the thread's last error cleared (false)
+    bool made(cudaError_t e, Handle h) {
+        refused_ = e;
+        if (e != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        reset(h);
+        return true;
+    }
 
 private:
     Handle h_{};
     int dev_ = -1;
+    cudaError_t refused_ = cudaSuccess;
 };
 
 /// A device allocation, freed at the owner's end.
@@ -64,9 +82,8 @@ public:
     bool alloc(size_t bytes) {
         reset();
         void* p = nullptr;
-        if (cudaMalloc(&p, bytes) != cudaSuccess) return false;
-        reset(p);
-        return true;
+        const cudaError_t e = cudaMalloc(&p, bytes);
+        return made(e, p);
     }
     /// The allocation as `T*`.
     template <class T> T* as() const { return static_cast<T*>(get()); }
@@ -80,16 +97,14 @@ public:
     bool alloc(size_t bytes, unsigned flags) {
         reset();
         void* p = nullptr;
-        if (cudaHostAlloc(&p, bytes, flags) != cudaSuccess) return false;
-        reset(p);
-        return true;
+        const cudaError_t e = cudaHostAlloc(&p, bytes, flags);
+        return made(e, p);
     }
     /// The memory as `T*`.
     template <class T> T* as() const { return static_cast<T*>(get()); }
 };
 
-/// Zeroed host memory the GPU maps (cuda_host.hpp's `mapped`): `h` the host's pointer, `d` the device's; freed at the
-/// owner's end.
+/// Zeroed host memory the GPU maps: `h` the host's pointer, `d` the device's; freed at the owner's end.
 template <class T> struct Mapped {
     T* h = nullptr;
     T* d = nullptr;
@@ -105,17 +120,20 @@ template <class T> struct Mapped {
         }
         return *this;
     }
-    /// `bytes` with cudaHostAlloc's `flags`, the memory held before freed first; false when refused (what was taken
-    /// is freed with the owner).
+    /// `bytes` with cudaHostAlloc's `flags`, the memory held before freed first; false when refused (nothing held
+    /// then).
     bool alloc(size_t bytes, unsigned flags = cudaHostAllocMapped) {
-        host_.reset();
         h = d = nullptr;
-        void *hp = nullptr, *dp = nullptr;
-        const bool ok = mapped(bytes, &hp, &dp, flags);
-        host_.reset(hp);
-        h = (T*) hp;
-        d = ok ? (T*) dp : nullptr;
-        return ok;
+        void* dp = nullptr;
+        if (!host_.alloc(bytes, flags)) return false;
+        if (!soft(cudaHostGetDevicePointer(&dp, host_.get(), 0))) {
+            host_.reset();
+            return false;
+        }
+        std::memset(host_.get(), 0, bytes);
+        h = host_.as<T>();
+        d = (T*) dp;
+        return true;
     }
 
 private:
@@ -129,9 +147,8 @@ public:
     bool create(unsigned flags) {
         reset();
         cudaStream_t s = nullptr;
-        if (cudaStreamCreateWithFlags(&s, flags) != cudaSuccess) return false;
-        reset(s);
-        return true;
+        const cudaError_t e = cudaStreamCreateWithFlags(&s, flags);
+        return made(e, s);
     }
 };
 
@@ -142,9 +159,8 @@ public:
     bool create(unsigned flags) {
         reset();
         cudaEvent_t e = nullptr;
-        if (cudaEventCreateWithFlags(&e, flags) != cudaSuccess) return false;
-        reset(e);
-        return true;
+        const cudaError_t r = cudaEventCreateWithFlags(&e, flags);
+        return made(r, e);
     }
 };
 

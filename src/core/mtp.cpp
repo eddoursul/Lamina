@@ -801,10 +801,8 @@ bool MtpDrafter::bind_head(const NativeHead* head, std::string& err) {
             return false;
         }
     if (make_draft_head(head, err)) return true;
-    // nothing of it kept: a later call starts again (a draft head without its 2-bit copy's scratch faulted), and the
-    // failed allocation's error is not left for the next launch's check
+    // nothing of it kept: a later call starts again (a draft head without its 2-bit copy's scratch faulted)
     drop_draft_head();
-    (void) cudaGetLastError();
     return false;
 }
 

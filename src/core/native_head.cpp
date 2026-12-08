@@ -54,8 +54,10 @@ bool NativeHead::keep_rows(int64_t rows, std::string& err) {
     }
     const uint64_t bytes = (uint64_t) rows * row_bytes();
     DeviceBuffer w;
-    if (!w.alloc(bytes) || cudaMemcpy(w, weights_, bytes, cudaMemcpyDeviceToDevice) != cudaSuccess) {
-        err = "native head: keep_rows: " + std::string(cudaGetErrorString(cudaGetLastError()));
+    const cudaError_t e = w.alloc(bytes) ? cudaMemcpy(w, weights_, bytes, cudaMemcpyDeviceToDevice) : w.refusal();
+    if (e != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "native head: keep_rows: " + std::string(cudaGetErrorString(e));
         return false;
     }
     weights_ = std::move(w);
@@ -85,7 +87,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         const uint64_t bytes = lamina::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
         DeviceBuffer weights;
         if (!weights.alloc(bytes)) {
-            err = std::string("native head upload: ") + cudaGetErrorString(cudaGetLastError());
+            err = std::string("native head upload: ") + cudaGetErrorString(weights.refusal());
             return false;
         }
         if (!upload_parallel({{weights.get(), gguf.tensor_data(*tensor), bytes}}, "native head upload", err))

@@ -125,6 +125,17 @@ int main() {
     } else {
         std::printf("  (one GPU: the second GPU's case skipped)\n");
     }
+    {                                                // a refusal leaves no error for the next launch's check
+        constexpr size_t kNone = (size_t) 1 << 50;   // more than any card or host holds
+        DeviceBuffer b;
+        HostAlloc h;
+        Mapped<uint8_t> m;
+        const bool d_refused = !b.alloc(kNone) && cudaGetLastError() == cudaSuccess;
+        const bool h_refused = !h.alloc(kNone, cudaHostAllocDefault) && cudaGetLastError() == cudaSuccess;
+        const bool m_refused = !m.alloc(kNone) && cudaGetLastError() == cudaSuccess;
+        check(d_refused && h_refused && m_refused && b.get() == nullptr && h.get() == nullptr && m.h == nullptr,
+              "a refused allocation (device, host, mapped) leaves no error behind, nothing held");
+    }
     {   // (last: the process counts as faulted from here on)
         using Counted = CudaOwned<void*, counted_release>;
         Counted{}.reset(&g_released);   // any handle but the empty one

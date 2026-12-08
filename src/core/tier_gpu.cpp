@@ -130,9 +130,12 @@ bool TierGpu::init_prefetch(int slots, uint64_t blob_bytes, std::string& err) {
     if (slots <= 0) return true;
     OnDevice scope(dev_);
     pre_cap_ = (blob_bytes + 255) / 256 * 256;
-    if (!pre_s_.create(cudaStreamNonBlocking) || !pre_ev_.create(cudaEventDisableTiming) ||
-        !d_pre_.alloc((size_t) slots * pre_cap_)) {
-        err = std::string("second GPU: prefetch slots: ") + cudaGetErrorString(cudaGetLastError());
+    const cudaError_t e = !pre_s_.create(cudaStreamNonBlocking)      ? pre_s_.refusal()
+                          : !pre_ev_.create(cudaEventDisableTiming)  ? pre_ev_.refusal()
+                          : !d_pre_.alloc((size_t) slots * pre_cap_) ? d_pre_.refusal()
+                                                                     : cudaSuccess;
+    if (e != cudaSuccess) {
+        err = std::string("second GPU: prefetch slots: ") + cudaGetErrorString(e);
         return false;
     }
     pre_max_ = slots;

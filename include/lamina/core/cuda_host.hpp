@@ -1,6 +1,6 @@
 // include/lamina/core/cuda_host.hpp - host-side helpers the engine's parts share: a CUDA call that may fail, an error's
 // text without the driver, a driver API function without the driver library, whether a thread has a context current,
-// a GPU current for one scope, mapped host memory, a bump allocator over one buffer, milliseconds on the steady clock.
+// a GPU current for one scope, a bump allocator over one buffer, milliseconds on the steady clock.
 #pragma once
 
 #include <cuda.h>
@@ -9,7 +9,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 
 namespace lamina::core {
 
@@ -72,13 +71,6 @@ struct OnDevice {
     OnDevice(const OnDevice&) = delete;
     OnDevice& operator=(const OnDevice&) = delete;
 };
-
-/// zeroed host memory the GPU maps: the host pointer in *h, the device's in *d
-inline bool mapped(size_t bytes, void** h, void** d, unsigned flags = cudaHostAllocMapped) {
-    if (cudaHostAlloc(h, bytes, flags) != cudaSuccess) return false;
-    std::memset(*h, 0, bytes);
-    return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
-}
 
 /// 256-byte-aligned pieces carved off one buffer; without one (base null) it only adds up their size.  `cap`: the
 /// buffer's bytes (0: not checked), a piece past it clearing `ok`; `pad`: bytes left after each piece.

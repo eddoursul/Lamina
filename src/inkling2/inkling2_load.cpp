@@ -694,10 +694,11 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
             }
             const std::vector<size_t> sizes(to.size(), y.stride);
             lamina::core::Stream cs;
-            if (!to.empty() &&
-                (!cs.create(cudaStreamNonBlocking) ||
-                 !lamina::core::copy_runs(to.data(), from.data(), sizes.data(), to.size(), stage_pinned, cs.get())))
-                CK(cudaGetLastError());
+            if (!to.empty()) {
+                if (!cs.create(cudaStreamNonBlocking)) CK(cs.refusal());
+                if (!lamina::core::copy_runs(to.data(), from.data(), sizes.data(), to.size(), stage_pinned, cs.get()))
+                    CK(cudaGetLastError());
+            }
             for (int64_t k = y.n_slots; k < E; ++k) {
                 const int32_t e = y.order[(size_t) k];
                 std::memcpy(arena_at, stage + (size_t) e * y.stride, y.stride);
