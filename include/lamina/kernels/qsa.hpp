@@ -69,8 +69,8 @@ inline QsaShapes qsa_real_shapes() {
     s.idx_dim = 128;
     s.idx_block = 4;
     s.idx_top_k = 2048;
-    // one page = one indexer block (4 cells): the granule KV streaming keeps resident (kv_stream.hpp). The readers
-    // resolve a row per cell anyway, so the page size costs them nothing (measured: identical output and speed).
+    // one page = one indexer block (4 cells).  The readers resolve a row per cell anyway, so the page size costs them
+    // nothing (measured: identical output and speed).
     s.page_size = 4;
     return s;
 }
@@ -153,18 +153,14 @@ struct QsaIndexerBuffers {
     int32_t* block_pos = nullptr;
 };
 
-struct KvHostPools;   // kv_stream.hpp
-
 /// One token's K and V into the paged FP16 cache, at logical cell step[kStepPos] (the form a graph may contain).
 ///
 ///   k_pool, v_pool  `[page][kv_head][page_size][head_dim]` fp16, page_size*n_pages cells each
 ///   page_table      (n_pages,) i32: logical page -> physical page.  NOT assumed to be the identity
 ///   kcur, vcur      (n_head_kv, head_dim) f32.  `kcur` must ALREADY be normed and rotated - V is never rotated
 ///
-/// The fp32 -> fp16 conversion is `f16_from_f32` (see f16_bits.hpp) and not `__float2half`.  With a host copy (KV
-/// streaming) the cell is written there too, and to VRAM only if its block is resident.
+/// The fp32 -> fp16 conversion is `f16_from_f32` (see f16_bits.hpp) and not `__float2half`.
 void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
-                    const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
-                    const KvHostPools* host = nullptr);
+                    const float* kcur, const float* vcur, const QsaShapes& s, void* stream);
 
 }   // namespace lamina::kernels

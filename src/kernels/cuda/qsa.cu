@@ -7,7 +7,6 @@
 #include "lamina/kernels/qsa.hpp"
 
 #include "lamina/kernels/f16_bits.hpp"
-#include "lamina/kernels/kv_stream.hpp"
 
 #include <cuda_runtime.h>
 
@@ -40,24 +39,16 @@ void check_sync(const char* what) {
 __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __restrict__ v_pool,
                                  const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                  const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
-                                 int head_dim, int page_size, KvHostPools host) {
+                                 int head_dim, int page_size) {
     const long long pos = (long long) __ldg(step + kStepPos);
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= kv_heads * head_dim) return;
     const int h = i / head_dim, d = i - h * head_dim;
     // `[page][kv_head][page_size][head_dim]`: one head's consecutive cells are contiguous inside a page.
-    // KV streaming: the host copy (identity layout) always, the VRAM page only if the block is resident.
     const long long page = (long long) table[pos / page_size];
-    if (page >= 0) {
-        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
-        k_pool[row * head_dim + d] = f16_from_f32(kcur[i]);
-        v_pool[row * head_dim + d] = f16_from_f32(vcur[i]);
-    }
-    if (host.k_pool != nullptr) {
-        const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-        host.k_pool[row * head_dim + d] = f16_from_f32(kcur[i]);
-        host.v_pool[row * head_dim + d] = f16_from_f32(vcur[i]);
-    }
+    const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+    k_pool[row * head_dim + d] = f16_from_f32(kcur[i]);
+    v_pool[row * head_dim + d] = f16_from_f32(vcur[i]);
 }
 
 inline unsigned grid_for(long long n, int threads) { return (unsigned) ((n + threads - 1) / threads); }
@@ -65,14 +56,13 @@ inline unsigned grid_for(long long n, int threads) { return (unsigned) ((n + thr
 }   // namespace
 
 void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
-                    const float* kcur, const float* vcur, const QsaShapes& s, void* stream, const KvHostPools* host) {
+                    const float* kcur, const float* vcur, const QsaShapes& s, void* stream) {
     if (s.n_head_kv <= 0 || s.head_dim <= 0 || s.page_size < 1) fail("kv_append: geometry is not set up");
     if (step == nullptr) fail("kv_append: step is null");
     // The grid is the head x dim count, which is a CONSTANT - the append writes one cell.
     const long long n = s.n_head_kv * s.head_dim;
     kv_append_kernel<<<grid_for(n, THREADS), THREADS, 0, (cudaStream_t) stream>>>(
-        k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
-        host ? *host : KvHostPools{});
+        k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
     check_launch("kv_append");
     if (stream == nullptr) check_sync("kv_append");
 }
