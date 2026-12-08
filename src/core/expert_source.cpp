@@ -467,25 +467,34 @@ bool locate_experts_gguf(const std::vector<std::string>& shards, const lamina::k
 struct LoadStats {
     double seconds = 0.0;
     uint64_t bytes = 0;
-    uint64_t layers = 0;
     std::string error;
     double gib_per_second() const { return seconds > 0 ? (double) bytes / (1024.0 * 1024 * 1024) / seconds : 0.0; }
 };
 
-// `idx` (empty, or per (layer, expert)): an expert's place among its layer's blobs, -1 for one left out (only in VRAM,
-// `skipped` bytes in all).  `ready` (or null): asked before each piece of a layer, until its place in `layer_base`
-// exists (false: stop, the load fails).  `done` (or null): a layer whose every piece is in place.  Each layer's three
-// matrices are runs of the experts the arena holds at consecutive places (an expert's slice of a matrix is contiguous
-// in the file and their order the file's), read in pieces of a few MiB on `threads` threads, past the OS file cache
-// with `uncached` (platform/slice_read.hpp: on Windows fread through it - upstream #230: MSVC's std::ifstream::read
-// splits a request into 4095-byte freads - or unbuffered reads past it; on Linux preadv straight into the places).
-LoadStats load_experts_gguf(const std::vector<std::string>& shards, const std::vector<GgufSpan>& spans,
-                            const std::vector<uint8_t*>& layer_base, const lamina::kernels::cpu::ExpertLayout& lay,
-                            int threads, const std::function<void(int64_t)>& done = nullptr,
-                            const std::vector<int32_t>& idx = {}, uint64_t skipped = 0,
-                            const std::function<bool(int64_t)>& ready = nullptr, bool uncached = false) {
+/// What the arena's load reads: each layer's gate, up and down matrices (`spans` in `shards`) into the layer's place
+/// (`layer_base`), `idx` (empty, or per (layer, expert)) an expert's place among its layer's blobs, -1 for one left out
+/// (only in VRAM, `skipped` bytes in all), on `threads` threads, past the OS file cache with `uncached`
+struct ExpertReads {
+    const std::vector<std::string>& shards;
+    const std::vector<GgufSpan>& spans;
+    const std::vector<uint8_t*>& layer_base;
+    const lamina::kernels::cpu::ExpertLayout& lay;
+    const std::vector<int32_t>& idx;
+    uint64_t skipped;
+    int threads;
+    bool uncached;
+};
+
+// `in`'s reads.  `ready` (or null): asked before each piece of a layer, until its place exists (false: stop, the load
+// fails).  `done` (or null): a layer whose every piece is in place.  Each layer's three matrices are runs of the
+// experts the arena holds at consecutive places (an expert's slice of a matrix is contiguous in the file and their
+// order the file's), read in pieces of a few MiB (platform/slice_read.hpp: on Windows fread through the file cache -
+// upstream #230: MSVC's std::ifstream::read splits a request into 4095-byte freads - or unbuffered reads past it; on
+// Linux preadv straight into the places).
+LoadStats load_experts_gguf(const ExpertReads& in, const std::function<void(int64_t)>& done,
+                            const std::function<bool(int64_t)>& ready) {
+    const lamina::kernels::cpu::ExpertLayout& lay = in.lay;
     LoadStats st;
-    st.layers = (uint64_t) lay.n_layers;
     std::vector<lamina::platform::SliceRun> runs;
     std::vector<char> any((size_t) lay.n_layers, 0);   // a layer with a run: one with an expert in RAM
     for (int64_t l = 0; l < lay.n_layers; ++l) {
@@ -493,9 +502,9 @@ LoadStats load_experts_gguf(const std::vector<std::string>& shards, const std::v
         const uint64_t blob = lay.bytes[(size_t) l];
         const uint64_t per[3] = {fm.up_off, fm.up_off, blob - fm.down_off};
         const uint64_t at[3] = {0, fm.up_off, fm.down_off};
-        const int32_t* ix = idx.empty() ? nullptr : idx.data() + (size_t) l * (size_t) lay.n_expert;
+        const int32_t* ix = in.idx.empty() ? nullptr : in.idx.data() + (size_t) l * (size_t) lay.n_expert;
         for (int r = 0; r < 3; ++r) {
-            const GgufSpan& sp = spans[(size_t) (3 * l + r)];
+            const GgufSpan& sp = in.spans[(size_t) (3 * l + r)];
             for (int64_t e0 = 0; e0 < lay.n_expert;) {
                 if (ix != nullptr && ix[e0] < 0) {   // only in VRAM
                     ++e0;
@@ -504,7 +513,7 @@ LoadStats load_experts_gguf(const std::vector<std::string>& shards, const std::v
                 int64_t e1 = e0 + 1;   // the run: the next experts at the next places
                 while (e1 < lay.n_expert && (ix == nullptr || ix[e1] == ix[e1 - 1] + 1)) ++e1;
                 lamina::platform::SliceRun s;
-                s.path = shards[sp.shard];
+                s.path = in.shards[sp.shard];
                 s.offset = sp.offset + (uint64_t) e0 * per[r];
                 s.bytes = per[r];
                 s.dst_off = (uint64_t) (ix != nullptr ? ix[e0] : e0) * blob + at[r];
@@ -522,10 +531,10 @@ LoadStats load_experts_gguf(const std::vector<std::string>& shards, const std::v
     // the reader's pieces through the OS file cache (IQ3_S's experts at 9.4-9.6 GiB/s on this PC, 9.3-9.5 at 4 MiB, 8.5
     // at 8, 7.5 at 32; at 1 MiB 9.5-9.6, but UD-Q4_K_XL's slices of up to 1.3 MB would be read in two parts), 8 MiB
     // past it (4.4-4.5 GiB/s from this PC's drive, 8 to 64 MiB within 2%)
-    const uint64_t piece = uncached ? (uint64_t) 8 << 20 : lamina::platform::kCachedPiece;
+    const uint64_t piece = in.uncached ? (uint64_t) 8 << 20 : lamina::platform::kCachedPiece;
     const bool ok = lamina::platform::read_slices(
-        runs, std::max(1, threads), uncached, piece,
-        [&](int g) -> uint8_t* { return ready && !ready(g) ? nullptr : layer_base[(size_t) g]; }, err, &seconds,
+        runs, std::max(1, in.threads), in.uncached, piece,
+        [&](int g) -> uint8_t* { return ready && !ready(g) ? nullptr : in.layer_base[(size_t) g]; }, err, &seconds,
         done ? std::function<void(int)>([&](int g) { done(g); }) : std::function<void(int)>());
     if (!ok) {
         st.error = err;
@@ -535,7 +544,7 @@ LoadStats load_experts_gguf(const std::vector<std::string>& shards, const std::v
     if (done)
         for (int64_t l = 0; l < lay.n_layers; ++l)
             if (!any[(size_t) l]) done(l);
-    st.bytes = lay.total - skipped;
+    st.bytes = lay.total - in.skipped;
     st.seconds = seconds;
     return st;
 }
@@ -735,8 +744,8 @@ void ArenaExpertSource::load_layers(OpenState& st, int threads) {
         else (void) cudaGetLastError();
     };
     try {
-        st.stats = load_experts_gguf(gguf_, st.spans, layer_base_, *lay_, threads, on_layer, idx_, vram_only_bytes_,
-                                     st.anon ? nullptr : std::function<bool(int64_t)>(layer_ready), uncached_);
+        const ExpertReads reads{gguf_, st.spans, layer_base_, *lay_, idx_, vram_only_bytes_, threads, uncached_};
+        st.stats = load_experts_gguf(reads, on_layer, st.anon ? nullptr : std::function<bool(int64_t)>(layer_ready));
     } catch (const std::exception& e) {
         st.stats.error = e.what();
     }
