@@ -49,11 +49,14 @@ the issue when there is one. For a large change or a new default, open an issue 
   (ruff, as [ruff.toml](ruff.toml) selects: undefined and unused names, syntax errors; not the style), the shell
   scripts (shellcheck), the workflows (actionlint), the web app's JavaScript (`node --check`) and the Markdown files'
   relative links, as GitHub does for each
-  push and pull request; `git config core.hooksPath .githooks` runs it on each commit's staged files (`--staged`).
+  push and pull request; `git config core.hooksPath .githooks` runs it on each commit's staged files (`--staged`) and
+  checks each commit message's lengths (`tools/commit_msg.py`).
   Vendored code (`third_party/`, `src/server/vendor/`) keeps the layout of where it comes from. A table or a macro
   that clang-format would lay out worse than the code has it stays between `// clang-format off` and
   `// clang-format on`. `git config blame.ignoreRevsFile .git-blame-ignore-revs` makes
   `git blame` look past the commit that first formatted the code (GitHub's blame does on its own).
+- **Commit messages.** A subject of 100 characters at most, in the imperative ("Fix ...", "Add ..."), then a blank line
+  and a body of one short paragraph, 400 characters at most: what changed and why, and what it measured.
 - **Docs** describe what is, not what changed: update the ones your change makes wrong.
 
 Report what you ran as passed, failed or not run, with the commands and the hardware. Never submit measurements,
