@@ -10,6 +10,7 @@
 #include "lamina/artifact/drafter.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/platform/whole_file.hpp"
+#include "lamina/platform/workers.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -21,7 +22,6 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
-#include <thread>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -43,6 +43,7 @@ constexpr uint64_t kSafetensorsMax = 64 * kMiB;     // as artifact/drafter.hpp's
 constexpr double kTimeout = 60.0;                   // the connection and each read
 constexpr int kRedirectsMax = 10;                   // a GET's redirects followed at most
 constexpr uint64_t kHeaderProbeBytes = 64 * 1024;   // a safetensors header is looked at first after this much
+constexpr size_t kReadsAtOnce = 6;                  // the files a fetch reads at once
 
 /// %XX for each byte but the URL's unreserved ones (and '/' with `keep_slash`)
 std::string encode(std::string_view s, bool keep_slash) {
@@ -644,11 +645,7 @@ void RemoteCopies::fetch(const std::vector<std::string>& paths) {
             by_id_[todo[i]->id] = std::move(r);
         }
     };
-    std::vector<std::thread> pool;
-    const size_t n = std::min<size_t>(todo.size(), 6);
-    for (size_t i = 1; i < n; ++i) pool.emplace_back(work);
-    work();
-    for (std::thread& t : pool) t.join();
+    lamina::platform::run_workers(std::min(todo.size(), kReadsAtOnce), work);
     for (const auto& [id, to] : paths_of) {
         const Read* r = nullptr;
         {
