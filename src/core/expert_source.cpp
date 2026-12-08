@@ -807,10 +807,18 @@ void ArenaExpertSource::settle_anonymous(OpenState& st) {
 #endif
 }
 
+bool ArenaExpertSource::load_verify() {
+    static const bool on = [] {
+        const char* v = std::getenv("LAMINA_LOAD_VERIFY");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 // LAMINA_LOAD_VERIFY=1: every blob read again through std::ifstream (not the load's own reads) and compared with the
 // arena's bytes - a test, a minute or two
 bool ArenaExpertSource::verify_loaded(const OpenState& st, std::string& err) {
-    if (const char* v = std::getenv("LAMINA_LOAD_VERIFY"); v == nullptr || std::atoi(v) == 0) return true;
+    if (!load_verify()) return true;
     const lamina::kernels::cpu::ExpertLayout& lay = *lay_;
     std::vector<uint8_t> want_b;
     int64_t checked = 0;

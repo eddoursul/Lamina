@@ -302,11 +302,7 @@ void Engine::place_arena(bool dry) {
         for (const auto& [a, b] : plan) {   // (within a layer)
             Layer& l = m->layers[(size_t) owner[a].first];
             const int32_t ea = owner[a].second, eb = owner[b].second;
-            uint8_t* pa = l.blob[(size_t) ea];
-            uint8_t* pb = l.blob[(size_t) eb];
-            std::memcpy(tmp.data(), pa, l.fmt.bytes);
-            std::memcpy(pa, pb, l.fmt.bytes);
-            std::memcpy(pb, tmp.data(), l.fmt.bytes);
+            lamina::core::swap_blobs(l.blob[(size_t) ea], l.blob[(size_t) eb], l.fmt.bytes, tmp.data());
             std::swap(l.blob[(size_t) ea], l.blob[(size_t) eb]);
             std::swap(owner[a].second, owner[b].second);
             ++swaps;

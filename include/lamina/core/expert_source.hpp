@@ -293,7 +293,8 @@ public:
     /// pinned layer: the GPU-resident ones the hottest first (the last to move to the CPU as the tiers adapt), the
     /// others the coldest first.  `rank` and `on_gpu` per (layer, expert): the profile's rank (lower: routed more),
     /// whether it stays on a GPU.  Before generation (nothing may read the arena meanwhile).  `line`: what it found
-    /// and did, for the startup print; false: LAMINA_LOAD_VERIFY found a moved blob unlike the model's.
+    /// and did, for the startup print; false: LAMINA_LOAD_VERIFY found a moved blob unlike the model's, or could not
+    /// read one.
     bool place(const std::vector<int32_t>& rank, const std::vector<uint8_t>& on_gpu, std::string& line);
     /// Between requests, after place(): the swaps for `rank` and `on_gpu` as they are now, on the places it timed
     /// (none with LAMINA_ARENA_PLACE_DRY), the CPU's hottest experts' first; returns how many.  replace_some() makes
@@ -317,6 +318,9 @@ private:
     bool settle(OpenState& st, std::string& err);
     void settle_anonymous(OpenState& st);
     bool verify_loaded(const OpenState& st, std::string& err);
+    /// LAMINA_LOAD_VERIFY=1: the arena's blobs read again from the model and compared, after the load and each move
+    /// (a test)
+    static bool load_verify();
     void compose_note(const OpenState& st);
     bool open_files(const OpenState& st, std::string& err);
 
@@ -360,6 +364,13 @@ private:
     int64_t place_block(size_t q) const;
     uint8_t* place_addr(size_t q) const;
     void note_swap(size_t q1, size_t q2);
+    // place()'s steps (arena_place.cpp)
+    size_t index_places();
+    int64_t cpu_places(const std::vector<uint8_t>& on_gpu, bool slow_only) const;
+    void swap_places(size_t q1, size_t q2, uint8_t* tmp);
+    uint64_t swap_now(const std::vector<std::pair<size_t, size_t>>& swaps);
+    bool swap_verified(size_t q1, size_t q2, uint8_t* buf, std::string& why);
+    bool verify_swaps(const std::vector<std::pair<size_t, size_t>>& swaps, std::string& line);
     std::vector<std::pair<size_t, size_t>> plan_swaps(const std::vector<int32_t>& rank,
                                                       const std::vector<uint8_t>& on_gpu) const;
     uint64_t vram_only_bytes_ = 0;
