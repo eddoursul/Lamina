@@ -45,26 +45,10 @@ bool block_of(uint32_t type, uint64_t& elems, uint64_t& bytes) {
     return true;
 }
 
-/// The GGML type names (tools/gguf_reader.py's GGML_TYPES), for the messages.
+/// A type's name for the messages: ggml_type_name's, its id where it has none
 std::string type_str(uint32_t t) {
-    static const char* const names[] = {
-        "F32",        "F16",        "Q4_0",       "Q4_1",  "Q4_2",     "Q4_3",     "Q5_0",     "Q5_1",    "Q8_0",
-        "Q8_1",       "Q2_K",       "Q3_K",       "Q4_K",  "Q5_K",     "Q6_K",     "Q8_K",     "IQ2_XXS", "IQ2_XS",
-        "IQ3_XXS",    "IQ1_S",      "IQ4_NL",     "IQ3_S", "IQ2_S",    "IQ4_XS",   "I8",       "I16",     "I32",
-        "I64",        "F64",        "IQ1_M",      "BF16",  "Q4_0_4_4", "Q4_0_4_8", "Q4_0_8_8", "TQ1_0",   "TQ2_0",
-        "IQ4_NL_4_4", "IQ4_NL_4_8", "IQ4_NL_8_8", "MXFP4", "NVFP4",    "Q1_0",     "Q2_0",
-    };
-    if (t < sizeof names / sizeof names[0]) return names[t];
-    switch (t) {
-        case GgmlType::PTQ1_0: return "PTQ1_0";
-        case GgmlType::TQ2_T: return "TQ2_T";
-        case GgmlType::TQK6: return "TQK6";
-        case GgmlType::TQK7: return "TQK7";
-        case GgmlType::TQP5: return "TQP5";
-        case GgmlType::TQP6: return "TQP6";
-        case GgmlType::TQP7: return "TQP7";
-        default: return "type" + std::to_string(t);
-    }
+    const char* name = lamina::ggml_type_name(t);
+    return std::strcmp(name, "?") != 0 ? std::string(name) : "type" + std::to_string(t);
 }
 
 bool is_float(uint32_t t) { return t == GgmlType::F32 || t == GgmlType::F16 || t == GgmlType::BF16; }

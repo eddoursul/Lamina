@@ -2,7 +2,7 @@
 // no GPU.
 //
 //   * the type table: every id ggml knows named and sized as ggml_type_name, ggml_blck_size and ggml_type_size say
-//     (with LAMINA_GGUF_TEST_GGML: the build's ggml), the forks' ids too
+//     (with LAMINA_GGUF_TEST_GGML: the build's ggml), the forks' ids too; the ids ggml removed named and unsized
 //   * the errors name the file: a bad magic, a truncated header, an empty file, a missing one, a split model's bad
 //     shard; a header read without a file (gguf_header_length) names none
 //   * the header's refusals as llama.cpp's gguf: a key twice
@@ -100,7 +100,7 @@ std::string upper(std::string s) {
 void type_table() {
     std::printf("the type table\n");
     using T = lamina::GgmlType;
-    // every id GgmlType holds: a name and a block size
+    // every id GgmlType holds but ggml's removed ones: a name and a block size
     const int ids[] = {T::F32,     T::F16,   T::Q4_0,   T::Q4_1,    T::Q5_0,  T::Q5_1,   T::Q8_0,    T::Q8_1,
                        T::Q2_K,    T::Q3_K,  T::Q4_K,   T::Q5_K,    T::Q6_K,  T::Q8_K,   T::IQ2_XXS, T::IQ2_XS,
                        T::IQ3_XXS, T::IQ1_S, T::IQ4_NL, T::IQ3_S,   T::IQ2_S, T::IQ4_XS, T::I8,      T::I16,
@@ -115,6 +115,22 @@ void type_table() {
     }
     check(unnamed.empty(), "every GgmlType id has a name" + (unnamed.empty() ? "" : ", not:" + unnamed));
     check(unsized.empty(), "every GgmlType id has a block size" + (unsized.empty() ? "" : ", not:" + unsized));
+    // ggml's removed ids: named as llama.cpp's tools name them, of no block size
+    const std::pair<int, const char*> removed[] = {{T::Q4_2, "Q4_2"},
+                                                   {T::Q4_3, "Q4_3"},
+                                                   {T::Q4_0_4_4, "Q4_0_4_4"},
+                                                   {T::Q4_0_4_8, "Q4_0_4_8"},
+                                                   {T::Q4_0_8_8, "Q4_0_8_8"},
+                                                   {T::IQ4_NL_4_4, "IQ4_NL_4_4"},
+                                                   {T::IQ4_NL_4_8, "IQ4_NL_4_8"},
+                                                   {T::IQ4_NL_8_8, "IQ4_NL_8_8"}};
+    std::string off;
+    for (const auto& [id, name] : removed) {
+        int el = 0, by = 0;
+        if (std::string(lamina::ggml_type_name((uint32_t) id)) != name || lamina::block_geometry((uint32_t) id, el, by))
+            off += " " + std::to_string(id);
+    }
+    check(off.empty(), "ggml's removed ids named, unsized" + (off.empty() ? "" : ", not:" + off));
 #ifdef LAMINA_GGUF_TEST_GGML
     // ggml's own table: each id it sizes, named and sized alike
     std::string differ;

@@ -76,6 +76,15 @@ struct GgmlType {
         TQP5 = 147,
         TQP6 = 148,
         TQP7 = 149,
+        // ids ggml has removed (ggml.h keeps them as comments): an old file's, named in messages, of no block size
+        Q4_2 = 4,
+        Q4_3 = 5,
+        Q4_0_4_4 = 31,
+        Q4_0_4_8 = 32,
+        Q4_0_8_8 = 33,
+        IQ4_NL_4_4 = 36,
+        IQ4_NL_4_8 = 37,
+        IQ4_NL_8_8 = 38,
     };
 };
 
@@ -127,6 +136,14 @@ inline const char* ggml_type_name(uint32_t t) {
         case GgmlType::TQP5: return "TQP5";
         case GgmlType::TQP6: return "TQP6";
         case GgmlType::TQP7: return "TQP7";
+        case GgmlType::Q4_2: return "Q4_2";
+        case GgmlType::Q4_3: return "Q4_3";
+        case GgmlType::Q4_0_4_4: return "Q4_0_4_4";
+        case GgmlType::Q4_0_4_8: return "Q4_0_4_8";
+        case GgmlType::Q4_0_8_8: return "Q4_0_8_8";
+        case GgmlType::IQ4_NL_4_4: return "IQ4_NL_4_4";
+        case GgmlType::IQ4_NL_4_8: return "IQ4_NL_4_8";
+        case GgmlType::IQ4_NL_8_8: return "IQ4_NL_8_8";
         default: return "?";
     }
 }
