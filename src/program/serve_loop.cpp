@@ -797,7 +797,6 @@ int ServeLoop::feed_prompt(Request& rq) {
     // prompt tokens through verify windows as wide as the verifier's: each window is committed whole, and the
     // draft layer catches up on the same cells (its drafts are not used, so its chain stops at the first)
     auto feed = [&](int64_t from, int64_t to) -> bool {
-        mtp.set_max_drafts(1);
         for (int64_t j = from; j < to;) {
             const int T = (int) std::min<int64_t>(W, to - j);
             for (int i = 0; i < T; ++i) dr.window[(size_t) i] = (int32_t) rq.ids[(size_t) (j + i)];
@@ -811,8 +810,8 @@ int ServeLoop::feed_prompt(Request& rq) {
             }
             if (!ver.commit(T, err, false)) return false;   // beside the draft
             for (int i = 0; i < T; ++i) dr.outv[(size_t) i] = (int32_t) rq.ids[(size_t) (j + i + 1)];
-            if ((use_mtp && !mtp.draft(T, dr.outv.data(), j, T - 1, dr.drafts.data(), err, rq.dprob.data(),
-                                       (float) o.spec_min_p)) ||
+            if ((use_mtp && mtp.draft({dr.outv.data(), j, T - 1, 1, (float) o.spec_min_p}, dr.drafts.data(),
+                                      rq.dprob.data(), err) < 0) ||
                 !ver.wait_commit(err))
                 return false;
             if (rq.track) pcache->set(j, rq.ids.data() + j, T);

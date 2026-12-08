@@ -844,7 +844,6 @@ int FlashEngine::load_drafter() {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
-        mtp.set_max_drafts(o.spec - 1);
     } else if (o.serve && !flash_next) {
         std::fprintf(stderr, "lamina: WARNING: no drafter (--no-mtp): every verify window holds one token, or prompt "
                              "lookup's drafts (--spec-lookup), and generation is slower\n");

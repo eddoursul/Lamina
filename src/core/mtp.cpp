@@ -1095,16 +1095,17 @@ void MtpDrafter::set_sampling(const lamina::kernels::SamplerParams& sp) {
     pass_min_p_ = -1.0f;   // the floors follow the temperature
 }
 
-bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err, float* probs,
-                       float min_p, int* n_drafts, int* n_kept) {
-    if (T < 1 || T > max_t_ || a < 0 || a >= T) {
-        err = "mtp: draft arguments out of range";
-        return false;
+int MtpDrafter::draft(const Round& r, int32_t* drafts, float* probs, std::string& err) {
+    const int64_t p = r.p;
+    const int a = r.a;
+    if (a < 0 || a >= max_t_) {
+        err = "mtp: a draft round's accepted row is out of range";
+        return -1;
     }
     // the accepted rows' K/V and row a's layer: no read reaches a cell past the one being drafted, and the chain or the
     // next round writes the rejected rows' cells first
-    T = a + 1;
-    if (!capture_round(T, err)) return false;
+    const int T = a + 1;
+    if (!capture_round(T, err)) return -1;
     const Clock::time_point t0 = Clock::now();
     const int64_t NH = g_->n_head;
     auto put = [&](int row, int64_t cell) {
@@ -1115,7 +1116,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         for (int64_t h = 0; h < NH; ++h) io_.pos.h[row * NH + h] = (int32_t) cell;
     };
     for (int t = 0; t < T; ++t) {
-        io_.tok.h[t] = tokens[t];
+        io_.tok.h[t] = r.tokens[t];
         put(t, p + t);
     }
     put(2 * max_t_ - 1, p + a);
@@ -1124,11 +1125,12 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (cudaGraphLaunch(round_exec_[T], cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
-        return false;
+        return -1;
     }
     // Whether draft j, of probability q under the layer, is kept.  A sampled request's draft is judged by its chance
     // to pass: chain step j drafts the token after cell p + a + j's, which its verify row draws with counter
     // p + a + j + 1 (row t of a window at pos0 draws Philox(seed, pos0 + t): Verifier::set_sampling).
+    const float min_p = r.min_p;
     if (pass_ && pass_min_p_ != min_p) {
         for (int j = 0; j < kDraftPassSteps; ++j) pass_floor_[j] = draft_pass_floor(j, min_p, pass_temperature_);
         pass_min_p_ = min_p;
@@ -1149,15 +1151,15 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     int n = 1, nk = kept ? 1 : 0;
     // the chain goes on past a kept draft; draft j's K/V goes to cell p + a + j, so near the context's end it stops
     // at the last cell
-    const int chain = (int) std::min<int64_t>(max_drafts_ > 0 ? std::min(max_drafts_, max_t_ - 1) : max_t_ - 1,
+    const int chain = (int) std::min<int64_t>(r.max_drafts > 0 ? std::min(r.max_drafts, max_t_ - 1) : max_t_ - 1,
                                               st_.max_cells - (p + a));
     for (int j = 1; j < chain && kept; ++j) {
-        if (!capture_step(j, err)) return false;
+        if (!capture_step(j, err)) return -1;
         put(max_t_ + j - 1, p + a + j);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (cudaGraphLaunch(step_exec_[j], cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
+            return -1;
         }
         drafts[j] = ((volatile int32_t*) io_.out.h)[j];
         kept = keeps(j, ((volatile float*) io_.prob.h)[j]);
@@ -1170,11 +1172,9 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         chances_[j] = 0.0f;
         if (probs) probs[j] = 0.0f;
     }
-    if (n_drafts) *n_drafts = n;
-    if (n_kept) *n_kept = nk;
     ms_draft += ms_since(t0);
     ++rounds;
-    return true;
+    return nk;
 }
 
 }   // namespace lamina::core

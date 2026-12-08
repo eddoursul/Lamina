@@ -102,12 +102,15 @@ DecodeRound::Step DecodeRound::step(std::string& err) {
         if (lk < S_) lk = 0;
         for (int j = 0; j < lk; ++j) ver_.ple_ahead(j + 1, ldrafts[(size_t) j]);
     }
-    mtp_.set_max_drafts(lk > 0 ? 1 : S_ - 1);
     if (fw)   // the draft layer catches up on the prompt tokens: each position's next token is the prompt's
         for (int i = 0; i < T - 1; ++i) outv[(size_t) i] = (int32_t) r_.first[i + 1];
-    const bool drafted = (eos || produced >= max_new || !use_mtp_ ||   // (no layer: kept stays 0)
-                          mtp_.draft(T, outv.data(), p, a, drafts.data(), err, r_.dprob, r_.min_p, nullptr, &kept)) &&
-                         ver_.wait_commit(err);
+    bool drafted = true;
+    if (!eos && produced < max_new && use_mtp_) {   // (no layer: kept stays 0)
+        const int k = mtp_.draft({outv.data(), p, a, lk > 0 ? 1 : S_ - 1, r_.min_p}, drafts.data(), r_.dprob, err);
+        drafted = k >= 0;
+        if (drafted) kept = k;
+    }
+    drafted = drafted && ver_.wait_commit(err);
     if (!drive_.join_adapt()) return failed(Fail::Adapt, false);
     if (!drafted) return failed(Fail::Draft, false);
     if (after_drafts && !after_drafts(T, a, eos, err)) return failed(Fail::Hook, false);

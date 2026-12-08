@@ -92,8 +92,6 @@ public:
               int64_t window = 32768);
     /// The prompt's length: the prompt's K/V skip the cells the attention window can never reach again.
     void set_prompt_len(int64_t n) { prompt_len_ = n; }
-    /// The draft chain stops after `n` drafts (0: max_t - 1).
-    void set_max_drafts(int n) { max_drafts_ = n; }
     /// The request's sampling.  A sampled one (a temperature above 0, no penalties) keeps its drafts by their chance
     /// to pass under the number each position is drawn with (core/draft_pass.hpp, `draft`'s `min_p`); the draft
     /// stays the layer's likeliest token.  LAMINA_DRAFT_PASS=0: by their probability, as a greedy request's.
@@ -113,16 +111,23 @@ public:
     bool bind(const WeightTable& wt, const NativeEmbed& embed, const NativeHead* head, const float* window_R,
               std::string& err);
 
-    /// One round of a window of T cells from `p` (rows = the window's final residuals, `tokens` = the window's
-    /// argmaxes: row t pairs R_{p+t} with the token at p+t+1): the catch-up over the cells up to the last accepted
-    /// row `a` (the rejected rows' cells are written by the draft chain or the next round before anything reads
-    /// them), then the draft chain from row a at cells p+a+1 ...
-    /// The chain goes on past a draft that is kept: one with at least the probability `min_p` under the draft layer
-    /// (`probs`), or in a sampled request (`set_sampling`) one whose chance to pass under its own number is at
-    /// least the chance a draft of probability `min_p` has under an average number.  `n_kept` counts them (the
-    /// next window's drafts), `n_drafts` the drafts made: one more, unless the chain reached its limit.
-    bool draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
-               float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr, int* n_kept = nullptr);
+    /// A draft round: the window at cell `p` (its rows the window's final residuals, `tokens` its argmaxes: row t pairs
+    /// R_{p+t} with the token at p+t+1), its last accepted row `a`, the chain's limit (0: max_t - 1) and the
+    /// probability a kept draft needs.
+    struct Round {
+        const int32_t* tokens = nullptr;
+        int64_t p = 0;
+        int a = 0;
+        int max_drafts = 0;
+        float min_p = 0.0f;
+    };
+    /// Round `r`: the catch-up over the cells up to row a (the rejected rows' cells are written by the draft chain or
+    /// the next round before anything reads them), then the draft chain from row a at cells p+a+1 ... into `drafts`
+    /// (their probabilities into `probs`, if given).  The chain goes on past a draft that is kept: one with at least
+    /// the probability `min_p` under the draft layer, or in a sampled request (`set_sampling`) one whose chance to
+    /// pass under its own number is at least the chance a draft of probability `min_p` has under an average number.
+    /// The drafts kept (the next window's), -1 with `err`.
+    int draft(const Round& r, int32_t* drafts, float* probs, std::string& err);
 
     /// The draft head's rows gathered from the main head now (before the main GPU keeps only part of it); `bind`
     /// then takes them as they are.  All of it or nothing: a call that fails keeps no part (the split head's setup
@@ -193,7 +198,7 @@ private:
     const NativeEmbed* embed_ = nullptr;
     const NativeHead* head_ = nullptr;
     const float* window_R_ = nullptr;
-    int max_t_ = 0, max_drafts_ = 0;
+    int max_t_ = 0;
     bool pass_ = false;   // a sampled request: the drafts' chances to pass (set_sampling)
     uint64_t pass_seed_ = 0;
     float pass_temperature_ = 0.0f;
