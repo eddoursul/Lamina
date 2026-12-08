@@ -66,7 +66,7 @@ struct VerifyRouterArgs {
     const int32_t* res = nullptr;   // verify_hit_plan's arguments; plan null: no plan
     const unsigned long long* slot_ptr = nullptr;
     int32_t* plan = nullptr;
-    int cap = 0, ptr_off = 0;
+    int cap = 0;                               // the plan block's entries (PlanLayout)
     unsigned* counter = nullptr;               // device, zero before the first launch (each launch leaves it so)
     int n_tok = 0, n_embd = 0, n_expert = 0;   // 1..8 tokens, a routing's experts, n_embd a multiple of 512
     int k = 10;                                // a token's picks

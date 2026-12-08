@@ -290,7 +290,7 @@ __global__ void __launch_bounds__(VR_THREADS) verify_router_kernel(VerifyRouterA
         *(volatile uint32_t*) a.seq = a.ring;
         *a.counter = 0u;   // for the next launch
     }
-    if (a.plan != nullptr) hit_plan_block(a.ids, TT * K, K, a.res, a.n_expert, a.slot_ptr, a.plan, a.cap, a.ptr_off);
+    if (a.plan != nullptr) hit_plan_block(a.ids, TT * K, K, a.res, a.n_expert, a.slot_ptr, a.plan, a.cap);
 }
 template <int NE>
 __global__ void __launch_bounds__(NE) bias_update(const float* __restrict__ logits, const float* __restrict__ predicted,

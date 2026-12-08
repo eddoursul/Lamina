@@ -247,8 +247,8 @@ __global__ void rebase_ptrs_kernel(unsigned long long* ptr, const int32_t* n, un
 
 __global__ void hit_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
                                 int n_expert, const unsigned long long* __restrict__ slot_ptr,
-                                int32_t* __restrict__ plan, int cap, int ptr_off) {
-    hit_plan_block(ids, n, k, res, n_expert, slot_ptr, plan, cap, ptr_off);
+                                int32_t* __restrict__ plan, int cap) {
+    hit_plan_block(ids, n, k, res, n_expert, slot_ptr, plan, cap);
 }
 
 __global__ void add_streams_broadcast_kernel(const float* __restrict__ h, const float* __restrict__ e,
@@ -342,12 +342,11 @@ void add_streams_broadcast(const float* h, const float* e, float* R, int64_t n_e
 }
 
 void verify_hit_plan(const int32_t* ids, int n, int k, const int32_t* res, int n_expert,
-                     const unsigned long long* slot_ptr, int32_t* plan, int64_t cap, int64_t ptr_off, void* stream) {
-    if (n < 1 || n > kHitPlanMax || n > cap || k < 1 || (ptr_off & 1) != 0) {
+                     const unsigned long long* slot_ptr, int32_t* plan, int64_t cap, void* stream) {
+    if (n < 1 || n > kHitPlanMax || n > cap || k < 1) {
         refuse("verify_hit_plan: invalid arguments");
     }
-    hit_plan_kernel<<<1, kHitPlanMax, 0, (cudaStream_t) stream>>>(ids, n, k, res, n_expert, slot_ptr, plan, (int) cap,
-                                                                  (int) ptr_off);
+    hit_plan_kernel<<<1, kHitPlanMax, 0, (cudaStream_t) stream>>>(ids, n, k, res, n_expert, slot_ptr, plan, (int) cap);
     check("verify_hit_plan");
 }
 

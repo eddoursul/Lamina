@@ -354,14 +354,10 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
         err = "verify: mapped staging allocation failed";
         return false;
     }
-    // A plan block, one per token group: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) |
-    // ptr2(cap u64) | start2(cap+1).  The main GPU's hits (`verify_hit_plan`, device) fill counts [groups, entries],
-    // start, dst, tok and ptr; the pool's PCIe share (mapped, `sink_`) counts [-, entries, groups], dst, tok, ptr2 and
-    // start2.
+    // a plan block a token group (PlanLayout): the main GPU's hits on the device, the pool's PCIe share mapped
     {
         const int64_t cap = (int64_t) (T * K);
-        plan_ptr_off_ = (4 + (cap + 1) + cap + cap + 1) & ~1ll;
-        plan_i32_ = (plan_ptr_off_ + 4 * cap + (cap + 1) + 2) & ~1ll;
+        plan_i32_ = lamina::kernels::PlanLayout{cap}.words();
         plan_stride_ = plan_i32_ + 16;
         if (!io_.plan.alloc((size_t) plan_i32_ * 4 * 2 + 64)) {
             err = "verify: mapped plan allocation failed";
@@ -993,7 +989,6 @@ bool Verifier::WindowRecorder::router(const FlashLayer& L, int grp, float* xm) {
     ra.slot_ptr = ver.slot_ptr_;
     ra.plan = hit_plan;
     ra.cap = (int) (MT * K);
-    ra.ptr_off = (int) ver.plan_ptr_off_;
     ra.counter = ver.ring_count_;
     ra.n_tok = n;
     ra.n_embd = (int) N;
@@ -1086,14 +1081,15 @@ bool Verifier::WindowRecorder::post(int64_t l, int grp) {
         const unsigned long long *ptr = nullptr, *ptr2 = nullptr;
     };
     auto plan_at = [&](const int32_t* pl) {
+        const PlanLayout at{capx};
         Plan p;
         p.counts = pl;
-        p.start = pl + 4;
-        p.dst = p.start + capx + 1;
-        p.tok = p.dst + capx;
-        p.ptr = (const unsigned long long*) (pl + ver.plan_ptr_off_);
-        p.ptr2 = p.ptr + capx;
-        p.start2 = pl + ver.plan_ptr_off_ + 4 * capx;
+        p.start = pl + at.start();
+        p.dst = pl + at.dst();
+        p.tok = pl + at.tok();
+        p.ptr = (const unsigned long long*) (pl + at.ptr());
+        p.ptr2 = (const unsigned long long*) (pl + at.ptr2());
+        p.start2 = pl + at.start2();
         return p;
     };
     float* hit_out = ver.hit_out_ + (size_t) tb * K * N;
@@ -1741,11 +1737,12 @@ void Verifier::ple_ahead(int t, int32_t token) {
 void Verifier::set_plan_slot(int grp) {
     const int64_t cap = sink_.cap;
     int32_t* base = io_.plan.h + (size_t) grp * (size_t) plan_i32_;
+    const lamina::kernels::PlanLayout at{cap};
     sink_.counts = base;
-    sink_.dst = base + 4 + cap + 1;
-    sink_.tok = sink_.dst + cap;
-    sink_.ptr2 = (unsigned long long*) (base + plan_ptr_off_) + cap;
-    sink_.start2 = base + plan_ptr_off_ + 4 * cap;
+    sink_.dst = base + at.dst();
+    sink_.tok = base + at.tok();
+    sink_.ptr2 = (unsigned long long*) (base + at.ptr2());
+    sink_.start2 = base + at.start2();
     const int64_t per = token_groups(last_t_).staging_blobs();
     sink_.staging =
         staging_ != nullptr ? (unsigned long long) (staging_ + (size_t) (grp * per) * hits_.layout->max_blob) : 0;

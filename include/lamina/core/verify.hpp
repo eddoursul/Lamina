@@ -350,8 +350,7 @@ private:
     FlagSet flag_sets_[2 * 64 * 2] = {};   // host-function arguments, one per (layer, group)
     static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);
     static void raise_flag(uint32_t* flag, uint32_t value);
-    int64_t plan_i32_ = 0, plan_ptr_off_ = 0, plan_stride_ = 0;   // a plan block's int32 words, its ptr field, the
-                                                                  // device blocks' stride (see `init`)
+    int64_t plan_i32_ = 0, plan_stride_ = 0;   // a plan block's int32 words (PlanLayout), the device blocks' stride
     int64_t res_words_ = 0;
     GpuPlanSink sink_;
     uint32_t cur_layer_ = 0;

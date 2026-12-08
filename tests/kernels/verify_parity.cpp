@@ -240,7 +240,8 @@ int test_gather_combine(std::mt19937& rng, cudaStream_t s) {
 // resident ones as groups of their entries in routing order
 int test_hit_plan(std::mt19937& rng, cudaStream_t s) {
     const int NE = 512, K = 10, slots = 300;
-    const int64_t cap = 8 * K, ptr_off = ((4 + (cap + 1) + 2 * cap) + 1) & ~1ll, words = ptr_off + 2 * cap;
+    const lamina::kernels::PlanLayout at{8 * K};
+    const int64_t cap = at.cap, words = at.ptr2();
     std::vector<unsigned long long> slot_ptr(slots);
     for (int i = 0; i < slots; ++i) slot_ptr[(size_t) i] = 0x700000000ull + (unsigned long long) i * 1382400ull;
     unsigned long long* d_sp = dev<unsigned long long>(slots);
@@ -291,20 +292,19 @@ int test_hit_plan(std::mt19937& rng, cudaStream_t s) {
             up(d_ids, ids);
             up(d_res, res);
             check(cudaMemset(d_plan, 0xff, (size_t) words * 4), "memset");
-            lamina::kernels::verify_hit_plan(d_ids, n, K, d_res, NE, d_sp, d_plan, cap, ptr_off, s);
+            lamina::kernels::verify_hit_plan(d_ids, n, K, d_res, NE, d_sp, d_plan, cap, s);
             check(cudaStreamSynchronize(s), "hit plan");
             const std::vector<int32_t> pl = down(d_plan, (size_t) words);
             const int groups = (int) ptr.size(), entries = (int) dst.size();
             bool ok = pl[0] == groups && pl[1] == entries;
-            for (int q = 0; ok && q <= groups; ++q) ok = pl[(size_t) (4 + q)] == start[(size_t) q];
+            for (int q = 0; ok && q <= groups; ++q) ok = pl[(size_t) (at.start() + q)] == start[(size_t) q];
             for (int q = 0; ok && q < groups; ++q) {
                 unsigned long long p;
-                std::memcpy(&p, &pl[(size_t) (ptr_off + 2 * q)], 8);
+                std::memcpy(&p, &pl[(size_t) (at.ptr() + 2 * q)], 8);
                 ok = p == ptr[(size_t) q];
             }
             for (int q = 0; ok && q < entries; ++q)
-                ok = pl[(size_t) (4 + cap + 1 + q)] == dst[(size_t) q] &&
-                     pl[(size_t) (4 + 2 * cap + 1 + q)] == tok[(size_t) q];
+                ok = pl[(size_t) (at.dst() + q)] == dst[(size_t) q] && pl[(size_t) (at.tok() + q)] == tok[(size_t) q];
             if (!ok) {
                 std::fprintf(stderr, "hit_plan: n_tok %d rep %d: groups %d/%d entries %d/%d\n", n_tok, rep, pl[0],
                              groups, pl[1], entries);
@@ -400,7 +400,8 @@ int test_router_multi(std::mt19937& rng, cudaStream_t s) {
 // qwen35 path's native_router_topk (256 / 8), native_router_route_multi (another)
 int test_verify_router(std::mt19937& rng, cudaStream_t s, int N = 2560, int NE = 512, int K = 10) {
     const int slots = 300;
-    const int64_t cap = 8 * K, ptr_off = ((4 + (cap + 1) + 2 * cap) + 1) & ~1ll, words = ptr_off + 4 * cap + 2;
+    const lamina::kernels::PlanLayout at{8 * K};
+    const int64_t cap = at.cap, words = at.words();
     std::vector<uint16_t> w((size_t) NE * N);
     std::normal_distribution<float> nd(0.0f, 0.05f);
     for (auto& v : w) {
@@ -459,7 +460,7 @@ int test_verify_router(std::mt19937& rng, cudaStream_t s, int N = 2560, int NE =
             else lamina::kernels::native_router_route_multi(d_logits[0], d_ids[0], d_wts[0], NE, K, n_tok, s);
             lamina::kernels::doorbell_publish(d_x, d_ids[0], d_wts[0], (int64_t) n_tok * N, (int64_t) n_tok * K, m_x[0],
                                               m_ids[0], m_w[0], m_seq[0], s);
-            lamina::kernels::verify_hit_plan(d_ids[0], n_tok * K, K, d_res, NE, d_sp, d_plan[0], cap, ptr_off, s);
+            lamina::kernels::verify_hit_plan(d_ids[0], n_tok * K, K, d_res, NE, d_sp, d_plan[0], cap, s);
             lamina::kernels::VerifyRouterArgs a;
             a.x = d_x;
             a.w = d_w;
@@ -475,7 +476,6 @@ int test_verify_router(std::mt19937& rng, cudaStream_t s, int N = 2560, int NE =
             a.slot_ptr = d_sp;
             a.plan = d_plan[1];
             a.cap = (int) cap;
-            a.ptr_off = (int) ptr_off;
             a.counter = d_counter;
             a.n_tok = n_tok;
             a.n_embd = N;

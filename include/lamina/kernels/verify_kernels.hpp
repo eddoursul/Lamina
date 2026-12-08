@@ -17,9 +17,32 @@
 
 #include <cstdint>
 
+#if defined(__CUDACC__)
+#define LAMINA_PLAN_HD __host__ __device__
+#else
+#define LAMINA_PLAN_HD
+#endif
+
 namespace lamina::kernels {
 
 inline constexpr int kVerifyMaxT = kMmvqMaxCols;
+
+/// A verify window's plan block (one a token group) for `cap` entries (the window's T x k), its fields' offsets in
+/// int32 words: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1),
+/// the u64 arrays 8-byte aligned.  The main GPU's hits (the router's plan, verify_hit_plan) fill counts [groups,
+/// entries], start, dst, tok and ptr; the pool's PCIe share (core::GpuPlanSink) counts [-, entries, groups], dst, tok,
+/// ptr2 and start2.
+struct PlanLayout {
+    int64_t cap;
+    LAMINA_PLAN_HD constexpr int64_t start() const { return 4; }
+    LAMINA_PLAN_HD constexpr int64_t dst() const { return start() + cap + 1; }
+    LAMINA_PLAN_HD constexpr int64_t tok() const { return dst() + cap; }
+    LAMINA_PLAN_HD constexpr int64_t ptr() const { return (tok() + cap + 1) & ~1ll; }
+    LAMINA_PLAN_HD constexpr int64_t ptr2() const { return ptr() + 2 * cap; }
+    LAMINA_PLAN_HD constexpr int64_t start2() const { return ptr() + 4 * cap; }
+    /// The block's words (an even count)
+    LAMINA_PLAN_HD constexpr int64_t words() const { return (start2() + cap + 1 + 2) & ~1ll; }
+};
 
 /// For token t of T: the 4-tap conv over [history(3) | qkv_0 .. qkv_t] -> SiLU -> L2 norm of the q/k heads -> h[t].
 /// The history [channel][3], oldest first; conv_w [channel][4] (ggml's ne = [4, channels]), tap 0 on the oldest entry;
@@ -82,10 +105,9 @@ void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64
 /// The main GPU's share of a verify window's layer, decided on the device: the entries of `ids` (n = tokens * k,
 /// n <= 128) whose expert its VRAM tier holds (`res[e]` = slot, else < 0; `slot_ptr[slot]` = the slot's address).  One
 /// group per distinct resident expert, in the order of their first entries, its entries in routing order; written in
-/// the plan block's layout (`Verifier`): counts [groups, entries, 0, 0] | start (cap + 1) | dst (cap) | tok (cap) |
-/// ptr (cap u64, at int32 offset `ptr_off`).
+/// PlanLayout{cap}'s fields: counts [groups, entries, 0, 0], start, dst, tok and ptr.
 void verify_hit_plan(const int32_t* ids, int n, int k, const int32_t* res, int n_expert,
-                     const unsigned long long* slot_ptr, int32_t* plan, int64_t cap, int64_t ptr_off, void* stream);
+                     const unsigned long long* slot_ptr, int32_t* plan, int64_t cap, void* stream);
 
 // ---- the MTP draft layer (src/core/mtp.cpp)
 /// R[t][c][:] = h[t][c][:] + e[t][:]  (the embedding branch added to every stream).
