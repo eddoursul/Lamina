@@ -123,8 +123,9 @@ private:
     void check(const std::vector<int>& devices, bool again);
 };
 
-/// The check's process: `PROGRAM --peer-probe BUS BUS [...]`, which lamina and lamina-engine answer before anything
-/// else: every two of the cards checked, check_line's lines, then "done"; 0 (1: unreadable arguments).
+/// The check's process: `PROGRAM --peer-probe A B [A B ...]`, each two bus ids a pair, which lamina and lamina-engine
+/// answer before anything else: those pairs checked, check_line's lines (a pair's I and J its places on the line),
+/// then "done"; 0 (1: unreadable arguments).
 int peer_probe_main(int argc, char** argv);
 /// That this program answers --peer-probe (its main calls peer_probe_main first): the checks run in a child process.
 void peer_probe_answered(bool yes);

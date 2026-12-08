@@ -15,7 +15,6 @@
 #include <filesystem>
 #include <map>
 #include <mutex>
-#include <set>
 #include <sstream>
 
 #include "lamina/core/boot_cache.hpp"
@@ -151,9 +150,12 @@ bool copy_right(const Side& from, const Side& to, std::vector<uint32_t>& out, st
     return err == cudaSuccess && std::memcmp(out.data(), back.data(), kPeerLarge) == 0;
 }
 
-// Every two of `devs` (in bus order; -1: a card the process cannot find) checked, in the order (0,1), (0,2), ..,
-// (1,2), ..: each setting the cards offer applied in turn, its copies checked both ways and timed.
-std::vector<PeerCheck> check_cards(const std::vector<int>& devs) {
+// Two cards by their places in a list of cards
+using Places = std::pair<size_t, size_t>;
+
+// The pairs `pairs` of `devs` (-1: a card the process cannot find) checked, in their order: each setting the cards
+// offer applied in turn, its copies checked both ways and timed.
+std::vector<PeerCheck> check_cards(const std::vector<int>& devs, const std::vector<Places>& pairs) {
     const size_t n = devs.size();
     std::vector<Side> side(n);
     std::vector<std::string> lost(n);
@@ -185,56 +187,54 @@ std::vector<PeerCheck> check_cards(const std::vector<int>& devs) {
     const auto w0 = Clock::now();
     while (wake == cudaSuccess && std::chrono::duration<double>(Clock::now() - w0).count() < 0.4) {
         bool any = false;
-        for (size_t i = 0; i < n; ++i)
-            for (size_t j = i + 1; j < n && wake == cudaSuccess; ++j)
-                if (ok(i) && ok(j)) {
-                    any = true;
-                    (void) best_time(side[i], side[j], kPeerLarge, 0, false, wake);
-                }
+        for (const auto& [i, j] : pairs)
+            if (wake == cudaSuccess && ok(i) && ok(j)) {
+                any = true;
+                (void) best_time(side[i], side[j], kPeerLarge, 0, false, wake);
+            }
         if (!any) break;
     }
     (void) cudaGetLastError();
     std::vector<uint32_t> out(kPeerLarge / 4), back(kPeerLarge / 4);
     std::vector<PeerCheck> checks;
-    for (size_t i = 0; i < n; ++i)
-        for (size_t j = i + 1; j < n; ++j) {
-            PeerCheck c;
-            if (!ok(i) || !ok(j)) {   // (nothing of the pair tried)
-                c.why = !ok(i) ? lost[i] : lost[j];
-                c.retry = true;
-                checks.push_back(c);
-                continue;
-            }
-            int ab = 0, ba = 0;
-            if (cudaDeviceCanAccessPeer(&ab, devs[i], devs[j]) != cudaSuccess) ab = 0;
-            if (cudaDeviceCanAccessPeer(&ba, devs[j], devs[i]) != cudaSuccess) ba = 0;
-            (void) cudaGetLastError();
-            c.offered[1] = ab != 0;
-            c.offered[2] = ba != 0;
-            c.offered[3] = ab != 0 && ba != 0;
-            cudaError_t err = cudaSuccess;
-            for (int s = 0; s < 4 && err == cudaSuccess; ++s) {
-                if (!c.offered[s]) continue;
-                err = apply(devs[i], devs[j], kSettings[s]);
-                const uint32_t salt = 0x9E3779B9u * (uint32_t) (s + 1);
-                const bool there = err == cudaSuccess && copy_right(side[i], side[j], out, back, salt, err);
-                const bool back_too = err == cudaSuccess && copy_right(side[j], side[i], out, back, ~salt, err);
-                c.right[s] = there && back_too;
-                for (int k = 0; k < 2 && err == cudaSuccess; ++k) {
-                    const Side& from = k == 0 ? side[i] : side[j];
-                    const Side& to = k == 0 ? side[j] : side[i];
-                    c.t[s][k][0] = best_time(from, to, kPeerSmall, 20, false, err);
-                    c.t[s][k][1] = best_time(from, to, kPeerLarge, 3, true, err);
-                }
-            }
-            const cudaError_t off = apply(devs[i], devs[j], PeerAccess::none);
-            const cudaError_t e = err != cudaSuccess ? err : off;
-            c.done = e == cudaSuccess;
-            c.retry = e == cudaErrorMemoryAllocation;
-            if (!c.done) c.why = std::string("CUDA: ") + cudaGetErrorString(e);
-            (void) cudaGetLastError();
+    for (const auto& [i, j] : pairs) {
+        PeerCheck c;
+        if (!ok(i) || !ok(j)) {   // (nothing of the pair tried)
+            c.why = !ok(i) ? lost[i] : lost[j];
+            c.retry = true;
             checks.push_back(c);
+            continue;
         }
+        int ab = 0, ba = 0;
+        if (cudaDeviceCanAccessPeer(&ab, devs[i], devs[j]) != cudaSuccess) ab = 0;
+        if (cudaDeviceCanAccessPeer(&ba, devs[j], devs[i]) != cudaSuccess) ba = 0;
+        (void) cudaGetLastError();
+        c.offered[1] = ab != 0;
+        c.offered[2] = ba != 0;
+        c.offered[3] = ab != 0 && ba != 0;
+        cudaError_t err = cudaSuccess;
+        for (int s = 0; s < 4 && err == cudaSuccess; ++s) {
+            if (!c.offered[s]) continue;
+            err = apply(devs[i], devs[j], kSettings[s]);
+            const uint32_t salt = 0x9E3779B9u * (uint32_t) (s + 1);
+            const bool there = err == cudaSuccess && copy_right(side[i], side[j], out, back, salt, err);
+            const bool back_too = err == cudaSuccess && copy_right(side[j], side[i], out, back, ~salt, err);
+            c.right[s] = there && back_too;
+            for (int k = 0; k < 2 && err == cudaSuccess; ++k) {
+                const Side& from = k == 0 ? side[i] : side[j];
+                const Side& to = k == 0 ? side[j] : side[i];
+                c.t[s][k][0] = best_time(from, to, kPeerSmall, 20, false, err);
+                c.t[s][k][1] = best_time(from, to, kPeerLarge, 3, true, err);
+            }
+        }
+        const cudaError_t off = apply(devs[i], devs[j], PeerAccess::none);
+        const cudaError_t e = err != cudaSuccess ? err : off;
+        c.done = e == cudaSuccess;
+        c.retry = e == cudaErrorMemoryAllocation;
+        if (!c.done) c.why = std::string("CUDA: ") + cudaGetErrorString(e);
+        (void) cudaGetLastError();
+        checks.push_back(c);
+    }
     for (Side& s : side) {
         if (s.dev < 0) continue;
         (void) cudaSetDevice(s.dev);
@@ -297,30 +297,48 @@ void write_cache(const std::string& key, const std::map<BusPair, PeerCheck>& che
     boot_cache_write(cache_file(), key, keep, lines);
 }
 
-// The checks of the cards at `buses` (sorted, distinct): a child process (this program's --peer-probe) where the
-// program answers it, else this process; every two of them, by bus ids
-std::map<BusPair, PeerCheck> run_checks(const std::vector<std::string>& buses) {
-    std::map<BusPair, PeerCheck> out;
-    const size_t n = buses.size();
-    auto each_pair = [&](auto&& f) {
-        size_t at = 0;
-        for (size_t i = 0; i < n; ++i)
-            for (size_t j = i + 1; j < n; ++j) f(i, j, at++);
+// The cards of `pairs` (their bus ids, sorted, distinct), each pair's places among them into `at`
+std::vector<std::string> cards_of(const std::vector<BusPair>& pairs, std::vector<Places>& at) {
+    std::vector<std::string> buses;
+    for (const BusPair& p : pairs) buses.push_back(p.first), buses.push_back(p.second);
+    std::sort(buses.begin(), buses.end());
+    buses.erase(std::unique(buses.begin(), buses.end()), buses.end());
+    auto place = [&](const std::string& b) {
+        return (size_t) (std::lower_bound(buses.begin(), buses.end(), b) - buses.begin());
     };
+    at.clear();
+    for (const BusPair& p : pairs) at.push_back({place(p.first), place(p.second)});
+    return buses;
+}
+
+// The CUDA ordinals of the cards at `buses` (-1: one the process cannot find)
+std::vector<int> devices_at(const std::vector<std::string>& buses) {
+    std::vector<int> devs;
+    for (const std::string& b : buses) {
+        int d = -1;
+        if (cudaDeviceGetByPCIBusId(&d, b.c_str()) != cudaSuccess) d = -1;
+        devs.push_back(d);
+    }
+    (void) cudaGetLastError();
+    return devs;
+}
+
+// The checks of `pairs` (each the lower bus id first), those alone: a child process (this program's --peer-probe)
+// where the program answers it, else this process
+std::map<BusPair, PeerCheck> run_checks(const std::vector<BusPair>& pairs) {
+    std::map<BusPair, PeerCheck> out;
     const std::string self = g_answered.load() ? platform::self_program() : std::string();
     if (self.empty()) {   // in this process, the current device kept
         const OnDevice keep(-1);
-        std::vector<int> devs;
-        for (const std::string& b : buses) {
-            int d = -1;
-            if (cudaDeviceGetByPCIBusId(&d, b.c_str()) != cudaSuccess) d = -1;
-            devs.push_back(d);
-        }
-        (void) cudaGetLastError();
-        const std::vector<PeerCheck> c = check_cards(devs);
-        each_pair([&](size_t i, size_t j, size_t at) { out[{buses[i], buses[j]}] = c[at]; });
+        std::vector<Places> at;
+        const std::vector<PeerCheck> c = check_cards(devices_at(cards_of(pairs, at)), at);
+        for (size_t k = 0; k < pairs.size(); ++k) out[pairs[k]] = c[k];
         return out;
     }
+    // the probe's line: each pair's bus ids, the lines naming a pair by their places on it (2k, 2k + 1)
+    std::vector<std::string> buses;
+    for (const BusPair& p : pairs) buses.push_back(p.first), buses.push_back(p.second);
+    const size_t n = buses.size();
     std::vector<std::string> args{"--peer-probe"};
     args.insert(args.end(), buses.begin(), buses.end());
     std::string text, why;
@@ -356,14 +374,14 @@ std::map<BusPair, PeerCheck> run_checks(const std::vector<std::string>& buses) {
     const std::string failed =
         rc != 0 || !done ? (!why.empty() ? why : "its process ended (" + std::to_string(rc) + ") before its end")
                          : std::string();
-    each_pair([&](size_t i, size_t j, size_t) {
-        PeerCheck c = got.count({buses[i], buses[j]}) ? got[{buses[i], buses[j]}] : PeerCheck{};
+    for (const BusPair& p : pairs) {
+        PeerCheck c = got.count(p) ? got[p] : PeerCheck{};
         if (!failed.empty() && c.why.empty()) {
             c.done = false;
             c.why = "the check's process: " + failed;
         }
-        out[{buses[i], buses[j]}] = c;
-    });
+        out[p] = c;
+    }
     return out;
 }
 
@@ -466,7 +484,6 @@ void PeerLinks::check(const std::vector<int>& devices, bool again) {
     State& s = state();
     const std::lock_guard<std::mutex> lk(s.mu);
     const std::vector<GpuInfo> gpus = list_gpus();
-    std::set<std::string> want;
     std::vector<BusPair> missing;
     for (size_t i = 0; i < devices.size(); ++i)
         for (size_t j = i + 1; j < devices.size(); ++j) {
@@ -487,20 +504,16 @@ void PeerLinks::check(const std::vector<int>& devices, bool again) {
     if (missing.empty()) return;
     const std::string key = boot_key();
     const std::map<BusPair, PeerCheck> cached = read_cache(key);
+    std::vector<BusPair> probe;   // (the pairs the cache lacks, no other pair of their cards)
     for (const BusPair& p : missing) {
-        if (const auto it = cached.find(p); it != cached.end()) {
-            s.checks[p] = it->second;
-        } else {
-            want.insert(p.first);
-            want.insert(p.second);
-        }
+        if (const auto it = cached.find(p); it != cached.end()) s.checks[p] = it->second;
+        else probe.push_back(p);
     }
-    if (want.empty()) return;
-    const std::vector<std::string> buses(want.begin(), want.end());
+    if (probe.empty()) return;
     const auto t0 = Clock::now();
-    const std::map<BusPair, PeerCheck> fresh = run_checks(buses);
-    std::fprintf(stderr, "lamina: peer access between %zu GPUs checked in %.2f s%s\n", buses.size(),
-                 std::chrono::duration<double>(Clock::now() - t0).count(),
+    const std::map<BusPair, PeerCheck> fresh = run_checks(probe);
+    std::fprintf(stderr, "lamina: peer access of %zu pair%s of GPUs checked in %.2f s%s\n", probe.size(),
+                 probe.size() == 1 ? "" : "s", std::chrono::duration<double>(Clock::now() - t0).count(),
                  g_answered.load() ? " (a process of its own)" : "");
     for (const auto& [p, c] : fresh) s.checks[p] = c;
     write_cache(key, fresh);
@@ -635,7 +648,10 @@ std::vector<std::string> PeerLinks::describe(const std::vector<std::string>& bus
     for (const auto& c : cards) buses.push_back(c.first);
     std::vector<std::string> out;
     if (buses.size() < 2) return out;
-    const std::map<BusPair, PeerCheck> fresh = run_checks(buses);
+    std::vector<BusPair> pairs;   // (every two of them)
+    for (size_t i = 0; i < buses.size(); ++i)
+        for (size_t j = i + 1; j < buses.size(); ++j) pairs.push_back({buses[i], buses[j]});
+    const std::map<BusPair, PeerCheck> fresh = run_checks(pairs);
     write_cache(boot_key(), fresh);
     const bool made[2] = {true, true};
     for (size_t i = 0; i < cards.size(); ++i)
@@ -674,28 +690,23 @@ void peer_probe_answered(bool yes) { g_answered.store(yes); }
 int peer_probe_main(int argc, char** argv) {
     // every kernel of this program loaded only if a launch asks for it: the check launches none
     platform::set_env("CUDA_MODULE_LOADING", "LAZY");
-    std::vector<int> devs;
-    for (int i = 2; i < argc; ++i) {
-        int d = -1;
-        if (cudaDeviceGetByPCIBusId(&d, bus_key(argv[i]).c_str()) != cudaSuccess) d = -1;
-        (void) cudaGetLastError();
-        devs.push_back(d);
-    }
-    if (devs.size() < 2) {
-        std::fprintf(stderr, "lamina: --peer-probe BUS BUS [...]: two cards or more\n");
+    if (argc < 4 || (argc - 2) % 2 != 0) {
+        std::fprintf(stderr, "lamina: --peer-probe A B [A B ...]: pairs of cards, by their bus ids\n");
         return 1;
     }
-    const std::vector<PeerCheck> checks = check_cards(devs);
-    size_t at = 0;
-    for (size_t i = 0; i < devs.size(); ++i)
-        for (size_t j = i + 1; j < devs.size(); ++j) {
-            const PeerCheck& c = checks[at++];
-            if (!c.done) {
-                std::printf("%s %zu %zu %s\n", c.retry ? kRetryLine : kFailLine, i, j, c.why.c_str());
-                continue;
-            }
-            for (int s = 0; s < 4; ++s) std::printf("%s%s\n", kPeerLine, check_line((int) i, (int) j, c, s).c_str());
+    std::vector<BusPair> pairs;
+    for (int i = 2; i + 1 < argc; i += 2) pairs.push_back({bus_key(argv[i]), bus_key(argv[i + 1])});
+    std::vector<Places> at;
+    const std::vector<PeerCheck> checks = check_cards(devices_at(cards_of(pairs, at)), at);
+    for (size_t k = 0; k < pairs.size(); ++k) {
+        const PeerCheck& c = checks[k];
+        const size_t i = 2 * k, j = 2 * k + 1;   // (the pair's places on the line)
+        if (!c.done) {
+            std::printf("%s %zu %zu %s\n", c.retry ? kRetryLine : kFailLine, i, j, c.why.c_str());
+            continue;
         }
+        for (int s = 0; s < 4; ++s) std::printf("%s%s\n", kPeerLine, check_line((int) i, (int) j, c, s).c_str());
+    }
     std::printf("%s\n", kDoneLine);
     std::fflush(stdout);
     return 0;
