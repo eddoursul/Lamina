@@ -14,7 +14,10 @@ DecodeRound::DecodeRound(lamina::core::Verifier& ver, lamina::core::MtpDrafter& 
       eos_ids_(eos_ids), W_(o.max_window()), S_(o.spec), spec_lookup_(o.spec_lookup), adapt_every_(adapt_every),
       max_context_(max_context), use_mtp_(use_mtp) {}
 
-DecodeRound::~DecodeRound() { mtp_.on_draft = nullptr; }
+DecodeRound::~DecodeRound() {
+    drive_.join_adapt();
+    mtp_.on_draft = nullptr;
+}
 
 void DecodeRound::begin(int64_t p0, int32_t x0, int64_t max_out, const DecodeRules& r) {
     p = p0;
