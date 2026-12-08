@@ -507,8 +507,15 @@ void ExpertRunner::set_peer(const uint16_t* input, uint16_t* sums) {
     bool ok = m.px_in.create(cudaStreamNonBlocking, greatest) && m.px_out.create(cudaStreamNonBlocking, greatest) &&
               core::create_events(m.in_ev, pieces, cudaEventDisableTiming) &&
               core::create_events(m.sum_ev, pieces, cudaEventDisableTiming);
-    while (ok && m.piece_ev.size() < pieces) ok = m.piece_ev.emplace_back().create(cudaEventDisableTiming);
-    if (!ok) {   // (through host memory, as without peer access)
+    while (ok && m.piece_ev.size() < pieces) {
+        ok = m.piece_ev.emplace_back().create(cudaEventDisableTiming);
+        if (!ok) m.piece_ev.pop_back();
+    }
+    if (!ok) {   // through host memory, as without peer access; nothing of it kept (px_in: made in full)
+        m.px_in.reset();
+        m.px_out.reset();
+        m.in_ev.clear();
+        m.sum_ev.clear();
         m.peer_in = nullptr;
         m.peer_sum = nullptr;
     }
