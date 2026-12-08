@@ -142,8 +142,8 @@ std::vector<DenseWant> dense_wants(const ModelGeometry& g) {
 }
 
 /// The rows of `t` (its payload at `src`), columns [c0, c0 + cols) of each, in `kind`'s form into `out`: "q8_0" (ggml's
-/// quantize_row_q8_0_ref rounding), "bf16" (to nearest even) or "f32"; a row at a time on kUploadThreads threads. False
-/// for a type read_floats does not read.
+/// quantize_row_q8_0_ref rounding; a Q8_0 tensor's blocks as stored), "bf16" (to nearest even) or "f32"; a row at a
+/// time on kUploadThreads threads.  False for a type read_floats does not read.
 bool convert_rows(const TensorInfo& t, const uint8_t* src, const std::string& kind, int64_t c0, int64_t cols,
                   std::vector<uint8_t>& out) {
     if (!floats_readable(t.type)) return false;
@@ -153,10 +153,16 @@ bool convert_rows(const TensorInfo& t, const uint8_t* src, const std::string& ki
                              : kind == "bf16" ? (uint64_t) cols * 2
                                               : (uint64_t) cols * sizeof(float);
     out.resize((size_t) (out_row * (uint64_t) rows));
+    const bool as_stored = kind == "q8_0" && t.type == GgmlType::Q8_0;   // its blocks as they are
     std::atomic<int64_t> next{0};
     lamina::platform::run_workers(std::min<size_t>(kUploadThreads, (size_t) rows), [&] {
-        std::vector<float> x((size_t) width);
+        std::vector<float> x(as_stored ? 0 : (size_t) width);
         for (int64_t r = next++; r < rows; r = next++) {
+            if (as_stored) {
+                std::memcpy(out.data() + (uint64_t) r * out_row,
+                            src + (uint64_t) r * in_row + (uint64_t) (c0 / 32) * kQ8_0Bytes, (size_t) out_row);
+                continue;
+            }
             read_floats(t.type, src + (uint64_t) r * in_row, x.size(), x.data());
             const float* v = x.data() + c0;
             uint8_t* o = out.data() + (uint64_t) r * out_row;
@@ -549,7 +555,7 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
         data = m->shard(s).tensor_data(*t);
         return t;
     };
-    // `t`'s rows (cols of each from `c0`) converted to `kind` (its values read only here: one kept as stored is not)
+    // `t`'s rows (cols of each from `c0`) in `kind`'s form (convert_rows)
     auto put = [&](const char* name, const char* kind, const TensorInfo& t, const uint8_t* data, int64_t c0,
                    int64_t cols) {
         std::vector<uint8_t> bytes;
@@ -560,17 +566,6 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
         own.push_back(std::move(bytes));
         in.push_back(
             {name, kind, t.shape.size() > 1 ? (int64_t) t.shape[1] : 1, cols, own.back().data(), own.back().size()});
-        return true;
-    };
-    // a projection stored as Q8_0: its rows' blocks as they are (cols of each row from `c0`)
-    auto put_q8 = [&](const char* name, const TensorInfo& t, const uint8_t* d, int64_t c0, int64_t cols) {
-        const uint64_t row = t.shape[0] / 32 * kQ8_0Bytes, rows = t.shape.size() > 1 ? t.shape[1] : 1;
-        const uint64_t out_row = (uint64_t) (cols / 32) * kQ8_0Bytes;
-        std::vector<uint8_t> bytes((size_t) (rows * out_row));
-        for (uint64_t r = 0; r < rows; ++r)
-            std::memcpy(bytes.data() + r * out_row, d + r * row + (uint64_t) (c0 / 32) * kQ8_0Bytes, (size_t) out_row);
-        own.push_back(std::move(bytes));
-        in.push_back({name, "q8_0", (int64_t) rows, cols, own.back().data(), own.back().size()});
         return true;
     };
     // eh_proj [2 n_embd, n_embd] -> fc_embedding, fc_hidden [n_embd, n_embd]
@@ -584,9 +579,7 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
                 "mtp: " + b + "nextn.eh_proj.weight is not [" + std::to_string(2 * N) + ", " + std::to_string(N) + "]";
             return false;
         }
-        const bool q8 = t->type == GgmlType::Q8_0;
-        if (!(q8 ? put_q8("fc_embedding.weight", *t, d, 0, N) : put("fc_embedding.weight", "q8_0", *t, d, 0, N)) ||
-            !(q8 ? put_q8("fc_hidden.weight", *t, d, N, N) : put("fc_hidden.weight", "q8_0", *t, d, N, N)))
+        if (!put("fc_embedding.weight", "q8_0", *t, d, 0, N) || !put("fc_hidden.weight", "q8_0", *t, d, N, N))
             return false;
     }
     for (const DenseWant& x : dense_wants(g)) {
@@ -599,9 +592,7 @@ bool MtpDrafter::load_nextn(const std::string& path, const ModelGeometry& g, uin
             err = "mtp: " + b + x.nextn + "'s rows are not whole Q8_0 blocks";
             return false;
         }
-        if (!(std::string(x.kind) == "q8_0" && t->type == GgmlType::Q8_0 ? put_q8(x.name, *t, d, 0, cols)
-                                                                         : put(x.name, x.kind, *t, d, 0, cols)))
-            return false;
+        if (!put(x.name, x.kind, *t, d, 0, cols)) return false;
     }
     if (!put_dense(in, dense_bytes, err)) return false;
     own.clear();
