@@ -3,6 +3,7 @@
 
 #include "lamina/core/boot_cache.hpp"
 #include "lamina/core/cuda_fault.hpp"
+#include "lamina/core/cuda_host.hpp"
 #include "lamina/platform/notice.hpp"
 #include "lamina/platform/text.hpp"
 
@@ -329,7 +330,7 @@ int find_gpu(const std::vector<GpuInfo>& gpus, const std::string& spec_in, std::
         const cudaError_t e = cudaGetDeviceCount(&n);
         (void) cudaGetLastError();
         why = "no CUDA device is visible";
-        if (e != cudaSuccess) why += std::string(" (") + cudaGetErrorString(e) + ")";
+        if (e != cudaSuccess) why += std::string(" (") + cuda_error_text(e) + ")";
         if (e == cudaErrorInsufficientDriver)
             why += ": install an NVIDIA driver for CUDA " + std::to_string(CUDART_VERSION / 1000) + " or newer";
         return -1;

@@ -1,6 +1,6 @@
 // include/lamina/core/cuda_host.hpp - host-side helpers the engine's parts share: a GPU current for one scope, a CUDA
-// call that may fail, a driver API function without the driver library, mapped host memory, a bump allocator over one
-// buffer, milliseconds on the steady clock.
+// call that may fail, an error's text without the driver, a driver API function without the driver library, mapped
+// host memory, a bump allocator over one buffer, milliseconds on the steady clock.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -35,6 +35,13 @@ inline bool soft(cudaError_t e) {
     if (e == cudaSuccess) return true;
     (void) cudaGetLastError();
     return false;
+}
+
+/// cudaGetErrorString's text for `e`, never null.  The Windows static runtime takes its texts from the NVIDIA driver
+/// and returns null for every error where it could load none: a message made before any GPU has answered uses this.
+inline const char* cuda_error_text(cudaError_t e) {
+    const char* s = cudaGetErrorString(e);
+    return s != nullptr ? s : "the NVIDIA driver could not be loaded";
 }
 
 /// The driver ABI the driver's functions are asked for (CUDA 12.0's): the runtime finds them in the driver it runs on
