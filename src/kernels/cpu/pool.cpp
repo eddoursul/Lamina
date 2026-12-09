@@ -621,21 +621,22 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
 void ExpertPool::native_gu_part(int e, int r0, int r1) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     if (q2_native_kernels(nfmt_->gu_type, nfmt_->n_embd) && nfmt_->act == 0 && mjobs_[e].act[0] != nullptr) {
-        // a native Q2_0 pack whose jobs carry the Q2_0 kernels' activations (expert_source's, of the compiled shapes:
-        // n_ff at most FF): gate and up rows on the Q2_0 kernels, then SwiGLU.  Jobs with the native activations
-        // alone (MissJobs': the qwen35 path, Hy4-flash) take ggml-cpu's dot below.
-        thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
+        // a native Q2_0 pack whose jobs carry the Q2_0 kernels' activations (expert_source's): gate and up rows on
+        // the Q2_0 kernels, the gate rows into the expert's intermediate and the up rows beside them, as wide as
+        // native_fmt lets a layer be, then SwiGLU.  Jobs with the native activations alone (MissJobs': the qwen35
+        // path, Hy4-flash) take ggml-cpu's dot below.
+        thread_local float ubuf[MAXT][kNativeFF];
         float* gp[MAXT];
         float* up[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) {
-            gp[t] = gbuf[t];
+            gp[t] = sb.ff[t];
             up[t] = ubuf[t];
         }
         const int nbk = (int) (nfmt_->n_embd / QK);
         q2_rows_any(mjobs_[e].blob, nfmt_->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, gp, r0, r1);
         q2_rows_any(mjobs_[e].blob + nfmt_->up_off, nfmt_->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, up, r0, r1);
         for (int t = 0; t < mjobs_[e].nt; ++t)
-            for (int r = r0; r < r1; ++r) sb.ff[t][r] = swiglu(gbuf[t][r], ubuf[t][r]);
+            for (int r = r0; r < r1; ++r) sb.ff[t][r] = swiglu(sb.ff[t][r], ubuf[t][r]);
     } else {
         float* ff[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];

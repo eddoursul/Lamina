@@ -15,6 +15,9 @@
 //      mode the park protocol exists to prevent, so a layer is run many times in a row.
 //   4. LAYERS SMALLER AND BIGGER THAN THE WORKER COUNT, because the tasks are cut by the threads and the experts
 //      (one expert, the threads give or take one), and past `kMaxSplitMulti`, which runs in batches of it.
+//   Q2_0 KERNELS' ROWS.  A Q2_0 layer as wide as native_fmt takes, its jobs carrying the Q2_0 kernels' activations
+//      (expert_source's, for a Q2_0 pack): each token's output the same in an eight-token job as in a job of its
+//      own, every value written - a token's rows never land in another's.
 //   5. (--stress) SLEEPING AND LATE WORKERS.  Idle workers sleep after `kIdleSpin`; a phase opened while they
 //      sleep is often finished by the host alone before they wake, and a worker that wakes then must not join it:
 //      the host may already be writing the next phase.  500 batches a format (--iters N: more), with idle gaps
@@ -67,32 +70,40 @@ std::vector<float> gauss_vec(std::mt19937& rng, size_t n, float sd) {
     return v;
 }
 
-/// A native layer's synthetic experts and the activations of `kTokens` random tokens in its formats.
+/// A native layer's synthetic experts and the activations of `kTokens` random tokens in its formats; for a Q2_0
+/// gate/up on the Q2_0 kernels, also in theirs (`q2acts`).
 struct Layer {
     cpu::NativeFmt f;
     std::vector<std::vector<uint8_t>> blobs, acts;
+    std::vector<cpu::ActQ> q2acts;
 };
 
-/// `n_blobs` experts of ggml's quantizers on random weights (valid blocks), one thread each: the i-quant ones are
-/// slow.
-bool make_layer(ggml_type gu, ggml_type dn, int n_blobs, std::mt19937& rng, Layer& L, std::string& err) {
-    if (!cpu::native_fmt((int) gu, (int) dn, cpu::H, cpu::FF, L.f, err)) return false;
+/// `n_blobs` experts `n_ff` wide of ggml's quantizers on random weights (valid blocks), one thread each: the i-quant
+/// ones are slow.
+bool make_layer(ggml_type gu, ggml_type dn, int n_blobs, std::mt19937& rng, Layer& L, std::string& err,
+                int n_ff = cpu::FF) {
+    if (!cpu::native_fmt((int) gu, (int) dn, cpu::H, n_ff, L.f, err)) return false;
     L.blobs.assign((size_t) n_blobs, std::vector<uint8_t>(L.f.bytes));
     std::vector<std::thread> th;
     for (int b = 0; b < n_blobs; ++b)
-        th.emplace_back([&L, gu, dn, b, seed = rng()] {
+        th.emplace_back([&L, gu, dn, b, n_ff, seed = rng()] {
             std::mt19937 r(seed);
             uint8_t* p = L.blobs[(size_t) b].data();
-            ggml_quantize_chunk(gu, gauss_vec(r, (size_t) cpu::FF * cpu::H, 0.02f).data(), p, 0, cpu::FF, cpu::H,
+            ggml_quantize_chunk(gu, gauss_vec(r, (size_t) n_ff * cpu::H, 0.02f).data(), p, 0, n_ff, cpu::H, nullptr);
+            ggml_quantize_chunk(gu, gauss_vec(r, (size_t) n_ff * cpu::H, 0.02f).data(), p + L.f.up_off, 0, n_ff, cpu::H,
                                 nullptr);
-            ggml_quantize_chunk(gu, gauss_vec(r, (size_t) cpu::FF * cpu::H, 0.02f).data(), p + L.f.up_off, 0, cpu::FF,
-                                cpu::H, nullptr);
-            ggml_quantize_chunk(dn, gauss_vec(r, (size_t) cpu::H * cpu::FF, 0.02f).data(), p + L.f.down_off, 0, cpu::H,
-                                cpu::FF, nullptr);
+            ggml_quantize_chunk(dn, gauss_vec(r, (size_t) cpu::H * n_ff, 0.02f).data(), p + L.f.down_off, 0, cpu::H,
+                                n_ff, nullptr);
         });
     for (auto& t : th) t.join();
     L.acts.assign((size_t) kTokens, std::vector<uint8_t>(cpu::kNativeActBytes));
-    for (auto& a : L.acts) cpu::native_quant_act(L.f, gauss_vec(rng, cpu::H, 1.0f).data(), a.data());
+    const bool q2 = cpu::q2_native_kernels((int) gu, cpu::H);
+    L.q2acts.resize(q2 ? (size_t) kTokens : 0);
+    for (size_t t = 0; t < L.acts.size(); ++t) {
+        const std::vector<float> x = gauss_vec(rng, cpu::H, 1.0f);
+        cpu::native_quant_act(L.f, x.data(), L.acts[t].data());
+        if (q2) cpu::act_quant_any(x.data(), cpu::H, L.q2acts[t]);
+    }
     return true;
 }
 
@@ -256,6 +267,59 @@ int selftest_layer(cpu::ExpertPool& pool, const Layer& L, std::mt19937& rng, boo
     return bad;
 }
 
+/// The Q2_0 kernels' gate/up rows (see the top): a layer as wide as native_fmt takes, its one expert for every token
+/// in one job, then for each token in a job of its own, through both runs.
+int q2_kernel_rows(cpu::ExpertPool& pool, std::mt19937& rng) {
+    std::printf("\n  Q2_0 / Q2_0 %d wide, the jobs carrying the Q2_0 kernels' activations\n", cpu::kNativeFF);
+    if (!cpu::q2_native_kernels(GGML_TYPE_Q2_0, cpu::H)) {
+        std::printf("  %-44s skipped: this CPU runs ggml-cpu's Q2_0 dot\n", "each token as alone");
+        return 0;
+    }
+    Layer L;
+    std::string err;
+    if (!make_layer(GGML_TYPE_Q2_0, GGML_TYPE_Q2_0, 1, rng, L, err, cpu::kNativeFF)) {
+        std::printf("  the layer: %s\n", err.c_str());
+        return 1;
+    }
+    constexpr int kNt = cpu::MAXT;
+    static_assert(kNt <= kTokens, "the layer's tokens");
+    int bad = 0;
+    for (const bool fused : {false, true}) {
+        std::vector<float> grouped((size_t) kNt * cpu::H, kSentinel), alone((size_t) kNt * cpu::H, kSentinel);
+        cpu::ExpertJobMulti jobs[kNt];
+        jobs[0].blob = L.blobs[0].data();
+        jobs[0].nt = kNt;
+        for (int t = 0; t < kNt; ++t) {
+            jobs[0].act[t] = &L.q2acts[(size_t) t];
+            jobs[0].nact[t] = L.acts[(size_t) t].data();
+            jobs[0].out[t] = grouped.data() + (size_t) t * cpu::H;
+        }
+        run_layer(pool, L.f, jobs, 1, fused);
+        for (int t = 0; t < kNt; ++t) {
+            jobs[t] = cpu::ExpertJobMulti{};
+            jobs[t].blob = L.blobs[0].data();
+            jobs[t].nt = 1;
+            jobs[t].act[0] = &L.q2acts[(size_t) t];
+            jobs[t].nact[0] = L.acts[(size_t) t].data();
+            jobs[t].out[0] = alone.data() + (size_t) t * cpu::H;
+        }
+        run_layer(pool, L.f, jobs, kNt, fused);
+        Tally same;
+        for (int t = 0; t < kNt; ++t) {
+            const float* g = grouped.data() + (size_t) t * cpu::H;
+            const float* a = alone.data() + (size_t) t * cpu::H;
+            ++same.outputs;
+            const bool untouched =
+                std::find(g, g + cpu::H, kSentinel) != g + cpu::H || std::find(a, a + cpu::H, kSentinel) != a + cpu::H;
+            if (std::memcmp(g, a, sizeof(float) * cpu::H) == 0 && !untouched) continue;
+            ++same.differ;
+            same.untouched += untouched;
+        }
+        bad += report((std::string(run_name(fused)) + ": each token as alone").c_str(), same, "");
+    }
+    return bad;
+}
+
 int selftest() {
     std::mt19937 rng(99);
     cpu::ExpertPool pool;
@@ -274,6 +338,7 @@ int selftest() {
         }
         for (const bool fused : {false, true}) bad += selftest_layer(pool, layers[i], rng, fused);
     }
+    bad += q2_kernel_rows(pool, rng);
 
     // the first layer's time
     const Layer& L = layers[0];
