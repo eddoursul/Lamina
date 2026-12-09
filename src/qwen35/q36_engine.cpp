@@ -1262,6 +1262,14 @@ void Engine::warmup() {
                  n_ad > 0 ? "; without the LoRA adapters and with them" : "");
 }
 
+bool Engine::bias_row(const std::vector<lamina::program::TokenBias>& bias, const float*& row, std::string& err) {
+    Engine& L = *lst;
+    L.on();
+    const bool ok = L.logit_bias.set(bias, m->g.n_vocab, row, err);
+    on();
+    return ok;
+}
+
 int Engine::greedy() {
     Engine& L = *lst;
     L.on();

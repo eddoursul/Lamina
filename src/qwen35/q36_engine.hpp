@@ -158,6 +158,7 @@ struct Engine {
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
     lamina::program::HeadSampler sampler{kVerify};   // a sampled request's picks from the head's rows (the last
                                                      // stage's)
+    lamina::program::BiasRow logit_bias;             // a request's logit_bias (the last stage's)
     // the MTP block (when loaded)
     float *mtp_cat = nullptr, *hmtp = nullptr, *logits_m = nullptr;
     int32_t *tok_m = nullptr, *pos0_m = nullptr, *pick_m = nullptr;
@@ -807,6 +808,8 @@ struct Engine {
     /// The token after the state's last one by a request's chain `sp`, from the last stage's logits row 0: drawn at the
     /// position it takes, after `hist` (the text the state holds, its last token last); -1 for a non-finite row
     int sampled(const lamina::kernels::SamplerParams& sp, const std::vector<int32_t>& hist);
+    /// A request's logit_bias as the last stage's row (nullptr for none): false where its GPU refuses it (why in err)
+    bool bias_row(const std::vector<lamina::program::TokenBias>& bias, const float*& row, std::string& err);
     void host_logits(std::vector<float>& out);
 };
 

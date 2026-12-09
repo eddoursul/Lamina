@@ -398,6 +398,7 @@ struct Serve {
         const Geometry& g = E.m->g;
         std::string bad = lamina::program::parse_gen(line.c_str() + (geni ? 5 : 4), geni, r.rq);
         if (bad.empty()) bad = lamina::program::gen_fits(r.rq, g.n_vocab, E.ctx);
+        if (bad.empty()) (void) E.sampling(r.rq.smp, bad);   // the request's chain (decode's)
         if (!bad.empty()) {
             serve_print("ERR %s\n", bad.c_str());
             return false;
@@ -579,9 +580,7 @@ struct Serve {
     /// The answer's tokens (T lines) in windows of a token and its drafts, to its finish
     void decode(Request& r) {
         const long long max_new = r.rq.max_new;
-        lamina::program::Sampling& smp = r.rq.smp;
         const std::vector<int32_t>& ids = r.rq.ids;
-        E.sampling(smp);
         dr.begin();
         std::vector<int32_t> hist;   // the penalties' history: the prompt's text (not a picture's cells)
         for (const int32_t t : ids)
@@ -1109,7 +1108,10 @@ int generate(Engine& E, Drafts& dr, const Model& m, Args& o) {
             E.host_logits(0, lg);
         }
     } else {   // as a request's: the sampler's tokens (greedy unless --temperature), windows of a token and its drafts
-        E.sampling(o.gen_smp);
+        if (std::string e; !E.sampling(o.gen_smp, e)) {
+            std::fprintf(stderr, "lamina: %s\n", e.c_str());
+            return 1;
+        }
         dr.begin();
         std::vector<int32_t> seq = prompt, hist;   // (the penalties' history: the prompt's text, not a picture's cells)
         for (const int32_t t : prompt)

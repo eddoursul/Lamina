@@ -14,6 +14,7 @@
 #include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/core/verify.hpp"
+#include "lamina/program/head_sampler.hpp"
 #include "lamina/program/prompt_plan.hpp"
 #include "lamina/program/serve_io.hpp"
 #include "lamina/spec/suffix_drafter.hpp"
@@ -200,6 +201,7 @@ private:
     lamina::core::DeviceBuffer hist_buf;
     lamina::core::Mapped<int32_t> hist_rows;   // the windows' penalty rows, written here (Verifier::set_history)
     int32_t* d_hist = nullptr;
+    lamina::program::BiasRow bias_row;   // a request's logit_bias, the row the verifier's sampling adds
     int64_t rounds = 0;
     const int W = o.max_window();   // the widest window: the draft layer's, or prompt lookup's
     /// prompt lookup: the text so far, kept across requests (a conversation's next request shares its prefix)

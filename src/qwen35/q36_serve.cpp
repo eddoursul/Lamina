@@ -763,9 +763,10 @@ struct Serve {
         int64_t fresh = 0;       // the prompt's tokens past `reuse`
         double prompt_ms = 0;
         lamina::kernels::SamplerParams sp;
-        bool drawn = false;          // a token by the request's chain on the GPU, else the greedy pick
-        std::vector<int32_t> hist;   // the penalties' history
-        Clock::time_point d0;        // the decode's start
+        const float* bias = nullptr;   // its logit_bias row (Engine::bias_row)
+        bool drawn = false;            // a token by the request's chain on the GPU, else the greedy pick
+        std::vector<int32_t> hist;     // the penalties' history
+        Clock::time_point d0;          // the decode's start
         long long produced = 0, offered = 0, accepted = 0;
         const char* finish = proto::kFinishLength;
         int64_t looked0 = 0;   // the windows prompt lookup drafted before the request
@@ -843,6 +844,15 @@ struct Serve {
         }
         if (bad_lora) {
             serve_print("ERR lora=: a scale for each of the %d LoRA adapters at most, comma-separated\n", E.n_ad);
+            return false;
+        }
+        // a window's slots are sampled together, one chain for all of them: a bias is a solo engine's alone
+        if (!r.rq.smp.bias.empty() && E.n_sess > 1) {
+            serve_print("ERR logit_bias: not with batch slots (--batch)\n");
+            return false;
+        }
+        if (std::string why; !E.bias_row(r.rq.smp.bias, r.bias, why)) {
+            serve_print("ERR %s\n", why.c_str());
             return false;
         }
         const std::vector<int32_t>& ids = r.rq.ids;
@@ -1078,6 +1088,7 @@ struct Serve {
         const Sampling& smp = r.rq.smp;
         const std::vector<int32_t>& ids = r.rq.ids;
         r.sp = sampler_params(smp);
+        r.sp.logit_bias = r.bias;
         r.drawn = !plain_argmax(r.sp);   // a token by the request's chain on the GPU, else the greedy pick
         // the penalties' history: the prompt's text (as llama.cpp's sampler counts it: no picture's cells), then each
         // token emitted

@@ -167,8 +167,8 @@ struct GenRequest {
 /// GENI's file, then the ids (parse_id_list's rule)
 std::string parse_gen(const char* p, bool geni, GenRequest& r,
                       const std::function<void(const std::string& key, const char* value)>& own = nullptr);
-/// The request's ids inside the vocabulary, and its prompt with max_new inside `room` tokens of context (the room
-/// left, not the sum, which overflows for a huge max_new): "" or the ERR text
+/// The request's ids and its logit_bias inside the vocabulary (bias_problem), and its prompt with max_new inside `room`
+/// tokens of context (the room left, not the sum, which overflows for a huge max_new): "" or the ERR text
 std::string gen_fits(const GenRequest& r, int64_t n_vocab, int64_t room);
 
 /// Generate mode's inputs (--tokens, --force, --n): the prompt's and the forced continuation's ids (parse_id_list's

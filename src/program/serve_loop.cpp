@@ -461,7 +461,7 @@ int ServeLoop::request(const std::string& line) {
         return 0;
     }
     // optional keys between max_new and the ids: the sampler's (temperature=F, top_p=F, top_k=N, min_p=F,
-    // penalty_last_n=N, penalty_repeat=F, penalty_freq=F, penalty_present=F, seed=N), img_keys (each
+    // penalty_last_n=N, penalty_repeat=F, penalty_freq=F, penalty_present=F, seed=N, bias=ID:F,...), img_keys (each
     // picture's key from the server, its normalized bytes' hash, in prompt order: the conversation cache then
     // matches a picture by key and grid, not by its embedding floats), and this path's spec_min_p=F (this
     // request's draft floor) and score=ID:ID:... (an `LP` line with those ids' log-probabilities after the
@@ -539,7 +539,12 @@ int ServeLoop::request(const std::string& line) {
         serve_print("ERR %s\n", no);
         return 1;
     }
-    const lamina::kernels::SamplerParams req_sp = lamina::program::sampler_params(req_smp);
+    lamina::kernels::SamplerParams req_sp = lamina::program::sampler_params(req_smp);
+    if (const lamina::core::OnDevice on(rv.main_gpu);   // the head's GPU, the verifier's sampling
+        !bias_row.set(req_smp.bias, n_vocab, req_sp.logit_bias, err)) {
+        serve_print("ERR %s\n", err.c_str());
+        return 0;
+    }
     ver.set_sampling(req_sp);
     mtp.set_sampling(req_sp);            // a sampled request's drafts are kept by their chance to pass
     rq.hist_n = req_sp.penalty_last_n;   // (kPenaltyWindow at most)

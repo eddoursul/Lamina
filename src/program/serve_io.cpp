@@ -294,6 +294,7 @@ std::string parse_gen(const char* p, bool geni, GenRequest& r,
 std::string gen_fits(const GenRequest& r, int64_t n_vocab, int64_t room) {
     for (const int32_t t : r.ids)
         if (t < 0 || t >= n_vocab) return "a token id is outside the vocabulary";
+    if (std::string bad = bias_problem(r.smp, n_vocab); !bad.empty()) return bad;
     if ((int64_t) r.ids.size() > room || r.max_new > room - (int64_t) r.ids.size()) {
         char b[160];
         std::snprintf(b, sizeof b, "prompt (%zu tokens) + max_new (%lld) exceeds the context (%lld)", r.ids.size(),

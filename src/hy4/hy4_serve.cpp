@@ -156,6 +156,7 @@ struct Serve {
         bool geni = false;
         lamina::program::GenRequest rq;   // max_new, the sampler's keys, img_keys, GENI's file, the ids
         ImgReq ir;
+        const float* bias = nullptr;   // its logit_bias row (Engine::logit_bias)
         size_t reuse = 0;
         std::vector<float> lg;
         int64_t fresh = 0;   // the prompt's tokens past `reuse`
@@ -198,6 +199,7 @@ struct Serve {
         r.geni = proto::has_fields(line, proto::kGenI);
         std::string bad = lamina::program::parse_gen(line.c_str() + (r.geni ? 5 : 4), r.geni, r.rq);
         if (bad.empty()) bad = lamina::program::gen_fits(r.rq, g.n_vocab, E.ctx - kMaxT);
+        if (bad.empty()) (void) E.logit_bias.set(r.rq.smp.bias, g.n_vocab, r.bias, bad);
         if (!bad.empty()) {
             serve_print("ERR %s\n", bad.c_str());
             return false;
@@ -384,7 +386,8 @@ struct Serve {
                                                                                              // the prompt's
                                                                                              // routing, beside
                                                                                              // the answer
-        const lamina::kernels::SamplerParams sp = lamina::program::sampler_params(smp);
+        lamina::kernels::SamplerParams sp = lamina::program::sampler_params(smp);
+        sp.logit_bias = r.bias;
         std::vector<int32_t> hist;   // the penalties' history: the prompt's text (as llama.cpp's sampler, no picture)
         for (const int32_t t : ids)
             if (t >= 0) hist.push_back(t);

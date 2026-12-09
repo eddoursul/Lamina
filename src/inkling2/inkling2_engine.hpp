@@ -1390,7 +1390,17 @@ struct Engine : CardState {
     // row's draw is Philox(seed, the position its token takes), so a window's rows draw what a row at a time would.
     lamina::kernels::SamplerParams smp;
     lamina::program::HeadSampler sampler{kMaxT};
-    void sampling(const lamina::program::Sampling& q) { smp = lamina::program::sampler_params(q); }
+    lamina::program::BiasRow logit_bias;   // a request's logit_bias, the row sampler's picks add
+    /// A request's chain from now on, its logit_bias a row on the head's GPU (the first card's, current from then on):
+    /// false where that GPU refuses it (why in err)
+    bool sampling(const lamina::program::Sampling& q, std::string& err) {
+        smp = lamina::program::sampler_params(q);
+        if (const cudaError_t e = cudaSetDevice(main_dev); e != cudaSuccess) {
+            err = std::string("logit_bias: cudaSetDevice failed: ") + cudaGetErrorString(e);
+            return false;
+        }
+        return logit_bias.set(q.bias, m->g.n_vocab, smp.logit_bias, err);
+    }
     /// A token from each of the last head's first `rows` rows, into out: row t's is the one at position `at + t` (its
     /// draw's number) and follows tail[0..n_tail), then win[0..t] (the penalties' history; `win` null: the tail alone,
     /// one row).  -1 where a row's logits hold a non-finite one.

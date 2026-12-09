@@ -577,6 +577,7 @@ struct Engine {
     /// The rows' tokens by a request's chain (lamina/program/head_sampler.hpp): row k's at position at + k, after
     /// tail[0..n_tail) and win[0..k] (win null: one row, the tail's last token its win[0]); -1 for a non-finite row
     lamina::program::HeadSampler sampler{kMaxT};
+    lamina::program::BiasRow logit_bias;   // a request's logit_bias, the row sampler's picks add
     void pick_rows(const lamina::kernels::SamplerParams& sp, int row0, int rows, int64_t at, const int32_t* tail,
                    int64_t n_tail, const int32_t* win, int32_t* out);
     /// The token after the state's last one from the last forward's logits row `row`: at position pos(), after `hist`

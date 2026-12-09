@@ -1552,10 +1552,10 @@ bool Verifier::WindowRun::drain() {
 }
 
 // the head: the second GPU's part of a split head (its input handed over after the last layer), each token's pick,
-// a sampled or penalized request's draw again after the graph (see set_sampling)
+// a sampled, penalized or biased request's draw again after the graph (see set_sampling)
 bool Verifier::WindowRun::finish_head(int32_t* out) {
-    const bool sampled =
-        v.head_sampling_ && ((!v.sampling_.greedy && v.sampling_.temperature > 0.0f) || v.hist_d_ != nullptr);
+    const bool sampled = v.head_sampling_ && ((!v.sampling_.greedy && v.sampling_.temperature > 0.0f) ||
+                                              v.hist_d_ != nullptr || v.sampling_.logit_bias != nullptr);
     const bool whole = v.shead_ != nullptr && (v.logits_wanted_ || sampled);
     if (v.shead_ != nullptr) {
         ++v.hand_n_;

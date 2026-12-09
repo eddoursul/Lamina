@@ -3,9 +3,10 @@
 // code -
 //   1. the start: INFO, CACHE and READY read (the context; no batch slots);
 //   2. a request: the GEN line the server writes from a request's sampling, read by the engine's parse_gen (max_new,
-//      every sampler key, the path's own keys, the ids); RESUME and PP into the progress; the tokens to the callback;
-//      TIERS and LP notes, and DONE as the engine's print_done writes it, into the request's figures; a shorter DONE
-//      of ten fields;
+//      every sampler key, logit_bias's -100 a ban, the path's own keys, the ids; a client's own logit_bias key that
+//      is not ids and numbers left off the line); RESUME and PP into the progress;
+//      the tokens to the callback; TIERS and LP notes, and DONE as the engine's print_done writes it, into the
+//      request's figures; a shorter DONE of ten fields;
 //   3. GENI: the pictures' file after the keys;
 //   4. ERR: the engine's refusal as an EngineError with its words;
 //   5. a callback that ends the request: STOP, the request read to its DONE, the next one answered;
@@ -37,6 +38,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <string>
@@ -229,6 +231,7 @@ int main() {
                            {"penalty_last_n", 32},
                            {"seed", 42},
                            {"score", {5, 7}},
+                           {"lamina_logit_bias", {{"4", 1.5}, {"12", -100.0}}},
                            {"lamina_lora", {0.5, 1.0}},
                            {"lamina_checkpoint", false}};
     P::GenRequest got;
@@ -254,6 +257,11 @@ int main() {
     CHECK(near(got.smp.min_p, 0.05f) && near(got.smp.repeat, 1.1f) && near(got.smp.freq, 0.2f));
     CHECK(near(got.smp.present, 0.3f) && got.smp.last_n == 32 && got.smp.seed == 42);
     CHECK(got.score == std::vector<int32_t>({5, 7}));
+    CHECK(!got.smp.bias_bad &&
+          got.smp.bias == (std::vector<P::TokenBias>{{4, 1.5f}, {12, -std::numeric_limits<float>::infinity()}}));
+    // a client's own lamina_logit_bias: an entry not an id and a number keeps the bias key off the line
+    for (const json& forged : {json{{"4 temperature=9", 1}}, json{{"4\nQUIT", 1}}, json{{"-4", 1}}, json{{"4", "1"}}})
+        CHECK(lamina::LaminaEngine::sampling_keys({{"lamina_logit_bias", forged}}).empty());
     CHECK(own == (std::map<std::string, std::string>{{"lora", "0.5,1.0"}, {"ckpt", "0"}}));
     CHECK(tokens == std::vector<int32_t>({10, 11}));
     lamina::DoneFigures fig = eng.last_figures();

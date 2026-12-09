@@ -100,10 +100,10 @@ public:
     /// them if its token t, and the ones before it, are these.  For the drafts, while the draft layer runs.
     void ple_ahead(int t, int32_t token);
 
-    /// The sampling the head applies (temperature / top_p / top_k / min_p / seed), per request; greedy by default.
-    /// It runs after the captured graph (a captured sampler would bake its parameters in), so it can change between
-    /// requests freely: row t of a window at pos0 draws Philox(seed, pos0 + t), tied to the position it samples, not
-    /// to how the text was cut into windows.  A rejected row's draw is discarded.
+    /// The sampling the head applies (temperature / top_p / top_k / min_p / seed, a logit_bias row on this GPU), per
+    /// request; greedy by default.  It runs after the captured graph (a captured sampler would bake its parameters in),
+    /// so it can change between requests freely: row t of a window at pos0 draws Philox(seed, pos0 + t), tied to the
+    /// position it samples, not to how the text was cut into windows.  A rejected row's draw is discarded.
     void set_sampling(const lamina::kernels::SamplerParams& sp) { sampling_ = sp; }
     /// The penalty histories for `penalty_last_n` (0: none): one row per window row, T rows of `history_len` ids
     /// (`lamina::kernels::penalty_rows`), which the caller writes into `rows` (mapped memory, its device view) before

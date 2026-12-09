@@ -262,10 +262,13 @@ public:
     std::string death_note() override;
     std::string given_up() override;
     static std::string sampling_keys(const json& sampling);
-    /// the scheduler's own keys in a request's sampling, for sampling_keys: the pictures' keys (#2228) and the
-    /// LoRA adapters' scales
+    /// the scheduler's own keys in a request's sampling, for sampling_keys: the pictures' keys (#2228), the LoRA
+    /// adapters' scales and the chat route's logit_bias as it normalized it ({"<id>": bias})
     static constexpr const char* kImgKeysKey = "lamina_img_keys";
     static constexpr const char* kLoraKey = "lamina_lora";
+    static constexpr const char* kBiasKey = "lamina_logit_bias";
+    /// logit_bias's range; its least bans the token (OpenAI's meaning), the engine's -inf
+    static constexpr double kBiasMax = 100.0;
     /// the engine's start: READY within this many seconds (0: no limit)
     static double ready_timeout_s;
     DoneFigures last_figures() const override;
