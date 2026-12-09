@@ -317,18 +317,25 @@ GROUP_AFFINITY group_affinity(int core) {
 #endif
 
 // MONITORX arms a monitor on `word`'s cache line; MWAITX then waits, in C1, until a store to that line, an interrupt
-// or `ticks` of the TSC (ECX bit 1: EBX is a timer).  Only where cpu_mwaitx_ok(), which arm64 never is.
+// or `ticks` of the TSC (ECX bit 1: EBX is a timer).  Only where cpu_mwaitx_ok(), which arm64 never is.  MSVC takes
+// the intrinsics; GCC and clang, clang-cl too (_MSC_VER, but its intrinsics want a non-const pointer and a function of
+// their target), the instructions' bytes.
 #if LAMINA_X86
+#if defined(_MSC_VER) && !defined(__clang__)
+#define LAMINA_WAIT_INTRINSICS 1
+#else
+#define LAMINA_WAIT_INTRINSICS 0
+#endif
 inline uint64_t tsc() { return __rdtsc(); }
 inline void monitorx(const void* word) {
-#if defined(_MSC_VER)
+#if LAMINA_WAIT_INTRINSICS
     _mm_monitorx(word, 0, 0);
 #else
     __asm__ volatile(".byte 0x0f, 0x01, 0xfa" : : "a"(word), "c"(0u), "d"(0u));
 #endif
 }
 inline void mwaitx(uint32_t ticks) {
-#if defined(_MSC_VER)
+#if LAMINA_WAIT_INTRINSICS
     _mm_mwaitx(2, 0, ticks);
 #else
     __asm__ volatile(".byte 0x0f, 0x01, 0xfb" : : "a"(0u), "b"(ticks), "c"(2u));
@@ -338,14 +345,14 @@ inline void mwaitx(uint32_t ticks) {
 // 0) until a store to the line, an interrupt, the TSC reaching `deadline` or the OS's limit (IA32_UMWAIT_CONTROL).
 // Only where cpu_waitpkg_ok().
 inline void umonitor(const void* word) {
-#if defined(_MSC_VER)
+#if LAMINA_WAIT_INTRINSICS
     _umonitor(const_cast<void*>(word));
 #else
     __asm__ volatile(".byte 0xf3, 0x0f, 0xae, 0xf0" : : "a"(word));   // umonitor %rax
 #endif
 }
 inline void umwait(uint64_t deadline) {
-#if defined(_MSC_VER)
+#if LAMINA_WAIT_INTRINSICS
     (void) _umwait(1, deadline);
 #else
     __asm__ volatile(".byte 0xf2, 0x0f, 0xae, 0xf1"   // umwait %ecx, the deadline in edx:eax
