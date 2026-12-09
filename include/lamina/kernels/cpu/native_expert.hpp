@@ -7,6 +7,8 @@
 // is one `vec_dot`, exactly what llama.cpp's CPU backend computes for the same tensor.
 #pragma once
 
+#include "lamina/artifact/ggml_type.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -73,9 +75,9 @@ struct NativeFmt {
     /// alone, ggml's, or NVFP4's under Inkling 2's activation.
     NativeKernel gu_kernel = NativeKernel::Ggml, d_kernel = NativeKernel::Ggml;
     int gu_mt_min = 1, d_mt_min = 1;
-    /// The activation types the GPU's kernels take: the vec_dot types under `exact`, else q8_1 (9)
-    int gpu_gu_act() const { return exact ? gu_act : 9; }
-    int gpu_d_act() const { return exact ? d_act : 9; }
+    /// The activation types the GPU's kernels take: the vec_dot types under `exact`, else Q8_1
+    int gpu_gu_act() const { return exact ? gu_act : (int) GgmlType::Q8_1; }
+    int gpu_d_act() const { return exact ? d_act : (int) GgmlType::Q8_1; }
 };
 
 /// An expert's rows of one of its matrices in its blob (role 0 gate, 1 up, 2 down, in that order): where they start

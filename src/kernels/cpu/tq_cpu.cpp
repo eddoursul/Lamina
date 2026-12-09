@@ -91,14 +91,14 @@ void rows_scalar_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* a, in
 // A call's activation scales, once for all its rows (the q8_1 rows themselves are read in place)
 struct ActSet {
     TqAct act[kTqMaxTokens];
-    alignas(64) float d[kTqMaxTokens][kTqMaxWidth / 32];
+    alignas(64) float d[kTqMaxTokens][kTqMaxWidth / kQ8Values];
 };
 
 ActSet& unpack_all(const void* const* act, int n, int nt) {
     thread_local ActSet set;
     for (int t = 0; t < nt; ++t) {
         const uint8_t* p = (const uint8_t*) act[t];
-        for (int b = 0; b < n / 32; ++b)
+        for (int b = 0; b < n / kQ8Values; ++b)
             set.d[t][b] = tq_detail::tq_half_to_float(tq_detail::tq_ld16(p + (size_t) b * kQ8_1Bytes));
         set.act[t].blocks = p;
         set.act[t].d = set.d[t];

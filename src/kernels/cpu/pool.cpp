@@ -625,7 +625,7 @@ void ExpertPool::native_gu_part(int e, int r0, int r1) {
             gp[t] = gbuf[t];
             up[t] = ubuf[t];
         }
-        const int nbk = (int) (nfmt_->n_embd / 64);
+        const int nbk = (int) (nfmt_->n_embd / QK);
         q2_rows_any(mjobs_[e].blob, nfmt_->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, gp, r0, r1);
         q2_rows_any(mjobs_[e].blob + nfmt_->up_off, nfmt_->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, up, r0, r1);
         for (int t = 0; t < mjobs_[e].nt; ++t)
@@ -651,7 +651,7 @@ void ExpertPool::native_down_part(int e, int r0, int r1) {
         // Q2_0 down (most IQ layers): Lamina's Q2_0 rows (q2_rows_any), ggml-cpu has only a scalar one on x86
         const ActQ* a2[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
-        q2_rows_any(mjobs_[e].blob + nfmt_->down_off, nfmt_->d_row, (int) (nfmt_->n_ff / 64), a2, mjobs_[e].nt,
+        q2_rows_any(mjobs_[e].blob + nfmt_->down_off, nfmt_->d_row, (int) (nfmt_->n_ff / QK), a2, mjobs_[e].nt,
                     mjobs_[e].out, r0, r1);
     } else {
         const void* hq[MAXT];

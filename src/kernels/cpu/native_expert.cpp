@@ -13,6 +13,8 @@
 #include "lamina/kernels/expf_contract.hpp"
 #include "lamina/platform/cpu_arch.hpp"
 
+#define GGML_COMMON_DECL_CPP
+#include "ggml-common.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
 #include "swiglu.hpp"
@@ -171,8 +173,8 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         f.up_off = f.gu_row * (size_t) n_ff;
         f.down_off = 2 * f.up_off;
         f.bytes = f.down_off + f.d_row * (size_t) n_embd;
-        f.act_bytes = (size_t) (n_embd / 32) * kQ8_1Bytes;
-        f.h_bytes = (size_t) (n_ff / 32) * kQ8_1Bytes;
+        f.act_bytes = (size_t) (n_embd / kQ8Values) * kQ8_1Bytes;
+        f.h_bytes = (size_t) (n_ff / kQ8Values) * kQ8_1Bytes;
         if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
             err = "native experts: activation larger than the pool's buffers";
             return false;
@@ -235,24 +237,21 @@ float native_swiglu_exact(float g, float u) noexcept { return (g / (1.f + expf_c
 
 int ggml_q5_K_mins_rounding() {
     init_once();
-    // block_q5_K: d, dmin (fp16), 12 bytes of 6-bit scales and mins, qh[32], qs[128]; block_q8_K: d (float), qs[256],
-    // bsums[16].  Quants 0, scale bytes 0 but byte 4 (block min 0 = m): the dot is the blocks' dmin * m * bsums[0].
-    constexpr size_t QB = 176, YB = kQ8KBytes;
+    // Zero quants and scales but scales[4] (sub-block 0's min, m): the dot is the blocks' dmin * m * bsums[0].
     const auto* tr = traits(GgmlType::Q5_K);
     const float yd[] = {0.7310586f, 1.2345678f, 0.913f, 1.0571f, 0.3318f, 1.7779f, 0.6211f, 1.4142135f};
     for (int k = 0; k + 1 < (int) (sizeof yd / sizeof yd[0]); ++k) {
-        uint8_t x[2 * QB] = {}, y[2 * YB] = {};
+        block_q5_K x[2] = {};
+        block_q8_K y[2] = {};
         const float dm[2] = {0.0137f, 0.00931f};
         const int m[2] = {37, 53}, bsum[2] = {1500, -1789};
         float dmin[2];
         for (int b = 0; b < 2; ++b) {
-            const ggml_fp16_t h = ggml_fp32_to_fp16(dm[b]);
-            std::memcpy(x + b * QB + 2, &h, 2);
-            x[b * QB + 4 + 4] = (uint8_t) m[b];
-            std::memcpy(y + b * YB, &yd[k + b], 4);
-            const int16_t s = (int16_t) bsum[b];
-            std::memcpy(y + b * YB + 4 + 256, &s, 2);
-            dmin[b] = -(yd[k + b] * ggml_fp16_to_fp32(h));
+            x[b].data.data.dmin = ggml_fp32_to_fp16(dm[b]);
+            x[b].scales[4] = (uint8_t) m[b];
+            y[b].d = yd[k + b];
+            y[b].bsums[0] = (int16_t) bsum[b];
+            dmin[b] = -(yd[k + b] * ggml_fp16_to_fp32(x[b].data.data.dmin));
         }
         const float t0 = (float) (m[0] * bsum[0]), t1 = (float) (m[1] * bsum[1]);
         const float s0 = dmin[0] * t0;
@@ -261,7 +260,7 @@ int ggml_q5_K_mins_rounding() {
         const float separate = s0 + p1;
         if (fused == separate) continue;   // these values round alike either way: the next pair
         float got = 0.f;
-        tr->vec_dot(512, &got, 0, x, 0, y, 0, 1);
+        tr->vec_dot(2 * QK_K, &got, 0, x, 0, y, 0, 1);
         return got == fused ? 1 : got == separate ? 0 : -1;
     }
     return -1;

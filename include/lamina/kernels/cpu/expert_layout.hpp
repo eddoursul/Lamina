@@ -72,7 +72,7 @@ bool cpu_waitpkg_ok();
 /// (q2_rows_any's AVX-512 and AVX2 rows; the AVX2 rows pair 64-value blocks, so a width that is not a multiple of 128
 /// takes ggml-cpu's dot there).  On arm64 a Q2_0 layer takes ggml-cpu's own Q2_0 vec_dot like every other native type.
 inline bool q2_native_kernels(int type, int64_t n_in) {
-    return type == GgmlType::Q2_0 && cpu_avx2_ok() && (cpu_avx512_ok() || n_in % 128 == 0);
+    return type == GgmlType::Q2_0 && cpu_avx2_ok() && (cpu_avx512_ok() || n_in % (2 * QK) == 0);
 }
 /// The CPU's brand string (CPUID 0x80000002..4), for messages; "unknown" when it has none.
 std::string cpu_name();

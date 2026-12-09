@@ -75,7 +75,7 @@ template <int NT> inline void q2g_row_multi(const uint8_t* row, const ActQ* cons
         const int nb = nblocks - b0 < 8 ? nblocks - b0 : 8;
         const __mmask16 m16 = nb >= 8 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << (2 * nb)) - 1u);
         alignas(16) uint16_t sc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        for (int i = 0; i < nb; ++i) std::memcpy(&sc[i], row + (size_t) (b0 + i) * 18, 2);
+        for (int i = 0; i < nb; ++i) std::memcpy(&sc[i], row + (size_t) (b0 + i) * BB, 2);
         const __m512 d8 = _mm512_castps256_ps512(_mm256_cvtph_ps(_mm_load_si128((const __m128i*) sc)));
         const __m512 dd = _mm512_maskz_mov_ps(m16, _mm512_permutexvar_ps(dup, d8));
         __m512 p[NT];
@@ -85,7 +85,7 @@ template <int NT> inline void q2g_row_multi(const uint8_t* row, const ActQ* cons
         }
         for (int i = 0; i < nb; ++i) {
             const int b = b0 + i;
-            const __m512i w = unpack64_q2_0(row + (size_t) b * 18 + 2);
+            const __m512i w = unpack64_q2_0(row + (size_t) b * BB + 2);
             const __m512i idx = _mm512_add_epi32(base, _mm512_set1_epi32(2 * i));
             for (int t = 0; t < NT; ++t) {
                 const __m512i dot =

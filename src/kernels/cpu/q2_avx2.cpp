@@ -4,7 +4,6 @@
 // Compiled with AVX2 only, so nothing here can fault on those CPUs.  The arithmetic is the AVX-512 kernels': codes
 // 0..3 against the int8 activation per 32-value chunk, times the weight scale and the chunk scale, the -1 code offset
 // taken in the integers; the quantizer is the AVX-512 one's rule, bit for bit.
-#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/cpu/expert.hpp"
 
 #include <immintrin.h>
@@ -41,14 +40,14 @@ template <int NT> inline void row_bp_acc(const uint8_t* row, const ActQ* const* 
     const __m256i ones = _mm256_set1_epi16(1);
     const __m256i didx = _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1);
     for (int p = 0; p < npairs; ++p) {
-        const uint8_t* blk = row + (size_t) p * kQ8_1Bytes;
+        const uint8_t* blk = row + (size_t) p * 2 * BB;
         uint16_t d0, d1;
         std::memcpy(&d0, blk, 2);
-        std::memcpy(&d1, blk + 18, 2);
+        std::memcpy(&d1, blk + BB, 2);
         const __m128 d01 = _mm_cvtph_ps(_mm_cvtsi32_si128((int) ((uint32_t) d0 | ((uint32_t) d1 << 16))));
         const __m256 dp = _mm256_permutevar8x32_ps(_mm256_castps128_ps256(d01), didx);
         const __m256i c = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i*) (blk + 2))),
-                                                  _mm_loadu_si128((const __m128i*) (blk + 20)), 1);
+                                                  _mm_loadu_si128((const __m128i*) (blk + BB + 2)), 1);
         const __m256i c0 = _mm256_and_si256(c, m3);
         const __m256i c1 = _mm256_and_si256(_mm256_srli_epi16(c, 2), m3);
         const __m256i c2 = _mm256_and_si256(_mm256_srli_epi16(c, 4), m3);
