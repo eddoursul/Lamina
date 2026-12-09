@@ -20,6 +20,15 @@ inline constexpr int kNativeFF = 2048;
 /// Bytes of the largest quantized down activation (2,048 values as Q8_K: 8 x 292).
 inline constexpr size_t kNativeHBytes = 2560;
 
+/// The CPU kernels of a layer's rows (NativeFmt::gu_kernel, d_kernel)
+enum class NativeKernel : uint8_t {
+    Ggml,      ///< ggml-cpu's vec_dot, a token at a time
+    Trellis,   ///< tq_cpu.hpp's (the trellis types)
+    Iq512,     ///< iq_avx512.cpp's i-quant gate/up rows
+    Iq256,     ///< iq_avx2.cpp's: the i-quant gate/up rows, the IQ4_NL down rows
+    Nvfp4,     ///< nvfp4_avx2.cpp's dot products
+};
+
 /// One layer's native expert geometry.
 struct NativeFmt {
     int gu_type = -1, d_type = -1;   ///< ggml types of gate/up and of down
@@ -58,6 +67,12 @@ struct NativeFmt {
     /// How this build's ggml rounds the Q5_K dot's mins (ggml_q5_K_mins_rounding() == 1: one FMA), which exact's Q5_K
     /// kernels follow (NativeExpertLayout::q5k_fma)
     bool q5k_fma = true;
+    /// The CPU kernels of the gate/up and the down rows, which native_fmt picks by the formats, the CPU and the
+    /// switches, and from how many tokens of a group they run (ggml-cpu's dot a token below that).  Trellis, Iq512
+    /// and Iq256 compute the gate/up rows' SwiGLU themselves: a layer with another activation takes the dot products
+    /// alone, ggml's, or NVFP4's under Inkling 2's activation.
+    NativeKernel gu_kernel = NativeKernel::Ggml, d_kernel = NativeKernel::Ggml;
+    int gu_mt_min = 1, d_mt_min = 1;
     /// The activation types the GPU's kernels take: the vec_dot types under `exact`, else q8_1 (9)
     int gpu_gu_act() const { return exact ? gu_act : 9; }
     int gpu_d_act() const { return exact ? d_act : 9; }
@@ -82,19 +97,18 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst);
 /// h (n_ff floats) -> the down activation (h_bytes), rotated first where the layer is Hadamard-folded.
 void native_quant_h(const NativeFmt& f, const float* h, void* dst);
 
-/// From how many tokens native_gu_rows gives this gate/up type to a multi-token kernel (#152; ggml-cpu's per-token dot
-/// below that).  1: a token's rows are the same alone and in any group.
-int native_gu_mt_min(int gu_type);
 /// silu(g) * u through `expf_contract`: the exact SwiGLU (swiglu_expf_parity checks it against the GPU's).
 float native_swiglu_exact(float g, float u) noexcept;
 /// How this build's ggml rounds ggml_vec_dot_q5_K_q8_K's `summs += dmin * total` (C, so the compiler decides): 1 one
 /// FMA, 0 a product then a sum, -1 neither.  Probed on two blocks whose quants are zero; --expert-math exact's GPU
 /// dots follow it (NativeFmt::q5k_fma, which native_fmt sets from it).
 int ggml_q5_K_mins_rounding();
-/// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]) for rows r in [r0, r1), `nt` tokens (the SwiGLU as f.exact says).
+/// ff[t][r] = act(gate_r . a[t], up_r . a[t]) for rows r in [r0, r1), `nt` tokens: the layer's activation (SwiGLU as
+/// f.exact says, its clamp, Inkling 2's), on f.gu_kernel from f.gu_mt_min tokens (1: a token's rows the same alone and
+/// in any group).
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
                     int r1);
-/// out[t][r] = down_r . hq[t] for rows r in [r0, r1).
+/// out[t][r] = down_r . hq[t] for rows r in [r0, r1), on f.d_kernel from f.d_mt_min tokens.
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out, int r0,
                       int r1);
 

@@ -6,8 +6,8 @@
 //         IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS gate/up rows, IQ4_NL and Q2_0 down rows: every variant
 //         this CPU runs, 1..8 tokens, each token's rows bit for bit the scalar variant's rows for that token alone (so
 //         also the same at every width, #152); the scalar rows against ggml-cpu's vec_dot (Q2_0: a double
-//         reference), rel <= 1e-5; and where the engine's dispatch (native_gu_rows) takes the multi-token kernel from
-//         one token on (native_gu_mt_min), each token's rows the same alone and in a group.
+//         reference), rel <= 1e-5; and where the engine's dispatch (native_gu_rows) takes one kernel for every group
+//         (NativeFmt::gu_mt_min 1), each token's rows the same alone and in a group.
 //     iq_avx2_parity --bench [--cpu N] [--nt 1,2,3,4] [--mb 256] [--reps 5] [--pairs iq3_s/iq4_nl,...] [--dispatch]
 //         ms per expert on one thread: each variant, ggml-cpu's per-token dot, and the engine's dispatch
 //         (native_gu_rows, native_down_rows / q2_rows_any) over --mb MB of expert blobs - far more than an L3 holds, so
@@ -350,19 +350,18 @@ int check_down(int d_type) {
 }
 
 #if !defined(LAMINA_IQ_PARITY_DISPATCH_ONLY)
-// #152 through the engine's dispatch: where native_gu_rows gives a format the multi-token kernel from one token on
-// (native_gu_mt_min 1: IQ3_S where its grid is gathered, or every format under LAMINA_IQ_MT_MIN=1), each token's
-// gate/up rows must be the same alone and in any group.
+// #152 through the engine's dispatch: where native_gu_rows takes one kernel for every group (NativeFmt::gu_mt_min 1:
+// ggml's dot where no multi-token kernel runs the format, IQ3_S where its grid is gathered, or every format under
+// LAMINA_IQ_MT_MIN=1), each token's gate/up rows must be the same alone and in any group.
 int check_engine_width(int type) {
-    const int mt = cpu::native_gu_mt_min(type);
-    if (mt != 1) {
-        std::printf("  %-8s engine: ggml's dot below %d tokens, its one-token rows round differently (#152)\n",
-                    type_name(type), mt);
-        return 0;
-    }
     cpu::NativeFmt f;
     std::string err;
     if (!cpu::native_fmt(type, 20, kH, kFF, f, err)) return 1;
+    if (f.gu_mt_min != 1) {
+        std::printf("  %-8s engine: ggml's dot below %d tokens, its one-token rows round differently (#152)\n",
+                    type_name(type), f.gu_mt_min);
+        return 0;
+    }
     std::vector<uint8_t> blob(f.bytes);
     uint64_t seed = 0xe9900000ull + (uint64_t) type;
     fill_blob(blob.data(), f, seed);
@@ -380,7 +379,7 @@ int check_engine_width(int type) {
         cpu::native_gu_rows(f, blob.data(), a.gup, nt, fp, 0, (int) kFF);
         for (int t = 0; t < nt; ++t) differ += rows_differ(fp[t], &one[t * R], R);
     }
-    std::printf("  %-8s engine: multi-token from one token on, 2..8 tokens: %zu gate/up rows differ from the one-token "
+    std::printf("  %-8s engine: one kernel for every group, 2..8 tokens: %zu gate/up rows differ from the one-token "
                 "rows\n",
                 type_name(type), differ);
     return differ ? 1 : 0;

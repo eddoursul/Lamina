@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <vector>
 
 namespace lamina::kernels::cpu {
 namespace {
@@ -38,12 +39,104 @@ inline float inkling_act(float g, float u, float beta, float lbeta) {
     return beta * std::tanh(g / beta) / (1.f + std::exp(-g)) * (lbeta * std::tanh(u / lbeta));
 }
 
+// The kernels this CPU runs and the switches leave on, read once: what native_fmt picks from and the quantizers call.
+// Their files are compiled for AVX2 or AVX-512, so calling one on a CPU without it is an illegal instruction, not a
+// slow path: every probe here is expert_layout.cpp's.
+struct CpuKernels {
+    // an AVX-512 CPU
+    bool avx512 = false;
+    // iq_avx512.cpp's rows, unless LAMINA_NO_IQ512
+    bool iq512 = false;
+    // iq_avx2.cpp's i-quant gate/up rows, unless LAMINA_NO_IQ256
+    bool iq256 = false;
+    // its IQ4_NL down rows, unless LAMINA_NO_IQ4NL
+    bool iq4nl = false;
+    // nvfp4_avx2.cpp's dot products, unless LAMINA_NVFP4_MT=0
+    bool nvfp4 = false;
+    // q8k_quant_avx2 for Q8_K, the i-quant rows' activations, unless LAMINA_NO_Q8K_AVX2: ggml-cpu's x86 quantizer is
+    // the scalar reference, ~3 us per token and layer on the host before the pool can start; it writes the same bytes
+    bool q8k = false;
+    // LAMINA_IQ_MT_MIN (#152: pick_kernels)
+    int mt_min = 2;
+    // LAMINA_IQ3S_MT1's IQ3_S rows of one token on the AVX2 kernel (pick_kernels)
+    bool iq3s_one = false;
+};
+
+const CpuKernels& cpu_kernels() {
+    static const CpuKernels kernels = [] {
+        const auto unset = [](const char* name) { return std::getenv(name) == nullptr; };
+        CpuKernels k;
+        k.avx512 = cpu_avx512_ok();
+        k.iq512 = k.avx512 && unset("LAMINA_NO_IQ512");
+        const bool avx2 = cpu_avx2_ok();
+        k.iq256 = avx2 && unset("LAMINA_NO_IQ256");
+        k.iq4nl = avx2 && unset("LAMINA_NO_IQ4NL");
+        const char* nvfp4 = std::getenv("LAMINA_NVFP4_MT");
+        k.nvfp4 = avx2 && (nvfp4 == nullptr || std::atoi(nvfp4) != 0);
+        k.q8k = avx2 && unset("LAMINA_NO_Q8K_AVX2");
+        const char* mt_min = std::getenv("LAMINA_IQ_MT_MIN");
+        if (mt_min != nullptr) k.mt_min = std::atoi(mt_min);
+        k.iq3s_one = mt_min == nullptr && !unset("LAMINA_IQ3S_MT1") && k.iq256 && !k.avx512 &&
+                     iq256_gather_setting() != 0 && cpu_gather_fast();
+        return k;
+    }();
+    return kernels;
+}
+
+// NVFP4's dot products are ggml's bits at any group size: from two tokens, where they decode a row once for them
+constexpr int kNvfp4MtMin = 2;
+
+// native_fmt's pick of a layer's kernels (NativeFmt::gu_kernel, d_kernel) and from how many tokens they run
+void pick_kernels(NativeFmt& f) {
+    const CpuKernels& k = cpu_kernels();
+    f.gu_kernel = f.d_kernel = NativeKernel::Ggml;
+    f.gu_mt_min = f.d_mt_min = 1;
+    if (tq_supported(f.gu_type)) {   // a trellis layer (native_fmt: both matrices), any group
+        f.gu_kernel = f.d_kernel = NativeKernel::Trellis;
+        return;
+    }
+    // The i-quant kernels decode the weights once for all tokens: 2.0-2.4x ggml-cpu at three tokens, no faster at one
+    // (all are bound by the codebook lookups, ~5 GB/s per core), measured by native_expert_parity.  AVX-512 first,
+    // then the AVX-2 one (Zen 2/3, Intel 12th-14th gen).  LAMINA_NO_IQ512 drops an AVX-512 CPU to the AVX-2 kernel,
+    // LAMINA_NO_IQ256 drops the AVX-2 kernel; ggml-cpu's dot is reached only with both set (and on a CPU without
+    // AVX-512, LAMINA_NO_IQ512 changes nothing).  A format with only an AVX-2 kernel (IQ4_XS, #415) takes it on CPUs
+    // without AVX-512 alone: an AVX-512 CPU keeps ggml-cpu for it (its rows would round differently).  Each kernel only
+    // for the formats it implements: its switch over them would leave the rows unwritten.
+    if (k.iq512 && iq512_supported(f.gu_type)) f.gu_kernel = NativeKernel::Iq512;
+    else if (k.iq256 && iq256_supported(f.gu_type) && (!k.avx512 || iq512_supported(f.gu_type)))
+        f.gu_kernel = NativeKernel::Iq256;
+    // #152: the i-quant kernels from mt_min tokens, ggml's dot below.  The default 2 is the measured-fastest rule, but
+    // a token's expert rows then round differently alone than in a group, so greedy output can depend on how many
+    // drafts a verify window held.  LAMINA_IQ_MT_MIN=1 (opt-in) uses the kernels for every group: output independent
+    // of the drafting, at a measured -1..-3% decode on IQ3_S (AVX-512).
+    // IQ3_S where the AVX-2 kernel gathers its grid (cpu_gather_fast, unless LAMINA_IQ256_GATHER=0) on a CPU without
+    // AVX-512: there that kernel beats ggml's dot for ONE token too (14900KF P-core, an expert's gate/up rows: 0.34 ->
+    // 0.19 ms; its E-cores, which keep the scalar decode: 0.71 -> 0.68), and in decode most CPU experts serve one token
+    // of the window.  So IQ3_S takes it for every group, and those rows no longer depend on the drafting.  A machine-
+    // wide rule, not a per-core one: every core rounds an expert the same.  LAMINA_IQ_MT_MIN set keeps its rule.
+    // Opt-in (LAMINA_IQ3S_MT1=1): it changes a lone token's IQ3_S rounding on those CPUs.
+    if (f.gu_kernel != NativeKernel::Ggml) f.gu_mt_min = k.iq3s_one && f.gu_type == GgmlType::IQ3_S ? 1 : k.mt_min;
+    if (k.nvfp4 && f.gu_type == GgmlType::NVFP4) {
+        f.gu_kernel = NativeKernel::Nvfp4;
+        f.gu_mt_min = kNvfp4MtMin;
+    }
+    if (k.nvfp4 && f.d_type == GgmlType::NVFP4) {
+        f.d_kernel = NativeKernel::Nvfp4;
+        f.d_mt_min = kNvfp4MtMin;
+    } else if (k.iq4nl && f.d_type == GgmlType::IQ4_NL) {
+        // the IQ4_NL kernel decodes the nibbles and absolutises the weights once per block instead of once per token;
+        // #152: the gate/up rows' rule
+        f.d_kernel = NativeKernel::Iq256;
+        f.d_mt_min = k.mt_min;
+    }
+}
+
 }   // namespace
 
 // The "is this format handled by that kernel" questions, answered here and not next to the kernels: iq_avx512.cpp is
-// compiled for AVX-512 and iq_avx2.cpp for AVX2, and native_gu_rows asks these on every CPU before it
-// has checked what the CPU can run.  A function in a wide-ISA file may use that ISA anywhere in its body, so an
-// answer that is only a comparison must not come from one (#795).
+// compiled for AVX-512 and iq_avx2.cpp for AVX2, and these are asked on any CPU (the tests ask before they check what
+// it runs).  A function in a wide-ISA file may use that ISA anywhere in its body, so an answer that is only a
+// comparison must not come from one (#795).
 bool iq512_supported(int type) noexcept {
     return type == GgmlType::IQ2_XXS || type == GgmlType::IQ2_XS || type == GgmlType::IQ3_XXS ||
            type == GgmlType::IQ3_S || type == GgmlType::IQ2_S;
@@ -84,6 +177,7 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
             err = "native experts: activation larger than the pool's buffers";
             return false;
         }
+        pick_kernels(f);
         return true;
     }
     const ggml_type_traits_cpu* tg = traits(gu_type);
@@ -126,18 +220,13 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         err = "native experts: activation larger than the pool's buffers";
         return false;
     }
+    pick_kernels(f);
     return true;
 }
 
 namespace {
 #if LAMINA_X86
-// Q8_K (the activations of every i-quant row): ggml-cpu's x86 quantizer is the scalar reference, ~3 us per token
-// and layer on the host before the pool can start; q8k_quant_avx2 writes the same bytes.  cpu_avx2_ok() too:
-// iq_avx2.cpp is compiled for AVX2.  LAMINA_NO_Q8K_AVX2=1: ggml's on any CPU.
-bool q8k_avx2(int type) {
-    static const bool on = cpu_avx2_ok() && std::getenv("LAMINA_NO_Q8K_AVX2") == nullptr;
-    return on && type == GgmlType::Q8_K;
-}
+bool q8k_avx2(int type) { return type == GgmlType::Q8_K && cpu_kernels().q8k; }
 #endif
 }   // namespace
 
@@ -213,184 +302,111 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 }
 
 namespace {
-// #152 (native_gu_mt_min): LAMINA_IQ_MT_MIN, read once for the gate/up and the down rows; `set`: the switch is given
-struct MtMinSwitch {
-    bool set;
-    int tokens;
-};
-const MtMinSwitch& mt_min_switch() {
-    static const MtMinSwitch s = [] {
-        const char* e = std::getenv("LAMINA_IQ_MT_MIN");
-        return MtMinSwitch{e != nullptr, e != nullptr ? std::atoi(e) : 2};
-    }();
-    return s;
-}
-
-// iq_avx2.cpp's kernels unless LAMINA_NO_IQ256, and only where cpu_avx2_ok(): the file is compiled /arch:AVX2 and
-// uses AVX2 and FMA3, so calling it on a CPU without either is an illegal instruction, not a slow path
-bool iq256_on() {
-    static const bool on = cpu_avx2_ok() && std::getenv("LAMINA_NO_IQ256") == nullptr;
-    return on;
-}
-}   // namespace
-
-int native_gu_mt_min(int gu_type) {
-    // #152: from how many tokens the multi-token kernels run (ggml's vec_dot below that).  The default 2 is the
-    // measured-fastest rule, but a token's expert rows then round differently alone than in a group, so greedy output
-    // can depend on how many drafts a verify window held.  LAMINA_IQ_MT_MIN=1 (opt-in, 0.1.30) uses the multi-token
-    // kernels for every group: output independent of the drafting, at a measured -1..-3% decode on IQ3_S (AVX-512).
-    const MtMinSwitch& mt_min = mt_min_switch();
-    // IQ3_S where the AVX-2 kernel gathers its grid (cpu_gather_fast, unless LAMINA_IQ256_GATHER=0) on a CPU without
-    // AVX-512: there that kernel beats ggml's dot for ONE token too (14900KF P-core, an expert's gate/up rows: 0.34 ->
-    // 0.19 ms; its E-cores, which keep the scalar decode: 0.71 -> 0.68), and in decode most CPU experts serve one token
-    // of the window.  So IQ3_S takes it for every group, and those rows no longer depend on the drafting.  A machine-
-    // wide rule, not a per-core one: every core rounds an expert the same.  Every probe here is in expert_layout.cpp
-    // and cpu_avx2_ok() comes first, so no AVX2 code runs before the check.  LAMINA_IQ_MT_MIN set keeps its rule.
-    // Opt-in (LAMINA_IQ3S_MT1=1): it changes a lone token's IQ3_S rounding on those CPUs; the default is 0.1.39's.
-    static const bool iq3s_one = !mt_min.set && std::getenv("LAMINA_IQ3S_MT1") != nullptr && iq256_on() &&
-                                 !cpu_avx512_ok() && iq256_gather_setting() != 0 && cpu_gather_fast();
-    return iq3s_one && gu_type == GgmlType::IQ3_S ? 1 : mt_min.tokens;
-}
-
-#if LAMINA_X86
-namespace {
-/// NVFP4 rows of several tokens through nvfp4_avx2.cpp's kernel (each row decoded once for them, every token's bits
-/// ggml's); LAMINA_NVFP4_MT=0: ggml-cpu's dot a token
-bool nvfp4_mt() {
-    static const bool on = cpu_avx2_ok() && [] {
-        const char* e = std::getenv("LAMINA_NVFP4_MT");
-        return e == nullptr || std::atoi(e) != 0;
-    }();
-    return on;
-}
-}   // namespace
-#endif
-void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
-                    int r1) {
-    if (f.act == 1) {   // Inkling 2: ggml-cpu's dots times the blob's gate/up scale, then its activation
-        const ggml_vec_dot_t dot = traits(f.gu_type)->vec_dot;
-        const int n = (int) f.n_embd;
-        float sc = 1.f;
-        if (f.scale_off) std::memcpy(&sc, blob + f.scale_off, 4);
-        const float beta = f.act_beta, lbeta = f.act_lbeta;
-#if LAMINA_X86
-        // NVFP4 rows of several tokens: each row decoded once for them (nvfp4_avx2.cpp: ggml's AVX2 dot, its bits)
-        if (f.gu_type == GgmlType::NVFP4 && nt >= 2 && nvfp4_mt() && (int) f.n_embd % 64 == 0) {
-            std::vector<float> g((size_t) nt), u((size_t) nt);
-            for (int r = r0; r < r1; ++r) {
-                nvfp4_dots(blob + (size_t) r * f.gu_row, n, act, nt, g.data());
-                nvfp4_dots(blob + f.up_off + (size_t) r * f.gu_row, n, act, nt, u.data());
-                for (int t = 0; t < nt; ++t) {
-                    ff[t][r] = inkling_act(g[(size_t) t] * sc, u[(size_t) t] * sc, beta, lbeta);
-                }
-            }
-            return;
-        }
-#endif
-        for (int r = r0; r < r1; ++r) {
-            const uint8_t* gr = blob + (size_t) r * f.gu_row;
-            const uint8_t* ur = blob + f.up_off + (size_t) r * f.gu_row;
-            for (int t = 0; t < nt; ++t) {
-                float g = 0.f, u = 0.f;
-                dot(n, &g, 0, gr, 0, act[t], 0, 1);
-                dot(n, &u, 0, ur, 0, act[t], 0, 1);
-                ff[t][r] = inkling_act(g * sc, u * sc, beta, lbeta);
-            }
-        }
-        return;
-    }
-    if (f.swiglu_limit > 0.f) {   // the clamped SwiGLU (Hy4-flash): ggml-cpu's
-                                  // dots, then ggml_swiglu_clamp's arithmetic
-        const ggml_vec_dot_t dot = traits(f.gu_type)->vec_dot;
-        const int n = (int) f.n_embd;
-        const float lim = f.swiglu_limit;
-        for (int r = r0; r < r1; ++r) {
-            const uint8_t* gr = blob + (size_t) r * f.gu_row;
-            const uint8_t* ur = blob + f.up_off + (size_t) r * f.gu_row;
-            for (int t = 0; t < nt; ++t) {
-                float g = 0.f, u = 0.f;
-                dot(n, &g, 0, gr, 0, act[t], 0, 1);
-                dot(n, &u, 0, ur, 0, act[t], 0, 1);
-                ff[t][r] = swiglu(std::min(g, lim), std::clamp(u, -lim, lim));
-            }
-        }
-        return;
-    }
-    if (tq_supported(f.gu_type)) {
-        tq_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
-        return;
-    }
-#if LAMINA_X86
-    // the multi-token kernels decode the weights once for all tokens: 2.0-2.4x ggml-cpu at three tokens, no faster
-    // at one (all are bound by the codebook lookups, ~5 GB/s per core), measured by native_expert_parity.  AVX-512
-    // first, then the AVX-2 one (Zen 2/3, Intel 12th-14th gen).  LAMINA_NO_IQ512 drops an AVX-512 CPU to the
-    // AVX-2 kernel, LAMINA_NO_IQ256 drops the AVX-2 kernel; ggml-cpu's single-token vec_dot is reached only with
-    // both set (and on a CPU without AVX-512, LAMINA_NO_IQ512 changes nothing).
-    static const bool cpu512 = cpu_avx512_ok();
-    static const bool avx512 = cpu512 && std::getenv("LAMINA_NO_IQ512") == nullptr;
-    const int mt_min = native_gu_mt_min(f.gu_type);   // #152
-    // A format with only an AVX-2 kernel (IQ4_XS, #415) takes it on AVX-2 CPUs only: an AVX-512 CPU keeps ggml-cpu for
-    // it, as before (its rows would round differently).  Each kernel only for the formats it implements: falling
-    // through an empty switch would leave ff unwritten instead of falling back to ggml-cpu.
-    if (nt >= mt_min && (iq512_supported(f.gu_type) || (!cpu512 && iq256_supported(f.gu_type)))) {
-        if (avx512 && iq512_supported(f.gu_type)) {
-            iq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
-            return;
-        }
-        if (iq256_on() && iq256_supported(f.gu_type)) {
-            iq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
-            return;
-        }
-    }
-#endif
+// Gate and up rows [r0, r1) through ggml-cpu's dot a token, then the layer's activation `act(g, u)`
+template <class Act>
+void ggml_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* x, int nt, float* const* ff, int r0,
+                  int r1, Act act) {
     const ggml_vec_dot_t dot = traits(f.gu_type)->vec_dot;
     const int n = (int) f.n_embd;
-    const bool exact = f.exact;
     for (int r = r0; r < r1; ++r) {
         const uint8_t* gr = blob + (size_t) r * f.gu_row;
         const uint8_t* ur = blob + f.up_off + (size_t) r * f.gu_row;
         for (int t = 0; t < nt; ++t) {
             float g = 0.f, u = 0.f;
-            dot(n, &g, 0, gr, 0, act[t], 0, 1);
-            dot(n, &u, 0, ur, 0, act[t], 0, 1);
-            ff[t][r] = exact ? native_swiglu_exact(g, u) : swiglu(g, u);
+            dot(n, &g, 0, gr, 0, x[t], 0, 1);
+            dot(n, &u, 0, ur, 0, x[t], 0, 1);
+            ff[t][r] = act(g, u);
         }
     }
 }
 
+#if LAMINA_X86
+// The same through nvfp4_avx2.cpp's dot products of several tokens: each row decoded once for them, every token's
+// bits ggml's
+template <class Act>
+void nvfp4_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* x, int nt, float* const* ff, int r0,
+                   int r1, Act act) {
+    const int n = (int) f.n_embd;
+    std::vector<float> g((size_t) nt), u((size_t) nt);
+    for (int r = r0; r < r1; ++r) {
+        nvfp4_dots(blob + (size_t) r * f.gu_row, n, x, nt, g.data());
+        nvfp4_dots(blob + f.up_off + (size_t) r * f.gu_row, n, x, nt, u.data());
+        for (int t = 0; t < nt; ++t) ff[t][r] = act(g[(size_t) t], u[(size_t) t]);
+    }
+}
+
+// NVFP4 rows [r0, r1) of `w` the same way: out[t][r]
+void nvfp4_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* x, int nt, float* const* out, int r0,
+                int r1) {
+    std::vector<float> s((size_t) nt);
+    for (int r = r0; r < r1; ++r) {
+        nvfp4_dots(w + (size_t) r * row_bytes, n, x, nt, s.data());
+        for (int t = 0; t < nt; ++t) out[t][r] = s[(size_t) t];
+    }
+}
+#endif
+}   // namespace
+
+void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
+                    int r1) {
+    if (f.act == 1) {   // Inkling 2: the products times the blob's gate/up scale, then its activation
+        float sc = 1.f;
+        if (f.scale_off) std::memcpy(&sc, blob + f.scale_off, 4);
+        const auto inkling = [sc, beta = f.act_beta, lbeta = f.act_lbeta](float g, float u) {
+            return inkling_act(g * sc, u * sc, beta, lbeta);
+        };
+#if LAMINA_X86
+        if (f.gu_kernel == NativeKernel::Nvfp4 && nt >= f.gu_mt_min) {
+            nvfp4_gu_rows(f, blob, act, nt, ff, r0, r1, inkling);
+            return;
+        }
+#endif
+        ggml_gu_rows(f, blob, act, nt, ff, r0, r1, inkling);
+        return;
+    }
+    if (f.swiglu_limit > 0.f) {   // the clamped SwiGLU (Hy4-flash): ggml_swiglu_clamp's arithmetic
+        const float lim = f.swiglu_limit;
+        ggml_gu_rows(f, blob, act, nt, ff, r0, r1,
+                     [lim](float g, float u) { return swiglu(std::min(g, lim), std::clamp(u, -lim, lim)); });
+        return;
+    }
+    if (nt >= f.gu_mt_min) {
+        switch (f.gu_kernel) {
+            case NativeKernel::Trellis:
+                tq_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+                return;
+#if LAMINA_X86
+            case NativeKernel::Iq512:
+                iq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+                return;
+            case NativeKernel::Iq256:
+                iq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+                return;
+#endif
+            default: break;
+        }
+    }
+    if (f.exact) ggml_gu_rows(f, blob, act, nt, ff, r0, r1, [](float g, float u) { return native_swiglu_exact(g, u); });
+    else ggml_gu_rows(f, blob, act, nt, ff, r0, r1, [](float g, float u) { return swiglu(g, u); });
+}
+
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out, int r0,
                       int r1) {
-    if (tq_supported(f.d_type)) {
-        tq_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
-        return;
-    }
-#if LAMINA_X86
-    // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles and absolutises the weights once per
-    // block instead of once per token; ggml-cpu's dot is single-token.  LAMINA_NO_IQ4NL falls back to it.
-    static const bool iq4nl_mt = std::getenv("LAMINA_NO_IQ4NL") == nullptr;
-    const int mt_min = mt_min_switch().tokens;   // #152: the gate/up rows' rule
-    // Both multi-token kernels below are /arch:AVX2 translation units (nvfp4_avx2.cpp and iq_avx2.cpp),
-    // so a CPU without AVX2 has to reach ggml-cpu's vec_dot instead.
-    if (cpu_avx2_ok() && nt >= 2 && f.d_type == GgmlType::NVFP4 && nvfp4_mt() && f.n_ff % 64 == 0) {   // NVFP4 down:
-                                                                                                       // its
-        // bits, any group
-        std::vector<float> s((size_t) nt);
-        for (int r = r0; r < r1; ++r) {
-            nvfp4_dots(blob + f.down_off + (size_t) r * f.d_row, (int) f.n_ff, hq, nt, s.data());
-            for (int t = 0; t < nt; ++t) out[t][r] = s[(size_t) t];
-        }
-        return;
-    }
-    if (cpu_avx2_ok() && nt >= mt_min && f.d_type == GgmlType::IQ4_NL && iq4nl_mt) {   // #152: the same rule as the
-                                                                                       // gate/up rows
-        iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
-        return;
-    }
-#endif
-    const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
+    const uint8_t* w = blob + f.down_off;
     const int n = (int) f.n_ff;
+    if (nt >= f.d_mt_min) {
+        switch (f.d_kernel) {
+            case NativeKernel::Trellis: tq_rows(f.d_type, w, f.d_row, n, hq, nt, out, r0, r1); return;
+#if LAMINA_X86
+            case NativeKernel::Nvfp4: nvfp4_rows(w, f.d_row, n, hq, nt, out, r0, r1); return;
+            case NativeKernel::Iq256: iq4nl256_down_rows(w, f.d_row, n, hq, nt, out, r0, r1); return;
+#endif
+            default: break;
+        }
+    }
+    const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
     for (int r = r0; r < r1; ++r) {
-        const uint8_t* dr = blob + f.down_off + (size_t) r * f.d_row;
+        const uint8_t* dr = w + (size_t) r * f.d_row;
         for (int t = 0; t < nt; ++t) {
             float s = 0.f;
             dot(n, &s, 0, dr, 0, hq[t], 0, 1);
