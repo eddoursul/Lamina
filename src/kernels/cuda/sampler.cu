@@ -246,6 +246,119 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
 #endif
 }
 
+/// sampler_kernel's top_k: k rounds of a block argmax over the logits not taken yet, penalised (`hit_count(v)`: v's
+/// count in the penalty window), round i's pick at sel_ids[i] and its logit at sel_logit[i]; `sv` and `si` a round's
+/// per-warp results
+template <class Hits>
+__device__ __forceinline__ void taken_rounds(const float* l, int n_vocab, int k, const SamplerParams& p,
+                                             const Hits& hit_count, int* sel_ids, float* sel_logit, float* sv,
+                                             int* si) {
+    for (int i = 0; i < k; ++i) {
+        // `n_vocab` is the "no candidate" index: it loses every comparison to a real one (same convention as
+        // the greedy kernel, whose tie rule this reduction shares).
+        float bv = __int_as_float(0xff800000);   // -inf
+        int best = n_vocab;
+        for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
+            bool taken = false;
+            for (int j = 0; j < i; ++j)
+                if (sel_ids[j] == v) {
+                    taken = true;
+                    break;
+                }
+            if (taken) continue;
+            const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
+            if (s > bv) {
+                bv = s;
+                best = v;
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(kFullMask, bv, off);
+            const int oi = __shfl_down_sync(kFullMask, best, off);
+            if (ov > bv || (ov == bv && oi < best)) {
+                bv = ov;
+                best = oi;
+            }
+        }
+        const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+        if (lane == 0) {
+            sv[warp] = bv;
+            si[warp] = best;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            const int nw = (int) ((blockDim.x + 31) >> 5);
+            float wv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
+            int wi = lane < nw ? si[lane] : n_vocab;
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_down_sync(kFullMask, wv, off);
+                const int oi = __shfl_down_sync(kFullMask, wi, off);
+                if (ov > wv || (ov == wv && oi < wi)) {
+                    wv = ov;
+                    wi = oi;
+                }
+            }
+            if (lane == 0) {
+                sel_ids[i] = (wi < n_vocab) ? wi : 0;
+                sel_logit[i] = wv;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+/// sampler_kernel's tail on the k kept: token t's pick
+__device__ __forceinline__ int sampled_pick(const int* sel_ids, const float* sel_logit, int k, const SamplerParams& p,
+                                            float inv_t, int t) {
+    int n_keep = k;
+    float mx = sel_logit[0];
+    for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
+    if (p.top_p < 1.0f) {
+        double sum = 0.0;
+        for (int i = 0; i < k; ++i) sum += exp((double) sel_logit[i] - (double) mx);
+        double cum = 0.0;
+        int cut = k;
+        for (int i = 0; i < k; ++i) {
+            cum += exp((double) sel_logit[i] - (double) mx) / sum;
+            if (cum >= (double) p.top_p) {
+                cut = i + 1;
+                break;
+            }
+        }
+        n_keep = cut;
+    }
+    // ---- min_p on top_p's survivors: the descending prefix whose probability is at least `min_p` of the top
+    // token's.  In logit space the threshold is `sel_logit[0] + logf(min_p)` - equivalent to `p >= min_p * p_max`
+    // without the overflow an exp of raw logits risks.  0 disables, and the head itself always survives
+    // (`expf(0) == 1 >= min_p` for min_p in 0..1), so the count never reaches zero.
+    if (p.min_p > 0.0f) {
+        const float thresh = sel_logit[0] + logf(p.min_p);
+        for (int i = 0; i < n_keep; ++i)
+            if (sel_logit[i] < thresh) {
+                n_keep = i;
+                break;
+            }
+    }
+    // temperature only: the penalties were applied once, before the selection (llama.cpp's chain has one penalties
+    // stage)
+    auto scaled = [&](int i) { return sel_logit[i] * inv_t; };
+    float smx = scaled(0);
+    for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, scaled(i));
+    double sum = 0.0;
+    for (int i = 0; i < n_keep; ++i) sum += exp((double) scaled(i) - (double) smx);
+    int pick = sel_ids[n_keep - 1];
+    const float u = philox_uniform(p.seed, p.counter + (uint64_t) t);
+    double cum = 0.0;
+    for (int i = 0; i < n_keep; ++i) {
+        cum += exp((double) scaled(i) - (double) smx) / sum;
+        if ((double) u < cum) {
+            pick = sel_ids[i];
+            break;
+        }
+    }
+    return pick;
+}
+
 /// **THE SAMPLED PATH, ONE BLOCK PER TOKEN.**  The selection is `k` argmax rounds, and an argmax over the
 /// vocabulary parallelises exactly like `sampler_greedy_kernel` (block over the vocab), so the rounds run back to
 /// back inside a block-per-token launch: per token `k x n_vocab / 1024` plus `k` block reductions.
@@ -312,109 +425,13 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
     __shared__ float sel_logit[KMAX];
     __shared__ float sv[kRowWarps];
     __shared__ int si[kRowWarps];
-    for (int i = 0; i < k; ++i) {
-        // `n_vocab` is the "no candidate" index: it loses every comparison to a real one (same convention as
-        // the greedy kernel, whose tie rule this reduction shares).
-        float bv = __int_as_float(0xff800000);   // -inf
-        int best = n_vocab;
-        for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
-            bool taken = false;
-            for (int j = 0; j < i; ++j)
-                if (sel_ids[j] == v) {
-                    taken = true;
-                    break;
-                }
-            if (taken) continue;
-            const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
-            if (s > bv) {
-                bv = s;
-                best = v;
-            }
-        }
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_down_sync(kFullMask, bv, off);
-            const int oi = __shfl_down_sync(kFullMask, best, off);
-            if (ov > bv || (ov == bv && oi < best)) {
-                bv = ov;
-                best = oi;
-            }
-        }
-        const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
-        if (lane == 0) {
-            sv[warp] = bv;
-            si[warp] = best;
-        }
-        __syncthreads();
-        if (warp == 0) {
-            const int nw = (int) ((blockDim.x + 31) >> 5);
-            float wv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
-            int wi = lane < nw ? si[lane] : n_vocab;
-            for (int off = 16; off > 0; off >>= 1) {
-                const float ov = __shfl_down_sync(kFullMask, wv, off);
-                const int oi = __shfl_down_sync(kFullMask, wi, off);
-                if (ov > wv || (ov == wv && oi < wi)) {
-                    wv = ov;
-                    wi = oi;
-                }
-            }
-            if (lane == 0) {
-                sel_ids[i] = (wi < n_vocab) ? wi : 0;
-                sel_logit[i] = wv;
-            }
-        }
-        __syncthreads();
-    }
+    taken_rounds(l, n_vocab, k, p, hit_count, sel_ids, sel_logit, sv, si);
 
     // ---- top_p over the top_k list (penalised logits, descending as the selection produced them), then min_p,
     // then temperature and one Philox draw - llama.cpp's order (issue #53).  Every thread computes the same chain
     // redundantly over `sel_*` - the same instructions in every thread - so they agree on `pick` and thread 0 writes
     // it.
-    int n_keep = k;
-    float mx = sel_logit[0];
-    for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
-    if (p.top_p < 1.0f) {
-        double sum = 0.0;
-        for (int i = 0; i < k; ++i) sum += exp((double) sel_logit[i] - (double) mx);
-        double cum = 0.0;
-        int cut = k;
-        for (int i = 0; i < k; ++i) {
-            cum += exp((double) sel_logit[i] - (double) mx) / sum;
-            if (cum >= (double) p.top_p) {
-                cut = i + 1;
-                break;
-            }
-        }
-        n_keep = cut;
-    }
-    // ---- min_p on top_p's survivors: the descending prefix whose probability is at least `min_p` of the top
-    // token's.  In logit space the threshold is `sel_logit[0] + logf(min_p)` - equivalent to `p >= min_p * p_max`
-    // without the overflow an exp of raw logits risks.  0 disables, and the head itself always survives
-    // (`expf(0) == 1 >= min_p` for min_p in 0..1), so the count never reaches zero.
-    if (p.min_p > 0.0f) {
-        const float thresh = sel_logit[0] + logf(p.min_p);
-        for (int i = 0; i < n_keep; ++i)
-            if (sel_logit[i] < thresh) {
-                n_keep = i;
-                break;
-            }
-    }
-    // temperature only: the penalties were applied once, before the selection (llama.cpp's chain has one penalties
-    // stage)
-    auto scaled = [&](int i) { return sel_logit[i] * inv_t; };
-    float smx = scaled(0);
-    for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, scaled(i));
-    double sum = 0.0;
-    for (int i = 0; i < n_keep; ++i) sum += exp((double) scaled(i) - (double) smx);
-    int pick = sel_ids[n_keep - 1];
-    const float u = philox_uniform(p.seed, p.counter + (uint64_t) t);
-    double cum = 0.0;
-    for (int i = 0; i < n_keep; ++i) {
-        cum += exp((double) scaled(i) - (double) smx) / sum;
-        if ((double) u < cum) {
-            pick = sel_ids[i];
-            break;
-        }
-    }
+    const int pick = sampled_pick(sel_ids, sel_logit, k, p, inv_t, t);
     if (threadIdx.x == 0) out[t] = pick;
 }
 
