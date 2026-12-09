@@ -429,8 +429,8 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
                                                 (int) cap_entries);
         check("moe_grouped_s2/gu");
     }
-    // #783 PR-k (stuchapin909): SwiGLU and the scaled Q8_0 quantize of its result in one kernel; LAMINA_S2_SWIGLU_Q8=0
-    // keeps the two launches
+    // SwiGLU and the scaled Q8_0 quantize of its result in one kernel (upstream #783); LAMINA_S2_SWIGLU_Q8=0 keeps the
+    // two launches
     static const bool swiglu_q8 = [] {
         const char* e = std::getenv("LAMINA_S2_SWIGLU_Q8");
         return e == nullptr || e[0] != '0';
