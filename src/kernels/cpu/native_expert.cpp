@@ -212,25 +212,44 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     traits(f.d_act)->from_float(h, dst, f.n_ff);
 }
 
+namespace {
+// #152 (native_gu_mt_min): LAMINA_IQ_MT_MIN, read once for the gate/up and the down rows; `set`: the switch is given
+struct MtMinSwitch {
+    bool set;
+    int tokens;
+};
+const MtMinSwitch& mt_min_switch() {
+    static const MtMinSwitch s = [] {
+        const char* e = std::getenv("LAMINA_IQ_MT_MIN");
+        return MtMinSwitch{e != nullptr, e != nullptr ? std::atoi(e) : 2};
+    }();
+    return s;
+}
+
+// iq_avx2.cpp's kernels unless LAMINA_NO_IQ256, and only where cpu_avx2_ok(): the file is compiled /arch:AVX2 and
+// uses AVX2 and FMA3, so calling it on a CPU without either is an illegal instruction, not a slow path
+bool iq256_on() {
+    static const bool on = cpu_avx2_ok() && std::getenv("LAMINA_NO_IQ256") == nullptr;
+    return on;
+}
+}   // namespace
+
 int native_gu_mt_min(int gu_type) {
     // #152: from how many tokens the multi-token kernels run (ggml's vec_dot below that).  The default 2 is the
     // measured-fastest rule, but a token's expert rows then round differently alone than in a group, so greedy output
     // can depend on how many drafts a verify window held.  LAMINA_IQ_MT_MIN=1 (opt-in, 0.1.30) uses the multi-token
     // kernels for every group: output independent of the drafting, at a measured -1..-3% decode on IQ3_S (AVX-512).
-    static const char* env = std::getenv("LAMINA_IQ_MT_MIN");
-    static const int mt_min = env ? std::atoi(env) : 2;
+    const MtMinSwitch& mt_min = mt_min_switch();
     // IQ3_S where the AVX-2 kernel gathers its grid (cpu_gather_fast, unless LAMINA_IQ256_GATHER=0) on a CPU without
     // AVX-512: there that kernel beats ggml's dot for ONE token too (14900KF P-core, an expert's gate/up rows: 0.34 ->
     // 0.19 ms; its E-cores, which keep the scalar decode: 0.71 -> 0.68), and in decode most CPU experts serve one token
     // of the window.  So IQ3_S takes it for every group, and those rows no longer depend on the drafting.  A machine-
     // wide rule, not a per-core one: every core rounds an expert the same.  Every probe here is in expert_layout.cpp
     // and cpu_avx2_ok() comes first, so no AVX2 code runs before the check.  LAMINA_IQ_MT_MIN set keeps its rule.
-    // Opt-in (LAMINA_IQ3S_MT1=1): it changes a lone token's IQ3_S
-    // rounding on those CPUs, so the default stays 0.1.39's.
-    static const bool iq3s_one = env == nullptr && std::getenv("LAMINA_IQ3S_MT1") != nullptr && cpu_avx2_ok() &&
-                                 std::getenv("LAMINA_NO_IQ256") == nullptr && !cpu_avx512_ok() &&
-                                 iq256_gather_setting() != 0 && cpu_gather_fast();
-    return iq3s_one && gu_type == GgmlType::IQ3_S ? 1 : mt_min;
+    // Opt-in (LAMINA_IQ3S_MT1=1): it changes a lone token's IQ3_S rounding on those CPUs; the default is 0.1.39's.
+    static const bool iq3s_one = !mt_min.set && std::getenv("LAMINA_IQ3S_MT1") != nullptr && iq256_on() &&
+                                 !cpu_avx512_ok() && iq256_gather_setting() != 0 && cpu_gather_fast();
+    return iq3s_one && gu_type == GgmlType::IQ3_S ? 1 : mt_min.tokens;
 }
 
 #if LAMINA_X86
@@ -307,21 +326,18 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     // first, then the AVX-2 one (Zen 2/3, Intel 12th-14th gen).  LAMINA_NO_IQ512 drops an AVX-512 CPU to the
     // AVX-2 kernel, LAMINA_NO_IQ256 drops the AVX-2 kernel; ggml-cpu's single-token vec_dot is reached only with
     // both set (and on a CPU without AVX-512, LAMINA_NO_IQ512 changes nothing).
-    static const bool avx512 = cpu_avx512_ok() && std::getenv("LAMINA_NO_IQ512") == nullptr;
-    // cpu_avx2_ok() as well: iq_avx2.cpp is compiled /arch:AVX2 and uses AVX2 and FMA3, so calling it on a CPU
-    // without either is an illegal instruction, not a slow path.
-    static const bool avx2 = cpu_avx2_ok() && std::getenv("LAMINA_NO_IQ256") == nullptr;
+    static const bool cpu512 = cpu_avx512_ok();
+    static const bool avx512 = cpu512 && std::getenv("LAMINA_NO_IQ512") == nullptr;
     const int mt_min = native_gu_mt_min(f.gu_type);   // #152
     // A format with only an AVX-2 kernel (IQ4_XS, #415) takes it on AVX-2 CPUs only: an AVX-512 CPU keeps ggml-cpu for
     // it, as before (its rows would round differently).  Each kernel only for the formats it implements: falling
     // through an empty switch would leave ff unwritten instead of falling back to ggml-cpu.
-    static const bool cpu512 = cpu_avx512_ok();
     if (nt >= mt_min && (iq512_supported(f.gu_type) || (!cpu512 && iq256_supported(f.gu_type)))) {
         if (avx512 && iq512_supported(f.gu_type)) {
             iq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
             return;
         }
-        if (avx2 && iq256_supported(f.gu_type)) {
+        if (iq256_on() && iq256_supported(f.gu_type)) {
             iq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
             return;
         }
@@ -352,10 +368,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles and absolutises the weights once per
     // block instead of once per token; ggml-cpu's dot is single-token.  LAMINA_NO_IQ4NL falls back to it.
     static const bool iq4nl_mt = std::getenv("LAMINA_NO_IQ4NL") == nullptr;
-    static const int mt_min = [] {
-        const char* e = std::getenv("LAMINA_IQ_MT_MIN");
-        return e ? std::atoi(e) : 2;
-    }();
+    const int mt_min = mt_min_switch().tokens;   // #152: the gate/up rows' rule
     // Both multi-token kernels below are /arch:AVX2 translation units (nvfp4_avx2.cpp and iq_avx2.cpp),
     // so a CPU without AVX2 has to reach ggml-cpu's vec_dot instead.
     if (cpu_avx2_ok() && nt >= 2 && f.d_type == GgmlType::NVFP4 && nvfp4_mt() && f.n_ff % 64 == 0) {   // NVFP4 down:
