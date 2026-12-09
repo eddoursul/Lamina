@@ -261,7 +261,8 @@ std::string CorePlacement::tick(ExpertPool& pool) {
 #if defined(_WIN32)
     const auto now = std::chrono::steady_clock::now();
     const double s = std::chrono::duration<double>(now - at_).count();
-    if (!busy_.empty() && s < 1.0) return {};
+    // once a second after the first sample, a failed query too (it answers nothing: busy_ stays empty)
+    if (at_ != std::chrono::steady_clock::time_point{} && s < 1.0) return {};
     std::vector<uint64_t> cur = interrupt_times();
     // a first sample, or the engine idle since the last one (between requests): a new start, nothing to judge
     const bool fresh = busy_.empty() || s > 3.0 || cur.size() != busy_.size();
@@ -275,7 +276,8 @@ std::string CorePlacement::tick(ExpertPool& pool) {
     std::string moved;
     for (int t = -1; t < (int) workers_.size(); ++t) {   // the host, then the workers
         int& at = t < 0 ? host_ : workers_[(size_t) t];
-        if (at >= (int) hot_.size() || hot_[(size_t) at] < 2) continue;
+        // (-1: no processor known for the host, which HostPin leaves unpinned)
+        if (at < 0 || at >= (int) hot_.size() || hot_[(size_t) at] < 2) continue;
         const int to = quiet_processor(at, load);
         if (to < 0) continue;
         if (t < 0) pin_current_thread(to);
