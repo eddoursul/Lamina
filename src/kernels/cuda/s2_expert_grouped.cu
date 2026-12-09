@@ -13,7 +13,6 @@
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/dp4a.hpp"
-#include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/s2_expert_grouped.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -21,6 +20,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/quantize_act.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
+#include "q8_0_scaled.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -66,23 +66,7 @@ __global__ void swiglu_quantize_q8_0_scaled_kernel(const float* __restrict__ gat
     const float g = gate_up[idx];
     const float u = gate_up[n_pairs + idx];
     const float xv = (g / (1.0f + __expf(-g))) * u;
-    uint8_t* out = blocks + b * kQ8_0Bytes;
-
-    float amax = fabsf(xv);
-    amax = warp_max(amax);
-    const float s = amax > 0.f ? amax / 127.f : 0.f;
-    const float inv = s > 0.f ? 1.f / s : 0.f;
-    if (lane == 0) {
-        scales[b] = s;
-        const uint16_t d16bits = f16_from_f32(s);
-        out[0] = (uint8_t) (d16bits & 0xFF);
-        out[1] = (uint8_t) (d16bits >> 8);
-    }
-    const float t = xv * inv;
-    const float r = t + (t >= 0.f ? 0.5f : -0.5f);
-    int v = (int) r;
-    v = v < -127 ? -127 : (v > 127 ? 127 : v);
-    out[2 + lane] = (uint8_t) (int8_t) v;
+    q8_0_scaled_warp_block(xv, blocks + b * kQ8_0Bytes, scales + b, lane);
 }
 
 // ---- THE DOT PRODUCT'S INTEGERS FROM FEW INSTRUCTIONS.
