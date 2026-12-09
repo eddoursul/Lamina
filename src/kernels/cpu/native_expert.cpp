@@ -325,27 +325,27 @@ void ggml_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* x,
 }
 
 #if LAMINA_X86
-// The same through nvfp4_avx2.cpp's dot products of several tokens: each row decoded once for them, every token's
-// bits ggml's
+// The same through nvfp4_avx2.cpp's dot products of several tokens (at most MAXT: the entries' check_group): each row
+// decoded once for them, every token's bits ggml's
 template <class Act>
 void nvfp4_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* x, int nt, float* const* ff, int r0,
                    int r1, Act act) {
     const int n = (int) f.n_embd;
-    std::vector<float> g((size_t) nt), u((size_t) nt);
+    float g[MAXT], u[MAXT];
     for (int r = r0; r < r1; ++r) {
-        nvfp4_dots(blob + (size_t) r * f.gu_row, n, x, nt, g.data());
-        nvfp4_dots(blob + f.up_off + (size_t) r * f.gu_row, n, x, nt, u.data());
-        for (int t = 0; t < nt; ++t) ff[t][r] = act(g[(size_t) t], u[(size_t) t]);
+        nvfp4_dots(blob + (size_t) r * f.gu_row, n, x, nt, g);
+        nvfp4_dots(blob + f.up_off + (size_t) r * f.gu_row, n, x, nt, u);
+        for (int t = 0; t < nt; ++t) ff[t][r] = act(g[t], u[t]);
     }
 }
 
 // NVFP4 rows [r0, r1) of `w` the same way: out[t][r]
 void nvfp4_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* x, int nt, float* const* out, int r0,
                 int r1) {
-    std::vector<float> s((size_t) nt);
+    float s[MAXT];
     for (int r = r0; r < r1; ++r) {
-        nvfp4_dots(w + (size_t) r * row_bytes, n, x, nt, s.data());
-        for (int t = 0; t < nt; ++t) out[t][r] = s[(size_t) t];
+        nvfp4_dots(w + (size_t) r * row_bytes, n, x, nt, s);
+        for (int t = 0; t < nt; ++t) out[t][r] = s[t];
     }
 }
 #endif
