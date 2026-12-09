@@ -23,8 +23,8 @@
 namespace lamina::kernels::cpu {
 
 inline bool tq_supported(int ggml_type) noexcept { return ggml_type >= GgmlType::TQP5 && ggml_type <= GgmlType::TQP7; }
-/// Bits per step: 5, 6, 7 (0 for any other type).
-inline int tq_kbits(int ggml_type) noexcept { return tq_supported(ggml_type) ? ggml_type - 142 : 0; }
+/// Bits per step: TQP5's 5, TQP6's 6, TQP7's 7 (0 for any other type).
+inline int tq_kbits(int ggml_type) noexcept { return tq_supported(ggml_type) ? 5 + (ggml_type - GgmlType::TQP5) : 0; }
 /// Values per block of the trellis types, and bytes per block (2 + 8 * bits: 42, 50, 58).
 inline constexpr int kTqBlock = 128;
 inline size_t tq_block_bytes(int ggml_type) noexcept { return (size_t) (2 + 8 * tq_kbits(ggml_type)); }
