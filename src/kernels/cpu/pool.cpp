@@ -417,10 +417,10 @@ void restore_thread_affinity(const ThreadAffinity& previous) {
 #endif
 }
 
-ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, std::vector<int> cores)
-    : host_works_(host_works), wait_(cpu_mwaitx_ok()    ? ParkWait::Mwaitx
-                                     : cpu_waitpkg_ok() ? ParkWait::Umwait
-                                                        : ParkWait::Spin) {
+ExpertPool::ExpertPool(int n_workers, std::vector<int> cores)
+    : wait_(cpu_mwaitx_ok()    ? ParkWait::Mwaitx
+            : cpu_waitpkg_ok() ? ParkWait::Umwait
+                               : ParkWait::Spin) {
     if (cores.empty()) cores = CorePlacement(false).workers();
     n_ = n_workers > 0 ? n_workers : (int) cores.size();
     if (n_ < 1) n_ = 1;
@@ -429,7 +429,7 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, std::vector<int
     fstate_.reset(new FusedState[(size_t) kMaxSplitMulti]);
     threads_.reserve((size_t) n_);
     for (int i = 0; i < n_; ++i) {
-        const int core = pin ? (i < (int) cores.size() ? cores[(size_t) i] : -1) : -1;
+        const int core = i < (int) cores.size() ? cores[(size_t) i] : -1;
         threads_.emplace_back([this, core] {
             pin_this_thread(core);
             worker();
@@ -571,12 +571,12 @@ void ExpertPool::run_phase(int mode, int n_tasks, void (*first)(void*), void* ct
     njobs_ = n_tasks;
     head_.store(0, std::memory_order_relaxed);
     done_.store(0, std::memory_order_relaxed);
-    // The host claims through the same `head_` as the workers (pool.hpp: `host_works`), so a thread that arrives
+    // The host claims through the same `head_` as the workers (pool.hpp: the constructor), so a thread that arrives
     // late simply claims nothing; `done_` stays the completion signal, a release from whichever thread ran a task,
     // since the outputs are read after the phase.
     open_phase();
     if (first != nullptr) first(ctx);
-    if (host_works_) drain();
+    drain();
     while (done_.load(std::memory_order_acquire) != (uint32_t) n_tasks) cpu_relax();
     // Closed, not only done: see pool.hpp's phase protocol.
     close_phase();
@@ -594,8 +594,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const int nb = std::min(kMaxSplitMulti, n - b0);
         mjobs_ = jobs + b0;
         nfmt_ = &f;
-        const int threads = n_ + (host_works_ ? 1 : 0);
-        mtasks_ = 3 * threads;
+        mtasks_ = 3 * threads();
         mrows_ = (int64_t) nb * f.n_ff;
         const auto a = std::chrono::steady_clock::now();
         run_phase(5, mtasks_, b0 == 0 ? first : nullptr, ctx);
@@ -673,9 +672,8 @@ void ExpertPool::run_fused_native(const NativeFmt& f, ExpertJobMulti* jobs, int 
     mjobs_ = jobs;
     nfmt_ = &f;
     fn_ = n;
-    const int threads = n_ + (host_works_ ? 1 : 0);
     // about three parts per thread over the layer's experts in each half, as the two-phase path cuts them
-    fa_ = std::max(1, (3 * threads + n - 1) / n);
+    fa_ = std::max(1, (3 * threads() + n - 1) / n);
     fb_ = fa_;
     for (int e = 0; e < n; ++e) {   // every worker is parked (the previous phase closed): published by open_phase
         fstate_[(size_t) e].gu_done.store(0, std::memory_order_relaxed);

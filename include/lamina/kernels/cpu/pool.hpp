@@ -164,28 +164,18 @@ public:
     /// Worker i is pinned to `cores[i]` (none of `cores`: `CorePlacement(false).workers()`); `n_workers <= 0` means
     /// one on each.  The per-expert buffers are allocated here, so nothing in the token path allocates.
     ///
-    /// **`host_works` PUTS THE HOST THREAD INTO THE DRAIN.**
-    ///
-    /// The pool keeps a core for the host loop so the doorbell spin cannot steal a worker's cycles - but
-    /// during a phase the host does not spin, it waits, so that core is idle for the whole drain. Measured on the
-    /// 6-core machine this project targets: the engine's pool drained at **33.7 GB/s** where the same kernel on
-    /// 5 workers should reach 5/6 x 44.14 = 36.8 and the machine measures 44.14 GB/s on all six. So the sixth core
-    /// was being paid for and not used.
-    ///
-    /// With `host_works`, the host claims tasks itself instead of spinning on `done_`, and the pool is six
-    /// threads on six cores. `false` is the A/B arm and exists so the change is measurable rather than
-    /// asserted - the counter it moves is `pool phases ... drain`, which is host-side and needs no profiler.
-    explicit ExpertPool(int n_workers = 0, bool pin = true, bool host_works = true, std::vector<int> cores = {});
+    /// The host thread drains a phase's tasks beside the workers: its core, left to the host loop so that the
+    /// doorbell spin takes no worker's cycles, would otherwise idle while a phase runs.
+    explicit ExpertPool(int n_workers = 0, std::vector<int> cores = {});
     ~ExpertPool();
     ExpertPool(const ExpertPool&) = delete;
     ExpertPool& operator=(const ExpertPool&) = delete;
 
     int workers() const { return n_; }
+    /// The threads a phase runs on: the workers and the host.
+    int threads() const { return n_ + 1; }
     /// Moves worker `i` to logical processor `core` (CorePlacement::tick).
     void pin_worker(int i, int core);
-    /// Whether the host thread also drains.  Reported at startup, because "the engine adapts to the machine it
-    /// is on" is only true if the engine says which adaptation it took.
-    bool host_works() const { return host_works_; }
 
     /// A native pack's layer for multi-token jobs, every expert split by rows across all threads: the gate/up
     /// rows, then the intermediate's quantization on the host, then the down rows, each phase blocking until
@@ -236,7 +226,6 @@ private:
     void close_phase();
 
     int n_ = 0;
-    bool host_works_ = true;
     enum class ParkWait { Spin, Mwaitx, Umwait };
     ParkWait wait_ = ParkWait::Spin;
     int njobs_ = 0;

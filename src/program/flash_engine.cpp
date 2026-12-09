@@ -996,7 +996,7 @@ int FlashEngine::make_host() {
     // where the host loop and the pool's workers run, moved off the processors that take interrupts as generation
     // goes (drive_window); with a second GPU, whose work raises most of them, the first core starts free
     placement.emplace(/*spare_first=*/rv.second_gpu >= 0);
-    pool.emplace(o.pool_workers, /*pin=*/true, /*host_works=*/true, placement->workers());
+    pool.emplace(o.pool_workers, placement->workers());
     host_pin.emplace(placement->host());
     std::fprintf(stderr, "lamina: session is up; locating the head\n");
     const lamina::core::WeightRef* wo = wt.find("output.weight");
@@ -1417,9 +1417,8 @@ int FlashEngine::make_drive() {
     for (int i = 0; i < pool->workers() && i < (int) placement->workers().size(); ++i)
         on += (i > 0 ? "," : "") + std::to_string(placement->workers()[(size_t) i]);
     const std::string parked = *pool->park_wait() ? std::string(" (parked in ") + pool->park_wait() + ")" : "";
-    std::fprintf(stderr, "lamina: %d pool workers on logical processors %s%s, the host thread on %d%s\n",
-                 pool->workers(), on.c_str(), parked.c_str(), placement->host(),
-                 pool->host_works() ? " (draining too)" : "");
+    std::fprintf(stderr, "lamina: %d pool workers on logical processors %s%s, the host thread on %d (draining too)\n",
+                 pool->workers(), on.c_str(), parked.c_str(), placement->host());
 
     mem_mark("the expert cache");
     t_start = Clock::now();
