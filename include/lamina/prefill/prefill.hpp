@@ -1,12 +1,13 @@
 // include/lamina/prefill/prefill.hpp - batched prompt processing.
 //
-// The prompt's positions [pos0, pos0 + n) are processed in chunks through all 48 layers, leaving the session state
-// (GDN recurrence and conv state, QSA KV pools and indexer, PLE history) where the token path would have left it; the
-// decode loop then continues with the next token.  Per layer: the projections are tensor-core GEMMs (quantized
+// The prompt's positions [pos0, pos0 + n) are processed in chunks through the model's layers, leaving the session
+// state (GDN recurrence and conv state, QSA KV pools and indexer, PLE history) where the token path would have left it;
+// the decode loop then continues with the next token.  Per layer: the projections are tensor-core GEMMs (quantized
 // weights dequantized to FP16 on the fly, BF16 weights as they are) and the recurrences walk the tokens inside one
 // kernel, in sub-chunks of up to 2048 tokens whose buffers are reused; the routed experts then run over the whole
 // chunk (lamina/prefill/experts.hpp), so an expert the cache does not hold is streamed once per chunk.  Long chunks
-// cost little VRAM besides the residual stream (~55 KB a token).
+// cost little VRAM besides the rows a token keeps for the whole chunk: the residual's hc streams of n_embd floats and
+// a few more rows of n_embd (prefill.cpp's `layout`).
 //
 // Requires the native weights (`--native`): every quantized projection must carry its GGUF blocks.
 #pragma once

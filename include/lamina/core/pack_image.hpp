@@ -38,7 +38,7 @@ public:
     /// One float tensor in dense.bin: its index row's bytes, padded with zeros to the next 64 B.
     struct Piece {
         std::string name;
-        size_t shard = 0;    ///< into shards()
+        size_t shard = 0;    ///< into the shards `build` took
         uint32_t type = 0;   ///< the tensor's GGML type in the GGUF
         Conv conv = Conv::Copy;
         uint64_t src_off = 0;   ///< absolute, in the shard's file
@@ -68,7 +68,6 @@ public:
     std::string where() const override { return "the pack computed from " + source_; }
 
     const std::vector<Piece>& pieces() const { return pieces_; }
-    const std::vector<std::string>& shards() const { return shards_; }
     /// dense.bin's size: its pieces lie as their rows do in the arena
     uint64_t dense_bytes() const { return index_.pool; }
     /// The index's rows of the tensors served from the GGUF (their shape alone)

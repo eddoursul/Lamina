@@ -793,7 +793,6 @@ void PromptSplit::set_order(const std::vector<int32_t>& order) {
     impl_->order = order;
     for (auto& t : impl_->st) t->p.set_order(order);
 }
-bool PromptSplit::active() const { return impl_->on; }
 const PrefillStats& PromptSplit::stats(int stage) const { return impl_->st[(size_t) stage]->p.stats(); }
 void PromptSplit::set_profile(bool on) {
     for (auto& t : impl_->st) t->p.profile = on;

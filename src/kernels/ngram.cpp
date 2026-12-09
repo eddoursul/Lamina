@@ -158,7 +158,6 @@ struct PleTable::Impl {
     int type = GgmlType::IQ4_NL;   // a type ple_row_bytes takes
     int head_dim = PLE_HEAD_DIM;   // a row's values
     uint32_t row_bytes = PLE_ROW_BYTES_IQ4_NL;
-    mutable uint64_t bytes_read = 0;
     // Direct mode: the mapping above is released after the header parse and every row comes
     // from an unbuffered SSD read into `raw`.
     PleIo mode = PleIo::Mmap;
@@ -416,13 +415,11 @@ void PleTable::wait_ram_load() {
 PleIo PleTable::mode() const { return impl_->mode; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
 int PleTable::head_dim() const { return impl_->head_dim; }
-uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
 
 void PleTable::read_row(uint32_t row, float* out160) const {
     if (impl_->from_ram()) {
         if (row >= impl_->n_rows) std::memset(out160, 0, (size_t) impl_->head_dim * sizeof(float));
         else ple_dequant_row(impl_->type, impl_->ram + (size_t) row * impl_->row_bytes, out160, impl_->head_dim);
-        impl_->bytes_read += impl_->row_bytes;
         return;
     }
     if (impl_->direct() && impl_->reader.is_open()) {
@@ -434,7 +431,6 @@ void PleTable::read_row(uint32_t row, float* out160) const {
             return;
         }
         ple_dequant_row(impl_->type, raw, out160, impl_->head_dim);
-        impl_->bytes_read += impl_->row_bytes;
         return;
     }
     if (impl_->data == nullptr || row >= impl_->n_rows) {
@@ -442,7 +438,6 @@ void PleTable::read_row(uint32_t row, float* out160) const {
         return;
     }
     ple_dequant_row(impl_->type, impl_->data + (size_t) row * impl_->row_bytes, out160, impl_->head_dim);
-    impl_->bytes_read += impl_->row_bytes;
 }
 
 bool PleTable::issue(const uint32_t* rows16) {
@@ -474,7 +469,6 @@ bool PleTable::collect(float* out2560, std::string& err) {
         for (int h = 0; h < PLE_N_HEADS; ++h)
             ple_dequant_row(impl_->type, impl_->raw + (size_t) h * impl_->row_bytes,
                             out2560 + (size_t) h * impl_->head_dim, impl_->head_dim);
-        impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->row_bytes;
         return true;
     }
     for (int h = 0; h < PLE_N_HEADS; ++h) read_row(impl_->rows[h], out2560 + (size_t) h * impl_->head_dim);
@@ -493,7 +487,6 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         if (!impl_->reader.collect(ticket, err)) return false;
         for (size_t i = 0; i < n; ++i)
             ple_dequant_row(impl_->type, raw.data() + i * impl_->row_bytes, out + i * impl_->head_dim, impl_->head_dim);
-        impl_->bytes_read += (uint64_t) n * impl_->row_bytes;
         return true;
     }
     // A mapped table not in the file cache serves this loop as serial demand faults, a random page at a time (16 a
@@ -544,7 +537,6 @@ bool PleTable::ahead_collect(int slot, float* out2560, std::string& err) {
     for (int h = 0; h < PLE_N_HEADS; ++h)
         ple_dequant_row(impl_->type, a.raw + (size_t) h * impl_->row_bytes, out2560 + (size_t) h * impl_->head_dim,
                         impl_->head_dim);
-    impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->row_bytes;
     return true;
 }
 

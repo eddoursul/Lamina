@@ -95,7 +95,6 @@ public:
     /// a run() call (`ran` says when it has decided).
     bool begin(const std::vector<Region>& regions, int64_t chunk, int64_t pos0, int64_t cells, bool checkpoints,
                std::string& err);
-    bool active() const;
     /// Before the first stage's run() with marks (Prefill::set_marks): the same positions and buffers.  Each stage
     /// saves its layers' state at one as it passes it: a mark inside its chunk as its prompt path's, one at its
     /// chunk's end after that chunk.  false: a stage's GPU has no VRAM for them (Prefill::reserve_marks): none taken.

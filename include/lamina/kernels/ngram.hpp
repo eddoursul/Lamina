@@ -213,9 +213,6 @@ public:
     /// One row -> head_dim() floats, for diagnostics and for the parity test's oracle comparison.
     void read_row(uint32_t row, float* out160) const;
 
-    /// Bytes actually touched since `open`, for measuring how often the rows are not ready.
-    uint64_t bytes_read() const;
-
     /// One line of reader statistics (Direct mode), e.g. for --stats. Empty in Mmap mode.
     std::string io_report() const;
     PleIo mode() const;

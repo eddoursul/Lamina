@@ -39,10 +39,6 @@ public:
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                 int64_t ldy = 0, float beta = 0.0f);
 
-    uint16_t* scratch() const { return scratch_; }
-    int64_t scratch_elems() const { return scratch_elems_; }
-    void* stream() const { return stream_; }
-
 private:
     void* stream_ = nullptr;
     uint16_t* scratch_ = nullptr;
