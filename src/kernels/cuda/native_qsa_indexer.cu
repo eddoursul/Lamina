@@ -112,25 +112,6 @@ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict_
         __syncthreads();   // this token's tail and pooled writes before the next token reads them
     }
 }
-// ---- C-2: the batched append.  The pooled key of a completed block b (its last cell pos = 4b+3), computed with
-// the single append's arithmetic: keys rounded through F16, summed tail[0]+tail[1]+tail[2]+incoming in that order,
-// the RMS norm, gamma, the rotation at pos_base + 4b.  `k(j)` is the key of the block's cell j: a row of this batch
-// (cell >= p0) or the tail the previous batch left (cell < p0).  Only the batch's last completed block writes the
-// spare after it (every earlier one's is overwritten by the next block in order).
-template <int MODE>
-__device__ __forceinline__ float pooled_value(const float* values, int d, int rope_pos, float theta_scale,
-                                              const int32_t* mtab, bool zero_pos, const RopeKernelArgs& k,
-                                              const RopeTab& rt) {
-    float y = values[d];
-    if (d < ROT) {
-        const int pair = d % (ROT / 2);
-        float c, s;
-        rope_cs<MODE>(rt, k, theta_scale, zero_pos ? 0 : mrope_pos(mtab, rope_pos, pair), pair, c, s);
-        const float a = values[pair], z = values[pair + ROT / 2];
-        y = d < ROT / 2 ? a * c - z * s : a * s + z * c;
-    }
-    return y;
-}
 struct Span {
     const void* p;
     std::size_t n;
