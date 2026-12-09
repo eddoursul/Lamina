@@ -1,6 +1,6 @@
-// Numerical contract: pinned ggml/src/ggml-cuda/rope.cu, rope_multi/rope_yarn.
-// Text positions are equal across the four IMRoPE sections, so section routing
-// reduces to the one position associated with each contiguous row.
+// Numerical contract: ggml/src/ggml-cuda/rope.cu's rope_multi (interleaved M-RoPE) and rope_yarn's scaling. A
+// pair takes its position through the M-RoPE table when one is set (mrope.hpp): equal in every section for text, a
+// picture's own h and w.
 // MIT License
 //
 // Copyright (c) 2023-2026 The ggml authors
