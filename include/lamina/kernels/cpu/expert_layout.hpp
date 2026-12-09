@@ -90,7 +90,7 @@ inline bool q2_native_kernels(int type, int64_t n_in) {
 }
 /// The CPU's brand string (CPUID 0x80000002..4), for messages; "unknown" when it has none.
 std::string cpu_name();
-/// Q2_0 GGUF rows / activation quantizer on the kernels this CPU has.
+/// Q2_0 GGUF rows (`nt` tokens, 1 .. MAXT: check_group) / activation quantizer on the kernels this CPU has.
 void q2_rows_any(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt, float* const* out,
                  int r0, int r1);
 void act_quant_any(const float* x, int n, ActQ& a);

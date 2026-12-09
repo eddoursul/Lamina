@@ -72,6 +72,14 @@ void act_quant(const float* x, int n, ActQ& a);
 
 /// The most tokens a multi-token row kernel and a pool job take.
 inline constexpr int MAXT = kMmvqMaxCols;
+/// The tokens of a group for the rows' entries (native_gu_rows, native_down_rows, q2_rows_any) and the pool's jobs:
+/// 1 .. MAXT, which their pointer arrays and the kernels' token switches hold.  Another count is a caller's bug,
+/// refused with a message naming `who`, then abort() (a pool worker cannot throw), instead of rows read or written
+/// past their arrays or left unwritten.
+[[noreturn]] void refuse_group(int nt, const char* who);
+inline void check_group(int nt, const char* who) {
+    if (nt < 1 || nt > MAXT) refuse_group(nt, who);
+}
 
 /// Rows [r0, r1) of a Q2_0 matrix in the GGUF block layout (18 bytes per 64 weights, `row_bytes`
 /// per row, `nblocks` blocks each) against `nt` activations: out[t][r].  It and `act_quant` are the

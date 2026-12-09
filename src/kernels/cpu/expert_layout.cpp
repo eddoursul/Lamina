@@ -25,6 +25,11 @@ int iq256_gather_setting() {
     return s;
 }
 
+void refuse_group(int nt, const char* who) {
+    std::fprintf(stderr, "lamina: %s given %d tokens (a group takes 1 .. %d)\n", who, nt, MAXT);
+    std::abort();
+}
+
 namespace {
 bool bit(unsigned reg, int n) { return ((reg >> n) & 1u) != 0; }
 }   // namespace
@@ -216,6 +221,7 @@ std::string cpu_name() {
 
 void q2_rows_any(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt, float* const* out,
                  int r0, int r1) {
+    check_group(nt, "q2_rows_any");
     if (cpu_avx512_ok()) q2_0_gguf_rows_multi(w, row_bytes, nblocks, a, nt, out, r0, r1);
     else q2_0_gguf_rows_multi_avx2(w, row_bytes, nblocks, a, nt, out, r0, r1);
 }

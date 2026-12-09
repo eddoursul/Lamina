@@ -376,6 +376,11 @@ void pin_this_thread(int core) {
 #endif
 }
 
+// every job a group its parts' arrays hold, checked on the host before a worker reads one
+void check_jobs(const ExpertJobMulti* jobs, int n) {
+    for (int e = 0; e < n; ++e) check_group(jobs[e].nt, "a pool job");
+}
+
 }   // namespace
 
 ThreadAffinity pin_current_thread(int core) {
@@ -588,6 +593,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         if (first != nullptr) first(ctx);
         return;
     }
+    check_jobs(jobs, n);
     const auto t0 = std::chrono::steady_clock::now();
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
@@ -665,6 +671,7 @@ void ExpertPool::run_fused_native(const NativeFmt& f, ExpertJobMulti* jobs, int 
         run_split_multi_native(f, jobs, n, first, ctx);
         return;
     }
+    check_jobs(jobs, n);
     const auto t0 = std::chrono::steady_clock::now();
     mjobs_ = jobs;
     nfmt_ = &f;

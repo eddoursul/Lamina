@@ -353,6 +353,7 @@ void nvfp4_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* x,
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
                     int r1) {
+    check_group(nt, "native_gu_rows");
     if (f.act == 1) {   // Inkling 2: the products times the blob's gate/up scale, then its activation
         float sc = 1.f;
         if (f.scale_off) std::memcpy(&sc, blob + f.scale_off, 4);
@@ -396,6 +397,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out, int r0,
                       int r1) {
+    check_group(nt, "native_down_rows");
     const uint8_t* w = blob + f.down_off;
     const int n = (int) f.n_ff;
     if (nt >= f.d_mt_min) {

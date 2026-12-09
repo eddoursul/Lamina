@@ -105,12 +105,12 @@ float native_swiglu_exact(float g, float u) noexcept;
 /// FMA, 0 a product then a sum, -1 neither.  Probed on two blocks whose quants are zero; --expert-math exact's GPU
 /// dots follow it (NativeFmt::q5k_fma, which native_fmt sets from it).
 int ggml_q5_K_mins_rounding();
-/// ff[t][r] = act(gate_r . a[t], up_r . a[t]) for rows r in [r0, r1), `nt` tokens: the layer's activation (SwiGLU as
-/// f.exact says, its clamp, Inkling 2's), on f.gu_kernel from f.gu_mt_min tokens (1: a token's rows the same alone and
-/// in any group).
+/// ff[t][r] = act(gate_r . a[t], up_r . a[t]) for rows r in [r0, r1), `nt` tokens (1 .. MAXT, check_group): the
+/// layer's activation (SwiGLU as f.exact says, its clamp, Inkling 2's), on f.gu_kernel from f.gu_mt_min tokens (1: a
+/// token's rows the same alone and in any group).
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
                     int r1);
-/// out[t][r] = down_r . hq[t] for rows r in [r0, r1), on f.d_kernel from f.d_mt_min tokens.
+/// out[t][r] = down_r . hq[t] for rows r in [r0, r1), `nt` tokens (1 .. MAXT), on f.d_kernel from f.d_mt_min tokens.
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out, int r0,
                       int r1);
 

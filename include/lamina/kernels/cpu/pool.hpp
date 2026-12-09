@@ -50,8 +50,8 @@
 
 namespace lamina::kernels::cpu {
 
-/// One expert for the `nt` tokens of a verify window that were routed to it.  The activations are shared
-/// read-only across the batch (one per token, quantized once a layer); each token's output is written by the
+/// One expert for the `nt` tokens (1 .. MAXT: check_group) of a verify window that were routed to it.  The activations
+/// are shared read-only across the batch (one per token, quantized once a layer); each token's output is written by the
 /// threads that run its rows, unweighted: the caller applies the router weights where it sums the experts.
 struct ExpertJobMulti {
     const uint8_t* blob = nullptr;
