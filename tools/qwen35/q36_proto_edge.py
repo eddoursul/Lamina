@@ -96,16 +96,19 @@ res = eng.batch([{"ids": P[4], "n": 40, "slot": 2, "keys": keys}, {"ids": P[5], 
 check("a sampled request in a batch equals the same request alone", res["tokens"][0] == toks,
       "%d / %d tokens" % (len(res["tokens"][0]), len(toks)))
 
-# 5. the context's end: a prompt of ctx - 40 tokens and max_new 400 finishes with length
+# 5. the context's end: a prompt of ctx - 60 tokens and max_new 400 is refused, one of ctx - 80 and max_new 50 finishes
 ctx = int(eng.ready.split()[1])
-long_prompt = (filler * 4)[:ctx - 60]
+long_prompt = (filler * (ctx // len(filler) + 1))[:ctx - 60]
 eng.send("BGEN 3 400 " + ",".join(map(str, long_prompt)))
 r5 = lines_until(lambda l: l.startswith("ERR") or l.startswith("BADM"))
 check("a request that cannot fit its answer is refused with the engine's message", r5[-1].startswith("ERR prompt"), r5[-1][:80])
 eng.send("BGEN 3 50 " + ",".join(map(str, long_prompt[:ctx - 80])))
 r6 = lines_until(lambda l: l.startswith("BADM"))
-bd = lines_until(lambda l: l.startswith("BDONE 3"))
-check("a request to the context's end finishes", bd[-1].split()[3] in ("length", "stop"), bd[-1])
+if r6[-1] == "BADM 3 1":
+    end = lines_until(lambda l: l.startswith("BDONE 3"))[-1].split()[3]
+else:   # (an answer that ends at its first token ends with the admission, its DONE line)
+    end = [l for l in r6 if l.startswith("DONE")][0].split()[5]
+check("a request to the context's end finishes", end in ("length", "stop"), end)
 
 eng.close()
 print("GATE", "PASS" if ok else "FAIL")
