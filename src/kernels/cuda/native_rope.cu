@@ -105,6 +105,6 @@ void native_rope_apply_tokens(const float* x, float* out, int rows, int head_dim
         apply<false><<<grid, 128, 0, st>>>(x, out, rows, head_dim, n_rot, theta_scale, positions, mrope_table(), heads,
                                            pos_stride, k);
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) cuda_failed("native_rope_apply: %s", cudaGetErrorString(error));
 }
 }   // namespace lamina::kernels

@@ -20,6 +20,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_moe.hpp"
 #include <cuda_runtime.h>
 #include <cstddef>
@@ -126,7 +127,7 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
     combine<<<unsigned((n_embd + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(parts, weights, shared,
                                                                                            output, n_embd, int(k));
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) cuda_failed("native_moe_combine: %s", cudaGetErrorString(error));
 }
 void native_moe_gather_combine(const float* gpu_rows, const float* host_rows, const int32_t* dst, const int32_t* count,
                                const int32_t* dst2, const int32_t* count2, const int32_t* dst3, const int32_t* count3,
@@ -142,6 +143,6 @@ void native_moe_gather_combine(const float* gpu_rows, const float* host_rows, co
                                                                         dst3, count3, weights, shared, shared_gate,
                                                                         output, n_embd, int(k));
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) cuda_failed("native_moe_gather_combine: %s", cudaGetErrorString(error));
 }
 }   // namespace lamina::kernels

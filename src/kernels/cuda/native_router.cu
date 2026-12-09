@@ -25,6 +25,7 @@
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/f16_bits.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_router.hpp"
 #include "lamina/kernels/order_key.cuh"
@@ -364,15 +365,17 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
         else native_router_top10_multi(logits, ids, weights, n_tok, stream);
         return;
     }
-    if (!stream || n_tok < 1 || !native_router_topk_supported(n_expert, k) ||
-        !valid(logits, (size_t) n_tok * n_expert * 4) || !valid(ids, (size_t) n_tok * k * 4) ||
-        !valid(weights, (size_t) n_tok * k * 4))
-        throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k) and aligned buffers");
+    const size_t nl = (size_t) n_tok * n_expert * 4, no = (size_t) n_tok * k * 4;
+    if (!stream || n_tok < 1 || !native_router_topk_supported(n_expert, k) || !valid(logits, nl) || !valid(ids, no) ||
+        !valid(weights, no) || overlap(logits, nl, ids, no) || overlap(logits, nl, weights, no) ||
+        overlap(ids, no, weights, no))
+        throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k), aligned buffers and "
+                                    "disjoint outputs");
     route_topk<kRouteA3BExperts, kRouteA3BPicks>
         <<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights,
                                                                                               n_tok);
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) cuda_failed("native_router_topk: %s", cudaGetErrorString(error));
 }
 void native_router_top10(const float* logits, int32_t* ids, float* weights, void* stream) {
     constexpr size_t nl = kRouteExperts * 4, no = kRoutePicks * 4;
@@ -381,7 +384,7 @@ void native_router_top10(const float* logits, int32_t* ids, float* weights, void
         throw std::invalid_argument("native router requires a stream, aligned spans, and disjoint outputs");
     route<kRouteExperts, kRoutePicks><<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) cuda_failed("native_router_top10: %s", cudaGetErrorString(error));
 }
 void verify_router(const VerifyRouterArgs& a, void* stream) {
     if (!stream || a.n_tok < 1 || a.n_tok > kMmvqMaxCols || !with_routing(a.n_expert, a.k, [](auto, auto) {}) ||
@@ -408,7 +411,7 @@ void verify_router(const VerifyRouterArgs& a, void* stream) {
         }
     });
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) cuda_failed("verify_router: %s", cudaGetErrorString(error));
 }
 void verify_router_bias_update(const float* logits, const float* predicted, int n_tok, float* bias, void* stream,
                                int n_expert) {
@@ -421,7 +424,7 @@ void verify_router_bias_update(const float* logits, const float* predicted, int 
         bias_update<kRouteExperts><<<1, kRouteExperts, 0, st>>>(logits, predicted, n_tok, scale, bias);
     else bias_update<kRouteA3BExperts><<<1, kRouteA3BExperts, 0, st>>>(logits, predicted, n_tok, scale, bias);
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) cuda_failed("verify_router_bias_update: %s", cudaGetErrorString(error));
 }
 void native_router_top10_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream) {
     native_router_route_multi(logits, ids, weights, kRouteExperts, kRoutePicks, n_tok, stream);
@@ -440,6 +443,6 @@ void native_router_route_multi(const float* logits, int32_t* ids, float* weights
         route<ne, tk><<<unsigned(n_tok), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
     });
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) cuda_failed("native_router_route_multi: %s", cudaGetErrorString(error));
 }
 }   // namespace lamina::kernels

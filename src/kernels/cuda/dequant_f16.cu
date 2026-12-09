@@ -369,7 +369,6 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
         }
         return;
     }
-    cudaGetLastError();   // an earlier call's error is not this launch's: the check below reads this launch only
 #define LAMINA_DQ(TY)                                                                                                  \
     case TY: dequant_kernel<TY><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out); break
     switch (type) {
