@@ -65,11 +65,11 @@ struct ExpertJobMulti {
 };
 
 /// Each PHYSICAL core's logical processors (SMT siblings together), in the OS's order.  The pool runs one thread
-/// per physical core, so a worker is never scheduled onto an SMT sibling of another worker.  On the 6-core/12-thread
-/// machine this project measures on, `hardware_concurrency()/2` workers on logical processors 0..5 would put every
-/// worker on a sibling pair and halve the useful bandwidth - which is exactly the kind of error that shows up as
-/// "the CPU path is slower than the model says" with no clue why.  Only the processors the process may run on (its
-/// affinity: Linux's, and Windows' where it is of one processor group).
+/// per physical core, so a worker is never scheduled onto an SMT sibling of another worker.  On a 6-core/12-thread
+/// CPU that numbers each core's siblings together, `hardware_concurrency()/2` workers on logical processors 0..5
+/// would share three cores in sibling pairs and halve the useful bandwidth - an error that shows only as a CPU path
+/// slower than the model says.  Only the processors the process may run on (its affinity: Linux's, and Windows'
+/// where it is of one processor group).
 std::vector<std::vector<int>> physical_cores();
 
 /// The threads' places at the start: the host's logical processor and the workers', in order
@@ -133,9 +133,9 @@ struct ThreadAffinity {
 /// without stealing a worker's cycles.  Nothing in the pool can enforce the other half of that, so this is it:
 /// the host loop calls this on entry and restores on exit (`HostPin`).
 ///
-/// MEASURED, and this is why it exists: the pool runs at **36.32 GB/s on 5 workers with nothing else running**
-/// - exactly 5/6 of L9's 44.14 on 6 - and at **26.9 GB/s inside the host loop**, where the unpinned spinning
-/// host is free to land on a worker's core or its SMT sibling.  That 1.35x is not the kernel.
+/// MEASURED on a 6-core CPU, and this is why it exists: the pool ran at **36.32 GB/s on 5 workers with nothing else
+/// running** - 5/6 of the 44.14 GB/s six cores read - and at **26.9 GB/s inside the host loop**, where the unpinned
+/// spinning host is free to land on a worker's core or its SMT sibling.  That 1.35x is not the kernel.
 ///
 /// Pins the calling thread to `core` (a processor as physical_cores numbers them: Windows Group * 64 + bit) and
 /// returns the PREVIOUS affinity; pass it to `restore_thread_affinity`.
@@ -230,7 +230,7 @@ private:
     ParkWait wait_ = ParkWait::Spin;
     int njobs_ = 0;
     double ms_drain_ = 0.0;
-    // ---- EACH ATOMIC GETS ITS OWN CACHE LINE, AND THE PARK LOOP WRITES NOTHING SHARED.  (Review finding C3.)
+    // ---- EACH ATOMIC GETS ITS OWN CACHE LINE, AND THE PARK LOOP WRITES NOTHING SHARED.
     //
     // Adjacent atomics that workers and the host contend on invalidate each other on every access, and a
     // diagnostic counter the park loop once incremented on every iteration hammered the very line the host
