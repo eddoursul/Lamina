@@ -3,9 +3,10 @@
 // A CTA takes TM tiles of 16 weight rows (mma's M) and walks their K in stages of SB weight blocks, ST in flight: all
 // its threads copy a stage of its rows into shared memory with 16-byte cp.async, a row's bytes from the 16-byte
 // boundary below them (a row of a non-multiple of 16 starts `shift` bytes into its copy). A tile's UPT warps take a
-// unit of the stage each and decode it into A fragments; the window's tokens are mma's N (8, zero-padded), read from
-// the interleaved q8_1 copy (a fragment's 32 ints contiguous) a stage ahead. A tile's warps' sums are added in warp
-// order. Each column's arithmetic is its own, so a token's result does not depend on how many tokens the window holds.
+// unit of the stage each and decode it into A fragments; the window's tokens are mma's N (8: the columns past the
+// copy's cp read as zeros), read from the interleaved q8_1 copy (a fragment's 32 ints contiguous) a stage ahead. A
+// tile's warps' sums are added in warp order. Each column's arithmetic is its own, so a token's result does not
+// depend on how many tokens the window holds.
 //
 // mma.m16n8k16 / m16n8k32 .s8 fragments (lane = 4 g + t): A row g (and g + 8), k 4t..4t+3 (and 16 + 4t..); B column g,
 // k 4t..4t+3 (and 16 + 4t..); C rows g / g + 8, columns 2t, 2t + 1.
@@ -59,7 +60,8 @@ template <bool AL> __device__ __forceinline__ int rd(const uint8_t* p) {
 __device__ __forceinline__ float half_lo(int w) { return __half2float(__ushort_as_half((unsigned short) w)); }
 __device__ __forceinline__ float half_hi(int w) { return __half2float(__ushort_as_half((unsigned short) (w >> 16))); }
 
-// The window's tokens: the interleaved q8_1 copy of 2-8 columns, cp of them (2, 4, 8; zero-padded)
+// The window's tokens: the interleaved q8_1 copy of 2-8 columns, cp of them (2, 4, 8: those past the window's
+// columns unwritten, their sums never stored), the columns past cp read as zeros
 struct Acts {
     const int* bm;     // bm[(kb 8 + i) cp + c]: int i of column c's block kb
     const float* dl;   // dl[kb cp + c]: its scale
