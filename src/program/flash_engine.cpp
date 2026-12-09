@@ -46,7 +46,6 @@
 #include "lamina/kernels/qsa.hpp"
 #include "lamina/kernels/qsa_select.hpp"
 #include "lamina/kernels/rope_scaling.hpp"
-#include "lamina/kernels/s2_expert_grouped.hpp"
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/platform/cpu_arch.hpp"

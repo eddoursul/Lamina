@@ -7,7 +7,6 @@
 #include "lamina/kernels/ngram.hpp"
 #include "lamina/kernels/qsa.hpp"
 #include "lamina/kernels/quantize_act.hpp"
-#include "lamina/kernels/s2_expert_grouped.hpp"
 
 #include <cuda_runtime.h>
 

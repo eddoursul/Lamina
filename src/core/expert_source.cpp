@@ -7,7 +7,6 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/quantize_act.hpp"
-#include "lamina/kernels/s2_expert_grouped.hpp"
 #include "lamina/platform/cpu_arch.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/notice.hpp"

@@ -33,7 +33,6 @@
 #include "mmvf_multi.cuh"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#include <atomic>
 #include <cfloat>
 #include <cstddef>
 #include <cstdint>
