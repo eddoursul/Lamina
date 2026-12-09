@@ -29,7 +29,11 @@
 namespace lamina::kernels::cpu {
 namespace {
 
-const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((ggml_type) type); }
+// ggml-cpu's entry for `type`, nullptr past its table: ggml indexes it unchecked, and a file names ids it lacks (MXFP8,
+// the APR types)
+const ggml_type_traits_cpu* traits(int type) {
+    return type >= 0 && type < GGML_TYPE_COUNT ? ggml_get_type_traits_cpu((ggml_type) type) : nullptr;
+}
 
 void init_once() {
     static std::once_flag once;
@@ -185,8 +189,9 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     const ggml_type_traits_cpu* tg = traits(gu_type);
     const ggml_type_traits_cpu* td = traits(d_type);
     if (tg == nullptr || tg->vec_dot == nullptr || td == nullptr || td->vec_dot == nullptr) {
-        err = "native experts: ggml-cpu has no dot product for type " +
-              std::to_string(tg && tg->vec_dot ? d_type : gu_type);
+        const int t = tg && tg->vec_dot ? d_type : gu_type;
+        err = std::string("native experts: ggml-cpu has no dot product for ") + lamina::ggml_type_name((uint32_t) t) +
+              " (type " + std::to_string(t) + ")";
         return false;
     }
     const ggml_type_traits_cpu* ag = traits(tg->vec_dot_type);

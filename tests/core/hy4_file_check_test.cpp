@@ -3,7 +3,8 @@
 // those widths changed (its tensors laid out to match, so the layout check passes) is refused, naming the limit (the
 // embedding's rows too).  A file whose MTP block holds a matrix the path does not read is refused where the start
 // loads that block, under the options a server's config gives (file_check_options); a float vector in F16, which the
-// load reads, is taken.
+// load reads, is taken.  Routed experts of a type the GGUF reader sizes but ggml-cpu's type table lacks (MXFP8, an APR
+// trellis type the engine has no kernels for) are refused, naming it.
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -44,6 +45,8 @@ struct TempDir {
 struct Dims {
     uint64_t embd = 256, q_lora = 32, kv_lora = 512, k_head = 256, v_head = 32, n_rot = 64, heads = 32;
     uint64_t idx_heads = 16, idx_dim = 128, hc = 4, experts = 4, top_k = 2, eng_dim = 16, vocab = 8, mtp = 0;
+    uint64_t exp_width = 32;                      // the routed experts' latent and hidden
+    uint32_t exp_type = lamina::GgmlType::BF16;   // and their type
 };
 
 std::vector<fixture::Kv> metadata(const Dims& d) {
@@ -75,8 +78,8 @@ std::vector<fixture::Kv> metadata(const Dims& d) {
                           u32(p + "feed_forward_length", 32),
                           u32(p + "expert_count", d.experts),
                           u32(p + "expert_used_count", d.top_k),
-                          u32(p + "expert_feed_forward_length", 32),
-                          u32(p + "expert_latent_length", 32),
+                          u32(p + "expert_feed_forward_length", d.exp_width),
+                          u32(p + "expert_latent_length", d.exp_width),
                           u32(p + "expert_shared_count", 1),
                           f32(p + "expert_weights_scale", 1.0f),
                           u32(p + "expert_weights_norm", 1),
@@ -105,9 +108,9 @@ std::vector<fixture::Kv> metadata(const Dims& d) {
 }
 
 /// The tensors Hy4's layout table names for `g`, the MTP block's too, of the types the file check takes: the dense
-/// matrices Q8_0, the routed experts and the head BF16, the Engram table F8_E4M3, the rest F32; `f16` (a name, or
-/// empty) F16, which the path does not read.
-std::vector<fixture::Tensor> tensors_of(const lamina::hy4::Geometry& g, const std::string& f16) {
+/// matrices Q8_0, the head BF16, the routed experts `experts`, the Engram table F8_E4M3, the rest F32; `f16` (a name,
+/// or empty) F16, which the path does not read.
+std::vector<fixture::Tensor> tensors_of(const lamina::hy4::Geometry& g, const std::string& f16, uint32_t experts) {
     static const char* const q8[] = {"attn_q_a.weight",
                                      "attn_q_b.weight",
                                      "attn_kv_a_mqa.weight",
@@ -131,7 +134,8 @@ std::vector<fixture::Tensor> tensors_of(const lamina::hy4::Geometry& g, const st
         const std::string base = name.rfind("blk.", 0) == 0 ? name.substr(name.find('.', 4) + 1) : name;
         for (const char* n : q8)
             if (base == n) return lamina::GgmlType::Q8_0;
-        if (base == "output.weight" || base.find("_exps.weight") != std::string::npos) return lamina::GgmlType::BF16;
+        if (base.find("_exps.weight") != std::string::npos) return experts;
+        if (base == "output.weight") return lamina::GgmlType::BF16;
         if (base == "per_layer_token_embd.weight") return lamina::GgmlType::F8_E4M3;
         return lamina::GgmlType::F32;
     };
@@ -155,7 +159,7 @@ std::string problem(const fs::path& dir, const Dims& d, const lamina::core::File
     lamina::hy4::Geometry g;
     if (std::string e = lamina::hy4::read_geometry(lamina::GgufFile(meta.string()), g); !e.empty())
         return "geometry: " + e;
-    fixture::write(file, kv, tensors_of(g, f16));
+    fixture::write(file, kv, tensors_of(g, f16, d.exp_type));
     return lamina::core::hy4_file_problem(lamina::GgufModel::open(file.string()), o);
 }
 }   // namespace
@@ -223,6 +227,16 @@ int main() {
                   "an F16 matrix in the MTP block," + (args.empty() ? std::string(" no options") : args) + ": " +
                       (o.loads ? "refused" : "taken") + " (" + (e.empty() ? "accepted" : e) + ")");
         }
+    }
+    // routed experts of a type past ggml-cpu's type table (which ggml indexes unchecked): refused, named
+    for (const uint32_t t : {(uint32_t) lamina::GgmlType::MXFP8, (uint32_t) lamina::GgmlType::TQ2_T}) {
+        Dims d = base;
+        d.exp_type = t;
+        d.exp_width = 128;   // whole blocks of either type
+        const std::string e = problem(dir.path, d);
+        check(e.find(lamina::ggml_type_name(t)) != std::string::npos && e.rfind("geometry:", 0) != 0,
+              std::string("routed experts in ") + lamina::ggml_type_name(t) + ": refused (" +
+                  (e.empty() ? "accepted" : e) + ")");
     }
     // a float vector in F16: the load reads it (GgufLoader::f32, tensor_floats), so the check takes it
     for (const char* f16 : {"output_norm.weight", "blk.0.attn_norm.weight"}) {
