@@ -153,8 +153,8 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     init_once();
     static const bool q5k_fma = ggml_q5_K_mins_rounding() == 1;   // this build's, probed once
     f.q5k_fma = q5k_fma;
-    if (tq_supported(gu_type) || tq_supported(d_type)) {   // not ggml types here: tq_cpu.hpp's
-                                                           // kernels, q8_1 activations
+    // the trellis types are not ggml's: tq_cpu.hpp's kernels, q8_1 activations
+    if (tq_supported(gu_type) || tq_supported(d_type)) {
         if (!tq_supported(gu_type) || !tq_supported(d_type)) {
             err = "native experts: a layer of trellis experts with a down or gate/up of another format";
             return false;

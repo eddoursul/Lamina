@@ -113,9 +113,8 @@ LAMINA_ROWS_FN inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const 
             const __m256i q2 = _mm256_loadu_si256((const __m256i*) (blk + 2 + 32 * jj));
             const __m256i p7 = _mm256_srli_epi16(q2, 9);    // 7 sign bits per u16, even bytes
             const __m256i p3 = _mm256_srli_epi16(q2, 13);   // sign index bits 4-6
-            const __m256i fsb =
-                _mm256_or_si256(p7, _mm256_shuffle_epi8(bhelp, _mm256_xor_si256(p7, p3)));       // + the parity
-                                                                                                 // sign bit 7
+            // the 8 signs: the 7 stored bits and their parity as bit 7
+            const __m256i fsb = _mm256_or_si256(p7, _mm256_shuffle_epi8(bhelp, _mm256_xor_si256(p7, p3)));
             const __m256i s01 = _mm256_broadcastsi128_si256(_mm256_castsi256_si128(fsb));        // u16 0-7
             const __m256i s23 = _mm256_broadcastsi128_si256(_mm256_extracti128_si256(fsb, 1));   // u16 8-15
             alignas(32) uint16_t gi[16];

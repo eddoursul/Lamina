@@ -36,13 +36,13 @@ struct NativeFmt {
     int gu_type = -1, d_type = -1;   ///< ggml types of gate/up and of down
     int gu_act = -1, d_act = -1;     ///< their vec_dot_type (the activation formats)
     int64_t n_embd = 0, n_ff = 0;
-    size_t gu_row = 0, d_row = 0;                          ///< bytes per weight row
-    size_t up_off = 0, down_off = 0;                       ///< inside the blob
-    size_t bytes = 0;                                      ///< the whole blob
-    size_t act_bytes = 0, h_bytes = 0;                     ///< quantized activation sizes
-                                                           ///< (n_embd of gu_act, n_ff of d_act)
-    int had_block = 0;                                     ///< Hadamard-folded weights (hadamard.hpp):
-                                                           ///< the rotation's block, else 0
+    size_t gu_row = 0, d_row = 0;      ///< bytes per weight row
+    size_t up_off = 0, down_off = 0;   ///< inside the blob
+    size_t bytes = 0;                  ///< the whole blob
+    /// Quantized activation sizes (n_embd of gu_act, n_ff of d_act)
+    size_t act_bytes = 0, h_bytes = 0;
+    /// Hadamard-folded weights (hadamard.hpp): the rotation's block, else 0
+    int had_block = 0;
     bool had_gu = false, had_d = false;                    ///< which of the layer's inputs are rotated
     const float *gu_signs = nullptr, *d_signs = nullptr;   ///< their sign vectors (null: identity)
     /// SwiGLU's clamp (Hy4-flash's routed experts: silu(min(g, L)) * clamp(u, -L, L), ggml_swiglu_clamp); 0: none
