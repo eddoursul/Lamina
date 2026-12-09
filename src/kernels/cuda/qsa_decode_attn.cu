@@ -1118,8 +1118,11 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     }
 }
 
+// a query's partials (Partials: every split's sums, maxima and totals), rounded up to whole float4s: the next query's
+// sums are read as float4
 uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s) {
-    return (uint64_t) max_splits(cap) * (uint64_t) s.n_head * (HD + 2) + 64;
+    const uint64_t floats = (uint64_t) max_splits(cap) * (uint64_t) s.n_head * (HD + 2);
+    return (floats + 3) / 4 * 4;
 }
 
 }   // namespace lamina::kernels

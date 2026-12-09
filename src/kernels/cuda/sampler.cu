@@ -36,6 +36,9 @@
 namespace lamina::kernels {
 namespace {
 
+constexpr int kRowThreads = 1024;   // the one-block-a-row kernels' threads: their per-warp arrays hold 32 warps
+constexpr int kRowWarps = kRowThreads / 32;
+
 // `count_in_history` and the penalty application, transcribed from `llama_sampler_penalties_apply`.
 // The repeat penalty MULTIPLIES for non-positive logits and DIVIDES for positive ones - dividing
 // unconditionally is the natural reading of the source paper and it INVERTS the penalty on half the
@@ -119,8 +122,8 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
             best = oi;
         }
     }
-    __shared__ float sv[32];
-    __shared__ int si[32];
+    __shared__ float sv[kRowWarps];
+    __shared__ int si[kRowWarps];
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
     if (lane == 0) {
         sv[warp] = bv;
@@ -183,8 +186,8 @@ __device__ __forceinline__ void am_merge(float ov, int oi, float& bv, int& best)
 __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(const float* __restrict__ logits,
                                                                             int n_vocab, int* __restrict__ out) {
 #if LAMINA_AM_CLUSTER
-    __shared__ float sv[32];
-    __shared__ int si[32];
+    __shared__ float sv[kRowWarps];
+    __shared__ int si[kRowWarps];
     __shared__ float cv[kAmCtas];   // on CTA 0: each CTA's result
     __shared__ int ci[kAmCtas];
     unsigned rank;
@@ -307,8 +310,8 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
     // top_p cut below is defined over.
     __shared__ int sel_ids[KMAX];
     __shared__ float sel_logit[KMAX];
-    __shared__ float sv[32];
-    __shared__ int si[32];
+    __shared__ float sv[kRowWarps];
+    __shared__ int si[kRowWarps];
     for (int i = 0; i < k; ++i) {
         // `n_vocab` is the "no candidate" index: it loses every comparison to a real one (same convention as
         // the greedy kernel, whose tie rule this reduction shares).
@@ -527,9 +530,10 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
 /// same list in the same order.  An empty round leaves (-inf, id 0) as before, and every round after it is empty
 /// in both versions (nothing after -inf beats -inf).  O(k x n_vocab) per row instead of O(k^2 x n_vocab), then warp
 /// 0 runs the tail.  `LAMINA_SAMPLER_ONE_BLOCK=1`, and the fallback when the split path cannot run.
-__global__ void __launch_bounds__(1024) sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab,
-                                                                 const int* __restrict__ history, int history_len,
-                                                                 const SamplerParams p, int* __restrict__ out) {
+__global__ void __launch_bounds__(kRowThreads) sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab,
+                                                                        const int* __restrict__ history,
+                                                                        int history_len, const SamplerParams p,
+                                                                        int* __restrict__ out) {
     const int t = blockIdx.x;
     const float* l = logits + (size_t) t * n_vocab;
 
@@ -561,8 +565,8 @@ __global__ void __launch_bounds__(1024) sampler_one_block_kernel(const float* __
     __shared__ int sel_ids[kSelMax];
     __shared__ float sel_logit[kSelMax];
     __shared__ double ex[kSelMax];
-    __shared__ float sv[32];
-    __shared__ int si[32];
+    __shared__ float sv[kRowWarps];
+    __shared__ int si[kRowWarps];
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
     float prev_v = __int_as_float(0x7f800000);   // +inf and id -1: round 0 takes every logit
     int prev_i = -1;
@@ -940,16 +944,15 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
             const char* v = std::getenv("LAMINA_ARGMAX_MULTI");
             return !v || std::atoi(v) != 0;
         }();
-        // One block per token, 1,024 threads over the vocabulary.  See `sampler_greedy_kernel`.
-        const int gthreads = 1024;
+        // One block per token over the vocabulary.  See `sampler_greedy_kernel`.
         if (!(multi && shmem == 0 && !p.logit_bias && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
-            sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, (cudaStream_t) stream>>>(
+            sampler_greedy_kernel<<<(unsigned) n_tokens, kRowThreads, shmem, (cudaStream_t) stream>>>(
                 logits, n_vocab, history, history_len, p, out);
     } else if (sampled_path() == SampledPath::Old) {
         // The same block-per-token shape: the selection's k argmax rounds reduce inside the block.  See
         // `sampler_kernel`'s header for what the old one-thread-per-token launch cost.
-        sampler_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(logits, n_vocab, n_tokens, history,
-                                                                                    history_len, p, out);
+        sampler_kernel<<<(unsigned) n_tokens, kRowThreads, shmem, (cudaStream_t) stream>>>(
+            logits, n_vocab, n_tokens, history, history_len, p, out);
     } else {
         // The split top_k by default: stage 1 over (61 blocks x rows) for 248,320 logits, stage 2 one warp per
         // row.  The one-block kernel when asked for, or when the split cannot run: a wider vocabulary than the merge
@@ -969,7 +972,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
             sampler_split_merge_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(scratch, n_blocks,
                                                                                               n_vocab, p, k, out);
         } else {
-            sampler_one_block_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
+            sampler_one_block_kernel<<<(unsigned) n_tokens, kRowThreads, shmem, (cudaStream_t) stream>>>(
                 logits, n_vocab, history, history_len, p, out);
         }
     }

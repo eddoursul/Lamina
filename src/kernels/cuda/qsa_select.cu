@@ -27,6 +27,8 @@ constexpr int BATCH_TILE = 32 * BATCH_BT;                // key blocks in shared
 constexpr int BATCH_QC = BATCH_W * BATCH_QT;             // queries a unit (a warp's slots: 32 KB)
 constexpr int QD = IDX_HEADS * IDX_DIM;                  // a query's floats
 constexpr int kBatchMinQueries = 12;                     // fewer (decode windows): block_scores_kernel
+constexpr float kTailBonus = 1e9f;   // the incomplete tail block's score: selected first, as the reference's causal
+                                     // decode input has it
 constexpr int TOPK_T = 1024, TOPK_W = TOPK_T / 32;
 constexpr int TOPK_ROWS = 32;       // rows of TOPK_T blocks held in registers
 constexpr int TOPK_TAB_ROWS = 64;   // the (row, warp) tables' least rows: in the histograms' room
@@ -126,7 +128,7 @@ block_scores_kernel(const float* __restrict__ pooled, const float* __restrict__ 
 #pragma unroll
                     for (int kb = 0; kb < SCORE_KB; ++kb) {
                         if (bg + kb > last) break;
-                        o[bg + kb] = kb == tail_kb && n_kv % R != 0 ? score[kb] + 1e9f : score[kb];
+                        o[bg + kb] = kb == tail_kb && n_kv % R != 0 ? score[kb] + kTailBonus : score[kb];
                     }
                 }
             }
@@ -224,7 +226,7 @@ block_scores_reg_kernel(const float* __restrict__ pooled, const float* __restric
                 float score = 0.0f;
 #pragma unroll
                 for (int h = 0; h < IDX_HEADS; ++h) score += d[h] > 0.0f ? d[h] : 0.0f;
-                w_out[b] = b == w_bid && w_tail ? score + 1e9f : score;
+                w_out[b] = b == w_bid && w_tail ? score + kTailBonus : score;
             }
         }
     }
@@ -385,7 +387,8 @@ batch_scores_kernel(const float* __restrict__ pooled, const float* __restrict__ 
                         d = warp_sum(d);
                         score += d > 0.0f ? d : 0.0f;
                     }
-                    if (lane == 0) out[(int64_t) qi * max_blocks + n_bid[a]] = n_kv[a] % R != 0 ? score + 1e9f : score;
+                    if (lane == 0)
+                        out[(int64_t) qi * max_blocks + n_bid[a]] = n_kv[a] % R != 0 ? score + kTailBonus : score;
                 }
             }
         }
