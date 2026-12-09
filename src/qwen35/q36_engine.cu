@@ -751,7 +751,7 @@ void Engine::moe_hybrid_cpu(size_t li, int T) {
     hy_cpu += n_miss;
     hy_gpu += n_ent - n_miss;
     if (n_miss == 0) return;
-    pool->run_split_multi_native(H.fmt, miss.jobs.data(), (int) miss.jobs.size());
+    pool->run_native(H.fmt, miss.jobs.data(), (int) miss.jobs.size());
     hy_cpu_ms += ms_since(t0);
     // (the CPU's rows and the flags read through the mapping: only the rows the CPU computed cross the bus)
     K::merge_cpu_rows<<<n_ent, kThreads, 0, st>>>(eparts, cpu_out_d, h_miss_d, N);

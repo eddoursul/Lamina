@@ -901,7 +901,7 @@ void Engine::cpu_part(Layer& l, int T) {
     }
     lookups += T * Kk;
     hits += T * Kk - n_miss;
-    if (n_miss > 0) pool->run_split_multi_native(l.fmt, miss.jobs.data(), (int) miss.jobs.size());
+    if (n_miss > 0) pool->run_native(l.fmt, miss.jobs.data(), (int) miss.jobs.size());
     const auto t3 = Clock::now();
     bool tiers = false;
     for (size_t gi = 1; gi < tier_used.size(); ++gi)

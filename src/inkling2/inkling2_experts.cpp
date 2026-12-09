@@ -269,7 +269,7 @@ void Engine::rates() {
                 jobs.push_back(j);
             }
             const auto t0 = Clock::now();
-            pool->run_split_multi_native(L.fmt, jobs.data(), 8);
+            pool->run_native(L.fmt, jobs.data(), 8);
             ms[pass & 1] = std::min(ms[pass & 1], ms_since(t0) / 8.0);
         }
         cpu_job_ms[li] = (float) ms[0];
@@ -313,7 +313,7 @@ void Engine::pool_bench() {
                         j.nt = nt;
                         jobs.push_back(j);
                     }
-                    pool->run_split_multi_native(L.fmt, jobs.data(), ne);
+                    pool->run_native(L.fmt, jobs.data(), ne);
                 }
                 const double ms = ms_since(t0) / reps;
                 std::fprintf(
@@ -523,7 +523,7 @@ void Engine::moe_host(int v, int T) {
                                  x.xq_d, (int64_t) (N / 32) * kQ8_1Bytes, x.scratch, x.rows_d, x.st);
         CK(cudaEventRecord(x.ev, x.st));
     } else {
-        pool->run_split_multi_native(L.fmt, jobs.data(), (int) jobs.size());
+        pool->run_native(L.fmt, jobs.data(), (int) jobs.size());
     }
     if (xc) CK(cudaStreamWaitEvent(st, xc->ev, 0));
     CK(cudaMemcpyAsync(D.crows, rows_h, (size_t) k * N * 4, cudaMemcpyHostToDevice, st));

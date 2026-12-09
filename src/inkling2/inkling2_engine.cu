@@ -578,7 +578,7 @@ void Engine::experts_batch(Rows& R, const Layer& L, int T, int v) {
             cdst_p[k++] = R.ent_dst_h[i];
         }
     }
-    pool->run_split_multi_native(L.fmt, jobs.data(), (int) jobs.size());
+    pool->run_native(L.fmt, jobs.data(), (int) jobs.size());
     CK(cudaMemcpyAsync(x_rows, crow_p, (size_t) k * N * 4, cudaMemcpyHostToDevice, st));
     CK(cudaMemcpyAsync(x_dst, cdst_p, (size_t) k * 4, cudaMemcpyHostToDevice, st));
     const long long all = (long long) k * N;

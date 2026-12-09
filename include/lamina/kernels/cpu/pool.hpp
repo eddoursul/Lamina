@@ -187,12 +187,16 @@ public:
     void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, void (*first)(void*) = nullptr,
                                 void* ctx = nullptr);
     static constexpr int kMaxSplitMulti = 96;
-    /// The same layer as ONE phase (mode 7, Flash-Next's; LAMINA_POOL_FUSED=0 its kill switch): every expert's gate/up
-    /// parts, then every expert's down parts; the thread that finishes an expert's last gate/up part quantizes its h,
-    /// and that expert's down parts wait for it.  No barrier between the halves and no serial quantization on the
-    /// host in between.  The same bytes as `run_split_multi_native`.  (After Hardin22/Strata-DualGPU 11b1f25.)
+    /// The same layer as ONE phase (mode 7): every expert's gate/up parts, then every expert's down parts; the thread
+    /// that finishes an expert's last gate/up part quantizes its h, and that expert's down parts wait for it.  No
+    /// barrier between the halves and no serial quantization on the host in between.  The same bytes as
+    /// `run_split_multi_native`.  (After Hardin22/Strata-DualGPU 11b1f25.)
     void run_fused_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, void (*first)(void*) = nullptr,
                           void* ctx = nullptr);
+    /// A native layer's jobs as the engines run them: `run_fused_native`, or with LAMINA_POOL_FUSED=0 (a kill switch)
+    /// `run_split_multi_native`.
+    void run_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, void (*first)(void*) = nullptr,
+                    void* ctx = nullptr);
     /// The native runs' phases, accumulated ms: gate/up rows, the intermediate quantization, down rows; the fused
     /// layers' one phase.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0, ms_multi_fused = 0;

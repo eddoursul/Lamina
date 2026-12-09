@@ -697,4 +697,13 @@ void ExpertPool::run_fused_native(const NativeFmt& f, ExpertJobMulti* jobs, int 
     ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
+void ExpertPool::run_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, void (*first)(void*), void* ctx) {
+    static const bool fused = [] {
+        const char* v = std::getenv("LAMINA_POOL_FUSED");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (fused) run_fused_native(f, jobs, n, first, ctx);
+    else run_split_multi_native(f, jobs, n, first, ctx);
+}
+
 }   // namespace lamina::kernels::cpu
