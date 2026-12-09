@@ -16,8 +16,8 @@
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/cpu/hadamard.hpp"
 #include "lamina/kernels/cpu/iq_avx512.hpp"
-#include "lamina/kernels/cpu/kq_avx2.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
+#include "lamina/kernels/cpu/nvfp4_avx2.hpp"
 #include "lamina/kernels/cpu/tq_cpu.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/quantize_act.hpp"
@@ -78,7 +78,7 @@ int q8_0_tie_fixture(cudaStream_t s) {
     return failures;
 }
 
-// NVFP4 rows of 1 to 8 tokens at once (kq_avx2.cpp's nvfp4_dots, Inkling 2's CPU experts) against ggml-cpu's
+// NVFP4 rows of 1 to 8 tokens at once (nvfp4_avx2.cpp's nvfp4_dots, Inkling 2's CPU experts) against ggml-cpu's
 // vec_dot a token: the same bits.  Random rows quantized by ggml (NVFP4), random Q8_0 activations.
 int nvfp4_mt_fixture() {
 #if LAMINA_X86

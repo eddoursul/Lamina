@@ -8,7 +8,7 @@
 #include "lamina/kernels/cpu/hadamard.hpp"
 #include "lamina/kernels/cpu/iq_avx2.hpp"
 #include "lamina/kernels/cpu/iq_avx512.hpp"
-#include "lamina/kernels/cpu/kq_avx2.hpp"
+#include "lamina/kernels/cpu/nvfp4_avx2.hpp"
 #include "lamina/kernels/cpu/tq_cpu.hpp"
 #include "lamina/kernels/expf_contract.hpp"
 #include "lamina/platform/cpu_arch.hpp"
@@ -35,7 +35,7 @@ void init_once() {
 }   // namespace
 
 // The "is this format handled by that kernel" questions, answered here and not next to the kernels: iq_avx512.cpp is
-// compiled for AVX-512 and iq_avx2.cpp / kq_avx2.cpp for AVX2, and native_gu_rows asks these on every CPU before it
+// compiled for AVX-512 and iq_avx2.cpp for AVX2, and native_gu_rows asks these on every CPU before it
 // has checked what the CPU can run.  A function in a wide-ISA file may use that ISA anywhere in its body, so an
 // answer that is only a comparison must not come from one (#795).
 bool iq512_supported(int type) noexcept {
@@ -229,7 +229,7 @@ int native_gu_mt_min(int gu_type) {
 
 #if LAMINA_X86
 namespace {
-/// NVFP4 rows of several tokens through kq_avx2.cpp's kernel (each row decoded once for them, every token's bits
+/// NVFP4 rows of several tokens through nvfp4_avx2.cpp's kernel (each row decoded once for them, every token's bits
 /// ggml's); LAMINA_NVFP4_MT=0: ggml-cpu's dot a token
 bool nvfp4_mt() {
     static const bool on = cpu_avx2_ok() && [] {
@@ -249,7 +249,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         if (f.scale_off) std::memcpy(&sc, blob + f.scale_off, 4);
         const float beta = f.act_beta, lbeta = f.act_lbeta;
 #if LAMINA_X86
-        // NVFP4 rows of several tokens: each row decoded once for them (kq_avx2.cpp: ggml's AVX2 dot, its bits)
+        // NVFP4 rows of several tokens: each row decoded once for them (nvfp4_avx2.cpp: ggml's AVX2 dot, its bits)
         if (f.gu_type == GgmlType::NVFP4 && nt >= 2 && nvfp4_mt() && (int) f.n_embd % 64 == 0) {
             std::vector<float> g((size_t) nt), u((size_t) nt);
             for (int r = r0; r < r1; ++r) {
@@ -306,22 +306,10 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     // AVX-2 kernel, LAMINA_NO_IQ256 drops the AVX-2 kernel; ggml-cpu's single-token vec_dot is reached only with
     // both set (and on a CPU without AVX-512, LAMINA_NO_IQ512 changes nothing).
     static const bool avx512 = cpu_avx512_ok() && std::getenv("LAMINA_NO_IQ512") == nullptr;
-    // cpu_avx2_ok() as well: iq_avx2.cpp and kq_avx2.cpp are compiled /arch:AVX2 and use AVX2 and FMA3, so calling
-    // them on a CPU without either is an illegal instruction, not a slow path.
+    // cpu_avx2_ok() as well: iq_avx2.cpp is compiled /arch:AVX2 and uses AVX2 and FMA3, so calling it on a CPU
+    // without either is an illegal instruction, not a slow path.
     static const bool avx2 = cpu_avx2_ok() && std::getenv("LAMINA_NO_IQ256") == nullptr;
     const int mt_min = native_gu_mt_min(f.gu_type);   // #152
-    // Unsloth UD-Q4_K_XL's Q4_K gate/up: the multi-token kernel is bit-exact against ggml's per-token dot (any group
-    // size, no #152 rule).  Opt-in, LAMINA_KQ256=1: measured no faster in the engine (a window's expert groups hold
-    // ~1.4 tokens and the weights stay in L1 across ggml's per-token calls; 1.01-1.13x in native_expert_parity).
-    static const bool kq = [] {
-        const char* v = std::getenv("LAMINA_KQ256");
-        return cpu_avx2_ok() && v != nullptr && std::atoi(v) != 0;
-    }();
-    if (kq && f.gu_type == GgmlType::Q4_K && nt >= 2) {   // one token: ggml's own dot below (the same bits, less
-                                                          // overhead)
-        kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1, f.exact);
-        return;
-    }
     // A format with only an AVX-2 kernel (IQ4_XS, #415) takes it on AVX-2 CPUs only: an AVX-512 CPU keeps ggml-cpu for
     // it, as before (its rows would round differently).  Each kernel only for the formats it implements: falling
     // through an empty switch would leave ff unwritten instead of falling back to ggml-cpu.
@@ -366,19 +354,8 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         const char* e = std::getenv("LAMINA_IQ_MT_MIN");
         return e ? std::atoi(e) : 2;
     }();
-    static const bool kq = [] {
-        const char* v = std::getenv("LAMINA_KQ256");
-        return v != nullptr && std::atoi(v) != 0;
-    }();
-    // Both multi-token kernels below are /arch:AVX2 translation units (kq_avx2.cpp and iq_avx2.cpp),
-    // so a CPU without AVX2 has to reach ggml-cpu's vec_dot instead - same reasoning as the gate/up
-    // rows above, where `avx512` tested cpu_avx512_ok() and `avx2` did not.
-    if (cpu_avx2_ok() && kq && nt >= 2 && (f.d_type == GgmlType::Q5_1 || f.d_type == GgmlType::Q8_0)) {   // Q5_1 / Q8_0
-                                                                                                          // down:
-        // bit-exact, any group size
-        kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
-        return;
-    }
+    // Both multi-token kernels below are /arch:AVX2 translation units (nvfp4_avx2.cpp and iq_avx2.cpp),
+    // so a CPU without AVX2 has to reach ggml-cpu's vec_dot instead.
     if (cpu_avx2_ok() && nt >= 2 && f.d_type == GgmlType::NVFP4 && nvfp4_mt() && f.n_ff % 64 == 0) {   // NVFP4 down:
                                                                                                        // its
         // bits, any group
