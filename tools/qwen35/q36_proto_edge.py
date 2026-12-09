@@ -3,7 +3,7 @@ admission's prompt read, slot reuse (the held state), sampled requests in a batc
 request that reaches the context's end."""
 from pathlib import Path
 import argparse, shlex, sys, time
-sys.path.insert(0, __file__.rsplit("/", 1)[0] if "/" in __file__ else ".")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from q36_harness import Eng, load_prompts
 
 ap = argparse.ArgumentParser()
