@@ -31,6 +31,7 @@ using lamina::kernels::cp_async16_fill;
 using lamina::kernels::cp_async4;
 using lamina::kernels::cp_commit;
 using lamina::kernels::cp_wait;
+using lamina::kernels::gated;
 using lamina::kernels::h2;
 using lamina::kernels::ldsm4;
 using lamina::kernels::ldsm4t;
@@ -538,7 +539,7 @@ __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __res
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * NH * HD) return;
     const int64_t t = i / (NH * HD), h = (i / HD) % NH, d = i % HD;
-    const float o = a[i] * (1.0f / (1.0f + expf(-qf[t * NH * 2 * HD + h * 2 * HD + HD + d])));
+    const float o = gated(a[i], qf[t * NH * 2 * HD + h * 2 * HD + HD + d]);
     o16[i] = BF ? bf(o) : hf(o);
 }
 

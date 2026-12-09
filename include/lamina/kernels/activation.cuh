@@ -25,6 +25,18 @@ __device__ __forceinline__ float sigmoid_fast(const float x) {
 __device__ __forceinline__ float silu_rn(const float x) { return __fdiv_rn(x, 1.0f + __expf(-x)); }
 __device__ __forceinline__ float sigmoid_rn(const float x) { return __frcp_rn(1.0f + __expf(-x)); }
 
+/// An attention output gated, x * sigmoid(g), as ggml-cuda computes it (its sigmoid, then the product) and flushed as
+/// under --use_fast_math in a file of either mode, its instructions written out: every path's decode and prompt
+/// kernels gate with it, so a token's output is gated alike in both
+__device__ __forceinline__ float gated(const float x, const float g) {
+    float r;
+    asm("{\n\t.reg .f32 e;\n\tmul.ftz.f32 e, %2, 0fBFB8AA3B;\n\tex2.approx.ftz.f32 e, e;\n\t"
+        "add.ftz.f32 e, e, 0f3F800000;\n\trcp.approx.ftz.f32 e, e;\n\tmul.ftz.f32 %0, %1, e;\n\t}"
+        : "=f"(r)
+        : "f"(x), "f"(g));
+    return r;
+}
+
 __device__ __forceinline__ float silu_expf(const float x) { return __fdiv_rn(x, 1.0f + expf(-x)); }
 __device__ __forceinline__ float sigmoid_expf(const float x) { return __frcp_rn(1.0f + expf(-x)); }
 

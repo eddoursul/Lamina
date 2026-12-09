@@ -20,6 +20,7 @@
 // (an anonymous namespace: q36_engine_kernels.cuh's kernels keep their names; what they read declared there)
 namespace {
 using lamina::kernels::block128_sum;
+using lamina::kernels::gated;
 using lamina::kernels::sigmoid_expf;
 using lamina::kernels::silu_expf;
 using lamina::kernels::silu_rn;

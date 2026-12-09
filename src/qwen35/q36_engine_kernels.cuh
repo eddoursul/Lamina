@@ -375,7 +375,7 @@ __global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl
         den += w * pl[o];
     }
     const size_t gi = ((size_t) t * H + h) * HD + d;
-    out[gi] = num / den * sigmoid_expf(gate[gi]);
+    out[gi] = gated(num / den, gate[gi]);
 }
 
 // (the routed entries' grouping per expert, the CPU pool's rows and picture rows: lamina/kernels/expert_groups.cuh)

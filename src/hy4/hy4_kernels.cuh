@@ -26,6 +26,7 @@
 
 namespace hy4k {
 using lamina::kernels::BlockQ8_1;
+using lamina::kernels::gated;
 
 using lamina::kQ8_0Bytes;
 using lamina::kQ8_1Bytes;
@@ -515,7 +516,7 @@ __global__ void k_mla_merge(const float* part, const float* sinks, std::conditio
 /// o[i] *= sigmoid(g[i]) for n values.
 __global__ void k_gate_mul(float* o, const float* g, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) o[i] = o[i] * sigmoid_fast(g[i]);
+    if (i < n) o[i] = gated(o[i], g[i]);
 }
 /// h = silu(g) * u (the dense FFN and the shared expert: no clamp).
 __global__ void k_swiglu(const float* g, const float* u, float* h, int64_t n) {
@@ -581,7 +582,7 @@ __global__ void __launch_bounds__(kThreads) k_qsplit_rope_q(const float* q, Bloc
 __global__ void k_gate_mul_q(const float* o, const float* g, BlockQ8_1* y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    q8_1_warp_block(o[i] * sigmoid_fast(g[i]), y + i / 32, threadIdx.x & 31);
+    q8_1_warp_block(gated(o[i], g[i]), y + i / 32, threadIdx.x & 31);
 }
 
 /// k_add, k_rms_inplace and iHC's post of row t in one (y + add, `add` optional, normed by w into X[t][i] += v *

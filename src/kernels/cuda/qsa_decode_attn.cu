@@ -1,5 +1,6 @@
 // src/kernels/cuda/qsa_decode_attn.cu - see include/lamina/kernels/qsa_decode_attn.hpp.
 #include "lamina/core/geometry.hpp"
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/kv_q4.hpp"
 #include "lamina/kernels/kv_q8.hpp"
 #include "lamina/kernels/launch.hpp"
@@ -986,16 +987,6 @@ attn_mma_kernel(const float* __restrict__ q, QsaAttnPools p, const int32_t* __re
         if constexpr (SPLIT) store_partials(sm, me, o, part, qi, kvh, n_kv_heads);
         else store_rows(sm, me, o, attn);
     }
-}
-
-// x * sigmoid(raw) as native_qsa_gate_apply computes it: its TU's fast-math instructions
-__device__ __forceinline__ float gated(float x, float raw) {
-    float r;
-    asm("{\n\t.reg .f32 e;\n\tmul.ftz.f32 e, %2, 0fBFB8AA3B;\n\tex2.approx.ftz.f32 e, e;\n\t"
-        "add.ftz.f32 e, e, 0f3F800000;\n\trcp.approx.ftz.f32 e, e;\n\tmul.ftz.f32 %0, %1, e;\n\t}"
-        : "=f"(r)
-        : "f"(x), "f"(raw));
-    return r;
 }
 
 // The decode's merge: a block per (head, query), 4 groups of 64 threads adding every 4th split's sums, a thread 4

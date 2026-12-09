@@ -35,6 +35,7 @@ using lamina::kernels::cp_async16;
 using lamina::kernels::cp_async8;
 using lamina::kernels::cp_commit;
 using lamina::kernels::cp_wait;
+using lamina::kernels::gated;
 using lamina::kernels::h2;
 using lamina::kernels::ldsm4;
 using lamina::kernels::ldsm4t;
@@ -809,7 +810,7 @@ __global__ void __launch_bounds__(128) attn_out_kernel(AttnOutIn a) {
         acc += w * pe[2 + i];
     }
     const size_t at = ((size_t) t * a.H + h) * a.D + i;
-    const float y = acc / sum / (1.0f + __expf(-a.gate[at]));
+    const float y = gated(acc / sum, a.gate[at]);
     if (a.out) a.out[at] = y;
     q8_1_warp_block(y, [&] { return a.q + at / 32; }, i & 31, (i & 31) == 0);
 }
@@ -1877,14 +1878,12 @@ template <int NW, bool Q8, int NP = 0> __global__ void __launch_bounds__((NW + N
         if (inA) {
             const size_t at = hA * D + d;
             const float2 gt = *reinterpret_cast<const float2*>(a.gate + at);
-            *reinterpret_cast<float2*>(a.out + at) =
-                make_float2(o[j][0] * iA / (1.0f + __expf(-gt.x)), o[j][1] * iA / (1.0f + __expf(-gt.y)));
+            *reinterpret_cast<float2*>(a.out + at) = make_float2(gated(o[j][0] * iA, gt.x), gated(o[j][1] * iA, gt.y));
         }
         if (inB) {
             const size_t at = hB * D + d;
             const float2 gt = *reinterpret_cast<const float2*>(a.gate + at);
-            *reinterpret_cast<float2*>(a.out + at) =
-                make_float2(o[j][2] * iB / (1.0f + __expf(-gt.x)), o[j][3] * iB / (1.0f + __expf(-gt.y)));
+            *reinterpret_cast<float2*>(a.out + at) = make_float2(gated(o[j][2] * iB, gt.x), gated(o[j][3] * iB, gt.y));
         }
     }
 }
@@ -2071,7 +2070,7 @@ __global__ void __launch_bounds__(128) tc_merge_kernel(TcMergeIn a) {
         acc += w * pe[2 + i];
     }
     const size_t at = ((size_t) t * a.H + h) * a.D + i;
-    a.out[at] = acc / sum / (1.0f + __expf(-a.gate[at]));
+    a.out[at] = gated(acc / sum, a.gate[at]);
 }
 
 // ---------------------------------------------------------------------------------------------- BF16 in a chunk
