@@ -264,10 +264,10 @@ __global__ void __launch_bounds__(256) k_attn_dec(const float* q, const __half* 
             const uint4* s4 = reinterpret_cast<const uint4*>(src);
             for (int i = threadIdx.x; i < n * HD / 8; i += blockDim.x) {
                 const uint4 u = s4[(size_t) base * (HD / 8) + i];
-                const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
-                const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
-                const float2 c2 = __half22float2(*reinterpret_cast<const __half2*>(&u.z));
-                const float2 d = __half22float2(*reinterpret_cast<const __half2*>(&u.w));
+                const float2 a = __half22float2(lamina::kernels::half2_from_bits(u.x));
+                const float2 b = __half22float2(lamina::kernels::half2_from_bits(u.y));
+                const float2 c2 = __half22float2(lamina::kernels::half2_from_bits(u.z));
+                const float2 d = __half22float2(lamina::kernels::half2_from_bits(u.w));
                 tile4[2 * i] = make_float4(a.x, a.y, b.x, b.y);
                 tile4[2 * i + 1] = make_float4(c2.x, c2.y, d.x, d.y);
             }

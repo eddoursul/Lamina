@@ -87,7 +87,7 @@ template <bool Q8> struct CellTile {
                 for (int k4 = 0; k4 < 4; ++k4) hy4k::q8_widen4(qw[k4], nd[j], hv[2 * k4], hv[2 * k4 + 1]);
                 unsigned hw[8];
 #pragma unroll
-                for (int k8 = 0; k8 < 8; ++k8) hw[k8] = *reinterpret_cast<const unsigned*>(&hv[k8]);
+                for (int k8 = 0; k8 < 8; ++k8) hw[k8] = lamina::kernels::half2_bits(hv[k8]);
                 uint4* dst = reinterpret_cast<uint4*>(k + c * kPad + pc * 16);
                 dst[0] = make_uint4(hw[0], hw[1], hw[2], hw[3]);
                 dst[1] = make_uint4(hw[4], hw[5], hw[6], hw[7]);

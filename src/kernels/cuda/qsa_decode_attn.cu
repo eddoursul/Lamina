@@ -117,10 +117,10 @@ attn_f16_kernel(const float* __restrict__ q, QsaAttnPools p, const int32_t* __re
 #pragma unroll
                 for (int u = 0; u < 2; ++u) {
                     const uint4 raw = src[u];
-                    const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+                    const unsigned words[4] = {raw.x, raw.y, raw.z, raw.w};
 #pragma unroll
                     for (int v = 0; v < 4; ++v) {
-                        const float2 f = __half22float2(h2[v]);
+                        const float2 f = __half22float2(lamina::kernels::half2_from_bits(words[v]));
                         kf[8 * u + 2 * v] = f.x;
                         kf[8 * u + 2 * v + 1] = f.y;
                     }

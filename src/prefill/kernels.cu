@@ -469,9 +469,10 @@ __global__ void gather_rows16_f32_kernel(const uint16_t* __restrict__ x, const i
     if (i >= n * per) return;
     const int64_t r = i / per, j = i % per;
     const uint4 v = reinterpret_cast<const uint4*>(x)[(int64_t) src[r] * per + j];
-    const __half2* h = reinterpret_cast<const __half2*>(&v);
+    using lamina::kernels::half2_from_bits;
     float4* o = reinterpret_cast<float4*>(dst + r * width + j * 8);
-    const float2 a = __half22float2(h[0]), b = __half22float2(h[1]), c = __half22float2(h[2]), d = __half22float2(h[3]);
+    const float2 a = __half22float2(half2_from_bits(v.x)), b = __half22float2(half2_from_bits(v.y));
+    const float2 c = __half22float2(half2_from_bits(v.z)), d = __half22float2(half2_from_bits(v.w));
     o[0] = make_float4(a.x, a.y, b.x, b.y);
     o[1] = make_float4(c.x, c.y, d.x, d.y);
 }
@@ -641,8 +642,8 @@ __device__ __forceinline__ void gsplit(float x, float y, uint32_t& hi, uint32_t&
     const __half2 h = __floats2half2_rn(x, y);
     const float2 f = __half22float2(h);
     const __half2 l = __floats2half2_rn((x - f.x) * 2048.0f, (y - f.y) * 2048.0f);
-    hi = *reinterpret_cast<const uint32_t*>(&h);
-    lo = *reinterpret_cast<const uint32_t*>(&l);
+    hi = lamina::kernels::half2_bits(h);
+    lo = lamina::kernels::half2_bits(l);
 }
 __device__ __forceinline__ uint32_t gld32(const __half* p) { return *reinterpret_cast<const uint32_t*>(p); }
 __device__ __forceinline__ void gmmah(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0,
@@ -709,8 +710,8 @@ __device__ __forceinline__ void gdn_dots(const GdnIn<VPK>& in, GdnOut<VPK>& out,
         for (int h = 0; h < 2; ++h) {   // accumulator pair h: row g + 8 h, columns 2 q, 2 q + 1
             float r0 = acc[nt][0][2 * h] + acc[nt][1][2 * h], r1 = acc[nt][0][2 * h + 1] + acc[nt][1][2 * h + 1];
             if (QK) {
-                const float2 c0 = __half22float2(*reinterpret_cast<const __half2*>(&cor[nt][0][h]));
-                const float2 c1 = __half22float2(*reinterpret_cast<const __half2*>(&cor[nt][1][h]));
+                const float2 c0 = __half22float2(lamina::kernels::half2_from_bits(cor[nt][0][h]));
+                const float2 c1 = __half22float2(lamina::kernels::half2_from_bits(cor[nt][1][h]));
                 r0 += (c0.x + c1.x) * (1.0f / 2048.0f);
                 r1 += (c0.y + c1.y) * (1.0f / 2048.0f);
             }

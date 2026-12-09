@@ -591,7 +591,6 @@ __global__ void window_ids_kernel(int32_t* steps, int window, int32_t* ids, long
     const int width = n_kv - start;
     for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < width; j += gridDim.x * blockDim.x)
         ids[q * stride + j] = start + j;
-    __syncthreads();
     if (blockIdx.x == 0 && threadIdx.x == 0) st[kStepWidth] = width;
 }
 }   // namespace
@@ -602,14 +601,14 @@ void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_str
     check("window_ids");
 }
 
-void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
-                       int qk_heads, float eps, int n_tok, void* stream, int t_begin, bool commit) {
+void gdn_conv_l2_multi(float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
+                       float eps, int n_tok, void* stream, int t_begin, bool commit) {
     if (!history || !qkv || !conv_w || !h || channels % S != 0 || n_tok < 1 || n_tok > kMaxGridYZ ||
         (commit && (n_tok != 1 || t_begin != 0))) {
         refuse("gdn_conv_l2_multi: invalid arguments");
     }
     gdn_conv_l2_multi_kernel<<<dim3((unsigned) (channels / S), (unsigned) n_tok), S, 0, (cudaStream_t) stream>>>(
-        const_cast<float*>(history), qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit);
+        history, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit);
     check("gdn_conv_l2_multi");
 }
 

@@ -1530,7 +1530,7 @@ __device__ __forceinline__ uint4 q8_codes16(const unsigned long long* __restrict
 __device__ __forceinline__ uint2 q8_widen4(uint32_t w, __half2 d) {
     __half2 lo, hi;
     lamina::kernels::q8_widen4(w, d, lo, hi);
-    return make_uint2(*reinterpret_cast<const unsigned*>(&lo), *reinterpret_cast<const unsigned*>(&hi));
+    return make_uint2(lamina::kernels::half2_bits(lo), lamina::kernels::half2_bits(hi));
 }
 
 constexpr int kTcPad = 136;                             // a row of 128 halves in shared memory (272 bytes)
