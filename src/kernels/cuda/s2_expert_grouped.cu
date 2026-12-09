@@ -1,6 +1,6 @@
 // src/kernels/cuda/s2_expert_grouped.cu - the grouped GPU experts.  Read the header first.
 //
-// THE ARITHMETIC IS THE CPU Q2_0 KERNELS' (src/kernels/cpu/expert.cpp), one warp per output row:
+// THE ARITHMETIC IS THE CPU Q2_0 KERNELS' (src/kernels/cpu/expert.cpp), a warp two output rows at a time:
 //
 //     sum_j (c_j - 1) * d_w * xhat_j * d_x   ==   d_w * d_x * ( sum_j c_j*xhat_j  -  sum_j xhat_j )
 //
