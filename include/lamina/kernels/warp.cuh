@@ -134,8 +134,13 @@ __device__ __forceinline__ __half2 half2_from_bits(unsigned u) {
     memcpy(&v, &u, sizeof v);
     return v;
 }
-/// two floats as the halves of a word, rounded to nearest (an mma operand's)
-__device__ __forceinline__ unsigned h2(float a, float b) { return half2_bits(__floats2half2_rn(a, b)); }
+/// two floats as the halves of a word, rounded to nearest (an mma operand's): converted into the word itself, as
+/// __floats2half2_rn's instruction (sm_80 and later); a copy out of a __half2 reshapes its callers' code
+__device__ __forceinline__ unsigned h2(float a, float b) {
+    unsigned u;
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(u) : "f"(a), "f"(b));
+    return u;
+}
 
 /// `acc` plus 8 bf16 packed in a uint4 (the first in w.x's low half) against 8 floats held as two float4: one fmaf
 /// each, in that order
