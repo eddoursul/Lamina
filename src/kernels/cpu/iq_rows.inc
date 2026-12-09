@@ -14,7 +14,7 @@ LAMINA_ROWS_FN void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, i
     for (int r = r0; r < r1; ++r) {
         row_dot<TY, NT>(blob + (size_t) r * gu_row, nb, y, g);
         row_dot<TY, NT>(blob + up_off + (size_t) r * gu_row, nb, y, u);
-        for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+        for (int t = 0; t < NT; ++t) ff[t][r] = swiglu(g[t], u[t]);
     }
 }
 

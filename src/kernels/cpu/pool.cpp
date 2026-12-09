@@ -3,10 +3,10 @@
 #include "lamina/kernels/cpu/expert_layout.hpp"
 
 #include "lamina/platform/cpu_arch.hpp"
+#include "swiglu.hpp"
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
 #if LAMINA_X86 && defined(_MSC_VER)
 #include <intrin.h>
 #elif LAMINA_X86
@@ -633,7 +633,7 @@ void ExpertPool::native_gu_part(int e, int r0, int r1) {
         q2_rows_any(mjobs_[e].blob, nfmt_->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, gp, r0, r1);
         q2_rows_any(mjobs_[e].blob + nfmt_->up_off, nfmt_->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, up, r0, r1);
         for (int t = 0; t < mjobs_[e].nt; ++t)
-            for (int r = r0; r < r1; ++r) sb.ff[t][r] = (gbuf[t][r] / (1.f + std::exp(-gbuf[t][r]))) * ubuf[t][r];
+            for (int r = r0; r < r1; ++r) sb.ff[t][r] = swiglu(gbuf[t][r], ubuf[t][r]);
     } else {
         float* ff[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];

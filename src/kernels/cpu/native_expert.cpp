@@ -15,6 +15,7 @@
 
 #include "ggml-cpu.h"
 #include "ggml.h"
+#include "swiglu.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -30,6 +31,11 @@ const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((
 void init_once() {
     static std::once_flag once;
     std::call_once(once, [] { ggml_cpu_init(); });
+}
+
+// Inkling 2's activation in SwiGLU's place (NativeFmt::act 1)
+inline float inkling_act(float g, float u, float beta, float lbeta) {
+    return beta * std::tanh(g / beta) / (1.f + std::exp(-g)) * (lbeta * std::tanh(u / lbeta));
 }
 
 }   // namespace
@@ -256,8 +262,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
                 nvfp4_dots(blob + (size_t) r * f.gu_row, n, act, nt, g.data());
                 nvfp4_dots(blob + f.up_off + (size_t) r * f.gu_row, n, act, nt, u.data());
                 for (int t = 0; t < nt; ++t) {
-                    const float gs = g[(size_t) t] * sc, us = u[(size_t) t] * sc;
-                    ff[t][r] = beta * std::tanh(gs / beta) / (1.f + std::exp(-gs)) * (lbeta * std::tanh(us / lbeta));
+                    ff[t][r] = inkling_act(g[(size_t) t] * sc, u[(size_t) t] * sc, beta, lbeta);
                 }
             }
             return;
@@ -270,9 +275,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
                 float g = 0.f, u = 0.f;
                 dot(n, &g, 0, gr, 0, act[t], 0, 1);
                 dot(n, &u, 0, ur, 0, act[t], 0, 1);
-                g *= sc;
-                u *= sc;
-                ff[t][r] = beta * std::tanh(g / beta) / (1.f + std::exp(-g)) * (lbeta * std::tanh(u / lbeta));
+                ff[t][r] = inkling_act(g * sc, u * sc, beta, lbeta);
             }
         }
         return;
@@ -289,8 +292,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
                 float g = 0.f, u = 0.f;
                 dot(n, &g, 0, gr, 0, act[t], 0, 1);
                 dot(n, &u, 0, ur, 0, act[t], 0, 1);
-                const float gate = std::min(g, lim), up = std::clamp(u, -lim, lim);
-                ff[t][r] = gate / (1.f + std::exp(-gate)) * up;
+                ff[t][r] = swiglu(std::min(g, lim), std::clamp(u, -lim, lim));
             }
         }
         return;
@@ -335,7 +337,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             float g = 0.f, u = 0.f;
             dot(n, &g, 0, gr, 0, act[t], 0, 1);
             dot(n, &u, 0, ur, 0, act[t], 0, 1);
-            ff[t][r] = exact ? native_swiglu_exact(g, u) : (g / (1.f + std::exp(-g))) * u;
+            ff[t][r] = exact ? native_swiglu_exact(g, u) : swiglu(g, u);
         }
     }
 }

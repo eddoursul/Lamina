@@ -9,6 +9,7 @@
 #include "lamina/platform/cpu_arch.hpp"
 
 #include "ggml-common-tq.h"
+#include "swiglu.hpp"
 #include "tq_states.hpp"
 
 #include <cmath>
@@ -160,10 +161,7 @@ void tq_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off
     rows_on(kb, blob, gu_row, n, s.act, nt, gp, r0, r1);
     rows_on(kb, blob + up_off, gu_row, n, s.act, nt, up, r0, r1);
     for (int t = 0; t < nt; ++t)
-        for (int r = r0; r < r1; ++r) {
-            const float g = gp[t][r], u = up[t][r];
-            ff[t][r] = (g / (1.f + std::exp(-g))) * u;   // native_gu_rows' SwiGLU expression
-        }
+        for (int r = r0; r < r1; ++r) ff[t][r] = swiglu(gp[t][r], up[t][r]);
 }
 
 void tq_dequant_row(int ggml_type, const uint8_t* row, int n, float* out) {

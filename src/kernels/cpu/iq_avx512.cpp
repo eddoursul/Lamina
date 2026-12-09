@@ -14,10 +14,10 @@
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
 #include "ggml-common.h"
+#include "swiglu.hpp"
 
 #include <immintrin.h>
 
-#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
