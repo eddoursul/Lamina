@@ -21,16 +21,12 @@ namespace {
 __device__ __forceinline__ float h2f(const uint8_t* p) {
     return __half2float(__ushort_as_half((uint16_t) (p[0] | (p[1] << 8))));
 }
-struct H16 {
-    uint16_t v;
-};
-__device__ __forceinline__ void put(H16* o, int i, float v) { o[i].v = __half_as_ushort(__float2half_rn(v)); }
+__device__ __forceinline__ void put(uint16_t* o, int i, float v) { o[i] = __half_as_ushort(__float2half_rn(v)); }
 
 __constant__ int8_t kv_iq4nl[16] = LAMINA_IQ4NL_VALUES;
 
 // One 32-element group `g` (row-major over the whole slice); `out` points at that group's 32 outputs.
-template <int TYPE, typename T>
-__device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row, T* out) {
+template <int TYPE> __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row, uint16_t* out) {
     if constexpr (TYPE == GgmlType::Q2_0) {   // Q2_0: 64 per block of 18 B
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 2) * 18;
         const float d = h2f(b);
@@ -58,17 +54,6 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             const int xh1 = (qh >> (j + 12)) & 0x10;
             put(out, j, (float) (((b[6 + j] & 0x0F) | xh0) - 16) * d);
             put(out, j + 16, (float) (((b[6 + j] >> 4) | xh1) - 16) * d);
-        }
-    } else if constexpr (TYPE == GgmlType::Q5_1) {   // Q5_1
-        const uint8_t* b = row_blocks + (size_t) gi_in_row * 24;
-        const float d = h2f(b), m = h2f(b + 2);
-        const uint32_t qh =
-            (uint32_t) b[4] | ((uint32_t) b[5] << 8) | ((uint32_t) b[6] << 16) | ((uint32_t) b[7] << 24);
-        for (int j = 0; j < 16; ++j) {
-            const int xh0 = ((qh >> j) & 1) << 4;
-            const int xh1 = ((qh >> (j + 16)) & 1) << 4;
-            put(out, j, (float) ((b[8 + j] & 15) | xh0) * d + m);
-            put(out, j + 16, (float) ((b[8 + j] >> 4) | xh1) * d + m);
         }
     } else if constexpr (TYPE == GgmlType::Q8_0) {   // Q8_0
         const uint8_t* b = row_blocks + (size_t) gi_in_row * kQ8_0Bytes;
@@ -157,34 +142,30 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
     }
 }
 
-template <int TYPE, typename T>
+template <int TYPE>
 __global__ void dequant_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, int64_t rows,
-                               int64_t groups_per_row, int64_t ld, T* __restrict__ out) {
+                               int64_t groups_per_row, uint16_t* __restrict__ out) {
     const int64_t g = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (g >= rows * groups_per_row) return;
     const int64_t r = g / groups_per_row, gi = g % groups_per_row;
-    T* dst = out + r * ld + gi * 32;
-    group32<TYPE>(blocks + (row0 + r) * row_bytes, (int) gi, dst);
+    group32<TYPE>(blocks + (row0 + r) * row_bytes, (int) gi, out + g * 32);
 }
 
-// ---- the wide kernels: a thread per 8 values (Pascal, sm_61) --------------------------------------------------------
+// ---- the wide kernels: a thread per 8 values ------------------------------------------------------------------------
 // dequant_kernel's thread reads its 32-value group a byte at a time and writes 32 two-byte values one by one, 64 bytes
-// from its neighbour's.  On a Tesla P40 (sm_61) that is 7.2 ms for a 10240 x 2560 Q6_K weight (10 GB/s), and the IQ3_S
-// pack's dense weights cost every prompt chunk ~0.5 s of it, whatever the chunk's length (a fifth of a 560-token
-// prompt).  Here a thread takes 8 consecutive values: its code bytes as 16-bit loads (the GGUF blocks are 2-byte
-// aligned) and one 16-byte store (two for FP32), so a warp writes 512 consecutive bytes.  The arithmetic per value is
-// group32's - the same expression on the same operands - so the output is bitwise the same (dequant_wide_parity).  On
-// the P40: Q6_K 7.2 -> 0.33 ms (227 GB/s), Q4_K 1.67 -> 0.32 ms, Q5_K 1.24 -> 0.33 ms, IQ4_XS 1.21 -> 0.34 ms for that
-// shape.  Q4_K, Q5_K, Q6_K and IQ4_XS.  On by default on compute capability 6.1 and 8.6, where it was measured faster
-// (dequant_wide_on; elsewhere as fast here: an RTX 5070 Ti's IQ3_S prompt the same either way);
-// LAMINA_DEQUANT_WIDE=0 / =1 turns it off / on for every card.
+// from its neighbour's.  Here a thread takes 8 consecutive values: its code bytes as 16-bit loads (the GGUF blocks are
+// 2-byte aligned) and one 16-byte store, so a warp writes 512 consecutive bytes.  The arithmetic per value is group32's
+// - the same expression on the same operands - so the output is bitwise the same.  Q4_K, Q5_K, Q6_K and IQ4_XS.  On by
+// default on compute capability 8.6, where it was measured faster (an RTX 3060's and an A4000's short prompts' first
+// token 12-17% sooner); elsewhere as fast (an RTX 5070 Ti's IQ3_S prompt the same either way); LAMINA_DEQUANT_WIDE=0 /
+// =1 turns it off / on for every card.
 __device__ __forceinline__ uint64_t ld8(const uint8_t* p) {   // 8 bytes at a 2-byte aligned address
     const uint16_t* q = reinterpret_cast<const uint16_t*>(p);
     return (uint64_t) q[0] | ((uint64_t) q[1] << 16) | ((uint64_t) q[2] << 32) | ((uint64_t) q[3] << 48);
 }
 // values [8 piece, 8 piece + 8) of the 32-element group `gi_in_row`, as group32 computes them
-template <int TYPE, typename T>
-__device__ __forceinline__ void wide8(const uint8_t* row_blocks, int gi_in_row, int piece, T* v) {
+template <int TYPE>
+__device__ __forceinline__ void wide8(const uint8_t* row_blocks, int gi_in_row, int piece, uint16_t* v) {
     const int l0 = 8 * piece;
     if constexpr (TYPE == GgmlType::Q4_K) {   // Q4_K: d dmin scales[12] qs[128]
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 144;
@@ -244,18 +225,16 @@ __device__ __forceinline__ void wide8(const uint8_t* row_blocks, int gi_in_row, 
         }
     }
 }
-template <int TYPE, typename T>
+template <int TYPE>
 __global__ void dequant_wide_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, uint32_t rows,
-                                    uint32_t groups_per_row, int64_t ld, T* __restrict__ out) {
+                                    uint32_t groups_per_row, uint16_t* __restrict__ out) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;   // launch(): 4 * rows * groups_per_row < 2^31
     const uint32_t g = i >> 2, r = g / groups_per_row, gi = g - r * groups_per_row;
     if (r >= rows) return;
     const int piece = (int) (i & 3);
-    __align__(16) T v[8];
+    __align__(16) uint16_t v[8];
     wide8<TYPE>(blocks + (row0 + (int64_t) r) * row_bytes, (int) gi, piece, v);
-    uint4* o = (uint4*) (out + (int64_t) r * ld + (int64_t) gi * 32 + 8 * piece);
-#pragma unroll
-    for (int k = 0; k < (int) (8 * sizeof(T) / 16); ++k) o[k] = ((const uint4*) v)[k];
+    *(uint4*) (out + (int64_t) g * 32 + 8 * piece) = *(const uint4*) v;
 }
 bool wide_type(int type) {
     return type == GgmlType::Q4_K || type == GgmlType::Q5_K || type == GgmlType::Q6_K || type == GgmlType::IQ4_XS;
@@ -266,8 +245,7 @@ bool dequant_wide_on() {
         return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     if (env >= 0) return env != 0;
-    static int per_dev[kMaxDevices];   // 0 unknown, 1 no, 2 yes: sm_61 (measured on a Tesla P40) and sm_86
-                                       // (RTX 3060 / A4000, 0.1.45: short-prompt TTFT -12..-17%, bitwise)
+    static int per_dev[kMaxDevices];   // 0 unknown, 1 no, 2 yes
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) {
         (void) cudaGetLastError();
@@ -280,16 +258,15 @@ bool dequant_wide_on() {
             (void) cudaGetLastError();
             return false;
         }
-        per_dev[dev] = (major == 6 && minor == 1) || (major == 8 && minor == 6) ? 2 : 1;
+        per_dev[dev] = major == 8 && minor == 6 ? 2 : 1;
     }
     return per_dev[dev] == 2;
 }
 
 // Q8_0 with four threads per block, 8 values each: the warp reads 8 consecutive blocks and writes 512 consecutive
 // bytes (a thread per block wrote 2-byte values 64 bytes apart: ~110 GB/s, a quarter of a prompt projection's time)
-template <typename T>
 __global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, int64_t rows,
-                                    int64_t groups_per_row, T* __restrict__ out) {
+                                    int64_t groups_per_row, uint16_t* __restrict__ out) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * groups_per_row * 4) return;
     const int64_t g = i >> 2, r = g / groups_per_row, gi = g % groups_per_row;
@@ -297,16 +274,14 @@ __global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t 
     const uint8_t* b = blocks + (row0 + r) * row_bytes + gi * kQ8_0Bytes;
     const float d = h2f(b);
     const uint16_t* q = (const uint16_t*) (b + 2 + 8 * piece);   // blocks are 2-byte aligned
-    __align__(16) T v[8];
+    __align__(16) uint16_t v[8];
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         const uint16_t w = q[k];
         put(v, 2 * k, (float) (int8_t) (w & 0xFF) * d);
         put(v, 2 * k + 1, (float) (int8_t) (w >> 8) * d);
     }
-    uint4* o = (uint4*) (out + g * 32 + 8 * piece);
-#pragma unroll
-    for (int k = 0; k < (int) (8 * sizeof(T) / 16); ++k) o[k] = ((const uint4*) v)[k];
+    *(uint4*) (out + g * 32 + 8 * piece) = *(const uint4*) v;
 }
 
 bool geometry(int type, int& block_elems, int& block_bytes) {
@@ -318,10 +293,6 @@ bool geometry(int type, int& block_elems, int& block_bytes) {
         case GgmlType::Q5_0:
             block_elems = 32;
             block_bytes = 22;
-            return true;
-        case GgmlType::Q5_1:
-            block_elems = 32;
-            block_bytes = 24;
             return true;
         case GgmlType::Q8_0:
             block_elems = 32;
@@ -359,35 +330,30 @@ bool geometry(int type, int& block_elems, int& block_bytes) {
     }
 }
 
-template <typename T>
-void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, T* out, void* stream,
-            int64_t ld = 0) {
+void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out, void* stream) {
     int be = 0, bb = 0;
     if (!geometry(type, be, bb) || cols % be != 0 || rows <= 0) {
         refuse("dequant: unsupported type %d or shape %lld x %lld", type, (long long) rows, (long long) cols);
     }
     const int64_t row_bytes = cols / be * bb, gpr = cols / 32, total = rows * gpr;
-    if (ld <= 0) ld = cols;
     const unsigned grid = (unsigned) ((total + 255) / 256);
     const uint8_t* p = (const uint8_t*) blocks;
     cudaStream_t st = (cudaStream_t) stream;
-    if (type == GgmlType::Q8_0 && ld == cols && (reinterpret_cast<uintptr_t>(blocks) & 1) == 0 &&
-        (reinterpret_cast<uintptr_t>(out) & 15) == 0) {   // contiguous rows only (the kernel writes out + g * 32)
-        dequant_q8_0_kernel<T>
-            <<<(unsigned) ((4 * total + 255) / 256), 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out);
+    if (type == GgmlType::Q8_0 && (reinterpret_cast<uintptr_t>(blocks) & 1) == 0 &&
+        (reinterpret_cast<uintptr_t>(out) & 15) == 0) {
+        dequant_q8_0_kernel<<<(unsigned) ((4 * total + 255) / 256), 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {
             cuda_failed("dequant launch: %s", cudaGetErrorString(e));
         }
         return;
     }
-    // the wide kernels: even block addresses, 16-byte stores at every row (contiguous or a stride of whole stores)
+    // the wide kernels: even block addresses, 16-byte stores (a row of 256-value blocks is whole stores)
     if (wide_type(type) && (reinterpret_cast<uintptr_t>(blocks) & 1) == 0 &&
-        (reinterpret_cast<uintptr_t>(out) & 15) == 0 && ((size_t) ld * sizeof(T)) % 16 == 0 &&
-        4 * total < (1ll << 31) && dequant_wide_on()) {
+        (reinterpret_cast<uintptr_t>(out) & 15) == 0 && 4 * total < (1ll << 31) && dequant_wide_on()) {
         const unsigned wgrid = (unsigned) ((4 * total + 255) / 256);
 #define LAMINA_DQW(TY)                                                                                                 \
-    dequant_wide_kernel<TY, T><<<wgrid, 256, 0, st>>>(p, row_bytes, row0, (uint32_t) rows, (uint32_t) gpr, ld, out);   \
+    dequant_wide_kernel<TY><<<wgrid, 256, 0, st>>>(p, row_bytes, row0, (uint32_t) rows, (uint32_t) gpr, out);          \
     break
         switch (type) {
             case GgmlType::Q4_K: LAMINA_DQW(12);
@@ -404,12 +370,11 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     }
     cudaGetLastError();   // an earlier call's error is not this launch's: the check below reads this launch only
 #define LAMINA_DQ(TY)                                                                                                  \
-    dequant_kernel<TY, T><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, ld, out);                               \
+    dequant_kernel<TY><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out);                                      \
     break
     switch (type) {
         case GgmlType::Q4_0: LAMINA_DQ(2);
         case GgmlType::Q5_0: LAMINA_DQ(6);
-        case GgmlType::Q5_1: LAMINA_DQ(7);
         case GgmlType::Q8_0: LAMINA_DQ(8);
         case GgmlType::Q3_K: LAMINA_DQ(11);
         case GgmlType::Q4_K: LAMINA_DQ(12);
@@ -443,7 +408,7 @@ void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, 
                        out, stream);
         return;
     }
-    launch<H16>(ggml_type, blocks, row0, rows, cols, reinterpret_cast<H16*>(out), stream);
+    launch(ggml_type, blocks, row0, rows, cols, out, stream);
 }
 
 }   // namespace lamina::kernels
