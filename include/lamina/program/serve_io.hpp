@@ -52,20 +52,32 @@ void serve_vprint(const char* fmt, va_list ap);
 void serve_warn(bool serving, const std::string& text);
 
 /// The serve loop's input.  A thread of its own reads the lines (serve_io()'s, a line's CR dropped), so a STOP line
-/// reaches a request that is still running: it sets `stop` at once (a request clears it as it starts and looks at it
-/// between its steps), and every other line is queued for the loop.  Out of the process and with `console_quit` (a
-/// loop with exit work), Ctrl+C in the console stands for a QUIT ahead of every line queued, `stop` set too; in-process
+/// reaches a request that is still running: it sets `stop` at once (a request looks at it between its steps), and
+/// every other line is queued for the loop with the count of STOP lines read before it.  A request's start clears
+/// `stop` unless a STOP came after its line (start_request): one before the line, between requests, is stale; one
+/// after it is the request's, though read before the loop took the line.  Out of the process and with `console_quit`
+/// (a loop with exit work), Ctrl+C in the console stands for a QUIT ahead of every line queued, a STOP too; in-process
 /// the host handles it.  At its end the input is ended and the reader joined in-process; stdin's reader ends with the
 /// process.
 class ServeInput {
+public:
+    /// A queued line and the STOP lines read before it
+    struct Line {
+        std::string text;
+        uint64_t stops = 0;
+    };
+
+private:
     struct Queue {
         std::mutex mu;
         std::condition_variable cv;
-        std::deque<std::string> lines;
+        std::deque<Line> lines;
         bool eof = false;
+        uint64_t stops = 0;   // the STOP lines read (and Ctrl+C's)
         std::atomic<bool> stop{false};
     };
     std::shared_ptr<Queue> q_;   // the reader's too: a reader left to the process's end reads no freed memory
+    uint64_t taken_stops_ = 0;   // the STOPs read before the line next() or poll() gave last
 
 public:
     explicit ServeInput(bool console_quit);
@@ -74,6 +86,8 @@ public:
     ServeInput& operator=(const ServeInput&) = delete;
 
     std::atomic<bool>& stop;   ///< set by a STOP line (and a Ctrl+C)
+    /// A request's start, on the line next() or poll() gave last: `stop` cleared unless a STOP came after that line
+    void start_request();
 
     /// The next line, waited for; false once the input has ended with no line queued
     bool next(std::string& line);
@@ -91,7 +105,7 @@ public:
     /// The queue under its lock (`eof`: the input has ended), for a loop that takes lines out of turn; `wait_for` waits
     /// there up to `d` for the reader's next line, the lock let go meanwhile
     struct Held {
-        std::deque<std::string>& lines;
+        std::deque<Line>& lines;
         const bool& eof;
         std::unique_lock<std::mutex>& lk;
         std::condition_variable& cv;

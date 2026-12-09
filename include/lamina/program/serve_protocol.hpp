@@ -15,7 +15,7 @@ inline constexpr std::string_view kGen = "GEN";     // GEN <max_new> [key=value 
 inline constexpr std::string_view kGenI = "GENI";   // GENI <max_new> [key=value ...] <rows file> <id> ...: pictures
 inline constexpr std::string_view kBGen = "BGEN";   // BGEN / BGENI <slot> ...: a batch slot's (the qwen35 path)
 inline constexpr std::string_view kBGenI = "BGENI";
-inline constexpr std::string_view kStop = "STOP";       // the running request ends at its next step ("cancel")
+inline constexpr std::string_view kStop = "STOP";       // the request before it ends at its next step ("cancel")
 inline constexpr std::string_view kBStop = "BSTOP";     // BSTOP <slot>
 inline constexpr std::string_view kLend = "LEND";       // LEND <device> <bytes>: VRAM for the image encoder
 inline constexpr std::string_view kUnlend = "UNLEND";   // the loan given back

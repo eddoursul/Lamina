@@ -329,8 +329,8 @@ struct Serve {
     void poll_control() {
         in->locked([&](auto& q) {
             for (auto it = q.lines.begin(); it != q.lines.end();) {
-                if (proto::has_fields(*it, proto::kBStop)) {
-                    const int b = std::atoi(it->c_str() + proto::kBStop.size() + 1);
+                if (proto::has_fields(it->text, proto::kBStop)) {
+                    const int b = std::atoi(it->text.c_str() + proto::kBStop.size() + 1);
                     if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
                     it = q.lines.erase(it);
                 } else {
@@ -704,10 +704,10 @@ struct Serve {
             std::string l;
             const bool got = in->locked([&](auto& q) {
                 auto it = q.lines.begin();
-                while (it != q.lines.end() && proto::has_fields(*it, proto::kBStop)) ++it;
-                if (it == q.lines.end() || !(*it == proto::kUnlend || proto::has_fields(*it, proto::kLend)))
+                while (it != q.lines.end() && proto::has_fields(it->text, proto::kBStop)) ++it;
+                if (it == q.lines.end() || !(it->text == proto::kUnlend || proto::has_fields(it->text, proto::kLend)))
                     return false;
-                l = std::move(*it);
+                l = std::move(it->text);
                 q.lines.erase(it);
                 return true;
             });
@@ -724,7 +724,8 @@ struct Serve {
         while (enc_at != nullptr) {
             bool got = false, give_up = false;
             in->locked([&](auto& q) {
-                const auto it = std::find(q.lines.begin(), q.lines.end(), std::string("UNLEND"));
+                const auto it = std::find_if(q.lines.begin(), q.lines.end(),
+                                             [](const auto& x) { return x.text == proto::kUnlend; });
                 if (it != q.lines.end()) {
                     q.lines.erase(it);
                     got = true;
@@ -789,8 +790,8 @@ struct Serve {
     /// The line into `r` (BGEN's slot, the adapters' scales) and its pictures: false, the ERR line sent, where the
     /// request does not run
     bool parse(const std::string& line, Request& r) {
-        in->stop.store(false);   // a STOP that came between requests is stale; one from here on is this request's
-        await_unlend();          // (a loan that is out: the prompt is read once the staging buffers are back)
+        in->start_request();   // a STOP that came between requests is stale; one after the line is this request's
+        await_unlend();        // (a loan that is out: the prompt is read once the staging buffers are back)
         r.adm = line[0] == 'B';
         r.geni = proto::has_fields(line, r.adm ? proto::kBGenI : proto::kGenI);
         if (!r.adm && !r.geni && !proto::has_fields(line, proto::kGen)) {

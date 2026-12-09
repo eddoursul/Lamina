@@ -379,7 +379,7 @@ struct Serve {
             ~Pictures() { e.img = nullptr; }
         } pictures{E};
         E.img = geni ? &r.ir : nullptr;
-        in->stop.store(false);
+        in->start_request();
         // (cells on cards, a split's card, the first card's own lock: their clocks, where locked for a request, until
         // it ends - a cell card that holds none sleeps meanwhile: card_lock)
         if (E.lo > 0 || E.sat || E.main_locked) E.clocks.hold();

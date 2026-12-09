@@ -453,8 +453,8 @@ int ServeLoop::request(const std::string& line) {
             return 1;
         }
     }
-    in->stop.store(false);   // a STOP that arrived between requests is stale
-    err.clear();             // and so is a stopped request's "cancelled"
+    in->start_request();   // a STOP that arrived between requests is stale; one after the line is this request's
+    err.clear();           // a stopped request's "cancelled" is stale
     const bool geni = proto::has_fields(line, proto::kGenI);
     if (!geni && !proto::has_fields(line, proto::kGen)) {
         serve_print("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n");

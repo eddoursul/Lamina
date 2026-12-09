@@ -218,7 +218,7 @@ struct Serve {
             }
         }
         E.mrope_set(r.geni ? &r.ir : nullptr);
-        in->stop.store(false);
+        in->start_request();
         return true;
     }
 

@@ -49,12 +49,13 @@ ServeInput::ServeInput(bool console_quit) : q_(std::make_shared<Queue>()), stop(
         std::string l;
         while (io.read_line(l)) {
             if (!l.empty() && l.back() == '\r') l.pop_back();
+            std::lock_guard<std::mutex> lk(q->mu);
             if (l == proto::kStop) {
+                ++q->stops;
                 q->stop.store(true);
                 continue;
             }
-            std::lock_guard<std::mutex> lk(q->mu);
-            q->lines.push_back(l);
+            q->lines.push_back({l, q->stops});
             q->cv.notify_one();
         }
         std::lock_guard<std::mutex> lk(q->mu);
@@ -63,9 +64,10 @@ ServeInput::ServeInput(bool console_quit) : q_(std::make_shared<Queue>()), stop(
     });
     if (console_quit && !io.in_process)
         console_quit_.emplace([q = q_] {
-            q->stop.store(true);
             std::lock_guard<std::mutex> lk(q->mu);
-            q->lines.push_front("QUIT");
+            ++q->stops;
+            q->stop.store(true);
+            q->lines.push_front({"QUIT", q->stops});
             q->cv.notify_one();
         });
 }
@@ -85,7 +87,8 @@ bool ServeInput::next(std::string& line) {
     std::unique_lock<std::mutex> lk(q_->mu);
     q_->cv.wait(lk, [&] { return q_->eof || !q_->lines.empty(); });
     if (q_->lines.empty()) return false;
-    line = std::move(q_->lines.front());
+    line = std::move(q_->lines.front().text);
+    taken_stops_ = q_->lines.front().stops;
     q_->lines.pop_front();
     return true;
 }
@@ -98,9 +101,15 @@ bool ServeInput::next(std::string& line, const std::function<bool()>& idle) {
 bool ServeInput::poll(std::string& line) {
     std::lock_guard<std::mutex> lk(q_->mu);
     if (q_->lines.empty()) return false;
-    line = std::move(q_->lines.front());
+    line = std::move(q_->lines.front().text);
+    taken_stops_ = q_->lines.front().stops;
     q_->lines.pop_front();
     return true;
+}
+
+void ServeInput::start_request() {
+    std::lock_guard<std::mutex> lk(q_->mu);
+    if (q_->stops == taken_stops_) q_->stop.store(false);
 }
 
 bool ServeInput::ready() {
