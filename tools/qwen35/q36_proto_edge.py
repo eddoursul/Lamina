@@ -1,6 +1,6 @@
 """proto_edge.py - the protocol's edges for parallel requests (engine level): max_new 1, BSTOP, a busy slot, STOP during an
-admission's prompt read, slot reuse (the held state), sampled requests in a batch against the same request alone, a
-request that reaches the context's end."""
+admission's prompt read and in the same write as its BGEN, slot reuse (the held state), sampled requests in a batch
+against the same request alone, a request that reaches the context's end."""
 from pathlib import Path
 import argparse, shlex, sys, time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -83,10 +83,24 @@ dn = [l for l in r3 if l.startswith("DONE")][0].split()
 pp = [l for l in r3 if l.startswith("PP ")]
 check("STOP during the prompt read ends it with cancel", dn[5] == "cancel" and r3[-1] == "BADM 1 0",
       "%d PP line(s), DONE %s" % (len(pp), " ".join(dn[:6])))
+# a STOP in the same write as its BGEN is the admission's: sent while slot 0 decodes, both lines are read before the
+# engine takes the BGEN line between two windows
+eng.send("BGEN 0 200 " + ",".join(map(str, P[1])))
+lines_until(lambda l: l.startswith("BT 0"))
+eng.send("BGEN 1 8 " + ",".join(map(str, P[2])) + "\nSTOP")
+r3 = lines_until(lambda l: l.startswith("BADM 1"))
+dn = [l for l in r3 if l.startswith("DONE")][0].split()
+check("STOP in the same write as its BGEN ends the admission with cancel", dn[5] == "cancel" and r3[-1] == "BADM 1 0",
+      "DONE " + " ".join(dn[:6]))
+ends = {"BDONE 0"} | ({"BDONE 1"} if r3[-1] == "BADM 1 1" else set())
+ends -= {l[:7] for l in r3}
+eng.send("BSTOP 0")
+while ends:
+    ends.discard(eng.line()[:7])
 # the engine is in step: a normal request on the same slot works
 eng.send("BGEN 1 6 " + ",".join(map(str, P[3])))
 r4 = lines_until(lambda l: l.startswith("BADM"))
-check("a request after the cancelled read works", r4[-1] == "BADM 1 1", r4[-1])
+check("a request after the cancelled admissions works", r4[-1] == "BADM 1 1", r4[-1])
 lines_until(lambda l: l.startswith("BDONE 1"))
 
 # 4. sampled: batch against alone, same seed
