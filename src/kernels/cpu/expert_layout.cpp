@@ -39,6 +39,55 @@ bool isa_capped_at_avx2() {
     }();
     return capped;
 }
+
+void cpuid_regs(unsigned leaf, unsigned sub, unsigned r[4]) {
+#if defined(_MSC_VER)
+    int x[4];
+    __cpuidex(x, (int) leaf, (int) sub);
+    for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
+#else
+    __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
+#endif
+}
+
+bool bit(unsigned reg, int n) { return ((reg >> n) & 1u) != 0; }
+
+// XCR0, the register state the OS saves; XGETBV runs only where CPUID 1 reports OSXSAVE
+unsigned long long xcr0() {
+#if defined(_MSC_VER)
+    return _xgetbv(0);
+#else
+    unsigned lo = 0, hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    return ((unsigned long long) hi << 32) | lo;
+#endif
+}
+
+// What this CPU and its OS run, read once: the CPU's own answer, which no switch caps
+struct IsaLevels {
+    bool avx2 = false, avx512 = false;
+};
+const IsaLevels& isa_levels() {
+    static const IsaLevels levels = [] {
+        IsaLevels l;
+        unsigned r[4];
+        cpuid_regs(0, 0, r);
+        if (r[0] < 7) return l;
+        cpuid_regs(1, 0, r);
+        const unsigned ecx1 = r[2];
+        if (!bit(ecx1, 27)) return l;   // OSXSAVE
+        const unsigned long long xcr = xcr0();
+        cpuid_regs(7, 0, r);
+        const unsigned ebx7 = r[1], ecx7 = r[2];
+        // FMA (1:ECX 12), AVX (28), F16C (29), AVX2 (7:EBX 5); the OS saves the SSE and AVX state
+        l.avx2 = bit(ecx1, 12) && bit(ecx1, 28) && bit(ecx1, 29) && bit(ebx7, 5) && (xcr & 0x6) == 0x6;
+        // F (7:EBX 16), BW (30), VL (31), VNNI (7:ECX 11), VBMI (1); the OS saves the AVX-512 state
+        l.avx512 =
+            bit(ebx7, 16) && bit(ebx7, 30) && bit(ebx7, 31) && bit(ecx7, 11) && bit(ecx7, 1) && (xcr & 0xE6) == 0xE6;
+        return l;
+    }();
+    return levels;
+}
 }   // namespace
 
 // ---- the AVX-512 probe (#795) ----
@@ -49,106 +98,14 @@ bool isa_capped_at_avx2() {
 bool cpu_avx512_ok() {
     static const bool ok = [] {
         if (const char* f = std::getenv("LAMINA_FORCE_AVX2"); f != nullptr && f[0] == '1') return false;
-        if (isa_capped_at_avx2()) return false;
-        unsigned r[4] = {0, 0, 0, 0};
-        auto cpuid = [&](unsigned leaf, unsigned sub) {
-#if defined(_MSC_VER)
-            int x[4];
-            __cpuidex(x, (int) leaf, (int) sub);
-            for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
-#else
-            __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
-#endif
-        };
-        cpuid(0, 0);
-        if (r[0] < 7) return false;
-        cpuid(1, 0);
-        if (!((r[2] >> 27) & 1u)) return false;   // OSXSAVE
-#if defined(_MSC_VER)
-        const unsigned long long xcr0 = _xgetbv(0);
-#else
-        unsigned lo = 0, hi = 0;
-        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-        const unsigned long long xcr0 = ((unsigned long long) hi << 32) | lo;
-#endif
-        if ((xcr0 & 0xE6) != 0xE6) return false;   // the OS saves the AVX-512 state
-        cpuid(7, 0);
-        const unsigned ebx = r[1], ecx = r[2];
-        return ((ebx >> 16) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) && ((ecx >> 11) & 1u) &&
-               ((ecx >> 1) & 1u);
+        return !isa_capped_at_avx2() && isa_levels().avx512;
     }();
     return ok;
 }
 
-bool cpu_avx2_ok() {
-    static const bool ok = [] {
-        unsigned r[4] = {0, 0, 0, 0};
-        auto cpuid = [&](unsigned leaf, unsigned sub) {
-#if defined(_MSC_VER)
-            int x[4];
-            __cpuidex(x, (int) leaf, (int) sub);
-            for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
-#else
-            __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
-#endif
-        };
-        cpuid(0, 0);
-        if (r[0] < 7) return false;
-        cpuid(1, 0);
-        const unsigned ecx1 = r[2];
-        // FMA (12), OSXSAVE (27), AVX (28), F16C (29)
-        if (!((ecx1 >> 12) & 1u) || !((ecx1 >> 27) & 1u) || !((ecx1 >> 28) & 1u) || !((ecx1 >> 29) & 1u)) return false;
-#if defined(_MSC_VER)
-        const unsigned long long xcr0 = _xgetbv(0);
-#else
-        unsigned lo = 0, hi = 0;
-        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-        const unsigned long long xcr0 = ((unsigned long long) hi << 32) | lo;
-#endif
-        if ((xcr0 & 0x6) != 0x6) return false;   // the OS saves the SSE and AVX state
-        cpuid(7, 0);
-        return ((r[1] >> 5) & 1u) != 0;   // AVX2
-    }();
-    return ok;
-}
+bool cpu_avx2_ok() { return isa_levels().avx2; }
 
-namespace {
-void cpuid_regs(unsigned leaf, unsigned sub, unsigned r[4]) {
-#if defined(_MSC_VER)
-    int x[4];
-    __cpuidex(x, (int) leaf, (int) sub);
-    for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
-#else
-    __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
-#endif
-}
-}   // namespace
-
-const char* cpu_floor_missing() {
-    // cpu_avx2_ok's reading
-    unsigned r[4];
-    cpuid_regs(0, 0, r);
-    const unsigned max_leaf = r[0];
-    cpuid_regs(1, 0, r);
-    const unsigned ecx = r[2];
-    bool avx = false;
-    if (((ecx >> 27) & 1u) && ((ecx >> 28) & 1u)) {   // OSXSAVE and AVX: XGETBV may run
-#if defined(_MSC_VER)
-        const unsigned long long xcr0 = _xgetbv(0);
-#else
-        unsigned lo = 0, hi = 0;
-        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-        const unsigned long long xcr0 = ((unsigned long long) hi << 32) | lo;
-#endif
-        avx = (xcr0 & 0x6) == 0x6;   // the OS saves the SSE and AVX state
-    }
-    bool avx2 = avx && ((ecx >> 12) & 1u) && ((ecx >> 29) & 1u) && max_leaf >= 7;   // FMA, F16C
-    if (avx2) {
-        cpuid_regs(7, 0, r);
-        avx2 = ((r[1] >> 5) & 1u) != 0;
-    }
-    return avx2 ? nullptr : "AVX2 (with FMA and F16C)";
-}
+const char* cpu_floor_missing() { return isa_levels().avx2 ? nullptr : "AVX2 (with FMA and F16C)"; }
 
 bool cpu_gather_fast() {
     static const bool ok = [] {
@@ -161,7 +118,7 @@ bool cpu_gather_fast() {
         cpuid_regs(7, 0, r);
         if (r[0] < 1) return false;   // no sub-leaf 1
         cpuid_regs(7, 1, r);
-        if (!((r[0] >> 4) & 1u)) return false;   // AVX-VNNI: Alder Lake, Sapphire Rapids and later
+        if (!bit(r[0], 4)) return false;   // AVX-VNNI: Alder Lake, Sapphire Rapids and later
         // The E-core-only parts with AVX-VNNI are not hybrid, so the core type below may not tell them apart: Alder
         // Lake-N / Twin Lake (6/BEh), Grand Ridge (6/B6h), Sierra Forest (6/AFh), Clearwater Forest (6/DDh).
         cpuid_regs(1, 0, r);
@@ -182,7 +139,7 @@ bool cpu_gather_fast_here() {
     static const bool hybrid = [] {
         unsigned r[4];
         cpuid_regs(7, 0, r);
-        return ((r[3] >> 15) & 1u) != 0;
+        return bit(r[3], 15);   // hybrid
     }();
     // A CPUID can cost a microsecond under a hypervisor (Windows with VBS), so once per thread.
     thread_local int here = -1;
@@ -209,7 +166,7 @@ bool cpu_avxvnni_ok() {
         cpuid_regs(7, 0, r);
         if (r[0] < 1) return false;   // no sub-leaf 1
         cpuid_regs(7, 1, r);
-        return ((r[0] >> 4) & 1u) != 0;   // AVX-VNNI; VEX-encoded, so the OS state is AVX's (cpu_avx2_ok)
+        return bit(r[0], 4);   // AVX-VNNI; VEX-encoded, so the OS state is AVX's (cpu_avx2_ok)
     }();
     return ok;
 }
@@ -221,7 +178,7 @@ bool cpu_mwaitx_ok() {
         cpuid_regs(0x80000000u, 0, r);
         if (r[0] < 0x80000001u) return false;
         cpuid_regs(0x80000001u, 0, r);
-        return ((r[2] >> 29) & 1u) != 0;   // MONITORX; a bit Intel's CPUs leave zero
+        return bit(r[2], 29);   // MONITORX; a bit Intel's CPUs leave zero
     }();
     return ok;
 }
@@ -233,27 +190,16 @@ bool cpu_waitpkg_ok() {
         cpuid_regs(0, 0, r);
         if (r[0] < 7u) return false;
         cpuid_regs(7, 0, r);
-        return ((r[2] >> 5) & 1u) != 0;   // WAITPKG
+        return bit(r[2], 5);   // WAITPKG
     }();
     return ok;
 }
 
 std::string cpu_name() {
     unsigned r[12] = {};
-#if defined(_MSC_VER)
-    int x[4];
-    __cpuid(x, (int) 0x80000000u);
-    if ((unsigned) x[0] < 0x80000004u) return "unknown";
-    for (unsigned i = 0; i < 3; ++i) {
-        __cpuid(x, (int) (0x80000002u + i));
-        for (int j = 0; j < 4; ++j) r[i * 4 + j] = (unsigned) x[j];
-    }
-#else
-    unsigned a = 0, b = 0, c = 0, d = 0;
-    __cpuid(0x80000000u, a, b, c, d);
-    if (a < 0x80000004u) return "unknown";
-    for (unsigned i = 0; i < 3; ++i) __cpuid(0x80000002u + i, r[i * 4], r[i * 4 + 1], r[i * 4 + 2], r[i * 4 + 3]);
-#endif
+    cpuid_regs(0x80000000u, 0, r);
+    if (r[0] < 0x80000004u) return "unknown";
+    for (unsigned i = 0; i < 3; ++i) cpuid_regs(0x80000002u + i, 0, r + 4 * i);
     char s[49] = {};
     std::memcpy(s, r, 48);
     std::string name(s);
