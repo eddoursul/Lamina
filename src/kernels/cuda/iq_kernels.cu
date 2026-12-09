@@ -124,7 +124,7 @@ __global__ void __launch_bounds__(128) mmvq_il_iq3_s_kernel(const uint8_t* __res
 // Two kernels a call.  The first computes a group's gate and up rows for one chunk of 32 rows of n_ff - one q8_1 block
 // of h - SwiGLU and that block for each entry; the second the down rows.  A warp takes several rows at once, one
 // lane-strided accumulator each, so every value's sums and their order are `row_dot`'s.
-constexpr int GUS_ROWS = 2, GUS_WARPS = 16;   // gate and up rows per warp; 8 warps x 4 rows = one q8_1 block
+constexpr int GUS_ROWS = 2, GUS_WARPS = 16;   // gate and up rows per warp; 16 warps x 2 rows = one q8_1 block
 constexpr int GUS_BATCH = 8;                  // entries whose block of h is staged at once
 constexpr int DOWN_ROWS = 4, DOWN_WARPS = 8;
 
@@ -1170,8 +1170,8 @@ __global__ void dequant_flat_kernel(int ty, const void* __restrict__ vx, dst_t* 
     dq_dispatch<dst_t>(ty, vx, i, y + i * QK_K, threadIdx.x);
 }
 
-// several experts at once, expert z's blob at blobs[z]: first its gate/up superblocks (as dequant_gu_kernel), then
-// its down superblocks (as dequant_flat_kernel)
+// several experts at once, expert z's blob at blobs[z]: first its gate and up superblocks, a gate row and its up row
+// interleaved (rows 2r and 2r + 1), then its down superblocks (as dequant_flat_kernel)
 __global__ void dequant_experts_kernel(int gu_ty, int d_ty, const uint8_t* const* __restrict__ blobs, size_t up_off,
                                        size_t down_off, int64_t per_row, int64_t gu_blocks, __half* __restrict__ gu,
                                        __half* __restrict__ dn, int64_t gu_elems, int64_t dn_elems) {
@@ -1395,10 +1395,9 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
     NativeExpertLayout L;
     L.gu_type = gu_type;
     L.d_type = d_type;
-    // A negative activation type means an intentional legacy q8_1 caller.
-    // Native production paths pass NativeFmt.gu_act/d_act explicitly; do not
-    // infer those values here because tests and future formats may use the
-    // same weight types with a different contract.
+    // A negative activation type is q8_1, the GPU's own activations: Hy4-flash's, Inkling 2's, the qwen35 path's, the
+    // draft layer's and the file check's layouts. The Flash-Next paths pass the CPU pool's types (NativeFmt's gu_act,
+    // d_act), which --expert-math sets for the same weight types: not inferred from them here.
     if (gu_act < 0) gu_act = GgmlType::Q8_1;
     if (d_act < 0) d_act = GgmlType::Q8_1;
     L.gu_act = gu_act;

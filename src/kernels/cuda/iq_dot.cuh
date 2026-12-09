@@ -3,7 +3,9 @@
 //
 // Transcribed from llama.cpp (ggml/src/ggml-cuda/vecdotq.cuh at the commit in third_party/ggml/VERSION.txt; MIT
 // license, third_party/ggml/LICENSE); the i-quants apply their signs another way (`sign_masks`), with the same
-// integer sums.  The block structs and codebook grids come from its ggml-common.h, included unchanged.
+// integer sums.  The block structs and codebook grids come from its ggml-common.h, included unchanged.  The ints a
+// call takes (VDR) are that commit's, which the build's ggml (third_party/ggml-src) no longer has for Q3_K and Q6_K
+// (1 here, 2 there): the kernels' lane partition, and with it their sums' order, stays.
 #pragma once
 
 #include <cuda_fp16.h>
@@ -434,10 +436,9 @@ __device__ __forceinline__ float vec_dot_q5_K_q8_1(const void* __restrict__ vbq,
 
 constexpr int VDR_Q5_1 = 2, VDR_Q8_0 = 2;   // VDR_Q5_1_Q8_1_MMVQ, VDR_Q8_0_Q8_1_MMVQ
 
-// The weights are llama.cpp's; the min term is not.  llama.cpp multiplies the Q5_1 min by the q8_1 block's sum of
-// the ORIGINAL activations while the scaled term uses the quantized ones, which adds min * (sum x - sum x_q) to
-// every block: 1.9% instead of 1.2% relative error per expert (native_expert_parity).  Like ggml-cpu, and like
-// llama.cpp's own Q4_K / Q5_K dots, the min multiplies the quantized sum here.
+// The weights are llama.cpp's; the min term is not.  llama.cpp multiplies the Q5_1 min by the q8_1 block's stored
+// sum, d times the codes' sum rounded to FP16; like ggml-cpu, and like llama.cpp's own Q4_K / Q5_K dots, the min
+// multiplies the codes' integer sum here (sumu), d applied after.
 __device__ __forceinline__ float vec_dot_q5_1_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
     const block_q5_1* bq5_1 = (const block_q5_1*) vbq + kbx;
@@ -468,7 +469,7 @@ __device__ __forceinline__ float vec_dot_q5_1_q8_1(const void* __restrict__ vbq,
 
 // Q5_0 down (unsloth's Dynamic 3.1 UD-IQ2_XS, UD-Q2_K_XL, UD-Q3_K_XL, UD-IQ4_XS), llama.cpp's weights and VDR.  Its -16
 // goes into the integer sum, as MMQ's load_tiles_q5_0 and ggml-cpu's dot put it, where llama.cpp's vec_dot takes it
-// from the q8_1 block's sum of the original activations (Q5_1's min above).  A 22-byte block: 16-bit reads.
+// from the q8_1 block's stored FP16 sum (Q5_1's min above).  A 22-byte block: 16-bit reads.
 constexpr int VDR_Q5_0 = 2;   // VDR_Q5_0_Q8_1_MMVQ
 __device__ __forceinline__ float vec_dot_q5_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
@@ -495,7 +496,7 @@ __device__ __forceinline__ float vec_dot_q5_0_q8_1(const void* __restrict__ vbq,
     return sumi * (__half2float(bq5_0->d) * __low2float(bq8_1->ds));
 }
 
-// Q6_K gate/up (UD-Q5_K_XL, UD-Q6_K_XL), VDR_Q6_K_Q8_1_MMVQ = 1
+// Q6_K gate/up (UD-Q5_K_XL, UD-Q6_K_XL), VDR 1 (see the file's top)
 __device__ __forceinline__ float vec_dot_q6_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
     const block_q6_K* bq6_K = (const block_q6_K*) vbq + kbx;
@@ -519,7 +520,7 @@ __device__ __forceinline__ float vec_dot_q6_K_q8_1(const void* __restrict__ vbq,
     return __half2float(bq6_K->d) * sumf;
 }
 
-// Q3_K gate/up (AngelSlim's Hy4-flash Q3_K), VDR_Q3_K_Q8_1_MMVQ = 1: a 2-bit low part and a high bit (hmask, 0
+// Q3_K gate/up (AngelSlim's Hy4-flash Q3_K), VDR 1 (see the file's top): a 2-bit low part and a high bit (hmask, 0
 // meaning -4) per value, 16 6-bit scales a block, offset by 32
 __device__ __forceinline__ float vec_dot_q3_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
@@ -545,8 +546,8 @@ __device__ __forceinline__ float vec_dot_q3_K_q8_1(const void* __restrict__ vbq,
     return __half2float(bq3_K->d) * sumf;
 }
 
-// IQ1_S gate/up (UD-IQ1_S), VDR 1.  As for Q5_1, the delta term takes the quantized activation sum (ggml-cpu's
-// bsums) rather than llama.cpp's sum of the original values.
+// IQ1_S gate/up (UD-IQ1_S), VDR 1.  As for Q5_1, the delta term takes the codes' integer sum (ggml-cpu's bsums)
+// rather than the block's stored FP16 sum, llama.cpp's.
 __device__ __forceinline__ float vec_dot_iq1_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                     const int& kbx, const int& iqs) {
     const block_iq1_s* bq1 = (const block_iq1_s*) vbq + kbx;
