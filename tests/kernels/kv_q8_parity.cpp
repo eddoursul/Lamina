@@ -1,7 +1,7 @@
 // tests/kernels/kv_q8_parity.cpp - the INT8 KV append against a host reference (GPU, no model).
 //
 // Appends random K/V cells at scattered positions through a non-identity page table into both the INT8 pools
-// (kv_append_q8_step) and the FP16 pools (kv_append_step), and checks:
+// (kv_append_q8_steps) and the FP16 pools (kv_append_steps), and checks:
 //   1. INT8 codes and FP16 scales are BITWISE equal to the host reference (same f16_from_f32 rounding);
 //   2. against the FP16 pools, each cell's dequantized INT8 values differ by at most half a quantization step of their
 //      group plus the fp16 rounding of the FP16 side (0.562 steps).
@@ -70,8 +70,8 @@ int main() {
         ck(cudaMemcpy(step, hstep, sizeof hstep, cudaMemcpyHostToDevice), "step");
         ck(cudaMemcpy(kcur, kv.data(), kv.size() * 4, cudaMemcpyHostToDevice), "k");
         ck(cudaMemcpy(vcur, vv.data(), vv.size() * 4, cudaMemcpyHostToDevice), "v");
-        k::kv_append_q8_step(kq, vq, ks, vs, d_table, step, kcur, vcur, s, nullptr);
-        k::kv_append_step(kp, vp, d_table, step, kcur, vcur, s, nullptr);
+        k::kv_append_q8_steps(kq, vq, ks, vs, d_table, step, 0, kcur, vcur, 1, s, nullptr);
+        k::kv_append_steps(kp, vp, d_table, step, 0, kcur, vcur, 1, s, nullptr);
         ck(cudaDeviceSynchronize(), "append");
     }
     // 1. codes and scales bitwise vs the host reference

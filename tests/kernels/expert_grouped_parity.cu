@@ -45,6 +45,12 @@ void use_shape(int shape) {
 // (sign masks through __vcmpne4 / __vsub4)
 namespace lamina::kernels::ref {
 
+__device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
+    const uint32_t p = __popc(v) & 1;
+    const uint32_t s = v ^ p << 7;
+    return s * 0x01010101;
+}
+
 __device__ __forceinline__ float ref_vec_dot_iq2_xxs_q8_1(const void* __restrict__ vbq,
                                                           const block_q8_1* __restrict__ bq8_1, const int& kbx,
                                                           const int& iqs) {

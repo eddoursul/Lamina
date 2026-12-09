@@ -75,11 +75,6 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
 // launch zeroes the flags first.
 void rows_nonfinite(const float* logits, int n_rows, int n, int32_t* flags, void* stream);
 
-// The greedy pick (no penalties) on a thread-block cluster of 8 CTAs per row (sm_90+, CUDA; S19): the same token as
-// sample_tokens' one-block argmax, which takes it unless LAMINA_ARGMAX_MULTI=0.  False (nothing launched) where it
-// cannot run: a card or a build below sm_90.  Device pointers; capturable.
-bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream);
-
 // The penalty-history rows of a verify window, on the host: row t of `out` (T rows of `h` slots) is the last `h`
 // tokens of `tail[0..n_tail)` followed by `window[0..t]`, most recent LAST, -1 in the unused front slots.
 // `tail` is what the state consumed before the window, `window[0]` the fed-back token and `window[1..]` the

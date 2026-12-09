@@ -1,5 +1,5 @@
 // tests/kernels/qsa_parity.cpp - the QSA kernels the engine runs against float64 host references: the K/V append
-// (kv_append_step), the indexer (native_qsa_indexer_append_multi), the block scores and the selection
+// (kv_append_steps), the indexer (native_qsa_indexer_append_multi), the block scores and the selection
 // (qsa_block_scores, qsa_block_topk) and the decode attention with its gate (qsa_decode_attn_batch).
 //
 // The readings a prose transcription gets WRONG, each of which produces a well-formed result of the right shape,
@@ -370,7 +370,7 @@ void check_f16() {
     require("f16->f32 is exact on all 65,536 bit patterns", bad_rev == 0, std::to_string(bad_rev) + " wrong");
 }
 
-// ================= 1. kv_append_step: the paged pool, three page granules =================
+// ================= 1. kv_append_steps: the paged pool, three page granules =================
 void check_kv_append(Ctx& c) {
     const int64_t NKV = c.S.n_head_kv, HD = c.S.head_dim, TCELLS = 1100;   // 275 indexer blocks, 3 pages at 512
     const std::vector<float> kcur = c.rnd_vec((size_t) (TCELLS * NKV * HD), 1.0),
@@ -395,8 +395,8 @@ void check_kv_append(Ctx& c) {
         check(cudaMemset(dk.p, 0, pool_n * 2), "pool");
         check(cudaMemset(dv.p, 0, pool_n * 2), "pool");
         for (int64_t t = 0; t < TCELLS; ++t)
-            kn::kv_append_step(dk.p, dv.p, dtab.p, d_steps.p + t * kn::kStepCount, d_k.p + t * NKV * HD,
-                               d_v.p + t * NKV * HD, Sc, c.st);
+            kn::kv_append_steps(dk.p, dv.p, dtab.p, d_steps.p + t * kn::kStepCount, 0, d_k.p + t * NKV * HD,
+                                d_v.p + t * NKV * HD, 1, Sc, c.st);
         const std::vector<uint16_t> hk = dk.get(), hv = dv.get();
         int64_t mism = 0, mism_linear = 0, mism_cell_major = 0;
         const int64_t rows_avail = (int64_t) (pool_n / (size_t) HD);
@@ -422,7 +422,7 @@ void check_kv_append(Ctx& c) {
                 }
         const double n_tot = (double) (TCELLS * NKV * HD);
         const std::string at = " at page_size " + std::to_string(ps);
-        require("kv_append_step" + at + ": the pool is BIT-EXACT", mism == 0,
+        require("kv_append_steps" + at + ": the pool is BIT-EXACT", mism == 0,
                 std::to_string(mism) + " of " + std::to_string((long long) n_tot) + " wrong");
         verdict("  the page table is observable" + at, (double) mism_linear / n_tot > 0.5,
                 pct((double) mism_linear / n_tot) + " (linear vs declared)");
@@ -835,7 +835,7 @@ void check_layer(Ctx& c) {
             k16[(size_t) t].push_back(through_f16(pk[s]));
             v16[(size_t) t].push_back(through_f16(pv[s]));
         }
-    // the pools at page_size 64 with a REVERSED table, through kv_append_step
+    // the pools at page_size 64 with a REVERSED table, through kv_append_steps
     kn::QsaShapes Sp = c.S;
     Sp.page_size = 64;
     const int64_t n_pages = (T + Sp.page_size - 1) / Sp.page_size;
@@ -849,8 +849,8 @@ void check_layer(Ctx& c) {
     DevBuf<float> d_pk(pk), d_pv(pv);
     DevBuf<uint16_t> d_kp((size_t) (n_pages * NKV * Sp.page_size * HD)), d_vp(d_kp.n);
     for (int64_t t = 0; t < T; ++t)
-        kn::kv_append_step(d_kp.p, d_vp.p, d_tab.p, d_steps.p + t * kn::kStepCount, d_pk.p + t * NKV * HD,
-                           d_pv.p + t * NKV * HD, Sp, c.st);
+        kn::kv_append_steps(d_kp.p, d_vp.p, d_tab.p, d_steps.p + t * kn::kStepCount, 0, d_pk.p + t * NKV * HD,
+                            d_pv.p + t * NKV * HD, 1, Sp, c.st);
     kn::QsaAttnPools pools;
     pools.k_pool = d_kp.p;
     pools.v_pool = d_vp.p;

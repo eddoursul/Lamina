@@ -163,19 +163,15 @@ public:
     /// Open with an explicit I/O mode. The two-argument `open` below is the default (Direct).
     bool open(const std::string& gguf_path, std::string& err, const PleIoOptions& io);
 
-    /// The read in two halves: `issue` as soon as the token id is known, `collect` just before the PLE layer
-    /// needs the rows. `gather` is `issue` followed by `collect`. In Mmap mode `issue` only prefetches.  A token's rows
-    /// are 16 x head_dim() floats (n_embd).
-    bool issue(const uint32_t* rows16);
-    bool collect(float* out2560, std::string& err);
     /// The rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (16 x head_dim() floats per token),
-    /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not
-    /// while a single-token `issue` is pending.  The mapped mode gathers row by row.
+    /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  The
+    /// mapped mode gathers row by row.  A token's rows are flattened HEAD-SLOWEST: row h's values occupy
+    /// `[h*head_dim, (h+1)*head_dim)` of its n_embd, which is what `ggml_get_rows` does (a head-fastest layout would
+    /// need a real transpose, and a reshape of the same flat buffer would compare equal).
     bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
 
-    /// Tokens read ahead, each in a slot of its own beside issue/collect: `ahead` starts reading a token's 16 rows
-    /// (a slot still holding other rows waits for them first; in Mmap mode it only prefetches, in Ram mode only
-    /// records them),
+    /// Tokens read ahead, each in a slot of its own: `ahead` starts reading a token's 16 rows (a slot still holding
+    /// other rows waits for them first; in Mmap mode it only prefetches, in Ram mode only records them),
     /// `ahead_holds` tells whether a slot holds exactly these rows, `ahead_collect` waits and gives the 2560 floats.
     static constexpr int kAheadSlots = 8;
     void ahead(int slot, const uint32_t* rows16);
@@ -205,11 +201,6 @@ public:
     /// A row's values: the table's ne0 (160 for Flash-Next, 128 for Qwen4-35B-A3B)
     int head_dim() const;
 
-    /// 16 row indices -> 16 x head_dim() floats.  The gathered rows are flattened HEAD-SLOWEST: row h's values
-    /// occupy `out[h*head_dim, (h+1)*head_dim)`, which is what `ggml_get_rows` does and what makes the result a plain
-    /// n_embd-wide vector for the block that consumes it.
-    void gather(const uint32_t* rows16, float* out2560) const;
-
     /// One row -> head_dim() floats, for diagnostics and for the parity test's oracle comparison.
     void read_row(uint32_t row, float* out160) const;
 
@@ -224,12 +215,12 @@ private:
 
 // ================================ THE PLE GATHER'S PREFETCH ================================
 //
-// `gather` issues its sixteen row reads as sixteen SEPARATE page faults into a 26.8 GB mapping, which measured
+// A token's sixteen rows read from the mapping are sixteen SEPARATE page faults into a 26.8 GB mapping, which measured
 // **2.10-2.61 ms per token** and is second only to the layer loop among the token's avoidable terms. The table
 // is 90 B per row, so the sixteen rows are 1,440 B - 0.5 MB/s, which is latency and not bandwidth, and it is
 // because the sixteen pages are taken one at a time. `PrefetchVirtualMemory` issues them in one call (Linux:
-// `madvise(MADV_WILLNEED)` a row, on the system's page size), wherever the mapped rows are read: `issue` and
-// `gather`, `ahead` (the verify windows'), `gather_batch` (a window ahead).
+// `madvise(MADV_WILLNEED)` a row, on the system's page size), wherever the mapped rows are read: `ahead` (a decode
+// step's and the verify windows'), `gather_batch` (a window ahead).
 
 // ---- NOTE ON `madvise(MADV_RANDOM)` ------------------------------------------------------------------
 // A token gathers 16 rows scattered over 28.8 GB, so read-ahead on a mapping is pure waste and would evict

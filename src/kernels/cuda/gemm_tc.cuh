@@ -372,15 +372,15 @@ struct TcGroupArgs {
     int rows[kTcGroupMax];
     int n, N, K;
 };
-template <bool BF, int MT, int NT, int WM, int WN, int BK, int ST>
+template <int MT, int NT, int WM, int WN, int BK, int ST>
 __global__ void __launch_bounds__(32 * WM * WN) tc_group_kernel(const TcGroupArgs a) {
     constexpr int BM = 16 * MT * WM, BN = 16 * NT * WN;
     int i = 0;
     for (int j = 1; j < a.n; ++j) i = (int) blockIdx.x >= a.first[j] ? j : i;
     const int local = (int) blockIdx.x - a.first[i], nN = (a.N + BN - 1) / BN;
-    tc_block<BF, MT, NT, WM, WN, BK, ST, false, 0>(a.x[i], a.w[i], a.y[i], a.K, a.N, a.rows[i], a.N, a.K, 0, a.K,
-                                                   local / nN * BM, local % nN * BN, 1.0f, 0.0f,
-                                                   a.N % 2 == 0 ? kYPair : 0);
+    tc_block<false, MT, NT, WM, WN, BK, ST, false, 0>(a.x[i], a.w[i], a.y[i], a.K, a.N, a.rows[i], a.N, a.K, 0, a.K,
+                                                      local / nN * BM, local % nN * BN, 1.0f, 0.0f,
+                                                      a.N % 2 == 0 ? kYPair : 0);
 }
 
 /// y = alpha * (the splits' partials part[z] added in order, T x N floats each, zstride floats apart: a multiple of

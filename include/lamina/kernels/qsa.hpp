@@ -5,7 +5,7 @@
 // the native GGUF products (core::NativeDense), as the GDN layer's are.  The kernels BETWEEN them, after
 // `build_layer_attn` / `build_attn_qsa` in the source, each checked against a float64 host reference by qsa_parity:
 //
-//     kv_append_step                     the new token's K and V into the paged cache (8-bit: kv_q8.hpp, 4-bit:
+//     kv_append_steps                    the new tokens' K and V into the paged cache (8-bit: kv_q8.hpp, 4-bit:
 //                                        kv_q4.hpp)
 //     native_qsa_indexer_append_multi    the raw indexer tail, and the pooling that fires on block completion
 //                                        (native_qsa_indexer.hpp)
@@ -100,7 +100,7 @@ inline int64_t qsa_max_selection_width(const QsaShapes& s) { return s.idx_top_k 
 /// still produces finite output.  So the kernels read these from here, and every argument list is constant across
 /// tokens (the launches are sized from constant capacities).
 ///
-/// WHAT IT PREVENTS, concretely: with `pos` frozen, `kv_append_step` writes every token to cell 0, the block scores
+/// WHAT IT PREVENTS, concretely: with `pos` frozen, `kv_append_steps` writes every token to cell 0, the block scores
 /// and the selection see one cell, and attention runs over a single cell for the whole sequence.  Finite, plausible,
 /// and indistinguishable from "the model does not use its context".
 ///
@@ -142,17 +142,15 @@ struct QsaIndexerBuffers {
     int32_t* block_pos = nullptr;
 };
 
-/// One token's K and V into the paged FP16 cache, at logical cell step[kStepPos] (the form a graph may contain).
+/// n_tok tokens' K and V into the paged FP16 cache in one launch, token t's at the logical cell its step record names
+/// (step + t * step_stride, its [kStepPos]: the form a graph may contain).
 ///
 ///   k_pool, v_pool  `[page][kv_head][page_size][head_dim]` fp16, page_size*n_pages cells each
 ///   page_table      (n_pages,) i32: logical page -> physical page.  NOT assumed to be the identity
-///   kcur, vcur      (n_head_kv, head_dim) f32.  `kcur` must ALREADY be normed and rotated - V is never rotated
+///   kcur, vcur      token t's (n_head_kv, head_dim) f32 at + t * n_head_kv * head_dim.  `kcur` must ALREADY be
+///                   normed and rotated - V is never rotated
 ///
 /// The fp32 -> fp16 conversion is `f16_from_f32` (see f16_bits.hpp) and not `__float2half`.
-void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
-                    const float* kcur, const float* vcur, const QsaShapes& s, void* stream);
-/// `kv_append_step` for n_tok cells in one launch: token t's step record at step + t * step_stride, its K and V at
-/// kcur/vcur + t * n_head_kv * head_dim.  Bitwise the per-token appends.
 void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
                      int step_stride, const float* kcur, const float* vcur, int n_tok, const QsaShapes& s,
                      void* stream);

@@ -31,11 +31,6 @@ __device__ __forceinline__ int get_int_b2(const void* x, const int& i32) {
     return x32;
 }
 __device__ __forceinline__ int get_int_b4(const void* x, const int& i32) { return ((const int*) x)[i32]; }
-__device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
-    const uint32_t p = __popc(v) & 1;
-    const uint32_t s = v ^ p << 7;
-    return s * 0x01010101;
-}
 __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_t* table) {
     const uint32_t* table32 = (const uint32_t*) table;
     uint32_t tmp[2];

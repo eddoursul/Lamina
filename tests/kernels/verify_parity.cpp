@@ -1045,7 +1045,7 @@ int test_norm_rope(std::mt19937& rng, cudaStream_t s) {
     return bad;
 }
 
-// ---- the int8 KV append: kv_append_q8_step per token  vs  kv_append_q8_steps
+// ---- the int8 KV append: kv_append_q8_steps a token a launch  vs  all of them in one
 int test_kv_append(std::mt19937& rng, cudaStream_t s) {
     const lamina::kernels::QsaShapes sh = lamina::kernels::qsa_real_shapes();
     const int cells = 4096, pages = cells / (int) sh.page_size, per_tok = (int) (sh.n_head_kv * sh.head_dim);
@@ -1078,9 +1078,9 @@ int test_kv_append(std::mt19937& rng, cudaStream_t s) {
                 check(cudaMemset(sc[p][kv], 0, scales * 2), "memset");
             }
         for (int t = 0; t < n_tok; ++t)
-            lamina::kernels::kv_append_q8_step(q[0][0], q[0][1], sc[0][0], sc[0][1], d_table,
-                                               d_steps + t * lamina::kernels::kStepCount, d_k + (size_t) t * per_tok,
-                                               d_v + (size_t) t * per_tok, sh, s);
+            lamina::kernels::kv_append_q8_steps(q[0][0], q[0][1], sc[0][0], sc[0][1], d_table,
+                                                d_steps + t * lamina::kernels::kStepCount, 0,
+                                                d_k + (size_t) t * per_tok, d_v + (size_t) t * per_tok, 1, sh, s);
         lamina::kernels::kv_append_q8_steps(q[1][0], q[1][1], sc[1][0], sc[1][1], d_table, d_steps,
                                             lamina::kernels::kStepCount, d_k, d_v, n_tok, sh, s);
         check(cudaStreamSynchronize(s), "kv append");

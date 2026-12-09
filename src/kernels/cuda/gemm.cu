@@ -591,7 +591,7 @@ void gemm16_form(int form, int splits, bool x_inner, const Gemm16& p, const Gemm
 }
 
 void gemm16_grouped(const uint16_t* const* x, const uint16_t* const* w, float* const* y, const int* rows, int n,
-                    int64_t N, int64_t K, bool bf16, void* stream) {
+                    int64_t N, int64_t K, void* stream) {
     if (n <= 0 || N <= 0) return;
     if (K <= 0 || K % 8 != 0 || N > INT32_MAX || K > INT32_MAX) {
         refuse("gemm16_grouped: %lld x %lld (K a multiple of 8)", (long long) N, (long long) K);
@@ -599,15 +599,15 @@ void gemm16_grouped(const uint16_t* const* x, const uint16_t* const* w, float* c
     // 64 x 128 tiles, eight warps: an expert's rows are few, and a batch's tiles fill the card without splitting K
     constexpr int MT = 2, NT = 2, WM = 2, WN = 4, BK = 32, ST = 3, BM = 16 * MT * WM, BN = 16 * NT * WN;
     constexpr int smem = tc_smem_bytes<MT, NT, WM, WN, BK, ST>();
-    static SmemOnce once[2];
+    static SmemOnce once;
     const cudaStream_t st = (cudaStream_t) stream;
     const int nN = (int) ((N + BN - 1) / BN);
     if (logging()) {
         int64_t total = 0;
         for (int i = 0; i < n; ++i) total += std::max(rows[i], 0);
         if (total > 0)
-            log_call(bf16 ? "bf16" : "f16", false, false, total, N, K, "grouped",
-                     name_of(gp::TcForm{MT, NT, WM, WN, BK, ST, {}, {}}), 1, false, GemmScratch{}, st);
+            log_call("f16", false, false, total, N, K, "grouped", name_of(gp::TcForm{MT, NT, WM, WN, BK, ST, {}, {}}),
+                     1, false, GemmScratch{}, st);
     }
     for (int i0 = 0; i0 < n; i0 += kTcGroupMax) {
         TcGroupArgs a{};
@@ -625,13 +625,8 @@ void gemm16_grouped(const uint16_t* const* x, const uint16_t* const* w, float* c
         }
         a.first[a.n] = blocks;
         if (blocks == 0) continue;
-        if (bf16) {
-            once[1](tc_group_kernel<true, MT, NT, WM, WN, BK, ST>, smem);
-            tc_group_kernel<true, MT, NT, WM, WN, BK, ST><<<(unsigned) blocks, 32 * WM * WN, smem, st>>>(a);
-        } else {
-            once[0](tc_group_kernel<false, MT, NT, WM, WN, BK, ST>, smem);
-            tc_group_kernel<false, MT, NT, WM, WN, BK, ST><<<(unsigned) blocks, 32 * WM * WN, smem, st>>>(a);
-        }
+        once(tc_group_kernel<MT, NT, WM, WN, BK, ST>, smem);
+        tc_group_kernel<MT, NT, WM, WN, BK, ST><<<(unsigned) blocks, 32 * WM * WN, smem, st>>>(a);
     }
     check("gemm16_grouped");
 }

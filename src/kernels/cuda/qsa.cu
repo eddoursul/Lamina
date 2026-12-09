@@ -89,10 +89,6 @@ void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tab
     check_launch("kv_append");
     if (stream == nullptr) check_sync("kv_append");
 }
-void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
-                    const float* kcur, const float* vcur, const QsaShapes& s, void* stream) {
-    kv_append_steps(k_pool, v_pool, page_table, step, 0, kcur, vcur, 1, s, stream);
-}
 
 void qsa_step_fill(int32_t* host_step, int64_t pos, const QsaShapes& s) {
     if (host_step == nullptr) return;
