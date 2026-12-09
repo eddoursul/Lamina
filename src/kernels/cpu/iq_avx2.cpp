@@ -26,6 +26,7 @@
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
+#include "f16c.hpp"
 #include "ggml-common.h"
 #include "swiglu.hpp"
 
@@ -48,7 +49,6 @@
 namespace lamina::kernels::cpu {
 namespace {
 
-inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
 #include "iq_common.inc"
 
 // keven_signs_q2xs (ggml keeps it static in arch/x86/quants.c): one u64 per 7-bit sign index, byte k = 0xFF when

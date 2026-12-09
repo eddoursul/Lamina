@@ -13,6 +13,7 @@
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
+#include "f16c.hpp"
 #include "ggml-common.h"
 #include "swiglu.hpp"
 
@@ -24,7 +25,6 @@
 namespace lamina::kernels::cpu {
 namespace {
 
-inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
 #include "iq_common.inc"
 
 // lanes 0-7 -> s0, 8-15 -> s1, 16-23 -> s2, 24-31 -> s3 (int16 lanes of a maddubs result: two values each)

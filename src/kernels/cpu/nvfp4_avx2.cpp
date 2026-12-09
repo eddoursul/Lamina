@@ -11,22 +11,16 @@
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
+#include "f16c.hpp"
 #include "ggml-common.h"
 
 #include <immintrin.h>
-
-#include <cstring>
 
 namespace lamina::kernels::cpu {
 namespace {
 
 constexpr int MAXT = kMmvqMaxCols;   // the verify window's tokens per group
 
-inline float h2f(ggml_half h) {
-    uint16_t u;
-    std::memcpy(&u, &h, 2);
-    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) u)));
-}
 // ---- ggml's helper (ggml-cpu/arch/x86/quants.c, the AVX2 form), verbatim
 inline float hsum_float_8(const __m256 x) {
     __m128 res = _mm256_extractf128_ps(x, 1);
