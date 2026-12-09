@@ -25,6 +25,22 @@ int iq256_gather_setting() {
     return s;
 }
 
+namespace {
+bool bit(unsigned reg, int n) { return ((reg >> n) & 1u) != 0; }
+}   // namespace
+
+IsaLevels isa_levels_of(const CpuidWords& w) {
+    IsaLevels l;
+    if (w.max_leaf < 7 || !bit(w.ecx1, 27)) return l;   // OSXSAVE: XCR0 says what the OS saves
+    // FMA (1:ECX 12), AVX (28), F16C (29), AVX2 (7:EBX 5), BMI1 (3), BMI2 (8); the OS saves the SSE and AVX state
+    l.avx2 = bit(w.ecx1, 12) && bit(w.ecx1, 28) && bit(w.ecx1, 29) && bit(w.ebx7, 5) && bit(w.ebx7, 3) &&
+             bit(w.ebx7, 8) && (w.xcr0 & 0x6) == 0x6;
+    // F (7:EBX 16), DQ (17), CD (28), BW (30), VL (31), VNNI (7:ECX 11), VBMI (1); the OS saves the AVX-512 state
+    l.avx512 = l.avx2 && bit(w.ebx7, 16) && bit(w.ebx7, 17) && bit(w.ebx7, 28) && bit(w.ebx7, 30) && bit(w.ebx7, 31) &&
+               bit(w.ecx7, 11) && bit(w.ecx7, 1) && (w.xcr0 & 0xE6) == 0xE6;
+    return l;
+}
+
 #if LAMINA_X86
 namespace {
 // LAMINA_FORCE_ISA=avx2 (tests): the engine's own dispatch acts as if this CPU stopped at AVX2 - no AVX-512 kernels,
@@ -50,8 +66,6 @@ void cpuid_regs(unsigned leaf, unsigned sub, unsigned r[4]) {
 #endif
 }
 
-bool bit(unsigned reg, int n) { return ((reg >> n) & 1u) != 0; }
-
 // XCR0, the register state the OS saves; XGETBV runs only where CPUID 1 reports OSXSAVE
 unsigned long long xcr0() {
 #if defined(_MSC_VER)
@@ -64,27 +78,20 @@ unsigned long long xcr0() {
 }
 
 // What this CPU and its OS run, read once: the CPU's own answer, which no switch caps
-struct IsaLevels {
-    bool avx2 = false, avx512 = false;
-};
 const IsaLevels& isa_levels() {
     static const IsaLevels levels = [] {
-        IsaLevels l;
+        CpuidWords w;
         unsigned r[4];
         cpuid_regs(0, 0, r);
-        if (r[0] < 7) return l;
+        w.max_leaf = r[0];
+        if (w.max_leaf < 7) return isa_levels_of(w);
         cpuid_regs(1, 0, r);
-        const unsigned ecx1 = r[2];
-        if (!bit(ecx1, 27)) return l;   // OSXSAVE
-        const unsigned long long xcr = xcr0();
+        w.ecx1 = r[2];
+        if (bit(w.ecx1, 27)) w.xcr0 = xcr0();   // OSXSAVE
         cpuid_regs(7, 0, r);
-        const unsigned ebx7 = r[1], ecx7 = r[2];
-        // FMA (1:ECX 12), AVX (28), F16C (29), AVX2 (7:EBX 5); the OS saves the SSE and AVX state
-        l.avx2 = bit(ecx1, 12) && bit(ecx1, 28) && bit(ecx1, 29) && bit(ebx7, 5) && (xcr & 0x6) == 0x6;
-        // F (7:EBX 16), BW (30), VL (31), VNNI (7:ECX 11), VBMI (1); the OS saves the AVX-512 state
-        l.avx512 =
-            bit(ebx7, 16) && bit(ebx7, 30) && bit(ebx7, 31) && bit(ecx7, 11) && bit(ecx7, 1) && (xcr & 0xE6) == 0xE6;
-        return l;
+        w.ebx7 = r[1];
+        w.ecx7 = r[2];
+        return isa_levels_of(w);
     }();
     return levels;
 }
@@ -105,7 +112,7 @@ bool cpu_avx512_ok() {
 
 bool cpu_avx2_ok() { return isa_levels().avx2; }
 
-const char* cpu_floor_missing() { return isa_levels().avx2 ? nullptr : "AVX2 (with FMA and F16C)"; }
+const char* cpu_floor_missing() { return isa_levels().avx2 ? nullptr : "AVX2 (with FMA, F16C, BMI1 and BMI2)"; }
 
 bool cpu_gather_fast() {
     static const bool ok = [] {

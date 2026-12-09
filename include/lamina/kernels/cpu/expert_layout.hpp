@@ -35,16 +35,30 @@ struct ExpertLayout {
     }
 };
 
-/// Whether this CPU (and its OS) runs the AVX-512 kernels (F, BW, VL, VNNI, VBMI).  Probed in a
-/// file compiled without AVX-512, so asking is safe everywhere; LAMINA_FORCE_AVX2=1 and LAMINA_FORCE_ISA=avx2 answer
-/// no (tests: the second also keeps the AVX2 kernels off their AVX-VNNI forms and gathered decode).
+/// The CPUID words the ISA levels are read from: leaf 0's EAX (the highest leaf), leaf 1's ECX, leaf 7's EBX and ECX,
+/// and XCR0, the register state the OS saves (0 where leaf 1 reports no OSXSAVE)
+struct CpuidWords {
+    unsigned max_leaf = 0, ecx1 = 0, ebx7 = 0, ecx7 = 0;
+    unsigned long long xcr0 = 0;
+};
+/// What a CPU runs of what the kernels' files are compiled for, the OS's saved state included: `avx2` AVX2 with FMA,
+/// F16C, BMI1 and BMI2 (/arch:AVX2 emits BMI instructions, and the portable ggml-cpu takes BMI2); `avx512` that and F,
+/// CD, BW, DQ and VL (/arch:AVX512's), VNNI and VBMI (the kernels' intrinsics)
+struct IsaLevels {
+    bool avx2 = false, avx512 = false;
+};
+IsaLevels isa_levels_of(const CpuidWords& w);
+
+/// Whether this CPU (and its OS) runs the AVX-512 kernels (isa_levels_of's avx512).  Probed in a file compiled
+/// without AVX-512, so asking is safe everywhere; LAMINA_FORCE_AVX2=1 and LAMINA_FORCE_ISA=avx2 answer no (tests: the
+/// second also keeps the AVX2 kernels off their AVX-VNNI forms and gathered decode).
 bool cpu_avx512_ok();
-/// Whether this CPU (and its OS) runs the AVX2 kernels (AVX, AVX2, FMA, F16C): the floor of every expert kernel
+/// Whether this CPU (and its OS) runs the AVX2 kernels (isa_levels_of's avx2): the floor of every expert kernel
 /// (q2_avx2.cpp, iq_avx2.cpp, and ggml-cpu in the portable build).  LAMINA_FORCE_AVX2 does not change it.
 bool cpu_avx2_ok();
-/// What this build needs of the CPU and this one (with its OS) lacks: "AVX2 (with FMA and F16C)"; nullptr when it has
-/// it, and on arm64. The CPU's own answer: LAMINA_FORCE_ISA does not cap it. The programs ask it before anything else
-/// of theirs runs (src/platform/cpu_floor.cpp).
+/// What this build needs of the CPU and this one (with its OS) lacks: "AVX2 (with FMA, F16C, BMI1 and BMI2)"; nullptr
+/// when it has it, and on arm64. The CPU's own answer: LAMINA_FORCE_ISA does not cap it. The programs ask it before
+/// anything else of theirs runs (src/platform/cpu_floor.cpp).
 const char* cpu_floor_missing();
 /// LAMINA_IQ256_GATHER, the AVX-2 i-quant kernels' gathered grid decode (iq_avx2.cpp): -1 unset (auto, see
 /// cpu_gather_fast_here), 0 the scalar decode on every core, 1 the gathered one on every core.
