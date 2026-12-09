@@ -51,6 +51,56 @@ namespace {
 inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
 #include "iq_common.inc"
 
+// keven_signs_q2xs (ggml keeps it static in arch/x86/quants.c): one u64 per 7-bit sign index, byte k = 0xFF when
+// bit k of ksigns_iq2xs[i] is set, 0x01 otherwise.  With this a whole 32-value sign vector is four scalar loads
+// and a set_epi64x - no ksigns byte packing chain and no bit_selector expansion.
+//
+// Computed at COMPILE time (constexpr), so the file has no static constructor at all.  It is compiled for AVX2, and
+// a runtime constructor there would run before main() on every CPU, ahead of the check that refuses one without AVX2:
+// MSVC turned its variable shift into BMI2 `shlx` (#391, demetree: strata.exe exited 0xC000001D before printing
+// anything on a Sandy Bridge Xeon) and GCC vectorised the loop into AVX2 (`vpbroadcastb`, found on an AVX-only Xeon E5
+// by the Strata_Dirigo fork).
+// ksigns_iq2xs[i] is i's 7 bits plus an even-parity bit 7 (ggml-common.h); a const array is not usable in a
+// constant expression, so the byte is derived the same way here, and native_expert_parity checks these kernels
+// against ggml-cpu's.
+struct EvenSigns {
+    uint64_t v[128];
+    constexpr EvenSigns() : v{} {
+        for (int i = 0; i < 128; ++i) {
+            int par = 0;
+            for (int k = 0; k < 7; ++k) par ^= (i >> k) & 1;
+            const int s = i | (par << 7);   // == ksigns_iq2xs[i]
+            uint64_t r = 0;
+            for (int k = 0; k < 8; ++k) r |= (uint64_t) (((s >> k) & 1) ? 0xFF : 0x01) << (8 * k);
+            v[i] = r;
+        }
+    }
+};
+static constexpr EvenSigns even_signs{};
+static_assert(even_signs.v[0] == 0x0101010101010101ull && even_signs.v[1] == 0xFF010101010101FFull,
+              "keven_signs_q2xs: byte k = 0xFF when bit k of ksigns_iq2xs[i] is set");
+
+// IQ3_S / IQ2_S grid indices: the high index bits of a 32-value half (one qh byte) spread one index per byte,
+// so a single punpcklbw puts them next to the low index bytes and every grid lookup is a 16-bit load plus the
+// table load - instead of a shift, a mask and an or per index.  IQ3_S: byte k = bit k (the 9th bit of index k).
+// IQ2_S: byte k = bits 2k,2k+1 (bits 8-9 of index k), k < 4.  constexpr for the same reason as EvenSigns.
+struct HiSpread {
+    uint64_t iq3s[256];
+    uint64_t iq2s[256];
+    constexpr HiSpread() : iq3s{}, iq2s{} {
+        for (int h = 0; h < 256; ++h) {
+            uint64_t r3 = 0, r2 = 0;
+            for (int k = 0; k < 8; ++k) r3 |= (uint64_t) ((h >> k) & 1) << (8 * k);
+            for (int k = 0; k < 4; ++k) r2 |= (uint64_t) ((h >> (2 * k)) & 3) << (8 * k);
+            iq3s[h] = r3;
+            iq2s[h] = r2;
+        }
+    }
+};
+static constexpr HiSpread hi_spread{};
+static_assert(hi_spread.iq3s[0x81] == 0x0100000000000001ull && hi_spread.iq2s[0xE4] == 0x0000000003020100ull,
+              "hi_spread: one high-bit group per index byte");
+
 // 32 sign bits -> 32 bytes of -1 (bit set) / +1: ggml's bit_selector pattern, shared by all tokens.
 inline __m256i sgn_vec(uint32_t m) {
     const __m128i bm = _mm_set1_epi32((int) m);
