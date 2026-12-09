@@ -151,7 +151,6 @@ void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_
     if (e != cudaSuccess) {
         cuda_failed("quantize_q8_0_scaled launch: %s", cudaGetErrorString(e));
     }
-    if (stream == nullptr) cudaDeviceSynchronize();
 }
 
 void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
@@ -167,7 +166,6 @@ void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     if (e != cudaSuccess) {
         cuda_failed("quantize_q8_K launch: %s", cudaGetErrorString(e));
     }
-    if (stream == nullptr) cudaDeviceSynchronize();
 }
 
 }   // namespace lamina::kernels

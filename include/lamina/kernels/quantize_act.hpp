@@ -13,12 +13,12 @@ namespace lamina::kernels {
 // fp32 scale, with the CPU Q2_0 kernels' rounding (cpu/expert.hpp's act_quant: multiply by the reciprocal, round half
 // away from zero): the activations of the Q2_0 blob experts (s2_expert_grouped.hpp), which multiply by the fp32 scale
 // rather than the block's fp16 `d`.  Writes `blocks[n/32 * 34]` and `scales[n/32]`; `scales` must not be null.
-// n must be a multiple of 32.  `stream` may be null, in which case the call synchronises.
+// n must be a multiple of 32.
 void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_t n, void* stream);
 
 // x (n floats) -> ggml's block_q8_K layout: 292 bytes per 256 elements
 //   { float d ; int8_t qs[256] ; int16_t bsums[16] }
-// n must be a multiple of 256.  `stream` may be null, in which case the call synchronises.
+// n must be a multiple of 256.
 //
 // This is `quantize_row_q8_K_ref` (ggml-quants.c L2768) transcribed, including the two things that look like
 // mistakes and are not:
