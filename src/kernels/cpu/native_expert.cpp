@@ -53,7 +53,7 @@ struct CpuKernels {
     bool avx512 = false;
     // iq_avx512.cpp's rows, unless LAMINA_NO_IQ512
     bool iq512 = false;
-    // iq_avx2.cpp's i-quant gate/up rows, unless LAMINA_NO_IQ256
+    // iq_avx2.cpp's i-quant rows, unless LAMINA_NO_IQ256
     bool iq256 = false;
     // its IQ4_NL down rows, unless LAMINA_NO_IQ4NL
     bool iq4nl = false;
@@ -97,9 +97,11 @@ constexpr int kNvfp4MtMin = 2;
 // core), measured by native_expert_parity.  AVX-512 first, then the AVX-2 one (Zen 2/3, Intel 12th-14th gen).
 // LAMINA_NO_IQ512 drops an AVX-512 CPU to the AVX-2 kernel, LAMINA_NO_IQ256 drops the AVX-2 kernel; ggml-cpu's dot is
 // reached only with both set (and on a CPU without AVX-512, LAMINA_NO_IQ512 changes nothing).  A format with only an
-// AVX-2 kernel (IQ4_XS, #415) takes it on CPUs without AVX-512 alone: an AVX-512 CPU keeps ggml-cpu for it (its rows
-// would round differently).  Each kernel only for the formats it implements: its switch over them would leave the rows
-// unwritten.
+// AVX-2 kernel (IQ4_XS) takes it on CPUs without AVX-512 alone.  On an AVX-512 CPU its rows are faster than ggml's
+// (a Ryzen 9700X, an expert's gate/up on one thread: 0.17 -> 0.14 ms at two tokens, 0.34 -> 0.18 at four), but decode
+// was no faster: the pool reads its experts at the RAM's rate (49 GB/s), 1.1-1.4 tokens an expert, and a token's rows
+// would round otherwise alone than in a group.  Each kernel only for the formats it implements: its switch over them
+// would leave the rows unwritten.
 NativeKernel iq_kernel(const CpuKernels& k, int type) {
     if (k.iq512 && iq512_supported(type)) return NativeKernel::Iq512;
     if (k.iq256 && iq256_supported(type) && (!k.avx512 || iq512_supported(type))) return NativeKernel::Iq256;
