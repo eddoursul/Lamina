@@ -84,7 +84,7 @@ template <int NC, int R>
 __global__ void __launch_bounds__(128) mmvq_il_iq3_s_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                                             const void* __restrict__ xq, const float* __restrict__ xd,
                                                             float* __restrict__ y, int n_in, int n_out) {
-    using F = Fmt<21>;
+    using F = Fmt<GgmlType::IQ3_S>;
     const int lane = threadIdx.x & 31;
     const auto x = q8_1_cols<NC, true>(xq, xd, n_in / 32);
     const int nb = n_in / F::qk;
@@ -405,7 +405,7 @@ __device__ __forceinline__ void gus_il_pass(const uint8_t* wg, const uint8_t* wu
 #pragma unroll
     for (int c = 0; c < NE; ++c) x[c] = xq + (size_t) tok[c] * NS;
     float v[2][NE];
-    rows_sub<40, G, NS, 2, NE>(w, x, t, nullptr, v);
+    rows_sub<GgmlType::NVFP4, G, NS, 2, NE>(w, x, t, nullptr, v);
     if (t == 0)
 #pragma unroll
         for (int c = 0; c < NE; ++c) sh[c][col] = expert_act(v[0][c] * sc, v[1][c] * sc, L);
@@ -460,7 +460,7 @@ __device__ __forceinline__ void down_il_pass(const uint8_t* wr, const block_q8_1
 #pragma unroll
     for (int c = 0; c < NE; ++c) x[c] = hq + (size_t) (e + c) * NS;
     float v[1][NE];
-    rows_sub<40, G, NS, 1, NE>(w, x, t, nullptr, v);
+    rows_sub<GgmlType::NVFP4, G, NS, 1, NE>(w, x, t, nullptr, v);
     if (t == 0)
 #pragma unroll
         for (int c = 0; c < NE; ++c) out[(size_t) ent_dst[e + c] * n_embd + r] = v[0][c] * sc;
@@ -615,7 +615,9 @@ static_assert(kSubWide.n_embd == 80 * 32 && kSubWide.n_ff == 640 && kSubNarrow.n
 // IQ4_NL (40 calls, 8 lanes a row; 4 or 16: 3-6% slower) and Q2_0 (20 calls, 4 lanes; 8 or 16: up to 14% slower at 8
 // tokens), at n_ff 512 32 and 16 calls on as many lanes
 // clang-format off
-#define LAMINA_GU_SUB_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(42)
+#define LAMINA_GU_SUB_FMTS(X)                                                                                          \
+    X(GgmlType::IQ2_XXS) X(GgmlType::IQ2_XS) X(GgmlType::IQ3_XXS) X(GgmlType::IQ3_S) X(GgmlType::IQ2_S)                \
+    X(GgmlType::IQ4_XS) X(GgmlType::Q2_0)
 // clang-format on
 /// a layout's gate/up rows' calls for native_gus_sub_kernel (80 or 64), or 0: the generic kernel
 int gu_sub_ns(const NativeExpertLayout& L) {
@@ -1241,7 +1243,9 @@ void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y,
 // clang-format off
 /// The types iq_mmvq takes: those native_mmvq hands it, and those neither native_mmvq nor bf16_gemv runs (Inkling 2's
 /// dense products)
-#define LAMINA_IQ_MMVQ_FMTS(X) X(7) X(16) X(17) X(18) X(19) X(21) X(22) X(29) X(39) X(40) LAMINA_TQP_FMTS(X)
+#define LAMINA_IQ_MMVQ_FMTS(X)                                                                                         \
+    X(GgmlType::Q5_1) X(GgmlType::IQ2_XXS) X(GgmlType::IQ2_XS) X(GgmlType::IQ3_XXS) X(GgmlType::IQ1_S)                 \
+    X(GgmlType::IQ3_S) X(GgmlType::IQ2_S) X(GgmlType::IQ1_M) X(GgmlType::MXFP4) X(GgmlType::NVFP4) LAMINA_TQP_FMTS(X)
 // clang-format on
 void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     const dim3 grid((unsigned) ((n_out + 3) / 4)), block(32, 4);
@@ -1508,12 +1512,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (L.gu_act == GgmlType::Q8_K) {
         switch (L.gu_type) {
             case GgmlType::Q4_K:
-                native_gus_contract_kernel<12><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
-                                                                              x_q8_1, x_stride, L, scratch);
+                native_gus_contract_kernel<GgmlType::Q4_K><<<ggu, GUS_WARPS * 32, 0, s>>>(
+                    grp_ptr, grp_start, n_groups, ent_tok, x_q8_1, x_stride, L, scratch);
                 break;
             case GgmlType::Q5_K:
-                native_gus_contract_kernel<13><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
-                                                                              x_q8_1, x_stride, L, scratch);
+                native_gus_contract_kernel<GgmlType::Q5_K><<<ggu, GUS_WARPS * 32, 0, s>>>(
+                    grp_ptr, grp_start, n_groups, ent_tok, x_q8_1, x_stride, L, scratch);
                 break;
             default: refuse("native_expert_grouped: Q8_K gate/up type %d", L.gu_type);
         }
@@ -1537,25 +1541,25 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     check("native_expert_grouped/gu");
     const dim3 gd((unsigned) (L.n_embd / (DOWN_WARPS * DOWN_ROWS)), (unsigned) cap_groups);
     if (L.d_act == GgmlType::Q8_0 && L.d_type == GgmlType::Q8_0) {
-        native_down_contract_kernel<8>
+        native_down_contract_kernel<GgmlType::Q8_0>
             <<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, scratch, L, out);
     } else if (L.gu_act == GgmlType::Q8_K && L.d_act == GgmlType::Q8_1 && L.d_type == GgmlType::Q5_1) {
-        native_down_contract_kernel<7>
+        native_down_contract_kernel<GgmlType::Q5_1>
             <<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, scratch, L, out);
     } else if (const int G = down_sub_g(L); G > 0) {
         const dim3 gs((unsigned) (L.n_embd / (DOWN_WARPS * 32 / G)), (unsigned) cap_groups);
         const bool wide = L.n_ff == kSubWide.n_ff;
         if (L.d_type == GgmlType::IQ4_NL && wide)
-            native_down_sub_kernel<20, DOWN_G_IQ4_NL, 40>
+            native_down_sub_kernel<GgmlType::IQ4_NL, DOWN_G_IQ4_NL, 40>
                 <<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else if (L.d_type == GgmlType::IQ4_NL)
-            native_down_sub_kernel<20, DOWN_G_IQ4_NL, 32>
+            native_down_sub_kernel<GgmlType::IQ4_NL, DOWN_G_IQ4_NL, 32>
                 <<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else if (wide)
-            native_down_sub_kernel<42, DOWN_G_Q2_0, 20>
+            native_down_sub_kernel<GgmlType::Q2_0, DOWN_G_Q2_0, 20>
                 <<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else
-            native_down_sub_kernel<42, DOWN_G_Q2_0, 16>
+            native_down_sub_kernel<GgmlType::Q2_0, DOWN_G_Q2_0, 16>
                 <<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     } else {
         switch (L.d_type) {

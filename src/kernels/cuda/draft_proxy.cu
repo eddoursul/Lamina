@@ -421,8 +421,11 @@ void draft_proxy_pack(int ggml_type, const void* rows, int64_t n_rows, void* pro
         uint16_t* sc = (uint16_t*) ((char*) proxy + (size_t) tiles * Row<SH>::W4 * 32 * 16);
         const unsigned blocks = (unsigned) ((n_rows * Row<SH>::G + 127) / 128);
         if (ggml_type == GgmlType::Q6_K)
-            pack_kernel<SH, 14><<<blocks, 128, 0, (cudaStream_t) stream>>>((const uint8_t*) rows, n_rows, wq, sc);
-        else pack_kernel<SH, 8><<<blocks, 128, 0, (cudaStream_t) stream>>>((const uint8_t*) rows, n_rows, wq, sc);
+            pack_kernel<SH, GgmlType::Q6_K>
+                <<<blocks, 128, 0, (cudaStream_t) stream>>>((const uint8_t*) rows, n_rows, wq, sc);
+        else
+            pack_kernel<SH, GgmlType::Q8_0>
+                <<<blocks, 128, 0, (cudaStream_t) stream>>>((const uint8_t*) rows, n_rows, wq, sc);
     });
     check("draft_proxy_pack");
 }
@@ -446,11 +449,11 @@ void draft_proxy_top1(int ggml_type, const void* proxy, const void* rows, const 
         score_kernel<SH>
             <<<(unsigned) tiles, SCORE_WARPS * kWarpSize, 0, s>>>(wq, sc, x, (int) n_rows, cand, part, gmax);
         if (ggml_type == GgmlType::Q6_K)
-            rescore_kernel<SH, 14><<<RS_BLOCKS, RS_T, 0, s>>>((const uint8_t*) rows, x, (int) tiles, map, cand, part,
-                                                              blk, gmax, gmax + 1, out_id, out_prob);
+            rescore_kernel<SH, GgmlType::Q6_K><<<RS_BLOCKS, RS_T, 0, s>>>(
+                (const uint8_t*) rows, x, (int) tiles, map, cand, part, blk, gmax, gmax + 1, out_id, out_prob);
         else
-            rescore_kernel<SH, 8><<<RS_BLOCKS, RS_T, 0, s>>>((const uint8_t*) rows, x, (int) tiles, map, cand, part,
-                                                             blk, gmax, gmax + 1, out_id, out_prob);
+            rescore_kernel<SH, GgmlType::Q8_0><<<RS_BLOCKS, RS_T, 0, s>>>(
+                (const uint8_t*) rows, x, (int) tiles, map, cand, part, blk, gmax, gmax + 1, out_id, out_prob);
     });
     check("draft_proxy_top1");
 }

@@ -1160,8 +1160,8 @@ struct IlIQ4XS {
             x.u(b, j + 4, u1);
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
-                sumi[c] = __dp4a(r.v[j].x, u0[c], sumi[c]);
-                sumi[c] = __dp4a(r.v[j].y, u1[c], sumi[c]);
+                sumi[c] = LAMINA_DP4A(r.v[j].x, u0[c], sumi[c]);
+                sumi[c] = LAMINA_DP4A(r.v[j].y, u1[c], sumi[c]);
             }
         }
         float d8[NC];
@@ -1199,8 +1199,8 @@ struct IlQ4K {
             for (int i = 0; i < 2; ++i) {
                 const int v0i = (r.v[0] >> (4 * i)) & 0x0f0f0f0f;
                 const int v1i = (r.v[1] >> (4 * i)) & 0x0f0f0f0f;
-                const int dot1 = __dp4a(v1i, u[2 * i + 1][c], __dp4a(v0i, u[2 * i][c], 0));
-                const int dot2 = __dp4a(0x01010101, u[2 * i + 1][c], __dp4a(0x01010101, u[2 * i][c], 0));
+                const int dot1 = LAMINA_DP4A(v1i, u[2 * i + 1][c], LAMINA_DP4A(v0i, u[2 * i][c], 0));
+                const int dot2 = LAMINA_DP4A(0x01010101, u[2 * i + 1][c], LAMINA_DP4A(0x01010101, u[2 * i][c], 0));
                 sumf_d += d8[i][c] * (dot1 * sc[i]);
                 sumf_m += d8[i][c] * (dot2 * m[i]);
             }
@@ -1237,8 +1237,8 @@ struct IlQ5K {
                 const int vh1i = ((r.vh[1] >> i) << 4) & 0x10101010;
                 const int v0i = vl0i | vh0i;
                 const int v1i = vl1i | vh1i;
-                const int dot1 = __dp4a(v0i, u[2 * i][c], __dp4a(v1i, u[2 * i + 1][c], 0));
-                const int dot2 = __dp4a(0x01010101, u[2 * i][c], __dp4a(0x01010101, u[2 * i + 1][c], 0));
+                const int dot1 = LAMINA_DP4A(v0i, u[2 * i][c], LAMINA_DP4A(v1i, u[2 * i + 1][c], 0));
+                const int dot2 = LAMINA_DP4A(0x01010101, u[2 * i][c], LAMINA_DP4A(0x01010101, u[2 * i + 1][c], 0));
                 sumf_d += d8[i][c] * (dot1 * sc[i]);
                 sumf_m += d8[i][c] * (dot2 * m[i]);
             }
@@ -1270,7 +1270,7 @@ struct IlQ6K {
         for (int c = 0; c < NC; ++c) {
             float sumf = 0.0f;
 #pragma unroll
-            for (int i = 0; i < 2; ++i) sumf += d8[i][c] * (__dp4a(vi[i], u[i][c], 0) * sc[i]);
+            for (int i = 0; i < 2; ++i) sumf += d8[i][c] * (LAMINA_DP4A(vi[i], u[i][c], 0) * sc[i]);
             out[c] = r.d * sumf;
         }
     }
@@ -1300,8 +1300,8 @@ struct IlQ80 {
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             int sumi = 0;
-            sumi = __dp4a(r.v[0], u0[c], sumi);
-            sumi = __dp4a(r.v[1], u1[c], sumi);
+            sumi = LAMINA_DP4A(r.v[0], u0[c], sumi);
+            sumi = LAMINA_DP4A(r.v[1], u1[c], sumi);
             const float d0 = r.d0;
             const float d1 = d8[c];
             out[c] = d0 * d1 * float(sumi);
@@ -1966,12 +1966,12 @@ struct IlRows {
     uint8_t r[4][5];
 };
 constexpr IlRows kIlRows[] = {
-    {23, {{0, 0, 0, 0, 0}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 1, 2}}},   // IQ4_XS
-    {12, {{0, 0, 0, 0, 0}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q4_K
-    {13, {{0, 0, 0, 0, 0}, {0, 2, 1, 1, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q5_K
-    {14, {{0, 0, 0, 0, 0}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 2, 2, 1, 2}}},   // Q6_K
-    {8, {{0, 0, 0, 0, 0}, {0, 0, 4, 2, 1}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},    // Q8_0
-    {21, {{1, 1, 1, 2, 2}, {1, 2, 4, 2, 2}, {1, 1, 1, 1, 1}, {1, 2, 2, 1, 1}}},   // IQ3_S
+    {GgmlType::IQ4_XS, {{0, 0, 0, 0, 0}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 1, 2}}},
+    {GgmlType::Q4_K, {{0, 0, 0, 0, 0}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},
+    {GgmlType::Q5_K, {{0, 0, 0, 0, 0}, {0, 2, 1, 1, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},
+    {GgmlType::Q6_K, {{0, 0, 0, 0, 0}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 2, 2, 1, 2}}},
+    {GgmlType::Q8_0, {{0, 0, 0, 0, 0}, {0, 0, 4, 2, 1}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},
+    {GgmlType::IQ3_S, {{1, 1, 1, 2, 2}, {1, 2, 4, 2, 2}, {1, 1, 1, 1, 1}, {1, 2, 2, 1, 1}}},
 };
 int il_rows(int type, int ncols, int n_out) {
     const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
@@ -1997,7 +1997,7 @@ bool il_format(int ggml_type) noexcept {
 }   // namespace
 
 bool native_mmvq_il_takes(int ggml_type, int n_out, int ncols) noexcept {
-    if (ncols < 2 || ncols > 8) return false;
+    if (ncols < 2 || ncols > kMmvqMaxCols) return false;
     return (il_format(ggml_type) || iq_mmvq_il_supported(ggml_type)) && il_rows(ggml_type, ncols, n_out) != 0;
 }
 
