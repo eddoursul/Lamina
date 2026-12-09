@@ -45,7 +45,8 @@ struct Partials {
     long long m = 0, l = 0, stride = 0;
     int splits = 0;
 };
-// the cells of each of a query's splits: split k takes [k c, min((k + 1) c, n)), whole tiles while the cells last
+// the cells of each of a query's splits: split k takes [k c, min((k + 1) c, n)), c the cells over the splits, a tile's
+// at least (2,051 cells in 20 splits: 103 each)
 __host__ __device__ __forceinline__ int split_cells(int n, int splits) {
     const int c = (n + splits - 1) / splits;
     return c > PT ? c : PT;
@@ -988,8 +989,8 @@ __global__ void __launch_bounds__(THREADS) attn_merge_kernel(Partials part, cons
     }
 }
 
-// A decode query's splits at most: SPLIT_MAX (more cost the merge and each block's setup more than they gain), whole
-// tiles.
+// A decode query's splits at most: SPLIT_MAX (more cost the merge and each block's setup more than they gain), and no
+// more than the capacity's tiles (split_cells gives a split a tile's cells at least).
 int64_t max_splits(int64_t cap) { return std::max<int64_t>(1, std::min<int64_t>(SPLIT_MAX, (cap + PT - 1) / PT)); }
 // n_q queries' splits: a block of the INT8 kernel takes an SM, so all queries' blocks in one wave
 int decode_splits(int64_t cap, int64_t n_q, int64_t n_kv) {

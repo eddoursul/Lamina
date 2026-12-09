@@ -392,8 +392,6 @@ batch_scores_kernel(const float* __restrict__ pooled, const float* __restrict__ 
     }
 }
 
-/// (warp_sum: warp.cuh's)
-
 // The exclusive prefixes of a and b over the block's threads in thread order, and their totals.
 __device__ __forceinline__ void block_exclusive2(int a, int b, int& ea, int& eb, int& ta, int& tb, int* s_w) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
