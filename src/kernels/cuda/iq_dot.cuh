@@ -654,7 +654,6 @@ struct SplitGrid {
 };
 struct SplitNoGrid {
     static constexpr int grid_bytes = 0;
-    __device__ static const void* grid() { return nullptr; }
 };
 // the i-quants of 8 calls a block: call iqs takes q8_1 block iqs / 2 of the weight block's 8
 struct SplitIq8 {

@@ -802,49 +802,26 @@ native_down_contract_kernel(const unsigned long long* __restrict__ grp_ptr, cons
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r0 = (blockIdx.x * DOWN_WARPS + warp) * DOWN_ROWS;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
-    const int nb = L.d_act == GgmlType::Q8_0   ? (int) (L.n_ff / 32)
-                   : L.d_act == GgmlType::Q8_K ? (int) (L.n_ff / 256)
-                                               : (int) (L.n_ff / 32);
+    const int nb = (int) (L.n_ff / 32);   // the hidden's blocks of 32: Q8_0 for a Q8_0 down, q8_1 for Q5_1's
     const size_t block_stride = L.d_row / (size_t) nb;
-    const int hb = L.d_act == GgmlType::Q8_0   ? (int) (L.n_ff / 32)
-                   : L.d_act == GgmlType::Q8_K ? (int) (L.n_ff / 256)
-                                               : (int) (L.n_ff / 32);
+    // The CPU-order dots, the warp's four rows at once: eight-lane group q takes row r0 + q, so each row's value is
+    // bitwise the one-row-per-warp result (see row_dot_q5_1_q8_1_cpu_avx2).
+    static_assert(DOWN_ROWS == 4, "four eight-lane groups: one row each");
+    static_assert(TD == GgmlType::Q8_0 || TD == GgmlType::Q5_1, "the contract downs: Q8_0 and Q5_1");
     for (int e = e0; e < e1; ++e) {
-        const uint8_t* blob = (const uint8_t*) grp_ptr[g] + L.down_off;
-        float v[DOWN_ROWS];
-        if (L.d_act == GgmlType::Q8_1 && TD != GgmlType::Q5_1) {
-            // a q8_1 hidden with no CPU-order dot: llama.cpp's lane-strided one, the whole warp on each row
-            const block_q8_1* x = (const block_q8_1*) ((const uint8_t*) hq + (size_t) e * hb * kQ8_1Bytes);
-#pragma unroll
-            for (int i = 0; i < DOWN_ROWS; ++i) v[i] = row_dot<TD>(blob + (size_t) (r0 + i) * L.d_row, x, nb, lane);
+        const uint8_t* wrow = (const uint8_t*) grp_ptr[g] + L.down_off + (size_t) (r0 + (lane >> 3)) * L.d_row;
+        float vq;
+        if constexpr (TD == GgmlType::Q8_0) {
+            const block_q8_0* x = (const block_q8_0*) ((const uint8_t*) hq + (size_t) e * nb * kQ8_0Bytes);
+            vq = row_dot_q8_0_q8_0(wrow, block_stride, x, nb, lane);
         } else {
-            // The CPU-order dots, the warp's four rows at once: eight-lane group q takes row r0 + q, so each row's
-            // value is bitwise the one-row-per-warp result (see row_dot_q5_1_q8_1_cpu_avx2).
-            static_assert(DOWN_ROWS == 4, "four eight-lane groups: one row each");
-            const uint8_t* wrow = blob + (size_t) (r0 + (lane >> 3)) * L.d_row;
-            float vq = 0.0f;
-            if (L.d_act == GgmlType::Q8_0) {
-                const block_q8_0* x = (const block_q8_0*) ((const uint8_t*) hq + (size_t) e * hb * kQ8_0Bytes);
-                vq = row_dot_q8_0_q8_0(wrow, block_stride, x, nb, lane);
-            } else if (L.d_act == GgmlType::Q8_K) {
-                const block_q8_K* x = (const block_q8_K*) ((const uint8_t*) hq + (size_t) e * hb * kQ8KBytes);
-                if constexpr (TD == GgmlType::Q4_K || TD == GgmlType::Q5_K)
-                    vq = row_dot_k_q8_k_stride<TD == GgmlType::Q5_K>(wrow, block_stride, x, nb, lane, L.q5k_fma);
-            } else if constexpr (TD == GgmlType::Q5_1) {
-                const block_q8_1* x = (const block_q8_1*) ((const uint8_t*) hq + (size_t) e * hb * kQ8_1Bytes);
-                vq = row_dot_q5_1_q8_1_cpu_avx2(wrow, x, nb, lane);
-            }
-#pragma unroll
-            for (int i = 0; i < DOWN_ROWS; ++i) v[i] = __shfl_sync(0xffffffffu, vq, 8 * i);
+            const block_q8_1* x = (const block_q8_1*) ((const uint8_t*) hq + (size_t) e * nb * kQ8_1Bytes);
+            vq = row_dot_q5_1_q8_1_cpu_avx2(wrow, x, nb, lane);
         }
-        if (lane == 0) {
-            float* o = out + (size_t) ent_dst[e] * L.n_embd + r0;
-            if constexpr (DOWN_ROWS == 4) *(float4*) o = make_float4(v[0], v[1], v[2], v[3]);
-            else if constexpr (DOWN_ROWS == 2) *(float2*) o = make_float2(v[0], v[1]);
-            else
+        float v[DOWN_ROWS];
 #pragma unroll
-                for (int i = 0; i < DOWN_ROWS; ++i) o[i] = v[i];
-        }
+        for (int i = 0; i < DOWN_ROWS; ++i) v[i] = __shfl_sync(0xffffffffu, vq, 8 * i);
+        if (lane == 0) *(float4*) (out + (size_t) ent_dst[e] * L.n_embd + r0) = make_float4(v[0], v[1], v[2], v[3]);
     }
 }
 
@@ -1261,6 +1238,11 @@ void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y,
     check("quantize_q8_1_rows");
 }
 
+// clang-format off
+/// The types iq_mmvq takes: those native_mmvq hands it, and those neither native_mmvq nor bf16_gemv runs (Inkling 2's
+/// dense products)
+#define LAMINA_IQ_MMVQ_FMTS(X) X(7) X(16) X(17) X(18) X(19) X(21) X(22) X(29) X(39) X(40) LAMINA_TQP_FMTS(X)
+// clang-format on
 void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     const dim3 grid((unsigned) ((n_out + 3) / 4)), block(32, 4);
     const size_t rb = iq_row_bytes(t, n_in);
@@ -1270,7 +1252,7 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
     switch (t) {
         // clang-format off
 #define LAMINA_MMVQ(T) case T: mmvq_kernel<T><<<grid, block, 0, s>>>(W, rb, X, y, n_in, n_out, ncols); break;
-        LAMINA_FMTS(LAMINA_MMVQ)
+        LAMINA_IQ_MMVQ_FMTS(LAMINA_MMVQ)
 #undef LAMINA_MMVQ
         default: refuse("iq_mmvq: type %d is not supported", t);
     }
@@ -1560,12 +1542,6 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             <<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, scratch, L, out);
     } else if (L.gu_act == GgmlType::Q8_K && L.d_act == GgmlType::Q8_1 && L.d_type == GgmlType::Q5_1) {
         native_down_contract_kernel<7>
-            <<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, scratch, L, out);
-    } else if (L.d_act == GgmlType::Q8_K && L.d_type == GgmlType::Q4_K) {
-        native_down_contract_kernel<12>
-            <<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, scratch, L, out);
-    } else if (L.d_act == GgmlType::Q8_K && L.d_type == GgmlType::Q5_K) {
-        native_down_contract_kernel<13>
             <<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, scratch, L, out);
     } else if (const int G = down_sub_g(L); G > 0) {
         const dim3 gs((unsigned) (L.n_embd / (DOWN_WARPS * 32 / G)), (unsigned) cap_groups);
