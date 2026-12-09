@@ -11,6 +11,7 @@
 #include "lamina/core/native_dense.hpp"
 #include "lamina/core/native_head.hpp"
 #include "lamina/core/peer_link.hpp"
+#include "lamina/prefill/experts.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -28,7 +29,7 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-constexpr int64_t SUB = 2048;   // the prompt path's sub-chunk (prefill.cpp): the residual goes across in these
+constexpr int64_t SUB = ExpertRunner::kInputPieceTokens;   // a sub-chunk: the residual goes across in these
 uint64_t up(uint64_t n) { return (n + 255) & ~255ull; }
 
 /// A copy of `bytes` from `src` to `dst`, each a device pointer on its own GPU.

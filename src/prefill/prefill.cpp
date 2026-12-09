@@ -810,7 +810,7 @@ bool Prefill::ChunkRun::layer(int64_t l) {
     new_layer();
     if (!copy_ahead(l)) return false;
     // (a full sub-chunk, or the card's whole chunk where it is shorter: TransferWindow)
-    const int64_t full = std::min<int64_t>(TransferWindow::kFull, m.max_chunk);
+    const int64_t full = std::min<int64_t>(SUB, m.max_chunk);
     const bool calibrate = !m.transfer_window.calibrated && T >= full && l >= L0 + 2;
     if (calibrate) cudaEventRecord(m.transfer_start, m.cs);
     mark(kPsPle);
