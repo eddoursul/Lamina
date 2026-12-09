@@ -599,11 +599,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const auto a = std::chrono::steady_clock::now();
         run_phase(5, mtasks_, b0 == 0 ? first : nullptr, ctx);
         const auto b = std::chrono::steady_clock::now();
-        for (int e = 0; e < nb; ++e)
-            for (int t = 0; t < mjobs_[e].nt; ++t)
-                if (q2_native_kernels(f.d_type, f.n_ff))
-                    act_quant_any(split_multi_[(size_t) e].ff[t], (int) f.n_ff, split_multi_[(size_t) e].a2[t]);
-                else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
+        for (int e = 0; e < nb; ++e) native_quant_part(e);
         const auto c = std::chrono::steady_clock::now();
         mrows_ = (int64_t) nb * f.n_embd;
         run_phase(6, mtasks_);
@@ -643,8 +639,9 @@ void ExpertPool::native_gu_part(int e, int r0, int r1) {
 
 void ExpertPool::native_quant_part(int e) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
+    const bool q2 = q2_native_kernels(nfmt_->d_type, nfmt_->n_ff);
     for (int t = 0; t < mjobs_[e].nt; ++t)
-        if (q2_native_kernels(nfmt_->d_type, nfmt_->n_ff)) act_quant_any(sb.ff[t], (int) nfmt_->n_ff, sb.a2[t]);
+        if (q2) act_quant_any(sb.ff[t], (int) nfmt_->n_ff, sb.a2[t]);
         else native_quant_h(*nfmt_, sb.ff[t], sb.hq[t]);
 }
 
