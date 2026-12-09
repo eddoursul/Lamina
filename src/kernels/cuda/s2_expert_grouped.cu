@@ -11,6 +11,7 @@
 // and the partials are reduced through shuffle, not in the CPU's order: the two agree to float rounding, not to
 // the bit.
 #include "lamina/core/geometry.hpp"
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/dp4a.hpp"
 #include "lamina/kernels/launch.hpp"
@@ -53,7 +54,7 @@ __global__ void swiglu_kernel(float* __restrict__ gate_up, long long n_pairs) {
     if (i >= n_pairs) return;
     const float g = gate_up[i];
     const float u = gate_up[n_pairs + i];
-    gate_up[i] = (g / (1.0f + __expf(-g))) * u;
+    gate_up[i] = silu_rn(g) * u;
 }
 
 __global__ void swiglu_quantize_q8_0_scaled_kernel(const float* __restrict__ gate_up, long long n_pairs,
@@ -65,7 +66,7 @@ __global__ void swiglu_quantize_q8_0_scaled_kernel(const float* __restrict__ gat
     const long long idx = b * 32 + lane;
     const float g = gate_up[idx];
     const float u = gate_up[n_pairs + idx];
-    const float xv = (g / (1.0f + __expf(-g))) * u;
+    const float xv = silu_rn(g) * u;
     q8_0_scaled_warp_block(xv, blocks + b * kQ8_0Bytes, scales + b, lane);
 }
 

@@ -4,6 +4,7 @@
 // token's alone; the recurrence keeps fused_gdn.cu's operation order (bitwise fused_gdn_seq's).
 #include "hit_plan.cuh"
 #include "lamina/core/geometry.hpp"
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/gdn_norm.cuh"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/qsa.hpp"
@@ -54,7 +55,7 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(float* hist, const
         hist[c * 3 + 2] = x;
     }
     float sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
-    float y = sum / (1.0f + __expf(-sum));
+    float y = silu_rn(sum);
     if ((int) blockIdx.x < qk_heads) y *= rsqrtf(block128_sum(y * y, part) + eps);
     h[(size_t) t * C + c] = y;
 }
@@ -108,7 +109,7 @@ gdn_ab_multi_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa
         a = warp_sum(a);
         if (lane != 0) continue;
         if (is_beta) {
-            beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
+            beta[(size_t) t * h_v + r] = sigmoid_rn(a);
         } else {
             const float v = a + dt[r];
             const float sp = v > 20.0f ? v : log1pf(__expf(v));

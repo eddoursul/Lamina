@@ -24,6 +24,7 @@
 // SOFTWARE.
 
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/dp4a.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/native_mma.hpp"
@@ -133,8 +134,7 @@ __launch_bounds__(QUANT_THREADS, 1) __global__ void native_swiglu_quantize_q8_1_
                                                                                        int n_in) {
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     if (i >= n_in) return;   // n_in is a multiple of 32: only whole warps return.
-    const float gi = gate[i];
-    const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), up[i]);
+    const float xi = __fmul_rn(silu_fast(gate[i]), up[i]);
     q8_1_warp_block(xi, [&] { return &y[i / Q8K]; }, i % Q8K, i % Q8K == 0);
 }
 

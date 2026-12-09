@@ -42,8 +42,9 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
     output[col] = sum;
 }
 constexpr int kMaxK = 15;
-// A shared expert's row times its scalar gate, in shared_expert_gate_rows' instructions (shared_expert.cu builds
-// without fast math: nothing flushes to zero): sigmoid(logit) as __fdividef(1, 1 + __expf(-logit)), then the product.
+// A shared expert's row times its scalar gate, in shared_expert_gate_rows' instructions: its sigmoid_fast(logit) as
+// shared_expert.cu, built without fast math, compiles it (nothing flushes to zero; the reciprocal is div.approx's
+// instruction), then the product.
 // The explicit rounding keeps ptxas from fusing the product into the sum after it.
 __device__ __forceinline__ float gated_shared(float row, float logit) {
     float e, d, g, y;

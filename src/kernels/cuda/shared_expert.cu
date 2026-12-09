@@ -14,6 +14,7 @@
 //
 // The result is ADDED to the routed output - not router-weighted, not renormalised against it.
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/bf16_gemv.hpp"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
@@ -31,15 +32,14 @@ constexpr int THREADS = 128;
 __global__ void native_swiglu_kernel(const float* gate, const float* up, float* out, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    // Pinned CUDA unary.cuh op_silu, then unary_gated_op_kernel's multiply: the intrinsics are its --use_fast_math
-    // operations.
-    out[i] = __fdividef(gate[i], 1.0f + __expf(-gate[i])) * up[i];
+    // Pinned CUDA unary.cuh op_silu, then unary_gated_op_kernel's multiply
+    out[i] = silu_fast(gate[i]) * up[i];
 }
 
 __global__ void native_scalar_sigmoid_kernel(float* gate) {
     // The single-token CUDA sigmoid's FP32 fast-math operations; the dot product was already reduced by the pinned
     // native MMVF implementation.  One thread per token.
-    gate[threadIdx.x] = __fdividef(1.0f, 1.0f + __expf(-gate[threadIdx.x]));
+    gate[threadIdx.x] = sigmoid_fast(gate[threadIdx.x]);
 }
 
 __global__ void scale_rows_kernel(float* __restrict__ out, const float* __restrict__ g, int n) {

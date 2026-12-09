@@ -5,6 +5,7 @@
 #pragma once
 
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/native_router.hpp"
 #include "lamina/kernels/q8_1_finite.hpp"
@@ -28,10 +29,9 @@ constexpr int kMoeOutSmallThreads = 1024;   // its block
 constexpr int kMoeOutTree = 256;            // its squares' tree: k_moe_out's block, for the same bits
 
 using lamina::kernels::q8_1_warp_block;
+using lamina::kernels::sigmoid_expf;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
-
-__device__ __forceinline__ float sigm(float v) { return 1.0f / (1.0f + expf(-v)); }
 
 // The shared CUDA kernels these ones replace (native_mmvq.cu, native_router.cu) are compiled with --use_fast_math
 // (CMakeLists.txt); this file is not, so on CUDA the division and the exponential they use are spelled out as the
@@ -109,7 +109,7 @@ __global__ void __launch_bounds__(kMoeOutSmallThreads) k_moe_out_small(float* x,
         pk[threadIdx.x] = parts + (size_t) (prow ? prow[t * K_ + threadIdx.x] : t * K_ + threadIdx.x) * n;
     __syncthreads();
     const float* wr = wts + (size_t) t * K_;
-    const float gs = sigm(sgate[(size_t) t * sg_stride]);
+    const float gs = sigmoid_expf(sgate[(size_t) t * sg_stride]);
     for (int i = threadIdx.x; i < n; i += kMoeOutSmallThreads) {
         float acc = wr[0] * pk[0][i];
         for (int k = 1; k < K_; ++k) acc = fmaf(wr[k], pk[k][i], acc);

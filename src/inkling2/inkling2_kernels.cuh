@@ -12,6 +12,7 @@
 #include "inkling2_types.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/inkling2/kernel_sizes.hpp"
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/fa_tile32.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/q8_1_il16.hpp"
@@ -42,6 +43,8 @@ using lamina::kernels::q8_1_ds;
 using lamina::kernels::q8_1_finite;
 using lamina::kernels::q8_1_quant;
 using lamina::kernels::q8_1_warp_block;
+using lamina::kernels::sigmoid_fast;
+using lamina::kernels::silu_fast;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 
@@ -939,7 +942,7 @@ __global__ void __launch_bounds__(kTB) route_dot_kernel(const float* __restrict_
     float v[1] = {0.f};
     for (int i = threadIdx.x; i < N; i += kTB) v[0] += w[i] * xr[i];
     block_sums<1>(v, red);
-    if (threadIdx.x == 0) prob[(size_t) t * E + e] = 1.0f / (1.0f + __expf(-v[0]));
+    if (threadIdx.x == 0) prob[(size_t) t * E + e] = sigmoid_fast(v[0]);
 }
 
 /// T rows' experts picked and grouped, one block (a warp a row, T <= 8): the top_k largest p + bias in that order,
@@ -1202,7 +1205,7 @@ __global__ void __launch_bounds__(32) pick_kernel(PickIn a) {
     __shared__ float sel[kExpertMax];
     float* prob = a.prob + (size_t) t * a.E;
     for (int e = lane; e < a.E; e += 32) {
-        prob[e] = 1.0f / (1.0f + __expf(-prob[e]));
+        prob[e] = sigmoid_fast(prob[e]);
         sel[e] = pick_score(prob[e] + (a.bias ? a.bias[e] : 0.f));
     }
     __syncwarp();

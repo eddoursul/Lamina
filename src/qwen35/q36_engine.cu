@@ -8,6 +8,7 @@
 #include "q36_lora.cuh"
 
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/gdn_norm.cuh"
 #include "lamina/kernels/q8_halves.cuh"
@@ -19,6 +20,9 @@
 // (an anonymous namespace: q36_engine_kernels.cuh's kernels keep their names; what they read declared there)
 namespace {
 using lamina::kernels::block128_sum;
+using lamina::kernels::sigmoid_expf;
+using lamina::kernels::silu_expf;
+using lamina::kernels::silu_rn;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 using lamina::qwen35::kArgBlocks;

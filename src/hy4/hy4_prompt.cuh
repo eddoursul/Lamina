@@ -423,7 +423,7 @@ __global__ void k_swiglu_split(const float* gu, float* h, int F, int64_t n, floa
         g = fminf(g, L);
         u = fminf(fmaxf(u, -L), L);
     }
-    h[i] = (g / (1.0f + __expf(-g))) * u;
+    h[i] = lamina::kernels::silu_fast(g) * u;
 }
 
 /// A group's routed rows added to their tokens' sums: run j (token tok[j], the group's entries ent[start[j] ..

@@ -1,5 +1,6 @@
 // src/prefill/kernels.cu - see include/lamina/prefill/kernels.hpp.
 #include "lamina/core/geometry.hpp"
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/gdn_norm.cuh"
@@ -35,6 +36,8 @@ using lamina::kernels::ldsm4;
 using lamina::kernels::ldsm4t;
 using lamina::kernels::mma16816;
 using lamina::kernels::mma16816_bf16;
+using lamina::kernels::sigmoid_rn;
+using lamina::kernels::silu_rn;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 // the widths every compiled shape shares (core/geometry.hpp): streams, the GDN state, its key heads, the K/V heads, a
@@ -60,7 +63,6 @@ template <int SH> struct Dims {
 };
 
 __device__ __forceinline__ uint16_t bf(float f) { return lamina::kernels::bf16_from_f32(f); }
-__device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
 __device__ __forceinline__ uint16_t hf(float f) { return __half_as_ushort(__float2half_rn(f)); }
 // A SwiGLU product for an FP16 GEMM, saturated: a token with a massive activation would turn into inf there and NaN
 // after the down projection (decode's q8_1 has room to ~8e6). A NaN stays NaN; finite values round as before.
@@ -133,7 +135,7 @@ __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __rest
     for (int c = 0; c < HC; ++c) {
         const int64_t j = t * D + c * N + d;
         const float x = R[j] * rs[t * HC + c] * w[c * N + d];   // gr_norm_kernel's value, bit for bit
-        s = fmaf(x, sigm(g[j]), s);
+        s = fmaf(x, sigmoid_rn(g[j]), s);
     }
     s /= (float) HC;
     if (mixed) mixed[i] = s;
@@ -237,8 +239,8 @@ gr_upmix_kernel(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ 
                     const float2 w2 = *reinterpret_cast<const float2*>(w + c * N + d);
                     const float rsc = rs[t * HC + c];
                     const float x0 = r2.x * rsc * w2.x, x1 = r2.y * rsc * w2.y;   // gr_mix_r_kernel's order
-                    sm[0] = fmaf(x0, sigm(acc[mt][c][s][h * 2 + 0]), sm[0]);
-                    sm[1] = fmaf(x1, sigm(acc[mt][c][s][h * 2 + 1]), sm[1]);
+                    sm[0] = fmaf(x0, sigmoid_rn(acc[mt][c][s][h * 2 + 0]), sm[0]);
+                    sm[1] = fmaf(x1, sigmoid_rn(acc[mt][c][s][h * 2 + 1]), sm[1]);
                 }
                 sm[0] /= (float) HC;
                 sm[1] /= (float) HC;
@@ -267,7 +269,7 @@ gr_write_norm_rs_kernel(float* __restrict__ R, const float* __restrict__ bo, con
     const int64_t t = row / HC;
     const int c = (int) (row % HC);
     float* r = R + row * N;
-    const float sc = 2.0f * sigm(inj[t * inj_ld + c] / (float) HC);
+    const float sc = 2.0f * sigmoid_rn(inj[t * inj_ld + c] / (float) HC);
     float v[GRW_PER];
     float ss = 0.0f;
 #pragma unroll
@@ -291,7 +293,7 @@ __global__ void gr_silu_kernel(const float* __restrict__ lo, uint16_t* __restric
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float x = lo[i] / (float) HC;
-    lo16[i] = bf(x / (1.0f + __expf(-x)));
+    lo16[i] = bf(silu_rn(x));
 }
 template <int SH>
 __global__ void gr_mix_kernel(const float* __restrict__ xn, const float* __restrict__ g, float* __restrict__ mixed,
@@ -304,7 +306,7 @@ __global__ void gr_mix_kernel(const float* __restrict__ xn, const float* __restr
 #pragma unroll
     for (int c = 0; c < HC; ++c) {
         const int64_t j = t * D + c * N + d;
-        s = fmaf(xn[j], sigm(g[j]), s);
+        s = fmaf(xn[j], sigmoid_rn(g[j]), s);
     }
     s /= (float) HC;
     if (mixed) mixed[i] = s;
@@ -319,7 +321,7 @@ __global__ void gr_write_kernel(float* __restrict__ R, const float* __restrict__
     if (i >= T * D) return;
     const int64_t t = i / D, c = (i % D) / N, d = i % N;
     const float b = partial ? bo[t * N + d] + __half2float(__ushort_as_half(partial[t * N + d])) : bo[t * N + d];
-    R[i] = fmaf(b, 2.0f * sigm(inj[t * inj_ld + c] / (float) HC), R[i]);
+    R[i] = fmaf(b, 2.0f * sigmoid_rn(inj[t * inj_ld + c] / (float) HC), R[i]);
 }
 template <int SH> __global__ void gr_broadcast_kernel(const float* __restrict__ e, float* __restrict__ R, int64_t T) {
     constexpr int N = Dims<SH>::N, D = Dims<SH>::D;
@@ -340,7 +342,7 @@ __global__ void gdn_gates_kernel(const float* __restrict__ ab, const float* __re
     const int64_t t = i / HV, h = i % HV;
     const float v = ab[t * 2 * HV + h] + dt[h];
     gate[i] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];
-    beta[i] = sigm(ab[t * 2 * HV + HV + h]);
+    beta[i] = sigmoid_rn(ab[t * 2 * HV + HV + h]);
 }
 // The conv history after a chunk: its last three inputs, older ones moved up when the chunk is shorter.
 template <int SH>
@@ -442,7 +444,7 @@ __global__ void swiglu_il_kernel(const float* __restrict__ gu, uint16_t* __restr
     if (i >= n * FF) return;
     const int64_t r = i / FF, k = i % FF;
     const float g = gu[r * 2 * FF + 2 * k], u = gu[r * 2 * FF + 2 * k + 1];
-    h16[i] = hf_sat(g / (1.0f + __expf(-g)) * u);
+    h16[i] = hf_sat(silu_rn(g) * u);
 }
 template <int SH, bool BF>
 __global__ void swiglu_pair_kernel(const float* __restrict__ g, const float* __restrict__ u, uint16_t* __restrict__ h16,
@@ -451,7 +453,7 @@ __global__ void swiglu_pair_kernel(const float* __restrict__ g, const float* __r
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * FF) return;
     const float a = g[i];
-    const float h = a / (1.0f + __expf(-a)) * u[i];
+    const float h = silu_rn(a) * u[i];
     h16[i] = BF ? bf(h) : hf_sat(h);
 }
 __global__ void gather_rows16_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ src,
@@ -481,7 +483,7 @@ __global__ void moe_shared_gate_kernel(float* __restrict__ x, const float* __res
     constexpr int N = Dims<SH>::N;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
-    x[i] = x[i] * sigm(sg[i / N]);
+    x[i] = x[i] * sigmoid_rn(sg[i / N]);
 }
 template <int SH>
 __global__ void moe_scatter_add_kernel(float* __restrict__ sum, const float* __restrict__ rows,

@@ -90,7 +90,7 @@ __global__ void __launch_bounds__(kTB) swiglu_kernel(const float* __restrict__ g
     const int b = blockIdx.x * (kTB / 32) + warp;
     if (b >= n / 32) return;
     const size_t at = (size_t) t * n + b * 32 + lane;
-    const float gv = g[at], x = gv / (1.0f + __expf(-gv)) * u[at];
+    const float x = silu_fast(g[at]) * u[at];
     h[at] = x;
     q8_1_warp_block(x, [&] { return q + (size_t) t * (n / 32) + b; }, lane, lane == 0);
 }
@@ -180,7 +180,7 @@ __global__ void __launch_bounds__(kMarkovRank) head_step_kernel(StepIn a) {
         for (int i4 = 0; i4 < 2 * a.R / 4; ++i4) acc += dot4(ld4(w, i4), ld4(in, i4));
         j[c] = acc + a.pre[c * a.R + r];
     }
-    const float gate = 1.0f / (1.0f + __expf(-j[0])), cand = tanhf(j[1]);
+    const float gate = sigmoid_fast(j[0]), cand = tanhf(j[1]);
     a.s[r] = cand + gate * (in[r] - cand);
     a.lat[r] = (int8_t) roundf(127.0f * tanhf(j[2]));
 }

@@ -7,6 +7,7 @@
 #include "iq_dot.cuh"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/geometry.hpp"
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/cpu/hadamard.hpp"
 #include "lamina/kernels/expf_contract.hpp"
 #include "lamina/kernels/f16_bits.hpp"
@@ -33,14 +34,13 @@ namespace lamina::kernels {
 namespace {
 
 /// silu(g) * u, with the clamp (swiglu_limit > 0: silu(min(g, L)) * clamp(u, -L, L)); without it the expression as the
-/// kernels had it.  The division __fdividef's, as llama.cpp's fast-math SwiGLU divides (this file compiles without
-/// fast math, for the exact kernels' IEEE arithmetic).
+/// kernels had it.  ggml-cuda's SiLU (this file compiles without fast math, for the exact kernels' IEEE arithmetic).
 __device__ __forceinline__ float swiglu_l(float g, float u, float lim) {
     if (lim > 0.f) {
         g = fminf(g, lim);
         u = fminf(fmaxf(u, -lim), lim);
     }
-    return __fdividef(g, 1.0f + __expf(-g)) * u;
+    return silu_fast(g) * u;
 }
 
 /// A layout's activation of a gate and an up value: SwiGLU, or (act 1, Inkling 2's) the gate capped at beta and up at
