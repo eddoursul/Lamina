@@ -1,5 +1,5 @@
 // Adapted from topk-moe.cu/common.cuh in llama.cpp
-// 3cf03257f219afbe7334045ff7c6a06ac68c627d; finite F32, 512-expert/10-output path.
+// 3cf03257f219afbe7334045ff7c6a06ac68c627d; finite F32, the routings of native_router.hpp's entry points.
 // MIT License
 // Copyright (c) 2023-2026 The ggml authors
 //

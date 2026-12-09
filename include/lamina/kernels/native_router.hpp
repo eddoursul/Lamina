@@ -5,9 +5,10 @@
 #include <type_traits>
 
 namespace lamina::kernels {
-/// The routings (experts, a token's picks) the router kernels of the Flash-Next path (verify_router,
-/// native_router_route_multi, the prompt path's route) are compiled for: Flash-Next's 512 / 10, its pruned files'
-/// 256 / 10 and Qwen4-35B-A3B's 256 / 8.  Calls f(experts, picks) as std::integral_constants; false for another pair.
+/// The routings (experts, a token's picks) the router kernels of the Flash-Next path (verify_router, the prompt
+/// path's route; native_router_route_multi, their tests' reference) are compiled for: Flash-Next's 512 / 10, its
+/// pruned files' 256 / 10 and Qwen4-35B-A3B's 256 / 8.  Calls f(experts, picks) as std::integral_constants; false for
+/// another pair.
 template <class F> bool with_routing(int n_expert, int k, F&& f) {
     using std::integral_constant;
     if (n_expert == 512 && k == 10) f(integral_constant<int, 512>{}, integral_constant<int, 10>{});
