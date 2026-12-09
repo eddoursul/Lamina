@@ -126,7 +126,7 @@ void Engine::group_old(const Layer& L, const int32_t* slot_of, int T, unsigned l
 bool Engine::route_group(const Layer& L, const int32_t* slot_of, int T, int ld) {
     const int Kp = (int) m->top_k;
     grouped_by_route = false;
-    if (!fast_k || T > 8 || m->g.n_expert != 256 || Kp != 8) return false;
+    if (!fast_k || T > 8 || m->g.n_expert != K::kRouteA3BExperts || Kp != K::kRouteA3BPicks) return false;
     if (slot_of)
         q36k::k_route_group<true><<<1, dim3(32, 8), 0, st>>>(logits_r, ids, ewts, T, ld, slot_of, L.blobs, L.stride,
                                                              grp_ptr, grp_start, n_groups, ent_dst, ent_tok);

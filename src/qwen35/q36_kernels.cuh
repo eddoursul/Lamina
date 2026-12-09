@@ -6,6 +6,7 @@
 
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/f16_bits.hpp"
+#include "lamina/kernels/native_router.hpp"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -153,7 +154,7 @@ __global__ void __launch_bounds__(256)
 k_route_group(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights, int n_tok,
               int ld, const int32_t* slot_of, const uint8_t* blobs, unsigned long long blob,
               unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups, int32_t* ent_dst, int32_t* ent_tok) {
-    constexpr int NE = 256, K = 8, V = NE / 32;
+    constexpr int NE = lamina::kernels::kRouteA3BExperts, K = lamina::kernels::kRouteA3BPicks, V = NE / 32;
     __shared__ int sids[64], sid[64];
     const int tk = threadIdx.y;
     const int lane = threadIdx.x;

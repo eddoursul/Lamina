@@ -17,7 +17,8 @@ namespace {
 constexpr int DT = kFusedGrMaxT;   // tokens a down launch: every token of a read
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
-constexpr int UPM_COLS = 16;   // up: columns of every stream a block
+constexpr int UPM_COLS = 16;            // up: columns of every stream a block
+constexpr float kGateEmaRate = 0.25f;   // the gates' running average: a quarter of the way to a read's mean
 
 // down: the NR rows in DG groups of DRB = DW warps x DR rows, the input in DS slices of DCS columns (a slice lies in
 // one stream); a block per (slice, group), up to DT tokens a launch.  In 8 bits a group's code rows go to DQW warps of
@@ -507,7 +508,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
 #pragma unroll
         for (int k = 0; k < TT; ++k) s += gs[k][c][col];
         float* e = m.a[0].gate_ema + (size_t) c * N + d0 + col;
-        *e += 0.25f * (s / (float) TT - *e);
+        *e += kGateEmaRate * (s / (float) TT - *e);
     }
 }
 
@@ -614,7 +615,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_multi_kernel(GrMulti m) {
 #pragma unroll
         for (int k = 0; k < TT; ++k) s += gs[k][c][col];
         float* e = m.a[0].gate_ema + (size_t) c * N + d0 + col;
-        *e += 0.25f * (s / (float) TT - *e);
+        *e += kGateEmaRate * (s / (float) TT - *e);
     }
 }
 
