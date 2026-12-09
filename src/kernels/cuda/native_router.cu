@@ -27,6 +27,7 @@
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_router.hpp"
+#include "lamina/kernels/order_key.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/warp.cuh"
 #include "mmvf_multi.cuh"
@@ -45,14 +46,6 @@ constexpr int kExperts = 512, kTopK = 10;   // Flash-Next's routed experts and a
 static_assert(kExperts == lamina::core::kCompiledGeometry.n_expert &&
                   kTopK == lamina::core::kCompiledGeometry.n_expert_used,
               "the router is compiled for core/geometry.hpp");
-// A float as a uint32 in the same order (sign flipped for positives, all bits for negatives), and back.
-__device__ __forceinline__ unsigned order_key(float f) {
-    const unsigned b = __float_as_uint(f);
-    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
-}
-__device__ __forceinline__ float order_key_float(unsigned k) {
-    return __uint_as_float((k & 0x80000000u) ? (k & 0x7fffffffu) : ~k);
-}
 // One token, one warp: NE logits -> the top K ids and weights; ids2 and weights2 take copies when given.  The logits
 // load through the L2 (another block may have written them).  Each round takes the largest probability and, among
 // equal ones, the lowest expert (a lane's own best, then two warp reductions); only the winning lane rescans.

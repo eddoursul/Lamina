@@ -6,6 +6,7 @@
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/dp4a.hpp"
 #include "lamina/kernels/draft_proxy.hpp"
+#include "lamina/kernels/order_key.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -48,15 +49,6 @@ struct Q80Block {
 static_assert(sizeof(Q6KBlock) == 210 && sizeof(Q80Block) == kQ8_0Bytes);
 
 int64_t tiles_of(int64_t n_rows) { return (n_rows + 31) / 32; }
-
-// a float's order as an unsigned (0 below every float): the tiles' atomic max
-__device__ __forceinline__ unsigned order_key(float f) {
-    const unsigned u = __float_as_uint(f);
-    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-}
-__device__ __forceinline__ float key_float(unsigned k) {
-    return __uint_as_float((k & 0x80000000u) ? (k & 0x7fffffffu) : ~k);
-}
 
 template <int SH> __host__ __device__ constexpr size_t row_bytes_of(int type) {
     return type == GgmlType::Q6_K ? (size_t) (Row<SH>::K / 256) * sizeof(Q6KBlock)
@@ -311,7 +303,7 @@ rescore_kernel(const uint8_t* __restrict__ rows, const BlockQ8_1* __restrict__ x
             xe[i] = make_int2(reinterpret_cast<const int*>(b->qs)[i % 8], __float_as_int(__low2float(b->ds)));
         }
     const float ninf = __int_as_float(0xff800000);
-    const float m = key_float(*gmax), lo = m - WINDOW;
+    const float m = order_key_float(*gmax), lo = m - WINDOW;
     float sum = 0.0f;   // this thread's tiles, then (lane 0) its warp's swaps
     for (int t = blockIdx.x + gridDim.x * tid; t < n_tiles; t += gridDim.x * RS_T) {
         const float2 p = part[t];

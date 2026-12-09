@@ -566,6 +566,9 @@ if(LAMINA_ENABLE_CUDA)
   # the kernels' errors thrown to their callers (a refused argument, a launch's check), the device working after them
   lamina_kernel_test(kernel_errors_test tests/kernels/kernel_errors_test.cu LIBS lamina_prefill)
   set_tests_properties(kernel_errors_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  # the prompt path's router against an FP64 reference at each routing: ties, one lane's picks, masked experts
+  lamina_kernel_test(route_parity tests/prefill/route_parity.cpp LIBS lamina_prefill)
+  set_tests_properties(route_parity PROPERTIES SKIP_RETURN_CODE 77)   # no device
   # a capture's end (graph_capture.hpp): a graph that runs; each failure the step's, no error left for the next launch
   lamina_kernel_test(graph_capture_test tests/core/graph_capture_test.cpp LIBS lamina_core)
   set_tests_properties(graph_capture_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
