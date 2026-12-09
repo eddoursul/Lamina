@@ -160,6 +160,7 @@ void act_quant_avx2(const float* x, int n, ActQ& a) {
     const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
     const __m256 half = _mm256_set1_ps(0.5f), mhalf = _mm256_set1_ps(-0.5f), zero = _mm256_setzero_ps();
     const __m256i lo = _mm256_set1_epi32(-127), hi = _mm256_set1_epi32(127);
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
     for (int k = 0; k < a.nchunks; ++k) {
         const float* xb = x + k * QKA;
         __m256 v[4];
@@ -175,16 +176,17 @@ void act_quant_avx2(const float* x, int n, ActQ& a) {
         const float inv = s > 0.f ? 1.f / s : 0.f;
         const __m256 vinv = _mm256_set1_ps(inv);
         __m256i sum = _mm256_setzero_si256();
-        alignas(32) int32_t qi[QKA];
+        __m256i q[4];
         for (int i = 0; i < 4; ++i) {
             const __m256 t = _mm256_mul_ps(v[i], vinv);
             const __m256 r = _mm256_add_ps(t, _mm256_blendv_ps(mhalf, half, _mm256_cmp_ps(t, zero, _CMP_GE_OQ)));
-            __m256i q = _mm256_cvttps_epi32(r);
-            q = _mm256_min_epi32(_mm256_max_epi32(q, lo), hi);
-            sum = _mm256_add_epi32(sum, q);
-            _mm256_store_si256((__m256i*) (qi + 8 * i), q);
+            q[i] = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvttps_epi32(r), lo), hi);
+            sum = _mm256_add_epi32(sum, q[i]);
         }
-        for (int j = 0; j < QKA; ++j) a.q[k * QKA + j] = (int8_t) qi[j];
+        // to int8 in registers (the values in +-127: the packs saturate none), the permute undoing their lane order
+        const __m256i p16a = _mm256_packs_epi32(q[0], q[1]), p16b = _mm256_packs_epi32(q[2], q[3]);
+        _mm256_storeu_si256((__m256i*) (a.q + k * QKA),
+                            _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p16a, p16b), perm));
         __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
         s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0x4E));
         s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0xB1));
