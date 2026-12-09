@@ -4,7 +4,6 @@
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/kernels/cpu/pool.hpp"
 #include "lamina/kernels/fused_gr.hpp"
-#include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/ngram.hpp"
 #include "lamina/kernels/qsa.hpp"
 #include "lamina/kernels/quantize_act.hpp"
@@ -45,14 +44,11 @@ static uint64_t ple_hist_bytes(const ModelGeometry& g) {
 
 namespace {
 /// The session's regions in its arena (a counting Bump: their bytes alone): every GDN layer's state, the QSA layers'
-/// states (`first`'s bytes with the RoPE table of LAMINA_ROPE_TABLE=1, 64 MiB at 262K, `rest` each other's, which
-/// borrow it), and the PLE's history
-void carve_session(Bump& b, const ModelGeometry& g, int64_t max_cells, SessionState& s, uint64_t& first,
-                   uint64_t& rest) {
+/// states (`per` bytes each), and the PLE's history
+void carve_session(Bump& b, const ModelGeometry& g, int64_t max_cells, SessionState& s, uint64_t& per) {
     s.gdn_state = b.take<float>((uint64_t) g.n_gdn_layers() * gdn_state_floats(g));
-    first = qsa_state_bytes(g, max_cells, true);
-    rest = qsa_state_bytes(g, max_cells, false);
-    s.qsa_state_arena = b.take<uint8_t>(g.n_qsa_layers() > 0 ? first + (uint64_t) (g.n_qsa_layers() - 1) * rest : 0);
+    per = qsa_state_bytes(g, max_cells);
+    s.qsa_state_arena = b.take<uint8_t>((uint64_t) g.n_qsa_layers() * per);
     s.ple_hist = (float*) b.take<uint8_t>(ple_hist_bytes(g));
 }
 }   // namespace
@@ -60,8 +56,8 @@ void carve_session(Bump& b, const ModelGeometry& g, int64_t max_cells, SessionSt
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells) {
     SessionState s;
     Bump count;
-    uint64_t first = 0, rest = 0;
-    carve_session(count, g, max_cells, s, first, rest);
+    uint64_t per = 0;
+    carve_session(count, g, max_cells, s, per);
     return count.used;
 }
 
@@ -70,8 +66,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.k = k;
     Bump b;
     b.base = (uint8_t*) base;
-    uint64_t first = 0, rest = 0;
-    carve_session(b, g, max_cells, s, first, rest);
+    uint64_t per = 0;
+    carve_session(b, g, max_cells, s, per);
 
     // the 12 QSA states are separate allocations carved from one arena, because `QsaState` is a struct of
     // pointers and `qsa_state_init` writes them - a contiguous array would need the arena to be laid out the
@@ -81,22 +77,14 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     // a layer whose elastic range could not be had is half-built: the session fails here
     for (int64_t i = 0; i < g.n_qsa_layers(); ++i)
-        if (qsa_state_init(g, max_cells, qp + (i == 0 ? 0 : first + (uint64_t) (i - 1) * rest), s.qsa_states[i],
-                           i == 0 ? nullptr : &s.qsa_states[0]) == 0)
-            return 0;
-    // the rope kernels read the first layer's table, built for LAMINA_ROPE_TABLE=1 alone (mrope.hpp): this GPU's
-    // until session_free
-    if (g.n_qsa_layers() > 0 && s.qsa_states[0].cos_tab != nullptr)
-        lamina::kernels::rope_table_set(s.qsa_states[0].cos_tab, s.qsa_states[0].sin_tab, (int) max_cells,
-                                        lamina::kernels::rope_scaling());
+        if (qsa_state_init(g, max_cells, qp + (uint64_t) i * per, s.qsa_states[i]) == 0) return 0;
     // (the PLE history, row-fastest, is sequence state zeroed by `session_zero`: it survives every token, which is the
     // whole point of a conv history)
     return b.used;
 }
 
-void session_free(SessionState& s, const ModelGeometry& g) {
+void session_free(SessionState& s) {
     if (s.qsa_states == nullptr) return;
-    if (g.n_qsa_layers() > 0) lamina::kernels::rope_table_unset(s.qsa_states[0].cos_tab);
     delete[] s.qsa_states;
     s.qsa_states = nullptr;
 }

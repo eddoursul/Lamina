@@ -62,8 +62,7 @@ public:
     };
     struct SessionFree {   // what session_init takes outside sbuf, after everything below that uses it
         lamina::core::SessionState& s;
-        const lamina::core::ModelGeometry& g;
-        ~SessionFree() { lamina::core::session_free(s, g); }
+        ~SessionFree() { lamina::core::session_free(s); }
     };
     /// --dump-routing's file, closed at every return (lamina's process starts the engine again after an unload)
     struct FileClose {

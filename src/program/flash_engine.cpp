@@ -546,8 +546,7 @@ int FlashEngine::make_session() {
         if (!kv_elastic) rv.max_context = std::min(rv.max_context, o.max_context);
     }
 
-    // ---- the rope scaling, validated as a whole: session_init builds the rope table from it and the captured graphs
-    // bake the rotation kernels' arguments
+    // ---- the rope scaling, validated as a whole: the captured graphs bake the rotation kernels' arguments
     lamina::kernels::RopeScaling rope_cfg;
     {
         using RST = lamina::kernels::RopeScalingType;
@@ -621,7 +620,7 @@ int FlashEngine::make_session() {
         return 1;
     }
     kv_pools.emplace();
-    ss_free.emplace(SessionFree{ss, g});
+    ss_free.emplace(SessionFree{ss});
     // the engine's own non-blocking stream: on WDDM the legacy default stream costs ~8x a launch
     if (!main_stream.create(cudaStreamNonBlocking)) {
         std::fprintf(stderr, "lamina: cannot create the main stream\n");

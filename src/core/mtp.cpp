@@ -30,7 +30,7 @@
 #include "lamina/kernels/qsa.hpp"
 #include "lamina/kernels/qsa_decode_attn.hpp"
 #include "lamina/kernels/quantize_act.hpp"
-#include "lamina/kernels/rope.hpp"
+#include "lamina/kernels/rope_scaling.hpp"
 #include "lamina/kernels/s2_expert_grouped.hpp"
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/kernels/shared_expert.hpp"
@@ -300,12 +300,12 @@ bool MtpDrafter::load_weights(const std::string& path, uint64_t& dense_bytes, st
 bool MtpDrafter::make_state(std::string& err) {
     const ModelGeometry& g = *g_;
     const int64_t max_cells = ss_->qsa_states[0].max_cells;
-    const uint64_t sb = qsa_state_bytes(g, max_cells, false, qsa_draft_kv_format());
+    const uint64_t sb = qsa_state_bytes(g, max_cells, qsa_draft_kv_format());
     if (!state_arena_.alloc(sb)) {
         err = "mtp: the K/V state does not fit";
         return false;
     }
-    if (qsa_state_init(g, max_cells, state_arena_.get(), st_, &ss_->qsa_states[0], qsa_draft_kv_format()) == 0) {
+    if (qsa_state_init(g, max_cells, state_arena_.get(), st_, qsa_draft_kv_format()) == 0) {
         err = "mtp: state init failed";
         return false;
     }

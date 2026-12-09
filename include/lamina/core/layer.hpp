@@ -26,12 +26,8 @@ class NativeEmbed;
 /// and V of rotated rows (q4_0) or INT8 K with 4-bit V (k8v4; kv_q4.hpp).
 enum class KvFormat : int { F16 = 0, Int8 = 1, Q4 = 2, K8V4 = 3 };
 
-/// THE PERSISTENT STATE OF ONE QSA LAYER FOR ONE SEQUENCE: the KV cache, the indexer's pooled keys and, with
-/// LAMINA_ROPE_TABLE=1, the rope tables.  None of it is scratch - it survives every token.
-///
-/// `max_cells` is the sequence capacity the arena was sized for, and it fixes the rope table's length: a table
-/// shorter than the sequence would have a rotation read past it, which is a wrong rotation rather than a
-/// fault.
+/// THE PERSISTENT STATE OF ONE QSA LAYER FOR ONE SEQUENCE: the KV cache and the indexer's pooled keys.  None of it is
+/// scratch - it survives every token.  `max_cells` is the sequence capacity the arena was sized for.
 struct QsaState {
     KvFormat kv = KvFormat::F16;
     uint16_t* k_pool = nullptr;   ///< [page][kv_head][page_size][head_dim] fp16 (KvFormat::F16)
@@ -58,11 +54,6 @@ struct QsaState {
     float* idx_dead = nullptr;     ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
     float* idx_pooled = nullptr;   ///< (max_cells/idx_block + 2, idx_dim); elastic: in the K/V's range
     int32_t* idx_block_pos = nullptr;
-
-    /// (max_cells, n_rot/2), built on the HOST in float64 for the rope kernels' table switch (mrope.hpp's
-    /// rope_table_enabled), null without it; elastic: mapped as the K/V
-    float* cos_tab = nullptr;
-    float* sin_tab = nullptr;
 };
 
 /// The format of the model's QSA layers (`--kv`): set before sizing and initializing the session.
@@ -71,14 +62,10 @@ KvFormat qsa_kv_format();
 /// The MTP draft layer's: INT8 under the 4-bit formats (its K/V is one layer's, its drafts the speed).
 KvFormat qsa_draft_kv_format();
 
-/// The RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K; built only for LAMINA_ROPE_TABLE=1) is
-/// identical in every QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another
-/// state's table instead of building a copy (the session builds it once, in the first QSA layer).  `kv`: the K/V
-/// format.
-uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true,
-                         KvFormat kv = qsa_kv_format());
+/// A QSA state's bytes in its arena for `max_cells` cells, and the state carved from `base`.  `kv`: the K/V format.
+uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, KvFormat kv = qsa_kv_format());
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope = nullptr, KvFormat kv = qsa_kv_format());
+                        KvFormat kv = qsa_kv_format());
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because the attention reads whatever the selection names.
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
@@ -88,8 +75,7 @@ void qsa_state_zero_cells(const QsaState& st, const ModelGeometry& g, int64_t lo
 /// A state for the batched prompt path on another GPU (prefill/split.hpp), carved from `base`: the K/V pools
 /// for cells [first_page * page_size, max_cells) (the page table maps logical page p >= first_page to p - first_page,
 /// the pages before it to the first), with `indexer` the indexer's tail, spare key, pooled keys (for all max_cells)
-/// and block position.  Never elastic, no rotary tables; the pools and the indexer zeroed, and the page table written,
-/// on `stream`.
+/// and block position.  Never elastic; the pools and the indexer zeroed, and the page table written, on `stream`.
 uint64_t qsa_state_prompt_bytes(const ModelGeometry& g, int64_t max_cells, int64_t first_page, bool indexer,
                                 KvFormat kv);
 uint64_t qsa_state_prompt_init(const ModelGeometry& g, int64_t max_cells, int64_t first_page, bool indexer, KvFormat kv,
@@ -113,11 +99,10 @@ std::vector<KvArray> qsa_kv_arrays(const QsaState& st, const ModelGeometry& g);
 uint64_t qsa_kv_cell_bytes(const ModelGeometry& g, KvFormat kv);
 
 /// THE ELASTIC K/V (--kv-grow; vmm.hpp; after Niko1221/Strata 0.1.40).  A state's K/V pools and its indexer's pooled
-/// keys get addresses for every cell of the context but physical memory only for the first `init_cells`, and so do the
-/// rotary tables where they are built (a chunk's rows on the host as it is mapped); `qsa_kv_elastic_grow` maps more as
-/// the context grows (from chunks the expert cache gives up) and `qsa_kv_elastic_shrink` hands them back.  The
-/// addresses never move, so the captured graphs stay valid.  Set before sizing and initializing the session and the
-/// drafter.
+/// keys get addresses for every cell of the context but physical memory only for the first `init_cells`;
+/// `qsa_kv_elastic_grow` maps more as the context grows (from chunks the expert cache gives up) and
+/// `qsa_kv_elastic_shrink` hands them back.  The addresses never move, so the captured graphs stay valid.  Set before
+/// sizing and initializing the session and the drafter.
 void qsa_set_kv_elastic(bool enabled, int64_t init_cells);
 bool qsa_kv_elastic();
 /// Cells every elastic state can hold now (INT64_MAX when none is elastic).
@@ -135,8 +120,8 @@ uint64_t qsa_kv_elastic_full_bytes();
 /// Unmaps and frees every elastic range (the engine's end: no state may use them after; a server starts the engine
 /// again in its process).
 void qsa_kv_elastic_release();
-/// Tests: the `n`-th chunk the elastic K/V clears or fills from now on fails, as a failed cudaMemset would (0: none).
-void qsa_kv_elastic_fail_fill(int64_t n);
+/// Tests: the `n`-th chunk the elastic K/V clears from now on fails, as a failed cudaMemset would (0: none).
+void qsa_kv_elastic_fail_clear(int64_t n);
 
 // ================================ THE TWO ENDS OF A TOKEN ================================
 

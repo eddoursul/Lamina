@@ -5,10 +5,8 @@
 #include "lamina/core/native_head.hpp"
 #include "lamina/kernels/kv_q4.hpp"
 #include "lamina/kernels/kv_q8.hpp"
-#include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/qsa.hpp"
 #include "lamina/kernels/qsa_decode_attn.hpp"
-#include "lamina/kernels/rope.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdio>
@@ -74,8 +72,7 @@ void bind_kv_arrays(QsaState& st, const std::vector<uint8_t*>& a) {
 
 // ---- the elastic K/V (--kv-grow; after Niko1221/Strata 0.1.40): one VMM range per state, each pool array at a chunk
 // boundary in it, mapped in whole pages from the first cell on (the page table is the identity).  A state's range holds
-// its K/V arrays and the indexer's pooled keys; one more range holds the rotary tables (LAMINA_ROPE_TABLE=1), filled
-// as they are mapped.
+// its K/V arrays and the indexer's pooled keys.
 bool g_kv_elastic = false;
 int64_t g_kv_elastic_init = 16384;
 struct ElasticPool {
@@ -84,8 +81,6 @@ struct ElasticPool {
     // rows: the row after the last block)
     std::vector<uint64_t> off, per_page, extra;
     int64_t n_pages = 0, page_size = 0;
-    /// Writes array a's bytes [lo, hi) to `dst` as they are mapped; none: they are zeroed.
-    std::function<bool(size_t a, uint64_t lo, uint64_t hi, uint8_t* dst)> fill;
     /// Appends an array (after n_pages is set).
     void add(uint64_t page_bytes, uint64_t extra_bytes = 0) {
         off.push_back(bytes());
@@ -130,13 +125,7 @@ int64_t pool_pages_mapped(const ElasticPool& p) {
     }
     return pages;
 }
-int64_t g_fail_fill = 0;   // (qsa_kv_elastic_fail_fill) the clears and fills to go until one fails; 0: none
-
-/// Whether a state of these shapes builds the rotary tables: only for the rope kernels that read them
-/// (LAMINA_ROPE_TABLE=1, the rotary width a table serves: mrope.hpp)
-bool rope_tables(const QsaShapes& s) {
-    return lamina::kernels::rope_table_enabled() && s.n_rot == lamina::kernels::kRopeTableRot;
-}
+int64_t g_fail_clear = 0;   // (qsa_kv_elastic_fail_clear) the clears to go until one fails; 0: none
 
 bool pool_grow(ElasticPool& p, int64_t cells, const std::function<VmmChunk()>& take) {
     const uint64_t G = vmm_granularity();
@@ -156,19 +145,17 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<VmmChunk()>& t
             mapped_all = false;   // what was mapped stays mapped, and a later growth skips it: cleared below too
         }
     }
-    // what a chunk held before (another pool's cells, an expert) is not K/V: zeroed, as a new session is.  Or filled
-    // (the rotary tables): the k-th new chunk of every array in turn, so cos's and sin's of one range follow each
-    // other. One that cannot be is unmapped with every new chunk after it in that order: none counts as mapped (nor
-    // does a later growth pass it over) while it holds what it held before.
+    // what a chunk held before (another pool's cells, an expert) is not K/V: zeroed, as a new session is, the k-th new
+    // chunk of every array in turn.  One that cannot be is unmapped with every new chunk after it in that order: none
+    // counts as mapped (nor does a later growth pass it over) while it holds what it held before.
     for (size_t k = 0; k < most; ++k)
         for (size_t a = 0; a < p.off.size(); ++a) {
             if (k >= fresh[a].size() || !p.range.mapped(fresh[a][k])) continue;
             uint8_t* dst = p.range.base() + (uint64_t) fresh[a][k] * G;
-            const uint64_t lo = (uint64_t) fresh[a][k] * G - p.off[a];
-            const bool fails = (g_fail_fill > 0 && --g_fail_fill == 0) ||
-                               (p.fill ? !p.fill(a, lo, lo + G, dst) : cudaMemset(dst, 0, (size_t) G) != cudaSuccess);
+            const bool fails =
+                (g_fail_clear > 0 && --g_fail_clear == 0) || cudaMemset(dst, 0, (size_t) G) != cudaSuccess;
             if (!fails) continue;
-            std::fprintf(stderr, "lamina: the elastic K/V could not clear or fill a chunk: %s\n",
+            std::fprintf(stderr, "lamina: the elastic K/V could not clear a chunk: %s\n",
                          cudaGetErrorString(cudaGetLastError()));
             for (size_t k2 = k; k2 < most; ++k2)
                 for (size_t a2 = k2 == k ? a : 0; a2 < p.off.size(); ++a2)
@@ -199,17 +186,12 @@ void carve_indexer(Bump& b, const QsaShapes& s, int64_t max_cells, bool pooled, 
     st.idx_block_pos = b.take<int32_t>(1);
 }
 /// A state's regions in its arena (a counting Bump: their bytes alone): the K/V arrays and the indexer's pooled keys
-/// unless the K/V is elastic (in a range of its own), the page table, the indexer's other buffers, and with `rope` the
-/// rotary tables
-void carve_state(Bump& b, const QsaShapes& s, int64_t max_cells, bool rope, QsaState& st) {
+/// unless the K/V is elastic (in a range of its own), the page table and the indexer's other buffers
+void carve_state(Bump& b, const QsaShapes& s, int64_t max_cells, QsaState& st) {
     const int64_t pages = kv_pages(max_cells, s);
     if (!g_kv_elastic) carve_kv(b, s, pages, st);
     st.page_table = b.take<int32_t>((uint64_t) pages);
     carve_indexer(b, s, max_cells, !g_kv_elastic, st);
-    if (rope) {
-        st.cos_tab = b.take<float>((uint64_t) max_cells * (s.n_rot / 2));
-        st.sin_tab = b.take<float>((uint64_t) max_cells * (s.n_rot / 2));
-    }
 }
 /// A prompt state's regions (qsa_state_prompt_init): the K/V arrays for the pages from `first_page` on, the page table
 /// for all of them, with `indexer` the indexer's buffers
@@ -249,49 +231,6 @@ bool elastic_kv(const QsaShapes& s, int64_t pages, QsaState& st) {
     st.kv_elastic = (int32_t) g_pools.size();
     g_pools.push_back(std::move(pool));
     return true;
-}
-
-/// The elastic rotary tables, cos and sin, in a range of their own: a chunk's positions built on the host as it is
-/// mapped (pool_grow fills cos's chunk, then sin's of the same positions, which are built once)
-bool elastic_rope(const QsaShapes& s, int64_t pages, QsaState& st) {
-    auto pool = std::make_unique<ElasticPool>();
-    pool->n_pages = pages;
-    pool->page_size = s.page_size;
-    const uint64_t row = (uint64_t) (s.n_rot / 2) * 4;
-    pool->add((uint64_t) s.page_size * row);
-    pool->add((uint64_t) s.page_size * row);
-    pool->fill = [n_rot = (int) s.n_rot, sc = lamina::kernels::rope_scaling(), row, hc = std::vector<float>(),
-                  hs = std::vector<float>(), at = ~0ull](size_t a, uint64_t lo, uint64_t hi, uint8_t* dst) mutable {
-        if (lo != at) {
-            hc.resize((size_t) ((hi - lo) / 4));
-            hs.resize(hc.size());
-            lamina::kernels::build_rope_table(n_rot, sc, (int) (hi / row), hc.data(), hs.data(), (int) (lo / row));
-            at = lo;
-        }
-        return cudaMemcpy(dst, (a == 0 ? hc : hs).data(), (size_t) (hi - lo), cudaMemcpyHostToDevice) == cudaSuccess;
-    };
-    if (!pool->range.reserve(pool->bytes()) || !pool_grow(*pool, g_kv_elastic_init, [] { return (VmmChunk) 0; })) {
-        std::fprintf(stderr, "lamina: the elastic rotary tables could not reserve or map their range\n");
-        return false;
-    }
-    st.cos_tab = (float*) (pool->range.base() + pool->off[0]);
-    st.sin_tab = (float*) (pool->range.base() + pool->off[1]);
-    g_pools.push_back(std::move(pool));
-    return true;
-}
-
-/// The rotary tables carved in the arena, BUILT ON THE HOST IN FLOAT64 and uploaded once: the reference computes its
-/// frequencies in float64, and reproducing that on the device means double-precision pow/cos that need not agree with
-/// the host's libm.  A table shorter than the sequence would have the rotation read past it.
-bool upload_rope(const QsaShapes& s, int64_t max_cells, const QsaState& st) {
-    std::vector<float> hc((size_t) max_cells * (s.n_rot / 2)), hs(hc.size());
-    lamina::kernels::build_rope_table((int) s.n_rot, lamina::kernels::rope_scaling(), (int) max_cells, hc.data(),
-                                      hs.data());
-    if (cudaMemcpy(st.cos_tab, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
-        cudaMemcpy(st.sin_tab, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess)
-        return true;
-    std::fprintf(stderr, "lamina: the rotary tables could not be uploaded\n");
-    return false;
 }
 
 /// The page table of `pages` logical pages (page p at physical page p - first, the pages before `first` at the first),
@@ -360,34 +299,25 @@ uint64_t qsa_kv_elastic_full_bytes() {
     return n;
 }
 void qsa_kv_elastic_release() { g_pools.clear(); }
-void qsa_kv_elastic_fail_fill(int64_t n) { g_fail_fill = n; }
-uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, KvFormat kv) {
-    const QsaShapes s = qsa_shapes(g);
+void qsa_kv_elastic_fail_clear(int64_t n) { g_fail_clear = n; }
+uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, KvFormat kv) {
     QsaState st;
     st.kv = kv;
     Bump count;
-    carve_state(count, s, max_cells, with_rope && !g_kv_elastic && rope_tables(s), st);
+    carve_state(count, qsa_shapes(g), max_cells, st);
     return count.used;
 }
-uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st, const QsaState* share_rope,
-                        KvFormat kv) {
+uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st, KvFormat kv) {
     const QsaShapes s = qsa_shapes(g);
     const int64_t pages = kv_pages(max_cells, s);
-    const bool own_rope = share_rope == nullptr && rope_tables(s);
     st = QsaState{};
     st.kv = kv;
     st.n_pages = pages;
     st.max_cells = max_cells;
     Bump b;
     b.base = (uint8_t*) base;
-    carve_state(b, s, max_cells, own_rope && !g_kv_elastic, st);
+    carve_state(b, s, max_cells, st);
     if (g_kv_elastic && !elastic_kv(s, pages, st)) return 0;
-    if (share_rope != nullptr) {
-        st.cos_tab = share_rope->cos_tab;
-        st.sin_tab = share_rope->sin_tab;
-    } else if (own_rope && !(g_kv_elastic ? elastic_rope(s, pages, st) : upload_rope(s, max_cells, st))) {
-        return 0;
-    }
     // the page table starts as the IDENTITY, which is the simplest legal mapping and what a caller that does
     // not page at all wants.  A real allocator re-points it; only the appends and the readers resolve rows through it.
     return write_page_table(st.page_table, pages, 0, nullptr) ? b.used : 0;

@@ -1,11 +1,9 @@
 // tests/core/session_test.cpp - session.hpp for every compiled shape: session_init carves every layer's state from
-// the bytes session_bytes counts and none past them (the QSA layers after the first sharing its rotary tables), and a
-// checkpoint loaded into the session and saved from it again gives back the same bytes, its token window too, while
-// one saved after session_zero holds zeros.  The rotary tables are built for the rope kernels' table switch alone: the
-// test sets LAMINA_ROPE_TABLE=1.  A GPU, under a second; no device: skipped (77).
+// the bytes session_bytes counts and none past them, and a checkpoint loaded into the session and saved from it again
+// gives back the same bytes, its token window too, while one saved after session_zero holds zeros.  A GPU, under a
+// second; no device: skipped (77).
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/session.hpp"
-#include "lamina/platform/env.hpp"
 
 #include <cuda_runtime.h>
 
@@ -40,7 +38,6 @@ bool inside(const void* p, const uint8_t* base, uint64_t used) {
 
 int main() {
     std::printf("session_test\n");
-    lamina::platform::set_env("LAMINA_ROPE_TABLE", "1");
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("no CUDA device: skipped\n");
@@ -66,17 +63,14 @@ int main() {
         const uint64_t used = session_init(g, kCells, g.n_expert_used, base, s);
         check(used > 0 && used <= bytes, "carved " + std::to_string(used) + " of " + std::to_string(bytes) + " B");
         bool in = inside(s.gdn_state, base, used) && inside(s.ple_hist, base, used);
-        bool shared = true;
         for (int64_t i = 0; i < g.n_qsa_layers(); ++i) {
             const QsaState& q = s.qsa_states[i];
             for (const KvArray& a : qsa_kv_arrays(q, g)) in = in && inside(a.data, base, used);
             in = in && inside(q.page_table, base, used) && inside(q.idx_tail, base, used) &&
                  inside(q.idx_dead, base, used) && inside(q.idx_pooled, base, used) &&
-                 inside(q.idx_block_pos, base, used) && inside(q.cos_tab, base, used) && inside(q.sin_tab, base, used);
-            shared = shared && q.cos_tab == s.qsa_states[0].cos_tab && q.sin_tab == s.qsa_states[0].sin_tab;
+                 inside(q.idx_block_pos, base, used);
         }
         check(in, "every layer's state inside the carve");
-        check(shared, "the QSA layers share the first one's rotary tables");
 
         // a checkpoint: a pattern loaded, then saved again; after session_zero, zeros
         const uint64_t cb = session_ckpt_bytes(g);
@@ -111,7 +105,7 @@ int main() {
         }
         check(fit && most == session_ckpt_layer_bytes(g),
               "a layer's regions fit the stage's room (" + std::to_string(session_ckpt_layer_bytes(g)) + " B)");
-        session_free(s, g);
+        session_free(s);
         std::vector<uint8_t> guard((size_t) kGuard);
         cudaMemcpy(guard.data(), base + bytes, kGuard, cudaMemcpyDeviceToHost);
         bool untouched = true;
