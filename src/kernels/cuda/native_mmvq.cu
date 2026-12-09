@@ -1525,20 +1525,6 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int
     launch_check();
 }
 
-template <typename Weight, int Qi>
-void small_f32(const void* weights, const float* x, void* scratch_q8_1, float* y, int n_in, int n_out, int ncols,
-               void* stream) {
-    validate_shape(n_in, ncols, 32);
-    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
-    validate_pointer(weights);
-    validate_pointer(x);
-    validate_pointer(scratch_q8_1);
-    validate_pointer(y);
-    validate_stream(stream);
-    native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
-    small_mmvq<Weight, Qi>(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
-}
-
 }   // namespace
 
 void native_mmvq_set_multi_exact(bool exact) { g_multi_exact = exact; }
@@ -1576,6 +1562,8 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
     launch_check();
 }
 
+namespace {
+// The per-type products native_mmvq dispatches to
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, QK);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
@@ -1743,6 +1731,8 @@ void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y, int n
                         void* stream) {
     small_mmvq<IQ4NLBlock, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
+
+}   // namespace
 
 bool native_mmvq_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_in, int ncols, void* stream) {
     using F = SmallTraits<Q80Block, 8>;
