@@ -123,13 +123,7 @@ __launch_bounds__(QUANT_THREADS, 1) __global__ void native_quantize_q8_1_kernel(
                                                                                 BlockQ8_1* __restrict__ y, int n_in) {
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     if (i >= n_in) return;   // n_in is a multiple of 32: only whole warps return.
-    const float xi = x[i];
-    const float amax = warp_max(fabsf(xi));
-    const float d = q8_1_finite(amax / 127.0f);   // #606: q8_1_finite.hpp
-    const int8_t q = q8_1_quant(xi, d, amax);
-    const half2 ds = q8_1_warp_ds(d, q);
-    y[i / Q8K].qs[i % Q8K] = q;
-    if (i % Q8K == 0) y[i / Q8K].ds = ds;
+    q8_1_warp_block(x[i], [&] { return &y[i / Q8K]; }, i % Q8K, i % Q8K == 0);
 }
 
 // silu(gate) * up, then native_quantize_q8_1_kernel's rounding of it: one kernel for the Qwen3.6 path's hidden rows.
@@ -141,12 +135,7 @@ __launch_bounds__(QUANT_THREADS, 1) __global__ void native_swiglu_quantize_q8_1_
     if (i >= n_in) return;   // n_in is a multiple of 32: only whole warps return.
     const float gi = gate[i];
     const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), up[i]);
-    const float amax = warp_max(fabsf(xi));
-    const float d = q8_1_finite(amax / 127.0f);   // #606, as native_quantize_q8_1_kernel: finite blocks bit for bit
-    const int8_t q = q8_1_quant(xi, d, amax);
-    const half2 ds = q8_1_warp_ds(d, q);
-    y[i / Q8K].qs[i % Q8K] = q;
-    if (i % Q8K == 0) y[i / Q8K].ds = ds;
+    q8_1_warp_block(xi, [&] { return &y[i / Q8K]; }, i % Q8K, i % Q8K == 0);
 }
 
 // Exact pinned vec_dot_q5_K_q8_1_impl_vmmq expression and integer dot order.
@@ -1451,17 +1440,11 @@ native_quantize_q8_1_il_kernel(const float* __restrict__ x, BlockQ8_1* __restric
                                int8_t* __restrict__ pm, float* __restrict__ dl, int n_in, int n_total, int cp) {
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     if (i >= n_total) return;   // n_in is a multiple of 32: only whole warps return.
-    const float xi = x[i];
-    const float amax = warp_max(fabsf(xi));
-    const float d = q8_1_finite(amax / 127.0f);
-    const int8_t q = q8_1_quant(xi, d, amax);
-    const half2 ds = q8_1_warp_ds(d, q);
-    y[i / Q8K].qs[i % Q8K] = q;
-    if (i % Q8K == 0) y[i / Q8K].ds = ds;
     const int c = i / n_in, e = i - c * n_in, b = e / Q8K, p = (e % Q8K) / 4, nb = n_in / Q8K;
-    bm[(std::size_t(b * 8 + p) * cp + c) * 4 + e % 4] = q;
-    pm[(std::size_t(p * nb + b) * cp + c) * 4 + e % 4] = q;
-    if (e % Q8K == 0) dl[std::size_t(b) * cp + c] = __low2float(ds);
+    const Q81Code code = q8_1_warp_block(x[i], [&] { return &y[i / Q8K]; }, i % Q8K, i % Q8K == 0);
+    bm[(std::size_t(b * 8 + p) * cp + c) * 4 + e % 4] = code.q;
+    pm[(std::size_t(p * nb + b) * cp + c) * 4 + e % 4] = code.q;
+    if (e % Q8K == 0) dl[std::size_t(b) * cp + c] = __low2float(code.ds);
 }
 
 // The interleaved copy of a q8_1 image another kernel wrote,

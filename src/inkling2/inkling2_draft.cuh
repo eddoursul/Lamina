@@ -74,7 +74,7 @@ __global__ void __launch_bounds__(128) attn_avg_kernel(const float* __restrict__
     const float y = p[1] != 0.f ? p[2 + i] / p[1] : 0.f;
     const size_t at = ((size_t) t * H + h) * D + i;
     out[at] = y;
-    q8_1_store(q + at / 32, y, i & 31);
+    q8_1_warp_block(y, [&] { return q + at / 32; }, i & 31, (i & 31) == 0);
 }
 
 /// x += y over n floats
@@ -92,7 +92,7 @@ __global__ void __launch_bounds__(kTB) swiglu_kernel(const float* __restrict__ g
     const size_t at = (size_t) t * n + b * 32 + lane;
     const float gv = g[at], x = gv / (1.0f + __expf(-gv)) * u[at];
     h[at] = x;
-    q8_1_store(q + (size_t) t * (n / 32) + b, x, lane);
+    q8_1_warp_block(x, [&] { return q + (size_t) t * (n / 32) + b; }, lane, lane == 0);
 }
 
 // ---------------------------------------------------------------------------------------------- the recurrent head

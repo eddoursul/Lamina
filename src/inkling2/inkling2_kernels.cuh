@@ -41,7 +41,7 @@ using lamina::kernels::mma16816;
 using lamina::kernels::q8_1_ds;
 using lamina::kernels::q8_1_finite;
 using lamina::kernels::q8_1_quant;
-using lamina::kernels::q8_1_warp_ds;
+using lamina::kernels::q8_1_warp_block;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 
@@ -54,15 +54,6 @@ template <class P> __device__ __forceinline__ P at3(P const (&v)[3], int c) {
     return c == 0 ? v[0] : c == 1 ? v[1] : v[2];
 }
 
-/// A warp's 32 values (lane i: value i) as a q8_1 block, as native_quantize_q8_1 rounds them
-__device__ __forceinline__ void q8_1_store(BlockQ8_1* b, float x, int lane) {
-    const float amax = warp_max(fabsf(x));
-    const float d = q8_1_finite(amax / 127.0f);
-    const int8_t q = q8_1_quant(x, d, amax);
-    const half2 ds = q8_1_warp_ds(d, q);
-    b->qs[lane] = q;
-    if (lane == 0) b->ds = ds;
-}
 using lamina::kernels::warp_argmax;   // the largest of a warp's (value, index) pairs, the lower index of equals
 
 // ---------------------------------------------------------------------------------------------- block-wide sums
@@ -817,7 +808,7 @@ __global__ void __launch_bounds__(128) attn_out_kernel(AttnOutIn a) {
     const size_t at = ((size_t) t * a.H + h) * a.D + i;
     const float y = acc / sum / (1.0f + __expf(-a.gate[at]));
     if (a.out) a.out[at] = y;
-    q8_1_store(a.q + at / 32, y, i & 31);
+    q8_1_warp_block(y, [&] { return a.q + at / 32; }, i & 31, (i & 31) == 0);
 }
 
 /// A card's stretches joined into one partial sum a row and a query head, for the main card's attn_out_kernel: the
