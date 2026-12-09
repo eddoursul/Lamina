@@ -39,7 +39,8 @@ void tq_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const voi
 /// Gate and up rows [r0, r1) (gate at blob, up at blob + up_off): ff[t][r] = silu(g) * u, native_gu_rows' SwiGLU.
 void tq_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                 float* const* ff, int r0, int r1);
-/// One row's `n` weights as floats (d * the fp16 codebook, what the fork's ggml reads the type as).
+/// One row's `n` weights as floats (d * the fp16 codebook, what the fork's ggml reads the type as); another type than
+/// the trellis ones: std::invalid_argument.
 void tq_dequant_row(int ggml_type, const uint8_t* row, int n, float* out);
 
 namespace tq_detail {

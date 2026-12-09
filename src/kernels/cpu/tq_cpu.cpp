@@ -5,6 +5,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/platform/cpu_arch.hpp"
 
 #include "ggml-common-tq.h"
@@ -166,6 +167,7 @@ void tq_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off
 }
 
 void tq_dequant_row(int ggml_type, const uint8_t* row, int n, float* out) {
+    if (!tq_supported(ggml_type)) refuse("tq_dequant_row: type %d is not a trellis type", ggml_type);
     const int kb = tq_kbits(ggml_type);
     const size_t bsz = tq_block_bytes(ggml_type);
     for (int i = 0; i < n / kTqBlock; ++i) {
