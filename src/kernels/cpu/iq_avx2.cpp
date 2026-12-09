@@ -386,46 +386,6 @@ void q8k_quant_avx2(const float* x, void* vy, int64_t k) {
     }
 }
 
-void iq256_gu_rows_exact_one(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* act,
-                             float* ff, int r0, int r1) {
-    const auto* y = (const block_q8_K*) act;
-#if LAMINA_AVXVNNI
-    if (vnni_on()) {
-        if (type == GgmlType::IQ2_XXS) vnni::gu_ggml_one<GgmlType::IQ2_XXS>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        else if (type == GgmlType::IQ2_XS) vnni::gu_ggml_one<GgmlType::IQ2_XS>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        else if (type == GgmlType::IQ3_XXS) {
-            if (iq256_variant() & kIq256Gather)
-                vnni::gu_ggml_one<GgmlType::IQ3_XXS + kGather>(blob, gu_row, up_off, n, y, ff, r0, r1);
-            else vnni::gu_ggml_one<GgmlType::IQ3_XXS>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        } else if (type == GgmlType::IQ3_S) {
-            if (iq256_variant() & kIq256Gather)
-                vnni::gu_ggml_one<GgmlType::IQ3_S + kGather>(blob, gu_row, up_off, n, y, ff, r0, r1);
-            else vnni::gu_ggml_one<GgmlType::IQ3_S>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        } else if (type == GgmlType::IQ2_S) {
-            if (iq256_variant() & kIq256Gather)
-                vnni::gu_ggml_one<GgmlType::IQ2_S + kGather>(blob, gu_row, up_off, n, y, ff, r0, r1);
-            else vnni::gu_ggml_one<GgmlType::IQ2_S>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        }
-        return;
-    }
-#endif
-    if (type == GgmlType::IQ2_XXS) plain::gu_ggml_one<GgmlType::IQ2_XXS>(blob, gu_row, up_off, n, y, ff, r0, r1);
-    else if (type == GgmlType::IQ2_XS) plain::gu_ggml_one<GgmlType::IQ2_XS>(blob, gu_row, up_off, n, y, ff, r0, r1);
-    else if (type == GgmlType::IQ3_XXS) {
-        if (iq256_variant() & kIq256Gather)
-            plain::gu_ggml_one<GgmlType::IQ3_XXS + kGather>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        else plain::gu_ggml_one<GgmlType::IQ3_XXS>(blob, gu_row, up_off, n, y, ff, r0, r1);
-    } else if (type == GgmlType::IQ3_S) {
-        if (iq256_variant() & kIq256Gather)
-            plain::gu_ggml_one<GgmlType::IQ3_S + kGather>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        else plain::gu_ggml_one<GgmlType::IQ3_S>(blob, gu_row, up_off, n, y, ff, r0, r1);
-    } else if (type == GgmlType::IQ2_S) {
-        if (iq256_variant() & kIq256Gather)
-            plain::gu_ggml_one<GgmlType::IQ2_S + kGather>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        else plain::gu_ggml_one<GgmlType::IQ2_S>(blob, gu_row, up_off, n, y, ff, r0, r1);
-    }
-}
-
 int iq256_variant() noexcept {
     // LAMINA_IQ256_GATHER=0/1 for every core; unset, where the calling thread's core gathers faster (per thread: a
     // hybrid CPU's pool runs on P- and E-cores).  AVX-VNNI where cpu_avxvnni_ok().  The same bits either way.
