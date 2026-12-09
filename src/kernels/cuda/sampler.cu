@@ -76,15 +76,13 @@ __device__ __forceinline__ float apply_penalties(float logit, int count, const S
 /// strided subset and the reduction resolves two candidates by taking the larger value and, on equality, the
 /// SMALLER index - the same total order, so `sampler_parity` and the logits against llama.cpp see no change.
 __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history,
-                                      int history_len, const SamplerParams p, int pmin, int plen,
-                                      int* __restrict__ out) {
+                                      int history_len, const SamplerParams p, int* __restrict__ out) {
     const int t = blockIdx.x;
     const float* l = logits + (size_t) t * n_vocab;
-    (void) pmin;
     const int* hrow = history ? history + (size_t) t * history_len : nullptr;
     int hlen = 0;
     if (hrow) {
-        hlen = plen < history_len ? plen : history_len;
+        hlen = p.penalty_last_n < history_len ? p.penalty_last_n : history_len;
         if (hlen < 0) hlen = 0;
         hrow += history_len - hlen;   // the window is the TAIL
     }
@@ -398,7 +396,6 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
                 break;
             }
         }
-        if (cut < p.min_keep) cut = p.min_keep < k ? p.min_keep : k;
         n_keep = cut;
     }
     // ---- min_p on top_p's survivors: the descending prefix whose probability is at least `min_p` of the top
@@ -499,7 +496,6 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
             }
         }
         cut = __shfl_sync(kFullMask, cut, 0);
-        if (cut < p.min_keep) cut = p.min_keep < k ? p.min_keep : k;
         n_keep = cut;
         __syncwarp();   // `ex` is written again below
     }
@@ -963,7 +959,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         const int gthreads = 1024;
         if (!(multi && shmem == 0 && !p.logit_bias && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
             sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, (cudaStream_t) stream>>>(
-                logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
+                logits, n_vocab, history, history_len, p, out);
     } else if (sampled_path() == SampledPath::Old) {
         // The same block-per-token shape: the selection's k argmax rounds reduce inside the block.  See
         // `sampler_kernel`'s header for what the old one-thread-per-token launch cost.

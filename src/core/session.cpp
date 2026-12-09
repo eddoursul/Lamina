@@ -138,11 +138,10 @@ std::vector<CkptPart> ckpt_parts(const SessionState* s, const ModelGeometry& g, 
         const bool in = state && l >= first && l >= lo && l < hi;
         const QsaState* st = in && s ? &s->qsa_states[i] : nullptr;
         if (l >= first) ++i;
-        const CkptPart q[4] = {
+        const CkptPart q[3] = {
             {st ? st->idx_tail : nullptr, (uint64_t) (sh.idx_block - 1) * row, 0, l},
             {st ? st->idx_dead : nullptr, row, 0, l},
-            {st ? (uint8_t*) st->idx_pooled + (uint64_t) (pos / sh.idx_block) * row : nullptr, row, 0, l},
-            {st ? st->idx_block_pos : nullptr, sizeof(int32_t), 0, l}};
+            {st ? (uint8_t*) st->idx_pooled + (uint64_t) (pos / sh.idx_block) * row : nullptr, row, 0, l}};
         for (CkptPart p : q) {
             p.host = at;
             at += p.bytes;

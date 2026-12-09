@@ -53,7 +53,6 @@ struct QsaState {
     float* idx_tail = nullptr;     ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;     ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
     float* idx_pooled = nullptr;   ///< (max_cells/idx_block + 2, idx_dim); elastic: in the K/V's range
-    int32_t* idx_block_pos = nullptr;
 };
 
 /// The format of the model's QSA layers (`--kv`): set before sizing and initializing the session.

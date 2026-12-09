@@ -89,7 +89,6 @@ __device__ __forceinline__ float f16f(uint16_t h) {
 
 struct GrMulti {
     FusedGrArgs a[kFusedGrMaxT];
-    int T;
 };
 
 __host__ __device__ constexpr int pow2_floor(int n) { return n < 2 ? 1 : 2 * pow2_floor(n / 2); }
@@ -690,7 +689,6 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* 
             refuse("fused_gr_read_multi: invalid arguments for token %d", t);
         }
     }
-    m.T = n_tok;
     lamina::core::with_shape(shape, [&](auto sh) { read_multi<sh>(n_tok, m, scratch, (cudaStream_t) stream); });
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

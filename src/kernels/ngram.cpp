@@ -89,6 +89,9 @@ std::string ple_consts_read(const GgufFile& meta, PleConsts& c) {
     return {};
 }
 
+namespace {
+
+/// `mixed_n = (ctx[0]*m[0]) ^ (ctx[1]*m[1]) ^ ... ^ (ctx[n-1]*m[n-1])` in uint64
 uint64_t ngram_mixed(const int64_t* ctx, const uint64_t* mult, int n) {
     // The first term is an ASSIGNMENT and the rest are XORed into it, which is how the source writes it
     // (`uint64_t mixed = ctx[0]*m[0]; for j=1.. mixed ^= ctx[j]*m[j];`).  Every product wraps mod 2^64,
@@ -97,6 +100,8 @@ uint64_t ngram_mixed(const int64_t* ctx, const uint64_t* mult, int n) {
     for (int j = 1; j < n; ++j) mixed ^= (uint64_t) ctx[j] * mult[j];
     return mixed;
 }
+
+}   // namespace
 
 void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const PleConsts& c, uint32_t* out) {
     const int n_prev = NGRAM_SIZE - 1;

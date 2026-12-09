@@ -129,13 +129,11 @@ __global__ void pack_kernel(const uint8_t* __restrict__ rows, int64_t n, uint4* 
 }
 
 // One tile of 32 rows a block, four warps splitting the row, lane = row: the approximate scores; the tile's best PER
-// (score, row), its softmax partial (max, sum of exp(score - max)) and its max into `gmax`; with `scores`, every row's
-// score.
+// (score, row), its softmax partial (max, sum of exp(score - max)) and its max into `gmax`.
 template <int SH>
 __global__ void __launch_bounds__(SCORE_WARPS* kWarpSize)
 score_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc, const BlockQ8_1* __restrict__ x, int n_rows,
-             float2* __restrict__ cand, float2* __restrict__ part, unsigned* __restrict__ gmax,
-             float* __restrict__ scores) {
+             float2* __restrict__ cand, float2* __restrict__ part, unsigned* __restrict__ gmax) {
     constexpr int G = Row<SH>::G, W4 = Row<SH>::W4, W4_WARP = Row<SH>::W4_WARP;
     static_assert(G <= SCORE_WARPS * kWarpSize, "a thread a group's sums");
     __shared__ __align__(16) int xi[G * 8];
@@ -190,8 +188,6 @@ score_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc, cons
     const int row = tile * 32 + lane;
     float v = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
     if (row >= n_rows) v = ninf;
-    else if (scores != nullptr) scores[row] = v;
-    if (cand == nullptr) return;
     float m = v;
     m = warp_max(m);
     float e = v > ninf ? __expf(v - m) : 0.0f;
@@ -448,7 +444,7 @@ void draft_proxy_top1(int ggml_type, const void* proxy, const void* rows, const 
     lamina::core::with_shape(shape, [&](auto sh) {
         constexpr int SH = sh;
         score_kernel<SH>
-            <<<(unsigned) tiles, SCORE_WARPS * kWarpSize, 0, s>>>(wq, sc, x, (int) n_rows, cand, part, gmax, nullptr);
+            <<<(unsigned) tiles, SCORE_WARPS * kWarpSize, 0, s>>>(wq, sc, x, (int) n_rows, cand, part, gmax);
         if (ggml_type == GgmlType::Q6_K)
             rescore_kernel<SH, 14><<<RS_BLOCKS, RS_T, 0, s>>>((const uint8_t*) rows, x, (int) tiles, map, cand, part,
                                                               blk, gmax, gmax + 1, out_id, out_prob);

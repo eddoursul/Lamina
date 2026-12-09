@@ -166,15 +166,11 @@ __device__ __forceinline__ int chunk_s(const int m[8], const int X[8]) {
 
 constexpr int THREADS = 256;
 
-void check(const char* who, void* stream) {
+void check(const char* who) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         cuda_failed("%s launch: %s", who, cudaGetErrorString(e));
     }
-    // Deliberately NOT synchronising for a non-null stream: this is called once per layer from a captured
-    // graph's worth of work, and a sync per launch once made a whole series of measurements the driver's cost
-    // instead of the kernel's.
-    (void) stream;
 }
 
 }   // namespace
@@ -404,7 +400,7 @@ void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t*
     }
     group_resident_kernel<<<1, kResidentEntries, 0, (cudaStream_t) stream>>>(
         ids, n, k_per_tok, base, (long long) blob, grp_ptr, grp_start, counts, ent_dst, ent_tok);
-    check("moe_group_resident", stream);
+    check("moe_group_resident");
 }
 
 void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
@@ -431,7 +427,7 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
         const dim3 grid((unsigned) (2 * FF / GU_ROWS), (unsigned) cap_groups);
         gu_grouped_kernel<<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up,
                                                 (int) cap_entries);
-        check("moe_grouped_s2/gu", stream);
+        check("moe_grouped_s2/gu");
     }
     // #783 PR-k (stuchapin909): SwiGLU and the scaled Q8_0 quantize of its result in one kernel; LAMINA_S2_SWIGLU_Q8=0
     // keeps the two launches
@@ -446,16 +442,16 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
         const int warps = THREADS / 32;
         swiglu_quantize_q8_0_scaled_kernel<<<(unsigned) ((n_blocks + warps - 1) / warps), THREADS, 0, cs>>>(
             gate_up, pairs, h_q8_0, h_scales);
-        check("moe_grouped_s2/swiglu_q8", stream);
+        check("moe_grouped_s2/swiglu_q8");
     } else {
         swiglu_kernel<<<(unsigned) ((pairs + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate_up, pairs);
-        check("moe_grouped_s2/swiglu", stream);
+        check("moe_grouped_s2/swiglu");
         quantize_q8_0_scaled(gate_up, h_q8_0, h_scales, pairs, stream);
     }
     {
         const dim3 grid((unsigned) (H / D_ROWS), (unsigned) cap_groups);
         down_grouped_kernel<<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, h_scales, out);
-        check("moe_grouped_s2/down", stream);
+        check("moe_grouped_s2/down");
     }
 }
 

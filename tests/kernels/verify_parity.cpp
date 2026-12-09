@@ -1275,19 +1275,16 @@ int test_indexer_append(std::mt19937& rng, cudaStream_t s) {
                 up(d_raw, raw);
                 up(d_pos, pos);
                 float* bufs[2][3];
-                int32_t* bp[2];
                 for (int p = 0; p < 2; ++p) {
                     bufs[p][0] = dev<float>(tail.size());
                     bufs[p][1] = dev<float>(dead.size());
                     bufs[p][2] = dev<float>(pooled.size());
-                    bp[p] = dev<int32_t>(1);
                     up(bufs[p][0], tail);
                     up(bufs[p][1], dead);
                     up(bufs[p][2], pooled);
-                    up(bp[p], std::vector<int32_t>{-7});
                 }
-                const lamina::kernels::QsaIndexerBuffers ib0{bufs[0][0], bufs[0][1], bufs[0][2], bp[0]};
-                const lamina::kernels::QsaIndexerBuffers ib1{bufs[1][0], bufs[1][1], bufs[1][2], bp[1]};
+                const lamina::kernels::QsaIndexerBuffers ib0{bufs[0][0], bufs[0][1], bufs[0][2]};
+                const lamina::kernels::QsaIndexerBuffers ib1{bufs[1][0], bufs[1][1], bufs[1][2]};
                 for (int t = 0; t < n_tok; ++t)
                     lamina::kernels::native_qsa_indexer_append(d_raw + (size_t) t * D, d_pos + t, 0, d_gamma, 1e-6f,
                                                                ib0, sh, max_cells, kTestRope, s);
@@ -1309,13 +1306,8 @@ int test_indexer_append(std::mt19937& rng, cudaStream_t s) {
                                      rejected, names[o]);
                     bad += b;
                 }
-                if (down(bp[0], 1) != down(bp[1], 1)) {
-                    std::fprintf(stderr, "indexer: n_tok %d start %d: block_pos differs\n", n_tok, start);
-                    ++bad;
-                }
                 for (int p = 0; p < 2; ++p) {
                     for (float* q : bufs[p]) cudaFree(q);
-                    cudaFree(bp[p]);
                 }
                 cudaFree(d_raw);
                 cudaFree(d_pos);

@@ -331,7 +331,6 @@ struct PromptSplit::Impl::St final : public SplitOut {
         for (size_t i = 0; i < qsa2.size(); ++i) {
             add(qsa2[i].idx_tail, main_qsa(i).idx_tail, (uint64_t) (s.idx_block - 1) * row);
             add(qsa2[i].idx_dead, main_qsa(i).idx_dead, row);
-            add(qsa2[i].idx_block_pos, main_qsa(i).idx_block_pos, 4);
         }
     }
 

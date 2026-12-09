@@ -178,12 +178,11 @@ void carve_kv(Bump& b, const QsaShapes& s, int64_t pages, QsaState& st) {
         a.push_back(b.take<uint8_t>((uint64_t) pages * s.n_head_kv * s.page_size * row));
     bind_kv_arrays(st, a);
 }
-/// The indexer's key tail, spare key and block position, and with `pooled` its pooled keys
+/// The indexer's key tail and spare key, and with `pooled` its pooled keys
 void carve_indexer(Bump& b, const QsaShapes& s, int64_t max_cells, bool pooled, QsaState& st) {
     st.idx_tail = b.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = b.take<float>((uint64_t) s.idx_dim);
     if (pooled) st.idx_pooled = b.take<float>(pooled_floats(max_cells, s));
-    st.idx_block_pos = b.take<int32_t>(1);
 }
 /// A state's regions in its arena (a counting Bump: their bytes alone): the K/V arrays and the indexer's pooled keys
 /// unless the K/V is elastic (in a range of its own), the page table and the indexer's other buffers
@@ -335,7 +334,7 @@ lamina::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
             st.k_q4,   st.v_q4,   st.k_q4s, st.v_q4s, st.page_table};
 }
 lamina::kernels::QsaIndexerBuffers qsa_indexer_buffers(const QsaState& st) {
-    return {st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+    return {st.idx_tail, st.idx_dead, st.idx_pooled};
 }
 void qsa_kv_append_steps(const QsaState& st, const ModelGeometry& g, const int32_t* step, int step_stride,
                          const float* kcur, const float* vcur, int n_tok, void* stream) {
@@ -375,7 +374,6 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     if (st.idx_tail == nullptr) return;   // (a prompt state without the indexer)
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
-    cudaMemsetAsync(st.idx_block_pos, 0, sizeof(int32_t), cs);
 }
 
 void qsa_state_zero_cells(const QsaState& st, const ModelGeometry& g, int64_t lo, int64_t hi, void* stream) {

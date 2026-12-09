@@ -56,7 +56,6 @@ static_assert(NG_N_EMBD == lamina::core::kCompiledGeometry.n_embd && NG_HC == la
 // The table: [160, 320001536] (Qwen4-35B-A3B's [128, 160003584]).  ne0 = 160 is the FAST axis, so one row is 160
 // contiguous elements: 5 blocks of 32 (IQ4_NL 18 bytes a block, Q5_1 24, Q8_0 34) or 160 BF16 values.  The
 // head-slowest flatten then makes 16 rows exactly n_embd = 2560.
-inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;
 inline constexpr int PLE_ROW_BYTES_IQ4_NL = (PLE_HEAD_DIM / 32) * 18;         // 90
 inline constexpr int PLE_ROW_BYTES_Q5_1 = (PLE_HEAD_DIM / 32) * 24;           // 120
 inline constexpr int PLE_ROW_BYTES_Q8_0 = (PLE_HEAD_DIM / 32) * kQ8_0Bytes;   // 170
@@ -100,11 +99,6 @@ PleConsts ple_artifact_consts();
 /// what is missing or does not fit the hash (ngram_size 3, heads_per_ngram 8).  A Flash-Next file without them (its
 /// width's) keeps ple_artifact_consts'; another's must carry them.
 std::string ple_consts_read(const lamina::GgufFile& meta, PleConsts& c);
-
-/// `mixed_n = (ctx[0]*m[0]) ^ (ctx[1]*m[1]) ^ ... ^ (ctx[n-1]*m[n-1])` in uint64.
-///
-/// Exposed separately so a test can assert the XOR STRUCTURE directly rather than only its consequences.
-uint64_t ngram_mixed(const int64_t* ctx, const uint64_t* mult, int n);
 
 /// The sixteen row indices per token.  `qwen4exp.cpp` L1092-1124.
 ///

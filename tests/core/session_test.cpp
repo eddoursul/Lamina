@@ -67,8 +67,7 @@ int main() {
             const QsaState& q = s.qsa_states[i];
             for (const KvArray& a : qsa_kv_arrays(q, g)) in = in && inside(a.data, base, used);
             in = in && inside(q.page_table, base, used) && inside(q.idx_tail, base, used) &&
-                 inside(q.idx_dead, base, used) && inside(q.idx_pooled, base, used) &&
-                 inside(q.idx_block_pos, base, used);
+                 inside(q.idx_dead, base, used) && inside(q.idx_pooled, base, used);
         }
         check(in, "every layer's state inside the carve");
 

@@ -129,7 +129,6 @@ void qsa_step_fill(int32_t* host_step, int64_t pos, const QsaShapes& s);
 ///   tail      (idx_block - 1, idx_dim) f32  the RAW tail: cells of the block being filled, slot = pos % idx_block
 ///   dead      (idx_dim,) f32                the spare slot's key, = rms_norm(raw key of cell 0), CONSTANT
 ///   pooled    (max_cells/idx_block + 1, idx_dim) f32  block b at row b, the spare slot at row n_bid
-///   block_pos (1,) i32                      the completed block's rotation position, a readable record of it
 ///
 /// The spare slot MOVES: it is at row `n_bid`, and `n_bid` grows by one on every block completion.  It is also
 /// constant in value, because it is derived from cell 0's raw key and the rotation at position 0 is the identity -
@@ -139,7 +138,6 @@ struct QsaIndexerBuffers {
     float* tail = nullptr;
     float* dead = nullptr;
     float* pooled = nullptr;
-    int32_t* block_pos = nullptr;
 };
 
 /// n_tok tokens' K and V into the paged FP16 cache in one launch, token t's at the logical cell its step record names

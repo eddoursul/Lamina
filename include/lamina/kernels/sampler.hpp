@@ -45,7 +45,6 @@ struct SamplerParams {
     float top_p = 0.95f;        // 1.0 disables the filter
     float min_p = 0.0f;         // 0 disables; keeps tokens with p >= min_p * p_max (a prefix of the top_k list)
     float temperature = 1.0f;   // <= 0 means greedy
-    int min_keep = 1;           // top_p keeps at least this many
     int penalty_last_n = 0;     // 0 disables; the window over `history` to count occurrences in
     float penalty_repeat = 1.0f;
     float penalty_freq = 0.0f;

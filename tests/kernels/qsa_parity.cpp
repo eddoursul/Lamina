@@ -438,13 +438,12 @@ void check_kv_append(Ctx& c) {
 /// The indexer's buffers on the device, for up to max_cells cells
 struct DevIndexer {
     DevBuf<float> tail, dead, pooled;
-    DevBuf<int32_t> block_pos{1};
     DevIndexer(int64_t max_cells, const kn::QsaShapes& S)
         : tail((size_t) ((S.idx_block - 1) * S.idx_dim)), dead((size_t) S.idx_dim),
           pooled((size_t) ((max_cells / S.idx_block + 1) * S.idx_dim)) {
         check(cudaMemset(pooled.p, 0, pooled.n * sizeof(float)), "pooled");
     }
-    kn::QsaIndexerBuffers bufs() { return {tail.p, dead.p, pooled.p, block_pos.p}; }
+    kn::QsaIndexerBuffers bufs() { return {tail.p, dead.p, pooled.p}; }
 };
 
 /// Appends the cells `raw` (n, idx_dim) at relative positions 0..n-1 from `pos_base` in one launch
