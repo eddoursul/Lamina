@@ -349,6 +349,20 @@ void nvfp4_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* x,
     }
 }
 #endif
+
+// Gate and up rows [r0, r1) through the layer's dot products, then `act(g, u)`: NVFP4's for a group from gu_mt_min
+// tokens, else ggml-cpu's a token (the same bits)
+template <class Act>
+void dot_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* x, int nt, float* const* ff, int r0,
+                 int r1, Act act) {
+#if LAMINA_X86
+    if (f.gu_kernel == NativeKernel::Nvfp4 && nt >= f.gu_mt_min) {
+        nvfp4_gu_rows(f, blob, x, nt, ff, r0, r1, act);
+        return;
+    }
+#endif
+    ggml_gu_rows(f, blob, x, nt, ff, r0, r1, act);
+}
 }   // namespace
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
@@ -357,22 +371,15 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     if (f.act == 1) {   // Inkling 2: the products times the blob's gate/up scale, then its activation
         float sc = 1.f;
         if (f.scale_off) std::memcpy(&sc, blob + f.scale_off, 4);
-        const auto inkling = [sc, beta = f.act_beta, lbeta = f.act_lbeta](float g, float u) {
+        dot_gu_rows(f, blob, act, nt, ff, r0, r1, [sc, beta = f.act_beta, lbeta = f.act_lbeta](float g, float u) {
             return inkling_act(g * sc, u * sc, beta, lbeta);
-        };
-#if LAMINA_X86
-        if (f.gu_kernel == NativeKernel::Nvfp4 && nt >= f.gu_mt_min) {
-            nvfp4_gu_rows(f, blob, act, nt, ff, r0, r1, inkling);
-            return;
-        }
-#endif
-        ggml_gu_rows(f, blob, act, nt, ff, r0, r1, inkling);
+        });
         return;
     }
     if (f.swiglu_limit > 0.f) {   // the clamped SwiGLU (Hy4-flash): ggml_swiglu_clamp's arithmetic
         const float lim = f.swiglu_limit;
-        ggml_gu_rows(f, blob, act, nt, ff, r0, r1,
-                     [lim](float g, float u) { return swiglu(std::min(g, lim), std::clamp(u, -lim, lim)); });
+        dot_gu_rows(f, blob, act, nt, ff, r0, r1,
+                    [lim](float g, float u) { return swiglu(std::min(g, lim), std::clamp(u, -lim, lim)); });
         return;
     }
     if (nt >= f.gu_mt_min) {
@@ -391,8 +398,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             default: break;
         }
     }
-    if (f.exact) ggml_gu_rows(f, blob, act, nt, ff, r0, r1, [](float g, float u) { return native_swiglu_exact(g, u); });
-    else ggml_gu_rows(f, blob, act, nt, ff, r0, r1, [](float g, float u) { return swiglu(g, u); });
+    if (f.exact) dot_gu_rows(f, blob, act, nt, ff, r0, r1, [](float g, float u) { return native_swiglu_exact(g, u); });
+    else dot_gu_rows(f, blob, act, nt, ff, r0, r1, [](float g, float u) { return swiglu(g, u); });
 }
 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out, int r0,
