@@ -16,32 +16,6 @@
 
 namespace lamina::kernels::cpu {
 
-int cpu_isa_cap() {
-    // LAMINA_FORCE_ISA (tests, the experimental older-CPU builds): the engine's own dispatch acts as if this CPU
-    // stopped at that level.  ggml-cpu is not affected: it runs what the build compiled it for.
-    static const int cap = [] {
-        const char* f = std::getenv("LAMINA_FORCE_ISA");
-        if (f == nullptr || f[0] == '\0') return 3;
-        const std::string v(f);
-        if (v == "avx2") return 2;
-        if (v == "avx") return 1;
-        if (v == "sse" || v == "sse4.2" || v == "none") return 0;
-        std::fprintf(stderr, "lamina: LAMINA_FORCE_ISA=%s is not avx2, avx or sse; ignored\n", f);
-        return 3;
-    }();
-    return cap;
-}
-
-const char* isa_floor_build() {
-#if defined(LAMINA_ISA_FLOOR_AVX)
-    return "avx";
-#elif defined(LAMINA_ISA_FLOOR_NONE)
-    return "sse4.2";
-#else
-    return "";
-#endif
-}
-
 int iq256_gather_setting() {
     static const int s = [] {
         const char* v = std::getenv("LAMINA_IQ256_GATHER");
@@ -52,6 +26,21 @@ int iq256_gather_setting() {
 }
 
 #if LAMINA_X86
+namespace {
+// LAMINA_FORCE_ISA=avx2 (tests): the engine's own dispatch acts as if this CPU stopped at AVX2 - no AVX-512 kernels,
+// no AVX-VNNI forms, no gathered decode.  ggml-cpu is not affected: it runs what the build compiled it for.
+bool isa_capped_at_avx2() {
+    static const bool capped = [] {
+        const char* f = std::getenv("LAMINA_FORCE_ISA");
+        if (f == nullptr || f[0] == '\0') return false;
+        if (std::strcmp(f, "avx2") == 0) return true;
+        std::fprintf(stderr, "lamina: LAMINA_FORCE_ISA=%s is not avx2; ignored\n", f);
+        return false;
+    }();
+    return capped;
+}
+}   // namespace
+
 // ---- the AVX-512 probe (#795) ----
 //
 // expert.cpp and iq_avx512.cpp are compiled for AVX-512, and a TU compiled that way may use AVX-512 in ANY of its
@@ -60,7 +49,7 @@ int iq256_gather_setting() {
 bool cpu_avx512_ok() {
     static const bool ok = [] {
         if (const char* f = std::getenv("LAMINA_FORCE_AVX2"); f != nullptr && f[0] == '1') return false;
-        if (cpu_isa_cap() < 3) return false;
+        if (isa_capped_at_avx2()) return false;
         unsigned r[4] = {0, 0, 0, 0};
         auto cpuid = [&](unsigned leaf, unsigned sub) {
 #if defined(_MSC_VER)
@@ -93,7 +82,6 @@ bool cpu_avx512_ok() {
 
 bool cpu_avx2_ok() {
     static const bool ok = [] {
-        if (cpu_isa_cap() < 2) return false;
         unsigned r[4] = {0, 0, 0, 0};
         auto cpuid = [&](unsigned leaf, unsigned sub) {
 #if defined(_MSC_VER)
@@ -124,32 +112,6 @@ bool cpu_avx2_ok() {
     return ok;
 }
 
-bool cpu_avx1_ok() {
-    // AVX (Sandy Bridge, 2011): AVX + OSXSAVE with the OS saving the YMM state; FMA, F16C and AVX2 not needed.
-    // From the Strata_Dirigo fork (rwkeyes).
-    static const bool ok = [] {
-        if (cpu_isa_cap() < 1) return false;
-        unsigned r[4] = {0, 0, 0, 0};
-#if defined(_MSC_VER)
-        int x[4];
-        __cpuidex(x, 1, 0);
-        for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
-#else
-        __cpuid_count(1, 0, r[0], r[1], r[2], r[3]);
-#endif
-        if (!((r[2] >> 27) & 1u) || !((r[2] >> 28) & 1u)) return false;   // OSXSAVE, AVX
-#if defined(_MSC_VER)
-        const unsigned long long xcr0 = _xgetbv(0);
-#else
-        unsigned lo = 0, hi = 0;
-        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-        const unsigned long long xcr0 = ((unsigned long long) hi << 32) | lo;
-#endif
-        return (xcr0 & 0x6) == 0x6;
-    }();
-    return ok;
-}
-
 namespace {
 void cpuid_regs(unsigned leaf, unsigned sub, unsigned r[4]) {
 #if defined(_MSC_VER)
@@ -163,7 +125,7 @@ void cpuid_regs(unsigned leaf, unsigned sub, unsigned r[4]) {
 }   // namespace
 
 const char* cpu_floor_missing() {
-    // cpu_avx2_ok's and cpu_avx1_ok's reading, without LAMINA_FORCE_ISA's cap
+    // cpu_avx2_ok's reading
     unsigned r[4];
     cpuid_regs(0, 0, r);
     const unsigned max_leaf = r[0];
@@ -185,15 +147,12 @@ const char* cpu_floor_missing() {
         cpuid_regs(7, 0, r);
         avx2 = ((r[1] >> 5) & 1u) != 0;
     }
-    const char* floor = isa_floor_build();
-    if (std::strcmp(floor, "sse4.2") == 0) return ((ecx >> 20) & 1u) ? nullptr : "SSE4.2";
-    if (std::strcmp(floor, "avx") == 0) return avx ? nullptr : "AVX";
     return avx2 ? nullptr : "AVX2 (with FMA and F16C)";
 }
 
 bool cpu_gather_fast() {
     static const bool ok = [] {
-        if (cpu_isa_cap() < 3) return false;   // LAMINA_FORCE_ISA: as on a CPU that stops at AVX2
+        if (isa_capped_at_avx2()) return false;
         unsigned r[4];
         cpuid_regs(0, 0, r);
         const unsigned max_leaf = r[0];
@@ -243,7 +202,7 @@ bool cpu_gather_fast_here() {
 bool cpu_avxvnni_ok() {
     static const bool ok = [] {
         if (const char* v = std::getenv("LAMINA_NO_AVXVNNI"); v != nullptr && std::atoi(v) != 0) return false;
-        if (isa_floor_build()[0] != '\0' || cpu_isa_cap() < 3 || !cpu_avx2_ok()) return false;
+        if (isa_capped_at_avx2() || !cpu_avx2_ok()) return false;
         unsigned r[4];
         cpuid_regs(0, 0, r);
         if (r[0] < 7) return false;
@@ -305,21 +264,18 @@ std::string cpu_name() {
 void q2_rows_any(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt, float* const* out,
                  int r0, int r1) {
     if (cpu_avx512_ok()) q2_0_gguf_rows_multi(w, row_bytes, nblocks, a, nt, out, r0, r1);
-    else if (cpu_avx2_ok()) q2_0_gguf_rows_multi_avx2(w, row_bytes, nblocks, a, nt, out, r0, r1);
-    else q2_0_gguf_rows_multi_avx1(w, row_bytes, nblocks, a, nt, out, r0, r1);   // issue #1699: the third rung
+    else q2_0_gguf_rows_multi_avx2(w, row_bytes, nblocks, a, nt, out, r0, r1);
 }
 
 void act_quant_any(const float* x, int n, ActQ& a) {
     if (cpu_avx512_ok()) act_quant(x, n, a);
-    else if (cpu_avx2_ok()) act_quant_avx2(x, n, a);
-    else act_quant_avx1(x, n, a);   // issue #1699
+    else act_quant_avx2(x, n, a);
 }
 #else
 // arm64: none of the x86 kernels exist, so every probe answers no and the experts run on ggml-cpu's dot products
 // (native_expert.cpp) or the scalar references (tq_cpu.cpp)
 bool cpu_avx512_ok() { return false; }
 bool cpu_avx2_ok() { return false; }
-bool cpu_avx1_ok() { return false; }
 const char* cpu_floor_missing() { return nullptr; }
 bool cpu_gather_fast() { return false; }
 bool cpu_gather_fast_here() { return false; }

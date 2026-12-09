@@ -6,7 +6,6 @@
 #include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/cpu/hadamard.hpp"
-#include "lamina/kernels/cpu/iq_avx1.hpp"
 #include "lamina/kernels/cpu/iq_avx2.hpp"
 #include "lamina/kernels/cpu/iq_avx512.hpp"
 #include "lamina/kernels/cpu/kq_avx2.hpp"
@@ -128,16 +127,9 @@ namespace {
 #if LAMINA_X86
 // Q8_K (the activations of every i-quant row): ggml-cpu's x86 quantizer is the scalar reference, ~3 us per token
 // and layer on the host before the pool can start; q8k_quant_avx2 writes the same bytes.  cpu_avx2_ok() too:
-// iq_avx2.cpp is compiled for AVX2 (an AVX-only CPU, or LAMINA_FORCE_ISA=avx, keeps ggml's).  LAMINA_NO_Q8K_AVX2=1:
-// ggml's on any CPU.
+// iq_avx2.cpp is compiled for AVX2.  LAMINA_NO_Q8K_AVX2=1: ggml's on any CPU.
 bool q8k_avx2(int type) {
     static const bool on = cpu_avx2_ok() && std::getenv("LAMINA_NO_Q8K_AVX2") == nullptr;
-    return on && type == GgmlType::Q8_K;
-}
-// the older CPUs' copy (iq_avx1.cpp): byte-identical like the AVX-2 one, and only where AVX2 is absent (same
-// policy as LAMINA_NO_IQ128 above; LAMINA_NO_Q8K_AVX1=1 keeps ggml's scalar reference on those CPUs).
-bool q8k_avx1(int type) {
-    static const bool on = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("LAMINA_NO_Q8K_AVX1") == nullptr;
     return on && type == GgmlType::Q8_K;
 }
 #endif
@@ -193,10 +185,6 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
         q8k_quant_avx2(x, dst, f.n_embd);
         return;
     }
-    if (q8k_avx1(f.gu_act)) {
-        q8k_quant_avx1(x, dst, f.n_embd);
-        return;
-    }
 #endif
     traits(f.gu_act)->from_float(x, dst, f.n_embd);
 }
@@ -212,10 +200,6 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 #if LAMINA_X86
     if (q8k_avx2(f.d_act)) {
         q8k_quant_avx2(h, dst, f.n_ff);
-        return;
-    }
-    if (q8k_avx1(f.d_act)) {
-        q8k_quant_avx1(h, dst, f.n_ff);
         return;
     }
 #endif
@@ -322,22 +306,9 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     // AVX-2 kernel, LAMINA_NO_IQ256 drops the AVX-2 kernel; ggml-cpu's single-token vec_dot is reached only with
     // both set (and on a CPU without AVX-512, LAMINA_NO_IQ512 changes nothing).
     static const bool avx512 = cpu_avx512_ok() && std::getenv("LAMINA_NO_IQ512") == nullptr;
-    // LAMINA_NO_IQ256 drops the AVX-2 kernel.  cpu_avx2_ok() is ALSO required: iq_avx2.cpp and kq_avx2.cpp
-    // are compiled /arch:AVX2 and use AVX2 and FMA3, so calling them on a CPU without either is an
-    // illegal instruction, not a slow path.  The gate sat next to `avx512` above, which does test
-    // cpu_avx512_ok(), and that asymmetry is what let a pre-Haswell CPU reach iq256_gu_rows.
-    // Without it this falls through to ggml-cpu's vec_dot below, which is compiled for whatever
-    // baseline the build selected (AVX1 here) and covers the same types - IQ2_XXS and IQ2_S among
-    // them.  That path loops over tokens itself, so it is correct for any `nt`, not just one.
+    // cpu_avx2_ok() as well: iq_avx2.cpp and kq_avx2.cpp are compiled /arch:AVX2 and use AVX2 and FMA3, so calling
+    // them on a CPU without either is an illegal instruction, not a slow path.
     static const bool avx2 = cpu_avx2_ok() && std::getenv("LAMINA_NO_IQ256") == nullptr;
-    // The older-CPU tier (LAMINA_ISA_FLOOR=avx builds): without it every expert on such a CPU runs on ggml-cpu's
-    // scalar _generic dots.  Only where AVX2 is absent, so a modern CPU's rounding never moves (and
-    // LAMINA_NO_IQ256=1 there still means ggml, as before).  iq_avx1.cpp is compiled for AVX and gated on
-    // cpu_avx1_ok().  Measured on an E5-2470 v2 (iq_avx1_parity --bench): 1.2-3.1x ggml's dot from two tokens on,
-    // at one token ggml's auto-vectorized generic loop matches the 128-bit kernel - so the same #152 mt_min rule
-    // as the AVX-2 kernels, and LAMINA_IQ_MT_MIN=1 takes the kernel for one token too (its rows are then
-    // independent of the drafting: iq_avx1_parity checks every width bit for bit).
-    static const bool avx1 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("LAMINA_NO_IQ128") == nullptr;
     const int mt_min = native_gu_mt_min(f.gu_type);   // #152
     // Unsloth UD-Q4_K_XL's Q4_K gate/up: the multi-token kernel is bit-exact against ggml's per-token dot (any group
     // size, no #152 rule).  Opt-in, LAMINA_KQ256=1: measured no faster in the engine (a window's expert groups hold
@@ -364,10 +335,6 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             iq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
             return;
         }
-    }
-    if (avx1 && nt >= mt_min && iq128_supported(f.gu_type)) {
-        iq128_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
-        return;
     }
 #endif
     const ggml_vec_dot_t dot = traits(f.gu_type)->vec_dot;
@@ -425,12 +392,6 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     if (cpu_avx2_ok() && nt >= mt_min && f.d_type == GgmlType::IQ4_NL && iq4nl_mt) {   // #152: the same rule as the
                                                                                        // gate/up rows
         iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
-        return;
-    }
-    // the older-CPU tier: IQ4_NL and Q2_0 down rows in 128-bit (ggml-cpu's dots for both are scalar here)
-    static const bool avx1 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("LAMINA_NO_IQ128") == nullptr;
-    if (avx1 && iq128_down_supported(f.d_type)) {
-        iq128_down_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
 #endif

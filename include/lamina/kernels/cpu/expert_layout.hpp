@@ -36,22 +36,15 @@ struct ExpertLayout {
 };
 
 /// Whether this CPU (and its OS) runs the AVX-512 kernels (F, BW, VL, VNNI, VBMI).  Probed in a
-/// file compiled without AVX-512, so asking is safe everywhere; LAMINA_FORCE_AVX2=1 answers no (for tests).
+/// file compiled without AVX-512, so asking is safe everywhere; LAMINA_FORCE_AVX2=1 and LAMINA_FORCE_ISA=avx2 answer
+/// no (tests: the second also keeps the AVX2 kernels off their AVX-VNNI forms and gathered decode).
 bool cpu_avx512_ok();
 /// Whether this CPU (and its OS) runs the AVX2 kernels (AVX, AVX2, FMA, F16C): the floor of every expert kernel
 /// (q2_avx2.cpp, iq_avx2.cpp, and ggml-cpu in the portable build).  LAMINA_FORCE_AVX2 does not change it.
 bool cpu_avx2_ok();
-/// Whether this CPU (and its OS) runs AVX (Sandy Bridge and newer): the AVX1 router dot (kq_avx1.cpp) and ggml-cpu in
-/// a LAMINA_ISA_FLOOR=avx build.  The other expert rows then run on ggml-cpu (experimental, slow).
-bool cpu_avx1_ok();
-/// LAMINA_FORCE_ISA=avx2|avx|sse caps the probes above (3 = no cap, 2 = AVX2, 1 = AVX, 0 = SSE4.2), so the older-CPU
-/// paths run on any PC: tests and the experimental builds' checks.  ggml-cpu keeps what it was compiled for.
-int cpu_isa_cap();
-/// The experimental older-CPU build this engine is ("avx", "sse4.2"), or "" for the normal build (AVX2 floor).
-const char* isa_floor_build();
-/// What this build needs of the CPU and this one (with its OS) lacks: "AVX2 (with FMA and F16C)", or an older-CPU
-/// build's "AVX" or "SSE4.2"; nullptr when it has it all, and on arm64. The CPU's own answer: LAMINA_FORCE_ISA does
-/// not cap it. The programs ask it before anything else of theirs runs (src/platform/cpu_floor.cpp).
+/// What this build needs of the CPU and this one (with its OS) lacks: "AVX2 (with FMA and F16C)"; nullptr when it has
+/// it, and on arm64. The CPU's own answer: LAMINA_FORCE_ISA does not cap it. The programs ask it before anything else
+/// of theirs runs (src/platform/cpu_floor.cpp).
 const char* cpu_floor_missing();
 /// LAMINA_IQ256_GATHER, the AVX-2 i-quant kernels' gathered grid decode (iq_avx2.cpp): -1 unset (auto, see
 /// cpu_gather_fast_here), 0 the scalar decode on every core, 1 the gathered one on every core.
@@ -59,15 +52,14 @@ int iq256_gather_setting();
 /// Whether this CPU's performance cores gather the IQ grid entries faster than they assemble them from scalar loads:
 /// an Intel CPU with AVX-VNNI, i.e. Alder Lake / Sapphire Rapids or newer, and not one of the E-core-only parts.
 /// The older Intel cores gather slowly (Haswell, Broadwell) or under the Downfall (GDS) microcode (Skylake to Tiger
-/// Lake), AMD Zen 2/3 gather slowly, and Zen 4/5 run the AVX-512 kernels.  LAMINA_FORCE_ISA answers no.
+/// Lake), AMD Zen 2/3 gather slowly, and Zen 4/5 run the AVX-512 kernels.  LAMINA_FORCE_ISA=avx2 answers no.
 bool cpu_gather_fast();
 /// cpu_gather_fast() and the CALLING THREAD runs on a performance core: CPUID 1Ah core type 40h on a hybrid CPU (its
 /// E-cores, 20h, gather slower than they assemble).  Probed once per thread: the pool pins each worker to one core.
 bool cpu_gather_fast_here();
 /// Whether the AVX-2 expert kernels take their AVX-VNNI forms (vpdpwssd / vpdpbusd: Alder Lake, Sapphire Rapids and
-/// later, P- and E-cores alike; the same integer sums): cpu_avx2_ok() and CPUID 7.1:EAX[4], not capped by
-/// LAMINA_FORCE_ISA, and not an older-CPU build (LAMINA_ISA_FLOOR, which stays on its floor and AVX2).
-/// LAMINA_NO_AVXVNNI=1 answers no.
+/// later, P- and E-cores alike; the same integer sums): cpu_avx2_ok() and CPUID 7.1:EAX[4].  LAMINA_NO_AVXVNNI=1 and
+/// LAMINA_FORCE_ISA=avx2 answer no.
 bool cpu_avxvnni_ok();
 /// Whether this CPU has MONITORX / MWAITX (AMD: CPUID 8000_0001h ECX[29]; user-mode instructions, nothing asked of
 /// the OS): the pool's parked workers wait in them (pool.hpp).  LAMINA_NO_MWAITX=1 answers no.
@@ -77,12 +69,10 @@ bool cpu_mwaitx_ok();
 /// has no MWAITX (pool.hpp).  LAMINA_NO_UMWAIT=1 answers no.
 bool cpu_waitpkg_ok();
 /// Whether a native pack's matrices of this ggml type and input width `n_in` run on Lamina's own Q2_0 kernels
-/// (q2_rows_any's AVX-512, AVX2 and AVX rungs; the AVX2 and AVX rows pair 64-value blocks, so a width that is not a
-/// multiple of 128 takes ggml-cpu's dot there).  On a CPU without AVX (an older-CPU build: ggml-cpu compiled for its
-/// SSE; LAMINA_FORCE_ISA=sse) a Q2_0 layer takes ggml-cpu's own Q2_0 vec_dot like every other native type: slower,
-/// but it runs.
+/// (q2_rows_any's AVX-512 and AVX2 rows; the AVX2 rows pair 64-value blocks, so a width that is not a multiple of 128
+/// takes ggml-cpu's dot there).  On arm64 a Q2_0 layer takes ggml-cpu's own Q2_0 vec_dot like every other native type.
 inline bool q2_native_kernels(int type, int64_t n_in) {
-    return type == GgmlType::Q2_0 && cpu_avx1_ok() && (cpu_avx512_ok() || n_in % 128 == 0);
+    return type == GgmlType::Q2_0 && cpu_avx2_ok() && (cpu_avx512_ok() || n_in % 128 == 0);
 }
 /// The CPU's brand string (CPUID 0x80000002..4), for messages; "unknown" when it has none.
 std::string cpu_name();

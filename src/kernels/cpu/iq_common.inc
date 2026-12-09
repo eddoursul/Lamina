@@ -1,7 +1,7 @@
-// src/kernels/cpu/iq_common.inc - what iq_avx2.cpp and iq_avx1.cpp (its 128-bit port) share: unaligned loads, the
-// sign and high-bit tables, the prefetch distance.  Included INSIDE each file's anonymous namespace, after its own
-// includes: each file compiles it with its own /arch flags, and the anonymous namespace keeps every copy to its file
-// (an ordinary inline function would leave the linker one copy for all callers, possibly the AVX2 build's).
+// src/kernels/cpu/iq_common.inc - iq_avx2.cpp's unaligned loads, sign and high-bit tables and prefetch distance.
+// Included INSIDE the file's anonymous namespace, after its own includes: it is compiled with the file's /arch flags,
+// and the anonymous namespace keeps every copy to that file (an ordinary inline function would leave the linker one
+// copy for all callers, possibly the AVX2 build's).
 
 inline uint32_t u32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
 inline uint16_t u16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
@@ -11,10 +11,11 @@ inline uint64_t u64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); retur
 // bit k of ksigns_iq2xs[i] is set, 0x01 otherwise.  With this a whole 32-value sign vector is four scalar loads
 // and a set_epi64x - no ksigns byte packing chain and no bit_selector expansion.
 //
-// Computed at COMPILE time (constexpr), so the files have no static constructor at all.  They are compiled for
-// AVX2 (or AVX), and a runtime constructor there runs before main() on every CPU: MSVC turned its variable shift
-// into BMI2 `shlx` (#391, demetree: strata.exe exited 0xC000001D before printing anything on a Sandy Bridge Xeon)
-// and GCC vectorised the loop into AVX2 (`vpbroadcastb`, found on an AVX-only Xeon E5 by the Strata_Dirigo fork).
+// Computed at COMPILE time (constexpr), so the file has no static constructor at all.  It is compiled for AVX2, and
+// a runtime constructor there would run before main() on every CPU, ahead of the check that refuses one without AVX2:
+// MSVC turned its variable shift into BMI2 `shlx` (#391, demetree: strata.exe exited 0xC000001D before printing
+// anything on a Sandy Bridge Xeon) and GCC vectorised the loop into AVX2 (`vpbroadcastb`, found on an AVX-only Xeon E5
+// by the Strata_Dirigo fork).
 // ksigns_iq2xs[i] is i's 7 bits plus an even-parity bit 7 (ggml-common.h); a const array is not usable in a
 // constant expression, so the byte is derived the same way here, and native_expert_parity checks these kernels
 // against ggml-cpu's.

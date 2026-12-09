@@ -1,6 +1,6 @@
 // include/lamina/kernels/cpu/expert.hpp - the CPU's Q2_0 arithmetic: Flash-Next's expert geometry and the Q2_0 blob
 // layout (the draft layer's experts), the planar quantized activation (`ActQ`), and the Q2_0 rows in the GGUF block
-// layout on AVX-512, AVX2 and AVX.
+// layout on AVX-512 and AVX2.
 //
 // The AVX-512 rows rest on three choices: `vpdpbusd` (AVX512-VNNI), four int8 products an instruction;
 // `vpmultishiftqb` (AVX512-VBMI), which unpacks the 2-bit codes eight at a time (its argument order: expert.cpp's
@@ -55,11 +55,10 @@ struct ActQ {
     int32_t sum[MAXC];
     float hx[MAXC];
     int nchunks;
-    /// The "bit-plane" image of `q` (src/kernels/cpu/q2_avx2.cpp explains it), filled by `act_quant_avx2` and
-    /// `act_quant_avx1` and read by their rows.  Per pair p of
-    /// 64-value blocks: `qp[128p + 32k + 16h + i] = q[128p + 64h + 4i + k]`,
-    /// `psum[8p + 4h + m]` = the sum of q[128p + 64h + 16m ..
-    /// + 16), `pscale[8p + 2c + e] = scale[4p + c]`.  `bp_pairs` is 0 when the image is absent (n % 128 != 0).
+    /// The "bit-plane" image of `q` (src/kernels/cpu/q2_avx2.cpp explains it), filled by `act_quant_avx2` and read
+    /// by its rows.  Per pair p of 64-value blocks: `qp[128p + 32k + 16h + i] = q[128p + 64h + 4i + k]`,
+    /// `psum[8p + 4h + m]` = the sum of q[128p + 64h + 16m .. + 16), `pscale[8p + 2c + e] = scale[4p + c]`.
+    /// `bp_pairs` is 0 when the image is absent (n % 128 != 0).
     alignas(32) int8_t qp[H];
     alignas(32) int32_t psum[H / 16];
     alignas(32) float pscale[H / 16];
@@ -85,11 +84,5 @@ void q2_0_gguf_rows_multi(const uint8_t* w, size_t row_bytes, int nblocks, const
 void q2_0_gguf_rows_multi_avx2(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                                float* const* out, int r0, int r1);
 void act_quant_avx2(const float* x, int n, ActQ& a);
-/// The same for CPUs with AVX but no AVX2 (src/kernels/cpu/q2_avx1.cpp, the third rung of q2_rows_any /
-/// act_quant_any, issue #1699): same arithmetic, 128-bit integer lanes, mul+add instead of FMA (last bits),
-/// software fp16 conversion.  Called only behind cpu_avx1_ok() && !cpu_avx2_ok().
-void q2_0_gguf_rows_multi_avx1(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
-                               float* const* out, int r0, int r1);
-void act_quant_avx1(const float* x, int n, ActQ& a);
 
 }   // namespace lamina::kernels::cpu

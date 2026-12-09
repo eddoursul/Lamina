@@ -1,7 +1,6 @@
-// src/kernels/cpu/iq_rows.inc - the row loops of iq_avx512.cpp and iq_avx1.cpp over the file's own row_dot<TY, NT>:
-// gate/up rows to SwiGLU (gu_rows, gu_rows_nt for 1-8 tokens) and plain rows (dot_rows).  Included INSIDE each file's
-// anonymous namespace, after its row_dot: each file compiles them with its own /arch flags, and the anonymous
-// namespace keeps every instantiation to its file.
+// src/kernels/cpu/iq_rows.inc - iq_avx512.cpp's row loops over its row_dot<TY, NT>: gate/up rows to SwiGLU (gu_rows,
+// gu_rows_nt for 1-8 tokens) and plain rows (dot_rows).  Included INSIDE the file's anonymous namespace, after its
+// row_dot: they are compiled with the file's /arch flags, and the anonymous namespace keeps every instantiation to it.
 
 template <int TY, int NT>
 void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, float* const* ff,
