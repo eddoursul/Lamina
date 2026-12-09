@@ -17,7 +17,8 @@
 #include "lamina/prefill/kernels.hpp"
 
 // ------------------------------------------------------------------------------------------------ the kernels
-// (an anonymous namespace: q36_engine_kernels.cuh's kernels keep their names; what they read declared there)
+// (an anonymous namespace: q36_engine_kernels.cuh's kernels keep their names; what they read declared there, and
+// again in tests/kernels/q36k_parity.cu, which includes them too)
 namespace {
 using lamina::kernels::block128_sum;
 using lamina::kernels::gated;
