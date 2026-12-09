@@ -71,8 +71,8 @@ struct NativeFmt {
     bool q5k_fma = true;
     /// The CPU kernels of the gate/up and the down rows, which native_fmt picks by the formats, the CPU and the
     /// switches, and from how many tokens of a group they run (ggml-cpu's dot a token below that).  Trellis, Iq512
-    /// and Iq256 compute the gate/up rows' SwiGLU themselves: under another activation a trellis layer takes ggml's
-    /// dot products, an i-quant one its kernel's plain rows; Nvfp4's dot products take any activation.
+    /// and Iq256 compute the gate/up rows' SwiGLU themselves, under another activation their plain rows' dot
+    /// products; Nvfp4's dot products take any activation.
     NativeKernel gu_kernel = NativeKernel::Ggml, d_kernel = NativeKernel::Ggml;
     int gu_mt_min = 1, d_mt_min = 1;
     /// The activation types the GPU's kernels take: the vec_dot types under `exact`, else Q8_1

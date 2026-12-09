@@ -333,6 +333,31 @@ void ggml_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* x,
     }
 }
 
+// Gate and up rows [r0, r1) through a kernel's plain rows (`rows`: out[t][r] = w_r . a[t]), for an activation its
+// gate/up rows do not compute: a chunk of rows at a time, the gate dots into `ff`, the up dots beside them on the
+// stack, then `act(g, u)`
+using PlainRows = void (*)(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int);
+template <class Act>
+void plain_gu_rows(PlainRows rows, const NativeFmt& f, const uint8_t* blob, const void* const* x, int nt,
+                   float* const* ff, int r0, int r1, Act act) {
+    constexpr int kChunk = 64;
+    float ub[MAXT][kChunk];
+    float* gp[MAXT];
+    float* up[MAXT];
+    for (int c0 = r0; c0 < r1; c0 += kChunk) {
+        const int len = std::min(kChunk, r1 - c0);
+        for (int t = 0; t < nt; ++t) {
+            gp[t] = ff[t] + c0;
+            up[t] = ub[t];
+        }
+        const uint8_t* g = blob + (size_t) c0 * f.gu_row;
+        rows(f.gu_type, g, f.gu_row, (int) f.n_embd, x, nt, gp, 0, len);
+        rows(f.gu_type, g + f.up_off, f.gu_row, (int) f.n_embd, x, nt, up, 0, len);
+        for (int t = 0; t < nt; ++t)
+            for (int r = 0; r < len; ++r) gp[t][r] = act(gp[t][r], ub[t][r]);
+    }
+}
+
 #if LAMINA_X86
 // The same through nvfp4_avx2.cpp's dot products of several tokens (at most MAXT: the entries' check_group): each row
 // decoded once for them, every token's bits ggml's
@@ -357,47 +382,25 @@ void nvfp4_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* x,
         for (int t = 0; t < nt; ++t) out[t][r] = s[t];
     }
 }
-
-// The same through the i-quant kernels' plain rows (iq512_rows, iq256_rows), for an activation their gate/up rows do
-// not compute: a chunk of rows at a time, the gate dots into `ff`, the up dots beside them on the stack
-template <class Act>
-void iq_gu_dots(const NativeFmt& f, const uint8_t* blob, const void* const* x, int nt, float* const* ff, int r0, int r1,
-                Act act) {
-    constexpr int kChunk = 64;
-    const auto rows = f.gu_kernel == NativeKernel::Iq512 ? iq512_rows : iq256_rows;
-    float ub[MAXT][kChunk];
-    float* gp[MAXT];
-    float* up[MAXT];
-    for (int c0 = r0; c0 < r1; c0 += kChunk) {
-        const int len = std::min(kChunk, r1 - c0);
-        for (int t = 0; t < nt; ++t) {
-            gp[t] = ff[t] + c0;
-            up[t] = ub[t];
-        }
-        const uint8_t* g = blob + (size_t) c0 * f.gu_row;
-        rows(f.gu_type, g, f.gu_row, (int) f.n_embd, x, nt, gp, 0, len);
-        rows(f.gu_type, g + f.up_off, f.gu_row, (int) f.n_embd, x, nt, up, 0, len);
-        for (int t = 0; t < nt; ++t)
-            for (int r = 0; r < len; ++r) gp[t][r] = act(gp[t][r], ub[t][r]);
-    }
-}
 #endif
 
 // Gate and up rows [r0, r1) through the layer's dot products, then `act(g, u)`: from gu_mt_min tokens the layer's
-// kernel's for a group (NVFP4's, ggml's bits; the i-quant kernels'), else ggml-cpu's a token
+// kernel's for a group (the trellis and i-quant kernels' plain rows; NVFP4's, ggml's bits), else ggml-cpu's a token
+// (which has no dot product for the trellis types: their kernel takes every group)
 template <class Act>
 void dot_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* x, int nt, float* const* ff, int r0,
                  int r1, Act act) {
-#if LAMINA_X86
     if (nt >= f.gu_mt_min) {
         switch (f.gu_kernel) {
+            case NativeKernel::Trellis: plain_gu_rows(tq_rows, f, blob, x, nt, ff, r0, r1, act); return;
+#if LAMINA_X86
             case NativeKernel::Nvfp4: nvfp4_gu_rows(f, blob, x, nt, ff, r0, r1, act); return;
-            case NativeKernel::Iq512:
-            case NativeKernel::Iq256: iq_gu_dots(f, blob, x, nt, ff, r0, r1, act); return;
+            case NativeKernel::Iq512: plain_gu_rows(iq512_rows, f, blob, x, nt, ff, r0, r1, act); return;
+            case NativeKernel::Iq256: plain_gu_rows(iq256_rows, f, blob, x, nt, ff, r0, r1, act); return;
+#endif
             default: break;
         }
     }
-#endif
     ggml_gu_rows(f, blob, x, nt, ff, r0, r1, act);
 }
 }   // namespace
