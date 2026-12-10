@@ -426,7 +426,12 @@ __launch_bounds__(TM* F::UPT * 32) __global__ void native_mma_jobs_kernel(Jobs j
     mma_rows<F, TM, ST>(j.w[k], j.a[k], j.y[k], n_in, j.n_out[k], ncols, (int) blockIdx.x);
 }
 
-template <class F, int TM, int ST> constexpr int smem_of() { return ST * 16 * TM * F::PITCH + F::UPT * TM * 512; }
+// The dynamic shared memory of TM tiles in ST stages: within the default 48 KB, no opt-in attribute to set
+template <class F, int TM, int ST> constexpr int smem_of() {
+    constexpr int bytes = ST * 16 * TM * F::PITCH + F::UPT * TM * 512;
+    static_assert(bytes <= 48 * 1024, "within the default dynamic shared memory");
+    return bytes;
+}
 
 // The current card's SMs and the CTAs an SM holds of F's 1-tile, 2-stage kernel and its held one (per device: a split
 // runs these on two)
@@ -468,7 +473,6 @@ template <class F> bool held_pays(int ctas) {
 template <class F, int TM, int ST>
 void launch(const void* w, const Acts& a, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     constexpr int smem = smem_of<F, TM, ST>();
-    static_assert(smem <= 48 * 1024, "within the default dynamic shared memory");
     const int ctas = (n_out + 16 * TM - 1) / (16 * TM);
     if constexpr (TM == 1 && ST == 2) {
         if (held_pays<F>(ctas)) {
@@ -539,8 +543,7 @@ bool native_mma(int ggml_type, const void* weights, const void* x_il, float* y, 
 }
 
 bool native_mma_q8_0(const MmaJob* jobs, int n_jobs, int n_in, int ncols, void* stream) {
-    constexpr int TM = 1, ST = 2, smem = ST * 16 * TM * Q80::PITCH + Q80::UPT * TM * 512;
-    static_assert(smem <= 48 * 1024, "within the default dynamic shared memory");
+    constexpr int TM = 1, ST = 2, smem = smem_of<Q80, TM, ST>();
     if (jobs == nullptr || ncols < 2 || ncols > kMmvqMaxCols || n_jobs < 1 || n_jobs > kMmaJobs || n_in <= 0 ||
         n_in % (Q80::SB * Q80::VALUES) != 0)
         return false;
