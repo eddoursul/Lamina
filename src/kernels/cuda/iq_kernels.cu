@@ -1110,6 +1110,9 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
 }
 
 void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
+    if (n_cols % 32 != 0) {   // a block's 32 values from one row, a warp's full-mask shuffles
+        refuse("quantize_q8_1_rows: rows of %lld values, not whole blocks of 32", (long long) n_cols);
+    }
     const long long n = (long long) n_rows * n_cols;
     if (n <= 0) return;
     quantize_q8_1_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
@@ -1124,6 +1127,10 @@ void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y,
     X(GgmlType::IQ3_S) X(GgmlType::IQ2_S) X(GgmlType::IQ1_M) X(GgmlType::MXFP4) X(GgmlType::NVFP4) LAMINA_TQP_FMTS(X)
 // clang-format on
 void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    const int qk = fmt_qk(t);
+    if (qk <= 0 || n_in <= 0 || n_in % qk != 0 || n_out <= 0 || ncols < 1) {
+        refuse("iq_mmvq: type %d over %d x %d values, %d columns", t, n_out, n_in, ncols);
+    }
     const dim3 grid((unsigned) ((n_out + 3) / 4)), block(32, 4);
     const size_t rb = iq_row_bytes(t, n_in);
     cudaStream_t s = (cudaStream_t) stream;
@@ -1176,9 +1183,10 @@ void iq_mmvq_il(int t, const void* w, const void* x_q8_1, const void* x_il, floa
 }
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream) {
-    if (n % 256 != 0 || !is_iq(t)) {
+    if (n < 0 || n % 256 != 0 || !is_iq(t)) {
         refuse("iq_dequant_f16: bad arguments");
     }
+    if (n == 0) return;
     dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst);
     check("iq_dequant_f16");
 }
@@ -1210,9 +1218,10 @@ void iq_embed_rows(int t, const void* table, size_t row_bytes, int64_t n_rows, c
 }
 
 void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {
-    if (n % 256 != 0 || !is_iq(t)) {
+    if (n < 0 || n % 256 != 0 || !is_iq(t)) {
         refuse("iq_dequant_f32: bad arguments");
     }
+    if (n == 0) return;
     dequant_flat_kernel<float><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, dst);
     check("iq_dequant_f32");
 }
@@ -1320,6 +1329,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            int64_t cap_entries, const void* x_q8_1, int64_t x_stride, void* scratch, float* out,
                            void* stream) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
+    // the activations: q8_1 throughout, or a pair of --expert-math exact's kernels (SwiGLU, no per-expert scales)
+    const bool q8_1 = L.gu_act == GgmlType::Q8_1 && L.d_act == GgmlType::Q8_1;
+    if (!q8_1 &&
+        (!native_expert_exact_supported(L.gu_type, L.d_type, L.gu_act, L.d_act) || L.act != 0 || L.scale_off != 0)) {
+        refuse("native_expert_grouped: activations %d / %d over types %d / %d (act %d) have no kernels", L.gu_act,
+               L.d_act, L.gu_type, L.d_type, L.act);
+    }
     if (L.n_ff % 32 != 0 || L.n_embd % (DOWN_WARPS * DOWN_ROWS) != 0) {
         refuse("native_expert_grouped: n_ff %lld / n_embd %lld do not divide into the kernels' rows",
                (long long) L.n_ff, (long long) L.n_embd);

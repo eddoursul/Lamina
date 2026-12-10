@@ -388,9 +388,10 @@ void verify_router(const VerifyRouterArgs& a, void* stream) {
                                     "multiple of 512, and buffers");
     if ((a.xk_out != nullptr &&
          (a.xq1 == nullptr || a.xk_stride < (a.n_embd / 256 * kQ8KBytes + 15) / 16 * 16 || a.xk_stride % 16)) ||
-        (a.xq1_out != nullptr && a.xq1 == nullptr))
+        (a.xq1_out != nullptr && a.xq1 == nullptr) || (a.x_out != nullptr && a.x_rows != nullptr))
         throw std::invalid_argument("verify_router: the Q8_K and mapped q8_1 rows come with the q8_1 rows, the Q8_K "
-                                    "rows a multiple of 16 bytes apart and at least a row's");
+                                    "rows a multiple of 16 bytes apart and at least a row's; no mapped copy of x "
+                                    "beside rotated rows");
     const auto st = static_cast<cudaStream_t>(stream);
     const int n_copy = a.xq1 != nullptr     ? a.n_tok * ((a.n_embd / 256 + kGroup - 1) / kGroup)
                        : a.x_out != nullptr ? (a.n_tok * a.n_embd / 4 + VR_THREADS - 1) / VR_THREADS

@@ -37,8 +37,10 @@ gdn_seq_kernel(float* state, const float* q, const float* k, const float* v, int
         v += (size_t) r * stride;
         gate += (size_t) r * h_v;
         beta += (size_t) r * h_v;
-        z += (size_t) r * h_v * S;
-        if (y) y += (size_t) r * h_v * S;
+        if (y) {
+            y += (size_t) r * h_v * S;
+            z += (size_t) r * h_v * S;
+        }
     }
     __shared__ float sk[S], sq[S];
     __shared__ float red_kv[RG][S];
@@ -99,8 +101,8 @@ void fused_gdn_seq(float* state, const float* q, const float* k, const float* v,
                    const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int T,
                    bool write, bool silu, void* stream, int groups, float* const* state_tab, const int32_t* slot_rows,
                    const int32_t* grow0, const int32_t* gcnt) {
-    if ((!state && !state_tab) || !q || !k || !v || !gate || !beta || (y && (!z || !gamma)) || h_k <= 0 || h_v <= 0 ||
-        h_v % h_k || T < 0 || groups < 1) {
+    if ((!state && !state_tab) || (state_tab && !slot_rows) || (groups > 1 && !state_tab) || !q || !k || !v || !gate ||
+        !beta || (y && (!z || !gamma)) || h_k <= 0 || h_v <= 0 || h_v % h_k || T < 0 || groups < 1) {
         refuse("fused_gdn_seq: invalid arguments");
     }
     const dim3 grid((unsigned) h_v, (unsigned) groups);

@@ -5,6 +5,7 @@
 // well under a second; no device: skipped (77).
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/dequant_f16.hpp"
+#include "lamina/kernels/draft_proxy.hpp"
 #include "lamina/kernels/fused_gdn.hpp"
 #include "lamina/kernels/fused_gr.hpp"
 #include "lamina/kernels/gemm.hpp"
@@ -12,6 +13,7 @@
 #include "lamina/kernels/mapped_copy.hpp"
 #include "lamina/kernels/native_mma.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
+#include "lamina/kernels/native_router.hpp"
 #include "lamina/kernels/nvfp4_gemm.hpp"
 #include "lamina/kernels/quantize_act.hpp"
 #include "lamina/kernels/s2_expert_grouped.hpp"
@@ -95,6 +97,7 @@ int main() {
     penalized.penalty_last_n = 64;   // with no history
     K::SamplerParams greedy;
     greedy.greedy = true;
+    float* const* tab = reinterpret_cast<float* const*>(bytes);   // a state table (refused before it is read)
     const Case refused[] = {
         {"copy_from_mapped_multi, 9 copies", [&] { K::copy_from_mapped_multi(nullptr, 9, s); }},
         {"doorbell_publish, k 1025", [&] { K::doorbell_publish(buf, ids, buf, 1, 1025, buf, ids, buf, nullptr, s); }},
@@ -107,6 +110,25 @@ int main() {
         {"sample_tokens, a penalty without history",
          [&] { K::sample_tokens(buf, 1, 16, nullptr, 0, penalized, ids, s); }},
         {"iq_mmvq, no such type", [&] { K::iq_mmvq(kBadType, bytes, bytes, buf, 256, 4, 1, s); }},
+        {"iq_mmvq, 100 values", [&] { K::iq_mmvq(lamina::GgmlType::IQ3_S, bytes, bytes, buf, 100, 4, 1, s); }},
+        {"iq_mmvq, no rows", [&] { K::iq_mmvq(lamina::GgmlType::IQ3_S, bytes, bytes, buf, 256, 0, 1, s); }},
+        {"quantize_q8_1_rows, rows of 100", [&] { K::quantize_q8_1_rows(buf, 2, 100, bytes, s); }},
+        {"draft_proxy_top1, Q4_K rows",
+         [&] { K::draft_proxy_top1(lamina::GgmlType::Q4_K, bytes, bytes, bytes, 1, nullptr, ids, buf, bytes, s, 0); }},
+        {"native_expert_grouped, a Q8_0 hidden under q8_1 gate/up",
+         [&] {
+             const K::NativeExpertLayout L =
+                 K::native_expert_layout(lamina::GgmlType::Q4_K, lamina::GgmlType::Q8_0, 2048, 512,
+                                         lamina::GgmlType::Q8_1, lamina::GgmlType::Q8_0);
+             K::native_expert_grouped(L, nullptr, ids, ids, ids, ids, 1, 1, bytes, 2048 / 32 * 36, bytes, buf, s);
+         }},
+        {"native_expert_grouped, exact with Inkling 2's activation",
+         [&] {
+             K::NativeExpertLayout L = K::native_expert_layout(lamina::GgmlType::Q4_K, lamina::GgmlType::Q8_0, 2048,
+                                                               512, lamina::GgmlType::Q8_K, lamina::GgmlType::Q8_0);
+             L.act = 1;
+             K::native_expert_grouped(L, nullptr, ids, ids, ids, ids, 1, 1, bytes, 2048, bytes, buf, s);
+         }},
         {"iq_dequant_f16, 100 values",
          [&] { K::iq_dequant_f16(lamina::GgmlType::IQ4_NL, bytes, 100, (uint16_t*) bytes, s); }},
         {"dequant_f16, no such type", [&] { K::dequant_f16(kBadType, bytes, 0, 1, 256, (uint16_t*) bytes, s); }},
@@ -114,6 +136,32 @@ int main() {
          [&] {
              K::fused_gdn_seq(nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr, nullptr, 0.0f, nullptr,
                               1, 1, 1, false, false, s);
+         }},
+        {"fused_gdn_seq, two groups without a state table",
+         [&] {
+             K::fused_gdn_seq(buf, buf, buf, buf, 0, buf, buf, nullptr, nullptr, 0.0f, nullptr, 1, 1, 1, false, false,
+                              s, 2);
+         }},
+        {"fused_gdn_seq, a state table without slot rows",
+         [&] {
+             K::fused_gdn_seq(nullptr, buf, buf, buf, 0, buf, buf, nullptr, nullptr, 0.0f, nullptr, 1, 1, 1, false,
+                              false, s, 1, tab);
+         }},
+        {"verify_router, a mapped copy of x beside rotated rows",
+         [&] {
+             K::VerifyRouterArgs a;
+             a.x = a.x_rows = buf;
+             a.w = (const uint16_t*) bytes;
+             a.logits = a.weights = buf;
+             a.ids = ids;
+             a.x_out = buf;
+             a.xq1 = bytes;
+             a.seq = (uint32_t*) ids;
+             a.counter = (unsigned*) ids;
+             a.n_tok = 1;
+             a.n_embd = 512;
+             a.n_expert = 512;
+             K::verify_router(a, s);
          }},
         {"fused_gr_read_multi, no tokens", [&] { K::fused_gr_read_multi(nullptr, 0, buf, s); }},
         {"moe_group_resident, no entries",
@@ -177,6 +225,8 @@ int main() {
              K::gdn_ab_multi(buf, (const uint16_t*) bytes, (const uint16_t*) bytes, buf, buf, buf, buf, 8, 0, 1, s);
          }},
         {"prefill rope, 0 tokens", [&] { lamina::prefill::rope(buf, 0, 1, 256, 256, 0, K::RopeScaling{}, s); }},
+        {"iq_dequant_f16, 0 values",
+         [&] { K::iq_dequant_f16(lamina::GgmlType::IQ4_NL, bytes, 0, (uint16_t*) bytes, s); }},
     };
     for (const Case& c : empty) {
         std::string what = "returned";
