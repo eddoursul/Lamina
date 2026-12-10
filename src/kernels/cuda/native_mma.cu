@@ -16,6 +16,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "q8_1_il.cuh"
+#include "vecdotq.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -93,11 +94,6 @@ template <int NK> struct Pre {
 // ql[64h + 32(q & 1) + l] >> 4(q >> 1), qh[32h + l] >> 2q, scale 8h + 2q + l/16; q8_1 block 8b + 4h + q, byte l.
 // A stage holds 2 blocks, the second 2 bytes off its first one's word parity (rows of 4-byte multiples). Unit u: block
 // u >> 1's h = u & 1: 8 mma (q x the 32 values' two halves), each q8_1 block's halves added in integers.
-// 4 bytes of 6-bit values v (0..63) as int8 v - 32: bit 7 set, 32 subtracted, bit 7 flipped (no borrow across bytes)
-__device__ __forceinline__ int q6(int lo4, int hi2) {
-    const int v = (lo4 & 0x0f0f0f0f) | (hi2 & 0x30303030) | (int) 0x80808080;
-    return (v - 0x20202020) ^ (int) 0x80808080;
-}
 struct Q6K {
     static constexpr int VALUES = 256, BLOCK = 210, SB = 2, UPT = 4, NK = 4;
     static constexpr int PITCH = 432;   // 420 bytes + a shift of up to 12, at 108 words (12 mod 32: no conflicts)
@@ -129,8 +125,8 @@ struct Q6K {
 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
                     const int l = (q & 1) ? lb[r][hf] : la[r][hf];
-                    a[r] =
-                        q6((q >> 1) ? l >> 4 : l, (2 * q <= 4) ? qh[r][hf] << (4 - 2 * q) : qh[r][hf] >> (2 * q - 4));
+                    const int hi = (2 * q <= 4) ? qh[r][hf] << (4 - 2 * q) : qh[r][hf] >> (2 * q - 4);
+                    a[r] = lamina_q6_quants(((q >> 1) ? l >> 4 : l) & 0x0f0f0f0f, hi & 0x30303030);   // v - 32
                 }
                 c[hf][0] = c[hf][1] = c[hf][2] = c[hf][3] = 0;
                 mma16(c[hf], a[0], a[1], x.b[q][hf]);
@@ -244,19 +240,6 @@ template <bool Q5> struct QK {
 // d (half), scales_h (u16), scales_l[4], qs[128]: sub-block ib of 32 (q8_1 block 8b + ib), values 32ib + l from
 // qs[16ib + l % 16], the low nibble below 16 and the high one above, through the IQ4 codebook; its 6-bit scale - 32.
 // A stage holds 2 blocks; unit u: block u >> 1's sub-blocks 4(u & 1) .. + 3.
-__device__ __align__(4) int8_t mma_iq4_values[16] = LAMINA_IQ4NL_VALUES;
-__device__ __forceinline__ int2 iq4_lookup(int q4, const uint32_t (&tb)[4]) {   // the low nibbles', the high ones'
-    uint32_t tmp[2];
-    const uint32_t sel = 0x32103210 | ((q4 & 0x88888888) >> 1);
-#pragma unroll
-    for (uint32_t i = 0; i < 2; ++i) {
-        const uint32_t shift = 16 * i;
-        const uint32_t low = __byte_perm(tb[0], tb[1], q4 >> shift);
-        const uint32_t high = __byte_perm(tb[2], tb[3], q4 >> shift);
-        tmp[i] = __byte_perm(low, high, sel >> shift);
-    }
-    return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
-}
 struct IQ4XS {
     static constexpr int VALUES = 256, BLOCK = 136, SB = 2, UPT = 4, NK = 4;
     static constexpr int PITCH = 272;   // 68 words (4 mod 32)
@@ -265,7 +248,7 @@ struct IQ4XS {
                                                 float (&acc)[4]) {
         const uint8_t* p[2] = {r0 + 136 * (u >> 1), r1 + 136 * (u >> 1)};
         const int ib0 = 4 * (u & 1);
-        const uint32_t* t32 = reinterpret_cast<const uint32_t*>(mma_iq4_values);
+        const uint32_t* t32 = reinterpret_cast<const uint32_t*>(kIq4nlValues);
         const uint32_t tb[4] = {t32[0], t32[1], t32[2], t32[3]};
         int2 v[2][4];
         int ls[2][4];
