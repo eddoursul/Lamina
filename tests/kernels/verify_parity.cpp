@@ -582,12 +582,22 @@ int test_router_rows(std::mt19937& rng, cudaStream_t s, int N = 2560, int NE = 5
     check(cudaHostGetDevicePointer((void**) &m_seq, h_seq, 0), "mapped");
     int bad = 0;
     for (int n_tok = 1; n_tok <= 8; ++n_tok) {
-        for (int rep = 0; rep < 4; ++rep) {
+        for (int rep = 0; rep < 5; ++rep) {
             std::vector<float> x((size_t) n_tok * N);
             for (auto& v : x) v = rng() % 32 == 0 ? edgy(rng) : std::normal_distribution<float>(0.0f, 1.0f)(rng);
             if (rep == 1) std::fill(x.begin(), x.begin() + 256, 0.0f);   // a zero block (and eight q8_1 ones)
-            if (rep == 2) {                                              // the largest magnitude twice, in two
-                                                                         // warps and in one: the first one counts
+            if (rep == 4) {   // NaN (the GPU's, every payload bit): out of its block's maximum; a q8_1 block of NaN
+                              // alone
+                float nan_pos, nan_neg;
+                const uint32_t pos = 0x7fffffffu, neg = 0xffffffffu;
+                std::memcpy(&nan_pos, &pos, 4);
+                std::memcpy(&nan_neg, &neg, 4);
+                x[3] = nan_pos;
+                x[256 + 40] = nan_neg;
+                std::fill(x.begin() + 512, x.begin() + 544, nan_pos);
+            }
+            if (rep == 2) {   // the largest magnitude twice, in two
+                              // warps and in one: the first one counts
                 x[7] = 5e4f;
                 x[40] = -5e4f;
                 x[256 + 3] = -6e4f;
@@ -626,13 +636,16 @@ int test_router_rows(std::mt19937& rng, cudaStream_t s, int N = 2560, int NE = 5
                 std::fprintf(stderr, "router_rows: n_tok %d rep %d: the q8_1 rows differ\n", n_tok, rep);
                 ++b;
             }
-            for (size_t i = 0; i < ref.size(); i += 36)   // every scale and sum a finite half
+            for (size_t i = 0; i < ref.size(); i += 36) {   // every scale and sum a finite half (a block of NaN alone:
+                const float* xb = x.data() + i / 36 * 32;   // NaN, fmaxf's maximum)
+                if (std::all_of(xb, xb + 32, [](float v) { return std::isnan(v); })) continue;
                 if ((ref[i + 1] & 0x7c) == 0x7c || (ref[i + 3] & 0x7c) == 0x7c) {
                     std::fprintf(stderr, "router_rows: n_tok %d rep %d: q8_1 block %zu's scale or sum is not finite\n",
                                  n_tok, rep, i / 36);
                     ++b;
                     break;
                 }
+            }
             for (int t = 0; t < n_tok && rep != 3; ++t) {
                 std::vector<uint8_t> want(lamina::kernels::cpu::kNativeActBytes, 0);
                 lamina::kernels::cpu::native_quant_act(f, x.data() + (size_t) t * N, want.data());
@@ -704,7 +717,7 @@ int test_router_rows(std::mt19937& rng, cudaStream_t s, int N = 2560, int NE = 5
     std::printf("router_rows (rows of %d): %s\n", N,
                 bad ? "MISMATCH"
                     : "the q8_1 rows bitwise quantize_q8_1_rows', the Q8_K rows ggml's, the float "
-                      "copy the input (1-8 tokens, denormals, zero blocks, tied maxima; scales "
+                      "copy the input (1-8 tokens, denormals, zero blocks, tied maxima, NaN; scales "
                       "and sums past 65504 held finite; a sweep of 409,600 blocks)");
     return bad;
 }

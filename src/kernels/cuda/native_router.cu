@@ -179,13 +179,17 @@ __device__ __forceinline__ void quantize_rows(const VerifyRouterArgs& a, int b) 
 #pragma unroll
     for (int j = 0; j < kGroup; ++j) {
         if (j >= ns) break;
-        const unsigned ax = __float_as_uint(x[j]) & 0x7fffffffu;   // |x|, ordered as an integer
-        // q8_1 (q8_1_warp_block): d = amax / 127, q = round(x / d), both divisions approximate; the sum d times the
-        // codes'
+        // |x|, ordered as an integer: a NaN 0, dropped from the maximum as fmaxf (q8_1) and `ax > amax` (Q8_K) drop it
+        const unsigned bits = __float_as_uint(x[j]) & 0x7fffffffu;
+        const bool nan = bits > 0x7f800000u;
+        const unsigned ax = nan ? 0u : bits;
+        // q8_1 (q8_1_warp_block): d = amax / 127 (a block of NaN alone: NaN, fmaxf's), q = round(x / d), both
+        // divisions approximate, a NaN's code 0 (the conversion's); the sum d times the codes'
         const unsigned amax = __reduce_max_sync(0xffffffffu, ax);
-        const float d = q8_1_finite(div_approx(__uint_as_float(amax), 127.0f));   // #606: q8_1_finite.hpp
+        const float famax = __all_sync(0xffffffffu, nan) ? __uint_as_float(0x7fffffffu) : __uint_as_float(amax);
+        const float d = q8_1_finite(div_approx(famax, 127.0f));   // #606: q8_1_finite.hpp
         float q = 0.0f;
-        if (amax != 0u) {   // roundf: half away from zero
+        if (amax != 0u && !nan) {   // roundf: half away from zero
             const float v = div_approx(x[j], d), r = truncf(v);
             q = fminf(fmaxf(fabsf(v - r) >= 0.5f ? r + copysignf(1.0f, v) : r, -127.0f), 127.0f);
         }
