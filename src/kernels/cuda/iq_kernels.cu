@@ -504,10 +504,22 @@ bool rtx50() { return device_cc("native_expert_grouped") >= kCcRtx50; }
 /// The entries a pass of the interleaved kernels on the current card: 4, and 2 on an RTX 50 (see above)
 int il_pass() { return rtx50() ? 2 : 4; }
 
+// The decoded-once kernels' widths: Flash-Next's (n_embd 2560, n_ff 640) for every layout, Qwen4-35B-A3B's (2048, 512)
+// where the layout asks for them (NativeExpertLayout::shape_rows)
+constexpr lamina::core::ModelGeometry kSubWide = lamina::core::kCompiledShapes[lamina::core::kShapeFlashNext];
+constexpr lamina::core::ModelGeometry kSubNarrow = lamina::core::kCompiledShapes[lamina::core::kShapeQwen4A3B];
+static_assert(kSubWide.n_embd == 80 * 32 && kSubWide.n_ff == 640 && kSubNarrow.n_embd == 64 * 32 &&
+                  kSubNarrow.n_ff == 512,
+              "the decoded-once kernels' instances");
+
 // ---------------------------------------------------------------- Hadamard-folded experts (hadamard.hpp)
 // h is rotated over 128 of its n_ff values at a time, more than a block of the kernels above holds, so a layer takes
 // three kernels: the gate and up rows of 160 calls (n_embd 2560), h's floats by column; h rotated and quantized, an
-// entry's 128 values a warp; the down rows (native_down_sub_kernel).
+// entry's 128 values a warp; the down rows (native_down_sub_kernel).  At Flash-Next's widths alone, in its trellis
+// formats' calls of 16 weights; a token's q8_1 row is n_embd / 32 blocks, a down row G lanes.
+constexpr int kHadCallValues = Fmt<GgmlType::TQP5>::qk / Fmt<GgmlType::TQP5>::ipb;
+constexpr int kHadXBlocks = (int) kSubWide.n_embd / 32, kHadGuCalls = (int) kSubWide.n_embd / kHadCallValues,
+              kHadDownCalls = (int) kSubWide.n_ff / kHadCallValues, kHadDownG = 8;
 
 // The gate and up rows of h's column `col` for the NE entries from `e` on, SwiGLU into their rows of h
 template <int TG, int NE>
@@ -517,9 +529,9 @@ __device__ __forceinline__ void gu_h_pass(const uint8_t* wg, const uint8_t* wu, 
     const uint8_t* const w[2] = {wg, wu};
     const block_q8_1* x[NE];
 #pragma unroll
-    for (int c = 0; c < NE; ++c) x[c] = xq + (size_t) tok[c] * 80;
+    for (int c = 0; c < NE; ++c) x[c] = xq + (size_t) tok[c] * kHadXBlocks;
     float v[2][NE];
-    rows_sub<TG, 16, 160, 2, NE>(w, x, t, lut, v);
+    rows_sub<TG, 16, kHadGuCalls, 2, NE>(w, x, t, lut, v);
     if (t == 0)
 #pragma unroll
         for (int c = 0; c < NE; ++c) h[(size_t) c * n_ff] = swiglu_l(v[0][c], v[1][c], lim);
@@ -541,8 +553,7 @@ native_gu_h_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t
     const uint8_t* wg = (const uint8_t*) grp_ptr[g] + (size_t) col * L.gu_row;
     __builtin_assume(__isGlobal(wg));
     const uint8_t* wu = wg + L.up_off;
-    constexpr int n_ff = 640;   // native_expert_grouped takes no other
-    static_assert(n_ff == lamina::core::kCompiledGeometry.n_ff);
+    constexpr int n_ff = (int) kSubWide.n_ff;   // native_expert_grouped takes no other
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     for (int e = e0; e < e1; e += 2) {
         float* h = hf + (size_t) e * n_ff + col;
@@ -598,13 +609,6 @@ __global__ void __launch_bounds__(kHadRows * 32) hadamard_rows_kernel(const T* x
     for (int j = 0; j < 4; ++j) had_st<T>(y + r0 + j * 32 + lane, v[j]);
 }
 
-// The decoded-once kernels' widths: Flash-Next's (n_embd 2560, n_ff 640) for every layout, Qwen4-35B-A3B's (2048, 512)
-// where the layout asks for them (NativeExpertLayout::shape_rows)
-constexpr lamina::core::ModelGeometry kSubWide = lamina::core::kCompiledShapes[lamina::core::kShapeFlashNext];
-constexpr lamina::core::ModelGeometry kSubNarrow = lamina::core::kCompiledShapes[lamina::core::kShapeQwen4A3B];
-static_assert(kSubWide.n_embd == 80 * 32 && kSubWide.n_ff == 640 && kSubNarrow.n_embd == 64 * 32 &&
-                  kSubNarrow.n_ff == 512,
-              "the decoded-once kernels' instances");
 // The decoded-once kernels' formats: gate/up rows of 80 calls at n_embd 2560 (64 at 2048); down rows (n_ff 640) of
 // IQ4_NL (40 calls, 8 lanes a row; 4 or 16: 3-6% slower) and Q2_0 (20 calls, 4 lanes; 8 or 16: up to 14% slower at 8
 // tokens), at n_ff 512 32 and 16 calls on as many lanes
@@ -1371,8 +1375,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                    (long long) kSubWide.n_embd, (long long) kSubWide.n_ff);
         }
         auto* hf = (float*) ((uint8_t*) scratch + native_expert_scratch_bytes(cap_entries, L.n_ff));
-        const unsigned parts = (unsigned) (L.n_ff / 128);
-        const dim3 gs((unsigned) (L.n_embd / (DOWN_WARPS * 32 / 8)), (unsigned) cap_groups);
+        const unsigned parts = (unsigned) (L.n_ff / cpu::kHadamardBlock);
+        const dim3 gs((unsigned) (L.n_embd / (DOWN_WARPS * 32 / kHadDownG)), (unsigned) cap_groups);
         // clang-format off
 #define LAMINA_GU_H(T) case T: native_gu_h_kernel<T><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hf); break;
         switch (L.gu_type) { LAMINA_TQP_FMTS(LAMINA_GU_H) default: refuse("native_expert_grouped: folded gate/up type %d", L.gu_type); }
@@ -1384,7 +1388,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                                        n_groups, (int) L.n_ff);
         check("native_expert_grouped/rotate");
         // clang-format off
-#define LAMINA_DOWN_H(T) case T: native_down_sub_kernel<T, 8, 40><<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+#define LAMINA_DOWN_H(T) case T: native_down_sub_kernel<T, kHadDownG, kHadDownCalls><<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         switch (L.d_type) { LAMINA_TQP_FMTS(LAMINA_DOWN_H) default: refuse("native_expert_grouped: folded down type %d", L.d_type); }
 #undef LAMINA_DOWN_H
         check("native_expert_grouped/down");
