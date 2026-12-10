@@ -7,6 +7,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/f16_bits.hpp"
+#include "lamina/kernels/fast_math.cuh"
 #include "lamina/kernels/native_router.hpp"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -28,31 +29,17 @@ constexpr int kMoeOutSmallN = 2048;         // k_moe_out_small's row at most (vv
 constexpr int kMoeOutSmallThreads = 1024;   // its block
 constexpr int kMoeOutTree = 256;            // its squares' tree: k_moe_out's block, for the same bits
 
+using lamina::kernels::fdiv_fm;
+using lamina::kernels::frcp_fm;
 using lamina::kernels::q8_1_warp_block;
 using lamina::kernels::sigmoid_expf;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 
 // The shared CUDA kernels these ones replace (native_mmvq.cu, native_router.cu) are compiled with --use_fast_math
-// (CMakeLists.txt); this file is not, so on CUDA the division and the exponential they use are spelled out as the
-// instructions that flag selects (div.approx.ftz, rcp.approx.ftz, ex2.approx.ftz via __expf).
-#if defined(__CUDACC__)
-__device__ __forceinline__ float fdiv_fm(float a, float b) {
-    float r;
-    asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
-    return r;
-}
-__device__ __forceinline__ float frcp_fm(float a) {
-    float r;
-    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(a));
-    return r;
-}
+// (CMakeLists.txt); this file is not, so the division and the exponential they use are spelled out as the
+// instructions that flag selects (fast_math.cuh's; ex2.approx.ftz via __expf).
 __device__ __forceinline__ float fexp_fm(float a) { return __expf(a); }
-#else
-__device__ __forceinline__ float fdiv_fm(float a, float b) { return a / b; }
-__device__ __forceinline__ float frcp_fm(float a) { return 1.0f / a; }
-__device__ __forceinline__ float fexp_fm(float a) { return expf(a); }
-#endif
 
 /// q8_1_warp_block's division as the fast-math files have it (native_quantize_q8_1's): div.approx.ftz
 struct DivFm {

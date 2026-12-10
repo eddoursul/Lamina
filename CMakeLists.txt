@@ -559,6 +559,12 @@ if(LAMINA_ENABLE_CUDA)
   # INSIDE the test.  A test that passes by finding nothing to compare is the failure mode this project keeps
   # re-learning.
   lamina_kernel_test(kv_q8_parity tests/kernels/kv_q8_parity.cpp)
+  # q8_0_code, the q8_0 K/V cells' quantizer, bitwise against ggml-cuda's from a file of either mode: the test's own
+  # without --use_fast_math (the qwen35 path's), q8_0_code_fm.cu with it (Hy4-flash's, Inkling 2's and ggml-cuda's)
+  lamina_kernel_test(q8_0_code_test tests/kernels/q8_0_code_test.cu)
+  target_sources(q8_0_code_test PRIVATE tests/kernels/q8_0_code_fm.cu)
+  set_source_files_properties(tests/kernels/q8_0_code_fm.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+  set_tests_properties(q8_0_code_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
 
   # The control vector's kernel: against FP64, and bitwise against the writes and the norm it stands in for (synthetic)
   lamina_kernel_test(cvec_parity tests/kernels/cvec_parity.cpp LIBS lamina_prefill ARGS --selftest)
