@@ -194,9 +194,11 @@ constexpr TcLaunch kTcRun[] = {
 };
 #undef LAMINA_TC
 static_assert(sizeof kTcRun / sizeof kTcRun[0] == gp::kTcCount);
-// rows that are not 16-byte aligned: plain loads, one tile
-constexpr TcLaunch kTcPlainRun{{&run_tc<false, 2, 2, 2, 2, 32, 3, true>, &run_tc<true, 2, 2, 2, 2, 32, 3, true>},
-                               nullptr};
+// rows that are not 16-byte aligned: plain loads, gemm_plan.hpp's one instance
+template <bool HALF>
+constexpr auto kTcPlainFn = &run_tc<HALF, gp::kTcPlain.MT, gp::kTcPlain.NT, gp::kTcPlain.WM, gp::kTcPlain.WN,
+                                    gp::kTcPlain.BK, gp::kTcPlain.ST, true>;
+constexpr TcLaunch kTcPlainRun{{kTcPlainFn<false>, kTcPlainFn<true>}, nullptr};
 
 template <int GM, int GN, int TM, int TN, int ST, bool PL> void run_sg(const SgArgs& a, dim3 grid, cudaStream_t st) {
     static SmemOnce once;
@@ -214,7 +216,8 @@ constexpr SgLaunch kSgRun[] = {
 };
 #undef LAMINA_SG
 static_assert(sizeof kSgRun / sizeof kSgRun[0] == gp::kSgCount);
-constexpr SgLaunch kSgPlainRun{&run_sg<16, 16, 4, 4, 3, true>, nullptr};
+constexpr SgLaunch kSgPlainRun{
+    &run_sg<gp::kSgPlain.GM, gp::kSgPlain.GN, gp::kSgPlain.TM, gp::kSgPlain.TN, gp::kSgPlain.ST, true>, nullptr};
 
 /// A card as the driver reports it, the probe counts it and the occupancy calculator holds its instances, with the
 /// thread's capture mode relaxed meanwhile: a card's first product may come inside a graph capture
@@ -418,11 +421,12 @@ void launch_sg(const gp::SgForm& f, const SgLaunch& r, int splits, bool t_inner,
     }
 }
 
-/// Rows that take plain loads: 64 x 64 tiles, K split for a block an SM where the scratch has the room.
-int plain_splits(const gp::Card& c, int64_t T, int64_t N, int64_t K, const GemmScratch& scratch) {
+/// Rows that take plain loads: the plain instance's tiles, K split for a block an SM where the scratch has the room.
+template <class Form>
+int plain_splits(const Form& f, const gp::Card& c, int64_t T, int64_t N, int64_t K, const GemmScratch& scratch) {
     const size_t part = part_bytes(T, N);
-    const int64_t tiles = ((T + 63) / 64) * ((N + 63) / 64);
-    int z = (int) std::min<int64_t>((c.d.sms + tiles - 1) / tiles, (K + 31) / 32);
+    const int64_t tiles = ((T + f.bm() - 1) / f.bm()) * ((N + f.bn() - 1) / f.bn());
+    int z = (int) std::min<int64_t>((c.d.sms + tiles - 1) / tiles, (K + f.bk() - 1) / f.bk());
     z = (int) std::min<size_t>((size_t) z, scratch.p != nullptr && part > 0 ? scratch.bytes / part : 1);
     return std::max(1, z);
 }
@@ -530,7 +534,7 @@ void gemm16(const Gemm16& p, const GemmScratch& scratch, void* stream) {
     const gp::Card& c = card();
     const char* kind = p.bf16 ? "bf16" : "f16";
     if (!(aligned16(p.x) && aligned16(p.w) && ldx % 8 == 0 && p.K % 8 == 0)) {
-        const int z = plain_splits(c, p.T, p.N, p.K, scratch);
+        const int z = plain_splits(gp::kTcPlain, c, p.T, p.N, p.K, scratch);
         if (logging())
             log_call(kind, p.y_half, p.beta != 0.0f, p.T, p.N, p.K, "plain", name_of(gp::kTcPlain), z, false, scratch,
                      st);
@@ -641,7 +645,7 @@ void gemm32(const Gemm32& p, const GemmScratch& scratch, void* stream) {
     const int64_t ldx = p.ldx > 0 ? p.ldx : p.K, ldy = p.ldy > 0 ? p.ldy : p.N;
     const gp::Card& c = card();
     if (!(aligned16(p.x) && aligned16(p.w) && ldx % 4 == 0 && p.K % 4 == 0)) {
-        const int z = plain_splits(c, p.T, p.N, p.K, scratch);
+        const int z = plain_splits(gp::kSgPlain, c, p.T, p.N, p.K, scratch);
         if (logging())
             log_call("f32", false, p.beta != 0.0f, p.T, p.N, p.K, "plain", name_of(gp::kSgPlain), z, false, scratch,
                      st);
