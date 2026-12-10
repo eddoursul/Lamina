@@ -1302,7 +1302,7 @@ int test_indexer_append(std::mt19937& rng, cudaStream_t s) {
                 for (auto& x : raw) x = std::normal_distribution<float>(0.0f, 1.0f)(rng);
                 std::vector<int32_t> pos((size_t) n_tok);
                 for (int t = 0; t < n_tok; ++t) pos[(size_t) t] = rejected && t >= (n_tok + 1) / 2 ? -1 : start + t;
-                // the state both paths start from: a random earlier tail, spare and pooled blocks
+                // the state both paths start from: a random earlier tail, open block key and pooled blocks
                 std::vector<float> tail((size_t) 3 * D), dead((size_t) D), pooled(pooled_n);
                 for (auto& x : tail) x = edgy(rng);
                 for (auto& x : dead) x = edgy(rng);

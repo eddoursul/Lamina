@@ -105,10 +105,8 @@ __device__ void append_one(const float* __restrict__ raw, const int pos, int pos
     const float sum = d < D ? block_sum(pos, incoming, [&](int j) { return tail[j * D + d]; }) : 0.0f;
     const float y = pooled_key<SCALED>(sum, pos, pos_base, gamma, epsilon, theta_scale, mtab, k);
     if (d < D) {
-        const int b = pos / R;
-        pooled[std::size_t(b) * D + d] = y;
         if (pos == 0) dead[d] = y;
-        else pooled[std::size_t(b + 1) * D + d] = dead[d];
+        else pooled[std::size_t(pos / R) * D + d] = y;
     }
 }
 // With `tail_snap`, the tail as it was is copied there first.
@@ -127,16 +125,15 @@ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict_
         __syncthreads();   // this token's tail and pooled writes before the next token reads them
     }
 }
-// A run of n_tok cells from pos0 on, as append's tokens one after another leave the buffers: block i pools the run's
-// i-th completed block (pos 0's, then each block's last cell), its cells before the run the tail's; the spare and the
-// tail are append_run_tail's, after it.  Pos 0's key is the spare (`dead`), and block 0's too when the run ends before
-// completing it.
+// A run of cells from pos0 on, as append's tokens one after another leave the buffers: block i pools the run's i-th
+// completed block (pos 0's, then each block's last cell), its cells before the run the tail's; the tail is
+// append_run_tail's, after it.  Pos 0's key is `dead`.
 template <bool SCALED>
 __global__ void __launch_bounds__(THREADS)
-append_run_blocks(const float* __restrict__ raw, int pos0, int n_tok, int pos_base, const float* __restrict__ gamma,
-                  float epsilon, const float* __restrict__ tail, float* __restrict__ dead, float* __restrict__ pooled,
+append_run_blocks(const float* __restrict__ raw, int pos0, int pos_base, const float* __restrict__ gamma, float epsilon,
+                  const float* __restrict__ tail, float* __restrict__ dead, float* __restrict__ pooled,
                   float theta_scale, const int32_t* __restrict__ mtab, RopeKernelArgs k) {
-    const int d = threadIdx.x, zero = pos0 == 0 ? 1 : 0, last = pos0 + n_tok - 1;
+    const int d = threadIdx.x, zero = pos0 == 0 ? 1 : 0;
     const int pos = blockIdx.x < zero ? 0 : pos0 + (R - 1 - pos0 % R) + R * (int(blockIdx.x) - zero);
     float sum = 0.0f;
     if (d < D) {
@@ -149,15 +146,12 @@ append_run_blocks(const float* __restrict__ raw, int pos0, int n_tok, int pos_ba
     const float y = pooled_key<SCALED>(sum, pos, pos_base, gamma, epsilon, theta_scale, mtab, k);
     if (d < D) {
         if (pos == 0) dead[d] = y;
-        if (pos != 0 || last < R - 1) pooled[std::size_t(pos / R) * D + d] = y;
+        else pooled[std::size_t(pos / R) * D + d] = y;
     }
 }
-// The run's last completed block's spare (the dead key) and the tail its cells after that block leave: a thread a value
-__global__ void append_run_tail(const float* __restrict__ raw, int pos0, int n_tok, float* __restrict__ tail,
-                                const float* __restrict__ dead, float* __restrict__ pooled) {
+// The tail the run's cells after its last completed block leave: a thread a value
+__global__ void append_run_tail(const float* __restrict__ raw, int pos0, int n_tok, float* __restrict__ tail) {
     const int d = threadIdx.x, last = pos0 + n_tok - 1;
-    const int last_end = last - (last + 1) % R;   // the last block end at or before `last`
-    if (last_end >= pos0 && last_end > 0) pooled[std::size_t(last_end / R + 1) * D + d] = dead[d];
     for (int j = 0; j < R - 1; ++j) {
         const int p = last - ((last - j) % R + R) % R;   // the run's last cell of slot j, if any
         if (p >= pos0) tail[j * D + d] = cell_value(raw[std::size_t(p - pos0) * D + d]);
@@ -247,12 +241,12 @@ void native_qsa_indexer_append_run(const float* raw, int32_t pos0, int n_tok, in
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const unsigned blocks = (unsigned) run_blocks(pos0, n_tok);
     if (blocks > 0 && rope_scaled(scaling))
-        append_run_blocks<true><<<blocks, THREADS, 0, st>>>(raw, pos0, n_tok, pos_base, gamma, epsilon, b.tail, b.dead,
+        append_run_blocks<true><<<blocks, THREADS, 0, st>>>(raw, pos0, pos_base, gamma, epsilon, b.tail, b.dead,
                                                             b.pooled, theta_scale, mrope_table(), k);
     else if (blocks > 0)
-        append_run_blocks<false><<<blocks, THREADS, 0, st>>>(raw, pos0, n_tok, pos_base, gamma, epsilon, b.tail, b.dead,
+        append_run_blocks<false><<<blocks, THREADS, 0, st>>>(raw, pos0, pos_base, gamma, epsilon, b.tail, b.dead,
                                                              b.pooled, theta_scale, mrope_table(), k);
-    append_run_tail<<<1, D, 0, st>>>(raw, pos0, n_tok, b.tail, b.dead, b.pooled);
+    append_run_tail<<<1, D, 0, st>>>(raw, pos0, n_tok, b.tail);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) cuda_failed("native_qsa_indexer_append_run: %s", cudaGetErrorString(error));
 }

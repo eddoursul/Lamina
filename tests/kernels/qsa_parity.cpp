@@ -489,7 +489,7 @@ IndexerOut check_indexer(Ctx& c) {
     const int64_t n_bid = NT / R;
     const double theta = c.sc.freq_base;
     const int n_rot = (int) c.S.n_rot;
-    const std::vector<float> got = head(ix.pooled, (size_t) ((n_bid + 1) * IDXD)), got_dead = ix.dead.get(),
+    const std::vector<float> got = head(ix.pooled, (size_t) (n_bid * IDXD)), got_dead = ix.dead.get(),
                              got_tail = ix.tail.get();
     std::vector<double> terms;
     const std::vector<double> want = ref_pooled(cells, w_kn, c.eps, n_rot, theta, Alt{}, &terms);
@@ -501,14 +501,9 @@ IndexerOut check_indexer(Ctx& c) {
             if (got_tail[(size_t) ((i % R) * IDXD + d)] != through_f16(cells.raw[(size_t) i][(size_t) d])) ++tail_bad;
     require("the raw tail holds the cells through fp16, BIT-EXACT", tail_bad == 0,
             std::to_string(tail_bad) + " of " + std::to_string((NT - n_bid * R) * IDXD) + " wrong");
-    // (b) the spare slot: rotated at position 0, the identity
-    {
-        within("the spare slot's key (rms_norm of cell 0)",
-               rel_l1(std::vector<double>(want.begin() + n_bid * IDXD, want.end()), got_dead), "rel", kSpareTol);
-        bool moved = true;
-        for (int64_t d = 0; d < IDXD; ++d) moved = moved && got[(size_t) (n_bid * IDXD + d)] == got_dead[(size_t) d];
-        require("the spare key is at row n_bid", moved, "10 cells / r=4 -> 2 complete blocks");
-    }
+    // (b) the spare slot's key: rotated at position 0, the identity
+    within("the spare slot's key (rms_norm of cell 0)",
+           rel_l1(std::vector<double>(want.begin() + n_bid * IDXD, want.end()), got_dead), "rel", kSpareTol);
     // (c) the pooled blocks.  THE DENOMINATOR IS THE ROPE'S TERMS, not the result: `a*cos - b*sin` cancels.
     double worst = 0;
     for (int64_t i = 0; i < n_bid * IDXD; ++i)

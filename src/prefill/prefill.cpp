@@ -579,7 +579,7 @@ private:
     void new_layer();
     void pace();
     void mark(int section);
-    void mark_copy(int64_t pos, void* host, int64_t l, int what);
+    void mark_copy(void* host, int64_t l, int what);
     void by_marks(int64_t at, int64_t P, int64_t l, int what, const std::function<void(int64_t, int64_t)>& step);
     void ple_start(int64_t c, int buf);
 
@@ -1319,7 +1319,7 @@ void Prefill::ChunkRun::checkpoint(int64_t l) {
     if (m.ck_host != nullptr && c0 + T >= n && pos0 + n == m.ck_pos) {
         cudaEventRecord(m.ck_ev, m.cs);
         cudaStreamWaitEvent(m.ck_s, m.ck_ev, 0);
-        if (!core::session_ckpt_queue_layers(ss, g, m.ck_pos, m.ck_host, m.ck_s, l, l + 1, L0)) m.ck_failed = true;
+        if (!core::session_ckpt_queue_layers(ss, g, m.ck_host, m.ck_s, l, l + 1, L0)) m.ck_failed = true;
     }
 }
 
@@ -1496,11 +1496,11 @@ void Prefill::ChunkRun::mark(int section) {
 // the next of the device buffers, which goes out to the host on the copy stream: the state changes on right after,
 // and nothing waits for the host's copy but that buffer's next use.  (This stream waiting for each copy to the host
 // held a video's first read back 0.15 s.)
-void Prefill::ChunkRun::mark_copy(int64_t pos, void* host, int64_t l, int what) {
+void Prefill::ChunkRun::mark_copy(void* host, int64_t l, int what) {
     const int slot = m.mk_next++ % kMarkSlots;
     if (m.mk_used[slot]) cudaStreamWaitEvent(m.cs, m.mk_free[slot], 0);
     uint8_t* const stage = m.mk_ring.as<uint8_t>() + (size_t) slot * m.mk_slot;
-    const std::vector<core::CkptPart> parts = core::session_ckpt_parts(ss, g, pos, l, l + 1, L0, what);
+    const std::vector<core::CkptPart> parts = core::session_ckpt_parts(ss, g, l, l + 1, L0, what);
     uint64_t at = 0;
     for (const core::CkptPart& p : parts) {
         cudaMemcpyAsync(stage + at, p.dev, (size_t) p.bytes, cudaMemcpyDeviceToDevice, m.cs);
@@ -1528,7 +1528,7 @@ void Prefill::ChunkRun::by_marks(int64_t at, int64_t P, int64_t l, int what,
         const int64_t r = pos - at;
         if (r < 0 || r >= P) continue;
         if (r > from) step(from, r);
-        mark_copy(pos, host, l, what);
+        mark_copy(host, l, what);
         from = r;
     }
     if (P > from) step(from, P);
