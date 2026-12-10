@@ -11,6 +11,7 @@
 #include "lamina/kernels/gemm.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/mapped_copy.hpp"
+#include "lamina/kernels/native_gr_postops.hpp"
 #include "lamina/kernels/native_mma.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_router.hpp"
@@ -106,6 +107,8 @@ int main() {
         {"fetch_listed_rows, a fourth part",
          [&] { K::fetch_listed_rows(ids, nullptr, buf, ids, 1, 4, s, K::kListedParts); }},
         {"gather_rows, 3-byte rows", [&] { K::gather_rows(bytes, 3, ids, 1, bytes, s); }},
+        {"native_gr_post, the output over the block output",
+         [&] { K::native_gr_post(buf, buf + 64, buf + 32, buf + 64, 16, 2, s); }},
         {"qsa_block_scores, no grid blocks",
          [&] {
              K::QsaShapes sh;
