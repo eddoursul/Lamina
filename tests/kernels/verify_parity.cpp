@@ -16,6 +16,7 @@
 #include "lamina/kernels/kv_q4.hpp"
 #include "lamina/kernels/kv_q8.hpp"
 #include "lamina/kernels/mapped_copy.hpp"
+#include "lamina/kernels/native_gr_norm.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_moe.hpp"
 #include "lamina/kernels/native_ple_postops.hpp"
@@ -991,7 +992,7 @@ int test_rope_tokens(std::mt19937& rng, cudaStream_t s) {
     return bad;
 }
 
-// ---- the QSA heads' norm and RoPE: native_qsa_rms_norm_weighted + native_rope_apply_tokens  vs
+// ---- the QSA heads' norm and RoPE: native_gr_rms_norm_weighted_repeat + native_rope_apply_tokens  vs
 // native_qsa_norm_rope_tokens, in place and from rows of twice the width (the queries' halves)
 int test_norm_rope(std::mt19937& rng, cudaStream_t s) {
     const int NH = 24;
@@ -1015,25 +1016,25 @@ int test_norm_rope(std::mt19937& rng, cudaStream_t s) {
                 for (int t = 0; t < n_tok; ++t)
                     for (int h = 0; h < NH; ++h) pos[(size_t) t * NH + h] = p0 + t;
                 float *d_a = dev<float>(half.size()), *d_b = dev<float>(half.size()), *d_x = dev<float>(x.size()),
-                      *d_c = dev<float>(half.size());
+                      *d_c = dev<float>(half.size()), *d_n = dev<float>(half.size());
                 int32_t* d_pos = dev<int32_t>(pos.size());
                 up(d_a, half);
                 up(d_b, half);
                 up(d_x, x);
                 up(d_pos, pos);
-                lamina::kernels::native_qsa_rms_norm_weighted(d_a, d_gamma, d_a, head_dim, rows, 1e-6f, s);
-                lamina::kernels::native_rope_apply_tokens(d_a, d_a, rows, head_dim, 64, kTestRope, d_pos, heads, NH, s);
+                lamina::kernels::native_gr_rms_norm_weighted_repeat(d_a, d_gamma, d_n, head_dim, rows, 1, 1e-6f, s);
+                lamina::kernels::native_rope_apply_tokens(d_n, d_n, rows, head_dim, 64, kTestRope, d_pos, heads, NH, s);
                 lamina::kernels::native_qsa_norm_rope_tokens(d_b, head_dim, d_gamma, d_b, head_dim, rows, 1e-6f, 64,
                                                              kTestRope, d_pos, heads, NH, s);
                 lamina::kernels::native_qsa_norm_rope_tokens(d_x, 2 * head_dim, d_gamma, d_c, head_dim, rows, 1e-6f, 64,
                                                              kTestRope, d_pos, heads, NH, s);
                 check(cudaStreamSynchronize(s), "norm_rope");
-                const int b = bitwise_diff(down(d_a, half.size()), down(d_b, half.size()), "norm_rope") +
-                              bitwise_diff(down(d_a, half.size()), down(d_c, half.size()), "norm_rope, strided");
+                const int b = bitwise_diff(down(d_n, half.size()), down(d_b, half.size()), "norm_rope") +
+                              bitwise_diff(down(d_n, half.size()), down(d_c, half.size()), "norm_rope, strided");
                 if (b)
                     std::fprintf(stderr, "norm_rope: %d heads of %d, n_tok %d: %d differ\n", heads, head_dim, n_tok, b);
                 bad += b;
-                for (float* p : {d_a, d_b, d_x, d_c}) cudaFree(p);
+                for (float* p : {d_a, d_b, d_x, d_c, d_n}) cudaFree(p);
                 cudaFree(d_pos);
             }
             cudaFree(d_gamma);

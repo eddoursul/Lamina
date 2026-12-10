@@ -37,33 +37,8 @@
 
 namespace lamina::kernels {
 namespace {
-template <int BlockSize>
-__global__ void norm(const float* input, const float* __restrict__ gamma, float* output, int n_cols, float epsilon) {
-    const int tid = threadIdx.x;
-    const std::size_t row_offset = std::size_t(blockIdx.x) * n_cols;
-    input += row_offset;
-    output += row_offset;
-    float partial = 0.0f;
-    for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize) {
-        const float x = input[col];
-        partial += x * x;
-    }
-    __shared__ float sums[32];
-    partial = warp_sum(partial);
-    const int lane = tid % 32;
-    if (lane == 0) sums[tid / 32] = partial;
-    // All reads of input for the reduction precede this barrier. Afterwards,
-    // each thread reads/writes only its own elements, allowing exact in-place use.
-    __syncthreads();
-    partial = lane < BlockSize / 32 ? sums[lane] : 0.0f;
-    partial = warp_sum(partial);
-    const float mean = partial / n_cols;
-    const float scale = rsqrtf(mean + epsilon);
-    for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize)
-        output[col] = scale * input[col] * gamma[col];
-}
-// `norm<256>`, then native_rope.cu's `apply` on its output, one block a row of at most 256 columns: the normalized
-// row waits in shared memory.  Row r is read at input + r * in_stride.
+// native_gr_norm.cu's weighted_rms_norm<256>, then native_rope.cu's `apply` on its output, one block a row of at most
+// 256 columns: the normalized row waits in shared memory.  Row r is read at input + r * in_stride.
 constexpr int kNormRopeThreads = 256;   // norm_rope's block
 template <bool SCALED>
 __global__ void norm_rope(const float* input, int in_stride, const float* __restrict__ gamma, float* output, int n_cols,
@@ -139,20 +114,6 @@ void check_launch() {
 }
 }   // namespace
 
-void native_qsa_rms_norm_weighted(const float* input, const float* gamma, float* output, int n_cols, int n_rows,
-                                  float epsilon, void* stream) {
-    const auto count = elements(n_cols, n_rows);
-    if (!std::isfinite(epsilon) || epsilon < 0.0f)
-        throw std::invalid_argument("native QSA requires finite nonnegative epsilon");
-    buffers(input, count * 4, gamma, std::size_t(n_cols) * 4, output, stream);
-    if (n_cols < 1024)
-        norm<256>
-            <<<unsigned(n_rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols, epsilon);
-    else
-        norm<1024>
-            <<<unsigned(n_rows), 1024, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols, epsilon);
-    check_launch();
-}
 void native_qsa_norm_rope_tokens(const float* input, int in_stride, const float* gamma, float* output, int n_cols,
                                  int n_rows, float epsilon, int n_rot, const RopeScaling& scaling, const int* positions,
                                  int heads, int pos_stride, void* stream) {

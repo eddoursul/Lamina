@@ -23,6 +23,7 @@
 // SOFTWARE.
 
 #include "lamina/kernels/native_gr_norm.hpp"
+#include "lamina/kernels/warp.cuh"
 
 #include <cuda_runtime.h>
 #include <cmath>
@@ -33,14 +34,6 @@
 
 namespace lamina::kernels {
 namespace {
-
-__device__ __forceinline__ float norm_warp_sum(float value) {
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
-    }
-    return value;
-}
 
 template <int BlockSize>
 __global__ void weighted_rms_norm(const float* __restrict__ input, const float* __restrict__ gamma,
@@ -59,13 +52,13 @@ __global__ void weighted_rms_norm(const float* __restrict__ input, const float* 
     // Pinned block_reduce<SUM,BlockSize>: every warp repeats the final XOR
     // reduction. There is no warp-0-only broadcast or downward-shuffle tree.
     __shared__ float sums[32];
-    partial = norm_warp_sum(partial);
+    partial = warp_sum(partial);
     const int lane = tid % 32;
     if (lane == 0) sums[tid / 32] = partial;
     __syncthreads();
     partial = 0.0f;
     if (lane < BlockSize / 32) partial = sums[lane];
-    partial = norm_warp_sum(partial);
+    partial = warp_sum(partial);
 
     const float mean = partial / n_cols;
     const float scale = rsqrtf(mean + epsilon);
@@ -78,6 +71,8 @@ void check_pointer(const void* p) {
     if (!p || reinterpret_cast<std::uintptr_t>(p) % alignof(float) != 0)
         throw std::invalid_argument("native GR RMSNorm requires non-null four-byte aligned pointers");
 }
+
+bool overlap(const float* a, std::size_t an, const float* b, std::size_t bn) { return a < b + bn && b < a + an; }
 
 }   // namespace
 
@@ -93,6 +88,9 @@ void native_gr_rms_norm_weighted_repeat(const float* input, const float* gamma, 
     check_pointer(input);
     check_pointer(gamma);
     check_pointer(output);
+    const std::size_t count = std::size_t(n_rows) * n_cols, gamma_count = std::size_t(gamma_rows) * n_cols;
+    if (overlap(output, count, input, count) || overlap(output, count, gamma, gamma_count))
+        throw std::invalid_argument("native GR RMSNorm requires an output apart from its input and gamma");
     const auto cuda_stream = static_cast<cudaStream_t>(stream);
     if (n_cols < 1024)
         weighted_rms_norm<256>
