@@ -27,6 +27,7 @@
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_router.hpp"
 #include "lamina/kernels/ngram.hpp"
+#include "lamina/platform/cpu_arch.hpp"
 
 #include "ggml.h"
 
@@ -129,6 +130,10 @@ std::string dequant_problem(const std::string& name, const TensorInfo& t) {
 // and widths the arena and the kernels take
 std::string flash_experts_problem(const std::vector<std::string>& shards, const ModelGeometry& g,
                                   const FileCheckOptions& o, PackImage& pack) {
+    // the exact kernels sum as ggml's x86-64 dots do (native_expert.hpp); an arm64 pool runs ggml's ARM dots
+    if (o.expert_exact && !LAMINA_X86)
+        return "--expert-math exact reproduces the CPU arithmetic of x86-64 builds, and this build's CPU experts run "
+               "ggml's arm64 dot products: use --expert-math fast";
     std::string err;
     if (!PackImage::build(shards, pack, err)) return err;
     C::ExpertLayout lay;
