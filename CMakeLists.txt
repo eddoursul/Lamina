@@ -527,8 +527,8 @@ if(LAMINA_ENABLE_CUDA)
     endif()
   endfunction()
 
-  # the coalesced Q8_0 dequant against the per-block kernel: the same bytes in BF16, FP16 and FP32
-  lamina_kernel_test(dequant_q8_0_identity tests/kernels/dequant_q8_0_identity.cu)
+  # every format's FP16 from dequant_f16's wide and narrow kernels and the experts' iq_dequant_f16: the same bytes
+  lamina_kernel_test(dequant_identity tests/kernels/dequant_identity.cu)
   lamina_kernel_test(iq_parity tests/kernels/iq_parity.cpp NO_TEST)
   lamina_kernel_test(shared_expert_parity tests/kernels/shared_expert_parity.cpp ARGS --selftest)
   lamina_kernel_test(gr_parity tests/kernels/gr_parity.cpp ARGS --selftest)
