@@ -1152,12 +1152,10 @@ void launch_iq3_s_il(const uint8_t* w, size_t rb, const void* x_q8_1, const void
         return;
     }
     const Q81IlParts parts = q8_1_il_parts(x_il, n_in, ncols);
-    switch (ncols) {
-#define LAMINA_IL(N)                                                                                                   \
-    case N: mmvq_il_iq3_s_kernel<N, R><<<blocks, 128, 0, s>>>(w, rb, parts.pm, parts.d, y, n_in, n_out); break;
-        LAMINA_IL(2) LAMINA_IL(3) LAMINA_IL(4) LAMINA_IL(5) LAMINA_IL(6) LAMINA_IL(7) LAMINA_IL(8)
-#undef LAMINA_IL
-    }
+    with_count<2, kMmvqMaxCols>(ncols, [&](auto cols) {
+        constexpr int N = cols;
+        mmvq_il_iq3_s_kernel<N, R><<<blocks, 128, 0, s>>>(w, rb, parts.pm, parts.d, y, n_in, n_out);
+    });
 }
 }   // namespace
 

@@ -259,11 +259,11 @@ __global__ void __launch_bounds__(VR_THREADS) verify_router_kernel(VerifyRouterA
         __threadfence_system();   // this thread's writes before the block counts as done
     } else {
         const int row = b - n_copy;
-        float acc[kMmvfMaxRows];
-        mmvf_multi_row<VR_THREADS>(a.x, a.w + (size_t) row * a.n_embd, a.n_embd, TT, acc);
+        float acc[1][kMmvfMaxRows];
+        mmvf_multi_rows<VR_THREADS, 1>(a.x, a.w + (size_t) row * a.n_embd, a.n_embd, TT, 1, acc);
         if (t == 0)
             for (int k = 0; k < TT; ++k)
-                a.logits[(size_t) k * a.n_expert + row] = a.bias ? acc[k] + a.bias[row] : acc[k];
+                a.logits[(size_t) k * a.n_expert + row] = a.bias ? acc[0][k] + a.bias[row] : acc[0][k];
         __threadfence();
     }
     __syncthreads();
@@ -395,13 +395,10 @@ void verify_router(const VerifyRouterArgs& a, void* stream) {
                        : a.x_out != nullptr ? (a.n_tok * a.n_embd / 4 + VR_THREADS - 1) / VR_THREADS
                                             : 0;
     with_routing(a.n_expert, a.k, [&](auto ne, auto k) {
-        constexpr int NE = ne, K = k;
-        switch (a.n_tok) {
-#define LAMINA_VR(T)                                                                                                   \
-    case T: verify_router_kernel<NE, K, T><<<unsigned(n_copy + NE), VR_THREADS, 0, st>>>(a, n_copy); break;
-            LAMINA_VR(1) LAMINA_VR(2) LAMINA_VR(3) LAMINA_VR(4) LAMINA_VR(5) LAMINA_VR(6) LAMINA_VR(7) LAMINA_VR(8)
-#undef LAMINA_VR
-        }
+        with_count<1, kMmvqMaxCols>(a.n_tok, [&](auto tt) {
+            constexpr int NE = decltype(ne)::value, K = decltype(k)::value, TT = tt;
+            verify_router_kernel<NE, K, TT><<<unsigned(n_copy + NE), VR_THREADS, 0, st>>>(a, n_copy);
+        });
     });
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) cuda_failed("verify_router: %s", cudaGetErrorString(error));

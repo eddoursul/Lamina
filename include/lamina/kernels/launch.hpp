@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 #if defined(__GNUC__)
 #define LAMINA_PRINTF_LIKE(fmt, args) __attribute__((format(printf, fmt, args)))
@@ -35,7 +37,17 @@ inline std::string vformat(const char* fmt, va_list ap) {
     if (n > 0) std::vsnprintf(s.data(), (size_t) n + 1, fmt, ap);
     return s;
 }
+template <int LO, class F, int... I> bool with_count(int n, F& f, std::integer_sequence<int, I...>) {
+    return ((n == LO + I && (f(std::integral_constant<int, LO + I>{}), true)) || ...);
+}
 }   // namespace launch_detail
+
+/// f(std::integral_constant<int, N>{}) at N = n, for kernels compiled for each count from LO to HI (a window's tokens,
+/// a block's warps): false, nothing called, for another n
+template <int LO, int HI, class F> bool with_count(int n, F&& f) {
+    static_assert(LO <= HI, "with_count: an empty range");
+    return launch_detail::with_count<LO>(n, f, std::make_integer_sequence<int, HI - LO + 1>{});
+}
 
 [[noreturn]] inline void refuse(const char* fmt, ...) LAMINA_PRINTF_LIKE(1, 2);
 [[noreturn]] inline void cuda_failed(const char* fmt, ...) LAMINA_PRINTF_LIKE(1, 2);

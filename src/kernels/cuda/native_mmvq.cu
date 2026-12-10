@@ -27,6 +27,7 @@
 #include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/dp4a.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_mma.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/q8_1_finite.hpp"
@@ -654,16 +655,11 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
 template <typename F>
 void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     const auto s = static_cast<cudaStream_t>(stream);
-    switch (ncols) {
-        case 2: launch_multi_n<F, 2>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 3: launch_multi_n<F, 3>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 4: launch_multi_n<F, 4>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 5: launch_multi_n<F, 5>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 6: launch_multi_n<F, 6>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 7: launch_multi_n<F, 7>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 8: launch_multi_n<F, 8>(weights, x_q8_1, y, n_in, n_out, s); break;
-        default: throw std::invalid_argument("native MMVQ multi-column launch requires 2 <= ncols <= 8");
-    }
+    const bool launched = with_count<2, MAX_NCOLS>(ncols, [&](auto cols) {
+        constexpr int N = cols;
+        launch_multi_n<F, N>(weights, x_q8_1, y, n_in, n_out, s);
+    });
+    if (!launched) refuse("native MMVQ multi-column launch requires 2 <= ncols <= %d", MAX_NCOLS);
 }
 
 // ============================ several products a launch ============================
@@ -1325,15 +1321,11 @@ bool native_mmvq_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_in, 
     }
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(kWarpSize, WARPS);
-    switch (ncols) {
-        // clang-format off
-#define LAMINA_JOBS_CASE(N) case N: native_mmvq_jobs_kernel<F, N><<<unsigned(rows), threads, 0, s>>>(jt, n_jobs, n_in); break;
-        LAMINA_JOBS_CASE(1) LAMINA_JOBS_CASE(2) LAMINA_JOBS_CASE(3) LAMINA_JOBS_CASE(4) LAMINA_JOBS_CASE(5)
-        LAMINA_JOBS_CASE(6) LAMINA_JOBS_CASE(7) LAMINA_JOBS_CASE(8)
-#undef LAMINA_JOBS_CASE
-        default: return false;
-    }
-    // clang-format on
+    const bool launched = with_count<1, MAX_NCOLS>(ncols, [&](auto cols) {
+        constexpr int N = cols;
+        native_mmvq_jobs_kernel<F, N><<<unsigned(rows), threads, 0, s>>>(jt, n_jobs, n_in);
+    });
+    if (!launched) return false;
     launch_check();
     return true;
 }
@@ -1358,15 +1350,11 @@ bool native_mmvq_il_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_i
     }
     const auto s = static_cast<cudaStream_t>(stream);
     const unsigned blocks = unsigned((groups + 3) / 4);
-    switch (ncols) {
-        // clang-format off
-#define LAMINA_IL_JOBS_CASE(N) case N: native_mmvq_il_jobs_kernel<IlQ80, N, R><<<blocks, 4 * kWarpSize, 0, s>>>(jt, n_jobs, n_in); break;
-        LAMINA_IL_JOBS_CASE(2) LAMINA_IL_JOBS_CASE(3) LAMINA_IL_JOBS_CASE(4) LAMINA_IL_JOBS_CASE(5) LAMINA_IL_JOBS_CASE(6)
-        LAMINA_IL_JOBS_CASE(7) LAMINA_IL_JOBS_CASE(8)
-#undef LAMINA_IL_JOBS_CASE
-        default: return false;
-    }
-    // clang-format on
+    const bool launched = with_count<2, MAX_NCOLS>(ncols, [&](auto cols) {
+        constexpr int N = cols;
+        native_mmvq_il_jobs_kernel<IlQ80, N, R><<<blocks, 4 * kWarpSize, 0, s>>>(jt, n_jobs, n_in);
+    });
+    if (!launched) return false;
     launch_check();
     return true;
 }
