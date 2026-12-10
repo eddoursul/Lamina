@@ -203,7 +203,9 @@ constexpr SgLaunch kSgPlainRun{
 /// throw too: a global-mode capture after it would no longer refuse unsafe calls)
 class RelaxedCapture {
 public:
-    RelaxedCapture() : relaxed_(cudaThreadExchangeStreamCaptureMode(&mode_) == cudaSuccess) {}
+    RelaxedCapture() : relaxed_(cudaThreadExchangeStreamCaptureMode(&mode_) == cudaSuccess) {
+        if (!relaxed_) (void) cudaGetLastError();   // (its own failure: describe() threw a pending one first)
+    }
     ~RelaxedCapture() {
         if (relaxed_) (void) cudaThreadExchangeStreamCaptureMode(&mode_);
     }
@@ -216,10 +218,11 @@ private:
 };
 
 /// A card as the driver reports it, the probe counts it and the occupancy calculator holds its instances, with the
-/// thread's capture mode relaxed meanwhile: a card's first product may come inside a graph capture
+/// thread's capture mode relaxed meanwhile: a card's first product may come inside a graph capture.  An error an
+/// earlier call left is thrown under gemm's name first, not cleared with the queries' own.
 gp::Device describe(int dev) {
+    check("an error pending before the card's first product");
     const RelaxedCapture relaxed;
-    (void) cudaGetLastError();
     gp::Device d;
     const auto attr = [dev](cudaDeviceAttr a) {
         int v = 0;

@@ -253,6 +253,17 @@ int main() {
         "a launch's check: the error a failed runtime call left, as std::runtime_error, taken off the thread\n");
     const Case launched[] = {
         {"copy_from_mapped", [&] { K::copy_from_mapped(buf, buf + 4, 8, s); }},
+        // (the card's first product: its description checks before its queries clear their own errors)
+        {"gemm32",
+         [&] {
+             K::Gemm32 g;
+             g.x = buf;
+             g.w = buf;
+             g.y = buf + 64;
+             g.T = g.N = 1;
+             g.K = 16;
+             K::gemm32(g, K::GemmScratch{}, s);
+         }},
         {"quantize_q8_K", [&] { K::quantize_q8_K(buf, bytes, 256, s); }},
         {"gather_rows", [&] { K::gather_rows(bytes, 16, ids, 1, bytes + 16, s); }},
         {"sample_tokens, greedy", [&] { K::sample_tokens(buf, 1, 16, nullptr, 0, greedy, ids, s); }},
