@@ -298,10 +298,12 @@ __device__ __forceinline__ void gus_sub_pass(const uint8_t* wg, const uint8_t* w
 }
 
 // native_gus_kernel for gate/up rows of NS calls (n_embd 2560: 80, 2048: 64): a half-warp takes a column of h (its gate
-// and up rows), two entries a pass at two blocks an SM (64 registers at 80 calls; four entries took 128, one block an
-// SM, 2-17% slower at 1-2 tokens), the codebook copied to shared memory (its scattered lookups 5-15% faster there).
-template <int TG, int NS>
-__global__ void __launch_bounds__(GUS_WARPS * 32, 2)
+// and up rows), two entries a pass at MINB blocks an SM, the codebook copied to shared memory (its scattered lookups
+// 5-15% faster there).  Two blocks (64 registers at 80 calls; four entries took 128, one block an SM, 2-17% slower at
+// 1-2 tokens), but IQ3_S at 80 calls on an RTX 50 at one: its two-block code keeps a 104-byte frame in the entry loop,
+// 7-8% slower there (the 3090's other frames, IQ2_XXS at 80 calls and IQ3_S at 64, cost less than one block an SM).
+template <int TG, int NS, int MINB = 2>
+__global__ void __launch_bounds__(GUS_WARPS * 32, MINB)
 native_gus_sub_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
                       const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
                       const block_q8_1* __restrict__ xq, NativeExpertLayout L, block_q8_1* __restrict__ hq) {
@@ -498,8 +500,8 @@ native_down_il_kernel(const unsigned long long* __restrict__ grp_ptr, const int3
     }
 }
 constexpr int IL_GU_G = 8, IL_GU_NS = 72, IL_DOWN_G = 4, IL_DOWN_NS = 36;
-/// The entries a pass of the interleaved kernels on the current card: 4, and 2 on an RTX 50 (see above)
-int il_pass() {
+/// The current card's compute capability major, cached a device
+int cc_major() {
     static PerDevice<int8_t> of_device;
     return of_device.get("native_expert_grouped", [](int dev) {
         int major = 0;
@@ -507,9 +509,12 @@ int il_pass() {
             (void) cudaGetLastError();
             cuda_failed("native_expert_grouped: the card's compute capability");
         }
-        return (int8_t) (major < 12 ? 4 : 2);
+        return (int8_t) major;
     });
 }
+constexpr int kRtx50Major = 12;
+/// The entries a pass of the interleaved kernels on the current card: 4, and 2 on an RTX 50 (see above)
+int il_pass() { return cc_major() < kRtx50Major ? 4 : 2; }
 
 // ---------------------------------------------------------------- Hadamard-folded experts (hadamard.hpp)
 // h is rotated over 128 of its n_ff values at a time, more than a block of the kernels above holds, so a layer takes
@@ -1412,7 +1417,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             default: refuse("native_expert_grouped: Q8_K gate/up type %d", L.gu_type);
         }
     } else if (const int ns = gu_sub_ns(L); ns > 0) {
-        switch (L.gu_type) {
+        if (L.gu_type == GgmlType::IQ3_S && ns == 80 && cc_major() >= kRtx50Major)
+            native_gus_sub_kernel<GgmlType::IQ3_S, 80, 1>
+                <<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+        else switch (L.gu_type) {
             // clang-format off
 #define LAMINA_GU_SUB(T) case T: if (ns == 80) native_gus_sub_kernel<T, 80><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); \
                                  else native_gus_sub_kernel<T, 64><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
