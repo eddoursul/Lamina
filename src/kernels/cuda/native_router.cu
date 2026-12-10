@@ -272,7 +272,10 @@ __global__ void __launch_bounds__(VR_THREADS) verify_router_kernel(VerifyRouterA
         __threadfence();
     }
     __syncthreads();
-    if (t == 0) s_last = atomicAdd(a.counter, 1u) == gridDim.x - 1;
+    if (t == 0) {
+        s_last = atomicAdd(a.counter, 1u) == gridDim.x - 1;
+        if (s_last) __threadfence();   // the acquire: the other blocks' logits, fenced before their counts
+    }
     __syncthreads();
     if (!s_last) return;
     if (warp < TT) {
