@@ -175,8 +175,8 @@ constexpr TcLaunch kTcRun[] = {
 #undef LAMINA_TC
 static_assert(sizeof kTcRun / sizeof kTcRun[0] == gp::kTcCount);
 // rows that are not 16-byte aligned: plain loads, gemm_plan.hpp's one instance
-template <bool HALF>
-constexpr auto kTcPlainFn = &run_tc<HALF, gp::kTcPlain.MT, gp::kTcPlain.NT, gp::kTcPlain.WM, gp::kTcPlain.WN,
+template <bool BF>
+constexpr auto kTcPlainFn = &run_tc<BF, gp::kTcPlain.MT, gp::kTcPlain.NT, gp::kTcPlain.WM, gp::kTcPlain.WN,
                                     gp::kTcPlain.BK, gp::kTcPlain.ST, true>;
 constexpr TcLaunch kTcPlainRun{{kTcPlainFn<false>, kTcPlainFn<true>}, nullptr};
 
