@@ -460,15 +460,14 @@ template <class F> Fit fit_of() {
     }
     return it->second;
 }
-// Whether `ctas` CTAs of F's 1-tile, 2-stage kernel run in fewer waves held, where its own last wave would leave SMs
-// idle: there (a 5,120-row product's 320 CTAs on a card of 70 SMs at 4 an SM) the held one is ~15% sooner, elsewhere
-// the compiler's own allocation
+// Whether `ctas` CTAs of F's 1-tile, 2-stage kernel run held in at most two thirds of its own waves: there the held one
+// is sooner (320 CTAs on a card of 70 SMs at 4 an SM, 2 waves to 1, ~15%; Q5_K's 768-800 on 82 SMs, 3 to 2, 4-14%),
+// where it saves one of 4-6 from 3% sooner to 8% later, so the compiler's own allocation
 template <class F> bool held_pays(int ctas) {
     const Fit f = fit_of<F>();
     if (f.sms <= 0 || f.own <= 0 || f.held <= f.own) return false;
     const int own = f.own * f.sms, held = f.held * f.sms;
-    const int waves = (ctas + own - 1) / own;
-    return ctas - (waves - 1) * own < f.sms && (ctas + held - 1) / held < waves;
+    return 3 * ((ctas + held - 1) / held) <= 2 * ((ctas + own - 1) / own);
 }
 
 template <class F, int TM, int ST>
