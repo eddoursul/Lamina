@@ -30,6 +30,7 @@
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_mma.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
+#include "lamina/kernels/per_device.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/warp.cuh"
 #include "q8_1_il.cuh"
@@ -1478,7 +1479,9 @@ namespace {
 // shared expert's 640, the keys' 512), 4096 (the output projections' 2560), 8192 (the gate projection's 6144), 12288
 // (qkv's 10240), and more (the queries' 12288, the head's); 0: native_mmvq's kernels, which spread a row over four
 // warps (IQ3_S's decode the weights once a column).  The fastest in the verify window on the RTX 3090
-// (the kernels alone, CUPTI traces beside the other branches); 5-8 columns take 2 rows from 2048.
+// (the kernels alone, CUPTI traces beside the other branches); 5-8 columns take 2 rows from 2048.  An RTX 50 takes
+// IQ4_XS's 8192-12287 rows at 4 columns two a warp: one keeps a 16-byte frame in its k loop there (14.2 us against
+// 16.0 at 10240 rows, mm1_bench; the 3090's 24.3-24.9 against 22.9-23.4).
 struct IlRows {
     int type;
     uint8_t r[4][5];
@@ -1491,8 +1494,10 @@ constexpr IlRows kIlRows[] = {
     {GgmlType::Q8_0, {{0, 0, 0, 0, 0}, {0, 0, 4, 2, 1}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},
     {GgmlType::IQ3_S, {{1, 1, 1, 2, 2}, {1, 2, 4, 2, 2}, {1, 1, 1, 1, 1}, {1, 2, 2, 1, 1}}},
 };
+constexpr int kQkvClass = 3;
 int il_rows(int type, int ncols, int n_out) {
-    const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
+    const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? kQkvClass : 4;
+    if (type == GgmlType::IQ4_XS && ncols == 4 && cls == kQkvClass && device_cc("native_mmvq_il") >= kCcRtx50) return 2;
     for (const IlRows& e : kIlRows)
         if (e.type == type) return ncols <= 4 ? e.r[ncols - 1][cls] : cls ? 2 : 0;
     return 0;
