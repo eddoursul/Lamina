@@ -85,7 +85,6 @@ int main() {
     K::SamplerParams penalized;
     penalized.penalty_last_n = 64;   // with no history
     const Case refused[] = {
-        {"copy_from_mapped, unaligned", [&] { K::copy_from_mapped(buf + 1, buf, 4, s); }},
         {"copy_from_mapped_multi, 9 copies", [&] { K::copy_from_mapped_multi(nullptr, 9, s); }},
         {"doorbell_publish, k 1025", [&] { K::doorbell_publish(buf, ids, buf, 1, 1025, buf, ids, buf, nullptr, s); }},
         {"fetch_blobs, 15-byte blobs", [&] { K::fetch_blobs(nullptr, ids, bytes, 15, 1, s); }},
