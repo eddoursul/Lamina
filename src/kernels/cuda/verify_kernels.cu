@@ -276,8 +276,10 @@ __global__ void map_ids_kernel(int32_t* ids, const int32_t* __restrict__ table, 
     for (int i = threadIdx.x; i < n; i += blockDim.x) ids[i] = table[ids[i]];
 }
 
-__global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
-                                    float* __restrict__ probs) {
+constexpr int kTopProbThreads = 1024;
+__global__ void __launch_bounds__(kTopProbThreads) row_top_prob_kernel(const float* __restrict__ logits, int n_vocab,
+                                                                       const int32_t* __restrict__ ids,
+                                                                       float* __restrict__ probs) {
     __shared__ float part[32];
     const int t = blockIdx.x;
     const float* l = logits + (size_t) t * n_vocab;
@@ -402,7 +404,7 @@ void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
 }
 
 void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream) {
-    row_top_prob_kernel<<<n_rows, 1024, 0, (cudaStream_t) stream>>>(logits, n_vocab, ids, probs);
+    row_top_prob_kernel<<<n_rows, kTopProbThreads, 0, (cudaStream_t) stream>>>(logits, n_vocab, ids, probs);
     check("row_top_prob");
 }
 

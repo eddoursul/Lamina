@@ -161,8 +161,9 @@ __device__ __forceinline__ int warp_history_count(const int* __restrict__ h, int
 /// LOWEST index win a tie.  Each thread keeps that rule over its own strided subset and the reduction resolves two
 /// candidates by taking the larger value and, on equality, the SMALLER index - the same total order, which
 /// `sampler_parity` and the logits against llama.cpp hold it to.
-__global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history,
-                                      int history_len, const SamplerParams p, int* __restrict__ out) {
+__global__ void __launch_bounds__(kRowThreads) sampler_greedy_kernel(const float* __restrict__ logits, int n_vocab,
+                                                                     const int* __restrict__ history, int history_len,
+                                                                     const SamplerParams p, int* __restrict__ out) {
     const int t = blockIdx.x;
     const float* l = logits + (size_t) t * n_vocab;
     extern __shared__ unsigned int penal_smem[];
@@ -339,9 +340,10 @@ __device__ __forceinline__ int sampled_pick(const int* sel_ids, const float* sel
 /// sweep is O(k) per logit per round, O(k^2 x n_vocab) per row (47 M shared-memory compares at k = 20, 500 M at
 /// 64), and the double-precision tail runs on all 1,024 threads where one warp suffices - GeForce issues FP64 at
 /// 1/64 of FP32.  The kernels after this one remove both and select the same list in the same order.
-__global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, int n_tokens,
-                               const int* __restrict__ history, int history_len, const SamplerParams p,
-                               int* __restrict__ out) {
+__global__ void __launch_bounds__(kRowThreads) sampler_kernel(const float* __restrict__ logits, int n_vocab,
+                                                              int n_tokens, const int* __restrict__ history,
+                                                              int history_len, const SamplerParams p,
+                                                              int* __restrict__ out) {
     const int t = blockIdx.x;
     if (t >= n_tokens) return;
     const float* l = logits + (size_t) t * n_vocab;
