@@ -1284,7 +1284,8 @@ int test_kv_q4(std::mt19937& rng, cudaStream_t s) {
 }
 
 // ---- the indexer append: one call per token  vs  native_qsa_indexer_append_multi (blocks completed inside the
-// window, the first cell, and rejected tokens' -1 positions)
+// window, the first cell, and rejected tokens' -1 positions) and native_qsa_indexer_append_run (the consecutive cells
+// alone, up to a prompt's sub-chunk)
 int test_indexer_append(std::mt19937& rng, cudaStream_t s) {
     const lamina::kernels::QsaShapes sh = lamina::kernels::qsa_real_shapes();
     const int D = 128, max_cells = 4096;
@@ -1294,7 +1295,7 @@ int test_indexer_append(std::mt19937& rng, cudaStream_t s) {
     float* d_gamma = dev<float>(gamma.size());
     up(d_gamma, gamma);
     int bad = 0;
-    for (int n_tok = 1; n_tok <= 8; ++n_tok) {
+    for (int n_tok : {1, 2, 3, 4, 5, 6, 7, 8, 13, 61, 2048}) {
         for (int start : {0, 1, 2, 3, 5, 6, 7, 1022}) {
             for (int rejected = 0; rejected < 2; ++rejected) {
                 std::vector<float> raw((size_t) n_tok * D);
@@ -1310,8 +1311,8 @@ int test_indexer_append(std::mt19937& rng, cudaStream_t s) {
                 int32_t* d_pos = dev<int32_t>(pos.size());
                 up(d_raw, raw);
                 up(d_pos, pos);
-                float* bufs[2][3];
-                for (int p = 0; p < 2; ++p) {
+                float* bufs[3][3];   // per token, multi, run
+                for (int p = 0; p < 3; ++p) {
                     bufs[p][0] = dev<float>(tail.size());
                     bufs[p][1] = dev<float>(dead.size());
                     bufs[p][2] = dev<float>(pooled.size());
@@ -1321,12 +1322,16 @@ int test_indexer_append(std::mt19937& rng, cudaStream_t s) {
                 }
                 const lamina::kernels::QsaIndexerBuffers ib0{bufs[0][0], bufs[0][1], bufs[0][2]};
                 const lamina::kernels::QsaIndexerBuffers ib1{bufs[1][0], bufs[1][1], bufs[1][2]};
+                const lamina::kernels::QsaIndexerBuffers ib2{bufs[2][0], bufs[2][1], bufs[2][2]};
                 for (int t = 0; t < n_tok; ++t)
                     lamina::kernels::native_qsa_indexer_append(d_raw + (size_t) t * D, d_pos + t, 0, d_gamma, 1e-6f,
                                                                ib0, sh, max_cells, kTestRope, s);
                 float* d_snap = dev<float>(tail.size());
                 lamina::kernels::native_qsa_indexer_append_multi(d_raw, d_pos, 1, n_tok, 0, d_gamma, 1e-6f, ib1, sh,
                                                                  max_cells, kTestRope, s, d_snap);
+                if (!rejected)
+                    lamina::kernels::native_qsa_indexer_append_run(d_raw, start, n_tok, 0, d_gamma, 1e-6f, ib2, sh,
+                                                                   max_cells, kTestRope, s);
                 check(cudaStreamSynchronize(s), "indexer");
                 if (down(d_snap, tail.size()) != tail) {
                     std::fprintf(stderr, "indexer: n_tok %d start %d: the tail snapshot differs\n", n_tok, start);
@@ -1335,14 +1340,15 @@ int test_indexer_append(std::mt19937& rng, cudaStream_t s) {
                 cudaFree(d_snap);
                 const size_t sizes[3] = {tail.size(), dead.size(), pooled.size()};
                 const char* names[3] = {"tail", "dead", "pooled"};
-                for (int o = 0; o < 3; ++o) {
-                    const int b = bitwise_diff(down(bufs[0][o], sizes[o]), down(bufs[1][o], sizes[o]), names[o]);
-                    if (b)
-                        std::fprintf(stderr, "indexer: n_tok %d start %d rejected %d: %s differ\n", n_tok, start,
-                                     rejected, names[o]);
-                    bad += b;
-                }
-                for (int p = 0; p < 2; ++p) {
+                for (int path = 1; path < (rejected ? 2 : 3); ++path)
+                    for (int o = 0; o < 3; ++o) {
+                        const int b = bitwise_diff(down(bufs[0][o], sizes[o]), down(bufs[path][o], sizes[o]), names[o]);
+                        if (b)
+                            std::fprintf(stderr, "indexer: %s n_tok %d start %d rejected %d: %s differ\n",
+                                         path == 1 ? "multi" : "run", n_tok, start, rejected, names[o]);
+                        bad += b;
+                    }
+                for (int p = 0; p < 3; ++p) {
                     for (float* q : bufs[p]) cudaFree(q);
                 }
                 cudaFree(d_raw);
@@ -1351,8 +1357,9 @@ int test_indexer_append(std::mt19937& rng, cudaStream_t s) {
         }
     }
     cudaFree(d_gamma);
-    std::printf("indexer_append_multi: %s\n",
-                bad ? "MISMATCH" : "bitwise equal (1-8 tokens, 8 starts, rejected cells), the tail snapshot the tail");
+    std::printf("indexer_append_multi, _run: %s\n",
+                bad ? "MISMATCH"
+                    : "bitwise equal (1-2048 tokens, 8 starts, multi's rejected cells), the tail snapshot the tail");
     return bad;
 }
 

@@ -1042,15 +1042,15 @@ bool Prefill::ChunkRun::qsa_mixer(int64_t t0) {
     rope(b.q, P, NH, HD, NH * HD, pp, lamina::kernels::rope_scaling(), m.cs);
     rms_rows(b.q_idx, (const float*) wiqn->data, P * IQ, ID, ID, EPS, m.cs);
     rope(b.q_idx, P, IQ, ID, IQ * ID, pp, lamina::kernels::rope_scaling(), m.cs);
-    // the indexer appends of the sub-chunk; then scores + selection for many queries at once: a query reads completed
-    // blocks (final once completed) and `dead` for its own tail block
+    // the indexer appends of the sub-chunk (its cells consecutive: a run); then scores + selection for many queries at
+    // once: a query reads completed blocks (final once completed) and `dead` for its own tail block
     const lamina::kernels::QsaIndexerBuffers ib = core::qsa_indexer_buffers(st);
     mark(kPsQsaIndexer);
     try {   // (set_marks: in pieces, the layer's state copied out at each mark)
         by_marks(pp, P, l, mark_what, [&](int64_t a, int64_t z) {
-            lamina::kernels::native_qsa_indexer_append_multi(
-                b.idx_raw + a * ID, steps + a * SC + lamina::kernels::kStepPos, (int) SC, (int) (z - a), 0,
-                (const float*) wikn->data, EPS, ib, s, st.max_cells, lamina::kernels::rope_scaling(), m.cs);
+            lamina::kernels::native_qsa_indexer_append_run(b.idx_raw + a * ID, (int32_t) (pp + a), (int) (z - a), 0,
+                                                           (const float*) wikn->data, EPS, ib, s, st.max_cells,
+                                                           lamina::kernels::rope_scaling(), m.cs);
         });
     } catch (const std::exception& e) {
         err = std::string("prefill indexer: ") + e.what();
