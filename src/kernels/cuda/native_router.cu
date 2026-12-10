@@ -163,7 +163,7 @@ __device__ __forceinline__ void quantize_rows(const VerifyRouterArgs& a, int b) 
         // divisions approximate, a NaN's code 0 (the conversion's); the sum d times the codes'
         const unsigned amax = __reduce_max_sync(0xffffffffu, ax);
         const float famax = __all_sync(0xffffffffu, nan) ? __uint_as_float(0x7fffffffu) : __uint_as_float(amax);
-        const float d = q8_1_finite(div_approx(famax, 127.0f));   // #606: q8_1_finite.hpp
+        const float d = half_range(div_approx(famax, 127.0f));   // #606: q8_1_finite.hpp
         float q = 0.0f;
         if (amax != 0u && !nan) {   // roundf: half away from zero
             const float v = div_approx(x[j], d), r = truncf(v);
