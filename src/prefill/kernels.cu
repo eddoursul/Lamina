@@ -702,7 +702,7 @@ __device__ __forceinline__ void gdn_prep(const GdnIn<VPK>& in, GdnOut<VPK>& out,
     }
     if (pt >> 5) gdn_dots<VPK, true>(in, out, x, lane);
     else gdn_dots<VPK, false>(in, out, x, lane);
-    asm volatile("bar.sync 1, 64;\n" ::: "memory");
+    lamina::kernels::bar_sync(1, 64);
     if (jj < VPK) {   // row tt: A (FP32), P (FP16 pairs), the scales; branch-free, the row's dots loaded first
         constexpr float LOG2E = 1.4426950408889634f;
         const float gt = x.gm[jj][tt], bt = in.beta[jj][tt], gl = x.gm[jj][GCL - 1];
@@ -730,7 +730,7 @@ __device__ __forceinline__ void gdn_prep(const GdnIn<VPK>& in, GdnOut<VPK>& out,
         s[2 * GCL + tt] = bt;
         if (tt == 0) s[3 * GCL] = gex2(gl * LOG2E);
     }
-    asm volatile("bar.sync 1, 64;\n" ::: "memory");
+    lamina::kernels::bar_sync(1, 64);
     if (jj < VPK) {   // T = (I + A)^-1, column tt: x_t = -sum_{m < t} A[t][m] x_m, x_tt = 1
         float xv[GCL];
 #pragma unroll
