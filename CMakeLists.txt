@@ -565,6 +565,12 @@ if(LAMINA_ENABLE_CUDA)
   target_sources(q8_0_code_test PRIVATE tests/kernels/q8_0_code_fm.cu)
   set_source_files_properties(tests/kernels/q8_0_code_fm.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
   set_tests_properties(q8_0_code_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  # The draft layer's Q2_0 experts (moe_grouped_s2) against FP64 from ggml's reading of the GGUF blocks, stage by stage;
+  # a token alone bitwise its window's rows.  Again through SwiGLU's and the quantizer's two launches.
+  lamina_kernel_test(s2_expert_parity tests/kernels/s2_expert_parity.cpp LIBS ggml-base)
+  add_test(NAME s2_expert_parity_two_launches COMMAND s2_expert_parity)
+  set_tests_properties(s2_expert_parity s2_expert_parity_two_launches PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  set_tests_properties(s2_expert_parity_two_launches PROPERTIES ENVIRONMENT "LAMINA_S2_SWIGLU_Q8=0")
 
   # The control vector's kernel: against FP64, and bitwise against the writes and the norm it stands in for (synthetic)
   lamina_kernel_test(cvec_parity tests/kernels/cvec_parity.cpp LIBS lamina_prefill ARGS --selftest)

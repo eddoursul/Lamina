@@ -82,32 +82,6 @@ const char* dense_kind_of(uint32_t type) {
 }
 using Clock = std::chrono::steady_clock;
 
-/// One Q2_0 expert's GGUF blocks -> its blob (cpu/expert.hpp; tools/mtp_rt.py's blob_of).  `gu`: 2*FF rows of H/64
-/// blocks, the gate's rows then the up's; `dn`: H rows of FF/64 blocks; a block is its fp16 scale and 16 bytes of
-/// codes.  The blob interleaves the gate/up rows (2r = gate r, 2r + 1 = up r) and keeps every row's codes in one plane,
-/// its scales in another: [gate/up codes | down codes | gate/up scales | down scales].
-void q2_blob(const uint8_t* gu, const uint8_t* dn, uint8_t* blob) {
-    namespace X = lamina::kernels::cpu;
-    uint8_t* codes = blob + X::O_GU_CODES;
-    uint8_t* scales = blob + X::O_GU_SCALES;
-    for (int r = 0; r < 2 * X::FF; ++r) {
-        const uint8_t* row = gu + (size_t) ((r & 1) ? X::FF + r / 2 : r / 2) * X::SC_GU * X::BB;
-        for (int b = 0; b < X::SC_GU; ++b, codes += X::BB - 2, scales += 2) {
-            std::memcpy(codes, row + b * X::BB + 2, X::BB - 2);
-            std::memcpy(scales, row + b * X::BB, 2);
-        }
-    }
-    codes = blob + X::O_D_CODES;
-    scales = blob + X::O_D_SCALES;
-    for (int r = 0; r < X::H; ++r) {
-        const uint8_t* row = dn + (size_t) r * X::SC_D * X::BB;
-        for (int b = 0; b < X::SC_D; ++b, codes += X::BB - 2, scales += 2) {
-            std::memcpy(codes, row + b * X::BB + 2, X::BB - 2);
-            std::memcpy(scales, row + b * X::BB, 2);
-        }
-    }
-}
-
 /// Whether `path` is a model's GGUF (a qwen4exp file: its MTP block is the draft layer, load_nextn), not the draft
 /// layer's own file
 bool model_gguf(const std::string& path) {
@@ -490,7 +464,7 @@ bool MtpDrafter::load_file(const std::string& path, const ModelGeometry& g, uint
                 uint8_t* at = q2 ? src.data() : blob;
                 if (!file.read(g_at + e * gu_e, at, gu_e, why) || !file.read(d_at + e * dn_e, at + gu_e, dn_e, why))
                     return false;
-                if (q2) q2_blob(at, at + gu_e, blob);
+                if (q2) lamina::kernels::q2_blob(at, at + gu_e, blob);
                 return true;
             },
             err);
