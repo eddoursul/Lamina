@@ -29,6 +29,7 @@
 
 namespace lamina::kernels {
 namespace {
+static_assert(kMmvqMaxCols <= 8, "a window's columns within mma's N");
 
 __device__ __forceinline__ void mma16(int (&c)[4], int a0, int a1, int b0) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
