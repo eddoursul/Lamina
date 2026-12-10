@@ -14,7 +14,8 @@ namespace lamina::kernels {
 constexpr unsigned kFullMask = 0xffffffffu;   ///< every lane of a warp
 constexpr int kWarpSize = 32;
 
-/// Named barrier `id` (1-15: __syncthreads takes 0) over `threads` of the block's threads (whole warps): bar_sync
+/// Named barrier `id` (0-15; __syncthreads is barrier 0 over the whole block, so a kernel that names 0 calls no
+/// __syncthreads where those threads wait) over `threads` of the block's threads (whole warps): bar_sync
 /// waits until they have all arrived, bar_arrive counts the caller's warp in and goes on (a producer's signal).  The
 /// "memory" clobber keeps the compiler's shared memory accesses on their side of it.
 __device__ __forceinline__ void bar_sync(int id, int threads) {

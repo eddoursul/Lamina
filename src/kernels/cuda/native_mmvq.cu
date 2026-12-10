@@ -1480,8 +1480,8 @@ namespace {
 // (qkv's 10240), and more (the queries' 12288, the head's); 0: native_mmvq's kernels, which spread a row over four
 // warps (IQ3_S's decode the weights once a column).  The fastest in the verify window on the RTX 3090
 // (the kernels alone, CUPTI traces beside the other branches); 5-8 columns take 2 rows from 2048.  An RTX 50 takes
-// IQ4_XS's 8192-12287 rows at 4 columns two a warp: one keeps a 16-byte frame in its k loop there (14.2 us against
-// 16.0 at 10240 rows, mm1_bench; the 3090's 24.3-24.9 against 22.9-23.4).
+// IQ4_XS's 8192-12287 rows at 4 columns two a warp, the faster there (14.2 us against 16.0 at 10240 rows, mm1_bench),
+// where the 3090 keeps one (22.9-23.4 against 24.3-24.9).
 struct IlRows {
     int type;
     uint8_t r[4][5];

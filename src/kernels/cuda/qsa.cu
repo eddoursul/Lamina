@@ -106,7 +106,7 @@ void qsa_step_fill(int32_t* host_step, int64_t pos, const QsaShapes& s) {
     if (pos < 0) fail("qsa_step_fill: pos < 0");
     // ONE PLACE COMPUTES ALL FOUR, which is the whole reason the step state is a BUFFER rather than four separate
     // parameters: `n_kv`, `n_bid` and `width` are DERIVED from `pos`, so a caller filling them in itself could fill
-    // them inconsistently.  One H2D per token updates all of them and no entry point takes a per-token scalar.
+    // them inconsistently.  One copy of the record updates all of them and no entry point takes a per-token scalar.
     const int64_t n_kv = pos + 1;
     host_step[kStepPos] = (int32_t) pos;
     host_step[kStepNKv] = (int32_t) n_kv;

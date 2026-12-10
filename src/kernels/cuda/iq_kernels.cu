@@ -298,7 +298,9 @@ __device__ __forceinline__ void gus_sub_pass(const uint8_t* wg, const uint8_t* w
 // and up rows), two entries a pass at MINB blocks an SM, the codebook copied to shared memory (its scattered lookups
 // 5-15% faster there).  Two blocks (64 registers at 80 calls; four entries took 128, one block an SM, 2-17% slower at
 // 1-2 tokens), but IQ3_S at 80 calls on an RTX 50 at one: its two-block code keeps a 104-byte frame in the entry loop,
-// 7-8% slower there (the 3090's other frames, IQ2_XXS at 80 calls and IQ3_S at 64, cost less than one block an SM).
+// 7-8% slower there.  The other framed instances (the 3090's IQ2_XXS at 80 calls and IQ3_S at 64, the RTX 50's IQ2_S
+// at 80, 8 bytes) keep two: one block an SM is later at a token (IQ3_S 2.8%, IQ2_XXS 4-12% at 1-4 tokens), sooner at
+// 2-8 for IQ3_S (2-16%) and at 8 for IQ2_XXS (12.5%); the other instances 2-19% later at one.
 template <int TG, int NS, int MINB = 2>
 __global__ void __launch_bounds__(GUS_WARPS * 32, MINB)
 native_gus_sub_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,

@@ -251,7 +251,7 @@ namespace pf {
 constexpr int NT = 384;
 constexpr int KS = 2, VS = 3;   // slots of the K and V rings
 enum : int {
-    END = 0,
+    END = 0,   // every other id is taken; the kernel's one __syncthreads precedes the role split
     FULL_K = 1,
     EMPTY_K = FULL_K + KS,
     FULL_V = EMPTY_K + KS,

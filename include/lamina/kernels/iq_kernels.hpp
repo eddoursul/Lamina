@@ -38,7 +38,8 @@ bool iq_mmvq_il_supported(int ggml_type) noexcept;
 void iq_mmvq_il(int ggml_type, const void* w, const void* x_q8_1, const void* x_il, float* y, int n_in, int n_out,
                 int ncols, void* stream, int rows);
 
-/// Dequantize `n` contiguous values (n a multiple of 256) to fp16 / fp32.
+/// Dequantize `n` contiguous values (n a multiple of 256) to fp16; to fp32, the tests' reference (the values the fp16
+/// form rounds).
 void iq_dequant_f16(int ggml_type, const void* src, int64_t n, uint16_t* dst, void* stream);
 void iq_dequant_f32(int ggml_type, const void* src, int64_t n, float* dst, void* stream);
 /// Rows `tokens[0..n_tok)` (device ids) of a GGUF embedding table of `n_rows` rows (`row_bytes` each; the table may

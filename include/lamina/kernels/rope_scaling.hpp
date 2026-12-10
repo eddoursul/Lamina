@@ -4,7 +4,7 @@
 // --yarn-orig-ctx names another).  Scaling re-uses positions past that by rescaling the rotation angles; the
 // Flash-Next path's command line sets it (it reads no `rope.scaling` keys).  Three types, the llama.cpp set:
 //
-//   none    freq_scale 1, no correction                      - today's behaviour, exactly
+//   none    freq_scale 1, no correction                      - the unscaled rotation, exactly
 //   linear  Position Interpolation: angles shrunk by 1/factor - every position fits again, all
 //           frequencies compressed uniformly
 //   yarn    YaRN: high-frequency pairs keep their trained angles (extrapolate), low-frequency
@@ -23,12 +23,13 @@
 // HOW IT REACHES THE ROPE.  Every rope kernel takes the resolved constants as kernel arguments
 // (`RopeKernelArgs`, through `rope_scaled_angle`), in an instance of its own: the unscaled kernels carry no scaling.
 //
-// **PROCESS CONSTANTS, SET ONCE BEFORE CAPTURE.**  A CUDA graph bakes kernel ARGUMENTS at capture
+// **A RUN'S CONSTANTS, SET BEFORE CAPTURE.**  A CUDA graph bakes kernel ARGUMENTS at capture
 // time, so the scaling must be fixed before `session_init` captures the layers - which is exactly
 // the constraint the per-token positions already respect by living in device memory (the window's staging).
-// `rope_scaling_set()` is called once from the engine's startup, after CLI and GGUF defaults meet,
-// before any graph exists.  There is deliberately no way to change it mid-process: the K already in
-// the cache is stored POST-RoPE, so a mid-run change would mix two scalings in one cache.
+// `rope_scaling_set()` is called at each run's start (lamina's server runs one model after another in its process),
+// after CLI and GGUF defaults meet, before any of the run's graphs exist and with no kernel of an earlier run in
+// flight.  There is deliberately no way to change it within a run: the K already in the cache is stored POST-RoPE,
+// so a change would mix two scalings in one cache.
 #pragma once
 
 #include "lamina/kernels/hd.hpp"
@@ -41,7 +42,7 @@ enum class RopeScalingType { None, Linear, YaRN };
 
 /// The float32 constants the rope kernels take (`rope_scaled_angle`'s arguments).  The defaults are
 /// the identity: freq_scale 1, no correction, magnitude 1 - with them the helper computes `cosf(theta) * 1.0f`
-/// on `1.0f * theta`, which is exactly today's unscaled `cosf(theta)` bit for bit.
+/// on `1.0f * theta`, which is the unscaled `cosf(theta)` bit for bit.
 struct RopeKernelArgs {
     float freq_scale = 1.0f;
     float corr_low = 0.0f;
@@ -90,7 +91,7 @@ struct RopeScaling {
     }
 
     /// The rope kernels' constants.  `none` returns the identity constants WHATEVER the other knobs hold, so an
-    /// unscaled run computes exactly what it computed before scaling existed.  Linear/YaRN: ggml's `rope_yarn`
+    /// unscaled run computes the unscaled rotation exactly.  Linear/YaRN: ggml's `rope_yarn`
     /// arguments (`attn_factor` is the raw knob; the helper applies the log term when correcting).
     RopeKernelArgs kernel_args(int n_rot) const {
         RopeKernelArgs a;
@@ -172,9 +173,9 @@ inline const char* rope_scaling_invalid(const RopeScaling& s) {
     return nullptr;
 }
 
-/// The process's one rope configuration.  Set it ONCE at startup, after the CLI and the model file
+/// The running engine's rope configuration.  Set at each run's start, after the CLI and the model file
 /// have agreed on the values and BEFORE `session_init` (which captures the graphs); read it when launching
-/// the rope kernels.  Plain storage, no atomics: one writer on the startup thread, every reader after it.
+/// the rope kernels.  Plain storage, no atomics: one writer on the starting thread, every reader after it.
 void rope_scaling_set(const RopeScaling& scaling);
 const RopeScaling& rope_scaling();
 

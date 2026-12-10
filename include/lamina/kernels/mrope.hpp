@@ -7,12 +7,11 @@
 // share t and differ in h and w (mtmd: t = p, h = p + y, w = p + x), and the text after it continues at
 // p + max(nx, ny), not at its cell index.
 //
-// The table: nullptr (the default) keeps every kernel exactly as before - the position a caller passes is the
-// rotary position.  Set, it is a DEVICE int32 [cells][3] (t, h, w) and the position a caller passes is read as a
-// CELL index; pair i rotates by mrope_pos(tab, cell, i).  Every caller in the engine passes
-// cell indices, so the table covers the prompt path, the verify window and the MTP drafter at once.
-// The pointer must be set before any CUDA graph is captured (kernels take it as an argument); the contents may
-// change between requests.
+// The table: nullptr (the default): the position a caller passes is the rotary position.  Set, it is a DEVICE int32
+// [cells][3] (t, h, w) and the position a caller passes is read as a CELL index; pair i rotates by mrope_pos(tab, cell,
+// i).  Every caller in the engine passes cell indices, so the table covers the prompt path, the verify window and the
+// MTP drafter at once. The pointer must be set before any CUDA graph is captured (kernels take it as an argument); the
+// contents may change between requests.
 #pragma once
 
 #include <cstdint>

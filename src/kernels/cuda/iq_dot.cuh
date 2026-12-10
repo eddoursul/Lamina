@@ -1,6 +1,7 @@
 // src/kernels/cuda/iq_dot.cuh - the GGUF formats' dot products against q8_1 activations (one call covers a slice of a
 // block), for iq_kernels.cu and the parity test that keeps its earlier expert kernels: the i-quants, Q5_0, Q5_1, IQ1_S,
-// NVFP4, MXFP4, BF16 and Gyro-L's trellis here, the formats the dense products run too from vecdotq.cuh.
+// NVFP4, MXFP4, BF16 and Gyro-L's trellis here, the formats the dense products run too from vecdotq.cuh; and
+// --expert-math exact's dots against the CPU's activation formats (Q8_K, Q8_0, Q8_1).
 //
 // Transcribed from llama.cpp (ggml/src/ggml-cuda/vecdotq.cuh at the commit in third_party/ggml/VERSION.txt; MIT
 // license, third_party/ggml/LICENSE); the i-quants apply their signs another way (`sign_masks`), with the same
@@ -954,9 +955,10 @@ template <int TY> __device__ __forceinline__ float row_dot(const uint8_t* row, c
 
 // ---------------------------------------------------------------- native activation-contract dots
 // The native CPU path uses ggml's vec_dot_type, not the CUDA q8_1 convenience format.  UD-Q4_K_XL has
-// Q4_K/Q5_K -> Q8_K for gate/up and Q5_1 -> Q8_1 or Q8_0 -> Q8_0 for down.  These helpers mirror ggml's
-// generic integer formulas.  Each lane owns eight values of every Q8_K superblock; the warp then sums the
-// integer partials in FP32.  This keeps the quantized codes and scale/min terms identical to the CPU contract.
+// Q4_K/Q5_K -> Q8_K for gate/up and Q5_1 -> Q8_1 or Q8_0 -> Q8_0 for down.  These helpers follow each dot's x86 AVX2
+// branch in ggml: a lane of an eight-lane group owns 32 values of a super-block (Q8_0: 4 of a block), one of the AVX2
+// accumulator's eight floats, and the group sums them in hsum_float_8's order.  The quantized codes and scale/min
+// terms are the CPU contract's.
 // A K-quant super-block's eight 6-bit scales as bytes and its eight mins as two words, sub-block i's min byte i % 4 of
 // word i / 4 (ggml's kmask unpacking): a lane reads mins 2l and 2l + 1 at its runtime l by shifts, where bytes of an
 // array would sit in a stack frame
@@ -1007,7 +1009,7 @@ __device__ __forceinline__ float row_dot_k_q8_k_cpu_avx2(const uint8_t* row, siz
 
         // This is the integer grouping produced by AVX2 maddubs/madd in ggml:
         // each output lane sums four adjacent q4/q5 bytes, with the low and high
-        // nibbles occupying the two 32-value halves of the super-block.
+        // nibbles occupying the two 32-value halves of each 64-value quarter.
         {
             int32_t si = 0;
 #pragma unroll
@@ -1042,9 +1044,9 @@ __device__ __forceinline__ float row_dot_k_q8_k_cpu_avx2(const uint8_t* row, siz
         }
         if constexpr (Q5) {
             // AVX2 Q5_K reduces the four signed integer min products inside
-            // each 256-element block, then performs one scalar FP32 FMA into
-            // a persistent summs value. Q4_K intentionally keeps its existing
-            // four-lane packed min accumulator below.
+            // each 256-element block, then adds dmin times them into a
+            // persistent summs (one FMA, or a product and a sum: fma_mins).
+            // Q4_K keeps its four-lane packed min accumulator below.
             const int32_t mi0 = __shfl_sync(0xffffffffu, mi, 0, 8);
             const int32_t mi1 = __shfl_sync(0xffffffffu, mi, 1, 8);
             const int32_t mi2 = __shfl_sync(0xffffffffu, mi, 2, 8);

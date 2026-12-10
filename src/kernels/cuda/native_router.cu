@@ -101,8 +101,8 @@ __launch_bounds__(256, 1) __global__ void route(const float* __restrict__ logits
 // ===================================== the verify window's router in one kernel ======================================
 //
 // For T tokens: the first blocks (scheduled first) write the input rows' other forms, and fence; then a block a row
-// of the logits (bf16_gemv_fp32_mmvf_multi's 256-thread block, mmvf_multi_row).  The last block to finish routes the
-// tokens (`route_token`, a warp each); the routing warps, which wrote the mapped ids and weights, fence; then the
+// of the logits (bf16_gemv_fp32_mmvf_multi's 256-thread block, mmvf_multi_rows<B, 1>).  The last block to finish routes
+// the tokens (`route_token`, a warp each); the routing warps, which wrote the mapped ids and weights, fence; then the
 // ring's number, and the plan of the main GPU's hits (hit_plan_block).  In place of the gemv, the top K,
 // doorbell_publish and verify_hit_plan.  A template of the routing's shape (NE experts, K picks: with_routing).
 //
@@ -275,8 +275,8 @@ __global__ void __launch_bounds__(NE) bias_update(const float* __restrict__ logi
     for (int t = 0; t < n_tok; ++t) d += logits[t * NE + e] - predicted[t * NE + e];
     bias[e] = fmaf(scale, d, bias[e]);
 }
-// The router's contract for the other (experts, top-k) shapes - Qwen3.6-35B-A3B's 256 / 8 - one warp per token, n_tok
-// tokens (8 per block).  The 512 / 10 shape keeps the Flash-Next kernels above.
+// The router's contract for the (experts, top-k) shapes but 512 / 10 - Qwen3.6-35B-A3B's 256 / 8 - one warp per token,
+// n_tok tokens (8 per block).  native_router_topk sends 512 / 10 to native_router_top10's kernels.
 template <int NE, int K>
 __launch_bounds__(256, 1) __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict__ ids,
                                                      float* __restrict__ weights, int n_tok) {
@@ -294,7 +294,7 @@ bool router_spans_ok(const float* logits, size_t nl, const int32_t* ids, const f
 }   // namespace
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok,
                         void* stream) {
-    if (n_expert == kRouteExperts && k == kRoutePicks) {   // Flash-Next's kernels, unchanged
+    if (n_expert == kRouteExperts && k == kRoutePicks) {   // native_router_top10's kernels
         if (n_tok == 1) native_router_top10(logits, ids, weights, stream);
         else native_router_top10_multi(logits, ids, weights, n_tok, stream);
         return;

@@ -108,8 +108,8 @@ inline int64_t qsa_max_selection_width(const QsaShapes& s) { return s.idx_top_k 
 /// exactly why they live in one buffer with one writer: `qsa_step_fill` computes all four from `pos`, so a caller
 /// cannot update one and forget another.
 ///
-/// It is written by a plain H2D copy of four int32 from pinned memory, which IS capturable and re-reads its
-/// source at replay - so the same buffer works in a captured graph and in a direct launch.
+/// It is written by the caller's copy: in the graphs copy_from_mapped_multi, a kernel that re-reads mapped memory at
+/// replay - so the same buffer works in a captured graph and in a direct launch; on the prompt path one copy a chunk.
 enum QsaStep : int {
     kStepPos = 0,     ///< the new cell's sequence position
     kStepNKv = 1,     ///< pos + 1: how many cells are in the cache
