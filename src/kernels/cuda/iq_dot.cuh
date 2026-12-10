@@ -1098,19 +1098,14 @@ __device__ __forceinline__ float row_dot_k_q8_k_cpu_avx2(const uint8_t* row, siz
     return __shfl_sync(mask, result, 0, 8);
 }
 
-// Row-stride-aware versions.  The caller supplies the block stride so this remains valid if ggml changes padding.
-template <bool Q5>
-__device__ __forceinline__ float row_dot_k_q8_k_stride(const uint8_t* row, size_t block_stride, const block_q8_K* x,
-                                                       int nb, int lane, bool fma_mins) {
-    return row_dot_k_q8_k_cpu_avx2<Q5>(row, block_stride, x, nb, lane, fma_mins);
-}
-
-__device__ __forceinline__ float row_dot_q8_0_q8_0(const uint8_t* row, size_t row_stride, const block_q8_0* x, int nb,
+// ggml's x86 Q8_0 x Q8_0 dot (its AVX2 branch): a lane of an eight-lane group four values of each block, its blocks
+// `block_stride` bytes apart, the group's sums in hsum_float_8's order
+__device__ __forceinline__ float row_dot_q8_0_q8_0(const uint8_t* row, size_t block_stride, const block_q8_0* x, int nb,
                                                    int lane) {
     const int l = lane & 7;
     float acc = 0.0f;
     for (int kbx = 0; kbx < nb; ++kbx) {
-        const auto* w = (const block_q8_0*) (row + (size_t) kbx * row_stride);
+        const auto* w = (const block_q8_0*) (row + (size_t) kbx * block_stride);
         const block_q8_0* a = x + kbx;
         int32_t si = 0;
 #pragma unroll

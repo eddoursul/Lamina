@@ -701,7 +701,7 @@ native_gus_contract_kernel(const unsigned long long* __restrict__ grp_ptr, const
             // bitwise those of the four dots in turn.
             static_assert(GUS_ROWS == 2, "four eight-lane groups: the gate and up dots of two rows");
             const int q = lane >> 3;
-            const float dv = row_dot_k_q8_k_stride<TG == GgmlType::Q5_K>(
+            const float dv = row_dot_k_q8_k_cpu_avx2<TG == GgmlType::Q5_K>(
                 (q & 1 ? wu : wg) + (size_t) (q >> 1) * L.gu_row, block_stride, x, nb, lane, L.q5k_fma);
             float sg[GUS_ROWS], su[GUS_ROWS];
             sg[0] = __shfl_sync(0xffffffffu, dv, 0);
@@ -766,9 +766,9 @@ __global__ void exact_dot_rows_kernel(int type, const uint8_t* __restrict__ rows
     const uint8_t* row = rows + (size_t) min(r, n_rows - 1) * row_bytes;   // every lane takes part in the shuffles
     const size_t bs = row_bytes / (size_t) nb;
     float v = 0.0f;
-    if (type == GgmlType::Q4_K) v = row_dot_k_q8_k_stride<false>(row, bs, (const block_q8_K*) x, nb, lane, fma_mins);
+    if (type == GgmlType::Q4_K) v = row_dot_k_q8_k_cpu_avx2<false>(row, bs, (const block_q8_K*) x, nb, lane, fma_mins);
     else if (type == GgmlType::Q5_K)
-        v = row_dot_k_q8_k_stride<true>(row, bs, (const block_q8_K*) x, nb, lane, fma_mins);
+        v = row_dot_k_q8_k_cpu_avx2<true>(row, bs, (const block_q8_K*) x, nb, lane, fma_mins);
     else if (type == GgmlType::Q8_0) v = row_dot_q8_0_q8_0(row, bs, (const block_q8_0*) x, nb, lane);
     else if (type == GgmlType::Q5_1) v = row_dot_q5_1_q8_1_cpu_avx2(row, (const block_q8_1*) x, nb, lane);
     if ((lane & 7) == 0 && r < n_rows) out[r] = v;
