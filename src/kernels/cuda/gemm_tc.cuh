@@ -398,11 +398,16 @@ __global__ void tc_reduce_kernel(const float* __restrict__ part, void* __restric
         s.w += p.w;
     }
     const float v[4] = {s.x * alpha, s.y * alpha, s.z * alpha, s.w * alpha};
+    long long row = i4 / N;   // the first value's row and column: one division, the others' a step each
+    int col = (int) (i4 - row * N);
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
-        const long long i = i4 + e;
-        if (i >= n_all) break;
-        const long long at = i / N * ldy + i % N;
+        if (i4 + e >= n_all) break;
+        const long long at = row * ldy + col;
+        if (++col == N) {
+            col = 0;
+            ++row;
+        }
         if constexpr (HALF) {
             __half* const y = (__half*) yv + at;
             *y = __float2half_rn(beta != 0.0f ? v[e] + beta * __half2float(*y) : v[e]);
