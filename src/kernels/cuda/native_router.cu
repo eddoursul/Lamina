@@ -28,9 +28,9 @@
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_router.hpp"
-#include "lamina/kernels/order_key.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/warp.cuh"
+#include "lamina/kernels/warp_topk.cuh"
 #include "mmvf_multi.cuh"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -46,7 +46,7 @@ constexpr float kBiasRate = 0.125f;   // the prediction bias's step: an eighth o
 static_assert(kRoutePrunedExperts == kRouteA3BExperts, "the bias update's smaller instance serves both routings");
 // One token, one warp: NE logits -> the top K ids and weights; ids2 and weights2 take copies when given.  The logits
 // load through the L2 (another block may have written them).  Each round takes the largest probability and, among
-// equal ones, the lowest expert (a lane's own best, then two warp reductions); only the winning lane rescans.
+// equal ones, the lowest expert (warp_topk).
 template <int NE, int K>
 __device__ __forceinline__ void route_token(const float* __restrict__ logits, int32_t* __restrict__ ids,
                                             float* __restrict__ weights, int32_t* ids2, float* weights2, int lane) {
@@ -70,33 +70,9 @@ __device__ __forceinline__ void route_token(const float* __restrict__ logits, in
         values[i] *= reciprocal;
         if (__isnanf(values[i])) values[i] = -FLT_MAX;
     }
-    float lbest = values[0];   // the lane's largest value, the lowest index among equal ones
-    int li = 0;
-#pragma unroll
-    for (int i = 1; i < NE / 32; ++i)
-        if (values[i] > lbest) {
-            lbest = values[i];
-            li = i;
-        }
     float selected = 0.0f, selected_sum = 0.0f;
-#pragma unroll 1
-    for (int rank = 0; rank < K; ++rank) {
-        const unsigned mine = order_key(lbest);
-        const unsigned top = __reduce_max_sync(0xffffffffu, mine);
-        const int expert = __reduce_min_sync(0xffffffffu, mine == top ? lane + li * 32 : 0x7fffffff);
-        const float best = order_key_float(top);
+    warp_topk<NE / 32, K>(values, lane, [&](int rank, int expert, float best) {
         if ((expert & 31) == lane) {
-#pragma unroll
-            for (int i = 0; i < NE / 32; ++i)
-                if (i == li) values[i] = -INFINITY;
-            lbest = values[0];
-            li = 0;
-#pragma unroll
-            for (int i = 1; i < NE / 32; ++i)
-                if (values[i] > lbest) {
-                    lbest = values[i];
-                    li = i;
-                }
             ids[rank] = expert;
             if (ids2 != nullptr) ids2[rank] = expert;
             // Deliberately accumulate by WINNING EXPERT lane, not output rank.
@@ -104,7 +80,7 @@ __device__ __forceinline__ void route_token(const float* __restrict__ logits, in
             selected_sum += best;
         }
         if (rank == lane) selected = best;
-    }
+    });
     selected_sum = max(warp_sum(selected_sum), kF16MinNormal);
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < K) {
@@ -304,55 +280,10 @@ __global__ void __launch_bounds__(NE) bias_update(const float* __restrict__ logi
 template <int NE, int K>
 __launch_bounds__(256, 1) __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict__ ids,
                                                      float* __restrict__ weights, int n_tok) {
-    static_assert(NE % 32 == 0 && K <= 32, "experts in whole warps, at most 32 picks");
-    constexpr int V = NE / 32;
     const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
-    if (tk >= n_tok) return;
-    logits += (size_t) tk * NE;
-    ids += (size_t) tk * K;
-    weights += (size_t) tk * K;
-    const int lane = threadIdx.x;
-    float values[V];
-#pragma unroll
-    for (int i = 0; i < V; ++i) values[i] = logits[lane + i * 32];
-    float maximum = -INFINITY;
-#pragma unroll
-    for (int i = 0; i < V; ++i) maximum = max(maximum, values[i]);
-    maximum = warp_max(maximum);
-    float sum = 0.0f;
-#pragma unroll
-    for (int i = 0; i < V; ++i) {
-        values[i] = expf(values[i] - maximum);
-        sum += values[i];
-    }
-    const float reciprocal = 1.0f / warp_sum(sum);
-#pragma unroll
-    for (int i = 0; i < V; ++i) {
-        values[i] *= reciprocal;
-        if (__isnanf(values[i])) values[i] = -FLT_MAX;
-    }
-    float selected = 0.0f, selected_sum = 0.0f;
-    for (int rank = 0; rank < K; ++rank) {
-        float best = values[0];
-        int expert = lane;
-#pragma unroll
-        for (int i = 1; i < V; ++i) {
-            if (values[i] > best) {
-                best = values[i];
-                expert = lane + i * 32;
-            }
-        }
-        warp_argmax(best, expert);
-        if ((expert & 31) == lane) {
-            values[expert / 32] = -INFINITY;
-            ids[rank] = expert;
-            selected_sum += best;
-        }
-        if (rank == lane) selected = best;
-    }
-    selected_sum = max(warp_sum(selected_sum), kF16MinNormal);
-    const float inverse_selected_sum = 1.0f / selected_sum;
-    if (lane < K) weights[lane] = selected * inverse_selected_sum;
+    if (tk < n_tok)
+        route_token<NE, K>(logits + (size_t) tk * NE, ids + (size_t) tk * K, weights + (size_t) tk * K, nullptr,
+                           nullptr, (int) threadIdx.x);
 }
 // `nl` bytes of logits, `no` of ids and of weights: each span taken, the three apart
 bool router_spans_ok(const float* logits, size_t nl, const int32_t* ids, const float* weights, size_t no) {

@@ -7,10 +7,10 @@
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/native_router.hpp"
-#include "lamina/kernels/order_key.cuh"
 #include "lamina/kernels/per_device.cuh"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/kernels/warp.cuh"
+#include "lamina/kernels/warp_topk.cuh"
 #include "lamina/prefill/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -19,7 +19,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
-#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -374,20 +373,8 @@ __global__ void __launch_bounds__(S) gdn_norm_kernel(float* __restrict__ y, cons
 }
 
 // ---------------------------------------------------------------- MoE
-// A lane's largest value and its slot, the lower slot of equals (constant indices: the slots stay in registers).
-template <int N> __device__ __forceinline__ void lane_best(const float (&v)[N], float& best, int& at) {
-    best = v[0];
-    at = 0;
-#pragma unroll
-    for (int i = 1; i < N; ++i)
-        if (v[i] > best) {
-            best = v[i];
-            at = i;
-        }
-}
 // a template of the routing (NE experts, TOPK a token: lamina::kernels::with_routing), a warp a token.  Each pick takes
-// the largest probability, the lower expert of equals: the lanes' bests through two integer reductions (their order
-// keys order alike: the probabilities hold no NaN and no -0), then the winning lane clears its slot and rescans.
+// the largest probability, the lower expert of equals (warp_topk: the probabilities hold no NaN and no -0).
 template <int NE, int TOPK>
 __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ wout,
                              int64_t T) {
@@ -414,26 +401,12 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
         v[i] *= rcp;
         if (isnan(v[i])) v[i] = -FLT_MAX;
     }
-    float lbest;
-    int li;
-    lane_best(v, lbest, li);
     float selected = 0.0f, selected_sum = 0.0f;
-#pragma unroll
-    for (int rank = 0; rank < TOPK; ++rank) {
-        const unsigned mine = lamina::kernels::order_key(lbest);
-        const unsigned top = __reduce_max_sync(lamina::kernels::kFullMask, mine);
-        const int ex = __reduce_min_sync(lamina::kernels::kFullMask, mine == top ? lane + li * 32 : INT_MAX);
-        const float best = lamina::kernels::order_key_float(top);
-        if ((ex & 31) == lane) {
-#pragma unroll
-            for (int i = 0; i < NE / 32; ++i)
-                if (i == li) v[i] = -INFINITY;
-            lane_best(v, lbest, li);
-            selected_sum += best;
-        }
+    lamina::kernels::warp_topk<NE / 32, TOPK>(v, lane, [&](int rank, int ex, float best) {
+        if ((ex & 31) == lane) selected_sum += best;
         if (lane == 0) ids[t * TOPK + rank] = ex;
         if (rank == lane) selected = best;
-    }
+    });
     selected_sum = fmaxf(warp_sum(selected_sum), lamina::kernels::kF16MinNormal);
     if (lane < TOPK) wout[t * TOPK + lane] = selected / selected_sum;
 }

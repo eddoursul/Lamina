@@ -11,6 +11,7 @@
 #include "lamina/kernels/native_router.hpp"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/warp.cuh"
+#include "lamina/kernels/warp_topk.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -128,9 +129,9 @@ __global__ void __launch_bounds__(kMoeOutSmallThreads) k_moe_out_small(float* x,
     }
 }
 
-/// route_topk<256, 8> (native_router.cu, copied: the same expressions) for n_tok <= 8 tokens (one warp each) and, in
-/// the same launch, group_rank (lamina/kernels/expert_groups.cuh)'s grouping of the picks.  block (32, 8).  HY as
-/// group_rank.
+/// native_router.cu's route_token<256, 8> (its softmax copied, the same expressions; warp_topk's picks) for n_tok <= 8
+/// tokens (one warp each) and, in the same launch, group_rank (lamina/kernels/expert_groups.cuh)'s grouping of the
+/// picks.  block (32, 8).  HY as group_rank.
 template <bool HY>
 __global__ void __launch_bounds__(256)
 k_route_group(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights, int n_tok,
@@ -162,25 +163,14 @@ k_route_group(const float* __restrict__ logits, int32_t* __restrict__ ids, float
             if (__isnanf(values[i])) values[i] = -FLT_MAX;
         }
         float selected = 0.0f, selected_sum = 0.0f;
-        for (int rank = 0; rank < K; ++rank) {
-            float best = values[0];
-            int expert = lane;
-#pragma unroll
-            for (int i = 1; i < V; ++i) {
-                if (values[i] > best) {
-                    best = values[i];
-                    expert = lane + i * 32;
-                }
-            }
-            lamina::kernels::warp_argmax(best, expert);
+        lamina::kernels::warp_topk<V, K>(values, lane, [&](int rank, int expert, float best) {
             if ((expert & 31) == lane) {
-                values[expert / 32] = -INFINITY;
                 ids[(size_t) tk * K + rank] = expert;
                 sids[tk * K + rank] = expert;
                 selected_sum += best;
             }
             if (rank == lane) selected = best;
-        }
+        });
         selected_sum = max(warp_sum(selected_sum), lamina::kernels::kF16MinNormal);
         const float inverse_selected_sum = frcp_fm(selected_sum);
         if (lane < K) weights[(size_t) tk * K + lane] = selected * inverse_selected_sum;
