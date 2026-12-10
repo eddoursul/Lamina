@@ -93,6 +93,8 @@ int main() {
     std::printf("refused arguments: std::invalid_argument, nothing launched\n");
     K::SamplerParams penalized;
     penalized.penalty_last_n = 64;   // with no history
+    K::SamplerParams greedy;
+    greedy.greedy = true;
     const Case refused[] = {
         {"copy_from_mapped_multi, 9 copies", [&] { K::copy_from_mapped_multi(nullptr, 9, s); }},
         {"doorbell_publish, k 1025", [&] { K::doorbell_publish(buf, ids, buf, 1, 1025, buf, ids, buf, nullptr, s); }},
@@ -171,6 +173,7 @@ int main() {
         {"copy_from_mapped", [&] { K::copy_from_mapped(buf, buf + 4, 8, s); }},
         {"quantize_q8_K", [&] { K::quantize_q8_K(buf, bytes, 256, s); }},
         {"gather_rows", [&] { K::gather_rows(bytes, 16, ids, 1, bytes + 16, s); }},
+        {"sample_tokens, greedy", [&] { K::sample_tokens(buf, 1, 16, nullptr, 0, greedy, ids, s); }},
         {"iq_dequant_f16",
          [&] { K::iq_dequant_f16(lamina::GgmlType::IQ4_NL, bytes, 256, (uint16_t*) (bytes + 512), s); }},
         // (a declined product returns: its case fails)

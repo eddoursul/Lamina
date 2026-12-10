@@ -9,16 +9,15 @@
 // only a comparison at the distribution level can tell them apart; the parity test does that against an
 // independently computed distribution.
 //
-// `sampler_greedy_kernel` is the plain argmax, one block per token over the vocabulary (on sm_90+ without penalties,
-// `sampler_greedy_cluster_kernel`: the same token from a cluster of 8 CTAs per row).  The sampled chain has
-// three implementations that pick the same token, bit for bit:
+// `sampler_greedy_kernel` is the greedy pick, one block per token over the vocabulary (the plain argmax's callers
+// take argmax_rows: verify_kernels.hpp).  The sampled chain has three implementations that pick the same token, bit
+// for bit:
 //   - the SPLIT top_k (default): `sampler_split_part_kernel` cuts each row into 4,096-logit blocks over the whole
 //     GPU, each keeps its own top_k, and `sampler_split_merge_kernel` merges those lists and runs the tail;
 //   - `sampler_one_block_kernel` (`LAMINA_SAMPLER_ONE_BLOCK=1`, and the fallback when the split cannot run): one
 //     block per token, `top_k` block-argmax rounds, each over the logits after the previous pick;
 //   - `sampler_kernel` (`LAMINA_OLD_SAMPLER=1`), the reference.
 // The first two share `sampled_tail_warp` (top_p / min_p / temperature / draw on one warp).
-#include "lamina/core/emulate.hpp"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -213,105 +212,6 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
         // A tie between two `-inf` candidates leaves `wi == n_vocab`, and the serial version answered 0.
         if (lane == 0) out[t] = (wi < n_vocab) ? wi : 0;
     }
-}
-
-/// **THE SAME ARGMAX ON A THREAD-BLOCK CLUSTER (sm_90+, S19), FOR THE CALLS WITHOUT PENALTIES.**  One block per
-/// token reads its 1 MB row (248,320 logits) on one SM with one load in flight per thread: latency-bound.  Here a
-/// cluster of `kAmCtas` CTAs shares the row, each thread keeps four loads in flight, and the CTAs' results meet in
-/// CTA 0's shared memory (distributed shared memory).  sample_tokens' unpenalized greedy rows take it (Hy4-flash's
-/// and Inkling 2's greedy picks; Flash-Next's windows pick through argmax_rows).
-///
-/// The answer is a function of the row alone, so it is the one-block kernel's bit for bit: the LOWEST index whose value
-/// is the largest non-NaN value above -inf (each thread walks its elements in ascending order with a strict `>`, and
-/// every merge takes the larger value or, on equality, the smaller index - an order-free rule), and 0 when there is
-/// none (all -inf / NaN), as there.  NaN never wins a `>`.
-///
-/// Barriers: a relaxed cluster arrive at entry, waited before the remote store (CTA 0 must be running); each CTA's
-/// result goes to slot `rank` of CTA 0, released by the next arrive; CTAs 1.. then exit (a cluster wait counts the
-/// threads that have not exited) and CTA 0 waits, reads its own slots, and writes the token.
-constexpr int kAmCtas = 8;   // CTAs per token (the portable cluster size)
-constexpr int kAmThreads = 1024;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-#define LAMINA_AM_CLUSTER 1
-#else
-#define LAMINA_AM_CLUSTER 0   // older targets: a trap, never launched (sample_greedy_cluster checks)
-#endif
-#if LAMINA_AM_CLUSTER
-__device__ __forceinline__ void am_take(float s, int v, float& bv, int& best) {
-    if (s > bv) {
-        bv = s;
-        best = v;
-    }
-}
-__device__ __forceinline__ void am_merge(float ov, int oi, float& bv, int& best) {
-    if (ov > bv || (ov == bv && oi < best)) {
-        bv = ov;
-        best = oi;
-    }
-}
-#endif
-// grid (kAmCtas, n_tokens), cluster (kAmCtas, 1, 1), kAmThreads threads
-__global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(const float* __restrict__ logits,
-                                                                            int n_vocab, int* __restrict__ out) {
-#if LAMINA_AM_CLUSTER
-    __shared__ float sv[kRowWarps];
-    __shared__ int si[kRowWarps];
-    __shared__ float cv[kAmCtas];   // on CTA 0: each CTA's result
-    __shared__ int ci[kAmCtas];
-    unsigned rank;
-    asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(rank));
-    asm volatile("barrier.cluster.arrive.relaxed.aligned;\n" ::: "memory");
-    const float* l = logits + (size_t) blockIdx.y * n_vocab;
-    float bv = __int_as_float(0xff800000);   // -inf; `n_vocab` is "no candidate", as in sampler_greedy_kernel
-    int best = n_vocab;
-    constexpr int S = kAmCtas * kAmThreads;
-    int v = (int) rank * kAmThreads + (int) threadIdx.x;
-    for (; v + 3 * S < n_vocab; v += 4 * S) {   // four independent loads, then taken in ascending order
-        const float x0 = l[v], x1 = l[v + S], x2 = l[v + 2 * S], x3 = l[v + 3 * S];
-        am_take(x0, v, bv, best);
-        am_take(x1, v + S, bv, best);
-        am_take(x2, v + 2 * S, bv, best);
-        am_take(x3, v + 3 * S, bv, best);
-    }
-    for (; v < n_vocab; v += S) am_take(l[v], v, bv, best);
-    for (int off = 16; off > 0; off >>= 1)
-        am_merge(__shfl_down_sync(kFullMask, bv, off), __shfl_down_sync(kFullMask, best, off), bv, best);
-    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
-    if (lane == 0) {
-        sv[warp] = bv;
-        si[warp] = best;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        bv = sv[lane];
-        best = si[lane];
-        for (int off = 16; off > 0; off >>= 1)
-            am_merge(__shfl_down_sync(kFullMask, bv, off), __shfl_down_sync(kFullMask, best, off), bv, best);
-    }
-    asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");   // CTA 0 runs
-    if (threadIdx.x == 0) {
-        uint64_t a;
-        asm volatile("mapa.u64 %0, %1, %2;\n" : "=l"(a) : "l"((uint64_t) &cv[rank]), "r"(0u));
-        *reinterpret_cast<float*>(a) = bv;
-        asm volatile("mapa.u64 %0, %1, %2;\n" : "=l"(a) : "l"((uint64_t) &ci[rank]), "r"(0u));
-        *reinterpret_cast<int*>(a) = best;
-    }
-    asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
-    if (rank != 0) return;
-    asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
-    if (warp == 0) {
-        bv = lane < kAmCtas ? cv[lane] : __int_as_float(0xff800000);
-        best = lane < kAmCtas ? ci[lane] : n_vocab;
-        for (int off = 16; off > 0; off >>= 1)
-            am_merge(__shfl_down_sync(kFullMask, bv, off), __shfl_down_sync(kFullMask, best, off), bv, best);
-        if (lane == 0) out[blockIdx.y] = (best < n_vocab) ? best : 0;
-    }
-#else
-    (void) logits;
-    (void) n_vocab;
-    (void) out;
-    __trap();
-#endif
 }
 
 /// sampler_kernel's top_k: k rounds of a block argmax over the logits not taken yet, penalised by the window
@@ -917,55 +817,6 @@ int2* split_scratch(void* stream, size_t entries) {
     return ptr;
 }
 
-// The greedy pick (no penalties) on a thread-block cluster of 8 CTAs per row (sm_90+): the same token as
-// sample_tokens' one-block argmax, which takes it unless LAMINA_ARGMAX_MULTI=0.  False (nothing launched) where it
-// cannot run: a card or a build below sm_90.  Device pointers; capturable.
-bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream) {
-    if (n_tokens <= 0 || n_vocab <= 0) return true;
-    if (n_tokens > kMaxGridYZ) return false;
-    // Per device (a layer split runs on several): 1 the cluster kernel runs here, 2 it does not - sm_90+ (the card's,
-    // or LAMINA_EMULATE_CC's), code built for it (an older build's PTX holds a trap: the PTX version says which), and
-    // room for one cluster of kAmCtas CTAs.
-    static int ok[kMaxDevices] = {};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) {
-        cudaGetLastError();
-        return false;
-    }
-    cudaLaunchConfig_t cfg{};
-    cudaLaunchAttribute at[1];
-    at[0].id = cudaLaunchAttributeClusterDimension;
-    at[0].val.clusterDim.x = kAmCtas;
-    at[0].val.clusterDim.y = 1;
-    at[0].val.clusterDim.z = 1;
-    cfg.gridDim = dim3(kAmCtas, 1, 1);
-    cfg.blockDim = dim3(kAmThreads, 1, 1);
-    cfg.dynamicSmemBytes = 0;
-    cfg.stream = (cudaStream_t) stream;
-    cfg.attrs = at;
-    cfg.numAttrs = 1;
-    if (ok[dev] == 0) {
-        int major = 0, clusters = 0;
-        cudaFuncAttributes fa{};
-        const bool runs =
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            lamina::cc_major_of(major) >= 9 &&
-            cudaFuncGetAttributes(&fa, sampler_greedy_cluster_kernel) == cudaSuccess && fa.ptxVersion >= 90 &&
-            fa.binaryVersion >= 90 &&
-            cudaOccupancyMaxActiveClusters(&clusters, sampler_greedy_cluster_kernel, &cfg) == cudaSuccess &&
-            clusters >= 1;
-        cudaGetLastError();
-        ok[dev] = runs ? 1 : 2;
-    }
-    if (ok[dev] != 1) return false;
-    cfg.gridDim = dim3(kAmCtas, (unsigned) n_tokens, 1);
-    const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_cluster_kernel, logits, n_vocab, out);
-    if (e != cudaSuccess) {
-        cuda_failed("sample_tokens cluster launch: %s", cudaGetErrorString(e));
-    }
-    return true;
-}
-
 /// Lets `kernel` take `bytes` of dynamic shared memory: past the 48 KB any launch may take (a vocabulary past
 /// ~380,000 ids, a window past ~4,000 at the engine's) the attribute is raised, up to what this GPU gives a block, or
 /// the call is refused
@@ -1005,18 +856,10 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     // a temperature under 1e-30 (or NaN) is greedy: from ~1e-37 on, logit / T overflows and the softmax turns NaN,
     // which drew the last kept candidate; down to 1e-30 the softmax is already greedy but for exact ties
     if (p.greedy || !(p.temperature >= 1e-30f)) {
-        // Without penalties (no window) on sm_90+, a cluster of CTAs per token - the same token; see
-        // `sampler_greedy_cluster_kernel`.  LAMINA_ARGMAX_MULTI=0: always the one-block kernel.
-        static const bool multi = [] {
-            const char* v = std::getenv("LAMINA_ARGMAX_MULTI");
-            return !v || std::atoi(v) != 0;
-        }();
         // One block per token over the vocabulary.  See `sampler_greedy_kernel`.
-        if (!(multi && window == 0 && !p.logit_bias && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream))) {
-            fit_window_smem(sampler_greedy_kernel, shmem, n_vocab, window);
-            sampler_greedy_kernel<<<(unsigned) n_tokens, kRowThreads, shmem, (cudaStream_t) stream>>>(
-                logits, n_vocab, history, history_len, p, out);
-        }
+        fit_window_smem(sampler_greedy_kernel, shmem, n_vocab, window);
+        sampler_greedy_kernel<<<(unsigned) n_tokens, kRowThreads, shmem, (cudaStream_t) stream>>>(
+            logits, n_vocab, history, history_len, p, out);
     } else if (sampled_path() == SampledPath::Old) {
         // The same block-per-token shape: the selection's k argmax rounds reduce inside the block.  See
         // `sampler_kernel`'s header for what the old one-thread-per-token launch cost.
