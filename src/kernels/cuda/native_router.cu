@@ -355,9 +355,6 @@ bool overlap(const void* a, size_t an, const void* b, size_t bn) {
     return ap < bp + bn && bp < ap + an;
 }
 }   // namespace
-bool native_router_topk_supported(int n_expert, int k) {
-    return (n_expert == kRouteExperts && k == kRoutePicks) || (n_expert == kRouteA3BExperts && k == kRouteA3BPicks);
-}
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok,
                         void* stream) {
     if (n_expert == kRouteExperts && k == kRoutePicks) {   // Flash-Next's kernels, unchanged
