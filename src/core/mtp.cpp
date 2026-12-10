@@ -361,7 +361,7 @@ void MtpDrafter::carve(Bump& b) {
     kcur_ = b.take<float>(T * NKV * HD);
     vcur_ = b.take<float>(T * NKV * HD);
     attn32_ = b.take<float>(R1 * NH * HD);
-    attn_scratch_ = b.take<float>((uint64_t) attn_scratch_floats_);   // the full layer runs one row at a time
+    attn_scratch_ = b.take<float>(R1 * (uint64_t) attn_scratch_floats_);   // a query's each (qsa_decode_attn_batch)
     logits_ = b.take<float>(R1 * (uint64_t) g.n_expert);
     w_ = b.take<float>(R1 * K);
     ids_ = b.take<int32_t>(R1 * K);

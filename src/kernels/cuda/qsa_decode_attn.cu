@@ -37,6 +37,7 @@ constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int PT = 64;          // cells per tile
 constexpr int SPLIT_MAX = 20;   // a decode query's splits at most
+static_assert(SPLIT_MAX % 4 == 0, "the merge's four groups take every fourth split's sums (float4 o[SPLIT_MAX / 4])");
 static_assert(4 * PT == HD, "the FP16 kernel's quarters' partial scores hold a head's HD odd sums at the end");
 
 // The decode's partial results, per query `stride` floats: [split][head][HD] sums of p * v (p relative to the split's
