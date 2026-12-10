@@ -1061,6 +1061,10 @@ void validate_pointer(const void* p) {
 void validate_stream(void* stream) {
     if (!stream) throw std::invalid_argument("native MMVQ requires an explicit non-null CUDA stream");
 }
+void validate_il(const void* x_il) {
+    if (!span_ok({x_il, 0, kQ81IlAlign}))
+        throw std::invalid_argument("native MMVQ requires a non-null 16-byte aligned interleaved copy");
+}
 void launch_check() {
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) {
@@ -1305,6 +1309,7 @@ void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y, int n
 
 bool native_mmvq_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_in, int ncols, void* stream) {
     using F = SmallTraits<block_q8_0, 8>;
+    validate_stream(stream);
     // (a row of fewer blocks than an iteration takes, and the generic multi-column layout, are other kernels)
     if (ggml_type != GgmlType::Q8_0 || jobs == nullptr || n_jobs < 1 || n_jobs > kMmvqJobs || ncols < 1 ||
         ncols > MAX_NCOLS || n_in <= 0 || n_in % 32 != 0 || n_in / F::DIV < F::BPI || !g_multi_exact)
@@ -1332,13 +1337,15 @@ bool native_mmvq_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_in, 
 
 bool native_mmvq_il_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_in, int ncols, void* stream) {
     constexpr int R = 2;   // (Q8_0's rows a warp at 3+ columns, il_rows)
+    validate_stream(stream);
     if (ggml_type != GgmlType::Q8_0 || jobs == nullptr || n_jobs < 1 || n_jobs > kMmvqJobs || ncols < 2 ||
         ncols > MAX_NCOLS || n_in <= 0 || n_in % 32 != 0 || !g_multi_exact)
         return false;
     MmvqIlJobTable jt{};
     int groups = 0;
     for (int j = 0; j < n_jobs; ++j) {
-        if (jobs[j].weights == nullptr || jobs[j].x_il == nullptr || jobs[j].y == nullptr || jobs[j].n_out <= 0)
+        if (jobs[j].weights == nullptr || !span_ok({jobs[j].x_il, 0, kQ81IlAlign}) || jobs[j].y == nullptr ||
+            jobs[j].n_out <= 0)
             return false;
         const Q81IlParts parts = q8_1_il_parts(jobs[j].x_il, n_in, ncols);
         jt.w[j] = jobs[j].weights;
@@ -1564,6 +1571,12 @@ bool native_mmvq_il_takes(int ggml_type, int n_out, int ncols) noexcept {
 
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
                     int n_out, int ncols, void* stream, bool tensor_cores) {
+    // what every path reads, first (il_rows indexes its table by ncols)
+    if (ncols < 1 || ncols > MAX_NCOLS || n_out <= 0)
+        throw std::invalid_argument("native MMVQ requires 1 <= ncols <= 8 and n_out > 0");
+    validate_pointer(weights);
+    validate_pointer(y);
+    validate_stream(stream);
     if (ncols >= 2 && tensor_cores && !g_tune_rows &&
         native_mma(ggml_type, weights, x_il, y, n_in, n_out, ncols, stream))
         return;
@@ -1573,15 +1586,13 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
         native_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
         return;
     }
+    if (ncols == 1) validate_pointer(x_q8_1);
+    else validate_il(x_il);
     if (!il) {
         iq_mmvq_il(ggml_type, weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream, r);
         return;
     }
     validate_shape(n_in, ncols, ggml_type == GgmlType::Q8_0 ? Q8K : QK);
-    validate_pointer(weights);
-    validate_pointer(ncols == 1 ? x_q8_1 : x_il);
-    validate_pointer(y);
-    validate_stream(stream);
     const auto s = static_cast<cudaStream_t>(stream);
     switch (ggml_type) {
         case GgmlType::IQ4_XS: launch_il_rows<IlIQ4XS>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;

@@ -115,12 +115,44 @@ int main() {
          [&] { K::moe_group_resident(ids, 0, 1, bytes, 16, nullptr, ids, ids, ids, ids, s); }},
         {"nvfp4_gemm_halves, 15 columns", [&] { K::nvfp4_gemm_halves(buf, ids, bytes, 1, 15, s); }},
         {"prefill route, 7 experts", [&] { lamina::prefill::route(buf, ids, buf, 1, s, 7, 3); }},
+        {"native_mma, no stream",
+         [&] {
+             (void) K::native_mma(lamina::GgmlType::Q6_K, mma, mma + kMmaIl, (float*) (mma + kMmaY), kMmaIn, kMmaOut, 2,
+                                  nullptr);
+         }},
+        {"native_mma_q8_0, no stream",
+         [&] {
+             const K::MmaJob job{mma, mma + kMmaIl, (float*) (mma + kMmaY), 16};
+             (void) K::native_mma_q8_0(&job, 1, kMmaQ80In, 2, nullptr);
+         }},
+        {"native_mmvq_jobs, no stream",
+         [&] {
+             const K::MmvqJob job{mma, mma + kMmaIl, (float*) (mma + kMmaY), 16};
+             (void) K::native_mmvq_jobs(lamina::GgmlType::Q8_0, &job, 1, kMmaIn, 1, nullptr);
+         }},
+        {"native_mmvq_il_jobs, no stream",
+         [&] {
+             const K::MmvqJob job{mma, mma, (float*) (mma + kMmaY), 16, mma + kMmaIl};
+             (void) K::native_mmvq_il_jobs(lamina::GgmlType::Q8_0, &job, 1, kMmaIn, 2, nullptr);
+         }},
+        {"native_mmvq_il, 0 columns",
+         [&] {
+             K::native_mmvq_il(lamina::GgmlType::Q8_0, mma, mma, mma + kMmaIl, (float*) (mma + kMmaY), kMmaIn, 16, 0,
+                               s);
+         }},
+        {"native_mmvq_il, a copy a word past 16 bytes",
+         [&] {
+             K::native_mmvq_il_tune(2, false);   // its own kernels for any shape (reset below)
+             K::native_mmvq_il(lamina::GgmlType::Q8_0, mma, mma, mma + kMmaIl + 4, (float*) (mma + kMmaY), kMmaIn, 16,
+                               2, s);
+         }},
     };
     for (const Case& c : refused) {
         std::string what;
         const bool ok = throws<std::invalid_argument>(c.call, what);
         check(ok && cudaPeekAtLastError() == cudaSuccess, c.name, what);
     }
+    K::native_mmvq_il_tune(0, false);
 
     std::printf(
         "a launch's check: the error a failed runtime call left, as std::runtime_error, taken off the thread\n");

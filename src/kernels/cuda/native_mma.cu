@@ -529,7 +529,9 @@ void check_launch(const char* fn) {
 
 bool native_mma(int ggml_type, const void* weights, const void* x_il, float* y, int n_in, int n_out, int ncols,
                 void* stream) {
-    if (ncols < 2 || ncols > kMmvqMaxCols) return false;
+    if (stream == nullptr) refuse("native_mma: an explicit non-null CUDA stream");
+    if (ncols < 2 || ncols > kMmvqMaxCols || weights == nullptr || y == nullptr || !span_ok({x_il, 0, kQ81IlAlign}))
+        return false;
     const Rule* r = nullptr;
     for (const Rule& e : kRules)
         if (e.type == ggml_type && n_out >= e.min_out) {
@@ -554,14 +556,15 @@ bool native_mma(int ggml_type, const void* weights, const void* x_il, float* y, 
 
 bool native_mma_q8_0(const MmaJob* jobs, int n_jobs, int n_in, int ncols, void* stream) {
     constexpr int TM = 1, ST = 2, smem = smem_of<Q80, TM, ST>();
+    if (stream == nullptr) refuse("native_mma_q8_0: an explicit non-null CUDA stream");
     if (jobs == nullptr || ncols < 2 || ncols > kMmvqMaxCols || n_jobs < 1 || n_jobs > kMmaJobs || n_in <= 0 ||
         n_in % (Q80::SB * Q80::VALUES) != 0)
         return false;
     Jobs j{};
     int most = 0;
     for (int i = 0; i < n_jobs; ++i) {
-        if (jobs[i].weights == nullptr || jobs[i].x_il == nullptr || jobs[i].y == nullptr || jobs[i].n_out <= 0 ||
-            (uintptr_t) jobs[i].weights % 16 != 0)
+        if (jobs[i].weights == nullptr || !span_ok({jobs[i].x_il, 0, kQ81IlAlign}) || jobs[i].y == nullptr ||
+            jobs[i].n_out <= 0 || (uintptr_t) jobs[i].weights % 16 != 0)
             return false;
         const Q81IlParts parts = q8_1_il_parts(jobs[i].x_il, n_in, ncols);
         j.w[i] = static_cast<const uint8_t*>(jobs[i].weights);
