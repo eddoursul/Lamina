@@ -1418,7 +1418,7 @@ std::size_t native_q8_1_il_bytes(int n_in, int ncols) {
 
 Q81IlView native_q8_1_il_view(void* x_il, int n_in, int ncols) {
     validate_shape(n_in, ncols);
-    validate_pointer(x_il);
+    validate_il(x_il);
     const Q81IlParts p = q8_1_il_parts(x_il, n_in, ncols);
     return {const_cast<int*>(p.bm), const_cast<int*>(p.pm), const_cast<float*>(p.d)};
 }
@@ -1442,7 +1442,7 @@ void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in,
     if (ncols < 2) throw std::invalid_argument("native_quantize_q8_1_il requires 2 <= ncols <= 8");
     validate_pointer(x);
     validate_pointer(x_q8_1);
-    validate_pointer(x_il);
+    validate_il(x_il);
     validate_stream(stream);
     const int nb = n_in / Q8K, cp = native_q8_1_il_cp(ncols);
     auto* bm = static_cast<int8_t*>(x_il);
@@ -1459,7 +1459,7 @@ void native_q8_1_il_from(const void* x_q8_1, void* x_il, int n_in, int ncols, vo
     validate_shape(n_in, ncols);
     if (ncols < 2) throw std::invalid_argument("native_q8_1_il_from requires 2 <= ncols <= 8");
     validate_pointer(x_q8_1);
-    validate_pointer(x_il);
+    validate_il(x_il);
     validate_stream(stream);
     const int nb = n_in / Q8K, cp = native_q8_1_il_cp(ncols);
     auto* bm = static_cast<int8_t*>(x_il);
