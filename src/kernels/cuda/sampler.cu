@@ -833,7 +833,6 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     if (e != cudaSuccess) {
         cuda_failed("sample_tokens launch: %s", cudaGetErrorString(e));
     }
-    if (stream == nullptr) cudaDeviceSynchronize();
 }
 
 namespace {
