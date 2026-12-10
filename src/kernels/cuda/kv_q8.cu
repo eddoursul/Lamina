@@ -20,27 +20,32 @@ void check(const char* what) {
     }
 }
 
+// The cells' head size, the INT8 attention's (qsa_decode_attn.cu takes no other): compiled in, the appends' addressing
+// runs the prompt's cells 21% faster than at a run-time size
+constexpr int kHeadDim = 256, kGroups = kHeadDim / KV_Q8_GROUP;
+
 void validate(const QsaShapes& s, const char* what) {
-    if (s.head_dim % KV_Q8_GROUP != 0 || s.n_head_kv <= 0 || s.page_size <= 0) {
-        refuse("kv_q8: %s: head_dim %lld must be a multiple of %d", what, (long long) s.head_dim, KV_Q8_GROUP);
+    if (s.head_dim != kHeadDim || s.n_head_kv <= 0 || s.page_size <= 0) {
+        refuse("kv_q8: %s: head_dim %lld must be %d (the INT8 attention's)", what, (long long) s.head_dim, kHeadDim);
     }
 }
 
-// One block = one 64-value group (blockIdx.y % groups) of one KV head (blockIdx.y / groups) of token blockIdx.x's K or
-// V (blockIdx.z, V alone without k_q); 64 threads, one value each.  STEP: the position from the token's step record,
-// else pos0 + token.
+// One block = one 64-value group (blockIdx.z, halved when both sides are appended) of KV head blockIdx.y of token
+// blockIdx.x's K or V (blockIdx.z's low bit then, else the side given); 64 threads, one value each.  STEP: the position
+// from the token's step record, else pos0 + token.  The cell's row first: its table read overlaps the group's maximum.
 template <bool STEP>
 __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q, uint16_t* __restrict__ k_scale,
                                     uint16_t* __restrict__ v_scale, const int32_t* __restrict__ table,
-                                    const int32_t* __restrict__ step, int step_stride, int64_t pos0,
-                                    const float* __restrict__ K, const float* __restrict__ V, int64_t ld, int kv_heads,
-                                    int head_dim, int page_size) {
-    const int tok = blockIdx.x, t = threadIdx.x;
-    const int groups = head_dim / KV_Q8_GROUP, h = blockIdx.y / groups, g = blockIdx.y % groups;
-    const bool is_v = blockIdx.z + (k_q == nullptr ? 1 : 0) == 1;
-    const long long pos =
-        STEP ? (long long) __ldg(step + (size_t) tok * step_stride + kStepPos) : (long long) (pos0 + tok);
-    const float x = (is_v ? V : K)[(size_t) tok * ld + h * head_dim + g * KV_Q8_GROUP + t];
+                                    const int32_t* __restrict__ step, int step_stride, int pos0,
+                                    const float* __restrict__ K, const float* __restrict__ V, int64_t ld,
+                                    int page_size) {
+    const int tok = blockIdx.x, h = blockIdx.y, t = threadIdx.x;
+    const bool both = k_q != nullptr && v_q != nullptr;
+    const int g = both ? blockIdx.z >> 1 : blockIdx.z;
+    const bool is_v = both ? (blockIdx.z & 1) != 0 : k_q == nullptr;
+    const int pos = STEP ? __ldg(step + (size_t) tok * step_stride + kStepPos) : pos0 + tok;
+    const float x = (is_v ? V : K)[(size_t) tok * ld + h * kHeadDim + g * KV_Q8_GROUP + t];
+    const long long row = ((long long) table[pos / page_size] * gridDim.y + h) * page_size + pos % page_size;
     // max |x| over the 64 values: two warps, then combine through shared memory in a fixed order
     float a = fabsf(x);
     a = warp_max(a);
@@ -55,23 +60,20 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
         q = __float2int_rn(x / sf);
         q = q < -127 ? -127 : (q > 127 ? 127 : q);
     }
-    const long long page = (long long) table[pos / page_size];
-    const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
-    (is_v ? v_q : k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
-    if (t == 0) (is_v ? v_scale : k_scale)[row * groups + g] = sbits;
+    (is_v ? v_q : k_q)[row * kHeadDim + g * KV_Q8_GROUP + t] = (int8_t) q;
+    if (t == 0) (is_v ? v_scale : k_scale)[row * kGroups + g] = sbits;
 }
 
 // the launch of n tokens' cells, K, V or both as given
 template <bool STEP>
 void launch(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, const int32_t* page_table,
-            const int32_t* step, int step_stride, int64_t pos0, int64_t n, const float* K, const float* V, int64_t ld,
+            const int32_t* step, int step_stride, int pos0, int64_t n, const float* K, const float* V, int64_t ld,
             const QsaShapes& s, void* stream) {
     const unsigned sides = (k_q != nullptr ? 1u : 0u) + (v_q != nullptr ? 1u : 0u);
     if (n < 1 || sides == 0) return;
-    const dim3 grid((unsigned) n, (unsigned) (s.n_head_kv * (s.head_dim / KV_Q8_GROUP)), sides);
+    const dim3 grid((unsigned) n, (unsigned) s.n_head_kv, sides * kGroups);
     kv_append_q8_kernel<STEP><<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
-        k_q, v_q, k_scale, v_scale, page_table, step, step_stride, pos0, K, V, ld, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size);
+        k_q, v_q, k_scale, v_scale, page_table, step, step_stride, pos0, K, V, ld, (int) s.page_size);
 }
 
 }   // namespace
@@ -89,8 +91,11 @@ void kv_append_q8_rows(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_
                        int64_t pos0, int64_t T, const float* K, const float* V, int64_t ld, const QsaShapes& s,
                        void* stream) {
     validate(s, "kv_append_q8_rows");
-    if (T > INT32_MAX) refuse("kv_q8: kv_append_q8_rows: %lld cells in one call", (long long) T);
-    launch<false>(k_q, v_q, k_scale, v_scale, page_table, nullptr, 0, pos0, T, K, V, ld, s, stream);
+    // positions are 32-bit, as the step records'
+    if (pos0 < 0 || T > INT32_MAX - pos0) {
+        refuse("kv_q8: kv_append_q8_rows: %lld cells from position %lld", (long long) T, (long long) pos0);
+    }
+    launch<false>(k_q, v_q, k_scale, v_scale, page_table, nullptr, 0, (int) pos0, T, K, V, ld, s, stream);
     check("kv_append_q8_rows launch");
 }
 

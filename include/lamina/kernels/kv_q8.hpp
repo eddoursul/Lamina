@@ -6,8 +6,9 @@
 // Per layer and token: 2 KV heads x 256 values x (K, V) = 1,024 values -> 1,024 B of codes + 32 B of scales,
 // instead of 2,048 B in FP16. Over Flash-Next's 12 QSA layers: 12,672 B/token instead of 24,576 (3.1 GiB at 262K).
 //
-// The attention reads the codes and scales directly (qsa_decode_attn.hpp). Layout mirrors the FP16 pools: codes
-// `[page][kv_head][page_size][head_dim]`, scales `[page][kv_head][page_size][head_dim/64]`.
+// The attention reads the codes and scales directly (qsa_decode_attn.hpp), at head_dim 256 alone, the appends' one
+// size. Layout mirrors the FP16 pools: codes `[page][kv_head][page_size][head_dim]`, scales
+// `[page][kv_head][page_size][head_dim/64]`.
 #pragma once
 
 #include "lamina/kernels/qsa.hpp"
