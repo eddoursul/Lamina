@@ -86,15 +86,15 @@ void kv_append_q4_rows(uint8_t* k_q4, uint16_t* k_q4s, uint8_t* v_q4, uint16_t* 
                        int64_t pos0, int64_t T, const float* K, const float* V, int64_t ld, const QsaShapes& s,
                        void* stream) {
     validate(s, "kv_append_q4_rows");
+    // positions are 32-bit, as the step records'
+    if (pos0 < 0 || T > INT32_MAX - pos0) {
+        refuse("kv_q4: kv_append_q4_rows: %lld cells from position %lld", (long long) T, (long long) pos0);
+    }
     const unsigned sides = (k_q4 != nullptr ? 1u : 0u) + (v_q4 != nullptr ? 1u : 0u);
     if (T < 1 || sides == 0) return;
-    for (int64_t t0 = 0; t0 < T; t0 += kMaxGridYZ) {
-        const int64_t n = T - t0 < kMaxGridYZ ? T - t0 : kMaxGridYZ;
-        const dim3 grid((unsigned) n, (unsigned) s.n_head_kv, sides);
-        kv_append_q4_kernel<false><<<grid, 32, 0, (cudaStream_t) stream>>>(
-            k_q4, k_q4s, v_q4, v_q4s, page_table, nullptr, 0, pos0 + t0, K + t0 * ld, V + t0 * ld, ld,
-            (int) s.n_head_kv, (int) s.page_size);
-    }
+    const dim3 grid((unsigned) T, (unsigned) s.n_head_kv, sides);
+    kv_append_q4_kernel<false><<<grid, 32, 0, (cudaStream_t) stream>>>(
+        k_q4, k_q4s, v_q4, v_q4s, page_table, nullptr, 0, pos0, K, V, ld, (int) s.n_head_kv, (int) s.page_size);
     check("kv_append_q4_rows launch");
 }
 

@@ -1200,6 +1200,7 @@ void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, 
 void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
           const lamina::kernels::RopeScaling& scaling, void* stream) {
     using namespace lamina::kernels;
+    if (T <= 0) return;
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / (float) kRopeRot);
     const RopeKernelArgs k = scaling.kernel_args(kRopeRot);
     const unsigned grid = (unsigned) (T * heads);

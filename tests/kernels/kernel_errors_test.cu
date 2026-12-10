@@ -99,6 +99,8 @@ int main() {
         {"copy_from_mapped_multi, 9 copies", [&] { K::copy_from_mapped_multi(nullptr, 9, s); }},
         {"doorbell_publish, k 1025", [&] { K::doorbell_publish(buf, ids, buf, 1, 1025, buf, ids, buf, nullptr, s); }},
         {"fetch_blobs, 15-byte blobs", [&] { K::fetch_blobs(nullptr, ids, bytes, 15, 1, s); }},
+        {"fetch_listed_rows, a fourth part",
+         [&] { K::fetch_listed_rows(ids, nullptr, buf, ids, 1, 4, s, K::kListedParts); }},
         {"gather_rows, 3-byte rows", [&] { K::gather_rows(bytes, 3, ids, 1, bytes, s); }},
         {"quantize_q8_K, 100 values", [&] { K::quantize_q8_K(buf, bytes, 100, s); }},
         {"quantize_q8_0_scaled, 31 values", [&] { K::quantize_q8_0_scaled(buf, bytes, buf, 31, s); }},
@@ -166,6 +168,27 @@ int main() {
         check(ok && cudaPeekAtLastError() == cudaSuccess, c.name, what);
     }
     K::native_mmvq_il_tune(0, false);
+
+    std::printf("no work: returned, nothing launched\n");
+    const Case empty[] = {
+        {"copy_indexed, 0 floats", [&] { K::copy_indexed(buf, buf, 1, ids, 0, s); }},
+        {"gdn_ab_multi, 0 heads",
+         [&] {
+             K::gdn_ab_multi(buf, (const uint16_t*) bytes, (const uint16_t*) bytes, buf, buf, buf, buf, 8, 0, 1, s);
+         }},
+        {"prefill rope, 0 tokens", [&] { lamina::prefill::rope(buf, 0, 1, 256, 256, 0, K::RopeScaling{}, s); }},
+    };
+    for (const Case& c : empty) {
+        std::string what = "returned";
+        try {
+            c.call();
+        } catch (const std::exception& e) {
+            what = e.what();
+        }
+        const cudaError_t e = cudaStreamSynchronize(s);
+        check(what == "returned" && e == cudaSuccess && cudaGetLastError() == cudaSuccess, c.name,
+              e == cudaSuccess ? what : cudaGetErrorString(e));
+    }
 
     std::printf(
         "a launch's check: the error a failed runtime call left, as std::runtime_error, taken off the thread\n");

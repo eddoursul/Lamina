@@ -55,6 +55,7 @@ using namespace lamina::kernels;
 namespace {
 
 constexpr float EPS = lamina::core::kRmsEps;
+static_assert(kTierListHeader == kListedHeader, "fetch_listed_rows reads the GPU tiers' list (GpuPlanSink::gpu2_list)");
 using Clock = std::chrono::steady_clock;
 enum : int {                // (prvalues: a duration's constructor binds them, as it did the literals)
     kLayerQueryUs = 2000,   // a wait asks the window's stream and the GPU tiers for a fault this often
@@ -1117,7 +1118,8 @@ bool Verifier::WindowRecorder::post(int64_t l, int grp) {
             const int64_t per = tg.staging_blobs();
             uint8_t* stage = ver.staging_ + (size_t) (grp * per) * lay.max_blob;
             fetch_blobs(pcie.ptr2, pcie.counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
-            rebase_ptrs((unsigned long long*) pcie.ptr2, pcie.counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+            rebase_ptrs((unsigned long long*) pcie.ptr2, pcie.counts + 2, (int) per, stage, (int64_t) lay.blob_bytes(l),
+                        cs);
         }
         grouped(pcie, pcie.ptr2, pcie.start2, pcie.counts + 2);
     } else {

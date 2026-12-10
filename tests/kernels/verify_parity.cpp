@@ -2121,6 +2121,40 @@ int test_argmax(std::mt19937& rng, cudaStream_t s) {
     return bad;
 }
 
+// counts read on the device past a block's threads or a capacity: map_ids over more entries than its block has threads;
+// fetch_blobs and rebase_ptrs at most `cap` blobs of a larger count, the pointers past it left as they were
+int test_counts(cudaStream_t s) {
+    using namespace lamina::kernels;
+    constexpr int kN = 200, kCap = 150, kBlob = 16;
+    std::vector<int32_t> ids(kN), table(kN);
+    std::vector<uint8_t> src((size_t) kN * kBlob);
+    for (int i = 0; i < kN; ++i) {
+        ids[i] = kN - 1 - i;
+        table[i] = 1000 + i;
+    }
+    for (size_t i = 0; i < src.size(); ++i) src[i] = (uint8_t) (1 + i % 251);
+    DevBuf<int32_t> d_ids(ids), d_table(table), d_n(std::vector<int32_t>{kN});
+    DevBuf<uint8_t> d_src(src), d_dst(std::vector<uint8_t>(src.size(), 0));
+    std::vector<unsigned long long> ptr(kN);
+    for (int k = 0; k < kN; ++k) ptr[k] = (unsigned long long) (d_src.p + (size_t) k * kBlob);
+    DevBuf<unsigned long long> d_ptr(ptr);
+    map_ids(d_ids.p, d_table.p, kN, s);
+    fetch_blobs(d_ptr.p, d_n.p, d_dst.p, kBlob, kCap, s);
+    rebase_ptrs(d_ptr.p, d_n.p, kCap, d_dst.p, kBlob, s);
+    check(cudaStreamSynchronize(s), "counts");
+    int bad = 0;
+    const std::vector<int32_t> mapped = d_ids.get();
+    for (int i = 0; i < kN; ++i) bad += mapped[i] != 1000 + kN - 1 - i;
+    const std::vector<uint8_t> dst = d_dst.get();
+    for (size_t i = 0; i < dst.size(); ++i) bad += dst[i] != (i < (size_t) kCap * kBlob ? src[i] : 0);
+    const std::vector<unsigned long long> rebased = d_ptr.get();
+    for (int k = 0; k < kN; ++k)
+        bad += rebased[k] != (k < kCap ? (unsigned long long) (d_dst.p + (size_t) k * kBlob) : ptr[k]);
+    std::printf("map_ids, fetch_blobs, rebase_ptrs: %s\n",
+                bad ? "MISMATCH" : "every entry past the block's threads, none past the capacity");
+    return bad;
+}
+
 }   // namespace
 
 int main(int argc, char** argv) {
@@ -2153,6 +2187,7 @@ int main(int argc, char** argv) {
     bad += test_prefill_gdn(rng, s);
     bad += test_gdn_q8(rng, s);
     bad += test_argmax(rng, s);
+    bad += test_counts(s);
     // the other routings and compiled shapes: Flash-Next's pruned files (256 experts, 10 a token), Qwen4-35B-A3B's
     std::mt19937 rng2(20261204);
     bad += test_verify_router(rng2, s, 2560, 256, 10);

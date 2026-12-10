@@ -247,6 +247,7 @@ __device__ __forceinline__ void quantize_rows(const VerifyRouterArgs& a, int b) 
 }
 template <int NE, int K, int TT>
 __global__ void __launch_bounds__(VR_THREADS) verify_router_kernel(VerifyRouterArgs a, int n_copy) {
+    static_assert(TT * K <= kHitPlanMax && VR_THREADS >= kHitPlanMax, "hit_plan_block: a thread an entry");
     __shared__ bool s_last;
     const int t = (int) threadIdx.x, lane = t & 31, warp = t >> 5, b = (int) blockIdx.x;
     if (b < n_copy) {
