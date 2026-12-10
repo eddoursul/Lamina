@@ -1324,13 +1324,13 @@ int test_indexer_append(std::mt19937& rng, cudaStream_t s) {
                 const lamina::kernels::QsaIndexerBuffers ib1{bufs[1][0], bufs[1][1], bufs[1][2]};
                 const lamina::kernels::QsaIndexerBuffers ib2{bufs[2][0], bufs[2][1], bufs[2][2]};
                 for (int t = 0; t < n_tok; ++t)
-                    lamina::kernels::native_qsa_indexer_append(d_raw + (size_t) t * D, d_pos + t, 0, d_gamma, 1e-6f,
-                                                               ib0, sh, max_cells, kTestRope, s);
+                    lamina::kernels::native_qsa_indexer_append(d_raw + (size_t) t * D, d_pos + t, d_gamma, 1e-6f, ib0,
+                                                               sh, max_cells, kTestRope, s);
                 float* d_snap = dev<float>(tail.size());
-                lamina::kernels::native_qsa_indexer_append_multi(d_raw, d_pos, 1, n_tok, 0, d_gamma, 1e-6f, ib1, sh,
+                lamina::kernels::native_qsa_indexer_append_multi(d_raw, d_pos, 1, n_tok, d_gamma, 1e-6f, ib1, sh,
                                                                  max_cells, kTestRope, s, d_snap);
                 if (!rejected)
-                    lamina::kernels::native_qsa_indexer_append_run(d_raw, start, n_tok, 0, d_gamma, 1e-6f, ib2, sh,
+                    lamina::kernels::native_qsa_indexer_append_run(d_raw, start, n_tok, d_gamma, 1e-6f, ib2, sh,
                                                                    max_cells, kTestRope, s);
                 check(cudaStreamSynchronize(s), "indexer");
                 if (down(d_snap, tail.size()) != tail) {

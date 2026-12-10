@@ -1048,7 +1048,7 @@ bool Prefill::ChunkRun::qsa_mixer(int64_t t0) {
     mark(kPsQsaIndexer);
     try {   // (set_marks: in pieces, the layer's state copied out at each mark)
         by_marks(pp, P, l, mark_what, [&](int64_t a, int64_t z) {
-            lamina::kernels::native_qsa_indexer_append_run(b.idx_raw + a * ID, (int32_t) (pp + a), (int) (z - a), 0,
+            lamina::kernels::native_qsa_indexer_append_run(b.idx_raw + a * ID, (int32_t) (pp + a), (int) (z - a),
                                                            (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                            lamina::kernels::rope_scaling(), m.cs);
         });

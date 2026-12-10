@@ -921,7 +921,7 @@ bool Verifier::WindowRecorder::qsa(const FlashLayer& L, int grp, float* xm) {
                               (const uint16_t*) wiq->data, ver.qidx_ + tb * IQ * ID, IQ * ID);
     if (!mark(ver.side_, ver.iproj_)) return false;
     const QsaIndexerBuffers ib = qsa_indexer_buffers(st);
-    native_qsa_indexer_append_multi(idx_raw + tb * ID, ver.step_ + tb * kStepCount + kStepPos, (int) kStepCount, n, 0,
+    native_qsa_indexer_append_multi(idx_raw + tb * ID, ver.step_ + tb * kStepCount + kStepPos, (int) kStepCount, n,
                                     (const float*) wikn->data, EPS, ib, s, st.max_cells, rope_scaling(), ver.side_,
                                     grp == 0 ? ver.tail_snap_ + (size_t) qi * TS : nullptr);
     norm_rope(ver.qidx_ + tb * IQ * ID, (int) ID, ver.qidx_ + tb * IQ * ID, wiqn, (int) IQ, (int) ID, ver.side_);
@@ -1246,7 +1246,7 @@ bool Verifier::capture_commit(std::string& err) {
                 copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qsa_index * d.TS, d.TS, cs_);
                 const QsaIndexerBuffers ib = qsa_indexer_buffers(st);
                 native_qsa_indexer_append_multi(idx_raw_L_ + (size_t) (qsa_index * d.MT) * d.ID, commit_ + 2, 1,
-                                                (int) d.MT, 0, (const float*) wikn->data, EPS, ib, d.s, st.max_cells,
+                                                (int) d.MT, (const float*) wikn->data, EPS, ib, d.s, st.max_cells,
                                                 rope_scaling(), cs_);
                 ++qsa_index;
             }

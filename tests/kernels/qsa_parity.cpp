@@ -446,16 +446,16 @@ struct DevIndexer {
     kn::QsaIndexerBuffers bufs() { return {tail.p, dead.p, pooled.p}; }
 };
 
-/// Appends the cells `raw` (n, idx_dim) at relative positions 0..n-1 from `pos_base` in one launch
-void indexer_append(Ctx& c, DevIndexer& ix, const std::vector<float>& raw, int32_t pos_base, int64_t max_cells,
+/// Appends the cells `raw` (n, idx_dim) at positions 0..n-1 in one launch
+void indexer_append(Ctx& c, DevIndexer& ix, const std::vector<float>& raw, int64_t max_cells,
                     const DevBuf<float>& gamma) {
     const int64_t n = (int64_t) raw.size() / c.S.idx_dim;
     std::vector<int32_t> rel((size_t) n);
     for (int64_t t = 0; t < n; ++t) rel[(size_t) t] = (int32_t) t;
     DevBuf<float> d_raw(raw);
     DevBuf<int32_t> d_rel(rel);
-    kn::native_qsa_indexer_append_multi(d_raw.p, d_rel.p, 1, (int) n, pos_base, gamma.p, c.eps, ix.bufs(), c.S,
-                                        max_cells, c.sc, c.st);
+    kn::native_qsa_indexer_append_multi(d_raw.p, d_rel.p, 1, (int) n, gamma.p, c.eps, ix.bufs(), c.S, max_cells, c.sc,
+                                        c.st);
 }
 
 /// the indexer's results that section 3 scores: the block keys (n_bid rows) and the spare key, on the device
@@ -466,9 +466,6 @@ struct IndexerOut {
 
 IndexerOut check_indexer(Ctx& c) {
     const int64_t IDXD = c.S.idx_dim, R = c.S.idx_block, NT = 10, MAXC = 64;   // 2 complete blocks + a 2-cell tail
-    // The cells sit at POSITIONS 100..109, not at 0..9: a kernel that assumes position == cell index is wrong for any
-    // sequence that does not start at 0 (prefix reuse).  The base must be a multiple of r.
-    const int32_t POS_BASE = 100;
     IndexerCells cells;
     cells.r = R;
     std::vector<float> raw_flat;
@@ -479,13 +476,13 @@ IndexerOut check_indexer(Ctx& c) {
         for (auto& x : rr) x = c.rnd(std::pow(4.0, (double) (t % 4)));
         raw_flat.insert(raw_flat.end(), rr.begin(), rr.end());
         cells.raw.push_back(rr);
-        cells.pos.push_back((double) (POS_BASE + t));
+        cells.pos.push_back((double) t);
     }
     std::vector<float> w_kn((size_t) IDXD);
     for (auto& x : w_kn) x = 1.0f + 0.1f * c.rnd(1.0);
     DevBuf<float> d_gamma(w_kn);
     DevIndexer ix(MAXC, c.S);
-    indexer_append(c, ix, raw_flat, POS_BASE, MAXC, d_gamma);
+    indexer_append(c, ix, raw_flat, MAXC, d_gamma);
     const int64_t n_bid = NT / R;
     const double theta = c.sc.freq_base;
     const int n_rot = (int) c.S.n_rot;
@@ -541,12 +538,6 @@ IndexerOut check_indexer(Ctx& c) {
     sep("rotating the RAW indexer keys is observable", cells, a4, false, kApart);
     // the raw keys kept in float32: a rounding, observable on the spare key, whose bound is the tight one
     sep("the raw keys through fp16 is observable (spare key)", cells, a5, true, kPrecisionMargin * kSpareTol);
-    {   // THE POSITION BASE: the cells at 0..9 instead of 100..109, what a kernel equating a cell's position with its
-        // index would compute
-        IndexerCells flat = cells;
-        for (int64_t j = 0; j < NT; ++j) flat.pos[(size_t) j] = (double) j;
-        sep("the rotation's POSITION BASE (pos_base) is observable", flat, Alt{}, false, kApart);
-    }
     // (e) THE TRAP THIS FIXTURE CANNOT SEE, measured and reported rather than hidden.  `rms_norm` divides by
     //     sqrt(mean(x^2) + eps), so the 1/r in the mean cancels EXCEPT through eps: the sum and the mean differ only
     //     before the norm, which is why the raw pooled value is the one place the question is answerable.
@@ -854,7 +845,7 @@ void check_layer(Ctx& c) {
     for (auto& x : w_kn) x = 1.0f + 0.1f * c.rnd(1.0);
     DevBuf<float> d_gamma(w_kn);
     DevIndexer ix(T, c.S);
-    indexer_append(c, ix, praw, 0, T, d_gamma);
+    indexer_append(c, ix, praw, T, d_gamma);
     const std::vector<float> q_idx = c.rnd_vec((size_t) (IDXN * IDXD), 1.0);
     const int64_t max_blocks = n_bid + 2;
     DevBuf<float> d_q(q_idx), d_scores((size_t) max_blocks);
@@ -929,7 +920,6 @@ void check_layer(Ctx& c) {
 // again and leave row 1 at zero.  "Row 0 unchanged AND row 1 filled AND the two different" cannot pass for it.
 void check_indexer_capture(Ctx& c) {
     const int64_t IDXD = c.S.idx_dim, NCELL = 8, MAXC = 64;   // two complete blocks of r=4
-    const int32_t POS_BASE = 100;
     std::vector<float> raw((size_t) (NCELL * IDXD));
     for (size_t i = 0; i < raw.size(); ++i) raw[i] = (float) std::sin((double) i * 0.013) * 2.0f - 0.3f;
     DevBuf<float> d_gamma(std::vector<float>((size_t) IDXD, 1.0f)), d_raw((size_t) IDXD);
@@ -938,8 +928,7 @@ void check_indexer_capture(Ctx& c) {
     cudaStream_t cs = nullptr;
     check(cudaStreamCreate(&cs), "cs");
     check(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal), "begincap");
-    kn::native_qsa_indexer_append_multi(d_raw.p, d_pos.p, 1, 1, POS_BASE, d_gamma.p, c.eps, ix.bufs(), c.S, MAXC, c.sc,
-                                        cs);
+    kn::native_qsa_indexer_append_multi(d_raw.p, d_pos.p, 1, 1, d_gamma.p, c.eps, ix.bufs(), c.S, MAXC, c.sc, cs);
     cudaGraph_t g = nullptr;
     check(cudaStreamEndCapture(cs, &g), "endcap");
     cudaGraphExec_t ex = nullptr;
