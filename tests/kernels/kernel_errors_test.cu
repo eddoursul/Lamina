@@ -9,6 +9,8 @@
 #include "lamina/kernels/fused_gr.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/mapped_copy.hpp"
+#include "lamina/kernels/native_mma.hpp"
+#include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/nvfp4_gemm.hpp"
 #include "lamina/kernels/quantize_act.hpp"
 #include "lamina/kernels/s2_expert_grouped.hpp"
@@ -30,7 +32,11 @@ namespace {
 namespace K = lamina::kernels;
 
 constexpr int64_t kFloats = 1024;   // the device buffer's floats: room for every valid call below
-constexpr int kBadType = 999;       // no ggml type
+// the tensor-core products' zeroed buffer: a Q6_K matrix of 2,048 rows of 512 values (the table's least rows on the
+// tensor cores), the columns' interleaved copy at 1 MiB, the outputs at 1.5 MiB
+constexpr size_t kMmaBytes = 2u << 20, kMmaIl = 1u << 20, kMmaY = 3u << 19;
+constexpr int kMmaIn = 512, kMmaOut = 2048, kMmaQ80In = 768;
+constexpr int kBadType = 999;   // no ggml type
 int g_fail = 0;
 
 void check(bool ok, const char* what, const std::string& detail) {
@@ -70,8 +76,10 @@ int main() {
     float* buf = nullptr;       // floats, zeroed: every valid call's input and output
     int32_t* ids = nullptr;     // zeroed ids: row 0
     uint8_t* bytes = nullptr;   // zeroed blocks
+    uint8_t* mma = nullptr;     // zeroed: the tensor-core products' matrices, copies and outputs
     cudaStream_t s = nullptr;
     if (cudaMalloc((void**) &buf, kFloats * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void**) &mma, kMmaBytes) != cudaSuccess || cudaMemset(mma, 0, kMmaBytes) != cudaSuccess ||
         cudaMalloc((void**) &ids, kFloats * sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc((void**) &bytes, kFloats * sizeof(float)) != cudaSuccess || cudaStreamCreate(&s) != cudaSuccess ||
         cudaMemset(buf, 0, kFloats * sizeof(float)) != cudaSuccess ||
@@ -122,6 +130,17 @@ int main() {
         {"gather_rows", [&] { K::gather_rows(bytes, 16, ids, 1, bytes + 16, s); }},
         {"iq_dequant_f16",
          [&] { K::iq_dequant_f16(lamina::GgmlType::IQ4_NL, bytes, 256, (uint16_t*) (bytes + 512), s); }},
+        // (a declined product returns: its case fails)
+        {"native_mma",
+         [&] {
+             (void) K::native_mma(lamina::GgmlType::Q6_K, mma, mma + kMmaIl, (float*) (mma + kMmaY), kMmaIn, kMmaOut, 2,
+                                  s);
+         }},
+        {"native_mma_q8_0",
+         [&] {
+             const K::MmaJob job{mma, mma + kMmaIl, (float*) (mma + kMmaY), 16};
+             (void) K::native_mma_q8_0(&job, 1, kMmaQ80In, 2, s);
+         }},
     };
     for (const Case& c : launched) {
         (void) cudaSetDevice(-1);   // cudaErrorInvalidDevice, pending on the thread
@@ -135,6 +154,7 @@ int main() {
     const cudaError_t e = cudaStreamSynchronize(s);
     check(e == cudaSuccess && cudaGetLastError() == cudaSuccess, "a copy and a sync", cudaGetErrorString(e));
     cudaStreamDestroy(s);
+    cudaFree(mma);
     cudaFree(bytes);
     cudaFree(ids);
     cudaFree(buf);

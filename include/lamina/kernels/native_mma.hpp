@@ -11,7 +11,7 @@ namespace lamina::kernels {
 // column count by its rows); false (nothing launched): the dp4a kernels take it (native_mmvq_il). A column's values
 // do not depend on ncols; they are native_mmvq's to float rounding (the integer sums exact, the scales applied per q8_1
 // block in another order). Weights: GGUF blocks, Q6_K's rows at 4-byte and the others' at 16-byte multiples (else
-// false); y: column j at y + j * n_out.
+// false); y: column j at y + j * n_out.  Both entry points throw a failed launch's error (std::runtime_error).
 bool native_mma(int ggml_type, const void* weights, const void* x_il, float* y, int n_in, int n_out, int ncols,
                 void* stream);
 

@@ -14,6 +14,7 @@
 #include "lamina/kernels/warp.cuh"
 
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "q8_1_il.cuh"
 #include "vecdotq.cuh"
@@ -518,6 +519,12 @@ bool run(const Rule& r, const void* w, const Acts& a, float* y, int n_in, int n_
     return true;
 }
 
+// An error the launch left (no code for the card, a fault before it): thrown, under the entry point's name
+void check_launch(const char* fn) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) cuda_failed("%s launch: %s", fn, cudaGetErrorString(e));
+}
+
 }   // namespace
 
 bool native_mma(int ggml_type, const void* weights, const void* x_il, float* y, int n_in, int n_out, int ncols,
@@ -533,13 +540,16 @@ bool native_mma(int ggml_type, const void* weights, const void* x_il, float* y, 
     const Q81IlParts parts = q8_1_il_parts(x_il, n_in, ncols);
     const Acts a{parts.bm, parts.d, native_q8_1_il_cp(ncols)};
     const auto s = static_cast<cudaStream_t>(stream);
+    bool launched = false;
     switch (ggml_type) {
-        case GgmlType::Q6_K: return run<Q6K>(*r, weights, a, y, n_in, n_out, ncols, s);
-        case GgmlType::Q5_K: return run<QK<true>>(*r, weights, a, y, n_in, n_out, ncols, s);
-        case GgmlType::Q4_K: return run<QK<false>>(*r, weights, a, y, n_in, n_out, ncols, s);
-        case GgmlType::IQ4_XS: return run<IQ4XS>(*r, weights, a, y, n_in, n_out, ncols, s);
-        default: return false;
+        case GgmlType::Q6_K: launched = run<Q6K>(*r, weights, a, y, n_in, n_out, ncols, s); break;
+        case GgmlType::Q5_K: launched = run<QK<true>>(*r, weights, a, y, n_in, n_out, ncols, s); break;
+        case GgmlType::Q4_K: launched = run<QK<false>>(*r, weights, a, y, n_in, n_out, ncols, s); break;
+        case GgmlType::IQ4_XS: launched = run<IQ4XS>(*r, weights, a, y, n_in, n_out, ncols, s); break;
+        default: break;
     }
+    if (launched) check_launch("native_mma");
+    return launched;
 }
 
 bool native_mma_q8_0(const MmaJob* jobs, int n_jobs, int n_in, int ncols, void* stream) {
@@ -563,7 +573,8 @@ bool native_mma_q8_0(const MmaJob* jobs, int n_jobs, int n_in, int ncols, void* 
     native_mma_jobs_kernel<Q80, TM, ST>
         <<<dim3((unsigned) ((most + 16 * TM - 1) / (16 * TM)), (unsigned) n_jobs), TM * Q80::UPT * 32, smem,
            static_cast<cudaStream_t>(stream)>>>(j, n_in, ncols);
-    return cudaPeekAtLastError() == cudaSuccess;
+    check_launch("native_mma_q8_0");
+    return true;
 }
 
 }   // namespace lamina::kernels
