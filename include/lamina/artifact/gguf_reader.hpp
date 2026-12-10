@@ -39,6 +39,7 @@
 #include "lamina/artifact/gguf_split.hpp"
 #include "lamina/artifact/model_family.hpp"
 #include "lamina/core/geometry.hpp"
+#include "lamina/kernels/native_router.hpp"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -1100,8 +1101,9 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
 
 /// Returns "" when the compiled kernels can run `g` (its dimensions one of core::kCompiledShapes'), else the first
 /// metadata key whose value they are not compiled for, against the shape of the file's width (Flash-Next's where
-/// none has it).  The layer count, the expert count and the vocabulary are free: the engine takes them at run time
-/// (the head and the embedding their tensors' shapes); the experts per token are the shape's.
+/// none has it).  The layer count and the vocabulary are free: the engine takes them at run time (the head and the
+/// embedding their tensors' shapes); the experts per token are the shape's, and the expert count one the router
+/// kernels are compiled for at that (kernels::with_routing: a pruned file's half of Flash-Next's 512).
 inline std::string geometry_unsupported(const core::ModelGeometry& g) {
     const int width_shape = core::shape_of_width(g.n_embd);
     const core::ModelGeometry& c = core::kCompiledShapes[width_shape >= 0 ? width_shape : core::kShapeFlashNext];
@@ -1141,6 +1143,13 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
                       "qwen4exp.attention.layer_norm_rms_epsilon = %g, the kernels are compiled for %g", g.rms_eps,
                       c.rms_eps);
         return buf;
+    }
+    if (!kernels::with_routing((int) g.n_expert, (int) g.n_expert_used, [](auto, auto) {})) {
+        using namespace kernels;
+        return "qwen4exp.expert_count = " + std::to_string(g.n_expert) + ", the router kernels are compiled for " +
+               std::to_string(kRouteExperts) + " or " + std::to_string(kRoutePrunedExperts) + " at " +
+               std::to_string(kRoutePicks) + " a token and " + std::to_string(kRouteA3BExperts) + " at " +
+               std::to_string(kRouteA3BPicks);
     }
     return {};
 }

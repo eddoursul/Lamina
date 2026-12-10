@@ -99,7 +99,8 @@ inline constexpr ModelGeometry qwen4_a3b_geometry() {
 
 /// The shapes the kernels are compiled for, by index: a kernel that fixes a dimension at compile time is a template
 /// of the index (with_shape below picks the instance), and a model file's geometry is one of them or is refused
-/// (compiled_shape).  The layer count, the routed experts' count and the vocabulary are run-time sizes.
+/// (compiled_shape).  The layer count and the vocabulary are run-time sizes, and so is the routed experts' count but
+/// to the routers, each compiled for its routings (lamina::kernels::with_routing).
 inline constexpr ModelGeometry kCompiledShapes[] = {kCompiledGeometry, qwen4_a3b_geometry()};
 inline constexpr int kShapeCount = (int) (sizeof kCompiledShapes / sizeof kCompiledShapes[0]);
 inline constexpr int kShapeFlashNext = 0, kShapeQwen4A3B = 1;
