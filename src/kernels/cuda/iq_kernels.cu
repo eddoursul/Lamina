@@ -16,6 +16,7 @@
 #include "lamina/kernels/k_scales.hpp"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
+#include "lamina/kernels/per_device.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/q8_1_il16.hpp"
 #include "q8_1_il.cuh"
@@ -499,16 +500,15 @@ native_down_il_kernel(const unsigned long long* __restrict__ grp_ptr, const int3
 constexpr int IL_GU_G = 8, IL_GU_NS = 72, IL_DOWN_G = 4, IL_DOWN_NS = 36;
 /// The entries a pass of the interleaved kernels on the current card: 4, and 2 on an RTX 50 (see above)
 int il_pass() {
-    static std::atomic<int8_t> of_device[kMaxDevices] = {};   // (any host thread's launches ask)
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) return 2;
-    int8_t p = of_device[dev].load(std::memory_order_relaxed);
-    if (p == 0) {
+    static PerDevice<int8_t> of_device;
+    return of_device.get("native_expert_grouped", [](int dev) {
         int major = 0;
-        p = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major < 12 ? 4 : 2;
-        of_device[dev].store(p, std::memory_order_relaxed);
-    }
-    return p;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            cuda_failed("native_expert_grouped: the card's compute capability");
+        }
+        return (int8_t) (major < 12 ? 4 : 2);
+    });
 }
 
 // ---------------------------------------------------------------- Hadamard-folded experts (hadamard.hpp)

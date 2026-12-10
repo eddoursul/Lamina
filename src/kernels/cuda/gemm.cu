@@ -5,6 +5,7 @@
 // occupancy calculator's), and a probe of the multiply-adds a clock an SM issues, counted in the SM's own clocks.
 #include "lamina/kernels/gemm.hpp"
 #include "lamina/kernels/launch.hpp"
+#include "lamina/kernels/per_device.cuh"
 
 #include "gemm_plan.hpp"
 #include "gemm_tc.cuh"
@@ -31,14 +32,6 @@ namespace gp = gemm_plan;
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) die(what, e);
-}
-
-constexpr int kMaxDevices = 16;
-
-int device() {
-    int dev = 0;
-    cudaGetDevice(&dev);
-    return dev;
 }
 
 // ---- the probe: mma.sync's and FFMA's multiply-adds a clock and SM, from clock64 around their loops on one SM -
@@ -132,19 +125,6 @@ void probe_rates(int& mma, int& ffma) {
     ffma = power((double) kProbeWarps * 32 * kProbeFmaSteps * 64 / (double) least[1]);
 }
 
-// A kernel's dynamic shared memory above the default limit is set once a device.
-struct SmemOnce {
-    std::atomic<uint32_t> done{0};
-    template <typename F> void operator()(F kernel, int bytes) {
-        const uint32_t bit = 1u << device();
-        if (done.load(std::memory_order_relaxed) & bit) return;
-        if (const cudaError_t e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
-            e != cudaSuccess)
-            die("a kernel's shared memory", e);
-        done.fetch_or(bit, std::memory_order_relaxed);
-    }
-};
-
 // ---- the instances' launches, in gemm_plan.hpp's order (the same lists)
 using TcRun = void (*)(const TcArgs&, dim3, cudaStream_t);
 using SgRun = void (*)(const SgArgs&, dim3, cudaStream_t);
@@ -176,7 +156,7 @@ template <bool BF, int MT, int NT, int WM, int WN, int BK, int ST, bool PL>
 void run_tc(const TcArgs& a, dim3 grid, cudaStream_t st) {
     static SmemOnce once;
     constexpr int smem = tc_smem_bytes<MT, NT, WM, WN, BK, ST>();
-    once(tc_kernel<BF, MT, NT, WM, WN, BK, ST, PL>, smem);
+    once(tc_kernel<BF, MT, NT, WM, WN, BK, ST, PL>, smem, "gemm");
     tc_kernel<BF, MT, NT, WM, WN, BK, ST, PL><<<grid, 32 * WM * WN, smem, st>>>(a);
 }
 template <int MT, int NT, int WM, int WN, int BK, int ST> int tc_blocks() {
@@ -203,7 +183,7 @@ constexpr TcLaunch kTcPlainRun{{kTcPlainFn<false>, kTcPlainFn<true>}, nullptr};
 template <int GM, int GN, int TM, int TN, int ST, bool PL> void run_sg(const SgArgs& a, dim3 grid, cudaStream_t st) {
     static SmemOnce once;
     constexpr int smem = sg_smem_bytes<GM, GN, TM, TN, ST>();
-    once(sg_kernel<GM, GN, TM, TN, ST, PL>, smem);
+    once(sg_kernel<GM, GN, TM, TN, ST, PL>, smem, "gemm");
     sg_kernel<GM, GN, TM, TN, ST, PL><<<grid, GM * GN, smem, st>>>(a);
 }
 template <int GM, int GN, int TM, int TN, int ST> int sg_blocks() {
@@ -290,11 +270,7 @@ const gp::Card& card() {
     static gp::Card cards[kMaxDevices];
     static std::atomic<bool> have[kMaxDevices];
     static std::mutex making;
-    int dev = 0;
-    if (const cudaError_t e = cudaGetDevice(&dev); e != cudaSuccess) die("cudaGetDevice", e);
-    if (dev < 0 || dev >= kMaxDevices) {
-        refuse("gemm: device %d (at most %d)", dev, kMaxDevices);
-    }
+    const int dev = table_device("gemm");
     if (!have[dev].load(std::memory_order_acquire)) {
         const std::lock_guard<std::mutex> lock(making);
         if (!have[dev].load(std::memory_order_relaxed)) {
@@ -322,7 +298,7 @@ gp::Plan plan(const gp::Card& c, const F (&list)[n], int64_t T, int64_t N, int64
     constexpr int kSlots = 32;
     thread_local Slot cache[kSlots];
     thread_local int filled = 0, next = 0;
-    const int dev = device();
+    const int dev = table_device("gemm");
     for (int i = 0; i < filled; ++i)
         if (cache[i].T == T && cache[i].N == N && cache[i].K == K && cache[i].scratch == scratch_bytes &&
             cache[i].dev == dev)
@@ -515,7 +491,7 @@ void log_call(const char* kind, bool half_out, bool acc, int64_t T, int64_t N, i
               const std::string& instance, int splits, bool x_inner, const GemmScratch& scratch, cudaStream_t st) {
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(st, &cs) != cudaSuccess) (void) cudaGetLastError();
-    const int dev = device();
+    const int dev = table_device("gemm");
     CallLog& g = *g_call_log;
     const std::lock_guard<std::mutex> lock(g.mu);
     if (g.cards.find(dev) == g.cards.end()) {
@@ -650,7 +626,7 @@ void gemm16_grouped(const uint16_t* const* x, const uint16_t* const* w, float* c
         }
         a.first[a.n] = blocks;
         if (blocks == 0) continue;
-        once(tc_group_kernel<MT, NT, WM, WN, BK, ST>, smem);
+        once(tc_group_kernel<MT, NT, WM, WN, BK, ST>, smem, "gemm16_grouped");
         tc_group_kernel<MT, NT, WM, WN, BK, ST><<<(unsigned) blocks, 32 * WM * WN, smem, st>>>(a);
     }
     check("gemm16_grouped");

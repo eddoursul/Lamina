@@ -3,6 +3,7 @@
 #include "lamina/kernels/dequant_f16.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/launch.hpp"
+#include "lamina/kernels/per_device.cuh"
 
 #include "dequant8.cuh"
 
@@ -68,22 +69,16 @@ bool dequant_wide_on() {
         return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     if (env >= 0) return env != 0;
-    static int per_dev[kMaxDevices];   // 0 unknown, 1 no, 2 yes
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    if (!per_dev[dev]) {
+    static PerDevice<int8_t> wide;   // 1 no, 2 yes
+    return wide.get("dequant_f16", [](int dev) {
         int major = 0, minor = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
             (void) cudaGetLastError();
-            return false;
+            cuda_failed("dequant_f16: the card's compute capability");
         }
-        per_dev[dev] = major == 8 && minor == 6 ? 2 : 1;
-    }
-    return per_dev[dev] == 2;
+        return (int8_t) (major == 8 && minor == 6 ? 2 : 1);
+    }) == 2;
 }
 
 // f(std::integral_constant<int, type>) for the formats this file widens; false for another

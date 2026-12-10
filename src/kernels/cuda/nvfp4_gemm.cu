@@ -3,6 +3,7 @@
 #include "lamina/kernels/fp4_bits.cuh"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/nvfp4_gemm.hpp"
+#include "lamina/kernels/per_device.cuh"
 #include "lamina/kernels/warp.cuh"
 
 #include <cuda_fp16.h>
@@ -184,8 +185,8 @@ void nvfp4_gemm(const Nvfp4Gemm& p, void* stream) {
         refuse("nvfp4_gemm: a matrix of %d rows of %d values (%zu bytes) is not its blocks' shape", p.w_rows, p.w_cols,
                p.row_bytes);
     }
-    if (cudaFuncSetAttribute(nvfp4_gemm_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) != cudaSuccess)
-        check("nvfp4_gemm: its shared memory");
+    static SmemOnce once;
+    once(nvfp4_gemm_kernel, kSmem, "nvfp4_gemm");
     nvfp4_gemm_kernel<<<dim3((unsigned) (p.w_rows / kNvfp4GemmRows), (unsigned) p.n_tiles), 512, kSmem,
                         (cudaStream_t) stream>>>(p.ptr, p.off, p.row_bytes, p.w_cols, p.bounds, p.tiles,
                                                  (const __half*) p.x, p.ids, p.y, (size_t) p.ld);

@@ -25,6 +25,7 @@
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/native_rope.hpp"
+#include "lamina/kernels/per_device.cuh"
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cmath>
@@ -58,18 +59,12 @@ __global__ void apply(const float* x, float* out, int rows, int width, int n_rot
 }   // namespace
 // one table per device (a layer split runs the rope kernels on several): set and read for the current device
 namespace {
-constexpr int kMropeDevices = kMaxDevices;
-std::atomic<const int32_t*> mrope_tab[kMropeDevices] = {};
-int mrope_dev() {
-    int d = 0;
-    if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= kMropeDevices) d = 0;
-    return d;
-}
+std::atomic<const int32_t*> mrope_tab[kMaxDevices] = {};
 }   // namespace
 void mrope_table_set(const int32_t* device_table) {
-    mrope_tab[mrope_dev()].store(device_table, std::memory_order_relaxed);
+    mrope_tab[table_device("mrope_table_set")].store(device_table, std::memory_order_relaxed);
 }
-const int32_t* mrope_table() { return mrope_tab[mrope_dev()].load(std::memory_order_relaxed); }
+const int32_t* mrope_table() { return mrope_tab[table_device("mrope_table")].load(std::memory_order_relaxed); }
 void native_rope_apply(const float* x, float* out, int rows, int head_dim, int n_rot, const RopeScaling& scaling,
                        const int* positions, void* stream) {
     native_rope_apply_tokens(x, out, rows, head_dim, n_rot, scaling, positions, rows, rows, stream);

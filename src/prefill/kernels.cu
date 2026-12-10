@@ -8,6 +8,7 @@
 #include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/native_router.hpp"
 #include "lamina/kernels/order_key.cuh"
+#include "lamina/kernels/per_device.cuh"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/kernels/warp.cuh"
 #include "lamina/prefill/kernels.hpp"
@@ -964,22 +965,20 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
 void gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
               float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, int shape) {
     if (T <= 0) return;
-    // per device: whether half its L2 holds the R tiles of two blocks an SM (0: not asked yet, 1: yes, 2: no)
-    static std::atomic<int> pf_of[lamina::kernels::kMaxDevices];
-    int dev = 0;
-    cudaGetDevice(&dev);
-    std::atomic<int>& pf = pf_of[dev & (lamina::kernels::kMaxDevices - 1)];
-    if (pf.load() == 0) {
+    // per device: whether half its L2 holds the R tiles of two blocks an SM (1: yes, 2: no)
+    static lamina::kernels::PerDevice<int8_t> pf_of;
+    const int8_t pf = pf_of.get("gr_upmix", [](int dev) {
         int sms = 0, l2 = 0;
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
-        pf.store((int64_t) sms * 2 * UM_BM * HC * UM_BD * 4 <= (int64_t) l2 / 2 ? 1 : 2);
-    }
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess)
+            check("gr_upmix: the card's SMs and L2");
+        return (int8_t) ((int64_t) sms * 2 * UM_BM * HC * UM_BD * 4 <= (int64_t) l2 / 2 ? 1 : 2);
+    });
     on_shape(shape, "gr_upmix", [&](auto sh) {
         constexpr int SH = sh;
         const dim3 grid(Dims<SH>::N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
         const cudaStream_t s = (cudaStream_t) stream;
-        if (pf.load() == 1)
+        if (pf == 1)
             gr_upmix_kernel<SH, true>
                 <<<grid, kUpmixThreads, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
         else
@@ -1054,20 +1053,8 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
 template <int SH>
 void gdn_scan_of(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
                  void* stream) {
-    static std::atomic<bool> smem_set[lamina::kernels::kMaxDevices] = {};
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= lamina::kernels::kMaxDevices)
-        lamina::kernels::refuse("gdn_scan: device %d (at most %d)", dev, lamina::kernels::kMaxDevices);
-    if (!smem_set[dev].load()) {
-        const cudaError_t e =
-            cudaFuncSetAttribute(gdn_chunk_kernel<SH>, cudaFuncAttributeMaxDynamicSharedMemorySize, Gdn<SH>::SMEM);
-        if (e != cudaSuccess) {
-            (void) cudaGetLastError();   // (reported here, not by the next launch's check)
-            lamina::kernels::cuda_failed("gdn_scan: the kernel's shared memory: %s", cudaGetErrorString(e));
-        }
-        smem_set[dev].store(true);
-    }
+    static lamina::kernels::SmemOnce once;
+    once(gdn_chunk_kernel<SH>, Gdn<SH>::SMEM, "gdn_scan");
     gdn_chunk_kernel<SH><<<dim3(HK, S / GCW), Gdn<SH>::THREADS, Gdn<SH>::SMEM, (cudaStream_t) stream>>>(
         state, h, gate, beta, y, (int) T);
 }

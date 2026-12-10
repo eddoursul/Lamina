@@ -4,6 +4,7 @@
 #include "lamina/kernels/kv_q4.hpp"
 #include "lamina/kernels/kv_q8.hpp"
 #include "lamina/kernels/launch.hpp"
+#include "lamina/kernels/per_device.cuh"
 #include "lamina/kernels/qsa_decode_attn.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -1097,14 +1098,8 @@ bool kv_complete(const QsaAttnPools& p, Kv kv) {
 template <int G, bool SPLIT, bool KQ4, bool VQ4>
 void launch_mma(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& pools, const int32_t* ids,
                 const int32_t* steps, const QsaShapes& s, float scale, float* attn, int64_t cap, const Partials& part) {
-    static bool set[kMaxDevices] = {};   // per device
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev >= 0 && dev < kMaxDevices && !set[dev]) {
-        cudaFuncSetAttribute(attn_mma_kernel<G, SPLIT, KQ4, VQ4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             (int) sizeof(pf::Smem<G, KQ4, VQ4>));
-        set[dev] = true;
-    }
+    static SmemOnce once;
+    once(attn_mma_kernel<G, SPLIT, KQ4, VQ4>, (int) sizeof(pf::Smem<G, KQ4, VQ4>), "qsa_decode_attn");
     attn_mma_kernel<G, SPLIT, KQ4, VQ4><<<grid, pf::NT, sizeof(pf::Smem<G, KQ4, VQ4>), st>>>(
         q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, attn, (int) cap, part);
 }
