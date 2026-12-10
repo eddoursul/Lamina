@@ -654,9 +654,10 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
 // every one takes from the whole histogram with block_topk_kernel's rule: the same threshold, `above` and cells.  Each
 // chunk's cells above / at the threshold, one more barrier, and a chunk emits its cells at the counts of the chunks
 // before it.  The grid covers the capacity (a captured graph's), its blocks past a query's A return at once; at most
-// as many as can be resident at once take part (the barriers wait for all of a query's).  The window graphs run one
-// selection at a time on a GPU: a query's barrier state lives in device memory, which its last thread block out
-// clears.  (Upstream's #2072 split top-k took six launches.)
+// as many as can be resident at once take part (the barriers wait for all of a query's), launched cooperatively: a
+// GPU that cannot hold them all at once (an MPS client's share of the SMs) refuses the launch rather than hang at a
+// barrier.  The window graphs run one selection at a time on a GPU: a query's barrier state lives in device memory,
+// which its last thread block out clears.  (Upstream's #2072 split top-k took six launches.)
 constexpr int MT_T = 256, MT_W = MT_T / 32;
 constexpr int MT_ROWS = 8;                  // rows of MT_T blocks a thread holds in registers
 constexpr int MT_CHUNK = MT_ROWS * MT_T;    // blocks a thread block takes at least
@@ -968,11 +969,21 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         }
         const int64_t want = (max_blocks - 1 + MT_CHUNK - 1) / MT_CHUNK;
         const int64_t nch = std::max<int64_t>(1, std::min<int64_t>({want, (int64_t) MT_MAXCH, resident / nq}));
-        block_topk_multi_kernel<<<dim3((unsigned) nch, (unsigned) nq), MT_T, 0, (cudaStream_t) stream>>>(
-            scores, steps, max_blocks, cap, ids);
-        const cudaError_t e = cudaGetLastError();
-        if (e != cudaSuccess) {
-            cuda_failed("qsa_block_topk: %s", cudaGetErrorString(e));
+        cudaLaunchAttribute coop{};
+        coop.id = cudaLaunchAttributeCooperative;
+        coop.val.cooperative = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = dim3((unsigned) nch, (unsigned) nq);
+        cfg.blockDim = dim3(MT_T);
+        cfg.stream = (cudaStream_t) stream;
+        cfg.attrs = &coop;
+        cfg.numAttrs = 1;
+        if (const cudaError_t e =
+                cudaLaunchKernelEx(&cfg, block_topk_multi_kernel, scores, steps, max_blocks, cap, ids);
+            e != cudaSuccess) {
+            (void) cudaGetLastError();
+            cuda_failed("qsa_block_topk: %lld thread blocks at once: %s", (long long) (nch * nq),
+                        cudaGetErrorString(e));
         }
         return;
     }
