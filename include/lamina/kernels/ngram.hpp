@@ -20,7 +20,7 @@
 //   * a missing predecessor is `LLAMA_TOKEN_NULL = -1`, tested as `t < 0`.  Token id 0 is a REAL token.
 //   * the token's OWN eos does not cut its own context - only the predecessors are examined.
 //
-// No test of its own asserts them: the rows' agreement with llama.cpp end to end holds them.
+// tests/ngram/ngram_rows_test.cpp asserts each on inputs where its rival reading gives other rows.
 #pragma once
 
 #include "lamina/artifact/ggml_type.hpp"
