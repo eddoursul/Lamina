@@ -1304,8 +1304,17 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff, bool rotated) {
                                                                                      // in floats, after it
 }
 
+namespace {
+// a width the rotation's kernels take: whole blocks
+void check_hadamard_width(const char* fn, int64_t width) {
+    if (width <= 0 || width % cpu::kHadamardBlock != 0)
+        refuse("%s: a width of %lld, not whole blocks of %d", fn, (long long) width, cpu::kHadamardBlock);
+}
+}   // namespace
+
 void hadamard_rows(const float* x, float* y, int64_t rows, int64_t width, const float* signs, void* stream) {
     if (rows <= 0) return;
+    check_hadamard_width("hadamard_rows", width);
     const unsigned blocks = (unsigned) ((rows * (width / cpu::kHadamardBlock) + (kHadRows - 1)) / kHadRows);
     hadamard_rows_kernel<float><<<blocks, kHadRows * 32, 0, (cudaStream_t) stream>>>(
         x, y, signs, 1.0f / std::sqrt((float) cpu::kHadamardBlock), rows, width);
@@ -1314,6 +1323,7 @@ void hadamard_rows(const float* x, float* y, int64_t rows, int64_t width, const 
 
 void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, const float* signs, void* stream) {
     if (rows <= 0) return;
+    check_hadamard_width("hadamard_rows_f16", width);
     const unsigned blocks = (unsigned) ((rows * (width / cpu::kHadamardBlock) + (kHadRows - 1)) / kHadRows);
     hadamard_rows_kernel<__half><<<blocks, kHadRows * 32, 0, (cudaStream_t) stream>>>(
         (const __half*) x, (__half*) x, signs, 1.0f / std::sqrt((float) cpu::kHadamardBlock), rows, width);
@@ -1384,6 +1394,10 @@ struct Grouped {
                    L.had_block, (long long) L.n_embd, (long long) L.n_ff, cpu::kHadamardBlock,
                    (long long) kSubWide.n_embd, (long long) kSubWide.n_ff);
         }
+        if (L.act != 0 || L.scale_off != 0)
+            refuse("native_expert_grouped: the folded kernels take SwiGLU without per-expert scales (act %d, scales "
+                   "at %zu)",
+                   L.act, L.scale_off);
         auto* hf = (float*) ((uint8_t*) scratch + native_expert_scratch_bytes(cap_entries, L.n_ff));
         const unsigned parts = (unsigned) (L.n_ff / cpu::kHadamardBlock);
         const dim3 gs((unsigned) (L.n_embd / (DOWN_WARPS * 32 / kHadDownG)), (unsigned) cap_groups);
