@@ -206,15 +206,12 @@ __device__ __forceinline__ float q6_dot(const block_q6_K* __restrict__ b, const 
     const int vh_shift = 2 * ((iqs % 16) / 8);
     const int vl = get_int_b2(b->ql, iqs);
     const int vh = get_int_b2(b->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
-    int u[2];
-    float d8[2];
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
+    const float sumf = vec_dot_q6_K_sum(vl, vh, b->scales + scale_offset, [&](int i, int& u, float& d8) {
         const int2 e = x[(kby + bq8_offset + 2 * i) * 8 + iqs % 8];
-        u[i] = e.x;
-        d8[i] = __int_as_float(e.y);
-    }
-    return vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, b->scales + scale_offset, __half2float(b->d), d8);
+        u = e.x;
+        d8 = __int_as_float(e.y);
+    });
+    return __half2float(b->d) * sumf;
 }
 
 template <int K> __device__ float q6k_row(const block_q6_K* __restrict__ w, const int2* __restrict__ x, int lane) {

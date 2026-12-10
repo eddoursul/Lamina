@@ -210,9 +210,28 @@ __device__ __forceinline__ float vec_dot_q5_K_q8_1(const void* __restrict__ vbq,
 }
 
 // Q6_K and Q3_K in two forms of one arithmetic: the impl for callers holding their activations as arrays (the
-// multi-column traits, the drafter), the dot loading each activation in its loop (the one-column products, the
-// experts); the dot through the impl schedules the expert kernels otherwise (Q6_K's 1.6% slower).
+// multi-column traits), the dot loading each activation inside its loop (the one-column products, the experts; and
+// Q6_K's, through vec_dot_q6_K_sum's accessor act(i, u, d8), the drafter). Loaded before the loop, the experts' Q6_K
+// kernels ran 1.6% and the drafter's rescore 7.6% slower; the impls and Q3_K's dot through such an accessor compile
+// otherwise.
 // Q6_K, VDR 1: signed 16-value scales, the quants less 32 in bytes, vec_dot_q6_K_q8_1_impl_mmvq's float order
+template <class Act>
+__device__ __forceinline__ float vec_dot_q6_K_sum(int vl, int vh, const int8_t* __restrict__ scales, Act act) {
+    float sumf = 0.0f;
+#pragma unroll
+    for (int i = 0; i < QR6_K; ++i) {
+        int u;
+        float d8;
+        act(i, u, d8);
+        const int sc = scales[4 * i];
+        const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
+        const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+        const int vi = lamina_q6_quants(vil, vih);   // (vil | vih) - 32
+        sumf += d8 * (LAMINA_DP4A(vi, u, 0) * sc);
+    }
+    return sumf;
+}
+
 __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(int vl, int vh, const int* __restrict__ u,
                                                              const int8_t* __restrict__ scales, float d,
                                                              const float* __restrict__ d8) {
@@ -237,18 +256,10 @@ __device__ __forceinline__ float vec_dot_q6_K_q8_1(const void* __restrict__ vbq,
     const int vh_shift = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
     const int vl = get_int_b2(bq6_K->ql, iqs);
     const int vh = get_int_b2(bq6_K->qh, (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4)) >> vh_shift;
-    const int8_t* scales = bq6_K->scales + scale_offset;
-    float sumf = 0.0f;
-#pragma unroll
-    for (int i = 0; i < QR6_K; ++i) {
-        const int u = get_int_b4(bq8_1[bq8_offset + 2 * i].qs, iqs % QI8_1);
-        const float d8 = __low2float(bq8_1[bq8_offset + 2 * i].ds);
-        const int sc = scales[4 * i];
-        const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
-        const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-        const int vi = lamina_q6_quants(vil, vih);   // (vil | vih) - 32
-        sumf += d8 * (LAMINA_DP4A(vi, u, 0) * sc);
-    }
+    const float sumf = vec_dot_q6_K_sum(vl, vh, bq6_K->scales + scale_offset, [&](int i, int& u, float& d8) {
+        u = get_int_b4(bq8_1[bq8_offset + 2 * i].qs, iqs % QI8_1);
+        d8 = __low2float(bq8_1[bq8_offset + 2 * i].ds);
+    });
     return __half2float(bq6_K->d) * sumf;
 }
 
