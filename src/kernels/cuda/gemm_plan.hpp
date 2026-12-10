@@ -143,7 +143,7 @@ inline constexpr Fit kFits[2] = {
 
 /// The model's constants on a card
 struct Model {
-    int lineage;   // kFits' index, -1: the geometric mean of both
+    int lineage;   // kFits' index, -1: both fits' mean
     double r_tc, r_f32, floor, ob, ob_f32, red, dram, rows, rows_min;
     double l2;   // bytes
 };
@@ -174,22 +174,24 @@ inline Model scaled(const Fit& f, const Facts& d, int lineage) {
     return m;
 }
 
-/// The model of a card: its lineage's fit on it, or for another lineage the geometric mean of both fits on it
+/// The model of a card: its lineage's fit on it, or for another lineage both fits' mean on it - the rates' geometric
+/// mean, the times' arithmetic (the RTX 3090's float block cost of 0 would zero a geometric one)
 inline Model model_of(const Facts& d) {
     const int lin = lineage_of(d.cc);
     if (lin >= 0) return scaled(kFits[lin], d, lin);
     const Model a = scaled(kFits[0], d, -1), b = scaled(kFits[1], d, -1);
-    const auto g = [](double x, double y) { return std::sqrt(x * y); };
+    const auto rate = [](double x, double y) { return std::sqrt(x * y); };
+    const auto time = [](double x, double y) { return (x + y) / 2; };
     return {-1,
-            g(a.r_tc, b.r_tc),
-            g(a.r_f32, b.r_f32),
-            g(a.floor, b.floor),
-            g(a.ob, b.ob),
-            g(a.ob_f32, b.ob_f32),
-            g(a.red, b.red),
-            g(a.dram, b.dram),
-            g(a.rows, b.rows),
-            g(a.rows_min, b.rows_min),
+            rate(a.r_tc, b.r_tc),
+            rate(a.r_f32, b.r_f32),
+            time(a.floor, b.floor),
+            time(a.ob, b.ob),
+            time(a.ob_f32, b.ob_f32),
+            rate(a.red, b.red),
+            rate(a.dram, b.dram),
+            rate(a.rows, b.rows),
+            time(a.rows_min, b.rows_min),
             a.l2};
 }
 
