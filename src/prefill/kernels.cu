@@ -67,9 +67,7 @@ __device__ __forceinline__ uint16_t bf(float f) { return lamina::kernels::bf16_f
 __device__ __forceinline__ uint16_t hf(float f) { return __half_as_ushort(__float2half_rn(f)); }
 // A SwiGLU product for an FP16 GEMM, saturated: a token with a massive activation would turn into inf there and NaN
 // after the down projection (decode's q8_1 has room to ~8e6). A NaN stays NaN; finite values round as before.
-__device__ __forceinline__ uint16_t hf_sat(float f) {
-    return hf(isnan(f) ? f : fminf(fmaxf(f, -lamina::kernels::kHalfMax), lamina::kernels::kHalfMax));
-}
+__device__ __forceinline__ uint16_t hf_sat(float f) { return hf(lamina::kernels::half_range(f)); }
 // block-wide sum for blockDim.x <= 1024, result broadcast
 __device__ __forceinline__ float block_sum(float v, float* sh) { return lamina::kernels::block_sum_wide(v, sh); }
 void check(const char* what) {
@@ -1134,7 +1132,7 @@ void gather_rows16_f32(const uint16_t* x16, const int32_t* src, float* dst, int6
 }
 __global__ void sums_to_f16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = hf(fminf(fmaxf(x[i], -lamina::kernels::kHalfMax), lamina::kernels::kHalfMax));
+    if (i < n) y[i] = hf_sat(x[i]);
 }
 void sums_to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
     sums_to_f16_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(x, y, n);

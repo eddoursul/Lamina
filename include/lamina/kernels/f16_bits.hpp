@@ -30,6 +30,14 @@ namespace lamina::kernels {
 constexpr float kHalfMax = 65504.0f;        ///< the largest finite half
 constexpr float kF16MinNormal = 0x1p-14f;   ///< the smallest normal half (6.103515625e-5)
 
+#if defined(__CUDACC__)
+/// f within the half's finite range, for a conversion that must not round a large value to inf; a NaN kept for the
+/// non-finite checks after it (fmaxf and fminf alone return their other operand for a NaN: -kHalfMax)
+__device__ __forceinline__ float half_range(const float f) {
+    return isnan(f) ? f : fminf(fmaxf(f, -kHalfMax), kHalfMax);
+}
+#endif
+
 /// Round-to-nearest-even f32 -> fp16, returned as raw bits.
 LAMINA_HD inline uint16_t f16_from_f32(float f) {
     uint32_t x;

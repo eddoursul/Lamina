@@ -27,10 +27,7 @@ __global__ void halves_kernel(const float* __restrict__ src, const int32_t* __re
     const int c = (int) (i % per), g = c >> 1, hf = c & 1;
     const float* s = src + (size_t) (map ? map[row] : row) * cols + 16 * g + 4 * hf;
     const float4 a = *reinterpret_cast<const float4*>(s), b = *reinterpret_cast<const float4*>(s + 8);
-    auto h2 = [](float x, float y) {
-        const __half2 v = __floats2half2_rn(fminf(fmaxf(x, -kHalfMax), kHalfMax), fminf(fmaxf(y, -kHalfMax), kHalfMax));
-        return half2_bits(v);
-    };
+    auto h2 = [](float x, float y) { return half2_bits(__floats2half2_rn(half_range(x), half_range(y))); };
     dst[i] = make_uint4(h2(a.x, b.x), h2(a.y, b.y), h2(a.z, b.z), h2(a.w, b.w));
 }
 
