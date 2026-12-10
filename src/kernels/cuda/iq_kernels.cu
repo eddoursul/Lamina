@@ -1296,8 +1296,7 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
 size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff, bool rotated) {
     const size_t q81 = (size_t) (n_ff / 32) * sizeof(block_q8_1);
     const size_t q80 = (size_t) (n_ff / 32) * kQ8_0Bytes;
-    const size_t q8k = (size_t) (n_ff / 256) * kQ8KBytes;
-    const size_t quant = ((size_t) cap * std::max(q81, std::max(q80, q8k)) + 255) & ~(size_t) 255;
+    const size_t quant = ((size_t) cap * std::max(q81, q80) + 255) & ~(size_t) 255;
     return rotated ? quant + (size_t) cap * (size_t) n_ff * sizeof(float) : quant;   // the rotated layers' h
                                                                                      // in floats, after it
 }

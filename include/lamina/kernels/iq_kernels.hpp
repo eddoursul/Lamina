@@ -107,8 +107,8 @@ void native_exact_dot_rows(int type, const void* rows, size_t row_bytes, int n_r
 /// Exact's Q8_0 quantizer of the hidden rows, for its test: n floats (device) -> n / 32 blocks of Q8_0 (device).
 void native_q8_0_contract_probe(const float* x, int64_t n, void* y, void* stream);
 
-/// Bytes of scratch `native_expert_grouped` needs for `cap_entries` entries.  The largest supported hidden
-/// activation format is selected automatically (Q8_K, Q8_0 or Q8_1).
+/// Bytes of scratch `native_expert_grouped` needs for `cap_entries` entries: the hidden activations in the larger of
+/// its formats (Q8_0 or Q8_1).
 size_t native_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff, bool rotated = false);
 /// y = H_128 (signs * x), the Hadamard-folded experts' rotation (hadamard.hpp), per 128 values of each of
 /// `rows` rows of `width` floats, bitwise hadamard_rotate; x and y
