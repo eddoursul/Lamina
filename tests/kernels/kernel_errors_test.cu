@@ -7,6 +7,7 @@
 #include "lamina/kernels/dequant_f16.hpp"
 #include "lamina/kernels/fused_gdn.hpp"
 #include "lamina/kernels/fused_gr.hpp"
+#include "lamina/kernels/gemm.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/mapped_copy.hpp"
 #include "lamina/kernels/native_mma.hpp"
@@ -115,6 +116,16 @@ int main() {
          [&] { K::moe_group_resident(ids, 0, 1, bytes, 16, nullptr, ids, ids, ids, ids, s); }},
         {"nvfp4_gemm_halves, 15 columns", [&] { K::nvfp4_gemm_halves(buf, ids, bytes, 1, 15, s); }},
         {"prefill route, 7 experts", [&] { lamina::prefill::route(buf, ids, buf, 1, s, 7, 3); }},
+        {"gemm32, a scratch a word past 16 bytes",
+         [&] {
+             K::Gemm32 g;
+             g.x = buf;
+             g.w = buf;
+             g.y = buf + 64;
+             g.T = g.N = 1;
+             g.K = 16;
+             K::gemm32(g, K::GemmScratch{buf + 129, 256}, s);
+         }},
         {"native_mma, no stream",
          [&] {
              (void) K::native_mma(lamina::GgmlType::Q6_K, mma, mma + kMmaIl, (float*) (mma + kMmaY), kMmaIn, kMmaOut, 2,

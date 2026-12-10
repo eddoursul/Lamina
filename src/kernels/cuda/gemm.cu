@@ -324,6 +324,10 @@ gp::Plan plan(const gp::Card& c, const F (&list)[n], int64_t T, int64_t N, int64
 }
 
 bool aligned16(const void* p) { return ((uintptr_t) p & 15) == 0; }
+/// The splits' scratch, read and written four floats at a time
+void check_scratch(const char* fn, const GemmScratch& s) {
+    if (!aligned16(s.p)) refuse("%s: the scratch must be 16-byte aligned", fn);
+}
 size_t part_bytes(int64_t T, int64_t N) { return (size_t) ((T * N + 3) / 4 * 4) * 4; }
 
 /// A launch's split count as it runs, K's parts in whole slabs: `kz` a part's length.
@@ -404,8 +408,8 @@ void launch_sg(const gp::SgForm& f, const SgLaunch& r, int splits, bool t_inner,
         a.zstride = zs;
         a.alpha = 1.0f;
         a.beta = 0.0f;
-        // a store of four values: Y's fours lie at multiples of 16 bytes
-        a.flags = (t_inner ? kTInner : 0) | (aligned16(scratch.p) && p.N % 4 == 0 ? kYQuad : 0);
+        // a store of four values: Y's fours lie at multiples of 16 bytes (the scratch is aligned)
+        a.flags = (t_inner ? kTInner : 0) | (p.N % 4 == 0 ? kYQuad : 0);
         r.run(a, dim3((unsigned) (nT * nN), 1, (unsigned) splits), st);
         const long long n4 = (p.T * p.N + 3) / 4;
         tc_reduce_kernel<false><<<(unsigned) ((n4 + 255) / 256), 256, 0, st>>>(
@@ -526,6 +530,7 @@ size_t gemm_scratch_bytes(int64_t T, int64_t N) {
 
 void gemm16(const Gemm16& p, const GemmScratch& scratch, void* stream) {
     if (p.T <= 0 || p.N <= 0) return;
+    check_scratch("gemm16", scratch);
     if (p.K <= 0 || p.T > INT32_MAX || p.N > INT32_MAX || p.K > INT32_MAX) {
         refuse("gemm16: %lld x %lld x %lld", (long long) p.T, (long long) p.N, (long long) p.K);
     }
@@ -586,6 +591,7 @@ int gemm16_forms(int form, char* name, size_t name_size) {
 
 void gemm16_form(int form, int splits, bool x_inner, const Gemm16& p, const GemmScratch& scratch, void* stream) {
     if (p.T <= 0 || p.N <= 0) return;
+    check_scratch("gemm16_form", scratch);
     const int64_t ldx = p.ldx > 0 ? p.ldx : p.K, ldy = p.ldy > 0 ? p.ldy : p.N;
     if (form < 0 || form >= gp::kTcCount || p.K <= 0 || !aligned16(p.x) || !aligned16(p.w) || ldx % 8 != 0 ||
         p.K % 8 != 0 || splits < 1 ||
@@ -638,6 +644,7 @@ void gemm16_grouped(const uint16_t* const* x, const uint16_t* const* w, float* c
 
 void gemm32(const Gemm32& p, const GemmScratch& scratch, void* stream) {
     if (p.T <= 0 || p.N <= 0) return;
+    check_scratch("gemm32", scratch);
     if (p.K <= 0 || p.T > INT32_MAX || p.N > INT32_MAX || p.K > INT32_MAX) {
         refuse("gemm32: %lld x %lld x %lld", (long long) p.T, (long long) p.N, (long long) p.K);
     }
@@ -674,6 +681,7 @@ int gemm32_forms(int form, char* name, size_t name_size) {
 
 void gemm32_form(int form, int splits, bool x_inner, const Gemm32& p, const GemmScratch& scratch, void* stream) {
     if (p.T <= 0 || p.N <= 0) return;
+    check_scratch("gemm32_form", scratch);
     const int64_t ldx = p.ldx > 0 ? p.ldx : p.K, ldy = p.ldy > 0 ? p.ldy : p.N;
     if (form < 0 || form >= gp::kSgCount || p.K <= 0 || !aligned16(p.x) || !aligned16(p.w) || ldx % 4 != 0 ||
         p.K % 4 != 0 || splits < 1 ||
