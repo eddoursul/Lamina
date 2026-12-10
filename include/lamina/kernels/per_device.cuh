@@ -1,5 +1,6 @@
 // include/lamina/kernels/per_device.cuh - what the kernels' host code keeps for each CUDA device: the current
-// device's entry of a table, a value each device computes once, a kernel's shared memory opted in once a device.
+// device's entry of a table, a value each device computes once, its compute capability, a kernel's shared memory opted
+// in once a device.
 #pragma once
 
 #include "lamina/kernels/launch.hpp"
@@ -7,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cstdint>
 
 namespace lamina::kernels {
 
@@ -40,6 +42,22 @@ public:
 private:
     std::atomic<T> of_[kMaxDevices] = {};
 };
+
+/// Compute capabilities as device_cc gives them, where a kernel's tuning takes its own: the RTX 30s', the RTX 50s'
+constexpr int kCcRtx30 = 86, kCcRtx50 = 120;
+/// The current device's compute capability as 10 major + minor, read once a device (a failure thrown under `what`)
+inline int device_cc(const char* what) {
+    static PerDevice<int16_t> of_device;
+    return of_device.get(what, [what](int dev) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            cuda_failed("%s: the card's compute capability", what);
+        }
+        return (int16_t) (10 * major + minor);
+    });
+}
 
 /// A kernel's dynamic shared memory past the default limit, opted in once a device (a function attribute, not a
 /// stream operation: a capture may be under way), a failure thrown under `what`.  One a kernel instance.

@@ -500,21 +500,10 @@ native_down_il_kernel(const unsigned long long* __restrict__ grp_ptr, const int3
     }
 }
 constexpr int IL_GU_G = 8, IL_GU_NS = 72, IL_DOWN_G = 4, IL_DOWN_NS = 36;
-/// The current card's compute capability major, cached a device
-int cc_major() {
-    static PerDevice<int8_t> of_device;
-    return of_device.get("native_expert_grouped", [](int dev) {
-        int major = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-            (void) cudaGetLastError();
-            cuda_failed("native_expert_grouped: the card's compute capability");
-        }
-        return (int8_t) major;
-    });
-}
-constexpr int kRtx50Major = 12;
+/// an RTX 50 or later (its own instances above)
+bool rtx50() { return device_cc("native_expert_grouped") >= kCcRtx50; }
 /// The entries a pass of the interleaved kernels on the current card: 4, and 2 on an RTX 50 (see above)
-int il_pass() { return cc_major() < kRtx50Major ? 4 : 2; }
+int il_pass() { return rtx50() ? 2 : 4; }
 
 // ---------------------------------------------------------------- Hadamard-folded experts (hadamard.hpp)
 // h is rotated over 128 of its n_ff values at a time, more than a block of the kernels above holds, so a layer takes
@@ -1417,7 +1406,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             default: refuse("native_expert_grouped: Q8_K gate/up type %d", L.gu_type);
         }
     } else if (const int ns = gu_sub_ns(L); ns > 0) {
-        if (L.gu_type == GgmlType::IQ3_S && ns == 80 && cc_major() >= kRtx50Major)
+        if (L.gu_type == GgmlType::IQ3_S && ns == 80 && rtx50())
             native_gus_sub_kernel<GgmlType::IQ3_S, 80, 1>
                 <<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
         else switch (L.gu_type) {

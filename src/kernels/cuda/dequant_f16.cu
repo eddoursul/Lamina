@@ -69,16 +69,7 @@ bool dequant_wide_on() {
         return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     if (env >= 0) return env != 0;
-    static PerDevice<int8_t> wide;   // 1 no, 2 yes
-    return wide.get("dequant_f16", [](int dev) {
-        int major = 0, minor = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
-            (void) cudaGetLastError();
-            cuda_failed("dequant_f16: the card's compute capability");
-        }
-        return (int8_t) (major == 8 && minor == 6 ? 2 : 1);
-    }) == 2;
+    return device_cc("dequant_f16") == kCcRtx30;
 }
 
 // f(std::integral_constant<int, type>) for the formats this file widens; false for another
