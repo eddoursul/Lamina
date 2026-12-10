@@ -39,6 +39,7 @@
 #include "lamina/artifact/gguf_split.hpp"
 #include "lamina/artifact/model_family.hpp"
 #include "lamina/core/geometry.hpp"
+#include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/native_router.hpp"
 
 #ifdef _WIN32
@@ -946,6 +947,26 @@ inline std::string check_architecture_qwen35(const GgufFile& g, const std::strin
 // and then checked against the shape the kernels are compiled for (core/geometry.hpp), so a file of another
 // shape is refused with the key that differs rather than silently mis-run.
 
+/// "" when the file's rope.dimension_sections (under prefix `p`), if it has them, are the M-RoPE sections the rotary
+/// kernels take over its n_rot / 2 pairs: a picture's h and w positions would rotate other pairs
+inline std::string imrope_sections_problem(const GgufFile& f, const std::string& p, int64_t n_rot) {
+    const std::string key = p + "rope.dimension_sections";
+    if (f.get(key) == nullptr) return {};
+    std::vector<uint64_t> sec;
+    if (!f.numbers(key, &sec)) return key + " is not a list of numbers";
+    const auto& want = kernels::kImropeSections;
+    int64_t pairs = 0;
+    bool same = sec.size() >= std::size(want);
+    for (size_t i = 0; i < sec.size(); ++i) same = same && sec[i] == (uint64_t) (i < std::size(want) ? want[i] : 0);
+    for (const int64_t s : want) pairs += s;
+    if (same && n_rot / 2 <= pairs) return {};
+    std::string have;
+    for (const uint64_t s : sec) have += (have.empty() ? "" : "/") + std::to_string(s);
+    return key + " = " + have + " over " + std::to_string(n_rot / 2) + " rotated pairs, the M-RoPE kernels take " +
+           std::to_string(want[0]) + "/" + std::to_string(want[1]) + "/" + std::to_string(want[2]) + "/" +
+           std::to_string(want[3]) + " over at most " + std::to_string(pairs);
+}
+
 /// Fills `g` from the metadata shard `f`.  Returns "" or the first problem.  Another architecture is refused by
 /// name first: its keys carry another prefix, and "missing qwen4exp.block_count" would hide what is wrong.  The six
 /// keys every qwen4exp file has carried since the first guard are required; any other key the file does not carry
@@ -1064,6 +1085,7 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
                std::to_string(std::min<int64_t>(g.n_expert, 64)) + " of " + std::to_string(g.n_expert) + " experts";
     if (g.n_rot > g.head_dim || g.n_rot > g.idx_key_dim || g.n_rot % 2)
         return p + "rope.dimension_count = " + std::to_string(g.n_rot) + " is not an even slice of the head widths";
+    if (std::string e = imrope_sections_problem(f, p, g.n_rot); !e.empty()) return e;
 
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
     // block) exactly on the full-attention layers.

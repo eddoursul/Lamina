@@ -14,6 +14,7 @@
 #include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/f16_bits.hpp"
+#include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/order_key.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/q8_halves.cuh"
@@ -221,13 +222,11 @@ __global__ void k_rms_inplace(float* y, const float* w, int n, float eps) {
 }
 
 /// M-RoPE, the checkpoint's mrope_section: a rope pair's position from the cell's (t, h, w) in `tab` ([cell][3]: a
-/// picture's or a video frame's cell (p, p + row, p + column), a text cell's (p, p, p)), the pairs interleaved (h at
-/// i % 3 == 1 below 3 s1, w at i % 3 == 2 below 3 s2, t the rest), as transformers' and vLLM's HY4 rotate them.  `tab`
-/// null: the cell's index, a request without pictures.
+/// picture's or a video frame's cell (p, p + row, p + column), a text cell's (p, p, p)), the pairs interleaved
+/// (mrope_sector).  `tab` null: the cell's index, a request without pictures.
 __device__ __forceinline__ float rope_pos(const MRope& m, int cell, int i) {
     if (m.tab == nullptr) return (float) cell;
-    const int sec = (i % 3 == 1 && i < 3 * m.s1) ? 1 : (i % 3 == 2 && i < 3 * m.s2) ? 2 : 0;
-    return (float) m.tab[3 * (size_t) cell + sec];
+    return (float) m.tab[3 * (size_t) cell + lamina::kernels::mrope_sector(i, m.s1, m.s2)];
 }
 
 /// RoPE in consecutive pairs (ggml's ROPE_TYPE_NORM, rope.cu's rope_norm without YaRN): `n_rot` values from `off` in

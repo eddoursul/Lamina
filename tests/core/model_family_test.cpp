@@ -287,6 +287,16 @@ int main(int argc, char** argv) {
         const bool okr = geometry_of(rp, f, err);
         check(!okr && err == "qwen4exp.rope.freq_base must be a number above 1",
               "a rope.freq_base not above 1 is refused: " + err);
+        // the M-RoPE sections the kernels rotate taken, others refused
+        rk.back() = fixture::u32s("qwen4exp.rope.dimension_sections", {11, 11, 10, 0});
+        fixture::write(rp, rk, {});
+        err.clear();
+        check(geometry_of(rp, f, err), "rope.dimension_sections 11/11/10/0 taken" + err);
+        rk.back() = fixture::u32s("qwen4exp.rope.dimension_sections", {12, 10, 10, 0});
+        fixture::write(rp, rk, {});
+        const bool oks = geometry_of(rp, f, err);
+        check(!oks && err.find("qwen4exp.rope.dimension_sections = 12/10/10/0 over 32 rotated pairs") == 0,
+              "other M-RoPE sections are refused, naming the key: " + err);
         const bool okp = geometry_of(pp, f, err);
         check(!okp && err.find("qwen4exp.expert_count = 384") == 0,
               "an expert count no router is compiled for is refused, naming the key: " + err);
