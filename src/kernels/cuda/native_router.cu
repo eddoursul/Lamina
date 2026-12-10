@@ -89,14 +89,6 @@ __device__ __forceinline__ void route_token(const float* __restrict__ logits, in
         if (weights2 != nullptr) weights2[lane] = wv;
     }
 }
-template <int NE, int K>
-__launch_bounds__(256, 1) __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ ids,
-                                                float* __restrict__ weights) {
-    // Preserve the pinned 32x8 block geometry; only row zero is active here.  Block b routes token b.
-    if (threadIdx.y != 0) return;
-    route_token<NE, K>(logits + blockIdx.x * NE, ids + blockIdx.x * K, weights + blockIdx.x * K, nullptr, nullptr,
-                       threadIdx.x);
-}
 
 // ===================================== the verify window's router in one kernel ======================================
 //
@@ -275,12 +267,12 @@ __global__ void __launch_bounds__(NE) bias_update(const float* __restrict__ logi
     for (int t = 0; t < n_tok; ++t) d += logits[t * NE + e] - predicted[t * NE + e];
     bias[e] = fmaf(scale, d, bias[e]);
 }
-// The router's contract for the (experts, top-k) shapes but 512 / 10 - Qwen3.6-35B-A3B's 256 / 8 - one warp per token,
-// n_tok tokens (8 per block).  native_router_topk sends 512 / 10 to native_router_top10's kernels.
+// The router's contract at a routing (NE experts, K a token): a warp a token, kRouteTokens tokens a block.
+constexpr int kRouteTokens = 8;
 template <int NE, int K>
-__launch_bounds__(256, 1) __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict__ ids,
-                                                     float* __restrict__ weights, int n_tok) {
-    const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
+__launch_bounds__(32 * kRouteTokens, 1) __global__ void
+route_topk(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights, int n_tok) {
+    const int tk = (int) blockIdx.x * kRouteTokens + (int) threadIdx.y;
     if (tk < n_tok)
         route_token<NE, K>(logits + (size_t) tk * NE, ids + (size_t) tk * K, weights + (size_t) tk * K, nullptr,
                            nullptr, (int) threadIdx.x);
@@ -294,29 +286,18 @@ bool router_spans_ok(const float* logits, size_t nl, const int32_t* ids, const f
 }   // namespace
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok,
                         void* stream) {
-    if (n_expert == kRouteExperts && k == kRoutePicks) {   // native_router_top10's kernels
-        if (n_tok == 1) native_router_top10(logits, ids, weights, stream);
-        else native_router_top10_multi(logits, ids, weights, n_tok, stream);
-        return;
-    }
     const size_t nl = (size_t) n_tok * n_expert * 4, no = (size_t) n_tok * k * 4;
     if (!stream || n_tok < 1 || !native_router_topk_supported(n_expert, k) ||
         !router_spans_ok(logits, nl, ids, weights, no))
         throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k), aligned buffers and "
                                     "disjoint outputs");
-    route_topk<kRouteA3BExperts, kRouteA3BPicks>
-        <<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights,
-                                                                                              n_tok);
+    const unsigned blocks = (unsigned) ((n_tok + kRouteTokens - 1) / kRouteTokens);
+    with_routing(n_expert, k, [&](auto ne, auto tk) {
+        route_topk<ne, tk>
+            <<<blocks, dim3(32, kRouteTokens), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
+    });
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) cuda_failed("native_router_topk: %s", cudaGetErrorString(error));
-}
-void native_router_top10(const float* logits, int32_t* ids, float* weights, void* stream) {
-    constexpr size_t nl = kRouteExperts * 4, no = kRoutePicks * 4;
-    if (!stream || !router_spans_ok(logits, nl, ids, weights, no))
-        throw std::invalid_argument("native router requires a stream, aligned spans, and disjoint outputs");
-    route<kRouteExperts, kRoutePicks><<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess) cuda_failed("native_router_top10: %s", cudaGetErrorString(error));
 }
 void verify_router(const VerifyRouterArgs& a, void* stream) {
     if (!stream || a.n_tok < 1 || a.n_tok > kMmvqMaxCols || !with_routing(a.n_expert, a.k, [](auto, auto) {}) ||
@@ -356,21 +337,5 @@ void verify_router_bias_update(const float* logits, const float* predicted, int 
     else bias_update<kRouteA3BExperts><<<1, kRouteA3BExperts, 0, st>>>(logits, predicted, n_tok, scale, bias);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) cuda_failed("verify_router_bias_update: %s", cudaGetErrorString(error));
-}
-void native_router_top10_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream) {
-    native_router_route_multi(logits, ids, weights, kRouteExperts, kRoutePicks, n_tok, stream);
-}
-void native_router_route_multi(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok,
-                               void* stream) {
-    const size_t nl = size_t(n_tok) * n_expert * 4, no = size_t(n_tok) * k * 4;
-    if (!stream || n_tok < 1 ||
-        !with_routing(n_expert, k, [](auto, auto) {}) || !router_spans_ok(logits, nl, ids, weights, no))
-        throw std::invalid_argument("native router requires a stream, a routing it has, aligned spans, and disjoint "
-                                    "outputs");
-    with_routing(n_expert, k, [&](auto ne, auto tk) {
-        route<ne, tk><<<unsigned(n_tok), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
-    });
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess) cuda_failed("native_router_route_multi: %s", cudaGetErrorString(error));
 }
 }   // namespace lamina::kernels
