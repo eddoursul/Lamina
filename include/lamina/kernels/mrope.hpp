@@ -29,7 +29,7 @@ inline constexpr int64_t kImropeSections[4] = {11, 11, 10, 0};
 /// Interleaved M-RoPE: the stream rotated pair `pair` takes its position from (0 t, 1 h, 2 w) under sections
 /// (s0, s1, s2): h at pair % 3 == 1 below 3 s1, w at pair % 3 == 2 below 3 s2, t the rest, as transformers' and vLLM's
 /// interleaved mrope_section (ggml's IMROPE alike over pairs below 3 s0 and s0 + s1 + s2).
-LAMINA_ROPE_SCALING_HD constexpr int mrope_sector(int pair, int s1, int s2) {
+LAMINA_HD constexpr int mrope_sector(int pair, int s1, int s2) {
     return pair % 3 == 1 && pair < 3 * s1 ? 1 : pair % 3 == 2 && pair < 3 * s2 ? 2 : 0;
 }
 

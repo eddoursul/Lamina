@@ -31,13 +31,9 @@
 // the cache is stored POST-RoPE, so a mid-run change would mix two scalings in one cache.
 #pragma once
 
-#include <cmath>
+#include "lamina/kernels/hd.hpp"
 
-#if defined(__CUDACC__)
-#define LAMINA_ROPE_SCALING_HD __host__ __device__
-#else
-#define LAMINA_ROPE_SCALING_HD
-#endif
+#include <cmath>
 
 namespace lamina::kernels {
 
@@ -126,7 +122,7 @@ private:
 /// `y = (i0 / 2 - low) / max(0.001, high - low)`.  ggml passes the even dim index `i0`; this takes
 /// the pair index (ggml's `i0/2`) so Lamina's pair-indexed kernels don't re-derive the mapping.  The
 /// 0.001 floor on the denominator is ggml's, kept verbatim: `corr_dims` can produce low == high.
-LAMINA_ROPE_SCALING_HD inline float rope_yarn_ramp(float low, float high, int pair) {
+LAMINA_HD inline float rope_yarn_ramp(float low, float high, int pair) {
     const float y = ((float) pair - low) / (high - low > 0.001f ? high - low : 0.001f);
     const float clamped = y < 0.0f ? 0.0f : (y > 1.0f ? 1.0f : y);
     return 1.0f - clamped;
@@ -138,9 +134,8 @@ LAMINA_ROPE_SCALING_HD inline float rope_yarn_ramp(float low, float high, int pa
 /// to take cos/sin of, with ggml's mscale already folded in.  `mscale_in` must be `attn_factor`
 /// (ggml's kernels receive the raw knob and apply the log term here, where it is per-pair constant;
 /// this helper keeps that shape so the native path reads against ggml line by line).
-LAMINA_ROPE_SCALING_HD inline void rope_scaled_angle(float theta_extrap, float freq_scale, float corr_low,
-                                                     float corr_high, float ext_factor, float mscale_in, int pair,
-                                                     float& cos_out, float& sin_out) {
+LAMINA_HD inline void rope_scaled_angle(float theta_extrap, float freq_scale, float corr_low, float corr_high,
+                                        float ext_factor, float mscale_in, int pair, float& cos_out, float& sin_out) {
     // The interpolation, always applied; the correction mixed in on top (ggml-cuda/rope.cu rope_yarn).
     float theta = freq_scale * theta_extrap;
     float mscale = mscale_in;
