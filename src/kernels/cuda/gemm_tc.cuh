@@ -37,7 +37,7 @@ struct TcArgs {
     void* y;             // [T][N] rows ldy apart; split z's at y + z * zstride values
     long long ldx, ldy, zstride;
     int T, N, K, kz;     // kz: a split's part of K (a multiple of the slab but the last)
-    int nI, nO;          // tiles of the inner and the outer operand
+    int nI;              // tiles of the inner operand
     float alpha, beta;   // y = alpha * sums + beta * y (beta 0: y is not read)
     int flags;
 };
@@ -505,7 +505,7 @@ struct SgArgs {
     float* y;         // [T][N] rows ldy apart; split z's at y + z * zstride
     long long ldx, ldy, zstride;
     int T, N, K, kz;
-    int nI, nO;
+    int nI;
     float alpha, beta;
     int flags;   // kTInner, kYQuad
 };

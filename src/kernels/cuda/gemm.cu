@@ -340,7 +340,6 @@ void launch_tc(const gp::TcForm& f, const TcLaunch& r, int splits, bool t_inner,
     a.N = (int) p.N;
     a.K = (int) p.K;
     a.nI = t_inner ? nT : nN;
-    a.nO = t_inner ? nN : nT;
     int64_t kz = 0;
     splits = whole_slabs(p.K, splits, f.BK, kz);
     a.kz = (int) kz;
@@ -387,7 +386,6 @@ void launch_sg(const gp::SgForm& f, const SgLaunch& r, int splits, bool t_inner,
     a.N = (int) p.N;
     a.K = (int) p.K;
     a.nI = t_inner ? nT : nN;
-    a.nO = t_inner ? nN : nT;
     int64_t kz = 0;
     splits = whole_slabs(p.K, splits, kSgK, kz);
     a.kz = (int) kz;
