@@ -1376,59 +1376,9 @@ bool native_mmvq_supported(int ggml_type) noexcept {
 }
 
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
-    int block_elems, block_bytes;
-    switch (ggml_type) {
-        case GgmlType::Q4_0:
-            block_elems = 32;
-            block_bytes = 18;
-            break;
-        case GgmlType::Q5_0:
-            block_elems = 32;
-            block_bytes = 22;
-            break;
-        case GgmlType::Q8_0:
-            block_elems = 32;
-            block_bytes = kQ8_0Bytes;
-            break;
-        case GgmlType::IQ4_NL:
-            block_elems = 32;
-            block_bytes = 18;
-            break;
-        case GgmlType::Q3_K:
-            block_elems = 256;
-            block_bytes = 110;
-            break;
-        case GgmlType::Q4_K:
-            block_elems = 256;
-            block_bytes = 144;
-            break;
-        case GgmlType::Q5_K:
-            block_elems = 256;
-            block_bytes = 176;
-            break;
-        case GgmlType::Q6_K:
-            block_elems = 256;
-            block_bytes = 210;
-            break;
-        case GgmlType::IQ4_XS:
-            block_elems = 256;
-            block_bytes = 136;
-            break;
-        case GgmlType::Q2_0:
-            block_elems = 64;
-            block_bytes = 18;
-            break;
-        case GgmlType::IQ2_XXS:
-        case GgmlType::IQ2_XS:
-        case GgmlType::IQ3_XXS:
-        case GgmlType::IQ3_S:
-        case GgmlType::IQ2_S:
-        case GgmlType::IQ1_M:
-            block_elems = 256;
-            block_bytes = (int) iq_row_bytes(ggml_type, 256);
-            break;
-        default: throw std::invalid_argument("unsupported native MMVQ GGML type");
-    }
+    int block_elems = 0, block_bytes = 0;
+    if (!native_mmvq_supported(ggml_type) || !block_geometry((uint32_t) ggml_type, block_elems, block_bytes))
+        throw std::invalid_argument("unsupported native MMVQ GGML type");
     validate_shape(n_in, 1, block_elems);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     const std::size_t row_bytes = std::size_t(n_in / block_elems) * block_bytes;
