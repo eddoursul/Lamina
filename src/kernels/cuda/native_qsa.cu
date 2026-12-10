@@ -55,12 +55,7 @@ __global__ void norm_rope(const float* input, int in_stride, const float* __rest
     }
     __shared__ float sums[32];
     __shared__ float values[BlockSize];
-    partial = warp_sum(partial);
-    const int lane = tid % 32;
-    if (lane == 0) sums[tid / 32] = partial;
-    __syncthreads();
-    partial = lane < BlockSize / 32 ? sums[lane] : 0.0f;
-    partial = warp_sum(partial);
+    partial = block_reduce_sum<BlockSize>(partial, sums);
     const float mean = partial / n_cols;
     const float scale = rsqrtf(mean + epsilon);
     for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize)

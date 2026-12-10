@@ -60,12 +60,7 @@ __device__ float pooled_key(float sum, int pos, const float* __restrict__ gamma,
     if (d < D) mean = __fmaf_rn(0.25f, sum, 0.0f);   // SCALE includes a zero bias.
     float square_sum = 0.0f;
     if (d < D) square_sum += mean * mean;
-    square_sum = warp_sum(square_sum);
-    const int lane = d % 32;
-    if (lane == 0) partials[d / 32] = square_sum;
-    __syncthreads();
-    square_sum = lane < THREADS / 32 ? partials[lane] : 0.0f;
-    square_sum = warp_sum(square_sum);
+    square_sum = block_reduce_sum<THREADS>(square_sum, partials);
     const float scale = rsqrtf(square_sum / D + epsilon);
     if (d < D) values[d] = scale * mean * gamma[d];
     __syncthreads();
