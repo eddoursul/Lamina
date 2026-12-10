@@ -59,7 +59,7 @@ struct RopeKernelArgs {
 /// Default-constructed: no scaling (freq_scale 1, mscale 1, no correction).
 struct RopeScaling {
     RopeScalingType type = RopeScalingType::None;
-    double freq_base = 1e7;     ///< `--rope-freq-base`, else 1e7 (the file's rope.freq_base is not read)
+    double freq_base = 1e7;     ///< `--rope-freq-base`, else the file's rope.freq_base
     double factor = 1.0;        ///< `--rope-scale`: how far past the trained context the run goes
     double freq_scale_in = 0;   ///< `--rope-freq-scale`: the raw ggml knob; 0 = 1/factor
     double orig_ctx = 262144;   ///< `--yarn-orig-ctx`: the context the model was trained over (core::kTrainedContext)

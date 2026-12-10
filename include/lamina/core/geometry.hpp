@@ -27,6 +27,7 @@ struct ModelGeometry {
     int64_t qsa_interval = 4;   ///< full_attention_interval: every 4th layer is full attention, 3, 7, ... 47
     int64_t n_vocab = 248320;   ///< the length of tokenizer.ggml.tokens
     double rms_eps = 1e-6;      ///< attention.layer_norm_rms_epsilon
+    double rope_base = 1e7;     ///< rope.freq_base: the rotations' base (--rope-freq-base overrides it)
 
     // GDN (36 layers)
     int64_t ssm_state_size = 128;        ///< ssm.state_size: the key head width, and the value head width

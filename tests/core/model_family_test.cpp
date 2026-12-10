@@ -275,6 +275,18 @@ int main(int argc, char** argv) {
         pruned.experts = 384;
         const fs::path pp = d.path / "pruned.gguf";
         fixture::write(pp, metadata("qwen4exp", pruned, 8), {});
+        // the rotations' base is the file's (1e7 where it has none), a base not above 1 refused
+        std::vector<Kv> rk = metadata("qwen4exp", kFlashNext, 8);
+        rk.push_back(fixture::f32("qwen4exp.rope.freq_base", 5e6f));
+        const fs::path rp = d.path / "rope.gguf";
+        fixture::write(rp, rk, {});
+        check(geometry_of(rp, f, err) && f.rope_base == 5e6 && geometry_of(fn, f, err) && f.rope_base == 1e7,
+              "rope.freq_base is the file's, 1e7 where it has none");
+        rk.back() = fixture::f32("qwen4exp.rope.freq_base", 0.5f);
+        fixture::write(rp, rk, {});
+        const bool okr = geometry_of(rp, f, err);
+        check(!okr && err == "qwen4exp.rope.freq_base must be a number above 1",
+              "a rope.freq_base not above 1 is refused: " + err);
         const bool okp = geometry_of(pp, f, err);
         check(!okp && err.find("qwen4exp.expert_count = 384") == 0,
               "an expert count no router is compiled for is refused, naming the key: " + err);

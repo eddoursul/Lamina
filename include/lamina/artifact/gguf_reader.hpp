@@ -1041,6 +1041,10 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         if (!v->is_num() || !(v->num() > 0)) return p + "attention.layer_norm_rms_epsilon must be a positive number";
         g.rms_eps = v->num();
     }
+    if (const MetaValue* v = f.get(p + "rope.freq_base")) {
+        if (!v->is_num() || !(v->num() > 1)) return p + "rope.freq_base must be a number above 1";
+        g.rope_base = v->num();
+    }
     if (const MetaValue* v = f.get("tokenizer.ggml.tokens")) {
         if (v->type != MetaType::ARRAY || v->count == 0) return "tokenizer.ggml.tokens is not a list of tokens";
         g.n_vocab = (int64_t) v->count;

@@ -273,7 +273,7 @@ A card's settings, each optional:
 | `--kv-grow` | Flash-Next, Hy4-flash, Inkling 2 | on | Allocate K/V only as conversations grow. `--no-kv-grow` reserves the entire context at startup, leaving less VRAM for experts. |
 | `--rope-scaling none\|linear\|yarn` | Flash-Next | `none` | Rotary scaling beyond the trained context, matching llama.cpp. It is fixed for the run and changes output at every length. |
 | `--rope-scale F` | Flash-Next | | The context's extension factor (2: 524,288 tokens). |
-| `--rope-freq-base N` | Flash-Next | 0: the model's, 1e7 | The rotation base. |
+| `--rope-freq-base N` | Flash-Next | 0: the file's rope.freq_base | The rotation base. |
 | `--rope-freq-scale F` | Flash-Next | 0: 1 / `--rope-scale` | The frequency scale. |
 | `--yarn-orig-ctx N` | Flash-Next | 0: 262,144 | YaRN's trained context. |
 | `--yarn-ext-factor F` | Flash-Next | below 0: 1 with `yarn` | YaRN's extrapolation mix. |
