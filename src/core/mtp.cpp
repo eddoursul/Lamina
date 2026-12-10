@@ -302,8 +302,9 @@ bool MtpDrafter::make_buffers(int64_t window, std::string& err) {
     attn_scratch_floats_ =
         (int64_t) lamina::kernels::qsa_decode_attn_scratch_floats(cap_, lamina::kernels::qsa_shapes(*g_));
     const uint64_t T = (uint64_t) max_t_, R2 = (uint64_t) step_rows(), NH = (uint64_t) g_->n_head;
-    if (!io_.tok.alloc(T * 4 + 64) || !io_.step.alloc(R2 * 4 * 4 + 64) || !io_.pos.alloc(R2 * NH * 4 + 64) ||
-        !io_.row.alloc(64) || !io_.out.alloc(T * 4 + 64) || !io_.prob.alloc(T * 4 + 64)) {
+    if (!io_.tok.alloc(T * 4 + 64) || !io_.step.alloc(R2 * lamina::kernels::kStepCount * 4 + 64) ||
+        !io_.pos.alloc(R2 * NH * 4 + 64) || !io_.row.alloc(64) || !io_.out.alloc(T * 4 + 64) ||
+        !io_.prob.alloc(T * 4 + 64)) {
         err = "mtp: mapped staging failed";
         return false;
     }
@@ -337,7 +338,7 @@ void MtpDrafter::carve(Bump& b) {
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const uint64_t R2 = (uint64_t) step_rows(), R1 = kRestRows;
     tok_ = b.take<int32_t>(T);
-    step_ = b.take<int32_t>(R2 * 4);
+    step_ = b.take<int32_t>(R2 * lamina::kernels::kStepCount);
     pos_ = b.take<int32_t>(R2 * NH);
     row_ = b.take<int32_t>(4);
     ident_ = b.take<int32_t>(R1 * (uint64_t) cap_);
@@ -930,7 +931,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
     using namespace lamina::kernels;
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
-    const int32_t* step = step_ + row0 * 4;
+    const int32_t* step = step_ + row0 * kStepCount;
     const int32_t* pos = pos_ + row0 * NH;
     // ---- the two input branches
     if (!embed_rows(*embed_, tok_, T, emb_, cs, err)) return false;
@@ -970,7 +971,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     const int64_t N = g.n_embd, HC = g.hc, K = ss.k, NH = g.n_head, HD = g.head_dim;
     const QsaShapes s = lamina::kernels::qsa_shapes(g);
     const GrShapes gs{g.n_embd, g.hc};
-    const int32_t* step = step_ + step_row * 4;
+    const int32_t* step = step_ + step_row * kStepCount;
     const int32_t* pos = pos_ + step_row * NH;
     // ---- dense attention over every cell
     native_mmvq(GgmlType::Q8_0, q8("self_attn.q_proj.weight"), xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
@@ -1087,11 +1088,11 @@ bool MtpDrafter::capture_round(int T, std::string& err) {
     const int64_t N = g_->n_embd, NH = g_->n_head;
     const auto record = [&] {
         const MappedCopy in[7] = {{tok_, io_.tok.d, T},
-                                  {step_, io_.step.d, (int64_t) 2 * T * 4},
+                                  {step_, io_.step.d, (int64_t) 2 * T * kStepCount},
                                   {pos_, io_.pos.d, 2 * T * NH},
                                   {row_, io_.row.d, 2},
                                   {Rin_, window_R_, T * HCN},
-                                  {step_ + ra * 4, io_.step.d + ra * 4, 4},
+                                  {step_ + ra * kStepCount, io_.step.d + ra * kStepCount, kStepCount},
                                   {pos_ + ra * NH, io_.pos.d + ra * NH, NH}};
         copy_from_mapped_multi(in, 7, cs_);
         if (!record_front(T, 0, cs_, err)) return false;
@@ -1130,7 +1131,7 @@ bool MtpDrafter::capture_step(int j, std::string& err) {
     const int64_t HCN = g_->hc * g_->n_embd;
     const int row = chain_row(j);
     const auto record = [&] {
-        const MappedCopy in[2] = {{step_ + row * 4, io_.step.d + row * 4, 4},
+        const MappedCopy in[2] = {{step_ + row * kStepCount, io_.step.d + row * kStepCount, kStepCount},
                                   {pos_ + row * g_->n_head, io_.pos.d + row * g_->n_head, g_->n_head}};
         copy_from_mapped_multi(in, 2, cs_);
         if (!record_front(1, row, cs_, err) || !record_rest(row, cs_, err)) return false;

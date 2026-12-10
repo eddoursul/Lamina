@@ -322,8 +322,9 @@ void verify_router(const VerifyRouterArgs& a, void* stream) {
     if (!stream || a.n_tok < 1 || a.n_tok > kMmvqMaxCols || !with_routing(a.n_expert, a.k, [](auto, auto) {}) ||
         a.n_embd <= 0 || a.n_embd % 512 != 0 || !a.x || !a.w || !a.logits || !a.ids || !a.weights || !a.seq ||
         !a.counter || (a.plan && (!a.res || !a.slot_ptr)))
-        throw std::invalid_argument("verify_router: 1..8 tokens, 512 experts and 10 picks (256 and 10 or 8), n_embd a "
-                                    "multiple of 512, and buffers");
+        refuse("verify_router: 1..%d tokens, %d experts and %d picks (%d and %d or %d), n_embd a multiple of 512, and "
+               "buffers",
+               kMmvqMaxCols, kRouteExperts, kRoutePicks, kRoutePrunedExperts, kRoutePicks, kRouteA3BPicks);
     if ((a.xk_out != nullptr &&
          (a.xq1 == nullptr || a.xk_stride < (a.n_embd / 256 * kQ8KBytes + 15) / 16 * 16 || a.xk_stride % 16)) ||
         (a.xq1_out != nullptr && a.xq1 == nullptr) || (a.x_out != nullptr && a.x_rows != nullptr))

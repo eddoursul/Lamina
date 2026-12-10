@@ -17,9 +17,15 @@ void check(const char* what) {
     }
 }
 
+// The cells' head size, the transform's (fwht256_warp): a lane's values, a block's code bytes (value j's and j + 16's
+// a byte), a row's code bytes and blocks
+constexpr int kHeadDim = 256, kLaneValues = kHeadDim / 32, kBlockBytes = KV_Q4_GROUP / 2, kCodeBytes = kHeadDim / 2,
+              kBlocks = kHeadDim / KV_Q4_GROUP;
+static_assert(KV_Q4_GROUP == 32 && kBlocks == kLaneValues, "a block is a register of every lane");
+
 void validate(const QsaShapes& s, const char* what) {
-    if (s.head_dim != 256 || s.n_head_kv <= 0 || s.page_size <= 0) {
-        refuse("kv_q4: %s: head_dim must be 256 (the transform's size)", what);
+    if (s.head_dim != kHeadDim || s.n_head_kv <= 0 || s.page_size <= 0) {
+        refuse("kv_q4: %s: head_dim must be %d (the transform's size)", what, kHeadDim);
     }
 }
 
@@ -34,17 +40,17 @@ kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint16_t* __restrict__ k_q4s, ui
                     int kv_heads, int page_size) {
     const int t = blockIdx.x, h = blockIdx.y, lane = threadIdx.x;
     const bool is_v = blockIdx.z + (k_q4 == nullptr ? 1 : 0) == 1;
-    const float* x = (is_v ? V : K) + (size_t) t * ld + (size_t) h * 256;
-    float v[8];
+    const float* x = (is_v ? V : K) + (size_t) t * ld + (size_t) h * kHeadDim;
+    float v[kLaneValues];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) v[i] = x[32 * i + lane];
+    for (int i = 0; i < kLaneValues; ++i) v[i] = x[32 * i + lane];
     fwht256_warp(v, lane);
     const long long pos = STEP ? (long long) __ldg(step + (size_t) t * step_stride + kStepPos) : (long long) (pos0 + t);
     const long long row = ((long long) table[pos / page_size] * kv_heads + h) * page_size + pos % page_size;
-    uint8_t* codes = (is_v ? v_q4 : k_q4) + row * 128;
-    uint16_t* scales = (is_v ? v_q4s : k_q4s) + row * 8;
+    uint8_t* codes = (is_v ? v_q4 : k_q4) + row * kCodeBytes;
+    uint16_t* scales = (is_v ? v_q4s : k_q4s) + row * kBlocks;
 #pragma unroll
-    for (int b = 0; b < 8; ++b) {
+    for (int b = 0; b < kBlocks; ++b) {
         float a = fabsf(v[b]), m = v[b];
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
@@ -58,8 +64,8 @@ kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint16_t* __restrict__ k_q4s, ui
         const float d = f32_from_f16(db);   // quantized against the STORED scale
         int q = 8;
         if (d != 0.0f) q = min(15, max(0, __float2int_rn(v[b] / d) + 8));
-        const int hi = __shfl_down_sync(0xffffffffu, q, 16);
-        if (lane < 16) codes[16 * b + lane] = (uint8_t) (q | (hi << 4));
+        const int hi = __shfl_down_sync(0xffffffffu, q, kBlockBytes);
+        if (lane < kBlockBytes) codes[kBlockBytes * b + lane] = (uint8_t) (q | (hi << 4));
         if (lane == 0) scales[b] = db;
     }
 }

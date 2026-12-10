@@ -32,6 +32,9 @@
 namespace lamina::kernels::gemm_plan {
 
 constexpr int kSgSlab = 32;   // the FP32 kernel's slab of K (gemm_tc.cuh's kSgK)
+/// A time no kernel takes: `other` where no other kernel competes (plan() then refuses a card no instance runs
+/// on), and the search's start
+constexpr double kNoOther = 1e300;
 
 /// A tensor-core instance: a warp's 16 MT x 16 NT sums, WM x WN warps a block, K in slabs of BK through ST buffers;
 /// its products' rate as a share of what the card's tensor units issue, and of that with four warps an SM, by lineage
@@ -258,7 +261,7 @@ struct Plan {
 template <typename F, size_t n>
 Plan choose(const Card& c, const F (&list)[n], int64_t T, int64_t N, int64_t K, size_t scratch_bytes, double other) {
     Plan best;
-    double best_t = other, best_own = 1e300;
+    double best_t = other, best_own = kNoOther;
     int es = 2;
     const size_t part = (size_t) ((T * N + 3) / 4 * 4) * 4;   // a split's partials
     const int z_room = part > 0 ? (int) std::min<size_t>(scratch_bytes / part, 4096) : 1;

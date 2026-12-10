@@ -77,8 +77,8 @@ struct VerifyRouterArgs {
     int32_t* plan = nullptr;
     int cap = 0;                               // the plan block's entries (PlanLayout)
     unsigned* counter = nullptr;               // device, zero before the first launch (each launch leaves it so)
-    int n_tok = 0, n_embd = 0, n_expert = 0;   // 1..8 tokens, a routing's experts, n_embd a multiple of 512
-    int k = 10;                                // a token's picks
+    int n_tok = 0, n_embd = 0, n_expert = 0;   // 1..kMmvqMaxCols tokens, a routing's experts, n_embd a multiple of 512
+    int k = kRoutePicks;                       // a token's picks
     const float* bias = nullptr;               // (n_expert) added to the logits, or null
 };
 void verify_router(const VerifyRouterArgs& a, void* stream);
@@ -86,5 +86,5 @@ void verify_router(const VerifyRouterArgs& a, void* stream);
 // bias[e]), where predicted holds the logits a verify_router with this bias computed for the same tokens (512 or 256
 // experts).
 void verify_router_bias_update(const float* logits, const float* predicted, int n_tok, float* bias, void* stream,
-                               int n_expert = 512);
+                               int n_expert = kRouteExperts);
 }   // namespace lamina::kernels

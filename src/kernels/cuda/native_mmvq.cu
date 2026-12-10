@@ -1006,7 +1006,7 @@ void launch_il(const void* weights, const void* x_q8_1, const void* x_il, float*
         LAMINA_IL_CASE(2) LAMINA_IL_CASE(3) LAMINA_IL_CASE(4) LAMINA_IL_CASE(5) LAMINA_IL_CASE(6) LAMINA_IL_CASE(7)
         LAMINA_IL_CASE(8)
 #undef LAMINA_IL_CASE
-        default: throw std::invalid_argument("native_mmvq_il requires 1 <= ncols <= 8");
+        default: refuse("native_mmvq_il requires 1 <= ncols <= %d", MAX_NCOLS);
     }
     // clang-format on
 }
@@ -1052,7 +1052,7 @@ void validate_shape(int n_in, int ncols, int block_elems = Q8K) {
     if (n_in <= 0 || n_in % block_elems != 0) {
         throw std::invalid_argument("native MMVQ requires n_in > 0 and divisible by its block element count");
     }
-    if (ncols < 1 || ncols > MAX_NCOLS) throw std::invalid_argument("native MMVQ requires 1 <= ncols <= 8");
+    if (ncols < 1 || ncols > MAX_NCOLS) refuse("native MMVQ requires 1 <= ncols <= %d", MAX_NCOLS);
 }
 void validate_pointer(const void* p) {
     if (!p || reinterpret_cast<std::uintptr_t>(p) % 4 != 0) {
@@ -1440,7 +1440,7 @@ Q81Out native_q8_1_out(void* x_q8_1, void* x_il, int n_in, int ncols) {
 
 void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in, int ncols, void* stream) {
     validate_shape(n_in, ncols);
-    if (ncols < 2) throw std::invalid_argument("native_quantize_q8_1_il requires 2 <= ncols <= 8");
+    if (ncols < 2) refuse("native_quantize_q8_1_il requires 2 <= ncols <= %d", MAX_NCOLS);
     validate_pointer(x);
     validate_pointer(x_q8_1);
     validate_il(x_il);
@@ -1458,7 +1458,7 @@ void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in,
 
 void native_q8_1_il_from(const void* x_q8_1, void* x_il, int n_in, int ncols, void* stream) {
     validate_shape(n_in, ncols);
-    if (ncols < 2) throw std::invalid_argument("native_q8_1_il_from requires 2 <= ncols <= 8");
+    if (ncols < 2) refuse("native_q8_1_il_from requires 2 <= ncols <= %d", MAX_NCOLS);
     validate_pointer(x_q8_1);
     validate_il(x_il);
     validate_stream(stream);
@@ -1528,7 +1528,7 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
                     int n_out, int ncols, void* stream, bool tensor_cores) {
     // what every path reads, first (il_rows indexes its table by ncols)
     if (ncols < 1 || ncols > MAX_NCOLS || n_out <= 0)
-        throw std::invalid_argument("native MMVQ requires 1 <= ncols <= 8 and n_out > 0");
+        refuse("native MMVQ requires 1 <= ncols <= %d and n_out > 0", MAX_NCOLS);
     validate_pointer(weights);
     validate_pointer(y);
     validate_stream(stream);

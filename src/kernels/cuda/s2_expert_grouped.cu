@@ -411,7 +411,7 @@ void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t*
                         unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst,
                         int32_t* ent_tok, void* stream) {
     if (n < 1 || n > kResidentEntries) {
-        refuse("moe_group_resident: n must be 1..128");
+        refuse("moe_group_resident: n must be 1..%d", kResidentEntries);
     }
     group_resident_kernel<<<1, kResidentEntries, 0, (cudaStream_t) stream>>>(
         ids, n, k_per_tok, base, (long long) blob, grp_ptr, grp_start, counts, ent_dst, ent_tok);

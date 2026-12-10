@@ -304,7 +304,7 @@ gp::Plan plan(const gp::Card& c, const F (&list)[n], int64_t T, int64_t N, int64
             cache[i].dev == dev)
             return cache[i].p;
     const gp::Plan best = gp::choose(c, list, T, N, K, scratch_bytes, other);
-    if (best.cfg < 0 && !(other < 1e300)) {   // (every card of compute capability 8.0 and newer runs them all)
+    if (best.cfg < 0 && !(other < gp::kNoOther)) {   // (every card of compute capability 8.0 and newer runs them all)
         refuse("gemm: no instance runs on this card (%lld x %lld x %lld)", (long long) T, (long long) N, (long long) K);
     }
     cache[next] = {T, N, K, scratch_bytes, dev, best};
@@ -430,7 +430,7 @@ int plain_splits(const Form& f, const gp::Card& c, int64_t T, int64_t N, int64_t
 
 /// the row kernel's time where it may run (a few outputs a row), else never cheaper
 double rows_price(const gp::Card& c, int64_t T, int64_t N, int64_t K) {
-    return N <= kRdN ? gp::price_rows(c, T, N, K) : 1e300;
+    return N <= kRdN ? gp::price_rows(c, T, N, K) : gp::kNoOther;
 }
 
 // ---- LAMINA_GEMM_LOG=<file>: every product counted by its card, kind, shape, plan and scratch, the table written to
@@ -646,7 +646,7 @@ void gemm32(const Gemm32& p, const GemmScratch& scratch, void* stream) {
                      st);
         launch_sg(gp::kSgPlain, kSgPlainRun, z, false, p, ldx, ldy, scratch, st);
     } else {
-        const gp::Plan pl = plan(c, gp::kSg, p.T, p.N, p.K, scratch.p != nullptr ? scratch.bytes : 0, 1e300);
+        const gp::Plan pl = plan(c, gp::kSg, p.T, p.N, p.K, scratch.p != nullptr ? scratch.bytes : 0, gp::kNoOther);
         if (logging())
             log_call("f32", false, p.beta != 0.0f, p.T, p.N, p.K, "plan", name_of(gp::kSg[pl.cfg]), pl.splits,
                      pl.t_inner, scratch, st);
@@ -656,7 +656,7 @@ void gemm32(const Gemm32& p, const GemmScratch& scratch, void* stream) {
 }
 
 int gemm32_plan(int64_t T, int64_t N, int64_t K, size_t scratch_bytes, char* name, size_t name_size, bool* x_inner) {
-    const gp::Plan pl = plan(card(), gp::kSg, T, N, K, scratch_bytes, 1e300);
+    const gp::Plan pl = plan(card(), gp::kSg, T, N, K, scratch_bytes, gp::kNoOther);
     gp::kSg[pl.cfg].name(name, name_size);
     if (x_inner != nullptr) *x_inner = pl.t_inner;
     return pl.splits;
