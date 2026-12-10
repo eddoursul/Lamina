@@ -85,12 +85,12 @@ struct RopeScaling {
 
     /// The correction window, in PAIR indices: below `out[0]` pairs extrapolate (keep the trained
     /// angles), above `out[1]` they interpolate, in between they blend.  Transcribed from ggml's
-    /// `ggml_rope_yarn_corr_dims` (see the derivation comment at `rope_yarn_corr_dim` below).
-    void corr_dims(int n_rot, double out[2]) const {
-        const double start = std::floor(rope_yarn_corr_dim(n_rot, orig_ctx, beta_fast, freq_base));
-        const double end = std::ceil(rope_yarn_corr_dim(n_rot, orig_ctx, beta_slow, freq_base));
+    /// `ggml_rope_yarn_corr_dims` in its float32 (see the derivation comment at `rope_yarn_corr_dim` below).
+    void corr_dims(int n_rot, float out[2]) const {
+        const float start = std::floor(rope_yarn_corr_dim(n_rot, (int) orig_ctx, (float) beta_fast, (float) freq_base));
+        const float end = std::ceil(rope_yarn_corr_dim(n_rot, (int) orig_ctx, (float) beta_slow, (float) freq_base));
         out[0] = start < 0 ? 0 : start;
-        out[1] = end > (double) (n_rot - 1) ? (double) (n_rot - 1) : end;
+        out[1] = end > (float) (n_rot - 1) ? (float) (n_rot - 1) : end;
     }
 
     /// The rope kernels' constants.  `none` returns the identity constants WHATEVER the other knobs hold, so an
@@ -99,11 +99,11 @@ struct RopeScaling {
     RopeKernelArgs kernel_args(int n_rot) const {
         RopeKernelArgs a;
         if (type == RopeScalingType::None) return a;
-        double cd[2];
+        float cd[2];
         corr_dims(n_rot, cd);
         a.freq_scale = (float) freq_scale();
-        a.corr_low = (float) cd[0];
-        a.corr_high = (float) cd[1];
+        a.corr_low = cd[0];
+        a.corr_high = cd[1];
         a.ext_factor = (float) ext_factor;
         a.attn_factor = (float) attn_factor;
         return a;
@@ -112,10 +112,11 @@ struct RopeScaling {
 private:
     /// ggml/src/ggml.c: "Apparently solving `n_rot = 2pi * x * base^((2 * max_pos_emb) / n_dims)`
     /// for x, we get `corr_dim(n_rot) = n_dims * log(max_pos_emb / (n_rot * 2pi)) / (2 * log(base))`".
-    /// float64 where ggml's takes float32: the two floor and ceil alike unless a dim lies within float32's
-    /// rounding of an integer.
-    static double rope_yarn_corr_dim(int n_dims, double n_ctx_orig, double n_rot, double base) {
-        return (double) n_dims * std::log(n_ctx_orig / (n_rot * 2.0 * 3.14159265358979323846)) / (2.0 * std::log(base));
+    /// float32 as ggml's: a dim within float32's rounding of an integer floors or ceils to ggml's pair (in float64,
+    /// base 13,197,151 over 262,144 cells puts the low bound at 13, ggml's at 14).
+    static float rope_yarn_corr_dim(int n_dims, int n_ctx_orig, float n_rot, float base) {
+        return (float) n_dims * std::log((float) n_ctx_orig / (n_rot * 2.0f * 3.14159265358979323846f)) /
+               (2.0f * std::log(base));
     }
 };
 
