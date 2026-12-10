@@ -963,13 +963,6 @@ struct MmvqIlJobTable {
     int end[kMmvqJobs];   // the first row group past job j's
     int n_out[kMmvqJobs];
 };
-// (a table read by a run-time index would be copied to every thread's stack)
-template <class T> __device__ __forceinline__ T job_of(T const (&v)[kMmvqJobs], int j) {
-    T r = v[0];
-#pragma unroll
-    for (int i = 1; i < kMmvqJobs; ++i) r = j == i ? v[i] : r;
-    return r;
-}
 template <typename I, int NC, int R>
 __launch_bounds__(4 * kWarpSize) __global__ void native_mmvq_il_jobs_kernel(MmvqIlJobTable jt, int n_jobs, int n_in) {
     using F = typename I::F;
@@ -979,13 +972,13 @@ __launch_bounds__(4 * kWarpSize) __global__ void native_mmvq_il_jobs_kernel(Mmvq
     int job = 0;
 #pragma unroll
     for (int j = 0; j + 1 < kMmvqJobs; ++j) job += (j + 1 < n_jobs && grp >= jt.end[j]) ? 1 : 0;
-    const int first = job > 0 ? job_of(jt.end, job - 1) : 0;
-    const int n_out = job_of(jt.n_out, job), row0 = (grp - first) * R;
+    const int first = job > 0 ? jt.end[job - 1] : 0;
+    const int n_out = jt.n_out[job], row0 = (grp - first) * R;
     if (row0 >= n_out) return;   // (the last block's warps past the last job)
-    const auto x = q8_1_cols<NC, I::PM>(job_of(jt.xq, job), job_of(jt.xd, job), n_in / Q8K);
+    const auto x = q8_1_cols<NC, I::PM>(jt.xq[job], jt.xd[job], n_in / Q8K);
     const int bpr = n_in / F::DIV;
-    il_group<I, NC, R>(static_cast<const typename F::Block*>(job_of(jt.w, job)), x, job_of(jt.y, job), bpr, n_out, row0,
-                       lane, F::kqs(lane), (bpr + SUB - 1) / SUB);
+    il_group<I, NC, R>(static_cast<const typename F::Block*>(jt.w[job]), x, jt.y[job], bpr, n_out, row0, lane,
+                       F::kqs(lane), (bpr + SUB - 1) / SUB);
 }
 
 template <typename I, int R>
