@@ -957,7 +957,10 @@ template <int TY> __device__ __forceinline__ float row_dot(const uint8_t* row, c
 // Q4_K/Q5_K -> Q8_K for gate/up and Q5_1 -> Q8_1 or Q8_0 -> Q8_0 for down.  These helpers mirror ggml's
 // generic integer formulas.  Each lane owns eight values of every Q8_K superblock; the warp then sums the
 // integer partials in FP32.  This keeps the quantized codes and scale/min terms identical to the CPU contract.
-__device__ __forceinline__ void unpack_k_scales_mins(const uint8_t* src, uint8_t (&sc)[8], uint8_t (&mn)[8]) {
+// A K-quant super-block's eight 6-bit scales as bytes and its eight mins as two words, sub-block i's min byte i % 4 of
+// word i / 4 (ggml's kmask unpacking): a lane reads mins 2l and 2l + 1 at its runtime l by shifts, where bytes of an
+// array would sit in a stack frame
+__device__ __forceinline__ void unpack_k_scales_mins(const uint8_t* src, uint8_t (&sc)[8], uint32_t (&mn)[2]) {
     constexpr uint32_t kmask1 = 0x3f3f3f3f;
     constexpr uint32_t kmask2 = 0x0f0f0f0f;
     constexpr uint32_t kmask3 = 0x03030303;
@@ -970,10 +973,12 @@ __device__ __forceinline__ void unpack_k_scales_mins(const uint8_t* src, uint8_t
     u[0] &= kmask1;
     const uint8_t* b = (const uint8_t*) u;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        sc[i] = b[i];
-        mn[i] = b[8 + i];
-    }
+    for (int i = 0; i < 8; ++i) sc[i] = b[i];
+    mn[0] = u[2];
+    mn[1] = u[3];
+}
+__device__ __forceinline__ int32_t k_min(const uint32_t (&mn)[2], int i) {
+    return (int32_t) (((i < 4 ? mn[0] : mn[1]) >> (8 * (i & 3))) & 0xff);
 }
 
 // ggml's x86 Q4_K/Q5_K x Q8_K dots (their AVX2 branch).  A lane-strided form, mathematically
@@ -996,7 +1001,8 @@ __device__ __forceinline__ float row_dot_k_q8_k_cpu_avx2(const uint8_t* row, siz
     for (int kbx = 0; kbx < nb; ++kbx) {
         const W* w = (const W*) (row + (size_t) kbx * block_stride);
         const block_q8_K* a = x + kbx;
-        uint8_t sc[8], mn[8];
+        uint8_t sc[8];
+        uint32_t mn[2];
         unpack_k_scales_mins(w->scales, sc, mn);
 
         // This is the integer grouping produced by AVX2 maddubs/madd in ggml:
@@ -1032,7 +1038,7 @@ __device__ __forceinline__ float row_dot_k_q8_k_cpu_avx2(const uint8_t* row, siz
             const int group = l * 4;
             const int qsum0 = (int) a->bsums[group + 0] + (int) a->bsums[group + 1];
             const int qsum1 = (int) a->bsums[group + 2] + (int) a->bsums[group + 3];
-            mi = (int32_t) mn[2 * l + 0] * qsum0 + (int32_t) mn[2 * l + 1] * qsum1;
+            mi = k_min(mn, 2 * l) * qsum0 + k_min(mn, 2 * l + 1) * qsum1;
         }
         if constexpr (Q5) {
             // AVX2 Q5_K reduces the four signed integer min products inside
