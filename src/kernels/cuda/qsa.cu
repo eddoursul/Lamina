@@ -38,24 +38,22 @@ void check_sync(const char* what) {
     }
 }
 
-// Token blockIdx.x's K and V, THREADS of its (head, dim) values a block (blockIdx.y).  STEP: the position from the
+// Token blockIdx.x's K and V, THREADS of KV head blockIdx.y's values a block (blockIdx.z).  STEP: the position from the
 // token's step record, else pos0 + token.
 template <bool STEP>
 __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __restrict__ v_pool,
                                  const int32_t* __restrict__ table, const int32_t* __restrict__ step, int step_stride,
-                                 int64_t pos0, const float* __restrict__ K, const float* __restrict__ V, int64_t ld,
-                                 int kv_heads, int head_dim, int page_size) {
-    const int tok = blockIdx.x;
-    const int i = blockIdx.y * blockDim.x + threadIdx.x;
-    if (i >= kv_heads * head_dim) return;
-    const long long pos =
-        STEP ? (long long) __ldg(step + (long long) tok * step_stride + kStepPos) : (long long) (pos0 + tok);
-    const int h = i / head_dim, d = i - h * head_dim;
+                                 int pos0, const float* __restrict__ K, const float* __restrict__ V, int64_t ld,
+                                 int head_dim, int page_size) {
+    const int tok = blockIdx.x, h = blockIdx.y;
+    const int d = blockIdx.z * blockDim.x + threadIdx.x;
+    if (d >= head_dim) return;
+    const int pos = STEP ? __ldg(step + (long long) tok * step_stride + kStepPos) : pos0 + tok;
     // `[page][kv_head][page_size][head_dim]`: one head's consecutive cells are contiguous inside a page.
-    const long long page = (long long) table[pos / page_size];
-    const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
-    k_pool[row * head_dim + d] = f16_from_f32(K[(long long) tok * ld + i]);
-    v_pool[row * head_dim + d] = f16_from_f32(V[(long long) tok * ld + i]);
+    const long long row = ((long long) table[pos / page_size] * gridDim.y + h) * page_size + pos % page_size;
+    const long long i = (long long) tok * ld + h * head_dim + d;
+    k_pool[row * head_dim + d] = f16_from_f32(K[i]);
+    v_pool[row * head_dim + d] = f16_from_f32(V[i]);
 }
 
 __global__ void kv_page_table_kernel(int32_t* __restrict__ table, int pages, int first) {
@@ -65,17 +63,16 @@ __global__ void kv_page_table_kernel(int32_t* __restrict__ table, int pages, int
 
 inline unsigned grid_for(long long n, int threads) { return (unsigned) ((n + threads - 1) / threads); }
 
-// the launch of n tokens' cells: the grid's x the tokens, its y a cell's head x dim count by THREADS
+// the launch of n tokens' cells: the grid's x the tokens, its y the KV heads, its z a head's values by THREADS
 template <bool STEP>
 void append(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step, int step_stride,
-            int64_t pos0, int64_t n, const float* K, const float* V, int64_t ld, const QsaShapes& s, void* stream,
+            int pos0, int64_t n, const float* K, const float* V, int64_t ld, const QsaShapes& s, void* stream,
             const char* what) {
     if (s.n_head_kv <= 0 || s.head_dim <= 0 || s.page_size < 1) fail("kv_append: geometry is not set up");
     if (n < 1) return;
-    const long long cell = s.n_head_kv * s.head_dim;
-    kv_append_kernel<STEP><<<dim3((unsigned) n, grid_for(cell, THREADS)), THREADS, 0, (cudaStream_t) stream>>>(
-        k_pool, v_pool, page_table, step, step_stride, pos0, K, V, ld, (int) s.n_head_kv, (int) s.head_dim,
-        (int) s.page_size);
+    kv_append_kernel<STEP><<<dim3((unsigned) n, (unsigned) s.n_head_kv, grid_for(s.head_dim, THREADS)), THREADS, 0,
+                             (cudaStream_t) stream>>>(k_pool, v_pool, page_table, step, step_stride, pos0, K, V, ld,
+                                                      (int) s.head_dim, (int) s.page_size);
     check_launch(what);
     if (stream == nullptr) check_sync(what);
 }
@@ -101,8 +98,9 @@ void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tab
 
 void kv_append_rows(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, int64_t pos0, int64_t T,
                     const float* K, const float* V, int64_t ld, const QsaShapes& s, void* stream) {
-    if (T > INT32_MAX) fail("kv_append_rows: more cells than a launch takes");
-    append<false>(k_pool, v_pool, page_table, nullptr, 0, pos0, T, K, V, ld, s, stream, "kv_append_rows");
+    // positions are 32-bit, as the step records'
+    if (pos0 < 0 || T > INT32_MAX - pos0) fail("kv_append_rows: cells past the positions' 32 bits");
+    append<false>(k_pool, v_pool, page_table, nullptr, 0, (int) pos0, T, K, V, ld, s, stream, "kv_append_rows");
 }
 
 void qsa_step_fill(int32_t* host_step, int64_t pos, const QsaShapes& s) {
