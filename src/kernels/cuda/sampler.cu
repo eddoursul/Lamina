@@ -14,8 +14,9 @@
 // for bit:
 //   - the SPLIT top_k (default): `sampler_split_part_kernel` cuts each row into 4,096-logit blocks over the whole
 //     GPU, each keeps its own top_k, and `sampler_split_merge_kernel` merges those lists and runs the tail;
-//   - `sampler_one_block_kernel` (`LAMINA_SAMPLER_ONE_BLOCK=1`, and the fallback when the split cannot run): one
-//     block per token, `top_k` block-argmax rounds, each over the logits after the previous pick;
+//   - `sampler_one_block_kernel` (`LAMINA_SAMPLER_ONE_BLOCK=1`, and the fallback when the split cannot run or the
+//     caller gives it no scratch): one block per token, `top_k` block-argmax rounds, each over the logits after the
+//     previous pick;
 //   - `sampler_kernel` (`LAMINA_OLD_SAMPLER=1`), the reference.
 // The first two share `sampled_tail_warp` (top_p / min_p / temperature / draw on one warp).
 #include "lamina/kernels/launch.hpp"
@@ -30,8 +31,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
-#include <vector>
 
 namespace lamina::kernels {
 namespace {
@@ -569,7 +568,7 @@ constexpr int kSplitWarpSpan = 32 * kSplitPerLane;   // 1,024 logits per warp
 constexpr int kSplitWarps = 4;
 constexpr int kSplitBlockSpan = kSplitWarps * kSplitWarpSpan;   // 4,096 logits per block
 constexpr int kSplitMaxBlocks = 64;                             // lists the merge holds: n_vocab <= 262,144
-constexpr int kSplitMaxRows = 64;                               // rows per split launch (the scratch's bound)
+constexpr int kSplitMaxRows = 64;                               // rows per split launch
 
 /// Merge `nl` (<= 64) lists of `k` candidates - list L at `lists[L * stride]`, each in the selection order and
 /// padded with sentinels - into their first `k`: `sink(i, value, id)` runs in every lane for i = 0..k-1 with the
@@ -752,71 +751,6 @@ SampledPath sampled_path() {
     return path;
 }
 
-// A stream being captured into a graph must not reach `split_scratch` (cudaMalloc): it
-// gets the one-block kernel, which needs no memory of its own.  The legacy stream cannot be captured.
-bool stream_capturing(void* stream) {
-    if (stream == nullptr) return false;
-    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing((cudaStream_t) stream, &st) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return true;
-    }
-    return st != cudaStreamCaptureStatusNone;
-}
-
-// The split's block lists, one buffer per (device, stream): launches on one stream run in order, so a stream reuses
-// its buffer with no sync, and two streams never share one.  Grown on demand (at least doubling, up to the size of
-// `kSplitMaxRows` rows at the widest vocabulary: 2 MB), never shrunk.  A grown-out buffer is retired, not freed: a
-// pointer handed out earlier (to another host thread on the same stream, say) may still be waiting for its launch,
-// and freeing it would need a sync that proves nothing about that thread.  Doubling keeps a slot's retired buffers
-// smaller than its live one, so a slot holds about 4 MB at most (0.5 MB for the engine's <= 16 rows).  nullptr
-// when the memory cannot be had, and the caller falls back to the one-block kernel; a failed grow is remembered, so
-// later calls of that size do not retry cudaMalloc each time.
-int2* split_scratch(void* stream, size_t entries) {
-    struct Slot {
-        int device;
-        void* stream;
-        int2* ptr;
-        size_t entries;
-        size_t failed;   // the smallest size cudaMalloc refused (0: none)
-    };
-    static std::mutex mu;
-    static std::vector<Slot> slots;
-    static std::vector<int2*> retired;
-    int device = 0;
-    if (cudaGetDevice(&device) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lock(mu);
-    Slot* slot = nullptr;
-    for (Slot& s : slots)
-        if (s.device == device && s.stream == stream) slot = &s;
-    if (slot == nullptr) {
-        slots.push_back({device, stream, nullptr, 0, 0});
-        slot = &slots.back();
-    }
-    if (slot->entries >= entries) return slot->ptr;
-    if (slot->failed != 0 && entries >= slot->failed) return nullptr;
-    constexpr size_t kCap = (size_t) kSplitMaxRows * kSplitMaxBlocks * kSelMax;
-    size_t want = 2 * slot->entries < kCap ? 2 * slot->entries : kCap;
-    if (want < entries) want = entries;
-    int2* ptr = nullptr;
-    if (cudaMalloc(&ptr, want * sizeof(int2)) != cudaSuccess) {
-        (void) cudaGetLastError();
-        want = entries;
-        if (cudaMalloc(&ptr, want * sizeof(int2)) != cudaSuccess) {
-            (void) cudaGetLastError();
-            slot->failed = entries;
-            return nullptr;
-        }
-    }
-    if (slot->ptr != nullptr) retired.push_back(slot->ptr);
-    slot->ptr = ptr;
-    slot->entries = want;
-    return ptr;
-}
-
 /// Lets `kernel` take `bytes` of dynamic shared memory: past the 48 KB any launch may take (a vocabulary past
 /// ~380,000 ids, a window past ~4,000 at the engine's) the attribute is raised, up to what this GPU gives a block, or
 /// the call is refused
@@ -839,8 +773,15 @@ template <class Kernel> void fit_window_smem(Kernel kernel, size_t bytes, int n_
 
 }   // namespace
 
+size_t sample_tokens_scratch_bytes(int n_tokens, int n_vocab) {
+    const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
+    return n_tokens > 0 && n_vocab > 0 && n_blocks <= kSplitMaxBlocks
+               ? (size_t) n_tokens * (size_t) n_blocks * kSelMax * sizeof(int2)
+               : 0;
+}
+
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
-                   const SamplerParams& p_in, int* out, void* stream) {
+                   const SamplerParams& p_in, int* out, void* stream, void* scratch) {
     SamplerParams p = p_in;
     if (n_tokens <= 0 || n_vocab <= 0) return;
     if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) {
@@ -869,22 +810,19 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     } else {
         // The split top_k by default: stage 1 over (61 blocks x rows) for 248,320 logits, stage 2 one warp per
         // row.  The one-block kernel when asked for, or when the split cannot run: a wider vocabulary than the merge
-        // holds, more than `kSplitMaxRows` rows (the engine samples at most a verify window), a stream under capture,
-        // no scratch.
+        // holds, more than `kSplitMaxRows` rows (the engine samples at most a verify window), no scratch.
         const int k = sampled_k(p.top_k, n_vocab);
         const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
-        int2* scratch = nullptr;
-        if (sampled_path() == SampledPath::Split && n_blocks <= kSplitMaxBlocks && n_tokens <= kSplitMaxRows &&
-            !stream_capturing(stream))
-            // sized for 16 rows and 64 entries at least, so a verify window or a wider top_k does not regrow it
-            scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
-        if (scratch != nullptr) {
+        int2* lists = nullptr;
+        if (sampled_path() == SampledPath::Split && n_blocks <= kSplitMaxBlocks && n_tokens <= kSplitMaxRows)
+            lists = static_cast<int2*>(scratch);
+        if (lists != nullptr) {
             const size_t counts = window > 0 ? kSplitBlockSpan * sizeof(int) : 0;   // the hits' counts
             sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * 32, counts,
                                         (cudaStream_t) stream>>>(logits, n_vocab, history, history_len, p, k, n_blocks,
-                                                                 scratch);
-            sampler_split_merge_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(scratch, n_blocks,
-                                                                                              n_vocab, p, k, out);
+                                                                 lists);
+            sampler_split_merge_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(lists, n_blocks, n_vocab,
+                                                                                              p, k, out);
         } else {
             fit_window_smem(sampler_one_block_kernel, shmem, n_vocab, window);
             sampler_one_block_kernel<<<(unsigned) n_tokens, kRowThreads, shmem, (cudaStream_t) stream>>>(

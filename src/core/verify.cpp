@@ -534,6 +534,8 @@ void Verifier::carve(Bump& b) {
     sh_g_ = b.take<float>(T + 4);
     head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
     arg_scratch_ = b.take<uint8_t>(lamina::kernels::argmax_rows_scratch_bytes((int) T));
+    if (const size_t sb = sample_tokens_scratch_bytes((int) T, (int) n_vocab_); sb > 0)
+        sample_scratch_ = b.take<uint8_t>(sb);
     if (shead_ != nullptr) head_full_ = b.take<float>(T * (uint64_t) n_vocab_);
     one_ = b.take<int32_t>(4);
     hist_snap_ = b.take<float>(T * d.HS);
@@ -1590,7 +1592,7 @@ bool Verifier::WindowRun::finish_head(int32_t* out) {
         sp.counter = (uint64_t) pos0;
         if (v.hist_d_ != nullptr) copy_from_mapped(v.hist_d_, v.hist_rows_, (int64_t) T * v.hist_len_, v.cs_);
         sample_tokens(v.shead_ != nullptr ? v.head_full_ : v.head_logits_, T, (int) v.n_vocab_, v.hist_d_, v.hist_len_,
-                      sp, v.io_.out.d, v.cs_);
+                      sp, v.io_.out.d, v.cs_, v.sample_scratch_);
         if (cudaStreamSynchronize(v.cs_) != cudaSuccess) {
             err = "verify: the head sampling failed";
             return false;
