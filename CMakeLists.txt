@@ -611,7 +611,8 @@ if(LAMINA_ENABLE_CUDA)
 
   # The QSA block scores and top-k against the kernels they replaced, kept in the test: bitwise (synthetic data).
   lamina_kernel_test(qsa_select_parity tests/kernels/qsa_select_parity.cu)
-  # The MMVQ of 2..8 tokens from interleaved activations against native_mmvq: bitwise (synthetic matrices).
+  # The MMVQ of 2..8 tokens from interleaved activations against native_mmvq: bitwise (synthetic matrices); the tensor
+  # cores' products (native_mma, native_mma_q8_0's jobs) within their tolerance.
   lamina_kernel_test(mmvq_il_parity tests/kernels/mmvq_il_parity.cu)
   # The qwen35 path's LoRA kernels against FP64, a row alone bitwise its window's (synthetic sites).
   lamina_kernel_test(lora_parity tests/kernels/lora_parity.cu)
