@@ -504,7 +504,14 @@ constexpr Rule kRules[] = {
 };
 // clang-format on
 
-template <class F>
+// Whether a rule of `type` takes tm tiles a CTA and (at one tile) st stages: the kernels compiled for the type
+constexpr bool has_rule(int type, int tm, int st) {
+    for (const Rule& e : kRules)
+        if (e.type == type && e.tm == tm && (tm == 2 || e.st == st)) return true;
+    return false;
+}
+
+template <class F, int TYPE>
 bool run(const Rule& r, const void* w, const Acts& a, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     if (n_in % (F::SB * F::VALUES) != 0) return false;
     // stages from 16-byte boundaries: Q6_K's rows of 4-byte multiples (their blocks' parity in rd<AL>), the others'
@@ -512,9 +519,13 @@ bool run(const Rule& r, const void* w, const Acts& a, float* y, int n_in, int n_
     const size_t row_bytes = (size_t) n_in / F::VALUES * F::BLOCK;
     const unsigned al = std::is_same_v<F, Q6K> ? 4u : 16u;
     if ((uintptr_t) w % al != 0 || row_bytes % al != 0) return false;
-    if (r.tm == 2) launch<F, 2, 2>(w, a, y, n_in, n_out, ncols, s);
-    else if (r.st == 3) launch<F, 1, 3>(w, a, y, n_in, n_out, ncols, s);
-    else launch<F, 1, 2>(w, a, y, n_in, n_out, ncols, s);
+    if (r.tm == 2) {
+        if constexpr (has_rule(TYPE, 2, 2)) launch<F, 2, 2>(w, a, y, n_in, n_out, ncols, s);
+    } else if (r.st == 3) {
+        if constexpr (has_rule(TYPE, 1, 3)) launch<F, 1, 3>(w, a, y, n_in, n_out, ncols, s);
+    } else if constexpr (has_rule(TYPE, 1, 2)) {
+        launch<F, 1, 2>(w, a, y, n_in, n_out, ncols, s);
+    }
     return true;
 }
 
@@ -543,10 +554,10 @@ bool native_mma(int ggml_type, const void* weights, const void* x_il, float* y, 
     const auto s = static_cast<cudaStream_t>(stream);
     bool launched = false;
     switch (ggml_type) {
-        case GgmlType::Q6_K: launched = run<Q6K>(*r, weights, a, y, n_in, n_out, ncols, s); break;
-        case GgmlType::Q5_K: launched = run<QK<true>>(*r, weights, a, y, n_in, n_out, ncols, s); break;
-        case GgmlType::Q4_K: launched = run<QK<false>>(*r, weights, a, y, n_in, n_out, ncols, s); break;
-        case GgmlType::IQ4_XS: launched = run<IQ4XS>(*r, weights, a, y, n_in, n_out, ncols, s); break;
+        case GgmlType::Q6_K: launched = run<Q6K, kQ6K>(*r, weights, a, y, n_in, n_out, ncols, s); break;
+        case GgmlType::Q5_K: launched = run<QK<true>, kQ5K>(*r, weights, a, y, n_in, n_out, ncols, s); break;
+        case GgmlType::Q4_K: launched = run<QK<false>, kQ4K>(*r, weights, a, y, n_in, n_out, ncols, s); break;
+        case GgmlType::IQ4_XS: launched = run<IQ4XS, kIQ4XS>(*r, weights, a, y, n_in, n_out, ncols, s); break;
         default: break;
     }
     if (launched) check_launch("native_mma");
