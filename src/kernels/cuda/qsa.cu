@@ -78,7 +78,10 @@ void append(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const
 }   // namespace
 
 void kv_page_table(int32_t* page_table, int64_t pages, int64_t first, void* stream) {
-    if (page_table == nullptr || pages < 0 || pages > INT32_MAX || first < 0) fail("kv_page_table: no table");
+    if (page_table == nullptr) fail("kv_page_table: no table");
+    if (pages < 0 || pages > INT32_MAX || first < 0)
+        refuse("qsa: kv_page_table: %lld pages (0 to INT32_MAX), the first at %lld (not negative)", (long long) pages,
+               (long long) first);
     if (pages == 0) return;
     kv_page_table_kernel<<<grid_for(pages, THREADS), THREADS, 0, (cudaStream_t) stream>>>(
         page_table, (int) pages, (int) std::min<int64_t>(first, pages));

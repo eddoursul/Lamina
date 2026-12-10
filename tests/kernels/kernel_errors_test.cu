@@ -15,6 +15,7 @@
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_router.hpp"
 #include "lamina/kernels/nvfp4_gemm.hpp"
+#include "lamina/kernels/qsa_select.hpp"
 #include "lamina/kernels/quantize_act.hpp"
 #include "lamina/kernels/s2_expert_grouped.hpp"
 #include "lamina/kernels/sampler.hpp"
@@ -105,6 +106,14 @@ int main() {
         {"fetch_listed_rows, a fourth part",
          [&] { K::fetch_listed_rows(ids, nullptr, buf, ids, 1, 4, s, K::kListedParts); }},
         {"gather_rows, 3-byte rows", [&] { K::gather_rows(bytes, 3, ids, 1, bytes, s); }},
+        {"qsa_block_scores, no grid blocks",
+         [&] {
+             K::QsaShapes sh;
+             sh.idx_dim = 128;
+             sh.idx_n_head = 4;
+             sh.idx_block = 4;
+             K::qsa_block_scores(buf, buf, buf, ids, 1, 4, sh, buf, s, 0);
+         }},
         {"quantize_q8_K, 100 values", [&] { K::quantize_q8_K(buf, bytes, 100, s); }},
         {"quantize_q8_0_scaled, 31 values", [&] { K::quantize_q8_0_scaled(buf, bytes, buf, 31, s); }},
         {"sample_tokens, a penalty without history",

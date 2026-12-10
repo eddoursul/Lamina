@@ -865,8 +865,12 @@ int64_t qsa_score_grid_blocks() {
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t grid_blocks) {
     if (nq <= 0) return;
-    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > kMaxGridYZ || grid_blocks < 1) {
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) {
         refuse("qsa_block_scores: unsupported indexer geometry");
+    }
+    if (nq > kMaxGridYZ || grid_blocks < 1) {
+        refuse("qsa_block_scores: %lld queries (at most %d) over %lld grid blocks (at least 1)", (long long) nq,
+               kMaxGridYZ, (long long) grid_blocks);
     }
     const int64_t covered = grid_blocks < max_blocks ? grid_blocks : max_blocks;
     if (nq >= kBatchMinQueries) {

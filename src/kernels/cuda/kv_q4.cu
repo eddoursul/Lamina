@@ -24,8 +24,12 @@ constexpr int kHeadDim = 256, kLaneValues = kHeadDim / 32, kBlockBytes = KV_Q4_G
 static_assert(KV_Q4_GROUP == 32 && kBlocks == kLaneValues, "a block is a register of every lane");
 
 void validate(const QsaShapes& s, const char* what) {
-    if (s.head_dim != kHeadDim || s.n_head_kv <= 0 || s.page_size <= 0) {
-        refuse("kv_q4: %s: head_dim must be %d (the transform's size)", what, kHeadDim);
+    if (s.head_dim != kHeadDim) {
+        refuse("kv_q4: %s: head_dim %lld must be %d (the transform's size)", what, (long long) s.head_dim, kHeadDim);
+    }
+    if (s.n_head_kv <= 0 || s.page_size <= 0) {
+        refuse("kv_q4: %s: %lld KV heads, pages of %lld cells: both positive", what, (long long) s.n_head_kv,
+               (long long) s.page_size);
     }
 }
 

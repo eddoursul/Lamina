@@ -1097,7 +1097,8 @@ template <int G, bool SPLIT, bool KQ4, bool VQ4>
 void launch_mma(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& pools, const int32_t* ids,
                 const int32_t* steps, const QsaShapes& s, float scale, float* attn, int64_t cap, const Partials& part) {
     static SmemOnce once;
-    once(attn_mma_kernel<G, SPLIT, KQ4, VQ4>, (int) sizeof(pf::Smem<G, KQ4, VQ4>), "qsa_decode_attn");
+    once(attn_mma_kernel<G, SPLIT, KQ4, VQ4>, (int) sizeof(pf::Smem<G, KQ4, VQ4>),
+         SPLIT ? "qsa_decode_attn" : "qsa_prefill_attn");   // (the prompt path's instances take no split)
     attn_mma_kernel<G, SPLIT, KQ4, VQ4><<<grid, pf::NT, sizeof(pf::Smem<G, KQ4, VQ4>), st>>>(
         q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, attn, (int) cap, part);
 }
