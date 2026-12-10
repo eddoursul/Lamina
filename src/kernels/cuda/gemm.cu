@@ -219,11 +219,26 @@ static_assert(sizeof kSgRun / sizeof kSgRun[0] == gp::kSgCount);
 constexpr SgLaunch kSgPlainRun{
     &run_sg<gp::kSgPlain.GM, gp::kSgPlain.GN, gp::kSgPlain.TM, gp::kSgPlain.TN, gp::kSgPlain.ST, true>, nullptr};
 
+/// The thread's stream capture mode relaxed while it lives, the thread's own restored however the scope ends (a
+/// throw too: a global-mode capture after it would no longer refuse unsafe calls)
+class RelaxedCapture {
+public:
+    RelaxedCapture() : relaxed_(cudaThreadExchangeStreamCaptureMode(&mode_) == cudaSuccess) {}
+    ~RelaxedCapture() {
+        if (relaxed_) (void) cudaThreadExchangeStreamCaptureMode(&mode_);
+    }
+    RelaxedCapture(const RelaxedCapture&) = delete;
+    RelaxedCapture& operator=(const RelaxedCapture&) = delete;
+
+private:
+    cudaStreamCaptureMode mode_ = cudaStreamCaptureModeRelaxed;
+    bool relaxed_;
+};
+
 /// A card as the driver reports it, the probe counts it and the occupancy calculator holds its instances, with the
 /// thread's capture mode relaxed meanwhile: a card's first product may come inside a graph capture
 gp::Device describe(int dev) {
-    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-    const bool relaxed = cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
+    const RelaxedCapture relaxed;
     (void) cudaGetLastError();
     gp::Device d;
     const auto attr = [dev](cudaDeviceAttr a) {
@@ -252,7 +267,6 @@ gp::Device describe(int dev) {
     probe_rates(d.mma, d.ffma);
     for (int i = 0; i < gp::kTcCount; ++i) d.tc_blocks[i] = kTcRun[i].blocks();
     for (int i = 0; i < gp::kSgCount; ++i) d.sg_blocks[i] = kSgRun[i].blocks();
-    if (relaxed) cudaThreadExchangeStreamCaptureMode(&mode);
     return d;
 }
 
