@@ -20,9 +20,14 @@ inline constexpr int KV_Q8_GROUP = 64;
 
 /// n_tok tokens' cells in one launch, token t's at the cell its step record names (step + t * step_stride, its
 /// [kStepPos]: graph-capturable, position and page from device memory), its K and V at kcur/vcur + t * n_head_kv *
-/// head_dim.  `sides`: 3 K and V, 1 K alone (k8v4's INT8 half), 2 V alone.
+/// head_dim.  K is stored when k_q is given, V when v_q is (k8v4: K alone).
 void kv_append_q8_steps(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, const int32_t* page_table,
                         const int32_t* step, int step_stride, const float* kcur, const float* vcur, int n_tok,
-                        const QsaShapes& s, void* stream, int sides = 3);
+                        const QsaShapes& s, void* stream);
+
+/// The prompt path's form: T cells from position pos0, token t's K and V rows at K/V + t * ld.
+void kv_append_q8_rows(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, const int32_t* page_table,
+                       int64_t pos0, int64_t T, const float* K, const float* V, int64_t ld, const QsaShapes& s,
+                       void* stream);
 
 }   // namespace lamina::kernels
