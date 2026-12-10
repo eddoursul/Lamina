@@ -993,15 +993,11 @@ void launch_il(const void* weights, const void* x_q8_1, const void* x_il, float*
     const Q81IlParts parts = q8_1_il_parts(x_il, n_in, ncols);
     const int* xq = I::PM ? parts.pm : parts.bm;
     const float* xd = parts.d;
-    switch (ncols) {
-        // clang-format off
-#define LAMINA_IL_CASE(N) case N: native_mmvq_il_kernel<I, N, R><<<blocks, 4 * kWarpSize, 0, s>>>(w, xq, xd, y, n_in, n_out); break;
-        LAMINA_IL_CASE(2) LAMINA_IL_CASE(3) LAMINA_IL_CASE(4) LAMINA_IL_CASE(5) LAMINA_IL_CASE(6) LAMINA_IL_CASE(7)
-        LAMINA_IL_CASE(8)
-#undef LAMINA_IL_CASE
-        default: refuse("native_mmvq_il requires 1 <= ncols <= %d", MAX_NCOLS);
-    }
-    // clang-format on
+    const bool launched = with_count<2, MAX_NCOLS>(ncols, [&](auto cols) {
+        constexpr int N = cols;
+        native_mmvq_il_kernel<I, N, R><<<blocks, 4 * kWarpSize, 0, s>>>(w, xq, xd, y, n_in, n_out);
+    });
+    if (!launched) refuse("native_mmvq_il requires 1 <= ncols <= %d", MAX_NCOLS);
 }
 
 template <typename I>
