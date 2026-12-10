@@ -23,6 +23,7 @@
 // SOFTWARE.
 
 #include "lamina/kernels/activation.cuh"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/native_qsa.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -91,19 +92,11 @@ std::size_t elements(int cols, int rows) {
         throw std::invalid_argument("native QSA requires positive bounded dimensions");
     return std::size_t(cols) * rows;
 }
-bool valid(const void* ptr, std::size_t bytes) {
-    const auto address = reinterpret_cast<std::uintptr_t>(ptr);
-    return ptr && address % 4 == 0 && bytes <= UINTPTR_MAX - address;
-}
-bool overlap(const void* a, std::size_t an, const void* b, std::size_t bn) {
-    const auto ap = reinterpret_cast<std::uintptr_t>(a), bp = reinterpret_cast<std::uintptr_t>(b);
-    return ap < bp + bn && bp < ap + an;
-}
 void buffers(const float* input, std::size_t in_bytes, const float* weight, std::size_t weight_bytes, float* output,
              void* stream) {
-    if (!stream || !valid(input, in_bytes) || !valid(weight, weight_bytes) || !valid(output, in_bytes) ||
-        overlap(input, in_bytes, weight, weight_bytes) || overlap(output, in_bytes, weight, weight_bytes) ||
-        (input != output && overlap(input, in_bytes, output, in_bytes)))
+    const Span in{input, in_bytes}, w{weight, weight_bytes}, out{output, in_bytes};
+    if (!stream || !span_ok(in) || !span_ok(w) || !span_ok(out) || spans_overlap(in, w) || spans_overlap(out, w) ||
+        (input != output && spans_overlap(in, out)))
         throw std::invalid_argument(
             "native QSA requires a stream, aligned spans, and disjoint buffers or exact input/output alias");
 }
@@ -123,9 +116,9 @@ void native_qsa_norm_rope_tokens(const float* input, int in_stride, const float*
         throw std::invalid_argument("native QSA norm-rope requires 128 or 256 columns, 64 rotated, valid strides, "
                                     "epsilon and base");
     const std::size_t in_bytes = (std::size_t(n_rows - 1) * in_stride + n_cols) * 4;
-    if (!stream || !valid(input, in_bytes) || !valid(gamma, std::size_t(n_cols) * 4) || !valid(output, count * 4) ||
-        (input != output && overlap(input, in_bytes, output, count * 4)) || (input == output && in_stride != n_cols) ||
-        overlap(output, count * 4, gamma, std::size_t(n_cols) * 4))
+    const Span in{input, in_bytes}, gm{gamma, std::size_t(n_cols) * 4}, out{output, count * 4};
+    if (!stream || !span_ok(in) || !span_ok(gm) || !span_ok(out) || (input != output && spans_overlap(in, out)) ||
+        (input == output && in_stride != n_cols) || spans_overlap(out, gm))
         throw std::invalid_argument("native QSA norm-rope requires a stream, aligned spans, and disjoint buffers or an "
                                     "exact input/output alias");
     // pinned host-side float powf, as native_rope_apply_tokens

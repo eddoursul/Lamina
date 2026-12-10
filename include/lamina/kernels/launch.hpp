@@ -2,6 +2,8 @@
 #pragma once
 
 #include <cstdarg>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -37,6 +39,23 @@ inline std::string vformat(const char* fmt, va_list ap) {
 
 [[noreturn]] inline void refuse(const char* fmt, ...) LAMINA_PRINTF_LIKE(1, 2);
 [[noreturn]] inline void cuda_failed(const char* fmt, ...) LAMINA_PRINTF_LIKE(1, 2);
+
+/// A caller's buffer as a wrapper checks it: its first byte, its length and the alignment its kernels read it at
+struct Span {
+    const void* p;
+    size_t bytes;
+    size_t align = 4;
+};
+/// Non-null, aligned, and its end within the address space
+inline bool span_ok(Span s) {
+    const auto x = reinterpret_cast<uintptr_t>(s.p);
+    return s.p != nullptr && x % s.align == 0 && s.bytes <= UINTPTR_MAX - x;
+}
+/// Whether two spans share a byte (an empty span shares none)
+inline bool spans_overlap(Span a, Span b) {
+    const auto x = reinterpret_cast<uintptr_t>(a.p), y = reinterpret_cast<uintptr_t>(b.p);
+    return a.bytes != 0 && b.bytes != 0 && (x <= y ? y - x < a.bytes : x - y < b.bytes);
+}
 
 /// An argument the wrapper refuses: std::invalid_argument
 [[noreturn]] inline void refuse(const char* fmt, ...) {

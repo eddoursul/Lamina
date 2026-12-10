@@ -346,13 +346,11 @@ __launch_bounds__(256, 1) __global__ void route_topk(const float* __restrict__ l
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < K) weights[lane] = selected * inverse_selected_sum;
 }
-bool valid(const void* p, size_t bytes) {
-    const auto address = reinterpret_cast<uintptr_t>(p);
-    return p && address % 4 == 0 && bytes <= UINTPTR_MAX - address;
-}
-bool overlap(const void* a, size_t an, const void* b, size_t bn) {
-    const auto ap = reinterpret_cast<uintptr_t>(a), bp = reinterpret_cast<uintptr_t>(b);
-    return ap < bp + bn && bp < ap + an;
+// `nl` bytes of logits, `no` of ids and of weights: each span taken, the three apart
+bool router_spans_ok(const float* logits, size_t nl, const int32_t* ids, const float* weights, size_t no) {
+    const Span l{logits, nl}, i{ids, no}, w{weights, no};
+    return span_ok(l) && span_ok(i) && span_ok(w) && !spans_overlap(l, i) && !spans_overlap(l, w) &&
+           !spans_overlap(i, w);
 }
 }   // namespace
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok,
@@ -363,9 +361,8 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
         return;
     }
     const size_t nl = (size_t) n_tok * n_expert * 4, no = (size_t) n_tok * k * 4;
-    if (!stream || n_tok < 1 || !native_router_topk_supported(n_expert, k) || !valid(logits, nl) || !valid(ids, no) ||
-        !valid(weights, no) || overlap(logits, nl, ids, no) || overlap(logits, nl, weights, no) ||
-        overlap(ids, no, weights, no))
+    if (!stream || n_tok < 1 || !native_router_topk_supported(n_expert, k) ||
+        !router_spans_ok(logits, nl, ids, weights, no))
         throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k), aligned buffers and "
                                     "disjoint outputs");
     route_topk<kRouteA3BExperts, kRouteA3BPicks>
@@ -376,8 +373,7 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
 }
 void native_router_top10(const float* logits, int32_t* ids, float* weights, void* stream) {
     constexpr size_t nl = kRouteExperts * 4, no = kRoutePicks * 4;
-    if (!stream || !valid(logits, nl) || !valid(ids, no) || !valid(weights, no) || overlap(logits, nl, ids, no) ||
-        overlap(logits, nl, weights, no) || overlap(ids, no, weights, no))
+    if (!stream || !router_spans_ok(logits, nl, ids, weights, no))
         throw std::invalid_argument("native router requires a stream, aligned spans, and disjoint outputs");
     route<kRouteExperts, kRoutePicks><<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
     const auto error = cudaGetLastError();
@@ -430,10 +426,7 @@ void native_router_route_multi(const float* logits, int32_t* ids, float* weights
                                void* stream) {
     const size_t nl = size_t(n_tok) * n_expert * 4, no = size_t(n_tok) * k * 4;
     if (!stream || n_tok < 1 ||
-        !with_routing(
-            n_expert, k, [](auto, auto) {}) ||
-        !valid(logits, nl) || !valid(ids, no) || !valid(weights, no) || overlap(logits, nl, ids, no) ||
-        overlap(logits, nl, weights, no) || overlap(ids, no, weights, no))
+        !with_routing(n_expert, k, [](auto, auto) {}) || !router_spans_ok(logits, nl, ids, weights, no))
         throw std::invalid_argument("native router requires a stream, a routing it has, aligned spans, and disjoint "
                                     "outputs");
     with_routing(n_expert, k, [&](auto ne, auto tk) {

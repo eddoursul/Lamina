@@ -843,6 +843,9 @@ if(LAMINA_BUILD_TESTS)   # YaRN's correction dims against ggml's
   target_include_directories(rope_scaling_test PRIVATE include)
   target_link_libraries(rope_scaling_test PRIVATE ggml-base)
   add_test(NAME rope_scaling_test COMMAND rope_scaling_test)
+  add_executable(launch_spans_test tests/kernels/launch_spans_test.cpp)   # the wrappers' buffer checks
+  target_include_directories(launch_spans_test PRIVATE include)
+  add_test(NAME launch_spans_test COMMAND launch_spans_test)
 endif()
 if(LAMINA_CPU_X86)
   # the programs' CPU check at their start (src/platform/cpu_floor.cpp): this CPU meets the build's floor, and
@@ -1336,7 +1339,8 @@ if(LAMINA_BUILD_TESTS)
              sha256_base64_test
              ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test media_formats_test http_fresh_test
              engine_peer_test prometheus_test
-             cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test prefill_budget_test rope_scaling_test)
+             cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test prefill_budget_test rope_scaling_test
+             launch_spans_test)
     if(TEST ${_t})
       set_tests_properties(${_t} PROPERTIES LABELS cpu)
     endif()

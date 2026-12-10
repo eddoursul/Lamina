@@ -22,6 +22,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_gr_norm.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -67,13 +68,6 @@ __global__ void weighted_rms_norm(const float* __restrict__ input, const float* 
     }
 }
 
-void check_pointer(const void* p) {
-    if (!p || reinterpret_cast<std::uintptr_t>(p) % alignof(float) != 0)
-        throw std::invalid_argument("native GR RMSNorm requires non-null four-byte aligned pointers");
-}
-
-bool overlap(const float* a, std::size_t an, const float* b, std::size_t bn) { return a < b + bn && b < a + an; }
-
 }   // namespace
 
 void native_gr_rms_norm_weighted(const float* input, const float* gamma, float* output, int n_cols, int n_rows,
@@ -85,11 +79,11 @@ void native_gr_rms_norm_weighted_repeat(const float* input, const float* gamma, 
                                         int gamma_rows, float epsilon, void* stream) {
     if (n_cols <= 0 || n_rows <= 0 || gamma_rows <= 0 || !std::isfinite(epsilon) || epsilon < 0.0f)
         throw std::invalid_argument("native GR RMSNorm requires positive dimensions and finite nonnegative epsilon");
-    check_pointer(input);
-    check_pointer(gamma);
-    check_pointer(output);
-    const std::size_t count = std::size_t(n_rows) * n_cols, gamma_count = std::size_t(gamma_rows) * n_cols;
-    if (overlap(output, count, input, count) || overlap(output, count, gamma, gamma_count))
+    const std::size_t bytes = std::size_t(n_rows) * n_cols * 4;
+    const Span in{input, bytes}, gm{gamma, std::size_t(gamma_rows) * n_cols * 4}, out{output, bytes};
+    if (!span_ok(in) || !span_ok(gm) || !span_ok(out))
+        throw std::invalid_argument("native GR RMSNorm requires non-null four-byte aligned pointers");
+    if (spans_overlap(out, in) || spans_overlap(out, gm))
         throw std::invalid_argument("native GR RMSNorm requires an output apart from its input and gamma");
     const auto cuda_stream = static_cast<cudaStream_t>(stream);
     if (n_cols < 1024)
