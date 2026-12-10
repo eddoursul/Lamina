@@ -13,7 +13,6 @@
 #include "lamina/kernels/expf_contract.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
-#include "lamina/kernels/k_scales.hpp"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/per_device.cuh"
@@ -22,10 +21,8 @@
 #include "q8_1_il.cuh"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
+#include <cstring>
 
 // The q8 blocks' sizes (ggml_type.hpp) are ggml-common.h's
 static_assert(sizeof(block_q8_0) == lamina::kQ8_0Bytes && sizeof(block_q8_1) == lamina::kQ8_1Bytes &&

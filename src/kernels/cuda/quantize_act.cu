@@ -11,8 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
+#include <cstring>
 
 namespace lamina::kernels {
 namespace {

@@ -25,11 +25,9 @@
 #include "lamina/kernels/warp.cuh"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <stdexcept>
 
 namespace lamina::kernels {

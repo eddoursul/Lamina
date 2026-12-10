@@ -28,7 +28,6 @@
 #include "lamina/kernels/native_qsa.hpp"
 #include "lamina/kernels/warp.cuh"
 #include <cuda_runtime.h>
-#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>

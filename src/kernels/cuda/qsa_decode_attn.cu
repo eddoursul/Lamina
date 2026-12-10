@@ -15,8 +15,6 @@
 
 #include <algorithm>
 #include <cfloat>
-#include <cstdio>
-#include <cstdlib>
 #include <type_traits>
 
 namespace lamina::kernels {
