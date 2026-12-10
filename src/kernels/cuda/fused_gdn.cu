@@ -45,7 +45,7 @@ gdn_seq_kernel(float* state, const float* q, const float* k, const float* v, int
     __shared__ float sk[S], sq[S];
     __shared__ float red_kv[RG][S];
     __shared__ float red_o[RG][S];
-    __shared__ float wsum[S * RG / 32];
+    __shared__ float wsum[S / 32];   // row group 0's warps' sums of squares
     const int head = blockIdx.x, col = threadIdx.x, rg = threadIdx.y, tid = rg * S + col;
     const int qh = head % h_k;
     const int ZV = h_v * S;
@@ -76,14 +76,12 @@ gdn_seq_kernel(float* state, const float* q, const float* k, const float* v, int
         }
         red_o[rg][col] = o;
         __syncthreads();
-        float oc = 0.0f, sq_part = 0.0f;
-        if (rg == 0) {
+        float oc = 0.0f;
+        if (rg == 0) {   // RMS over the head's 128 outputs: row group 0's four warps, threads 0..127
             oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col]) * rsqrtf((float) S);
-            sq_part = oc * oc;
+            const float sq = warp_sum(oc * oc);
+            if (col % 32 == 0) wsum[col / 32] = sq;
         }
-        // RMS over the head's 128 outputs: warps of row group 0 are threads 0..127.
-        sq_part = warp_sum(sq_part);
-        if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
         __syncthreads();
         if (rg == 0 && y != nullptr)
             y[(size_t) t * ZV + head * S + col] = gdn_gated_norm<SILU>(oc, wsum[0] + wsum[1] + wsum[2] + wsum[3], eps,
