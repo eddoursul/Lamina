@@ -1,5 +1,6 @@
 // src/kernels/cuda/qsa_select.cu - see include/lamina/kernels/qsa_select.hpp.
 #include "lamina/kernels/launch.hpp"
+#include "lamina/kernels/order_key.cuh"
 #include "lamina/kernels/qsa_select.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -32,13 +33,6 @@ constexpr float kTailBonus = 1e9f;   // the incomplete tail block's score: selec
 constexpr int TOPK_T = 1024, TOPK_W = TOPK_T / 32;
 constexpr int TOPK_ROWS = 32;       // rows of TOPK_T blocks held in registers
 constexpr int TOPK_TAB_ROWS = 64;   // the (row, warp) tables' least rows: in the histograms' room
-
-__device__ __forceinline__ uint32_t order_key(float s) {
-    const float v = s + 0.0f;
-    if (!(v == v)) return 0u;
-    const uint32_t b = __float_as_uint(v);
-    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
-}
 
 // One leaf of a score (dims 4l..4l+3 of a head): k.x*q.x + k.y*q.y + k.z*q.z + k.w*q.w as the original warp-per-pair
 // kernel compiled it (qsa_select_parity keeps it)
@@ -496,7 +490,7 @@ __device__ __forceinline__ void count_digits(const uint32_t (&key)[ROWS], const 
         if (b0 + (int64_t) i * T + t < e1) count(key[i]);
     for (int i = ROWS; i < nrows; ++i) {
         const int64_t b = b0 + (int64_t) i * T + t;
-        if (b < e1) count(order_key(sc[b]));
+        if (b < e1) count(canonical_order_key(sc[b]));
     }
     if (cc != 0) atomicAdd(&whist[cd], cc);
     if (t == 0 && tail_w > 0 && (tkey & hi_mask) == (prefix & hi_mask))
@@ -551,9 +545,9 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
 #pragma unroll
     for (int i = 0; i < TOPK_ROWS; ++i) {
         const int64_t b = (int64_t) i * TOPK_T + t;
-        key[i] = b < n_bid ? order_key(sc[b]) : 0u;
+        key[i] = b < n_bid ? canonical_order_key(sc[b]) : 0u;
     }
-    const uint32_t tkey = t == 0 && tail_w > 0 ? order_key(sc[n_bid]) : 0u;   // the tail block's: thread 0's
+    const uint32_t tkey = t == 0 && tail_w > 0 ? canonical_order_key(sc[n_bid]) : 0u;   // the tail block's: thread 0's
     // ---- radix select: the largest key thr with (cells with key >= thr) >= width
     uint32_t prefix = 0;
     int above = 0;   // cells strictly above the digits fixed so far
@@ -579,7 +573,7 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
     int* tab_eq = sm + tab_rows * 32;
     int* obuf = sm + 2 * tab_rows * 32;   // the selection, copied out coalesced
     __syncthreads();                      // the histograms are no longer read
-    auto row_key = [&](int i) { return i < TOPK_ROWS ? 0u : order_key(sc[(int64_t) i * TOPK_T + t]); };
+    auto row_key = [&](int i) { return i < TOPK_ROWS ? 0u : canonical_order_key(sc[(int64_t) i * TOPK_T + t]); };
 #pragma unroll
     for (int i = 0; i < TOPK_ROWS; ++i) {
         if (i >= nrows) break;
@@ -718,9 +712,9 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
 #pragma unroll
     for (int i = 0; i < MT_ROWS; ++i) {
         const int64_t b = b0 + (int64_t) i * MT_T + t;
-        key[i] = b < e1 ? order_key(sc[b]) : 0u;
+        key[i] = b < e1 ? canonical_order_key(sc[b]) : 0u;
     }
-    const uint32_t tkey = tail_w > 0 ? order_key(sc[n_bid]) : 0u;
+    const uint32_t tkey = tail_w > 0 ? canonical_order_key(sc[n_bid]) : 0u;
     // ---- radix select: the largest key thr with (cells with key >= thr) >= width
     uint32_t prefix = 0;
     int above = 0;
@@ -755,7 +749,7 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
     for (int i = MT_ROWS; i < nrows; ++i) {
         const int64_t b = b0 + (int64_t) i * MT_T + t;
         if (b < e1) {
-            const uint32_t k = order_key(sc[b]);
+            const uint32_t k = canonical_order_key(sc[b]);
             gt += k > thr ? R : 0;
             eq += k == thr ? R : 0;
         }
@@ -815,7 +809,7 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
 #pragma unroll
         for (int r = 0; r < MT_ROWS; ++r)
             if (r == i) k = key[r];
-        if (i >= MT_ROWS && in) k = order_key(sc[b]);
+        if (i >= MT_ROWS && in) k = canonical_order_key(sc[b]);
         const bool g = in && k > thr, e = in && k == thr;
         const unsigned mg = __ballot_sync(kFullMask, g), me = __ballot_sync(kFullMask, e);
         if (lane == 0) {
