@@ -823,25 +823,20 @@ int FlashEngine::load_drafter() {
         std::fprintf(stderr, "lamina: the model file's MTP block (blk.%lld) drafts\n", (long long) g.n_layers);
     }
     if (!rv.mtp.empty()) {
-        if (o.spec < 2) {
-            std::fprintf(stderr, "lamina: %s is ignored without --spec T (T >= 2)\n", o.mtp_flag.c_str());
-            rv.mtp.clear();
-        }
         // a file that is not there, or another model's drafter: said as that
-        if (!rv.mtp.empty())
-            if (const std::string e = lamina::drafter_mismatch(
-                    o.mtp_flag, rv.mtp, lamina::DrafterKind::DraftLayer, lamina::core::kShapeTitles[shape],
-                    flash_next ? (std::string("its draft layer, ") + kDraftLayerFile).c_str()
-                               : "its MTP block, in the model's file or an mtp-*.gguf of its own");
-                !e.empty()) {
-                std::fprintf(stderr, "lamina: %s\n", e.c_str());
-                return 1;
-            }
-        if (!rv.mtp.empty() && !mtp.load(rv.mtp, g, ss, o.max_window(), err, o.mtp_window)) {
+        if (const std::string e = lamina::drafter_mismatch(
+                o.mtp_flag, rv.mtp, lamina::DrafterKind::DraftLayer, lamina::core::kShapeTitles[shape],
+                flash_next ? (std::string("its draft layer, ") + kDraftLayerFile).c_str()
+                           : "its MTP block, in the model's file or an mtp-*.gguf of its own");
+            !e.empty()) {
+            std::fprintf(stderr, "lamina: %s\n", e.c_str());
+            return 1;
+        }
+        if (!mtp.load(rv.mtp, g, ss, o.max_window(), err, o.mtp_window)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
-        if (!rv.mtp.empty()) mtp.set_prompt(0, (int64_t) o.tokens.size());
+        mtp.set_prompt(0, (int64_t) o.tokens.size());
     } else if (o.serve && !flash_next) {
         std::fprintf(stderr, "lamina: WARNING: no drafter (--no-mtp): every verify window holds one token, or prompt "
                              "lookup's drafts (--spec-lookup), and generation is slower\n");
