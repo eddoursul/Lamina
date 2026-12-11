@@ -100,6 +100,19 @@ int main() {
     K::SamplerParams greedy;
     greedy.greedy = true;
     float* const* tab = reinterpret_cast<float* const*>(bytes);   // a state table (refused before it is read)
+    const auto router = [&] {   // a verify_router call it takes, which each case below breaks one way
+        K::VerifyRouterArgs a;
+        a.x = buf;
+        a.w = (const uint16_t*) bytes;
+        a.logits = a.weights = buf;
+        a.ids = ids;
+        a.seq = (uint32_t*) ids;
+        a.counter = (unsigned*) ids;
+        a.n_tok = 1;
+        a.n_embd = 512;
+        a.n_expert = 512;
+        return a;
+    };
     const Case refused[] = {
         {"copy_from_mapped_multi, 9 copies", [&] { K::copy_from_mapped_multi(nullptr, 9, s); }},
         {"doorbell_publish, k 1025", [&] { K::doorbell_publish(buf, ids, buf, 1, 1025, buf, ids, buf, nullptr, s); }},
@@ -170,18 +183,25 @@ int main() {
          }},
         {"verify_router, a mapped copy of x beside rotated rows",
          [&] {
-             K::VerifyRouterArgs a;
-             a.x = a.x_rows = buf;
-             a.w = (const uint16_t*) bytes;
-             a.logits = a.weights = buf;
-             a.ids = ids;
+             K::VerifyRouterArgs a = router();
+             a.x_rows = buf;
              a.x_out = buf;
              a.xq1 = bytes;
-             a.seq = (uint32_t*) ids;
-             a.counter = (unsigned*) ids;
-             a.n_tok = 1;
-             a.n_embd = 512;
-             a.n_expert = 512;
+             K::verify_router(a, s);
+         }},
+        {"verify_router, a mapped copy of x 8 bytes off its float4s",
+         [&] {
+             K::VerifyRouterArgs a = router();
+             a.x_out = buf + 2;
+             K::verify_router(a, s);
+         }},
+        {"verify_router, a hit plan an entry short of a token's picks",
+         [&] {
+             K::VerifyRouterArgs a = router();
+             a.plan = ids;
+             a.res = ids;
+             a.slot_ptr = (const unsigned long long*) bytes;
+             a.cap = a.k - 1;
              K::verify_router(a, s);
          }},
         {"fused_gr_read_multi, no tokens", [&] { K::fused_gr_read_multi(nullptr, 0, buf, s); }},

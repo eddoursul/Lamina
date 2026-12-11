@@ -313,6 +313,14 @@ void verify_router(const VerifyRouterArgs& a, void* stream) {
         throw std::invalid_argument("verify_router: the Q8_K and mapped q8_1 rows come with the q8_1 rows, the Q8_K "
                                     "rows a multiple of 16 bytes apart and at least a row's; no mapped copy of x "
                                     "beside rotated rows");
+    // x moves as float2 (as float4 into x_out), the router's weights as pairs, the copies and rows as 16 bytes; the
+    // hit plan takes n_tok * k entries (hit_plan_block, verify_hit_plan's bound)
+    const auto at = [](const void* p, uintptr_t align) { return reinterpret_cast<uintptr_t>(p) % align == 0; };
+    if (!at(a.x, a.x_out != nullptr ? 16 : 8) || !at(a.w, 4) || !at(a.x_out, 16) || !at(a.xq1, 16) ||
+        !at(a.xq1_out, 16) || !at(a.xk_out, 16))
+        refuse("verify_router: x 8-byte aligned (16 with x_out), the weights 4, x_out and the q8_1 and Q8_K rows 16");
+    if (a.plan != nullptr && a.cap < a.n_tok * a.k)
+        refuse("verify_router: a hit plan of %d entries for %d tokens of %d picks", a.cap, a.n_tok, a.k);
     const auto st = static_cast<cudaStream_t>(stream);
     const int n_copy = a.xq1 != nullptr     ? a.n_tok * ((a.n_embd / 256 + kGroup - 1) / kGroup)
                        : a.x_out != nullptr ? (a.n_tok * a.n_embd / 4 + VR_THREADS - 1) / VR_THREADS
