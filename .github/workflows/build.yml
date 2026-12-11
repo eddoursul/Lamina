@@ -66,6 +66,9 @@ jobs:
         run: python .github/ci.py toolkit --dest "${{ runner.temp }}/cuda"
       - name: Build
         run: python .github/ci.py build
+      - name: fifo_gate_test's hand-off of 500 waiters, 30 times
+        shell: bash
+        run: for _ in $(seq 30); do ./build-portable/fifo_gate_test | grep -E "500 waiters|FAIL" || true; done
       - name: Tests that need no GPU
         run: python .github/ci.py test
       - name: Package
