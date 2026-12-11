@@ -320,8 +320,9 @@ native_gus_sub_kernel(const unsigned long long* __restrict__ grp_ptr, const int3
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, c = blockIdx.x;
     const int col = GUS_ROWS * warp + (lane >> 4), t = lane & 15;
     const uint8_t* wg = (const uint8_t*) grp_ptr[g] + (size_t) (32 * c + col) * L.gu_row;
-    // global loads save registers and 2-9% on the tiers' GPUs, but IQ3_S's
-    // kernel then spills 368 bytes on sm_120 and runs 4-19% slower
+    // global loads save registers and 2-9% on the tiers' GPUs, but IQ3_S's two-block kernel then spills 368 bytes on
+    // sm_120 and runs 4-19% slower, and its one-block kernel, with no spill, 3% (an RTX 5070 Ti's launch 13.5 us
+    // against 13.1)
     if constexpr (TG != GgmlType::IQ3_S) __builtin_assume(__isGlobal(wg));
     const uint8_t* wu = wg + L.up_off;
     const int hb = (int) (L.n_ff / 32);

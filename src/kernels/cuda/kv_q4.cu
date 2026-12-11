@@ -40,7 +40,7 @@ template <bool STEP>
 __global__ void __launch_bounds__(32)
 kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint16_t* __restrict__ k_q4s, uint8_t* __restrict__ v_q4,
                     uint16_t* __restrict__ v_q4s, const int32_t* __restrict__ table, const int32_t* __restrict__ step,
-                    int step_stride, int64_t pos0, const float* __restrict__ K, const float* __restrict__ V, int64_t ld,
+                    int step_stride, int pos0, const float* __restrict__ K, const float* __restrict__ V, int64_t ld,
                     int kv_heads, int page_size) {
     const int t = blockIdx.x, h = blockIdx.y, lane = threadIdx.x;
     const bool is_v = blockIdx.z + (k_q4 == nullptr ? 1 : 0) == 1;
@@ -49,7 +49,7 @@ kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint16_t* __restrict__ k_q4s, ui
 #pragma unroll
     for (int i = 0; i < kLaneValues; ++i) v[i] = x[32 * i + lane];
     fwht256_warp(v, lane);
-    const long long pos = STEP ? (long long) __ldg(step + (size_t) t * step_stride + kStepPos) : (long long) (pos0 + t);
+    const int pos = STEP ? __ldg(step + (size_t) t * step_stride + kStepPos) : pos0 + t;
     const long long row = ((long long) table[pos / page_size] * kv_heads + h) * page_size + pos % page_size;
     uint8_t* codes = (is_v ? v_q4 : k_q4) + row * kCodeBytes;
     uint16_t* scales = (is_v ? v_q4s : k_q4s) + row * kBlocks;
@@ -101,7 +101,7 @@ void kv_append_q4_rows(uint8_t* k_q4, uint16_t* k_q4s, uint8_t* v_q4, uint16_t* 
     if (T < 1 || sides == 0) return;
     const dim3 grid((unsigned) T, (unsigned) s.n_head_kv, sides);
     kv_append_q4_kernel<false><<<grid, 32, 0, (cudaStream_t) stream>>>(
-        k_q4, k_q4s, v_q4, v_q4s, page_table, nullptr, 0, pos0, K, V, ld, (int) s.n_head_kv, (int) s.page_size);
+        k_q4, k_q4s, v_q4, v_q4s, page_table, nullptr, 0, (int) pos0, K, V, ld, (int) s.n_head_kv, (int) s.page_size);
     check("kv_append_q4_rows launch");
 }
 
