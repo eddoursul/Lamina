@@ -21,7 +21,7 @@
 namespace lamina::kernels {
 
 /// The M-RoPE sections (rotated pairs of t, h, w and a fourth stream) of qwen4exp's and qwen35's files, the only ones
-/// their rotary kernels take (mrope_pos): read_geometry refuses others
+/// their rotary kernels take (mrope_pos): the geometry readers refuse others (imrope_sections_problem)
 inline constexpr int64_t kImropeSections[4] = {11, 11, 10, 0};
 
 /// Interleaved M-RoPE: the stream rotated pair `pair` takes its position from (0 t, 1 h, 2 w) under sections
