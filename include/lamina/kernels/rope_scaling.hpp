@@ -35,6 +35,7 @@
 #include "lamina/kernels/hd.hpp"
 
 #include <cmath>
+#include <cstdint>
 
 namespace lamina::kernels {
 
@@ -166,7 +167,8 @@ inline const char* rope_scaling_invalid(const RopeScaling& s) {
         return "the frequency scale must be finite and positive (0 = 1/factor)";
     const double fs = s.freq_scale();
     if (!std::isfinite(fs) || fs <= 0.0) return "the resolved frequency scale must be a finite positive value";
-    if (!std::isfinite(s.orig_ctx) || s.orig_ctx < 1.0) return "the original (trained) context must be finite and > 0";
+    if (!std::isfinite(s.orig_ctx) || s.orig_ctx < 1.0 || s.orig_ctx > INT32_MAX)   // (corr_dims takes it as int)
+        return "the original (trained) context must be 1 to 2^31 - 1";
     if (!std::isfinite(s.ext_factor) || s.ext_factor < 0.0) return "the YaRN ext factor must be finite and >= 0";
     if (!std::isfinite(s.attn_factor) || s.attn_factor <= 0.0) return "the attention factor must be finite and > 0";
     if (!std::isfinite(s.beta_fast) || s.beta_fast <= 0.0 || !std::isfinite(s.beta_slow) || s.beta_slow <= 0.0)
