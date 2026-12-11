@@ -42,7 +42,9 @@ int64_t qsa_score_grid_blocks();
 /// 9.0's 227 KiB).
 int64_t qsa_select_max_cells(const QsaShapes& s);
 
-/// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
+/// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.  `max_blocks` at least each query's n_bid +
+/// 2: the tables hold max_blocks - 2 complete blocks, as qsa_select_max_cells counts them (a cache of max_cells passes
+/// max_cells / idx_block + 2: the tail block and one more); past them a selection would be silently wrong.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream);
 
