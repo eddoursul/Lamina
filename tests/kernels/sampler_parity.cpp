@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <random>
 #include <string>
@@ -540,7 +541,7 @@ void bench_sampled() {
 
 }   // namespace
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
     bool selftest = false, bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") selftest = true;
@@ -1641,13 +1642,14 @@ int main(int argc, char** argv) {
 
     // ---- fixture 19: THE COUNTS OVER LONG WINDOWS.  The frequency penalty takes an id's count in the window: windows
     // of 3 to 4,096 entries (none a power of two but the last) drawn from 300 ids, ~14 occurrences each at 4,096, at
-    // the engine's vocabulary, a small one and one whose bitmap and window pass the 48 KB a launch takes by default,
-    // greedy and sampled on the path the environment selects, against the mirror; the fixture first asserts the counts
-    // decide picks (with every count taken as 1 some row differs).
+    // the engine's vocabulary, a small one, one at 48 KB exactly (262,144 ids at 4,096: past what a launch takes
+    // without the opt-in, 48 KB less the kernels' static shared memory; before the next, whose opt-in would cover it)
+    // and one past 48 KB, greedy and sampled on the path the environment selects, against the mirror; the fixture
+    // first asserts the counts decide picks (with every count taken as 1 some row differs).
     {
         int wrong = 0, picks = 0, observable = 0;
         const int T = 3, H = 4096;
-        for (int nv : {248320, 1000, 500000}) {
+        for (int nv : {248320, 1000, 262144, 500000}) {
             std::mt19937 rng((unsigned) (1900 + nv));
             std::normal_distribution<float> g(0.0f, 1.0f);
             std::vector<int> pool(300);
@@ -1702,4 +1704,8 @@ int main(int argc, char** argv) {
     if (bad) return 1;
     if (selftest) std::printf("sampler_parity OK\n");
     return 0;
+} catch (const std::exception& e) {   // a wrapper's error, named rather than ended in std::terminate
+    std::fflush(stdout);
+    std::fprintf(stderr, "sampler_parity: %s\n", e.what());
+    return 1;
 }

@@ -20,6 +20,7 @@
 //   - `sampler_kernel` (`LAMINA_OLD_SAMPLER=1`), the reference.
 // The first two share `sampled_tail_warp` (top_p / min_p / temperature / draw on one warp).
 #include "lamina/kernels/launch.hpp"
+#include "lamina/kernels/per_device.cuh"
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -753,23 +754,32 @@ SampledPath sampled_path() {
     return path;
 }
 
-/// Lets `kernel` take `bytes` of dynamic shared memory: past the 48 KB any launch may take (a vocabulary past
-/// ~380,000 ids, a window past ~4,000 at the engine's) the attribute is raised, up to what this GPU gives a block, or
-/// the call is refused
-template <class Kernel> void fit_window_smem(Kernel kernel, size_t bytes, int n_vocab, int window) {
+/// Lets `Kernel` take `bytes` of dynamic shared memory.  Without the opt-in a launch takes 48 KB less the kernel's
+/// static shared memory (cudaFuncAttributes' maxDynamicSharedSizeBytes); past that (a vocabulary past ~380,000 ids, a
+/// window past ~4,000 at the engine's) the attribute is raised, up to what this GPU gives a block, or the call is
+/// refused
+template <auto Kernel> void fit_window_smem(size_t bytes, int n_vocab, int window) {
     constexpr size_t kDefaultSmem = 48 * 1024;
-    if (bytes <= kDefaultSmem) return;
+    static PerDevice<int> static_bytes;   // the kernel's static shared memory + 1 (PerDevice's 0: not read yet)
+    if (bytes == 0) return;
+    const size_t fixed = (size_t) static_bytes.get("sample_tokens", [](int) {
+        cudaFuncAttributes fa{};
+        if (const cudaError_t e = cudaFuncGetAttributes(&fa, Kernel); e != cudaSuccess) {
+            (void) cudaGetLastError();
+            cuda_failed("sample_tokens: the kernel's shared memory: %s", cudaGetErrorString(e));
+        }
+        return (int) fa.sharedSizeBytes + 1;
+    }) - 1;
+    if (bytes + fixed <= kDefaultSmem) return;
     int dev = 0, optin = 0;
-    cudaFuncAttributes fa{};
     cudaError_t e = cudaGetDevice(&dev);
     if (e == cudaSuccess) e = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-    if (e == cudaSuccess) e = cudaFuncGetAttributes(&fa, kernel);
     if (e != cudaSuccess) cuda_failed("sample_tokens: the penalty window's shared memory: %s", cudaGetErrorString(e));
-    if (bytes + fa.sharedSizeBytes > (size_t) optin)
+    if (bytes + fixed > (size_t) optin)
         refuse("sample_tokens: a penalty window of %d over %d ids takes %zu bytes of shared memory, past the %d this "
                "GPU gives a block",
-               window, n_vocab, bytes, optin);
-    if ((e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes)) != cudaSuccess)
+               window, n_vocab, bytes + fixed, optin);
+    if ((e = cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes)) != cudaSuccess)
         cuda_failed("sample_tokens: the penalty window's shared memory: %s", cudaGetErrorString(e));
 }
 
@@ -800,13 +810,13 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     // which drew the last kept candidate; down to 1e-30 the softmax is already greedy but for exact ties
     if (p.greedy || !(p.temperature >= 1e-30f)) {
         // One block per token over the vocabulary.  See `sampler_greedy_kernel`.
-        fit_window_smem(sampler_greedy_kernel, shmem, n_vocab, window);
+        fit_window_smem<sampler_greedy_kernel>(shmem, n_vocab, window);
         sampler_greedy_kernel<<<(unsigned) n_tokens, kRowThreads, shmem, (cudaStream_t) stream>>>(
             logits, n_vocab, history, history_len, p, out);
     } else if (sampled_path() == SampledPath::Old) {
         // The same block-per-token shape: the selection's k argmax rounds reduce inside the block.  See
         // `sampler_kernel`'s header for what the old one-thread-per-token launch cost.
-        fit_window_smem(sampler_kernel, shmem, n_vocab, window);
+        fit_window_smem<sampler_kernel>(shmem, n_vocab, window);
         sampler_kernel<<<(unsigned) n_tokens, kRowThreads, shmem, (cudaStream_t) stream>>>(
             logits, n_vocab, n_tokens, history, history_len, p, out);
     } else {
@@ -826,7 +836,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
             sampler_split_merge_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(lists, n_blocks, n_vocab,
                                                                                               p, k, out);
         } else {
-            fit_window_smem(sampler_one_block_kernel, shmem, n_vocab, window);
+            fit_window_smem<sampler_one_block_kernel>(shmem, n_vocab, window);
             sampler_one_block_kernel<<<(unsigned) n_tokens, kRowThreads, shmem, (cudaStream_t) stream>>>(
                 logits, n_vocab, history, history_len, p, out);
         }
