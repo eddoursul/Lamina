@@ -2,8 +2,8 @@
 // and Inkling 2 paths, bitwise against ggml-cuda's quantize_f32_q8_0_block (mainline's q8_0 cells) from a file of
 // either compile mode: this one has no --use_fast_math (as the qwen35 path's kernels), q8_0_code_fm.cu has it (as
 // Hy4-flash's and Inkling 2's, and ggml-cuda).  Blocks: random values over eight decades; values on the codes'
-// rounding ties; zeros, a NaN, an infinity, the largest floats, subnormals and scales that are subnormal.  A GPU,
-// well under a second; no device: skipped (77).
+// rounding ties; zeros, a NaN, a block of NaNs, an infinity, the largest floats, subnormals and scales that are
+// subnormal.  A GPU, well under a second; no device: skipped (77).
 #include "q8_0_code_cells.cuh"
 
 #include <algorithm>
@@ -40,6 +40,7 @@ std::vector<std::vector<float>> edge_blocks() {
     block([](int i) { return (float) (i - 16) * (FLT_MIN / 4.0f); });               // amax normal, the scale subnormal
     block([](int i) { return (float) (i - 16) * (FLT_MIN * 8.0f); });               // the scale normal again
     block([&](int i) { return i == 5 ? nan : (float) (i - 16) * 0.25f; });          // a NaN among values
+    block([&](int) { return nan; });                                                // NaNs alone: ggml's scale 0
     block([&](int i) { return i == 9 ? -inf : (float) (i - 16) * 0.25f; });         // an infinity
     block([](int i) { return (i & 1 ? -FLT_MAX : FLT_MAX) * ((float) i / 31); });   // the largest floats
     return out;

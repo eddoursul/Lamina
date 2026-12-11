@@ -14,9 +14,9 @@ namespace lamina::kernels {
 /// A warp's 32 values (each lane's `v`) as a q8_0 block, as ggml-cuda's quantize_f32_q8_0_block computes one under
 /// llama.cpp's --use_fast_math: the scale d = the block's amax / 127 (into d), the lane's code round(v * (1 / d)) (0
 /// for an all-zero block); the division, the reciprocal and the product fast_math.cuh's, so that a file of either
-/// mode writes ggml's cells.
+/// mode writes ggml's cells.  ggml's amax starts at 0, which a block of NaNs keeps: d 0, not NaN.
 __device__ __forceinline__ int8_t q8_0_code(float v, float& d) {
-    d = fdiv_fm(warp_max(fabsf(v)), 127.f);
+    d = fdiv_fm(fmaxf(warp_max(fabsf(v)), 0.f), 127.f);
     const float id = d != 0.f ? frcp_fm(d) : 0.f;
     return (int8_t) roundf(fmul_fm(v, id));
 }
