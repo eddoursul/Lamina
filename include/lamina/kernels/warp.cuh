@@ -1,5 +1,6 @@
 // include/lamina/kernels/warp.cuh - the kernels' warp-level helpers: sums and maxima over a warp's 32 lanes (the XOR
-// butterfly: every lane gets the result, the additions always in one order), a block's sums, named barriers, the
+// butterfly: every lane gets the result, the additions always in one order), an F32 row's dot, a block's sums, named
+// barriers, the
 // ldmatrix, cp.async and mma instructions of the tensor-core kernels, a __half2's bits as a word, and a bf16 dot of 8.
 #pragma once
 
@@ -40,6 +41,19 @@ __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(kFullMask, v, o));
     return v;
+}
+
+/// The dot of F32 rows w and x of n values (n a multiple of 4, both 16-byte aligned) by a warp, every lane's: lane l
+/// sums the float4s l, l + 32, ...
+__device__ __forceinline__ float warp_dot_f32(const float* w, const float* x, int n) {
+    const float4* wr = reinterpret_cast<const float4*>(w);
+    const float4* xr = reinterpret_cast<const float4*>(x);
+    float acc = 0.f;
+    for (int i = (int) (threadIdx.x & 31); i < n / 4; i += 32) {
+        const float4 a = wr[i], b = xr[i];
+        acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    }
+    return warp_sum(acc);
 }
 
 /// The largest of a warp's (value, index) pairs, the lower index of equals: every lane's (the XOR butterfly), for
