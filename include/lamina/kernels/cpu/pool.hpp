@@ -227,7 +227,11 @@ public:
 
 private:
     void worker();
-    void drain();
+    /// The phase's tasks this thread claims: nothing in them throws (a worker's error would end the process, and the
+    /// host's would leave the phase open while the workers write into the caller's jobs)
+    void drain() noexcept;
+    /// One phase: opened, `first(ctx)` on the host (its work beside the workers'), the host's share of the tasks, the
+    /// wait for the rest, closed; an error of `first` thrown once the phase is closed.
     void run_phase(int mode, int n_tasks, void (*first)(void*) = nullptr, void* ctx = nullptr);
     void open_phase();
     void close_phase();

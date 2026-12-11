@@ -15,6 +15,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -542,7 +543,7 @@ void ExpertPool::close_phase() {
         cpu_relax();
 }
 
-void ExpertPool::drain() {
+void ExpertPool::drain() noexcept {
     for (;;) {
         const uint32_t i = head_.fetch_add(1, std::memory_order_relaxed);
         if (i >= (uint32_t) njobs_) break;
@@ -590,11 +591,19 @@ void ExpertPool::run_phase(int mode, int n_tasks, void (*first)(void*), void* ct
     // late simply claims nothing; `done_` stays the completion signal, a release from whichever thread ran a task,
     // since the outputs are read after the phase.
     open_phase();
-    if (first != nullptr) first(ctx);
+    std::exception_ptr failed;   // (the workers run on: the phase ends before the error reaches the caller)
+    if (first != nullptr) {
+        try {
+            first(ctx);
+        } catch (...) {
+            failed = std::current_exception();
+        }
+    }
     drain();
     while (done_.load(std::memory_order_acquire) != (uint32_t) n_tasks) cpu_relax();
     // Closed, not only done: see pool.hpp's phase protocol.
     close_phase();
+    if (failed) std::rethrow_exception(failed);
 }
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, void (*first)(void*),
