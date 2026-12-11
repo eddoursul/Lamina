@@ -31,6 +31,8 @@ constexpr int kMoeOutSmallThreads = 1024;   // its block
 constexpr int kMoeOutTree = 256;            // its squares' tree: k_moe_out's block, for the same bits
 
 using lamina::kernels::fdiv_fm;
+using lamina::kernels::fexp_fm;
+using lamina::kernels::fmul_fm;
 using lamina::kernels::frcp_fm;
 using lamina::kernels::q8_1_warp_block;
 using lamina::kernels::sigmoid_expf;
@@ -38,9 +40,8 @@ using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 
 // The shared CUDA kernels these ones replace (native_mmvq.cu, native_router.cu) are compiled with --use_fast_math
-// (CMakeLists.txt); this file is not, so the division and the exponential they use are spelled out as the
-// instructions that flag selects (fast_math.cuh's; ex2.approx.ftz via __expf).
-__device__ __forceinline__ float fexp_fm(float a) { return __expf(a); }
+// (CMakeLists.txt); this file is not, so the arithmetic they share is spelled out as the instructions that flag
+// selects (fast_math.cuh's: __expf here would be the ex2.approx that keeps subnormal results).
 
 /// q8_1_warp_block's division as the fast-math files have it (native_quantize_q8_1's): div.approx.ftz
 struct DivFm {
@@ -160,7 +161,7 @@ k_route_group(const float* __restrict__ logits, int32_t* __restrict__ ids, float
         const float reciprocal = frcp_fm(warp_sum(sum));
 #pragma unroll
         for (int i = 0; i < V; ++i) {
-            values[i] *= reciprocal;
+            values[i] = fmul_fm(values[i], reciprocal);
             if (__isnanf(values[i])) values[i] = -FLT_MAX;
         }
         float selected = 0.0f, selected_sum = 0.0f;
