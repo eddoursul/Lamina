@@ -152,6 +152,10 @@ projector) or the draft layer of another format: download the layer again with t
 2's DSpark, Hy4-flash's DFly2, Qwen3.8-Flash-Next's draft layer): the line names the model's own. Every model takes its
 drafter as `--drafter`, a config's `"drafter"`; `--mtp`, `--dspark` and `--dfly` are its earlier names.
 
+**"--drafter FILE is a drafter this engine does not run (...)".** The file is a drafter of a kind no model here
+runs (a DFlash drafter without DSpark's table, EAGLE-3, another architecture's MTP head): the line names the
+model's own drafter.
+
 **"this build has no kernels for its compute capability, ...".** The engine was built for other GPUs: a card added after
 the build, or a release's programs on a card other than the RTX 30, 40 and 50 series. Build again from the source
 (`build.bat`, `./build.sh`): the build is for this PC's GPUs. As the main GPU, such a card stops the start; as

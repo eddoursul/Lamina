@@ -123,17 +123,6 @@ inline const char* drafter_kind_name(DrafterKind k) {
     }
 }
 
-/// A path's refusal of the file `flag` names, where it is not there or is another model's drafter: "" where it is of
-/// the kind `want`, or of no kind another path takes (the path's own loader says then what is wrong with it).
-/// `model`: the path's model; `its`: what its drafter is.
-inline std::string drafter_mismatch(const std::string& flag, const std::string& path, DrafterKind want,
-                                    const char* model, const char* its) {
-    const DrafterKind k = drafter_kind(path);
-    if (k == DrafterKind::Missing) return flag + " " + path + " is not there";
-    if (k == want || k == DrafterKind::Other) return {};
-    return flag + " " + path + " is " + drafter_kind_name(k) + ", another model's: " + model + "'s drafter is " + its;
-}
-
 /// A GGUF file that is a drafter rather than a model, and whether this engine reads it
 struct GgufDrafter {
     std::string what;    ///< what drafter it is, a phrase for one file or several ("" where the file is none)
@@ -185,6 +174,24 @@ inline GgufDrafter gguf_drafter(const std::string& path) {
         }
     } catch (const std::exception&) {}
     return d;
+}
+
+/// A path's refusal of the file `flag` names, where it is not there, another model's drafter, or a drafter of a kind no
+/// path runs (DFlash without DSpark's table, EAGLE-3, another architecture's MTP head): "" where it is of the kind
+/// `want`, or no drafter (the path's own loader says then what is wrong with it).  `model`: the path's model; `its`:
+/// what its drafter is.
+inline std::string drafter_mismatch(const std::string& flag, const std::string& path, DrafterKind want,
+                                    const char* model, const char* its) {
+    const DrafterKind k = drafter_kind(path);
+    if (k == DrafterKind::Missing) return flag + " " + path + " is not there";
+    if (k == want) return {};
+    if (k == DrafterKind::Other) {
+        const GgufDrafter d = gguf_drafter(path);
+        if (d.what.empty()) return {};
+        return flag + " " + path + " is a drafter this engine does not run (" + d.what + "): " + model +
+               "'s drafter is " + its;
+    }
+    return flag + " " + path + " is " + drafter_kind_name(k) + ", another model's: " + model + "'s drafter is " + its;
 }
 
 }   // namespace lamina

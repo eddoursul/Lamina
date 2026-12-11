@@ -701,7 +701,12 @@ int main() {
               "--dfly " + (dir / "dspark-old.gguf").string() +
                   " is Inkling 2's block drafter (DSpark), another model's: Hy4-flash's drafter is DFly2");
         CHECK(lamina::drafter_mismatch("--drafter", dfly.string(), K::DFly2, "Hy4-flash", "DFly2").empty() &&
-              lamina::drafter_mismatch("--drafter", plain.string(), K::DSpark, "Inkling 2", "DSpark").empty());
+              lamina::drafter_mismatch("--drafter", mtp.string(), K::DSpark, "Inkling 2", "DSpark").empty());
+        // a drafter of a kind no path runs: named before anything loads
+        CHECK(lamina::drafter_mismatch("--drafter", plain.string(), K::DSpark, "Inkling 2", "DSpark") ==
+              "--drafter " + plain.string() +
+                  " is a drafter this engine does not run (DFlash, architecture dflash without DSpark's table): "
+                  "Inkling 2's drafter is DSpark");
         CHECK(lamina::drafter_mismatch("--drafter", gone.string(), K::DraftLayer, "Qwen3.8-Flash-Next", "its layer") ==
               "--drafter " + gone.string() + " is not there");
 

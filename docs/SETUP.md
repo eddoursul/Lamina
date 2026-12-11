@@ -148,7 +148,8 @@ at a pinned revision, checked by its SHA-256 and a broken download resumed. A co
 takes `Lamina-Qwen3.8-Flash-Next-MTP.gguf` from beside the model, else from beside the server, and the server's window
 says which; elsewhere the `args` name it: `"drafter": "<folder>/Lamina-Qwen3.8-Flash-Next-MTP.gguf"` (`"mtp"`, its
 earlier name, still works: `--drafter` is every model's drafter file, `--mtp`, `--dspark` and `--dfly` its earlier names
-on every path, and a model refuses another model's drafter by name). A folder of the layer's earlier layout
+on every path, and a model refuses another model's drafter by name, as it does a drafter of a kind no model here
+runs, such as DFlash). A folder of the layer's earlier layout
 (`dense.txt`, `dense.bin`, `experts.bin`, `draft_vocab.bin`), as earlier versions downloaded it to `mtp/rt-distilled`,
 still works as `--drafter`. Flash-Next's server starts without the layer too, when none is found or the named file or
 folder is not there, and warns in its window with the script's command. It then generates a token a verify window, or
