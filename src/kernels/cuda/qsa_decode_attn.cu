@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <cstdint>
 #include <type_traits>
 
 namespace lamina::kernels {
@@ -1097,7 +1098,8 @@ void qsa_prefill_attn(const float* q, const QsaAttnPools& pools, const int32_t* 
     if (n_q <= 0) return;
     const Kv kv = kv_of(pools);
     const int sh = group_shape(s);
-    if (s.head_dim != HD || sh < 0 || cap <= 0 || !ids || !steps || !pools.page_table || !kv_complete(pools, kv)) {
+    if (s.head_dim != HD || sh < 0 || s.page_size < 1 || s.page_size > INT32_MAX || cap <= 0 || !ids || !steps ||
+        !pools.page_table || !kv_complete(pools, kv)) {
         refuse("qsa_prefill_attn: unsupported geometry or missing buffers");
     }
     const float scale = 1.0f / sqrtf((float) HD);
@@ -1124,8 +1126,8 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     if (n_q <= 0) return;
     const Kv kv = kv_of(pools);
     const int sh = group_shape(s);
-    if (s.head_dim != HD || sh < 0 || cap <= 0 || !scratch || !ids || !steps || !pools.page_table || n_q > kMaxGridYZ ||
-        !kv_complete(pools, kv)) {
+    if (s.head_dim != HD || sh < 0 || s.page_size < 1 || s.page_size > INT32_MAX || cap <= 0 || !scratch || !ids ||
+        !steps || !pools.page_table || n_q > kMaxGridYZ || !kv_complete(pools, kv)) {
         refuse("qsa_decode_attn: unsupported geometry or missing buffers");
     }
     const int splits = decode_splits(cap, n_q, s.n_head_kv);

@@ -16,6 +16,7 @@
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_router.hpp"
 #include "lamina/kernels/nvfp4_gemm.hpp"
+#include "lamina/kernels/qsa_decode_attn.hpp"
 #include "lamina/kernels/qsa_select.hpp"
 #include "lamina/kernels/quantize_act.hpp"
 #include "lamina/kernels/s2_expert_grouped.hpp"
@@ -129,6 +130,15 @@ int main() {
              sh.idx_n_head = 4;
              sh.idx_block = 4;
              K::qsa_block_scores(buf, buf, buf, ids, 1, 4, sh, buf, s, 0);
+         }},
+        {"qsa_decode_attn_batch, pages of no cells",
+         [&] {
+             K::QsaShapes sh = K::qsa_real_shapes();
+             sh.page_size = 0;
+             K::QsaAttnPools pools;
+             pools.k_pool = pools.v_pool = (const uint16_t*) bytes;
+             pools.page_table = ids;
+             K::qsa_decode_attn_batch(buf, pools, ids, ids, 1, sh, buf, buf, 1, s);
          }},
         {"quantize_q8_K, 100 values", [&] { K::quantize_q8_K(buf, bytes, 100, s); }},
         {"quantize_q8_0_scaled, 31 values", [&] { K::quantize_q8_0_scaled(buf, bytes, buf, 31, s); }},
