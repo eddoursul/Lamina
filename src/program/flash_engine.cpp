@@ -384,6 +384,19 @@ int FlashEngine::read_model() {
             return 1;
         }
     }
+    // the drafter named: not there, another model's or of a kind no path runs, said before the weights load
+    if (!rv.mtp.empty()) {
+        const int shape = lamina::core::compiled_shape(g);   // (one of them: flash_file_problem refuses another)
+        if (const std::string e = lamina::drafter_mismatch(
+                o.mtp_flag, rv.mtp, lamina::DrafterKind::DraftLayer, lamina::core::kShapeTitles[shape],
+                shape == lamina::core::kShapeFlashNext
+                    ? (std::string("its draft layer, ") + kDraftLayerFile).c_str()
+                    : "its MTP block, in the model's file or an mtp-*.gguf of its own");
+            !e.empty()) {
+            std::fprintf(stderr, "lamina: %s\n", e.c_str());
+            return 1;
+        }
+    }
     // --serve without a --max-context serves the model's trained context (Qwen4-35B-A3B's 1,048,576; Flash-Next's
     // 262,144, as the option's default) as far as the QSA selection takes cells; KvGrow fits it to the main GPU, and
     // make_session keeps the default where the K/V cannot grow
@@ -814,24 +827,14 @@ int FlashEngine::place_experts() {
 
 // the MTP draft layer
 int FlashEngine::load_drafter() {
-    // The MTP draft layer, loaded before the VRAM expert tier is sized from what is left: the one named, else the model
-    // file's own MTP block (Qwen4-35B-A3B's; not with --no-mtp)
-    const int shape = lamina::core::compiled_shape(g);   // (one of them: read_model refuses another)
-    const bool flash_next = shape == lamina::core::kShapeFlashNext;
+    // The MTP draft layer, loaded before the VRAM expert tier is sized from what is left: the one named (its kind
+    // checked by read_model), else the model file's own MTP block (Qwen4-35B-A3B's; not with --no-mtp)
+    const bool flash_next = lamina::core::compiled_shape(g) == lamina::core::kShapeFlashNext;
     if (rv.file_mtp(o) && g.n_mtp_layers > 0) {
         rv.mtp = native_shards[0];
         std::fprintf(stderr, "lamina: the model file's MTP block (blk.%lld) drafts\n", (long long) g.n_layers);
     }
     if (!rv.mtp.empty()) {
-        // a file that is not there, or another model's drafter: said as that
-        if (const std::string e = lamina::drafter_mismatch(
-                o.mtp_flag, rv.mtp, lamina::DrafterKind::DraftLayer, lamina::core::kShapeTitles[shape],
-                flash_next ? (std::string("its draft layer, ") + kDraftLayerFile).c_str()
-                           : "its MTP block, in the model's file or an mtp-*.gguf of its own");
-            !e.empty()) {
-            std::fprintf(stderr, "lamina: %s\n", e.c_str());
-            return 1;
-        }
         if (!mtp.load(rv.mtp, g, ss, o.max_window(), err, o.mtp_window)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
