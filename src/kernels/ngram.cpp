@@ -244,7 +244,7 @@ void PleTable::Impl::load() {
     while (ok && !cancel.load() && (next < need || inflight > 0)) {
         while (ok && inflight < kDepth && next < need) {
             const uint32_t len = (uint32_t) std::min<uint64_t>(kChunk, ram_bytes - next);
-            ok = f.submit(a0 + next, ram_base + next, len, next, err);
+            if (!(ok = f.submit(a0 + next, ram_base + next, len, next, err))) break;   // not queued: no completion
             next += len;
             ++inflight;
         }
