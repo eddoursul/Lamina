@@ -368,7 +368,7 @@ the thinking task and the edit, 348 on the code request (where a near-tie parts 
 
 Flash-Next's path at a second compiled shape (`src/program`: hidden width 2048, 256 experts, a token's 8) on unsloth's
 UD-Q4_K_XL (23.0 GB, its Engram table a second shard of 11.5 GB), measured on 2026-12-11. Lamina with the development
-PC's config (`examples/qwen4-35b-a3b-ud-q4_k_xl.json`): the RTX 3090 with an expert cache of ~6,800 slots (14.5 GiB),
+PC's config (`examples/qwen4-35b-a3b-ud-q4_k_xl.json`): the RTX 3090 with an expert cache of ~9,800 slots (19.0 GiB),
 the RTX 5070 Ti and the other RTX 3090 as tiers, every expert on a GPU after the first requests, K and V in int8, the
 Engram table read from the drive, the file's MTP block drafting (Qwen's update of 2026-12-07); and the same with
 RadixArk's DFlash2 drafter in the block's place (`--drafter dflash-Qwen4-35B-A3B-Q8_0.gguf`, windows of up to 6

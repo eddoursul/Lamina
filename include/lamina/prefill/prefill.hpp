@@ -188,7 +188,8 @@ public:
     /// arithmetic (cell t pairs the chunk's final residual at t with the token at t + 1).
     core::MtpDrafter* draft = nullptr;
     /// The DFlash2 drafter's rows (or null): the mixer's input (FP16) of each of its layers at the positions it names,
-    /// as the layers here read it.  The instance that runs every layer's.
+    /// as the layers here read it.  The main GPU's prompt path's; a split's later stage writes its layers' into a
+    /// copy in its region, which goes back after each chunk (PromptSplit).
     const core::DFlashPromptTaps* taps = nullptr;
 
     /// Checked before every chunk: true stops the prompt there (`run` returns false with err "cancelled", and the

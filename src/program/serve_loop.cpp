@@ -69,11 +69,6 @@ int ServeLoop::start() {
     use_mtp = !rv.mtp.empty();
     use_dflash = !rv.dflash.empty();
     drafter = eng.drafter();
-    if (use_dflash && rv.prompt_split > 0) {   // its rows come from the main GPU's layers
-        std::fprintf(stderr, "lamina serve: --prompt-split is off: the DFlash2 drafter reads the trunk's rows on the "
-                             "main GPU\n");
-        rv.prompt_split = 0;
-    }
     if (!use_mtp && !o.dump_draft_data.empty()) {
         std::fprintf(stderr, "lamina serve: --dump-draft-data needs the draft layer (--drafter FILE)\n");
         return 2;

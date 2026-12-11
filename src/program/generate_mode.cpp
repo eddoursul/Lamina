@@ -39,6 +39,8 @@ int GenerateMode::prompt() {
     double prefill_batched_ms = 0;
     if (rv.prefill_chunk > 0 && n_prompt > 1) {
         const int64_t n_batched = n_prompt - 1;
+        // the DFlash2 drafter's rows before the buffers are sized: a split's later stages hold those of their layers
+        if (!rv.dflash.empty()) prefill.taps = &dflash.prompt_taps();
         if (!pp.setup(o, rv, eng.prompt_inputs(), err) || !pp.take_for(n_batched, n_batched, err)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
@@ -58,7 +60,6 @@ int GenerateMode::prompt() {
             }
             prefill.draft = &mtp;   // cell i pairs R_i with the token at i + 1 (every such token is in the prompt)
         }
-        if (!rv.dflash.empty()) prefill.taps = &dflash.prompt_taps();
         prefill.profile = o.prefill_profile;
         const bool split_on = !pbuf.split_regions.empty();
         if (pbuf.split != nullptr) psplit.set_profile(o.prefill_profile);
