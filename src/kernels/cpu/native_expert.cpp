@@ -81,7 +81,8 @@ const CpuKernels& cpu_kernels() {
         k.q8k = avx2 && unset("LAMINA_NO_Q8K_AVX2");
         const char* mt_min = std::getenv("LAMINA_IQ_MT_MIN");
         if (mt_min != nullptr) k.mt_min = std::atoi(mt_min);
-        k.iq3s_one = mt_min == nullptr && !unset("LAMINA_IQ3S_MT1") && k.iq256 && !k.avx512 &&
+        const char* iq3s_one = std::getenv("LAMINA_IQ3S_MT1");
+        k.iq3s_one = mt_min == nullptr && iq3s_one != nullptr && std::atoi(iq3s_one) != 0 && k.iq256 && !k.avx512 &&
                      iq256_gather_setting() != 0 && cpu_gather_fast();
         return k;
     }();
