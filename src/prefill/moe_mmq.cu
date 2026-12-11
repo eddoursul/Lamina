@@ -364,6 +364,17 @@ bool fits(int t, int64_t w_rows) {
     // mul_mat_q_switch_J's loop - a tile size whose config exists for this card and fits its shared memory
     const bool fallback = ggml_cuda_mmq_needs_fallback(w_rows);
     const ggml_cuda_device_info& info = ggml_cuda_info();
+    if (info.physical_device_count > info.device_count) {   // GPUs past ggml's tables (ggml_cuda_get_device)
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr,
+                         "lamina: prompt kernels: %d GPUs visible, llama.cpp's MMQ keeps tables for %d: the products "
+                         "take the non-MMQ path\n",
+                         info.physical_device_count, info.device_count);
+        }
+        return false;
+    }
     for (int id = 0; id < info.device_count; ++id) {
         const int cc = info.devices[id].cc;
         const size_t smpbo = info.devices[id].smpbo;
