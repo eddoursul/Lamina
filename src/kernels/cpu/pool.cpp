@@ -230,11 +230,11 @@ CorePlacement::CorePlacement(bool spare_first) {
 }
 
 // A quiet processor for a thread on `from`: the first of the quietest free core whose processors are all quiet, else
-// the other processor of `from`'s own core, or -1.
-int CorePlacement::quiet_processor(int from, const std::vector<double>& load) const {
+// the other processor of `from`'s own core, or -1.  The host and the first `n_workers` workers take their cores.
+int CorePlacement::quiet_processor(int from, const std::vector<double>& load, int n_workers) const {
     auto quiet = [&](int p) { return p < (int) load.size() && load[(size_t) p] < kQuiet && hot_[(size_t) p] == 0; };
     std::vector<char> taken(cores_.size(), 0);
-    for (int p : workers_) taken[(size_t) core_of_[(size_t) p]] = 1;
+    for (int i = 0; i < n_workers; ++i) taken[(size_t) core_of_[(size_t) workers_[(size_t) i]]] = 1;
     taken[(size_t) core_of_[(size_t) host_]] = 1;
     int best = -1;
     double best_load = 0;
@@ -274,11 +274,12 @@ std::string CorePlacement::tick(ExpertPool& pool) {
     hot_.resize(busy_.size(), 0);
     for (size_t p = 0; p < hot_.size(); ++p) hot_[p] = !fresh && load[p] > kBusy ? hot_[p] + 1 : 0;
     std::string moved;
-    for (int t = -1; t < (int) workers_.size(); ++t) {   // the host, then the workers
+    const int n_workers = std::min((int) workers_.size(), pool.workers());   // (fewer with --pool-workers)
+    for (int t = -1; t < n_workers; ++t) {                                   // the host, then the workers
         int& at = t < 0 ? host_ : workers_[(size_t) t];
         // (-1: no processor known for the host, which HostPin leaves unpinned)
         if (at < 0 || at >= (int) hot_.size() || hot_[(size_t) at] < 2) continue;
-        const int to = quiet_processor(at, load);
+        const int to = quiet_processor(at, load, n_workers);
         if (to < 0) continue;
         if (t < 0) pin_current_thread(to);
         else pool.pin_worker(t, to);

@@ -101,7 +101,8 @@ public:
     /// cores, the first core stays free: where Windows sends interrupts first, and a place to move to.
     explicit CorePlacement(bool spare_first);
     int host() const { return host_; }
-    /// The workers' logical processors, by worker (the pool pins worker i to `workers()[i]`).
+    /// The workers' logical processors, by worker (the pool pins worker i to `workers()[i]`; a pool of fewer workers
+    /// leaves the rest free).
     const std::vector<int>& workers() const { return workers_; }
     /// At most once a second: samples each processor's interrupt and DPC time and moves the threads whose processors
     /// took them (`pool`'s workers; the calling thread for the host's).  Returns what moved, or an empty string.
@@ -109,7 +110,7 @@ public:
     int64_t moves = 0;
 
 private:
-    int quiet_processor(int from, const std::vector<double>& load) const;
+    int quiet_processor(int from, const std::vector<double>& load, int n_workers) const;
     std::vector<std::vector<int>> cores_;
     std::vector<int> core_of_;   // logical processor -> physical core, -1 when unknown
     int host_ = -1;
