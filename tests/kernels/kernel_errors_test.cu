@@ -239,6 +239,11 @@ int main() {
              const K::MmvqJob job{mma, mma, (float*) (mma + kMmaY), 16, mma + kMmaIl};
              (void) K::native_mmvq_il_jobs(lamina::GgmlType::Q8_0, &job, 1, kMmaIn, 2, nullptr);
          }},
+        {"native_mmvq_il, no values a column on the tensor cores' format",
+         [&] {
+             K::native_mmvq_il(lamina::GgmlType::Q6_K, mma, mma, mma + kMmaIl, (float*) (mma + kMmaY), 0, kMmaOut, 2,
+                               s);
+         }},
         {"native_mmvq_il, 0 columns",
          [&] {
              K::native_mmvq_il(lamina::GgmlType::Q8_0, mma, mma, mma + kMmaIl, (float*) (mma + kMmaY), kMmaIn, 16, 0,

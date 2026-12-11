@@ -535,7 +535,8 @@ void check_launch(const char* fn) {
 bool native_mma(int ggml_type, const void* weights, const void* x_il, float* y, int n_in, int n_out, int ncols,
                 void* stream) {
     if (stream == nullptr) refuse("native_mma: an explicit non-null CUDA stream");
-    if (ncols < 2 || ncols > kMmvqMaxCols || weights == nullptr || y == nullptr || !span_ok({x_il, 0, kQ81IlAlign}))
+    if (ncols < 2 || ncols > kMmvqMaxCols || n_in <= 0 || weights == nullptr || y == nullptr ||
+        !span_ok({x_il, 0, kQ81IlAlign}))
         return false;
     const Rule* r = nullptr;
     for (const Rule& e : kRules)
