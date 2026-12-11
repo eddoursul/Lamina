@@ -16,7 +16,7 @@ Support for other quants may be added upon request.
 
 ## Requirements
 
-- **An NVIDIA GPU**, RTX 30, 40 or 50 series, or the workstation cards of those generations, with a driver for CUDA 13. Qwen3.8-Flash-Next should run on one GPU that nothing else uses (no display, no other program: its host loop spin-waits on it); Qwen3.6 and Qwen3.8-27B run on one that drives the display too. Up to three more GPUs become further expert tiers or a layer split's cards, these may drive the display.
+- **An NVIDIA GPU**, RTX 30, 40 or 50 series, or the workstation cards of those generations, with a driver for CUDA 13. The model runs on one GPU, which may drive the display too: what other programs draw or compute there takes its share of the GPU's time, and under Windows Qwen3.8-Flash-Next's and Qwen4's expert cache gives its VRAM back while they need it. Up to three more GPUs become further expert tiers or a layer split's cards, these may drive the display.
 - **RAM** for the experts:
 
   | Model file | RAM taken |

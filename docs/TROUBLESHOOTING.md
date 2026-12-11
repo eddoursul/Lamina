@@ -215,10 +215,13 @@ what else uses that GPU.
 
 ## While it answers
 
-**Generation is far slower than expected, a few tokens a second.** Something else uses the main GPU: a display
-plugged into it, a browser or a game drawing on it, another CUDA program. The engine's GPU waits on the host by
-spinning, and a GPU shared in time slices stalls it. Plug the displays into another GPU (`-m` picks a GPU that drives
-no display as the main one) and check `nvidia-smi` for other processes on it.
+**Generation is far slower than expected, a few tokens a second.** Another program holds VRAM on the main GPU (a
+browser, a game, another CUDA program; `nvidia-smi` lists them), and under Windows the engine's memory no longer fits
+beside it: Windows moves part of it to system RAM, which the GPU reads at the link's speed. Flash-Next and Qwen4 give
+expert-cache VRAM back for it (`other programs need GPU N's VRAM` in the log) down to the cache's floor (`... at its
+floor`); past that, and on the other models, close that program or raise the card's `reserve=` by what it holds.
+A program that draws or computes there at full speed slows generation by its share of the GPU's time; plugging the
+displays into another GPU (`-m` picks one that drives no display as the main one) keeps the desktop off it.
 
 **It is slower than [COMPARISON.md](COMPARISON.md).** Those are the development PC's numbers: three GPUs holding most
 experts, a 3090's VRAM bandwidth, 8 cores and DDR5-5600 for the rest. Fewer or smaller GPUs leave more experts to the

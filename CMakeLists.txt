@@ -239,11 +239,14 @@ if(LAMINA_ENABLE_CUDA)
                                  src/platform/notice.cpp src/platform/spawn.cpp src/platform/nvml.cpp
                                  src/core/disk_tier.cpp src/core/cuda_fault.cpp src/core/gguf_loader.cpp
                                  src/core/graph_dump.cpp src/core/graph_capture.cpp src/core/device_memory.cpp
-                                 src/core/vmm.cpp src/core/weight_arena.cpp)
+                                 src/core/vmm.cpp src/core/weight_arena.cpp src/platform/vram_budget.cpp)
   target_include_directories(lamina_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # CUDA::cudart_static is PUBLIC because host translation units call the runtime: the .cu sources get cudart through
   # the CUDA language rules, a .cpp does not.
   target_link_libraries(lamina_core PUBLIC CUDA::cudart_static)
+  if(WIN32)
+    target_link_libraries(lamina_core PRIVATE dxgi)   # the VRAM budget's report (platform/vram_budget.hpp)
+  endif()
 
   # ---- lamina_kernels ----
   # Naive first, each with a parity test against a reference that was itself validated against ggml.  The
@@ -655,6 +658,11 @@ if(LAMINA_ENABLE_CUDA)
   target_include_directories(platform_workers_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(platform_workers_test PRIVATE Threads::Threads)
   add_test(NAME platform_workers_test COMMAND platform_workers_test)
+
+  # What the engine gives back for Windows' VRAM budget and takes back once it recovers (CPU only).
+  add_executable(vram_budget_test tests/platform/vram_budget_test.cpp)
+  target_include_directories(vram_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  add_test(NAME vram_budget_test COMMAND vram_budget_test)
 
   # The n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
   add_executable(ple_reader_test tests/ngram/ple_reader_test.cpp)
@@ -1358,7 +1366,7 @@ if(LAMINA_BUILD_TESTS)
              ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test media_formats_test http_fresh_test
              engine_peer_test prometheus_test
              cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test prefill_budget_test rope_scaling_test
-             launch_spans_test ngram_rows_test)
+             launch_spans_test ngram_rows_test vram_budget_test)
     if(TEST ${_t})
       set_tests_properties(${_t} PROPERTIES LABELS cpu)
     endif()
