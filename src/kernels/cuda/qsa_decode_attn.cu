@@ -1059,9 +1059,7 @@ __global__ void __launch_bounds__(THREADS) attn_merge_kernel(Partials part, cons
 int64_t max_splits(int64_t cap) { return std::max<int64_t>(1, std::min<int64_t>(SPLIT_MAX, (cap + PT - 1) / PT)); }
 // n_q queries' splits: a block of the INT8 kernel takes an SM, so all queries' blocks in one wave
 int decode_splits(int64_t cap, int64_t n_q, int64_t n_kv) {
-    int dev = 0, sms = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    const int sms = device_sms("qsa_decode_attn");
     return (int) std::max<int64_t>(1, std::min<int64_t>(max_splits(cap), sms / (n_kv * n_q)));
 }
 
