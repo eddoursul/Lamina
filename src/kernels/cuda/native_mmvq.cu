@@ -1289,16 +1289,13 @@ void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in,
     if (ncols < 2) refuse("native_quantize_q8_1_il requires 2 <= ncols <= %d", MAX_NCOLS);
     validate_pointer(x);
     validate_pointer(x_q8_1);
-    validate_il(x_il);
     validate_stream(stream);
-    const int nb = n_in / Q8K, cp = native_q8_1_il_cp(ncols);
-    auto* bm = static_cast<int8_t*>(x_il);
-    auto* pm = bm + std::size_t(nb) * 8 * cp * 4;
-    auto* dl = reinterpret_cast<float*>(pm + std::size_t(nb) * 8 * cp * 4);
+    const Q81IlView il = native_q8_1_il_view(x_il, n_in, ncols);
     const int n_total = n_in * ncols;
     const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
     native_quantize_q8_1_il_kernel<<<blocks, QUANT_THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
-        x, static_cast<BlockQ8_1*>(x_q8_1), bm, pm, dl, n_in, n_total, cp);
+        x, static_cast<BlockQ8_1*>(x_q8_1), reinterpret_cast<int8_t*>(il.bm), reinterpret_cast<int8_t*>(il.pm), il.d,
+        n_in, n_total, native_q8_1_il_cp(ncols));
     launch_check();
 }
 
@@ -1306,17 +1303,12 @@ void native_q8_1_il_from(const void* x_q8_1, void* x_il, int n_in, int ncols, vo
     validate_shape(n_in, ncols);
     if (ncols < 2) refuse("native_q8_1_il_from requires 2 <= ncols <= %d", MAX_NCOLS);
     validate_pointer(x_q8_1);
-    validate_il(x_il);
     validate_stream(stream);
-    const int nb = n_in / Q8K, cp = native_q8_1_il_cp(ncols);
-    auto* bm = static_cast<int8_t*>(x_il);
-    auto* pm = bm + std::size_t(nb) * 8 * cp * 4;
-    auto* dl = reinterpret_cast<float*>(pm + std::size_t(nb) * 8 * cp * 4);
+    const Q81IlView il = native_q8_1_il_view(x_il, n_in, ncols);
     const int n_ints = n_in / 4 * ncols;
     const unsigned blocks = unsigned((n_ints + QUANT_THREADS - 1) / QUANT_THREADS);
     native_q8_1_il_from_kernel<<<blocks, QUANT_THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const BlockQ8_1*>(x_q8_1), reinterpret_cast<int*>(bm), reinterpret_cast<int*>(pm), dl, nb, n_ints,
-        cp);
+        static_cast<const BlockQ8_1*>(x_q8_1), il.bm, il.pm, il.d, n_in / Q8K, n_ints, native_q8_1_il_cp(ncols));
     launch_check();
 }
 
