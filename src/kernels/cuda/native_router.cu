@@ -230,7 +230,6 @@ __global__ void __launch_bounds__(VR_THREADS) verify_router_kernel(VerifyRouterA
             for (int i = b * VR_THREADS + t; i < TT * a.n_embd / 4; i += n_copy * VR_THREADS)
                 reinterpret_cast<float4*>(a.x_out)[i] = reinterpret_cast<const float4*>(a.x)[i];
         }
-        __threadfence_system();   // this thread's writes before the block counts as done
     } else {
         const int row = b - n_copy;
         float acc[1][kMmvfMaxRows];
@@ -238,23 +237,26 @@ __global__ void __launch_bounds__(VR_THREADS) verify_router_kernel(VerifyRouterA
         if (t == 0)
             for (int k = 0; k < TT; ++k)
                 a.logits[(size_t) k * a.n_expert + row] = a.bias ? acc[0][k] + a.bias[row] : acc[0][k];
-        __threadfence();
     }
+    // Thread 0's release of the block's writes before its count, and the last block's acquire of the others' (the PTX
+    // memory model's patterns: a fence after the barrier orders the block's writes, as cooperative_groups' grid sync
+    // has it)
     __syncthreads();
     if (t == 0) {
+        if (b < n_copy) __threadfence_system();   // (the mapped copies: system scope)
+        else __threadfence();
         s_last = atomicAdd(a.counter, 1u) == gridDim.x - 1;
-        if (s_last) __threadfence();   // the acquire: the other blocks' logits, fenced before their counts
+        if (s_last) __threadfence();
     }
     __syncthreads();
     if (!s_last) return;
-    if (warp < TT) {
+    if (warp < TT)
         route_token<NE, K>(a.logits + (size_t) warp * a.n_expert, a.ids + warp * K, a.weights + warp * K,
                            a.ids_out != nullptr ? a.ids_out + warp * K : nullptr,
                            a.w_out != nullptr ? a.w_out + warp * K : nullptr, lane);
-        __threadfence_system();
-    }
     __syncthreads();
-    if (t == 0) {   // warp 0 routed and fenced
+    if (t == 0) {
+        __threadfence_system();   // the release of the routing warps' mapped picks and, through the counts, the copies
         *(volatile uint32_t*) a.seq = a.ring;
         *a.counter = 0u;   // for the next launch
     }

@@ -232,13 +232,16 @@ __global__ void __launch_bounds__(Gr<SH>::DTH) gr_down_split_kernel(GrMulti m, f
             if (rb < LR || has_inj) part[(s * DT + k) * NR + rb] = sum;
         },
         load_rows);
-    // the group's last block
-    __threadfence();
+    // the group's last block: thread 0's release of the block's writes (the barrier's) before its count, and its
+    // acquire of the other blocks' (the PTX memory model's patterns, as cooperative_groups' grid sync has them)
     __syncthreads();
-    if (t == 0) s_last = atomicAdd(ctr + g, 1u) == (unsigned) (DS - 1);
+    if (t == 0) {
+        __threadfence();
+        s_last = atomicAdd(ctr + g, 1u) == (unsigned) (DS - 1);
+        if (s_last) __threadfence();
+    }
     __syncthreads();
     if (!s_last) return;
-    __threadfence();
     if (t < TT * HC) {
         const int k = t / HC, cc = t - k * HC;
         float sq = 0.0f;
@@ -368,13 +371,16 @@ __global__ void __launch_bounds__(Gr<SH>::DTH) gr_down_q8_split_kernel(GrMulti m
         auto emit = [=](int k, float sum) { part[(s * DT + k) * NR + LR + g] = sum; };
         reduce_chunks<TT, 0, TT>(acc, lane, emit);
     }
-    // the group's last block
-    __threadfence();
+    // the group's last block: thread 0's release of the block's writes (the barrier's) before its count, and its
+    // acquire of the other blocks' (the PTX memory model's patterns, as cooperative_groups' grid sync has them)
     __syncthreads();
-    if (t == 0) s_last = atomicAdd(ctr + g, 1u) == (unsigned) (DS - 1);
+    if (t == 0) {
+        __threadfence();
+        s_last = atomicAdd(ctr + g, 1u) == (unsigned) (DS - 1);
+        if (s_last) __threadfence();
+    }
     __syncthreads();
     if (!s_last) return;
-    __threadfence();
     if (t < TT * HC) {
         const int k = t / HC, cc = t - k * HC;
         float sq = 0.0f;
