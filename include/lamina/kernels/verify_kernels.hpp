@@ -136,6 +136,9 @@ void argmax_rows(const float* logits, int n_rows, int n, void* scratch, int32_t*
                  float* out_val = nullptr, uint32_t* nonfinite = nullptr);
 /// *flag += 1 once the stream's earlier work is visible to the host (mapped memory).  Graph-capturable.
 void mapped_bump(uint32_t* flag, void* stream);
+/// dst row t (`cols` floats at dst + t * dst_stride) = src row t (at src + t * src_stride), for `rows` rows.
+void copy_rows(float* dst, int64_t dst_stride, const float* src, int64_t src_stride, int64_t cols, int rows,
+               void* stream);
 /// dst row t (n floats) = a row t (na floats) then b row t (n - na floats), for `rows` rows.
 void join_rows(float* dst, int64_t n, const float* a, int64_t na, const float* b, int rows, void* stream);
 /// row_top_prob over 8 blocks a row, each computing 4 of its 32 warps' sums, the row's last block adding the 32 in

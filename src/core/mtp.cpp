@@ -1160,7 +1160,7 @@ MtpPromptKv MtpDrafter::prompt_kv() {
 
 int64_t MtpDrafter::first_cell() const { return (window_ > 0 && prompt_len_ > 0) ? prompt_len_ - window_ - 64 : 0; }
 
-void MtpDrafter::set_prompt(int64_t reused, int64_t n) {
+void MtpDrafter::set_prompt(const int64_t*, int64_t reused, int64_t n) {
     prompt_len_ = n;
     const int64_t first = first_cell();
     if (first <= reused) return;
@@ -1266,8 +1266,8 @@ int MtpDrafter::draft(const Round& r, int32_t* drafts, float* probs, std::string
     int n = 1, nk = kept ? 1 : 0;
     // the chain goes on past a kept draft; draft j's K/V goes to cell p + a + j, so near the context's end it stops
     // at the last cell
-    const int chain = (int) std::min<int64_t>(r.max_drafts > 0 ? std::min(r.max_drafts, max_t_ - 1) : max_t_ - 1,
-                                              st_.max_cells - (p + a));
+    const int limit = r.lookup ? 1 : r.max_drafts > 0 ? std::min(r.max_drafts, max_t_ - 1) : max_t_ - 1;
+    const int chain = (int) std::min<int64_t>(limit, st_.max_cells - (p + a));
     for (int j = 1; j < chain && kept; ++j) {
         if (!capture_step(j, err)) return -1;
         stage_cell(chain_row(j), p + a + j);

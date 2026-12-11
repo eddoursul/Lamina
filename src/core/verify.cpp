@@ -766,6 +766,8 @@ bool Verifier::WindowRecorder::pre(int64_t l, int grp) {
     hc_read(grp, L.hc[0], pending, ver.inj2_, ver.inj_, nullptr, nullptr, nullptr);
     stamp(l, kAtMixerRead, cs);
     float* xm = ver.mixed_ + tb * N;
+    if (const int k = ver.tap_of_.empty() ? -1 : ver.tap_of_[(size_t) l]; k >= 0)   // the drafter's (set_taps)
+        copy_rows(ver.taps_ + ((size_t) tb * ver.n_taps_ + k) * N, ver.n_taps_ * N, xm, N, N, tg.end[grp] - tb, cs);
     if (!(L.qsa ? qsa(L, grp, xm) : gdn(L, grp, xm))) return false;
     stamp(l, kAtMixer, cs);
     // the FFN read, and the next layer's estimated FFN input for the prediction (set_predict)
@@ -1652,6 +1654,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return false;
     }
     return WindowRun(*this, T, pos0, err).run(tokens, pool, user, out);
+}
+
+void Verifier::set_taps(const std::vector<int64_t>& layers, float* out) {
+    before_capture("set_taps");
+    tap_of_.assign((size_t) g_->n_layers, -1);
+    for (size_t k = 0; k < layers.size(); ++k)
+        if (layers[k] >= 0 && layers[k] < g_->n_layers) tap_of_[(size_t) layers[k]] = (int) k;
+    n_taps_ = (int) layers.size();
+    taps_ = out;
 }
 
 bool Verifier::copy_logits(int T, float* out, std::string& err) const {

@@ -561,6 +561,7 @@ private:
     bool ple_block();
     bool sub_chunk(int64_t t0);
     bool hc_read(int half, int64_t t0);
+    void tap_rows(int64_t t0, int64_t P);
     bool gdn_mixer(int64_t t0);
     bool qsa_mixer(int64_t t0);
     bool router(int64_t t0);
@@ -943,6 +944,7 @@ bool Prefill::ChunkRun::sub_chunk(int64_t t0) {
         mark(half == 0 ? kPsHcRead : kPsHcFfn);
         if (!hc_read(half, t0)) return false;
         if (half == 1) break;
+        if (pf.taps != nullptr) tap_rows(t0, P);
 
         if (!(L.qsa ? qsa_mixer(t0) : gdn_mixer(t0))) return false;
         // ---- the hyper-connection write of the mixer half, with the FFN half's norm
@@ -964,6 +966,17 @@ bool Prefill::ChunkRun::sub_chunk(int64_t t0) {
         }
     }
     return router(t0);
+}
+
+// ---- the DFlash2 drafter's rows (Prefill::taps): the sub-chunk's mixer input at the positions it names
+void Prefill::ChunkRun::tap_rows(int64_t t0, int64_t P) {
+    const core::DFlashPromptTaps& tp = *pf.taps;
+    const int k = tp.tap_of(L.layer);
+    const int64_t lo = std::max(p0 + t0, tp.first), hi = std::min(p0 + t0 + P, tp.first + tp.cap);
+    if (k < 0 || lo >= hi) return;
+    const int64_t nt = (int64_t) tp.layers.size();
+    cudaMemcpy2DAsync(tp.rows + ((lo - tp.first) * nt + k) * N, (size_t) (nt * N) * 2, b.mixed_h + (lo - p0) * N,
+                      (size_t) N * 2, (size_t) N * 2, (size_t) (hi - lo), cudaMemcpyDeviceToDevice, m.cs);
 }
 
 // ---- the hyper-connection read of a half (the FFN half's norm came with the mixer's write)

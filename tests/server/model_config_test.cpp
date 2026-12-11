@@ -679,11 +679,14 @@ int main() {
               lamina::is_drafter_flag("--mtp", "7b/x.gguf") && !lamina::is_drafter_flag("--mtp", "7") &&
               !lamina::is_drafter_flag("--spec", "4") && !lamina::is_drafter_flag("--no-mtp", ""));
         const fs::path layer = dir / "layer.gguf", plain = dir / "dflash.gguf", rt = dir / "rt",
-                       dfly = dir / "model-00148-of-00148.safetensors", gone = dir / "gone.gguf";
+                       dfly = dir / "model-00148-of-00148.safetensors", gone = dir / "gone.gguf",
+                       df2 = dir / "dflash2.gguf";
         fixture::write(layer, {fixture::str("general.architecture", lamina::kDraftLayerArch)},
                        {{"draft_vocab", {4}, 0, 3}});
         fixture::write(plain, {fixture::str("general.architecture", "dflash")},
                        {{"blk.0.attn_q.weight", {4, 8}, 0, 4}});
+        fixture::write(df2, {fixture::str("general.architecture", "dflash")},
+                       {{"selector_hidden.weight", {4, 8}, 0, 4}});
         safetensors(dfly,
                     "{\"model.dfly_layers.0.input_layernorm.weight\":{\"dtype\":\"BF16\",\"shape\":[32],"
                     "\"data_offsets\":[0,64]}}",
@@ -696,7 +699,16 @@ int main() {
         CHECK(lamina::drafter_kind((dir / "dspark-old.gguf").string()) == K::DSpark &&
               lamina::drafter_kind((dir / "dspark-new.gguf").string()) == K::DSpark);
         CHECK(lamina::drafter_kind(dfly.string()) == K::DFly2 && lamina::drafter_kind(plain.string()) == K::Other &&
-              lamina::drafter_kind(mtp.string()) == K::Other && lamina::drafter_kind(gone.string()) == K::Missing);
+              lamina::drafter_kind(mtp.string()) == K::Other && lamina::drafter_kind(gone.string()) == K::Missing &&
+              lamina::drafter_kind(df2.string()) == K::DFlash2);
+        CHECK(lamina::gguf_drafter(df2.string()).read);
+        // Qwen4-35B-A3B's path takes a DFlash2 drafter beside its MTP block; another path names it
+        CHECK(lamina::drafter_mismatch("--drafter", df2.string(), {K::DraftLayer, K::DFlash2}, "Qwen4-35B-A3B",
+                                       "its MTP block")
+                  .empty());
+        CHECK(lamina::drafter_mismatch("--drafter", df2.string(), K::DSpark, "Inkling 2", "DSpark") ==
+              "--drafter " + df2.string() +
+                  " is a DFlash2 block drafter, which this path does not run: Inkling 2's drafter is DSpark");
         CHECK(lamina::drafter_mismatch("--dfly", (dir / "dspark-old.gguf").string(), K::DFly2, "Hy4-flash", "DFly2") ==
               "--dfly " + (dir / "dspark-old.gguf").string() +
                   " is Inkling 2's block drafter (DSpark), another model's: Hy4-flash's drafter is DFly2");
@@ -705,8 +717,8 @@ int main() {
         // a drafter of a kind no path runs: named before anything loads
         CHECK(lamina::drafter_mismatch("--drafter", plain.string(), K::DSpark, "Inkling 2", "DSpark") ==
               "--drafter " + plain.string() +
-                  " is a drafter this engine does not run (DFlash, architecture dflash without DSpark's table): "
-                  "Inkling 2's drafter is DSpark");
+                  " is a drafter this engine does not run (DFlash, architecture dflash without DSpark's table or "
+                  "DFlash2's selector): Inkling 2's drafter is DSpark");
         CHECK(lamina::drafter_mismatch("--drafter", gone.string(), K::DraftLayer, "Qwen3.8-Flash-Next", "its layer") ==
               "--drafter " + gone.string() + " is not there");
 

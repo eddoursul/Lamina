@@ -282,6 +282,7 @@ if(LAMINA_ENABLE_CUDA)
                           src/kernels/cuda/qsa_select.cu
                           src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/draft_proxy.cu
+                          src/kernels/cuda/dflash.cu
                           src/kernels/cuda/iq_kernels.cu
                           src/kernels/cuda/nvfp4_gemm.cu
                           src/kernels/cuda/gemm.cu
@@ -313,7 +314,7 @@ if(LAMINA_ENABLE_CUDA)
   lamina_embed(${CMAKE_CURRENT_BINARY_DIR}/embedded_profile.cpp ${CMAKE_CURRENT_SOURCE_DIR}/data/expert-profiles *.bin
                profile_file "Embedding the expert profiles")
   add_library(lamina_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp
-    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp
+    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash.cpp
     src/core/prompt_cache.cpp src/core/adaptive_tier.cpp src/core/tier_gpu.cpp src/core/arena_place.cpp
     src/core/split_head.cpp src/core/gpu_select.cpp src/core/peer_link.cpp src/core/boot_cache.cpp
     src/core/peer_rules.cpp src/core/gpu_usable.cu src/core/pack_image.cpp
@@ -586,6 +587,9 @@ if(LAMINA_ENABLE_CUDA)
   # copy_from_mapped at every count, a tail of one to three floats too, both ways (the split head's logits)
   lamina_kernel_test(mapped_copy_test tests/kernels/mapped_copy_test.cu)
   set_tests_properties(mapped_copy_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  # the DFlash2 drafter's kernels against host arithmetic of llama.cpp's graph and walk
+  lamina_kernel_test(dflash_test tests/kernels/dflash_test.cu)
+  set_tests_properties(dflash_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
   # the kernels' errors thrown to their callers (a refused argument, a launch's check), the device working after them
   lamina_kernel_test(kernel_errors_test tests/kernels/kernel_errors_test.cu LIBS lamina_prefill)
   set_tests_properties(kernel_errors_test PROPERTIES SKIP_RETURN_CODE 77)   # no device

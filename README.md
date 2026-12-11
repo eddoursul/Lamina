@@ -50,6 +50,10 @@ Load with `--drafter <file>` or the configuration line:
 
 For Flash-Next, `--drafter` does not accept other MTP formats.
 
+Qwen4-35B-A3B drafts with its file's MTP block. RadixArk's DFlash2 drafter, `dflash-Qwen4-35B-A3B-Q8_0.gguf` in
+[unsloth's repository](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), can take its place (`--drafter <file>`): up
+to 7 drafts a block, windows of 6 tokens by default.
+
 ### Video pi extension
 
 I have not found a suitable pi extension for native video support, so I made a new one [pi-watch-video](https://github.com/eddoursul/pi-watch-video).

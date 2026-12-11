@@ -139,6 +139,10 @@ public:
         host_rows_ = on;
     }
     const float* final_R_host() const { return io_.rows.h; }
+    /// The DFlash2 drafter's rows (core/dflash.hpp), after init and before capture_all: every window writes its row t's
+    /// attention input at trunk layer layers[k] (the layer's input after the hyper-connections' mix) to
+    /// out + (t * layers.size() + k) * n_embd
+    void set_taps(const std::vector<int64_t>& layers, float* out);
     /// The head's logits of the last window's first `T` tokens, T * n_vocab floats, copied to host memory `out` (the
     /// head's logits before any sampling or penalty; a split head's need `set_logits_wanted`).
     bool copy_logits(int T, float* out, std::string& err) const;
@@ -370,6 +374,9 @@ private:
     float* head_full_ = nullptr;         // T whole logits rows (a split head, when wanted)
     uint32_t hand_n_ = 0, done_n_ = 0;   // the split head's counts so far
     bool host_rows_ = false;
+    std::vector<int> tap_of_;   // set_taps: a layer's index among the drafter's taps, -1 where none
+    int n_taps_ = 0;
+    float* taps_ = nullptr;
     int32_t ahead_tok_[lamina::kernels::kVerifyMaxT] = {};   // the tokens ple_ahead read for
     Stream copy_;                                            // the copy engine's stream (DMA of missed experts)
     struct FlagSet {

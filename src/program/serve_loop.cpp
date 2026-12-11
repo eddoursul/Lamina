@@ -46,7 +46,7 @@ void hand_on_cuda_fault() {
 }   // namespace
 
 ServeLoop::Request::Request(ServeLoop& s)
-    : dr(s.ver, s.mtp, s.drive, *s.lookup, s.rounds, s.o, s.rv.eos_ids, s.rv.max_context, s.rv.adapt_every, s.use_mtp),
+    : dr(s.ver, s.drafter, s.drive, *s.lookup, s.rounds, s.o, s.rv.eos_ids, s.rv.max_context, s.rv.adapt_every),
       dprob((size_t) s.W, 0.0f) {}
 
 int ServeLoop::run() {
@@ -67,6 +67,13 @@ int ServeLoop::start() {
         return 2;
     }
     use_mtp = !rv.mtp.empty();
+    use_dflash = !rv.dflash.empty();
+    drafter = eng.drafter();
+    if (use_dflash && rv.prompt_split > 0) {   // its rows come from the main GPU's layers
+        std::fprintf(stderr, "lamina serve: --prompt-split is off: the DFlash2 drafter reads the trunk's rows on the "
+                             "main GPU\n");
+        rv.prompt_split = 0;
+    }
     if (!use_mtp && !o.dump_draft_data.empty()) {
         std::fprintf(stderr, "lamina serve: --dump-draft-data needs the draft layer (--drafter FILE)\n");
         return 2;
@@ -130,13 +137,14 @@ int ServeLoop::start() {
                      "lamina serve: Windows' VRAM budget for GPU %d watched: the expert cache gives VRAM back while "
                      "other programs need it\n",
                      rv.main_gpu);
-    if (!eng.make_verifier(ver, use_mtp)) {
+    if (!eng.make_verifier(ver)) {
         std::fprintf(stderr, "lamina serve: %s\n", err.c_str());
         return 1;
     }
     mem_mark("the verifier and the drafter's binding");
     eng.hook_verifier(ver);
     prefill.draft = use_mtp ? &mtp : nullptr;
+    prefill.taps = use_dflash ? &dflash.prompt_taps() : nullptr;
     if (!o.expert_profile_save.empty()) {
         if (drive.d.usage.empty())
             std::fprintf(stderr, "lamina serve: --expert-profile-save needs the adaptive tiers (--adapt-every and "
@@ -201,7 +209,7 @@ int ServeLoop::start() {
         // every verify window's graph and the draft layer's, captured now rather than by the first request that
         // needs each: the VRAM line below counts their instantiates and the kernels they load
         const Clock::time_point c0 = Clock::now();
-        if (!ver.capture_all(err) || (use_mtp && !mtp.capture_all(err))) {
+        if (!ver.capture_all(err) || (drafter != nullptr && !drafter->capture_all(err))) {
             std::fprintf(stderr, "lamina serve: %s\n", err.c_str());
             return 1;
         }
@@ -609,8 +617,8 @@ int ServeLoop::request(const std::string& line) {
         return 0;
     }
     ver.set_sampling(req_sp);
-    mtp.set_sampling(req_sp);            // a sampled request's drafts are kept by their chance to pass
-    rq.hist_n = req_sp.penalty_last_n;   // (kPenaltyWindow at most)
+    if (drafter != nullptr) drafter->set_sampling(req_sp);   // a sampled request's drafts: by their chance to pass
+    rq.hist_n = req_sp.penalty_last_n;                       // (kPenaltyWindow at most)
     ver.set_history(hist_rows.d, d_hist, rq.hist_n);
     req_tiers = tier_counters();
     rq.r0 = Clock::now();
@@ -632,7 +640,7 @@ int ServeLoop::request(const std::string& line) {
                 ddump.put_meta((int32_t) (p0 + t), (int32_t) rq.ids[(size_t) (p0 + t)], -1, nullptr, 0);
         };
     }
-    if (use_mtp) mtp.set_prompt(rq.reuse, rq.n);
+    if (drafter != nullptr) drafter->set_prompt(rq.ids.data(), rq.reuse, rq.n);
     // ---- the rest of the prompt, [reuse, n - 1): its batched part, the checkpoints on the way
     // (prompt_plan.hpp)
     rq.plan = plan_prompt(
@@ -815,6 +823,11 @@ int ServeLoop::prompt_part(Request& rq) {
         add_prompt_usage(drive.d.usage, prefill.routed(), g.n_expert);
         add_prompt_usage(prompt_heat, prefill.routed(), g.n_expert);   // (empty: no learned profile)
         tr("prompt done (slots refilled)");
+        // the DFlash2 drafter's context: the part's positions its first block reaches (a stopped part's are left)
+        if (use_dflash && !prefill.stopped() && !dflash.inject_prompt(rq.batched_end, err)) {
+            report(err);
+            return 1;
+        }
         if (o.prefill_profile) {
             std::fprintf(stderr,
                          "lamina serve: a batched part of %lld tokens at %lld, %.1f ms; its PLE rows "
@@ -884,7 +897,8 @@ int ServeLoop::feed_prompt(Request& rq) {
             }
             if (!ver.commit(T, err, false)) return false;   // beside the draft
             for (int i = 0; i < T; ++i) dr.outv[(size_t) i] = (int32_t) rq.ids[(size_t) (j + i + 1)];
-            if ((use_mtp && !mtp.catch_up(dr.outv.data(), j, T, err)) || !ver.wait_commit(err)) return false;
+            if ((drafter != nullptr && !drafter->catch_up(dr.outv.data(), j, T, err)) || !ver.wait_commit(err))
+                return false;
             if (rq.track) pcache->set(j, rq.ids.data() + j, T);
             j += T;
         }

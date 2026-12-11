@@ -153,8 +153,11 @@ projector) or the draft layer of another format: download the layer again with t
 drafter as `--drafter`, a config's `"drafter"`; `--mtp`, `--dspark` and `--dfly` are its earlier names.
 
 **"--drafter FILE is a drafter this engine does not run (...)".** The file is a drafter of a kind no model here
-runs (a DFlash drafter without DSpark's table, EAGLE-3, another architecture's MTP head): the line names the
-model's own drafter.
+runs (a DFlash drafter without DSpark's table or DFlash2's selector, EAGLE-3, another architecture's MTP head): the
+line names the model's own drafter.
+
+**"--drafter FILE is a DFlash2 block drafter, which this path does not run: ...".** A DFlash2 drafter (RadixArk's
+`dflash-*.gguf`) runs on Qwen4-35B-A3B alone; the line names the model's own drafter.
 
 **"this build has no kernels for its compute capability, ...".** The engine was built for other GPUs: a card added after
 the build, or a release's programs on a card other than the RTX 30, 40 and 50 series. Build again from the source

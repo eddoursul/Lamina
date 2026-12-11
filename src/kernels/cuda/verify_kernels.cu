@@ -521,6 +521,13 @@ __global__ void join_rows_kernel(float* __restrict__ dst, int64_t n, const float
         dst[t * n + i] = i < na ? a[t * na + i] : ((const volatile float*) b)[t * nb + i - na];
 }
 
+__global__ void copy_rows_kernel(float* __restrict__ dst, int64_t dst_stride, const float* __restrict__ src,
+                                 int64_t src_stride, int64_t cols) {
+    const int64_t t = blockIdx.y;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < cols; i += (int64_t) gridDim.x * blockDim.x)
+        dst[t * dst_stride + i] = src[t * src_stride + i];
+}
+
 // a row's top-probability scratch: its counter, then its 32 warps' sums
 struct TopRow {
     unsigned counter;
@@ -578,6 +585,14 @@ void mapped_bump(uint32_t* flag, void* stream) {
 void join_rows(float* dst, int64_t n, const float* a, int64_t na, const float* b, int rows, void* stream) {
     join_rows_kernel<<<dim3(128, (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(dst, n, a, na, b);
     check("join_rows");
+}
+
+void copy_rows(float* dst, int64_t dst_stride, const float* src, int64_t src_stride, int64_t cols, int rows,
+               void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    copy_rows_kernel<<<dim3((unsigned) std::min<int64_t>((cols + 255) / 256, 64), (unsigned) rows), 256, 0,
+                       (cudaStream_t) stream>>>(dst, dst_stride, src, src_stride, cols);
+    check("copy_rows");
 }
 
 void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* scratch,

@@ -142,6 +142,7 @@ private:
     lamina::core::ArenaExpertSource& arena_src = eng.arena_src;
     lamina::core::ExpertSource*& srcp = eng.srcp;
     lamina::core::MtpDrafter& mtp = eng.mtp;
+    lamina::core::DFlashDrafter& dflash = eng.dflash;
     lamina::kernels::cpu::ExpertPool& pool = *eng.pool;
     int64_t& n_vocab = eng.n_vocab;
     lamina::core::ExpertCache& xcache = eng.xcache;
@@ -158,9 +159,11 @@ private:
     std::vector<int32_t>& profile_rank = eng.profile_rank;
 
     // the session's, in the order the loop makes them
-    /// without the draft layer (said at its place in the start) the windows hold the last token alone, or prompt
-    /// lookup's drafts: the same tokens, a window each
-    bool use_mtp = false;
+    /// without a drafter (said at its place in the start) the windows hold the last token alone, or prompt lookup's
+    /// drafts: the same tokens, a window each
+    lamina::core::Drafter* drafter = nullptr;
+    bool use_mtp = false;      // the drafter is the MTP draft layer (its K/V the prompt cache's, the draft dump)
+    bool use_dflash = false;   // a DFlash2 block drafter (the trunk's rows from the batched prompt path)
     PromptPath pp;
     lamina::prefill::Prefill& prefill = pp.prefill;
     lamina::prefill::ExpertRunner& offload = pp.offload;
