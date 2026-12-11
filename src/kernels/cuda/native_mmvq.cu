@@ -1357,7 +1357,7 @@ bool il_format(int ggml_type) noexcept {
 }
 }   // namespace
 
-bool native_mmvq_il_takes(int ggml_type, int n_out, int ncols) noexcept {
+bool native_mmvq_il_takes(int ggml_type, int n_out, int ncols) {
     if (ncols < 2 || ncols > kMmvqMaxCols) return false;
     return (il_format(ggml_type) || iq_mmvq_il_supported(ggml_type)) && il_rows(ggml_type, ncols, n_out) != 0;
 }

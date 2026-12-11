@@ -117,7 +117,7 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
                     int n_out, int ncols, void* stream, bool tensor_cores = true);
 // Whether native_mmvq_il without the tensor cores runs a kernel of its own for that format, row count and column
 // count (else it is native_mmvq, and the interleaved copy is not read).
-bool native_mmvq_il_takes(int ggml_type, int n_out, int ncols) noexcept;
+bool native_mmvq_il_takes(int ggml_type, int n_out, int ncols);
 // Tests and benchmarks: every native_mmvq_il call takes `rows` a warp (0: the tables), and with `one` 1 column too;
 // rows other than 0 keep the tensor-core kernels out.
 void native_mmvq_il_tune(int rows, bool one);
