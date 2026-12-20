@@ -1,4 +1,5 @@
-// src/server/dialect.cpp - Hy4-flash's, Inkling 2's and Gemma 4's chat forms against Qwen's, ChatForm (dialect.hpp).
+// src/server/dialect.cpp - Hy4-flash's, Inkling 2's, Gemma 4's and Mistral's chat forms against Qwen's, ChatForm
+// (dialect.hpp).
 #include "dialect.hpp"
 #include "frontend.hpp"
 #include "lamina/gemma4/chat_tags.hpp"
@@ -620,10 +621,305 @@ json gemma4_kwargs(const json& kwargs) {
     return out;
 }
 
+// ---- Mistral's form
+namespace {
+constexpr std::string_view kMsThink = "[THINK]", kMsThinkEnd = "[/THINK]", kMsCalls = "[TOOL_CALLS]",
+                           kMsArgs = "[ARGS]", kMsBos = "<s>", kMsEos = "</s>";
+constexpr std::string_view kMsTags[] = {kMsThink, kMsThinkEnd, kMsCalls, kMsArgs};
+// Mistral's effort levels by Qwen's (kQwenEfforts' order)
+const char* const kMsEfforts[] = {"low", "high", "high", "max"};
+constexpr const char* kMsOwnEfforts[] = {"low", "high", "max"};
+constexpr int kHexDigits = 4;   // a \u escape's
+
+/// code point `cp` as UTF-8
+void put_utf8(uint32_t cp, std::string& out) {
+    if (cp < 0x80) {
+        out += (char) cp;
+    } else if (cp < 0x800) {
+        out += (char) (0xC0 | (cp >> 6));
+        out += (char) (0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        out += (char) (0xE0 | (cp >> 12));
+        out += (char) (0x80 | ((cp >> 6) & 0x3F));
+        out += (char) (0x80 | (cp & 0x3F));
+    } else {
+        out += (char) (0xF0 | (cp >> 18));
+        out += (char) (0x80 | ((cp >> 12) & 0x3F));
+        out += (char) (0x80 | ((cp >> 6) & 0x3F));
+        out += (char) (0x80 | (cp & 0x3F));
+    }
+}
+
+/// a JSON escape's character (after the backslash) as its text; 'u' none (its digits follow)
+std::string_view json_escape_text(char c) {
+    switch (c) {
+        case 'n': return "\n";
+        case 't': return "\t";
+        case 'r': return "\r";
+        case 'b': return "\b";
+        case 'f': return "\f";
+        case '"': return "\"";
+        case '\\': return "\\";
+        case '/': return "/";
+        default: return {};
+    }
+}
+}   // namespace
+
+MistralTranslator::Start MistralTranslator::start_of(std::string_view end, bool thinking) {
+    if (ends_with(end, kMsArgs)) return Start::kArgs;   // a forced call's opening "[TOOL_CALLS]NAME[ARGS]"
+    if (ends_with(end, kMsThink)) return Start::kThought;
+    return thinking ? Start::kMayOpen : Start::kText;
+}
+
+MistralTranslator::MistralTranslator(Start start) : st_(St::kText) {
+    switch (start) {
+        case Start::kText: break;
+        case Start::kMayOpen: st_ = St::kMayOpen; break;
+        case Start::kThought: st_ = St::kThought; break;
+        case Start::kArgs: st_ = St::kArgs; break;
+    }
+}
+
+std::string MistralTranslator::text(std::string_view s) {
+    std::string out;
+    for (size_t i = 0; i < s.size();) {
+        const std::string_view* hit = nullptr;
+        if (s[i] == '[')
+            for (const std::string_view& t : kMsTags)
+                if (s.compare(i, t.size(), t) == 0) {
+                    hit = &t;
+                    break;
+                }
+        if (hit == nullptr) {
+            ch(s[i++], out);
+            continue;
+        }
+        tag(*hit, out);
+        i += hit->size();
+    }
+    return out;
+}
+
+void MistralTranslator::open_call() {
+    st_ = St::kName;
+    buf_.clear();
+}
+
+/// the call's end, whatever of it is open closed first (a call cut short by the next one)
+void MistralTranslator::close_call(std::string& out) {
+    if (st_ == St::kName) out += kQwenCallOpen + std::string(strip(buf_)) + ">\n";
+    if (st_ == St::kValue || st_ == St::kStr || st_ == St::kRaw || st_ == St::kAfter) out += kQwenParamClose;
+    out += kQwenCallClose;
+    buf_.clear();
+    in_key_ = esc_ = raw_str_ = false;
+    hex_.clear();
+    depth_ = 0;
+    st_ = St::kText;
+}
+
+void MistralTranslator::tag(std::string_view t, std::string& out) {
+    const bool in_string = st_ == St::kStr || (st_ == St::kRaw && raw_str_) || (st_ == St::kColon && in_key_);
+    if (in_string) {   // a tag's text inside a string is the string's
+        for (const char c : t) ch(c, out);
+        return;
+    }
+    switch (st_) {
+        case St::kMayOpen:
+            if (t == kMsThink) {   // the reply's thought: the reasoning the parser reads already
+                st_ = St::kThought;
+                return;
+            }
+            out += kQwenThinkClose;
+            st_ = St::kText;
+            tag(t, out);
+            return;
+        case St::kThought:
+            if (t == kMsThinkEnd || t == kMsCalls) {
+                out += kQwenThinkClose;
+                st_ = St::kText;
+                if (t == kMsCalls) open_call();
+            }
+            return;
+        case St::kDropThought:
+            if (t == kMsThinkEnd) st_ = St::kText;
+            return;
+        case St::kText:
+            if (t == kMsCalls) open_call();
+            else if (t == kMsThink) st_ = St::kDropThought;
+            else if (t == kMsArgs) out += t;
+            return;
+        case St::kName:
+            if (t == kMsArgs) {
+                out += kQwenCallOpen + std::string(strip(buf_)) + ">\n";
+                buf_.clear();
+                st_ = St::kArgs;
+            } else if (t == kMsCalls) {   // a call without arguments, the next one after it
+                close_call(out);
+                open_call();
+            }
+            return;
+        default:   // inside a call's arguments: the next call ends it
+            if (t == kMsCalls) {
+                close_call(out);
+                open_call();
+            }
+    }
+}
+
+/// a JSON string's character, unescaped into `to`; true: its closing quote
+bool MistralTranslator::string_char(char c, std::string& to) {
+    if (!hex_.empty()) {   // "u" and the digits so far
+        hex_ += c;
+        if (hex_.size() < 1 + kHexDigits) return false;
+        const uint32_t v = (uint32_t) std::strtoul(hex_.c_str() + 1, nullptr, 16);
+        hex_.clear();
+        if (v >= 0xD800 && v < 0xDC00) {
+            high_ = v;
+        } else if (v >= 0xDC00 && v < 0xE000 && high_ != 0) {
+            put_utf8(0x10000 + ((high_ - 0xD800) << 10) + (v - 0xDC00), to);
+            high_ = 0;
+        } else {
+            put_utf8(v, to);
+            high_ = 0;
+        }
+        return false;
+    }
+    if (esc_) {
+        esc_ = false;
+        if (c == 'u') hex_ = "u";
+        else to += json_escape_text(c);
+        return false;
+    }
+    if (c == '"') return true;
+    if (c == '\\') esc_ = true;
+    else to += c;
+    return false;
+}
+
+/// a nested value's character, its JSON as it is, up to its last bracket
+void MistralTranslator::raw(char c, std::string& out) {
+    out += c;
+    if (raw_str_) {
+        if (esc_) esc_ = false;
+        else if (c == '\\') esc_ = true;
+        else if (c == '"') raw_str_ = false;
+        return;
+    }
+    if (c == '"') raw_str_ = true;
+    else if (c == '{' || c == '[') ++depth_;
+    else if ((c == '}' || c == ']') && --depth_ == 0) st_ = St::kAfter;
+}
+
+/// after a value: ',' (a key follows) or '}' (the arguments end); a scalar's characters up to them
+void MistralTranslator::after(char c, std::string& out) {
+    if (c == ',' || c == '}') {
+        out += kQwenParamClose;
+        st_ = St::kKey;
+        if (c == '}') close_call(out);
+    } else if (!is_space(c)) {
+        out += c;   // a number, a boolean or null
+    }
+}
+
+void MistralTranslator::ch(char c, std::string& out) {
+    switch (st_) {
+        case St::kText:
+        case St::kThought: out += c; return;
+        case St::kMayOpen:
+            out += kQwenThinkClose;
+            st_ = St::kText;
+            out += c;
+            return;
+        case St::kDropThought: return;
+        case St::kName: buf_ += c; return;
+        case St::kArgs:   // up to the arguments' brace
+            if (c == '{') st_ = St::kKey;
+            return;
+        case St::kKey:
+            if (c == '"') {
+                in_key_ = true;
+                buf_.clear();
+                st_ = St::kColon;   // (the key's text first: string_char while in_key_)
+            } else if (c == '}') {
+                close_call(out);
+            }
+            return;
+        case St::kColon:
+            if (in_key_) {
+                if (string_char(c, buf_)) in_key_ = false;
+                return;
+            }
+            if (c == ':') {
+                out += std::string(kParamStart) + buf_ + ">\n";
+                buf_.clear();
+                st_ = St::kValue;
+            }
+            return;
+        case St::kValue:
+            if (is_space(c)) return;
+            if (c == '"') {
+                st_ = St::kStr;
+            } else if (c == '{' || c == '[') {
+                st_ = St::kRaw;
+                depth_ = 0;
+                raw(c, out);
+            } else {
+                st_ = St::kAfter;
+                after(c, out);
+            }
+            return;
+        case St::kStr:
+            if (string_char(c, out)) st_ = St::kAfter;
+            return;
+        case St::kRaw: raw(c, out); return;
+        case St::kAfter: after(c, out); return;
+    }
+}
+
+std::string qwen_to_mistral(std::string_view s) {
+    std::string out;
+    for (size_t i = 0; i < s.size();) {
+        if (const std::optional<CallOpening> call = call_opening_at(s, i)) {
+            drop_trailing_newlines(out);   // (the blank line Qwen's form has)
+            out += std::string(kMsCalls) + call->name + std::string(kMsArgs);
+            i = call->end;
+            continue;
+        }
+        if (s.compare(i, kThinkEnd.size(), kThinkEnd) == 0) {   // the close of thinking, right after the reasoning
+            drop_trailing_newlines(out);
+            out += kMsThinkEnd;
+            i += kThinkEnd.size();
+            while (i < s.size() && s[i] == '\n') ++i;
+            continue;
+        }
+        out += s[i++];
+    }
+    return out;
+}
+
+json mistral_kwargs(const json& kwargs) {
+    json out = kwargs.is_object() ? kwargs : json::object();
+    const json& e = jget(kwargs, "reasoning_effort");
+    const std::string level = e.is_string() ? e.get<std::string>() : "";
+    const auto own = std::find(std::begin(kMsOwnEfforts), std::end(kMsOwnEfforts), level);
+    const auto qwen = std::find(std::begin(kQwenEfforts), std::end(kQwenEfforts), level);
+    if (thinking_off(kwargs)) out["reasoning_effort"] = kMsEfforts[0];
+    else if (own == std::end(kMsOwnEfforts) && qwen != std::end(kQwenEfforts))
+        out["reasoning_effort"] = kMsEfforts[qwen - std::begin(kQwenEfforts)];
+    else if (own == std::end(kMsOwnEfforts)) out.erase("reasoning_effort");   // (the template's default)
+    out.erase("enable_thinking");
+    return out;
+}
+
 // ---- the template's form
 namespace {
 /// a Gemma 4 template: it writes a call's opening
 bool is_gemma4_template(std::string_view source) { return source.find(kG4CallHead) != std::string_view::npos; }
+/// a Mistral template: it writes a call's opening and its arguments' tag
+bool is_mistral_template(std::string_view source) {
+    return source.find(kMsCalls) != std::string_view::npos && source.find(kMsArgs) != std::string_view::npos;
+}
 
 /// Qwen's form's text in its compact flavor: the close of thinking "\n</think>\n\n" as "</think>" alone
 std::string compact_think_close(std::string_view text) {
@@ -666,6 +962,8 @@ ChatForm ChatForm::of_template(std::string_view source) {
         f.blocks_ = std::move(*block_tags);
     } else if (is_gemma4_template(source)) {
         f.kind_ = Kind::kGemma4;
+    } else if (is_mistral_template(source)) {
+        f.kind_ = Kind::kMistral;
     } else {   // Qwen's: its flavor and the effort levels its template refuses, by renders of it
         const std::optional<std::string> off = probe_generation_prompt(source, {{"enable_thinking", false}});
         f.compact_ = off && ends_with(*off, std::string(kThinkStart) + std::string(kThinkEnd));
@@ -681,13 +979,14 @@ std::string ChatForm::to_model(std::string_view text, bool in_block) const {
         case Kind::kHy4: return qwen_to_hy4(text, hy4_);
         case Kind::kBlocks: return qwen_to_blocks(text, blocks_, in_block);
         case Kind::kGemma4: return qwen_to_gemma4(text);
+        case Kind::kMistral: return qwen_to_mistral(text);
         case Kind::kQwen: break;
     }
     return compact_ ? compact_think_close(text) : std::string(text);
 }
 
 std::string ChatForm::to_parser(std::string_view text) const {
-    // Hy4's and Gemma 4's replies reach the parser in Qwen's form already (Pieces)
+    // Hy4's, Gemma 4's and Mistral's replies reach the parser in Qwen's form already (Pieces)
     if (kind_ == Kind::kBlocks) return blocks_control(qwen_to_blocks(text, blocks_, false), blocks_);
     return std::string(text);
 }
@@ -696,15 +995,23 @@ std::string ChatForm::qwen_text(std::string_view text) const {
     switch (kind_) {
         case Kind::kHy4: return TagTranslator(hy4_).text(text);
         case Kind::kGemma4: return Gemma4Translator().text(text);
+        case Kind::kMistral: return MistralTranslator().text(text);
         case Kind::kBlocks:
         case Kind::kQwen: break;
     }
     return std::string(text);
 }
 
+json ChatForm::template_tokens() const {
+    if (kind_ == Kind::kGemma4) return {{"bos_token", std::string(g4::kBos)}};
+    if (kind_ == Kind::kMistral) return {{"bos_token", std::string(kMsBos)}, {"eos_token", std::string(kMsEos)}};
+    return json::object();
+}
+
 std::vector<std::string_view> ChatForm::stop_texts() const {
     if (kind_ == Kind::kGemma4)
         return std::vector<std::string_view>(std::begin(g4::kReplyEnds), std::end(g4::kReplyEnds));
+    if (kind_ == Kind::kMistral) return {};   // (its end of text the GGUF's eos)
     return {kImEnd, kEndOfText};
 }
 
@@ -713,6 +1020,7 @@ json ChatForm::kwargs(const json& kwargs) const {
         case Kind::kHy4: return hy4_kwargs(kwargs);
         case Kind::kBlocks: return block_kwargs(kwargs);
         case Kind::kGemma4: return gemma4_kwargs(kwargs);
+        case Kind::kMistral: return mistral_kwargs(kwargs);
         case Kind::kQwen: break;
     }
     return qwen_kwargs(kwargs, refused_);
@@ -725,6 +1033,7 @@ ChatForm::MediaTags ChatForm::media_tags() const {
         case Kind::kBlocks: return {blocks_.image, blocks_.image_pad, "", ""};
         case Kind::kGemma4:
             return {std::string(g4::kImageStart), std::string(g4::kImagePad), "", std::string(g4::kImageEnd)};
+        case Kind::kMistral: return {};   // (no place the server fills: its pictures are Pixtral's rows)
         case Kind::kQwen: break;
     }
     return {kQwenVisionStart, kQwenImagePad, kQwenVideoPad, ""};
@@ -757,6 +1066,7 @@ std::optional<bool> ChatForm::thinks_after(std::string_view last_piece) const {
         case Kind::kGemma4:
             if (last_piece == g4::kChannelClose || last_piece == g4::kResponseClose) return false;
             break;
+        case Kind::kMistral: return last_piece != kMsThinkEnd;   // (every effort level thinks)
         case Kind::kBlocks:
         case Kind::kQwen: break;
     }
@@ -767,6 +1077,7 @@ ChatForm::Pieces::Pieces(const ChatForm& form, std::string_view prompt_end, bool
     : kind_(form.kind_), blocks_(form.blocks()) {
     if (kind_ == Kind::kHy4) hy4_.emplace(form.hy4_);
     if (kind_ == Kind::kGemma4) gemma4_.emplace(Gemma4Translator::start_of(prompt_end, thinking));
+    if (kind_ == Kind::kMistral) mistral_.emplace(MistralTranslator::start_of(prompt_end, thinking));
 }
 
 std::string ChatForm::Pieces::piece(std::string_view s) {
@@ -774,6 +1085,7 @@ std::string ChatForm::Pieces::piece(std::string_view s) {
         case Kind::kHy4: return hy4_->piece(s);
         case Kind::kBlocks: return block_piece(s, *blocks_);
         case Kind::kGemma4: return gemma4_->text(s);
+        case Kind::kMistral: return mistral_->text(s);
         case Kind::kQwen: break;
     }
     return std::string(s);

@@ -148,15 +148,18 @@ json function_tools(const json& tools) {
     return out;
 }
 
-/// Gemma 4's template run as llama.cpp runs it: it reads each tool's "function" and the bos_token llama.cpp gives
-/// every template; a render that ends a turn with a generation prompt asked gets the model's turn (llama.cpp's gemma4
-/// parser's fix-up)
-std::string run_gemma4_template(const jinja::program& prog, const std::string& source, const json& messages,
-                                const json& tools, bool add_generation_prompt, const json& kwargs) {
+/// A template run as llama.cpp runs it (Gemma 4's, Mistral's: ChatForm::template_tokens): it reads each tool's
+/// "function" and the special tokens llama.cpp gives every template; Gemma 4's render that ends a turn with a
+/// generation prompt asked gets the model's turn (llama.cpp's gemma4 parser's fix-up)
+std::string run_llama_template(const jinja::program& prog, const std::string& source, const json& messages,
+                               const json& tools, bool add_generation_prompt, const json& kwargs,
+                               const ChatForm& form) {
     json kw = kwargs.is_object() ? kwargs : json::object();
-    if (!kw.contains("bos_token")) kw["bos_token"] = std::string(gemma4::kBos);
+    const json tokens = form.template_tokens();
+    for (auto it = tokens.begin(); it != tokens.end(); ++it)
+        if (!kw.contains(it.key())) kw[it.key()] = it.value();
     std::string out = run_template(prog, source, messages, function_tools(tools), add_generation_prompt, kw);
-    if (add_generation_prompt && ends_with(out, std::string(gemma4::kTurnClose) + "\n"))
+    if (form.gemma4() && add_generation_prompt && ends_with(out, std::string(gemma4::kTurnClose) + "\n"))
         out += std::string(gemma4::kTurnOpen) + "model\n";
     return out;
 }
@@ -188,8 +191,9 @@ std::string ChatTemplate::render(const json& messages, const json& tools, bool a
         if (!drop) msgs.push_back(m);
     }
     try {
-        if (!form_.gemma4()) return run_template(*prog_, source_, msgs, tools, add_generation_prompt, kwargs);
-        return run_gemma4_template(*prog_, source_, msgs, tools, add_generation_prompt, kwargs);
+        if (form_.template_tokens().empty())
+            return run_template(*prog_, source_, msgs, tools, add_generation_prompt, kwargs);
+        return run_llama_template(*prog_, source_, msgs, tools, add_generation_prompt, kwargs, form_);
     } catch (const std::exception& e) {
         // the template refused the request (raise_exception, e.g. "No messages provided."): a 400 with its message;
         // any other error is the template's own (the server's 500)
@@ -290,10 +294,9 @@ json ChatTemplate::detect_caps() const {
          {{"role", "assistant"}, {"content", "lamina_caps_answer"}, {"reasoning_content", "lamina_caps_reasoning"}},
          user});
     auto has = [&](const std::string& s, std::string_view x) { return s.find(x) != std::string::npos; };
+    const bool calls_unseen = form_.blocks() != nullptr || form_.gemma4() || form_.mistral();   // (in their prompt)
     return {{"supports_tools", has(tool_prompt, "lamina_caps_call_0") && has(tool_prompt, "lamina_caps_description") &&
-                                   (form_.blocks() != nullptr || form_.gemma4() ||   // (forms that show no call in
-                                                                                     // their prompt)
-                                    (has(tool_prompt, kCallStart) && has(tool_prompt, kFuncStart)))},
+                                   (calls_unseen || (has(tool_prompt, kCallStart) && has(tool_prompt, kFuncStart)))},
             {"supports_tool_calls", calls_supported(1)},
             {"supports_system_role",
              has(render_probe(json::array({{{"role", "system"}, {"content", "lamina_caps_system"}}, user})),
