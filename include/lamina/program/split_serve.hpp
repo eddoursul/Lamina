@@ -6,8 +6,8 @@
 //   kDrafts (it drafts: drafted() and Window), kPictures (it reads pictures: vision, img);
 //   m (its Model: g.n_vocab, end_ids, image_pad), ctx, tmax, pos, seq, st, logits, drafts, logit_bias,
 //   logits_held, held_logits, end_logits;
-//   reset(), feed(), host_logits(), pick_next(), step(), state_bytes(), state_out(), state_in(), kv_bytes(),
-//   kv_range(), kv_pack().
+//   reset(), feed(), host_logits(), pick_next(), step(), state_bytes(), state_out(), state_in(), states_copy() (the
+//   state's copy queued on the cards' streams, not waited for: the end of it), kv_bytes(), kv_range(), kv_pack().
 #pragma once
 
 #include "lamina/artifact/model_family.hpp"
@@ -15,6 +15,7 @@
 #include "lamina/core/layer_split.hpp"
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/core/run_owned.hpp"
+#include "lamina/core/state_copy.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "lamina/program/head_sampler.hpp"
 #include "lamina/program/sampling.hpp"
@@ -285,7 +286,11 @@ template <class E> struct SplitServe {
             const int64_t at = (int64_t) r.reuse + d;
             if (cache && d < r.fresh && at % copt.every < e.tmax) {   // a checkpoint at each `every` cells of a read
                 note(at);
-                cache->checkpoint(at);
+                // its copies queued behind the chunk into a pinned buffer, which the read's end waits for: the cards
+                // go on with the next chunks (none to give: copied now, every card's work done first)
+                auto* buf = static_cast<uint8_t*>(cache->prepare());
+                if (buf != nullptr) lamina::core::end_logits_out(e.states_copy(buf, true), nullptr, e.m->g.n_vocab);
+                cache->checkpoint(at, buf);
             }
             return !in->stop.load();
         });

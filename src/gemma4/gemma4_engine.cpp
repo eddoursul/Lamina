@@ -469,7 +469,7 @@ uint64_t Engine::state_bytes() const {
     return b + (uint64_t) m->g.n_embd * sizeof(float) + lamina::core::end_logits_bytes(m->g.n_vocab);
 }
 
-uint8_t* Engine::rings_copy(uint8_t* host, bool to_host) {
+uint8_t* Engine::states_copy(uint8_t* host, bool to_host) {
     const cudaMemcpyKind kind = to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
     const auto copy = [&](void* cells_at, size_t n) {
         CK(to_host ? cudaMemcpyAsync(host, cells_at, n, kind, st) : cudaMemcpyAsync(cells_at, host, n, kind, st));
@@ -489,14 +489,14 @@ uint8_t* Engine::rings_copy(uint8_t* host, bool to_host) {
 }
 
 bool Engine::state_out(uint8_t* host) {
-    uint8_t* const end = rings_copy(host, true);
+    uint8_t* const end = states_copy(host, true);
     if (!sync_cards()) throw lamina::core::Fatal{1};
     lamina::core::end_logits_out(end, end_logits, m->g.n_vocab);
     return true;
 }
 
 bool Engine::state_in(int64_t p_at, const uint8_t* host) {
-    const uint8_t* const end = rings_copy(const_cast<uint8_t*>(host), false);   // (read alone)
+    const uint8_t* const end = states_copy(const_cast<uint8_t*>(host), false);   // (read alone)
     logits_held = lamina::core::end_logits_in(end, m->g.n_vocab, held_logits);
     if (!sync_cards()) throw lamina::core::Fatal{1};
     pos = p_at;
