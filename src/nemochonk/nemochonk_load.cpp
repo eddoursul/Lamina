@@ -113,7 +113,7 @@ bool experts(Loader& L, const Geometry& g, int64_t l, Layer& y, std::string& err
             std::memset(stage + y.gl.bytes, 0, y.stride - y.gl.bytes);
             return true;
         },
-        "NemoChonk's experts", err);
+        "Mistral 5 Nano's experts", err);
 }
 
 /// The embedding in pinned RAM the GPU maps: a forward reads a row a token (3.3 KiB) across the bus, and its 0.8 GiB
@@ -255,7 +255,7 @@ bool load(const std::string& path, Model& m, const Placement& where, std::string
         stage_bytes[(size_t) s] += L.bytes - before;
     }
     m.embd_row = K::iq_row_bytes(m.embd.type, g.n_embd);
-    if (!L.send("NemoChonk's weights", err)) return false;
+    if (!L.send("Mistral 5 Nano's weights", err)) return false;
     L.drop_ahead();
     for (int64_t l = 0; l < (int64_t) m.layers.size(); ++l) {   // a layer's experts in host memory at a time
         if (!g.moe(l)) continue;

@@ -35,12 +35,14 @@ int parse_args(int argc, char** argv, Args& o) {
         auto next = [&] { return lamina::program::flag_value(argc, argv, i); };
         if (a == "--native" || a == "--model") o.model = next();
         else if (o.split.parse(a, next) || o.gen.parse(a, next)) {
-        } else if (a == "--prefill") o.prefill = std::max(0, std::atoi(next()));
-        else if (a == "--serve") o.serve = true;
+        } else if (a == "--prefill") {   // (auto: the default)
+            const std::string v = next();
+            o.prefill = v == "auto" ? kPrefillRows : std::max(0, std::atoi(v.c_str()));
+        } else if (a == "--serve") o.serve = true;
         else if (a == "--no-graph") o.graphs = false;
         else if (o.copt.parse(a, [&] { return std::string(next()); }, false)) {
         } else {
-            std::fprintf(stderr, "lamina: NemoChonk's path does not take %s\n", a.c_str());
+            std::fprintf(stderr, "lamina: Mistral 5 Nano's path does not take %s\n", a.c_str());
             return 2;
         }
     }
