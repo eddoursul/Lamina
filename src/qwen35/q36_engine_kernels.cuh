@@ -366,10 +366,6 @@ __global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl
 
 /// *p = v (a position for the stream's next kernels, without the pinned staging a later chunk would reuse)
 __global__ void k_set_i32(int32_t* p, int32_t v) { *p = v; }
-/// A draft pick past the head's first n0 rows: a gathered row, its token's id
-__global__ void k_pick_tail(int32_t* pick, int n0, const int32_t* ids) {
-    if (*pick >= n0) *pick = ids[*pick - n0];
-}
 
 /// The probability of the largest of n logits under their softmax, 1 / sum(exp(l - max)): one block (blockDim a
 /// multiple of 32, up to 1024)

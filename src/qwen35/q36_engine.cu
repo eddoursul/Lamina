@@ -631,59 +631,36 @@ void Engine::head_rows(const float* hn, int n, float* lg, int32_t* pk) {
     k_argmax<<<dim3(1, n), kThreads, 0, st>>>(lg, kArgBlocks, pk, amv, ami, true);
 }
 
-bool Engine::in_drafts(int32_t t) const {
-    return draft_n <= 0 || draft_n >= m->g.n_vocab || t < draft_n ||
-           std::binary_search(m->special_ids.begin(), m->special_ids.end(), t);
-}
-
-void Engine::note_text(const std::vector<int32_t>& text) {
-    since_out = kWideSpan;
-    for (size_t i = text.size() > (size_t) kWideSpan ? text.size() - kWideSpan : 0; i < text.size(); ++i)
-        note_token(text[i]);
-}
-
 void Engine::draft_tail() {
-    const Mat& hd = m->head;
-    std::vector<int32_t> extra;
-    for (const int32_t t : m->special_ids)
-        if (t >= draft_n && t < hd.n_out) extra.push_back(t);
-    int elems = 0, bytes = 0;
-    if (draft_n <= 0 || draft_n >= hd.n_out || extra.empty() ||
-        !lamina::block_geometry((uint32_t) hd.type, elems, bytes) || hd.n_in % elems != 0)
-        return;
-    const int64_t row = (int64_t) (hd.n_in / elems) * bytes;
     on();
-    dtail_ids = lamina::core::dalloc<int32_t>(extra.size());
-    CK(cudaMemcpy(dtail_ids, extra.data(), extra.size() * 4, cudaMemcpyHostToDevice));
-    uint8_t* rows = lamina::core::dalloc<uint8_t>((size_t) extra.size() * (size_t) row);
-    lamina::kernels::gather_rows(hd.d, row, dtail_ids, (int64_t) extra.size(), rows, st);
-    CK(cudaStreamSynchronize(st));
-    dtail = hd;
-    dtail.d = rows;
-    dtail.n_out = (int) extra.size();
+    const lamina::core::DraftTail t = lamina::core::gather_draft_tail(m->head, vocab.tail, st);
+    if (t.rows.d == nullptr) return;
+    dtail = m->head;
+    static_cast<lamina::core::Mat&>(dtail) = t.rows;
     dtail.lora = nullptr;
+    dtail_ids = t.ids;
 }
 
 void Engine::head_draft(const float* hn) {
     const auto& g = m->g;
     const int N = (int) g.n_embd;
     const Mat& hd = m->head;
-    if (draft_wide || draft_n <= 0 || draft_n >= g.n_vocab) {
+    if (draft_wide || vocab.n <= 0) {
         head_rows(hn, 1, logits_m, pick_m);
         if (draft_min_p > 0.f) k_pmax<<<1, 1024, 0, st>>>(logits_m, (int) g.n_vocab, p_draft);
         return;
     }
     quant(hn, N, 1, q8);
-    Mat sub = hd;   // the head's first draft_n rows: the matrix is row-major, so they are its first bytes
-    sub.n_out = draft_n;
+    Mat sub = hd;   // the head's first vocab.n rows: the matrix is row-major, so they are its first bytes
+    sub.n_out = vocab.n;
     mmq(sub, q8, logits_m, 1);
-    lora_site(hn, nullptr, N, N, 1, {{hd.lora, logits_m, draft_n, draft_n}});   // (B's first draft_n rows)
+    lora_site(hn, nullptr, N, N, 1, {{hd.lora, logits_m, vocab.n, vocab.n}});   // (B's first vocab.n rows)
     // the special tokens' rows after them (no adapter pairs), a pick there to its token's id
-    const int n = draft_n + (dtail.d != nullptr ? dtail.n_out : 0);
-    if (dtail.d != nullptr) mmq(dtail, q8, logits_m + draft_n, 1);
+    const int n = vocab.n + (dtail.d != nullptr ? dtail.n_out : 0);
+    if (dtail.d != nullptr) mmq(dtail, q8, logits_m + vocab.n, 1);
     k_argmax<<<dim3(kArgBlocks, 1), kThreads, 0, st>>>(logits_m, n, pick_m, amv, ami, false);
     k_argmax<<<dim3(1, 1), kThreads, 0, st>>>(logits_m, kArgBlocks, pick_m, amv, ami, true);
-    if (dtail.d != nullptr) k_pick_tail<<<1, 1, 0, st>>>(pick_m, draft_n, dtail_ids);
+    if (dtail.d != nullptr) lamina::kernels::pick_tail(pick_m, vocab.n, dtail_ids, st);
     if (draft_min_p > 0.f) k_pmax<<<1, 1024, 0, st>>>(logits_m, n, p_draft);
 }
 
