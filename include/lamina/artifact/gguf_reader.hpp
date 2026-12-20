@@ -1298,11 +1298,43 @@ inline std::string check_architecture_gemma4(const GgufFile& f) {
     return {};
 }
 
+/// NemoChonk's keys, present and of their types; the shapes and the rest are lamina/nemochonk/geometry.hpp's
+/// (nemochonk::read_geometry).
+inline std::string check_architecture_nemochonk(const GgufFile& f) {
+    const std::string a = "nemochonk.";
+    static const char* const nums[] = {
+        "block_count",
+        "embedding_length",
+        "context_length",
+        "attention.head_count",
+        "attention.key_length",
+        "attention.value_length",
+        "attention.indexer.head_count",
+        "attention.indexer.key_length",
+        "attention.indexer.top_k",
+        "ssm.group_count",
+        "ssm.state_size",
+        "ssm.inner_size",
+        "ssm.conv_kernel",
+        "hyper_connection.count",
+        "expert_count",
+        "expert_used_count",
+        "moe_latent_size",
+    };
+    static const char* const reals[] = {"attention.layer_norm_rms_epsilon", "attention.layer_norm_epsilon",
+                                        "expert_weights_scale"};
+    if (std::string e = detail::check_keys(f, a, nums, reals); !e.empty()) return e;
+    for (const char* k : {"attention.head_count_kv", "feed_forward_length", "expert_feed_forward_length"})
+        if (!f.get(a + k)) return "missing " + a + k;
+    return {};
+}
+
 /// The architecture guard: "" when the engine can read the model whose metadata shard is `f`, else the first problem.
 /// Qwen3.8-Flash-Next (qwen4exp) is read and checked against the shape the kernels are compiled for; Qwen3.6-35B-A3B
 /// (qwen35moe) and Qwen3.8-27B (qwen35) must carry every key their geometry is read from (core::geometry_from_gguf),
-/// Hy4-flash, Inkling 2 and Gemma 4 the keys their paths read (check_architecture_hy4, check_architecture_inkling2,
-/// check_architecture_gemma4); in every family an end-of-text token id is an integer.
+/// Hy4-flash, Inkling 2, Gemma 4 and NemoChonk the keys their paths read (check_architecture_hy4,
+/// check_architecture_inkling2, check_architecture_gemma4, check_architecture_nemochonk); in every family an
+/// end-of-text token id is an integer.
 inline std::string check_architecture(const GgufFile& f) {
     const MetaValue* arch = f.get("general.architecture");
     if (!arch) return "missing general.architecture";
@@ -1315,6 +1347,7 @@ inline std::string check_architecture(const GgufFile& f) {
     if (family == ModelFamily::HyV4Flash) return check_architecture_hy4(f);
     if (family == ModelFamily::Inkling2) return check_architecture_inkling2(f);
     if (family == ModelFamily::Gemma4) return check_architecture_gemma4(f);
+    if (family == ModelFamily::NemoChonk) return check_architecture_nemochonk(f);
     core::ModelGeometry g;   // anything else is refused by name by read_geometry
     std::string err = read_geometry(f, g);
     if (err.empty()) err = geometry_unsupported(g);

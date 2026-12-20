@@ -921,16 +921,16 @@ int main() {
         g4.arch = "gemma4";
         g4.name = "g";
         g4.context = 262144;
-        g4.full_query_width = 8192;
+        g4.card_cell_bytes = 1024;   // (a query width of 8,192)
         g4.draft_from = 4;
         for (int l = 0; l < 6; ++l) {   // a full layer after five window layers
             g4.layer_bytes.push_back(1ull << 30);
             g4.layer_cell_bytes.push_back(l == 5 ? 8192 : 0);
-            g4.layer_ring_bytes.push_back(l == 5 ? 0 : 1ull << 20);
+            g4.layer_state_bytes.push_back(l == 5 ? 0 : 1ull << 20);
         }
         g4.bytes = 7ull << 30;
         g4.cell_bytes_fp16 = 8192;
-        g4.ring_bytes = 5ull << 20;
+        g4.state_bytes = 5ull << 20;
         const std::vector<lamina::GpuInfo> one = {gpu(1, "RTX 3090", "GPU-a", 24576, 86, false)};
         auto drafts = [&](json a) {
             const json c{
@@ -983,6 +983,24 @@ int main() {
         small.one_card = true;   // (on its card, the context past what the card's room holds)
         out = report(small, {"--max-context", "2000000"}, st);
         CHECK(st.size() == 1 && st[0].rfind("--max-context 2000000 is past the about", 0) == 0);
+
+        // NemoChonk: its split planned at the longest context it holds, the embedding in RAM, its MTP block unread
+        lamina::ModelFacts nc = sized(5ull << 30);
+        nc.arch = "nemochonk";
+        nc.context = 1048576;
+        nc.draft_from = -1;
+        nc.host_bytes = 1ull << 30;
+        nc.unread_bytes = 1ull << 30;
+        nc.bytes += nc.unread_bytes;
+        nc.card_cell_bytes = 256;
+        out = report(nc, json::array(), st);
+        CHECK(out.find("  RAM: the embedding, 1.0 GiB, pinned") != std::string::npos &&
+              out.find("the last with the head; K and V for about") != std::string::npos &&
+              out.find("  drafts: none (the engine drafts no tokens") != std::string::npos && st.empty());
+        // its context then: more than the 32,768 cells Gemma 4's plan keeps room for, the cards' rooms past the
+        // layers' weights and states
+        const size_t ctx_at = out.find("  context: about ");
+        CHECK(ctx_at != std::string::npos && std::atof(out.c_str() + ctx_at + 17) > 32.0);
     }
 
     {   // lamina check on Inkling 2: a made-up file's facts (no file: nothing beside it is found) on made-up cards

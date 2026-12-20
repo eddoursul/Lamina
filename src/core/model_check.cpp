@@ -29,6 +29,8 @@
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_router.hpp"
 #include "lamina/kernels/ngram.hpp"
+#include "lamina/nemochonk/geometry.hpp"
+#include "lamina/nemochonk/kernel_limits.hpp"
 #include "lamina/platform/cpu_arch.hpp"
 
 #include "ggml.h"
@@ -504,16 +506,16 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
 }
 
 namespace {
-/// Whether Gemma 4's path multiplies by a dense matrix of `type`: the native MMVQ's formats (q8_1 activations), F16
-/// and BF16 (float activations)
-bool gemma4_matrix_type(int type) {
+/// Whether the paths that hold every weight in VRAM (Gemma 4, NemoChonk: prefill/products.hpp) multiply by a dense
+/// matrix of `type`: the native MMVQ's formats (q8_1 activations), F16 and BF16 (float activations)
+bool card_matrix_type(int type) {
     return K::native_mmvq_supported(type) || type == GgmlType::F16 || type == GgmlType::BF16;
 }
 
-/// Gemma 4's dense matrices (gemma4_matrix_type)
-std::string gemma4_matrix_problem(const std::string& name, const TensorInfo& t) {
-    return gemma4_matrix_type((int) t.type) ? std::string()
-                                            : name + " is " + t.type_name() + ", which Gemma 4's products do not take";
+/// Their dense matrices (card_matrix_type)
+std::string card_matrix_problem(const std::string& name, const TensorInfo& t) {
+    return card_matrix_type((int) t.type) ? std::string()
+                                          : name + " is " + t.type_name() + ", which the engine's products do not take";
 }
 }   // namespace
 
@@ -526,9 +528,9 @@ std::string gemma4_file_problem(const GgufModel& m) {
     // head's too), the experts' blobs
     FirstProblem fp(m);
     auto f32 = [&](const std::string& name) { fp.need(name, floats_problem); };
-    auto mat = [&](const std::string& name) { fp.need(name, gemma4_matrix_problem); };
+    auto mat = [&](const std::string& name) { fp.need(name, card_matrix_problem); };
     if (const TensorInfo* t = fp.find("token_embd.weight");
-        t && (!K::iq_embed_supported((int) t->type, g.n_embd) || !gemma4_matrix_type((int) t->type)))
+        t && (!K::iq_embed_supported((int) t->type, g.n_embd) || !card_matrix_type((int) t->type)))
         return std::string("token_embd.weight is ") + t->type_name() + " with rows of " + std::to_string(g.n_embd) +
                " values, which the embedding and the head do not read";
     f32("output_norm.weight");
@@ -590,7 +592,7 @@ std::string gemma4_drafter_problem(const GgufModel& d, const gemma4::Geometry& g
     if (!e.empty()) return d.meta().path() + ": " + e;
     // each matrix as load_drafter reads it (gemma4_load.cpp)
     FirstProblem fp(d);
-    auto mat = [&](const std::string& name) { fp.need(name, gemma4_matrix_problem); };
+    auto mat = [&](const std::string& name) { fp.need(name, card_matrix_problem); };
     for (const char* n : {"nextn.pre_projection.weight", "nextn.post_projection.weight", "token_embd.weight"}) mat(n);
     for (int64_t l = 0; l < dg.n_layers && fp.ok(); ++l)
         for (const char* n :
@@ -784,6 +786,45 @@ std::string ple_table_problem(const std::string& path) {
     return {};
 }
 
+std::string nemochonk_file_problem(const GgufModel& m) {
+    nemochonk::Geometry g;
+    if (std::string e = nemochonk::read_geometry(m.meta(), g); !e.empty()) return e;
+    if (std::string e = nemochonk::check_layout(m, g); !e.empty()) return e;
+    if (std::string e = nemochonk::kernel_limits(g); !e.empty()) return m.meta().path() + ": " + e;
+    // each tensor as load() reads it (nemochonk_load.cpp): floats, the products' matrices, the embedding's rows, the
+    // experts' blobs; the MTP block's (past the trunk) are not read
+    FirstProblem fp(m);
+    if (const TensorInfo* t = fp.find("token_embd.weight"); t && !K::iq_embed_supported((int) t->type, g.n_embd))
+        return std::string("token_embd.weight is ") + t->type_name() + " with rows of " + std::to_string(g.n_embd) +
+               " values, which the embedding does not read";
+    // the matrices on the products, the rest as floats (the conv's taps, the router, the hyper-connections' weights)
+    auto floats = [](const std::string& n, const TensorInfo& t) {
+        return t.rows() <= 1 || n.find("ssm_conv1d") != std::string::npos ||
+               n.find("ffn_gate_inp") != std::string::npos || n.find("hc_") != std::string::npos;
+    };
+    for (size_t si = 0; si < m.size() && fp.ok(); ++si)
+        for (const TensorInfo& t : m.shard(si).tensors()) {
+            const std::string& n = t.name;
+            if (n == "token_embd.weight" || n.ends_with("_exps.weight") || block_layer(n) >= g.n_layers)
+                continue;   // (the experts: below)
+            fp.need(n, floats(n, t) ? floats_problem : card_matrix_problem);
+        }
+    for (int64_t l = 0; l < g.n_layers && fp.ok(); ++l) {
+        if (!g.moe(l)) continue;
+        const std::string at = "blk." + std::to_string(l), p = at + ".";
+        const TensorInfo* tu = fp.find(p + "ffn_up_exps.weight");
+        const TensorInfo* td = fp.find(p + "ffn_down_exps.weight");
+        if (!tu || !td) break;
+        // (MXFP4 too, whose FP4 tensor-core activations need no row scales; not NVFP4, which needs them, nor BF16)
+        if (tu->type == GgmlType::NVFP4 || td->type == GgmlType::NVFP4 ||
+            !K::native_expert_supported((int) tu->type, (int) td->type, g.n_latent, g.n_ff_exp[(size_t) l], true) ||
+            tu->type == GgmlType::BF16 || td->type == GgmlType::BF16)
+            return at + ": experts of " + tu->type_name() + " up and " + td->type_name() +
+                   " down rows, which the expert kernels do not read at this geometry";
+    }
+    return fp.ok() ? std::string() : fp.problem();
+}
+
 std::string model_file_problem(const std::string& path, const FileCheckOptions& o) {
     try {
         const std::vector<std::string> shards = gguf_split_paths(path, !o.ple_gguf.empty());
@@ -799,6 +840,7 @@ std::string model_file_problem(const std::string& path, const FileCheckOptions& 
             case ModelFamily::HyV4Flash: return hy4_file_problem(GgufModel(shards), o);
             case ModelFamily::Inkling2: return inkling2_file_problem(GgufModel(shards), o);
             case ModelFamily::Gemma4: return gemma4_file_problem(GgufModel(shards));
+            case ModelFamily::NemoChonk: return nemochonk_file_problem(GgufModel(shards));
             default: return flash_file_problem(shards, o);
         }
     } catch (const std::exception& e) {

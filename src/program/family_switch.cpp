@@ -1,8 +1,8 @@
 // src/program/family_switch.cpp - lamina-engine's family switch: the command line read for its model file's family
 // (the GGUF header read once), and a file of Qwen3.6-35B-A3B or Qwen3.8-27B (src/qwen35), Hy4-flash (src/hy4),
-// Inkling 2 (src/inkling2) or Gemma 4 (src/gemma4) handed to that path, the --gpu cards written as the path's own
-// flags; Qwen3.8-Flash-Next's file, or one not readable here (its own parse says why), stays with generate.cpp's
-// engine.
+// Inkling 2 (src/inkling2), Gemma 4 (src/gemma4) or NemoChonk (src/nemochonk) handed to that path, the --gpu cards
+// written as the path's own flags; Qwen3.8-Flash-Next's file, or one not readable here (its own parse says why), stays
+// with generate.cpp's engine.
 #include "family_switch.hpp"
 
 #if defined(LAMINA_HAVE_QWEN35)
@@ -20,6 +20,9 @@
 #endif
 #if defined(LAMINA_HAVE_GEMMA4)
 #include "lamina/gemma4/engine.hpp"
+#endif
+#if defined(LAMINA_HAVE_NEMOCHONK)
+#include "lamina/nemochonk/engine.hpp"
 #endif
 
 #include <cuda_runtime.h>
@@ -68,7 +71,8 @@ struct SwitchLine {
     bool hy4() const { return family == lamina::ModelFamily::HyV4Flash; }
     bool inkling2() const { return family == lamina::ModelFamily::Inkling2; }
     bool gemma4() const { return family == lamina::ModelFamily::Gemma4; }
-    bool own_path() const { return qwen35() || hy4() || inkling2() || gemma4(); }
+    bool nemochonk() const { return family == lamina::ModelFamily::NemoChonk; }
+    bool own_path() const { return qwen35() || hy4() || inkling2() || gemma4() || nemochonk(); }
 };
 SwitchLine switch_line(int argc, char** argv) {
     SwitchLine q;
@@ -370,12 +374,12 @@ int inkling2_switch(SwitchLine& q) {
 }
 #endif
 
-#if defined(LAMINA_HAVE_GEMMA4)
-/// Gemma 4's switch: the exit code of src/gemma4's path, run on --main-gpu (the first --gpu card's), made current
-/// before its first CUDA call; the other cards (`auto`: every other usable GPU) are the GPUs a layer split may add
-/// (--stage-gpus, the first card's included, in order), each card's reserve= as --stage-reserve-mib (add_stages, as
-/// the qwen35 path's)
-int gemma4_switch(SwitchLine& q) {
+#if defined(LAMINA_HAVE_GEMMA4) || defined(LAMINA_HAVE_NEMOCHONK)
+/// The switch of a path that splits its layers over GPUs (Gemma 4's, NemoChonk's): the exit code of its `run`, run on
+/// --main-gpu (the first --gpu card's), made current before its first CUDA call; the other cards (`auto`: every other
+/// usable GPU) are the GPUs a layer split may add (--stage-gpus, the first card's included, in order), each card's
+/// reserve= as --stage-reserve-mib (add_stages, as the qwen35 path's)
+int split_switch(SwitchLine& q, int (*run)(int, char**)) {
     const std::vector<lamina::core::GpuInfo> gpus = lamina::core::list_gpus();
     const int dev = switch_main_gpu(q.main_gpu, gpus);
     if (dev < 0) return 2;
@@ -385,7 +389,7 @@ int gemma4_switch(SwitchLine& q) {
                  dev, gpus[(size_t) dev].name.c_str(), st.devs.size() > 1 ? "; a layer split may add GPUs " : "",
                  ordinals(std::vector<int>(st.devs.begin() + 1, st.devs.end())).c_str());
     add_stages(q, st);
-    return lamina::gemma4::run((int) q.rest.size(), q.rest.data());
+    return run((int) q.rest.size(), q.rest.data());
 }
 #endif
 
@@ -407,7 +411,10 @@ int lamina::program::family_switch(int argc, char** argv) {
     if (q.inkling2()) return inkling2_switch(q);
 #endif
 #if defined(LAMINA_HAVE_GEMMA4)
-    if (q.gemma4()) return gemma4_switch(q);
+    if (q.gemma4()) return split_switch(q, lamina::gemma4::run);
+#endif
+#if defined(LAMINA_HAVE_NEMOCHONK)
+    if (q.nemochonk()) return split_switch(q, lamina::nemochonk::run);
 #endif
     if (q.qwen35()) return qwen35_switch(q);
 #else
@@ -432,6 +439,9 @@ int lamina::program::family_check(int argc, char** argv) {
 #endif
 #if defined(LAMINA_HAVE_GEMMA4)
     if (q.gemma4()) return lamina::gemma4::check_args((int) q.rest.size(), q.rest.data());
+#endif
+#if defined(LAMINA_HAVE_NEMOCHONK)
+    if (q.nemochonk()) return lamina::nemochonk::check_args((int) q.rest.size(), q.rest.data());
 #endif
     if (q.qwen35()) return lamina::qwen35::check_args((int) q.rest.size(), q.rest.data());
 #else

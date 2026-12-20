@@ -39,6 +39,13 @@ which takes the model file, the GPU, the draft layer, the projector and the file
   token a 48 x 48 px patch; `"max_tokens"` in `"vision"` up to the 1,120 the model was trained with: one over 1,024
   needs `"prefill"` in `"args"` at least as large, a picture's rows going in one prompt chunk). The encoder keeps VRAM
   of its own (the engine lends none): on the main GPU the 31B's context is ~15,000 tokens shorter.
+- `nemochonk-mxfp4.json`: Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B), lmstudio-community's MXFP4_MOE (its
+  experts MXFP4, the rest Q8_0; the preset of the model's other quants too), on the engine's nemochonk path: its layers
+  split over the fewest GPUs that hold the whole model (~49 GiB: two 24 GB cards and a 16 GB one), the embedding in
+  pinned RAM (0.8 GiB), the context what the cards' room left holds (10 KiB a token: the attention blocks' K, V and
+  indexer keys; each DeltaProduct layer's state a fixed 0.8 MiB), `"max-context"` in `"args"` to set one. Every
+  reasoning effort thinks (`"reasoning_effort"`: low, high, the template's default, or max). The engine reads no
+  pictures for it.
 
 `lamina write-config FILE -m MODEL.gguf` writes one with the PC's own files and GPUs. `run-<model>.bat.example`
 is a launcher for each: copied to `run-<model>.bat`, it starts the example, the model's files where its paths say

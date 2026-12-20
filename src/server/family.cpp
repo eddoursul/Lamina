@@ -114,6 +114,17 @@ const FamilyFacts& family_facts(ModelFamily family) {
                                       .drafts = DraftSource::kDSpark,
                                       .expert_tiers = false};
     static const FamilyFacts gemma4 = gemma4_facts("gemma-4");
+    // Mistral 5 Nano's model card's sampling, every reasoning effort's
+    static const json mistral_card = {{"temperature", 1.0}, {"top_p", 1.0}, {"min_p", 0.005}};
+    static const FamilyFacts nemochonk{.served_name = "mistral-5-nano",
+                                       .preset = "nemochonk-mxfp4",
+                                       .sampling_thinking = mistral_card,
+                                       .sampling_plain = mistral_card,
+                                       .lends_main_only = "",
+                                       .drafts = DraftSource::kNone,
+                                       .expert_tiers = false,
+                                       .lends_none =
+                                           "Mistral 5 Nano's engine lends no VRAM: the encoder keeps its own"};
     static const FamilyFacts unknown{.served_name = "qwen3.8-flash-next",
                                      .preset = "",
                                      .sampling_thinking = none,
@@ -128,6 +139,7 @@ const FamilyFacts& family_facts(ModelFamily family) {
         case ModelFamily::HyV4Flash: return hy4;
         case ModelFamily::Inkling2: return inkling2;
         case ModelFamily::Gemma4: return gemma4;
+        case ModelFamily::NemoChonk: return nemochonk;
         case ModelFamily::Unknown: break;
     }
     return unknown;

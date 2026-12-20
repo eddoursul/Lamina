@@ -57,6 +57,8 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o);
 std::string inkling2_file_problem(const GgufModel& m, const FileCheckOptions& o = {});
 /// Gemma 4's (gemma4: E2B, E4B, 12B, 26B-A4B, 31B)
 std::string gemma4_file_problem(const GgufModel& m);
+/// NemoChonk's (nemochonk: Mistral 5 Nano)
+std::string nemochonk_file_problem(const GgufModel& m);
 /// Gemma 4's drafter `d` (gemma4-assistant) for the model of geometry `g`: its geometry, its heads on the kernels,
 /// its matrices' formats
 std::string gemma4_drafter_problem(const GgufModel& d, const gemma4::Geometry& g);

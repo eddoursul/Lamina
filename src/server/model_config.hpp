@@ -44,14 +44,19 @@ struct ModelFacts {
     std::vector<int> layer_full;
     uint64_t cell_pair_bytes = 0;
     /// Qwen3.6, Qwen3.8-27B: a cell's K and V in FP16, of every attention layer and the MTP block; Gemma 4: of its
-    /// full layers, and its window layers' K and V over their window (`ring_bytes`) and its query heads' width there
+    /// full layers, NemoChonk: of its attention layers (the indexer's keys too); their layers' states of a fixed
+    /// size (`state_bytes`: Gemma 4's window layers' K and V over their window, NemoChonk's DeltaProduct layers'
+    /// recurrences) and a card's bytes a cell beside its layers' (Gemma 4's decode attention's partial sums,
+    /// NemoChonk's indexer scores)
     uint64_t cell_bytes_fp16 = 0;
-    uint64_t ring_bytes = 0, full_query_width = 0;
-    uint64_t host_bytes = 0;   ///< Gemma 4 E2B and E4B: their per-layer inputs' table, which the engine keeps in RAM
-    /// Gemma 4 (`layer_bytes` too): a layer's own K and V a cell (a full layer's) or over its ring (a window layer's),
-    /// the first layer whose cells its drafter reads (a layer split's last card takes it and those after it), and
-    /// whether its layers stay on one GPU (E2B, E4B: gemma4::one_card)
-    std::vector<uint64_t> layer_cell_bytes, layer_ring_bytes;
+    uint64_t state_bytes = 0, card_cell_bytes = 0;
+    /// what the engine keeps in pinned RAM (Gemma 4 E2B's and E4B's per-layer inputs' table, NemoChonk's embedding),
+    /// and what of the file it does not read (NemoChonk's MTP block)
+    uint64_t host_bytes = 0, unread_bytes = 0;
+    /// Gemma 4, NemoChonk (`layer_bytes` too): a layer's own cells' bytes a cell and its state's, the first layer
+    /// whose cells Gemma 4's drafter reads (a layer split's last card takes it and those after it), and whether its
+    /// layers stay on one GPU (E2B, E4B: gemma4::one_card)
+    std::vector<uint64_t> layer_cell_bytes, layer_state_bytes;
     int64_t draft_from = -1;
     bool one_card = false;
     int loop_first = -1, loop_last = -1;
