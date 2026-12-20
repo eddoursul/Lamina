@@ -6,6 +6,7 @@
 #include "lamina/core/run_owned.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
+#include "lamina/kernels/gemv_f32.cuh"
 #include "lamina/kernels/native_mmvq.hpp"
 
 #include <cuda_fp16.h>
@@ -28,7 +29,9 @@ __global__ void k_round16(const float* x, uint16_t* y, int64_t n, bool bf16) {
 
 }   // namespace
 
-bool float_matrix(const Mat& w) { return w.type == lamina::GgmlType::F16 || w.type == lamina::GgmlType::BF16; }
+bool float_matrix(const Mat& w) {
+    return w.type == lamina::GgmlType::F16 || w.type == lamina::GgmlType::BF16 || w.type == lamina::GgmlType::F32;
+}
 
 void round16(const float* x, uint16_t* y, int64_t n, bool bf16, cudaStream_t st) {
     if (n <= 0) return;
@@ -37,7 +40,7 @@ void round16(const float* x, uint16_t* y, int64_t n, bool bf16, cudaStream_t st)
 }
 
 void Products::quant(const float* in, int n, int T, cudaStream_t st) {
-    px = in;   // (the F16 and BF16 matrices read the floats)
+    px = in;   // (the float matrices read the floats)
     pn = n;
     p16 = kNoImage;
     if (T > window) {   // a prompt chunk: mm() makes its image for each format
@@ -80,6 +83,25 @@ void Products::mm(const Mat& w, float* out, int T, cudaStream_t st) {
 }
 
 void Products::mm_float(const Mat& w, float* out, int T, cudaStream_t st) {
+    if (w.type == lamina::GgmlType::F32) {
+        const auto* wd = reinterpret_cast<const float*>(w.d);
+        if (T <= window) {
+            constexpr int kRows = K::kGemvF32Block / 32;
+            K::k_gemv_f32<<<dim3((unsigned) ((w.n_out + kRows - 1) / kRows), (unsigned) T), K::kGemvF32Block, 0, st>>>(
+                wd, px, out, (int) w.n_in, (int) w.n_out, 1.f);
+            LAMINA_CK(cudaGetLastError());
+            return;
+        }
+        K::Gemm32 p;
+        p.x = px;
+        p.w = wd;
+        p.y = out;
+        p.T = T;
+        p.N = w.n_out;
+        p.K = w.n_in;
+        K::gemm32(p, gscr, st);
+        return;
+    }
     const bool f16 = w.type == lamina::GgmlType::F16;
     const auto* wd = reinterpret_cast<const uint16_t*>(w.d);
     if (T <= window) {   // the rows' floats, each weight read once for them

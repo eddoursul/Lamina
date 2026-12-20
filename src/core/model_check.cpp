@@ -507,15 +507,20 @@ std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o) {
 
 namespace {
 /// Whether the paths that hold every weight in VRAM (Gemma 4, NemoChonk: prefill/products.hpp) multiply by a dense
-/// matrix of `type`: the native MMVQ's formats (q8_1 activations), F16 and BF16 (float activations)
+/// matrix of `type`: the native MMVQ's formats (q8_1 activations), F16, BF16 and F32 (float activations)
 bool card_matrix_type(int type) {
-    return K::native_mmvq_supported(type) || type == GgmlType::F16 || type == GgmlType::BF16;
+    return K::native_mmvq_supported(type) || type == GgmlType::F16 || type == GgmlType::BF16 || type == GgmlType::F32;
 }
+
+constexpr uint64_t kF32RowAlign = 4;   // an F32 matrix's row: whole float4s (k_gemv_f32's reads)
 
 /// Their dense matrices (card_matrix_type)
 std::string card_matrix_problem(const std::string& name, const TensorInfo& t) {
-    return card_matrix_type((int) t.type) ? std::string()
-                                          : name + " is " + t.type_name() + ", which the engine's products do not take";
+    if (!card_matrix_type((int) t.type))
+        return name + " is " + t.type_name() + ", which the engine's products do not take";
+    if (t.type == GgmlType::F32 && t.shape[0] % kF32RowAlign != 0)
+        return name + " is F32 with rows of " + std::to_string(t.shape[0]) + " values, not a multiple of 4";
+    return {};
 }
 }   // namespace
 

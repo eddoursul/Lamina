@@ -1,7 +1,8 @@
 // include/lamina/prefill/products.hpp - a forward's products on one card for the engine paths that hold every weight
 // in VRAM in its GGUF blocks: out [T][n_out] = W in, the input's image made once for the products after it (a decode
 // or verify window's q8_1 for the native MMVQ, interleaved from two rows; a prompt chunk's for llama.cpp's MMQ, one an
-// image layout; F16 and BF16 matrices' rows rounded to their form for the tensor cores, a window's floats on MMVF).
+// image layout; F16 and BF16 matrices' rows rounded to their form for the tensor cores, a window's floats on MMVF;
+// F32 matrices' sums in floats throughout).
 #pragma once
 
 #include "lamina/core/gguf_loader.hpp"
@@ -15,7 +16,7 @@
 
 namespace lamina::prefill {
 
-/// A matrix of 16-bit floats (F16, BF16): float activations, not the MMVQ's q8_1
+/// A matrix of floats (F16, BF16, F32): float activations, not the MMVQ's q8_1
 bool float_matrix(const lamina::core::Mat& w);
 
 /// x's n floats rounded to nearest-even F16, or (bf16) BF16, as ggml rounds them (llama.cpp's cuBLAS path's input)

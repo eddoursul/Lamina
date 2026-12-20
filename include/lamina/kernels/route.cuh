@@ -6,6 +6,7 @@
 
 #include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/f16_bits.hpp"
+#include "lamina/kernels/gemv_f32.cuh"
 #include "lamina/kernels/warp.cuh"
 
 #include <cuda_runtime.h>
@@ -17,15 +18,6 @@ namespace {
 
 constexpr int kRouteBlock = 256;   // k_route_w's block: a warp a row
 constexpr int kRoutePer = 32;      // k_route_w's candidates a lane: n_expert <= 32 kRoutePer
-
-/// y[t][i] = W[i] . x[t] for an F32 W [n_out][n_in] (n_in a multiple of 4), a warp a row (grid (ceil(n_out / warps),
-/// T)), times `mul`
-__global__ void k_gemv_f32(const float* W, const float* x, float* y, int n_in, int n_out, float mul) {
-    const int o = blockIdx.x * (int) (blockDim.x >> 5) + (int) (threadIdx.x >> 5);
-    if (o >= n_out) return;
-    const float acc = warp_dot_f32(W + (size_t) o * n_in, x + (size_t) blockIdx.y * n_in, n_in);
-    if ((threadIdx.x & 31) == 0) y[(size_t) blockIdx.y * n_out + o] = acc * mul;
-}
 
 /// The router of T rows, a warp a row (grid ceil(T / 8) of kRouteBlock, n_expert <= 32 kRoutePer, k <= 32): p =
 /// sigmoid(logit); the top k of p + bias (`bias_on_logits`: of logit + bias; ties: the lower expert), k rounds of a
