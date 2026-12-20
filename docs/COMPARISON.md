@@ -681,7 +681,7 @@ requests (unsloth's QAT file 3.45 / 3.08 / 3.74), 216 / 192 / 220 tok/s.
 
 The engine's nemochonk path (`src/nemochonk`) on lmstudio-community's MXFP4_MOE of Mistral 5 Nano Preview
 (NemoChonk-Nano-95B-A7B: 40 layers, 8 of them multi-query attention with an indexer, the others gated DeltaProduct;
-512 experts a layer, 10 used; MXFP4 experts, the rest Q8_0; 46 GiB), measured on 2026-12-21, its layers over the three
+512 experts a layer, 10 used; MXFP4 experts, the rest Q8_0; 46 GiB), measured on 2026-12-20, its layers over the three
 cards in both engines. Lamina with this PC's config (the main RTX 3090, the other RTX 3090, the RTX 5070 Ti keeping 4
 GiB free: 18 / 15 / 7 layers, the embedding in pinned RAM; 102,144 cells of context, 69,376 with the MTP block on the
 last card; prompts in chunks of 1,024 rows) and with the model file's MTP block drafting up to 2 tokens a step over
