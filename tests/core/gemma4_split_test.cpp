@@ -1,7 +1,8 @@
 // tests/core/gemma4_split_test.cpp - Gemma 4's layer split over GPUs (lamina/gemma4/split.hpp): the fewest cards that
 // hold the layers, each card's bytes in proportion to its room, the drafter's layers on the last card, and on random
 // layers and rooms the spread within every card's room on fill_stages' cards; the rings, cells, one-card rule and
-// --layer-split counts both plans size it by.  CPU only.
+// --layer-split counts both plans size it by; the longest context a split holds (lamina/core/layer_split.hpp's
+// most_cells, NemoChonk's plan).  CPU only.
 #include "lamina/gemma4/split.hpp"
 
 #include <cstdint>
@@ -124,6 +125,19 @@ int main() {
         check(lamina::gemma4::context_cells(131072, 256, {10000, 2000}, {1000, 2000}, {100, 200}, short_card) == 0 &&
                   short_card == 1,
               "context: a card without room");
+    }
+    // the longest context a split holds (NemoChonk's plan): ten layers of 10, the fifth's cells 1 byte each, on two
+    // cards of 60 - the first holds five layers and 10 cells at most, the second the rest; in whole chunks of 4
+    {
+        const auto holds = [&](int64_t cells) {
+            Bytes cost(10, 10);
+            cost[4] += (uint64_t) cells;
+            return !split_stages(cost, {60, 60}, 0, 9).empty();
+        };
+        check(lamina::core::most_cells(4, 1000, holds) == 8, "most cells: the last chunk the split holds");
+        check(lamina::core::most_cells(4, 6, holds) == 4, "most cells: up to the trained context's whole chunks");
+        check(lamina::core::most_cells(4, 1000, [](int64_t) { return false; }) == 0, "most cells: none held");
+        check(lamina::core::most_cells(4, 1000, [](int64_t) { return true; }) == 1000, "most cells: all of them");
     }
     std::printf(failed ? "%d FAILED\n" : "all passed\n", failed);
     return failed ? 1 : 0;

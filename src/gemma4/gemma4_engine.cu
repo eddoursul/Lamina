@@ -11,7 +11,6 @@
 #include "lamina/kernels/fa_tile64.cuh"
 #include "lamina/kernels/fast_math.cuh"
 #include "lamina/kernels/iq_kernels.hpp"
-#include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/per_device.cuh"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -131,81 +130,6 @@ void Engine::put_tokens(const int32_t* toks, int T) {
     });
 }
 
-void Engine::hand(int to, int T) {
-    Card& c = cards[(size_t) to];
-    CK(cudaEventRecord(c.ev, c.st));   // (its earlier forward's reads of x done before x is written)
-    CK(cudaStreamWaitEvent(st, c.ev, 0));
-    CK(cudaMemcpyPeerAsync(c.x, c.dev, x, dev, (size_t) T * m->g.n_embd * sizeof(float), st));
-    CK(cudaEventRecord(ev, st));
-    CK(cudaStreamWaitEvent(c.st, ev, 0));
-}
-
-void Engine::quant(const float* in, int n, int T) {
-    px = in;   // (the F16 and BF16 matrices read the floats)
-    pn = n;
-    p16 = kNoImage;
-    if (T > kMaxT) {   // a prompt chunk: mm() makes its image for each format
-        pimg = kNoImage;
-    } else if (T == 1) {
-        K::native_quantize_q8_1(in, xq, n, 1, st);
-    } else {
-        K::native_quantize_q8_1_il(in, xq, xil, n, T, st);
-    }
-}
-
-void Engine::mm(const Mat& w, float* out, int T) {
-    if (float_matrix(w)) {
-        mm_float(w, out, T);
-        return;
-    }
-    if (T <= kMaxT) {
-        K::native_mmvq_il(w.type, w.d, xq, xil, out, w.n_in, w.n_out, T, st);
-        return;
-    }
-    const int image = use_mmq ? MMQ::ds_layout(w.type) : kQ81Image;
-    const bool fresh = pimg != image;   // the input's image for this format (the formats of one image share it)
-    pimg = image;
-    if (use_mmq) {
-        if (fresh) MMQ::quantize(px, nullptr, mq_x, w.type, pn, pn, T, st);
-        mctx->run_dense(w.d, w.type, w.n_out, w.n_in, mq_x, T, out, w.n_out, st);
-        return;
-    }
-    const size_t qb = K::native_q8_1_bytes(w.n_in, 1);   // (the MMVQ's kMaxT rows at a time)
-    for (int r0 = 0; r0 < T; r0 += kMaxT) {
-        const int nc = std::min(kMaxT, T - r0);
-        char* q = static_cast<char*>(xq) + (size_t) r0 * qb;
-        if (fresh) K::native_quantize_q8_1(px + (size_t) r0 * pn, q, pn, nc, st);
-        K::native_mmvq(w.type, w.d, q, out + (size_t) r0 * w.n_out, w.n_in, w.n_out, nc, st);
-    }
-}
-
-void Engine::mm_float(const Mat& w, float* out, int T) {
-    const bool f16 = w.type == lamina::GgmlType::F16;
-    const auto* wd = reinterpret_cast<const uint16_t*>(w.d);
-    if (T <= kMaxT) {   // the rows' floats, each weight read once for them
-        if (f16) K::f16_gemv_fp32_mmvf_multi(px, wd, out, w.n_in, w.n_out, T, st);
-        else K::bf16_gemv_fp32_mmvf_multi(px, wd, out, w.n_in, w.n_out, T, st);
-        return;
-    }
-    // a prompt chunk: its rows rounded to the weight's form once an input (as llama.cpp's cuBLAS path rounds them),
-    // the sums FP32 on the tensor cores
-    const int image = f16 ? kF16Image : kBF16Image;
-    if (p16 != image) {
-        const int64_t n = (int64_t) T * pn;
-        g4k::k_round16<<<grid1(n), kThreads, 0, st>>>(px, x16, n, !f16);
-        p16 = image;
-    }
-    K::Gemm16 p;
-    p.x = x16;
-    p.w = wd;
-    p.y = out;
-    p.T = T;
-    p.N = w.n_out;
-    p.K = w.n_in;
-    p.bf16 = !f16;
-    K::gemm16(p, gscr, st);
-}
-
 void Engine::attention(const Layer& L, int li, int T) {
     const Geometry& g = m->g;
     const LayerCells& c = cells[(size_t) li];
@@ -275,7 +199,7 @@ void Engine::experts_rows(const Layer& L, int r0, int T) {
                                                                  grp_start, n_groups, ent_dst, ent_tok);
         quant(h2 + at, N, T);
         K::native_expert_grouped(L.gl, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
-                                 std::min<int64_t>(n_ent, g.n_expert), n_ent, xq,
+                                 std::min<int64_t>(n_ent, g.n_expert), n_ent, pr.xq,
                                  (int64_t) (N / 32) * lamina::kQ8_1Bytes, escr, erows, st);
     }
     g4k::k_combine<<<T, kRowThreads, 0, st>>>(erows, ewts, nullptr, Kp, moe + at, N);
@@ -292,7 +216,7 @@ void Engine::route_sorted(const Layer& L, int T) {
     r.T = T;
     r.N = E;
     r.K = N;
-    K::gemm32(r, gscr, st);
+    K::gemm32(r, pr.gscr, st);
     g4k::k_route_rows<<<T, 32, 0, st>>>(lg_r, L.down_scale, E, Kp, ids, ewts);
     // the entries sorted by expert; the most rows one has and the bounds on the host (MMQ's tiles)
     CK(K::sort_entries(ids, n_ent, Kp, E, rcnt, rcur, rbounds, rmax, ent_dst, ent_tok, rinv, st));
@@ -306,7 +230,7 @@ void Engine::experts_mmq(const Layer& L, int T) {
     const int N = (int) g.n_embd, E = (int) g.n_expert, Kp = (int) g.top_k, FE = (int) g.n_ff_exp, n_ent = T * Kp;
     route_sorted(L, T);
     // gate+up of each expert's rows, GEGLU, down into the sorted rows; the combine reads them through rinv
-    MMQ::quantize(h2, ent_tok, mq_x, L.gl.gu_type, N, N, n_ent, st);
+    MMQ::quantize(h2, ent_tok, pr.mq_x, L.gl.gu_type, N, N, n_ent, st);
     MMQ::Product gu;
     gu.w = L.experts;
     gu.type = L.gl.gu_type;
@@ -314,7 +238,7 @@ void Engine::experts_mmq(const Layer& L, int T) {
     gu.w_cols = N;
     gu.expert_bytes = L.stride;
     gu.n = E;
-    gu.xq = mq_x;
+    gu.xq = pr.mq_x;
     gu.bounds = rbounds;
     gu.bounds_h = hroute + 1;
     gu.ids = ident;
@@ -323,9 +247,9 @@ void Engine::experts_mmq(const Layer& L, int T) {
     gu.max_rows = hroute[0];
     gu.dst = mq_gu;
     gu.ld_dst = 2 * FE;
-    mctx->run(gu, st);
+    pr.mctx->run(gu, st);
     g4k::k_geglu_rows<<<grid1((int64_t) n_ent * FE), kThreads, 0, st>>>(mq_gu, mq_h, n_ent, FE);
-    mctx->run_down(gu, L.gl.down_off, L.gl.d_type, mq_h, mq_hq, erows, st);
+    pr.mctx->run_down(gu, L.gl.down_off, L.gl.d_type, mq_h, mq_hq, erows, st);
     g4k::k_combine<<<T, kRowThreads, 0, st>>>(erows, ewts, rinv, Kp, moe, N);
 }
 
@@ -346,13 +270,13 @@ void Engine::experts_gemm(const Layer& L, int T) {
             p.N = n_out;
             p.K = n_in;
             p.bf16 = true;
-            K::gemm16(p, gscr, st);
+            K::gemm16(p, pr.gscr, st);
         }
     };
     g4k::k_gather_bf16<<<grid1((int64_t) n_ent * N), kThreads, 0, st>>>(h2, ent_tok, ex16, n_ent, N);
     each(ex16, N, 0, mq_gu, 2 * FE);
     g4k::k_geglu_rows<<<grid1((int64_t) n_ent * FE), kThreads, 0, st>>>(mq_gu, mq_h, n_ent, FE);
-    g4k::k_round16<<<grid1((int64_t) n_ent * FE), kThreads, 0, st>>>(mq_h, ex16, (int64_t) n_ent * FE, true);
+    lamina::prefill::round16(mq_h, ex16, (int64_t) n_ent * FE, true, st);
     each(ex16, FE, L.gl.down_off, erows, N);
     g4k::k_combine<<<T, kRowThreads, 0, st>>>(erows, ewts, rinv, Kp, moe, N);
 }

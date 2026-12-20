@@ -934,7 +934,8 @@ if(LAMINA_ENABLE_CUDA)
     set(_lamina_quantize_cu ${_lamina_tq_dir}/quantize.cu)   # it includes mmq.cuh
     set(_lamina_mmq_inst ${_lamina_tq_dir}/template-instances)
   endif()
-  add_library(lamina_mmq STATIC src/prefill/moe_mmq.cu src/prefill/ggml_cuda_host.cu ${_lamina_quantize_cu})
+  add_library(lamina_mmq STATIC src/prefill/moe_mmq.cu src/prefill/ggml_cuda_host.cu src/prefill/products.cu
+                         ${_lamina_quantize_cu})
   foreach(_t q2_0 iq1_s iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q2_k q3_k q4_k q5_k q6_k q4_0 q4_1 q5_0 q5_1
            q8_0)
     target_sources(lamina_mmq PRIVATE ${_lamina_mmq_inst}/mmq-instance-${_t}.cu)
@@ -1023,7 +1024,7 @@ if(LAMINA_ENABLE_CUDA)
     target_include_directories(lamina_mmq PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/cublas_names)
     target_include_directories(lamina_mmq_fp4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/cublas_names)
   endif()
-  target_link_libraries(lamina_mmq PUBLIC ggml-base CUDA::cudart_static)
+  target_link_libraries(lamina_mmq PUBLIC ggml-base lamina_kernels CUDA::cudart_static)
   target_link_libraries(lamina_mmq_fp4 PRIVATE ggml-base)
   target_link_libraries(lamina_prefill PUBLIC lamina_mmq)
   target_link_libraries(lamina_engine PUBLIC lamina_mmq)   # the verify window's projections at 7-8 tokens

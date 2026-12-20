@@ -24,12 +24,15 @@
 
 #include "gemma4_model.hpp"
 
+#include "lamina/artifact/model_family.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/run_owned.hpp"
+#include "lamina/core/split_cards.hpp"
 #include "lamina/gemma4/engine.hpp"
 #include "lamina/kernels/gemm.hpp"
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
+#include "lamina/prefill/products.hpp"
 #include "lamina/program/head_sampler.hpp"
 #include "lamina/program/sampling.hpp"
 #include "lamina/program/serve_io.hpp"
@@ -65,13 +68,7 @@ struct LayerCells {
 
 constexpr int kChunkCells = 256;     // the decode attention's cells a chunk in a full layer, the context's granularity
 constexpr int kSwaChunkCells = 64;   // ... in a window layer (more blocks over its few cells)
-constexpr int kNoImage = -1;         // Engine::pimg: no image of the input yet
-constexpr int kQ81Image = -2;        // ... the MMVQ's q8_1 image in xq (MMQ's: its format's MMQ::ds_layout)
-constexpr int kF16Image = -3;        // Engine::p16: x16 holds the input in F16
-constexpr int kBF16Image = -4;       // ... in BF16
-
-/// A matrix of 16-bit floats (F16, BF16): float activations, not the MMVQ's q8_1
-inline bool float_matrix(const Mat& w) { return w.type == lamina::GgmlType::F16 || w.type == lamina::GgmlType::BF16; }
+using lamina::prefill::float_matrix;
 
 /// What a forward works with on one GPU: its stream, its rows' buffers, its products' and attention's scratch, the
 /// graphs of its part of a window's forward.  One GPU: the engine's own; a layer split: a card a stage (Engine::cards),
@@ -86,8 +83,10 @@ struct Card {
     float *x = nullptr, *h = nullptr, *h2 = nullptr, *ri = nullptr, *qp = nullptr, *kp = nullptr, *vp = nullptr,
           *qr = nullptr, *att = nullptr, *o = nullptr, *fg = nullptr, *fu = nullptr, *mlp = nullptr, *moe = nullptr,
           *erows = nullptr, *ewts = nullptr, *hfin = nullptr, *logits = nullptr;
-    void *xq = nullptr, *escr = nullptr;   // q8_1 activations (the widest input), the experts' scratch
-    void* xil = nullptr;                   // a window's q8_1 columns interleaved (native_quantize_q8_1_il)
+    void* escr = nullptr;   // the experts' scratch
+    /// the products' input images and scratch (the experts' too: q8_1 rows in xq, MMQ's in mq_x and mctx, the tensor
+    /// cores' split sums in gscr)
+    lamina::prefill::Products pr;
     int32_t *tok_pos = nullptr, *tok = nullptr, *pos0 = nullptr, *pick = nullptr, *ids = nullptr;   // pos0, then tok
     // the per-layer inputs (E2B, E4B): the rows' [T][n_layers][n_ple], and the tokens whose table rows they read (a
     // picture's rows: token 0's, as llama.cpp reads them)
@@ -107,12 +106,6 @@ struct Card {
     bool map_on = false;
 
     // ---- a prompt chunk's (T > kMaxT)
-    std::unique_ptr<MMQ::Context> mctx;
-    void* mq_x = nullptr;        // MMQ's image of a product's input (an expert entry's gathered rows too)
-    const float* px = nullptr;   // the input quant() named last (a window's too), and the image xq or mq_x holds of it
-    int pn = 0, pimg = kNoImage;
-    uint16_t* x16 = nullptr;               // [tmax][widest input] the chunk's input in that matrix's 16-bit form
-    int p16 = kNoImage;                    // the form x16 holds px in (kF16Image, kBF16Image)
     __half *sk = nullptr, *sv = nullptr;   // a window layer's own K and V [tmax][HKV][hd] until the chunk is done
     // the experts' entries sorted by expert (expert_groups.cuh's sort_entries), MMQ's row map, their products' rows
     int32_t *rcnt = nullptr, *rcur = nullptr, *rbounds = nullptr, *rmax = nullptr, *ident = nullptr, *rinv = nullptr;
@@ -121,7 +114,6 @@ struct Card {
     float *lg_r = nullptr, *mq_gu = nullptr, *mq_h = nullptr;   // (mq_gu, mq_h: the BF16 experts' in a window too)
     void* mq_hq = nullptr;
     uint16_t* ex16 = nullptr;   // the BF16 experts' rows in a prompt chunk, sorted by expert and rounded to BF16
-    lamina::kernels::GemmScratch gscr;
 
     // ---- the drafter (Model::drafter)
     float *d_x = nullptr, *d_h = nullptr, *d_in = nullptr, *d_emb = nullptr, *d_hn = nullptr, *d_logits = nullptr;
@@ -140,7 +132,13 @@ struct Card {
     cudaGraphExec_t gdraft = nullptr;
 };
 
-struct Engine : Card {
+struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
+    // what lamina/program/split_serve.hpp's templates read: the family, a window's rows, the cells the state goes back
+    // without a checkpoint (the rings keep kMaxT to spare), drafts, pictures
+    static constexpr ModelFamily kFamily = ModelFamily::Gemma4;
+    static constexpr int kWindow = kMaxT;
+    static constexpr int64_t kRewind = kMaxT;
+    static constexpr bool kDrafts = true, kPictures = true;
     const Model* m = nullptr;
     int64_t ctx = 0;            // the full layers' cells
     int64_t ring = 0;           // a window layer's ring: the window and a window's rows
@@ -150,7 +148,7 @@ struct Engine : Card {
     bool use_graphs = true;
     bool use_mmq = false;        // a prompt chunk's products on MMQ (every matrix's format and width takes it, on every
                                  // card), else the MMVQ's pieces
-    bool float_mats = false;     // a matrix is F16 or BF16 (float_matrix): a prompt chunk's input rounded into x16
+    bool float_mats = false;     // a matrix is F16 or BF16 (float_matrix): a prompt chunk's input rounded into pr.x16
     bool bf16_experts = false;   // a layer's experts are BF16 (float activations: experts_rows, experts_gemm)
     int drafts = 0;              // drafts a window (0: none)
     std::vector<LayerCells> cells;
@@ -161,22 +159,8 @@ struct Engine : Card {
     const lamina::program::ImageCells* img = nullptr;   // the request's pictures (null: none)
     bool img_held = false;                              // d_img holds them (feed's first chunk uploads them)
 
-    // ---- a layer split: each stage's card, the current one's slot empty (its card is the engine's); one GPU: none
-    std::vector<Card> cards;
-    int cur = 0;
-    int n_cards() const { return std::max<int>(1, (int) cards.size()); }
-    bool last_card() const { return cur + 1 == n_cards(); }
-    /// Card s's state into the engine (the current one's back in its slot), its GPU current
-    void use_card(int s);
-    /// f() on each card in turn, the last current after
-    template <class F> void each_card(F f) {
-        for (int s = 0; s < n_cards(); ++s) {
-            use_card(s);
-            f(s);
-        }
-    }
-    /// The current card's x rows [T][n_embd] to card `to`'s, its stream after them (and they after its earlier work)
-    void hand(int to, int T);
+    // ---- a layer split (SplitCards): the current card's x rows [T][n_embd] to card `to`'s
+    void hand(int to, int T) { hand_off(to, cards[(size_t) to].x, x, (size_t) T * m->g.n_embd * sizeof(float)); }
 
     // ---- sampling (the last card's)
     lamina::program::HeadSampler sampler{kMaxT};
@@ -246,13 +230,8 @@ struct Engine : Card {
     /// A prompt chunk's BF16 experts: each expert's rows rounded to BF16 (as llama.cpp's cuBLAS path rounds them), its
     /// gate+up and down on the tensor cores
     void experts_gemm(const Layer& L, int T);
-    /// The input of the products after it: T rows of n (a window's q8_1 image in xq at once, 2+ rows interleaved in
-    /// xil too; a prompt chunk's made by mm() for its matrix's format, once for the formats of one image)
-    void quant(const float* in, int n, int T);
-    /// out [T][n_out] = W in (quant's input)
-    void mm(const Mat& w, float* out, int T);
-    /// mm for an F16 or BF16 matrix: a window's on llama.cpp's MMVF, a prompt chunk's on the tensor cores
-    void mm_float(const Mat& w, float* out, int T);
+    void quant(const float* in, int n, int T) { pr.quant(in, n, T, st); }
+    void mm(const Mat& w, float* out, int T) { pr.mm(w, out, T, st); }
     void head(const float* hn, int rows, float* lg, int32_t* pk);
 
     // ---- the drafter: drafts after token `tok` (decided, not processed: its position is pos) from the model's
@@ -292,51 +271,6 @@ struct Engine : Card {
     /// seed the last one's normed hidden
     void keep_rows(const std::vector<int32_t>& win, int n);
 
-    /// An answer's tokens from x, the token after the prompt (decided, not processed), up to max_new: each appended to
-    /// `hist` (the penalties' history, the drafts' tail) and passed to emit(t, row), its logits' row (false: the answer
-    /// ends after it).  With n_drafts > 0 in drafted windows by the chain `sp`, else a forward a token (forced[i]
-    /// through the model in the i-th token's place where given), the next token pick(); a non-finite pick ends it.
-    struct Answered {
-        long long windows = 0, offered = 0, kept = 0;
-        bool nonfinite = false;
-    };
-    template <class Emit, class Pick>
-    Answered answer(int32_t x, long long max_new, int n_drafts, const lamina::kernels::SamplerParams& sp,
-                    std::vector<int32_t>& hist, const std::vector<int32_t>& forced, Emit emit, Pick pick) {
-        Answered a;
-        long long emitted = 0;
-        int row = 0;   // x's logits row
-        for (;;) {
-            if (x < 0) {
-                a.nonfinite = true;
-                return a;
-            }
-            hist.push_back(x);
-            ++emitted;
-            if (!emit(x, row)) return a;
-            if (n_drafts > 0) {
-                const int n = (int) std::min<long long>(n_drafts, max_new - emitted);
-                bool going = true;
-                const Window w = drafted(x, n, sp, hist.data(), (int64_t) hist.size() - 1, [&](int32_t t, int k) {
-                    hist.push_back(t);
-                    ++emitted;
-                    return going = emit(t, k);
-                });
-                ++a.windows;
-                a.offered += (long long) w.drafts.size();
-                a.kept += w.kept;
-                if (!going) return a;
-                x = w.next;
-                row = w.kept;
-            } else {
-                const size_t i = (size_t) emitted - 1;
-                step(i < forced.size() ? forced[i] : x);
-                x = pick();
-                row = 0;
-            }
-        }
-    }
-
     // ---- the state the conversation cache keeps: the window layers' rings, the last row's normed hidden
     uint64_t state_bytes() const;
     bool state_out(uint8_t* host);
@@ -347,8 +281,6 @@ struct Engine : Card {
     uint64_t kv_bytes(int64_t cells) const;
     bool kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host);
     void kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const;
-    /// Every card's stream done, the last card current after: false where one failed (said)
-    bool sync_cards();
     const std::vector<float>* end_logits = nullptr;   // a prompt's end's logits, which its checkpoint keeps
     bool logits_held = false;                         // the state brought back held them ...
     std::vector<float> held_logits;                   // ... these

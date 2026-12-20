@@ -5,6 +5,7 @@
 
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/peer_link.hpp"
+#include "lamina/core/row_buffers.hpp"
 #include "lamina/core/state_copy.hpp"
 #include "lamina/gemma4/pictures.hpp"
 #include "lamina/gemma4/split.hpp"
@@ -55,7 +56,6 @@ bool has_float_matrix(const Model& m) {
            std::any_of(m.drafter.layers.begin(), m.drafter.layers.end(), any);
 }
 
-constexpr size_t kAllocGrain = 2u << 20;        // cudaMalloc's granularity: a counted buffer's bytes rounded up to it
 constexpr uint64_t kCardSlack = 256ull << 20;   // a card's VRAM past what card_bytes counts (MMQ's pool, the scratch
                                                 // of a fixed size, the allocations' rounding)
 
@@ -92,19 +92,8 @@ uint64_t partial_bytes(const Model& m, int64_t ctx, int chunks_swa) {
 /// A window layer's decode chunks: its ring's cells from any cell on (the chunks start at a row's window)
 int swa_chunks(int64_t ring) { return (int) ((ring + kSwaChunkCells - 1) / kSwaChunkCells) + 1; }
 
-/// Engine::row_buffers' passes: the bytes the buffers would take, or the buffers allocated and zeroed
-struct CountBytes {
-    size_t bytes = 0;
-    void add(size_t b) {
-        bytes += (std::max(b, lamina::core::kMinAllocBytes) + kAllocGrain - 1) / kAllocGrain * kAllocGrain;
-    }
-    template <class T> void operator()(T*& /*p*/, size_t n) { add(n * sizeof(T)); }
-    void operator()(void*& /*p*/, size_t n) { add(n); }
-};
-struct AllocZero {
-    template <class T> void operator()(T*& p, size_t n) { p = dzero<T>(n); }
-    void operator()(void*& p, size_t n) { p = dzero<uint8_t>(n); }
-};
+using lamina::core::AllocZero;
+using lamina::core::CountBytes;
 
 }   // namespace
 
@@ -117,7 +106,7 @@ template <class Take> Engine::RowSizes Engine::row_buffers(int T, Take& take) {
     for (float** b : {&qp, &qr, &att}) take(*b, t * w.q);
     for (float** b : {&kp, &vp}) take(*b, t * w.kv);
     for (float** b : {&fg, &fu}) take(*b, t * w.ff);
-    take(xq, K::native_q8_1_bytes((int) w.in, 1) * t);   // (a chunk's rows on the MMVQ too)
+    take(pr.xq, K::native_q8_1_bytes((int) w.in, 1) * t);   // (a chunk's rows on the MMVQ too)
     take(tok_pos, t + 1);
     if (g.n_ple > 0) {
         take(ple_in, t * (size_t) (g.n_ple * g.n_layers));
@@ -146,10 +135,10 @@ template <class Take> Engine::RowSizes Engine::row_buffers(int T, Take& take) {
     if (use_mmq && g.moe()) gs = std::max(gs, K::gemm_scratch_bytes((int64_t) T, (int) g.n_expert));
     if (bf16_experts)   // (an expert's rows: T at most)
         gs = std::max(gs, K::gemm_scratch_bytes((int64_t) T, std::max<int64_t>(2 * g.n_ff_exp, g.n_embd)));
-    if (gs > 0) take(gscr.p, gs);
-    if (float_mats) take(x16, t * w.in);
+    if (gs > 0) take(pr.gscr.p, gs);
+    if (float_mats) take(pr.x16, t * w.in);
     if (!use_mmq) return rs;
-    take(mq_x, std::max(MMQ::q8_bytes(T, (int64_t) w.in), g.moe() ? MMQ::q8_bytes((int64_t) ne, (int64_t) N) : 0));
+    take(pr.mq_x, std::max(MMQ::q8_bytes(T, (int64_t) w.in), g.moe() ? MMQ::q8_bytes((int64_t) ne, (int64_t) N) : 0));
     if (!g.moe()) return rs;
     const size_t FE = (size_t) g.n_ff_exp;
     rs.ident_rows = MMQ::ids_table_rows((int64_t) ne);
@@ -175,27 +164,7 @@ uint64_t Engine::card_bytes(const Model& m, int rows, int64_t ctx, bool float_ma
     return c.bytes + partial_bytes(m, ctx, swa_chunks(ring_cells(m.g))) + kCardSlack;
 }
 
-void Engine::use_card(int s) {
-    if (s == cur) return;
-    std::swap(static_cast<Card&>(*this), cards[(size_t) cur]);
-    std::swap(static_cast<Card&>(*this), cards[(size_t) s]);
-    cur = s;
-    CK(cudaSetDevice(dev));
-}
-
 namespace {
-
-/// Each card's free VRAM, its work done first
-std::vector<uint64_t> free_vram(Engine& e) {
-    std::vector<uint64_t> out;
-    e.each_card([&](int) {
-        size_t fr = 0, tot = 0;
-        CK(cudaDeviceSynchronize());
-        CK(lamina::core::device_mem_info(&fr, &tot));
-        out.push_back(fr);
-    });
-    return out;
-}
 
 /// Each card's stream and its buffers of a fixed size; the head's on the last
 void card_buffers(Engine& e, const Widths& w) {
@@ -205,7 +174,9 @@ void card_buffers(Engine& e, const Widths& w) {
     e.each_card([&](int s) {
         e.st = lamina::core::stream_new();
         if (S > 1) CK(cudaEventCreateWithFlags(&e.ev, cudaEventDisableTiming));
-        CK(lamina::core::dmalloc(&e.xil, K::native_q8_1_il_bytes((int) w.in, kMaxT)));
+        e.pr.window = kMaxT;
+        e.pr.use_mmq = e.use_mmq;
+        CK(lamina::core::dmalloc(&e.pr.xil, K::native_q8_1_il_bytes((int) w.in, kMaxT)));
         e.pick = dzero<int32_t>(kMaxT);
         e.argmax_scratch = dzero<uint8_t>(K::argmax_rows_scratch_bytes(kMaxT));
         if (s + 1 == S) {
@@ -216,7 +187,7 @@ void card_buffers(Engine& e, const Widths& w) {
             e.n_groups = dzero<int32_t>(1);
             CK(lamina::core::dmalloc(&e.escr, K::native_expert_scratch_bytes((int64_t) (kMaxT * Kp), g.n_ff_exp)));
         }
-        if (e.use_mmq) e.mctx = std::make_unique<MMQ::Context>();
+        if (e.use_mmq) e.pr.mctx = std::make_unique<MMQ::Context>();
         if (e.use_mmq && g.moe()) {
             const int E = (int) g.n_expert;
             e.rcnt = dzero<int32_t>((size_t) E);
@@ -255,7 +226,7 @@ ContextBytes context_bytes(const Engine& e) {
 /// The context's cells every card's free VRAM above its reserve holds beside its rings, up to the trained context;
 /// where a card holds none the run ends, said
 int64_t fitting_context(Engine& e, const ContextBytes& cb, const std::vector<uint64_t>& reserve) {
-    const std::vector<uint64_t> fr = free_vram(e);
+    const std::vector<uint64_t> fr = e.free_vram();
     std::vector<uint64_t> keep;
     for (size_t s = 0; s < fr.size(); ++s) keep.push_back(reserve[s] + cb.ring[s]);
     int short_card = -1;
@@ -337,7 +308,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
         std::vector<uint64_t> keep;
         for (int s = 0; s < S; ++s)
             keep.push_back(reserve[(size_t) s] + cb.ring[(size_t) s] + chunks * cb.chunk[(size_t) s]);
-        tmax = grown_rows(tmax, prefill_max, free_vram(*this), keep, [&](int t) {
+        tmax = grown_rows(tmax, prefill_max, free_vram(), keep, [&](int t) {
             CountBytes c;
             row_buffers(t, c);
             return (uint64_t) c.bytes;
@@ -346,7 +317,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
     each_card([&](int) {
         AllocZero alloc;
         const RowSizes rs = row_buffers(tmax, alloc);
-        gscr.bytes = rs.gemm_scratch;
+        pr.gscr.bytes = rs.gemm_scratch;
         ident_rows = rs.ident_rows;
         pos0 = tok_pos;
         tok = tok_pos + 1;
@@ -376,7 +347,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
     });
     layer_cells(*this);
     drafter_buffers(*this);
-    const std::vector<uint64_t> fr = free_vram(*this);   // (every card's work done)
+    const std::vector<uint64_t> fr = free_vram();   // (every card's work done)
     if (S > 1) {
         for (int s = 0; s < S; ++s)
             std::fprintf(stderr, "lamina: GPU %d: %.2f GiB free\n", m->stage_dev[(size_t) s],
@@ -496,12 +467,6 @@ uint64_t Engine::state_bytes() const {
     for (size_t li = 0; li < m->layers.size(); ++li)
         if (cells[li].ring && own_cells(li)) b += 2 * kv_cell_bytes(m->g, (int64_t) li) * (uint64_t) cells[li].cap;
     return b + (uint64_t) m->g.n_embd * sizeof(float) + lamina::core::end_logits_bytes(m->g.n_vocab);
-}
-
-bool Engine::sync_cards() {
-    bool ok = true;
-    each_card([&](int) { ok = lamina::core::soft(cudaStreamSynchronize(st)) && ok; });
-    return ok;
 }
 
 uint8_t* Engine::rings_copy(uint8_t* host, bool to_host) {

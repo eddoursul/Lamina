@@ -7,6 +7,7 @@
 
 #include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/gguf_loader.hpp"
+#include "lamina/core/layer_split.hpp"
 #include "lamina/core/weight_arena.hpp"
 #include "lamina/gemma4/geometry.hpp"
 #include "lamina/gemma4/kernel_sizes.hpp"
@@ -66,16 +67,7 @@ struct Drafter {
     const float* out_norm = nullptr;
 };
 
-/// Where the model's layers go: the GPUs a layer split may take, in order (the first the current one), the layers each
-/// takes (empty: the fewest that hold the model, each filled in turn), the VRAM each leaves free (one a GPU), and the
-/// context's cells and a prompt chunk's rows the plan keeps room for
-struct Placement {
-    std::vector<int> devs;
-    std::vector<int> split;
-    std::vector<uint64_t> reserve;
-    int64_t ctx = 0;
-    int chunk = 0;
-};
+using lamina::core::Placement;
 
 struct Model {
     /// its weights on the GPUs, a range each: the first member, the last to go

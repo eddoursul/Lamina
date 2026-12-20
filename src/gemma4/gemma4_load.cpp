@@ -7,6 +7,7 @@
 #include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
+#include "lamina/core/card_loader.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/gpu_select.hpp"
@@ -23,7 +24,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <map>
 #include <set>
 #include <vector>
 
@@ -37,46 +37,16 @@ namespace {
 
 constexpr int kReadAheadThreads = 8;   // the file's reads in flight (GgufLoader::read_ahead)
 
-int current_device() {
-    int dev = 0;
-    CK(cudaGetDevice(&dev));
-    return dev;
-}
+constexpr const char* kWeights = "Gemma 4's weights";   // (the uploads' errors name them)
 
-/// The shared loader with this path's matrices: a tensor's GGUF blocks on the current device (with the arena's zeroed
-/// tail), their uploads queued for the load's end, a list a device
-struct Loader : lamina::core::GgufLoader {
-    std::map<int, std::vector<lamina::core::Upload>> jobs;
-    uint64_t bytes = 0;
-    using GgufLoader::GgufLoader;
-    Mat mat(const std::string& name) {
-        const lamina::TensorInfo* t = nullptr;
-        const uint8_t* d = device_room(name, jobs[current_device()], &t);
-        Mat w = lamina::core::mat_shape(*t);
-        w.d = d;
-        bytes += lamina::tensor_payload_bytes(*t);
-        return w;
-    }
-    const float* vec(const std::string& name) {
-        bytes += find(name)->elements() * sizeof(float);
-        return f32(name);
-    }
+/// The layer split's loader with this path's one-value tensors
+struct Loader : lamina::core::CardLoader {
+    using CardLoader::CardLoader;
     /// A one-value tensor's value on the host (layer_output_scale), 1 where the file has none
     float scalar(const std::string& name) const {
         if (!has(name)) return 1.f;
         const std::vector<float> v = floats(name);
         return v.empty() ? 1.f : v[0];
-    }
-    bool send(std::string& err) {   // (each device's from it, the current one current again after)
-        const int here = current_device();
-        bool ok = true;
-        for (auto& [dev, list] : jobs) {
-            CK(cudaSetDevice(dev));
-            ok = ok && lamina::core::upload_parallel(list, "Gemma 4's weights", err);
-        }
-        jobs.clear();
-        CK(cudaSetDevice(here));
-        return ok;
     }
 };
 
@@ -164,7 +134,7 @@ bool plan_stages(const lamina::GgufModel& gm, Model& m, const Placement& where, 
                  std::string& err) {
     const Geometry& g = m.g;
     const int nl = (int) g.n_layers;
-    const std::vector<int> devs = where.devs.empty() ? std::vector<int>{current_device()} : where.devs;
+    const std::vector<int> devs = where.devs.empty() ? std::vector<int>{Loader::current_device()} : where.devs;
     if (one_card(g) && !where.split.empty()) {
         err = "--layer-split: Gemma 4 E2B's and E4B's layers stay on one GPU";
         return false;
@@ -284,7 +254,7 @@ bool load(const std::string& path, Model& m, const Placement& where, uint64_t dr
     for (int l = 0; l < (int) g.n_layers; ++l) last_reader[(size_t) m.layers[(size_t) l].kv_layer] = l;
     for (int l = 0; l < (int) g.n_layers; ++l)
         m.layers[(size_t) l].last_on_cells = last_reader[(size_t) m.layers[(size_t) l].kv_layer] == l;
-    if (!L.send(err)) return false;
+    if (!L.send(kWeights, err)) return false;
     L.drop_ahead();
     for (int64_t l = 0; g.moe() && l < g.n_layers; ++l) {   // a layer's experts in host memory at a time
         const std::string p = lamina::block_prefix(l);
@@ -293,7 +263,7 @@ bool load(const std::string& path, Model& m, const Placement& where, uint64_t dr
         const uint64_t before = L.bytes;
         if (!L.read_ahead([&](const std::string& n) { return n.starts_with(p) && n.ends_with("_exps.weight"); },
                           kReadAheadThreads, false, err) ||
-            !experts(L, g, l, m.layers[(size_t) l], err) || !L.send(err))
+            !experts(L, g, l, m.layers[(size_t) l], err) || !L.send(kWeights, err))
             return false;
         stage_bytes[(size_t) s] += L.bytes - before;
         L.drop_ahead();
@@ -336,7 +306,7 @@ bool load_drafter(const std::string& path, Model& m, std::string& err) {
         if (y.full) y.rope_ff = m.rope_ff;
         d.src.push_back((int) m.g.kv_layer(d.g.full(l) ? m.g.last_full() : m.g.last_swa()));
     }
-    if (!L.send(err)) return false;
+    if (!L.send(kWeights, err)) return false;
     d.on = true;
     m.gib += (double) L.bytes / (double) lamina::kGiB;
     std::fprintf(stderr, "lamina: %s: the drafter, %lld layers, %.2f GiB on the GPU\n", path.c_str(),
