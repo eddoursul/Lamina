@@ -152,7 +152,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         CK(lamina::core::dmalloc(&pr.xil, K::native_q8_1_il_bytes((int) w.in, kMaxT)));
         n_groups = dzero<int32_t>(1);
         CK(lamina::core::dmalloc(&escr, K::native_expert_scratch_bytes((int64_t) (kMaxT * Kp), w.ff_exp)));
-        CK(lamina::core::hmalloc(&hpin, ((size_t) tmax + 1) * sizeof(int32_t), cudaHostAllocDefault));
+        tok_stage.alloc(tmax);
         const size_t parts = partials(g);
         pacc = dzero<float>(parts * g.head_dim);
         pm = dzero<float>(parts);
@@ -169,7 +169,6 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         rcur = dzero<int32_t>((size_t) E);
         rbounds = dzero<int32_t>((size_t) E + 1);
         rmax = dzero<int32_t>(1);
-        CK(lamina::core::hmalloc(&hroute, ((size_t) E + 2) * sizeof(int32_t), cudaHostAllocDefault));
     });
     // the context: --max-context's, else what each card's free VRAM above its reserve and its rows' buffers holds
     std::vector<uint64_t> keep = reserve;
@@ -243,9 +242,9 @@ int64_t Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(in
         seq.insert(seq.end(), toks + done, toks + done + T);
         advance(T);
         done += T;
-        CK(cudaStreamSynchronize(st));   // (the chunk read, the last card's done after the others')
         if (on_chunk && !on_chunk(done)) break;
     }
+    CK(cudaStreamSynchronize(st));   // (the last card's done after the others': the read's time counts them)
     return done;
 }
 

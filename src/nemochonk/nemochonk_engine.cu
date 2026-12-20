@@ -12,7 +12,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 
 #include "nemochonk_kernels.cuh"
 
@@ -40,12 +39,7 @@ int Engine::score_grid(int64_t cells) {
 }
 
 void Engine::put_tokens(const int32_t* toks, int T) {
-    each_card([&](int) {
-        CK(cudaStreamSynchronize(st));   // (hpin's last copy read)
-        hpin[0] = (int32_t) pos;
-        std::memcpy(hpin + 1, toks, (size_t) T * 4);
-        CK(cudaMemcpyAsync(pos0, hpin, (size_t) (T + 1) * 4, cudaMemcpyHostToDevice, st));
-    });
+    each_card([&](int) { tok_stage.put(pos0, pos, toks, T, st); });
 }
 
 void Engine::attention(size_t li, int T) {
@@ -145,11 +139,9 @@ void Engine::experts_rows(const Layer& L, int r0, int T) {
 void Engine::experts_mmq(const Layer& L, int T) {
     const Geometry& g = m->g;
     const int LT = (int) g.n_latent, E = (int) g.n_expert, Kp = (int) g.top_k, FE = (int) L.gl.n_ff, n_ent = T * Kp;
-    // the entries sorted by expert; the most rows one has and the bounds on the host (MMQ's tiles)
+    // the entries sorted by expert, MMQ's tiles laid out from the bounds on the device (no wait for the host, so a
+    // layer split's cards run a prompt's chunks at once)
     CK(K::sort_entries(ids, n_ent, Kp, E, rcnt, rcur, rbounds, rmax, ent_dst, ent_tok, rinv, st));
-    CK(cudaMemcpyAsync(hroute, rmax, 4, cudaMemcpyDeviceToHost, st));
-    CK(cudaMemcpyAsync(hroute + 1, rbounds, ((size_t) E + 1) * 4, cudaMemcpyDeviceToHost, st));
-    CK(cudaStreamSynchronize(st));
     // up of each expert's rows, relu^2, down into the sorted rows (k_moe_sum reads them through rinv)
     MMQ::quantize(lat, ent_tok, pr.mq_x, L.gl.gu_type, LT, LT, n_ent, st);
     MMQ::Product up;
@@ -161,11 +153,11 @@ void Engine::experts_mmq(const Layer& L, int T) {
     up.n = E;
     up.xq = pr.mq_x;
     up.bounds = rbounds;
-    up.bounds_h = hroute + 1;
     up.ids = ident;
     up.ids_rows = ident_rows;
     up.total_rows = n_ent;
-    up.max_rows = hroute[0];
+    up.max_rows = T;                     // (a token picks an expert once)
+    up.opt_rows = (n_ent + E - 1) / E;   // the tile width for an expert's mean rows, as llama.cpp's launches
     up.dst = mq_u;
     up.ld_dst = FE;
     pr.mctx->run(up, st);

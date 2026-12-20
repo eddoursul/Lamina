@@ -25,6 +25,7 @@
 #include "lamina/artifact/model_family.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/split_cards.hpp"
+#include "lamina/core/token_stage.hpp"
 #include "lamina/kernels/gemm.hpp"
 #include "lamina/nemochonk/engine.hpp"
 #include "lamina/nemochonk/split.hpp"
@@ -88,7 +89,7 @@ struct Card {
     float *pm = nullptr, *pl = nullptr, *pacc = nullptr;
     int score_blocks = 1;      // k_scores' blocks a row: the context's tiles, a full wave of the card at most
     int32_t* pos0 = nullptr;   // [0] the position, [1..] the tokens
-    int32_t* hpin = nullptr;   // pinned staging of pos0
+    lamina::core::TokenStage tok_stage;   // their pinned staging
     // the head (the last card's)
     float* logits = nullptr;
     int32_t* pick = nullptr;
@@ -97,7 +98,6 @@ struct Card {
     // map, their up and hidden rows
     int32_t *rcnt = nullptr, *rcur = nullptr, *rbounds = nullptr, *rmax = nullptr, *ident = nullptr, *rinv = nullptr;
     int64_t ident_rows = 0;
-    int32_t* hroute = nullptr;   // pinned: the most rows an expert has, then the bounds
     float *mq_u = nullptr, *mq_h = nullptr;
     void* mq_hq = nullptr;
     cudaGraphExec_t gx[2][kMaxT + 1] = {};   // a window's part: [the indexer picks][rows]
@@ -155,7 +155,8 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     bool picks(int T) const { return pos + T > m->g.idx_top_k; }
     void advance(int T) { pos += T; }
     /// The tokens at the position, in forwards of up to tmax rows; the last row's logits stay.  on_chunk(done) after
-    /// each forward, false: the read ends there (the tokens read are returned).
+    /// each forward is queued, false: the read ends there (the tokens read are returned).  The forwards are not
+    /// waited for in between: a layer split's cards run consecutive ones at once.
     int64_t feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk = nullptr);
     /// Logits row r (host)
     void host_logits(int r, std::vector<float>& out);
