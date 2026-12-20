@@ -45,8 +45,10 @@ inline float inkling_act(float g, float u, float beta, float lbeta) {
     return beta * std::tanh(g / beta) / (1.f + std::exp(-g)) * (lbeta * std::tanh(u / lbeta));
 }
 
-[[noreturn]] void refuse_act(const char* who) {
-    std::fprintf(stderr, "lamina: %s given GELU experts, which the GPU's kernels alone run\n", who);
+/// Gemma 4's GELU experts and NemoChonk's relu^2 ones: the GPU's kernels alone run them
+[[noreturn]] void refuse_act(const char* who, ExpertAct act) {
+    std::fprintf(stderr, "lamina: %s given %s experts, which the GPU's kernels alone run\n", who,
+                 act == ExpertAct::gelu ? "GELU" : "relu^2");
     std::abort();
 }
 
@@ -416,7 +418,7 @@ void dot_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* x, 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
                     int r1) {
     check_group(nt, "native_gu_rows");
-    if (f.act == ExpertAct::gelu) refuse_act("native_gu_rows");
+    if (f.act == ExpertAct::gelu || f.act == ExpertAct::relu2) refuse_act("native_gu_rows", f.act);
     if (f.act == ExpertAct::inkling) {   // Inkling 2: the products times the blob's gate/up scale, then its activation
         float sc = 1.f;
         if (f.scale_off) std::memcpy(&sc, blob + f.scale_off, 4);

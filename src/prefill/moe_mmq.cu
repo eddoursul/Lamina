@@ -623,19 +623,19 @@ void Context::run(const Product& p, void* stream) {
     ck(cudaGetLastError(), "mul_mat_q");
 }
 
-void Context::run_down(const Product& gate_up, size_t down_off, int down_type, const float* h, void* hq, float* dst,
-                       void* stream) {
-    if (gate_up.tab) lamina::kernels::refuse("prefill mmq: run_down reads down matrices at w, not through a table");
-    const int64_t n_ff = gate_up.w_rows / 2;
-    quantize(h, nullptr, hq, down_type, n_ff, n_ff, gate_up.total_rows, stream);
-    Product down = gate_up;
-    down.w = (const uint8_t*) gate_up.w + down_off;
+void Context::run_down(const Product& up, size_t down_off, int down_type, const float* h, void* hq, float* dst,
+                       void* stream, bool gated) {
+    if (up.tab) lamina::kernels::refuse("prefill mmq: run_down reads down matrices at w, not through a table");
+    const int64_t n_ff = gated ? up.w_rows / 2 : up.w_rows;
+    quantize(h, nullptr, hq, down_type, n_ff, n_ff, up.total_rows, stream);
+    Product down = up;
+    down.w = (const uint8_t*) up.w + down_off;
     down.type = down_type;
-    down.w_rows = gate_up.w_cols;
+    down.w_rows = up.w_cols;
     down.w_cols = n_ff;
     down.xq = hq;
     down.dst = dst;
-    down.ld_dst = gate_up.w_cols;
+    down.ld_dst = up.w_cols;
     run(down, stream);
 }
 

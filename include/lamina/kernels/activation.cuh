@@ -6,7 +6,7 @@
 //   _rn    the same exponential, the division correctly rounded (what `/` is in a file without the flag)
 //   _expf  CUDA's expf (within 2 ulp) and the division correctly rounded, the qwen35 path's: for files without the
 //          flag (under it, expf is __expf)
-// And SwiGLU's clamped form, ggml's tanh GELU (GEGLU is gelu(gate) * up).
+// And SwiGLU's clamped form, ggml's tanh GELU (GEGLU is gelu(gate) * up), NemoChonk's clamped relu^2.
 #pragma once
 
 #include "lamina/kernels/fast_math.cuh"
@@ -53,5 +53,12 @@ __device__ __forceinline__ float gelu_tanh(const float x) {
     return 0.5f * x * (1.0f + tanhf(kSqrt2OverPi * x * (1.0f + kCoefA * x * x)));
 }
 __device__ __forceinline__ float sigmoid_expf(const float x) { return __frcp_rn(1.0f + expf(-x)); }
+
+/// relu(c tanh(x / c))^2 as ggml-cuda computes llama.cpp's clamped relu^2 (ggml_scale by 1 / c, tanh, ggml_scale by c,
+/// relu, sqr): NemoChonk's MLPs' and experts' activation, c its kReluClamp
+__device__ __forceinline__ float relu2_soft(const float x, const float c) {
+    const float r = fmaxf(tanhf(x * __frcp_rn(c)) * c, 0.0f);
+    return r * r;
+}
 
 }   // namespace lamina::kernels

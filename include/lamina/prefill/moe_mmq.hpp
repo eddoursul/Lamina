@@ -107,12 +107,12 @@ public:
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
     void run(const Product& p, void* stream);
-    /// The down product after `gate_up`, a gate+up product reading its matrices at `w` (not through `tab`): `h`
-    /// ([total_rows, w_rows / 2], the gated activation of gate_up's rows) quantized into `hq` for `down_type`, times
-    /// each expert's down matrix ([w_cols, w_rows / 2], `down_off` bytes into its blob) into `dst` ([total_rows,
-    /// w_cols]); the experts, their rows and the row map gate_up's.
-    void run_down(const Product& gate_up, size_t down_off, int down_type, const float* h, void* hq, float* dst,
-                  void* stream);
+    /// The down product after `up`, a gate+up product (`gated`; else an up product alone) reading its matrices at `w`
+    /// (not through `tab`): `h` ([total_rows, n_ff]: n_ff = w_rows / 2 gated, else w_rows; the activation of up's
+    /// rows) quantized into `hq` for `down_type`, times each expert's down matrix ([w_cols, n_ff], `down_off` bytes
+    /// into its blob) into `dst` ([total_rows, w_cols]); the experts, their rows and the row map up's.
+    void run_down(const Product& up, size_t down_off, int down_type, const float* h, void* hq, float* dst, void* stream,
+                  bool gated = true);
     /// A dense product: dst[t, r] (`ld_dst` floats a row) = row r of `w` ([rows, cols] of `ggml_type`) . row t of `xq`
     /// (quantize / quantize_f16 of `T` rows of `cols`).
     void run_dense(const void* w, int ggml_type, int64_t rows, int64_t cols, const void* xq, int64_t T, float* dst,

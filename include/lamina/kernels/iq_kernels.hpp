@@ -74,7 +74,7 @@ struct NativeExpertLayout {
     const float* d_signs = nullptr;   // their sign vector, n_ff floats on this device, or null
     float swiglu_limit = 0.f;         // SwiGLU's clamp: silu(min(g, L)) * clamp(u, -L, L) (Hy4-flash); 0: none
     ExpertAct act = ExpertAct::swiglu;
-    float act_beta = 0.f, act_lbeta = 0.f;
+    float act_beta = 0.f, act_lbeta = 0.f;   // Inkling 2's betas; relu2's clamp in act_beta
     size_t scale_off = 0;   // > 0: two floats there in the blob, the scales of its gate/up and down rows'
                             // products (NVFP4's per-expert scales); the q8_1 kernels alone read them
     bool x_il = false;      // the caller's q8_1 activations are interleaved (q8_1_il16.hpp): the kernels
@@ -90,6 +90,14 @@ static_assert(sizeof(NativeExpertLayout) == 6 * sizeof(int) + 3 * sizeof(float) 
 bool native_expert_il(const NativeExpertLayout& L);
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int gu_act = -1,
                                         int d_act = -1);
+/// `L` for an expert without gate rows, its blob [up rows | down rows] (ExpertAct::relu2: the up rows where the
+/// gate's were, up_off 0, which the gate/up kernels read as one matrix)
+inline NativeExpertLayout ungated_layout(NativeExpertLayout L) {
+    L.up_off = 0;
+    L.down_off = (size_t) L.n_ff * L.gu_row;
+    L.bytes = L.down_off + (size_t) L.n_embd * L.d_row;
+    return L;
+}
 
 /// Whether --expert-math exact (cpu::NativeFmt::exact: the CPU pool's ggml arithmetic on the GPU) has bit-exact GPU
 /// kernels for these weight and CPU activation types (Q4_K/Q5_K gate/up with Q8_K, and Q5_1 + Q8_1 or Q8_0 + Q8_0

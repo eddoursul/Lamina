@@ -33,8 +33,9 @@ namespace lamina::kernels {
 namespace {
 
 /// A layout's activation of a gate and an up value (ExpertAct): SwiGLU, Inkling 2's (the gate capped at beta and up
-/// at lbeta), or ggml's tanh GELU of the gate times up
+/// at lbeta), ggml's tanh GELU of the gate times up, or NemoChonk's clamped relu^2 of the up value alone
 __device__ __forceinline__ float expert_act(float g, float u, const NativeExpertLayout& L) {
+    if (L.act == ExpertAct::relu2) return relu2_soft(u, L.act_beta);
     if (L.act == ExpertAct::inkling)
         return L.act_beta * tanhf(g / L.act_beta) / (1.0f + __expf(-g)) * (L.act_lbeta * tanhf(u / L.act_lbeta));
     if (L.act == ExpertAct::gelu) return gelu_tanh(g) * u;
@@ -140,6 +141,7 @@ native_gus_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t*
     const int nb = (int) (L.n_embd / F::qk), xb = (int) (L.n_embd / 32), hb = (int) (L.n_ff / 32);
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const float sc = blob_scale(grp_ptr[g], L, 0);
+    const bool gate = L.act != ExpertAct::relu2;   // (an ungated blob: its up rows alone, wu == wg)
     for (int b0 = e0; b0 < e1; b0 += GUS_BATCH) {
         const int b1 = min(e1, b0 + GUS_BATCH);
         for (int e = b0; e < b1; ++e) {
@@ -147,15 +149,23 @@ native_gus_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t*
             float sg[GUS_ROWS], su[GUS_ROWS];
 #pragma unroll
             for (int i = 0; i < GUS_ROWS; ++i) sg[i] = su[i] = 0.0f;
-            for (int k = lane; k < nb * F::ipb; k += 32) {
-                const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-                const block_q8_1* xk = x + kbx * (F::qk / 32);
+            if (gate)
+                for (int k = lane; k < nb * F::ipb; k += 32) {
+                    const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                    const block_q8_1* xk = x + kbx * (F::qk / 32);
 #pragma unroll
-                for (int i = 0; i < GUS_ROWS; ++i) {
-                    sg[i] += F::dot(wg + (size_t) i * L.gu_row, xk, kbx, iqs);
-                    su[i] += F::dot(wu + (size_t) i * L.gu_row, xk, kbx, iqs);
+                    for (int i = 0; i < GUS_ROWS; ++i) {
+                        sg[i] += F::dot(wg + (size_t) i * L.gu_row, xk, kbx, iqs);
+                        su[i] += F::dot(wu + (size_t) i * L.gu_row, xk, kbx, iqs);
+                    }
                 }
-            }
+            else
+                for (int k = lane; k < nb * F::ipb; k += 32) {
+                    const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                    const block_q8_1* xk = x + kbx * (F::qk / 32);
+#pragma unroll
+                    for (int i = 0; i < GUS_ROWS; ++i) su[i] += F::dot(wu + (size_t) i * L.gu_row, xk, kbx, iqs);
+                }
 #pragma unroll
             for (int i = 0; i < GUS_ROWS; ++i) {
                 const float gv = warp_sum(sg[i]) * sc, uv = warp_sum(su[i]) * sc;
