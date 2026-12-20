@@ -20,6 +20,7 @@ enum class DraftSource {
     kDSpark,       ///< Inkling 2: a DSpark drafter beside the model, asked for by default (resolve_drafter)
     kDFly2,        ///< Hy4-flash: DFly2 beside the model, else the file's MTP block, where drafts are asked for
     kAssistant,    ///< Gemma 4: its gemma4-assistant drafter beside the model, asked for by default (resolve_drafter)
+    kMtpHead,      ///< Mistral 5 Nano: the file's MTP block, else an MTP head beside the model (resolve_drafter)
 };
 
 struct FamilyFacts {

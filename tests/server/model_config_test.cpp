@@ -830,6 +830,30 @@ int main() {
                                                                  ", an MTP head (--drafter " + gone.string() +
                                                                  " is not there)" &&
               (args(g7) == std::vector<std::string>{"--drafter", whole.string()}));
+        // Mistral 5 Nano's (an expert width a layer): its own head beside a model without a block, not another
+        // model's; none where the model's file has its block
+        const fs::path nm = dir / "nemochonk";
+        fs::create_directories(nm, ec);
+        auto nemo = [](uint64_t blocks, uint64_t nextn, uint64_t ff) {
+            std::vector<uint64_t> widths(blocks, ff);
+            widths[0] = 0;   // (a dense layer)
+            return std::vector<fixture::Kv>{fixture::str("general.architecture", "nemochonk"),
+                                            fixture::u32("nemochonk.block_count", blocks),
+                                            fixture::u32("nemochonk.nextn_predict_layers", nextn),
+                                            fixture::u32("nemochonk.embedding_length", 3072),
+                                            fixture::u32("nemochonk.expert_count", 512),
+                                            fixture::u32s("nemochonk.expert_feed_forward_length", widths)};
+        };
+        fixture::write(nm / "n.gguf", nemo(40, 0, 4096), {{"blk.0.attn_q.weight", {32}, 0, 1}});
+        const fs::path nhead = (nm / "mtp-n-Q8_0.gguf").lexically_normal();
+        fixture::write(nhead, nemo(41, 1, 4096), {{"blk.40.ffn_up_exps.weight", {64}, 0, 1}});
+        fixture::write(nm / "mtp-other.gguf", nemo(41, 1, 2048), {{"blk.40.ffn_up_exps.weight", {8}, 0, 1}});
+        json n1 = {{"model", (nm / "n.gguf").string()}, {"args", json::array()}};
+        CHECK(lamina::resolve_drafter(n1, "nemochonk") == "[lamina] drafter: " + nhead.string() &&
+              (args(n1) == std::vector<std::string>{"--drafter", nhead.string()}));
+        fixture::write(nm / "own.gguf", nemo(41, 1, 4096), {{"blk.40.ffn_up_exps.weight", {64}, 0, 1}});
+        json n2 = {{"model", (nm / "own.gguf").string()}, {"args", json::array()}};
+        CHECK(lamina::resolve_drafter(n2, "nemochonk").empty() && args(n2).empty());
         // the layer's file comes first
         fs::copy_file(layer, un / lamina::kDraftLayerFile, ec);
         json g8 = {{"model", (un / "m.gguf").string()}, {"args", json::array()}};
@@ -984,7 +1008,8 @@ int main() {
         out = report(small, {"--max-context", "2000000"}, st);
         CHECK(st.size() == 1 && st[0].rfind("--max-context 2000000 is past the about", 0) == 0);
 
-        // NemoChonk: its split planned at the longest context it holds, the embedding in RAM, its MTP block unread
+        // NemoChonk: its split planned at the longest context it holds, the embedding in RAM, the file's MTP block
+        // drafting with the last card (its cells there too); with --drafts-per-step 0 or no block, none
         lamina::ModelFacts nc = sized(5ull << 30);
         nc.arch = "nemochonk";
         nc.context = 1048576;
@@ -995,12 +1020,22 @@ int main() {
         nc.card_cell_bytes = 256;
         out = report(nc, json::array(), st);
         CHECK(out.find("  RAM: the embedding, 1.0 GiB, pinned") != std::string::npos &&
-              out.find("the last with the head; K and V for about") != std::string::npos &&
-              out.find("  drafts: none (the engine drafts no tokens") != std::string::npos && st.empty());
+              out.find("the last with the head and the MTP block; K and V for about") != std::string::npos &&
+              out.find("  drafts: the file's MTP block, up to 2 a window") != std::string::npos && st.empty());
         // its context then: more than the 32,768 cells Gemma 4's plan keeps room for, the cards' rooms past the
         // layers' weights and states
         const size_t ctx_at = out.find("  context: about ");
-        CHECK(ctx_at != std::string::npos && std::atof(out.c_str() + ctx_at + 17) > 32.0);
+        const double drafting = std::atof(out.c_str() + ctx_at + 17);
+        CHECK(ctx_at != std::string::npos && drafting > 32.0);
+        out = report(nc, {"--drafts-per-step", "0"}, st);
+        const size_t plain_at = out.find("  context: about ");
+        CHECK(out.find("the last with the head; K and V for about") != std::string::npos &&
+              out.find("  drafts: none (--drafts-per-step 0)") != std::string::npos && plain_at != std::string::npos &&
+              std::atof(out.c_str() + plain_at + 17) > drafting && st.empty());
+        nc.bytes -= nc.unread_bytes;
+        nc.unread_bytes = 0;
+        out = report(nc, json::array(), st);
+        CHECK(out.find("  drafts: none (no MTP block in the model's file") != std::string::npos && st.empty());
     }
 
     {   // lamina check on Inkling 2: a made-up file's facts (no file: nothing beside it is found) on made-up cards

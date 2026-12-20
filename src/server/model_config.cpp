@@ -621,6 +621,7 @@ constexpr double kGemma4BesideGiB = 1.9;
 // NemoChonk: what its engine keeps on a card beside the weights, the cells and the states: a prompt chunk's buffers,
 // the decode attention's partials and the CUDA context (a start over three cards, measured, and a margin)
 constexpr double kNemoChonkBesideGiB = 2.2;
+constexpr int kNemoChonkChunkRows = 1024;   // the engine's prompt chunk (its --prefill), the MTP block's rows
 
 /// "1,048,576"
 std::string with_commas(int64_t n) {
@@ -661,6 +662,7 @@ private:
         bool longest = false;
         int64_t grain = 1;
         int last_from = 0;                  // the last card's first layer, at the latest
+        double last_cell = 0;               // the last card's bytes a cell beside its layers' (a drafter's cells)
         std::string host_what, last_what;   // what the engine keeps in pinned RAM, what the last card takes besides
         std::vector<const GpuInfo*> cards;
         std::vector<double> free;   // each card's VRAM past its reserve, the engine's buffers and an encoder there
@@ -1100,18 +1102,44 @@ void ModelReport::gemma4() {
 
 void ModelReport::nemochonk() {
     // NemoChonk: its layers split over the fewest of its cards that hold them at --max-context's cells, else at the
-    // longest context they hold (the engine's plan, lamina/nemochonk/split.hpp), the embedding in pinned RAM; its
-    // file's MTP block left unread
+    // longest context they hold (the engine's plan, lamina/nemochonk/split.hpp), the embedding in pinned RAM; where it
+    // drafts, its MTP block (the file's, else an MTP head beside it) with the last card: its weights, its buffers at a
+    // prompt chunk's rows, its cells
+    json probe = c;   // the drafter as the start finds it
+    const std::string line = resolve_drafter(probe, m.arch);
+    const std::vector<std::string> pa = engine_args(probe);
+    const std::string per_step =
+        EngineArgs(pa).value("--drafts-per-step").value_or(std::to_string(nemochonk::kDraftsPerStep));
+    const std::string head = drafter_arg(pa);
+    double block = (double) m.unread_bytes;   // (the file's own block)
+    if (!head.empty()) {
+        block = 0.0;
+        try {
+            for (const TensorInfo& t : GgufFile(config_path(c, head)).tensors())
+                if (block_layer(t.name) >= 0) block += (double) tensor_payload_bytes(t);
+        } catch (const std::exception&) {}
+    }
+    const bool drafts = per_step != "0" && block > 0.0 && !m.layer_cell_bytes.empty();
     whole = (double) (m.context > 0 ? m.context : kQwenDefaultCtx);
     SplitPlan p;
     p.longest = true;
     p.grain = nemochonk::kCellGrain;
     p.beside = kNemoChonkBesideGiB;
     p.host_what = "the embedding";
-    p.last_what = "the head";
+    p.last_what = drafts ? "the head and the MTP block" : "the head";
     p.last_from = (int) m.layer_bytes.size() - 1;
+    if (drafts) {
+        p.drafter = head.empty() ? "the file's MTP block" : head;
+        p.draft_bytes = block + (double) nemochonk::mtp_buffer_bytes(m.n_embd, kNemoChonkChunkRows);
+        p.last_cell = (double) *std::max_element(m.layer_cell_bytes.begin(), m.layer_cell_bytes.end());
+    }
     split_model(p);
-    say("  drafts: none (the engine drafts no tokens for this model: one token a step)");
+    if (!line.empty()) say("  " + std::string(after_prefix(line, kLogPrefix).value_or(line)));
+    if (per_step == "0") say("  drafts: none (--drafts-per-step 0)");
+    else if (!drafts) say("  drafts: none (no MTP block in the model's file, and no MTP head, mtp-*.gguf, beside it)");
+    else
+        say("  drafts: " + std::string(head.empty() ? "the file's MTP block" : "the MTP head beside the model") +
+            ", up to " + per_step + " a window");
 }
 
 void ModelReport::split_model(SplitPlan& p) {
@@ -1161,7 +1189,9 @@ void ModelReport::split_at(SplitPlan& p, double cells) const {   // the rooms, t
     for (size_t l = 0; l < m.layer_bytes.size(); ++l)
         p.cost.push_back(m.layer_bytes[l] + m.layer_state_bytes[l] +
                          (uint64_t) ((double) m.layer_cell_bytes[l] * cells));
-    if (!p.cost.empty()) p.ends = core::split_stages(p.cost, p.rooms, p.last, p.last_from);
+    if (p.cost.empty()) return;
+    p.cost.back() += (uint64_t) (p.last_cell * cells);   // (the last layer's card is the last)
+    p.ends = core::split_stages(p.cost, p.rooms, p.last, p.last_from);
 }
 
 void ModelReport::split_none(const SplitPlan& p) {   // no split over its cards holds it
@@ -1175,7 +1205,7 @@ void ModelReport::split_none(const SplitPlan& p) {   // no split over its cards 
 }
 
 void ModelReport::split_one_card(const SplitPlan& p) {   // the model on its card, the context what its room holds
-    const double cell = (double) (m.cell_bytes_fp16 + m.card_cell_bytes);
+    const double cell = (double) (m.cell_bytes_fp16 + m.card_cell_bytes) + p.last_cell;
     const double free_room = p.free[0] - p.on_card - p.draft_bytes - (double) m.state_bytes;
     const double fits = cell > 0 ? std::max(0.0, std::floor(free_room / cell)) : 0.0;
     if (m.host_bytes > 0) say("  RAM: " + p.host_what + ", " + gib((double) m.host_bytes) + ", pinned");
@@ -1192,8 +1222,9 @@ void ModelReport::split_cards(const SplitPlan& p) {   // each card its layers, t
     double fits = whole;
     for (size_t i = 0; i < p.ends.size(); ++i) {
         const int lo = i == 0 ? 0 : p.ends[i - 1], hi = p.ends[i];
-        double weights = i + 1 == p.ends.size() ? (double) p.last : 0.0, states = 0.0,
-               cell = (double) m.card_cell_bytes;
+        const bool last = i + 1 == p.ends.size();
+        double weights = last ? (double) p.last : 0.0, states = 0.0,
+               cell = (double) m.card_cell_bytes + (last ? p.last_cell : 0.0);
         for (int l = lo; l < hi; ++l) {
             weights += (double) m.layer_bytes[(size_t) l];
             states += (double) m.layer_state_bytes[(size_t) l];

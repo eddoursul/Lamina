@@ -121,7 +121,7 @@ const FamilyFacts& family_facts(ModelFamily family) {
                                        .sampling_thinking = mistral_card,
                                        .sampling_plain = mistral_card,
                                        .lends_main_only = "",
-                                       .drafts = DraftSource::kNone,
+                                       .drafts = DraftSource::kMtpHead,
                                        .expert_tiers = false,
                                        .lends_none =
                                            "Mistral 5 Nano's engine lends no VRAM: the encoder keeps its own"};
