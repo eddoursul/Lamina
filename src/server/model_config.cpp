@@ -1115,7 +1115,8 @@ void ModelReport::nemochonk() {
     if (!head.empty()) {
         block = 0.0;
         try {
-            for (const TensorInfo& t : GgufFile(config_path(c, head)).tensors())
+            const GgufFile f(config_path(c, head));
+            for (const TensorInfo& t : f.tensors())
                 if (block_layer(t.name) >= 0) block += (double) tensor_payload_bytes(t);
         } catch (const std::exception&) {}
     }
