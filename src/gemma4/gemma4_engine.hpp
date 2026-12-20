@@ -28,6 +28,7 @@
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/split_cards.hpp"
+#include "lamina/core/token_stage.hpp"
 #include "lamina/gemma4/engine.hpp"
 #include "lamina/kernels/gemm.hpp"
 #include "lamina/kernels/sampler.hpp"
@@ -92,7 +93,7 @@ struct Card {
     // picture's rows: token 0's, as llama.cpp reads them)
     float* ple_in = nullptr;
     int32_t* ple_tok = nullptr;
-    int32_t* hpin = nullptr;   // pinned staging: [0] the position, [1..] the tokens
+    lamina::core::TokenStage tok_stage;   // pos0's pinned staging: [0] the position, [1..] the tokens
     unsigned long long* grp_ptr = nullptr;
     int32_t *grp_start = nullptr, *n_groups = nullptr, *ent_dst = nullptr, *ent_tok = nullptr;
     void* argmax_scratch = nullptr;

@@ -321,7 +321,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
         ident_rows = rs.ident_rows;
         pos0 = tok_pos;
         tok = tok_pos + 1;
-        CK(lamina::core::hmalloc(&hpin, ((size_t) tmax + 1) * sizeof(int32_t), cudaHostAllocDefault));
+        tok_stage.alloc(tmax);
         if (use_mmq && g.moe()) MMQ::iota(ident, ident_rows, st);   // (after ident's zeros: dzero's landed)
     });
     if (tmax > kMaxT)

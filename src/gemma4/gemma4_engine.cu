@@ -19,7 +19,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <type_traits>
 
 namespace lamina::gemma4 {
@@ -122,12 +121,7 @@ void fa_launch(const float* q, const g4fa::Src& src, float* out, int T, int H, i
 }   // namespace
 
 void Engine::put_tokens(const int32_t* toks, int T) {
-    each_card([&](int) {
-        CK(cudaStreamSynchronize(st));   // (hpin's last copy read)
-        hpin[0] = (int32_t) pos;
-        std::memcpy(hpin + 1, toks, (size_t) T * 4);
-        CK(cudaMemcpyAsync(pos0, hpin, (size_t) (T + 1) * 4, cudaMemcpyHostToDevice, st));
-    });
+    each_card([&](int) { tok_stage.put(pos0, pos, toks, T, st); });
 }
 
 void Engine::attention(const Layer& L, int li, int T) {
