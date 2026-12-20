@@ -173,19 +173,42 @@ struct ConvIn {
     }
 };
 
-/// y[t][c] = silu(sum_j taps[c][j] x[t - 3 + j][c]), the rows before the first from `state` (ggml_ssm_conv's sum)
-__global__ void k_gdp_conv(ConvIn in, const float* taps, const float* state, float* y, int T) {
-    const int C = in.channels();
-    const int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
-    if (c >= C) return;
+constexpr int kSteps = (int) lamina::nemochonk::kHouseholder;
+constexpr int kGdpVecs = 1 + kSteps;               // a token's head: q, then the steps' k
+constexpr float kQkScale = 0.08838834764831845f;   // 1 / sqrt(kSsmState)
+constexpr int kConvThreads = 2 * kSsmState;        // k_gdp_conv's block: two vectors' channels
+constexpr float kSoftplusLinear = 20.f;            // softplus(x) = x from here (ggml's)
+
+/// y[t][c] = silu(sum_j taps[c][j] x[t - 3 + j][c]), the rows before the first from `state` (ggml_ssm_conv's sum);
+/// q's and the k's vectors (the first nq + nk channels, kSsmState each: a block's halves) L2-normed (llama.cpp's
+/// build_gdn_l2_norm: an RMS norm of eps / 128, then 1 / sqrt(128))
+__global__ void __launch_bounds__(kConvThreads) k_gdp_conv(ConvIn in, const float* taps, const float* state, float* y,
+                                                           float eps) {
+    __shared__ float part[kConvThreads / 32];
+    const int C = in.channels(), t = blockIdx.y, tid = threadIdx.x;
+    const int c = blockIdx.x * kConvThreads + tid;
     float s = 0.f;
+    if (c < C) {
 #pragma unroll
-    for (int j = 0; j < kConvTaps; ++j) {
-        const int r = t - kConvTail + j;
-        const float x = r >= 0 ? in.at(r, c) : state[(size_t) (kConvTail + r) * C + c];
-        s += x * taps[(size_t) c * kConvTaps + j];
+        for (int j = 0; j < kConvTaps; ++j) {
+            const int r = t - kConvTail + j;
+            const float x = r >= 0 ? in.at(r, c) : state[(size_t) (kConvTail + r) * C + c];
+            s += x * taps[(size_t) c * kConvTaps + j];
+        }
+        s = silu_fast(s);
     }
-    y[(size_t) t * C + c] = silu_fast(s);
+    const int half = tid / kSsmState, first = blockIdx.x * kConvThreads + half * kSsmState;
+    if (first < in.nq + in.nk) {   // (a whole half: nq and nk are multiples of kSsmState)
+        constexpr int kWarps = kSsmState / 32;
+        const float w = warp_sum(s * s);
+        if ((tid & 31) == 0) part[tid >> 5] = w;
+        lamina::kernels::bar_sync(1 + half, kSsmState);   // (the half's warps alone)
+        float ss = 0.f;
+#pragma unroll
+        for (int i = 0; i < kWarps; ++i) ss += part[half * kWarps + i];
+        s *= rsqrtf(ss / (float) kSsmState + eps / (float) kSsmState) * kQkScale;
+    }
+    if (c < C) y[(size_t) t * C + c] = s;
 }
 
 /// The conv state after T rows: the last kConvTail rows of [state; x] (a thread a channel)
@@ -203,103 +226,104 @@ __global__ void k_gdp_conv_state(ConvIn in, float* state, int T) {
     for (int i = 0; i < kConvTail; ++i) state[(size_t) i * C + c] = v[i];
 }
 
-/// The DeltaProduct's per-token inputs: the conv's output [T][channels] (q, the steps' k, their v), the decay's
-/// projection [T][H], the steps' betas' [T][steps H] ([step][head]), the output gate's [T][H v]
-struct GdpIn {
-    const float* mixed;
-    int channels;
-    const float *alpha, *beta, *z;
-    const float *dt_b, *a, *norm;   // the decay's bias and factor [H], the output norm [H v]
-    float decay_min;                // < 0: the log decay clamped to [decay_min, 0]
+constexpr int kGdpRowGroups = 16;                         // a state column's rows over a half-warp's lanes
+constexpr int kGdpLaneRows = kSsmState / kGdpRowGroups;   // a lane's rows: i * kGdpRowGroups + its lane
+constexpr int kGdpCols = 16;                              // k_gdp_scan's columns a block: two a warp
+constexpr int kGdpScanThreads = kGdpCols * kGdpRowGroups;
+constexpr int kGdpLoads = kGdpVecs * kSsmState / kGdpScanThreads;   // a thread's values of a token's q and k
+static_assert(kGdpLoads * kGdpScanThreads == kGdpVecs * kSsmState && kSsmV % kGdpCols == 0, "k_gdp_scan's shape");
+
+/// The sum over a half-warp's 16 lanes, each lane's
+__device__ __forceinline__ float half_warp_sum(float v) {
+#pragma unroll
+    for (int o = kGdpRowGroups / 2; o > 0; o >>= 1) v += __shfl_xor_sync(kFull, v, o);
+    return v;
+}
+
+/// The DeltaProduct's per-token inputs beside the conv's output: the decay's projection [T][H], the steps' betas'
+/// [T][steps H] ([step][head]), the decay's bias and factor [H]
+struct GdpGates {
+    const float *alpha, *beta, *dt_b, *a;
+    float decay_min;   // < 0: the log decay clamped to [decay_min, 0]
 };
 
-constexpr int kGdpThreads = 256;   // k_gdp's block: kSsmV columns x kGdpGroups groups of the state's rows
-constexpr int kGdpGroups = kGdpThreads / kSsmV;
-constexpr int kGdpRows = kSsmState / kGdpGroups;   // a thread's rows of the state
-constexpr int kSteps = (int) lamina::nemochonk::kHouseholder;
-
-/// A head a block over T tokens, its state S [kSsmState][kSsmV] in registers: per token, q and each step's k L2-normed
-/// (llama.cpp's build_gdn_l2_norm: an RMS norm of eps / 128, then 1 / sqrt(128)); the decay g = softplus(alpha +
-/// dt_b) a at the first step alone; each step  kv = S^T k, delta = (v - g kv) beta, S = g S + k delta^T  (ggml's
-/// order); after the last, o = S^T q / sqrt(128), y = rms_norm(o silu(z)) * norm over the head's values.
-__global__ void __launch_bounds__(kGdpThreads) k_gdp(float* S, GdpIn in, int H, float eps, float* y, int T) {
-    __shared__ float vec[1 + kSteps][kSsmState];   // q, then the steps' k
-    __shared__ float vv[kSteps][kSsmV];
-    __shared__ float red[kGdpGroups][kSsmV];
-    __shared__ float scal[1 + kSteps];   // q's and the k's L2 scales
-    __shared__ float gb[1 + kSteps];     // the decay, then the betas
-    __shared__ float sh[32];
-    const int h = blockIdx.x, tid = threadIdx.x, j = tid % kSsmV, grp = tid / kSsmV;
+/// The recurrence over T tokens of `mixed` (k_gdp_conv's: q and the k normed), kGdpCols columns of a head's state
+/// S [kSsmState][kSsmV] a block (grid (H, kSsmV / kGdpCols)): a column's rows over a half-warp (kGdpLaneRows a lane, in
+/// registers), its sums by shuffles; a token's q and k staged in shared memory (two buffers: one barrier a token).  Per
+/// token, the decay g = exp(softplus(alpha + dt_b) a) and the betas' sigmoids, then each step  kv = S^T k,
+/// delta = (v - g kv) beta, S = g S + k delta^T (ggml's order; g at the first step alone); after the last,
+/// o = S^T q / sqrt(128) into o [T][H v] (k_gdp_norm gates and norms it).
+__global__ void __launch_bounds__(kGdpScanThreads) k_gdp_scan(float* S, const float* mixed, int channels, GdpGates gt,
+                                                              int H, float* o, int T) {
+    __shared__ float vec[2][kGdpVecs][kSsmState];
+    const int h = blockIdx.x, tid = threadIdx.x, lane = tid & 31, rg = lane & (kGdpRowGroups - 1);
+    const int col = blockIdx.y * kGdpCols + (tid >> 5) * 2 + (lane >> 4);
     const int nq = H * kSsmState, nk = kSteps * nq;
-    float* Sh = S + (size_t) h * kSsmState * kSsmV;
-    float s[kGdpRows];
+    float* Sh = S + (size_t) h * kSsmState * kSsmV + col;
+    float s[kGdpLaneRows];
 #pragma unroll
-    for (int i = 0; i < kGdpRows; ++i) s[i] = Sh[(size_t) (grp * kGdpRows + i) * kSsmV + j];
-    constexpr float kQkScale = 0.08838834764831845f;   // 1 / sqrt(kSsmState)
+    for (int i = 0; i < kGdpLaneRows; ++i) s[i] = Sh[(size_t) (i * kGdpRowGroups + rg) * kSsmV];
+    // the next token's q and k loaded while this one runs
+    float nx[kGdpLoads];
+    auto load = [&](int t) {
+        const float* m = mixed + (size_t) t * channels;
+#pragma unroll
+        for (int j = 0; j < kGdpLoads; ++j) {
+            const int i = tid + j * kGdpScanThreads, which = i / kSsmState, d = i % kSsmState;
+            nx[j] = m[which == 0 ? (size_t) h * kSsmState + d : nq + (size_t) ((which - 1) * H + h) * kSsmState + d];
+        }
+    };
+    if (T > 0) load(0);
     for (int t = 0; t < T; ++t) {
-        const float* m = in.mixed + (size_t) t * in.channels;
-        for (int i = tid; i < (1 + kSteps) * kSsmState; i += kGdpThreads) {
-            const int which = i / kSsmState, d = i % kSsmState;
-            vec[which][d] =
-                which == 0 ? m[(size_t) h * kSsmState + d] : m[nq + (size_t) ((which - 1) * H + h) * kSsmState + d];
+        const int par = t & 1;
+#pragma unroll
+        for (int j = 0; j < kGdpLoads; ++j) {
+            const int i = tid + j * kGdpScanThreads;
+            vec[par][i / kSsmState][i % kSsmState] = nx[j];
         }
-        for (int i = tid; i < kSteps * kSsmV; i += kGdpThreads) {
-            const int st = i / kSsmV, d = i % kSsmV;
-            vv[st][d] = m[nq + nk + (size_t) (st * H + h) * kSsmV + d];
-        }
-        if (tid == 0) {
-            const float x = in.alpha[(size_t) t * H + h] + in.dt_b[h];
-            float g = (x > 20.f ? x : log1pf(__expf(x))) * in.a[h];
-            if (in.decay_min < 0.f) g = fminf(fmaxf(g, in.decay_min), 0.f);
-            gb[0] = __expf(g);
-        }
-        if (tid > 0 && tid <= kSteps) gb[tid] = sigmoid_fast(in.beta[(size_t) t * kSteps * H + (tid - 1) * H + h]);
-        __syncthreads();
-        {   // the L2 scales: a warp a vector
-            const int w = tid >> 5, lane = tid & 31;
-            if (w < 1 + kSteps) {
-                float ss = 0.f;
-                for (int d = lane; d < kSsmState; d += 32) ss += vec[w][d] * vec[w][d];
-                ss = warp_sum(ss);
-                if (lane == 0)
-                    scal[w] = rsqrtf(ss / (float) kSsmState + lamina::nemochonk::kL2Eps / (float) kSsmState) * kQkScale;
-            }
-        }
-        __syncthreads();
+        const float* m = mixed + (size_t) t * channels;
+        float v[kSteps], b[kSteps];
+#pragma unroll
         for (int st = 0; st < kSteps; ++st) {
-            const float* k = vec[1 + st];
-            const float ks = scal[1 + st];
+            v[st] = m[nq + nk + (size_t) (st * H + h) * kSsmV + col];
+            b[st] = sigmoid_fast(gt.beta[(size_t) t * kSteps * H + st * H + h]);
+        }
+        const float x = gt.alpha[(size_t) t * H + h] + gt.dt_b[h];
+        float lg = (x > kSoftplusLinear ? x : log1pf(__expf(x))) * gt.a[h];
+        if (gt.decay_min < 0.f) lg = fminf(fmaxf(lg, gt.decay_min), 0.f);
+        const float g = __expf(lg);
+        if (t + 1 < T) load(t + 1);
+        __syncthreads();   // (buffer par written; its reads two tokens ago done before the last barrier)
+#pragma unroll
+        for (int st = 0; st < kSteps; ++st) {
+            const float* k = vec[par][1 + st];
             float kv = 0.f;
 #pragma unroll
-            for (int i = 0; i < kGdpRows; ++i) kv += s[i] * (k[grp * kGdpRows + i] * ks);
-            red[grp][j] = kv;
-            __syncthreads();
-            kv = red[0][j];
+            for (int i = 0; i < kGdpLaneRows; ++i) kv += s[i] * k[i * kGdpRowGroups + rg];
+            kv = half_warp_sum(kv);
+            const float gs = st == 0 ? g : 1.f;
+            const float delta = (v[st] - gs * kv) * b[st];
 #pragma unroll
-            for (int g2 = 1; g2 < kGdpGroups; ++g2) kv += red[g2][j];
-            const float g = st == 0 ? gb[0] : 1.f;
-            const float delta = (vv[st][j] - g * kv) * gb[1 + st];
-#pragma unroll
-            for (int i = 0; i < kGdpRows; ++i) s[i] = g * s[i] + (k[grp * kGdpRows + i] * ks) * delta;
-            __syncthreads();   // (red read before the next step writes it)
+            for (int i = 0; i < kGdpLaneRows; ++i) s[i] = gs * s[i] + k[i * kGdpRowGroups + rg] * delta;
         }
-        float o = 0.f;
+        float ov = 0.f;
 #pragma unroll
-        for (int i = 0; i < kGdpRows; ++i) o += s[i] * (vec[0][grp * kGdpRows + i] * scal[0]);
-        red[grp][j] = o;
-        __syncthreads();
-        o = red[0][j];
-#pragma unroll
-        for (int g2 = 1; g2 < kGdpGroups; ++g2) o += red[g2][j];
-        o *= kQkScale;   // (ggml's 1 / sqrt of the padded values, 128)
-        const size_t at = (size_t) t * H * kSsmV + (size_t) h * kSsmV + j;
-        const float yv = o * silu_fast(in.z[at]);
-        const float ss = block_sum(grp == 0 ? yv * yv : 0.f, sh);
-        if (grp == 0) y[at] = yv * rsqrtf(ss / (float) kSsmV + eps) * in.norm[(size_t) h * kSsmV + j];
-        __syncthreads();   // (vec, vv and red free for the next token)
+        for (int i = 0; i < kGdpLaneRows; ++i) ov += s[i] * vec[par][0][i * kGdpRowGroups + rg];
+        ov = half_warp_sum(ov);
+        if (rg == 0) o[(size_t) t * H * kSsmV + (size_t) h * kSsmV + col] = ov * kQkScale;   // (ggml's 1 / sqrt(128))
     }
 #pragma unroll
-    for (int i = 0; i < kGdpRows; ++i) Sh[(size_t) (grp * kGdpRows + i) * kSsmV + j] = s[i];
+    for (int i = 0; i < kGdpLaneRows; ++i) Sh[(size_t) (i * kGdpRowGroups + rg) * kSsmV] = s[i];
+}
+
+/// y = rms_norm(o silu(z)) * norm over a head's values, in place over o (grid (H, T), kSsmV threads)
+__global__ void __launch_bounds__(kSsmV) k_gdp_norm(float* y, const float* z, const float* norm, float eps, int H) {
+    __shared__ float sh[32];
+    const int h = blockIdx.x, j = threadIdx.x;
+    const size_t at = (size_t) blockIdx.y * H * kSsmV + (size_t) h * kSsmV + j;
+    const float yv = y[at] * silu_fast(z[at]);
+    const float ss = block_sum(yv * yv, sh);
+    y[at] = yv * rsqrtf(ss / (float) kSsmV + eps) * norm[(size_t) h * kSsmV + j];
 }
 
 // ------------------------------------------------------------------------------------------- attention

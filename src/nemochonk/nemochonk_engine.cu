@@ -100,10 +100,13 @@ void Engine::deltaproduct(size_t li, int T) {
     const GdpState& s = states[li];
     const nck::ConvIn in{gq, gk, gv, L.wq.n_out, L.wk.n_out, L.wv.n_out};
     const int C = (int) g.ssm_channels();
-    nck::k_gdp_conv<<<dim3(nck::blocks(C), T), nck::kThreads, 0, st>>>(in, L.conv, s.conv, gmix, T);
+    nck::k_gdp_conv<<<dim3(nck::blocks(C, nck::kConvThreads), T), nck::kConvThreads, 0, st>>>(
+        in, L.conv, s.conv, gmix, lamina::nemochonk::kL2Eps);
     nck::k_gdp_conv_state<<<nck::blocks(C), nck::kThreads, 0, st>>>(in, s.conv, T);
-    const nck::GdpIn gi{gmix, C, ga, gb, gz, L.dt_b, L.ssm_a, L.ssm_norm, g.decay_min};
-    nck::k_gdp<<<H, nck::kGdpThreads, 0, st>>>(s.s, gi, H, g.eps, gy, T);
+    const nck::GdpGates gates{ga, gb, L.dt_b, L.ssm_a, g.decay_min};
+    nck::k_gdp_scan<<<dim3(H, nck::kSsmV / nck::kGdpCols), nck::kGdpScanThreads, 0, st>>>(s.s, gmix, C, gates, H, gy,
+                                                                                          T);
+    nck::k_gdp_norm<<<dim3(H, T), nck::kSsmV, 0, st>>>(gy, gz, L.ssm_norm, g.eps, H);
     check("deltaproduct");
     quant(gy, (int) g.ssm_inner, T);
     mm(L.wo, o, T);
