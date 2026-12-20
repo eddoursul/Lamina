@@ -5,6 +5,7 @@
 
 #include "lamina/core/layer_split.hpp"
 #include "lamina/nemochonk/geometry.hpp"
+#include "lamina/nemochonk/kernel_sizes.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -27,6 +28,21 @@ inline uint64_t layer_state_bytes(const Geometry& g) {
 /// state
 inline uint64_t layer_context_bytes(const Geometry& g, int64_t l, int64_t cells) {
     return g.attn(l) ? cell_bytes(g) * (uint64_t) cells : layer_state_bytes(g);
+}
+
+/// A DeltaProduct layer's verify-window inputs while drafting: a window's rows of q, the steps' k and v, the conv's
+/// output, the decay's and the betas' projections (its kept rows replayed into the state from them)
+inline uint64_t gdp_window_bytes(const Geometry& g) {
+    return (uint64_t) sizes::kMaxT *
+           (uint64_t) (g.ssm_qk() + kHouseholder * (g.ssm_qk() + g.ssm_inner) + g.ssm_channels() +
+                       (1 + kHouseholder) * g.ssm_heads) *
+           sizeof(float);
+}
+
+/// The MTP block's buffers with the last stage at prompt chunks of `rows` rows: its input [rows][2 n_embd] and x
+/// [rows][n_embd]; the trunk's normed output of the rows it has yet to read and of the next's, the draft chain's seed
+inline uint64_t mtp_buffer_bytes(int64_t n_embd, int rows) {
+    return ((uint64_t) rows * 3 + (uint64_t) sizes::kMaxT + 2) * (uint64_t) n_embd * sizeof(float);
 }
 
 /// The indexer's score rows held at once in forwards of `rows` rows

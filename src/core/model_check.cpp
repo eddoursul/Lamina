@@ -791,18 +791,11 @@ std::string ple_table_problem(const std::string& path) {
     return {};
 }
 
-std::string nemochonk_file_problem(const GgufModel& m) {
-    nemochonk::Geometry g;
-    if (std::string e = nemochonk::read_geometry(m.meta(), g); !e.empty()) return e;
-    if (std::string e = nemochonk::check_layout(m, g); !e.empty()) return e;
-    if (std::string e = nemochonk::kernel_limits(g); !e.empty()) return m.meta().path() + ": " + e;
-    // each tensor as load() reads it (nemochonk_load.cpp): floats, the products' matrices, the embedding's rows, the
-    // experts' blobs; the MTP block's (past the trunk) are not read
+namespace {
+/// The tensors of NemoChonk's blocks [from, to) in `m` as load() reads them (nemochonk_load.cpp): floats (the norms,
+/// the conv's taps, the router, the hyper-connections' weights), the products' matrices, the experts' blobs
+std::string nemochonk_blocks_problem(const GgufModel& m, const nemochonk::Geometry& g, int64_t from, int64_t to) {
     FirstProblem fp(m);
-    if (const TensorInfo* t = fp.find("token_embd.weight"); t && !K::iq_embed_supported((int) t->type, g.n_embd))
-        return std::string("token_embd.weight is ") + t->type_name() + " with rows of " + std::to_string(g.n_embd) +
-               " values, which the embedding does not read";
-    // the matrices on the products, the rest as floats (the conv's taps, the router, the hyper-connections' weights)
     auto floats = [](const std::string& n, const TensorInfo& t) {
         return t.rows() <= 1 || n.find("ssm_conv1d") != std::string::npos ||
                n.find("ffn_gate_inp") != std::string::npos || n.find("hc_") != std::string::npos;
@@ -810,11 +803,11 @@ std::string nemochonk_file_problem(const GgufModel& m) {
     for (size_t si = 0; si < m.size() && fp.ok(); ++si)
         for (const TensorInfo& t : m.shard(si).tensors()) {
             const std::string& n = t.name;
-            if (n == "token_embd.weight" || n.ends_with("_exps.weight") || block_layer(n) >= g.n_layers)
-                continue;   // (the experts: below)
+            const int64_t l = block_layer(n);
+            if (l < from || l >= to || n.ends_with("_exps.weight")) continue;   // (the experts: below)
             fp.need(n, floats(n, t) ? floats_problem : card_matrix_problem);
         }
-    for (int64_t l = 0; l < g.n_layers && fp.ok(); ++l) {
+    for (int64_t l = from; l < to && fp.ok(); ++l) {
         if (!g.moe(l)) continue;
         const std::string at = "blk." + std::to_string(l), p = at + ".";
         const TensorInfo* tu = fp.find(p + "ffn_up_exps.weight");
@@ -828,6 +821,44 @@ std::string nemochonk_file_problem(const GgufModel& m) {
                    " down rows, which the expert kernels do not read at this geometry";
     }
     return fp.ok() ? std::string() : fp.problem();
+}
+}   // namespace
+
+std::string nemochonk_file_problem(const GgufModel& m) {
+    nemochonk::Geometry g;
+    if (std::string e = nemochonk::read_geometry(m.meta(), g); !e.empty()) return e;
+    if (std::string e = nemochonk::check_layout(m, g); !e.empty()) return e;
+    if (std::string e = nemochonk::kernel_limits(g); !e.empty()) return m.meta().path() + ": " + e;
+    if (const TensorInfo* t = m.find("token_embd.weight"); t && !K::iq_embed_supported((int) t->type, g.n_embd))
+        return std::string("token_embd.weight is ") + t->type_name() + " with rows of " + std::to_string(g.n_embd) +
+               " values, which the embedding does not read";
+    if (const TensorInfo* t = m.find("output.weight"); t) {
+        if (std::string e = card_matrix_problem("output.weight", *t); !e.empty()) return e;
+    }
+    // (the MTP block drafts alone: nemochonk_mtp_problem)
+    return nemochonk_blocks_problem(m, g, 0, g.n_layers);
+}
+
+std::string nemochonk_mtp_problem(const GgufModel& m, const GgufModel* head, nemochonk::Geometry& g) {
+    if (head == nullptr) {
+        if (g.n_mtp == 0) return "the model's file has no MTP block";
+        return nemochonk_blocks_problem(m, g, g.n_layers, g.n_blocks());
+    }
+    const std::string at = head->meta().path() + ": ";
+    nemochonk::Geometry hg;
+    if (std::string e = nemochonk::read_geometry(head->meta(), hg); !e.empty()) return e;
+    if (!gguf_mtp_head(head->meta(), nemochonk::kArch)) return at + "no MTP head (the next-token block alone)";
+    nemochonk::Geometry joined = g;
+    if (joined.n_mtp != 0) {   // (the head's block in place of the file's own)
+        joined.n_mtp = 0;
+        for (auto* v : {&joined.n_head_kv, &joined.n_ff, &joined.n_ff_exp}) v->resize((size_t) joined.n_layers);
+    }
+    if (std::string e = nemochonk::join_mtp_head(joined, hg); !e.empty()) return at + e;
+    if (std::string e = nemochonk::check_mtp_head_layout(*head, joined); !e.empty()) return at + e;
+    if (std::string e = nemochonk_blocks_problem(*head, joined, joined.n_layers, joined.n_blocks()); !e.empty())
+        return at + e;
+    g = joined;
+    return {};
 }
 
 std::string model_file_problem(const std::string& path, const FileCheckOptions& o) {

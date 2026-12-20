@@ -30,6 +30,8 @@ inline constexpr int64_t kHouseholder = 3;
 inline constexpr float kReluClamp = 16.0f;
 /// The GDP's q and k L2 norm's epsilon (llama.cpp's build_gdn_l2_norm argument)
 inline constexpr float kL2Eps = 1e-6f;
+/// The MTP block's drafts a step by default (--drafts-per-step: 2 was the fastest, thinking and editing alike)
+inline constexpr int kDraftsPerStep = 2;
 
 struct Geometry {
     int64_t n_layers = 0;   ///< the trunk (block_count - nextn_predict_layers)
@@ -160,6 +162,29 @@ inline std::string read_geometry(const GgufFile& f, Geometry& g) {
     return {};
 }
 
+/// The MTP block of a file of its own (`head`: unsloth's mtp-*.gguf, its geometry the model's with the block) after
+/// the trunk of `g`, which has none: g takes the block's facts; "" or why the head is another model's
+inline std::string join_mtp_head(Geometry& g, const Geometry& head) {
+    const auto same = [&](int64_t Geometry::* k) { return g.*k == head.*k; };
+    for (int64_t Geometry::* k : {&Geometry::n_layers, &Geometry::n_embd, &Geometry::n_vocab, &Geometry::n_head,
+                                  &Geometry::head_dim, &Geometry::idx_heads, &Geometry::idx_dim, &Geometry::idx_top_k,
+                                  &Geometry::n_expert, &Geometry::top_k, &Geometry::n_latent})
+        if (!same(k)) return "its geometry is another model's";
+    if (head.n_mtp != 1 || g.n_mtp != 0 || g.eps != head.eps || g.eps_ln != head.eps_ln || g.w_scale != head.w_scale ||
+        g.w_norm != head.w_norm || g.bias_on_logits != head.bias_on_logits)
+        return "its geometry is another model's";
+    for (int64_t l = 0; l < g.n_layers; ++l)
+        if (g.n_head_kv[(size_t) l] != head.n_head_kv[(size_t) l] ||
+            g.n_ff_exp[(size_t) l] != head.n_ff_exp[(size_t) l])
+            return "its layers are another model's";
+    const size_t b = (size_t) g.n_layers;
+    g.n_mtp = 1;
+    g.n_head_kv.push_back(head.n_head_kv[b]);
+    g.n_ff.push_back(head.n_ff[b]);
+    g.n_ff_exp.push_back(head.n_ff_exp[b]);
+    return {};
+}
+
 using lamina::TensorWant;
 
 /// Every tensor of block l (a trunk layer, or the MTP block at l >= n_layers): GGUF names (blk.N.<suffix>), GGUF
@@ -251,6 +276,17 @@ inline std::string check_layout(const GgufModel& m, const Geometry& g, size_t* c
         for (TensorWant& w : layer_tensors(g, l))
             want.push_back({"blk." + std::to_string(l) + "." + w.name, w.shape, w.optional});
     return check_tensor_table(m, want, "NemoChonk's layout", true, checked);
+}
+
+/// An MTP head's file (g: the geometry join_mtp_head gave): the block's tensors, and the copies of the embedding and
+/// the head it may hold (the trunk's are read)
+inline std::string check_mtp_head_layout(const GgufModel& m, const Geometry& g) {
+    std::vector<TensorWant> want;
+    for (const TensorWant& w : global_tensors(g))
+        if (w.name == "token_embd.weight" || w.name == "output.weight") want.push_back({w.name, w.shape, true});
+    for (TensorWant& w : layer_tensors(g, g.n_layers))
+        want.push_back({"blk." + std::to_string(g.n_layers) + "." + w.name, w.shape, w.optional});
+    return check_tensor_table(m, want, "NemoChonk's MTP head", true);
 }
 
 }   // namespace lamina::nemochonk

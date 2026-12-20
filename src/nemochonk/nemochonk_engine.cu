@@ -1,5 +1,6 @@
 // src/nemochonk/nemochonk_engine.cu - the NemoChonk engine's methods that launch kernels: a forward's parts on a
-// card, the hand-off of the streams between cards, the head.  The host's: nemochonk_engine.cpp.
+// card, the hand-off of the streams between cards, the head, the MTP block, a verify window's commit.  The host's:
+// nemochonk_engine.cpp.
 #include "nemochonk_engine.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -42,9 +43,8 @@ void Engine::put_tokens(const int32_t* toks, int T) {
     each_card([&](int) { tok_stage.put(pos0, pos, toks, T, st); });
 }
 
-void Engine::attention(size_t li, int T) {
+void Engine::attention(const Layer& L, const AttnCells& c, const int32_t* p0, int64_t at, int T) {
     const Geometry& g = m->g;
-    const Layer& L = m->layers[li];
     const int N = (int) g.n_embd, H = (int) g.n_head, IH = (int) g.idx_heads, K = (int) g.idx_top_k;
     quant(x, N, T);
     mm(L.wq, aq, T);
@@ -52,11 +52,10 @@ void Engine::attention(size_t li, int T) {
     mm(L.wv, av, T);
     mm(L.ik, ikr, T);
     mm(L.iw, iw, T);
-    const AttnCells& c = cells[li];
     const nck::Cells nc{c.k, c.v, c.ik};
-    nck::k_put_cells<<<T, nck::kIdxDim, 0, st>>>(ak, av, ikr, L.ik_norm, L.ik_norm_b, g.eps_ln, nc, pos0);
+    nck::k_put_cells<<<T, nck::kIdxDim, 0, st>>>(ak, av, ikr, L.ik_norm, L.ik_norm_b, g.eps_ln, nc, p0);
     check("k_put_cells");
-    const bool picked = picks(T);
+    const bool picked = picks_at(at, T);
     if (picked) {
         nck::k_layer_norm<<<T, nck::kThreads, 0, st>>>(x, L.iq_norm, L.iq_norm_b, xln, N, g.eps_ln);
         quant(xln, N, T);
@@ -64,9 +63,9 @@ void Engine::attention(size_t li, int T) {
         const float wscale = 1.0f / std::sqrt((float) (g.idx_dim * IH));
         for (int r0 = 0; r0 < T; r0 += score_rows) {
             const int nr = std::min(score_rows, T - r0);
-            nck::k_scores<<<dim3(score_blocks, nr), nck::kScoreCells, 0, st>>>(iq, iw, IH, c.ik, pos0, K, r0, wscale,
+            nck::k_scores<<<dim3(score_blocks, nr), nck::kScoreCells, 0, st>>>(iq, iw, IH, c.ik, p0, K, r0, wscale,
                                                                                scores, (size_t) ctx);
-            nck::k_select<<<nr, nck::kSelectThreads, 0, st>>>(scores, (size_t) ctx, pos0, K, r0, sel);
+            nck::k_select<<<nr, nck::kSelectThreads, 0, st>>>(scores, (size_t) ctx, p0, K, r0, sel);
         }
         check("k_scores / k_select");
     }
@@ -75,8 +74,8 @@ void Engine::attention(size_t li, int T) {
     const bool window = T <= kMaxT;
     const int parts = window ? attn_parts : 1, per = window ? kAttnPer : K;
     const float scale = 1.0f / std::sqrt((float) g.head_dim);
-    nck::k_attn<<<dim3(parts, T), nck::kAttnThreads, nck::attn_smem(H), st>>>(aq, nc, picked ? sel : nullptr, K, pos0,
-                                                                              H, scale, per, att, pm, pl, pacc);
+    nck::k_attn<<<dim3(parts, T), nck::kAttnThreads, nck::attn_smem(H), st>>>(aq, nc, picked ? sel : nullptr, K, p0, H,
+                                                                              scale, per, att, pm, pl, pacc);
     check("k_attn");
     if (parts > 1) {
         nck::k_attn_combine<<<dim3(H, T), nck::kHeadDim, 0, st>>>(pm, pl, pacc, parts, H, att);
@@ -90,22 +89,24 @@ void Engine::deltaproduct(size_t li, int T) {
     const Geometry& g = m->g;
     const Layer& L = m->layers[li];
     const int N = (int) g.n_embd, H = (int) g.ssm_heads;
+    // (a verify window's inputs into the layer's own buffers, its kept rows replayed from them: commit_part)
+    const GdpWindow w = verifying ? wins[li] : GdpWindow{gq, gk, gv, gmix, ga, gb};
     quant(x, N, T);
-    mm(L.wq, gq, T);
-    mm(L.wk, gk, T);
-    mm(L.wv, gv, T);
+    mm(L.wq, w.q, T);
+    mm(L.wk, w.k, T);
+    mm(L.wv, w.v, T);
     mm(L.wg, gz, T);
-    mm(L.alpha, ga, T);
-    mm(L.beta, gb, T);
+    mm(L.alpha, w.a, T);
+    mm(L.beta, w.b, T);
     const GdpState& s = states[li];
-    const nck::ConvIn in{gq, gk, gv, L.wq.n_out, L.wk.n_out, L.wv.n_out};
+    const nck::ConvIn in{w.q, w.k, w.v, L.wq.n_out, L.wk.n_out, L.wv.n_out};
     const int C = (int) g.ssm_channels();
     nck::k_gdp_conv<<<dim3(nck::blocks(C, nck::kConvThreads), T), nck::kConvThreads, 0, st>>>(
-        in, L.conv, s.conv, gmix, lamina::nemochonk::kL2Eps);
-    nck::k_gdp_conv_state<<<nck::blocks(C), nck::kThreads, 0, st>>>(in, s.conv, T);
-    const nck::GdpGates gates{ga, gb, L.dt_b, L.ssm_a, g.decay_min};
-    nck::k_gdp_scan<<<dim3(H, nck::kSsmV / nck::kGdpCols), nck::kGdpScanThreads, 0, st>>>(s.s, gmix, C, gates, H, gy,
-                                                                                          T);
+        in, L.conv, s.conv, w.mix, lamina::nemochonk::kL2Eps);
+    if (!verifying) nck::k_gdp_conv_state<<<nck::blocks(C), nck::kThreads, 0, st>>>(in, s.conv, T);
+    const nck::GdpGates gates{w.a, w.b, L.dt_b, L.ssm_a, g.decay_min};
+    nck::k_gdp_scan<<<dim3(H, nck::kSsmV / nck::kGdpCols), nck::kGdpScanThreads, 0, st>>>(s.s, w.mix, C, gates, H, gy,
+                                                                                          T, !verifying);
     nck::k_gdp_norm<<<dim3(H, T), nck::kSsmV, 0, st>>>(gy, gz, L.ssm_norm, g.eps, H);
     check("deltaproduct");
     quant(gy, (int) g.ssm_inner, T);
@@ -208,12 +209,82 @@ void Engine::moe(const Layer& L, int T) {
     nck::k_add<<<nck::blocks(n), nck::kThreads, 0, st>>>(o, o2, n);
 }
 
-void Engine::head(int T, int heads) {
+void Engine::head(const float* rows, int n) {
     const Geometry& g = m->g;
+    quant(rows, (int) g.n_embd, n);
+    mm(m->head, logits, n);
+    K::argmax_rows(logits, n, (int) g.n_vocab, argmax_scratch, pick, st);
+}
+
+void Engine::commit_part(int n) {
+    const Geometry& g = m->g;
+    const int H = (int) g.ssm_heads, C = (int) g.ssm_channels();
+    for (int li = m->stages.begin(cur); li < m->stages.end[(size_t) cur]; ++li) {
+        const Layer& L = m->layers[(size_t) li];
+        if (L.attn) continue;
+        const GdpWindow& w = wins[(size_t) li];
+        const GdpState& s = states[(size_t) li];
+        const nck::ConvIn in{w.q, w.k, w.v, L.wq.n_out, L.wk.n_out, L.wv.n_out};
+        nck::k_gdp_conv_state<<<nck::blocks(C), nck::kThreads, 0, st>>>(in, s.conv, n);
+        const nck::GdpGates gates{w.a, w.b, L.dt_b, L.ssm_a, g.decay_min};
+        nck::k_gdp_scan<<<dim3(H, nck::kSsmV / nck::kGdpCols), nck::kGdpScanThreads, 0, st>>>(s.s, w.mix, C, gates, H,
+                                                                                              nullptr, n, true);
+    }
+    check("commit");
+}
+
+void Engine::mtp_body(const int32_t* p0, int64_t at, int R, const float* h0, int nh, const float* h1, bool head_on) {
+    const Geometry& g = m->g;
+    const Mtp& M = m->mtp;
+    const Layer& L = M.L;
     const int N = (int) g.n_embd;
-    quant(hfin + (size_t) (T - heads) * N, N, heads);
-    mm(m->head, logits, heads);
-    K::argmax_rows(logits, heads, (int) g.n_vocab, argmax_scratch, pick, st);
+    const int64_t n = (int64_t) R * N;
+    // x = eh_proj [rms(e) enorm | rms(h) hnorm]; the attention's input rms(x) attn_norm, the routed rms(x) pre_exp_norm
+    K::iq_embed_rows(m->embd.type, m->embd.d, m->embd_row, g.n_vocab, p0 + 1, R, N, x, st);
+    nck::k_mtp_in<<<R, nck::kThreads, 0, st>>>(x, h0, nh, h1, M.enorm, M.hnorm, mcat, N, g.eps);
+    quant(mcat, 2 * N, R);
+    mm(M.eh_proj, mx, R);
+    nck::k_rms<<<R, nck::kThreads, 0, st>>>(mx, L.attn_norm, x, N, g.eps);
+    if (L.pre_exp_norm) nck::k_rms<<<R, nck::kThreads, 0, st>>>(mx, L.pre_exp_norm, xr, N, g.eps);
+    attention(L, cells.back(), p0, at, R);
+    // r = x + attention; out = r + moe(rms(r) ffn_norm, the routed input), into mx
+    nck::k_add<<<nck::blocks(n), nck::kThreads, 0, st>>>(mx, o, n);
+    nck::k_rms<<<R, nck::kThreads, 0, st>>>(mx, L.ffn_norm, x, N, g.eps);
+    if (!L.pre_exp_norm) nck::k_rms<<<R, nck::kThreads, 0, st>>>(mx, L.ffn_norm, xr, N, g.eps);
+    moe(L, R);
+    nck::k_add<<<nck::blocks(n), nck::kThreads, 0, st>>>(mx, o, n);
+    check("mtp");
+    if (!head_on) return;
+    nck::k_rms<<<1, nck::kThreads, 0, st>>>(mx + (size_t) (R - 1) * N, M.shnorm, hseed, N, g.eps);
+    draft_head();
+}
+
+void Engine::draft_head() {
+    if (vocab.wide()) {
+        head(hseed, 1);
+        return;
+    }
+    quant(hseed, (int) m->g.n_embd, 1);
+    Mat first = m->head;   // (its first rows: the matrix is row-major, so they are its first bytes)
+    first.n_out = vocab.n;
+    mm(first, logits, 1);
+    const bool tail = dtail.rows.d != nullptr;
+    if (tail) mm(dtail.rows, logits + vocab.n, 1);
+    K::argmax_rows(logits, 1, vocab.n + (tail ? dtail.rows.n_out : 0), argmax_scratch, pick, st);
+    if (tail) K::pick_tail(pick, vocab.n, dtail.ids, st);
+}
+
+void Engine::mtp_after(int T) {
+    const int N = (int) m->g.n_embd;
+    mtp_body(pos0, pos, T, hpend, 1, hfin, false);
+    CK(cudaMemcpyAsync(hpend, hfin + (size_t) (T - 1) * N, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice, st));
+}
+
+void Engine::mtp_rows(int64_t at, int R, bool chained) {
+    const auto body = [&] { mtp_body(mpos0, at, R, chained ? hseed : hpend, R, nullptr, true); };
+    if (use_graphs)
+        lamina::core::graph_launch(st, gm[chained ? 1 : 0][picks_at(at, R) ? 1 : 0][vocab.wide() ? 1 : 0][R], body);
+    else body();
 }
 
 void Engine::part_body(int T, int heads) {
@@ -233,7 +304,7 @@ void Engine::part_body(int T, int heads) {
     for (int li = m->stages.begin(cur); li < m->stages.end[(size_t) cur]; ++li) {
         const Layer& L = m->layers[(size_t) li];
         hc({L.hc_attn.read, L.attn_norm, x}, g.moe(li) ? nck::HcRead{L.hc_moe, L.pre_exp_norm, xr} : nck::HcRead{});
-        if (L.attn) attention((size_t) li, T);
+        if (L.attn) attention(L, cells[(size_t) li], pos0, pos, T);
         else deltaproduct((size_t) li, T);
         pend = {L.hc_attn.mix, L.hc_attn.write, o};
         if (!g.has_ffn(li)) continue;
@@ -246,26 +317,28 @@ void Engine::part_body(int T, int heads) {
         hc({}, {});   // (the last write, before the hand-off)
         return;
     }
-    if (heads == 0) return;   // (the streams are the forward's alone)
+    if (heads == 0 && !mtp()) return;   // (the streams are the forward's alone; the MTP block reads every row's)
     hc({m->hc_head, m->out_norm, hfin}, {});
-    head(T, heads);
+    if (heads > 0) head(hfin + (size_t) (T - heads) * N, heads);
 }
 
 void Engine::forward_part(int T, int heads) {
     // a window's every row's logits through a graph (a graph each: the rows, whether the indexer picks), else eagerly
     if (use_graphs && T <= kMaxT && heads == T) {
-        lamina::core::graph_launch(st, gx[picks(T) ? 1 : 0][T], [&] { part_body(T, heads); });
+        lamina::core::graph_launch(st, gx[verifying ? 1 : 0][picks(T) ? 1 : 0][T], [&] { part_body(T, heads); });
         return;
     }
     part_body(T, heads);
 }
 
-void Engine::forward(int T, int heads) {
+void Engine::forward(int T, int heads, bool verify) {
+    verifying = verify;
     for (int s = 0; s < n_cards(); ++s) {
         use_card(s);
         forward_part(T, heads);
         if (s + 1 < n_cards()) hand(s + 1, T);
     }
+    verifying = false;
 }
 
 }   // namespace lamina::nemochonk

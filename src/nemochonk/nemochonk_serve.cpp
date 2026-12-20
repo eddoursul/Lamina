@@ -3,6 +3,7 @@
 // check_args (lamina/nemochonk/engine.hpp).
 #include "nemochonk_engine.hpp"
 
+#include "lamina/artifact/drafter.hpp"
 #include "lamina/core/peer_link.hpp"
 #include "lamina/program/split_serve.hpp"
 
@@ -20,7 +21,9 @@ constexpr int kPrefillRows = 1024;           // a prompt chunk's rows (--prefill
 constexpr int64_t kCheckpointCells = 8192;   // --serve's checkpoint at each multiple of these cells of a read
 
 struct Args {
-    std::string model;
+    std::string model, drafter, drafter_flag = lamina::kDrafterFlag;
+    int drafts = kDraftsPerStep;
+    int64_t draft_vocab = 0;   // (--draft-vocab: the whole vocabulary)
     lamina::program::GenModeArgs gen;
     lamina::program::SplitArgs split;
     int prefill = kPrefillRows;
@@ -38,6 +41,11 @@ int parse_args(int argc, char** argv, Args& o) {
         } else if (a == "--prefill") {   // (auto: the default)
             const std::string v = next();
             o.prefill = v == "auto" ? kPrefillRows : std::max(0, std::atoi(v.c_str()));
+        } else if (a == "--drafts-per-step") o.drafts = std::clamp(std::atoi(next()), 0, kMaxT - 1);
+        else if (a == "--draft-vocab") o.draft_vocab = std::max(0, std::atoi(next()));
+        else if (lamina::is_drafter_flag(a, i + 1 < argc ? argv[i + 1] : "")) {
+            o.drafter_flag = a;
+            o.drafter = next();
         } else if (a == "--serve") o.serve = true;
         else if (a == "--no-graph") o.graphs = false;
         else if (o.copt.parse(a, [&] { return std::string(next()); }, false)) {
@@ -50,11 +58,20 @@ int parse_args(int argc, char** argv, Args& o) {
         std::fprintf(stderr, "lamina: --native MODEL is required\n");
         return 2;
     }
+    if (!o.drafter.empty()) {
+        if (const std::string e =
+                lamina::drafter_mismatch(o.drafter_flag, o.drafter, lamina::DrafterKind::NemoChonkMtp, "Mistral 5 Nano",
+                                         "its MTP head (the model file's block, or unsloth's mtp-*.gguf)");
+            !e.empty()) {
+            std::fprintf(stderr, "lamina: %s\n", e.c_str());
+            return 2;
+        }
+    }
     return 0;
 }
 
-/// Generate mode: --tokens read, --n tokens greedy (--force's ids fed in their place), the full logits
-/// (--dump-full-logits) and the run's numbers
+/// Generate mode: --tokens read, --n tokens greedy (--force's ids fed in their place; with drafts and no --force,
+/// drafted windows), the full logits (--dump-full-logits) and the run's numbers
 int generate(Engine& E, const Args& o) {
     const Model& m = *E.m;
     std::vector<int32_t> prompt, forced;
@@ -86,11 +103,16 @@ int generate(Engine& E, const Args& o) {
         E.host_picks(1, &x);
         return x;
     };
+    lamina::program::Answered a;
     if (n_gen > 0)
-        lamina::program::answer(E, greedy_pick(), n_gen, E.drafts, lamina::program::sampler_params({}), hist, forced,
-                                emit, greedy_pick);
+        a = lamina::program::answer(E, greedy_pick(), n_gen, forced.empty() ? E.drafts : 0,
+                                    lamina::program::sampler_params({}), hist, forced, emit, greedy_pick);
     const double tg_ms = lamina::core::ms_since(t1);
     if (ff) std::fclose(ff);
+    if (a.windows > 0)
+        std::fprintf(stderr, "lamina: %lld windows, %lld drafts offered, %lld kept (%.1f%%), %.2f tokens a window\n",
+                     a.windows, a.offered, a.kept, a.offered > 0 ? 100.0 * (double) a.kept / (double) a.offered : 0.0,
+                     (double) gen.size() / (double) a.windows);
     lamina::program::print_gen(gen);
     lamina::program::print_gen_times(prompt.size(), pp_ms, gen.size(), tg_ms);
     return 0;
@@ -106,14 +128,16 @@ int run_engine(int argc, char** argv, bool check_only) {
     if (where.devs.size() > 1) lamina::core::PeerLinks::get().check(where.devs);
     std::string err;
     Model m;
-    if (!load(o.model, m, where, err)) {
+    if (!load(o.model, m, where, MtpSource{o.drafts > 0, o.drafter}, err)) {
         std::fprintf(stderr, "lamina: %s\n", err.c_str());
         return 1;
     }
     std::vector<uint64_t> reserve;   // (by stage: the GPUs the plan took, in where's order)
     for (size_t s = 0; s < m.stages.dev.size(); ++s) reserve.push_back(where.reserve[s]);
     Engine E;
+    E.drafts = m.mtp.on() ? o.drafts : 0;
     E.init(m, std::min<int64_t>(o.split.max_ctx, m.g.n_ctx), o.prefill, reserve);
+    if (E.mtp()) E.draft_vocab(o.draft_vocab);
     E.use_graphs = o.graphs;
     lamina::core::GpuClocks clocks;
     o.split.add_clocks(clocks, m.stages.dev);

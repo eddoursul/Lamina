@@ -155,6 +155,29 @@ __global__ void k_add(float* y, const float* a, int64_t n) {
     if (i < n) y[i] = y[i] + a[i];
 }
 
+/// The MTP block's input rows (a block a row): cat[t] = [rms(e[t]) enorm | rms(h(t)) hnorm], h(t) row t of h0 for
+/// t < nh, else row t - nh of h1
+__global__ void __launch_bounds__(kThreads) k_mtp_in(const float* e, const float* h0, int nh, const float* h1,
+                                                     const float* enorm, const float* hnorm, float* cat, int n,
+                                                     float eps) {
+    __shared__ float sh[32];
+    const int t = blockIdx.x;
+    const float* er = e + (size_t) t * n;
+    const float* hr = t < nh ? h0 + (size_t) t * n : h1 + (size_t) (t - nh) * n;
+    float se = 0.f, sq = 0.f;
+    for (int c = threadIdx.x; c < n; c += blockDim.x) {
+        se += er[c] * er[c];
+        sq += hr[c] * hr[c];
+    }
+    const float ce = rsqrtf(block_sum(se, sh) / (float) n + eps);
+    const float ch = rsqrtf(block_sum(sq, sh) / (float) n + eps);
+    float* out = cat + (size_t) t * 2 * n;
+    for (int c = threadIdx.x; c < n; c += blockDim.x) {
+        out[c] = ce * er[c] * enorm[c];
+        out[n + c] = ch * hr[c] * hnorm[c];
+    }
+}
+
 // ------------------------------------------------------------------------------------------- the gated DeltaProduct
 // Its conv's channels are [q (nq) | the steps' k (nk) | the steps' v (nv)], three products' rows; its conv state the
 // kConvTail rows before a forward's first, [kConvTail][channels].
@@ -252,9 +275,10 @@ struct GdpGates {
 /// registers), its sums by shuffles; a token's q and k staged in shared memory (two buffers: one barrier a token).  Per
 /// token, the decay g = exp(softplus(alpha + dt_b) a) and the betas' sigmoids, then each step  kv = S^T k,
 /// delta = (v - g kv) beta, S = g S + k delta^T (ggml's order; g at the first step alone); after the last,
-/// o = S^T q / sqrt(128) into o [T][H v] (k_gdp_norm gates and norms it).
+/// o = S^T q / sqrt(128) into o [T][H v] (k_gdp_norm gates and norms it; null: none).  S is written back with `keep`
+/// (a verify window's rows leave it, its kept ones replayed after).
 __global__ void __launch_bounds__(kGdpScanThreads) k_gdp_scan(float* S, const float* mixed, int channels, GdpGates gt,
-                                                              int H, float* o, int T) {
+                                                              int H, float* o, int T, bool keep) {
     __shared__ float vec[2][kGdpVecs][kSsmState];
     const int h = blockIdx.x, tid = threadIdx.x, lane = tid & 31, rg = lane & (kGdpRowGroups - 1);
     const int col = blockIdx.y * kGdpCols + (tid >> 5) * 2 + (lane >> 4);
@@ -306,12 +330,14 @@ __global__ void __launch_bounds__(kGdpScanThreads) k_gdp_scan(float* S, const fl
 #pragma unroll
             for (int i = 0; i < kGdpLaneRows; ++i) s[i] = gs * s[i] + k[i * kGdpRowGroups + rg] * delta;
         }
+        if (o == nullptr) continue;
         float ov = 0.f;
 #pragma unroll
         for (int i = 0; i < kGdpLaneRows; ++i) ov += s[i] * vec[par][0][i * kGdpRowGroups + rg];
         ov = half_warp_sum(ov);
         if (rg == 0) o[(size_t) t * H * kSsmV + (size_t) h * kSsmV + col] = ov * kQkScale;   // (ggml's 1 / sqrt(128))
     }
+    if (!keep) return;
 #pragma unroll
     for (int i = 0; i < kGdpLaneRows; ++i) Sh[(size_t) (i * kGdpRowGroups + rg) * kSsmV] = s[i];
 }

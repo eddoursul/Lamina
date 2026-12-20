@@ -4,7 +4,9 @@
     "RTX 3090",
     "auto"
   ],
-  "args": {},
+  "args": {
+    "draft-vocab": 131072
+  },
   "cwd": "..",
   "model_name": "mistral-5-nano",
   "port": 8089,

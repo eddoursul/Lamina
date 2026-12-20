@@ -1,8 +1,8 @@
 // src/nemochonk/nemochonk_model.hpp - NemoChonk's model as the engine path holds it (Model): every weight but the
-// embedding in VRAM in its GGUF blocks (the matrices for the native MMVQ and llama.cpp's MMQ, F16 and BF16 ones for
-// float activations, the norms, the hyper-connections' weights and the router as floats, the routed experts as
-// native blobs [up | down]), its layers split over the GPUs; the embedding in pinned RAM the GPU reads (a row a
-// token).  nemochonk_load.cpp reads them from the files.
+// embedding in VRAM in its GGUF blocks (the matrices for the native MMVQ and llama.cpp's MMQ, F16, BF16 and F32 ones
+// for float activations, the norms, the hyper-connections' weights and the router as floats, the routed experts as
+// native blobs [up | down]), its layers split over the GPUs, the MTP block that drafts with the last; the embedding in
+// pinned RAM the GPU reads (a row a token).  nemochonk_load.cpp reads them from the files.
 #pragma once
 
 #include "lamina/core/cuda_owners.hpp"
@@ -32,7 +32,7 @@ struct Hc {
     const float *read = nullptr, *write = nullptr, *mix = nullptr;
 };
 
-/// A trunk layer's weights
+/// A trunk layer's weights, or the MTP block's attention and MoE (no hyper-connections)
 struct Layer {
     bool attn = false;   // its mixer: multi-query attention, else the gated DeltaProduct
     Hc hc_attn, hc_ffn;
@@ -59,12 +59,29 @@ struct Layer {
     }
 };
 
+/// The MTP block (llama.cpp's build_mtp): x = eh_proj [rms(embedding(t)) enorm | rms(h) hnorm], h the trunk's normed
+/// output of the row before; r = x + attention(rms(x) attn_norm); out = r + moe(rms(r) ffn_norm, routed rms(x)
+/// pre_exp_norm, else the same); its normed output rms(out) shnorm reads the model's head, the token after next
+struct Mtp {
+    Layer L;
+    Mat eh_proj;
+    const float *enorm = nullptr, *hnorm = nullptr, *shnorm = nullptr;
+    bool on() const { return eh_proj.d != nullptr; }
+};
+
+/// Where the MTP block comes from: none (no drafts), the model's file, or an MTP head's file
+struct MtpSource {
+    bool want = false;
+    std::string head;   ///< the head's file ("": the model's own block)
+};
+
 struct Model {
     /// its weights on the GPUs, a range each: the first member, the last to go
     lamina::core::WeightArena weights;
     std::shared_ptr<lamina::GgufModel> file;
     Geometry g;
-    std::vector<Layer> layers;   // the trunk's (the file's MTP block is not read)
+    std::vector<Layer> layers;   // the trunk's
+    Mtp mtp;                     // the MTP block, on the last stage's GPU (where drafts are asked for)
     // token_embd [n_vocab][n_embd] in embd_host (pinned RAM mapped for the GPU; in VRAM where the host does not pin
     // it), a row embd_row bytes
     Mat embd;
@@ -79,7 +96,8 @@ struct Model {
     lamina::core::Stages stages;
 };
 
-/// The model's file at `path` into `m`, its layers on `where`'s GPUs: false, with the reason in `err`
-bool load(const std::string& path, Model& m, const Placement& where, std::string& err);
+/// The model's file at `path` into `m`, its layers on `where`'s GPUs, the MTP block from `mtp`: false, with the reason
+/// in `err` (an MTP block that cannot draft is said, and left out)
+bool load(const std::string& path, Model& m, const Placement& where, const MtpSource& mtp, std::string& err);
 
 }   // namespace lamina::nemochonk
