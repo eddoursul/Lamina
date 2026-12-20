@@ -115,10 +115,15 @@ int run_engine(int argc, char** argv, bool check_only) {
     Engine E;
     E.init(m, std::min<int64_t>(o.split.max_ctx, m.g.n_ctx), o.prefill, reserve);
     E.use_graphs = o.graphs;
+    lamina::core::GpuClocks clocks;
+    o.split.add_clocks(clocks, m.stages.dev);
     if (o.serve) {
         lamina::program::SplitServe<Engine> sv(E, o.copt);
+        sv.clocks = &clocks;
+        sv.clocks_hold = o.split.clocks_hold;
         return sv.run();
     }
+    clocks.hold();   // (generate mode: the run is one request)
     if (o.gen.tokens.empty()) {
         std::fprintf(stderr, "lamina: --tokens is required\n");
         return 2;

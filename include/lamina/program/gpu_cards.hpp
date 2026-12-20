@@ -30,6 +30,10 @@ bool parse_mib_list(std::string_view text, std::vector<std::optional<uint64_t>>&
 /// The two for `flag`'s value: where it is not one, "lamina: <flag>: <why>" and core::Fatal{2}
 std::vector<int> number_list_flag(const std::string& flag, std::string_view value);
 std::vector<std::optional<uint64_t>> mib_list_flag(const std::string& flag, std::string_view value);
+/// --stage-clocks': a card's clocks= an item (core::GpuClocks reads it), "0", "-" or nothing none ("")
+std::vector<std::string> clocks_list(std::string_view text);
+/// parse_seconds for `flag`'s value: where it is not one, "lamina: <flag>: <why>" and core::Fatal{2}
+double seconds_flag(const std::string& flag, std::string_view value);
 
 /// One --gpu: a GPU the engine uses and the settings it gives itself; a setting it leaves out comes from the older
 /// flags (--expert-cache, --second-gpu-gib, ...), else from the default.  The first --gpu runs the model, the others

@@ -55,7 +55,8 @@ const std::vector<OptionHelp>& engine_options() {
 
         {"", "", 0, "The tiers and the CPU"},
         {"--clocks-hold", "TIME", S,
-         "Flash-Next and Inkling 2: keep card clock locks this long after a request (defaults: 5s and 1s)"},
+         "Flash-Next, Inkling 2, Gemma 4 and Mistral 5 Nano: keep card clock locks this long after a request "
+         "(defaults: 5s; the others 1s)"},
         {"--clocks-lead", "TIME", S,
          "Flash-Next: request clock locks this long before prompt processing ends (default: at the last chunk)"},
         {"--tier-min", "SIZE", S,
@@ -255,9 +256,12 @@ const std::vector<OptionHelp>& engine_options() {
          "4096: 2.3 GiB more; at most --prefill: fixed chunks)"},
 
         {"", "", 0, "Set from the --gpu cards (CUDA numbers)"},
-        {"--stage-gpus", "LIST", 0, "Qwen3.6 and Qwen3.8-27B: the layer split's GPUs, the cards in their order"},
+        {"--stage-gpus", "LIST", 0,
+         "Qwen3.6, Qwen3.8-27B, Gemma 4 and Mistral 5 Nano: the layer split's GPUs, the cards in their order"},
         {"--stage-reserve-mib", "R[,R]", 0,
-         "Qwen3.6 and Qwen3.8-27B: those cards' reserve= in MiB, the first card's first (-: by the card's use)"},
+         "Qwen3.6, Qwen3.8-27B, Gemma 4 and Mistral 5 Nano: those cards' reserve= in MiB, the first card's first (-: by "
+         "the card's use)"},
+        {"--stage-clocks", "SPEC[,SPEC]", 0, "Gemma 4 and Mistral 5 Nano: those cards' clocks= (0: none)"},
         {"--tier-gpus", "LIST", 0, "Hy4-flash: the expert tiers' GPUs, the cards after the first"},
         {"--cell-gpus", "LIST", 0, "Inkling 2: the cards that hold the context's cells the first has no room for"},
         {"--cell-gpu-clocks", "SPEC[,SPEC]", 0, "Inkling 2: their clocks= (0: none)"},

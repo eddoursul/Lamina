@@ -210,19 +210,21 @@ std::string ordinals(const std::vector<int>& devs) {
     return list;
 }
 
-/// A layer split's GPUs, the main one first, then other_cards', and each one's reserve= (auto's: the first later
-/// card's settings)
+/// A layer split's GPUs, the main one first, then other_cards', and each one's reserve= and clocks= (auto's: the first
+/// later card's settings)
 struct Stages {
     std::vector<int> devs;
     std::vector<std::optional<uint64_t>> keeps;
+    std::vector<std::string> locks;
 };
 Stages stages_of(const SwitchLine& q, const std::vector<lamina::core::GpuInfo>& gpus, int dev) {
-    Stages st{{dev}, {q.main_reserve}};
+    Stages st{{dev}, {q.main_reserve}, {q.main_clocks}};
     std::vector<int> which;
     for (const int d : other_cards(q, gpus, dev, &which)) st.devs.push_back(d);
     for (const int w : which) {
         const size_t k = w < 0 ? 0 : (size_t) w;
         st.keeps.push_back(k < q.reserves.size() ? q.reserves[k] : std::nullopt);
+        st.locks.push_back(k < q.clocks.size() ? q.clocks[k] : std::string());
     }
     return st;
 }
@@ -378,7 +380,7 @@ int inkling2_switch(SwitchLine& q) {
 /// The switch of a path that splits its layers over GPUs (Gemma 4's, NemoChonk's): the exit code of its `run`, run on
 /// --main-gpu (the first --gpu card's), made current before its first CUDA call; the other cards (`auto`: every other
 /// usable GPU) are the GPUs a layer split may add (--stage-gpus, the first card's included, in order), each card's
-/// reserve= as --stage-reserve-mib (add_stages, as the qwen35 path's)
+/// reserve= as --stage-reserve-mib (add_stages, as the qwen35 path's), its clocks= as --stage-clocks
 int split_switch(SwitchLine& q, int (*run)(int, char**)) {
     const std::vector<lamina::core::GpuInfo> gpus = lamina::core::list_gpus();
     const int dev = switch_main_gpu(q.main_gpu, gpus);
@@ -389,6 +391,12 @@ int split_switch(SwitchLine& q, int (*run)(int, char**)) {
                  dev, gpus[(size_t) dev].name.c_str(), st.devs.size() > 1 ? "; a layer split may add GPUs " : "",
                  ordinals(std::vector<int>(st.devs.begin() + 1, st.devs.end())).c_str());
     add_stages(q, st);
+    if (std::any_of(st.locks.begin(), st.locks.end(), [](const std::string& c) { return !c.empty() && c != "0"; }) &&
+        !q.given("--stage-clocks")) {
+        std::string locks;
+        for (const std::string& c : st.locks) locks += (locks.empty() ? "" : ",") + (c.empty() ? std::string("0") : c);
+        q.add("--stage-clocks", locks);
+    }
     return run((int) q.rest.size(), q.rest.data());
 }
 #endif

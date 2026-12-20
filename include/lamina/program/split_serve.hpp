@@ -38,12 +38,17 @@ namespace lamina::program {
 // ------------------------------------------------------------------------------------------------ the command line
 /// A layer split's flags: the context, the GPUs (CUDA ordinals, the model's first: the family switch's --gpu cards;
 /// none: the current one), the layers each takes (none: the fewest that hold the model, each its share), the VRAM each
-/// leaves free (the first's --vram-reserve-mib, else its --stage-reserve-mib, else its default)
+/// leaves free (the first's --vram-reserve-mib, else its --stage-reserve-mib, else its default), the clocks each is
+/// locked at while a request runs (--stage-clocks: its card's clocks=, none by default) and how long after it
 struct SplitArgs {
+    /// a lock's seconds past a request: a follow-up finds the cards' clocks up
+    static constexpr double kClocksHold = 1.0;
     int64_t max_ctx = 0;   // (0: what the free VRAM holds, up to the trained context)
     std::optional<uint64_t> reserve;
     std::vector<int> stage_gpus, layer_split;
     std::vector<std::optional<uint64_t>> stage_reserve;
+    std::vector<std::string> stage_clocks;   // ("": the driver's clocks)
+    double clocks_hold = kClocksHold;
 
     /// flag `a` read (its value by next()), or false for another
     template <class Next> bool parse(const std::string& a, Next next) {
@@ -52,8 +57,23 @@ struct SplitArgs {
         else if (a == "--stage-gpus") stage_gpus = number_list_flag(a, next());
         else if (a == "--layer-split") layer_split = number_list_flag(a, next());
         else if (a == "--stage-reserve-mib") stage_reserve = mib_list_flag(a, next());
+        else if (a == "--stage-clocks") stage_clocks = clocks_list(next());
+        else if (a == "--clocks-hold") clocks_hold = seconds_flag(a, next());
         else return false;
         return true;
+    }
+    /// The locks of the cards the plan took (`devs`, by stage) that --stage-clocks gives one, in `gc` (each tried
+    /// once now: one the driver refuses leaves its card at the driver's clocks, said on the console).  A card that
+    /// runs part of each token clocks down between its parts without one.
+    void add_clocks(lamina::core::GpuClocks& gc, const std::vector<int>& devs) const {
+        for (const int d : devs) {
+            const auto at = std::find(stage_gpus.begin(), stage_gpus.end(), d);
+            const size_t i = stage_gpus.empty() ? 0 : (size_t) (at - stage_gpus.begin());
+            if (i >= stage_clocks.size() || stage_clocks[i].empty()) continue;
+            std::string why;
+            if (!gc.add(d, stage_clocks[i], why))
+                std::fprintf(stderr, "lamina: --stage-clocks: %s: GPU %d keeps the driver's clocks\n", why.c_str(), d);
+        }
     }
     /// where the layers go, the plan keeping room for prompt chunks of `chunk` rows
     lamina::core::Placement placement(int chunk) const {
@@ -181,7 +201,9 @@ template <class E> struct SplitServe {
     E& e;
     ServeInput* in = nullptr;
     lamina::core::CacheOptions copt;
-    std::unique_ptr<SplitCache<E>> cache;   // null: off
+    std::unique_ptr<SplitCache<E>> cache;          // null: off
+    lamina::core::GpuClocks* clocks = nullptr;     // the cards' locks, held while a request runs (null: none) ...
+    double clocks_hold = SplitArgs::kClocksHold;   // ... and this long after
 
     SplitServe(E& engine, const lamina::core::CacheOptions& co) : e(engine), copt(co) {
         if (copt.chain <= 0) {
@@ -212,6 +234,14 @@ template <class E> struct SplitServe {
     };
 
     void request(const std::string& line) {
+        struct Held {   // the locks from the request's start to clocks_hold past its end
+            lamina::core::GpuClocks* c;
+            double after;
+            ~Held() {
+                if (c) c->release_after(after);
+            }
+        } held{clocks, clocks_hold};
+        if (clocks) clocks->hold();
         Request r;
         if (!parse(line, r)) return;
         resume(r);

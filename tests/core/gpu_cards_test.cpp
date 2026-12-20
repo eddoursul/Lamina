@@ -121,6 +121,11 @@ int main() {
         for (const char* bad : {"7G", "-5", "1,a", "1234567890123"})
             check(!lamina::program::parse_mib_list(bad, m, e) && !e.empty(), std::string("MiB ") + bad);
     }
+    {   // --stage-clocks: a card's spec an item, "0", "-" or nothing none
+        const std::vector<std::string> c = lamina::program::clocks_list("1800-2100/9501, 0,-,,2600-2900/14001");
+        check(c == std::vector<std::string>{"1800-2100/9501", "", "", "", "2600-2900/14001"}, "clocks list");
+        check(lamina::program::clocks_list("").empty(), "no clocks");
+    }
     if (fails == 0) std::printf("gpu_cards_test: all passed\n");
     return fails == 0 ? 0 : 1;
 }

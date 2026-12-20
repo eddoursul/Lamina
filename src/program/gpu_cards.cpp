@@ -187,6 +187,19 @@ std::vector<std::optional<uint64_t>> mib_list_flag(const std::string& flag, std:
     return or_fatal(flag, ok, err, std::move(v));
 }
 
+std::vector<std::string> clocks_list(std::string_view text) {
+    std::vector<std::string> out;
+    for (const std::string_view s : list_items(text)) out.emplace_back(s == "0" || s == "-" ? std::string_view() : s);
+    return out;
+}
+
+double seconds_flag(const std::string& flag, std::string_view value) {
+    double s = 0;
+    std::string err;
+    const bool ok = parse_seconds(value, s, err);
+    return or_fatal(flag, ok, err, std::move(s));
+}
+
 const std::vector<std::string_view>& gpu_card_keys() {
     static const std::vector<std::string_view> keys = {"cache",  "reserve", "vram-only", "prefetch",
                                                        "clocks", "layers",  "sleep"};
