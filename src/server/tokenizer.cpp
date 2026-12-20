@@ -180,9 +180,9 @@ std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const std::string& path) {
 
     // each token's bytes; a literal is its text as written
     t->bytes_.resize(n_tok);
-    // llama.cpp's ignore_merges, set for inkling2 and qwen4: a piece whose text in the byte alphabet is a token's is
-    // that token
-    const bool whole_pieces = t->pre == "inkling2" || t->pre == "qwen4";
+    // llama.cpp's ignore_merges, set for inkling2, qwen4 and tekken-num3: a piece whose text in the byte alphabet is a
+    // token's is that token
+    const bool whole_pieces = t->pre == "inkling2" || t->pre == "qwen4" || t->pre == "tekken-num3";
     std::string raw;
     for (size_t i = 0; i < n_tok; ++i) {
         if (literal(types[i])) t->add_literal((int32_t) i, texts[i], types[i]);
