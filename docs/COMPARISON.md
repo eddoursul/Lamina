@@ -51,6 +51,9 @@ predate: an RTX 5060 Ti in the Gyro-L section's runs, now a second RTX 3090, the
   model's MTP drafter in both, Lamina writes 1.09-1.31x as fast as llama.cpp and reads 16-78K-token prompts
   1.03-1.32x as fast as llama.cpp at its fastest micro-batch (edits' 2.6K-token prompts 1.2-2.1x at its default).
   unsloth's other quants, from Q2_K to BF16, spot-checked: the files over 24 GB split over two or three cards.
+- [Mistral 5 Nano](#mistral-5-nano) (Mistral's preview, lmstudio-community's MXFP4_MOE, its layers over the three
+  GPUs): with the model's MTP block drafting in both, Lamina writes 1.02-1.39x as fast as llama.cpp's NemoChonk build
+  (120 tok/s thinking against 103, after a 63K prompt 113 against 82) and reads prompts 2.2-2.6x as fast.
 
 ## The PC and the engines
 
@@ -673,6 +676,49 @@ their own projectors (BF16; the 12B's without a tower) in both engines:
 The same answers in both engines, an option's probability within 0.015. The repositories hold no drafter; the
 12B with unsloth's QAT drafter (`--drafter`) drafted 3.37 / 3.19 / 3.72 tokens a pass on the code, thinking and edit
 requests (unsloth's QAT file 3.45 / 3.08 / 3.74), 216 / 192 / 220 tok/s.
+
+## Mistral 5 Nano
+
+The engine's nemochonk path (`src/nemochonk`) on lmstudio-community's MXFP4_MOE of Mistral 5 Nano Preview
+(NemoChonk-Nano-95B-A7B: 40 layers, 8 of them multi-query attention with an indexer, the others gated DeltaProduct;
+512 experts a layer, 10 used; MXFP4 experts, the rest Q8_0; 46 GiB), measured on 2026-12-21, its layers over the three
+cards in both engines. Lamina with this PC's config (the main RTX 3090, the other RTX 3090, the RTX 5070 Ti keeping 4
+GiB free: 18 / 15 / 7 layers, the embedding in pinned RAM; 102,144 cells of context, 69,376 with the MTP block on the
+last card; prompts in chunks of 1,024 rows) and with the model file's MTP block drafting up to 2 tokens a step over
+the head's first 131,072 token ids (`--draft-vocab`, the preset's). llama.cpp's NemoChonk build 13549 (3b72f5d93: a
+context of 98,304 tokens, `-ub 512`; with the MTP block `--spec-type draft-mtp`, up to 3 drafts). The same
+requests through each server's API, greedy, Lamina's conversation cache off; the cards' clocks the driver's.
+
+| MXFP4_MOE | llama.cpp | llama.cpp, MTP | Lamina, no drafts | Lamina |
+|---|---|---|---|---|
+| Generation: code, 33-token prompt (t/s) | 79.3 | 91.8 | 88.8 | 127.6 |
+| Generation: thinking (3,000 tokens) | 77.9 | 103.1 | 85.3 | 120.2 |
+| Edit: prompt / generation (t/s) | 1,561 / 54.1 | 1,564 / 152.6 | 3,531 / 82.9 | 3,465 / 155.4 |
+| 15.8K-token prompt / generation after it (t/s) | 1,589 / 70.3 | 1,581 / 96.7 | 4,065 / 84.8 | 4,092 / 119.5 |
+| 63K-token prompt / generation after it (t/s) | 1,401 / 73.8 | 1,368 / 82.3 | 3,259 / 77.1 | 3,272 / 112.5 |
+
+Tokens a pass with drafts, code / thinking / edit / after the two prompts: Lamina 2.13 / 2.15 / 2.84 / 2.06 / 2.17
+(2 drafts), llama.cpp 2.33 / 2.34 / 3.55 / 2.60 / 2.47 (3 drafts): Lamina's lead with drafts comes from a cheaper
+pass. The cards each run part of every token, and their clocks drop between the parts: locked (`--stage-clocks`, the
+3090s' graphics from 1,800 MHz) Lamina decodes 92 tok/s without drafts and thinks at 124 with them, for 9% more power
+([PARAMETERS.md](PARAMETERS.md)). A prompt's chunks overlap on the cards (each runs the next chunk while the one after
+it runs this one); the DeltaProduct layers' recurrence runs a state column a half-warp, the products on llama.cpp's
+MMQ, the experts' on its MMQ too, sorted by expert on the GPU. With drafts the MTP block reads every prompt row (its
+cells), 4% of a prompt's time in generate mode, none measurable through the server.
+
+VRAM after the runs: Lamina 54,533 MiB over the three cards, 56,069 with drafts; llama.cpp 54,623, 57,357 with its MTP
+block. Agreement with llama.cpp: Lamina forced along llama.cpp's greedy text, the argmax agreeing at 99.0% / 97.5% /
+99.5% / 97.5% of the positions (the code prompt, thinking, the edit, the 15.8K prompt; 200 / 400 / 400 / 200), mean KL
+2.0e-3 / 2.2e-3 / 3.4e-4 / 3.9e-3; every differing argmax a near tie. llama.cpp runs the DeltaProduct as a gated delta
+net over three sub-tokens a token, its queries zero-padded and its values padded to a square state, on its chunked
+kernel: its rounding cannot be matched, and the KL is of that order.
+
+unsloth's UD-Q4_K_XL (its indexer's projections in F32; its MTP block in a file of its own, `mtp-*.gguf`, which the
+server takes from beside the model or `--drafter` names): the argmax 98.5% / 98.5% / 99.5% / 99.0%, mean KL 3.0e-3 / 2.5e-3 / 3.6e-4 /
+2.9e-3; thinking 85.7 tok/s without drafts, 117.2 with its MTP head (Q8_0), 2.04 tokens a pass. The repositories'
+smaller files (unsloth's UD-IQ2_XXS to UD-Q3_K_XL, AtomicChat's IQ1_S to Q3_K_M, ggml-org's Q2_K and MXFP4) pass
+`lamina check -m URL`, unsloth's and ggml-org's with their MTP heads; Q4_K_M and UD-Q8_K_XL (58-59 GB) are more than these three cards hold. The files' projectors
+(pixtral) are not read: Lamina's Mistral 5 Nano reads no pictures.
 
 ## Features
 

@@ -2,7 +2,7 @@
 
 What a PC needs: [the README](../README.md#requirements). This page covers the build from the source, a model file
 run with `lamina serve -m`, the release binaries, the config, the GPUs, the engine options worth knowing,
-Qwen3.6-35B-A3B and Qwen3.8-27B, Inkling 2 Mini, and Gemma 4.
+Qwen3.6-35B-A3B and Qwen3.8-27B, Inkling 2 Mini, Gemma 4, and Mistral 5 Nano.
 
 ## Building
 
@@ -94,7 +94,7 @@ The server builds a config for the file and says in its window what it took:
   Qwen3.8-Flash-Next files take `iq3_s`, the family's other files (unsloth's quants, Agention's Gyro-L) `ud-q4_k_xl`,
   Qwen4-35B-A3B's `qwen4-35b-a3b-ud-q4_k_xl`, Qwen3.6-35B-A3B's `qwen36-ud-q4_k_xl`, Qwen3.8-27B's
   `qwen38-27b-ud-q6_k_m`, Hy4-flash's `hy4-flash-q4_k_m`, Inkling 2 Mini's `inkling2-mini-ud-iq4_xs`, Gemma 4's
-  `gemma4-qat`. Its engine options, sampling and port (8081 to 8088) are the config's; the model's name in the API is the file's, without the
+  `gemma4-qat`, Mistral 5 Nano's `nemochonk-mxfp4`. Its engine options, sampling and port (8081 to 8089) are the config's; the model's name in the API is the file's, without the
   shard number.
 - **The GPUs** ([below](#the-gpus)): the model on the card of the RTX 30 series or newer with the most VRAM that
   drives no display (the lower number on a tie), every other card an expert tier, as the preset's `"gpu"` (that card,
@@ -113,7 +113,7 @@ The server builds a config for the file and says in its window what it took:
   slots; Qwen3.6-35B-A3B and Qwen3.8-27B the buffers a prompt's experts are streamed through where the experts do not
   all fit the GPUs, else VRAM they leave free (a layer split keeps the encoder's ~1 GB free on the main GPU); Inkling
   2 Mini VRAM its context leaves free for the loan from the start, or what its experts give up where they are in
-  RAM; Gemma 4 none (the encoder keeps VRAM of its own: [below](#gemma-4)). A picture
+  RAM; Gemma 4 none (the encoder keeps VRAM of its own: [below](#gemma-4)); Mistral 5 Nano reads no pictures. A picture
   whose loan finds no memory is encoded on the CPU, on its logical cores (the log says so once). With batch slots
   (`--parallel`) the engine lends beside the requests that are generating, and after a prompt one of them is still
   reading. `--no-vision-lend`: the encoder keeps its VRAM (the
@@ -630,6 +630,37 @@ them; E2B's and E4B's encoders clamp their products' inputs and outputs to the f
 encoder's rows equal mtmd's on the CPU and stand within 1% of them on a GPU (0.15 s for 260 tokens on an RTX 3090). The engine
 lends the encoder no VRAM: the encoder keeps its own (~1.1 GiB), which on the main GPU leaves the 31B ~15,000 tokens
 less context (`--vision-cuda-device` puts it on another card). Videos are not read.
+
+## Mistral 5 Nano
+
+The engine runs Mistral 5 Nano Preview (GGUF architecture `nemochonk`: NemoChonk-Nano-95B-A7B, 40 layers, 8 of them
+multi-query attention whose queries an indexer keeps to 2,048 cells, the others gated DeltaProduct; 512 experts a layer,
+10 used, read through a latent of 768) on a path of its own (`src/nemochonk`): the engine switches to it from the model
+file's header. lmstudio-community's MXFP4_MOE runs (46 GiB: MXFP4 experts, Q8_0 the rest, the MTP block in its second
+shard), and the files of unsloth's, AtomicChat's and ggml-org's repositories that the cards hold (unsloth's UD-Q4_K_XL,
+with F32 matrices, among them; `lamina check -m URL` says which fit). Its layers split over the fewest of the config's
+cards that hold them at the longest context they hold (the preset's cards: an RTX 3090, then `auto`), each card filled
+in turn, the last with the head; the embedding (0.8 GiB) stays in pinned RAM, a row a token read across the bus. A
+forward's rows go from card to card, and a prompt's chunks of 1,024 rows overlap on the cards (each card runs the next
+chunk while the one after it runs this one). The attention layers keep K, V and the indexer's keys, 10 KiB a token in
+FP16, the DeltaProduct layers a state of a fixed size: on three cards of 24, 24 and 16 GB, the last keeping 4 GiB free,
+the MXFP4_MOE holds 102,144 tokens without drafts.
+
+Drafts come from the model's MTP block: the model file's own (lmstudio-community's), else a head file beside the model
+(`mtp-*.gguf`: unsloth's and ggml-org's repositories hold one; `--drafter FILE` names another). The block reads every
+row the model keeps into cells of its own; a step chains it from the token after the last kept row, up to 2 drafts
+(`--drafts-per-step N`, 0-7: 2 was the fastest), scored over the head's first 131,072 token ids in the preset
+(`--draft-vocab`), and verifies them in one window. It takes the block's 1.7 GiB and its cells on the last card: on the
+three cards above the context goes from 102,144 tokens to 69,376, and the answers come 1.4-1.9x as fast
+([COMPARISON.md](COMPARISON.md#mistral-5-nano)). The prompt cache keeps conversations as on the other paths, with a
+checkpoint (the DeltaProduct layers' states) at each 8,192 cells of a read. Each card runs a part of every token and its
+clocks drop between the parts: a card's `clocks=` locks them while a request runs (9% faster answers for 9% more power:
+[PARAMETERS.md](PARAMETERS.md)).
+
+Its chat form is Mistral's: the server reads its thinking (`[THINK]`) as reasoning and its calls (`[TOOL_CALLS]`) as
+tool calls. It thinks at the template's levels of effort (`reasoning_effort` low, high, the default, or max); a request
+that turns thinking off gets low, as the template has no setting without it. The preset samples at temperature 1.0
+with min-p 0.005 (the model card). The files' projectors (pixtral) are not read: it reads no pictures.
 
 ## Updating
 

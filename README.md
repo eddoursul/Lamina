@@ -10,6 +10,7 @@ Supported models:
 - [Hy4-flash](https://huggingface.co/AngelSlim/Hy4-flash-GGUF) (AngelSlim)
 - [Inkling 2 Mini](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (unsloth)
 - Gemma 4 QAT [E2B](https://huggingface.co/unsloth/gemma-4-E2B-it-qat-GGUF), [E4B](https://huggingface.co/unsloth/gemma-4-E4B-it-qat-GGUF), [12B](https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF), [26B-A4B](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF) and [31B](https://huggingface.co/unsloth/gemma-4-31B-it-qat-GGUF) (unsloth, Google) (pending release)
+- [Mistral 5 Nano Preview](https://huggingface.co/lmstudio-community/NemoChonk-Nano-95B-A7B-Preview-GGUF) (lmstudio-community's MXFP4_MOE, unsloth) (pending release)
 
 Speeds against llama.cpp and Strata on one PC are in [docs/COMPARISON.md](docs/COMPARISON.md).
 
@@ -41,6 +42,8 @@ Load with `--drafter <file>` or the configuration line:
 `"--drafter", "<folder>/Lamina-Qwen3.8-Flash-Next-MTP.gguf"`
 
 For Flash-Next, `--drafter` also takes unsloth's [MTP heads](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/MTP) (`mtp-Qwen3.8-Flash-Next-*.gguf`), and the server uses one beside the model when Lamina's layer is not found. Lamina's layer is faster and takes less VRAM.
+
+Mistral 5 Nano drafts with its MTP block: lmstudio-community's MXFP4_MOE holds it; with unsloth's or ggml-org's files, put the repository's `mtp-*.gguf` beside the model (or name it with `--drafter`).
 
 ### Video pi extension
 
@@ -81,7 +84,7 @@ To enable, add this key to the model's config or use `--chat-template-file` on t
 ## Documentation
 
 - [docs/SETUP.md](docs/SETUP.md): the build, a model file, the release binaries, the configs, choosing the GPUs,
-  Qwen3.6 and Qwen3.8-27B, Inkling 2 Mini, Gemma 4.
+  Qwen3.6 and Qwen3.8-27B, Inkling 2 Mini, Gemma 4, Mistral 5 Nano.
 - [docs/USING.md](docs/USING.md): the server, its API and web app, clients, pictures, image generation, MCP tools.
 - [docs/PARAMETERS.md](docs/PARAMETERS.md): every option of the server and the engine, its default and what it
   trades.
