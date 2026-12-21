@@ -57,7 +57,8 @@ namespace MMQ = lamina::prefill::mmq;
 using Clock = std::chrono::steady_clock;
 #define CK(x) LAMINA_CK(x)
 
-/// An attention block's cells on its card: K and V [cap][head_dim], the indexer's keys [cap][idx_dim], all F16
+/// An attention block's cells on its card: K and V [cap][head_dim] (F16, or q8_0 rows with --kv q8_0), the indexer's
+/// keys [cap][idx_dim] in F16
 struct AttnCells {
     __half *k = nullptr, *v = nullptr, *ik = nullptr;
 };

@@ -198,7 +198,7 @@ struct SplitBytes {
     std::vector<uint64_t> cost_at(int64_t cells) const {
         std::vector<uint64_t> c = weights;
         for (size_t l = 0; l < c.size(); ++l) {
-            c[l] += layer_context_bytes(m->g, (int64_t) l, cells);
+            c[l] += layer_context_bytes(m->g, (int64_t) l, cells, m->kv_q8);
             if (ram[l]) c[l] -= experts[l];
         }
         return c;
@@ -271,7 +271,7 @@ SplitBytes split_bytes(const lamina::GgufModel& gm, const lamina::GgufModel* mtp
         if (mtp_file != &gm)
             for (const lamina::TensorInfo& t : mtp_file->shard(0).tensors())
                 if (lamina::block_layer(t.name) >= 0) b.last += lamina::tensor_payload_bytes(t);
-        b.mtp_cell = cell_bytes(m.g);
+        b.mtp_cell = cell_bytes(m.g, m.kv_q8);
         b.last += mtp_buffer_bytes(m.g.n_embd, b.chunk);
     }
     for (size_t l = Engine::window_slots(m.g, b.chunk); l < b.weights.size(); ++l)   // (the verify windows' inputs)

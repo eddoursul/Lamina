@@ -8,6 +8,7 @@
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/fa_frag.cuh"
+#include "lamina/kernels/fa_q8.cuh"
 #include "lamina/kernels/fa_tile64.cuh"
 #include "lamina/kernels/fast_math.cuh"
 #include "lamina/kernels/iq_kernels.hpp"
@@ -31,7 +32,7 @@ using g4k::kThreads;
 
 unsigned grid1(int64_t n, int b = kThreads) { return (unsigned) ((n + b - 1) / b); }
 
-g4k::Cells cells_of(const LayerCells& c) { return {c.k, c.v, c.cap, c.ring}; }
+g4k::Cells cells_of(const LayerCells& c) { return {c.k, c.v, c.cap, c.ring, c.q8}; }
 
 /// f(std::integral_constant<int, HD>) at a layer's head width HD (kernel_limits refuses others)
 template <class F> void at_width(int hd, F&& f) {
@@ -58,16 +59,17 @@ template <int HD> int attn_pairs() {
 
 constexpr int kMTileRows = 16;   // an m-tile's rows (the tensor cores' m16n8k16)
 
-/// A decode attention on the tensor cores (gemma4_fa.cuh's k_fa_dec), MT m-tiles a block: its dynamic shared memory
-/// allowed on the first launch
-template <int HD, int MT>
+/// A decode attention on the tensor cores (gemma4_fa.cuh's k_fa_dec), MT m-tiles a block, Q8: the cells in q8_0 rows:
+/// its dynamic shared memory allowed on the first launch
+template <int HD, int MT, bool Q8>
 void dec_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T, int H, int HKV, int window, int chunk,
                 int n_chunk, float* pacc, float* pm, float* pl, cudaStream_t st) {
     static K::SmemOnce smem;
-    smem(g4fa::k_fa_dec<HD, MT>, (int) sizeof(g4fa::DecSmem<HD, MT>), "Gemma 4's decode attention");
+    constexpr size_t bytes = g4fa::dec_smem_bytes<HD, MT, Q8>();
+    smem(g4fa::k_fa_dec<HD, MT, Q8>, (int) bytes, "Gemma 4's decode attention");
     const int rows = T * (H / HKV);
     const dim3 grid((unsigned) n_chunk, (unsigned) HKV, (unsigned) ((rows + kMTileRows * MT - 1) / (kMTileRows * MT)));
-    g4fa::k_fa_dec<HD, MT><<<grid, g4fa::dec_threads<HD, MT>(), sizeof(g4fa::DecSmem<HD, MT>), st>>>(
+    g4fa::k_fa_dec<HD, MT, Q8><<<grid, g4fa::dec_threads<HD, MT>(), bytes, st>>>(
         q, g4fa::Src{c.k, c.v, c.cap, c.ring}, pos0, T, H, window, chunk, n_chunk, pacc, pm, pl);
 }
 
@@ -85,11 +87,17 @@ void attn_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T
                  int n_chunk, float* pacc, float* pm, float* pl, float* out, cudaStream_t st) {
     const int G = H / HKV, chunk = window > 0 ? kSwaChunkCells : kChunkCells;
     if constexpr (HD == sizes::kHeadWide) {
-        if (T * G <= kMTileRows) dec_launch<HD, 1>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
-        else if (T * G <= 2 * kMTileRows)
-            dec_launch<HD, 2>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
-        else dec_launch<HD, 4>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
-    } else {
+        const auto by_rows = [&](auto q8) {
+            constexpr bool Q8 = decltype(q8)::value;
+            if (T * G <= kMTileRows)
+                dec_launch<HD, 1, Q8>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
+            else if (T * G <= 2 * kMTileRows)
+                dec_launch<HD, 2, Q8>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
+            else dec_launch<HD, 4, Q8>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
+        };
+        if (c.q8) by_rows(std::true_type{});
+        else by_rows(std::false_type{});
+    } else {   // (a window layer's ring: FP16)
         const int np = std::min(T * G, attn_pairs<HD>());
         const dim3 grid((unsigned) n_chunk, (unsigned) HKV, (unsigned) ((T * G + np - 1) / np));
         g4k::k_attn_dec<HD><<<grid, 32 * std::max(np, g4k::kDecWarps), g4k::attn_smem<HD>(np), st>>>(
@@ -98,24 +106,31 @@ void attn_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T
     g4k::k_attn_merge<<<T * H, HD, 0, st>>>(pacc, pm, pl, pos0, H, window, chunk, n_chunk, out);
 }
 
-/// A prompt chunk's attention of a layer (gemma4_fa.cuh), `see` its pictures' rows' reach (null: none): the kernel's
-/// dynamic shared memory allowed on its first launch
-template <int HD, bool PICTURES>
+/// A prompt chunk's attention of a layer (gemma4_fa.cuh), `see` its pictures' rows' reach (null: none), Q8: the cells
+/// in q8_0 rows: the kernel's dynamic shared memory allowed on its first launch
+template <int HD, bool PICTURES, bool Q8>
 void fa_launch(const float* q, const g4fa::Src& src, float* out, int T, int H, int HKV, int p0, int window,
                const int32_t* see, cudaStream_t st) {
     static K::SmemOnce smem;
-    smem(g4fa::k_fa<HD, PICTURES>, (int) sizeof(g4fa::Smem<HD>), "Gemma 4's prompt attention");
+    constexpr size_t bytes = g4fa::smem_bytes<HD, Q8>();
+    smem(g4fa::k_fa<HD, PICTURES, Q8>, (int) bytes, "Gemma 4's prompt attention");
     const int tt = g4fa::rows<HD>() / (H / HKV);
-    g4fa::k_fa<HD, PICTURES>
-        <<<dim3((unsigned) ((T + tt - 1) / tt), (unsigned) HKV), g4fa::kThreads, sizeof(g4fa::Smem<HD>), st>>>(
-            q, src, out, T, H, p0, window, see);
+    g4fa::k_fa<HD, PICTURES, Q8><<<dim3((unsigned) ((T + tt - 1) / tt), (unsigned) HKV), g4fa::kThreads, bytes, st>>>(
+        q, src, out, T, H, p0, window, see);
 }
 
+/// q8: a full layer's q8_0 cells, which no picture's rows see past (`see` null)
 template <int HD>
-void fa_launch(const float* q, const g4fa::Src& src, float* out, int T, int H, int HKV, int p0, int window,
+void fa_launch(const float* q, const g4fa::Src& src, bool q8, float* out, int T, int H, int HKV, int p0, int window,
                const int32_t* see, cudaStream_t st) {
-    if (see != nullptr) fa_launch<HD, true>(q, src, out, T, H, HKV, p0, window, see, st);
-    else fa_launch<HD, false>(q, src, out, T, H, HKV, p0, window, see, st);
+    if constexpr (HD == sizes::kHeadWide) {
+        if (q8) {
+            fa_launch<HD, false, true>(q, src, out, T, H, HKV, p0, window, nullptr, st);
+            return;
+        }
+    }
+    if (see != nullptr) fa_launch<HD, true, false>(q, src, out, T, H, HKV, p0, window, see, st);
+    else fa_launch<HD, false, false>(q, src, out, T, H, HKV, p0, window, see, st);
 }
 
 }   // namespace
@@ -146,7 +161,7 @@ void Engine::attention(const Layer& L, int li, int T) {
         const g4fa::Src src{c.k, c.v, c.cap, c.ring, apart ? sk : nullptr, apart ? sv : nullptr};
         const int32_t* see = map_on && !L.full && g.pictures_see_ahead() ? d_map + tmax : nullptr;
         at_width(L.hd, [&](auto hd) {
-            fa_launch<decltype(hd)::value>(qr, src, att, T, L.n_head, L.n_kv, (int) pos, window, see, st);
+            fa_launch<decltype(hd)::value>(qr, src, c.q8, att, T, L.n_head, L.n_kv, (int) pos, window, see, st);
         });
         if (apart && L.last_on_cells) {   // the chunk's last rows into the ring
             const int n = std::min(T, c.ring);

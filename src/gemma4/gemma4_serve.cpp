@@ -22,6 +22,7 @@ constexpr int kPrefillRows = 1024, kPrefillMaxRows = 4096;
 
 struct Args {
     std::string model, drafter, drafter_flag = lamina::kDrafterFlag;
+    std::string kv = "fp16";   // the full layers' K and V: fp16 or q8_0 (the window layers' rings: FP16)
     lamina::program::GenModeArgs gen;
     lamina::program::SplitArgs split;
     lamina::program::DraftArgs draft;
@@ -45,6 +46,7 @@ int parse_args(int argc, char** argv, Args& o) {
             o.prefill = fixed ? std::max(0, std::atoi(v.c_str())) : kPrefillRows;
             o.prefill_max = fixed ? o.prefill : kPrefillMaxRows;
         } else if (a == "--vision") o.vision = true;
+        else if (a == "--kv") o.kv = next();
         else if (a == "--drafts-per-step") o.drafts = std::max(0, std::min(kMaxT - 1, std::atoi(next())));
         else if (o.copt.parse(a, [&] { return std::string(next()); }, false)) {
         } else if (lamina::is_drafter_flag(a, i + 1 < argc ? argv[i + 1] : "")) {
@@ -57,6 +59,10 @@ int parse_args(int argc, char** argv, Args& o) {
     }
     if (o.model.empty()) {
         std::fprintf(stderr, "lamina: --native MODEL is required\n");
+        return 2;
+    }
+    if (o.kv != "fp16" && o.kv != "q8_0") {
+        std::fprintf(stderr, "lamina: --kv takes fp16 or q8_0 on this path\n");
         return 2;
     }
     if (!o.drafter.empty()) {
@@ -83,6 +89,7 @@ int run_engine(int argc, char** argv, bool check_only) {
     const uint64_t draft_bytes = o.drafter.empty() ? 0 : (uint64_t) std::filesystem::file_size(o.drafter, ec);
     std::string err;
     Model m;
+    m.kv_q8 = o.kv == "q8_0";
     if (!load(o.model, m, where, draft_bytes, err) || (!o.drafter.empty() && !load_drafter(o.drafter, m, err))) {
         std::fprintf(stderr, "lamina: %s\n", err.c_str());
         return 1;

@@ -63,14 +63,21 @@ int main() {
     g.n_swa = 512;
     const int64_t ring = 512 + lamina::gemma4::sizes::kMaxT;
     check(lamina::gemma4::ring_cells(g) == ring, "a window layer's ring: its window and a window's rows");
-    check(lamina::gemma4::cell_bytes(g, 2) == 2 * 2 * 256 * 2 &&
-              lamina::gemma4::cell_bytes(g, 0) == 2 * 2 * 128 * 2 * ring,
+    check(lamina::gemma4::cell_bytes(g, 2, false) == 2 * 2 * 256 * 2 &&
+              lamina::gemma4::cell_bytes(g, 0, false) == 2 * 2 * 128 * 2 * ring,
           "a full layer's K and V a cell, a window layer's over its ring");
+    lamina::gemma4::Geometry wide = g;
+    wide.dim_full = 512;
+    check(lamina::gemma4::cell_bytes(wide, 2, true) == 2 * 2 * (512 + 512 / 32 * 2) &&
+              lamina::gemma4::cell_bytes(wide, 0, true) == lamina::gemma4::cell_bytes(wide, 0, false),
+          "q8_0: a full layer's rows, its values in int8 and a block's FP16 scale; a window layer's ring in FP16");
+    check(lamina::gemma4::cell_bytes(g, 2, true) == lamina::gemma4::cell_bytes(g, 2, false),
+          "q8_0: a full layer narrower than the q8_0 kernels' 512 dims stays FP16");
     check(lamina::gemma4::last_card_from(g, true) == 4 && lamina::gemma4::last_card_from(g, false) == 5,
           "the last card: from the drafter's layers with one, else the last layer");
     check(!lamina::gemma4::one_card(g), "a model without per-layer inputs or shared cells splits");
     g.n_kv_layers = 4;   // (E2B's and E4B's last layers read others' cells)
-    check(lamina::gemma4::one_card(g) && lamina::gemma4::cell_bytes(g, 4) == 0,
+    check(lamina::gemma4::one_card(g) && lamina::gemma4::cell_bytes(g, 4, false) == 0,
           "shared cells: one card, no cells of the readers' own");
     std::string err;
     check(lamina::gemma4::counted_stages({2, 4}, 2, 6, 4, err) == Ends({2, 6}) && err.empty(), "--layer-split 2,4");

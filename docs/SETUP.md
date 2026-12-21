@@ -604,9 +604,10 @@ three cards decoded 14% faster than with each card filled in turn. E2B's and E4B
 and their layers on one card. Five layers of six attend their last 1,024 tokens and the
 sixth every token (E2B: four of five, E4B five of six, over 512 tokens), so K and V are kept whole for those alone;
 E2B's and E4B's later layers read the K and V of the last layers before them: 6 KiB a token on E2B, 16 on E4B and the
-12B, 20 on the 26B-A4B, 80 on the 31B, in FP16. The context is what the card's VRAM holds above its reserve beside the
+12B, 20 on the 26B-A4B, 80 on the 31B, in FP16 (`--kv q8_0`: the full layers' K and V in llama.cpp's q8_0 rounding,
+the 31B's 42.5 KiB a token). The context is what the card's VRAM holds above its reserve beside the
 model, up to the trained 262,144 tokens (E2B's and E4B's 131,072; `--max-context N` sets fewer): on a 24 GB card every
-size but the 31B holds all of it, the 31B ~55,000; `lamina check` says how much fits.
+size but the 31B holds all of it, the 31B ~55,000 (~102,000 in q8_0); `lamina check` says how much fits.
 
 A prompt is read in chunks of 1,024 rows that grow to 4,096 where the card holds the whole context beside their
 buffers (the 12B and the 26B-A4B on a 24 GB card: a 78K-token prompt 9% and 27% faster; `--prefill N` fixes N), the
@@ -647,7 +648,7 @@ cards that hold them at the longest context they hold (the preset's cards: an RT
 in turn, the last with the head; the embedding (0.8 GiB) stays in pinned RAM, a row a token read across the bus. A
 forward's rows go from card to card, and a prompt's chunks of 1,024 rows overlap on the cards (each card runs the next
 chunk while the one after it runs this one). The attention layers keep K, V and the indexer's keys, 10 KiB a token in
-FP16, the DeltaProduct layers a state of a fixed size: on three cards of 24, 24 and 16 GB, the last keeping 4 GiB free,
+FP16 (6.25 with `--kv q8_0`: K and V in llama.cpp's q8_0 rounding), the DeltaProduct layers a state of a fixed size: on three cards of 24, 24 and 16 GB, the last keeping 4 GiB free,
 the MXFP4_MOE holds 188,672 tokens without drafts. Each card reuses the same workspace for attention, DeltaProduct,
 routed experts and the MLP, which run in sequence.
 

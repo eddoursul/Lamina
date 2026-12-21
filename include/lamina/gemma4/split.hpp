@@ -6,6 +6,7 @@
 #include "lamina/core/layer_split.hpp"
 #include "lamina/gemma4/geometry.hpp"
 #include "lamina/gemma4/kernel_sizes.hpp"
+#include "lamina/kernels/q8_rows.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -22,13 +23,22 @@ inline bool one_card(const Geometry& g) { return g.n_ple > 0 || g.n_kv_layers < 
 /// A window layer's cells: its window and a decode or verify forward's rows past it
 inline int64_t ring_cells(const Geometry& g) { return g.n_swa + sizes::kMaxT; }
 
-/// A cell's K (or V) of layer l in FP16: its KV heads' values
-inline uint64_t kv_cell_bytes(const Geometry& g, int64_t l) { return (uint64_t) g.kv_width(l) * sizeof(uint16_t); }
+/// Whether layer l keeps its cells in q8_0 rows with `q8` (--kv q8_0): a full layer whose heads are the 512-wide ones
+/// the attention kernels read q8_0 rows for (every Gemma 4 size's); the window layers' rings stay FP16
+inline bool q8_cells(const Geometry& g, int64_t l, bool q8) {
+    return q8 && g.full(l) && g.head_dim(l) == sizes::kHeadWide;
+}
+
+/// A cell's K (or V) of layer l: its KV heads' values in FP16, or in q8_0 rows (q8_cells)
+inline uint64_t kv_cell_bytes(const Geometry& g, int64_t l, bool q8) {
+    return q8_cells(g, l, q8) ? (uint64_t) (g.kv_heads(l) * lamina::kernels::q8_rows::row_bytes(g.head_dim(l)))
+                              : (uint64_t) g.kv_width(l) * sizeof(uint16_t);
+}
 
 /// Layer l's own K and V: a cell's (a full layer's) or its ring's (a window layer's); none where it reads another
 /// layer's cells
-inline uint64_t cell_bytes(const Geometry& g, int64_t l) {
-    return l < g.n_kv_layers ? 2 * kv_cell_bytes(g, l) * (uint64_t) (g.full(l) ? 1 : ring_cells(g)) : 0;
+inline uint64_t cell_bytes(const Geometry& g, int64_t l, bool q8) {
+    return l < g.n_kv_layers ? 2 * kv_cell_bytes(g, l, q8) * (uint64_t) (g.full(l) ? 1 : ring_cells(g)) : 0;
 }
 
 /// The first layer the last card takes: from the last window and full layers on with a drafter (it reads their

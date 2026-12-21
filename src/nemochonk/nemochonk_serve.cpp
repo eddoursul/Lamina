@@ -24,6 +24,7 @@ constexpr float kDraftMinP = 0.5f;
 
 struct Args {
     std::string model, drafter, drafter_flag = lamina::kDrafterFlag;
+    std::string kv = "fp16";   // the attention blocks' K and V: fp16 or q8_0 (the indexer's keys: FP16)
     int drafts = kDraftsPerStep;
     bool drafts_asked = false;   // (--drafts-per-step or --drafter given)
     int64_t draft_vocab = 0;     // (--draft-vocab: the whole vocabulary)
@@ -58,6 +59,7 @@ int parse_args(int argc, char** argv, Args& o) {
             o.drafts_asked = true;
         } else if (a == "--serve") o.serve = true;
         else if (a == "--vision") o.vision = true;
+        else if (a == "--kv") o.kv = next();
         else if (a == "--no-graph") o.graphs = false;
         else if (o.copt.parse(a, [&] { return std::string(next()); }, false)) {
         } else {
@@ -67,6 +69,10 @@ int parse_args(int argc, char** argv, Args& o) {
     }
     if (o.model.empty()) {
         std::fprintf(stderr, "lamina: --native MODEL is required\n");
+        return 2;
+    }
+    if (o.kv != "fp16" && o.kv != "q8_0") {
+        std::fprintf(stderr, "lamina: --kv takes fp16 or q8_0 on this path\n");
         return 2;
     }
     if (!o.drafter.empty()) {
@@ -91,6 +97,7 @@ int run_engine(int argc, char** argv, bool check_only) {
     if (where.devs.size() > 1) lamina::core::PeerLinks::get().check(where.devs);
     std::string err;
     Model m;
+    m.kv_q8 = o.kv == "q8_0";
     if (!load(o.model, m, where, MtpSource{o.drafts > 0, o.drafter, o.drafts_asked}, err)) {
         std::fprintf(stderr, "lamina: %s\n", err.c_str());
         return 1;

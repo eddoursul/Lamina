@@ -31,6 +31,7 @@
 #include "lamina/core/token_stage.hpp"
 #include "lamina/gemma4/engine.hpp"
 #include "lamina/kernels/gemm.hpp"
+#include "lamina/kernels/q8_rows.hpp"
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
 #include "lamina/prefill/products.hpp"
@@ -62,8 +63,13 @@ using lamina::core::ms_since;
 struct LayerCells {
     __half* k = nullptr;
     __half* v = nullptr;
-    int cap = 0;    // cells a KV head
-    int ring = 0;   // > 0: a ring of that many cells (a window layer)
+    int cap = 0;       // cells a KV head
+    int ring = 0;      // > 0: a ring of that many cells (a window layer)
+    bool q8 = false;   // q8_0 rows (lamina/kernels/q8_rows.hpp: a full layer's with --kv q8_0), else FP16
+    /// a KV head's cell's bytes for `hd` values
+    size_t row(int64_t hd) const {
+        return q8 ? (size_t) lamina::kernels::q8_rows::row_bytes(hd) : (size_t) hd * sizeof(__half);
+    }
 };
 
 constexpr int kChunkCells = 256;     // the decode attention's cells a chunk in a full layer, the context's granularity

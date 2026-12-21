@@ -99,7 +99,8 @@ struct Model {
     double gib = 0;                    // the weights' GiB on the GPUs
     int32_t image_pad = -1;            // [IMG]: a picture's cells in a prompt (the server writes one a row)
     lamina::core::ChatGrammar chat;    // the chat's messages, where a read takes the prompt cache's checkpoints
-    bool float_mats = false;           // F16 or BF16 matrices on the products (a chunk's input rounded to them)
+    bool kv_q8 = false;        // --kv q8_0 (set before load): the attention blocks' K and V in q8_0 rows, else FP16
+    bool float_mats = false;   // F16 or BF16 matrices on the products (a chunk's input rounded to them)
     // the layer split: the last stage holds the head and the final norm
     lamina::core::Stages stages;
 };

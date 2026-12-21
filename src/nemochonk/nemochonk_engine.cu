@@ -6,6 +6,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/kernels/expert_groups.cuh"
+#include "lamina/kernels/fa_q8.cuh"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/route.cuh"
@@ -52,7 +53,7 @@ void Engine::attention(const Layer& L, const AttnCells& c, const int32_t* p0, in
     mm(L.wv, av, T);
     mm(L.ik, ikr, T);
     mm(L.iw, iw, T);
-    const nck::Cells nc{c.k, c.v, c.ik};
+    const nck::Cells nc{c.k, c.v, c.ik, m->kv_q8};
     nck::k_put_cells<<<T, nck::kIdxDim, 0, st>>>(ak, av, ikr, L.ik_norm, L.ik_norm_b, g.eps_ln, nc, p0);
     check("k_put_cells");
     const bool picked = picks_at(at, T);

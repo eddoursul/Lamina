@@ -163,7 +163,7 @@ bool plan_stages(const lamina::GgufModel& gm, Model& m, const Placement& where, 
                 if (const int64_t l = lamina::block_layer(t.name); l >= 0 && l < nl) cost[(size_t) l] += b;
                 else last += b;
             }
-        for (int l = 0; l < nl; ++l) cost[(size_t) l] += cell_bytes(g, l) * (uint64_t) (g.full(l) ? cells : 1);
+        for (int l = 0; l < nl; ++l) cost[(size_t) l] += cell_bytes(g, l, m.kv_q8) * (uint64_t) (g.full(l) ? cells : 1);
         std::vector<uint64_t> room;
         for (size_t i = 0; i < devs.size(); ++i) {
             CK(cudaSetDevice(devs[i]));

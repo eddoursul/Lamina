@@ -211,7 +211,7 @@ ContextBytes context_bytes(const Engine& e) {
     for (size_t li = 0; li < m.layers.size(); ++li) {
         if (!e.own_cells(li)) continue;
         const size_t s = (size_t) m.stage_of((int64_t) li);
-        const uint64_t kv = 2 * kv_cell_bytes(m.g, (int64_t) li);
+        const uint64_t kv = 2 * kv_cell_bytes(m.g, (int64_t) li, m.kv_q8);
         if (m.layers[li].full) b.chunk[s] += kChunkCells * kv;
         else b.ring[s] += (uint64_t) e.ring * kv;
     }
@@ -256,9 +256,10 @@ void layer_cells(Engine& e) {
         e.use_card(m.stage_of((int64_t) li));
         c.cap = (int) (L.full ? e.ctx : e.ring);
         c.ring = L.full ? 0 : (int) e.ring;
-        const size_t n = (size_t) L.n_kv * c.cap * L.hd;
-        c.k = dzero<__half>(n);
-        c.v = dzero<__half>(n);
+        c.q8 = q8_cells(m.g, (int64_t) li, m.kv_q8);
+        const size_t n = (size_t) L.n_kv * c.cap * c.row(L.hd);   // (bytes)
+        c.k = reinterpret_cast<__half*>(dzero<uint8_t>(n));
+        c.v = reinterpret_cast<__half*>(dzero<uint8_t>(n));
     }
 }
 
@@ -466,7 +467,8 @@ void Engine::keep_rows(const std::vector<int32_t>& win, int n) {
 uint64_t Engine::state_bytes() const {
     uint64_t b = 0;
     for (size_t li = 0; li < m->layers.size(); ++li)
-        if (cells[li].ring && own_cells(li)) b += 2 * kv_cell_bytes(m->g, (int64_t) li) * (uint64_t) cells[li].cap;
+        if (cells[li].ring && own_cells(li))
+            b += 2 * kv_cell_bytes(m->g, (int64_t) li, m->kv_q8) * (uint64_t) cells[li].cap;
     return b + (uint64_t) m->g.n_embd * sizeof(float) + lamina::core::end_logits_bytes(m->g.n_vocab);
 }
 
@@ -480,7 +482,7 @@ uint8_t* Engine::states_copy(uint8_t* host, bool to_host) {
         const LayerCells& c = cells[li];
         if (!c.ring || !own_cells(li)) continue;
         use_card(m->stage_of((int64_t) li));
-        const size_t n = (size_t) kv_cell_bytes(m->g, (int64_t) li) * (size_t) c.cap;
+        const size_t n = (size_t) kv_cell_bytes(m->g, (int64_t) li, m->kv_q8) * (size_t) c.cap;
         copy(c.k, n);
         copy(c.v, n);
     }
@@ -509,7 +511,7 @@ uint64_t Engine::kv_bytes(int64_t n, int card) const {
     uint64_t b = 0;
     for (size_t li = 0; li < m->layers.size(); ++li)
         if (!cells[li].ring && own_cells(li) && (card < 0 || m->stage_of((int64_t) li) == card))
-            b += 2 * kv_cell_bytes(m->g, (int64_t) li) * (uint64_t) n;
+            b += 2 * kv_cell_bytes(m->g, (int64_t) li, m->kv_q8) * (uint64_t) n;
     return b;
 }
 
@@ -520,7 +522,7 @@ bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool 
         if (c.ring || !own_cells(li) || (card >= 0 && m->stage_of((int64_t) li) != card)) continue;
         use_card(m->stage_of((int64_t) li));
         const Layer& L = m->layers[li];
-        const size_t cell = (size_t) L.hd * sizeof(__half);
+        const size_t cell = c.row(L.hd);
         for (__half* d : {c.k, c.v})
             ok = ok &&
                  lamina::core::kv_rows_copy(d, (size_t) L.n_kv, (size_t) c.cap, cell, lo, hi, held, host, to_host, st);
@@ -532,7 +534,7 @@ void Engine::kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, 
     for (size_t li = 0; li < m->layers.size(); ++li) {
         if (cells[li].ring || !own_cells(li)) continue;
         const Layer& L = m->layers[li];
-        lamina::core::kv_rows_pack(copy, (size_t) 2 * L.n_kv, (size_t) L.hd * sizeof(__half), lo, hi, held, out);
+        lamina::core::kv_rows_pack(copy, (size_t) 2 * L.n_kv, cells[li].row(L.hd), lo, hi, held, out);
     }
 }
 

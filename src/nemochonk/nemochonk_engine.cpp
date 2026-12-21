@@ -59,8 +59,8 @@ std::vector<uint64_t> cell_cost(const Engine& e) {
     const Model& m = *e.m;
     std::vector<uint64_t> c((size_t) e.n_cards(), 0);
     for (size_t li = 0; li < m.layers.size(); ++li)
-        if (m.layers[li].attn) c[(size_t) m.stages.of((int64_t) li)] += cell_bytes(m.g);
-    if (e.mtp()) c.back() += cell_bytes(m.g);
+        if (m.layers[li].attn) c[(size_t) m.stages.of((int64_t) li)] += cell_bytes(m.g, m.kv_q8);
+    if (e.mtp()) c.back() += cell_bytes(m.g, m.kv_q8);
     for (uint64_t& b : c) b += card_cell_bytes(e.tmax);
     return c;
 }
@@ -236,8 +236,9 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         use_card(cells_card(li));
         if (li == m->layers.size() || m->layers[li].attn) {
             AttnCells& c = cells[li];
-            c.k = dzero<__half>((size_t) ctx * g.head_dim);
-            c.v = dzero<__half>((size_t) ctx * g.head_dim);
+            const size_t kv = (size_t) ctx * kv_row_bytes(g, m->kv_q8);   // (bytes)
+            c.k = reinterpret_cast<__half*>(dzero<uint8_t>(kv));
+            c.v = reinterpret_cast<__half*>(dzero<uint8_t>(kv));
             c.ik = dzero<__half>((size_t) ctx * g.idx_dim);
             continue;
         }
@@ -499,13 +500,14 @@ bool Engine::state_in(int64_t p_at, const uint8_t* host) {
 uint64_t Engine::kv_bytes(int64_t n, int card) const {
     uint64_t b = 0;
     for (size_t li = 0; li < cells.size(); ++li)
-        if (cells[li].k != nullptr && (card < 0 || cells_card(li) == card)) b += cell_bytes(m->g) * (uint64_t) n;
+        if (cells[li].k != nullptr && (card < 0 || cells_card(li) == card))
+            b += cell_bytes(m->g, m->kv_q8) * (uint64_t) n;
     return b;
 }
 
 bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host, int card) {
     const Geometry& g = m->g;
-    const size_t kv = (size_t) g.head_dim * sizeof(__half), ik = (size_t) g.idx_dim * sizeof(__half);
+    const size_t kv = kv_row_bytes(g, m->kv_q8), ik = (size_t) g.idx_dim * sizeof(__half);
     if (to_host) mtp_settle();
     bool ok = true;
     for (size_t li = 0; li < cells.size(); ++li) {
@@ -522,7 +524,7 @@ bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool 
 
 void Engine::kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const {
     const Geometry& g = m->g;
-    const size_t kv = (size_t) g.head_dim * sizeof(__half), ik = (size_t) g.idx_dim * sizeof(__half);
+    const size_t kv = kv_row_bytes(g, m->kv_q8), ik = (size_t) g.idx_dim * sizeof(__half);
     for (const AttnCells& c : cells) {
         if (c.k == nullptr) continue;
         lamina::core::kv_rows_pack(copy, 2, kv, lo, hi, held, out);

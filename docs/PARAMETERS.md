@@ -272,7 +272,7 @@ A card's settings, each optional:
 | Option | Models | Default | What it does, and its trade-off |
 | --- | --- | --- | --- |
 | `--max-context N\|auto` | every model (`--ctx` too on Qwen3.6 and Qwen3.8-27B) | engine-specific | Context length in tokens. `auto` chooses the trained limit or the longest that fits; an explicit value that cannot fit is refused. Requests longer than the configured context return an error. |
-| `--kv FORMAT` | every model but Gemma 4 and Mistral 5 Nano (FP16) | `fp16`; presets often choose smaller formats | K/V cache format. Flash-Next supports `fp16`, `int8`, `k8v4` and `q4_0`; other engines support `fp16` and `q8_0`. Smaller formats roughly halve VRAM at each step down, leaving room for more context or experts at some precision cost. |
+| `--kv FORMAT` | every model | `fp16`; presets often choose smaller formats | K/V cache format. Flash-Next supports `fp16`, `int8`, `k8v4` and `q4_0`; other engines support `fp16` and `q8_0` (Gemma 4: its full layers' K and V, the window layers' rings in FP16; Mistral 5 Nano: K and V, the indexer's keys in FP16). Smaller formats roughly halve VRAM at each step down, leaving room for more context or experts at some precision cost (Gemma 4 31B on a 24 GB card: 102,144 tokens against 55,296, its prompts 4% slower). |
 | `--kv-grow` | Flash-Next, Hy4-flash, Inkling 2 | on | Allocate K/V only as conversations grow. `--no-kv-grow` reserves the entire context at startup, leaving less VRAM for experts. |
 | `--rope-scaling none\|linear\|yarn` | Flash-Next | `none` | Rotary scaling beyond the trained context, matching llama.cpp. It is fixed for the run and changes output at every length. |
 | `--rope-scale F` | Flash-Next | | The context's extension factor (2: 524,288 tokens). |

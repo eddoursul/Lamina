@@ -88,6 +88,7 @@ struct Model {
     size_t ple_row = 0;
     const float* ple_model_norm = nullptr;
     Drafter drafter;
+    bool kv_q8 = false;               // --kv q8_0 (set before load): the full layers' K and V in q8_0 rows, else FP16
     std::vector<int32_t> end_ids;     // the tokens an answer ends with (eos, <turn|>, the file's end ids)
     int32_t image_pad = -1;           // <|image|>: a picture's cells in a prompt (the server writes one a row)
     lamina::core::ChatGrammar chat;   // the chat's messages, where a read takes the prompt cache's checkpoints
