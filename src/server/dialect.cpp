@@ -3,6 +3,7 @@
 #include "dialect.hpp"
 #include "frontend.hpp"
 #include "lamina/gemma4/chat_tags.hpp"
+#include "lamina/nemochonk/chat_tags.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -623,8 +624,9 @@ json gemma4_kwargs(const json& kwargs) {
 
 // ---- Mistral's form
 namespace {
-constexpr std::string_view kMsThink = "[THINK]", kMsThinkEnd = "[/THINK]", kMsCalls = "[TOOL_CALLS]",
-                           kMsArgs = "[ARGS]", kMsBos = "<s>", kMsEos = "</s>";
+constexpr std::string_view kMsThink = nemochonk::kThink, kMsThinkEnd = nemochonk::kThinkEnd,
+                           kMsCalls = nemochonk::kCalls, kMsArgs = nemochonk::kArgs, kMsBos = nemochonk::kBos,
+                           kMsEos = nemochonk::kEos;
 constexpr std::string_view kMsTags[] = {kMsThink, kMsThinkEnd, kMsCalls, kMsArgs};
 // Mistral's effort levels by Qwen's (kQwenEfforts' order)
 const char* const kMsEfforts[] = {"low", "high", "high", "max"};
@@ -916,9 +918,10 @@ json mistral_kwargs(const json& kwargs) {
 namespace {
 /// a Gemma 4 template: it writes a call's opening
 bool is_gemma4_template(std::string_view source) { return source.find(kG4CallHead) != std::string_view::npos; }
-/// a Mistral template: it writes a call's opening and its arguments' tag
+/// a Mistral template: it writes a user's turn in its tags (AtomicChat's Mistral 5 Nano files' writes no calls)
 bool is_mistral_template(std::string_view source) {
-    return source.find(kMsCalls) != std::string_view::npos && source.find(kMsArgs) != std::string_view::npos;
+    return source.find(nemochonk::kInst) != std::string_view::npos &&
+           source.find(nemochonk::kInstEnd) != std::string_view::npos;
 }
 
 /// Qwen's form's text in its compact flavor: the close of thinking "\n</think>\n\n" as "</think>" alone

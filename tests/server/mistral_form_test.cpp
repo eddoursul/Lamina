@@ -4,7 +4,8 @@
 // after the answer, calls with strings (escapes, \u escapes, a surrogate pair, tags inside), numbers, booleans, nested
 // values and none, two calls, a call that ends the thought, a forced call's arguments - and the form's other
 // translations: the server's Qwen-form text for a prompt, a rendered call as Qwen's, the template's kwargs, where a
-// prompt's end says thinking stops, the stop texts, the template's special tokens, no picture place. (CPU only.)
+// prompt's end says thinking stops, the stop texts, the template's special tokens, no picture place; a template that
+// writes no calls (AtomicChat's) Mistral's form too, by its turns' tags. (CPU only.)
 #include "check.hpp"
 #include "dialect.hpp"
 #include "frontend.hpp"
@@ -22,7 +23,8 @@ namespace {
 
 /// the form, made on first use (dialect.cpp's tags are globals of their own, which a global here may precede)
 const lamina::ChatForm& form() {
-    static const lamina::ChatForm f = lamina::ChatForm::of_template("{{- '[TOOL_CALLS]' + name + '[ARGS]' -}}");
+    static const lamina::ChatForm f =
+        lamina::ChatForm::of_template("{{- '[INST]' + text + '[/INST]' + '[TOOL_CALLS]' + name + '[ARGS]' -}}");
     return f;
 }
 const json kTools = json::parse(R"([
@@ -145,6 +147,11 @@ int main() {
     // the special tokens llama.cpp gives the template: a prompt starts with <s>, a reply in the history ends with </s>
     CHECK(form().template_tokens() == json({{"bos_token", "<s>"}, {"eos_token", "</s>"}}));
     CHECK(form().media_tags().image_pad.empty());
+    // a template without calls (AtomicChat's): Mistral's form, its prompt opened with <s>; a Qwen template is not
+    const lamina::ChatForm plain = lamina::ChatForm::of_template(
+        "{{- bos_token -}}{%- for m in messages -%}{{- '[INST]' + m['content'] + '[/INST]' -}}{%- endfor -%}");
+    CHECK(plain.template_tokens() == json({{"bos_token", "<s>"}, {"eos_token", "</s>"}}) && !plain.qwen());
+    CHECK(lamina::ChatForm::of_template("{{- '<|im_start|>user' -}}").qwen());
 
     std::printf(fails == 0 ? "mistral_form_test: ok\n" : "mistral_form_test: %d failed\n", fails);
     return fails == 0 ? 0 : 1;
