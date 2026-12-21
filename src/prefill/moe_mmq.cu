@@ -10,9 +10,6 @@
 #include "common.cuh"
 #include "mmq.cuh"
 #include "quantize.cuh"
-#if defined(LAMINA_MMQ_TAB)
-#include "moe_mmq_tab.hpp"   // declarations: the kernels are in the per-type mmq-tab-*.cu TUs
-#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -278,7 +275,7 @@ bool supported(int t) {
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_NVFP4:   // Inkling 2 Mini's experts
-#if defined(LAMINA_MMQ_TQP)
+#if defined(LAMINA_MMQ_OVERLAY)
         case GGML_TYPE_TQP5:
         case GGML_TYPE_TQP6:
         case GGML_TYPE_TQP7:   // Gyro-L (cmake/lamina_ggml_tq_overlay.cmake)
@@ -353,7 +350,7 @@ void run_type(ggml_backend_cuda_context& ctx, ggml_type t, const mmq_args& a, gg
         case GGML_TYPE_Q5_1: run_case<GGML_TYPE_Q5_1>(ctx, a, prec, s); break;
         case GGML_TYPE_MXFP4: run_case<GGML_TYPE_MXFP4>(ctx, a, prec, s); break;
         case GGML_TYPE_NVFP4: run_case<GGML_TYPE_NVFP4>(ctx, a, prec, s); break;
-#if defined(LAMINA_MMQ_TQP)
+#if defined(LAMINA_MMQ_OVERLAY)
         case GGML_TYPE_TQP5: run_case<GGML_TYPE_TQP5>(ctx, a, prec, s); break;
         case GGML_TYPE_TQP6: run_case<GGML_TYPE_TQP6>(ctx, a, prec, s); break;
         case GGML_TYPE_TQP7: run_case<GGML_TYPE_TQP7>(ctx, a, prec, s); break;
@@ -465,32 +462,26 @@ Context::Context() {
 }
 Context::~Context() { delete (ggml_backend_cuda_context*) ctx_; }
 
-#if defined(LAMINA_MMQ_TAB)
+#if defined(LAMINA_MMQ_OVERLAY)
 namespace {
-// the pointer-table MMQ for the types CMakeLists builds it for; false: none (nothing launched; ctx null: only asked)
-bool run_tab(ggml_backend_cuda_context* ctx, ggml_type t, const mmq_args& a, const mmq_x_tab& tab, cudaStream_t s) {
+// the types whose experts are read in place (mmq_args.x_tab): the gate/up and down types of the configs' files
+bool tab_type(int t) {
     switch (t) {
-        // clang-format off
-#define LAMINA_TAB_CASE(T) case T: return ctx == nullptr || mul_mat_q_tab_case<T>(*ctx, a, tab, s)
-        // clang-format on
-        LAMINA_TAB_CASE(GGML_TYPE_IQ2_S);
-        LAMINA_TAB_CASE(GGML_TYPE_IQ3_XXS);
-        LAMINA_TAB_CASE(GGML_TYPE_IQ3_S);
-        LAMINA_TAB_CASE(GGML_TYPE_IQ4_XS);
-        LAMINA_TAB_CASE(GGML_TYPE_Q4_K);
-        LAMINA_TAB_CASE(GGML_TYPE_Q5_K);
-        LAMINA_TAB_CASE(GGML_TYPE_Q2_0);
-        LAMINA_TAB_CASE(GGML_TYPE_IQ4_NL);
-        LAMINA_TAB_CASE(GGML_TYPE_Q4_0);
-        LAMINA_TAB_CASE(GGML_TYPE_Q5_0);
-        LAMINA_TAB_CASE(GGML_TYPE_Q5_1);
-        LAMINA_TAB_CASE(GGML_TYPE_Q8_0);
-#if defined(LAMINA_MMQ_TQP)
-        LAMINA_TAB_CASE(GGML_TYPE_TQP5);
-        LAMINA_TAB_CASE(GGML_TYPE_TQP6);
-        LAMINA_TAB_CASE(GGML_TYPE_TQP7);
-#endif
-#undef LAMINA_TAB_CASE
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_TQP5:
+        case GGML_TYPE_TQP6:
+        case GGML_TYPE_TQP7: return true;
         default: return false;
     }
 }
@@ -498,9 +489,8 @@ bool run_tab(ggml_backend_cuda_context* ctx, ggml_type t, const mmq_args& a, con
 #endif
 
 bool tab_takes(int t, int64_t w_rows, int64_t w_cols) {
-#if defined(LAMINA_MMQ_TAB)
-    return w_rows % 128 == 0 && w_cols % type_blck(t) == 0 &&
-           run_tab(nullptr, (ggml_type) t, mmq_args{}, mmq_x_tab{}, nullptr);
+#if defined(LAMINA_MMQ_OVERLAY)
+    return w_rows % 128 == 0 && w_cols % type_blck(t) == 0 && tab_type(t);
 #else
     (void) t;
     (void) w_rows;
@@ -510,7 +500,7 @@ bool tab_takes(int t, int64_t w_rows, int64_t w_cols) {
 }
 
 size_t tab_overread(int t, int64_t w_cols) {
-    // the k loop's step (K_vram) for every tile width the launch may pick (fallback = false, the tab kernels' only),
+    // the k loop's step (K_vram) for every tile width the launch may pick (fallback = false: tab_takes' rows),
     // at the activations' precision a launch takes on this card (the FP4 tensor cores step 512 values, q8_1 256)
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int64_t qk = type_blck(t), bpr = w_cols / qk;
@@ -582,36 +572,38 @@ void Context::run(const Product& p, void* stream) {
     ck(cudaGetLastError(), "tile specs");
     const int64_t qk = type_blck(t), bpr = p.w_cols / qk;
     // experts are the x channels and the tiles' own (one y channel: the rows of every expert, as llama.cpp's MoE)
-    const mmq_args a = {(const char*) p.w,
-                        t,
-                        (const int*) p.xq,
-                        p.ids,
-                        tiles.get(),
-                        p.dst,
-                        t == GGML_TYPE_NVFP4 && prec == GGML_PREC_Q4 ? p.scale : nullptr,
-                        p.w_cols,
-                        p.w_rows,
-                        p.total_rows,
-                        bpr,
-                        p.total_rows,
-                        p.ld_dst,
-                        p.n,
-                        1,
-                        p.tab ? 0 : (int64_t) (p.expert_bytes / type_bytes(t)),
-                        0,
-                        0,
-                        1,
-                        1,
-                        0,
-                        0,
-                        0,
-                        ntj,
-                        J};
+    mmq_args a = {(const char*) p.w,
+                  t,
+                  (const int*) p.xq,
+                  p.ids,
+                  tiles.get(),
+                  p.dst,
+                  t == GGML_TYPE_NVFP4 && prec == GGML_PREC_Q4 ? p.scale : nullptr,
+                  p.w_cols,
+                  p.w_rows,
+                  p.total_rows,
+                  bpr,
+                  p.total_rows,
+                  p.ld_dst,
+                  p.n,
+                  1,
+                  p.tab ? 0 : (int64_t) (p.expert_bytes / type_bytes(t)),
+                  0,
+                  0,
+                  1,
+                  1,
+                  0,
+                  0,
+                  0,
+                  ntj,
+                  J};
     if (p.tab) {
-#if defined(LAMINA_MMQ_TAB)
-        mmq_x_tab tab{};
-        for (int z = 0; z < p.n && z < kGatherGroupMax; ++z) tab.p[z] = (const char*) p.tab[z];
-        if (p.n <= kGatherGroupMax && tab_takes(p.type, p.w_rows, p.w_cols) && run_tab(&ctx, t, a, tab, s)) {
+#if defined(LAMINA_MMQ_OVERLAY)
+        if (p.n <= kGatherGroupMax && tab_takes(p.type, p.w_rows, p.w_cols)) {
+            const char* base[kGatherGroupMax] = {};
+            for (int z = 0; z < p.n; ++z) base[z] = (const char*) p.tab[z];
+            a.x_tab = base;   // each expert's matrix where it lies, the channel stride 0
+            run_type(ctx, t, a, prec, s);
             ck(cudaGetLastError(), "mul_mat_q (pointer table)");
             return;
         }

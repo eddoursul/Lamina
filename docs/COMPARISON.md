@@ -682,11 +682,11 @@ requests (unsloth's QAT file 3.45 / 3.08 / 3.74), 216 / 192 / 220 tok/s.
 The engine's nemochonk path (`src/nemochonk`) on lmstudio-community's MXFP4_MOE of Mistral 5 Nano Preview
 (NemoChonk-Nano-95B-A7B: 40 layers, 8 of them multi-query attention with an indexer, the others gated DeltaProduct;
 512 experts a layer, 10 used; MXFP4 experts, the rest Q8_0; 46 GiB), its layers over the three cards in both engines
-(llama.cpp measured on 2026-12-20, Lamina on 2026-12-21). Lamina with this PC's config (the main RTX 3090, the other
-RTX 3090, the RTX 5070 Ti keeping 4 GiB free: 17 / 15 / 8 layers, the embedding in pinned RAM; 188,672 cells of
-context; prompts in chunks of 1,024 rows) and with the model file's MTP block drafting up to 2 tokens a step over the
-head's first 131,072 token ids (`--draft-vocab`, the preset's): the block on the last card, 18 / 15 / 7 layers and
-152,320 cells. llama.cpp's NemoChonk build 13549 (3b72f5d93: a context of 98,304 tokens, `-ub 512`; with the MTP block
+(llama.cpp measured on 2026-12-20, Lamina on 2026-12-21). Lamina on this PC's config's cards (the main RTX 3090, the
+other RTX 3090, the RTX 5070 Ti keeping 4 GiB free; the embedding in pinned RAM; prompts in chunks of 1,024 rows), the
+config's way with the model file's MTP block drafting up to 2 tokens a step over the head's first 131,072 token ids
+(`--draft-vocab`, the preset's): the block on the last card, 18 / 15 / 7 layers and 152,320 cells of context; without
+drafts 17 / 15 / 8 layers and 188,672 cells. llama.cpp's NemoChonk build 13549 (3b72f5d93: a context of 98,304 tokens, `-ub 512`; with the MTP block
 `--spec-type draft-mtp`, up to 3 drafts). The same requests through each server's API, greedy, Lamina's conversation
 cache off; the cards' clocks the driver's.
 

@@ -87,9 +87,9 @@ struct Product {
     const float* scale = nullptr;   ///< quantize()'s row scales, where native_fp4(type)
 };
 
-/// Product::tab can read [w_rows, w_cols] matrices of `ggml_type` in place: this build has its pointer-table MMQ
-/// for the type (moe_mmq_tab.cuh: the gate/up and down types of the configs' files) and the rows are a multiple of
-/// 128.  The matrix needs tab_overread bytes after it.
+/// Product::tab can read [w_rows, w_cols] matrices of `ggml_type` in place: MMQ takes a base address per expert in
+/// this build (the ggml overlay's, cmake/lamina_ggml_tq_overlay.cmake), the type is one of the configs' files'
+/// gate/up and down types and the rows are a multiple of 128.  The matrix needs tab_overread bytes after it.
 bool tab_takes(int ggml_type, int64_t w_rows, int64_t w_cols);
 /// Bytes past a matrix of w_cols columns that MMQ's k loop reads on the current device: its steps (256 values for
 /// the configs' types) run past each row's end, the last row's past the matrix (down's 640 columns: 128 values,
