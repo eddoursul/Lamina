@@ -399,6 +399,11 @@ bool load(const std::string& path, Model& m, const Placement& where, const MtpSo
     if (!err.empty()) return false;
     m.float_mats = has_float16_matrix(gm) || (head && has_float16_matrix(*head));
     m.image_pad = (int32_t) gm.meta().token_id(std::string(kImagePad));
+    // a message is its tags around its text, an answer the text after a user's or a tool's message up to kEos
+    const auto tag = [&](std::string_view t) { return (int32_t) gm.meta().token_id(std::string(t)); };
+    m.chat.starts = {tag(kSystem), tag(kInst), tag(kResults), tag(kTools), tag(kSettings)};
+    m.chat.ends = {tag(kSystemEnd), tag(kInstEnd), tag(kEos), tag(kResultsEnd), tag(kToolsEnd), tag(kSettingsEnd)};
+    m.chat.bos = tag(kBos);
     if (!plan_stages(gm, mtp_file, m, where, err)) return false;
     const auto in_ram = [&] {
         return std::any_of(m.layers.begin(), m.layers.end(), [](const Layer& y) { return y.in_ram; });

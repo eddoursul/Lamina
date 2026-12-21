@@ -355,6 +355,7 @@ template <class E> struct SplitServe {
     double clocks_hold = SplitArgs::kClocksHold;   // ... and this long after
     lamina::core::WarmUp* warm = nullptr;          // the cards' warm-up after a pause (null: none)
     Lookup lookup;
+    std::vector<int32_t> prev_prompt;   // the request before's, for the marks of where the next parts from it
 
     SplitServe(E& engine, const lamina::core::CacheOptions& co, const DraftArgs& da)
         : e(engine), copt(co), lookup(da.lookup, engine.ctx) {
@@ -364,6 +365,7 @@ template <class E> struct SplitServe {
         }
         cache = std::make_unique<SplitCache<E>>(e, copt);
         cache->whole_prompt = true;   // (a prompt's end is a checkpoint with its logits)
+        cache->keep_ends = e.m->chat.on() && !e.m->chat.gen_prompt;   // (and a turn's end where a prompt ends)
         cache->free_rewind = E::kRewind;
         cache->open(copt, ", one at each " + std::to_string(copt.every) + " cells of a read",
                     lamina::core::kib_a_token((double) e.kv_bytes(1)));
@@ -454,6 +456,17 @@ template <class E> struct SplitServe {
         if (r.reuse > 0) serve_print("RESUME %zu\n", r.reuse);
     }
 
+    /// The checkpoints a read of the request's prompt takes besides each `every` cells' and its end
+    /// (lamina/core/prompt_marks.hpp's read_marks over the model's chat grammar), none inside a picture
+    std::vector<int64_t> read_marks(const Request& r) {
+        const std::vector<int32_t>& ids = r.rq.ids;
+        if (!cache || !e.m->chat.on()) return {};
+        int64_t optional = 0;   // (taken too: every checkpoint has a buffer or is copied in place)
+        std::vector<int64_t> marks = lamina::core::read_marks(e.m->chat, prev_prompt, ids, (int64_t) r.reuse, optional);
+        std::erase_if(marks, [&](int64_t c) { return ids[(size_t) c] < 0 && ids[(size_t) c - 1] < 0; });
+        return marks;
+    }
+
     bool read(Request& r) {
         std::vector<int32_t>& ids = r.rq.ids;
         const auto t0 = Clock::now();
@@ -464,21 +477,32 @@ template <class E> struct SplitServe {
             cache->set(r.noted, ids.data() + r.noted, upto - r.noted);
             r.noted = upto;
         };
+        // a checkpoint's copies queued behind the chunk into a pinned buffer, which the read's end waits for: the cards
+        // go on with the next chunks (none to give: copied now, every card's work done first)
+        auto checkpoint = [&](int64_t at) {
+            note(at);
+            auto* buf = static_cast<uint8_t*>(cache->prepare());
+            if (buf != nullptr) lamina::core::end_logits_out(e.states_copy(buf, true), nullptr, e.m->g.n_vocab);
+            cache->checkpoint(at, buf);
+        };
         ProgressLines pp(r.fresh, t0);
         if constexpr (E::kPictures) e.img = r.geni ? &r.ir : nullptr;
-        const int64_t done = e.feed(ids.data() + r.reuse, r.fresh, [&](int64_t d) {
-            pp.at(d);
-            const int64_t at = (int64_t) r.reuse + d;
-            if (cache && d < r.fresh && at % copt.every < e.tmax) {   // a checkpoint at each `every` cells of a read
-                note(at);
-                // its copies queued behind the chunk into a pinned buffer, which the read's end waits for: the cards
-                // go on with the next chunks (none to give: copied now, every card's work done first)
-                auto* buf = static_cast<uint8_t*>(cache->prepare());
-                if (buf != nullptr) lamina::core::end_logits_out(e.states_copy(buf, true), nullptr, e.m->g.n_vocab);
-                cache->checkpoint(at, buf);
-            }
-            return !in->stop.load();
-        });
+        // the read up to each mark, its checkpoint there, then on (the last part to the prompt's end)
+        const std::vector<int64_t> marks = read_marks(r);
+        const auto n = (int64_t) ids.size();
+        int64_t at = (int64_t) r.reuse;
+        for (size_t k = 0; k <= marks.size() && at < n; ++k) {
+            const int64_t from = at, to = k < marks.size() ? marks[k] : n;
+            at += e.feed(ids.data() + from, to - from, [&](int64_t d) {
+                pp.at(from + d - (int64_t) r.reuse);
+                const int64_t c = from + d;
+                if (cache && c < to && c % copt.every < e.tmax) checkpoint(c);   // at each `every` cells of a read
+                return !in->stop.load();
+            });
+            if (at < to) break;   // (a STOP)
+            if (to < n) checkpoint(to);
+        }
+        const int64_t done = at - (int64_t) r.reuse;
         if constexpr (E::kPictures) e.img = nullptr;
         note((int64_t) r.reuse + done);
         r.prompt_ms = lamina::core::ms_since(t0);

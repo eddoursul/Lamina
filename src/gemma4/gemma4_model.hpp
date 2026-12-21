@@ -8,6 +8,7 @@
 #include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/layer_split.hpp"
+#include "lamina/core/prompt_marks.hpp"
 #include "lamina/core/weight_arena.hpp"
 #include "lamina/gemma4/geometry.hpp"
 #include "lamina/gemma4/kernel_sizes.hpp"
@@ -87,9 +88,10 @@ struct Model {
     size_t ple_row = 0;
     const float* ple_model_norm = nullptr;
     Drafter drafter;
-    std::vector<int32_t> end_ids;   // the tokens an answer ends with (eos, <turn|>, the file's end ids)
-    int32_t image_pad = -1;         // <|image|>: a picture's cells in a prompt (the server writes one a row)
-    double gib = 0;                 // the weights' GiB on the GPUs
+    std::vector<int32_t> end_ids;     // the tokens an answer ends with (eos, <turn|>, the file's end ids)
+    int32_t image_pad = -1;           // <|image|>: a picture's cells in a prompt (the server writes one a row)
+    lamina::core::ChatGrammar chat;   // the chat's messages, where a read takes the prompt cache's checkpoints
+    double gib = 0;                   // the weights' GiB on the GPUs
     // the layer split: each stage's GPU and the layer after its last, in order (one GPU: one stage); the last holds
     // the embedding (the head's too), the final norm and the drafter
     std::vector<int> stage_dev;

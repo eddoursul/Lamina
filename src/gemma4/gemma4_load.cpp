@@ -271,6 +271,12 @@ bool load(const std::string& path, Model& m, const Placement& where, uint64_t dr
     CK(cudaSetDevice(m.stage_dev.back()));
     m.end_ids = end_ids(gm.meta());
     m.image_pad = (int32_t) gm.meta().token_id(std::string(kImagePad));
+    const auto tag = [&](std::string_view t) { return (int32_t) gm.meta().token_id(std::string(t)); };
+    m.chat.starts = {tag(kTurnOpen)};   // a message: kTurnOpen, its role and a newline, its text, kTurnClose
+    m.chat.ends = {tag(kTurnClose)};
+    m.chat.bos = tag(kBos);
+    m.chat.head = 3;
+    m.chat.gen_prompt = true;
     m.gib = (double) L.bytes / (double) lamina::kGiB;
     std::fprintf(stderr, "lamina: %s: %.2f GiB on the GPU%s in %.1f s\n", path.c_str(), m.gib, S > 1 ? "s" : "",
                  ms_since(t0) / 1000.0);

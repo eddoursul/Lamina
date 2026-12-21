@@ -616,7 +616,8 @@ cores too, split over chunks of cells (flash-decoding). Drafts come from the mod
 `--drafter FILE` names another): it drafts from the model's own states, up to 3 tokens a step (`--drafts-per-step N`, 0-7; 3 was the
 fastest on each size), and a step's last token and drafts go through the model in one window, which keeps the drafts
 the model itself picks. The prompt cache keeps conversations as on the other paths, with a checkpoint (the window
-layers' last cells) at each 8,192 cells of a read ([PARAMETERS.md](PARAMETERS.md#the-prompt-cache)).
+layers' last cells) at each 8,192 cells of a read and where a chat's turns leave a prompt: at the model's turn, before
+the last message, where it parts from the request before ([PARAMETERS.md](PARAMETERS.md#the-prompt-cache)).
 
 Its chat form is its own: the server reads its thinking channel as reasoning and its calls (their arguments in
 Gemma's own notation) as tool calls, and writes its tool results. Thinking is on unless a request turns it off
@@ -664,7 +665,9 @@ row the model keeps into cells of its own; a step chains it from the token after
 (`--draft-vocab`), and verifies them in one window. The block adds 1.7 GiB and its own cells on the last card.
 Verification reuses the prompt's expert buffer where it fits. On the three cards above the context is 152,320
 tokens with drafts, and answers come 1.4-1.9x as fast ([COMPARISON.md](COMPARISON.md#mistral-5-nano)). The prompt cache keeps conversations as on the other paths, with a
-checkpoint (the DeltaProduct layers' states) at each 8,192 cells of a read. Each card runs a part of every token and its
+checkpoint (the DeltaProduct layers' states) at each 8,192 cells of a read, before a prompt's last message, where it
+parts from the request before, and at a prompt's end, which a request that edits the next message continues from.
+Each card runs a part of every token and its
 clocks drop between the parts: a card's `clocks=` locks them while a request runs (9% faster answers for 9% more power:
 [PARAMETERS.md](PARAMETERS.md)).
 
