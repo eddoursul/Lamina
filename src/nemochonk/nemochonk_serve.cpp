@@ -19,12 +19,15 @@ namespace {
 
 constexpr int kPrefillRows = 1024;           // a prompt chunk's rows (--prefill)
 constexpr int64_t kCheckpointCells = 8192;   // --serve's checkpoint at each multiple of these cells of a read
+// --spec-min-p, a sampled request's draft floor: at the preset's temperature 1.0 thinking +2-7%, after 16K tokens +3%
+constexpr float kDraftMinP = 0.5f;
 
 struct Args {
     std::string model, drafter, drafter_flag = lamina::kDrafterFlag;
     int drafts = kDraftsPerStep;
     bool drafts_asked = false;   // (--drafts-per-step or --drafter given)
     int64_t draft_vocab = 0;     // (--draft-vocab: the whole vocabulary)
+    float spec_min_p = kDraftMinP;
     lamina::program::GenModeArgs gen;
     lamina::program::SplitArgs split;
     lamina::program::DraftArgs draft;
@@ -48,6 +51,7 @@ int parse_args(int argc, char** argv, Args& o) {
             o.drafts = std::clamp(std::atoi(next()), 0, kMaxT - 1);
             o.drafts_asked = true;
         } else if (a == "--draft-vocab") o.draft_vocab = std::max(0, std::atoi(next()));
+        else if (a == "--spec-min-p") o.spec_min_p = std::clamp((float) std::atof(next()), 0.f, 1.f);
         else if (lamina::is_drafter_flag(a, i + 1 < argc ? argv[i + 1] : "")) {
             o.drafter_flag = a;
             o.drafter = next();
@@ -95,6 +99,7 @@ int run_engine(int argc, char** argv, bool check_only) {
     for (size_t s = 0; s < m.stages.dev.size(); ++s) reserve.push_back(where.reserve[s]);
     Engine E;
     E.drafts = m.mtp.on() ? o.drafts : 0;
+    E.spec_min_p = o.spec_min_p;
     E.vision = o.vision || !o.gen.emb.empty();
     if (E.vision && m.image_pad < 0) {
         std::fprintf(stderr, "lamina: the model's vocabulary has no %.*s token, so --vision has no cells to fill\n",

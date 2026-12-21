@@ -135,8 +135,8 @@ const std::vector<OptionHelp>& engine_options() {
          "Flash-Next: verify windows of up to T tokens, the last one and T-1 drafts (2-8, default 4; 6 with a DFlash2 "
          "drafter): every further token routes its own experts"},
         {"--spec-min-p", "P", S,
-         "stop drafting when the drafts' joint probability falls below P, on Flash-Next's path a draft's own (default "
-         "0.5; engines with built-in MTP: 0)"},
+         "stop drafting when the drafts' joint probability falls below P, on Flash-Next's path a draft's own, on "
+         "Mistral 5 Nano's a sampled request's alone (default 0.5; Qwen3.6, Qwen3.8-27B and Hy4-flash: 0; not Gemma 4)"},
         {"--spec-lookup", "N", S,
          "where the text's last N tokens or more occurred before, up to 7 of the tokens that followed there are the "
          "window's drafts (prompt lookup; default 16; 0: off)"},

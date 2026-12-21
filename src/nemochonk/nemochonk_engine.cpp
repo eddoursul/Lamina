@@ -194,6 +194,8 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
             logits = dzero<float>((size_t) kMaxT * g.n_vocab);
             pick = dzero<int32_t>(kMaxT);
             argmax_scratch = dzero<uint8_t>(K::argmax_rows_scratch_bytes(kMaxT));
+            pick_prob = dzero<float>(1);
+            prob_scratch = dzero<uint8_t>(K::row_top_prob_scratch_bytes(1));
         }
         if (!use_mmq) return;
         pr.mctx = std::make_unique<MMQ::Context>();
@@ -402,9 +404,9 @@ std::vector<int32_t> Engine::draft(int32_t tok, int n) {
     mtok_stage.put(mpos0, pos - (R - 1), rows.data(), R, st);
     mtp_rows(pos - (R - 1), R, false);
     unread.clear();
+    double joint = 1.0;
     for (int i = 0; i < n; ++i) {
-        int32_t t = -1;
-        host_picks(1, &t);
+        const int32_t t = next_draft(joint);
         if (t < 0) break;
         out.push_back(t);
         if (i + 1 == n) break;
@@ -412,6 +414,15 @@ std::vector<int32_t> Engine::draft(int32_t tok, int n) {
         mtp_rows(pos + 1 + i, 1, true);
     }
     return out;
+}
+
+int32_t Engine::next_draft(double& joint) {
+    int32_t t = -1;
+    float p = 1.f;
+    CK(cudaMemcpyAsync(&t, pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    if (draft_min_p > 0.f) CK(cudaMemcpyAsync(&p, pick_prob, sizeof(float), cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+    return t < 0 || (joint *= p) < draft_min_p ? -1 : t;
 }
 
 void Engine::commit(int n) {

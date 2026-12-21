@@ -107,6 +107,8 @@ struct Card {
     float* logits = nullptr;
     int32_t* pick = nullptr;
     void* argmax_scratch = nullptr;
+    float* pick_prob = nullptr;     // the draft head's pick's probability under it (--spec-min-p) ...
+    void* prob_scratch = nullptr;   // ... and its sums' scratch
     // the MTP block (the last card's): its rows' input [embedding | h] and x, the trunk's normed output of the rows it
     // has yet to read and of the last kept row (hpend), the draft chain's seed (its last row's normed output); its
     // rows' position and tokens
@@ -128,8 +130,9 @@ struct Card {
     void* mq_hq = nullptr;
     cudaGraphExec_t gx[2][2][kMaxT + 1] = {};   // a window's part: [verify][the indexer picks][rows]
     cudaGraphExec_t gc[kMaxT + 1] = {};         // a verify window's kept rows into its DeltaProduct states: [rows]
-    // the MTP block's rows: [chained][the indexer picks][the draft head over the whole vocabulary][rows]
-    cudaGraphExec_t gm[2][2][2][kMaxT + 1] = {};
+    // the MTP block's rows: [chained][the indexer picks][the draft head over the whole vocabulary][the floor's
+    // probability][rows]
+    cudaGraphExec_t gm[2][2][2][2][kMaxT + 1] = {};
 };
 
 struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
@@ -144,6 +147,8 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     bool vision = false;                                // --vision: GENI requests' pictures
     const lamina::program::ImageCells* img = nullptr;   // the request's pictures (null: none)
     int drafts = 0;                                     // drafts a step (the MTP block's: 0 without it)
+    float spec_min_p = 0.f;                             // --spec-min-p: a sampled request's draft_min_p
+    float draft_min_p = 0.f;   // the request's: the chain ends where the drafts' joint probability falls below it
     const Model* m = nullptr;
     int64_t ctx = 0;                // the attention layers' cells
     int tmax = kMaxT;               // rows a forward takes: a prompt chunk's, at least a window's
@@ -225,9 +230,12 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     void mtp_rows(int64_t at, int R, bool chained);
     /// The rows the MTP block has yet to read, read (before a forward of the trunk, or a copy of the state)
     void mtp_settle();
-    /// Up to n drafts after token `tok` (decided, not processed: its position is pos), the MTP block's greedy chain;
-    /// the block reads the rows it has yet to read and tok's whatever n (0: none drafted)
+    /// Up to n drafts after token `tok` (decided, not processed: its position is pos), the MTP block's greedy chain
+    /// while their joint probability stays at draft_min_p or above; the block reads the rows it has yet to read and
+    /// tok's whatever n (0: none drafted)
     std::vector<int32_t> draft(int32_t tok, int n);
+    /// The chain's next draft (host): its pick, -1 where the floor ends the chain (`joint`: the drafts' so far)
+    int32_t next_draft(double& joint);
     /// The draft head over the first `first` token ids and the special tokens (0: the whole vocabulary)
     void draft_vocab(int64_t first);
     /// The draft head on the chain's seed: its pick among `vocab`'s tokens

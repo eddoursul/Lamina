@@ -508,6 +508,9 @@ template <class E> struct SplitServe {
         std::vector<int32_t>& ids = r.rq.ids;
         lamina::kernels::SamplerParams sp = sampler_params(r.rq.smp);
         sp.logit_bias = r.bias;
+        // a greedy request keeps a draft wherever it is the model's pick, which the drafter's probability foretells
+        // less than a draw's: its chain runs to the count (Mistral 5 Nano at a floor of 0.5: sampled +2-7%, greedy -4%)
+        if constexpr (requires { e.spec_min_p; }) e.draft_min_p = sp.greedy ? 0.f : e.spec_min_p;
         std::vector<int32_t> hist = penalty_history(ids);
         const auto d0 = Clock::now();
         if (!r.rq.score.empty())

@@ -267,8 +267,10 @@ void Engine::mtp_body(const int32_t* p0, int64_t at, int R, const float* h0, int
 }
 
 void Engine::draft_head() {
+    const bool floor = draft_min_p > 0.f;
     if (vocab.wide()) {
         head(hseed, 1);
+        if (floor) K::row_top_prob_split(logits, 1, (int) m->g.n_vocab, pick, pick_prob, prob_scratch, st);
         return;
     }
     quant(hseed, (int) m->g.n_embd, 1);
@@ -277,7 +279,9 @@ void Engine::draft_head() {
     mm(first, logits, 1);
     const bool tail = dtail.rows.d != nullptr;
     if (tail) mm(dtail.rows, logits + vocab.n, 1);
-    K::argmax_rows(logits, 1, vocab.n + (tail ? dtail.rows.n_out : 0), argmax_scratch, pick, st);
+    const int width = (int) vocab.n + (tail ? (int) dtail.rows.n_out : 0);
+    K::argmax_rows(logits, 1, width, argmax_scratch, pick, st);
+    if (floor) K::row_top_prob_split(logits, 1, width, pick, pick_prob, prob_scratch, st);   // (the pick in the row)
     if (tail) K::pick_tail(pick, vocab.n, dtail.ids, st);
 }
 
@@ -290,7 +294,8 @@ void Engine::mtp_after(int T) {
 void Engine::mtp_rows(int64_t at, int R, bool chained) {
     const auto body = [&] { mtp_body(mpos0, at, R, chained ? hseed : hpend, R, nullptr, true); };
     if (use_graphs)
-        lamina::core::graph_launch(st, gm[chained ? 1 : 0][picks_at(at, R) ? 1 : 0][vocab.wide() ? 1 : 0][R], body);
+        lamina::core::graph_launch(
+            st, gm[chained ? 1 : 0][picks_at(at, R) ? 1 : 0][vocab.wide() ? 1 : 0][draft_min_p > 0.f ? 1 : 0][R], body);
     else body();
 }
 
