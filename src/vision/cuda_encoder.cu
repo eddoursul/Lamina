@@ -45,6 +45,7 @@
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/device_memory.hpp"
 #include "lamina/kernels/dequant_f16.hpp"
+#include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/fa_tile64.cuh"
 #include "lamina/kernels/gemm.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -52,10 +53,12 @@
 #include "lamina/prefill/moe_mmq.hpp"
 #include "lamina/vision/projector.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -89,6 +92,12 @@ __global__ void k_to_f16(const float* x, __half* y, int64_t n) {
     if (i < n) y[i] = __float2half(x[i]);
 }
 
+/// x rounded to BF16 (to nearest, ties to even), as bits: a BF16 matrix's product input (Pixtral's)
+__global__ void k_to_bf16(const float* x, uint16_t* y, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __bfloat16_as_ushort(__float2bfloat16_rn(x[i]));
+}
+
 /// A clipped linear's limits (ggml's clamp): y = min(max(x, lo), hi) over n values, rounded to FP16 (a product's
 /// input)
 __global__ void k_to_f16_clamp(const float* x, __half* y, int64_t n, float lo, float hi) {
@@ -110,6 +119,24 @@ __global__ void k_bf16_to_f16(uint16_t* w, int64_t n) {
     const unsigned bits = (unsigned) w[i] << 16;
     const __half h = __float2half(__uint_as_float(bits));
     w[i] = __half_as_ushort(h);
+}
+
+/// FP16 bits to BF16 bits, in place (exact where f16_holds_bf16)
+__global__ void k_f16_to_bf16(uint16_t* w, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) w[i] = __bfloat16_as_ushort(__float2bfloat16_rn(__half2float(__ushort_as_half(w[i]))));
+}
+
+/// Whether each of n F16 values is a BF16 value too (its float's low 16 bits zero), as an F16 file of BF16 weights'
+/// are; a value whose 3 lowest bits are zero is one (BF16 keeps 8 significant bits, a normal F16 11)
+bool f16_holds_bf16(const uint16_t* w, int64_t n) {
+    constexpr uint16_t kBeyondBf16 = 0x7;
+    constexpr uint32_t kBf16Tail = 0xffff;
+    for (int64_t i = 0; i < n; ++i)
+        if ((w[i] & kBeyondBf16) != 0 &&
+            (std::bit_cast<uint32_t>(lamina::kernels::f32_from_f16(w[i])) & kBf16Tail) != 0)
+            return false;
+    return true;
 }
 
 /// the sum of a block's partial sums: `v` this thread's, `part` a double a warp in shared memory
@@ -165,6 +192,12 @@ __device__ __forceinline__ float gelu_erf(float x) {   // ggml_gelu_erf
 __global__ void k_geglu(float* up, const float* gate, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) up[i] = gelu_tanh(gate[i]) * up[i];
+}
+
+/// up[i] = silu(gate[i]) * up[i], silu(x) = x / (1 + e^-x) (ggml_swiglu_split)
+__global__ void k_swiglu(float* up, const float* gate, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) up[i] = gate[i] / (1.0f + expf(-gate[i])) * up[i];
 }
 
 /// y[t][n] (rows `ld` apart) += b[n], then act: 0 none, 1 GELU (tanh), 2 GELU (erf)
@@ -223,6 +256,9 @@ __global__ void k_pool_std(const float* x, float* out, const float* b, const flo
 
 constexpr int kHeadPad = 80;     // a head's values as the attention takes them: its 72 (Inkling 2's 64) and zeros to 80
 constexpr int kRopeFreqs = 18;   // rotary pairs a section at most: Qwen's and Gemma 4's d_head / 4 (Inkling 2's 16)
+
+constexpr int kWideHead = 128;   // Pixtral's heads, as they are: the attention's other width (16 chunks of 8 values)
+constexpr int kPixPairs = 32;    // a Pixtral head half's rotary pairs: its 64 values'
 
 /// the widest head the attention and the rotary tables take: a rotary section (a quarter of a head) of kRopeFreqs
 /// pairs at most
@@ -348,6 +384,40 @@ __global__ void k_qkv_g4(const float* qkv, const float* qn, const float* kn, __h
     }
 }
 
+/// Pixtral's q, k and v rows ([T][3 E] FP32, no biases) into the attention's FP16 layouts at kWideHead values a head
+/// (k_qkv's: q16 [token][head][128], k16 and v16 [head][token][128]), q and k turned by the 2-D rotary positions as
+/// mtmd's build_rope_2d with interleaved frequencies applies them: ggml's rope over each half of a head, the pairs (2
+/// i, 2 i + 1), the first half's by the patch's row and the second's by its column, cs[position][j] a pair's cosine and
+/// sine (j < kPixPairs the first half's, from kPixPairs the second's).  The patches in the grid's order, pw a row.
+/// grid (T), block 256.
+__global__ void k_qkv_pix(const float* qkv, __half* q16, __half* k16, __half* v16, const float* cs, int t0, int N,
+                          int H, int pw) {
+    constexpr int D = kWideHead, half = D / 2;
+    const int t = (int) blockIdx.x, gt = t0 + t, E = H * D;
+    const float* row = qkv + (size_t) t * 3 * E;
+    const int py = gt / pw, px = gt % pw;
+    for (int i = (int) threadIdx.x; i < E; i += (int) blockDim.x) {
+        const int h = i / D, d = i % D;
+        const bool first = d < half;
+        const int other = (d & 1) != 0 ? i - 1 : i + 1;   // the pair's other value
+        const float* a =
+            cs +
+            ((size_t) (first ? py : px) * 2 * kPixPairs + (first ? 0 : kPixPairs) + ((first ? d : d - half) >> 1)) * 2;
+        float q = row[i], k = row[E + i];
+        const float qo = row[other], ko = row[E + other];
+        if ((d & 1) == 0) {   // x0 cos - x1 sin
+            q = q * a[0] - qo * a[1];
+            k = k * a[0] - ko * a[1];
+        } else {   // x0 sin + x1 cos
+            q = qo * a[1] + q * a[0];
+            k = ko * a[1] + k * a[0];
+        }
+        q16[((size_t) gt * H + h) * D + d] = __float2half(q);
+        k16[((size_t) h * N + gt) * D + d] = __float2half(k);
+        v16[((size_t) h * N + gt) * D + d] = __float2half(row[2 * E + i]);
+    }
+}
+
 // ---- the attention on the tensor cores ------------------------------------------------------------------------------
 
 namespace va {
@@ -355,16 +425,16 @@ namespace va {
 using lamina::kernels::h2;
 namespace fa64 = lamina::kernels::fa64;
 
-constexpr int kD = kHeadPad;   // values a head (five steps of 16 in the scores, ten 8-value tiles in the outputs)
-constexpr int kDs = 128;       // a cell's stride in a shared-memory tile: 16 chunks of 8 values, for the bank swizzle
+constexpr int kDs = 128;   // a cell's stride in a shared-memory tile: 16 chunks of 8 values, for the bank swizzle
 using fa64::kBc;
 using fa64::kRows;
 using Smem = fa64::Smem<kDs>;
 
-/// One head's attention over N tokens: q [N][H][80], k and v [H][N][80] (FP16, a head's 72 values and 8 zeros), out
-/// [N][H][D] (FP32, D = 72).  grid (ceil(N / 64), H), block 256, shared sizeof(Smem).
-/// Warp w: the rows of m-tile w & 3 (16 of the block's 64); in the scores the cells (w >> 2) * 16 .. +16 of a tile,
-/// in the outputs the value tiles 0-5 (w >> 2 = 0) or 6-9.
+/// One head's attention over N tokens: q [N][H][kD], k and v [H][N][kD] (FP16: kHeadPad's a head's 72 values and 8
+/// zeros, kWideHead's 128 values), out [N][H][D] (FP32, D the head's values).  grid (ceil(N / 64), H), block 256,
+/// shared sizeof(Smem). Warp w: the rows of m-tile w & 3 (16 of the block's 64); in the scores the cells (w >> 2) * 16
+/// .. +16 of a tile, in the outputs the value tiles of its half: 0-5 and 6-9 (kD 80), 0-7 and 8-15 (kD 128).
+template <int kD>
 __global__ void __launch_bounds__(256) k_vit_attn(const __half* __restrict__ q, const __half* __restrict__ kc,
                                                   const __half* __restrict__ vc, float* __restrict__ out, int N, int H,
                                                   int D, float scale) {
@@ -393,8 +463,8 @@ __global__ void __launch_bounds__(256) k_vit_attn(const __half* __restrict__ q, 
     const __half* kh = kc + (size_t) head * N * kD;
     const __half* vh = vc + (size_t) head * N * kD;
     float mA = -INFINITY, mB = -INFINITY, lA = 0.f, lB = 0.f;
-    constexpr int kOut = 6;   // value tiles a warp at most
-    const int c_first = hf == 0 ? 0 : 6, n_pairs = hf == 0 ? 3 : 2;
+    constexpr int kTiles = kD / 8, kOut = (kTiles / 2 + 1) / 2 * 2;   // value tiles; a warp's at most (pairs)
+    const int c_first = hf == 0 ? 0 : kOut, n_pairs = hf == 0 ? kOut / 2 : (kTiles - kOut) / 2;
     float o[kOut][4];
 #pragma unroll
     for (int n = 0; n < kOut; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
@@ -469,12 +539,12 @@ __global__ void k_f16_to_f32_t(const __half* x, float* y, int rows, int cols) {
     if (i < (int64_t) rows * cols) y[i] = __half2float(x[(i % rows) * cols + i / rows]);
 }
 
-/// a head's outputs o [B][80] into out [N][H][D] at rows t0 ..
-__global__ void k_head_out(const float* o, float* out, int t0, int B, int H, int D, int head) {
+/// a head's outputs o [B][hp] into out [N][H][D] at rows t0 ..
+__global__ void k_head_out(const float* o, float* out, int t0, int B, int H, int D, int head, int hp) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (int64_t) B * D) return;
     const int b = (int) (i / D), d = (int) (i % D);
-    out[((size_t) (t0 + b) * H + head) * D + d] = o[(size_t) b * kHeadPad + d];
+    out[((size_t) (t0 + b) * H + head) * D + d] = o[(size_t) b * hp + d];
 }
 
 // ---- the adapters' kernels ------------------------------------------------------------------------------------------
@@ -490,10 +560,21 @@ __global__ void k_gather_2x2(const float* x, float* g, int pw, int ow, int cell0
     g[i] = x[((size_t) (2 * oy + (k >> 1)) * pw + 2 * ox + (k & 1)) * E + c];
 }
 
+/// Pixtral's patch merger: each 2x2 group's four patch rows channel by channel (ggml_im2col's order) as one row, for
+/// the `T` cells from `cell0` on: g[t][c * 4 + ky * 2 + kx] = x[(2 oy + ky) * pw + 2 ox + kx][c] of the cell cell0 + t
+/// = oy * ow + ox.
+__global__ void k_gather_unfold(const float* x, float* g, int pw, int ow, int cell0, int T, int E) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (int64_t) T * 4 * E) return;
+    const int k = (int) (i & 3), c = (int) ((i >> 2) % E);
+    const int cell = cell0 + (int) (i / (4 * (int64_t) E)), oy = cell / ow, ox = cell % ow;
+    g[i] = x[((size_t) (2 * oy + (k >> 1)) * pw + 2 * ox + (k & 1)) * E + c];
+}
+
 // ---- the encoder ----------------------------------------------------------------------------------------------------
 
-/// A matrix [n_out][n_in] on the device: FP16 values, FP32 values, or Q8_0 blocks (with a zeroed tail: MMQ's steps
-/// read past a matrix's end).
+/// A matrix [n_out][n_in] on the device: FP16 values, BF16 values (Pixtral's), FP32 values, or Q8_0 blocks (with a
+/// zeroed tail: MMQ's steps read past a matrix's end).
 struct Mat {
     void* d = nullptr;
     int type = kF16;
@@ -501,8 +582,8 @@ struct Mat {
     bool fp16 = false;   ///< a Q8_0 matrix whose products are FP16 ones: its values through a scratch a product
     const Clip* clip = nullptr;   ///< a clipped linear's limits (gemma4v's: Projector::clip), else none
 
-    /// its products take FP16 rows (an FP16 matrix's, or a Q8_0 one's values)
-    bool fp16_products() const { return type == kF16 || fp16; }
+    /// its products take 16-bit rows: FP16 (an FP16 matrix's, or a Q8_0 one's values) or BF16 (a BF16 matrix's)
+    bool fp16_products() const { return type == kF16 || type == kBF16 || fp16; }
     /// a clipped linear whose input is clamped into a copy (c32_in_) before its product; the FP16 products clamp it as
     /// they round it
     bool clamps_into_copy() const { return clip != nullptr && !fp16_products(); }
@@ -552,8 +633,9 @@ public:
         ck(on.ok ? cudaSuccess : cudaGetLastError(), "cudaSetDevice");
         ck(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking), "the encoder's stream");
         mem("the context and a stream");
-        ck(cudaFuncSetAttribute(va::k_vit_attn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(va::Smem)),
-           "the attention kernel's shared memory");
+        for (const void* kernel : {(const void*) va::k_vit_attn<kHeadPad>, (const void*) va::k_vit_attn<kWideHead>})
+            ck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(va::Smem)),
+               "the attention kernel's shared memory");
         settle(p);
         // the weights in one block: load() once to measure it, once to fill it
         measuring_ = true;
@@ -596,6 +678,9 @@ public:
                (proj_.kind == ProjectorKind::inkling2v ? 1 : 0);
     }
     static uint64_t up(uint64_t bytes) { return (bytes + 255) & ~(uint64_t) 255; }
+    /// a head's values as the attention takes them (q16_'s, k16_'s and v16_'s); the rotary table's pairs a position
+    int hpad() const { return proj_.pixtral() ? kWideHead : kHeadPad; }
+    int rope_pairs() const { return proj_.pixtral() ? 2 * kPixPairs : kRopeFreqs; }
     /// LAMINA_VISION_MEM=1: the device's free memory after a step of the start, and what the step took
     void mem(const char* step) {
         if (std::getenv("LAMINA_VISION_MEM") == nullptr) return;
@@ -707,8 +792,8 @@ private:
         std::vector<uint8_t>().swap(stage_pageable_);
     }
 
-    /// A matrix as the file has it: F16 as it is, BF16 turned to FP16, Q8_0 as blocks (or, for FP16 products, its
-    /// values), F32 as it is.
+    /// A matrix as the file has it: F16 as it is, BF16 turned to FP16 (Pixtral's: F16 turned to BF16), Q8_0 as blocks
+    /// (or, for FP16 products, its values), F32 as it is.
     /// How a matrix's products read their rows: any of mul's ways, or FP16 rows alone (mul16's: q, k and v over one
     /// rounded input)
     enum class Input { any, fp16 };
@@ -732,22 +817,32 @@ private:
         m.n_in = n_in;
         const int64_t n = n_out * n_in;
         if (info->type == kF16 || info->type == kBF16) {
-            m.type = kF16;
+            // Pixtral's in BF16, their inputs rounded to it (its tower's activations pass FP16's range; ggml multiplies
+            // BF16 weights so too): an F16 file's turned to BF16 where its values are BF16 values (the BF16 weights
+            // converted), else refused; the other towers' in FP16
+            const bool bf16 = proj_.pixtral();
+            if (bf16 && info->type == kF16 && !measuring_ && !f16_holds_bf16((const uint16_t*) raw.data(), n))
+                throw std::runtime_error("the tensor " + name +
+                                         " holds F16 values that are no BF16 values, and Pixtral's activations pass "
+                                         "FP16's range: its BF16 projector, or the encoder on the CPU");
+            m.type = bf16 ? kBF16 : kF16;
             m.d = dmalloc(bytes);
             to_device(m.d, raw.data(), bytes);
-            if (info->type == kBF16 && !measuring_) k_bf16_to_f16<<<grid1(n), kThreads, 0, st_>>>((uint16_t*) m.d, n);
+            if (info->type != m.type && !measuring_)
+                (bf16 ? k_f16_to_bf16 : k_bf16_to_f16)<<<grid1(n), kThreads, 0, st_>>>((uint16_t*) m.d, n);
         } else if (info->type == kQ8_0) {
             if (n_in % 32 != 0)
                 throw std::runtime_error("the tensor " + name + " is Q8_0 with rows that are no whole blocks");
-            // the blocks as they are; a matrix MMQ has no tile for here is multiplied as FP16 values too
+            // the blocks as they are; a matrix MMQ has no tile for here is multiplied as FP16 values too (Pixtral's
+            // asked for FP16 products on MMQ still: their inputs pass FP16's range)
             m.type = kQ8_0;
-            m.fp16 = input == Input::fp16 || q8_fp16_ || !mmq::fits(kQ8_0, n_out);
+            m.fp16 = input == Input::fp16 || (q8_fp16_ && !proj_.pixtral()) || !mmq::fits(kQ8_0, n_out);
             m.d = dmalloc(bytes + kWeightPad);
             to_device(m.d, raw.data(), bytes);
             if (!measuring_) ck(cudaMemsetAsync((uint8_t*) m.d + bytes, 0, kWeightPad, st_), "a weight's tail");
             if (m.fp16) q8_elems_ = std::max(q8_elems_, n);
             else any_mmq_ = true;
-        } else if (info->type == kF32 && proj_.kind != ProjectorKind::qwen3vl) {
+        } else if (info->type == kF32 && proj_.kind != ProjectorKind::qwen3vl && !proj_.pixtral()) {
             // the towers with separate q, k and v multiply FP16 values (mul16): an F32 file's matrices turned to them
             // on the device, through a buffer of the file's bytes
             m.type = kF16;
@@ -810,7 +905,7 @@ private:
         float* k_norm = nullptr;
         float* post_attn = nullptr;
         float* post_ffn = nullptr;
-        Mat gate;
+        Mat gate;   // (Pixtral's too)
     };
 
     /// the file's patch kernel [E][3 P P] (a patch's values: channel, row, column), its shape checked
@@ -842,6 +937,7 @@ private:
         n_ff_ = 0;   // (each pass's first block sets it)
         if (proj_.kind == ProjectorKind::gemma4v) load_gemma4v();
         else if (proj_.kind == ProjectorKind::gemma4uv) load_gemma4uv();
+        else if (proj_.pixtral()) load_pixtral();
         else load_layernorm_tower();
         if (!measuring_) {
             ck(cudaStreamSynchronize(st_), "the weights' conversion");
@@ -910,6 +1006,44 @@ private:
             patch_norm_[i][1] = vec(n + ".bias", i == 0 ? in : E);
         }
         mm1_ = mat(kGemma4Projection, proj_.projection_dim, E);
+    }
+
+    /// Pixtral's weights (run_pixtral's): the patch kernel, the RMS norm before the blocks, the blocks (RMS norms,
+    /// gated SiLU FFNs), the merger's norm and matrix, the adapter's two matrices, the row break's row
+    void load_pixtral() {
+        const int E = proj_.n_embd, H = proj_.n_head, D = proj_.d_head(), P = proj_.patch_size, in = 3 * P * P;
+        const int proj = proj_.projection_dim;
+        if (E != H * D || D != kWideHead)
+            throw std::runtime_error("its heads are not of the width this encoder's attention kernel takes for it (" +
+                                     std::to_string(kWideHead) + " values)");
+        patch_ = measuring_ ? mat_f32_place(E, in) : mat_f32(patch_kernel(E, in), E, in);
+        pre_w_ = vec("v.pre_ln.weight", E);
+        layers_.resize((size_t) proj_.n_layer);
+        for (int il = 0; il < proj_.n_layer; ++il) {
+            Layer& l = layers_[(size_t) il];
+            const std::string b = "v.blk." + std::to_string(il) + ".";
+            l.ln1_w = vec(b + "ln1.weight", E);
+            l.ln2_w = vec(b + "ln2.weight", E);
+            l.q = mat(b + "attn_q.weight", E, E, Input::fp16);
+            l.k = mat(b + "attn_k.weight", E, E, Input::fp16);
+            l.v = mat(b + "attn_v.weight", E, E, Input::fp16);
+            l.o = mat(b + "attn_out.weight", E, E);
+            l.up = ffn_up(b, E);
+            l.gate = mat(b + "ffn_gate.weight", n_ff_, E);
+            l.down = ffn_down(b, E);
+        }
+        merge_norm_ = vec("mm.input_norm.weight", E);
+        merger_ = mat("mm.patch_merger.weight", E, 4 * E);
+        mm0_ = mat("mm.1.weight", proj, E);
+        mm1_ = mat("mm.2.weight", proj, proj);
+        n_mid_ = proj;
+        mm0_b_ = upload(std::vector<float>((size_t) proj, 0.0f));   // (no bias: k_bias_act's GELU alone)
+        if (!measuring_) {
+            img_break_ = proj_.floats("v.token_embd.img_break");
+            if ((int) img_break_.size() != proj)
+                throw std::runtime_error("its row break is not its projection_dim wide");
+        }
+        gated_ = true;
     }
 
     /// Qwen's, Hy4-flash's and Inkling 2's weights (run_layernorm_tower's): LayerNorm blocks, an adapter over 2x2
@@ -1095,10 +1229,10 @@ private:
         const size_t gsc_bytes = std::min<size_t>(lamina::kernels::gemm_scratch_bytes(chunk, wide), (size_t) 8 << 20);
         void* const gsc = work(gsc_bytes);
         void* const x16 = work((size_t) chunk * wide * 2);
-        void* const q16 = work((size_t) n_max * H * kHeadPad * 2);
-        void* const k16 = work((size_t) n_max * H * kHeadPad * 2);
-        void* const v16 = work((size_t) n_max * H * kHeadPad * 2);
-        void* const cs = work((size_t) n_max * kRopeFreqs * 2 * 4);
+        void* const q16 = work((size_t) n_max * H * hpad() * 2);
+        void* const k16 = work((size_t) n_max * H * hpad() * 2);
+        void* const v16 = work((size_t) n_max * H * hpad() * 2);
+        void* const cs = work((size_t) n_max * rope_pairs() * 2 * 4);
         void* const xq = any_mmq_ ? work(mmq::q8_bytes(chunk, wide)) : nullptr;
         void* const c32_in = input_copy_ ? work((size_t) chunk * wide * 4) : nullptr;
         void* const g32 = gated_ ? work((size_t) chunk * n_ff_ * 4) : nullptr;
@@ -1106,8 +1240,8 @@ private:
         const int64_t ref_b =
             std::max<int64_t>(1, std::min<int64_t>(n_max, ((int64_t) 1 << 26) / std::max<int64_t>(1, n_max)));
         void* const ref_s = ref_attn_ ? work((size_t) ref_b * n_max * 4) : nullptr;
-        void* const ref_v = ref_attn_ ? work((size_t) n_max * kHeadPad * 4) : nullptr;
-        void* const ref_o = ref_attn_ ? work((size_t) ref_b * kHeadPad * 4) : nullptr;
+        void* const ref_v = ref_attn_ ? work((size_t) n_max * hpad() * 4) : nullptr;
+        void* const ref_o = ref_attn_ ? work((size_t) ref_b * hpad() * 4) : nullptr;
         if (count) return total;
         if (any_mmq_ && !mctx_) mctx_ = std::make_unique<mmq::Context>();
         n_max_ = n_max;
@@ -1155,7 +1289,7 @@ private:
         } else if (w.fp16_products()) {
             if (c != nullptr)
                 k_to_f16_clamp<<<grid1(T * w.n_in), kThreads, 0, st_>>>(x, x16_, T * w.n_in, c->in_lo, c->in_hi);
-            else k_to_f16<<<grid1(T * w.n_in), kThreads, 0, st_>>>(x, x16_, T * w.n_in);
+            else to16(w, x, T * w.n_in);
             mul16(w, x16_, T, y, ld);
         } else {
             mmq::quantize(x, nullptr, xq_, kQ8_0, w.n_in, w.n_in, T, st_);
@@ -1168,7 +1302,12 @@ private:
         for (int64_t t0 = 0; t0 < n; t0 += chunk_)
             mul(w, x + t0 * w.n_in, std::min<int64_t>(chunk_, n - t0), y + t0 * w.n_out, w.n_out);
     }
-    /// the same from FP16 rows, for an FP16 matrix (several of them over one input)
+    /// n values of x into x16_ as `w`'s products take them: BF16 for a BF16 matrix, else FP16
+    void to16(const Mat& w, const float* x, int64_t n) {
+        if (w.type == kBF16) k_to_bf16<<<grid1(n), kThreads, 0, st_>>>(x, (uint16_t*) x16_, n);
+        else k_to_f16<<<grid1(n), kThreads, 0, st_>>>(x, x16_, n);
+    }
+    /// the same from 16-bit rows (to16's), for an FP16 or BF16 matrix (several of them over one input)
     void mul16(const Mat& w, const __half* x16, int64_t T, float* y, int64_t ld) {
         const void* values = w.d;
         if (w.type == kQ8_0) {   // its values
@@ -1183,46 +1322,48 @@ private:
         p.N = w.n_out;
         p.K = w.n_in;
         p.ldy = ld;
+        p.bf16 = w.type == kBF16;
         lamina::kernels::gemm16(p, gsc_, st_);
     }
 
     // ---- the attention ---------------------------------------------------------------------------------------------
     /// q16_, k16_ and v16_ of N tokens into h_ [N][E], the scores times `scale`
     void attention(int N, float scale) {
-        const int H = proj_.n_head, D = proj_.d_head();
+        const int H = proj_.n_head, D = proj_.d_head(), hp = hpad();
         if (!ref_attn_) {
-            va::k_vit_attn<<<dim3((unsigned) ((N + va::kRows - 1) / va::kRows), (unsigned) H), 256, sizeof(va::Smem),
-                             st_>>>(q16_, k16_, v16_, h_, N, H, D, scale);
+            const dim3 grid((unsigned) ((N + va::kRows - 1) / va::kRows), (unsigned) H);
+            if (hp == kWideHead)
+                va::k_vit_attn<kWideHead><<<grid, 256, sizeof(va::Smem), st_>>>(q16_, k16_, v16_, h_, N, H, D, scale);
+            else va::k_vit_attn<kHeadPad><<<grid, 256, sizeof(va::Smem), st_>>>(q16_, k16_, v16_, h_, N, H, D, scale);
             return;
         }
         // the reference: a head's scores S = Q K^T (FP16 in, FP32 out), a softmax over each row, O = P V in FP32
         const int64_t B = ref_b_;   // query rows at once
         for (int head = 0; head < H; ++head) {
-            const __half* kh = k16_ + (size_t) head * N * kHeadPad;
-            // V's transpose [80][N]: the value product's rows of weights
-            k_f16_to_f32_t<<<grid1((int64_t) N * kHeadPad), kThreads, 0, st_>>>(v16_ + (size_t) head * N * kHeadPad,
-                                                                                ref_v_, N, kHeadPad);
+            const __half* kh = k16_ + (size_t) head * N * hp;
+            // V's transpose [hp][N]: the value product's rows of weights
+            k_f16_to_f32_t<<<grid1((int64_t) N * hp), kThreads, 0, st_>>>(v16_ + (size_t) head * N * hp, ref_v_, N, hp);
             for (int64_t t0 = 0; t0 < N; t0 += B) {
                 const int64_t b = std::min<int64_t>(B, N - t0);
-                lamina::kernels::Gemm16 sp;   // S [b][N] = Q (its rows H * 80 apart) K^T
-                sp.x = (const uint16_t*) (q16_ + ((size_t) t0 * H + head) * kHeadPad);
-                sp.ldx = (int64_t) H * kHeadPad;
+                lamina::kernels::Gemm16 sp;   // S [b][N] = Q (its rows H * hp apart) K^T
+                sp.x = (const uint16_t*) (q16_ + ((size_t) t0 * H + head) * hp);
+                sp.ldx = (int64_t) H * hp;
                 sp.w = (const uint16_t*) kh;
                 sp.y = ref_s_;
                 sp.T = b;
                 sp.N = N;
-                sp.K = kHeadPad;
+                sp.K = hp;
                 lamina::kernels::gemm16(sp, gsc_, st_);
                 k_softmax_rows<<<(unsigned) b, kSoftmaxThreads, 0, st_>>>(ref_s_, N, scale);
-                lamina::kernels::Gemm32 op;   // O [b][80] = P V
+                lamina::kernels::Gemm32 op;   // O [b][hp] = P V
                 op.x = ref_s_;
                 op.w = ref_v_;
                 op.y = ref_o_;
                 op.T = b;
-                op.N = kHeadPad;
+                op.N = hp;
                 op.K = N;
                 lamina::kernels::gemm32(op, gsc_, st_);
-                k_head_out<<<grid1(b * D), kThreads, 0, st_>>>(ref_o_, h_, (int) t0, (int) b, H, D, head);
+                k_head_out<<<grid1(b * D), kThreads, 0, st_>>>(ref_o_, h_, (int) t0, (int) b, H, D, head, hp);
             }
         }
     }
@@ -1233,6 +1374,7 @@ private:
     void run(const std::vector<float>& pixels, const std::vector<float>* second, int tw, int th, Rows& out) {
         if (proj_.kind == ProjectorKind::gemma4v) run_gemma4v(pixels, tw, th, out);
         else if (proj_.kind == ProjectorKind::gemma4uv) run_gemma4uv(pixels, tw, th, out);
+        else if (proj_.pixtral()) run_pixtral(pixels, tw, th, out);
         else run_layernorm_tower(pixels, second, tw, th, out);
         ck(cudaStreamSynchronize(st_), "the encoder's kernels");
     }
@@ -1404,12 +1546,88 @@ private:
         }
     }
 
+    /// Pixtral's picture (load_pixtral's weights; the stages in models/pixtral.cpp): the blocks over its patches in
+    /// the grid's order, the merger over 2x2 groups, the adapter, and a row break's row after each row of merged
+    /// patches but the last, its rows read at text positions
+    void run_pixtral(const std::vector<float>& pixels, int tw, int th, Rows& out) {
+        const int E = proj_.n_embd, P = proj_.patch_size, proj = proj_.projection_dim;
+        const int pw = tw / P, ph = th / P, N = pw * ph;
+        patch_rows(pixels, tw, th, false);
+        mul_rows(patch_, h_, N, x_);
+        dump("embed", x_, (size_t) N * E);
+        k_norm<<<(unsigned) N, kNormThreads, 0, st_>>>(x_, pre_w_, nullptr, x_, E, proj_.eps, true);
+        rope_table_pixtral(std::max(pw, ph));
+        for (int il = 0; il < proj_.n_layer; ++il) {
+            pixtral_block(layers_[(size_t) il], N, pw, il);
+            if (dump_layer(il)) dump("layer" + std::to_string(il), x_, (size_t) N * E);
+        }
+        // the merger: the rows RMS-normed into h_, each 2x2 group's four channel by channel through its matrix into x_
+        const int ow = pw / 2, oh = ph / 2, cells = ow * oh;
+        k_norm<<<(unsigned) N, kNormThreads, 0, st_>>>(x_, merge_norm_, nullptr, h_, E, proj_.eps, true);
+        for (int64_t t0 = 0; t0 < cells; t0 += chunk_) {
+            const int64_t T = std::min<int64_t>(chunk_, cells - t0);
+            k_gather_unfold<<<grid1(T * 4 * E), kThreads, 0, st_>>>(h_, c32_, pw, ow, (int) t0, (int) T, E);
+            mul(merger_, c32_, T, x_ + t0 * E, E);
+        }
+        dump("merged", x_, (size_t) cells * E);
+        // the adapter into h_: its first matrix, GELU (tanh), its second
+        for (int64_t t0 = 0; t0 < cells; t0 += chunk_) {
+            const int64_t T = std::min<int64_t>(chunk_, cells - t0);
+            mul(mm0_, x_ + t0 * E, T, c32_, proj);
+            k_bias_act<<<grid1(T * proj), kThreads, 0, st_>>>(c32_, mm0_b_, T, proj, proj, 1);
+            mul(mm1_, c32_, T, h_ + t0 * proj, proj);
+        }
+        // a row of cells, then the row break's row but after the last
+        const int n = cells + oh - 1;
+        rows_out(out, n, n, 1, nullptr);
+        for (int y = 0; y < oh; ++y) {
+            float* row = out.data.data() + (size_t) y * (ow + 1) * proj;
+            ck(cudaMemcpyAsync(row, h_ + (size_t) y * ow * proj, (size_t) ow * proj * 4, cudaMemcpyDeviceToHost, st_),
+               "the rows' copy");
+            if (y + 1 < oh) std::copy(img_break_.begin(), img_break_.end(), row + (size_t) ow * proj);
+        }
+    }
+
+    /// a Pixtral block over x_'s N rows (pw patches a row): the RMS norm, q, k and v turned by the rotary positions
+    /// (k_qkv_pix), the attention into the residual; the RMS norm, the gated SiLU FFN into the residual
+    void pixtral_block(const Layer& l, int N, int pw, int il) {
+        const int E = proj_.n_embd, H = proj_.n_head;
+        k_norm<<<(unsigned) N, kNormThreads, 0, st_>>>(x_, l.ln1_w, nullptr, h_, E, proj_.eps, true);
+        if (il == 0) dump("ln0", h_, (size_t) N * E);
+        for (int64_t t0 = 0; t0 < N; t0 += chunk_) {
+            const int64_t T = std::min<int64_t>(chunk_, N - t0);
+            to16(l.q, h_ + t0 * E, T * E);   // (q, k and v of one type)
+            mul16(l.q, x16_, T, c32_, 3 * E);
+            mul16(l.k, x16_, T, c32_ + E, 3 * E);
+            mul16(l.v, x16_, T, c32_ + 2 * E, 3 * E);
+            k_qkv_pix<<<(unsigned) T, 256, 0, st_>>>(c32_, q16_, k16_, v16_, cs_, (int) t0, N, H, pw);
+        }
+        attention(N, proj_.kq_scale());   // into h_
+        if (il == 0) dump("fa0", h_, (size_t) N * E);
+        for (int64_t t0 = 0; t0 < N; t0 += chunk_) {
+            const int64_t T = std::min<int64_t>(chunk_, N - t0);
+            mul(l.o, h_ + t0 * E, T, c32_, E);
+            if (il == 0 && t0 == 0) dump("attn0", c32_, (size_t) T * E);
+            k_add<<<grid1(T * E), kThreads, 0, st_>>>(x_ + t0 * E, c32_, nullptr, T, E);
+        }
+        k_norm<<<(unsigned) N, kNormThreads, 0, st_>>>(x_, l.ln2_w, nullptr, h_, E, proj_.eps, true);
+        for (int64_t t0 = 0; t0 < N; t0 += chunk_) {
+            const int64_t T = std::min<int64_t>(chunk_, N - t0);
+            mul(l.up, h_ + t0 * E, T, c32_, n_ff_);
+            mul(l.gate, h_ + t0 * E, T, g32_, n_ff_);
+            k_swiglu<<<grid1(T * n_ff_), kThreads, 0, st_>>>(c32_, g32_, T * n_ff_);
+            mul_into_c32(l.down, T, E);
+            k_add<<<grid1(T * E), kThreads, 0, st_>>>(x_ + t0 * E, c32_, nullptr, T, E);
+        }
+    }
+
     /// gemma4v's picture (load_gemma4v's weights; the stages in the file's header): the blocks over its patches, a
     /// token k x k patches (k = n_merge: 48x48 pixels), its rows read at text positions
     void run_gemma4v(const std::vector<float>& pixels, int tw, int th, Rows& out) {
         const int E = proj_.n_embd, D = proj_.d_head(), P = proj_.patch_size;
         const int pw = tw / P, ph = th / P, N = pw * ph;
-        gemma4_patch_rows(pixels, tw, th, true);
+        gemma4_check_grid(pw, ph);
+        patch_rows(pixels, tw, th, true);
         mul_rows(patch_, h_, N, x_);
         gemma4_add_positions(pw, N);
         dump("embed", x_, (size_t) N * E);
@@ -1468,7 +1686,8 @@ private:
             k_norm<<<(unsigned) N, kNormThreads, 0, st_>>>(x, patch_norm_[i][0], patch_norm_[i][1], x, width,
                                                            kGemma4PatchNormEps, false);
         };
-        gemma4_patch_rows(pixels, tw, th, false);
+        gemma4_check_grid(pw, N / pw);
+        patch_rows(pixels, tw, th, false);
         patch_norm(0, h_, in);
         mul_rows(patch_, h_, N, x_);
         k_bias_act<<<grid1((int64_t) N * E), kThreads, 0, st_>>>(x_, patch_b_, N, E, E, 0);
@@ -1480,12 +1699,17 @@ private:
         project_gemma4(x_, h_, N, out);
     }
 
-    /// Gemma 4's patches as rows of their pixels (channel, row, column) in h_, the buffers made for a picture of tw x
-    /// th: `unit_range` (gemma4v's) the pixels as 2 v - 1 rounded to FP16 (mtmd's im2col), else as they are
-    void gemma4_patch_rows(const std::vector<float>& pixels, int tw, int th, bool unit_range) {
+    /// a Gemma 4 picture's grid of pw x ph patches within its position tables
+    void gemma4_check_grid(int pw, int ph) const {
+        if (pw > n_side_ || ph > n_side_) throw std::runtime_error("the picture's grid passes the position tables");
+    }
+
+    /// The patches as rows of their pixels (channel, row, column) in h_, in the grid's order, the buffers made for a
+    /// picture of tw x th (Gemma 4's, Pixtral's): `unit_range` (gemma4v's) the pixels as 2 v - 1 rounded to FP16
+    /// (mtmd's im2col), else as they are
+    void patch_rows(const std::vector<float>& pixels, int tw, int th, bool unit_range) {
         const int E = proj_.n_embd, P = proj_.patch_size, in = 3 * P * P;
         const int pw = tw / P, ph = th / P, N = pw * ph;
-        if (pw > n_side_ || ph > n_side_) throw std::runtime_error("the picture's grid passes the position tables");
         if (N > n_max_) alloc(N, false);
         host_.resize((size_t) N * std::max(in, E));
         const size_t plane = (size_t) tw * th;
@@ -1553,6 +1777,27 @@ private:
         to_device(cs_, table.data(), table.size() * 4);
     }
 
+    /// Pixtral's rope cache into cs_: position p's angles for each half's kPixPairs pairs - the first half's p s^i,
+    /// the second's f p s^i (f = rope_theta^(-2 / d_head): a whole head's odd frequencies), s = rope_theta^(-2 /
+    /// (d_head / 2)), the recurrence in float as ggml runs it; positions 0 to n_pos - 1
+    void rope_table_pixtral(int n_pos) {
+        const float s = powf(proj_.rope_theta, -2.0f / (float) (kWideHead / 2));
+        const float f = powf(proj_.rope_theta, -2.0f / (float) kWideHead);
+        std::vector<float> table((size_t) n_pos * 2 * kPixPairs * 2);
+        for (int p = 0; p < n_pos; ++p)
+            for (int half = 0; half < 2; ++half) {
+                const float scale = half == 0 ? 1.0f : f;
+                float theta = (float) p;
+                for (int i = 0; i < kPixPairs; ++i) {
+                    float* a = &table[(((size_t) p * 2 + half) * kPixPairs + i) * 2];
+                    a[0] = cosf(scale * theta);
+                    a[1] = sinf(scale * theta);
+                    theta *= s;
+                }
+            }
+        to_device(cs_, table.data(), table.size() * 4);
+    }
+
     /// the layers dump() writes: the first two and the last (the ggml encoder's tap_layer)
     bool dump_layer(int il) const { return il < 2 || il == proj_.n_layer - 1; }
     /// LAMINA_VISION_DUMP=<folder>: a buffer's floats as <folder>/<name>.f32, the ggml encoder's taps of the same name
@@ -1616,7 +1861,10 @@ private:
     float* std_b_ = nullptr;       // gemma4v's standardization of its pooled rows (E2B's and E4B's: none)
     float* std_s_ = nullptr;
     float* patch_norm_[kGemma4PatchNorms][2] = {};   // gemma4uv's LayerNorms (weight, bias)
-    bool gated_ = false;                             // a gated FFN (gemma4v's): its gate's product into g32_
+    float* merge_norm_ = nullptr;                    // Pixtral's patch merger: its norm and matrix, the row break
+    Mat merger_;
+    std::vector<float> img_break_;   // (the host's)
+    bool gated_ = false;             // a gated FFN (gemma4v's, Pixtral's): its gate's product into g32_
     std::vector<Layer> layers_;
     std::vector<float> pos_host_;
     int n_side_ = 0, n_ff_ = 0, n_mid_ = 0;

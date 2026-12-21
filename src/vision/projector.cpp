@@ -10,6 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace lamina::vision {
@@ -97,7 +98,8 @@ void read_shape(ProjectorParams& pp, const Keys& k) {
     pp.patch_size = k.integer("clip.vision.patch_size", true);
     k.rgb("clip.vision.image_mean", pp.mean);
     k.rgb("clip.vision.image_std", pp.std);
-    if (!type->gelu && !k.boolean("clip.use_gelu")) throw std::runtime_error("its feed-forward activation is not GELU");
+    if (type->silu ? !k.boolean("clip.use_silu") : !type->gelu && !k.boolean("clip.use_gelu"))
+        throw std::runtime_error(std::string("its feed-forward activation is not ") + (type->silu ? "SiLU" : "GELU"));
     // (Gemma 4's encoder-free projector has no blocks, and no heads: Google's file a head count of 0, unsloth's 1)
     const bool blocks = pp.kind != ProjectorKind::gemma4uv;
     if (pp.n_embd <= 0 || pp.patch_size <= 0 ||
@@ -112,7 +114,8 @@ void read_shape(ProjectorParams& pp, const Keys& k) {
         if (pp.kind == ProjectorKind::gemma4uv) pp.patch_size *= pool;
         pp.rope_theta = 100.0f;
     } else {
-        pp.n_merge = k.integer("clip.vision.spatial_merge_size", false, 2);
+        // (Pixtral's: mtmd's without the key 1, the first Pixtral's, which has no patch merger: check_tower)
+        pp.n_merge = k.integer("clip.vision.spatial_merge_size", false, pp.pixtral() ? 1 : 2);
         if (pp.n_merge != 2) throw std::runtime_error("its spatial merge is not 2x2");
     }
 }
@@ -160,6 +163,18 @@ void size_pictures(ProjectorParams& pp, const Keys& k, const EncoderParams& e) {
             size.max_pixels = k.integer("clip.vision.image_max_pixels", false, size.max_pixels);
             pp.filter = Filter::lanczos;
             break;
+        case ProjectorKind::pixtral: {
+            // up to the file's longest edge, by OpenCV's cubic filter (mtmd's for a file that names it; one that
+            // names none is the first Pixtral's, without a longest edge); the caller's token limits, else as many
+            // merged patches as the edge holds a side
+            pp.longest_edge = k.integer("clip.vision.preproc_image_size", false, 0);
+            if (pp.longest_edge <= 0 || k.str("clip.vision.image_resize_algo") != "bicubic_opencv")
+                throw std::runtime_error("its pictures are not sized to a longest edge by OpenCV's cubic filter "
+                                         "(clip.vision.preproc_image_size, image_resize_algo bicubic_opencv)");
+            const int side = (pp.longest_edge + size.align - 1) / size.align;
+            size.max_pixels = (e.max_tokens > 0 ? e.max_tokens : side * side) * patch_area;
+            break;
+        }
     }
 }
 
@@ -234,8 +249,14 @@ void Projector::check_tower() const {
             throw std::runtime_error("the projector has one of v.std_bias and v.std_scale without the other");
     }
 
+    if (pixtral())   // its patch merger, the adapter's two matrices and the row break's embedding
+        for (const char* t :
+             {"mm.input_norm.weight", "mm.patch_merger.weight", "mm.1.weight", "mm.2.weight", "v.token_embd.img_break"})
+            if (find(t) == nullptr) throw std::runtime_error(std::string("the projector has no tensor ") + t);
+
     // what mtmd's tower builder would also apply, and these projectors do not have (Inkling 2's has a class token
-    // and scales each block's two outputs; Gemma 4's norms its heads and its two outputs, and gates its FFN)
+    // and scales each block's two outputs; Gemma 4's norms its heads and its two outputs, and gates its FFN;
+    // Pixtral's gates its FFN)
     const bool inkling = kind == ProjectorKind::inkling2v;
     if ((find("v.class_embd") != nullptr) != inkling)
         throw std::runtime_error(inkling ? "its tower has no class embedding"
@@ -247,10 +268,12 @@ void Projector::check_tower() const {
                 throw std::runtime_error("its tower has " + std::string(inkling ? "no " : "") + blk + scale +
                                          (inkling ? "" : ", which this encoder does not read"));
         for (const char* other : {"attn_q_norm.weight", "attn_k_norm.weight", "ffn_gate.weight",
-                                  "attn_post_norm.weight", "ffn_post_norm.weight"})
-            if ((find(blk + other) != nullptr) != gemma4())
-                throw std::runtime_error("its tower has " + std::string(gemma4() ? "no " : "") + blk + other +
-                                         (gemma4() ? "" : ", which this encoder does not read"));
+                                  "attn_post_norm.weight", "ffn_post_norm.weight"}) {
+            const bool has = std::string_view(other) == "ffn_gate.weight" ? gated_ffn() : gemma4();
+            if ((find(blk + other) != nullptr) != has)
+                throw std::runtime_error("its tower has " + std::string(has ? "no " : "") + blk + other +
+                                         (has ? "" : ", which this encoder does not read"));
+        }
         if (find("v.deepstack." + std::to_string(il) + ".fc1.weight") != nullptr)
             throw std::runtime_error("its tower has deepstack layers, which the engine's models do not take");
     }
@@ -377,6 +400,12 @@ std::vector<float> hy4_position_table(const std::vector<float>& src, int64_t n_e
 
 std::vector<float> projector_planes(const Rgb& picture, const ProjectorParams& p, int& tw, int& th) {
     if (p.pad_to_align) return planes_padded(picture, p.size, p.filter, p.mean, p.std, tw, th);
+    if (p.pixtral()) {
+        longest_edge_size(picture.w, picture.h, p.longest_edge, p.size, tw, th);
+        if (tw <= 0 || th <= 0)
+            throw std::runtime_error("the picture's size cannot be brought to the projector's grid");
+        return planes_cubic(picture, tw, th, p.mean, p.std);
+    }
     target_size(picture.w, picture.h, p.size, tw, th);
     if (tw <= 0 || th <= 0 || tw % p.size.align != 0 || th % p.size.align != 0)
         throw std::runtime_error("the picture's size cannot be brought to the projector's grid");

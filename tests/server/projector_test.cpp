@@ -4,10 +4,13 @@
 // neither, gemma4uv's header without heads (it has no blocks), Gemma 4's position tables (two F32 tables of the
 // tower's width), gemma4v's input projection, its blocks' norms and gate (each one required, refused in another type's
 // tower), and Gemma 4's picture sizing (the merge and patch by the file's scale_factor, the type's or the caller's
-// token limits, the rounding, filter and rotary base).  The projectors are small GGUF files written here.
+// token limits, the rounding, filter and rotary base); Pixtral's header (its SiLU, its longest edge and OpenCV filter,
+// its merger's tensors, a gate the type has) and its pictures' sizes (longest_edge_size: mtmd's longest-edge
+// preprocessor's, by hand).  The projectors are small GGUF files written here.
 // (CPU only.)
 #include "check.hpp"
 
+#include "lamina/vision/image.hpp"
 #include "lamina/vision/projector.hpp"
 
 #include <cstdint>
@@ -165,6 +168,21 @@ File gemma4uv(uint32_t heads) {
     set_u32(f, "clip.vision.attention.head_count", heads);
     set_u32(f, "clip.vision.block_count", 0);
     f.tensors = {matrix("mm.input_projection.weight"), positions()};
+    return f;
+}
+
+/// a Pixtral tower of one block: SiLU (clip.use_silu), a longest edge of 1,540 pixels by OpenCV's cubic filter, a
+/// 2x2 merge; the block's gate, the merger's norm and matrix, the adapter's two matrices and the row break
+File pixtral() {
+    File f = gemma4v("pixtral");
+    f.bools.emplace_back("clip.use_silu", true);
+    f.strs.emplace_back("clip.vision.image_resize_algo", "bicubic_opencv");
+    set_u32(f, "clip.vision.patch_size", 14);
+    set_u32(f, "clip.vision.preproc_image_size", 1540);
+    set_u32(f, "clip.vision.spatial_merge_size", 2);
+    f.tensors = {matrix("v.blk.0.attn_q.weight"), matrix("v.blk.0.ffn_down.weight"), matrix("v.blk.0.ffn_gate.weight"),
+                 vec("mm.input_norm.weight"),     matrix("mm.patch_merger.weight"),  matrix("mm.1.weight"),
+                 matrix("mm.2.weight"),           vec("v.token_embd.img_break")};
     return f;
 }
 
@@ -329,6 +347,51 @@ int main() {
         CHECK(uv2.n_merge == 1 && uv2.patch_size == 32 && uv2.size.align == 32);
         for (const Projector* p : {&v2, &uv2})
             CHECK(p->size.min_pixels == 70 * 32 * 32 && p->size.max_pixels == 280 * 32 * 32);
+    }
+
+    {   // Pixtral's header: SiLU, its longest edge, a merge of 2x2 (28-pixel tokens), its tokens a side the edge's
+        File f = pixtral();
+        Projector p;
+        f.write(dir / "pixtral.gguf");
+        CHECK(refusal(dir / "pixtral.gguf", p).empty());
+        CHECK(p.pixtral() && p.gated_ffn() && p.longest_edge == 1540 && p.n_merge == 2 && p.size.align == 28);
+        CHECK(p.size.max_pixels == 55 * 55 * 28 * 28 && p.size.min_pixels == 0);
+        lamina::vision::EncoderParams e;
+        e.max_tokens = 1024;
+        Projector q;
+        CHECK(refusal(dir / "pixtral.gguf", q, e).empty() && q.size.max_pixels == 1024 * 28 * 28);
+        File gelu = pixtral();
+        gelu.bools = {{"clip.has_vision_encoder", true}, {"clip.use_gelu", true}};
+        CHECK(says(refusal(gelu, dir / "pixtral-gelu.gguf"), "not SiLU"));
+        File pillow = pixtral();
+        pillow.strs = {{"general.architecture", "clip"}, {"clip.projector_type", "pixtral"}};
+        CHECK(says(refusal(pillow, dir / "pixtral-pillow.gguf"), "OpenCV's cubic filter"));
+        for (const char* t : {"mm.patch_merger.weight", "v.token_embd.img_break", "v.blk.0.ffn_gate.weight"}) {
+            File g = pixtral();
+            drop(g, t);
+            CHECK(says(refusal(g, dir / "pixtral-less.gguf"), t));
+        }
+        File gem = gemma4v();   // (Gemma 4's gate read as before)
+        CHECK(refusal(gem, dir / "gemma4v-gate.gguf").empty());
+    }
+
+    {   // Pixtral's sizes: within the edge each side ceiled to 28; past it scaled first (half to even); a thin
+        // picture's short side raised to a token; a caller's token limit cutting the long side
+        lamina::vision::SizeRule rule;
+        rule.align = 28;
+        rule.max_pixels = 1540 * 1540;
+        auto size = [&](int w, int h) {
+            int tw = 0, th = 0;
+            lamina::vision::longest_edge_size(w, h, 1540, rule, tw, th);
+            return std::make_pair(tw, th);
+        };
+        CHECK(size(333, 777) == std::make_pair(336, 784));
+        CHECK(size(1280, 720) == std::make_pair(1288, 728));
+        CHECK(size(3000, 2000) == std::make_pair(1540, 1036));
+        CHECK(size(3000, 30) == std::make_pair(1540, 28));
+        CHECK(size(28, 28) == std::make_pair(28, 28));
+        rule.max_pixels = 16 * 28 * 28;   // (16 tokens: a long side of 16 tokens over a short one of 1)
+        CHECK(size(3000, 30) == std::make_pair(16 * 28, 28));
     }
 
     std::error_code ec;

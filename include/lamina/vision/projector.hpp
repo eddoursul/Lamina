@@ -42,8 +42,14 @@ struct ProjectorParams {
     bool pad_to_align = false;
     /// its tower's rotary positions: the base of the two dimensions' angles (mtmd's; no projector file names one)
     float rope_theta = 10000.0f;
+    /// Pixtral's processor: a picture sized to this many pixels on its longest side at most (longest_edge_size),
+    /// resized by OpenCV's cubic filter (planes_cubic)
+    int longest_edge = 0;
 
     bool gemma4() const { return kind == ProjectorKind::gemma4v || kind == ProjectorKind::gemma4uv; }
+    bool pixtral() const { return kind == ProjectorKind::pixtral; }
+    /// its blocks' FFNs are gated (Gemma 4's GELU, Pixtral's SiLU)
+    bool gated_ffn() const { return gemma4() || pixtral(); }
     /// the encoder takes videos with it
     bool video() const { return projector_type(kind).video; }
     /// the attention's scale of the scores: 1/sqrt(a head's width), Gemma 4's 1 (its heads' norms scale them)
