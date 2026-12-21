@@ -95,6 +95,10 @@ struct Card {
     unsigned long long* grp_ptr = nullptr;
     int32_t *grp_start = nullptr, *n_groups = nullptr, *ent_dst = nullptr, *ent_tok = nullptr;
     void* escr = nullptr;   // the grouped experts' scratch
+    // a window's routed blobs of a layer whose experts are in RAM, copied here (its groups' cap of the card's widest
+    // such layer), and their addresses
+    uint8_t* ram_stage = nullptr;
+    unsigned long long* staged = nullptr;
     // the indexer's scores [Engine::score_rows][ctx] and picks [tmax][top_k]; the decode attention's partials
     float* scores = nullptr;
     int32_t* sel = nullptr;
@@ -162,6 +166,8 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     /// and `ctx` cells (nemochonk_load.cpp's plan; the MTP block's: split.hpp's)
     static uint64_t card_bytes(const Model& m, int rows, int64_t ctx);
     bool mtp() const { return m->mtp.on(); }
+    /// The widest expert blob of card s's layers in RAM (0: none), its window stage's
+    uint64_t ram_blob(int s) const;
     /// The card of cells[li] (the MTP block's: the last)
     int cells_card(size_t li) const { return li < m->layers.size() ? m->stages.of((int64_t) li) : n_cards() - 1; }
     /// The kernels' launch settings on the current device (k_attn's shared memory for `heads`)

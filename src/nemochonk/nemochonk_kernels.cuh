@@ -155,6 +155,45 @@ __global__ void k_add(float* y, const float* a, int64_t n) {
     if (i < n) y[i] = y[i] + a[i];
 }
 
+// k_stage_blobs: a copy by a few blocks, each thread's next loads issued before its stores (an RTX 5070 Ti's x16 link
+// read 41-42 GB/s from 2-4 blocks, 30 from the whole card's; a window's scattered blobs ~31 at any grid)
+constexpr int kStageBlocks = 2;
+constexpr int kStageThreads = 1024;
+constexpr int kStageLoads = 4;   // a thread's 16-byte loads in flight
+
+/// A window's expert blobs in RAM (grp_ptr's, mapped) into the card's stage, back to back: group g's `per` 16-byte
+/// pieces at stage + g per, its address there in staged[g]; each block a contiguous share of them
+__global__ void __launch_bounds__(kStageThreads) k_stage_blobs(const unsigned long long* grp_ptr,
+                                                               const int32_t* n_groups, uint32_t per, int4* stage,
+                                                               unsigned long long* staged) {
+    const uint32_t ng = (uint32_t) *n_groups, total = ng * per;
+    if (blockIdx.x == 0)
+        for (uint32_t g = threadIdx.x; g < ng; g += blockDim.x)
+            staged[g] = (unsigned long long) (stage + (size_t) g * per);
+    const uint32_t lo = (uint32_t) ((uint64_t) total * blockIdx.x / gridDim.x),
+                   hi = (uint32_t) ((uint64_t) total * (blockIdx.x + 1) / gridDim.x);
+    const uint32_t span = blockDim.x * kStageLoads;
+    const auto piece = [&](uint32_t j) {
+        const uint32_t g = j / per;
+        return reinterpret_cast<const int4*>(grp_ptr[g])[j - g * per];
+    };
+    int4 v[kStageLoads];
+#pragma unroll
+    for (int k = 0; k < kStageLoads; ++k)
+        if (const uint32_t j = lo + k * blockDim.x + threadIdx.x; j < hi) v[k] = piece(j);
+    for (uint32_t i = lo; i < hi; i += span) {
+        int4 w[kStageLoads];
+#pragma unroll
+        for (int k = 0; k < kStageLoads; ++k)
+            if (const uint32_t j = i + span + k * blockDim.x + threadIdx.x; j < hi) w[k] = piece(j);
+#pragma unroll
+        for (int k = 0; k < kStageLoads; ++k) {
+            if (const uint32_t j = i + k * blockDim.x + threadIdx.x; j < hi) stage[j] = v[k];
+            v[k] = w[k];
+        }
+    }
+}
+
 /// The MTP block's input rows (a block a row): cat[t] = [rms(e[t]) enorm | rms(h(t)) hnorm], h(t) row t of h0 for
 /// t < nh, else row t - nh of h1
 __global__ void __launch_bounds__(kThreads) k_mtp_in(const float* e, const float* h0, int nh, const float* h1,

@@ -23,7 +23,8 @@ constexpr int64_t kCheckpointCells = 8192;   // --serve's checkpoint at each mul
 struct Args {
     std::string model, drafter, drafter_flag = lamina::kDrafterFlag;
     int drafts = kDraftsPerStep;
-    int64_t draft_vocab = 0;   // (--draft-vocab: the whole vocabulary)
+    bool drafts_asked = false;   // (--drafts-per-step or --drafter given)
+    int64_t draft_vocab = 0;     // (--draft-vocab: the whole vocabulary)
     lamina::program::GenModeArgs gen;
     lamina::program::SplitArgs split;
     int prefill = kPrefillRows;
@@ -41,11 +42,14 @@ int parse_args(int argc, char** argv, Args& o) {
         } else if (a == "--prefill") {   // (auto: the default)
             const std::string v = next();
             o.prefill = v == "auto" ? kPrefillRows : std::max(0, std::atoi(v.c_str()));
-        } else if (a == "--drafts-per-step") o.drafts = std::clamp(std::atoi(next()), 0, kMaxT - 1);
-        else if (a == "--draft-vocab") o.draft_vocab = std::max(0, std::atoi(next()));
+        } else if (a == "--drafts-per-step") {
+            o.drafts = std::clamp(std::atoi(next()), 0, kMaxT - 1);
+            o.drafts_asked = true;
+        } else if (a == "--draft-vocab") o.draft_vocab = std::max(0, std::atoi(next()));
         else if (lamina::is_drafter_flag(a, i + 1 < argc ? argv[i + 1] : "")) {
             o.drafter_flag = a;
             o.drafter = next();
+            o.drafts_asked = true;
         } else if (a == "--serve") o.serve = true;
         else if (a == "--no-graph") o.graphs = false;
         else if (o.copt.parse(a, [&] { return std::string(next()); }, false)) {
@@ -128,7 +132,7 @@ int run_engine(int argc, char** argv, bool check_only) {
     if (where.devs.size() > 1) lamina::core::PeerLinks::get().check(where.devs);
     std::string err;
     Model m;
-    if (!load(o.model, m, where, MtpSource{o.drafts > 0, o.drafter}, err)) {
+    if (!load(o.model, m, where, MtpSource{o.drafts > 0, o.drafter, o.drafts_asked}, err)) {
         std::fprintf(stderr, "lamina: %s\n", err.c_str());
         return 1;
     }

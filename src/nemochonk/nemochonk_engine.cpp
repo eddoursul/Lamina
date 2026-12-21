@@ -185,7 +185,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
     each_card([&](int s) {
         lamina::core::CountBytes c;
         row_buffers(tmax, 0, c);
-        keep[(size_t) s] += c.bytes + kCardSlack;
+        keep[(size_t) s] += c.bytes + kCardSlack + ram_stage_bytes(g, ram_blob(s));
     });
     if (mtp()) {
         keep.back() += mtp_buffer_bytes(g.n_embd, tmax);
@@ -229,6 +229,12 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         win.a = dzero<float>(r * g.ssm_heads);
         win.b = dzero<float>(r * H3 * g.ssm_heads);
     }
+    each_card([&](int s) {   // a window's stage for the experts of the card's layers in RAM
+        const uint64_t bytes = ram_stage_bytes(g, ram_blob(s));
+        if (bytes == 0) return;
+        ram_stage = dzero<uint8_t>((size_t) bytes);
+        staged = dzero<unsigned long long>((size_t) std::min<int64_t>((int64_t) kMaxT * g.top_k, g.n_expert));
+    });
     if (mtp()) {   // the MTP block's buffers (split.hpp's mtp_buffer_bytes) with the last card
         use_card(S - 1);
         const size_t N = (size_t) g.n_embd, R = (size_t) kMaxT;
@@ -255,6 +261,13 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
                      use_mmq ? "MMQ (int8)" : "the MMVQ");
     std::fprintf(stderr, "lamina: %lld cells of context\n", (long long) ctx);
     if (mtp()) std::fprintf(stderr, "lamina: up to %d drafts a step\n", drafts);
+}
+
+uint64_t Engine::ram_blob(int s) const {
+    uint64_t widest = 0;
+    for (int li = m->stages.begin(s); li < m->stages.end[(size_t) s]; ++li)
+        if (m->layers[(size_t) li].in_ram) widest = std::max<uint64_t>(widest, m->layers[(size_t) li].stride);
+    return widest;
 }
 
 void Engine::reset() {

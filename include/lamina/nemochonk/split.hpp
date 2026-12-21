@@ -45,6 +45,15 @@ inline uint64_t mtp_buffer_bytes(int64_t n_embd, int rows) {
     return ((uint64_t) rows * 3 + (uint64_t) sizes::kMaxT + 2) * (uint64_t) n_embd * sizeof(float);
 }
 
+/// The plan's context (cells) below which the last MoE layers' experts go to RAM, where --max-context sets none
+inline constexpr int64_t kRamPlanCells = 32768;
+
+/// The window's stage of a card whose layers keep their experts in RAM: a window's routed blobs at most, of a layer
+/// whose blobs take `blob` bytes each
+inline uint64_t ram_stage_bytes(const Geometry& g, uint64_t blob) {
+    return (uint64_t) std::min<int64_t>((int64_t) sizes::kMaxT * g.top_k, g.n_expert) * blob;
+}
+
 /// The indexer's score rows held at once in forwards of `rows` rows
 inline int held_score_rows(int rows) { return std::min(rows, kScoreRowsMax); }
 

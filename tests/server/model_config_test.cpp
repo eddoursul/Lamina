@@ -1036,6 +1036,27 @@ int main() {
         nc.unread_bytes = 0;
         out = report(nc, json::array(), st);
         CHECK(out.find("  drafts: none (no MTP block in the model's file") != std::string::npos && st.empty());
+        // a file its cards do not hold: its last layers' experts in pinned RAM until they do, the start allowed;
+        // its file's block then drafts only where asked
+        lamina::ModelFacts big = sized(12ull << 30);
+        big.arch = "nemochonk";
+        big.context = 1048576;
+        big.draft_from = -1;
+        big.host_bytes = 1ull << 30;
+        big.card_cell_bytes = 256;
+        big.layer_expert_bytes.assign(6, 11ull << 30);
+        big.n_expert = 512;
+        big.expert_window = 80;
+        out = report(big, json::array(), st);
+        CHECK(out.find("the embedding and the experts of layers") != std::string::npos &&
+              out.find("read across their cards' links") != std::string::npos && st.empty());
+        CHECK(out.find("the experts of layers 0-") == std::string::npos);   // (the last layers first, not every one)
+        big.unread_bytes = 1ull << 30;
+        big.bytes += big.unread_bytes;
+        out = report(big, json::array(), st);
+        CHECK(out.find("  drafts: none (with experts in RAM") != std::string::npos && st.empty());
+        out = report(big, {"--drafts-per-step", "2"}, st);
+        CHECK(out.find("  drafts: the file's MTP block, up to 2 a window") != std::string::npos && st.empty());
     }
 
     {   // the tensor an engine keeps in pinned RAM, read from a split file's later shard (unsloth's UD-Q8_K_XL of

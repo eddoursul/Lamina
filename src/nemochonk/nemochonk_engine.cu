@@ -134,10 +134,16 @@ void Engine::experts_rows(const Layer& L, int r0, int T) {
         K::group_serial<1024, false><<<1, K::kGroupScanExperts, 0, st>>>(rid, n_ent, Kp, (int) g.n_expert, nullptr,
                                                                          L.experts, L.stride, grp_ptr, grp_start,
                                                                          n_groups, ent_dst, ent_tok);
+    const int64_t cap = std::min<int64_t>(n_ent, g.n_expert);
+    const unsigned long long* blobs = grp_ptr;
+    if (L.in_ram) {   // (the routed blobs into VRAM first, by the whole card)
+        nck::k_stage_blobs<<<nck::kStageBlocks, nck::kStageThreads, 0, st>>>(
+            grp_ptr, n_groups, (uint32_t) (L.stride / sizeof(int4)), reinterpret_cast<int4*>(ram_stage), staged);
+        blobs = staged;
+    }
     quant(lat + (size_t) r0 * LT, LT, T);
-    K::native_expert_grouped(L.gl, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, std::min<int64_t>(n_ent, g.n_expert),
-                             n_ent, pr.xq, (int64_t) (LT / 32) * lamina::kQ8_1Bytes, escr,
-                             erows + (size_t) r0 * Kp * LT, st);
+    K::native_expert_grouped(L.gl, blobs, grp_start, n_groups, ent_dst, ent_tok, cap, n_ent, pr.xq,
+                             (int64_t) (LT / 32) * lamina::kQ8_1Bytes, escr, erows + (size_t) r0 * Kp * LT, st);
 }
 
 void Engine::experts_mmq(const Layer& L, int T) {

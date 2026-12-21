@@ -15,6 +15,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 #include <vector>
@@ -53,6 +54,7 @@ struct Layer {
     K::NativeExpertLayout gl;
     uint8_t* experts = nullptr;   // n_expert blobs, `stride` bytes apart
     size_t stride = 0;
+    bool in_ram = false;   // the blobs in pinned RAM mapped for the cards, read across the bus
     /// its dense matrices (the experts aside); a missing one's d null
     std::array<const Mat*, 14> mats() const {
         return {&wq, &wk, &wv, &wo, &iq, &ik, &iw, &wg, &alpha, &beta, &up, &down, &latent_down, &latent_up};
@@ -72,7 +74,8 @@ struct Mtp {
 /// Where the MTP block comes from: none (no drafts), the model's file, or an MTP head's file
 struct MtpSource {
     bool want = false;
-    std::string head;   ///< the head's file ("": the model's own block)
+    std::string head;     ///< the head's file ("": the model's own block)
+    bool asked = false;   ///< drafts asked for (--drafts-per-step, --drafter): kept with experts in RAM too
 };
 
 struct Model {
@@ -86,6 +89,7 @@ struct Model {
     // it), a row embd_row bytes
     Mat embd;
     lamina::core::Mapped<uint8_t> embd_host;
+    std::deque<lamina::core::Mapped<uint8_t>> ram_experts;   // the experts of the layers that keep them in RAM
     size_t embd_row = 0;
     Mat head;                          // output [n_vocab][n_embd]
     const float* out_norm = nullptr;   // output_norm
