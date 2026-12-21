@@ -194,6 +194,15 @@ __global__ void __launch_bounds__(kStageThreads) k_stage_blobs(const unsigned lo
     }
 }
 
+/// x's rows that take a picture's row: row t from img's row map[t] where it is one (a block a row)
+__global__ void k_picture_rows(float* x, const float* img, const int32_t* map, int n) {
+    const int32_t r = map[blockIdx.x];
+    if (r < 0) return;
+    float* xr = x + (size_t) blockIdx.x * n;
+    const float* ir = img + (size_t) r * n;
+    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) xr[i] = ir[i];
+}
+
 /// The MTP block's input rows (a block a row): cat[t] = [rms(e[t]) enorm | rms(h(t)) hnorm], h(t) row t of h0 for
 /// t < nh, else row t - nh of h1
 __global__ void __launch_bounds__(kThreads) k_mtp_in(const float* e, const float* h0, int nh, const float* h1,

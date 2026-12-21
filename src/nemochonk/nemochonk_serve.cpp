@@ -29,6 +29,7 @@ struct Args {
     lamina::program::SplitArgs split;
     int prefill = kPrefillRows;
     bool serve = false, graphs = true;   // (--no-graph: windows launched eagerly)
+    bool vision = false;                 // (--vision: GENI requests' pictures)
     lamina::core::CacheOptions copt;
 };
 
@@ -51,6 +52,7 @@ int parse_args(int argc, char** argv, Args& o) {
             o.drafter = next();
             o.drafts_asked = true;
         } else if (a == "--serve") o.serve = true;
+        else if (a == "--vision") o.vision = true;
         else if (a == "--no-graph") o.graphs = false;
         else if (o.copt.parse(a, [&] { return std::string(next()); }, false)) {
         } else {
@@ -86,9 +88,18 @@ int generate(Engine& E, const Args& o) {
         std::fprintf(stderr, "lamina: %s\n", e.c_str());
         return 2;
     }
+    lamina::program::ImageCells ir;
+    if (!o.gen.emb.empty()) {
+        if (const std::string e = lamina::program::prompt_pictures(E, o.gen.emb, prompt, {}, ir); !e.empty()) {
+            std::fprintf(stderr, "lamina: --emb: %s\n", e.c_str());
+            return 2;
+        }
+        E.img = &ir;
+    }
     FILE* ff = o.gen.dump_full.empty() ? nullptr : std::fopen(o.gen.dump_full.c_str(), "wb");
     const auto t0 = Clock::now();
     E.feed(prompt.data(), (int64_t) prompt.size());
+    E.img = nullptr;
     std::vector<float> lg;
     E.host_logits(0, lg);
     const double pp_ms = lamina::core::ms_since(t0);
@@ -140,6 +151,12 @@ int run_engine(int argc, char** argv, bool check_only) {
     for (size_t s = 0; s < m.stages.dev.size(); ++s) reserve.push_back(where.reserve[s]);
     Engine E;
     E.drafts = m.mtp.on() ? o.drafts : 0;
+    E.vision = o.vision || !o.gen.emb.empty();
+    if (E.vision && m.image_pad < 0) {
+        std::fprintf(stderr, "lamina: the model's vocabulary has no %.*s token, so --vision has no cells to fill\n",
+                     (int) kImagePad.size(), kImagePad.data());
+        return 2;
+    }
     E.init(m, std::min<int64_t>(o.split.max_ctx, m.g.n_ctx), o.prefill, reserve);
     if (E.mtp()) E.draft_vocab(o.draft_vocab);
     E.use_graphs = o.graphs;

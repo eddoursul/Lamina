@@ -392,6 +392,7 @@ bool load(const std::string& path, Model& m, const Placement& where, const MtpSo
     const lamina::GgufModel* mtp_file = mtp_source(gm, mtp, m.g, head, err);
     if (!err.empty()) return false;
     m.float_mats = has_float16_matrix(gm) || (head && has_float16_matrix(*head));
+    m.image_pad = (int32_t) gm.meta().token_id(std::string(kImagePad));
     if (!plan_stages(gm, mtp_file, m, where, err)) return false;
     const auto in_ram = [&] {
         return std::any_of(m.layers.begin(), m.layers.end(), [](const Layer& y) { return y.in_ram; });

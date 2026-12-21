@@ -83,12 +83,7 @@ int generate(Engine& E, Args& o) {
     }
     lamina::program::ImageCells ir;
     if (!o.gen.emb.empty()) {
-        if (const std::string ve = lamina::program::image_cells(o.gen.emb, prompt, {m.image_pad}, m.g.n_embd, {}, ir);
-            !ve.empty()) {
-            std::fprintf(stderr, "lamina: --emb: %s\n", ve.c_str());
-            return 2;
-        }
-        if (const std::string e = lamina::program::picture_fits(E, ir); !e.empty()) {
+        if (const std::string e = lamina::program::prompt_pictures(E, o.gen.emb, prompt, {}, ir); !e.empty()) {
             std::fprintf(stderr, "lamina: --emb: %s\n", e.c_str());
             return 2;
         }

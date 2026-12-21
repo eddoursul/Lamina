@@ -12,5 +12,7 @@ inline constexpr std::string_view kBos = "<s>", kEos = "</s>";
 inline constexpr std::string_view kInst = "[INST]", kInstEnd = "[/INST]";
 /// a thought: "[THINK]", its reasoning, "[/THINK]"; a call: "[TOOL_CALLS]NAME[ARGS]{json}"
 inline constexpr std::string_view kThink = "[THINK]", kThinkEnd = "[/THINK]", kCalls = "[TOOL_CALLS]", kArgs = "[ARGS]";
+/// a picture: a pad a row of the encoder's (its row breaks' among them), then its end
+inline constexpr std::string_view kImagePad = "[IMG]", kImageEnd = "[IMG_END]";
 
 }   // namespace lamina::nemochonk

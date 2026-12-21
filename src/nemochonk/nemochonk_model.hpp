@@ -96,6 +96,7 @@ struct Model {
     const float* hc_head = nullptr;    // hc_head_read: the head's read of the streams
     std::vector<int32_t> end_ids;      // the tokens an answer ends with
     double gib = 0;                    // the weights' GiB on the GPUs
+    int32_t image_pad = -1;            // [IMG]: a picture's cells in a prompt (the server writes one a row)
     bool float_mats = false;           // F16 or BF16 matrices on the products (a chunk's input rounded to them)
     // the layer split: the last stage holds the head and the final norm
     lamina::core::Stages stages;

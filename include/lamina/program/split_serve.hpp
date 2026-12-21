@@ -3,7 +3,8 @@
 // cache over the engine's state (SplitCache) and the engine protocol's loop (SplitServe). Header-only: templates over
 // the path's Engine, which provides
 //   kFamily, kWindow (a decode or verify window's rows), kRewind (cells its state goes back without a checkpoint),
-//   kDrafts (it drafts: drafted() and Window), kPictures (it reads pictures: vision, img);
+//   kDrafts (it drafts: drafted() and Window), kPictures (it reads pictures: vision, img), kWholePictures (a
+//   picture's rows in one forward: they see each other);
 //   m (its Model: g.n_vocab, end_ids, image_pad), ctx, tmax, pos, seq, st, logits, drafts, logit_bias,
 //   logits_held, held_logits, end_logits;
 //   reset(), feed(), host_logits(), pick_next(), step(), state_bytes(), state_out(), state_in(), states_copy() (the
@@ -193,6 +194,16 @@ template <class E> std::string picture_fits(const E& e, const ImageCells& ir) {
     return {};
 }
 
+/// The pictures of `emb` (a file of the encoder's rows: serve_io.hpp's record) in the pad cells of `ids` into `ir`:
+/// "" or why not (an engine of kWholePictures: a picture a prompt chunk does not hold)
+template <class E>
+std::string prompt_pictures(const E& e, const std::string& emb, std::vector<int32_t>& ids,
+                            const std::vector<uint64_t>& keys, ImageCells& ir) {
+    std::string bad = image_cells(emb, ids, {e.m->image_pad}, e.m->g.n_embd, keys, ir);
+    if (bad.empty() && E::kWholePictures) bad = picture_fits(e, ir);
+    return bad;
+}
+
 /// lamina's engine protocol, one request at a time: GEN <max_new> [key=value ...] <ids>, or with --vision GENI
 /// <max_new> [keys] <file> <ids> -> RESUME (the tokens the state already held), PP lines while the prompt is read, a T
 /// line a token, DONE; STOP ends a request at its next step, QUIT the loop.
@@ -254,8 +265,7 @@ template <class E> struct SplitServe {
     std::string pictures(Request& r) {
         if constexpr (E::kPictures) {
             if (!e.vision) return "this engine was started without --vision";
-            std::string bad = image_cells(r.rq.emb, r.rq.ids, {e.m->image_pad}, e.m->g.n_embd, r.rq.img_keys, r.ir);
-            return bad.empty() ? picture_fits(e, r.ir) : bad;
+            return prompt_pictures(e, r.rq.emb, r.rq.ids, r.rq.img_keys, r.ir);
         } else {
             return std::string(lamina::model_family_title(E::kFamily)) + "'s engine reads no pictures";
         }

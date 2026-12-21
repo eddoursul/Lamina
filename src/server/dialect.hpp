@@ -274,9 +274,10 @@ struct MediaTokens {
     std::vector<int32_t> pad_text, video_pad_text;
 };
 /// The prompt's ids with each medium's pad (one a picture or a video group) as its rows (`rows`: their counts, in
-/// prompt order), the pad repeated a row, between the start and the end where the form has an end. Only the pads the
-/// template and ChatForm::video_text write are media (right after the start, or every pad of a form with an end);
-/// another one, a message's text, becomes its text. RequestError where the pads and the rows do not match.
+/// prompt order), the pad repeated a row, before the end where the form has an end (after the start where it has one).
+/// Only the pads the template and ChatForm::video_text write are media (right after the start, or every pad of a form
+/// with an end); another one, a message's text, becomes its text. RequestError where the pads and the rows do not
+/// match.
 std::vector<int32_t> expand_media_pads(const std::vector<int32_t>& ids, const MediaTokens& media,
                                        const std::vector<int64_t>& rows);
 

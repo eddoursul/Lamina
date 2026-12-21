@@ -32,11 +32,13 @@
 #include "lamina/core/split_cards.hpp"
 #include "lamina/core/token_stage.hpp"
 #include "lamina/kernels/gemm.hpp"
+#include "lamina/nemochonk/chat_tags.hpp"
 #include "lamina/nemochonk/engine.hpp"
 #include "lamina/nemochonk/split.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
 #include "lamina/prefill/products.hpp"
 #include "lamina/program/head_sampler.hpp"
+#include "lamina/program/serve_io.hpp"
 #include "lamina/spec/accept_drafts.hpp"
 #include "lamina/spec/draft_vocab.hpp"
 
@@ -116,6 +118,13 @@ struct Card {
     float *mcat = nullptr, *mx = nullptr, *hpend = nullptr, *hseed = nullptr;
     int32_t* mpos0 = nullptr;
     lamina::core::TokenStage mtok_stage;
+    // pictures (the first card's, and the last's for the MTP block): the request's rows [n][n_embd], a chunk's rows'
+    // picture row (-1: text) on the device and in pinned memory, whether the chunk has any
+    float* d_img = nullptr;
+    size_t img_cap = 0;
+    bool img_held = false;   // d_img holds the request's rows
+    int32_t *d_map = nullptr, *h_map = nullptr;
+    bool map_on = false;
     // a prompt chunk's experts on MMQ: the entries sorted by expert (expert_groups.cuh's sort_entries), MMQ's row
     // map, their up and hidden rows
     int32_t *rcnt = nullptr, *rcur = nullptr, *rbounds = nullptr, *rmax = nullptr, *ident = nullptr, *rinv = nullptr;
@@ -134,8 +143,12 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     static constexpr ModelFamily kFamily = ModelFamily::NemoChonk;
     static constexpr int kWindow = kMaxT;
     static constexpr int64_t kRewind = 0;
-    static constexpr bool kDrafts = true, kPictures = false;
-    int drafts = 0;   // drafts a step (the MTP block's: 0 without it)
+    // (pictures: a picture's rows read in as many chunks as the text's, the attention causal over them, as mtmd
+    // decodes Pixtral's)
+    static constexpr bool kDrafts = true, kPictures = true, kWholePictures = false;
+    bool vision = false;                                // --vision: GENI requests' pictures
+    const lamina::program::ImageCells* img = nullptr;   // the request's pictures (null: none)
+    int drafts = 0;                                     // drafts a step (the MTP block's: 0 without it)
     const Model* m = nullptr;
     int64_t ctx = 0;                // the attention layers' cells
     int tmax = kMaxT;               // rows a forward takes: a prompt chunk's, at least a window's
@@ -221,6 +234,11 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     void draft_vocab(int64_t first);
     /// The draft head on the chain's seed: its pick among `vocab`'s tokens
     void draft_head();
+    /// img's rows for the T rows from position pos on the cards that embed tokens (the first; the last's MTP block):
+    /// d_img (the request's, once), d_map, map_on
+    void stage_pictures(int T);
+    /// T rows of embeddings that take a picture's row instead where the chunk's map says (map_on: it has one)
+    void picture_rows(float* rows, int T);
     /// A verify window's first n rows into the DeltaProduct states (each card's layers: commit_part)
     void commit(int n);
     void commit_part(int n);

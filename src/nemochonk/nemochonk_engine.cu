@@ -247,6 +247,7 @@ void Engine::mtp_body(const int32_t* p0, int64_t at, int R, const float* h0, int
     const int64_t n = (int64_t) R * N;
     // x = eh_proj [rms(e) enorm | rms(h) hnorm]; the attention's input rms(x) attn_norm, the routed rms(x) pre_exp_norm
     K::iq_embed_rows(m->embd.type, m->embd.d, m->embd_row, g.n_vocab, p0 + 1, R, N, x, st);
+    picture_rows(x, R);   // (a prompt chunk's rows: mtp_after's)
     nck::k_mtp_in<<<R, nck::kThreads, 0, st>>>(x, h0, nh, h1, M.enorm, M.hnorm, mcat, N, g.eps);
     quant(mcat, 2 * N, R);
     mm(M.eh_proj, mx, R);
@@ -298,6 +299,7 @@ void Engine::part_body(int T, int heads) {
     const int N = (int) g.n_embd;
     if (cur == 0) {   // the embedding's rows as every stream
         K::iq_embed_rows(m->embd.type, m->embd.d, m->embd_row, g.n_vocab, pos0 + 1, T, N, x, st);
+        picture_rows(x, T);
         const int64_t n = (int64_t) T * N;
         nck::k_streams<<<nck::blocks(n), nck::kThreads, 0, st>>>(x, hs, N, T);
     }
@@ -328,9 +330,14 @@ void Engine::part_body(int T, int heads) {
     if (heads > 0) head(hfin + (size_t) (T - heads) * N, heads);
 }
 
+void Engine::picture_rows(float* rows, int T) {
+    if (map_on) nck::k_picture_rows<<<T, nck::kThreads, 0, st>>>(rows, d_img, d_map, (int) m->g.n_embd);
+}
+
 void Engine::forward_part(int T, int heads) {
     // a window's every row's logits through a graph (a graph each: the rows, whether the indexer picks), else eagerly
-    if (use_graphs && T <= kMaxT && heads == T) {
+    // (a chunk with a picture's rows too)
+    if (use_graphs && T <= kMaxT && heads == T && !map_on) {
         lamina::core::graph_launch(st, gx[verifying ? 1 : 0][picks(T) ? 1 : 0][T], [&] { part_body(T, heads); });
         return;
     }

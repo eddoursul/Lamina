@@ -1036,7 +1036,8 @@ ChatForm::MediaTags ChatForm::media_tags() const {
         case Kind::kBlocks: return {blocks_.image, blocks_.image_pad, "", ""};
         case Kind::kGemma4:
             return {std::string(g4::kImageStart), std::string(g4::kImagePad), "", std::string(g4::kImageEnd)};
-        case Kind::kMistral: return {};   // (no place the server fills: its pictures are Pixtral's rows)
+        // a picture's pads (its rows, the encoder's row breaks among them), then its end; no start, no video
+        case Kind::kMistral: return {"", std::string(nemochonk::kImagePad), "", std::string(nemochonk::kImageEnd)};
         case Kind::kQwen: break;
     }
     return {kQwenVisionStart, kQwenImagePad, kQwenVideoPad, ""};
@@ -1097,7 +1098,7 @@ std::string ChatForm::Pieces::piece(std::string_view s) {
 std::vector<int32_t> expand_media_pads(const std::vector<int32_t>& ids, const MediaTokens& media,
                                        const std::vector<int64_t>& rows) {
     const char* const mismatch = "the prompt and its images do not match";
-    const bool wrapped = media.end >= 0;   // each pad between the start and the end (Gemma 4's)
+    const bool wrapped = media.end >= 0;   // each pad before the end, after the start (Gemma 4's; Mistral's has none)
     std::vector<int32_t> out;
     size_t k = 0;
     for (size_t j = 0; j < ids.size(); ++j) {
@@ -1105,7 +1106,7 @@ std::vector<int32_t> expand_media_pads(const std::vector<int32_t>& ids, const Me
         const bool pad = t == media.pad || t == media.video_pad;
         if (pad && (wrapped || (j > 0 && ids[j - 1] == media.start))) {
             if (k == rows.size()) throw RequestError(mismatch);
-            if (wrapped) out.push_back(media.start);
+            if (wrapped && media.start >= 0) out.push_back(media.start);
             out.insert(out.end(), (size_t) rows[k++], t);
             if (wrapped) out.push_back(media.end);
         } else if (t == media.pad) {

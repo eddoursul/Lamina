@@ -139,7 +139,7 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     static constexpr ModelFamily kFamily = ModelFamily::Gemma4;
     static constexpr int kWindow = kMaxT;
     static constexpr int64_t kRewind = kMaxT;
-    static constexpr bool kDrafts = true, kPictures = true;
+    static constexpr bool kDrafts = true, kPictures = true, kWholePictures = true;
     const Model* m = nullptr;
     int64_t ctx = 0;            // the full layers' cells
     int64_t ring = 0;           // a window layer's ring: the window and a window's rows
