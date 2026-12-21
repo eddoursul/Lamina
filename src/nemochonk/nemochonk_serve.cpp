@@ -163,9 +163,12 @@ int run_engine(int argc, char** argv, bool check_only) {
     lamina::core::GpuClocks clocks;
     o.split.add_clocks(clocks, m.stages.dev);
     if (o.serve) {
+        lamina::core::WarmUp warm;
+        o.split.add_warm_up(warm, m.stages.dev, clocks);
         lamina::program::SplitServe<Engine> sv(E, o.copt);
         sv.clocks = &clocks;
         sv.clocks_hold = o.split.clocks_hold;
+        sv.warm = &warm;
         return sv.run();
     }
     clocks.hold();   // (generate mode: the run is one request)

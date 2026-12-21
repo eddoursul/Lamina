@@ -17,6 +17,7 @@
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/state_copy.hpp"
+#include "lamina/core/warm_up.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "lamina/program/head_sampler.hpp"
 #include "lamina/program/sampling.hpp"
@@ -40,7 +41,8 @@ namespace lamina::program {
 /// A layer split's flags: the context, the GPUs (CUDA ordinals, the model's first: the family switch's --gpu cards;
 /// none: the current one), the layers each takes (none: the fewest that hold the model, each its share), the VRAM each
 /// leaves free (the first's --vram-reserve-mib, else its --stage-reserve-mib, else its default), the clocks each is
-/// locked at while a request runs (--stage-clocks: its card's clocks=, none by default) and how long after it
+/// locked at while a request runs (--stage-clocks: its card's clocks=, none by default) and how long after it, and
+/// the warm-up after a pause (--warm-ms)
 struct SplitArgs {
     /// a lock's seconds past a request: a follow-up finds the cards' clocks up
     static constexpr double kClocksHold = 1.0;
@@ -50,6 +52,7 @@ struct SplitArgs {
     std::vector<std::optional<uint64_t>> stage_reserve;
     std::vector<std::string> stage_clocks;   // ("": the driver's clocks)
     double clocks_hold = kClocksHold;
+    int warm_ms = lamina::core::WarmUp::kDefaultMs;
 
     /// flag `a` read (its value by next()), or false for another
     template <class Next> bool parse(const std::string& a, Next next) {
@@ -60,6 +63,7 @@ struct SplitArgs {
         else if (a == "--stage-reserve-mib") stage_reserve = mib_list_flag(a, next());
         else if (a == "--stage-clocks") stage_clocks = clocks_list(next());
         else if (a == "--clocks-hold") clocks_hold = seconds_flag(a, next());
+        else if (a == "--warm-ms") warm_ms = std::max(0, std::atoi(next()));
         else return false;
         return true;
     }
@@ -75,6 +79,16 @@ struct SplitArgs {
             if (!gc.add(d, stage_clocks[i], why))
                 std::fprintf(stderr, "lamina: --stage-clocks: %s: GPU %d keeps the driver's clocks\n", why.c_str(), d);
         }
+    }
+    /// The warm-up of the split's cards (`devs`) whose clocks `gc` leaves to the driver, in `w`: each card works a part
+    /// of every token, too little to bring its clocks up after a pause (an RTX 3090 may stay at half its memory clock
+    /// through a whole answer).  One card alone brings its own up by its work: none then.
+    void add_warm_up(lamina::core::WarmUp& w, const std::vector<int>& devs, const lamina::core::GpuClocks& gc) const {
+        if (devs.size() < 2) return;
+        std::vector<int> free;
+        for (const int d : devs)
+            if (!gc.locks(d)) free.push_back(d);
+        w.init(free, warm_ms);
     }
     /// where the layers go, the plan keeping room for prompt chunks of `chunk` rows
     lamina::core::Placement placement(int chunk) const {
@@ -154,9 +168,14 @@ Answered answer(E& e, int32_t x, long long max_new, int n_drafts, const lamina::
 /// on the disk tier with its cells.
 template <class E> struct SplitCache final : lamina::core::SequenceCache {
     E& e;
+    lamina::core::WarmUp* warm = nullptr;   // (null: none)
     SplitCache(E& engine, const lamina::core::CacheOptions& o) : SequenceCache(o, engine.state_bytes()), e(engine) {}
 
 protected:
+    void kv_settle() override {   // (the device's sync, the warm-up paused: it would wait for the warm-up's rest)
+        const lamina::core::WarmUp::Pause wp(warm);
+        SequenceCache::kv_settle();
+    }
     bool state_save(int64_t, void* host, bool filled) override {
         return filled || e.state_out(static_cast<uint8_t*>(host));
     }
@@ -215,6 +234,7 @@ template <class E> struct SplitServe {
     std::unique_ptr<SplitCache<E>> cache;          // null: off
     lamina::core::GpuClocks* clocks = nullptr;     // the cards' locks, held while a request runs (null: none) ...
     double clocks_hold = SplitArgs::kClocksHold;   // ... and this long after
+    lamina::core::WarmUp* warm = nullptr;          // the cards' warm-up after a pause (null: none)
 
     SplitServe(E& engine, const lamina::core::CacheOptions& co) : e(engine), copt(co) {
         if (copt.chain <= 0) {
@@ -245,14 +265,17 @@ template <class E> struct SplitServe {
     };
 
     void request(const std::string& line) {
-        struct Held {   // the locks from the request's start to clocks_hold past its end
+        struct Held {   // the locks from the request's start to clocks_hold past its end; the next pause from its end
             lamina::core::GpuClocks* c;
+            lamina::core::WarmUp* w;
             double after;
             ~Held() {
                 if (c) c->release_after(after);
+                if (w) w->end();
             }
-        } held{clocks, clocks_hold};
+        } held{clocks, warm, clocks_hold};
         if (clocks) clocks->hold();
+        if (warm) warm->begin();   // a request after a pause: the cards brought up beside its first work
         Request r;
         if (!parse(line, r)) return;
         resume(r);
@@ -411,6 +434,7 @@ template <class E> struct SplitServe {
     }
 
     int run() {
+        if (cache) cache->warm = warm;
         serve_print("READY %lld stop\n", (long long) (e.ctx - E::kWindow));
         print_cache();
         ServeInput input(true);

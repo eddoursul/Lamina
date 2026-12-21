@@ -46,7 +46,7 @@ protected:
     }
     uint64_t kv_range_bytes(int64_t lo, int64_t held) const override { return E.cells_bytes(lo, held); }
     void kv_settle() override {   // (the device's sync, the warm-up paused: it would wait for the warm-up's rest)
-        const Engine::WarmPause wp(E);
+        const lamina::core::WarmUp::Pause wp(&E.warm);
         SequenceCache::kv_settle();
     }
     void kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const override {
@@ -94,7 +94,7 @@ struct Serve {
     void enc_back() {
         if (!enc_vm) return;
         {
-            const Engine::WarmPause wp(E);
+            const lamina::core::WarmUp::Pause wp(&E.warm);
             CK(cudaDeviceSynchronize());   // the encoder's last kernels
         }
         E.spare.unmap_from(*enc_vm, 0, enc_vm->chunks());
@@ -168,14 +168,11 @@ struct Serve {
             std::fprintf(stderr, "lamina: a request came while the image encoder's loan was out: taken back\n");
             enc_back();
         }
-        E.warm_up();     // a request after a pause: the cards brought up beside its first work
-        struct Ended {   // the request's end, for the next one's pause
-            Engine& e;
-            ~Ended() {
-                e.last_end = Clock::now();
-                e.served = true;
-            }
-        } ended{E};
+        E.warm.begin();   // a request after a pause: the cards brought up beside its first work
+        struct Ended {    // the request's end, for the next one's pause
+            lamina::core::WarmUp& w;
+            ~Ended() { w.end(); }
+        } ended{E.warm};
         Request r;
         if (!parse(line, r)) return;
         resume(r);
@@ -503,7 +500,7 @@ struct Args {
     int drafts = 0;
     float spec_min_p = 0.f;
     int lookup = 16;
-    int warm_ms = 500;
+    int warm_ms = lamina::core::WarmUp::kDefaultMs;
     int prefill_lend = 0;
     bool adapt = true;
     bool tier_doorbell = false;
@@ -621,7 +618,6 @@ int configure(Engine& E, Model& m, const Args& o) {
     E.drafts_on = (m.has_mtp || m.dfly.on) && o.drafts > 0;
     E.spec_min_p = o.spec_min_p;
     E.lookup_min = o.lookup;
-    E.warm_ms = o.warm_ms;
     E.ssd_keepalive = o.ssd_keepalive;
     E.lend_after = o.prefill_lend;
     E.adapt = o.adapt;
@@ -830,7 +826,11 @@ int run_engine(int argc, char** argv, bool check_only) {
                      (double) (free0 > free1 ? free0 - free1 : 0) / (double) (1 << 20));
     }
     E.place_slots(o.expert_vram, o.tier_devs);
-    E.warm_streams();
+    {
+        std::vector<int> devs;
+        for (const auto& g : E.gpus) devs.push_back(g.dev);
+        E.warm.init(devs, o.warm_ms);
+    }
     if (o.arena_place) {
         const char* dry = std::getenv("LAMINA_ARENA_PLACE_DRY");
         E.place_arena(dry != nullptr && std::atoi(dry) != 0);

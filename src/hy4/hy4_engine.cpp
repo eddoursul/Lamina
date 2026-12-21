@@ -601,7 +601,7 @@ void Engine::relax() {
     const int64_t target = std::min<int64_t>(ctx, (pos() + 2 * kKvStep + kKvStep - 1) / kKvStep * kKvStep);
     if (kv_mapped <= target || gpus[0].S >= s_max) return;
     {
-        const WarmPause wp(*this);
+        const lamina::core::WarmUp::Pause wp(&warm);
         CK(cudaDeviceSynchronize());
     }
     for (Layer& l : cl) {

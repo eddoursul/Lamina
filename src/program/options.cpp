@@ -54,6 +54,10 @@ const std::vector<OptionHelp>& engine_options() {
          "CARD+CARD=MODE rules override individual pairs. lamina check shows the selected modes"},
 
         {"", "", 0, "The tiers and the CPU"},
+        {"--warm-ms", "N", S,
+         "Hy4-flash, and Gemma 4 and Mistral 5 Nano over two or more GPUs: a request after a pause of a second or "
+         "more runs a low-priority kernel on each GPU whose clocks are not locked for N ms, so that their clocks are "
+         "up (default 500; 0: off)"},
         {"--clocks-hold", "TIME", S,
          "Flash-Next, Inkling 2, Gemma 4 and Mistral 5 Nano: keep card clock locks this long after a request "
          "(defaults: 5s; the others 1s)"},
@@ -240,9 +244,6 @@ const std::vector<OptionHelp>& engine_options() {
         {"--prefill-lend", "N", S,
          "an answer that has run N tokens lends the prompt path's buffers on the main GPU to its expert "
          "slots until the next prompt part (default 0: off)"},
-        {"--warm-ms", "N", S,
-         "a request after a pause of a second or more runs a low-priority kernel on each GPU for N ms, so "
-         "that their clocks are up (default 500; 0: off)"},
         {"--tier-doorbell", "", S,
          "queue tier work behind host-signaled doorbells (off by default; intended for measurements)"},
 

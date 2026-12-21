@@ -258,6 +258,7 @@ A card's settings, each optional:
 | Option | Models | Default | What it does, and its trade-off |
 | --- | --- | --- | --- |
 | `--clocks-hold TIME` | Flash-Next, Inkling 2, Gemma 4, Mistral 5 Nano | `5s`; the others `1s` | Keep clock locks this long after a request. Shorter saves pause-time power; longer keeps a follow-up ready. |
+| `--warm-ms N` | Hy4-flash; Gemma 4 and Mistral 5 Nano split over two or more GPUs | 500 | A request after a pause of a second or more keeps each GPU whose clocks are not locked busy for N ms from its start, so the driver raises their clocks. A layer split's cards each work only part of every token, too little to bring their clocks up again: after a pause, an RTX 3090 could stay at half its memory clock for whole answers (Mistral 5 Nano thinking at 26-34 ms a draft step against 16-17). Costs a few joules per pause; 0 disables it. |
 | `--clocks-lead TIME` | Flash-Next | off: request at the final prompt chunk | Request clock locks this long before prompt processing ends. A GPU takes about 0.6 seconds to reach the locked speed. |
 | `--tier-min SIZE` | Flash-Next | `4M` | A layer's missed experts from which the tiers take their shares: below it the CPU is quicker than the tiers' ~100 us round trip. |
 | `--no-tier-adapt` | Flash-Next | off | The tiers keep the experts the start placed, while the main GPU's go on adapting. |
@@ -388,7 +389,6 @@ harness-hub's pi adapter); pi on the Qwen3.8-27B made prompts 6% and generation 
 | `--prefill-min N` | 24 | A prompt part shorter than N tokens goes through the generation's kernels, where the prompt path's fixed cost (~0.3 s) would be the larger. |
 | `--prefill-pass N` | 16,384 | Process long-prompt chunks of up to N rows with the main GPU and tiers in parallel. Uses about 1.56 GiB of borrowed expert-cache VRAM at the default and improved long prompts 16-23%; 0 disables it. |
 | `--prefill-lend N` | 0: off | After N generated tokens, lend prompt buffers to expert slots until the next prompt addition. Useful for long answers after the last long prompt. |
-| `--warm-ms N` | 500 | After a pause, warm GPU clocks for N milliseconds before inference. Short follow-ups start sooner but consume extra energy; 0 disables it. |
 | `--tier-doorbell` | off | Queue tier work behind host-signaled doorbells. Kept for measurements; it was no faster and used more power. |
 
 ### Inkling 2 Mini

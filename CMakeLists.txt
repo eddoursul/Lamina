@@ -317,7 +317,7 @@ if(LAMINA_ENABLE_CUDA)
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash.cpp
     src/core/prompt_cache.cpp src/core/adaptive_tier.cpp src/core/tier_gpu.cpp src/core/arena_place.cpp
     src/core/split_head.cpp src/core/gpu_select.cpp src/core/peer_link.cpp src/core/boot_cache.cpp
-    src/core/peer_rules.cpp src/core/gpu_usable.cu src/core/pack_image.cpp
+    src/core/peer_rules.cpp src/core/gpu_usable.cu src/core/warm_up.cu src/core/pack_image.cpp
     src/core/control_vector.cpp src/core/model_check.cpp src/core/ggml_floats.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/embedded_profile.cpp)
   # the architectures a GPU the build has no kernels for is told of (a definition's value cannot hold a ';')
@@ -621,6 +621,9 @@ if(LAMINA_ENABLE_CUDA)
   # OnDevice on a thread that chose no GPU, and the fault probe there: no context made on GPU 0
   lamina_kernel_test(on_device_test tests/core/on_device_test.cpp LIBS lamina_core)
   set_tests_properties(on_device_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  # the warm-up after a pause: which requests it warms, a sync under its Pause not waiting for it
+  lamina_kernel_test(warm_up_test tests/core/warm_up_test.cpp LIBS lamina_engine)
+  set_tests_properties(warm_up_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
   # a request's logit_bias: the GEN key parsed and checked (gen_fits), BiasRow's device row request after request
   lamina_kernel_test(logit_bias_test tests/core/logit_bias_test.cpp LIBS lamina_serve_io lamina_core)
   # a profile's sized slots: a fill and a read back bounded by their own slot, not by the largest
