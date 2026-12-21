@@ -3,6 +3,7 @@
 // picks to the host, the drafts' steps.  The kernels' launches: nemochonk_engine.cu.
 #include "nemochonk_engine.hpp"
 
+#include "lamina/core/cuda_host.hpp"
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/peer_link.hpp"
 #include "lamina/core/row_buffers.hpp"
@@ -87,23 +88,38 @@ template <class Take> void Engine::row_buffers(int T, int64_t ncells, Take& take
     const size_t t = (size_t) T, N = (size_t) g.n_embd, Kp = (size_t) std::max<int64_t>(1, g.top_k), ne = t * Kp;
     const size_t LT = (size_t) g.n_latent, H3 = (size_t) kHouseholder;
     take(hs, t * g.hc * N);
-    for (float** b : {&x, &xr, &o, &o2, &hfin, &xln}) take(*b, t * N);
-    for (float** b : {&aq, &att}) take(*b, t * g.q_width());
-    for (float** b : {&ak, &av}) take(*b, t * g.head_dim);
-    take(iq, t * g.idx_heads * g.idx_dim);
-    take(ikr, t * g.idx_dim);
-    take(iw, t * g.idx_heads);
-    take(gq, t * g.ssm_qk());
-    take(gk, t * H3 * g.ssm_qk());
-    take(gv, t * H3 * g.ssm_inner);
-    for (float** b : {&gz, &gy}) take(*b, t * g.ssm_inner);
-    take(ga, t * g.ssm_heads);
-    take(gb, t * H3 * g.ssm_heads);
-    take(gmix, t * g.ssm_channels());
-    take(fu, t * w.ff);
-    for (float** b : {&lat, &lsum}) take(*b, t * LT);
-    take(lg_r, t * g.n_expert);
-    take(erows, ne * LT);
+    for (float** b : {&x, &xr, &o, &o2, &hfin}) take(*b, t * N);
+    // One stream per card runs either mixer, then the routed experts, then the MLP. Only the routed sum
+    // survives into the MLP. Verification keeps its DeltaProduct inputs separately until commit.
+    const auto workspace = [&](uint8_t* base) {
+        lamina::core::Bump attention{base}, delta{base}, experts{base}, mlp_rows{base};
+        xln = attention.take<float>(t * N);
+        for (float** b : {&aq, &att}) *b = attention.take<float>(t * g.q_width());
+        for (float** b : {&ak, &av}) *b = attention.take<float>(t * g.head_dim);
+        iq = attention.take<float>(t * g.idx_heads * g.idx_dim);
+        ikr = attention.take<float>(t * g.idx_dim);
+        iw = attention.take<float>(t * g.idx_heads);
+        sel = attention.take<int32_t>(t * g.idx_top_k);
+
+        gq = delta.take<float>(t * g.ssm_qk());
+        gk = delta.take<float>(t * H3 * g.ssm_qk());
+        gv = delta.take<float>(t * H3 * g.ssm_inner);
+        for (float** b : {&gz, &gy}) *b = delta.take<float>(t * g.ssm_inner);
+        ga = delta.take<float>(t * g.ssm_heads);
+        gb = delta.take<float>(t * H3 * g.ssm_heads);
+        gmix = delta.take<float>(t * g.ssm_channels());
+
+        lat = experts.take<float>(t * LT);
+        lg_r = experts.take<float>(t * g.n_expert);
+        erows = experts.take<float>(ne * LT);
+        if (use_mmq) mq_u = experts.take<float>(ne * w.ff_exp);
+        fu = mlp_rows.take<float>(t * w.ff);
+        return std::max({attention.used, delta.used, experts.used, mlp_rows.used});
+    };
+    uint8_t* scratch = nullptr;
+    take(scratch, workspace(nullptr));
+    if (scratch) workspace(scratch);
+    take(lsum, t * LT);
     take(ewts, ne);
     for (int32_t** b : {&ids, &ent_dst, &ent_tok}) take(*b, ne);
     take(grp_ptr, ne + 1);
@@ -111,7 +127,6 @@ template <class Take> void Engine::row_buffers(int T, int64_t ncells, Take& take
     take(pr.xq, K::native_q8_1_bytes((int) w.in, 1) * t);   // (a chunk's rows on the MMVQ too)
     take(pos0, t + 1);
     take(scores, (size_t) held_score_rows(T) * (size_t) ncells);
-    take(sel, t * g.idx_top_k);
     if (T <= kMaxT) return;
     // a prompt chunk's: the router's and the F16 / BF16 matrices' split sums on the tensor cores, those matrices'
     // input in 16 bits, MMQ's images and the experts' rows
@@ -125,7 +140,6 @@ template <class Take> void Engine::row_buffers(int T, int64_t ncells, Take& take
     ident_rows = MMQ::ids_table_rows((int64_t) ne);
     take(ident, (size_t) ident_rows);
     take(rinv, ne);
-    take(mq_u, ne * FE);
     take(mq_hq, MMQ::q8_bytes((int64_t) ne, (int64_t) FE));
 }
 

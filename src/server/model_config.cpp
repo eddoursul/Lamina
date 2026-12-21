@@ -634,9 +634,8 @@ constexpr double kEncoderSlackMiB = 64.0;   // beside the image encoder's projec
 // Gemma 4: what its engine keeps on its card beside the weights, the drafter, the cells and their partial sums: a
 // prompt chunk's buffers and the CUDA context (the 31B's start with its drafter, measured, and a margin)
 constexpr double kGemma4BesideGiB = 1.9;
-// NemoChonk: what its engine keeps on a card beside the weights, the cells and the states: a prompt chunk's buffers,
-// the decode attention's partials and the CUDA context (a start over three cards, measured, and a margin)
-constexpr double kNemoChonkBesideGiB = 2.2;
+// NemoChonk's shared prompt workspace, other row buffers, attention partials and CUDA context, with a margin.
+constexpr double kNemoChonkBesideGiB = 2.0;
 constexpr int kNemoChonkChunkRows = 1024;   // the engine's prompt chunk (its --prefill), the MTP block's rows
 
 /// "1,048,576"
