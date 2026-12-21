@@ -427,6 +427,28 @@ __global__ void __launch_bounds__(kIdxDim) k_put_cells(const float* k, const flo
 __device__ __forceinline__ int seen(const int32_t* pos0, int t) { return *pos0 + t + 1; }
 
 constexpr int kScoreCells = 256;   // k_scores' cells a block (a thread each)
+constexpr int kNanoHeads = 4;      // Mistral 5 Nano's indexer
+
+// Adjacent lanes read different keys. Fetch eight dimensions per load, keeping the pairwise accumulation order.
+__device__ __forceinline__ float index_score(const __half* key, const float qs[][kIdxDim], const float* ws, int heads) {
+    constexpr int pairs = sizeof(uint4) / sizeof(__half2);
+    float acc[kIdxHeadsMax] = {};
+    for (int d = 0; d < kIdxDim; d += 2 * pairs) {
+        const uint4 pack = *reinterpret_cast<const uint4*>(key + d);
+#pragma unroll
+        for (int j = 0; j < pairs; ++j) {
+            const float2 kv = __half22float2(reinterpret_cast<const __half2*>(&pack)[j]);
+#pragma unroll
+            for (int h = 0; h < kIdxHeadsMax; ++h)
+                if (h < heads) acc[h] += qs[h][d + 2 * j] * kv.x + qs[h][d + 2 * j + 1] * kv.y;
+        }
+    }
+    float s = 0.f;
+#pragma unroll
+    for (int h = 0; h < kIdxHeadsMax; ++h)
+        if (h < heads) s += fmaxf(acc[h], 0.f) * ws[h];
+    return s;
+}
 
 /// The indexer's scores of row t over the cells it sees: sum_h relu(q[t][h] . key[c]) w[t][h] wscale (llama.cpp's
 /// lightning indexer, its weights scaled first); rows that see no more than `top_k` cells skipped (they attend every
@@ -444,19 +466,9 @@ __global__ void __launch_bounds__(kScoreCells) k_scores(const float* q, const fl
     if (threadIdx.x < heads) ws[threadIdx.x] = w[(size_t) t * heads + threadIdx.x] * wscale;
     __syncthreads();
     for (int c = blockIdx.x * kScoreCells + threadIdx.x; c < n; c += gridDim.x * kScoreCells) {
-        const __half2* kr = reinterpret_cast<const __half2*>(keys + (size_t) c * kIdxDim);
-        float acc[kIdxHeadsMax] = {};
-        for (int d2 = 0; d2 < kIdxDim / 2; ++d2) {
-            const float2 kv = __half22float2(kr[d2]);
-#pragma unroll
-            for (int h = 0; h < kIdxHeadsMax; ++h)
-                if (h < heads) acc[h] += qs[h][2 * d2] * kv.x + qs[h][2 * d2 + 1] * kv.y;
-        }
-        float s = 0.f;
-#pragma unroll
-        for (int h = 0; h < kIdxHeadsMax; ++h)
-            if (h < heads) s += fmaxf(acc[h], 0.f) * ws[h];
-        scores[(size_t) blockIdx.y * ld + c] = s;
+        const __half* key = keys + (size_t) c * kIdxDim;
+        scores[(size_t) blockIdx.y * ld + c] =
+            heads == kNanoHeads ? index_score(key, qs, ws, kNanoHeads) : index_score(key, qs, ws, heads);
     }
 }
 
