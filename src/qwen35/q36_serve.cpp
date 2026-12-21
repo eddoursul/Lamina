@@ -5,7 +5,6 @@
 #include "lamina/core/peer_link.hpp"
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/core/warm_up.hpp"
-#include "lamina/platform/env.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "q36_engine.hpp"
 
@@ -1490,8 +1489,6 @@ int parse_args(int argc, char** argv, Args& o) {
 /// fits), each stage's buffers and experts, the adapters' scales a request starts with: 0, else the exit code
 /// with the reason on stderr
 int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
-    // every kernel loaded with the context, not in the first prompt
-    lamina::platform::set_env("CUDA_MODULE_LOADING", "EAGER", false);
     if (o.stage_gpus.empty()) {
         int cur = 0;
         CK(cudaGetDevice(&cur));
