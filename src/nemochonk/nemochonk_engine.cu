@@ -337,7 +337,7 @@ void Engine::part_body(int T, int heads) {
 }
 
 void Engine::picture_rows(float* rows, int T) {
-    if (map_on) nck::k_picture_rows<<<T, nck::kThreads, 0, st>>>(rows, d_img, d_map, (int) m->g.n_embd);
+    if (map_on) K::put_rows<<<T, nck::kThreads, 0, st>>>(rows, d_img, d_map, (int) m->g.n_embd);
 }
 
 void Engine::forward_part(int T, int heads) {
