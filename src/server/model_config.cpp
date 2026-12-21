@@ -33,6 +33,7 @@
 #include <map>
 #include <optional>
 #include <regex>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -183,7 +184,6 @@ void gemma4_facts(const GgufFile& f, ModelFacts& m) {
     m.draft_from = gemma4::last_card_from(g, true);
     m.one_card = gemma4::one_card(g);
     m.card_cell_bytes = (uint64_t) ((double) g.q_width(g.last_full()) * sizeof(float) * kGemma4PartsPerCell);
-    if (const TensorInfo* t = f.find("per_layer_token_embd.weight")) m.host_bytes = tensor_payload_bytes(*t);
 }
 
 /// NemoChonk's split facts: an attention layer's cell, a DeltaProduct layer's state, the indexer's scores, the
@@ -201,7 +201,14 @@ void nemochonk_facts(const GgufFile& f, ModelFacts& m, int64_t& n_layers) {
         (attn ? m.cell_bytes_fp16 : m.state_bytes) += b;
     }
     m.card_cell_bytes = nemochonk::card_cell_bytes(nemochonk::kScoreRowsMax);
-    if (const TensorInfo* t = f.find("token_embd.weight")) m.host_bytes = tensor_payload_bytes(*t);
+}
+
+/// The tensor the family's engine keeps in pinned RAM, a row a token read across the bus ("": none): Gemma 4's
+/// per-layer table, NemoChonk's embedding
+std::string_view host_tensor(ModelFamily f) {
+    if (f == ModelFamily::Gemma4) return "per_layer_token_embd.weight";
+    if (f == ModelFamily::NemoChonk) return "token_embd.weight";
+    return {};
 }
 
 }   // namespace
@@ -229,7 +236,9 @@ ModelFacts read_model(const std::string& path, bool table_apart) {
             else m.unsupported = check_architecture(f);
         }
         m.bytes += f.file_size();
+        const std::string_view host = host_tensor(model_family_from_arch(m.arch));   // (in any shard)
         for (const TensorInfo& t : f.tensors()) {
+            if (!host.empty() && t.name == host) m.host_bytes = tensor_payload_bytes(t);
             if (expert_tensor(t.name)) m.expert_bytes += tensor_payload_bytes(t);
             if (const int64_t found = block_layer(t.name); found >= 0) {
                 const size_t l = (size_t) found;

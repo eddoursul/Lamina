@@ -1038,6 +1038,21 @@ int main() {
         CHECK(out.find("  drafts: none (no MTP block in the model's file") != std::string::npos && st.empty());
     }
 
+    {   // the tensor an engine keeps in pinned RAM, read from a split file's later shard (unsloth's UD-Q8_K_XL of
+        // Mistral 5 Nano keeps its embedding in the second): Gemma 4's per-layer table, NemoChonk's embedding
+        const fs::path sd = dir / "split";
+        fs::create_directories(sd);
+        for (const auto& [arch, name] : {std::pair<std::string, std::string>{"gemma4", "per_layer_token_embd.weight"},
+                                         {"nemochonk", "token_embd.weight"}}) {
+            const fs::path shard1 = sd / (arch + "-00001-of-00002.gguf");
+            fixture::write(shard1, {fixture::str("general.architecture", arch), fixture::u16("split.count", 2)}, {});
+            fixture::write(sd / (arch + "-00002-of-00002.gguf"),
+                           {fixture::str("general.architecture", arch), fixture::u16("split.count", 2)},
+                           {{name, {256, 8}, lamina::GgmlType::F32, 1}});
+            CHECK(lamina::read_model(lamina::u8_str(shard1)).host_bytes == 256 * 8 * sizeof(float));
+        }
+    }
+
     {   // lamina check on Inkling 2: a made-up file's facts (no file: nothing beside it is found) on made-up cards
         lamina::ModelFacts ink;
         ink.path = (dir / "inkling" / "Inkling-test.gguf").string();
