@@ -113,9 +113,12 @@ template <class Take> void Engine::row_buffers(int T, int64_t ncells, Take& take
     take(scores, (size_t) held_score_rows(T) * (size_t) ncells);
     take(sel, t * g.idx_top_k);
     if (T <= kMaxT) return;
-    // a prompt chunk's: the router's split sums on the tensor cores, MMQ's images and the experts' rows
-    pr.gscr.bytes = K::gemm_scratch_bytes((int64_t) T, (int) g.n_expert);
+    // a prompt chunk's: the router's and the F16 / BF16 matrices' split sums on the tensor cores, those matrices'
+    // input in 16 bits, MMQ's images and the experts' rows
+    const int64_t widest = m->float_mats ? (int64_t) std::max({w.ff, (size_t) g.q_width(), H3 * g.ssm_qk()}) : 0;
+    pr.gscr.bytes = K::gemm_scratch_bytes((int64_t) T, std::max<int64_t>(g.n_expert, widest));
     take(pr.gscr.p, pr.gscr.bytes);
+    if (m->float_mats) take(pr.x16, t * w.in);
     if (!use_mmq) return;
     const size_t FE = w.ff_exp;
     take(pr.mq_x, std::max(MMQ::q8_bytes(T, (int64_t) w.in), MMQ::q8_bytes((int64_t) ne, (int64_t) LT)));

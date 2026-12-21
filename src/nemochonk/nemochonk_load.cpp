@@ -39,6 +39,20 @@ constexpr size_t kExpertAlign = 256;   // an expert blob's alignment
 
 bool is_experts(const std::string& n) { return n.ends_with("_exps.weight"); }
 
+/// Whether `f` has an F16 or BF16 matrix the products read (not the experts, nor what block() reads as floats: the
+/// router, the conv's taps, the hyper-connections' weights)
+bool has_float16_matrix(const lamina::GgufModel& f) {
+    for (size_t si = 0; si < f.size(); ++si)
+        for (const lamina::TensorInfo& t : f.shard(si).tensors()) {
+            const std::string& n = t.name;
+            if ((t.type == lamina::GgmlType::F16 || t.type == lamina::GgmlType::BF16) && t.rows() > 1 &&
+                !is_experts(n) && n.find("ffn_gate_inp") == std::string::npos &&
+                n.find("ssm_conv1d") == std::string::npos && n.find("hc_") == std::string::npos)
+                return true;
+        }
+    return false;
+}
+
 std::string gib_text(uint64_t bytes) {
     char b[32];
     std::snprintf(b, sizeof b, "%.2f", (double) bytes / (double) lamina::kGiB);
@@ -313,6 +327,7 @@ bool load(const std::string& path, Model& m, const Placement& where, const MtpSo
     std::unique_ptr<lamina::GgufModel> head;
     const lamina::GgufModel* mtp_file = mtp_source(gm, mtp, m.g, head, err);
     if (!err.empty()) return false;
+    m.float_mats = has_float16_matrix(gm) || (head && has_float16_matrix(*head));
     const bool own_mtp = mtp_file == &gm;
     const Geometry& g = m.g;
     if (!plan_stages(gm, mtp_file, m, where, err)) return false;
