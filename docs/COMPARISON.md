@@ -715,10 +715,36 @@ kernel: its rounding cannot be matched, and the KL is of that order.
 
 unsloth's UD-Q4_K_XL (its indexer's projections in F32; its MTP block in a file of its own, `mtp-*.gguf`, which the
 server takes from beside the model or `--drafter` names): the argmax 98.5% / 98.5% / 99.5% / 99.0%, mean KL 3.0e-3 / 2.5e-3 / 3.6e-4 /
-2.9e-3; thinking 85.7 tok/s without drafts, 117.2 with its MTP head (Q8_0), 2.04 tokens a pass. The repositories'
-smaller files (unsloth's UD-IQ2_XXS to UD-Q3_K_XL, AtomicChat's IQ1_S to Q3_K_M, ggml-org's Q2_K and MXFP4) pass
-`lamina check -m URL`, unsloth's and ggml-org's with their MTP heads; Q4_K_M and UD-Q8_K_XL (58-59 GB) are more than these three cards hold. The files' projectors
-(pixtral) are not read: Lamina's Mistral 5 Nano reads no pictures.
+2.9e-3; thinking 85.7 tok/s without drafts, 117.2 with its MTP head (Q8_0), 2.04 tokens a pass.
+
+The repositories' other files, measured on 2026-12-21 as above without drafts (the cards' clocks free): code, thinking,
+the edit (its 2.2K-token prompt), the 15.8K-token prompt and the generation after it, in tok/s. The files that hold
+less than the three cards' VRAM run on two of them (UD-IQ2_XXS, IQ2_S, IQ1_S: the 3090s). Q4_K_M and UD-Q8_K_XL (58
+GB) are more than the cards hold: Lamina keeps three layers' experts in pinned RAM (6.2 and 4.8 GiB), llama.cpp ten
+and six layers' on its CPU (`--n-cpu-moe`, the fewest that start).
+
+| File | Lamina | llama.cpp |
+|---|---|---|
+| unsloth's UD-IQ2_XXS | 117.7 / 112.1 / 107.4 (3,082) / 3,573 / 105.9 | 89.4 / 57.3 / 63.5 (1,269) / 1,623 / 90.7 |
+| unsloth's UD-IQ3_XXS | 96.4 / 93.3 / 91.0 (2,621) / 4,257 / 95.7 | 76.5 / 58.1 / 58.3 (1,356) / 1,552 / 83.9 |
+| AtomicChat's IQ1_S (uncensored) | 95.6 / 91.6 / 88.5 (3,220) / 3,726 / 87.5 | 45.9 / 44.1 / 76.9 (1,326) / 1,601 / 79.2 |
+| AtomicChat's IQ2_S | 120.8 / 114.7 / 110.0 (2,928) / 3,383 / 108.2 | 46.9 / 61.6 / 62.0 (1,216) / 1,558 / 87.6 |
+| AtomicChat's Q3_K_M | 73.5 / 59.0 / 64.5 (3,151) / 4,072 / 85.8 | 50.8 / 53.9 / 66.0 (1,302) / 1,533 / 88.4 |
+| AtomicChat's Q4_K_M | 62.0 / 35.2 / 36.2 (1,019) / 1,496 / 55.6 | 30.2 / 28.9 / 32.4 (222) / 275 / 44.8 |
+| unsloth's UD-Q8_K_XL | 45.5 / 32.7 / 33.7 (1,448) / 2,178 / 40.4 | 32.8 / 23.9 / 24.4 (439) / 522 / 34.3 |
+
+With the MTP heads of unsloth's repository (2 drafts; llama.cpp's 3): UD-IQ2_XXS 157.1 / 149.0 / 192.3 / 137.0 after
+the 15.8K prompt (llama.cpp 64.1 / 50.3 / 92.8 / 98.0), UD-IQ3_XXS 119.7 / 122.2 / 168.2 / 128.6 (94.5 / 44.6 / 92.8 /
+90.3). The smaller experts and those in RAM leave the cards idler between their parts of a token, and with free clocks
+the driver drops them further, the memory clocks a P-state (the 3090s' from 9,501 MHz to 5,001 while Q3_K_M thinks):
+locked (`clocks=`), Lamina's Q3_K_M thinks at 93.7 tok/s (free 60.4), Q4_K_M at 78.9 (free 31.1). Agreement with
+llama.cpp (the code prompt, thinking, the edit): the argmax 97.5-100% on every file, mean KL 2e-4 to 3e-3.
+
+Pictures, the BF16 projector on three pictures (363, 1,221 and 2,015 rows): Lamina's CPU encoder writes mtmd's rows
+byte for byte; its GPU encoder's against them cos 0.998 / 0.998 / 0.992 (mtmd's GPU 0.998 / 0.994; beside the model it
+ran out of memory on the third). unsloth's F16 projector on Lamina's GPU 0.998 / 0.998 / 0.994, ggml-org's Q8_0 0.988 /
+0.989 / 0.987 (mtmd's GPU 0.983 / 0.986 / 0.971). Lamina forced along llama.cpp's greedy answers about them, the
+pictures' rows the same: the argmax 98.0% / 99.0% / 99.5% of 200 positions, mean KL 1.7e-3 / 2.3e-3 / 2.0e-3.
 
 ## Features
 

@@ -113,7 +113,8 @@ The server builds a config for the file and says in its window what it took:
   slots; Qwen3.6-35B-A3B and Qwen3.8-27B the buffers a prompt's experts are streamed through where the experts do not
   all fit the GPUs, else VRAM they leave free (a layer split keeps the encoder's ~1 GB free on the main GPU); Inkling
   2 Mini VRAM its context leaves free for the loan from the start, or what its experts give up where they are in
-  RAM; Gemma 4 none (the encoder keeps VRAM of its own: [below](#gemma-4)); Mistral 5 Nano reads no pictures. A picture
+  RAM; Gemma 4 and Mistral 5 Nano none (the encoder keeps VRAM of its own: [Gemma 4](#gemma-4),
+  [Mistral 5 Nano](#mistral-5-nano)). A picture
   whose loan finds no memory is encoded on the CPU, on its logical cores (the log says so once). With batch slots
   (`--parallel`) the engine lends beside the requests that are generating, and after a prompt one of them is still
   reading. `--no-vision-lend`: the encoder keeps its VRAM (the
@@ -637,14 +638,23 @@ The engine runs Mistral 5 Nano Preview (GGUF architecture `nemochonk`: NemoChonk
 multi-query attention whose queries an indexer keeps to 2,048 cells, the others gated DeltaProduct; 512 experts a layer,
 10 used, read through a latent of 768) on a path of its own (`src/nemochonk`): the engine switches to it from the model
 file's header. lmstudio-community's MXFP4_MOE runs (46 GiB: MXFP4 experts, Q8_0 the rest, the MTP block in its second
-shard), and the files of unsloth's, AtomicChat's and ggml-org's repositories that the cards hold (unsloth's UD-Q4_K_XL,
-with F32 matrices, among them; `lamina check -m URL` says which fit). Its layers split over the fewest of the config's
+shard), its BF16 (the same experts, BF16 matrices), and the files of unsloth's, AtomicChat's and ggml-org's
+repositories from IQ1_S to UD-Q8_K_XL (with F32 or BF16 matrices among them). Its layers split over the fewest of the config's
 cards that hold them at the longest context they hold (the preset's cards: an RTX 3090, then `auto`), each card filled
 in turn, the last with the head; the embedding (0.8 GiB) stays in pinned RAM, a row a token read across the bus. A
 forward's rows go from card to card, and a prompt's chunks of 1,024 rows overlap on the cards (each card runs the next
 chunk while the one after it runs this one). The attention layers keep K, V and the indexer's keys, 10 KiB a token in
 FP16, the DeltaProduct layers a state of a fixed size: on three cards of 24, 24 and 16 GB, the last keeping 4 GiB free,
 the MXFP4_MOE holds 102,144 tokens without drafts.
+
+Where the cards do not hold a file at 32,768 tokens of context (or at `--max-context`), the routed experts of its last
+MoE layers stay in pinned RAM, mapped for the cards, as many layers as that takes: each window first copies the experts
+its rows chose across the card's link into a stage in VRAM (a prompt chunk's take nearly all of a layer's). On the
+three cards above, AtomicChat's Q4_K_M and unsloth's UD-Q8_K_XL (58 GB) keep three layers' experts in RAM; one RTX 5070
+Ti alone runs the MXFP4_MOE with 38 GiB of them there, at 37 tok/s. The cards wait on their links meanwhile, and
+without clock locks they drop to slower clocks: Q4_K_M thinks at 31 tok/s with the cards' clocks free and at 79 with
+`clocks=` ([COMPARISON.md](COMPARISON.md#mistral-5-nano)). With experts in RAM the model drafts only where asked
+(`--drafts-per-step`, `--drafter`): a window's drafts route to more experts, read across the links, than they save.
 
 Drafts come from the model's MTP block: the model file's own (lmstudio-community's), else a head file beside the model
 (`mtp-*.gguf`: unsloth's and ggml-org's repositories hold one; `--drafter FILE` names another). The block reads every
@@ -660,7 +670,17 @@ clocks drop between the parts: a card's `clocks=` locks them while a request run
 Its chat form is Mistral's: the server reads its thinking (`[THINK]`) as reasoning and its calls (`[TOOL_CALLS]`) as
 tool calls. It thinks at the template's levels of effort (`reasoning_effort` low, high, the default, or max); a request
 that turns thinking off gets low, as the template has no setting without it. The preset samples at temperature 1.0
-with min-p 0.005 (the model card). The files' projectors (pixtral) are not read: it reads no pictures.
+with min-p 0.005 (the model card).
+
+Pictures: the repositories' projectors (`mmproj-*.gguf`, Pixtral's tower: BF16 and F16 in unsloth's and
+lmstudio-community's, Q8_0 in ggml-org's) on the GPU or the CPU, the preset naming none (`--mmproj FILE` names one). A
+picture's rows go into the prompt's chunks like its text, `[IMG]` a row and `[IMG_END]` after them, at up to 1,540
+pixels on its longer side (3,025 tokens). The engine lends the encoder no VRAM: it keeps its own on its card, taken
+before the engine plans (the BF16 projector 3.6 GB, Q8_0 2.2 GB), so where the cards are full the encoder moves experts
+to RAM. On the three cards above the BF16 projector on the 16 GB card moves two layers' (thinking 85 tok/s -> 37), the
+Q8_0 one a layer's (75 tok/s); on the CPU it takes none, and a picture of 1,800-2,000 tokens takes 45-55 s there
+against 0.6 s on a GPU. The GPU encoder keeps the tower's matrices in BF16 (an F16 file's turned back to BF16,
+which holds its values) and rounds their inputs to BF16: its activations pass FP16's range.
 
 ## Updating
 

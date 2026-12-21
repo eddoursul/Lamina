@@ -67,8 +67,8 @@ concise command reference, and return here for defaults and trade-offs.
 | `--no-mmproj` | `vision` (`false`) | | No pictures. |
 | `--vision-gpu` | `vision.gpu` | on with `-m` | Run the image encoder on a GPU. `--no-vision-gpu` uses the CPU and is much slower. |
 | `--vision-cuda-device UUID` | `vision.cuda_device` | with `lend`, the engine's main GPU; else the card with the least VRAM that drives no display | The encoder's GPU (`nvidia-smi -L` lists the UUIDs). |
-| `--vision-lend` | `vision.lend` | on with `-m` (Gemma 4: off, its engine lends none) | Release the encoder's VRAM between pictures and borrow engine VRAM when needed. `--no-vision-lend` keeps 0.7-1.2 GB allocated and starts each image slightly sooner. |
-| `--vision-q8 mmq\|fp16` | `vision.q8` | `mmq` | Multiply a Q8_0 projector with quantized inputs (`mmq`) or FP16 inputs. FP16 is closer to the unquantized projector; answers measured the same. |
+| `--vision-lend` | `vision.lend` | on with `-m` (Gemma 4 and Mistral 5 Nano: off, their engines lend none) | Release the encoder's VRAM between pictures and borrow engine VRAM when needed. `--no-vision-lend` keeps 0.7-1.2 GB allocated and starts each image slightly sooner. |
+| `--vision-q8 mmq\|fp16` | `vision.q8` | `mmq` | Multiply a Q8_0 projector with quantized inputs (`mmq`) or FP16 inputs. FP16 is closer to the unquantized projector; answers measured the same. Pixtral's (Mistral 5 Nano's) ignore `fp16`: its activations pass FP16's range. |
 | `--vision-threads N` | `vision.threads` | with `-m`: the logical cores | The encoder's threads on the CPU. |
 | `--vision-max-tokens N` | `vision.max_tokens` | projector's limit; most presets 1,024; Gemma 4: 280 | Maximum tokens per picture. Larger images are scaled down; more tokens preserve detail but take longer. |
 | `--vision-min-tokens N` | `vision.min_tokens` | the projector's own | A picture's tokens at least. |
@@ -459,7 +459,7 @@ generates from token ids. `--serve` and `--vision` are the protocol used by the 
 | `--stop-eos`, `--eos-ids LIST` | Flash-Next | Stop at an end-of-turn token (`--serve` always does), or at these. |
 | `--temperature F`, `--top-p F`, `--top-k N`, `--min-p F`, `--seed N` | Flash-Next, Inkling 2 | Generate mode's sampling (greedy by default). |
 | `--spec-follow PATH` | Flash-Next, Qwen3.6, Qwen3.8-27B | Emit this continuation (token ids) and keep the drafts that match it, so that settings and builds compare on one text. |
-| `--force IDS`, `--dump-full-logits F`, `--emb FILE` | Qwen3.6, Qwen3.8-27B, Hy4-flash, Inkling 2, Gemma 4, Mistral 5 Nano (no `--emb`) | Run along these tokens, write every row's logits, take a picture's rows (parity runs against llama.cpp). |
+| `--force IDS`, `--dump-full-logits F`, `--emb FILE` | Qwen3.6, Qwen3.8-27B, Hy4-flash, Inkling 2, Gemma 4, Mistral 5 Nano | Run along these tokens, write every row's logits, take a picture's rows (parity runs against llama.cpp). |
 | `--bench-pp N`, `--bench-tg N` | Qwen3.6, Qwen3.8-27B | A prompt of N tokens read and N tokens generated, timed. |
 | `--no-graph` (`--no-token-graph`) | Qwen3.6, Qwen3.8-27B, Hy4-flash, Inkling 2, Gemma 4, Mistral 5 Nano (`--no-graph`) | Every kernel launched each step instead of the step's captured graph (slower). |
 | `--expert-slots N` | Qwen3.6 | With experts in RAM: N experts a layer in VRAM. |

@@ -202,7 +202,8 @@ With an image projector beside the model (or a config's `vision` section), OpenA
 `image` blocks (base64 data, http(s) URLs or file paths: [Local files and private
 addresses](#local-files-and-private-addresses)) go through the server's image encoder and reach the model as up
 to 1,024 tokens each in the presets (a 640x480 photo is ~300; Inkling 2 Mini's are not resized: a token a 40 x 40 px
-patch, up to 4,096; Gemma 4's 70 to 280 tokens, as its processor sizes them: [SETUP.md](SETUP.md#gemma-4)). JPEG, PNG, BMP, GIF and WebP (libwebp's decoder, built in) are read as they are, an animated
+patch, up to 4,096; Gemma 4's 70 to 280 tokens, as its processor sizes them: [SETUP.md](SETUP.md#gemma-4); Mistral 5
+Nano's up to 3,025, its preset naming no projector: `--mmproj FILE`, [SETUP.md](SETUP.md#mistral-5-nano)). JPEG, PNG, BMP, GIF and WebP (libwebp's decoder, built in) are read as they are, an animated
 GIF's, PNG's or WebP's first frame. TIFF, AVIF, HEIF and other formats are converted first: under Windows by its own
 decoders, and where those do not read one (and on other systems) by ffmpeg, the one that reads videos
 ([Videos](#videos)); a HEIF's or AVIF's grid of tiles (as phones' HEIF photos are) needs ffmpeg 8.1 or newer, which
