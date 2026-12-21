@@ -11,6 +11,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cfloat>
 #include <cstdint>
 
 namespace lamina::kernels {
@@ -22,7 +23,7 @@ constexpr int kRoutePer = 32;      // k_route_w's candidates a lane: n_expert <=
 /// The router of T rows, a warp a row (grid ceil(T / 8) of kRouteBlock, n_expert <= 32 kRoutePer, k <= 32): p =
 /// sigmoid(logit); the top k of p + bias (`bias_on_logits`: of logit + bias; ties: the lower expert), k rounds of a
 /// warp-wide pick, each lane holding n_expert / 32 of the candidates; their p normalized by their sum (clamped to
-/// 2^-14 from below) when `norm`, then times `scale`, in pick order
+/// 2^-14 from below) when `norm`, then times `scale`, in pick order; a NaN score picked after every other
 __global__ void __launch_bounds__(kRouteBlock) k_route_w(const float* logits, const float* bias, int n_expert, int k,
                                                          bool norm, float scale, int T, int32_t* ids, float* w,
                                                          bool bias_on_logits = false) {
@@ -39,7 +40,9 @@ __global__ void __launch_bounds__(kRouteBlock) k_route_w(const float* logits, co
         if (i < per && e < n_expert) {
             const float p = sigmoid_fast(lg[e]);
             prob[i] = p;
-            sel[i] = (bias_on_logits ? lg[e] : p) + (bias ? bias[e] : 0.f);
+            // (a NaN score the lowest of all, not none: the picks stay experts; its weight carries the NaN on)
+            const float v = (bias_on_logits ? lg[e] : p) + (bias ? bias[e] : 0.f);
+            sel[i] = isnan(v) ? -FLT_MAX : v;
         } else {
             prob[i] = 0.f;
             sel[i] = -INFINITY;
