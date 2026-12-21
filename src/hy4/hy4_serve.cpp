@@ -624,8 +624,8 @@ int configure(Engine& E, Model& m, const Args& o) {
     if (!o.adapt) E.move_at_start = E.move_budget = 0;
     E.tier_doorbell = o.tier_doorbell;
     if (o.lookup > 0)
-        E.sfx =
-            std::make_unique<lamina::spec::SuffixDrafter>(o.lookup, 32, (size_t) std::max<int64_t>(4096, o.max_ctx));
+        E.sfx = std::make_unique<lamina::spec::SuffixDrafter>(
+            lamina::spec::SuffixDrafter::for_context(o.lookup, o.max_ctx));
     E.vision = o.vision || !o.gen.emb.empty();
     if (E.vision && m.image_pad < 0) {
         std::fprintf(stderr,

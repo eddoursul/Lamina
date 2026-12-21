@@ -1632,7 +1632,8 @@ void start(Args& o, const Model& m, std::vector<std::unique_ptr<Engine>>& stages
         S->draft_min_p = o.spec_min_p;
     }
     if (o.spec_lookup > 0)   // (the first stage's: its requests' loop drafts)
-        E.sfx = std::make_unique<lamina::spec::SuffixDrafter>(o.spec_lookup, 32, (size_t) std::max(4096, o.ctx));
+        E.sfx = std::make_unique<lamina::spec::SuffixDrafter>(
+            lamina::spec::SuffixDrafter::for_context(o.spec_lookup, o.ctx));
     E.bmtp = o.batch_mtp && E.n_sess > 1 && E.mtp_d > 0;
     if (o.batch_mtp && !E.bmtp)
         std::fprintf(stderr, "lamina: --batch-mtp needs --batch N (2 or more) and --drafts-per-step N: ignored\n");

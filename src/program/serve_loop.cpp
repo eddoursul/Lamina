@@ -266,7 +266,8 @@ int ServeLoop::start() {
                      ple_table.ram_ready() ? "in RAM" : "its rows stay on the SSD");
     }
     serve_print("READY %lld stop\n", (long long) rv.max_context);   // "stop": this engine honours STOP
-    lookup.emplace(o.spec_lookup, 32, o.spec_lookup > 0 ? (size_t) rv.max_context + 16 : 16);
+    lookup.emplace(o.spec_lookup, lamina::spec::SuffixDrafter::kMaxMatch,
+                   o.spec_lookup > 0 ? (size_t) rv.max_context + 16 : 16);
     return 0;
 }
 

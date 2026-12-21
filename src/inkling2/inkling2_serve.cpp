@@ -62,7 +62,7 @@ struct Drafts {
     void init(int lookup_min, int64_t ctx) {
         lookup = lookup_min;
         if (lookup > 0)
-            sfx = std::make_unique<lamina::spec::SuffixDrafter>(lookup, 32, (size_t) std::max<int64_t>(4096, ctx));
+            sfx = std::make_unique<lamina::spec::SuffixDrafter>(lamina::spec::SuffixDrafter::for_context(lookup, ctx));
     }
     long long blocks0 = 0;
     double ms0 = 0;
@@ -85,10 +85,8 @@ struct Drafts {
         }
         if (n <= 0) return out;
         if (sfx) {
-            sfx->sync(seq.data(), seq.size(), sfx_ok);   // (seq's tokens before sfx_ok are the ones it was given)
-            sfx->append(x);                              // not in the state yet: the next call takes it out
             out.resize((size_t) n);
-            out.resize((size_t) std::max(0, sfx->propose(n, out.data())));
+            out.resize((size_t) std::max(0, sfx->propose_after(seq.data(), seq.size(), sfx_ok, x, n, out.data())));
             if (!out.empty()) {
                 ++drafted;
                 ++looked;
