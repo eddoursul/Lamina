@@ -2,7 +2,8 @@
 // engine's load and lamina check) on synthetic GGUFs, no model and no GPU: a small MoE file at the head widths the
 // path's kernels are built for passes, one whose full layers' heads are another width is refused, naming the limit;
 // the kernels' other limits (experts, picks, query heads a K/V head) on geometries alone; a drafter whose matrices the
-// products take passes, one with a matrix in F32 is refused, naming it; the routed experts' formats taken and refused.
+// products take passes, one with a matrix in F32 too (the products' F32 kernels); the routed experts' formats taken and
+// refused.
 // The geometry (lamina/gemma4/geometry.hpp): the shared K/V layers' cells, per-layer keys of one number or an array
 // (another count refused), the drafter's fit to the model (draft_fits), the shared layers' rules.
 #include "gguf_fixture.hpp"
@@ -92,7 +93,7 @@ struct Exps {
 };
 
 /// A table's tensors but the optional ones: 2-D ones `mat`, the experts `exps`, the rest F32; `f32` (a name, or
-/// empty) F32, which the products do not take
+/// empty) F32
 std::vector<fixture::Tensor> tensors_of(const std::vector<lamina::TensorWant>& want, uint32_t mat,
                                         const std::string& f32 = "", const Exps& exps = {}) {
     std::vector<fixture::Tensor> ts;
@@ -225,8 +226,8 @@ int main() {
         const std::string ok = drafter_problem(dir.path / "mtp.gguf", Dims{}, g, "");
         check(ok.empty(), "a drafter of Q8_0 matrices passes" + (ok.empty() ? "" : " (" + ok + ")"));
         const std::string e = drafter_problem(dir.path / "mtp-f32.gguf", Dims{}, g, "blk.0.ffn_down.weight");
-        check(e.find("blk.0.ffn_down.weight") != std::string::npos,
-              "a drafter's layer matrix in F32: refused (" + e + ")");
+        check(e.empty(), "a drafter's layer matrix in F32: taken (the card products' F32 kernels)" +
+                             (e.empty() ? "" : " (" + e + ")"));
     }
     {   // the routed experts' formats: BF16 gate/up and down both, or a pair the expert kernels read at the geometry
         // (MXFP4's FP4 activations among them); NVFP4 (its activations need row scales), BF16 beside another format and
