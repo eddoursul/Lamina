@@ -1,10 +1,11 @@
 // tests/core/nemochonk_file_check_test.cpp - NemoChonk's file check (nemochonk_file_problem: the engine's load and
 // lamina check) on synthetic GGUFs, no model and no GPU: a small file of a dense layer, an attention layer, a
 // DeltaProduct layer and the MTP block at the sizes the path's kernels are built for passes, with MXFP4 or Q8_0
-// experts (the unread MTP block's of any format); refused, naming what: BF16 experts, an F32 matrix on the products,
-// a missing tensor, attention heads of another width (the kernels' limit), a convolution of another width
-// (llama.cpp's checks), an MTP block without attention. The geometry (lamina/nemochonk/geometry.hpp) and the split's
-// facts (lamina/nemochonk/split.hpp): a cell's bytes, a DeltaProduct layer's state, the indexer's score rows.
+// experts (the unread MTP block's of any format), an F32 matrix on the products (unsloth's indexer projections);
+// refused, naming what: BF16 experts, a missing tensor, attention heads of another width (the kernels' limit), a
+// convolution of another width (llama.cpp's checks), an MTP block without attention. The geometry
+// (lamina/nemochonk/geometry.hpp) and the split's facts (lamina/nemochonk/split.hpp): a cell's bytes, a DeltaProduct
+// layer's state, the indexer's score rows.
 #include "gguf_fixture.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -172,8 +173,7 @@ int main() {
           "BF16 experts in the MTP block alone: taken (unread)");
     Formats f32;
     f32.f32_matrix = "blk.1.attn_q.weight";
-    check(has(problem(dir.path, "f32", Dims{}, f32), "blk.1.attn_q.weight is F32"),
-          "an F32 matrix on the products: refused, named");
+    check(problem(dir.path, "f32", Dims{}, f32).empty(), "an F32 matrix on the products: taken");
     Formats gap;
     gap.missing = "blk.2.ssm_beta.weight";
     check(has(problem(dir.path, "gap", Dims{}, gap), "blk.2.ssm_beta.weight"), "a missing tensor: refused, named");
