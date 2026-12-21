@@ -1157,6 +1157,8 @@ void ModelReport::nemochonk() {
         p.last_cell = on ? (double) *std::max_element(m.layer_cell_bytes.begin(), m.layer_cell_bytes.end()) : 0.0;
     };
     with_drafts(drafts);
+    read_kept();   // (the cards' reserves and the encoder's VRAM before the RAM plan, as the split's after it)
+    read_encoder(false);
     uint64_t ram = nemochonk_ram(p);
     // (with experts in RAM the engine drafts only where asked: their window's reads cost more than drafts save)
     const bool asked = EngineArgs(pa).has("--drafts-per-step") || !drafter_arg(engine_args(c)).empty();

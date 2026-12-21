@@ -1057,6 +1057,13 @@ int main() {
         CHECK(out.find("  drafts: none (with experts in RAM") != std::string::npos && st.empty());
         out = report(big, {"--drafts-per-step", "2"}, st);
         CHECK(out.find("  drafts: the file's MTP block, up to 2 a window") != std::string::npos && st.empty());
+        // the RAM plan at the cards' reserves: a card's reserve= leaves it less room, more layers' experts in RAM
+        const json reserved{{"model", big.path},
+                            {"gpu", json::array({{{"id", "GPU-a"}, {"reserve", "12G"}}, "GPU-b"})},
+                            {"args", json::array()},
+                            {"vision", false}};
+        out = report_lines(reserved, two, big, 100ull << 30, &st);
+        CHECK(out.find("the experts of layers") != std::string::npos && st.empty());
     }
 
     {   // the tensor an engine keeps in pinned RAM, read from a split file's later shard (unsloth's UD-Q8_K_XL of
