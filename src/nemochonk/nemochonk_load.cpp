@@ -273,9 +273,9 @@ SplitBytes split_bytes(const lamina::GgufModel& gm, const lamina::GgufModel* mtp
                 if (lamina::block_layer(t.name) >= 0) b.last += lamina::tensor_payload_bytes(t);
         b.mtp_cell = cell_bytes(m.g);
         b.last += mtp_buffer_bytes(m.g.n_embd, b.chunk);
-        for (size_t l = Engine::window_slots(m.g, b.chunk); l < b.weights.size(); ++l)
-            if (!m.g.attn((int64_t) l)) b.weights[l] += gdp_window_bytes(m.g);
     }
+    for (size_t l = Engine::window_slots(m.g, b.chunk); l < b.weights.size(); ++l)   // (the verify windows' inputs)
+        if (!m.g.attn((int64_t) l)) b.weights[l] += gdp_window_bytes(m.g);
     for (size_t i = 0; i < devs.size(); ++i) {
         CK(cudaSetDevice(devs[i]));
         size_t fr = 0, tot = 0;

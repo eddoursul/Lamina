@@ -206,19 +206,17 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         rmax = dzero<int32_t>(1);
     });
     // the context: --max-context's, else what each card's free VRAM above its reserve and its rows' buffers holds
-    // (the drafts': the MTP block's buffers, the verify windows' inputs)
+    // (the verify windows' inputs, the MTP block's or the prompt lookup's; the drafts' buffers)
     std::vector<uint64_t> keep = reserve;
     each_card([&](int s) {
         lamina::core::CountBytes c;
         row_buffers(tmax, 0, c);
         keep[(size_t) s] += c.bytes + kCardSlack + ram_stage_bytes(g, ram_blob(s));
     });
-    const size_t slots = mtp() ? window_slots(g, tmax) : 0;
-    if (mtp()) {
-        keep.back() += mtp_buffer_bytes(g.n_embd, tmax);
-        for (size_t li = slots; li < m->layers.size(); ++li)
-            if (!m->layers[li].attn) keep[(size_t) m->stages.of((int64_t) li)] += gdp_window_bytes(g);
-    }
+    const size_t slots = window_slots(g, tmax);
+    if (mtp()) keep.back() += mtp_buffer_bytes(g.n_embd, tmax);
+    for (size_t li = slots; li < m->layers.size(); ++li)
+        if (!m->layers[li].attn) keep[(size_t) m->stages.of((int64_t) li)] += gdp_window_bytes(g);
     if (max_ctx <= 0) max_ctx = fitting_context(*this, keep);
     ctx = std::max<int64_t>(kCellGrain, (std::min(max_ctx, g.n_ctx) + kCellGrain - 1) / kCellGrain * kCellGrain);
     score_rows = held_score_rows(tmax);
@@ -230,10 +228,10 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         if (use_mmq) MMQ::iota(ident, ident_rows, st);   // (after ident's zeros: dzero's landed)
     });
     // each attention block's cells (the MTP block's last) and each DeltaProduct layer's state on its card, its
-    // verify windows' inputs where the MTP block drafts
+    // verify windows' inputs
     cells.resize(m->layers.size() + (mtp() ? 1 : 0));
     states.resize(m->layers.size());
-    wins.resize(mtp() ? m->layers.size() : 0);
+    wins.resize(m->layers.size());
     for (size_t li = 0; li < cells.size(); ++li) {
         use_card(cells_card(li));
         if (li == m->layers.size() || m->layers[li].attn) {
@@ -246,7 +244,6 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         GdpState& s = states[li];
         s.s = dzero<float>((size_t) g.ssm_heads * g.ssm_state * g.ssm_v());
         s.conv = dzero<float>((size_t) (g.ssm_conv - 1) * g.ssm_channels());
-        if (!mtp()) continue;
         const size_t count = gdp_window_bytes(g) / sizeof(float);
         wins[li] = gdp_window(g, li < slots ? static_cast<float*>(mq_hq) + li * count : dzero<float>(count));
     }
@@ -437,6 +434,7 @@ void Engine::keep_rows(const std::vector<int32_t>& win, int n) {
     commit(n);   // (the last card current after)
     seq.insert(seq.end(), win.begin(), win.begin() + n);
     advance(n);
+    if (!mtp()) return;
     // the MTP block's rows of the kept drafts: their tokens, the trunk's outputs of the rows before them, and the
     // last kept row's (the next row's)
     unread.assign(win.begin() + 1, win.begin() + n);

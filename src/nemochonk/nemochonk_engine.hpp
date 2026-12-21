@@ -276,7 +276,7 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
         return w;
     }
     /// After a window: its first n rows kept (the DeltaProduct states take them, the position moves past them), the
-    /// MTP block's rows of them pending (mtp_settle, or the next draft's first forward)
+    /// MTP block's rows of them pending where it drafts (mtp_settle, or the next draft's first forward)
     void keep_rows(const std::vector<int32_t>& win, int n);
 
     // ---- sampling (the last card's)
