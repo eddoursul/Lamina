@@ -209,11 +209,18 @@ struct SplitBytes {
         for (const uint64_t b : room) r.push_back(b > buffers ? b - buffers : 0);
         return r;
     }
+    /// The window's stage layer l's card takes where its experts stay in RAM
+    uint64_t stage_of(size_t l) const {
+        return ram[l] ? ram_stage_bytes(m->g, experts[l] / (uint64_t) m->g.n_expert) : 0;
+    }
     /// The planner's split at `cells` where each of its cards holds its layers (overflow), else none
     std::vector<int> split_at(int64_t cells) const {
-        // (the head's card takes a layer at least)
-        std::vector<int> ends =
-            lamina::core::split_stages(cost_at(cells), room_at(cells), last_at(cells), (int) weights.size() - 1);
+        // (the head's card takes a layer at least.) The layers in RAM are the last MoE ones, so the last card's share
+        // counts their stage: left out, the split fills that card to its room and the stage then overflows it.
+        uint64_t stage = 0;
+        for (size_t l = 0; l < ram.size(); ++l) stage = std::max(stage, stage_of(l));
+        std::vector<int> ends = lamina::core::split_stages(cost_at(cells), room_at(cells), last_at(cells) + stage,
+                                                           (int) weights.size() - 1);
         return !ends.empty() && overflow(ends, cells) < 0 ? ends : std::vector<int>{};
     }
     /// The first of the stages `ends` whose card does not hold its layers at `cells` (and a window's stage where any
@@ -225,8 +232,7 @@ struct SplitBytes {
             uint64_t need = s + 1 == ends.size() ? last_at(cells) : 0, stage = 0;
             for (int l = lo; l < ends[s]; ++l) {
                 need += c[(size_t) l];
-                if (ram[(size_t) l])
-                    stage = std::max(stage, ram_stage_bytes(m->g, experts[(size_t) l] / (uint64_t) m->g.n_expert));
+                stage = std::max(stage, stage_of((size_t) l));
             }
             if (need + stage > r[s]) return (int) s;
             lo = ends[s];
