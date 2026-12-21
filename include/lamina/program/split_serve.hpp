@@ -3,8 +3,8 @@
 // cache over the engine's state (SplitCache) and the engine protocol's loop (SplitServe). Header-only: templates over
 // the path's Engine, which provides
 //   kFamily, kWindow (a decode or verify window's rows), kRewind (cells its state goes back without a checkpoint),
-//   kDrafts (it drafts: drafted() and Window), kPictures (it reads pictures: vision, img), kWholePictures (a
-//   picture's rows in one forward: they see each other);
+//   kDrafts (it verifies windows of drafts: verify() and Window; its drafter's chain draft(), none without one),
+//   kPictures (it reads pictures: vision, img), kWholePictures (a picture's rows in one forward: they see each other);
 //   m (its Model: g.n_vocab, end_ids, image_pad), ctx, tmax, pos, seq, st, logits, drafts, logit_bias,
 //   logits_held, held_logits, end_logits;
 //   reset(), feed(), host_logits(), pick_next(), step(), state_bytes(), state_out(), state_in(), states_copy() (the
@@ -23,6 +23,7 @@
 #include "lamina/program/sampling.hpp"
 #include "lamina/program/serve_io.hpp"
 #include "lamina/program/serve_protocol.hpp"
+#include "lamina/spec/suffix_drafter.hpp"
 
 #include <cuda_runtime.h>
 
@@ -112,19 +113,72 @@ struct SplitArgs {
     }
 };
 
+/// The drafts' flags beside the drafter's own: prompt lookup's shortest match (--spec-lookup, 0: none) and the
+/// drafter's floor (--spec-min-p: its chain ends where the drafts' joint probability under its head falls below it)
+struct DraftArgs {
+    static constexpr int kLookupMin = 16;   // (matches of 8 tokens drafted wrongly on thinking text, of 16 never)
+    int lookup = kLookupMin;
+    template <class Next> bool parse(const std::string& a, Next next) {
+        if (a == "--spec-lookup") lookup = std::max(0, std::atoi(next()));
+        else return false;
+        return true;
+    }
+};
+
+/// Prompt lookup (lamina/spec/suffix_drafter.hpp): where the text's last N tokens or more occurred before, the tokens
+/// that followed them there are a window's drafts
+struct Lookup {
+    std::optional<lamina::spec::SuffixDrafter> sfx;   // (none: off)
+    size_t ok = 0;                                    // its history is the state's tokens, the first `ok` of them right
+    Lookup(int min_match, int64_t ctx) {
+        if (min_match > 0) sfx.emplace(lamina::spec::SuffixDrafter::for_context(min_match, ctx));
+    }
+    /// Up to n drafts after x, which follows `seq` (the state's tokens)
+    std::vector<int32_t> propose(const std::vector<int32_t>& seq, int32_t x, int n) {
+        std::vector<int32_t> out((size_t) n);
+        out.resize((size_t) std::max(0, sfx->propose_after(seq.data(), seq.size(), ok, x, n, out.data())));
+        return out;
+    }
+    /// The state's tokens are another text from `from` on (a request's start)
+    void rewound(size_t from) { ok = std::min(ok, from); }
+    /// This, or null where it is off
+    Lookup* used() { return sfx ? this : nullptr; }
+};
+
 // ------------------------------------------------------------------------------------------------ an answer
 struct Answered {
     long long windows = 0, offered = 0, kept = 0;
+    long long looked = 0;   // windows of the prompt lookup's drafts
     bool nonfinite = false;
 };
+/// The request line's note of the windows the prompt lookup drafted ("" for none)
+inline std::string looked_tail(long long looked) {
+    return looked > 0 ? " (" + std::to_string(looked) + " windows from the prompt lookup)" : std::string();
+}
+/// A window's drafts after x, `room` at most: the lookup's where it has at least as many as the drafter's chain may
+/// give (the drafter reads x alone then: draft(x, 0)), else the chain's
+template <class E>
+std::vector<int32_t> window_drafts(E& e, int32_t x, int room, int n_drafts, Lookup* lookup, Answered& a) {
+    const int chain = std::min(n_drafts, room);
+    if (lookup != nullptr && room > 0) {
+        std::vector<int32_t> d = lookup->propose(e.seq, x, room);
+        if (!d.empty() && (int) d.size() >= chain) {
+            if (n_drafts > 0) (void) e.draft(x, 0);
+            ++a.looked;
+            return d;
+        }
+    }
+    return n_drafts > 0 ? e.draft(x, chain) : std::vector<int32_t>();
+}
 /// An answer's tokens from x, the token after the prompt (decided, not processed), up to max_new: each appended to
 /// `hist` (the penalties' history, the drafts' tail) and passed to emit(t, row), its logits' row (false: the answer
-/// ends after it).  With n_drafts > 0 (an engine that drafts) in drafted windows by the chain `sp`, else a forward a
-/// token (forced[i] through the model in the i-th token's place where given), the next token pick(); a non-finite
-/// pick ends it.
+/// ends after it).  In windows of drafts (window_drafts) by the chain `sp` where the engine drafts (n_drafts > 0) or
+/// the lookup (null: none) has drafts, else a forward a token (forced[i] through the model in the i-th token's place
+/// where given), the next token pick(); a non-finite pick ends it.
 template <class E, class Emit, class Pick>
-Answered answer(E& e, int32_t x, long long max_new, int n_drafts, const lamina::kernels::SamplerParams& sp,
-                std::vector<int32_t>& hist, const std::vector<int32_t>& forced, Emit emit, Pick pick) {
+Answered answer(E& e, int32_t x, long long max_new, int n_drafts, Lookup* lookup,
+                const lamina::kernels::SamplerParams& sp, std::vector<int32_t>& hist,
+                const std::vector<int32_t>& forced, Emit emit, Pick pick) {
     Answered a;
     long long emitted = 0;
     int row = 0;   // x's logits row
@@ -137,21 +191,25 @@ Answered answer(E& e, int32_t x, long long max_new, int n_drafts, const lamina::
         ++emitted;
         if (!emit(x, row)) return a;
         if constexpr (E::kDrafts) {
-            if (n_drafts > 0) {
-                const int n = (int) std::min<long long>(n_drafts, max_new - emitted);
-                bool going = true;
-                const auto w = e.drafted(x, n, sp, hist.data(), (int64_t) hist.size() - 1, [&](int32_t t, int k) {
-                    hist.push_back(t);
-                    ++emitted;
-                    return going = emit(t, k);
-                });
-                ++a.windows;
-                a.offered += (long long) w.drafts.size();
-                a.kept += w.kept;
-                if (!going) return a;
-                x = w.next;
-                row = w.kept;
-                continue;
+            if (n_drafts > 0 || lookup != nullptr) {
+                const int room = (int) std::min<long long>(E::kWindow - 1, max_new - emitted);
+                const std::vector<int32_t> drafts = window_drafts(e, x, room, n_drafts, lookup, a);
+                if (n_drafts > 0 || !drafts.empty()) {
+                    bool going = true;
+                    const auto w =
+                        e.verify(x, drafts, sp, hist.data(), (int64_t) hist.size() - 1, [&](int32_t t, int k) {
+                            hist.push_back(t);
+                            ++emitted;
+                            return going = emit(t, k);
+                        });
+                    ++a.windows;
+                    a.offered += (long long) drafts.size();
+                    a.kept += w.kept;
+                    if (!going) return a;
+                    x = w.next;
+                    row = w.kept;
+                    continue;
+                }
             }
         }
         const size_t i = (size_t) emitted - 1;
@@ -159,6 +217,86 @@ Answered answer(E& e, int32_t x, long long max_new, int n_drafts, const lamina::
         x = pick();
         row = 0;
     }
+}
+
+/// "" where each picture's rows fit a prompt chunk (they see each other in one forward), else why not
+template <class E> std::string picture_fits(const E& e, const ImageCells& ir) {
+    for (const auto& pc : ir.pictures)
+        if (pc.n > e.tmax)
+            return "a picture of " + std::to_string(pc.n) + " rows is more than a prompt chunk's " +
+                   std::to_string(e.tmax) + ": --prefill " + std::to_string(pc.n) + " or more takes it";
+    return {};
+}
+
+/// The pictures of `emb` (a file of the encoder's rows: serve_io.hpp's record) in the pad cells of `ids` into `ir`:
+/// "" or why not (an engine of kWholePictures: a picture a prompt chunk does not hold)
+template <class E>
+std::string prompt_pictures(const E& e, const std::string& emb, std::vector<int32_t>& ids,
+                            const std::vector<uint64_t>& keys, ImageCells& ir) {
+    std::string bad = image_cells(emb, ids, {e.m->image_pad}, e.m->g.n_embd, keys, ir);
+    if (bad.empty() && E::kWholePictures) bad = picture_fits(e, ir);
+    return bad;
+}
+
+// ------------------------------------------------------------------------------------------------ generate mode
+/// Generate mode: --tokens read, --n tokens greedy (--force's ids fed in their place; otherwise windows of the
+/// drafter's or the prompt lookup's drafts), the full logits (--dump-full-logits) and the run's numbers
+template <class E> int generate(E& e, const GenModeArgs& gen, const DraftArgs& da) {
+    std::vector<int32_t> prompt, forced;
+    int n_gen = gen.n_gen;
+    if (const std::string bad =
+            gen_inputs(gen.tokens, gen.force, e.m->g.n_vocab, e.ctx - E::kWindow, prompt, forced, n_gen);
+        !bad.empty()) {
+        std::fprintf(stderr, "lamina: %s\n", bad.c_str());
+        return 2;
+    }
+    ImageCells ir;
+    if (!gen.emb.empty()) {
+        if (const std::string bad = prompt_pictures(e, gen.emb, prompt, {}, ir); !bad.empty()) {
+            std::fprintf(stderr, "lamina: --emb: %s\n", bad.c_str());
+            return 2;
+        }
+        e.img = &ir;
+    }
+    FILE* ff = gen.dump_full.empty() ? nullptr : std::fopen(gen.dump_full.c_str(), "wb");
+    const auto t0 = std::chrono::steady_clock::now();
+    e.feed(prompt.data(), (int64_t) prompt.size());
+    e.img = nullptr;
+    std::vector<float> lg;
+    e.host_logits(0, lg);
+    const double pp_ms = lamina::core::ms_since(t0);
+    const auto t1 = std::chrono::steady_clock::now();
+    std::vector<int32_t> out, hist = penalty_history(prompt);
+    auto emit = [&](int32_t t, int row) {
+        out.push_back(t);
+        if (ff) {
+            e.host_logits(row, lg);
+            std::fwrite(lg.data(), 4, lg.size(), ff);
+        }
+        return (int) out.size() < n_gen;
+    };
+    auto greedy_pick = [&] {
+        int32_t x = -1;
+        e.host_picks(1, &x);
+        return x;
+    };
+    Lookup lookup(forced.empty() ? da.lookup : 0, e.ctx);
+    Answered a;
+    if (n_gen > 0)
+        a = answer(e, greedy_pick(), n_gen, forced.empty() ? e.drafts : 0, lookup.used(), sampler_params({}), hist,
+                   forced, emit, greedy_pick);
+    const double tg_ms = lamina::core::ms_since(t1);
+    if (ff) std::fclose(ff);
+    if (a.windows > 0)
+        std::fprintf(stderr,
+                     "lamina: %lld windows (%lld from the prompt lookup), %lld drafts offered, %lld kept (%.1f%%), "
+                     "%.2f tokens a window\n",
+                     a.windows, a.looked, a.offered, a.kept,
+                     a.offered > 0 ? 100.0 * (double) a.kept / (double) a.offered : 0.0,
+                     (double) out.size() / (double) a.windows);
+    print_gen(out);
+    print_gen_times(prompt.size(), pp_ms, out.size(), tg_ms);
+    return 0;
 }
 
 // ------------------------------------------------------------------------------------------------ serve
@@ -204,25 +342,6 @@ protected:
     }
 };
 
-/// "" where each picture's rows fit a prompt chunk (they see each other in one forward), else why not
-template <class E> std::string picture_fits(const E& e, const ImageCells& ir) {
-    for (const auto& pc : ir.pictures)
-        if (pc.n > e.tmax)
-            return "a picture of " + std::to_string(pc.n) + " rows is more than a prompt chunk's " +
-                   std::to_string(e.tmax) + ": --prefill " + std::to_string(pc.n) + " or more takes it";
-    return {};
-}
-
-/// The pictures of `emb` (a file of the encoder's rows: serve_io.hpp's record) in the pad cells of `ids` into `ir`:
-/// "" or why not (an engine of kWholePictures: a picture a prompt chunk does not hold)
-template <class E>
-std::string prompt_pictures(const E& e, const std::string& emb, std::vector<int32_t>& ids,
-                            const std::vector<uint64_t>& keys, ImageCells& ir) {
-    std::string bad = image_cells(emb, ids, {e.m->image_pad}, e.m->g.n_embd, keys, ir);
-    if (bad.empty() && E::kWholePictures) bad = picture_fits(e, ir);
-    return bad;
-}
-
 /// lamina's engine protocol, one request at a time: GEN <max_new> [key=value ...] <ids>, or with --vision GENI
 /// <max_new> [keys] <file> <ids> -> RESUME (the tokens the state already held), PP lines while the prompt is read, a T
 /// line a token, DONE; STOP ends a request at its next step, QUIT the loop.
@@ -235,8 +354,10 @@ template <class E> struct SplitServe {
     lamina::core::GpuClocks* clocks = nullptr;     // the cards' locks, held while a request runs (null: none) ...
     double clocks_hold = SplitArgs::kClocksHold;   // ... and this long after
     lamina::core::WarmUp* warm = nullptr;          // the cards' warm-up after a pause (null: none)
+    Lookup lookup;
 
-    SplitServe(E& engine, const lamina::core::CacheOptions& co) : e(engine), copt(co) {
+    SplitServe(E& engine, const lamina::core::CacheOptions& co, const DraftArgs& da)
+        : e(engine), copt(co), lookup(da.lookup, engine.ctx) {
         if (copt.chain <= 0) {
             lamina::core::log_cache_off();
             return;
@@ -260,7 +381,7 @@ template <class E> struct SplitServe {
         std::vector<float> lg;
         int64_t fresh = 0, noted = 0;
         double prompt_ms = 0, decode_ms = 0;
-        long long produced = 0, offered = 0, kept = 0;
+        long long produced = 0, offered = 0, kept = 0, looked = 0;
         const char* finish = proto::kFinishLength;
     };
 
@@ -327,6 +448,7 @@ template <class E> struct SplitServe {
         }
         e.pos = (int64_t) r.reuse;
         e.seq.assign(ids.begin(), ids.begin() + (ptrdiff_t) r.reuse);
+        lookup.rewound(r.reuse);
         if (r.reuse == ids.size()) r.lg = e.held_logits;
         e.logits_held = false;
         if (r.reuse > 0) serve_print("RESUME %zu\n", r.reuse);
@@ -402,10 +524,11 @@ template <class E> struct SplitServe {
             }
             return true;
         };
-        const Answered a = answer(e, e.pick_next(sp, 0, hist), max_new, e.drafts, sp, hist, {}, emit,
+        const Answered a = answer(e, e.pick_next(sp, 0, hist), max_new, e.drafts, lookup.used(), sp, hist, {}, emit,
                                   [&] { return e.pick_next(sp, 0, hist); });
         r.offered = a.offered;
         r.kept = a.kept;
+        r.looked = a.looked;
         if (a.nonfinite) {
             r.finish = proto::kFinishNonfinite;
             e.reset();
@@ -426,7 +549,7 @@ template <class E> struct SplitServe {
         print_done({r.produced, r.rq.ids.size(), r.prompt_ms, r.decode_ms, r.finish, r.kept, r.offered, r.reuse, 0, 0,
                     (long long) r.fresh, 0});
         print_request_line(r.rq.ids.size(), r.reuse, r.prompt_ms, r.produced, r.decode_ms, r.finish,
-                           drafts_tail(r.kept, r.offered));
+                           drafts_tail(r.kept, r.offered) + looked_tail(r.looked));
         if (cache) {
             cache->log_summary();
             cache->spare();

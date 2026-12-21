@@ -225,7 +225,8 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     void mtp_rows(int64_t at, int R, bool chained);
     /// The rows the MTP block has yet to read, read (before a forward of the trunk, or a copy of the state)
     void mtp_settle();
-    /// Up to n drafts after token `tok` (decided, not processed: its position is pos), the MTP block's greedy chain
+    /// Up to n drafts after token `tok` (decided, not processed: its position is pos), the MTP block's greedy chain;
+    /// the block reads the rows it has yet to read and tok's whatever n (0: none drafted)
     std::vector<int32_t> draft(int32_t tok, int n);
     /// The draft head over the first `first` token ids and the special tokens (0: the whole vocabulary)
     void draft_vocab(int64_t first);
@@ -239,30 +240,28 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     /// A verify window's first n rows into the DeltaProduct states (each card's layers: commit_part)
     void commit(int n);
     void commit_part(int n);
-    /// One drafted window after `tok`, the token at `pos` (decided, not processed): up to n drafts, the window
-    /// [tok, drafts] through the model, row k's token by the request's chain `sp` at position pos + 1 + k (after
-    /// tail[0..n_tail), the text before tok, and the window's tokens before it) while it matches draft k, each kept
-    /// one passed to `keep` (false: stop there).  The state then ends after tok and the kept drafts; `next` is the
-    /// token after them (the first pick that is no draft, -1 for a non-finite row, -2 where `keep` stopped).
+    /// A window after `tok`, the token at `pos` (decided, not processed; draft(tok, n) called for it): [tok, drafts]
+    /// through the model, row k's token by the request's chain `sp` at position pos + 1 + k (after tail[0..n_tail),
+    /// the text before tok, and the window's tokens before it) while it matches draft k, each kept one passed to
+    /// `keep` (false: stop there).  The state then ends after tok and the kept drafts; `next` is the token after them
+    /// (the first pick that is no draft, -1 for a non-finite row, -2 where `keep` stopped).
     struct Window {
-        std::vector<int32_t> drafts;
         int kept = 0;
         int32_t next = -1;
     };
     template <class Keep>
-    Window drafted(int32_t tok, int n, const lamina::kernels::SamplerParams& sp, const int32_t* tail, int64_t n_tail,
-                   Keep keep) {
+    Window verify(int32_t tok, const std::vector<int32_t>& drafts, const lamina::kernels::SamplerParams& sp,
+                  const int32_t* tail, int64_t n_tail, Keep keep) {
         Window w;
         const int64_t P = pos;
-        w.drafts = draft(tok, n);
         std::vector<int32_t> win{tok};
-        win.insert(win.end(), w.drafts.begin(), w.drafts.end());
+        win.insert(win.end(), drafts.begin(), drafts.end());
         const int T = (int) win.size();
         put_tokens(win.data(), T);
         forward(T, T, true);
         int32_t picks[kMaxT];
         sampler.pick(sp, logits, T, (int) m->g.n_vocab, P + 1, tail, n_tail, win.data(), st, picks);
-        const lamina::spec::Accepted a = lamina::spec::accept_drafts(picks, w.drafts, keep);
+        const lamina::spec::Accepted a = lamina::spec::accept_drafts(picks, drafts, keep);
         w.kept = a.kept;
         w.next = a.stopped ? -2 : a.next;
         keep_rows(win, w.kept + 1);

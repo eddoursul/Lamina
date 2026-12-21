@@ -27,6 +27,7 @@ struct Args {
     int64_t draft_vocab = 0;     // (--draft-vocab: the whole vocabulary)
     lamina::program::GenModeArgs gen;
     lamina::program::SplitArgs split;
+    lamina::program::DraftArgs draft;
     int prefill = kPrefillRows;
     bool serve = false, graphs = true;   // (--no-graph: windows launched eagerly)
     bool vision = false;                 // (--vision: GENI requests' pictures)
@@ -39,7 +40,7 @@ int parse_args(int argc, char** argv, Args& o) {
         const std::string a = argv[i];
         auto next = [&] { return lamina::program::flag_value(argc, argv, i); };
         if (a == "--native" || a == "--model") o.model = next();
-        else if (o.split.parse(a, next) || o.gen.parse(a, next)) {
+        else if (o.split.parse(a, next) || o.gen.parse(a, next) || o.draft.parse(a, next)) {
         } else if (a == "--prefill") {   // (auto: the default)
             const std::string v = next();
             o.prefill = v == "auto" ? kPrefillRows : std::max(0, std::atoi(v.c_str()));
@@ -76,63 +77,6 @@ int parse_args(int argc, char** argv, Args& o) {
     return 0;
 }
 
-/// Generate mode: --tokens read, --n tokens greedy (--force's ids fed in their place; with drafts and no --force,
-/// drafted windows), the full logits (--dump-full-logits) and the run's numbers
-int generate(Engine& E, const Args& o) {
-    const Model& m = *E.m;
-    std::vector<int32_t> prompt, forced;
-    int n_gen = o.gen.n_gen;
-    if (const std::string e =
-            lamina::program::gen_inputs(o.gen.tokens, o.gen.force, m.g.n_vocab, E.ctx - kMaxT, prompt, forced, n_gen);
-        !e.empty()) {
-        std::fprintf(stderr, "lamina: %s\n", e.c_str());
-        return 2;
-    }
-    lamina::program::ImageCells ir;
-    if (!o.gen.emb.empty()) {
-        if (const std::string e = lamina::program::prompt_pictures(E, o.gen.emb, prompt, {}, ir); !e.empty()) {
-            std::fprintf(stderr, "lamina: --emb: %s\n", e.c_str());
-            return 2;
-        }
-        E.img = &ir;
-    }
-    FILE* ff = o.gen.dump_full.empty() ? nullptr : std::fopen(o.gen.dump_full.c_str(), "wb");
-    const auto t0 = Clock::now();
-    E.feed(prompt.data(), (int64_t) prompt.size());
-    E.img = nullptr;
-    std::vector<float> lg;
-    E.host_logits(0, lg);
-    const double pp_ms = lamina::core::ms_since(t0);
-    const auto t1 = Clock::now();
-    std::vector<int32_t> gen, hist = lamina::program::penalty_history(prompt);
-    auto emit = [&](int32_t t, int row) {
-        gen.push_back(t);
-        if (ff) {
-            E.host_logits(row, lg);
-            std::fwrite(lg.data(), 4, lg.size(), ff);
-        }
-        return (int) gen.size() < n_gen;
-    };
-    auto greedy_pick = [&] {
-        int32_t x = -1;
-        E.host_picks(1, &x);
-        return x;
-    };
-    lamina::program::Answered a;
-    if (n_gen > 0)
-        a = lamina::program::answer(E, greedy_pick(), n_gen, forced.empty() ? E.drafts : 0,
-                                    lamina::program::sampler_params({}), hist, forced, emit, greedy_pick);
-    const double tg_ms = lamina::core::ms_since(t1);
-    if (ff) std::fclose(ff);
-    if (a.windows > 0)
-        std::fprintf(stderr, "lamina: %lld windows, %lld drafts offered, %lld kept (%.1f%%), %.2f tokens a window\n",
-                     a.windows, a.offered, a.kept, a.offered > 0 ? 100.0 * (double) a.kept / (double) a.offered : 0.0,
-                     (double) gen.size() / (double) a.windows);
-    lamina::program::print_gen(gen);
-    lamina::program::print_gen_times(prompt.size(), pp_ms, gen.size(), tg_ms);
-    return 0;
-}
-
 int run_engine(int argc, char** argv, bool check_only) {
     Args o;
     if (const int rc = parse_args(argc, argv, o); rc != 0) return rc;
@@ -165,7 +109,7 @@ int run_engine(int argc, char** argv, bool check_only) {
     if (o.serve) {
         lamina::core::WarmUp warm;
         o.split.add_warm_up(warm, m.stages.dev, clocks);
-        lamina::program::SplitServe<Engine> sv(E, o.copt);
+        lamina::program::SplitServe<Engine> sv(E, o.copt, o.draft);
         sv.clocks = &clocks;
         sv.clocks_hold = o.split.clocks_hold;
         sv.warm = &warm;
@@ -176,7 +120,7 @@ int run_engine(int argc, char** argv, bool check_only) {
         std::fprintf(stderr, "lamina: --tokens is required\n");
         return 2;
     }
-    return generate(E, o);
+    return lamina::program::generate(E, o.gen, o.draft);
 }
 
 }   // namespace

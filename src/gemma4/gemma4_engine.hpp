@@ -38,7 +38,6 @@
 #include "lamina/program/sampling.hpp"
 #include "lamina/program/serve_io.hpp"
 #include "lamina/spec/accept_drafts.hpp"
-#include "lamina/spec/suffix_drafter.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -236,33 +235,31 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     void head(const float* hn, int rows, float* lg, int32_t* pk);
 
     // ---- the drafter: drafts after token `tok` (decided, not processed: its position is pos) from the model's
-    // normed hidden `hn` of the row before it; up to n, the greedy picks
-    std::vector<int32_t> draft(int32_t tok, const float* hn, int n);
+    // normed hidden of the row before it (hlast); up to n, the greedy picks
+    std::vector<int32_t> draft(int32_t tok, int n);
     void draft_step();   // one step: d_pick's token and the state d_h -> the next d_pick and d_h
-    /// One drafted window after x, the token at `pos` (decided, not processed): up to n drafts, the window [x, drafts]
-    /// through the model, row k's token by the request's chain `sp` at position pos + 1 + k (after tail[0..n_tail),
-    /// the text before x, and the window's tokens before it) while it matches draft k, each kept one passed to `keep`
-    /// (false: stop there).  The state then ends after x and the kept drafts; `next` is the token after them (the
-    /// first pick that is no draft, -1 for a non-finite row, -2 where `keep` stopped).
+    /// A window after x, the token at `pos` (decided, not processed): [x, drafts] through the model, row k's token by
+    /// the request's chain `sp` at position pos + 1 + k (after tail[0..n_tail), the text before x, and the window's
+    /// tokens before it) while it matches draft k, each kept one passed to `keep` (false: stop there).  The state then
+    /// ends after x and the kept drafts; `next` is the token after them (the first pick that is no draft, -1 for a
+    /// non-finite row, -2 where `keep` stopped).
     struct Window {
-        std::vector<int32_t> drafts;
         int kept = 0;
         int32_t next = -1;
     };
     template <class Keep>
-    Window drafted(int32_t x_tok, int n, const lamina::kernels::SamplerParams& sp, const int32_t* tail, int64_t n_tail,
-                   Keep keep) {
+    Window verify(int32_t x_tok, const std::vector<int32_t>& drafts, const lamina::kernels::SamplerParams& sp,
+                  const int32_t* tail, int64_t n_tail, Keep keep) {
         Window w;
         const int64_t P = pos;
-        w.drafts = draft(x_tok, hlast, n);
         std::vector<int32_t> win{x_tok};
-        win.insert(win.end(), w.drafts.begin(), w.drafts.end());
+        win.insert(win.end(), drafts.begin(), drafts.end());
         const int T = (int) win.size();
         put_tokens(win.data(), T);
         forward(T, T);
         int32_t picks[kMaxT];
         sampler.pick(sp, logits, T, (int) m->g.n_vocab, P + 1, tail, n_tail, win.data(), st, picks);
-        const lamina::spec::Accepted a = lamina::spec::accept_drafts(picks, w.drafts, keep);
+        const lamina::spec::Accepted a = lamina::spec::accept_drafts(picks, drafts, keep);
         w.kept = a.kept;
         w.next = a.stopped ? -2 : a.next;
         keep_rows(win, w.kept + 1);

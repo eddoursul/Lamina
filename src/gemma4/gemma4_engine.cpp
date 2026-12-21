@@ -431,9 +431,10 @@ void Engine::step(int32_t t) {
     keep_rows({t}, 1);
 }
 
-std::vector<int32_t> Engine::draft(int32_t tok_x, const float* hn, int n) {
+std::vector<int32_t> Engine::draft(int32_t tok_x, int n) {
     std::vector<int32_t> out;
     if (!m->drafter.on || n <= 0 || pos <= 0) return out;
+    const float* hn = hlast;
     CK(cudaStreamSynchronize(st));   // (h_draft's last copy read)
     h_draft->pos[0] = (int32_t) pos;
     h_draft->pos[1] = (int32_t) pos - 1;
