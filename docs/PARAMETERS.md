@@ -334,7 +334,7 @@ is parked with its K/V and its checkpoints ([USING.md](USING.md#the-prompt-cache
 
 | Option | Models | Default | What it does, and its trade-off |
 | --- | --- | --- | --- |
-| `--expert-profile P` | Flash-Next, Hy4-flash, Inkling 2 | Flash-Next, Inkling 2: `builtin`, the model's ranking in the programs; Hy4-flash: none | The ranking of the experts by use that the GPUs are filled from at the start, or a file `expert_profile_save` wrote (the server takes that one once it exists). Inkling 2 reads one only with experts in RAM. |
+| `--expert-profile P` | Flash-Next, Hy4-flash, Inkling 2 | `builtin`, the model's ranking in the programs (Qwen3.8-Flash-Next's, Qwen4-35B-A3B's, Hy4-flash's, Inkling 2 Mini's) | The ranking of the experts by use that the GPUs are filled from at the start, or a file `expert_profile_save` wrote (the server takes that one once it exists). Inkling 2 reads one only with experts in RAM. |
 | `--adapt-every N` | Flash-Next (0: Hy4-flash too) | 1 | Update GPU expert caches every N steps. Larger values follow the conversation less closely; 0 fixes placement and makes repeated requests bitwise stable. |
 | `--adapt-swaps N` | Flash-Next | 96 | An update's moves at most (384 measured the same). |
 | `--adapt-decay F` | Flash-Next | 0.7 | The share of the routing counts kept after an update (between 0 and 1). |

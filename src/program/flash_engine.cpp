@@ -1088,7 +1088,7 @@ int FlashEngine::size_cache() {
                 std::fprintf(stderr, "lamina: %s\n", err.c_str());
                 return 1;
             }
-            // a shape no built-in profile ranks (Qwen4-35B-A3B's): every expert alike, each id's across the layers in
+            // a shape no built-in profile ranks (another model's): every expert alike, each id's across the layers in
             // turn, so every layer keeps a share; the adaptive tier moves the routed ones in, and
             // --expert-profile-save writes the model's own ranking
             profile.clear();

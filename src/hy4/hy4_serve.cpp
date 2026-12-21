@@ -3,6 +3,7 @@
 #include "hy4_dfly_file.hpp"
 #include "hy4_engine.hpp"
 #include "lamina/core/device_memory.hpp"
+#include "lamina/core/expert_cache.hpp"
 #include "lamina/core/peer_link.hpp"
 #include "lamina/core/prompt_cache.hpp"
 
@@ -585,6 +586,8 @@ int parse_args(int argc, char** argv, Args& o) {
         std::fprintf(stderr, "lamina: --kv takes fp16 or q8_0 on this path\n");
         return 2;
     }
+    // --serve starts from the ranking built into the programs where none is named (a learned one still comes first)
+    if (o.serve && o.profile.empty()) o.profile = lamina::core::kBuiltinExpertProfile;
     std::string err;
     if (!o.dfly_path.empty()) {   // DFly's file read now: its config and the shard's header
         if (const std::string e = lamina::drafter_mismatch(
