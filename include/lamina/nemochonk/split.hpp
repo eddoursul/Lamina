@@ -32,11 +32,24 @@ inline uint64_t layer_context_bytes(const Geometry& g, int64_t l, int64_t cells)
 
 /// A DeltaProduct layer's verify-window inputs while drafting: a window's rows of q, the steps' k and v, the conv's
 /// output, the decay's and the betas' projections (its kept rows replayed into the state from them)
+struct GdpWindow {
+    float *q = nullptr, *k = nullptr, *v = nullptr, *mix = nullptr, *a = nullptr, *b = nullptr;
+};
+
+inline GdpWindow gdp_window(const Geometry& g, float* base) {
+    constexpr int64_t rows = sizes::kMaxT;
+    GdpWindow w;
+    w.q = base;
+    w.k = w.q + rows * g.ssm_qk();
+    w.v = w.k + rows * kHouseholder * g.ssm_qk();
+    w.mix = w.v + rows * kHouseholder * g.ssm_inner;
+    w.a = w.mix + rows * g.ssm_channels();
+    w.b = w.a + rows * g.ssm_heads;
+    return w;
+}
+
 inline uint64_t gdp_window_bytes(const Geometry& g) {
-    return (uint64_t) sizes::kMaxT *
-           (uint64_t) (g.ssm_qk() + kHouseholder * (g.ssm_qk() + g.ssm_inner) + g.ssm_channels() +
-                       (1 + kHouseholder) * g.ssm_heads) *
-           sizeof(float);
+    return sizes::kMaxT * (2 * g.ssm_channels() + (1 + kHouseholder) * g.ssm_heads) * sizeof(float);
 }
 
 /// The MTP block's buffers with the last stage at prompt chunks of `rows` rows: its input [rows][2 n_embd] and x

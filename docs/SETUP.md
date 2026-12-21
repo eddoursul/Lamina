@@ -645,7 +645,8 @@ in turn, the last with the head; the embedding (0.8 GiB) stays in pinned RAM, a 
 forward's rows go from card to card, and a prompt's chunks of 1,024 rows overlap on the cards (each card runs the next
 chunk while the one after it runs this one). The attention layers keep K, V and the indexer's keys, 10 KiB a token in
 FP16, the DeltaProduct layers a state of a fixed size: on three cards of 24, 24 and 16 GB, the last keeping 4 GiB free,
-the MXFP4_MOE holds 102,144 tokens without drafts.
+the MXFP4_MOE held 188,672 tokens without drafts. Each card reuses the same workspace for attention, DeltaProduct,
+routed experts and the MLP, which run in sequence.
 
 Where the cards do not hold a file at 32,768 tokens of context (or at `--max-context`), the routed experts of its last
 MoE layers stay in pinned RAM, mapped for the cards, as many layers as that takes: each window first copies the experts
@@ -660,8 +661,9 @@ Drafts come from the model's MTP block: the model file's own (lmstudio-community
 (`mtp-*.gguf`: unsloth's and ggml-org's repositories hold one; `--drafter FILE` names another). The block reads every
 row the model keeps into cells of its own; a step chains it from the token after the last kept row, up to 2 drafts
 (`--drafts-per-step N`, 0-7: 2 was the fastest), scored over the head's first 131,072 token ids in the preset
-(`--draft-vocab`), and verifies them in one window. It takes the block's 1.7 GiB and its cells on the last card: on the
-three cards above the context goes from 102,144 tokens to 69,376, and the answers come 1.4-1.9x as fast
+(`--draft-vocab`), and verifies them in one window. The block adds 1.7 GiB and its own cells on the last card.
+Verification reuses the prompt's expert buffer where it fits. On the three cards above the context reached
+152,320 tokens with drafts. The answers came 1.4-1.9x as fast in the server comparison
 ([COMPARISON.md](COMPARISON.md#mistral-5-nano)). The prompt cache keeps conversations as on the other paths, with a
 checkpoint (the DeltaProduct layers' states) at each 8,192 cells of a read. Each card runs a part of every token and its
 clocks drop between the parts: a card's `clocks=` locks them while a request runs (9% faster answers for 9% more power:

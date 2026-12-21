@@ -66,11 +66,6 @@ struct AttnCells {
 struct GdpState {
     float *s = nullptr, *conv = nullptr;
 };
-/// A DeltaProduct layer's verify-window inputs ([kMaxT] rows): q, the steps' k and v, the conv's output, the decay's
-/// and the betas' projections
-struct GdpWindow {
-    float *q = nullptr, *k = nullptr, *v = nullptr, *mix = nullptr, *a = nullptr, *b = nullptr;
-};
 
 constexpr int kAttnPer = 256;   // a decode block's cells of a row's (k_attn's split)
 
@@ -178,6 +173,8 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     /// The VRAM a card's part of the engine takes beside its weights, cells and states at a prompt chunk of `rows`
     /// and `ctx` cells (nemochonk_load.cpp's plan; the MTP block's: split.hpp's)
     static uint64_t card_bytes(const Model& m, int rows, int64_t ctx);
+    /// Layer indices below this limit can keep their verification inputs in the prompt's MMQ buffer.
+    static size_t window_slots(const Geometry& g, int rows);
     bool mtp() const { return m->mtp.on(); }
     /// The widest expert blob of card s's layers in RAM (0: none), its window stage's
     uint64_t ram_blob(int s) const;

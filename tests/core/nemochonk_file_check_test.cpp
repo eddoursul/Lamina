@@ -153,6 +153,15 @@ int main() {
         const uint64_t channels = 2 * 128 + nc::kHouseholder * (2 * 128 + 2 * 64);
         check(nc::layer_state_bytes(g) == (2 * 128 * 64 + 3 * channels) * 4,
               "a DeltaProduct layer's state: its recurrence and three rows of conv channels in FP32");
+        const auto rows = nc::sizes::kMaxT;
+        const auto steps = nc::kHouseholder;
+        std::vector<float> storage(nc::gdp_window_bytes(g) / sizeof(float));
+        const auto w = nc::gdp_window(g, storage.data());
+        check(w.q == storage.data() && w.k - w.q == rows * g.ssm_qk() && w.v - w.k == rows * steps * g.ssm_qk() &&
+                  w.mix - w.v == rows * steps * g.ssm_inner && w.a - w.mix == rows * g.ssm_channels() &&
+                  w.b - w.a == rows * g.ssm_heads &&
+                  w.b + rows * steps * g.ssm_heads == storage.data() + storage.size(),
+              "verification inputs fill one window without overlap");
         check(nc::layer_context_bytes(g, 1, 1000) == 1000 * nc::cell_bytes(g) &&
                   nc::layer_context_bytes(g, 2, 1000) == nc::layer_state_bytes(g),
               "a layer's context bytes: an attention layer's cells, a DeltaProduct layer's state");

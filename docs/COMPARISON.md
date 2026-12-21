@@ -689,6 +689,10 @@ the head's first 131,072 token ids (`--draft-vocab`, the preset's). llama.cpp's 
 context of 98,304 tokens, `-ub 512`; with the MTP block `--spec-type draft-mtp`, up to 3 drafts). The same
 requests through each server's API, greedy, Lamina's conversation cache off; the cards' clocks the driver's.
 
+On 2026-12-21, after sharing workspace across operations, Lamina with the same cards and reserves held 188,672
+tokens without drafts (17 / 15 / 8 layers) and 152,320 with drafts (18 / 15 / 7). The server timings below use
+the earlier layout.
+
 | MXFP4_MOE | llama.cpp | llama.cpp, MTP | Lamina, no drafts | Lamina |
 |---|---|---|---|---|
 | Generation: code, 33-token prompt (t/s) | 79.3 | 91.8 | 88.8 | 127.6 |

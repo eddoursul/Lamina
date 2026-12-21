@@ -44,6 +44,10 @@ Widths widths(const Geometry& g) {
     return w;
 }
 
+size_t expert_image_bytes(const Geometry& g, int rows) {
+    return MMQ::q8_bytes((int64_t) rows * g.top_k, (int64_t) widths(g).ff_exp);
+}
+
 /// The decode attention's partials: a window's rows' heads over the most blocks a row's cells take
 size_t partials(const Geometry& g) {
     return (size_t) kMaxT * g.n_head * (size_t) ((g.idx_top_k + kAttnPer - 1) / kAttnPer);
@@ -135,12 +139,18 @@ template <class Take> void Engine::row_buffers(int T, int64_t ncells, Take& take
     take(pr.gscr.p, pr.gscr.bytes);
     if (m->float_mats) take(pr.x16, t * w.in);
     if (!use_mmq) return;
-    const size_t FE = w.ff_exp;
     take(pr.mq_x, std::max(MMQ::q8_bytes(T, (int64_t) w.in), MMQ::q8_bytes((int64_t) ne, (int64_t) LT)));
     ident_rows = MMQ::ids_table_rows((int64_t) ne);
     take(ident, (size_t) ident_rows);
     take(rinv, ne);
-    take(mq_hq, MMQ::q8_bytes((int64_t) ne, (int64_t) FE));
+    take(mq_hq, expert_image_bytes(g, T));
+}
+
+size_t Engine::window_slots(const Geometry& g, int rows) {
+    // MMQ only runs for more than kMaxT rows. A verification window commits on this stream before the
+    // next prompt. Index by trunk layer so the split planner and the allocation agree before placement.
+    if (rows <= kMaxT || !MMQ::built()) return 0;
+    return expert_image_bytes(g, rows) / gdp_window_bytes(g);
 }
 
 uint64_t Engine::card_bytes(const Model& m, int rows, int64_t ncells) {
@@ -201,9 +211,10 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         row_buffers(tmax, 0, c);
         keep[(size_t) s] += c.bytes + kCardSlack + ram_stage_bytes(g, ram_blob(s));
     });
+    const size_t slots = mtp() ? window_slots(g, tmax) : 0;
     if (mtp()) {
         keep.back() += mtp_buffer_bytes(g.n_embd, tmax);
-        for (size_t li = 0; li < m->layers.size(); ++li)
+        for (size_t li = slots; li < m->layers.size(); ++li)
             if (!m->layers[li].attn) keep[(size_t) m->stages.of((int64_t) li)] += gdp_window_bytes(g);
     }
     if (max_ctx <= 0) max_ctx = fitting_context(*this, keep);
@@ -234,14 +245,8 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         s.s = dzero<float>((size_t) g.ssm_heads * g.ssm_state * g.ssm_v());
         s.conv = dzero<float>((size_t) (g.ssm_conv - 1) * g.ssm_channels());
         if (!mtp()) continue;
-        const size_t r = (size_t) kMaxT, H3 = (size_t) kHouseholder;
-        GdpWindow& win = wins[li];
-        win.q = dzero<float>(r * g.ssm_qk());
-        win.k = dzero<float>(r * H3 * g.ssm_qk());
-        win.v = dzero<float>(r * H3 * g.ssm_inner);
-        win.mix = dzero<float>(r * g.ssm_channels());
-        win.a = dzero<float>(r * g.ssm_heads);
-        win.b = dzero<float>(r * H3 * g.ssm_heads);
+        const size_t count = gdp_window_bytes(g) / sizeof(float);
+        wins[li] = gdp_window(g, li < slots ? static_cast<float*>(mq_hq) + li * count : dzero<float>(count));
     }
     each_card([&](int s) {   // pictures' row maps on the cards that embed tokens: the first, the last's MTP block
         if (!vision || (s != 0 && !(mtp() && s == n_cards() - 1))) return;
