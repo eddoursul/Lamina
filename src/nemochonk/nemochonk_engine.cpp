@@ -496,21 +496,21 @@ bool Engine::state_in(int64_t p_at, const uint8_t* host) {
     return true;
 }
 
-uint64_t Engine::kv_bytes(int64_t n) const {
+uint64_t Engine::kv_bytes(int64_t n, int card) const {
     uint64_t b = 0;
-    for (const AttnCells& c : cells)
-        if (c.k != nullptr) b += cell_bytes(m->g) * (uint64_t) n;
+    for (size_t li = 0; li < cells.size(); ++li)
+        if (cells[li].k != nullptr && (card < 0 || cells_card(li) == card)) b += cell_bytes(m->g) * (uint64_t) n;
     return b;
 }
 
-bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host) {
+bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host, int card) {
     const Geometry& g = m->g;
     const size_t kv = (size_t) g.head_dim * sizeof(__half), ik = (size_t) g.idx_dim * sizeof(__half);
     if (to_host) mtp_settle();
     bool ok = true;
     for (size_t li = 0; li < cells.size(); ++li) {
         const AttnCells& c = cells[li];
-        if (c.k == nullptr) continue;
+        if (c.k == nullptr || (card >= 0 && cells_card(li) != card)) continue;
         use_card(cells_card(li));
         const size_t cap = (size_t) ctx;
         ok = ok && lamina::core::kv_rows_copy(c.k, 1, cap, kv, lo, hi, held, host, to_host, st) &&

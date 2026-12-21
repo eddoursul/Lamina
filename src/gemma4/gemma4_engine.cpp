@@ -505,18 +505,19 @@ bool Engine::state_in(int64_t p_at, const uint8_t* host) {
 }
 
 // ---- the full layers' cells: a copy of cells [lo, held) holds each full layer's K then V, a KV head's cells each
-uint64_t Engine::kv_bytes(int64_t n) const {
+uint64_t Engine::kv_bytes(int64_t n, int card) const {
     uint64_t b = 0;
     for (size_t li = 0; li < m->layers.size(); ++li)
-        if (!cells[li].ring && own_cells(li)) b += 2 * kv_cell_bytes(m->g, (int64_t) li) * (uint64_t) n;
+        if (!cells[li].ring && own_cells(li) && (card < 0 || m->stage_of((int64_t) li) == card))
+            b += 2 * kv_cell_bytes(m->g, (int64_t) li) * (uint64_t) n;
     return b;
 }
 
-bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host) {
+bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host, int card) {
     bool ok = true;
     for (size_t li = 0; li < m->layers.size(); ++li) {
         const LayerCells& c = cells[li];
-        if (c.ring || !own_cells(li)) continue;
+        if (c.ring || !own_cells(li) || (card >= 0 && m->stage_of((int64_t) li) != card)) continue;
         use_card(m->stage_of((int64_t) li));
         const Layer& L = m->layers[li];
         const size_t cell = (size_t) L.hd * sizeof(__half);

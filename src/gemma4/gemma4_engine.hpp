@@ -276,8 +276,11 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     /// The rings (K then V) and hlast to or from `host` in state_bytes' layout, queued on each card's stream: the end
     /// of them in `host`
     uint8_t* states_copy(uint8_t* host, bool to_host);
-    uint64_t kv_bytes(int64_t cells) const;
-    bool kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host);
+    /// A parked copy's bytes for `cells` cells, card `card`'s share alone where given
+    uint64_t kv_bytes(int64_t cells, int card = -1) const;
+    /// Cells [lo, hi) between the cards and `host` (or another card's memory) in a parked copy's layout of `held`
+    /// cells, card `card`'s layers alone where given (the cards' shares one after another: the whole copy's layout)
+    bool kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host, int card = -1);
     void kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const;
     const std::vector<float>* end_logits = nullptr;   // a prompt's end's logits, which its checkpoint keeps
     bool logits_held = false;                         // the state brought back held them ...

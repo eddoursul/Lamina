@@ -8,7 +8,9 @@
 //   m (its Model: g.n_vocab, end_ids, image_pad), ctx, tmax, pos, seq, st, logits, drafts, logit_bias,
 //   logits_held, held_logits, end_logits;
 //   reset(), feed(), host_logits(), pick_next(), step(), state_bytes(), state_out(), state_in(), states_copy() (the
-//   state's copy queued on the cards' streams, not waited for: the end of it), kv_bytes(), kv_range(), kv_pack().
+//   state's copy queued on the cards' streams, not waited for: the end of it), kv_bytes() and kv_range() (a card's
+//   share too: SplitCache's park in VRAM), kv_pack(); n_cards(), use_card() and free_vram()
+//   (lamina/core/split_cards.hpp).
 #pragma once
 
 #include "lamina/artifact/model_family.hpp"
@@ -31,6 +33,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -43,7 +46,7 @@ namespace lamina::program {
 /// none: the current one), the layers each takes (none: the fewest that hold the model, each its share), the VRAM each
 /// leaves free (the first's --vram-reserve-mib, else its --stage-reserve-mib, else its default), the clocks each is
 /// locked at while a request runs (--stage-clocks: its card's clocks=, none by default) and how long after it, and
-/// the warm-up after a pause (--warm-ms)
+/// the warm-up after a pause (--warm-ms), parked conversations kept on the cards (--park-vram)
 struct SplitArgs {
     /// a lock's seconds past a request: a follow-up finds the cards' clocks up
     static constexpr double kClocksHold = 1.0;
@@ -54,6 +57,7 @@ struct SplitArgs {
     std::vector<std::string> stage_clocks;   // ("": the driver's clocks)
     double clocks_hold = kClocksHold;
     int warm_ms = lamina::core::WarmUp::kDefaultMs;
+    bool park_vram = true;
 
     /// flag `a` read (its value by next()), or false for another
     template <class Next> bool parse(const std::string& a, Next next) {
@@ -65,6 +69,7 @@ struct SplitArgs {
         else if (a == "--stage-clocks") stage_clocks = clocks_list(next());
         else if (a == "--clocks-hold") clocks_hold = seconds_flag(a, next());
         else if (a == "--warm-ms") warm_ms = std::max(0, std::atoi(next()));
+        else if (a == "--park-vram") park_vram = std::atoi(next()) != 0;
         else return false;
         return true;
     }
@@ -307,6 +312,12 @@ template <class E> int generate(E& e, const GenModeArgs& gen, const DraftArgs& d
 template <class E> struct SplitCache final : lamina::core::SequenceCache {
     E& e;
     lamina::core::WarmUp* warm = nullptr;   // (null: none)
+    /// --park-vram: a parked conversation's share of a card's cells copied on that card where its free VRAM above its
+    /// reserve (the placement's, a card each; empty: parked copies in RAM alone) holds it with kParkSpare to spare,
+    /// the others' in the RAM buffer: those cross no link at the park or the return; the buffer gets them when the
+    /// cache reads it (kv_complete: the disk tier, an eviction)
+    std::vector<uint64_t> reserve;
+    static constexpr uint64_t kParkSpare = 256ull << 20;
     SplitCache(E& engine, const lamina::core::CacheOptions& o) : SequenceCache(o, engine.state_bytes()), e(engine) {}
 
 protected:
@@ -330,7 +341,48 @@ protected:
     }
     uint64_t kv_bytes(int64_t cells) const override { return e.kv_bytes(cells); }
     bool kv_copy(int64_t cells, int64_t held, uint8_t* host, bool to_host) override {
-        return e.kv_range(0, cells, held, host, to_host);
+        if (to_host) {
+            kv_drop(host);
+            if (cells == held && keep_on_cards(held, host)) return true;
+            return e.kv_range(0, cells, held, host, true);
+        }
+        const auto it = on_cards.find(host);
+        if (it == on_cards.end()) return e.kv_range(0, cells, held, host, false);
+        bool ok = true;
+        uint8_t* at = host;   // (a card's share in RAM: its place in the copy's layout)
+        for (int s = 0; s < e.n_cards(); ++s) {
+            uint8_t* const mine = it->second[(size_t) s];
+            ok = e.kv_range(0, cells, held, mine != nullptr ? mine : at, false, s) && ok;
+            at += e.kv_bytes(held, s);
+        }
+        return ok;
+    }
+    void kv_drop(const uint8_t* host) override {
+        const auto it = on_cards.find(host);
+        if (it == on_cards.end()) return;
+        const lamina::core::WarmUp::Pause wp(warm);   // (cudaFree waits for every card's work)
+        free_on_cards(it->second);
+        on_cards.erase(it);
+    }
+    bool kv_complete(const uint8_t* host) override {
+        const auto it = on_cards.find(host);
+        if (it == on_cards.end()) return true;
+        auto* out = const_cast<uint8_t*>(host);   // (the cache's own buffer, which it hands over to be filled)
+        bool ok = true;
+        for (int s = 0; s < e.n_cards(); ++s) {
+            const uint64_t b = e.kv_bytes(it->second.held, s);
+            if (it->second[(size_t) s] != nullptr) {
+                e.use_card(s);
+                ok = lamina::core::soft(cudaMemcpy(out, it->second[(size_t) s], b, cudaMemcpyDeviceToHost)) && ok;
+            }
+            out += b;
+        }
+        kv_drop(host);
+        return ok;
+    }
+    uint64_t kv_in_ram(const uint8_t* host, uint64_t bytes) const override {
+        const auto it = on_cards.find(host);
+        return it != on_cards.end() ? it->second.ram : bytes;
     }
     bool disk_ready() const override { return true; }
     bool kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host) override {
@@ -339,6 +391,64 @@ protected:
     uint64_t kv_range_bytes(int64_t lo, int64_t held) const override { return e.kv_bytes(held - lo); }
     void kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const override {
         e.kv_pack(lo, hi, copy, held, out);
+    }
+
+private:
+    /// a parked copy's shares on the cards (null: a card whose share is in the RAM buffer), its cells, the bytes of
+    /// the shares in RAM
+    struct OnCards : std::vector<uint8_t*> {
+        int64_t held = 0;
+        uint64_t ram = 0;
+    };
+    std::map<const uint8_t*, OnCards> on_cards;   // by the copy's RAM buffer
+
+    /// `held` cells, the live sequence's, into a parked copy whose shares stay on the cards whose VRAM holds them, the
+    /// others' in `host`: false, nothing copied, where no card holds its share
+    bool keep_on_cards(int64_t held, uint8_t* host) {
+        if (held <= 0 || reserve.size() != (size_t) e.n_cards()) return false;
+        std::vector<uint64_t> free;
+        {
+            const lamina::core::WarmUp::Pause wp(warm);   // (free_vram waits for each card's work)
+            free = e.free_vram();
+        }
+        OnCards c;
+        c.held = held;
+        c.assign((size_t) e.n_cards(), nullptr);
+        bool any = false;
+        for (int s = 0; s < e.n_cards(); ++s) {
+            const uint64_t b = e.kv_bytes(held, s);
+            if (b == 0 || free[(size_t) s] < b + reserve[(size_t) s] + kParkSpare) continue;
+            e.use_card(s);
+            if (cudaMalloc(&c[(size_t) s], b) != cudaSuccess) {
+                (void) cudaGetLastError();   // (a failed allocation's error, not the next call's)
+                c[(size_t) s] = nullptr;
+                continue;
+            }
+            any = true;
+        }
+        if (!any) return false;
+        bool ok = true;
+        uint8_t* at = host;
+        for (int s = 0; s < e.n_cards(); ++s) {
+            const uint64_t b = e.kv_bytes(held, s);
+            ok = e.kv_range(0, held, held, c[(size_t) s] != nullptr ? c[(size_t) s] : at, true, s) && ok;
+            if (c[(size_t) s] == nullptr) c.ram += b;
+            at += b;
+        }
+        if (!ok) {
+            const lamina::core::WarmUp::Pause wp(warm);
+            free_on_cards(c);
+            return false;
+        }
+        on_cards.emplace(host, std::move(c));
+        return true;
+    }
+    void free_on_cards(OnCards& c) {
+        for (int s = 0; s < (int) c.size(); ++s)
+            if (c[(size_t) s] != nullptr) {
+                e.use_card(s);
+                (void) lamina::core::soft(cudaFree(c[(size_t) s]));
+            }
     }
 };
 
@@ -369,6 +479,10 @@ template <class E> struct SplitServe {
         cache->free_rewind = E::kRewind;
         cache->open(copt, ", one at each " + std::to_string(copt.every) + " cells of a read",
                     lamina::core::kib_a_token((double) e.kv_bytes(1)));
+    }
+    /// Parked conversations' cells kept on the cards above each one's `reserve` (SplitCache::reserve)
+    void park_vram(std::vector<uint64_t> reserve) {
+        if (cache) cache->reserve = std::move(reserve);
     }
     void print_cache() {
         if (cache) serve_print("%s\n", cache->cache_line().c_str());

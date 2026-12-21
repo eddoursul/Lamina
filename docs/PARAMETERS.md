@@ -328,7 +328,7 @@ is parked with its K/V and its checkpoints ([USING.md](USING.md#the-prompt-cache
 | `--ram-reserve-mib MIB` | every model | 6,144 | Keep at least this much system RAM free by evicting parked conversations; 0 applies only the cache budget. |
 | `--conversation-spill-dir DIR` | every model | none | Store parked conversations that do not fit in RAM under this folder. Restoring from a fast SSD takes seconds instead of rereading a long prompt. With a zero RAM cache, every parked conversation spills. |
 | `--conversation-spill-mib MIB` | every model | 32 GiB or a quarter of the disk's free space, the less | Those files' size at most; never the disk's last 4 GiB. 0: none. |
-| `--park-vram 0\|1` | Inkling 2 | 1 | Keep parked K/V on GPUs until VRAM is needed, making switches faster. Not available with experts in RAM; 0 moves it to RAM immediately. |
+| `--park-vram 0\|1` | Inkling 2, Gemma 4, Mistral 5 Nano | 1 | Keep parked K/V on GPUs until VRAM is needed, making switches faster (Gemma 4 12B: two 58K- and 8K-token conversations in turns, 0.17-0.22 s a switch). Gemma 4 and Mistral 5 Nano keep each card's share where its free VRAM holds it above the card's reserve and 256 MiB, the rest in RAM; the RAM copy is written once the disk tier or an eviction takes it. Inkling 2: not with experts in RAM. 0 moves it to RAM immediately. |
 
 ### The experts
 

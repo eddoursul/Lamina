@@ -105,6 +105,7 @@ int run_engine(int argc, char** argv, bool check_only) {
         lamina::core::WarmUp warm;
         o.split.add_warm_up(warm, m.stage_dev, clocks);
         lamina::program::SplitServe<Engine> sv(E, o.copt, o.draft);
+        if (o.split.park_vram) sv.park_vram(reserve);
         sv.clocks = &clocks;
         sv.clocks_hold = o.split.clocks_hold;
         sv.warm = &warm;
