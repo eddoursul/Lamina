@@ -4,6 +4,7 @@
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/peer_link.hpp"
 #include "lamina/core/prompt_cache.hpp"
+#include "lamina/core/warm_up.hpp"
 #include "lamina/platform/env.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "q36_engine.hpp"
@@ -196,7 +197,16 @@ struct Serve {
         cache->spare();
     }
 
-    Serve(Engine& e, const CacheOpts& co) : E(e), slots((size_t) e.n_sess), copt(co) {
+    // the layer split's cards kept running from a request's start after a pause (--warm-ms): each works a part of
+    // every token, too little to bring its clocks up again (an RTX 3090 at half its memory clock for whole answers)
+    lamina::core::WarmUp warm;
+
+    Serve(Engine& e, const CacheOpts& co, int warm_ms) : E(e), slots((size_t) e.n_sess), copt(co) {
+        if (E.split) {
+            std::vector<int> devs;
+            for (const Engine* s = &E; s != nullptr; s = s->nxt) devs.push_back(s->dev);
+            warm.init(devs, warm_ms);
+        }
         if (const char* v = std::getenv("LAMINA_Q36_READ_WINDOWS"))
             read_windows = std::max(0, std::min(64, std::atoi(v)));
         if (copt.chain <= 0) {
@@ -501,6 +511,7 @@ struct Serve {
 
     /// One decode window over every active slot: one token each.
     void window() {
+        warm.end();   // (the slots decoding keep the cards busy: no pause to warm them after)
         poll_control();
         if (E.bmtp && E.mtp_d > 0) {   // proposals need a row to spare
             int act = 0;
@@ -625,7 +636,8 @@ struct Serve {
     void enc_back() {
         if (enc_at == nullptr) return;
         enc_on->on();
-        CK(cudaDeviceSynchronize());   // the encoder's last kernels
+        const lamina::core::WarmUp::Pause wp(&warm);   // (the device's syncs and cudaFree would wait for its rest)
+        CK(cudaDeviceSynchronize());                   // the encoder's last kernels
         if (enc_staging) {
             // as the start left them: a stream writes a layer's experts and no more, and MMQ reads a little past
             // them, where the bytes must be quants' (a float's bytes read as a block's scale can be a NaN)
@@ -770,6 +782,11 @@ struct Serve {
     };
 
     void request(const std::string& line) {
+        warm.begin();    // a request after a pause: the cards brought up beside its first work
+        struct Ended {   // the request's end, for the next one's pause (a slot's: its windows')
+            lamina::core::WarmUp& w;
+            ~Ended() { w.end(); }
+        } ended{warm};
         Request r;
         if (!parse(line, r)) return;
         if (!resume(r)) return;
@@ -916,8 +933,10 @@ struct Serve {
             ss.imgs.clear();
         }
         ss.lora = r.lsc;   // the scales its state is read with from here (the same ones when it continues)
-        if (r.geni) E.set_images(r.ir.rows, r.ir.cell_row, r.ir.mrope, (int64_t) ids.size(), r.ir.delta);
-        else E.clear_images();
+        if (r.geni) {
+            const lamina::core::WarmUp::Pause wp(&warm);   // (a larger buffer for the rows: the device's sync)
+            E.set_images(r.ir.rows, r.ir.cell_row, r.ir.mrope, (int64_t) ids.size(), r.ir.delta);
+        } else E.clear_images();
         return true;
     }
 
@@ -1294,8 +1313,8 @@ struct Serve {
     }
 };
 
-int serve(Engine& E, const CacheOpts& cache) {
-    Serve sv(E, cache);
+int serve(Engine& E, const CacheOpts& cache, int warm_ms) {
+    Serve sv(E, cache, warm_ms);
     return sv.run();
 }
 
@@ -1309,6 +1328,7 @@ struct Args {
     bool ctx_auto = false;   // --max-context auto: the trained context, or the longest the GPUs hold (plan_stages)
     double expert_vram = -1.0;
     bool warm = true;
+    int warm_ms = lamina::core::WarmUp::kDefaultMs;   // --warm-ms: a layer split's cards after a pause (0: none)
     int expert_slots = 0, batch = 0, draft_vocab = 0;
     float spec_min_p = 0.f;
     int spec_lookup = 16;                                 // --spec-lookup: prompt lookup's match (0: none)
@@ -1353,6 +1373,7 @@ int parse_args(int argc, char** argv, Args& o) {
         else if (a == "--bench-tg") o.bench_tg = std::atoi(next().c_str());
         else if (a == "--no-graph") o.graph = false;
         else if (a == "--no-warmup") o.warm = false;
+        else if (a == "--warm-ms") o.warm_ms = std::max(0, std::atoi(next().c_str()));
         else if (a == "--drafts-per-step") o.mtp_d = std::atoi(next().c_str());   // the GGUF's own MTP block's drafts
         else if (a == "--drafter" || a == "--mtp" || a == "--dspark" || a == "--dfly") {
             // a drafter file, which this family has no use for; --mtp N, a number, is the earlier releases'
@@ -1801,7 +1822,7 @@ static int run_engine(int argc, char** argv, bool check_only) {
         }
     } report{E};
     start(o, m, stages);
-    if (o.serve_mode) return serve(E, o.cache_opts);
+    if (o.serve_mode) return serve(E, o.cache_opts, o.warm_ms);
     return generate(E, m, o);
 }
 

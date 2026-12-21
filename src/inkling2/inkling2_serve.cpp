@@ -264,8 +264,18 @@ struct Serve {
     std::vector<int32_t> prev_prompt;   // the last request's prompt: where the next one leaves it
 
     Drafts& dr;
+    // a layer split's cards kept running from a request's start after a pause (--warm-ms): each works a part of every
+    // token, too little to bring its clocks up again; a locked card holds its own
+    lamina::core::WarmUp warm;
 
-    Serve(Engine& e, int32_t eos_id, const CacheOpts& co, Drafts& d) : E(e), eos(eos_id), copt(co), dr(d) {
+    Serve(Engine& e, int32_t eos_id, const CacheOpts& co, Drafts& d, int warm_ms) : E(e), eos(eos_id), copt(co), dr(d) {
+        if (E.sat) {
+            std::vector<int> devs;
+            for (const int dev : {E.main_dev, E.sat->dev})
+                if (!E.clocks.locks(dev)) devs.push_back(dev);
+            warm.init(devs, warm_ms);
+            E.warm = &warm;
+        }
         if (E.snap == nullptr) {
             lamina::core::log_cache_off();
             return;
@@ -286,6 +296,7 @@ struct Serve {
     std::unique_ptr<lamina::core::VmmRange> enc_vm;
     void enc_back() {
         if (!enc_vm) return;
+        const lamina::core::WarmUp::Pause wp(&warm);
         CK(cudaDeviceSynchronize());   // the encoder's last kernels
         give_back(*enc_vm);
         enc_vm.reset();
@@ -355,6 +366,11 @@ struct Serve {
             std::fprintf(stderr, "lamina: a request came while the image encoder's loan was out: taken back\n");
             enc_back();
         }
+        warm.begin();    // a request after a pause: the cards brought up beside its first work
+        struct Ended {   // the request's end, for the next one's pause
+            lamina::core::WarmUp& w;
+            ~Ended() { w.end(); }
+        } ended{warm};
         Request r;
         if (!parse(line, geni, r)) return;
         struct Pictures {   // the engine reads this request's rows until it ends
@@ -640,6 +656,7 @@ struct Args {
     int expert_gpu = -1;
     int64_t split_keep = -1;
     double clocks_hold = 1.0;
+    int warm_ms = lamina::core::WarmUp::kDefaultMs;   // --warm-ms: a layer split's cards after a pause (0: none)
     int64_t main_cells = 0, cell_spread = 0;
     int64_t split_back = 0;
     int lookup = 16, drafts = -1, cpu_threads = 0;
@@ -692,7 +709,8 @@ int parse_args(int argc, char** argv, Args& o) {
         else if (a == "--main-gpu-clocks") o.main_clocks = next();   // this card's clocks locked while a request runs
         else if (a == "--cell-gpu-clocks") o.cell_clocks = next();   // their clocks locked while a request runs
         else if (a == "--cell-gpu-reserve-mib") o.cell_keep = next();   // the VRAM each leaves free ("-": by its use)
-        else if (a == "--clocks-hold") {                                // a time with its unit (1s, 500ms)
+        else if (a == "--warm-ms") o.warm_ms = std::max(0, std::atoi(next()));
+        else if (a == "--clocks-hold") {   // a time with its unit (1s, 500ms)
             std::string e;
             if (!lamina::program::parse_seconds(next(), o.clocks_hold, e)) {
                 std::fprintf(stderr, "lamina: --clocks-hold %s\n", e.c_str());
@@ -1086,7 +1104,7 @@ int run_engine(int argc, char** argv, bool check_only) {
     Drafts dr;
     if (const int rc = configure(o, m, spark, ld, E, dr); rc != 0) return rc;
     if (o.serve) {
-        Serve sv(E, m.eos, o.copt, dr);
+        Serve sv(E, m.eos, o.copt, dr, o.warm_ms);
         const int rc = sv.run();
         E.profile_write(true);
         return rc;
