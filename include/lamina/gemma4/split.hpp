@@ -41,6 +41,15 @@ inline uint64_t cell_bytes(const Geometry& g, int64_t l, bool q8) {
     return l < g.n_kv_layers ? 2 * kv_cell_bytes(g, l, q8) * (uint64_t) (g.full(l) ? 1 : ring_cells(g)) : 0;
 }
 
+/// The routed blobs a decode or verify window reads at most (its rows' picks)
+inline int64_t window_blobs(const Geometry& g) {
+    return std::min<int64_t>((int64_t) sizes::kMaxT * g.top_k, g.n_expert);
+}
+
+/// The window's stage of a card whose layers keep their experts in RAM: a window's routed blobs at most, of a layer
+/// whose blobs take `blob` bytes each
+inline uint64_t ram_stage_bytes(const Geometry& g, uint64_t blob) { return (uint64_t) window_blobs(g) * blob; }
+
 /// The first layer the last card takes: from the last window and full layers on with a drafter (it reads their
 /// cells), else the last alone
 inline int last_card_from(const Geometry& g, bool drafter) {
@@ -51,6 +60,7 @@ using lamina::core::context_cells;
 using lamina::core::counted_stages;
 using lamina::core::fill_stages;
 using lamina::core::grown_rows;
+using lamina::core::RamSplit;
 using lamina::core::split_stages;
 
 }   // namespace lamina::gemma4

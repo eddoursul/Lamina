@@ -599,7 +599,10 @@ not hold has its layers split over the fewest of the config's cards that hold th
 (`--max-context N` another; the preset's cards: an RTX 3090, then `auto`, every other GPU), each card's share in
 proportion to its free VRAM, the last with the embedding, the head and the drafter; a forward's rows go from card to
 card (`--layer-split N,N` sets the layers each takes). A split gives one card's numbers; spread so, the 31B's Q8_0 over
-three cards decoded 14% faster than with each card filled in turn. E2B's and E4B's per-layer inputs' table (1.2 and
+three cards decoded 14% faster than with each card filled in turn. Where the cards do not hold the 26B-A4B at those
+cells, the routed experts of its last layers stay in pinned RAM, as Mistral 5 Nano's (below), the drafts kept: on a
+12 GB card's stand-in 13-15 of its 30 layers', thinking at 107 tok/s on an RTX 5070 Ti's x16 link and 23 on an RTX
+3090's x4 one ([COMPARISON.md](COMPARISON.md#gemma-4)). E2B's and E4B's per-layer inputs' table (1.2 and
 1.5 GiB; Google's, in Q6_K, 1.8 and 2.2) stays in pinned RAM, a row a token read across the bus, as fast as from VRAM,
 and their layers on one card. Five layers of six attend their last 1,024 tokens and the
 sixth every token (E2B: four of five, E4B five of six, over 512 tokens), so K and V are kept whole for those alone;

@@ -677,6 +677,20 @@ The same answers in both engines, an option's probability within 0.015. The repo
 12B with unsloth's QAT drafter (`--drafter`) drafted 3.37 / 3.19 / 3.72 tokens a pass on the code, thinking and edit
 requests (unsloth's QAT file 3.45 / 3.08 / 3.74), 216 / 192 / 220 tok/s.
 
+A 12 GB card, measured on 2026-12-22 (`LAMINA_VRAM_CAP_MIB=12288`: the card's free VRAM less the 12 GiB a 12 GB card
+lacks), does not hold the 26B-A4B's QAT file: Lamina keeps the routed experts of its last layers in pinned RAM, a
+window's copied to the card across its link (13 of the 30 layers' on the RTX 3090, 5.2 GiB; 15 on the RTX 5070 Ti,
+whose desktop and reserve take more), llama.cpp 13 layers' on its CPU (`--n-cpu-moe 13`, the rest on the whole card).
+The link sets Lamina's rate: the RTX 3090 here sits on a PCIe 4.0 x4 link (6.7 GB/s), the RTX 5070 Ti on x16 (PCIe
+5.0, ~55 GB/s); the CPU reads the RAM at ~55 GB/s. Thinking (3,000 tokens) and the 19.6K-token prompt, in tok/s:
+
+| 26B-A4B on 12 GB | llama.cpp | llama.cpp, drafter | Lamina, no drafts | Lamina |
+|---|---|---|---|---|
+| RTX 5070 Ti: thinking | 72.1 | 103.9 | 77.0 | 107.5 |
+| RTX 5070 Ti: 19.6K-token prompt | 1,257 | 1,234 | 2,336 | 2,332 |
+| RTX 3090 (x4 link): thinking | 64.8 | 85.1 | 17.4 | 23.3 |
+| RTX 3090 (x4 link): 19.6K-token prompt | 634 | 628 | 769 | 768 |
+
 ## Mistral 5 Nano
 
 The engine's nemochonk path (`src/nemochonk`) on lmstudio-community's MXFP4_MOE of Mistral 5 Nano Preview

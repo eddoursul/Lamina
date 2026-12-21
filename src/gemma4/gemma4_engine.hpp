@@ -101,6 +101,10 @@ struct Card {
     lamina::core::TokenStage tok_stage;   // pos0's pinned staging: [0] the position, [1..] the tokens
     unsigned long long* grp_ptr = nullptr;
     int32_t *grp_start = nullptr, *n_groups = nullptr, *ent_dst = nullptr, *ent_tok = nullptr;
+    // a window's routed blobs of a layer whose experts are in RAM, copied here (its picks' cap of the card's widest
+    // such layer), and their addresses
+    uint8_t* ram_stage = nullptr;
+    unsigned long long* staged = nullptr;
     void* argmax_scratch = nullptr;
     // the decode attention's partials: [rows][heads][chunks] of the widest head
     float *pacc = nullptr, *pm = nullptr, *pl = nullptr;

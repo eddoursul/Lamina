@@ -2,7 +2,7 @@
 // hold the layers, each card's bytes in proportion to its room, the drafter's layers on the last card, and on random
 // layers and rooms the spread within every card's room on fill_stages' cards; the rings, cells, one-card rule and
 // --layer-split counts both plans size it by; the longest context a split holds (lamina/core/layer_split.hpp's
-// most_cells, NemoChonk's plan).  CPU only.
+// most_cells, NemoChonk's plan); the MoE layers' experts a plan keeps in RAM (RamSplit, both paths').  CPU only.
 #include "lamina/gemma4/split.hpp"
 
 #include <cstdint>
@@ -145,6 +145,40 @@ int main() {
         check(lamina::core::most_cells(4, 6, holds) == 4, "most cells: up to the trained context's whole chunks");
         check(lamina::core::most_cells(4, 1000, [](int64_t) { return false; }) == 0, "most cells: none held");
         check(lamina::core::most_cells(4, 1000, [](int64_t) { return true; }) == 1000, "most cells: all of them");
+    }
+    {   // experts in RAM: 6 layers of 10 bytes and a byte a cell, the MoE layers 1-5's 6 bytes of experts among them
+        // (3 blobs of 2), a window's stage of 2 blobs (4 bytes) on a card whose layers keep theirs in RAM; 10 cells
+        const auto ram_split = [](Bytes room) {
+            lamina::core::RamSplit b;
+            b.weights = Bytes(6, 10);
+            b.per_cell = Bytes(6, 1);
+            b.experts = {0, 6, 6, 6, 6, 6};
+            b.room = std::move(room);
+            b.ram.assign(6, 0);
+            b.n_expert = 3;
+            b.window = 2;
+            b.last_from = 5;
+            b.buffers = [](int64_t) { return (uint64_t) 0; };
+            return b;
+        };
+        const std::vector<char> none(6, 0), last3 = {0, 0, 0, 1, 1, 1}, moe = {0, 1, 1, 1, 1, 1};
+        lamina::core::RamSplit b = ram_split({200});
+        b.fill_ram({}, 10);
+        check(b.ram == none && b.split_at(10) == Ends{6}, "ram: a card that holds the layers keeps their experts");
+        b = ram_split({110});   // (120 bytes: layer 5 out leaves 114 and the stage, 4 out 112, 3 out 106)
+        b.fill_ram({}, 10);
+        check(b.ram == last3 && b.split_at(10) == Ends{6},
+              "ram: the last layers' experts until the card holds the rest");
+        b = ram_split({80});
+        b.fill_ram({}, 10);
+        check(b.ram == moe && b.split_at(10).empty(), "ram: every MoE layer's, the card still short: none");
+        b = ram_split({100, 50});   // (--layer-split 3,3: the second card's 60 bytes past its 50)
+        b.fill_ram({3, 6}, 10);
+        check(b.ram == last3 && b.ends_at({3, 6}, 10) == Ends({3, 6}), "ram: --layer-split, the card that overflows");
+        b = ram_split({50, 100});   // (the first card's 60: its layers 1-2 out, layer 0 has none)
+        b.fill_ram({3, 6}, 10);
+        check(b.ram == std::vector<char>({0, 1, 1, 0, 0, 0}) && b.ends_at({3, 6}, 10).empty(),
+              "ram: --layer-split, the first card's layers alone, short with them out");
     }
     std::printf(failed ? "%d FAILED\n" : "all passed\n", failed);
     return failed ? 1 : 0;

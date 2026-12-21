@@ -17,6 +17,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 #include <vector>
@@ -50,6 +51,7 @@ struct Layer {
     K::NativeExpertLayout gl;
     uint8_t* experts = nullptr;   // n_expert blobs, `stride` bytes apart
     size_t stride = 0;
+    bool in_ram = false;   // the experts in pinned RAM (Model::ram_experts), `experts` the cards' mapped address
     // the per-layer input (E2B, E4B): x += rms(ple_proj(gelu(ple_gate x) * the layer's input)) * ple_norm
     Mat ple_gate, ple_proj;
     const float* ple_norm = nullptr;
@@ -85,6 +87,7 @@ struct Model {
     // per_layer_model_proj [n_embd -> n_ple n_layers] and its norm [n_ple]
     Mat ple, ple_model;
     lamina::core::Mapped<uint8_t> ple_host;
+    std::deque<lamina::core::Mapped<uint8_t>> ram_experts;   // the experts of the layers that keep them in RAM
     size_t ple_row = 0;
     const float* ple_model_norm = nullptr;
     Drafter drafter;

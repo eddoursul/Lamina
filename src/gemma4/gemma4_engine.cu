@@ -206,8 +206,14 @@ void Engine::experts_rows(const Layer& L, int r0, int T) {
     } else {
         K::group_rank<false><<<1, K::kGroupRankEntries, 0, st>>>(ids, n_ent, Kp, nullptr, L.experts, L.stride, grp_ptr,
                                                                  grp_start, n_groups, ent_dst, ent_tok);
+        const unsigned long long* blobs = grp_ptr;
+        if (L.in_ram) {   // (the routed blobs into VRAM first, by the whole card)
+            K::stage_blobs<<<K::kStageBlobBlocks, K::kStageBlobThreads, 0, st>>>(
+                grp_ptr, n_groups, (uint32_t) (L.stride / sizeof(int4)), reinterpret_cast<int4*>(ram_stage), staged);
+            blobs = staged;
+        }
         quant(h2 + at, N, T);
-        K::native_expert_grouped(L.gl, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
+        K::native_expert_grouped(L.gl, blobs, grp_start, n_groups, ent_dst, ent_tok,
                                  std::min<int64_t>(n_ent, g.n_expert), n_ent, pr.xq,
                                  (int64_t) (N / 32) * lamina::kQ8_1Bytes, escr, erows, st);
     }

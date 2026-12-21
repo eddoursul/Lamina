@@ -138,7 +138,7 @@ void Engine::experts_rows(const Layer& L, int r0, int T) {
     const int64_t cap = std::min<int64_t>(n_ent, g.n_expert);
     const unsigned long long* blobs = grp_ptr;
     if (L.in_ram) {   // (the routed blobs into VRAM first, by the whole card)
-        nck::k_stage_blobs<<<nck::kStageBlocks, nck::kStageThreads, 0, st>>>(
+        K::stage_blobs<<<K::kStageBlobBlocks, K::kStageBlobThreads, 0, st>>>(
             grp_ptr, n_groups, (uint32_t) (L.stride / sizeof(int4)), reinterpret_cast<int4*>(ram_stage), staged);
         blobs = staged;
     }

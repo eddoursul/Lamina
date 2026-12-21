@@ -167,6 +167,14 @@ uint64_t Engine::card_bytes(const Model& m, int rows, int64_t ctx, bool float_ma
 namespace {
 
 /// Each card's stream and its buffers of a fixed size; the head's on the last
+/// The widest blob of stage s's layers that keep their experts in RAM (0: none)
+uint64_t ram_blob(const Model& m, int s) {
+    uint64_t widest = 0;
+    for (int64_t l = m.stage_begin(s); l < m.stage_end[(size_t) s]; ++l)
+        if (m.layers[(size_t) l].in_ram) widest = std::max<uint64_t>(widest, m.layers[(size_t) l].stride);
+    return widest;
+}
+
 void card_buffers(Engine& e, const Widths& w) {
     const Geometry& g = e.m->g;
     const int S = e.n_cards();
@@ -186,6 +194,10 @@ void card_buffers(Engine& e, const Widths& w) {
         if (g.moe()) {
             e.n_groups = dzero<int32_t>(1);
             CK(lamina::core::dmalloc(&e.escr, K::native_expert_scratch_bytes((int64_t) (kMaxT * Kp), g.n_ff_exp)));
+            if (const uint64_t b = ram_stage_bytes(g, ram_blob(*e.m, s)); b > 0) {
+                e.ram_stage = dzero<uint8_t>((size_t) b);
+                e.staged = dzero<unsigned long long>((size_t) window_blobs(g));
+            }
         }
         if (e.use_mmq) e.pr.mctx = std::make_unique<MMQ::Context>();
         if (e.use_mmq && g.moe()) {
