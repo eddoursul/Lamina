@@ -1,4 +1,4 @@
-// src/nemochonk/nemochonk_kernels.cuh - NemoChonk's own kernels (nemochonk_engine.cu alone includes it), in fast math
+// src/nemochonk/nemochonk_kernels.cuh - NemoChonk's own kernels, in fast math
 // as ggml-cuda: the hyper-connections' reads and writes of the residual streams, the norms, the gated DeltaProduct's
 // conv and its recurrence, the attention's cells, the indexer's scores and their top-k, multi-query attention over a
 // row's cells, the MLPs' clamped relu^2.  llama.cpp's src/models/nemochonk.cpp is the reference.
@@ -6,6 +6,7 @@
 
 #include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/warp.cuh"
+#include "lamina/nemochonk/geometry.hpp"
 #include "lamina/nemochonk/kernel_sizes.hpp"
 
 #include <cuda_fp16.h>
@@ -508,6 +509,36 @@ __device__ __forceinline__ int block_scan(int v, int* sh, int* total) {
     return x - v + (warp > 0 ? sh[warp - 1] : 0);
 }
 
+__device__ __forceinline__ void emit_picks(const float* row, int n, uint32_t prefix, int left, int* sh, int32_t* out) {
+    // Scan counts above and equal to the threshold together. Only the first `left` ties occupy output slots.
+    constexpr int per = 4;
+    constexpr int tie = 1 << 16;
+    static_assert(kSelectThreads * per < tie / 2);
+    int above = 0, equal = 0;
+    for (int c0 = 0; c0 < n; c0 += kSelectThreads * per) {
+        const int c = c0 + threadIdx.x * per;
+        int flags[per] = {}, count = 0;
+#pragma unroll
+        for (int i = 0; i < per; ++i) {
+            if (c + i >= n) continue;
+            const uint32_t key = order_key(row[c + i]);
+            flags[i] = key > prefix ? 1 : key == prefix ? tie : 0;
+            count += flags[i];
+        }
+        int total = 0;
+        const int before = block_scan(count, sh, &total);
+        int rank = equal + before / tie;
+        int at = above + before % tie + min(rank, left);
+#pragma unroll
+        for (int i = 0; i < per; ++i) {
+            if (flags[i] == 1 || (flags[i] == tie && rank < left)) out[at++] = c + i;
+            rank += flags[i] == tie;
+        }
+        above += total % tie;
+        equal += total / tie;
+    }
+}
+
 /// Row t's top `k` scores among the cells it sees (rows that see no more: skipped), their cells in ascending order into
 /// sel[t][0..k): a radix select of the k-th largest score's bits, then the cells above it and, of those equal to it,
 /// the first ones.  A row a block.
@@ -541,22 +572,7 @@ __global__ void __launch_bounds__(kSelectThreads) k_select(const float* scores, 
         left = s_left;
         mask |= (uint32_t) (kRadix - 1) << shift;
     }
-    // prefix: the k-th largest key; `left` of the keys equal to it are taken, the first ones
-    int base = 0, eq_base = 0;
-    int32_t* out = sel + (size_t) t * k;
-    for (int c0 = 0; c0 < n; c0 += blockDim.x) {
-        const int c = c0 + threadIdx.x;
-        const uint32_t key = c < n ? order_key(row[c]) : 0;
-        const bool above = c < n && key > prefix, eq = c < n && key == prefix;
-        int eq_total = 0;
-        const int eq_rank = eq_base + block_scan(eq ? 1 : 0, sh, &eq_total);
-        const bool take = above || (eq && eq_rank < left);
-        int taken = 0;
-        const int at = base + block_scan(take ? 1 : 0, sh, &taken);
-        if (take) out[at] = c;
-        base += taken;
-        eq_base += eq_total;
-    }
+    emit_picks(row, n, prefix, left, sh, sel + (size_t) t * k);
 }
 
 constexpr int kAttnThreads = 256;
