@@ -177,6 +177,35 @@ function(lamina_ggml_tq_overlay GGML OUT)
   _tq_edit(_m AFTER "static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {\n"
     "    GGML_ASSERT(!args.x_tab || args.nchannels_x <= 16); // LAMINA: the kernel's 16 bases\n    const char * xb[16];\n    for (int i = 0; i < 16; ++i) {\n        xb[i] = args.x_tab ? args.x_tab[i] : args.x;\n    }\n")
   _tq_edit_all(_m "(args.x, (const char *) args.fusion.gate," "(LAMINA_MMQ_X_ARGS(xb), (const char *) args.fusion.gate," 3)
+
+  # ---- mmq.cuh: the stream-k fixup instantiated once per distinct body (src/prefill/mmq_fixup.cu) ---------------------
+  # mul_mat_q_stream_k_fixup is a template of the type, yet its code reads only the tile's width, the row layout, its
+  # threads, the tile's rows and the k loop's blocks a step, which the types share: every type's TU compiled the same
+  # bodies again.  It becomes a template of those, the launcher calls lamina_mmq_fixup, and that TU alone has the kernels.
+  _tq_edit(_m REPLACE
+    "template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>\n__launch_bounds__((mul_mat_q_stream_k_fixup_nthreads<type, J, fallback, prec_src1>()), 1)\nstatic __global__ void mul_mat_q_stream_k_fixup("
+    "template <int J, bool fallback, int nthreads, int I, int blocks_per_iter> // LAMINA: lamina_mmq_fixup's\n__launch_bounds__(nthreads, 1)\nstatic __global__ void mul_mat_q_stream_k_fixup(")
+  _tq_edit(_m REPLACE
+    "    constexpr int nwarps          = mul_mat_q_stream_k_fixup_nthreads<type, J, fallback, prec_src1>() / warp_size;\n    constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);\n    constexpr int qk              = ggml_cuda_type_traits<type>::qk;\n    constexpr int ITER_K          = ggml_cuda_mmq_get_K_vram(type, J, fallback, prec_src1);\n    constexpr int blocks_per_iter = ITER_K / qk;\n"
+    "    constexpr int nwarps          = nthreads / warp_size;\n")
+  _tq_edit(_m BEFORE "struct mmq_args {\n"
+    "// LAMINA: mul_mat_q_stream_k_fixup's launch: its arguments, and the one TU that instantiates it (src/prefill/mmq_fixup.cu)
+struct lamina_mmq_fixup_args {
+    const int32_t * ids_dst; const ggml_cuda_mm_id_tile_spec * tile_spec; float * dst; float * tmp_last_tile;
+    uint3 blocks_per_ne00; int nrows_x; int ncols_dst; int stride_col_dst; uint3 nchannels_y; int stride_channel_dst;
+    uint3 nsamples_y; int stride_sample_dst; uint3 ntj;
+};
+void lamina_mmq_fixup(int J, bool fallback, int nthreads, int I, int blocks_per_iter, dim3 grid, dim3 block,
+        cudaStream_t stream, const lamina_mmq_fixup_args & a);
+
+")
+  _tq_edit(_m REPLACE
+    "    mul_mat_q_stream_k_fixup<type, J, fallback, prec_src1><<<block_nums_fixup, block_dims_fixup, 0, stream>>>\n        (args.ids_dst, args.tile_spec, args.dst, tmp_fixup.ptr, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,\n         args.nrows_dst, nchannels_y_fd, args.stride_channel_dst, nsamples_y_fd, args.stride_sample_dst,\n         ntj_fd);"
+    "    lamina_mmq_fixup(J, fallback, block_dims_fixup.x*block_dims_fixup.y, config.I, config.K_vram/ggml_cuda_type_traits<type>::qk,
+        block_nums_fixup, block_dims_fixup, stream,
+        {args.ids_dst, args.tile_spec, args.dst, tmp_fixup.ptr, blocks_per_ne00_fd, (int) args.nrows_x, (int) args.ncols_dst,
+         (int) args.nrows_dst, nchannels_y_fd, (int) args.stride_channel_dst, nsamples_y_fd, (int) args.stride_sample_dst,
+         ntj_fd});")
   _tq_write("${OUT}/mmq.cuh" "${_m}")
 
   # ---- mmq-load-tiles.cuh: the loader, at the end -------------------------------------------------------------------
