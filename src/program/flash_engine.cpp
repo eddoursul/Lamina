@@ -1861,8 +1861,7 @@ int FlashEngine::make_tiers() {
     auto adapt = [&](std::string& adapt_err) -> bool {
         const bool tiers_adapt = tier2.on() && !o.no_second_gpu_adapt;
         if (!tier.adapt(drive.d.usage, adapt_err, !tiers_adapt)) return false;
-        if (!tiers_adapt) return true;
-        for (int t = 0; t < n_tiers; ++t)
+        for (int t = 0; tiers_adapt && t < n_tiers; ++t)
             if (!tiers[(size_t) t].adapt.adapt(drive.d.usage, adapt_err, t + 1 == n_tiers)) return false;
         return pump_gap(&drive, adapt_err);
     };

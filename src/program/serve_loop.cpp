@@ -312,7 +312,27 @@ void ServeLoop::replan() {
     replace_t0 = Clock::now();
 }
 
+void ServeLoop::finish_refill() {
+    std::string e;
+    auto step = [&](lamina::core::AdaptiveTier& t) { return !t.refill_left() || t.refill_step(e); };
+    auto left = [&] {
+        return tier.refill_left() ||
+               std::any_of(tiers.begin(), tiers.end(), [](const TierSlot& ts) { return ts.adapt.refill_left(); });
+    };
+    while (e.empty() && left() && !in->ready()) {
+        bool ok = step(tier);
+        for (TierSlot& ts : tiers) ok = ok && step(ts.adapt);
+        if (!ok) std::fprintf(stderr, "lamina serve: the lent slots' refill between requests: %s\n", e.c_str());
+    }
+}
+
 bool ServeLoop::next_line(std::string& out) {
+    finish_refill();
+    if (replan_due) {
+        replace_left = 0;   // (a plan is for the residency it was made at)
+        if (!in->ready()) replan();
+        replan_due = false;
+    }
     while (replace_left > 0 && !in->ready()) {
         replace_left = arena_src.replace_some(16);
         if (replace_left == 0)
@@ -342,6 +362,8 @@ void ServeLoop::pp_line(int64_t done) {
 }
 
 void ServeLoop::land_moves() {
+    tier.drop_queued();
+    for (TierSlot& ts : tiers) ts.adapt.drop_queued();
     tier.apply_pending(true);
     for (TierSlot& ts : tiers) ts.adapt.apply_pending(true);
 }
@@ -1113,7 +1135,7 @@ void ServeLoop::answer(Request& rq) {
     pcache->spare();   // (the next run's checkpoint buffers, pinned, after the answer)
     check_stack_limit(rv.main_gpu);
     for (const int d : rv.tier_gpus) check_stack_limit(d);
-    if (replace) replan();
+    replan_due = replace;
     profile_dirty = true;
 }
 
