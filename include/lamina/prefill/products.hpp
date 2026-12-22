@@ -12,6 +12,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 
 namespace lamina::prefill {
@@ -46,6 +47,13 @@ struct Products {
     void quant(const float* in, int n, int T, cudaStream_t st);
     /// out [T][w.n_out] = w . quant's input
     void mm(const lamina::core::Mat& w, float* out, int T, cudaStream_t st);
+    /// A product of quant's input: out [T][w.n_out] = w . it
+    struct Out {
+        const lamina::core::Mat& w;
+        float* out;
+    };
+    /// mm() for each of `outs`, bitwise: a window's Q8_0 matrices in one launch (its cost paid once)
+    void mm_group(std::initializer_list<Out> outs, int T, cudaStream_t st);
 
 private:
     void mm_float(const lamina::core::Mat& w, float* out, int T, cudaStream_t st);

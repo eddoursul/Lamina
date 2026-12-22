@@ -667,6 +667,9 @@ if(LAMINA_ENABLE_CUDA)
   lamina_kernel_test(mmvq_multi_parity tests/kernels/mmvq_multi_parity.cpp)
   # Several Q8_0 products in one launch (native_mmvq_jobs) against a launch each: bitwise.
   lamina_kernel_test(mmvq_jobs_parity tests/kernels/mmvq_jobs_parity.cpp)
+  # A forward's products of one input in a group (Products::mm_group) against a call each: bitwise.
+  lamina_kernel_test(products_group_parity tests/prefill/products_group_parity.cpp LIBS lamina_mmq)
+  set_tests_properties(products_group_parity PROPERTIES SKIP_RETURN_CODE 77)
   # A checkpoint inside an Inkling 2 prompt chunk (its window ring and convolution states at a row) against the state
   # a chunk that ends at that row leaves: bitwise (synthetic cells and rows).
   lamina_kernel_test(ink_marks_parity tests/inkling2/marks_parity.cu)

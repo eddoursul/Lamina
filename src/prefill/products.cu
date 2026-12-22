@@ -82,6 +82,24 @@ void Products::mm(const Mat& w, float* out, int T, cudaStream_t st) {
     }
 }
 
+void Products::mm_group(std::initializer_list<Out> outs, int T, cudaStream_t st) {
+    K::MmvqJob jobs[K::kMmvqJobs];
+    const Out* grouped[K::kMmvqJobs];
+    int n = 0;
+    for (const Out& o : outs) {
+        if (T <= window && o.w.type == lamina::GgmlType::Q8_0 && n < K::kMmvqJobs) {
+            jobs[n] = {o.w.d, xq, o.out, (int) o.w.n_out, xil};
+            grouped[n++] = &o;
+        } else {
+            mm(o.w, o.out, T, st);
+        }
+    }
+    if (n > 1 && (T == 1 ? K::native_mmvq_jobs(lamina::GgmlType::Q8_0, jobs, n, pn, T, st)
+                         : K::native_mmvq_il_jobs(lamina::GgmlType::Q8_0, jobs, n, pn, T, st)))
+        return;
+    for (int i = 0; i < n; ++i) mm(grouped[i]->w, grouped[i]->out, T, st);
+}
+
 void Products::mm_float(const Mat& w, float* out, int T, cudaStream_t st) {
     if (w.type == lamina::GgmlType::F32) {
         const auto* wd = reinterpret_cast<const float*>(w.d);

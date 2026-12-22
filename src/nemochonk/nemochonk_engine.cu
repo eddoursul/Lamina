@@ -48,11 +48,7 @@ void Engine::attention(const Layer& L, const AttnCells& c, const int32_t* p0, in
     const Geometry& g = m->g;
     const int N = (int) g.n_embd, H = (int) g.n_head, IH = (int) g.idx_heads, K = (int) g.idx_top_k;
     quant(x, N, T);
-    mm(L.wq, aq, T);
-    mm(L.wk, ak, T);
-    mm(L.wv, av, T);
-    mm(L.ik, ikr, T);
-    mm(L.iw, iw, T);
+    mm_group({{L.wq, aq}, {L.wk, ak}, {L.wv, av}, {L.ik, ikr}, {L.iw, iw}}, T);
     const nck::Cells nc{c.k, c.v, c.ik, m->kv_q8};
     nck::k_put_cells<<<T, nck::kIdxDim, 0, st>>>(ak, av, ikr, L.ik_norm, L.ik_norm_b, g.eps_ln, nc, p0);
     check("k_put_cells");
@@ -93,12 +89,7 @@ void Engine::deltaproduct(size_t li, int T) {
     // (a verify window's inputs into the layer's own buffers, its kept rows replayed from them: commit_part)
     const GdpWindow w = verifying ? wins[li] : GdpWindow{gq, gk, gv, gmix, ga, gb};
     quant(x, N, T);
-    mm(L.wq, w.q, T);
-    mm(L.wk, w.k, T);
-    mm(L.wv, w.v, T);
-    mm(L.wg, gz, T);
-    mm(L.alpha, w.a, T);
-    mm(L.beta, w.b, T);
+    mm_group({{L.wq, w.q}, {L.wk, w.k}, {L.wv, w.v}, {L.wg, gz}, {L.alpha, w.a}, {L.beta, w.b}}, T);
     const GdpState& s = states[li];
     const nck::ConvIn in{w.q, w.k, w.v, L.wq.n_out, L.wk.n_out, L.wv.n_out};
     const int C = (int) g.ssm_channels();

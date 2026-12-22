@@ -48,6 +48,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -319,6 +320,7 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     /// The current card's products: their input, then out [T][w.n_out] = w . it
     void quant(const float* in, int n, int T) { pr.quant(in, n, T, st); }
     void mm(const Mat& w, float* out, int T) { pr.mm(w, out, T, st); }
+    void mm_group(std::initializer_list<lamina::prefill::Products::Out> outs, int T) { pr.mm_group(outs, T, st); }
 };
 
 }   // namespace lamina::nemochonk
