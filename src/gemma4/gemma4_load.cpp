@@ -116,8 +116,9 @@ bool ple_table(Loader& L, Model& m) {
 }
 
 /// The plan's bytes (RamSplit): each layer's weights, routed experts and cells (a full layer's a cell, a window
-/// layer's its ring), the last GPU's (the embedding, the final norm, the logits, the drafter), each GPU's free VRAM
-/// less its reserve, the engine's buffers there at a context (Engine::card_bytes at a prompt chunk of where.chunk rows)
+/// layer's its ring), the last GPU's (the embedding and what a split's takes for the first card, the final norm, the
+/// logits, the drafter), each GPU's free VRAM less its reserve, the engine's buffers there at a context
+/// (Engine::card_bytes at a prompt chunk of where.chunk rows)
 RamSplit split_bytes(const lamina::GgufModel& gm, const Model& m, const Placement& where, const std::vector<int>& devs,
                      uint64_t draft_bytes) {
     const Geometry& g = m.g;
@@ -147,6 +148,7 @@ RamSplit split_bytes(const lamina::GgufModel& gm, const Model& m, const Placemen
     for (size_t l = 0; l < nl; ++l)
         (g.full((int64_t) l) ? b.per_cell : b.weights)[l] += cell_bytes(g, (int64_t) l, m.kv_q8);
     const int rows = std::max(kMaxT, where.chunk);
+    if (devs.size() > 1) b.last += split_embed_bytes(g, rows);
     b.buffers = [&m, rows, floats, bf16_experts](int64_t cells) {
         return Engine::card_bytes(m, rows, cells, floats, bf16_experts);
     };

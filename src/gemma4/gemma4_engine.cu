@@ -220,7 +220,7 @@ void Engine::experts_rows(const Layer& L, int r0, int T) {
     g4k::k_combine<<<T, kRowThreads, 0, st>>>(erows, ewts, nullptr, Kp, moe + at, N);
 }
 
-void Engine::route_sorted(const Layer& L, int T) {
+void Engine::route_sorted(const Layer& L, int T, bool to_host) {
     const Geometry& g = m->g;
     const int N = (int) g.n_embd, E = (int) g.n_expert, Kp = (int) g.top_k, n_ent = T * Kp;
     // the router's logits as one product, each row's picks
@@ -233,8 +233,8 @@ void Engine::route_sorted(const Layer& L, int T) {
     r.K = N;
     K::gemm32(r, pr.gscr, st);
     g4k::k_route_rows<<<T, 32, 0, st>>>(lg_r, L.down_scale, E, Kp, ids, ewts);
-    // the entries sorted by expert; the most rows one has and the bounds on the host (MMQ's tiles)
     CK(K::sort_entries(ids, n_ent, Kp, E, rcnt, rcur, rbounds, rmax, ent_dst, ent_tok, rinv, st));
+    if (!to_host) return;
     CK(cudaMemcpyAsync(hroute, rmax, 4, cudaMemcpyDeviceToHost, st));
     CK(cudaMemcpyAsync(hroute + 1, rbounds, ((size_t) E + 1) * 4, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
@@ -243,7 +243,10 @@ void Engine::route_sorted(const Layer& L, int T) {
 void Engine::experts_mmq(const Layer& L, int T) {
     const Geometry& g = m->g;
     const int N = (int) g.n_embd, E = (int) g.n_expert, Kp = (int) g.top_k, FE = (int) g.n_ff_exp, n_ent = T * Kp;
-    route_sorted(L, T);
+    // on one card MMQ's tiles come from the bounds on the host, none empty; a split lays them out on the device, so
+    // that the host waits for no layer and the cards run a prompt's chunks at once
+    const bool one = cards.empty();
+    route_sorted(L, T, one);
     // gate+up of each expert's rows, GEGLU, down into the sorted rows; the combine reads them through rinv
     MMQ::quantize(h2, ent_tok, pr.mq_x, L.gl.gu_type, N, N, n_ent, st);
     MMQ::Product gu;
@@ -255,11 +258,12 @@ void Engine::experts_mmq(const Layer& L, int T) {
     gu.n = E;
     gu.xq = pr.mq_x;
     gu.bounds = rbounds;
-    gu.bounds_h = hroute + 1;
+    gu.bounds_h = one ? hroute + 1 : nullptr;
     gu.ids = ident;
     gu.ids_rows = ident_rows;
     gu.total_rows = n_ent;
-    gu.max_rows = hroute[0];
+    gu.max_rows = one ? hroute[0] : T;             // (a token picks an expert once)
+    gu.opt_rows = one ? 0 : (n_ent + E - 1) / E;   // the tile width for an expert's mean rows, as llama.cpp's launches
     gu.dst = mq_gu;
     gu.ld_dst = 2 * FE;
     pr.mctx->run(gu, st);
@@ -271,7 +275,7 @@ void Engine::experts_mmq(const Layer& L, int T) {
 void Engine::experts_gemm(const Layer& L, int T) {
     const Geometry& g = m->g;
     const int N = (int) g.n_embd, E = (int) g.n_expert, Kp = (int) g.top_k, FE = (int) g.n_ff_exp, n_ent = T * Kp;
-    route_sorted(L, T);
+    route_sorted(L, T, true);
     // a product per expert over its sorted rows: X its rows (BF16), W its matrix, the rows of Y at its bound
     auto each = [&](const uint16_t* rows, int n_in, size_t off, float* y, int n_out) {
         for (int e = 0; e < E; ++e) {
@@ -386,6 +390,37 @@ void Engine::forward_part(int T, int heads) {
         return;
     }
     part_body(T, heads);
+}
+
+void Engine::embed_ahead(const int32_t* toks, int T) {
+    SplitEmbedding& e = split_embd;
+    const int64_t N = m->g.n_embd;
+    use_card(n_cards() - 1);
+    e.stage.put(e.tok_pos, pos, toks, T, e.st);
+    K::iq_embed_rows(m->embd.type, m->embd.d, m->embd_row, m->g.n_vocab, e.tok_pos + 1, T, N, e.x, e.st);
+    hand_off(0, cards[0].x, e.x, (size_t) (T * N) * sizeof(float), e.st, e.ev);
+}
+
+void Engine::chunk(const int32_t* toks, int T, int heads, int next) {
+    if (cards.empty()) {
+        put_tokens(toks, T);
+        forward_part(T, heads);
+        CK(cudaStreamSynchronize(st));   // (feed's progress counts chunks read; nothing else to run meanwhile)
+        return;
+    }
+    // Every copy is queued in the order the cards come to it: a copy behind a wait holds up those queued after it on
+    // its GPU's copy engine.  So a card's tokens go out with its layers, not with the first card's, and the next
+    // chunk's embedding before this one's rows go to the last card.
+    const int last = n_cards() - 1;
+    if (!split_embd.ahead) embed_ahead(toks, T);
+    for (int s = 0; s <= last; ++s) {
+        use_card(s);
+        tok_stage.put(pos0, pos, toks, T, st);
+        forward_part(T, heads);
+        if (s < last) hand(s + 1, T);
+        if (s == 0 && next > 0) embed_ahead(toks + T, next);
+    }
+    split_embd.ahead = next > 0;
 }
 
 void Engine::forward(int T, int heads) {

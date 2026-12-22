@@ -321,6 +321,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
         std::vector<uint64_t> keep;
         for (int s = 0; s < S; ++s)
             keep.push_back(reserve[(size_t) s] + cb.ring[(size_t) s] + chunks * cb.chunk[(size_t) s]);
+        if (S > 1) keep.back() += split_embed_bytes(g, prefill_max);
         tmax = grown_rows(tmax, prefill_max, free_vram(), keep, [&](int t) {
             CountBytes c;
             row_buffers(t, c);
@@ -337,6 +338,14 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
         tok_stage.alloc(tmax);
         if (use_mmq && g.moe()) MMQ::iota(ident, ident_rows, st);   // (after ident's zeros: dzero's landed)
     });
+    if (S > 1) {   // (the last card current: each_card's end)
+        SplitEmbedding& e = split_embd;
+        e.st = lamina::core::stream_new();
+        CK(cudaEventCreateWithFlags(&e.ev, cudaEventDisableTiming));
+        e.stage.alloc(tmax);
+        e.tok_pos = dzero<int32_t>((size_t) tmax + 1);
+        e.x = dzero<float>((size_t) tmax * g.n_embd);
+    }
     if (tmax > kMaxT)
         std::fprintf(stderr, "lamina: prompt chunks of %d rows, their products on %s%s\n", tmax,
                      use_mmq ? "MMQ (int8)" : "the MMVQ (a format or width MMQ does not take)",
@@ -379,7 +388,10 @@ void Engine::reset() {
     seq.clear();
 }
 
-int Engine::chunk_rows(int T) const { return img == nullptr ? T : picture_chunk_rows(*img, pos, T); }
+int Engine::chunk_rows(int64_t at, int64_t left) const {
+    const int T = (int) std::min<int64_t>(tmax, left);
+    return T == 0 || img == nullptr ? T : picture_chunk_rows(*img, at, T);
+}
 
 void Engine::stage_pictures(int T) {
     each_card([&](int s) {   // (the first card's embedding takes the rows, every card's window layers the map)
@@ -403,19 +415,18 @@ void Engine::stage_pictures(int T) {
 int64_t Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk) {
     int64_t done = 0;
     img_held = false;
+    split_embd.ahead = false;
     while (done < n) {
-        const int T = chunk_rows((int) std::min<int64_t>(tmax, n - done));
-        put_tokens(toks + done, T);
+        const int T = chunk_rows(pos, n - done);
         stage_pictures(T);
-        forward(T, done + T == n ? 1 : 0);
+        chunk(toks + done, T, done + T == n ? 1 : 0, chunk_rows(pos + T, n - done - T));
         seq.insert(seq.end(), toks + done, toks + done + T);
         advance(T);
         done += T;
-        CK(cudaStreamSynchronize(st));   // (the chunk read, the last card's done after the others': on_chunk's
-                                         // progress and the read's time count it)
         if (on_chunk && !on_chunk(done)) break;
     }
     each_card([&](int) { map_on = false; });   // (the decode's forwards are text)
+    CK(cudaStreamSynchronize(st));             // (the last card's done after the others': the read's time counts them)
     return done;
 }
 

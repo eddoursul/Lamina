@@ -171,6 +171,20 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
 
     // ---- a layer split (SplitCards): the current card's x rows [T][n_embd] to card `to`'s
     void hand(int to, int T) { hand_off(to, cards[(size_t) to].x, x, (size_t) T * m->g.n_embd * sizeof(float)); }
+    /// A prompt chunk's embedding rows for the first card, from the last, which holds the matrix (the head's): on a
+    /// stream and in buffers apart from that card's layers, so that they leave while the cards run the chunk before
+    struct SplitEmbedding {
+        cudaStream_t st = nullptr;
+        cudaEvent_t ev = nullptr;
+        lamina::core::TokenStage stage;
+        int32_t* tok_pos = nullptr;   // the position, then the tokens
+        float* x = nullptr;           // [tmax][n_embd]
+        bool ahead = false;           // the next chunk's rows are on their way (chunk)
+    } split_embd;
+    /// The T tokens' embedding rows to the first card, once it is through with the rows it has
+    void embed_ahead(const int32_t* toks, int T);
+    /// A prompt chunk, forward()'s work; `next`: the rows of the chunk after it, whose tokens follow (0: none)
+    void chunk(const int32_t* toks, int T, int heads, int next);
 
     // ---- sampling (the last card's)
     lamina::program::HeadSampler sampler{kMaxT};
@@ -198,9 +212,9 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
 
     /// The rows' tokens and position on the device (pinned staging)
     void put_tokens(const int32_t* toks, int T);
-    /// A prompt chunk's rows from position pos: at most T, fewer where a picture of img would be split (a picture
-    /// starts the next chunk)
-    int chunk_rows(int T) const;
+    /// The rows of a prompt chunk from position `at`, `left` rows to read: at most tmax, fewer where a picture of img
+    /// would be split (a picture starts the next chunk)
+    int chunk_rows(int64_t at, int64_t left) const;
     /// img's rows for the T rows from position pos: d_img (the request's, once), d_map, map_on
     void stage_pictures(int T);
     /// T <= kMaxT rows (put_tokens' tokens) at the position `pos` through every layer; the last `heads` rows' logits
@@ -212,7 +226,8 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     void part_body(int T, int heads);
     void advance(int T) { pos += T; }
     /// The tokens at the position, in forwards of up to tmax rows; the last row's logits stay.  on_chunk(done) after
-    /// each forward, false: the read ends there (the tokens read are returned).
+    /// each forward, false: the read ends there (the tokens read are returned).  A split's forwards are queued, not
+    /// waited for one by one: its cards run a prompt's chunks at once, each the one after the next card's.
     int64_t feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk = nullptr);
     /// Logits row r (host)
     void host_logits(int r, std::vector<float>& out);
@@ -232,9 +247,9 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     void experts(const Layer& L, int T);
     /// The experts of rows r0 .. r0 + T - 1 (T <= kMaxT): grouped by expert on the native kernels
     void experts_rows(const Layer& L, int r0, int T);
-    /// A prompt chunk's router (its logits as one product), each row's picks, the entries sorted by expert (the most
-    /// rows one has and the bounds in hroute)
-    void route_sorted(const Layer& L, int T);
+    /// A prompt chunk's router (its logits as one product), each row's picks, the entries sorted by expert; `to_host`:
+    /// the most rows one has and the bounds in hroute, waited for
+    void route_sorted(const Layer& L, int T, bool to_host);
     /// A prompt chunk's experts on MMQ: gate+up and down a launch each
     void experts_mmq(const Layer& L, int T);
     /// A prompt chunk's BF16 experts: each expert's rows rounded to BF16 (as llama.cpp's cuBLAS path rounds them), its

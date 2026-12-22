@@ -50,6 +50,12 @@ inline int64_t window_blobs(const Geometry& g) {
 /// whose blobs take `blob` bytes each
 inline uint64_t ram_stage_bytes(const Geometry& g, uint64_t blob) { return (uint64_t) window_blobs(g) * blob; }
 
+/// What the last card of a split takes for the first beside its own rows: a prompt chunk's embedding (`rows` of
+/// n_embd floats), its position and tokens
+inline uint64_t split_embed_bytes(const Geometry& g, int rows) {
+    return (uint64_t) rows * g.n_embd * sizeof(float) + ((uint64_t) rows + 1) * sizeof(int32_t);
+}
+
 /// The first layer the last card takes: from the last window and full layers on with a drafter (it reads their
 /// cells), else the last alone
 inline int last_card_from(const Geometry& g, bool drafter) {
