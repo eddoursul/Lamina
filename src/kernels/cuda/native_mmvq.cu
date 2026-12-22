@@ -1202,31 +1202,43 @@ bool jobs_shape(const MmvqJob* jobs, int n_jobs, int n_in, int ncols) {
     return jobs != nullptr && n_jobs >= 1 && n_jobs <= kMmvqJobs && ncols >= 1 && ncols <= MAX_NCOLS && n_in > 0 &&
            n_in % Q8K == 0 && g_multi_exact;
 }
-constexpr int kIlJobWarps = 4;   // native_mmvq_il_jobs_kernel's warps a block
-/// Whether the card holds the jobs' launch at R rows a warp at once: rows just past a wave wait for most of another one
-template <typename I, int NC, int R> bool in_one_wave(const MmvqJob* jobs, int n_jobs) {
-    static PerDevice<int> of_device;   // the blocks of a wave, 0 where the calculator does not answer
-    const int wave = of_device.get("native_mmvq_il_jobs", [](int) {
+constexpr int kIlWarps = 4;   // native_mmvq_il_kernel's and native_mmvq_il_jobs_kernel's warps a block
+/// The warps of one of the two kernels the card holds at once, 0 where the calculator does not answer
+template <typename I, int NC, int R, bool JOBS> int wave_warps() {
+    static PerDevice<int> of_device;
+    return of_device.get("native_mmvq_il", [](int) {
         int per_sm = 0;
-        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, native_mmvq_il_jobs_kernel<I, NC, R>,
-                                                          kIlJobWarps * kWarpSize, 0) != cudaSuccess) {
+        cudaError_t e;
+        if constexpr (JOBS)
+            e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, native_mmvq_il_jobs_kernel<I, NC, R>,
+                                                              kIlWarps * kWarpSize, 0);
+        else
+            e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, native_mmvq_il_kernel<I, NC, R>,
+                                                              kIlWarps * kWarpSize, 0);
+        if (e != cudaSuccess) {
             (void) cudaGetLastError();
             return 0;
         }
-        return per_sm * device_sms("native_mmvq_il_jobs");
+        return per_sm * kIlWarps * device_sms("native_mmvq_il");
     });
-    int groups = 0;
-    for (int j = 0; j < n_jobs; ++j) groups += (jobs[j].n_out + R - 1) / R;
-    return groups <= wave * kIlJobWarps;
 }
-/// Four rows a warp in place of two: before the RTX 50 from kFoursFrom columns on; at fewer, and from the RTX 50, where
-/// two rows a warp do not fit a wave and four do.  Up to 25% less a launch on an RTX 3090 and 15% on an RTX 5070 Ti;
-/// elsewhere four cost as much more.
+/// Whether Q8_0 rows (of `warps(R)` warps at R a warp) fit the card at once with four a warp and not with two: the
+/// warps just past a wave wait for most of another one
+template <int NC, bool JOBS, typename Warps> bool only_fours_fit(Warps&& warps) {
+    return warps(2) > wave_warps<IlQ80, NC, 2, JOBS>() && warps(4) <= wave_warps<IlQ80, NC, 4, JOBS>();
+}
+/// Four rows a warp in place of two in a launch of several products: before the RTX 50 from kFoursFrom columns on; at
+/// fewer, and from the RTX 50, where only four fit a wave.  Up to 25% less a launch on an RTX 3090 and 15% on an RTX
+/// 5070 Ti; elsewhere four cost as much more.
 constexpr int kFoursFrom = 5;
 template <typename I, int NC> bool jobs_in_fours(const MmvqJob* jobs, int n_jobs) {
     if constexpr (NC >= kFoursFrom)
         if (device_cc("native_mmvq_il_jobs") < kCcRtx50) return true;
-    return !in_one_wave<I, NC, 2>(jobs, n_jobs) && in_one_wave<I, NC, 4>(jobs, n_jobs);
+    return only_fours_fit<NC, true>([&](int R) {
+        int warps = 0;
+        for (int j = 0; j < n_jobs; ++j) warps += (jobs[j].n_out + R - 1) / R;
+        return warps;
+    });
 }
 
 /// native_mmvq_il_jobs_kernel over the jobs with R rows a warp, one column read from its q8_1 blocks, more from the
@@ -1250,8 +1262,8 @@ bool launch_il_jobs_rows(const MmvqJob* jobs, int n_jobs, int n_in, cudaStream_t
         jt.n_out[j] = jobs[j].n_out;
         jt.end[j] = groups += (jobs[j].n_out + R - 1) / R;
     }
-    const unsigned blocks = unsigned((groups + kIlJobWarps - 1) / kIlJobWarps);
-    native_mmvq_il_jobs_kernel<I, NC, R><<<blocks, kIlJobWarps * kWarpSize, 0, s>>>(jt, n_jobs, n_in);
+    const unsigned blocks = unsigned((groups + kIlWarps - 1) / kIlWarps);
+    native_mmvq_il_jobs_kernel<I, NC, R><<<blocks, kIlWarps * kWarpSize, 0, s>>>(jt, n_jobs, n_in);
     launch_check();
     return true;
 }
@@ -1442,7 +1454,8 @@ namespace {
 // kernels alone, CUPTI traces beside the other branches).  An RTX 50 takes IQ4_XS's 8192-12287 rows at 4 columns two
 // a warp, the faster there (14.2 us against 16.0 at 10240 rows, mm1_bench), where the 3090 keeps one (22.9-23.4
 // against 24.3-24.9).  Q4_0's from Gemma 4's shapes: 4 rows a warp up to 15-43% faster at 3-8 columns, 2 rows at 2-3
-// columns where 2048-2815 rows (its MoE's) take 1-2 us less.
+// columns where 2048-2815 rows (its MoE's) take 1-2 us less.  il_rows has what the classes do not hold: the 2 columns
+// of an RTX 3090, and Q8_0's rows against the card's wave.
 constexpr int kIlCols = 5;   // the table's column counts: 1, 2, 3, 4, 5-8
 struct IlRows {
     int type;
@@ -1452,7 +1465,7 @@ constexpr IlRows kIlRows[] = {
     {GgmlType::IQ4_XS, {{0, 0, 0, 0, 0}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 1, 2}, {0, 2, 2, 2, 2}}},
     {GgmlType::Q4_K, {{0, 0, 0, 0, 0}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},
     {GgmlType::Q5_K, {{0, 0, 0, 0, 0}, {0, 2, 1, 1, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},
-    {GgmlType::Q6_K, {{0, 0, 0, 0, 0}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 2, 2, 1, 2}, {0, 2, 2, 2, 2}}},
+    {GgmlType::Q6_K, {{0, 0, 0, 0, 0}, {0, 1, 1, 1, 1}, {0, 2, 2, 1, 1}, {0, 2, 2, 1, 2}, {0, 2, 2, 2, 2}}},
     {GgmlType::Q8_0, {{0, 0, 0, 0, 0}, {0, 0, 4, 2, 1}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},
     {GgmlType::Q4_0, {{0, 0, 0, 0, 0}, {0, 2, 4, 4, 4}, {0, 2, 4, 4, 4}, {0, 4, 4, 4, 4}, {0, 4, 4, 4, 4}}},
     {GgmlType::IQ3_S, {{1, 1, 1, 2, 2}, {1, 2, 4, 2, 2}, {1, 1, 1, 1, 1}, {1, 2, 2, 1, 1}, {0, 2, 2, 2, 2}}},
@@ -1462,12 +1475,34 @@ constexpr int kQkvClass = 3;
 int rows_class(int n_out) {
     return n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? kQkvClass : 4;
 }
-int il_rows(int type, int ncols, int n_out) {
-    const int cls = rows_class(n_out);
-    if (type == GgmlType::IQ4_XS && ncols == 4 && cls == kQkvClass && device_cc("native_mmvq_il") >= kCcRtx50) return 2;
+int table_rows(int type, int ncols, int n_out) {
     for (const IlRows& e : kIlRows)
-        if (e.type == type) return e.r[std::min(ncols, kIlCols) - 1][cls];
+        if (e.type == type) return e.r[std::min(ncols, kIlCols) - 1][rows_class(n_out)];
     return 0;
+}
+
+constexpr int kLongRow = 2048;      // values of a row from which il_rows' exceptions hold (shorter: the table)
+constexpr int kHeadRows = 65536;    // rows from which a matrix is an output head
+constexpr int kFoursPastWave = 6;   // Q8_0's last column count of four rows a warp before the RTX 50, whatever the rows
+/// The formats whose 2 columns native_mmvq runs faster than any rows a warp before the RTX 50 (long rows, no head):
+/// 9-28% over the models' matrices
+bool mmvq_at_two(int type) {
+    return type == GgmlType::Q5_K || type == GgmlType::Q6_K || type == GgmlType::Q8_0 || type == GgmlType::Q4_0;
+}
+/// The rows a warp for a matrix, 0: native_mmvq
+int il_rows(int type, int ncols, int n_in, int n_out) {
+    const bool rtx50 = device_cc("native_mmvq_il") >= kCcRtx50;
+    if (type == GgmlType::IQ4_XS && ncols == 4 && rows_class(n_out) == kQkvClass && rtx50) return 2;
+    if (!rtx50 && n_in >= kLongRow) {
+        if (ncols == 2 && n_out < kHeadRows && mmvq_at_two(type)) return 0;
+        if (type == GgmlType::Q8_0 && ncols >= kFoursFrom && ncols <= kFoursPastWave) return 4;
+    }
+    const int rows = table_rows(type, ncols, n_out);
+    if (type != GgmlType::Q8_0 || rows != 2) return rows;
+    bool fours = false;
+    with_count<2, MAX_NCOLS>(
+        ncols, [&](auto cols) { fours = only_fours_fit<cols, false>([&](int R) { return (n_out + R - 1) / R; }); });
+    return fours ? 4 : 2;
 }
 
 /// Rows a warp for one column at the card's power cap (native_mmvq_steady) by rows_class, 0: native_mmvq; before the
@@ -1522,9 +1557,9 @@ void launch_il(int ggml_type, int r, const void* weights, const void* x_q8_1, co
 }
 }   // namespace
 
-bool native_mmvq_il_takes(int ggml_type, int n_out, int ncols) {
+bool native_mmvq_il_takes(int ggml_type, int n_in, int n_out, int ncols) {
     if (ncols < 2 || ncols > kMmvqMaxCols) return false;
-    return (il_format(ggml_type) || iq_mmvq_il_supported(ggml_type)) && il_rows(ggml_type, ncols, n_out) != 0;
+    return (il_format(ggml_type) || iq_mmvq_il_supported(ggml_type)) && il_rows(ggml_type, ncols, n_in, n_out) != 0;
 }
 
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
@@ -1539,7 +1574,7 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
         native_mma(ggml_type, weights, x_il, y, n_in, n_out, ncols, stream))
         return;
     const bool il = il_format(ggml_type);
-    const int r = g_tune_rows && (ncols > 1 || g_tune_one) ? g_tune_rows : il_rows(ggml_type, ncols, n_out);
+    const int r = g_tune_rows && (ncols > 1 || g_tune_one) ? g_tune_rows : il_rows(ggml_type, ncols, n_in, n_out);
     if (r == 0 || (!il && !iq_mmvq_il_supported(ggml_type))) {
         native_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
         return;

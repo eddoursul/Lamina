@@ -1371,8 +1371,8 @@ void Engine::mm(const Mat& W, const K::BlockQ8_1* xq, const float* xf, float* y,
         if (!K::native_mma_q8_0(&j, 1, (int) W.n_in, T, st))
             K::native_mmvq_il(W.type, W.d, xq, il_buf, y, (int) W.n_in, (int) W.n_out, T, st, false);
     } else if (il_on && T >= (W.n_out >= 16384 ? 2 : 4) && W.n_in <= kIlIn &&
-               K::native_mmvq_il_takes(W.type, (int) W.n_out, T)) {   // (the copy is a launch: a small
-                                                                      // product pays it from 4 rows)
+               K::native_mmvq_il_takes(W.type, (int) W.n_in, (int) W.n_out, T)) {   // (the copy is a launch: a small
+                                                                                    // product pays it from 4 rows)
         K::native_q8_1_il_from(xq, il_buf, (int) W.n_in, T, st);
         K::native_mmvq_il(W.type, W.d, xq, il_buf, y, (int) W.n_in, (int) W.n_out, T, st, false);
     } else if (K::native_mmvq_supported(W.type)) {
