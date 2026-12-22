@@ -6,7 +6,6 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/kernels/expert_groups.cuh"
-#include "lamina/kernels/fa_q8.cuh"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/route.cuh"

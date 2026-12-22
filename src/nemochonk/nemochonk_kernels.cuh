@@ -5,6 +5,8 @@
 #pragma once
 
 #include "lamina/kernels/activation.cuh"
+#include "lamina/kernels/fa_q8.cuh"
+#include "lamina/kernels/q8_rows.hpp"
 #include "lamina/kernels/warp.cuh"
 #include "lamina/nemochonk/geometry.hpp"
 #include "lamina/nemochonk/kernel_sizes.hpp"
