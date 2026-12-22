@@ -93,8 +93,8 @@ template <class Take> void Engine::row_buffers(int T, int64_t ncells, Take& take
     const size_t LT = (size_t) g.n_latent, H3 = (size_t) kHouseholder;
     take(hs, t * g.hc * N);
     for (float** b : {&x, &xr, &o, &o2, &hfin}) take(*b, t * N);
-    // One stream per card runs either mixer, then the routed experts, then the MLP. Only the routed sum
-    // survives into the MLP. Verification keeps its DeltaProduct inputs separately until commit.
+    // One stream per card runs either mixer, then the MLP, then the routed experts. Only the experts' latent input
+    // is made before the MLP. Verification keeps its DeltaProduct inputs separately until commit.
     const auto workspace = [&](uint8_t* base) {
         lamina::core::Bump attention{base}, delta{base}, experts{base}, mlp_rows{base};
         xln = attention.take<float>(t * N);
@@ -114,6 +114,7 @@ template <class Take> void Engine::row_buffers(int T, int64_t ncells, Take& take
         gmix = delta.take<float>(t * g.ssm_channels());
 
         lat = experts.take<float>(t * LT);
+        mlp_rows.take<float>(t * LT);   // (lat: the experts read it after the MLP)
         lg_r = experts.take<float>(t * g.n_expert);
         erows = experts.take<float>(ne * LT);
         if (use_mmq) mq_u = experts.take<float>(ne * w.ff_exp);
@@ -183,6 +184,8 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         pr.window = kMaxT;
         pr.use_mmq = use_mmq;
         CK(lamina::core::dmalloc(&pr.xil, K::native_q8_1_il_bytes((int) w.in, kMaxT)));
+        CK(lamina::core::dmalloc(&pr.xil2, K::native_q8_1_il_bytes((int) g.n_embd, kMaxT)));
+        CK(lamina::core::dmalloc(&pr.xq2, K::native_q8_1_bytes((int) g.n_embd, kMaxT)));
         n_groups = dzero<int32_t>(1);
         CK(lamina::core::dmalloc(&escr, K::native_expert_scratch_bytes((int64_t) (kMaxT * Kp), w.ff_exp)));
         tok_stage.alloc(tmax);

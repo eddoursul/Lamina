@@ -1,10 +1,11 @@
 // NemoChonk's hyper-connection kernel (k_hc) against FP64: a write alone, a write with one and two reads, a read
-// without a write, at row widths below, at and between multiples of its block; the other rows of a call left as they
-// were.
+// without a write, a write of two outputs' sum, at row widths below, at and between multiples of its block; the other
+// rows of a call left as they were.
 #include "../../src/nemochonk/nemochonk_kernels.cuh"
 #include "parity.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <random>
 
 namespace {
@@ -57,7 +58,7 @@ bool close(const std::vector<double>& want, const std::vector<float>& got, const
     return false;
 }
 
-bool rows(int n, int T, bool write, int reads) {
+bool rows(int n, int T, int writes, int reads) {
     std::mt19937 rng(17);
     std::normal_distribution<float> nd;
     const auto sample = [&](size_t count) {
@@ -66,15 +67,19 @@ bool rows(int n, int T, bool write, int reads) {
         return v;
     };
     const size_t xn = (size_t) T * n;
-    const std::vector<float> hs = sample(xn * S), upd = sample(xn), mix = sample(S * S), w = sample(S), a = sample(S),
-                             b = sample(S), na = sample(n), nb = sample(n);
-    DevBuf<float> d_hs(hs), d_upd(upd), d_mix(mix), d_w(w), d_a(a), d_b(b), d_na(na), d_nb(nb), x(xn), xr(xn);
-    const nck::HcWrite wr = write ? nck::HcWrite{d_mix.p, d_w.p, d_upd.p} : nck::HcWrite{};
+    const std::vector<float> hs = sample(xn * S), upd = sample(xn), upd2 = sample(xn), mix = sample(S * S),
+                             w = sample(S), a = sample(S), b = sample(S), na = sample(n), nb = sample(n);
+    std::vector<float> sum = upd;
+    if (writes > 1) std::transform(upd.begin(), upd.end(), upd2.begin(), sum.begin(), std::plus<float>());
+    DevBuf<float> d_hs(hs), d_upd(upd), d_upd2(upd2), d_mix(mix), d_w(w), d_a(a), d_b(b), d_na(na), d_nb(nb), x(xn),
+        xr(xn);
+    const nck::HcWrite wr =
+        writes ? nck::HcWrite{d_mix.p, d_w.p, d_upd.p, writes > 1 ? d_upd2.p : nullptr} : nck::HcWrite{};
     const nck::HcRead r0 = reads > 0 ? nck::HcRead{d_a.p, d_na.p, x.p} : nck::HcRead{},
                       r1 = reads > 1 ? nck::HcRead{d_b.p, d_nb.p, xr.p} : nck::HcRead{};
-    nck::k_hc<<<T, nck::kHcThreads, nck::hc_smem(n, reads)>>>(d_hs.p, n, wr, r0, r1, kEps);
+    nck::k_hc<<<T, nck::kRowThreads, nck::hc_smem(n, reads)>>>(d_hs.p, n, wr, r0, r1, kEps);
     check(cudaGetLastError(), "k_hc");
-    const Rows want = reference(hs, n, T, write ? &upd : nullptr, mix, w, a, b, na, nb);
+    const Rows want = reference(hs, n, T, writes ? &sum : nullptr, mix, w, a, b, na, nb);
     return close(want.streams, d_hs.get(), "the streams", n, T, reads) &&
            (reads < 1 || close(want.r0, x.get(), "the first read's rows", n, T, reads)) &&
            (reads < 2 || close(want.r1, xr.get(), "the second read's rows", n, T, reads));
@@ -88,8 +93,9 @@ int main() {
     for (int n : {256, 1024, 3072, 3328})
         for (int T : {1, 3, 200})
             for (int reads : {0, 1, 2})
-                if (!rows(n, T, true, reads)) return 1;
-    if (!rows(3072, 3, false, 1)) return 1;
+                for (int writes : {1, 2})
+                    if (!rows(n, T, writes, reads)) return 1;
+    if (!rows(3072, 3, 0, 1)) return 1;
     std::printf("nemochonk_hc_parity: PASS\n");
     return 0;
 }

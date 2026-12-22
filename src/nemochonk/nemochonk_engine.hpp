@@ -309,7 +309,11 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     /// Attention layer L over cells c: T rows at the position `at` (p0: [0] the position, [1..] the tokens)
     void attention(const Layer& L, const AttnCells& c, const int32_t* p0, int64_t at, int T);
     void deltaproduct(size_t li, int T);
-    void mlp(const Mat& up, const Mat& down, const float* in, float* out, int T);
+    /// The dense FFN of x's rows into o
+    void mlp(const Layer& L, int T);
+    /// Its second half, a shared expert's too: o = down . relu^2(fu)
+    void mlp_down(const Mat& down, int T);
+    /// The shared expert of x's rows into o, the routed experts of xr's into o2: their sum is the part's output
     void moe(const Layer& L, int T);
     /// The experts of rows r0 .. r0 + T - 1 (T <= kMaxT): grouped by expert on the native kernels, into erows
     void experts_rows(const Layer& L, int r0, int T);

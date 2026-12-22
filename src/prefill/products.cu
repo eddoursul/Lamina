@@ -39,19 +39,27 @@ void round16(const float* x, uint16_t* y, int64_t n, bool bf16, cudaStream_t st)
     LAMINA_CK(cudaGetLastError());
 }
 
+namespace {
+/// A window's q8_1 image, from two rows interleaved too
+void window_image(const float* in, void* xq, void* xil, int n, int T, cudaStream_t st) {
+    if (T == 1) K::native_quantize_q8_1(in, xq, n, 1, st);
+    else K::native_quantize_q8_1_il(in, xq, xil, n, T, st);
+}
+/// A window's products of one format in one launch; false, nothing launched, where the kernels do not take them
+bool launch_jobs(int type, const K::MmvqJob* jobs, int n, int n_in, int T, cudaStream_t st) {
+    const auto launch = T == 1 ? K::native_mmvq_jobs : K::native_mmvq_il_jobs;
+    return launch(type, jobs, n, n_in, T, st);
+}
+}   // namespace
+
 void Products::quant(const float* in, int n, int T, cudaStream_t st) {
     px = in;   // (the float matrices read the floats)
     pn = n;
     p16 = kNoImage;
-    if (T > window) {   // a prompt chunk: mm() makes its image for each format
-        pimg = kNoImage;
-    } else if (T == 1) {
-        K::native_quantize_q8_1(in, xq, n, 1, st);
-        pimg = kQ81Image;
-    } else {
-        K::native_quantize_q8_1_il(in, xq, xil, n, T, st);
-        pimg = kQ81Image;
-    }
+    pimg = kNoImage;
+    if (T > window) return;   // a prompt chunk: mm() makes its image for each format
+    window_image(in, xq, xil, n, T, st);
+    pimg = kQ81Image;
 }
 
 void Products::mm(const Mat& w, float* out, int T, cudaStream_t st) {
@@ -100,11 +108,22 @@ void Products::mm_group(std::initializer_list<Out> outs, int T, cudaStream_t st)
             mm(o.w, o.out, T, st);
         }
     }
-    if (n > 1) {
-        const auto launch = T == 1 ? K::native_mmvq_jobs : K::native_mmvq_il_jobs;
-        if (launch(grouped[0]->w.type, jobs, n, pn, T, st)) return;
-    }
+    if (n > 1 && launch_jobs(grouped[0]->w.type, jobs, n, pn, T, st)) return;
     for (int i = 0; i < n; ++i) mm(grouped[i]->w, grouped[i]->out, T, st);
+}
+
+void Products::mm_pair(const Out& a, const float* xa, const Out& b, const float* xb, int T, cudaStream_t st) {
+    const int n = (int) a.w.n_in;
+    quant(xa, n, T, st);
+    if (T <= window && xq2 != nullptr && a.w.type == b.w.type && K::native_mmvq_jobs_format(a.w.type)) {
+        window_image(xb, xq2, xil2, n, T, st);
+        const K::MmvqJob jobs[] = {{a.w.d, xq, a.out, (int) a.w.n_out, xil},
+                                   {b.w.d, xq2, b.out, (int) b.w.n_out, xil2}};
+        if (launch_jobs(a.w.type, jobs, 2, n, T, st)) return;
+    }
+    mm(a.w, a.out, T, st);
+    quant(xb, n, T, st);
+    mm(b.w, b.out, T, st);
 }
 
 void Products::mm_float(const Mat& w, float* out, int T, cudaStream_t st) {

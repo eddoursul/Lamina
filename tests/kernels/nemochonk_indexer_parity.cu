@@ -1,4 +1,5 @@
-// NemoChonk's indexer against integer dot products and a stable sort. Scores are exactly representable.
+// NemoChonk's indexer against integer dot products and a stable sort. Scores are exactly representable.  Its query's
+// layer norm against FP64, for a window's rows and a chunk's.
 #include "../../src/nemochonk/nemochonk_kernels.cuh"
 #include "parity.hpp"
 
@@ -7,6 +8,34 @@
 #include <random>
 
 namespace {
+
+bool layer_norm(int n, int T) {
+    constexpr double kTolerance = 1e-6;
+    constexpr float kEps = 1e-5f;
+    std::mt19937 rng(41);
+    std::normal_distribution<float> nd(0.25f, 1.f);   // (a mean of its own)
+    const auto sample = [&](size_t count) {
+        std::vector<float> v(count);
+        std::generate(v.begin(), v.end(), [&] { return nd(rng); });
+        return v;
+    };
+    const std::vector<float> x = sample((size_t) T * n), w = sample(n), b = sample(n);
+    DevBuf<float> d_x(x), d_w(w), d_b(b), y(x.size());
+    nck::k_layer_norm<<<T, nck::layer_norm_threads(T), nck::layer_norm_smem(n)>>>(d_x.p, d_w.p, d_b.p, y.p, n, kEps);
+    check(cudaGetLastError(), "k_layer_norm");
+    std::vector<double> want(x.size());
+    for (int t = 0; t < T; ++t) {
+        const float* row = x.data() + (size_t) t * n;
+        double s = 0, s2 = 0;
+        for (int c = 0; c < n; ++c) s += row[c], s2 += (double) row[c] * row[c];
+        const double mean = s / n, scale = 1 / std::sqrt(s2 / n - mean * mean + (double) kEps);
+        for (int c = 0; c < n; ++c) want[(size_t) t * n + c] = (row[c] - mean) * scale * w[c] + b[c];
+    }
+    const double e = rel_l1(want, y.get());
+    if (e <= kTolerance) return true;
+    std::fprintf(stderr, "layer norm, %d wide, %d rows: %.2e from FP64\n", n, T, e);
+    return false;
+}
 
 bool scores(int heads) {
     constexpr int n = 2051, dim = nck::kIdxDim;
@@ -69,6 +98,9 @@ int main() {
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
     for (int heads : {1, 4, 8})
         if (!scores(heads)) return 1;
+    for (int n : {256, 1000, 3072, 3328})
+        for (int T : {1, 3, 200})
+            if (!layer_norm(n, T)) return 1;
     for (int n : {2049, 4095, 4096, 4097, 8194, 63085, 131072})
         for (int bins : {1, 7, 1000000})
             if (!picks(n, 2048, bins)) return 1;

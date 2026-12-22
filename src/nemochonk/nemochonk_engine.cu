@@ -29,6 +29,8 @@ void check(const char* what) {
 
 void Engine::kernels_setup(int heads, int n_embd) {
     CK(cudaFuncSetAttribute(nck::k_hc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) nck::hc_smem(n_embd, 2)));
+    CK(cudaFuncSetAttribute(nck::k_layer_norm, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                            (int) nck::layer_norm_smem(n_embd)));
     CK(cudaFuncSetAttribute(nck::k_attn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) nck::attn_smem(heads)));
 }
 
@@ -54,7 +56,8 @@ void Engine::attention(const Layer& L, const AttnCells& c, const int32_t* p0, in
     check("k_put_cells");
     const bool picked = picks_at(at, T);
     if (picked) {
-        nck::k_layer_norm<<<T, nck::kThreads, 0, st>>>(x, L.iq_norm, L.iq_norm_b, xln, N, g.eps_ln);
+        nck::k_layer_norm<<<T, nck::layer_norm_threads(T), nck::layer_norm_smem(N), st>>>(x, L.iq_norm, L.iq_norm_b,
+                                                                                          xln, N, g.eps_ln);
         quant(xln, N, T);
         mm(L.iq, iq, T);
         const float wscale = 1.0f / std::sqrt((float) (g.idx_dim * IH));
@@ -105,13 +108,17 @@ void Engine::deltaproduct(size_t li, int T) {
     mm(L.wo, o, T);
 }
 
-void Engine::mlp(const Mat& up, const Mat& down, const float* in, float* out, int T) {
-    quant(in, up.n_in, T);
-    mm(up, fu, T);
-    const int64_t n = (int64_t) T * up.n_out;
+void Engine::mlp_down(const Mat& down, int T) {
+    const int64_t n = (int64_t) T * down.n_in;
     nck::k_relu2<<<nck::blocks(n), nck::kThreads, 0, st>>>(fu, n);
-    quant(fu, up.n_out, T);
-    mm(down, out, T);
+    quant(fu, down.n_in, T);
+    mm(down, o, T);
+}
+
+void Engine::mlp(const Layer& L, int T) {
+    quant(x, L.up.n_in, T);
+    mm(L.up, fu, T);
+    mlp_down(L.down, T);
 }
 
 void Engine::experts_rows(const Layer& L, int r0, int T) {
@@ -171,9 +178,9 @@ void Engine::experts_mmq(const Layer& L, int T) {
 void Engine::moe(const Layer& L, int T) {
     const Geometry& g = m->g;
     const int N = (int) g.n_embd, E = (int) g.n_expert, Kp = (int) g.top_k, LT = (int) g.n_latent;
-    // the routed input: its latent and the router's picks
-    quant(xr, N, T);
-    mm(L.latent_down, lat, T);
+    // the shared expert on the streams after the mixer, the routed input's latent beside its up: both are ready
+    pr.mm_pair({L.up, fu}, x, {L.latent_down, lat}, xr, T, st);
+    mlp_down(L.down, T);
     const bool chunk = T > kMaxT;
     if (chunk) {
         K::Gemm32 r;
@@ -199,12 +206,8 @@ void Engine::moe(const Layer& L, int T) {
                                                                      chunk && use_mmq ? rinv : nullptr);
     nck::k_rms<<<T, nck::kThreads, 0, st>>>(lsum, L.routed_norm, lsum, LT, g.eps);
     check("experts");
-    // the shared expert on the streams after the mixer, the latent's projection added
-    mlp(L.up, L.down, x, o, T);
     quant(lsum, LT, T);
     mm(L.latent_up, o2, T);
-    const int64_t n = (int64_t) T * N;
-    nck::k_add<<<nck::blocks(n), nck::kThreads, 0, st>>>(o, o2, n);
 }
 
 void Engine::head(const float* rows, int n) {
@@ -247,11 +250,11 @@ void Engine::mtp_body(const int32_t* p0, int64_t at, int R, const float* h0, int
     if (L.pre_exp_norm) nck::k_rms<<<R, nck::kThreads, 0, st>>>(mx, L.pre_exp_norm, xr, N, g.eps);
     attention(L, cells.back(), p0, at, R);
     // r = x + attention; out = r + moe(rms(r) ffn_norm, the routed input), into mx
-    nck::k_add<<<nck::blocks(n), nck::kThreads, 0, st>>>(mx, o, n);
+    nck::k_add<<<nck::blocks(n), nck::kThreads, 0, st>>>(mx, o, nullptr, n);
     nck::k_rms<<<R, nck::kThreads, 0, st>>>(mx, L.ffn_norm, x, N, g.eps);
     if (!L.pre_exp_norm) nck::k_rms<<<R, nck::kThreads, 0, st>>>(mx, L.ffn_norm, xr, N, g.eps);
     moe(L, R);
-    nck::k_add<<<nck::blocks(n), nck::kThreads, 0, st>>>(mx, o, n);
+    nck::k_add<<<nck::blocks(n), nck::kThreads, 0, st>>>(mx, o, o2, n);
     check("mtp");
     if (!head_on) return;
     nck::k_rms<<<1, nck::kThreads, 0, st>>>(mx + (size_t) (R - 1) * N, M.shnorm, hseed, N, g.eps);
@@ -303,7 +306,7 @@ void Engine::part_body(int T, int heads) {
     nck::HcWrite pend;   // the last part's write, applied with the next part's read
     auto hc = [&](nck::HcRead r0, nck::HcRead r1) {
         const int reads = (r0.out ? 1 : 0) + (r1.out ? 1 : 0);
-        nck::k_hc<<<T, nck::kHcThreads, nck::hc_smem(N, reads), st>>>(hs, N, pend, r0, r1, g.eps);
+        nck::k_hc<<<T, nck::kRowThreads, nck::hc_smem(N, reads), st>>>(hs, N, pend, r0, r1, g.eps);
         check("k_hc");
         pend = {};
     };
@@ -316,8 +319,8 @@ void Engine::part_body(int T, int heads) {
         if (!g.has_ffn(li)) continue;
         hc({L.hc_ffn.read, L.ffn_norm, x}, {});
         if (g.moe(li)) moe(L, T);
-        else mlp(L.up, L.down, x, o, T);
-        pend = {L.hc_ffn.mix, L.hc_ffn.write, o};
+        else mlp(L, T);
+        pend = {L.hc_ffn.mix, L.hc_ffn.write, o, g.moe(li) ? o2 : nullptr};
     }
     if (!last_card()) {
         hc({}, {});   // (the last write, before the hand-off)

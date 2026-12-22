@@ -47,9 +47,10 @@ __device__ __forceinline__ float block_sum(float v, float* sh) {
 // and scaled by its norm) and writes its output back (each stream the mix of the old ones plus the output's weight
 // times the output).
 
-/// A write of a part's output `upd` [rows][n] back into the streams (upd null: none)
+/// A write of a part's output `upd` [rows][n], plus `upd2` where it has a second one, back into the streams (upd null:
+/// none)
 struct HcWrite {
-    const float *mix = nullptr, *w = nullptr, *upd = nullptr;
+    const float *mix = nullptr, *w = nullptr, *upd = nullptr, *upd2 = nullptr;
 };
 /// A read of the streams into `out` [rows][n] (out null: none)
 struct HcRead {
@@ -82,27 +83,28 @@ __device__ __forceinline__ float hc_sum(const float (&w)[kStreams], float s0, fl
     return __fadd_rn(__fadd_rn(w[0] * s0, w[2] * s2), w[1] * s1);
 }
 
-constexpr int kHcThreads = 1024;   // k_hc's block: a row in few passes, each of which waits for its loads
+constexpr int kRowThreads = 1024;   // k_hc's and k_layer_norm's block: a row in few passes, each waits for its loads
 
 /// k_hc's dynamic shared memory: the reads' rows of n floats
 inline size_t hc_smem(int n, int reads) { return (size_t) reads * n * sizeof(float); }
 
 /// A row a block: the write first, then up to two reads (r1 only beside r0) of the streams it leaves, held in shared
 /// memory until their RMS is known.  The squares are summed as kThreads threads a row would.
-__global__ void __launch_bounds__(kHcThreads) k_hc(float* hs, int n, HcWrite wr, HcRead r0, HcRead r1, float eps) {
+__global__ void __launch_bounds__(kRowThreads) k_hc(float* hs, int n, HcWrite wr, HcRead r0, HcRead r1, float eps) {
     extern __shared__ float held[];
     __shared__ float sh[32];
     const size_t t = blockIdx.x;
     const int tid = threadIdx.x;
     float* row = hs + t * kStreams * n;
     const float* u = wr.upd ? wr.upd + t * n : nullptr;
+    const float* u2 = wr.upd2 ? wr.upd2 + t * n : nullptr;
     float* o0 = r0.out ? r0.out + t * n : nullptr;
     float* o1 = r1.out ? r1.out + t * n : nullptr;
     const HcWeights hw(wr, r0, r1);
     for (int c = tid; c < n; c += blockDim.x) {
         float s0 = row[c], s1 = row[n + c], s2 = row[2 * n + c];
         if (u) {
-            const float uc = u[c];
+            const float uc = u2 ? __fadd_rn(u[c], u2[c]) : u[c];
             const float n0 = hc_mixed(hw, 0, s0, s1, s2, uc), n1 = hc_mixed(hw, 1, s0, s1, s2, uc);
             s2 = hc_mixed(hw, 2, s0, s1, s2, uc);
             s0 = n0;
@@ -153,27 +155,38 @@ __global__ void __launch_bounds__(kThreads) k_rms(const float* x, const float* w
     for (int c = threadIdx.x; c < n; c += blockDim.x) y[t * n + c] = sc * xr[c] * w[c];
 }
 
-/// The mean and variance of a row of n as ggml-cuda's norm_f32 takes them (the sums of x and x^2 in one pass)
+/// The mean and variance of a row of n as ggml-cuda's norm_f32 takes them (the sums of x and x^2 in one pass, by
+/// kThreads threads at most)
 __device__ __forceinline__ float2 mean_inv_std(const float* x, int n, float eps, float* sh) {
+    const int threads = min((int) blockDim.x, kThreads);
     float s = 0.f, s2 = 0.f;
-    for (int c = threadIdx.x; c < n; c += blockDim.x) {
-        s += x[c];
-        s2 += x[c] * x[c];
-    }
+    if (threadIdx.x < threads)
+        for (int c = threadIdx.x; c < n; c += threads) {
+            s += x[c];
+            s2 += x[c] * x[c];
+        }
     s = block_sum(s, sh);
     s2 = block_sum(s2, sh);
     const float mean = s / (float) n, var = s2 / (float) n - mean * mean;
     return make_float2(mean, rsqrtf(var + eps));
 }
 
-/// y[t] = layer_norm(x[t]) * w + b over rows of n (a row a block)
-__global__ void __launch_bounds__(kThreads) k_layer_norm(const float* x, const float* w, const float* b, float* y,
-                                                         int n, float eps) {
+/// k_layer_norm's dynamic shared memory: a row of n floats
+inline size_t layer_norm_smem(int n) { return (size_t) n * sizeof(float); }
+
+/// k_layer_norm's threads a row: a few rows wait for their loads, a chunk's keep the memory busy
+inline int layer_norm_threads(int rows) { return rows <= kMaxT ? kRowThreads : kThreads; }
+
+/// y[t] = layer_norm(x[t]) * w + b over rows of n (a row a block, held in shared memory until its mean is known)
+__global__ void __launch_bounds__(kRowThreads) k_layer_norm(const float* x, const float* w, const float* b, float* y,
+                                                            int n, float eps) {
+    extern __shared__ float held[];
     __shared__ float sh[32];
     const size_t t = blockIdx.x;
-    const float* xr = x + t * n;
-    const float2 mi = mean_inv_std(xr, n, eps, sh);
-    for (int c = threadIdx.x; c < n; c += blockDim.x) y[t * n + c] = (xr[c] - mi.x) * mi.y * w[c] + b[c];
+    for (int c = threadIdx.x; c < n; c += blockDim.x) held[c] = x[t * n + c];
+    __syncthreads();
+    const float2 mi = mean_inv_std(held, n, eps, sh);
+    for (int c = threadIdx.x; c < n; c += blockDim.x) y[t * n + c] = (held[c] - mi.x) * mi.y * w[c] + b[c];
 }
 
 /// x = relu(c tanh(x / c))^2 in place (the MLPs' activation)
@@ -182,10 +195,10 @@ __global__ void k_relu2(float* x, int64_t n) {
     if (i < n) x[i] = relu2_soft(x[i], lamina::nemochonk::kReluClamp);
 }
 
-/// y += a
-__global__ void k_add(float* y, const float* a, int64_t n) {
+/// y += a, or a + b where there is a b
+__global__ void k_add(float* y, const float* a, const float* b, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = y[i] + a[i];
+    if (i < n) y[i] = y[i] + (b ? __fadd_rn(a[i], b[i]) : a[i]);
 }
 
 /// The MTP block's input rows (a block a row): cat[t] = [rms(e[t]) enorm | rms(h(t)) hnorm], h(t) row t of h0 for

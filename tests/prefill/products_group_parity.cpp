@@ -1,5 +1,6 @@
 // Products::mm_group against mm() a matrix: bitwise, for a window's rows and a chunk's (the MMVQ's pieces), Q8_0
-// matrices beside one of floats, one of Q4_0 and an absent one, and more of them than a launch takes.
+// matrices beside one of floats, one of Q4_0 and an absent one, and more of them than a launch takes; mm_pair the same
+// for two inputs, their matrices of one format, of two and of floats, and without the second input's images.
 #include "../kernels/parity.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -11,6 +12,7 @@
 #include <iterator>
 #include <memory>
 #include <random>
+#include <utility>
 #include <vector>
 
 using lamina::GgmlType;
@@ -48,8 +50,10 @@ int main() {
     cudaStream_t st;
     check(cudaStreamCreate(&st), "stream");
     const DevBuf<float> x(floats((size_t) kChunk * kIn)), wf(floats((size_t) kIn * 48));
+    const DevBuf<float> x2(floats((size_t) kChunk * kIn));
     const DevBuf<uint8_t> xq(lamina::kernels::native_q8_1_bytes(kIn, 1) * kChunk),
-        xil(lamina::kernels::native_q8_1_il_bytes(kIn, kWindow));
+        xil(lamina::kernels::native_q8_1_il_bytes(kIn, kWindow)), xq2(lamina::kernels::native_q8_1_bytes(kIn, kWindow)),
+        xil2(lamina::kernels::native_q8_1_il_bytes(kIn, kWindow));
     Products pr;
     pr.window = kWindow;
     pr.xq = xq.p;
@@ -101,6 +105,30 @@ int main() {
         const bool eq = std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
         std::printf("%d rows: %s\n", T, eq ? "bitwise" : "DIFFERENT");
         same = same && eq;
+    }
+    using Pair = std::pair<const Mat*, const Mat*>;
+    for (int T : {1, 2, 3, kWindow, kChunk}) {
+        for (const bool images : {true, false}) {
+            pr.xq2 = images ? xq2.p : nullptr;
+            pr.xil2 = images ? xil2.p : nullptr;
+            for (const auto& [a, b] : {Pair{&q8[0], &q8[2]}, Pair{&q8[2], &q4}, Pair{&f32, &q8[0]}}) {
+                if (a == &f32 && T > kWindow) continue;
+                apart.put(none);
+                grouped.put(none);
+                const size_t at_b = (size_t) a->n_out * kChunk;
+                pr.quant(x.p, kIn, T, st);
+                pr.mm(*a, apart.p, T, st);
+                pr.quant(x2.p, kIn, T, st);
+                pr.mm(*b, apart.p + at_b, T, st);
+                pr.mm_pair({*a, grouped.p}, x.p, {*b, grouped.p + at_b}, x2.p, T, st);
+                check(cudaStreamSynchronize(st), "a pair");
+                const std::vector<float> pa = apart.get(), pb = grouped.get();
+                const bool eq = std::memcmp(pa.data(), pb.data(), pa.size() * sizeof(float)) == 0;
+                std::printf("%d rows, a pair of types %d and %d%s: %s\n", T, a->type, b->type,
+                            images ? "" : ", no second images", eq ? "bitwise" : "DIFFERENT");
+                same = same && eq;
+            }
+        }
     }
     std::printf("products_group_parity: %s\n", same ? "PASS" : "FAIL");
     return same ? 0 : 1;
