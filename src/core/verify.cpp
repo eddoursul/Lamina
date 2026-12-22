@@ -1154,7 +1154,6 @@ bool Verifier::WindowRecorder::post(int64_t l, int grp) {
         r.hc = HC;
         r.bo = ver.bo_ + tb * N;
         r.inj = ver.inj2_ + tb * HC;
-        r.inj_ld = HC;
         cvec_apply(r, cv, cs);
     } else if (l == g.n_layers - 1) {
         gr_write(Rt(tb), ver.bo_ + tb * N, ver.inj2_ + tb * HC, hc_shape, Rt(tb), cs, te - tb);
