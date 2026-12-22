@@ -114,11 +114,16 @@ Q81Out native_q8_1_out(void* x_q8_1, void* x_il, int n_in, int ncols);
 // tensor-core kernels where their table takes the format, rows and columns (native_mma.hpp: native_mmvq's output to
 // float rounding); else, bitwise native_mmvq's output, kernels in which a warp takes 1, 2 or 4 rows, reading 2+ columns
 // from the interleaved copy, where they are the faster on the RTX 3090 (a table by format, columns and rows: Q4_0,
-// IQ4_XS, Q4_K, Q5_K, Q6_K and Q8_0 matrices of 2+ columns and 2048+ rows, Q8_0's of 2 columns from 4096, Q4_0's of 1
-// column, IQ3_S ones; an RTX 50 its own rows a warp for IQ4_XS's 8192-12287, native_mmvq for Q4_0's 1 column), and
-// native_mmvq otherwise.
+// IQ4_XS, Q4_K, Q5_K, Q6_K and Q8_0 matrices of 2+ columns and 2048+ rows, Q8_0's of 2 columns from 4096, IQ3_S ones;
+// an RTX 50 its own rows a warp for IQ4_XS's 8192-12287), and native_mmvq otherwise.
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
                     int n_out, int ncols, void* stream, bool tensor_cores = true);
+// native_mmvq for 1 column, bitwise, where the model keeps its card busy from token to token (dense, or a MoE's experts
+// too, all of it on the one card).  That load holds an RTX 3090 at its power cap, where the rate is watts over joules a
+// token: kernels in which a warp takes 2 or 4 rows of a large matrix then beat native_mmvq's four warps a row by 7-16%.
+// A card that waits between products runs below its cap, and there they lose as much on smaller matrices.
+void native_mmvq_steady(int ggml_type, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
+                        void* stream);
 // Whether native_mmvq_il without the tensor cores runs a kernel of its own for that format, row count and column
 // count (else it is native_mmvq, and the interleaved copy is not read).
 bool native_mmvq_il_takes(int ggml_type, int n_out, int ncols);

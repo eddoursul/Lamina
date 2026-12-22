@@ -183,6 +183,7 @@ void card_buffers(Engine& e, const Widths& w) {
         e.st = lamina::core::stream_new();
         if (S > 1) CK(cudaEventCreateWithFlags(&e.ev, cudaEventDisableTiming));
         e.pr.window = kMaxT;
+        e.pr.steady = S == 1 && e.m->ram_experts.empty();
         e.pr.use_mmq = e.use_mmq;
         CK(lamina::core::dmalloc(&e.pr.xil, K::native_q8_1_il_bytes((int) w.in, kMaxT)));
         e.pick = dzero<int32_t>(kMaxT);

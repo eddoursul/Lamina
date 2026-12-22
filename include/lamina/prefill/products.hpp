@@ -30,6 +30,7 @@ struct Products {
     static constexpr int kBF16Image = -4;   ///< ... in BF16
 
     int window = 0;            ///< the most rows a window takes (the MMVQ's columns, 8 at most); more: a prompt chunk
+    bool steady = false;       ///< the model keeps this card busy from token to token (native_mmvq_steady)
     bool use_mmq = false;      ///< a prompt chunk's products on MMQ (a matrix whose format or width it does not take:
                                ///< the MMVQ's pieces of `window` rows)
     void* xq = nullptr;        ///< q8_1 activations [rows][widest input]

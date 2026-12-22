@@ -892,7 +892,7 @@ struct IlQ40 {
     using F = SmallTraits<block_q4_0, 4>;
     static constexpr bool PM = false;
     /// As IlQ80's (four rows at 2 columns: faster on an RTX 3090, up to 19% slower on an RTX 5070 Ti).  One column by
-    /// the warp: kIlRows
+    /// the warp: kSteadyRows
     static constexpr int job_rows(int ncols) { return ncols <= 2 ? 2 : 4; }
     static constexpr bool ONE_BY_WARP = true;
     struct W {
@@ -1400,9 +1400,7 @@ namespace {
 // kernels alone, CUPTI traces beside the other branches).  An RTX 50 takes IQ4_XS's 8192-12287 rows at 4 columns two
 // a warp, the faster there (14.2 us against 16.0 at 10240 rows, mm1_bench), where the 3090 keeps one (22.9-23.4
 // against 24.3-24.9).  Q4_0's from Gemma 4's shapes: 4 rows a warp up to 15-43% faster at 3-8 columns, 2 rows at 2-3
-// columns where 2048-2815 rows (its MoE's) take 1-2 us less; at 1 column, where a dense model holds an RTX 3090 at its
-// power cap, 2 rows a warp cost 10-16% less than native_mmvq's four warps a row (as fast below the cap), but an RTX 50
-// up to 9% more.
+// columns where 2048-2815 rows (its MoE's) take 1-2 us less.
 constexpr int kIlCols = 5;   // the table's column counts: 1, 2, 3, 4, 5-8
 struct IlRows {
     int type;
@@ -1414,16 +1412,39 @@ constexpr IlRows kIlRows[] = {
     {GgmlType::Q5_K, {{0, 0, 0, 0, 0}, {0, 2, 1, 1, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},
     {GgmlType::Q6_K, {{0, 0, 0, 0, 0}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 2, 2, 1, 2}, {0, 2, 2, 2, 2}}},
     {GgmlType::Q8_0, {{0, 0, 0, 0, 0}, {0, 0, 4, 2, 1}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},
-    {GgmlType::Q4_0, {{0, 2, 2, 2, 2}, {0, 2, 4, 4, 4}, {0, 2, 4, 4, 4}, {0, 4, 4, 4, 4}, {0, 4, 4, 4, 4}}},
+    {GgmlType::Q4_0, {{0, 0, 0, 0, 0}, {0, 2, 4, 4, 4}, {0, 2, 4, 4, 4}, {0, 4, 4, 4, 4}, {0, 4, 4, 4, 4}}},
     {GgmlType::IQ3_S, {{1, 1, 1, 2, 2}, {1, 2, 4, 2, 2}, {1, 1, 1, 1, 1}, {1, 2, 2, 1, 1}, {0, 2, 2, 2, 2}}},
 };
 constexpr int kQkvClass = 3;
+/// The tables' class of a row count: under 2048, from 2048, 4096, 8192, 12288
+int rows_class(int n_out) {
+    return n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? kQkvClass : 4;
+}
 int il_rows(int type, int ncols, int n_out) {
-    const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? kQkvClass : 4;
+    const int cls = rows_class(n_out);
     if (type == GgmlType::IQ4_XS && ncols == 4 && cls == kQkvClass && device_cc("native_mmvq_il") >= kCcRtx50) return 2;
-    if (type == GgmlType::Q4_0 && ncols == 1 && device_cc("native_mmvq_il") >= kCcRtx50) return 0;
     for (const IlRows& e : kIlRows)
         if (e.type == type) return e.r[std::min(ncols, kIlCols) - 1][cls];
+    return 0;
+}
+
+/// Rows a warp for one column at the card's power cap (native_mmvq_steady) by rows_class, 0: native_mmvq; before the
+/// RTX 50 and from it.  Measured under a load without pauses (mm1_bench sustain) on dense models' matrices: on an RTX
+/// 3090 7-16% less a call where it is not 0, on an RTX 5070 Ti 2-20%, where the 3090's other cells cost it 2-60% more.
+struct SteadyRows {
+    int type;
+    uint8_t before_50[5], from_50[5];
+};
+constexpr SteadyRows kSteadyRows[] = {
+    {GgmlType::Q4_K, {0, 2, 2, 2, 4}, {0, 0, 2, 0, 2}},
+    {GgmlType::Q6_K, {0, 0, 0, 0, 4}, {}},
+    {GgmlType::Q8_0, {0, 0, 2, 2, 2}, {}},
+    {GgmlType::Q4_0, {0, 2, 2, 2, 2}, {}},
+};
+int steady_rows(int type, int n_out) {
+    for (const SteadyRows& e : kSteadyRows)
+        if (e.type == type)
+            return (device_cc("native_mmvq_steady") >= kCcRtx50 ? e.from_50 : e.before_50)[rows_class(n_out)];
     return 0;
 }
 
@@ -1441,6 +1462,21 @@ namespace {
 bool il_format(int ggml_type) noexcept {
     return ggml_type == GgmlType::IQ4_XS || ggml_type == GgmlType::Q4_K || ggml_type == GgmlType::Q5_K ||
            ggml_type == GgmlType::Q6_K || ggml_type == GgmlType::Q8_0 || ggml_type == GgmlType::Q4_0;
+}
+/// il_format's kernel with r rows a warp
+void launch_il(int ggml_type, int r, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
+               int n_out, int ncols, void* stream) {
+    validate_shape(n_in, ncols, ggml_type == GgmlType::Q8_0 || ggml_type == GgmlType::Q4_0 ? Q8K : QK);
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (ggml_type) {
+        case GgmlType::IQ4_XS: launch_il_rows<IlIQ4XS>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
+        case GgmlType::Q4_K: launch_il_rows<IlQ4K>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
+        case GgmlType::Q5_K: launch_il_rows<IlQ5K>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
+        case GgmlType::Q6_K: launch_il_rows<IlQ6K>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
+        case GgmlType::Q8_0: launch_il_rows<IlQ80>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
+        case GgmlType::Q4_0: launch_il_rows<IlQ40>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
+    }
+    launch_check();
 }
 }   // namespace
 
@@ -1472,17 +1508,21 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
         iq_mmvq_il(ggml_type, weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream, r);
         return;
     }
-    validate_shape(n_in, ncols, ggml_type == GgmlType::Q8_0 || ggml_type == GgmlType::Q4_0 ? Q8K : QK);
-    const auto s = static_cast<cudaStream_t>(stream);
-    switch (ggml_type) {
-        case GgmlType::IQ4_XS: launch_il_rows<IlIQ4XS>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
-        case GgmlType::Q4_K: launch_il_rows<IlQ4K>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
-        case GgmlType::Q5_K: launch_il_rows<IlQ5K>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
-        case GgmlType::Q6_K: launch_il_rows<IlQ6K>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
-        case GgmlType::Q8_0: launch_il_rows<IlQ80>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
-        case GgmlType::Q4_0: launch_il_rows<IlQ40>(r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
+    launch_il(ggml_type, r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream);
+}
+
+void native_mmvq_steady(int ggml_type, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
+                        void* stream) {
+    const int r = steady_rows(ggml_type, n_out);
+    if (r == 0) {
+        native_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, 1, stream);
+        return;
     }
-    launch_check();
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    launch_il(ggml_type, r, weights, x_q8_1, nullptr, y, n_in, n_out, 1, stream);
 }
 
 }   // namespace lamina::kernels

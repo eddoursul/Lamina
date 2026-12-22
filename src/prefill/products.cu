@@ -59,6 +59,10 @@ void Products::mm(const Mat& w, float* out, int T, cudaStream_t st) {
         mm_float(w, out, T, st);
         return;
     }
+    if (T == 1 && steady) {
+        K::native_mmvq_steady(w.type, w.d, xq, out, w.n_in, w.n_out, st);
+        return;
+    }
     if (T <= window) {
         K::native_mmvq_il(w.type, w.d, xq, xil, out, w.n_in, w.n_out, T, st);
         return;

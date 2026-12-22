@@ -48,7 +48,7 @@ predate: an RTX 5060 Ti in the Gyro-L section's runs, now a second RTX 3090, the
   and reads prompts 3.8-5.3x as fast. On a 16 GB card, which the file does not fit, 140-300 tok/s against 22-23. With
   its layers over the RTX 3090 and the RTX 5070 Ti (this PC's config) 199-421 tok/s and prompts at 4,611-5,426.
 - [Gemma 4](#gemma-4) (Google's E2B, E4B, 12B, 26B-A4B and 31B, unsloth's QAT files, each on one RTX 3090): with the
-  model's MTP drafter in both, Lamina writes 1.13-1.51x as fast as llama.cpp (edits 1.7-2.1x, with its prompt lookup)
+  model's MTP drafter in both, Lamina writes 1.13-1.53x as fast as llama.cpp (edits 1.7-2.1x, with its prompt lookup)
   and reads 20-78K-token prompts 1.03-1.33x as fast as llama.cpp at its fastest micro-batch (edits' 2.6K-token prompts
   1.2-2.2x at its default).
   unsloth's other quants, from Q2_K to BF16, spot-checked: the files over 24 GB split over two or three cards.
@@ -568,43 +568,43 @@ conversation cache off. The long prompt is 78,022 tokens, the 31B's 40,197 (its 
 
 | E2B | llama.cpp | llama.cpp, drafter | Lamina, no drafter | Lamina |
 |---|---|---|---|---|
-| Generation: code, 30-token prompt (t/s) | 243.2 | 402.9 | 293.3 | 573.4 |
-| Generation: thinking (2,900-3,000 tokens) | 239.0 | 372.4 | 283.1 | 497.2 |
-| Edit: prompt / generation (t/s) | 9,398 / 239.2 | 8,716 / 488.7 | 14,398 / 946.0\* | 14,891 / 1,029.0\* |
-| 19.6K-token prompt / generation after it (t/s) | 8,451 / 210.2 | 8,064 / 294.8 | 11,498 / 270.8 | 11,649 / 446.2 |
-| 78K-token prompt / generation after it (t/s) | 5,057 / 177.1 | 4,885 / 244.4 | 6,369 / 203.8 | 6,409 / 337.6 |
+| Generation: code, 30-token prompt (t/s) | 243.2 | 402.9 | 293.6 | 574.7 |
+| Generation: thinking (2,900-3,000 tokens) | 239.0 | 372.4 | 283.9 | 496.2 |
+| Edit: prompt / generation (t/s) | 9,398 / 239.2 | 8,716 / 488.7 | 14,807 / 944.4\* | 14,891 / 1,028.7\* |
+| 19.6K-token prompt / generation after it (t/s) | 8,451 / 210.2 | 8,064 / 294.8 | 11,662 / 269.9 | 11,817 / 451.6 |
+| 78K-token prompt / generation after it (t/s) | 5,057 / 177.1 | 4,885 / 244.4 | 6,386 / 202.6 | 6,446 / 335.1 |
 
 | E4B | llama.cpp | llama.cpp, drafter | Lamina, no drafter | Lamina |
 |---|---|---|---|---|
-| Generation: code, 30-token prompt (t/s) | 152.1 | 301.0 | 185.8 | 379.9 |
-| Generation: thinking (2,800-3,000 tokens: some end their answer) | 149.3 | 296.0 | 180.6 | 368.9 |
-| Edit: prompt / generation (t/s) | 6,040 / 146.6 | 5,678 / 368.2 | 7,873 / 709.1\* | 7,849 / 788.6\* |
-| 19.6K-token prompt / generation after it (t/s) | 5,751 / 134.3 | 5,501 / 218.2 | 7,055 / 166.2 | 7,104 / 292.9 |
-| 78K-token prompt / generation after it (t/s) | 3,936 / 105.7 | 3,808 / 171.5 | 4,725 / 121.2 | 4,746 / 217.4 |
+| Generation: code, 30-token prompt (t/s) | 152.1 | 301.0 | 185.2 | 376.1 |
+| Generation: thinking (2,800-3,000 tokens: some end their answer) | 149.3 | 296.0 | 180.4 | 367.7 |
+| Edit: prompt / generation (t/s) | 6,040 / 146.6 | 5,678 / 368.2 | 7,897 / 709.3\* | 7,802 / 786.7\* |
+| 19.6K-token prompt / generation after it (t/s) | 5,751 / 134.3 | 5,501 / 218.2 | 7,151 / 166.3 | 7,109 / 290.4 |
+| 78K-token prompt / generation after it (t/s) | 3,936 / 105.7 | 3,808 / 171.5 | 4,753 / 121.2 | 4,773 / 217.1 |
 
 | 12B | llama.cpp | llama.cpp, drafter | Lamina, no drafter | Lamina |
 |---|---|---|---|---|
-| Generation: code, 30-token prompt (t/s) | 86.0 | 183.9 | 93.4 | 241.7 |
-| Generation: thinking (3,000 tokens) | 83.2 | 159.8 | 88.5 | 203.3 |
-| Edit: prompt / generation (t/s) | 2,518 / 81.7 | 2,395 / 193.6 | 3,287 / 328.2\* | 3,295 / 360.5\* |
-| 19.6K-token prompt / generation after it (t/s) | 2,525 / 78.7 | 2,452 / 148.9 | 2,875 / 86.2 | 2,884 / 185.5 |
-| 78K-token prompt / generation after it (t/s) | 1,746 / 72.1 | 1,709 / 123.6 | 2,015 / 76.8 | 2,019 / 148.2 |
+| Generation: code, 30-token prompt (t/s) | 86.0 | 183.9 | 93.3 | 241.2 |
+| Generation: thinking (3,000 tokens) | 83.2 | 159.8 | 88.5 | 203.1 |
+| Edit: prompt / generation (t/s) | 2,518 / 81.7 | 2,395 / 193.6 | 3,321 / 329.1\* | 3,346 / 360.3\* |
+| 19.6K-token prompt / generation after it (t/s) | 2,525 / 78.7 | 2,452 / 148.9 | 2,908 / 86.2 | 2,921 / 185.6 |
+| 78K-token prompt / generation after it (t/s) | 1,746 / 72.1 | 1,709 / 123.6 | 2,030 / 76.9 | 2,033 / 148.3 |
 
 | 26B-A4B | llama.cpp | llama.cpp, drafter | Lamina, no drafter | Lamina |
 |---|---|---|---|---|
-| Generation: code, 30-token prompt (t/s) | 144.3 | 261.1 | 184.9 | 322.4 |
-| Generation: thinking (3,000 tokens) | 138.0 | 243.1 | 172.6 | 283.7 |
-| Edit: prompt / generation (t/s) | 3,415 / 135.6 | 3,255 / 285.1 | 6,979 / 451.5\* | 7,151 / 474.8\* |
-| 19.6K-token prompt / generation after it (t/s) | 3,668 / 128.4 | 3,520 / 220.5 | 6,340 / 160.8 | 6,375 / 249.6 |
-| 78K-token prompt / generation after it (t/s) | 2,590 / 114.7 | 2,514 / 163.8 | 3,986 / 127.0 | 3,999 / 191.5 |
+| Generation: code, 30-token prompt (t/s) | 144.3 | 261.1 | 184.7 | 320.0 |
+| Generation: thinking (3,000 tokens) | 138.0 | 243.1 | 172.4 | 283.6 |
+| Edit: prompt / generation (t/s) | 3,415 / 135.6 | 3,255 / 285.1 | 6,960 / 451.2\* | 7,190 / 474.3\* |
+| 19.6K-token prompt / generation after it (t/s) | 3,668 / 128.4 | 3,520 / 220.5 | 6,350 / 160.8 | 6,381 / 249.3 |
+| 78K-token prompt / generation after it (t/s) | 2,590 / 114.7 | 2,514 / 163.8 | 3,982 / 126.8 | 3,991 / 191.7 |
 
 | 31B | llama.cpp | llama.cpp, drafter | Lamina, no drafter | Lamina |
 |---|---|---|---|---|
-| Generation: code, 30-token prompt (t/s) | 37.2 | 82.2 | 39.4 | 108.3 |
-| Generation: thinking (2,800-2,900 tokens: each ends its answer) | 35.8 | 76.0 | 37.9 | 93.3 |
-| Edit: prompt / generation (t/s) | 1,009 / 35.0 | 967 / 90.2 | 1,218 / 138.9\* | 1,222 / 153.1\* |
-| 19.6K-token prompt / generation after it (t/s) | 1,001 / 33.3 | 984 / 66.8 | 1,076 / 34.5 | 1,078 / 79.6 |
-| 40K-token prompt / generation after it (t/s) | 866 / 31.4 | 854 / 61.0 | 932 / 32.1 | 933 / 70.5 |
+| Generation: code, 30-token prompt (t/s) | 37.2 | 82.2 | 39.1 | 107.2 |
+| Generation: thinking (2,800-2,900 tokens: each ends its answer) | 35.8 | 76.0 | 37.7 | 92.5 |
+| Edit: prompt / generation (t/s) | 1,009 / 35.0 | 967 / 90.2 | 1,216 / 138.8\* | 1,221 / 153.0\* |
+| 19.6K-token prompt / generation after it (t/s) | 1,001 / 33.3 | 984 / 66.8 | 1,078 / 34.5 | 1,077 / 78.8 |
+| 40K-token prompt / generation after it (t/s) | 866 / 31.4 | 854 / 61.0 | 933 / 32.1 | 933 / 70.9 |
 
 \* With prompt lookup: 6.1-6.3 tokens a pass without the drafter, 7.5-7.6 with it. The other rows take at most 1.02
 without the drafter.
