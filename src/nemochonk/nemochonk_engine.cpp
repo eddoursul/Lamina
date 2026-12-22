@@ -179,7 +179,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
     each_card([&](int s) {   // each card's stream and its buffers of a fixed size; the head's on the last
         st = lamina::core::stream_new();
         if (S > 1) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
-        kernels_setup((int) g.n_head);
+        kernels_setup((int) g.n_head, (int) g.n_embd);
         pr.window = kMaxT;
         pr.use_mmq = use_mmq;
         CK(lamina::core::dmalloc(&pr.xil, K::native_q8_1_il_bytes((int) w.in, kMaxT)));

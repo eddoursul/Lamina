@@ -27,7 +27,8 @@ void check(const char* what) {
 
 }   // namespace
 
-void Engine::kernels_setup(int heads) {
+void Engine::kernels_setup(int heads, int n_embd) {
+    CK(cudaFuncSetAttribute(nck::k_hc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) nck::hc_smem(n_embd, 2)));
     CK(cudaFuncSetAttribute(nck::k_attn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) nck::attn_smem(heads)));
 }
 
@@ -310,7 +311,8 @@ void Engine::part_body(int T, int heads) {
     }
     nck::HcWrite pend;   // the last part's write, applied with the next part's read
     auto hc = [&](nck::HcRead r0, nck::HcRead r1) {
-        nck::k_hc<<<T, nck::kThreads, 0, st>>>(hs, N, pend, r0, r1, g.eps);
+        const int reads = (r0.out ? 1 : 0) + (r1.out ? 1 : 0);
+        nck::k_hc<<<T, nck::kHcThreads, nck::hc_smem(N, reads), st>>>(hs, N, pend, r0, r1, g.eps);
         check("k_hc");
         pend = {};
     };

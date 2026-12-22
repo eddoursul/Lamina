@@ -57,48 +57,76 @@ struct HcRead {
     float* out = nullptr;
 };
 
-/// A row a block: the write first, then up to two reads of the streams it leaves.  llama.cpp's orders: a read's sum is
-/// the MMVF's (lanes 0, 1, 2 folded as (0 + 2) + 1), the mix's an F32 GEMM's, the output's product added after it.
-__global__ void __launch_bounds__(kThreads) k_hc(float* hs, int n, HcWrite wr, HcRead r0, HcRead r1, float eps) {
+/// The small weights of k_hc's write and reads in registers, loaded once: the streams' stores could alias them
+struct HcWeights {
+    float mix[kStreams * kStreams], w[kStreams], r0[kStreams], r1[kStreams];
+    __device__ __forceinline__ HcWeights(const HcWrite& wr, const HcRead& a, const HcRead& b) {
+#pragma unroll
+        for (int i = 0; i < kStreams * kStreams; ++i) mix[i] = wr.upd ? wr.mix[i] : 0.f;
+#pragma unroll
+        for (int i = 0; i < kStreams; ++i) {
+            w[i] = wr.upd ? wr.w[i] : 0.f;
+            r0[i] = a.out ? a.w[i] : 0.f;
+            r1[i] = b.out ? b.w[i] : 0.f;
+        }
+    }
+};
+
+/// Stream i's value after a write: llama.cpp's F32 GEMM of the mix, the output's product added after it
+__device__ __forceinline__ float hc_mixed(const HcWeights& hw, int i, float s0, float s1, float s2, float u) {
+    const float* m = hw.mix + i * kStreams;
+    return __fadd_rn(fmaf(m[2], s2, fmaf(m[1], s1, m[0] * s0)), __fmul_rn(hw.w[i], u));
+}
+/// A read's sum in llama.cpp's MMVF order: lanes 0, 1, 2 folded as (0 + 2) + 1
+__device__ __forceinline__ float hc_sum(const float (&w)[kStreams], float s0, float s1, float s2) {
+    return __fadd_rn(__fadd_rn(w[0] * s0, w[2] * s2), w[1] * s1);
+}
+
+constexpr int kHcThreads = 1024;   // k_hc's block: a row in few passes, each of which waits for its loads
+
+/// k_hc's dynamic shared memory: the reads' rows of n floats
+inline size_t hc_smem(int n, int reads) { return (size_t) reads * n * sizeof(float); }
+
+/// A row a block: the write first, then up to two reads (r1 only beside r0) of the streams it leaves, held in shared
+/// memory until their RMS is known.  The squares are summed as kThreads threads a row would.
+__global__ void __launch_bounds__(kHcThreads) k_hc(float* hs, int n, HcWrite wr, HcRead r0, HcRead r1, float eps) {
+    extern __shared__ float held[];
     __shared__ float sh[32];
     const size_t t = blockIdx.x;
+    const int tid = threadIdx.x;
     float* row = hs + t * kStreams * n;
     const float* u = wr.upd ? wr.upd + t * n : nullptr;
     float* o0 = r0.out ? r0.out + t * n : nullptr;
     float* o1 = r1.out ? r1.out + t * n : nullptr;
-    float ss0 = 0.f, ss1 = 0.f;
-    for (int c = threadIdx.x; c < n; c += blockDim.x) {
+    const HcWeights hw(wr, r0, r1);
+    for (int c = tid; c < n; c += blockDim.x) {
         float s0 = row[c], s1 = row[n + c], s2 = row[2 * n + c];
         if (u) {
             const float uc = u[c];
-            const float* m = wr.mix;
-            const float n0 = __fadd_rn(fmaf(m[2], s2, fmaf(m[1], s1, m[0] * s0)), __fmul_rn(wr.w[0], uc));
-            const float n1 = __fadd_rn(fmaf(m[5], s2, fmaf(m[4], s1, m[3] * s0)), __fmul_rn(wr.w[1], uc));
-            const float n2 = __fadd_rn(fmaf(m[8], s2, fmaf(m[7], s1, m[6] * s0)), __fmul_rn(wr.w[2], uc));
+            const float n0 = hc_mixed(hw, 0, s0, s1, s2, uc), n1 = hc_mixed(hw, 1, s0, s1, s2, uc);
+            s2 = hc_mixed(hw, 2, s0, s1, s2, uc);
             s0 = n0;
             s1 = n1;
-            s2 = n2;
             row[c] = s0;
             row[n + c] = s1;
             row[2 * n + c] = s2;
         }
-        if (o0) {
-            const float v = __fadd_rn(__fadd_rn(r0.w[0] * s0, r0.w[2] * s2), r0.w[1] * s1);
-            o0[c] = v;
-            ss0 += v * v;
-        }
-        if (o1) {
-            const float v = __fadd_rn(__fadd_rn(r1.w[0] * s0, r1.w[2] * s2), r1.w[1] * s1);
-            o1[c] = v;
-            ss1 += v * v;
-        }
+        if (o0) held[c] = hc_sum(hw.r0, s0, s1, s2);
+        if (o1) held[n + c] = hc_sum(hw.r1, s0, s1, s2);
     }
     if (o0 == nullptr) return;   // (the same for the whole block)
-    const float sc0 = rsqrtf(block_sum(ss0, sh) / (float) n + eps);
-    const float sc1 = o1 ? rsqrtf(block_sum(ss1, sh) / (float) n + eps) : 0.f;
-    for (int c = threadIdx.x; c < n; c += blockDim.x) {
-        o0[c] = sc0 * o0[c] * r0.norm[c];
-        if (o1) o1[c] = sc1 * o1[c] * r1.norm[c];
+    __syncthreads();
+    const auto rms_scale = [&](const float* v) {
+        float ss = 0.f;
+        if (tid < kThreads)
+            for (int c = tid; c < n; c += kThreads) ss += v[c] * v[c];
+        return rsqrtf(block_sum(ss, sh) / (float) n + eps);
+    };
+    const float sc0 = rms_scale(held);
+    const float sc1 = o1 ? rms_scale(held + n) : 0.f;
+    for (int c = tid; c < n; c += blockDim.x) {
+        o0[c] = sc0 * held[c] * r0.norm[c];
+        if (o1) o1[c] = sc1 * held[n + c] * r1.norm[c];
     }
 }
 

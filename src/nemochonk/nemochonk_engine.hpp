@@ -186,8 +186,8 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     uint64_t ram_blob(int s) const;
     /// The card of cells[li] (the MTP block's: the last)
     int cells_card(size_t li) const { return li < m->layers.size() ? m->stages.of((int64_t) li) : n_cards() - 1; }
-    /// The kernels' launch settings on the current device (k_attn's shared memory for `heads`)
-    static void kernels_setup(int heads);
+    /// The kernels' launch settings on the current device (k_attn's shared memory for `heads`, k_hc's for `n_embd`)
+    static void kernels_setup(int heads, int n_embd);
     /// k_scores' blocks a row on the current device over `cells`
     static int score_grid(int64_t cells);
     /// The buffers a forward of T rows takes, each through take(buffer, count) (core/row_buffers.hpp's passes)
