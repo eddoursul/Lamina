@@ -1369,7 +1369,9 @@ namespace {
 // kernels alone, CUPTI traces beside the other branches).  An RTX 50 takes IQ4_XS's 8192-12287 rows at 4 columns two
 // a warp, the faster there (14.2 us against 16.0 at 10240 rows, mm1_bench), where the 3090 keeps one (22.9-23.4
 // against 24.3-24.9).  Q4_0's from Gemma 4's shapes: 4 rows a warp up to 15-43% faster at 3-8 columns, 2 rows at 2-3
-// columns where 2048-2815 rows (its MoE's) take 1-2 us less.
+// columns where 2048-2815 rows (its MoE's) take 1-2 us less; at 1 column, where a dense model holds an RTX 3090 at its
+// power cap, 2 rows a warp cost 10-16% less than native_mmvq's four warps a row (as fast below the cap), but an RTX 50
+// up to 9% more.
 constexpr int kIlCols = 5;   // the table's column counts: 1, 2, 3, 4, 5-8
 struct IlRows {
     int type;
@@ -1381,13 +1383,14 @@ constexpr IlRows kIlRows[] = {
     {GgmlType::Q5_K, {{0, 0, 0, 0, 0}, {0, 2, 1, 1, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},
     {GgmlType::Q6_K, {{0, 0, 0, 0, 0}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 2, 2, 1, 2}, {0, 2, 2, 2, 2}}},
     {GgmlType::Q8_0, {{0, 0, 0, 0, 0}, {0, 0, 4, 2, 1}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},
-    {GgmlType::Q4_0, {{0, 0, 0, 0, 0}, {0, 2, 4, 4, 4}, {0, 2, 4, 4, 4}, {0, 4, 4, 4, 4}, {0, 4, 4, 4, 4}}},
+    {GgmlType::Q4_0, {{0, 2, 2, 2, 2}, {0, 2, 4, 4, 4}, {0, 2, 4, 4, 4}, {0, 4, 4, 4, 4}, {0, 4, 4, 4, 4}}},
     {GgmlType::IQ3_S, {{1, 1, 1, 2, 2}, {1, 2, 4, 2, 2}, {1, 1, 1, 1, 1}, {1, 2, 2, 1, 1}, {0, 2, 2, 2, 2}}},
 };
 constexpr int kQkvClass = 3;
 int il_rows(int type, int ncols, int n_out) {
     const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? kQkvClass : 4;
     if (type == GgmlType::IQ4_XS && ncols == 4 && cls == kQkvClass && device_cc("native_mmvq_il") >= kCcRtx50) return 2;
+    if (type == GgmlType::Q4_0 && ncols == 1 && device_cc("native_mmvq_il") >= kCcRtx50) return 0;
     for (const IlRows& e : kIlRows)
         if (e.type == type) return e.r[std::min(ncols, kIlCols) - 1][cls];
     return 0;
