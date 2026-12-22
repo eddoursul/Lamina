@@ -855,8 +855,10 @@ struct IlQ6K {
 struct IlQ80 {
     using F = SmallTraits<block_q8_0, 8>;
     static constexpr bool PM = false;
-    /// A launch of several products: rows a warp, and whether one column takes rows a warp too, not four warps a row
+    /// A launch of several products: rows a warp, whether 2+ columns take four where jobs_in_fours says so, and whether
+    /// one column takes rows a warp too, not four warps a row
     static constexpr int job_rows(int ncols) { return ncols == 1 ? 1 : 2; }
+    static constexpr bool JOBS_IN_FOURS = true;
     static constexpr bool ONE_BY_WARP = false;
     struct W {
         int v[2];
@@ -894,6 +896,7 @@ struct IlQ40 {
     /// As IlQ80's (four rows at 2 columns: faster on an RTX 3090, up to 19% slower on an RTX 5070 Ti).  One column by
     /// the warp: kSteadyRows
     static constexpr int job_rows(int ncols) { return ncols <= 2 ? 2 : 4; }
+    static constexpr bool JOBS_IN_FOURS = false;
     static constexpr bool ONE_BY_WARP = true;
     struct W {
         int v[2];
@@ -1199,19 +1202,46 @@ bool jobs_shape(const MmvqJob* jobs, int n_jobs, int n_in, int ncols) {
     return jobs != nullptr && n_jobs >= 1 && n_jobs <= kMmvqJobs && ncols >= 1 && ncols <= MAX_NCOLS && n_in > 0 &&
            n_in % Q8K == 0 && g_multi_exact;
 }
-/// native_mmvq_il_jobs_kernel over the jobs, one column read from its q8_1 blocks, more from the interleaved copies;
-/// false for a job without its matrix, activations or output
-template <typename I> bool launch_il_jobs(const MmvqJob* jobs, int n_jobs, int n_in, int ncols, cudaStream_t s) {
-    const int R = I::job_rows(ncols);
+constexpr int kIlJobWarps = 4;   // native_mmvq_il_jobs_kernel's warps a block
+/// Whether the card holds the jobs' launch at R rows a warp at once: rows just past a wave wait for most of another one
+template <typename I, int NC, int R> bool in_one_wave(const MmvqJob* jobs, int n_jobs) {
+    static PerDevice<int> of_device;   // the blocks of a wave, 0 where the calculator does not answer
+    const int wave = of_device.get("native_mmvq_il_jobs", [](int) {
+        int per_sm = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, native_mmvq_il_jobs_kernel<I, NC, R>,
+                                                          kIlJobWarps * kWarpSize, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return 0;
+        }
+        return per_sm * device_sms("native_mmvq_il_jobs");
+    });
+    int groups = 0;
+    for (int j = 0; j < n_jobs; ++j) groups += (jobs[j].n_out + R - 1) / R;
+    return groups <= wave * kIlJobWarps;
+}
+/// Four rows a warp in place of two: before the RTX 50 from kFoursFrom columns on; at fewer, and from the RTX 50, where
+/// two rows a warp do not fit a wave and four do.  Up to 25% less a launch on an RTX 3090 and 15% on an RTX 5070 Ti;
+/// elsewhere four cost as much more.
+constexpr int kFoursFrom = 5;
+template <typename I, int NC> bool jobs_in_fours(const MmvqJob* jobs, int n_jobs) {
+    if constexpr (NC >= kFoursFrom)
+        if (device_cc("native_mmvq_il_jobs") < kCcRtx50) return true;
+    return !in_one_wave<I, NC, 2>(jobs, n_jobs) && in_one_wave<I, NC, 4>(jobs, n_jobs);
+}
+
+/// native_mmvq_il_jobs_kernel over the jobs with R rows a warp, one column read from its q8_1 blocks, more from the
+/// interleaved copies; false for a job without its matrix, activations or output
+template <typename I, int NC, int R>
+bool launch_il_jobs_rows(const MmvqJob* jobs, int n_jobs, int n_in, cudaStream_t s) {
     MmvqIlJobTable jt{};
     int groups = 0;
     for (int j = 0; j < n_jobs; ++j) {
-        const bool activations = ncols == 1 ? jobs[j].x_q8_1 != nullptr : span_ok({jobs[j].x_il, 0, kQ81IlAlign});
+        const bool activations = NC == 1 ? jobs[j].x_q8_1 != nullptr : span_ok({jobs[j].x_il, 0, kQ81IlAlign});
         if (jobs[j].weights == nullptr || !activations || jobs[j].y == nullptr || jobs[j].n_out <= 0) return false;
-        if (ncols == 1) {
+        if constexpr (NC == 1) {
             jt.xq[j] = static_cast<const int*>(jobs[j].x_q8_1);
         } else {
-            const Q81IlParts parts = q8_1_il_parts(jobs[j].x_il, n_in, ncols);
+            const Q81IlParts parts = q8_1_il_parts(jobs[j].x_il, n_in, NC);
             jt.xq[j] = I::PM ? parts.pm : parts.bm;
             jt.xd[j] = parts.d;
         }
@@ -1220,12 +1250,24 @@ template <typename I> bool launch_il_jobs(const MmvqJob* jobs, int n_jobs, int n
         jt.n_out[j] = jobs[j].n_out;
         jt.end[j] = groups += (jobs[j].n_out + R - 1) / R;
     }
-    const unsigned blocks = unsigned((groups + 3) / 4);
-    return with_count<1, MAX_NCOLS>(ncols, [&](auto cols) {
-        constexpr int N = cols;
-        native_mmvq_il_jobs_kernel<I, N, I::job_rows(N)><<<blocks, 4 * kWarpSize, 0, s>>>(jt, n_jobs, n_in);
-        launch_check();
+    const unsigned blocks = unsigned((groups + kIlJobWarps - 1) / kIlJobWarps);
+    native_mmvq_il_jobs_kernel<I, NC, R><<<blocks, kIlJobWarps * kWarpSize, 0, s>>>(jt, n_jobs, n_in);
+    launch_check();
+    return true;
+}
+/// ... with the rows a warp of its format, columns and card
+template <typename I> bool launch_il_jobs(const MmvqJob* jobs, int n_jobs, int n_in, int ncols, cudaStream_t s) {
+    bool launched = false;
+    const bool taken = with_count<1, MAX_NCOLS>(ncols, [&](auto cols) {
+        constexpr int NC = cols;
+        if constexpr (I::JOBS_IN_FOURS && NC > 1)
+            if (jobs_in_fours<I, NC>(jobs, n_jobs)) {
+                launched = launch_il_jobs_rows<I, NC, 4>(jobs, n_jobs, n_in, s);
+                return;
+            }
+        launched = launch_il_jobs_rows<I, NC, I::job_rows(NC)>(jobs, n_jobs, n_in, s);
     });
+    return taken && launched;
 }
 }   // namespace
 
