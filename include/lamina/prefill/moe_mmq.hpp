@@ -51,6 +51,15 @@ void quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, int64
 void quantize_f16(const uint16_t* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld,
                   int64_t rows, void* stream, const float* signs = nullptr);
 
+/// Bytes of one row of quantize_rows_f16: its `cols` values padded to 512, in q8_1.
+size_t q8_row_bytes(int64_t cols);
+/// quantize_f16 of rows 0 .. rows - 1 with each row's blocks together, q8_row_bytes apart: a token's row rounded once
+/// for every expert that takes it (each weight type of one ds_layout reads the same), on this GPU or another.
+void quantize_rows_f16(const uint16_t* x, void* out, int ggml_type, int64_t cols, int64_t ld, int64_t rows,
+                       void* stream, const float* signs = nullptr);
+/// quantize_f16's output for rows ids[i] from quantize_rows_f16's rows, copied.
+void gather_q8_rows(const void* q8_rows, const int32_t* ids, void* xq, int64_t cols, int64_t rows, void* stream);
+
 /// Entries the row map (Product::ids) takes for a launch over up to `total_rows` rows: each tile, the product's and
 /// the stream-k fixup's, copies its J ids (J up to 128) from its first row, so a launch reads up to 127 entries past
 /// its rows.  Rows are written through the first total_rows entries alone: the others are only read.

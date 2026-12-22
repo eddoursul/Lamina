@@ -81,6 +81,7 @@ struct Bufs {
     // the chunk's: residual stream, the MoE's input (FP16) and output, the FFN half's inject (its parts:
     // kernels/gr_read_row.hpp), routing, steps, PLE rows, the second GPU's sums and each helper's (FP16), its token ids
     float *R = nullptr, *bo_moe = nullptr, *inj_f = nullptr, *w = nullptr, *ple_emb = nullptr;
+    uint8_t* mixed_q8 = nullptr;   // mixed_h rounded for the other GPUs' experts, a chunk of one sub-chunk (q8_in)
     uint16_t *mixed_h = nullptr, *sums = nullptr, *hsums[Prefill::kMaxHelpers] = {};
     int32_t *ids = nullptr, *steps = nullptr, *tok = nullptr;
     // a sub-chunk's: the mixer's BF16 input, its output, the mixer half's inject, a read's row scales
@@ -119,6 +120,7 @@ Bufs layout(Alloc& a, const Dims& d, const lamina::kernels::cpu::ExpertLayout& x
     b.gemm_ws = a.take<uint8_t>(GEMM_WS);
     b.R = a.take<float>(t * D);
     b.mixed_h = a.take<uint16_t>(t * N);
+    if ((offload || helpers > 0) && T <= SUB) b.mixed_q8 = a.take<uint8_t>(t * mmq::q8_row_bytes(N));
     b.bo_moe = a.take<float>(t * N);
     b.inj_f = a.take<float>(t * lamina::kernels::kGrInjectParts);
     b.ids = a.take<int32_t>(t * K);
@@ -567,6 +569,7 @@ private:
     bool qsa_mixer(int64_t t0);
     bool router(int64_t t0);
     void peer_runners();
+    bool rounds_input(int64_t l) const;
     bool routing_wait();
     void stage_inputs();
     bool group(int64_t l);
@@ -629,6 +632,7 @@ private:
     // its routed experts: the sub-chunks whose FFN input has gone on to the other GPUs (k_in of n_sub) and a copy's
     // error (stage_inputs), the token where the second GPU's second pass starts (split_passes)
     int64_t n_sub = 0, k_in = 0, th = 0;
+    bool q8_in = false;   // its FFN input goes to the other GPUs in q8_1 (rounds_input)
     cudaError_t in_err = cudaSuccess;
 };
 
@@ -848,6 +852,7 @@ bool Prefill::ChunkRun::layer(int64_t l) {
                 hc16[h][k] = dst;
             }
         }
+    q8_in = rounds_input(l);
     // ================ per sub-chunk: the mixer half, then the FFN half up to the routing ================
     mark_what = l == g.ple_layer && !ple_on ? core::kCkptAll : core::kCkptState;
     for (int64_t t0 = 0; t0 < T; t0 += SUB)
@@ -969,11 +974,14 @@ bool Prefill::ChunkRun::sub_chunk(int64_t t0) {
     // ---- the FFN half's input is ready: its trip to the other GPUs starts here, through one host copy, or where
     // each of them has peer access to this GPU by the copies their streams make once it is written (peer_runners)
     if (m.offload || !m.helpers.empty()) {
+        if (q8_in) m.local.round_input(L.layer, mixed_h, b.mixed_q8, P);
         if (m.host_in) {
             cudaEventRecord(m.ev_mixed, m.cs);
             cudaStreamWaitEvent(m.xfer, m.ev_mixed, 0);
-            cudaMemcpyAsync((m.offload ? m.offload : m.helpers[0])->host_input() + t0 * N, mixed_h, (size_t) P * N * 2,
-                            cudaMemcpyDeviceToHost, m.xfer);
+            uint16_t* const host = (m.offload ? m.offload : m.helpers[0])->host_input() + t0 * N;
+            if (q8_in)
+                cudaMemcpyAsync(host, b.mixed_q8, (size_t) P * mmq::q8_row_bytes(N), cudaMemcpyDeviceToHost, m.xfer);
+            else cudaMemcpyAsync(host, mixed_h, (size_t) P * N * 2, cudaMemcpyDeviceToHost, m.xfer);
             cudaEventRecord(m.ev_in[(size_t) (t0 / SUB)], m.xfer);   // on to the other GPUs (stage_inputs)
         } else {
             cudaEventRecord(m.ev_in[(size_t) (t0 / SUB)], m.cs);
@@ -1118,6 +1126,19 @@ bool Prefill::ChunkRun::router(int64_t t0) {
     return true;
 }
 
+// ---- whether the layer's FFN input goes to the other GPUs rounded to q8_1, as their experts read it: in a chunk of
+// one sub-chunk, whose experts there wait for it over this GPU's link (a longer chunk's trips run beside its dense
+// steps).  LAMINA_PREFILL_Q8_INPUT=0 (an A/B): in FP16
+bool Prefill::ChunkRun::rounds_input(int64_t l) const {
+    static const bool on = [] {
+        const char* v = std::getenv("LAMINA_PREFILL_Q8_INPUT");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (!on || b.mixed_q8 == nullptr || !m.local.rounds_input(l)) return false;
+    if (m.offload && !m.offload->rounds_input(l)) return false;
+    return std::all_of(m.helpers.begin(), m.helpers.end(), [&](const ExpertRunner* h) { return h->rounds_input(l); });
+}
+
 // ---- the runners on other GPUs: each one's input and sums by peer copies where its GPU and this one have peer access
 // (core::PeerLinks: one buffer straight into the other, made by the card whose context has the other's memory; for
 // the sums no new wait - the copy of a layer's piece into this GPU's buffer follows the rows of that layer the pass
@@ -1135,12 +1156,12 @@ void Prefill::ChunkRun::peer_runners() {
     m.host_in = false;
     if (m.offload) {
         const bool p = direct(m.offload);
-        m.offload->set_peer(p ? b.mixed_h : nullptr, p ? b.sums : nullptr);
+        m.offload->set_peer(p ? b.mixed_h : nullptr, p ? b.sums : nullptr, b.mixed_q8);
         m.host_in = m.host_in || !p;
     }
     for (size_t h = 0; h < m.helpers.size(); ++h) {
         const bool p = direct(m.helpers[h]);
-        m.helpers[h]->set_peer(p ? b.mixed_h : nullptr, p ? b.hsums[h] : nullptr);
+        m.helpers[h]->set_peer(p ? b.mixed_h : nullptr, p ? b.hsums[h] : nullptr, b.mixed_q8);
         m.host_in = m.host_in || !p;
     }
 }
@@ -1187,8 +1208,8 @@ void Prefill::ChunkRun::stage_inputs() {
             return;
         }
         const int64_t rows = std::min(SUB, T - k_in * SUB);
-        if (m.offload) m.offload->stage_input(k_in * SUB, rows, m.ev_in[(size_t) k_in]);
-        for (ExpertRunner* h : m.helpers) h->stage_input(k_in * SUB, rows, m.ev_in[(size_t) k_in]);
+        if (m.offload) m.offload->stage_input(k_in * SUB, rows, m.ev_in[(size_t) k_in], q8_in);
+        for (ExpertRunner* h : m.helpers) h->stage_input(k_in * SUB, rows, m.ev_in[(size_t) k_in], q8_in);
         ++k_in;
     }
 }

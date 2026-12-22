@@ -148,10 +148,12 @@ __global__ void tile_spec_kernel(const int32_t* __restrict__ bounds, int n, int 
 unsigned blocks(int64_t n) { return (unsigned) ((n + 255) / 256); }
 
 // llama.cpp's quantize_mmq_q8_1 (quantize.cu, MIT) from its values on: a thread's four `xi` at i0 of row blockIdx.x
-// (rotated first in blocks of 128 of the row's `ne` values) into the MMQ q8_1 blocks at vy, of ne1 rows
+// (rotated first in blocks of 128 of the row's `ne` values) into the MMQ q8_1 blocks at vy, a row's next block
+// block_step blocks on and the next row's row_step (MMQ's order: the rows' count and 1)
 template <mmq_q8_1_ds_layout ds_layout, bool rotated>
 __device__ __forceinline__ void store_mmq_q8_1(float4 xi, const int64_t i0, const int64_t ne, void* __restrict__ vy,
-                                               const int ne1, const float* __restrict__ signs, const float scale) {
+                                               const int block_step, const int row_step,
+                                               const float* __restrict__ signs, const float scale) {
     constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
     constexpr int vals_per_sum = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
     block_q8_1_mmq* y = (block_q8_1_mmq*) vy;
@@ -179,7 +181,7 @@ __device__ __forceinline__ void store_mmq_q8_1(float4 xi, const int64_t i0, cons
             sum_q += __shfl_xor_sync(0xFFFFFFFF, sum_q, offset, WARP_SIZE);
         sum = d * float(sum_q);
     }
-    const int64_t ib = k_block * ne1 + blockIdx.x;
+    const int64_t ib = k_block * block_step + (int64_t) blockIdx.x * row_step;
     ((char4*) y[ib].qs)[iqs / 4] = q;
     if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
         if (iqs % 16 == 0 && iqs < 96) {
@@ -197,7 +199,8 @@ __device__ __forceinline__ void store_mmq_q8_1(float4 xi, const int64_t i0, cons
 template <mmq_q8_1_ds_layout ds_layout, bool rotated>
 __global__ void quantize_mmq_q8_1_f16(const half* __restrict__ x, const int32_t* __restrict__ ids,
                                       void* __restrict__ vy, const int64_t ne00, const int64_t s01, const int64_t ne0,
-                                      const int ne1, const float* __restrict__ signs, const float scale) {
+                                      const int block_step, const int row_step, const float* __restrict__ signs,
+                                      const float scale) {
     const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
     if (i0 >= ne0) return;
     float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -206,7 +209,19 @@ __global__ void quantize_mmq_q8_1_f16(const half* __restrict__ x, const int32_t*
         const float2 a = __half22float2(h[0]), b = __half22float2(h[1]);
         xi = make_float4(a.x, a.y, b.x, b.y);
     }
-    store_mmq_q8_1<ds_layout, rotated>(xi, i0, ne00, vy, ne1, signs, scale);
+    store_mmq_q8_1<ds_layout, rotated>(xi, i0, ne00, vy, block_step, row_step, signs, scale);
+}
+
+// Row ids[blockIdx.x] of rows whose blocks lie together, `words` uint4 each, into MMQ's order over ne1 rows
+constexpr int kBlockWords = sizeof(block_q8_1_mmq) / sizeof(uint4);
+static_assert(kBlockWords * sizeof(uint4) == sizeof(block_q8_1_mmq));
+__global__ void gather_q8_rows_kernel(const uint4* __restrict__ rows, const int32_t* __restrict__ ids,
+                                      uint4* __restrict__ y, const int words, const int ne1) {
+    const int64_t src = (int64_t) ids[blockIdx.x] * words;
+    for (int i = (int) threadIdx.x; i < words; i += (int) blockDim.x) {
+        const int k_block = i / kBlockWords, at = i % kBlockWords;
+        y[((int64_t) k_block * ne1 + blockIdx.x) * kBlockWords + at] = rows[src + i];
+    }
 }
 
 // SwiGLU's h (swiglu_kernel's arithmetic) as the values of quantize_mmq_q8_1: H's q8_1 rows without its FP32 rows
@@ -245,7 +260,7 @@ __global__ void swiglu_quantize_mmq_q8_1(const float* __restrict__ gu, void* __r
         for (int k = 0; k < 4; ++k) h[k] = lamina::kernels::silu_fast(g[k]) * u[k];
         xi = make_float4(h[0], h[1], h[2], h[3]);
     }
-    store_mmq_q8_1<ds_layout, rotated>(xi, i0, n_ff, vy, ne1, signs, scale);
+    store_mmq_q8_1<ds_layout, rotated>(xi, i0, n_ff, vy, ne1, 1, signs, scale);
 }
 
 }   // namespace
@@ -429,8 +444,10 @@ void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols,
     ck(cudaGetLastError(), "quantize");
 }
 
-void quantize_f16(const uint16_t* x, const int32_t* ids, void* xq, int t, int64_t cols, int64_t ld, int64_t rows,
-                  void* stream, const float* signs) {
+namespace {
+// quantize_f16 with a row's blocks block_step apart and the rows row_step
+void quantize_f16_steps(const uint16_t* x, const int32_t* ids, void* xq, int t, int64_t cols, int64_t ld, int64_t rows,
+                        int block_step, int row_step, void* stream, const float* signs) {
     if (rows <= 0) return;
     if (native_fp4(t)) {
         lamina::kernels::refuse("prefill mmq: quantize_f16 writes q8_1, which type %d does not read on this card", t);
@@ -442,9 +459,10 @@ void quantize_f16(const uint16_t* x, const int32_t* ids, void* xq, int t, int64_
     const half* h = (const half*) x;
     const float scale = 1.0f / sqrtf((float) lamina::kernels::cpu::kHadamardBlock);
 #define LAMINA_QF16(L)                                                                                                 \
-    (signs != nullptr                                                                                                  \
-         ? quantize_mmq_q8_1_f16<L, true><<<grid, B, 0, s>>>(h, ids, xq, cols, ld, ne0, (int) rows, signs, scale)      \
-         : quantize_mmq_q8_1_f16<L, false><<<grid, B, 0, s>>>(h, ids, xq, cols, ld, ne0, (int) rows, nullptr, 1.0f))
+    (signs != nullptr ? quantize_mmq_q8_1_f16<L, true>                                                                 \
+         <<<grid, B, 0, s>>>(h, ids, xq, cols, ld, ne0, block_step, row_step, signs, scale)                            \
+                      : quantize_mmq_q8_1_f16<L, false>                                                                \
+         <<<grid, B, 0, s>>>(h, ids, xq, cols, ld, ne0, block_step, row_step, nullptr, 1.0f))
     switch (mmq_get_q8_1_ds_layout((ggml_type) t)) {
         case MMQ_Q8_1_DS_LAYOUT_D4: LAMINA_QF16(MMQ_Q8_1_DS_LAYOUT_D4); break;
         case MMQ_Q8_1_DS_LAYOUT_DS4: LAMINA_QF16(MMQ_Q8_1_DS_LAYOUT_DS4); break;
@@ -453,6 +471,28 @@ void quantize_f16(const uint16_t* x, const int32_t* ids, void* xq, int t, int64_
     }
 #undef LAMINA_QF16
     ck(cudaGetLastError(), "quantize_f16");
+}
+}   // namespace
+
+void quantize_f16(const uint16_t* x, const int32_t* ids, void* xq, int t, int64_t cols, int64_t ld, int64_t rows,
+                  void* stream, const float* signs) {
+    quantize_f16_steps(x, ids, xq, t, cols, ld, rows, (int) rows, 1, stream, signs);
+}
+
+size_t q8_row_bytes(int64_t cols) { return (size_t) pad512(cols) / QK8_1_MMQ * sizeof(block_q8_1_mmq); }
+
+void quantize_rows_f16(const uint16_t* x, void* out, int t, int64_t cols, int64_t ld, int64_t rows, void* stream,
+                       const float* signs) {
+    quantize_f16_steps(x, nullptr, out, t, cols, ld, rows, 1, (int) (pad512(cols) / QK8_1_MMQ), stream, signs);
+}
+
+void gather_q8_rows(const void* q8_rows, const int32_t* ids, void* xq, int64_t cols, int64_t rows, void* stream) {
+    if (rows <= 0) return;
+    const int words = (int) (q8_row_bytes(cols) / sizeof(uint4));
+    constexpr int kThreads = 192;   // (a row of 2,560 values: 180 words)
+    gather_q8_rows_kernel<<<(unsigned) rows, kThreads, 0, (cudaStream_t) stream>>>((const uint4*) q8_rows, ids,
+                                                                                   (uint4*) xq, words, (int) rows);
+    ck(cudaGetLastError(), "gather_q8_rows");
 }
 
 Context::Context() {
