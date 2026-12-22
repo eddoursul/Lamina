@@ -1147,7 +1147,8 @@ if(LAMINA_ENABLE_CUDA)
   lamina_engine_path(NEMOCHONK lamina_nemochonk lamina-nemochonk src/nemochonk/nemochonk_main.cpp FAST_MATH
                      SOURCES src/nemochonk/nemochonk_engine.cu src/nemochonk/nemochonk_engine.cpp
                              src/nemochonk/nemochonk_serve.cpp src/nemochonk/nemochonk_load.cpp
-                     LIBS lamina_core lamina_engine lamina_kernels lamina_serve_io lamina_mmq lamina_cards)
+                     LIBS lamina_core lamina_engine lamina_kernels lamina_serve_io lamina_mmq lamina_spec
+                          lamina_cards)
 endif()
 
 if(LAMINA_BUILD_TESTS)
