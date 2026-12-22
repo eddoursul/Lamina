@@ -173,7 +173,7 @@ bool plan_stages(const lamina::GgufModel& gm, Model& m, const Placement& where, 
     const int nl = (int) g.n_layers;
     const std::vector<int> devs = where.devs.empty() ? std::vector<int>{Loader::current_device()} : where.devs;
     if (one_card(g) && !where.split.empty()) {
-        err = "--layer-split: Gemma 4 E2B's and E4B's layers stay on one GPU";
+        err = kOneCardSplit;
         return false;
     }
     m.stage_dev = {devs[0]};

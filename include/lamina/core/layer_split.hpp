@@ -197,12 +197,17 @@ struct RamSplit {
     }
     /// The window's stage layer l's card takes where its experts stay in RAM
     uint64_t stage_of(size_t l) const { return ram[l] ? (uint64_t) window * (experts[l] / (uint64_t) n_expert) : 0; }
+    /// The window's stage of a card with the layers [lo, hi): its widest layer's
+    uint64_t window_stage(size_t lo, size_t hi) const {
+        uint64_t stage = 0;
+        for (size_t l = lo; l < hi; ++l) stage = std::max(stage, stage_of(l));
+        return stage;
+    }
     /// split_stages' ends at `cells` where each of their cards holds its layers, else none.  The layers in RAM are the
     /// last MoE ones, so the last card's share counts their stage: left out, the split fills that card to its room and
     /// the stage then overflows it.
     std::vector<int> split_at(int64_t cells) const {
-        uint64_t stage = 0;
-        for (size_t l = 0; l < ram.size(); ++l) stage = std::max(stage, stage_of(l));
+        const uint64_t stage = window_stage(0, ram.size());
         std::vector<int> ends = split_stages(cost_at(cells), room_at(cells), last_at(cells) + stage, last_from);
         return !ends.empty() && overflow(ends, cells) < 0 ? ends : std::vector<int>{};
     }
@@ -211,12 +216,9 @@ struct RamSplit {
         const std::vector<uint64_t> c = cost_at(cells), r = room_at(cells);
         int lo = 0;
         for (size_t s = 0; s < ends.size(); ++s) {
-            uint64_t need = s + 1 == ends.size() ? last_at(cells) : 0, stage = 0;
-            for (int l = lo; l < ends[s]; ++l) {
-                need += c[(size_t) l];
-                stage = std::max(stage, stage_of((size_t) l));
-            }
-            if (need + stage > r[s]) return (int) s;
+            uint64_t need = s + 1 == ends.size() ? last_at(cells) : 0;
+            for (int l = lo; l < ends[s]; ++l) need += c[(size_t) l];
+            if (need + window_stage((size_t) lo, (size_t) ends[s]) > r[s]) return (int) s;
             lo = ends[s];
         }
         return -1;
