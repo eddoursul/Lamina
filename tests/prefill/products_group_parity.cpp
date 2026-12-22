@@ -1,5 +1,5 @@
 // Products::mm_group against mm() a matrix: bitwise, for a window's rows and a chunk's (the MMVQ's pieces), Q8_0
-// matrices beside one of floats, and more of them than a launch takes.
+// matrices beside one of floats, one of Q4_0 and an absent one, and more of them than a launch takes.
 #include "../kernels/parity.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -20,12 +20,13 @@ using lamina::prefill::Products;
 namespace {
 
 constexpr int kIn = 1024, kWindow = lamina::kernels::kMmvqMaxCols, kChunk = 2 * kWindow + 3;
-constexpr size_t kQ80Row = (size_t) kIn / 32 * 34;
+constexpr size_t kQ80Block = 34, kQ40Block = 18;
 
-std::vector<uint8_t> q8_0_rows(int rows, std::mt19937& rng) {
-    std::vector<uint8_t> h(kQ80Row * rows);
+/// rows of kIn values in blocks of `block` bytes, the scale first
+std::vector<uint8_t> block_rows(int rows, size_t block, std::mt19937& rng) {
+    std::vector<uint8_t> h((size_t) kIn / 32 * block * rows);
     for (uint8_t& b : h) b = (uint8_t) rng();
-    for (size_t at = 0; at < h.size(); at += 34) {   // (each block's scale a small finite half)
+    for (size_t at = 0; at < h.size(); at += block) {   // (each block's scale a small finite half)
         const uint16_t scale = (uint16_t) (0x1400 + (rng() & 0x3ff));
         std::memcpy(&h[at], &scale, sizeof scale);
     }
@@ -59,14 +60,16 @@ int main() {
     std::vector<std::unique_ptr<DevBuf<uint8_t>>> weights;
     std::vector<Mat> q8;
     for (int n : n_outs) {
-        weights.push_back(std::make_unique<DevBuf<uint8_t>>(q8_0_rows(n, rng)));
+        weights.push_back(std::make_unique<DevBuf<uint8_t>>(block_rows(n, kQ80Block, rng)));
         q8.push_back({weights.back()->p, (int) GgmlType::Q8_0, kIn, n});
     }
     const Mat f32{reinterpret_cast<const uint8_t*>(wf.p), (int) GgmlType::F32, kIn, 48};
+    const DevBuf<uint8_t> wq4(block_rows(640, kQ40Block, rng));
+    const Mat q4{wq4.p, (int) GgmlType::Q4_0, kIn, 640}, absent;
 
     size_t total = 0;
     for (const Mat& w : q8) total += (size_t) w.n_out * kChunk;
-    total += (size_t) f32.n_out * kChunk;
+    total += (size_t) (f32.n_out + q4.n_out) * kChunk;
     const std::vector<float> none(total, -1.f);
     DevBuf<float> apart(none), grouped(none);
     bool same = true;
@@ -75,10 +78,12 @@ int main() {
         grouped.put(none);
         std::vector<size_t> at{0};
         for (const Mat& w : q8) at.push_back(at.back() + (size_t) w.n_out * kChunk);
+        const size_t at_q4 = at.back() + (size_t) f32.n_out * kChunk;
         const bool window = T <= kWindow;   // (a chunk's float products take the tensor cores' scratch: windows alone)
         pr.quant(x.p, kIn, T, st);
         for (size_t i = 0; i < q8.size(); ++i) pr.mm(q8[i], apart.p + at[i], T, st);
         if (window) pr.mm(f32, apart.p + at.back(), T, st);
+        pr.mm(q4, apart.p + at_q4, T, st);
         pr.quant(x.p, kIn, T, st);
         float* g = grouped.p;
         pr.mm_group({{q8[0], g + at[0]},
@@ -90,6 +95,7 @@ int main() {
                      {q8[6], g + at[6]}},
                     T, st);
         if (window) pr.mm_group({{f32, g + at.back()}, {q8[1], g + at[1]}}, T, st);
+        pr.mm_group({{q8[2], g + at[2]}, {absent, nullptr}, {q4, g + at_q4}, {q8[3], g + at[3]}}, T, st);
         check(cudaStreamSynchronize(st), "products");
         const std::vector<float> a = apart.get(), b = grouped.get();
         const bool eq = std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;

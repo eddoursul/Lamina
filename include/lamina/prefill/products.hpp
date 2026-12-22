@@ -52,7 +52,8 @@ struct Products {
         const lamina::core::Mat& w;
         float* out;
     };
-    /// mm() for each of `outs`, bitwise: a window's Q8_0 matrices in one launch (its cost paid once)
+    /// mm() for each of `outs` with a matrix (its d not null), bitwise: a window's of one format in one launch, where
+    /// the format has it (native_mmvq_jobs_format)
     void mm_group(std::initializer_list<Out> outs, int T, cudaStream_t st);
 
 private:

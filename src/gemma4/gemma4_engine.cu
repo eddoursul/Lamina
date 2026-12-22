@@ -144,11 +144,7 @@ void Engine::attention(const Layer& L, int li, int T) {
     const LayerCells& c = cells[(size_t) li];
     const bool own = own_cells((size_t) li);   // (else a shared layer: its queries over the cells it reads)
     quant(h, (int) g.n_embd, T);
-    mm(L.wq, qp, T);
-    if (own) {
-        mm(L.wk, kp, T);
-        if (L.wv.d) mm(L.wv, vp, T);
-    }
+    mm_group({{L.wq, qp}, {L.wk, kp}, {L.wv, vp}}, T);   // (a shared layer has no K and V matrices)
     // a prompt chunk's window layer keeps its own K and V apart until the last attention over its cells is done (its
     // ring holds a window's rows past the window, fewer than the chunk's); a forward with a picture's rows is one too
     // (its window layers' rows may see later ones)
@@ -303,8 +299,7 @@ void Engine::experts_gemm(const Layer& L, int T) {
 void Engine::ffn(const Layer& L, int li, int T) {
     const Geometry& g = m->g;
     quant(h, (int) g.n_embd, T);
-    mm(L.gate, fg, T);
-    mm(L.up, fu, T);
+    mm_group({{L.gate, fg}, {L.up, fu}}, T);
     const int64_t nf = (int64_t) L.gate.n_out * T;
     g4k::k_geglu<<<grid1(nf), kThreads, 0, st>>>(fg, fu, fg, nf);
     quant(fg, L.gate.n_out, T);
@@ -472,8 +467,7 @@ void Engine::draft_step() {
         g4k::k_post_attn<<<1, kRowThreads, 0, st>>>(d_x, o, L.post_attn, L.ffn_norm, h, /*w_h2=*/nullptr,
                                                     /*h2=*/nullptr, /*w_ri=*/nullptr, /*ri=*/nullptr, N, dg.eps);
         quant(h, N, 1);
-        mm(L.gate, fg, 1);
-        mm(L.up, fu, 1);
+        mm_group({{L.gate, fg}, {L.up, fu}}, 1);
         g4k::k_geglu<<<grid1(L.gate.n_out), kThreads, 0, st>>>(fg, fu, fg, L.gate.n_out);
         quant(fg, L.gate.n_out, 1);
         mm(L.down, mlp, 1);

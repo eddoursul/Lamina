@@ -47,6 +47,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <vector>
@@ -257,6 +258,7 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     void experts_gemm(const Layer& L, int T);
     void quant(const float* in, int n, int T) { pr.quant(in, n, T, st); }
     void mm(const Mat& w, float* out, int T) { pr.mm(w, out, T, st); }
+    void mm_group(std::initializer_list<lamina::prefill::Products::Out> outs, int T) { pr.mm_group(outs, T, st); }
     void head(const float* hn, int rows, float* lg, int32_t* pk);
 
     // ---- the drafter: drafts after token `tok` (decided, not processed: its position is pos) from the model's

@@ -56,8 +56,8 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
 // Up to kMmvqJobs products of one weight format and n_in in one launch, each with its own matrix, activations
 // (ncols columns of q8_1 blocks, as native_mmvq's) and output: job j's y[c * n_out + r] is native_mmvq's for it,
 // bitwise - a launch's own time (2-3 us on this path's small products) is paid once.  False, and nothing launched:
-// a format or shape without this kernel (Q8_0 rows of 32+ blocks have it), where the caller's separate native_mmvq
-// calls stand.
+// a format or shape without this kernel, where the caller's separate native_mmvq calls stand.  Q8_0 and Q4_0 have it
+// (native_mmvq_jobs_format), at 2+ columns for rows of 1,024 and 2,048 values or more.
 constexpr int kMmvqJobs = 6;
 struct MmvqJob {
     const void* weights;
@@ -66,10 +66,11 @@ struct MmvqJob {
     int n_out;
     const void* x_il = nullptr;   // native_mmvq_il_jobs: the columns' interleaved copy
 };
+bool native_mmvq_jobs_format(int ggml_type) noexcept;
 bool native_mmvq_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_in, int ncols, void* stream);
 // native_mmvq_jobs for 2..8 columns read from each job's interleaved copy (x_il below; x_q8_1 is not read): the same
-// values bitwise, through native_mmvq_il's kernel with a warp two rows.  False, and nothing launched, for a format
-// without it (Q8_0 has it) or a job without its copy (or one not kQ81IlAlign-aligned).  Both refuse a null stream.
+// values bitwise, through native_mmvq_il's kernel, rows of any length.  False, and nothing launched, for a format
+// without it or a job without its copy (or one not kQ81IlAlign-aligned).  Both refuse a null stream.
 bool native_mmvq_il_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_in, int ncols, void* stream);
 
 // 2..8 columns also INTERLEAVED, so one 16-byte load reads a position of every column: CP = 2 (2

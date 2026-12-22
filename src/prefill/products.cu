@@ -87,16 +87,19 @@ void Products::mm_group(std::initializer_list<Out> outs, int T, cudaStream_t st)
     const Out* grouped[K::kMmvqJobs];
     int n = 0;
     for (const Out& o : outs) {
-        if (T <= window && o.w.type == lamina::GgmlType::Q8_0 && n < K::kMmvqJobs) {
+        if (o.w.d == nullptr) continue;
+        const bool joins = n == 0 ? K::native_mmvq_jobs_format(o.w.type) : o.w.type == grouped[0]->w.type;
+        if (T <= window && joins && n < K::kMmvqJobs) {
             jobs[n] = {o.w.d, xq, o.out, (int) o.w.n_out, xil};
             grouped[n++] = &o;
         } else {
             mm(o.w, o.out, T, st);
         }
     }
-    if (n > 1 && (T == 1 ? K::native_mmvq_jobs(lamina::GgmlType::Q8_0, jobs, n, pn, T, st)
-                         : K::native_mmvq_il_jobs(lamina::GgmlType::Q8_0, jobs, n, pn, T, st)))
-        return;
+    if (n > 1) {
+        const auto launch = T == 1 ? K::native_mmvq_jobs : K::native_mmvq_il_jobs;
+        if (launch(grouped[0]->w.type, jobs, n, pn, T, st)) return;
+    }
     for (int i = 0; i < n; ++i) mm(grouped[i]->w, grouped[i]->out, T, st);
 }
 

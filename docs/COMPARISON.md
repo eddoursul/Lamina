@@ -48,8 +48,9 @@ predate: an RTX 5060 Ti in the Gyro-L section's runs, now a second RTX 3090, the
   and reads prompts 3.8-5.3x as fast. On a 16 GB card, which the file does not fit, 140-300 tok/s against 22-23. With
   its layers over the RTX 3090 and the RTX 5070 Ti (this PC's config) 199-421 tok/s and prompts at 4,611-5,426.
 - [Gemma 4](#gemma-4) (Google's E2B, E4B, 12B, 26B-A4B and 31B, unsloth's QAT files, each on one RTX 3090): with the
-  model's MTP drafter in both, Lamina writes 1.09-1.31x as fast as llama.cpp and reads 16-78K-token prompts
-  1.03-1.32x as fast as llama.cpp at its fastest micro-batch (edits' 2.6K-token prompts 1.2-2.1x at its default).
+  model's MTP drafter in both, Lamina writes 1.13-1.51x as fast as llama.cpp (edits 1.7-2.1x, with its prompt lookup)
+  and reads 20-78K-token prompts 1.03-1.33x as fast as llama.cpp at its fastest micro-batch (edits' 2.6K-token prompts
+  1.2-2.2x at its default).
   unsloth's other quants, from Q2_K to BF16, spot-checked: the files over 24 GB split over two or three cards.
 - [Mistral 5 Nano](#mistral-5-nano) (Mistral's preview, lmstudio-community's MXFP4_MOE, its layers over the three
   GPUs): with the model's MTP block drafting in both, Lamina writes 1.04-1.44x as fast as llama.cpp's NemoChonk build
@@ -553,71 +554,75 @@ the edit).
 
 ## Gemma 4
 
-The engine's gemma4 path (`src/gemma4`) on unsloth's QAT files of E2B, E4B (per-layer inputs; their later layers on
-the K and V of earlier ones), the 12B, the 26B-A4B (128 experts a layer, 8 used) and the 31B (UD-Q4_K_XL: Q4_0
-throughout; 2.4 / 3.9 / 6.2 / 13.3 / 16.1 GiB), measured on 2026-12-12, the whole model on one RTX 3090 in both engines
-(E2B's and E4B's per-layer inputs' table in RAM in both), K and V in FP16. Lamina with the preset's settings (`lamina
-serve -m`: the context what the card holds above its reserve, E2B's and E4B's 131,072 tokens, the 12B's and the
-26B-A4B's 262,144, the 31B's 55,296; prompts in chunks of 4,096 rows on every size but the 31B, which leave the VRAM for
-them beside their whole context, 1,024 on the 31B; the QAT repository's MTP drafter `mtp-*.gguf` found beside the
-model, 3 drafts a step) and without the drafter. Mainline llama.cpp build
-11606 (`-ub 512`, its default; a context of 98,304 tokens, the 31B's 65,536; with the drafter `--spec-type draft-mtp`,
-up to 3 drafts; its prompts at larger micro-batches below the tables). The same requests through each server's API,
-greedy, Lamina's conversation cache off. The long prompt is 78,022 tokens, the 31B's 40,197 (its context in Lamina).
+The engine's gemma4 path (`src/gemma4`) on unsloth's QAT files of E2B, E4B (per-layer inputs; their later layers on the
+K and V of earlier ones), the 12B, the 26B-A4B (128 experts a layer, 8 used) and the 31B (UD-Q4_K_XL: Q4_0 throughout;
+2.4 / 3.9 / 6.2 / 13.3 / 16.1 GiB), llama.cpp measured on 2026-12-12, Lamina on 2026-12-22, the whole model on one RTX
+3090 in both engines (E2B's and E4B's per-layer inputs' table in RAM in both), K and V in FP16. Lamina with the preset's
+settings (`lamina serve -m`: the context what the card holds above its reserve, E2B's and E4B's 131,072 tokens, the
+12B's and the 26B-A4B's 262,144, the 31B's 55,296; prompts in chunks of 4,096 rows on every size but the 31B, which
+leave the VRAM for them beside their whole context, 1,024 on the 31B; the QAT repository's MTP drafter `mtp-*.gguf`
+found beside the model, 3 drafts a step) and without the drafter. Mainline llama.cpp build 11606 (`-ub 512`, its
+default; a context of 98,304 tokens, the 31B's 65,536; with the drafter `--spec-type draft-mtp`, up to 3 drafts; its
+prompts at larger micro-batches below the tables). The same requests through each server's API, greedy, Lamina's
+conversation cache off. The long prompt is 78,022 tokens, the 31B's 40,197 (its context in Lamina).
 
-| E2B | llama.cpp | llama.cpp, drafter | Lamina, no drafts | Lamina |
+| E2B | llama.cpp | llama.cpp, drafter | Lamina, no drafter | Lamina |
 |---|---|---|---|---|
-| Generation: code, 30-token prompt (t/s) | 243.2 | 402.9 | 276.6 | 510.7 |
-| Generation: thinking (2,900-3,000 tokens) | 239.0 | 372.4 | 267.2 | 444.4 |
-| Edit: prompt / generation (t/s) | 9,398 / 239.2 | 8,716 / 488.7 | 14,559 / 264.8 | 14,891 / 639.4 |
-| 19.6K-token prompt / generation after it (t/s) | 8,451 / 210.2 | 8,064 / 294.8 | 11,739 / 257.1 | 11,768 / 405.1 |
-| 78K-token prompt / generation after it (t/s) | 5,057 / 177.1 | 4,885 / 244.4 | 6,429 / 195.1 | 6,403 / 312.5 |
+| Generation: code, 30-token prompt (t/s) | 243.2 | 402.9 | 293.3 | 573.4 |
+| Generation: thinking (2,900-3,000 tokens) | 239.0 | 372.4 | 283.1 | 497.2 |
+| Edit: prompt / generation (t/s) | 9,398 / 239.2 | 8,716 / 488.7 | 14,398 / 946.0\* | 14,891 / 1,029.0\* |
+| 19.6K-token prompt / generation after it (t/s) | 8,451 / 210.2 | 8,064 / 294.8 | 11,498 / 270.8 | 11,649 / 446.2 |
+| 78K-token prompt / generation after it (t/s) | 5,057 / 177.1 | 4,885 / 244.4 | 6,369 / 203.8 | 6,409 / 337.6 |
 
-| E4B | llama.cpp | llama.cpp, drafter | Lamina, no drafts | Lamina |
+| E4B | llama.cpp | llama.cpp, drafter | Lamina, no drafter | Lamina |
 |---|---|---|---|---|
-| Generation: code, 30-token prompt (t/s) | 152.1 | 301.0 | 178.3 | 346.4 |
-| Generation: thinking (2,800-3,000 tokens: some end their answer) | 149.3 | 296.0 | 173.8 | 336.0 |
-| Edit: prompt / generation (t/s) | 6,040 / 146.6 | 5,678 / 368.2 | 7,921 / 172.4 | 7,873 / 458.1 |
-| 19.6K-token prompt / generation after it (t/s) | 5,751 / 134.3 | 5,501 / 218.2 | 7,166 / 160.6 | 7,182 / 267.1 |
-| 78K-token prompt / generation after it (t/s) | 3,936 / 105.7 | 3,808 / 171.5 | 4,748 / 118.3 | 4,766 / 203.1 |
+| Generation: code, 30-token prompt (t/s) | 152.1 | 301.0 | 185.8 | 379.9 |
+| Generation: thinking (2,800-3,000 tokens: some end their answer) | 149.3 | 296.0 | 180.6 | 368.9 |
+| Edit: prompt / generation (t/s) | 6,040 / 146.6 | 5,678 / 368.2 | 7,873 / 709.1\* | 7,849 / 788.6\* |
+| 19.6K-token prompt / generation after it (t/s) | 5,751 / 134.3 | 5,501 / 218.2 | 7,055 / 166.2 | 7,104 / 292.9 |
+| 78K-token prompt / generation after it (t/s) | 3,936 / 105.7 | 3,808 / 171.5 | 4,725 / 121.2 | 4,746 / 217.4 |
 
-| 12B | llama.cpp | llama.cpp, drafter | Lamina, no drafts | Lamina |
+| 12B | llama.cpp | llama.cpp, drafter | Lamina, no drafter | Lamina |
 |---|---|---|---|---|
-| Generation: code, 30-token prompt (t/s) | 86.0 | 183.9 | 91.7 | 229.7 |
-| Generation: thinking (3,000 tokens) | 83.2 | 159.8 | 87.0 | 192.7 |
-| Edit: prompt / generation (t/s) | 2,518 / 81.7 | 2,395 / 193.6 | 3,385 / 85.8 | 3,398 / 228.9 |
-| 19.6K-token prompt / generation after it (t/s) | 2,525 / 78.7 | 2,452 / 148.9 | 2,934 / 84.5 | 2,953 / 175.6 |
-| 78K-token prompt / generation after it (t/s) | 1,746 / 72.1 | 1,709 / 123.6 | 2,016 / 75.4 | 2,036 / 142.9 |
+| Generation: code, 30-token prompt (t/s) | 86.0 | 183.9 | 93.4 | 241.7 |
+| Generation: thinking (3,000 tokens) | 83.2 | 159.8 | 88.5 | 203.3 |
+| Edit: prompt / generation (t/s) | 2,518 / 81.7 | 2,395 / 193.6 | 3,287 / 328.2\* | 3,295 / 360.5\* |
+| 19.6K-token prompt / generation after it (t/s) | 2,525 / 78.7 | 2,452 / 148.9 | 2,875 / 86.2 | 2,884 / 185.5 |
+| 78K-token prompt / generation after it (t/s) | 1,746 / 72.1 | 1,709 / 123.6 | 2,015 / 76.8 | 2,019 / 148.2 |
 
-| 26B-A4B | llama.cpp | llama.cpp, drafter | Lamina, no drafts | Lamina |
+| 26B-A4B | llama.cpp | llama.cpp, drafter | Lamina, no drafter | Lamina |
 |---|---|---|---|---|
-| Generation: code, 30-token prompt (t/s) | 144.3 | 261.1 | 177.4 | 307.5 |
-| Generation: thinking (3,000 tokens) | 138.0 | 243.1 | 165.6 | 273.2 |
-| Edit: prompt / generation (t/s) | 3,415 / 135.6 | 3,255 / 285.1 | 7,054 / 162.9 | 7,210 / 326.5 |
-| 19.6K-token prompt / generation after it (t/s) | 3,668 / 128.4 | 3,520 / 220.5 | 6,338 / 154.8 | 6,346 / 240.9 |
-| 78K-token prompt / generation after it (t/s) | 2,590 / 114.7 | 2,514 / 163.8 | 3,924 / 123.1 | 3,933 / 186.2 |
+| Generation: code, 30-token prompt (t/s) | 144.3 | 261.1 | 184.9 | 322.4 |
+| Generation: thinking (3,000 tokens) | 138.0 | 243.1 | 172.6 | 283.7 |
+| Edit: prompt / generation (t/s) | 3,415 / 135.6 | 3,255 / 285.1 | 6,979 / 451.5\* | 7,151 / 474.8\* |
+| 19.6K-token prompt / generation after it (t/s) | 3,668 / 128.4 | 3,520 / 220.5 | 6,340 / 160.8 | 6,375 / 249.6 |
+| 78K-token prompt / generation after it (t/s) | 2,590 / 114.7 | 2,514 / 163.8 | 3,986 / 127.0 | 3,999 / 191.5 |
 
-| 31B | llama.cpp | llama.cpp, drafter | Lamina, no drafts | Lamina |
+| 31B | llama.cpp | llama.cpp, drafter | Lamina, no drafter | Lamina |
 |---|---|---|---|---|
-| Generation: code, 30-token prompt (t/s) | 37.2 | 82.2 | 36.7 | 102.5 |
-| Generation: thinking (2,800-2,900 tokens: each ends its answer) | 35.8 | 76.0 | 35.4 | 90.1 |
-| Edit: prompt / generation (t/s) | 1,009 / 35.0 | 967 / 90.2 | 1,232 / 35.1 | 1,232 / 107.2 |
-| 19.6K-token prompt / generation after it (t/s) | 1,001 / 33.3 | 984 / 66.8 | 1,083 / 33.1 | 1,085 / 76.9 |
-| 40K-token prompt / generation after it (t/s) | 866 / 31.4 | 854 / 61.0 | 926 / 30.9 | 928 / 68.6 |
+| Generation: code, 30-token prompt (t/s) | 37.2 | 82.2 | 39.4 | 108.3 |
+| Generation: thinking (2,800-2,900 tokens: each ends its answer) | 35.8 | 76.0 | 37.9 | 93.3 |
+| Edit: prompt / generation (t/s) | 1,009 / 35.0 | 967 / 90.2 | 1,218 / 138.9\* | 1,222 / 153.1\* |
+| 19.6K-token prompt / generation after it (t/s) | 1,001 / 33.3 | 984 / 66.8 | 1,076 / 34.5 | 1,078 / 79.6 |
+| 40K-token prompt / generation after it (t/s) | 866 / 31.4 | 854 / 61.0 | 932 / 32.1 | 933 / 70.5 |
 
-The drafters keep as many drafts in both engines (3.45 / 3.08 / 3.74 tokens a pass on the 12B's code, thinking and edit;
-llama.cpp 3.37 / 3.02 / 3.74): Lamina's lead with drafts comes from a cheaper verify pass. A window's rows go through
-the model in one pass, its products on MMVQ kernels that read each weight once for the window's rows; the full layers'
-attention (one KV head of 512 dims on the 12B) on the tensor cores, split over chunks of 256 cells, the window layers'
-over chunks of 64. Prompts: the matrix products on llama.cpp's MMQ, the attention on the tensor cores; at 78K tokens
-half of the 12B's prompt time is the full layers' attention. The 31B's chunks stay at 1,024 rows where its context fills
-the card (2,048 read the 19.6K prompt 5% faster but leave 7,680 tokens less context); with a smaller `--max-context`
-they grow too. llama.cpp reads the long prompts faster at larger micro-batches: at `-ub 2048` the 12B's 19.6K / 78K
-tokens at 2,648 / 1,867 tok/s, the 26B-A4B's at 4,790 / 3,221 (at `-ub 1024` 2,673 / 1,783 and 4,338 / 2,899); the 31B
-at `-ub 1024` 1,041 / 904 (at 2,048 its buffers pass the card's VRAM); E2B's at `-ub 1024` 9,016 / 5,232 and at 2,048
-9,097 / 5,175, E4B's 5,997 / 4,024 and 5,943 / 3,940.
+\* With prompt lookup: 6.1-6.3 tokens a pass without the drafter, 7.5-7.6 with it. The other rows take at most 1.02
+without the drafter.
 
-VRAM after the runs, E2B to the 31B: Lamina 3,434 / 6,122 / 13,318 / 21,696 / 23,078 MiB (the context allocated whole
+The drafters keep as many drafts in both engines (3.45 / 3.08 / 2.94 tokens a pass on the 12B's code, thinking and after
+the 19.6K-token prompt; llama.cpp 3.37 / 3.02 / 2.99): Lamina's lead with drafts comes from a cheaper verify pass. A
+window's rows go through the model in one pass, its products on MMVQ kernels that read each weight once for the window's
+rows, those of one input (Q, K and V; the MLP's gate and up) in one launch; the full layers' attention (one KV head of
+512 dims on the 12B) on the tensor cores, split over chunks of 256 cells, the window layers' over chunks of 64. Prompts:
+the matrix products on llama.cpp's MMQ, the attention on the tensor cores; at 78K tokens half of the 12B's prompt time
+is the full layers' attention. The 31B's chunks stay at 1,024 rows where its context fills the card (2,048 read the
+19.6K prompt 5% faster but leave 7,680 tokens less context); with a smaller `--max-context` they grow too. llama.cpp
+reads the long prompts faster at larger micro-batches: at `-ub 2048` the 12B's 19.6K / 78K tokens at 2,648 / 1,867
+tok/s, the 26B-A4B's at 4,790 / 3,221 (at `-ub 1024` 2,673 / 1,783 and 4,338 / 2,899); the 31B at `-ub 1024` 1,041 / 904
+(at 2,048 its buffers pass the card's VRAM); E2B's at `-ub 1024` 9,016 / 5,232 and at 2,048 9,097 / 5,175, E4B's 5,997 /
+4,024 and 5,943 / 3,940.
+
+VRAM after the runs, E2B to the 31B: Lamina 3,440 / 6,124 / 13,324 / 21,702 / 23,080 MiB (the context allocated whole
 at the start: every size's but the 31B's, beside their 4,096-row chunks' buffers; the drafter ~0.25 GiB, E2B's and
 E4B's 0.04; E2B's and E4B's per-layer inputs' table in 1.2 / 1.5 GiB of pinned RAM), llama.cpp 2,306 / 4,574 / 8,906 /
 16,330 / 23,312 (98,304 cells, the 31B's 65,536; with its drafter about as much). The pictures' encoder (the
