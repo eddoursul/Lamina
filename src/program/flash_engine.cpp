@@ -942,7 +942,7 @@ int FlashEngine::probe_tiers() {
             }
             devs.push_back(d);
             dev_cards.push_back(rv.tier_cards[i]);
-            reserve.push_back(probe[i].display ? 2048.0 : 512.0);
+            reserve.push_back(probe[i].display ? (double) lamina::core::kReserveDesktop / kMiB : 512.0);
             prefetch.push_back(probe[i].h2d_gbps >= 20.0 ? 12.0 : 0.0);
         }
         cudaSetDevice(rv.main_gpu);

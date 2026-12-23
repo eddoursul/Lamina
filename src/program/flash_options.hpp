@@ -138,7 +138,7 @@ struct Options {
     uint64_t expert_cache_bytes = 0;   ///< the main GPU's cache=SIZE: its slots once their size is known
     bool vram_pin_auto = false;        ///< the main GPU's vram-only=auto
     std::vector<double> second_gpu_gib{0.0};
-    /// default (empty): 2048 MiB on a GPU the desktop or another graphics program uses, 512 on a headless one
+    /// default (empty): 1,536 MiB on a GPU the desktop or another graphics program uses, 512 on a headless one
     /// (gpu_select.hpp's probe)
     std::vector<double> second_gpu_reserve_mib;
     double second_gpu_min_mb = 4.0;   ///< a layer's misses from which the tiers take
