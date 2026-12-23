@@ -8,6 +8,7 @@
 #include "q36_lora.cuh"
 
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/core/poll_wait.hpp"
 #include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/gdn_norm.cuh"
@@ -515,7 +516,7 @@ void Engine::ffn_moe(const Layer& L, size_t li, int T, const float* wn, float* h
                                          st));
         CK(cudaMemcpyAsync(hpin + 10, rmax, 4, cudaMemcpyDeviceToHost, st));
         if (lhy(li)) CK(cudaMemcpyAsync(h_cnt + li * g.n_expert, rcnt, (size_t) ne * 4, cudaMemcpyDeviceToHost, st));
-        CK(cudaStreamSynchronize(st));
+        CK(lamina::core::wait_stream(st));
         if (lhy(li))
             for (int e = 0; e < ne; ++e) hy[li].score[(size_t) e] += h_cnt[li * g.n_expert + e];
         const int64_t maxr = hpin[10];

@@ -318,7 +318,7 @@ if(LAMINA_ENABLE_CUDA)
   add_library(lamina_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash.cpp
     src/core/ram_experts.cpp src/core/expert_places.cpp src/core/expert_exchange.cpp src/core/prompt_cache.cpp src/core/adaptive_tier.cpp src/core/tier_gpu.cpp src/core/arena_place.cpp
-    src/core/split_head.cpp src/core/gpu_select.cpp src/core/peer_link.cpp src/core/boot_cache.cpp
+    src/core/split_head.cpp src/core/gpu_select.cpp src/core/peer_link.cpp src/core/poll_wait.cpp src/core/boot_cache.cpp
     src/core/peer_rules.cpp src/core/gpu_usable.cu src/core/warm_up.cu src/core/pack_image.cpp
     src/core/control_vector.cpp src/core/model_check.cpp src/core/ggml_floats.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/embedded_profile.cpp)
@@ -770,7 +770,7 @@ endif()
 #     worse opt-out.
 # The x86 kernels exist on x86-64 only (LAMINA_CPU_X86); the pool and the probes build everywhere.
 add_library(lamina_kernels_cpu STATIC src/kernels/cpu/pool.cpp src/kernels/cpu/expert_layout.cpp
-            src/kernels/cpu/hadamard.cpp src/kernels/cpu/q8_0_rows.cpp)
+            src/kernels/cpu/hadamard.cpp src/kernels/cpu/q8_0_rows.cpp src/platform/cpu_wait.cpp)
 target_include_directories(lamina_kernels_cpu PUBLIC include)
 if(LAMINA_CPU_X86)
   target_sources(lamina_kernels_cpu PRIVATE src/kernels/cpu/expert.cpp src/kernels/cpu/q2_avx2.cpp)
