@@ -1046,7 +1046,8 @@ int FlashEngine::make_host() {
         }
         if (rv.second_gpu >= 0 && share > 0.0 && share < 1.0 && o.spec >= 2) {
             second_ctx.join();
-            const int64_t split = (int64_t) ((1.0 - share) * (double) n_vocab) / 256 * 256;
+            constexpr int64_t kSpan = lamina::kernels::kTopKListSpan;   // (whole lists of the sampler's on each GPU)
+            const int64_t split = std::max((int64_t) ((1.0 - share) * (double) n_vocab) / kSpan, (int64_t) 1) * kSpan;
             auto sh = std::make_unique<lamina::core::SplitHead>();
             std::string e2;
             const bool ok =
