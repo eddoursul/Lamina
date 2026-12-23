@@ -1058,8 +1058,8 @@ int main() {
               out.find("  context: about ") != std::string::npos && st.empty());
         out = report(nc, {"--layer-split", "1,5"}, st);
         CHECK(st.size() == 1 && st[0].find("with --layer-split's counts: others, another GPU") != std::string::npos);
-        // a file its cards do not hold: its last layers' experts in pinned RAM until they do, the start allowed;
-        // its file's block then drafts only where asked
+        // a file its cards do not hold: some of each layer's experts in pinned RAM until they do, the start allowed;
+        // its file's block then drafts one a window
         lamina::ModelFacts big = sized(12ull << 30);
         big.arch = "nemochonk";
         big.context = 1048576;
@@ -1068,29 +1068,28 @@ int main() {
         big.card_cell_bytes = 256;
         big.layer_expert_bytes.assign(6, 11ull << 30);
         big.n_expert = 512;
-        big.expert_window = 80;
         out = report(big, json::array(), st);
-        CHECK(out.find("the embedding and the experts of layers") != std::string::npos &&
-              out.find("read across their cards' links") != std::string::npos && st.empty());
-        CHECK(out.find("the experts of layers 0-") == std::string::npos);   // (the last layers first, not every one)
+        CHECK(out.find("the embedding and ") != std::string::npos &&
+              out.find(" of the 512 experts of layers 0-5 (a text's least used: slower)") != std::string::npos &&
+              st.empty());
         big.unread_bytes = 1ull << 30;
         big.bytes += big.unread_bytes;
         out = report(big, json::array(), st);
-        CHECK(out.find("  drafts: none (with experts in RAM") != std::string::npos && st.empty());
+        CHECK(out.find("  drafts: the file's MTP block, up to 1 a window") != std::string::npos && st.empty());
         out = report(big, {"--drafts-per-step", "2"}, st);
         CHECK(out.find("  drafts: the file's MTP block, up to 2 a window") != std::string::npos && st.empty());
         // with --layer-split the experts of the card that overflows, the last card's kept where it holds them
         big.unread_bytes = 0;
         big.bytes = 73ull << 30;
-        out = report(big, {"--layer-split", "5,1"}, st);
-        CHECK(out.find("the experts of layers 1-4 (") != std::string::npos && st.empty());
-        // the RAM plan at the cards' reserves: a card's reserve= leaves it less room, more layers' experts in RAM
+        out = report(big, {"--layer-split", "5,1", "--prefill", "1024"}, st);
+        CHECK(out.find(" experts of layers 0-4 (") != std::string::npos && st.empty());
+        // the RAM plan at the cards' reserves: a card's reserve= leaves it less room, more experts in RAM
         const json reserved{{"model", big.path},
                             {"gpu", json::array({{{"id", "GPU-a"}, {"reserve", "12G"}}, "GPU-b"})},
                             {"args", json::array()},
                             {"vision", false}};
         out = report_lines(reserved, two, big, 100ull << 30, &st);
-        CHECK(out.find("the experts of layers") != std::string::npos && st.empty());
+        CHECK(out.find(" experts of layers 0-5 (") != std::string::npos && st.empty());
     }
 
     {   // the tensor an engine keeps in pinned RAM, read from a split file's later shard (unsloth's UD-Q8_K_XL of

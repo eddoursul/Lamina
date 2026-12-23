@@ -28,6 +28,7 @@
 
 #include "lamina/artifact/model_family.hpp"
 #include "lamina/core/draft_tail.hpp"
+#include "lamina/core/ram_experts.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/split_cards.hpp"
 #include "lamina/core/token_stage.hpp"
@@ -94,10 +95,6 @@ struct Card {
     unsigned long long* grp_ptr = nullptr;
     int32_t *grp_start = nullptr, *n_groups = nullptr, *ent_dst = nullptr, *ent_tok = nullptr;
     void* escr = nullptr;   // the grouped experts' scratch
-    // a window's routed blobs of a layer whose experts are in RAM, copied here (its groups' cap of the card's widest
-    // such layer), and their addresses
-    uint8_t* ram_stage = nullptr;
-    unsigned long long* staged = nullptr;
     // the indexer's scores [Engine::score_rows][ctx] and picks [tmax][top_k]; the decode attention's partials
     float* scores = nullptr;
     int32_t* sel = nullptr;
@@ -127,6 +124,7 @@ struct Card {
     // a prompt chunk's experts on MMQ: the entries sorted by expert (expert_groups.cuh's sort_entries), MMQ's row
     // map, their up and hidden rows
     int32_t *rcnt = nullptr, *rcur = nullptr, *rbounds = nullptr, *rmax = nullptr, *ident = nullptr, *rinv = nullptr;
+    int32_t* rrel = nullptr;   // the bounds of a part of the experts (MMQ::Context::run_part's)
     int64_t ident_rows = 0;
     float *mq_u = nullptr, *mq_h = nullptr;
     void* mq_hq = nullptr;
@@ -152,21 +150,23 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     float spec_min_p = 0.f;                             // --spec-min-p: a sampled request's draft_min_p
     float draft_min_p = 0.f;   // the request's: the chain ends where the drafts' joint probability falls below it
     const Model* m = nullptr;
-    int64_t ctx = 0;                // the attention layers' cells
-    int tmax = kMaxT;               // rows a forward takes: a prompt chunk's, at least a window's
-    int score_rows = 0;             // the rows of the indexer's scores a card holds at once
-    int attn_parts = 1;             // a window's attention blocks a row: the most cells a row attends, kAttnPer a block
-    bool use_graphs = true;         // windows through CUDA graphs
-    int64_t pos = 0;                // cells holding a processed token
-    std::vector<int32_t> seq;       // the tokens in the state, in order
-    bool use_mmq = false;           // a prompt chunk's products and experts on MMQ
-    std::vector<AttnCells> cells;   // an attention block's (else empty), the MTP block's last
-    std::vector<GdpState> states;   // a DeltaProduct layer's (else empty)
-    std::vector<GdpWindow> wins;    // ... its verify-window inputs (where the MTP block drafts)
-    bool verifying = false;         // the forward is a verify window's: the DeltaProduct states stay
-    std::vector<int32_t> unread;    // the rows the MTP block has yet to read: positions pos - size .. pos - 1
-    lamina::spec::DraftVocab vocab;   // the draft head's tokens (--draft-vocab) ...
-    lamina::core::DraftTail dtail;    // ... and the special tokens' rows past them (the last card's)
+    int64_t ctx = 0;            // the attention layers' cells
+    int tmax = kMaxT;           // rows a forward takes: a prompt chunk's, at least a window's
+    int score_rows = 0;         // the rows of the indexer's scores a card holds at once
+    int attn_parts = 1;         // a window's attention blocks a row: the most cells a row attends, kAttnPer a block
+    bool use_graphs = true;     // windows through CUDA graphs
+    int64_t pos = 0;            // cells holding a processed token
+    std::vector<int32_t> seq;   // the tokens in the state, in order
+    bool use_mmq = false;       // a prompt chunk's products and experts on MMQ
+    lamina::core::RamOptions ram_opt;   // (set before init)
+    lamina::core::RamExperts ram;       // the layers' experts in RAM (Layer::ex)
+    std::vector<AttnCells> cells;       // an attention block's (else empty), the MTP block's last
+    std::vector<GdpState> states;       // a DeltaProduct layer's (else empty)
+    std::vector<GdpWindow> wins;        // ... its verify-window inputs (where the MTP block drafts)
+    bool verifying = false;             // the forward is a verify window's: the DeltaProduct states stay
+    std::vector<int32_t> unread;        // the rows the MTP block has yet to read: positions pos - size .. pos - 1
+    lamina::spec::DraftVocab vocab;     // the draft head's tokens (--draft-vocab) ...
+    lamina::core::DraftTail dtail;      // ... and the special tokens' rows past them (the last card's)
 
     // ---- a layer split (SplitCards): the current card's streams' T rows to card `to`'s
     void hand(int to, int T) {
@@ -183,8 +183,6 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     /// Layer indices below this limit can keep their verification inputs in the prompt's MMQ buffer.
     static size_t window_slots(const Geometry& g, int rows);
     bool mtp() const { return m->mtp.on(); }
-    /// The widest expert blob of card s's layers in RAM (0: none), its window stage's
-    uint64_t ram_blob(int s) const;
     /// The card of cells[li] (the MTP block's: the last)
     int cells_card(size_t li) const { return li < m->layers.size() ? m->stages.of((int64_t) li) : n_cards() - 1; }
     /// The kernels' launch settings on the current device (k_attn's shared memory for `heads`, k_hc's for `n_embd`)
@@ -314,11 +312,13 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     /// Its second half, a shared expert's too: o = down . relu^2(fu)
     void mlp_down(const Mat& down, int T);
     /// The shared expert of x's rows into o, the routed experts of xr's into o2: their sum is the part's output
-    void moe(const Layer& L, int T);
+    /// (li: the trunk's layer, -1 the MTP block's)
+    void moe(const Layer& L, int li, int T);
     /// The experts of rows r0 .. r0 + T - 1 (T <= kMaxT): grouped by expert on the native kernels, into erows
-    void experts_rows(const Layer& L, int r0, int T);
-    /// A prompt chunk's experts on MMQ: the entries sorted by expert, up and down a launch each, into erows
-    void experts_mmq(const Layer& L, int T);
+    void experts_rows(const Layer& L, int li, int r0, int T);
+    /// A prompt chunk's experts on MMQ: the entries sorted by expert (by its place where some are in RAM:
+    /// RamExperts::plan_chunk), up and down a launch each, into erows
+    void experts_mmq(const Layer& L, int li, int T);
     /// The head over n normed rows: their logits in `logits`, their greedy picks in `pick`
     void head(const float* rows, int n);
     /// The current card's products: their input, then out [T][w.n_out] = w . it

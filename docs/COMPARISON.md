@@ -682,19 +682,22 @@ The same answers in both engines, an option's probability within 0.015. The repo
 12B with unsloth's QAT drafter (`--drafter`) drafted 3.37 / 3.19 / 3.72 tokens a pass on the code, thinking and edit
 requests (unsloth's QAT file 3.45 / 3.08 / 3.74), 216 / 192 / 220 tok/s.
 
-A 12 GB card, measured on 2026-12-22 (`LAMINA_VRAM_CAP_MIB=12288`: the card's free VRAM less the 12 GiB a 12 GB card
-lacks), does not hold the 26B-A4B's QAT file: Lamina keeps the routed experts of its last layers in pinned RAM, a
-window's copied to the card across its link (13 of the 30 layers' on the RTX 3090, 5.2 GiB; 15 on the RTX 5070 Ti,
-whose desktop and reserve take more), llama.cpp 13 layers' on its CPU (`--n-cpu-moe 13`, the rest on the whole card).
-The link sets Lamina's rate: the RTX 3090 here sits on a PCIe 4.0 x4 link (6.7 GB/s), the RTX 5070 Ti on x16 (PCIe
-5.0, ~55 GB/s); the CPU reads the RAM at ~55 GB/s. Thinking (3,000 tokens) and the 19.6K-token prompt, in tok/s:
+A 12 GB card (`LAMINA_VRAM_CAP_MIB=12288`: the card's free VRAM less the 12 GiB a 12 GB card lacks; Lamina measured
+on 2026-12-23, llama.cpp on 2026-12-22) does not hold the 26B-A4B's QAT file. Lamina keeps 56-59 of each layer's 128
+experts in pinned RAM on the RTX 3090 (5.2-5.5 GiB) and 65-67 on the RTX 5070 Ti, whose desktop and reserve take more,
+the text's most used ones on the card and the others computed on the CPU; llama.cpp every expert of 13 of the 30 layers
+on its CPU (`--n-cpu-moe 13`, the rest on the whole card). The RTX 3090 here sits on a PCIe 4.0 x4 link (6.7 GB/s), the
+RTX 5070 Ti on x16 (PCIe 5.0, ~50 GB/s); the CPU reads the RAM at ~50 GB/s. Thinking (3,000 tokens) and the 19.6K-token
+prompt, in tok/s:
 
 | 26B-A4B on 12 GB | llama.cpp | llama.cpp, drafter | Lamina, no drafts | Lamina |
 |---|---|---|---|---|
-| RTX 5070 Ti: thinking | 72.1 | 103.9 | 77.0 | 107.5 |
-| RTX 5070 Ti: 19.6K-token prompt | 1,257 | 1,234 | 2,336 | 2,332 |
-| RTX 3090 (x4 link): thinking | 64.8 | 85.1 | 17.4 | 23.3 |
-| RTX 3090 (x4 link): 19.6K-token prompt | 634 | 628 | 769 | 768 |
+| RTX 5070 Ti: thinking | 72.1 | 103.9 | 170.7 | 275.2 |
+| RTX 5070 Ti: 19.6K-token prompt | 1,257 | 1,234 | 6,922 | 6,867 |
+| RTX 3090 (x4 link): thinking | 64.8 | 85.1 | 154.8 | 249.3 |
+| RTX 3090 (x4 link): 19.6K-token prompt | 634 | 628 | 3,763 | 3,621 |
+
+Lamina generates at 115-142 tok/s after that prompt.
 
 ## Mistral 5 Nano
 
@@ -744,9 +747,9 @@ server takes from beside the model or `--drafter` names): the argmax 98.5% / 98.
 
 The repositories' other files, measured on 2026-12-21 as above without drafts (the cards' clocks free): code, thinking,
 the edit (its 2.2K-token prompt), the 15.8K-token prompt and the generation after it, in tok/s. The files that hold
-less than the three cards' VRAM run on two of them (UD-IQ2_XXS, IQ2_S, IQ1_S: the 3090s). Q4_K_M and UD-Q8_K_XL (58
-GB) are more than the cards hold: Lamina keeps three and two layers' experts in pinned RAM (6.2 and 3.2 GiB),
-llama.cpp ten and six layers' on its CPU (`--n-cpu-moe`, the fewest that start).
+less than the three cards' VRAM run on two of them (UD-IQ2_XXS, IQ2_S, IQ1_S: the 3090s). Q4_K_M (59 GB)
+and UD-Q8_K_XL (58 GB) are more than the cards hold: Lamina (measured on 2026-12-23) keeps each layer's least used experts in pinned RAM
+(6.5 and 4.4 GiB), llama.cpp ten and six layers' on its CPU (`--n-cpu-moe`, the fewest that start).
 
 | File | Lamina | llama.cpp |
 |---|---|---|
@@ -755,14 +758,16 @@ llama.cpp ten and six layers' on its CPU (`--n-cpu-moe`, the fewest that start).
 | AtomicChat's IQ1_S (uncensored) | 95.6 / 91.9 / 89.6 (3,187) / 3,891 / 89.1 | 45.9 / 44.1 / 76.9 (1,326) / 1,601 / 79.2 |
 | AtomicChat's IQ2_S | 119.6 / 114.2 / 110.4 (2,924) / 3,582 / 109.1 | 46.9 / 61.6 / 62.0 (1,216) / 1,558 / 87.6 |
 | AtomicChat's Q3_K_M | 81.8 / 57.0 / 69.9 (3,019) / 4,596 / 92.5 | 50.8 / 53.9 / 66.0 (1,302) / 1,533 / 88.4 |
-| AtomicChat's Q4_K_M | 66.7 / 36.5 / 38.0 (1,078) / 1,560 / 59.4 | 30.2 / 28.9 / 32.4 (222) / 275 / 44.8 |
-| unsloth's UD-Q8_K_XL | 47.9 / 33.7 / 34.9 (1,726) / 2,866 / 43.3 | 32.8 / 23.9 / 24.4 (439) / 522 / 34.3 |
+| AtomicChat's Q4_K_M | 100.0 / 99.4 / 251.4\* (2,178) / 3,729 / 101.5 | 30.2 / 28.9 / 32.4 (222) / 275 / 44.8 |
+| unsloth's UD-Q8_K_XL | 64.3 / 63.0 / 150.4\* (2,169) / 3,866 / 64.0 | 32.8 / 23.9 / 24.4 (439) / 522 / 34.3 |
+
+\* With prompt lookup, which the other files' runs predate.
 
 With the MTP heads of unsloth's repository (2 drafts; llama.cpp's 3): UD-IQ2_XXS 156.3 / 149.9 / 196.2 / 141.8 after
 the 15.8K prompt (llama.cpp 64.1 / 50.3 / 92.8 / 98.0), UD-IQ3_XXS 115.7 / 121.9 / 172.9 / 132.3 (94.5 / 44.6 / 92.8 /
-90.3). The smaller experts and those in RAM leave the cards idler between their parts of a token, and with free clocks
+90.3). The smaller experts leave the cards idler between their parts of a token, and with free clocks
 the driver drops them further, the memory clocks a P-state (the 3090s' from 9,501 MHz to 5,001 while Q3_K_M thinks):
-locked (`clocks=`), Lamina's Q3_K_M thinks at 93.7 tok/s (free 60.4), Q4_K_M at 78.9 (free 31.1). Agreement with
+locked (`clocks=`), Lamina's Q3_K_M thinks at 93.7 tok/s (free 60.4). Agreement with
 llama.cpp (the code prompt, thinking, the edit): the argmax 97.5-100% on every file, mean KL 2e-4 to 3e-3.
 
 Pictures, the BF16 projector on three pictures (363, 1,221 and 2,015 rows): Lamina's CPU encoder writes mtmd's rows

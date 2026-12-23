@@ -265,7 +265,10 @@ A card's settings, each optional:
 | `--head-split F` | Flash-Next | `auto` | Share of the output head run on the first tier. `auto` balances memory bandwidth; 0 keeps the full head on the main GPU. |
 | `--pcie-frac F` | Flash-Next | `auto` | Share of uncached experts read by the main GPU over PCIe instead of computed on the CPU. `auto` uses link speed; slow links stay on the CPU. |
 | `--pcie-mode kernel\|dma\|direct` | Flash-Next | `kernel`; `direct` on a GPU that shares the system's memory | How that share reaches the main GPU: a copy kernel in the window's graph, the copy engine, or the expert kernels reading the mapped RAM. |
-| `--pool-workers N` | every model but Gemma 4 and Mistral 5 Nano (`--cpu-threads` too on Flash-Next) | 0: one per physical core, except Flash-Next's GPU-driving core | Threads that compute experts not on a GPU. More than the physical core count did not help. |
+| `--pool-workers N` | every model (`--cpu-threads` too on Flash-Next) | 0: one per physical core, except Flash-Next's GPU-driving core | Threads that compute experts not on a GPU. More than the physical core count did not help. |
+| `--ram-experts auto\|cpu\|gpu` | Gemma 4, Mistral 5 Nano | `auto` | What computes the experts the cards do not hold while generating. `cpu`: the CPU, beside the card's own. `gpu`: their card, which first copies them over its link. `auto` times both at the start and takes the CPU unless the link brings an expert in under 0.8 of the CPU's time; experts in a format the CPU has no kernel for (BF16) run on their card. Prompts use both. |
+| `--ram-moves 0\|1` | Gemma 4, Mistral 5 Nano | 1 | The experts on the cards follow the text: its most used ones in RAM trade places with the least used on the card, during prompts and every 32 tokens of an answer. 0 keeps the experts the load placed: slower, and the same request computes each expert on the same side every time. |
+| `--ram-stream 0\|1` | Gemma 4, Mistral 5 Nano on several cards | 1 | Where at most a quarter of the experts are in RAM, a prompt of several chunks reads all of a layer's over its card's link, those it does not use too: no card waits for the CPU, so the cards work on the prompt at once. It takes the VRAM of two layers' experts in RAM on each card. 0 reads only the experts used: slower long prompts, slightly faster answers. |
 
 ### The context
 

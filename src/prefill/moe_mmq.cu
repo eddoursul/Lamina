@@ -655,20 +655,75 @@ void Context::run(const Product& p, void* stream) {
     ck(cudaGetLastError(), "mul_mat_q");
 }
 
-void Context::run_down(const Product& up, size_t down_off, int down_type, const float* h, void* hq, float* dst,
-                       void* stream, bool gated) {
+namespace {
+/// The down product of `up`'s experts and rows, its input quantized
+Product down_of(const Product& up, const Context::Down& d) {
+    Product p = up;
+    p.w = (const uint8_t*) up.w + d.off;
+    p.type = d.type;
+    p.w_rows = up.w_cols;
+    p.w_cols = d.gated ? up.w_rows / 2 : up.w_rows;
+    p.xq = d.hq;
+    p.dst = d.dst;
+    p.ld_dst = up.w_cols;
+    return p;
+}
+void quantize_h(const Product& up, const Context::Down& d, void* stream) {
+    const int64_t n_ff = d.gated ? up.w_rows / 2 : up.w_rows;
+    quantize(d.h, nullptr, d.hq, d.type, n_ff, n_ff, up.total_rows, stream);
+}
+}   // namespace
+
+void Context::run_down(const Product& up, const Down& down, void* stream) {
     if (up.tab) lamina::kernels::refuse("prefill mmq: run_down reads down matrices at w, not through a table");
-    const int64_t n_ff = gated ? up.w_rows / 2 : up.w_rows;
-    quantize(h, nullptr, hq, down_type, n_ff, n_ff, up.total_rows, stream);
-    Product down = up;
-    down.w = (const uint8_t*) up.w + down_off;
-    down.type = down_type;
-    down.w_rows = up.w_cols;
-    down.w_cols = n_ff;
-    down.xq = hq;
-    down.dst = dst;
-    down.ld_dst = up.w_cols;
-    run(down, stream);
+    quantize_h(up, down, stream);
+    run(down_of(up, down), stream);
+}
+
+namespace {
+__global__ void rel_bounds_kernel(const int32_t* __restrict__ bounds, int n, int32_t* __restrict__ rel) {
+    for (int i = threadIdx.x; i <= n; i += blockDim.x) rel[i] = bounds[i] - bounds[0];
+}
+}   // namespace
+
+void Context::run_part(const Product& up, const uint8_t* w, int first, int n, const Down& down, int32_t* rel,
+                       const std::function<void(int64_t, int64_t)>& act, void* stream) {
+    if (up.bounds_h == nullptr) lamina::kernels::refuse("prefill mmq: run_part takes the bounds on the host");
+    const int64_t row = up.bounds_h[first], rows = up.bounds_h[first + n] - row;
+    if (rows == 0) return;
+    Product p = up;
+    p.w = w;
+    p.n = n;
+    p.bounds = up.bounds + first;
+    p.bounds_h = up.bounds_h + first;
+    run(p, stream);
+    act(row, rows);
+    // the down product's activations are these rows' alone: its bounds from its first row
+    rel_bounds_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(p.bounds, n, rel);
+    ck(cudaGetLastError(), "a part's bounds");
+    std::vector<int32_t> rel_h((size_t) n + 1);
+    for (int i = 0; i <= n; ++i) rel_h[(size_t) i] = p.bounds_h[i] - (int32_t) row;
+    p.bounds = rel;
+    p.bounds_h = rel_h.data();
+    p.total_rows = rows;
+    Down d = down;
+    d.h += row * (down.gated ? up.w_rows / 2 : up.w_rows);
+    d.dst += row * up.w_cols;
+    run_down(p, d, stream);
+}
+
+void Context::run_all(const Product& up, int held, const uint8_t* rest, const Down& down, const Act& act,
+                      void* stream) {
+    Product parts[2] = {up, up};
+    parts[0].n = held;
+    parts[1].n = up.n - held;
+    parts[1].w = rest;
+    parts[1].bounds += held;
+    if (up.bounds_h != nullptr) parts[1].bounds_h += held;
+    for (const Product& p : parts) run(p, stream);
+    act(0, up.total_rows);
+    quantize_h(up, down, stream);
+    for (const Product& p : parts) run(down_of(p, down), stream);
 }
 
 void Context::run_dense(const void* w, int type, int64_t rows, int64_t cols, const void* xq, int64_t T, float* dst,

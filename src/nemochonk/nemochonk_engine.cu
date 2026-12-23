@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <type_traits>
 
 #include "nemochonk_kernels.cuh"
 
@@ -121,66 +122,87 @@ void Engine::mlp(const Layer& L, int T) {
     mlp_down(L.down, T);
 }
 
-void Engine::experts_rows(const Layer& L, int r0, int T) {
+void Engine::experts_rows(const Layer& L, int li, int r0, int T) {
     const Geometry& g = m->g;
     const int Kp = (int) g.top_k, LT = (int) g.n_latent, n_ent = T * Kp;
     const int32_t* rid = ids + (size_t) r0 * Kp;
-    if (g.n_expert <= K::kGroupScanExperts && n_ent <= K::kGroupScanEntries)
-        K::group_scan<false><<<1, K::kGroupScanExperts, 0, st>>>(rid, n_ent, Kp, (int) g.n_expert, nullptr, L.experts,
-                                                                 L.stride, grp_ptr, grp_start, n_groups, ent_dst,
-                                                                 ent_tok);
-    else
-        K::group_serial<1024, false><<<1, K::kGroupScanExperts, 0, st>>>(rid, n_ent, Kp, (int) g.n_expert, nullptr,
-                                                                         L.experts, L.stride, grp_ptr, grp_start,
-                                                                         n_groups, ent_dst, ent_tok);
-    const int64_t cap = std::min<int64_t>(n_ent, g.n_expert);
-    const unsigned long long* blobs = grp_ptr;
-    if (L.in_ram) {   // (the routed blobs into VRAM first, by the whole card)
-        K::stage_blobs<<<K::kStageBlobBlocks, K::kStageBlobThreads, 0, st>>>(
-            grp_ptr, n_groups, (uint32_t) (L.stride / sizeof(int4)), reinterpret_cast<int4*>(ram_stage), staged);
-        blobs = staged;
-    }
+    float* const rows = erows + (size_t) r0 * Kp * LT;
+    const auto group = [&](auto held, const int32_t* cell, const uint8_t* blobs) {   // (held: those with a cell alone)
+        constexpr bool HY = decltype(held)::value;
+        if (g.n_expert <= K::kGroupScanExperts && n_ent <= K::kGroupScanEntries)
+            K::group_scan<HY><<<1, K::kGroupScanExperts, 0, st>>>(rid, n_ent, Kp, (int) g.n_expert, cell, blobs,
+                                                                  L.ex.stride, grp_ptr, grp_start, n_groups, ent_dst,
+                                                                  ent_tok);
+        else
+            K::group_serial<1024, HY><<<1, K::kGroupScanExperts, 0, st>>>(rid, n_ent, Kp, (int) g.n_expert, cell, blobs,
+                                                                          L.ex.stride, grp_ptr, grp_start, n_groups,
+                                                                          ent_dst, ent_tok);
+    };
     quant(lat + (size_t) r0 * LT, LT, T);
-    K::native_expert_grouped(L.gl, blobs, grp_start, n_groups, ent_dst, ent_tok, cap, n_ent, pr.xq,
-                             (int64_t) (LT / 32) * lamina::kQ8_1Bytes, escr, erows + (size_t) r0 * Kp * LT, st);
+    const auto grouped = [&](const unsigned long long* blobs) {
+        K::native_expert_grouped(L.gl, blobs, grp_start, n_groups, ent_dst, ent_tok,
+                                 std::min<int64_t>(n_ent, g.n_expert), n_ent, pr.xq,
+                                 (int64_t) (LT / 32) * lamina::kQ8_1Bytes, escr, rows, st);
+    };
+    if (!ram.split(li)) {
+        group(std::false_type{}, nullptr, L.ex.card);
+        grouped(grp_ptr);
+        return;
+    }
+    group(std::true_type{}, ram.slots(li), L.ex.card);
+    grouped(grp_ptr);
+    if (ram.cpu()) {
+        ram.merge(li, rid, rows, T);
+        return;
+    }
+    group(std::true_type{}, ram.ram_cells(li), L.ex.ram);   // those in RAM on the card too, their blobs into VRAM first
+    grouped(ram.stage(li, grp_ptr, n_groups));
 }
 
-void Engine::experts_mmq(const Layer& L, int T) {
+void Engine::experts_mmq(const Layer& L, int li, int T) {
     const Geometry& g = m->g;
     const int LT = (int) g.n_latent, E = (int) g.n_expert, Kp = (int) g.top_k, FE = (int) L.gl.n_ff, n_ent = T * Kp;
-    // the entries sorted by expert, MMQ's tiles laid out from the bounds on the device (no wait for the host, so a
-    // layer split's cards run a prompt's chunks at once)
+    const lamina::core::ChunkOrder* const c = ram.split(li) ? ram.plan_chunk(li, ids, n_ent) : nullptr;
+    // the entries sorted by expert, MMQ's tiles laid out from the bounds on the device where every expert is there (no
+    // wait for the host, so a layer split's cards run a prompt's chunks at once)
     CK(K::sort_entries(ids, n_ent, Kp, E, rcnt, rcur, rbounds, rmax, ent_dst, ent_tok, rinv, st));
     // up of each expert's rows, relu^2, down into the sorted rows (k_moe_sum reads them through rinv)
     MMQ::quantize(lat, ent_tok, pr.mq_x, L.gl.gu_type, LT, LT, n_ent, st);
     MMQ::Product up;
-    up.w = L.experts;
+    up.w = L.ex.card;
     up.type = L.gl.gu_type;
     up.w_rows = FE;
     up.w_cols = LT;
-    up.expert_bytes = L.stride;
+    up.expert_bytes = L.ex.stride;
     up.n = E;
     up.xq = pr.mq_x;
     up.bounds = rbounds;
+    up.bounds_h = c ? c->bounds.data() : nullptr;
     up.ids = ident;
     up.ids_rows = ident_rows;
     up.total_rows = n_ent;
-    up.max_rows = T;                     // (a token picks an expert once)
-    up.opt_rows = (n_ent + E - 1) / E;   // the tile width for an expert's mean rows, as llama.cpp's launches
+    up.max_rows = c ? c->max_rows : T;           // (a token picks an expert once)
+    up.opt_rows = c ? 0 : (n_ent + E - 1) / E;   // the tile width for an expert's mean rows, as llama.cpp's launches
     up.dst = mq_u;
     up.ld_dst = FE;
-    pr.mctx->run(up, st);
-    const int64_t n = (int64_t) n_ent * FE;
-    nck::k_relu2<<<nck::blocks(n), nck::kThreads, 0, st>>>(mq_u, n);
-    pr.mctx->run_down(up, L.gl.down_off, L.gl.d_type, mq_u, mq_hq, erows, st, false);
+    const auto relu2 = [&](int64_t row, int64_t rows) {
+        nck::k_relu2<<<nck::blocks(rows * FE), nck::kThreads, 0, st>>>(mq_u + row * FE, rows * FE);
+    };
+    const MMQ::Context::Down down{L.gl.down_off, L.gl.d_type, mq_u, mq_hq, erows, false};
+    if (!ram.split(li)) pr.mctx->run_all(up, E, nullptr, down, relu2, st);
+    else if (c == nullptr)
+        ram.run_streamed(li, [&](const uint8_t* rest) { pr.mctx->run_all(up, L.ex.on_card, rest, down, relu2, st); });
+    else
+        ram.run_chunk(li, lat, ent_tok, erows, [&](const uint8_t* w, int first, int n) {
+            pr.mctx->run_part(up, w, first, n, down, rrel, relu2, st);
+        });
 }
 
-void Engine::moe(const Layer& L, int T) {
+void Engine::moe(const Layer& L, int li, int T) {
     const Geometry& g = m->g;
     const int N = (int) g.n_embd, E = (int) g.n_expert, Kp = (int) g.top_k, LT = (int) g.n_latent;
     // the shared expert on the streams after the mixer, the routed input's latent beside its up: both are ready
     pr.mm_pair({L.up, fu}, x, {L.latent_down, lat}, xr, T, st);
-    mlp_down(L.down, T);
     const bool chunk = T > kMaxT;
     if (chunk) {
         K::Gemm32 r;
@@ -199,9 +221,15 @@ void Engine::moe(const Layer& L, int T) {
     K::k_route_w<<<(unsigned) ((T + K::kRouteBlock / 32 - 1) / (K::kRouteBlock / 32)), K::kRouteBlock, 0, st>>>(
         lg_r, L.probs_b, E, Kp, g.w_norm, g.w_scale, T, ids, ewts, g.bias_on_logits);
     check("router");
-    if (chunk && use_mmq) experts_mmq(L, T);
+    if (ram.split(li) && !chunk) ram.publish(li, ids, lat, T);   // (the CPU's experts beside the shared one)
+    mlp_down(L.down, T);
+    if (chunk && use_mmq) experts_mmq(L, li, T);
     else
-        for (int r0 = 0; r0 < T; r0 += kMaxT) experts_rows(L, r0, std::min(kMaxT, T - r0));
+        for (int r0 = 0; r0 < T; r0 += kMaxT) {
+            const int n = std::min(kMaxT, T - r0);
+            if (ram.split(li) && chunk) ram.publish(li, ids + (size_t) r0 * Kp, lat + (size_t) r0 * LT, n);
+            experts_rows(L, li, r0, n);
+        }
     K::k_moe_sum<<<dim3(nck::blocks(LT), T), nck::kThreads, 0, st>>>(erows, ewts, lsum, Kp, LT,
                                                                      chunk && use_mmq ? rinv : nullptr);
     nck::k_rms<<<T, nck::kThreads, 0, st>>>(lsum, L.routed_norm, lsum, LT, g.eps);
@@ -253,7 +281,7 @@ void Engine::mtp_body(const int32_t* p0, int64_t at, int R, const float* h0, int
     nck::k_add<<<nck::blocks(n), nck::kThreads, 0, st>>>(mx, o, nullptr, n);
     nck::k_rms<<<R, nck::kThreads, 0, st>>>(mx, L.ffn_norm, x, N, g.eps);
     if (!L.pre_exp_norm) nck::k_rms<<<R, nck::kThreads, 0, st>>>(mx, L.ffn_norm, xr, N, g.eps);
-    moe(L, R);
+    moe(L, -1, R);
     nck::k_add<<<nck::blocks(n), nck::kThreads, 0, st>>>(mx, o, o2, n);
     check("mtp");
     if (!head_on) return;
@@ -318,7 +346,7 @@ void Engine::part_body(int T, int heads) {
         pend = {L.hc_attn.mix, L.hc_attn.write, o};
         if (!g.has_ffn(li)) continue;
         hc({L.hc_ffn.read, L.ffn_norm, x}, {});
-        if (g.moe(li)) moe(L, T);
+        if (g.moe(li)) moe(L, li, T);
         else mlp(L, T);
         pend = {L.hc_ffn.mix, L.hc_ffn.write, o, g.moe(li) ? o2 : nullptr};
     }
@@ -340,6 +368,7 @@ void Engine::forward_part(int T, int heads) {
     // (a chunk with a picture's rows too)
     if (use_graphs && T <= kMaxT && heads == T && !map_on) {
         lamina::core::graph_launch(st, gx[verifying ? 1 : 0][picks(T) ? 1 : 0][T], [&] { part_body(T, heads); });
+        ram.serve(cur, T);
         return;
     }
     part_body(T, heads);

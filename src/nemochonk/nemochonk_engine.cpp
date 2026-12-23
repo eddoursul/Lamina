@@ -94,7 +94,8 @@ template <class Take> void Engine::row_buffers(int T, int64_t ncells, Take& take
     take(hs, t * g.hc * N);
     for (float** b : {&x, &xr, &o, &o2, &hfin}) take(*b, t * N);
     // One stream per card runs either mixer, then the MLP, then the routed experts. Only the experts' latent input
-    // is made before the MLP. Verification keeps its DeltaProduct inputs separately until commit.
+    // and the router's logits are made before the MLP. Verification keeps its DeltaProduct inputs separately until
+    // commit.
     const auto workspace = [&](uint8_t* base) {
         lamina::core::Bump attention{base}, delta{base}, experts{base}, mlp_rows{base};
         xln = attention.take<float>(t * N);
@@ -114,8 +115,9 @@ template <class Take> void Engine::row_buffers(int T, int64_t ncells, Take& take
         gmix = delta.take<float>(t * g.ssm_channels());
 
         lat = experts.take<float>(t * LT);
-        mlp_rows.take<float>(t * LT);   // (lat: the experts read it after the MLP)
         lg_r = experts.take<float>(t * g.n_expert);
+        mlp_rows.take<float>(t * LT);   // (lat, which the experts read after the MLP, and lg_r)
+        mlp_rows.take<float>(t * g.n_expert);
         erows = experts.take<float>(ne * LT);
         if (use_mmq) mq_u = experts.take<float>(ne * w.ff_exp);
         fu = mlp_rows.take<float>(t * w.ff);
@@ -207,14 +209,22 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         rcur = dzero<int32_t>((size_t) E);
         rbounds = dzero<int32_t>((size_t) E + 1);
         rmax = dzero<int32_t>(1);
+        rrel = dzero<int32_t>((size_t) E + 1);
     });
+    for (size_t li = 0; li < m->layers.size(); ++li)   // the layers' experts in RAM
+        if (m->layers[li].ex.split()) ram.add((int) li, m->stages.of((int64_t) li), m->layers[li].ex, m->layers[li].gl);
+    if (ram.on()) {
+        std::vector<cudaStream_t> streams;
+        each_card([&](int) { streams.push_back(st); });
+        ram.start(ram_opt, m->stages.dev, streams, (int) g.n_latent, (int) g.top_k, kMaxT);
+    }
     // the context: --max-context's, else what each card's free VRAM above its reserve and its rows' buffers holds
     // (the verify windows' inputs, the MTP block's or the prompt lookup's; the drafts' buffers)
     std::vector<uint64_t> keep = reserve;
     each_card([&](int s) {
         lamina::core::CountBytes c;
         row_buffers(tmax, 0, c);
-        keep[(size_t) s] += c.bytes + kCardSlack + ram_stage_bytes(g, ram_blob(s));
+        keep[(size_t) s] += c.bytes + kCardSlack;
     });
     const size_t slots = window_slots(g, tmax);
     if (mtp()) keep.back() += mtp_buffer_bytes(g.n_embd, tmax);
@@ -256,12 +266,6 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         d_map = lamina::core::dalloc<int32_t>((size_t) tmax);
         CK(lamina::core::hmalloc(&h_map, (size_t) tmax * sizeof(int32_t), cudaHostAllocDefault));
     });
-    each_card([&](int s) {   // a window's stage for the experts of the card's layers in RAM
-        const uint64_t bytes = ram_stage_bytes(g, ram_blob(s));
-        if (bytes == 0) return;
-        ram_stage = dzero<uint8_t>((size_t) bytes);
-        staged = dzero<unsigned long long>((size_t) std::min<int64_t>((int64_t) kMaxT * g.top_k, g.n_expert));
-    });
     if (mtp()) {   // the MTP block's buffers (split.hpp's mtp_buffer_bytes) with the last card
         use_card(S - 1);
         const size_t N = (size_t) g.n_embd, R = (size_t) kMaxT;
@@ -288,13 +292,6 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
                      use_mmq ? "MMQ (int8)" : "the MMVQ");
     std::fprintf(stderr, "lamina: %lld cells of context\n", (long long) ctx);
     if (mtp()) std::fprintf(stderr, "lamina: up to %d drafts a step\n", drafts);
-}
-
-uint64_t Engine::ram_blob(int s) const {
-    uint64_t widest = 0;
-    for (int li = m->stages.begin(s); li < m->stages.end[(size_t) s]; ++li)
-        if (m->layers[(size_t) li].in_ram) widest = std::max<uint64_t>(widest, m->layers[(size_t) li].stride);
-    return widest;
 }
 
 void Engine::reset() {
@@ -337,6 +334,7 @@ void Engine::stage_pictures(int T) {
 int64_t Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk) {
     mtp_settle();
     each_card([&](int) { img_held = false; });
+    ram.begin_feed((n + tmax - 1) / tmax);
     int64_t done = 0;
     while (done < n) {
         const int T = (int) std::min<int64_t>(tmax, n - done);
@@ -351,6 +349,7 @@ int64_t Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(in
     }
     each_card([&](int) { map_on = false; });   // (the decode's forwards are text)
     CK(cudaStreamSynchronize(st));             // (the last card's done after the others': the read's time counts them)
+    ram.end_feed();
     return done;
 }
 
@@ -373,6 +372,7 @@ void Engine::step(int32_t t) {
     if (mtp()) mtp_after(1);
     seq.push_back(t);
     advance(1);
+    ram.kept(1);
 }
 
 void Engine::mtp_settle() {
@@ -438,6 +438,7 @@ void Engine::keep_rows(const std::vector<int32_t>& win, int n) {
     commit(n);   // (the last card current after)
     seq.insert(seq.end(), win.begin(), win.begin() + n);
     advance(n);
+    ram.kept(n);
     if (!mtp()) return;
     // the MTP block's rows of the kept drafts: their tokens, the trunk's outputs of the rows before them, and the
     // last kept row's (the next row's)

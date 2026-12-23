@@ -14,6 +14,7 @@
 #include "lamina/nemochonk/geometry.hpp"
 #include "lamina/nemochonk/kernel_sizes.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <deque>
@@ -53,9 +54,7 @@ struct Layer {
     const float *router = nullptr, *probs_b = nullptr, *routed_norm = nullptr;
     Mat latent_down, latent_up;
     K::NativeExpertLayout gl;
-    uint8_t* experts = nullptr;   // n_expert blobs, `stride` bytes apart
-    size_t stride = 0;
-    bool in_ram = false;   // the blobs in pinned RAM mapped for the cards, read across the bus
+    lamina::core::ExpertStore ex;   // their blobs, those in RAM in Model::ram_experts
     /// its dense matrices (the experts aside); a missing one's d null
     std::array<const Mat*, 14> mats() const {
         return {&wq, &wk, &wv, &wo, &iq, &ik, &iw, &wg, &alpha, &beta, &up, &down, &latent_down, &latent_up};
@@ -75,8 +74,7 @@ struct Mtp {
 /// Where the MTP block comes from: none (no drafts), the model's file, or an MTP head's file
 struct MtpSource {
     bool want = false;
-    std::string head;     ///< the head's file ("": the model's own block)
-    bool asked = false;   ///< drafts asked for (--drafts-per-step, --drafter): kept with experts in RAM too
+    std::string head;   ///< the head's file ("": the model's own block)
 };
 
 struct Model {
@@ -90,7 +88,7 @@ struct Model {
     // it), a row embd_row bytes
     Mat embd;
     lamina::core::Mapped<uint8_t> embd_host;
-    std::deque<lamina::core::Mapped<uint8_t>> ram_experts;   // the experts of the layers that keep them in RAM
+    std::deque<lamina::core::Mapped<uint8_t>> ram_experts;   // the layers' experts in RAM (Layer::ex)
     size_t embd_row = 0;
     Mat head;                          // output [n_vocab][n_embd]
     const float* out_norm = nullptr;   // output_norm
@@ -103,6 +101,11 @@ struct Model {
     bool float_mats = false;   // F16 or BF16 matrices on the products (a chunk's input rounded to them)
     // the layer split: the last stage holds the head and the final norm
     lamina::core::Stages stages;
+    int chunk = 0;   // the prompt chunk's rows the plan kept room for
+
+    bool experts_in_ram() const {
+        return std::any_of(layers.begin(), layers.end(), [](const Layer& y) { return y.ex.split(); });
+    }
 };
 
 /// The model's file at `path` into `m`, its layers on `where`'s GPUs, the MTP block from `mtp`: false, with the reason
