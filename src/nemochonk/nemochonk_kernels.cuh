@@ -246,38 +246,51 @@ constexpr int kSteps = (int) lamina::nemochonk::kHouseholder;
 constexpr int kGdpVecs = 1 + kSteps;               // a token's head: q, then the steps' k
 constexpr float kQkScale = 0.08838834764831845f;   // 1 / sqrt(kSsmState)
 constexpr int kConvThreads = 2 * kSsmState;        // k_gdp_conv's block: two vectors' channels
+constexpr int kConvRows = 16;                      // ... and a prompt chunk's rows
 constexpr float kSoftplusLinear = 20.f;            // softplus(x) = x from here (ggml's)
 
 /// y[t][c] = silu(sum_j taps[c][j] x[t - 3 + j][c]), the rows before the first from `state` (ggml_ssm_conv's sum);
 /// q's and the k's vectors (the first nq + nk channels, kSsmState each: a block's halves) L2-normed (llama.cpp's
-/// build_gdn_l2_norm: an RMS norm of eps / 128, then 1 / sqrt(128))
+/// build_gdn_l2_norm: an RMS norm of eps / 128, then 1 / sqrt(128)).  A block takes `per` rows of its channels, a
+/// thread keeping the kConvTail rows before in registers: grid (blocks(C, kConvThreads), ceil(T / per)).
 __global__ void __launch_bounds__(kConvThreads) k_gdp_conv(ConvIn in, const float* taps, const float* state, float* y,
-                                                           float eps) {
+                                                           float eps, int T, int per) {
+    constexpr int kWarps = kSsmState / 32;
     __shared__ float part[kConvThreads / 32];
-    const int C = in.channels(), t = blockIdx.y, tid = threadIdx.x;
-    const int c = blockIdx.x * kConvThreads + tid;
-    float s = 0.f;
-    if (c < C) {
-#pragma unroll
-        for (int j = 0; j < kConvTaps; ++j) {
-            const int r = t - kConvTail + j;
-            const float x = r >= 0 ? in.at(r, c) : state[(size_t) (kConvTail + r) * C + c];
-            s += x * taps[(size_t) c * kConvTaps + j];
-        }
-        s = silu_fast(s);
-    }
+    const int C = in.channels(), tid = threadIdx.x, c = blockIdx.x * kConvThreads + tid;
     const int half = tid / kSsmState, first = blockIdx.x * kConvThreads + half * kSsmState;
-    if (first < in.nq + in.nk) {   // (a whole half: nq and nk are multiples of kSsmState)
-        constexpr int kWarps = kSsmState / 32;
-        const float w = warp_sum(s * s);
-        if ((tid & 31) == 0) part[tid >> 5] = w;
-        lamina::kernels::bar_sync(1 + half, kSsmState);   // (the half's warps alone)
-        float ss = 0.f;
+    const bool here = c < C, normed = first < in.nq + in.nk;   // (a whole half: nq and nk are multiples of kSsmState)
+    const auto at = [&](int r) { return r >= 0 ? in.at(r, c) : state[(size_t) (kConvTail + r) * C + c]; };
+    const int t0 = blockIdx.y * per, t1 = min(T, t0 + per);
+    float x[kConvTaps] = {}, w[kConvTaps] = {};
+    if (here) {
 #pragma unroll
-        for (int i = 0; i < kWarps; ++i) ss += part[half * kWarps + i];
-        s *= rsqrtf(ss / (float) kSsmState + eps / (float) kSsmState) * kQkScale;
+        for (int j = 0; j < kConvTaps; ++j) w[j] = taps[(size_t) c * kConvTaps + j];
+#pragma unroll
+        for (int j = 0; j < kConvTail; ++j) x[j + 1] = at(t0 - kConvTail + j);
     }
-    if (c < C) y[(size_t) t * C + c] = s;
+    for (int t = t0; t < t1; ++t) {
+        float s = 0.f;
+        if (here) {
+#pragma unroll
+            for (int j = 0; j < kConvTail; ++j) x[j] = x[j + 1];
+            x[kConvTail] = at(t);
+#pragma unroll
+            for (int j = 0; j < kConvTaps; ++j) s += x[j] * w[j];
+            s = silu_fast(s);
+        }
+        if (normed) {
+            const float sum = warp_sum(s * s);
+            if ((tid & 31) == 0) part[tid >> 5] = sum;
+            lamina::kernels::bar_sync(1 + half, kSsmState);   // (the half's warps alone)
+            float ss = 0.f;
+#pragma unroll
+            for (int i = 0; i < kWarps; ++i) ss += part[half * kWarps + i];
+            lamina::kernels::bar_sync(1 + half, kSsmState);   // (read before the next row's)
+            s *= rsqrtf(ss / (float) kSsmState + eps / (float) kSsmState) * kQkScale;
+        }
+        if (here) y[(size_t) t * C + c] = s;
+    }
 }
 
 /// The conv state after T rows: the last kConvTail rows of [state; x] (a thread a channel)

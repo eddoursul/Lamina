@@ -104,8 +104,9 @@ void Engine::deltaproduct(size_t li, int T) {
     const GdpState& s = states[li];
     const nck::ConvIn in{w.q, w.k, w.v, L.wq.n_out, L.wk.n_out, L.wv.n_out};
     const int C = (int) g.ssm_channels();
-    nck::k_gdp_conv<<<dim3(nck::blocks(C, nck::kConvThreads), T), nck::kConvThreads, 0, st>>>(
-        in, L.conv, s.conv, w.mix, lamina::nemochonk::kL2Eps);
+    const int per = T > kMaxT ? nck::kConvRows : 1;
+    nck::k_gdp_conv<<<dim3(nck::blocks(C, nck::kConvThreads), nck::blocks(T, per)), nck::kConvThreads, 0, st>>>(
+        in, L.conv, s.conv, w.mix, lamina::nemochonk::kL2Eps, T, per);
     if (!verifying) nck::k_gdp_conv_state<<<nck::blocks(C), nck::kThreads, 0, st>>>(in, s.conv, T);
     const nck::GdpGates gates{w.a, w.b, L.dt_b, L.ssm_a, g.decay_min};
     nck::k_gdp_scan<<<dim3(H, nck::kSsmV / nck::kGdpCols), nck::kGdpScanThreads, 0, st>>>(s.s, w.mix, C, gates, H, gy,
