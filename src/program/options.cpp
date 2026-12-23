@@ -80,6 +80,9 @@ const std::vector<OptionHelp>& engine_options() {
         {"--pool-workers", "N", S,
          "CPU expert workers (default 0: one per physical core, minus Flash-Next's GPU-driving core; --cpu-threads "
          "on the other paths)"},
+        {"--expert-split", "0|1", S,
+         "Mistral 5 Nano on several cards: the first runs every layer, all of them each layer's routed experts (1), "
+         "in place of some of the layers a card (0, the default)"},
         {"--ram-experts", "auto|cpu|gpu", S,
          "Gemma 4 and Mistral 5 Nano: what computes the experts the cards do not hold while generating: the CPU, or "
          "their card, copying them over its link (auto, the default: the CPU unless the link is much faster)"},

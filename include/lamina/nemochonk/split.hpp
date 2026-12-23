@@ -16,6 +16,12 @@ namespace lamina::nemochonk {
 inline constexpr int64_t kCellGrain = 256;   ///< the context's granularity
 /// A prompt chunk's rows (--prefill auto), and where experts stay in RAM
 inline constexpr int kPrefillRows = 1024, kPrefillRamRows = 4096;
+/// ... in an expert split, whose first card takes a chunk of kHalvesFrom rows or more as two halves in turn
+inline constexpr int kPrefillExpertRows = 2048, kHalvesFrom = 64;
+/// The most rows a pass through the layers has where a chunk has `rows`
+inline int pass_rows(int rows, bool expert_split) {
+    return expert_split && rows >= 2 * kHalvesFrom ? (rows + 1) / 2 : rows;
+}
 
 /// The indexer's score rows held at once: a part of a prompt chunk's, at least so many (a launch a part: a card's queue
 /// takes about a thousand, and a full one holds the host off the other cards' work)

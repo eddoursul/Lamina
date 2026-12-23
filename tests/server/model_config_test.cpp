@@ -1090,6 +1090,32 @@ int main() {
                             {"vision", false}};
         out = report_lines(reserved, two, big, 100ull << 30, &st);
         CHECK(out.find(" experts of layers 0-5 (") != std::string::npos && st.empty());
+        // Mistral 5 Nano split by its experts: the first card's layers, every card's share, the longest context;
+        // layer counts, a context or a file the cards do not hold: a stop
+        lamina::ModelFacts shared = sized(5ull << 30);
+        shared.arch = "nemochonk";
+        shared.context = 1048576;
+        shared.draft_from = -1;
+        shared.host_bytes = 1ull << 30;
+        shared.card_cell_bytes = 256;
+        shared.layer_expert_bytes.assign(6, 4ull << 30);
+        shared.n_expert = 512;
+        out = report(shared, {"--expert-split", "1"}, st);
+        CHECK(out.find(", each layer's experts also on GPU 0") != std::string::npos &&
+              out.find("  VRAM: every layer on GPU 1 (") != std::string::npos &&
+              out.find("each layer's 512 experts over its GPUs: ") != std::string::npos &&
+              out.find("  context: about ") != std::string::npos && st.empty());
+        out = report(shared, {"--expert-split", "1", "--layer-split", "3,3"}, st);
+        CHECK(st.size() == 1 && st[0] == "--expert-split 1 takes no --layer-split");
+        out = report(shared, {"--expert-split", "1", "--max-context", "1000000000"}, st);
+        CHECK(st.size() == 1 && st[0].find("--max-context 1000000000 is past the about ") == 0);
+        shared.layer_expert_bytes.assign(6, 14ull << 30);
+        shared.layer_bytes.assign(6, 15ull << 30);
+        shared.bytes = 92ull << 30;
+        out = report(shared, {"--expert-split", "1"}, st);
+        CHECK(st.size() == 1 && st[0].find("its GPUs do not hold the model at ") == 0);
+        out = report(shared, {"--expert-split", "0"}, st);
+        CHECK(out.find("every layer on GPU") == std::string::npos);
     }
 
     {   // the tensor an engine keeps in pinned RAM, read from a split file's later shard (unsloth's UD-Q8_K_XL of

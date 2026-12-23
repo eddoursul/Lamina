@@ -24,7 +24,8 @@ struct Placement {
     std::vector<uint64_t> reserve;
     int64_t ctx = 0;
     int chunk = 0, ram_chunk = 0;
-    bool ram_stream = true;   // (RamSplit::stream)
+    bool ram_stream = true;      // (RamSplit::stream)
+    bool expert_split = false;   // the experts over the GPUs in place of the layers (core/expert_split.hpp)
 };
 
 /// A layer split as placed: each stage's GPU and the layer after its last, in order (one GPU: one stage)

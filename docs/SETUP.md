@@ -675,6 +675,17 @@ checkpoint (the DeltaProduct layers' states) at each 8,192 cells of a read, befo
 parts from the request before, and at a prompt's end, which a request that edits the next message continues from;
 a parked conversation keeps its cells on the cards as Gemma 4's do.
 
+`--expert-split 1` divides the model over the cards by its experts instead: the first card runs every layer's dense part
+(6 GiB of the MXFP4_MOE with the MTP block) and holds the context, and each layer's 512 experts lie over all the cards,
+which compute their shares at the same time. So the first card should be the fastest, with the widest PCIe link; the
+others exchange only the experts' small rows. With an RTX 5070 Ti (4 GiB kept free) before two RTX 3090s, against the
+layer split with the 3090s first, answers come 14-29% faster, a 2.2K-token prompt reads 37% faster, one of 16K tokens as
+fast and those of 63K and 126K tokens 6% slower, at 338,432 tokens of context instead of 237,056. On two cards
+(UD-IQ2_XXS), an RTX 5070 Ti before an RTX 3090 answers 5-13% faster and reads prompts of 16K and 63K tokens 17-19%
+faster than either order of the layer split; two equal RTX 3090s read them about a third slower, for answers no faster.
+So it is off by default: try it where one card is clearly faster than the others, and list that one first. The cards
+have to hold every expert (none stays in RAM); `lamina check` shows their shares and the context.
+
 ## Experts in RAM on Gemma 4 and Mistral 5 Nano
 
 Where the config's cards do not hold Gemma 4 26B-A4B or Mistral 5 Nano, every MoE layer keeps as many of its experts on

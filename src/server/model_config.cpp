@@ -7,6 +7,7 @@
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cache_options.hpp"
 #include "lamina/core/control_vector.hpp"
+#include "lamina/core/expert_split.hpp"
 #include "lamina/core/family_layout.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
@@ -648,6 +649,8 @@ constexpr double kGemma4RamBesideGiB = 2.4;
 // NemoChonk's shared prompt workspace, other row buffers, attention partials and CUDA context, with a margin.
 constexpr double kNemoChonkBesideGiB = 2.0;
 constexpr double kNemoChonkRamBesideGiB = 3.1;   // (with experts in RAM, its chunks of 4,096 rows)
+// ... in an expert split, its chunks of 2,048 rows: the first card's, and another's
+constexpr double kNemoChonkFirstBesideGiB = 1.8, kNemoChonkPeerBesideGiB = 1.6;
 
 /// "1,048,576"
 std::string with_commas(int64_t n) {
@@ -703,6 +706,12 @@ private:
     void split_none(const SplitPlan& p);
     void split_one_card(const SplitPlan& p);
     void split_cards(const SplitPlan& p);
+    /// --expert-split 1: every layer on the first card, each layer's experts over all of them
+    bool split_by_experts() const {
+        return family == ModelFamily::NemoChonk &&
+               EngineArgs(engine_args(c)).value("--expert-split").value_or("0") != "0";
+    }
+    void split_experts(SplitPlan& p);
     /// A split model's context line, or its stop (`stop`: none fits): `fits` cells, --max-context's `set`
     void split_context(double fits, const std::string& set, const std::string& stop);
     /// The split's bytes, then the experts its cards leave in pinned RAM at --max-context's cells (else `plan_cells`),
@@ -802,11 +811,11 @@ void ModelReport::where() {
     if (main != nullptr)
         say("  runs on " + gpu_line(*main) +
             (split_card != nullptr ? ", layers " + split_layers + " on " + gpu_line(*split_card) : "") +
-            (more.empty() ? ""
-             : tiers      ? ", the experts used most also on " + more
-             : family == ModelFamily::Inkling2
-                 ? ", the context also on " + more
-                 : ", its layers also on " + more + " where one card does not hold them") +
+            (more.empty()                      ? ""
+             : tiers                           ? ", the experts used most also on " + more
+             : family == ModelFamily::Inkling2 ? ", the context also on " + more
+             : split_by_experts() ? ", each layer's experts also on " + more
+                                  : ", its layers also on " + more + " where one card does not hold them") +
             (x_card != nullptr ? ", copies of the experts in RAM on " + gpu_line(*x_card) : ""));
 }
 
@@ -1188,9 +1197,12 @@ void ModelReport::nemochonk() {
     }
     read_kept();   // (the cards' reserves and the encoder's VRAM before the RAM plan, as the split's after it)
     read_encoder(false);
-    split_ram(p, (double) nemochonk::kRamPlanCells);
-    if (p.host_extra > 0) p.host_what = "the embedding and " + ram_what(p);
-    split_model(p);
+    if (split_by_experts()) split_experts(p);
+    else {
+        split_ram(p, (double) nemochonk::kRamPlanCells);
+        if (p.host_extra > 0) p.host_what = "the embedding and " + ram_what(p);
+        split_model(p);
+    }
     if (!line.empty()) say("  " + std::string(after_prefix(line, kLogPrefix).value_or(line)));
     if (asked == "0") say("  drafts: none (--drafts-per-step 0)");
     else if (!drafts) say("  drafts: none (no MTP block in the model's file, and no MTP head, mtp-*.gguf, beside it)");
@@ -1366,6 +1378,41 @@ void ModelReport::split_cards(const SplitPlan& p) {   // each card its layers, t
     say("  VRAM: " + where + ", the last with " + p.last_what + "; K and V for about " +
         kt(std::min(std::max(0.0, fits), whole)) + " tokens (" + std::to_string(cell_total() >> 10) + " KiB a token)");
     split_context(fits, p.set, "its GPUs do not hold the model's context");
+}
+
+void ModelReport::split_experts(SplitPlan& p) {
+    if (main == nullptr) return;
+    p.set = EngineArgs(engine_args(c)).value("--max-context").value_or("");
+    p.beside = kNemoChonkFirstBesideGiB;
+    split_bytes(p);
+    const std::string counts = EngineArgs(engine_args(c)).value("--layer-split").value_or("");
+    if (const std::string why = core::expert_split_refused(p.cards.size(), !counts.empty()); !why.empty()) {
+        stops.push_back(why);
+        return;
+    }
+    if (m.layer_bytes.empty()) return;
+    const auto more = (uint64_t) std::max(0.0, (kNemoChonkPeerBesideGiB - p.beside) * kGiB);
+    const core::ExpertSplit split = core::ExpertSplit::of(p.split, more);
+    const int64_t longest = split.longest(p.grain, (int64_t) whole);
+    const int64_t cells = p.set.empty() ? longest : std::atoll(p.set.c_str());
+    std::vector<int> held = split.held(cells);
+    if (held.empty()) held = split.held(longest);
+    if (held.empty()) {
+        split_none(p);
+        return;
+    }
+    std::string shares;
+    for (size_t i = 0; i < held.size(); ++i)
+        shares += (i == 0                 ? ""
+                   : i + 1 == held.size() ? " and "
+                                          : ", ") +
+                  std::to_string(held[i]) + " on " + no(*p.cards[i]);
+    say("  RAM: " + p.host_what + ", " + gib((double) m.host_bytes) + ", pinned");
+    say("  VRAM: every layer on " + no(*main) + " (" + gib((double) split.dense) + " beside its experts) with " +
+        p.last_what + ", each layer's " + std::to_string(split.n_expert) + " experts over its GPUs: " + shares +
+        "; K and V for about " + kt((double) longest) + " tokens (" + std::to_string(cell_total() >> 10) +
+        " KiB a token)");
+    split_context((double) longest, p.set, "its GPUs do not hold the model's context");
 }
 
 void ModelReport::split_context(double fits, const std::string& set, const std::string& stop) {

@@ -54,7 +54,8 @@ struct Layer {
     const float *router = nullptr, *probs_b = nullptr, *routed_norm = nullptr;
     Mat latent_down, latent_up;
     K::NativeExpertLayout gl;
-    lamina::core::ExpertStore ex;   // their blobs, those in RAM in Model::ram_experts
+    lamina::core::ExpertStore ex;         // their blobs, those in RAM in Model::ram_experts
+    std::vector<const uint8_t*> shares;   // --expert-split: each card's of them instead (Model::expert_card)
     /// its dense matrices (the experts aside); a missing one's d null
     std::array<const Mat*, 14> mats() const {
         return {&wq, &wk, &wv, &wo, &iq, &ik, &iw, &wg, &alpha, &beta, &up, &down, &latent_down, &latent_up};
@@ -101,8 +102,13 @@ struct Model {
     bool float_mats = false;   // F16 or BF16 matrices on the products (a chunk's input rounded to them)
     // the layer split: the last stage holds the head and the final norm
     lamina::core::Stages stages;
+    // an expert split: its cards, the layers' (the one stage) first, and the card of each expert of a trunk layer
+    std::vector<int> expert_devs;
+    std::vector<int32_t> expert_card;
     int chunk = 0;   // the prompt chunk's rows the plan kept room for
 
+    /// Every GPU the model is on
+    const std::vector<int>& devs() const { return expert_devs.empty() ? stages.dev : expert_devs; }
     bool experts_in_ram() const {
         return std::any_of(layers.begin(), layers.end(), [](const Layer& y) { return y.ex.split(); });
     }

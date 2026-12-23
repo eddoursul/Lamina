@@ -383,6 +383,7 @@ harness-hub's pi adapter); pi on the Qwen3.8-27B made prompts 6% and generation 
 | Option | Models | Default | What it does, and its trade-off |
 | --- | --- | --- | --- |
 | `--layer-split LIST` | Qwen3.6, Qwen3.8-27B, Inkling 2, Gemma 4, Mistral 5 Nano | fewest GPUs that fit the model; Inkling 2: automatic when needed | Qwen3.6, Qwen3.8-27B, Gemma 4 and Mistral 5 Nano use layer counts in GPU order, such as `26,38` (Gemma 4: its last card takes the layers whose cells the drafter reads; E2B and E4B stay on one card). Inkling 2 uses `DEV:A-B`, or 0 to keep layers on the first GPU and overflow experts to RAM. A two-GPU Qwen3.6 split measured 1.6-1.7x faster generation and 1.9-3.3x faster prompts. |
+| `--expert-split 0\|1` | Mistral 5 Nano on several cards | 0: a layer split | 1: the first card runs every layer and holds the context, and all of them compute their share of each layer's experts at once. Faster answers and short prompts where the first card is the fastest and has a wide link, slower long prompts ([SETUP.md](SETUP.md#mistral-5-nano)). Every expert has to fit the cards; without `--layer-split`. |
 | `--batch-mtp` | Qwen3.6, Qwen3.8-27B | off | With batch slots (`--parallel`) and `--drafts-per-step`: each session's step verifies its drafts too. |
 
 ### Hy4-flash

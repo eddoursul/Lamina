@@ -51,13 +51,7 @@ struct CardLoader : GgufLoader {
     /// and mapped for every card.  x's addresses set; false with why in `err`.
     bool expert_blobs(const std::string& a, size_t a_bytes, const std::string& b, size_t b_bytes, ExpertStore& x,
                       Mapped<uint8_t>& ram, const char* what, std::string& err) {
-        const uint8_t* pa = host(a);
-        const uint8_t* pb = host(b);
-        const auto fill = [&](size_t e, uint8_t* blob) {
-            std::memcpy(blob, pa + e * a_bytes, a_bytes);
-            std::memcpy(blob + a_bytes, pb + e * b_bytes, b_bytes);
-            std::memset(blob + a_bytes + b_bytes, 0, x.stride - a_bytes - b_bytes);
-        };
+        const auto fill = expert_filler(a, a_bytes, b, b_bytes, x.stride);
         const size_t held = (size_t) x.on_card, rest = (size_t) x.n - held;
         if (rest > 0) {
             const size_t all = rest * x.stride + lamina::kWeightPad;
@@ -72,17 +66,15 @@ struct CardLoader : GgufLoader {
             x.ram = ram.d;
             x.ram_h = ram.h;
         }
-        if (held == 0) return true;
-        x.card = arena.take((uint64_t) (held * x.stride + lamina::kWeightPad));
-        LAMINA_CK(cudaMemset(x.card + held * x.stride, 0, lamina::kWeightPad));
-        bytes += (uint64_t) (held * x.stride);
-        return upload_filled(
-            x.card, held, x.stride,
-            [&](size_t e, uint8_t* stage, std::string&) {
-                fill(e, stage);
-                return true;
-            },
-            what, err);
+        return held == 0 || (x.card = blobs_on_card(held, x.stride, fill, what, err)) != nullptr;
+    }
+    /// The experts `which` alone, in their order, as expert_blobs lays them out, on the current device: their address,
+    /// null with why in `err`
+    uint8_t* expert_share(const std::string& a, size_t a_bytes, const std::string& b, size_t b_bytes, size_t stride,
+                          const std::vector<int32_t>& which, const char* what, std::string& err) {
+        const auto fill = expert_filler(a, a_bytes, b, b_bytes, stride);
+        return blobs_on_card(
+            which.size(), stride, [&](size_t i, uint8_t* blob) { fill((size_t) which[i], blob); }, what, err);
     }
     /// The queued uploads sent, each device's from it (the current one current again after); false with why in `err`
     bool send(const char* what, std::string& err) {
@@ -95,6 +87,31 @@ struct CardLoader : GgufLoader {
         jobs.clear();
         LAMINA_CK(cudaSetDevice(here));
         return ok;
+    }
+
+private:
+    /// Writes expert e's blob: tensor a's part, tensor b's, zeros to the stride
+    auto expert_filler(const std::string& a, size_t a_bytes, const std::string& b, size_t b_bytes, size_t stride) {
+        return [pa = host(a), pb = host(b), a_bytes, b_bytes, stride](size_t e, uint8_t* blob) {
+            std::memcpy(blob, pa + e * a_bytes, a_bytes);
+            std::memcpy(blob + a_bytes, pb + e * b_bytes, b_bytes);
+            std::memset(blob + a_bytes + b_bytes, 0, stride - a_bytes - b_bytes);
+        };
+    }
+    /// `n` blobs, blob i written by fill(i, blob), on the current device: their address, null with why in `err`
+    template <class Fill>
+    uint8_t* blobs_on_card(size_t n, size_t stride, const Fill& fill, const char* what, std::string& err) {
+        uint8_t* const d = arena.take((uint64_t) (n * stride + lamina::kWeightPad));
+        LAMINA_CK(cudaMemset(d + n * stride, 0, lamina::kWeightPad));
+        bytes += (uint64_t) (n * stride);
+        const bool ok = upload_filled(
+            d, n, stride,
+            [&](size_t i, uint8_t* stage, std::string&) {
+                fill(i, stage);
+                return true;
+            },
+            what, err);
+        return ok ? d : nullptr;
     }
 };
 

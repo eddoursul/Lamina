@@ -30,7 +30,8 @@ struct Args {
     lamina::program::GenModeArgs gen;
     lamina::program::SplitArgs split;
     lamina::program::DraftArgs draft;
-    int prefill = kPrefillRows, prefill_ram = kPrefillRamRows;
+    int prefill = kPrefillRows, prefill_ram = kPrefillRamRows, prefill_experts = kPrefillExpertRows;
+    bool expert_split = false;           // (--expert-split: the experts over the GPUs in place of the layers)
     bool serve = false, graphs = true;   // (--no-graph: windows launched eagerly)
     bool vision = false;                 // (--vision: GENI requests' pictures)
     lamina::core::CacheOptions copt;
@@ -48,6 +49,9 @@ int parse_args(int argc, char** argv, Args& o) {
             const bool fixed = v != "auto";
             o.prefill = fixed ? std::max(0, std::atoi(v.c_str())) : kPrefillRows;
             o.prefill_ram = fixed ? o.prefill : kPrefillRamRows;
+            o.prefill_experts = fixed ? o.prefill : kPrefillExpertRows;
+        } else if (a == "--expert-split") {
+            o.expert_split = std::atoi(next()) != 0;
         } else if (a == "--drafts-per-step") {
             o.drafts = o.drafts_ram = std::clamp(std::atoi(next()), 0, kMaxT - 1);
         } else if (a == "--draft-vocab") o.draft_vocab = std::max(0, std::atoi(next()));
@@ -89,10 +93,11 @@ int run_engine(int argc, char** argv, bool check_only) {
     Args o;
     if (const int rc = parse_args(argc, argv, o); rc != 0) return rc;
     if (check_only) return 0;
-    const Placement where = o.split.placement(o.prefill, o.prefill_ram);
+    Placement where = o.split.placement(o.expert_split ? o.prefill_experts : o.prefill, o.prefill_ram);
+    where.expert_split = o.expert_split;
     CK(cudaSetDevice(where.devs[0]));
     // the split's cards' peer copies checked before the model fills their memory (a process of its own)
-    if (where.devs.size() > 1) lamina::core::PeerLinks::get().check(where.devs);
+    if (where.devs.size() > 1 && !where.expert_split) lamina::core::PeerLinks::get().check(where.devs);
     std::string err;
     Model m;
     m.kv_q8 = o.kv == "q8_0";
@@ -116,10 +121,10 @@ int run_engine(int argc, char** argv, bool check_only) {
     if (E.mtp()) E.draft_vocab(o.draft_vocab);
     E.use_graphs = o.graphs;
     lamina::core::GpuClocks clocks;
-    o.split.add_clocks(clocks, m.stages.dev);
+    o.split.add_clocks(clocks, m.devs());
     if (o.serve) {
         lamina::core::WarmUp warm;
-        o.split.add_warm_up(warm, m.stages.dev, clocks);
+        o.split.add_warm_up(warm, m.devs(), clocks);
         lamina::program::SplitServe<Engine> sv(E, o.copt, o.draft);
         if (o.split.park_vram) sv.park_vram(reserve);
         sv.clocks = &clocks;

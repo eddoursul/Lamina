@@ -53,8 +53,9 @@ predate: an RTX 5060 Ti in the Gyro-L section's runs, now a second RTX 3090, the
   1.2-2.2x at its default).
   unsloth's other quants, from Q2_K to BF16, spot-checked: the files over 24 GB split over two or three cards.
 - [Mistral 5 Nano](#mistral-5-nano) (Mistral's preview, lmstudio-community's MXFP4_MOE, its layers over the three
-  GPUs): with the model's MTP block drafting in both, Lamina writes 1.04-1.44x as fast as llama.cpp's NemoChonk build
-  (121 tok/s thinking against 103, after a 63K prompt 119 against 82) and reads prompts 2.2-2.7x as fast.
+  GPUs): with the model's MTP block drafting in both, Lamina writes 1.26-1.57x as fast as llama.cpp's NemoChonk build
+  (130 tok/s thinking against 103, after a 63K prompt 129 against 82) and reads prompts 2.3-3.2x as fast; with the
+  model split by its experts instead (`--expert-split 1`) it writes 1.5-2.0x as fast (158 thinking, 166 after 63K).
 
 ## The PC and the engines
 
@@ -702,39 +703,42 @@ Lamina generates at 115-142 tok/s after that prompt.
 ## Mistral 5 Nano
 
 The engine's nemochonk path (`src/nemochonk`) on lmstudio-community's MXFP4_MOE of Mistral 5 Nano Preview
-(NemoChonk-Nano-95B-A7B: 40 layers, 8 of them multi-query attention with an indexer, the others gated DeltaProduct;
-512 experts a layer, 10 used; MXFP4 experts, the rest Q8_0; 46 GiB), its layers over the three cards in both engines
-(llama.cpp measured on 2026-12-20, Lamina on 2026-12-22). Lamina on this PC's config's cards (the main RTX 3090, the
-other RTX 3090, the RTX 5070 Ti keeping 4 GiB free; the embedding in pinned RAM; prompts in chunks of 1,024 rows), the
-config's way with the model file's MTP block drafting up to 2 tokens a step over the head's first 131,072 token ids
-(`--draft-vocab`, the preset's): the block on the last card, 18 / 15 / 7 layers and 237,056 cells of context (K and V in
-`q8_0`); without it 17 / 15 / 8 layers and 286,208 cells. llama.cpp's NemoChonk build 13549 (3b72f5d93: a context of 98,304 tokens, `-ub 512`; with the MTP block
+(NemoChonk-Nano-95B-A7B: 40 layers, 8 of them multi-query attention with an indexer, the others gated DeltaProduct; 512
+experts a layer, 10 used; MXFP4 experts, the rest Q8_0; 46 GiB), its layers over the three cards in both engines
+(llama.cpp measured on 2026-12-20, Lamina on 2026-12-23). Lamina on the main RTX 3090, the other RTX 3090 and the RTX
+5070 Ti, which keeps 4 GiB free (the embedding in pinned RAM; prompts in chunks of 1,024 rows), with the model file's
+MTP block drafting up to 2 tokens a step over the head's first 131,072 token ids (`--draft-vocab`, the preset's): the
+block on the last card, 18 / 15 / 7 layers and 237,056 cells of context (K and V in `q8_0`); without it 17 / 15 / 8
+layers and 286,208 cells. The last column splits the model by its experts (`--expert-split 1`): the RTX 5070 Ti first,
+with every layer, the MTP block, 18 of each layer's 512 experts and 338,432 cells, the other experts on the two RTX
+3090s. llama.cpp's NemoChonk build 13549 (3b72f5d93: a context of 98,304 tokens, `-ub 512`; with the MTP block
 `--spec-type draft-mtp`, up to 3 drafts). The same requests through each server's API, greedy, Lamina's conversation
 cache off; the cards' clocks the driver's.
 
-| MXFP4_MOE | llama.cpp | llama.cpp, MTP | Lamina, no MTP | Lamina |
-|---|---|---|---|---|
-| Generation: code, 33-token prompt (t/s) | 79.3 | 91.8 | 102.7 | 141.8 |
-| Generation: thinking (3,000 tokens) | 77.9 | 103.1 | 93.0 | 128.6 |
-| Edit: prompt / generation (t/s) | 1,561 / 54.1 | 1,564 / 152.6 | 3,611 / 275.3\* | 3,371 / 311.5\* |
-| 15.8K-token prompt / generation after it (t/s) | 1,589 / 70.3 | 1,581 / 96.7 | 4,544 / 95.6 | 4,277 / 142.6 |
-| 63K-token prompt / generation after it (t/s) | 1,401 / 73.8 | 1,368 / 82.3 | 3,913 / 89.2 | 3,581 / 121.9 |
+| MXFP4_MOE | llama.cpp | llama.cpp, MTP | Lamina, no MTP | Lamina | Lamina, split by experts |
+|---|---|---|---|---|---|
+| Generation: code, 33-token prompt (t/s) | 79.3 | 91.8 | 103.7 | 143.0 | 163.6 |
+| Generation: thinking (3,000 tokens) | 77.9 | 103.1 | 94.2 | 129.5 | 158.0 |
+| Edit: prompt / generation (t/s) | 1,561 / 54.1 | 1,564 / 152.6 | 3,822 / 273.9\* | 3,623 / 314.8\* | 4,973 / 392.0\* |
+| 15.8K-token prompt / generation after it (t/s) | 1,589 / 70.3 | 1,581 / 96.7 | 4,843 / 97.1 | 4,534 / 146.7 | 4,552 / 180.0 |
+| 63K-token prompt / generation after it (t/s) | 1,401 / 73.8 | 1,368 / 82.3 | 4,729 / 90.8 | 4,394 / 128.8 | 4,136 / 165.8 |
 
-\* With prompt lookup: 4.61 tokens a pass without the MTP block, 6.38 with it. The other rows take at most 1.02 without
+\* With prompt lookup: 4.61 tokens a pass without the MTP block, 6.38 with it (6.36 split by experts). The other rows take at most 1.02 without
 the block.
 
-Tokens a pass with drafts, code / thinking / after the two prompts: Lamina 2.07 / 2.14 / 2.30 / 2.12 (2 drafts),
-llama.cpp 2.33 / 2.34 / 2.60 / 2.47 (3 drafts): Lamina's lead with drafts comes from a cheaper pass. The cards each run
+Tokens a pass with drafts, code / thinking / after the two prompts: Lamina 2.07 / 2.14 / 2.30 / 2.12 (2 drafts;
+2.01 / 2.01 / 2.37 / 2.26 split by experts), llama.cpp 2.33 / 2.34 / 2.60 / 2.47 (3 drafts): Lamina's lead with drafts comes from a cheaper pass. The cards each run
 part of every token, and their clocks drop between the parts: locked (`--stage-clocks`, the 3090s' graphics from
 1,800 MHz) Lamina decoded 9% faster without drafts and thought 2% faster with them, for 9% more power
 ([PARAMETERS.md](PARAMETERS.md)). A prompt's chunks overlap on the cards (each runs the next chunk while the one after
 it runs this one); the DeltaProduct layers' recurrence runs a state column a half-warp, the products on llama.cpp's
 MMQ, the experts' on its MMQ too, sorted by expert on the GPU. With drafts the MTP block reads every prompt row (its
 cells), 4% of a prompt's time in generate mode, 1% through the server at the same split. The drafts' prompts are slower
-for their split: the block's 1.7 GiB keeps the 5070 Ti to 7 layers, and the cards share a prompt's work less evenly
-(without drafts at 18 / 15 / 7: 4,378 tok/s at 15.8K, 3,623 at 63K).
+for their split: the block's 1.7 GiB keeps the 5070 Ti to 7 layers, and the cards share a prompt's work less evenly. Split by experts, one card runs a
+prompt's dense products alone while the others wait for its next layer: the longer the prompt, the more the layer split's
+overlapping cards gain on it (at 126K tokens 3,970 tok/s against 3,740).
 
-VRAM after the runs: Lamina 54,698 MiB over the three cards, 56,290 with its MTP block; llama.cpp 54,623, 57,357 with its MTP
+VRAM after the runs: Lamina 54,384 MiB over the three cards, 55,976 with its MTP block, 56,352 split by experts; llama.cpp 54,623, 57,357 with its MTP
 block. Agreement with llama.cpp: Lamina forced along llama.cpp's greedy text, the argmax agreeing at 99.0% / 97.5% /
 99.75% / 98.0% of the positions (the code prompt, thinking, the edit, the 15.8K prompt; 200 / 400 / 400 / 200), mean KL
 2.1e-3 / 2.2e-3 / 3.9e-4 / 3.8e-3; where they differ, Lamina rates llama.cpp's token within 0.27 nats of its own. llama.cpp runs the DeltaProduct as a gated delta
