@@ -105,8 +105,10 @@ int run_engine(int argc, char** argv, bool check_only) {
         std::fprintf(stderr, "lamina: %s\n", err.c_str());
         return 1;
     }
-    std::vector<uint64_t> reserve;   // (by stage: the GPUs the plan took, in where's order)
-    for (size_t s = 0; s < m.stages.dev.size(); ++s) reserve.push_back(where.reserve[s]);
+    std::vector<uint64_t> reserve;   // (by stage)
+    for (const int d : m.stages.dev)
+        reserve.push_back(
+            where.reserve[(size_t) (std::find(where.devs.begin(), where.devs.end(), d) - where.devs.begin())]);
     Engine E;
     if (m.mtp.on()) E.drafts = m.experts_in_ram() ? o.drafts_ram : o.drafts;
     E.spec_min_p = o.spec_min_p;

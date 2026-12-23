@@ -1,10 +1,12 @@
 // tests/core/expert_exchange_test.cpp - ExpertExchange (expert_exchange.hpp) between three cards, those the process
 // sees in turn (one GPU: three streams of it), each other card's sum the rows it got: a window's layers inside graphs,
-// run twice, a prompt chunk's two halves at once, and cards let go of in the middle of a window.  No device: skipped
+// run twice, a prompt chunk's two halves at once, and cards let go of in the middle of a window; StageHand
+// (stage_hand.hpp) between two cards that each have layers, in windows and over several chunks.  No device: skipped
 // (77).
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/expert_exchange.hpp"
 #include "lamina/core/run_owned.hpp"
+#include "lamina/core/stage_hand.hpp"
 
 #include <cuda_runtime.h>
 
@@ -34,11 +36,12 @@ struct Rig {
     float* sum[kCards][ExpertExchange::kHalves] = {};
     ExpertExchange exchange;
 
-    Rig() {
+    /// Card `first`'s layers
+    explicit Rig(int first = 0) {
         int gpus = 0;
         LAMINA_CK(cudaGetDeviceCount(&gpus));
         for (int s = 0; s < kCards; ++s) {
-            devs.push_back(s % gpus);
+            devs.push_back((first + s) % kCards % gpus);
             const OnDevice on(devs.back());
             st.push_back(stream_new());
             for (int h = 0; h < ExpertExchange::kHalves; ++h) {
@@ -89,14 +92,16 @@ struct Rig {
     }
 };
 
+using Graphs = std::vector<cudaGraphExec_t>;
+
 /// A window's layers in a graph a card: a layer's sum (the others' rows, with the first card's own or not) is the
-/// next one's rows
-void windows(Rig& r, int T, bool own) {
-    // (every graph captured before any runs: on one GPU a kernel's load would wait for the ones that wait)
-    cudaGraphExec_t gx[kCards] = {};
+/// next one's rows; the first card's after `before` and before `after`
+Graphs capture(Rig& r, int T, bool own, const std::function<void()>& before = {},
+               const std::function<void()>& after = {}) {
+    Graphs gx(kCards);
     for (int s = 1; s < kCards; ++s) {
         const OnDevice on(r.devs[(size_t) s]);
-        gx[s] = graph_capture(r.st[(size_t) s], [&] {
+        gx[(size_t) s] = graph_capture(r.st[(size_t) s], [&] {
             for (int l = 0; l < kLayers; ++l) {
                 r.exchange.take(s, r.rows[s][0], T);
                 r.copy(s, r.sum[s][0], r.rows[s][0].x, T);
@@ -104,37 +109,108 @@ void windows(Rig& r, int T, bool own) {
             }
         });
     }
-    {
-        const OnDevice on(r.devs[0]);
-        gx[0] = graph_capture(r.st[0], [&] {
-            for (int l = 0; l < kLayers; ++l) {
-                r.exchange.post(r.rows[0][0], T);
-                r.exchange.add(r.sum[0][0], own, T);
-                r.copy(0, r.rows[0][0].x, r.sum[0][0], T);
-            }
-        });
-    }
-    const auto launch = [&] {
-        for (int s = kCards - 1; s >= 0; --s) {   // (the first card's last: it waits for the others')
-            const OnDevice on(r.devs[(size_t) s]);
-            LAMINA_CK(cudaGraphLaunch(gx[s], r.st[(size_t) s]));
-            (void) cudaStreamQuery(r.st[(size_t) s]);
+    const OnDevice on(r.devs[0]);
+    gx[0] = graph_capture(r.st[0], [&] {
+        if (before) before();
+        for (int l = 0; l < kLayers; ++l) {
+            r.exchange.post(r.rows[0][0], T);
+            r.exchange.add(r.sum[0][0], own, T);
+            r.copy(0, r.rows[0][0].x, r.sum[0][0], T);
         }
-    };
+        if (after) after();
+    });
+    return gx;
+}
+void launch(const Rig& r, const Graphs& gx) {
+    for (int s = kCards - 1; s >= 0; --s) {   // (the first card's last: it waits for the others')
+        const OnDevice on(r.devs[(size_t) s]);
+        LAMINA_CK(cudaGraphLaunch(gx[(size_t) s], r.st[(size_t) s]));
+        (void) cudaStreamQuery(r.st[(size_t) s]);
+    }
+}
+/// The rows after `layers` layers of fill(0, T, v)'s
+std::vector<float> after_layers(int T, float v, bool own, int layers) {
+    std::vector<float> want;
+    for (size_t i = 0; i < (size_t) T * kIn; ++i) {
+        float x = (float) (i % 4099) + v, sum = 1000.f;
+        for (int l = 0; l < layers; ++l) x = sum = (own ? sum : 0.f) + (kCards - 1) * x;
+        want.push_back(x);
+    }
+    return want;
+}
+
+// (every graph captured before any runs: on one GPU a kernel's load would wait for the ones that wait)
+void windows(Rig& r, int T, bool own) {
+    const Graphs gx = capture(r, T, own);
     bool ok = true;
     for (const float v : {1.f, 3.f}) {
         r.fill(0, T, v);
-        launch();
+        launch(r, gx);
         r.sync();
-        std::vector<float> want = r.get(r.rows[0][0].x, 0);
-        for (size_t i = 0; i < (size_t) T * kIn; ++i) {
-            float x = (float) (i % 4099) + v, sum = 1000.f;
-            for (int l = 0; l < kLayers; ++l) x = sum = (own ? sum : 0.f) + (kCards - 1) * x;
-            want.push_back(x);
-        }
+        const std::vector<float> want = after_layers(T, v, own, kLayers);
         ok = ok && r.get(r.sum[0][0], want.size()) == want && r.same_entries(0, T);
     }
     check(ok, "a window of " + std::to_string(T) + (own ? " rows, the first card's sum with them" : " rows"));
+}
+
+/// Two cards with layers, each the other's peer: the first one's rows are the second one's
+void staged_windows(Rig& a, Rig& b, StageHand& hand, int T) {
+    const Graphs first = capture(a, T, false, {}, [&] { hand.post(a.rows[0][0].x, T); }),
+                 second = capture(b, T, false, [&] { hand.take(b.rows[0][0].x, T); });
+    bool ok = true;
+    for (const float v : {1.f, 2.f}) {
+        a.fill(0, T, v);
+        launch(a, first);
+        launch(b, second);
+        a.sync();
+        b.sync();
+        const std::vector<float> want = after_layers(T, v, false, 2 * kLayers);
+        ok = ok && b.get(b.sum[0][0], want.size()) == want;
+    }
+    check(ok, "a window of " + std::to_string(T) + " rows through two cards' layers");
+}
+
+/// Chunks queued one behind the other without a wait: each half's rows as the first card had them
+void staged_chunks(Rig& a, Rig& b, StageHand& hand) {
+    constexpr int kChunks = 4;
+    const int T[] = {kHalfRows, kHalfRows - 41};
+    const size_t n = (size_t) kHalfRows * kIn;
+    std::vector<float> made(n * 2 * kChunks);
+    for (size_t i = 0; i < made.size(); ++i) made[i] = (float) (i % 65521);
+    float *from = nullptr, *to = nullptr;
+    {
+        const OnDevice on(a.devs[0]);
+        from = dzero<float>(made.size());
+        a.put(from, made);
+    }
+    {
+        const OnDevice on(b.devs[0]);
+        to = dzero<float>(made.size());
+    }
+    for (int c = 0; c < kChunks; ++c)
+        for (int h = 0; h < 2; ++h) {
+            const size_t at = (size_t) (2 * c + h) * n;
+            float *const out = a.rows[0][h].x, *const in = b.rows[0][h].x;
+            {
+                const OnDevice on(a.devs[0]);
+                hand.clear(h);
+                a.copy(0, out, from + at, T[h]);
+                hand.send(h, out, T[h]);
+            }
+            const OnDevice on(b.devs[0]);
+            hand.receive(h, in, T[h]);
+            b.copy(0, to + at, in, T[h]);
+            hand.through(h, b.st[0]);
+        }
+    a.sync();
+    b.sync();
+    const std::vector<float> got = b.get(to, made.size());
+    bool ok = hand.rows_out(0) && hand.rows_out(1);
+    for (int i = 0; i < 2 * kChunks; ++i) {
+        const auto at = (std::ptrdiff_t) ((size_t) i * n), end = at + (std::ptrdiff_t) T[i % 2] * kIn;
+        ok = ok && std::equal(made.begin() + at, made.begin() + end, got.begin() + at);
+    }
+    check(ok, "chunks through two cards' layers, each half's rows its own");
 }
 
 /// Two halves of a chunk under way at once, their sums taken in turn
@@ -190,6 +266,11 @@ int run() {
     for (const int T : {1, 3, kWindow})
         for (const bool own : {false, true}) windows(r, T, own);
     halves(r);
+    Rig second(1);
+    StageHand hand;
+    hand.start(r.devs[0], r.st[0], second.devs[0], second.st[0], kIn, kWindow, kHalfRows);
+    for (const int T : {1, kWindow}) staged_windows(r, second, hand, T);
+    staged_chunks(r, second, hand);
     let_go(r);
     return 0;
 }

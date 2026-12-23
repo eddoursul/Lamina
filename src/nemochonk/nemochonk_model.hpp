@@ -102,13 +102,18 @@ struct Model {
     bool float_mats = false;   // F16 or BF16 matrices on the products (a chunk's input rounded to them)
     // the layer split: the last stage holds the head and the final norm
     lamina::core::Stages stages;
-    // an expert split: its cards, the layers' (the one stage) first, and the card of each expert of a trunk layer
+    // an expert split: its cards, the stages' among them, and the card (its place there) of each expert of a trunk
+    // layer
     std::vector<int> expert_devs;
     std::vector<int32_t> expert_card;
     int chunk = 0;   // the prompt chunk's rows the plan kept room for
 
     /// Every GPU the model is on
     const std::vector<int>& devs() const { return expert_devs.empty() ? stages.dev : expert_devs; }
+    /// GPU `dev`'s place among an expert split's cards
+    int expert_place(int dev) const {
+        return (int) (std::find(expert_devs.begin(), expert_devs.end(), dev) - expert_devs.begin());
+    }
     bool experts_in_ram() const {
         return std::any_of(layers.begin(), layers.end(), [](const Layer& y) { return y.ex.split(); });
     }

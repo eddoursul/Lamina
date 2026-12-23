@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdint>
 
 namespace lamina::kernels {
 namespace {
@@ -15,7 +16,7 @@ void check_launch(const char* what) {
 }
 
 constexpr int kThreads = 1024;   // a thread a load: a mapped access is a round trip of the link
-constexpr int kAddBlocks = 4;    // a chunk's sums: a few blocks read a link as fast as the whole card
+constexpr int kLinkBlocks = 4;   // a chunk's rows: a few blocks take a link as fast as the whole card
 
 /// `flag` shows `n`, after everything the block's threads have written
 __device__ __forceinline__ void raise(uint32_t* flag, uint32_t n) {
@@ -89,12 +90,27 @@ __global__ void __launch_bounds__(kThreads) add_kernel(float4* sum, bool own, in
     }
 }
 
+/// n pieces, then `tail` words past them
+template <class Piece>
+__global__ void __launch_bounds__(kThreads) copy_kernel(Piece* __restrict__ to, const Piece* __restrict__ from,
+                                                        size_t n, int tail) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    for (size_t c = i; c < n; c += (size_t) gridDim.x * blockDim.x) to[c] = from[c];
+    if (i < (size_t) tail) reinterpret_cast<uint32_t*>(to + n)[i] = reinterpret_cast<const uint32_t*>(from + n)[i];
+}
+template <class Piece> void copy_pieces(void* to, const void* from, size_t bytes, cudaStream_t st) {
+    const size_t n = bytes / sizeof(Piece);
+    const auto blocks = (unsigned) std::clamp<size_t>((n + kThreads - 1) / kThreads, 1, kLinkBlocks);
+    copy_kernel<Piece><<<blocks, kThreads, 0, st>>>(static_cast<Piece*>(to), static_cast<const Piece*>(from), n,
+                                                    (int) (bytes % sizeof(Piece) / sizeof(uint32_t)));
+}
+
 /// A window's floats as 16-byte pieces, and a block's threads for them: a thread a piece, whole warps
 int pieces(int T, int n_in) { return T * (n_in / 4); }
 unsigned threads(int n4, int n_ent) { return (unsigned) std::min(kThreads, (std::max(n4, n_ent) + 31) / 32 * 32); }
 
 void check_window(const char* what, int T, int top_k, int n_in) {
-    if (T < 1 || T > kExchangeRows || top_k < 1 || T * top_k > kExchangeEntries || n_in % 4 != 0)
+    if (T < 1 || T > kExchangeRows || top_k < 0 || T * top_k > kExchangeEntries || n_in % 4 != 0)
         refuse("%s: %d rows of %d values, %d picks each", what, T, n_in, top_k);
 }
 
@@ -127,12 +143,20 @@ void exchange_answer(const float* sum, int T, int n_in, float* rows, uint32_t* d
     check_launch("exchange_answer");
 }
 
+void exchange_copy(void* to, const void* from, size_t bytes, void* stream) {
+    if (bytes == 0 || bytes % sizeof(uint32_t) != 0) refuse("exchange_copy: %zu bytes", bytes);
+    const bool wide = (reinterpret_cast<uintptr_t>(to) | reinterpret_cast<uintptr_t>(from)) % sizeof(uint4) == 0;
+    if (wide) copy_pieces<uint4>(to, from, bytes, (cudaStream_t) stream);
+    else copy_pieces<uint32_t>(to, from, bytes, (cudaStream_t) stream);
+    check_launch("exchange_copy");
+}
+
 void exchange_add(float* sum, bool own, int T, int n_in, const ExpertAnswers& answers, const uint32_t* count,
                   void* stream) {
     if (T < 1 || n_in % 4 != 0 || answers.n < 1 || answers.n > kExchangeCards)
         refuse("exchange_add: %d rows of %d values from %d cards", T, n_in, answers.n);
     const int n4 = pieces(T, n_in);
-    const unsigned blocks = count != nullptr ? 1 : (unsigned) std::min(kAddBlocks, (n4 + kThreads - 1) / kThreads);
+    const unsigned blocks = count != nullptr ? 1 : (unsigned) std::min(kLinkBlocks, (n4 + kThreads - 1) / kThreads);
     add_kernel<<<blocks, threads(n4, 0), 0, (cudaStream_t) stream>>>(reinterpret_cast<float4*>(sum), own, n4, answers,
                                                                      count);
     check_launch("exchange_add");

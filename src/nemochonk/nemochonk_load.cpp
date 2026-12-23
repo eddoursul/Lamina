@@ -224,29 +224,40 @@ lamina::core::RamSplit split_bytes(const lamina::GgufModel& gm, const lamina::Gg
     return b;
 }
 
-/// An expert split (core/expert_split.hpp) by `where`: every layer on its first GPU, the experts of each layer over all
-/// of them, at where.ctx's cells, else at the longest context the first holds
+/// An expert split (core/expert_split.hpp) by `where`: the layers' dense parts on its first GPU or as its counts say,
+/// the experts of each layer over all of them, at where.ctx's cells, else at the longest context they hold
 bool plan_experts(const lamina::GgufModel& gm, const lamina::GgufModel* mtp_file, Model& m, const Placement& where,
                   const std::vector<int>& devs, std::string& err) {
     const Geometry& g = m.g;
-    err = lamina::core::expert_split_refused(devs.size(), !where.split.empty());
+    err = lamina::core::expert_split_refused(devs.size());
     if (!err.empty()) return false;
-    const lamina::core::ExpertSplit b = lamina::core::ExpertSplit::of(
-        split_bytes(gm, mtp_file, m, where, where.chunk, devs), Engine::peer_bytes(m, std::max(kMaxT, where.chunk)));
+    const lamina::core::Stages dense = lamina::core::dense_stages(where.split, devs.size(), (int) g.n_layers, err);
+    if (!err.empty()) return false;
+    const int rows = std::max(kMaxT, where.chunk);
+    lamina::core::ExpertSplit b = lamina::core::ExpertSplit::of(split_bytes(gm, mtp_file, m, where, where.chunk, devs),
+                                                                dense, Engine::service_bytes(m, rows),
+                                                                Engine::request_bytes(m, rows), Engine::kCardSlack);
+    for (int l = 0; l < dense.begin(dense.count() - 1); ++l)   // (Home::kept)
+        if (!g.attn(l)) b.cards[(size_t) dense.dev[(size_t) dense.of(l)]].dense += dense.count() * layer_state_bytes(g);
     const int64_t cells = where.ctx > 0 ? where.ctx : b.longest(kCellGrain, g.n_ctx);
     const std::vector<int> held = b.held(cells);
     if (held.empty()) {
-        std::string rooms;
-        for (const uint64_t r : b.room) rooms += (rooms.empty() ? "" : ", ") + gib_text(r);
-        err =
-            "--expert-split 1: at a context of " + std::to_string(cells) + " cells the first GPU's part (" +
-            gib_text(b.first(cells)) + " GiB) and the experts (" + gib_text(b.expert * (uint64_t) g.n_expert) +
-            " GiB) do not fit rooms of " + rooms +
-            " GiB: a shorter --max-context, another GPU, or the layer split (--expert-split 0), which keeps experts in "
-            "RAM";
+        std::string rooms, parts;
+        for (size_t s = 0; s < b.cards.size(); ++s) {
+            const char* const sep = s == 0 ? "" : ", ";
+            rooms += sep + gib_text(b.cards[s].room);
+            parts += sep + gib_text(b.beside(s, cells));
+        }
+        err = "--expert-split 1: at a context of " + std::to_string(cells) +
+              " cells the GPUs' parts beside the experts (" + parts + " GiB) and the experts (" +
+              gib_text(b.expert * (uint64_t) g.n_expert) + " GiB) do not fit rooms of " + rooms +
+              " GiB: a shorter --max-context, another GPU, or the layer split (--expert-split 0), which keeps experts "
+              "in RAM";
         return false;
     }
     m.expert_devs = devs;
+    m.stages = dense;
+    for (int& d : m.stages.dev) d = devs[(size_t) d];
     m.expert_card = lamina::core::expert_cards(held);
     for (int64_t l = 0; l < g.n_layers; ++l) m.layers[(size_t) l].ex.on_card = (int) g.n_expert;
     std::string shares, on;
@@ -255,7 +266,14 @@ bool plan_experts(const lamina::GgufModel& gm, const lamina::GgufModel* mtp_file
         shares += sep + std::to_string(held[s]);
         on += sep + std::to_string(devs[s]);
     }
-    std::fprintf(stderr, "lamina: every layer on GPU %d, each layer's %lld experts over GPUs %s: %s\n", devs[0],
+    std::string layers = "every layer on GPU " + std::to_string(devs[0]);
+    if (dense.count() > 1) {
+        layers.clear();
+        for (int s = 0; s < dense.count(); ++s)
+            layers += (s == 0 ? "layers " : ", ") + std::to_string(dense.begin(s)) + "-" +
+                      std::to_string(dense.end[(size_t) s] - 1) + " on GPU " + std::to_string(m.stages.dev[(size_t) s]);
+    }
+    std::fprintf(stderr, "lamina: %s, each layer's %lld experts over GPUs %s: %s\n", layers.c_str(),
                  (long long) g.n_expert, on.c_str(), shares.c_str());
     return true;
 }
@@ -426,7 +444,7 @@ bool load(const std::string& path, Model& m, const Placement& where, const MtpSo
     m.gib = (double) (L.bytes + head_bytes) / (double) lamina::kGiB;
     std::fprintf(stderr, "lamina: %s: %.2f GiB on the GPU%s in %.1f s\n", path.c_str(), m.gib,
                  m.devs().size() > 1 ? "s" : "", lamina::core::ms_since(t0) / 1000.0);
-    for (int s = 0; S > 1 && s < S; ++s)
+    for (int s = 0; S > 1 && m.expert_devs.empty() && s < S; ++s)
         std::fprintf(stderr, "lamina: layers %d-%d on GPU %d, %.2f GiB%s\n", m.stages.begin(s),
                      m.stages.end[(size_t) s] - 1, m.stages.dev[(size_t) s],
                      (double) stage_bytes[(size_t) s] / (double) lamina::kGiB, s + 1 == S ? " with the head" : "");

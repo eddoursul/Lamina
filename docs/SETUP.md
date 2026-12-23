@@ -681,11 +681,20 @@ a parked conversation keeps its cells on the cards as Gemma 4's do.
 which compute their shares at the same time. So the first card should be the fastest, with the widest PCIe link; the
 others exchange only the experts' small rows. With an RTX 5070 Ti (4 GiB kept free) before two RTX 3090s, against the
 layer split with the 3090s first, answers come 14-29% faster, a 2.2K-token prompt reads 37% faster, one of 16K tokens as
-fast and those of 63K and 126K tokens 6% slower, at 338,432 tokens of context instead of 237,056. On two cards
+fast and those of 63K and 126K tokens 6% slower, at 336,128 tokens of context instead of 237,056. On two cards
 (UD-IQ2_XXS), an RTX 5070 Ti before an RTX 3090 answers 5-13% faster and reads prompts of 16K and 63K tokens 17-19%
-faster than either order of the layer split; two equal RTX 3090s read them about a third slower, for answers no faster.
-So it is off by default: try it where one card is clearly faster than the others, and list that one first. The cards
-have to hold every expert (none stays in RAM); `lamina check` shows their shares and the context.
+faster than either order of the layer split. The cards have to hold every expert (none stays in RAM); `lamina check`
+shows their shares and the context.
+
+`--layer-split` beside it gives the layers' dense parts to several cards, so that a long prompt keeps all of them busy:
+`20,20`, or `28,12,0` where the third card computes experts alone. The first card takes the last layers, the head and
+the MTP block, the cards after it the first layers in their order. Cards of one speed take even counts; a faster first
+card takes more, 70% on the three cards above. Two equal RTX 3090s at `20,20` read prompts of 16K and 63K tokens 36-45%
+faster than with every layer on the first card and 5-6% slower than in the layer split, and answer faster than either
+(steps 5-6% and 9-10% shorter). The three cards at `28,12,0` read those of 16K, 63K and 126K tokens 5%, 12% and 13% faster than with every
+layer on the RTX 5070 Ti, for steps of an answer 1-2% longer, about 0.1 s more on a prompt of 2K tokens and 208,384
+tokens of context: each card with layers takes buffers of its own. A split by experts is off by default: which one is
+the fastest depends on the cards.
 
 ## Experts in RAM on Gemma 4 and Mistral 5 Nano
 

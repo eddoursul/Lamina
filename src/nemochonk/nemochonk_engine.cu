@@ -5,6 +5,7 @@
 
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/cuda_host.hpp"
+#include "lamina/core/poll_wait.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/iq_kernels.hpp"
@@ -15,7 +16,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <type_traits>
+#include <utility>
 
 #include "nemochonk_kernels.cuh"
 
@@ -46,8 +49,20 @@ int Engine::score_grid(int64_t cells) {
 }
 
 void Engine::put_tokens(const int32_t* toks, int T) {
-    each_card([&](int) { tok_stage.put(pos0, pos, toks, T, st); });
-    if (const int first = first_half(T); first < T) half_stage.put(half_pos0, pos + first, toks + first, T - first, st);
+    each_card([&](int) {
+        if (expert_split()) put_rows(toks, pos, T);
+        else tok_stage.put(pos0, pos, toks, T, st);
+    });
+}
+
+void Engine::put_rows(const int32_t* toks, int64_t at, int T) {
+    // (by kernels: core/expert_exchange.hpp)
+    const auto put = [&](lamina::core::TokenStage& stage, int32_t* dst, int r0, int n) {
+        stage.put(at + r0, toks + r0, n, st,
+                  [&](const int32_t* from, size_t bytes) { K::exchange_copy(dst, from, bytes, st); });
+    };
+    put(tok_stage, pos0, 0, T);
+    if (const int first = first_half(T); first < T) put(half_stage, half_pos0, first, T - first);
 }
 
 void Engine::attention(const Layer& L, const AttnCells& c, const int32_t* p0, int64_t at, int T) {
@@ -266,13 +281,13 @@ void Engine::moe_start(const Layer& L, int li, int T) {
     check("router");
     if (shared(li)) {   // (the other cards' experts beside the shared one)
         const lamina::core::ExpertRows r{ids, ewts, lat};
-        if (by_flags) exchange.post(r, T);
+        if (by_flags) home().exchange.post(r, T);
         else {
-            exchange.send(half, r, T);
-            for (int s = 1; s <= (int) peers.size(); ++s) peer_half(s, half, L, T);
+            home().exchange.send(half, r, T);
+            if (n_cards() == 1) peers_half(home(), half, L, T);   // (else run_chunks', once the rows are out)
         }
         mlp_down(L.down, T);
-        if (n_held > 0) share(*this, 0, L, r, lsum, T);
+        if (n_held > 0) share(*this, L, r, lsum, T);
         return;
     }
     if (ram.split(li) && !chunk) ram.publish(li, ids, lat, T);   // (the CPU's experts beside the shared one)
@@ -293,8 +308,8 @@ void Engine::moe_end(const Layer& L, int li, int T) {
     const Geometry& g = m->g;
     const int LT = (int) g.n_latent;
     if (shared(li)) {
-        if (by_flags) exchange.add(lsum, n_held > 0, T);
-        else exchange.collect(half, lsum, n_held > 0, T);
+        if (by_flags) home().exchange.add(lsum, n_held > 0, T);
+        else home().exchange.collect(half, lsum, n_held > 0, T);
     }
     nck::k_rms<<<T, nck::kThreads, 0, st>>>(lsum, L.routed_norm, lsum, LT, g.eps);
     check("routed_norm");
@@ -302,62 +317,58 @@ void Engine::moe_end(const Layer& L, int li, int T) {
     mm(L.latent_up, o2, T);
 }
 
-int Engine::first_half(int T) const { return expert_split() && T >= kHalvesFrom ? (T + 1) / 2 : T; }
-
-void Engine::share(Card& c, int s, const Layer& L, const lamina::core::ExpertRows& r, float* sum, int T) {
+void Engine::share(Card& c, const Layer& L, const lamina::core::ExpertRows& r, float* sum, int T) {
     if (T > kMaxT && use_mmq) {
-        share_chunk(c, s, L, r, sum, T);
+        share_chunk(c, L, r, sum, T);
         return;
     }
     const size_t Kp = (size_t) m->g.top_k, LT = (size_t) m->g.n_latent;
     for (int r0 = 0; r0 < T; r0 += kMaxT)
-        share_rows(c, s, L, {r.ids + (size_t) r0 * Kp, r.wts + (size_t) r0 * Kp, r.x + (size_t) r0 * LT},
+        share_rows(c, L, {r.ids + (size_t) r0 * Kp, r.wts + (size_t) r0 * Kp, r.x + (size_t) r0 * LT},
                    sum + (size_t) r0 * LT, std::min(kMaxT, T - r0));
 }
 
-void Engine::share_rows(Card& c, int s, const Layer& L, const lamina::core::ExpertRows& r, float* sum, int T) {
+void Engine::share_rows(Card& c, const Layer& L, const lamina::core::ExpertRows& r, float* sum, int T) {
     const int Kp = (int) m->g.top_k, LT = (int) m->g.n_latent, n_ent = T * Kp;
     c.pr.quant(r.x, LT, T, c.st);
-    group(c, L, r.ids, n_ent, c.slot, L.shares[(size_t) s]);
+    group(c, L, r.ids, n_ent, c.slot, L.shares[(size_t) c.share_at]);
     grouped(c, L, c.grp_ptr, n_ent, c.erows);
     K::k_held_sum<<<dim3(nck::blocks(LT), T), nck::kThreads, 0, c.st>>>(c.erows, r.wts, r.ids, c.slot, sum, Kp, LT,
                                                                         nullptr);
     check("a share's rows");
 }
 
-void Engine::share_chunk(Card& c, int s, const Layer& L, const lamina::core::ExpertRows& r, float* sum, int T) {
+void Engine::share_chunk(Card& c, const Layer& L, const lamina::core::ExpertRows& r, float* sum, int T) {
     const int Kp = (int) m->g.top_k, LT = (int) m->g.n_latent, n_ent = T * Kp;
     // the entries sorted by the expert's place here, those of other cards' experts last (no product reads them)
     K::ram_lookup(r.ids, n_ent, c.place, c.ent_place, c.st);
     CK(K::sort_entries(c.ent_place, n_ent, Kp, c.n_held + 1, c.rcnt, c.rcur, c.rbounds, c.rmax, c.ent_dst, c.ent_tok,
                        c.rinv, c.st));
-    const MMQ::Product up = up_product(c, L, L.shares[(size_t) s], c.n_held, r.x, T);
+    const MMQ::Product up = up_product(c, L, L.shares[(size_t) c.share_at], c.n_held, r.x, T);
     c.pr.mctx->run_all(up, c.n_held, nullptr, down_product(c, L), activation(c, L, c.rbounds + c.n_held), c.st);
     K::k_held_sum<<<dim3(nck::blocks(LT), T), nck::kThreads, 0, c.st>>>(c.erows, r.wts, r.ids, c.slot, sum, Kp, LT,
                                                                         c.rinv);
     check("a share's chunk");
 }
 
-void Engine::peer_window(int s, int T) {
-    ExpertCard& c = peers[(size_t) s - 1];
-    const lamina::core::OnDevice on(c.dev);
-    lamina::core::graph_launch(c.st, c.gx[0][0][T], [&] {
-        for (size_t li = 0; li < m->layers.size(); ++li) {
-            if (!m->g.moe((int64_t) li)) continue;
-            exchange.take(s, c.in[0], T);
-            share(c, s, m->layers[li], c.in[0], c.sum[0], T);
-            exchange.answer(s, c.sum[0], T);
-        }
-    });
-    (void) cudaStreamQuery(c.st);   // (submitted now)
+void Engine::peer_window(int p, int T) {
+    const Peer& c = home().peers[(size_t) p];
+    for (int li = m->stages.begin(cur); li < m->stages.end[(size_t) cur]; ++li) {
+        if (!m->g.moe(li)) continue;
+        home().exchange.take(p + 1, c.in[0], T);
+        share(*c.on, m->layers[(size_t) li], c.in[0], c.sum[0], T);
+        home().exchange.answer(p + 1, c.sum[0], T);
+    }
 }
 
-void Engine::peer_half(int s, int h, const Layer& L, int T) {
-    ExpertCard& c = peers[(size_t) s - 1];
-    const lamina::core::OnDevice on(c.dev);
-    exchange.receive(s, h, c.in[h], T);
-    share(c, s, L, c.in[h], c.sum[h], T);
-    exchange.reply(s, h, c.sum[h], T);
+void Engine::peers_half(Home& at, int h, const Layer& L, int T) {
+    for (int p = 0; p < (int) at.peers.size(); ++p) {
+        const Peer& c = at.peers[(size_t) p];
+        const lamina::core::OnDevice on(c.on->dev);
+        at.exchange.receive(p + 1, h, c.in[h], T);
+        share(*c.on, L, c.in[h], c.sum[h], T);
+        at.exchange.reply(p + 1, h, c.sum[h], T);
+    }
 }
 
 void Engine::head(const float* rows, int n) {
@@ -456,9 +467,24 @@ struct Pass {
     nck::HcWrite pend;   // the last part's write, applied with the next part's read
 };
 
+/// A stage's way through the chunks (Engine::run_chunks): the chunks it took up, has the streams of and is through
+/// with, the halves of the one it is at
+struct StageRun {
+    struct Half {
+        Pass pass;
+        int steps = 0;         // up to the next layer whose experts other cards compute, each
+        bool served = false;   // they have been given the last step's rows
+        bool done = false;
+    };
+    int64_t begun = 0, taken = 0, ended = 0;
+    Half half[kHalves];
+};
+
 void Engine::part_body(int T, int heads) {
+    if (by_flags && cur > 0) homes[(size_t) cur - 1].hand.take(hs, T);
     Pass p;
     (void) advance(p, T, heads, false);
+    if (by_flags && !last_card()) home().hand.post(hs, T);
 }
 
 bool Engine::advance(Pass& p, int T, int heads, bool pause) {
@@ -510,37 +536,177 @@ bool Engine::advance(Pass& p, int T, int heads, bool pause) {
     return true;
 }
 
-void Engine::forward_halves(int T, int heads) {
-    const Geometry& g = m->g;
-    const int first = first_half(T), rows[2] = {first, T - first};
-    const struct {   // as allocated: every row's
-        float *hs, *o, *hfin, *lsum, *lat, *ewts;
-        int32_t *ids, *pos0, *d_map;
-    } whole{hs, o, hfin, lsum, lat, ewts, ids, pos0, d_map};
-    const int64_t at = pos;
-    const auto take = [&](int h) {   // half h's part of what a paused pass keeps, and its position
-        const size_t r0 = h == 0 ? 0 : (size_t) first, N = (size_t) g.n_embd;
-        hs = whole.hs + r0 * g.hc * N;
-        o = whole.o + r0 * N;
-        hfin = whole.hfin + r0 * N;
-        lsum = whole.lsum + r0 * g.n_latent;
-        lat = whole.lat + r0 * g.n_latent;
-        ids = whole.ids + r0 * g.top_k;
-        ewts = whole.ewts + r0 * g.top_k;
-        d_map = whole.d_map == nullptr ? nullptr : whole.d_map + r0;
-        pos0 = h == 0 ? whole.pos0 : half_pos0;
-        pos = at + (int64_t) r0;
-        half = h;
+/// The current card's rows of half h of a chunk (its first `r0` rows left out) in place of the whole chunk's, for what
+/// a paused pass keeps, and their position, as long as this lives
+struct Engine::HalfRows {
+    Engine& e;
+    float *hs, *o, *hfin, *lsum, *lat, *ewts;
+    int32_t *ids, *pos0, *d_map;
+    int64_t pos;
+
+    HalfRows(Engine& en, const Chunk& c, int h, int r0)
+        : e(en), hs(en.hs), o(en.o), hfin(en.hfin), lsum(en.lsum), lat(en.lat), ewts(en.ewts), ids(en.ids),
+          pos0(en.pos0), d_map(en.d_map), pos(en.pos) {
+        const Geometry& g = e.m->g;
+        const size_t r = (size_t) r0, N = (size_t) g.n_embd;
+        e.hs += r * g.hc * N;
+        e.o += r * N;
+        e.hfin += r * N;
+        e.lsum += r * g.n_latent;
+        e.lat += r * g.n_latent;
+        e.ids += r * g.top_k;
+        e.ewts += r * g.top_k;
+        if (e.d_map != nullptr) e.d_map += r;
+        if (h > 0) e.pos0 = e.half_pos0;
+        e.pos = c.at + r0;
+        e.half = h;
+    }
+    ~HalfRows() {
+        e.hs = hs;
+        e.o = o;
+        e.hfin = hfin;
+        e.lsum = lsum;
+        e.lat = lat;
+        e.ewts = ewts;
+        e.ids = ids;
+        e.pos0 = pos0;
+        e.d_map = d_map;
+        e.pos = pos;
+    }
+    HalfRows(const HalfRows&) = delete;
+    HalfRows& operator=(const HalfRows&) = delete;
+};
+
+bool Engine::advance_half(Pass& p, const Chunk& c, int h) {
+    const int rows = half_rows(c, h), r0 = h == 0 ? 0 : c.T - rows;
+    const HalfRows view(*this, c, h, r0);
+    lamina::core::StageHand* const from = cur > 0 ? &homes[(size_t) cur - 1].hand : nullptr;
+    if (p.li < 0) {
+        if (!last_card()) home().hand.clear(h);
+        if (from != nullptr) from->receive(h, hs, rows);
+    }
+    if (!advance(p, rows, r0 + rows == c.T ? c.heads : 0, true)) return false;
+    if (!last_card()) home().hand.send(h, hs, rows);
+    if (from != nullptr) from->through(h, last_card() ? st : home().hand.out());
+    return true;
+}
+
+int Engine::half_rows(const Chunk& c, int h) const {
+    const int first = first_half(c.T);
+    return h == 0 ? first : c.T - first;
+}
+
+bool Engine::ask_peers(int s, StageRun& f, const Chunk& c) {
+    for (int h = 0; h < kHalves; ++h) {
+        StageRun::Half& at = f.half[h];
+        if (!at.pass.away || at.served || !homes[(size_t) s].exchange.rows_out(h)) continue;
+        peers_half(homes[(size_t) s], h, m->layers[(size_t) at.pass.li], half_rows(c, h));
+        at.served = true;
+        return true;
+    }
+    return false;
+}
+
+int Engine::next_half(int s, const StageRun& f) const {
+    const bool alone = n_cards() == 1;
+    for (int h = kHalves - 1; h >= 0; --h) {   // (the half behind first; it stays behind: the states' order)
+        const StageRun::Half& at = f.half[h];
+        if (at.done || (h > 0 && !f.half[0].done && f.half[0].steps <= at.steps)) continue;
+        if (alone || (at.steps == 0 ? s == 0 || homes[(size_t) s - 1].hand.rows_out(h)
+                                    : at.served && homes[(size_t) s].exchange.sums_in(h)))
+            return h;
+    }
+    return -1;
+}
+
+bool Engine::owes_no_answer(int s) const {
+    const int gpu = m->stages.dev[(size_t) s];
+    for (const Home& h : homes)
+        for (size_t p = 0; p < h.peers.size(); ++p)
+            if (h.peers[p].on->dev == gpu && !h.exchange.answered((int) p + 1)) return false;
+    return true;
+}
+
+void Engine::enter_chunk(StageRun& f, const Chunk& c) {
+    if (!last_card() && f.begun > 0) keep_states((int) ((f.begun - 1) % n_cards()), false);
+    for (int h = 0; h < kHalves; ++h) {
+        f.half[h] = {};
+        f.half[h].done = half_rows(c, h) == 0;
+    }
+    ++f.begun;
+}
+
+bool Engine::step_half(StageRun& f, const Chunk& c, int h) {
+    StageRun::Half& at = f.half[h];
+    at.served = false;
+    at.done = advance_half(at.pass, c, h);
+    ++at.steps;
+    const auto each = [&](auto what) { return std::all_of(std::begin(f.half), std::end(f.half), what); };
+    if (each([](const StageRun::Half& i) { return i.steps > 0 || i.done; })) f.taken = f.begun;
+    return each([](const StageRun::Half& i) { return i.done; });
+}
+
+bool Engine::land_chunk(const std::vector<StageRun>& stages, int slot_, const Chunk& c,
+                        const std::function<bool(const Chunk&)>& land) {
+    const int before = n_cards() - 1;   // the stages that may be at a later chunk
+    for (int s = 0; s < before; ++s)
+        homes[(size_t) s].landed = stages[(size_t) s].begun > stages.back().ended ? slot_ : -1;
+    const bool on = land(c);
+    for (int s = 0; s < before; ++s) {
+        const int from = std::exchange(homes[(size_t) s].landed, -1);
+        if (on || from < 0) continue;
+        use_card(s);
+        keep_states(from, true);
+    }
+    return on;
+}
+
+void Engine::run_chunks(const std::function<bool(Chunk&)>& next, const std::function<void(const Chunk&)>& enter,
+                        const std::function<bool(const Chunk&)>& land) {
+    const int S = n_cards();
+    std::vector<StageRun> stages((size_t) S);
+    std::vector<Chunk> chunks((size_t) S);   // those under way, by number
+    by_flags = false;
+    bool more = true, on = true;
+    // stage s may take up its next chunk: the stage before is through with it, the one after has the streams of the
+    // chunk before (their pinned memory is free)
+    const auto enters = [&](int s) {
+        const StageRun& f = stages[(size_t) s];
+        if (s == 0 ? !more : stages[(size_t) s - 1].ended == f.begun) return false;
+        return s + 1 == S || stages[(size_t) s + 1].taken == f.begun;
     };
-    Pass pass[2];
-    bool done[2] = {false, rows[1] == 0};
-    while (!done[0] || !done[1])
-        for (int h = 0; h < 2; ++h) {
-            if (done[h]) continue;
-            take(h);
-            done[h] = advance(pass[h], rows[h], h == 1 || rows[1] == 0 ? heads : 0, true);
+    // what stage s can queue now, queued: false: nothing
+    const auto runs = [&](int s) {
+        StageRun& f = stages[(size_t) s];
+        if (f.begun == f.ended) {
+            Chunk& c = chunks[(size_t) (f.begun % S)];
+            if (!enters(s) || (s == 0 && !(more = next(c)))) return false;
+            use_card(s);
+            enter_chunk(f, c);
+            enter(c);
+            return true;
         }
-    take(0);
+        const int n = (int) (f.ended % S);
+        const Chunk& c = chunks[(size_t) n];
+        if (S > 1 && ask_peers(s, f, c)) return true;
+        const int h = next_half(s, f);
+        if (h < 0 || (S > 1 && !owes_no_answer(s))) return false;
+        use_card(s);
+        if (!step_half(f, c, h)) return true;
+        ++f.ended;
+        if (s + 1 == S) on = land_chunk(stages, n, c, land);
+        return true;
+    };
+    const auto under_way = [&] {
+        return more ||
+               std::any_of(stages.begin(), stages.end(), [&](const StageRun& f) { return f.ended < stages[0].begun; });
+    };
+    while (on && under_way()) {
+        bool any = false;
+        for (int s = S - 1; on && s >= 0; --s) any = runs(s) || any;
+        if (!any) lamina::core::poll_pause();
+    }
+    use_card(S - 1);
 }
 
 void Engine::picture_rows(float* rows, int T) {
@@ -558,20 +724,47 @@ void Engine::forward_part(int T, int heads) {
     part_body(T, heads);
 }
 
+void Engine::forward_graphs(int T) {
+    by_flags = true;
+    const auto own = [&]() -> cudaGraphExec_t& { return gx[verifying ? 1 : 0][picks(T) ? 1 : 0][T]; };
+    // every graph captured before any runs: a kernel's load waits for the card's running ones, and one of those that
+    // waits for another card would never end
+    each_card([&](int) {
+        for (int p = 0; p < (int) home().peers.size(); ++p) {
+            Peer& c = home().peers[(size_t) p];
+            const lamina::core::OnDevice on(c.on->dev);
+            if (c.gx[T] == nullptr) c.gx[T] = lamina::core::graph_capture(c.on->st, [&] { peer_window(p, T); });
+        }
+        if (own() == nullptr) own() = lamina::core::graph_capture(st, [&] { part_body(T, T); });
+    });
+    each_card([&](int) {
+        for (const Peer& c : home().peers) {   // (first: the stage's part waits for them)
+            const lamina::core::OnDevice on(c.on->dev);
+            CK(cudaGraphLaunch(c.gx[T], c.on->st));
+            (void) cudaStreamQuery(c.on->st);   // (submitted now)
+        }
+        CK(cudaGraphLaunch(own(), st));
+        (void) cudaStreamQuery(st);
+    });
+}
+
 void Engine::forward(int T, int heads, bool verify) {
     verifying = verify;
-    by_flags = expert_split() && graphed(T, heads);
-    if (expert_split() && !by_flags) {
-        forward_halves(T, heads);
-        verifying = false;
-        return;
-    }
-    for (int s = 1; s <= (int) peers.size(); ++s) peer_window(s, T);   // (first: this card's part waits for them)
-    for (int s = 0; s < n_cards(); ++s) {
-        use_card(s);
-        forward_part(T, heads);
-        if (s + 1 < n_cards()) hand(s + 1, T);
-    }
+    if (expert_split() && graphed(T, heads)) forward_graphs(T);
+    else if (expert_split()) {
+        bool given = false;
+        run_chunks(
+            [&](Chunk& c) {
+                c = {pos, T, heads};
+                return !std::exchange(given, true);
+            },
+            [](const Chunk&) {}, [](const Chunk&) { return true; });
+    } else
+        for (int s = 0; s < n_cards(); ++s) {
+            use_card(s);
+            forward_part(T, heads);
+            if (s + 1 < n_cards()) hand(s + 1, T);
+        }
     verifying = false;
 }
 

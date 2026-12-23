@@ -30,8 +30,6 @@ namespace {
 /// ids are not ordered by frequency as closely as Qwen's (an English text holds about 6% of its tokens past 131,072,
 /// a few in most 32), a text in another script about half
 constexpr int kDraftVocabOutside = 4;
-constexpr uint64_t kCardSlack = 256ull << 20;   // a card's VRAM past what card_bytes counts (MMQ's pool, the scratch
-                                                // of a fixed size, the allocations' rounding)
 
 /// The widest rows a forward's buffers take, by the geometry (before the layers load too)
 struct Widths {
@@ -177,16 +175,20 @@ uint64_t Engine::card_bytes(const Model& m, int rows, int64_t ncells, bool split
     return c.bytes + partials(m.g) * (m.g.head_dim + 2) * sizeof(float) + kCardSlack;
 }
 
-template <class Take> void Engine::peer_buffers(ExpertCard& c, int T, Take& take) {
+template <class Take> void Engine::peer_buffers(Peer& p, int T, Take& take) {
+    const size_t t = (size_t) T, ne = t * (size_t) m->g.top_k, LT = (size_t) m->g.n_latent;
+    for (int h = 0; h < kHalves; ++h) {
+        take(p.in[h].ids, ne);
+        take(p.in[h].wts, ne);
+        take(p.in[h].x, t * LT);
+        take(p.sum[h], t * LT);
+    }
+}
+
+template <class Take> void Engine::server_buffers(Card& c, int T, Take& take) {
     const Geometry& g = m->g;
     const Widths w = widths(g);
-    const size_t t = (size_t) T, Kp = (size_t) g.top_k, ne = t * Kp, LT = (size_t) g.n_latent, E = (size_t) g.n_expert;
-    for (size_t h = 0; h < std::size(c.in); ++h) {
-        take(c.in[h].ids, ne);
-        take(c.in[h].wts, ne);
-        take(c.in[h].x, t * LT);
-        take(c.sum[h], t * LT);
-    }
+    const size_t Kp = (size_t) g.top_k, ne = (size_t) T * Kp, LT = (size_t) g.n_latent, E = (size_t) g.n_expert;
     take(c.erows, ne * LT);
     for (int32_t** b : {&c.ent_dst, &c.ent_tok}) take(*b, ne);
     // a window's: its groups, their input and scratch
@@ -211,50 +213,82 @@ template <class Take> void Engine::peer_buffers(ExpertCard& c, int T, Take& take
     take(c.mq_hq, expert_image_bytes(g, T));
 }
 
-uint64_t Engine::peer_bytes(const Model& m, int rows) {
+uint64_t Engine::service_bytes(const Model& m, int rows) {
     Engine probe;
     probe.m = &m;
     probe.use_mmq = rows > kMaxT && MMQ::built();
     lamina::core::CountBytes c;
-    ExpertCard peer;
-    probe.peer_buffers(peer, pass_rows(rows, true), c);
-    return c.bytes + kCardSlack;
+    Card card;
+    probe.server_buffers(card, pass_rows(rows, true), c);
+    return c.bytes;
 }
 
-void Engine::start_peers(int rows) {
-    const Geometry& g = m->g;
-    const auto places = [&](Card& c, int s) {   // where card s holds its share, c.n_held experts a layer
-        c.n_held = (int) lamina::core::experts_of(m->expert_card, s).size();
-        const std::vector<int32_t> slots = lamina::core::expert_places_on(m->expert_card, s, -1),
-                                   at = lamina::core::expert_places_on(m->expert_card, s, c.n_held);
-        CK(cudaMemcpyAsync(c.slot, slots.data(), slots.size() * sizeof(int32_t), cudaMemcpyHostToDevice, c.st));
-        CK(cudaMemcpyAsync(c.place, at.data(), at.size() * sizeof(int32_t), cudaMemcpyHostToDevice, c.st));
-        CK(cudaStreamSynchronize(c.st));
-    };
-    slot = dzero<int32_t>((size_t) g.n_expert);
-    place = dzero<int32_t>((size_t) g.n_expert);
-    ent_place = dzero<int32_t>((size_t) rows * g.top_k);
-    half_pos0 = dzero<int32_t>((size_t) rows + 1);
-    half_stage.alloc(rows);
-    places(*this, 0);
-    std::vector<cudaStream_t> streams{st};
-    for (size_t s = 1; s < m->expert_devs.size(); ++s) {
-        ExpertCard& c = peers[s - 1];
-        c.dev = m->expert_devs[s];
-        const lamina::core::OnDevice on(c.dev);
-        c.st = lamina::core::stream_new();
-        lamina::core::AllocZero alloc;
-        peer_buffers(c, rows, alloc);
-        c.pr.window = kMaxT;
-        c.pr.use_mmq = use_mmq;
-        if (use_mmq) {
-            c.pr.mctx = std::make_unique<MMQ::Context>();
-            MMQ::iota(c.ident, c.ident_rows, c.st);
-        }
-        places(c, (int) s);
-        streams.push_back(c.st);
+uint64_t Engine::request_bytes(const Model& m, int rows) {
+    Engine probe;
+    probe.m = &m;
+    lamina::core::CountBytes c;
+    Peer peer;
+    probe.peer_buffers(peer, pass_rows(rows, true), c);
+    return c.bytes;
+}
+
+void Engine::expert_places(Card& c, int gpu) {
+    c.share_at = m->expert_place(gpu);
+    c.n_held = (int) lamina::core::experts_of(m->expert_card, c.share_at).size();
+    const std::vector<int32_t> slots = lamina::core::expert_places_on(m->expert_card, c.share_at, -1),
+                               at = lamina::core::expert_places_on(m->expert_card, c.share_at, c.n_held);
+    CK(cudaMemcpyAsync(c.slot, slots.data(), slots.size() * sizeof(int32_t), cudaMemcpyHostToDevice, c.st));
+    CK(cudaMemcpyAsync(c.place, at.data(), at.size() * sizeof(int32_t), cudaMemcpyHostToDevice, c.st));
+    CK(cudaStreamSynchronize(c.st));
+}
+
+Card& Engine::server(int gpu, int rows) {
+    servers.resize(m->expert_devs.size());
+    std::unique_ptr<Card>& c = servers[(size_t) m->expert_place(gpu)];
+    if (c != nullptr) return *c;
+    c = std::make_unique<Card>();
+    c->dev = gpu;
+    c->st = lamina::core::stream_new();
+    lamina::core::AllocZero alloc;
+    server_buffers(*c, rows, alloc);
+    c->pr.window = kMaxT;
+    c->pr.use_mmq = use_mmq;
+    if (use_mmq) {
+        c->pr.mctx = std::make_unique<MMQ::Context>();
+        MMQ::iota(c->ident, c->ident_rows, c->st);
     }
-    exchange.start(m->expert_devs, streams, (int) g.n_latent, (int) g.top_k, kMaxT, rows);
+    expert_places(*c, gpu);
+    return *c;
+}
+
+void Engine::start_homes(int rows) {
+    const Geometry& g = m->g;
+    std::vector<cudaStream_t> stage_st;
+    each_card([&](int) {
+        slot = dzero<int32_t>((size_t) g.n_expert);
+        place = dzero<int32_t>((size_t) g.n_expert);
+        ent_place = dzero<int32_t>((size_t) rows * g.top_k);
+        half_pos0 = dzero<int32_t>((size_t) rows + 1);
+        half_stage.alloc(rows);
+        expert_places(*this, dev);
+        stage_st.push_back(st);
+        std::vector<int> devs{dev};
+        std::vector<cudaStream_t> streams{st};
+        for (const int d : m->expert_devs) {
+            if (d == dev) continue;
+            const lamina::core::OnDevice on(d);
+            Peer& p = home().peers.emplace_back();
+            p.on = &server(d, rows);
+            lamina::core::AllocZero alloc;
+            peer_buffers(p, rows, alloc);
+            devs.push_back(d);
+            streams.push_back(p.on->st);
+        }
+        home().exchange.start(devs, streams, (int) g.n_latent, (int) g.top_k, kMaxT, rows);
+    });
+    for (int s = 0; s + 1 < n_cards(); ++s)
+        homes[(size_t) s].hand.start(m->stages.dev[(size_t) s], stage_st[(size_t) s], m->stages.dev[(size_t) s + 1],
+                                     stage_st[(size_t) s + 1], (int) (g.hc * g.n_embd), kMaxT, rows);
 }
 
 void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<uint64_t>& reserve) {
@@ -268,7 +302,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         for (int s = 1; s < S; ++s) cards[(size_t) s].dev = m->stages.dev[(size_t) s];
     }
     tmax = std::max(kMaxT, prefill);
-    peers.resize(m->expert_devs.empty() ? 0 : m->expert_devs.size() - 1);
+    homes = std::vector<Home>(m->expert_devs.empty() ? 0 : (size_t) S);
     const int pass = pass_rows(tmax, expert_split());
     use_mmq = tmax > kMaxT && MMQ::built();
     const Widths w = widths(g);
@@ -324,7 +358,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
     if (mtp()) keep.back() += mtp_buffer_bytes(g.n_embd, tmax);
     for (size_t li = slots; li < m->layers.size(); ++li)
         if (!m->layers[li].attn) keep[(size_t) m->stages.of((int64_t) li)] += gdp_window_bytes(g);
-    if (expert_split()) start_peers(pass);
+    if (expert_split()) start_homes(pass);
     if (max_ctx <= 0) max_ctx = fitting_context(*this, keep);
     ctx = std::max<int64_t>(kCellGrain, (std::min(max_ctx, g.n_ctx) + kCellGrain - 1) / kCellGrain * kCellGrain);
     score_rows = held_score_rows(pass);
@@ -339,6 +373,10 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
     // verify windows' inputs
     cells.resize(m->layers.size() + (mtp() ? 1 : 0));
     states.resize(m->layers.size());
+    const auto state_new = [&] {
+        return GdpState{dzero<float>((size_t) g.ssm_heads * g.ssm_state * g.ssm_v()),
+                        dzero<float>((size_t) (g.ssm_conv - 1) * g.ssm_channels())};
+    };
     wins.resize(m->layers.size());
     for (size_t li = 0; li < cells.size(); ++li) {
         use_card(cells_card(li));
@@ -350,11 +388,16 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
             c.ik = dzero<__half>((size_t) ctx * g.idx_dim);
             continue;
         }
-        GdpState& s = states[li];
-        s.s = dzero<float>((size_t) g.ssm_heads * g.ssm_state * g.ssm_v());
-        s.conv = dzero<float>((size_t) (g.ssm_conv - 1) * g.ssm_channels());
+        states[li] = state_new();
         const size_t count = gdp_window_bytes(g) / sizeof(float);
         wins[li] = gdp_window(g, li < slots ? static_cast<float*>(mq_hq) + li * count : dzero<float>(count));
+    }
+    for (int s = 0; expert_split() && s + 1 < S; ++s) {
+        use_card(s);
+        home().kept.assign((size_t) S, std::vector<GdpState>(states.size()));
+        for (std::vector<GdpState>& k : home().kept)
+            for (int li = m->stages.begin(s); li < m->stages.end[(size_t) s]; ++li)
+                if (states[(size_t) li].s != nullptr) k[(size_t) li] = state_new();
     }
     each_card([&](int s) {   // pictures' row maps on the cards that embed tokens: the first, the last's MTP block
         if (!vision || (s != 0 && !(mtp() && s == n_cards() - 1))) return;
@@ -373,16 +416,19 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
     }
     use_card(S - 1);
     std::vector<uint64_t> fr = free_vram();   // (every card's work done)
-    for (const ExpertCard& c : peers) {
-        const lamina::core::OnDevice on(c.dev);
+    std::vector<int> on_devs = m->stages.dev;
+    for (const int d : m->expert_devs) {
+        if (std::find(on_devs.begin(), on_devs.end(), d) != on_devs.end()) continue;
+        const lamina::core::OnDevice on(d);
         size_t left = 0, tot = 0;
         CK(cudaDeviceSynchronize());
         CK(lamina::core::device_mem_info(&left, &tot));
+        on_devs.push_back(d);
         fr.push_back(left);
     }
     for (size_t s = 0; fr.size() > 1 && s < fr.size(); ++s)
-        std::fprintf(stderr, "lamina: GPU %d: %.2f GiB free\n", m->devs()[s], (double) fr[s] / lamina::kGiB);
-    if (S > 1) {
+        std::fprintf(stderr, "lamina: GPU %d: %.2f GiB free\n", on_devs[s], (double) fr[s] / lamina::kGiB);
+    if (S > 1 && !expert_split()) {
         std::vector<std::pair<int, int>> crossings;   // (the hand-offs' peer copies: the pairs' access by --p2p)
         for (int s = 0; s + 1 < S; ++s)
             crossings.emplace_back(m->stages.dev[(size_t) s], m->stages.dev[(size_t) s + 1]);
@@ -410,34 +456,75 @@ void Engine::reset() {
     if (mtp()) CK(cudaMemsetAsync(hpend, 0, (size_t) g.n_embd * sizeof(float), st));   // (row 0 reads zeros)
 }
 
+void Engine::picture_map(int64_t at, int T) {
+    map_on = false;
+    if (img == nullptr || img->pictures.empty() || h_map == nullptr) return;
+    CK(cudaStreamSynchronize(st));   // (h_map's last copy read, d_img's last forward done)
+    if (!img_held) {
+        if (img->rows.size() > img_cap) {
+            if (d_img != nullptr) CK(lamina::core::dfree(d_img));
+            img_cap = img->rows.size();
+            d_img = lamina::core::dalloc<float>(img_cap);
+        }
+        CK(cudaMemcpyAsync(d_img, img->rows.data(), img->rows.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+        img_held = true;
+    }
+    for (int t = 0; t < T; ++t) {
+        h_map[t] = img->row(at + t);
+        map_on = map_on || h_map[t] >= 0;
+    }
+    if (map_on) CK(cudaMemcpyAsync(d_map, h_map, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+}
+
 void Engine::stage_pictures(int T) {
-    each_card([&](int) {
-        map_on = false;
-        if (img == nullptr || img->pictures.empty() || h_map == nullptr) return;
-        CK(cudaStreamSynchronize(st));   // (h_map's last copy read, d_img's last forward done)
-        if (!img_held) {
-            if (img->rows.size() > img_cap) {
-                if (d_img != nullptr) CK(lamina::core::dfree(d_img));
-                img_cap = img->rows.size();
-                d_img = lamina::core::dalloc<float>(img_cap);
-            }
-            CK(cudaMemcpyAsync(d_img, img->rows.data(), img->rows.size() * sizeof(float), cudaMemcpyHostToDevice, st));
-            img_held = true;
-        }
-        for (int t = 0; t < T; ++t) {
-            h_map[t] = img->row(pos + t);
-            map_on = map_on || h_map[t] >= 0;
-        }
-        if (map_on) CK(cudaMemcpyAsync(d_map, h_map, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st));
-    });
+    each_card([&](int) { picture_map(pos, T); });
+}
+
+void Engine::keep_states(int slot_, bool back) {
+    const Geometry& g = m->g;
+    const size_t rec = (size_t) g.ssm_heads * g.ssm_state * g.ssm_v() * sizeof(float),
+                 conv = (size_t) (g.ssm_conv - 1) * g.ssm_channels() * sizeof(float);
+    for (int li = m->stages.begin(cur); li < m->stages.end[(size_t) cur]; ++li) {
+        const GdpState &now = states[(size_t) li], &then = home().kept[(size_t) slot_][(size_t) li];
+        if (now.s == nullptr) continue;
+        const GdpState &to = back ? now : then, &from = back ? then : now;
+        K::exchange_copy(to.s, from.s, rec, st);
+        K::exchange_copy(to.conv, from.conv, conv, st);
+    }
+}
+
+int64_t Engine::feed_split(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk) {
+    const int64_t from = pos;
+    int64_t begun = 0, done = 0;
+    run_chunks(
+        [&](Chunk& c) {
+            if (begun == n) return false;
+            c.at = from + begun;
+            c.T = (int) std::min<int64_t>(tmax, n - begun);
+            begun += c.T;
+            c.heads = begun == n ? 1 : 0;
+            return true;
+        },
+        [&](const Chunk& c) {
+            put_rows(toks + (c.at - from), c.at, c.T);
+            picture_map(c.at, c.T);
+        },
+        [&](const Chunk& c) {
+            if (mtp()) mtp_after(c.T);
+            seq.insert(seq.end(), toks + done, toks + done + c.T);
+            advance(c.T);
+            done += c.T;
+            return !on_chunk || on_chunk(done);
+        });
+    return done;
 }
 
 int64_t Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk) {
     mtp_settle();
     each_card([&](int) { img_held = false; });
     ram.begin_feed((n + tmax - 1) / tmax);
-    int64_t done = 0;
-    while (done < n) {
+    int64_t done = expert_split() ? feed_split(toks, n, on_chunk) : 0;
+    while (!expert_split() && done < n) {
         const int T = (int) std::min<int64_t>(tmax, n - done);
         put_tokens(toks + done, T);
         stage_pictures(T);
@@ -578,8 +665,10 @@ uint8_t* Engine::states_copy(uint8_t* host, bool to_host) {
     for (size_t li = 0; li < states.size(); ++li) {
         if (states[li].s == nullptr) continue;
         use_card(m->stages.of((int64_t) li));
-        copy(states[li].s, rec);
-        copy(states[li].conv, conv);
+        const int slot_ = expert_split() ? home().landed : -1;
+        const GdpState& at = slot_ < 0 ? states[li] : home().kept[(size_t) slot_][li];
+        copy(at.s, rec);
+        copy(at.conv, conv);
     }
     use_card(n_cards() - 1);
     if (mtp()) copy(hpend, (size_t) g.n_embd * sizeof(float));

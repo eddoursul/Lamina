@@ -1105,8 +1105,19 @@ int main() {
               out.find("  VRAM: every layer on GPU 1 (") != std::string::npos &&
               out.find("each layer's 512 experts over its GPUs: ") != std::string::npos &&
               out.find("  context: about ") != std::string::npos && st.empty());
-        out = report(shared, {"--expert-split", "1", "--layer-split", "3,3"}, st);
-        CHECK(st.size() == 1 && st[0] == "--expert-split 1 takes no --layer-split");
+        out = report(shared, {"--expert-split", "1", "--layer-split", "4,2"}, st);   // (the first card's: the last
+                                                                                     // ones)
+        CHECK(out.find("  VRAM: layers 0-1 on GPU 0 (") != std::string::npos &&
+              out.find(", layers 2-5 on GPU 1 (") != std::string::npos && st.empty());
+        out = report(shared, {"--expert-split", "1", "--layer-split", "6,0"}, st);
+        CHECK(out.find("  VRAM: every layer on GPU 1 (") != std::string::npos && st.empty());
+        for (const auto& [counts, refusal] :
+             {std::pair<const char*, const char*>{"3,2", "--layer-split: the counts add up to 5"},
+              {"6", "--layer-split takes a layer count for every GPU (2)"},
+              {"0,6", "--layer-split with --expert-split 1: a layer or more on the first GPU"}}) {
+            out = report(shared, {"--expert-split", "1", "--layer-split", counts}, st);
+            CHECK(st.size() == 1 && st[0].find(refusal) == 0);
+        }
         out = report(shared, {"--expert-split", "1", "--max-context", "1000000000"}, st);
         CHECK(st.size() == 1 && st[0].find("--max-context 1000000000 is past the about ") == 0);
         shared.layer_expert_bytes.assign(6, 14ull << 30);

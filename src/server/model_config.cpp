@@ -649,8 +649,9 @@ constexpr double kGemma4RamBesideGiB = 2.4;
 // NemoChonk's shared prompt workspace, other row buffers, attention partials and CUDA context, with a margin.
 constexpr double kNemoChonkBesideGiB = 2.0;
 constexpr double kNemoChonkRamBesideGiB = 3.1;   // (with experts in RAM, its chunks of 4,096 rows)
-// ... in an expert split, its chunks of 2,048 rows: the first card's, and another's
-constexpr double kNemoChonkFirstBesideGiB = 1.8, kNemoChonkPeerBesideGiB = 1.6;
+// ... in an expert split, its chunks of 2,048 rows: a card's, what one that runs layers has besides, and a card's
+// buffers for each other one whose layers' experts it computes
+constexpr double kNemoChonkPeerBesideGiB = 1.47, kNemoChonkLayersGiB = 0.53, kNemoChonkServiceGiB = 0.3;
 
 /// "1,048,576"
 std::string with_commas(int64_t n) {
@@ -1383,16 +1384,22 @@ void ModelReport::split_cards(const SplitPlan& p) {   // each card its layers, t
 void ModelReport::split_experts(SplitPlan& p) {
     if (main == nullptr) return;
     p.set = EngineArgs(engine_args(c)).value("--max-context").value_or("");
-    p.beside = kNemoChonkFirstBesideGiB;
+    p.beside = kNemoChonkPeerBesideGiB;
     split_bytes(p);
-    const std::string counts = EngineArgs(engine_args(c)).value("--layer-split").value_or("");
-    if (const std::string why = core::expert_split_refused(p.cards.size(), !counts.empty()); !why.empty()) {
+    const std::string list = EngineArgs(engine_args(c)).value("--layer-split").value_or("");
+    std::vector<int> counts;
+    std::string why = core::expert_split_refused(p.cards.size());
+    core::Stages dense;
+    if (why.empty() && !list.empty() && !program::parse_number_list(list, counts, why)) why = "--layer-split: " + why;
+    if (why.empty() && !m.layer_bytes.empty())
+        dense = core::dense_stages(counts, p.cards.size(), (int) m.layer_bytes.size(), why);
+    if (!why.empty()) {
         stops.push_back(why);
         return;
     }
-    if (m.layer_bytes.empty()) return;
-    const auto more = (uint64_t) std::max(0.0, (kNemoChonkPeerBesideGiB - p.beside) * kGiB);
-    const core::ExpertSplit split = core::ExpertSplit::of(p.split, more);
+    if (dense.count() == 0) return;
+    core::ExpertSplit split = core::ExpertSplit::of(p.split, dense, (uint64_t) (kNemoChonkServiceGiB * kGiB), 0, 0);
+    split.buffers = [rows = split.buffers](int64_t n) { return rows(n) + (uint64_t) (kNemoChonkLayersGiB * kGiB); };
     const int64_t longest = split.longest(p.grain, (int64_t) whole);
     const int64_t cells = p.set.empty() ? longest : std::atoll(p.set.c_str());
     std::vector<int> held = split.held(cells);
@@ -1408,10 +1415,18 @@ void ModelReport::split_experts(SplitPlan& p) {
                                           : ", ") +
                   std::to_string(held[i]) + " on " + no(*p.cards[i]);
     say("  RAM: " + p.host_what + ", " + gib((double) m.host_bytes) + ", pinned");
-    say("  VRAM: every layer on " + no(*main) + " (" + gib((double) split.dense) + " beside its experts) with " +
-        p.last_what + ", each layer's " + std::to_string(split.n_expert) + " experts over its GPUs: " + shares +
-        "; K and V for about " + kt((double) longest) + " tokens (" + std::to_string(cell_total() >> 10) +
-        " KiB a token)");
+    std::string layers;
+    for (int s = 0; s < dense.count(); ++s) {
+        const auto card = (size_t) dense.dev[(size_t) s];
+        layers += (s == 0 ? "" : ", ") +
+                  (dense.count() == 1
+                       ? "every layer"
+                       : "layers " + std::to_string(dense.begin(s)) + "-" + std::to_string(dense.end[(size_t) s] - 1)) +
+                  " on " + no(*p.cards[card]) + " (" + gib((double) split.cards[card].dense) + " beside their experts)";
+    }
+    say("  VRAM: " + layers + " with " + p.last_what + ", each layer's " + std::to_string(split.n_expert) +
+        " experts over its GPUs: " + shares + "; K and V for about " + kt((double) longest) + " tokens (" +
+        std::to_string(cell_total() >> 10) + " KiB a token)");
     split_context((double) longest, p.set, "its GPUs do not hold the model's context");
 }
 

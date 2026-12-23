@@ -8,6 +8,8 @@
 //     expert for MMQ in a prompt chunk;
 //   * a layer split: each GPU its stage's layers, their cells, states and buffers of its own (a Card), the residual
 //     streams handed from one to the next by a peer copy; the last holds the head;
+//   * an expert split: every GPU a share of each layer's experts, which the layer's card has them compute (a Home); its
+//     stages hand the streams on through pinned memory, each at a prompt chunk of its own (run_chunks);
 //   * T rows at consecutive positions through every layer: the streams read and written by each layer's parts (a
 //     pending write applied with the next part's read); the attention layers' K, V and indexer keys in cells by
 //     position, a row's queries over its cells, or over the indexer's top-k of them once it sees more; the gated
@@ -32,6 +34,7 @@
 #include "lamina/core/ram_experts.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/split_cards.hpp"
+#include "lamina/core/stage_hand.hpp"
 #include "lamina/core/token_stage.hpp"
 #include "lamina/kernels/gemm.hpp"
 #include "lamina/nemochonk/chat_tags.hpp"
@@ -51,6 +54,7 @@
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -71,6 +75,7 @@ struct GdpState {
     float *s = nullptr, *conv = nullptr;
 };
 
+constexpr int kHalves = lamina::core::ExpertExchange::kHalves;
 constexpr int kAttnPer = 256;   // a decode block's cells of a row's (k_attn's split)
 
 /// What a forward works with on one GPU: its stream, its rows' buffers ([tmax] rows), its products' and attention's
@@ -130,7 +135,10 @@ struct Card {
     // them, the entries' places; the experts it holds
     int32_t *slot = nullptr, *place = nullptr, *ent_place = nullptr;
     int n_held = 0;
-    float* lat_rows = nullptr;   // the first card's: every row's latent, which the experts' cards read
+    int share_at = 0;               // its place among Model::expert_devs
+    float* lat_rows = nullptr;      // a stage's: every row's latent, which the experts' cards read
+    int32_t* half_pos0 = nullptr;   // ... the second half's pos0
+    lamina::core::TokenStage half_stage;
     int64_t ident_rows = 0;
     float *mq_u = nullptr, *mq_h = nullptr;
     void* mq_hq = nullptr;
@@ -141,15 +149,37 @@ struct Card {
     cudaGraphExec_t gm[2][2][2][2][kMaxT + 1] = {};
 };
 
-/// Another card of an expert split: what it computes its share of the experts with, each half of a prompt chunk's rows
-/// in, and its sums (a window's in the first half's)
-struct ExpertCard : Card {
-    lamina::core::ExpertRows in[lamina::core::ExpertExchange::kHalves];
-    float* sum[lamina::core::ExpertExchange::kHalves] = {};
+/// Another card of an expert split's stage: a half of a prompt chunk's rows in and its sums (a window's in the first
+/// half's), its graphs of a window
+struct Peer {
+    Card* on = nullptr;   // what it computes with, for every stage on one stream (Engine::servers)
+    lamina::core::ExpertRows in[kHalves];
+    float* sum[kHalves] = {};
+    cudaGraphExec_t gx[kMaxT + 1] = {};
+};
+
+/// A stage of an expert split, whose card runs its layers' dense parts: the other cards that compute their experts with
+/// it, what they pass each other, its streams on to the next stage
+struct Home {
+    std::vector<Peer> peers;
+    lamina::core::ExpertExchange exchange;
+    lamina::core::StageHand hand;
+    // a stage before the last is at a later prompt chunk by the time the last is through with one: its layers'
+    // DeltaProduct states as each of the last chunks left them ([chunk % the stages][layer]), and whose of them
+    // states_copy reads (-1: the states are that chunk's)
+    std::vector<std::vector<GdpState>> kept;
+    int landed = -1;
+};
+
+/// T rows from position `at` on their way through the stages, and the logits rows their end leaves
+struct Chunk {
+    int64_t at = 0;
+    int T = 0, heads = 0;
 };
 
 /// A forward's rows on their way through the current card's layers (Engine::advance)
 struct Pass;
+struct StageRun;
 
 struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     // what lamina/program/split_serve.hpp's templates read: the family, a window's rows, the cells the state goes back
@@ -174,16 +204,14 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     int64_t pos = 0;            // cells holding a processed token
     std::vector<int32_t> seq;   // the tokens in the state, in order
     bool use_mmq = false;       // a prompt chunk's products and experts on MMQ
-    lamina::core::RamOptions ram_opt;        // (set before init)
-    lamina::core::RamExperts ram;            // the layers' experts in RAM (Layer::ex)
-    std::vector<ExpertCard> peers;           // an expert split's cards after the first (Model::expert_devs)
-    lamina::core::ExpertExchange exchange;   // ... and what they pass each other
-    int half = 0;                            // the half of a prompt chunk the pass at work has
-    // this forward's cards wait for each other inside their graphs, which hold no kernel left to load (a load waits
-    // for the card's running kernels: one that waits itself would never end); else behind events
+    lamina::core::RamOptions ram_opt;             // (set before init)
+    lamina::core::RamExperts ram;                 // the layers' experts in RAM (Layer::ex)
+    std::vector<Home> homes;                      // an expert split's stages
+    std::vector<std::unique_ptr<Card>> servers;   // ... what each GPU computes other stages' experts with
+    int half = 0;                                 // the half of a prompt chunk the pass at work has
+    // the cards wait for each other inside their graphs (forward_graphs), which hold no kernel left to load (a load
+    // waits for the card's running kernels: one that waits itself would never end); else behind events (run_chunks)
     bool by_flags = false;
-    int32_t* half_pos0 = nullptr;   // the second half's pos0
-    lamina::core::TokenStage half_stage;
     std::vector<AttnCells> cells;     // an attention block's (else empty), the MTP block's last
     std::vector<GdpState> states;     // a DeltaProduct layer's (else empty)
     std::vector<GdpWindow> wins;      // ... its verify-window inputs (where the MTP block drafts)
@@ -204,8 +232,11 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     /// The VRAM a card's part of the engine takes beside its weights, cells and states at a prompt chunk of `rows`
     /// and `ctx` cells (nemochonk_load.cpp's plan; the MTP block's: split.hpp's)
     static uint64_t card_bytes(const Model& m, int rows, int64_t ctx, bool expert_split = false);
-    /// ... an expert split's cards after the first
-    static uint64_t peer_bytes(const Model& m, int rows);
+    /// ... among them what its other buffers do not count
+    static constexpr uint64_t kCardSlack = 256ull << 20;   // (MMQ's pool, the scratch of a fixed size, the rounding)
+    /// ... what a card of an expert split computes another's experts in
+    static uint64_t service_bytes(const Model& m, int rows);
+    static uint64_t request_bytes(const Model& m, int rows);   // ... and passes each other's rows and sums in
     /// Layer indices below this limit can keep their verification inputs in the prompt's MMQ buffer.
     static size_t window_slots(const Geometry& g, int rows);
     bool mtp() const { return m->mtp.on(); }
@@ -221,6 +252,8 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
 
     /// The rows' tokens and position on the device (pinned staging)
     void put_tokens(const int32_t* toks, int T);
+    /// ... an expert split's current card's, for rows at `at` (the second half's beside them)
+    void put_rows(const int32_t* toks, int64_t at, int T);
     /// T <= tmax rows (put_tokens' tokens) at the position `pos` through every layer; the last `heads` rows' logits
     /// in `logits` and their greedy picks in `pick` (the last card's, current after).  The position does not move;
     /// with `verify` (a window) neither do the DeltaProduct states (commit).
@@ -274,6 +307,7 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     /// img's rows for the T rows from position pos on the cards that embed tokens (the first; the last's MTP block):
     /// d_img (the request's, once), d_map, map_on
     void stage_pictures(int T);
+    void picture_map(int64_t at, int T);   // ... the current card's, for rows at `at`
     /// T rows of embeddings that take a picture's row instead where the chunk's map says (map_on: it has one)
     void picture_rows(float* rows, int T);
     /// A verify window's first n rows into the DeltaProduct states (each card's layers: commit_part)
@@ -353,23 +387,60 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     void moe_start(const Layer& L, int li, int T);
     void moe_end(const Layer& L, int li, int T);
 
-    // ---- an expert split: this card runs the layers, each of m->expert_devs its share of a trunk layer's experts
-    bool expert_split() const { return !peers.empty(); }
+    // ---- an expert split: a layer's card runs its dense part, each of m->expert_devs its share of a trunk layer's
+    // experts
+    bool expert_split() const { return !homes.empty(); }
     bool shared(int li) const { return expert_split() && li >= 0; }
-    /// A prompt chunk of T rows goes through the layers as two halves, one at the first card's products while the other
-    /// cards have the other's experts: the first half's rows (T: a single pass)
-    int first_half(int T) const;
-    void forward_halves(int T, int heads);
-    /// The card after the first, `s` = 1..: its part of a window (a graph), a layer of its half h of a chunk
-    void peer_window(int s, int T);
-    void peer_half(int s, int h, const Layer& L, int T);
-    /// Card s's share of the experts `r` picks, on its `c`: their weighted sum in `sum`
-    void share(Card& c, int s, const Layer& L, const lamina::core::ExpertRows& r, float* sum, int T);
-    void share_rows(Card& c, int s, const Layer& L, const lamina::core::ExpertRows& r, float* sum, int T);
-    void share_chunk(Card& c, int s, const Layer& L, const lamina::core::ExpertRows& r, float* sum, int T);
+    Home& home() { return homes[(size_t) cur]; }
+    /// A prompt chunk of T rows goes through the layers as two halves, one at its card's products while the other cards
+    /// have the other's experts: the first half's rows (T: a single pass), and half h's
+    int first_half(int T) const { return expert_split() && T >= kHalvesFrom ? (T + 1) / 2 : T; }
+    int half_rows(const Chunk& c, int h) const;
+    /// Chunks through the stages, each stage at one of its own: `next` gives the next (false: none left), `enter` puts
+    /// its rows' tokens on the current card as it comes to each stage, `land` takes one that is through (the last card
+    /// current; false: the later ones are dropped).  With several stages the host queues what waits for another card
+    /// once that card is through with it: with two or three such waits queued, a card under Windows starts nothing
+    /// queued after them, on any stream, until they are over.
+    void run_chunks(const std::function<bool(Chunk&)>& next, const std::function<void(const Chunk&)>& enter,
+                    const std::function<bool(const Chunk&)>& land);
+    struct HalfRows;
+    /// Half h of chunk `c` through the current stage's layers as advance() has it, its streams from the stage before
+    /// and on to the next
+    bool advance_half(Pass& p, const Chunk& c, int h);
+    /// The current stage takes up chunk `c`; a step of its half h, true: the chunk is through
+    void enter_chunk(StageRun& f, const Chunk& c);
+    bool step_half(StageRun& f, const Chunk& c, int h);
+    /// Stage s's peers given a half's rows that are out; the half whose next step waits for no other card (-1: none)
+    bool ask_peers(int s, StageRun& f, const Chunk& c);
+    int next_half(int s, const StageRun& f) const;
+    /// Stage s's card has computed every expert another stage asked it for: those go before its layers, which would
+    /// share the card with them and hold up the other stage
+    bool owes_no_answer(int s) const;
+    /// `land` for chunk `c`, whose states are the stages' or in their kept[slot], which they take back where the later
+    /// chunks are dropped
+    bool land_chunk(const std::vector<StageRun>& stages, int slot, const Chunk& c,
+                    const std::function<bool(const Chunk&)>& land);
+    int64_t feed_split(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk);
+    /// The states of the current stage's layers into its kept[slot], or back
+    void keep_states(int slot, bool back);
+    /// A window of T rows by graphs, a stage's and its peers' each, launched stage after stage
+    void forward_graphs(int T);
+    /// The current stage's peer p: its part of a window
+    void peer_window(int p, int T);
+    /// Stage `at`'s peers: layer L of half h of its chunk, T rows
+    void peers_half(Home& at, int h, const Layer& L, int T);
+    /// Card c's share of the experts `r` picks: their weighted sum in `sum`
+    void share(Card& c, const Layer& L, const lamina::core::ExpertRows& r, float* sum, int T);
+    void share_rows(Card& c, const Layer& L, const lamina::core::ExpertRows& r, float* sum, int T);
+    void share_chunk(Card& c, const Layer& L, const lamina::core::ExpertRows& r, float* sum, int T);
     /// The buffers another card takes for halves of up to T rows
-    template <class Take> void peer_buffers(ExpertCard& c, int T, Take& take);
-    void start_peers(int rows);
+    template <class Take> void server_buffers(Card& c, int T, Take& take);
+    template <class Take> void peer_buffers(Peer& p, int T, Take& take);
+    void start_homes(int rows);
+    /// What GPU `gpu` (current) computes other stages' experts with, made at the first call
+    Card& server(int gpu, int rows);
+    /// Where card `c` (GPU `gpu`) holds its share of a layer's experts
+    void expert_places(Card& c, int gpu);
     /// The experts of rows r0 .. r0 + T - 1 (T <= kMaxT): grouped by expert on the native kernels, into erows
     void experts_rows(const Layer& L, int li, int r0, int T);
     /// Card c's `n_ent` picks grouped by expert, their blobs among `blobs` at their `cell` (those without one left

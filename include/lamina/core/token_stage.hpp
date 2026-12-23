@@ -27,11 +27,17 @@ struct TokenStage {
     }
     /// `pos`, then toks[0, T), to `dst` on `st`
     void put(int32_t* dst, int64_t pos, const int32_t* toks, int T, cudaStream_t st) {
+        put(pos, toks, T, st, [&](const int32_t* from, size_t bytes) {
+            LAMINA_CK(cudaMemcpyAsync(dst, from, bytes, cudaMemcpyHostToDevice, st));
+        });
+    }
+    /// ... by `send(from, bytes)`, which queues their copy on `st`
+    template <class Send> void put(int64_t pos, const int32_t* toks, int T, cudaStream_t st, Send send) {
         int32_t* p = pin[next];
         LAMINA_CK(cudaEventSynchronize(read[next]));
         p[0] = (int32_t) pos;
         std::memcpy(p + 1, toks, (size_t) T * sizeof(int32_t));
-        LAMINA_CK(cudaMemcpyAsync(dst, p, ((size_t) T + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        send(p, ((size_t) T + 1) * sizeof(int32_t));
         LAMINA_CK(cudaEventRecord(read[next], st));
         next ^= 1;
     }

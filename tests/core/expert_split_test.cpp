@@ -1,5 +1,5 @@
 // tests/core/expert_split_test.cpp - a MoE model over several GPUs by its experts (lamina/core/expert_split.hpp; CPU
-// only): each card's share at a context, the longest context, which card holds which expert.
+// only): each card's share at a context, the longest context, the layers' cards, which card holds which expert.
 #include "lamina/core/expert_split.hpp"
 
 #include <algorithm>
@@ -21,14 +21,13 @@ void check(bool ok, const std::string& what) {
     if (!ok) ++g_fail;
 }
 
-/// 100 experts of 10 bytes, a first card of 200 bytes, 1 a cell and 50 of buffers beside its own
-ExpertSplit split(std::vector<uint64_t> room) {
+/// 100 experts of 10 bytes; a first card with every layer: 200 bytes, 1 a cell and 50 of buffers beside its experts
+ExpertSplit split(const std::vector<uint64_t>& room) {
     ExpertSplit e;
-    e.dense = 200;
-    e.per_cell = 1;
     e.expert = 10;
     e.n_expert = 100;
-    e.room = std::move(room);
+    for (const uint64_t r : room) e.cards.push_back({.room = r});
+    if (!room.empty()) e.cards[0] = {.room = room[0], .dense = 200, .per_cell = 1, .layers = true};
     e.buffers = [](int64_t) { return (uint64_t) 50; };
     return e;
 }
@@ -51,20 +50,47 @@ void contexts() {
     check(split({100, 500, 500}).longest(10, 400) == 10, "a step where none fits");
 }
 
-void from_layers() {
-    RamSplit b;   // a dense layer, two of 4 experts; a head
+/// A dense layer, two of 4 experts; a head; a cell of a byte of buffers
+RamSplit three_layers(std::vector<uint64_t> room) {
+    RamSplit b;
     b.weights = {30, 100, 100};
     b.experts = {0, 80, 80};
     b.per_cell = {1, 0, 2};
     b.last = 7;
     b.last_cell = 3;
     b.n_expert = 4;
-    b.room = {500, 500, 5};
+    b.room = std::move(room);
     b.buffers = [](int64_t cells) { return (uint64_t) cells; };
-    const ExpertSplit e = ExpertSplit::of(b, 40);
-    check(e.dense == 77 && e.per_cell == 6 && e.expert == 40 && e.n_expert == 4, "a layer split's bytes by part");
-    check(e.room == std::vector<uint64_t>{500, 460, 0} && e.first(10) == 147,
-          "the further cards' buffers off their room");
+    return b;
+}
+
+void from_layers() {
+    const ExpertSplit one = ExpertSplit::of(three_layers({500, 500, 5}), {{0}, {3}}, 38, 2, 9);
+    check(one.expert == 40 && one.n_expert == 4 && one.beside(0, 10) == 77 + 2 * 2 + 6 * 10 + 10,
+          "every layer on the first card: a layer split's bytes by part");
+    check(one.beside(1, 10) == 49 && one.beside(2, 10) == 49 && one.held(10) == Held{2, 2, 0},
+          "the further cards' buffers beside their experts, none on a card they fill");
+    const ExpertSplit two = ExpertSplit::of(three_layers({500, 500, 500}), {{2, 0}, {1, 3}}, 38, 2, 9);
+    check(two.beside(0, 10) == 40 + 7 + 2 * 2 + 5 * 10 + 10 + 40 && two.beside(2, 10) == 30 + 2 * 2 + 10 + 10 + 40,
+          "two cards with layers: each its layers', the head on the first, the buffers for the other");
+    check(two.beside(1, 10) == 9 + 38 + 2 * 2 && two.held(10) == Held{2, 1, 1},
+          "a card without: its buffers once, what each of the two passes it besides");
+}
+
+void layer_cards() {
+    std::string err;
+    const auto stages = [&](const Held& counts, const Held& dev, const Held& end) {
+        err.clear();
+        const Stages st = dense_stages(counts, 3, 40, err);
+        return err.empty() && st.dev == dev && st.end == end;
+    };
+    check(stages({}, {0}, {40}), "no counts: every layer on the first card");
+    check(stages({28, 12, 0}, {1, 0}, {12, 40}), "28,12,0: the second card's first, the first card the last ones");
+    check(stages({20, 8, 12}, {1, 2, 0}, {8, 20, 40}), "20,8,12: the further cards' in their order");
+    check(stages({28, 0, 12}, {2, 0}, {12, 40}), "a card between with its experts alone");
+    check(!stages({28, 12}, {}, {}) && !stages({0, 28, 12}, {}, {}) && !stages({41, -1, 0}, {}, {}) &&
+              !stages({28, 11, 0}, {}, {}),
+          "a count missing, none on the first card, a negative one, a wrong sum: refused");
 }
 
 void places() {
@@ -86,11 +112,7 @@ void places() {
     }
 }
 
-void refusals() {
-    check(!expert_split_refused(1, false).empty() && !expert_split_refused(3, true).empty() &&
-              expert_split_refused(2, false).empty(),
-          "one GPU or layer counts: refused");
-}
+void refusals() { check(!expert_split_refused(1).empty() && expert_split_refused(2).empty(), "one GPU: refused"); }
 
 }   // namespace
 
@@ -98,6 +120,7 @@ int main() {
     shares();
     contexts();
     from_layers();
+    layer_cards();
     places();
     refusals();
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
