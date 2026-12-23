@@ -297,7 +297,7 @@ void Engine::moe_out(Layer& l, int T, bool post_fused) {
     hy4k::k_rms_inplace<<<T, hy4k::kThreads, 0, st>>>(y, l.post_ffw, N, g.eps);
 }
 
-void Engine::mtp_forward(const int32_t* toks, const int32_t* src, int T, int64_t p0, bool head) {
+void Engine::mtp_forward(const int32_t* toks, const int32_t* src, int T, int64_t p0, bool drafting) {
     const auto& g = m->g;
     const int N = (int) g.n_embd;
     Layer& l = m->mtp;
@@ -318,8 +318,8 @@ void Engine::mtp_forward(const int32_t* toks, const int32_t* src, int T, int64_t
     mmvq(m->eh_proj, mtp_catq, mtp_x, T);
     hy4k::k_rms<<<T, hy4k::kThreads, 0, st>>>(mtp_x, N, l.attn_norm, xn, N, N, g.eps);
     attend(l, T);
-    if (!head) return;
-    // the last row on: the residual, the FFN, the head
+    if (!drafting) return;
+    // the last row on: the residual, the FFN
     float* xl = mtp_x + (size_t) (T - 1) * N;
     hy4k::k_add<<<blocks(N), hy4k::kThreads, 0, st>>>(xl, y + (size_t) (T - 1) * N, N);
     hy4k::k_rms<<<1, hy4k::kThreads, 0, st>>>(xl, N, l.ffn_norm, xn, N, N, g.eps);
@@ -331,7 +331,6 @@ void Engine::mtp_forward(const int32_t* toks, const int32_t* src, int T, int64_t
     moe_out(l, 1);
     hy4k::k_add<<<blocks(N), hy4k::kThreads, 0, st>>>(xl, y, N);
     hy4k::k_rms<<<1, hy4k::kThreads, 0, st>>>(xl, N, m->mtp_shnorm, mtp_h, N, N, g.eps);
-    K::bf16_gemv_fp32_mmvf_multi(mtp_h, m->head, mtp_lg, N, g.n_vocab, 1, st);
 }
 
 void Engine::dfly_block(int W, bool dump) {
@@ -425,22 +424,28 @@ std::vector<int32_t> Engine::dfly_draft(int32_t bonus, int64_t anchor, int n) {
         mmvq(d.hc_down, hq, dfly_d, 1);
         hy4k::k_add<<<blocks(N), hy4k::kThreads, 0, st>>>(dfly_d, hk, N);
         if (dump && k == 0) dfly_dump(anchor, bonus, W, src);
-        K::bf16_gemv_fp32_mmvf_multi(dfly_d, m->head, dfly_lg, N, g.n_vocab, 1, st);
-        const int32_t tok = pick_draft(dfly_lg, joint);
+        const int32_t tok = pick_draft(dfly_d, joint);
         if (tok < 0) break;
         out.push_back(tok);
     }
     return out;
 }
 
-int32_t Engine::pick_draft(const float* lg_d, double& joint) {
-    hy4k::k_pick<<<1, hy4k::kPickThreads, 0, st>>>(lg_d, (int) m->g.n_vocab, pick_d);
+int32_t Engine::pick_draft(const float* state, double& joint) {
+    const int64_t N = m->g.n_embd, V = m->g.n_vocab;
+    if (draft_head.on()) {
+        quant(state, 1, (int) N, draft_xq);
+        draft_head.pick(state, draft_xq, pick_d, reinterpret_cast<float*>(pick_d + 1), st);
+    } else {
+        K::bf16_gemv_fp32_mmvf_multi(state, m->head, draft_lg, N, V, 1, st);
+        hy4k::k_pick<<<1, hy4k::kPickThreads, 0, st>>>(draft_lg, (int) V, pick_d);
+    }
     CK(cudaMemcpyAsync(h_pick, pick_d, 8, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
     if (spec_min_p > 0.f) {
-        float z = 0.f;
-        std::memcpy(&z, &h_pick[1], 4);
-        joint /= (double) z;
+        float p = 0.f;
+        std::memcpy(&p, &h_pick[1], 4);
+        joint *= (double) p;
         if (joint < spec_min_p) return -1;
     }
     return h_pick[0];

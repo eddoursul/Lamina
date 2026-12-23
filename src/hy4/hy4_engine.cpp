@@ -334,7 +334,6 @@ void Engine::drafter_buffers() {
         dfly_cat = dalloc<float>(2 * N);
         dfly_catq = dalloc<uint8_t>(2 * N / 32 * q81);
         dfly_d = dalloc<float>(N);
-        dfly_lg = dalloc<float>((size_t) g.n_vocab);
         dfly_prm_d = dalloc<int32_t>(4);
         h_dfly_prm = halloc<int32_t>(4);
         dfly_ring = dalloc<float>(N);
@@ -351,13 +350,17 @@ void Engine::drafter_buffers() {
         hring = dalloc<float>((size_t) kHRing * N);
         CK(cudaMemset(hring, 0, (size_t) kHRing * N * 4));
     }
+    if (drafts_on) {
+        draft_head.make({GgmlType::BF16, (int) N, g.n_vocab, m->head}, st);
+        if (draft_head.on()) draft_xq = dalloc<uint8_t>(N / 32 * q81);
+        else draft_lg = dalloc<float>((size_t) g.n_vocab);
+    }
     if (m->has_mtp) {
         mtp_cat = dalloc<float>(T * 2 * N);
         mtp_catq = dalloc<uint8_t>(T * 2 * N / 32 * q81);
         mtp_x = dalloc<float>(T * N);
         mtp_hs = dalloc<float>(T * N);
         mtp_h = dalloc<float>(T * N);
-        mtp_lg = dalloc<float>((size_t) g.n_vocab);
         mtp_src = dalloc<int32_t>(T);
         h_src = halloc<int32_t>(T);
         m->mtp.use.assign((size_t) g.n_expert, 0.f);
@@ -1030,7 +1033,7 @@ std::vector<int32_t> Engine::draft(const std::vector<int32_t>& rows, int64_t p0,
     int64_t at = p0 + (int64_t) rows.size();
     double joint = 1.0;
     for (int i = 0; i < n; ++i) {
-        const int32_t pick = pick_draft(mtp_lg, joint);
+        const int32_t pick = pick_draft(mtp_h, joint);
         if (pick < 0) break;
         out.push_back(pick);
         if (i + 1 == n) break;

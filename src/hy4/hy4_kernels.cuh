@@ -751,7 +751,7 @@ __global__ void __launch_bounds__(kPickThreads) k_pick(const float* __restrict__
         }
         if (lane == 0) {
             out[0] = idx;
-            out[1] = __float_as_int(sum);
+            out[1] = __float_as_int(1.f / sum);
         }
     }
 }

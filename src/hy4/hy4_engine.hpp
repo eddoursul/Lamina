@@ -23,6 +23,7 @@
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/arena_place.hpp"
 #include "lamina/core/cuda_host.hpp"
+#include "lamina/core/draft_head.hpp"
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
@@ -305,8 +306,7 @@ struct Engine {
     // ---- the drafters' buffers: the MTP block's and DFly2's
     // the drafters' input: the trunk's normed final hidden rows of the last kHRing positions; the MTP block's buffers
     static constexpr int kHRing = 16;
-    float *hring = nullptr, *mtp_cat = nullptr, *mtp_x = nullptr, *mtp_hs = nullptr, *mtp_h = nullptr,
-          *mtp_lg = nullptr;
+    float *hring = nullptr, *mtp_cat = nullptr, *mtp_x = nullptr, *mtp_hs = nullptr, *mtp_h = nullptr;
     uint8_t* mtp_catq = nullptr;
     int32_t *mtp_src = nullptr, *h_src = nullptr;
     bool drafts_on = false;   // drafted windows: the MTP block kept up with the trunk, or DFly's inputs kept (m->dfly)
@@ -314,8 +314,7 @@ struct Engine {
     // snap_base; -1: none), its block's cells, rows and buffers
     int dfly_ld = 0;   // a block row's cells: the trunk's top-k picks and the block, in whole attention chunks
     int32_t *snap_cells = nullptr, *snap_n = nullptr, *dfly_cells = nullptr, *dfly_n = nullptr;
-    float *dfly_h = nullptr, *dfly_res = nullptr, *dfly_out = nullptr, *dfly_cat = nullptr, *dfly_d = nullptr,
-          *dfly_lg = nullptr;
+    float *dfly_h = nullptr, *dfly_res = nullptr, *dfly_out = nullptr, *dfly_cat = nullptr, *dfly_d = nullptr;
     uint8_t* dfly_catq = nullptr;
     int64_t snap_base = -1;
     int snap_rows = 0;
@@ -519,9 +518,9 @@ struct Engine {
     // ---- the MTP block (blk.<n_layers>): row t takes token toks[t] at position p0 + t and the state src[t] (the
     // ring's slot of the position before, -1 - k for row k of the block's own last output, kNoState for zeros); eh_proj
     // of [enorm(embedding) | hnorm(state)] is its residual, a sparse layer's attention and latent MoE on it (no iHC),
-    // the shared head's norm, the trunk's head.  Its attention runs over every row (their K/V, pooled keys and tail);
-    // the FFN and the head over the last row alone (`head`: its logits into mtp_lg, its output state into mtp_h row 0).
-    void mtp_forward(const int32_t* toks, const int32_t* src, int T, int64_t p0, bool head);
+    // the shared head's norm.  Its attention runs over every row (their K/V, pooled keys and tail); the FFN over the
+    // last row alone (`drafting`: its output state into mtp_h row 0, for pick_draft).
+    void mtp_forward(const int32_t* toks, const int32_t* src, int T, int64_t p0, bool drafting);
     /// DFly2's greedy drafts after `bonus`, the token at `anchor` (the state's end): one pass of its layers over
     /// the block [bonus, masks] at anchor .., row 0 fused with the trunk's state of anchor - 1, each layer's cells the
     /// trunk layer's picks of that row and the block's own (its K/V written into the trunk layer's cells past the
@@ -622,11 +621,13 @@ struct Engine {
 
     /// Greedy drafts after `rows` (tokens at positions p0 .., the last the token they follow, every row's state in the
     /// ring): one pass for the rows and the first draft, then each next draft from the last one's output state.
-    /// A draft from a row of the drafter's logits on the device: its argmax and its probability under them
-    /// (1 / sum exp(l - max)) by k_pick, 8 bytes to the host; -1 once the drafts' joint probability falls below
-    /// --spec-min-p (`joint` the product so far)
-    int32_t pick_draft(const float* lg_d, double& joint);
+    /// A draft from a drafter's output state on the device through the trunk's head: its argmax and its probability, 8
+    /// bytes to the host; -1 once the drafts' joint probability falls below --spec-min-p (`joint` the product so far)
+    int32_t pick_draft(const float* state, double& joint);
     int32_t *pick_d = nullptr, *h_pick = nullptr;
+    lamina::core::DraftHead draft_head;   // the head's 2-bit copy; off: its product over every row (draft_lg)
+    uint8_t* draft_xq = nullptr;
+    float* draft_lg = nullptr;
     std::vector<int32_t> draft(const std::vector<int32_t>& rows, int64_t p0, int n);
 
     // ---- the routed experts in VRAM: the main GPU's slots (holder 0) and the expert tiers' (the other GPUs, holders
