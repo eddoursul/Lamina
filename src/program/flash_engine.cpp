@@ -1491,6 +1491,32 @@ int FlashEngine::upload_residency() {
     return 0;
 }
 
+// Where a prompt's experts that the main GPU lacks are computed, where the command line does not say: on the first
+// tier, or on the main GPU, streamed to it, where that takes the links half the time (prefill::ExpertCopies).  The tier
+// keeps them where a switch needs its share of the prompts, or vram-only experts do (a tier's have no other home; the
+// main GPU's leave a streaming prompt fewer slots to borrow).
+void FlashEngine::place_prompt_experts() {
+    const bool needed = rv.prompt_split > 0 || (rv.prompt_tiers >= 2 && n_tiers >= 2) || pinning;
+    if (o.prompt_offload != Options::PromptOffload::Auto || rv.no_prompt_offload || needed || n_tiers == 0 ||
+        !rv.prefill_borrow || rv.prefill_chunk <= 0 || host_res.empty())
+        return;
+    lamina::prefill::ExpertCopies copies{rv.transfer_for(rv.main_gpu), rv.transfer_for(rv.second_gpu)};
+    for (size_t i = 0; i < host_res.size(); ++i) {
+        if (host_res[i] >= 0) continue;
+        const uint64_t bytes = xlay.blob_bytes((int64_t) i / g.n_expert);
+        copies.main_lacks += bytes;
+        if (tiers[0].res[i] < 0) copies.both_lack += bytes;
+    }
+    copies.main_lacks /= (uint64_t) g.n_layers;
+    copies.both_lack /= (uint64_t) g.n_layers;
+    rv.no_prompt_offload = copies.streaming_pays();
+    std::fprintf(stderr,
+                 "lamina: a prompt's experts the main GPU lacks: %s (a layer's copies %.1f ms streamed to it, %.1f on "
+                 "the second GPU; --no-prompt-offload and --prompt-offload choose)\n",
+                 rv.no_prompt_offload ? "streamed to it" : "computed on the second GPU", copies.stream_ms(),
+                 copies.tier_ms());
+}
+
 // the GPU tiers, the fitted prompt chunk, --arena-place, the tiers' adaptation and what the drive reads of them
 int FlashEngine::make_tiers() {
     // ---- GPUs as further expert tiers (--second-gpu A[,B,C]): each holds the profile's pairs no GPU before it holds,
@@ -1756,6 +1782,7 @@ int FlashEngine::make_tiers() {
         if (!crossings.empty())
             lamina::core::PeerLinks::get().setup(crossings, "the GPU tiers' rows and the prompt path's copies");
     }
+    place_prompt_experts();
     // --prompt-tiers 2: the main GPU's prompt buffers hold a later tier's sums too
     prompt_helpers = rv.prompt_tiers >= 2 && n_tiers >= 2 && !rv.no_prompt_offload ? 1 : 0;
     // A cache too small to lend the prompt path's buffers would make them allocate on top of a card the cache filled to

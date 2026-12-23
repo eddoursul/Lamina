@@ -329,7 +329,8 @@ draws on it, or where NVML cannot say) and fills the rest with experts.
 fastest link first: a short copy test measures each GPU's rate from the host at the first start after a boot (kept
 until the next one in the user's cache folder, `gpu-links.txt` beside the peer checks: delete it to measure again),
 and the log shows it. Each tier holds the next experts of the profile and of the conversation and computes them beside
-the CPU; the first one also computes the experts of a prompt that the main GPU lacks and part of the output head. A
+the CPU; the first one also computes part of the output head and the experts of a prompt that the main GPU lacks (these
+are streamed to the main GPU instead where its link is much the faster: `--no-prompt-offload`, chosen at the start). A
 tier may drive the display: one that does keeps 1.5 GiB free, a headless one 512 MiB. Only the first tier takes part in
 prompts (and the second with `--prompt-tiers 2`). The others help generation, where an expert crosses the link once
 and stays, so a GPU on a slow link (an x1 or x4 slot) still pays as a later tier. Such a tier gets only short pieces

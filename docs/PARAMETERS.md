@@ -470,7 +470,7 @@ generates from token ids. `--serve` and `--vision` are the protocol used by the 
 | `--main-cells N` | Inkling 2 | The first card keeps N cells at most, so that cells reach the other cards at a short context. |
 | `--spec-split` | Flash-Next | A step's tokens in two groups, the GPU's work on one beside the CPU's on the other: the same output, ~7% slower. |
 | `--disable-hit` | Flash-Next | Every routed expert computed by the CPU (`--expert-math exact`'s reference). |
-| `--no-prompt-offload` | Flash-Next | With a tier: the prompt path streams the experts the main GPU lacks to it instead of computing them on the first tier. Slower, unless the main GPU's link is much faster than the tier's. |
+| `--no-prompt-offload`, `--prompt-offload` | Flash-Next | With a tier: a prompt's experts that the main GPU lacks are streamed to it, or computed on the first tier. By default the start decides by the GPUs' measured links: streamed where that takes the links half the time (a main GPU at x16 whose tier sits in an x4 slot), else on the tier. |
 | `--dump-routing PATH` | Flash-Next | The routed experts' ids and weights per layer and position. |
 | `--window-hashes PATH` | Flash-Next | Per step a hash of its final rows and its picks: builds that do the same arithmetic write the same file (a fixed text through `--spec-follow`, `--adapt-every 0`). |
 | `--window-logits PATH` | Flash-Next | Per emitted token the 64 likeliest with their log-probabilities, for comparisons with llama.cpp. |

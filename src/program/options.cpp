@@ -337,7 +337,7 @@ const std::vector<OptionHelp>& engine_options() {
          "Flash-Next: every routed expert computed by the CPU, the cache allocated (exact's reference)"},
         {"--no-prompt-offload", "", 0,
          "Flash-Next with a tier: the prompt path streams the experts the main GPU lacks to it instead of computing "
-         "them on the first tier"},
+         "them on the first tier (--prompt-offload: always on the tier; default: by the GPUs' links)"},
         {"--dump-routing", "PATH", 0, "Flash-Next: the routed experts' ids and weights per layer and position"},
         {"--window-hashes", "PATH", 0,
          "Flash-Next: per verify window a hash of its final rows and its argmaxes: builds that do the same arithmetic "
