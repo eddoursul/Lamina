@@ -1068,8 +1068,7 @@ const std::vector<std::pair<std::string, std::string>>& offline_env() {
                                                                          {"HTTP_PROXY", ""},
                                                                          {"HTTPS_PROXY", ""},
                                                                          {"http_proxy", ""},
-                                                                         {"https_proxy", ""},
-                                                                         {"LAMINA_OFFLINE", "1"}};
+                                                                         {"https_proxy", ""}};
     return env;
 }
 
