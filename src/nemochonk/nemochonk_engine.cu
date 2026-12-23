@@ -167,7 +167,7 @@ void Engine::experts_mmq(const Layer& L, int li, int T) {
     // wait for the host, so a layer split's cards run a prompt's chunks at once)
     CK(K::sort_entries(ids, n_ent, Kp, E, rcnt, rcur, rbounds, rmax, ent_dst, ent_tok, rinv, st));
     // up of each expert's rows, relu^2, down into the sorted rows (k_moe_sum reads them through rinv)
-    MMQ::quantize(lat, ent_tok, pr.mq_x, L.gl.gu_type, LT, LT, n_ent, st);
+    MMQ::quantize_scatter(lat, rinv, pr.mq_x, L.gl.gu_type, LT, LT, T, Kp, st);
     MMQ::Product up;
     up.w = L.ex.card;
     up.type = L.gl.gu_type;
@@ -185,10 +185,13 @@ void Engine::experts_mmq(const Layer& L, int li, int T) {
     up.opt_rows = c ? 0 : (n_ent + E - 1) / E;   // the tile width for an expert's mean rows, as llama.cpp's launches
     up.dst = mq_u;
     up.ld_dst = FE;
+    const bool direct = MMQ::relu2_quantizes(L.gl.d_type);
     const auto relu2 = [&](int64_t row, int64_t rows) {
-        nck::k_relu2<<<nck::blocks(rows * FE), nck::kThreads, 0, st>>>(mq_u + row * FE, rows * FE);
+        float* const u = mq_u + row * FE;
+        if (direct) MMQ::relu2_quantize(u, mq_hq, L.gl.d_type, rows, FE, kReluClamp, nullptr, st);
+        else nck::k_relu2<<<nck::blocks(rows * FE), nck::kThreads, 0, st>>>(u, rows * FE);
     };
-    const MMQ::Context::Down down{L.gl.down_off, L.gl.d_type, mq_u, mq_hq, erows, false};
+    const MMQ::Context::Down down{L.gl.down_off, L.gl.d_type, direct ? nullptr : mq_u, mq_hq, erows, false, direct};
     if (!ram.split(li)) pr.mctx->run_all(up, E, nullptr, down, relu2, st);
     else if (c == nullptr)
         ram.run_streamed(li, [&](const uint8_t* rest) { pr.mctx->run_all(up, L.ex.on_card, rest, down, relu2, st); });

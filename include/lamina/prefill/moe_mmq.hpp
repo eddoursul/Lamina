@@ -45,6 +45,10 @@ size_t q8_bytes(int64_t rows, int64_t cols);
 /// launch reads them past its rows as it reads its row map).
 void quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld, int64_t rows,
               void* stream, float* scale = nullptr);
+/// The same where `tokens` rows of x are each taken `per` times: token t's i-th copy is row inv[t * per + i], each row
+/// rounded once.
+void quantize_scatter(const float* x, const int32_t* inv, void* xq, int ggml_type, int64_t cols, int64_t ld,
+                      int64_t tokens, int per, void* stream, float* scale = nullptr);
 /// The same from FP16 rows (`ld` halves apart, cols a multiple of 4): llama.cpp's quantizer reading FP16, the bytes
 /// of quantize() over those rows in FP32.  q8_1 alone: not for a native_fp4 type (the process ends).
 /// `signs` (`cols` floats on this device, Hadamard-folded experts:
@@ -126,6 +130,7 @@ public:
         void* hq = nullptr;         ///< ... quantized for `type`
         float* dst = nullptr;       ///< [total_rows, w_cols]
         bool gated = true;
+        bool quantized = false;   ///< the activation's function writes hq (h null), run_part's rows from hq's first
     };
     void run_down(const Product& up, const Down& down, void* stream);
     /// The activation of up.dst's rows [row, row + rows) into Down::h's
@@ -168,6 +173,12 @@ void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interlea
 /// product without the FP32 rows between.  Not for a native_fp4 type (the process ends).
 void swiglu_quantize(const float* gu, void* xq, int ggml_type, int64_t rows, int64_t n_ff, bool interleaved,
                      void* stream, const float* signs = nullptr);
+
+/// relu2_soft(u, clamp) (activation.cuh) and quantize() of it (n_ff a multiple of 4) in one kernel, their bytes; with
+/// `used` (on this device) the rows before *used alone.  relu2_quantizes: for this type on the current card.
+bool relu2_quantizes(int ggml_type);
+void relu2_quantize(const float* u, void* xq, int ggml_type, int64_t rows, int64_t n_ff, float clamp,
+                    const int32_t* used, void* stream);
 
 /// dst[i] = i for i < n (the identity row map MMQ's MoE mode writes through).
 void iota(int32_t* dst, int64_t n, void* stream);
