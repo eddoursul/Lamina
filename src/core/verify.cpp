@@ -1088,7 +1088,6 @@ bool Verifier::WindowRecorder::post(int64_t l, int grp) {
         NativeExpertLayout L =
             native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.gpu_gu_act(), f.gpu_d_act());
         L.q5k_fma = f.q5k_fma;
-        L.shape_rows = true;   // the kernels of every compiled shape's widths (Flash-Next's are the same)
         if (f.had_d) {
             L.had_block = f.had_block;
             L.d_signs = ver.had_sh_;
