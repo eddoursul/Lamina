@@ -4,7 +4,8 @@
 // tokens, at the models' shapes (kShapes).  And the NVFP4 kernels that read interleaved activations (Inkling 2 Mini's
 // shape) against the plain ones, bitwise, on random codes.
 //
-//     expert_grouped_parity [--bench] [<gate/up type>/<down type> ...]      (ggml's type numbers: those pairs alone)
+//     expert_grouped_parity [--bench] [<gate/up type>/<down type> ...]      (ggml's type numbers: those pairs alone, at
+//                                                                            every shape of whole blocks)
 //
 // --bench times native_expert_grouped inside CUDA graphs (a kernel launched outside one pays WDDM's ~30-40 us), each
 // call after an L2 flush, on the model files' format pairs, with routings shaped like the verify windows' (tokens share
@@ -654,13 +655,13 @@ int nvfp4_il_parity(cudaStream_t s) {
 
 int main(int argc, char** argv) {
     bool bench = false;
-    std::vector<std::string> only;
+    std::vector<std::pair<int, int>> only;
     for (int i = 1; i < argc; ++i) {
-        const std::string a = argv[i];
-        if (a == "--bench") {
+        int gu = 0, dn = 0;
+        if (std::strcmp(argv[i], "--bench") == 0) {
             bench = true;
-        } else if (!a.empty() && a[0] >= '0' && a[0] <= '9' && a.find('/') != std::string::npos) {
-            only.push_back(a);
+        } else if (std::sscanf(argv[i], "%d/%d", &gu, &dn) == 2) {
+            only.emplace_back(gu, dn);
         } else {
             std::fprintf(stderr, "usage: expert_grouped_parity [--bench] [<gate/up type>/<down type> ...]\n");
             return 2;
@@ -709,11 +710,12 @@ int main(int argc, char** argv) {
         std::vector<std::pair<int, int>> pairs = shape.files;
         if (!bench && H * FF <= 2560 * 640)
             for (size_t i = 0; i < std::size(gus); ++i) pairs.emplace_back(gus[i], downs[i % std::size(downs)]);
-        if (!only.empty())
-            std::erase_if(pairs, [&](const std::pair<int, int>& q) {
-                return std::find(only.begin(), only.end(), std::to_string(q.first) + "/" + std::to_string(q.second)) ==
-                       only.end();
+        if (!only.empty()) {
+            pairs = only;
+            std::erase_if(pairs, [](const std::pair<int, int>& q) {
+                return H % lamina::kernels::fmt_qk(q.first) != 0 || FF % lamina::kernels::fmt_qk(q.second) != 0;
             });
+        }
         for (const auto& [gu, dn] : pairs) {
             lamina::kernels::NativeExpertLayout L = lamina::kernels::native_expert_layout(gu, dn, H, FF);
             if (gu >= 147) L.had_block = 128;

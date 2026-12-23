@@ -177,60 +177,6 @@ __device__ __forceinline__ float vec_dot_iq3_s_q8_1(const void* __restrict__ vbq
     return d * sumi;
 }
 
-// vec_dot_iq3_s_q8_1 for several activation columns: the grid values, masks and scale decoded once (`load`), each
-// column's integer sums and float expression as above (`apply`; X::u(b, p, u) gives int p of q8_1 block b of every
-// column, X::scales(b, d) their __low2float scales).
-struct IQ3SCols {
-    uint32_t g[8], gm[8];   // grid words, and their negative values' bytes
-    int sc;
-    float dw;
-    __device__ __forceinline__ void load(const void* __restrict__ vbq, const int& kbx, const int& iqs) {
-        const block_iq3_s* bq3 = (const block_iq3_s*) vbq + kbx;
-        const int2 qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
-        const uint8_t* qs = (const uint8_t*) &qs_packed;
-        const int qh = bq3->qh[iqs / 2];
-        const int signs_packed_32 = get_int_b2(bq3->signs, iqs / 2);
-        const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
-#pragma unroll
-        for (int l0 = 0; l0 < 8; l0 += 2) {
-            const uint32_t gx = iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)];
-            const uint32_t gy = iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)];
-            const uint2 m = sign_masks(signs_packed_8[l0 / 2]);
-            g[l0] = gx;
-            gm[l0] = gx & m.x;
-            g[l0 + 1] = gy;
-            gm[l0 + 1] = gy & m.y;
-        }
-        sc = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
-        dw = __half2float(bq3->d);
-    }
-    template <int NC, class X> __device__ __forceinline__ void apply(const X& x, const int& b, float (&out)[NC]) const {
-        int u[8][NC];   // every position's activations first, so that their loads overlap
-#pragma unroll
-        for (int l = 0; l < 8; ++l) x.u(b, l, u[l]);
-        int sp[NC], sn[NC];
-#pragma unroll
-        for (int c = 0; c < NC; ++c) sp[c] = sn[c] = 0;
-#pragma unroll
-        for (int l = 0; l < 8; ++l) {
-#pragma unroll
-            for (int c = 0; c < NC; ++c) {
-                sp[c] = LAMINA_DP4A((int) g[l], u[l][c], sp[c]);
-                sn[c] = LAMINA_DP4A((int) gm[l], u[l][c], sn[c]);
-            }
-        }
-        float d8[NC];
-        x.scales(b, d8);
-#pragma unroll
-        for (int c = 0; c < NC; ++c) {
-            int sumi = sp[c] - 2 * sn[c];
-            sumi *= sc;
-            const float d = dw * d8[c];
-            out[c] = d * sumi;
-        }
-    }
-};
-
 __device__ __forceinline__ float vec_dot_iq1_m_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                     const int& kbx, const int& iqs) {
     const block_iq1_m* bq1 = (const block_iq1_m*) vbq + kbx;
@@ -473,10 +419,12 @@ struct SplitGrid {
         return sp - 2 * sn;
     }
 };
-// the i-quants of 8 calls a block: call iqs takes q8_1 block iqs / 2 of the weight block's 8
+// the i-quants of 8 calls a block, each a whole q8_1 block: call iqs takes block iqs / 2 of the weight block's 8. `of`:
+// a call's activations from that block's ints and scale, wherever they were read (iq_mmvq_il's interleaved copy)
 struct SplitIq8 {
     using A = SplitAct<8>;
-    __device__ static A fetch(const block_q8_1* __restrict__ bq8_1, int iqs) { return fetch8(bq8_1 + iqs / 2); }
+    __device__ static A of(const SplitAct<8>& x) { return x; }
+    __device__ static A fetch(const block_q8_1* __restrict__ bq8_1, int iqs) { return of(fetch8(bq8_1 + iqs / 2)); }
 };
 template <> struct Split<GgmlType::IQ2_XXS> : SplitIq8 {   // IQ2_XXS
     struct W : SplitGrid {
@@ -648,22 +596,39 @@ struct Split<GgmlType::IQ4_NL> : SplitNoGrid {   // IQ4_NL: a call takes ints iq
         return d * sumi;
     }
 };
-// Q4_K and Q5_K: a call's two planes of eight 4- or 5-bit codes, a 6-bit scale and min each; the mins' term takes the
-// activations' sums, which every weight shares.  k_apply: the floats of vec_dot_q4_K_q8_1_impl_vmmq and Q5_K's.
-struct SplitK {
-    struct A : SplitAct<4, 2> {
-        int sum[2];
+// Q4_K, Q5_K and Q2_K: a call's N planes of eight codes, a scale and a min each; the mins' term takes the activations'
+// sums, which every weight shares.  apply: the floats of vec_dot_q4_K_q8_1_impl_vmmq and Q5_K's, and of
+// vec_dot_q2_K_q8_1.
+template <int N> struct SplitK {
+    struct A : SplitAct<2 * N, N> {
+        int sum[N];
     };
     struct W {
-        int v[4], sc[2], m[2];
+        int v[2 * N], sc[N], m[N];
         float2 dm;
     };
+    __device__ static void sums(A& a) {
+#pragma unroll
+        for (int i = 0; i < N; ++i)
+            a.sum[i] = LAMINA_DP4A(0x01010101, a.u[2 * i + 1], LAMINA_DP4A(0x01010101, a.u[2 * i], 0));
+    }
+    __device__ static float apply(const W& w, const A& a) {
+        float sumf_d = 0.0f;
+        float sumf_m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < N; ++i) {
+            const int dot = LAMINA_DP4A(w.v[2 * i + 1], a.u[2 * i + 1], LAMINA_DP4A(w.v[2 * i], a.u[2 * i], 0));
+            sumf_d += a.d8[i] * (dot * w.sc[i]);
+            sumf_m += a.d8[i] * (a.sum[i] * w.m[i]);
+        }
+        return w.dm.x * sumf_d - w.dm.y * sumf_m;
+    }
+};
+struct SplitK2 : SplitK<2> {   // Q4_K's and Q5_K's activations and 6-bit scales
     __device__ static A fetch(const block_q8_1* __restrict__ bq8_1, int iqs) {
         A a;
         k_q8_ints(bq8_1, 2 * ((iqs / 2) / (QI8_1 / 2)), iqs, a.u, a.d8);
-#pragma unroll
-        for (int i = 0; i < 2; ++i)
-            a.sum[i] = LAMINA_DP4A(0x01010101, a.u[2 * i + 1], LAMINA_DP4A(0x01010101, a.u[2 * i], 0));
+        sums(a);
         return a;
     }
     __device__ static void scales(W& w, const uint8_t* scales8, int bq8_offset, const half2& dm) {
@@ -676,19 +641,8 @@ struct SplitK {
         }
         w.dm = __half22float2(dm);
     }
-    __device__ static float apply(const W& w, const A& a) {
-        float sumf_d = 0.0f;
-        float sumf_m = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int dot = LAMINA_DP4A(w.v[2 * i + 1], a.u[2 * i + 1], LAMINA_DP4A(w.v[2 * i], a.u[2 * i], 0));
-            sumf_d += a.d8[i] * (dot * w.sc[i]);
-            sumf_m += a.d8[i] * (a.sum[i] * w.m[i]);
-        }
-        return w.dm.x * sumf_d - w.dm.y * sumf_m;
-    }
 };
-template <> struct Split<GgmlType::Q4_K> : SplitNoGrid, SplitK {
+template <> struct Split<GgmlType::Q4_K> : SplitNoGrid, SplitK2 {
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const void*) {
         const block_q4_K* b = (const block_q4_K*) vbq + kbx;
         const int bq8_offset = QR4_K * ((iqs / 2) / (QI8_1 / 2));
@@ -701,7 +655,7 @@ template <> struct Split<GgmlType::Q4_K> : SplitNoGrid, SplitK {
         return w;
     }
 };
-template <> struct Split<GgmlType::Q5_K> : SplitNoGrid, SplitK {
+template <> struct Split<GgmlType::Q5_K> : SplitNoGrid, SplitK2 {
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const void*) {
         const block_q5_K* b = (const block_q5_K*) vbq + kbx;
         const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
@@ -716,7 +670,39 @@ template <> struct Split<GgmlType::Q5_K> : SplitNoGrid, SplitK {
         return w;
     }
 };
-template <> struct Split<GgmlType::Q5_1> : SplitNoGrid {   // (the codes' sum: the activations' alone)
+template <> struct Split<GgmlType::Q2_K> : SplitNoGrid, SplitK<4> {
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const void*) {
+        const block_q2_K* b = (const block_q2_K*) vbq + kbx;
+        const int at = iqs % QI8_1, sc_shift = 8 * (at / (QI8_1 / 2));
+        const int q[2] = {get_int_b4(b->qs, iqs), get_int_b4(b->qs, iqs + 1)};
+        const int scales[2] = {get_int_b4(b->scales, 2 * (iqs / QI8_1)) >> sc_shift,
+                               get_int_b4(b->scales, 2 * (iqs / QI8_1) + 1) >> sc_shift};
+        W w;
+#pragma unroll
+        for (int i = 0; i < QR2_K; ++i) {
+            const int sc = scales[i / 2] >> (16 * (i % 2));
+            w.v[2 * i] = (q[0] >> (2 * i)) & 0x03030303;
+            w.v[2 * i + 1] = (q[1] >> (2 * i)) & 0x03030303;
+            w.sc[i] = sc & 0xF;
+            w.m[i] = (sc >> 4) & 0xF;
+        }
+        w.dm = __half22float2(b->dm);
+        return w;
+    }
+    __device__ static A fetch(const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const block_q8_1* b = bq8_1 + QR2_K * (iqs / QI8_1);
+        A a;
+#pragma unroll
+        for (int i = 0; i < QR2_K; ++i) {
+            a.u[2 * i] = get_int_b4(b[i].qs, iqs % QI8_1);
+            a.u[2 * i + 1] = get_int_b4(b[i].qs, iqs % QI8_1 + 1);
+            a.d8[i] = __low2float(b[i].ds);
+        }
+        sums(a);
+        return a;
+    }
+};
+struct SplitMin : SplitNoGrid {   // Q5_1 and Q4_1: a scale and a min a block, the min times the activations' code sum
     struct A : SplitAct<4> {
         int sum;
     };
@@ -724,6 +710,19 @@ template <> struct Split<GgmlType::Q5_1> : SplitNoGrid {   // (the codes' sum: t
         int v[4];
         float2 dm;
     };
+    __device__ static A fetch(const block_q8_1* __restrict__ bq8_1, int iqs) {
+        A a = fetch_pairs<A>(bq8_1, iqs);
+        a.sum = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) a.sum = LAMINA_DP4A(0x01010101, a.u[i], a.sum);
+        return a;
+    }
+    __device__ static float apply(const W& w, const A& a) {
+        // (the product nvcc fuses in vec_dot_q5_1_q8_1, written out: here it fused the other one on sm_120)
+        return __fmaf_rn((float) dot_ints(w.v, a.u), w.dm.x * a.d8, (float) a.sum * (w.dm.y * a.d8));
+    }
+};
+template <> struct Split<GgmlType::Q5_1> : SplitMin {
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const void*) {
         const block_q5_1* b = (const block_q5_1*) vbq + kbx;
         const int qh = get_int_b4(b->qh, 0) >> (4 * iqs);
@@ -737,16 +736,19 @@ template <> struct Split<GgmlType::Q5_1> : SplitNoGrid {   // (the codes' sum: t
         w.dm = __half22float2(b->dm);
         return w;
     }
-    __device__ static A fetch(const block_q8_1* __restrict__ bq8_1, int iqs) {
-        A a = fetch_pairs<A>(bq8_1, iqs);
-        a.sum = 0;
+};
+template <> struct Split<GgmlType::Q4_1> : SplitMin {
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const void*) {
+        const block_q4_1* b = (const block_q4_1*) vbq + kbx;
+        W w;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) a.sum = LAMINA_DP4A(0x01010101, a.u[i], a.sum);
-        return a;
-    }
-    __device__ static float apply(const W& w, const A& a) {
-        // (the product nvcc fuses in vec_dot_q5_1_q8_1, written out: here it fused the other one on sm_120)
-        return __fmaf_rn((float) dot_ints(w.v, a.u), w.dm.x * a.d8, (float) a.sum * (w.dm.y * a.d8));
+        for (int i = 0; i < 2; ++i) {
+            const int v = get_int_b4(b->qs, iqs + i);
+            w.v[2 * i] = v & 0x0F0F0F0F;
+            w.v[2 * i + 1] = (v >> 4) & 0x0F0F0F0F;
+        }
+        w.dm = __half22float2(b->dm);
+        return w;
     }
 };
 template <> struct Split<GgmlType::Q8_0> : SplitNoGrid {
@@ -933,19 +935,71 @@ template <> struct Split<GgmlType::IQ1_S> : SplitNoGrid {   // (the codes' sum: 
         w.delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
         return w;
     }
-    __device__ static A fetch(const block_q8_1* __restrict__ bq8_1, int iqs) {
+    __device__ static A of(const SplitAct<8>& x) {
         A a;
-        static_cast<SplitAct<8>&>(a) = fetch8(bq8_1 + iqs);
+        static_cast<SplitAct<8>&>(a) = x;
         a.sum = 0;
 #pragma unroll
         for (int l = 0; l < 8; ++l) a.sum = LAMINA_DP4A(0x01010101, a.u[l], a.sum);
         return a;
     }
+    __device__ static A fetch(const block_q8_1* __restrict__ bq8_1, int iqs) { return of(fetch8(bq8_1 + iqs)); }
     __device__ static float apply(const W& w, const A& a) {
         int sumi = 0;
 #pragma unroll
         for (int l = 0; l < 8; ++l) sumi = LAMINA_DP4A(w.g[l], a.u[l], sumi);
         return w.d * a.d8 * (sumi + a.sum * w.delta);
+    }
+};
+template <> struct Split<GgmlType::IQ1_M> : SplitNoGrid {   // (a delta for each 8 values of a call, its codes' sum)
+    struct A : SplitAct<8> {
+        int sum[4];
+    };
+    struct W {
+        int g[8], sc[2];
+        float d, delta[4];
+    };
+    static constexpr int grid_bytes = sizeof(iq1s_grid_gpu);
+    __device__ static const void* grid() { return iq1s_grid_gpu; }
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const void* __restrict__ lut) {
+        const block_iq1_m* b = (const block_iq1_m*) vbq + kbx;
+        const uint32_t qs = (uint32_t) get_int_b4(b->qs, iqs);
+        W w;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int qhl = b->qh[2 * iqs + i / 2] >> (4 * (i % 2));
+            const int g = ((const int*) lut)[((qs >> (8 * i)) & 0xFF) | ((qhl & 0x07) << 8)];
+            w.g[2 * i] = g & 0x0F0F0F0F;
+            w.g[2 * i + 1] = (g >> 4) & 0x0F0F0F0F;
+            w.delta[i] = -1.0f + IQ1M_DELTA - (qhl & 0x08) * (2.0f * IQ1M_DELTA / 0x08);
+        }
+        const uint16_t* sc = (const uint16_t*) b->scales;
+        iq1m_scale_t scale;
+        scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+        w.d = __half2float(scale.f16);
+        const int codes = sc[iqs / 2] >> (6 * (iqs % 2));
+#pragma unroll
+        for (int h = 0; h < 2; ++h) w.sc[h] = 2 * ((codes >> (3 * h)) & 0x07) + 1;
+        return w;
+    }
+    __device__ static A of(const SplitAct<8>& x) {
+        A a;
+        static_cast<SplitAct<8>&>(a) = x;
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            a.sum[i] = LAMINA_DP4A(a.u[2 * i + 1], 0x01010101, LAMINA_DP4A(a.u[2 * i], 0x01010101, 0));
+        return a;
+    }
+    __device__ static A fetch(const block_q8_1* __restrict__ bq8_1, int iqs) { return of(fetch8(bq8_1 + iqs)); }
+    __device__ static float apply(const W& w, const A& a) {
+        int sumi[2] = {0, 0};
+        float sumf[2] = {0.0f, 0.0f};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            sumi[i / 2] = LAMINA_DP4A(w.g[2 * i + 1], a.u[2 * i + 1], LAMINA_DP4A(w.g[2 * i], a.u[2 * i], sumi[i / 2]));
+            sumf[i / 2] += w.delta[i] * a.sum[i];
+        }
+        return w.d * a.d8 * ((sumi[0] + sumf[0]) * w.sc[0] + (sumi[1] + sumf[1]) * w.sc[1]);
     }
 };
 // Gyro-L's pair trellis (TQP5, TQP6, TQP7: third_party/ggml-tq): a call is a lane of 8 steps (tq_states8.cuh), 16
@@ -1308,12 +1362,12 @@ LAMINA_TQP_FMT(GgmlType::TQP6)
 LAMINA_TQP_FMT(GgmlType::TQP7)
 #undef LAMINA_TQP_FMT
 
-// A format without a decode of its own: a call's dot whole, for each entry
+// A call's dot whole, for each entry: a format without a decode of its own, or a kernel of one entry a pass
 struct WholeCall {
     const void* v;
     int kbx, iqs;
 };
-template <int TY> struct Split : SplitNoGrid {
+template <int TY> struct SplitWhole : SplitNoGrid {
     struct A {
         const block_q8_1* x;
     };
@@ -1322,6 +1376,7 @@ template <int TY> struct Split : SplitNoGrid {
     __device__ static A fetch(const block_q8_1* __restrict__ bq8_1, int) { return {bq8_1}; }
     __device__ static float apply(const W& w, const A& a) { return Fmt<TY>::dot(w.v, a.x, w.kbx, w.iqs); }
 };
+template <int TY> struct Split : SplitWhole<TY> {};
 
 /// Whether a format's weights are decoded once for several entries
 template <int TY> constexpr bool kDecodesOnce = !std::is_same_v<typename Split<TY>::W, WholeCall>;
@@ -1412,17 +1467,6 @@ __device__ __forceinline__ float row_dot_q5_1_q8_1_cpu_avx2(const uint8_t* row, 
         result = __fadd_rn(left, summs);
     }
     return __shfl_sync(mask, result, 0, 8);
-}
-
-// One row against one q8_1 activation, the whole warp: call k = (block, part) is lane-strided.
-template <int TY> __device__ __forceinline__ float row_dot(const uint8_t* row, const block_q8_1* x, int nb, int lane) {
-    using F = Fmt<TY>;
-    float s = 0.0f;
-    for (int k = lane; k < nb * F::ipb; k += 32) {
-        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        s += F::dot(row, x + kbx * (F::qk / 32), kbx, iqs);
-    }
-    return warp_sum(s);
 }
 
 // ---------------------------------------------------------------- native activation-contract dots

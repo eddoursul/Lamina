@@ -453,10 +453,10 @@ struct Engine {
     void* il_buf(const void* p) { return p == xq ? xq_il : p == q8 ? q8_il : nullptr; }
     /// A kernel wrote new q8_1 rows into xq or q8: the interleaved copy is not theirs (mmq makes it when it is read).
     void il_stale(const void* p);
-    /// Whether a window of T rows takes a matrix of this format on native_mmvq_il: where that is the faster on the RTX
-    /// 3090 (mmvq_il_parity --bench27, Qwen3.8-27B's shapes): Q6_K
-    /// from 2 rows, Q4_K / Q5_K / IQ4_XS from 3, Q8_0 from 4.
-    static bool il_pays(int type, int T);
+    /// Whether a window of T rows takes matrix `w` on native_mmvq_il: where that is the faster on the RTX 3090
+    /// (mmvq_il_parity --bench27, Qwen3.8-27B's shapes): Q6_K from 2 rows, Q4_K / Q5_K / IQ4_XS from 3, Q8_0 from 4,
+    /// another format where the call has kernels of its own.
+    static bool il_pays(const Mat& w, int T);
     // ---- decode kernels of this engine (q36_kernels.cuh), each the old kernel's bits (tests/kernels/q36k_parity.cu)
     bool fast_k = std::getenv("LAMINA_Q36_OLD_KERNELS") == nullptr;
     /// the compiled shape whose GDN the model's is (core::gdn_shape): a prompt chunk's recurrence runs chunkwise on its

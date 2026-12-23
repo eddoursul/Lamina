@@ -5,7 +5,7 @@
 // in iq_dot.cuh.
 #include "dequant8.cuh"
 #include "fwht.cuh"
-#include "iq_dot.cuh"
+#include "iq_rows.cuh"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/activation.cuh"
@@ -14,7 +14,6 @@
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/launch.hpp"
-#include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/per_device.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/q8_1_il16.hpp"
@@ -54,64 +53,6 @@ void check(const char* what) {
     }
 }
 
-template <int TY>
-__global__ void __launch_bounds__(128) mmvq_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
-                                                   const block_q8_1* __restrict__ x, float* __restrict__ y, int n_in,
-                                                   int n_out, int ncols) {
-    const int row = blockIdx.x * 4 + threadIdx.y;
-    if (row >= n_out) return;
-    const int lane = threadIdx.x;
-    const int nb = n_in / Fmt<TY>::qk;
-    const uint8_t* wr = w + (size_t) row * row_bytes;
-    for (int c = 0; c < ncols; ++c) {
-        const float s = row_dot<TY>(wr, x + (size_t) c * (n_in / 32), nb, lane);
-        if (lane == 0) y[(size_t) c * n_out + row] = s;
-    }
-}
-
-// mmvq_kernel for NC columns from their interleaved (position-major) copy, or one from its q8_1 blocks: a warp takes R
-// rows, decodes each call's weights once and keeps row_dot's lane-strided sum per (row, column), so every value is
-// bitwise mmvq_kernel's.
-template <int NC, int R>
-__global__ void __launch_bounds__(128) mmvq_il_iq3_s_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
-                                                            const void* __restrict__ xq, const float* __restrict__ xd,
-                                                            float* __restrict__ y, int n_in, int n_out) {
-    using F = Fmt<GgmlType::IQ3_S>;
-    const int lane = threadIdx.x & 31;
-    const auto x = q8_1_cols<NC, true>(xq, xd, n_in / 32);
-    const int nb = n_in / F::qk;
-    // a grid-stride loop, though the grid gives each warp one group: native_mmvq_il_kernel's form, which its
-    // rows-a-warp table is measured on
-    for (int grp = blockIdx.x * 4 + (threadIdx.x >> 5); grp * R < n_out; grp += gridDim.x * 4) {
-        const int row0 = grp * R;
-        float acc[R][NC];
-#pragma unroll
-        for (int i = 0; i < R; ++i)
-#pragma unroll
-            for (int c = 0; c < NC; ++c) acc[i][c] = 0.0f;
-        for (int k = lane; k < nb * F::ipb; k += 32) {
-            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-#pragma unroll
-            for (int i = 0; i < R; ++i) {
-                const int row = min(row0 + i, n_out - 1);   // a partial last group recomputes its last row
-                IQ3SCols wv;
-                wv.load(w + (size_t) row * row_bytes, kbx, iqs);
-                float o[NC];
-                wv.apply<NC>(x, kbx * (F::qk / 32) + iqs / 2, o);
-#pragma unroll
-                for (int c = 0; c < NC; ++c) acc[i][c] += o[c];
-            }
-        }
-#pragma unroll
-        for (int i = 0; i < R; ++i)
-#pragma unroll
-            for (int c = 0; c < NC; ++c) {
-                const float s = warp_sum(acc[i][c]);
-                if (lane == 0 && row0 + i < n_out) y[(size_t) c * n_out + row0 + i] = s;
-            }
-    }
-}
-
 // ---------------------------------------------------------------- grouped native experts
 // Two kernels a call.  The first computes a group's gate and up rows for one chunk of 32 rows of n_ff - one q8_1 block
 // of h - the activation and that block for each entry; the second the down rows.
@@ -119,72 +60,10 @@ constexpr int GUS_BATCH = 8;   // entries whose block of h is staged at once
 constexpr int DOWN_WARPS = 8;
 constexpr int kDownRows = 64;   // the most down rows a block takes (4 lanes each)
 
-// Rows of `calls` calls, G lanes a row, every value row_dot's to the bit: lane t of a G-lane group stands for the
-// warp's lanes t + G j, sums each one's calls t + G j, t + G j + 32, ... in row_dot's order and folds those sums in
-// warp_sum's (its xor 16 .. G steps in registers, the rest by shuffles within the group).  A call's weights are decoded
-// once (S: Split) for the NE entries x[c], and an entry's activation block is fetched once for the R rows w[r]; `lut`
-// is the format's codebook.  NS: the calls where they are compiled in (3-20% faster), or 0; LATE: their loop unrolled
-// after the other passes, which leaves another allocation of registers (native_gus_kernel).
-template <class S, class F, int G, int NS, bool LATE, int R, int NE>
-__device__ __forceinline__ void rows_sub(const uint8_t* const (&w)[R], const block_q8_1* const (&x)[NE], int t,
-                                         const void* lut, float (&out)[R][NE], int calls = NS) {
-    constexpr int J = 32 / G;
-    float acc[J][R][NE];
-#pragma unroll
-    for (int j = 0; j < J; ++j)
-#pragma unroll
-        for (int r = 0; r < R; ++r)
-#pragma unroll
-            for (int c = 0; c < NE; ++c) acc[j][r][c] = 0.0f;
-    const auto call = [&](int j, int k0) {
-        const int k = k0 + t;
-        if ((NS == 0 || NS % G != 0) && k >= calls) return;
-        // k0 a multiple of the block's calls: the thread's lane alone picks the slice, its block a constant away (not
-        // for IQ3_S: see native_gus_kernel)
-        constexpr bool aligned = G % F::ipb == 0 && 32 % F::ipb == 0 && !std::is_same_v<F, Fmt<GgmlType::IQ3_S>>;
-        const int kbx = aligned ? k0 / F::ipb + t / F::ipb : k / F::ipb;
-        const int iqs = F::step * ((aligned ? t : k) % F::ipb);
-        typename S::W wv[R];
-#pragma unroll
-        for (int r = 0; r < R; ++r) wv[r] = S::load(w[r], kbx, iqs, lut);
-#pragma unroll
-        for (int c = 0; c < NE; ++c) {
-            const typename S::A a = S::fetch(x[c] + kbx * (F::qk / 32), iqs);
-#pragma unroll
-            for (int r = 0; r < R; ++r) acc[j][r][c] += S::apply(wv[r], a);
-        }
-    };
-#pragma unroll
-    for (int j = 0; j < J; ++j)
-        if constexpr (LATE) {
-#pragma unroll(NS)
-            for (int k0 = G * j; k0 < calls; k0 += 32) call(j, k0);
-        } else {
-#pragma unroll
-            for (int k0 = G * j; k0 < calls; k0 += 32) call(j, k0);
-        }
-#pragma unroll
-    for (int h = J / 2; h >= 1; h /= 2)
-#pragma unroll
-        for (int j = 0; j < h; ++j)
-#pragma unroll
-            for (int r = 0; r < R; ++r)
-#pragma unroll
-                for (int c = 0; c < NE; ++c) acc[j][r][c] = __fadd_rn(acc[j][r][c], acc[j + h][r][c]);
-#pragma unroll
-    for (int r = 0; r < R; ++r)
-#pragma unroll
-        for (int c = 0; c < NE; ++c) {
-            float v = acc[0][r][c];
-#pragma unroll
-            for (int o = G / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-            out[r][c] = v;
-        }
-}
-
-/// The grouped kernels' decode of a format; IL: against interleaved activations (NativeExpertLayout::x_il)
-template <int TY, bool IL> struct GroupedSplit : Split<TY> {};
-template <> struct GroupedSplit<GgmlType::NVFP4, true> : SplitNvfp4Il {};
+/// The grouped kernels' decode of a format at up to P entries a pass (one: nothing to share); IL: against interleaved
+/// activations (NativeExpertLayout::x_il)
+template <int TY, int P, bool IL> struct GroupedSplit : std::conditional_t<P == 1, SplitWhole<TY>, Split<TY>> {};
+template <int P> struct GroupedSplit<GgmlType::NVFP4, P, true> : SplitNvfp4Il {};
 
 /// A row's calls over 256 values: 8, 16 or 32
 template <int TY> constexpr int kCalls256 = Fmt<TY>::ipb * 256 / Fmt<TY>::qk;
@@ -207,17 +86,6 @@ template <int P, class Fn> __device__ __forceinline__ void for_entries(int n, Fn
         if (n < P) return for_entries<P - 1>(n, f);
     f(std::integral_constant<int, P>{});
 }
-
-/// The codebook in shared memory (its scattered lookups 5-15% faster there), or null for a format without one
-template <class S, int BYTES> __device__ __forceinline__ const void* stage_grid(uint32_t (&s_grid)[BYTES]) {
-    if constexpr (S::grid_bytes > 0) {
-        for (int i = threadIdx.x; i < S::grid_bytes / 4; i += blockDim.x) s_grid[i] = ((const uint32_t*) S::grid())[i];
-        __syncthreads();
-        return s_grid;
-    }
-    return nullptr;
-}
-template <class S> constexpr int kGridWords = S::grid_bytes > 0 ? S::grid_bytes / 4 : 1;
 
 // The gate and up rows (ungated: the up rows alone) of h's columns `col` .. col + C - 1 for the NE entries from `tok`
 // on, their activation into sh[c]
@@ -256,7 +124,7 @@ __global__ void __launch_bounds__(32 * G / C, MINB)
 native_gus_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
                   const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
                   const block_q8_1* __restrict__ xq, NativeExpertLayout L, block_q8_1* __restrict__ hq) {
-    using S = GroupedSplit<TG, IL>;
+    using S = GroupedSplit<TG, P, IL>;
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     __shared__ float sh[GUS_BATCH][32];
@@ -297,7 +165,7 @@ __global__ void __launch_bounds__(DOWN_WARPS * 32)
 native_down_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
                    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
                    const block_q8_1* __restrict__ hq, NativeExpertLayout L, float* __restrict__ out) {
-    using S = GroupedSplit<TD, IL>;
+    using S = GroupedSplit<TD, P, IL>;
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     __shared__ __align__(16) uint32_t s_grid[kGridWords<S>];
@@ -893,70 +761,6 @@ void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y,
     check("quantize_q8_1_rows");
 }
 
-// clang-format off
-/// The types iq_mmvq takes: those native_mmvq hands it, and those neither native_mmvq nor bf16_gemv runs (Inkling 2's
-/// dense products)
-#define LAMINA_IQ_MMVQ_FMTS(X)                                                                                         \
-    X(GgmlType::Q5_1) X(GgmlType::IQ2_XXS) X(GgmlType::IQ2_XS) X(GgmlType::IQ3_XXS) X(GgmlType::IQ1_S)                 \
-    X(GgmlType::IQ3_S) X(GgmlType::IQ2_S) X(GgmlType::IQ1_M) X(GgmlType::MXFP4) X(GgmlType::NVFP4) X(GgmlType::Q4_1)   \
-    X(GgmlType::Q2_K) LAMINA_TQP_FMTS(X)
-// clang-format on
-void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
-    const int qk = fmt_qk(t);
-    if (qk <= 0 || n_in <= 0 || n_in % qk != 0 || n_out <= 0 || ncols < 1) {
-        refuse("iq_mmvq: type %d over %d x %d values, %d columns", t, n_out, n_in, ncols);
-    }
-    const dim3 grid((unsigned) ((n_out + 3) / 4)), block(32, 4);
-    const size_t rb = iq_row_bytes(t, n_in);
-    cudaStream_t s = (cudaStream_t) stream;
-    const auto* W = (const uint8_t*) w;
-    const auto* X = (const block_q8_1*) x_q8_1;
-    switch (t) {
-        // clang-format off
-#define LAMINA_MMVQ(T) case T: mmvq_kernel<T><<<grid, block, 0, s>>>(W, rb, X, y, n_in, n_out, ncols); break;
-        LAMINA_IQ_MMVQ_FMTS(LAMINA_MMVQ)
-#undef LAMINA_MMVQ
-        default: refuse("iq_mmvq: type %d is not supported", t);
-    }
-    // clang-format on
-    check("iq_mmvq");
-}
-
-bool iq_mmvq_il_supported(int t) noexcept { return t == GgmlType::IQ3_S; }
-
-namespace {
-template <int R>
-void launch_iq3_s_il(const uint8_t* w, size_t rb, const void* x_q8_1, const void* x_il, float* y, int n_in, int n_out,
-                     int ncols, cudaStream_t s) {
-    const unsigned blocks = (unsigned) (((n_out + R - 1) / R + 3) / 4);
-    if (ncols == 1) {
-        mmvq_il_iq3_s_kernel<1, R><<<blocks, 128, 0, s>>>(w, rb, x_q8_1, nullptr, y, n_in, n_out);
-        return;
-    }
-    const Q81IlParts parts = q8_1_il_parts(x_il, n_in, ncols);
-    with_count<2, kMmvqMaxCols>(ncols, [&](auto cols) {
-        constexpr int N = cols;
-        mmvq_il_iq3_s_kernel<N, R><<<blocks, 128, 0, s>>>(w, rb, parts.pm, parts.d, y, n_in, n_out);
-    });
-}
-}   // namespace
-
-void iq_mmvq_il(int t, const void* w, const void* x_q8_1, const void* x_il, float* y, int n_in, int n_out, int ncols,
-                void* stream, int rows) {
-    if (t != GgmlType::IQ3_S || ncols < 1 || ncols > kMmvqMaxCols || n_in % 256 != 0) {
-        refuse("iq_mmvq_il: type %d, %d columns are not supported", t, ncols);
-    }
-    const size_t rb = iq_row_bytes(t, n_in);
-    const auto* W = (const uint8_t*) w;
-    cudaStream_t s = (cudaStream_t) stream;
-    switch (rows) {
-        case 1: launch_iq3_s_il<1>(W, rb, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
-        case 4: launch_iq3_s_il<4>(W, rb, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
-        default: launch_iq3_s_il<2>(W, rb, x_q8_1, x_il, y, n_in, n_out, ncols, s); break;
-    }
-    check("iq_mmvq_il");
-}
-
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream) {
     if (n < 0 || n % 256 != 0 || !is_iq(t)) {
         refuse("iq_dequant_f16: bad arguments");
@@ -1202,7 +1006,8 @@ struct Grouped {
     // The compiled widths' instances, each the fastest measured on an RTX 3090 and an RTX 5070 Ti: the i-quants, Q2_0
     // and IQ4_NL a half-warp a column of h at two blocks an SM (four entries a pass or one block an SM: 2-17% slower
     // at 1-2 tokens), but IQ3_S at 2560 values on an RTX 50 at one, where its two-block code keeps a 104-byte frame in
-    // the entry loop; Q4_K and Q5_K a warp for two columns at one (two: their code spills).  At every other width the
+    // the entry loop, and IQ1_M and Q2_K at 2048 values on an RTX 50 alone (a 3090 is the fastest with an entry a pass
+    // to 4 tokens); Q4_K and Q5_K a warp for two columns at one (two: their code spills).  At every other width the
     // formats of kNarrowRows take as many lanes a column as a row has calls over 256 values (which divide every width),
     // the others a warp for two columns; a format without a Split takes an entry a pass.
     template <int TG> void gate_up_of() const {
@@ -1219,6 +1024,9 @@ struct Grouped {
                 return gus<TG, 16, kWide.n_embd / 32, 1, 2, 2>();
             }
             if (plain() && L.n_embd == kNarrow.n_embd) return gus<TG, 16, kNarrow.n_embd / 32, 1, 2, 2>();
+        } else if constexpr (TG == GgmlType::IQ1_M || TG == GgmlType::Q2_K) {
+            if (plain() && L.n_embd == kNarrow.n_embd)
+                return rtx50() ? gus<TG, 16, kNarrow.n_embd / 32, 1, 2, 2>() : gus<TG, 32, 0, 2, 1, 0>();
         }
         if constexpr (!kDecodesOnce<TG>) gus<TG, 32, 0, 2, 1, 0>();
         else if constexpr (kNarrowRows<TG>) gus<TG, kCalls256<TG>, 0, 1, 2, 16 / kCalls256<TG>>();

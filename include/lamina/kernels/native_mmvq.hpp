@@ -11,11 +11,11 @@ inline constexpr int kMmvqMaxCols = 8;
 namespace lamina::kernels {
 
 // GGUF weight rows against q8_1 activations: Q2_0, Q4_0, Q5_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS
-// by llama.cpp's generic MMVQ (adapted from 3cf03257f), IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S by iq_mmvq
-// (iq_kernels.hpp). The activations are quantized as ggml's quantize_q8_1 (the build's ggml) writes them.
-// All pointers are device pointers, at least 4-byte aligned (an interleaved copy x_il kQ81IlAlign), with no overlap.
-// All calls enqueue on the explicit non-null CUDA stream; no allocation or wait.
-// The translation unit must use --use_fast_math, as ggml-cuda's build does.
+// by llama.cpp's generic MMVQ (adapted from 3cf03257f), IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_K,
+// Q4_1 and Q5_1 by iq_mmvq (iq_kernels.hpp). The activations are quantized as ggml's quantize_q8_1 (the build's ggml)
+// writes them. All pointers are device pointers, at least 4-byte aligned (an interleaved copy x_il kQ81IlAlign), with
+// no overlap. All calls enqueue on the explicit non-null CUDA stream; no allocation or wait. The translation unit must
+// use --use_fast_math, as ggml-cuda's build does.
 //
 // Shapes use GGUF order: n_in is the contiguous reduction dimension, n_out is
 // the weight row count, and ncols is the activation column/token count, 1..8.
@@ -114,9 +114,9 @@ Q81Out native_q8_1_out(void* x_q8_1, void* x_il, int n_in, int ncols);
 // tensor-core kernels where their table takes the format, rows and columns (native_mma.hpp: native_mmvq's output to
 // float rounding); else, bitwise native_mmvq's output, kernels in which a warp takes 1, 2 or 4 rows, reading 2+ columns
 // from the interleaved copy, where they are the faster (a table by format, columns and rows: Q4_0, IQ4_XS, Q4_K, Q5_K,
-// Q6_K and Q8_0 matrices of 2+ columns and 2048+ rows, Q8_0's of 2 columns from 4096, IQ3_S ones; before the RTX 50 at
-// 2 columns IQ4_XS, Q4_K, IQ3_S, output heads and short rows alone; Q8_0's rows a warp by what the card holds at once),
-// and native_mmvq otherwise.
+// Q6_K and Q8_0 matrices of 2+ columns and 2048+ rows, Q8_0's of 2 columns from 4096; before the RTX 50 at 2 columns
+// IQ4_XS, Q4_K, output heads and short rows alone; Q8_0's rows a warp by what the card holds at once; the i-quants by
+// iq_mmvq_il_takes), and native_mmvq otherwise.
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
                     int n_out, int ncols, void* stream, bool tensor_cores = true);
 // native_mmvq for 1 column, bitwise, where the model keeps its card busy from token to token (dense, or a MoE's experts

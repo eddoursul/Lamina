@@ -31,13 +31,13 @@ size_t iq_row_bytes(int ggml_type, int64_t n) noexcept;
 /// q8_1 blocks for `n_rows` rows of `n_cols` floats (n_cols a multiple of 32): y is n_rows * n_cols/32 blocks.
 void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream);
 
-/// y[c][r] = W[r] . x[c] for `ncols` columns of q8_1 activations (x stride n_in/32 blocks per column).
+/// y[c][r] = W[r] . x[c] for `ncols` columns, at most kMmvqMaxCols, of q8_1 activations (x stride n_in/32 blocks per
+/// column): each column's values bitwise the same at every column count.
 void iq_mmvq(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
-/// iq_mmvq for 2..8 columns from their interleaved copy (native_quantize_q8_1_il), or one from its q8_1 blocks,
-/// bitwise, a warp taking `rows` rows (1, 2 or 4): IQ3_S.
-bool iq_mmvq_il_supported(int ggml_type) noexcept;
-void iq_mmvq_il(int ggml_type, const void* w, const void* x_q8_1, const void* x_il, float* y, int n_in, int n_out,
-                int ncols, void* stream, int rows);
+/// iq_mmvq's values from the columns' interleaved copy (native_quantize_q8_1_il) alone, where iq_mmvq_il_takes: the
+/// i-quants of whole q8_1 blocks a call, at the row and column counts it is the faster for.
+bool iq_mmvq_il_takes(int ggml_type, int n_out, int ncols) noexcept;
+void iq_mmvq_il(int ggml_type, const void* w, const void* x_il, float* y, int n_in, int n_out, int ncols, void* stream);
 
 /// Dequantize `n` contiguous values (n a multiple of 256) to fp16; to fp32, the tests' reference (the values the fp16
 /// form rounds).

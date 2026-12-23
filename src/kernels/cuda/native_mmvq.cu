@@ -1450,12 +1450,12 @@ namespace {
 // Rows a warp at 1-4 columns ([ncols - 1]) and at 5-8 ([4]) by the row count, in classes around the model's shapes:
 // below 2048 (the shared expert's 640, the keys' 512), 4096 (the output projections' 2560), 8192 (the gate projection's
 // 6144), 12288 (qkv's 10240), and more (the queries' 12288, the head's); 0: native_mmvq's kernels, which spread a row
-// over four warps (IQ3_S's decode the weights once a column).  The fastest in the verify window on the RTX 3090 (the
-// kernels alone, CUPTI traces beside the other branches).  An RTX 50 takes IQ4_XS's 8192-12287 rows at 4 columns two
-// a warp, the faster there (14.2 us against 16.0 at 10240 rows, mm1_bench), where the 3090 keeps one (22.9-23.4
-// against 24.3-24.9).  Q4_0's from Gemma 4's shapes: 4 rows a warp up to 15-43% faster at 3-8 columns, 2 rows at 2-3
-// columns where 2048-2815 rows (its MoE's) take 1-2 us less.  il_rows has what the classes do not hold: the 2 columns
-// of an RTX 3090, and Q8_0's rows against the card's wave.
+// over four warps.  The fastest in the verify window on the RTX 3090 (the kernels alone, CUPTI traces beside the other
+// branches).  An RTX 50 takes IQ4_XS's 8192-12287 rows at 4 columns two a warp, the faster there (14.2 us against 16.0
+// at 10240 rows, mm1_bench), where the 3090 keeps one (22.9-23.4 against 24.3-24.9).  Q4_0's from Gemma 4's shapes: 4
+// rows a warp up to 15-43% faster at 3-8 columns, 2 rows at 2-3 columns where 2048-2815 rows (its MoE's) take 1-2 us
+// less.  il_rows has what the classes do not hold: the 2 columns of an RTX 3090, and Q8_0's rows against the card's
+// wave.
 constexpr int kIlCols = 5;   // the table's column counts: 1, 2, 3, 4, 5-8
 struct IlRows {
     int type;
@@ -1468,7 +1468,6 @@ constexpr IlRows kIlRows[] = {
     {GgmlType::Q6_K, {{0, 0, 0, 0, 0}, {0, 1, 1, 1, 1}, {0, 2, 2, 1, 1}, {0, 2, 2, 1, 2}, {0, 2, 2, 2, 2}}},
     {GgmlType::Q8_0, {{0, 0, 0, 0, 0}, {0, 0, 4, 2, 1}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},
     {GgmlType::Q4_0, {{0, 0, 0, 0, 0}, {0, 2, 4, 4, 4}, {0, 2, 4, 4, 4}, {0, 4, 4, 4, 4}, {0, 4, 4, 4, 4}}},
-    {GgmlType::IQ3_S, {{1, 1, 1, 2, 2}, {1, 2, 4, 2, 2}, {1, 1, 1, 1, 1}, {1, 2, 2, 1, 1}, {0, 2, 2, 2, 2}}},
 };
 constexpr int kQkvClass = 3;
 /// The tables' class of a row count: under 2048, from 2048, 4096, 8192, 12288
@@ -1534,8 +1533,7 @@ void native_mmvq_il_tune(int rows, bool one) {
 }
 
 namespace {
-/// The formats with native_mmvq_il's own kernels (IQ4_XS, Q4_K, Q5_K, Q6_K, Q8_0, Q4_0; the i-quants' are
-/// iq_mmvq_il's)
+/// The formats with native_mmvq_il's own kernels (the i-quants' are iq_mmvq_il's)
 bool il_format(int ggml_type) noexcept {
     return ggml_type == GgmlType::IQ4_XS || ggml_type == GgmlType::Q4_K || ggml_type == GgmlType::Q5_K ||
            ggml_type == GgmlType::Q6_K || ggml_type == GgmlType::Q8_0 || ggml_type == GgmlType::Q4_0;
@@ -1559,7 +1557,8 @@ void launch_il(int ggml_type, int r, const void* weights, const void* x_q8_1, co
 
 bool native_mmvq_il_takes(int ggml_type, int n_in, int n_out, int ncols) {
     if (ncols < 2 || ncols > kMmvqMaxCols) return false;
-    return (il_format(ggml_type) || iq_mmvq_il_supported(ggml_type)) && il_rows(ggml_type, ncols, n_in, n_out) != 0;
+    if (iq_mmvq_il_takes(ggml_type, n_out, ncols)) return true;
+    return il_format(ggml_type) && il_rows(ggml_type, ncols, n_in, n_out) != 0;
 }
 
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
@@ -1573,18 +1572,18 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
     if (ncols >= 2 && tensor_cores && !g_tune_rows &&
         native_mma(ggml_type, weights, x_il, y, n_in, n_out, ncols, stream))
         return;
-    const bool il = il_format(ggml_type);
+    if (iq_mmvq_il_takes(ggml_type, n_out, ncols)) {
+        validate_il(x_il);
+        iq_mmvq_il(ggml_type, weights, x_il, y, n_in, n_out, ncols, stream);
+        return;
+    }
     const int r = g_tune_rows && (ncols > 1 || g_tune_one) ? g_tune_rows : il_rows(ggml_type, ncols, n_in, n_out);
-    if (r == 0 || (!il && !iq_mmvq_il_supported(ggml_type))) {
+    if (r == 0 || !il_format(ggml_type)) {
         native_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
         return;
     }
     if (ncols == 1) validate_pointer(x_q8_1);
     else validate_il(x_il);
-    if (!il) {
-        iq_mmvq_il(ggml_type, weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream, r);
-        return;
-    }
     launch_il(ggml_type, r, weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream);
 }
 

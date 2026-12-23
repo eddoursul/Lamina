@@ -286,6 +286,7 @@ if(LAMINA_ENABLE_CUDA)
                           src/kernels/cuda/draft_proxy.cu
                           src/kernels/cuda/dflash.cu
                           src/kernels/cuda/iq_kernels.cu
+                          src/kernels/cuda/iq_mmvq.cu
                           src/kernels/cuda/nvfp4_gemm.cu
                           src/kernels/cuda/gemm.cu
                           src/kernels/ngram.cpp
@@ -683,6 +684,11 @@ if(LAMINA_ENABLE_CUDA)
   # native_mmvq's multi_exact contract, bitwise: a T-column call against T single-column calls on the same Q8_1
   # bytes, with the flag off as the negative control (synthetic, GPU, no model; the control assumes 32-lane warps)
   lamina_kernel_test(mmvq_multi_parity tests/kernels/mmvq_multi_parity.cpp)
+  # iq_mmvq's formats at 1..8 columns, from q8_1 blocks and from their interleaved copy, against llama.cpp's dots:
+  # bitwise (random codes).
+  lamina_kernel_test(iq_mmvq_parity tests/kernels/iq_mmvq_parity.cu)
+  target_include_directories(iq_mmvq_parity PRIVATE third_party/ggml third_party/ggml-tq src/kernels/cuda)
+  set_tests_properties(iq_mmvq_parity PROPERTIES SKIP_RETURN_CODE 77)   # no device
   # Several Q8_0 products in one launch (native_mmvq_jobs) against a launch each: bitwise.
   lamina_kernel_test(mmvq_jobs_parity tests/kernels/mmvq_jobs_parity.cpp)
   # A forward's products of one input in a group (Products::mm_group) against a call each: bitwise.

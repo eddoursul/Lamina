@@ -226,7 +226,7 @@ void Engine::make_activations() {
         for (const Layer& L : m->layers)
             for (const Mat* w : {&L.qkv, &L.zg, &L.ssm_out, &L.wq, &L.wk, &L.wv, &L.wo, &L.sh_gate, &L.sh_up,
                                  &L.sh_down, &L.ffn_gate, &L.ffn_up, &L.ffn_down})
-                il_quant = il_quant || (w->d != nullptr && w->type != GgmlType::Q8_0 && il_pays(w->type, 3));
+                il_quant = il_quant || (w->d != nullptr && w->type != GgmlType::Q8_0 && il_pays(*w, 4));
     }
     x16 = dzero<__half>(T * (size_t) max_in);
     // the F32 projections' widest output: the router with the
@@ -480,14 +480,14 @@ void Engine::il_stale(const void* p) {
     if (bool* ok = il_ok(p)) *ok = false;
 }
 
-bool Engine::il_pays(int type, int T) {
-    switch (type) {
+bool Engine::il_pays(const Mat& w, int T) {
+    switch (w.type) {
         case GgmlType::Q6_K: return T >= 2;
         case GgmlType::Q4_K:
         case GgmlType::Q5_K:
         case GgmlType::IQ4_XS: return T >= 3;
         case GgmlType::Q8_0: return T >= 4;
-        default: return false;
+        default: return K::native_mmvq_il_takes(w.type, w.n_in, w.n_out, T);
     }
 }
 
@@ -501,7 +501,7 @@ void Engine::prep_in(int T) {
 }
 
 void Engine::mmq(const Mat& w, const void* xq81, float* out, int T) {
-    if (bool* ok = il_ok(xq81); ok && il_mode && T >= 2 && T <= 8 && il_pays(w.type, T)) {
+    if (bool* ok = il_ok(xq81); ok && il_mode && T >= 2 && T <= 8 && il_pays(w, T)) {
         if (!*ok) {   // these rows' interleaved copy, on its first use
             K::native_q8_1_il_from(xq81, il_buf(xq81), w.n_in, T, st);
             *ok = true;
