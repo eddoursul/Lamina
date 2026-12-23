@@ -11,7 +11,7 @@ inline constexpr int kMmvqMaxCols = 8;
 namespace lamina::kernels {
 
 // GGUF weight rows against q8_1 activations: Q2_0, Q4_0, Q5_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS
-// by llama.cpp's generic MMVQ (adapted from 3cf03257f), IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_K,
+// by llama.cpp's generic MMVQ (adapted from 3cf03257f), IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_K,
 // Q4_1 and Q5_1 by iq_mmvq (iq_kernels.hpp). The activations are quantized as ggml's quantize_q8_1 (the build's ggml)
 // writes them. All pointers are device pointers, at least 4-byte aligned (an interleaved copy x_il kQ81IlAlign), with
 // no overlap. All calls enqueue on the explicit non-null CUDA stream; no allocation or wait. The translation unit must

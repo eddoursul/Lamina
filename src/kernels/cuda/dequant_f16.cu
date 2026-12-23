@@ -3,6 +3,7 @@
 #include "lamina/kernels/dequant_f16.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/launch.hpp"
+#include "lamina/kernels/native_mmvq.hpp"
 
 #include "dequant8.cuh"
 
@@ -104,17 +105,10 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
 
 }   // namespace
 
-namespace {
-// the i-quant formats (llama.cpp's dequantizers, iq_kernels.cu)
-bool iq_only(int t) {
-    return t == GgmlType::IQ2_XXS || t == GgmlType::IQ2_XS || t == GgmlType::IQ3_XXS || t == GgmlType::IQ3_S ||
-           t == GgmlType::IQ2_S || t == GgmlType::IQ1_M;
-}
-}   // namespace
-
 void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                  void* stream) {
-    if (iq_only(ggml_type)) {
+    // the dense formats without kernels here: the experts' dequantizers (iq_kernels.cu)
+    if (!with_type(ggml_type, [](auto) {}) && native_mmvq_supported(ggml_type)) {
         iq_dequant_f16(ggml_type, (const uint8_t*) blocks + (size_t) row0 * iq_row_bytes(ggml_type, cols), rows * cols,
                        out, stream);
         return;

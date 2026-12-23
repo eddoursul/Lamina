@@ -42,12 +42,13 @@ struct Fmt {
     const char* name;
     int block_elems, block_bytes, d_off, dmin_off;
 };
-// the dense formats of the IQ3_XXS and UD-Q4_K_XL files and Gemma 4's QAT ones (Q4_0); d_off: the fp16 block scale
+// the dense formats of the IQ3_XXS and UD-Q4_K_XL files, Gemma 4's QAT ones (Q4_0) and two of the 27B's low-bit files
+// (IQ1_S, IQ2_XXS); d_off: the fp16 block scale
 // (random bytes elsewhere)
 const Fmt kFmts[] = {
-    {23, "IQ4_XS", 256, 136, 0, -1}, {12, "Q4_K", 256, 144, 0, 2}, {13, "Q5_K", 256, 176, 0, 2},
-    {14, "Q6_K", 256, 210, 208, -1}, {8, "Q8_0", 32, 34, 0, -1},   {21, "IQ3_S", 256, 110, 0, -1},
-    {2, "Q4_0", 32, 18, 0, -1},
+    {23, "IQ4_XS", 256, 136, 0, -1}, {12, "Q4_K", 256, 144, 0, 2},  {13, "Q5_K", 256, 176, 0, 2},
+    {14, "Q6_K", 256, 210, 208, -1}, {8, "Q8_0", 32, 34, 0, -1},    {21, "IQ3_S", 256, 110, 0, -1},
+    {2, "Q4_0", 32, 18, 0, -1},      {19, "IQ1_S", 256, 50, 0, -1}, {16, "IQ2_XXS", 256, 66, 0, -1},
 };
 
 cudaStream_t g_s;

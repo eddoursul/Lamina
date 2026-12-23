@@ -22,11 +22,27 @@ struct Format {
     bool experts;   // iq_dequant_f16 takes it
 };
 constexpr Format kFormats[] = {
-    {"Q2_0", lamina::GgmlType::Q2_0, 64, 18, true},     {"Q4_0", lamina::GgmlType::Q4_0, 32, 18, false},
-    {"Q5_0", lamina::GgmlType::Q5_0, 32, 22, true},     {"Q8_0", lamina::GgmlType::Q8_0, 32, lamina::kQ8_0Bytes, true},
-    {"IQ4_NL", lamina::GgmlType::IQ4_NL, 32, 18, true}, {"Q3_K", lamina::GgmlType::Q3_K, 256, 110, true},
-    {"Q4_K", lamina::GgmlType::Q4_K, 256, 144, true},   {"Q5_K", lamina::GgmlType::Q5_K, 256, 176, true},
-    {"Q6_K", lamina::GgmlType::Q6_K, 256, 210, true},   {"IQ4_XS", lamina::GgmlType::IQ4_XS, 256, 136, true},
+    {"Q2_0", lamina::GgmlType::Q2_0, 64, 18, true},
+    {"Q4_0", lamina::GgmlType::Q4_0, 32, 18, false},
+    {"Q5_0", lamina::GgmlType::Q5_0, 32, 22, true},
+    {"Q8_0", lamina::GgmlType::Q8_0, 32, lamina::kQ8_0Bytes, true},
+    {"IQ4_NL", lamina::GgmlType::IQ4_NL, 32, 18, true},
+    {"Q3_K", lamina::GgmlType::Q3_K, 256, 110, true},
+    {"Q4_K", lamina::GgmlType::Q4_K, 256, 144, true},
+    {"Q5_K", lamina::GgmlType::Q5_K, 256, 176, true},
+    {"Q6_K", lamina::GgmlType::Q6_K, 256, 210, true},
+    {"IQ4_XS", lamina::GgmlType::IQ4_XS, 256, 136, true},
+    // through iq_dequant_f16 alone
+    {"IQ1_S", lamina::GgmlType::IQ1_S, 256, 50, true},
+    {"IQ1_M", lamina::GgmlType::IQ1_M, 256, 56, true},
+    {"IQ2_XXS", lamina::GgmlType::IQ2_XXS, 256, 66, true},
+    {"IQ2_XS", lamina::GgmlType::IQ2_XS, 256, 74, true},
+    {"IQ2_S", lamina::GgmlType::IQ2_S, 256, 82, true},
+    {"IQ3_XXS", lamina::GgmlType::IQ3_XXS, 256, 104, true},
+    {"IQ3_S", lamina::GgmlType::IQ3_S, 256, 110, true},
+    {"Q4_1", lamina::GgmlType::Q4_1, 32, 20, true},
+    {"Q5_1", lamina::GgmlType::Q5_1, 32, 24, true},
+    {"Q2_K", lamina::GgmlType::Q2_K, 256, 84, true},
 };
 constexpr int64_t kRows = 1536, kCols = 2560;
 constexpr int kTimed = 20;
