@@ -17,7 +17,6 @@
 #include "lamina/kernels/bf16_gemv.hpp"
 #include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/cpu/q8_0_rows.hpp"
-#include "lamina/kernels/draft_proxy.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/fused_gr.hpp"
 #include "lamina/kernels/gr.hpp"
@@ -839,7 +838,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeEmbed& embed, const Nat
         return false;
     }
     // the exact head's logits (the 2-bit copy's pick needs none: record_rest)
-    if (proxy_ == nullptr && head_logits_ == nullptr &&
+    if (!copy_.on() && head_logits_ == nullptr &&
         !head_logits_.alloc((size_t) kRestRows * (size_t) n_vocab_ * sizeof(float))) {
         err = "mtp: the draft logits do not fit";
         return false;
@@ -879,28 +878,18 @@ bool MtpDrafter::make_draft_head(const NativeHead* head, std::string& err) {
                                  dhead_.as<uint8_t>(), nullptr);
     cudaDeviceSynchronize();
     uint64_t bytes = (uint64_t) (n_dvocab_ * row_bytes) + ids_bytes;
-    // its 2-bit copy finds each draft's row (LAMINA_DRAFT_PROXY=0: the exact head over every row)
-    const char* px = std::getenv("LAMINA_DRAFT_PROXY");
-    const bool copy = px == nullptr || std::atoi(px) != 0;
-    const bool takes = copy && lamina::kernels::draft_proxy_supported(head->type(), (int) g_->n_embd);
-    if (takes) {
-        const int sh = compiled_shape(*g_);
-        const size_t pb = lamina::kernels::draft_proxy_bytes(n_dvocab_, sh);
-        const size_t sb = lamina::kernels::draft_proxy_scratch_bytes(n_dvocab_);
-        if (!proxy_.alloc(pb) || !proxy_scratch_.alloc(sb)) {
-            err = "mtp: the draft head's 2-bit copy does not fit";
-            return false;
-        }
-        cudaMemset(proxy_scratch_, 0, sb);
-        lamina::kernels::draft_proxy_pack(head->type(), dhead_.as<uint8_t>(), n_dvocab_, proxy_.as<uint8_t>(), nullptr,
-                                          sh);
-        cudaDeviceSynchronize();
-        bytes += pb + sb;
+    // its 2-bit copy finds each draft's row
+    const DraftHead::Made made =
+        copy_.make({head->type(), (int) g_->n_embd, n_dvocab_, dhead_, dvocab_.as<int32_t>()}, nullptr);
+    if (made == DraftHead::Made::no_room) {
+        err = "mtp: the draft head's 2-bit copy does not fit";
+        return false;
     }
+    bytes += copy_.bytes();
     vram_ += bytes;
     std::fprintf(stderr, "lamina mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) n_dvocab_,
                  (double) (n_dvocab_ * row_bytes) / kMiB);
-    if (copy && !takes)   // a head type or width the copy does not take
+    if (made == DraftHead::Made::no_kernels)
         std::fprintf(stderr, "lamina mtp: draft head over %lld tokens: the exact head (no 2-bit copy for it)\n",
                      (long long) n_dvocab_);
     return true;
@@ -909,8 +898,7 @@ bool MtpDrafter::make_draft_head(const NativeHead* head, std::string& err) {
 void MtpDrafter::drop_draft_head() {
     dhead_.reset();
     dvocab_.reset();
-    proxy_.reset();
-    proxy_scratch_.reset();
+    copy_.reset();
     n_dvocab_ = 0;
 }
 
@@ -1055,9 +1043,8 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
     const bool sub = dhead_ != nullptr;
     const int64_t nv = sub ? n_dvocab_ : n_vocab_;
-    if (proxy_ != nullptr) {   // the draft head's copy finds the row, the rows near it rescored exactly
-        draft_proxy_top1(head_->type(), proxy_.as<uint8_t>(), dhead_.as<uint8_t>(), xq_, nv, dvocab_.as<int32_t>(),
-                         out_ids_, probs_, proxy_scratch_, cs, compiled_shape(g));
+    if (copy_.on()) {   // the draft head's copy finds the row, the rows near it rescored exactly
+        copy_.pick(sample_, xq_, out_ids_, probs_, cs);
     } else {
         float* logits = head_logits_.as<float>();
         native_mmvq(head_->type(), sub ? dhead_.get() : head_->weights(), xq_, logits, (int) N, (int) nv, T, cs);

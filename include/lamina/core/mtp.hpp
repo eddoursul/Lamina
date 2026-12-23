@@ -28,6 +28,7 @@
 #pragma once
 
 #include "lamina/core/cuda_owners.hpp"
+#include "lamina/core/draft_head.hpp"
 #include "lamina/core/draft_pass.hpp"
 #include "lamina/core/drafter.hpp"
 #include "lamina/core/layer.hpp"
@@ -286,8 +287,7 @@ private:
     DeviceBuffer dhead_;                // bytes
     DeviceBuffer dvocab_;               // int32_t
     int64_t n_dvocab_ = 0;
-    DeviceBuffer proxy_;   ///< the draft head's 2-bit copy (draft_proxy.hpp); null: the exact head over every row
-    DeviceBuffer proxy_scratch_;
+    DraftHead copy_;       ///< the draft head's 2-bit copy; off: the exact head over every row
     int64_t window_ = 0;   // attention over the last window_ cells (0 = every cell)
     int64_t prompt_len_ = 0;
     int64_t first_cell() const;   ///< the prompt's first cell the request's window reaches (with a margin), or 0

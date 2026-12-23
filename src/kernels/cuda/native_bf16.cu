@@ -102,21 +102,6 @@ __global__ void bf16_expert_mmvf_kernel(const uint8_t* __restrict__ w, size_t st
             if (r < rows) y[(size_t) e * n_out + row0 + r] = acc[r][0];
 }
 
-constexpr int kMmvfMostBlock = 256;   // the block sizes are whole warps up to it
-
-int mmvf_block_size(int64_t n_in) {
-    int best = kWarpSize;
-    int64_t best_iterations = (n_in + 2 * kWarpSize - 1) / (2 * kWarpSize);
-    for (int candidate = 2 * kWarpSize; candidate <= kMmvfMostBlock; candidate += kWarpSize) {
-        const int64_t iterations = (n_in + 2 * candidate - 1) / (2 * candidate);
-        if (iterations < best_iterations) {
-            best_iterations = iterations;
-            best = candidate;
-        }
-    }
-    return best;
-}
-
 constexpr int64_t kMostInt = std::numeric_limits<int>::max();   // (the kernels' indices)
 
 /// A product's widths as the kernels take them: an even input width, outputs (of every matrix) within int

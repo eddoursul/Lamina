@@ -20,6 +20,21 @@ namespace lamina::kernels {
 namespace {
 
 constexpr int kMmvfMaxRows = kMmvqMaxCols;   // activation rows: a verify window's tokens
+constexpr int kMmvfMostBlock = 256;          // the block sizes are whole warps up to it
+
+/// The threads a row of `n_in` values takes: the fewest of the fewest passes over it
+constexpr int mmvf_block_size(int64_t n_in) {
+    int best = kWarpSize;
+    int64_t best_iterations = (n_in + 2 * kWarpSize - 1) / (2 * kWarpSize);
+    for (int candidate = 2 * kWarpSize; candidate <= kMmvfMostBlock; candidate += kWarpSize) {
+        const int64_t iterations = (n_in + 2 * candidate - 1) / (2 * candidate);
+        if (iterations < best_iterations) {
+            best_iterations = iterations;
+            best = candidate;
+        }
+    }
+    return best;
+}
 
 /// A weight pair's two values as floats: BF16 bits widened, or (F16) halves converted (llama.cpp's __half22float2)
 template <bool F16> __device__ __forceinline__ float2 mmvf_pair(uint32_t w) {

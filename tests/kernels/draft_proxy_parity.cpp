@@ -1,15 +1,16 @@
 // tests/kernels/draft_proxy_parity.cpp - draft_proxy (the drafter's head argmax through a 2-bit copy of its rows)
-// against native_mmvq + argmax_rows + row_top_prob_split, on synthetic Q6_K and Q8_0 heads of rows of 2560: with one
+// against the head's product (native_mmvq, bf16_gemv_fp32_mmvf_multi) on synthetic Q6_K, Q8_0 and BF16 heads: with one
 // row's logit clearly ahead (the activations lean on its weights), the pick is the exact argmax and the probability
-// within 0.05 of the exact one (the copy's terms for the rows it does not rescore); every launch repeats bitwise. Heads
-// of 40,525 rows (this branch's draft subset), 49,184 (6,148 candidates: 13 for some of the 512 rescoring warps) and
-// 106,299 (upstream's CJK subset), each with the copy's top-1 and the exact head timed; then the same at every other
-// compiled shape's width (core::kCompiledShapes: Qwen4-35B-A3B's 2048).
+// within 0.05 of the exact one (the copy's terms for the rows it does not rescore); every launch repeats bitwise.  The
+// rows gathered (a token's id apart from its row) or a whole head's, found by their ids.  Heads of 40,525 rows (a draft
+// subset), 49,184 (6,148 candidates: 13 for some of the 512 rescoring warps) and 106,299 (upstream's CJK subset) of
+// 2,560 values, then the models' other widths; the copy's top-1 and the exact head timed.
 // Usage: draft_proxy_parity --selftest
-#include "lamina/core/geometry.hpp"
+#include "lamina/artifact/ggml_type.hpp"
+#include "lamina/kernels/bf16_bits.hpp"
+#include "lamina/kernels/bf16_gemv.hpp"
 #include "lamina/kernels/draft_proxy.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
-#include "lamina/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -23,7 +24,9 @@
 
 namespace {
 
-int K = 0;   // a row's weights: the compiled shape under test's n_embd
+using lamina::GgmlType;
+
+int K = 0;   // a row's weights
 
 #define CK(x)                                                                                                          \
     do {                                                                                                               \
@@ -50,9 +53,17 @@ float half_to_float(uint16_t h) {
     return f;
 }
 
-// row r's weights, as ggml's dequantize_row_q6_K / q8_0
+// a row's weights, as ggml's dequantize_row_q6_K / q8_0
 void dequant(int type, const uint8_t* row, float* w) {
-    if (type == 8) {
+    if (type == GgmlType::BF16) {
+        for (int i = 0; i < K; ++i) {
+            uint16_t b;
+            std::memcpy(&b, row + 2 * i, 2);
+            w[i] = lamina::kernels::f32_from_bf16(b);
+        }
+        return;
+    }
+    if (type == GgmlType::Q8_0) {
         for (int b = 0; b < K / 32; ++b) {
             uint16_t d;
             std::memcpy(&d, row + b * 34, 2);
@@ -84,50 +95,70 @@ void dequant(int type, const uint8_t* row, float* w) {
     }
 }
 
-int run(int type, int rows, int shape) {
-    K = (int) lamina::core::kCompiledShapes[shape].n_embd;
-    const int ROWS = rows;
-    std::mt19937 rng(type * 7919 + ROWS);
-    using namespace lamina::kernels;
-    const size_t rb = native_mmvq_weight_bytes(type, K, 1);
-    std::vector<uint8_t> hw((size_t) ROWS * rb);
-    for (auto& v : hw) v = (uint8_t) rng();
-    const uint16_t dbits = 0x1419;   // a half of ~0.00125
-    for (int r = 0; r < ROWS; ++r) {
-        uint8_t* row = hw.data() + (size_t) r * rb;
-        if (type == 14)
-            for (int b = 0; b < K / 256; ++b) std::memcpy(row + b * 210 + 208, &dbits, 2);
-        else
-            for (int b = 0; b < K / 32; ++b) std::memcpy(row + b * 34, &dbits, 2);
+// `rows` random rows of `type`, their logits' scale alike
+std::vector<uint8_t> random_head(int type, int rows, size_t row_bytes, std::mt19937& rng) {
+    std::vector<uint8_t> h((size_t) rows * row_bytes);
+    if (type == GgmlType::BF16) {
+        std::normal_distribution<float> nd(0.0f, 0.05f);
+        for (size_t i = 0; i < h.size(); i += 2) {
+            const uint16_t b = lamina::kernels::bf16_from_f32(nd(rng));
+            std::memcpy(&h[i], &b, 2);
+        }
+        return h;
     }
+    for (auto& v : h) v = (uint8_t) rng();
+    const uint16_t dbits = 0x1419;   // a half of ~0.00125
+    const size_t block = type == GgmlType::Q6_K ? 210 : 34, at = type == GgmlType::Q6_K ? 208 : 0;
+    for (size_t o = 0; o < h.size(); o += block) std::memcpy(&h[o + at], &dbits, 2);
+    return h;
+}
+
+struct Case {
+    int type;
+    const char* name;
+    int rows, width;
+    bool by_id;   // the rows a whole head's, found by their ids
+};
+
+int run(const Case& c) {
+    using namespace lamina::kernels;
+    K = c.width;
+    const int ROWS = c.rows, HEAD = c.by_id ? ROWS + ROWS / 4 : ROWS, type = c.type;
+    std::mt19937 rng(type * 7919 + ROWS + K);
+    const size_t rb = type == GgmlType::BF16 ? (size_t) K * 2 : native_mmvq_weight_bytes(type, K, 1);
+    const std::vector<uint8_t> hw = random_head(type, HEAD, rb, rng);
+    // the rows' tokens: the head's first ones and the last ROWS / 8 of it, or (gathered) 3 r + 1
+    std::vector<int32_t> hmap(ROWS);
+    const int first = ROWS - ROWS / 8;
+    for (int i = 0; i < ROWS; ++i) hmap[i] = !c.by_id ? 3 * i + 1 : i < first ? i : HEAD - ROWS + i;
     cudaStream_t st;   // native_mmvq takes an explicit stream
     CK(cudaStreamCreate(&st));
-    void *w, *proxy, *scratch, *xq, *arg, *top;
+    void *w, *copy, *scratch, *xq;
     float *dx, *logits, *prob;
     int32_t *ids, *map;
     CK(cudaMalloc(&w, hw.size()));
     CK(cudaMemcpy(w, hw.data(), hw.size(), cudaMemcpyHostToDevice));
-    CK(cudaMalloc(&proxy, draft_proxy_bytes(ROWS, shape)));
+    CK(cudaMalloc(&map, hmap.size() * 4));
+    CK(cudaMemcpy(map, hmap.data(), hmap.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&copy, draft_proxy_bytes(ROWS, K)));
     CK(cudaMalloc(&scratch, draft_proxy_scratch_bytes(ROWS)));
     CK(cudaMemset(scratch, 0, draft_proxy_scratch_bytes(ROWS)));
-    CK(cudaMalloc(&xq, K / 32 * 36));
+    CK(cudaMalloc(&xq, native_q8_1_bytes(K, 1)));
     CK(cudaMalloc(&dx, K * 4));
-    CK(cudaMalloc(&logits, (size_t) ROWS * 4));
-    CK(cudaMalloc(&prob, 16));
-    CK(cudaMalloc(&ids, 16));
-    CK(cudaMalloc(&map, (size_t) ROWS * 4));
-    CK(cudaMalloc(&arg, argmax_rows_scratch_bytes(1)));
-    CK(cudaMalloc(&top, row_top_prob_scratch_bytes(1)));
-    CK(cudaMemset(top, 0, row_top_prob_scratch_bytes(1)));
-    std::vector<int32_t> hmap(ROWS);
-    for (int i = 0; i < ROWS; ++i) hmap[i] = 3 * i + 1;
-    CK(cudaMemcpy(map, hmap.data(), hmap.size() * 4, cudaMemcpyHostToDevice));
-    draft_proxy_pack(type, w, ROWS, proxy, st, shape);
-    CK(cudaDeviceSynchronize());
+    CK(cudaMalloc(&logits, (size_t) HEAD * 4));
+    CK(cudaMalloc(&prob, 8));
+    CK(cudaMalloc(&ids, 8));
+    const DraftRows rows{type, K, ROWS, w, map, c.by_id};
+    draft_proxy_pack(rows, copy, st);
+    const auto exact = [&] {
+        if (type == GgmlType::BF16) bf16_gemv_fp32_mmvf_multi(dx, (const uint16_t*) w, logits, K, HEAD, 1, st);
+        else native_mmvq(type, w, xq, logits, K, HEAD, 1, st);
+    };
     std::normal_distribution<float> nd(0.0f, 1.0f);
-    std::vector<float> x(K), wr(K), hl(ROWS);
+    std::vector<float> x(K), wr(K), hl(HEAD);
+    const auto row_of = [&](int r) { return hw.data() + (size_t) (c.by_id ? hmap[r] : r) * rb; };
     // the other rows' logits spread with std ~2 (as the draft head's do): the activations' noise against a row's norm
-    dequant(type, hw.data(), wr.data());
+    dequant(type, row_of(0), wr.data());
     double n0 = 0;
     for (float f : wr) n0 += (double) f * f;
     const float noise = (float) (2.0 / std::sqrt(n0));
@@ -136,91 +167,74 @@ int run(int type, int rows, int shape) {
     for (int v = 0; v < 40; ++v) {
         // the activations lean on row r's weights: its logit L = 10 .. 23.7 against the others' ~N(0, 2) (the best of
         // them ~8.5)
-        const int r = (int) (rng() % ROWS);
-        dequant(type, hw.data() + (size_t) r * rb, wr.data());
+        const int r = v % 4 == 3 ? ROWS - 1 - (int) (rng() % (ROWS / 8)) : (int) (rng() % ROWS);
+        dequant(type, row_of(r), wr.data());
         double n2 = 0;
         for (float f : wr) n2 += (double) f * f;
         const double L = 10.0 + 0.35 * v;
         for (int i = 0; i < K; ++i) x[i] = nd(rng) * noise + (float) (wr[i] * L / n2);
         CK(cudaMemcpy(dx, x.data(), K * 4, cudaMemcpyHostToDevice));
         native_quantize_q8_1(dx, xq, K, 1, st);
-        native_mmvq(type, w, xq, logits, K, ROWS, 1, st);
-        argmax_rows(logits, 1, ROWS, arg, ids, st);
-        row_top_prob_split(logits, 1, ROWS, ids, prob, top, st);
-        map_ids(ids, map, 1, st);
-        draft_proxy_top1(type, proxy, w, xq, ROWS, map, ids + 1, prob + 1, scratch, st, shape);
-        draft_proxy_top1(type, proxy, w, xq, ROWS, map, ids + 2, prob + 2, scratch, st, shape);
+        exact();
+        for (int i = 0; i < 2; ++i) draft_proxy_top1(rows, copy, dx, xq, ids + i, prob + i, scratch, st);
         CK(cudaDeviceSynchronize());
-        int32_t hid[3];
-        float hp[3];
-        CK(cudaMemcpy(hid, ids, 12, cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(hp, prob, 12, cudaMemcpyDeviceToHost));
+        int32_t hid[2];
+        float hp[2];
+        CK(cudaMemcpy(hid, ids, 8, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hp, prob, 8, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(hl.data(), logits, hl.size() * 4, cudaMemcpyDeviceToHost));
-        float t1 = -INFINITY, t2 = -INFINITY;   // the exact top two
-        for (float l : hl) {
+        // the exact pick, its lead and its probability among the rows
+        float t1 = -INFINITY, t2 = -INFINITY;
+        int32_t want = -1;
+        double z = 0;
+        for (int i = 0; i < ROWS; ++i) {
+            const float l = hl[c.by_id ? hmap[i] : i];
             if (l > t1) {
                 t2 = t1;
                 t1 = l;
+                want = hmap[i];
             } else if (l > t2) t2 = l;
         }
+        for (int i = 0; i < ROWS; ++i) z += std::exp((double) hl[c.by_id ? hmap[i] : i] - t1);
+        const double p = 1.0 / z;
         // a clear lead (3 logits, beyond the copy's error) must give the exact pick; within it the copy may pick a
         // near-tie (counted)
-        const bool pick = hid[1] == hid[0];
-        const bool repeat = hid[2] == hid[1] && std::memcmp(&hp[2], &hp[1], 4) == 0;
-        if (pick) pmax = std::max(pmax, (double) std::fabs(hp[1] - hp[0]));
+        const bool pick = hid[0] == want;
+        const bool repeat = hid[1] == hid[0] && std::memcmp(&hp[1], &hp[0], 4) == 0;
+        if (pick) pmax = std::max(pmax, std::fabs(hp[0] - p));
         close += !pick && t1 - t2 < 3.0f;
-        if (!repeat || (!pick && t1 - t2 >= 3.0f) || (pick && std::fabs(hp[1] - hp[0]) > 0.05f)) {
+        if (!repeat || (!pick && t1 - t2 >= 3.0f) || (pick && std::fabs(hp[0] - p) > 0.05)) {
             ++bad;
             std::printf("  vector %d (lead %.2f): exact %d (p %.4f), copy %d (p %.4f), again %d (p %.4f)\n", v, t1 - t2,
-                        hid[0], hp[0], hid[1], hp[1], hid[2], hp[2]);
+                        want, p, hid[0], hp[0], hid[1], hp[1]);
         }
     }
-    std::printf("draft_proxy %s: %s (%d rows of %d; 40 vectors; the probability within %.2e of the exact one; %d "
+    std::printf("draft_proxy %s: %s (%d rows of %d%s; 40 vectors; the probability within %.2e of the exact one; %d "
                 "near-ties picked otherwise)\n",
-                type == 14 ? "Q6_K" : "Q8_0", bad ? "FAIL" : "ok", ROWS, K, pmax, close);
-    // ---- timing: the copy's top-1 against the exact head over the same rows (the last vector's activations): what the
-    // 2-bit copy buys.  The exact path is native_mmvq + argmax_rows + row_top_prob_split + map_ids, as above.
-    {
+                c.name, bad ? "FAIL" : "ok", ROWS, K, c.by_id ? " by id" : "", pmax, close);
+    // ---- timing: the copy's top-1 against the head's product alone (the last vector's activations)
+    const auto timed = [&](const auto& launch) {
+        constexpr int kIters = 200;
         cudaEvent_t e0, e1;
         cudaEventCreate(&e0);
         cudaEventCreate(&e1);
-        const int iters = 200;
-        for (int i = 0; i < 20; ++i) draft_proxy_top1(type, proxy, w, xq, ROWS, map, ids, prob, scratch, st, shape);
+        for (int i = 0; i < kIters / 10; ++i) launch();
         cudaEventRecord(e0, st);
-        for (int i = 0; i < iters; ++i) draft_proxy_top1(type, proxy, w, xq, ROWS, map, ids, prob, scratch, st, shape);
+        for (int i = 0; i < kIters; ++i) launch();
         cudaEventRecord(e1, st);
         cudaEventSynchronize(e1);
-        float copy_ms;
-        cudaEventElapsedTime(&copy_ms, e0, e1);
-        auto exact = [&] {
-            native_mmvq(type, w, xq, logits, K, ROWS, 1, st);
-            argmax_rows(logits, 1, ROWS, arg, ids, st);
-            row_top_prob_split(logits, 1, ROWS, ids, prob, top, st);
-            map_ids(ids, map, 1, st);
-        };
-        for (int i = 0; i < 20; ++i) exact();
-        cudaEventRecord(e0, st);
-        for (int i = 0; i < iters; ++i) exact();
-        cudaEventRecord(e1, st);
-        cudaEventSynchronize(e1);
-        float exact_ms;
-        cudaEventElapsedTime(&exact_ms, e0, e1);
-        std::printf("  timing (%d rows): copy %.1f us, exact head %.1f us, %.1fx\n", ROWS, copy_ms * 1000.0f / iters,
-                    exact_ms * 1000.0f / iters, exact_ms / copy_ms);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, e0, e1);
         cudaEventDestroy(e0);
         cudaEventDestroy(e1);
-    }
-    cudaFree(w);
-    cudaFree(proxy);
-    cudaFree(scratch);
-    cudaFree(xq);
-    cudaFree(dx);
-    cudaFree(logits);
-    cudaFree(prob);
-    cudaFree(ids);
-    cudaFree(map);
-    cudaFree(arg);
-    cudaFree(top);
+        return ms * 1000.0f / kIters;
+    };
+    const float copy_us = timed([&] { draft_proxy_top1(rows, copy, dx, xq, ids, prob, scratch, st); });
+    const float exact_us = timed(exact);
+    std::printf("  timing: copy %.1f us, the product over %d rows %.1f us, %.1fx\n", copy_us, HEAD, exact_us,
+                exact_us / copy_us);
+    for (void* q : {w, copy, scratch, xq, (void*) dx, (void*) logits, (void*) prob, (void*) ids, (void*) map})
+        cudaFree(q);
     cudaStreamDestroy(st);
     return bad ? 1 : 0;
 }
@@ -232,13 +246,16 @@ int main(int argc, char** argv) {
         std::printf("usage: draft_proxy_parity --selftest\n");
         return 2;
     }
-    const int sizes[] = {40525, 49184, 106299};
+    constexpr int kQ6 = GgmlType::Q6_K, kQ8 = GgmlType::Q8_0, kBf = GgmlType::BF16;
+    const Case cases[] = {
+        {kQ6, "Q6_K", 40525, 2560, false}, {kQ8, "Q8_0", 40525, 2560, false},  {kQ6, "Q6_K", 49184, 2560, false},
+        {kQ8, "Q8_0", 49184, 2560, false}, {kQ6, "Q6_K", 106299, 2560, false}, {kQ8, "Q8_0", 106299, 2560, false},
+        {kQ6, "Q6_K", 40525, 2048, false}, {kQ8, "Q8_0", 98330, 2048, true},   {kQ6, "Q6_K", 98330, 5120, true},
+        {kQ8, "Q8_0", 98330, 5120, true},  {kBf, "BF16", 120832, 3072, false}, {kQ8, "Q8_0", 40525, 3072, true},
+        {kBf, "BF16", 40525, 2560, true},
+    };
     int bad = 0;
-    for (int shape = 0; shape < lamina::core::kShapeCount; ++shape)
-        for (const int rows : sizes) {
-            std::printf("\n== %d rows of %lld ==\n", rows, (long long) lamina::core::kCompiledShapes[shape].n_embd);
-            bad |= run(14, rows, shape);
-            bad |= run(8, rows, shape);
-        }
+    for (const Case& c : cases) bad += run(c);
+    std::printf("draft_proxy_parity: %s\n", bad ? "FAIL" : "ok");
     return bad ? 1 : 0;
 }

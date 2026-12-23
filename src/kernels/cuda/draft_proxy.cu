@@ -1,15 +1,15 @@
 // src/kernels/cuda/draft_proxy.cu - see include/lamina/kernels/draft_proxy.hpp.
 //
-// Built with --use_fast_math like native_mmvq.cu, whose Q6_K and Q8_0 x q8_1 dots the exact rescoring repeats (the
-// same thread-to-block mapping, sums in the same order: bitwise its logits).
+// Built with --use_fast_math like native_mmvq.cu and native_bf16.cu, whose products the exact rescoring repeats (the
+// same thread-to-block mapping, sums in the same order: bitwise their logits).
 #include "lamina/artifact/ggml_type.hpp"
-#include "lamina/core/geometry.hpp"
 #include "lamina/kernels/dp4a.hpp"
 #include "lamina/kernels/draft_proxy.hpp"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/order_key.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/warp.cuh"
+#include "mmvf_multi.cuh"
 #include "vecdotq.cuh"
 
 #include <cuda_fp16.h>
@@ -17,30 +17,57 @@
 
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 namespace lamina::kernels {
 namespace {
 
-constexpr int SCORE_WARPS = 4;   // a tile's warps, a quarter of the row each
 constexpr int PER = 4;           // candidates a tile of 32 rows keeps
 constexpr float WINDOW = 8.0f;   // rescored: a copy score within this of the best one
-constexpr int RS_BLOCKS = 64, RS_T = 256, RS_W = RS_T / kWarpSize;   // the rescoring: a warp a row, a fixed 64-block
-                                                                     // grid
+constexpr int RS_BLOCKS = 64, RS_T = 256, RS_W = RS_T / kWarpSize;   // the rescoring: a fixed 64-block grid
 static_assert(RS_BLOCKS == 2 * kWarpSize);   // the last block folds 2 * kWarpSize = RS_BLOCKS shares
-// A row of compiled shape SH (core/geometry.hpp): the kernels are templates of it
-template <int SH> struct Row {
-    static constexpr int K = (int) lamina::core::kCompiledShapes[SH].n_embd;   // a row's weights
-    static constexpr int G = K / 32;   // its 32-weight groups (a q8_1 block each)
-    static constexpr int W4 = G / 2;   // its uint4 of codes, two groups each
-    static constexpr int W4_WARP = W4 / SCORE_WARPS;
-    static_assert(K % 256 == 0 && W4 % SCORE_WARPS == 0, "whole Q6_K blocks, the row in four warps' quarters");
+
+/// A row of K weights: the kernels are templates of it
+template <int K_> struct Row {
+    static constexpr int K = K_;
+    static constexpr int G = K / 32;                 // its 32-weight groups (a q8_1 block each)
+    static constexpr int W4 = G / 2;                 // its uint4 of codes, two groups each
+    static constexpr int WARPS = K > 4096 ? 8 : 4;   // a scored tile's warps, an equal part of the row each
+    static constexpr int W4_WARP = W4 / WARPS;
+    static_assert(K % 256 == 0 && W4 % WARPS == 0, "whole Q6_K blocks, the row in its warps' equal parts");
 };
+
+/// The widths with kernels: Qwen4-35B-A3B's and Qwen3.6's, Flash-Next's, Hy4-flash's, Qwen3.8-27B's
+constexpr int kWidths[] = {2048, 2560, 3072, 5120};
+/// f(std::integral_constant<int, K>) for the width n_in; false where it has no kernels
+template <int I = 0, class Fn> bool with_width(int n_in, Fn&& f) {
+    if constexpr (I == (int) (sizeof kWidths / sizeof kWidths[0])) return false;
+    else {
+        if (n_in != kWidths[I]) return with_width<I + 1>(n_in, f);
+        f(std::integral_constant<int, kWidths[I]>{});
+        return true;
+    }
+}
+/// f(std::integral_constant<int, TYPE>) for a row type with kernels; false for another
+template <class Fn> bool with_type(int type, Fn&& f) {
+    switch (type) {
+        case GgmlType::Q6_K: f(std::integral_constant<int, GgmlType::Q6_K>{}); return true;
+        case GgmlType::Q8_0: f(std::integral_constant<int, GgmlType::Q8_0>{}); return true;
+        case GgmlType::BF16: f(std::integral_constant<int, GgmlType::BF16>{}); return true;
+        default: return false;
+    }
+}
 
 int64_t tiles_of(int64_t n_rows) { return (n_rows + 31) / 32; }
 
-template <int SH> __host__ __device__ constexpr size_t row_bytes_of(int type) {
-    return type == GgmlType::Q6_K ? (size_t) (Row<SH>::K / 256) * sizeof(block_q6_K)
-                                  : (size_t) Row<SH>::G * sizeof(block_q8_0);
+template <int K, int TYPE>
+constexpr size_t kRowBytes = TYPE == GgmlType::Q6_K   ? K / 256 * sizeof(block_q6_K)
+                             : TYPE == GgmlType::Q8_0 ? K / 32 * sizeof(block_q8_0)
+                                                      : K * sizeof(uint16_t);
+
+/// Where the copy's row r lies among the head's: `from` its ids, or null
+__device__ __forceinline__ size_t head_row(const int32_t* from, int64_t r) {
+    return (size_t) (from != nullptr ? from[r] : r);
 }
 
 // ---- the copy: codes [tile][w4][lane] uint4 (two groups: 2 x 64 bits of 2-bit codes), then scales [tile][w4][lane]
@@ -67,19 +94,26 @@ __device__ void group_q80(const uint8_t* row, int g, float* w) {
     for (int l = 0; l < 32; ++l) w[l] = d * (float) b->qs[l];
 }
 
+__device__ void group_bf16(const uint8_t* row, int g, float* w) {
+    const uint16_t* b = reinterpret_cast<const uint16_t*>(row) + 32 * g;
+    for (int l = 0; l < 32; ++l) w[l] = f32_from_bf16(b[l]);
+}
+
 // One thread per (row, group): the group's weights at four levels (-1.5, -0.5, 0.5, 1.5) x a half scale, the scale
 // (of six) that leaves the least squared error
-template <int SH, int TYPE>
-__global__ void pack_kernel(const uint8_t* __restrict__ rows, int64_t n, uint4* __restrict__ wq,
-                            uint16_t* __restrict__ sc) {
-    constexpr int G = Row<SH>::G, W4 = Row<SH>::W4;
+template <int K, int TYPE>
+__global__ void pack_kernel(const uint8_t* __restrict__ rows, const int32_t* __restrict__ from, int64_t n,
+                            uint4* __restrict__ wq, uint16_t* __restrict__ sc) {
+    constexpr int G = Row<K>::G, W4 = Row<K>::W4;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * G) return;
     const int64_t row = i / G;
     const int g = (int) (i % G);
     float w[32], amax = 1e-9f;
-    if (TYPE == GgmlType::Q6_K) group_q6k(rows + (size_t) row * row_bytes_of<SH>(GgmlType::Q6_K), g, w);
-    else group_q80(rows + (size_t) row * row_bytes_of<SH>(GgmlType::Q8_0), g, w);
+    const uint8_t* at_row = rows + head_row(from, row) * kRowBytes<K, TYPE>;
+    if constexpr (TYPE == GgmlType::Q6_K) group_q6k(at_row, g, w);
+    else if constexpr (TYPE == GgmlType::Q8_0) group_q80(at_row, g, w);
+    else group_bf16(at_row, g, w);
     for (int l = 0; l < 32; ++l) amax = fmaxf(amax, fabsf(w[l]));
     float best_s = amax / 1.5f, best_e = INFINITY;
     for (int t = 0; t < 6; ++t) {
@@ -116,17 +150,17 @@ __global__ void pack_kernel(const uint8_t* __restrict__ rows, int64_t n, uint4* 
     sc[at * 2 + h] = __half_as_ushort(hs);
 }
 
-// One tile of 32 rows a block, four warps splitting the row, lane = row: the approximate scores; the tile's best PER
+// One tile of 32 rows a block, its warps splitting the row, lane = row: the approximate scores; the tile's best PER
 // (score, row), its softmax partial (max, sum of exp(score - max)) and its max into `gmax`.
-template <int SH>
-__global__ void __launch_bounds__(SCORE_WARPS* kWarpSize)
+template <int K>
+__global__ void __launch_bounds__(Row<K>::WARPS* kWarpSize)
 score_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc, const BlockQ8_1* __restrict__ x, int n_rows,
              float2* __restrict__ cand, float2* __restrict__ part, unsigned* __restrict__ gmax) {
-    constexpr int G = Row<SH>::G, W4 = Row<SH>::W4, W4_WARP = Row<SH>::W4_WARP;
-    static_assert(G <= SCORE_WARPS * kWarpSize, "a thread a group's sums");
+    constexpr int G = Row<K>::G, W4 = Row<K>::W4, W4_WARP = Row<K>::W4_WARP, WARPS = Row<K>::WARPS;
+    static_assert(G <= WARPS * kWarpSize, "a thread a group's sums");
     __shared__ __align__(16) int xi[G * 8];
     __shared__ float xs[G], xdd[G];
-    __shared__ float red[SCORE_WARPS][kWarpSize];
+    __shared__ float red[WARPS][kWarpSize];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, tile = blockIdx.x;
     const size_t base = ((size_t) tile * W4 + warp * W4_WARP) * 32 + lane;
     uint4 w[W4_WARP];
@@ -136,7 +170,7 @@ score_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc, cons
         w[j] = __ldcs(wq + base + (size_t) j * 32);
         s[j] = __ldcs(sc + base + (size_t) j * 32);
     }
-    for (int i = tid; i < G * 8; i += SCORE_WARPS * kWarpSize) xi[i] = reinterpret_cast<const int*>(x[i / 8].qs)[i % 8];
+    for (int i = tid; i < G * 8; i += WARPS * kWarpSize) xi[i] = reinterpret_cast<const int*>(x[i / 8].qs)[i % 8];
     if (tid < G) {
         const int* q = reinterpret_cast<const int*>(x[tid].qs);
         int sum = 0;
@@ -174,7 +208,9 @@ score_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc, cons
     if (warp != 0) return;
     const float ninf = __int_as_float(0xff800000);
     const int row = tile * 32 + lane;
-    float v = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
+    float v = red[0][lane];
+#pragma unroll
+    for (int i = 1; i < WARPS; ++i) v += red[i][lane];
     if (row >= n_rows) v = ninf;
     float m = v;
     m = warp_max(m);
@@ -240,105 +276,170 @@ template <int G> __device__ float q80_row(const block_q8_0* __restrict__ w, cons
     return warp_sum(t);
 }
 
-// Every candidate within WINDOW of the best copy score m (the tiles' atomic max), a warp each across the GPU.  Each
-// block sums its share of the tiles' softmax partials relative to m, and of the rescored rows' swaps (the exact term
-// for the copy's), and keeps its best exact row (the lowest on a tie); the last block to finish combines the blocks in
-// order: the pick, and its probability 1 / (sum * exp(m - best)).  Fixed shares and orders, so the result does not
-// depend on timing.  It leaves `gmax` and `ticket` zero for the next launch.
-template <int SH, int TYPE>
-__global__ void __launch_bounds__(RS_T)
-rescore_kernel(const uint8_t* __restrict__ rows, const BlockQ8_1* __restrict__ x, int n_tiles,
-               const int32_t* __restrict__ map, const float2* __restrict__ cand, const float2* __restrict__ part,
-               float4* __restrict__ blk, unsigned* __restrict__ gmax, unsigned* __restrict__ ticket,
-               int32_t* __restrict__ out_id, float* __restrict__ out_prob) {
-    constexpr int K = Row<SH>::K, G = Row<SH>::G;
-    __shared__ __align__(16) int2 xe[G * 8];
-    __shared__ float wsum[RS_W], wbv[RS_W];
-    __shared__ int wbi[RS_W];
+// ---- the rescoring: every candidate within WINDOW of the best copy score m (the tiles' atomic max), across the GPU.
+// Each block sums its share of the tiles' softmax partials relative to m, and of the rescored rows' swaps (the exact
+// term for the copy's), and keeps its best exact row (the lowest on a tie); the last block to finish combines the
+// blocks in order: the pick, and its probability 1 / (sum * exp(m - best)).  Fixed shares and orders, so the result
+// does not depend on timing.  It leaves `gmax` and `ticket` zero for the next launch.
+
+/// What both rescoring kernels take beside the rows and the activations
+struct Rescore {
+    int n_tiles;
+    const int32_t* ids;    // the rows' tokens (null: themselves)
+    const int32_t* from;   // where the rows lie in the head (head_row)
+    const float2 *cand, *part;
+    float4* blk;
+    unsigned *gmax, *ticket;
+    int32_t* out_id;
+    float* out_prob;
+};
+
+/// A share of the softmax and its best exact row
+struct Best {
+    float sum, v;
+    int row;
+
+    __device__ __forceinline__ static Best none(float sum) { return {sum, __int_as_float(0xff800000), 0x7fffffff}; }
+    __device__ __forceinline__ void take(float y, int r) {
+        if (y > v || (y == v && r < row)) {
+            v = y;
+            row = r;
+        }
+    }
+    /// The candidate of copy score `c`, its exact one y
+    __device__ __forceinline__ void swap(float y, float c, int r, float m) {
+        sum += __expf(y - m) - __expf(c - m);
+        take(y, r);
+    }
+};
+
+/// This thread's tiles' partials
+__device__ __forceinline__ float partial_share(const Rescore& a, float m) {
+    float sum = 0.0f;
+    for (int t = blockIdx.x + gridDim.x * threadIdx.x; t < a.n_tiles; t += gridDim.x * RS_T) {
+        const float2 p = a.part[t];
+        if (p.y > 0.0f) sum += p.y * __expf(p.x - m);
+    }
+    return sum;
+}
+
+/// The block's share (thread 0's) to the others', which the last block folds into the pick
+__device__ __forceinline__ void fold_blocks(const Rescore& a, const Best& mine, float m) {
     __shared__ bool last;
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        a.blk[blockIdx.x] = make_float4(mine.sum, mine.v, __int_as_float(mine.row), 0.0f);
+        __threadfence();
+        last = atomicAdd(a.ticket, 1u) == gridDim.x - 1;
+    }
+    __syncthreads();
+    if (!last || tid >= kWarpSize) return;
+    __threadfence();
+    const float4 qa = __ldcg(a.blk + tid), qb = __ldcg(a.blk + tid + kWarpSize);
+    Best b{qa.x + qb.x, qa.y, __float_as_int(qa.z)};
+    b.take(qb.y, __float_as_int(qb.z));
+#pragma unroll
+    for (int o = kWarpSize / 2; o; o >>= 1) {
+        b.sum += __shfl_xor_sync(0xffffffffu, b.sum, o);
+        const float ov = __shfl_xor_sync(0xffffffffu, b.v, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, b.row, o);
+        b.take(ov, oi);
+    }
+    if (tid == 0) {
+        const int row = b.row < 0x7fffffff ? b.row : 0;
+        *a.out_id = a.ids != nullptr ? a.ids[row] : row;
+        *a.out_prob = 1.0f / fmaxf(b.sum * __expf(m - b.v), 1.0f);   // the pick's own term is 1
+        *a.gmax = 0u;
+        *a.ticket = 0u;
+    }
+}
+
+// Q6_K and Q8_0: a warp a candidate
+template <int K, int TYPE>
+__global__ void __launch_bounds__(RS_T) rescore_kernel(const uint8_t* __restrict__ rows,
+                                                       const BlockQ8_1* __restrict__ x, Rescore a) {
+    constexpr int G = Row<K>::G;
+    __shared__ __align__(16) int2 xe[G * 8];
+    __shared__ Best share[RS_W];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     if (TYPE == GgmlType::Q6_K)
         for (int i = tid; i < G * 8; i += RS_T) {
             const BlockQ8_1* b = x + i / 8;
             xe[i] = make_int2(reinterpret_cast<const int*>(b->qs)[i % 8], __float_as_int(__low2float(b->ds)));
         }
-    const float ninf = __int_as_float(0xff800000);
-    const float m = order_key_float(*gmax), lo = m - WINDOW;
-    float sum = 0.0f;   // this thread's tiles, then (lane 0) its warp's swaps
-    for (int t = blockIdx.x + gridDim.x * tid; t < n_tiles; t += gridDim.x * RS_T) {
-        const float2 p = part[t];
-        if (p.y > 0.0f) sum += p.y * __expf(p.x - m);
-    }
+    const float m = order_key_float(*a.gmax), lo = m - WINDOW;
+    Best mine = Best::none(partial_share(a, m));
     __syncthreads();   // xe
-    float bv = ninf;
-    int bi = 0x7fffffff;
-    const int nc = n_tiles * PER;
-    // the candidates a warp each, grid-stride: any number, in a fixed order (each read from L2 as it comes: loaded
-    // ahead, 12 a warp, they took 1-2 us longer a launch)
+    const int nc = a.n_tiles * PER;
+    // the candidates grid-stride: any number, in a fixed order (each read from L2 as it comes: loaded ahead, 12 a warp,
+    // they took 1-2 us longer a launch)
 #pragma unroll 1
     for (int slot = blockIdx.x * RS_W + warp; slot < nc; slot += gridDim.x * RS_W) {
-        const float2 c = cand[slot];
-        if (!(c.x > ninf && c.x >= lo)) continue;
+        const float2 c = a.cand[slot];
+        if (!(c.x > __int_as_float(0xff800000) && c.x >= lo)) continue;
         const int row = __float_as_int(c.y);
+        const uint8_t* w = rows + head_row(a.from, row) * kRowBytes<K, TYPE>;
         float y;
-        if (TYPE == GgmlType::Q6_K)
-            y = q6k_row<K>(reinterpret_cast<const block_q6_K*>(rows) + (size_t) row * (K / 256), xe, lane);
-        else y = q80_row<G>(reinterpret_cast<const block_q8_0*>(rows) + (size_t) row * G, x, lane);
-        if (lane == 0) {
-            sum += __expf(y - m) - __expf(c.x - m);
-            if (y > bv || (y == bv && row < bi)) {
-                bv = y;
-                bi = row;
-            }
-        }
+        if (TYPE == GgmlType::Q6_K) y = q6k_row<K>(reinterpret_cast<const block_q6_K*>(w), xe, lane);
+        else y = q80_row<G>(reinterpret_cast<const block_q8_0*>(w), x, lane);
+        if (lane == 0) mine.swap(y, c.x, row, m);
     }
-    sum = warp_sum(sum);
-    if (lane == 0) {
-        wsum[warp] = sum;
-        wbv[warp] = bv;
-        wbi[warp] = bi;
-    }
+    mine.sum = warp_sum(mine.sum);
+    if (lane == 0) share[warp] = mine;
     __syncthreads();
-    if (tid == 0) {
-        float s = wsum[0], v = wbv[0];
-        int i0 = wbi[0];
+    if (tid == 0)
         for (int i = 1; i < RS_W; ++i) {
-            s += wsum[i];
-            if (wbv[i] > v || (wbv[i] == v && wbi[i] < i0)) {
-                v = wbv[i];
-                i0 = wbi[i];
-            }
+            mine.sum += share[i].sum;
+            mine.take(share[i].v, share[i].row);
         }
-        blk[blockIdx.x] = make_float4(s, v, __int_as_float(i0), 0.0f);
-        __threadfence();
-        last = atomicAdd(ticket, 1u) == gridDim.x - 1;
-    }
+    fold_blocks(a, mine, m);
+}
+
+// BF16: the block a candidate, as bf16_gemv_fp32_mmvf_multi's
+template <int K> constexpr int kProductBlock = mmvf_block_size(K);
+template <int K>
+__global__ void __launch_bounds__(RS_T) rescore_bf16_kernel(const uint16_t* __restrict__ rows,
+                                                            const float* __restrict__ x, Rescore a) {
+    static_assert(kProductBlock<K> == RS_T);
+    __shared__ float2 list[RS_T];
+    __shared__ int n_list, count[RS_W];
+    __shared__ float wsum[RS_W];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const float m = order_key_float(*a.gmax), lo = m - WINDOW;
+    Best mine = Best::none(0.0f);
+    const float share = warp_sum(partial_share(a, m));
+    if (lane == 0) wsum[warp] = share;
     __syncthreads();
-    if (!last || warp != 0) return;
-    __threadfence();
-    const float4 qa = __ldcg(blk + lane), qb = __ldcg(blk + lane + kWarpSize);
-    float s = qa.x + qb.x, v = qa.y;
-    int i0 = __float_as_int(qa.z);
-    if (qb.y > v || (qb.y == v && __float_as_int(qb.z) < i0)) {
-        v = qb.y;
-        i0 = __float_as_int(qb.z);
-    }
+    if (tid == 0)
+        for (int i = 0; i < RS_W; ++i) mine.sum += wsum[i];
+    const int nc = a.n_tiles * PER;
+    // the block's slots RS_T at a time, those to rescore listed in their order (a warp's by its lanes' flags)
+    for (int s0 = blockIdx.x; s0 < nc; s0 += gridDim.x * RS_T) {
+        const int slot = s0 + gridDim.x * tid;
+        const float2 c = slot < nc ? a.cand[slot] : make_float2(__int_as_float(0xff800000), 0.0f);
+        const bool near = c.x > __int_as_float(0xff800000) && c.x >= lo;
+        const uint32_t flags = __ballot_sync(0xffffffffu, near);
+        if (lane == 0) count[warp] = __popc(flags);
+        __syncthreads();
+        int at = __popc(flags & ((1u << lane) - 1u));
 #pragma unroll
-    for (int o = 16; o; o >>= 1) {
-        s += __shfl_xor_sync(0xffffffffu, s, o);
-        const float ov = __shfl_xor_sync(0xffffffffu, v, o);
-        const int oi = __shfl_xor_sync(0xffffffffu, i0, o);
-        if (ov > v || (ov == v && oi < i0)) {
-            v = ov;
-            i0 = oi;
+        for (int i = 0; i < RS_W; ++i)
+            if (i < warp) at += count[i];
+        if (near) list[at] = c;
+        if (tid == RS_T - 1) n_list = at + (near ? 1 : 0);
+        __syncthreads();
+        const int n = n_list;
+#pragma unroll 1
+        for (int i = 0; i < n; ++i) {
+            const float2 e = list[i];
+            const int row = __float_as_int(e.y);
+            float y[1][1];
+            mmvf_multi_rows<RS_T, 1, false, 1>(x, rows + head_row(a.from, row) * K, K, 1, 1, y);
+            if (tid == 0) mine.swap(y[0][0], e.x, row, m);
+            __syncthreads();
         }
     }
-    if (lane == 0) {
-        *out_id = map[i0 < 0x7fffffff ? i0 : 0];
-        *out_prob = 1.0f / fmaxf(s * __expf(m - v), 1.0f);   // the pick's own term is 1
-        *gmax = 0u;
-        *ticket = 0u;
-    }
+    fold_blocks(a, mine, m);
 }
 
 void check(const char* what) {
@@ -346,29 +447,29 @@ void check(const char* what) {
     if (e != cudaSuccess) cuda_failed("%s: %s", what, cudaGetErrorString(e));
 }
 
-// a compiled shape's index, or a refusal naming `what`
-int shape_or_throw(int shape, const char* what) {
-    if (shape < 0 || shape >= lamina::core::kShapeCount) refuse("%s: no compiled shape %d", what, shape);
-    return shape;
-}
-// a row's uint4 of codes in compiled shape `shape`
-int w4_of(int shape) {
-    int w4 = 0;
-    lamina::core::with_shape(shape, [&](auto sh) { w4 = Row<sh>::W4; });
-    return w4;
+/// The copy's codes and the scales after them
+struct Copy {
+    uint4* codes;
+    void* scales;
+};
+Copy copy_at(void* proxy, int64_t n_rows, int n_in) {
+    return {(uint4*) proxy, (char*) proxy + draft_proxy_bytes(n_rows, n_in) / 5 * 4};
 }
 
-// the types whose rows the proxy packs and the exact rescoring reads
-bool proxy_type(int ggml_type) { return ggml_type == GgmlType::Q6_K || ggml_type == GgmlType::Q8_0; }
+void check_rows(const char* what, const DraftRows& r) {
+    if (!draft_proxy_supported(r.type, r.n_in) || r.n <= 0 || r.n > INT32_MAX)   // the kernels' row ids are ints
+        refuse("%s: %lld rows of %d values of type %d", what, (long long) r.n, r.n_in, r.type);
+    if (r.data == nullptr || (r.by_id && r.ids == nullptr)) refuse("%s: no rows, or no ids to find them by", what);
+}
 
 }   // namespace
 
 bool draft_proxy_supported(int ggml_type, int n_in) noexcept {
-    return lamina::core::shape_of_width(n_in) >= 0 && proxy_type(ggml_type);
+    return with_width(n_in, [](auto) {}) && with_type(ggml_type, [](auto) {});
 }
 
-size_t draft_proxy_bytes(int64_t n_rows, int shape) {
-    return (size_t) tiles_of(n_rows) * w4_of(shape_or_throw(shape, "draft_proxy_bytes")) * 32 * (16 + 4);
+size_t draft_proxy_bytes(int64_t n_rows, int n_in) {   // 16 bytes of codes and 4 of scales a 64 weights
+    return (size_t) tiles_of(n_rows) * 32 * (size_t) (n_in / 64) * (16 + 4);
 }
 
 size_t draft_proxy_scratch_bytes(int64_t n_rows) {
@@ -376,50 +477,45 @@ size_t draft_proxy_scratch_bytes(int64_t n_rows) {
            2 * sizeof(unsigned);
 }
 
-void draft_proxy_pack(int ggml_type, const void* rows, int64_t n_rows, void* proxy, void* stream, int shape) {
-    if (!proxy_type(ggml_type) || n_rows <= 0)
-        refuse("draft_proxy_pack: type %d or %lld rows unsupported", ggml_type, (long long) n_rows);
-    const int64_t tiles = tiles_of(n_rows);
-    cudaMemsetAsync(proxy, 0, draft_proxy_bytes(n_rows, shape), (cudaStream_t) stream);
-    lamina::core::with_shape(shape, [&](auto sh) {
-        constexpr int SH = sh;
-        uint4* wq = (uint4*) proxy;
-        uint16_t* sc = (uint16_t*) ((char*) proxy + (size_t) tiles * Row<SH>::W4 * 32 * 16);
-        const unsigned blocks = (unsigned) ((n_rows * Row<SH>::G + 127) / 128);
-        if (ggml_type == GgmlType::Q6_K)
-            pack_kernel<SH, GgmlType::Q6_K>
-                <<<blocks, 128, 0, (cudaStream_t) stream>>>((const uint8_t*) rows, n_rows, wq, sc);
-        else
-            pack_kernel<SH, GgmlType::Q8_0>
-                <<<blocks, 128, 0, (cudaStream_t) stream>>>((const uint8_t*) rows, n_rows, wq, sc);
+void draft_proxy_pack(const DraftRows& rows, void* proxy, void* stream) {
+    check_rows("draft_proxy_pack", rows);
+    const auto s = (cudaStream_t) stream;
+    cudaMemsetAsync(proxy, 0, draft_proxy_bytes(rows.n, rows.n_in), s);
+    const Copy c = copy_at(proxy, rows.n, rows.n_in);
+    with_width(rows.n_in, [&](auto width) {
+        with_type(rows.type, [&](auto type) {
+            constexpr int K = decltype(width)::value, TYPE = decltype(type)::value;
+            pack_kernel<K, TYPE><<<(unsigned) ((rows.n * Row<K>::G + 127) / 128), 128, 0, s>>>(
+                (const uint8_t*) rows.data, rows.by_id ? rows.ids : nullptr, rows.n, c.codes, (uint16_t*) c.scales);
+        });
     });
     check("draft_proxy_pack");
 }
 
-void draft_proxy_top1(int ggml_type, const void* proxy, const void* rows, const void* x_q8_1, int64_t n_rows,
-                      const int32_t* map, int32_t* out_id, float* out_prob, void* scratch, void* stream, int shape) {
-    const int64_t tiles = tiles_of(n_rows);
-    if (!proxy_type(ggml_type) || n_rows <= 0 || n_rows > INT32_MAX)   // the kernels' row ids are ints
-        refuse("draft_proxy_top1: type %d or %lld rows unsupported", ggml_type, (long long) n_rows);
-    shape_or_throw(shape, "draft_proxy_top1");
-    const uint4* wq = (const uint4*) proxy;
-    const uint32_t* sc = (const uint32_t*) ((const char*) proxy + (size_t) tiles * w4_of(shape) * 32 * 16);
+void draft_proxy_top1(const DraftRows& rows, const void* proxy, const float* x, const void* x_q8_1, int32_t* out_id,
+                      float* out_prob, void* scratch, void* stream) {
+    check_rows("draft_proxy_top1", rows);
+    if (x_q8_1 == nullptr || (rows.type == GgmlType::BF16 && x == nullptr)) refuse("draft_proxy_top1: no activations");
+    const int64_t tiles = tiles_of(rows.n);
+    const Copy c = copy_at(const_cast<void*>(proxy), rows.n, rows.n_in);
     float2* cand = (float2*) scratch;
     float2* part = cand + (size_t) tiles * PER;
     float4* blk = (float4*) ((char*) scratch + ((size_t) tiles * (PER + 1) * sizeof(float2) + 15) / 16 * 16);
     unsigned* gmax = (unsigned*) (blk + RS_BLOCKS);
+    const Rescore a{(int) tiles, rows.ids, rows.by_id ? rows.ids : nullptr, cand, part, blk, gmax, gmax + 1,
+                    out_id,      out_prob};
     const auto s = (cudaStream_t) stream;
-    const auto* x = (const BlockQ8_1*) x_q8_1;
-    lamina::core::with_shape(shape, [&](auto sh) {
-        constexpr int SH = sh;
-        score_kernel<SH>
-            <<<(unsigned) tiles, SCORE_WARPS * kWarpSize, 0, s>>>(wq, sc, x, (int) n_rows, cand, part, gmax);
-        if (ggml_type == GgmlType::Q6_K)
-            rescore_kernel<SH, GgmlType::Q6_K><<<RS_BLOCKS, RS_T, 0, s>>>(
-                (const uint8_t*) rows, x, (int) tiles, map, cand, part, blk, gmax, gmax + 1, out_id, out_prob);
-        else
-            rescore_kernel<SH, GgmlType::Q8_0><<<RS_BLOCKS, RS_T, 0, s>>>(
-                (const uint8_t*) rows, x, (int) tiles, map, cand, part, blk, gmax, gmax + 1, out_id, out_prob);
+    const auto* xb = (const BlockQ8_1*) x_q8_1;
+    with_width(rows.n_in, [&](auto width) {
+        constexpr int K = decltype(width)::value;
+        score_kernel<K><<<(unsigned) tiles, Row<K>::WARPS * kWarpSize, 0, s>>>(c.codes, (const uint32_t*) c.scales, xb,
+                                                                               (int) rows.n, cand, part, gmax);
+        with_type(rows.type, [&](auto type) {
+            constexpr int TYPE = decltype(type)::value;
+            if constexpr (TYPE == GgmlType::BF16)
+                rescore_bf16_kernel<K><<<RS_BLOCKS, RS_T, 0, s>>>((const uint16_t*) rows.data, x, a);
+            else rescore_kernel<K, TYPE><<<RS_BLOCKS, RS_T, 0, s>>>((const uint8_t*) rows.data, xb, a);
+        });
     });
     check("draft_proxy_top1");
 }

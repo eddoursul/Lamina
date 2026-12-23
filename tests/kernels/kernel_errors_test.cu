@@ -149,7 +149,11 @@ int main() {
         {"iq_mmvq, no rows", [&] { K::iq_mmvq(lamina::GgmlType::IQ3_S, bytes, bytes, buf, 256, 0, 1, s); }},
         {"quantize_q8_1_rows, rows of 100", [&] { K::quantize_q8_1_rows(buf, 2, 100, bytes, s); }},
         {"draft_proxy_top1, Q4_K rows",
-         [&] { K::draft_proxy_top1(lamina::GgmlType::Q4_K, bytes, bytes, bytes, 1, nullptr, ids, buf, bytes, s, 0); }},
+         [&] { K::draft_proxy_top1({lamina::GgmlType::Q4_K, 2560, 1, bytes}, bytes, buf, bytes, ids, buf, bytes, s); }},
+        {"draft_proxy_top1, a BF16 head without its FP32 column",
+         [&] {
+             K::draft_proxy_top1({lamina::GgmlType::BF16, 3072, 1, bytes}, bytes, nullptr, bytes, ids, buf, bytes, s);
+         }},
         {"native_expert_grouped, a Q8_0 hidden under q8_1 gate/up",
          [&] {
              const K::NativeExpertLayout L =
