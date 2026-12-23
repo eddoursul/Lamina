@@ -444,48 +444,69 @@ __global__ void __launch_bounds__(kIdxDim) k_put_cells(const float* k, const flo
 __device__ __forceinline__ int seen(const int32_t* pos0, int t) { return *pos0 + t + 1; }
 
 constexpr int kScoreCells = 256;   // k_scores' cells a block (a thread each)
+constexpr int kScoreRows = 8;      // ... and rows, at most
 constexpr int kNanoHeads = 4;      // Mistral 5 Nano's indexer
 
-// Adjacent lanes read different keys. Fetch eight dimensions per load, keeping the pairwise accumulation order.
-__device__ __forceinline__ float index_score(const __half* key, const float qs[][kIdxDim], const float* ws, int heads) {
-    constexpr int pairs = sizeof(uint4) / sizeof(__half2);
-    float acc[kIdxHeadsMax] = {};
-    for (int d = 0; d < kIdxDim; d += 2 * pairs) {
+/// The scores of the R rows whose queries lie in `qs` (`heads` of kIdxDim values a row) at one key: sum_h relu(q[h] .
+/// key) ws[h], the products summed in pairs of dimensions, whatever R is.  (A lane a key: eight dimensions a load.)
+template <int R>
+__device__ __forceinline__ void index_scores(const __half* key, const float4* qs, const float ws[][kIdxHeadsMax],
+                                             int heads, float (&s)[R]) {
+    constexpr int kLoad = sizeof(uint4) / sizeof(__half), kQuads = kIdxDim / 4;
+    float acc[R][kIdxHeadsMax] = {};
+    for (int d = 0; d < kIdxDim; d += kLoad) {
         const uint4 pack = *reinterpret_cast<const uint4*>(key + d);
+        float2 kv[kLoad / 2];
 #pragma unroll
-        for (int j = 0; j < pairs; ++j) {
-            const float2 kv = __half22float2(reinterpret_cast<const __half2*>(&pack)[j]);
+        for (int j = 0; j < kLoad / 2; ++j) kv[j] = __half22float2(reinterpret_cast<const __half2*>(&pack)[j]);
 #pragma unroll
-            for (int h = 0; h < kIdxHeadsMax; ++h)
-                if (h < heads) acc[h] += qs[h][d + 2 * j] * kv.x + qs[h][d + 2 * j + 1] * kv.y;
-        }
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int h = 0; h < kIdxHeadsMax; ++h) {
+                if (h >= heads) continue;
+#pragma unroll
+                for (int j = 0; j < kLoad / 4; ++j) {
+                    const float4 q = qs[(r * heads + h) * kQuads + d / 4 + j];
+                    acc[r][h] += q.x * kv[2 * j].x + q.y * kv[2 * j].y;
+                    acc[r][h] += q.z * kv[2 * j + 1].x + q.w * kv[2 * j + 1].y;
+                }
+            }
     }
-    float s = 0.f;
 #pragma unroll
-    for (int h = 0; h < kIdxHeadsMax; ++h)
-        if (h < heads) s += fmaxf(acc[h], 0.f) * ws[h];
-    return s;
+    for (int r = 0; r < R; ++r) {
+        s[r] = 0.f;
+#pragma unroll
+        for (int h = 0; h < kIdxHeadsMax; ++h)
+            if (h < heads) s[r] += fmaxf(acc[r][h], 0.f) * ws[r][h];
+    }
 }
 
-/// The indexer's scores of row t over the cells it sees: sum_h relu(q[t][h] . key[c]) w[t][h] wscale (llama.cpp's
-/// lightning indexer, its weights scaled first); rows that see no more than `top_k` cells skipped (they attend every
-/// cell).  Grid (blocks a row, each taking every gridDim.x-th tile of 256 cells; rows from r0): its size the
-/// context's, not the position's (a graph's launch).
+/// The indexer's scores of rows [r0, r0 + nr) over the cells each sees: sum_h relu(q[t][h] . key[c]) w[t][h] wscale
+/// (llama.cpp's lightning indexer, its weights scaled first), row t's in scores[t - r0].  A block takes R rows, so the
+/// keys are read once for them; one whose rows see no more than `top_k` cells ends (they attend every cell).  Grid
+/// (blocks a row, each taking every gridDim.x-th tile of 256 cells; ceil(nr / R)): its size the context's, not the
+/// position's (a graph's launch).
+template <int R>
 __global__ void __launch_bounds__(kScoreCells) k_scores(const float* q, const float* w, int heads, const __half* keys,
-                                                        const int32_t* pos0, int top_k, int r0, float wscale,
+                                                        const int32_t* pos0, int top_k, int r0, int nr, float wscale,
                                                         float* scores, size_t ld) {
-    __shared__ float qs[kIdxHeadsMax][kIdxDim];
-    __shared__ float ws[kIdxHeadsMax];
-    const int t = r0 + blockIdx.y, n = seen(pos0, t);
+    __shared__ float4 qs[R * kIdxHeadsMax * kIdxDim / 4];
+    __shared__ float ws[R][kIdxHeadsMax];
+    const int first = blockIdx.y * R, rows = min(R, nr - first), n = seen(pos0, r0 + first + rows - 1);
     if (n <= top_k || blockIdx.x * kScoreCells >= n) return;   // (the same for the whole block)
-    for (int i = threadIdx.x; i < heads * kIdxDim; i += blockDim.x)
-        qs[i / kIdxDim][i % kIdxDim] = q[(size_t) t * heads * kIdxDim + i];
-    if (threadIdx.x < heads) ws[threadIdx.x] = w[(size_t) t * heads + threadIdx.x] * wscale;
+    const size_t t = r0 + first;
+    const float4* const q0 = reinterpret_cast<const float4*>(q + t * heads * kIdxDim);
+    for (int i = threadIdx.x; i < rows * heads * kIdxDim / 4; i += blockDim.x) qs[i] = q0[i];
+    for (int i = threadIdx.x; i < rows * heads; i += blockDim.x) ws[i / heads][i % heads] = w[t * heads + i] * wscale;
     __syncthreads();
     for (int c = blockIdx.x * kScoreCells + threadIdx.x; c < n; c += gridDim.x * kScoreCells) {
         const __half* key = keys + (size_t) c * kIdxDim;
-        scores[(size_t) blockIdx.y * ld + c] =
-            heads == kNanoHeads ? index_score(key, qs, ws, kNanoHeads) : index_score(key, qs, ws, heads);
+        float s[R];
+        if (heads == kNanoHeads) index_scores<R>(key, qs, ws, kNanoHeads, s);
+        else index_scores<R>(key, qs, ws, heads, s);
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            if (r < rows) scores[(size_t) (first + r) * ld + c] = s[r];
     }
 }
 

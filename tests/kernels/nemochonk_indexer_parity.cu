@@ -37,33 +37,39 @@ bool layer_norm(int n, int T) {
     return false;
 }
 
-bool scores(int heads) {
-    constexpr int n = 2051, dim = nck::kIdxDim;
+/// `nr` rows from the second of nr + 1 on, R a block, each over the cells it sees
+template <int R> bool scores(int heads, int nr) {
+    constexpr int cells = 2300, top_k = 2048, dim = nck::kIdxDim;
+    const int rows = nr + 1, pos0 = cells - rows;
     std::mt19937 rng(31);
     auto sample = [&] { return (float) ((int) (rng() % 7) - 3); };
-    std::vector<float> q(heads * dim), w(heads);
+    std::vector<float> q((size_t) rows * heads * dim), w((size_t) rows * heads);
     std::generate(q.begin(), q.end(), sample);
     std::generate(w.begin(), w.end(), sample);
-    std::vector<__half> keys(n * dim);
+    std::vector<__half> keys(cells * dim);
     for (auto& x : keys) x = __float2half(sample());
-    DevBuf<float> query(q), weights(w), out(n);
-    DevBuf<__half> cells(keys);
-    DevBuf<int32_t> pos(std::vector<int32_t>{n - 1});
-    nck::k_scores<<<2, nck::kScoreCells>>>(query.p, weights.p, heads, cells.p, pos.p, 2048, 0, 1.f, out.p, n);
+    DevBuf<float> query(q), weights(w), out((size_t) nr * cells);
+    DevBuf<__half> key(keys);
+    DevBuf<int32_t> pos(std::vector<int32_t>{pos0});
+    nck::k_scores<R><<<dim3(2, (nr + R - 1) / R), nck::kScoreCells>>>(query.p, weights.p, heads, key.p, pos.p, top_k, 1,
+                                                                      nr, 1.f, out.p, cells);
     check(cudaGetLastError(), "k_scores");
     const auto got = out.get();
-    for (int c = 0; c < n; ++c) {
-        float expected = 0;
-        for (int h = 0; h < heads; ++h) {
-            float dot = 0;
-            for (int d = 0; d < dim; ++d) dot += q[h * dim + d] * __half2float(keys[c * dim + d]);
-            expected += std::max(dot, 0.f) * w[h];
-        }
-        if (got[c] != expected) {
-            std::fprintf(stderr, "%d heads, cell %d: score %g, expected %g\n", heads, c, got[c], expected);
+    for (int r = 0; r < nr; ++r)
+        for (int c = 0; c <= pos0 + 1 + r; ++c) {
+            float expected = 0;
+            for (int h = 0; h < heads; ++h) {
+                const size_t at = (size_t) (1 + r) * heads + h;
+                float dot = 0;
+                for (int d = 0; d < dim; ++d) dot += q[at * dim + d] * __half2float(keys[(size_t) c * dim + d]);
+                expected += std::max(dot, 0.f) * w[at];
+            }
+            const float score = got[(size_t) r * cells + c];
+            if (score == expected) continue;
+            std::fprintf(stderr, "%d heads, row %d of %d, %d a block, cell %d: score %g, expected %g\n", heads, r, nr,
+                         R, c, score, expected);
             return false;
         }
-    }
     return true;
 }
 
@@ -97,7 +103,9 @@ int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
     for (int heads : {1, 4, 8})
-        if (!scores(heads)) return 1;
+        if (!scores<1>(heads, 1) || !scores<2>(heads, 2) || !scores<4>(heads, 3) ||
+            !scores<nck::kScoreRows>(heads, 8) || !scores<nck::kScoreRows>(heads, 21))
+            return 1;
     for (int n : {256, 1000, 3072, 3328})
         for (int T : {1, 3, 200})
             if (!layer_norm(n, T)) return 1;
