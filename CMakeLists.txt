@@ -647,6 +647,8 @@ if(LAMINA_ENABLE_CUDA)
 
   # The QSA block scores and top-k against the kernels they replaced, kept in the test: bitwise (synthetic data).
   lamina_kernel_test(qsa_select_parity tests/kernels/qsa_select_parity.cu)
+  lamina_kernel_test(expert_sort_test tests/kernels/expert_sort_test.cu)
+  set_tests_properties(expert_sort_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
   lamina_kernel_test(nemochonk_indexer_parity tests/kernels/nemochonk_indexer_parity.cu)
   set_tests_properties(nemochonk_indexer_parity PROPERTIES SKIP_RETURN_CODE 77)
   # NemoChonk's hyper-connection writes and reads against FP64 (synthetic rows).
