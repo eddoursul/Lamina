@@ -148,7 +148,7 @@ int main() {
     }
     {   // experts in RAM: 6 layers of 1,000,000 bytes and a byte a cell, the MoE layers 1-5's 800,000 bytes of experts
         // among them (80 blobs of 10,000), a card with some in RAM its stage besides; 10 cells
-        constexpr uint64_t kLayer = 1000000, kBlob = 10000, kAll = 6 * kLayer + 60;
+        static constexpr uint64_t kLayer = 1000000, kBlob = 10000, kAll = 6 * kLayer + 60;
         const uint64_t stage = lamina::core::stage_bytes(kBlob);
         const auto streamed = [](int64_t in_ram) { return lamina::core::stage_bytes(kBlob, in_ram); };
         const auto ram_split = [](Bytes room) {

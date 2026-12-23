@@ -43,7 +43,7 @@ void places() {
           "by cell: the card's, the RAM's");
 }
 
-void clock() {
+void use_clock() {
     UseClock c;
     c.pass(100, 1, 100);
     check(c.weight() == 2, "a half-life: a new pick weighs two old ones");
@@ -104,7 +104,7 @@ void order() {
 
 int main() {
     places();
-    clock();
+    use_clock();
     moves();
     order();
     std::printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);

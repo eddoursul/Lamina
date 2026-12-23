@@ -45,6 +45,19 @@ struct CardLoader : GgufLoader {
         bytes += find(name)->elements() * sizeof(float);
         return f32(name);
     }
+
+private:
+    /// Writes expert e's blob: tensor a's part, tensor b's, zeros to the stride (before its callers: they need its
+    /// deduced type)
+    auto expert_filler(const std::string& a, size_t a_bytes, const std::string& b, size_t b_bytes, size_t stride) {
+        return [pa = host(a), pb = host(b), a_bytes, b_bytes, stride](size_t e, uint8_t* blob) {
+            std::memcpy(blob, pa + e * a_bytes, a_bytes);
+            std::memcpy(blob + a_bytes, pb + e * b_bytes, b_bytes);
+            std::memset(blob + a_bytes + b_bytes, 0, stride - a_bytes - b_bytes);
+        };
+    }
+
+public:
     /// A layer's routed experts as blobs `x.stride` bytes apart, blob e tensor a's e-th `a_bytes` then b's e-th
     /// `b_bytes`, zeros to the stride and kWeightPad zeros after the last (MMQ's k loop reads past its rows): the first
     /// x.on_card uploaded to the current device as they are filled, their bytes counted, the others into `ram`, pinned
@@ -90,14 +103,6 @@ struct CardLoader : GgufLoader {
     }
 
 private:
-    /// Writes expert e's blob: tensor a's part, tensor b's, zeros to the stride
-    auto expert_filler(const std::string& a, size_t a_bytes, const std::string& b, size_t b_bytes, size_t stride) {
-        return [pa = host(a), pb = host(b), a_bytes, b_bytes, stride](size_t e, uint8_t* blob) {
-            std::memcpy(blob, pa + e * a_bytes, a_bytes);
-            std::memcpy(blob + a_bytes, pb + e * b_bytes, b_bytes);
-            std::memset(blob + a_bytes + b_bytes, 0, stride - a_bytes - b_bytes);
-        };
-    }
     /// `n` blobs, blob i written by fill(i, blob), on the current device: their address, null with why in `err`
     template <class Fill>
     uint8_t* blobs_on_card(size_t n, size_t stride, const Fill& fill, const char* what, std::string& err) {
