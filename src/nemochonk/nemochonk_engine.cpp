@@ -49,7 +49,8 @@ size_t expert_image_bytes(const Geometry& g, int rows) {
     return MMQ::q8_bytes((int64_t) rows * g.top_k, (int64_t) widths(g).ff_exp);
 }
 
-/// The decode attention's partials: a window's rows' heads over the most blocks a row's cells take
+/// The attention's partials: a window's rows' heads over the most blocks a row's cells take (a chunk's rows split
+/// over no more blocks: Engine::attention)
 size_t partials(const Geometry& g) {
     return (size_t) kMaxT * g.n_head * (size_t) ((g.idx_top_k + kAttnPer - 1) / kAttnPer);
 }
@@ -310,7 +311,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
     each_card([&](int s) {   // each card's stream and its buffers of a fixed size; the head's on the last
         st = lamina::core::stream_new();
         if (S > 1) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
-        kernels_setup((int) g.n_head, (int) g.n_embd);
+        kernels_setup((int) g.n_embd);
         pr.window = kMaxT;
         pr.use_mmq = use_mmq;
         CK(lamina::core::dmalloc(&pr.xil, K::native_q8_1_il_bytes((int) w.in, kMaxT)));

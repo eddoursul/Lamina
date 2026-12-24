@@ -73,7 +73,28 @@ __device__ __forceinline__ void load(uint8_t* raw, const uint8_t* rows, int n,
     }
 }
 
-/// This thread's pieces of `raw` (load's, landed) into the FP16 tile `dst`, each value times its block's scale
+/// load with cell c's row at row_of(c), anywhere (its loop apart from load's: through a shared one Gemma 4's prompt
+/// attention took 2% longer)
+template <int HD, int BC, int THREADS, class RowOf>
+__device__ __forceinline__ void load_rows(uint8_t* raw, RowOf row_of, int n, __half2 (&d)[pieces<HD, BC, THREADS>()]) {
+    constexpr int J = HD / 16;   // a cell's pieces
+#pragma unroll
+    for (int k = 0; k < pieces<HD, BC, THREADS>(); ++k) {
+        const int i = (int) threadIdx.x + THREADS * k, c = i / J, j = i % J;
+        uint8_t* dst = raw + c * HD + j * 16;
+        if (c < n) {
+            const uint8_t* row = row_of(c);
+            cp_async16(dst, row + j * 16);
+            d[k] = __half2half2(reinterpret_cast<const __half*>(row + HD)[j / 2]);
+        } else {
+            *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+            d[k] = __half2half2(__ushort_as_half(0));
+        }
+    }
+}
+
+/// This thread's pieces of `raw` (load's or load_rows', landed) into the FP16 tile `dst`, each value times its block's
+/// scale
 template <int HD, int BC, int THREADS>
 __device__ __forceinline__ void store(__half* dst, const uint8_t* raw, const __half2 (&d)[pieces<HD, BC, THREADS>()]) {
     constexpr int J = HD / 16;

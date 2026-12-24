@@ -10,6 +10,7 @@ namespace sizes {
 inline constexpr int kMaxT = 8;           ///< a decode or verify window's rows (the native MMVQ's columns)
 inline constexpr int kHeadDim = 256;      ///< an attention head's keys and values
 inline constexpr int kHeadsMax = 32;      ///< attention heads a query
+inline constexpr int kFaBc = 16;          ///< cells a tile of the attention
 inline constexpr int kIdxDim = 128;       ///< an indexer head
 inline constexpr int kIdxHeadsMax = 8;    ///< indexer heads
 inline constexpr int kSsmState = 128;     ///< a DeltaProduct head's q and k

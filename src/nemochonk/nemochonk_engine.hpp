@@ -77,7 +77,8 @@ struct GdpState {
 };
 
 constexpr int kHalves = lamina::core::ExpertExchange::kHalves;
-constexpr int kAttnPer = 256;   // a decode block's cells of a row's (k_attn's split)
+constexpr int kAttnPer = 64;   // a decode block's cells of a row's (k_attn's split)
+static_assert(kAttnPer % sizes::kFaBc == 0, "a block's cells in whole tiles");
 
 /// What a forward works with on one GPU: its stream, its rows' buffers ([tmax] rows), its products' and attention's
 /// scratch.  One GPU: the engine's own; a layer split: a card a stage (Engine::cards), the one the engine works on
@@ -102,7 +103,7 @@ struct Card {
     unsigned long long* grp_ptr = nullptr;
     int32_t *grp_start = nullptr, *n_groups = nullptr, *ent_dst = nullptr, *ent_tok = nullptr;
     void* escr = nullptr;   // the grouped experts' scratch
-    // the indexer's scores [Engine::score_rows][ctx] and picks [tmax][top_k]; the decode attention's partials
+    // the indexer's scores [Engine::score_rows][ctx] and picks [tmax][top_k]; the attention's partials
     float* scores = nullptr;
     int32_t* sel = nullptr;
     float *pm = nullptr, *pl = nullptr, *pacc = nullptr;
@@ -244,7 +245,7 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     /// The card of cells[li] (the MTP block's: the last)
     int cells_card(size_t li) const { return li < m->layers.size() ? m->stages.of((int64_t) li) : n_cards() - 1; }
     /// The kernels' launch settings on the current device (k_attn's shared memory for `heads`, k_hc's for `n_embd`)
-    static void kernels_setup(int heads, int n_embd);
+    static void kernels_setup(int n_embd);
     /// k_scores' blocks a row on the current device over `cells`
     static int score_grid(int64_t cells);
     /// The buffers a forward of T rows takes, each through take(buffer, count) (core/row_buffers.hpp's passes)

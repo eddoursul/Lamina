@@ -20,6 +20,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "nemochonk_fa.cuh"
 #include "nemochonk_kernels.cuh"
 
 namespace lamina::nemochonk {
@@ -33,11 +34,14 @@ void check(const char* what) {
 
 }   // namespace
 
-void Engine::kernels_setup(int heads, int n_embd) {
+void Engine::kernels_setup(int n_embd) {
     CK(cudaFuncSetAttribute(nck::k_hc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) nck::hc_smem(n_embd, 2)));
     CK(cudaFuncSetAttribute(nck::k_layer_norm, cudaFuncAttributeMaxDynamicSharedMemorySize,
                             (int) nck::layer_norm_smem(n_embd)));
-    CK(cudaFuncSetAttribute(nck::k_attn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) nck::attn_smem(heads)));
+    CK(cudaFuncSetAttribute(nck::k_attn<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                            (int) sizeof(nck::FaSmem<false>)));
+    CK(cudaFuncSetAttribute(nck::k_attn<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                            (int) sizeof(nck::FaSmem<true>)));
 }
 
 int Engine::score_grid(int64_t cells) {
@@ -96,12 +100,18 @@ void Engine::attention(const Layer& L, const AttnCells& c, const int32_t* p0, in
         check("k_scores / k_select");
     }
     // a window's rows split over blocks of kAttnPer cells (their partials combined), as many as the most cells a row
-    // attends take (the position's own: empty); a prompt chunk's a block a row (a row attends k cells at most)
-    const bool window = T <= kMaxT;
-    const int parts = window ? attn_parts : 1, per = window ? kAttnPer : K;
+    // attends take (the position's own: empty); a short chunk's over the blocks a full window has, a long one's a
+    // block a row
+    const int parts = T <= kMaxT ? attn_parts : std::max(1, kMaxT * attn_parts / T);
+    const int tiles = (attn_parts * kAttnPer / nck::kFaBc + parts - 1) / parts, per = tiles * nck::kFaBc;
     const float scale = 1.0f / std::sqrt((float) g.head_dim);
-    nck::k_attn<<<dim3(parts, T), nck::kAttnThreads, nck::attn_smem(H), st>>>(aq, nc, picked ? sel : nullptr, K, p0, H,
-                                                                              scale, per, att, pm, pl, pacc);
+    const auto attend = [&](auto q8) {
+        constexpr bool Q8 = decltype(q8)::value;
+        nck::k_attn<Q8><<<dim3(parts, T, nck::blocks(H, nck::kFaRows)), nck::kFaThreads, sizeof(nck::FaSmem<Q8>), st>>>(
+            aq, c.k, c.v, picked ? sel : nullptr, K, p0, H, scale, per, att, pm, pl, pacc);
+    };
+    if (nc.q8) attend(std::true_type{});
+    else attend(std::false_type{});
     check("k_attn");
     if (parts > 1) {
         nck::k_attn_combine<<<dim3(H, T), nck::kHeadDim, 0, st>>>(pm, pl, pacc, parts, H, att);
