@@ -88,7 +88,7 @@ concise command reference, and return here for defaults and trade-offs.
 | --- | --- | --- | --- |
 | `--gpu CARD[,key=value...]` | `gpu` | with `-m`: best suitable GPU, then `auto` | Select GPUs and their roles; repeat in role order. See [GPUs](#gpus). |
 | `--p2p auto\|off\|RULES` | `p2p` | `auto` | Control GPU peer access. `auto` tests each pair, `off` copies through host memory, and `CARD+CARD=MODE` rules override pairs. `lamina check` shows the result ([SETUP.md](SETUP.md#the-gpus-peer-access)). |
-| `--parallel N` | `parallel` | 1 | Qwen3.6 and Qwen3.8-27B: decode up to N requests together (maximum 8). Each request needs its own K/V slot. |
+| `--parallel N` | `parallel` | 1 | Run up to N requests at once (maximum 8), each in a session with K/V of its own, so that a short request does not wait behind a long answer. Qwen3.6 and Qwen3.8-27B (one GPU) decode them together; Gemma 4 and Mistral 5 Nano (one or several GPUs) in turns, a step of each: the answers share one request's speed, and each keeps its drafts. There the sessions divide the context the VRAM holds: with a shorter `--max-context` Gemma 4 also keeps room for its longest prompt chunks. |
 | `--expert-profile-save FILE` | `expert_profile_save` | with `-m`: `<model>-learned.bin` beside the program | Save learned expert usage so later starts place experts better. On the development PC this improved repeated code workloads by 9-14%, with little change elsewhere. |
 | `--expert-profile-save-every MIN` | `expert_profile_save_every` | 1 with `-m`; else Flash-Next 10, the others 1 | Minutes between those saves (0: at exit only). |
 | `--engine-silence-s S` | `engine_silence_s` | 300 | A request ends when the engine says nothing for S seconds, and the engine starts again (0: no limit). |
@@ -455,7 +455,7 @@ generates from token ids. `--serve` and `--vision` are the protocol used by the 
 | `--native MODEL.gguf` | every model (`--model` too, but on Flash-Next) | The model's GGUF, its first shard (lamina: `-m`). Its architecture picks the engine's path. |
 | `--serve` | every model | Stay resident and take requests on stdin, as lamina sends them. |
 | `--vision` | every model | `--serve` takes pictures too: the image encoder's rows beside a request's tokens. |
-| `--batch N` (`--slots`) | Qwen3.6, Qwen3.8-27B | N sessions decoding together on one GPU (lamina: `--parallel`). |
+| `--batch N` (`--slots`) | Qwen3.6, Qwen3.8-27B, Gemma 4, Mistral 5 Nano | N sessions at once (lamina: `--parallel`). |
 | `--tail-role-token ID` | Flash-Next, Qwen3.6, Qwen3.8-27B | A turn of this role right before the last one stays out of its checkpoint (lamina sets it with `--effort-position end`; -1: off). |
 | `--expert-profile-save P`, `--expert-profile-save-every MIN` | Flash-Next, Hy4-flash, Inkling 2 | lamina's `expert_profile_save` and `expert_profile_save_every`. |
 | `--tokens LIST`, `--tokens-file PATH` | every model | Generate mode's prompt as token ids, comma-separated or from a file. |

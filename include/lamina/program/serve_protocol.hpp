@@ -13,7 +13,7 @@ namespace lamina::program::proto {
 // ---- the requests, to the engine
 inline constexpr std::string_view kGen = "GEN";     // GEN <max_new> [key=value ...] <id> ... (parse_gen)
 inline constexpr std::string_view kGenI = "GENI";   // GENI <max_new> [key=value ...] <rows file> <id> ...: pictures
-inline constexpr std::string_view kBGen = "BGEN";   // BGEN / BGENI <slot> ...: a batch slot's (the qwen35 path)
+inline constexpr std::string_view kBGen = "BGEN";   // BGEN / BGENI <slot> ...: a batch slot's
 inline constexpr std::string_view kBGenI = "BGENI";
 inline constexpr std::string_view kStop = "STOP";       // the request before it ends at its next step ("cancel")
 inline constexpr std::string_view kBStop = "BSTOP";     // BSTOP <slot>
@@ -29,7 +29,7 @@ inline constexpr std::string_view kWarn = "WARN";         // WARN <text>: a warn
 inline constexpr std::string_view kToken = "T";           // T <id>: the answer's next token
 inline constexpr std::string_view kBToken = "BT";         // BT <slot> <id>
 inline constexpr std::string_view kDone = "DONE";         // DONE <fields, DoneField> [key=value ...]: the request's end
-inline constexpr std::string_view kBDone = "BDONE";       // BDONE <slot> <produced> <finish> <ms> (BdoneField)
+inline constexpr std::string_view kBDone = "BDONE";       // BDONE <slot> <produced> <finish> <ms> ... (BdoneField)
 inline constexpr std::string_view kBAdmit = "BADM";       // BADM <slot> <1: admitted to its slot, 0: refused>
 inline constexpr std::string_view kPrompt = "PP";         // PP <read> <of> <ms> <tok/s>: the prompt's progress
 inline constexpr std::string_view kResume = "RESUME";     // RESUME <tokens>: reused, the first chunk starts after them
@@ -67,8 +67,13 @@ enum DoneField : size_t {
     kDoneOffloaded,
     kDoneWords,   ///< the first key=value word
 };
-/// BDONE's fields by position
-enum BdoneField : size_t { kBdoneSlot = 1, kBdoneProduced, kBdoneFinish, kBdoneMs };
+/// BDONE's fields by position; the drafts accepted and offered where the path's slots draft
+enum BdoneField : size_t { kBdoneSlot = 1, kBdoneProduced, kBdoneFinish, kBdoneMs, kBdoneAccepted, kBdoneOffered };
+/// INFO's keys of the batch slots: their number; whether the conversation cache spans their sessions; whether they
+/// decode in turns, each as a request alone does (its drafts, its logit_bias), so that a request alone needs no GEN
+inline constexpr const char* kInfoSlots = "batch_slots";
+inline constexpr const char* kInfoSlotCache = "slot_cache";
+inline constexpr const char* kInfoSlotTurns = "slot_turns";
 /// BT's and BADM's
 enum BtField : size_t { kBtSlot = 1, kBtToken };
 enum BadmField : size_t { kBadmSlot = 1, kBadmAdmitted };

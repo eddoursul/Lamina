@@ -170,7 +170,7 @@ namespace {
 void card_buffers(Engine& e, const Widths& w) {
     const Geometry& g = e.m->g;
     const int S = e.n_cards();
-    const size_t N = (size_t) g.n_embd, Kp = (size_t) std::max<int64_t>(1, g.top_k);
+    const size_t Kp = (size_t) std::max<int64_t>(1, g.top_k);
     e.each_card([&](int s) {
         e.st = lamina::core::stream_new();
         if (S > 1) CK(cudaEventCreateWithFlags(&e.ev, cudaEventDisableTiming));
@@ -180,10 +180,7 @@ void card_buffers(Engine& e, const Widths& w) {
         CK(lamina::core::dmalloc(&e.pr.xil, K::native_q8_1_il_bytes((int) w.in, kMaxT)));
         e.pick = dzero<int32_t>(kMaxT);
         e.argmax_scratch = dzero<uint8_t>(K::argmax_rows_scratch_bytes(kMaxT));
-        if (s + 1 == S) {
-            e.hlast = dzero<float>(N);
-            e.logits = dzero<float>((size_t) kMaxT * g.n_vocab);
-        }
+        if (s + 1 == S) e.logits = dzero<float>((size_t) kMaxT * g.n_vocab);
         if (g.moe()) {
             e.n_groups = dzero<int32_t>(1);
             CK(lamina::core::dmalloc(&e.escr, K::native_expert_scratch_bytes((int64_t) (kMaxT * Kp), g.n_ff_exp)));
@@ -214,8 +211,8 @@ void ram_experts(Engine& e) {
     e.ram.start(o, m.stage_dev, streams, (int) m.g.n_embd, (int) m.g.top_k, kMaxT);
 }
 
-/// Each card's context bytes: its full layers' K and V and the decode attention's partials a chunk of kChunkCells
-/// cells (`chunk`), its window layers' rings and their partials (`ring`)
+/// Each card's context bytes: every session's K and V of its full layers and the decode attention's partials a chunk
+/// of kChunkCells cells (`chunk`), its window layers' rings and their partials (`ring`)
 struct ContextBytes {
     std::vector<uint64_t> chunk, ring;
 };
@@ -226,7 +223,7 @@ ContextBytes context_bytes(const Engine& e) {
     for (size_t li = 0; li < m.layers.size(); ++li) {
         if (!e.own_cells(li)) continue;
         const size_t s = (size_t) m.stage_of((int64_t) li);
-        const uint64_t kv = 2 * kv_cell_bytes(m.g, (int64_t) li, m.kv_q8);
+        const uint64_t kv = 2 * kv_cell_bytes(m.g, (int64_t) li, m.kv_q8) * (uint64_t) e.n_sessions();
         if (m.layers[li].full) b.chunk[s] += kChunkCells * kv;
         else b.ring[s] += (uint64_t) e.ring * kv;
     }
@@ -256,8 +253,8 @@ int64_t fitting_context(Engine& e, const ContextBytes& cb, const std::vector<uin
     throw lamina::core::Fatal{1};
 }
 
-/// The cells on each layer's card: a full layer's over the context, a window layer's ring; a shared layer's those of
-/// the layer it reads
+/// The selected session's cells on each layer's card: a full layer's over the context, a window layer's ring; a shared
+/// layer's those of the layer it reads
 void layer_cells(Engine& e) {
     const Model& m = *e.m;
     e.cells.resize(m.layers.size());
@@ -301,7 +298,8 @@ void drafter_buffers(Engine& e, uint64_t reserve) {
 
 }   // namespace
 
-void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, const std::vector<uint64_t>& reserve) {
+void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, const std::vector<uint64_t>& reserve,
+                  int sessions) {
     m = &model;
     const Geometry& g = m->g;
     const int S = (int) m->stage_dev.size();
@@ -310,6 +308,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
         cards.resize((size_t) S);
         for (int s = 1; s < S; ++s) cards[(size_t) s].dev = m->stage_dev[(size_t) s];
     }
+    make_sessions(sessions);
     tmax = std::max(kMaxT, prefill);   // (a picture's rows in one chunk: one more than --prefill's needs it raised)
     ring = ring_cells(g);
     chunks_swa = swa_chunks(ring);
@@ -375,7 +374,11 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
         pm = dzero<float>(parts);
         pl = dzero<float>(parts);
     });
-    layer_cells(*this);
+    each_session([&](int) {
+        layer_cells(*this);
+        use_card(S - 1);
+        hlast = dzero<float>((size_t) g.n_embd);
+    });
     drafter_buffers(*this, reserve.back());
     const std::vector<uint64_t> fr = free_vram();   // (every card's work done)
     if (S > 1) {
@@ -387,8 +390,8 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
         for (int s = 0; s + 1 < S; ++s) crossings.emplace_back(m->stage_dev[(size_t) s], m->stage_dev[(size_t) s + 1]);
         lamina::core::PeerLinks::get().setup(crossings, "the layer split's hand-offs between them");
     }
-    std::fprintf(stderr, "lamina: %lld cells of context (the window layers' rings: %lld)\n", (long long) ctx,
-                 (long long) ring);
+    std::fprintf(stderr, "lamina: %lld cells of context%s (the window layers' rings: %lld)\n", (long long) ctx,
+                 lamina::core::sessions_note(n_sessions()).c_str(), (long long) ring);
 }
 
 void Engine::reset() {

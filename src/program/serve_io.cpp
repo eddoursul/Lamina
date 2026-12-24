@@ -3,6 +3,7 @@
 #include "lamina/core/hash.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -443,14 +444,61 @@ void print_no_loan(const std::string& why) {
                 proto::kNoLoan.data(), why.c_str());
 }
 
+namespace {
+/// A BSTOP line's slot (-1: another line)
+int stopped_slot(const std::string& line) {
+    return proto::has_fields(line, proto::kBStop) ? std::atoi(proto::fields_of(line, proto::kBStop).data()) : -1;
+}
+}   // namespace
+
+void ServeInput::take_slot_stops(const std::function<void(int slot)>& stop_slot) {
+    std::vector<int> slots;
+    locked([&](Held& q) {
+        std::erase_if(q.lines, [&](const Line& l) {
+            const int slot = stopped_slot(l.text);
+            if (slot >= 0) slots.push_back(slot);
+            return slot >= 0;
+        });
+    });
+    for (const int slot : slots) stop_slot(slot);
+}
+
+std::optional<GenHead> gen_head(const std::string& line) {
+    for (const std::string_view verb : {proto::kGen, proto::kGenI, proto::kBGen, proto::kBGenI}) {
+        if (!proto::has_fields(line, verb)) continue;
+        GenHead h;
+        h.geni = verb == proto::kGenI || verb == proto::kBGenI;
+        h.batch = verb == proto::kBGen || verb == proto::kBGenI;
+        h.rest = line.c_str() + verb.size() + 1;
+        if (h.batch) {
+            char* end = nullptr;
+            const long slot = std::strtol(h.rest, &end, 10);
+            h.slot = end == h.rest || slot < 0 || slot > INT_MAX ? -1 : (int) slot;
+            h.rest = end;
+        }
+        return h;
+    }
+    return std::nullopt;
+}
+
+void print_no_slot(int slots) {
+    serve_print("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", slots < 2 ? 0 : slots);
+}
+
 int serve_lines(ServeInput& in, const ServeLines& h) {
     for (;;) {
         std::string line;
-        if (!in.next(line, h.idle)) return 0;
+        const bool decoding = h.turn && h.turn();
+        if (!(decoding ? in.poll(line) : in.next(line, h.idle))) {
+            if (!decoding) return 0;
+            continue;
+        }
         if (line.empty()) continue;
-        const bool geni = proto::has_fields(line, proto::kGenI);
-        if (geni || proto::has_fields(line, proto::kGen)) {
-            h.request(line, geni);
+        const std::optional<GenHead> gen = gen_head(line);
+        if (gen && (h.turn || !gen->batch)) {
+            h.request(line, gen->geni);
+        } else if (const int slot = stopped_slot(line); h.turn && slot >= 0) {
+            h.stop(slot);
         } else if (proto::has_fields(line, proto::kLend)) {
             h.lend(line);
         } else if (line == proto::kUnlend) {

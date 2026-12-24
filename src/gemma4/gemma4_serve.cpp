@@ -110,7 +110,7 @@ int run_engine(int argc, char** argv, bool check_only) {
         return 2;
     }
     E.ram_opt = o.split.ram;
-    E.init(m, std::min<int64_t>(o.split.max_ctx, m.g.n_ctx), m.chunk, o.prefill_max, reserve);
+    E.init(m, std::min<int64_t>(o.split.max_ctx, m.g.n_ctx), m.chunk, o.prefill_max, reserve, o.split.sessions);
     E.drafts = m.drafter.on ? o.drafts : 0;
     lamina::core::GpuClocks clocks;
     o.split.add_clocks(clocks, m.stage_dev);

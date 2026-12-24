@@ -56,14 +56,15 @@ size_t partials(const Geometry& g) {
     return (size_t) kMaxT * g.n_head * (size_t) ((g.idx_top_k + kAttnPer - 1) / kAttnPer);
 }
 
-/// A card's bytes a cell of context: its attention blocks' cells (the MTP block's with the last) and its row of the
-/// indexer's scores a row
+/// A card's bytes a cell of context: every session's cells of its attention blocks (the MTP block's with the last) and
+/// its row of the indexer's scores a row
 std::vector<uint64_t> cell_cost(const Engine& e) {
     const Model& m = *e.m;
+    const uint64_t cell = cell_bytes(m.g, m.kv_q8) * (uint64_t) e.n_sessions();
     std::vector<uint64_t> c((size_t) e.n_cards(), 0);
     for (size_t li = 0; li < m.layers.size(); ++li)
-        if (m.layers[li].attn) c[(size_t) m.stages.of((int64_t) li)] += cell_bytes(m.g, m.kv_q8);
-    if (e.mtp()) c.back() += cell_bytes(m.g, m.kv_q8);
+        if (m.layers[li].attn) c[(size_t) m.stages.of((int64_t) li)] += cell;
+    if (e.mtp()) c.back() += cell;
     for (uint64_t& b : c) b += card_cell_bytes(pass_rows(e.tmax, e.expert_split()));
     return c;
 }
@@ -85,6 +86,36 @@ int64_t fitting_context(Engine& e, const std::vector<uint64_t>& reserve) {
                  e.m->stages.dev[s], (double) (fr[s] > reserve[s] ? fr[s] - reserve[s] : 0) / lamina::kGiB,
                  (double) reserve[s] / lamina::kGiB);
     throw lamina::core::Fatal{1};
+}
+
+/// A DeltaProduct layer's state on the current card
+GdpState new_state(const Geometry& g) {
+    return GdpState{dzero<float>((size_t) g.ssm_heads * g.ssm_state * g.ssm_v()),
+                    dzero<float>((size_t) (g.ssm_conv - 1) * g.ssm_channels())};
+}
+
+/// The selected session's cells of each attention block (the MTP block's last) and each DeltaProduct layer's state on
+/// its card, the MTP block's rows to come on the last
+void session_buffers(Engine& e) {
+    const Model& m = *e.m;
+    const Geometry& g = m.g;
+    const size_t nl = m.layers.size();
+    e.cells.resize(nl + (e.mtp() ? 1 : 0));
+    e.states.resize(nl);
+    for (size_t li = 0; li < e.cells.size(); ++li) {
+        e.use_card(e.cells_card(li));
+        if (li < nl && !m.layers[li].attn) {
+            e.states[li] = new_state(g);
+            continue;
+        }
+        AttnCells& c = e.cells[li];
+        const size_t kv = (size_t) e.ctx * kv_row_bytes(g, m.kv_q8);   // (bytes)
+        c.k = reinterpret_cast<__half*>(dzero<uint8_t>(kv));
+        c.v = reinterpret_cast<__half*>(dzero<uint8_t>(kv));
+        c.ik = dzero<__half>((size_t) e.ctx * g.idx_dim);
+    }
+    e.use_card(e.n_cards() - 1);
+    if (e.mtp()) e.hpend = dzero<float>((size_t) (kMaxT + 1) * g.n_embd);
 }
 
 }   // namespace
@@ -293,7 +324,7 @@ void Engine::start_homes(int rows) {
                                      stage_st[(size_t) s + 1], (int) (g.hc * g.n_embd), kMaxT, rows);
 }
 
-void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<uint64_t>& reserve) {
+void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<uint64_t>& reserve, int sessions) {
     m = &model;
     const Geometry& g = m->g;
     const int S = m->stages.count();
@@ -303,6 +334,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         cards.resize((size_t) S);
         for (int s = 1; s < S; ++s) cards[(size_t) s].dev = m->stages.dev[(size_t) s];
     }
+    make_sessions(sessions);
     tmax = std::max(kMaxT, prefill);
     homes = std::vector<Home>(m->expert_devs.empty() ? 0 : (size_t) S);
     const int pass = pass_rows(tmax, expert_split());
@@ -372,26 +404,11 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         row_buffers(tmax, ctx, alloc, expert_split());
         if (use_mmq) MMQ::iota(ident, ident_rows, st);   // (after ident's zeros: dzero's landed)
     });
-    // each attention block's cells (the MTP block's last) and each DeltaProduct layer's state on its card, its
-    // verify windows' inputs
-    cells.resize(m->layers.size() + (mtp() ? 1 : 0));
-    states.resize(m->layers.size());
-    const auto state_new = [&] {
-        return GdpState{dzero<float>((size_t) g.ssm_heads * g.ssm_state * g.ssm_v()),
-                        dzero<float>((size_t) (g.ssm_conv - 1) * g.ssm_channels())};
-    };
-    wins.resize(m->layers.size());
-    for (size_t li = 0; li < cells.size(); ++li) {
+    each_session([&](int) { session_buffers(*this); });
+    wins.resize(m->layers.size());   // the verify windows' inputs
+    for (size_t li = 0; li < wins.size(); ++li) {
+        if (m->layers[li].attn) continue;
         use_card(cells_card(li));
-        if (li == m->layers.size() || m->layers[li].attn) {
-            AttnCells& c = cells[li];
-            const size_t kv = (size_t) ctx * kv_row_bytes(g, m->kv_q8);   // (bytes)
-            c.k = reinterpret_cast<__half*>(dzero<uint8_t>(kv));
-            c.v = reinterpret_cast<__half*>(dzero<uint8_t>(kv));
-            c.ik = dzero<__half>((size_t) ctx * g.idx_dim);
-            continue;
-        }
-        states[li] = state_new();
         const size_t count = gdp_window_bytes(g) / sizeof(float);
         wins[li] = gdp_window(g, li < slots ? static_cast<float*>(mq_hq) + li * count : dzero<float>(count));
     }
@@ -400,7 +417,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         home().kept.assign((size_t) S, std::vector<GdpState>(states.size()));
         for (std::vector<GdpState>& k : home().kept)
             for (int li = m->stages.begin(s); li < m->stages.end[(size_t) s]; ++li)
-                if (states[(size_t) li].s != nullptr) k[(size_t) li] = state_new();
+                if (states[(size_t) li].s != nullptr) k[(size_t) li] = new_state(g);
     }
     each_card([&](int s) {   // pictures' row maps on the cards that embed tokens: the first, the last's MTP block
         if (!vision || (s != 0 && !(mtp() && s == n_cards() - 1))) return;
@@ -412,7 +429,6 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         const size_t N = (size_t) g.n_embd, R = (size_t) kMaxT;
         mcat = dzero<float>((size_t) tmax * 2 * N);
         mx = dzero<float>((size_t) tmax * N);
-        hpend = dzero<float>((R + 1) * N);
         hseed = dzero<float>(N);
         mpos0 = dzero<int32_t>(R + 1);
         mtok_stage.alloc(kMaxT);
@@ -440,7 +456,8 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
     if (tmax > kMaxT)
         std::fprintf(stderr, "lamina: prompt chunks of %d rows, their products on %s\n", tmax,
                      use_mmq ? "MMQ (int8)" : "the MMVQ");
-    std::fprintf(stderr, "lamina: %lld cells of context\n", (long long) ctx);
+    std::fprintf(stderr, "lamina: %lld cells of context%s\n", (long long) ctx,
+                 lamina::core::sessions_note(n_sessions()).c_str());
     if (mtp()) std::fprintf(stderr, "lamina: up to %d drafts a step\n", drafts);
 }
 

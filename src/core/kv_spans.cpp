@@ -112,6 +112,16 @@ KvSpan kv_rows_span(void* at, size_t heads, size_t cap, size_t cell, int64_t lo,
     return s;
 }
 
+bool kv_spans_copy(const std::vector<KvSpan>& from, const std::vector<KvSpan>& to) {
+    bool ok = from.size() == to.size();
+    for (size_t i = 0; ok && i < to.size(); ++i) {
+        const OnDevice on(to[i].dev);
+        ok = soft(cudaMemcpy2DAsync(to[i].at, to[i].pitch, from[i].at, from[i].pitch, to[i].width, to[i].rows,
+                                    cudaMemcpyDeviceToDevice, (cudaStream_t) to[i].stream));
+    }
+    return ok;
+}
+
 bool kv_spans_queue(const std::vector<KvSpan>& spans, bool to_host) {
     return std::all_of(spans.begin(), spans.end(), [&](const KvSpan& s) {
         const OnDevice on(s.dev);

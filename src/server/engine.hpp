@@ -168,6 +168,8 @@ public:
     virtual bool starting() const { return starting_.load(); }
     /// the requests that run at once (the engine's batch slots; 0: one at a time, behind the service's turn)
     virtual int batch() const { return batch_; }
+    /// whether those slots decode in turns, each as a request alone does (its drafts, its logit_bias)
+    virtual bool slot_turns() const { return slot_turns_; }
     /// the engine's own words on why it ended
     virtual std::string death_note() { return ""; }
     /// why no engine may start again in this process (a CUDA fault), else ""
@@ -229,6 +231,7 @@ protected:
     int32_t turn_id_ = -1;        // READY's turn=: a turn's first token, where the engine's turn checkpoint sits
     std::atomic<bool> starting_{false};
     int batch_ = 0;
+    bool slot_turns_ = false;
 
 private:
     mutable std::mutex progress_mu_;
@@ -328,7 +331,7 @@ private:
                           const std::string& embeddings, const std::function<bool(int32_t)>& on_token,
                           const std::function<bool()>& on_beat);
     /// after READY: the batch slots' state and their count (0: none), together; then, the engine alive, the line pump
-    void start_batch(int n);
+    void start_batch(int n, bool turns);
     void start_pump();
     void pump();
     /// LAMINA_ADMIT_SHORT_FIRST's order of the two lines (none: the arrival order alone)

@@ -259,4 +259,7 @@ reads nothing. With the config's
 with its checkpoints, a request runs in the session that holds its conversation (a new one in the session that
 holds nothing, else the one with the smallest conversation, which is parked), and a conversation that shares its
 start with one in another session copies that start's K and V from there on the GPU
-([SETUP.md](SETUP.md#qwen36-35b-a3b-and-qwen38-27b)).
+([SETUP.md](SETUP.md#qwen36-35b-a3b-and-qwen38-27b)). Gemma 4 and Mistral 5 Nano keep such sessions too, over all their
+GPUs, and decode them in turns: each step is one session's, the step it would run alone. On every path a prompt read
+beside running answers leaves them a quarter of the time, between its chunks, which are shorter then (512 tokens on a
+dense model, 2,048 on a mixture of experts) unless they bring experts from RAM.

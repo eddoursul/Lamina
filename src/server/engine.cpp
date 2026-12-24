@@ -218,16 +218,17 @@ void LaminaEngine::start() {
     if (!adapters.empty()) info["adapters"] = std::move(adapters);
     if (info.contains("engine"))
         info["version"] = info["engine"].is_string() ? info["engine"] : json(py_dumps(info["engine"]));
-    const int slots =
-        info.contains("batch_slots") && info["batch_slots"].is_number_integer() ? info["batch_slots"].get<int>() : 0;
+    const json& n_slots = jget(info, proto::kInfoSlots);
+    const int slots = n_slots.is_number_integer() ? n_slots.get<int>() : 0;
+    const bool turns = truthy(jget(info, proto::kInfoSlotTurns));
     set_info(std::move(info));
     const EngineArgs ea(args_);
     for (const char* f : {"--batch", "--slots"})
         if (const auto n = ea.value(f); n && std::atoi(n->c_str()) != slots)
             log_line("parallel requests: " + *n + " asked, the engine runs " +
                      (slots ? std::to_string(slots) : std::string("one at a time")) + " (its log says why)");
-    start_batch(slots);   // the slots and their count, before a request or /metrics can see either
-    ended_ = false;       // alive from here
+    start_batch(slots, turns);   // the slots and their count, before a request or /metrics can see either
+    ended_ = false;              // alive from here
     if (batch_) start_pump();
 }
 

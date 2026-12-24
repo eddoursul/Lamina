@@ -28,6 +28,10 @@ KvSpan kv_rows_span(void* at, size_t heads, size_t cap, size_t cell, int64_t lo,
 /// Every span's copy queued on its stream; false where one failed (its error cleared).
 bool kv_spans_queue(const std::vector<KvSpan>& spans, bool to_host);
 
+/// `from`'s regions into `to`'s, the same rows of another session on the same devices, queued on `to`'s streams (their
+/// places in a copy unread); false where one failed.
+bool kv_spans_copy(const std::vector<KvSpan>& from, const std::vector<KvSpan>& to);
+
 /// Whether `spans`' devices copy both ways at once: two copy engines, and no WDDM (it uses one).  LAMINA_KV_SWAP=0:
 /// never.
 bool kv_spans_swap_ready(const std::vector<KvSpan>& spans);

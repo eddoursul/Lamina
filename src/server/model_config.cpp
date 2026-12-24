@@ -1651,9 +1651,31 @@ ModelCheck check_model(const json& c, const std::vector<GpuInfo>& gpus) {
     return out;
 }
 
+namespace {
+/// The sessions the config's "parallel" or --batch has a path keep whose slots decode in turns, each with cells and
+/// states of its own (another path: 1, its report counts one)
+int turn_sessions(const json& cfg, const ModelFacts& m) {
+    const ModelFamily f = model_family_from_arch(m.arch);
+    if (f != ModelFamily::Gemma4 && f != ModelFamily::NemoChonk) return 1;
+    const std::optional<std::string> n = EngineArgs(engine_args(cfg)).value_of({"--batch", "--slots"});
+    return n ? std::clamp(std::atoi(n->c_str()), 1, core::kMostSessions) : 1;
+}
+
+/// `m` with the cells and states of `n` sessions
+ModelFacts with_sessions(ModelFacts m, uint64_t n) {
+    for (std::vector<uint64_t>* v : {&m.layer_cell_bytes, &m.layer_cell_bytes_q8, &m.layer_state_bytes})
+        for (uint64_t& b : *v) b *= n;
+    for (uint64_t* b : {&m.cell_bytes_fp16, &m.cell_bytes_q8, &m.state_bytes}) *b *= n;
+    return m;
+}
+}   // namespace
+
 void report_model(const json& cfg, const std::vector<GpuInfo>& gpus, const ModelFacts& m,
                   std::vector<std::string>& stops, std::optional<uint64_t> ram_free) {
-    ModelReport(cfg, gpus, m, stops, ram_free).say_all();
+    const int n = turn_sessions(cfg, m);
+    const ModelFacts facts = with_sessions(m, (uint64_t) n);
+    if (n > 1) say("  parallel: " + std::to_string(n) + " requests at once, each with a context of its own");
+    ModelReport(cfg, gpus, facts, stops, ram_free).say_all();
 }
 
 bool check_report(const json* cfg, const std::vector<GpuInfo>& gpus, const std::string& model_error,

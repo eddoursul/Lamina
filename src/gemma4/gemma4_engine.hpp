@@ -30,6 +30,7 @@
 #include "lamina/core/kv_spans.hpp"
 #include "lamina/core/ram_experts.hpp"
 #include "lamina/core/run_owned.hpp"
+#include "lamina/core/sessions.hpp"
 #include "lamina/core/split_cards.hpp"
 #include "lamina/core/token_stage.hpp"
 #include "lamina/gemma4/engine.hpp"
@@ -80,11 +81,18 @@ constexpr int kChunkCells = 256;     // the decode attention's cells a chunk in 
 constexpr int kSwaChunkCells = 64;   // ... in a window layer (more blocks over its few cells)
 using lamina::prefill::float_matrix;
 
-/// What a forward works with on one GPU: its stream, its rows' buffers, its products' and attention's scratch, the
-/// graphs of its part of a window's forward.  One GPU: the engine's own; a layer split: a card a stage (Engine::cards),
-/// the one the engine works on swapped into it (use_card).  The last card's alone: the logits, the picks, the drafter's
-/// buffers and hlast.
-struct Card {
+/// What a conversation keeps on one GPU beside its cells: the drafter's seed (the last card's) and the graphs captured
+/// over its cells: [T] the card's part of a forward of T rows (decode and verify windows), the drafter's step
+struct CardSession {
+    float* hlast = nullptr;   // the last processed row's normed hidden
+    cudaGraphExec_t gx[kMaxT + 1] = {};
+    cudaGraphExec_t gdraft = nullptr;
+};
+
+/// What a forward works with on one GPU: its stream, its rows' buffers, its products' and attention's scratch.  One
+/// GPU: the engine's own; a layer split: a card a stage (Engine::cards), the one the engine works on swapped into it
+/// (use_card).  The last card's alone: the logits, the picks and the drafter's buffers.
+struct Card : CardSession {
     int dev = 0;
     cudaStream_t st = nullptr;
     cudaEvent_t ev = nullptr;   // a layer split: the point a hand-off waits for
@@ -138,14 +146,21 @@ struct Card {
         int32_t tok, pick;
     };
     DraftWords* h_draft = nullptr;   // pinned
-    float* hlast = nullptr;          // the last processed row's normed hidden (the drafter's seed)
-
-    // ---- graphs: [T] its part of a forward of T rows (decode and verify windows), the drafter's step
-    cudaGraphExec_t gx[kMaxT + 1] = {};
-    cudaGraphExec_t gdraft = nullptr;
 };
 
-struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
+/// A conversation: the tokens in its state, its cells on each layer's card
+struct Session {
+    int64_t pos = 0;            // cells holding a processed token
+    std::vector<int32_t> seq;   // the tokens in the state, in order
+    std::vector<LayerCells> cells;
+    bool logits_held = false;         // the state brought back held a prompt's end's logits ...
+    std::vector<float> held_logits;   // ... these
+};
+
+struct Engine : Card,
+                Session,
+                lamina::core::SplitCards<Engine, Card>,
+                lamina::core::Sessions<Engine, Session, CardSession> {
     // what lamina/program/split_serve.hpp's templates read: the family, a window's rows, the cells the state goes back
     // without a checkpoint (the rings keep kMaxT to spare), drafts, pictures
     static constexpr ModelFamily kFamily = ModelFamily::Gemma4;
@@ -153,20 +168,17 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     static constexpr int64_t kRewind = kMaxT;
     static constexpr bool kDrafts = true, kPictures = true, kWholePictures = true;
     const Model* m = nullptr;
-    int64_t ctx = 0;            // the full layers' cells
-    int64_t ring = 0;           // a window layer's ring: the window and a window's rows
-    int tmax = kMaxT;           // rows a forward takes: a prompt chunk's (--prefill), at least a window's
-    int64_t pos = 0;            // cells holding a processed token
-    std::vector<int32_t> seq;   // the tokens in the state, in order
+    int64_t ctx = 0;    // the full layers' cells
+    int64_t ring = 0;   // a window layer's ring: the window and a window's rows
+    int tmax = kMaxT;   // rows a forward takes: a prompt chunk's (--prefill), at least a window's
     bool use_graphs = true;
     bool use_mmq = false;        // a prompt chunk's products on MMQ (every matrix's format and width takes it, on every
                                  // card), else the MMVQ's pieces
     bool float_mats = false;     // a matrix is F16 or BF16 (float_matrix): a prompt chunk's input rounded into pr.x16
     bool bf16_experts = false;   // a layer's experts are BF16 (float activations: experts_rows, experts_gemm)
     int drafts = 0;              // drafts a window (0: none)
-    lamina::core::RamOptions ram_opt;   // (set before init)
-    lamina::core::RamExperts ram;       // the layers' experts in RAM (Layer::ex)
-    std::vector<LayerCells> cells;
+    lamina::core::RamOptions ram_opt;      // (set before init)
+    lamina::core::RamExperts ram;          // the layers' experts in RAM (Layer::ex)
     int chunks_full = 0, chunks_swa = 0;   // a full layer's chunks over the context, a window layer's
     // pictures (--vision): a forward's rows that take a picture's rows in place of the embedding's; in the window
     // layers a picture's rows see the whole picture, as mtmd decodes it (non-causal, its window kept)
@@ -193,12 +205,13 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
 
     // ---- sampling (the last card's)
     lamina::program::HeadSampler sampler{kMaxT};
-    lamina::program::BiasRow logit_bias;
 
-    /// The buffers and cells on each card for `max_ctx` cells (0: what every card's free VRAM above its `reserve`, one
-    /// a stage, holds, up to the trained context) and prompt chunks of `prefill` rows (kMaxT or fewer: the decode's
-    /// forwards), doubled up to `prefill_max` while each card holds the whole context beside them
-    void init(Model& model, int64_t max_ctx, int prefill, int prefill_max, const std::vector<uint64_t>& reserve);
+    /// The buffers and `sessions` sessions' cells on each card, for `max_ctx` cells each (0: what every card's free
+    /// VRAM above its `reserve`, one a stage, holds, up to the trained context) and prompt chunks of `prefill` rows
+    /// (kMaxT or fewer: the decode's forwards), doubled up to `prefill_max` while each card holds the whole context
+    /// beside them
+    void init(Model& model, int64_t max_ctx, int prefill, int prefill_max, const std::vector<uint64_t>& reserve,
+              int sessions);
     /// The VRAM a card's part of the engine takes beside its weights and cells, from the model's geometry: its rows'
     /// buffers at a prompt chunk of `rows` (MMQ's, `float_mats`: the F16 and BF16 matrices' input), the decode
     /// attention's partials over `ctx` cells and kCardSlack (gemma4_load.cpp's plan)
@@ -323,8 +336,6 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     std::vector<lamina::core::KvSpan> kv_spans(int64_t lo, int64_t hi, int64_t held, uint8_t* host, int card = -1);
     void kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const;
     const std::vector<float>* end_logits = nullptr;   // a prompt's end's logits, which its checkpoint keeps
-    bool logits_held = false;                         // the state brought back held them ...
-    std::vector<float> held_logits;                   // ... these
 };
 
 }   // namespace lamina::gemma4

@@ -3,7 +3,8 @@
 //
 // Alone (no slot busy, nobody waiting) a request takes the solo path (GEN, with MTP drafts: the fastest stream); when
 // another arrives meanwhile it is STOPped and continues in a slot (BGEN with its prompt and what it generated: the
-// engine reuses that prefix). Otherwise BGEN admits it into a free slot, whose own BT lines follow until BDONE. The
+// engine reuses that prefix). Slots that decode in turns (INFO slot_turns) draft as the solo path does: every request
+// takes one. BGEN admits a request into a free slot, whose own BT lines follow until BDONE. The
 // control lines (prompt reading, admission) are one request's at a time, and a free slot one request's: each is a line
 // in the order the requests came (fifo.hpp). A consumer that stops early leaves the engine in step: a solo request is
 // STOPped and read to its DONE, an admission to its BADM, a slot is BSTOPped and freed at its BDONE.
@@ -105,11 +106,12 @@ void LaminaEngine::count_done() {
 DoneFigures LaminaEngine::last_figures() const { return batch_ ? tl_last : last; }
 uint64_t LaminaEngine::done_count() const { return batch_ ? tl_dones : dones.load(); }
 
-void LaminaEngine::start_batch(int n) {
+void LaminaEngine::start_batch(int n, bool turns) {
     // the count with the slots' state, under slot_mu_: a request waiting for a slot claims from the new run's state,
     // never half of it, and the slots' view reads the slots of the count it reads
     std::lock_guard<std::mutex> lk(slot_mu_);
     batch_ = n;
+    slot_turns_ = n > 0 && turns;
     if (!n) return;
     slot_order_.clear();
     for (int b = 0; b < batch_; ++b) slot_order_.push_back(b);
@@ -328,13 +330,16 @@ std::string LaminaEngine::drain_control(std::string_view until, int born, double
 }
 
 void LaminaEngine::apply_bdone(const std::vector<std::string>& f) {
-    // BDONE <slot> <produced> <finish> <ms> into this request's figures; a count past int64 leaves its figure unset
-    // (no throw: the cleanup that reads it frees the slot after)
+    // BDONE <slot> <produced> <finish> <ms> [<accepted> <offered>] into this request's figures; a count past int64
+    // leaves its figure unset (no throw: the cleanup that reads it frees the slot after)
     if (f.size() <= proto::kBdoneMs) return;
     DoneFigures& l = figures();
     l.finish = f[proto::kBdoneFinish];
     l.decode_ms = std::atof(f[proto::kBdoneMs].c_str());
     if (int64_t produced = 0; whole(f[proto::kBdoneProduced], produced)) l.generated = produced;
+    if (f.size() <= proto::kBdoneOffered) return;
+    if (int64_t kept = 0; whole(f[proto::kBdoneAccepted], kept)) l.drafts_accepted = kept;
+    if (int64_t offered = 0; whole(f[proto::kBdoneOffered], offered)) l.drafts_offered = offered;
 }
 
 std::string LaminaEngine::bdone_after_eos(int slot, double wait_s) {
@@ -543,8 +548,8 @@ bool LaminaEngine::may_go_solo(int64_t left, int times, const std::string& embed
     // a request decoding in a slot that is alone now goes back to the solo path with its MTP drafts (the engine
     // continues it from the slot's sessions: INFO slot_cache=1); LAMINA_PARALLEL_SOLO=0 keeps it in the slot
     const char* off = std::getenv("LAMINA_PARALLEL_SOLO");
-    if (!embeddings.empty() || times >= kSoloAgainMax || left < kSoloAgainMinLeft ||
-        !truthy(jget(info(), "slot_cache")) || (off != nullptr && std::string(off) == "0"))
+    if (slot_turns() || !embeddings.empty() || times >= kSoloAgainMax || left < kSoloAgainMinLeft ||
+        !truthy(jget(info(), proto::kInfoSlotCache)) || (off != nullptr && std::string(off) == "0"))
         return false;
     std::lock_guard<std::mutex> lk(slot_mu_);
     return std::count(slot_busy_->begin(), slot_busy_->end(), true) == 1 && ctl_.depth() + slots_.depth() == 0;
@@ -702,7 +707,7 @@ void LaminaEngine::BatchRequest::body() {
             alone = std::none_of(eng.slot_busy_->begin(), eng.slot_busy_->end(), [](bool b) { return b; }) &&
                     eng.ctl_.depth() + eng.slots_.depth() == 0;
         }
-        if (alone && left > 1 && !solo_leg()) return;
+        if (alone && left > 1 && !eng.slot_turns() && !solo_leg()) return;
         live = nullptr;
         for (;;) {
             if (!slot && !claim_slot()) return;

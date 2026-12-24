@@ -102,6 +102,8 @@ public:
     bool wait_until(std::chrono::steady_clock::time_point until);
     /// A QUIT line's work: the input ends there, the lines queued behind it dropped
     void quit();
+    /// The BSTOP lines queued, taken out of turn: stop(slot) for each
+    void take_slot_stops(const std::function<void(int slot)>& stop);
 
     /// The queue under its lock (`eof`: the input has ended), for a loop that takes lines out of turn; `wait_for` waits
     /// there up to `d` for the reader's next line, the lock let go meanwhile
@@ -131,14 +133,18 @@ std::string lend_refusal(const std::string& line, bool in_process, bool out, lon
 void print_lent(const void* base, unsigned long long bytes, long long a, long long b, const std::string& words = {});
 void print_no_loan(const std::string& why);
 
-/// A single-request serve loop's lines (the Gemma 4, Hy4-flash and Inkling 2 paths'), each as it comes: GEN and GENI
-/// to request(line, geni), LEND to lend(line), UNLEND to unlend() (where set) and its UNLENT, QUIT the input's end (the
-/// lines behind it dropped), another line an ERR; idle() while none is queued (true: work left).  0 at the input's end.
+/// A serve loop's lines, each as it comes: GEN and GENI to request(line, geni), LEND to lend(line), UNLEND to unlend()
+/// (where set) and its UNLENT, QUIT the input's end (the lines behind it dropped), another line an ERR; idle() while
+/// none is queued (true: work left).  With batch slots (`turn` set) BGEN and BGENI go to request() too, BSTOP to
+/// stop(slot), and turn() has the slots decode before each line and while none comes (false: none decodes).  0 at the
+/// input's end, the slots' answers done.
 struct ServeLines {
     std::function<void(const std::string& line, bool geni)> request;
     std::function<void(const std::string& line)> lend;
     std::function<void()> unlend;
     std::function<bool()> idle;
+    std::function<bool()> turn;
+    std::function<void(int slot)> stop;
 };
 int serve_lines(ServeInput& in, const ServeLines& h);
 
@@ -192,6 +198,17 @@ inline std::string parse_gen_line(const std::string& line, bool geni, GenRequest
                                   const std::function<void(const std::string& key, const char* value)>& own = nullptr) {
     return parse_gen(proto::fields_of(line, geni ? proto::kGenI : proto::kGen).data(), geni, r, own);
 }
+/// A request line's start: whether it has pictures (GENI, BGENI), its batch slot (-1: GEN's and GENI's, no slot named)
+/// and what follows them, which parse_gen reads
+struct GenHead {
+    bool geni = false, batch = false;
+    int slot = -1;
+    const char* rest = nullptr;
+};
+/// The start of a GEN, GENI, BGEN or BGENI line with fields (`rest` into the line); nothing for another line
+std::optional<GenHead> gen_head(const std::string& line);
+/// The ERR of a BGEN whose slot is not one of the `slots` free ones, which the server tries another slot after
+void print_no_slot(int slots);
 /// The request's ids and its logit_bias inside the vocabulary (bias_problem), and its prompt with max_new inside `room`
 /// tokens of context (the room left, not the sum, which overflows for a huge max_new): "" or the ERR text
 std::string gen_fits(const GenRequest& r, int64_t n_vocab, int64_t room);

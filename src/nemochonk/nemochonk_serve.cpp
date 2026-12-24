@@ -122,7 +122,7 @@ int run_engine(int argc, char** argv, bool check_only) {
         return 2;
     }
     E.ram_opt = o.split.ram;
-    E.init(m, std::min<int64_t>(o.split.max_ctx, m.g.n_ctx), m.chunk, reserve);
+    E.init(m, std::min<int64_t>(o.split.max_ctx, m.g.n_ctx), m.chunk, reserve, o.split.sessions);
     if (E.mtp()) E.draft_vocab(o.draft_vocab, reserve.back());
     E.use_graphs = o.graphs;
     lamina::core::GpuClocks clocks;

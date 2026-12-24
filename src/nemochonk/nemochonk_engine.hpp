@@ -35,6 +35,7 @@
 #include "lamina/core/kv_spans.hpp"
 #include "lamina/core/ram_experts.hpp"
 #include "lamina/core/run_owned.hpp"
+#include "lamina/core/sessions.hpp"
 #include "lamina/core/split_cards.hpp"
 #include "lamina/core/stage_hand.hpp"
 #include "lamina/core/token_stage.hpp"
@@ -81,10 +82,22 @@ constexpr int kHalves = lamina::core::ExpertExchange::kHalves;
 constexpr int kAttnPer = 64;   // a decode block's cells of a row's (k_attn's split)
 static_assert(kAttnPer % sizes::kFaBc == 0, "a block's cells in whole tiles");
 
+/// What a conversation keeps on one GPU beside its cells and states: the MTP block's rows to come (the last card's)
+/// and the graphs captured over its cells and states
+struct CardSession {
+    float* hpend = nullptr;   // the trunk's normed output of the rows the MTP block has yet to read and of the last
+                              // kept row
+    cudaGraphExec_t gx[2][2][kMaxT + 1] = {};   // a window's part: [verify][the indexer picks][rows]
+    cudaGraphExec_t gc[kMaxT + 1] = {};         // a verify window's kept rows into its DeltaProduct states: [rows]
+    // the MTP block's rows: [chained][the indexer picks][the draft head over the whole vocabulary][the floor's
+    // probability][rows]
+    cudaGraphExec_t gm[2][2][2][2][kMaxT + 1] = {};
+};
+
 /// What a forward works with on one GPU: its stream, its rows' buffers ([tmax] rows), its products' and attention's
 /// scratch.  One GPU: the engine's own; a layer split: a card a stage (Engine::cards), the one the engine works on
 /// swapped into it (use_card).  The last card's alone: the logits and the picks.
-struct Card {
+struct Card : CardSession {
     int dev = 0;
     cudaStream_t st = nullptr;
     cudaEvent_t ev = nullptr;   // a layer split: the point a hand-off waits for
@@ -117,10 +130,9 @@ struct Card {
     void* argmax_scratch = nullptr;
     float* pick_prob = nullptr;     // the draft head's pick's probability under it (--spec-min-p) ...
     void* prob_scratch = nullptr;   // ... and its sums' scratch
-    // the MTP block (the last card's): its rows' input [embedding | h] and x, the trunk's normed output of the rows it
-    // has yet to read and of the last kept row (hpend), the draft chain's seed (its last row's normed output); its
-    // rows' position and tokens
-    float *mcat = nullptr, *mx = nullptr, *hpend = nullptr, *hseed = nullptr;
+    // the MTP block (the last card's): its rows' input [embedding | h] and x, the draft chain's seed (its last row's
+    // normed output); its rows' position and tokens
+    float *mcat = nullptr, *mx = nullptr, *hseed = nullptr;
     int32_t* mpos0 = nullptr;
     lamina::core::TokenStage mtok_stage;
     // pictures (the first card's, and the last's for the MTP block): the request's rows [n][n_embd], a chunk's rows'
@@ -145,11 +157,17 @@ struct Card {
     int64_t ident_rows = 0;
     float *mq_u = nullptr, *mq_h = nullptr;
     void* mq_hq = nullptr;
-    cudaGraphExec_t gx[2][2][kMaxT + 1] = {};   // a window's part: [verify][the indexer picks][rows]
-    cudaGraphExec_t gc[kMaxT + 1] = {};         // a verify window's kept rows into its DeltaProduct states: [rows]
-    // the MTP block's rows: [chained][the indexer picks][the draft head over the whole vocabulary][the floor's
-    // probability][rows]
-    cudaGraphExec_t gm[2][2][2][2][kMaxT + 1] = {};
+};
+
+/// A conversation: the tokens in its state, its cells and states on each layer's card
+struct Session {
+    int64_t pos = 0;                  // cells holding a processed token
+    std::vector<int32_t> seq;         // the tokens in the state, in order
+    std::vector<AttnCells> cells;     // an attention block's (else empty), the MTP block's last
+    std::vector<GdpState> states;     // a DeltaProduct layer's (else empty)
+    std::vector<int32_t> unread;      // the rows the MTP block has yet to read: positions pos - size .. pos - 1
+    bool logits_held = false;         // the state brought back held a prompt's end's logits ...
+    std::vector<float> held_logits;   // ... these
 };
 
 /// Another card of an expert split's stage: a half of a prompt chunk's rows in and its sums (a window's in the first
@@ -184,7 +202,10 @@ struct Chunk {
 struct Pass;
 struct StageRun;
 
-struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
+struct Engine : Card,
+                Session,
+                lamina::core::SplitCards<Engine, Card>,
+                lamina::core::Sessions<Engine, Session, CardSession> {
     // what lamina/program/split_serve.hpp's templates read: the family, a window's rows, the cells the state goes back
     // without a checkpoint (none: the DeltaProduct layers' state goes back by checkpoints alone), drafts, pictures
     static constexpr ModelFamily kFamily = ModelFamily::NemoChonk;
@@ -199,14 +220,12 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     float spec_min_p = 0.f;                             // --spec-min-p: a sampled request's draft_min_p
     float draft_min_p = 0.f;   // the request's: the chain ends where the drafts' joint probability falls below it
     const Model* m = nullptr;
-    int64_t ctx = 0;            // the attention layers' cells
-    int tmax = kMaxT;           // rows a forward takes: a prompt chunk's, at least a window's
-    int score_rows = 0;         // the rows of the indexer's scores a card holds at once
-    int attn_parts = 1;         // a window's attention blocks a row: the most cells a row attends, kAttnPer a block
-    bool use_graphs = true;     // windows through CUDA graphs
-    int64_t pos = 0;            // cells holding a processed token
-    std::vector<int32_t> seq;   // the tokens in the state, in order
-    bool use_mmq = false;       // a prompt chunk's products and experts on MMQ
+    int64_t ctx = 0;          // the attention layers' cells
+    int tmax = kMaxT;         // rows a forward takes: a prompt chunk's, at least a window's
+    int score_rows = 0;       // the rows of the indexer's scores a card holds at once
+    int attn_parts = 1;       // a window's attention blocks a row: the most cells a row attends, kAttnPer a block
+    bool use_graphs = true;   // windows through CUDA graphs
+    bool use_mmq = false;     // a prompt chunk's products and experts on MMQ
     lamina::core::RamOptions ram_opt;             // (set before init)
     lamina::core::RamExperts ram;                 // the layers' experts in RAM (Layer::ex)
     std::vector<Home> homes;                      // an expert split's stages
@@ -215,11 +234,8 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     // the cards wait for each other inside their graphs (forward_graphs), which hold no kernel left to load (a load
     // waits for the card's running kernels: one that waits itself would never end); else behind events (run_chunks)
     bool by_flags = false;
-    std::vector<AttnCells> cells;        // an attention block's (else empty), the MTP block's last
-    std::vector<GdpState> states;        // a DeltaProduct layer's (else empty)
-    std::vector<GdpWindow> wins;         // ... its verify-window inputs (where the MTP block drafts)
+    std::vector<GdpWindow> wins;         // a DeltaProduct layer's verify-window inputs, until its commit
     bool verifying = false;              // the forward is a verify window's: the DeltaProduct states stay
-    std::vector<int32_t> unread;         // the rows the MTP block has yet to read: positions pos - size .. pos - 1
     lamina::spec::DraftVocab vocab;      // the draft head's tokens (--draft-vocab) ...
     lamina::core::DraftHead head_copy;   // ... their rows through a 2-bit copy, on the last card; not on: the head's
     lamina::core::DraftTail dtail;       // product over the first ones and the special tokens' rows past them
@@ -229,10 +245,10 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
         hand_off(to, cards[(size_t) to].hs, hs, (size_t) T * m->g.hc * m->g.n_embd * sizeof(float));
     }
 
-    /// The buffers, cells and states on each card for `max_ctx` cells (0: what every card's free VRAM above its
-    /// `reserve` holds, up to the trained context) and prompt chunks of `prefill` rows (kMaxT or fewer: the decode's
-    /// forwards)
-    void init(Model& model, int64_t max_ctx, int prefill, const std::vector<uint64_t>& reserve);
+    /// The buffers and `sessions` sessions' cells and states on each card, for `max_ctx` cells each (0: what every
+    /// card's free VRAM above its `reserve` holds, up to the trained context) and prompt chunks of `prefill` rows
+    /// (kMaxT or fewer: the decode's forwards)
+    void init(Model& model, int64_t max_ctx, int prefill, const std::vector<uint64_t>& reserve, int sessions);
     /// The VRAM a card's part of the engine takes beside its weights, cells and states at a prompt chunk of `rows`
     /// and `ctx` cells (nemochonk_load.cpp's plan; the MTP block's: split.hpp's)
     static uint64_t card_bytes(const Model& m, int rows, int64_t ctx, bool expert_split = false);
@@ -351,7 +367,6 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
 
     // ---- sampling (the last card's)
     lamina::program::HeadSampler sampler{kMaxT};
-    lamina::program::BiasRow logit_bias;
     /// The next token by a request's chain from logits row r
     int32_t pick_next(const lamina::kernels::SamplerParams& sp, int r, const std::vector<int32_t>& hist);
 
@@ -372,8 +387,6 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     std::vector<lamina::core::KvSpan> kv_spans(int64_t lo, int64_t hi, int64_t held, uint8_t* host, int card = -1);
     void kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const;
     const std::vector<float>* end_logits = nullptr;   // a prompt's end's logits, which its checkpoint keeps
-    bool logits_held = false;                         // the state brought back held them ...
-    std::vector<float> held_logits;                   // ... these
 
     // ---- the forward's parts (the current card's rows)
     /// Attention layer L over cells c: T rows at the position `at` (p0: [0] the position, [1..] the tokens)

@@ -1041,6 +1041,11 @@ int main() {
         const size_t ctx_at = out.find("  context: about ");
         const double drafting = std::atof(out.c_str() + ctx_at + 17);
         CHECK(ctx_at != std::string::npos && drafting > 32.0);
+        // two sessions (--batch): each has its cells and states, so that the cards hold a shorter context
+        out = report(nc, {"--batch", "2"}, st);
+        const size_t pair_at = out.find("  context: about ");
+        CHECK(out.find("  parallel: 2 requests at once") != std::string::npos && pair_at != std::string::npos &&
+              std::atof(out.c_str() + pair_at + 17) < drafting && st.empty());
         out = report(nc, {"--drafts-per-step", "0"}, st);
         const size_t plain_at = out.find("  context: about ");
         CHECK(out.find("the last with the head; K and V for about") != std::string::npos &&

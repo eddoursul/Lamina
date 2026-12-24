@@ -174,9 +174,9 @@ bool embedding_table(Loader& L, Model& m) {
     return true;
 }
 
-/// A layer split's bytes (RamSplit): each layer's weights and its cells or state, the last GPU's (the head, the logits,
-/// the MTP block, its buffers and its cells), each GPU's free VRAM less its reserve, the engine's buffers there at a
-/// context (Engine::card_bytes at a prompt chunk of `rows` rows); `split`: for a split by experts
+/// A layer split's bytes (RamSplit): each layer's weights and its sessions' cells or states, the last GPU's (the head,
+/// the logits, the MTP block, its buffers and its cells), each GPU's free VRAM less its reserve, the engine's buffers
+/// there at a context (Engine::card_bytes at a prompt chunk of `rows` rows); `split`: for a split by experts
 lamina::core::RamSplit split_bytes(const lamina::GgufModel& gm, const lamina::GgufModel* mtp_file, const Model& m,
                                    const Placement& where, int rows, const std::vector<int>& devs, bool split) {
     const Geometry& g = m.g;
@@ -203,6 +203,7 @@ lamina::core::RamSplit split_bytes(const lamina::GgufModel& gm, const lamina::Gg
             }
         }
     const int chunk = std::max(kMaxT, rows);
+    const auto sessions = (uint64_t) where.sessions;
     if (mtp_file != nullptr) {   // (a head's file: its block alone, the trunk's embedding and head read)
         if (mtp_file != &gm)
             for (const lamina::TensorInfo& t : mtp_file->shard(0).tensors()) {
@@ -211,7 +212,7 @@ lamina::core::RamSplit split_bytes(const lamina::GgufModel& gm, const lamina::Gg
                 if (is_experts(t.name)) exps[nl].add(t);
             }
         b.last += exps[nl].pad(b.n_expert);
-        b.last_cell = cell_bytes(g, m.kv_q8);
+        b.last_cell = cell_bytes(g, m.kv_q8) * sessions;
         const lamina::TensorInfo* const head = gm.find("output.weight");
         if (where.draft_vocab > 0 && where.draft_vocab < g.n_vocab && head != nullptr &&
             lamina::kernels::draft_proxy_supported((int) head->type, (int) g.n_embd))   // (Engine::draft_vocab)
@@ -223,9 +224,9 @@ lamina::core::RamSplit split_bytes(const lamina::GgufModel& gm, const lamina::Gg
         const uint64_t pad = exps[l].pad(b.n_expert);
         b.weights[l] += pad;
         b.experts[l] = exps[l].bytes + pad;
-        if (g.attn((int64_t) l)) b.per_cell[l] = cell_bytes(g, m.kv_q8);
+        if (g.attn((int64_t) l)) b.per_cell[l] = cell_bytes(g, m.kv_q8) * sessions;
         else
-            b.weights[l] += layer_state_bytes(g) +
+            b.weights[l] += layer_state_bytes(g) * sessions +
                             (l >= Engine::window_slots(g, pass_rows(chunk, split)) ? gdp_window_bytes(g) : 0);
     }
     b.speed = where.speed;

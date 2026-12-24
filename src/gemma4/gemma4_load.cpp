@@ -113,9 +113,9 @@ bool ple_table(Loader& L, Model& m) {
     return true;
 }
 
-/// The plan's bytes (RamSplit): each layer's weights, routed experts and cells (a full layer's a cell, a window
-/// layer's its ring), the last GPU's (the embedding and what a split's takes for the first card, the final norm, the
-/// logits, the drafter), each GPU's free VRAM less its reserve, the engine's buffers there at a context
+/// The plan's bytes (RamSplit): each layer's weights, routed experts and where.sessions' cells (a full layer's a cell,
+/// a window layer's its ring), the last GPU's (the embedding and what a split's takes for the first card, the final
+/// norm, the logits, the drafter), each GPU's free VRAM less its reserve, the engine's buffers there at a context
 /// (Engine::card_bytes at a prompt chunk of `chunk` rows)
 RamSplit split_bytes(const lamina::GgufModel& gm, const Model& m, const Placement& where, int chunk,
                      const std::vector<int>& devs, uint64_t draft_bytes) {
@@ -143,7 +143,8 @@ RamSplit split_bytes(const lamina::GgufModel& gm, const Model& m, const Placemen
             } else b.last += n;
         }
     for (size_t l = 0; l < nl; ++l) {
-        (g.full((int64_t) l) ? b.per_cell : b.weights)[l] += cell_bytes(g, (int64_t) l, m.kv_q8);
+        (g.full((int64_t) l) ? b.per_cell : b.weights)[l] +=
+            cell_bytes(g, (int64_t) l, m.kv_q8) * (uint64_t) where.sessions;
         const uint64_t pad = experts[l].pad(b.n_expert);
         b.weights[l] += pad;
         b.experts[l] = experts[l].bytes + pad;

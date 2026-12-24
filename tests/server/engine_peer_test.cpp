@@ -93,11 +93,11 @@ bool near(double a, double b) { return std::fabs(a - b) < 1e-6; }
 // ---- batch slots: an engine that reads and notes its lines; the test writes its replies (the only writer once it is
 // ready), each when the step it answers has come
 int g_slots = 2;
-bool g_slot_cache = false;
+bool g_slot_cache = false, g_slot_turns = false;
 
 int batch_peer(int, char**) {
-    P::serve_print("INFO engine=peer batch_slots=%d%s\nREADY 32768 stop eos=99 turn=98\n", g_slots,
-                   g_slot_cache ? " slot_cache=1" : "");
+    P::serve_print("INFO engine=peer batch_slots=%d%s%s\nREADY 32768 stop eos=99 turn=98\n", g_slots,
+                   g_slot_cache ? " slot_cache=1" : "", g_slot_turns ? " slot_turns=1" : "");
     std::string line;
     while (P::serve_io().read_line(line)) {
         {
@@ -554,6 +554,25 @@ int main() {
         CHECK(r1.error.empty() && r2.error.empty() && r2.tokens == std::vector<int32_t>({20, 21}));
         slots.close();
         g_slots = 2;
+    }
+    {   //    slots that decode in turns: a request alone takes one at once and stays in it, its BDONE has its drafts
+        g_heard.clear();
+        g_slot_cache = g_slot_turns = true;
+        lamina::LaminaEngine slots({"--max-context", "4096"}, "", false, batch_peer);
+        CHECK(slots.slot_turns());
+        Run r;
+        r.start(slots, {1, 2}, 64);
+        CHECK(wait_heard("BGEN 0 ") == "BGEN 0 64 1,2");
+        say("T 7\n");
+        P::print_done({1, 2, 1.0, 0.0, "length", 0, 0, 0, 0, 0, 2});
+        say("BADM 0 1\nBT 0 8\nBT 0 9\nBDONE 0 3 stop 5.0 1 2\n");
+        r.th.join();
+        CHECK(r.error.empty() && r.tokens == std::vector<int32_t>({7, 8, 9}));
+        CHECK(r.fig.finish == "stop" && r.fig.generated == 3 && near(r.fig.decode_ms.value_or(0), 5.0));
+        CHECK(r.fig.drafts_accepted == 1 && r.fig.drafts_offered == 2 && r.fig.prompt_read == 2);
+        CHECK(!heard_from("GEN") && !heard_from("BSTOP"));
+        slots.close();
+        g_slot_cache = g_slot_turns = false;
     }
     {   //    alone in its slot with the slots' sessions kept (slot_cache): BSTOP, then the solo path on with drafts
         g_heard.clear();

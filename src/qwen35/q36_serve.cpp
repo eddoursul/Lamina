@@ -6,6 +6,7 @@
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/core/warm_up.hpp"
 #include "lamina/program/gpu_cards.hpp"
+#include "lamina/program/read_share.hpp"
 #include "q36_engine.hpp"
 
 using lamina::program::serve_print;   // the --serve protocol's replies (serve_io.hpp)
@@ -167,10 +168,7 @@ struct Serve {
     lamina::program::ServeInput* in = nullptr;   // run()'s input lines, while it runs
     std::vector<Slot> slots;
     int n_active = 0;
-    // decode windows of the other slots between two chunks of a prompt read: LAMINA_Q36_READ_WINDOWS (default 1; a
-    // chunk takes ~0.15 s at 512 tokens, a window ~0.012 s: more
-    // windows give the decoding slots more of the time a read takes)
-    int read_windows = 1;
+    lamina::program::ReadShare share;   // a prompt's read beside the slots
     // the conversation cache (null: off)
     CacheOpts copt;
     std::unique_ptr<Cache> cache;
@@ -204,14 +202,13 @@ struct Serve {
     // every token, too little to bring its clocks up again (an RTX 3090 at half its memory clock for whole answers)
     lamina::core::WarmUp warm;
 
-    Serve(Engine& e, const CacheOpts& co, int warm_ms) : E(e), slots((size_t) e.n_sess), copt(co) {
+    Serve(Engine& e, const CacheOpts& co, int warm_ms)
+        : E(e), slots((size_t) e.n_sess), share(e.m->g.n_expert > 0, e.m->hybrid), copt(co) {
         if (E.split) {
             std::vector<int> devs;
             for (const Engine* s = &E; s != nullptr; s = s->nxt) devs.push_back(s->dev);
             warm.init(devs, warm_ms);
         }
-        if (const char* v = std::getenv("LAMINA_Q36_READ_WINDOWS"))
-            read_windows = std::max(0, std::min(64, std::atoi(v)));
         if (copt.chain <= 0) {
             if (E.n_sess > 1)
                 std::fprintf(stderr,
@@ -341,17 +338,10 @@ struct Serve {
 
     /// BSTOP lines among the queued ones: applied now (a window is a moment away at most).
     void poll_control() {
-        in->locked([&](auto& q) {
-            for (auto it = q.lines.begin(); it != q.lines.end();) {
-                if (proto::has_fields(it->text, proto::kBStop)) {
-                    const int b = std::atoi(it->text.c_str() + proto::kBStop.size() + 1);
-                    if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
-                    it = q.lines.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-        });
+        in->take_slot_stops([this](int b) { stop_slot(b); });
+    }
+    void stop_slot(int b) {
+        if (b < (int) slots.size()) slots[(size_t) b].stop = true;
     }
 
     /// One decode window with MTP proposals (--batch-mtp): every active slot's next token, and for up to kVerify - S of
@@ -512,6 +502,11 @@ struct Serve {
         }
     }
 
+    /// window() where a slot decodes: false, none does
+    bool slots_window() {
+        if (n_active > 0) window();
+        return n_active > 0;
+    }
     /// One decode window over every active slot: one token each.
     void window() {
         warm.end();   // (the slots decoding keep the cards busy: no pause to warm them after)
@@ -808,45 +803,37 @@ struct Serve {
     bool parse(const std::string& line, Request& r) {
         in->start_request();   // a STOP that came between requests is stale; one after the line is this request's
         await_unlend();        // (a loan that is out: the prompt is read once the staging buffers are back)
-        r.adm = line[0] == 'B';
-        r.geni = proto::has_fields(line, r.adm ? proto::kBGenI : proto::kGenI);
-        if (!r.adm && !r.geni && !proto::has_fields(line, proto::kGen)) {
-            serve_print("ERR %.*s\n", (int) proto::kExpectedGen.size(), proto::kExpectedGen.data());
+        const lamina::program::GenHead head = *lamina::program::gen_head(line);   // (serve_lines sends no other line)
+        r.adm = head.batch;
+        r.geni = head.geni;
+        r.slot = head.slot;
+        if (r.adm && (r.slot < 0 || r.slot >= (int) slots.size() || slots[(size_t) r.slot].active)) {
+            lamina::program::print_no_slot(E.n_sess);
             return false;
-        }
-        char* p = const_cast<char*>(line.c_str()) + (r.adm ? (r.geni ? 6 : 5) : (r.geni ? 5 : 4));
-        if (r.adm) {
-            char* e1 = nullptr;
-            const long b = std::strtol(p, &e1, 10);
-            p = e1;
-            r.slot = (int) b;
-            if (e1 == line.c_str() || b < 0 || b >= (long) slots.size() || slots[(size_t) b].active || E.n_sess < 2) {
-                serve_print("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", E.n_sess < 2 ? 0 : E.n_sess);
-                return false;
-            }
         }
         r.lsc = E.lora_default;   // the adapters' scales (lora=: the request's, in their order)
         bool bad_lora = false;
-        std::string bad = lamina::program::parse_gen(p, r.geni, r.rq, [&](const std::string& key, const char* v) {
-            if (key != "lora")
-                return;   // every adapter's scale, comma-separated in --lora's order (the ones left out: 0)
-            r.lsc.assign((size_t) E.n_ad, 0.f);
-            size_t k = 0;
-            for (const char* q = v; *q;) {
-                char* qe = nullptr;
-                const float s_ = std::strtof(q, &qe);
-                if (qe == q || k >= r.lsc.size() || !std::isfinite(s_)) {
-                    bad_lora = true;
-                    break;
+        std::string bad =
+            lamina::program::parse_gen(head.rest, r.geni, r.rq, [&](const std::string& key, const char* v) {
+                if (key != "lora")
+                    return;   // every adapter's scale, comma-separated in --lora's order (the ones left out: 0)
+                r.lsc.assign((size_t) E.n_ad, 0.f);
+                size_t k = 0;
+                for (const char* q = v; *q;) {
+                    char* qe = nullptr;
+                    const float s_ = std::strtof(q, &qe);
+                    if (qe == q || k >= r.lsc.size() || !std::isfinite(s_)) {
+                        bad_lora = true;
+                        break;
+                    }
+                    r.lsc[k++] = s_;
+                    q = *qe == ',' ? qe + 1 : qe;
+                    if (*qe != ',' && *qe != '\0') {
+                        bad_lora = true;
+                        break;
+                    }
                 }
-                r.lsc[k++] = s_;
-                q = *qe == ',' ? qe + 1 : qe;
-                if (*qe != ',' && *qe != '\0') {
-                    bad_lora = true;
-                    break;
-                }
-            }
-        });
+            });
         if (bad.empty()) bad = lamina::program::gen_fits(r.rq, E.m->g.n_vocab, E.ctx);
         if (!bad.empty()) {
             serve_print("ERR %s\n", bad.c_str());
@@ -977,6 +964,8 @@ struct Serve {
             if (h == nullptr) cache->checkpoint(here);
             else if (E.snap_state(static_cast<uint8_t*>(h), pinned)) cache->checkpoint(here, h);
         };
+        share.start();
+        auto chunk_from = Clock::now();
         // the checkpoints inside the chunks: the cache's once their chunk is queued with their copies, each one a copy
         // of which could not be queued left out (its buffer goes back with prepare()'s)
         std::vector<std::pair<int64_t, void*>> inside;
@@ -992,7 +981,7 @@ struct Serve {
         const std::function<Engine::Chunk(int64_t, int)> plan = [&](int64_t i, int most) -> Engine::Chunk {
             const int64_t c0 = (int64_t) r.reuse + i;
             Engine::Chunk c;
-            c.T = most;
+            c.T = n_active > 0 ? share.rows(most) : most;
             // the marks inside it (one at its end is the callback's): the first into the engine's image, the later
             // ones through its ring, into pinned buffers alone
             for (auto mark = std::upper_bound(marks.begin(), marks.end(), c0);
@@ -1043,21 +1032,19 @@ struct Serve {
                                        if (take) checkpoint(here);
                                    }
                                    lamina::program::print_progress(done, r.fresh, ms_since(t0));
-                                   if (n_active > 0 && done < r.fresh) {
-                                       poll_control();
-                                       // the slots decoding go on between a read's chunks (the last chunk's
-                                       for (int w = 0; w < read_windows && n_active > 0; ++w)
-                                           window();   // logits must stay for the first token)
-                                   } else {
-                                       poll_control();
-                                   }
+                                   poll_control();
+                                   // the slots decoding go on between a read's chunks (the last chunk's logits
+                                   // must stay for the first token)
+                                   if (n_active > 0 && done < r.fresh)
+                                       share.beside(ms_since(chunk_from), [this] { return slots_window(); });
+                                   chunk_from = Clock::now();
                                    if (in->stop.load() && done < r.fresh) {
                                        cancelled = true;
                                        return false;
                                    }
                                    return true;
                                },
-                               cache ? &plan : nullptr);
+                               &plan);
         if (cache) settle_inside((int64_t) r.reuse + got);
         inside.clear();
         note((int64_t) r.reuse + got);
@@ -1272,7 +1259,7 @@ struct Serve {
     }
 
     int run() {
-        if (E.n_sess > 1) serve_print("INFO batch_slots=%d slot_cache=1\n", E.n_sess);
+        if (E.n_sess > 1) serve_print("INFO %s=%d %s=1\n", proto::kInfoSlots, E.n_sess, proto::kInfoSlotCache);
         for (size_t a = 0; a < E.m->loras.size(); ++a) {   // the adapters, for the server's /lora-adapters
             const LoraAdapter& ad = E.m->loras[a];
             serve_print("ADAPTER {\"id\":%zu,\"path\":\"%s\",\"scale\":%.9g,\"alpha\":%.9g,\"rank\":%d,\"pairs\":%d,"
@@ -1288,31 +1275,16 @@ struct Serve {
         in_process = lamina::program::serve_io().in_process;
         lamina::program::ServeInput input(false);   // (no exit work: Ctrl+C ends the process)
         in = &input;
-        for (;;) {
-            std::string line;
-            const auto ahead = [this] { return cache && cache->write_ahead(); };   // (between requests)
-            if (!(n_active == 0 ? in->next(line, ahead) : in->poll(line))) {   // (slots decoding: a window, not a wait)
-                if (n_active == 0) return 0;
-                window();
-                continue;
-            }
-            if (line.empty()) continue;
-            if (proto::has_fields(line, proto::kBStop)) {
-                const int b = std::atoi(line.c_str() + proto::kBStop.size() + 1);
-                if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
-            } else if (proto::is_line(line, proto::kGen) || proto::is_line(line, proto::kGenI) ||
-                       proto::is_line(line, proto::kBGen) || proto::is_line(line, proto::kBGenI)) {
-                request(line);
-            } else if (proto::has_fields(line, proto::kLend) || line == proto::kUnlend) {
-                loan_line(line);
-            } else if (line == proto::kQuit) {   // as the input's end: the running requests finish (STOP ends them
-                                                 // first)
-                in->quit();
-            } else {
-                serve_print("ERR expected: GEN <max_new> [key=value ...] <id,id,...>\n");
-            }
-            if (n_active > 0) window();
+        lamina::program::ServeLines lines;
+        lines.request = [this](const std::string& line, bool) { request(line); };
+        lines.lend = [this](const std::string& line) { lend(line); };
+        lines.unlend = [this] { enc_back(); };
+        lines.idle = [this] { return cache && cache->write_ahead(); };   // (between requests)
+        if (E.n_sess > 1) {
+            lines.turn = [this] { return slots_window(); };
+            lines.stop = [this](int b) { stop_slot(b); };
         }
+        return lamina::program::serve_lines(input, lines);
     }
 };
 
