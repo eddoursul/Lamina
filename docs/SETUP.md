@@ -662,8 +662,8 @@ Each card reuses the same workspace for attention, DeltaProduct, routed experts 
 
 Where the cards do not hold a file at 32,768 tokens of context (or at `--max-context`), each MoE layer keeps part of its
 experts in pinned RAM ([below](#experts-in-ram-on-gemma-4-and-mistral-5-nano)). The MXFP4_MOE then thinks at 105 tok/s on
-two 24 GB cards and at 64 on one card of 24 or 16 GB, all with drafts; on the three cards above, without drafts, the
-59 GB Q4_K_M at 99 and the 58 GB UD-Q8_K_XL at 63. With experts in RAM the model drafts one token a step
+two 24 GB cards and at 64 on one card of 24 or 16 GB, all with drafts; the 59 GB Q4_K_M on the three cards above,
+without drafts, at 106. With experts in RAM the model drafts one token a step
 (`--drafts-per-step N` another number): a further draft's rows use further experts there.
 
 Drafts come from the model's MTP block: the model file's own (lmstudio-community's), else a head file beside the model
