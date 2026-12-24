@@ -49,6 +49,7 @@
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/platform/cpu_arch.hpp"
+#include "lamina/platform/direct_file.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/units.hpp"
 #include "lamina/prefill/experts.hpp"
@@ -325,6 +326,9 @@ int FlashEngine::read_model() {
                                  "name the file with --ple-gguf\n");
             return 2;
         }
+        if (lamina::platform::kDirectReadsDropCache && o.ple_io == "direct" && native_shards.size() == 1 &&
+            rv.ple_gguf == native_shards[0])
+            rv.no_file_cache = true;
     }
     // P7 audit: positions, cells and pooled-block indices are cast to int32 on the device path.
     if (o.max_context > 2147483647LL - 8) {
@@ -443,7 +447,7 @@ int FlashEngine::read_model() {
             std::fprintf(stderr, "lamina: the engine needs --spec T (T >= 2) and --prefill CHUNK\n");
             return 2;
         }
-        if (!native_embed.load(native_shards, g.n_embd, g.n_vocab, kLoadThreads, o.no_file_cache, err)) {
+        if (!native_embed.load(native_shards, g.n_embd, g.n_vocab, kLoadThreads, rv.no_file_cache, err)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
@@ -1948,7 +1952,7 @@ bool FlashEngine::load_experts() {
         arena_src.set_vram_only(std::move(left_out));
     }
     if (!ram_fits(arena_bytes)) return false;
-    arena_src.set_uncached(o.no_file_cache);
+    arena_src.set_uncached(rv.no_file_cache);
     if (!arena_src.open(g.n_layers, g.n_expert, kLoadThreads, err)) {
         std::fprintf(stderr, "lamina: %s\n", err.c_str());
         return false;

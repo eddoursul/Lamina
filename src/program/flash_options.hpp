@@ -264,11 +264,11 @@ struct Resolved {
     explicit Resolved(const Options& o)
         : no_prompt_offload(o.prompt_offload == Options::PromptOffload::Main), tier_names(o.tier_names),
           tier_cards(o.tier_cards), adapt_every(o.adapt_every), main_gpu(o.main_gpu), tier_gpus(o.tier_gpus),
-          second_gpu(o.second_gpu), ple_gguf(o.ple_gguf), pcie_frac(o.pcie_frac), prompt_tiers(o.prompt_tiers),
-          mtp(o.mtp), tier_set(o.tier_set), expert_cache(o.expert_cache), vram_reserve_mib(o.vram_reserve_mib),
-          prefill_chunk(o.prefill_chunk), feed_max(o.feed_max), prompt_split(o.prompt_split),
-          max_context(o.max_context), pcie_mode(o.pcie_mode), prefill_borrow(!o.no_prefill_borrow), eos_ids(o.eos_ids) {
-    }
+          second_gpu(o.second_gpu), ple_gguf(o.ple_gguf), no_file_cache(o.no_file_cache), pcie_frac(o.pcie_frac),
+          prompt_tiers(o.prompt_tiers), mtp(o.mtp), tier_set(o.tier_set), expert_cache(o.expert_cache),
+          vram_reserve_mib(o.vram_reserve_mib), prefill_chunk(o.prefill_chunk), feed_max(o.feed_max),
+          prompt_split(o.prompt_split), max_context(o.max_context), pcie_mode(o.pcie_mode),
+          prefill_borrow(!o.no_prefill_borrow), eos_ids(o.eos_ids) {}
     bool no_prompt_offload;   // (auto's answer once the caches are filled)
     std::vector<std::string> tier_names;
     std::vector<lamina::program::GpuCard> tier_cards;
@@ -282,6 +282,7 @@ struct Resolved {
                                                                        : lamina::prefill::TransferPolicy{};
     }
     std::string ple_gguf;
+    bool no_file_cache;   // (also where the table's reads would empty the cache of the model's one file)
     double pcie_frac;
     double prompt_tiers;
     std::string mtp;

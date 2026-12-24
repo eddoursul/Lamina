@@ -16,6 +16,14 @@
 
 namespace lamina::platform {
 
+/// Whether these reads drop the file's pages from the OS file cache, those of other parts of it too (Windows): a file
+/// read this way while the engine runs is never found cached at its next start.
+#ifdef _WIN32
+inline constexpr bool kDirectReadsDropCache = true;
+#else
+inline constexpr bool kDirectReadsDropCache = false;
+#endif
+
 struct Completion {
     uint64_t tag = 0;     ///< the caller's tag from `submit`
     uint32_t bytes = 0;   ///< bytes transferred (short only at end of file)
