@@ -18,6 +18,7 @@
 #include "lamina/inkling2/geometry.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/nemochonk/split.hpp"
+#include "lamina/platform/cgroup.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/text.hpp"
 #include "lamina/platform/units.hpp"
@@ -568,21 +569,27 @@ std::vector<std::string> check_pc(const std::vector<GpuInfo>& gpus, bool show) {
         if (show) lamina::say(line);
     };
     say("Lamina " LAMINA_VERSION " in " + self_dir());
+    // a container's limits (docker --cpus, --memory), which the engine keeps to
+    const platform::CgroupLimits limits = platform::cgroup_limits();
+    char quota[64] = "";
+    if (limits.cpus > 0 && limits.cpus < cores)
+        std::snprintf(quota, sizeof quota, " (its control group's quota: %.1f)", limits.cpus);
 #if defined(__aarch64__) || defined(_M_ARM64)
-    say("CPU: arm64, " + std::to_string(cores) + " logical cores");
+    say("CPU: arm64, " + std::to_string(cores) + " logical cores" + quota);
 #else
     const bool avx512 = kernels::cpu::cpu_avx512_ok(), avx2 = kernels::cpu::cpu_avx2_ok();
     say(std::string("CPU: ") +
         (avx512 ? "AVX-512"
          : avx2 ? "AVX2 (no AVX-512)"
                 : "no AVX2") +
-        ", " + std::to_string(cores) + " logical cores");
+        ", " + std::to_string(cores) + " logical cores" + quota);
     if (const char* missing = kernels::cpu::cpu_floor_missing())   // the start refuses before this (cpu_floor.cpp)
         stops.push_back(std::string("the CPU has no ") + missing + ", which the engine's CPU kernels need");
 #endif
     uint64_t total = 0, avail = 0;
     if (platform::total_ram(total) && platform::available_ram(avail))
-        say("RAM: " + gib((double) total) + ", " + gib((double) avail) + " available");
+        say("RAM: " + gib((double) total) + (limits.ram <= total ? " (its control group's limit)" : "") + ", " +
+            gib((double) avail) + " available");
     if (gpus.empty()) {
         say("GPUs: neither nvidia-smi nor CUDA lists one (no NVIDIA driver)");
         stops.push_back("no NVIDIA GPU");

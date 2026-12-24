@@ -57,7 +57,9 @@ model file stays in the OS file cache.
 table), and this PC's RAM cannot hold them beside the ~4 GiB the system needs. Use a smaller quant: IQ3_S takes ~28 GB
 less than UD-Q4_K_XL. With GPUs of ample VRAM, a card's `vram-only=auto` in `"gpu"` keeps as many experts there
 instead of in RAM as the RAM needs ([SETUP.md](SETUP.md#the-gpus)). Qwen3.6's experts take RAM only when they do not
-all fit in VRAM: more GPUs (cards in `"gpu"`) or a shorter context avoid it.
+all fit in VRAM: more GPUs (cards in `"gpu"`) or a shorter context avoid it. Where the line says "its control group
+(a container's --memory) allows ...", the limit is the container's or the systemd unit's, not the PC's: raise Docker's
+`--memory` or the unit's `MemoryMax=` and `MemoryHigh=`.
 
 **Lines at the start that name a feature the system refuses.** The start goes on without it, and the line says why
 and how to have it; each is below.

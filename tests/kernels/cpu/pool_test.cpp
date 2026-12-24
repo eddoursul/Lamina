@@ -24,7 +24,8 @@
 //      either side of `kIdleSpin` and one-expert batches after the long ones.
 //   6. (--placement) WHERE THE THREADS GO.  place_threads on CPUs this PC lacks: one kind of core, a hybrid
 //      Intel CPU (P-cores with SMT first, E-cores after), Arm's little cores before its big ones, and the first core
-//      spared; the host on a core of the fastest class, every other core a worker's, none twice.
+//      spared; the host on a core of the fastest class, every other core a worker's, none twice; a CPU quota's cut
+//      (keep_fastest) to the fastest cores.
 //   (--rate) THE POOL'S READS.  A layer's time on experts that fill no cache, Gemma 4's and Mistral 5 Nano's shapes,
 //      by the experts a layer and the tokens an expert.
 #include "ggml.h"
@@ -546,6 +547,19 @@ int placement() {
     check("big cores first: the last big one", place_threads(arm, {1024, 1024, 1024, 1024, 400, 400, 400, 400}, false),
           3, {0, 1, 2, 4, 5, 6, 7});
     check("one core: the host alone", place_threads({{0, 1}}, {0}, true), 0, {});
+    // a CPU quota of 4 processors (keep_fastest): the hybrid's first four P-cores, and the best four ranked ones
+    std::vector<std::vector<int>> cut = hybrid;
+    std::vector<int> cut_classes = hc;
+    cpu::keep_fastest(cut, cut_classes, 4);
+    check("hybrid under a quota of 4: P-cores alone", place_threads(cut, cut_classes, false), 6, {0, 2, 4});
+    cut = one;
+    cut_classes = ranked;
+    cpu::keep_fastest(cut, cut_classes, 4);
+    check("ranked under a quota of 4: the best four", place_threads(cut, cut_classes, false), 4, {0, 8, 10});
+    cut = one;
+    cut_classes.assign(8, 0);
+    cpu::keep_fastest(cut, cut_classes, 16);
+    check("a quota past the cores: all of them", place_threads(cut, cut_classes, false), 14, {0, 2, 4, 6, 8, 10, 12});
     // this machine's: the processors the process may run on (start /affinity, taskset) and no others
     const cpu::CorePlacement here(true);
     std::string list;

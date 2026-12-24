@@ -230,6 +230,16 @@ add_executable(gguf_reader_test tests/core/gguf_reader_test.cpp)
 target_link_libraries(gguf_reader_test PRIVATE lamina_artifact)
 add_test(NAME gguf_reader_test COMMAND gguf_reader_test)
 
+# ---- lamina_platform -------------------------------------------------------
+# The system's limits that need no CUDA: a control group's (platform/cgroup.hpp), for lamina_core's RAM figures and
+# the CPU pool's threads.
+add_library(lamina_platform STATIC src/platform/cgroup.cpp)
+target_include_directories(lamina_platform PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# control groups' limits read from made-up trees (CPU only)
+add_executable(platform_cgroup_test tests/platform/cgroup_test.cpp)
+target_link_libraries(platform_cgroup_test PRIVATE lamina_platform)
+add_test(NAME platform_cgroup_test COMMAND platform_cgroup_test)
+
 # ---- lamina_core (CUDA) ---------------------------------------------------
 # Only built when CUDA is on, so the targets above keep working on a machine with no toolkit.  The arch guard
 # above has already refused anything older than sm_80 by the time this runs.
@@ -243,7 +253,7 @@ if(LAMINA_ENABLE_CUDA)
   target_include_directories(lamina_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # CUDA::cudart_static is PUBLIC because host translation units call the runtime: the .cu sources get cudart through
   # the CUDA language rules, a .cpp does not.
-  target_link_libraries(lamina_core PUBLIC CUDA::cudart_static)
+  target_link_libraries(lamina_core PUBLIC CUDA::cudart_static lamina_platform)
   if(WIN32)
     target_link_libraries(lamina_core PRIVATE dxgi)   # the VRAM budget's report (platform/vram_budget.hpp)
   endif()
@@ -829,7 +839,7 @@ int main() {
   endif()
 endif()
 find_package(Threads REQUIRED)
-target_link_libraries(lamina_kernels_cpu PUBLIC Threads::Threads)
+target_link_libraries(lamina_kernels_cpu PUBLIC Threads::Threads lamina_platform)
 # The expert pool against serial runs, on synthetic native experts (`--stress`: idle gaps that put the workers to
 # sleep).
 add_executable(pool_test tests/kernels/cpu/pool_test.cpp)
@@ -1431,7 +1441,7 @@ if(LAMINA_BUILD_TESTS)
              layout_test gguf_loader_test gpu_select_test boot_cache_test native_dense_test
              control_vector_test hy4_file_check_test hy4_entry_plan_test engram_reads_test inkling2_file_check_test gemma4_file_check_test nemochonk_file_check_test mtp_tensors_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test pack_hadamard_test
              arena_read_test tokens_file_test serve_input_test vision_records_test deterministic_adapt_help platform_memory_test
-             platform_spill_test platform_workers_test safetensors_test pretokenize_parity tokenizer_test
+             platform_cgroup_test platform_spill_test platform_workers_test safetensors_test pretokenize_parity tokenizer_test
              sha256_base64_test
              ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test media_formats_test projector_test http_fresh_test
              engine_peer_test prometheus_test

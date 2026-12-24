@@ -70,8 +70,13 @@ struct ExpertJobMulti {
 /// CPU that numbers each core's siblings together, `hardware_concurrency()/2` workers on logical processors 0..5
 /// would share three cores in sibling pairs and halve the useful bandwidth - an error that shows only as a CPU path
 /// slower than the model says.  Only the processors the process may run on (its affinity: Linux's, and Windows'
-/// where it is of one processor group).
+/// where it is of one processor group), and no more cores than a control group's CPU quota has whole processors
+/// (keep_fastest).
 std::vector<std::vector<int>> physical_cores();
+
+/// `cores` (physical_cores' lists) cut to the `n` of the highest `classes` (place_threads'), the first of equal ones,
+/// in their order; `classes` cut alike.
+void keep_fastest(std::vector<std::vector<int>>& cores, std::vector<int>& classes, size_t n);
 
 /// The threads' places at the start: the host's logical processor and the workers', in order
 struct Placement {

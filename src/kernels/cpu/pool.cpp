@@ -2,12 +2,15 @@
 #include "lamina/kernels/cpu/pool.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 
+#include "lamina/platform/cgroup.hpp"
 #include "lamina/platform/cpu_arch.hpp"
 #include "lamina/platform/cpu_wait.hpp"
 #include "swiglu.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <numeric>
 
 #include <cstdio>
 #include <cstdlib>
@@ -144,10 +147,33 @@ CoreList cores_and_classes() {
     if (cores.empty())
         for (unsigned i = 0; i < std::thread::hardware_concurrency(); ++i) cores.push_back({(int) i});
     classes.resize(cores.size(), 0);
+    // A control group's CPU quota (docker --cpus, a unit's CPUQuota=) limits the time of all threads together while
+    // the affinity still shows every core: a spinning thread on each used it up and stalled the process until the
+    // next period.  The host and the workers take as many cores as the quota has whole processors.
+    if (const double cpus = platform::cgroup_limits().cpus; cpus > 0)
+        keep_fastest(cores, classes, (size_t) std::max(1.0, std::floor(cpus)));
     return out;
 }
 
 }   // namespace
+
+void keep_fastest(std::vector<std::vector<int>>& cores, std::vector<int>& classes, size_t n) {
+    if (cores.size() <= n) return;
+    classes.resize(cores.size(), 0);
+    std::vector<size_t> kept(cores.size());
+    std::iota(kept.begin(), kept.end(), 0);
+    std::stable_sort(kept.begin(), kept.end(), [&](size_t a, size_t b) { return classes[a] > classes[b]; });
+    kept.resize(n);
+    std::sort(kept.begin(), kept.end());
+    std::vector<std::vector<int>> c;
+    std::vector<int> k;
+    for (const size_t i : kept) {
+        c.push_back(std::move(cores[i]));
+        k.push_back(classes[i]);
+    }
+    cores = std::move(c);
+    classes = std::move(k);
+}
 
 std::vector<std::vector<int>> physical_cores() { return cores_and_classes().cores; }
 

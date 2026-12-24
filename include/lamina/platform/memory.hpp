@@ -43,17 +43,18 @@ void* reserve_pageable(uint64_t bytes);
 /// Gives back reserve_pageable's region
 void release_pageable(void* p, uint64_t bytes);
 
-/// The RAM the system can still give without swapping, in `bytes`: MemAvailable on Linux, ullAvailPhys on Windows.
-/// False (and 0) when it cannot be read.
+/// The RAM the system can still give without swapping, in `bytes`: MemAvailable on Linux, or less where the process's
+/// control group allows less (cgroup.hpp), ullAvailPhys on Windows.  False (and 0) when it cannot be read.
 bool available_ram(uint64_t& bytes);
-/// The RAM the system has, in `bytes`: MemTotal on Linux, ullTotalPhys on Windows.  False (and 0) when it cannot be
-/// read.
+/// The RAM the system has, in `bytes`: MemTotal on Linux, or the control group's limit where less, ullTotalPhys on
+/// Windows.  False (and 0) when it cannot be read.
 bool total_ram(uint64_t& bytes);
 
 /// A model's host memory (`need`: its experts in RAM, a table read into it) against the RAM before any of it is taken,
 /// in bytes; `total` 0 when the RAM cannot be read, and then nothing is said.
 struct RamFit {
     uint64_t need = 0, total = 0, available = 0;
+    bool limited = false;   ///< `total` is the control group's limit (a container's), not the system's RAM
     /// It cannot run here: beside it the system and the engine's other memory (CUDA's, its buffers, the server's) take
     /// ~4 GiB of the RAM.
     bool too_much() const;

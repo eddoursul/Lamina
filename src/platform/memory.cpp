@@ -1,5 +1,6 @@
 // src/platform/memory.cpp - see include/lamina/platform/memory.hpp.
 #include "lamina/platform/memory.hpp"
+#include "lamina/platform/cgroup.hpp"
 #include "lamina/platform/notice.hpp"
 #include "lamina/platform/units.hpp"
 
@@ -9,11 +10,9 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
-#include <algorithm>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #endif
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -157,9 +156,17 @@ bool meminfo(const char* key, uint64_t& bytes) {
 }
 }   // namespace
 
-bool available_ram(uint64_t& bytes) { return meminfo("MemAvailable:", bytes); }
+bool available_ram(uint64_t& bytes) {
+    if (!meminfo("MemAvailable:", bytes)) return false;
+    bytes = std::min(bytes, cgroup_limits().ram_free);
+    return true;
+}
 
-bool total_ram(uint64_t& bytes) { return meminfo("MemTotal:", bytes); }
+bool total_ram(uint64_t& bytes) {
+    if (!meminfo("MemTotal:", bytes)) return false;
+    bytes = std::min(bytes, cgroup_limits().ram);
+    return true;
+}
 
 #endif
 
@@ -186,17 +193,19 @@ uint64_t RamFit::room() const {
 }
 
 std::string RamFit::say(const std::string& what, const std::string& remedy) const {
+    const std::string has =
+        (limited ? "its control group (a container's --memory) allows " : "this PC has ") + gib(total);
     if (too_much())
-        return "not enough RAM: " + what + " take " + gib(need) + ", and this PC has " + gib(total) +
+        return "not enough RAM: " + what + " take " + gib(need) + ", and " + has +
                ", ~4 GiB of which the system needs: " + remedy;
     if (!tight()) return {};
     std::string s = "RAM is tight: " + what + " take " + gib(need) + ", ";
     s += need <= available ? "leaving " + gib(available - need) + " of the " + gib(available) + " available"
                            : gib(need - available) + " more than the " + gib(available) + " available";
 #if defined(_WIN32)
-    s += " (this PC has " + gib(total) + "); Windows pages other programs out to disk meanwhile: ";
+    s += " (" + has + "); Windows pages other programs out to disk meanwhile: ";
 #else
-    s += " (this PC has " + gib(total) + "); Linux may end the engine when the memory runs out: ";
+    s += " (" + has + "); Linux may end the engine when the memory runs out: ";
 #endif
     return s + remedy;
 }
@@ -210,6 +219,8 @@ RamFit ram_fit(uint64_t need) {
         f.available = (uint64_t) a << 20;
     } else if (!total_ram(f.total) || !available_ram(f.available)) {
         f.total = 0;
+    } else {
+        f.limited = cgroup_limits().ram <= f.total;
     }
     return f;
 }
