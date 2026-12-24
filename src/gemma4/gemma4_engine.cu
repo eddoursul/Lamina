@@ -543,8 +543,12 @@ void Engine::draft_step() {
     }
     // the drafter's head (its own embedding) and its next step's state
     quant(d_hn, N, 1);
-    mm(D.head, d_logits, 1);
-    K::argmax_rows(d_logits, 1, (int) dg.n_vocab, argmax_scratch, d_pick, st);
+    if (draft_head.on()) {
+        draft_head.pick(d_hn, pr.xq, d_pick, d_prob, st);
+    } else {
+        mm(D.head, d_logits, 1);
+        K::argmax_rows(d_logits, 1, (int) dg.n_vocab, argmax_scratch, d_pick, st);
+    }
     mm(D.post, d_h, 1);
 }
 

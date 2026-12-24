@@ -278,8 +278,9 @@ void layer_cells(Engine& e) {
     }
 }
 
-/// The drafter's buffers, on the last card (current after)
-void drafter_buffers(Engine& e) {
+/// The drafter's buffers, on the last card (current after); its head's 2-bit copy where the context and the card's
+/// `reserve` leave the room
+void drafter_buffers(Engine& e, uint64_t reserve) {
     e.use_card(e.n_cards() - 1);
     const Drafter& D = e.m->drafter;
     if (!D.on) return;
@@ -289,7 +290,10 @@ void drafter_buffers(Engine& e) {
     e.d_h = dzero<float>(N);
     e.d_in = dzero<float>(2 * N);
     e.d_emb = dzero<float>(N);
-    e.d_logits = dzero<float>((size_t) D.g.n_vocab);
+    if (e.free_vram().back() >= reserve + lamina::core::DraftHead::need(D.head.n_out, D.head.n_in))
+        e.draft_head.make({D.head.type, D.head.n_in, D.head.n_out, D.head.d}, e.st);
+    if (e.draft_head.on()) e.d_prob = dzero<float>(1);
+    else e.d_logits = dzero<float>((size_t) D.g.n_vocab);
     e.d_pick = dzero<int32_t>(1);
     e.d_pos = dzero<int32_t>(2);
     CK(lamina::core::hmalloc(&e.h_draft, sizeof(Engine::DraftWords), cudaHostAllocDefault));
@@ -372,7 +376,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
         pl = dzero<float>(parts);
     });
     layer_cells(*this);
-    drafter_buffers(*this);
+    drafter_buffers(*this, reserve.back());
     const std::vector<uint64_t> fr = free_vram();   // (every card's work done)
     if (S > 1) {
         for (int s = 0; s < S; ++s)

@@ -26,6 +26,7 @@
 
 #include "lamina/artifact/model_family.hpp"
 #include "lamina/core/cuda_host.hpp"
+#include "lamina/core/draft_head.hpp"
 #include "lamina/core/ram_experts.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/split_cards.hpp"
@@ -126,6 +127,8 @@ struct Card {
 
     // ---- the drafter (Model::drafter)
     float *d_x = nullptr, *d_h = nullptr, *d_in = nullptr, *d_emb = nullptr, *d_hn = nullptr, *d_logits = nullptr;
+    lamina::core::DraftHead draft_head;   // its head through a 2-bit copy (not on: d_logits)
+    float* d_prob = nullptr;              // (the copy's probability of its pick: not read)
     int32_t* d_pick = nullptr;
     int32_t* d_pos = nullptr;   // [0] the drafts' position (the next), [1] the cell before it (the last they see)
     /// the drafter's words from and to the host: d_pos' two, the first step's token (d_pick's), a step's pick back

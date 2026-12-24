@@ -10,6 +10,7 @@
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/warp.cuh"
 #include "mmvf_multi.cuh"
+#include "small_dot.cuh"
 #include "vecdotq.cuh"
 
 #include <cuda_fp16.h>
@@ -37,8 +38,9 @@ template <int K_> struct Row {
     static_assert(K % 256 == 0 && W4 % WARPS == 0, "whole Q6_K blocks, the row in its warps' equal parts");
 };
 
-/// The widths with kernels: Qwen4-35B-A3B's and Qwen3.6's, Flash-Next's, Hy4-flash's, Qwen3.8-27B's
-constexpr int kWidths[] = {2048, 2560, 3072, 5120};
+/// The widths with kernels: Gemma 4's drafters', Qwen4-35B-A3B's and Qwen3.6's, Flash-Next's, Hy4-flash's,
+/// Qwen3.8-27B's
+constexpr int kWidths[] = {1024, 2048, 2560, 3072, 5120};
 /// f(std::integral_constant<int, K>) for the width n_in; false where it has no kernels
 template <int I = 0, class Fn> bool with_width(int n_in, Fn&& f) {
     if constexpr (I == (int) (sizeof kWidths / sizeof kWidths[0])) return false;
@@ -53,6 +55,7 @@ template <class Fn> bool with_type(int type, Fn&& f) {
     switch (type) {
         case GgmlType::Q6_K: f(std::integral_constant<int, GgmlType::Q6_K>{}); return true;
         case GgmlType::Q8_0: f(std::integral_constant<int, GgmlType::Q8_0>{}); return true;
+        case GgmlType::Q4_0: f(std::integral_constant<int, GgmlType::Q4_0>{}); return true;
         case GgmlType::BF16: f(std::integral_constant<int, GgmlType::BF16>{}); return true;
         default: return false;
     }
@@ -63,6 +66,7 @@ int64_t tiles_of(int64_t n_rows) { return (n_rows + 31) / 32; }
 template <int K, int TYPE>
 constexpr size_t kRowBytes = TYPE == GgmlType::Q6_K   ? K / 256 * sizeof(block_q6_K)
                              : TYPE == GgmlType::Q8_0 ? K / 32 * sizeof(block_q8_0)
+                             : TYPE == GgmlType::Q4_0 ? K / 32 * sizeof(block_q4_0)
                                                       : K * sizeof(uint16_t);
 
 /// Where the copy's row r lies among the head's: `from` its ids, or null
@@ -94,6 +98,12 @@ __device__ void group_q80(const uint8_t* row, int g, float* w) {
     for (int l = 0; l < 32; ++l) w[l] = d * (float) b->qs[l];
 }
 
+__device__ void group_q40(const uint8_t* row, int g, float* w) {
+    const block_q4_0* b = reinterpret_cast<const block_q4_0*>(row) + g;
+    const float d = __half2float(b->d);
+    for (int l = 0; l < 32; ++l) w[l] = d * (float) (((b->qs[l % 16] >> (l < 16 ? 0 : 4)) & 0xF) - 8);
+}
+
 __device__ void group_bf16(const uint8_t* row, int g, float* w) {
     const uint16_t* b = reinterpret_cast<const uint16_t*>(row) + 32 * g;
     for (int l = 0; l < 32; ++l) w[l] = f32_from_bf16(b[l]);
@@ -113,6 +123,7 @@ __global__ void pack_kernel(const uint8_t* __restrict__ rows, const int32_t* __r
     const uint8_t* at_row = rows + head_row(from, row) * kRowBytes<K, TYPE>;
     if constexpr (TYPE == GgmlType::Q6_K) group_q6k(at_row, g, w);
     else if constexpr (TYPE == GgmlType::Q8_0) group_q80(at_row, g, w);
+    else if constexpr (TYPE == GgmlType::Q4_0) group_q40(at_row, g, w);
     else group_bf16(at_row, g, w);
     for (int l = 0; l < 32; ++l) amax = fmaxf(amax, fabsf(w[l]));
     float best_s = amax / 1.5f, best_e = INFINITY;
@@ -260,14 +271,18 @@ template <int K> __device__ float q6k_row(const block_q6_K* __restrict__ w, cons
     return warp_sum(t);
 }
 
-// Q8_0 (native_small_mmvq_kernel, Qi 8, not small-K: thread t's blocks t / 4 + 32k, ints 2 (t % 4) and the next)
-template <int G> __device__ float q80_row(const block_q8_0* __restrict__ w, const BlockQ8_1* __restrict__ x, int lane) {
-    const int kqs = 2 * (lane % 4);
+// Q8_0 and Q4_0 (native_small_mmvq_kernel, Qi 8 and 4: with H = Qi / 2, thread t's blocks t / H + 128 / H k, ints
+// 2 (t % H) and the next)
+template <int G, class Block>
+__device__ float small_row(const Block* __restrict__ w, const BlockQ8_1* __restrict__ x, int lane) {
+    constexpr int H = std::is_same_v<Block, block_q8_0> ? 4 : 2;
+    const int kqs = 2 * (lane % H);
     float p[4];
 #pragma unroll
     for (int v = 0; v < 4; ++v) {
         float tmp = 0.0f;
-        for (int kbx = 8 * v + lane / 4; kbx < G; kbx += 32) tmp += vec_dot_q8_0_q8_1(w + kbx, x + kbx, 0, kqs);
+        for (int kbx = kWarpSize / H * v + lane / H; kbx < G; kbx += 4 * kWarpSize / H)
+            tmp += small_q8_dot(w + kbx, x + kbx, kqs);
         p[v] = tmp;
     }
     float t = p[0];
@@ -354,7 +369,7 @@ __device__ __forceinline__ void fold_blocks(const Rescore& a, const Best& mine, 
     }
 }
 
-// Q6_K and Q8_0: a warp a candidate
+// The block-quantized types: a warp a candidate
 template <int K, int TYPE>
 __global__ void __launch_bounds__(RS_T) rescore_kernel(const uint8_t* __restrict__ rows,
                                                        const BlockQ8_1* __restrict__ x, Rescore a) {
@@ -381,7 +396,8 @@ __global__ void __launch_bounds__(RS_T) rescore_kernel(const uint8_t* __restrict
         const uint8_t* w = rows + head_row(a.from, row) * kRowBytes<K, TYPE>;
         float y;
         if (TYPE == GgmlType::Q6_K) y = q6k_row<K>(reinterpret_cast<const block_q6_K*>(w), xe, lane);
-        else y = q80_row<G>(reinterpret_cast<const block_q8_0*>(w), x, lane);
+        else if (TYPE == GgmlType::Q8_0) y = small_row<G>(reinterpret_cast<const block_q8_0*>(w), x, lane);
+        else y = small_row<G>(reinterpret_cast<const block_q4_0*>(w), x, lane);
         if (lane == 0) mine.swap(y, c.x, row, m);
     }
     mine.sum = warp_sum(mine.sum);

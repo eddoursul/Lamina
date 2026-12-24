@@ -1,10 +1,11 @@
 // tests/kernels/draft_proxy_parity.cpp - draft_proxy (the drafter's head argmax through a 2-bit copy of its rows)
-// against the head's product (native_mmvq, bf16_gemv_fp32_mmvf_multi) on synthetic Q6_K, Q8_0 and BF16 heads: with one
-// row's logit clearly ahead (the activations lean on its weights), the pick is the exact argmax and the probability
-// within 0.05 of the exact one (the copy's terms for the rows it does not rescore); every launch repeats bitwise.  The
-// rows gathered (a token's id apart from its row) or a whole head's, found by their ids.  Heads of 40,525 rows (a draft
-// subset), 49,184 (6,148 candidates: 13 for some of the 512 rescoring warps) and 106,299 (upstream's CJK subset) of
-// 2,560 values, then the models' other widths; the copy's top-1 and the exact head timed.
+// against the head's product (native_mmvq, bf16_gemv_fp32_mmvf_multi) on synthetic Q6_K, Q8_0, Q4_0 and BF16 heads:
+// with one row's logit clearly ahead (the activations lean on its weights), the pick is the exact argmax and the
+// probability within 0.05 of the exact one, 0.1 for Q4_0 (the copy's terms for the rows it does not rescore); every
+// launch repeats bitwise.  The rows gathered (a token's id apart from its row) or a whole head's, found by their ids.
+// Heads of 40,525 rows (a draft subset), 49,184 (6,148 candidates: 13 for some of the 512 rescoring warps) and 106,299
+// (upstream's CJK subset) of 2,560 values, then the models' other widths; the copy's top-1 and the exact head timed.
+//
 // Usage: draft_proxy_parity --selftest
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
@@ -53,7 +54,7 @@ float half_to_float(uint16_t h) {
     return f;
 }
 
-// a row's weights, as ggml's dequantize_row_q6_K / q8_0
+// a row's weights, as ggml's dequantize_row_q6_K / q8_0 / q4_0
 void dequant(int type, const uint8_t* row, float* w) {
     if (type == GgmlType::BF16) {
         for (int i = 0; i < K; ++i) {
@@ -68,6 +69,17 @@ void dequant(int type, const uint8_t* row, float* w) {
             uint16_t d;
             std::memcpy(&d, row + b * 34, 2);
             for (int l = 0; l < 32; ++l) w[b * 32 + l] = half_to_float(d) * (float) (int8_t) row[b * 34 + 2 + l];
+        }
+        return;
+    }
+    if (type == GgmlType::Q4_0) {
+        for (int b = 0; b < K / 32; ++b) {
+            uint16_t d;
+            std::memcpy(&d, row + b * 18, 2);
+            for (int l = 0; l < 32; ++l) {
+                const int byte = row[b * 18 + 2 + l % 16];
+                w[b * 32 + l] = half_to_float(d) * (float) ((l < 16 ? byte & 0xF : byte >> 4) - 8);
+            }
         }
         return;
     }
@@ -107,8 +119,17 @@ std::vector<uint8_t> random_head(int type, int rows, size_t row_bytes, std::mt19
         return h;
     }
     for (auto& v : h) v = (uint8_t) rng();
-    const uint16_t dbits = 0x1419;   // a half of ~0.00125
-    const size_t block = type == GgmlType::Q6_K ? 210 : 34, at = type == GgmlType::Q6_K ? 208 : 0;
+    if (type == GgmlType::Q4_0) {   // codes about 8, as weights' are
+        std::normal_distribution<float> nd(8.0f, 2.5f);
+        const auto code = [&] { return (uint8_t) std::clamp((int) std::lround(nd(rng)), 0, 15); };
+        for (auto& v : h) v = (uint8_t) (code() | code() << 4);
+    }
+    // the scale: a half of ~0.00125 (Q4_0's, whose codes are 16 times smaller, ~0.02)
+    const uint16_t dbits = type == GgmlType::Q4_0 ? 0x2419 : 0x1419;
+    const size_t block = type == GgmlType::Q6_K   ? 210
+                         : type == GgmlType::Q8_0 ? 34
+                                                  : 18,
+                 at = type == GgmlType::Q6_K ? 208 : 0;
     for (size_t o = 0; o < h.size(); o += block) std::memcpy(&h[o + at], &dbits, 2);
     return h;
 }
@@ -162,6 +183,8 @@ int run(const Case& c) {
     double n0 = 0;
     for (float f : wr) n0 += (double) f * f;
     const float noise = (float) (2.0 / std::sqrt(n0));
+    // (Q4_0's rows here are bell-shaped, the others' flat: four even levels miss more of the first)
+    const double p_off = type == GgmlType::Q4_0 ? 0.1 : 0.05;
     int bad = 0, close = 0;
     double pmax = 0;
     for (int v = 0; v < 40; ++v) {
@@ -203,7 +226,7 @@ int run(const Case& c) {
         const bool repeat = hid[1] == hid[0] && std::memcmp(&hp[1], &hp[0], 4) == 0;
         if (pick) pmax = std::max(pmax, std::fabs(hp[0] - p));
         close += !pick && t1 - t2 < 3.0f;
-        if (!repeat || (!pick && t1 - t2 >= 3.0f) || (pick && std::fabs(hp[0] - p) > 0.05)) {
+        if (!repeat || (!pick && t1 - t2 >= 3.0f) || (pick && std::fabs(hp[0] - p) > p_off)) {
             ++bad;
             std::printf("  vector %d (lead %.2f): exact %d (p %.4f), copy %d (p %.4f), again %d (p %.4f)\n", v, t1 - t2,
                         want, p, hid[0], hp[0], hid[1], hp[1]);
@@ -246,13 +269,14 @@ int main(int argc, char** argv) {
         std::printf("usage: draft_proxy_parity --selftest\n");
         return 2;
     }
-    constexpr int kQ6 = GgmlType::Q6_K, kQ8 = GgmlType::Q8_0, kBf = GgmlType::BF16;
+    constexpr int kQ6 = GgmlType::Q6_K, kQ8 = GgmlType::Q8_0, kQ4 = GgmlType::Q4_0, kBf = GgmlType::BF16;
     const Case cases[] = {
         {kQ6, "Q6_K", 40525, 2560, false}, {kQ8, "Q8_0", 40525, 2560, false},  {kQ6, "Q6_K", 49184, 2560, false},
         {kQ8, "Q8_0", 49184, 2560, false}, {kQ6, "Q6_K", 106299, 2560, false}, {kQ8, "Q8_0", 106299, 2560, false},
         {kQ6, "Q6_K", 40525, 2048, false}, {kQ8, "Q8_0", 98330, 2048, true},   {kQ6, "Q6_K", 98330, 5120, true},
         {kQ8, "Q8_0", 98330, 5120, true},  {kBf, "BF16", 120832, 3072, false}, {kQ8, "Q8_0", 40525, 3072, true},
-        {kBf, "BF16", 40525, 2560, true},
+        {kBf, "BF16", 40525, 2560, true},  {kQ4, "Q4_0", 262144, 1024, false}, {kQ8, "Q8_0", 262144, 1024, false},
+        {kQ4, "Q4_0", 40525, 2560, true},
     };
     int bad = 0;
     for (const Case& c : cases) bad += run(c);
