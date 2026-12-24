@@ -42,6 +42,10 @@ constexpr double kSteadyMs = 500, kSteadier = 0.95;
 constexpr int kTimedCopies = 3, kTimedBlobs = 16, kTimedLayers = 12;
 // The CPU runs a window's experts up to this much slower than the link brings them: the card runs its own meanwhile
 constexpr double kCpuBeside = 1.25;
+// Without moves: fixed rates in ms a MiB, near a desktop's (a x8 PCIe 4.0 link, two channels of DDR5).  The timed ones
+// vary from start to start, and with them the experts the CPU takes, whose activations it rounds in another way than
+// the card.
+constexpr double kFixedLink = 0.08, kFixedCpuOne = 0.02, kFixedCpuMost = 0.05;
 
 /// A line of the CPU's cache, which the card's flag and the host's do not share
 constexpr size_t kFlagWords = 64 / sizeof(uint32_t);
@@ -201,16 +205,20 @@ void RamExperts::time_cpu() {
     rate_.most = best(C::MAXT);
 }
 
-ChunkRates RamExperts::rates(const Layer& y) const {
-    const double mib = (double) y.store->stride / kMiB, link = sides_[(size_t) y.card].link_ms;
+ChunkRates RamExperts::rates(const Layer& y, double link, const CpuRate& cpu) const {
+    const double mib = (double) y.store->stride / kMiB;
     ChunkRates r;
     r.link = link * mib;
     r.row = 2 * link * (double) n_in_ * sizeof(float) / kMiB;   // (there and back)
-    r.cpu_one = rate_.one * mib;
-    r.cpu_most = rate_.most * mib;
+    r.cpu_one = cpu.one * mib;
+    r.cpu_most = cpu.most * mib;
     r.cpu_batch = C::MAXT;
     r.cpu_rows = pool_ ? kCpuRows : 0;
     return r;
+}
+
+ChunkRates RamExperts::chunk_rates(const Layer& y) const {
+    return moves_ ? rates(y) : rates(y, kFixedLink, {kFixedCpuOne, kFixedCpuMost});
 }
 
 void RamExperts::start(const RamOptions& o, const std::vector<int>& devs, const std::vector<cudaStream_t>& st, int n_in,
@@ -401,7 +409,7 @@ const ChunkOrder* RamExperts::plan_chunk(int li, int32_t* ids, int n_ent) {
     for (int x = 0; x < n; ++x) y.places.uses[(size_t) x] += c.cnt_h[x] * clock_.weight();
 
     ChunkOrder& k = chunk_;
-    plan_order(y.places, c.cnt_h, rates(y), k);
+    plan_order(y.places, c.cnt_h, chunk_rates(y), k);
     LAMINA_CK(cudaMemcpyAsync(c.place, k.place.data(), (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, c.st));
     K::ram_lookup(ids, n_ent, c.place, ids, c.st);
     return &k;

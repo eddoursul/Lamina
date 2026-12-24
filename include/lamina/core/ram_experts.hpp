@@ -40,8 +40,10 @@ enum class RamRun { Auto, Cpu, Card };
 /// --ram-experts, --pool-workers, --ram-moves, --ram-stream
 struct RamOptions {
     RamRun run = RamRun::Auto;
-    int workers = 0;      ///< the CPU pool's threads beside the host's (0: a physical core each)
-    bool moves = true;    ///< the experts on the cards follow the text (off: those the load put there stay)
+    int workers = 0;   ///< the CPU pool's threads beside the host's (0: a physical core each)
+    /// The experts on the cards follow the text (off: those the load put there stay, and a prompt chunk's others are
+    /// divided by fixed rates, not the timed ones: each start computes an expert on the same side)
+    bool moves = true;
     bool stream = true;   ///< a split's cards may stream a layer's experts in RAM whole (streams_ram)
 };
 
@@ -148,8 +150,11 @@ private:
     void card_memory(Side& c, size_t widest);
     void time_links();
     void time_cpu();
-    /// Layer y's blobs'
-    ChunkRates rates(const Layer& y) const;
+    /// Layer y's blobs', as timed
+    ChunkRates rates(const Layer& y) const { return rates(y, sides_[(size_t) y.card].link_ms, rate_); }
+    ChunkRates rates(const Layer& y, double link_ms, const CpuRate& cpu) const;
+    /// ... that divide its prompt chunks: the timed ones, fixed ones where no expert moves
+    ChunkRates chunk_rates(const Layer& y) const;
     void say() const;
     /// Whether the stream records a graph
     static bool capturing(cudaStream_t st);
