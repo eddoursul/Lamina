@@ -657,9 +657,8 @@ cards that hold them at the longest context they hold (the preset's cards: an RT
 (below); the last card takes the head; the embedding (0.8 GiB) stays in pinned RAM, a row a token read across the bus. A
 forward's rows go from card to card, and a prompt's chunks of 1,024 rows overlap on the cards (each card runs the next
 chunk while the one after it runs this one). The attention layers keep K, V and the indexer's keys, 10 KiB a token in
-FP16 (6.25 with `--kv q8_0`: K and V in llama.cpp's q8_0 rounding), the DeltaProduct layers a state of a fixed size: on three cards of 24, 24 and 16 GB, the last keeping 4 GiB free,
-the MXFP4_MOE holds 188,672 tokens without drafts. Each card reuses the same workspace for attention, DeltaProduct,
-routed experts and the MLP, which run in sequence.
+FP16 (6.25 with `--kv q8_0`: K and V in llama.cpp's q8_0 rounding), the DeltaProduct layers a state of a fixed size.
+Each card reuses the same workspace for attention, DeltaProduct, routed experts and the MLP, which run in sequence.
 
 Where the cards do not hold a file at 32,768 tokens of context (or at `--max-context`), each MoE layer keeps part of its
 experts in pinned RAM ([below](#experts-in-ram-on-gemma-4-and-mistral-5-nano)). The MXFP4_MOE then thinks at 105 tok/s on
@@ -671,11 +670,10 @@ Drafts come from the model's MTP block: the model file's own (lmstudio-community
 (`mtp-*.gguf`: unsloth's and ggml-org's repositories hold one; `--drafter FILE` names another). The block reads every
 row the model keeps into cells of its own; a step chains it from the token after the last kept row, up to 2 drafts
 (`--drafts-per-step N`, 0-7: 2 was the fastest), scored over the head's first 131,072 token ids in the preset
-(`--draft-vocab`), and verifies them in one window. Where the context leaves 120 MiB on the last card, a 2-bit copy of those rows
-finds the few to score exactly (steps of an answer 3-5% shorter). The block adds 1.7 GiB and its own cells on the last card.
-Verification reuses the prompt's expert buffer where it fits. On the three cards above the context is 152,320
-tokens with drafts, and answers come 1.4-1.9x as fast ([COMPARISON.md](COMPARISON.md#mistral-5-nano)). The prompt cache keeps conversations as on the other paths, with a
-checkpoint (the DeltaProduct layers' states) at each 8,192 cells of a read, before a prompt's last message, where it
+(`--draft-vocab`), and verifies them in one window. Where the context leaves 120 MiB on the last card, a 2-bit copy of
+those rows finds the few to score exactly (steps of an answer 3-5% shorter). The block adds 1.7 GiB and its own cells on
+the last card, and answers come 1.5-1.6x as fast ([COMPARISON.md](COMPARISON.md#mistral-5-nano)). Verification reuses
+the prompt's expert buffer where it fits. The prompt cache keeps conversations as on the other paths, with a checkpoint (the DeltaProduct layers' states) at each 8,192 cells of a read, before a prompt's last message, where it
 parts from the request before, and at a prompt's end, which a request that edits the next message continues from;
 a parked conversation keeps its cells on the cards as Gemma 4's do.
 
@@ -696,8 +694,8 @@ does not, or where the split by experts would shorten the context, the layers ar
 | Two RTX 3090s, UD-IQ2_XXS | layers | 5,110 | 4,856 | 13.3 |
 | | experts, dense parts on both | 4,936 | 4,716 | 11.8 |
 
-On the three cards the split by experts also leaves a longer context (335,616 cells against 237,056 with drafts). On two
-equal cards it reads prompts 3-5% slower and answers 11% faster. `--layer-split` beside `--expert-split 1` sets the
+On the three cards the split by experts also leaves a longer context (335,616 cells against 236,032 with drafts). On two
+equal cards it reads prompts 5% slower and answers 11-13% faster. `--layer-split` beside `--expert-split 1` sets the
 dense parts' layers a card, such as `20,20`, or `28,12,0` where the third card computes experts alone; each card with
 layers takes buffers of its own. `lamina check` shows the split, the shares and the context.
 
