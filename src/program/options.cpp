@@ -80,9 +80,10 @@ const std::vector<OptionHelp>& engine_options() {
         {"--pool-workers", "N", S,
          "CPU expert workers (default 0: one per physical core, minus Flash-Next's GPU-driving core; --cpu-threads "
          "on the other paths)"},
-        {"--expert-split", "0|1", S,
+        {"--expert-split", "auto|0|1", S,
          "Mistral 5 Nano on several cards: each layer's routed experts over all of them (1), the layers' other parts on "
-         "the first or by --layer-split's counts, in place of whole layers a card (0, the default)"},
+         "the fastest or by --layer-split's counts, or whole layers a card (0); auto (the default): the experts where "
+         "the cards hold every one at the layers' context"},
         {"--ram-experts", "auto|cpu|gpu", S,
          "Gemma 4 and Mistral 5 Nano: what computes the experts the cards do not hold while generating: the CPU, or "
          "their card, copying them over its link (auto, the default: the CPU unless the link is much faster)"},
@@ -246,7 +247,8 @@ const std::vector<OptionHelp>& engine_options() {
 
         {"", "", 0, "Layer splits and batch slots"},
         {"--layer-split", "LIST", S,
-         "layer counts per GPU, such as 26,38 (Qwen3.6, Qwen3.8-27B, Gemma 4 and Mistral 5 Nano). Inkling 2: DEV:A-B, "
+         "layer counts per GPU, such as 26,38 (Qwen3.6, Qwen3.8-27B, Gemma 4 and Mistral 5 Nano; default: by the "
+         "GPUs' speeds, as far as each holds them). Inkling 2: DEV:A-B, "
          "or 0 to keep layers on the first GPU and overflow experts to RAM"},
         {"--batch-mtp", "", S, "Qwen3.6 and Qwen3.8-27B: use MTP drafts for every parallel session"},
 

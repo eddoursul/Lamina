@@ -31,9 +31,9 @@ struct Args {
     lamina::program::SplitArgs split;
     lamina::program::DraftArgs draft;
     int prefill = kPrefillRows, prefill_ram = kPrefillRamRows, prefill_experts = kPrefillExpertRows;
-    bool expert_split = false;           // (--expert-split: the experts over the GPUs in place of the layers)
-    bool serve = false, graphs = true;   // (--no-graph: windows launched eagerly)
-    bool vision = false;                 // (--vision: GENI requests' pictures)
+    lamina::core::SplitBy by = lamina::core::SplitBy::Auto;   // (--expert-split)
+    bool serve = false, graphs = true;                        // (--no-graph: windows launched eagerly)
+    bool vision = false;                                      // (--vision: GENI requests' pictures)
     lamina::core::CacheOptions copt;
 };
 
@@ -51,7 +51,7 @@ int parse_args(int argc, char** argv, Args& o) {
             o.prefill_ram = fixed ? o.prefill : kPrefillRamRows;
             o.prefill_experts = fixed ? o.prefill : kPrefillExpertRows;
         } else if (a == "--expert-split") {
-            o.expert_split = std::atoi(next()) != 0;
+            o.by = lamina::core::split_by(next());
         } else if (a == "--drafts-per-step") {
             o.drafts = o.drafts_ram = std::clamp(std::atoi(next()), 0, kMaxT - 1);
         } else if (a == "--draft-vocab") o.draft_vocab = std::max(0, std::atoi(next()));
@@ -93,11 +93,13 @@ int run_engine(int argc, char** argv, bool check_only) {
     Args o;
     if (const int rc = parse_args(argc, argv, o); rc != 0) return rc;
     if (check_only) return 0;
-    Placement where = o.split.placement(o.expert_split ? o.prefill_experts : o.prefill, o.prefill_ram);
-    where.expert_split = o.expert_split;
+    Placement where = o.split.placement(o.prefill, o.prefill_ram);
+    where.expert_chunk = o.prefill_experts;
+    where.by = o.by;
     CK(cudaSetDevice(where.devs[0]));
     // the split's cards' peer copies checked before the model fills their memory (a process of its own)
-    if (where.devs.size() > 1 && !where.expert_split) lamina::core::PeerLinks::get().check(where.devs);
+    if (where.devs.size() > 1 && where.by != lamina::core::SplitBy::Experts)
+        lamina::core::PeerLinks::get().check(where.devs);
     std::string err;
     Model m;
     m.kv_q8 = o.kv == "q8_0";

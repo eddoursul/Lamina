@@ -27,6 +27,7 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -175,10 +176,9 @@ bool embedding_table(Loader& L, Model& m) {
 
 /// A layer split's bytes (RamSplit): each layer's weights and its cells or state, the last GPU's (the head, the logits,
 /// the MTP block, its buffers and its cells), each GPU's free VRAM less its reserve, the engine's buffers there at a
-/// context (Engine::card_bytes at a prompt chunk of `rows` rows)
+/// context (Engine::card_bytes at a prompt chunk of `rows` rows); `split`: for a split by experts
 lamina::core::RamSplit split_bytes(const lamina::GgufModel& gm, const lamina::GgufModel* mtp_file, const Model& m,
-                                   const Placement& where, int rows, const std::vector<int>& devs) {
-    const bool split = where.expert_split;
+                                   const Placement& where, int rows, const std::vector<int>& devs, bool split) {
     const Geometry& g = m.g;
     const size_t nl = (size_t) g.n_layers;
     lamina::core::RamSplit b;
@@ -212,6 +212,7 @@ lamina::core::RamSplit split_bytes(const lamina::GgufModel& gm, const lamina::Gg
             b.weights[l] += layer_state_bytes(g) +
                             (l >= Engine::window_slots(g, pass_rows(chunk, split)) ? gdp_window_bytes(g) : 0);
     }
+    b.speed = where.speed;
     b.stream = where.ram_stream;
     b.buffers = [&m, chunk, split](int64_t cells) { return Engine::card_bytes(m, chunk, cells, split); };
     for (size_t i = 0; i < devs.size(); ++i) {
@@ -224,47 +225,65 @@ lamina::core::RamSplit split_bytes(const lamina::GgufModel& gm, const lamina::Gg
     return b;
 }
 
-/// An expert split (core/expert_split.hpp) by `where`: the layers' dense parts on its first GPU or as its counts say,
-/// the experts of each layer over all of them, at where.ctx's cells, else at the longest context they hold
-bool plan_experts(const lamina::GgufModel& gm, const lamina::GgufModel* mtp_file, Model& m, const Placement& where,
-                  const std::vector<int>& devs, std::string& err) {
+/// What an expert split (core/expert_split.hpp) over `devs`, the first of where's GPUs, is planned for, at where.ctx's
+/// cells, else at the longest context they hold
+lamina::core::ExpertAsk expert_ask(const lamina::GgufModel& gm, const lamina::GgufModel* mtp_file, const Model& m,
+                                   const Placement& where, const std::vector<int>& devs) {
     const Geometry& g = m.g;
-    err = lamina::core::expert_split_refused(devs.size());
-    if (!err.empty()) return false;
-    const lamina::core::Stages dense = lamina::core::dense_stages(where.split, devs.size(), (int) g.n_layers, err);
-    if (!err.empty()) return false;
-    const int rows = std::max(kMaxT, where.chunk);
-    lamina::core::ExpertSplit b = lamina::core::ExpertSplit::of(split_bytes(gm, mtp_file, m, where, where.chunk, devs),
-                                                                dense, Engine::service_bytes(m, rows),
-                                                                Engine::request_bytes(m, rows), Engine::kCardSlack);
-    for (int l = 0; l < dense.begin(dense.count() - 1); ++l)   // (Home::kept)
-        if (!g.attn(l)) b.cards[(size_t) dense.dev[(size_t) dense.of(l)]].dense += dense.count() * layer_state_bytes(g);
-    const int64_t cells = where.ctx > 0 ? where.ctx : b.longest(kCellGrain, g.n_ctx);
-    const std::vector<int> held = b.held(cells);
-    if (held.empty()) {
-        std::string rooms, parts;
-        for (size_t s = 0; s < b.cards.size(); ++s) {
-            const char* const sep = s == 0 ? "" : ", ";
-            rooms += sep + gib_text(b.cards[s].room);
-            parts += sep + gib_text(b.beside(s, cells));
-        }
-        err = "--expert-split 1: at a context of " + std::to_string(cells) +
-              " cells the GPUs' parts beside the experts (" + parts + " GiB) and the experts (" +
-              gib_text(b.expert * (uint64_t) g.n_expert) + " GiB) do not fit rooms of " + rooms +
-              " GiB: a shorter --max-context, another GPU, or the layer split (--expert-split 0), which keeps experts "
-              "in RAM";
-        return false;
+    const int rows = std::max(kMaxT, where.expert_chunk);
+    lamina::core::ExpertAsk ask;
+    ask.speed.assign(where.speed.begin(), where.speed.begin() + (std::ptrdiff_t) devs.size());
+    ask.n_layers = (int) g.n_layers;
+    ask.ctx = where.ctx;
+    ask.grain = kCellGrain;
+    ask.most = g.n_ctx;
+    ask.bytes = [&m, rows, b = split_bytes(gm, mtp_file, m, where, where.expert_chunk, devs, true)](
+                    const lamina::core::DenseCards& on) {
+        lamina::core::RamSplit placed = b;
+        placed.room = lamina::core::in_order(b.room, on.order);
+        const lamina::core::Stages& dense = on.dense;
+        lamina::core::ExpertSplit e = lamina::core::ExpertSplit::of(placed, dense, Engine::service_bytes(m, rows),
+                                                                    Engine::request_bytes(m, rows), Engine::kCardSlack);
+        for (int l = 0; l < dense.begin(dense.count() - 1); ++l)   // (Home::kept)
+            if (!m.g.attn(l))
+                e.cards[(size_t) dense.dev[(size_t) dense.of(l)]].dense += dense.count() * layer_state_bytes(m.g);
+        return e;
+    };
+    return ask;
+}
+
+/// Why the cards of `p` do not hold it
+std::string experts_refused(const lamina::core::ExpertPlan& p) {
+    std::string rooms, parts;
+    for (size_t s = 0; s < p.split.cards.size(); ++s) {
+        const char* const sep = s == 0 ? "" : ", ";
+        rooms += sep + gib_text(p.split.cards[s].room);
+        parts += sep + gib_text(p.split.beside(s, p.cells));
     }
+    return "--expert-split 1: at a context of " + std::to_string(p.cells) +
+           " cells the GPUs' parts beside the experts (" + parts + " GiB) and the experts (" +
+           gib_text(p.split.expert * (uint64_t) p.split.n_expert) + " GiB) do not fit rooms of " + rooms +
+           " GiB: a shorter --max-context, another GPU, or the layer split (--expert-split 0), which keeps experts in "
+           "RAM";
+}
+
+/// The model placed as the expert split `p` of the GPUs `on`
+void place_experts(Model& m, const Placement& where, const std::vector<int>& on, const lamina::core::ExpertPlan& p) {
+    const Geometry& g = m.g;
+    const std::vector<int> devs = lamina::core::in_order(on, p.on.order);
+    const lamina::core::Stages& dense = p.on.dense;
+    const std::vector<int>& held = p.held;
+    m.chunk = where.expert_chunk;
     m.expert_devs = devs;
     m.stages = dense;
     for (int& d : m.stages.dev) d = devs[(size_t) d];
     m.expert_card = lamina::core::expert_cards(held);
     for (int64_t l = 0; l < g.n_layers; ++l) m.layers[(size_t) l].ex.on_card = (int) g.n_expert;
-    std::string shares, on;
+    std::string shares, names;
     for (size_t s = 0; s < held.size(); ++s) {
         const char* const sep = s == 0 ? "" : ", ";
         shares += sep + std::to_string(held[s]);
-        on += sep + std::to_string(devs[s]);
+        names += sep + std::to_string(devs[s]);
     }
     std::string layers = "every layer on GPU " + std::to_string(devs[0]);
     if (dense.count() > 1) {
@@ -274,14 +293,63 @@ bool plan_experts(const lamina::GgufModel& gm, const lamina::GgufModel* mtp_file
                       std::to_string(dense.end[(size_t) s] - 1) + " on GPU " + std::to_string(m.stages.dev[(size_t) s]);
     }
     std::fprintf(stderr, "lamina: %s, each layer's %lld experts over GPUs %s: %s\n", layers.c_str(),
-                 (long long) g.n_expert, on.c_str(), shares.c_str());
+                 (long long) g.n_expert, names.c_str(), shares.c_str());
+}
+
+/// The GPUs after the first `n` of `devs`, which the plan leaves out, as they were before it
+void leave_unused(const std::vector<int>& devs, size_t n) {
+    for (size_t i = n; i < devs.size(); ++i) lamina::core::gpu_reset_unused(devs[i]);
+    CK(cudaSetDevice(devs[0]));
+}
+
+/// --expert-split 1: the experts of each layer over all of `devs`, the layers' dense parts as where's counts say, else
+/// on the fastest of them
+bool plan_experts(const lamina::GgufModel& gm, const lamina::GgufModel* mtp_file, Model& m, const Placement& where,
+                  const std::vector<int>& devs, std::string& err) {
+    err = lamina::core::expert_split_refused(devs.size());
+    if (!err.empty()) return false;
+    const lamina::core::ExpertAsk ask = expert_ask(gm, mtp_file, m, where, devs);
+    lamina::core::ExpertPlan p;
+    if (where.split.empty()) p = ask.fastest();
+    else {
+        lamina::core::DenseCards on;
+        on.order.resize(devs.size());
+        std::iota(on.order.begin(), on.order.end(), 0);
+        on.dense = lamina::core::dense_stages(where.split, devs.size(), ask.n_layers, err);
+        if (!err.empty()) return false;
+        p = ask.plan(std::move(on));
+    }
+    if (p.held.empty()) {
+        err = experts_refused(p);
+        return false;
+    }
+    place_experts(m, where, devs, p);
+    return true;
+}
+
+/// --expert-split auto, once the layers' split is planned (`ends` its stages, none: it holds no split; `cells` its
+/// context, `in_ram`: with experts in RAM): the split by experts in its place over as many GPUs, over all of them
+/// where it kept experts in RAM or found no stages, if they hold that context (of a split with experts in RAM: up to
+/// kRamPlanCells)
+bool experts_instead(const lamina::GgufModel& gm, const lamina::GgufModel* mtp_file, Model& m, const Placement& where,
+                     const std::vector<int>& devs, size_t ends, int64_t cells, bool in_ram) {
+    if (where.by != lamina::core::SplitBy::Auto || !where.split.empty() || devs.size() < 2) return false;
+    const bool whole = ends > 0 && !in_ram;
+    const size_t n = whole ? ends : devs.size();
+    if (n < 2) return false;
+    const std::vector<int> on(devs.begin(), devs.begin() + (std::ptrdiff_t) n);
+    const lamina::core::ExpertPlan p =
+        expert_ask(gm, mtp_file, m, where, on).in_place_of_layers(whole ? cells : std::min(cells, kRamPlanCells));
+    if (p.held.empty()) return false;
+    place_experts(m, where, on, p);
+    leave_unused(devs, n);
     return true;
 }
 
 /// The layer split (m.stages) by `where`: its layer counts, else the fewest of its GPUs that hold the model, each its
-/// share by its room (lamina/core/layer_split.hpp) at where.ctx's cells, else at the longest context they hold (up to
-/// the trained one: the start's context fills what the split leaves), the last GPU the head too.  Where the split does
-/// not hold it at where.ctx's cells (else kRamPlanCells), some of each layer's experts stay in RAM
+/// share by its speed or its room (lamina/core/layer_split.hpp) at where.ctx's cells, else at the longest context they
+/// hold (up to the trained one: the start's context fills what the split leaves), the last GPU the head too.  Where the
+/// split does not hold it at where.ctx's cells (else kRamPlanCells), some of each layer's experts stay in RAM
 /// (RamSplit::fill_ram), room kept for prompt chunks of where.ram_chunk rows (m.chunk: the rows planned with).
 bool plan_stages(const lamina::GgufModel& gm, const lamina::GgufModel* mtp_file, Model& m, const Placement& where,
                  std::string& err) {
@@ -292,14 +360,14 @@ bool plan_stages(const lamina::GgufModel& gm, const lamina::GgufModel* mtp_file,
     m.stages.end = {nl};
     m.chunk = where.chunk;
     m.layers.resize((size_t) nl);
-    if (where.expert_split) return plan_experts(gm, mtp_file, m, where, devs, err);
+    if (where.by == lamina::core::SplitBy::Experts) return plan_experts(gm, mtp_file, m, where, devs, err);
     std::vector<int> fixed;   // --layer-split's stages
     if (!where.split.empty() && devs.size() > 1) {
         fixed = lamina::core::counted_stages(where.split, devs.size(), nl, nl - 1, err);
         if (fixed.empty()) return false;
     }
     const auto plan = [&](int chunk) {
-        lamina::core::RamSplit b = split_bytes(gm, mtp_file, m, where, chunk, devs);
+        lamina::core::RamSplit b = split_bytes(gm, mtp_file, m, where, chunk, devs, false);
         b.fill_ram(fixed, where.ctx > 0 ? where.ctx : std::min(kRamPlanCells, g.n_ctx));
         return b;
     };
@@ -309,7 +377,8 @@ bool plan_stages(const lamina::GgufModel& gm, const lamina::GgufModel* mtp_file,
     const auto holds = [&](int64_t c) { return !b.ends_at(fixed, c).empty(); };
     const int64_t cells =
         where.ctx > 0 ? where.ctx : std::max(kCellGrain, lamina::core::most_cells(kCellGrain, g.n_ctx, holds));
-    const std::vector<int> ends = b.ends_at(fixed, cells);
+    const std::vector<int> ends = b.start_ends(fixed, cells, where.ctx > 0 ? where.ctx : g.n_ctx);
+    if (experts_instead(gm, mtp_file, m, where, devs, ends.size(), cells, !b.held.empty())) return true;
     if (ends.empty()) {
         uint64_t need = b.last_at(cells);
         for (const uint64_t c : b.cost_at(cells)) need += c;
@@ -324,8 +393,7 @@ bool plan_stages(const lamina::GgufModel& gm, const lamina::GgufModel* mtp_file,
     if (devs.size() == 1) return true;
     m.stages.dev.assign(devs.begin(), devs.begin() + (std::ptrdiff_t) ends.size());
     m.stages.end = ends;
-    for (size_t i = ends.size(); i < devs.size(); ++i) lamina::core::gpu_reset_unused(devs[i]);   // (the plan's)
-    CK(cudaSetDevice(devs[0]));
+    leave_unused(devs, ends.size());
     return true;
 }
 

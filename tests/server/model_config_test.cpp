@@ -1120,6 +1120,26 @@ int main() {
         }
         out = report(shared, {"--expert-split", "1", "--max-context", "1000000000"}, st);
         CHECK(st.size() == 1 && st[0].find("--max-context 1000000000 is past the about ") == 0);
+        // nothing set: the layers where a card's speed is unknown, else the experts, the layers' other parts on the
+        // fastest card or evenly on equal ones
+        out = report(shared, {}, st);
+        CHECK(out.find(" experts over its GPUs") == std::string::npos && st.empty());
+        const auto at_speeds = [&](double a, double b, const std::vector<std::string>& args) {
+            std::vector<lamina::GpuInfo> cards = two;
+            for (lamina::GpuInfo& g : cards) g.speed = g.index == 1 ? a : b;
+            const json c{
+                {"model", big.path}, {"gpu", json::array({"GPU-a", "GPU-b"})}, {"args", args}, {"vision", false}};
+            return report_lines(c, cards, shared, 100ull << 30, &st);
+        };
+        out = at_speeds(1.0, 1.3, {"--max-context", "8192"});
+        CHECK(out.find("  VRAM: every layer on GPU 0 (") != std::string::npos &&
+              out.find(" experts over its GPUs") != std::string::npos && st.empty());
+        out = at_speeds(1.0, 1.1, {"--max-context", "8192"});
+        CHECK(out.find("  VRAM: layers 0-2 on GPU 0 (") != std::string::npos &&
+              out.find(", layers 3-5 on GPU 1 (") != std::string::npos && st.empty());
+        out = at_speeds(1.0, 1.3, {"--max-context", "8192", "--expert-split", "0"});
+        CHECK(out.find("  VRAM: layers 0-") != std::string::npos &&
+              out.find(" experts over its GPUs") == std::string::npos && st.empty());
         shared.layer_expert_bytes.assign(6, 14ull << 30);
         shared.layer_bytes.assign(6, 15ull << 30);
         shared.bytes = 92ull << 30;

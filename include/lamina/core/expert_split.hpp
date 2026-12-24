@@ -6,6 +6,7 @@
 #pragma once
 
 #include "lamina/core/layer_split.hpp"
+#include "lamina/kernels/expert_exchange.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -122,9 +123,94 @@ struct ExpertSplit {
     }
 };
 
+/// The most GPUs a split takes
+inline constexpr size_t kExpertSplitCards = lamina::kernels::kExchangeCards + 1;
+
+/// Cards within this share of the fastest one's speed (gpu_speed) run the dense parts together.  (With an RTX 5070 Ti,
+/// 1.26 times an RTX 3090 by it, all of them on the 5070 Ti read prompts fastest and answered as fast as any share;
+/// two RTX 3090s read prompts a quarter faster with half each.)
+inline constexpr double kSameSpeed = 1.2;
+
+/// An expert split's cards: their places among the start's GPUs, the one with the last layers and the head first, and
+/// the dense parts' stages over them (Stages::dev: places in `order`)
+struct DenseCards {
+    std::vector<int> order;
+    Stages dense;
+};
+
+/// The dense parts on the fastest cards, wherever they stand in the start's list: evenly over those about as fast as
+/// the fastest (`even`), else all on the first of these.  Where a speed is unknown: on the start's first GPU.
+inline DenseCards fastest_cards(const std::vector<double>& speed, int n_layers, bool even) {
+    DenseCards d;
+    d.order.resize(speed.size());
+    std::iota(d.order.begin(), d.order.end(), 0);
+    if (!speeds_known(speed)) {
+        d.dense = {{0}, {n_layers}};
+        return d;
+    }
+    const double least = *std::max_element(speed.begin(), speed.end()) / kSameSpeed;
+    const auto slow =
+        std::stable_partition(d.order.begin(), d.order.end(), [&](int c) { return speed[(size_t) c] >= least; });
+    const int n = even ? std::min((int) (slow - d.order.begin()), n_layers) : 1;
+    for (int i = 1; i <= n; ++i) {   // (the first card's layers the last, dense_stages' order)
+        d.dense.dev.push_back(i % n);
+        d.dense.end.push_back(n_layers * i / n);
+    }
+    return d;
+}
+
+/// An expert split as planned: its cards, its bytes, its context's cells and the experts of a layer each card holds
+/// there (none: the cards do not hold them)
+struct ExpertPlan {
+    DenseCards on;
+    ExpertSplit split;
+    int64_t cells = 0;
+    std::vector<int> held;
+};
+
+/// What an expert split is planned for: its GPUs' speeds, the model's layers, the split's bytes over some cards
+/// (`bytes`), the context asked for (0: the longest up to `most`, in steps of `grain`)
+struct ExpertAsk {
+    std::vector<double> speed;
+    int n_layers = 0;
+    std::function<ExpertSplit(const DenseCards&)> bytes;
+    int64_t ctx = 0, grain = 1, most = 0;
+
+    ExpertPlan plan(DenseCards on) const {
+        ExpertPlan p;
+        p.split = bytes(on);
+        p.on = std::move(on);
+        p.cells = ctx > 0 ? ctx : p.split.longest(grain, most);
+        p.held = p.split.held(p.cells);
+        return p;
+    }
+    /// --expert-split 1 without --layer-split: the dense parts shared by the fastest cards, or on one of them where
+    /// that holds a longer context
+    ExpertPlan fastest() const {
+        ExpertPlan one = plan(fastest_cards(speed, n_layers, false)), even = plan(fastest_cards(speed, n_layers, true));
+        return even.held.empty() || (!one.held.empty() && one.cells > even.cells) ? one : even;
+    }
+    /// --expert-split auto: the dense parts shared by the fastest cards, where they hold `cells`, the context a split
+    /// by layers has; an ExpertPlan that holds nothing: the layers are split
+    ExpertPlan in_place_of_layers(int64_t cells) const {
+        if (speed.size() < 2 || speed.size() > kExpertSplitCards || !speeds_known(speed)) return {};
+        ExpertPlan p = plan(fastest_cards(speed, n_layers, true));
+        return p.cells < cells ? ExpertPlan{} : p;
+    }
+};
+
+/// `v` (one a GPU of the start's list) in the order of an expert split's cards
+template <class T> std::vector<T> in_order(const std::vector<T>& v, const std::vector<int>& order) {
+    std::vector<T> out;
+    for (const int i : order) out.push_back(v[(size_t) i]);
+    return out;
+}
+
 /// Why --expert-split 1 does not start over `gpus` GPUs; empty: it may
 inline std::string expert_split_refused(size_t gpus) {
-    return gpus < 2 ? "--expert-split 1 takes two GPUs or more" : "";
+    return gpus >= 2 && gpus <= kExpertSplitCards
+               ? ""
+               : "--expert-split 1 takes two to " + std::to_string(kExpertSplitCards) + " GPUs";
 }
 
 /// The card of each expert of a layer, the cards' shares (`held`) interleaved

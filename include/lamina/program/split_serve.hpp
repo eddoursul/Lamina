@@ -127,6 +127,7 @@ struct SplitArgs {
                                               : i < stage_reserve.size() ? stage_reserve[i]
                                                                          : std::nullopt;
             where.reserve.push_back(r ? *r : lamina::core::gpu_default_reserve(where.devs[i]));
+            where.speed.push_back(lamina::core::gpu_speed(where.devs[i]));
         }
         where.split = layer_split;
         where.ctx = max_ctx;

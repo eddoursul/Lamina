@@ -1,5 +1,6 @@
 // tests/core/expert_split_test.cpp - a MoE model over several GPUs by its experts (lamina/core/expert_split.hpp; CPU
-// only): each card's share at a context, the longest context, the layers' cards, which card holds which expert.
+// only): each card's share at a context, the longest context, the layers' cards, the plan where nothing sets them,
+// which card holds which expert.
 #include "lamina/core/expert_split.hpp"
 
 #include <algorithm>
@@ -93,6 +94,65 @@ void layer_cards() {
           "a count missing, none on the first card, a negative one, a wrong sum: refused");
 }
 
+void fastest() {
+    const auto on = [](const std::vector<double>& speed, bool even, const Held& order, const Held& dev,
+                       const Held& end) {
+        const DenseCards d = fastest_cards(speed, 40, even);
+        return d.order == order && d.dense.dev == dev && d.dense.end == end;
+    };
+    check(on({1, 1}, true, {0, 1}, {1, 0}, {20, 40}) && on({1, 1}, false, {0, 1}, {0}, {40}),
+          "equal cards: half the layers each, or all on the first");
+    check(on({1.26, 1, 1}, true, {0, 1, 2}, {0}, {40}), "a faster first card: every layer");
+    check(on({1, 1.26}, true, {1, 0}, {0}, {40}), "a faster second card: every layer, first among the split's cards");
+    check(on({1, 2, 1, 1.9}, true, {1, 3, 0, 2}, {1, 0}, {20, 40}), "two faster cards among four: half each");
+    check(on({1, 1, 1}, true, {0, 1, 2}, {1, 2, 0}, {13, 26, 40}), "three equal cards: a third each");
+    check(on({1, 0}, true, {0, 1}, {0}, {40}), "a speed unknown: every layer on the first card");
+}
+
+/// Two layers of 100 bytes of experts (10 of them) and 20 beside, a byte a cell each, `buffers` on a card with layers
+ExpertAsk ask(std::vector<double> speed, const std::vector<uint64_t>& room, int64_t ctx, uint64_t buffers) {
+    ExpertAsk a;
+    a.speed = std::move(speed);
+    a.n_layers = 2;
+    a.ctx = ctx;
+    a.most = 1000;
+    a.bytes = [room, buffers](const DenseCards& on) {
+        RamSplit b;
+        b.weights = {120, 120};
+        b.experts = {100, 100};
+        b.per_cell = {1, 1};
+        b.n_expert = 10;
+        b.room = in_order(room, on.order);
+        b.buffers = [buffers](int64_t) { return buffers; };
+        return ExpertSplit::of(b, on.dense, 0, 0, 0);
+    };
+    return a;
+}
+
+void plans() {
+    ExpertPlan p = ask({1, 1}, {200, 200}, 10, 20).fastest();
+    check(p.on.dense.count() == 2 && p.held == Held{5, 5} && p.cells == 10,
+          "a context set: equal cards share the layers");
+    p = ask({1, 1}, {200, 200}, 0, 0).fastest();
+    check(p.on.dense.count() == 2 && p.cells == 80, "the longest context: shared where that is no shorter");
+    p = ask({1, 1}, {200, 200}, 0, 20).fastest();
+    check(p.on.dense.count() == 1 && p.cells == 70, "... else on one card, whose buffers are the only ones");
+    p = ask({1, 1}, {140, 200}, 30, 80).fastest();
+    check(p.held.empty(), "a context they do not hold: none");
+    p = ask({1, 2}, {200, 160}, 10, 20).fastest();
+    check(p.on.order == Held{1, 0} && p.held == Held{4, 6} && p.split.cards[0].room == 160,
+          "a faster second card: the rooms in the split's order");
+    check(!ask({1, 1}, {200, 200}, 0, 0).in_place_of_layers(80).held.empty() &&
+              ask({1, 1}, {200, 200}, 0, 0).in_place_of_layers(81).held.empty(),
+          "in place of a split by layers: at its context or a longer one");
+    check(ask({0, 1}, {200, 200}, 10, 20).in_place_of_layers(10).held.empty() &&
+              ask({1}, {900}, 10, 20).in_place_of_layers(10).held.empty(),
+          "... never with a speed unknown or on one card");
+    check(split_by("") == SplitBy::Auto && split_by("auto") == SplitBy::Auto && split_by("0") == SplitBy::Layers &&
+              split_by("1") == SplitBy::Experts,
+          "--expert-split auto, 0 and 1");
+}
+
 void places() {
     for (const Held& held : {Held{34, 33, 33}, Held{10, 45, 45}, Held{0, 50, 50}, Held{47, 233, 232}}) {
         const std::vector<int32_t> cards = expert_cards(held);
@@ -112,7 +172,15 @@ void places() {
     }
 }
 
-void refusals() { check(!expert_split_refused(1).empty() && expert_split_refused(2).empty(), "one GPU: refused"); }
+void refusals() {
+    check(!expert_split_refused(1).empty() && expert_split_refused(2).empty(), "one GPU: refused");
+    check(expert_split_refused(kExpertSplitCards).empty() && !expert_split_refused(kExpertSplitCards + 1).empty(),
+          "more GPUs than the exchange takes: refused");
+    const size_t many = kExpertSplitCards + 1;
+    check(
+        ask(std::vector<double>(many, 1), std::vector<uint64_t>(many, 200), 10, 0).in_place_of_layers(10).held.empty(),
+        "... and never chosen");
+}
 
 }   // namespace
 
@@ -121,6 +189,8 @@ int main() {
     contexts();
     from_layers();
     layer_cards();
+    fastest();
+    plans();
     places();
     refusals();
     std::printf(g_fail ? "FAIL\n" : "PASS\n");

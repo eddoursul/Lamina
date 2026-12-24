@@ -95,6 +95,7 @@ struct GpuInfo {
     bool display = false;        ///< a display is active on it, or the desktop draws on it (NVML)
     bool display_known = true;   ///< false where NVML cannot say (the engine then keeps the desktop's reserve)
     std::string driver{};        ///< the NVIDIA driver's version ("": CUDA's list, where nvidia-smi gave none)
+    double speed = 0.0;          ///< core::gpu_speed (0: unknown)
 };
 /// A line of nvidia-smi's --query-gpu=index,name,pci.bus_id,uuid,memory.total,compute_cap,display_active,
 /// driver_version (csv, no header, no units) as a card; nullopt for another line.  A field it does not say ("[N/A]",

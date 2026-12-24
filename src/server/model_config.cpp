@@ -708,18 +708,23 @@ private:
         std::vector<const GpuInfo*> cards;
         std::vector<int> ends;
     };
-    void split_model(SplitPlan& p);
+    void split_ends(SplitPlan& p) const;
+    void split_model(const SplitPlan& p);
     void split_bytes(SplitPlan& p) const;
     void split_counts(SplitPlan& p) const;
     void split_none(const SplitPlan& p);
     void split_one_card(const SplitPlan& p);
     void split_cards(const SplitPlan& p);
-    /// --expert-split 1: every layer on the first card, each layer's experts over all of them
-    bool split_by_experts() const {
-        return family == ModelFamily::NemoChonk &&
-               EngineArgs(engine_args(c)).value("--expert-split").value_or("0") != "0";
+    /// --expert-split: a model's layers over its cards, each layer's experts, or the engine's choice
+    core::SplitBy split_what() const {
+        return family == ModelFamily::NemoChonk
+                   ? core::split_by(EngineArgs(engine_args(c)).value("--expert-split").value_or(""))
+                   : core::SplitBy::Layers;
     }
-    void split_experts(SplitPlan& p);
+    core::ExpertAsk expert_ask(SplitPlan p) const;
+    void split_experts(const SplitPlan& p);
+    bool experts_instead(const SplitPlan& p);
+    void say_experts(const SplitPlan& p, const core::ExpertPlan& x);
     /// A split model's context line, or its stop (`stop`: none fits): `fits` cells, --max-context's `set`
     void split_context(double fits, const std::string& set, const std::string& stop);
     /// The split's bytes, then the experts its cards leave in pinned RAM at --max-context's cells (else `plan_cells`),
@@ -819,11 +824,13 @@ void ModelReport::where() {
     if (main != nullptr)
         say("  runs on " + gpu_line(*main) +
             (split_card != nullptr ? ", layers " + split_layers + " on " + gpu_line(*split_card) : "") +
-            (more.empty()                      ? ""
-             : tiers                           ? ", the experts used most also on " + more
-             : family == ModelFamily::Inkling2 ? ", the context also on " + more
-             : split_by_experts() ? ", each layer's experts also on " + more
-                                  : ", its layers also on " + more + " where one card does not hold them") +
+            (more.empty()                             ? ""
+             : tiers                                  ? ", the experts used most also on " + more
+             : family == ModelFamily::Inkling2        ? ", the context also on " + more
+             : split_what() == core::SplitBy::Experts ? ", each layer's experts also on " + more
+             : split_what() == core::SplitBy::Auto
+                 ? ", its layers or their experts also on " + more + " where one card does not hold them"
+                 : ", its layers also on " + more + " where one card does not hold them") +
             (x_card != nullptr ? ", copies of the experts in RAM on " + gpu_line(*x_card) : ""));
 }
 
@@ -1160,6 +1167,7 @@ void ModelReport::gemma4() {
     read_encoder(false);
     split_ram(p, (double) gemma4::kPlanCells);
     if (p.host_extra > 0) p.host_what = ram_what(p);
+    split_ends(p);
     split_model(p);
     if (!line.empty()) say("  " + std::string(after_prefix(line, kLogPrefix).value_or(line)));
     g4_drafts(probe, p);
@@ -1167,9 +1175,9 @@ void ModelReport::gemma4() {
 
 void ModelReport::nemochonk() {
     // NemoChonk: its layers split over the fewest of its cards that hold them at --max-context's cells, else at the
-    // longest context they hold (the engine's plan, lamina/nemochonk/split.hpp), the embedding in pinned RAM; where it
-    // drafts, its MTP block (the file's, else an MTP head beside it) with the last card: its weights, its buffers at a
-    // prompt chunk's rows, its cells
+    // longest context they hold, or its experts over them (the engine's plan, lamina/nemochonk/split.hpp), the
+    // embedding in pinned RAM; where it drafts, its MTP block (the file's, else an MTP head beside it) with the last
+    // card: its weights, its buffers at a prompt chunk's rows, its cells
     json probe = c;   // the drafter as the start finds it
     const std::string line = resolve_drafter(probe, m.arch);
     const std::vector<std::string> pa = engine_args(probe);
@@ -1205,11 +1213,14 @@ void ModelReport::nemochonk() {
     }
     read_kept();   // (the cards' reserves and the encoder's VRAM before the RAM plan, as the split's after it)
     read_encoder(false);
-    if (split_by_experts()) split_experts(p);
+    if (split_what() == core::SplitBy::Experts) split_experts(p);
     else {
         split_ram(p, (double) nemochonk::kRamPlanCells);
-        if (p.host_extra > 0) p.host_what = "the embedding and " + ram_what(p);
-        split_model(p);
+        split_ends(p);
+        if (!experts_instead(p)) {
+            if (p.host_extra > 0) p.host_what = "the embedding and " + ram_what(p);
+            split_model(p);
+        }
     }
     if (!line.empty()) say("  " + std::string(after_prefix(line, kLogPrefix).value_or(line)));
     if (asked == "0") say("  drafts: none (--drafts-per-step 0)");
@@ -1223,21 +1234,25 @@ void ModelReport::nemochonk() {
             " a window");
 }
 
-void ModelReport::split_model(SplitPlan& p) {
-    if (main == nullptr) return;
-    if (!p.refused.empty()) {
-        stops.push_back(p.refused);
-        return;
-    }
+void ModelReport::split_ends(SplitPlan& p) const {   // the stages, at the cells the start plans with
+    if (main == nullptr || !p.refused.empty()) return;
     const auto ends = [&](int64_t cells) { return p.split.ends_at(p.fixed, cells); };
     if (!p.set.empty()) p.plan_cells = std::atof(p.set.c_str());
     else if (p.longest && p.cards.size() > 1 && !m.layer_bytes.empty())
         p.plan_cells = (double) std::max(
             p.grain, core::most_cells(p.grain, (int64_t) whole, [&](int64_t cells) { return !ends(cells).empty(); }));
     else p.plan_cells = p.longest ? whole : p.default_cells;
-    p.ends = ends((int64_t) p.plan_cells);
+    p.ends = p.split.start_ends(p.fixed, (int64_t) p.plan_cells, (int64_t) (p.set.empty() ? whole : p.plan_cells));
     // (Gemma 4's engine starts on the counts as given, its context what they leave)
     if (p.ends.empty() && family == ModelFamily::Gemma4) p.ends = p.fixed;
+}
+
+void ModelReport::split_model(const SplitPlan& p) {
+    if (main == nullptr) return;
+    if (!p.refused.empty()) {
+        stops.push_back(p.refused);
+        return;
+    }
     if (p.ends.empty() && p.cards.size() > 1) split_none(p);
     else if (p.ends.size() == 1 || p.cards.size() == 1) split_one_card(p);
     else split_cards(p);
@@ -1254,6 +1269,8 @@ void ModelReport::split_bytes(SplitPlan& p) const {
     if (m.one_card || m.layer_cell_bytes.size() != nl) p.cards.resize(1);   // (or its layers unread)
     core::RamSplit& b = p.split;
     b.room.clear();
+    b.speed.clear();
+    for (const GpuInfo* g : p.cards) b.speed.push_back(g->speed);
     const std::optional<std::string> main_reserve = EngineArgs(engine_args(c)).value("--vram-reserve-mib");
     for (size_t i = 0; i < p.cards.size(); ++i) {
         const double reserve =
@@ -1388,39 +1405,91 @@ void ModelReport::split_cards(const SplitPlan& p) {   // each card its layers, t
     split_context(fits, p.set, "its GPUs do not hold the model's context");
 }
 
-void ModelReport::split_experts(SplitPlan& p) {
-    if (main == nullptr) return;
-    p.set = EngineArgs(engine_args(c)).value("--max-context").value_or("");
+/// What a split of `p`'s model by its experts over p.cards is planned for (the engine's expert_ask)
+core::ExpertAsk ModelReport::expert_ask(SplitPlan p) const {
+    const std::vector<const GpuInfo*> cards = p.cards;
     p.beside = kNemoChonkPeerBesideGiB;
+    p.card_cell = m.card_cell_bytes;
+    split_bytes(p);
+    p.split.room.resize(cards.size());
+    p.split.speed.resize(cards.size());
+    core::ExpertAsk ask;
+    ask.speed = p.split.speed;
+    ask.n_layers = (int) m.layer_bytes.size();
+    ask.ctx = p.set.empty() ? 0 : std::atoll(p.set.c_str());
+    ask.grain = p.grain;
+    ask.most = (int64_t) whole;
+    ask.bytes = [b = p.split](const core::DenseCards& dense) {
+        core::RamSplit placed = b;
+        placed.room = core::in_order(b.room, dense.order);
+        core::ExpertSplit e =
+            core::ExpertSplit::of(placed, dense.dense, (uint64_t) (kNemoChonkServiceGiB * kGiB), 0, 0);
+        e.buffers = [rows = e.buffers](int64_t n) { return rows(n) + (uint64_t) (kNemoChonkLayersGiB * kGiB); };
+        return e;
+    };
+    return ask;
+}
+
+/// --expert-split 1: each layer's experts over all of the cards, the dense parts as --layer-split says, else on the
+/// fastest
+void ModelReport::split_experts(const SplitPlan& asked) {
+    if (main == nullptr) return;
+    SplitPlan p = asked;
+    p.set = EngineArgs(engine_args(c)).value("--max-context").value_or("");
     split_bytes(p);
     const std::string list = EngineArgs(engine_args(c)).value("--layer-split").value_or("");
     std::vector<int> counts;
     std::string why = core::expert_split_refused(p.cards.size());
-    core::Stages dense;
+    core::DenseCards set;
     if (why.empty() && !list.empty() && !program::parse_number_list(list, counts, why)) why = "--layer-split: " + why;
-    if (why.empty() && !m.layer_bytes.empty())
-        dense = core::dense_stages(counts, p.cards.size(), (int) m.layer_bytes.size(), why);
+    if (why.empty() && !counts.empty() && !m.layer_bytes.empty())
+        set.dense = core::dense_stages(counts, p.cards.size(), (int) m.layer_bytes.size(), why);
     if (!why.empty()) {
         stops.push_back(why);
         return;
     }
-    if (dense.count() == 0) return;
-    core::ExpertSplit split = core::ExpertSplit::of(p.split, dense, (uint64_t) (kNemoChonkServiceGiB * kGiB), 0, 0);
-    split.buffers = [rows = split.buffers](int64_t n) { return rows(n) + (uint64_t) (kNemoChonkLayersGiB * kGiB); };
-    const int64_t longest = split.longest(p.grain, (int64_t) whole);
-    const int64_t cells = p.set.empty() ? longest : std::atoll(p.set.c_str());
-    std::vector<int> held = split.held(cells);
-    if (held.empty()) held = split.held(longest);
-    if (held.empty()) {
+    if (m.layer_bytes.empty()) return;
+    const core::ExpertAsk ask = expert_ask(p);
+    for (int i = 0; i < (int) p.cards.size(); ++i) set.order.push_back(i);
+    core::ExpertPlan x = counts.empty() ? ask.fastest() : ask.plan(set);
+    if (x.held.empty()) x.held = x.split.held(x.split.longest(ask.grain, ask.most));
+    if (x.held.empty()) {
+        p.plan_cells = (double) x.cells;
         split_none(p);
         return;
     }
+    say_experts(p, x);
+}
+
+/// --expert-split auto: the split by experts where the engine takes it in place of the layers' (its experts_instead)
+bool ModelReport::experts_instead(const SplitPlan& p) {
+    if (main == nullptr || split_what() != core::SplitBy::Auto || !p.refused.empty() || !p.fixed.empty() ||
+        p.cards.size() < 2 || m.layer_bytes.empty())
+        return false;
+    const bool all = !p.ends.empty() && p.split.held.empty();
+    SplitPlan q = p;
+    if (all) q.cards.resize(p.ends.size());
+    if (q.cards.size() < 2) return false;
+    const int64_t cells = (int64_t) p.plan_cells;
+    const core::ExpertPlan x =
+        expert_ask(q).in_place_of_layers(all ? cells : std::min<int64_t>(cells, nemochonk::kRamPlanCells));
+    if (x.held.empty()) return false;
+    say_experts(q, x);
+    return true;
+}
+
+void ModelReport::say_experts(const SplitPlan& p, const core::ExpertPlan& x) {
+    const std::vector<const GpuInfo*> cards = core::in_order(p.cards, x.on.order);
+    const core::Stages& dense = x.on.dense;
+    const core::ExpertSplit& split = x.split;
+    const std::vector<int>& held = x.held;
+    const int64_t longest = split.longest(p.grain, (int64_t) whole);
     std::string shares;
     for (size_t i = 0; i < held.size(); ++i)
         shares += (i == 0                 ? ""
                    : i + 1 == held.size() ? " and "
                                           : ", ") +
-                  std::to_string(held[i]) + " on " + no(*p.cards[i]);
+                  std::to_string(held[i]) + " on " + no(*cards[i]);
     say("  RAM: " + p.host_what + ", " + gib((double) m.host_bytes) + ", pinned");
     std::string layers;
     for (int s = 0; s < dense.count(); ++s) {
@@ -1429,7 +1498,7 @@ void ModelReport::split_experts(SplitPlan& p) {
                   (dense.count() == 1
                        ? "every layer"
                        : "layers " + std::to_string(dense.begin(s)) + "-" + std::to_string(dense.end[(size_t) s] - 1)) +
-                  " on " + no(*p.cards[card]) + " (" + gib((double) split.cards[card].dense) + " beside their experts)";
+                  " on " + no(*cards[card]) + " (" + gib((double) split.cards[card].dense) + " beside their experts)";
     }
     say("  VRAM: " + layers + " with " + p.last_what + ", each layer's " + std::to_string(split.n_expert) +
         " experts over its GPUs: " + shares + "; K and V for about " + kt((double) longest) + " tokens (" +

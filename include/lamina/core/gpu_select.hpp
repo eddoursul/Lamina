@@ -48,6 +48,11 @@ bool gpu_in_desktop_use(const std::string& bus_id, bool& known);
 inline constexpr uint64_t kReserveHeadless = 700ull << 20, kReserveDesktop = 1536ull << 20;
 uint64_t gpu_default_reserve(int device);
 
+/// How fast a card computes, for comparing cards: its CUDA cores times its highest SM clock in MHz, as NVML gives
+/// them; 0 where NVML cannot say.  (An RTX 5070 Ti is 1.26 RTX 3090s so, and ran prompts' layers 1.45-1.65x as fast.)
+double gpu_speed(const std::string& bus_id);
+double gpu_speed(int device);
+
 /// Whether `device` shares the system's memory (cudaDevAttrIntegrated: the DGX Spark's GB10, a Jetson): the experts
 /// in RAM are where its kernels can read them, so the engines keep no second copy in its "VRAM".  LAMINA_EMULATE_UMA=1
 /// (tests): every device answers yes, for those choices alone (its free memory stays device_mem_info's).

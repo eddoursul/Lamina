@@ -811,6 +811,7 @@ std::vector<GpuInfo> nvidia_gpus() {
                     if (g.memory_mib < 0 && same_bus(g.bus_id, c.bus_id)) g.memory_mib = (int64_t) (c.memory >> 20);
         }
     }
+    for (GpuInfo& g : out) g.speed = core::gpu_speed(g.bus_id);
     if (const int64_t cap = (int64_t) (core::vram_cap_bytes() >> 20); cap > 0)
         for (GpuInfo& g : out) g.memory_mib = std::min(g.memory_mib, cap);
     return out;

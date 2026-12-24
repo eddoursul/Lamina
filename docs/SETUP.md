@@ -458,9 +458,10 @@ fine-tune often is: no `nextn_predict_layers` in its header) runs too, a token a
 With more cards than one in `"gpu"` (named as above, or `auto` after the first: every other GPU in CUDA's order; the
 examples have the main GPU, then `auto`) the path splits the layers over the fewest of those GPUs, in order, that hold
 the whole model (their settings are the Flash-Next path's: this one sizes its own):
-each takes the layers that fit beside their K/V and its buffers, the last the rest with the output head and the MTP
-block, and each pass hands its activations from one GPU to the next. `--layer-split N,N,..` sets each GPU's layer
-count. A hand-off is a copy between the cards, a peer copy where `"p2p"` gives the pair peer access ([The GPUs'
+the faster GPU takes more layers, so that each works about as long at a prompt's chunk, as far as they fit beside their
+K/V and its buffers; the last takes the output head and the MTP block too, and each pass hands its activations from one
+GPU to the next. Shared so, the 27B over two RTX 3090s reads prompts of 16K and 65K tokens in 7.6 and 35.7 s, with the
+first GPU filled in 11.0 and 53.0 s. `--layer-split N,N,..` sets each GPU's layer count. A hand-off is a copy between the cards, a peer copy where `"p2p"` gives the pair peer access ([The GPUs'
 peer access](#the-gpus-peer-access)). A prompt of several chunks (`--prefill`: 2,048 tokens with a split; 1,536 on
 the development PC's RTX 5070 Ti and RTX 3090, 2.8% sooner there, the same over two RTX 3090s) runs on the GPUs at
 once: the first takes the next chunk while the second runs this one. Split, every Qwen3.6 expert is in VRAM and
@@ -597,11 +598,12 @@ BF16 files (F16 and BF16 matrices and BF16 experts read float activations, as ll
 they come without a drafter, and the one in unsloth's QAT repository of the size pairs with them (`--drafter`: on the
 12B as many drafts a pass as on unsloth's file). A model one GPU holds runs on it, the config's first card; one it does
 not hold has its layers split over the fewest of the config's cards that hold them at a context of 32,768 cells
-(`--max-context N` another; the preset's cards: an RTX 3090, then `auto`, every other GPU), each card's share in
-proportion to its free VRAM, the last with the embedding, the head and the drafter; a forward's rows go from card to
+(`--max-context N` another; the preset's cards: an RTX 3090, then `auto`, every other GPU), the faster cards with more
+layers, as far as each has the room at `--max-context`'s cells (without it, at the trained context; else each card's
+share in proportion to its free VRAM, for the longest context), the last with the embedding, the head and the drafter; a forward's rows go from card to
 card (`--layer-split N,N` sets the layers each takes), and a prompt's chunks overlap on the cards (each card runs the
 next chunk while the one after it runs this one): the 31B over two RTX 3090s reads a 78K-token prompt at 1,457 tok/s,
-737 a chunk at a time (BF16 experts still wait for the host at each layer). A split gives one card's numbers, but for
+737 a chunk at a time, and over an RTX 3090 and an RTX 5070 Ti, which takes half of the layers, at 1,420 (BF16 experts still wait for the host at each layer). A split gives one card's numbers, but for
 the rounding of the 26B-A4B's experts in prompts; spread so, the 31B's Q8_0 over three cards decoded 14% faster than
 with each card filled in turn. Where the cards do not hold the 26B-A4B at those
 cells, each of its layers keeps part of its experts in pinned RAM ([below](#experts-in-ram-on-gemma-4-and-mistral-5-nano)):
@@ -651,8 +653,8 @@ multi-query attention whose queries an indexer keeps to 2,048 cells, the others 
 file's header. lmstudio-community's MXFP4_MOE runs (46 GiB: MXFP4 experts, Q8_0 the rest, the MTP block in its second
 shard), its BF16 (the same experts, BF16 matrices), and the files of unsloth's, AtomicChat's and ggml-org's
 repositories from IQ1_S to UD-Q8_K_XL (with F32 or BF16 matrices among them). Its layers split over the fewest of the config's
-cards that hold them at the longest context they hold (the preset's cards: an RTX 3090, then `auto`), each card filled
-in turn, the last with the head; the embedding (0.8 GiB) stays in pinned RAM, a row a token read across the bus. A
+cards that hold them at the longest context they hold (the preset's cards: an RTX 3090, then `auto`), or its experts do
+(below); the last card takes the head; the embedding (0.8 GiB) stays in pinned RAM, a row a token read across the bus. A
 forward's rows go from card to card, and a prompt's chunks of 1,024 rows overlap on the cards (each card runs the next
 chunk while the one after it runs this one). The attention layers keep K, V and the indexer's keys, 10 KiB a token in
 FP16 (6.25 with `--kv q8_0`: K and V in llama.cpp's q8_0 rounding), the DeltaProduct layers a state of a fixed size: on three cards of 24, 24 and 16 GB, the last keeping 4 GiB free,
@@ -676,25 +678,27 @@ checkpoint (the DeltaProduct layers' states) at each 8,192 cells of a read, befo
 parts from the request before, and at a prompt's end, which a request that edits the next message continues from;
 a parked conversation keeps its cells on the cards as Gemma 4's do.
 
-`--expert-split 1` divides the model over the cards by its experts instead: the first card runs every layer's dense part
-(6 GiB of the MXFP4_MOE with the MTP block) and holds the context, and each layer's 512 experts lie over all the cards,
-which compute their shares at the same time. So the first card should be the fastest, with the widest PCIe link; the
-others exchange only the experts' small rows. With an RTX 5070 Ti (4 GiB kept free) before two RTX 3090s, against the
-layer split with the 3090s first, answers come 14-29% faster, a 2.2K-token prompt reads 37% faster, one of 16K tokens as
-fast and those of 63K and 126K tokens 6% slower, at 336,128 tokens of context instead of 237,056. On two cards
-(UD-IQ2_XXS), an RTX 5070 Ti before an RTX 3090 answers 5-13% faster and reads prompts of 16K and 63K tokens 17-19%
-faster than either order of the layer split. The cards have to hold every expert (none stays in RAM); `lamina check`
-shows their shares and the context.
+Where the cards hold every expert, the model is divided over them by its experts instead (`--expert-split 1` asks for
+it, `0` for whole layers a card): the fastest card, wherever it stands in `"gpu"`, runs every layer's dense part (6 GiB
+of the MXFP4_MOE with the MTP block) and holds the context, and each layer's 512 experts lie over all the cards, which
+compute their shares at the same time and exchange only the experts' small rows. Cards about as fast as the fastest
+share the dense parts evenly, so that a long prompt keeps all of them busy: the first one takes the last layers, the
+head and the MTP block. A card's speed is its CUDA cores times its highest clock, as the driver gives them; where it
+does not, or where the split by experts would shorten the context, the layers are split.
 
-`--layer-split` beside it gives the layers' dense parts to several cards, so that a long prompt keeps all of them busy:
-`20,20`, or `28,12,0` where the third card computes experts alone. The first card takes the last layers, the head and
-the MTP block, the cards after it the first layers in their order. Cards of one speed take even counts; a faster first
-card takes more, 70% on the three cards above. Two equal RTX 3090s at `20,20` read prompts of 16K and 63K tokens 36-45%
-faster than with every layer on the first card and 5-6% slower than in the layer split, and answer faster than either
-(steps 5-6% and 9-10% shorter). The three cards at `28,12,0` read those of 16K, 63K and 126K tokens 5%, 12% and 13% faster than with every
-layer on the RTX 5070 Ti, for steps of an answer 1-2% longer, about 0.1 s more on a prompt of 2K tokens and 208,384
-tokens of context: each card with layers takes buffers of its own. A split by experts is off by default: which one is
-the fastest depends on the cards.
+| Cards, file | Split | 16K prompt (t/s) | next 47K | a step of the answer after it (ms) |
+|---|---|---:|---:|---:|
+| RTX 5070 Ti and two RTX 3090s, MXFP4_MOE | layers | 6,230 | 5,985 | 14.2 |
+| | experts, dense parts on the 5070 Ti | 7,710 | 7,136 | 11.7 |
+| RTX 3090 and RTX 5070 Ti, UD-IQ2_XXS | layers | 4,796 | 4,608 | 12.3 |
+| | experts, dense parts on the 5070 Ti | 6,223 | 5,862 | 10.6 |
+| Two RTX 3090s, UD-IQ2_XXS | layers | 5,110 | 4,856 | 13.3 |
+| | experts, dense parts on both | 4,936 | 4,716 | 11.8 |
+
+On the three cards the split by experts also leaves a longer context (335,616 cells against 237,056 with drafts). On two
+equal cards it reads prompts 3-5% slower and answers 11% faster. `--layer-split` beside `--expert-split 1` sets the
+dense parts' layers a card, such as `20,20`, or `28,12,0` where the third card computes experts alone; each card with
+layers takes buffers of its own. `lamina check` shows the split, the shares and the context.
 
 ## Experts in RAM on Gemma 4 and Mistral 5 Nano
 

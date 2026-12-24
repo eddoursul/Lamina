@@ -10,6 +10,7 @@
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/family_layout.hpp"
 #include "lamina/core/gpu_select.hpp"
+#include "lamina/core/layer_split.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
@@ -87,12 +88,13 @@ uint64_t buffer_bytes_per_row(const Model& m) {
 /// The layer split: one stage on the current GPU without --second-gpu; with `split`, its layer counts; else the fewest
 /// of `devs`, in order, that hold the model: the layers in order, each stage taking what its GPU holds (its free VRAM
 /// less the engine's buffers at a `chunk`-token prompt chunk, 1.5 GiB and its reserve past kVramReserve (the desktop's
-/// share): a layer's tensors, the attention layers'
-/// K / V at `ctx` cells; the first stage's the embedding, the last's the head and the MTP block) but a layer for each
-/// later stage, and the last the rest. A model with experts that no split holds runs on the first GPU alone (hybrid).
-/// `ctx_auto` (--max-context auto): `ctx` becomes the file's trained context where the GPUs hold it, else the longest
-/// they do in steps of kCtxStep, one GPU's too (the hybrid mode: at most kCtxDefault; --layer-split: the trained one).
-/// `lora`: the adapters' bytes per block (the MTP block at n_layers), the head's at n_layers + 1.
+/// share): a layer's tensors, the attention layers' K / V at `ctx` cells; the first stage's the embedding, the last's
+/// the head and the MTP block) but a layer for each later stage, and the last the rest.  On those GPUs the layers are
+/// then shared by the GPUs' speeds, as far as each holds them (lamina/core/layer_split.hpp's timed_stages). A model
+/// with experts that no split holds runs on the first GPU alone (hybrid). `ctx_auto` (--max-context auto): `ctx`
+/// becomes the file's trained context where the GPUs hold it, else the longest they do in steps of kCtxStep, one GPU's
+/// too (the hybrid mode: at most kCtxDefault; --layer-split: the trained one). `lora`: the adapters' bytes per block
+/// (the MTP block at n_layers), the head's at n_layers + 1.
 bool plan_stages(Model& m, const lamina::GgufModel& gm, const std::vector<int>& devs, const std::vector<int>& split,
                  int& ctx, bool ctx_auto, int chunk, const std::vector<uint64_t>& lora, std::string& err) {
     const auto& g = m.g;
@@ -174,6 +176,21 @@ bool plan_stages(Model& m, const lamina::GgufModel& gm, const std::vector<int>& 
         for (size_t i = n; i < devs.size(); ++i) lamina::core::gpu_reset_unused(devs[i]);
         CK(cudaSetDevice(devs[0]));
     };
+    std::vector<double> speed;
+    for (const int d : devs) speed.push_back(lamina::core::gpu_speed(d));
+    // the first n GPUs' stages by their speeds at `c` cells, each within its `room`; none for one GPU, for speeds
+    // unknown, or where they do not hold the layers so
+    const auto by_speed = [&](size_t n, std::vector<uint64_t> room, int64_t c) {
+        std::vector<double> s(speed.begin(), speed.begin() + (std::ptrdiff_t) n);
+        if (n < 2 || !lamina::core::speeds_known(s)) return std::vector<size_t>{};
+        std::vector<uint64_t> layer(cost.begin(), cost.begin() + (std::ptrdiff_t) nl);
+        for (size_t l = 0; l < nl; ++l) layer[l] += kv[l] * (uint64_t) c;
+        room.resize(n);
+        room[0] = room[0] > embd ? room[0] - embd : 0;
+        const std::vector<int> ends =
+            lamina::core::timed_stages(layer, room, s, tail + kv[nl] * (uint64_t) c, (int) nl - 1);
+        return std::vector<size_t>(ends.begin(), ends.end());
+    };
     // the split at `c` cells: the fewest GPUs that hold the model (with a card's loan where as many still do), each
     // stage's end; false where none do (said in err)
     const auto split_at = [&](int64_t c, size_t& n_out, std::vector<size_t>& ends_out) {
@@ -210,6 +227,7 @@ bool plan_stages(Model& m, const lamina::GgufModel& gm, const std::vector<int>& 
                     ends.push_back(l);
                 }
                 if (ends.size() == n) {
+                    if (const std::vector<size_t> timed = by_speed(n, room, c); !timed.empty()) ends = timed;
                     n_out = n;
                     ends_out = std::move(ends);
                     return true;

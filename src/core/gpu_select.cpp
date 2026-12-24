@@ -61,13 +61,14 @@ GpuInfo info_of(int ordinal) {
 
 // NVML's entry points (platform/nvml.hpp), at the first use: whether a display is active on a GPU and
 // how many processes hold graphics contexts there, its PCIe link's generation now and at most (the lower of the
-// card's and its root port's), and its clock locks (null where the library has none).  Without NVML every handle is
-// null.
+// card's and its root port's), its cores and highest clocks, and its clock locks (null where the library has none).
+// Without NVML every handle is null.
 struct Nvml {
     using ByBus = int (*)(const char*, void**);
     using Get = int (*)(void*, int*);
     using GetU = int (*)(void*, unsigned*);
     using Procs = int (*)(void*, unsigned*, void*);
+    using Clock = int (*)(void*, int, unsigned*);
     using Lock = int (*)(void*, unsigned, unsigned);
     using Reset = int (*)(void*);
     using ErrorString = const char* (*)(int);
@@ -75,6 +76,8 @@ struct Nvml {
     Get display = nullptr;
     GetU gen = nullptr, max_gen = nullptr;
     Procs graphics = nullptr;
+    GetU cores = nullptr;
+    Clock max_clock = nullptr;
     Lock lock_graphics = nullptr, lock_memory = nullptr;
     Reset reset_graphics = nullptr, reset_memory = nullptr;
     ErrorString error = nullptr;
@@ -86,6 +89,8 @@ struct Nvml {
         gen = (GetU) sym("nvmlDeviceGetCurrPcieLinkGeneration");
         max_gen = (GetU) sym("nvmlDeviceGetMaxPcieLinkGeneration");
         graphics = (Procs) sym("nvmlDeviceGetGraphicsRunningProcesses_v3");
+        cores = (GetU) sym("nvmlDeviceGetNumGpuCores");
+        max_clock = (Clock) sym("nvmlDeviceGetMaxClockInfo");
         lock_graphics = (Lock) sym("nvmlDeviceSetGpuLockedClocks");
         lock_memory = (Lock) sym("nvmlDeviceSetMemoryLockedClocks");
         reset_graphics = (Reset) sym("nvmlDeviceResetGpuLockedClocks");
@@ -179,6 +184,19 @@ bool gpu_in_desktop_use(const std::string& bus_id, bool& known) {
     known = false;
     return desktop(Nvml::get().handle(bus_id), bus_id, known);
 }
+
+double gpu_speed(const std::string& bus_id) {
+    constexpr int kSmClock = 1;   // (NVML_CLOCK_SM)
+    const Nvml& n = Nvml::get();
+    void* const h = n.handle(bus_id);
+    unsigned cores = 0, mhz = 0;
+    if (h == nullptr || n.cores == nullptr || n.max_clock == nullptr || n.cores(h, &cores) != 0 ||
+        n.max_clock(h, kSmClock, &mhz) != 0)
+        return 0.0;
+    return (double) cores * (double) mhz;
+}
+
+double gpu_speed(int device) { return gpu_speed(info_of(device).bus_id); }
 
 bool gpu_shares_memory(int device) {
     static const bool emulate = [] {

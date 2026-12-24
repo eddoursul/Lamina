@@ -146,6 +146,7 @@ RamSplit split_bytes(const lamina::GgufModel& gm, const Model& m, const Placemen
         (g.full((int64_t) l) ? b.per_cell : b.weights)[l] += cell_bytes(g, (int64_t) l, m.kv_q8);
     const int rows = std::max(kMaxT, chunk);
     if (devs.size() > 1) b.last += split_embed_bytes(g, rows);
+    b.speed = where.speed;
     b.stream = where.ram_stream && !bf16_experts;   // (experts_gemm reads the host's bounds)
     b.buffers = [&m, rows, floats, bf16_experts](int64_t cells) {
         return Engine::card_bytes(m, rows, cells, floats, bf16_experts);
@@ -161,10 +162,10 @@ RamSplit split_bytes(const lamina::GgufModel& gm, const Model& m, const Placemen
 }
 
 /// The layer split (m.stage_dev, m.stage_end) by `where`: its layer counts, else the fewest of its GPUs that hold the
-/// model, each its share by its room (split_stages) at where.ctx's cells (kPlanCells where it names none).  Where they
-/// do not hold the 26B-A4B so, some of each layer's experts stay in RAM (RamSplit::fill_ram), room kept for prompt
-/// chunks of where.ram_chunk rows (m.chunk: the rows planned with).  E2B and E4B stay on one GPU (one_card), as a dense
-/// model on one GPU: the context what the card holds.
+/// model at where.ctx's cells (kPlanCells where it names none), each its share by its speed or its room (start_ends).
+/// Where they do not hold the 26B-A4B so, some of each layer's experts stay in RAM (RamSplit::fill_ram), room kept for
+/// prompt chunks of where.ram_chunk rows (m.chunk: the rows planned with).  E2B and E4B stay on one GPU (one_card), as
+/// a dense model on one GPU: the context what the card holds.
 bool plan_stages(const lamina::GgufModel& gm, Model& m, const Placement& where, uint64_t draft_bytes,
                  std::string& err) {
     const Geometry& g = m.g;
@@ -195,7 +196,7 @@ bool plan_stages(const lamina::GgufModel& gm, Model& m, const Placement& where, 
     RamSplit b = plan(where.chunk);
     if (!b.held.empty() && where.ram_chunk > where.chunk) b = plan(m.chunk = where.ram_chunk);
     for (int l = 0; l < nl; ++l) m.layers[(size_t) l].ex.on_card -= (int) b.in_ram((size_t) l);
-    std::vector<int> ends = b.ends_at(fixed, cells);
+    std::vector<int> ends = b.start_ends(fixed, cells, where.ctx > 0 ? where.ctx : g.n_ctx);
     if (ends.empty()) ends = fixed;   // (--layer-split's: the start says what it lacks)
     if (ends.empty() && devs.size() > 1) {
         err = "the GPUs do not hold the model at a context of " + std::to_string(cells) +

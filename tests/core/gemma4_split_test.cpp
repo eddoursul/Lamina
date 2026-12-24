@@ -1,10 +1,12 @@
 // tests/core/gemma4_split_test.cpp - Gemma 4's layer split over GPUs (lamina/gemma4/split.hpp): the fewest cards that
-// hold the layers, each card's bytes in proportion to its room, the drafter's layers on the last card, and on random
-// layers and rooms the spread within every card's room on fill_stages' cards; the rings, cells, one-card rule and
+// hold the layers, each card's bytes in proportion to its room or its layers to its speed, the drafter's layers on the
+// last card, and on random layers and rooms the spread within every card's room on fill_stages' cards; the rings,
+// cells, one-card rule and
 // --layer-split counts both plans size it by; the longest context a split holds (lamina/core/layer_split.hpp's
 // most_cells, NemoChonk's plan); the MoE layers' experts a plan keeps in RAM (RamSplit, both paths').  CPU only.
 #include "lamina/gemma4/split.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <random>
@@ -33,6 +35,13 @@ bool fits(const Ends& ends, const Bytes& cost, const Bytes& room, uint64_t last,
     return lo == (int) cost.size() && (ends.size() < 2 || last_start <= last_from);
 }
 
+/// The slowest stage's time: its layers over its card's speed
+double slowest(const Ends& ends, const std::vector<double>& speed) {
+    double most = 0;
+    for (size_t i = 0; i < ends.size(); ++i) most = std::max(most, (ends[i] - (i == 0 ? 0 : ends[i - 1])) / speed[i]);
+    return most;
+}
+
 }   // namespace
 
 int main() {
@@ -52,6 +61,36 @@ int main() {
     check(split_stages(ten, {4, 4}, 0, 9).empty() && fill_stages(ten, {4, 4}, 0, 9).empty(),
           "cards that do not hold the layers: none");
     check(split_stages(ten, {0, 12}, 0, 9).empty(), "a first card that holds no layer: none");
+
+    // the shares by the cards' speeds
+    using lamina::core::timed_stages;
+    const Bytes sixty(60, 1), roomy = {100, 100};
+    check(timed_stages(sixty, roomy, {1, 1}, 0, 59) == Ends({30, 60}), "speeds: half each on equal cards");
+    check(timed_stages(sixty, roomy, {1, 1.26}, 0, 59) == Ends({26, 60}) &&
+              timed_stages(sixty, roomy, {1.26, 1}, 0, 59) == Ends({34, 60}),
+          "speeds: the faster card more layers, first or last");
+    check(timed_stages(sixty, {100, 20}, {1, 4}, 2, 59) == Ends({42, 60}), "speeds: no more than a card's room");
+    check(timed_stages(sixty, roomy, {8, 1}, 0, 40) == Ends({40, 60}), "speeds: the drafter's layers on the last card");
+    check(timed_stages(ten, {4, 4}, {1, 1}, 0, 9).empty() && timed_stages(ten, {0, 12}, {1, 1}, 0, 9).empty(),
+          "speeds: cards that do not hold the layers: none");
+    check(timed_stages(sixty, {100, 100, 100}, {1, 1, 2}, 0, 59) == Ends({15, 30, 60}), "speeds: three cards");
+    {   // a start: ten layers of 10, a cell of a byte each, on cards of 80 and 60 and a third it does not need
+        lamina::core::RamSplit b;
+        b.weights.assign(10, 10);
+        b.per_cell.assign(10, 1);
+        b.experts.assign(10, 0);
+        b.last_from = 9;
+        b.buffers = [](int64_t) { return (uint64_t) 0; };
+        b.room = {80, 60, 60};
+        check(b.start_ends({}, 0, 0) == Ends({6, 10}), "a start: the shares by room where a speed is unknown");
+        b.speed = {1, 1, 1};
+        check(b.start_ends({}, 0, 0) == Ends({5, 10}), "a start: by the speeds, on as many cards");
+        check(b.start_ends({}, 0, 2) == Ends({5, 10}) && b.start_ends({}, 0, 3) == Ends({6, 10}),
+              "a start: ... while they hold the longest context it may take");
+        check(b.start_ends({7, 10}, 0, 0) == Ends({7, 10}), "a start: --layer-split's counts as given");
+        b.speed[1] = 0;
+        check(b.start_ends({}, 0, 0) == Ends({6, 10}), "a start: one speed unknown");
+    }
 
     // the facts both plans size a split by: six layers, a full one in three, 2 K/V heads of 256 (full) and 128 wide
     lamina::gemma4::Geometry g;
@@ -91,7 +130,7 @@ int main() {
     // random layers and rooms: the spread on fill_stages' cards, within each card's room
     std::mt19937 rng(7);
     int spread = 0, cases = 0;
-    bool same_cards = true, within = true;
+    bool same_cards = true, within = true, no_slower = true;
     for (int k = 0; k < 20000; ++k) {
         const int nl = 2 + (int) (rng() % 40), cards = 1 + (int) (rng() % 4);
         Bytes cost((size_t) nl), room((size_t) cards);
@@ -109,10 +148,17 @@ int main() {
         spread += ends != filled;
         same_cards = same_cards && ends.size() == filled.size();
         within = within && fits(filled, cost, room, last, last_from) && fits(ends, cost, room, last, last_from);
+        std::vector<double> speed;
+        for (size_t i = 0; i < filled.size(); ++i) speed.push_back(1 + (double) (rng() % 30) / 10);
+        const Bytes used(room.begin(), room.begin() + (std::ptrdiff_t) filled.size());
+        const Ends timed = timed_stages(cost, used, speed, last, last_from);
+        within = within && fits(timed, cost, used, last, last_from);
+        no_slower = no_slower && slowest(timed, speed) <= slowest(ends, speed) + 1e-9;
     }
     std::printf("random: %d splits, %d spread past fill_stages' ends\n", cases, spread);
     check(same_cards, "random: split_stages on fill_stages' cards, none where it finds none");
     check(within, "random: every card within its room, the drafter's layers on the last");
+    check(no_slower, "random: the slowest stage by the speeds no slower than by the rooms");
     // the engine's sizing: a prompt chunk's rows doubled while every card holds them, the context in whole chunks
     {
         const auto bytes = [](int t) { return (uint64_t) t * 100; };

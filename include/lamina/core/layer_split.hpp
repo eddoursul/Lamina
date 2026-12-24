@@ -1,12 +1,14 @@
 // include/lamina/core/layer_split.hpp - a model's layers split over GPUs, for the engine paths that hold every weight
-// but some routed experts in VRAM (Gemma 4, NemoChonk): the fewest cards that hold the layers, each card's share in
-// proportion to its room, --layer-split's counts, the experts each layer keeps on its card, the context every card
-// holds and a prompt chunk's rows.  Header-only and GPU-free (the engines' plans and lamina check's share it).
+// but some routed experts in VRAM (Gemma 4, NemoChonk): the fewest cards that hold the layers, each card's share by its
+// speed or in proportion to its room, --layer-split's counts, the experts each layer keeps on its card, the context
+// every card holds and a prompt chunk's rows.  Header-only and GPU-free (the engines' plans and lamina check's share
+// it, the qwen35 path the shares by speed).
 #pragma once
 
 #include "lamina/core/expert_store.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -14,18 +16,27 @@
 
 namespace lamina::core {
 
+/// What a MoE model divides over its GPUs (--expert-split): its layers (0), each layer's experts (1), or whichever the
+/// plan finds the faster (auto)
+enum class SplitBy { Layers, Experts, Auto };
+inline SplitBy split_by(const std::string& flag) {
+    return flag.empty() || flag == "auto" ? SplitBy::Auto : flag == "0" ? SplitBy::Layers : SplitBy::Experts;
+}
+
 /// Where a model's layers go: the GPUs a layer split may take, in order (the first the current one), the layers each
 /// takes (empty: the fewest that hold the model, each its share), the VRAM each leaves free (one a GPU), and the
 /// context's cells and a prompt chunk's rows the plan keeps room for: `ram_chunk` where experts stay in RAM (they cross
-/// their cards' links once a chunk, so that its rows are worth more than the experts their buffers displace)
+/// their cards' links once a chunk, so that its rows are worth more than the experts their buffers displace),
+/// `expert_chunk` in a split by experts (core/expert_split.hpp)
 struct Placement {
     std::vector<int> devs;
     std::vector<int> split;
     std::vector<uint64_t> reserve;
+    std::vector<double> speed;   // (gpu_speed; one a GPU)
     int64_t ctx = 0;
-    int chunk = 0, ram_chunk = 0;
-    bool ram_stream = true;      // (RamSplit::stream)
-    bool expert_split = false;   // the experts over the GPUs in place of the layers (core/expert_split.hpp)
+    int chunk = 0, ram_chunk = 0, expert_chunk = 0;
+    bool ram_stream = true;   // (RamSplit::stream)
+    SplitBy by = SplitBy::Layers;
 };
 
 /// A layer split as placed: each stage's GPU and the layer after its last, in order (one GPU: one stage)
@@ -139,6 +150,43 @@ inline std::vector<int> fill_stages(const std::vector<uint64_t>& cost, const std
     return {};
 }
 
+/// Whether every card's speed is known
+inline bool speeds_known(const std::vector<double>& speed) {
+    return !speed.empty() && std::all_of(speed.begin(), speed.end(), [](double s) { return s > 0; });
+}
+
+/// The stages' ends over all of the cards that share the layers by the cards' speeds: a prompt's chunks run on the
+/// cards at the same time, so it takes as long as its slowest stage, and a stage as long as its layers over its
+/// card's `speed`.  `cost`, `room`, `last` and `last_from` as fill_stages'.  Empty: the cards do not hold the layers.
+/// (Gemma 4 31B on an RTX 3090 and an RTX 5070 Ti read 78K tokens in 54.6 s so, in 70.9 s with split_stages' shares.)
+inline std::vector<int> timed_stages(const std::vector<uint64_t>& cost, const std::vector<uint64_t>& room,
+                                     const std::vector<double>& speed, uint64_t last, int last_from) {
+    const int nl = (int) cost.size(), n = (int) room.size();
+    const int last_start = std::min(last_from, nl - 1);
+    // the stages with none slower than `time`, each card before the last taking the most layers it may
+    const auto within = [&](double time) {
+        std::vector<int> ends;
+        int l = 0;
+        for (int i = 0; i < n; ++i) {
+            const bool end = i + 1 == n;
+            const int first = l, most = end ? nl : last_start - (n - 2 - i);
+            for (uint64_t used = end ? last : 0; l < most && used + cost[(size_t) l] <= room[(size_t) i] &&
+                                                 (double) (l + 1 - first) <= time * speed[(size_t) i];
+                 ++l)
+                used += cost[(size_t) l];
+            if (l == first) return std::vector<int>{};
+            ends.push_back(l);
+        }
+        return l == nl ? ends : std::vector<int>{};
+    };
+    std::vector<double> times;   // a stage's possible ones
+    for (const double s : speed)
+        for (int k = 1; k <= nl; ++k) times.push_back(std::nextafter((double) k / s, HUGE_VAL));
+    std::sort(times.begin(), times.end());
+    const auto it = std::partition_point(times.begin(), times.end(), [&](double t) { return within(t).empty(); });
+    return it == times.end() ? std::vector<int>{} : within(*it);
+}
+
 /// fill_stages' cards, each card's bytes (the last's `last` among them) in proportion to its room, a layer on the card
 /// where most of it falls; fill_stages' ends where the layers' sizes do not allow it
 inline std::vector<int> split_stages(const std::vector<uint64_t>& cost, const std::vector<uint64_t>& room,
@@ -182,6 +230,7 @@ inline std::vector<int> split_stages(const std::vector<uint64_t>& cost, const st
 /// its widest such layer's blob)
 struct RamSplit {
     std::vector<uint64_t> weights, per_cell, experts, room;
+    std::vector<double> speed;   // (the cards': gpu_speed)
     uint64_t last = 0, last_cell = 0;
     int64_t n_expert = 1;
     int last_from = 0;
@@ -240,6 +289,19 @@ struct RamSplit {
         const std::vector<int>& set = placed.empty() ? fixed : placed;
         if (set.empty()) return split_at(cells);
         return overflow(set, cells) < 0 ? set : std::vector<int>{};
+    }
+    /// The stages a start at `cells` runs: ends_at's, or on as many cards those that share the layers by the cards'
+    /// speeds, where every expert is on a card and they hold the context at its `most` cells too (--max-context's, else
+    /// the trained one: the shares by room leave the longest context)
+    std::vector<int> start_ends(const std::vector<int>& fixed, int64_t cells, int64_t most) const {
+        const std::vector<int> ends = ends_at(fixed, cells);
+        const size_t n = ends.size();
+        if (n < 2 || !fixed.empty() || !held.empty() || !speeds_known(speed)) return ends;
+        std::vector<uint64_t> r = room_at(most);
+        r.resize(n);
+        const std::vector<int> timed = timed_stages(
+            cost_at(most), r, {speed.begin(), speed.begin() + (std::ptrdiff_t) n}, last_at(most), last_from);
+        return timed.empty() ? ends : timed;
     }
     /// Experts in RAM where the cards do not hold every one at `cells` (a text uses a layer's experts so unevenly that
     /// a layer with most of them on its card reads few from RAM: every layer keeps some): the most every MoE layer can
