@@ -29,7 +29,7 @@ measurements predate; the Gyro-L section's runs of 2026-12-24 use it.
   0.8-1.4x).
 - [Gyro-L](#gyro-l-and-the-three-files-at-one-build), Agention's trellis file in Huihui's abliterated build, which Lamina runs on every
   path: on fixed text at one build it generates 9-21% slower than IQ3_S and 1-19% faster than UD-Q4_K_XL, reads long prompts
-  3-9% slower than IQ3_S, and takes IQ3_S's RAM. On human text, in Lamina, it stands closer to UD-Q4_K_XL than IQ3_S does.
+  3-7% slower than IQ3_S, and takes IQ3_S's RAM. On human text, in Lamina, it stands closer to UD-Q4_K_XL than IQ3_S does.
 - [Qwen3.6-35B-A3B](#qwen36-35b-a3b), its layers split over both GPUs: generation 33-61% faster than llama.cpp's
   with both GPUs (edits 2.5x as fast), prompts 49-86% faster; sampled at its config's settings 1-7% slower than greedy.
   [Qwen3.8-27B](#qwen38-27b) (UD-Q6_K_M, the full context on both GPUs): Lamina writes code 56% faster than llama.cpp,
@@ -163,30 +163,29 @@ Agention's Gyro-L in Huihui's abliterated build: 108 GB in one file, experts 45.
 block-Hadamard basis, dense tensors in Q8_0, a 54 GB Q8_0 n-gram table. Mainline llama.cpp cannot read it (Agention's fork can). The
 same requests as above on 2026-12-24, at one build (dbd0c2c99) with the development PC's configs and all three GPUs, the other RTX 3090
 a third tier, one run each. The other tables' Lamina columns were measured with two GPUs at an older build. Gyro-L's config has K and
-V in 8 bits and the default head split, without `--prompt-shift`, and reads through the file cache: 9,232 slots on the 3090 while the
-context is short, 7,070 on the 5070 Ti, 12,114 on the other 3090.
+V in 8 bits and the default head split, without `--prompt-shift`: 9,232 slots on the 3090 while the context is short, 7,070 on the
+5070 Ti, 12,114 on the other 3090. Its table's direct reads empty the OS file cache of its one file under Windows, so the engine reads
+its experts from the drive at every start.
 
 <!-- matrix:api-files -->
 | | Gyro-L | IQ3_S | UD-Q4_K_XL |
 |---|---|---|---|
-| Prompt, 16K tokens (t/s) | 3720 | 3840 | 3995 |
-| Prompt, 32K tokens (t/s) | 4367 | 4808 | 4754 |
-| Prompt, 64K tokens (t/s) | 5433 | 5746 | 5418 |
-| Prompt, 128K tokens (t/s) | 5732 | 6112 | 5770 |
-| Generation: code, 28-token prompt (t/s) | 141.4 | 223.6 | 177.9 |
-| Generation: thinking, 3,000 tokens | 140.7 | 172.6 | 151.3 |
-| Generation: edit, the prompt's file returned (2.4K tokens) | 293.7 | 354.9 | 240.5 |
-| Generation after the 16K prompt | 167.8 | 204.2 | 168.4 |
-| Generation after the 32K prompt | 156.7 | 195.1 | 160.1 |
-| Generation after the 64K prompt | 141.9 | 182.9 | 153.4 |
-| Generation after the 128K prompt | 138.0 | 162.8 | 145.0 |
+| Prompt, 16K tokens (t/s) | 3734 | 3840 | 3995 |
+| Prompt, 32K tokens (t/s) | 4456 | 4808 | 4754 |
+| Prompt, 64K tokens (t/s) | 5470 | 5746 | 5418 |
+| Prompt, 128K tokens (t/s) | 5788 | 6112 | 5770 |
+| Generation: code, 28-token prompt (t/s) | 195.9 | 223.6 | 177.9 |
+| Generation: thinking, 3,000 tokens | 142.5 | 172.6 | 151.3 |
+| Generation: edit, the prompt's file returned (2.4K tokens) | 294.7 | 354.9 | 240.5 |
+| Generation after the 16K prompt | 171.7 | 204.2 | 168.4 |
+| Generation after the 32K prompt | 159.9 | 195.1 | 160.1 |
+| Generation after the 64K prompt | 148.0 | 182.9 | 153.4 |
+| Generation after the 128K prompt | 144.3 | 162.8 | 145.0 |
 | Follow-up turn after the 16K prompt: new tokens, prompt time | 34 in 0.11 s | 34 in 0.09 s | 34 in 0.10 s |
-| Start to the API, the model file cached (s) | 25 | 15 | 31 |
+| Start to the API, the model file cached (s) | 20 | 15 | 31 |
 | VRAM taken: 3090 / 5070 Ti / other 3090 (GiB) | 22.5 / 13.4 / 22.4 | 22.5 / 13.4 / 22.5 | 22.5 / 13.4 / 19.2 |
 | RAM taken (GB) | 53 | 54 | 82 |
 <!-- /matrix:api-files -->
-
-The code request is the first after a start. Sent again later, it runs at 192-198 t/s on Gyro-L and 235-236 on IQ3_S.
 
 Generation on fixed text, the same build, two runs averaged:
 
