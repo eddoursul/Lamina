@@ -22,6 +22,7 @@
 #include <utility>
 
 #include "nemochonk_fa.cuh"
+#include "nemochonk_gdp.cuh"
 #include "nemochonk_kernels.cuh"
 
 namespace lamina::nemochonk {
@@ -43,6 +44,7 @@ void Engine::kernels_setup(int n_embd) {
                             (int) sizeof(nck::FaSmem<false>)));
     CK(cudaFuncSetAttribute(nck::k_attn<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                             (int) sizeof(nck::FaSmem<true>)));
+    CK(cudaFuncSetAttribute(nck::k_gdp_chunk, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(nck::GcSmem)));
 }
 
 int Engine::score_grid(int64_t cells) {
@@ -133,13 +135,21 @@ void Engine::deltaproduct(size_t li, int T) {
     const GdpState& s = states[li];
     const nck::ConvIn in{w.q, w.k, w.v, L.wq.n_out, L.wk.n_out, L.wv.n_out};
     const int C = (int) g.ssm_channels();
-    const int per = T > kMaxT ? nck::kConvRows : 1;
-    nck::k_gdp_conv<<<dim3(nck::blocks(C, nck::kConvThreads), nck::blocks(T, per)), nck::kConvThreads, 0, st>>>(
-        in, L.conv, s.conv, w.mix, lamina::nemochonk::kL2Eps, T, per);
+    const auto convolve = [&](auto rows) {
+        constexpr int R = decltype(rows)::value;
+        nck::k_gdp_conv<R><<<dim3(nck::blocks(C, nck::kSsmState), nck::blocks(T, R)), nck::kSsmState, 0, st>>>(
+            in, L.conv, s.conv, w.mix, lamina::nemochonk::kL2Eps, T);
+    };
+    if (T <= kMaxT) convolve(std::integral_constant<int, 1>{});
+    else convolve(std::integral_constant<int, nck::kConvRows>{});
     if (!verifying) nck::k_gdp_conv_state<<<nck::blocks(C), nck::kThreads, 0, st>>>(in, s.conv, T);
     const nck::GdpGates gates{w.a, w.b, L.dt_b, L.ssm_a, g.decay_min};
-    nck::k_gdp_scan<<<dim3(H, nck::kSsmV / nck::kGdpCols), nck::kGdpScanThreads, 0, st>>>(s.s, w.mix, C, gates, H, gy,
-                                                                                          T, !verifying);
+    if (T <= kMaxT)
+        nck::k_gdp_scan<<<dim3(H, nck::kSsmV / nck::kGdpCols), nck::kGdpScanThreads, 0, st>>>(s.s, w.mix, C, gates, H,
+                                                                                              gy, T, !verifying);
+    else
+        nck::k_gdp_chunk<<<dim3(H, nck::kSsmV / nck::kGcCols), nck::kGcThreads, sizeof(nck::GcSmem), st>>>(
+            s.s, w.mix, C, gates, H, gy, T);
     nck::k_gdp_norm<<<dim3(H, T), nck::kSsmV, 0, st>>>(gy, gz, L.ssm_norm, g.eps, H);
     check("deltaproduct");
     quant(gy, (int) g.ssm_inner, T);

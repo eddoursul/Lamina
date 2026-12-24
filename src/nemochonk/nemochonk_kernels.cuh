@@ -241,63 +241,67 @@ struct ConvIn {
     const float *q, *k, *v;
     int nq, nk, nv;
     __device__ __forceinline__ int channels() const { return nq + nk + nv; }
-    __device__ __forceinline__ float at(int t, int c) const {
-        if (c < nq) return q[(size_t) t * nq + c];
-        c -= nq;
-        if (c < nk) return k[(size_t) t * nk + c];
-        return v[(size_t) t * nv + (c - nk)];
+    /// Channel c's value of the forward's first row, and the values from a row to the next
+    __device__ __forceinline__ const float* column(int c, int& stride) const {
+        stride = c < nq ? nq : c < nq + nk ? nk : nv;
+        return c < nq ? q + c : c < nq + nk ? k + (c - nq) : v + (c - nq - nk);
     }
 };
 
 constexpr int kSteps = (int) lamina::nemochonk::kHouseholder;
 constexpr int kGdpVecs = 1 + kSteps;               // a token's head: q, then the steps' k
 constexpr float kQkScale = 0.08838834764831845f;   // 1 / sqrt(kSsmState)
-constexpr int kConvThreads = 2 * kSsmState;        // k_gdp_conv's block: two vectors' channels
-constexpr int kConvRows = 16;                      // ... and a prompt chunk's rows
+constexpr int kConvRows = 16;                      // k_gdp_conv's rows a block in a prompt chunk
 constexpr float kSoftplusLinear = 20.f;            // softplus(x) = x from here (ggml's)
 
 /// y[t][c] = silu(sum_j taps[c][j] x[t - 3 + j][c]), the rows before the first from `state` (ggml_ssm_conv's sum);
-/// q's and the k's vectors (the first nq + nk channels, kSsmState each: a block's halves) L2-normed (llama.cpp's
-/// build_gdn_l2_norm: an RMS norm of eps / 128, then 1 / sqrt(128)).  A block takes `per` rows of its channels, a
-/// thread keeping the kConvTail rows before in registers: grid (blocks(C, kConvThreads), ceil(T / per)).
-__global__ void __launch_bounds__(kConvThreads) k_gdp_conv(ConvIn in, const float* taps, const float* state, float* y,
-                                                           float eps, int T, int per) {
+/// q's and the k's vectors (the first nq + nk channels, kSsmState each) L2-normed (llama.cpp's build_gdn_l2_norm: an
+/// RMS norm of eps / 128, then 1 / sqrt(128)).  A block takes R rows of kSsmState channels, loaded together: grid
+/// (blocks(C, kSsmState), ceil(T / R)).
+template <int R>
+__global__ void __launch_bounds__(kSsmState) k_gdp_conv(ConvIn in, const float* taps, const float* state, float* y,
+                                                        float eps, int T) {
     constexpr int kWarps = kSsmState / 32;
-    __shared__ float part[kConvThreads / 32];
-    const int C = in.channels(), tid = threadIdx.x, c = blockIdx.x * kConvThreads + tid;
-    const int half = tid / kSsmState, first = blockIdx.x * kConvThreads + half * kSsmState;
-    const bool here = c < C, normed = first < in.nq + in.nk;   // (a whole half: nq and nk are multiples of kSsmState)
-    const auto at = [&](int r) { return r >= 0 ? in.at(r, c) : state[(size_t) (kConvTail + r) * C + c]; };
-    const int t0 = blockIdx.y * per, t1 = min(T, t0 + per);
-    float x[kConvTaps] = {}, w[kConvTaps] = {};
-    if (here) {
+    __shared__ float part[kWarps][R];
+    const int C = in.channels(), c = blockIdx.x * kSsmState + threadIdx.x, t0 = blockIdx.y * R;
+    const bool here = c < C, normed = blockIdx.x * kSsmState < in.nq + in.nk;   // (nq and nk: whole blocks)
+    int stride;
+    const float* from = in.column(c, stride);
+    float x[R + kConvTail], w[kConvTaps] = {}, s[R];
+#pragma unroll
+    for (int i = 0; i < R + kConvTail; ++i) {
+        const int r = t0 - kConvTail + i;
+        const float* at = r >= 0 ? from + (size_t) r * stride : state + (size_t) (kConvTail + r) * C + c;
+        x[i] = here && r < T ? *at : 0.f;
+    }
+    if (here)
 #pragma unroll
         for (int j = 0; j < kConvTaps; ++j) w[j] = taps[(size_t) c * kConvTaps + j];
 #pragma unroll
-        for (int j = 0; j < kConvTail; ++j) x[j + 1] = at(t0 - kConvTail + j);
+    for (int i = 0; i < R; ++i) {
+        float v = 0.f;
+#pragma unroll
+        for (int j = 0; j < kConvTaps; ++j) v += x[i + j] * w[j];
+        s[i] = silu_fast(v);
     }
-    for (int t = t0; t < t1; ++t) {
-        float s = 0.f;
-        if (here) {
+    if (normed) {
 #pragma unroll
-            for (int j = 0; j < kConvTail; ++j) x[j] = x[j + 1];
-            x[kConvTail] = at(t);
-#pragma unroll
-            for (int j = 0; j < kConvTaps; ++j) s += x[j] * w[j];
-            s = silu_fast(s);
+        for (int i = 0; i < R; ++i) {
+            const float sum = warp_sum(s[i] * s[i]);
+            if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5][i] = sum;
         }
-        if (normed) {
-            const float sum = warp_sum(s * s);
-            if ((tid & 31) == 0) part[tid >> 5] = sum;
-            lamina::kernels::bar_sync(1 + half, kSsmState);   // (the half's warps alone)
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
             float ss = 0.f;
 #pragma unroll
-            for (int i = 0; i < kWarps; ++i) ss += part[half * kWarps + i];
-            lamina::kernels::bar_sync(1 + half, kSsmState);   // (read before the next row's)
-            s *= rsqrtf(ss / (float) kSsmState + eps / (float) kSsmState) * kQkScale;
+            for (int j = 0; j < kWarps; ++j) ss += part[j][i];
+            s[i] *= rsqrtf(ss / (float) kSsmState + eps / (float) kSsmState) * kQkScale;
         }
-        if (here) y[(size_t) t * C + c] = s;
     }
+#pragma unroll
+    for (int i = 0; i < R; ++i)
+        if (here && t0 + i < T) y[(size_t) (t0 + i) * C + c] = s[i];
 }
 
 /// The conv state after T rows: the last kConvTail rows of [state; x] (a thread a channel)
@@ -305,11 +309,13 @@ __global__ void k_gdp_conv_state(ConvIn in, float* state, int T) {
     const int C = in.channels();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
+    int stride;
+    const float* from = in.column(c, stride);
     float v[kConvTail];
 #pragma unroll
     for (int i = 0; i < kConvTail; ++i) {
         const int r = T - kConvTail + i;
-        v[i] = r >= 0 ? in.at(r, c) : state[(size_t) (kConvTail + r) * C + c];
+        v[i] = r >= 0 ? from[(size_t) r * stride] : state[(size_t) (kConvTail + r) * C + c];
     }
 #pragma unroll
     for (int i = 0; i < kConvTail; ++i) state[(size_t) i * C + c] = v[i];
@@ -334,6 +340,12 @@ __device__ __forceinline__ float half_warp_sum(float v) {
 struct GdpGates {
     const float *alpha, *beta, *dt_b, *a;
     float decay_min;   // < 0: the log decay clamped to [decay_min, 0]
+    /// Head h's log decay softplus(x + dt_b) a, x its `alpha`
+    __device__ __forceinline__ float log_decay(float x, int h) const {
+        x += dt_b[h];
+        const float lg = (x > kSoftplusLinear ? x : log1pf(__expf(x))) * a[h];
+        return decay_min < 0.f ? fminf(fmaxf(lg, decay_min), 0.f) : lg;
+    }
 };
 
 /// The recurrence over T tokens of `mixed` (k_gdp_conv's: q and the k normed), kGdpCols columns of a head's state
@@ -378,10 +390,7 @@ __global__ void __launch_bounds__(kGdpScanThreads) k_gdp_scan(float* S, const fl
             v[st] = m[nq + nk + (size_t) (st * H + h) * kSsmV + col];
             b[st] = sigmoid_fast(gt.beta[(size_t) t * kSteps * H + st * H + h]);
         }
-        const float x = gt.alpha[(size_t) t * H + h] + gt.dt_b[h];
-        float lg = (x > kSoftplusLinear ? x : log1pf(__expf(x))) * gt.a[h];
-        if (gt.decay_min < 0.f) lg = fminf(fmaxf(lg, gt.decay_min), 0.f);
-        const float g = __expf(lg);
+        const float g = __expf(gt.log_decay(gt.alpha[(size_t) t * H + h], h));
         if (t + 1 < T) load(t + 1);
         __syncthreads();   // (buffer par written; its reads two tokens ago done before the last barrier)
 #pragma unroll

@@ -682,6 +682,9 @@ if(LAMINA_ENABLE_CUDA)
   # NemoChonk's attention on the tensor cores against FP64 (synthetic cells).
   lamina_kernel_test(nemochonk_attn_parity tests/kernels/nemochonk_attn_parity.cu)
   set_tests_properties(nemochonk_attn_parity PROPERTIES SKIP_RETURN_CODE 77)
+  # NemoChonk's DeltaProduct against FP64: a window's and a chunk's kernels (synthetic rows).
+  lamina_kernel_test(nemochonk_deltaproduct_parity tests/kernels/nemochonk_deltaproduct_parity.cu)
+  set_tests_properties(nemochonk_deltaproduct_parity PROPERTIES SKIP_RETURN_CODE 77)
   # NemoChonk's hyper-connection writes and reads against FP64 (synthetic rows).
   lamina_kernel_test(nemochonk_hc_parity tests/kernels/nemochonk_hc_parity.cu)
   set_tests_properties(nemochonk_hc_parity PROPERTIES SKIP_RETURN_CODE 77)
