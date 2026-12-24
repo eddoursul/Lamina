@@ -4,6 +4,7 @@
 #include "lamina/platform/notice.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -11,8 +12,11 @@
 #include <exception>
 #include <mutex>
 #include <set>
+#include <span>
 #include <thread>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace lamina::ngram {
 
@@ -109,14 +113,36 @@ struct Job {
     uint64_t offset = 0;   // aligned file offset
     uint32_t length = 0;   // PAGE or 2 * PAGE (a row that straddles a page boundary)
     uint32_t ticket = 0;
-    std::vector<Use> uses;
+    uint32_t use0 = 0, use1 = 0;   // its rows, of the ticket's
     double issued_us = 0;
     bool keepalive = false;   // no rows and no ticket: it only keeps the SSD awake (`set_keepalive`)
 };
 
 struct TicketState {
-    uint32_t pending = 0;   // jobs not yet completed
+    uint32_t pending = 0;    // jobs not yet completed
+    std::vector<Use> uses;   // the rows read, by job
 };
+
+/// Sorts keys whose low 32 bits are ascending by their high ones, which are below 2^bits: a stable radix sort, 11 bits
+/// a pass (a prompt chunk's quarter of a million)
+void sort_by_page(std::vector<uint64_t>& keys, int bits) {
+    constexpr int kDigit = 11;
+    constexpr size_t kFew = 4096;   // fewer: the passes' counts cost more than the comparisons
+    if (keys.size() < kFew) {
+        std::sort(keys.begin(), keys.end());
+        return;
+    }
+    std::vector<uint64_t> to(keys.size());
+    for (int shift = 32; shift < 32 + bits; shift += kDigit) {
+        const auto digit = [shift](uint64_t k) { return (size_t) (k >> shift) & ((1u << kDigit) - 1); };
+        std::vector<uint32_t> at((size_t) 1 << kDigit);
+        for (const uint64_t k : keys) ++at[digit(k)];
+        uint32_t sum = 0;
+        for (uint32_t& n : at) sum += std::exchange(n, sum);
+        for (const uint64_t k : keys) to[at[digit(k)]++] = k;
+        keys.swap(to);
+    }
+}
 
 }   // namespace
 
@@ -190,7 +216,6 @@ struct PleReader::Impl {
                     free_slots.push_back(s);
                     continue;
                 }
-                j.uses.clear();
                 auto it = tickets.find(j.ticket);
                 if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
                 free_slots.push_back(s);
@@ -248,7 +273,6 @@ struct PleReader::Impl {
         if (!c.ok) {
             error = "PleReader: a table read failed";
             cancel_queued();
-            j.uses.clear();
             auto it = tickets.find(j.ticket);
             if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
             free_slots.push_back(s);
@@ -257,24 +281,24 @@ struct PleReader::Impl {
         record_latency(now_us() - j.issued_us);
         stats.bytes += c.bytes;
         const uint8_t* buf = slot_buf(s);
-        for (const Use& u : j.uses) {
+        const auto it = tickets.find(j.ticket);
+        const std::span<const Use> uses = it == tickets.end()
+                                              ? std::span<const Use>{}
+                                              : std::span<const Use>(it->second.uses).subspan(j.use0, j.use1 - j.use0);
+        for (const Use& u : uses) {
             if (u.in_page + row_bytes > c.bytes) {
                 error = "PleReader: short read inside the table";
                 cancel_queued();
-                j.uses.clear();
-                auto it = tickets.find(j.ticket);
                 if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
                 free_slots.push_back(s);
                 return false;
             }
         }
-        for (const Use& u : j.uses) {
+        for (const Use& u : uses) {
             std::memcpy(u.dst, buf + u.in_page, row_bytes);
             cache.insert(u.row, buf + u.in_page);
         }
-        auto it = tickets.find(j.ticket);
         if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
-        j.uses.clear();
         free_slots.push_back(s);
         return error.empty() ? pump() : true;
     }
@@ -486,45 +510,45 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     if (!m.file.is_open() && m.error.empty()) m.error = "PleReader: not open";
     // a failed reader queues nothing more (its worker no longer submits): collect reports the error at once
     if (!m.error.empty()) return Ticket{id};
-    std::unordered_map<uint64_t, size_t> by_page;   // aligned offset -> index in `jobs`
-    std::vector<Job> jobs;
+    // the rows to read by their pages (from the table's first, below 2^32: a row is at most a page), then their places
+    // in the request
+    const uint32_t rb = m.row_bytes;
+    const uint64_t page0 = m.table_offset / PAGE;
+    const auto page_of = [&](uint32_t row) { return (m.table_offset + (uint64_t) row * rb) / PAGE - page0; };
+    std::vector<uint64_t> keys;
+    keys.reserve(n);
+    m.stats.requests += n;
     for (size_t i = 0; i < n; ++i) {
-        const uint32_t rb = m.row_bytes;
         uint8_t* dst = out_raw + i * rb;
-        ++m.stats.requests;
         if (rows[i] >= m.n_rows) {
             std::memset(dst, 0, rb);
-            continue;
-        }
-        if (const uint8_t* hit = m.cache.find(rows[i])) {
+        } else if (const uint8_t* hit = m.cache.find(rows[i])) {
             std::memcpy(dst, hit, rb);
             ++m.stats.cache_hits;
-            continue;
+        } else {
+            keys.push_back(page_of(rows[i]) << 32 | i);
         }
-        const uint64_t at = m.table_offset + (uint64_t) rows[i] * rb;
-        const uint64_t first = at / PAGE * PAGE;
-        const uint32_t length = (uint32_t) ((at + rb - 1) / PAGE * PAGE - first + PAGE);
-        auto f = by_page.find(first);
-        if (f != by_page.end()) {
-            Job& j = jobs[f->second];
-            j.length = std::max(j.length, length);
-            j.uses.push_back(Use{rows[i], (uint32_t) (at - first), dst});
-            ++m.stats.dedup_rows;
-            continue;
-        }
-        by_page.emplace(first, jobs.size());
-        Job j;
-        j.offset = first;
-        j.length = length;
-        j.ticket = id;
-        j.uses.push_back(Use{rows[i], (uint32_t) (at - first), dst});
-        jobs.push_back(std::move(j));
     }
-    // Sorted by offset: prefill chunks then read the SSD in near-sequential order.
-    std::sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.offset < b.offset; });
-    ts.pending = (uint32_t) jobs.size();
+    // A read a page and by offset: prefill chunks then read the SSD in near-sequential order.
+    if (!keys.empty()) sort_by_page(keys, std::bit_width(page_of((uint32_t) (m.n_rows - 1))));
+    ts.uses.reserve(keys.size());
+    for (size_t k = 0; k < keys.size();) {
+        Job j;
+        j.offset = (page0 + (keys[k] >> 32)) * PAGE;
+        j.ticket = id;
+        j.use0 = (uint32_t) k;
+        for (const uint64_t page = keys[k] >> 32; k < keys.size() && keys[k] >> 32 == page; ++k) {
+            const uint32_t i = (uint32_t) keys[k],
+                           in_page = (uint32_t) (m.table_offset + (uint64_t) rows[i] * rb - j.offset);
+            j.length = std::max(j.length, (in_page + rb - 1) / PAGE * PAGE + PAGE);
+            ts.uses.push_back(Use{rows[i], in_page, out_raw + (size_t) i * rb});
+        }
+        j.use1 = (uint32_t) k;
+        m.stats.dedup_rows += j.use1 - j.use0 - 1;
+        m.queue.push_back(j);
+        ++ts.pending;
+    }
     const bool has_jobs = ts.pending > 0;
-    for (Job& j : jobs) m.queue.push_back(std::move(j));
     if (m.threaded) {
         lk.unlock();
         if (has_jobs) {
