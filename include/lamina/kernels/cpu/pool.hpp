@@ -157,7 +157,8 @@ public:
     ~HostPin();
     /// The calling thread's affinity before its HostPin (not `valid` without one).  Outside Windows a thread starts on
     /// its creator's core: one whose copies must run beside the loop's restores this first.  A prompt's threads (the
-    /// second card's stage, the table rows) share the loop's core on purpose: off it, prompts took up to 3% longer.
+    /// second card's stage, the table rows) stay where each system starts them: under Linux on the loop's core (off it,
+    /// prompts took up to 3% longer), under Windows on any (on it, 9-21% longer).
     static ThreadAffinity before();
     HostPin(const HostPin&) = delete;
     HostPin& operator=(const HostPin&) = delete;

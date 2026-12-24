@@ -414,6 +414,8 @@ void PleTable::wait_ram_load() {
 PleIo PleTable::mode() const { return impl_->mode; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
 int PleTable::head_dim() const { return impl_->head_dim; }
+int PleTable::type() const { return impl_->type; }
+uint32_t PleTable::row_bytes() const { return impl_->row_bytes; }
 
 void PleTable::read_row(uint32_t row, float* out) const {
     if (impl_->from_ram()) {
@@ -439,25 +441,25 @@ void PleTable::read_row(uint32_t row, float* out) const {
     ple_dequant_row(impl_->type, impl_->data + (size_t) row * impl_->row_bytes, out, impl_->head_dim);
 }
 
-bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
+bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, uint8_t* raw, std::string& err) {
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->direct()) {
-        std::vector<uint8_t> raw(n * impl_->row_bytes);
-        const auto ticket = impl_->reader.issue(rows, n, raw.data());
-        if (!impl_->reader.collect(ticket, err)) return false;
-        for (size_t i = 0; i < n; ++i)
-            ple_dequant_row(impl_->type, raw.data() + i * impl_->row_bytes, out + i * impl_->head_dim, impl_->head_dim);
-        return true;
+        return impl_->reader.collect(impl_->reader.issue(rows, n, raw), err);
     }
     // A mapped table not in the file cache serves this loop as serial demand faults, a random page at a time (16 a
     // token), with only layer 0 to hide a prompt's first chunk behind: the next window's pages are asked for in one
     // go while this window is read (upstream 62497bff; a hint, an unfetched page is faulted by the read).
     constexpr size_t kWin = 4096;   // rows a window
+    const uint8_t* const table = impl_->from_ram() ? impl_->ram : impl_->data;
+    const size_t rb = impl_->row_bytes;
     impl_->will_need(rows, std::min(n, kWin));
     for (size_t w = 0; w < n; w += kWin) {
         if (w + kWin < n) impl_->will_need(rows + w + kWin, std::min(n, w + 2 * kWin) - (w + kWin));
         const size_t e = std::min(n, w + kWin);
-        for (size_t i = w; i < e; ++i) read_row(rows[i], out + i * impl_->head_dim);
+        for (size_t i = w; i < e; ++i) {
+            if (table == nullptr || rows[i] >= impl_->n_rows) std::memset(raw + i * rb, 0, rb);
+            else std::memcpy(raw + i * rb, table + rows[i] * rb, rb);
+        }
     }
     return true;
 }

@@ -42,6 +42,16 @@ using lamina::platform::now_us;
 
 namespace {
 
+/// PleTable::gather_batch's rows, decoded
+bool gather_values(k::PleTable& t, const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
+    const size_t n = n_tokens * k::PLE_N_HEADS;
+    std::vector<uint8_t> raw(n * t.row_bytes());
+    if (!t.gather_batch(rows, n_tokens, raw.data(), err)) return false;
+    for (size_t i = 0; i < n; ++i)
+        k::ple_dequant_row(t.type(), raw.data() + i * t.row_bytes(), out + i * t.head_dim(), t.head_dim());
+    return true;
+}
+
 int g_fail = 0;
 #define CHECK(c, ...)                                                                                                  \
     do {                                                                                                               \
@@ -231,7 +241,7 @@ void format_round_trip(const std::string& dir, const Format& f, uint32_t rows, i
         float tok[16 * k::PLE_HEAD_DIM];
         uint32_t rows16[16];
         for (int h = 0; h < 16; ++h) rows16[h] = want[(size_t) h + 2];
-        CHECK(t.gather_batch(rows16, 1, tok, err), "%s: %s: gather: %s", f.name, name, err.c_str());
+        CHECK(gather_values(t, rows16, 1, tok, err), "%s: %s: gather: %s", f.name, name, err.c_str());
         for (int h = 0; h < 16; ++h) {
             expected_row(rows16[h], rb, raw.data());
             k::ple_dequant_row((int) f.gguf_type, raw.data(), ref, width);
@@ -246,7 +256,7 @@ void format_round_trip(const std::string& dir, const Format& f, uint32_t rows, i
             br[5000] = rows + 7;   // out of range: zeros, as read_row gives
             std::vector<float> bo(nr * (size_t) width);
             std::string e2;
-            CHECK(t.gather_batch(br.data(), nt, bo.data(), e2), "%s: %s: gather_batch: %s", f.name, name, e2.c_str());
+            CHECK(gather_values(t, br.data(), nt, bo.data(), e2), "%s: %s: gather_batch: %s", f.name, name, e2.c_str());
             size_t bad = 0;
             for (size_t i = 0; i < nr && !g_fail; ++i) {
                 if (br[i] >= rows) {
@@ -332,8 +342,8 @@ void ahead_slots_hold_their_rows(const std::string& dir, const Format& f) {
             return;
         }
         for (int id = 0; id < kTokens; ++id)
-            CHECK(mapped.gather_batch(keys(id).data(), 1, ref.data() + id * tok, err), "%s: mapped gather: %s", f.name,
-                  err.c_str());
+            CHECK(gather_values(mapped, keys(id).data(), 1, ref.data() + id * tok, err), "%s: mapped gather: %s",
+                  f.name, err.c_str());
     }
     struct Arm {
         const char* name;
@@ -880,7 +890,7 @@ int real(const std::string& gguf, int n_random, const std::string& tokens_path, 
             const double t0 = now_us();
             if (!do_direct) {
                 if (direct_only) continue;
-                if (!mm.gather_batch(r.data(), 1, a.data(), err)) {
+                if (!gather_values(mm, r.data(), 1, a.data(), err)) {
                     std::fprintf(stderr, "mmap: %s\n", err.c_str());
                     return 1;
                 }

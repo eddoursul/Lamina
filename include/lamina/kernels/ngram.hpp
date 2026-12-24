@@ -158,12 +158,13 @@ public:
     /// Open with an explicit I/O mode. The two-argument `open` below is the default (Direct).
     bool open(const std::string& gguf_path, std::string& err, const PleIoOptions& io);
 
-    /// The rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (16 x head_dim() floats per token),
+    /// The rows of `n_tokens` tokens (16 each, `rows` token-major) as stored into `raw` (16 x row_bytes() per token),
     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  The
     /// mapped mode gathers row by row.  A token's rows are flattened HEAD-SLOWEST: row h's values occupy
     /// `[h*head_dim, (h+1)*head_dim)` of its n_embd, which is what `ggml_get_rows` does (a head-fastest layout would
-    /// need a real transpose, and a reshape of the same flat buffer would compare equal).
-    bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
+    /// need a real transpose, and a reshape of the same flat buffer would compare equal), so they are one run of the
+    /// type's blocks (iq_dequant_f32: ple_dequant_row's values).
+    bool gather_batch(const uint32_t* rows, size_t n_tokens, uint8_t* raw, std::string& err);
 
     /// Tokens read ahead, each in a slot of its own: `ahead` starts reading a token's 16 rows (a slot still holding
     /// other rows waits for them first; in Mmap mode it only prefetches, in Ram mode only records them),
@@ -194,11 +195,13 @@ public:
     void close();
     bool is_open() const;
     uint64_t rows() const;
-    /// A row's values: the table's ne0 (160 for Flash-Next, 128 for Qwen4-35B-A3B)
+    /// A row's values: the table's ne0 (160 for Flash-Next, 128 for Qwen4-35B-A3B); their GGML type and bytes
     int head_dim() const;
+    int type() const;
+    uint32_t row_bytes() const;
 
-    /// One row -> head_dim() floats: gather_batch's and ahead_collect's rows the reader does not read (mapped, or in
-    /// RAM), and the tests' oracle comparison.
+    /// One row -> head_dim() floats: ahead_collect's rows the reader does not read (mapped, or in RAM), and the tests'
+    /// oracle comparison.
     void read_row(uint32_t row, float* out) const;
 
     /// One line of reader statistics (Direct mode), e.g. for --stats. Empty in Mmap mode.

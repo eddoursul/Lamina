@@ -9,6 +9,7 @@
 #include "lamina/core/poll_wait.hpp"
 #include "lamina/kernels/cvec.hpp"
 #include "lamina/kernels/dequant_f16.hpp"
+#include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/kv_q4.hpp"
 #include "lamina/kernels/kv_q8.hpp"
 #include "lamina/kernels/native_ple_postops.hpp"
@@ -82,6 +83,7 @@ struct Bufs {
     // the chunk's: residual stream, the MoE's input (FP16) and output, the FFN half's inject (its parts:
     // kernels/gr_read_row.hpp), routing, steps, PLE rows, the second GPU's sums and each helper's (FP16), its token ids
     float *R = nullptr, *bo_moe = nullptr, *inj_f = nullptr, *w = nullptr, *ple_emb = nullptr;
+    uint8_t* ple_raw = nullptr;
     uint8_t* mixed_q8 = nullptr;   // mixed_h rounded for the other GPUs' experts, a chunk of one sub-chunk (q8_in)
     uint16_t *mixed_h = nullptr, *sums = nullptr, *hsums[Prefill::kMaxHelpers] = {};
     int32_t *ids = nullptr, *steps = nullptr, *tok = nullptr;
@@ -108,11 +110,16 @@ struct Bufs {
 
 bool g_hc_q8 = false;   // set_hc_q8
 
+/// A token's PLE rows as the table stores them (none without a table)
+size_t ple_token_bytes(const core::SessionState& ss) {
+    return ss.ple.table == nullptr ? 0 : (size_t) lamina::kernels::PLE_N_HEADS * ss.ple.table->row_bytes();
+}
+
 // Chunks of T tokens: the chunk-long buffers, the sub-chunk ones, then the union of the steps a layer takes one after
 // the other on the stream.  (Staging copies run ahead on a copy stream only while the routed experts run, after the
 // host has waited for the stream, and the stream waits for them before the next step.)
 Bufs layout(Alloc& a, const Dims& d, const lamina::kernels::cpu::ExpertLayout& xl, int64_t T, int64_t cap,
-            int64_t max_blocks, bool offload, int helpers) {
+            int64_t max_blocks, bool offload, int helpers, size_t ple_token) {
     const int64_t N = d.N, HC = d.HC, D = d.D, LR = d.LR, K = d.K, NE = d.NE, C = d.C, ZV = d.ZV, HV = d.HV;
     const size_t t = (size_t) T, p = (size_t) std::min(T, SUB);
     Bufs b;
@@ -128,7 +135,6 @@ Bufs layout(Alloc& a, const Dims& d, const lamina::kernels::cpu::ExpertLayout& x
     b.tok = a.take<int32_t>(t);
     b.w = a.take<float>(t * K);
     b.steps = a.take<int32_t>(t * lamina::kernels::kStepCount);
-    b.ple_emb = a.take<float>(t * N);
     b.sums = offload ? a.take<uint16_t>(t * N) : nullptr;   // read by the next layer's sub-chunks
     for (int h = 0; h < helpers; ++h) b.hsums[h] = a.take<uint16_t>(t * N);
     b.mixed_bf = a.take<uint16_t>(p * N);
@@ -149,7 +155,9 @@ Bufs layout(Alloc& a, const Dims& d, const lamina::kernels::cpu::ExpertLayout& x
     b.lo = a.take<float>(p * LR);
     b.lo16 = a.take<uint16_t>(p * LR);
     b.gated = a.take<float>(p * D);
-    next();   // the PLE block
+    next();   // the PLE block: the chunk's rows as stored, a sub-chunk's values
+    b.ple_raw = a.take<uint8_t>(t * ple_token);
+    b.ple_emb = a.take<float>(p * N);
     b.ple_kp = a.take<float>(p * D);
     b.ple_key = a.take<float>(p * D);
     b.ple_q = a.take<float>(p * D);
@@ -253,7 +261,8 @@ struct Prefill::Impl {
     std::vector<uint8_t> shifted;   // per expert of the layer: held here, computed by the second GPU (set_shift)
     std::vector<uint8_t> both;      // per expert of the layer: the second GPU's second pass reads it
     std::vector<int32_t> kept;      // the experts both of its passes read, in the first one's order
-    // a chunk's PLE rows, read on a thread while the chunk before runs: two pinned buffers (floats), their row indices
+    // a chunk's PLE rows, read on a thread while the chunk before runs: two pinned buffers, as stored; their row
+    // indices
     core::HostAlloc ple_host[2];
     std::vector<uint32_t> ple_rows[2];
     // set_layers: the layers run here; the first stage's residual out (a sub-chunk written, then landed in host
@@ -319,7 +328,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::NativeEmbed& embed, 
         err = "prefill: a geometry the kernels are not compiled for";
         return false;
     }
-    const int64_t K = d.K, NE = d.NE, N = d.N;
+    const int64_t K = d.K, NE = d.NE;
     m.s = lamina::kernels::qsa_shapes(g);
     m.cap = lamina::kernels::qsa_max_selection_width(m.s);
     m.max_blocks = ss.qsa_states[0].max_cells / m.s.idx_block + 2;
@@ -343,10 +352,10 @@ bool Prefill::init(const core::WeightTable& wt, const core::NativeEmbed& embed, 
     m.cnt.resize(NE);
     m.off.resize(NE + 1);
     m.entry_of.resize(T * K);
-    for (int i = 0; i < 2 && m.first <= g.ple_layer; ++i) {   // (a later stage never runs the PLE block: set_layers
-                                                              // first)
+    // (a later stage never runs the PLE block: set_layers first)
+    for (int i = 0; i < 2 && m.first <= g.ple_layer && ss.ple.table != nullptr; ++i) {
         m.ple_rows[i].resize(T * lamina::kernels::PLE_N_HEADS);
-        if (!m.ple_host[i].alloc(T * N * 4, cudaHostAllocDefault)) {
+        if (!m.ple_host[i].alloc(T * ple_token_bytes(ss), cudaHostAllocDefault)) {
             err = "prefill: pinned PLE row buffers";
             return false;
         }
@@ -450,15 +459,15 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const lamina::kerne
     const lamina::kernels::QsaShapes s = lamina::kernels::qsa_shapes(g);
     Alloc a;
     layout(a, Dims(g), xl, chunk, lamina::kernels::qsa_max_selection_width(s),
-           ss.qsa_states[0].max_cells / s.idx_block + 2, offload, std::min(helpers, kMaxHelpers));
+           ss.qsa_states[0].max_cells / s.idx_block + 2, offload, std::min(helpers, kMaxHelpers), ple_token_bytes(ss));
     return a.used;
 }
 
 uint64_t Prefill::bytes_for(int64_t chunk) const {
     const Impl& m = *impl_;
     Alloc a;
-    layout(a, Dims(*m.g), m.src->layout(), chunk, m.cap, m.max_blocks, m.offload != nullptr,
-           (int) m.helpers.size());   // as bind carves them
+    layout(a, Dims(*m.g), m.src->layout(), chunk, m.cap, m.max_blocks, m.offload != nullptr, (int) m.helpers.size(),
+           ple_token_bytes(*m.ss));   // as bind carves them
     return a.used + (m.offload == nullptr ? m.local.prefetch_area(chunk, nullptr) : 0);
 }
 
@@ -487,7 +496,7 @@ bool Prefill::bind(void* region, uint64_t bytes, int64_t chunk, std::string& err
     a.base = (uint8_t*) region;
     a.cap = bytes;
     m.b = layout(a, Dims(*m.g), m.src->layout(), chunk, m.cap, m.max_blocks, m.offload != nullptr,
-                 (int) m.helpers.size());
+                 (int) m.helpers.size(), ple_token_bytes(*m.ss));
     if (!a.ok) {
         err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
         return false;
@@ -917,7 +926,9 @@ bool Prefill::ChunkRun::ple_block() {
     // the chunk's rows, then the next chunk's read on the thread (the other buffer)
     const auto tp = Clock::now();
     if (!ple_read.wait(err)) return false;
-    cudaMemcpyAsync(b.ple_emb, m.ple_host[ple_cur], (size_t) T * N * 4, cudaMemcpyHostToDevice, m.cs);
+    // (one copy, as stored: under WDDM each could wait behind the weights that leave for the next stage)
+    const size_t row = ple_token_bytes(ss);
+    cudaMemcpyAsync(b.ple_raw, m.ple_host[ple_cur], (size_t) T * row, cudaMemcpyHostToDevice, m.cs);
     if (c0 + T < n) ple_start(c0 + T, 1 - ple_cur);
     ple_cur = 1 - ple_cur;
     pf.stats_.ms_ple += core::ms_since(tp);
@@ -925,7 +936,8 @@ bool Prefill::ChunkRun::ple_block() {
     for (int64_t t0 = 0; t0 < T; t0 += SUB) {
         const int64_t P = std::min(SUB, T - t0);
         if (pending && !ffn_write(t0, P, {})) return false;
-        const float* ple_emb = b.ple_emb + t0 * N;
+        float* const ple_emb = b.ple_emb;
+        lamina::kernels::iq_dequant_f32(ss.ple.table->type(), b.ple_raw + (size_t) t0 * row, P * N, ple_emb, m.cs);
         to_bf16(ple_emb, b.mixed_bf, P * N, m.cs);
         if (pw.key_bf16 != nullptr) {
             m.gemm.bf16(b.mixed_bf, pw.key_bf16, b.ple_kp, P, D, N);
@@ -1592,7 +1604,7 @@ void Prefill::ChunkRun::ple_start(int64_t c, int buf) {
         pa[1] = tok;
     }
     ple_read.ok = true;
-    ple_read.th = std::thread([this, rows, Tc, out = m.ple_host[buf].as<float>()] {
+    ple_read.th = std::thread([this, rows, Tc, out = m.ple_host[buf].as<uint8_t>()] {
         ple_read.ok = ss.ple.table->gather_batch(rows, (size_t) Tc, out, ple_read.err);
     });
 }

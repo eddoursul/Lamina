@@ -1,13 +1,16 @@
 // tests/kernels/dequant_identity.cu - the three ways a format's blocks become FP16, on random blocks (any scale bits):
 // dequant_f16's wide kernel (an output 16-byte aligned), its narrow one (the output shifted by an element) and the
 // grouped experts' iq_dequant_f16 (the formats it shares), each format's the same FP16 bytes: one dequant8.cuh
-// transcription, three addressings.  Prints the wide and narrow kernels' times.  Exit 0 when every format matches.
+// transcription, three addressings; the PLE table's formats in FP32 as the host decodes them.  Prints the wide and
+// narrow kernels' times.  Exit 0 when every format matches.
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/dequant_f16.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
+#include "lamina/kernels/ngram.hpp"
 
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -75,6 +78,41 @@ template <class F> float take(F&& run, uint8_t* out, size_t bytes, std::vector<u
     return ms / kTimed;
 }
 
+/// The PLE table's formats in FP32 (a prompt chunk's rows, decoded on the GPU as one run of blocks) against the host's
+/// decoder of a row: the formats that differ
+int table_rows(std::mt19937& rng) {
+    namespace k = lamina::kernels;
+    constexpr int kTableRows = 64 * k::PLE_N_HEADS;
+    int bad = 0;
+    for (const int width : {k::PLE_HEAD_DIM, 128})
+        for (const int type :
+             {lamina::GgmlType::IQ4_NL, lamina::GgmlType::Q5_1, lamina::GgmlType::Q8_0, lamina::GgmlType::BF16}) {
+            const size_t row = (size_t) k::ple_row_bytes(type, width), n = (size_t) kTableRows * width;
+            std::vector<uint8_t> h(kTableRows * row);
+            for (auto& b : h) b = (uint8_t) rng();
+            std::vector<float> want(n), got(n);
+            for (int r = 0; r < kTableRows; ++r)
+                k::ple_dequant_row(type, h.data() + r * row, want.data() + (size_t) r * width, width);
+            uint8_t* blocks = nullptr;
+            float* out = nullptr;
+            check(cudaMalloc(&blocks, h.size()), "rows");
+            check(cudaMalloc(&out, n * sizeof(float)), "rows");
+            check(cudaMemcpy(blocks, h.data(), h.size(), cudaMemcpyHostToDevice), "rows");
+            k::iq_dequant_f32(type, blocks, (int64_t) n, out, nullptr);
+            check(cudaMemcpy(got.data(), out, n * sizeof(float), cudaMemcpyDeviceToHost), "rows");
+            size_t differ = 0;   // (a NaN of random scale bits is one on both sides)
+            for (size_t i = 0; i < n; ++i)
+                differ +=
+                    std::memcmp(&want[i], &got[i], sizeof(float)) != 0 && !(std::isnan(want[i]) && std::isnan(got[i]));
+            std::printf("table rows of %d, type %d: %zu of %zu values differ from the host's\n", width, type, differ,
+                        n);
+            bad += differ > 0;
+            cudaFree(blocks);
+            cudaFree(out);
+        }
+    return bad;
+}
+
 }   // namespace
 
 int main() {
@@ -106,6 +144,7 @@ int main() {
         bad += same ? 0 : 1;
         cudaFree(db);
     }
+    bad += table_rows(rng);
     cudaFree(o);
     std::printf("dequant_identity: %s\n", bad ? "MISMATCH" : "every format's wide, narrow and experts' bytes the same");
     return bad ? 1 : 0;
