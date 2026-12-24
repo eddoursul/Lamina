@@ -888,7 +888,7 @@ void Prompt::dense_ffn(Layer& l, int T) {
     hy4k::k_hc_post<<<dim3(1, T), hy4k::kThreads, 0, st>>>(Xc, y, postc, hc, N);
 }
 
-void Prompt::run_group(MoeDev& d, Layer& l, int T, const Group& gr, float* acc) {
+void Prompt::run_group(MoeDev& d, Layer& l, int T, const PlanGroup& gr, float* acc) {
     const auto& g = m->g;
     const int Ld = (int) g.n_latent, F = (int) g.n_ff_exp;
     hy4p::k_gather_q8<<<gr.n_ent, 128, 0, d.st>>>(reinterpret_cast<const uint4*>(d.tq), reinterpret_cast<uint4*>(d.eq),
@@ -919,7 +919,7 @@ void Prompt::run_group(MoeDev& d, Layer& l, int T, const Group& gr, float* acc) 
 void Prompt::enqueue(MoeDev& d, Layer& l, int T, int hf, int r0) {
     const auto& g = m->g;
     const int Ld = (int) g.n_latent;
-    DevPlan& dp = ps[hf].plans[(size_t) d.gi];
+    const DevPlan& dp = ps[hf].plan.plans[(size_t) d.gi];
     lamina::core::OnDevice ds(d.dev, d.gi > 0);
     int32_t* plan_h = hf ? d.plan_h2 : d.plan_h;
     float* acc = d.gi > 0 ? d.acc : d.acc + (size_t) r0 * Ld;   // a tier's from its row 0 (a half at a time)
@@ -930,7 +930,7 @@ void Prompt::enqueue(MoeDev& d, Layer& l, int T, int hf, int r0) {
     const size_t n_batch_groups = dp.groups.size() - (size_t) dp.n_slot_groups;
     for (size_t gi = n_batch_groups; gi < dp.groups.size(); ++gi) run_group(d, l, T, dp.groups[gi], acc);
     for (size_t b = 0; b < dp.batches.size(); ++b) {
-        const Batch& bt = dp.batches[b];
+        const PlanBatch& bt = dp.batches[b];
         const int buf = (int) (b % 2);
         CK(cudaStreamWaitEvent(d.cst, d.used[buf], 0));
         for (size_t j = 0; j < bt.experts.size(); ++j)

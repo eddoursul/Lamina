@@ -1390,13 +1390,13 @@ void Prompt::make_devs(const std::vector<int>& tier_devs) {
         CK(cudaEventRecord(d.used[1], d.st));
         d.mmq = std::make_unique<MMQ::Context>();
         d.tq = dalloc<uint8_t>(MMQ::q8_bytes((int64_t) (i == 0 ? T : TR), (int64_t) Ld));
-        d.eq = dalloc<uint8_t>(MMQ::q8_bytes(kEmax, (int64_t) Ld));
-        d.gu = dalloc<float>((size_t) kEmax * 2 * F);
-        d.h = dalloc<float>((size_t) kEmax * F);
-        d.hq = dalloc<uint8_t>(MMQ::q8_bytes(kEmax, (int64_t) F));
-        d.rows = dalloc<float>((size_t) kEmax * Ld);
+        d.eq = dalloc<uint8_t>(MMQ::q8_bytes(kPlanEntries, (int64_t) Ld));
+        d.gu = dalloc<float>((size_t) kPlanEntries * 2 * F);
+        d.h = dalloc<float>((size_t) kPlanEntries * F);
+        d.hq = dalloc<uint8_t>(MMQ::q8_bytes(kPlanEntries, (int64_t) F));
+        d.rows = dalloc<float>((size_t) kPlanEntries * Ld);
         d.acc = dalloc<float>((i == 0 ? T : TR) * Ld);
-        d.ident_rows = MMQ::ids_table_rows(kEmax);
+        d.ident_rows = MMQ::ids_table_rows(kPlanEntries);
         d.ident = dalloc<int32_t>((size_t) d.ident_rows);
         MMQ::iota(d.ident, d.ident_rows, d.st);
         d.plan = dalloc<int32_t>(plan_n);
@@ -1582,78 +1582,14 @@ void Prompt::more_snap_devs() {
     }
 }
 
-void Prompt::add_groups(DevPlan& dp, const uint8_t* blob0, size_t stride,
-                        const std::vector<std::pair<int, const std::vector<int32_t>*>>& seq, const float* wts_h) {
-    const int K = (int) m->g.top_k;
-    std::vector<int32_t>& P = dp.P;
-    size_t i = 0, off = 0;
-    std::vector<int32_t> ents, cnt;
-    std::vector<int> loc;
-    while (i < seq.size()) {
-        ents.clear();
-        cnt.clear();
-        const int ja = seq[i].first;
-        while (i < seq.size() && (int) ents.size() < kEmax) {
-            const int j = seq[i].first;
-            const std::vector<int32_t>& v = *seq[i].second;
-            const size_t take = std::min<size_t>((size_t) kEmax - ents.size(), v.size() - off);
-            cnt.resize((size_t) (j - ja + 1), 0);
-            cnt[(size_t) (j - ja)] += (int32_t) take;
-            ents.insert(ents.end(), v.begin() + (ptrdiff_t) off, v.begin() + (ptrdiff_t) (off + take));
-            off += take;
-            if (off < v.size()) break;   // the rest of this expert's entries: the next group
-            ++i;
-            off = 0;
-        }
-        Group gr;
-        gr.w = blob0 + (size_t) ja * stride;
-        gr.n = (int) cnt.size();
-        gr.n_ent = (int) ents.size();
-        gr.max_rows = *std::max_element(cnt.begin(), cnt.end());
-        gr.o_bounds = (int) P.size();
-        int32_t acc = 0;
-        P.push_back(0);
-        for (const int32_t c : cnt) P.push_back(acc += c);
-        gr.o_tok = (int) P.size();
-        for (const int32_t e : ents) P.push_back(e / K);
-        // the runs: the group's entries by token, in pick order
-        loc.resize(ents.size());
-        for (size_t k = 0; k < loc.size(); ++k) loc[k] = (int) k;
-        std::sort(loc.begin(), loc.end(), [&](int a, int b) { return ents[(size_t) a] < ents[(size_t) b]; });
-        std::vector<int32_t> rtok, rstart;
-        for (size_t k = 0; k < loc.size(); ++k) {
-            const int32_t tk = ents[(size_t) loc[k]] / K;
-            if (rtok.empty() || rtok.back() != tk) {
-                rtok.push_back(tk);
-                rstart.push_back((int32_t) k);
-            }
-        }
-        rstart.push_back((int32_t) loc.size());
-        gr.n_runs = (int) rtok.size();
-        gr.o_rtok = (int) P.size();
-        P.insert(P.end(), rtok.begin(), rtok.end());
-        gr.o_rstart = (int) P.size();
-        P.insert(P.end(), rstart.begin(), rstart.end());
-        gr.o_rent = (int) P.size();
-        for (const int k : loc) P.push_back(k);
-        gr.o_rw = (int) P.size();
-        for (const int k : loc) {
-            int32_t bits;
-            std::memcpy(&bits, &wts_h[ents[(size_t) k]], 4);
-            P.push_back(bits);
-        }
-        dp.groups.push_back(gr);
-    }
-}
-
 void Prompt::plan_layer(Layer& l, int T, int hf, const int32_t* ids_h, const float* wts_h) {
     const auto& g = m->g;
     const int K = (int) g.top_k, nE = (int) g.n_expert;
     const size_t nd = devs.size();
-    auto& plans = ps[hf].plans;
+    EntryPlan& plan = ps[hf].plan;
     auto& slot_ents = ps[hf].slot_ents;
     auto& free_ents = ps[hf].free_ents;
-    plans.assign(nd, DevPlan{});
+    plan.begin(nd, T * K);
     slot_ents.resize(nd);
     for (size_t d = 0; d < nd; ++d) {
         slot_ents[d].resize((size_t) l.held[d].n);
@@ -1682,20 +1618,20 @@ void Prompt::plan_layer(Layer& l, int T, int hf, const int32_t* ids_h, const flo
     E.hits += on_gpus;
     std::vector<std::pair<int, const std::vector<int32_t>*>> seq;
     for (size_t d = 0; d < nd; ++d) {
-        DevPlan& dp = plans[d];
+        DevPlan& dp = plan.plans[d];
         if ((int) d == streamer) {   // the experts no GPU holds, kStage a staging buffer
             std::vector<int32_t> used;
             for (int x = 0; x < nE; ++x)
                 if (!free_ents[(size_t) x].empty()) used.push_back(x);
             for (size_t b0 = 0; b0 < used.size(); b0 += kStage) {
-                Batch bt;
+                PlanBatch bt;
                 bt.experts.assign(used.begin() + (ptrdiff_t) b0,
                                   used.begin() + (ptrdiff_t) std::min(used.size(), b0 + kStage));
                 seq.clear();
                 for (size_t j = 0; j < bt.experts.size(); ++j)
                     seq.emplace_back((int) j, &free_ents[(size_t) bt.experts[j]]);
                 bt.g0 = (int) dp.groups.size();
-                add_groups(dp, devs[d].stage[dp.batches.size() % 2], l.stride, seq, wts_h);
+                plan.add_groups(d, devs[d].stage[dp.batches.size() % 2], l.stride, K, seq);
                 bt.g1 = (int) dp.groups.size();
                 dp.batches.push_back(std::move(bt));
             }
@@ -1704,9 +1640,10 @@ void Prompt::plan_layer(Layer& l, int T, int hf, const int32_t* ids_h, const flo
         for (int s = 0; s < l.held[d].n; ++s)
             if (!slot_ents[d][(size_t) s].empty()) seq.emplace_back(s, &slot_ents[d][(size_t) s]);
         const size_t g_before = dp.groups.size();
-        add_groups(dp, l.held[d].slots, l.stride, seq, wts_h);
+        plan.add_groups(d, l.held[d].slots, l.stride, K, seq);
         dp.n_slot_groups = (int) (dp.groups.size() - g_before);
     }
+    plan.order(K, wts_h);
 }
 
 void Prompt::route_out(Layer& l, int T, int r0, int hf) {

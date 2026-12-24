@@ -15,6 +15,7 @@
 // hy4_load.cpp; the protocol and the command line: hy4_serve.cpp.
 #pragma once
 
+#include "entry_plan.hpp"
 #include "hy4_model.hpp"
 #include "hy4_types.hpp"
 
@@ -834,7 +835,6 @@ struct Prompt {
     int64_t pass_p0 = 0;                      // the running pass's first position
     int min_rows = 32;                        // a shorter part goes through the decode's forwards
     static constexpr int kG = hy4p::kQRows;   // heads a pass
-    static constexpr int kEmax = 4096;        // a group's entries at most
     static constexpr int kStage = 32;         // experts a staging buffer
     static constexpr int kSub = 512;          // rows a pass of Engram's and the dense FFN's products
     int R = 0;                                // the indexer's rows a pass
@@ -959,37 +959,19 @@ struct Prompt {
 
     // ---- the routed experts.  The host takes each layer's routing, hands every entry to a GPU (its expert's slot,
     // else the streamer, which copies the expert from the arena) and plans each GPU's groups: experts of consecutive
-    // blobs whose entries (up to kEmax) run as one MMQ product, their rows summed into the tokens' sums in pick order.
-    struct Group {
-        const uint8_t* w = nullptr;   // the first expert's blob on its GPU
-        int n = 0, n_ent = 0, max_rows = 0, n_runs = 0;
-        int o_bounds = 0, o_tok = 0, o_rtok = 0, o_rstart = 0, o_rent = 0, o_rw = 0;   // into the plan (int32)
-    };
-    struct Batch {   // the streamer's experts copied into one staging buffer, and its groups
-        std::vector<int32_t> experts;
-        int g0 = 0, g1 = 0;
-    };
-    struct DevPlan {
-        std::vector<int32_t> P;
-        std::vector<Group> groups;   // the batches' groups first, then the slots'
-        std::vector<Batch> batches;
-        int n_slot_groups = 0;
-    };
+    // blobs whose entries (up to kPlanEntries) run as one MMQ product, their rows summed into the tokens' sums in pick
+    // order.
     struct PlanSet {   // a half's plans: each GPU's groups, its entries by slot, the entries no GPU holds by expert
-        std::vector<DevPlan> plans;
+        EntryPlan plan;
         std::vector<std::vector<std::vector<int32_t>>> slot_ents;   // [dev][slot]: entries
         std::vector<std::vector<int32_t>> free_ents;                // [expert]: entries no GPU holds
     };
     PlanSet ps[2];
 
-    /// Groups over (blob index, entries) in ascending blob order from `base` (`stride` apart), split at kEmax entries
-    void add_groups(DevPlan& dp, const uint8_t* blob0, size_t stride,
-                    const std::vector<std::pair<int, const std::vector<int32_t>*>>& seq, const float* wts_h);
-
     /// The plan of T rows' routing (ids_h, wts_h: the host's copies from the rows' first) into half hf's PlanSet
     void plan_layer(Layer& l, int T, int hf, const int32_t* ids_h, const float* wts_h);
 
-    void run_group(MoeDev& d, Layer& l, int T, const Group& gr, float* acc);
+    void run_group(MoeDev& d, Layer& l, int T, const PlanGroup& gr, float* acc);
 
     /// GPU d's share of half hf's experts (T rows from row r0 of the chunk): its plan, its input (a tier's from the
     /// host), its groups (the streamer's batches copied from the arena between), a tier's sums out to the host
