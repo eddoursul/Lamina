@@ -65,9 +65,11 @@ public:
     /// A tier in front of this one: the experts it holds or is loading are not candidates here, and this tier's
     /// copies of them are evicted first.  Each call adds one.
     void add_upper(const AdaptiveTier* upper) { uppers_.push_back(upper); }
-    /// A tier behind this one: a candidate it holds counts half its use here (moving it only shifts work from that
-    /// tier's GPU to this one's).  Each call adds one.
+    /// A tier behind this one: a candidate it holds counts a part of its use here (set_lower_share).  Each call adds
+    /// one.
     void add_lower(const AdaptiveTier* lower) { lowers_.push_back(lower); }
+    /// That part (adaptive_policy.hpp's lower_share).
+    void set_lower_share(float share) { lower_share_ = share; }
     /// An update waits while the previous one's moves are under way, instead of dropping the ones not staged yet (a
     /// tier whose moves all go out before the next window).
     void set_wait(bool on) { wait_ = on; }
@@ -164,6 +166,7 @@ private:
     // staging blocks and flight slots), so what it learns is kept here for apply_pending rather than returned and lost.
     size_t landed_ = 0;
     float decay_ = 0.7f;
+    float lower_share_ = lower_share(true, false);
     uint64_t off_ = 0;
     Event t0_, t1_;   // around the last timed copies, whose `timed_` bytes have not landed
     uint64_t timed_ = 0;

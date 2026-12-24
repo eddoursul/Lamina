@@ -13,10 +13,9 @@
 namespace lamina::core {
 namespace {
 
-// the ranking: a candidate is routed kMinUse times at least (decayed counts); one a tier behind holds counts
-// kLowerShare of its uses (moving it only shifts work between GPUs); a resident the tiers before it hold goes first
-// (kUpperFirst); a swap's candidate is used kMargin more than its victim
-constexpr float kMinUse = 2.0f, kLowerShare = 0.5f, kUpperFirst = -1.0f, kMargin = 1.5f;
+// the ranking: a candidate is routed kMinUse times at least (decayed counts, those of one a tier behind holds in part);
+// a resident the tiers before it hold goes first (kUpperFirst); a swap's candidate is used kMargin more than its victim
+constexpr float kMinUse = 2.0f, kUpperFirst = -1.0f, kMargin = 1.5f;
 
 // the copies: the measured rate a running average keeping 0.8 of its last value; a byte budget's pump sends 64 KiB at
 // least, whole pages but a blob's end; a batch is timed from 256 KiB (by bytes) or 4 copies (paced), below which its
@@ -389,7 +388,7 @@ void AdaptiveTier::rank_layer(int64_t l, const std::vector<float>& usage) {
     const uint8_t* up = !uppers_.empty() ? upper_has_.data() + l * n_expert_ : nullptr;
     const uint8_t* lo = !lowers_.empty() ? lower_has_.data() + l * n_expert_ : nullptr;
     for (int32_t e = 0; e < (int32_t) n_expert_; ++e) {
-        const float ue = lo != nullptr && lo[e] ? kLowerShare * u[e] : u[e];
+        const float ue = lo != nullptr && lo[e] ? lower_share_ * u[e] : u[e];
         if (r[e] < 0) {
             if (ue >= kMinUse && !bl[e] && (up == nullptr || !up[e]) && src_->in_ram(l, e)) cand_.emplace_back(ue, e);
         } else if (r[e] >= frozen_) {

@@ -6,6 +6,7 @@
 
 using lamina::core::adaptive_move_less;
 using lamina::core::AdaptiveMoveOrder;
+using lamina::core::lower_share;
 
 namespace {
 int failures = 0;
@@ -44,6 +45,10 @@ int main() {
     }
     check(sequence_ok, "deterministic tuple orders layer, input, out, then slot");
     check(moves[2].out == 6 && moves[2].slot == 99, "out precedes slot when equal-gain layer/input keys match");
+
+    check(lower_share(false, true) > lower_share(true, true), "a card behind the first unloads the last one sooner");
+    check(lower_share(false, false) == lower_share(true, false) && lower_share(true, false) == lower_share(true, true),
+          "experts in RAM come first on every card, on the first one always");
 
     return failures == 0 ? 0 : 1;
 }

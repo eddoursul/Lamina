@@ -25,4 +25,11 @@ inline bool adaptive_move_less(const AdaptiveMoveOrder& a, const AdaptiveMoveOrd
     return a.slot < b.slot;
 }
 
+/// The part of an expert's use that counts for a card when a card behind it holds the expert already. The move only
+/// shifts work between GPUs, and its copy takes the link from the experts the CPU computes, so it needs lasting use. A
+/// card behind the first takes such experts sooner where the GPUs hold them all: the last card's rows end most layers.
+inline constexpr float lower_share(bool first_card, bool gpus_hold_all) noexcept {
+    return !first_card && gpus_hold_all ? 0.5f : 0.25f;
+}
+
 }   // namespace lamina::core

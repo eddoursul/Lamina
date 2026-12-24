@@ -238,6 +238,7 @@ private:
     int make_drive();      ///< the drive, the routing trace, the generate mode's counters
     int upload_residency();        ///< the residency table, the hits, the main GPU's adaptive tier
     void place_prompt_experts();   ///< a prompt's experts the main GPU lacks: on the first tier, or streamed to it
+    void set_lower_shares();       ///< how much each card counts the experts a card behind it holds
     int make_tiers();   ///< the GPU tiers, the fitted prompt chunk, --arena-place, the tiers' adaptation and what the
                         ///< drive reads of them
 };

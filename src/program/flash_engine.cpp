@@ -1526,6 +1526,18 @@ void FlashEngine::place_prompt_experts() {
 }
 
 // the GPU tiers, the fitted prompt chunk, --arena-place, the tiers' adaptation and what the drive reads of them
+void FlashEngine::set_lower_shares() {
+    int64_t held = xcache.slots();
+    for (int t = 0; t < n_tiers; ++t) held += tiers[(size_t) t].gpu.cache().slots();
+    const bool hold_all = held >= (int64_t) g.n_layers * g.n_expert;
+    const char* fixed = std::getenv("LAMINA_LOWER_SHARE");   // one for every card, for comparisons
+    const auto share = [&](bool first_card) {
+        return fixed != nullptr ? (float) std::atof(fixed) : lamina::core::lower_share(first_card, hold_all);
+    };
+    tier.set_lower_share(share(true));
+    for (int t = 0; t < n_tiers; ++t) tiers[(size_t) t].adapt.set_lower_share(share(false));
+}
+
 int FlashEngine::make_tiers() {
     // ---- GPUs as further expert tiers (--second-gpu A[,B,C]): each holds the profile's pairs no GPU before it holds,
     // then empty slots for every layer, which its own adaptive tier fills with the conversation's experts the tiers
@@ -1762,6 +1774,7 @@ int FlashEngine::make_tiers() {
                 ts.reset();   // a fresh slot for the next GPU
             }
         }
+        set_lower_shares();
         // every GPU's fill landed (the arena's placement below moves what they read), its first and last slots checked
         if (!land_fills(err)) {
             std::fprintf(stderr, "lamina: the profile fill: %s\n", err.c_str());
