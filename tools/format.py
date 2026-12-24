@@ -2,7 +2,8 @@
 """Formats the C, C++ and CUDA sources with clang-format as .clang-format describes, at the version
 requirements-lint.txt pins (another version lays some lines out differently).
 
-    python tools/format.py                    every tracked source, in place (a file is written only if it changes)
+    python tools/format.py                    every source git tracks or would add, in place (a file is written only if
+                                              it changes)
     python tools/format.py FILE ...           these files
     python tools/format.py --check [--diff]   nothing written: the files it would change, each with its changes with
                                               --diff; exit 1 if there are any (tools/lint.py checks the same)
@@ -50,12 +51,13 @@ def find_clang_format(given: str | None) -> str:
     return found
 
 
-def tracked_sources() -> list[str]:
+def sources() -> list[str]:
+    """the tracked sources and the new ones git does not ignore"""
     try:
-        out = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, check=True).stdout
+        out = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=ROOT, capture_output=True, check=True).stdout
     except (OSError, subprocess.CalledProcessError) as e:
-        sys.exit(f"format: the tracked files need git: {e}")
-    names = [n.decode("utf-8", "surrogateescape") for n in out.split(b"\0") if n]
+        sys.exit(f"format: listing the sources needs git: {e}")
+    names = {n.decode("utf-8", "surrogateescape") for n in out.split(b"\0") if n}   # (a conflict lists a file twice)
     # a tracked file the working tree deleted (a rename not yet staged) has nothing to format
     return sorted(n for n in names if n.endswith(SUFFIXES) and (ROOT / n).is_file())
 
@@ -72,7 +74,7 @@ def formatted(exe: str, path: Path) -> tuple[bytes, bytes]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], epilog=__doc__.split("\n\n", 1)[1],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("files", nargs="*", help="these files (default: every tracked source)")
+    ap.add_argument("files", nargs="*", help="these files (default: every source git tracks or would add)")
     ap.add_argument("--check", action="store_true", help="write nothing; exit 1 if a file would change")
     ap.add_argument("--diff", action="store_true", help="with --check, each file's changes")
     ap.add_argument("--clang-format", dest="exe", help="the clang-format to run")
@@ -92,7 +94,7 @@ def main() -> int:
         sys.exit(f"format: {exe} is {have!r}, requirements-lint.txt pins {want} (pip install -r "
                  "requirements-lint.txt, or --any-version)")
 
-    paths = [Path(f).resolve() for f in a.files] if a.files else [ROOT / n for n in tracked_sources()]
+    paths = [Path(f).resolve() for f in a.files] if a.files else [ROOT / n for n in sources()]
     with cf.ThreadPoolExecutor(os.cpu_count() or 4) as pool:
         jobs = {pool.submit(formatted, exe, p): p for p in paths}
         results = {}
