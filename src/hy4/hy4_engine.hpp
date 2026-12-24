@@ -15,6 +15,7 @@
 // hy4_load.cpp; the protocol and the command line: hy4_serve.cpp.
 #pragma once
 
+#include "engram_reads.hpp"
 #include "entry_plan.hpp"
 #include "hy4_model.hpp"
 #include "hy4_types.hpp"
@@ -111,10 +112,11 @@ constexpr int kScoreBlocks = 128;              // the indexer scores' grid (a gr
 constexpr float kEngramEps = 1.1920929e-07f;   // the reference's unset RMSNorm eps: FLT_EPSILON
 using lamina::kWeightPad;                      // zero bytes after each dense weight
 
-/// The 16 table rows of each Engram module for the token at `pos` of `seq` (llama.cpp's engram_hash): ids [modules]
-/// [16], `valid` 0 for a token outside the map (an image position), else 1.
-void engram_ids(const lamina::hy4::Geometry& g, const std::vector<int32_t>& seq, int64_t pos, uint32_t* ids,
-                float& valid);
+/// Ends the run: the Engram table cannot be read
+[[noreturn]] inline void engram_failed(const std::string& err) {
+    std::fprintf(stderr, "lamina: the Engram table: %s\n", err.c_str());
+    throw Fatal{1};
+}
 
 // ------------------------------------------------------------------------------------------------ pictures
 using ImgReq = lamina::program::ImageCells;   // a request's pictures (--vision)
@@ -204,6 +206,8 @@ struct Engine {
     int32_t *h_ids = nullptr, *h_tok = nullptr, *h_pos = nullptr;
     uint8_t* h_raw = nullptr;
     uint32_t* h_rows = nullptr;
+    std::vector<lamina::ngram::PleReader::Ticket> eng_tickets;   // [Engram module]: the forward's reads
+    std::vector<int> eng_seg;                                    // [Engram module]: the segment that mixes its rows in
     uint8_t* acts = nullptr;
     C::MissJobs miss;   // the CPU pool's jobs a layer
     cudaEvent_t ev = nullptr;
@@ -470,6 +474,9 @@ struct Engine {
 
     /// T rows (tokens toks, at positions pos() ..) through the model; logits of every row into `logits`.
     void forward(const int32_t* toks, int T);
+
+    /// Engram module e's rows of the forward's T tokens to the main GPU, once they are read
+    void engram_in(size_t e, int T);
 
     void run_segment(int s, int T);
 
@@ -866,9 +873,10 @@ struct Prompt {
     // the host's (pinned)
     int32_t *h_ids = nullptr, *h_tok = nullptr, *h_pos = nullptr;
     float *h_wts = nullptr, *h_valid = nullptr;
-    uint8_t *tq_h = nullptr, *tq_h2 = nullptr, *h_raw = nullptr;   // tq_h2: the second half's tiers' input
-    uint32_t* h_rows = nullptr;
-    std::vector<MoeDev> devs;   // [0] the main GPU, then the tiers in Engine::gpus' order
+    uint8_t *tq_h = nullptr, *tq_h2 = nullptr;   // tq_h2: the second half's tiers' input
+    std::unique_ptr<EngramReads> reads;
+    std::vector<cudaEvent_t> eng_in;   // [Engram module]: its rows on the main GPU
+    std::vector<MoeDev> devs;          // [0] the main GPU, then the tiers in Engine::gpus' order
     // the snapshots inside a chunk (Engine::chunk_snaps, one buffer each): their bytes on the main GPU as state_out()
     // lays them out, each window layer's ring at ring_off[il], each indexer layer's tail at tail_off[il] (of the cache
     // layers, the MTP block's at [n_layers]), the drafters' ring at hring_off
@@ -938,7 +946,11 @@ struct Prompt {
 
     /// T rows (tokens toks at positions pos() ..) through the model; the last row's logits into the engine's logits
     /// row 0; the snapshots inside the chunk (Engine::chunk_snaps) into `snaps`' buffers.
-    void run(const int32_t* toks, int T, const Engine::Snaps* snaps);
+    /// The `T_next` tokens after them (0: none) are the chunk expected next: their Engram rows are read ahead.
+    void run(const int32_t* toks, int T, int T_next, const Engine::Snaps* snaps);
+
+    /// Engram module e's rows of the chunk's T tokens to the main GPU, once they are read
+    void engram_in(int e, int T);
 
     /// The MTP block caught up over the chunk (its attention: K/V, pooled keys, tail), every row's state the trunk's
     /// normed final hidden of the row before (y; the ring's for the first), then the ring the chunk's last rows

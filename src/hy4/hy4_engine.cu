@@ -500,7 +500,7 @@ void Prompt::attention_smem() {
                             (int) sizeof(hy4p::AttnSmem)));
 }
 
-void Prompt::run(const int32_t* toks, int T, const Engine::Snaps* snaps) {
+void Prompt::run(const int32_t* toks, int T, int T_next, const Engine::Snaps* snaps) {
     const auto& g = m->g;
     if (T > rows_now) {
         std::fprintf(stderr, "lamina: a prompt chunk of %d rows, its buffers %d\n", T, rows_now);
@@ -511,17 +511,13 @@ void Prompt::run(const int32_t* toks, int T, const Engine::Snaps* snaps) {
     E.ensure(E.pos() + T);
     const int64_t p0 = E.pos();
     for (int t = 0; t < T; ++t) E.seq.push_back(toks[t]);
-    const auto tt = Clock::now();
-    const size_t n_mod = g.eng_layers.size(), eh = (size_t) g.eng_heads(), ed = (size_t) g.eng_dim;
-    std::vector<uint32_t> r(n_mod * eh);
+    reads->start(E.seq, T);
+    if (T_next > 0) reads->follow(toks + T, T_next);
     for (int t = 0; t < T; ++t) {
-        engram_ids(g, E.seq, p0 + t, r.data(), h_valid[t]);
-        for (size_t e = 0; e < n_mod; ++e)
-            std::memcpy(h_rows + (e * (size_t) T + (size_t) t) * eh, r.data() + e * eh, eh * 4);
+        h_valid[t] = engram_valid(g, toks[t]) ? 1.f : 0.f;
         h_pos[t] = (int32_t) (p0 + t);
         h_tok[t] = toks[t];
     }
-    const lamina::ngram::PleReader::Ticket ticket = E.reader.issue(h_rows, n_mod * (size_t) T * eh, h_raw);
     CK(cudaMemcpyAsync(tok_d, h_tok, (size_t) T * 4, cudaMemcpyHostToDevice, st));
     CK(cudaMemcpyAsync(pos_d, h_pos, (size_t) T * 4, cudaMemcpyHostToDevice, st));
     // the dense steps' sub-chunks: as even as cap allows (one when the chunk fits)
@@ -545,13 +541,6 @@ void Prompt::run(const int32_t* toks, int T, const Engine::Snaps* snaps) {
             }
         hy4k::k_streams_init<<<ts, hy4k::kThreads, 0, st>>>(emb, X + (size_t) r0 * hc * N, hc, N);
     }
-    std::string err;
-    if (!E.reader.collect(ticket, err)) {
-        std::fprintf(stderr, "lamina: the Engram table: %s\n", err.c_str());
-        throw Fatal{1};
-    }
-    E.table_ms += ms_since(tt);
-    CK(cudaMemcpyAsync(eraw, h_raw, n_mod * (size_t) T * eh * ed, cudaMemcpyHostToDevice, st));
     CK(cudaMemcpyAsync(evalid, h_valid, (size_t) T * 4, cudaMemcpyHostToDevice, st));
     std::fill(std::begin(ph), std::end(ph), 0.0);
     ph_t = Clock::now();
@@ -569,6 +558,9 @@ void Prompt::run(const int32_t* toks, int T, const Engine::Snaps* snaps) {
             hy4p::k_head_bounds<<<1, 64, 0, st>>>(hb, kG, ts);
             hids_T = ts;
         }
+    };
+    auto engram = [&](const Layer& l) {   // the layer's rows for the whole chunk, before its first sub-chunk
+        if (l.eng >= 0) engram_in(l.eng, T);
     };
     if (halves_on && nsub >= 2 && devs.size() > 1 && !trace && tq_h2) {
         // two halves of sub-chunks: one half's dense steps on the main GPU while the tiers run the other's experts
@@ -589,6 +581,7 @@ void Prompt::run(const int32_t* toks, int T, const Engine::Snaps* snaps) {
             pend[hf] = nullptr;
         };
         for (Layer& l : m->layers) {
+            engram(l);
             if (l.dense) {
                 finish(0);
                 finish(1);
@@ -612,6 +605,7 @@ void Prompt::run(const int32_t* toks, int T, const Engine::Snaps* snaps) {
         finish(1);
     } else {
         for (Layer& l : m->layers) {
+            engram(l);
             for (int r0 = 0; r0 < T; r0 += ssz) {   // the dense steps a sub-chunk at a time
                 const int ts = std::min(ssz, T - r0);
                 view(r0, ts);

@@ -1,6 +1,6 @@
 // src/hy4/hy4_engine.cpp - the Hy4-flash engine's host methods (hy4_engine.hpp) but the expert slots'
 // (hy4_slots.cpp): its buffers, caches and their growth, the state the conversation cache keeps, a forward's host
-// part and the CPU's experts, the drafters' host part; the prompt path's plans and buffers; Engram's hash.
+// part and the CPU's experts, the drafters' host part; the prompt path's plans and buffers.
 #include "hy4_engine.hpp"
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/poll_wait.hpp"
@@ -8,38 +8,6 @@
 #include "lamina/platform/cpu_arch.hpp"
 
 namespace lamina::hy4 {
-
-void engram_ids(const lamina::hy4::Geometry& g, const std::vector<int32_t>& seq, int64_t pos, uint32_t* ids,
-                float& valid) {
-    const int64_t n_gram = g.ngram, n_head = g.heads_per_ngram, n_cols = g.eng_heads();
-    const int64_t pad = g.eng_map[(size_t) g.eng_pad];
-    auto cid = [&](int64_t p) -> int64_t {
-        if (p < 0) return -1;
-        const int32_t t = seq[(size_t) p];
-        return t < 0 || t >= (int32_t) g.eng_map.size() ? -1 : g.eng_map[(size_t) t];
-    };
-    const int64_t c0 = cid(pos);
-    valid = c0 < 0 ? 0.f : 1.f;
-    uint64_t toks[8];
-    toks[0] = (uint64_t) (c0 < 0 ? pad : c0);
-    for (int64_t s = 1; s < n_gram; ++s) {
-        const int64_t c = cid(pos - s);
-        toks[s] = (uint64_t) (c < 0 ? pad : c);
-    }
-    for (size_t e = 0; e < g.eng_layers.size(); ++e) {
-        const uint64_t* mult = g.eng_mult.data() + e * (size_t) n_gram;
-        const uint64_t* prime = g.eng_prime.data() + e * (size_t) n_cols;
-        const uint64_t* off = g.eng_off.data() + e * (size_t) n_cols;
-        uint64_t rolling = toks[0] * mult[0];
-        for (int64_t o = 1; o < n_gram; ++o) {
-            rolling ^= toks[o] * mult[o];
-            for (int64_t h = 0; h < n_head; ++h) {
-                const int64_t col = (o - 1) * n_head + h;
-                ids[e * (size_t) n_cols + (size_t) col] = (uint32_t) (rolling % prime[col] + off[col]);
-            }
-        }
-    }
-}
 
 CopyQueue::CopyQueue(int d, cudaStream_t s, size_t blob) : dev(d), st(s), stage_bytes(blob) {
     th = std::thread([this] { run(); });
@@ -271,6 +239,8 @@ void Engine::make_buffers() {
     }
     for (size_t li = 0; li < m->layers.size(); ++li)
         if (!m->layers[li].dense) moe_layers.push_back((int) li);
+    for (const int64_t l : g.eng_layers)   // a segment ends with an MoE layer's front
+        eng_seg.push_back((int) (std::lower_bound(moe_layers.begin(), moe_layers.end(), (int) l) - moe_layers.begin()));
     h_raw = halloc<uint8_t>(n_mod * T * eh * ed);
     h_rows = halloc<uint32_t>(n_mod * T * eh);
     acts = (uint8_t*) heap_new(T * C::kNativeActBytes);
@@ -778,18 +748,22 @@ void Engine::forward(const int32_t* toks, int T) {
     snap_base = p0;
     snap_rows = T;
     for (int t = 0; t < T; ++t) seq.push_back(toks[t]);
-    // Engram's rows: hashed now, read from the SSD while this forward's inputs go to the GPU
+    // Engram's rows: hashed now, each module's waited for by the segment that mixes them in
     const auto tt = Clock::now();
     const size_t n_mod = g.eng_layers.size(), eh = (size_t) g.eng_heads(), ed = (size_t) g.eng_dim;
     for (int t = 0; t < T; ++t) {
         std::vector<uint32_t> r(n_mod * eh);
-        engram_ids(g, seq, p0 + t, r.data(), h_valid[t]);
+        engram_ids(g, seq, p0 + t, r.data());
+        h_valid[t] = engram_valid(g, toks[t]) ? 1.f : 0.f;
         for (size_t e = 0; e < n_mod; ++e)
             std::memcpy(h_rows + (e * (size_t) T + (size_t) t) * eh, r.data() + e * eh, eh * 4);
         h_pos[t] = (int32_t) (p0 + t);
         h_tok[t] = toks[t];
     }
-    const lamina::ngram::PleReader::Ticket ticket = reader.issue(h_rows, n_mod * (size_t) T * eh, h_raw);
+    const size_t rows = (size_t) T * eh;   // a module's
+    eng_tickets.clear();
+    for (size_t e = 0; e < n_mod; ++e)
+        eng_tickets.push_back(reader.issue(h_rows + e * rows, rows, h_raw + e * rows * ed));
     CK(cudaMemcpyAsync(tok_d, h_tok, (size_t) T * 4, cudaMemcpyHostToDevice, st));
     CK(cudaMemcpyAsync(pos_d, h_pos, (size_t) T * 4, cudaMemcpyHostToDevice, st));
     if (vision) {   // the forward's image cells: their rows staged, the others' slots -1
@@ -806,14 +780,6 @@ void Engine::forward(const int32_t* toks, int T) {
         CK(cudaMemcpyAsync(img_slot_d, h_slot, (size_t) T * 4, cudaMemcpyHostToDevice, st));
         if (any) CK(cudaMemcpyAsync(img_rows_d, h_img, (size_t) any * N * 4, cudaMemcpyHostToDevice, st));
     }
-    std::string err;
-    if (!reader.collect(ticket, err)) {
-        std::fprintf(stderr, "lamina: the Engram table: %s\n", err.c_str());
-        throw Fatal{1};
-    }
-    table_ms += ms_since(tt);
-    if (trace) tr.by[T].table += ms_since(tt);
-    CK(cudaMemcpyAsync(eraw, h_raw, n_mod * (size_t) T * eh * ed, cudaMemcpyHostToDevice, st));
     CK(cudaMemcpyAsync(evalid, h_valid, (size_t) T * 4, cudaMemcpyHostToDevice, st));
     const int n_seg = (int) moe_layers.size() + 1;
     if (trace >= 3) {
@@ -830,6 +796,8 @@ void Engine::forward(const int32_t* toks, int T) {
             door_seg = -1;
             ph_t = Clock::now();   // the host's part is not the GPU's time
         }
+        for (size_t e = 0; e < n_mod; ++e)
+            if (eng_seg[e] == s) engram_in(e, T);
         const auto tl = Clock::now();
         run_segment(s, T);
         if (trace) tr.by[T].launch += ms_since(tl);
@@ -841,6 +809,17 @@ void Engine::forward(const int32_t* toks, int T) {
         ++tr.by[T].n;
         tr.by[T].ms += ms_since(tt);
     }
+}
+
+void Engine::engram_in(size_t e, int T) {
+    const auto t0 = Clock::now();
+    std::string err;
+    if (!reader.collect(eng_tickets[e], err)) engram_failed(err);
+    const double ms = ms_since(t0);
+    table_ms += ms;
+    if (trace) tr.by[T].table += ms;
+    const size_t bytes = EngramReads::module_bytes(m->g, T);
+    CK(cudaMemcpyAsync(eraw + e * bytes, h_raw + e * bytes, bytes, cudaMemcpyHostToDevice, st));
 }
 
 void Engine::run_segment(int s, int T) {
@@ -1100,7 +1079,7 @@ int Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(int64_
                         if (w > p0 && w < p0 + T && w % snap_every != 0) chunk_snaps.push_back(w);
                     std::sort(chunk_snaps.begin(), chunk_snaps.end());
                 }
-                prompt->run(toks + done + sd, T, snaps);
+                prompt->run(toks + done + sd, T, (int) std::min<int64_t>(size, seg - sd - T), snaps);
                 chunk_snaps.clear();
                 for (const auto& [at, buf] : inside) snaps->take(at, buf);   // (in order)
                 inside.clear();
@@ -1325,8 +1304,9 @@ void Prompt::make_buffers() {
     h_tok = halloc<int32_t>(PR);
     h_pos = halloc<int32_t>(PR);
     h_valid = halloc<float>(PR);
-    h_rows = halloc<uint32_t>(n_mod * PR * eh);
-    h_raw = halloc<uint8_t>(n_mod * PR * eh * ed);
+    reads = std::make_unique<EngramReads>(g, E.reader, (int) PR, halloc<uint8_t>(n_mod * PR * eh * ed));
+    eng_in.resize(n_mod);
+    for (cudaEvent_t& e : eng_in) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     tq_h = halloc<uint8_t>(MMQ::q8_bytes((int64_t) PR, (int64_t) Ld));
     if (pass > cap) tq_h2 = halloc<uint8_t>(MMQ::q8_bytes((int64_t) PR, (int64_t) Ld));
     for (const Layer& l : m->layers) stage_bytes = std::max(stage_bytes, l.stride);
@@ -1580,6 +1560,19 @@ void Prompt::more_snap_devs() {
                          (double) snap_size / (double) (1 << 20));
         snap_dev_failed = true;
     }
+}
+
+void Prompt::engram_in(int e, int T) {
+    const auto t0 = Clock::now();
+    std::string err;
+    const uint8_t* rows = reads->rows(e, err);
+    if (rows == nullptr) engram_failed(err);
+    E.table_ms += ms_since(t0);
+    const size_t bytes = EngramReads::module_bytes(m->g, T);
+    CK(cudaMemcpyAsync(eraw + (size_t) e * bytes, rows, bytes, cudaMemcpyHostToDevice, st));
+    const cudaEvent_t in = eng_in[(size_t) e];
+    CK(cudaEventRecord(in, st));
+    reads->done(e, [in] { (void) lamina::core::wait_event(in); });   // (an error: this thread's next call has it too)
 }
 
 void Prompt::plan_layer(Layer& l, int T, int hf, const int32_t* ids_h, const float* wts_h) {

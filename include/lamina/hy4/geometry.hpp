@@ -70,6 +70,7 @@ struct Geometry {
 
     // Engram
     std::vector<int64_t> eng_layers;   ///< ple.layers (1, 11, 21, 31): the trunk layers its rows join, before attention
+    static constexpr int64_t kMaxNgram = 8;
     int64_t ngram = 0;                 ///< ple.ngram_size (3): the token and two predecessors
     int64_t heads_per_ngram = 0;       ///< ple.heads_per_ngram (8)
     int64_t eng_dim = 0;               ///< embedding_length_per_layer_input (96): a row's values
@@ -201,7 +202,7 @@ inline std::string read_geometry(const GgufFile& f, Geometry& g) {
     if (gating != 2) return bad("expert_gating_func is not 2 (sigmoid)");
     // Engram: multipliers [module][ngram], offsets and primes [module][head]
     const size_t n_e = layers.size(), n_h = (size_t) g.eng_heads();
-    if (n_e == 0 || g.ngram < 2 || g.heads_per_ngram <= 0 || g.eng_dim <= 0 ||
+    if (n_e == 0 || g.ngram < 2 || g.ngram > Geometry::kMaxNgram || g.heads_per_ngram <= 0 || g.eng_dim <= 0 ||
         g.eng_mult.size() != n_e * (size_t) g.ngram || g.eng_off.size() != n_e * n_h ||
         g.eng_prime.size() != n_e * n_h || map.size() != (size_t) g.n_vocab || g.eng_pad < 0 ||
         g.eng_pad >= (int64_t) map.size())

@@ -730,6 +730,11 @@ if(LAMINA_ENABLE_CUDA)
   target_include_directories(ple_reader_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
   target_link_libraries(ple_reader_test PRIVATE lamina_kernels CUDA::cudart_static)
   add_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
+  # Hy4-flash's Engram rows read a chunk ahead, over a small table (CPU and disk only)
+  add_executable(engram_reads_test tests/ngram/engram_reads_test.cpp src/hy4/engram_reads.cpp)
+  target_include_directories(engram_reads_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(engram_reads_test PRIVATE lamina_kernels lamina_engine CUDA::cudart_static)
+  add_test(NAME engram_reads_test COMMAND engram_reads_test)
   # The n-gram hash's rules, each against its rival reading (CPU only)
   add_executable(ngram_rows_test tests/ngram/ngram_rows_test.cpp)
   target_include_directories(ngram_rows_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
@@ -1161,7 +1166,7 @@ if(LAMINA_ENABLE_CUDA)
   # Hy4-flash (GGUF architecture hy_v4_flash), in fast math as llama.cpp's PR (the reference)
   lamina_engine_path(HY4 lamina_hy4 lamina-hy4 src/hy4/hy4_main.cpp FAST_MATH
                      SOURCES src/hy4/hy4_engine.cu src/hy4/hy4_engine.cpp src/hy4/hy4_slots.cpp src/hy4/hy4_serve.cpp
-                             src/hy4/hy4_load.cpp src/hy4/hy4_dfly_file.cpp
+                             src/hy4/hy4_load.cpp src/hy4/hy4_dfly_file.cpp src/hy4/engram_reads.cpp
                      LIBS lamina_core lamina_kernels lamina_kernels_cpu lamina_serve_io lamina_spec lamina_engine
                           lamina_mmq lamina_safetensors nlohmann)
 
@@ -1424,7 +1429,7 @@ if(LAMINA_BUILD_TESTS)
  qwen_form_test gemma4_form_test mistral_form_test output_parser_test jsonschema_suite pool_test pool_stress pool_placement iq_avx2_parity q8k_quant_parity draft_pass_test
              adaptive_policy_test adaptive_guard_test transfer_policy_test split_stages_test gemma4_split_test expert_places_test expert_split_test gemma4_pictures_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test prompt_cache_poison_test prompt_cache_ahead_test conversation_cache_test disk_tier_test
              layout_test gguf_loader_test gpu_select_test boot_cache_test native_dense_test
-             control_vector_test hy4_file_check_test hy4_entry_plan_test inkling2_file_check_test gemma4_file_check_test nemochonk_file_check_test mtp_tensors_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test pack_hadamard_test
+             control_vector_test hy4_file_check_test hy4_entry_plan_test engram_reads_test inkling2_file_check_test gemma4_file_check_test nemochonk_file_check_test mtp_tensors_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test pack_hadamard_test
              arena_read_test tokens_file_test serve_input_test vision_records_test deterministic_adapt_help platform_memory_test
              platform_spill_test platform_workers_test safetensors_test pretokenize_parity tokenizer_test
              sha256_base64_test
