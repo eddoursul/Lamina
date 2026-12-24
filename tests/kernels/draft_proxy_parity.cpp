@@ -1,6 +1,6 @@
 // tests/kernels/draft_proxy_parity.cpp - draft_proxy (the drafter's head argmax through a 2-bit copy of its rows)
-// against the head's product (native_mmvq, bf16_gemv_fp32_mmvf_multi) on synthetic Q6_K, Q8_0, Q4_0 and BF16 heads:
-// with one row's logit clearly ahead (the activations lean on its weights), the pick is the exact argmax and the
+// against the head's product (native_mmvq, bf16_gemv_fp32_mmvf_multi) on synthetic Q6_K, Q5_K, Q8_0, Q4_0 and BF16
+// heads: with one row's logit clearly ahead (the activations lean on its weights), the pick is the exact argmax and the
 // probability within 0.05 of the exact one, 0.1 for Q4_0 (the copy's terms for the rows it does not rescore); every
 // launch repeats bitwise.  The rows gathered (a token's id apart from its row), a whole head's or part of one.
 // Heads of 40,525 rows (a draft subset), 49,184 (6,148 candidates: 13 for some of the 512 rescoring warps) and 106,299
@@ -11,6 +11,7 @@
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
 #include "lamina/kernels/draft_proxy.hpp"
+#include "lamina/kernels/k_scales.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
@@ -38,6 +39,9 @@ int K = 0;   // a row's weights
         }                                                                                                              \
     } while (0)
 
+constexpr size_t kQ5kBytes = 176;   // a Q5_K block: its scale and min, 12 bytes of theirs, the codes' high bits, low
+                                    // ones
+
 float half_to_float(uint16_t h) {
     const uint32_t s = (uint32_t) (h >> 15) << 31, e = (h >> 10) & 31, m = h & 1023;
     uint32_t u;
@@ -54,13 +58,27 @@ float half_to_float(uint16_t h) {
     return f;
 }
 
-// a row's weights, as ggml's dequantize_row_q6_K / q8_0 / q4_0
+// a row's weights, as ggml's dequantize_row_q6_K / q5_K / q8_0 / q4_0
 void dequant(int type, const uint8_t* row, float* w) {
     if (type == GgmlType::BF16) {
         for (int i = 0; i < K; ++i) {
             uint16_t b;
             std::memcpy(&b, row + 2 * i, 2);
             w[i] = lamina::kernels::f32_from_bf16(b);
+        }
+        return;
+    }
+    if (type == GgmlType::Q5_K) {
+        for (int i = 0; i < K; ++i) {
+            const uint8_t* blk = row + (size_t) (i / 256) * kQ5kBytes;
+            uint16_t d, m;
+            std::memcpy(&d, blk, 2);
+            std::memcpy(&m, blk + 2, 2);
+            const int j = i % 256 / 32, l = i % 32;
+            float sc, mn;
+            lamina::kernels::scale_min_k4(j, blk + 4, sc, mn);
+            const int code = (blk[48 + 32 * (j / 2) + l] >> (4 * (j % 2)) & 0xF) + (blk[16 + l] >> j & 1) * 16;
+            w[i] = half_to_float(d) * sc * (float) code - half_to_float(m) * mn;
         }
         return;
     }
@@ -119,6 +137,16 @@ std::vector<uint8_t> random_head(int type, int rows, size_t row_bytes, std::mt19
         return h;
     }
     for (auto& v : h) v = (uint8_t) rng();
+    if (type == GgmlType::Q5_K) {                  // each group's codes about 0: its min 15.5 scales
+        const uint16_t dm[2] = {0x2019, 0x2ff0};   // (0.0080, 0.124)
+        for (size_t o = 0; o < h.size(); o += kQ5kBytes) {
+            std::memcpy(&h[o], dm, 4);
+            uint8_t* q = &h[o + 4];
+            for (int j = 0; j < 4; ++j) q[j + 4] = q[j];                                  // (groups 0-3, and the
+            for (int j = 4; j < 8; ++j) q[j + 4] = (uint8_t) ((q[j + 4] & 0xF) * 0x11);   // others' high bits)
+        }
+        return h;
+    }
     if (type == GgmlType::Q4_0) {   // codes about 8, as weights' are
         std::normal_distribution<float> nd(8.0f, 2.5f);
         const auto code = [&] { return (uint8_t) std::clamp((int) std::lround(nd(rng)), 0, 15); };
@@ -280,7 +308,8 @@ int main(int argc, char** argv) {
         std::printf("usage: draft_proxy_parity --selftest\n");
         return 2;
     }
-    constexpr int kQ6 = GgmlType::Q6_K, kQ8 = GgmlType::Q8_0, kQ4 = GgmlType::Q4_0, kBf = GgmlType::BF16;
+    constexpr int kQ6 = GgmlType::Q6_K, kQ5 = GgmlType::Q5_K, kQ8 = GgmlType::Q8_0, kQ4 = GgmlType::Q4_0,
+                  kBf = GgmlType::BF16;
     constexpr Head kRows = Head::Rows, kWhole = Head::Whole, kPart = Head::Part;
     const Case cases[] = {
         {kQ6, "Q6_K", 40525, 2560, kRows},  {kQ8, "Q8_0", 40525, 2560, kRows},  {kQ6, "Q6_K", 49184, 2560, kRows},
@@ -289,6 +318,8 @@ int main(int argc, char** argv) {
         {kQ8, "Q8_0", 98330, 5120, kWhole}, {kBf, "BF16", 120832, 3072, kRows}, {kQ8, "Q8_0", 40525, 3072, kWhole},
         {kBf, "BF16", 40525, 2560, kWhole}, {kQ4, "Q4_0", 262144, 1024, kRows}, {kQ8, "Q8_0", 262144, 1024, kRows},
         {kQ4, "Q4_0", 40525, 2560, kWhole}, {kQ6, "Q6_K", 40525, 2560, kPart},  {kQ8, "Q8_0", 40525, 2560, kPart},
+        {kQ8, "Q8_0", 131872, 3072, kPart}, {kQ5, "Q5_K", 131872, 3072, kPart}, {kQ5, "Q5_K", 40525, 2560, kRows},
+        {kQ5, "Q5_K", 40525, 5120, kWhole},
     };
     int bad = 0;
     for (const Case& c : cases) bad += run(c);

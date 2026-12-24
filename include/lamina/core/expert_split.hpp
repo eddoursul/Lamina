@@ -63,6 +63,7 @@ struct ExpertSplit {
     /// A card's buffers for other cards' layers, what it and each of those cards pass each other, its slack where it
     /// runs no layers
     uint64_t service = 0, request = 0, slack = 0;
+    uint64_t spare = 0;   ///< what the first card keeps besides where that costs no context (RamSplit::spare)
     std::function<uint64_t(int64_t cells)> buffers;   ///< a card's with layers at a context (its slack among them)
 
     /// The layer split `b` (its layers' bytes, its cards' rooms) by experts instead, the dense parts on `st`'s cards
@@ -72,6 +73,7 @@ struct ExpertSplit {
         e.service = service;
         e.request = request;
         e.slack = slack;
+        e.spare = b.spare;
         e.buffers = b.buffers;
         for (const uint64_t r : b.room) e.cards.push_back({.room = r, .serves = st.count()});
         for (int s = 0; s < st.count(); ++s) {
@@ -182,6 +184,10 @@ struct ExpertAsk {
         p.on = std::move(on);
         p.cells = ctx > 0 ? ctx : p.split.longest(grain, most);
         p.held = p.split.held(p.cells);
+        if (p.held.empty() || p.split.spare == 0) return p;
+        ExpertSplit roomier = p.split;
+        roomier.cards[0].dense += p.split.spare;
+        if (std::vector<int> held = roomier.held(p.cells); !held.empty()) p.held = std::move(held);
         return p;
     }
     /// --expert-split 1 without --layer-split: the dense parts shared by the fastest cards, or on one of them where

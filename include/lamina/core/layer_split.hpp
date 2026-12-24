@@ -35,7 +35,8 @@ struct Placement {
     std::vector<double> speed;   // (gpu_speed; one a GPU)
     int64_t ctx = 0;
     int chunk = 0, ram_chunk = 0, expert_chunk = 0;
-    bool ram_stream = true;   // (RamSplit::stream)
+    int64_t draft_vocab = 0;   // the draft head's token ids (a copy of their rows: RamSplit::spare)
+    bool ram_stream = true;    // (RamSplit::stream)
     SplitBy by = SplitBy::Layers;
 };
 
@@ -232,6 +233,7 @@ struct RamSplit {
     std::vector<uint64_t> weights, per_cell, experts, room;
     std::vector<double> speed;   // (the cards': gpu_speed)
     uint64_t last = 0, last_cell = 0;
+    uint64_t spare = 0;   // what the last card keeps besides where that costs no context
     int64_t n_expert = 1;
     int last_from = 0;
     bool stream = true;   // several cards may stream their experts in RAM (streams_ram)
@@ -299,9 +301,12 @@ struct RamSplit {
         if (n < 2 || !fixed.empty() || !held.empty() || !speeds_known(speed)) return ends;
         std::vector<uint64_t> r = room_at(most);
         r.resize(n);
-        const std::vector<int> timed = timed_stages(
-            cost_at(most), r, {speed.begin(), speed.begin() + (std::ptrdiff_t) n}, last_at(most), last_from);
-        return timed.empty() ? ends : timed;
+        const std::vector<double> s(speed.begin(), speed.begin() + (std::ptrdiff_t) n);
+        for (const uint64_t besides : {spare, (uint64_t) 0})
+            if (std::vector<int> timed = timed_stages(cost_at(most), r, s, last_at(most) + besides, last_from);
+                !timed.empty())
+                return timed;
+        return ends;
     }
     /// Experts in RAM where the cards do not hold every one at `cells` (a text uses a layer's experts so unevenly that
     /// a layer with most of them on its card reads few from RAM: every layer keeps some): the most every MoE layer can

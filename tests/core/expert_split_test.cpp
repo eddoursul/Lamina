@@ -133,6 +133,16 @@ void plans() {
     ExpertPlan p = ask({1, 1}, {200, 200}, 10, 20).fastest();
     check(p.on.dense.count() == 2 && p.held == Held{5, 5} && p.cells == 10,
           "a context set: equal cards share the layers");
+    ExpertAsk roomier = ask({1, 1}, {200, 200}, 10, 0);
+    const auto plain = roomier.bytes;
+    roomier.bytes = [plain](const DenseCards& on) {
+        ExpertSplit e = plain(on);
+        e.spare = 100;
+        return e;
+    };
+    check(roomier.fastest().held == Held{3, 7}, "the first card's spare bytes: fewer experts there");
+    roomier.ctx = 60;
+    check(roomier.fastest().held == Held{5, 5}, "... none where the context leaves no room for them");
     p = ask({1, 1}, {200, 200}, 0, 0).fastest();
     check(p.on.dense.count() == 2 && p.cells == 80, "the longest context: shared where that is no shorter");
     p = ask({1, 1}, {200, 200}, 0, 20).fastest();

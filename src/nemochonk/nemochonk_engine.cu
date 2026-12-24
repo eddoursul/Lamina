@@ -451,6 +451,10 @@ void Engine::draft_head() {
         return;
     }
     quant(hseed, (int) m->g.n_embd, 1);
+    if (head_copy.on()) {
+        head_copy.pick(hseed, pr.xq, pick, pick_prob, st);
+        return;
+    }
     Mat first = m->head;   // (its first rows: the matrix is row-major, so they are its first bytes)
     first.n_out = vocab.n;
     mm(first, logits, 1);

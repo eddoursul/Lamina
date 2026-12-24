@@ -4,11 +4,17 @@
 #pragma once
 
 #include "lamina/core/cuda_owners.hpp"
+#include "lamina/core/gguf_loader.hpp"
 #include "lamina/kernels/draft_proxy.hpp"
+#include "lamina/spec/draft_vocab.hpp"
 
 #include <cuda_runtime.h>
 
+#include <cstdint>
 #include <cstdlib>
+#include <numeric>
+#include <utility>
+#include <vector>
 
 namespace lamina::core {
 
@@ -34,9 +40,25 @@ public:
         cudaStreamSynchronize(st);
         return Made::yes;
     }
+    /// The copy of the rows of `head` that `vocab` names (its first ones, then the special tokens'), on the current
+    /// device, where it takes no more than `room` bytes
+    Made make_subset(const Mat& head, const lamina::spec::DraftVocab& vocab, std::size_t room, cudaStream_t st) {
+        std::vector<int32_t> toks((std::size_t) vocab.n);
+        std::iota(toks.begin(), toks.end(), 0);
+        toks.insert(toks.end(), vocab.tail.begin(), vocab.tail.end());
+        const std::size_t ids = toks.size() * sizeof(int32_t);
+        DeviceBuffer places;
+        if (subset_need((int64_t) toks.size(), head.n_in) > room || !places.alloc(ids)) return Made::no_room;
+        cudaMemcpy(places, toks.data(), ids, cudaMemcpyHostToDevice);
+        const int32_t* const at = places.as<int32_t>();   // (a row's place in the head: its token)
+        const Made made = make({head.type, head.n_in, (int64_t) toks.size(), head.d, at, at}, st);
+        if (made == Made::yes) ids_ = std::move(places);
+        return made;
+    }
     void reset() {
         copy_.reset();
         scratch_.reset();
+        ids_.reset();
         rows_ = {};
     }
     bool on() const { return copy_ != nullptr; }
@@ -44,6 +66,8 @@ public:
     static std::size_t need(int64_t n, int n_in) {
         return lamina::kernels::draft_proxy_bytes(n, n_in) + lamina::kernels::draft_proxy_scratch_bytes(n);
     }
+    /// ... and make_subset's
+    static std::size_t subset_need(int64_t n, int n_in) { return need(n, n_in) + (std::size_t) n * sizeof(int32_t); }
     std::size_t bytes() const { return on() ? need(rows_.n, rows_.n_in) : 0; }
     /// The draft and its probability from the FP32 state (read by a BF16 head alone) and its q8_1 blocks.
     /// Graph-capturable.
@@ -53,7 +77,7 @@ public:
 
 private:
     lamina::kernels::DraftRows rows_;
-    DeviceBuffer copy_, scratch_;
+    DeviceBuffer copy_, scratch_, ids_;   // (ids_: a subset's tokens)
 };
 
 }   // namespace lamina::core

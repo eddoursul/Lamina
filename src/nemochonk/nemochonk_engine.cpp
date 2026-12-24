@@ -577,11 +577,18 @@ void Engine::mtp_settle() {
     unread.clear();
 }
 
-void Engine::draft_vocab(int64_t first) {
+void Engine::draft_vocab(int64_t first, uint64_t reserve) {
     vocab.set(first, m->g.n_vocab, m->file->meta().special_ids());
     vocab.outside_max = kDraftVocabOutside;
+    if (vocab.n <= 0) return;
     use_card(n_cards() - 1);
-    dtail = lamina::core::gather_draft_tail(m->head, vocab.tail, st);
+    const uint64_t fr = free_vram().back();
+    if (head_copy.make_subset(m->head, vocab, fr > reserve ? fr - reserve : 0, st) !=
+        lamina::core::DraftHead::Made::yes)
+        dtail = lamina::core::gather_draft_tail(m->head, vocab.tail, st);
+    else
+        std::fprintf(stderr, "lamina: the drafts' head through a 2-bit copy, %.0f MiB\n",
+                     (double) head_copy.bytes() / lamina::kMiB);
 }
 
 std::vector<int32_t> Engine::draft(int32_t tok, int n) {

@@ -10,8 +10,8 @@
 
 namespace lamina::kernels {
 
-/// The rows a draft picks among, as the head's product reads them: Q6_K, Q8_0 or Q4_0 (native_mmvq's logits from the
-/// q8_1 column) or BF16 (bf16_gemv_fp32_mmvf_multi's from the FP32 one)
+/// The rows a draft picks among, as the head's product reads them: Q6_K, Q5_K, Q8_0 or Q4_0 (native_mmvq's logits from
+/// the q8_1 column) or BF16 (bf16_gemv_fp32_mmvf_multi's from the FP32 one)
 struct DraftRows {
     int type = -1;
     int n_in = 0;    ///< a row's values

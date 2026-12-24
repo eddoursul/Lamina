@@ -96,6 +96,7 @@ int run_engine(int argc, char** argv, bool check_only) {
     Placement where = o.split.placement(o.prefill, o.prefill_ram);
     where.expert_chunk = o.prefill_experts;
     where.by = o.by;
+    where.draft_vocab = o.draft_vocab;
     CK(cudaSetDevice(where.devs[0]));
     // the split's cards' peer copies checked before the model fills their memory (a process of its own)
     if (where.devs.size() > 1 && where.by != lamina::core::SplitBy::Experts)
@@ -122,7 +123,7 @@ int run_engine(int argc, char** argv, bool check_only) {
     }
     E.ram_opt = o.split.ram;
     E.init(m, std::min<int64_t>(o.split.max_ctx, m.g.n_ctx), m.chunk, reserve);
-    if (E.mtp()) E.draft_vocab(o.draft_vocab);
+    if (E.mtp()) E.draft_vocab(o.draft_vocab, reserve.back());
     E.use_graphs = o.graphs;
     lamina::core::GpuClocks clocks;
     o.split.add_clocks(clocks, m.devs());

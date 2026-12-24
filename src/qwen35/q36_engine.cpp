@@ -341,21 +341,10 @@ void Engine::make_mtp() {
 
 bool Engine::draft_copy() {
     if (vocab.n <= 0 || m->head.lora != nullptr) return false;
-    std::vector<int32_t> toks((size_t) vocab.n);
-    std::iota(toks.begin(), toks.end(), 0);
-    toks.insert(toks.end(), vocab.tail.begin(), vocab.tail.end());
-    const int64_t n = (int64_t) toks.size();
     size_t fr = 0, tot = 0;
     CK(lamina::core::device_mem_info(&fr, &tot));
-    if (fr < lamina::core::DraftHead::need(n, m->head.n_in) + least_reserve(dev) + loan_keep(dev)) return false;
-    draft_ids = lamina::core::dalloc<int32_t>(toks.size());
-    CK(cudaMemcpy(draft_ids, toks.data(), toks.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-    if (draft_head.make({m->head.type, m->head.n_in, n, m->head.d, draft_ids, draft_ids}, st) ==
-        lamina::core::DraftHead::Made::yes)
-        return true;
-    CK(lamina::core::dfree(draft_ids));
-    draft_ids = nullptr;
-    return false;
+    const size_t keep = least_reserve(dev) + loan_keep(dev);
+    return draft_head.make_subset(m->head, vocab, fr > keep ? fr - keep : 0, st) == lamina::core::DraftHead::Made::yes;
 }
 
 void Engine::draft_subset() {

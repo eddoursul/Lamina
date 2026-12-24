@@ -88,6 +88,10 @@ int main() {
         check(b.start_ends({}, 0, 2) == Ends({5, 10}) && b.start_ends({}, 0, 3) == Ends({6, 10}),
               "a start: ... while they hold the longest context it may take");
         check(b.start_ends({7, 10}, 0, 0) == Ends({7, 10}), "a start: --layer-split's counts as given");
+        b.spare = 15;
+        check(b.start_ends({}, 0, 0) == Ends({6, 10}) && b.start_ends({}, 0, 2) == Ends({5, 10}),
+              "a start: the last card's spare bytes, where they cost no context");
+        b.spare = 0;
         b.speed[1] = 0;
         check(b.start_ends({}, 0, 0) == Ends({6, 10}), "a start: one speed unknown");
     }

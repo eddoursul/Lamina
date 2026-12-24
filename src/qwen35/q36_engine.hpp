@@ -560,7 +560,7 @@ struct Engine {
     lamina::spec::DraftVocab vocab;
     lamina::core::DraftHead draft_head;   // the subset's rows through a 2-bit copy, on the last stage; not on:
     Mat dtail;                            // its product, with the special tokens' rows past vocab.n (d null: none)
-    int32_t* draft_ids = nullptr;         // the copy's tokens, or dtail's
+    int32_t* draft_ids = nullptr;         // dtail's tokens
     bool draft_wide = false;              // this step's drafts over the whole vocabulary (the last stage's)
     /// The subset's head on the last stage: the 2-bit copy where the card holds it and no adapter changes the head,
     /// else the special tokens' rows gathered

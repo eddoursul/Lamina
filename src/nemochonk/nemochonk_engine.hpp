@@ -29,6 +29,7 @@
 #include "nemochonk_model.hpp"
 
 #include "lamina/artifact/model_family.hpp"
+#include "lamina/core/draft_head.hpp"
 #include "lamina/core/draft_tail.hpp"
 #include "lamina/core/expert_exchange.hpp"
 #include "lamina/core/kv_spans.hpp"
@@ -214,13 +215,14 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     // the cards wait for each other inside their graphs (forward_graphs), which hold no kernel left to load (a load
     // waits for the card's running kernels: one that waits itself would never end); else behind events (run_chunks)
     bool by_flags = false;
-    std::vector<AttnCells> cells;     // an attention block's (else empty), the MTP block's last
-    std::vector<GdpState> states;     // a DeltaProduct layer's (else empty)
-    std::vector<GdpWindow> wins;      // ... its verify-window inputs (where the MTP block drafts)
-    bool verifying = false;           // the forward is a verify window's: the DeltaProduct states stay
-    std::vector<int32_t> unread;      // the rows the MTP block has yet to read: positions pos - size .. pos - 1
-    lamina::spec::DraftVocab vocab;   // the draft head's tokens (--draft-vocab) ...
-    lamina::core::DraftTail dtail;    // ... and the special tokens' rows past them (the last card's)
+    std::vector<AttnCells> cells;        // an attention block's (else empty), the MTP block's last
+    std::vector<GdpState> states;        // a DeltaProduct layer's (else empty)
+    std::vector<GdpWindow> wins;         // ... its verify-window inputs (where the MTP block drafts)
+    bool verifying = false;              // the forward is a verify window's: the DeltaProduct states stay
+    std::vector<int32_t> unread;         // the rows the MTP block has yet to read: positions pos - size .. pos - 1
+    lamina::spec::DraftVocab vocab;      // the draft head's tokens (--draft-vocab) ...
+    lamina::core::DraftHead head_copy;   // ... their rows through a 2-bit copy, on the last card; not on: the head's
+    lamina::core::DraftTail dtail;       // product over the first ones and the special tokens' rows past them
 
     // ---- a layer split (SplitCards): the current card's streams' T rows to card `to`'s
     void hand(int to, int T) {
@@ -302,8 +304,9 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     std::vector<int32_t> draft(int32_t tok, int n);
     /// The chain's next draft (host): its pick, -1 where the floor ends the chain (`joint`: the drafts' so far)
     int32_t next_draft(double& joint);
-    /// The draft head over the first `first` token ids and the special tokens (0: the whole vocabulary)
-    void draft_vocab(int64_t first);
+    /// The draft head over the first `first` token ids and the special tokens (0: the whole vocabulary), through a
+    /// 2-bit copy of their rows where the last card's free VRAM holds one above its `reserve`
+    void draft_vocab(int64_t first, uint64_t reserve);
     /// The draft head on the chain's seed: its pick among `vocab`'s tokens
     void draft_head();
     /// img's rows for the T rows from position pos on the cards that embed tokens (the first; the last's MTP block):

@@ -11,6 +11,7 @@
 #include "lamina/core/card_loader.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/device_memory.hpp"
+#include "lamina/core/draft_head.hpp"
 #include "lamina/core/expert_split.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
@@ -211,6 +212,11 @@ lamina::core::RamSplit split_bytes(const lamina::GgufModel& gm, const lamina::Gg
             }
         b.last += exps[nl].pad(b.n_expert);
         b.last_cell = cell_bytes(g, m.kv_q8);
+        const lamina::TensorInfo* const head = gm.find("output.weight");
+        if (where.draft_vocab > 0 && where.draft_vocab < g.n_vocab && head != nullptr &&
+            lamina::kernels::draft_proxy_supported((int) head->type, (int) g.n_embd))   // (Engine::draft_vocab)
+            b.spare = lamina::core::DraftHead::subset_need(where.draft_vocab + (int64_t) gm.meta().special_ids().size(),
+                                                           (int) g.n_embd);
         b.last += mtp_buffer_bytes(g.n_embd, chunk);
     }
     for (size_t l = 0; l < nl; ++l) {

@@ -671,7 +671,8 @@ Drafts come from the model's MTP block: the model file's own (lmstudio-community
 (`mtp-*.gguf`: unsloth's and ggml-org's repositories hold one; `--drafter FILE` names another). The block reads every
 row the model keeps into cells of its own; a step chains it from the token after the last kept row, up to 2 drafts
 (`--drafts-per-step N`, 0-7: 2 was the fastest), scored over the head's first 131,072 token ids in the preset
-(`--draft-vocab`), and verifies them in one window. The block adds 1.7 GiB and its own cells on the last card.
+(`--draft-vocab`), and verifies them in one window. Where the context leaves 120 MiB on the last card, a 2-bit copy of those rows
+finds the few to score exactly (steps of an answer 3-5% shorter). The block adds 1.7 GiB and its own cells on the last card.
 Verification reuses the prompt's expert buffer where it fits. On the three cards above the context is 152,320
 tokens with drafts, and answers come 1.4-1.9x as fast ([COMPARISON.md](COMPARISON.md#mistral-5-nano)). The prompt cache keeps conversations as on the other paths, with a
 checkpoint (the DeltaProduct layers' states) at each 8,192 cells of a read, before a prompt's last message, where it
